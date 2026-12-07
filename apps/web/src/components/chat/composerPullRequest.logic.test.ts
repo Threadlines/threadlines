@@ -19,6 +19,7 @@ import {
   composerPullRequestChip,
   composerPullRequestRow,
   composerPullRequestThreadHold,
+  pullRequestChecksUrl,
   type ComposerPendingAutoMergeAction,
 } from "./composerPullRequest.logic";
 
@@ -724,9 +725,76 @@ describe("composerPullRequestThreadHold", () => {
 });
 
 describe("composerAutoFixOffered", () => {
-  it("is offered on GitHub only, and not before the detail says which host it is", () => {
+  it("is offered on GitHub always, on GitLab only when server advertises gitLabPullRequestAutomation, and never before detail loads", () => {
     expect(composerAutoFixOffered(detail())).toBe(true);
     expect(composerAutoFixOffered(detail({ provider: "gitlab" }))).toBe(false);
+    expect(
+      composerAutoFixOffered(detail({ provider: "gitlab" }), {
+        gitLabPullRequestAutomation: true,
+      }),
+    ).toBe(true);
+    expect(
+      composerAutoFixOffered(detail({ provider: "bitbucket" }), {
+        gitLabPullRequestAutomation: true,
+      }),
+    ).toBe(false);
     expect(composerAutoFixOffered(undefined)).toBe(false);
+  });
+});
+
+describe("GitLab composerAutoMergeControl and pullRequestChecksUrl", () => {
+  it("gates GitLab server-side auto-merge fallback on gitLabPullRequestAutomation", () => {
+    const clearGitLabDetail = detail({
+      provider: "gitlab",
+      headSha: "abc123",
+      mergeGate: "clear",
+      autoMergeEnabled: false,
+      capabilities: {
+        ...detail().capabilities,
+        actions: ["merge", "enable-auto-merge", "disable-auto-merge"],
+      },
+    });
+    expect(
+      composerAutoMergeControl({
+        detail: clearGitLabDetail,
+        threadAutoMerge: null,
+        autoFix: false,
+        threadHold: null,
+        unpushedCommits: 0,
+        pushedHead: null,
+        now: Date.parse("2026-10-26T10:10:00.000Z"),
+      }),
+    ).toEqual({
+      kind: "unavailable",
+      reason: "This merge request can merge right now. Use Merge instead.",
+    });
+    expect(
+      composerAutoMergeControl({
+        detail: clearGitLabDetail,
+        threadAutoMerge: null,
+        autoFix: false,
+        threadHold: null,
+        unpushedCommits: 0,
+        pushedHead: null,
+        gitLabPullRequestAutomation: true,
+        now: Date.parse("2026-10-26T10:10:00.000Z"),
+      }),
+    ).toEqual({
+      kind: "server",
+      checked: false,
+      status: "Nothing left to wait for, so it merges right away",
+    });
+  });
+
+  it("links GitLab merge requests to /pipelines and GitHub pull requests to /checks", () => {
+    expect(pullRequestChecksUrl("https://github.com/acme/app/pull/42", "github")).toBe(
+      "https://github.com/acme/app/pull/42/checks",
+    );
+    expect(
+      pullRequestChecksUrl("https://gitlab.com/acme/sub/app/-/merge_requests/42", "gitlab"),
+    ).toBe("https://gitlab.com/acme/sub/app/-/merge_requests/42/pipelines");
+    expect(pullRequestChecksUrl("https://gitlab.com/acme/sub/app/-/merge_requests/42")).toBe(
+      "https://gitlab.com/acme/sub/app/-/merge_requests/42/pipelines",
+    );
   });
 });

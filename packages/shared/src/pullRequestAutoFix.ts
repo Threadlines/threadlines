@@ -9,6 +9,8 @@
  * @module pullRequestAutoFix
  */
 
+import type { SourceControlProviderKind } from "@threadlines/contracts";
+
 /** One failing check, as the message lists it. */
 export interface PullRequestAutoFixCheck {
   readonly name: string;
@@ -43,8 +45,9 @@ export type PullRequestAutoFixCheckout =
   | { readonly kind: "unknown"; readonly branch: string };
 
 export interface PullRequestAutoFixPromptInput {
+  readonly provider?: SourceControlProviderKind;
   readonly number: number;
-  /** `owner/name`, as the host spells it. */
+  /** `owner/name` (or full group path on GitLab), as the host spells it. */
   readonly repository: string;
   readonly failingChecks: readonly PullRequestAutoFixCheck[];
   readonly comments: readonly PullRequestAutoFixComment[];
@@ -53,18 +56,19 @@ export interface PullRequestAutoFixPromptInput {
   readonly checkout?: PullRequestAutoFixCheckout | null;
 }
 
-const FIX_AND_PUSH =
-  "fix what needs fixing, run the project's checks, commit on that branch, and push so the pull request updates.";
-
 /** The closing instruction: what to do, and where. */
-function workLine(checkout: PullRequestAutoFixCheckout | null): string {
+function workLine(
+  checkout: PullRequestAutoFixCheckout | null,
+  noun: "pull request" | "merge request",
+): string {
+  const fixAndPush = `fix what needs fixing, run the project's checks, commit on that branch, and push so the ${noun} updates.`;
   if (checkout === null) {
-    return "Fix what needs fixing, run the project's checks, commit on this branch, and push so the pull request updates.";
+    return `Fix what needs fixing, run the project's checks, commit on this branch, and push so the ${noun} updates.`;
   }
   if (checkout.kind === "folder") {
-    return `Its branch, \`${checkout.branch}\`, is checked out at \`${checkout.path}\`, not in this thread's folder. Work in that folder: ${FIX_AND_PUSH}`;
+    return `Its branch, \`${checkout.branch}\`, is checked out at \`${checkout.path}\`, not in this thread's folder. Work in that folder: ${fixAndPush}`;
   }
-  return `Its branch is \`${checkout.branch}\`. Work in the folder it is checked out in (\`git worktree list\` shows where), or check it out in a new worktree, rather than switching this thread's folder to it. Then ${FIX_AND_PUSH}`;
+  return `Its branch is \`${checkout.branch}\`. Work in the folder it is checked out in (\`git worktree list\` shows where), or check it out in a new worktree, rather than switching this thread's folder to it. Then ${fixAndPush}`;
 }
 
 function checkLines(checks: readonly PullRequestAutoFixCheck[]): string[] {
@@ -99,8 +103,12 @@ export function buildPullRequestAutoFixPrompt(input: PullRequestAutoFixPromptInp
     return null;
   }
 
+  const isGitLab = input.provider === "gitlab";
+  const noun = isGitLab ? "merge request" : "pull request";
   const sections: string[] = [
-    `Pull request #${input.number} on ${input.repository} needs attention.`,
+    isGitLab
+      ? `Merge request !${input.number} on ${input.repository} needs attention.`
+      : `Pull request #${input.number} on ${input.repository} needs attention.`,
   ];
 
   if (queueFailure !== null) {
@@ -128,7 +136,7 @@ export function buildPullRequestAutoFixPrompt(input: PullRequestAutoFixPromptInp
     sections.push(`New review comments:\n${blocks.join("\n\n")}`);
   }
 
-  sections.push(workLine(input.checkout ?? null));
+  sections.push(workLine(input.checkout ?? null, noun));
 
   return sections.join("\n\n");
 }

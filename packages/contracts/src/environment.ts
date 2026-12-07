@@ -285,6 +285,12 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
    */
   sourceControlHostAuth: Schema.optionalKey(Schema.Boolean),
   /**
+   * The server links GitLab merge requests from assistant messages and watches
+   * them for auto-fix and server-side auto-merge. Older servers omit it;
+   * clients keep GitLab auto-fix and server-side auto-merge hidden for them.
+   */
+  gitLabPullRequestAutomation: Schema.optionalKey(Schema.Boolean),
+  /**
    * A Grok agent can answer and review on the side in a room on this server:
    * it runs locked down in Grok's own read-only sandbox, which keeps a
    * checkout read-only on macOS only. Codex and Claude always can. Older

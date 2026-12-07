@@ -747,6 +747,8 @@ export const PullRequestActionInput = Schema.Struct({
   updateMethod: Schema.optionalKey(PullRequestUpdateMethod),
   /** Merge only; leaves the head branch standing when absent. */
   deleteBranch: Schema.optionalKey(Schema.Boolean),
+  /** Merge only; when set, hosts that support head-commit guards refuse to merge a different commit. */
+  expectedHeadSha: Schema.optionalKey(TrimmedNonEmptyString),
 });
 export type PullRequestActionInput = typeof PullRequestActionInput.Type;
 

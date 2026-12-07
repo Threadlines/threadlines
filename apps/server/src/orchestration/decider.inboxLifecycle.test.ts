@@ -183,6 +183,22 @@ describe("decider inbox lifecycle", () => {
       payload: { threadId, number: 294, url, linkedAt: now },
     });
 
+    const gitlabUrl =
+      "https://gitlab.acme.internal/acme/platform/widgets/-/merge_requests/77/diffs";
+    expect(
+      await decide({
+        type: "thread.pull-request.link",
+        commandId: CommandId.make("cmd-link-gitlab"),
+        threadId,
+        number: 77,
+        url: gitlabUrl,
+        createdAt: now,
+      }),
+    ).toMatchObject({
+      type: "thread.pull-request-linked",
+      payload: { threadId, number: 77, url: gitlabUrl, linkedAt: now },
+    });
+
     const linked = makeReadModel();
     const withLinked: OrchestrationReadModel = {
       ...linked,

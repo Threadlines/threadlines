@@ -55,7 +55,7 @@ import {
   canonicalHostFromUrl,
   detectSourceControlProviderFromRemoteUrl,
   getChangeRequestTerminologyForKind,
-  parsePullRequestUrl,
+  parseChangeRequestUrl,
   type ChangeRequestTerminology,
 } from "@threadlines/shared/sourceControl";
 
@@ -387,16 +387,19 @@ function matchesBranchHeadContext(
 }
 
 /**
- * What a branch's pull request search said about one pull request, for the
- * shared record. Only pull requests whose address names their repository
- * (GitHub's) are recorded; the search cannot tell drafts apart.
+ * What a branch's pull request search said about one change request, for the
+ * shared record. Pull requests and merge requests whose address names their
+ * repository (GitHub and GitLab) are recorded; the search cannot tell drafts apart.
  */
 function changeRequestRead(summary: ChangeRequest): ReadonlyArray<PullRequestRead> {
-  const urlHost = summary.provider === "github" ? canonicalHostFromUrl(summary.url) : null;
-  const reference = parsePullRequestUrl(
-    summary.url,
-    urlHost !== null ? { allowedHosts: new Set([urlHost]) } : undefined,
-  );
+  if (summary.provider !== "github" && summary.provider !== "gitlab") {
+    return [];
+  }
+  const urlHost = canonicalHostFromUrl(summary.url);
+  const reference = parseChangeRequestUrl(summary.url, {
+    provider: summary.provider,
+    ...(urlHost !== null ? { allowedHosts: new Set([urlHost]) } : {}),
+  });
   if (reference === null || reference.number !== summary.number) return [];
   return [
     {

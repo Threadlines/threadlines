@@ -691,7 +691,9 @@ export function withPullRequestFixture(
   const capabilities = {
     repositoryIdentity: true,
     pullRequests: true,
-    ...(options.olderServer === true ? {} : { pullRequestSwitchesByNumber: true }),
+    ...(options.olderServer === true
+      ? {}
+      : { pullRequestSwitchesByNumber: true, gitLabPullRequestAutomation: true }),
   } as const;
   nextFixture.serverConfig = {
     ...nextFixture.serverConfig,

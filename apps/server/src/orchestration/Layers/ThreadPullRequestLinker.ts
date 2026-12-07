@@ -7,7 +7,8 @@ import {
 import { makeDrainableWorker, type DrainableWorker } from "@threadlines/shared/DrainableWorker";
 import {
   changeRequestRepositoryName,
-  findPullRequestUrls,
+  defaultSourceControlHost,
+  findChangeRequestUrls,
   repositoryHostOf,
 } from "@threadlines/shared/sourceControl";
 import * as Cause from "effect/Cause";
@@ -29,8 +30,13 @@ import {
 
 type MessageSentEvent = Extract<OrchestrationEvent, { type: "thread.message-sent" }>;
 
-/** Only GitHub addresses are read out of messages; see `findPullRequestUrls`. */
-const SUPPORTED_PROVIDER = "github";
+/** GitHub pull requests and GitLab merge requests are read out of messages. */
+function toSupportedProvider(provider: string | undefined): "github" | "gitlab" | null {
+  return provider === "github" || provider === "gitlab" ? provider : null;
+}
+
+const CHANGE_REQUEST_LINK_HINT_PATTERN =
+  /https:\/\/[^/\s]+\/[^/\s]+(?:\/[^/\s]+)+\/(?:pull|(?:-\/)?merge_requests)\/\d+/i;
 
 const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
 
@@ -108,7 +114,7 @@ const make = (options?: ThreadPullRequestLinkerLiveOptions) =>
       event: MessageSentEvent,
     ) {
       const text = yield* readMessageText(event);
-      if (!/https:\/\/[^/\s]+\/[^/\s]+\/[^/\s]+\/pull\/\d+/i.test(text)) {
+      if (!CHANGE_REQUEST_LINK_HINT_PATTERN.test(text)) {
         return false;
       }
       const threadId = event.payload.threadId;
@@ -119,15 +125,22 @@ const make = (options?: ThreadPullRequestLinkerLiveOptions) =>
       const project = Option.getOrNull(
         yield* projectionSnapshotQuery.getProjectShellById(thread.projectId),
       );
-      if (project?.repositoryIdentity?.provider !== SUPPORTED_PROVIDER) {
+      const provider = toSupportedProvider(project?.repositoryIdentity?.provider);
+      if (project === null || provider === null) {
         return false;
       }
       const repository = changeRequestRepositoryName(project.repositoryIdentity);
       if (repository === null) {
         return false;
       }
-      const projectHost = repositoryHostOf(project.repositoryIdentity) ?? "github.com";
-      const links = findPullRequestUrls(text, { allowedHosts: new Set([projectHost]) });
+      const projectHost =
+        repositoryHostOf(project.repositoryIdentity) ??
+        defaultSourceControlHost(provider) ??
+        "github.com";
+      const links = findChangeRequestUrls(text, {
+        provider,
+        allowedHosts: new Set([projectHost]),
+      });
       if (links.length === 0) {
         return false;
       }
@@ -158,6 +171,16 @@ const make = (options?: ThreadPullRequestLinkerLiveOptions) =>
             ),
           );
         if (Option.isNone(detail)) {
+          unanswered = true;
+          continue;
+        }
+        // When viewer lookup failed transiently, both `viewerIsAuthor` and
+        // `viewer.canReview` are false; retry instead of permanently declining.
+        if (
+          detail.value.viewer !== undefined &&
+          !detail.value.viewerIsAuthor &&
+          !detail.value.viewer.canReview
+        ) {
           unanswered = true;
           continue;
         }

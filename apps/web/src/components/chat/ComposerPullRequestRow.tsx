@@ -27,6 +27,7 @@ import { ChevronDownIcon, ExternalLinkIcon, WrenchIcon, XIcon } from "lucide-rea
 import { useState } from "react";
 
 import { isElectron } from "../../env";
+import { useConnectedComputerCapability } from "../../environments/computerCapabilities";
 import { readLocalApi } from "../../localApi";
 import {
   pullRequestActionMutationOptions,
@@ -292,7 +293,7 @@ export function ComposerPullRequestRow({
         pullRequest={pullRequest}
         read={read}
         chip={row.chip}
-        checksUrl={pullRequestChecksUrl(row.url)}
+        checksUrl={pullRequestChecksUrl(row.url, read.detail?.provider)}
         autoMergeMutation={autoMergeMutation}
       />
       <button
@@ -496,6 +497,10 @@ function ComposerPullRequestChecksPopover({
   readonly onOpenExternal: () => void;
 }) {
   const { detail } = read;
+  const gitLabPullRequestAutomation = useConnectedComputerCapability(
+    pullRequest.environmentId,
+    "gitLabPullRequestAutomation",
+  );
   const notice = composerPullRequestChecksNotice({
     detail,
     failed: read.error !== null,
@@ -546,10 +551,11 @@ function ComposerPullRequestChecksPopover({
           pullRequest={pullRequest}
           detail={detail}
           action={autoMergeMutation}
+          gitLabPullRequestAutomation={gitLabPullRequestAutomation}
           onOpenExternal={onOpenExternal}
         />
       ) : null}
-      {composerAutoFixOffered(detail) ? (
+      {composerAutoFixOffered(detail, { gitLabPullRequestAutomation }) ? (
         <ComposerPullRequestThreadSwitch
           checked={pullRequest.autoFix.checked}
           onCheckedChange={pullRequest.autoFix.onChange}
@@ -593,11 +599,13 @@ function ComposerPullRequestAutoMergeSection({
   pullRequest,
   detail,
   action,
+  gitLabPullRequestAutomation,
   onOpenExternal,
 }: {
   readonly pullRequest: ComposerPullRequest;
   readonly detail: PullRequestDetail;
   readonly action: ComposerAutoMergeMutation;
+  readonly gitLabPullRequestAutomation: boolean;
   readonly onOpenExternal: () => void;
 }) {
   const [rememberedMergeMethod] = useRememberedMergeMethod(detail.provider, detail.repository);
@@ -613,6 +621,7 @@ function ComposerPullRequestAutoMergeSection({
     unpushedCommits: pullRequest.unpushedCommits,
     pushedHead: pullRequest.pushedHead,
     pendingAction: action.pendingAction,
+    gitLabPullRequestAutomation,
     now: openedAt,
   });
   const pendingLabel = composerAutoMergePendingLabel({

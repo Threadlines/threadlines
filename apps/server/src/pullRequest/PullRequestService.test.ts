@@ -446,20 +446,25 @@ describe("PullRequestService.list", () => {
           processOutput(
             input.args[1] === "user"
               ? JSON.stringify({ username: "octocat" })
-              : JSON.stringify([
-                  {
-                    iid: 7,
-                    title: "Tidy the toolbox",
-                    web_url: "https://gitlab.com/acme/platform/tools/-/merge_requests/7",
-                    author: { id: 3, username: "octocat" },
-                    source_branch: "feature/tidy",
-                    target_branch: "main",
-                    state: "opened",
-                    created_at: "2026-08-30T10:00:00Z",
-                    updated_at: "2026-08-31T10:00:00Z",
-                    reviewers: [{ id: 9, username: "hubot" }],
-                  },
-                ]),
+              : input.args[1]?.startsWith("projects/acme%2Fplatform%2Ftools?")
+                ? JSON.stringify({
+                    default_branch: "main",
+                    permissions: { project_access: { access_level: 30 } },
+                  })
+                : JSON.stringify([
+                    {
+                      iid: 7,
+                      title: "Tidy the toolbox",
+                      web_url: "https://gitlab.com/acme/platform/tools/-/merge_requests/7",
+                      author: { id: 3, username: "octocat" },
+                      source_branch: "feature/tidy",
+                      target_branch: "main",
+                      state: "opened",
+                      created_at: "2026-08-30T10:00:00Z",
+                      updated_at: "2026-08-31T10:00:00Z",
+                      reviewers: [{ id: 9, username: "hubot" }],
+                    },
+                  ]),
           ),
         ),
       );
@@ -473,8 +478,9 @@ describe("PullRequestService.list", () => {
           entry.repository,
           entry.number,
           entry.viewerIsAuthor,
+          entry.viewerCanWrite,
         ]),
-        [["gitlab", "acme/platform/tools", 7, true]],
+        [["gitlab", "acme/platform/tools", 7, true, true]],
       );
       assert.deepStrictEqual(result.errors, []);
       // The nested group path travels whole, encoded as one path segment.
@@ -487,6 +493,7 @@ describe("PullRequestService.list", () => {
             "api",
             "projects/acme%2Fplatform%2Ftools/merge_requests?state=opened&order_by=updated_at&sort=desc&per_page=50",
           ],
+          ["api", "projects/acme%2Fplatform%2Ftools?license=false"],
         ],
       );
       // `gh` is never reached for a project on another host.

@@ -47,9 +47,19 @@ const GitLabUserSchema = Schema.Struct({
 });
 
 const GitLabPipelineSchema = Schema.Struct({
+  id: Schema.optional(Schema.NullOr(Schema.Int)),
   status: Schema.optional(Schema.NullOr(Schema.String)),
   web_url: Schema.optional(Schema.NullOr(Schema.String)),
   source: Schema.optional(Schema.NullOr(Schema.String)),
+});
+
+const GitLabPipelineJobSchema = Schema.Struct({
+  id: Schema.Int,
+  name: TrimmedNonEmptyString,
+  stage: Schema.optional(Schema.NullOr(Schema.String)),
+  status: Schema.optional(Schema.NullOr(Schema.String)),
+  allow_failure: Schema.optional(Schema.NullOr(Schema.Boolean)),
+  web_url: Schema.optional(Schema.NullOr(Schema.String)),
 });
 
 const GitLabMergeRequestSchema = Schema.Struct({
@@ -60,6 +70,9 @@ const GitLabMergeRequestSchema = Schema.Struct({
   author: Schema.optional(Schema.NullOr(GitLabUserSchema)),
   source_branch: TrimmedNonEmptyString,
   target_branch: TrimmedNonEmptyString,
+  source_project_id: Schema.optional(Schema.NullOr(Schema.Int)),
+  target_project_id: Schema.optional(Schema.NullOr(Schema.Int)),
+  sha: Schema.optional(Schema.NullOr(Schema.String)),
   state: Schema.optional(Schema.NullOr(Schema.String)),
   draft: Schema.optional(Schema.NullOr(Schema.Boolean)),
   work_in_progress: Schema.optional(Schema.NullOr(Schema.Boolean)),
@@ -110,6 +123,13 @@ const GitLabNoteSchema = Schema.Struct({
   /** True for notes GitLab writes itself ("assigned to…"), which are events, not remarks. */
   system: Schema.optional(Schema.NullOr(Schema.Boolean)),
   type: Schema.optional(Schema.NullOr(Schema.String)),
+  position: Schema.optional(
+    Schema.NullOr(
+      Schema.Struct({
+        position_type: Schema.optional(Schema.NullOr(Schema.String)),
+      }),
+    ),
+  ),
 });
 
 /**
@@ -214,11 +234,14 @@ export interface GitLabMergeRequestRow {
   readonly mergeability: PullRequestMergeability;
   readonly createdAt: string;
   readonly updatedAt: string;
+  readonly settledAt?: string | null;
   readonly reviewRequestedLogins: ReadonlyArray<string>;
   readonly labels: ReadonlyArray<PullRequestLabel>;
   readonly checksState?: PullRequestChecksState;
   /** Absent where GitLab named neither auto-merge field, which is not "off". */
   readonly autoMergeEnabled?: boolean;
+  /** True when `source_project_id !== target_project_id`, false when equal, undefined if omitted. */
+  readonly isCrossRepository?: boolean;
 }
 
 /** The three revisions a positioned comment is written against. */
@@ -233,6 +256,10 @@ export interface GitLabMergeRequestDetailRow extends GitLabMergeRequestRow {
   readonly changedFiles: number;
   readonly mergedAt: string | null;
   readonly closedAt: string | null;
+  /** Head commit SHA from `diff_refs.head_sha` or top-level `sha`. */
+  readonly headSha?: string;
+  /** Head pipeline ID, when present, so per-job check status can be queried. */
+  readonly headPipelineId: number | null;
   /** Requested reviewers, keyed by the numeric id a reviewer write takes. */
   readonly reviewers: ReadonlyArray<{
     readonly id: string;
@@ -246,6 +273,29 @@ export interface GitLabMergeRequestDetailRow extends GitLabMergeRequestRow {
   readonly mergeGate?: PullRequestMergeGate;
   /** Null on a merge request with no revisions to place a comment against. */
   readonly diffRefs: GitLabDiffRefs | null;
+}
+
+export interface GitLabPipelineJobEntry {
+  readonly id: number;
+  readonly name: string;
+  readonly status: PullRequestCheckStatus;
+  readonly description: string | null;
+  readonly url: string | null;
+}
+
+export interface GitLabPipelineJobsPage {
+  readonly entries: ReadonlyArray<GitLabPipelineJobEntry>;
+  readonly rawCount: number;
+}
+
+export interface GitLabNotesPage {
+  readonly comments: ReadonlyArray<PullRequestComment>;
+  readonly rawCount: number;
+}
+
+export interface GitLabDiscussionsPage {
+  readonly threads: ReadonlyArray<PullRequestReviewThread>;
+  readonly rawCount: number;
 }
 
 function trimmed(value: string | null | undefined): string | null {
@@ -294,15 +344,32 @@ function toMergeability(
 }
 
 /**
- * The one hold the gate takes from GitLab: a project that merges by
- * fast-forward or semi-linear history will not merge a branch its target has
- * moved past until it is rebased. Its other statuses say nothing here, and the
- * merge itself still refuses what GitLab will not take.
+ * Maps GitLab 15.6+ `detailed_merge_status` onto the shared merge gate:
+ * `"mergeable"` -> `"clear"`, `"need_rebase"` -> `"behind"`, policy/approval
+ * blockers -> `"blocked"`, and transient checking/CI/draft/conflict states ->
+ * `undefined` so more specific check, draft, or conflict reasons apply.
  */
 function toMergeGate(
   raw: Schema.Schema.Type<typeof GitLabMergeRequestSchema>,
 ): PullRequestMergeGate | undefined {
-  return raw.detailed_merge_status?.trim().toLowerCase() === "need_rebase" ? "behind" : undefined;
+  switch (raw.detailed_merge_status?.trim().toLowerCase()) {
+    case "mergeable":
+      return "clear";
+    case "need_rebase":
+      return "behind";
+    case "not_approved":
+    case "discussions_not_resolved":
+    case "blocked_status":
+    case "approvals_syncing":
+    case "requested_changes":
+    case "external_status_checks":
+    case "jira_association_missing":
+    case "commits_status":
+    case "title_regex":
+      return "blocked";
+    default:
+      return undefined;
+  }
 }
 
 /** GitLab reports label names only, so there is no colour to carry. */
@@ -379,11 +446,22 @@ function toChecksState(
 }
 
 function toRow(raw: Schema.Schema.Type<typeof GitLabMergeRequestSchema>): GitLabMergeRequestRow {
+  const state = toState(raw);
   const checksState = toChecksState(raw);
   const autoMergeEnabled =
     raw.merge_when_pipeline_succeeds == null && raw.auto_merge_enabled == null
       ? undefined
       : raw.merge_when_pipeline_succeeds === true || raw.auto_merge_enabled === true;
+  const settledAt =
+    state === "merged"
+      ? trimmed(raw.merged_at)
+      : state === "closed"
+        ? trimmed(raw.closed_at)
+        : null;
+  const isCrossRepository =
+    typeof raw.source_project_id === "number" && typeof raw.target_project_id === "number"
+      ? raw.source_project_id !== raw.target_project_id
+      : undefined;
   return {
     number: raw.iid,
     title: raw.title,
@@ -391,11 +469,12 @@ function toRow(raw: Schema.Schema.Type<typeof GitLabMergeRequestSchema>): GitLab
     author: toActor(raw.author),
     headBranch: raw.source_branch,
     baseBranch: raw.target_branch,
-    state: toState(raw),
+    state,
     isDraft: raw.draft === true || raw.work_in_progress === true,
     mergeability: toMergeability(raw),
     createdAt: raw.created_at,
     updatedAt: raw.updated_at,
+    ...(settledAt !== null ? { settledAt } : {}),
     reviewRequestedLogins: (raw.reviewers ?? []).flatMap((reviewer) => {
       const login = trimmed(reviewer.username);
       return login === null ? [] : [login];
@@ -403,6 +482,7 @@ function toRow(raw: Schema.Schema.Type<typeof GitLabMergeRequestSchema>): GitLab
     labels: toLabels(raw.labels),
     ...(checksState === undefined ? {} : { checksState }),
     ...(autoMergeEnabled === undefined ? {} : { autoMergeEnabled }),
+    ...(isCrossRepository === undefined ? {} : { isCrossRepository }),
   };
 }
 
@@ -421,12 +501,19 @@ function toDetailRow(
   raw: Schema.Schema.Type<typeof GitLabMergeRequestSchema>,
 ): GitLabMergeRequestDetailRow {
   const mergeGate = toMergeGate(raw);
+  const diffRefs = toDiffRefs(raw);
+  const headSha = diffRefs?.headSha ?? trimmed(raw.sha);
   return {
     ...toRow(raw),
     body: raw.description ?? "",
     changedFiles: toChangedFiles(raw.changes_count),
     mergedAt: trimmed(raw.merged_at),
     closedAt: trimmed(raw.closed_at),
+    ...(headSha === null ? {} : { headSha }),
+    headPipelineId:
+      typeof raw.head_pipeline?.id === "number" && raw.head_pipeline.id > 0
+        ? raw.head_pipeline.id
+        : null,
     reviewers: (raw.reviewers ?? []).flatMap((reviewer) => {
       const actor = toActor(reviewer);
       return actor === null || reviewer.id == null
@@ -436,13 +523,14 @@ function toDetailRow(
     checks: toChecks(raw),
     behindBy: raw.diverged_commits_count ?? null,
     ...(mergeGate === undefined ? {} : { mergeGate }),
-    diffRefs: toDiffRefs(raw),
+    diffRefs,
   };
 }
 
 const decodeUnknownList = decodeJsonResult(Schema.Array(Schema.Unknown));
 const decodeMergeRequestEntry = Schema.decodeUnknownExit(GitLabMergeRequestSchema);
 const decodeMergeRequest = decodeJsonResult(GitLabMergeRequestSchema);
+const decodePipelineJobEntry = Schema.decodeUnknownExit(GitLabPipelineJobSchema);
 const decodeNoteEntry = Schema.decodeUnknownExit(GitLabNoteSchema);
 const decodeDiscussionEntry = Schema.decodeUnknownExit(GitLabDiscussionSchema);
 const decodeCommitEntry = Schema.decodeUnknownExit(GitLabCommitSchema);
@@ -563,13 +651,85 @@ export function decodeGitLabProjectJson(
 }
 
 /**
- * The conversation. System notes are GitLab's own activity entries, and a
- * `DiffNote` opens a line discussion, which the Code tab reads separately.
+ * Decodes one page of GitLab pipeline jobs. Jobs with `allow_failure: true`
+ * that failed or were canceled map to `"skipped"` so optional jobs never block
+ * auto-merge or trigger autonomous fix turns.
  */
-export function decodeGitLabNotesJson(
+export function decodeGitLabPipelineJobsPageJson(
+  raw: string,
+): Result.Result<GitLabPipelineJobsPage, DecodeFailure> {
+  const payload = decodeUnknownList(raw);
+  if (!Result.isSuccess(payload)) {
+    return Result.fail(payload.failure);
+  }
+  const entries: GitLabPipelineJobEntry[] = [];
+  for (const entry of payload.success) {
+    const decoded = decodePipelineJobEntry(entry);
+    if (Exit.isFailure(decoded)) {
+      continue;
+    }
+    const job = decoded.value;
+    const rawStatus = toPipelineStatus(job.status);
+    const status: PullRequestCheckStatus =
+      job.allow_failure === true && rawStatus === "failure" ? "skipped" : rawStatus;
+    entries.push({
+      id: job.id,
+      name: job.name,
+      status,
+      description: trimmed(job.stage),
+      url: trimmed(job.web_url),
+    });
+  }
+  return Result.succeed({ entries, rawCount: payload.success.length });
+}
+
+/**
+ * Deduplicates retried GitLab pipeline jobs by name (keeping the latest retry
+ * with the highest job id). If the head pipeline failed but none of the fetched
+ * jobs is failing (for example, a failed job sat beyond the page cap or a
+ * downstream bridge job failed), retains the pipeline-level failure check so
+ * auto-fix still sees the failure.
+ */
+export function mergeGitLabPipelineChecks(input: {
+  readonly jobs: ReadonlyArray<GitLabPipelineJobEntry>;
+  readonly headPipelineCheck: PullRequestCheck | null;
+}): ReadonlyArray<PullRequestCheck> {
+  const latestByName = new Map<string, GitLabPipelineJobEntry>();
+  for (const job of input.jobs) {
+    const existing = latestByName.get(job.name);
+    if (existing === undefined || job.id >= existing.id) {
+      latestByName.set(job.name, job);
+    }
+  }
+  if (latestByName.size === 0) {
+    return input.headPipelineCheck === null ? [] : [input.headPipelineCheck];
+  }
+  const checks: PullRequestCheck[] = [...latestByName.values()].map((job) => ({
+    name: job.name,
+    status: job.status,
+    description: job.description,
+    url: job.url,
+  }));
+  if (
+    input.headPipelineCheck !== null &&
+    input.headPipelineCheck.status === "failure" &&
+    !checks.some((check) => check.status === "failure")
+  ) {
+    checks.push(input.headPipelineCheck);
+  }
+  return checks;
+}
+
+/**
+ * Decodes one page of merge request notes, preserving `rawCount` before
+ * filtering so callers can paginate accurately. System notes and text-diff
+ * `DiffNote` entries (which the Code tab reads via discussions) are dropped;
+ * non-text `DiffNote` comments (`file`/`image`) are kept in conversation.
+ */
+export function decodeGitLabNotesPageJson(
   raw: string,
   viewer: string | null,
-): Result.Result<ReadonlyArray<PullRequestComment>, DecodeFailure> {
+): Result.Result<GitLabNotesPage, DecodeFailure> {
   const payload = decodeUnknownList(raw);
   if (!Result.isSuccess(payload)) {
     return Result.fail(payload.failure);
@@ -587,7 +747,10 @@ export function decodeGitLabNotesJson(
       continue;
     }
     if (trimmed(note.type) === "DiffNote") {
-      continue;
+      const positionType = trimmed(note.position?.position_type)?.toLowerCase() ?? null;
+      if (positionType === null || positionType === "text") {
+        continue;
+      }
     }
     const author = toActor(note.author);
     comments.push({
@@ -603,21 +766,35 @@ export function decodeGitLabNotesJson(
       viewerIsAuthor: viewerLogin !== null && author?.login.toLowerCase() === viewerLogin,
     });
   }
+  return Result.succeed({ comments, rawCount: payload.success.length });
+}
+
+/**
+ * The conversation. System notes are GitLab's own activity entries, and a text
+ * `DiffNote` opens a line discussion, which the Code tab reads separately.
+ */
+export function decodeGitLabNotesJson(
+  raw: string,
+  viewer: string | null,
+): Result.Result<ReadonlyArray<PullRequestComment>, DecodeFailure> {
+  const page = decodeGitLabNotesPageJson(raw, viewer);
+  if (!Result.isSuccess(page)) {
+    return Result.fail(page.failure);
+  }
   // ISO timestamps sort lexicographically; the conversation reads oldest first.
   return Result.succeed(
-    comments.toSorted((left, right) => left.createdAt.localeCompare(right.createdAt)),
+    page.success.comments.toSorted((left, right) => left.createdAt.localeCompare(right.createdAt)),
   );
 }
 
 /**
- * Positioned discussions only. GitLab returns the whole conversation here,
- * including the plain notes the Summary already shows, and only a positioned
- * one belongs against a line of the diff.
+ * Decodes one page of positioned discussions, returning `rawCount` before
+ * filtering so callers can paginate accurately.
  */
-export function decodeGitLabDiscussionsJson(
+export function decodeGitLabDiscussionsPageJson(
   raw: string,
   viewer: string | null,
-): Result.Result<ReadonlyArray<PullRequestReviewThread>, DecodeFailure> {
+): Result.Result<GitLabDiscussionsPage, DecodeFailure> {
   const payload = decodeUnknownList(raw);
   if (!Result.isSuccess(payload)) {
     return Result.fail(payload.failure);
@@ -666,7 +843,20 @@ export function decodeGitLabDiscussionsJson(
       }),
     });
   }
-  return Result.succeed(threads);
+  return Result.succeed({ threads, rawCount: payload.success.length });
+}
+
+/**
+ * Positioned discussions only. GitLab returns the whole conversation here,
+ * including the plain notes the Summary already shows, and only a positioned
+ * one belongs against a line of the diff.
+ */
+export function decodeGitLabDiscussionsJson(
+  raw: string,
+  viewer: string | null,
+): Result.Result<ReadonlyArray<PullRequestReviewThread>, DecodeFailure> {
+  const page = decodeGitLabDiscussionsPageJson(raw, viewer);
+  return Result.isSuccess(page) ? Result.succeed(page.success.threads) : Result.fail(page.failure);
 }
 
 export function decodeGitLabCommitsJson(
@@ -1144,4 +1334,31 @@ export function buildGitLabGraphQlRequestJson(input: {
   readonly variables: Readonly<Record<string, string>>;
 }): string {
   return encodeGraphQlRequest({ query: input.query, variables: { ...input.variables } });
+}
+
+const GitLabMergeRequestMergeSchema = Schema.Struct({
+  sha: Schema.String,
+  squash: Schema.optionalKey(Schema.Boolean),
+  should_remove_source_branch: Schema.optionalKey(Schema.Boolean),
+});
+const encodeMergeRequestMerge = Schema.encodeSync(
+  Schema.fromJsonString(GitLabMergeRequestMergeSchema),
+);
+
+/**
+ * SHA-guarded REST merge payload (`PUT /projects/:id/merge_requests/:iid/merge`)
+ * so GitLab returns HTTP 409 if a newer commit arrived after checks were read.
+ */
+export function buildGitLabMergeJson(input: {
+  readonly sha: string;
+  readonly squash?: boolean;
+  readonly shouldRemoveSourceBranch?: boolean;
+}): string {
+  return encodeMergeRequestMerge({
+    sha: input.sha,
+    ...(input.squash === undefined ? {} : { squash: input.squash }),
+    ...(input.shouldRemoveSourceBranch === undefined
+      ? {}
+      : { should_remove_source_branch: input.shouldRemoveSourceBranch }),
+  });
 }

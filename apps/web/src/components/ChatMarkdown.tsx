@@ -87,10 +87,11 @@ import {
   PullRequestHoverCard,
   PullRequestLinkRead,
   useAllowedGitHubHosts,
+  useAllowedGitLabHosts,
   usePullRequestChip,
 } from "./pull-requests/PullRequestHoverCard";
 import { pullRequestBadgeTone } from "./pull-requests/pullRequests.logic";
-import { parsePullRequestUrl } from "@threadlines/shared/sourceControl";
+import { parseGitLabMergeRequestUrl, parsePullRequestUrl } from "@threadlines/shared/sourceControl";
 import { isPlaceLinkHref } from "@threadlines/shared/placeHref";
 import { isBrowserPanelHref } from "./browser/openInBrowserPanel";
 import {
@@ -835,6 +836,7 @@ const InsideMarkdownLinkContext = createContext(false);
 function MarkdownAnchor({ node: _node, href, children, ...props }: MarkdownRendererProps<"a">) {
   const documentContext = useContext(MarkdownDocumentContext);
   const allowedGitHubHosts = useAllowedGitHubHosts();
+  const allowedGitLabHosts = useAllowedGitLabHosts();
   const { cwd, threadRef, searchHighlightQuery, markdownFileLinkMetaByHref } = documentContext;
   if (href && isPlaceLinkHref(href)) {
     return (
@@ -856,10 +858,14 @@ function MarkdownAnchor({ node: _node, href, children, ...props }: MarkdownRende
     : null;
   if (!fileLinkMeta) {
     const pullRequest = href
-      ? parsePullRequestUrl(
+      ? (parsePullRequestUrl(
           href,
           allowedGitHubHosts ? { allowedHosts: allowedGitHubHosts } : undefined,
-        )
+        ) ??
+        parseGitLabMergeRequestUrl(
+          href,
+          allowedGitLabHosts ? { allowedHosts: allowedGitLabHosts } : undefined,
+        ))
       : null;
     if (href && pullRequest) {
       const label = pullRequestLinkLabel(markdownChildrenText(children), href);

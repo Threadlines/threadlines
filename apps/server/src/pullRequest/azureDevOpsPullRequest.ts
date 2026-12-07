@@ -251,7 +251,7 @@ function organizationFromUrl(value: string | null | undefined): string | null {
     const parsed = new URL(raw);
     const hostname = parsed.hostname.toLowerCase();
     if (hostname === "dev.azure.com") {
-      const firstSegment = parsed.pathname.split("/").filter((segment) => segment.length > 0)[0];
+      const firstSegment = parsed.pathname.split("/").find((segment) => segment.length > 0);
       return firstSegment ? trimmed(safeDecodeSegment(firstSegment)) : null;
     }
     if (hostname.endsWith(".visualstudio.com") && hostname !== "vs-ssh.visualstudio.com") {

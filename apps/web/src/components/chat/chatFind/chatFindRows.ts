@@ -24,6 +24,7 @@ export interface ChatFindRowContext {
   readonly visualizations: boolean;
   readonly sideAnswerRequests: { has(requestId: NonNullable<ChatMessage["requestId"]>): boolean };
   readonly allowedPullRequestHosts?: ReadonlySet<string> | undefined;
+  readonly allowedGitLabHosts?: ReadonlySet<string> | undefined;
 }
 
 const blocksCache = new WeakMap<object, { readonly key: string; readonly blocks: string[] }>();
@@ -62,6 +63,7 @@ function messageBlocks(
           isStreaming: streaming,
           visualizations: context.visualizations,
           allowedPullRequestHosts: context.allowedPullRequestHosts,
+          allowedGitLabHosts: context.allowedGitLabHosts,
         }),
       );
     }
@@ -89,6 +91,7 @@ function messageBlocks(
           isStreaming: false,
           visualizations: false,
           allowedPullRequestHosts: context.allowedPullRequestHosts,
+          allowedGitLabHosts: context.allowedGitLabHosts,
         }),
       );
     case "outside-message":
@@ -103,6 +106,7 @@ function messageBlocks(
           isStreaming: false,
           visualizations: false,
           allowedPullRequestHosts: context.allowedPullRequestHosts,
+          allowedGitLabHosts: context.allowedGitLabHosts,
         }),
       );
     case "thread-message":
@@ -115,6 +119,7 @@ function messageBlocks(
           isStreaming: false,
           visualizations: false,
           allowedPullRequestHosts: context.allowedPullRequestHosts,
+          allowedGitLabHosts: context.allowedGitLabHosts,
         }),
       );
     case "invite": {
@@ -132,7 +137,10 @@ export function chatFindContextKey(context: ChatFindRowContext): string {
   const hosts = context.allowedPullRequestHosts
     ? [...context.allowedPullRequestHosts].toSorted().join(",")
     : "";
-  return `${context.cwd ?? ""}|${context.visualizations}|${skillsKey(context.skills)}|${hosts}`;
+  const gitlabHosts = context.allowedGitLabHosts
+    ? [...context.allowedGitLabHosts].toSorted().join(",")
+    : "";
+  return `${context.cwd ?? ""}|${context.visualizations}|${skillsKey(context.skills)}|${hosts}|${gitlabHosts}`;
 }
 
 /**

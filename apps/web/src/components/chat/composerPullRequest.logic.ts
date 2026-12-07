@@ -14,6 +14,7 @@ import type {
   PullRequestDetail,
   PullRequestMergeMethod,
   PullRequestState,
+  SourceControlProviderKind,
 } from "@threadlines/contracts";
 import {
   resolvePullRequestAutoMergeStep,
@@ -28,6 +29,7 @@ import {
 import {
   canAttemptPullRequestWrite,
   hasConfirmedPullRequestWriteAccess,
+  parseGitLabMergeRequestUrl,
 } from "@threadlines/shared/sourceControl";
 
 import { getThreadInFlightStatus } from "../../lib/threadSort";
@@ -336,6 +338,8 @@ export function composerAutoMergeControl(
     readonly threadAutoMerge: PullRequestMergeMethod | null;
     /** A host-side auto-merge write still in flight from this row. */
     readonly pendingAction?: ComposerPendingAutoMergeAction | null;
+    /** Whether the connected server supports GitLab PR/MR automation. */
+    readonly gitLabPullRequestAutomation?: boolean;
   },
 ): ComposerAutoMergeControl {
   const { detail } = input;
@@ -376,7 +380,10 @@ export function composerAutoMergeControl(
   if (hostCanArm && hostBlock === null) {
     return { kind: "toggle", checked: false };
   }
-  if (detail.provider === "github" && detail.capabilities.actions.includes("merge")) {
+  const supportsServerAutoMerge =
+    detail.provider === "github" ||
+    (detail.provider === "gitlab" && input.gitLabPullRequestAutomation === true);
+  if (supportsServerAutoMerge && detail.capabilities.actions.includes("merge")) {
     if (!hasConfirmedPullRequestWriteAccess(detail.viewer)) {
       return { kind: "unavailable", reason: "Write access could not be confirmed" };
     }
@@ -491,16 +498,30 @@ function serverAutoMergeStep(
 }
 
 /**
- * Whether the popover offers "Fix failing checks and review comments". Only
- * GitHub is watched, and only while the detail says so: until it lands there is
- * nothing to say the host is one the server can read, so the switch waits
- * rather than appearing and then vanishing.
+ * Whether the popover offers "Fix failing checks and review comments". GitHub
+ * is always watched, and GitLab is watched when the connected server advertises
+ * `gitLabPullRequestAutomation`. Until the detail lands there is nothing to say
+ * the host is one the server can read, so the switch waits rather than
+ * appearing and then vanishing.
  */
-export function composerAutoFixOffered(detail: PullRequestDetail | undefined): boolean {
-  return detail?.provider === "github";
+export function composerAutoFixOffered(
+  detail: PullRequestDetail | undefined,
+  options?: { readonly gitLabPullRequestAutomation?: boolean },
+): boolean {
+  if (detail?.provider === "github") {
+    return true;
+  }
+  return detail?.provider === "gitlab" && options?.gitLabPullRequestAutomation === true;
 }
 
-/** The host's own checks page for a pull request. */
-export function pullRequestChecksUrl(url: string): string {
-  return `${url.replace(/\/+$/u, "")}/checks`;
+/** The host's own checks or pipelines page for a change request. */
+export function pullRequestChecksUrl(url: string, provider?: SourceControlProviderKind): string {
+  const normalized = url.replace(/\/+$/u, "");
+  if (
+    provider === "gitlab" ||
+    (provider === undefined && parseGitLabMergeRequestUrl(normalized) !== null)
+  ) {
+    return `${normalized}/pipelines`;
+  }
+  return `${normalized}/checks`;
 }

@@ -10,7 +10,7 @@ import remarkRehype from "remark-rehype";
 import { unified } from "unified";
 
 import { placeIdFromHref } from "@threadlines/shared/appPlaces";
-import { parsePullRequestUrl } from "@threadlines/shared/sourceControl";
+import { parseGitLabMergeRequestUrl, parsePullRequestUrl } from "@threadlines/shared/sourceControl";
 
 import {
   buildFileLinkLabel,
@@ -139,6 +139,7 @@ interface DocumentContext {
   readonly fileLinks: MarkdownDocumentFileLinks;
   readonly collector: BlockCollector;
   readonly allowedPullRequestHosts?: ReadonlySet<string> | undefined;
+  readonly allowedGitLabHosts?: ReadonlySet<string> | undefined;
 }
 
 /**
@@ -266,12 +267,16 @@ function walkAnchor(element: HastElement, context: WalkContext) {
     return;
   }
   const pullRequest = href
-    ? parsePullRequestUrl(
+    ? (parsePullRequestUrl(
         href,
         document.allowedPullRequestHosts
           ? { allowedHosts: document.allowedPullRequestHosts }
           : undefined,
-      )
+      ) ??
+      parseGitLabMergeRequestUrl(
+        href,
+        document.allowedGitLabHosts ? { allowedHosts: document.allowedGitLabHosts } : undefined,
+      ))
     : null;
   if (href && pullRequest) {
     document.collector.add(context.block, `#${pullRequest.number}`, "chip");
@@ -368,6 +373,7 @@ export function collectMarkdownDocument(
     readonly root: object;
     readonly writtenFilePaths: readonly string[];
     readonly allowedPullRequestHosts?: ReadonlySet<string> | undefined;
+    readonly allowedGitLabHosts?: ReadonlySet<string> | undefined;
   },
 ) {
   // MarkdownBlock: math normalized, and a streaming tail drawn with its open
@@ -387,6 +393,7 @@ export function collectMarkdownDocument(
     ...(options.allowedPullRequestHosts
       ? { allowedPullRequestHosts: options.allowedPullRequestHosts }
       : {}),
+    ...(options.allowedGitLabHosts ? { allowedGitLabHosts: options.allowedGitLabHosts } : {}),
   };
   walkChildren(tree.children, { block: options.root, inlinePass: false, document });
 }

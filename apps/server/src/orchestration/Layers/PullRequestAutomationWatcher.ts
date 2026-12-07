@@ -45,8 +45,10 @@ import {
 import {
   canonicalHostFromUrl,
   changeRequestRepositoryName,
-  parsePullRequestUrl,
+  defaultSourceControlHost,
+  parseChangeRequestUrl,
   repositoryHostOf,
+  resolveChangeRequestPresentationForKind,
 } from "@threadlines/shared/sourceControl";
 import { resolveThreadWorkingCwd } from "@threadlines/shared/threadCwd";
 import * as Cause from "effect/Cause";
@@ -99,8 +101,10 @@ const MAX_IN_MOTION_MS = 30 * 60 * 1_000;
 const MAX_REST_MS = 30 * 60 * 1_000;
 const REST_SHARE_OF_IDLE_TIME = 10;
 
-/** Only GitHub answers the reads this needs; see `WRITE_ACCESS_HOSTS`. */
-const SUPPORTED_PROVIDER = "github";
+/** GitHub and GitLab answer the reads this needs; see `WRITE_ACCESS_HOSTS`. */
+function toSupportedProvider(provider: string | undefined): "github" | "gitlab" | null {
+  return provider === "github" || provider === "gitlab" ? provider : null;
+}
 
 const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
 
@@ -108,6 +112,8 @@ const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
 interface AutoFixBaseline {
   /** Check names failing when the pull request was last looked at. */
   readonly failingCheckNames: ReadonlySet<string>;
+  /** Head commit SHA when `failingCheckNames` was recorded; a new commit clears carried failures. */
+  readonly headSha: string | null;
   /** Every comment id seen, the viewer's own included. */
   readonly commentIds: ReadonlySet<string>;
   /** The last time the merge queue gave the pull request back, which is news once. */
@@ -382,6 +388,7 @@ function combineOutcomes(left: LookOutcome, right: LookOutcome): LookOutcome {
 interface SweepCandidate {
   readonly thread: OrchestrationThreadShell;
   readonly project: OrchestrationProjectShell;
+  readonly provider: "github" | "gitlab";
   readonly host: string;
   readonly repository: string;
 }
@@ -391,15 +398,19 @@ function candidateOf(
   thread: OrchestrationThreadShell,
   project: OrchestrationProjectShell,
 ): SweepCandidate | null {
-  if (project.repositoryIdentity?.provider !== SUPPORTED_PROVIDER) {
+  const provider = toSupportedProvider(project.repositoryIdentity?.provider);
+  if (provider === null) {
     return null;
   }
   const repository = changeRequestRepositoryName(project.repositoryIdentity);
   if (repository === null) {
     return null;
   }
-  const host = repositoryHostOf(project.repositoryIdentity) ?? "github.com";
-  return { thread, project, host, repository };
+  const host =
+    repositoryHostOf(project.repositoryIdentity) ??
+    defaultSourceControlHost(provider) ??
+    "github.com";
+  return { thread, project, provider, host, repository };
 }
 
 /** Where the thread's agent works, which is where its unpushed commits are. */
@@ -453,8 +464,9 @@ function landingAfterMerge(detail: PullRequestDetail | null): "merged" | "queued
   }
   if (
     detail?.state === "open" &&
-    detail.mergeQueue !== undefined &&
-    (detail.mergeQueue.position !== null || detail.autoMergeEnabled === true)
+    ((detail.mergeQueue !== undefined &&
+      (detail.mergeQueue.position !== null || detail.autoMergeEnabled === true)) ||
+      (detail.provider === "gitlab" && detail.autoMergeEnabled === true))
   ) {
     return "queued";
   }
@@ -893,6 +905,7 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
                 number,
                 action: "merge",
                 ...(mergeMethod === undefined ? {} : { mergeMethod }),
+                ...(detail.headSha === undefined ? {} : { expectedHeadSha: detail.headSha }),
               }),
             );
           }),
@@ -900,16 +913,44 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
         if (outcome === null) {
           return false;
         }
+        const afterDetail =
+          Exit.isSuccess(outcome) && outcome.value.state === "merged"
+            ? null
+            : yield* attempt(
+                "detail-read",
+                thread.id,
+                pullRequestService.detail({ ...input.reference, force: true }),
+              );
         const landing =
           Exit.isSuccess(outcome) && outcome.value.state === "merged"
             ? "merged"
-            : landingAfterMerge(
-                yield* attempt(
-                  "detail-read",
-                  thread.id,
-                  pullRequestService.detail({ ...input.reference, force: true }),
-                ),
-              );
+            : landingAfterMerge(afterDetail);
+        const failure = Exit.isFailure(outcome) ? Cause.squash(outcome.cause) : null;
+        const failureText = isPullRequestServiceError(failure)
+          ? failure.detail
+          : failure instanceof Error
+            ? failure.message
+            : "";
+        // If a newer commit landed while the merge was in flight (or GitLab
+        // rejected HTTP 409 for a stale head SHA), keep auto-merge armed so
+        // the next poll evaluates the new commit instead of silently disarming.
+        const headChangedWhileMerging =
+          landing === null &&
+          afterDetail?.state === "open" &&
+          ((detail.headSha !== undefined &&
+            afterDetail.headSha !== undefined &&
+            afterDetail.headSha !== detail.headSha) ||
+            (detail.provider === "gitlab" && /\b409\b|sha does not match/iu.test(failureText)));
+        if (headChangedWhileMerging) {
+          yield* Effect.logInfo("pull-request.auto-merge.head-changed", {
+            threadId: thread.id,
+            number,
+            previousHeadSha: detail.headSha,
+            currentHeadSha: afterDetail?.headSha,
+          });
+          yield* keepInMotion(thread.id, yield* Clock.currentTimeMillis);
+          return false;
+        }
         // A merge settles the pull request, so its fixing switch goes too.
         yield* landing === "merged"
           ? disarmSettled(thread, number, input.holders)
@@ -938,12 +979,8 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
           });
           return false;
         }
-        const failure = Exit.isFailure(outcome) ? Cause.squash(outcome.cause) : null;
-        const reason = isPullRequestServiceError(failure)
-          ? failure.detail
-          : failure instanceof Error
-            ? failure.message
-            : "GitHub did not merge it";
+        const hostName = resolveChangeRequestPresentationForKind(detail.provider).providerName;
+        const reason = failureText.length > 0 ? failureText : `${hostName} did not merge it`;
         yield* Effect.logWarning("pull-request.auto-merge.merge-failed", {
           threadId: thread.id,
           number,
@@ -1064,12 +1101,13 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
           });
           return;
         }
+        const hostName = resolveChangeRequestPresentationForKind(detail.provider).providerName;
         const failure = Cause.squash(outcome.cause);
         const reason = isPullRequestServiceError(failure)
           ? failure.detail
           : failure instanceof Error
             ? failure.message
-            : "GitHub did not take it back into the queue";
+            : `${hostName} did not take it back into the queue`;
         yield* Effect.logWarning("pull-request.auto-fix.requeue-failed", {
           threadId: thread.id,
           number,
@@ -1264,8 +1302,9 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
           const linked = watch.holders.linked && armed.delete(fixSwitchKey(thread.id, number));
           return [own || linked, armed];
         });
+        const headSha = detail.headSha ?? null;
         const baseline = freshlyArmed
-          ? { failingCheckNames: new Set<string>(), commentIds, queueRemovalId: null }
+          ? { failingCheckNames: new Set<string>(), headSha, commentIds, queueRemovalId: null }
           : (yield* Ref.get(baselinesRef)).get(key);
 
         // First sight of this pull request since the server started. Record it
@@ -1274,6 +1313,7 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
           yield* Ref.update(baselinesRef, (map) =>
             map.set(key, {
               failingCheckNames: currentFailing,
+              headSha,
               commentIds,
               queueRemovalId: queueRemoval?.id ?? null,
             }),
@@ -1281,11 +1321,14 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
           return "watching";
         }
 
-        // A check that has stopped failing leaves the baseline, so the same check
-        // failing again after a push is news again.
-        const carriedFailing = new Set(
-          [...baseline.failingCheckNames].filter((name) => currentFailing.has(name)),
-        );
+        // A check that stopped failing or belongs to a previous head commit
+        // leaves the baseline, so the same check failing again after a push is
+        // news again even when it failed quickly before an intermediate poll.
+        const sameHead =
+          baseline.headSha === null || headSha === null || baseline.headSha === headSha;
+        const carriedFailing = sameHead
+          ? new Set([...baseline.failingCheckNames].filter((name) => currentFailing.has(name)))
+          : new Set<string>();
         // A rollup still running is not a verdict: wait for it rather than send
         // the agent after a check that may pass on its own.
         const newlyFailing: PullRequestAutoFixCheck[] =
@@ -1316,6 +1359,7 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
               ? { kind: "unknown", branch: detail.headBranch }
               : null;
         const text = buildPullRequestAutoFixPrompt({
+          provider: detail.provider,
           number,
           repository,
           failingChecks: newlyFailing,
@@ -1336,7 +1380,12 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
           // Nothing new. Keep the checks that are still failing, and remember
           // every remark, the viewer's own included, so none of them fires later.
           yield* Ref.update(baselinesRef, (map) =>
-            map.set(key, { failingCheckNames: carriedFailing, commentIds, queueRemovalId }),
+            map.set(key, {
+              failingCheckNames: carriedFailing,
+              headSha,
+              commentIds,
+              queueRemovalId,
+            }),
           );
           return "watching";
         }
@@ -1402,6 +1451,7 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
         yield* Ref.update(baselinesRef, (map) =>
           map.set(key, {
             failingCheckNames: newlyFailing.length > 0 ? currentFailing : carriedFailing,
+            headSha,
             commentIds,
             queueRemovalId,
           }),
@@ -1607,7 +1657,10 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
           force: true,
         } as const;
         const linkedHost = canonicalHostFromUrl(linked.url);
-        const linkedParsed = parsePullRequestUrl(linked.url, { allowedHosts });
+        const linkedParsed = parseChangeRequestUrl(linked.url, {
+          provider: candidate.provider,
+          allowedHosts,
+        });
         // The one that was linked: still at the address stored then, or, where
         // the host has since renamed the repository and moved its address on
         // the same host, still in the repository it was matched to. A project

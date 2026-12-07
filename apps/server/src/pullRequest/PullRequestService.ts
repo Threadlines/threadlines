@@ -109,10 +109,10 @@ const LOOKUP_SHARED_TTL = Duration.seconds(30);
 const LOOKUP_CACHE_CAPACITY = 2_000;
 /**
  * The hosts whose list rows say whether the viewer may push. Every host can be
- * asked, but only GitHub's answer is one the page has been built against, and a
- * row from a host we do not ask says nothing rather than guessing.
+ * asked, but only GitHub and GitLab answers are wired through listing/automation
+ * write-access checks; other hosts omit the flag rather than guessing.
  */
-const WRITE_ACCESS_HOSTS: ReadonlySet<SourceControlProviderKind> = new Set(["github"]);
+const WRITE_ACCESS_HOSTS: ReadonlySet<SourceControlProviderKind> = new Set(["github", "gitlab"]);
 
 /** The one thing a caller can get wrong that is not the host's fault. */
 const FOREIGN_PULL_REQUEST_DETAIL = "Pull request is not in this workspace.";
@@ -819,12 +819,11 @@ export const make = Effect.fn("makePullRequestService")(function* () {
 
   /**
    * The signed-in login, which is what the viewer flags compare against. A host
-   * we cannot read leaves the viewer unknown rather than failing the listing.
+   * we cannot read leaves the viewer unknown rather than failing the listing,
+   * and uses a short negative TTL so transient CLI blips do not stay sticky.
    */
-  const viewerCache = yield* Cache.make({
-    capacity: VIEWER_CACHE_CAPACITY,
-    timeToLive: VIEWER_CACHE_TTL,
-    lookup: (key: string) =>
+  const viewerCache = yield* Cache.makeWith<string, string | null>(
+    (key) =>
       Effect.suspend(() => {
         const { provider, host, cwd } = parseViewerCacheKey(key);
         const providerApi = registry.get(provider);
@@ -832,7 +831,14 @@ export const make = Effect.fn("makePullRequestService")(function* () {
           ? Effect.succeed<string | null>(null)
           : providerApi.getViewer({ cwd, host }).pipe(Effect.catch(() => Effect.succeed(null)));
       }),
-  });
+    {
+      capacity: VIEWER_CACHE_CAPACITY,
+      timeToLive: Exit.match({
+        onSuccess: (viewer) => (viewer === null ? Duration.seconds(5) : VIEWER_CACHE_TTL),
+        onFailure: () => Duration.zero,
+      }),
+    },
+  );
 
   const readViewer = (project: PullRequestProject) =>
     Cache.get(viewerCache, viewerCacheKey(project.provider, project.host, project.workspaceRoot));
@@ -1972,6 +1978,9 @@ export const make = Effect.fn("makePullRequestService")(function* () {
             ...(mergeMethod === undefined ? {} : { mergeMethod }),
             ...(input.updateMethod === undefined ? {} : { updateMethod: input.updateMethod }),
             ...(input.deleteBranch === undefined ? {} : { deleteBranch: input.deleteBranch }),
+            ...(input.expectedHeadSha === undefined
+              ? {}
+              : { expectedHeadSha: input.expectedHeadSha }),
           })
           .pipe(Effect.mapError(asServiceError("runAction")));
 
