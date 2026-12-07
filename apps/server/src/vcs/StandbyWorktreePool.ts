@@ -527,6 +527,33 @@ export const makeStandbyWorktreePool = (options?: StandbyWorktreePoolOptions) =>
               {
                 settings,
                 repoRoot,
+                resolveMainCheckoutPath: (candidateCwd) =>
+                  git
+                    .execute({
+                      operation: "StandbyWorktreePool.eligibility.resolveMainCheckout",
+                      cwd: candidateCwd,
+                      args: ["rev-parse", "--git-common-dir"],
+                      allowNonZeroExit: true,
+                      timeoutMs: GIT_QUICK_TIMEOUT_MS,
+                    })
+                    .pipe(
+                      Effect.map((result) => {
+                        if (result.exitCode !== 0) {
+                          return null;
+                        }
+                        const raw = result.stdout.trim();
+                        if (raw.length === 0) {
+                          return null;
+                        }
+                        const resolved = NodePath.isAbsolute(raw)
+                          ? NodePath.normalize(raw)
+                          : NodePath.normalize(NodePath.resolve(candidateCwd, raw));
+                        return NodePath.basename(resolved) === ".git"
+                          ? NodePath.dirname(resolved)
+                          : null;
+                      }),
+                      Effect.catch(() => Effect.succeed(null)),
+                    ),
               },
             );
             if (effectiveSubmodules !== "none") {

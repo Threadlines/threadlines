@@ -2430,7 +2430,18 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
       details.upstreamRef,
       headContext,
     );
-    const featureBranchMode = input.featureBranch === true;
+    const settings = yield* serverSettingsService.getSettings.pipe(
+      Effect.mapError((cause) =>
+        gitManagerError("preparePullRequestDraft", "Failed to get server settings.", cause),
+      ),
+    );
+    const effectiveSourceControl = resolveEffectiveSourceControlSettings(settings, projectId);
+    const featureBranchMode =
+      input.featureBranch === true ||
+      (effectiveSourceControl.defaultBranchPushPolicy === "feature_branch" &&
+        (yield* gitCore
+          .isPushTargetingDefaultBranch(input.cwd)
+          .pipe(Effect.catch(() => Effect.succeed(details.isDefaultBranch)))));
     const readableBaseRef = yield* resolveReadableBaseRef(
       input.cwd,
       baseBranch,
@@ -2557,12 +2568,24 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
       details.upstreamRef,
       headContext,
     );
+    const settings = yield* serverSettingsService.getSettings.pipe(
+      Effect.mapError((cause) =>
+        gitManagerError("generatePullRequestDraft", "Failed to get server settings.", cause),
+      ),
+    );
+    const effectiveSourceControl = resolveEffectiveSourceControlSettings(settings, projectId);
+    const featureBranchMode =
+      input.featureBranch === true ||
+      (effectiveSourceControl.defaultBranchPushPolicy === "feature_branch" &&
+        (yield* gitCore
+          .isPushTargetingDefaultBranch(input.cwd)
+          .pipe(Effect.catch(() => Effect.succeed(details.isDefaultBranch)))));
     const readableBaseRef = yield* resolveReadableBaseRef(
       input.cwd,
       baseBranch,
       details.upstreamRef,
       headContext,
-      { preferRemote: input.featureBranch === true || branch === baseBranch },
+      { preferRemote: featureBranchMode || branch === baseBranch },
     );
 
     const rangeContext = yield* gitCore.readRangeContext(input.cwd, readableBaseRef);
@@ -2984,26 +3007,23 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
             "Force-with-lease push is only allowed on push or pull request actions without creating a new commit or branch.",
           );
         }
+        const disallowDefaultBranchPush =
+          effectiveSourceControl.defaultBranchPushPolicy === "feature_branch";
         let effectiveFeatureBranch = Boolean(input.featureBranch);
         // Enforce a project's `feature_branch` default-branch policy on the
         // server too so an older client unaware of project overrides cannot
-        // push directly to the default branch.
+        // push directly to the default branch (including a local branch
+        // tracking a remote default branch, or a non-origin default branch).
         if (
           !effectiveFeatureBranch &&
           (input.action === "push" ||
             input.action === "commit_push" ||
             input.action === "commit_push_pr" ||
             input.action === "create_pr") &&
-          effectiveSourceControl.defaultBranchPushPolicy === "feature_branch" &&
+          disallowDefaultBranchPush &&
           initialStatus.branch !== null
         ) {
-          const onDefaultBranch =
-            input.action === "create_pr"
-              ? initialStatus.isDefaultBranch
-              : yield* gitCore.statusDetailsLocal(input.cwd).pipe(
-                  Effect.map((details) => details.isDefaultBranch),
-                  Effect.catch(() => Effect.succeed(false)),
-                );
+          const onDefaultBranch = yield* gitCore.isPushTargetingDefaultBranch(input.cwd);
           if (onDefaultBranch) {
             if (input.forceWithLease !== undefined) {
               return yield* gitManagerError(
@@ -3173,8 +3193,13 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
                   gitCore.pushCurrentBranch(
                     input.cwd,
                     currentBranch,
-                    input.forceWithLease !== undefined
-                      ? { forceWithLease: input.forceWithLease }
+                    input.forceWithLease !== undefined || disallowDefaultBranchPush
+                      ? {
+                          ...(input.forceWithLease !== undefined
+                            ? { forceWithLease: input.forceWithLease }
+                            : {}),
+                          ...(disallowDefaultBranchPush ? { disallowDefaultBranchPush: true } : {}),
+                        }
                       : undefined,
                   ),
                 ),

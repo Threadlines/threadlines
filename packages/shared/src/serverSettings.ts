@@ -97,7 +97,7 @@ function mergeSourceControlProjectOverrides(
       delete next[projectId];
       continue;
     }
-    const merged: Record<string, unknown> = { ...(next[projectId] ?? {}) };
+    const merged: Record<string, unknown> = { ...next[projectId] };
     if (entryPatch.clear) {
       for (const key of entryPatch.clear) {
         delete merged[key];
@@ -285,13 +285,13 @@ export interface EffectiveSourceControlSettings {
 }
 
 export function getSourceControlProjectOverride(
-  settings: Pick<ServerSettings, "sourceControlProjectOverrides"> | null | undefined,
+  settings: Partial<Pick<ServerSettings, "sourceControlProjectOverrides">> | null | undefined,
   projectId: ProjectId | null | undefined,
 ): SourceControlProjectOverride | undefined {
   if (!settings || !projectId) {
     return undefined;
   }
-  return settings.sourceControlProjectOverrides[projectId];
+  return settings.sourceControlProjectOverrides?.[projectId];
 }
 
 export function isSourceControlProjectOverrideFieldSet(

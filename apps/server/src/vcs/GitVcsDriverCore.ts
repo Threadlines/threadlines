@@ -4001,6 +4001,89 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       });
     });
 
+  const evaluatePushTargetDefaultBranch = Effect.fn("evaluatePushTargetDefaultBranch")(
+    function* (input: {
+      readonly cwd: string;
+      readonly branch: string;
+      readonly details: GitVcsDriver.GitStatusDetails;
+      readonly reads: StatusReads;
+      readonly target: ResolvedPushTarget | null;
+      readonly probeRemoteIfUnknown: boolean;
+    }): Effect.fn.Return<
+      { readonly isDefault: false } | { readonly isDefault: true; readonly displayRef: string },
+      GitCommandError
+    > {
+      if (input.details.isDefaultBranch) {
+        return { isDefault: true, displayRef: input.branch };
+      }
+      if (!input.target) {
+        return { isDefault: false };
+      }
+      const localRemoteDefault = yield* input.reads
+        .defaultBranch(input.target.remoteName)
+        .pipe(Effect.catch(() => Effect.succeed(null)));
+      if (localRemoteDefault !== null) {
+        if (input.target.remoteBranch === localRemoteDefault) {
+          return { isDefault: true, displayRef: input.target.remoteDisplayRef };
+        }
+        return { isDefault: false };
+      }
+      if (input.target.remoteBranch === "main" || input.target.remoteBranch === "master") {
+        return { isDefault: true, displayRef: input.target.remoteDisplayRef };
+      }
+      if (input.probeRemoteIfUnknown) {
+        const endpoint = yield* resolveSinglePushEndpoint(input.cwd, input.target.remoteName).pipe(
+          Effect.catch(() => Effect.succeed({ ok: false as const, reason: "" })),
+        );
+        if (endpoint.ok) {
+          const probe = yield* probeRemotePushEndpoint(
+            input.cwd,
+            input.target.remoteName,
+            endpoint.pushUrl,
+            input.target.remoteRef,
+          ).pipe(Effect.catch(() => Effect.succeed({ ok: false as const, reason: "" })));
+          if (
+            probe.ok &&
+            probe.advertisedDefaultBranch !== null &&
+            probe.advertisedDefaultBranch === input.target.remoteBranch
+          ) {
+            return { isDefault: true, displayRef: input.target.remoteDisplayRef };
+          }
+        }
+      }
+      return { isDefault: false };
+    },
+  );
+
+  const isPushTargetingDefaultBranch: GitVcsDriver.GitVcsDriverShape["isPushTargetingDefaultBranch"] =
+    Effect.fn("isPushTargetingDefaultBranch")(function* (cwd, options) {
+      const details = yield* statusDetails(cwd);
+      const branch = details.branch;
+      if (!branch) {
+        return false;
+      }
+      const reads = yield* makeStatusReads(cwd);
+      const currentUpstream = yield* reads.upstream.pipe(Effect.catch(() => Effect.succeed(null)));
+      const requestedRemoteName = options?.remoteName?.trim() || null;
+      const resolvedTarget = yield* resolveEffectivePushTarget({
+        cwd,
+        branch,
+        details,
+        reads,
+        currentUpstream,
+        requestedRemoteName,
+      });
+      const check = yield* evaluatePushTargetDefaultBranch({
+        cwd,
+        branch,
+        details,
+        reads,
+        target: resolvedTarget,
+        probeRemoteIfUnknown: true,
+      });
+      return check.isDefault;
+    });
+
   const pushCurrentBranch: GitVcsDriver.GitVcsDriverShape["pushCurrentBranch"] = Effect.fn(
     "pushCurrentBranch",
   )(function* (cwd, fallbackBranch, options) {
@@ -4015,6 +4098,20 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       );
     }
 
+    if (
+      options?.disallowDefaultBranchPush === true &&
+      fallbackBranch !== null &&
+      details.branch !== null &&
+      details.branch !== fallbackBranch
+    ) {
+      return yield* createGitCommandError(
+        "GitVcsDriver.pushCurrentBranch.branchChanged",
+        cwd,
+        ["push"],
+        `The checked-out branch changed before pushing (expected '${fallbackBranch}', found '${details.branch}').`,
+      );
+    }
+
     const reads = yield* makeStatusReads(cwd);
     const currentUpstream = yield* reads.upstream.pipe(Effect.catch(() => Effect.succeed(null)));
     const requestedRemoteName = options?.remoteName?.trim() || null;
@@ -4026,6 +4123,25 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       currentUpstream,
       requestedRemoteName,
     });
+
+    if (options?.disallowDefaultBranchPush === true) {
+      const defaultCheck = yield* evaluatePushTargetDefaultBranch({
+        cwd,
+        branch,
+        details,
+        reads,
+        target: resolvedTarget,
+        probeRemoteIfUnknown: true,
+      });
+      if (defaultCheck.isDefault) {
+        return yield* createGitCommandError(
+          "GitVcsDriver.pushCurrentBranch.defaultBranchPolicy",
+          cwd,
+          ["push"],
+          `This project is configured to push to a feature branch instead of default branch '${defaultCheck.displayRef}'.`,
+        );
+      }
+    }
 
     if (options?.forceWithLease !== undefined) {
       const lease = options.forceWithLease;
@@ -8327,7 +8443,6 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           const resolvedProjectId = yield* projectResolver.resolveProjectId({
             explicitProjectId: input.projectId,
             cwd: input.cwd,
-            projectCwd: repoRoot,
             resolveMainCheckoutPath: (cwd) =>
               resolveMainWorktreePath(cwd).pipe(Effect.catch(() => Effect.succeed(null))),
           });
@@ -8423,7 +8538,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
               ? resolveAutoFeatureBranchName(
                   existingBranches,
                   `${desired}-restored`,
-                  settings.sourceControlBranchPrefix,
+                  effectiveBranchPrefix,
                 )
               : desired;
             createNewBranch = true;
@@ -9088,6 +9203,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       withListRefsInvalidation(cwd, commit(cwd, subject, body, options)),
     pushCurrentBranch: (cwd, fallbackBranch, options) =>
       withListRefsInvalidation(cwd, pushCurrentBranch(cwd, fallbackBranch, options)),
+    isPushTargetingDefaultBranch,
     inspectForcePush,
     pullCurrentBranch: (input) => withListRefsInvalidation(input.cwd, pullCurrentBranch(input)),
     listStashes,

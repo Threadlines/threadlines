@@ -137,4 +137,23 @@ describe("matchProjectIdForCheckout", () => {
       undefined,
     );
   });
+
+  it("matches a subdirectory inside a thread's linked worktree to the owning monorepo project", () => {
+    assert.strictEqual(
+      matchProjectIdForCheckout({
+        cwd: "/tmp/worktrees/monorepo-feat/apps/web/src",
+        mainCheckoutPath: "/monorepo",
+        projects: [
+          { projectId: projectA, workspaceRoot: "/monorepo", mainCheckoutPath: "/monorepo" },
+          {
+            projectId: projectB,
+            workspaceRoot: "/monorepo/apps/web",
+            mainCheckoutPath: "/monorepo",
+          },
+        ],
+        threadWorktrees: [{ projectId: projectB, worktreePath: "/tmp/worktrees/monorepo-feat" }],
+      }),
+      projectB,
+    );
+  });
 });

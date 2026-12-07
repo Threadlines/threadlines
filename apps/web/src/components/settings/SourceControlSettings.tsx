@@ -2663,7 +2663,7 @@ function SourceControlScopePicker({
             className="size-3.5 shrink-0"
           />
         ) : (
-          <MonitorIcon className="size-3.5 shrink-0 text-muted-foreground/70" aria-hidden />
+          <MonitorIcon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
         )}
         <span className="min-w-0 flex-1 truncate text-left">
           {selectedProject ? selectedProject.name : "This computer"}
@@ -2679,7 +2679,7 @@ function SourceControlScopePicker({
           )}
           onClick={() => onSelectProject(null)}
         >
-          <MonitorIcon className="size-3.5 shrink-0 text-muted-foreground/70" aria-hidden />
+          <MonitorIcon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
           <span className="min-w-0 flex-1 truncate">This computer</span>
         </MenuItem>
         {projects.length > 0 ? <MenuSeparator /> : null}
@@ -2751,7 +2751,21 @@ export function SourceControlSettingsPanel({ surface }: { readonly surface?: Set
     );
   }, [environmentProjects, environmentThreads, projectOverridesSupported, settings]);
 
-  const [selectedProjectId, setSelectedProjectId] = useState<ProjectId | null>(null);
+  // Switch back to computer scope when a deep link arrives at a computer-only place.
+  const arrivalHash = useLocation({ select: (location) => location.hash });
+  const arrivalTargetsComputerOnly = useMemo(() => {
+    const placeId = placeIdFromArrivalHash(arrivalHash);
+    return placeId !== null && COMPUTER_ONLY_SOURCE_CONTROL_PLACES.has(placeId);
+  }, [arrivalHash]);
+  const [scopeChoice, setScopeChoice] = useState<{
+    readonly projectId: ProjectId | null;
+    readonly hash: string;
+  }>({ projectId: null, hash: arrivalHash });
+  const setSelectedProjectId = (projectId: ProjectId | null) => {
+    setScopeChoice({ projectId, hash: arrivalHash });
+  };
+  const selectedProjectId =
+    arrivalTargetsComputerOnly && scopeChoice.hash !== arrivalHash ? null : scopeChoice.projectId;
   const selectedProject = useMemo(
     () =>
       selectedProjectId === null
@@ -2759,15 +2773,6 @@ export function SourceControlSettingsPanel({ surface }: { readonly surface?: Set
         : (scopeProjects.find((project) => project.id === selectedProjectId) ?? null),
     [scopeProjects, selectedProjectId],
   );
-
-  // Switch back to computer scope when a deep link arrives at a computer-only place.
-  const arrivalHash = useLocation({ select: (location) => location.hash });
-  useEffect(() => {
-    const placeId = placeIdFromArrivalHash(arrivalHash);
-    if (placeId !== null && COMPUTER_ONLY_SOURCE_CONTROL_PLACES.has(placeId)) {
-      setSelectedProjectId(null);
-    }
-  }, [arrivalHash]);
 
   // Honor `?environment=&project=` deep links once the primary computer's projects load.
   usePlaceScopeArrival((scope) => {
@@ -2777,17 +2782,17 @@ export function SourceControlSettingsPanel({ surface }: { readonly surface?: Set
     if (scope.environmentId !== primaryEnvironmentId) {
       return false;
     }
-    if (scope.project === null) {
+    if (arrivalTargetsComputerOnly || scope.project === null) {
       setSelectedProjectId(null);
       return true;
     }
-    const matching = scopeProjects.find((project) =>
+    const matches = scopeProjects.filter((project) =>
       areFilesystemPathsEqual(project.cwd, scope.project!),
     );
-    if (!matching) {
+    if (matches.length !== 1) {
       return false;
     }
-    setSelectedProjectId(matching.id);
+    setSelectedProjectId(matches[0]!.id);
     return true;
   });
 

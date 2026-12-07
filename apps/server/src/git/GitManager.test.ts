@@ -5023,6 +5023,124 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
           projectId: ProjectId.make("project-inheriting"),
         });
         expect(preparedDefault.defaultTemplatePath).toBe(".github/PULL_REQUEST_TEMPLATE.md");
+
+        // 4) preparePullRequestDraft on `main` without `featureBranch: true` still previews a
+        //    prefixed feature branch head under project `defaultBranchPushPolicy: "feature_branch"`.
+        yield* runGit(repoDir, ["checkout", "main"]);
+        const preparedOnMain = yield* manager.preparePullRequestDraft({
+          cwd: repoDir,
+          projectId,
+        });
+        expect(preparedOnMain.headBranch.startsWith("team/")).toBe(true);
+        expect(preparedOnMain.headBranch).not.toBe("main");
+        expect(preparedOnMain.needsPush).toBe(true);
+      }),
+    25_000,
+  );
+
+  it.effect(
+    "blocks default-branch pushes on upstream-tracking topic branches, non-origin trunk remotes, and concurrent branch switches under project feature_branch policy",
+    () =>
+      Effect.gen(function* () {
+        const projectId = ProjectId.make("project-guarded");
+        const { manager } = yield* makeManager({
+          settings: {
+            sourceControlDefaultBranchPushPolicy: "allow",
+            sourceControlProjectOverrides: {
+              [projectId]: {
+                defaultBranchPushPolicy: "feature_branch",
+                branchPrefix: "guard/",
+              },
+            },
+          },
+        });
+
+        // 1) Local `topic` tracking `origin/main` must NOT push to `origin/main`.
+        const repoDir = yield* makeTempDir("threadlines-git-manager-topic-main-");
+        yield* initRepo(repoDir);
+        const remoteDir = yield* createBareRemote();
+        yield* runGit(repoDir, ["remote", "add", "origin", remoteDir]);
+        yield* runGit(repoDir, ["push", "-u", "origin", "main"]);
+        const mainShaBefore = yield* runGit(repoDir, ["rev-parse", "HEAD"]).pipe(
+          Effect.map((r) => r.stdout.trim()),
+        );
+        yield* runGit(repoDir, ["checkout", "-b", "topic", "--track", "origin/main"]);
+        fs.writeFileSync(path.join(repoDir, "topic.txt"), "topic change\n");
+        yield* runGit(repoDir, ["add", "topic.txt"]);
+        yield* runGit(repoDir, ["commit", "-m", "Topic commit"]);
+
+        const topicResult = yield* runStackedAction(manager, {
+          cwd: repoDir,
+          projectId,
+          action: "push",
+        });
+        expect(topicResult.branch.status).toBe("created");
+        expect(topicResult.branch.name?.startsWith("guard/")).toBe(true);
+        expect(topicResult.push.status).toBe("pushed");
+        expect(
+          yield* runGit(remoteDir, ["rev-parse", "refs/heads/main"]).pipe(
+            Effect.map((r) => r.stdout.trim()),
+          ),
+        ).toBe(mainShaBefore);
+
+        // 2) Concurrent checkout to `main` right before push is refused even without expectedBranch.
+        yield* runGit(repoDir, ["checkout", "-b", "safe-branch"]);
+        fs.writeFileSync(path.join(repoDir, "safe.txt"), "safe change\n");
+        yield* runGit(repoDir, ["add", "safe.txt"]);
+        yield* runGit(repoDir, ["commit", "-m", "Safe commit"]);
+        const raceError = yield* runStackedAction(
+          manager,
+          {
+            cwd: repoDir,
+            projectId,
+            action: "push",
+          },
+          {
+            progressReporter: {
+              publish: (event) =>
+                event.kind === "phase_started" && event.phase === "push"
+                  ? Effect.sync(() => {
+                      runGitSyncForFakeGh(repoDir, ["checkout", "main"]);
+                    })
+                  : Effect.void,
+            },
+          },
+        ).pipe(Effect.flip);
+        expect(raceError.message).toContain("changed before pushing");
+
+        // 3) Non-origin remote `upstream` with default branch `trunk` (no local upstream/HEAD)
+        //    is still detected and routed to a feature branch instead of advancing `upstream/trunk`.
+        const trunkRemoteDir = yield* makeTempDir("threadlines-git-manager-upstream-trunk-remote-");
+        const trunkRepoDir = yield* makeTempDir("threadlines-git-manager-upstream-trunk-repo-");
+        yield* runGit(trunkRemoteDir, ["init", "--bare", "--initial-branch=trunk"]);
+        yield* runGit(trunkRepoDir, ["init", "--initial-branch=trunk"]);
+        yield* runGit(trunkRepoDir, ["config", "user.email", "test@example.com"]);
+        yield* runGit(trunkRepoDir, ["config", "user.name", "Test User"]);
+        fs.writeFileSync(path.join(trunkRepoDir, "README.md"), "trunk\n");
+        yield* runGit(trunkRepoDir, ["add", "README.md"]);
+        yield* runGit(trunkRepoDir, ["commit", "-m", "Init trunk"]);
+        yield* runGit(trunkRepoDir, ["remote", "add", "upstream", trunkRemoteDir]);
+        yield* runGit(trunkRepoDir, ["push", "-u", "upstream", "trunk"]);
+        const trunkShaBefore = yield* runGit(trunkRepoDir, ["rev-parse", "HEAD"]).pipe(
+          Effect.map((r) => r.stdout.trim()),
+        );
+        fs.writeFileSync(path.join(trunkRepoDir, "work.txt"), "trunk work\n");
+        yield* runGit(trunkRepoDir, ["add", "work.txt"]);
+        yield* runGit(trunkRepoDir, ["commit", "-m", "Work on trunk"]);
+
+        const trunkResult = yield* runStackedAction(manager, {
+          cwd: trunkRepoDir,
+          projectId,
+          action: "push",
+        });
+        expect(trunkResult.branch.status).toBe("created");
+        expect(trunkResult.branch.name?.startsWith("guard/")).toBe(true);
+        expect(trunkResult.push.status).toBe("pushed");
+        expect(
+          yield* runGit(trunkRemoteDir, ["rev-parse", "refs/heads/trunk"]).pipe(
+            Effect.map((r) => r.stdout.trim()),
+          ),
+        ).toBe(trunkShaBefore);
       }),
     25_000,
   );

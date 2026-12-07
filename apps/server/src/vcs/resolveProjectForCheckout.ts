@@ -34,6 +34,7 @@ export interface CheckoutProjectResolver {
   readonly resolveWorktreeSubmodulesForRepoRoot: (input: {
     readonly settings: ServerSettings;
     readonly repoRoot: string;
+    readonly resolveMainCheckoutPath?: (cwd: string) => Effect.Effect<string | null>;
   }) => Effect.Effect<WorktreeSubmodulesMode>;
 }
 
@@ -84,16 +85,28 @@ export function matchProjectIdForCheckout(input: {
 
   const activeProjectIds = new Set(input.projects.map((project) => project.projectId));
 
-  // 1. Checkout-specific thread worktree match.
-  const matchingThreadProjects = input.threadWorktrees
-    .filter(
-      (entry) =>
-        activeProjectIds.has(entry.projectId) &&
-        areFilesystemPathsEqual(entry.worktreePath, input.cwd),
-    )
-    .map((entry) => entry.projectId);
-  if (matchingThreadProjects.length > 0) {
-    return uniqueProjectId(matchingThreadProjects);
+  // 1. Checkout-specific thread worktree match (exact or deepest unambiguous
+  //    worktree ancestor so subdirectories inside a linked worktree still map
+  //    to the thread's owning project).
+  const matchingThreadWorktrees = input.threadWorktrees.filter(
+    (entry) =>
+      activeProjectIds.has(entry.projectId) &&
+      (areFilesystemPathsEqual(entry.worktreePath, input.cwd) ||
+        isFilesystemPathWithin(input.cwd, entry.worktreePath)),
+  );
+  if (matchingThreadWorktrees.length > 0) {
+    let maxDepth = -1;
+    let deepest: ThreadWorktreeCandidate[] = [];
+    for (const candidate of matchingThreadWorktrees) {
+      const depth = normalizedPathLength(candidate.worktreePath);
+      if (depth > maxDepth) {
+        maxDepth = depth;
+        deepest = [candidate];
+      } else if (depth === maxDepth) {
+        deepest.push(candidate);
+      }
+    }
+    return uniqueProjectId(deepest.map((candidate) => candidate.projectId));
   }
 
   // 2. Exact workspace root match (checking explicit projectCwd before cwd).
@@ -286,16 +299,36 @@ export const makeCheckoutProjectResolver = Effect.fn("makeCheckoutProjectResolve
         const matchingProjects = yield* Effect.forEach(
           activeProjects,
           (project) =>
-            canonicalizePath(project.workspaceRoot).pipe(
-              Effect.map((workspaceRoot) => ({ projectId: project.projectId, workspaceRoot })),
-            ),
+            Effect.gen(function* () {
+              const workspaceRoot = yield* canonicalizePath(project.workspaceRoot);
+              if (areFilesystemPathsEqual(workspaceRoot, canonicalRepoRoot)) {
+                return { projectId: project.projectId, workspaceRoot };
+              }
+              if (!isFilesystemPathWithin(workspaceRoot, canonicalRepoRoot)) {
+                return null;
+              }
+              if (input.resolveMainCheckoutPath) {
+                const nestedMain = yield* input.resolveMainCheckoutPath(workspaceRoot).pipe(
+                  Effect.flatMap((resolved) =>
+                    resolved ? canonicalizePath(resolved) : Effect.succeed(null),
+                  ),
+                  Effect.catch(() => Effect.succeed(null)),
+                );
+                if (
+                  nestedMain === null ||
+                  !areFilesystemPathsEqual(nestedMain, canonicalRepoRoot)
+                ) {
+                  return null;
+                }
+              }
+              return { projectId: project.projectId, workspaceRoot };
+            }),
           { concurrency: 8 },
         ).pipe(
           Effect.map((entries) =>
             entries.filter(
-              (entry) =>
-                areFilesystemPathsEqual(entry.workspaceRoot, canonicalRepoRoot) ||
-                isFilesystemPathWithin(entry.workspaceRoot, canonicalRepoRoot),
+              (entry): entry is { readonly projectId: ProjectId; readonly workspaceRoot: string } =>
+                entry !== null,
             ),
           ),
         );
