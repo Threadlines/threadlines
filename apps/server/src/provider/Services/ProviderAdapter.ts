@@ -217,6 +217,18 @@ export type ProviderAdapterSessionStartInput = ProviderSessionStartInput & {
    * persist user-facing CLI defaults while awaiting the first turn.
    */
   readonly speculativeEarlyStart?: boolean;
+  /**
+   * Persisted working directory of the binding that owns `resumeCursor`, when
+   * known. Lets cwd-bound adapters detect a checkout switch even for legacy
+   * cursors saved before the cursor itself stored `cwd`.
+   */
+  readonly resumeCursorCwd?: string;
+  /**
+   * Persisted working directory of the source binding matched for `forkFrom`,
+   * when known. Lets cwd-bound adapters refuse cross-checkout native forks
+   * even for legacy source cursors that omitted `cwd`.
+   */
+  readonly forkSourceCwd?: string;
 };
 
 export type ProviderAdapterWarmUpStandbyInput = ProviderSessionStartInput & {

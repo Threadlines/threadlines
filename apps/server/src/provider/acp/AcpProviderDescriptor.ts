@@ -885,6 +885,15 @@ export interface AcpProviderDescriptor<Settings extends AcpProviderSettings> {
    */
   readonly compactDeferredMcpTools?: boolean;
   /**
+   * Resuming a saved session (`session/resume` / `session/load`) only stays in
+   * the requested checkout when its `cwd` matches the saved session's `cwd`.
+   * Agents that keep the original workspace as their command working directory
+   * on resume (such as Antigravity) set this so a checkout switch starts a
+   * fresh `session/new` and lets the reactor seed the thread's history, while
+   * `resumePolicy: "required"` and cross-checkout native forks are refused.
+   */
+  readonly resumeRequiresSameCwd?: boolean;
+  /**
    * Optional provider-managed user MCP servers to attach synchronously on ACP
    * `session/new`, `session/resume`, and `session/load` for normal (non-side,
    * non-lockdown) chat sessions. Names colliding with Threadlines' own MCP
