@@ -20,6 +20,7 @@ import {
   openAntigravityProfileFile,
   removeAntigravityConversationTree,
 } from "./AntigravitySessionLog.ts";
+import { ANTIGRAVITY_TOOL_TEXT_LIMIT } from "./AntigravityToolCalls.ts";
 
 const PARENT = "7d40e54d-5977-4239-940b-246cdd81a12b";
 
@@ -104,6 +105,67 @@ describe("readAntigravityChildren", () => {
           prompt: "Count lines in README.md",
         });
         expect(antigravityChildOf(reading, "call_followup")).toBeUndefined();
+      }),
+    ),
+  );
+
+  it.live("keeps the opening of long inbox and swarm reports when truncating", () =>
+    withProfile((records) =>
+      Effect.gen(function* () {
+        const longInboxReport = `## Repo Browsing Summary\n\n${"a".repeat(ANTIGRAVITY_TOOL_TEXT_LIMIT + 500)}\n\nTail note`;
+        const longSwarmReport = `@coordinator [done] GitLab PR findings\n\n${"b".repeat(ANTIGRAVITY_TOOL_TEXT_LIMIT + 500)}\n\nTail note`;
+        const workerId = "66666666-6666-4000-8000-666666666666";
+        yield* Effect.promise(async () => {
+          await records.child("child-long", "call_long");
+          await records.report("child-long", longInboxReport);
+          await records.write([PARENT, ".system_generated", "swarm", "members.json"], {
+            members: {
+              coordinator: { conversation_id: PARENT, role: "coordinator", wake_mode: "mentions" },
+              researcher: {
+                conversation_id: workerId,
+                role: "worker",
+                wake_mode: "mentions",
+              },
+            },
+          });
+          await records.write(
+            [PARENT, ".system_generated", "swarm", "board.jsonl"],
+            `${JSON.stringify({ seq: 1, agent: "researcher", text: longSwarmReport })}\n`,
+          );
+          await records.write([workerId, ".system_generated", "messages", "launch.json"], {
+            sender: PARENT,
+            content: "Research GitLab PRs",
+            sourceMetadata: {
+              tool: {
+                conversationId: PARENT,
+                toolCall: {
+                  id: "call_swarm_long",
+                  name: "swarm",
+                  argumentsJson: JSON.stringify({
+                    action: "add",
+                    name: "researcher",
+                    brief: "Research GitLab PRs",
+                  }),
+                },
+              },
+            },
+          });
+        });
+
+        const reading = yield* readAntigravityChildren(records.profile, PARENT);
+        const inboxReport = antigravityChildOf(reading, "call_long")?.report;
+        expect(inboxReport).toBeDefined();
+        expect(inboxReport!.length).toBeLessThanOrEqual(ANTIGRAVITY_TOOL_TEXT_LIMIT);
+        expect(inboxReport!.startsWith("## Repo Browsing Summary\n\n")).toBe(true);
+        expect(inboxReport!.endsWith("\n\n[Output truncated]")).toBe(true);
+        expect(inboxReport!.startsWith("[Earlier output truncated]")).toBe(false);
+
+        const swarmReport = antigravityChildOf(reading, "call_swarm_long")?.report;
+        expect(swarmReport).toBeDefined();
+        expect(swarmReport!.length).toBeLessThanOrEqual(ANTIGRAVITY_TOOL_TEXT_LIMIT);
+        expect(swarmReport!.startsWith("@coordinator [done] GitLab PR findings\n\n")).toBe(true);
+        expect(swarmReport!.endsWith("\n\n[Output truncated]")).toBe(true);
+        expect(swarmReport!.startsWith("[Earlier output truncated]")).toBe(false);
       }),
     ),
   );

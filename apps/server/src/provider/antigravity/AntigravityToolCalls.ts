@@ -55,6 +55,7 @@ const PAYLOAD_NODE_BUDGET = 512;
 const MAX_DEPTH = 12;
 
 const OUTPUT_CUT = "[Earlier output truncated]\n\n";
+const OUTPUT_HEAD_CUT = "\n\n[Output truncated]";
 const COMMAND_CUT = "\n\n[Command truncated]";
 
 /** Fields that hold a command line: the start says what runs. The core reads the same ones. */
@@ -79,6 +80,20 @@ export function boundAntigravityText(text: string, limit = ANTIGRAVITY_TOOL_TEXT
   const room = Math.max(0, limit - OUTPUT_CUT.length);
   const tail = room === 0 ? "" : text.slice(-room).replace(/^[\uDC00-\uDFFF]/u, "");
   return copyText(`${OUTPUT_CUT}${tail}`);
+}
+
+/** Keeps the start of long report or prose text, within `limit` with its marker; never half a character. */
+export function boundAntigravityTextHead(
+  text: string,
+  limit = ANTIGRAVITY_TOOL_TEXT_LIMIT,
+): string {
+  if (text.length <= limit) return copyText(text);
+  const room = Math.max(0, limit - OUTPUT_HEAD_CUT.length);
+  const head = text
+    .slice(0, room)
+    .replace(/[\uD800-\uDBFF]$/u, "")
+    .trimEnd();
+  return copyText(head.length > 0 ? `${head}${OUTPUT_HEAD_CUT}` : OUTPUT_HEAD_CUT.trimStart());
 }
 
 /** Keeps the start of a long command line, within `limit` with its marker; never half a character. */

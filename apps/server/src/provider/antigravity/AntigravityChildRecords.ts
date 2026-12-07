@@ -38,7 +38,7 @@ import * as Effect from "effect/Effect";
 
 import { readOpenedRegularFile } from "./AntigravityFileReads.ts";
 import { antigravityProfileEntry, openAntigravityProfileFile } from "./AntigravitySessionLog.ts";
-import { boundAntigravityText } from "./AntigravityToolCalls.ts";
+import { boundAntigravityText, boundAntigravityTextHead } from "./AntigravityToolCalls.ts";
 
 /** Ids as the CLI names conversations: nothing that walks a path. */
 export const ANTIGRAVITY_NATIVE_ID = /^[A-Za-z0-9-]{1,64}$/u;
@@ -656,7 +656,7 @@ async function readSwarmBoardReports(
       const agent = stringField(parsed, "agent")?.trim();
       const text = stringField(parsed, "text")?.trim();
       if (!agent || !text || agent === coordinatorName || agent === "coordinator") continue;
-      const bounded = boundAntigravityText(text);
+      const bounded = boundAntigravityTextHead(text);
       latestByAgent.set(agent, bounded);
       if (SWARM_DONE_MARK.test(text)) doneByAgent.set(agent, bounded);
     }
@@ -843,7 +843,7 @@ async function readChildren(
         };
     const reports = reportsBySender.get(childId) ?? [];
     const inboxReport =
-      reports.length > 0 ? boundAntigravityText(reports.join("\n\n").trim()) : undefined;
+      reports.length > 0 ? boundAntigravityTextHead(reports.join("\n\n").trim()) : undefined;
     const boardReport = memberName !== undefined ? swarmReports.get(memberName) : undefined;
     const recordKilled = stringField(record, "state") === KILLED_STATE;
     // Defer settling `SUBAGENT_STATE_KILLED` as `killed` while a cold parent
