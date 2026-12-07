@@ -68,6 +68,26 @@ const OVERFLOW_BOX_CLASS = "relative flex h-6 shrink-0 items-center rounded-md p
 /** The "Stop N threads" button's box. */
 const STOP_BOX_CLASS = "flex h-6 shrink-0 items-center gap-1.5 rounded-md px-2 text-xs";
 
+/**
+ * Max width for a non-lead tab on the sideways-scrolling phone row: keeps
+ * all tabs visible for 2–3 tabs and fits at least 3 tabs (with a slight peek
+ * of the next tab) for 4+, while keeping a 5.5rem (88px) tap-width floor and
+ * desktop's 12.5rem (200px) ceiling.
+ */
+function mobileTabMaxWidthClass(tabCount: number, hasLead: boolean): string {
+  if (tabCount <= 2) {
+    return hasLead
+      ? "max-w-[clamp(5.5rem,calc(100cqi-4.25rem),12.5rem)]"
+      : "max-w-[clamp(5.5rem,calc((100cqi-0.125rem)/2),12.5rem)]";
+  }
+  if (tabCount === 3) {
+    return hasLead
+      ? "max-w-[clamp(5.5rem,calc((100cqi-4.5rem)/2),12.5rem)]"
+      : "max-w-[clamp(5.5rem,calc((100cqi-0.25rem)/3),12.5rem)]";
+  }
+  return "max-w-[clamp(5.5rem,calc((100cqi-1.5rem)/3),12.5rem)]";
+}
+
 /** "Stop 1 thread", "Stop 3 threads". */
 function stopLabel(count: number): string {
   return `Stop ${count} ${count === 1 ? "thread" : "threads"}`;
@@ -296,6 +316,8 @@ const FamilyTabRow = memo(function FamilyTabRow({
 
   // The parent, open and not leading yet, may be offered as the lead (LeadChatSuggestion).
   const parentTab = family.tabs[0];
+  const hasLead = parentTab?.kind === "parent" && parentTab.lead;
+  const mobileMaxWidthClass = isMobile ? mobileTabMaxWidthClass(shown.length, hasLead) : undefined;
   const suggestLead =
     parentTab !== undefined &&
     parentTab.kind === "parent" &&
@@ -341,7 +363,7 @@ const FamilyTabRow = memo(function FamilyTabRow({
           aria-label="This thread's family"
           className={cn(
             "flex min-w-0 flex-1 items-center gap-0.5",
-            isMobile && "overflow-x-auto [scrollbar-width:none]",
+            isMobile && "@container/family-tabs overflow-x-auto [scrollbar-width:none]",
           )}
         >
           {shown.map((tab) => (
@@ -350,6 +372,7 @@ const FamilyTabRow = memo(function FamilyTabRow({
               tab={tab}
               active={tab.key === family.openKey}
               fill={!isMobile}
+              mobileMaxWidthClass={mobileMaxWidthClass}
               onOpen={onOpen}
               buttonRef={tab.key === family.openKey ? openTabRef : undefined}
             />
@@ -367,13 +390,15 @@ const FamilyTabButton = memo(function FamilyTabButton({
   tab,
   active,
   fill,
+  mobileMaxWidthClass,
   onOpen,
   buttonRef,
 }: {
   tab: FamilyTab;
   active: boolean;
-  /** May shrink when the row is crowded (desktop); on a phone each keeps its width and the row scrolls. */
+  /** May shrink when the row is crowded (desktop); on a phone each caps to fit ~3 tabs and the row scrolls. */
   fill: boolean;
+  mobileMaxWidthClass?: string | undefined;
   onOpen: (target: FamilyTabTarget) => void;
   buttonRef?: React.RefObject<HTMLButtonElement | null> | undefined;
 }) {
@@ -420,8 +445,14 @@ const FamilyTabButton = memo(function FamilyTabButton({
         // longest titles give way first and all end up the same width (toward
         // the fit's floor). Sizing from the title instead would squeeze each
         // tab by its full title length and crush the short ones. The lead's
-        // crown and "Lead" never shrink: cut, they say nothing.
-        !fill || isLeadTab ? "shrink-0" : "min-w-0 max-w-max grow-0 shrink basis-50",
+        // crown and "Lead" never shrink: cut, they say nothing. On a phone the
+        // row scrolls sideways, so non-lead tabs cap to fit at least 3 in view
+        // while staying wide enough to tap.
+        isLeadTab
+          ? "shrink-0"
+          : fill
+            ? "min-w-0 max-w-max grow-0 shrink basis-50"
+            : cn("shrink-0", mobileMaxWidthClass),
         active
           ? "bg-accent text-foreground"
           : "text-muted-foreground hover:text-foreground disabled:hover:text-muted-foreground",
