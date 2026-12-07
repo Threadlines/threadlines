@@ -48,19 +48,26 @@ export function formatFleetSourceControlTitle(input: {
   }
 
   const signedInProviders: string[] = [];
+  let hasUnknownAuth = false;
   for (const provider of input.discovery.sourceControlProviders) {
-    const authenticatedAccounts = (provider.auth.accounts ?? []).filter(
-      (account) => account.status === "authenticated",
-    );
+    const accounts = provider.auth.accounts ?? [];
+    const authenticatedAccounts = accounts.filter((account) => account.status === "authenticated");
     if (authenticatedAccounts.length > 1) {
       signedInProviders.push(`${provider.label} (${authenticatedAccounts.length} accounts)`);
     } else if (authenticatedAccounts.length === 1 || provider.auth.status === "authenticated") {
       signedInProviders.push(provider.label);
+    } else if (
+      provider.auth.status === "unknown" ||
+      accounts.some((account) => account.status === "unknown")
+    ) {
+      hasUnknownAuth = true;
     }
   }
 
   if (signedInProviders.length > 0) {
     parts.push(signedInProviders.join(", "));
+  } else if (hasUnknownAuth) {
+    parts.push("Hosting auth status unknown");
   } else if (input.discovery.sourceControlProviders.length > 0) {
     parts.push("No hosting accounts signed in");
   }

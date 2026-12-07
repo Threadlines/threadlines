@@ -19,6 +19,11 @@ import {
   useSavedEnvironmentRuntimeStore,
 } from "../environments/runtime";
 import { clearServerConfig, getServerConfig, setServerConfigSnapshot } from "../rpc/serverState";
+import {
+  recordWsConnectionClosed,
+  recordWsConnectionOpened,
+  resetWsConnectionStateForTests,
+} from "../rpc/wsConnectionState";
 import { useStore } from "../store";
 import {
   __resetComputerServerSettingsWriteStateForTests,
@@ -80,18 +85,22 @@ function makeServerConfig(
 
 describe("updateComputerServerSettingsAndPersist", () => {
   const originalWindow = globalThis.window;
+  const primaryUpdateSettings = vi.fn();
 
   beforeEach(() => {
+    primaryUpdateSettings
+      .mockReset()
+      .mockImplementation(async (patch: Partial<ServerSettings>) => ({
+        ...DEFAULT_SERVER_SETTINGS,
+        ...patch,
+      }));
     vi.stubGlobal("window", {
       nativeApi: {
         persistence: {
           setSavedEnvironmentRegistry: vi.fn(async () => undefined),
         },
         server: {
-          updateSettings: vi.fn(async (patch: Partial<ServerSettings>) => ({
-            ...DEFAULT_SERVER_SETTINGS,
-            ...patch,
-          })),
+          updateSettings: primaryUpdateSettings,
         },
       },
     });
@@ -104,11 +113,13 @@ describe("updateComputerServerSettingsAndPersist", () => {
     useStore.setState({ environmentStateById: {}, activeEnvironmentId: PRIMARY_ENV });
     __resetEnvironmentApiOverridesForTests();
     __resetComputerServerSettingsWriteStateForTests();
+    resetWsConnectionStateForTests();
   });
 
   afterEach(() => {
     __resetEnvironmentApiOverridesForTests();
     __resetComputerServerSettingsWriteStateForTests();
+    resetWsConnectionStateForTests();
     useSavedEnvironmentRegistryStore.getState().reset();
     useSavedEnvironmentRuntimeStore.getState().reset();
     clearServerConfig();
@@ -120,12 +131,7 @@ describe("updateComputerServerSettingsAndPersist", () => {
   });
 
   it("supports non-optimistic writes on primary so rejected paths never stick in client state", async () => {
-    const updatePrimary = vi.fn(async () => {
-      throw new Error("Directory is not writable");
-    });
-    (
-      window as unknown as { nativeApi: { server: { updateSettings: unknown } } }
-    ).nativeApi.server.updateSettings = updatePrimary;
+    primaryUpdateSettings.mockRejectedValueOnce(new Error("Directory is not writable"));
 
     await expect(
       updateComputerServerSettingsAndPersist(
@@ -135,7 +141,9 @@ describe("updateComputerServerSettingsAndPersist", () => {
       ),
     ).rejects.toThrow("Directory is not writable");
 
-    expect(updatePrimary).toHaveBeenCalledWith({ worktreesDirectory: "/readonly/worktrees" });
+    expect(primaryUpdateSettings).toHaveBeenCalledWith({
+      worktreesDirectory: "/readonly/worktrees",
+    });
     expect(getServerConfig()?.settings.worktreesDirectory).toBe("");
   });
 
@@ -291,5 +299,51 @@ describe("updateComputerServerSettingsAndPersist", () => {
       useSavedEnvironmentRuntimeStore.getState().byId[LINKED_ENV]?.serverConfig?.settings
         .sourceControlBranchPrefix,
     ).toBe("before/");
+  });
+
+  it("rejects writes for a removed computer instead of falling through to primary", async () => {
+    const removedEnvId = EnvironmentId.make("env-removed");
+    await expect(
+      updateComputerServerSettingsAndPersist(removedEnvId, {
+        sourceControlBranchPrefix: "should-not-hit-primary/",
+      }),
+    ).rejects.toThrow("Computer settings are not ready yet.");
+
+    expect(primaryUpdateSettings).not.toHaveBeenCalled();
+    expect(getServerConfig()?.settings.sourceControlBranchPrefix).toBe("mac/");
+  });
+
+  it("refuses primary writes while primary WS is disconnected or reconnecting before a fresh snapshot", async () => {
+    recordWsConnectionOpened();
+    setServerConfigSnapshot(
+      makeServerConfig(PRIMARY_ENV, "Primary Mac", { sourceControlBranchPrefix: "mac/" }),
+    );
+    // Socket drops: writes must be refused.
+    recordWsConnectionClosed({ code: 1006, reason: "dropped" });
+    await expect(
+      updateComputerServerSettingsAndPersist(PRIMARY_ENV, {
+        sourceControlBranchPrefix: "offline/",
+      }),
+    ).rejects.toThrow("Computer settings are not ready yet.");
+
+    // Socket reopens before a fresh snapshot lands: still stale, writes refused.
+    recordWsConnectionOpened();
+    await expect(
+      updateComputerServerSettingsAndPersist(PRIMARY_ENV, {
+        sourceControlBranchPrefix: "stale/",
+      }),
+    ).rejects.toThrow("Computer settings are not ready yet.");
+    expect(primaryUpdateSettings).not.toHaveBeenCalled();
+
+    // Fresh snapshot lands on the new connectEpoch: writes succeed again.
+    setServerConfigSnapshot(
+      makeServerConfig(PRIMARY_ENV, "Primary Mac", { sourceControlBranchPrefix: "fresh/" }),
+    );
+    await updateComputerServerSettingsAndPersist(PRIMARY_ENV, {
+      sourceControlBranchPrefix: "after-reconnect/",
+    });
+    expect(primaryUpdateSettings).toHaveBeenCalledWith({
+      sourceControlBranchPrefix: "after-reconnect/",
+    });
   });
 });

@@ -11,6 +11,7 @@ import {
   DEFAULT_SERVER_SETTINGS,
   type EnvironmentId,
   type ExecutionEnvironmentDescriptor,
+  type ServerConfig,
   type ServerProvider,
   type ServerSettings,
   type ServerSettingsPatch,
@@ -32,7 +33,13 @@ import {
   useSavedEnvironmentRuntimeStore,
 } from "../environments/runtime";
 import type { SavedEnvironmentConnectionState } from "../environments/runtime/catalog";
-import { getServerConfig, useServerConfig } from "../rpc/serverState";
+import {
+  getPrimaryServerConfigConnectEpoch,
+  getServerConfig,
+  usePrimaryServerConfigConnectEpoch,
+  useServerConfig,
+} from "../rpc/serverState";
+import { getWsConnectionStatus, useWsConnectionStatus } from "../rpc/wsConnectionState";
 import { useStore } from "../store";
 import { updateSettingsAndPersist, useSettings } from "./useSettings";
 
@@ -63,6 +70,59 @@ export interface ComputerServerSettingsWriteOptions {
   readonly optimistic?: boolean;
 }
 
+function isPrimaryTarget(input: {
+  readonly environmentId: EnvironmentId | null | undefined;
+  readonly primaryEnvironmentId: EnvironmentId | null;
+  readonly appConfigEnvironmentId: EnvironmentId | null;
+  readonly hasSavedEntry: boolean;
+}): boolean {
+  if (input.environmentId == null) {
+    // Unspecified target: use primary if present; in hosted-static phone mode
+    // (no primary environment) with a saved active computer, use the saved
+    // runtime so its descriptor and capabilities stay intact.
+    return input.primaryEnvironmentId !== null || !input.hasSavedEntry;
+  }
+  if (input.primaryEnvironmentId !== null) {
+    return input.environmentId === input.primaryEnvironmentId;
+  }
+  return (
+    !input.hasSavedEntry &&
+    input.appConfigEnvironmentId !== null &&
+    input.environmentId === input.appConfigEnvironmentId
+  );
+}
+
+function resolvePrimaryReadiness(input: {
+  readonly appServerConfig: ServerConfig | null;
+  readonly wsPhase: "idle" | "connecting" | "connected" | "disconnected";
+  readonly wsHasConnected: boolean;
+  readonly wsConnectEpoch: number;
+  readonly snapshotConnectEpoch: number;
+}): {
+  readonly connectionState: SavedEnvironmentConnectionState;
+  readonly isConnected: boolean;
+  readonly isConfigStale: boolean;
+  readonly isConfigReady: boolean;
+} {
+  // Before any WS lifecycle starts (unit/browser tests or pre-socket render),
+  // treat a populated snapshot as ready. Once the WS has run, require an active
+  // connected socket AND a snapshot from the current connectEpoch.
+  const isConnected =
+    input.wsPhase === "connected" ||
+    (input.wsPhase === "idle" && !input.wsHasConnected && input.appServerConfig !== null);
+  const connectionState: SavedEnvironmentConnectionState = isConnected
+    ? "connected"
+    : input.wsPhase === "connecting" || input.wsPhase === "idle"
+      ? "connecting"
+      : "disconnected";
+  const isConfigStale =
+    input.appServerConfig !== null &&
+    input.wsConnectEpoch > 0 &&
+    input.snapshotConnectEpoch < input.wsConnectEpoch;
+  const isConfigReady = isConnected && input.appServerConfig !== null && !isConfigStale;
+  return { connectionState, isConnected, isConfigStale, isConfigReady };
+}
+
 function resolveImperativeTarget(environmentId: EnvironmentId | null | undefined): {
   readonly targetEnvironmentId: EnvironmentId | null;
   readonly useSavedBackend: boolean;
@@ -76,8 +136,12 @@ function resolveImperativeTarget(environmentId: EnvironmentId | null | undefined
     targetEnvironmentId !== null &&
     (useSavedEnvironmentRuntimeStore.getState().byId[targetEnvironmentId] !== undefined ||
       useSavedEnvironmentRegistryStore.getState().byId[targetEnvironmentId] !== undefined);
-  const useSavedBackend =
-    targetEnvironmentId !== null && targetEnvironmentId !== primaryEnvironmentId && hasSavedEntry;
+  const useSavedBackend = !isPrimaryTarget({
+    environmentId,
+    primaryEnvironmentId,
+    appConfigEnvironmentId,
+    hasSavedEntry,
+  });
   return { targetEnvironmentId, useSavedBackend };
 }
 
@@ -94,7 +158,15 @@ export async function updateComputerServerSettingsAndPersist(
   const { targetEnvironmentId, useSavedBackend } = resolveImperativeTarget(environmentId);
 
   if (!useSavedBackend) {
-    if (getServerConfig() === null) {
+    const wsStatus = getWsConnectionStatus();
+    const readiness = resolvePrimaryReadiness({
+      appServerConfig: getServerConfig(),
+      wsPhase: wsStatus.phase,
+      wsHasConnected: wsStatus.hasConnected,
+      wsConnectEpoch: wsStatus.connectEpoch ?? 0,
+      snapshotConnectEpoch: getPrimaryServerConfigConnectEpoch(),
+    });
+    if (!readiness.isConfigReady) {
       throw new Error("Computer settings are not ready yet.");
     }
     await updateSettingsAndPersist(patch, options);
@@ -255,6 +327,8 @@ export function useComputerServerSettings(
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   const primaryDescriptor = usePrimaryEnvironmentDescriptor();
   const appServerConfig = useServerConfig();
+  const wsStatus = useWsConnectionStatus();
+  const primarySnapshotConnectEpoch = usePrimaryServerConfigConnectEpoch();
   const activeEnvironmentId = useStore((state) => state.activeEnvironmentId);
   const deviceUnifiedSettings = useSettings();
 
@@ -274,8 +348,12 @@ export function useComputerServerSettings(
   const environmentApiAvailable = useEnvironmentApiAvailable(targetEnvironmentId);
 
   const hasSavedEntry = savedRuntime !== undefined || savedRecord !== undefined;
-  const useSavedBackend =
-    targetEnvironmentId !== null && targetEnvironmentId !== primaryEnvironmentId && hasSavedEntry;
+  const useSavedBackend = !isPrimaryTarget({
+    environmentId,
+    primaryEnvironmentId,
+    appConfigEnvironmentId: appServerConfig?.environment.environmentId ?? null,
+    hasSavedEntry,
+  });
 
   const descriptor: ExecutionEnvironmentDescriptor | null = useSavedBackend
     ? (savedRuntime?.descriptor ?? savedRuntime?.serverConfig?.environment ?? null)
@@ -289,21 +367,29 @@ export function useComputerServerSettings(
     ? (savedRuntime?.serverConfig?.providers ?? EMPTY_PROVIDERS)
     : (appServerConfig?.providers ?? EMPTY_PROVIDERS);
 
+  const primaryReadiness = resolvePrimaryReadiness({
+    appServerConfig,
+    wsPhase: wsStatus.phase,
+    wsHasConnected: wsStatus.hasConnected,
+    wsConnectEpoch: wsStatus.connectEpoch ?? 0,
+    snapshotConnectEpoch: primarySnapshotConnectEpoch,
+  });
+
   const connectionState: SavedEnvironmentConnectionState = useSavedBackend
     ? (savedRuntime?.connectionState ?? "disconnected")
-    : appServerConfig !== null
-      ? "connected"
-      : "connecting";
+    : primaryReadiness.connectionState;
 
   const isConnected = useSavedBackend
     ? savedRuntime?.connectionState === "connected" && environmentApiAvailable
-    : appServerConfig !== null;
+    : primaryReadiness.isConnected;
 
-  const isConfigStale = useSavedBackend && savedRuntime?.serverConfigStale === true;
+  const isConfigStale = useSavedBackend
+    ? savedRuntime?.serverConfigStale === true
+    : primaryReadiness.isConfigStale;
 
   const isConfigReady = useSavedBackend
     ? isConnected && savedRuntime?.serverConfig !== null && !isConfigStale
-    : appServerConfig !== null;
+    : primaryReadiness.isConfigReady;
 
   const isLocalDesktopComputer = !useSavedBackend && isProviderComputerThisOne(targetEnvironmentId);
 

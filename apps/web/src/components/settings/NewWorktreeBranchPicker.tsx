@@ -77,6 +77,7 @@ export function NewWorktreeBranchPicker({
   onOpenChange,
   environmentId: environmentIdProp = null,
   projectId = null,
+  disabled = false,
   className,
 }: {
   readonly value: string;
@@ -85,6 +86,7 @@ export function NewWorktreeBranchPicker({
   readonly onOpenChange: (open: boolean) => void;
   readonly environmentId?: EnvironmentId | null | undefined;
   readonly projectId?: ProjectId | null | undefined;
+  readonly disabled?: boolean | undefined;
   readonly className?: string;
 }) {
   // The computer these settings belong to (the selected computer, or the paired one on a phone).
@@ -155,21 +157,30 @@ export function NewWorktreeBranchPicker({
 
   return (
     <Combobox
+      disabled={disabled}
       items={names}
       filteredItems={names}
       value={value.length > 0 ? value : null}
       autoHighlight
-      open={open}
+      open={disabled ? false : open}
       onOpenChange={(next) => {
+        if (disabled) return;
         onOpenChange(next);
         if (!next) setQuery("");
       }}
       onValueChange={(next) => {
+        if (disabled) return;
         if (typeof next === "string" && next.length > 0) onChange(next);
       }}
     >
       <ComboboxTrigger
-        render={<SelectButton className={className} aria-label="Branch new worktrees start from" />}
+        render={
+          <SelectButton
+            disabled={disabled}
+            className={className}
+            aria-label="Branch new worktrees start from"
+          />
+        }
       >
         {value.length > 0 ? value : <span className="text-muted-foreground">Pick a branch</span>}
       </ComboboxTrigger>

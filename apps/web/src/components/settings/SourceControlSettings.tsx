@@ -1611,16 +1611,18 @@ function ProjectNewWorktreeBaseRow({ projectId }: { readonly projectId: ProjectI
               className="w-full sm:w-44"
               environmentId={environmentId}
               projectId={projectId}
+              disabled={!isConfigReady}
               value={base.branch}
               open={branchPickerOpen}
               onOpenChange={setBranchPickerOpen}
-              onChange={(branch) =>
+              onChange={(branch) => {
+                if (!isConfigReady) return;
                 updateSettings(
                   buildSourceControlProjectOverridePatch(projectId, {
                     newWorktreeBase: { ...base, branch },
                   }),
-                )
-              }
+                );
+              }}
             />
           ) : null}
           <Select
@@ -1951,6 +1953,7 @@ export function ReviewModelRow({
       control={
         selection !== null || firstInstanceId !== undefined ? (
           <ModelSelectionControl
+            disabled={!isConfigReady}
             selection={
               selection ??
               createModelSelection(firstInstanceId ?? ProviderInstanceId.make("codex"), "")
@@ -2565,6 +2568,7 @@ export function WriterModelRow({
         <>
           {writerSelection ? (
             <TextGenerationModelControl
+              disabled={!isConfigReady}
               selection={writerSelection}
               settings={unifiedSettings}
               serverProviders={providers}
@@ -2791,12 +2795,17 @@ function SourceControlScopePicker({
 }) {
   const showMachineGroups = groups.length > 1;
   const soleGroup = groups.length === 1 ? (groups[0] ?? null) : null;
+  const singleComputerLabel = soleGroup
+    ? soleGroup.isPrimary
+      ? "This computer"
+      : soleGroup.label
+    : "This computer";
 
   const triggerPrimaryLabel = selectedProject
     ? selectedProject.name
     : showMachineGroups && selectedGroup
       ? selectedGroup.label
-      : "This computer";
+      : singleComputerLabel;
   const triggerSecondaryLabel = selectedProject
     ? selectedProject.disambiguationPath
       ? showMachineGroups && selectedGroup && !selectedGroup.isPrimary
@@ -2814,7 +2823,7 @@ function SourceControlScopePicker({
     return (
       <MenuItem
         data-testid={
-          group.isPrimary
+          !showMachineGroups || group.isPrimary
             ? "source-control-scope-computer"
             : `source-control-scope-machine-${group.environmentId}`
         }
@@ -2823,7 +2832,11 @@ function SourceControlScopePicker({
       >
         <ScopeMachineGlyph isPrimary={group.isPrimary} />
         <span className="min-w-0 flex-1 truncate">
-          {group.isPrimary ? "This computer" : "Computer defaults"}
+          {!showMachineGroups
+            ? singleComputerLabel
+            : group.isPrimary
+              ? "This computer"
+              : "Computer defaults"}
         </span>
         {statusLabel ? (
           <span className="shrink-0 text-xs text-muted-foreground">{statusLabel}</span>
@@ -3311,8 +3324,8 @@ export function SourceControlSettingsPanel({ surface }: { readonly surface?: Set
   const isWaitingForRequestedProject =
     urlTargetsProject &&
     urlMatchedProjectId === null &&
-    selectedServer.isConfigReady &&
-    (selectedServer.descriptor === null ||
+    (!selectedServer.isConfigReady ||
+      selectedServer.descriptor === null ||
       (selectedProjectOverridesSupported && !selectedBootstrapComplete));
 
   const requestedProjectMissing =

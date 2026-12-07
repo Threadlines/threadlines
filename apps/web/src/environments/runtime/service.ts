@@ -2215,6 +2215,7 @@ async function ensureSavedEnvironmentConnection(
           wsBaseUrl: activeRecord.wsBaseUrl,
         },
       });
+      let pendingSourceControlReconnectRefresh = false;
       const connection = createEnvironmentConnection({
         kind: "saved",
         knownEnvironment: {
@@ -2232,7 +2233,7 @@ async function ensureSavedEnvironmentConnection(
         onConfigEvent: (event) => {
           const currentRuntime =
             useSavedEnvironmentRuntimeStore.getState().byId[activeRecord.environmentId];
-          const nextStreamVersion = (currentRuntime?.serverConfigStreamVersion ?? 0) + 1;
+          const currentStreamVersion = currentRuntime?.serverConfigStreamVersion ?? 0;
           if (event.type === "snapshot") {
             const wasStale = currentRuntime?.serverConfigStale === true;
             initialConfigSnapshot.resolve(event.config);
@@ -2240,7 +2241,7 @@ async function ensureSavedEnvironmentConnection(
               descriptor: event.config.environment,
               serverConfig: event.config,
               serverConfigStale: false,
-              serverConfigStreamVersion: nextStreamVersion,
+              serverConfigStreamVersion: currentStreamVersion + 1,
             });
             // A renamed computer comes back as a new snapshot: its saved
             // record follows, so the name stays while it's offline.
@@ -2252,7 +2253,11 @@ async function ensureSavedEnvironmentConnection(
               event.config.sourceControlAuthRevision,
             );
             if (wasStale) {
-              notifySourceControlEnvironmentReconnected(activeRecord.environmentId);
+              if (environmentConnections.get(activeRecord.environmentId) === connection) {
+                notifySourceControlEnvironmentReconnected(activeRecord.environmentId);
+              } else {
+                pendingSourceControlReconnectRefresh = true;
+              }
             }
             return;
           }
@@ -2263,7 +2268,12 @@ async function ensureSavedEnvironmentConnection(
           }
           useSavedEnvironmentRuntimeStore.getState().patch(activeRecord.environmentId, {
             serverConfig: nextConfig,
-            serverConfigStreamVersion: nextStreamVersion,
+            // Only settings-bearing events advance the settings stream version;
+            // unrelated provider/keybinding events must not suppress rollback of
+            // an in-flight failed optimistic settings write.
+            ...(event.type === "settingsUpdated"
+              ? { serverConfigStreamVersion: currentStreamVersion + 1 }
+              : {}),
           });
         },
         onWelcome: (payload) => {
@@ -2346,6 +2356,10 @@ async function ensureSavedEnvironmentConnection(
         }
         pendingEntry.disposeInFlight = null;
         registerConnection(connection);
+        if (pendingSourceControlReconnectRefresh) {
+          pendingSourceControlReconnectRefresh = false;
+          notifySourceControlEnvironmentReconnected(activeRecord.environmentId);
+        }
         return connection;
       } catch (error) {
         if (error instanceof SavedEnvironmentConnectionCancelledError) {

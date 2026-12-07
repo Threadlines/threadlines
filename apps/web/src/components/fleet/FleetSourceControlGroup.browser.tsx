@@ -31,7 +31,7 @@ import {
   writePrimaryEnvironmentDescriptor,
 } from "../../environments/primary";
 import { resetSourceControlDiscoveryStateForTests } from "../../lib/sourceControlDiscoveryState";
-import { AppAtomRegistryProvider } from "../../rpc/atomRegistry";
+import { AppAtomRegistryProvider, resetAppAtomRegistryForTests } from "../../rpc/atomRegistry";
 import { clearServerConfig, setServerConfigSnapshot } from "../../rpc/serverState";
 import { FleetSourceControlGroup } from "./FleetSourceControlGroup";
 
@@ -229,6 +229,7 @@ describe("FleetSourceControlGroup", () => {
 
   beforeEach(() => {
     runtimeHarness.reset();
+    resetAppAtomRegistryForTests();
     resetSourceControlDiscoveryStateForTests();
     resetPrimaryEnvironmentDescriptorForTests();
     __resetEnvironmentApiOverridesForTests();
@@ -243,6 +244,7 @@ describe("FleetSourceControlGroup", () => {
       mounted = null;
     }
     runtimeHarness.reset();
+    resetAppAtomRegistryForTests();
     resetSourceControlDiscoveryStateForTests();
     resetPrimaryEnvironmentDescriptorForTests();
     __resetEnvironmentApiOverridesForTests();
@@ -394,5 +396,62 @@ describe("FleetSourceControlGroup", () => {
       .element(page.getByRole("button", { name: "Open Source Control settings" }))
       .not.toBeInTheDocument();
     expect(discoverLinked).not.toHaveBeenCalled();
+  });
+
+  it("reports unknown hosting auth status instead of claiming no accounts are signed in", async () => {
+    runtimeHarness.setRegistry(LINKED_ENV, { environmentId: LINKED_ENV, label: "Windows PC" });
+    runtimeHarness.patchRuntime(LINKED_ENV, {
+      connectionState: "connected",
+      authState: "authenticated",
+      descriptor: makeDescriptor(LINKED_ENV, "Windows PC"),
+      serverConfig: makeServerConfig(LINKED_ENV, "Windows PC"),
+      serverConfigStale: false,
+      serverConfigStreamVersion: 1,
+    });
+    __setEnvironmentApiOverrideForTests(LINKED_ENV, {
+      settings: { update: vi.fn() },
+    } as unknown as EnvironmentApi);
+    runtimeHarness.connections.set(LINKED_ENV, {
+      environmentId: LINKED_ENV,
+      client: {
+        server: {
+          discoverSourceControl: vi.fn(async () => ({
+            versionControlSystems: [
+              {
+                kind: "git" as const,
+                label: "Git",
+                executable: "git",
+                implemented: true,
+                status: "available" as const,
+                version: Option.some("git version 2.50.0"),
+                installHint: "Install Git.",
+                detail: Option.none(),
+              },
+            ],
+            sourceControlProviders: [
+              {
+                kind: "github" as const,
+                label: "GitHub",
+                executable: "gh",
+                status: "available" as const,
+                version: Option.some("2.65.0"),
+                installHint: "Install gh.",
+                detail: Option.none(),
+                auth: {
+                  status: "unknown" as const,
+                  account: Option.none(),
+                  host: Option.none(),
+                  detail: Option.some("gh auth status timed out"),
+                },
+              },
+            ],
+          })),
+        },
+      },
+    });
+
+    mounted = await renderFleetSourceControl(LINKED_ENV, "Windows PC");
+
+    await expect.element(page.getByText("Git 2.50.0 · Hosting auth status unknown")).toBeVisible();
   });
 });
