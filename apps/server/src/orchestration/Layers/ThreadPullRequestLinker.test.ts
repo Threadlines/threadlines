@@ -481,4 +481,56 @@ describe("ThreadPullRequestLinker", () => {
       url: `https://bitbucket.org/${bitbucketRepo}/pull-requests/31`,
     });
   });
+
+  it("links an Azure DevOps pull request authored by the viewer across dev.azure.com and visualstudio.com URLs", async () => {
+    const azureRepo = "acme/Platform/tools";
+    const azureProject: OrchestrationProjectShell = {
+      ...PROJECT,
+      repositoryIdentity: {
+        canonicalKey: "dev.azure.com/acme/platform/_git/tools",
+        host: "dev.azure.com",
+        locator: {
+          source: "git-remote",
+          remoteName: "origin",
+          remoteUrl: "https://dev.azure.com/acme/Platform/_git/tools",
+        },
+        displayName: "acme/Platform/_git/tools",
+        provider: "azure-devops",
+        owner: "acme/Platform",
+        name: "tools",
+      },
+    };
+    const { detailInputs, finishMessage, linkCommands } = await startLinker(
+      (number) =>
+        Effect.succeed({
+          ...pullRequest(number, { headBranch: "feat/azure-pr" }),
+          provider: "azure-devops",
+          url: `https://dev.azure.com/acme/Platform/_git/tools/pullrequest/${number}`,
+          host: "dev.azure.com",
+        } as PullRequestDetail),
+      {
+        project: azureProject,
+        messageText: [
+          "Opened [#74](https://acme.visualstudio.com/Platform/_git/tools/pullrequest/74?_a=files).",
+          "Also discussed https://dev.azure.com/acme/OtherProject/_git/tools/pullrequest/12.",
+        ].join("\n"),
+      },
+    );
+
+    finishMessage();
+    await vi.waitFor(() => expect(linkCommands()).toHaveLength(1));
+
+    expect(detailInputs).toEqual([
+      {
+        host: "dev.azure.com",
+        repository: azureRepo,
+        number: 74,
+      },
+    ]);
+    expect(linkCommands()[0]).toMatchObject({
+      threadId: THREAD_ID,
+      number: 74,
+      url: "https://dev.azure.com/acme/Platform/_git/tools/pullrequest/74",
+    });
+  });
 });

@@ -111,9 +111,9 @@ const REPOSITORY_CACHE_CAPACITY = 64;
 const LOOKUP_SHARED_TTL = Duration.seconds(30);
 const LOOKUP_CACHE_CAPACITY = 2_000;
 /**
- * The hosts whose list rows say whether the viewer may push. Every host can be
- * asked, but only GitHub, GitLab, and Bitbucket Cloud answers are wired through
- * listing/automation write-access checks; other hosts omit the flag rather than guessing.
+ * The hosts whose list rows say whether the viewer may push. Azure DevOps
+ * always reports `unknown` write access without security-namespace calls, so it
+ * omits the per-repo list lookup and defaults to `unknown` on the client.
  */
 const WRITE_ACCESS_HOSTS: ReadonlySet<SourceControlProviderKind> = new Set([
   "github",
@@ -684,6 +684,7 @@ function rowRead(
     isDraft: row.isDraft,
     settledAt: row.settledAt,
     autoMergeEnabled: row.autoMergeEnabled,
+    ...(row.isCrossRepository === undefined ? {} : { isCrossRepository: row.isCrossRepository }),
     ...(row.mergeGate === undefined ? {} : { mergeGate: row.mergeGate }),
     ...(needsBranchUpdate === undefined ? {} : { needsBranchUpdate }),
   };

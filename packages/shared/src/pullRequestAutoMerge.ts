@@ -135,6 +135,12 @@ export function resolvePullRequestAutoMergeStep(
   if (detail.provider === "bitbucket") {
     return { kind: "stop", reason: "Bitbucket Cloud does not support automatic merge" };
   }
+  if (detail.provider === "azure-devops") {
+    return {
+      kind: "stop",
+      reason: "Azure DevOps uses native auto-complete instead of server-side auto-merge",
+    };
+  }
   const writeAccess = resolvePullRequestWriteAccess(detail.viewer);
   if (writeAccess === "unknown") {
     return { kind: "stop", reason: "Write access could not be confirmed" };

@@ -28,6 +28,7 @@ import {
 } from "@threadlines/shared/git";
 import {
   detectSourceControlProviderFromRemoteUrl,
+  parseAzureDevOpsPullRequestUrl,
   parseBitbucketPullRequestUrl,
   parseGitLabMergeRequestUrl,
   parsePullRequestUrl,
@@ -2300,6 +2301,10 @@ export function SourceControlPanel({
     environmentId,
     "bitbucketPullRequestAutomation",
   );
+  const supportsAzureDevOpsPullRequestAutomation = useConnectedComputerCapability(
+    environmentId,
+    "azureDevOpsPullRequestAutomation",
+  );
   const supportsProjectSourceControlOverrides = useConnectedComputerCapability(
     environmentId,
     "sourceControlProjectOverrides",
@@ -3149,13 +3154,16 @@ export function SourceControlPanel({
           const isAutoFixSupportedProvider =
             providerKind === "github" ||
             (providerKind === "gitlab" && supportsGitLabPullRequestAutomation) ||
-            (providerKind === "bitbucket" && supportsBitbucketPullRequestAutomation);
+            (providerKind === "bitbucket" && supportsBitbucketPullRequestAutomation) ||
+            (providerKind === "azure-devops" && supportsAzureDevOpsPullRequestAutomation);
           const isAutoFixSupportedUrl = (candidateUrl: string): boolean =>
             parsePullRequestUrl(candidateUrl) !== null ||
             (supportsGitLabPullRequestAutomation &&
               parseGitLabMergeRequestUrl(candidateUrl) !== null) ||
             (supportsBitbucketPullRequestAutomation &&
-              parseBitbucketPullRequestUrl(candidateUrl) !== null);
+              parseBitbucketPullRequestUrl(candidateUrl) !== null) ||
+            (supportsAzureDevOpsPullRequestAutomation &&
+              parseAzureDevOpsPullRequestUrl(candidateUrl) !== null);
           const expectedPrBranch =
             result.branch.status === "created" ? (result.branch.name ?? null) : previousBranch;
           if (!activePanelThread) {
@@ -3312,7 +3320,10 @@ export function SourceControlPanel({
       status?.pushRef,
       status?.refName,
       status?.sourceControlProvider?.kind,
+      supportsAzureDevOpsPullRequestAutomation,
+      supportsBitbucketPullRequestAutomation,
       supportsGitCommitNoVerify,
+      supportsGitLabPullRequestAutomation,
       supportsGitPushForceWithLease,
       supportsPullRequestSwitchesByNumber,
       target?.worktreePath,

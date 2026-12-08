@@ -29,6 +29,7 @@ import {
 import {
   canAttemptPullRequestWrite,
   hasConfirmedPullRequestWriteAccess,
+  parseAzureDevOpsPullRequestUrl,
   parseBitbucketPullRequestUrl,
   parseGitLabMergeRequestUrl,
 } from "@threadlines/shared/sourceControl";
@@ -539,17 +540,17 @@ function serverAutoMergeStep(
 
 /**
  * Whether the popover offers "Fix failing checks and review comments". GitHub
- * is always watched, GitLab is watched when the connected server advertises
- * `gitLabPullRequestAutomation`, and Bitbucket Cloud is watched when the server
- * advertises `bitbucketPullRequestAutomation`. Until the detail lands there is
- * nothing to say the host is one the server can read, so the switch waits
- * rather than appearing and then vanishing.
+ * is always watched, and GitLab, Bitbucket Cloud, and Azure DevOps are watched
+ * when the connected server advertises the matching capability. Until the
+ * detail lands there is nothing to say the host is one the server can read, so
+ * the switch waits rather than appearing and then vanishing.
  */
 export function composerAutoFixOffered(
   detail: PullRequestDetail | undefined,
   options?: {
     readonly gitLabPullRequestAutomation?: boolean;
     readonly bitbucketPullRequestAutomation?: boolean;
+    readonly azureDevOpsPullRequestAutomation?: boolean;
   },
 ): boolean {
   if (detail?.provider === "github") {
@@ -558,7 +559,10 @@ export function composerAutoFixOffered(
   if (detail?.provider === "gitlab") {
     return options?.gitLabPullRequestAutomation === true;
   }
-  return detail?.provider === "bitbucket" && options?.bitbucketPullRequestAutomation === true;
+  if (detail?.provider === "bitbucket") {
+    return options?.bitbucketPullRequestAutomation === true;
+  }
+  return detail?.provider === "azure-devops" && options?.azureDevOpsPullRequestAutomation === true;
 }
 
 /** The host's own checks or pipelines page for a change request. */
@@ -573,6 +577,12 @@ export function pullRequestChecksUrl(url: string, provider?: SourceControlProvid
   if (
     provider === "bitbucket" ||
     (provider === undefined && parseBitbucketPullRequestUrl(normalized) !== null)
+  ) {
+    return normalized;
+  }
+  if (
+    provider === "azure-devops" ||
+    (provider === undefined && parseAzureDevOpsPullRequestUrl(normalized) !== null)
   ) {
     return normalized;
   }

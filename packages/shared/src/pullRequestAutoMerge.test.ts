@@ -205,4 +205,20 @@ describe("resolvePullRequestAutoMergeStep", () => {
       reason: "Bitbucket Cloud does not support automatic merge",
     });
   });
+
+  it("stops immediately on Azure DevOps because it uses native auto-complete instead of server-side auto-merge", () => {
+    expect(
+      resolvePullRequestAutoMergeStep(
+        input({
+          provider: "azure-devops",
+          headSha: "1111111111111111111111111111111111111111",
+          mergeGate: "clear",
+          viewer: { canWrite: true, writeAccess: "allowed", canReview: false, canManage: true },
+        }),
+      ),
+    ).toEqual({
+      kind: "stop",
+      reason: "Azure DevOps uses native auto-complete instead of server-side auto-merge",
+    });
+  });
 });

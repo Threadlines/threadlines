@@ -140,6 +140,8 @@ interface PullRequestChipSurface {
   readonly allowedGitLabHosts: ReadonlySet<string>;
   /** Canonical Bitbucket hostnames configured in workspace projects. */
   readonly allowedBitbucketHosts: ReadonlySet<string>;
+  /** Canonical Azure DevOps hostnames configured in workspace projects. */
+  readonly allowedAzureDevOpsHosts: ReadonlySet<string>;
 }
 
 const PullRequestChipSurfaceContext = createContext<PullRequestChipSurface | null>(null);
@@ -157,6 +159,11 @@ export function useAllowedGitLabHosts(): ReadonlySet<string> | undefined {
 /** Bitbucket hostnames configured across workspace projects. */
 export function useAllowedBitbucketHosts(): ReadonlySet<string> | undefined {
   return useContext(PullRequestChipSurfaceContext)?.allowedBitbucketHosts;
+}
+
+/** Azure DevOps hostnames configured across workspace projects. */
+export function useAllowedAzureDevOpsHosts(): ReadonlySet<string> | undefined {
+  return useContext(PullRequestChipSurfaceContext)?.allowedAzureDevOpsHosts;
 }
 
 /** How often a pull request a link on screen points at is read while the user looks. */
@@ -360,54 +367,68 @@ export function PullRequestHoverCardProvider({
     return byKey;
   }, [entries, environmentId, threadPullRequests]);
 
-  const { scopesByRepository, allowedGitHubHosts, allowedGitLabHosts, allowedBitbucketHosts } =
-    useMemo(() => {
-      const byRepository = new Map<string, PullRequestRepositoryScope[]>();
-      const githubHosts = new Set<string>();
-      const gitlabHosts = new Set<string>();
-      const bitbucketHosts = new Set<string>();
-      for (const project of projects) {
-        const repository = projectRepository(project);
-        const provider = projectProviderKind(project);
-        if (
-          repository === null ||
-          (provider !== "github" && provider !== "gitlab" && provider !== "bitbucket")
-        ) {
-          continue;
-        }
-        const host =
-          projectRepositoryHost(project) ??
-          (provider === "gitlab"
-            ? "gitlab.com"
-            : provider === "bitbucket"
-              ? "bitbucket.org"
-              : "github.com");
-        if (provider === "gitlab") {
-          gitlabHosts.add(host);
-        } else if (provider === "bitbucket") {
-          bitbucketHosts.add(host);
-        } else {
-          githubHosts.add(host);
-        }
-        const mapKey = repositoryScopeMapKey(host, repository);
-        const scopes = byRepository.get(mapKey) ?? [];
-        // One project per computer is all a read needs.
-        if (scopes.some((scope) => scope.environmentId === project.environmentId)) continue;
-        scopes.push({
-          environmentId: project.environmentId,
-          projectId: project.id,
-          host,
-          repository,
-        });
-        byRepository.set(mapKey, scopes);
+  const {
+    scopesByRepository,
+    allowedGitHubHosts,
+    allowedGitLabHosts,
+    allowedBitbucketHosts,
+    allowedAzureDevOpsHosts,
+  } = useMemo(() => {
+    const byRepository = new Map<string, PullRequestRepositoryScope[]>();
+    const githubHosts = new Set<string>();
+    const gitlabHosts = new Set<string>();
+    const bitbucketHosts = new Set<string>();
+    const azureDevOpsHosts = new Set<string>();
+    for (const project of projects) {
+      const repository = projectRepository(project);
+      const provider = projectProviderKind(project);
+      if (
+        repository === null ||
+        (provider !== "github" &&
+          provider !== "gitlab" &&
+          provider !== "bitbucket" &&
+          provider !== "azure-devops")
+      ) {
+        continue;
       }
-      return {
-        scopesByRepository: byRepository,
-        allowedGitHubHosts: githubHosts,
-        allowedGitLabHosts: gitlabHosts,
-        allowedBitbucketHosts: bitbucketHosts,
-      };
-    }, [projects]);
+      const host =
+        projectRepositoryHost(project) ??
+        (provider === "gitlab"
+          ? "gitlab.com"
+          : provider === "bitbucket"
+            ? "bitbucket.org"
+            : provider === "azure-devops"
+              ? "dev.azure.com"
+              : "github.com");
+      if (provider === "gitlab") {
+        gitlabHosts.add(host);
+      } else if (provider === "bitbucket") {
+        bitbucketHosts.add(host);
+      } else if (provider === "azure-devops") {
+        azureDevOpsHosts.add(host);
+      } else {
+        githubHosts.add(host);
+      }
+      const mapKey = repositoryScopeMapKey(host, repository);
+      const scopes = byRepository.get(mapKey) ?? [];
+      // One project per computer is all a read needs.
+      if (scopes.some((scope) => scope.environmentId === project.environmentId)) continue;
+      scopes.push({
+        environmentId: project.environmentId,
+        projectId: project.id,
+        host,
+        repository,
+      });
+      byRepository.set(mapKey, scopes);
+    }
+    return {
+      scopesByRepository: byRepository,
+      allowedGitHubHosts: githubHosts,
+      allowedGitLabHosts: gitlabHosts,
+      allowedBitbucketHosts: bitbucketHosts,
+      allowedAzureDevOpsHosts: azureDevOpsHosts,
+    };
+  }, [projects]);
 
   const surface = useMemo<PullRequestChipSurface>(
     () => ({
@@ -417,8 +438,10 @@ export function PullRequestHoverCardProvider({
       allowedGitHubHosts,
       allowedGitLabHosts,
       allowedBitbucketHosts,
+      allowedAzureDevOpsHosts,
     }),
     [
+      allowedAzureDevOpsHosts,
       allowedBitbucketHosts,
       allowedGitHubHosts,
       allowedGitLabHosts,
@@ -477,7 +500,11 @@ function PullRequestHoverCardContent({
   const timestamp = detail ? formatRelativeTimeLabel(settledAt ?? detail.updatedAt, nowMs) : null;
   const host = canonicalSourceControlHost(reference.host);
   const repositoryLabel =
-    host && host !== "github.com" && host !== "gitlab.com" && host !== "bitbucket.org"
+    host &&
+    host !== "github.com" &&
+    host !== "gitlab.com" &&
+    host !== "bitbucket.org" &&
+    host !== "dev.azure.com"
       ? `${host}/${reference.repository}`
       : reference.repository;
 

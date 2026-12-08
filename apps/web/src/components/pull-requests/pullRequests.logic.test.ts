@@ -2631,4 +2631,57 @@ describe("branch update status, expected checks, and merge block diagnostics", (
       }),
     ).toBe("Behind main");
   });
+
+  it("extracts Azure DevOps PRs from gitStatus and matches bare Azure DevOps URL aliases", () => {
+    const fromStatus = pullRequestFromGitStatus(
+      "feat/azure-checks",
+      gitStatus({
+        refName: "feat/azure-checks",
+        sourceControlProvider: {
+          kind: "azure-devops",
+          name: "Azure DevOps",
+          baseUrl: "https://dev.azure.com",
+        },
+        pr: {
+          number: 74,
+          title: "Wire Azure DevOps checks",
+          url: "https://acme.visualstudio.com/Platform/_git/tools/pullrequest/74",
+          baseRef: "main",
+          headRef: "feat/azure-checks",
+          state: "open",
+          autoMergeEnabled: true,
+        },
+      }),
+    );
+
+    expect(fromStatus).toMatchObject({
+      number: 74,
+      host: "dev.azure.com",
+      repository: "acme/Platform/tools",
+      autoMergeEnabled: true,
+    });
+
+    const targetUrl = "https://dev.azure.com/acme/Platform/_git/Platform/pullrequest/74";
+    expect(
+      isLinkToPullRequest(
+        "https://dev.azure.com/acme/Platform/_git/Platform/pullrequest/74",
+        targetUrl,
+      ),
+    ).toBe(true);
+    expect(
+      isLinkToPullRequest("https://acme.visualstudio.com/_git/Platform/pullrequest/74", targetUrl),
+    ).toBe(true);
+    expect(
+      isLinkToPullRequest(
+        "https://dev.azure.com/acme/_git/Platform/pullrequest/74?_a=files",
+        targetUrl,
+      ),
+    ).toBe(false);
+    expect(
+      isLinkToPullRequest(
+        "https://dev.azure.com/acme/Platform/_git/Platform/pullrequest/74/files",
+        targetUrl,
+      ),
+    ).toBe(false);
+  });
 });

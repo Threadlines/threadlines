@@ -22,8 +22,10 @@ import type {
 } from "@threadlines/contracts";
 import { normalizeGitRemoteUrl } from "@threadlines/shared/git";
 import {
+  canonicalAzureDevOpsRepositoryScope,
   canonicalHostFromUrl,
   canonicalSourceControlHost,
+  parseChangeRequestUrl,
   pullRequestIdentityKey,
 } from "@threadlines/shared/sourceControl";
 import * as Clock from "effect/Clock";
@@ -54,6 +56,8 @@ export interface PullRequestRead {
   readonly settledAt?: string | null | undefined;
   /** Armed or queued to merge; absent where the read does not say. */
   readonly autoMergeEnabled?: boolean | undefined;
+  /** True when the pull request originates from a fork / cross-repository source. */
+  readonly isCrossRepository?: boolean | undefined;
   /** Branch-rule gate; absent where the read does not say. */
   readonly mergeGate?: PullRequestMergeGate | undefined;
   /** Whether the branch must be updated before merging; absent where the read does not know. */
@@ -74,6 +78,8 @@ export interface StoredPullRequestRecord {
   /** Apart from the state: a read that cannot tell drafts apart says nothing about one. */
   readonly draftReadAtMs: number | null;
   readonly autoMergeReadAtMs: number | null;
+  readonly isCrossRepository?: boolean | undefined;
+  readonly isCrossRepositoryReadAtMs: number | null;
   readonly mergeGateReadAtMs: number | null;
   readonly needsBranchUpdateReadAtMs: number | null;
   readonly checksReadAtMs: number | null;
@@ -105,6 +111,9 @@ export function recordPullRequestRead(
   const takesAutoMerge =
     read.autoMergeEnabled !== undefined &&
     (previous?.autoMergeReadAtMs == null || readAtMs >= previous.autoMergeReadAtMs);
+  const takesCrossRepository =
+    read.isCrossRepository !== undefined &&
+    (previous?.isCrossRepositoryReadAtMs == null || readAtMs >= previous.isCrossRepositoryReadAtMs);
   const takesMergeGate =
     read.mergeGate !== undefined &&
     (previous?.mergeGateReadAtMs == null || readAtMs >= previous.mergeGateReadAtMs);
@@ -124,6 +133,9 @@ export function recordPullRequestRead(
       : (read.settledAt ?? (before?.state === read.state ? before.settledAt : undefined))
     : before?.settledAt;
   const autoMergeEnabled = takesAutoMerge ? read.autoMergeEnabled : before?.autoMergeEnabled;
+  const isCrossRepository = takesCrossRepository
+    ? read.isCrossRepository
+    : previous?.isCrossRepository;
   const mergeGate = open ? (takesMergeGate ? read.mergeGate : before?.mergeGate) : undefined;
   const needsBranchUpdate = open
     ? takesNeedsBranchUpdate
@@ -162,6 +174,10 @@ export function recordPullRequestRead(
     stateReadAtMs: takesState ? readAtMs : (previous?.stateReadAtMs ?? readAtMs),
     draftReadAtMs: takesDraft ? readAtMs : (previous?.draftReadAtMs ?? null),
     autoMergeReadAtMs: takesAutoMerge ? readAtMs : (previous?.autoMergeReadAtMs ?? null),
+    ...(isCrossRepository === undefined ? {} : { isCrossRepository }),
+    isCrossRepositoryReadAtMs: takesCrossRepository
+      ? readAtMs
+      : (previous?.isCrossRepositoryReadAtMs ?? null),
     mergeGateReadAtMs: takesMergeGate ? readAtMs : (previous?.mergeGateReadAtMs ?? null),
     needsBranchUpdateReadAtMs: takesNeedsBranchUpdate
       ? readAtMs
@@ -325,15 +341,60 @@ export const make = Effect.gen(function* () {
         // another group's `owner/name` with the same branch never answers.
         const repositoryPrefix =
           input.repositoryKey === null ? null : `${input.repositoryKey.toLowerCase()}/`;
+        const azureRepositoryScope =
+          input.repositoryKey === null
+            ? null
+            : canonicalAzureDevOpsRepositoryScope(input.repositoryKey);
         const urls = new Set(input.urls);
-        return Array.from(current.records.values(), (entry) => entry.observation).filter(
-          (observation) =>
-            urls.has(observation.url) ||
-            (repositoryPrefix !== null &&
-              input.branch !== null &&
-              observation.headBranch === input.branch &&
-              normalizeGitRemoteUrl(observation.url).startsWith(repositoryPrefix)),
-        );
+        const urlIdentityKeys = new Set<string>();
+        for (const url of input.urls) {
+          const parsed = parseChangeRequestUrl(url);
+          if (parsed !== null) {
+            const key = pullRequestIdentityKey({
+              url,
+              host: parsed.host,
+              repository: parsed.repository,
+              number: parsed.number,
+            });
+            if (key !== null) {
+              urlIdentityKeys.add(key);
+            }
+          }
+        }
+        return Array.from(current.records.values())
+          .filter((entry) => {
+            const observation = entry.observation;
+            if (urls.has(observation.url)) {
+              return true;
+            }
+            if (urlIdentityKeys.size > 0) {
+              const obsKey = pullRequestIdentityKey(observation);
+              if (obsKey !== null && urlIdentityKeys.has(obsKey)) {
+                return true;
+              }
+            }
+            if (
+              entry.isCrossRepository === true ||
+              input.branch === null ||
+              observation.headBranch !== input.branch
+            ) {
+              return false;
+            }
+            if (
+              repositoryPrefix !== null &&
+              normalizeGitRemoteUrl(observation.url).startsWith(repositoryPrefix)
+            ) {
+              return true;
+            }
+            if (azureRepositoryScope !== null && observation.provider === "azure-devops") {
+              const obsScope =
+                canonicalAzureDevOpsRepositoryScope(observation.url) ??
+                `dev.azure.com/${observation.repository.toLowerCase()}`;
+              return obsScope === azureRepositoryScope;
+            }
+            return false;
+          })
+          .map((entry) => entry.observation);
       }),
     );
 

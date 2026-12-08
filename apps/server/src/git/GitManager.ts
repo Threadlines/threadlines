@@ -395,14 +395,17 @@ function matchesBranchHeadContext(
 /**
  * What a branch's pull request search said about one change request, for the
  * shared record. Pull requests and merge requests whose address names their
- * repository (GitHub, GitLab, and Bitbucket Cloud) are recorded; the search
- * cannot tell drafts apart.
+ * repository (GitHub, GitLab, Bitbucket Cloud, and Azure DevOps) are recorded;
+ * fork pull requests are excluded so they cannot masquerade as the local
+ * repository's same-named branch in shared branch observations.
  */
 function changeRequestRead(summary: ChangeRequest): ReadonlyArray<PullRequestRead> {
   if (
-    summary.provider !== "github" &&
-    summary.provider !== "gitlab" &&
-    summary.provider !== "bitbucket"
+    summary.isCrossRepository ||
+    (summary.provider !== "github" &&
+      summary.provider !== "gitlab" &&
+      summary.provider !== "bitbucket" &&
+      summary.provider !== "azure-devops")
   ) {
     return [];
   }

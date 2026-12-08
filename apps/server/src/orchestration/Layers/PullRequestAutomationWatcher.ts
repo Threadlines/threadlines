@@ -49,6 +49,7 @@ import {
   changeRequestRepositoryName,
   defaultSourceControlHost,
   parseChangeRequestUrl,
+  pullRequestIdentityKey,
   repositoryHostOf,
   resolveChangeRequestPresentationForKind,
 } from "@threadlines/shared/sourceControl";
@@ -104,11 +105,14 @@ const MAX_IN_MOTION_MS = 30 * 60 * 1_000;
 const MAX_REST_MS = 30 * 60 * 1_000;
 const REST_SHARE_OF_IDLE_TIME = 10;
 
-/** GitHub, GitLab, and Bitbucket Cloud answer the reads this needs; see `WRITE_ACCESS_HOSTS`. */
+/** GitHub, GitLab, Bitbucket Cloud, and Azure DevOps answer the reads this needs. */
 function toSupportedProvider(
   provider: string | undefined,
-): "github" | "gitlab" | "bitbucket" | null {
-  return provider === "github" || provider === "gitlab" || provider === "bitbucket"
+): "github" | "gitlab" | "bitbucket" | "azure-devops" | null {
+  return provider === "github" ||
+    provider === "gitlab" ||
+    provider === "bitbucket" ||
+    provider === "azure-devops"
     ? provider
     : null;
 }
@@ -271,10 +275,12 @@ function listActivityComments(activity: PullRequestActivity): ReadonlyArray<Auto
   return collected;
 }
 
+function checkBaselineKey(check: PullRequestDetail["checks"][number]): string {
+  return check.id ?? check.name;
+}
+
 function failingCheckNames(detail: PullRequestDetail): ReadonlySet<string> {
-  return new Set(
-    detail.checks.filter((check) => check.status === "failure").map((check) => check.name),
-  );
+  return new Set(detail.checks.filter((check) => check.status === "failure").map(checkBaselineKey));
 }
 
 /**
@@ -286,7 +292,27 @@ function failingCheckNames(detail: PullRequestDetail): ReadonlySet<string> {
  */
 function isSamePullRequest(left: string, right: string): boolean {
   const normalize = (url: string) => url.trim().replace(/\/+$/u, "").toLowerCase();
-  return normalize(left) === normalize(right);
+  if (normalize(left) === normalize(right)) {
+    return true;
+  }
+  const leftParsed = parseChangeRequestUrl(left);
+  const rightParsed = parseChangeRequestUrl(right);
+  if (leftParsed === null || rightParsed === null || leftParsed.provider !== rightParsed.provider) {
+    return false;
+  }
+  const leftKey = pullRequestIdentityKey({
+    url: left,
+    host: leftParsed.host,
+    repository: leftParsed.repository,
+    number: leftParsed.number,
+  });
+  const rightKey = pullRequestIdentityKey({
+    url: right,
+    host: rightParsed.host,
+    repository: rightParsed.repository,
+    number: rightParsed.number,
+  });
+  return leftKey !== null && leftKey === rightKey;
 }
 
 /**
@@ -407,7 +433,7 @@ function combineOutcomes(left: LookOutcome, right: LookOutcome): LookOutcome {
 interface SweepCandidate {
   readonly thread: OrchestrationThreadShell;
   readonly project: OrchestrationProjectShell;
-  readonly provider: "github" | "gitlab" | "bitbucket";
+  readonly provider: "github" | "gitlab" | "bitbucket" | "azure-devops";
   readonly host: string;
   readonly repository: string;
 }
@@ -1313,18 +1339,23 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
           return "watching";
         }
 
+        const { mode: autoFixMode } = yield* readAutoFixSettings(thread.projectId);
         const activity = yield* attempt(
           "activity-read",
           thread.id,
           pullRequestService.activity(reference),
         );
-        if (activity === null) {
+        if (activity === null && autoFixMode !== "checks") {
           return "watching";
         }
 
         const currentFailing = failingCheckNames(detail);
-        const comments = listActivityComments(activity);
-        const commentIds = new Set(comments.map((comment) => comment.id));
+        const comments = activity === null ? [] : listActivityComments(activity);
+        const storedBaseline = (yield* Ref.get(baselinesRef)).get(key);
+        const commentIds =
+          activity === null
+            ? (storedBaseline?.commentIds ?? new Set<string>())
+            : new Set(comments.map((comment) => comment.id));
         const queueRemoval = detail.mergeQueue?.removal ?? null;
         // A switch that just came on starts from no failing checks and no
         // removal from the merge queue, whatever it saw before. Remarks already
@@ -1338,7 +1369,7 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
         const headSha = detail.headSha ?? null;
         const baseline = freshlyArmed
           ? { failingCheckNames: new Set<string>(), headSha, commentIds, queueRemovalId: null }
-          : (yield* Ref.get(baselinesRef)).get(key);
+          : storedBaseline;
 
         // First sight of this pull request since the server started. Record it
         // and act on what happens next, not on what was already there.
@@ -1370,16 +1401,27 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
           detail.checksState === "pending" || awaitingPush
             ? []
             : detail.checks
-                .filter((check) => check.status === "failure" && !carriedFailing.has(check.name))
+                .filter(
+                  (check) =>
+                    check.status === "failure" && !carriedFailing.has(checkBaselineKey(check)),
+                )
                 .map((check) => ({ name: check.name, url: check.url }));
-        const { mode: autoFixMode } = yield* readAutoFixSettings(thread.projectId);
-        // Bitbucket scoped repository/workspace access tokens cannot read `/user`,
-        // so the server cannot tell the viewer's own comments apart from reviewers'.
-        // Keep failing-check auto-fix active while skipping comment auto-fix so the
-        // watcher never replies to the viewer's own remarks in a loop.
-        const viewerKnown = detail.viewerIsAuthor || detail.viewer.canReview;
+        // Bitbucket scoped access tokens cannot read `/user`, and some Azure
+        // DevOps sessions can omit viewer identity. Prefer the activity read's
+        // own `viewerKnown` flag (which classified `viewerIsAuthor` on these
+        // comments) over cached detail flags so an activity 403 never replies
+        // to the viewer's own remarks in a loop.
+        const viewerKnown =
+          activity?.viewerKnown !== undefined
+            ? activity.viewerKnown
+            : detail.viewerIsAuthor || detail.viewer.canReview;
         const includeComments =
-          autoFixMode !== "checks" && (detail.provider !== "bitbucket" || viewerKnown);
+          autoFixMode !== "checks" &&
+          activity !== null &&
+          (activity.viewerKnown !== undefined
+            ? activity.viewerKnown
+            : (detail.provider !== "bitbucket" && detail.provider !== "azure-devops") ||
+              viewerKnown);
         const newComments: PullRequestAutoFixComment[] = includeComments
           ? comments
               .filter((comment) => !comment.viewerIsAuthor && !baseline.commentIds.has(comment.id))

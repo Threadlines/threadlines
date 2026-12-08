@@ -309,6 +309,13 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
    */
   bitbucketPullRequestAutomation: Schema.optionalKey(Schema.Boolean),
   /**
+   * The server links Azure DevOps pull requests from assistant messages,
+   * supports Azure DevOps PR lookup and policy checks, and watches them for
+   * auto-fix. Older servers omit it; clients keep Azure DevOps auto-fix hidden
+   * for them.
+   */
+  azureDevOpsPullRequestAutomation: Schema.optionalKey(Schema.Boolean),
+  /**
    * The server persists and applies per-project Source Control overrides
    * (`ServerSettings.sourceControlProjectOverrides`) and honors optional
    * `projectId` on Git and worktree RPC inputs. Older servers omit it; clients

@@ -677,6 +677,11 @@ export const PullRequestActivity = Schema.Struct({
   reactions: Schema.Array(PullRequestReaction),
   /** True when the host had more comments, reviews, or review threads than the read cap loaded. */
   truncated: Schema.optionalKey(Schema.Boolean),
+  /**
+   * Whether the provider knew the authenticated viewer when classifying
+   * `viewerIsAuthor` on comments in this activity snapshot.
+   */
+  viewerKnown: Schema.optionalKey(Schema.Boolean),
 });
 export type PullRequestActivity = typeof PullRequestActivity.Type;
 

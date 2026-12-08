@@ -15,6 +15,8 @@ export interface NormalizedAzureDevOpsPullRequestRecord {
   readonly headRefName: string;
   readonly state: "open" | "closed" | "merged";
   readonly updatedAt: Option.Option<DateTime.Utc>;
+  readonly isCrossRepository: boolean;
+  readonly autoMergeEnabled: boolean;
 }
 
 const AzureDevOpsPullRequestSchema = Schema.Struct({
@@ -35,6 +37,8 @@ const AzureDevOpsPullRequestSchema = Schema.Struct({
   sourceRefName: TrimmedNonEmptyString,
   targetRefName: TrimmedNonEmptyString,
   status: Schema.String,
+  autoCompleteSetBy: Schema.optional(Schema.NullOr(Schema.Unknown)),
+  forkSource: Schema.optional(Schema.NullOr(Schema.Unknown)),
   creationDate: Schema.optional(Schema.OptionFromNullOr(Schema.DateTimeUtcFromString)),
   closedDate: Schema.optional(Schema.OptionFromNullOr(Schema.DateTimeUtcFromString)),
   _links: Schema.optional(
@@ -165,6 +169,8 @@ function normalizeAzureDevOpsPullRequestRecord(
     updatedAt: (raw.closedDate ?? Option.none()).pipe(
       Option.orElse(() => raw.creationDate ?? Option.none()),
     ),
+    isCrossRepository: (raw.forkSource ?? null) !== null,
+    autoMergeEnabled: (raw.autoCompleteSetBy ?? null) !== null,
   };
 }
 

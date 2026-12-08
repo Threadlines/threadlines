@@ -512,6 +512,10 @@ function ComposerPullRequestChecksPopover({
     pullRequest.environmentId,
     "bitbucketPullRequestAutomation",
   );
+  const azureDevOpsPullRequestAutomation = useConnectedComputerCapability(
+    pullRequest.environmentId,
+    "azureDevOpsPullRequestAutomation",
+  );
   const notice = composerPullRequestChecksNotice({
     detail,
     failed: read.error !== null,
@@ -571,6 +575,7 @@ function ComposerPullRequestChecksPopover({
       {composerAutoFixOffered(detail, {
         gitLabPullRequestAutomation,
         bitbucketPullRequestAutomation,
+        azureDevOpsPullRequestAutomation,
       }) ? (
         <ComposerPullRequestThreadSwitch
           checked={pullRequest.autoFix.checked}

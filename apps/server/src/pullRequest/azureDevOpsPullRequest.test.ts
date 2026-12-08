@@ -3,15 +3,25 @@ import { assert, describe, it } from "@effect/vitest";
 import * as Result from "effect/Result";
 
 import {
+  AZURE_DEVOPS_POLICY_TYPE_BUILD,
+  AZURE_DEVOPS_POLICY_TYPE_COMMENTS,
+  AZURE_DEVOPS_POLICY_TYPE_MIN_REVIEWERS,
+  AZURE_DEVOPS_POLICY_TYPE_STATUS,
   azureDevOpsPullRequestMatchesRepository,
   decodeAzureDevOpsCommitsJson,
   decodeAzureDevOpsConnectionDataViewerJson,
   decodeAzureDevOpsIterationChangesJson,
   decodeAzureDevOpsIterationsJson,
   decodeAzureDevOpsItemsBatchJson,
+  decodeAzureDevOpsPolicyEvaluationsJson,
+  decodeAzureDevOpsPolicyEvaluationsPageJson,
   decodeAzureDevOpsPullRequestJson,
   decodeAzureDevOpsPullRequestListJson,
+  decodeAzureDevOpsPullRequestPageJson,
+  decodeAzureDevOpsPullRequestStatusesJson,
   decodeAzureDevOpsThreadRootCommentIdJson,
+  deriveAzureDevOpsChecksAndPolicies,
+  deriveAzureDevOpsReviewDecision,
   partitionAzureDevOpsThreadsJson,
 } from "./azureDevOpsPullRequest.ts";
 
@@ -142,13 +152,18 @@ describe("decodeAzureDevOpsPullRequestJson", () => {
     assert.deepStrictEqual(row?.repositoryTarget, {
       organizationBase: "https://dev.azure.com/acme",
       project: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+      projectId: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+      projectName: "Platform",
       repositoryId: "11111111-2222-3333-4444-555555555555",
     });
     assert.deepStrictEqual(row?.forkSourceTarget, {
       organizationBase: "https://dev.azure.com/acme",
       project: "ffffffff-eeee-dddd-cccc-bbbbbbbbbbbb",
+      projectId: "ffffffff-eeee-dddd-cccc-bbbbbbbbbbbb",
+      projectName: "Contrib",
       repositoryId: "99999999-8888-7777-6666-555555555555",
     });
+    assert.equal(row?.isCrossRepository, true);
   });
 
   it("matches repository coordinates across dev.azure.com, visualstudio.com, and legacy targets", () => {
@@ -526,5 +541,423 @@ describe("Azure DevOps diff & review auxiliary decoders", () => {
       ),
     );
     assert.equal(partitioned.reviewThreads[0]?.path, "report ");
+  });
+});
+
+describe("Azure DevOps policy evaluations, PR statuses, and merge gate derivation", () => {
+  it("decodes policy evaluations, preserves distinct policy IDs, honors authorized status publishers, and emits unmatched external statuses", () => {
+    const policies = success(
+      decodeAzureDevOpsPolicyEvaluationsJson(
+        JSON.stringify({
+          value: [
+            {
+              evaluationId: "eval-build-1",
+              status: "rejected",
+              configuration: {
+                id: 10,
+                isEnabled: true,
+                isDeleted: false,
+                isBlocking: true,
+                type: { id: AZURE_DEVOPS_POLICY_TYPE_BUILD, displayName: "Build" },
+                settings: { displayName: "CI Build" },
+              },
+              context: { buildId: 401, buildDefinitionName: "CI Build" },
+            },
+            {
+              evaluationId: "eval-build-2",
+              status: "approved",
+              configuration: {
+                id: 11,
+                isEnabled: true,
+                isDeleted: false,
+                isBlocking: false,
+                type: { id: AZURE_DEVOPS_POLICY_TYPE_BUILD, displayName: "Build" },
+                settings: { displayName: "CI Build" },
+              },
+              context: { buildId: 402, buildDefinitionName: "CI Build" },
+            },
+            {
+              evaluationId: "eval-manual-opt",
+              status: "queued",
+              configuration: {
+                id: 12,
+                isEnabled: true,
+                isBlocking: false,
+                type: { id: AZURE_DEVOPS_POLICY_TYPE_BUILD, displayName: "Build" },
+                settings: { displayName: "Nightly Bench", manualQueueOnly: true },
+              },
+              context: {},
+            },
+            {
+              evaluationId: "eval-expired",
+              status: "approved",
+              configuration: {
+                id: 13,
+                isEnabled: true,
+                isBlocking: true,
+                type: { id: AZURE_DEVOPS_POLICY_TYPE_BUILD, displayName: "Build" },
+                settings: { displayName: "Smoke" },
+              },
+              context: { buildId: 403, isExpired: true },
+            },
+            {
+              evaluationId: "eval-status-auth",
+              status: "queued",
+              configuration: {
+                id: 20,
+                isEnabled: true,
+                isBlocking: true,
+                type: { id: AZURE_DEVOPS_POLICY_TYPE_STATUS, displayName: "Status" },
+                settings: {
+                  statusGenre: "ci",
+                  statusName: "security",
+                  authorId: "authorized-bot-guid",
+                },
+              },
+            },
+            {
+              evaluationId: "eval-comments",
+              status: "approved",
+              configuration: {
+                id: 30,
+                isEnabled: true,
+                isBlocking: true,
+                type: {
+                  id: AZURE_DEVOPS_POLICY_TYPE_COMMENTS,
+                  displayName: "Comment requirements",
+                },
+              },
+            },
+            {
+              evaluationId: "eval-reviewers",
+              status: "running",
+              configuration: {
+                id: 31,
+                isEnabled: true,
+                isBlocking: true,
+                type: {
+                  id: AZURE_DEVOPS_POLICY_TYPE_MIN_REVIEWERS,
+                  displayName: "Minimum number of reviewers",
+                },
+              },
+            },
+            // Disabled policy should be ignored.
+            {
+              evaluationId: "eval-disabled",
+              status: "rejected",
+              configuration: {
+                id: 99,
+                isEnabled: false,
+                isBlocking: true,
+                type: { id: AZURE_DEVOPS_POLICY_TYPE_BUILD, displayName: "Build" },
+                settings: { displayName: "Ignored" },
+              },
+            },
+          ],
+        }),
+      ),
+    );
+
+    const statuses = success(
+      decodeAzureDevOpsPullRequestStatusesJson(
+        JSON.stringify({
+          value: [
+            // Unauthorized publisher trying to spoof the status policy: must NOT override policy status or attach its URL.
+            {
+              id: 1,
+              iterationId: 2,
+              state: "succeeded",
+              description: "Spoofed green",
+              targetUrl: "https://evil.example/spoof",
+              context: { genre: "ci", name: "security" },
+              createdBy: { id: "unauthorized-user" },
+            },
+            // Stale failure from iteration 1 must be ignored when latest iteration is 2.
+            {
+              id: 2,
+              iterationId: 1,
+              state: "failed",
+              description: "Old iteration failure",
+              context: { genre: "external", name: "lint" },
+            },
+            // Unmatched current-iteration external status must surface as an optional check.
+            {
+              id: 3,
+              iterationId: 2,
+              state: "succeeded",
+              description: "All lint rules passed",
+              targetUrl: "https://ci.example/runs/3",
+              context: { genre: "external", name: "lint" },
+            },
+          ],
+        }),
+      ),
+    );
+
+    const derived = deriveAzureDevOpsChecksAndPolicies({
+      organizationBase: "https://dev.azure.com/acme",
+      projectSegment: "My Platform",
+      latestIterationId: 2,
+      policies,
+      statuses,
+      reviewers: [
+        { id: "u1", kind: "user", login: "alice@acme.test", state: "approved", avatarUrl: null },
+      ],
+      mergeability: "mergeable",
+      rejectedByPolicy: false,
+      state: "open",
+    });
+
+    assert.equal(derived.checksState, "failure");
+    assert.equal(derived.reviewDecision, "review-required");
+    assert.equal(derived.requiresConversationResolution, true);
+    assert.equal(derived.mergeGate, "blocked");
+    assert.deepStrictEqual(derived.checks, [
+      {
+        id: "policy:10",
+        name: "CI Build",
+        status: "failure",
+        description: null,
+        url: "https://dev.azure.com/acme/My%20Platform/_build/results?buildId=401",
+        required: true,
+      },
+      {
+        id: "policy:11",
+        name: "CI Build",
+        status: "success",
+        description: null,
+        url: "https://dev.azure.com/acme/My%20Platform/_build/results?buildId=402",
+        required: false,
+      },
+      {
+        id: "policy:12",
+        name: "Nightly Bench",
+        status: "skipped",
+        description: null,
+        url: null,
+        required: false,
+      },
+      {
+        id: "policy:13",
+        name: "Smoke",
+        status: "pending",
+        description: "Build expired",
+        url: "https://dev.azure.com/acme/My%20Platform/_build/results?buildId=403",
+        required: true,
+      },
+      {
+        id: "policy:20",
+        name: "ci/security",
+        status: "pending",
+        description: null,
+        url: null,
+        required: true,
+        expected: true,
+      },
+      {
+        id: "status:external/lint",
+        name: "external/lint",
+        status: "success",
+        description: "All lint rules passed",
+        url: "https://ci.example/runs/3",
+        required: false,
+      },
+    ]);
+  });
+
+  it("sets mergeGate to clear when all blocking policies are approved and reports changes-requested over reviewer policies", () => {
+    const policies = success(
+      decodeAzureDevOpsPolicyEvaluationsJson(
+        JSON.stringify({
+          value: [
+            {
+              evaluationId: "eval-status",
+              status: "approved",
+              configuration: {
+                id: 50,
+                isEnabled: true,
+                isBlocking: true,
+                type: { id: AZURE_DEVOPS_POLICY_TYPE_STATUS, displayName: "Status" },
+                settings: {
+                  statusGenre: "ci",
+                  statusName: "unit",
+                  authorId: "bot-guid",
+                },
+              },
+            },
+          ],
+        }),
+      ),
+    );
+    const statuses = success(
+      decodeAzureDevOpsPullRequestStatusesJson(
+        JSON.stringify({
+          value: [
+            {
+              id: 7,
+              iterationId: 1,
+              state: "succeeded",
+              description: "Unit tests green",
+              targetUrl: "https://ci.example/unit/7",
+              context: { genre: "ci", name: "unit" },
+              createdBy: { id: "bot-guid" },
+            },
+          ],
+        }),
+      ),
+    );
+
+    const clear = deriveAzureDevOpsChecksAndPolicies({
+      organizationBase: "https://dev.azure.com/acme",
+      projectSegment: "Platform",
+      latestIterationId: 1,
+      policies,
+      statuses,
+      reviewers: [
+        { id: "u1", kind: "user", login: "alice@acme.test", state: "approved", avatarUrl: null },
+      ],
+      mergeability: "mergeable",
+      rejectedByPolicy: false,
+      state: "open",
+    });
+
+    assert.equal(clear.mergeGate, "clear");
+    assert.equal(clear.checksState, "success");
+    assert.equal(clear.reviewDecision, "approved");
+    assert.equal(clear.requiresConversationResolution, false);
+    assert.equal(clear.checks[0]?.url, "https://ci.example/unit/7");
+    assert.equal(clear.checks[0]?.description, "Unit tests green");
+
+    assert.equal(
+      deriveAzureDevOpsReviewDecision(
+        [
+          { id: "u1", kind: "user", login: "alice@acme.test", state: "approved", avatarUrl: null },
+          {
+            id: "u2",
+            kind: "user",
+            login: "bob@acme.test",
+            state: "changes-requested",
+            avatarUrl: null,
+          },
+        ],
+        policies,
+      ),
+      "changes-requested",
+    );
+  });
+
+  it("preserves build policies with stringified settings, blocks clear mergeGate on malformed policies or pending required reviewers, and filters iteration-scoped statuses when latestIterationId is null", () => {
+    // A1: unused settings fields (like stringified buildDefinitionId) must NOT drop a rejected policy,
+    // and truly malformed entries must set incomplete=true so mergeGate never turns clear.
+    const page = success(
+      decodeAzureDevOpsPolicyEvaluationsPageJson(
+        JSON.stringify({
+          value: [
+            {
+              evaluationId: "eval-str-def",
+              status: "approved",
+              configuration: {
+                id: "77",
+                isEnabled: true,
+                isBlocking: true,
+                type: { id: AZURE_DEVOPS_POLICY_TYPE_BUILD, displayName: "Build" },
+                settings: { displayName: "CI", buildDefinitionId: "42" },
+              },
+              context: { buildId: "901" },
+            },
+            {
+              evaluationId: "eval-malformed",
+              status: "rejected",
+              configuration: { id: { bad: true } },
+            },
+          ],
+        }),
+      ),
+    );
+    assert.equal(page.incomplete, true);
+    assert.equal(page.records.length, 1);
+    assert.equal(page.records[0]?.configurationId, 77);
+    assert.equal(page.records[0]?.buildId, 901);
+
+    const incompleteGate = deriveAzureDevOpsChecksAndPolicies({
+      organizationBase: "https://dev.azure.com/acme",
+      projectSegment: "Platform",
+      latestIterationId: null,
+      policies: page.records,
+      policiesIncomplete: page.incomplete,
+      statuses: [
+        {
+          id: 1,
+          iterationId: 1,
+          state: "failed",
+          name: "old-iter-check",
+          genre: "ci",
+          description: "Stale failure",
+          targetUrl: null,
+          authorId: null,
+          updatedAt: null,
+        },
+        {
+          id: 2,
+          iterationId: null,
+          state: "succeeded",
+          name: "pr-wide-check",
+          genre: "ci",
+          description: "PR wide ok",
+          targetUrl: null,
+          authorId: null,
+          updatedAt: null,
+        },
+      ],
+      reviewers: [],
+      mergeability: "mergeable",
+      rejectedByPolicy: false,
+      state: "open",
+    });
+    assert.equal(incompleteGate.mergeGate, undefined);
+    // A6: unknown latestIterationId admits PR-wide statuses only, not iteration-scoped ones.
+    assert.deepStrictEqual(
+      incompleteGate.checks.map((check) => check.name),
+      ["CI", "ci/pr-wide-check"],
+    );
+
+    // A2: a pending required reviewer blocks approval and clear mergeGate even with an optional approval.
+    const rowWithPendingRequired = success(
+      decodeAzureDevOpsPullRequestJson(
+        JSON.stringify(
+          pullRequest({
+            mergeStatus: "succeeded",
+            reviewers: [
+              { id: "u1", uniqueName: "optional@acme.test", vote: 10, isRequired: false },
+              { id: "u2", uniqueName: "required@acme.test", vote: 0, isRequired: true },
+            ],
+          }),
+        ),
+      ),
+    );
+    assert.equal(rowWithPendingRequired?.hasPendingRequiredReviewer, true);
+    const requiredDerived = deriveAzureDevOpsChecksAndPolicies({
+      organizationBase: "https://dev.azure.com/acme",
+      projectSegment: "Platform",
+      latestIterationId: 1,
+      policies: [],
+      statuses: [],
+      reviewers: rowWithPendingRequired!.reviewers,
+      hasPendingRequiredReviewer: rowWithPendingRequired!.hasPendingRequiredReviewer,
+      mergeability: "mergeable",
+      rejectedByPolicy: false,
+      state: "open",
+    });
+    assert.equal(requiredDerived.reviewDecision, "review-required");
+    assert.equal(requiredDerived.mergeGate, "blocked");
+
+    // A5: decodeAzureDevOpsPullRequestPageJson preserves rawCount when entries are dropped.
+    const prPage = success(
+      decodeAzureDevOpsPullRequestPageJson(
+        JSON.stringify([pullRequest({ pullRequestId: 1 }), { pullRequestId: 2 }]),
+      ),
+    );
+    assert.equal(prPage.rows.length, 1);
+    assert.equal(prPage.rawCount, 2);
   });
 });
