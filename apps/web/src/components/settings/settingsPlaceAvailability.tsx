@@ -15,11 +15,15 @@ import {
   usePrimaryEnvironmentDescriptor,
   usePrimaryEnvironmentId,
 } from "../../environments/primary/context";
-import { useSavedEnvironmentRegistryStore } from "../../environments/runtime";
+import {
+  useSavedEnvironmentRegistryStore,
+  useSavedEnvironmentRuntimeStore,
+} from "../../environments/runtime";
 import { isElectron } from "../../env";
 import { usePrimarySessionAccess } from "../../hooks/useAuthAccess";
 import { useSettings } from "../../hooks/useSettings";
 import { pushAlertsSupport, relayLinkOf, usePushAlertsStore } from "../../pushAlerts/pushAlerts";
+import { useStore } from "../../store";
 import {
   canSetDesktopBackgroundOptions,
   useDesktopBackgroundOptions,
@@ -259,12 +263,27 @@ function usePlaceSignals(phone: boolean, host: SettingsSearchHost): PlaceSignals
     isElectron && !phone && role === "owner" && host.searchActive,
     host.searchSession,
   );
-  const primaryCapabilities = usePrimaryEnvironmentDescriptor()?.capabilities;
-  const outsideAgents = primaryCapabilities?.outsideAgents === true;
-  const projectContext = primaryCapabilities?.projectContext === true;
-  const customWorktreesDirectory = primaryCapabilities?.customWorktreesDirectory === true;
-  const sourceControlAgentGitRules = primaryCapabilities?.sourceControlAgentGitRules === true;
-  const devices = primaryCapabilities?.devices === true;
+  const primaryDescriptor = usePrimaryEnvironmentDescriptor();
+  const activeEnvironmentId = useStore((state) => (phone ? state.activeEnvironmentId : null));
+  const activeSavedDescriptor = useSavedEnvironmentRuntimeStore((state) => {
+    if (!phone || !activeEnvironmentId) return null;
+    const runtime = state.byId[activeEnvironmentId];
+    if (
+      runtime?.connectionState !== "connected" ||
+      runtime.serverConfig === null ||
+      runtime.serverConfigStale
+    ) {
+      return null;
+    }
+    return runtime.descriptor ?? runtime.serverConfig.environment ?? null;
+  });
+  const capabilities = (phone ? (primaryDescriptor ?? activeSavedDescriptor) : primaryDescriptor)
+    ?.capabilities;
+  const outsideAgents = capabilities?.outsideAgents === true;
+  const projectContext = capabilities?.projectContext === true;
+  const customWorktreesDirectory = capabilities?.customWorktreesDirectory === true;
+  const sourceControlAgentGitRules = capabilities?.sourceControlAgentGitRules === true;
+  const devices = capabilities?.devices === true;
   const alertsSupport = pushAlertsSupport();
   const alertsShown = alertsSupport !== "unsupported" && alertComputers > 0;
   const canSetBackground = background !== null && canSetDesktopBackgroundOptions();

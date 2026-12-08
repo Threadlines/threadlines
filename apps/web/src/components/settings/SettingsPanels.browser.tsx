@@ -9969,6 +9969,224 @@ describe("Settings search rows", () => {
     }
     expect(drawnAlone).toBe(liveRows.length - cannotDrawAlone.size);
   });
+
+  it("resolves active paired-computer capabilities for Settings Search on hosted phone", async () => {
+    const linuxEnvId = EnvironmentId.make("environment-phone-linux");
+    const legacyEnvId = EnvironmentId.make("environment-phone-legacy");
+    const baseConfig = createBaseServerConfig();
+    const linuxDescriptor = {
+      ...baseConfig.environment,
+      environmentId: linuxEnvId,
+      label: "Linux Box",
+      platform: { os: "linux" as const, arch: "x64" as const },
+      capabilities: {
+        repositoryIdentity: true,
+        customWorktreesDirectory: true,
+        sourceControlAgentGitRules: true,
+        projectContext: true,
+        outsideAgents: true,
+        devices: true,
+      },
+    };
+    const linuxConfig: ServerConfig = {
+      ...baseConfig,
+      environment: linuxDescriptor,
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        agentGitBlockAiTrailers: false,
+      },
+    };
+    const legacyDescriptor = {
+      ...baseConfig.environment,
+      environmentId: legacyEnvId,
+      label: "Legacy Box",
+      platform: { os: "linux" as const, arch: "x64" as const },
+      capabilities: {
+        repositoryIdentity: true,
+      },
+    };
+    const legacyConfig: ServerConfig = {
+      ...baseConfig,
+      environment: legacyDescriptor,
+      settings: DEFAULT_SERVER_SETTINGS,
+    };
+
+    const updateLinuxSettings = vi.fn(async (patch: Partial<typeof DEFAULT_SERVER_SETTINGS>) => ({
+      ...linuxConfig.settings,
+      ...patch,
+    }));
+
+    let shown: ((id: SettingsPlaceSearchId) => boolean) | null = null;
+    function ReadShown() {
+      shown = useSettingsPlaceShown();
+      return null;
+    }
+
+    let mounted: Awaited<ReturnType<typeof renderWithTestRouter>> | null = null;
+    try {
+      // Simulate hosted-static phone mode: no primary descriptor, only paired saved computers.
+      resetPrimaryEnvironmentDescriptorForTests();
+      setServerConfigSnapshot(linuxConfig);
+      useStore.setState({ environmentStateById: {}, activeEnvironmentId: linuxEnvId });
+      savedComputersHarness.setRegistry(linuxEnvId, {
+        environmentId: linuxEnvId,
+        label: "Linux Box",
+      });
+      savedComputersHarness.setRegistry(legacyEnvId, {
+        environmentId: legacyEnvId,
+        label: "Legacy Box",
+      });
+      savedComputersHarness.patchRuntime(linuxEnvId, {
+        connectionState: "connected",
+        authState: "authenticated",
+        descriptor: linuxDescriptor,
+        serverConfig: linuxConfig,
+        serverConfigStale: false,
+        serverConfigStreamVersion: 1,
+      });
+      savedComputersHarness.patchRuntime(legacyEnvId, {
+        connectionState: "connected",
+        authState: "authenticated",
+        descriptor: legacyDescriptor,
+        serverConfig: legacyConfig,
+        serverConfigStale: false,
+        serverConfigStreamVersion: 1,
+      });
+      __setEnvironmentApiOverrideForTests(linuxEnvId, {
+        settings: { update: updateLinuxSettings },
+      } as unknown as EnvironmentApi);
+      projectContextHarness.connections.set(linuxEnvId, {
+        environmentId: linuxEnvId,
+        client: {
+          server: {
+            discoverSourceControl: vi.fn(async () => ({
+              versionControlSystems: [],
+              sourceControlProviders: [],
+            })),
+            getSourceControlSetup: vi.fn(async () => ({
+              tools: [],
+              githubAuth: {
+                status: "idle" as const,
+                verificationUrl: null,
+                userCode: null,
+                message: null,
+              },
+            })),
+          },
+        },
+      });
+
+      useSettingsSearchStore.getState().setQuery("co-author");
+      mounted = await renderWithTestRouter(
+        <TestAppProviders>
+          <SettingsAvailabilityProvider
+            surface="phone"
+            host={{ searchActive: true, searchSession: 1 }}
+          >
+            <ReadShown />
+            <SettingsSearchResultsBody />
+            <SourceControlSettingsPanel surface="phone" />
+          </SettingsAvailabilityProvider>
+        </TestAppProviders>,
+      );
+
+      await vi.waitFor(() => {
+        expect(shown?.("sourceControl.worktreesDirectory")).toBe(true);
+        expect(shown?.("sourceControl.agentGitRules")).toBe(true);
+        expect(shown?.("sourceControl.agentGitCommits")).toBe(true);
+        expect(shown?.("sourceControl.agentGitTrailers")).toBe(true);
+        expect(shown?.("instructions.notesMode")).toBe(true);
+        // Phone-excluded sections stay hidden even when the paired computer supports them.
+        expect(shown?.("connections.agents")).toBe(false);
+        expect(shown?.("settings.devices")).toBe(false);
+      });
+
+      // Settings Search and Source Control page agree on every Source Control live row on phone.
+      const scLiveRows = Object.entries(SETTINGS_ROWS).flatMap(([id, entry]) =>
+        entry.kind === "live" && placePage(id as SettingsRowPlaceId).id === "settings.sourceControl"
+          ? [id as SettingsRowPlaceId]
+          : [],
+      );
+      await vi.waitFor(() => {
+        for (const id of scLiveRows) {
+          const drawnOnPage =
+            document.querySelector(
+              `[data-place="${id}"]:not([data-testid="settings-search-results"] *)`,
+            ) !== null;
+          expect(drawnOnPage, id).toBe(shown!(id));
+        }
+      });
+
+      // Live search result on phone updates the paired computer's server settings.
+      const results = page.getByTestId("settings-search-results");
+      await expect.element(results).toBeInTheDocument();
+      const trailerSwitch = results.getByRole("switch", { name: "Block AI co-author trailers" });
+      await expect.element(trailerSwitch).toBeVisible();
+      await trailerSwitch.click();
+      await vi.waitFor(() =>
+        expect(updateLinuxSettings).toHaveBeenCalledWith({ agentGitBlockAiTrailers: true }),
+      );
+
+      // Disconnecting or syncing a stale config hides capability-gated rows so
+      // offline or stale computers are not offered as live controls in Search.
+      savedComputersHarness.patchRuntime(linuxEnvId, {
+        connectionState: "disconnected",
+      });
+      await vi.waitFor(() => {
+        expect(shown?.("sourceControl.worktreesDirectory")).toBe(false);
+        expect(shown?.("sourceControl.agentGitRules")).toBe(false);
+        expect(shown?.("sourceControl.agentGitCommits")).toBe(false);
+        expect(shown?.("sourceControl.agentGitTrailers")).toBe(false);
+        expect(shown?.("instructions.notesMode")).toBe(false);
+      });
+
+      savedComputersHarness.patchRuntime(linuxEnvId, {
+        connectionState: "connected",
+        serverConfigStale: true,
+      });
+      await vi.waitFor(() => {
+        expect(shown?.("sourceControl.worktreesDirectory")).toBe(false);
+        expect(shown?.("instructions.notesMode")).toBe(false);
+      });
+
+      savedComputersHarness.patchRuntime(linuxEnvId, {
+        connectionState: "connected",
+        serverConfigStale: false,
+      });
+      await vi.waitFor(() => {
+        expect(shown?.("sourceControl.worktreesDirectory")).toBe(true);
+        expect(shown?.("instructions.notesMode")).toBe(true);
+      });
+
+      // Unpairing clears activeEnvironmentId before the server config mirror clears;
+      // capabilities must disappear on that render instead of leaking from the mirror.
+      useStore.setState({ activeEnvironmentId: null });
+      await vi.waitFor(() => {
+        expect(shown?.("sourceControl.worktreesDirectory")).toBe(false);
+        expect(shown?.("sourceControl.agentGitRules")).toBe(false);
+        expect(shown?.("instructions.notesMode")).toBe(false);
+      });
+
+      // Switching the active computer to an older server hides capability-gated rows immediately,
+      // even before appServerConfig catches up from the previous computer.
+      useStore.setState({ activeEnvironmentId: legacyEnvId });
+      await vi.waitFor(() => {
+        expect(shown?.("sourceControl.worktreesDirectory")).toBe(false);
+        expect(shown?.("sourceControl.agentGitRules")).toBe(false);
+        expect(shown?.("sourceControl.agentGitCommits")).toBe(false);
+        expect(shown?.("sourceControl.agentGitTrailers")).toBe(false);
+        expect(shown?.("instructions.notesMode")).toBe(false);
+      });
+    } finally {
+      useSettingsSearchStore.getState().clear();
+      if (mounted) await mounted.unmount();
+      savedComputersHarness.reset();
+      projectContextHarness.reset();
+      __resetEnvironmentApiOverridesForTests();
+      useStore.setState({ environmentStateById: {}, activeEnvironmentId: null });
+      resetPrimaryEnvironmentDescriptorForTests();
+    }
+  });
 });
 
 describe("AppearanceSettingsPanel", () => {
