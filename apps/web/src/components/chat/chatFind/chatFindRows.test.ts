@@ -93,4 +93,19 @@ describe("findableRowBlocks", () => {
     expect(findableRowBlocks(sideReply, context)).toBeNull();
     expect(findableRowBlocks(echo, context)).toBeNull();
   });
+
+  it("invalidates cached row blocks when allowedGiteaHosts changes", () => {
+    const row = messageRow({
+      id: "m-gitea" as ChatMessage["id"],
+      role: "assistant",
+      text: "Check [custom PR](https://git.corp.internal:8443/team/app/pulls/9)",
+    });
+    expect(findableRowBlocks(row, context)).toEqual(["Check custom PR"]);
+    expect(
+      findableRowBlocks(row, {
+        ...context,
+        allowedGiteaHosts: new Set(["git.corp.internal:8443"]),
+      }),
+    ).toEqual(["Check #9custom PR"]);
+  });
 });

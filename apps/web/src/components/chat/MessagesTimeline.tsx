@@ -289,6 +289,7 @@ import type { ChatFindRowContext } from "./chatFind/chatFindRows";
 import {
   useAllowedAzureDevOpsHosts,
   useAllowedBitbucketHosts,
+  useAllowedGiteaHosts,
   useAllowedGitHubHosts,
   useAllowedGitLabHosts,
 } from "../pull-requests/PullRequestHoverCard";
@@ -1596,6 +1597,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
   const allowedGitLabHosts = useAllowedGitLabHosts();
   const allowedBitbucketHosts = useAllowedBitbucketHosts();
   const allowedAzureDevOpsHosts = useAllowedAzureDevOpsHosts();
+  const allowedGiteaHosts = useAllowedGiteaHosts();
   const findRowContext = useMemo<ChatFindRowContext>(
     () => ({
       cwd: markdownCwd,
@@ -1606,11 +1608,13 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       ...(allowedGitLabHosts ? { allowedGitLabHosts } : {}),
       ...(allowedBitbucketHosts ? { allowedBitbucketHosts } : {}),
       ...(allowedAzureDevOpsHosts ? { allowedAzureDevOpsHosts } : {}),
+      ...(allowedGiteaHosts ? { allowedGiteaHosts } : {}),
     }),
     [
       activeThreadId,
       allowedAzureDevOpsHosts,
       allowedBitbucketHosts,
+      allowedGiteaHosts,
       allowedGitHubHosts,
       allowedGitLabHosts,
       markdownCwd,

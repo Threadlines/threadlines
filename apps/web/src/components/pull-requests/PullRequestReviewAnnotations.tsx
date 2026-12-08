@@ -271,7 +271,7 @@ export function ReviewThreadCard({
                   <span className="shrink-0 font-mono text-[11px] tabular-nums">
                     <RelativeTimeLabel at={comment.createdAt} />
                   </span>
-                  {capabilities.edit.comment &&
+                  {(capabilities.edit.reviewComment ?? capabilities.edit.comment) &&
                   comment.viewerIsAuthor &&
                   editingId !== comment.id ? (
                     <Button

@@ -35,6 +35,7 @@ import {
   resolvePullRequestWriteAccess,
   resolveRemoteCloneProtocol,
   stripAiCoAuthorTrailers,
+  toChangeRequestProviderKind,
 } from "./sourceControl.ts";
 
 describe("source control presentation", () => {
@@ -824,6 +825,17 @@ describe("Gitea, Forgejo, and Codeberg support", () => {
     expect(parseGiteaPullRequestUrl("https://git.corp.internal:8443/team/app/pulls/9")).toBeNull();
     expect(
       parseGiteaPullRequestUrl("https://git.corp.internal:8443/team/app/pulls/9", {
+        allowedHosts: new Set(["git.corp.internal"]),
+      }),
+    ).toBeNull();
+    expect(
+      parseGiteaPullRequestUrl("https://gitea.corp:9443/team/app/pulls/9", {
+        allowedHosts: new Set(["gitea.corp:8443"]),
+      }),
+    ).toBeNull();
+    expect(parseGiteaPullRequestUrl("https://codeberg.org:9443/alice/widget/pulls/14")).toBeNull();
+    expect(
+      parseGiteaPullRequestUrl("https://git.corp.internal:8443/team/app/pulls/9", {
         allowedHosts: new Set(["git.corp.internal:8443"]),
       }),
     ).toEqual({
@@ -831,6 +843,22 @@ describe("Gitea, Forgejo, and Codeberg support", () => {
       repository: "team/app",
       number: 9,
     });
+    expect(toChangeRequestProviderKind("gitea")).toBe("gitea");
+    expect(
+      changeRequestRepositoryName({
+        provider: "gitea",
+        host: "git.corp.internal:8443",
+        canonicalKey: "git.corp.internal:8443/team/app",
+        owner: "team",
+        name: "app",
+        displayName: "team/app",
+        locator: {
+          source: "git-remote",
+          remoteName: "origin",
+          remoteUrl: "https://git.corp.internal:8443/team/app.git",
+        },
+      }),
+    ).toBe("team/app");
     expect(parseChangeRequestUrl("https://forgejo.example.org/team/app/pulls/22")).toEqual({
       provider: "gitea",
       host: "forgejo.example.org",

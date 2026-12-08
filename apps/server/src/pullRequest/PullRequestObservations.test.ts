@@ -397,4 +397,85 @@ describe("PullRequestObservations", () => {
         );
       }),
   );
+
+  it.effect(
+    "matches custom-port Gitea repository keys without port collapse and excludes unconfirmed/fork branch matches",
+    () =>
+      Effect.gen(function* () {
+        const observations = yield* make;
+        yield* observations.observe(Effect.void, () => [
+          {
+            provider: "gitea",
+            host: "git.corp.internal:8443",
+            repository: "team/app",
+            number: 12,
+            title: "Custom port same-repo PR",
+            url: "https://git.corp.internal:8443/team/app/pulls/12",
+            headBranch: "feat/gitea",
+            state: "open",
+            isCrossRepository: false,
+          },
+          {
+            provider: "gitea",
+            host: "git.corp.internal",
+            repository: "team/app",
+            number: 13,
+            title: "Default port same-repo PR",
+            url: "https://git.corp.internal/team/app/pulls/13",
+            headBranch: "feat/gitea",
+            state: "open",
+            isCrossRepository: false,
+          },
+          {
+            provider: "gitea",
+            host: "git.corp.internal:8443",
+            repository: "team/app",
+            number: 14,
+            title: "Fork or indeterminate PR",
+            url: "https://git.corp.internal:8443/team/app/pulls/14",
+            headBranch: "feat/fork-only",
+            state: "open",
+          },
+        ]);
+
+        const port8443 = yield* observations.known({
+          repositoryKey: "git.corp.internal:8443/team/app",
+          branch: "feat/gitea",
+          urls: [],
+        });
+        assert.deepStrictEqual(
+          port8443.map((entry) => entry.number),
+          [12],
+        );
+
+        const port443 = yield* observations.known({
+          repositoryKey: "git.corp.internal/team/app",
+          branch: "feat/gitea",
+          urls: [],
+        });
+        assert.deepStrictEqual(
+          port443.map((entry) => entry.number),
+          [13],
+        );
+
+        // Omitted isCrossRepository must not match by branch on Gitea,
+        // while an explicit PR URL (even with /files suffix) still matches.
+        const unconfirmedByBranch = yield* observations.known({
+          repositoryKey: "git.corp.internal:8443/team/app",
+          branch: "feat/fork-only",
+          urls: [],
+        });
+        assert.deepStrictEqual(unconfirmedByBranch, []);
+
+        const byUrl = yield* observations.known({
+          repositoryKey: "git.corp.internal:8443/team/app",
+          branch: null,
+          urls: ["https://git.corp.internal:8443/team/app/pulls/14/files"],
+        });
+        assert.deepStrictEqual(
+          byUrl.map((entry) => entry.number),
+          [14],
+        );
+      }),
+  );
 });

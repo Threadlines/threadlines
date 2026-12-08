@@ -337,18 +337,34 @@ export const make = Effect.gen(function* () {
   const known: PullRequestObservationsShape["known"] = (input) =>
     Ref.get(state).pipe(
       Effect.map((current) => {
-        // Matched on the address, host and whole path, so another host's or
-        // another group's `owner/name` with the same branch never answers.
-        const repositoryPrefix =
-          input.repositoryKey === null ? null : `${input.repositoryKey.toLowerCase()}/`;
+        // Matched on the address, host (including explicit non-default port)
+        // and whole path, so another host's, another port's, or another
+        // group's `owner/name` with the same branch never answers.
+        const repositoryKeyLower = input.repositoryKey?.trim().toLowerCase() ?? null;
+        const repositoryPrefix = repositoryKeyLower === null ? null : `${repositoryKeyLower}/`;
         const azureRepositoryScope =
           input.repositoryKey === null
             ? null
             : canonicalAzureDevOpsRepositoryScope(input.repositoryKey);
+        const repositoryKeyHost =
+          input.repositoryKey === null
+            ? null
+            : canonicalSourceControlHost(input.repositoryKey.split("/")[0]);
         const urls = new Set(input.urls);
         const urlIdentityKeys = new Set<string>();
         for (const url of input.urls) {
-          const parsed = parseChangeRequestUrl(url);
+          const allowedHosts = new Set<string>();
+          if (repositoryKeyHost !== null) {
+            allowedHosts.add(repositoryKeyHost);
+          }
+          const urlHost = canonicalHostFromUrl(url);
+          if (urlHost !== null) {
+            allowedHosts.add(urlHost);
+          }
+          const parsed = parseChangeRequestUrl(
+            url,
+            allowedHosts.size > 0 ? { allowedHosts } : undefined,
+          );
           if (parsed !== null) {
             const key = pullRequestIdentityKey({
               url,
@@ -375,22 +391,39 @@ export const make = Effect.gen(function* () {
             }
             if (
               entry.isCrossRepository === true ||
+              (observation.provider === "gitea" && entry.isCrossRepository !== false) ||
               input.branch === null ||
               observation.headBranch !== input.branch
             ) {
               return false;
-            }
-            if (
-              repositoryPrefix !== null &&
-              normalizeGitRemoteUrl(observation.url).startsWith(repositoryPrefix)
-            ) {
-              return true;
             }
             if (azureRepositoryScope !== null && observation.provider === "azure-devops") {
               const obsScope =
                 canonicalAzureDevOpsRepositoryScope(observation.url) ??
                 `dev.azure.com/${observation.repository.toLowerCase()}`;
               return obsScope === azureRepositoryScope;
+            }
+            if (repositoryKeyLower !== null) {
+              const obsHost =
+                canonicalSourceControlHost(observation.host) ??
+                canonicalHostFromUrl(observation.url);
+              const requireExactAuthority =
+                observation.provider === "gitea" || (repositoryKeyHost?.includes(":") ?? false);
+              if (obsHost !== null) {
+                if (`${obsHost}/${observation.repository.toLowerCase()}` === repositoryKeyLower) {
+                  return true;
+                }
+                if (requireExactAuthority) {
+                  return false;
+                }
+              }
+              if (
+                !requireExactAuthority &&
+                repositoryPrefix !== null &&
+                normalizeGitRemoteUrl(observation.url).startsWith(repositoryPrefix)
+              ) {
+                return true;
+              }
             }
             return false;
           })

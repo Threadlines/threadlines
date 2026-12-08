@@ -956,4 +956,40 @@ describe("GitLab composerAutoMergeControl and pullRequestChecksUrl", () => {
       }),
     ).toEqual({ kind: "toggle", checked: false });
   });
+
+  it("wires Gitea/Forgejo checks URL, capability-gated auto-fix, and hidden unattended auto-merge", () => {
+    const codebergUrl = "https://codeberg.org/alice/widget/pulls/14";
+    const customPortUrl = "https://git.corp.internal:8443/team/app/pulls/9";
+    expect(pullRequestChecksUrl(codebergUrl, "gitea")).toBe(codebergUrl);
+    expect(pullRequestChecksUrl(`${codebergUrl}/`)).toBe(codebergUrl);
+    expect(pullRequestChecksUrl(`${customPortUrl}/`, "gitea")).toBe(customPortUrl);
+    expect(pullRequestChecksUrl(`${customPortUrl}/`)).toBe(customPortUrl);
+
+    const giteaDetail = detail({
+      provider: "gitea",
+      url: customPortUrl,
+      repository: "team/app",
+      host: "git.corp.internal:8443",
+      autoMergeEnabled: null,
+      capabilities: {
+        ...detail().capabilities,
+        actions: ["merge", "close", "reopen", "update-branch"],
+        mergeMethods: ["merge", "squash", "rebase"],
+      },
+    });
+    expect(composerAutoFixOffered(giteaDetail)).toBe(false);
+    expect(composerAutoFixOffered(giteaDetail, { giteaPullRequestAutomation: true })).toBe(true);
+    expect(
+      composerAutoMergeControl({
+        detail: giteaDetail,
+        threadAutoMerge: null,
+        autoFix: true,
+        threadHold: null,
+        unpushedCommits: 0,
+        pushedHead: null,
+        gitLabPullRequestAutomation: true,
+        now: Date.parse("2026-10-26T10:10:00.000Z"),
+      }),
+    ).toEqual({ kind: "hidden" });
+  });
 });

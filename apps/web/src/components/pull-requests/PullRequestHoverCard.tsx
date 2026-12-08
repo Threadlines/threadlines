@@ -142,6 +142,8 @@ interface PullRequestChipSurface {
   readonly allowedBitbucketHosts: ReadonlySet<string>;
   /** Canonical Azure DevOps hostnames configured in workspace projects. */
   readonly allowedAzureDevOpsHosts: ReadonlySet<string>;
+  /** Canonical Gitea/Forgejo hostnames (including explicit ports) configured in workspace projects. */
+  readonly allowedGiteaHosts: ReadonlySet<string>;
 }
 
 const PullRequestChipSurfaceContext = createContext<PullRequestChipSurface | null>(null);
@@ -164,6 +166,11 @@ export function useAllowedBitbucketHosts(): ReadonlySet<string> | undefined {
 /** Azure DevOps hostnames configured across workspace projects. */
 export function useAllowedAzureDevOpsHosts(): ReadonlySet<string> | undefined {
   return useContext(PullRequestChipSurfaceContext)?.allowedAzureDevOpsHosts;
+}
+
+/** Gitea/Forgejo hostnames configured across workspace projects (for parsing custom-domain PR links). */
+export function useAllowedGiteaHosts(): ReadonlySet<string> | undefined {
+  return useContext(PullRequestChipSurfaceContext)?.allowedGiteaHosts;
 }
 
 /** How often a pull request a link on screen points at is read while the user looks. */
@@ -373,12 +380,14 @@ export function PullRequestHoverCardProvider({
     allowedGitLabHosts,
     allowedBitbucketHosts,
     allowedAzureDevOpsHosts,
+    allowedGiteaHosts,
   } = useMemo(() => {
     const byRepository = new Map<string, PullRequestRepositoryScope[]>();
     const githubHosts = new Set<string>();
     const gitlabHosts = new Set<string>();
     const bitbucketHosts = new Set<string>();
     const azureDevOpsHosts = new Set<string>();
+    const giteaHosts = new Set<string>();
     for (const project of projects) {
       const repository = projectRepository(project);
       const provider = projectProviderKind(project);
@@ -387,7 +396,8 @@ export function PullRequestHoverCardProvider({
         (provider !== "github" &&
           provider !== "gitlab" &&
           provider !== "bitbucket" &&
-          provider !== "azure-devops")
+          provider !== "azure-devops" &&
+          provider !== "gitea")
       ) {
         continue;
       }
@@ -399,13 +409,20 @@ export function PullRequestHoverCardProvider({
             ? "bitbucket.org"
             : provider === "azure-devops"
               ? "dev.azure.com"
-              : "github.com");
+              : provider === "github"
+                ? "github.com"
+                : null);
+      if (host === null) {
+        continue;
+      }
       if (provider === "gitlab") {
         gitlabHosts.add(host);
       } else if (provider === "bitbucket") {
         bitbucketHosts.add(host);
       } else if (provider === "azure-devops") {
         azureDevOpsHosts.add(host);
+      } else if (provider === "gitea") {
+        giteaHosts.add(host);
       } else {
         githubHosts.add(host);
       }
@@ -427,6 +444,7 @@ export function PullRequestHoverCardProvider({
       allowedGitLabHosts: gitlabHosts,
       allowedBitbucketHosts: bitbucketHosts,
       allowedAzureDevOpsHosts: azureDevOpsHosts,
+      allowedGiteaHosts: giteaHosts,
     };
   }, [projects]);
 
@@ -439,10 +457,12 @@ export function PullRequestHoverCardProvider({
       allowedGitLabHosts,
       allowedBitbucketHosts,
       allowedAzureDevOpsHosts,
+      allowedGiteaHosts,
     }),
     [
       allowedAzureDevOpsHosts,
       allowedBitbucketHosts,
+      allowedGiteaHosts,
       allowedGitHubHosts,
       allowedGitLabHosts,
       handle,

@@ -88,6 +88,7 @@ import {
   PullRequestLinkRead,
   useAllowedAzureDevOpsHosts,
   useAllowedBitbucketHosts,
+  useAllowedGiteaHosts,
   useAllowedGitHubHosts,
   useAllowedGitLabHosts,
   usePullRequestChip,
@@ -96,6 +97,7 @@ import { pullRequestBadgeTone } from "./pull-requests/pullRequests.logic";
 import {
   parseAzureDevOpsPullRequestUrl,
   parseBitbucketPullRequestUrl,
+  parseGiteaPullRequestUrl,
   parseGitLabMergeRequestUrl,
   parsePullRequestUrl,
 } from "@threadlines/shared/sourceControl";
@@ -846,6 +848,7 @@ function MarkdownAnchor({ node: _node, href, children, ...props }: MarkdownRende
   const allowedGitLabHosts = useAllowedGitLabHosts();
   const allowedBitbucketHosts = useAllowedBitbucketHosts();
   const allowedAzureDevOpsHosts = useAllowedAzureDevOpsHosts();
+  const allowedGiteaHosts = useAllowedGiteaHosts();
   const { cwd, threadRef, searchHighlightQuery, markdownFileLinkMetaByHref } = documentContext;
   if (href && isPlaceLinkHref(href)) {
     return (
@@ -882,6 +885,10 @@ function MarkdownAnchor({ node: _node, href, children, ...props }: MarkdownRende
         parseAzureDevOpsPullRequestUrl(
           href,
           allowedAzureDevOpsHosts ? { allowedHosts: allowedAzureDevOpsHosts } : undefined,
+        ) ??
+        parseGiteaPullRequestUrl(
+          href,
+          allowedGiteaHosts ? { allowedHosts: allowedGiteaHosts } : undefined,
         ))
       : null;
     if (href && pullRequest) {

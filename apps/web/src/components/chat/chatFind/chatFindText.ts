@@ -56,6 +56,7 @@ export interface FindableMarkdownInput {
   readonly allowedGitLabHosts?: ReadonlySet<string> | undefined;
   readonly allowedBitbucketHosts?: ReadonlySet<string> | undefined;
   readonly allowedAzureDevOpsHosts?: ReadonlySet<string> | undefined;
+  readonly allowedGiteaHosts?: ReadonlySet<string> | undefined;
 }
 
 const githubHtmlProcessor = unified()
@@ -102,6 +103,7 @@ export function findableMarkdownBlocks(input: FindableMarkdownInput): string[] {
         ...(input.allowedAzureDevOpsHosts
           ? { allowedAzureDevOpsHosts: input.allowedAzureDevOpsHosts }
           : {}),
+        ...(input.allowedGiteaHosts ? { allowedGiteaHosts: input.allowedGiteaHosts } : {}),
       });
     });
   });

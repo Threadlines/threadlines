@@ -1940,4 +1940,138 @@ describe("PullRequestDetailPanel", () => {
       await second.cleanup();
     }
   });
+
+  it("handles Gitea capabilities: explicit deleteBranch=false on merge, hides review-comment edit and review-summary reactions", async () => {
+    const rendered = await renderPanel({
+      detail: {
+        provider: "gitea",
+        host: "codeberg.org",
+        repository: "alice/widget",
+        url: "https://codeberg.org/alice/widget/pulls/42",
+        viewer: { canWrite: true, writeAccess: "allowed", canReview: true, canManage: true },
+        capabilities: {
+          diff: true,
+          comment: true,
+          actions: ["merge", "close", "reopen", "update-branch"],
+          mergeMethods: ["merge", "squash", "rebase"],
+          updateMethods: ["merge", "rebase"],
+          reactions: true,
+          review: {
+            inlineComment: true,
+            reply: false,
+            resolve: false,
+            verdicts: ["comment", "approve", "request-changes"],
+          },
+          reviewers: { request: true, listCandidates: true },
+          edit: { pullRequest: true, comment: true, reviewComment: false },
+        },
+      },
+      activity: {
+        comments: [
+          {
+            id: "101",
+            kind: "issue-comment",
+            author: { login: "alice", isBot: false, avatarUrl: null },
+            body: "Conversation comment",
+            createdAt: "2026-09-01T10:00:00.000Z",
+            url: null,
+            reviewState: null,
+            reactions: [],
+            viewerIsAuthor: true,
+          },
+          {
+            id: "review:201",
+            kind: "review",
+            author: { login: "bob", isBot: false, avatarUrl: null },
+            body: "Review summary verdict",
+            createdAt: "2026-09-01T11:00:00.000Z",
+            url: null,
+            reviewState: "approved",
+            reactions: [],
+            viewerIsAuthor: false,
+          },
+        ],
+        reviewThreads: [
+          {
+            id: "gitea-thread:301",
+            path: "src/app.ts",
+            line: 2,
+            side: "right",
+            isResolved: false,
+            isOutdated: false,
+            comments: [
+              {
+                id: "301",
+                author: { login: "alice", isBot: false, avatarUrl: null },
+                body: "Inline review note",
+                createdAt: "2026-09-01T11:05:00.000Z",
+                url: null,
+                reactions: [],
+                viewerIsAuthor: true,
+              },
+            ],
+          },
+        ],
+        commits: [],
+        reactions: [],
+      },
+    });
+    try {
+      // Conversation comment has Edit and Add a reaction; review summary has no reaction button.
+      await expect.element(page.getByText("Conversation comment")).toBeVisible();
+      await expect.element(page.getByText("Review summary verdict")).toBeVisible();
+      const conversationArticle = page
+        .getByText("Conversation comment")
+        .element()
+        .closest("article")!;
+      expect(conversationArticle.querySelector('[aria-label="Edit comment"]')).not.toBeNull();
+      expect(conversationArticle.querySelector('[aria-label="Add a reaction"]')).not.toBeNull();
+
+      const reviewArticle = page.getByText("Review summary verdict").element().closest("article")!;
+      expect(reviewArticle.querySelector('[aria-label="Add a reaction"]')).toBeNull();
+
+      // Timeline tab keeps reaction button on conversation comments and hides it on Gitea review summaries.
+      await userEvent.click(page.getByRole("tab", { name: /^Timeline/ }));
+      await expect.element(page.getByTestId("pull-request-timeline-order")).toBeVisible();
+      const visibleArticleByText = (text: string) =>
+        page
+          .getByText(text)
+          .elements()
+          .find((el) => el.checkVisibility())
+          ?.closest("article") ?? null;
+      const timelineReviewArticle = visibleArticleByText("Review summary verdict");
+      expect(timelineReviewArticle).not.toBeNull();
+      expect(timelineReviewArticle).not.toBe(reviewArticle);
+      expect(timelineReviewArticle!.querySelector('[aria-label="Add a reaction"]')).toBeNull();
+      const timelineCommentArticle = visibleArticleByText("Conversation comment");
+      expect(timelineCommentArticle).not.toBeNull();
+      expect(timelineCommentArticle).not.toBe(conversationArticle);
+      expect(timelineCommentArticle!.querySelector('[aria-label="Add a reaction"]')).not.toBeNull();
+
+      // Merge confirmation sends explicit deleteBranch: false when unchecked on Gitea.
+      await userEvent.click(page.getByTestId("pull-request-merge"));
+      await expect.element(page.getByTestId("pull-request-delete-branch")).toBeVisible();
+      await userEvent.click(page.getByRole("button", { name: "Merge", exact: true }));
+      await vi.waitFor(() => {
+        expect(rendered.runAction).toHaveBeenCalledWith(
+          expect.objectContaining({
+            action: "merge",
+            deleteBranch: false,
+          }),
+        );
+      });
+
+      // Code tab inline review thread hides Edit button when edit.reviewComment is false,
+      // while keeping reactions available on inline review comments.
+      await userEvent.click(page.getByRole("tab", { name: /^Code/ }));
+      await vi.waitFor(() => {
+        expect(visibleArticleByText("Inline review note")).not.toBeNull();
+      });
+      const inlineArticle = visibleArticleByText("Inline review note")!;
+      expect(inlineArticle.querySelector('[aria-label="Edit comment"]')).toBeNull();
+      expect(inlineArticle.querySelector('[aria-label="Add a reaction"]')).not.toBeNull();
+    } finally {
+      await rendered.cleanup();
+    }
+  });
 });

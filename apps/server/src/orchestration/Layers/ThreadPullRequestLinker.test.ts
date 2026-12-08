@@ -533,4 +533,57 @@ describe("ThreadPullRequestLinker", () => {
       url: "https://dev.azure.com/acme/Platform/_git/tools/pullrequest/74",
     });
   });
+
+  it("links a custom-port Gitea/Forgejo pull request and ignores other hosts and ports", async () => {
+    const giteaRepo = "team/app";
+    const giteaProject: OrchestrationProjectShell = {
+      ...PROJECT,
+      repositoryIdentity: {
+        canonicalKey: `git.corp.internal:8443/${giteaRepo}`,
+        host: "git.corp.internal:8443",
+        locator: {
+          source: "git-remote",
+          remoteName: "origin",
+          remoteUrl: `https://git.corp.internal:8443/${giteaRepo}.git`,
+        },
+        displayName: giteaRepo,
+        provider: "gitea",
+        owner: "team",
+        name: "app",
+      },
+    };
+    const { detailInputs, finishMessage, linkCommands } = await startLinker(
+      (number) =>
+        Effect.succeed({
+          ...pullRequest(number, { headBranch: "feat/gitea-pr" }),
+          provider: "gitea",
+          url: `https://git.corp.internal:8443/${giteaRepo}/pulls/${number}`,
+          host: "git.corp.internal:8443",
+        } as PullRequestDetail),
+      {
+        project: giteaProject,
+        messageText: [
+          "Other port: https://git.corp.internal:9443/team/app/pulls/88.",
+          "Other host: https://codeberg.org/team/app/pulls/11.",
+          "Opened [#19](https://git.corp.internal:8443/team/app/pulls/19/files).",
+        ].join("\n"),
+      },
+    );
+
+    finishMessage();
+    await vi.waitFor(() => expect(linkCommands()).toHaveLength(1));
+
+    expect(detailInputs).toEqual([
+      {
+        host: "git.corp.internal:8443",
+        repository: giteaRepo,
+        number: 19,
+      },
+    ]);
+    expect(linkCommands()[0]).toMatchObject({
+      threadId: THREAD_ID,
+      number: 19,
+      url: "https://git.corp.internal:8443/team/app/pulls/19",
+    });
+  });
 });

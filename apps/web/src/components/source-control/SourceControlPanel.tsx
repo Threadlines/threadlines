@@ -30,6 +30,7 @@ import {
   detectSourceControlProviderFromRemoteUrl,
   parseAzureDevOpsPullRequestUrl,
   parseBitbucketPullRequestUrl,
+  parseGiteaPullRequestUrl,
   parseGitLabMergeRequestUrl,
   parsePullRequestUrl,
 } from "@threadlines/shared/sourceControl";
@@ -2305,6 +2306,10 @@ export function SourceControlPanel({
     environmentId,
     "azureDevOpsPullRequestAutomation",
   );
+  const supportsGiteaPullRequestAutomation = useConnectedComputerCapability(
+    environmentId,
+    "giteaPullRequestAutomation",
+  );
   const supportsProjectSourceControlOverrides = useConnectedComputerCapability(
     environmentId,
     "sourceControlProjectOverrides",
@@ -3155,7 +3160,8 @@ export function SourceControlPanel({
             providerKind === "github" ||
             (providerKind === "gitlab" && supportsGitLabPullRequestAutomation) ||
             (providerKind === "bitbucket" && supportsBitbucketPullRequestAutomation) ||
-            (providerKind === "azure-devops" && supportsAzureDevOpsPullRequestAutomation);
+            (providerKind === "azure-devops" && supportsAzureDevOpsPullRequestAutomation) ||
+            (providerKind === "gitea" && supportsGiteaPullRequestAutomation);
           const isAutoFixSupportedUrl = (candidateUrl: string): boolean =>
             parsePullRequestUrl(candidateUrl) !== null ||
             (supportsGitLabPullRequestAutomation &&
@@ -3163,7 +3169,8 @@ export function SourceControlPanel({
             (supportsBitbucketPullRequestAutomation &&
               parseBitbucketPullRequestUrl(candidateUrl) !== null) ||
             (supportsAzureDevOpsPullRequestAutomation &&
-              parseAzureDevOpsPullRequestUrl(candidateUrl) !== null);
+              parseAzureDevOpsPullRequestUrl(candidateUrl) !== null) ||
+            (supportsGiteaPullRequestAutomation && parseGiteaPullRequestUrl(candidateUrl) !== null);
           const expectedPrBranch =
             result.branch.status === "created" ? (result.branch.name ?? null) : previousBranch;
           if (!activePanelThread) {
@@ -3323,6 +3330,7 @@ export function SourceControlPanel({
       supportsAzureDevOpsPullRequestAutomation,
       supportsBitbucketPullRequestAutomation,
       supportsGitCommitNoVerify,
+      supportsGiteaPullRequestAutomation,
       supportsGitLabPullRequestAutomation,
       supportsGitPushForceWithLease,
       supportsPullRequestSwitchesByNumber,

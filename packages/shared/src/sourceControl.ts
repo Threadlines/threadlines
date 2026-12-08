@@ -13,6 +13,7 @@ const CHANGE_REQUEST_PROVIDER_KINDS = [
   "gitlab",
   "bitbucket",
   "azure-devops",
+  "gitea",
 ] as const satisfies ReadonlyArray<SourceControlProviderKind>;
 
 type ChangeRequestProviderKind = (typeof CHANGE_REQUEST_PROVIDER_KINDS)[number];
@@ -668,14 +669,25 @@ function isAllowedGiteaPullRequestHost(
   host: string,
   options?: PullRequestUrlParseOptions,
 ): boolean {
+  const allowedHosts = options?.allowedHosts;
   const hostname = parseHostName(host);
-  if (isGiteaOrForgejoHost(hostname)) {
-    return true;
+  if (allowedHosts && allowedHosts.size > 0) {
+    if (allowedHosts.has(host)) {
+      return true;
+    }
+    // If an explicit allowlist already constrains this hostname on another port
+    // (for example `gitea.corp:8443`), never fall through to discovery
+    // heuristics for a different port like `gitea.corp:9443`.
+    for (const allowed of allowedHosts) {
+      if (parseHostName(allowed) === hostname) {
+        return false;
+      }
+    }
   }
-  if (!options?.allowedHosts || options.allowedHosts.size === 0) {
-    return false;
+  if (hostname === "codeberg.org") {
+    return host === "codeberg.org";
   }
-  return options.allowedHosts.has(host) || options.allowedHosts.has(hostname);
+  return isGiteaOrForgejoHost(hostname);
 }
 
 function isValidTwoSegmentRepositoryPath(repository: string): boolean {

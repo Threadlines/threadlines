@@ -119,6 +119,7 @@ const WRITE_ACCESS_HOSTS: ReadonlySet<SourceControlProviderKind> = new Set([
   "github",
   "gitlab",
   "bitbucket",
+  "gitea",
 ]);
 
 /** The one thing a caller can get wrong that is not the host's fault. */
@@ -347,7 +348,10 @@ function toPullRequestProject(
     return null;
   }
 
-  const host = repositoryHostOf(identity) ?? defaultSourceControlHost(provider) ?? provider;
+  const host = repositoryHostOf(identity) ?? defaultSourceControlHost(provider);
+  if (host === null) {
+    return null;
+  }
 
   return {
     projectId: project.id,

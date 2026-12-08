@@ -516,6 +516,10 @@ function ComposerPullRequestChecksPopover({
     pullRequest.environmentId,
     "azureDevOpsPullRequestAutomation",
   );
+  const giteaPullRequestAutomation = useConnectedComputerCapability(
+    pullRequest.environmentId,
+    "giteaPullRequestAutomation",
+  );
   const notice = composerPullRequestChecksNotice({
     detail,
     failed: read.error !== null,
@@ -576,6 +580,7 @@ function ComposerPullRequestChecksPopover({
         gitLabPullRequestAutomation,
         bitbucketPullRequestAutomation,
         azureDevOpsPullRequestAutomation,
+        giteaPullRequestAutomation,
       }) ? (
         <ComposerPullRequestThreadSwitch
           checked={pullRequest.autoFix.checked}

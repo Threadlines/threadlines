@@ -10,8 +10,9 @@ Threadlines connects to Git hosting providers from the machine running the Threa
 | **GitLab** (`gitlab.com` and self-hosted GitLab)                            | Yes                    | Yes                            | Full review, inline diffs, local viewed files  | Yes                        | `glab` CLI (in-app token or CLI)           |
 | **Bitbucket Cloud** (`bitbucket.org`)                                       | Yes                    | Preview & Draft (no templates) | Full review, inline diffs, local viewed files  | Yes (manual merge only)    | In-app credentials or server env vars      |
 | **Azure DevOps** (`dev.azure.com`, `visualstudio.com`, `ssh.dev.azure.com`) | Yes                    | Yes                            | Full review, inline diffs, local viewed files  | Yes (native auto-complete) | `az` CLI + `azure-devops` extension        |
+| **Gitea, Forgejo, and Codeberg** (`codeberg.org` and self-hosted HTTPS)     | Yes                    | Yes                            | Full review, inline diffs, local viewed files  | Yes (manual merge only)    | In-app personal access tokens or env vars  |
 
-PR identities include provider, canonical hostname, repository, and number, so identically named repositories on `github.com` and a GitHub Enterprise Server host (or `gitlab.com` and self-hosted GitLab) stay separate.
+PR identities include provider, canonical hostname (including non-default ports for Gitea and Forgejo), repository, and number, so identically named repositories on different hosts stay separate.
 
 ## Signing in to hosts
 
@@ -85,10 +86,33 @@ Set `THREADLINES_BITBUCKET_API_BASE_URL` only if you route API requests through 
 
 Azure DevOps supports branch-policy build checks, PR status checks, automatic PR linking, and failing-check and review-comment auto-fix. Use Azure DevOps native auto-complete in the PR popover instead of server-side auto-merge.
 
+### Gitea, Forgejo, and Codeberg
+
+Gitea, Forgejo, and Codeberg use the Gitea/Forgejo REST API v1 directly over HTTPS and do not require the `tea` CLI. You can connect multiple instances (including `codeberg.org`, self-hosted domains, and custom HTTPS ports such as `git.example.com:8443`).
+
+**In-app setup (recommended):**
+
+1. Open **Settings > Source Control**, find **Gitea / Forgejo** under **Other providers** (or directly once signed in), and click **Sign in** (or **Add host**).
+2. Enter the instance hostname (such as `codeberg.org` or `git.example.com:8443`) and paste a personal access token with `write:repository` and `write:issue` scopes (plus `read:user` to identify your account).
+3. Threadlines verifies the token against `/api/v1/user` and stores it in the server's secret store. Each configured host appears with its own **Sign out** button.
+
+**Headless server environment variables:**
+
+Set these variables in the server environment to add a read-only environment-managed host:
+
+```bash
+export THREADLINES_GITEA_HOST="codeberg.org"
+export THREADLINES_GITEA_TOKEN="your-personal-access-token"
+```
+
+Environment-managed hosts appear with an `Environment` badge and do not show **Sign out**, while additional saved hosts can still be added or removed in Settings.
+
+Gitea, Forgejo, and Codeberg support PR browsing, inline diffs, inline review comments, verdicts, conversation comment editing, emoji reactions, reviewer requests, branch updates, merging with head-commit guards, automatic PR linking, and failing-check and review-comment auto-fix. Inline thread replies, thread resolution, draft toggling, and server-side auto-merge are omitted because Gitea REST API v1 does not expose safe, consistent endpoints for them across instances.
+
 ## Day-to-day workflows
 
 - **Add or publish projects.** Open the command palette (`Cmd/Ctrl + K`) and run **Add Project** to browse repositories on any connected host, clone by slug or URL, or paste any Git URL. For a local Git repository without a remote, use **Publish Repository** to create the hosted repository, add `origin`, and push.
-- **Create pull requests with a preview.** **New PR** in the Source tab opens a preview dialog before pushing or creating the request. You can edit the generated title and body, pick from repository templates (`.github/`, `.gitlab/merge_request_templates/`, or `.azuredevops/pull_request_template.md`), confirm the target branch, and toggle **Draft** (remembered per repository). **Repository conventions** writing style samples recent merged PRs or MRs across all four hosts.
+- **Create pull requests with a preview.** **New PR** in the Source tab opens a preview dialog before pushing or creating the request. You can edit the generated title and body, pick from repository templates (`.github/`, `.gitlab/merge_request_templates/`, `.azuredevops/pull_request_template.md`, `.gitea/`, or `.forgejo/`), confirm the target branch, and toggle **Draft** (remembered per repository). **Repository conventions** writing style samples recent merged PRs or MRs across all five hosts.
 - **Review code.** Open the **Pull Requests** view to browse and review PRs across projects. Use **Review changes** or right-click a commit in the Source tab to start a review thread with any enabled provider and model, or set a standing reviewer under **Default code review agent**.
 
 ## Per-project overrides and Fleet management
@@ -121,7 +145,8 @@ Enforcement boundaries depend on the agent runtime:
 - **Git is required.** Threadlines uses `git` on the server machine for all local repository and worktree operations. Set a custom executable path under **Git binary path** in **Settings > Source Control** if `git` is not on the server's `PATH`.
 - **Server-side authentication.** Credentials live on each computer running the Threadlines server, not in the browser or phone app.
 - **Provider shows "Not authenticated".** Sign in from **Settings > Source Control** (or run `gh auth login`, `glab auth login`, or `az login` on the server) and rescan in Settings.
-- **Bitbucket button is disabled or shows environment-managed credentials.** Update or unset `THREADLINES_BITBUCKET_ACCESS_TOKEN` (or `THREADLINES_BITBUCKET_EMAIL` and `THREADLINES_BITBUCKET_API_TOKEN`) on the server and restart Threadlines if you want to manage Bitbucket credentials in Settings instead.
+- **Bitbucket or Gitea/Forgejo shows environment-managed credentials.** Update or unset `THREADLINES_BITBUCKET_ACCESS_TOKEN` (or `THREADLINES_BITBUCKET_EMAIL` and `THREADLINES_BITBUCKET_API_TOKEN`) or `THREADLINES_GITEA_HOST` and `THREADLINES_GITEA_TOKEN` on the server and restart Threadlines if you want to manage that host in Settings instead.
+- **Self-hosted Gitea or Forgejo remote is not detected automatically.** Add the exact HTTPS host (including any non-default port) under **Settings > Source Control > Gitea / Forgejo**. Threadlines matches unknown Git remotes against your configured Gitea/Forgejo hosts and refuses plain HTTP or redirected API calls.
 - **Cannot push or clone over the expected protocol.** Check **Preferred remote protocol** (`Match host CLI`, `SSH`, or `HTTPS`) in **Settings > Source Control** and verify that your SSH key or HTTPS credential helper is configured on the server.
 
 Provider CLI documentation:

@@ -1833,7 +1833,7 @@ function usePullRequestActions({
                   mergeMethod: confirming.mergeMethod,
                   ...(deleteBranch
                     ? { deleteBranch: true }
-                    : detail.provider === "bitbucket"
+                    : detail.provider === "bitbucket" || detail.provider === "gitea"
                       ? { deleteBranch: false }
                       : {}),
                   ...(confirming.expectedHeadSha

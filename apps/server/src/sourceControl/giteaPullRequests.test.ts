@@ -44,6 +44,7 @@ describe("giteaPullRequests", () => {
       headRefName: "feature/gitea",
       state: "open",
       draft: true,
+      isCrossRepository: false,
       updatedAt: Option.some(DateTime.makeUnsafe("2026-05-01T12:00:00.000Z")),
       headRepositoryNameWithOwner: "alice/widget",
       headRepositoryOwnerLogin: "alice",

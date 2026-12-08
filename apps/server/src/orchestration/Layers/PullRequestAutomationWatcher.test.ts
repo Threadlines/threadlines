@@ -579,7 +579,9 @@ describe("PullRequestAutomationWatcher", () => {
                           ? `https://${host ?? "dev.azure.com"}/${parts[0]}/${parts[1]}/_git/${parts[2]}/pullrequest/${number}`
                           : `https://${host ?? "dev.azure.com"}/${script.renamedTo ?? repository}/pullrequest/${number}`;
                       })()
-                    : `https://${host ?? "github.com"}/${script.renamedTo ?? repository}/pull/${number}`,
+                    : script.detail.provider === "gitea"
+                      ? `https://${host ?? "codeberg.org"}/${script.renamedTo ?? repository}/pulls/${number}`
+                      : `https://${host ?? "github.com"}/${script.renamedTo ?? repository}/pull/${number}`,
           });
         }),
       activity: () =>
@@ -2919,6 +2921,109 @@ describe("PullRequestAutomationWatcher", () => {
       await checksOnlyHarness.sweep();
       expect(checksOnlyHarness.dispatched).toHaveLength(1);
       expect(checksOnlyHarness.dispatched[0]?.message.text).toContain("Build");
+    });
+
+    it("watches Gitea/Forgejo PRs on custom ports for check and comment auto-fix, disarms auto-merge, and matches /files URLs", async () => {
+      const giteaProject = project({
+        repositoryIdentity: {
+          canonicalKey: "git.corp.internal:8443/team/app",
+          host: "git.corp.internal:8443",
+          locator: {
+            source: "git-remote",
+            remoteName: "origin",
+            remoteUrl: "https://git.corp.internal:8443/team/app.git",
+          },
+          displayName: "team/app",
+          provider: "gitea",
+          owner: "team",
+          name: "app",
+        },
+      });
+      const giteaUrl = `https://git.corp.internal:8443/team/app/pulls/${PR_NUMBER}`;
+      const giteaRemote: VcsStatusRemoteResult = {
+        ...OPEN_PULL_REQUEST,
+        pr: {
+          ...OPEN_PULL_REQUEST.pr!,
+          url: `${giteaUrl}/files`,
+        },
+      };
+      const passingCheck: PullRequestCheck = {
+        id: "1",
+        name: "ci/build",
+        status: "success",
+        description: "Passed",
+        url: "https://ci.corp.internal/1",
+      };
+      const failingCheck: PullRequestCheck = {
+        id: "2",
+        name: "ci/build",
+        status: "failure",
+        description: "Failed",
+        url: "https://ci.corp.internal/2",
+      };
+      const giteaDetail = (
+        checks: readonly PullRequestCheck[],
+        overrides: Partial<PullRequestDetail> = {},
+      ): PullRequestDetail => {
+        const base = detail(checks);
+        return {
+          ...base,
+          provider: "gitea",
+          host: "git.corp.internal:8443",
+          repository: "team/app",
+          url: giteaUrl,
+          headSha: "gitea-sha-1",
+          checksState: checks.some((entry) => entry.status === "failure") ? "failure" : "success",
+          ...overrides,
+        };
+      };
+
+      const harness = await createHarness({
+        projects: [giteaProject],
+        threads: [thread({ pullRequestAutoFix: true, pullRequestAutoMerge: null })],
+        script: {
+          remote: giteaRemote,
+          detail: giteaDetail([passingCheck]),
+          activity: { ...activity(), viewerKnown: true },
+        },
+      });
+      await harness.sweep();
+      expect(harness.dispatched).toEqual([]);
+
+      harness.setScript({
+        remote: giteaRemote,
+        detail: giteaDetail([failingCheck]),
+        activity: {
+          ...activity([reviewerComment("401", "Please fix this edge case")]),
+          viewerKnown: true,
+        },
+      });
+      await harness.sweep();
+      expect(harness.dispatched).toHaveLength(1);
+      expect(harness.dispatched[0]?.message.text).toContain("ci/build");
+      expect(harness.dispatched[0]?.message.text).toContain("Please fix this edge case");
+
+      // Armed server-side auto-merge on Gitea disarms cleanly without calling merge.
+      const mergeHarness = await createHarness({
+        projects: [giteaProject],
+        threads: [thread({ pullRequestAutoFix: false, pullRequestAutoMerge: "squash" })],
+        script: {
+          remote: giteaRemote,
+          detail: giteaDetail([passingCheck], {
+            mergeGate: "clear",
+            updatedAt: "2026-05-04T09:50:00.000Z",
+          }),
+          activity: { ...activity(), viewerKnown: true },
+          merge: () => Effect.succeed({ state: "merged" }),
+        },
+      });
+      await mergeHarness.sweep();
+      expect(mergeHarness.actions).toEqual([]);
+      expect(
+        mergeHarness.commands.some(
+          (command) => command.type === "thread.pull-request-automation.set",
+        ),
+      ).toBe(true);
     });
   });
 });

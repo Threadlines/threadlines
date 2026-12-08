@@ -105,14 +105,15 @@ const MAX_IN_MOTION_MS = 30 * 60 * 1_000;
 const MAX_REST_MS = 30 * 60 * 1_000;
 const REST_SHARE_OF_IDLE_TIME = 10;
 
-/** GitHub, GitLab, Bitbucket Cloud, and Azure DevOps answer the reads this needs. */
+/** GitHub, GitLab, Bitbucket Cloud, Azure DevOps, and Gitea/Forgejo answer the reads this needs. */
 function toSupportedProvider(
   provider: string | undefined,
-): "github" | "gitlab" | "bitbucket" | "azure-devops" | null {
+): "github" | "gitlab" | "bitbucket" | "azure-devops" | "gitea" | null {
   return provider === "github" ||
     provider === "gitlab" ||
     provider === "bitbucket" ||
-    provider === "azure-devops"
+    provider === "azure-devops" ||
+    provider === "gitea"
     ? provider
     : null;
 }
@@ -290,13 +291,27 @@ function failingCheckNames(detail: PullRequestDetail): ReadonlySet<string> {
  * that ended its turn in another repository's folder has a different pull
  * request there, under what may be the same number.
  */
-function isSamePullRequest(left: string, right: string): boolean {
+function isSamePullRequest(
+  left: string,
+  right: string,
+  options?: {
+    readonly provider?: "github" | "gitlab" | "bitbucket" | "azure-devops" | "gitea" | undefined;
+    readonly allowedHosts?: ReadonlySet<string> | undefined;
+  },
+): boolean {
   const normalize = (url: string) => url.trim().replace(/\/+$/u, "").toLowerCase();
   if (normalize(left) === normalize(right)) {
     return true;
   }
-  const leftParsed = parseChangeRequestUrl(left);
-  const rightParsed = parseChangeRequestUrl(right);
+  const parseOptions =
+    options?.provider !== undefined || options?.allowedHosts !== undefined
+      ? {
+          ...(options.provider !== undefined ? { provider: options.provider } : {}),
+          ...(options.allowedHosts !== undefined ? { allowedHosts: options.allowedHosts } : {}),
+        }
+      : undefined;
+  const leftParsed = parseChangeRequestUrl(left, parseOptions);
+  const rightParsed = parseChangeRequestUrl(right, parseOptions);
   if (leftParsed === null || rightParsed === null || leftParsed.provider !== rightParsed.provider) {
     return false;
   }
@@ -433,7 +448,7 @@ function combineOutcomes(left: LookOutcome, right: LookOutcome): LookOutcome {
 interface SweepCandidate {
   readonly thread: OrchestrationThreadShell;
   readonly project: OrchestrationProjectShell;
-  readonly provider: "github" | "gitlab" | "bitbucket" | "azure-devops";
+  readonly provider: "github" | "gitlab" | "bitbucket" | "azure-devops" | "gitea";
   readonly host: string;
   readonly repository: string;
 }
@@ -451,10 +466,10 @@ function candidateOf(
   if (repository === null) {
     return null;
   }
-  const host =
-    repositoryHostOf(project.repositoryIdentity) ??
-    defaultSourceControlHost(provider) ??
-    "github.com";
+  const host = repositoryHostOf(project.repositoryIdentity) ?? defaultSourceControlHost(provider);
+  if (host === null) {
+    return null;
+  }
   return { thread, project, provider, host, repository };
 }
 
@@ -681,7 +696,11 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
       threadId: ThreadId,
       reference: PullRequestRef,
       meant: string,
-      isMeant = (detail: PullRequestDetail) => isSamePullRequest(detail.url, meant),
+      isMeant = (detail: PullRequestDetail) =>
+        isSamePullRequest(detail.url, meant, {
+          provider: toSupportedProvider(detail.provider) ?? undefined,
+          allowedHosts: reference.host ? new Set([reference.host]) : undefined,
+        }),
     ) =>
       Effect.gen(function* () {
         const detail = yield* attempt(
@@ -1637,9 +1656,16 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
       detail: PullRequestDetail,
     ) =>
       Effect.gen(function* (): Effect.fn.Return<BranchCheckout | null> {
+        const compareOptions = {
+          provider: candidate.provider,
+          allowedHosts: new Set([candidate.host]),
+        };
         const threadCwd = threadWorkingCwd(candidate);
         const threadStatus = yield* reads.statusAt(threadCwd);
-        if (threadStatus?.pr != null && isSamePullRequest(threadStatus.pr.url, detail.url)) {
+        if (
+          threadStatus?.pr != null &&
+          isSamePullRequest(threadStatus.pr.url, detail.url, compareOptions)
+        ) {
           return { kind: "thread", status: threadStatus };
         }
         const searchWorktrees = (worktrees: ReadonlyArray<GitWorktreeEntry> | null) =>
@@ -1679,7 +1705,7 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
               if (
                 !isThreadCheckout &&
                 status.pr !== null &&
-                isSamePullRequest(status.pr.url, detail.url)
+                isSamePullRequest(status.pr.url, detail.url, compareOptions)
               ) {
                 return { kind: "folder", path: entry.path, status };
               }
@@ -1717,11 +1743,12 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
     ): Effect.fn.Return<LookOutcome> {
       const { thread, project, host, repository } = candidate;
       const allowedHosts = new Set([host]);
+      const compareOptions = { provider: candidate.provider, allowedHosts };
       let outcome: LookOutcome = "nothing";
       for (const linked of thread.linkedPullRequests) {
         const holders = {
           linked: true,
-          own: ownUrl !== null && isSamePullRequest(ownUrl, linked.url),
+          own: ownUrl !== null && isSamePullRequest(ownUrl, linked.url, compareOptions),
         };
         // A switch over its turn cap asks nothing of an open pull request, but
         // still has to notice it settle, which is what turns it off.
@@ -1754,11 +1781,12 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
           reference,
           linked.url,
           (read) =>
-            isSamePullRequest(read.url, linked.url) ||
+            isSamePullRequest(read.url, linked.url, compareOptions) ||
             (linkedHost !== null &&
               linkedHost === host &&
               canonicalHostFromUrl(read.url) === host &&
-              linkedParsed?.repository.toLowerCase() === repository.toLowerCase()),
+              linkedParsed?.number === linked.number &&
+              linkedParsed.repository.toLowerCase() === repository.toLowerCase()),
         );
         if (detail === "unread" || detail === "elsewhere") {
           outcome = combineOutcomes(outcome, detail === "unread" ? "watching" : "nothing");
@@ -1851,9 +1879,15 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
       const threadCwd = threadWorkingCwd(candidate);
       const ownStatus = ownArmed ? yield* reads.statusAt(threadCwd) : null;
       const ownUrl = ownStatus?.pr?.url ?? null;
+      const ownCompareOptions = {
+        provider: candidate.provider,
+        allowedHosts: new Set([candidate.host]),
+      };
       const ownHeld =
         ownUrl !== null &&
-        thread.linkedPullRequests.some((linked) => isSamePullRequest(linked.url, ownUrl));
+        thread.linkedPullRequests.some((linked) =>
+          isSamePullRequest(linked.url, ownUrl, ownCompareOptions),
+        );
       const missingOwnWorktree =
         ownArmed &&
         !ownHeld &&

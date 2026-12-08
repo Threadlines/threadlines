@@ -531,6 +531,12 @@ export type PullRequestReviewerCapabilities = typeof PullRequestReviewerCapabili
 export const PullRequestEditCapabilities = Schema.Struct({
   pullRequest: Schema.Boolean,
   comment: Schema.Boolean,
+  /**
+   * Whether inline diff review comments can also be edited. Absent on older
+   * servers or hosts where conversation and review comments share the same
+   * capability, in which case clients fall back to `comment`.
+   */
+  reviewComment: Schema.optionalKey(Schema.Boolean),
 });
 export type PullRequestEditCapabilities = typeof PullRequestEditCapabilities.Type;
 
