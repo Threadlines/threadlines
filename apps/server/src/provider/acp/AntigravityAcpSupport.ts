@@ -70,6 +70,7 @@ import {
 import type { AntigravityReleaseSource } from "../antigravity/AntigravityReleaseSource.ts";
 import { antigravityAttachmentDelivery } from "../antigravity/AntigravityAttachments.ts";
 import {
+  measureAntigravityConversationTree,
   removeAntigravityConversationTree,
   removeAntigravitySessionFiles,
 } from "../antigravity/AntigravitySessionLog.ts";
@@ -1854,6 +1855,8 @@ export function makeAntigravityDescriptor(
       removeAntigravitySessionFiles(paths.profileDir, sessionId),
     deleteStoredSession: (sessionId, protectedSessionIds) =>
       removeAntigravityConversationTree(paths.profileDir, sessionId, protectedSessionIds),
+    measureStoredSession: (sessionId, protectedSessionIds) =>
+      measureAntigravityConversationTree(paths.profileDir, sessionId, protectedSessionIds),
     cancellationNotice: "The request was cancelled by the client.",
     // Tool text bounded, no inline images, `call_mcp_tool` shown as the MCP tool.
     normalizeSessionUpdate: normalizeAntigravitySessionUpdate,

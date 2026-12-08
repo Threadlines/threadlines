@@ -495,6 +495,15 @@ export interface ProviderAdapterShape<TError> {
   }) => Effect.Effect<void>;
 
   /**
+   * Lists the on-disk paths and logical byte sizes that `deleteStoredSession`
+   * would remove for `resumeCursor`, respecting `protectedCursors`.
+   */
+  readonly measureStoredSession?: (input: {
+    readonly resumeCursor: unknown;
+    readonly protectedCursors: ReadonlyArray<unknown>;
+  }) => Effect.Effect<ReadonlyArray<StoredSessionFileTarget>>;
+
+  /**
    * A moved thread's session, to carry it to another computer
    * (docs/design/fleet.md, Part 3d): the files its resume cursor needs in
    * this instance's home, and the cursor to send. Null when it has none
@@ -707,3 +716,9 @@ export interface ProviderStoppedSessionHint {
 export type ProviderStopConfirmation =
   | { readonly confirmed: true }
   | { readonly confirmed: false; readonly reason: string };
+
+/** One on-disk file or directory belonging to a stored provider session. */
+export interface StoredSessionFileTarget {
+  readonly path: string;
+  readonly bytes: number;
+}

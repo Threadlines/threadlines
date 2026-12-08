@@ -41,6 +41,7 @@ import {
   ThreadGoalStatus,
   TrimmedNonEmptyString,
   ProviderInstanceId,
+  defaultInstanceIdForDriver,
   type ProviderDriverKind,
   type ProviderRuntimeEvent,
   type ProviderSession,
@@ -5153,9 +5154,100 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
       managedGoals.delete(input.threadId);
       managedTurnRunning.delete(input.threadId);
       managedLatestContextTokens.delete(input.threadId);
-      return yield* deleteProviderThreadByKey(input.threadId);
+      yield* deleteProviderThreadByKey(input.threadId);
     },
   );
+
+  const inspectThreadStoredSessions: NonNullable<
+    ProviderServiceShape["inspectThreadStoredSessions"]
+  > = Effect.fn("inspectThreadStoredSessions")(function* (threadIds) {
+    const targetSet = new Set<ThreadId>(threadIds);
+    if (targetSet.size === 0) {
+      return { targets: [], unmeasuredThreadIds: [] };
+    }
+    const allBindings = yield* directory
+      .listBindings()
+      .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<Awaited<never>>));
+    const protectedCursorsByInstance = new Map<ProviderInstanceId, Array<unknown>>();
+
+    for (const binding of allBindings) {
+      const parsedKey = parseSessionKey(binding.threadId);
+      const belongsToBatch =
+        parsedKey.kind !== "side" && targetSet.has(sessionKeyThreadId(binding.threadId));
+      if (!belongsToBatch && binding.resumeCursor !== undefined && binding.resumeCursor !== null) {
+        const instanceId =
+          binding.providerInstanceId ?? defaultInstanceIdForDriver(binding.provider);
+        const list = protectedCursorsByInstance.get(instanceId) ?? [];
+        list.push(binding.resumeCursor);
+        protectedCursorsByInstance.set(instanceId, list);
+      }
+    }
+
+    const targetsByPath = new Map<
+      string,
+      { readonly path: string; bytes: number; readonly threadIds: Set<ThreadId> }
+    >();
+    const unmeasuredThreadIds = new Set<ThreadId>();
+    const admissionCache = new Map<ThreadId, boolean>();
+
+    for (const binding of allBindings) {
+      const parsedKey = parseSessionKey(binding.threadId);
+      if (parsedKey.kind === "side") continue;
+      const baseThreadId = sessionKeyThreadId(binding.threadId);
+      if (!targetSet.has(baseThreadId)) continue;
+
+      let admitted = admissionCache.get(baseThreadId);
+      if (admitted === undefined) {
+        admitted = (yield* admission.refusal(baseThreadId)) === null;
+        admissionCache.set(baseThreadId, admitted);
+      }
+      if (!admitted) continue;
+
+      const instanceId = binding.providerInstanceId ?? defaultInstanceIdForDriver(binding.provider);
+      const adapterOption = yield* registry.getByInstance(instanceId).pipe(Effect.option);
+      if (Option.isNone(adapterOption)) continue;
+      const adapter = adapterOption.value;
+
+      if (
+        adapter.measureStoredSession !== undefined &&
+        binding.resumeCursor !== undefined &&
+        binding.resumeCursor !== null
+      ) {
+        const protectedCursors = protectedCursorsByInstance.get(instanceId) ?? [];
+        const measured = yield* adapter
+          .measureStoredSession({
+            resumeCursor: binding.resumeCursor,
+            protectedCursors,
+          })
+          .pipe(Effect.catchCause(() => Effect.succeed([])));
+        for (const item of measured) {
+          const canonical = NodePath.resolve(item.path);
+          const existing = targetsByPath.get(canonical);
+          if (existing) {
+            existing.bytes = Math.max(existing.bytes, item.bytes);
+            existing.threadIds.add(baseThreadId);
+          } else {
+            targetsByPath.set(canonical, {
+              path: canonical,
+              bytes: item.bytes,
+              threadIds: new Set([baseThreadId]),
+            });
+          }
+        }
+      } else if (adapter.deleteThread !== undefined) {
+        unmeasuredThreadIds.add(baseThreadId);
+      }
+    }
+
+    return {
+      targets: [...targetsByPath.values()].map((entry) => ({
+        path: entry.path,
+        bytes: entry.bytes,
+        threadIds: [...entry.threadIds],
+      })),
+      unmeasuredThreadIds: [...unmeasuredThreadIds],
+    };
+  });
 
   const deleteProviderThreadByKey = Effect.fn("deleteProviderThreadByKey")(function* (
     threadId: ThreadId,
@@ -5576,6 +5668,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
     agentSession,
     sendSubagentInput,
     deleteThread,
+    inspectThreadStoredSessions,
     listAgentProcesses: getAdapterEntries.pipe(
       Effect.flatMap((entries) =>
         Effect.forEach(entries, ([, adapter]) =>

@@ -1,5 +1,9 @@
 import type {
   AutoArchiveInactiveThreadsDays,
+  EnvironmentId,
+  OrchestrationEstimateThreadStorageResult,
+  OrchestrationMeasureDeletedThreadRecoveryResult,
+  OrchestrationOrphanedWorktreeEstimate,
   ProviderDriverKind,
   ProviderInstanceConfig,
   ProviderInstanceId,
@@ -15,6 +19,7 @@ import { placeById, type PlaceId } from "@threadlines/shared/appPlaces";
 import { agentInvitesMode } from "@threadlines/shared/serverSettings";
 import * as Equal from "effect/Equal";
 
+import { formatBytes } from "../../lib/formatBytes";
 import { isRetiredProviderDriver } from "../../retiredProviders";
 
 export const ARCHIVED_THREAD_DELETE_AGE_OPTIONS = [30, 90, 180, 365] as const;
@@ -432,4 +437,264 @@ export function buildArchivedThreadBulkDeleteConfirmationMessage(input: {
     ...projectLines,
     ...(remainingProjectCount > 0 ? [`- ${remainingProjectCount} more projects`] : []),
   ].join("\n");
+}
+
+export interface ArchivedStorageWorktreeEntry extends OrchestrationOrphanedWorktreeEstimate {
+  readonly environmentId: EnvironmentId;
+  readonly environmentName: string | null;
+}
+
+export interface AggregatedArchivedStorageEstimate {
+  readonly coveredEnvironmentCount: number;
+  readonly uncoveredEnvironmentNames: ReadonlyArray<string>;
+  readonly fileBytes: number;
+  readonly databaseBytes: number;
+  readonly databaseBytesPartial: boolean;
+  readonly anyDatabaseWithoutAutoReclaim: boolean;
+  readonly unmeasuredProviderCount: number;
+  readonly orphanedWorktrees: ReadonlyArray<ArchivedStorageWorktreeEntry>;
+  readonly worktreeBytesKnown: number;
+  readonly worktreeBytesPartial: boolean;
+  readonly worktreeBytesUnmeasuredCount: number;
+}
+
+export function formatStorageByteCount(bytes: number, partial = false): string {
+  const formatted = formatBytes(Math.max(0, bytes));
+  if (!partial) return formatted;
+  const spaceIndex = formatted.indexOf(" ");
+  if (spaceIndex === -1) return `${formatted}+`;
+  return `${formatted.slice(0, spaceIndex)}+ ${formatted.slice(spaceIndex + 1)}`;
+}
+
+export function formatWorktreeCount(count: number): string {
+  return count === 1 ? "1 orphaned worktree" : `${count} orphaned worktrees`;
+}
+
+export function isArchiveChangedRefusalError(error: unknown): boolean {
+  if (typeof error !== "object" || error === null) return false;
+  if ("refusal" in error && (error as { refusal?: unknown }).refusal === "archive_changed") {
+    return true;
+  }
+  if ("cause" in error) {
+    return isArchiveChangedRefusalError((error as { cause?: unknown }).cause);
+  }
+  return false;
+}
+
+export function aggregateArchivedStorageEstimates(input: {
+  readonly environments: ReadonlyArray<{
+    readonly environmentId: EnvironmentId;
+    readonly environmentName: string | null;
+    readonly estimate: OrchestrationEstimateThreadStorageResult | null;
+  }>;
+}): AggregatedArchivedStorageEstimate {
+  let coveredEnvironmentCount = 0;
+  const uncoveredEnvironmentNames: Array<string> = [];
+  let fileBytes = 0;
+  let databaseBytes = 0;
+  let databaseBytesPartial = false;
+  let anyDatabaseWithoutAutoReclaim = false;
+  let unmeasuredProviderCount = 0;
+  const orphanedWorktrees: Array<ArchivedStorageWorktreeEntry> = [];
+  let worktreeBytesKnown = 0;
+  let worktreeBytesPartial = false;
+  let worktreeBytesUnmeasuredCount = 0;
+
+  for (const env of input.environments) {
+    if (env.estimate === null) {
+      uncoveredEnvironmentNames.push(env.environmentName ?? env.environmentId);
+      continue;
+    }
+    coveredEnvironmentCount += 1;
+    fileBytes += env.estimate.fileBytes;
+    databaseBytes += env.estimate.databaseBytes;
+    if (env.estimate.databaseBytesPartial) databaseBytesPartial = true;
+    if (!env.estimate.databaseAutoReclaimsSpace) anyDatabaseWithoutAutoReclaim = true;
+    unmeasuredProviderCount += env.estimate.unmeasuredProviderCount;
+
+    for (const wt of env.estimate.orphanedWorktrees) {
+      orphanedWorktrees.push({
+        ...wt,
+        environmentId: env.environmentId,
+        environmentName: env.environmentName,
+      });
+      if (wt.bytes === null) {
+        worktreeBytesUnmeasuredCount += 1;
+      } else {
+        worktreeBytesKnown += wt.bytes;
+        if (wt.bytesPartial) worktreeBytesPartial = true;
+      }
+    }
+  }
+
+  return {
+    coveredEnvironmentCount,
+    uncoveredEnvironmentNames,
+    fileBytes,
+    databaseBytes,
+    databaseBytesPartial,
+    anyDatabaseWithoutAutoReclaim,
+    unmeasuredProviderCount,
+    orphanedWorktrees,
+    worktreeBytesKnown,
+    worktreeBytesPartial,
+    worktreeBytesUnmeasuredCount,
+  };
+}
+
+export function formatArchivedDeleteRowStatus(input: {
+  readonly threadCount: number;
+  readonly days: ArchivedThreadDeleteAgeDays;
+  readonly isEstimating: boolean;
+  readonly estimate: AggregatedArchivedStorageEstimate | null;
+}): string {
+  const base = `${formatThreadCount(input.threadCount)} archived for ${input.days}+ days.`;
+  if (input.threadCount === 0) {
+    return base;
+  }
+  if (
+    input.isEstimating &&
+    (input.estimate === null || input.estimate.coveredEnvironmentCount === 0)
+  ) {
+    return `${base} Estimating space...`;
+  }
+  if (input.estimate === null || input.estimate.coveredEnvironmentCount === 0) {
+    return base;
+  }
+
+  const parts: Array<string> = [];
+  if (input.estimate.fileBytes > 0) {
+    parts.push(`~${formatStorageByteCount(input.estimate.fileBytes)} files`);
+  }
+  if (input.estimate.databaseBytes > 0) {
+    parts.push(
+      `~${formatStorageByteCount(input.estimate.databaseBytes, input.estimate.databaseBytesPartial)} database`,
+    );
+  }
+  if (input.estimate.orphanedWorktrees.length > 0) {
+    parts.push(formatWorktreeCount(input.estimate.orphanedWorktrees.length));
+  }
+
+  if (parts.length === 0) {
+    if (input.estimate.unmeasuredProviderCount > 0) {
+      return `${base} External agent history size unavailable.`;
+    }
+    return base;
+  }
+
+  const suffix =
+    input.estimate.uncoveredEnvironmentNames.length > 0
+      ? ` (excludes ${input.estimate.uncoveredEnvironmentNames.length === 1 ? "1 computer" : `${input.estimate.uncoveredEnvironmentNames.length} computers`})`
+      : "";
+  return `${base} ${parts.join(", ")}${suffix}.`;
+}
+
+export function formatArchivedBulkDeleteRecoverySummary(input: {
+  readonly days: ArchivedThreadDeleteAgeDays;
+  readonly recoveries: ReadonlyArray<OrchestrationMeasureDeletedThreadRecoveryResult>;
+  readonly uncoveredEnvironmentCount: number;
+  readonly skippedCount: number;
+  readonly requestedWorktreesRemoved: number;
+}): string {
+  const verified = input.recoveries.filter((entry) => entry.verified);
+  if (verified.length === 0) {
+    const fallbackParts = [`Deleted threads archived for ${input.days}+ days.`];
+    if (input.requestedWorktreesRemoved > 0) {
+      fallbackParts.push(
+        `Removed ${input.requestedWorktreesRemoved === 1 ? "1 orphaned worktree" : `${input.requestedWorktreesRemoved} orphaned worktrees`}.`,
+      );
+    }
+    if (input.skippedCount > 0) {
+      fallbackParts.push(
+        `Skipped ${formatThreadCount(input.skippedCount)} that changed before deletion.`,
+      );
+    }
+    return fallbackParts.join(" ");
+  }
+
+  let freedFileBytes = 0;
+  let pendingFileBytes = 0;
+  let remainingFileBytes = 0;
+  let clearedDatabaseBytes = 0;
+  let queuedDatabaseBytes = 0;
+  let databaseBytesPartial = false;
+  let anyDatabaseWithoutAutoReclaim = false;
+  let removedWorktreeCount = 0;
+  let removedWorktreeBytes = 0;
+  let removedWorktreeBytesPartial = false;
+  let removedWorktreeBytesUnknownCount = 0;
+  let unmeasuredProviderCount = 0;
+
+  for (const item of verified) {
+    freedFileBytes += item.freedFileBytes;
+    pendingFileBytes += item.pendingFileBytes;
+    remainingFileBytes += item.remainingFileBytes;
+    clearedDatabaseBytes += item.clearedDatabaseBytes;
+    queuedDatabaseBytes += item.queuedDatabaseBytes;
+    if (item.databaseBytesPartial) databaseBytesPartial = true;
+    if (!item.databaseAutoReclaimsSpace) anyDatabaseWithoutAutoReclaim = true;
+    removedWorktreeCount += item.removedWorktreeCount;
+    removedWorktreeBytes += item.removedWorktreeBytes;
+    if (item.removedWorktreeBytesPartial) removedWorktreeBytesPartial = true;
+    removedWorktreeBytesUnknownCount += item.removedWorktreeBytesUnknownCount;
+    unmeasuredProviderCount += item.unmeasuredProviderCount;
+  }
+
+  const sentences: Array<string> = [];
+  const totalFreedDiskBytes = freedFileBytes + removedWorktreeBytes;
+  const diskPartial = removedWorktreeBytesPartial;
+
+  if (totalFreedDiskBytes > 0 && removedWorktreeCount > 0) {
+    const worktreePhrase =
+      removedWorktreeBytesUnknownCount > 0
+        ? `including ${removedWorktreeCount} ${removedWorktreeCount === 1 ? "worktree" : "worktrees"} (${removedWorktreeBytesUnknownCount} unmeasured)`
+        : `including ${removedWorktreeCount} ${removedWorktreeCount === 1 ? "worktree" : "worktrees"}`;
+    sentences.push(
+      `Freed ~${formatStorageByteCount(totalFreedDiskBytes, diskPartial)} on disk (${worktreePhrase}).`,
+    );
+  } else if (totalFreedDiskBytes > 0) {
+    sentences.push(`Freed ~${formatStorageByteCount(totalFreedDiskBytes, diskPartial)} on disk.`);
+  } else if (removedWorktreeCount > 0) {
+    sentences.push(
+      `Removed ${removedWorktreeCount === 1 ? "1 orphaned worktree" : `${removedWorktreeCount} orphaned worktrees`}.`,
+    );
+  }
+
+  if (clearedDatabaseBytes > 0) {
+    sentences.push(`Cleared ~${formatStorageByteCount(clearedDatabaseBytes)} in database rows.`);
+  }
+  if (queuedDatabaseBytes > 0) {
+    const formatted = formatStorageByteCount(queuedDatabaseBytes, databaseBytesPartial);
+    sentences.push(
+      anyDatabaseWithoutAutoReclaim
+        ? `~${formatted} of database history queued for cleanup (reused inside state.sqlite until compacted).`
+        : `~${formatted} of database history queued for background cleanup.`,
+    );
+  }
+  if (pendingFileBytes > 0) {
+    sentences.push(
+      `~${formatStorageByteCount(pendingFileBytes)} of page files queued for cleanup.`,
+    );
+  }
+  if (remainingFileBytes > 0) {
+    sentences.push(`~${formatStorageByteCount(remainingFileBytes)} of files remained on disk.`);
+  }
+  if (unmeasuredProviderCount > 0) {
+    sentences.push("Excludes external agent history.");
+  }
+  if (input.uncoveredEnvironmentCount > 0) {
+    sentences.push(
+      `Excludes ${input.uncoveredEnvironmentCount === 1 ? "1 computer" : `${input.uncoveredEnvironmentCount} computers`} without storage reporting.`,
+    );
+  }
+  if (input.skippedCount > 0) {
+    sentences.push(
+      `Skipped ${formatThreadCount(input.skippedCount)} that changed before deletion.`,
+    );
+  }
+
+  if (sentences.length === 0) {
+    return `Deleted threads archived for ${input.days}+ days.`;
+  }
+  return sentences.join(" ");
 }

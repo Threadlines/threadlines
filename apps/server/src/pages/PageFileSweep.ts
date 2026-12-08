@@ -31,13 +31,15 @@ import { toSafeThreadAttachmentSegment } from "../attachmentStore.ts";
 import { AgentPages } from "./AgentPages.ts";
 import { isPageFileId } from "./PageStore.ts";
 
-const GRACE_MS = 60 * 60_000;
+export const PAGE_FILE_GRACE_MS = 60 * 60_000;
+const GRACE_MS = PAGE_FILE_GRACE_MS;
 const INITIAL_DELAY = Duration.minutes(2);
 const RUN_INTERVAL = Duration.minutes(30);
 /** After a delete or revert, a short wait so a burst of them is one run. */
 const SETTLE_DELAY = Duration.seconds(5);
 
-const VERSION_FILE = /^([0-9a-f-]{36})\.(?:html|md|json)$/i;
+export const PAGE_VERSION_FILE_PATTERN = /^([0-9a-f-]{36})\.(?:html|md|json)$/i;
+const VERSION_FILE = PAGE_VERSION_FILE_PATTERN;
 
 /** Events after which page files may have lost their row. */
 const isPageRowLoss = (event: OrchestrationEvent) =>

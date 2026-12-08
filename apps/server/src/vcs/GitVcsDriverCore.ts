@@ -5416,6 +5416,8 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             {
               path: registration.path,
               branch: registration.branch,
+              isMain: index === 0 || registration.bare,
+              prunable: registration.prunable,
               ...(registration.lockReason === null ? {} : { lockReason: registration.lockReason }),
             },
           ]

@@ -392,12 +392,15 @@ import {
   ClientOrchestrationCommand,
   ORCHESTRATION_WS_METHODS,
   OrchestrationDispatchCommandError,
+  OrchestrationEstimateThreadStorageError,
+  OrchestrationEstimateThreadStorageInput,
   OrchestrationGetFullThreadDiffError,
   OrchestrationGetFullThreadDiffInput,
   OrchestrationGetTurnFileError,
   OrchestrationGetTurnFileInput,
   OrchestrationListProjectMediaError,
   OrchestrationListProjectMediaInput,
+  OrchestrationMeasureDeletedThreadRecoveryInput,
   OrchestrationReadChatMediaInput,
   OrchestrationGetRevertPlanError,
   OrchestrationGetRevertPlanInput,
@@ -2364,6 +2367,24 @@ export const WsOrchestrationGetArchivedShellSnapshotRpc = Rpc.make(
   },
 );
 
+export const WsOrchestrationEstimateThreadStorageRpc = Rpc.make(
+  ORCHESTRATION_WS_METHODS.estimateThreadStorage,
+  {
+    payload: OrchestrationEstimateThreadStorageInput,
+    success: OrchestrationRpcSchemas.estimateThreadStorage.output,
+    error: OrchestrationEstimateThreadStorageError,
+  },
+);
+
+export const WsOrchestrationMeasureDeletedThreadRecoveryRpc = Rpc.make(
+  ORCHESTRATION_WS_METHODS.measureDeletedThreadRecovery,
+  {
+    payload: OrchestrationMeasureDeletedThreadRecoveryInput,
+    success: OrchestrationRpcSchemas.measureDeletedThreadRecovery.output,
+    error: OrchestrationEstimateThreadStorageError,
+  },
+);
+
 export const WsOrchestrationSubscribeShellRpc = Rpc.make(ORCHESTRATION_WS_METHODS.subscribeShell, {
   payload: OrchestrationRpcSchemas.subscribeShell.input,
   success: OrchestrationRpcSchemas.subscribeShell.output,
@@ -3536,6 +3557,8 @@ export const WsCoreRpcGroup = RpcGroup.make(
   WsOrchestrationGetTurnActivitiesRpc,
   WsOrchestrationReplayEventsRpc,
   WsOrchestrationGetArchivedShellSnapshotRpc,
+  WsOrchestrationEstimateThreadStorageRpc,
+  WsOrchestrationMeasureDeletedThreadRecoveryRpc,
   WsOrchestrationSubscribeShellRpc,
   WsOrchestrationSubscribeThreadRpc,
 );

@@ -102,6 +102,7 @@ import { GoalWaitReactorLive } from "./orchestration/Layers/GoalWaitReactor.ts";
 import { ThreadContextSeedBuilderLive } from "./provider/contextSeed/ThreadContextSeedBuilder.ts";
 import { CheckpointReactorLive } from "./orchestration/Layers/CheckpointReactor.ts";
 import { ThreadDeletionReactorLive } from "./orchestration/Layers/ThreadDeletionReactor.ts";
+import { ThreadStorageEstimatorLive } from "./orchestration/Layers/ThreadStorageEstimator.ts";
 import { ThreadDiffStatBaselineReactorLive } from "./orchestration/Layers/ThreadDiffStatBaselineReactor.ts";
 import { SleepInhibitorLive } from "./power/Layers/SleepInhibitor.ts";
 import { SystemWakeLive } from "./power/Layers/SystemWake.ts";
@@ -484,8 +485,11 @@ const ReactorLayerLive = Layer.empty.pipe(
   Layer.provideMerge(ProjectSetupsLayerLive),
   Layer.provideMerge(ComputerLinksLayerLive),
   Layer.provideMerge(ChildThreadReactorLive),
-  Layer.provideMerge(CheckpointReactorLive),
-  Layer.provideMerge(ThreadDeletionReactorLive),
+  Layer.provideMerge(
+    Layer.mergeAll(CheckpointReactorLive, ThreadStorageEstimatorLive).pipe(
+      Layer.provideMerge(ThreadDeletionReactorLive),
+    ),
+  ),
   Layer.provideMerge(ThreadDiffStatBaselineReactorLive),
   Layer.provideMerge(SleepInhibitorLive),
   Layer.provideMerge(StorageMaintenanceDaemonLive),

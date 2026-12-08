@@ -976,6 +976,14 @@ export interface AcpProviderDescriptor<Settings extends AcpProviderSettings> {
     protectedSessionIds: ReadonlySet<string>,
   ) => Effect.Effect<void>;
   /**
+   * Measures the on-disk files `deleteStoredSession` would remove for
+   * `sessionId`, respecting `protectedSessionIds`.
+   */
+  readonly measureStoredSession?: (
+    sessionId: string,
+    protectedSessionIds: ReadonlySet<string>,
+  ) => Effect.Effect<ReadonlyArray<{ readonly path: string; readonly bytes: number }>>;
+  /**
    * A permission option whose "always" outlives the session (Grok's
    * `always-allow` saves a grant for the whole project). Never offered or
    * chosen; "Accept for session" then appears only for a real session grant.

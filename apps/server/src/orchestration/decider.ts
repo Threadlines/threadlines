@@ -2018,6 +2018,16 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         command,
         threadId: command.threadId,
       });
+      if (
+        command.expectedArchivedAt !== undefined &&
+        thread.archivedAt !== command.expectedArchivedAt
+      ) {
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: "Thread is no longer archived at the expected timestamp.",
+          refusal: "archive_changed",
+        });
+      }
       const occurredAt = yield* nowIso;
       const deletedEvent: PlannedOrchestrationEvent = {
         ...withEventBase({
