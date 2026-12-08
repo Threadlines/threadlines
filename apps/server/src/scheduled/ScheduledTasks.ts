@@ -37,8 +37,10 @@ import {
   type ProjectId,
   type RuntimeMode,
   type ScheduledRun,
+  type ScheduledRunProblem,
   ScheduledTaskError,
   type ScheduledTask,
+  type ScheduledTaskProblemSummary,
   type ScheduledTaskClientSupport,
   type ScheduledTaskCreateInput,
   type ScheduledTaskDeleteInput,
@@ -138,6 +140,7 @@ import {
   type ScheduledTaskRepositoryShape,
   type ScheduledTaskRequestRow,
   type ScheduledTaskRow,
+  validRunProblems,
   WORKING_RUN_STATUSES,
 } from "./ScheduledTaskRepository.ts";
 import { makeWebhookEvents, type WebhookEvents } from "./WebhookEvents.ts";
@@ -284,7 +287,10 @@ export interface ScheduledTasksShape {
     readonly turnId: TurnId;
     readonly nothingToReport: boolean;
     readonly summary: string | null;
-  }) => Effect.Effect<"recorded" | "not_a_run" | "not_this_turn" | "already_ended">;
+    readonly problems?: ReadonlyArray<ScheduledRunProblem> | undefined;
+  }) => Effect.Effect<
+    "recorded" | "recorded_with_problems" | "not_a_run" | "not_this_turn" | "already_ended"
+  >;
   readonly onTurnEnd: ScheduledRunTurnEndsShape["onTurnEnd"];
   // Event tasks (docs/design/event-tasks.md) ---------------------------------
   /** An event task's addresses: through the relay (once it gave one), and on this computer. */
@@ -435,18 +441,22 @@ const KEPT_CHANGING = "The task kept changing while it was being saved. Try agai
 /** An edit's save lost to another write: its transaction rolls back. */
 class EditLost extends Data.TaggedError("EditLost")<{}> {}
 
-const toRun = (row: ScheduledRunRow): ScheduledRun => ({
-  taskId: row.taskId,
-  slotUtc: row.slotUtc,
-  trigger: row.trigger,
-  status: row.status,
-  reason: row.reason,
-  threadId: row.threadId,
-  summary: row.summary,
-  ...(row.launch?.event !== undefined ? { event: row.launch.event } : {}),
-  createdAt: row.createdAt,
-  updatedAt: row.updatedAt,
-});
+const toRun = (row: ScheduledRunRow): ScheduledRun => {
+  const problems = validRunProblems(row);
+  return {
+    taskId: row.taskId,
+    slotUtc: row.slotUtc,
+    trigger: row.trigger,
+    status: row.status,
+    reason: row.reason,
+    threadId: row.threadId,
+    summary: row.summary,
+    ...(problems.length > 0 ? { problems } : {}),
+    ...(row.launch?.event !== undefined ? { event: row.launch.event } : {}),
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+  };
+};
 
 /** An event task's address and connection, as the snapshot shows them. */
 const webhookState = (
@@ -516,7 +526,13 @@ const updateDetails = (current: ScheduledTaskRow, row: ScheduledTaskRow): Readon
 
 const toTask = (
   row: ScheduledTaskRow,
-  summary: { readonly last: ScheduledRunRow | null; readonly working: number } | undefined,
+  summary:
+    | {
+        readonly last: ScheduledRunRow | null;
+        readonly working: number;
+        readonly recentProblems?: ScheduledTaskProblemSummary | null;
+      }
+    | undefined,
   webhook?: ScheduledTaskWebhookState,
 ): ScheduledTask => ({
   id: row.id,
@@ -534,6 +550,7 @@ const toTask = (
   error: row.error,
   nextRunAt: row.status === "active" ? row.nextSlotUtc : null,
   lastRun: summary?.last ? toRun(summary.last) : null,
+  ...(summary?.recentProblems != null ? { recentProblems: summary.recentProblems } : {}),
   workingRuns: summary?.working ?? 0,
   originThreadId: row.originThreadId,
   ...(row.cadence.kind === "webhook" ? { webhook: webhook ?? webhookState(undefined, false) } : {}),
@@ -564,7 +581,7 @@ export const runMessageText = (launch: ScheduledRunLaunch, withFinishTool: boole
     : [
         `Scheduled task: ${launch.taskName}.${
           withFinishTool
-            ? " If there is nothing to report, call scheduled_run_finish with nothing_to_report: true."
+            ? " If there is nothing to report, call scheduled_run_finish with nothing_to_report: true. If broken credentials, missing environment setup, an unclear task, or a failing tool got in the way, call scheduled_run_finish with problems."
             : ""
         }`,
         "",
@@ -1625,14 +1642,16 @@ const make = Effect.gen(function* () {
     }).pipe(Effect.orElseSucceed(() => false));
 
   const takesFinishTool = (launch: ScheduledRunLaunch) =>
-    providers.getProviders.pipe(
-      Effect.map((all) => {
-        const driver = all.find(
-          (provider) => provider.instanceId === launch.modelSelection.instanceId,
-        )?.driver;
-        return driver !== undefined && NATIVE_TOOL_DRIVERS.has(driver);
-      }),
-    );
+    launch.target.kind !== "new_thread"
+      ? Effect.succeed(false)
+      : providers.getProviders.pipe(
+          Effect.map((all) => {
+            const driver = all.find(
+              (provider) => provider.instanceId === launch.modelSelection.instanceId,
+            )?.driver;
+            return driver !== undefined && NATIVE_TOOL_DRIVERS.has(driver);
+          }),
+        );
 
   /** A new thread for the run, set up in stages by ThreadBootstrap. */
   const launchNewThread = (row: ScheduledRunRow, initial: ScheduledRunLaunch) =>
@@ -1976,9 +1995,10 @@ const make = Effect.gen(function* () {
         run.finish !== null && end.turnId !== null && run.finish.turnId === end.turnId
           ? run.finish
           : null;
+      const hasProblems = (finish?.problems?.length ?? 0) > 0;
       const status =
         end.outcome === "completed"
-          ? finish?.nothingToReport === true
+          ? finish?.nothingToReport === true && !hasProblems
             ? "nothing_to_report"
             : "finished"
           : end.outcome === "failed"
@@ -2230,18 +2250,15 @@ const make = Effect.gen(function* () {
       );
       if (run === undefined) return "not_this_turn" as const;
       if (!isWorkingRun(run)) return "already_ended" as const;
-      const recorded = yield* repo.updateRun({
+      return yield* repo.recordRunFinish({
         taskId: run.taskId,
         slotUtc: run.slotUtc,
-        from: WORKING_RUN_STATUSES,
-        finish: {
-          nothingToReport: input.nothingToReport,
-          summary: input.summary,
-          turnId: input.turnId,
-        },
+        turnId: input.turnId,
+        nothingToReport: input.nothingToReport,
+        summary: input.summary,
+        ...(input.problems !== undefined ? { problems: input.problems } : {}),
         now: yield* nowIso,
       });
-      return recorded ? ("recorded" as const) : ("already_ended" as const);
     }).pipe(Effect.orElseSucceed(() => "not_a_run" as const));
 
   // ---------------------------------------------------------------------------

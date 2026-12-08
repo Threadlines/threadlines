@@ -77,7 +77,7 @@ describe("ComposerGoalBar", () => {
       editorOpen: true,
     });
     await expect.element(page.getByText("Build failed on missing env var.")).toBeVisible();
-    expect(page.getByPlaceholder("Token budget, e.g. 50k").elements()).toHaveLength(0);
+    expect(page.getByPlaceholder("Token budget, e.g. 500k").elements()).toHaveLength(0);
     await page.getByRole("textbox").fill("clear");
     await expect.element(page.getByRole("alert")).toBeVisible();
     await expect.element(page.getByRole("button", { name: "Update goal" })).toBeDisabled();
@@ -121,14 +121,14 @@ describe("ComposerGoalBar", () => {
     expect(onOpenEditor).toHaveBeenCalledWith("budget");
   });
 
-  it("accepts shorthand token budgets like 50k in the editor", async () => {
+  it("accepts shorthand token budgets like 500k in the editor", async () => {
     const { onSetGoal } = renderBar({ driver: "codex", goal: null, editorOpen: true });
     await page.getByRole("textbox").first().fill("Ship the release");
-    await page.getByPlaceholder("Token budget, e.g. 50k").fill("50k");
+    await page.getByPlaceholder("Token budget, e.g. 500k").fill("500k");
     await page.getByRole("button", { name: "Set goal" }).click();
     expect(onSetGoal).toHaveBeenCalledWith({
       objective: "Ship the release",
-      tokenBudget: 50_000,
+      tokenBudget: 500_000,
     });
   });
 });

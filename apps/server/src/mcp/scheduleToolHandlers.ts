@@ -19,8 +19,13 @@ import type {
 import { placeMarkdownLink } from "@threadlines/shared/appPlaces";
 import {
   ProviderInstanceId,
+  SCHEDULED_RUN_PROBLEM_DETAIL_MAX_CHARS,
+  SCHEDULED_RUN_PROBLEM_MAX_COUNT,
+  type ScheduledRunProblem,
+  type ScheduledRunProblemKind,
   ScheduledTaskClockCadence,
   ScheduledTaskId,
+  TrimmedNonEmptyString,
 } from "@threadlines/contracts";
 import { describeCadence, formatWallTime } from "@threadlines/shared/scheduledTasks";
 import * as Clock from "effect/Clock";
@@ -91,7 +96,11 @@ const forAgent = (task: ScheduledTask, callerThreadId: ThreadId): AgentScheduled
           status: task.lastRun.status,
           ...(task.lastRun.reason !== null ? { reason: task.lastRun.reason } : {}),
           ...(task.lastRun.threadId !== null ? { threadId: task.lastRun.threadId } : {}),
+          ...(task.lastRun.problems !== undefined && task.lastRun.problems.length > 0
+            ? { problems: task.lastRun.problems }
+            : {}),
         },
+  ...(task.recentProblems !== undefined ? { recentProblems: task.recentProblems } : {}),
   eachRun:
     task.target.kind === "new_thread"
       ? "new_thread"
@@ -432,9 +441,38 @@ export function makeScheduleToolHandlers(deps: ScheduleToolDeps) {
       });
     });
 
+  const sanitizeProblems = (
+    raw:
+      | ReadonlyArray<{ readonly kind: ScheduledRunProblemKind; readonly detail: string }>
+      | undefined,
+  ): ReadonlyArray<ScheduledRunProblem> | undefined => {
+    if (raw === undefined || raw.length === 0) return undefined;
+    const sanitized: Array<ScheduledRunProblem> = [];
+    for (const item of raw) {
+      if (sanitized.length >= SCHEDULED_RUN_PROBLEM_MAX_COUNT) break;
+      const trimmed = item.detail.trim();
+      if (trimmed.length === 0) continue;
+      const clipped =
+        trimmed.length <= SCHEDULED_RUN_PROBLEM_DETAIL_MAX_CHARS
+          ? trimmed
+          : `${trimmed.slice(0, SCHEDULED_RUN_PROBLEM_DETAIL_MAX_CHARS - 3).trimEnd()}...`;
+      sanitized.push({
+        kind: item.kind,
+        detail: TrimmedNonEmptyString.make(clipped),
+      });
+    }
+    return sanitized.length > 0 ? sanitized : undefined;
+  };
+
   const scheduled_run_finish = (
     scope: McpInvocationScope,
-    input: { readonly nothing_to_report: boolean; readonly summary?: string | undefined },
+    input: {
+      readonly nothing_to_report: boolean;
+      readonly summary?: string | undefined;
+      readonly problems?:
+        | ReadonlyArray<{ readonly kind: ScheduledRunProblemKind; readonly detail: string }>
+        | undefined;
+    },
   ): Effect.Effect<ScheduledRunFinishResult> =>
     Effect.gen(function* () {
       // Granted only to a scheduled run's thread; not gated by the setting.
@@ -464,11 +502,13 @@ export function makeScheduleToolHandlers(deps: ScheduleToolDeps) {
         return { outcome: "not_this_turn" as const, detail: "Only from the run's own turn." };
       }
       const summary = input.summary?.trim();
+      const problems = sanitizeProblems(input.problems);
       const recorded = yield* service.recordFinish({
         threadId: scope.threadId,
         turnId: latched.turnId,
         nothingToReport: input.nothing_to_report,
         summary: summary !== undefined && summary.length > 0 ? summary : null,
+        ...(problems !== undefined ? { problems } : {}),
       });
       switch (recorded) {
         case "recorded":
@@ -477,6 +517,12 @@ export function makeScheduleToolHandlers(deps: ScheduleToolDeps) {
             detail: input.nothing_to_report
               ? "Recorded. When your turn ends this thread is filed away as read."
               : "Recorded. The run ends with your turn.",
+          };
+        case "recorded_with_problems":
+          return {
+            outcome: "recorded" as const,
+            detail:
+              "Recorded with reported problems. When your turn ends this thread stays visible for attention.",
           };
         case "not_a_run":
           return { outcome: "not_a_run" as const, detail: "This thread isn't a scheduled run." };

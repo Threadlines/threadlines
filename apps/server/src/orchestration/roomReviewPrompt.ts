@@ -7,6 +7,8 @@
  */
 import type { RoomReviewInput } from "@threadlines/contracts";
 
+import { formatSideWaitWindow } from "./roomCatchUp.ts";
+
 const PREAMBLE = [
   "You are doing an independent review for a Threadlines room.",
   "You were not shown the conversation that led here, on purpose: judge the work on its own.",
@@ -14,6 +16,10 @@ const PREAMBLE = [
   "Report concrete findings with evidence (file and line). Keep defects apart from preferences.",
   "Say plainly if you find nothing wrong.",
 ].join(" ");
+
+export type ReviewCallerWait =
+  | { readonly kind: "waiting"; readonly remainingSeconds: number }
+  | { readonly kind: "async" };
 
 /** The basis in words: which changes, how many files, and when they were captured. */
 export function describeReviewBasis(input: RoomReviewInput): string {
@@ -29,10 +35,17 @@ export function describeReviewBasis(input: RoomReviewInput): string {
 export function buildIndependentReviewPrompt(
   request: string,
   input: RoomReviewInput | undefined,
+  options?: { readonly callerWait?: ReviewCallerWait | undefined },
 ): string {
+  const waitClause =
+    options?.callerWait === undefined
+      ? ""
+      : options.callerWait.kind === "waiting"
+        ? ` The asking agent waits up to ${formatSideWaitWindow(options.callerWait.remainingSeconds)} for your review before moving on (if you take longer, your reply arrives later as a message), and your reply goes to that agent and the room.`
+        : " Your review arrives as a message to the asking agent when you finish, and is visible in the room.";
   const basis =
     input === undefined
       ? "No changes were captured for this review; read the checkout as it is."
       : `What to review: ${describeReviewBasis(input)}.\n\n${input.diff}`;
-  return [PREAMBLE, `The request:\n${request}`, basis].join("\n\n");
+  return [`${PREAMBLE}${waitClause}`, `The request:\n${request}`, basis].join("\n\n");
 }

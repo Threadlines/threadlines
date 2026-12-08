@@ -27,13 +27,7 @@ import {
 import { Switch } from "../ui/switch";
 import { failureNotice, toastManager } from "../ui/toast";
 import { addComputerNotConnectedNotice } from "../computerConnectionNotices";
-import {
-  describeNextRun,
-  describeTaskSchedule,
-  RUN_STATUS_DOT_CLASSES,
-  RUN_STATUS_LABELS,
-  taskRunStatus,
-} from "./scheduled.logic";
+import { describeNextRun, describeTaskSchedule, taskRunIndicator } from "./scheduled.logic";
 import { CheckBacksSection } from "./ScheduledCheckBacks";
 import { ScheduledTaskDetail } from "./ScheduledTaskDetail";
 import { ScheduledTaskForm } from "./ScheduledTaskForm";
@@ -82,6 +76,31 @@ export async function setTaskActive(
   }
 }
 
+/** A task row's run dot and words; amber words for a streak of runs with problems. */
+function RunIndicator({
+  indicator,
+  className,
+}: {
+  readonly indicator: NonNullable<ReturnType<typeof taskRunIndicator>>;
+  readonly className?: string;
+}) {
+  return (
+    <span
+      className={cn(
+        "flex min-w-0 items-center gap-1.5 font-mono text-[11px]",
+        indicator.problems ? "text-warning-foreground" : "text-muted-foreground",
+        className,
+      )}
+    >
+      <span
+        aria-hidden="true"
+        className={cn("size-[7px] shrink-0 rounded-full", indicator.dotClass)}
+      />
+      <span className="truncate">{indicator.label}</span>
+    </span>
+  );
+}
+
 function TaskOverviewRow({
   environment,
   task,
@@ -97,7 +116,7 @@ function TaskOverviewRow({
   const agentLabels = useAgentLabels();
   const labels = agentLabels(environment.environmentId, task.modelSelection);
   const [pending, setPending] = useState(false);
-  const runStatus = taskRunStatus(task);
+  const indicator = taskRunIndicator(task);
   return (
     <div
       className={cn(SETTINGS_GROUP_ROW_CLASS, "flex items-center gap-3 px-3.5 py-2.5")}
@@ -128,19 +147,17 @@ function TaskOverviewRow({
           <span className="truncate font-mono text-[11px] text-muted-foreground sm:hidden">
             {describeNextRun(task, nowMs)}
           </span>
+          {/* A phone row has no status column; runs with problems still show. */}
+          {indicator?.problems ? (
+            <RunIndicator indicator={indicator} className="sm:hidden" />
+          ) : null}
         </span>
         <span className="hidden shrink-0 flex-col items-end gap-0.5 sm:flex">
           <span className="font-mono text-[11px] text-muted-foreground">
             {describeNextRun(task, nowMs)}
           </span>
-          {runStatus ? (
-            <span className="flex items-center gap-1.5 font-mono text-[11px] text-muted-foreground">
-              <span
-                aria-hidden="true"
-                className={cn("size-[7px] rounded-full", RUN_STATUS_DOT_CLASSES[runStatus])}
-              />
-              {RUN_STATUS_LABELS[runStatus]}
-            </span>
+          {indicator ? (
+            <RunIndicator indicator={indicator} />
           ) : (
             <span className="font-mono text-[11px] text-muted-foreground">No runs yet</span>
           )}

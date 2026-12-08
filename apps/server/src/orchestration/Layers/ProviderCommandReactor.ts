@@ -137,7 +137,8 @@ import { CheckpointStore } from "../../checkpointing/Services/CheckpointStore.ts
 import type { CheckpointStoreError } from "../../checkpointing/Errors.ts";
 import { ensureGeneralChatThreadScratchCwd } from "../generalChats.ts";
 import { makeSessionLaunchGenerations, withoutLaunchMark } from "../sessionLaunches.ts";
-import { buildIndependentReviewPrompt } from "../roomReviewPrompt.ts";
+import { buildIndependentReviewPrompt, type ReviewCallerWait } from "../roomReviewPrompt.ts";
+import { ROOM_REQUEST_DEADLINE } from "../../mcp/roomToolTimeouts.ts";
 import { messageSentFromNote, previousMessageSentFrom } from "../messageSentFrom.ts";
 import { sameProviderOptionSelections } from "@threadlines/shared/model";
 import { type McpListedRoomScope, mcpSessionRegistry } from "../../mcp/McpSessionRegistry.ts";
@@ -8689,32 +8690,10 @@ const make = Effect.gen(function* () {
         ),
       );
     const storedCursor = thread.roomContext?.[roomAgentKey(sideTurn.participantId)] ?? null;
-    const catchUp = isReview
-      ? undefined
-      : buildRoomCatchUp({
-          thread,
-          participantId: sideTurn.participantId,
-          messageId: sideTurn.messageId,
-          // The fork continues the agent's conversation, so it has been told what
-          // that conversation was told. A fresh start knows nothing.
-          cursor:
-            forked &&
-            storedCursor !== null &&
-            storedCursor.conversationId === forkFrom?.providerThreadId
-              ? storedCursor
-              : null,
-          fresh: !forked,
-          lane: "side",
-          workingParticipantId: sessionSlotParticipantId(thread.session),
-          ...(sideTurn.askedBy !== undefined ? { askedBy: sideTurn.askedBy.participantId } : {}),
-        });
     const changes =
       cwd !== undefined && !isReview
         ? yield* describeCheckoutChanges(cwd, { hasDiffTool: sideSession.roomTools === true })
         : undefined;
-    const note = [catchUp?.note, changes]
-      .filter((part): part is string => part !== undefined && part.length > 0)
-      .join("\n\n");
     // Its runtime may carry on the agent's conversation (a fork): the main
     // lane is what it last heard from.
     const deviceNote = isReview
@@ -8728,7 +8707,7 @@ const make = Effect.gen(function* () {
     // Stopped while it was starting: the question is never sent.
     const latest = yield* resolveThread(threadId);
     const latestTurn = latest === undefined ? undefined : liveSideTurn(latest, sideTurnId);
-    if (latestTurn === undefined || latestTurn.status === "cancelling") {
+    if (latest === undefined || latestTurn === undefined || latestTurn.status === "cancelling") {
       yield* stopSideRuntime(threadId, sideTurn);
       yield* settleSideTurn({
         threadId,
@@ -8738,8 +8717,52 @@ const make = Effect.gen(function* () {
       });
       return;
     }
+    const openRequest =
+      sideTurn.requestId === undefined
+        ? undefined
+        : latest.agentRequests.open.find((entry) => entry.requestId === sideTurn.requestId);
+    let callerWait: ReviewCallerWait | undefined;
+    if (sideTurn.askedBy !== undefined && openRequest !== undefined) {
+      if (openRequest.kind === "invite" || openRequest.replyAsMessage === true) {
+        callerWait = { kind: "async" };
+      } else {
+        const nowMs = yield* Clock.currentTimeMillis;
+        const deadlineMs =
+          openRequest.waitDeadlineAt !== undefined
+            ? Date.parse(openRequest.waitDeadlineAt)
+            : Date.parse(openRequest.createdAt) + Duration.toMillis(ROOM_REQUEST_DEADLINE);
+        const remainingSeconds = Number.isFinite(deadlineMs)
+          ? Math.floor((deadlineMs - nowMs) / 1_000)
+          : 0;
+        callerWait =
+          remainingSeconds > 0 ? { kind: "waiting", remainingSeconds } : { kind: "async" };
+      }
+    }
+    const catchUp = isReview
+      ? undefined
+      : buildRoomCatchUp({
+          thread: latest,
+          participantId: sideTurn.participantId,
+          messageId: sideTurn.messageId,
+          // The fork continues the agent's conversation, so it has been told what
+          // that conversation was told. A fresh start knows nothing.
+          cursor:
+            forked &&
+            storedCursor !== null &&
+            storedCursor.conversationId === forkFrom?.providerThreadId
+              ? storedCursor
+              : null,
+          fresh: !forked,
+          lane: "side",
+          workingParticipantId: sessionSlotParticipantId(latest.session),
+          ...(sideTurn.askedBy !== undefined ? { askedBy: sideTurn.askedBy.participantId } : {}),
+          ...(callerWait !== undefined ? { callerWait } : {}),
+        });
+    const note = [catchUp?.note, changes]
+      .filter((part): part is string => part !== undefined && part.length > 0)
+      .join("\n\n");
     const text = isReview
-      ? buildIndependentReviewPrompt(question.text, question.reviewInput)
+      ? buildIndependentReviewPrompt(question.text, question.reviewInput, { callerWait })
       : note.length > 0
         ? withContextSeedPreamble(note, question.text)
         : question.text;

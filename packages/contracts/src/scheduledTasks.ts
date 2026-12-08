@@ -233,6 +233,46 @@ export type ScheduledRunStatus = typeof ScheduledRunStatus.Type;
 export const ScheduledRunTrigger = Schema.Literals(["schedule", "catch_up", "manual", "webhook"]);
 export type ScheduledRunTrigger = typeof ScheduledRunTrigger.Type;
 
+/** Max problems kept per scheduled run, and max length of each detail. */
+export const SCHEDULED_RUN_PROBLEM_MAX_COUNT = 10;
+export const SCHEDULED_RUN_PROBLEM_DETAIL_MAX_CHARS = 400;
+
+/** What got in an unattended run's way, reported via `scheduled_run_finish`. */
+export const ScheduledRunProblemKind = Schema.Literals([
+  "task_unclear",
+  "environment",
+  "credentials",
+  "tool_failure",
+]);
+export type ScheduledRunProblemKind = typeof ScheduledRunProblemKind.Type;
+
+export const ScheduledRunProblem = Schema.Struct({
+  kind: ScheduledRunProblemKind,
+  detail: TrimmedNonEmptyString.check(Schema.isMaxLength(SCHEDULED_RUN_PROBLEM_DETAIL_MAX_CHARS)),
+});
+export type ScheduledRunProblem = typeof ScheduledRunProblem.Type;
+
+/** One kind of problem seen across a task's current streak of runs with problems. */
+export const ScheduledTaskProblemKindSummary = Schema.Struct({
+  kind: ScheduledRunProblemKind,
+  runs: PositiveInt,
+  latestDetail: TrimmedNonEmptyString.check(
+    Schema.isMaxLength(SCHEDULED_RUN_PROBLEM_DETAIL_MAX_CHARS),
+  ),
+});
+export type ScheduledTaskProblemKindSummary = typeof ScheduledTaskProblemKindSummary.Type;
+
+/**
+ * Consecutive recent terminal runs (newest first, up to 20) that reported
+ * problems. Clears automatically once a newer run finishes without problems.
+ */
+export const ScheduledTaskProblemSummary = Schema.Struct({
+  consecutiveRuns: PositiveInt,
+  byKind: Schema.Array(ScheduledTaskProblemKindSummary),
+  latestAt: IsoDateTime,
+});
+export type ScheduledTaskProblemSummary = typeof ScheduledTaskProblemSummary.Type;
+
 export const ScheduledRun = Schema.Struct({
   taskId: ScheduledTaskId,
   /** The slot it ran for: a UTC instant (Run now: the moment it was asked for). */
@@ -245,6 +285,8 @@ export const ScheduledRun = Schema.Struct({
   threadId: Schema.NullOr(ThreadId),
   /** What its agent said when it finished with `scheduled_run_finish`. */
   summary: Schema.NullOr(Schema.String),
+  /** Environment, credential, prompt, or tool problems reported via `scheduled_run_finish`. */
+  problems: Schema.optionalKey(Schema.Array(ScheduledRunProblem)),
   /** An event task's run: the event that started it. */
   event: Schema.optionalKey(
     Schema.Struct({
@@ -313,6 +355,8 @@ export const ScheduledTask = Schema.Struct({
   /** The next scheduled run; null for manual, paused, errored and done tasks. */
   nextRunAt: Schema.NullOr(IsoDateTime),
   lastRun: Schema.NullOr(ScheduledRun),
+  /** Consecutive latest finished runs that reported problems; absent once a newer run is clean. */
+  recentProblems: Schema.optionalKey(ScheduledTaskProblemSummary),
   /** Runs not finished yet (launching, queued or started). */
   workingRuns: NonNegativeInt,
   /** The thread whose agent set it up; null for a task a person made. */
