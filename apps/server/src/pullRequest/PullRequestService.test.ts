@@ -24,6 +24,7 @@ import * as VcsProcess from "../vcs/VcsProcess.ts";
 import { GITHUB_PULL_REQUEST_CAPABILITIES } from "./GitHubPullRequestProvider.ts";
 import {
   fromProviders,
+  PullRequestProviderError,
   PullRequestProviderRegistry,
   type PullRequestProviderApi,
 } from "./PullRequestProvider.ts";
@@ -2548,5 +2549,119 @@ describe("PullRequestService viewed files", () => {
         assert.deepStrictEqual(seenRemoveCredits, [true, false]);
       }).pipe(Effect.provide(customLayer));
     }),
+  );
+
+  it.effect(
+    "preserves provider-reported diff headSha over cached detail headSha and invalidates activity cache on failed submitReview",
+    () =>
+      Effect.gen(function* () {
+        const projectId = ProjectId.make("project-ado-headsha");
+        withProjects([
+          project({
+            id: projectId,
+            title: "Azure Tools",
+            provider: "azure-devops",
+            repository: "acme/Platform/tools",
+          }),
+        ]);
+
+        let activityReads = 0;
+        const provider: PullRequestProviderApi = {
+          ...stubProvider(GITHUB_PULL_REQUEST_CAPABILITIES),
+          kind: "azure-devops",
+          getViewer: () => Effect.succeed("alice@acme.test"),
+          getRepositoryAccess: () =>
+            Effect.succeed({
+              writeAccess: "unknown",
+              mergeMethods: ["merge", "squash"],
+              defaultBranch: "main",
+            }),
+          getChangeRequest: () =>
+            Effect.succeed({
+              number: 7,
+              title: "Diff SHA pin",
+              url: "https://dev.azure.com/acme/Platform/_git/tools/pullrequest/7",
+              author: { login: "bob@acme.test", isBot: false, avatarUrl: null },
+              headBranch: "feature/pin",
+              baseBranch: "main",
+              state: "open",
+              isDraft: false,
+              additions: 0,
+              deletions: 0,
+              createdAt: "2026-08-30T10:00:00Z",
+              updatedAt: "2026-08-30T10:00:00Z",
+              reviewRequestedLogins: [],
+              labels: [],
+              body: "",
+              changedFiles: 1,
+              mergeability: "mergeable",
+              mergedAt: null,
+              closedAt: null,
+              reviewers: [],
+              checks: [],
+              headSha: "stale-detail-sha-111111111111111111111111",
+              baseComparison: "unknown",
+              behindBy: null,
+            }),
+          getChangeRequestActivity: () =>
+            Effect.sync(() => {
+              activityReads += 1;
+              return { comments: [], commits: [], reviewThreads: [], reactions: [] };
+            }),
+          getDiff: () =>
+            Effect.succeed({
+              patch: "diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-a\n+b\n",
+              truncated: false,
+              headSha: "actual-iteration-sha-22222222222222222222",
+            }),
+          submitReview: () =>
+            Effect.fail(
+              new PullRequestProviderError({
+                provider: "azure-devops",
+                operation: "submitReview",
+                reason: "failed",
+                detail: "Posted 1 comment before failing: HTTP 503",
+              }),
+            ),
+        };
+
+        const customLayer = PullRequestService.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.succeed(PullRequestProviderRegistry, fromProviders([provider])),
+              projectionsLayer,
+              PullRequestObservations.layer,
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const service = yield* PullRequestService.PullRequestService;
+          const ref = { projectId, repository: "acme/Platform/tools", number: 7 };
+
+          // Prime both detail and activity caches.
+          const detail = yield* service.detail(ref);
+          assert.equal(detail.headSha, "stale-detail-sha-111111111111111111111111");
+          yield* service.activity(ref);
+          assert.equal(activityReads, 1);
+
+          // Diff preserves provider-supplied headSha over the cached detail headSha.
+          const diff = yield* service.diff(ref);
+          assert.equal(diff.headSha, "actual-iteration-sha-22222222222222222222");
+
+          // A partially failed submitReview still invalidates cached activity.
+          yield* service
+            .submitReview({
+              ...ref,
+              verdict: "comment",
+              body: "Partial review",
+              comments: [],
+            })
+            .pipe(Effect.flip);
+
+          yield* service.activity(ref);
+          assert.equal(activityReads, 2);
+        }).pipe(Effect.provide(customLayer));
+      }),
   );
 });

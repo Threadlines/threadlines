@@ -584,4 +584,161 @@ describe("AzureDevOpsCli.layer", () => {
       assert.include(error.detail, "not available on PATH");
     }).pipe(Effect.provide(layer)),
   );
+
+  it.effect(
+    "validates organization host, stages --in-file bodies, and cleans up temp files in invoke",
+    () =>
+      Effect.gen(function* () {
+        const az = yield* AzureDevOpsCli.AzureDevOpsCli;
+        const untrusted = yield* Effect.result(
+          az.invoke({
+            operation: "test.untrustedOrg",
+            cwd: "/repo",
+            organization: "https://evil.example.com/acme",
+            area: "git",
+            resource: "pullRequestThreads",
+            method: "GET",
+          }),
+        );
+        assert.equal(untrusted._tag, "Failure");
+        expect(mockRun).not.toHaveBeenCalled();
+
+        let stagedInFile: string | null = null;
+        mockRun.mockImplementationOnce((input) => {
+          const idx = input.args.indexOf("--in-file");
+          if (idx >= 0) {
+            stagedInFile = input.args[idx + 1] ?? null;
+          }
+          return Effect.succeed(processOutput('{"id":99}'));
+        });
+
+        const ok = yield* az.invoke({
+          operation: "test.invokePost",
+          cwd: "/repo",
+          organization: "https://dev.azure.com/acme",
+          area: "git",
+          resource: "pullRequestThreads",
+          method: "POST",
+          routeParameters: { project: "Platform", repositoryId: "tools", pullRequestId: "7" },
+          queryParameters: { $iteration: "2", $baseIteration: "0" },
+          body: { status: 1 },
+        });
+        assert.equal(ok.stdout, '{"id":99}');
+        const args = mockRun.mock.calls[0]?.[0].args ?? [];
+        expect(args.slice(0, 12)).toEqual([
+          "devops",
+          "invoke",
+          "--detect",
+          "false",
+          "--org",
+          "https://dev.azure.com/acme",
+          "--area",
+          "git",
+          "--resource",
+          "pullRequestThreads",
+          "--http-method",
+          "POST",
+        ]);
+        expect(args).toContain("--route-parameters");
+        expect(args).toContain("project=Platform");
+        expect(args).toContain("--query-parameters");
+        expect(args).toContain("$iteration=2");
+        expect(stagedInFile).not.toBeNull();
+        const fs = yield* FileSystem.FileSystem;
+        assert.equal(yield* fs.exists(stagedInFile!), false);
+      }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect(
+    "downloads binary output via --out-file, enforces maxBytes, and cleans up temp files",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const az = yield* AzureDevOpsCli.AzureDevOpsCli;
+
+        let outFilePath: string | null = null;
+        mockRun.mockImplementationOnce((input) => {
+          const outIdx = input.args.indexOf("--out-file");
+          outFilePath = outIdx >= 0 ? (input.args[outIdx + 1] ?? null) : null;
+          return fs
+            .writeFile(outFilePath!, new Uint8Array([0x50, 0x4b, 0x05, 0x06]))
+            .pipe(Effect.orDie, Effect.as(processOutput("")));
+        });
+
+        const bytes = yield* az.invokeBinary({
+          operation: "test.blobs",
+          cwd: "/repo",
+          organization: "https://dev.azure.com/acme",
+          area: "git",
+          resource: "blobs",
+          method: "POST",
+          routeParameters: { project: "Platform", repositoryId: "tools" },
+          body: ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+          acceptMediaType: "application/zip",
+          maxBytes: 1024,
+        });
+        assert.deepStrictEqual([...bytes], [0x50, 0x4b, 0x05, 0x06]);
+        expect(mockRun.mock.calls[0]?.[0].args).not.toContain("--output");
+        assert.equal(yield* fs.exists(outFilePath!), false);
+
+        let oversizedOutFile: string | null = null;
+        mockRun.mockImplementationOnce((input) => {
+          const outIdx = input.args.indexOf("--out-file");
+          oversizedOutFile = outIdx >= 0 ? (input.args[outIdx + 1] ?? null) : null;
+          return fs
+            .writeFile(oversizedOutFile!, new Uint8Array(64))
+            .pipe(Effect.orDie, Effect.as(processOutput("")));
+        });
+
+        const tooLarge = yield* az
+          .invokeBinary({
+            operation: "test.blobsTooLarge",
+            cwd: "/repo",
+            organization: "https://dev.azure.com/acme",
+            area: "git",
+            resource: "blobs",
+            method: "POST",
+            body: ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+            acceptMediaType: "application/zip",
+            maxBytes: 16,
+          })
+          .pipe(Effect.flip);
+        assert.include(tooLarge.detail, AzureDevOpsCli.AZURE_DEVOPS_BINARY_LIMIT_EXCEEDED_MARKER);
+        assert.equal(yield* fs.exists(oversizedOutFile!), false);
+      }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect(
+    "rejects sub-revision preview api versions in invoke and resolves checkout organization from git remotes",
+    () =>
+      Effect.gen(function* () {
+        const az = yield* AzureDevOpsCli.AzureDevOpsCli;
+        const badVersion = yield* az
+          .invoke({
+            operation: "test.badVersion",
+            cwd: "/repo",
+            organization: "https://dev.azure.com/acme",
+            area: "Location",
+            resource: "connectionData",
+            apiVersion: "7.1-preview.1",
+            method: "GET",
+          })
+          .pipe(Effect.flip);
+        assert.include(badVersion.detail, "Invalid Azure DevOps invoke API version");
+        expect(mockRun).not.toHaveBeenCalled();
+
+        assert.equal(
+          yield* az.getCheckoutOrganization({ cwd: "/repo", host: "contoso.visualstudio.com" }),
+          "https://contoso.visualstudio.com",
+        );
+
+        mockRun.mockReturnValueOnce(
+          Effect.succeed(processOutput("git@ssh.dev.azure.com:v3/acme/Platform/tools\n")),
+        );
+        assert.equal(
+          yield* az.getCheckoutOrganization({ cwd: "/repo" }),
+          "https://dev.azure.com/acme",
+        );
+      }).pipe(Effect.provide(layer)),
+  );
 });

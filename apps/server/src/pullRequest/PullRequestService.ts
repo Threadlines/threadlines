@@ -1359,7 +1359,10 @@ export const make = Effect.fn("makePullRequestService")(function* () {
     const rawDiff = yield* target.provider
       .getDiff({ ...repositoryRef(target), number: key.number })
       .pipe(Effect.mapError(asServiceError("diff")));
-    return headSha === undefined ? rawDiff : { ...rawDiff, headSha };
+    // Prefer the head SHA reported by the diff itself so inline review drafts
+    // stay pinned to the exact commit/iteration whose patch is being rendered.
+    const resolvedHeadSha = rawDiff.headSha ?? headSha;
+    return resolvedHeadSha === undefined ? rawDiff : { ...rawDiff, headSha: resolvedHeadSha };
   });
 
   const activityCache = yield* Cache.make({
@@ -2160,7 +2163,17 @@ export const make = Effect.fn("makePullRequestService")(function* () {
             comments: input.comments,
             ...(input.commitId === undefined ? {} : { commitId: input.commitId }),
           })
-          .pipe(Effect.mapError(asServiceError("submitReview")));
+          .pipe(
+            // Non-atomic hosts (GitLab, Bitbucket, Azure DevOps) may have already
+            // posted earlier comments before failing; drop cached reads so a
+            // refresh immediately reflects what landed.
+            Effect.tapError(() =>
+              invalidateAfterWrite({ target, number: input.number, lists: true }).pipe(
+                Effect.ignore,
+              ),
+            ),
+            Effect.mapError(asServiceError("submitReview")),
+          );
 
         // A verdict changes the review decision the list rows show.
         yield* invalidateAfterWrite({ target, number: input.number, lists: true });

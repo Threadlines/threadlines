@@ -6,9 +6,13 @@ import {
   TrimmedNonEmptyString,
   type PullRequestActor,
   type PullRequestComment,
+  type PullRequestCommit,
+  type PullRequestDiffSide,
   type PullRequestMergeability,
   type PullRequestReviewer,
+  type PullRequestReviewThread,
   type PullRequestState,
+  type PullRequestThreadComment,
 } from "@threadlines/contracts";
 import { decodeJsonResult } from "@threadlines/shared/schemaJson";
 
@@ -16,6 +20,7 @@ import {
   azureDevOpsOrganizationBaseFromRestApiUrl,
   azureDevOpsPullRequestWebUrl,
 } from "../sourceControl/azureDevOpsPullRequests.ts";
+import { isValidGitBlobSha, type AzureDevOpsDiffChange } from "./azureDevOpsDiff.ts";
 
 type DecodeFailure = Cause.Cause<Schema.SchemaError>;
 
@@ -34,6 +39,21 @@ const AzureIdentitySchema = Schema.Struct({
   /** Azure's picture for the identity, which is not always a plain URL. */
   imageUrl: Schema.optional(Schema.NullOr(Schema.String)),
   vote: Schema.optional(Schema.NullOr(Schema.Int)),
+});
+
+const AzureRepositoryRefSchema = Schema.Struct({
+  id: Schema.optional(Schema.NullOr(Schema.String)),
+  name: Schema.optional(Schema.NullOr(Schema.String)),
+  webUrl: Schema.optional(Schema.NullOr(Schema.String)),
+  url: Schema.optional(Schema.NullOr(Schema.String)),
+  project: Schema.optional(
+    Schema.NullOr(
+      Schema.Struct({
+        id: Schema.optional(Schema.NullOr(Schema.String)),
+        name: Schema.optional(Schema.NullOr(Schema.String)),
+      }),
+    ),
+  ),
 });
 
 const AzurePullRequestSchema = Schema.Struct({
@@ -63,20 +83,25 @@ const AzurePullRequestSchema = Schema.Struct({
       }),
     ),
   ),
-  creationDate: TrimmedNonEmptyString,
-  closedDate: Schema.optional(Schema.NullOr(Schema.String)),
-  url: Schema.optional(Schema.NullOr(Schema.String)),
-  repository: Schema.optional(
+  lastMergeTargetCommit: Schema.optional(
     Schema.NullOr(
       Schema.Struct({
-        name: Schema.optional(Schema.NullOr(Schema.String)),
-        webUrl: Schema.optional(Schema.NullOr(Schema.String)),
-        project: Schema.optional(
-          Schema.NullOr(Schema.Struct({ name: Schema.optional(Schema.NullOr(Schema.String)) })),
-        ),
+        commitId: Schema.optional(Schema.NullOr(Schema.String)),
       }),
     ),
   ),
+  forkSource: Schema.optional(
+    Schema.NullOr(
+      Schema.Struct({
+        name: Schema.optional(Schema.NullOr(Schema.String)),
+        repository: Schema.optional(Schema.NullOr(AzureRepositoryRefSchema)),
+      }),
+    ),
+  ),
+  creationDate: TrimmedNonEmptyString,
+  closedDate: Schema.optional(Schema.NullOr(Schema.String)),
+  url: Schema.optional(Schema.NullOr(Schema.String)),
+  repository: Schema.optional(Schema.NullOr(AzureRepositoryRefSchema)),
   _links: Schema.optional(
     Schema.NullOr(
       Schema.Struct({
@@ -88,28 +113,57 @@ const AzurePullRequestSchema = Schema.Struct({
   ),
 });
 
-/** A pull request thread, which is how Azure keeps its conversation. */
+const AzureCommentPositionSchema = Schema.Struct({
+  line: Schema.optional(Schema.NullOr(Schema.Int)),
+  offset: Schema.optional(Schema.NullOr(Schema.Int)),
+});
+
+const AzureThreadCommentSchema = Schema.Struct({
+  id: Schema.optional(Schema.NullOr(Schema.Int)),
+  parentCommentId: Schema.optional(Schema.NullOr(Schema.Int)),
+  content: Schema.optional(Schema.NullOr(Schema.String)),
+  author: Schema.optional(Schema.NullOr(AzureIdentitySchema)),
+  publishedDate: Schema.optional(Schema.NullOr(Schema.String)),
+  isDeleted: Schema.optional(Schema.NullOr(Schema.Boolean)),
+  /** `system` (or integer `3`) marks the notes Azure writes itself, which are events. */
+  commentType: Schema.optional(Schema.NullOr(Schema.Union([Schema.String, Schema.Int]))),
+});
+
+/** A pull request thread, which carries both conversation remarks and inline code threads. */
 const AzureThreadSchema = Schema.Struct({
   id: Schema.Int,
+  status: Schema.optional(Schema.NullOr(Schema.Union([Schema.String, Schema.Int]))),
   isDeleted: Schema.optional(Schema.NullOr(Schema.Boolean)),
   threadContext: Schema.optional(
-    Schema.NullOr(Schema.Struct({ filePath: Schema.optional(Schema.NullOr(Schema.String)) })),
-  ),
-  comments: Schema.optional(
     Schema.NullOr(
-      Schema.Array(
-        Schema.Struct({
-          id: Schema.optional(Schema.NullOr(Schema.Int)),
-          content: Schema.optional(Schema.NullOr(Schema.String)),
-          author: Schema.optional(Schema.NullOr(AzureIdentitySchema)),
-          publishedDate: Schema.optional(Schema.NullOr(Schema.String)),
-          isDeleted: Schema.optional(Schema.NullOr(Schema.Boolean)),
-          /** `system` (or integer `3`) marks the notes Azure writes itself, which are events. */
-          commentType: Schema.optional(Schema.NullOr(Schema.Union([Schema.String, Schema.Int]))),
-        }),
-      ),
+      Schema.Struct({
+        filePath: Schema.optional(Schema.NullOr(Schema.String)),
+        leftFileStart: Schema.optional(Schema.NullOr(AzureCommentPositionSchema)),
+        leftFileEnd: Schema.optional(Schema.NullOr(AzureCommentPositionSchema)),
+        rightFileStart: Schema.optional(Schema.NullOr(AzureCommentPositionSchema)),
+        rightFileEnd: Schema.optional(Schema.NullOr(AzureCommentPositionSchema)),
+      }),
     ),
   ),
+  pullRequestThreadContext: Schema.optional(
+    Schema.NullOr(
+      Schema.Struct({
+        changeTrackingId: Schema.optional(Schema.NullOr(Schema.Int)),
+        trackingCriteria: Schema.optional(
+          Schema.NullOr(
+            Schema.Struct({
+              origFilePath: Schema.optional(Schema.NullOr(Schema.String)),
+              origLeftFileStart: Schema.optional(Schema.NullOr(AzureCommentPositionSchema)),
+              origLeftFileEnd: Schema.optional(Schema.NullOr(AzureCommentPositionSchema)),
+              origRightFileStart: Schema.optional(Schema.NullOr(AzureCommentPositionSchema)),
+              origRightFileEnd: Schema.optional(Schema.NullOr(AzureCommentPositionSchema)),
+            }),
+          ),
+        ),
+      }),
+    ),
+  ),
+  comments: Schema.optional(Schema.NullOr(Schema.Array(AzureThreadCommentSchema))),
 });
 
 const AzureThreadPageSchema = Schema.Struct({ value: Schema.Array(Schema.Unknown) });
@@ -120,15 +174,140 @@ const AzureViewerSchema = Schema.Struct({
   ),
 });
 
+const AzureConnectionDataSchema = Schema.Struct({
+  authenticatedUser: Schema.optional(
+    Schema.NullOr(
+      Schema.Struct({
+        providerDisplayName: Schema.optional(Schema.NullOr(Schema.String)),
+        customDisplayName: Schema.optional(Schema.NullOr(Schema.String)),
+        properties: Schema.optional(
+          Schema.NullOr(
+            Schema.Struct({
+              Account: Schema.optional(
+                Schema.NullOr(
+                  Schema.Union([
+                    Schema.String,
+                    Schema.Struct({
+                      $value: Schema.optional(Schema.NullOr(Schema.String)),
+                    }),
+                  ]),
+                ),
+              ),
+            }),
+          ),
+        ),
+      }),
+    ),
+  ),
+});
+
 const AzureRepositorySchema = Schema.Struct({
   defaultBranch: Schema.optional(Schema.NullOr(Schema.String)),
+  id: Schema.optional(Schema.NullOr(Schema.String)),
   name: Schema.optional(Schema.NullOr(Schema.String)),
   webUrl: Schema.optional(Schema.NullOr(Schema.String)),
   url: Schema.optional(Schema.NullOr(Schema.String)),
   project: Schema.optional(
-    Schema.NullOr(Schema.Struct({ name: Schema.optional(Schema.NullOr(Schema.String)) })),
+    Schema.NullOr(
+      Schema.Struct({
+        id: Schema.optional(Schema.NullOr(Schema.String)),
+        name: Schema.optional(Schema.NullOr(Schema.String)),
+      }),
+    ),
   ),
 });
+
+const AzureCommitRefSchema = Schema.Struct({
+  commitId: Schema.optional(Schema.NullOr(Schema.String)),
+});
+
+const AzureIterationSchema = Schema.Struct({
+  id: Schema.Int,
+  sourceRefCommit: Schema.optional(Schema.NullOr(AzureCommitRefSchema)),
+  targetRefCommit: Schema.optional(Schema.NullOr(AzureCommitRefSchema)),
+  commonRefCommit: Schema.optional(Schema.NullOr(AzureCommitRefSchema)),
+});
+
+const AzureIterationsPageSchema = Schema.Struct({
+  value: Schema.Array(Schema.Unknown),
+});
+
+const AzureIterationChangeEntrySchema = Schema.Struct({
+  changeTrackingId: Schema.optional(Schema.NullOr(Schema.Int)),
+  changeType: Schema.optional(Schema.NullOr(Schema.Union([Schema.String, Schema.Int]))),
+  originalPath: Schema.optional(Schema.NullOr(Schema.String)),
+  item: Schema.optional(
+    Schema.NullOr(
+      Schema.Struct({
+        objectId: Schema.optional(Schema.NullOr(Schema.String)),
+        originalObjectId: Schema.optional(Schema.NullOr(Schema.String)),
+        path: Schema.optional(Schema.NullOr(Schema.String)),
+        originalPath: Schema.optional(Schema.NullOr(Schema.String)),
+        gitObjectType: Schema.optional(Schema.NullOr(Schema.Union([Schema.String, Schema.Int]))),
+        isFolder: Schema.optional(Schema.NullOr(Schema.Boolean)),
+      }),
+    ),
+  ),
+});
+
+const AzureIterationChangesPageSchema = Schema.Struct({
+  changeEntries: Schema.optional(Schema.NullOr(Schema.Array(Schema.Unknown))),
+  nextTop: Schema.optional(Schema.NullOr(Schema.Int)),
+  nextSkip: Schema.optional(Schema.NullOr(Schema.Int)),
+});
+
+const AzureItemsBatchItemSchema = Schema.Struct({
+  path: Schema.optional(Schema.NullOr(Schema.String)),
+  objectId: Schema.optional(Schema.NullOr(Schema.String)),
+});
+
+const AzureItemsBatchResponseSchema = Schema.Struct({
+  value: Schema.Array(Schema.Array(Schema.Unknown)),
+});
+
+const AzureCommitUserSchema = Schema.Struct({
+  name: Schema.optional(Schema.NullOr(Schema.String)),
+  email: Schema.optional(Schema.NullOr(Schema.String)),
+  date: Schema.optional(Schema.NullOr(Schema.String)),
+});
+
+const AzureCommitSchema = Schema.Struct({
+  commitId: TrimmedNonEmptyString,
+  comment: Schema.optional(Schema.NullOr(Schema.String)),
+  author: Schema.optional(Schema.NullOr(AzureCommitUserSchema)),
+  committer: Schema.optional(Schema.NullOr(AzureCommitUserSchema)),
+});
+
+const AzureCommitsPageSchema = Schema.Struct({
+  value: Schema.Array(Schema.Unknown),
+});
+
+export interface AzureDevOpsRepositoryApiTarget {
+  readonly organizationBase: string;
+  /** Project GUID when present, otherwise project name. */
+  readonly project: string;
+  /** Repository GUID when present, otherwise repository name. */
+  readonly repositoryId: string;
+}
+
+export interface AzureDevOpsPullRequestIteration {
+  readonly id: number;
+  readonly sourceCommitId: string | null;
+  readonly targetCommitId: string | null;
+  readonly commonCommitId: string | null;
+}
+
+export interface AzureDevOpsIterationChange extends AzureDevOpsDiffChange {
+  /** Original path with Azure's leading slash, preserved for inline thread anchors. */
+  readonly azurePath: string;
+  readonly changeTrackingId: number | null;
+}
+
+export interface AzureDevOpsIterationChangesPage {
+  readonly changes: ReadonlyArray<AzureDevOpsIterationChange>;
+  readonly nextTop: number;
+  readonly nextSkip: number;
+}
 
 /** One decoded pull request, before the service attaches its project. */
 export interface AzureDevOpsPullRequestRow {
@@ -155,6 +334,12 @@ export interface AzureDevOpsPullRequestRow {
   readonly reviewers: ReadonlyArray<PullRequestReviewer>;
   /** Where this pull request's threads live, when Azure said enough to say. */
   readonly threadsUrl: string | null;
+  /** Organization base URL (`https://dev.azure.com/{org}` or `https://{org}.visualstudio.com`). */
+  readonly organizationBase: string | null;
+  /** Structured REST target for the PR's destination repository. */
+  readonly repositoryTarget: AzureDevOpsRepositoryApiTarget | null;
+  /** Structured REST target for the fork source repository on cross-repo fork PRs. */
+  readonly forkSourceTarget: AzureDevOpsRepositoryApiTarget | null;
   /** Parsed coordinates from Azure's response, used to verify the target repository before reads/writes. */
   readonly repositoryCoords: {
     readonly organization: string | null;
@@ -170,8 +355,24 @@ function trimmed(value: string | null | undefined): string | null {
   return text.length > 0 ? text : null;
 }
 
+function positiveInt(value: number | null | undefined): number | null {
+  return typeof value === "number" && Number.isInteger(value) && value > 0 ? value : null;
+}
+
 function normalizeRefName(refName: string): string {
   return refName.trim().replace(/^refs\/heads\//, "");
+}
+
+/**
+ * Removes Azure DevOps's leading slash from a Git path without trimming
+ * significant leading or trailing whitespace in filenames.
+ */
+function stripLeadingAzureSlash(path: string): string {
+  return path.replace(/^\/+/u, "");
+}
+
+function nonEmptyRawPath(value: string | null | undefined): string | null {
+  return typeof value === "string" && value.length > 0 ? value : null;
 }
 
 /**
@@ -192,7 +393,7 @@ function toAvatarUrl(value: string | null | undefined): string | null {
   }
 }
 
-/** A login has to compare against `az account show`, which reports an email. */
+/** A login has to compare against `az account show` / `connectionData`, which reports an email. */
 function toActor(
   raw: Schema.Schema.Type<typeof AzureIdentitySchema> | null | undefined,
 ): PullRequestActor | null {
@@ -218,10 +419,9 @@ function toMergeability(value: string | null | undefined): PullRequestMergeabili
       return "mergeable";
     case "conflicts":
     case "failure":
-    case "rejectedbypolicy":
       return "conflicting";
     default:
-      // `queued` and `notSet` mean Azure has not finished checking.
+      // `queued`, `notSet`, and `rejectedByPolicy` do not indicate a Git merge conflict.
       return "unknown";
   }
 }
@@ -237,7 +437,8 @@ function toReviewerState(vote: number | null | undefined): PullRequestReviewer["
   if (vote > 0) {
     return "approved";
   }
-  return vote <= -10 ? "changes-requested" : "commented";
+  // Both -5 ("wait for author") and -10 ("reject") request changes before merge.
+  return "changes-requested";
 }
 
 function safeDecodeSegment(segment: string): string {
@@ -262,6 +463,34 @@ function organizationFromUrl(value: string | null | undefined): string | null {
     }
     if (hostname.endsWith(".visualstudio.com") && hostname !== "vs-ssh.visualstudio.com") {
       return trimmed(hostname.slice(0, -".visualstudio.com".length));
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function organizationBaseFromAnyUrl(value: string | null | undefined): string | null {
+  const fromRest = azureDevOpsOrganizationBaseFromRestApiUrl(value);
+  if (fromRest !== null) {
+    return fromRest;
+  }
+  const raw = trimmed(value);
+  if (raw === null) {
+    return null;
+  }
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== "https:") {
+      return null;
+    }
+    const hostname = parsed.hostname.toLowerCase();
+    if (hostname === "dev.azure.com") {
+      const firstSegment = parsed.pathname.split("/").find((segment) => segment.length > 0);
+      return firstSegment ? `${parsed.origin}/${firstSegment}` : null;
+    }
+    if (hostname.endsWith(".visualstudio.com") && hostname !== "vs-ssh.visualstudio.com") {
+      return parsed.origin;
     }
     return null;
   } catch {
@@ -407,6 +636,24 @@ function toThreadsUrl(raw: Schema.Schema.Type<typeof AzurePullRequestSchema>): s
   )}/pullRequests/${raw.pullRequestId}/threads`;
 }
 
+function toRepositoryApiTarget(
+  repo: Schema.Schema.Type<typeof AzureRepositoryRefSchema> | null | undefined,
+  fallbackOrgBase: string | null,
+  fallbackProject?: string | null,
+): AzureDevOpsRepositoryApiTarget | null {
+  const organizationBase =
+    organizationBaseFromAnyUrl(repo?.url) ??
+    organizationBaseFromAnyUrl(repo?.webUrl) ??
+    fallbackOrgBase;
+  const project =
+    trimmed(repo?.project?.id) ?? trimmed(repo?.project?.name) ?? trimmed(fallbackProject);
+  const repositoryId = trimmed(repo?.id) ?? trimmed(repo?.name);
+  if (organizationBase === null || project === null || repositoryId === null) {
+    return null;
+  }
+  return { organizationBase, project, repositoryId };
+}
+
 /**
  * Null when Azure said too little to place the pull request: a row with no
  * browser url and no branch left after its prefix is dropped cannot be rendered
@@ -450,7 +697,19 @@ function toRow(
   );
   const closedAt = trimmed(raw.closedDate);
   const headSha = trimmed(raw.lastMergeSourceCommit?.commitId);
-  const organizationBase = azureDevOpsOrganizationBaseFromRestApiUrl(raw.url);
+  const organizationBase =
+    organizationBaseFromAnyUrl(raw.url) ??
+    organizationBaseFromAnyUrl(raw.repository?.webUrl) ??
+    organizationBaseFromAnyUrl(raw._links?.web?.href);
+  const repositoryTarget = toRepositoryApiTarget(raw.repository, organizationBase);
+  const forkSourceTarget =
+    raw.forkSource?.repository != null
+      ? toRepositoryApiTarget(
+          raw.forkSource.repository,
+          organizationBase,
+          repositoryTarget?.project ?? null,
+        )
+      : null;
 
   return {
     number: raw.pullRequestId,
@@ -472,6 +731,9 @@ function toRow(
       .map((reviewer) => reviewer.login),
     reviewers,
     threadsUrl: toThreadsUrl(raw),
+    organizationBase,
+    repositoryTarget,
+    forkSourceTarget,
     repositoryCoords: {
       organization:
         organizationFromUrl(organizationBase) ??
@@ -489,8 +751,18 @@ const decodePullRequestEntry = Schema.decodeUnknownExit(AzurePullRequestSchema);
 const decodePullRequest = decodeJsonResult(AzurePullRequestSchema);
 const decodeThreadPage = decodeJsonResult(AzureThreadPageSchema);
 const decodeThreadEntry = Schema.decodeUnknownExit(AzureThreadSchema);
+const decodeSingleThread = decodeJsonResult(AzureThreadSchema);
 const decodeViewer = decodeJsonResult(AzureViewerSchema);
+const decodeConnectionData = decodeJsonResult(AzureConnectionDataSchema);
 const decodeRepository = decodeJsonResult(AzureRepositorySchema);
+const decodeIterationsPage = decodeJsonResult(AzureIterationsPageSchema);
+const decodeIterationEntry = Schema.decodeUnknownExit(AzureIterationSchema);
+const decodeIterationChangesPage = decodeJsonResult(AzureIterationChangesPageSchema);
+const decodeIterationChangeEntry = Schema.decodeUnknownExit(AzureIterationChangeEntrySchema);
+const decodeItemsBatchResponse = decodeJsonResult(AzureItemsBatchResponseSchema);
+const decodeItemsBatchItem = Schema.decodeUnknownExit(AzureItemsBatchItemSchema);
+const decodeCommitsPage = decodeJsonResult(AzureCommitsPageSchema);
+const decodeCommitEntry = Schema.decodeUnknownExit(AzureCommitSchema);
 
 /** Malformed entries are skipped rather than failing the batch. */
 export function decodeAzureDevOpsPullRequestListJson(
@@ -534,6 +806,27 @@ export function decodeAzureDevOpsViewerJson(
     : Result.fail(payload.failure);
 }
 
+/**
+ * Extracts the authenticated viewer identity from `_apis/connectionData` for
+ * PAT-authenticated sessions (`az devops login` or `AZURE_DEVOPS_EXT_PAT`)
+ * where `az account show` is unavailable.
+ */
+export function decodeAzureDevOpsConnectionDataViewerJson(
+  raw: string,
+): Result.Result<string | null, DecodeFailure> {
+  const payload = decodeConnectionData(raw);
+  if (!Result.isSuccess(payload)) {
+    return Result.fail(payload.failure);
+  }
+  const user = payload.success.authenticatedUser;
+  const accountProp = user?.properties?.Account;
+  const account =
+    typeof accountProp === "string" ? trimmed(accountProp) : trimmed(accountProp?.$value);
+  return Result.succeed(
+    account ?? trimmed(user?.customDisplayName) ?? trimmed(user?.providerDisplayName),
+  );
+}
+
 export function decodeAzureDevOpsRepositoryJson(
   raw: string,
 ): Result.Result<string | null, DecodeFailure> {
@@ -568,64 +861,510 @@ export function decodeAzureDevOpsRepositoryIdentityJson(raw: string): Result.Res
   });
 }
 
+export function decodeAzureDevOpsIterationsJson(
+  raw: string,
+): Result.Result<ReadonlyArray<AzureDevOpsPullRequestIteration>, DecodeFailure> {
+  const payload = decodeIterationsPage(raw);
+  if (!Result.isSuccess(payload)) {
+    return Result.fail(payload.failure);
+  }
+  const iterations: AzureDevOpsPullRequestIteration[] = [];
+  for (const entry of payload.success.value) {
+    const decoded = decodeIterationEntry(entry);
+    if (Exit.isFailure(decoded)) {
+      continue;
+    }
+    const id = positiveInt(decoded.value.id);
+    if (id === null) {
+      continue;
+    }
+    iterations.push({
+      id,
+      sourceCommitId: trimmed(decoded.value.sourceRefCommit?.commitId),
+      targetCommitId: trimmed(decoded.value.targetRefCommit?.commitId),
+      commonCommitId: trimmed(decoded.value.commonRefCommit?.commitId),
+    });
+  }
+  return Result.succeed(iterations.toSorted((left, right) => left.id - right.id));
+}
+
+function parseChangeTypeFlags(changeType: string | number | null | undefined): {
+  readonly add: boolean;
+  readonly edit: boolean;
+  readonly rename: boolean;
+  readonly delete: boolean;
+  readonly sourceRename: boolean;
+} {
+  if (typeof changeType === "number") {
+    return {
+      add: (changeType & 1) !== 0,
+      edit: (changeType & 2) !== 0,
+      rename: (changeType & 8) !== 0,
+      delete: (changeType & 16) !== 0,
+      sourceRename: (changeType & 1024) !== 0,
+    };
+  }
+  const tokens = new Set(
+    (changeType ?? "")
+      .split(",")
+      .map((token) => token.trim().toLowerCase())
+      .filter((token) => token.length > 0),
+  );
+  return {
+    add: tokens.has("add"),
+    edit: tokens.has("edit") || tokens.has("encoding"),
+    rename: tokens.has("rename"),
+    delete: tokens.has("delete"),
+    sourceRename: tokens.has("sourcerename"),
+  };
+}
+
+function isFolderItem(
+  item: NonNullable<Schema.Schema.Type<typeof AzureIterationChangeEntrySchema>["item"]>,
+): boolean {
+  if (item.isFolder === true) {
+    return true;
+  }
+  if (typeof item.gitObjectType === "number") {
+    // Azure DevOps GitObjectType enum: Tree = 2.
+    return item.gitObjectType === 2;
+  }
+  return item.gitObjectType?.trim().toLowerCase() === "tree";
+}
+
+function validBlobSha(value: string | null | undefined): string | null {
+  const candidate = trimmed(value);
+  return isValidGitBlobSha(candidate) ? candidate.toLowerCase() : null;
+}
+
+export function decodeAzureDevOpsIterationChangesJson(
+  raw: string,
+): Result.Result<AzureDevOpsIterationChangesPage, DecodeFailure> {
+  const payload = decodeIterationChangesPage(raw);
+  if (!Result.isSuccess(payload)) {
+    return Result.fail(payload.failure);
+  }
+  const changes: AzureDevOpsIterationChange[] = [];
+  for (const entry of payload.success.changeEntries ?? []) {
+    const decoded = decodeIterationChangeEntry(entry);
+    if (Exit.isFailure(decoded)) {
+      continue;
+    }
+    const row = decoded.value;
+    const item = row.item;
+    if (!item || isFolderItem(item)) {
+      continue;
+    }
+    const flags = parseChangeTypeFlags(row.changeType);
+    // Azure DevOps emits a companion `delete, sourceRename` entry alongside
+    // every `rename` entry; skip it so renames are not double-counted as deletes.
+    if (flags.sourceRename) {
+      continue;
+    }
+    const rawPath = nonEmptyRawPath(item.path);
+    if (rawPath === null) {
+      continue;
+    }
+    const path = stripLeadingAzureSlash(rawPath);
+    if (path.length === 0) {
+      continue;
+    }
+    const rawOriginalPath = nonEmptyRawPath(row.originalPath) ?? nonEmptyRawPath(item.originalPath);
+    const originalPath = rawOriginalPath === null ? null : stripLeadingAzureSlash(rawOriginalPath);
+    const objectId = validBlobSha(item.objectId);
+    const originalObjectId = validBlobSha(item.originalObjectId);
+    const changeTrackingId = positiveInt(row.changeTrackingId);
+
+    if (flags.rename) {
+      changes.push({
+        kind: "rename",
+        path,
+        oldPath: originalPath && originalPath.length > 0 ? originalPath : path,
+        oldObjectId: originalObjectId,
+        newObjectId: objectId,
+        azurePath: rawPath.startsWith("/") ? rawPath : `/${path}`,
+        changeTrackingId,
+      });
+      continue;
+    }
+    if (flags.delete && !flags.add) {
+      changes.push({
+        kind: "delete",
+        path,
+        oldPath: path,
+        oldObjectId: originalObjectId ?? objectId,
+        newObjectId: null,
+        azurePath: rawPath.startsWith("/") ? rawPath : `/${path}`,
+        changeTrackingId,
+      });
+      continue;
+    }
+    if (flags.add && !flags.delete) {
+      changes.push({
+        kind: "add",
+        path,
+        oldPath: path,
+        oldObjectId: null,
+        newObjectId: objectId,
+        azurePath: rawPath.startsWith("/") ? rawPath : `/${path}`,
+        changeTrackingId,
+      });
+      continue;
+    }
+    changes.push({
+      kind: "edit",
+      path,
+      oldPath: originalPath && originalPath.length > 0 ? originalPath : path,
+      oldObjectId: originalObjectId,
+      newObjectId: objectId,
+      azurePath: rawPath.startsWith("/") ? rawPath : `/${path}`,
+      changeTrackingId,
+    });
+  }
+
+  return Result.succeed({
+    changes,
+    nextTop: positiveInt(payload.success.nextTop) ?? 0,
+    nextSkip: positiveInt(payload.success.nextSkip) ?? 0,
+  });
+}
+
+export function decodeAzureDevOpsItemsBatchJson(
+  raw: string,
+): Result.Result<ReadonlyMap<string, string>, DecodeFailure> {
+  const payload = decodeItemsBatchResponse(raw);
+  if (!Result.isSuccess(payload)) {
+    return Result.fail(payload.failure);
+  }
+  const objectIdsByPath = new Map<string, string>();
+  for (const group of payload.success.value) {
+    for (const entry of group) {
+      const decoded = decodeItemsBatchItem(entry);
+      if (Exit.isFailure(decoded)) {
+        continue;
+      }
+      const rawPath = nonEmptyRawPath(decoded.value.path);
+      const objectId = validBlobSha(decoded.value.objectId);
+      if (rawPath === null || objectId === null) {
+        continue;
+      }
+      const normalized = stripLeadingAzureSlash(rawPath);
+      if (normalized.length > 0 && !objectIdsByPath.has(normalized)) {
+        objectIdsByPath.set(normalized, objectId);
+      }
+    }
+  }
+  return Result.succeed(objectIdsByPath);
+}
+
+export function decodeAzureDevOpsCommitsJson(
+  raw: string,
+): Result.Result<ReadonlyArray<PullRequestCommit>, DecodeFailure> {
+  const payload = decodeCommitsPage(raw);
+  if (!Result.isSuccess(payload)) {
+    return Result.fail(payload.failure);
+  }
+  const commits: PullRequestCommit[] = [];
+  for (const entry of payload.success.value) {
+    const decoded = decodeCommitEntry(entry);
+    if (Exit.isFailure(decoded)) {
+      continue;
+    }
+    const row = decoded.value;
+    const committedDate = trimmed(row.committer?.date) ?? trimmed(row.author?.date);
+    if (committedDate === null) {
+      continue;
+    }
+    const messageHeadline =
+      (row.comment ?? "")
+        .split(/\r?\n/u)
+        .map((line) => line.trim())
+        .find((line) => line.length > 0) ?? "";
+    const authorLogin =
+      trimmed(row.author?.email) ??
+      trimmed(row.author?.name) ??
+      trimmed(row.committer?.email) ??
+      trimmed(row.committer?.name);
+    commits.push({
+      oid: row.commitId,
+      messageHeadline,
+      committedDate,
+      authorLogin,
+    });
+  }
+  // Azure DevOps lists pull request commits newest first; the timeline reads oldest first.
+  return Result.succeed(commits.toReversed());
+}
+
+function isSystemComment(
+  commentType: Schema.Schema.Type<typeof AzureThreadCommentSchema>["commentType"],
+): boolean {
+  if (typeof commentType === "number") {
+    return commentType === 3;
+  }
+  return commentType?.trim().toLowerCase() === "system";
+}
+
+function isResolvedThreadStatus(status: string | number | null | undefined): boolean {
+  if (typeof status === "number") {
+    // 2=fixed, 3=wontFix, 4=closed, 5=byDesign
+    return status === 2 || status === 3 || status === 4 || status === 5;
+  }
+  switch (status?.trim().toLowerCase()) {
+    case "fixed":
+    case "wontfix":
+    case "closed":
+    case "bydesign":
+      return true;
+    default:
+      return false;
+  }
+}
+
+function resolveThreadAnchor(thread: Schema.Schema.Type<typeof AzureThreadSchema>): {
+  readonly side: PullRequestDiffSide;
+  readonly line: number | null;
+  readonly isOutdated: boolean;
+} {
+  const context = thread.threadContext;
+  const rightLine = positiveInt(context?.rightFileEnd?.line ?? context?.rightFileStart?.line);
+  if (rightLine !== null) {
+    return { side: "right", line: rightLine, isOutdated: false };
+  }
+  const leftLine = positiveInt(context?.leftFileEnd?.line ?? context?.leftFileStart?.line);
+  if (leftLine !== null) {
+    return { side: "left", line: leftLine, isOutdated: false };
+  }
+  const tracking = thread.pullRequestThreadContext?.trackingCriteria;
+  const origRight = positiveInt(
+    tracking?.origRightFileEnd?.line ?? tracking?.origRightFileStart?.line,
+  );
+  const origLeft = positiveInt(
+    tracking?.origLeftFileEnd?.line ?? tracking?.origLeftFileStart?.line,
+  );
+  if (origRight !== null || origLeft !== null) {
+    return {
+      side: origLeft !== null && origRight === null ? "left" : "right",
+      line: null,
+      isOutdated: true,
+    };
+  }
+  // File-level thread with no line anchor.
+  return { side: "right", line: null, isOutdated: false };
+}
+
 /**
- * Azure keeps its conversation as threads of comments, and every one of them is
- * a remark somebody wrote: a reply under a thread is as much of the conversation
- * as the line that opened it. Azure answers the whole collection in one
- * response, with no cursor and no page to follow.
- *
- * A thread pinned to a file is a line remark, and this host cannot show a diff
- * to pin it to, so it joins the conversation like any other.
+ * Splits Azure DevOps pull request threads into general conversation comments
+ * (threads with no file anchor) and inline code review threads (threads with a
+ * file path). System notes and deleted comments are omitted from both.
  */
-export function decodeAzureDevOpsThreadsJson(
+export function partitionAzureDevOpsThreadsJson(
   raw: string,
   viewer: string | null,
-): Result.Result<ReadonlyArray<PullRequestComment>, DecodeFailure> {
+): Result.Result<
+  {
+    readonly comments: ReadonlyArray<PullRequestComment>;
+    readonly reviewThreads: ReadonlyArray<PullRequestReviewThread>;
+  },
+  DecodeFailure
+> {
   const payload = decodeThreadPage(raw);
   if (!Result.isSuccess(payload)) {
     return Result.fail(payload.failure);
   }
   const viewerLogin = viewer?.toLowerCase() ?? null;
   const comments: PullRequestComment[] = [];
+  const reviewThreads: PullRequestReviewThread[] = [];
+
   for (const entry of payload.success.value) {
     const decoded = decodeThreadEntry(entry);
     if (Exit.isFailure(decoded)) {
       continue;
     }
     const thread = decoded.value;
-    if (thread.isDeleted === true) {
+    if (thread.isDeleted === true || thread.id <= 0) {
       continue;
     }
+
+    const threadComments: PullRequestThreadComment[] = [];
     for (const comment of thread.comments ?? []) {
       const publishedDate = trimmed(comment.publishedDate);
-      const isSystemComment =
-        typeof comment.commentType === "number"
-          ? comment.commentType === 3
-          : comment.commentType?.trim().toLowerCase() === "system";
       if (
         comment.isDeleted === true ||
-        isSystemComment ||
+        isSystemComment(comment.commentType) ||
         (comment.content ?? "").trim().length === 0 ||
         publishedDate === null
       ) {
         continue;
       }
       const author = toActor(comment.author);
-      comments.push({
+      threadComments.push({
         id: `${thread.id}:${comment.id ?? 0}`,
-        kind: "issue-comment",
         author,
         body: comment.content ?? "",
         createdAt: publishedDate,
         url: null,
-        reviewState: null,
         // Azure DevOps has no reaction on a pull request comment.
         reactions: [],
         viewerIsAuthor: viewerLogin !== null && author?.login.toLowerCase() === viewerLogin,
       });
     }
+
+    if (threadComments.length === 0) {
+      continue;
+    }
+
+    const rawFilePath = nonEmptyRawPath(thread.threadContext?.filePath);
+    const normalizedPath = rawFilePath === null ? "" : stripLeadingAzureSlash(rawFilePath);
+    if (normalizedPath.trim().length > 0) {
+      const sortedComments = threadComments.toSorted((left, right) =>
+        left.createdAt.localeCompare(right.createdAt),
+      );
+      const anchor = resolveThreadAnchor(thread);
+      reviewThreads.push({
+        id: String(thread.id),
+        path: normalizedPath,
+        line: anchor.line,
+        side: anchor.side,
+        isResolved: isResolvedThreadStatus(thread.status),
+        isOutdated: anchor.isOutdated,
+        comments: sortedComments,
+      });
+      continue;
+    }
+
+    for (const comment of threadComments) {
+      comments.push({
+        id: comment.id,
+        kind: "issue-comment",
+        author: comment.author,
+        body: comment.body,
+        createdAt: comment.createdAt,
+        url: comment.url,
+        reviewState: null,
+        reactions: comment.reactions,
+        viewerIsAuthor: comment.viewerIsAuthor,
+      });
+    }
   }
-  return Result.succeed(
-    comments.toSorted((left, right) => left.createdAt.localeCompare(right.createdAt)),
+
+  return Result.succeed({
+    comments: comments.toSorted((left, right) => left.createdAt.localeCompare(right.createdAt)),
+    reviewThreads: reviewThreads.toSorted((left, right) =>
+      (left.comments[0]?.createdAt ?? "").localeCompare(right.comments[0]?.createdAt ?? ""),
+    ),
+  });
+}
+
+/**
+ * Resolves the root comment ID of an Azure DevOps thread so replies attach to
+ * the real existing parent comment even when comment `1` was deleted or absent.
+ */
+export function decodeAzureDevOpsThreadRootCommentIdJson(
+  raw: string,
+): Result.Result<number, DecodeFailure> {
+  const payload = decodeSingleThread(raw);
+  if (!Result.isSuccess(payload)) {
+    return Result.fail(payload.failure);
+  }
+  const list = payload.success.comments ?? [];
+  const activeRoot = list.find(
+    (comment) =>
+      comment.isDeleted !== true &&
+      !isSystemComment(comment.commentType) &&
+      (comment.parentCommentId === undefined ||
+        comment.parentCommentId === null ||
+        comment.parentCommentId === 0) &&
+      positiveInt(comment.id) !== null,
   );
+  if (activeRoot && positiveInt(activeRoot.id) !== null) {
+    return Result.succeed(activeRoot.id!);
+  }
+  const firstActive = list.find(
+    (comment) => comment.isDeleted !== true && positiveInt(comment.id) !== null,
+  );
+  if (firstActive && positiveInt(firstActive.id) !== null) {
+    return Result.succeed(firstActive.id!);
+  }
+  const firstAny = list.find((comment) => positiveInt(comment.id) !== null);
+  return Result.succeed(firstAny?.id ?? 0);
+}
+
+export function buildAzureDevOpsConversationThreadBody(content: string) {
+  return {
+    comments: [
+      {
+        parentCommentId: 0,
+        content,
+        commentType: 1,
+      },
+    ],
+    status: 1,
+  };
+}
+
+export function buildAzureDevOpsInlineReviewThreadBody(input: {
+  readonly content: string;
+  readonly filePath: string;
+  readonly side: PullRequestDiffSide;
+  readonly line: number;
+  readonly changeTrackingId: number;
+  readonly iterationId: number;
+}) {
+  const azurePath = input.filePath.startsWith("/") ? input.filePath : `/${input.filePath}`;
+  const position = { line: input.line, offset: 1 };
+  return {
+    comments: [
+      {
+        parentCommentId: 0,
+        content: input.content,
+        commentType: 1,
+      },
+    ],
+    status: 1,
+    threadContext: {
+      filePath: azurePath,
+      ...(input.side === "left"
+        ? { leftFileStart: position, leftFileEnd: position }
+        : { rightFileStart: position, rightFileEnd: position }),
+    },
+    pullRequestThreadContext: {
+      changeTrackingId: input.changeTrackingId,
+      // Setting firstComparingIteration === secondComparingIteration anchors
+      // the comment to the common-base diff of that iteration.
+      iterationContext: {
+        firstComparingIteration: input.iterationId,
+        secondComparingIteration: input.iterationId,
+      },
+    },
+  };
+}
+
+export function buildAzureDevOpsThreadReplyBody(content: string, parentCommentId: number) {
+  return {
+    parentCommentId,
+    content,
+    commentType: 1,
+  };
+}
+
+export function buildAzureDevOpsThreadResolutionBody(resolved: boolean) {
+  return {
+    status: resolved ? "fixed" : "active",
+  };
+}
+
+export function buildAzureDevOpsItemsBatchBody(paths: ReadonlyArray<string>, commitId: string) {
+  return {
+    includeContentMetadata: false,
+    includeLinks: false,
+    latestProcessedChange: false,
+    itemDescriptors: paths.map((path) => ({
+      path: path.startsWith("/") ? path : `/${path}`,
+      recursionLevel: "none",
+      version: commitId,
+      versionType: "commit",
+      versionOptions: "none",
+    })),
+  };
 }
