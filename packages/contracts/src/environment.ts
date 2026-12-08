@@ -324,6 +324,12 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
    */
   azureDevOpsPullRequestAutomation: Schema.optionalKey(Schema.Boolean),
   /**
+   * The server links Gitea, Forgejo, and Codeberg pull requests from assistant
+   * messages, supports PR lookup and review, and watches them for auto-fix.
+   * Older servers omit it; clients keep Gitea auto-fix hidden for them.
+   */
+  giteaPullRequestAutomation: Schema.optionalKey(Schema.Boolean),
+  /**
    * The server persists and applies per-project Source Control overrides
    * (`ServerSettings.sourceControlProjectOverrides`) and honors optional
    * `projectId` on Git and worktree RPC inputs. Older servers omit it; clients

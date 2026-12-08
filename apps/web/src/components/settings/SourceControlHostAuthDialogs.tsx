@@ -521,9 +521,10 @@ function GiteaHostAuthForm({
             }}
           />
           <p className="text-xs text-muted-foreground">
-            Include <code className="font-mono">read:user</code> and{" "}
-            <code className="font-mono">write:repository</code> scopes. Verified over HTTPS before
-            saving on this server.
+            Include <code className="font-mono">read:user</code>,{" "}
+            <code className="font-mono">write:repository</code>, and{" "}
+            <code className="font-mono">write:issue</code> scopes. Verified over HTTPS before saving
+            on this server.
           </p>
         </div>
 

@@ -30,20 +30,21 @@ import {
 
 type MessageSentEvent = Extract<OrchestrationEvent, { type: "thread.message-sent" }>;
 
-/** GitHub, GitLab, Bitbucket Cloud, and Azure DevOps change requests are read out of messages. */
+/** GitHub, GitLab, Bitbucket Cloud, Azure DevOps, and Gitea/Forgejo change requests are read out of messages. */
 function toSupportedProvider(
   provider: string | undefined,
-): "github" | "gitlab" | "bitbucket" | "azure-devops" | null {
+): "github" | "gitlab" | "bitbucket" | "azure-devops" | "gitea" | null {
   return provider === "github" ||
     provider === "gitlab" ||
     provider === "bitbucket" ||
-    provider === "azure-devops"
+    provider === "azure-devops" ||
+    provider === "gitea"
     ? provider
     : null;
 }
 
 const CHANGE_REQUEST_LINK_HINT_PATTERN =
-  /https:\/\/[^/\s]+\/[^/\s]+(?:\/[^/\s]+)+\/(?:pull|pull-requests|pullrequest|(?:-\/)?merge_requests)\/\d+/i;
+  /https:\/\/[^/\s]+\/[^/\s]+(?:\/[^/\s]+)+\/(?:pull|pulls|pull-requests|pullrequest|(?:-\/)?merge_requests)\/\d+/i;
 
 const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
 
@@ -141,9 +142,10 @@ const make = (options?: ThreadPullRequestLinkerLiveOptions) =>
         return false;
       }
       const projectHost =
-        repositoryHostOf(project.repositoryIdentity) ??
-        defaultSourceControlHost(provider) ??
-        "github.com";
+        repositoryHostOf(project.repositoryIdentity) ?? defaultSourceControlHost(provider);
+      if (projectHost === null) {
+        return false;
+      }
       const links = findChangeRequestUrls(text, {
         provider,
         allowedHosts: new Set([projectHost]),

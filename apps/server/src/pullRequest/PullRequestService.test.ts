@@ -18,6 +18,7 @@ import {
 import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
 import * as AzureDevOpsCli from "../sourceControl/AzureDevOpsCli.ts";
 import * as BitbucketApi from "../sourceControl/BitbucketApi.ts";
+import * as GiteaApi from "../sourceControl/GiteaApi.ts";
 import * as GitHubCli from "../sourceControl/GitHubCli.ts";
 import * as GitLabCli from "../sourceControl/GitLabCli.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
@@ -131,6 +132,7 @@ const hostClientsLayer = Layer.mergeAll(
   Layer.mock(GitLabCli.GitLabCli)({ execute: mockGitLabExecute }),
   Layer.mock(BitbucketApi.BitbucketApi)({}),
   Layer.mock(AzureDevOpsCli.AzureDevOpsCli)({}),
+  Layer.mock(GiteaApi.GiteaApi)({}),
 );
 
 const layer = PullRequestService.layer.pipe(

@@ -601,6 +601,7 @@ const PullRequestProviderRegistryLayerLive = PullRequestProviderRegistry.layer.p
     Layer.mergeAll(
       AzureDevOpsCli.layer,
       BitbucketApi.layer.pipe(Layer.provide(ServerSecretStoreLive)),
+      GiteaApi.layer.pipe(Layer.provide(ServerSecretStoreLive)),
       GitHubCli.layer,
       GitLabCli.layer,
     ).pipe(Layer.provide(GitVcsDriver.layer), Layer.provide(VcsDriverRegistryLayerLive)),

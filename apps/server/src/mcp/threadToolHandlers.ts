@@ -52,7 +52,11 @@ import {
 import { placeMarkdownLink } from "@threadlines/shared/appPlaces";
 import { areFilesystemPathsEqual } from "@threadlines/shared/path";
 import { saferRuntimeMode } from "@threadlines/shared/runtimeMode";
-import { parseChangeRequestUrl, pullRequestIdentityKey } from "@threadlines/shared/sourceControl";
+import {
+  canonicalHostFromUrl,
+  parseChangeRequestUrl,
+  pullRequestIdentityKey,
+} from "@threadlines/shared/sourceControl";
 import { resolveMainParticipantId } from "@threadlines/shared/threadParticipants";
 import {
   type ChildRequestRefusal,
@@ -1577,7 +1581,11 @@ export function makeThreadToolHandlers(deps: ThreadToolDeps) {
         ).pipe(
           Effect.map((known) => {
             const linkDedupKey = (url: string): string => {
-              const parsed = parseChangeRequestUrl(url);
+              const urlHost = canonicalHostFromUrl(url);
+              const parsed = parseChangeRequestUrl(
+                url,
+                urlHost !== null ? { allowedHosts: new Set([urlHost]) } : undefined,
+              );
               if (parsed !== null) {
                 const key = pullRequestIdentityKey({
                   url,

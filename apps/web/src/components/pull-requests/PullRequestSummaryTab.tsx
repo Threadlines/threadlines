@@ -745,7 +745,10 @@ function PullRequestCommentRow({
       <PullRequestReactionBar
         className="mt-1.5"
         reactions={comment.reactions}
-        canReact={detail.capabilities.reactions}
+        canReact={
+          detail.capabilities.reactions &&
+          !(detail.provider === "gitea" && comment.kind === "review")
+        }
         subjectId={comment.id}
         environmentId={environmentId}
         reference={reference}

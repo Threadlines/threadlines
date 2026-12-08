@@ -276,7 +276,10 @@ function TimelineComment({
       <PullRequestReactionBar
         className="mt-1.5"
         reactions={event.reactions}
-        canReact={detail.capabilities.reactions}
+        canReact={
+          detail.capabilities.reactions &&
+          !(detail.provider === "gitea" && event.reviewState !== null)
+        }
         subjectId={event.id}
         environmentId={environmentId}
         reference={reference}

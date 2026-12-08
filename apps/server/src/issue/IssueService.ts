@@ -174,7 +174,7 @@ function buildWorkspaceIndex(projects: ReadonlyArray<OrchestrationProjectShell>)
     if (project.kind === "general-chat") continue;
     const identity = project.repositoryIdentity;
     const provider = toChangeRequestProviderKind(identity?.provider);
-    if (provider === null) continue;
+    if (provider === null || provider === "gitea") continue;
     if (provider === "bitbucket") {
       hasBitbucket = true;
     }

@@ -221,4 +221,20 @@ describe("resolvePullRequestAutoMergeStep", () => {
       reason: "Azure DevOps uses native auto-complete instead of server-side auto-merge",
     });
   });
+
+  it("stops immediately on Gitea and Forgejo because unattended auto-merge is unsupported", () => {
+    expect(
+      resolvePullRequestAutoMergeStep(
+        input({
+          provider: "gitea",
+          headSha: "2222222222222222222222222222222222222222",
+          mergeGate: "clear",
+          viewer: { canWrite: true, writeAccess: "allowed", canReview: false, canManage: true },
+        }),
+      ),
+    ).toEqual({
+      kind: "stop",
+      reason: "Gitea and Forgejo do not support automatic merge",
+    });
+  });
 });

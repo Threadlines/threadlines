@@ -36,6 +36,7 @@ export const GiteaPullRequestBranchSchema = Schema.Struct({
   ref: Schema.optional(Schema.NullOr(Schema.String)),
   label: Schema.optional(Schema.NullOr(Schema.String)),
   sha: Schema.optional(Schema.NullOr(Schema.String)),
+  repo_id: Schema.optional(Schema.NullOr(Schema.Int)),
   repo: Schema.optional(Schema.NullOr(GiteaRepoRefSchema)),
 });
 
@@ -152,12 +153,19 @@ export function normalizeGiteaPullRequestRecord(
   const baseRepositoryNameWithOwner = trimOptionalString(raw.base.repo?.full_name);
   const headRepositoryOwnerLogin = repositoryOwner(raw.head.repo, raw.head.label);
   const baseRepositoryOwnerLogin = repositoryOwner(raw.base.repo, raw.base.label);
-  const isCrossRepository =
-    headRepositoryNameWithOwner !== null && baseRepositoryNameWithOwner !== null
-      ? headRepositoryNameWithOwner.toLowerCase() !== baseRepositoryNameWithOwner.toLowerCase()
-      : headRepositoryOwnerLogin !== null &&
-        baseRepositoryOwnerLogin !== null &&
-        headRepositoryOwnerLogin.toLowerCase() !== baseRepositoryOwnerLogin.toLowerCase();
+  const isCrossRepository: boolean | undefined =
+    typeof raw.head.repo_id === "number" &&
+    typeof raw.base.repo_id === "number" &&
+    raw.head.repo_id > 0 &&
+    raw.base.repo_id > 0
+      ? raw.head.repo_id !== raw.base.repo_id
+      : headRepositoryNameWithOwner !== null && baseRepositoryNameWithOwner !== null
+        ? headRepositoryNameWithOwner.toLowerCase() !== baseRepositoryNameWithOwner.toLowerCase()
+        : headRepositoryOwnerLogin !== null &&
+            baseRepositoryOwnerLogin !== null &&
+            headRepositoryOwnerLogin.toLowerCase() !== baseRepositoryOwnerLogin.toLowerCase()
+          ? true
+          : undefined;
 
   return {
     number: raw.number,
@@ -168,7 +176,7 @@ export function normalizeGiteaPullRequestRecord(
     state: normalizeGiteaPullRequestState(raw),
     updatedAt: raw.updated_at ?? Option.none(),
     ...(raw.draft === true || raw.draft === false ? { draft: raw.draft } : {}),
-    ...(isCrossRepository ? { isCrossRepository: true } : {}),
+    ...(isCrossRepository !== undefined ? { isCrossRepository } : {}),
     ...(headRepositoryNameWithOwner ? { headRepositoryNameWithOwner } : {}),
     ...(headRepositoryOwnerLogin ? { headRepositoryOwnerLogin } : {}),
   };

@@ -141,6 +141,12 @@ export function resolvePullRequestAutoMergeStep(
       reason: "Azure DevOps uses native auto-complete instead of server-side auto-merge",
     };
   }
+  if (detail.provider === "gitea") {
+    return {
+      kind: "stop",
+      reason: "Gitea and Forgejo do not support automatic merge",
+    };
+  }
   const writeAccess = resolvePullRequestWriteAccess(detail.viewer);
   if (writeAccess === "unknown") {
     return { kind: "stop", reason: "Write access could not be confirmed" };

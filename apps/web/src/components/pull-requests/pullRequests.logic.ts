@@ -912,7 +912,8 @@ export function pullRequestFromGitStatus(
     providerKind === "github" ||
     providerKind === "gitlab" ||
     providerKind === "bitbucket" ||
-    providerKind === "azure-devops"
+    providerKind === "azure-devops" ||
+    providerKind === "gitea"
       ? providerKind
       : null;
   const statusHost =

@@ -2684,4 +2684,58 @@ describe("branch update status, expected checks, and merge block diagnostics", (
       ),
     ).toBe(false);
   });
+
+  it("extracts Gitea/Forgejo PRs from gitStatus preserving custom HTTPS ports", () => {
+    const fromCodeberg = pullRequestFromGitStatus(
+      "feat/gitea",
+      gitStatus({
+        refName: "feat/gitea",
+        sourceControlProvider: {
+          kind: "gitea",
+          name: "Codeberg",
+          baseUrl: "https://codeberg.org",
+        },
+        pr: {
+          number: 14,
+          title: "Add Forgejo support",
+          url: "https://codeberg.org/alice/widget/pulls/14",
+          baseRef: "main",
+          headRef: "feat/gitea",
+          state: "open",
+        },
+      }),
+    );
+    expect(fromCodeberg).toMatchObject({
+      number: 14,
+      host: "codeberg.org",
+      repository: "alice/widget",
+    });
+
+    const fromCustomPort = pullRequestFromGitStatus(
+      "feat/custom",
+      gitStatus({
+        refName: "feat/custom",
+        sourceControlProvider: {
+          kind: "gitea",
+          name: "Forgejo",
+          baseUrl: "https://git.corp.internal:8443",
+        },
+        pr: {
+          number: 9,
+          title: "Custom port PR",
+          url: "https://git.corp.internal:8443/team/app/pulls/9",
+          baseRef: "main",
+          headRef: "feat/custom",
+          state: "open",
+        },
+      }),
+      "team/app",
+      "git.corp.internal:8443",
+    );
+    expect(fromCustomPort).toMatchObject({
+      number: 9,
+      host: "git.corp.internal:8443",
+      repository: "team/app",
+    });
+  });
 });

@@ -28,9 +28,11 @@ import {
 } from "@threadlines/shared/pullRequestPolling";
 import {
   canAttemptPullRequestWrite,
+  canonicalHostFromUrl,
   hasConfirmedPullRequestWriteAccess,
   parseAzureDevOpsPullRequestUrl,
   parseBitbucketPullRequestUrl,
+  parseGiteaPullRequestUrl,
   parseGitLabMergeRequestUrl,
 } from "@threadlines/shared/sourceControl";
 
@@ -394,7 +396,7 @@ export function composerAutoMergeControl(
       status: step.kind === "merge" ? "Merging shortly" : step.reason,
     };
   }
-  if (detail.provider === "bitbucket") {
+  if (detail.provider === "bitbucket" || detail.provider === "gitea") {
     return { kind: "hidden" };
   }
   if (!canAttemptPullRequestWrite(detail.viewer)) {
@@ -540,10 +542,11 @@ function serverAutoMergeStep(
 
 /**
  * Whether the popover offers "Fix failing checks and review comments". GitHub
- * is always watched, and GitLab, Bitbucket Cloud, and Azure DevOps are watched
- * when the connected server advertises the matching capability. Until the
- * detail lands there is nothing to say the host is one the server can read, so
- * the switch waits rather than appearing and then vanishing.
+ * is always watched, and GitLab, Bitbucket Cloud, Azure DevOps, and
+ * Gitea/Forgejo are watched when the connected server advertises the matching
+ * capability. Until the detail lands there is nothing to say the host is one
+ * the server can read, so the switch waits rather than appearing and then
+ * vanishing.
  */
 export function composerAutoFixOffered(
   detail: PullRequestDetail | undefined,
@@ -551,6 +554,7 @@ export function composerAutoFixOffered(
     readonly gitLabPullRequestAutomation?: boolean;
     readonly bitbucketPullRequestAutomation?: boolean;
     readonly azureDevOpsPullRequestAutomation?: boolean;
+    readonly giteaPullRequestAutomation?: boolean;
   },
 ): boolean {
   if (detail?.provider === "github") {
@@ -562,7 +566,10 @@ export function composerAutoFixOffered(
   if (detail?.provider === "bitbucket") {
     return options?.bitbucketPullRequestAutomation === true;
   }
-  return detail?.provider === "azure-devops" && options?.azureDevOpsPullRequestAutomation === true;
+  if (detail?.provider === "azure-devops") {
+    return options?.azureDevOpsPullRequestAutomation === true;
+  }
+  return detail?.provider === "gitea" && options?.giteaPullRequestAutomation === true;
 }
 
 /** The host's own checks or pipelines page for a change request. */
@@ -585,6 +592,20 @@ export function pullRequestChecksUrl(url: string, provider?: SourceControlProvid
     (provider === undefined && parseAzureDevOpsPullRequestUrl(normalized) !== null)
   ) {
     return normalized;
+  }
+  if (provider === "gitea") {
+    return normalized;
+  }
+  if (provider === undefined) {
+    const urlHost = canonicalHostFromUrl(normalized);
+    if (
+      parseGiteaPullRequestUrl(
+        normalized,
+        urlHost !== null ? { allowedHosts: new Set([urlHost]) } : undefined,
+      ) !== null
+    ) {
+      return normalized;
+    }
   }
   return `${normalized}/checks`;
 }

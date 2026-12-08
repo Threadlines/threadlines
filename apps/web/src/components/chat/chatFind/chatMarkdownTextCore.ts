@@ -13,6 +13,7 @@ import { placeIdFromHref } from "@threadlines/shared/appPlaces";
 import {
   parseAzureDevOpsPullRequestUrl,
   parseBitbucketPullRequestUrl,
+  parseGiteaPullRequestUrl,
   parseGitLabMergeRequestUrl,
   parsePullRequestUrl,
 } from "@threadlines/shared/sourceControl";
@@ -147,6 +148,7 @@ interface DocumentContext {
   readonly allowedGitLabHosts?: ReadonlySet<string> | undefined;
   readonly allowedBitbucketHosts?: ReadonlySet<string> | undefined;
   readonly allowedAzureDevOpsHosts?: ReadonlySet<string> | undefined;
+  readonly allowedGiteaHosts?: ReadonlySet<string> | undefined;
 }
 
 /**
@@ -295,6 +297,10 @@ function walkAnchor(element: HastElement, context: WalkContext) {
         document.allowedAzureDevOpsHosts
           ? { allowedHosts: document.allowedAzureDevOpsHosts }
           : undefined,
+      ) ??
+      parseGiteaPullRequestUrl(
+        href,
+        document.allowedGiteaHosts ? { allowedHosts: document.allowedGiteaHosts } : undefined,
       ))
     : null;
   if (href && pullRequest) {
@@ -395,6 +401,7 @@ export function collectMarkdownDocument(
     readonly allowedGitLabHosts?: ReadonlySet<string> | undefined;
     readonly allowedBitbucketHosts?: ReadonlySet<string> | undefined;
     readonly allowedAzureDevOpsHosts?: ReadonlySet<string> | undefined;
+    readonly allowedGiteaHosts?: ReadonlySet<string> | undefined;
   },
 ) {
   // MarkdownBlock: math normalized, and a streaming tail drawn with its open
@@ -421,6 +428,7 @@ export function collectMarkdownDocument(
     ...(options.allowedAzureDevOpsHosts
       ? { allowedAzureDevOpsHosts: options.allowedAzureDevOpsHosts }
       : {}),
+    ...(options.allowedGiteaHosts ? { allowedGiteaHosts: options.allowedGiteaHosts } : {}),
   };
   walkChildren(tree.children, { block: options.root, inlinePass: false, document });
 }
