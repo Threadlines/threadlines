@@ -251,6 +251,7 @@ function modelContent(result: any) {
 export default async function threadlines(pi: ExtensionAPI) {
   const { nonce, token } = takeSecrets();
   const servers = parseServers(takeEnv(ENV.toolServers));
+  const gitGuardUrl = takeEnv(ENV.gitGuardUrl);
   const initialAccess = takeEnv(ENV.access);
   let access = initialAccess && ACCESS_LEVELS.has(initialAccess) ? initialAccess : "approval-required";
   let plan = takeEnv(ENV.plan) === "1";
@@ -345,6 +346,64 @@ export default async function threadlines(pi: ExtensionAPI) {
     }
   });
 
+  // Fast local prefilter so read-only commands (git status, git diff, gh pr view)
+  // never depend on the loopback guard endpoint.
+  const GIT_GUARD_CANDIDATE =
+    /\\bgit\\b[\\s\\S]*\\b(?:commit|push)\\b|\\bgh\\b[\\s\\S]*\\b(?:create|merge|edit|api)\\b|\\bglab\\b[\\s\\S]*\\b(?:create|merge|update|api)\\b|\\baz\\b[\\s\\S]*\\b(?:create|update)\\b/i;
+
+  async function checkAgentGitGuard(
+    command: string,
+    signal?: AbortSignal,
+  ): Promise<{ readonly allowed: true } | { readonly allowed: false; readonly reason: string }> {
+    const normalized = command.replace(/['"]/g, "");
+    if (!gitGuardUrl || !token || !GIT_GUARD_CANDIDATE.test(normalized)) {
+      return { allowed: true };
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5_000);
+    const onAbort = () => controller.abort();
+    signal?.addEventListener("abort", onAbort, { once: true });
+    try {
+      const response = await fetch(gitGuardUrl, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: \`Bearer \${token}\`,
+        },
+        body: JSON.stringify({
+          command,
+          dialect: process.platform === "win32" ? "powershell" : "posix",
+        }),
+        signal: controller.signal,
+      });
+      if (!response.ok) {
+        return {
+          allowed: false,
+          reason: "Blocked by Agent Git rules: Threadlines could not verify this command.",
+        };
+      }
+      const data = (await response.json()) as { allowed?: unknown; reason?: unknown };
+      if (data?.allowed === true) {
+        return { allowed: true };
+      }
+      return {
+        allowed: false,
+        reason:
+          typeof data?.reason === "string" && data.reason.trim().length > 0
+            ? data.reason
+            : "Blocked by Agent Git rules.",
+      };
+    } catch {
+      return {
+        allowed: false,
+        reason: "Blocked by Agent Git rules: Threadlines could not reach the local guard.",
+      };
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+    }
+  }
+
   pi.on("tool_call", async (event, ctx) => {
     const name = event.toolName;
     const reads =
@@ -358,6 +417,18 @@ export default async function threadlines(pi: ExtensionAPI) {
         )) ||
       (ownTools.has(name) && readOnlyTools.has(name));
     if (plan && !reads) return { block: true, reason: PLAN_REASON };
+    if (name === "bash") {
+      const command =
+        event.input && typeof event.input === "object" && "command" in event.input
+          ? (event.input as { command?: unknown }).command
+          : undefined;
+      if (typeof command === "string" && command.trim().length > 0) {
+        const verdict = await checkAgentGitGuard(command, ctx.signal);
+        if (!verdict.allowed) {
+          return { block: true, reason: verdict.reason };
+        }
+      }
+    }
     if (access === "full-access" || reads) return;
     if (access === "auto-accept-edits" && EDIT_TOOLS.has(name)) return;
     const input = inputSummary(event.input);

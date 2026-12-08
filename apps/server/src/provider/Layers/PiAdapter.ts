@@ -89,6 +89,7 @@ import {
   COMMANDS_MCP_SERVER_NAME,
 } from "../../mcp/commandTools.ts";
 import { DEVICE_MCP_SERVER_NAME } from "../../mcp/deviceTools.ts";
+import { agentGitGuardEndpointUrl } from "../agentGitGuardRoute.ts";
 import { buildDeviceInstructions } from "../deviceInstructions.ts";
 import { mcpSessionRegistry } from "../../mcp/McpSessionRegistry.ts";
 import { buildAgentPageInstructions, PAGES_MCP_SERVER_NAME } from "../../mcp/pageTools.ts";
@@ -1444,6 +1445,7 @@ export function makePiAdapter(options: PiAdapterOptions) {
                 plan: ctx.planMode,
                 toolServers: toolServers(ctx),
                 secretsFile,
+                gitGuardUrl: agentGitGuardEndpointUrl(serverConfig.port),
               },
             }),
           }).pipe(

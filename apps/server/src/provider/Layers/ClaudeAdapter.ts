@@ -176,6 +176,7 @@ import { CLAUDE_DEVICE_TOOL_IDS, DEVICE_MCP_SERVER_NAME } from "../../mcp/device
 import { buildDeviceInstructions } from "../deviceInstructions.ts";
 import { mcpSessionRegistry } from "../../mcp/McpSessionRegistry.ts";
 import { outsideWorkLookup } from "../outsideWorkLookup.ts";
+import { agentGitGuardLookup } from "../agentGitGuardLookup.ts";
 import { ROOM_TOOL_CALL_TIMEOUT } from "../../mcp/roomToolTimeouts.ts";
 import { buildGuideInstructions } from "../../mcp/guideTools.ts";
 import {
@@ -881,6 +882,7 @@ interface ClaudeQueryRuntime extends AsyncIterable<SDKMessage> {
     readonly fastMode?: boolean | null;
     readonly ultracode?: boolean | null;
     readonly workflowSizeGuideline?: ClaudeWorkflowSizeGuideline | null;
+    readonly attribution?: { readonly commit: string; readonly pr: string } | null;
     readonly env?: Readonly<Record<string, string>> | null;
   }) => Promise<void>;
   readonly getContextUsage?: (opts?: {
@@ -1396,6 +1398,8 @@ interface ClaudeFlagSettingsSnapshot {
   readonly promptSuggestionsSupported: boolean;
   /** Settings override for `CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION`, or inherit. */
   readonly promptSuggestions: ClaudePromptSuggestionsMode;
+  /** Whether Agent Git rules disable Claude's built-in commit and PR attribution. */
+  readonly disableAttribution: boolean;
 }
 
 type ClaudeWorkflowSizeGuideline = Exclude<ClaudeWorkflowSize, "default">;
@@ -1405,6 +1409,7 @@ type ClaudePromptSuggestionsMode = "on" | "off" | "inherit";
 interface ClaudeSettingsChoices {
   readonly workflowSize: ClaudeWorkflowSize;
   readonly promptSuggestions: ClaudePromptSuggestionsMode;
+  readonly disableAttribution: boolean;
 }
 
 /**
@@ -1426,6 +1431,7 @@ function withSettingsChoices(
         ? choices.workflowSize
         : null,
     promptSuggestions: snapshot.promptSuggestionsSupported ? choices.promptSuggestions : "inherit",
+    disableAttribution: choices.disableAttribution,
   };
 }
 
@@ -1501,6 +1507,7 @@ function deriveClaudeFlagSettings(
       workflowSizeGuideline: null,
       promptSuggestionsSupported,
       promptSuggestions: "inherit",
+      disableAttribution: false,
     },
     choices,
   );
@@ -1518,7 +1525,8 @@ function claudeFlagSettingsEqual(
     left.workflowSizeSupported === right.workflowSizeSupported &&
     left.workflowSizeGuideline === right.workflowSizeGuideline &&
     left.promptSuggestionsSupported === right.promptSuggestionsSupported &&
-    left.promptSuggestions === right.promptSuggestions
+    left.promptSuggestions === right.promptSuggestions &&
+    left.disableAttribution === right.disableAttribution
   );
 }
 
@@ -4696,14 +4704,19 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
   options?: ClaudeAdapterLiveOptions,
 ) {
   const boundInstanceId = options?.instanceId ?? ProviderInstanceId.make("claudeAgent");
-  const currentSettingsChoices = Effect.all({
-    workflowSize: options?.workflowSize ?? Effect.succeed<ClaudeWorkflowSize>("default"),
-    promptSuggestions: (options?.promptSuggestions ?? Effect.succeed(undefined)).pipe(
-      Effect.map((value): ClaudePromptSuggestionsMode =>
-        value === true ? "on" : value === false ? "off" : "inherit",
+  const currentSettingsChoices = (sessionKey?: ThreadId) =>
+    Effect.all({
+      workflowSize: options?.workflowSize ?? Effect.succeed<ClaudeWorkflowSize>("default"),
+      promptSuggestions: (options?.promptSuggestions ?? Effect.succeed(undefined)).pipe(
+        Effect.map((value): ClaudePromptSuggestionsMode =>
+          value === true ? "on" : value === false ? "off" : "inherit",
+        ),
       ),
-    ),
-  });
+      disableAttribution:
+        sessionKey !== undefined
+          ? agentGitGuardLookup.isAttributionBlocked(sessionKey)
+          : Effect.succeed(false),
+    });
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const serverConfig = yield* ServerConfig;
@@ -9369,7 +9382,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             modelMetadata: modelSelection
               ? resolveModelMetadata(modelSelection.model)
               : Effect.succeed(undefined),
-            settingsChoices: currentSettingsChoices,
+            settingsChoices: currentSettingsChoices(threadId),
             runsInManagedWorktree: input.cwd
               ? isLinkedWorktreeCheckout(input.cwd).pipe(
                   Effect.provideService(FileSystem.FileSystem, fileSystem),
@@ -9707,6 +9720,36 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               }
             : {},
         );
+
+      const agentGitCommandGuard: HookCallback = (hookInput) => {
+        const record = hookInput as { readonly tool_input?: unknown };
+        const toolInput =
+          record.tool_input &&
+          typeof record.tool_input === "object" &&
+          !Array.isArray(record.tool_input)
+            ? (record.tool_input as Record<string, unknown>)
+            : undefined;
+        const command = typeof toolInput?.command === "string" ? toolInput.command : undefined;
+        if (command === undefined || command.trim().length === 0) {
+          return Promise.resolve({});
+        }
+        return runPromise(
+          agentGitGuardLookup.checkCommand({
+            sessionKey: input.threadId,
+            command,
+          }),
+        ).then((verdict) =>
+          verdict.allowed
+            ? {}
+            : {
+                hookSpecificOutput: {
+                  hookEventName: "PreToolUse" as const,
+                  permissionDecision: "deny" as const,
+                  permissionDecisionReason: verdict.reason,
+                },
+              },
+        );
+      };
 
       // A session that started with artifacts on keeps the tool for its
       // whole life; this is what makes turning the setting off take effect
@@ -10307,6 +10350,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         ...(flagSettings.workflowSizeGuideline !== null
           ? { workflowSizeGuideline: flagSettings.workflowSizeGuideline }
           : {}),
+        ...(flagSettings.disableAttribution ? { attribution: { commit: "", pr: "" } } : {}),
         ...(flagSettings.promptSuggestions !== "inherit" || codeMode
           ? {
               env: {
@@ -10542,6 +10586,11 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             {
               matcher: CLAUDE_SELF_SCHEDULING_TOOL_MATCHER,
               hooks: [outsideWorkGuard],
+              ...guardFailure,
+            },
+            {
+              matcher: "Bash",
+              hooks: [agentGitCommandGuard],
               ...guardFailure,
             },
             ...(artifacts
@@ -10951,7 +11000,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     // session. Best-effort: a failed apply must not block the user's turn,
     // and an un-updated snapshot means the next turn retries.
     {
-      const choices = yield* currentSettingsChoices;
+      const choices = yield* currentSettingsChoices(input.threadId);
       const desiredFlagSettings =
         modelSelection !== undefined
           ? deriveClaudeFlagSettings(
@@ -10967,6 +11016,8 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           desiredFlagSettings,
           claudeEnvironment,
         );
+        const attributionChanged =
+          desiredFlagSettings.disableAttribution !== context.currentFlagSettings.disableAttribution;
         const applyFlagSettings = context.query.applyFlagSettings?.bind(context.query);
         if (applyFlagSettings === undefined) {
           yield* Effect.logWarning("claude adapter cannot apply option changes in-session", {
@@ -10983,6 +11034,13 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                 ultracode: desiredFlagSettings.ultracode ? true : null,
                 // Null clears an earlier choice; leaving the key out would keep it.
                 workflowSizeGuideline: desiredFlagSettings.workflowSizeGuideline,
+                ...(attributionChanged
+                  ? {
+                      attribution: desiredFlagSettings.disableAttribution
+                        ? { commit: "", pr: "" }
+                        : null,
+                    }
+                  : {}),
                 ...(suggestionsEnv !== undefined
                   ? { env: withCodeModeEnv(context.codeMode, suggestionsEnv) }
                   : {}),
@@ -11902,7 +11960,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           modelSelection
             ? resolveModelMetadata(modelSelection.model).pipe(Effect.ignore)
             : Effect.void,
-          currentSettingsChoices.pipe(Effect.ignore),
+          currentSettingsChoices().pipe(Effect.ignore),
           input.cwd
             ? isLinkedWorktreeCheckout(input.cwd).pipe(
                 Effect.provideService(FileSystem.FileSystem, fileSystem),

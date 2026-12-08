@@ -76,7 +76,7 @@ type SuggestionHistoryMessage = Pick<
  * reply) for their turn still gets prompt suggestions, while automated turns
  * for a parent, schedule, or outside agent do not.
  */
-function continuesPersonTurn(input: {
+export function continuesPersonTurn(input: {
   readonly messages: ReadonlyArray<SuggestionHistoryMessage>;
   readonly queuedMessageIds: ReadonlySet<MessageId>;
   readonly currentMessageId: MessageId | undefined;

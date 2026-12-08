@@ -63,6 +63,7 @@ import {
 import { resolveThreadProviderCwd } from "../generalChats.ts";
 import { withoutLaunchMark } from "../sessionLaunches.ts";
 import { ProviderService } from "../../provider/Services/ProviderService.ts";
+import { agentGitGuardLookup } from "../../provider/agentGitGuardLookup.ts";
 import { isCarriedSessionRejection } from "../../provider/nativeSession.ts";
 import { ProjectionTurnRepository } from "../../persistence/Services/ProjectionTurns.ts";
 import { ProjectionTurnRepositoryLive } from "../../persistence/Layers/ProjectionTurns.ts";
@@ -3852,6 +3853,7 @@ const make = Effect.gen(function* () {
           }),
           createdAt: event.createdAt,
         });
+        agentGitGuardLookup.clearPendingGoal(participantSessionKey(thread.id, eventParticipantId));
         return;
       }
 
@@ -3876,6 +3878,7 @@ const make = Effect.gen(function* () {
           goal: null,
           createdAt: event.createdAt,
         });
+        agentGitGuardLookup.clearPendingGoal(participantSessionKey(thread.id, eventParticipantId));
         return;
       }
 
@@ -4118,6 +4121,15 @@ const make = Effect.gen(function* () {
         event.type === "turn.completed" ||
         event.type === "turn.aborted"
       ) {
+        const runtimeSessionKey = participantSessionKey(thread.id, eventParticipantId);
+        if (event.type === "session.exited") {
+          agentGitGuardLookup.clearSessionState(runtimeSessionKey);
+        } else if (
+          shouldApplyThreadLifecycle &&
+          (event.type === "turn.completed" || event.type === "turn.aborted")
+        ) {
+          agentGitGuardLookup.clearActiveTurnByTurnId(runtimeSessionKey, eventTurnId);
+        }
         const nextActiveTurnId =
           event.type === "turn.started"
             ? (eventTurnId ?? null)

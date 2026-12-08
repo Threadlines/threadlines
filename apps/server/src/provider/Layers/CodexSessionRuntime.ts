@@ -92,6 +92,7 @@ import {
   CODEX_PLAN_MODE_DEVELOPER_INSTRUCTIONS,
   CODEX_PREVIEW_PANEL_DEVELOPER_INSTRUCTIONS,
 } from "../CodexDeveloperInstructions.ts";
+import { agentGitGuardLookup } from "../agentGitGuardLookup.ts";
 import { FILE_LINK_INSTRUCTIONS } from "../fileLinkInstructions.ts";
 import { processExit, type TrackedAgentProcess } from "../agentProcessLedger.ts";
 import {
@@ -2629,6 +2630,21 @@ const makeCodexSessionRuntimeIn = (
             return {
               decision: "decline",
             } satisfies EffectCodexSchema.CommandExecutionRequestApprovalResponse;
+          }
+          if (
+            payload.kind !== "writeStdin" &&
+            typeof payload.command === "string" &&
+            payload.command.trim().length > 0
+          ) {
+            const verdict = yield* agentGitGuardLookup.checkCommand({
+              sessionKey: options.threadId,
+              command: payload.command,
+            });
+            if (!verdict.allowed) {
+              return {
+                decision: "decline",
+              } satisfies EffectCodexSchema.CommandExecutionRequestApprovalResponse;
+            }
           }
           const requestId = ApprovalRequestId.make(yield* randomUUIDv4);
           const turnId = TurnId.make(payload.turnId);
