@@ -18,6 +18,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
+import * as Stream from "effect/Stream";
 import { HttpClient } from "effect/http";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { hideWindowsConsole } from "@threadlines/shared/childProcess";
@@ -36,7 +37,7 @@ import {
   validateAntigravityRuntime,
 } from "../acp/AntigravityAcpSupport.ts";
 import { type AcpProviderDriverEnv, makeAcpProviderDriver } from "../acp/AcpProviderDriver.ts";
-import { sampleAcpPromptSuggestion } from "../acp/AcpTextGeneration.ts";
+import { makeWarmAcpPromptSuggestionSampler } from "../acp/AcpWarmPromptSuggestionSampler.ts";
 import {
   isAntigravityPromptSuggestionAuthSupported,
   isAntigravitySuggestionUsageNearLimit,
@@ -258,61 +259,85 @@ export const AntigravityDriver: ProviderDriver<AntigravitySettings, AntigravityD
         },
       });
       const instance = yield* makeAcpProviderDriver(descriptor, {
-        promptSuggestions: ({ settings: effectiveSettings, environment, getSnapshot }) => {
-          const isAllowed = (targetModelName: string | undefined) =>
-            Effect.gen(function* () {
-              if (!isAntigravityPromptSuggestionAuthSupported(signIn.method)) return false;
-              const on = yield* serverSettings.readStored.pipe(
-                Effect.map((current) => current.antigravitySuggestions),
-                Effect.orElseSucceed(() => false),
-              );
-              if (!on) return false;
-              const current = yield* getSnapshot;
-              return !isAntigravitySuggestionUsageNearLimit(
-                current.accountUsage,
-                targetModelName,
-                yield* Clock.currentTimeMillis,
-              );
+        promptSuggestions: ({ settings: effectiveSettings, environment, getSnapshot }) =>
+          Effect.gen(function* () {
+            const customBinary = effectiveSettings.binaryPath.trim();
+            const getVersionKey = customBinary
+              ? Effect.promise(() =>
+                  fs.stat(customBinary).then(
+                    (stat) =>
+                      `custom:${resolvePath(customBinary)}:${stat.size}:${Math.trunc(stat.mtimeMs)}`,
+                    () => `custom:${resolvePath(customBinary)}`,
+                  ),
+                )
+              : runtime
+                ? runtime.installed.pipe(Effect.map((installed) => installed?.releaseId))
+                : Effect.succeed(undefined);
+            const warmSampler = yield* makeWarmAcpPromptSuggestionSampler({
+              descriptor,
+              settings: effectiveSettings,
+              environment,
+              commandSpawner,
+              fileSystem,
+              getVersionKey,
             });
-          return Effect.succeed({
-            shouldSuggest: () =>
+            yield* Stream.runForEach(serverSettings.streamChanges, (next) =>
+              next.antigravitySuggestions ? Effect.void : warmSampler.close,
+            ).pipe(Effect.ignoreCause({ log: false }), Effect.forkScoped);
+            const isAllowed = (targetModelName: string | undefined) =>
               Effect.gen(function* () {
+                if (!isAntigravityPromptSuggestionAuthSupported(signIn.method)) return false;
+                const on = yield* serverSettings.readStored.pipe(
+                  Effect.map((current) => current.antigravitySuggestions),
+                  Effect.orElseSucceed(() => false),
+                );
+                if (!on) {
+                  yield* warmSampler.close;
+                  return false;
+                }
                 const current = yield* getSnapshot;
-                const target = selectAntigravitySuggestionTarget(current.models);
-                if (target === undefined) return false;
-                return yield* isAllowed(target.modelName);
-              }),
-            sample: ({ cwd, messages }) =>
-              Effect.gen(function* () {
-                const prompt = buildTranscriptPromptSuggestionPrompt(messages);
-                if (prompt === undefined) return undefined;
-                // Select and quota-check one target from a single snapshot so
-                // a catalog refresh cannot switch models between check and call.
-                const current = yield* getSnapshot;
-                const target = selectAntigravitySuggestionTarget(current.models);
-                if (target === undefined) return undefined;
-                if (!(yield* isAllowed(target.modelName))) return undefined;
-                let checkedModelName = target.modelName;
-                const sampled = yield* sampleAcpPromptSuggestion({
-                  descriptor,
-                  settings: effectiveSettings,
-                  environment,
-                  commandSpawner,
-                  fileSystem,
-                  cwd,
-                  prompt,
-                  model: target.model,
-                  options: target.options,
-                  allowLiveModel: ({ name }) => {
-                    checkedModelName = name;
-                    return isAllowed(name);
-                  },
-                });
-                if (sampled === undefined) return undefined;
-                return (yield* isAllowed(checkedModelName)) ? sampled : undefined;
-              }),
-          });
-        },
+                return !isAntigravitySuggestionUsageNearLimit(
+                  current.accountUsage,
+                  targetModelName,
+                  yield* Clock.currentTimeMillis,
+                );
+              });
+            return {
+              shouldSuggest: () =>
+                Effect.gen(function* () {
+                  const current = yield* getSnapshot;
+                  const target = selectAntigravitySuggestionTarget(current.models);
+                  if (target === undefined) return false;
+                  return yield* isAllowed(target.modelName);
+                }),
+              sample: ({ cwd, messages }) =>
+                Effect.gen(function* () {
+                  const prompt = buildTranscriptPromptSuggestionPrompt(messages);
+                  if (prompt === undefined) return undefined;
+                  // Select and quota-check one target from a single snapshot so
+                  // a catalog refresh cannot switch models between check and call.
+                  const current = yield* getSnapshot;
+                  const target = selectAntigravitySuggestionTarget(current.models);
+                  if (target === undefined) return undefined;
+                  if (!(yield* isAllowed(target.modelName))) return undefined;
+                  let checkedModelName = target.modelName;
+                  const sampled = yield* warmSampler.sample({
+                    cwd,
+                    prompt,
+                    model: target.model,
+                    options: target.options,
+                    shouldProceed: () => isAllowed(target.modelName),
+                    allowLiveModel: ({ name }) => {
+                      checkedModelName = name;
+                      return isAllowed(name);
+                    },
+                  });
+                  if (sampled === undefined) return undefined;
+                  return (yield* isAllowed(checkedModelName)) ? sampled : undefined;
+                }),
+              close: warmSampler.close,
+            };
+          }),
       }).create(input);
       usage.attach(instance.snapshot);
       const builtEnvironment = providerInstanceEnvironmentKey(input.environment);

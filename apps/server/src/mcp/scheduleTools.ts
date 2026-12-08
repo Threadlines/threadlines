@@ -21,7 +21,7 @@ import { Tool, Toolkit } from "effect/ai";
 
 import { reasoningParameter, ROOM_REASONING } from "./threadTools.ts";
 import { DEFERRED_TOOL_CALL_NAME, DEFERRED_TOOL_HELP_NAME } from "./deferredToolDispatch.ts";
-import { loadedOnDemand } from "./toolLoading.ts";
+import { loadedOnDemand, loadedUpFront } from "./toolLoading.ts";
 
 export const AgentScheduledTask = Schema.Struct({
   id: Schema.String,
@@ -221,18 +221,20 @@ export const ScheduleUpdateTool = loadedOnDemand(
   ),
 );
 
-export const ScheduledRunFinishTool = changesSchedules(
-  Tool.make("scheduled_run_finish", {
-    description:
-      "Record whether this scheduled run found anything worth attention (`nothing_to_report: true` files it away as read when your turn ends) plus a one-line `summary`.",
-    parameters: Schema.Struct({
-      nothing_to_report: Schema.Boolean,
-      summary: Schema.optionalKey(
-        Schema.String.annotate({ description: "One-line summary for task history." }),
-      ),
-    }),
-    success: ScheduledRunFinishResult,
-  }).annotate(Tool.Title, "Finish a scheduled run"),
+export const ScheduledRunFinishTool = loadedUpFront(
+  changesSchedules(
+    Tool.make("scheduled_run_finish", {
+      description:
+        "Record whether this scheduled run found anything worth attention (`nothing_to_report: true` files it away as read when your turn ends) plus a one-line `summary`.",
+      parameters: Schema.Struct({
+        nothing_to_report: Schema.Boolean,
+        summary: Schema.optionalKey(
+          Schema.String.annotate({ description: "One-line summary for task history." }),
+        ),
+      }),
+      success: ScheduledRunFinishResult,
+    }).annotate(Tool.Title, "Finish a scheduled run"),
+  ),
 );
 
 /**

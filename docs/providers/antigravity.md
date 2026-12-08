@@ -52,19 +52,23 @@ has them. The reasoning level is its own choice next to the model, probed per mo
 session during sign-in or the first status check and cached per account and Antigravity version.
 Questions asked via Antigravity's `ask_question` tool appear as normal multi-step question cards
 (supporting single-select, multi-select, and custom answers). Threadlines' built-in HTTP MCP tools
-(browser panel, rooms, pages, commands, devices) are attached to every session even though
-`agy acp` omits `mcpCapabilities.http` in its `initialize` response. Because `agy acp` loads
-session-attached MCP servers eagerly against its 20,000-token customization budget, Antigravity
-sessions expose on-demand room and theme tools through compact `tool_help` and `tool_call`
-dispatchers on `threadlines_room` and `threadlines_pages` while keeping up-front tools and browser
-tools direct. In `Settings -> Plugins & Skills`, you can also toggle Antigravity plugins, personal
-skills, and user-managed MCP connections per project (stored beside the profile and materialized
-into a per-session `GEMINI_HOME` overlay, shared across linked git worktrees), enable, disable,
-or mark individual tools on user-managed MCP servers eager vs on demand, and opt supported HTTP,
-stdio, or signed-in OAuth (`mcp-remote`) connections into `Load before first turn` (suppressing
-the duplicate entry in the overlay `mcp_config.json` and attaching it synchronously over ACP
-session setup so it is ready on Turn 1 while counting all of its tools eagerly against the 20k
-budget). When `agy acp` advertises
+(browser panel, rooms, pages, commands, devices) are attached to every session (Antigravity 1.5.26+
+advertises `mcpCapabilities.http`; Threadlines also keeps `assumeHttpMcp` enabled for 1.5.24 and
+1.5.25). On Antigravity 1.5.26+, ACP client-configured MCP servers default to lazy loading, so
+Threadlines marks its up-front tools with `_meta["antigravity/alwaysLoad"]: true`, leaves
+on-demand browser, room, and theme tools natively lazy, and omits the `tool_help` / `tool_call`
+wrapper. On Antigravity 1.5.24 and 1.5.25, where session-attached MCP servers load every tool
+eagerly against the 20,000-token customization budget, sessions keep the compact `tool_help` and
+`tool_call` dispatchers on `threadlines_room` and `threadlines_pages` while keeping up-front tools
+and browser tools direct. In `Settings -> Plugins & Skills`, you can also toggle Antigravity
+plugins, personal skills, and user-managed MCP connections per project (stored beside the profile
+and materialized into a per-session `GEMINI_HOME` overlay, shared across linked git worktrees),
+enable, disable, or mark individual tools on user-managed MCP servers eager vs on demand, and opt
+supported HTTP, stdio, or signed-in OAuth (`mcp-remote`) connections into `Load before first turn`
+(suppressing the duplicate entry in the overlay `mcp_config.json`, attaching the server
+synchronously over ACP session setup, and listing it in `_meta.antigravity.eagerMcpServers` on
+1.5.26+ so all of its tools stay eager on Turn 1 while counting eagerly against the 20k budget).
+When `agy acp` advertises
 `_meta.antigravity.systemPrompt.append`, Threadlines passes its standing instructions (browser
 panel, pages, command requests, devices, schedules, guide, file links, managed worktree, and the
 project brief) in session setup `_meta` on `session/new`, `session/fork`, `session/resume`, and `session/load`

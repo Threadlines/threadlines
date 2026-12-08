@@ -16,6 +16,7 @@ import {
   SECRET_REQUEST_TOOL_NAME,
   SETTINGS_CHANGE_TOOL_NAME,
 } from "./roomToolAccess.ts";
+import { loadedUpFront } from "./toolLoading.ts";
 
 export const AppGuideResult = Schema.Struct({
   outcome: Schema.Literals(["ok", "no_match", "refused"]),
@@ -24,22 +25,24 @@ export const AppGuideResult = Schema.Struct({
 });
 export type AppGuideResult = typeof AppGuideResult.Type;
 
-export const AppGuideTool = Tool.make(GUIDE_TOOL_NAME, {
-  description:
-    "Guide to Threadlines itself (settings, pages, features, worktrees, rooms, Fleet, schedules, browser panel, why a tool said no). Call before answering Threadlines questions from memory. Pass `query` (plain words), `topic` (topic id), or neither to list topics. Include returned markdown links in your reply; only settings marked agent-changeable can use settings_change.",
-  parameters: Schema.Struct({
-    query: Schema.optionalKey(Schema.String.annotate({ description: "Plain-word query." })),
-    topic: Schema.optionalKey(
-      Schema.String.annotate({ description: "Topic id from the guide list." }),
-    ),
-  }),
-  success: AppGuideResult,
-})
-  .annotate(Tool.Readonly, true)
-  .annotate(Tool.Destructive, false)
-  .annotate(Tool.Idempotent, true)
-  .annotate(Tool.OpenWorld, false)
-  .annotate(Tool.Title, "Threadlines guide");
+export const AppGuideTool = loadedUpFront(
+  Tool.make(GUIDE_TOOL_NAME, {
+    description:
+      "Guide to Threadlines itself (settings, pages, features, worktrees, rooms, Fleet, schedules, browser panel, why a tool said no). Call before answering Threadlines questions from memory. Pass `query` (plain words), `topic` (topic id), or neither to list topics. Include returned markdown links in your reply; only settings marked agent-changeable can use settings_change.",
+    parameters: Schema.Struct({
+      query: Schema.optionalKey(Schema.String.annotate({ description: "Plain-word query." })),
+      topic: Schema.optionalKey(
+        Schema.String.annotate({ description: "Topic id from the guide list." }),
+      ),
+    }),
+    success: AppGuideResult,
+  })
+    .annotate(Tool.Readonly, true)
+    .annotate(Tool.Destructive, false)
+    .annotate(Tool.Idempotent, true)
+    .annotate(Tool.OpenWorld, false)
+    .annotate(Tool.Title, "Threadlines guide"),
+);
 
 export const GuideToolkit = Toolkit.make(AppGuideTool);
 

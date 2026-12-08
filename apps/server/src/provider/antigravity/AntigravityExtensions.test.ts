@@ -1238,9 +1238,29 @@ with zipfile.ZipFile(dst, "w") as zf:
       assert.equal(agentsSegment.itemCount, 2);
       assert.isFalse(budget.topContributors.some((c) => c.id === "escape"));
 
-      // Compact Threadlines tool baseline stays well under 5,500 tokens on a default solo chat.
+      // Compact Threadlines tool baseline stays well under 5,500 tokens on 1.5.24-1.5.25,
+      // and drops significantly on 1.5.26+ where on-demand browser/room/theme tools load lazily.
       const threadlinesBaseline = measureThreadlinesEagerMcpTools(undefined);
+      const threadlinesNativeLazy = measureThreadlinesEagerMcpTools(undefined, {
+        nativeLazyMcp: true,
+      });
       assert.isBelow(Math.ceil(threadlinesBaseline.bytes / 4), 5_500);
+      assert.isBelow(threadlinesNativeLazy.bytes, threadlinesBaseline.bytes - 6_000);
+      assert.isBelow(Math.ceil(threadlinesNativeLazy.bytes / 4), 3_000);
+
+      const budget1526 = await computeAntigravityCustomizationBudget({
+        profileDir,
+        installedPlugins: [],
+        skills: [],
+        mcpServers: mcpList.servers,
+        antigravityVersion: "1.5.26",
+        projectCwd: projectDir,
+        projectBoundary: projectDir,
+        scope: "project",
+      });
+      const toolsSegment1525 = budget.segments.find((s) => s.id === "threadlinesTools")!;
+      const toolsSegment1526 = budget1526.segments.find((s) => s.id === "threadlinesTools")!;
+      assert.isBelow(toolsSegment1526.tokens, toolsSegment1525.tokens - 1_500);
     });
   });
 
@@ -2285,6 +2305,24 @@ with zipfile.ZipFile(dst, "w") as zf:
         normalizedDoc.mcpServers["supabase-staging"]?.env?.MCP_REMOTE_CONFIG_DIR,
         editedTarget.authDir,
       );
+
+      // Isolated suggestion launches strip all account MCP servers while keeping plugins linked.
+      await fs.mkdir(join(profileDir, "config", "plugins", "demo-plugin"), { recursive: true });
+      const isolatedTarget = join(root, "overlay-isolated-mcp");
+      const isolatedDir = await materializeAntigravityProjectOverlay({
+        profileDir,
+        cwd: projectDir,
+        targetDir: isolatedTarget,
+        platform: process.platform,
+        disableAllMcpServers: true,
+      });
+      assert.equal(isolatedDir, isolatedTarget);
+      const isolatedMcpDoc = JSON.parse(
+        await fs.readFile(join(isolatedDir, "config", "mcp_config.json"), "utf8"),
+      ) as { mcpServers: Record<string, unknown> };
+      assert.deepEqual(isolatedMcpDoc, { mcpServers: {} });
+      const linkedPluginDir = await fs.stat(join(isolatedDir, "config", "plugins", "demo-plugin"));
+      assert.equal(linkedPluginDir.isDirectory(), true);
     });
   });
 

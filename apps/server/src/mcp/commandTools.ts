@@ -7,6 +7,8 @@
 import * as Schema from "effect/Schema";
 import { Tool } from "effect/ai";
 
+import { loadedUpFront } from "./toolLoading.ts";
+
 export const COMMANDS_MCP_SERVER_NAME = "threadlines_commands";
 export const ASK_USER_TO_RUN_TOOL_NAME = "ask_user_to_run";
 
@@ -31,17 +33,19 @@ export const AskUserToRunResult = Schema.Struct({
 
 // Read-only in the MCP sense: the call only shows a card in the caller's own
 // thread; the user decides whether anything runs.
-export const AskUserToRunTool = Tool.make(ASK_USER_TO_RUN_TOOL_NAME, {
-  description:
-    "Ask the user to run a shell command you can't run yourself (needs password/sign-in, blocked by sandbox, or a long-running dev server they should own). Shows a Run/Put in terminal/Skip card and returns immediately; output arrives as a message when done. Risky commands require pressing Enter in the terminal. Don't use for commands you can run yourself.",
-  parameters: AskUserToRunParameters,
-  success: AskUserToRunResult,
-})
-  .annotate(Tool.Title, "Ask the user to run a command")
-  .annotate(Tool.Readonly, true)
-  .annotate(Tool.Destructive, false)
-  .annotate(Tool.Idempotent, false)
-  .annotate(Tool.OpenWorld, false);
+export const AskUserToRunTool = loadedUpFront(
+  Tool.make(ASK_USER_TO_RUN_TOOL_NAME, {
+    description:
+      "Ask the user to run a shell command you can't run yourself (needs password/sign-in, blocked by sandbox, or a long-running dev server they should own). Shows a Run/Put in terminal/Skip card and returns immediately; output arrives as a message when done. Risky commands require pressing Enter in the terminal. Don't use for commands you can run yourself.",
+    parameters: AskUserToRunParameters,
+    success: AskUserToRunResult,
+  })
+    .annotate(Tool.Title, "Ask the user to run a command")
+    .annotate(Tool.Readonly, true)
+    .annotate(Tool.Destructive, false)
+    .annotate(Tool.Idempotent, false)
+    .annotate(Tool.OpenWorld, false),
+);
 
 /**
  * The short note a provider gets at session start: that the tool exists, and

@@ -31,6 +31,48 @@
  */
 export const ANTIGRAVITY_MIN_VERSION = "1.5.24";
 
+/**
+ * First Antigravity CLI version where ACP client-configured MCP servers load
+ * lazily by default, honoring per-tool `_meta["antigravity/alwaysLoad"]: true`
+ * and session setup `_meta.antigravity.eagerMcpServers`.
+ */
+export const ANTIGRAVITY_NATIVE_LAZY_MCP_MIN_VERSION = "1.5.26";
+
+/**
+ * Compares a semver `version` against a plain `major.minor.patch` `floor`,
+ * treating prerelease tags (e.g. `1.5.26-rc1`) as older than the release.
+ * Returns `undefined` when `version` is not parseable.
+ */
+export function antigravityMeetsVersionFloor(version: string, floor: string): boolean | undefined {
+  const parse = (value: string) => {
+    const match = /^v?(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$/u.exec(
+      value.trim(),
+    );
+    return match
+      ? { core: [Number(match[1]), Number(match[2]), Number(match[3])], prerelease: !!match[4] }
+      : undefined;
+  };
+  const got = parse(version);
+  const target = parse(floor);
+  if (!got || !target) return undefined;
+  for (let index = 0; index < 3; index += 1) {
+    const difference = got.core[index]! - target.core[index]!;
+    if (difference !== 0) return difference > 0;
+  }
+  return !got.prerelease;
+}
+
+/**
+ * Whether an Antigravity CLI version defaults ACP client MCP servers to lazy
+ * loading (`1.5.26+`). Returns `false` when the version is missing or unknown.
+ */
+export function antigravitySupportsNativeLazyMcpVersion(
+  version: string | null | undefined,
+): boolean {
+  if (!version) return false;
+  return antigravityMeetsVersionFloor(version, ANTIGRAVITY_NATIVE_LAZY_MCP_MIN_VERSION) === true;
+}
+
 export type AntigravityAssetKey =
   | "darwin-arm64"
   | "darwin-x64"
@@ -157,69 +199,69 @@ const asset = (
   };
 };
 
-const BUILD_1_5_25 = "1.5.25-4542227695927296";
+const BUILD_1_5_26 = "1.5.26-5842117080252416";
 
 /**
- * Google's 1.5.25 builds, from the update feed on 2026-12-07. Archive and
+ * Google's 1.5.26 builds, from the update feed on 2026-12-08. Archive and
  * unpacked executable sizes were verified directly against Google's downloads.
  */
 export const ANTIGRAVITY_RELEASE: AntigravityRelease = {
-  version: "1.5.25",
+  version: "1.5.26",
   assets: {
     "darwin-arm64": asset(
       "darwin-arm64",
-      BUILD_1_5_25,
-      "e007426b67a3fbff14bd954c1061cb839b3229562731a5a4968448bddcf4a68c0d6d55e5ed6de0bbf049673e31a4fd3b50522848b6e0c142996ed79352c2e40a",
-      90_615_429,
-      262_077_584,
+      BUILD_1_5_26,
+      "b284b807fe754bd6bf8902077bf1584cce979553663759337aa2c7e6519ffc5032f004c7a4e87bc63d18e7f885fb8fc5befb720801a12210cdda9c236c0ec162",
+      90_876_686,
+      263_363_568,
     ),
     "darwin-x64": asset(
       "darwin-x64",
-      BUILD_1_5_25,
-      "243220c0275aa4349300cbbe9e59da3ed0eb60c753d0acaada777aa5bfe5862a03cc883df19e2cd126ed3e537d10faf1d38681ec61cb0e4edf278fb6300ccac5",
-      96_716_938,
-      273_678_672,
+      BUILD_1_5_26,
+      "085a65a46b46aa2e37ce1683c3265b3274f1e115a0c0e10b36ba5dcbaafb436156168df7604333de003906ef58b0c0e1bcf73c375347d4d79962fba569af3802",
+      97_021_450,
+      275_030_288,
     ),
     "linux-arm64": asset(
       "linux-arm64",
-      BUILD_1_5_25,
-      "dc0b974affde9623b159eec34d72fd48f0d220538a7fa60c68ff78615e65b732a3e02069f0c46c3c7d25493a19f9a6da6fe60dd71d35dc3eb1dc5718b747d446",
-      99_467_579,
-      299_324_392,
+      BUILD_1_5_26,
+      "e4c21ab9f2d4e201f987eac13a57a984874d5ac5baea8f8aed7a976bd218f1a691c6cb6ac67aa9316f1653c4da83bc1df2d44748d00b4748cfe507ee5f0c7f4a",
+      99_744_999,
+      300_700_648,
     ),
     "linux-x64": asset(
       "linux-x64",
-      BUILD_1_5_25,
-      "b14aeb6be86ba4111ed327e18c6b7b624bb17d34dbf9d72b9e3abb77af7caf1108a45fe6f480764f1e95adeb684bc4112642bc0ce4d5a7637a6eef74edf85e0a",
-      108_905_425,
-      318_768_104,
+      BUILD_1_5_26,
+      "329e6075826b130477140cc53d19c51dc92336d417283902d33414a0bef4e3fbc9c504c93d8c3174ed5e2449d9378edffefbaeaca0c0a1c40a4b2fb74fb7fe81",
+      109_211_890,
+      320_197_608,
     ),
     "linux-arm64-musl": asset(
       "linux-arm64-musl",
-      BUILD_1_5_25,
-      "cb8e95157889f8b38b32eaa75b530473e602cdc800b7026ca30aae31fe3acd0ccfe7ad4f77f682350455f9507756811fe83d6835e7198eb89109cef1bf250195",
-      94_648_198,
-      270_687_720,
+      BUILD_1_5_26,
+      "8e4fed4ceacc980cdaeafbaa94783073e5a6ce6e7e82dde276c03b35f5c7c7b853b19b88d9ec733c216c0f55968377fbb5becbb10a8f6bbad1d5c48e77e373a1",
+      94_902_779,
+      271_976_744,
     ),
     "linux-x64-musl": asset(
       "linux-x64-musl",
-      BUILD_1_5_25,
-      "2b61481376d21aae1bd1f940b23b10a84aa7c123e7fd6c07983b9de1899969eabdc1a19a480d4aa94a30eed02ab7f4a6eefae5922c67f486aea93fb8b5f8820a",
-      100_877_657,
-      285_890_384,
+      BUILD_1_5_26,
+      "5a4431a730ec72f8bd6e049bc921ca34d310eb6c785f0796c64c08e210cd529c9c6fedee9386653e2dc1820e819341988473114ccc4b597f2159907d00435cb6",
+      101_155_925,
+      287_239_376,
     ),
     "win32-arm64": asset(
       "win32-arm64",
-      BUILD_1_5_25,
-      "c8483184c71401b8dd8aff99e4fa5cefe0b927cc0cae5e872a023ca2628ed6e6d886f1884a307dab6e824c4cd4dbe01a36176135d72aebed717d48da15f1d401",
-      266_103_648,
+      BUILD_1_5_26,
+      "0bc3525fb076d743a11e9a9a60eb2aabdd95d969ea819590908e0caec48f03e36fe3142b1ea04340c6430728fb74113d03da6a2cd80e7c519210d4413ae81fc1",
+      267_436_944,
       undefined,
     ),
     "win32-x64": asset(
       "win32-x64",
-      BUILD_1_5_25,
-      "e1fed5a7e87a1235822a3714f898481bffa0597be98fa72bc6b1fce7e31930daf1b0d47c1d6ba949202d8853862551b3c9ab382d7c935a7af0e1d0bbc646f2e5",
-      281_153_824,
+      BUILD_1_5_26,
+      "9cfbf2253b0f7dd4d9bf8b9e8cef9f7d3b62726a567bc7af151baa85616130b8c8673dbe8a3e45119eecd69978ba2ef98a4bec84d1286b088b9ac3f72cc99745",
+      282_555_672,
       undefined,
     ),
   },
