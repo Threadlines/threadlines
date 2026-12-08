@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Result from "effect/Result";
@@ -9,21 +10,47 @@ import type {
   PullRequestCapabilities,
   PullRequestListState,
   PullRequestMergeMethod,
+  PullRequestReviewCommentDraft,
 } from "@threadlines/contracts";
 import { formatSchemaError } from "@threadlines/shared/schemaJson";
 
 import type * as AzureDevOpsCliModule from "../sourceControl/AzureDevOpsCli.ts";
-import { AzureDevOpsCli } from "../sourceControl/AzureDevOpsCli.ts";
+import {
+  AZURE_DEVOPS_BINARY_LIMIT_EXCEEDED_MARKER,
+  AzureDevOpsCli,
+} from "../sourceControl/AzureDevOpsCli.ts";
+import {
+  AZURE_DEVOPS_BLOB_BATCH_SIZE,
+  AZURE_DEVOPS_BLOB_ZIP_MAX_BYTES,
+  AzureDevOpsZipSizeLimitError,
+  buildAzureDevOpsUnifiedDiff,
+  extractAzureDevOpsBlobsFromZip,
+  isValidGitBlobSha,
+  type ExtractedAzureDevOpsBlob,
+} from "./azureDevOpsDiff.ts";
 import {
   azureDevOpsPullRequestMatchesRepository,
   azureDevOpsTargetHasFullCoordinates,
+  buildAzureDevOpsConversationThreadBody,
+  buildAzureDevOpsInlineReviewThreadBody,
+  buildAzureDevOpsItemsBatchBody,
+  buildAzureDevOpsThreadReplyBody,
+  buildAzureDevOpsThreadResolutionBody,
+  decodeAzureDevOpsCommitsJson,
+  decodeAzureDevOpsConnectionDataViewerJson,
+  decodeAzureDevOpsIterationChangesJson,
+  decodeAzureDevOpsIterationsJson,
+  decodeAzureDevOpsItemsBatchJson,
   decodeAzureDevOpsPullRequestJson,
   decodeAzureDevOpsPullRequestListJson,
   decodeAzureDevOpsRepositoryIdentityJson,
   decodeAzureDevOpsRepositoryJson,
-  decodeAzureDevOpsThreadsJson,
+  decodeAzureDevOpsThreadRootCommentIdJson,
   decodeAzureDevOpsViewerJson,
+  partitionAzureDevOpsThreadsJson,
+  type AzureDevOpsIterationChange,
   type AzureDevOpsPullRequestRow,
+  type AzureDevOpsRepositoryApiTarget,
 } from "./azureDevOpsPullRequest.ts";
 import {
   PullRequestProviderError,
@@ -32,20 +59,30 @@ import {
 } from "./PullRequestProvider.ts";
 
 const PROVIDER_KIND = "azure-devops" as const;
-/** The REST version the threads read is pinned to; `az rest` sends no default. */
 const REST_API_VERSION = "7.1";
+// `az devops invoke` parses `--api-version` by stripping `-preview` and calling
+// `float(...)`, so `7.1-preview` works while `7.1-preview.1` throws `ValueError`.
+const CONNECTION_DATA_API_VERSION = "7.1-preview";
 /** A merge waits on Azure settling its branch policies. */
 const MERGE_TIMEOUT_MS = 60_000;
+const ITERATION_CHANGES_PAGE_SIZE = 1_000;
+const MAX_ITERATION_CHANGE_PAGES = 10;
+const ITEMS_BATCH_SIZE = 100;
+// `az devops invoke` prints only the JSON body (not HTTP response headers such
+// as `x-ms-continuationtoken`), so request up to 1,000 commits in one page.
+const MAX_COMMITS_PER_REQUEST = 1_000;
+const PARTIAL_REVIEW_RETRY_TTL_MS = 10 * 60_000;
+const PARTIAL_REVIEW_RETRY_MAX_ENTRIES = 64;
 
 /**
- * Everything Azure DevOps lets a reader do here. `az repos pr` has no diff
- * command and the REST route reports changed files without their contents, so
- * there is no patch to show and the Code tab is hidden rather than empty.
- * Conversation comments are read, posted, and edited through the Azure DevOps
- * REST threads API via `az rest`.
+ * Everything Azure DevOps supports here. Diffs are assembled from iteration
+ * changes and batched Git blobs, and review threads, replies, resolution, and
+ * votes use `az devops invoke` and `az repos pr set-vote` so both Entra ID
+ * (`az login`) and PAT (`az devops login` / `AZURE_DEVOPS_EXT_PAT`) sessions
+ * work uniformly.
  */
 export const AZURE_DEVOPS_PULL_REQUEST_CAPABILITIES: PullRequestCapabilities = {
-  diff: false,
+  diff: true,
   comment: true,
   actions: [
     "merge",
@@ -60,16 +97,19 @@ export const AZURE_DEVOPS_PULL_REQUEST_CAPABILITIES: PullRequestCapabilities = {
   mergeMethods: ["merge", "squash"],
   updateMethods: [],
   reactions: false,
-  // With no patch to show there are no lines to write against, so nothing here
-  // is offered.
-  review: { inlineComment: false, reply: false, resolve: false, verdicts: [] },
+  review: {
+    inlineComment: true,
+    reply: true,
+    resolve: true,
+    verdicts: ["comment", "approve", "request-changes"],
+  },
   // `az repos pr reviewer add` and `remove` name identities, and nothing in
   // `az repos` lists the ones a repository could name: that lives behind the
   // identity and graph APIs, a different service with its own permissions. So
   // the page takes a name here rather than a menu built out of a guess.
   reviewers: { request: true, listCandidates: false },
-  // A new title and description travel on `az repos pr update`, and
-  // conversation comments update via the Azure DevOps REST threads endpoint.
+  // Title and description travel on `az repos pr update`; both conversation
+  // and inline thread comments update via `pullRequestThreadComments`.
   edit: { pullRequest: true, comment: true },
 };
 
@@ -91,6 +131,8 @@ export function classifyAzureDevOpsFailure(detail: string): PullRequestProviderE
     lower.includes("az login") ||
     lower.includes("not logged in") ||
     lower.includes("unauthorized") ||
+    lower.includes("not authorized") ||
+    lower.includes("tf400813") ||
     lower.includes("authentication")
   ) {
     return "unauthenticated";
@@ -137,6 +179,21 @@ function unsupported(operation: string, detail: string) {
       reason: "failed",
       detail,
     }),
+  );
+}
+
+function isBinaryLimitExceededError(error: AzureDevOpsCliModule.AzureDevOpsCliError): boolean {
+  return error.detail.includes(AZURE_DEVOPS_BINARY_LIMIT_EXCEEDED_MARKER);
+}
+
+function isNotFoundCliError(error: AzureDevOpsCliModule.AzureDevOpsCliError): boolean {
+  const lower = error.detail.toLowerCase();
+  return (
+    lower.includes("404") ||
+    lower.includes("not found") ||
+    lower.includes("does not exist") ||
+    lower.includes("tf401174") ||
+    lower.includes("tf401019")
   );
 }
 
@@ -196,7 +253,13 @@ function isReviewerName(value: string): boolean {
   return trimmed.length > 0 && !trimmed.startsWith("-");
 }
 
+const POSITIVE_INT_PATTERN = /^[1-9]\d*$/;
 const AZURE_COMMENT_ID_PATTERN = /^([1-9]\d*):([1-9]\d*)$/;
+
+function parseAzureThreadId(value: string): string | null {
+  const trimmed = value.trim();
+  return POSITIVE_INT_PATTERN.test(trimmed) ? trimmed : null;
+}
 
 function parseAzureCommentId(
   value: string,
@@ -206,6 +269,10 @@ function parseAzureCommentId(
     return null;
   }
   return { threadId: match[1], commentId: match[2] };
+}
+
+function stripLeadingAzureSlash(path: string): string {
+  return path.replace(/^\/+/u, "");
 }
 
 /**
@@ -221,12 +288,58 @@ function repositoryName(repository: string): string {
   return segments.at(-1) ?? repository.trim();
 }
 
+function chunkArray<A>(items: ReadonlyArray<A>, size: number): ReadonlyArray<ReadonlyArray<A>> {
+  const chunks: Array<ReadonlyArray<A>> = [];
+  for (let index = 0; index < items.length; index += size) {
+    chunks.push(items.slice(index, index + size));
+  }
+  return chunks;
+}
+
+interface PartialReviewRetryEntry {
+  readonly expiresAt: number;
+  readonly postedCounts: Map<string, number>;
+}
+
+function resolveDraftSideAndLine(comment: PullRequestReviewCommentDraft): {
+  readonly side: "left" | "right";
+  readonly line: number;
+} {
+  switch (comment.position.kind) {
+    case "added":
+      return { side: "right", line: comment.position.newLine };
+    case "deleted":
+      return { side: "left", line: comment.position.oldLine };
+    case "context":
+      return comment.position.side === "left"
+        ? { side: "left", line: comment.position.oldLine }
+        : { side: "right", line: comment.position.newLine };
+  }
+}
+
 export const make = Effect.fn("makeAzureDevOpsPullRequestProvider")(function* () {
   const azure = yield* AzureDevOpsCli;
 
   // `--detect true` reads the organization, project and repository from the
   // checkout's own remote, which is the only place `az repos` learns all three.
   const detectArgs = ["--detect", "true"] as const;
+
+  // Tracks comments already posted during a partially failed multi-step review
+  // submission so an immediate retry does not duplicate comments that landed.
+  const partialReviewRetries = new Map<string, PartialReviewRetryEntry>();
+
+  const prunePartialRetries = (now: number) => {
+    for (const [key, entry] of partialReviewRetries) {
+      if (entry.expiresAt <= now) {
+        partialReviewRetries.delete(key);
+      }
+    }
+    while (partialReviewRetries.size > PARTIAL_REVIEW_RETRY_MAX_ENTRIES) {
+      const oldestKey = partialReviewRetries.keys().next().value;
+      if (oldestKey === undefined) break;
+      partialReviewRetries.delete(oldestKey);
+    }
+  };
 
   const run = (input: {
     readonly operation: string;
@@ -258,8 +371,67 @@ export const make = Effect.fn("makeAzureDevOpsPullRequestProvider")(function* ()
       }),
     );
 
-  const readViewer = (operation: string, cwd: string) =>
-    run({ operation, cwd, args: ["account", "show", "--query", "user"] }).pipe(
+  const invokeRaw = (input: AzureDevOpsCliModule.AzureDevOpsInvokeInput) =>
+    azure
+      .invoke({
+        apiVersion: REST_API_VERSION,
+        ...input,
+      })
+      .pipe(Effect.mapError((error) => toProviderError(input.operation, error)));
+
+  const invokeRead = <A>(
+    input: AzureDevOpsCliModule.AzureDevOpsInvokeInput & {
+      readonly subject: string;
+      readonly decode: (raw: string) => Result.Result<A, Cause.Cause<Schema.SchemaError>>;
+    },
+  ) =>
+    invokeRaw(input).pipe(
+      Effect.flatMap((output) => {
+        const decoded = input.decode(output.stdout.trim());
+        return Result.isSuccess(decoded)
+          ? Effect.succeed(decoded.success)
+          : Effect.fail(decodeError(input.operation, input.subject, decoded.failure));
+      }),
+    );
+
+  const readViewerFromConnectionData = (operation: string, cwd: string, organizationBase: string) =>
+    invokeRead({
+      operation,
+      subject: "connection data",
+      cwd,
+      organization: organizationBase,
+      area: "Location",
+      resource: "connectionData",
+      apiVersion: CONNECTION_DATA_API_VERSION,
+      method: "GET",
+      decode: decodeAzureDevOpsConnectionDataViewerJson,
+    });
+
+  const readViewer = (
+    operation: string,
+    cwd: string,
+    options?: {
+      readonly host?: string | undefined;
+      readonly organizationBase?: string | null | undefined;
+    },
+  ) => {
+    const resolveFallbackViewer = (fallbackError?: PullRequestProviderError) =>
+      Effect.gen(function* () {
+        const organizationBase =
+          options?.organizationBase ??
+          (yield* azure
+            .getCheckoutOrganization({
+              cwd,
+              ...(options?.host === undefined ? {} : { host: options.host }),
+            })
+            .pipe(Effect.mapError((error) => toProviderError(operation, error))));
+        if (organizationBase === null) {
+          return fallbackError ? yield* Effect.fail(fallbackError) : null;
+        }
+        return yield* readViewerFromConnectionData(operation, cwd, organizationBase);
+      });
+
+    return run({ operation, cwd, args: ["account", "show", "--query", "user"] }).pipe(
       Effect.flatMap((output) => {
         // `--query user` narrows the payload to the account, so it is nested
         // back under the key the decoder reads to keep one shape for the viewer.
@@ -268,7 +440,19 @@ export const make = Effect.fn("makeAzureDevOpsPullRequestProvider")(function* ()
           ? Effect.succeed(decoded.success)
           : Effect.fail(decodeError(operation, "account", decoded.failure));
       }),
+      Effect.flatMap((viewer) =>
+        viewer !== null ? Effect.succeed<string | null>(viewer) : resolveFallbackViewer(),
+      ),
+      Effect.catch((accountError) => {
+        if (accountError.reason === "missing-tool") {
+          return Effect.fail(accountError);
+        }
+        // PAT-authenticated sessions (`az devops login` / `AZURE_DEVOPS_EXT_PAT`)
+        // have no `az login` Entra account; fall back to `_apis/connectionData`.
+        return resolveFallbackViewer(accountError);
+      }),
     );
+  };
 
   const readPullRequest = (
     operation: string,
@@ -340,17 +524,346 @@ export const make = Effect.fn("makeAzureDevOpsPullRequestProvider")(function* ()
       return row;
     });
 
-  const requireThreadsUrl = (operation: string, row: AzureDevOpsPullRequestRow) =>
-    row.threadsUrl === null
+  const requireRepositoryTarget = (operation: string, row: AzureDevOpsPullRequestRow) =>
+    row.repositoryTarget === null
       ? Effect.fail(
           new PullRequestProviderError({
             provider: PROVIDER_KIND,
             operation,
             reason: "failed",
-            detail: "Azure DevOps did not report a thread collection for this pull request.",
+            detail: "Azure DevOps did not report repository coordinates for this pull request.",
           }),
         )
-      : Effect.succeed(row.threadsUrl);
+      : Effect.succeed(row.repositoryTarget);
+
+  const prRouteParameters = (target: AzureDevOpsRepositoryApiTarget, number: number) => ({
+    project: target.project,
+    repositoryId: target.repositoryId,
+    pullRequestId: String(number),
+  });
+
+  const readIterations = (
+    operation: string,
+    cwd: string,
+    target: AzureDevOpsRepositoryApiTarget,
+    number: number,
+  ) =>
+    invokeRead({
+      operation,
+      subject: "pull request iterations",
+      cwd,
+      organization: target.organizationBase,
+      area: "git",
+      resource: "pullRequestIterations",
+      method: "GET",
+      routeParameters: prRouteParameters(target, number),
+      decode: decodeAzureDevOpsIterationsJson,
+    });
+
+  const readIterationChanges = (
+    operation: string,
+    cwd: string,
+    target: AzureDevOpsRepositoryApiTarget,
+    number: number,
+    iterationId: number,
+  ) =>
+    Effect.gen(function* () {
+      const allChanges: AzureDevOpsIterationChange[] = [];
+      let top = ITERATION_CHANGES_PAGE_SIZE;
+      let skip = 0;
+      let truncated = false;
+
+      for (let pageIndex = 0; pageIndex < MAX_ITERATION_CHANGE_PAGES; pageIndex += 1) {
+        const page = yield* invokeRead({
+          operation,
+          subject: "pull request iteration changes",
+          cwd,
+          organization: target.organizationBase,
+          area: "git",
+          resource: "pullRequestIterationChanges",
+          method: "GET",
+          routeParameters: {
+            ...prRouteParameters(target, number),
+            iterationId: String(iterationId),
+          },
+          queryParameters: {
+            $compareTo: "0",
+            $top: String(top),
+            $skip: String(skip),
+          },
+          decode: decodeAzureDevOpsIterationChangesJson,
+        });
+        allChanges.push(...page.changes);
+        if (page.nextSkip <= 0 || page.nextSkip <= skip) {
+          break;
+        }
+        if (pageIndex === MAX_ITERATION_CHANGE_PAGES - 1) {
+          truncated = true;
+          break;
+        }
+        skip = page.nextSkip;
+        top = page.nextTop > 0 ? Math.min(page.nextTop, ITERATION_CHANGES_PAGE_SIZE) : top;
+      }
+
+      return { changes: allChanges, truncated };
+    });
+
+  const resolveMissingBaseObjectIds = (
+    operation: string,
+    cwd: string,
+    target: AzureDevOpsRepositoryApiTarget,
+    commonCommitId: string | null,
+    changes: ReadonlyArray<AzureDevOpsIterationChange>,
+  ) =>
+    Effect.gen(function* () {
+      if (commonCommitId === null) {
+        return changes;
+      }
+      const missingPaths: string[] = [];
+      const seenPaths = new Set<string>();
+      for (const change of changes) {
+        if (change.kind !== "add" && change.oldObjectId === null) {
+          if (!seenPaths.has(change.oldPath)) {
+            seenPaths.add(change.oldPath);
+            missingPaths.push(change.oldPath);
+          }
+        }
+      }
+      if (missingPaths.length === 0) {
+        return changes;
+      }
+
+      const resolvedByPath = new Map<string, string>();
+      for (const batch of chunkArray(missingPaths, ITEMS_BATCH_SIZE)) {
+        const batchMap = yield* invokeRead({
+          operation,
+          subject: "base items batch",
+          cwd,
+          organization: target.organizationBase,
+          area: "git",
+          resource: "itemsBatch",
+          method: "POST",
+          routeParameters: {
+            project: target.project,
+            repositoryId: target.repositoryId,
+          },
+          body: buildAzureDevOpsItemsBatchBody(batch, commonCommitId),
+          decode: decodeAzureDevOpsItemsBatchJson,
+        });
+        for (const [path, objectId] of batchMap) {
+          resolvedByPath.set(path, objectId);
+        }
+      }
+
+      return changes.map((change) => {
+        if (change.kind === "add" || change.oldObjectId !== null) {
+          return change;
+        }
+        const resolved = resolvedByPath.get(change.oldPath) ?? null;
+        return resolved === null ? change : { ...change, oldObjectId: resolved };
+      });
+    });
+
+  const fetchBlobChunkWithBisection = (
+    operation: string,
+    cwd: string,
+    repoTarget: AzureDevOpsRepositoryApiTarget,
+    shas: ReadonlyArray<string>,
+    blobs: Map<string, ExtractedAzureDevOpsBlob>,
+  ): Effect.Effect<void, AzureDevOpsCliModule.AzureDevOpsCliError | PullRequestProviderError> =>
+    Effect.gen(function* () {
+      if (shas.length === 0) {
+        return;
+      }
+      const downloadResult = yield* Effect.result(
+        azure.invokeBinary({
+          operation,
+          cwd,
+          organization: repoTarget.organizationBase,
+          area: "git",
+          resource: "blobs",
+          method: "POST",
+          apiVersion: REST_API_VERSION,
+          routeParameters: {
+            project: repoTarget.project,
+            repositoryId: repoTarget.repositoryId,
+          },
+          body: shas,
+          acceptMediaType: "application/zip",
+          maxBytes: AZURE_DEVOPS_BLOB_ZIP_MAX_BYTES,
+        }),
+      );
+
+      if (Result.isFailure(downloadResult)) {
+        const cliError = downloadResult.failure;
+        if (isBinaryLimitExceededError(cliError)) {
+          if (shas.length > 1) {
+            const mid = Math.floor(shas.length / 2);
+            yield* fetchBlobChunkWithBisection(
+              operation,
+              cwd,
+              repoTarget,
+              shas.slice(0, mid),
+              blobs,
+            );
+            yield* fetchBlobChunkWithBisection(operation, cwd, repoTarget, shas.slice(mid), blobs);
+            return;
+          }
+          // A single blob exceeds the 16 MiB ZIP cap; mark it oversized so all
+          // other files in the pull request still render cleanly.
+          blobs.set(shas[0]!.toLowerCase(), { bytes: Buffer.alloc(0), oversized: true });
+          return;
+        }
+        return yield* Effect.fail(cliError);
+      }
+
+      const extractResult = yield* Effect.result(
+        Effect.tryPromise({
+          try: () => extractAzureDevOpsBlobsFromZip(downloadResult.success, new Set(shas)),
+          catch: (cause): { readonly _tag: "ZipSizeLimit" } | PullRequestProviderError =>
+            cause instanceof AzureDevOpsZipSizeLimitError
+              ? { _tag: "ZipSizeLimit" }
+              : new PullRequestProviderError({
+                  provider: PROVIDER_KIND,
+                  operation,
+                  reason: "failed",
+                  detail:
+                    cause instanceof Error
+                      ? `Could not read Azure DevOps blob archive: ${cause.message}`
+                      : "Could not read Azure DevOps blob archive.",
+                }),
+        }),
+      );
+
+      if (Result.isFailure(extractResult)) {
+        const cause = extractResult.failure;
+        if (cause._tag === "ZipSizeLimit") {
+          if (shas.length > 1) {
+            const mid = Math.floor(shas.length / 2);
+            yield* fetchBlobChunkWithBisection(
+              operation,
+              cwd,
+              repoTarget,
+              shas.slice(0, mid),
+              blobs,
+            );
+            yield* fetchBlobChunkWithBisection(operation, cwd, repoTarget, shas.slice(mid), blobs);
+            return;
+          }
+          blobs.set(shas[0]!.toLowerCase(), { bytes: Buffer.alloc(0), oversized: true });
+          return;
+        }
+        return yield* Effect.fail(cause);
+      }
+
+      for (const [sha, blob] of extractResult.success) {
+        blobs.set(sha, blob);
+      }
+    });
+
+  const fetchBlobList = (
+    operation: string,
+    cwd: string,
+    repoTarget: AzureDevOpsRepositoryApiTarget,
+    shas: ReadonlyArray<string>,
+    blobs: Map<string, ExtractedAzureDevOpsBlob>,
+  ) =>
+    Effect.forEach(
+      chunkArray(shas, AZURE_DEVOPS_BLOB_BATCH_SIZE),
+      (batch) => fetchBlobChunkWithBisection(operation, cwd, repoTarget, batch, blobs),
+      { discard: true },
+    );
+
+  const mapBlobFetchError = (
+    operation: string,
+    error: AzureDevOpsCliModule.AzureDevOpsCliError | PullRequestProviderError,
+  ): PullRequestProviderError =>
+    error._tag === "PullRequestProviderError" ? error : toProviderError(operation, error);
+
+  const fetchDiffBlobs = (
+    operation: string,
+    cwd: string,
+    target: AzureDevOpsRepositoryApiTarget,
+    forkSourceTarget: AzureDevOpsRepositoryApiTarget | null,
+    changes: ReadonlyArray<AzureDevOpsIterationChange>,
+  ) =>
+    Effect.gen(function* () {
+      const blobs = new Map<string, ExtractedAzureDevOpsBlob>();
+      const baseShas = new Set<string>();
+      const headShas = new Set<string>();
+      for (const change of changes) {
+        if (isValidGitBlobSha(change.oldObjectId)) {
+          baseShas.add(change.oldObjectId.toLowerCase());
+        }
+        if (isValidGitBlobSha(change.newObjectId)) {
+          headShas.add(change.newObjectId.toLowerCase());
+        }
+      }
+
+      if (forkSourceTarget === null) {
+        const allShas = Array.from(new Set([...baseShas, ...headShas]));
+        yield* fetchBlobList(operation, cwd, target, allShas, blobs).pipe(
+          Effect.mapError((error) => mapBlobFetchError(operation, error)),
+        );
+        return blobs;
+      }
+
+      // On fork PRs, base blobs always live in the destination repository while
+      // head blobs may only exist in `forkSource.repository`. Fetch them
+      // separately so a missing head blob never fails the base blob batch.
+      yield* fetchBlobList(operation, cwd, target, Array.from(baseShas), blobs).pipe(
+        Effect.mapError((error) => mapBlobFetchError(operation, error)),
+      );
+
+      const headOnlyShas = Array.from(headShas).filter((sha) => !blobs.has(sha));
+      if (headOnlyShas.length === 0) {
+        return blobs;
+      }
+
+      const targetHeadResult = yield* Effect.result(
+        fetchBlobList(operation, cwd, target, headOnlyShas, blobs),
+      );
+      if (Result.isFailure(targetHeadResult)) {
+        const err = targetHeadResult.failure;
+        if (err._tag === "AzureDevOpsCliError" && isNotFoundCliError(err)) {
+          const remaining = headOnlyShas.filter((sha) => !blobs.has(sha));
+          yield* fetchBlobList(operation, cwd, forkSourceTarget, remaining, blobs).pipe(
+            Effect.mapError((forkErr) => mapBlobFetchError(operation, forkErr)),
+          );
+          return blobs;
+        }
+        return yield* Effect.fail(mapBlobFetchError(operation, err));
+      }
+
+      const missingHeadShas = headOnlyShas.filter((sha) => !blobs.has(sha));
+      if (missingHeadShas.length > 0) {
+        yield* fetchBlobList(operation, cwd, forkSourceTarget, missingHeadShas, blobs).pipe(
+          Effect.mapError((forkErr) => mapBlobFetchError(operation, forkErr)),
+        );
+      }
+      return blobs;
+    });
+
+  const readCommits = (
+    operation: string,
+    cwd: string,
+    target: AzureDevOpsRepositoryApiTarget,
+    number: number,
+  ) =>
+    invokeRead({
+      operation,
+      subject: "pull request commits",
+      cwd,
+      organization: target.organizationBase,
+      area: "git",
+      resource: "pullRequestCommits",
+      method: "GET",
+      routeParameters: prRouteParameters(target, number),
+      queryParameters: {
+        $top: String(MAX_COMMITS_PER_REQUEST),
+      },
+      decode: decodeAzureDevOpsCommitsJson,
+    });
 
   const toChangeRequest = (row: AzureDevOpsPullRequestRow): ProviderChangeRequest => ({
     number: row.number,
@@ -361,8 +874,7 @@ export const make = Effect.fn("makeAzureDevOpsPullRequestProvider")(function* ()
     baseBranch: row.baseBranch,
     state: row.state,
     isDraft: row.isDraft,
-    // Azure reports no line counts on a pull request, and with no patch to read
-    // there is nothing to count them from either.
+    // Azure reports no line counts on pull request metadata without reading blobs.
     additions: 0,
     deletions: 0,
     createdAt: row.createdAt,
@@ -377,7 +889,12 @@ export const make = Effect.fn("makeAzureDevOpsPullRequestProvider")(function* ()
     kind: PROVIDER_KIND,
     capabilities: AZURE_DEVOPS_PULL_REQUEST_CAPABILITIES,
 
-    getViewer: (input) => readViewer("getViewer", input.cwd),
+    getViewer: (input) =>
+      readViewer(
+        "getViewer",
+        input.cwd,
+        input.host === undefined ? undefined : { host: input.host },
+      ),
 
     listChangeRequests: (input) =>
       read({
@@ -401,75 +918,150 @@ export const make = Effect.fn("makeAzureDevOpsPullRequestProvider")(function* ()
       }).pipe(Effect.map((rows) => rows.map(toChangeRequest))),
 
     getChangeRequest: (input) =>
-      readPullRequest("detail", input).pipe(
-        Effect.map((row) => ({
+      Effect.gen(function* () {
+        const row = yield* readPullRequest("detail", input);
+        const changedFiles =
+          row.repositoryTarget === null
+            ? 0
+            : yield* Effect.gen(function* () {
+                const iterations = yield* readIterations(
+                  "detail",
+                  input.cwd,
+                  row.repositoryTarget!,
+                  input.number,
+                );
+                const latest = iterations.at(-1);
+                if (!latest) {
+                  return 0;
+                }
+                const { changes } = yield* readIterationChanges(
+                  "detail",
+                  input.cwd,
+                  row.repositoryTarget!,
+                  input.number,
+                  latest.id,
+                );
+                return changes.length;
+              });
+
+        return {
           ...toChangeRequest(row),
           ...(row.headSha === undefined ? {} : { headSha: row.headSha }),
           body: row.body,
-          // Azure reports the files a pull request touches only through a
-          // separate iteration read, which is not worth a request for a count.
-          changedFiles: 0,
+          changedFiles,
           mergeability: row.mergeability,
           mergedAt: row.state === "merged" ? row.closedAt : null,
           closedAt: row.state === "closed" ? row.closedAt : null,
           reviewers: row.reviewers,
           // Azure keeps its build results on branch policies rather than on the
-          // pull request, which `az repos pr` does not reach.
+          // pull request itself (wired in the follow-up automation phase).
           checks: [],
           baseComparison: "unknown" as const,
           behindBy: null,
-        })),
-      ),
+        };
+      }),
 
     getChangeRequestActivity: (input) =>
       Effect.gen(function* () {
-        const [row, viewer] = yield* Effect.all(
+        const row = yield* readPullRequest("activity", input);
+        if (row.repositoryTarget === null) {
+          return {
+            comments: [],
+            commits: [],
+            reviewThreads: [],
+            reactions: [],
+          } satisfies PullRequestActivity;
+        }
+        const target = row.repositoryTarget;
+        const [viewer, iterations, commits] = yield* Effect.all(
           [
-            readPullRequest("activity", input),
-            readViewer("activity", input.cwd).pipe(
-              Effect.catch(() => Effect.succeed<string | null>(null)),
-            ),
+            readViewer("activity", input.cwd, {
+              ...(input.host === undefined ? {} : { host: input.host }),
+              organizationBase: row.organizationBase,
+            }).pipe(Effect.catch(() => Effect.succeed<string | null>(null))),
+            readIterations("activity", input.cwd, target, input.number),
+            readCommits("activity", input.cwd, target, input.number),
           ],
-          { concurrency: 2 },
+          { concurrency: 3 },
         );
-        // A pull request Azure said too little about carries no thread
-        // collection to read, which leaves the conversation empty rather than
-        // failing the read.
-        const comments =
-          row.threadsUrl === null
-            ? []
-            : yield* azure
-                .rest({
-                  operation: "activity",
-                  cwd: input.cwd,
-                  method: "get",
-                  url: `${row.threadsUrl}?api-version=${REST_API_VERSION}`,
-                })
-                .pipe(
-                  Effect.mapError((error) => toProviderError("activity", error)),
-                  Effect.flatMap((output) => {
-                    const decoded = decodeAzureDevOpsThreadsJson(output.stdout.trim(), viewer);
-                    return Result.isSuccess(decoded)
-                      ? Effect.succeed(decoded.success)
-                      : Effect.fail(decodeError("activity", "threads", decoded.failure));
-                  }),
-                  Effect.catch(() => Effect.succeed([])),
-                );
+        const latestIterationId = iterations.at(-1)?.id ?? null;
+        const partitioned = yield* invokeRead({
+          operation: "activity",
+          subject: "threads",
+          cwd: input.cwd,
+          organization: target.organizationBase,
+          area: "git",
+          resource: "pullRequestThreads",
+          method: "GET",
+          routeParameters: prRouteParameters(target, input.number),
+          ...(latestIterationId === null
+            ? {}
+            : {
+                queryParameters: {
+                  $iteration: String(latestIterationId),
+                  $baseIteration: "0",
+                },
+              }),
+          decode: (raw) => partitionAzureDevOpsThreadsJson(raw, viewer),
+        });
 
         return {
-          comments,
-          // Azure lists a pull request's commits behind an iteration read, which
-          // `az repos pr` does not reach.
-          commits: [],
-          reviewThreads: [],
+          comments: partitioned.comments,
+          commits,
+          reviewThreads: partitioned.reviewThreads,
           reactions: [],
         } satisfies PullRequestActivity;
       }),
 
-    // Never called: `capabilities.diff` is false, and the service refuses a diff
-    // without it. These exist because every provider answers the whole port.
-    getDiff: () =>
-      unsupported("getDiff", "Azure DevOps cannot produce a patch for a pull request."),
+    getDiff: (input) =>
+      Effect.gen(function* () {
+        const row = yield* readPullRequest("diff", input);
+        const target = yield* requireRepositoryTarget("diff", row);
+        const iterations = yield* readIterations("diff", input.cwd, target, input.number);
+        const latest = iterations.at(-1);
+        if (!latest) {
+          return {
+            patch: "",
+            truncated: false,
+            ...(row.headSha === undefined ? {} : { headSha: row.headSha }),
+          };
+        }
+        const headSha = latest.sourceCommitId ?? row.headSha;
+        const { changes: rawChanges, truncated } = yield* readIterationChanges(
+          "diff",
+          input.cwd,
+          target,
+          input.number,
+          latest.id,
+        );
+        if (rawChanges.length === 0) {
+          return {
+            patch: "",
+            truncated,
+            ...(headSha === undefined ? {} : { headSha }),
+          };
+        }
+        const changes = yield* resolveMissingBaseObjectIds(
+          "diff",
+          input.cwd,
+          target,
+          latest.commonCommitId,
+          rawChanges,
+        );
+        const blobs = yield* fetchDiffBlobs(
+          "diff",
+          input.cwd,
+          target,
+          row.forkSourceTarget,
+          changes,
+        );
+        return buildAzureDevOpsUnifiedDiff({
+          changes,
+          blobs,
+          truncated,
+          ...(headSha === undefined ? {} : { headSha }),
+        });
+      }),
 
     runAction: (input) =>
       run({
@@ -490,36 +1082,303 @@ export const make = Effect.fn("makeAzureDevOpsPullRequestProvider")(function* ()
     comment: (input) =>
       Effect.gen(function* () {
         const row = yield* readPullRequest("comment", input);
-        const threadsUrl = yield* requireThreadsUrl("comment", row);
-        yield* azure
-          .rest({
-            operation: "comment",
-            cwd: input.cwd,
-            method: "post",
-            url: `${threadsUrl}?api-version=${REST_API_VERSION}`,
-            body: {
-              comments: [
-                {
-                  parentCommentId: 0,
-                  content: input.body,
-                  commentType: 1,
-                },
-              ],
-              status: 1,
-            },
-          })
-          .pipe(Effect.mapError((error) => toProviderError("comment", error)));
+        const target = yield* requireRepositoryTarget("comment", row);
+        yield* invokeRaw({
+          operation: "comment",
+          cwd: input.cwd,
+          organization: target.organizationBase,
+          area: "git",
+          resource: "pullRequestThreads",
+          method: "POST",
+          routeParameters: prRouteParameters(target, input.number),
+          body: buildAzureDevOpsConversationThreadBody(input.body),
+        });
         return { url: null };
       }),
 
-    submitReview: () =>
-      unsupported("submitReview", "Azure DevOps reviews cannot be written from here yet."),
+    submitReview: (input) =>
+      Effect.gen(function* () {
+        const row = yield* readPullRequest("submitReview", input);
+        const target = yield* requireRepositoryTarget("submitReview", row);
 
-    replyToThread: () =>
-      unsupported("replyToThread", "Azure DevOps reviews cannot be written from here yet."),
+        const plannedInline: Array<{
+          readonly fingerprint: string;
+          readonly payload: ReturnType<typeof buildAzureDevOpsInlineReviewThreadBody>;
+        }> = [];
+        let iterationIdForLedger = 0;
 
-    setThreadResolution: () =>
-      unsupported("setThreadResolution", "Azure DevOps reviews cannot be written from here yet."),
+        // Pre-validate every inline comment anchor and pin it to the exact
+        // reviewed iteration BEFORE sending any write request.
+        if (input.comments.length > 0) {
+          const expectedCommit = input.commitId?.trim().toLowerCase() ?? "";
+          if (expectedCommit.length === 0) {
+            return yield* Effect.fail(
+              new PullRequestProviderError({
+                provider: PROVIDER_KIND,
+                operation: "submitReview",
+                reason: "failed",
+                detail:
+                  "Inline comments require the reviewed commit SHA. Refresh the diff before posting inline comments.",
+              }),
+            );
+          }
+          const iterations = yield* readIterations("submitReview", input.cwd, target, input.number);
+          const targetIteration = iterations
+            .toReversed()
+            .find((iteration) => iteration.sourceCommitId?.toLowerCase() === expectedCommit);
+
+          if (!targetIteration) {
+            return yield* Effect.fail(
+              new PullRequestProviderError({
+                provider: PROVIDER_KIND,
+                operation: "submitReview",
+                reason: "failed",
+                detail:
+                  "The pull request changed since you opened the diff. Refresh the diff before posting inline comments.",
+              }),
+            );
+          }
+
+          iterationIdForLedger = targetIteration.id;
+          const { changes } = yield* readIterationChanges(
+            "submitReview",
+            input.cwd,
+            target,
+            input.number,
+            targetIteration.id,
+          );
+          const byPath = new Map<string, AzureDevOpsIterationChange>();
+          const byOldPath = new Map<string, AzureDevOpsIterationChange>();
+          for (const change of changes) {
+            byPath.set(change.path, change);
+            byOldPath.set(change.oldPath, change);
+          }
+
+          for (const comment of input.comments) {
+            const normPath = stripLeadingAzureSlash(comment.path);
+            const normOldPath = comment.oldPath ? stripLeadingAzureSlash(comment.oldPath) : null;
+            const matched =
+              byPath.get(normPath) ??
+              (normOldPath ? byOldPath.get(normOldPath) : undefined) ??
+              byOldPath.get(normPath);
+            if (!matched || matched.changeTrackingId === null) {
+              return yield* Effect.fail(
+                new PullRequestProviderError({
+                  provider: PROVIDER_KIND,
+                  operation: "submitReview",
+                  reason: "failed",
+                  detail: `Could not anchor inline comment on ${normPath} to the reviewed pull request iteration. Refresh the diff and try again.`,
+                }),
+              );
+            }
+            const { side, line } = resolveDraftSideAndLine(comment);
+            plannedInline.push({
+              fingerprint: `inline:${matched.path}:${side}:${line}:${comment.body}`,
+              payload: buildAzureDevOpsInlineReviewThreadBody({
+                content: comment.body,
+                filePath: matched.azurePath,
+                side,
+                line,
+                changeTrackingId: matched.changeTrackingId,
+                iterationId: targetIteration.id,
+              }),
+            });
+          }
+        }
+
+        const now = Date.now();
+        prunePartialRetries(now);
+        // Scope retry deduplication to the exact logical submission so separate
+        // reviews never skip intentional comments or clear an unrelated failed retry.
+        const submissionHash = createHash("sha256");
+        submissionHash.update(input.verdict);
+        submissionHash.update("\0");
+        submissionHash.update(input.body);
+        for (const planned of plannedInline) {
+          submissionHash.update("\0");
+          submissionHash.update(planned.fingerprint);
+        }
+        const submissionDigest = submissionHash.digest("hex");
+        const retryKey = `${target.organizationBase}|${target.project}|${target.repositoryId}|${input.number}|${iterationIdForLedger}|${submissionDigest}`;
+        const existingRetry = partialReviewRetries.get(retryKey);
+        const remainingSkips = new Map<string, number>(existingRetry?.postedCounts ?? []);
+        const postedThisSession = new Map<string, number>(existingRetry?.postedCounts ?? []);
+        let postedCountThisAttempt = 0;
+
+        const recordPosted = (fingerprint: string) => {
+          postedThisSession.set(fingerprint, (postedThisSession.get(fingerprint) ?? 0) + 1);
+          postedCountThisAttempt += 1;
+        };
+
+        const shouldSkipAsAlreadyPosted = (fingerprint: string): boolean => {
+          const remaining = remainingSkips.get(fingerprint) ?? 0;
+          if (remaining > 0) {
+            remainingSkips.set(fingerprint, remaining - 1);
+            return true;
+          }
+          return false;
+        };
+
+        const persistRetryAndFail = (error: PullRequestProviderError) => {
+          if (postedThisSession.size > 0) {
+            partialReviewRetries.set(retryKey, {
+              expiresAt: Date.now() + PARTIAL_REVIEW_RETRY_TTL_MS,
+              postedCounts: postedThisSession,
+            });
+            prunePartialRetries(Date.now());
+          }
+          if (postedCountThisAttempt > 0) {
+            return Effect.fail(
+              new PullRequestProviderError({
+                provider: PROVIDER_KIND,
+                operation: "submitReview",
+                reason: error.reason,
+                detail: `Posted ${postedCountThisAttempt} comment${postedCountThisAttempt === 1 ? "" : "s"} before failing: ${error.detail}`,
+              }),
+            );
+          }
+          return Effect.fail(error);
+        };
+
+        // Azure DevOps has no pending review container, so a review is sent as
+        // inline threads, then summary thread, then vote last so a partial
+        // failure never leaves an approval or change-request vote standing.
+        for (const planned of plannedInline) {
+          if (shouldSkipAsAlreadyPosted(planned.fingerprint)) {
+            continue;
+          }
+          const res = yield* Effect.result(
+            invokeRaw({
+              operation: "submitReview",
+              cwd: input.cwd,
+              organization: target.organizationBase,
+              area: "git",
+              resource: "pullRequestThreads",
+              method: "POST",
+              routeParameters: prRouteParameters(target, input.number),
+              body: planned.payload,
+            }),
+          );
+          if (Result.isFailure(res)) {
+            return yield* persistRetryAndFail(res.failure);
+          }
+          recordPosted(planned.fingerprint);
+        }
+
+        const trimmedBody = input.body.trim();
+        if (trimmedBody.length > 0) {
+          const summaryFingerprint = `summary:${input.body}`;
+          if (!shouldSkipAsAlreadyPosted(summaryFingerprint)) {
+            const res = yield* Effect.result(
+              invokeRaw({
+                operation: "submitReview",
+                cwd: input.cwd,
+                organization: target.organizationBase,
+                area: "git",
+                resource: "pullRequestThreads",
+                method: "POST",
+                routeParameters: prRouteParameters(target, input.number),
+                body: buildAzureDevOpsConversationThreadBody(input.body),
+              }),
+            );
+            if (Result.isFailure(res)) {
+              return yield* persistRetryAndFail(res.failure);
+            }
+            recordPosted(summaryFingerprint);
+          }
+        }
+
+        if (input.verdict === "approve" || input.verdict === "request-changes") {
+          const vote = input.verdict === "approve" ? "approve" : "wait-for-author";
+          const res = yield* Effect.result(
+            run({
+              operation: "submitReview",
+              cwd: input.cwd,
+              args: [
+                "repos",
+                "pr",
+                "set-vote",
+                ...detectArgs,
+                "--id",
+                String(input.number),
+                "--vote",
+                vote,
+              ],
+            }),
+          );
+          if (Result.isFailure(res)) {
+            return yield* persistRetryAndFail(res.failure);
+          }
+        }
+
+        partialReviewRetries.delete(retryKey);
+        return { url: null };
+      }),
+
+    replyToThread: (input) => {
+      const threadId = parseAzureThreadId(input.threadId);
+      if (threadId === null) {
+        return unsupported("replyToThread", "Azure DevOps thread id must be a positive integer.");
+      }
+      return Effect.gen(function* () {
+        const row = yield* readPullRequest("replyToThread", input);
+        const target = yield* requireRepositoryTarget("replyToThread", row);
+        const parentCommentId = yield* invokeRead({
+          operation: "replyToThread",
+          subject: "thread",
+          cwd: input.cwd,
+          organization: target.organizationBase,
+          area: "git",
+          resource: "pullRequestThreads",
+          method: "GET",
+          routeParameters: {
+            ...prRouteParameters(target, input.number),
+            threadId,
+          },
+          decode: decodeAzureDevOpsThreadRootCommentIdJson,
+        });
+        yield* invokeRaw({
+          operation: "replyToThread",
+          cwd: input.cwd,
+          organization: target.organizationBase,
+          area: "git",
+          resource: "pullRequestThreadComments",
+          method: "POST",
+          routeParameters: {
+            ...prRouteParameters(target, input.number),
+            threadId,
+          },
+          body: buildAzureDevOpsThreadReplyBody(input.body, parentCommentId),
+        });
+      });
+    },
+
+    setThreadResolution: (input) => {
+      const threadId = parseAzureThreadId(input.threadId);
+      if (threadId === null) {
+        return unsupported(
+          "setThreadResolution",
+          "Azure DevOps thread id must be a positive integer.",
+        );
+      }
+      return Effect.gen(function* () {
+        const row = yield* readPullRequest("setThreadResolution", input);
+        const target = yield* requireRepositoryTarget("setThreadResolution", row);
+        yield* invokeRaw({
+          operation: "setThreadResolution",
+          cwd: input.cwd,
+          organization: target.organizationBase,
+          area: "git",
+          resource: "pullRequestThreads",
+          method: "PATCH",
+          routeParameters: {
+            ...prRouteParameters(target, input.number),
+            threadId,
+          },
+          body: buildAzureDevOpsThreadResolutionBody(input.resolved),
+        });
+      });
+    },
 
     setReaction: () => unsupported("setReaction", "Azure DevOps does not support reactions."),
 
@@ -543,12 +1402,6 @@ export const make = Effect.fn("makeAzureDevOpsPullRequestProvider")(function* ()
       }).pipe(Effect.asVoid),
 
     updateComment: (input) => {
-      if (input.kind !== "issue-comment") {
-        return unsupported(
-          "updateComment",
-          "Azure DevOps only supports editing conversation comments.",
-        );
-      }
       const parsedId = parseAzureCommentId(input.commentId);
       if (parsedId === null) {
         return unsupported(
@@ -558,16 +1411,21 @@ export const make = Effect.fn("makeAzureDevOpsPullRequestProvider")(function* ()
       }
       return Effect.gen(function* () {
         const row = yield* readPullRequest("updateComment", input);
-        const threadsUrl = yield* requireThreadsUrl("updateComment", row);
-        yield* azure
-          .rest({
-            operation: "updateComment",
-            cwd: input.cwd,
-            method: "patch",
-            url: `${threadsUrl}/${parsedId.threadId}/comments/${parsedId.commentId}?api-version=${REST_API_VERSION}`,
-            body: { content: input.body },
-          })
-          .pipe(Effect.mapError((error) => toProviderError("updateComment", error)));
+        const target = yield* requireRepositoryTarget("updateComment", row);
+        yield* invokeRaw({
+          operation: "updateComment",
+          cwd: input.cwd,
+          organization: target.organizationBase,
+          area: "git",
+          resource: "pullRequestThreadComments",
+          method: "PATCH",
+          routeParameters: {
+            ...prRouteParameters(target, input.number),
+            threadId: parsedId.threadId,
+            commentId: parsedId.commentId,
+          },
+          body: { content: input.body },
+        });
       });
     },
 
