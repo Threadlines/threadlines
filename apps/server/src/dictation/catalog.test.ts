@@ -5,8 +5,10 @@ import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 
 import {
+  DICTATION_MODELS,
   DICTATION_RUNTIME_VERSION,
   dictationModel,
+  modelFileUrl,
   modelIsReady,
   resolveRuntimePackage,
 } from "./catalog.ts";
@@ -32,6 +34,20 @@ it.layer(NodeServices.layer)("dictation catalog", (it) => {
       }
       assert.isNull(resolveRuntimePackage("linux", "ia32"));
       assert.isNull(resolveRuntimePackage("freebsd", "x64"));
+    }),
+  );
+
+  it.effect("pins every model file url to a full Hugging Face commit revision", () =>
+    Effect.sync(() => {
+      for (const entry of DICTATION_MODELS) {
+        assert.match(entry.hfRevision, /^[0-9a-f]{40}$/, entry.id);
+        for (const file of entry.files) {
+          assert.equal(
+            modelFileUrl(entry, file),
+            `https://huggingface.co/${entry.hfRepo}/resolve/${entry.hfRevision}/${file.name}`,
+          );
+        }
+      }
     }),
   );
 

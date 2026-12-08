@@ -243,7 +243,7 @@ export const ComposerDictationControl = memo(function ComposerDictationControl(
               <p className="text-destructive-foreground text-xs leading-snug">{downloadError}</p>
             ) : null}
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <Button
               type="button"
               size="xs"
