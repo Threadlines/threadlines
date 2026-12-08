@@ -704,4 +704,95 @@ describe("GitHubIssueProvider", () => {
         ]);
       }).pipe(Effect.provide(layer)),
   );
+
+  it.effect(
+    "still queries local workspace containers with cached openIssueCount 0 when listed in alwaysIncludeContainers",
+    () =>
+      Effect.gen(function* () {
+        const queriedRepos: string[] = [];
+        mockExecute.mockImplementation((input) => {
+          if (input.args[0] === "auth" && input.args[1] === "token") {
+            return Effect.succeed(processOutput("gho_token\n"));
+          }
+          const payload = JSON.parse(input.stdin ?? "{}") as {
+            variables?: Record<string, unknown>;
+          };
+          const vars = payload.variables ?? {};
+          const data: Record<string, unknown> = {};
+          for (let i = 0; i < 20; i += 1) {
+            const owner = vars[`o${i}`];
+            const name = vars[`n${i}`];
+            if (typeof owner === "string" && typeof name === "string") {
+              const slug = `${owner}/${name}`;
+              queriedRepos.push(slug);
+              data[`r${i}`] = {
+                nameWithOwner: slug,
+                url: `https://github.com/${slug}`,
+                sshUrl: `git@github.com:${slug}.git`,
+                viewerPermission: "ADMIN",
+                issues: {
+                  pageInfo: { hasNextPage: false, endCursor: null },
+                  nodes:
+                    slug === "acme/repo-0"
+                      ? [
+                          {
+                            id: "I_NEW",
+                            number: 1,
+                            title: "Brand new issue",
+                            url: "https://github.com/acme/repo-0/issues/1",
+                            state: "OPEN",
+                            stateReason: null,
+                            createdAt: "2026-12-08T01:00:00Z",
+                            updatedAt: "2026-12-08T01:00:00Z",
+                            closedAt: null,
+                            author: { login: "alice", avatarUrl: null, __typename: "User" },
+                            assignees: { nodes: [] },
+                            labels: { nodes: [] },
+                            comments: { totalCount: 0 },
+                          },
+                        ]
+                      : [],
+                },
+              };
+            }
+          }
+          return Effect.succeed(processOutput(JSON.stringify({ data })));
+        });
+
+        const containers = Array.from({ length: 14 }, (_, idx) => ({
+          provider: "github" as const,
+          host: "github.com",
+          container: `acme/repo-${idx}`,
+          account: "will",
+          label: `acme/repo-${idx}`,
+          openIssueCount: 0,
+          viewerWriteAccess: "allowed" as const,
+          repositories: [
+            {
+              repository: `acme/repo-${idx}`,
+              httpsUrl: `https://github.com/acme/repo-${idx}.git`,
+              sshUrl: `git@github.com:acme/repo-${idx}.git`,
+            },
+          ],
+        }));
+
+        const provider = yield* GitHubIssueProvider.make();
+        const page = yield* provider.listIssues({
+          cwd: "/tmp",
+          host: "github.com",
+          account: "will",
+          scope: "maintained",
+          state: "open",
+          sort: "updated",
+          limit: 20,
+          maintainedContainers: containers,
+          alwaysIncludeContainers: ["acme/repo-0"],
+        });
+
+        expect(queriedRepos).toEqual(["acme/repo-0"]);
+        expect(page.items.map((item) => `${item.container}#${item.number}`)).toEqual([
+          "acme/repo-0#1",
+        ]);
+      }).pipe(Effect.provide(layer)),
+  );
 });

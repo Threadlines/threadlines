@@ -626,6 +626,9 @@ export const make = Effect.fn("makeIssueService")(function* () {
           if (!desc || !provider) {
             return Effect.succeed({ items: [], nextCursor: null });
           }
+          const workspaceContainers = desc.maintainedContainers
+            .filter((container) => enrichContainer(container, workspace).inWorkspace)
+            .map((container) => container.container);
           return provider
             .listIssues({
               cwd: config.cwd,
@@ -634,6 +637,9 @@ export const make = Effect.fn("makeIssueService")(function* () {
               scope: session.input.scope,
               state: session.input.state,
               maintainedContainers: desc.maintainedContainers,
+              ...(workspaceContainers.length > 0
+                ? { alwaysIncludeContainers: workspaceContainers }
+                : {}),
               ...(session.input.container ? { container: session.input.container } : {}),
               ...(session.input.query ? { query: session.input.query } : {}),
               ...(session.input.labels ? { labels: session.input.labels } : {}),
@@ -811,6 +817,9 @@ export const make = Effect.fn("makeIssueService")(function* () {
         if (!desc || !provider) {
           return Effect.succeed({ items: [], nextCursor: null });
         }
+        const workspaceContainers = desc.maintainedContainers
+          .filter((container) => enrichContainer(container, workspace).inWorkspace)
+          .map((container) => container.container);
         return provider
           .listIssues({
             cwd: config.cwd,
@@ -819,6 +828,9 @@ export const make = Effect.fn("makeIssueService")(function* () {
             scope: input.scope,
             state: input.state,
             maintainedContainers: desc.maintainedContainers,
+            ...(workspaceContainers.length > 0
+              ? { alwaysIncludeContainers: workspaceContainers }
+              : {}),
             ...(input.container ? { container: input.container } : {}),
             ...(input.query ? { query: input.query } : {}),
             ...(input.labels ? { labels: input.labels } : {}),

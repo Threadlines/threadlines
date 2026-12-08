@@ -2,8 +2,10 @@ import "../../index.css";
 
 import {
   EnvironmentId,
+  ProjectId,
   type EnvironmentApi,
   type ExecutionEnvironmentDescriptor,
+  type IssueListResult,
 } from "@threadlines/contracts";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
@@ -25,6 +27,11 @@ import {
   resetSavedEnvironmentRuntimeStoreForTests,
   useSavedEnvironmentRuntimeStore,
 } from "../../environments/runtime";
+import {
+  __resetIssuesUnreadStoreForTests,
+  useIssuesUnreadStore,
+  workspaceIssueContainerKey,
+} from "../../lib/issuesUnreadStore";
 import { useScheduledTasksStore } from "../../lib/scheduledTasksState";
 import { AppAtomRegistryProvider, resetAppAtomRegistryForTests } from "../../rpc/atomRegistry";
 import { useStore } from "../../store";
@@ -57,13 +64,39 @@ async function waitForProductionStyles(): Promise<void> {
   );
 }
 
-function seedEnvironment(issuesListMock: ReturnType<typeof vi.fn>) {
+function seedEnvironment(
+  issuesListMock: ReturnType<typeof vi.fn>,
+  options?: { readonly includeGitHubWorkspaceProject?: boolean },
+) {
+  const projectId = ProjectId.make("proj-threadlines");
+  const hasProject = options?.includeGitHubWorkspaceProject === true;
   useStore.setState({
     activeEnvironmentId: ENVIRONMENT_ID,
     environmentStateById: {
       [ENVIRONMENT_ID]: {
-        projectIds: [],
-        projectById: {},
+        projectIds: hasProject ? [projectId] : [],
+        projectById: hasProject
+          ? {
+              [projectId]: {
+                id: projectId,
+                environmentId: ENVIRONMENT_ID,
+                name: "threadlines",
+                cwd: "/repo/threadlines",
+                kind: "workspace",
+                repositoryIdentity: {
+                  provider: "github",
+                  host: "github.com",
+                  owner: "Threadlines",
+                  name: "threadlines",
+                  nameWithOwner: "Threadlines/threadlines",
+                  canonicalKey: "github:github.com/threadlines/threadlines",
+                  rootPath: "/repo/threadlines",
+                },
+                defaultModelSelection: null,
+                scripts: [],
+              },
+            }
+          : {},
         threadIds: [],
         threadIdsByProjectId: {},
         threadShellById: {},
@@ -98,7 +131,11 @@ function seedEnvironment(issuesListMock: ReturnType<typeof vi.fn>) {
   });
   __setEnvironmentApiOverrideForTests(ENVIRONMENT_ID, {
     pullRequests: {
-      list: vi.fn(async () => ({ entries: [], failures: [], viewer: null })),
+      list: vi.fn(async () => ({
+        entries: [],
+        errors: [],
+        fetchedAt: "2026-12-08T00:00:00Z",
+      })),
     },
     issues: {
       list: issuesListMock,
@@ -108,6 +145,7 @@ function seedEnvironment(issuesListMock: ReturnType<typeof vi.fn>) {
 
 beforeEach(() => {
   resetAppAtomRegistryForTests();
+  __resetIssuesUnreadStoreForTests();
 });
 
 afterEach(async () => {
@@ -115,10 +153,11 @@ afterEach(async () => {
   __resetEnvironmentApiOverridesForTests();
   resetSavedEnvironmentRuntimeStoreForTests();
   resetAppAtomRegistryForTests();
+  __resetIssuesUnreadStoreForTests();
 });
 
 describe("NavigationRail and SidebarDestinationRow", () => {
-  it("renders Issues beside Pull Requests on desktop without background polling or a rail badge", async () => {
+  it("renders Issues beside Pull Requests without polling when no eligible workspace repo exists", async () => {
     const issuesListMock = vi.fn();
     seedEnvironment(issuesListMock);
     await waitForProductionStyles();
@@ -225,5 +264,165 @@ describe("NavigationRail and SidebarDestinationRow", () => {
         expect(overlaps).toBe(false);
       }
     }
+  });
+
+  it("shows an unread dot on desktop rail and phone drawer for new local workspace issue activity and clears on visiting Issues", async () => {
+    const seenKey = workspaceIssueContainerKey(ENVIRONMENT_ID, {
+      provider: "github",
+      host: "github.com",
+      container: "Threadlines/threadlines",
+    });
+    useIssuesUnreadStore
+      .getState()
+      .observeWorkspaceActivity(
+        new Map([
+          [
+            seenKey,
+            { floorAt: "", entries: [{ number: 1200, updatedAt: "2026-12-07T10:00:00Z" }] },
+          ],
+        ]),
+        {
+          markAllSeen: true,
+        },
+      );
+
+    const listResult: IssueListResult = {
+      entries: [
+        {
+          provider: "github",
+          host: "github.com",
+          container: "Threadlines/threadlines",
+          account: "badcuban",
+          number: 1255,
+          title: "New workspace issue",
+          url: "https://github.com/Threadlines/threadlines/issues/1255",
+          state: "open",
+          stateReason: null,
+          author: { login: "alice", isBot: false, avatarUrl: null },
+          assignees: [],
+          labels: [],
+          commentCount: 0,
+          createdAt: "2026-12-08T01:00:00Z",
+          updatedAt: "2026-12-08T01:00:00Z",
+          closedAt: null,
+          viewerIsAuthor: false,
+          viewerIsAssigned: false,
+          viewerWriteAccess: "allowed",
+          repositories: [
+            {
+              repository: "Threadlines/threadlines",
+              httpsUrl: "https://github.com/Threadlines/threadlines.git",
+              sshUrl: "git@github.com:Threadlines/threadlines.git",
+            },
+          ],
+          inWorkspace: true,
+        },
+      ],
+      containers: [
+        {
+          provider: "github",
+          host: "github.com",
+          container: "Threadlines/threadlines",
+          account: "badcuban",
+          label: "Threadlines/threadlines",
+          openIssueCount: 1,
+          viewerWriteAccess: "allowed",
+          repositories: [
+            {
+              repository: "Threadlines/threadlines",
+              httpsUrl: "https://github.com/Threadlines/threadlines.git",
+              sshUrl: "git@github.com:Threadlines/threadlines.git",
+            },
+          ],
+          inWorkspace: true,
+        },
+      ],
+      hosts: [
+        {
+          provider: "github",
+          host: "github.com",
+          account: "badcuban",
+          status: "ready",
+          detail: null,
+        },
+      ],
+      nextCursor: null,
+      hasMore: false,
+      errors: [],
+    };
+    const issuesListMock = vi.fn(async () => listResult);
+    seedEnvironment(issuesListMock, { includeGitHubWorkspaceProject: true });
+    await waitForProductionStyles();
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const rootRoute = createRootRoute({
+      component: () => (
+        <SidebarProvider defaultOpen>
+          <div className="flex items-start gap-4">
+            <NavigationRail />
+            <div style={{ width: "288px" }}>
+              <SidebarDestinationRow />
+            </div>
+          </div>
+        </SidebarProvider>
+      ),
+    });
+    const indexRoute = createRoute({ getParentRoute: () => rootRoute, path: "/" });
+    const issuesRoute = createRoute({ getParentRoute: () => rootRoute, path: "/issues" });
+    const router = createRouter({
+      routeTree: rootRoute.addChildren([indexRoute, issuesRoute]),
+      history: createMemoryHistory({ initialEntries: ["/"] }),
+    });
+    await router.load();
+
+    await render(
+      <AppAtomRegistryProvider>
+        <QueryClientProvider client={queryClient}>
+          <RouterProvider router={router} />
+        </QueryClientProvider>
+      </AppAtomRegistryProvider>,
+    );
+
+    await vi.waitFor(() => {
+      expect(issuesListMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          scope: "maintained",
+          state: "open",
+          workspaceOnly: true,
+        }),
+      );
+      const issuesButtons = document.querySelectorAll('[data-testid="rail-issues"]');
+      expect(issuesButtons.length).toBe(2);
+      for (const btn of issuesButtons) {
+        expect(btn.querySelector('[data-testid="rail-unread-dot"]')).not.toBeNull();
+        expect(btn.querySelector('[data-testid="rail-needs-you-badge"]')).toBeNull();
+      }
+    });
+
+    // Navigating to /issues clears the unread dot and advances the watermark.
+    await router.navigate({
+      to: "/issues",
+      search: { scope: "maintained", state: "open" },
+    });
+    await vi.waitFor(() => {
+      const issuesButtons = document.querySelectorAll('[data-testid="rail-issues"]');
+      for (const btn of issuesButtons) {
+        expect(btn.querySelector('[data-testid="rail-unread-dot"]')).toBeNull();
+      }
+      expect(useIssuesUnreadStore.getState().seenByKey[seenKey]).toEqual({
+        at: "2026-12-08T01:00:00Z",
+        numbers: [1255],
+      });
+    });
+
+    // Returning to / keeps the dot cleared until newer activity arrives.
+    await router.navigate({ to: "/" });
+    await vi.waitFor(() => {
+      const issuesButtons = document.querySelectorAll('[data-testid="rail-issues"]');
+      for (const btn of issuesButtons) {
+        expect(btn.querySelector('[data-testid="rail-unread-dot"]')).toBeNull();
+      }
+    });
+    await queryClient.cancelQueries();
   });
 });
