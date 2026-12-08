@@ -79,8 +79,11 @@ import {
   readAntigravitySwarmState,
 } from "../antigravity/AntigravitySwarmBoard.ts";
 import {
+  type AntigravityAutoReview,
+  extractAntigravityAutoReview,
   normalizeAntigravitySessionUpdate,
   normalizeAntigravityToolCall,
+  readAntigravityAutoReview,
 } from "../antigravity/AntigravityToolCalls.ts";
 import { antigravityTurnBehavior } from "../antigravity/AntigravityTurns.ts";
 import {
@@ -144,6 +147,8 @@ import type {
   AcpElicitationFormResponse,
   AcpElicitationQuestions,
   AcpModelOptions,
+  AcpPermissionRequestMetadata,
+  AcpPermissionRequestMetadataOptions,
   AcpProviderDescriptor,
   AcpProviderProbeOutcome,
   AcpThreadGoals,
@@ -962,6 +967,119 @@ function antigravityOptionWarning(option: EffectAcpSchema.PermissionOption): str
   return text.length > 0 ? `${text.slice(0, 500)}.` : undefined;
 }
 
+const STRICT_AUTO_REVIEW_SESSION_TRIGGERS = new Set([
+  "force_ask_hook",
+  "secure_mode",
+  "cross_project_isolation",
+  "effective_grant",
+]);
+
+const STRICT_AUTO_REVIEW_IMPLICIT_TRIGGERS = new Set([
+  "force_ask_hook",
+  "secure_mode",
+  "effective_grant",
+]);
+
+function formatAntigravityModeLabel(mode: string): string {
+  switch (mode.toLowerCase()) {
+    case "auto":
+      return "Auto mode";
+    case "accept-edits":
+      return "Auto-accept edits";
+    case "default":
+      return "Supervised mode";
+    default:
+      return `${mode} mode`;
+  }
+}
+
+function appendSentencePeriod(text: string): string {
+  return /[.!?]$/u.test(text) ? text : `${text}.`;
+}
+
+function formatAutoReviewReason(autoReview: AntigravityAutoReview): string | undefined {
+  const modeLower = autoReview.mode.toLowerCase();
+  const modeLabel = formatAntigravityModeLabel(autoReview.mode);
+  const trigger = autoReview.trigger;
+  const detail = trigger?.detail;
+  const withDetail = (lead: string) =>
+    detail !== undefined ? appendSentencePeriod(`${lead}: ${detail}`) : appendSentencePeriod(lead);
+
+  if (trigger === undefined) {
+    return modeLower === "default" ? undefined : `Escalated from ${modeLabel}.`;
+  }
+
+  switch (trigger.type) {
+    case "force_ask_hook":
+      return withDetail("Required by a force_ask hook");
+    case "secure_mode":
+      return withDetail("Required by Secure mode");
+    case "cross_project_isolation":
+      return withDetail("Targets a path outside this project");
+    case "effective_grant":
+      return withDetail("Matched a permission rule");
+    case "default_grant":
+      if (modeLower === "default" && detail === undefined) return undefined;
+      return modeLower === "default"
+        ? withDetail("Requires approval in Supervised mode")
+        : withDetail(`Not auto-approved in ${modeLabel}`);
+    case "default_fallback":
+      if (modeLower === "default" && detail === undefined) return undefined;
+      return modeLower === "default"
+        ? withDetail("Requires approval in Supervised mode")
+        : withDetail(`Escalated from ${modeLabel}`);
+    default: {
+      const triggerLabel = trigger.type.replace(/[_-]+/gu, " ").trim();
+      return withDetail(
+        triggerLabel.length > 0 ? `Escalated by ${triggerLabel}` : `Escalated from ${modeLabel}`,
+      );
+    }
+  }
+}
+
+/**
+ * Extracts approval card metadata from Antigravity's `_meta.antigravity.autoReview`
+ * escalation payload (1.5.25+). Strict safety escalations demote approval to
+ * default-no and refuse standing session grants.
+ */
+export function extractAntigravityPermissionMetadata(
+  request: EffectAcpSchema.RequestPermissionRequest,
+  knownToolCall?: AcpToolCallState,
+  options?: AcpPermissionRequestMetadataOptions,
+): AcpPermissionRequestMetadata | undefined {
+  const fromRequest =
+    extractAntigravityAutoReview(request._meta) ??
+    extractAntigravityAutoReview(request.toolCall._meta);
+  const fromToolCall = readAntigravityAutoReview(knownToolCall?.data.autoReview);
+  const autoReview =
+    options?.source === "update" ? (fromToolCall ?? fromRequest) : (fromRequest ?? fromToolCall);
+  if (autoReview === undefined || autoReview.decision !== "escalated") return undefined;
+
+  const reason = formatAutoReviewReason(autoReview);
+  const triggerType = autoReview.trigger?.type;
+  const suppressSessionApproval =
+    triggerType !== undefined && STRICT_AUTO_REVIEW_SESSION_TRIGGERS.has(triggerType);
+  const suppressImplicitAutoApproval =
+    triggerType !== undefined && STRICT_AUTO_REVIEW_IMPLICIT_TRIGGERS.has(triggerType);
+  const defaultToNo = suppressSessionApproval;
+
+  if (
+    reason === undefined &&
+    !defaultToNo &&
+    !suppressSessionApproval &&
+    !suppressImplicitAutoApproval
+  ) {
+    return undefined;
+  }
+
+  return {
+    ...(reason !== undefined ? { reason } : {}),
+    ...(defaultToNo ? { defaultToNo: true } : {}),
+    ...(suppressSessionApproval ? { suppressSessionApproval: true } : {}),
+    ...(suppressImplicitAutoApproval ? { suppressImplicitAutoApproval: true } : {}),
+  };
+}
+
 interface AntigravityElicitationOption {
   readonly const: string;
   readonly label: string;
@@ -1398,6 +1516,20 @@ export function antigravitySupportsSystemPromptAppend(
   return (systemPrompt as Record<string, unknown>).append === true;
 }
 
+/**
+ * Whether `initialize` advertised Antigravity's `_meta.antigravity.autoReview`
+ * escalation metadata capability (shipped in Antigravity CLI 1.5.25+).
+ */
+export function antigravitySupportsAutoReview(
+  response: EffectAcpSchema.InitializeResponse,
+): boolean {
+  const meta = response.agentCapabilities?._meta;
+  if (typeof meta !== "object" || meta === null) return false;
+  const antigravity = (meta as Record<string, unknown>).antigravity;
+  if (typeof antigravity !== "object" || antigravity === null) return false;
+  return (antigravity as Record<string, unknown>).autoReview === true;
+}
+
 // ── Descriptor ───────────────────────────────────────────────────────
 
 const MANUAL_ONLY: ProviderMaintenanceCapabilities = {
@@ -1716,6 +1848,7 @@ export function makeAntigravityDescriptor(
     classifyPermissionRequest: antigravityQuestion,
     classifyElicitationForm: extractAntigravityElicitationForm,
     permissionOptionWarning: antigravityOptionWarning,
+    permissionRequestMetadata: extractAntigravityPermissionMetadata,
     clientSessionApprovals: true,
     onEphemeralSessionClosed: (sessionId) =>
       removeAntigravitySessionFiles(paths.profileDir, sessionId),

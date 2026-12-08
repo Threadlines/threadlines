@@ -660,7 +660,7 @@ export function parsePermissionRequest(
  */
 export function toolCallSubstance(toolCall: AcpToolCallState | undefined): string {
   if (toolCall === undefined) return "";
-  const { content, locations, rawInput } = toolCall.data;
+  const { content, locations, rawInput, autoReview } = toolCall.data;
   const changes = Array.isArray(content)
     ? content.flatMap((entry) =>
         isRecord(entry) && entry.type === "diff"
@@ -678,6 +678,7 @@ export function toolCallSubstance(toolCall: AcpToolCallState | undefined): strin
     paths,
     changes,
     rawInput ?? null,
+    autoReview ?? null,
   ]);
 }
 

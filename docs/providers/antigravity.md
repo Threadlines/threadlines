@@ -268,6 +268,13 @@ The view is read-only: you can't message a subagent or swarm worker directly. Th
   `git`/`gh` subcommand in the same working directory, exact command in the same working directory,
   or verified workspace edit) and answers matching requests once automatically; grants clear when
   the session ends, are never written to disk, and stay off in Plan mode.
+- On Antigravity 1.5.25+, Threadlines reads `_meta.antigravity.autoReview` on permission requests
+  and tool calls. Approval cards show why Antigravity escalated an action, and strict escalations
+  (`force_ask_hook`, `secure_mode`, `cross_project_isolation`, and `effective_grant`) default to no
+  and require one-off confirmation without reusing or offering Always allow this session. Hook,
+  Secure mode, and explicit permission-rule escalations also skip implicit plan-file and
+  Threadlines MCP auto-approval, while auto-approved tool calls keep their `autoReview` record on
+  tool items.
 - An approval shows everything known about its call, even when Antigravity's request names only
   the call. If an update while you decide shows the approval is for something else, the card is
   withdrawn and asked again in the new words; the old card can't be answered.
