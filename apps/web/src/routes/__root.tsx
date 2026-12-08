@@ -25,6 +25,7 @@ import { CommandPalette, preloadCommandPaletteDialog } from "../components/Comma
 import { preloadDestinationLists } from "../components/sidebar/destinationLists";
 import { PushAlertsRuntime } from "../pushAlerts/PushAlertsRuntime";
 import { AlertSoundRuntime } from "../components/AlertSoundRuntime";
+import { GitHubStarPromptRuntime } from "../components/GitHubStarPromptRuntime";
 import { BrowserProfileReconciler } from "../components/desktop/BrowserProfileReconciler";
 import { DesktopRootDialogsHost } from "../components/desktop/DesktopRootDialogsHost";
 import { ThreadDeleteDialogHost } from "../components/ThreadDeleteDialog";
@@ -316,6 +317,9 @@ function RootRouteView() {
           {primaryEnvironmentAuthenticated ? <EventRouter /> : null}
           {/* Not over first-run setup: the one chance would go to a screen about something else. */}
           {shownRouteId !== "/setup" ? <WhatsNewNotice /> : null}
+          {primaryEnvironmentAuthenticated && shownRouteId !== "/setup" ? (
+            <GitHubStarPromptRuntime />
+          ) : null}
           {primaryEnvironmentAuthenticated ? <ProviderUpdateLaunchNotification /> : null}
           <ProviderUpdateProgress />
           {primaryEnvironmentAuthenticated ? <SourceControlToolUpdateLaunchNotification /> : null}

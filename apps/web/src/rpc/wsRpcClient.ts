@@ -372,6 +372,10 @@ export interface WsRpcClient {
       typeof WS_METHODS.serverGetReportProblemAccount
     >;
     readonly reportProblem: RpcUnaryMethod<typeof WS_METHODS.serverReportProblem>;
+    readonly getRepositoryStarStatus: RpcUnaryNoArgMethod<
+      typeof WS_METHODS.serverGetRepositoryStarStatus
+    >;
+    readonly starRepository: RpcUnaryMethod<typeof WS_METHODS.serverStarRepository>;
     readonly getTraceDiagnostics: RpcUnaryNoArgMethod<typeof WS_METHODS.serverGetTraceDiagnostics>;
     readonly getProcessDiagnostics: RpcUnaryNoArgMethod<
       typeof WS_METHODS.serverGetProcessDiagnostics
@@ -1211,6 +1215,10 @@ export function createWsRpcClient(transport: WsTransport): WsRpcClient {
         transport.request((client) => client[WS_METHODS.serverGetReportProblemAccount]({})),
       reportProblem: (input) =>
         transport.request((client) => client[WS_METHODS.serverReportProblem](input)),
+      getRepositoryStarStatus: () =>
+        transport.request((client) => client[WS_METHODS.serverGetRepositoryStarStatus]({})),
+      starRepository: (input) =>
+        transport.request((client) => client[WS_METHODS.serverStarRepository](input)),
       getTraceDiagnostics: () =>
         transport.request((client) =>
           client[WS_METHODS.serverGetTraceDiagnostics]({}).pipe(Effect.withTracerEnabled(false)),

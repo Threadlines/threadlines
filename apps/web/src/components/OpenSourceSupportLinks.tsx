@@ -1,43 +1,95 @@
-import { HeartIcon, MessageCircleWarningIcon, StarIcon } from "lucide-react";
+import { ExternalLinkIcon, HeartIcon, MessageCircleWarningIcon, StarIcon } from "lucide-react";
+import { useState } from "react";
 
+import {
+  THREADLINES_GITHUB_URL,
+  THREADLINES_SPONSOR_URL,
+  useGitHubStarSurfaceState,
+} from "../lib/githubStar";
+import {
+  formatStarLoginTooltip,
+  STAR_BUTTON_LABEL,
+  starRepositoryWithFeedback,
+} from "../lib/githubStarActions";
+import { GitHubIcon } from "./Icons";
 import { openReportProblemDialog } from "./ReportProblemDialog";
 import { riseDelay } from "./ThreadlinesFigure";
+import { TooltipWrapper } from "./ui/tooltip";
 
 interface OpenSourceSupportLinksProps {
   delay?: string;
 }
 
+const LINK_CLASS_NAME =
+  "inline-flex min-h-11 sm:min-h-8 items-center gap-1.5 rounded-md px-1.5 py-1.5 text-xs text-muted-foreground transition-colors hover:text-foreground focus-ring disabled:opacity-60";
+
 /** Quiet repository links, and the way to report a problem, on the app's everyday empty states. */
 export function OpenSourceSupportLinks({ delay = "0.34s" }: OpenSourceSupportLinksProps) {
+  const { starred, isOwner, login, environmentId } = useGitHubStarSurfaceState();
+  const [starring, setStarring] = useState(false);
+
+  const canStarInPlace = !starred && isOwner && login !== null;
+
+  const handleStarClick = async () => {
+    if (!login || starring) return;
+    setStarring(true);
+    try {
+      await starRepositoryWithFeedback({ login, environmentId });
+    } finally {
+      setStarring(false);
+    }
+  };
+
   return (
     <div
-      className="no-thread-rise mt-12 flex flex-wrap items-center justify-center gap-x-6 gap-y-2"
+      className="no-thread-rise mt-10 flex flex-wrap items-center justify-center gap-x-4 gap-y-1"
       style={riseDelay(delay)}
     >
+      {starred ? (
+        <a
+          className={LINK_CLASS_NAME}
+          href={THREADLINES_GITHUB_URL}
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          <GitHubIcon className="size-3.5" aria-hidden="true" />
+          View on GitHub
+        </a>
+      ) : canStarInPlace ? (
+        <TooltipWrapper tooltip={formatStarLoginTooltip(login)}>
+          <button
+            type="button"
+            className={LINK_CLASS_NAME}
+            disabled={starring}
+            onClick={() => void handleStarClick()}
+          >
+            <StarIcon className="size-3.5" aria-hidden="true" />
+            {starring ? "Starring…" : STAR_BUTTON_LABEL}
+          </button>
+        </TooltipWrapper>
+      ) : (
+        <a
+          className={LINK_CLASS_NAME}
+          href={THREADLINES_GITHUB_URL}
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          <StarIcon className="size-3.5" aria-hidden="true" />
+          {STAR_BUTTON_LABEL}
+          <ExternalLinkIcon className="size-3" aria-hidden="true" />
+        </a>
+      )}
       <a
-        className="inline-flex items-center gap-1.5 text-xs text-muted-foreground/60 transition-colors hover:text-foreground"
-        href="https://github.com/Threadlines/threadlines"
+        className={LINK_CLASS_NAME}
+        href={THREADLINES_SPONSOR_URL}
         target="_blank"
         rel="noopener noreferrer"
       >
-        <StarIcon className="size-3.5" />
-        Star on GitHub
-      </a>
-      <a
-        className="inline-flex items-center gap-1.5 text-xs text-muted-foreground/60 transition-colors hover:text-foreground"
-        href="https://github.com/sponsors/Threadlines"
-        target="_blank"
-        rel="noopener noreferrer"
-      >
-        <HeartIcon className="size-3.5" />
+        <HeartIcon className="size-3.5" aria-hidden="true" />
         Sponsor
       </a>
-      <button
-        type="button"
-        className="inline-flex items-center gap-1.5 text-xs text-muted-foreground/60 transition-colors hover:text-foreground"
-        onClick={openReportProblemDialog}
-      >
-        <MessageCircleWarningIcon className="size-3.5" />
+      <button type="button" className={LINK_CLASS_NAME} onClick={openReportProblemDialog}>
+        <MessageCircleWarningIcon className="size-3.5" aria-hidden="true" />
         Report a problem
       </button>
     </div>

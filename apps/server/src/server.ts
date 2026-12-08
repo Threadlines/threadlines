@@ -166,6 +166,7 @@ import * as GitHubAuth from "./sourceControl/GitHubAuth.ts";
 import * as GitLabAuth from "./sourceControl/GitLabAuth.ts";
 import * as SourceControlAuthEvents from "./sourceControl/SourceControlAuthEvents.ts";
 import * as ProblemReports from "./sourceControl/ProblemReports.ts";
+import * as RepositoryStars from "./sourceControl/RepositoryStars.ts";
 import * as ProviderMaintenanceRunner from "./provider/providerMaintenanceRunner.ts";
 import * as VcsProvisioningService from "./vcs/VcsProvisioningService.ts";
 import * as VcsStatusBroadcaster from "./vcs/VcsStatusBroadcaster.ts";
@@ -985,6 +986,9 @@ export const makeRoutesLayer = Layer.mergeAll(
   // One for the server: it remembers reports posted and posts GitHub may have taken.
   Layer.provide(
     ProblemReports.layer.pipe(Layer.provide(GitHubCli.layer), Layer.provide(VcsProcess.layer)),
+  ),
+  Layer.provide(
+    RepositoryStars.layer.pipe(Layer.provide(GitHubCli.layer), Layer.provide(VcsProcess.layer)),
   ),
   Layer.provide(ProviderMaintenanceRunner.layer),
   // One registry for the whole server: a retried bootstrap turn start must

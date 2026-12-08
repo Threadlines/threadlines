@@ -1,9 +1,11 @@
 import {
   ArchiveIcon,
   ChevronRightIcon,
+  ExternalLinkIcon,
   LoaderIcon,
   PlusIcon,
   RefreshCwIcon,
+  StarIcon,
   Trash2Icon,
 } from "lucide-react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -96,6 +98,16 @@ import {
 import { Button } from "../ui/button";
 import { openReportProblemDialog } from "../ReportProblemDialog";
 import { openWhatsNewDialog } from "../WhatsNewDialog";
+import {
+  THREADLINES_GITHUB_URL,
+  THREADLINES_SPONSOR_URL,
+  useGitHubStarSurfaceState,
+} from "../../lib/githubStar";
+import {
+  formatStarLoginTooltip,
+  STAR_BUTTON_LABEL,
+  starRepositoryWithFeedback,
+} from "../../lib/githubStarActions";
 import { DraftInput } from "../ui/draft-input";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Switch } from "../ui/switch";
@@ -1486,6 +1498,72 @@ export function ReportProblemRow() {
   );
 }
 
+/** Links to Threadlines on GitHub to star (in one click when signed in) or sponsor. */
+export function GitHubRepositoryRow() {
+  const { starred, isOwner, login, environmentId } = useGitHubStarSurfaceState();
+  const [starring, setStarring] = useState(false);
+
+  const canStarInPlace = !starred && isOwner && login !== null;
+
+  const handleStarClick = async () => {
+    if (!login || starring) return;
+    setStarring(true);
+    try {
+      await starRepositoryWithFeedback({ login, environmentId });
+    } finally {
+      setStarring(false);
+    }
+  };
+
+  return (
+    <SettingsRow
+      place="general.github"
+      control={
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          <Button
+            render={<a href={THREADLINES_SPONSOR_URL} target="_blank" rel="noopener noreferrer" />}
+            size="xs"
+            variant="outline"
+          >
+            Sponsor
+          </Button>
+          {starred ? (
+            <Button
+              render={<a href={THREADLINES_GITHUB_URL} target="_blank" rel="noopener noreferrer" />}
+              size="xs"
+              variant="outline"
+            >
+              View on GitHub
+            </Button>
+          ) : canStarInPlace ? (
+            <Button
+              size="xs"
+              variant="outline"
+              className="gap-1.5"
+              disabled={starring}
+              tooltip={formatStarLoginTooltip(login)}
+              onClick={() => void handleStarClick()}
+            >
+              <StarIcon aria-hidden="true" className="size-3 mx-0!" />
+              {starring ? "Starring…" : STAR_BUTTON_LABEL}
+            </Button>
+          ) : (
+            <Button
+              render={<a href={THREADLINES_GITHUB_URL} target="_blank" rel="noopener noreferrer" />}
+              size="xs"
+              variant="outline"
+              className="gap-1.5"
+            >
+              {STAR_BUTTON_LABEL}
+              <ExternalLinkIcon aria-hidden="true" className="size-3 mx-0!" />
+            </Button>
+          )}
+        </div>
+      }
+    />
+  );
+}
+
 export function PhoneSettingsRow() {
   return (
     <SettingsRow
@@ -1576,6 +1654,7 @@ export function GeneralSettingsPanel({ surface = "full" }: { surface?: "full" | 
             <DiagnosticsRow />
           </ShownPlace>
           <ReportProblemRow />
+          <GitHubRepositoryRow />
           <ShownPlace place="general.phoneSettings">
             <PhoneSettingsRow />
           </ShownPlace>

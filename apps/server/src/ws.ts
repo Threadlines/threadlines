@@ -237,6 +237,7 @@ import * as GitHubAuth from "./sourceControl/GitHubAuth.ts";
 import * as GitLabAuth from "./sourceControl/GitLabAuth.ts";
 import { SourceControlAuthEvents } from "./sourceControl/SourceControlAuthEvents.ts";
 import * as ProblemReports from "./sourceControl/ProblemReports.ts";
+import * as RepositoryStars from "./sourceControl/RepositoryStars.ts";
 import { refreshWindowsPath } from "@threadlines/shared/shell";
 import { sessionKeyThreadId } from "@threadlines/shared/threadParticipants";
 import { SourceControlRepositoryService } from "./sourceControl/SourceControlRepositoryService.ts";
@@ -1668,6 +1669,7 @@ const makeCoreRpcLayer = (
         }
       }).pipe(Effect.ignore);
       const problemReports = yield* ProblemReports.ProblemReports;
+      const repositoryStars = yield* RepositoryStars.RepositoryStars;
       const automaticGitFetchInterval = serverSettings.getSettings.pipe(
         Effect.map((settings) => settings.automaticGitFetchInterval),
         Effect.catch((cause) =>
@@ -2739,6 +2741,22 @@ const makeCoreRpcLayer = (
           observeRpcEffect(WS_METHODS.serverReportProblem, problemReports.submit(input), {
             "rpc.aggregate": "server",
           }),
+        [WS_METHODS.serverGetRepositoryStarStatus]: () =>
+          observeRpcEffect(
+            WS_METHODS.serverGetRepositoryStarStatus,
+            requireOwner(WS_METHODS.serverGetRepositoryStarStatus).pipe(
+              Effect.andThen(repositoryStars.getStatus),
+            ),
+            { "rpc.aggregate": "server" },
+          ),
+        [WS_METHODS.serverStarRepository]: (input) =>
+          observeRpcEffect(
+            WS_METHODS.serverStarRepository,
+            requireOwner(WS_METHODS.serverStarRepository).pipe(
+              Effect.andThen(repositoryStars.star(input)),
+            ),
+            { "rpc.aggregate": "server" },
+          ),
         [WS_METHODS.serverUpdateSourceControlTool]: (input) =>
           observeRpcEffect(
             WS_METHODS.serverUpdateSourceControlTool,
@@ -4368,6 +4386,7 @@ export const websocketRpcRouteLayer = Layer.unwrap(
     const sourceControlAuthEventsOption = yield* Effect.serviceOption(SourceControlAuthEvents);
     const secretStoreOption = yield* Effect.serviceOption(ServerSecretStore);
     const problemReports = yield* ProblemReports.ProblemReports;
+    const repositoryStars = yield* RepositoryStars.RepositoryStars;
     const threadBootstrap = yield* ThreadBootstrap;
     const terminalManager = yield* TerminalManager;
     const pushAlerts = yield* PushAlerts;
@@ -4540,6 +4559,7 @@ export const websocketRpcRouteLayer = Layer.unwrap(
                   : Layer.empty,
               ),
               Layer.provide(Layer.succeed(ProblemReports.ProblemReports, problemReports)),
+              Layer.provide(Layer.succeed(RepositoryStars.RepositoryStars, repositoryStars)),
               Layer.provide(Layer.succeed(ThreadBootstrap, threadBootstrap)),
               Layer.provideMerge(RpcSerialization.layerJson),
               Layer.provide(

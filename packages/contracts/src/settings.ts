@@ -162,6 +162,21 @@ export const BrowserPageSize = Schema.Struct({
 });
 export type BrowserPageSize = typeof BrowserPageSize.Type;
 
+export const GitHubStarPromptStatus = Schema.Literals(["pending", "shown", "dismissed", "starred"]);
+export type GitHubStarPromptStatus = typeof GitHubStarPromptStatus.Type;
+export const DEFAULT_GITHUB_STAR_PROMPT_STATUS: GitHubStarPromptStatus = "pending";
+
+export const GitHubStarProgress = Schema.Struct({
+  /** Distinct local calendar days (YYYY-MM-DD) with at least one completed turn. */
+  days: Schema.Array(TrimmedNonEmptyString).pipe(Schema.withDecodingDefault(Effect.succeed([]))),
+  /** Unique scoped turn keys counted toward star-prompt eligibility. */
+  turnKeys: Schema.Array(TrimmedNonEmptyString).pipe(
+    Schema.withDecodingDefault(Effect.succeed([])),
+  ),
+});
+export type GitHubStarProgress = typeof GitHubStarProgress.Type;
+export const DEFAULT_GITHUB_STAR_PROGRESS: GitHubStarProgress = { days: [], turnKeys: [] };
+
 export const ClientSettingsSchema = Schema.Struct({
   // Sites the browser panel may be driven to, per project, while that project
   // asks first. Values are approval keys: the exact lowercased host, with `www.`
@@ -350,6 +365,16 @@ export const ClientSettingsSchema = Schema.Struct({
   // any device with it on, and its own picks become that theme
   // (docs/design/custom-themes.md, "Storage and devices"). On by default.
   themeSameEverywhere: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+  // One-time GitHub star prompt state on this client. Monotonic:
+  // pending < shown < dismissed < starred.
+  githubStarPromptStatus: GitHubStarPromptStatus.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_GITHUB_STAR_PROMPT_STATUS)),
+  ),
+  // Completed turns and distinct local days observed on this client toward
+  // showing the one-time GitHub star prompt.
+  githubStarProgress: GitHubStarProgress.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_GITHUB_STAR_PROGRESS)),
+  ),
 });
 export type ClientSettings = typeof ClientSettingsSchema.Type;
 
@@ -1655,5 +1680,7 @@ export const ClientSettingsPatch = Schema.Struct({
   themeArtInThreads: Schema.optionalKey(ThemeArtInThreads),
   themeMotion: Schema.optionalKey(ThemeMotion),
   themeSameEverywhere: Schema.optionalKey(Schema.Boolean),
+  githubStarPromptStatus: Schema.optionalKey(GitHubStarPromptStatus),
+  githubStarProgress: Schema.optionalKey(GitHubStarProgress),
 });
 export type ClientSettingsPatch = typeof ClientSettingsPatch.Type;

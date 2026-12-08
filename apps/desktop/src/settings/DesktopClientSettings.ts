@@ -4,6 +4,7 @@ import {
   type ClientSettings,
   type ClientSettingsPatch,
 } from "@threadlines/contracts";
+import { mergeClientSettingsPatch } from "@threadlines/shared/githubStarState";
 import { fromLenientJson } from "@threadlines/shared/schemaJson";
 import * as Context from "effect/Context";
 import * as Data from "effect/Data";
@@ -140,7 +141,7 @@ export const layer = Layer.effect(
           .withPermits(1)(
             Effect.gen(function* () {
               const current = yield* readClientSettingsToMerge(fileSystem, settingsPath);
-              const settings: ClientSettings = { ...current, ...patch };
+              const settings: ClientSettings = mergeClientSettingsPatch(current, patch);
               yield* writeClientSettings({ fileSystem, path, settingsPath, settings });
               // Every window: the one that saved already holds these, so for it
               // they change nothing. They are on disk, so a window that can't be
@@ -172,10 +173,10 @@ export const layerTest = (initialSettings: Option.Option<ClientSettings> = Optio
         get: Ref.get(settingsRef),
         update: (patch) =>
           Ref.modify(settingsRef, (current) => {
-            const settings: ClientSettings = {
-              ...Option.getOrElse(current, () => DEFAULT_CLIENT_SETTINGS),
-              ...patch,
-            };
+            const settings: ClientSettings = mergeClientSettingsPatch(
+              Option.getOrElse(current, () => DEFAULT_CLIENT_SETTINGS),
+              patch,
+            );
             return [settings, Option.some(settings)] as const;
           }),
       });

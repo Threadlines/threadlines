@@ -10,8 +10,10 @@
  */
 
 export const THREADLINES_REPOSITORY = "Threadlines/threadlines";
+export const THREADLINES_GITHUB_URL = `https://github.com/${THREADLINES_REPOSITORY}`;
+export const THREADLINES_SPONSOR_URL = "https://github.com/sponsors/Threadlines";
 
-const BUG_REPORT_FORM_URL = `https://github.com/${THREADLINES_REPOSITORY}/issues/new`;
+const BUG_REPORT_FORM_URL = `${THREADLINES_GITHUB_URL}/issues/new`;
 const TITLE_PREFIX = "[Bug]: ";
 
 /**

@@ -623,6 +623,11 @@ import {
   ReportProblemInput,
   ReportProblemResult,
 } from "./reportProblem.ts";
+import {
+  RepositoryStarStatus,
+  StarRepositoryInput,
+  StarRepositoryResult,
+} from "./repositoryStar.ts";
 
 export const WS_METHODS = {
   // Project registry methods
@@ -792,6 +797,8 @@ export const WS_METHODS = {
   serverClearBitbucketCredentials: "server.clearBitbucketCredentials",
   serverGetReportProblemAccount: "server.getReportProblemAccount",
   serverReportProblem: "server.reportProblem",
+  serverGetRepositoryStarStatus: "server.getRepositoryStarStatus",
+  serverStarRepository: "server.starRepository",
   serverGetTraceDiagnostics: "server.getTraceDiagnostics",
   serverGetProcessDiagnostics: "server.getProcessDiagnostics",
   serverGetProcessResourceHistory: "server.getProcessResourceHistory",
@@ -1215,6 +1222,21 @@ export const WsServerReportProblemRpc = Rpc.make(WS_METHODS.serverReportProblem,
   payload: ReportProblemInput,
   success: ReportProblemResult,
   error: ReportProblemError,
+});
+/** Whether the owner's GitHub account on this computer has starred Threadlines. */
+export const WsServerGetRepositoryStarStatusRpc = Rpc.make(
+  WS_METHODS.serverGetRepositoryStarStatus,
+  {
+    payload: Schema.Struct({}),
+    success: RepositoryStarStatus,
+    error: WsOwnerRequiredError,
+  },
+);
+/** Stars Threadlines on GitHub from the owner's verified GitHub account. */
+export const WsServerStarRepositoryRpc = Rpc.make(WS_METHODS.serverStarRepository, {
+  payload: StarRepositoryInput,
+  success: StarRepositoryResult,
+  error: WsOwnerRequiredError,
 });
 
 export const WsServerGetProcessDiagnosticsRpc = Rpc.make(WS_METHODS.serverGetProcessDiagnostics, {
@@ -3283,6 +3305,8 @@ export const WsCoreRpcGroup = RpcGroup.make(
   WsServerClearBitbucketCredentialsRpc,
   WsServerGetReportProblemAccountRpc,
   WsServerReportProblemRpc,
+  WsServerGetRepositoryStarStatusRpc,
+  WsServerStarRepositoryRpc,
   WsServerGetTraceDiagnosticsRpc,
   WsServerGetProcessDiagnosticsRpc,
   WsServerGetProcessResourceHistoryRpc,

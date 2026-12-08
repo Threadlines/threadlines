@@ -175,6 +175,10 @@
       "types": "./src/reportIssue.ts",
       "import": "./src/reportIssue.ts"
     },
+    "./githubStarState": {
+      "types": "./src/githubStarState.ts",
+      "import": "./src/githubStarState.ts"
+    },
     "./appThreadLinks": {
       "types": "./src/appThreadLinks.ts",
       "import": "./src/appThreadLinks.ts"
