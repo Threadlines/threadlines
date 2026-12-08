@@ -697,6 +697,7 @@ export function withPullRequestFixture(
           pullRequestSwitchesByNumber: true,
           gitLabPullRequestAutomation: true,
           bitbucketPullRequestAutomation: true,
+          azureDevOpsPullRequestAutomation: true,
         }),
   } as const;
   nextFixture.serverConfig = {

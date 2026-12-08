@@ -261,7 +261,7 @@ interface HostScript {
    */
   readonly worktrees?: ReadonlyArray<GitWorktreeEntry> | null;
   readonly detail: PullRequestDetail;
-  readonly activity: PullRequestActivity;
+  readonly activity: PullRequestActivity | "fail";
   /** What a merge, or arming one, does; an action the test did not expect fails it. */
   readonly merge?: () => Effect.Effect<{ state: "merged" | "open" }, PullRequestServiceError>;
   /** What the host reports once `merge` has run, where that differs from `detail`. */
@@ -572,10 +572,27 @@ describe("PullRequestAutomationWatcher", () => {
                 ? `https://${host ?? "gitlab.com"}/${script.renamedTo ?? repository}/-/merge_requests/${number}`
                 : script.detail.provider === "bitbucket"
                   ? `https://${host ?? "bitbucket.org"}/${script.renamedTo ?? repository}/pull-requests/${number}`
-                  : `https://${host ?? "github.com"}/${script.renamedTo ?? repository}/pull/${number}`,
+                  : script.detail.provider === "azure-devops"
+                    ? (() => {
+                        const parts = (script.renamedTo ?? repository).split("/");
+                        return parts.length === 3
+                          ? `https://${host ?? "dev.azure.com"}/${parts[0]}/${parts[1]}/_git/${parts[2]}/pullrequest/${number}`
+                          : `https://${host ?? "dev.azure.com"}/${script.renamedTo ?? repository}/pullrequest/${number}`;
+                      })()
+                    : `https://${host ?? "github.com"}/${script.renamedTo ?? repository}/pull/${number}`,
           });
         }),
-      activity: () => Effect.sync(() => script.activity),
+      activity: () =>
+        Effect.suspend(() =>
+          script.activity === "fail"
+            ? Effect.fail(
+                new PullRequestServiceError({
+                  operation: "activity",
+                  detail: "HTTP 503 Service Unavailable",
+                }),
+              )
+            : Effect.succeed(script.activity),
+        ),
       diff: () => Effect.die("unused"),
       setFileViewed: () => Effect.die("unused"),
       comment: () => Effect.die("unused"),
@@ -2702,6 +2719,206 @@ describe("PullRequestAutomationWatcher", () => {
           (command) => command.type === "thread.pull-request-automation.set",
         ),
       ).toBe(true);
+    });
+
+    it("watches Azure DevOps PRs, distinguishes duplicate check names by id, skips comments when viewer is unknown, and disarms server auto-merge", async () => {
+      const azureRepo = "acme/Platform/tools";
+      const azureProject = project({
+        repositoryIdentity: {
+          canonicalKey: "dev.azure.com/acme/platform/_git/tools",
+          host: "dev.azure.com",
+          locator: {
+            source: "git-remote",
+            remoteName: "origin",
+            remoteUrl: "https://dev.azure.com/acme/Platform/_git/tools",
+          },
+          displayName: "acme/Platform/_git/tools",
+          provider: "azure-devops",
+          owner: "acme/Platform",
+          name: "tools",
+        },
+      });
+      const azureUrl = `https://dev.azure.com/acme/Platform/_git/tools/pullrequest/${PR_NUMBER}`;
+      // Use a legacy visualstudio.com remote PR URL to verify alias matching in isSamePullRequest.
+      const azureRemote: VcsStatusRemoteResult = {
+        ...OPEN_PULL_REQUEST,
+        pr: {
+          ...OPEN_PULL_REQUEST.pr!,
+          url: `https://acme.visualstudio.com/Platform/_git/tools/pullrequest/${PR_NUMBER}`,
+        },
+      };
+      const buildA: PullRequestCheck = {
+        id: "policy:10",
+        name: "Build",
+        status: "failure",
+        description: null,
+        url: "https://dev.azure.com/acme/Platform/_build/results?buildId=100",
+        required: true,
+      };
+      const buildBPassing: PullRequestCheck = {
+        id: "policy:11",
+        name: "Build",
+        status: "success",
+        description: null,
+        url: "https://dev.azure.com/acme/Platform/_build/results?buildId=101",
+        required: true,
+      };
+      const buildBFailing: PullRequestCheck = {
+        ...buildBPassing,
+        status: "failure",
+      };
+      const azureDetail = (
+        checks: readonly PullRequestCheck[],
+        overrides: Partial<PullRequestDetail> = {},
+      ): PullRequestDetail => {
+        const base = detail(checks);
+        return {
+          ...base,
+          provider: "azure-devops",
+          host: "dev.azure.com",
+          repository: azureRepo,
+          url: azureUrl,
+          capabilities: {
+            ...base.capabilities,
+            actions: ["merge", "close", "enable-auto-merge", "disable-auto-merge"],
+          },
+          ...overrides,
+        };
+      };
+
+      const { dispatched, setScript, sweep } = await createHarness({
+        projects: [azureProject],
+        threads: [thread({ pullRequestAutoFix: true, pullRequestAutoMerge: null })],
+        script: {
+          remote: azureRemote,
+          detail: azureDetail([buildA, buildBPassing]),
+          activity: activity(),
+        },
+      });
+
+      // Baseline sweep observes policy:10 already failing and policy:11 passing.
+      await sweep();
+      expect(dispatched).toEqual([]);
+
+      // policy:11 fails later with the exact same display name ("Build"): must still trigger a fix.
+      setScript({
+        remote: azureRemote,
+        detail: azureDetail([buildA, buildBFailing]),
+        activity: activity([reviewerComment("12:1", "Please add a policy test")]),
+      });
+      await sweep();
+      expect(dispatched).toHaveLength(1);
+      expect(dispatched[0]?.message.text).toContain("Build");
+      expect(dispatched[0]?.message.text).toContain("Please add a policy test");
+
+      // Unknown viewer (e.g., 403 on connectionData) skips comment auto-fix while still fixing failing checks.
+      const unknownViewerHarness = await createHarness({
+        projects: [azureProject],
+        threads: [thread({ pullRequestAutoFix: true, pullRequestAutoMerge: null })],
+        script: {
+          remote: azureRemote,
+          detail: azureDetail([buildBPassing], {
+            viewerIsAuthor: false,
+            viewer: {
+              canWrite: false,
+              writeAccess: "unknown",
+              canReview: false,
+              canManage: false,
+            },
+          }),
+          activity: activity(),
+        },
+      });
+      await unknownViewerHarness.sweep();
+      expect(unknownViewerHarness.dispatched).toEqual([]);
+
+      unknownViewerHarness.setScript({
+        remote: azureRemote,
+        detail: azureDetail([buildBFailing], {
+          viewerIsAuthor: false,
+          viewer: {
+            canWrite: false,
+            writeAccess: "unknown",
+            canReview: false,
+            canManage: false,
+          },
+        }),
+        activity: activity([reviewerComment("20:1", "Could be viewer comment")]),
+      });
+      await unknownViewerHarness.sweep();
+      expect(unknownViewerHarness.dispatched).toHaveLength(1);
+      expect(unknownViewerHarness.dispatched[0]?.message.text).toContain("Build");
+      expect(unknownViewerHarness.dispatched[0]?.message.text).not.toContain(
+        "Could be viewer comment",
+      );
+
+      // Armed server-side auto-merge on Azure DevOps disarms safely without calling merge.
+      const mergeHarness = await createHarness({
+        projects: [azureProject],
+        threads: [thread({ pullRequestAutoFix: false, pullRequestAutoMerge: "squash" })],
+        script: {
+          remote: azureRemote,
+          detail: azureDetail([buildBPassing], {
+            mergeGate: "clear",
+            updatedAt: "2026-05-04T09:50:00.000Z",
+          }),
+          activity: activity(),
+          merge: () => Effect.succeed({ state: "merged" }),
+        },
+      });
+      await mergeHarness.sweep();
+      expect(mergeHarness.actions).toEqual([]);
+      expect(
+        mergeHarness.commands.some(
+          (command) => command.type === "thread.pull-request-automation.set",
+        ),
+      ).toBe(true);
+
+      // B2: even when cached detail says viewerIsAuthor=true, activity.viewerKnown=false
+      // suppresses comment auto-fix so the watcher never replies to the viewer's own comment.
+      const staleViewerHarness = await createHarness({
+        projects: [azureProject],
+        threads: [thread({ pullRequestAutoFix: true, pullRequestAutoMerge: null })],
+        script: {
+          remote: azureRemote,
+          detail: azureDetail([buildBPassing], { viewerIsAuthor: true }),
+          activity: { ...activity(), viewerKnown: false },
+        },
+      });
+      await staleViewerHarness.sweep();
+      staleViewerHarness.setScript({
+        remote: azureRemote,
+        detail: azureDetail([buildBPassing], { viewerIsAuthor: true }),
+        activity: {
+          ...activity([reviewerComment("30:1", "Viewer own comment mislabeled during 403")]),
+          viewerKnown: false,
+        },
+      });
+      await staleViewerHarness.sweep();
+      expect(staleViewerHarness.dispatched).toEqual([]);
+
+      // B3: in checks-only mode, a failing activity read does NOT block check auto-fix.
+      const checksOnlyHarness = await createHarness({
+        projects: [azureProject],
+        threads: [thread({ pullRequestAutoFix: true, pullRequestAutoMerge: null })],
+        settings: { pullRequestAutoFixDefault: "checks" },
+        script: {
+          remote: azureRemote,
+          detail: azureDetail([buildBPassing]),
+          activity: "fail",
+        },
+      });
+      await checksOnlyHarness.sweep();
+      expect(checksOnlyHarness.dispatched).toEqual([]);
+
+      checksOnlyHarness.setScript({
+        remote: azureRemote,
+        detail: azureDetail([buildBFailing]),
+        activity: "fail",
+      });
+      await checksOnlyHarness.sweep();
+      expect(checksOnlyHarness.dispatched).toHaveLength(1);
+      expect(checksOnlyHarness.dispatched[0]?.message.text).toContain("Build");
     });
   });
 });

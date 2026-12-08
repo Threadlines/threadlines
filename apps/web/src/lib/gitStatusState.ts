@@ -1,6 +1,6 @@
 import {
   canonicalHostFromUrl,
-  parseAzureDevOpsPullRequestUrlRepository,
+  parseAzureDevOpsPullRequestUrl,
   parseBitbucketPullRequestUrl,
   parseGitLabMergeRequestUrl,
   parsePullRequestUrl,
@@ -423,7 +423,8 @@ export function useGitStatus(target: GitStatusTarget): GitStatusState {
     statusPullRequest &&
     (statusProviderKind === "github" ||
       statusProviderKind === "gitlab" ||
-      statusProviderKind === "bitbucket")
+      statusProviderKind === "bitbucket" ||
+      statusProviderKind === "azure-devops")
       ? canonicalHostFromUrl(statusPullRequest.url)
       : null;
   const parsedGitHub = statusPullRequest
@@ -452,9 +453,14 @@ export function useGitStatus(target: GitStatusTarget): GitStatusState {
             : undefined,
         )
       : null;
-  const parsedAzureRepository =
+  const parsedAzureDevOps =
     statusPullRequest && parsedGitHub === null && parsedGitLab === null && parsedBitbucket === null
-      ? parseAzureDevOpsPullRequestUrlRepository(statusPullRequest.url)
+      ? parseAzureDevOpsPullRequestUrl(
+          statusPullRequest.url,
+          statusHost && statusProviderKind === "azure-devops"
+            ? { allowedHosts: new Set([statusHost]) }
+            : undefined,
+        )
       : null;
   const record = usePullRequestRecord(target.environmentId, {
     url: statusPullRequest?.url,
@@ -462,14 +468,15 @@ export function useGitStatus(target: GitStatusTarget): GitStatusState {
       parsedGitHub?.host ??
       parsedGitLab?.host ??
       parsedBitbucket?.host ??
-      (parsedAzureRepository !== null
-        ? "dev.azure.com"
-        : (canonicalHostFromUrl(statusPullRequest?.url) ?? statusHost ?? undefined)),
+      parsedAzureDevOps?.host ??
+      canonicalHostFromUrl(statusPullRequest?.url) ??
+      statusHost ??
+      undefined,
     repository:
       parsedGitHub?.repository ??
       parsedGitLab?.repository ??
       parsedBitbucket?.repository ??
-      parsedAzureRepository ??
+      parsedAzureDevOps?.repository ??
       undefined,
     number: statusPullRequest?.number ?? 0,
   });

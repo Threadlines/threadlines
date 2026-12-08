@@ -4,12 +4,14 @@ import {
   buildGitHubDeviceVerificationUrl,
   canAttemptPullRequestManage,
   canAttemptPullRequestWrite,
+  canonicalAzureDevOpsRepositoryScope,
   canonicalHostFromUrl,
   canonicalSourceControlHost,
   changeRequestRepositoryName,
   defaultSourceControlHost,
   detectSourceControlProviderFromRemoteUrl,
   extractTrailingCoAuthorTrailers,
+  findAzureDevOpsPullRequestUrls,
   findBitbucketPullRequestUrls,
   findChangeRequestUrls,
   findGitLabMergeRequestUrls,
@@ -19,6 +21,7 @@ import {
   isGitHubCloudHost,
   isValidSourceControlAccountLogin,
   normalizeSourceControlAuthHost,
+  parseAzureDevOpsPullRequestUrl,
   parseAzureDevOpsPullRequestUrlRepository,
   parseBitbucketPullRequestUrl,
   parseChangeRequestUrl,
@@ -663,5 +666,123 @@ describe("source control host auth validation", () => {
       "https://github.acme.internal/login/device",
     );
     expect(buildGitHubDeviceVerificationUrl("http://github.acme.internal")).toBeNull();
+  });
+});
+
+describe("Azure DevOps pull request URL parsing and canonical identity", () => {
+  it("parses modern, legacy visualstudio.com, and default-project short Azure DevOps PR URLs", () => {
+    const parsedModern = parseAzureDevOpsPullRequestUrl(
+      "https://dev.azure.com/Acme/My%20Platform/_git/tools/pullrequest/42?_a=files#comment-1",
+    );
+    expect(parsedModern).toEqual({
+      host: "dev.azure.com",
+      repository: "Acme/My%20Platform/tools",
+      number: 42,
+    });
+
+    const parsedShort = parseAzureDevOpsPullRequestUrl(
+      "https://dev.azure.com/Acme/_git/Platform/pullrequest/42",
+    );
+    expect(parsedShort).toEqual({
+      host: "dev.azure.com",
+      repository: "Acme/Platform/Platform",
+      number: 42,
+    });
+
+    const parsedLegacy = parseAzureDevOpsPullRequestUrl(
+      "https://acme.visualstudio.com/My%20Platform/_git/tools/pullrequest/42",
+    );
+    expect(parsedLegacy).toEqual({
+      host: "dev.azure.com",
+      repository: "acme/My%20Platform/tools",
+      number: 42,
+    });
+
+    const parsedLegacyShort = parseAzureDevOpsPullRequestUrl(
+      "https://acme.visualstudio.com/_git/Platform/pullrequest/42",
+    );
+    expect(parsedLegacyShort).toEqual({
+      host: "dev.azure.com",
+      repository: "acme/Platform/Platform",
+      number: 42,
+    });
+
+    expect(
+      parseAzureDevOpsPullRequestUrl(
+        "https://ssh.dev.azure.com/acme/Platform/_git/tools/pullrequest/42",
+      ),
+    ).toBeNull();
+    expect(
+      parseAzureDevOpsPullRequestUrl(
+        "https://vs-ssh.visualstudio.com/Platform/_git/tools/pullrequest/42",
+      ),
+    ).toBeNull();
+    expect(
+      parseAzureDevOpsPullRequestUrl(
+        "https://dev.azure.com/acme/Platform/_git/tools/pullrequest/0",
+      ),
+    ).toBeNull();
+  });
+
+  it("canonicalizes Azure DevOps identity keys across dev.azure.com, visualstudio.com, and default-project URLs", () => {
+    const modernUrl = "https://dev.azure.com/Acme/Platform/_git/Platform/pullrequest/7";
+    const legacyUrl = "https://acme.visualstudio.com/_git/Platform/pullrequest/7";
+    const modern = parseChangeRequestUrl(modernUrl);
+    const legacy = parseChangeRequestUrl(legacyUrl);
+    expect(modern).toMatchObject({ provider: "azure-devops", host: "dev.azure.com", number: 7 });
+    expect(legacy).toMatchObject({ provider: "azure-devops", host: "dev.azure.com", number: 7 });
+    expect(
+      pullRequestIdentityKey({
+        url: modernUrl,
+        host: modern?.host,
+        repository: modern!.repository,
+        number: 7,
+      }),
+    ).toBe(
+      pullRequestIdentityKey({
+        url: legacyUrl,
+        host: legacy?.host,
+        repository: legacy!.repository,
+        number: 7,
+      }),
+    );
+
+    expect(
+      canonicalAzureDevOpsRepositoryScope("acme.visualstudio.com/My%20Platform/_git/tools"),
+    ).toBe("dev.azure.com/acme/my%20platform/tools");
+    expect(canonicalAzureDevOpsRepositoryScope("dev.azure.com/Acme/My Platform/_git/Tools")).toBe(
+      "dev.azure.com/acme/my%20platform/tools",
+    );
+    expect(canonicalAzureDevOpsRepositoryScope("dev.azure.com/Acme/_git/Platform")).toBe(
+      "dev.azure.com/acme/platform/platform",
+    );
+  });
+
+  it("finds and deduplicates Azure DevOps PR URLs in prose alongside other providers", () => {
+    const text = [
+      "Opened https://dev.azure.com/acme/Platform/_git/tools/pullrequest/12?_a=overview.",
+      "Legacy alias: https://acme.visualstudio.com/Platform/_git/tools/pullrequest/12)",
+      "Short link: https://dev.azure.com/acme/_git/Platform/pullrequest/19,",
+      "GitHub ref: https://github.com/acme/tools/pull/5.",
+    ].join("\n");
+
+    expect(findAzureDevOpsPullRequestUrls(text)).toEqual([
+      {
+        host: "dev.azure.com",
+        repository: "acme/Platform/tools",
+        number: 12,
+      },
+      {
+        host: "dev.azure.com",
+        repository: "acme/Platform/Platform",
+        number: 19,
+      },
+    ]);
+
+    expect(findChangeRequestUrls(text).map((item) => [item.provider, item.number])).toEqual([
+      ["github", 5],
+      ["azure-devops", 12],
+      ["azure-devops", 19],
+    ]);
   });
 });

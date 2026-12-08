@@ -58,6 +58,11 @@ describe("findableMarkdownBlocks", () => {
     expect(markdown("Merged [Fix the flake](https://github.com/acme/app/pull/12)")).toEqual([
       "Merged #12Fix the flake",
     ]);
+    expect(
+      markdown(
+        "Opened [Azure fix](https://dev.azure.com/acme/Platform/_git/tools/pullrequest/42) and [short](https://acme.visualstudio.com/_git/Platform/pullrequest/43)",
+      ),
+    ).toEqual(["Opened #42Azure fix and #43short"]);
   });
 
   it("has nothing to find in a remote image", () => {

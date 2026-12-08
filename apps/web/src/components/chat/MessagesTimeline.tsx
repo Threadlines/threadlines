@@ -287,6 +287,7 @@ import { ChatFind } from "./chatFind/ChatFind";
 import { TranscriptSelectionLayer } from "./TranscriptSelectionPopover";
 import type { ChatFindRowContext } from "./chatFind/chatFindRows";
 import {
+  useAllowedAzureDevOpsHosts,
   useAllowedBitbucketHosts,
   useAllowedGitHubHosts,
   useAllowedGitLabHosts,
@@ -1594,6 +1595,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
   const allowedGitHubHosts = useAllowedGitHubHosts();
   const allowedGitLabHosts = useAllowedGitLabHosts();
   const allowedBitbucketHosts = useAllowedBitbucketHosts();
+  const allowedAzureDevOpsHosts = useAllowedAzureDevOpsHosts();
   const findRowContext = useMemo<ChatFindRowContext>(
     () => ({
       cwd: markdownCwd,
@@ -1603,9 +1605,11 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       ...(allowedGitHubHosts ? { allowedPullRequestHosts: allowedGitHubHosts } : {}),
       ...(allowedGitLabHosts ? { allowedGitLabHosts } : {}),
       ...(allowedBitbucketHosts ? { allowedBitbucketHosts } : {}),
+      ...(allowedAzureDevOpsHosts ? { allowedAzureDevOpsHosts } : {}),
     }),
     [
       activeThreadId,
+      allowedAzureDevOpsHosts,
       allowedBitbucketHosts,
       allowedGitHubHosts,
       allowedGitLabHosts,

@@ -2171,12 +2171,14 @@ const ROWS = [
     parent: "sourceControl.reviewsAndPullRequests",
     title: "PR auto-fix default",
     about:
-      "Automatically turns on PR auto-fix for GitHub, GitLab, and Bitbucket Cloud pull requests created in Threadlines, and chooses whether auto-fix responds to failing checks only or also review comments.",
+      "Automatically turns on PR auto-fix for GitHub, GitLab, Bitbucket Cloud, and Azure DevOps pull requests created in Threadlines, and chooses whether auto-fix responds to failing checks only or also review comments.",
     keywords: [
       "pull request",
       "merge request",
       "gitlab",
       "bitbucket",
+      "azure",
+      "azure devops",
       "auto-fix",
       "checks",
       "ci",

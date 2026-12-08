@@ -1208,3 +1208,538 @@ describe("AzureDevOpsPullRequestProvider inline diff, activity, and review capab
     }).pipe(Effect.provide(layer)),
   );
 });
+
+describe("AzureDevOpsPullRequestProvider policy checks, fresh reads, viewer errors, and lookup", () => {
+  const PROJECT_UUID = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+  const REPO_UUID = "11111111-2222-3333-4444-555555555555";
+
+  const guidPullRequestJson = (overrides: Record<string, unknown> = {}) =>
+    samplePullRequestJson({
+      url: `https://dev.azure.com/acme/_apis/git/repositories/${REPO_UUID}/pullRequests/7`,
+      repository: {
+        id: REPO_UUID,
+        name: "tools",
+        project: { id: PROJECT_UUID, name: "Platform" },
+      },
+      ...overrides,
+    });
+
+  it.effect(
+    "loads policy evaluations (7.1-preview), PR statuses, and iteration updatedAt in getChangeRequest, and propagates transient errors on fresh reads",
+    () =>
+      Effect.gen(function* () {
+        mockExecute.mockReturnValue(
+          Effect.succeed(
+            processOutput(
+              guidPullRequestJson({
+                reviewers: [{ id: "r1", uniqueName: "alice@acme.test", vote: 10 }],
+              }),
+            ),
+          ),
+        );
+        mockInvoke.mockImplementation((input) => {
+          if (input.resource === "pullRequestIterations") {
+            return Effect.succeed(
+              processOutput(
+                JSON.stringify({
+                  value: [
+                    {
+                      id: 1,
+                      createdDate: "2026-08-30T10:15:00Z",
+                      updatedDate: "2026-08-30T11:30:00Z",
+                      sourceRefCommit: { commitId: SHA_ITER2_HEAD },
+                    },
+                  ],
+                }),
+              ),
+            );
+          }
+          if (input.resource === "pullRequestIterationChanges") {
+            return Effect.succeed(
+              processOutput(
+                JSON.stringify({
+                  changeEntries: [
+                    { changeTrackingId: 1, changeType: "edit", item: { path: "/a.ts" } },
+                  ],
+                }),
+              ),
+            );
+          }
+          if (input.area === "policy" && input.resource === "evaluations") {
+            return Effect.succeed(
+              processOutput(
+                JSON.stringify({
+                  value: [
+                    {
+                      evaluationId: "eval-1",
+                      status: "rejected",
+                      configuration: {
+                        id: 44,
+                        isEnabled: true,
+                        isBlocking: true,
+                        type: {
+                          id: "0609b952-1397-4640-95ec-e00a01b2c241",
+                          displayName: "Build",
+                        },
+                        settings: { displayName: "Typecheck" },
+                      },
+                      context: { buildId: 888, buildDefinitionName: "Typecheck" },
+                    },
+                    {
+                      evaluationId: "eval-comments",
+                      status: "approved",
+                      configuration: {
+                        id: 45,
+                        isEnabled: true,
+                        isBlocking: true,
+                        type: {
+                          id: "c6a1889d-b943-4856-b76f-9e46bb6b0df2",
+                          displayName: "Comment requirements",
+                        },
+                      },
+                    },
+                  ],
+                }),
+              ),
+            );
+          }
+          if (input.resource === "pullRequestStatuses") {
+            return Effect.succeed(
+              processOutput(
+                JSON.stringify({
+                  value: [
+                    {
+                      id: 9,
+                      iterationId: 1,
+                      state: "succeeded",
+                      description: "Preview ready",
+                      targetUrl: "https://preview.example/7",
+                      context: { genre: "deploy", name: "preview" },
+                    },
+                  ],
+                }),
+              ),
+            );
+          }
+          return Effect.succeed(processOutput("{}"));
+        });
+
+        const provider = yield* AzureDevOpsPullRequestProvider.make();
+        const detail = yield* provider.getChangeRequest({ ...repository, number: 7, fresh: true });
+
+        assert.equal(detail.updatedAt, "2026-08-30T11:30:00Z");
+        assert.equal(detail.checksState, "failure");
+        assert.equal(detail.mergeGate, "blocked");
+        assert.equal(detail.reviewDecision, "approved");
+        assert.equal(detail.requiresConversationResolution, true);
+        assert.deepStrictEqual(detail.checks, [
+          {
+            id: "policy:44",
+            name: "Typecheck",
+            status: "failure",
+            description: null,
+            url: "https://dev.azure.com/acme/Platform/_build/results?buildId=888",
+            required: true,
+          },
+          {
+            id: "status:deploy/preview",
+            name: "deploy/preview",
+            status: "success",
+            description: "Preview ready",
+            url: "https://preview.example/7",
+            required: false,
+          },
+        ]);
+
+        const policyCall = invokeCalls().find(
+          (call) => call.area === "policy" && call.resource === "evaluations",
+        );
+        assert.equal(policyCall?.apiVersion, "7.1-preview");
+        assert.deepStrictEqual(policyCall?.routeParameters, { project: PROJECT_UUID });
+        assert.deepStrictEqual(policyCall?.queryParameters, {
+          artifactId: `vstfs:///CodeReview/CodeReviewId/${PROJECT_UUID}/7`,
+        });
+
+        // Permanent 403 on policy evaluations degrades cleanly even on fresh reads.
+        mockInvoke.mockImplementation((input) => {
+          if (input.area === "policy" && input.resource === "evaluations") {
+            return Effect.fail(
+              new AzureDevOpsCli.AzureDevOpsCliError({
+                operation: "detail",
+                detail: "HTTP 403 Forbidden: TF401027 access denied",
+              }),
+            );
+          }
+          if (input.resource === "pullRequestIterations") {
+            return Effect.succeed(processOutput(JSON.stringify({ value: [{ id: 1 }] })));
+          }
+          if (input.resource === "pullRequestIterationChanges") {
+            return Effect.succeed(processOutput(JSON.stringify({ changeEntries: [] })));
+          }
+          if (input.resource === "pullRequestStatuses") {
+            return Effect.succeed(processOutput(JSON.stringify({ value: [] })));
+          }
+          return Effect.succeed(processOutput("{}"));
+        });
+        const degraded = yield* provider.getChangeRequest({
+          ...repository,
+          number: 7,
+          fresh: true,
+        });
+        assert.deepStrictEqual(degraded.checks, []);
+
+        // Transient 503 on policy evaluations propagates when fresh: true so the watcher retries.
+        mockInvoke.mockImplementation((input) => {
+          if (input.area === "policy" && input.resource === "evaluations") {
+            return Effect.fail(
+              new AzureDevOpsCli.AzureDevOpsCliError({
+                operation: "detail",
+                detail: "HTTP 503 Service Unavailable",
+              }),
+            );
+          }
+          if (input.resource === "pullRequestIterations") {
+            return Effect.succeed(processOutput(JSON.stringify({ value: [{ id: 1 }] })));
+          }
+          if (input.resource === "pullRequestIterationChanges") {
+            return Effect.succeed(processOutput(JSON.stringify({ changeEntries: [] })));
+          }
+          if (input.resource === "pullRequestStatuses") {
+            return Effect.succeed(processOutput(JSON.stringify({ value: [] })));
+          }
+          return Effect.succeed(processOutput("{}"));
+        });
+        const freshErr = yield* provider
+          .getChangeRequest({ ...repository, number: 7, fresh: true })
+          .pipe(Effect.flip);
+        assert.include(freshErr.detail, "503");
+      }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect(
+    "propagates transient viewer lookup failures in getChangeRequestActivity while degrading 403 cleanly",
+    () =>
+      Effect.gen(function* () {
+        mockExecute.mockImplementation((input) => {
+          if (input.args[0] === "account") {
+            return Effect.fail(
+              new AzureDevOpsCli.AzureDevOpsCliError({
+                operation: "execute",
+                detail: "Please run 'az login' to setup account.",
+              }),
+            );
+          }
+          return Effect.succeed(processOutput(guidPullRequestJson()));
+        });
+        mockInvoke.mockImplementation((input) => {
+          if (input.resource === "connectionData") {
+            return Effect.fail(
+              new AzureDevOpsCli.AzureDevOpsCliError({
+                operation: "activity",
+                detail: "HTTP 503 Service Unavailable",
+              }),
+            );
+          }
+          if (input.resource === "pullRequestIterations") {
+            return Effect.succeed(processOutput(JSON.stringify({ value: [{ id: 1 }] })));
+          }
+          if (input.resource === "pullRequestCommits") {
+            return Effect.succeed(processOutput(JSON.stringify({ value: [] })));
+          }
+          if (input.resource === "pullRequestThreads") {
+            return Effect.succeed(processOutput(JSON.stringify({ value: [] })));
+          }
+          return Effect.succeed(processOutput("{}"));
+        });
+
+        const provider = yield* AzureDevOpsPullRequestProvider.make();
+        const transientErr = yield* provider
+          .getChangeRequestActivity({ ...repository, number: 7 })
+          .pipe(Effect.flip);
+        assert.include(transientErr.detail, "503");
+
+        // 403 access denied on connectionData degrades to unknown viewer rather than breaking activity.
+        mockInvoke.mockImplementation((input) => {
+          if (input.resource === "connectionData") {
+            return Effect.fail(
+              new AzureDevOpsCli.AzureDevOpsCliError({
+                operation: "activity",
+                detail: "HTTP 403 Forbidden: Access denied",
+              }),
+            );
+          }
+          if (input.resource === "pullRequestIterations") {
+            return Effect.succeed(processOutput(JSON.stringify({ value: [{ id: 1 }] })));
+          }
+          if (input.resource === "pullRequestCommits") {
+            return Effect.succeed(processOutput(JSON.stringify({ value: [] })));
+          }
+          if (input.resource === "pullRequestThreads") {
+            return Effect.succeed(processOutput(JSON.stringify({ value: [] })));
+          }
+          return Effect.succeed(processOutput("{}"));
+        });
+        const activity = yield* provider.getChangeRequestActivity({ ...repository, number: 7 });
+        assert.deepStrictEqual(activity.comments, []);
+        assert.equal(activity.viewerKnown, false);
+
+        // A3: transient timeout whose request ID contains "403" must NOT degrade to unknown viewer.
+        mockInvoke.mockImplementation((input) => {
+          if (input.resource === "connectionData") {
+            return Effect.fail(
+              new AzureDevOpsCli.AzureDevOpsCliError({
+                operation: "activity",
+                detail: "ETIMEDOUT connecting to dev.azure.com (requestId=9940312)",
+              }),
+            );
+          }
+          if (input.resource === "pullRequestIterations") {
+            return Effect.succeed(processOutput(JSON.stringify({ value: [{ id: 1 }] })));
+          }
+          if (input.resource === "pullRequestCommits") {
+            return Effect.succeed(processOutput(JSON.stringify({ value: [] })));
+          }
+          if (input.resource === "pullRequestThreads") {
+            return Effect.succeed(processOutput(JSON.stringify({ value: [] })));
+          }
+          return Effect.succeed(processOutput("{}"));
+        });
+        const traceTimeoutErr = yield* provider
+          .getChangeRequestActivity({ ...repository, number: 7 })
+          .pipe(Effect.flip);
+        assert.include(traceTimeoutErr.detail, "ETIMEDOUT");
+      }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect(
+    "degrades permanent 403 iteration errors on detail reads while propagating 503 on fresh reads",
+    () =>
+      Effect.gen(function* () {
+        mockExecute.mockReturnValue(Effect.succeed(processOutput(guidPullRequestJson())));
+        mockInvoke.mockImplementation((input) => {
+          if (input.resource === "pullRequestIterations") {
+            return Effect.fail(
+              new AzureDevOpsCli.AzureDevOpsCliError({
+                operation: "detail",
+                detail: "HTTP 403 Forbidden: TF401027 access denied",
+              }),
+            );
+          }
+          if (input.area === "policy" && input.resource === "evaluations") {
+            return Effect.succeed(processOutput(JSON.stringify({ value: [] })));
+          }
+          if (input.resource === "pullRequestStatuses") {
+            return Effect.succeed(processOutput(JSON.stringify({ value: [] })));
+          }
+          return Effect.succeed(processOutput("{}"));
+        });
+
+        const provider = yield* AzureDevOpsPullRequestProvider.make();
+        const degraded = yield* provider.getChangeRequest({
+          ...repository,
+          number: 7,
+          fresh: true,
+        });
+        assert.equal(degraded.changedFiles, 0);
+
+        mockInvoke.mockImplementation((input) => {
+          if (input.resource === "pullRequestIterations") {
+            return Effect.fail(
+              new AzureDevOpsCli.AzureDevOpsCliError({
+                operation: "detail",
+                detail: "HTTP 503 Service Unavailable",
+              }),
+            );
+          }
+          return Effect.succeed(processOutput(JSON.stringify({ value: [] })));
+        });
+        const freshErr = yield* provider
+          .getChangeRequest({ ...repository, number: 7, fresh: true })
+          .pipe(Effect.flip);
+        assert.include(freshErr.detail, "503");
+      }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect(
+    "looks up PRs by number and branch, skips fork PRs, respects default branch, and leaves saturated fork pages unanswered",
+    () =>
+      Effect.gen(function* () {
+        const fiftyForkPrs = Array.from({ length: 50 }, (_, index) =>
+          JSON.parse(
+            guidPullRequestJson({
+              pullRequestId: 500 + index,
+              sourceRefName: "refs/heads/crowded-fork",
+              forkSource: {
+                name: "refs/heads/crowded-fork",
+                repository: { id: `fork-${index}`, name: "tools-fork" },
+              },
+            }),
+          ),
+        );
+
+        mockExecute.mockImplementation((input) => {
+          if (input.args[0] === "repos" && input.args[1] === "show") {
+            return Effect.succeed(
+              processOutput(JSON.stringify({ defaultBranch: "refs/heads/main" })),
+            );
+          }
+          if (input.args[0] === "repos" && input.args[1] === "pr" && input.args[2] === "show") {
+            const idIndex = input.args.indexOf("--id");
+            const id = idIndex >= 0 ? input.args[idIndex + 1] : undefined;
+            if (id === "7") {
+              return Effect.succeed(
+                processOutput(
+                  guidPullRequestJson({
+                    pullRequestId: 7,
+                    status: "completed",
+                    closedDate: "2026-08-31T10:00:00Z",
+                  }),
+                ),
+              );
+            }
+            if (id === "404") {
+              return Effect.fail(
+                new AzureDevOpsCli.AzureDevOpsCliError({
+                  operation: "lookup",
+                  detail: "TF401180: The requested pull request was not found.",
+                }),
+              );
+            }
+            if (id === "99") {
+              return Effect.succeed(
+                processOutput(
+                  guidPullRequestJson({
+                    pullRequestId: 99,
+                    repository: {
+                      id: "other-repo",
+                      name: "other",
+                      project: { id: PROJECT_UUID, name: "Platform" },
+                    },
+                  }),
+                ),
+              );
+            }
+          }
+          if (input.args[0] === "repos" && input.args[1] === "pr" && input.args[2] === "list") {
+            const statusIndex = input.args.indexOf("--status");
+            const status = statusIndex >= 0 ? input.args[statusIndex + 1] : undefined;
+            const branchArg = input.args.find((arg) => arg.startsWith("--source-branch="));
+            const branch = branchArg?.slice("--source-branch=".length);
+
+            if (branch === "-dash-branch" && status === "active") {
+              return Effect.succeed(
+                processOutput(
+                  JSON.stringify([
+                    JSON.parse(
+                      guidPullRequestJson({
+                        pullRequestId: 12,
+                        sourceRefName: "refs/heads/-dash-branch",
+                        forkSource: {
+                          name: "refs/heads/-dash-branch",
+                          repository: { id: "fork-repo", name: "tools-fork" },
+                        },
+                      }),
+                    ),
+                    JSON.parse(
+                      guidPullRequestJson({
+                        pullRequestId: 13,
+                        sourceRefName: "refs/heads/-dash-branch",
+                      }),
+                    ),
+                  ]),
+                ),
+              );
+            }
+            if (branch === "main" && status === "active") {
+              return Effect.succeed(processOutput("[]"));
+            }
+            if (branch === "settled-branch") {
+              if (status === "active") {
+                return Effect.succeed(processOutput("[]"));
+              }
+              return Effect.succeed(
+                processOutput(
+                  JSON.stringify([
+                    JSON.parse(
+                      guidPullRequestJson({
+                        pullRequestId: 21,
+                        status: "completed",
+                        closedDate: "2026-08-31T09:00:00Z",
+                        sourceRefName: "refs/heads/settled-branch",
+                      }),
+                    ),
+                  ]),
+                ),
+              );
+            }
+            if (branch === "crowded-fork" && status === "active") {
+              return Effect.succeed(processOutput(JSON.stringify(fiftyForkPrs)));
+            }
+          }
+          return Effect.succeed(processOutput("[]"));
+        });
+
+        const provider = yield* AzureDevOpsPullRequestProvider.make();
+        const result = yield* provider.lookupChangeRequests!({
+          ...repository,
+          numbers: [7, 404, 99],
+          branches: ["-dash-branch", "main", "settled-branch", "crowded-fork"],
+        });
+
+        assert.equal(result.numbers.get(7)?.state, "merged");
+        assert.equal(result.numbers.get(7)?.settledAt, "2026-08-31T10:00:00Z");
+        assert.equal(result.numbers.get(404), null);
+        assert.equal(result.numbers.get(99), null);
+
+        // Leading-dash branch uses `--source-branch=-dash-branch` and skips the fork PR #12.
+        assert.equal(result.branches.get("-dash-branch")?.number, 13);
+        // Default branch with no active PR returns null without reading settled history.
+        assert.equal(result.branches.get("main"), null);
+        // Settled branch falls back to status=all and returns the completed PR with settledAt.
+        assert.equal(result.branches.get("settled-branch")?.number, 21);
+        assert.equal(result.branches.get("settled-branch")?.settledAt, "2026-08-31T09:00:00Z");
+        // Full page of 50 fork PRs leaves the branch unanswered instead of falling through to settled.
+        assert.equal(result.branches.has("crowded-fork"), false);
+
+        // A5: 49 decodable fork PRs + 1 undecodable row still equals rawCount=50 -> leave unanswered.
+        const fortyNineForksPlusOneBad = [
+          ...fiftyForkPrs.slice(0, 49),
+          { pullRequestId: 999, title: "Incomplete row without refs" },
+        ];
+        mockExecute.mockImplementation((input) => {
+          if (input.args[0] === "repos" && input.args[1] === "show") {
+            return Effect.succeed(
+              processOutput(JSON.stringify({ defaultBranch: "refs/heads/main" })),
+            );
+          }
+          if (input.args[0] === "repos" && input.args[1] === "pr" && input.args[2] === "list") {
+            return Effect.succeed(processOutput(JSON.stringify(fortyNineForksPlusOneBad)));
+          }
+          if (input.args[0] === "repos" && input.args[1] === "pr" && input.args[2] === "show") {
+            return Effect.fail(
+              new AzureDevOpsCli.AzureDevOpsCliError({
+                operation: "lookup",
+                detail:
+                  "HTTP 503 Service Unavailable for https://dev.azure.com/acme/_apis/git/repositories/r/pullRequests/404",
+              }),
+            );
+          }
+          return Effect.succeed(processOutput("[]"));
+        });
+        const partialForkResult = yield* provider.lookupChangeRequests!({
+          ...repository,
+          numbers: [],
+          branches: ["crowded-fork"],
+        });
+        assert.equal(partialForkResult.branches.has("crowded-fork"), false);
+
+        // A3: a 503 whose URL ends in /pullRequests/404 must propagate rather than returning null.
+        const outageErr = yield* provider.lookupChangeRequests!({
+          ...repository,
+          numbers: [404],
+          branches: [],
+        }).pipe(Effect.flip);
+        assert.include(outageErr.detail, "503");
+      }).pipe(Effect.provide(layer)),
+  );
+});

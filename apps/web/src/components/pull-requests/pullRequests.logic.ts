@@ -833,9 +833,25 @@ export function isLinkToPullRequest(href: string, pullRequestUrl: string): boole
   if (link.search !== "" || link.hash !== "") {
     return false;
   }
-  return (
+  if (
     link.origin.toLowerCase() === target.origin.toLowerCase() &&
     stripTrailingSlash(link.pathname) === stripTrailingSlash(target.pathname)
+  ) {
+    return true;
+  }
+  // Azure DevOps serves the same PR at `dev.azure.com/{org}/{project}/_git/{repo}/pullrequest/{id}`,
+  // `{org}.visualstudio.com/...`, and short `/_git/{repo}` aliases. Only match bare PR links.
+  if (!/\/pullrequest\/\d+\/?$/i.test(link.pathname)) {
+    return false;
+  }
+  const parsedLink = parseChangeRequestUrl(href, { provider: "azure-devops" });
+  const parsedTarget = parseChangeRequestUrl(pullRequestUrl, { provider: "azure-devops" });
+  return (
+    parsedLink !== null &&
+    parsedTarget !== null &&
+    parsedLink.number === parsedTarget.number &&
+    parsedLink.host === parsedTarget.host &&
+    parsedLink.repository.toLowerCase() === parsedTarget.repository.toLowerCase()
   );
 }
 
@@ -893,7 +909,10 @@ export function pullRequestFromGitStatus(
   }
   const providerKind = gitStatus.sourceControlProvider?.kind;
   const supportedUrlProvider =
-    providerKind === "github" || providerKind === "gitlab" || providerKind === "bitbucket"
+    providerKind === "github" ||
+    providerKind === "gitlab" ||
+    providerKind === "bitbucket" ||
+    providerKind === "azure-devops"
       ? providerKind
       : null;
   const statusHost =

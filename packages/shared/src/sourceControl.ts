@@ -514,6 +514,19 @@ const BITBUCKET_PULL_REQUEST_URL_PATTERN =
 const BITBUCKET_PULL_REQUEST_URL_IN_TEXT_PATTERN =
   /https:\/\/([^/\s()[\]<>"'`]+)\/([^/\s()[\]<>"'`]+\/[^/\s()[\]<>"'`]+)\/pull-requests\/(\d+)/gi;
 
+/**
+ * An Azure DevOps pull request web URL across all four supported cloud forms:
+ * - `https://dev.azure.com/{org}/{project}/_git/{repo}/pullrequest/{id}`
+ * - `https://dev.azure.com/{org}/_git/{repo}/pullrequest/{id}`
+ * - `https://{org}.visualstudio.com/{project}/_git/{repo}/pullrequest/{id}`
+ * - `https://{org}.visualstudio.com/_git/{repo}/pullrequest/{id}`
+ */
+const AZURE_DEVOPS_PULL_REQUEST_URL_PATTERN =
+  /^https:\/\/(?<host>[^/\s?#]+)\/(?<path>(?:[^/\s?#]+\/){0,2}_git\/[^/\s?#]+)\/pullrequest\/(?<number>\d+)(?:[/?#].*)?$/i;
+
+const AZURE_DEVOPS_PULL_REQUEST_URL_IN_TEXT_PATTERN =
+  /https:\/\/([^/\s()[\]<>"'`]+)\/((?:[^/\s()[\]<>"'`]+\/){0,2}_git\/[^/\s()[\]<>"'`]+)\/pullrequest\/(\d+)/gi;
+
 /** A GitHub pull request the app can address by itself: its host, repository, and number. */
 export interface PullRequestUrlReference {
   /** Canonical lowercase host, e.g. `github.com` or `github.acme.internal`. */
@@ -572,6 +585,100 @@ function isAllowedBitbucketPullRequestHost(
     return false;
   }
   return options.allowedHosts.has(host) || options.allowedHosts.has(hostname);
+}
+
+function isAllowedAzureDevOpsPullRequestHost(
+  rawHost: string,
+  options?: PullRequestUrlParseOptions,
+): boolean {
+  const hostname = parseHostName(rawHost.trim().toLowerCase());
+  if (hostname === "ssh.dev.azure.com" || hostname === "vs-ssh.visualstudio.com") {
+    return false;
+  }
+  if (hostname === "dev.azure.com") {
+    return true;
+  }
+  if (hostname.endsWith(".visualstudio.com")) {
+    const org = hostname.slice(0, -".visualstudio.com".length);
+    return org.length > 0 && !org.includes(".");
+  }
+  if (!options?.allowedHosts || options.allowedHosts.size === 0) {
+    return false;
+  }
+  const canonical = canonicalSourceControlHost(rawHost);
+  return (
+    options.allowedHosts.has(hostname) ||
+    (canonical !== null && options.allowedHosts.has(canonical))
+  );
+}
+
+function parseAzureDevOpsUrlRepositoryFromHostAndPath(
+  rawHost: string,
+  rawPath: string,
+): string | null {
+  const hostname = parseHostName(rawHost.trim().toLowerCase());
+  const segments = rawPath.split("/").filter((segment) => segment.length > 0);
+  if (segments.some((segment) => segment === "." || segment === "..")) {
+    return null;
+  }
+  const gitIndex = segments.findIndex((segment) => segment.toLowerCase() === "_git");
+  if (gitIndex < 0 || gitIndex + 1 >= segments.length) {
+    return null;
+  }
+  const repository = segments[gitIndex + 1];
+  if (!repository) {
+    return null;
+  }
+  if (hostname === "dev.azure.com") {
+    if (gitIndex === 2 && segments[0] && segments[1]) {
+      return `${segments[0]}/${segments[1]}/${repository}`;
+    }
+    if (gitIndex === 1 && segments[0]) {
+      return `${segments[0]}/${repository}/${repository}`;
+    }
+    return null;
+  }
+  if (hostname.endsWith(".visualstudio.com") && hostname !== "vs-ssh.visualstudio.com") {
+    const organization = hostname.slice(0, -".visualstudio.com".length);
+    if (organization.length === 0 || organization.includes(".")) {
+      return null;
+    }
+    if (gitIndex === 1 && segments[0]) {
+      return `${organization}/${segments[0]}/${repository}`;
+    }
+    if (gitIndex === 0) {
+      return `${organization}/${repository}/${repository}`;
+    }
+    return null;
+  }
+  if (gitIndex === 2 && segments[0] && segments[1]) {
+    return `${segments[0]}/${segments[1]}/${repository}`;
+  }
+  if (gitIndex === 1 && segments[0]) {
+    return `${segments[0]}/${repository}/${repository}`;
+  }
+  return null;
+}
+
+function toAzureDevOpsPullRequestUrlReference(
+  rawHost: string | undefined,
+  rawPath: string | undefined,
+  rawNumber: string | undefined,
+  options?: PullRequestUrlParseOptions,
+): PullRequestUrlReference | null {
+  if (!rawHost || !rawPath) {
+    return null;
+  }
+  if (!isAllowedAzureDevOpsPullRequestHost(rawHost, options)) {
+    return null;
+  }
+  const host = canonicalSourceControlHost(rawHost);
+  const repository = parseAzureDevOpsUrlRepositoryFromHostAndPath(rawHost, rawPath);
+  const number = Number(rawNumber ?? Number.NaN);
+  if (host === null || repository === null || !Number.isInteger(number) || number <= 0) {
+    return null;
+  }
+  return { host, repository, number };
 }
 
 function isValidBitbucketRepositoryPath(repository: string): boolean {
@@ -712,15 +819,60 @@ export function parseBitbucketPullRequestUrl(
   );
 }
 
-export type ChangeRequestUrlProvider = "github" | "gitlab" | "bitbucket";
+/**
+ * The Azure DevOps pull request a web address points at, or null when it points
+ * at something else. Supports both `dev.azure.com` and `*.visualstudio.com`
+ * (including the short `/_git/{repo}` project-equals-repo form) and folds the
+ * canonical host onto `dev.azure.com`.
+ */
+export function parseAzureDevOpsPullRequestUrl(
+  href: string,
+  options?: PullRequestUrlParseOptions,
+): PullRequestUrlReference | null {
+  const match = AZURE_DEVOPS_PULL_REQUEST_URL_PATTERN.exec(href.trim());
+  return toAzureDevOpsPullRequestUrlReference(
+    match?.groups?.["host"],
+    match?.groups?.["path"],
+    match?.groups?.["number"],
+    options,
+  );
+}
+
+/**
+ * Normalize an Azure DevOps repository key or web URL (across `dev.azure.com`,
+ * `*.visualstudio.com`, and short `/_git/{repo}` forms) into a canonical
+ * lowercase `dev.azure.com/{org}/{project}/{repo}` string for matching
+ * observations and linked PRs across URL aliases.
+ */
+export function canonicalAzureDevOpsRepositoryScope(value: string): string | null {
+  const trimmed = value.trim();
+  if (trimmed.length === 0) {
+    return null;
+  }
+  const withScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  let parsed: URL;
+  try {
+    parsed = new URL(withScheme);
+  } catch {
+    return null;
+  }
+  const repository = parseAzureDevOpsUrlRepositoryFromHostAndPath(parsed.hostname, parsed.pathname);
+  if (repository === null) {
+    return null;
+  }
+  const host = canonicalSourceControlHost(parsed.hostname);
+  return host === "dev.azure.com" ? `dev.azure.com/${repository.toLowerCase()}` : null;
+}
+
+export type ChangeRequestUrlProvider = "github" | "gitlab" | "bitbucket" | "azure-devops";
 
 export interface ChangeRequestUrlReference extends PullRequestUrlReference {
   readonly provider: ChangeRequestUrlProvider;
 }
 
 /**
- * Parse a GitHub, GitLab, or Bitbucket Cloud change request web URL. Pass
- * `provider` to constrain matching to one host family.
+ * Parse a GitHub, GitLab, Bitbucket Cloud, or Azure DevOps change request web
+ * URL. Pass `provider` to constrain matching to one host family.
  */
 export function parseChangeRequestUrl(
   href: string,
@@ -740,6 +892,10 @@ export function parseChangeRequestUrl(
     const ref = parseBitbucketPullRequestUrl(href, options);
     return ref === null ? null : { ...ref, provider: "bitbucket" };
   }
+  if (options?.provider === "azure-devops") {
+    const ref = parseAzureDevOpsPullRequestUrl(href, options);
+    return ref === null ? null : { ...ref, provider: "azure-devops" };
+  }
   const github = parsePullRequestUrl(href, options);
   if (github !== null) {
     return { ...github, provider: "github" };
@@ -749,7 +905,11 @@ export function parseChangeRequestUrl(
     return { ...gitlab, provider: "gitlab" };
   }
   const bitbucket = parseBitbucketPullRequestUrl(href, options);
-  return bitbucket === null ? null : { ...bitbucket, provider: "bitbucket" };
+  if (bitbucket !== null) {
+    return { ...bitbucket, provider: "bitbucket" };
+  }
+  const azureDevOps = parseAzureDevOpsPullRequestUrl(href, options);
+  return azureDevOps === null ? null : { ...azureDevOps, provider: "azure-devops" };
 }
 
 /**
@@ -882,8 +1042,29 @@ export function findBitbucketPullRequestUrls(
 }
 
 /**
- * Find GitHub, GitLab, and/or Bitbucket Cloud change request URLs in text,
- * deduplicated per provider, host, repository, and number.
+ * Every Azure DevOps pull request a piece of text links to, deduplicated per
+ * canonical host, repository, and number in first-mention order.
+ */
+export function findAzureDevOpsPullRequestUrls(
+  text: string,
+  options?: PullRequestUrlParseOptions,
+): ReadonlyArray<PullRequestUrlReference> {
+  const found = new Map<string, PullRequestUrlReference>();
+  for (const match of text.matchAll(AZURE_DEVOPS_PULL_REQUEST_URL_IN_TEXT_PATTERN)) {
+    const reference = toAzureDevOpsPullRequestUrlReference(match[1], match[2], match[3], options);
+    const key = reference
+      ? `${reference.host}/${reference.repository.toLowerCase()}#${reference.number}`
+      : null;
+    if (reference && key !== null && !found.has(key)) {
+      found.set(key, reference);
+    }
+  }
+  return [...found.values()];
+}
+
+/**
+ * Find GitHub, GitLab, Bitbucket Cloud, and/or Azure DevOps change request URLs
+ * in text, deduplicated per provider, host, repository, and number.
  */
 export function findChangeRequestUrls(
   text: string,
@@ -903,6 +1084,12 @@ export function findChangeRequestUrls(
       provider: "bitbucket",
     }));
   }
+  if (options?.provider === "azure-devops") {
+    return findAzureDevOpsPullRequestUrls(text, options).map((ref) => ({
+      ...ref,
+      provider: "azure-devops",
+    }));
+  }
   return [
     ...findPullRequestUrls(text, options).map((ref) => ({
       ...ref,
@@ -915,6 +1102,10 @@ export function findChangeRequestUrls(
     ...findBitbucketPullRequestUrls(text, options).map((ref) => ({
       ...ref,
       provider: "bitbucket" as const,
+    })),
+    ...findAzureDevOpsPullRequestUrls(text, options).map((ref) => ({
+      ...ref,
+      provider: "azure-devops" as const,
     })),
   ];
 }

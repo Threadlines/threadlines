@@ -909,4 +909,51 @@ describe("GitLab composerAutoMergeControl and pullRequestChecksUrl", () => {
       }),
     ).toBe(false);
   });
+
+  it("wires Azure DevOps checks URL, capability-gated auto-fix, and native auto-complete without server-side auto-merge", () => {
+    const azureUrl = "https://dev.azure.com/acme/Platform/_git/tools/pullrequest/42";
+    expect(pullRequestChecksUrl(azureUrl, "azure-devops")).toBe(azureUrl);
+    expect(pullRequestChecksUrl(`${azureUrl}/`)).toBe(azureUrl);
+    expect(
+      pullRequestChecksUrl("https://acme.visualstudio.com/Platform/_git/tools/pullrequest/42"),
+    ).toBe("https://acme.visualstudio.com/Platform/_git/tools/pullrequest/42");
+
+    const azureDetail = detail({
+      provider: "azure-devops",
+      url: azureUrl,
+      repository: "acme/Platform/tools",
+      host: "dev.azure.com",
+      autoMergeEnabled: false,
+      viewer: { canWrite: false, writeAccess: "unknown", canReview: false, canManage: true },
+      capabilities: {
+        ...detail().capabilities,
+        actions: [
+          "merge",
+          "close",
+          "reopen",
+          "ready",
+          "draft",
+          "enable-auto-merge",
+          "disable-auto-merge",
+        ],
+        mergeMethods: ["merge", "squash"],
+      },
+    });
+    expect(composerAutoFixOffered(azureDetail)).toBe(false);
+    expect(composerAutoFixOffered(azureDetail, { azureDevOpsPullRequestAutomation: true })).toBe(
+      true,
+    );
+    expect(
+      composerAutoMergeControl({
+        detail: azureDetail,
+        threadAutoMerge: null,
+        autoFix: true,
+        threadHold: null,
+        unpushedCommits: 0,
+        pushedHead: null,
+        gitLabPullRequestAutomation: true,
+        now: Date.parse("2026-10-26T10:10:00.000Z"),
+      }),
+    ).toEqual({ kind: "toggle", checked: false });
+  });
 });

@@ -11,6 +11,7 @@ import { unified } from "unified";
 
 import { placeIdFromHref } from "@threadlines/shared/appPlaces";
 import {
+  parseAzureDevOpsPullRequestUrl,
   parseBitbucketPullRequestUrl,
   parseGitLabMergeRequestUrl,
   parsePullRequestUrl,
@@ -145,6 +146,7 @@ interface DocumentContext {
   readonly allowedPullRequestHosts?: ReadonlySet<string> | undefined;
   readonly allowedGitLabHosts?: ReadonlySet<string> | undefined;
   readonly allowedBitbucketHosts?: ReadonlySet<string> | undefined;
+  readonly allowedAzureDevOpsHosts?: ReadonlySet<string> | undefined;
 }
 
 /**
@@ -287,6 +289,12 @@ function walkAnchor(element: HastElement, context: WalkContext) {
         document.allowedBitbucketHosts
           ? { allowedHosts: document.allowedBitbucketHosts }
           : undefined,
+      ) ??
+      parseAzureDevOpsPullRequestUrl(
+        href,
+        document.allowedAzureDevOpsHosts
+          ? { allowedHosts: document.allowedAzureDevOpsHosts }
+          : undefined,
       ))
     : null;
   if (href && pullRequest) {
@@ -386,6 +394,7 @@ export function collectMarkdownDocument(
     readonly allowedPullRequestHosts?: ReadonlySet<string> | undefined;
     readonly allowedGitLabHosts?: ReadonlySet<string> | undefined;
     readonly allowedBitbucketHosts?: ReadonlySet<string> | undefined;
+    readonly allowedAzureDevOpsHosts?: ReadonlySet<string> | undefined;
   },
 ) {
   // MarkdownBlock: math normalized, and a streaming tail drawn with its open
@@ -408,6 +417,9 @@ export function collectMarkdownDocument(
     ...(options.allowedGitLabHosts ? { allowedGitLabHosts: options.allowedGitLabHosts } : {}),
     ...(options.allowedBitbucketHosts
       ? { allowedBitbucketHosts: options.allowedBitbucketHosts }
+      : {}),
+    ...(options.allowedAzureDevOpsHosts
+      ? { allowedAzureDevOpsHosts: options.allowedAzureDevOpsHosts }
       : {}),
   };
   walkChildren(tree.children, { block: options.root, inlinePass: false, document });

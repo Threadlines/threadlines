@@ -276,6 +276,62 @@ describe("PullRequestObservations", () => {
             { repo: "orgB/proj2/tools", state: "open" },
           ],
         );
+
+        // Matches Azure DevOps observations across `visualstudio.com` and `dev.azure.com`
+        // URL aliases for both explicit links and branch lookups.
+        const azureByVisualStudioLink = yield* observations.known({
+          repositoryKey: null,
+          branch: null,
+          urls: ["https://orgA.visualstudio.com/proj1/_git/tools/pullrequest/7"],
+        });
+        assert.deepStrictEqual(
+          azureByVisualStudioLink.map((entry) => ({ repo: entry.repository, state: entry.state })),
+          [{ repo: "orgA/proj1/tools", state: "merged" }],
+        );
+
+        const azureByVisualStudioBranch = yield* observations.known({
+          repositoryKey: "orgb.visualstudio.com/proj2/_git/tools",
+          branch: "feat/b",
+          urls: [],
+        });
+        assert.deepStrictEqual(
+          azureByVisualStudioBranch.map((entry) => ({
+            repo: entry.repository,
+            state: entry.state,
+          })),
+          [{ repo: "orgB/proj2/tools", state: "open" }],
+        );
+
+        // Fork PRs recorded from list/detail never match unlinked local branches,
+        // while explicit URL lookups still return them.
+        yield* observations.observe(Effect.void, () => [
+          {
+            provider: "azure-devops",
+            host: "dev.azure.com",
+            repository: "orgB/proj2/tools",
+            number: 88,
+            title: "External fork PR",
+            url: "https://dev.azure.com/orgB/proj2/_git/tools/pullrequest/88",
+            headBranch: "feat/fork-collision",
+            state: "open",
+            isCrossRepository: true,
+          },
+        ]);
+        const forkByBranch = yield* observations.known({
+          repositoryKey: "dev.azure.com/orgb/proj2/_git/tools",
+          branch: "feat/fork-collision",
+          urls: [],
+        });
+        assert.deepStrictEqual(forkByBranch, []);
+        const forkByUrl = yield* observations.known({
+          repositoryKey: null,
+          branch: null,
+          urls: ["https://orgB.visualstudio.com/proj2/_git/tools/pullrequest/88"],
+        });
+        assert.deepStrictEqual(
+          forkByUrl.map((entry) => entry.number),
+          [88],
+        );
       }),
   );
 

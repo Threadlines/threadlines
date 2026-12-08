@@ -4,12 +4,12 @@ Threadlines connects to Git hosting providers from the machine running the Threa
 
 ## Supported hosts
 
-| Host                                                                        | Browse, clone, publish | PR / MR preview & templates    | PR review & diffs                              | PR linking & auto-fix   | Auth method                                |
-| --------------------------------------------------------------------------- | ---------------------- | ------------------------------ | ---------------------------------------------- | ----------------------- | ------------------------------------------ |
-| **GitHub** (`github.com` and GitHub Enterprise Server)                      | Yes                    | Yes                            | Full review, inline diffs, synced viewed files | Yes                     | `gh` CLI (in-app browser or token, or CLI) |
-| **GitLab** (`gitlab.com` and self-hosted GitLab)                            | Yes                    | Yes                            | Full review, inline diffs, local viewed files  | Yes                     | `glab` CLI (in-app token or CLI)           |
-| **Bitbucket Cloud** (`bitbucket.org`)                                       | Yes                    | Preview & Draft (no templates) | Full review, inline diffs, local viewed files  | Yes (manual merge only) | In-app credentials or server env vars      |
-| **Azure DevOps** (`dev.azure.com`, `visualstudio.com`, `ssh.dev.azure.com`) | Yes                    | Yes                            | Full review, inline diffs, local viewed files  | No                      | `az` CLI + `azure-devops` extension        |
+| Host                                                                        | Browse, clone, publish | PR / MR preview & templates    | PR review & diffs                              | PR linking & auto-fix      | Auth method                                |
+| --------------------------------------------------------------------------- | ---------------------- | ------------------------------ | ---------------------------------------------- | -------------------------- | ------------------------------------------ |
+| **GitHub** (`github.com` and GitHub Enterprise Server)                      | Yes                    | Yes                            | Full review, inline diffs, synced viewed files | Yes                        | `gh` CLI (in-app browser or token, or CLI) |
+| **GitLab** (`gitlab.com` and self-hosted GitLab)                            | Yes                    | Yes                            | Full review, inline diffs, local viewed files  | Yes                        | `glab` CLI (in-app token or CLI)           |
+| **Bitbucket Cloud** (`bitbucket.org`)                                       | Yes                    | Preview & Draft (no templates) | Full review, inline diffs, local viewed files  | Yes (manual merge only)    | In-app credentials or server env vars      |
+| **Azure DevOps** (`dev.azure.com`, `visualstudio.com`, `ssh.dev.azure.com`) | Yes                    | Yes                            | Full review, inline diffs, local viewed files  | Yes (native auto-complete) | `az` CLI + `azure-devops` extension        |
 
 PR identities include provider, canonical hostname, repository, and number, so identically named repositories on `github.com` and a GitHub Enterprise Server host (or `gitlab.com` and self-hosted GitLab) stay separate.
 
@@ -82,6 +82,8 @@ Set `THREADLINES_BITBUCKET_API_BASE_URL` only if you route API requests through 
    ```
    If your organization requires a PAT, run `az devops login` as well.
 4. Rescan in **Settings > Source Control** to verify the connection.
+
+Azure DevOps supports branch-policy build checks, PR status checks, automatic PR linking, and failing-check and review-comment auto-fix. Use Azure DevOps native auto-complete in the PR popover instead of server-side auto-merge.
 
 ## Day-to-day workflows
 

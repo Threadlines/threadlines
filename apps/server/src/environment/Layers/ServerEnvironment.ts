@@ -148,6 +148,7 @@ export const makeServerEnvironment = Effect.fn("makeServerEnvironment")(function
       sourceControlMultiHostBrowse: true,
       gitLabPullRequestAutomation: true,
       bitbucketPullRequestAutomation: true,
+      azureDevOpsPullRequestAutomation: true,
       sourceControlProjectOverrides: true,
       sourceControlAgentGitRules: true,
       ...(driverAnswersOnTheSide("grok") ? { grokAnswersOnTheSide: true } : {}),

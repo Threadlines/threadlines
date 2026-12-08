@@ -24,6 +24,8 @@ it.effect("maps Azure DevOps PR summaries into provider-neutral change requests"
           headRefName: "feature/source-control",
           state: "open",
           updatedAt: Option.none(),
+          isCrossRepository: false,
+          autoMergeEnabled: true,
         }),
     });
 
@@ -42,6 +44,7 @@ it.effect("maps Azure DevOps PR summaries into provider-neutral change requests"
       state: "open",
       updatedAt: Option.none(),
       isCrossRepository: false,
+      autoMergeEnabled: true,
     });
   }),
 );

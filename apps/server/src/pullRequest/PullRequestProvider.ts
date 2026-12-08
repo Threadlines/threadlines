@@ -107,6 +107,8 @@ export interface ProviderChangeRequest {
   readonly needsBranchUpdate?: boolean;
   /** Whether the host is armed to merge it on its own; absent where the host does not say. */
   readonly autoMergeEnabled?: boolean;
+  /** True when the change request originates from a fork / cross-repository source. */
+  readonly isCrossRepository?: boolean;
 }
 
 /**
@@ -139,6 +141,7 @@ export type ProviderChangeRequestSummary = Pick<
   | "updatedAt"
   | "settledAt"
   | "autoMergeEnabled"
+  | "isCrossRepository"
 >;
 
 /**

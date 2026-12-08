@@ -27,10 +27,16 @@ describe("parsePullRequestReference", () => {
     ).toBe("https://bitbucket.org/acme/widgets/pull-requests/42/diff");
   });
 
-  it("accepts legacy Azure DevOps pull request URLs", () => {
+  it("accepts legacy and short-form Azure DevOps pull request URLs", () => {
     expect(
       parsePullRequestReference("https://acme.visualstudio.com/project/_git/t3code/pullrequest/42"),
     ).toBe("https://acme.visualstudio.com/project/_git/t3code/pullrequest/42");
+    expect(
+      parsePullRequestReference("https://dev.azure.com/acme/_git/t3code/pullrequest/42?_a=files"),
+    ).toBe("https://dev.azure.com/acme/_git/t3code/pullrequest/42?_a=files");
+    expect(
+      parsePullRequestReference("https://acme.visualstudio.com/_git/t3code/pullrequest/42"),
+    ).toBe("https://acme.visualstudio.com/_git/t3code/pullrequest/42");
   });
 
   it("accepts raw numbers", () => {
@@ -84,7 +90,17 @@ describe("parsePullRequestReference", () => {
     ).toBe("https://code.corp.internal/group/app/-/merge_requests/42");
   });
 
-  it("rejects non-pull-request input", () => {
+  it("rejects non-pull-request input and Azure DevOps SSH hosts", () => {
     expect(parsePullRequestReference("feature/my-branch")).toBeNull();
+    expect(
+      parsePullRequestReference(
+        "https://ssh.dev.azure.com/acme/project/_git/t3code/pullrequest/42",
+      ),
+    ).toBeNull();
+    expect(
+      parsePullRequestReference(
+        "https://vs-ssh.visualstudio.com/project/_git/t3code/pullrequest/42",
+      ),
+    ).toBeNull();
   });
 });

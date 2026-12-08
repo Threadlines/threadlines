@@ -160,6 +160,7 @@ function toChangeRequest(row: BitbucketPullRequestRow): ProviderChangeRequest {
     ...(reviewDecision === undefined ? {} : { reviewDecision }),
     // Bitbucket has no labels on a pull request.
     labels: [],
+    ...(row.isCrossRepository === undefined ? {} : { isCrossRepository: row.isCrossRepository }),
   };
 }
 
@@ -701,6 +702,7 @@ export const make = Effect.fn("makeBitbucketPullRequestProvider")(function* () {
                 commits: commits.items,
                 reviewThreads: partitioned.reviewThreads,
                 reactions: [],
+                viewerKnown: viewer !== null,
               };
             }),
           );
