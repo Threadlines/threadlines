@@ -629,6 +629,7 @@ import {
   ReportProblemResult,
 } from "./reportProblem.ts";
 import {
+  GitHubStarTelemetryEvent,
   RepositoryStarStatus,
   StarRepositoryInput,
   StarRepositoryResult,
@@ -809,6 +810,7 @@ export const WS_METHODS = {
   serverReportProblem: "server.reportProblem",
   serverGetRepositoryStarStatus: "server.getRepositoryStarStatus",
   serverStarRepository: "server.starRepository",
+  serverRecordGitHubStarEvent: "server.recordGitHubStarEvent",
   serverGetTraceDiagnostics: "server.getTraceDiagnostics",
   serverGetProcessDiagnostics: "server.getProcessDiagnostics",
   serverGetProcessResourceHistory: "server.getProcessResourceHistory",
@@ -1247,6 +1249,10 @@ export const WsServerStarRepositoryRpc = Rpc.make(WS_METHODS.serverStarRepositor
   payload: StarRepositoryInput,
   success: StarRepositoryResult,
   error: WsOwnerRequiredError,
+});
+/** Records an anonymous GitHub star prompt or external support link click. */
+export const WsServerRecordGitHubStarEventRpc = Rpc.make(WS_METHODS.serverRecordGitHubStarEvent, {
+  payload: GitHubStarTelemetryEvent,
 });
 
 export const WsServerGetProcessDiagnosticsRpc = Rpc.make(WS_METHODS.serverGetProcessDiagnostics, {
@@ -3348,6 +3354,7 @@ export const WsCoreRpcGroup = RpcGroup.make(
   WsServerReportProblemRpc,
   WsServerGetRepositoryStarStatusRpc,
   WsServerStarRepositoryRpc,
+  WsServerRecordGitHubStarEventRpc,
   WsServerGetTraceDiagnosticsRpc,
   WsServerGetProcessDiagnosticsRpc,
   WsServerGetProcessResourceHistoryRpc,

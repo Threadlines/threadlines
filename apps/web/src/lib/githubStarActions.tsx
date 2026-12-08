@@ -1,10 +1,15 @@
-import type { EnvironmentId } from "@threadlines/contracts";
+import type {
+  EnvironmentId,
+  GitHubStarPlacement,
+  GitHubStarPromptExternalReason,
+} from "@threadlines/contracts";
 import { ExternalLinkIcon, StarIcon } from "lucide-react";
 
 import { toastManager } from "../components/ui/toast";
 import {
   celebrateGitHubStar,
   markGitHubStarStatus,
+  recordGitHubStarEvent,
   starThreadlinesRepository,
   THREADLINES_GITHUB_URL,
   tryOpenGitHubRepositoryAfterAsync,
@@ -46,6 +51,9 @@ function openGitHubLinkProps(label: string, onOpen: () => void) {
     target: "_blank",
     rel: "noopener noreferrer",
     onClick: onOpen,
+    onAuxClick: (event: { readonly button: number }) => {
+      if (event.button === 1) onOpen();
+    },
     children: (
       <span className="inline-flex items-center gap-1.5">
         {label}
@@ -63,14 +71,42 @@ function openGitHubLinkProps(label: string, onOpen: () => void) {
 export function showDowntimeStarPromptToast(input: {
   readonly environmentId: EnvironmentId | null;
   readonly initialLogin: string | null;
+  readonly initialExternalReason?: GitHubStarPromptExternalReason;
 }): string {
   let closed = false;
   let starred = false;
+  let openedGitHub = false;
+  let dismissalHandled = false;
   let activeLogin = input.initialLogin;
 
+  void recordGitHubStarEvent(
+    activeLogin !== null
+      ? { kind: "prompt_shown", mode: "one_click" }
+      : {
+          kind: "prompt_shown",
+          mode: "external_link",
+          ghStatus: input.initialExternalReason ?? "signed_out",
+        },
+    input.environmentId,
+  );
+
+  const markExternalGitHubOpened = (fallback: boolean) => {
+    if (openedGitHub) return;
+    openedGitHub = true;
+    void recordGitHubStarEvent(
+      { kind: "link_clicked", placement: "popup", target: "star", fallback },
+      input.environmentId,
+    );
+  };
+
   const dismissPrompt = () => {
+    if (dismissalHandled) return;
+    dismissalHandled = true;
     if (!starred) {
       void markGitHubStarStatus("dismissed");
+      if (!openedGitHub) {
+        void recordGitHubStarEvent({ kind: "prompt_dismissed" }, input.environmentId);
+      }
     }
   };
 
@@ -91,15 +127,18 @@ export function showDowntimeStarPromptToast(input: {
           allowRetryLogin !== null
             ? {
                 children: "Try again",
-                onClick: () => void starInPlace(allowRetryLogin),
+                onClick: () => void starInPlace(allowRetryLogin, true),
               }
             : { children: "Dismiss", onClick: close },
-        actionLinkProps: openGitHubLinkProps("Open GitHub", close),
+        actionLinkProps: openGitHubLinkProps("Open GitHub", () => {
+          markExternalGitHubOpened(true);
+          close();
+        }),
       },
     });
   };
 
-  const starInPlace = async (login: string) => {
+  const starInPlace = async (login: string, retry = false) => {
     activeLogin = login;
     toastManager.update(toastId, {
       actionProps: { children: "Starring…", disabled: true },
@@ -114,6 +153,8 @@ export function showDowntimeStarPromptToast(input: {
     const result = await starThreadlinesRepository({
       login,
       environmentId: input.environmentId,
+      placement: "popup",
+      ...(retry ? { retry: true } : {}),
     });
     if (closed) return;
 
@@ -136,7 +177,7 @@ export function showDowntimeStarPromptToast(input: {
           description: `GitHub on this computer is now signed in as @${result.activeLogin}. One click stars it right here.`,
           actionProps: {
             children: starInPlaceButtonContent(),
-            onClick: () => void starInPlace(result.activeLogin),
+            onClick: () => void starInPlace(result.activeLogin, true),
           },
           data: {
             actionLayout: "stacked-end",
@@ -151,6 +192,7 @@ export function showDowntimeStarPromptToast(input: {
       case "signedOut":
       case "noGitHubCli":
         if (tryOpenGitHubRepositoryAfterAsync()) {
+          markExternalGitHubOpened(true);
           close();
           return;
         }
@@ -191,7 +233,10 @@ export function showDowntimeStarPromptToast(input: {
       secondaryActionProps: { children: "Dismiss", onClick: close },
       ...(activeLogin === null
         ? {
-            actionLinkProps: openGitHubLinkProps(STAR_BUTTON_LABEL, close),
+            actionLinkProps: openGitHubLinkProps(STAR_BUTTON_LABEL, () => {
+              markExternalGitHubOpened(false);
+              close();
+            }),
           }
         : {}),
     },
@@ -207,6 +252,8 @@ export function showDowntimeStarPromptToast(input: {
 export async function starRepositoryWithFeedback(input: {
   readonly login: string;
   readonly environmentId: EnvironmentId | null;
+  readonly placement: GitHubStarPlacement;
+  readonly retry?: boolean;
 }): Promise<boolean> {
   const result = await starThreadlinesRepository(input);
 
@@ -234,6 +281,8 @@ export async function starRepositoryWithFeedback(input: {
             void starRepositoryWithFeedback({
               login: result.activeLogin,
               environmentId: input.environmentId,
+              placement: input.placement,
+              retry: true,
             });
           },
         },
@@ -253,7 +302,13 @@ export async function starRepositoryWithFeedback(input: {
     case "permissionDenied":
     case "signedOut":
     case "noGitHubCli": {
-      if (tryOpenGitHubRepositoryAfterAsync()) return false;
+      if (tryOpenGitHubRepositoryAfterAsync()) {
+        void recordGitHubStarEvent(
+          { kind: "link_clicked", placement: input.placement, target: "star", fallback: true },
+          input.environmentId,
+        );
+        return false;
+      }
       const id = toastManager.add({
         title: "Open GitHub to star Threadlines",
         description:
@@ -269,7 +324,13 @@ export async function starRepositoryWithFeedback(input: {
             children: "Dismiss",
             onClick: () => toastManager.close(id),
           },
-          actionLinkProps: openGitHubLinkProps("Open GitHub", () => toastManager.close(id)),
+          actionLinkProps: openGitHubLinkProps("Open GitHub", () => {
+            void recordGitHubStarEvent(
+              { kind: "link_clicked", placement: input.placement, target: "star", fallback: true },
+              input.environmentId,
+            );
+            toastManager.close(id);
+          }),
         },
       });
       return false;
@@ -289,10 +350,16 @@ export async function starRepositoryWithFeedback(input: {
             children: "Try again",
             onClick: () => {
               toastManager.close(id);
-              void starRepositoryWithFeedback(input);
+              void starRepositoryWithFeedback({ ...input, retry: true });
             },
           },
-          actionLinkProps: openGitHubLinkProps("Open GitHub", () => toastManager.close(id)),
+          actionLinkProps: openGitHubLinkProps("Open GitHub", () => {
+            void recordGitHubStarEvent(
+              { kind: "link_clicked", placement: input.placement, target: "star", fallback: true },
+              input.environmentId,
+            );
+            toastManager.close(id);
+          }),
         },
       });
       return false;

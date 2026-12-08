@@ -178,6 +178,7 @@ function createBrowserLocalApi(resolveRpcClient?: () => WsRpcClient | null): Loc
       reportProblem: (input) => withServer((server) => server.reportProblem(input)),
       getRepositoryStarStatus: () => withServer((server) => server.getRepositoryStarStatus()),
       starRepository: (input) => withServer((server) => server.starRepository(input)),
+      recordGitHubStarEvent: (input) => withServer((server) => server.recordGitHubStarEvent(input)),
       getTraceDiagnostics: () => withServer((server) => server.getTraceDiagnostics()),
       getProcessDiagnostics: () => withServer((server) => server.getProcessDiagnostics()),
       getProcessResourceHistory: (input) =>

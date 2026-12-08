@@ -2,11 +2,14 @@ import { useAtomValue } from "@effect/atom-react";
 import { sourceControlDiscoveryStateAtom } from "@threadlines/client-runtime";
 import type {
   EnvironmentId,
+  GitHubStarPlacement,
   GitHubStarPromptStatus,
+  GitHubStarTelemetryEvent,
   RepositoryStarStatus,
   SourceControlDiscoveryResult,
   StarRepositoryResult,
 } from "@threadlines/contracts";
+import { isGitHubStarProgressEligible } from "@threadlines/shared/githubStarState";
 import { THREADLINES_GITHUB_URL, THREADLINES_SPONSOR_URL } from "@threadlines/shared/reportIssue";
 import * as Option from "effect/Option";
 import { useEffect, useSyncExternalStore } from "react";
@@ -15,7 +18,9 @@ import {
   readPrimaryEnvironmentDescriptor,
   usePrimaryEnvironmentDescriptor,
 } from "../environments/primary";
+import { readEnvironmentDescriptor } from "../environments/runtime";
 import { usePrimarySessionAccess } from "../hooks/useAuthAccess";
+import { isMobileLayoutNow } from "../hooks/useMediaQuery";
 import {
   ensureClientSettingsHydrated,
   getClientSettings,
@@ -35,6 +40,8 @@ const PRIMARY_CACHE_KEY = "primary";
 // Separate from CLIENT_SETTINGS_STORAGE_KEY so claiming never nests the
 // non-reentrant Web Lock used by updateBrowserClientSettings.
 const STAR_PROMPT_CLAIM_LOCK = "threadlines:github-star-prompt-claim";
+const STAR_PROMPT_ELIGIBLE_LOCK = "threadlines:github-star-prompt-eligible";
+const ELIGIBLE_REPORTED_STORAGE_KEY = "threadlines:github-star-prompt:eligible-reported";
 
 interface CachedStarEntry {
   readonly status: RepositoryStarStatus;
@@ -46,6 +53,9 @@ const inFlightStatusFetchByEnv = new Map<string, Promise<RepositoryStarStatus | 
 const attemptedPassiveFetchByEnv = new Set<string>();
 const cacheListeners = new Set<() => void>();
 let authEpoch = 0;
+let eligibleReportedInSession = false;
+let skippedReportedInSession = false;
+let inFlightEligibleReport: Promise<boolean> | null = null;
 
 function emitCacheChange(): void {
   for (const listener of cacheListeners) listener();
@@ -98,9 +108,17 @@ export function setCachedRepositoryStarStatus(
 
 export function resetGitHubStarCacheForTests(): void {
   authEpoch += 1;
+  eligibleReportedInSession = false;
+  skippedReportedInSession = false;
+  inFlightEligibleReport = null;
   starCacheByEnv.clear();
   inFlightStatusFetchByEnv.clear();
   attemptedPassiveFetchByEnv.clear();
+  try {
+    window.localStorage.removeItem(ELIGIBLE_REPORTED_STORAGE_KEY);
+  } catch {
+    // Ignore storage errors in restricted environments.
+  }
   emitCacheChange();
 }
 
@@ -201,7 +219,22 @@ export async function fetchRepositoryStarStatus(
       if (epoch !== authEpoch) return null;
       setCachedRepositoryStarStatus(status, environmentId);
       if (status.status === "signedIn" && status.starred) {
-        void markGitHubStarStatus("starred");
+        void (async () => {
+          const hydrated = await ensureClientSettingsHydrated();
+          if (hydrated) {
+            const settings = getClientSettings();
+            if (
+              settings.githubStarPromptStatus === "pending" &&
+              (eligibleReportedInSession ||
+                readStoredEligibleReported() ||
+                inFlightEligibleReport !== null ||
+                (!isMobileLayoutNow() && isGitHubStarProgressEligible(settings.githubStarProgress)))
+            ) {
+              void reportGitHubStarPromptSkipped(environmentId);
+            }
+          }
+          await markGitHubStarStatus("starred");
+        })();
       }
       return status;
     } catch {
@@ -251,6 +284,100 @@ export function useEnsureGitHubStarStatus(options: {
   }, [options.enabled, options.environmentId]);
 }
 
+function supportsGitHubStarTelemetry(environmentId?: EnvironmentId | null): boolean {
+  const primary = readPrimaryEnvironmentDescriptor();
+  const descriptor = environmentId
+    ? primary?.environmentId === environmentId
+      ? primary
+      : readEnvironmentDescriptor(environmentId)
+    : primary;
+  // When no descriptor is mounted (e.g. direct localApi test stubs), rely on
+  // whether the server handle exposes `recordGitHubStarEvent`.
+  if (!descriptor) return true;
+  return descriptor.capabilities.githubStarTelemetry === true;
+}
+
+/**
+ * Best-effort anonymous GitHub star/sponsor telemetry sent to the connected
+ * server. Never throws or blocks user actions, and skips older servers that do
+ * not advertise `githubStarTelemetry`.
+ */
+export async function recordGitHubStarEvent(
+  event: GitHubStarTelemetryEvent,
+  environmentId?: EnvironmentId | null,
+): Promise<boolean> {
+  if (!supportsGitHubStarTelemetry(environmentId)) return false;
+  const server = readSourceControlServer(environmentId ? { environmentId } : undefined);
+  if (!server || typeof server.recordGitHubStarEvent !== "function") return false;
+  try {
+    await server.recordGitHubStarEvent(event);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function readStoredEligibleReported(): boolean {
+  try {
+    return window.localStorage.getItem(ELIGIBLE_REPORTED_STORAGE_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function writeStoredEligibleReported(): void {
+  try {
+    window.localStorage.setItem(ELIGIBLE_REPORTED_STORAGE_KEY, "1");
+  } catch {
+    // Ignore storage errors in restricted environments.
+  }
+}
+
+/**
+ * Records `prompt_eligible` at most once per client across windows and
+ * restarts, only marking local storage after the server accepts the event.
+ */
+export async function reportGitHubStarPromptEligible(
+  environmentId?: EnvironmentId | null,
+): Promise<boolean> {
+  if (eligibleReportedInSession || readStoredEligibleReported()) return true;
+  if (!supportsGitHubStarTelemetry(environmentId)) return false;
+  if (inFlightEligibleReport !== null) return inFlightEligibleReport;
+  const request = withNamedLock(STAR_PROMPT_ELIGIBLE_LOCK, async () => {
+    if (eligibleReportedInSession || readStoredEligibleReported()) return true;
+    const sent = await recordGitHubStarEvent({ kind: "prompt_eligible" }, environmentId);
+    if (!sent) return false;
+    eligibleReportedInSession = true;
+    writeStoredEligibleReported();
+    return true;
+  }).finally(() => {
+    if (inFlightEligibleReport === request) {
+      inFlightEligibleReport = null;
+    }
+  });
+  inFlightEligibleReport = request;
+  return request;
+}
+
+/**
+ * Records `prompt_skipped_already_starred` at most once per session when an
+ * eligible pending prompt is suppressed by an already-starred status lookup.
+ */
+export async function reportGitHubStarPromptSkipped(
+  environmentId?: EnvironmentId | null,
+): Promise<boolean> {
+  if (skippedReportedInSession) return true;
+  skippedReportedInSession = true;
+  const sent = await recordGitHubStarEvent(
+    { kind: "prompt_skipped_already_starred" },
+    environmentId,
+  );
+  if (!sent) {
+    skippedReportedInSession = false;
+  }
+  return sent;
+}
+
 /**
  * Stars Threadlines on GitHub via the owner's server using the explicitly
  * shown account login. Updates local cache and client settings on completion.
@@ -258,6 +385,8 @@ export function useEnsureGitHubStarStatus(options: {
 export async function starThreadlinesRepository(input: {
   readonly login: string;
   readonly environmentId?: EnvironmentId | null;
+  readonly placement?: GitHubStarPlacement;
+  readonly retry?: boolean;
 }): Promise<StarRepositoryResult> {
   const server = readSourceControlServer(
     input.environmentId ? { environmentId: input.environmentId } : undefined,
@@ -269,7 +398,11 @@ export async function starThreadlinesRepository(input: {
     };
   }
   try {
-    const result = await server.starRepository({ login: input.login });
+    const result = await server.starRepository({
+      login: input.login,
+      ...(input.placement !== undefined ? { placement: input.placement } : {}),
+      ...(input.retry ? { retry: true } : {}),
+    });
     if (result.status === "starred") {
       const existing = readCachedRepositoryStarStatus(input.environmentId);
       const sponsoring =
@@ -304,10 +437,14 @@ export async function starThreadlinesRepository(input: {
   }
 }
 
-async function withStarPromptClaimLock<T>(task: () => Promise<T>): Promise<T> {
+async function withNamedLock<T>(lockName: string, task: () => Promise<T>): Promise<T> {
   const locks = typeof navigator === "undefined" ? undefined : navigator.locks;
   if (!locks) return task();
-  return locks.request(STAR_PROMPT_CLAIM_LOCK, task);
+  return locks.request(lockName, task);
+}
+
+async function withStarPromptClaimLock<T>(task: () => Promise<T>): Promise<T> {
+  return withNamedLock(STAR_PROMPT_CLAIM_LOCK, task);
 }
 
 /**

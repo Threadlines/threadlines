@@ -100,6 +100,7 @@ import { Button } from "../ui/button";
 import { openReportProblemDialog } from "../ReportProblemDialog";
 import { openWhatsNewDialog } from "../WhatsNewDialog";
 import {
+  recordGitHubStarEvent,
   THREADLINES_GITHUB_URL,
   THREADLINES_SPONSOR_URL,
   useEnsureGitHubStarStatus,
@@ -1513,7 +1514,7 @@ export function GitHubRepositoryRow() {
     if (!login || starring) return;
     setStarring(true);
     try {
-      await starRepositoryWithFeedback({ login, environmentId });
+      await starRepositoryWithFeedback({ login, environmentId, placement: "settings" });
     } finally {
       setStarring(false);
     }
@@ -1540,7 +1541,25 @@ export function GitHubRepositoryRow() {
           ) : (
             <Button
               render={
-                <a href={THREADLINES_SPONSOR_URL} target="_blank" rel="noopener noreferrer" />
+                <a
+                  href={THREADLINES_SPONSOR_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={() => {
+                    void recordGitHubStarEvent(
+                      { kind: "link_clicked", placement: "settings", target: "sponsor" },
+                      environmentId,
+                    );
+                  }}
+                  onAuxClick={(event) => {
+                    if (event.button === 1) {
+                      void recordGitHubStarEvent(
+                        { kind: "link_clicked", placement: "settings", target: "sponsor" },
+                        environmentId,
+                      );
+                    }
+                  }}
+                />
               }
               size="xs"
               variant="outline"
@@ -1574,7 +1593,37 @@ export function GitHubRepositoryRow() {
             </Button>
           ) : (
             <Button
-              render={<a href={THREADLINES_GITHUB_URL} target="_blank" rel="noopener noreferrer" />}
+              render={
+                <a
+                  href={THREADLINES_GITHUB_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={() => {
+                    void recordGitHubStarEvent(
+                      {
+                        kind: "link_clicked",
+                        placement: "settings",
+                        target: "star",
+                        fallback: false,
+                      },
+                      environmentId,
+                    );
+                  }}
+                  onAuxClick={(event) => {
+                    if (event.button === 1) {
+                      void recordGitHubStarEvent(
+                        {
+                          kind: "link_clicked",
+                          placement: "settings",
+                          target: "star",
+                          fallback: false,
+                        },
+                        environmentId,
+                      );
+                    }
+                  }}
+                />
+              }
               size="xs"
               variant="outline"
               className="gap-1.5"

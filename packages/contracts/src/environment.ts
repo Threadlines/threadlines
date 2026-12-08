@@ -96,6 +96,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   linkedThreadRead: Schema.optionalKey(Schema.Boolean),
   /** The server accepts `links.noteFleetViewed` for anonymous Fleet visit counts. */
   fleetViewTelemetry: Schema.optionalKey(Schema.Boolean),
+  /** The server accepts `server.recordGitHubStarEvent` for anonymous GitHub star prompt telemetry. */
+  githubStarTelemetry: Schema.optionalKey(Schema.Boolean),
   /** The server runs scheduled tasks. Absent until a server ships them. */
   scheduledTasks: Schema.optionalKey(Schema.Boolean),
   /** The server keeps a theme library (`themes.*`, docs/design/custom-themes.md). */
