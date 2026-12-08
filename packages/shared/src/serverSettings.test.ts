@@ -465,4 +465,48 @@ describe("serverSettings helpers", () => {
     );
     expect(clearedB.sourceControlProjectOverrides).toEqual({});
   });
+
+  it("normalizes Agent Git rules and preserves explicit empty/false project overrides", () => {
+    const projectA = ProjectId.make("project-agent-git-a");
+    const computerRestricted = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
+      agentGitBlockPushIn: ["scheduledTasks", "childThreads", "scheduledTasks"],
+      agentGitBlockForcePushIn: ["chats", "childThreads", "goals", "scheduledTasks"],
+      agentGitBlockAiTrailers: true,
+    });
+    expect(computerRestricted.agentGitBlockPushIn).toEqual(["childThreads", "scheduledTasks"]);
+    expect(computerRestricted.agentGitBlockAiTrailers).toBe(true);
+
+    // An unrelated patch must not clear or reset existing Agent Git rules.
+    const afterUnrelatedPatch = applyServerSettingsPatch(computerRestricted, {
+      sourceControlBranchPrefix: "feat/",
+    });
+    expect(afterUnrelatedPatch.agentGitBlockPushIn).toEqual(["childThreads", "scheduledTasks"]);
+    expect(afterUnrelatedPatch.agentGitBlockAiTrailers).toBe(true);
+
+    // Explicit `[]` and `false` project overrides relax stricter computer defaults.
+    const relaxedProject = applyServerSettingsPatch(
+      afterUnrelatedPatch,
+      buildSourceControlProjectOverridePatch(projectA, {
+        agentGitBlockPushIn: [],
+        agentGitBlockForcePushIn: ["goals", "chats", "goals"],
+        agentGitBlockAiTrailers: false,
+      }),
+    );
+    const effectiveRelaxed = resolveEffectiveSourceControlSettings(relaxedProject, projectA);
+    expect(effectiveRelaxed.agentGitBlockPushIn).toEqual([]);
+    expect(effectiveRelaxed.agentGitBlockForcePushIn).toEqual(["chats", "goals"]);
+    expect(effectiveRelaxed.agentGitBlockAiTrailers).toBe(false);
+
+    // Clearing project override restores computer defaults.
+    const restoredProject = applyServerSettingsPatch(
+      relaxedProject,
+      buildSourceControlProjectOverridePatch(projectA, {
+        clear: ["agentGitBlockPushIn", "agentGitBlockAiTrailers"],
+      }),
+    );
+    const effectiveRestored = resolveEffectiveSourceControlSettings(restoredProject, projectA);
+    expect(effectiveRestored.agentGitBlockPushIn).toEqual(["childThreads", "scheduledTasks"]);
+    expect(effectiveRestored.agentGitBlockForcePushIn).toEqual(["chats", "goals"]);
+    expect(effectiveRestored.agentGitBlockAiTrailers).toBe(true);
+  });
 });

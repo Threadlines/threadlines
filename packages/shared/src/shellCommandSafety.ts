@@ -283,9 +283,16 @@ interface Redirect {
   readonly target: string;
 }
 
+interface ShellHeredoc {
+  readonly body: string;
+  readonly quoted: boolean;
+}
+
 interface SimpleCommand {
   readonly words: string[];
   readonly redirects: Redirect[];
+  readonly heredocs: ShellHeredoc[];
+  readonly substitutions: string[];
   /** Index of the pipeline this command belongs to. */
   readonly pipeline: number;
   /** Its position in that pipeline (0 = first stage). */
@@ -386,12 +393,20 @@ function lexShell(text: string, dialect: ShellDialect): LexResult {
 
   let words: string[] = [];
   let redirects: Redirect[] = [];
+  let commandHeredocs: ShellHeredoc[] = [];
+  let commandSubstitutions: string[] = [];
   let word = "";
   let inWord = false;
+  let wordWasQuoted = false;
   let pendingRedirect: string | null = null;
   let pipeline = 0;
   let stage = 0;
-  const pendingHeredocs: Array<{ delimiter: string; stripTabs: boolean }> = [];
+  const pendingHeredocs: Array<{
+    delimiter: string;
+    stripTabs: boolean;
+    quoted: boolean;
+    target: ShellHeredoc[];
+  }> = [];
   // PowerShell escapes with a backtick; POSIX uses it for substitution.
   const escapeChar = dialect === "powershell" ? "`" : "\\";
 
@@ -402,6 +417,8 @@ function lexShell(text: string, dialect: ShellDialect): LexResult {
         pendingHeredocs.push({
           delimiter: word.replace(/["']/g, ""),
           stripTabs: pendingRedirect === "<<-",
+          quoted: wordWasQuoted,
+          target: commandHeredocs,
         });
       }
       redirects.push({ op: pendingRedirect, target: word });
@@ -411,14 +428,24 @@ function lexShell(text: string, dialect: ShellDialect): LexResult {
     }
     word = "";
     inWord = false;
+    wordWasQuoted = false;
   };
   const finishCommand = (next: "pipe" | "list") => {
     finishWord();
     if (words.length > 0 || redirects.length > 0) {
-      commands.push({ words, redirects, pipeline, stage });
+      commands.push({
+        words,
+        redirects,
+        heredocs: commandHeredocs,
+        substitutions: commandSubstitutions,
+        pipeline,
+        stage,
+      });
     }
     words = [];
     redirects = [];
+    commandHeredocs = [];
+    commandSubstitutions = [];
     pendingRedirect = null;
     if (next === "pipe") {
       stage += 1;
@@ -436,11 +463,15 @@ function lexShell(text: string, dialect: ShellDialect): LexResult {
   const addSubstitution = (start: number, closeIndex: number | null, innerStart: number) => {
     if (closeIndex === null) {
       unterminated = true;
-      substitutions.push(text.slice(innerStart));
-      continueLinesIn(text.slice(innerStart));
+      const inner = text.slice(innerStart);
+      substitutions.push(inner);
+      commandSubstitutions.push(inner);
+      continueLinesIn(inner);
       return text.length;
     }
-    substitutions.push(text.slice(innerStart, closeIndex - 1));
+    const inner = text.slice(innerStart, closeIndex - 1);
+    substitutions.push(inner);
+    commandSubstitutions.push(inner);
     continueLinesIn(text.slice(start, closeIndex));
     word += text.slice(start, closeIndex);
     inWord = true;
@@ -469,12 +500,14 @@ function lexShell(text: string, dialect: ShellDialect): LexResult {
       if (next !== undefined) {
         word += next;
         inWord = true;
+        wordWasQuoted = true;
       }
       index += 2;
       continue;
     }
 
     if (char === "'") {
+      wordWasQuoted = true;
       const close = text.indexOf("'", index + 1);
       if (close === -1) {
         unterminated = true;
@@ -492,6 +525,7 @@ function lexShell(text: string, dialect: ShellDialect): LexResult {
     }
 
     if (char === '"') {
+      wordWasQuoted = true;
       let cursor = index + 1;
       let closed = false;
       inWord = true;
@@ -574,7 +608,9 @@ function lexShell(text: string, dialect: ShellDialect): LexResult {
           bodyLines.push(line);
         }
         if (!closed) unterminated = true;
-        heredocBodies.push(bodyLines.join("\n"));
+        const body = bodyLines.join("\n");
+        heredocBodies.push(body);
+        heredoc.target.push({ body, quoted: heredoc.quoted });
       }
       if (index <= text.length) lineStartsTopLevel.push(true);
       continue;
@@ -1628,6 +1664,134 @@ function analyze(text: string, dialect: ShellDialect, find: Finder, depth: numbe
     }
   }
   return lexed;
+}
+
+export interface ExtractedShellCommand {
+  readonly name: string;
+  readonly args: ReadonlyArray<string>;
+  readonly heredocs: ReadonlyArray<ShellHeredoc>;
+  readonly hereStrings: ReadonlyArray<string>;
+  readonly pipedInputs: ReadonlyArray<string>;
+  readonly substitutions: ReadonlyArray<string>;
+  readonly substitutionHeredocs: ReadonlyArray<string>;
+}
+
+const STDIN_EMITTERS: ReadonlySet<string> = new Set(["cat", "echo", "printf"]);
+
+function collectSubstitutionHeredocs(
+  text: string,
+  dialect: ShellDialect,
+  depth: number,
+  out: string[],
+): void {
+  if (depth > 4) return;
+  const lexed = lexShell(text, dialect);
+  for (const command of lexed.commands) {
+    for (const heredoc of command.heredocs) {
+      out.push(heredoc.body);
+    }
+  }
+  for (const inner of lexed.substitutions) {
+    collectSubstitutionHeredocs(inner, dialect, depth + 1, out);
+  }
+}
+
+function collectExtractedShellCommands(
+  text: string,
+  dialect: ShellDialect,
+  depth: number,
+  out: ExtractedShellCommand[],
+): void {
+  if (depth > 4) return;
+  const lexed = lexShell(text, dialect);
+  const stagesByPipeline = new Map<
+    number,
+    Array<{
+      readonly name: string | null;
+      readonly args: string[];
+      readonly heredocs: ReadonlyArray<ShellHeredoc>;
+      readonly hereStrings: ReadonlyArray<string>;
+    }>
+  >();
+
+  for (const command of lexed.commands) {
+    const { name, args, inline } = unwrapCommand(command.words);
+    const hereStrings = command.redirects
+      .filter((redirect) => redirect.op === "<<<")
+      .map((redirect) => redirect.target);
+    const stages = stagesByPipeline.get(command.pipeline) ?? [];
+    const pipedInputs: string[] = [];
+    for (const prior of stages) {
+      if (prior.name !== null && STDIN_EMITTERS.has(prior.name)) {
+        for (const heredoc of prior.heredocs) {
+          pipedInputs.push(heredoc.body);
+        }
+        for (const hereString of prior.hereStrings) {
+          pipedInputs.push(hereString);
+        }
+        if (prior.name === "echo" || prior.name === "printf") {
+          pipedInputs.push(prior.args.join(" "));
+        }
+      }
+    }
+    stages.push({ name, args, heredocs: command.heredocs, hereStrings });
+    stagesByPipeline.set(command.pipeline, stages);
+
+    if (name !== null) {
+      const substitutionHeredocs: string[] = [];
+      for (const inner of command.substitutions) {
+        collectSubstitutionHeredocs(inner, dialect, depth + 1, substitutionHeredocs);
+      }
+      out.push({
+        name,
+        args,
+        heredocs: command.heredocs,
+        hereStrings,
+        pipedInputs,
+        substitutions: command.substitutions,
+        substitutionHeredocs,
+      });
+
+      if (inline !== null && inline.length > 0) {
+        collectExtractedShellCommands(
+          inline,
+          POWERSHELLS.has(name) ? "powershell" : dialect,
+          depth + 1,
+          out,
+        );
+      }
+
+      if (SHELLS.has(name) || POWERSHELLS.has(name)) {
+        const innerDialect: ShellDialect = POWERSHELLS.has(name) ? "powershell" : dialect;
+        for (const heredoc of command.heredocs) {
+          collectExtractedShellCommands(heredoc.body, innerDialect, depth + 1, out);
+        }
+        for (const hereString of hereStrings) {
+          collectExtractedShellCommands(hereString, innerDialect, depth + 1, out);
+        }
+        for (const piped of pipedInputs) {
+          collectExtractedShellCommands(piped, innerDialect, depth + 1, out);
+        }
+      }
+    }
+  }
+
+  for (const inner of lexed.substitutions) {
+    collectExtractedShellCommands(inner, dialect, depth + 1, out);
+  }
+}
+
+/**
+ * Extracts unwrapped shell commands from a POSIX or PowerShell command string
+ * without treating unrelated quoted heredocs as executable shell code.
+ */
+export function extractShellCommands(
+  text: string,
+  dialect: ShellDialect,
+): ReadonlyArray<ExtractedShellCommand> {
+  const out: ExtractedShellCommand[] = [];
+  collectExtractedShellCommands(text, dialect, 0, out);
+  return out;
 }
 
 /** Reads a command and decides whether one click may run it. */
