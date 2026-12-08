@@ -150,6 +150,16 @@ export function computeManagedGoalTurnTokens(
   };
 }
 
+export function formatManagedGoalElapsed(seconds: number): string {
+  const whole = Math.max(0, Math.floor(seconds));
+  if (whole < 60) return `${whole}s`;
+  const totalMinutes = Math.floor(whole / 60);
+  if (totalMinutes < 60) return `${totalMinutes}m`;
+  const hours = Math.floor(totalMinutes / 60);
+  const minutes = totalMinutes % 60;
+  return minutes === 0 ? `${hours}h` : `${hours}h ${minutes}m`;
+}
+
 export function formatManagedGoalStartPrompt(input: {
   readonly objective: string;
   readonly tokenBudget: number | null;
@@ -165,12 +175,12 @@ export function formatManagedGoalStartPrompt(input: {
   }
   lines.push(
     "",
-    "Work autonomously toward this goal across turns. Keep making concrete progress and verifying your changes without stopping to ask for confirmation unless you are genuinely blocked on a decision, credential, or missing requirement.",
+    "Work autonomously toward this goal without stopping to ask for confirmation unless you are blocked on a user decision, missing credential, or broken environment.",
     "At the end of your reply:",
     `- Include \`${MANAGED_GOAL_COMPLETE_MARKER}\` on its own line once the goal is fully achieved and verified.`,
-    "- Include `<!-- GOAL_BLOCKED: brief reason -->` on its own line if you cannot proceed without input from the user.",
+    "- Include `<!-- GOAL_BLOCKED: brief reason -->` on its own line if you cannot proceed without user input or because of a broken environment or credential.",
     `- Include \`${MANAGED_GOAL_CANCELLED_MARKER}\` on its own line only if the user explicitly asks to cancel the goal.`,
-    "If more work remains, summarize your progress briefly and stop; Threadlines will automatically continue the next round.",
+    "Keep working until the goal is complete or you are blocked; if your turn ends before then, Threadlines will automatically continue the next round.",
   );
   return lines.join("\n");
 }
@@ -181,21 +191,27 @@ export function formatManagedGoalContinuePrompt(input: {
   readonly maxRounds: number;
   readonly tokensUsed: number;
   readonly tokenBudget: number | null;
+  readonly timeUsedSeconds?: number | undefined;
   readonly context?: string | undefined;
 }): string {
   const lines: Array<string> = [];
   if (input.context && input.context.trim().length > 0) {
     lines.push(input.context.trim(), "");
   }
-  const budgetNote =
-    input.tokenBudget !== null
-      ? ` (${Math.max(0, input.tokenBudget - input.tokensUsed).toLocaleString("en-US")} of ${input.tokenBudget.toLocaleString("en-US")} tokens remaining)`
-      : "";
+  const details = [`round ${input.round} of ${input.maxRounds}`];
+  if (input.timeUsedSeconds !== undefined && input.timeUsedSeconds >= 0) {
+    details.push(`${formatManagedGoalElapsed(input.timeUsedSeconds)} elapsed`);
+  }
+  if (input.tokenBudget !== null) {
+    details.push(
+      `${Math.max(0, input.tokenBudget - input.tokensUsed).toLocaleString("en-US")} of ${input.tokenBudget.toLocaleString("en-US")} tokens remaining`,
+    );
+  }
   lines.push(
-    `Continue working toward the active goal (round ${input.round} of ${input.maxRounds}${budgetNote}): ${input.objective.trim()}`,
+    `Continue working toward the active goal (${details.join(", ")}): ${input.objective.trim()}`,
     "",
-    "Pick up where you left off, make concrete progress, and verify your changes.",
-    `When the goal is fully achieved and verified, include \`${MANAGED_GOAL_COMPLETE_MARKER}\` on its own line at the end of your reply. If genuinely blocked on user input, include \`<!-- GOAL_BLOCKED: brief reason -->\` on its own line.`,
+    "Pick up where you left off and keep working until the goal is complete or you are blocked.",
+    `When the goal is fully achieved and verified, include \`${MANAGED_GOAL_COMPLETE_MARKER}\` on its own line at the end of your reply. If blocked on user input, missing credentials, or a broken environment, include \`<!-- GOAL_BLOCKED: brief reason -->\` on its own line.`,
   );
   return lines.join("\n");
 }

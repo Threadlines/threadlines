@@ -3933,6 +3933,10 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
                   tokenBudget: current.supportsTokenBudget
                     ? (current.snapshot.tokenBudget ?? null)
                     : null,
+                  timeUsedSeconds: accumulateManagedGoalElapsedSeconds(
+                    current,
+                    yield* Clock.currentTimeMillis,
+                  ),
                   context: input.context,
                 });
           current.pendingPromptKind = null;

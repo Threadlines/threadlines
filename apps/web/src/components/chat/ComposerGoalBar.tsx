@@ -606,7 +606,7 @@ function ComposerGoalEditor({
         </p>
       ) : tokenBudgetInvalid ? (
         <p className="text-xs text-destructive-foreground" role="alert">
-          Enter a positive token budget, like 50k or 200,000.
+          Enter a positive token budget, like 500k or 2M (or leave blank for no cap).
         </p>
       ) : null}
       <div className="flex flex-wrap items-center gap-2">
@@ -616,7 +616,7 @@ function ComposerGoalEditor({
             size="sm"
             inputMode="text"
             value={tokenBudgetDraft}
-            placeholder="Token budget, e.g. 50k"
+            placeholder="Token budget, e.g. 500k"
             aria-invalid={tokenBudgetInvalid}
             className="w-44"
             onChange={(event) => setTokenBudgetDraft(event.target.value)}
