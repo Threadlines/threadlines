@@ -2,6 +2,7 @@ import { ExternalLinkIcon, HeartIcon, MessageCircleWarningIcon, StarIcon } from 
 import { useState } from "react";
 
 import {
+  recordGitHubStarEvent,
   THREADLINES_GITHUB_URL,
   THREADLINES_SPONSOR_URL,
   useEnsureGitHubStarStatus,
@@ -37,7 +38,7 @@ export function OpenSourceSupportLinks({ delay = "0.34s" }: OpenSourceSupportLin
     if (!login || starring) return;
     setStarring(true);
     try {
-      await starRepositoryWithFeedback({ login, environmentId });
+      await starRepositoryWithFeedback({ login, environmentId, placement: "empty_state" });
     } finally {
       setStarring(false);
     }
@@ -76,6 +77,30 @@ export function OpenSourceSupportLinks({ delay = "0.34s" }: OpenSourceSupportLin
           href={THREADLINES_GITHUB_URL}
           target="_blank"
           rel="noopener noreferrer"
+          onClick={() => {
+            void recordGitHubStarEvent(
+              {
+                kind: "link_clicked",
+                placement: "empty_state",
+                target: "star",
+                fallback: false,
+              },
+              environmentId,
+            );
+          }}
+          onAuxClick={(event) => {
+            if (event.button === 1) {
+              void recordGitHubStarEvent(
+                {
+                  kind: "link_clicked",
+                  placement: "empty_state",
+                  target: "star",
+                  fallback: false,
+                },
+                environmentId,
+              );
+            }
+          }}
         >
           <StarIcon className="size-3.5" aria-hidden="true" />
           {STAR_BUTTON_LABEL}
@@ -100,6 +125,20 @@ export function OpenSourceSupportLinks({ delay = "0.34s" }: OpenSourceSupportLin
           href={THREADLINES_SPONSOR_URL}
           target="_blank"
           rel="noopener noreferrer"
+          onClick={() => {
+            void recordGitHubStarEvent(
+              { kind: "link_clicked", placement: "empty_state", target: "sponsor" },
+              environmentId,
+            );
+          }}
+          onAuxClick={(event) => {
+            if (event.button === 1) {
+              void recordGitHubStarEvent(
+                { kind: "link_clicked", placement: "empty_state", target: "sponsor" },
+                environmentId,
+              );
+            }
+          }}
         >
           <HeartIcon className="size-3.5" aria-hidden="true" />
           Sponsor

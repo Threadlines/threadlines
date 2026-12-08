@@ -4,6 +4,10 @@ import * as Layer from "effect/Layer";
 import { ChildProcessSpawner } from "effect/process";
 
 import type * as VcsProcess from "../vcs/VcsProcess.ts";
+import {
+  AnalyticsService,
+  type AnalyticsServiceShape,
+} from "../telemetry/Services/AnalyticsService.ts";
 import * as GitHubCli from "./GitHubCli.ts";
 import * as RepositoryStars from "./RepositoryStars.ts";
 
@@ -36,9 +40,30 @@ function fakeGitHub(options: {
     account: AccountRecord,
   ) => Effect.Effect<VcsProcess.VcsProcessOutput, GitHubCli.GitHubCliError>;
   noCli?: boolean;
+  analyticsEnabled?: () => boolean;
 }) {
   let active = options.activeAccount;
   const calls: Array<{ readonly args: ReadonlyArray<string>; readonly token?: string }> = [];
+  const analyticsEvents: Array<{
+    readonly event: string;
+    readonly properties: Readonly<Record<string, unknown>> | undefined;
+  }> = [];
+
+  const analyticsLayer = Layer.succeed(AnalyticsService, {
+    record: (event, properties) =>
+      Effect.sync(() => {
+        analyticsEvents.push({ event, properties });
+      }),
+    flush: Effect.void,
+    ...(options.analyticsEnabled !== undefined
+      ? {
+          consent: {
+            isEnabledSync: options.analyticsEnabled,
+            onDisabled: () => () => undefined,
+          },
+        }
+      : {}),
+  } satisfies AnalyticsServiceShape);
 
   const findByToken = (token: string | undefined): AccountRecord | undefined =>
     Object.values(options.accounts).find((entry) => entry.token === token);
@@ -112,11 +137,12 @@ function fakeGitHub(options: {
 
   return {
     calls,
+    analyticsEvents,
     setActive(next: string | null) {
       active = next;
     },
     service: RepositoryStars.make().pipe(
-      Effect.provide(Layer.mock(GitHubCli.GitHubCli)({ execute })),
+      Effect.provide(Layer.mergeAll(Layer.mock(GitHubCli.GitHubCli)({ execute }), analyticsLayer)),
     ),
   };
 }
@@ -265,5 +291,138 @@ it.effect("reports noGitHubCli and signedOut cleanly", () =>
 
     const signedOut = fakeGitHub({ accounts: {}, activeAccount: null });
     assert.deepStrictEqual(yield* (yield* signedOut.service).getStatus, { status: "signedOut" });
+  }),
+);
+
+it.effect(
+  "records anonymous star status once per change without leaking logins or sponsorship",
+  () =>
+    Effect.gen(function* () {
+      let enabled = false;
+      const github = fakeGitHub({
+        accounts: {
+          octocat: { login: "octocat", token: "tok-octocat", starred: false, sponsoring: true },
+        },
+        activeAccount: "octocat",
+        analyticsEnabled: () => enabled,
+      });
+      const stars = yield* github.service;
+
+      // While opted out, status checks emit nothing and do not lock the dedup key.
+      yield* stars.getStatus;
+      assert.deepStrictEqual(github.analyticsEvents, []);
+
+      enabled = true;
+      yield* stars.getStatus;
+      yield* stars.getStatus;
+      assert.deepStrictEqual(github.analyticsEvents, [
+        {
+          event: "github_star.status",
+          properties: { ghStatus: "signed_in", starred: false },
+        },
+      ]);
+
+      // Starring emits github_star.attempted; the next getStatus reports the status change.
+      yield* stars.star({ login: "octocat", placement: "popup" });
+      yield* stars.getStatus;
+      yield* stars.getStatus;
+      assert.deepStrictEqual(github.analyticsEvents, [
+        {
+          event: "github_star.status",
+          properties: { ghStatus: "signed_in", starred: false },
+        },
+        {
+          event: "github_star.attempted",
+          properties: { placement: "popup", outcome: "starred", retry: false },
+        },
+        {
+          event: "github_star.status",
+          properties: { ghStatus: "signed_in", starred: true },
+        },
+      ]);
+
+      // Signing out changes the status, so a new github_star.status event is emitted.
+      github.setActive(null);
+      yield* stars.getStatus;
+      assert.deepStrictEqual(github.analyticsEvents[3], {
+        event: "github_star.status",
+        properties: { ghStatus: "signed_out" },
+      });
+    }),
+);
+
+it.effect("records categorized attempt outcomes and client telemetry events without PII", () =>
+  Effect.gen(function* () {
+    const github = fakeGitHub({
+      accounts: {
+        octocat: { login: "octocat", token: "tok-octocat", starred: false },
+      },
+      activeAccount: "octocat",
+      onPut: () => Effect.fail(ghFailure("gh: API rate limit exceeded (HTTP 403)")),
+    });
+    const stars = yield* github.service;
+
+    yield* stars.star({ login: "octocat", placement: "settings", retry: true });
+    yield* stars.star({ login: "bad login!" });
+    yield* stars.recordEvent({ kind: "prompt_eligible" });
+    yield* stars.recordEvent({ kind: "prompt_skipped_already_starred" });
+    yield* stars.recordEvent({ kind: "prompt_shown", mode: "one_click" });
+    yield* stars.recordEvent({
+      kind: "prompt_shown",
+      mode: "external_link",
+      ghStatus: "no_github_cli",
+    });
+    yield* stars.recordEvent({ kind: "prompt_dismissed" });
+    yield* stars.recordEvent({
+      kind: "link_clicked",
+      placement: "popup",
+      target: "star",
+      fallback: true,
+    });
+    yield* stars.recordEvent({
+      kind: "link_clicked",
+      placement: "empty_state",
+      target: "sponsor",
+    });
+
+    assert.deepStrictEqual(github.analyticsEvents, [
+      {
+        event: "github_star.attempted",
+        properties: {
+          placement: "settings",
+          outcome: "unavailable",
+          retry: true,
+          unavailableReason: "rate_limited",
+        },
+      },
+      {
+        event: "github_star.attempted",
+        properties: {
+          placement: "unknown",
+          outcome: "unavailable",
+          retry: false,
+          unavailableReason: "invalid_login",
+        },
+      },
+      { event: "github_star.prompt.eligible", properties: {} },
+      { event: "github_star.prompt.skipped", properties: { reason: "already_starred" } },
+      {
+        event: "github_star.prompt.shown",
+        properties: { mode: "one_click", ghStatus: "signed_in" },
+      },
+      {
+        event: "github_star.prompt.shown",
+        properties: { mode: "external_link", ghStatus: "no_github_cli" },
+      },
+      { event: "github_star.prompt.dismissed", properties: {} },
+      {
+        event: "github_star.link.clicked",
+        properties: { placement: "popup", target: "star", fallback: true },
+      },
+      {
+        event: "github_star.link.clicked",
+        properties: { placement: "empty_state", target: "sponsor" },
+      },
+    ]);
   }),
 );

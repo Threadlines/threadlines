@@ -9,6 +9,7 @@ import { useEffect, useEffectEvent, useMemo, useRef } from "react";
 import { useShallow } from "zustand/react/shallow";
 
 import { usePrimaryEnvironmentDescriptor } from "../environments/primary";
+import { subscribeEnvironmentConnections } from "../environments/runtime";
 import { usePrimarySessionAccess } from "../hooks/useAuthAccess";
 import { useInboxThreads } from "../hooks/useInboxThreads";
 import { useIsMobile } from "../hooks/useMediaQuery";
@@ -18,6 +19,8 @@ import {
   fetchRepositoryStarStatus,
   readCachedRepositoryStarStatus,
   recordGitHubStarCompletedTurns,
+  reportGitHubStarPromptEligible,
+  reportGitHubStarPromptSkipped,
 } from "../lib/githubStar";
 import { showDowntimeStarPromptToast } from "../lib/githubStarActions";
 import {
@@ -194,7 +197,11 @@ export function GitHubStarPromptRuntime({
   const promptStatus = useSettings((settings) => settings.githubStarPromptStatus);
   const progress = useSettings((settings) => settings.githubStarProgress);
   const isMobile = useIsMobile();
-  const primaryEnvironmentId = usePrimaryEnvironmentDescriptor()?.environmentId ?? null;
+  const primaryDescriptor = usePrimaryEnvironmentDescriptor();
+  const primaryEnvironmentId = primaryDescriptor?.environmentId ?? null;
+  const supportsStarTelemetry = primaryDescriptor
+    ? primaryDescriptor.capabilities.githubStarTelemetry === true
+    : true;
   const { role } = usePrimarySessionAccess(
     primaryEnvironmentId !== null ||
       (typeof window !== "undefined" && Boolean(window.desktopBridge)),
@@ -235,12 +242,10 @@ export function GitHubStarPromptRuntime({
 
   const blockingAttention = hasBlockingStarPromptAttention(currentSnapshot);
 
-  const isEligibleNow =
-    promptStatus === "pending" &&
-    isGitHubStarProgressEligible(progress) &&
-    !isMobile &&
-    isOwner &&
-    !blockingAttention;
+  const isProgressReady =
+    promptStatus === "pending" && isGitHubStarProgressEligible(progress) && !isMobile && isOwner;
+
+  const isEligibleNow = isProgressReady && !blockingAttention;
 
   const isBlockedNow = useEffectEvent(
     () =>
@@ -273,6 +278,33 @@ export function GitHubStarPromptRuntime({
       void recordGitHubStarCompletedTurns(completedTurns);
     }
   }, [currentSnapshot, promptStatus]);
+
+  // Report once per client when the 2-day / 5-turn threshold is reached,
+  // independent of blocking attention or idle time, to measure prompt reach.
+  useEffect(() => {
+    if (!isProgressReady || !supportsStarTelemetry) return;
+    let cancelled = false;
+    let reported = false;
+    let inFlight = false;
+
+    const attempt = () => {
+      if (cancelled || reported || inFlight) return;
+      inFlight = true;
+      void reportGitHubStarPromptEligible(primaryEnvironmentId).then((sent) => {
+        inFlight = false;
+        if (sent) reported = true;
+      });
+    };
+
+    attempt();
+    const unsubscribe = subscribeEnvironmentConnections(() => {
+      attempt();
+    });
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
+  }, [isProgressReady, primaryEnvironmentId, supportsStarTelemetry]);
 
   // Arm downtime check once eligible on desktop for the owner session.
   useEffect(() => {
@@ -307,8 +339,8 @@ export function GitHubStarPromptRuntime({
               window.removeEventListener(eventType, markActivity, true);
             }
           }
-          if (controller.signal.aborted) return;
           if (starStatus === null) {
+            if (controller.signal.aborted) return;
             // Server unavailable or pre-feature: skip this session without dismissing.
             sessionAbortedRef.current = true;
             return;
@@ -316,8 +348,12 @@ export function GitHubStarPromptRuntime({
         }
 
         if (starStatus.status === "signedIn" && starStatus.starred) {
+          if (mountedRef.current) {
+            void reportGitHubStarPromptSkipped(primaryEnvironmentId);
+          }
           return;
         }
+        if (controller.signal.aborted) return;
 
         // Re-verify attention, activity, cooldown, and desktop webview idle right before display.
         if (
@@ -344,9 +380,19 @@ export function GitHubStarPromptRuntime({
         // showing the toast if the claim failed or this component unmounted.
         if (!claimed || !mountedRef.current) return;
 
+        const initialExternalReason =
+          starStatus.status === "signedIn"
+            ? undefined
+            : starStatus.status === "signedOut"
+              ? ("signed_out" as const)
+              : starStatus.status === "noGitHubCli"
+                ? ("no_github_cli" as const)
+                : ("unavailable" as const);
+
         showDowntimeStarPromptToast({
           environmentId: primaryEnvironmentId,
           initialLogin: starStatus.status === "signedIn" ? starStatus.login : null,
+          ...(initialExternalReason !== undefined ? { initialExternalReason } : {}),
         });
         return;
       }

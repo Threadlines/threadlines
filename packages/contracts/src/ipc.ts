@@ -382,6 +382,7 @@ import type {
   ReportProblemResult,
 } from "./reportProblem.ts";
 import type {
+  GitHubStarTelemetryEvent,
   RepositoryStarStatus,
   StarRepositoryInput,
   StarRepositoryResult,
@@ -2256,6 +2257,8 @@ export interface LocalApi {
     getRepositoryStarStatus: () => Promise<RepositoryStarStatus>;
     /** Stars Threadlines on GitHub from the owner's verified GitHub account. */
     starRepository: (input: StarRepositoryInput) => Promise<StarRepositoryResult>;
+    /** Records an anonymous GitHub star prompt or external support link click. */
+    recordGitHubStarEvent: (input: GitHubStarTelemetryEvent) => Promise<void>;
     updateSourceControlTool: (
       input: SourceControlToolUpdateInput,
     ) => Promise<SourceControlToolUpdateResult>;

@@ -20,9 +20,66 @@ export const RepositoryStarStatus = Schema.Union([
 ]);
 export type RepositoryStarStatus = typeof RepositoryStarStatus.Type;
 
+export const GitHubStarPlacement = Schema.Literals([
+  "popup",
+  "settings",
+  "empty_state",
+  "command_palette",
+]);
+export type GitHubStarPlacement = typeof GitHubStarPlacement.Type;
+
+export const GitHubStarPromptExternalReason = Schema.Literals([
+  "signed_out",
+  "no_github_cli",
+  "unavailable",
+]);
+export type GitHubStarPromptExternalReason = typeof GitHubStarPromptExternalReason.Type;
+
+/**
+ * Anonymous client-side GitHub star and sponsor prompt/click events sent to
+ * the server for PostHog telemetry. Strictly closed enums: no GitHub logins,
+ * URLs, or sponsorship status.
+ */
+export const GitHubStarTelemetryEvent = Schema.Union([
+  Schema.Struct({
+    kind: Schema.Literal("prompt_eligible"),
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("prompt_skipped_already_starred"),
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("prompt_shown"),
+    mode: Schema.Literal("one_click"),
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("prompt_shown"),
+    mode: Schema.Literal("external_link"),
+    ghStatus: GitHubStarPromptExternalReason,
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("prompt_dismissed"),
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("link_clicked"),
+    placement: GitHubStarPlacement,
+    target: Schema.Literal("star"),
+    fallback: Schema.Boolean,
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("link_clicked"),
+    placement: GitHubStarPlacement,
+    target: Schema.Literal("sponsor"),
+  }),
+]);
+export type GitHubStarTelemetryEvent = typeof GitHubStarTelemetryEvent.Type;
+
 export const StarRepositoryInput = Schema.Struct({
   /** The GitHub account shown to the user; the server refuses to star as anyone else. */
   login: TrimmedNonEmptyString,
+  /** Where the user clicked Star on GitHub, for anonymous telemetry. */
+  placement: Schema.optionalKey(GitHubStarPlacement),
+  /** True when retrying after an account mismatch or uncertain response. */
+  retry: Schema.optionalKey(Schema.Boolean),
 });
 export type StarRepositoryInput = typeof StarRepositoryInput.Type;
 

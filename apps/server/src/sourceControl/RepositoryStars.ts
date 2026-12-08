@@ -7,6 +7,7 @@
 import * as NodeOS from "node:os";
 
 import {
+  type GitHubStarTelemetryEvent,
   type RepositoryStarStatus,
   type StarRepositoryInput,
   type StarRepositoryResult,
@@ -16,7 +17,10 @@ import { isValidSourceControlAccountLogin } from "@threadlines/shared/sourceCont
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Semaphore from "effect/Semaphore";
+
+import { AnalyticsService } from "../telemetry/Services/AnalyticsService.ts";
 
 import {
   GitHubCli,
@@ -50,6 +54,7 @@ const REASONS = {
 export interface RepositoryStarsShape {
   readonly getStatus: Effect.Effect<RepositoryStarStatus>;
   readonly star: (input: StarRepositoryInput) => Effect.Effect<StarRepositoryResult>;
+  readonly recordEvent: (event: GitHubStarTelemetryEvent) => Effect.Effect<void>;
 }
 
 export class RepositoryStars extends Context.Service<RepositoryStars, RepositoryStarsShape>()(
@@ -98,8 +103,103 @@ type TokenResolution =
 
 export const make = Effect.fn("makeRepositoryStars")(function* () {
   const github = yield* GitHubCli;
+  const analytics = yield* Effect.serviceOption(AnalyticsService);
   const lock = yield* Semaphore.make(1);
   const cwd = NodeOS.homedir();
+  let lastReportedStatusKey: string | null = null;
+
+  const isAnalyticsEnabled = (): boolean => {
+    if (Option.isNone(analytics)) return false;
+    const consent = analytics.value.consent;
+    return consent === undefined || consent.isEnabledSync();
+  };
+
+  const recordStatusTelemetry = (result: RepositoryStarStatus): Effect.Effect<void> => {
+    if (Option.isNone(analytics) || !isAnalyticsEnabled()) return Effect.void;
+    const ghStatus =
+      result.status === "signedIn"
+        ? "signed_in"
+        : result.status === "signedOut"
+          ? "signed_out"
+          : result.status === "noGitHubCli"
+            ? "no_github_cli"
+            : "unavailable";
+    const key = result.status === "signedIn" ? `${ghStatus}:${result.starred}` : ghStatus;
+    if (lastReportedStatusKey === key) return Effect.void;
+    lastReportedStatusKey = key;
+    return analytics.value.record("github_star.status", {
+      ghStatus,
+      ...(result.status === "signedIn" ? { starred: result.starred } : {}),
+    });
+  };
+
+  const recordAttemptTelemetry = (
+    input: StarRepositoryInput,
+    result: StarRepositoryResult,
+  ): Effect.Effect<void> => {
+    if (Option.isNone(analytics)) return Effect.void;
+    const outcome =
+      result.status === "starred"
+        ? "starred"
+        : result.status === "accountMismatch"
+          ? "account_mismatch"
+          : result.status === "signedOut"
+            ? "signed_out"
+            : result.status === "noGitHubCli"
+              ? "no_github_cli"
+              : result.status === "permissionDenied"
+                ? "permission_denied"
+                : result.status === "uncertain"
+                  ? "uncertain"
+                  : "unavailable";
+    const unavailableReason =
+      result.status === "unavailable"
+        ? result.reason === REASONS.rateLimited
+          ? "rate_limited"
+          : result.reason === REASONS.invalidLogin
+            ? "invalid_login"
+            : "unreachable"
+        : undefined;
+    return analytics.value.record("github_star.attempted", {
+      placement: input.placement ?? "unknown",
+      outcome,
+      retry: input.retry === true,
+      ...(unavailableReason !== undefined ? { unavailableReason } : {}),
+    });
+  };
+
+  const recordEvent: RepositoryStarsShape["recordEvent"] = (event) => {
+    if (Option.isNone(analytics)) return Effect.void;
+    switch (event.kind) {
+      case "prompt_eligible":
+        return analytics.value.record("github_star.prompt.eligible", {});
+      case "prompt_skipped_already_starred":
+        return analytics.value.record("github_star.prompt.skipped", {
+          reason: "already_starred",
+        });
+      case "prompt_shown":
+        return analytics.value.record("github_star.prompt.shown", {
+          mode: event.mode,
+          ghStatus: event.mode === "one_click" ? "signed_in" : event.ghStatus,
+        });
+      case "prompt_dismissed":
+        return analytics.value.record("github_star.prompt.dismissed", {});
+      case "link_clicked":
+        return analytics.value.record(
+          "github_star.link.clicked",
+          event.target === "star"
+            ? {
+                placement: event.placement,
+                target: event.target,
+                fallback: event.fallback,
+              }
+            : {
+                placement: event.placement,
+                target: event.target,
+              },
+        );
+    }
+  };
 
   const ghApi = (
     token: string,
@@ -259,7 +359,7 @@ export const make = Effect.fn("makeRepositoryStars")(function* () {
     }
 
     return yield* getStatusViaRest(resolved.token);
-  }).pipe(lock.withPermits(1));
+  }).pipe(Effect.tap(recordStatusTelemetry), lock.withPermits(1));
 
   const star: RepositoryStarsShape["star"] = (input) =>
     Effect.gen(function* () {
@@ -323,9 +423,12 @@ export const make = Effect.fn("makeRepositoryStars")(function* () {
         return { status: "starred" as const, login: activeLogin };
       }
       return { status: "uncertain" as const, reason: REASONS.uncertain };
-    }).pipe(lock.withPermits(1));
+    }).pipe(
+      Effect.tap((result) => recordAttemptTelemetry(input, result)),
+      lock.withPermits(1),
+    );
 
-  return RepositoryStars.of({ getStatus, star });
+  return RepositoryStars.of({ getStatus, star, recordEvent });
 });
 
 export const layer = Layer.effect(RepositoryStars, make());

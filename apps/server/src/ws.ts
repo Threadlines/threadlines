@@ -2785,6 +2785,14 @@ const makeCoreRpcLayer = (
             ),
             { "rpc.aggregate": "server" },
           ),
+        [WS_METHODS.serverRecordGitHubStarEvent]: (input) =>
+          observeRpcEffect(
+            WS_METHODS.serverRecordGitHubStarEvent,
+            input.kind === "link_clicked" || currentSession.role === "owner"
+              ? repositoryStars.recordEvent(input)
+              : Effect.void,
+            { "rpc.aggregate": "server" },
+          ),
         [WS_METHODS.serverUpdateSourceControlTool]: (input) =>
           observeRpcEffect(
             WS_METHODS.serverUpdateSourceControlTool,

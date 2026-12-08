@@ -23,7 +23,11 @@ import { usePrimaryEnvironmentId } from "../environments/primary";
 import { useIsMobile } from "../hooks/useMediaQuery";
 import { useSettings } from "../hooks/useSettings";
 import { openExternalUrl } from "../lib/externalLinks";
-import { THREADLINES_GITHUB_URL, useGitHubStarSurfaceState } from "../lib/githubStar";
+import {
+  recordGitHubStarEvent,
+  THREADLINES_GITHUB_URL,
+  useGitHubStarSurfaceState,
+} from "../lib/githubStar";
 import { starRepositoryWithFeedback } from "../lib/githubStarActions";
 import { useIssueEnvironments } from "../lib/issuesReactQuery";
 import { usePullRequestEnvironments } from "../lib/pullRequestsReactQuery";
@@ -95,10 +99,22 @@ export function useNavigationCommands(): void {
               void starRepositoryWithFeedback({
                 login: starSurface.login!,
                 environmentId: starSurface.environmentId,
+                placement: "command_palette",
               }),
           }
         : {
-            run: () => openExternalUrl(THREADLINES_GITHUB_URL),
+            run: () => {
+              void recordGitHubStarEvent(
+                {
+                  kind: "link_clicked",
+                  placement: "command_palette",
+                  target: "star",
+                  fallback: false,
+                },
+                starSurface.environmentId,
+              );
+              openExternalUrl(THREADLINES_GITHUB_URL);
+            },
           },
     "computer.connect": { run: () => openConnectComputerDialog() },
     "outsideAgents.connect": managesOutsideAgents && {
