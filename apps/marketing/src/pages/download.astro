@@ -172,14 +172,14 @@ const upcomingNote =
   let primarySlot: InstallerSlot | undefined;
 
   primary.addEventListener("click", () => {
-    if (primarySlot) trackInstallerDownload(primarySlot, location.pathname, "primary");
+    if (primarySlot) trackInstallerDownload(primarySlot, "primary");
   });
   for (const row of list.querySelectorAll<HTMLElement>(".dl-row")) {
     const slot = row.dataset.slot as InstallerSlot | undefined;
     const link = row.querySelector<HTMLAnchorElement>("a");
     if (slot && link) {
       link.addEventListener("click", () => {
-        trackInstallerDownload(slot, location.pathname, "list");
+        trackInstallerDownload(slot, "list");
       });
     }
   }
