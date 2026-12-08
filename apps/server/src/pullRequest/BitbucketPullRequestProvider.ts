@@ -1,5 +1,7 @@
 import type * as Cause from "effect/Cause";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import type * as Schema from "effect/Schema";
 
@@ -21,24 +23,33 @@ import {
   buildBitbucketPullRequestUpdateJson,
   buildBitbucketReplyJson,
   buildBitbucketReviewersJson,
-  buildBitbucketReviewThreads,
-  decodeBitbucketCommentsJson,
   decodeBitbucketCommitsJson,
   decodeBitbucketConflictsJson,
   decodeBitbucketDiffStatJson,
+  decodeBitbucketKeyedStatusesJson,
+  decodeBitbucketMergeTaskStatusJson,
   decodeBitbucketPullRequestJson,
   decodeBitbucketPullRequestPageJson,
+  decodeBitbucketRawCommentsPageJson,
   decodeBitbucketRepositoryJson,
-  decodeBitbucketRepositoryPermissionJson,
-  decodeBitbucketStatusesJson,
   decodeBitbucketViewerJson,
   decodeBitbucketWorkspaceMembersJson,
+  decodeBitbucketWorkspaceRepositoryMatchJson,
+  deriveBitbucketChecksState,
+  deriveBitbucketReviewDecision,
+  mergeBitbucketKeyedChecks,
+  partitionBitbucketComments,
+  type BitbucketKeyedCheck,
+  type BitbucketPage,
   type BitbucketPullRequestRow,
+  type BitbucketRawComment,
 } from "./bitbucketPullRequest.ts";
 import { capPullRequestDiff } from "./pullRequestDiff.ts";
 import {
   PullRequestProviderError,
   type ProviderChangeRequest,
+  type ProviderChangeRequestLookup,
+  type ProviderChangeRequestSummary,
   type ProviderRepositoryRef,
   type PullRequestProviderApi,
 } from "./PullRequestProvider.ts";
@@ -46,8 +57,12 @@ import {
 const PROVIDER_KIND = "bitbucket" as const;
 /** Bitbucket's own ceiling on `pagelen`. */
 const MAX_PAGE_SIZE = 50;
-/** Bitbucket's permission endpoint was withdrawn and now answers this to everyone. */
-const PERMISSION_ENDPOINT_REMOVED_STATUS = 410;
+/** Bounded pagination caps so large PRs stay responsive while reading late pages. */
+const MAX_STATUS_PAGES = 20;
+const MAX_COMMENT_PAGES = 40;
+const MAX_MERGE_TASK_POLLS = 8;
+const MERGE_TASK_POLL_DELAY = Duration.millis(500);
+const LOOKUP_CONCURRENCY = 4;
 
 /**
  * Everything Bitbucket lets a reader do here. Bitbucket publishes no
@@ -126,6 +141,7 @@ function stateParams(state: PullRequestListState): ReadonlyArray<string> {
 }
 
 function toChangeRequest(row: BitbucketPullRequestRow): ProviderChangeRequest {
+  const reviewDecision = deriveBitbucketReviewDecision(row.reviews);
   return {
     number: row.number,
     title: row.title,
@@ -141,9 +157,29 @@ function toChangeRequest(row: BitbucketPullRequestRow): ProviderChangeRequest {
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
     reviewRequestedLogins: row.reviewRequestedLogins,
+    ...(reviewDecision === undefined ? {} : { reviewDecision }),
     // Bitbucket has no labels on a pull request.
     labels: [],
   };
+}
+
+function toLookupSummary(row: BitbucketPullRequestRow): ProviderChangeRequestSummary {
+  return {
+    number: row.number,
+    title: row.title,
+    url: row.url,
+    headBranch: row.headBranch,
+    state: row.state,
+    isDraft: row.isDraft,
+    additions: 0,
+    deletions: 0,
+    updatedAt: row.updatedAt,
+    ...(row.state === "open" ? {} : { settledAt: row.updatedAt }),
+  };
+}
+
+function escapeBitbucketQueryValue(value: string): string {
+  return value.replaceAll("\\", "\\\\").replaceAll('"', '\\"');
 }
 
 export const make = Effect.fn("makeBitbucketPullRequestProvider")(function* () {
@@ -189,6 +225,8 @@ export const make = Effect.fn("makeBitbucketPullRequestProvider")(function* () {
       ? Effect.succeed({
           path: `/repositories/${encodeURIComponent(workspace)}/${encodeURIComponent(slug)}`,
           workspace,
+          slug,
+          fullName: `${workspace}/${slug}`,
         })
       : Effect.fail(
           new PullRequestProviderError({
@@ -206,10 +244,46 @@ export const make = Effect.fn("makeBitbucketPullRequestProvider")(function* () {
     use: (input: {
       readonly path: string;
       readonly workspace: string;
+      readonly slug: string;
+      readonly fullName: string;
     }) => Effect.Effect<A, PullRequestProviderError>,
   ) => repositoryPath(operation, repository).pipe(Effect.flatMap(use));
 
   const pullRequestPath = (path: string, number: number) => `${path}/pullrequests/${number}`;
+
+  const readPages = <A>(input: {
+    readonly operation: string;
+    readonly subject: string;
+    readonly path: string;
+    readonly maxPages: number;
+    readonly failOnTruncated?: boolean;
+    readonly decode: (
+      raw: string,
+    ) => Result.Result<BitbucketPage<A>, Cause.Cause<Schema.SchemaError>>;
+  }) =>
+    Effect.gen(function* () {
+      const items: A[] = [];
+      let nextPath: string | null = input.path;
+      for (let pageIndex = 0; pageIndex < input.maxPages && nextPath !== null; pageIndex += 1) {
+        const page: BitbucketPage<A> = yield* read({
+          operation: input.operation,
+          subject: input.subject,
+          path: nextPath,
+          decode: input.decode,
+        });
+        items.push(...page.items);
+        nextPath = page.next;
+      }
+      if (nextPath !== null && input.failOnTruncated === true) {
+        return yield* new PullRequestProviderError({
+          provider: PROVIDER_KIND,
+          operation: input.operation,
+          reason: "failed",
+          detail: `Bitbucket ${input.subject} exceeded the ${input.maxPages}-page pagination limit.`,
+        });
+      }
+      return items;
+    });
 
   const readViewer = (operation: string) =>
     read({ operation, subject: "user", path: "/user", decode: decodeBitbucketViewerJson });
@@ -217,40 +291,89 @@ export const make = Effect.fn("makeBitbucketPullRequestProvider")(function* () {
   const readPullRequest = (
     operation: string,
     input: ProviderRepositoryRef & { readonly number: number },
+    viewer: string | null = null,
   ) =>
     withRepository(operation, input.repository, ({ path }) =>
       read({
         operation,
         subject: "pull request",
         path: pullRequestPath(path, input.number),
-        decode: decodeBitbucketPullRequestJson,
+        decode: (raw) => decodeBitbucketPullRequestJson(raw, viewer),
       }),
     );
 
+  const isStatusError = (error: BitbucketApiModule.BitbucketApiError, status: number): boolean =>
+    error.status === status || error.detail.includes(`HTTP ${status}`);
+
   /**
-   * Whether the credentials may write. Bitbucket withdrew this endpoint
-   * (CHANGE-2770) and now answers HTTP 410 to every account, whatever it may
-   * do. That is a deprecated endpoint rather than a permission decision, so it
-   * reports `unknown` instead of claiming write access.
+   * Whether the credentials may push to `workspace/slug`. Since Bitbucket
+   * retired `/user/permissions/repositories` (CHANGE-2770), check workspace
+   * repository membership roles (`role=contributor` covers write and admin;
+   * `role=member` confirms read-only access). Workspace and repository access
+   * tokens without user membership or workspace listing permission report
+   * `unknown` so interactive actions remain usable while the host enforces
+   * permissions.
    */
   const readWriteAccess = (
     operation: string,
-    repository: string,
+    input: {
+      readonly workspace: string;
+      readonly slug: string;
+      readonly fullName: string;
+    },
   ): Effect.Effect<PullRequestWriteAccess, PullRequestProviderError> =>
-    read({
-      operation,
-      subject: "permissions",
-      path: `/user/permissions/repositories?q=${encodeURIComponent(
-        `repository.full_name="${repository.trim().replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`,
-      )}`,
-      decode: decodeBitbucketRepositoryPermissionJson,
-    }).pipe(
-      Effect.map((canWrite): PullRequestWriteAccess => (canWrite ? "allowed" : "denied")),
-      Effect.catchIf(
-        (error) => error.detail.includes(`HTTP ${PERMISSION_ENDPOINT_REMOVED_STATUS}`),
-        () => Effect.succeed<PullRequestWriteAccess>("unknown"),
-      ),
-    );
+    Effect.gen(function* () {
+      const queryRole = (role: "contributor" | "member") =>
+        bitbucket
+          .request({
+            method: "GET",
+            path: `/repositories/${encodeURIComponent(input.workspace)}?role=${role}&q=${encodeURIComponent(
+              `slug="${escapeBitbucketQueryValue(input.slug)}"`,
+            )}&pagelen=1`,
+          })
+          .pipe(
+            Effect.map((response) => Option.some(response.body)),
+            Effect.catchIf(
+              (error) => isStatusError(error, 403) || isStatusError(error, 410),
+              () => Effect.succeed(Option.none<string>()),
+            ),
+            Effect.mapError((error) => toProviderError(operation, error)),
+            Effect.flatMap((maybeBody) => {
+              if (Option.isNone(maybeBody)) {
+                return Effect.succeed(Option.none<boolean>());
+              }
+              const decoded = decodeBitbucketWorkspaceRepositoryMatchJson(
+                maybeBody.value,
+                input.fullName,
+              );
+              return Result.isSuccess(decoded)
+                ? Effect.succeed(Option.some(decoded.success))
+                : Effect.fail(decodeError(operation, "permissions", decoded.failure));
+            }),
+          );
+
+      const contributor = yield* queryRole("contributor");
+      if (Option.isNone(contributor)) {
+        return "unknown";
+      }
+      if (contributor.value) {
+        return "allowed";
+      }
+      const member = yield* queryRole("member");
+      if (Option.isNone(member)) {
+        return "unknown";
+      }
+      if (member.value) {
+        return "denied";
+      }
+      // Neither contributor nor member: a normal user account has no write
+      // role on this repository (e.g. a public repo), whereas a workspace
+      // access token has no `/user` identity and reports `unknown`.
+      const viewer = yield* readViewer(operation).pipe(
+        Effect.catch(() => Effect.succeed<string | null>(null)),
+      );
+      return viewer !== null ? "denied" : "unknown";
+    });
 
   const provider: PullRequestProviderApi = {
     kind: PROVIDER_KIND,
@@ -277,42 +400,98 @@ export const make = Effect.fn("makeBitbucketPullRequestProvider")(function* () {
       ),
 
     getChangeRequest: (input) =>
-      withRepository("detail", input.repository, ({ path }) => {
-        const target = pullRequestPath(path, input.number);
-        return Effect.all(
-          [
-            read({
-              operation: "detail",
-              subject: "pull request",
-              path: target,
-              decode: decodeBitbucketPullRequestJson,
-            }),
-            read({
-              operation: "detail",
-              subject: "diffstat",
-              path: `${target}/diffstat?pagelen=${MAX_PAGE_SIZE}`,
-              decode: decodeBitbucketDiffStatJson,
-            }),
-            // Bitbucket reports no conflict state on a pull request itself, and
-            // an unreadable conflicts endpoint leaves it unknown rather than
-            // failing a detail the reader can still use.
-            read({
-              operation: "detail",
-              subject: "conflicts",
-              path: `${target}/conflicts`,
-              decode: decodeBitbucketConflictsJson,
-            }).pipe(Effect.catch(() => Effect.succeed("unknown" as const))),
-            read({
+      withRepository("detail", input.repository, ({ path }) =>
+        Effect.gen(function* () {
+          const target = pullRequestPath(path, input.number);
+          // Read the pull request first so status lookups bind directly to its
+          // current source commit instead of racing PR head updates.
+          const row = yield* read({
+            operation: "detail",
+            subject: "pull request",
+            path: target,
+            decode: decodeBitbucketPullRequestJson,
+          });
+          const sourceRepoPath = (() => {
+            if (row.sourceRepository === undefined) {
+              return null;
+            }
+            const segments = row.sourceRepository
+              .split("/")
+              .map((segment) => segment.trim())
+              .filter((segment) => segment.length > 0);
+            const [workspace, slug] = segments;
+            return segments.length === 2 && workspace !== undefined && slug !== undefined
+              ? `/repositories/${encodeURIComponent(workspace)}/${encodeURIComponent(slug)}`
+              : null;
+          })();
+          const commitStatusesPath =
+            row.headSha === undefined
+              ? null
+              : row.isCrossRepository === true
+                ? sourceRepoPath !== null
+                  ? `${sourceRepoPath}/commit/${encodeURIComponent(row.headSha)}/statuses?pagelen=${MAX_PAGE_SIZE}`
+                  : null
+                : `${path}/commit/${encodeURIComponent(row.headSha)}/statuses?pagelen=${MAX_PAGE_SIZE}`;
+          const fallbackStatusesPath = `${target}/statuses?pagelen=${MAX_PAGE_SIZE}`;
+          const readConflicts = read({
+            operation: "detail",
+            subject: "conflicts",
+            path: `${target}/conflicts`,
+            decode: decodeBitbucketConflictsJson,
+          });
+          const readStatusesFrom = (statusesPath: string) =>
+            readPages({
               operation: "detail",
               subject: "statuses",
-              path: `${target}/statuses?pagelen=${MAX_PAGE_SIZE}`,
-              decode: decodeBitbucketStatusesJson,
-            }).pipe(Effect.catch(() => Effect.succeed({ items: [], next: null }))),
-          ],
-          { concurrency: 4 },
-        ).pipe(
-          Effect.map(([row, diffStat, mergeability, checks]) => ({
+              path: statusesPath,
+              maxPages: MAX_STATUS_PAGES,
+              failOnTruncated: input.fresh === true,
+              decode: decodeBitbucketKeyedStatusesJson,
+            });
+          // Bind checks directly to the decoded head SHA (including cross-repo
+          // forks via source repository) so a push between PR and status reads
+          // cannot attach a newer commit's checks to an older SHA. For deleted
+          // or inaccessible fork repositories (403/404), fall back to PR statuses.
+          const readStatuses =
+            commitStatusesPath === null
+              ? readStatusesFrom(fallbackStatusesPath)
+              : row.isCrossRepository === true
+                ? readStatusesFrom(commitStatusesPath).pipe(
+                    Effect.catchIf(
+                      (error) =>
+                        error.detail.includes("HTTP 403") || error.detail.includes("HTTP 404"),
+                      () => readStatusesFrom(fallbackStatusesPath),
+                    ),
+                  )
+                : readStatusesFrom(commitStatusesPath);
+          const [diffStat, mergeability, keyedStatuses] = yield* Effect.all(
+            [
+              read({
+                operation: "detail",
+                subject: "diffstat",
+                path: `${target}/diffstat?pagelen=${MAX_PAGE_SIZE}`,
+                decode: decodeBitbucketDiffStatJson,
+              }),
+              // Bitbucket reports no conflict state on a pull request itself;
+              // UI reads degrade to unknown on error, while fresh automation
+              // reads propagate transient errors instead of guessing.
+              input.fresh === true
+                ? readConflicts
+                : readConflicts.pipe(Effect.catch(() => Effect.succeed("unknown" as const))),
+              input.fresh === true
+                ? readStatuses
+                : readStatuses.pipe(
+                    Effect.catch(() => Effect.succeed<ReadonlyArray<BitbucketKeyedCheck>>([])),
+                  ),
+            ],
+            { concurrency: 3 },
+          );
+          const checks = mergeBitbucketKeyedChecks(keyedStatuses);
+          const checksState = deriveBitbucketChecksState(checks);
+          const reviewDecision = deriveBitbucketReviewDecision(row.reviews);
+          return {
             ...toChangeRequest(row),
+            ...(row.headSha === undefined ? {} : { headSha: row.headSha }),
             additions: diffStat.additions,
             deletions: diffStat.deletions,
             changedFiles: diffStat.changedFiles,
@@ -332,20 +511,159 @@ export const make = Effect.fn("makeBitbucketPullRequestProvider")(function* () {
                 )?.reviewState ?? "pending",
               avatarUrl: reviewer.avatarUrl,
             })),
-            checks: checks.items,
+            ...(reviewDecision === undefined ? {} : { reviewDecision }),
+            checks,
+            ...(checksState === undefined ? {} : { checksState }),
             // Bitbucket compares no branch with its base.
             baseComparison: "unknown" as const,
             behindBy: null,
-          })),
-        );
-      }),
+          };
+        }),
+      ),
+
+    lookupChangeRequests: (input) =>
+      withRepository("lookup", input.repository, ({ path, fullName }) =>
+        Effect.gen(function* () {
+          const numbers = new Map<number, ProviderChangeRequestSummary | null>();
+          const branches = new Map<string, ProviderChangeRequestSummary | null>();
+
+          const uniqueNumbers = [...new Set(input.numbers)];
+          yield* Effect.forEach(
+            uniqueNumbers,
+            (number) =>
+              bitbucket
+                .request({
+                  method: "GET",
+                  path: pullRequestPath(path, number),
+                })
+                .pipe(
+                  Effect.map((response) => Option.some(response.body)),
+                  Effect.catchIf(
+                    (error) => isStatusError(error, 404),
+                    () => Effect.succeed(Option.none<string>()),
+                  ),
+                  Effect.mapError((error) => toProviderError("lookup", error)),
+                  Effect.flatMap((maybeBody) => {
+                    if (Option.isNone(maybeBody)) {
+                      return Effect.succeed<ProviderChangeRequestSummary | null>(null);
+                    }
+                    const decoded = decodeBitbucketPullRequestJson(maybeBody.value);
+                    return Result.isSuccess(decoded)
+                      ? Effect.succeed<ProviderChangeRequestSummary | null>(
+                          toLookupSummary(decoded.success),
+                        )
+                      : Effect.fail(decodeError("lookup", "PR lookup", decoded.failure));
+                  }),
+                  Effect.tap((summary) =>
+                    Effect.sync(() => {
+                      numbers.set(number, summary);
+                    }),
+                  ),
+                ),
+            { concurrency: LOOKUP_CONCURRENCY, discard: true },
+          );
+
+          const uniqueBranches = [...new Set(input.branches)];
+          if (uniqueBranches.length > 0) {
+            const defaultBranch = yield* read({
+              operation: "lookup",
+              subject: "repository",
+              path,
+              decode: decodeBitbucketRepositoryJson,
+            }).pipe(
+              Effect.map((branch) => Option.fromNullishOr(branch)),
+              Effect.catch(() => Effect.succeed(Option.none<string>())),
+            );
+            const escapedRepo = escapeBitbucketQueryValue(fullName);
+            yield* Effect.forEach(
+              uniqueBranches,
+              (branch) =>
+                Effect.gen(function* () {
+                  const branchQuery = `source.branch.name = "${escapeBitbucketQueryValue(branch)}" AND source.repository.full_name = "${escapedRepo}"`;
+                  const openPage = yield* read({
+                    operation: "lookup",
+                    subject: "PR branch lookup",
+                    path: `${path}/pullrequests?state=OPEN&sort=-updated_on&pagelen=${MAX_PAGE_SIZE}&q=${encodeURIComponent(branchQuery)}`,
+                    decode: decodeBitbucketPullRequestPageJson,
+                  });
+                  const sameRepoOpen = openPage.items.find(
+                    (row) => row.state === "open" && row.isCrossRepository !== true,
+                  );
+                  if (sameRepoOpen !== undefined) {
+                    branches.set(branch, toLookupSummary(sameRepoOpen));
+                    return;
+                  }
+                  if (openPage.next !== null || openPage.items.length >= MAX_PAGE_SIZE) {
+                    return;
+                  }
+                  if (Option.isSome(defaultBranch) && branch === defaultBranch.value) {
+                    branches.set(branch, null);
+                    return;
+                  }
+
+                  const allPage = yield* read({
+                    operation: "lookup",
+                    subject: "PR branch lookup",
+                    path: `${path}/pullrequests?state=OPEN&state=MERGED&state=DECLINED&state=SUPERSEDED&sort=-updated_on&pagelen=${MAX_PAGE_SIZE}&q=${encodeURIComponent(branchQuery)}`,
+                    decode: decodeBitbucketPullRequestPageJson,
+                  });
+                  const sameRepoAll = allPage.items.filter((row) => row.isCrossRepository !== true);
+                  const openRow = sameRepoAll.find((row) => row.state === "open");
+                  if (openRow !== undefined) {
+                    branches.set(branch, toLookupSummary(openRow));
+                    return;
+                  }
+                  if (sameRepoAll.length === 0) {
+                    if (allPage.next === null && allPage.items.length < MAX_PAGE_SIZE) {
+                      branches.set(branch, null);
+                    }
+                    return;
+                  }
+                  if (Option.isNone(defaultBranch)) {
+                    // Cannot prove this branch is not the default branch; leave
+                    // omitted rather than attaching a settled PR to main.
+                    return;
+                  }
+                  const chosen = sameRepoAll[0];
+                  branches.set(
+                    branch,
+                    chosen === undefined || branch === defaultBranch.value
+                      ? null
+                      : toLookupSummary(chosen),
+                  );
+                }),
+              { concurrency: LOOKUP_CONCURRENCY, discard: true },
+            );
+          }
+
+          return { numbers, branches } satisfies ProviderChangeRequestLookup;
+        }),
+      ),
 
     getChangeRequestActivity: (input) =>
       Effect.gen(function* () {
         // Bitbucket names who wrote a remark but never whether that is the
         // reader, so the account is read once and the comparison made here.
-        const viewer = yield* readViewer("activity").pipe(
-          Effect.catch(() => Effect.succeed<string | null>(null)),
+        // Scoped workspace/repository access tokens receive HTTP 403 from `/user`;
+        // treat only HTTP 403 as an unknown viewer and propagate transient errors
+        // so a `/user` outage cannot mislabel the viewer's own comments as
+        // reviewer feedback.
+        const viewer = yield* bitbucket.request({ method: "GET", path: "/user" }).pipe(
+          Effect.map((response) => Option.some(response.body)),
+          Effect.catchIf(
+            (error) => isStatusError(error, 403),
+            () => Effect.succeed(Option.none<string>()),
+          ),
+          Effect.mapError((error) => toProviderError("activity", error)),
+          Effect.flatMap((maybeBody) => {
+            if (Option.isNone(maybeBody)) {
+              return Effect.succeed<string | null>(null);
+            }
+            const decoded = decodeBitbucketViewerJson(maybeBody.value);
+            return Result.isSuccess(decoded)
+              ? Effect.succeed(decoded.success)
+              : Effect.fail(decodeError("activity", "user", decoded.failure));
+          }),
         );
         return yield* withRepository("activity", input.repository, ({ path }) => {
           const target = pullRequestPath(path, input.number);
@@ -356,13 +674,14 @@ export const make = Effect.fn("makeBitbucketPullRequestProvider")(function* () {
                 operation: "activity",
                 subject: "pull request",
                 path: target,
-                decode: decodeBitbucketPullRequestJson,
+                decode: (raw) => decodeBitbucketPullRequestJson(raw, viewer),
               }),
-              read({
+              readPages<BitbucketRawComment>({
                 operation: "activity",
                 subject: "comments",
                 path: `${target}/comments?pagelen=${MAX_PAGE_SIZE}`,
-                decode: (raw) => decodeBitbucketCommentsJson(raw, viewer),
+                maxPages: MAX_COMMENT_PAGES,
+                decode: decodeBitbucketRawCommentsPageJson,
               }),
               read({
                 operation: "activity",
@@ -373,14 +692,17 @@ export const make = Effect.fn("makeBitbucketPullRequestProvider")(function* () {
             ],
             { concurrency: 3 },
           ).pipe(
-            Effect.map(([row, comments, commits]): PullRequestActivity => ({
-              comments: [...comments.comments, ...row.reviews].toSorted((left, right) =>
-                left.createdAt.localeCompare(right.createdAt),
-              ),
-              commits: commits.items,
-              reviewThreads: buildBitbucketReviewThreads(comments.entries, viewer),
-              reactions: [],
-            })),
+            Effect.map(([row, rawComments, commits]): PullRequestActivity => {
+              const partitioned = partitionBitbucketComments(rawComments, viewer);
+              return {
+                comments: [...partitioned.comments, ...row.reviews].toSorted((left, right) =>
+                  left.createdAt.localeCompare(right.createdAt),
+                ),
+                commits: commits.items,
+                reviewThreads: partitioned.reviewThreads,
+                reactions: [],
+              };
+            }),
           );
         });
       }),
@@ -402,18 +724,73 @@ export const make = Effect.fn("makeBitbucketPullRequestProvider")(function* () {
         const target = pullRequestPath(path, input.number);
         // Only merge and close reach here: the provider declares nothing else,
         // and the service refuses an action the capabilities do not carry.
-        return input.action === "merge"
-          ? request({
+        if (input.action !== "merge") {
+          return request({
+            operation: "runAction",
+            method: "POST",
+            path: `${target}/decline`,
+          }).pipe(Effect.asVoid);
+        }
+        return Effect.gen(function* () {
+          const response = yield* request({
+            operation: "runAction",
+            method: "POST",
+            path: `${target}/merge`,
+            body: buildBitbucketMergeJson(input.mergeMethod, {
+              ...(input.deleteBranch === undefined
+                ? {}
+                : { closeSourceBranch: input.deleteBranch }),
+            }),
+          });
+          // Bitbucket can answer a synchronous merge request with HTTP 202 and
+          // a task-status URL while finishing the merge asynchronously. Poll it
+          // until completion so we never falsely report a pending task as merged.
+          if (response.status === 202) {
+            if (!response.location) {
+              return yield* new PullRequestProviderError({
+                provider: PROVIDER_KIND,
+                operation: "runAction",
+                reason: "failed",
+                detail:
+                  "Bitbucket accepted the merge asynchronously without a status URL. Refresh the pull request in a moment to confirm whether it merged.",
+              });
+            }
+            const taskUrl = response.location;
+            for (let attempt = 0; attempt < MAX_MERGE_TASK_POLLS; attempt += 1) {
+              if (attempt > 0) {
+                yield* Effect.sleep(MERGE_TASK_POLL_DELAY);
+              }
+              const task = yield* read({
+                operation: "runAction",
+                subject: "merge task status",
+                path: taskUrl,
+                decode: decodeBitbucketMergeTaskStatusJson,
+              });
+              if (task.merged) {
+                return;
+              }
+              if (
+                task.taskStatus !== null &&
+                task.taskStatus !== "PENDING" &&
+                task.taskStatus !== "IN_PROGRESS"
+              ) {
+                return yield* new PullRequestProviderError({
+                  provider: PROVIDER_KIND,
+                  operation: "runAction",
+                  reason: "failed",
+                  detail: `Bitbucket merge task ended with status ${task.taskStatus}.`,
+                });
+              }
+            }
+            return yield* new PullRequestProviderError({
+              provider: PROVIDER_KIND,
               operation: "runAction",
-              method: "POST",
-              path: `${target}/merge`,
-              body: buildBitbucketMergeJson(input.mergeMethod),
-            }).pipe(Effect.asVoid)
-          : request({
-              operation: "runAction",
-              method: "POST",
-              path: `${target}/decline`,
-            }).pipe(Effect.asVoid);
+              reason: "failed",
+              detail:
+                "Bitbucket is still processing the merge. Refresh the pull request in a moment to confirm whether it merged.",
+            });
+          }
+        });
       }),
 
     comment: (input) =>
@@ -589,10 +966,10 @@ export const make = Effect.fn("makeBitbucketPullRequestProvider")(function* () {
       ),
 
     getRepositoryAccess: (input) =>
-      withRepository("repository", input.repository, ({ path }) =>
+      withRepository("repository", input.repository, ({ path, workspace, slug, fullName }) =>
         Effect.all(
           [
-            readWriteAccess("repository", input.repository),
+            readWriteAccess("repository", { workspace, slug, fullName }),
             read({
               operation: "repository",
               subject: "repository",

@@ -12,7 +12,7 @@ import type {
   ScopedThreadRef,
   SourceControlProviderKind,
 } from "@threadlines/contracts";
-import { pullRequestArmedToMerge } from "@threadlines/shared/pullRequestPolling";
+import { pullRequestArmedToMerge, sameCommitSha } from "@threadlines/shared/pullRequestPolling";
 import {
   canAttemptPullRequestManage,
   canAttemptPullRequestWrite,
@@ -1771,7 +1771,7 @@ function usePullRequestActions({
     confirming?.action === "merge" &&
     confirming.expectedHeadSha !== undefined &&
     detail.headSha !== undefined &&
-    confirming.expectedHeadSha !== detail.headSha;
+    !sameCommitSha(confirming.expectedHeadSha, detail.headSha);
 
   const dialog = confirming ? (
     <AlertDialog
@@ -1831,7 +1831,11 @@ function usePullRequestActions({
                 setRememberedMergeMethod(confirming.mergeMethod);
                 run("merge", {
                   mergeMethod: confirming.mergeMethod,
-                  ...(deleteBranch ? { deleteBranch: true } : {}),
+                  ...(deleteBranch
+                    ? { deleteBranch: true }
+                    : detail.provider === "bitbucket"
+                      ? { deleteBranch: false }
+                      : {}),
                   ...(confirming.expectedHeadSha
                     ? { expectedHeadSha: confirming.expectedHeadSha }
                     : {}),

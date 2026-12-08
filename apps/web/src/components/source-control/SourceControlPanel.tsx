@@ -28,6 +28,7 @@ import {
 } from "@threadlines/shared/git";
 import {
   detectSourceControlProviderFromRemoteUrl,
+  parseBitbucketPullRequestUrl,
   parseGitLabMergeRequestUrl,
   parsePullRequestUrl,
 } from "@threadlines/shared/sourceControl";
@@ -2295,6 +2296,10 @@ export function SourceControlPanel({
     environmentId,
     "gitLabPullRequestAutomation",
   );
+  const supportsBitbucketPullRequestAutomation = useConnectedComputerCapability(
+    environmentId,
+    "bitbucketPullRequestAutomation",
+  );
   const supportsProjectSourceControlOverrides = useConnectedComputerCapability(
     environmentId,
     "sourceControlProjectOverrides",
@@ -3143,11 +3148,14 @@ export function SourceControlPanel({
           const providerKind = status?.sourceControlProvider?.kind;
           const isAutoFixSupportedProvider =
             providerKind === "github" ||
-            (providerKind === "gitlab" && supportsGitLabPullRequestAutomation);
+            (providerKind === "gitlab" && supportsGitLabPullRequestAutomation) ||
+            (providerKind === "bitbucket" && supportsBitbucketPullRequestAutomation);
           const isAutoFixSupportedUrl = (candidateUrl: string): boolean =>
             parsePullRequestUrl(candidateUrl) !== null ||
             (supportsGitLabPullRequestAutomation &&
-              parseGitLabMergeRequestUrl(candidateUrl) !== null);
+              parseGitLabMergeRequestUrl(candidateUrl) !== null) ||
+            (supportsBitbucketPullRequestAutomation &&
+              parseBitbucketPullRequestUrl(candidateUrl) !== null);
           const expectedPrBranch =
             result.branch.status === "created" ? (result.branch.name ?? null) : previousBranch;
           if (!activePanelThread) {

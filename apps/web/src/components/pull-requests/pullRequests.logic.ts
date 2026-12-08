@@ -892,13 +892,15 @@ export function pullRequestFromGitStatus(
     return null;
   }
   const providerKind = gitStatus.sourceControlProvider?.kind;
+  const supportedUrlProvider =
+    providerKind === "github" || providerKind === "gitlab" || providerKind === "bitbucket"
+      ? providerKind
+      : null;
   const statusHost =
     canonicalSourceControlHost(host) ??
-    (providerKind === "github" || providerKind === "gitlab"
-      ? canonicalHostFromUrl(gitStatus.pr.url)
-      : null);
+    (supportedUrlProvider !== null ? canonicalHostFromUrl(gitStatus.pr.url) : null);
   const parsed = parseChangeRequestUrl(gitStatus.pr.url, {
-    ...(providerKind === "github" || providerKind === "gitlab" ? { provider: providerKind } : {}),
+    ...(supportedUrlProvider !== null ? { provider: supportedUrlProvider } : {}),
     ...(statusHost ? { allowedHosts: new Set([statusHost]) } : {}),
   });
   const resolvedHost = parsed?.host ?? statusHost ?? canonicalHostFromUrl(gitStatus.pr.url);

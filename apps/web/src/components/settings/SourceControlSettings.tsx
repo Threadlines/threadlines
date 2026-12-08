@@ -2024,13 +2024,13 @@ const PR_AUTO_FIX_DEFAULT_OPTIONS: ReadonlyArray<{
     value: "checks",
     label: PULL_REQUEST_AUTO_FIX_DEFAULT_LABELS.checks,
     description:
-      "Automatically turns on PR auto-fix for GitHub pull requests and GitLab merge requests created in Threadlines, responding to failing checks and merge queue failures only.",
+      "Automatically turns on PR auto-fix for GitHub, GitLab, and Bitbucket Cloud pull requests and merge requests created in Threadlines, responding to failing checks and merge queue failures only.",
   },
   {
     value: "checks_and_comments",
     label: PULL_REQUEST_AUTO_FIX_DEFAULT_LABELS.checks_and_comments,
     description:
-      "Automatically turns on PR auto-fix for GitHub pull requests and GitLab merge requests created in Threadlines, responding to failing checks and new review comments.",
+      "Automatically turns on PR auto-fix for GitHub, GitLab, and Bitbucket Cloud pull requests and merge requests created in Threadlines, responding to failing checks and new review comments.",
   },
 ];
 

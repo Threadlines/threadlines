@@ -758,6 +758,11 @@ describe("composerAutoFixOffered", () => {
         gitLabPullRequestAutomation: true,
       }),
     ).toBe(false);
+    expect(
+      composerAutoFixOffered(detail({ provider: "bitbucket" }), {
+        bitbucketPullRequestAutomation: true,
+      }),
+    ).toBe(true);
     expect(composerAutoFixOffered(undefined)).toBe(false);
   });
 });
@@ -806,7 +811,7 @@ describe("GitLab composerAutoMergeControl and pullRequestChecksUrl", () => {
     });
   });
 
-  it("links GitLab merge requests to /pipelines and GitHub pull requests to /checks", () => {
+  it("links GitLab merge requests to /pipelines, Bitbucket PRs to the PR URL, and GitHub PRs to /checks", () => {
     expect(pullRequestChecksUrl("https://github.com/acme/app/pull/42", "github")).toBe(
       "https://github.com/acme/app/pull/42/checks",
     );
@@ -816,6 +821,51 @@ describe("GitLab composerAutoMergeControl and pullRequestChecksUrl", () => {
     expect(pullRequestChecksUrl("https://gitlab.com/acme/sub/app/-/merge_requests/42")).toBe(
       "https://gitlab.com/acme/sub/app/-/merge_requests/42/pipelines",
     );
+    expect(
+      pullRequestChecksUrl("https://bitbucket.org/acme/app/pull-requests/42/", "bitbucket"),
+    ).toBe("https://bitbucket.org/acme/app/pull-requests/42");
+    expect(pullRequestChecksUrl("https://bitbucket.org/acme/app/pull-requests/42")).toBe(
+      "https://bitbucket.org/acme/app/pull-requests/42",
+    );
+  });
+
+  it("keeps unattended auto-merge hidden on Bitbucket Cloud", () => {
+    const bitbucketDetail = detail({
+      provider: "bitbucket",
+      headSha: "9e0b7a1f3c4d",
+      autoMergeEnabled: null,
+      capabilities: {
+        ...detail().capabilities,
+        actions: ["merge", "close"],
+      },
+    });
+    expect(
+      composerAutoMergeControl({
+        detail: bitbucketDetail,
+        threadAutoMerge: null,
+        autoFix: true,
+        threadHold: null,
+        unpushedCommits: 0,
+        pushedHead: null,
+        gitLabPullRequestAutomation: true,
+        now: Date.parse("2026-10-26T10:10:00.000Z"),
+      }),
+    ).toEqual({ kind: "hidden" });
+    expect(
+      composerAutoMergeControl({
+        detail: {
+          ...bitbucketDetail,
+          viewer: { canWrite: false, writeAccess: "denied", canReview: true, canManage: false },
+        },
+        threadAutoMerge: null,
+        autoFix: true,
+        threadHold: null,
+        unpushedCommits: 0,
+        pushedHead: null,
+        gitLabPullRequestAutomation: true,
+        now: Date.parse("2026-10-26T10:10:00.000Z"),
+      }),
+    ).toEqual({ kind: "hidden" });
   });
 
   it("buckets expected checks separately from running checks and offers inline Update branch when allowed", () => {

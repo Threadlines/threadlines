@@ -46,6 +46,7 @@ import {
   classifyGitCommitHookFailure,
   detectSourceControlProviderFromGitRemoteUrl,
   parseGitHubRemoteSpecFromRemoteUrl,
+  parseGitRemoteEndpoint,
   parseRepositoryWebUrlFromRemoteUrl,
   mergeGitStatusParts,
   resolveAutoFeatureBranchName,
@@ -93,10 +94,12 @@ import {
   PullRequestObservations,
   type PullRequestRead,
 } from "../pullRequest/PullRequestObservations.ts";
-import type {
-  ChangeRequestSample,
-  SourceControlProviderContext,
-  SourceControlProviderShape,
+import {
+  normalizeSourceBranch,
+  type ChangeRequestSample,
+  type SourceControlProviderContext,
+  type SourceControlProviderShape,
+  type SourceControlRefSelector,
 } from "../sourceControl/SourceControlProvider.ts";
 import type { ChangeRequest } from "@threadlines/contracts";
 
@@ -392,10 +395,15 @@ function matchesBranchHeadContext(
 /**
  * What a branch's pull request search said about one change request, for the
  * shared record. Pull requests and merge requests whose address names their
- * repository (GitHub and GitLab) are recorded; the search cannot tell drafts apart.
+ * repository (GitHub, GitLab, and Bitbucket Cloud) are recorded; the search
+ * cannot tell drafts apart.
  */
 function changeRequestRead(summary: ChangeRequest): ReadonlyArray<PullRequestRead> {
-  if (summary.provider !== "github" && summary.provider !== "gitlab") {
+  if (
+    summary.provider !== "github" &&
+    summary.provider !== "gitlab" &&
+    summary.provider !== "bitbucket"
+  ) {
     return [];
   }
   const urlHost = canonicalHostFromUrl(summary.url);
@@ -417,6 +425,25 @@ function changeRequestRead(summary: ChangeRequest): ReadonlyArray<PullRequestRea
       autoMergeEnabled: summary.autoMergeEnabled,
     },
   ];
+}
+
+function bitbucketSourceSelector(
+  headRepositoryNameWithOwner: string | null,
+  headSelector: string,
+): SourceControlRefSelector | undefined {
+  if (!headRepositoryNameWithOwner) {
+    return undefined;
+  }
+  const segments = headRepositoryNameWithOwner.trim().split("/");
+  const [owner, repository] = segments;
+  if (segments.length !== 2 || !owner || !repository) {
+    return undefined;
+  }
+  return {
+    owner,
+    repository,
+    refName: normalizeSourceBranch(headSelector),
+  };
 }
 
 function toPullRequestInfo(summary: ChangeRequest): PullRequestInfo {
@@ -1314,6 +1341,23 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
     }
 
     const remoteUrl = config.get(`remote.${remoteName}.url`);
+    if (remoteUrl && detectSourceControlProviderFromRemoteUrl(remoteUrl)?.kind === "bitbucket") {
+      const endpoint = parseGitRemoteEndpoint(remoteUrl);
+      const normalizedPath =
+        endpoint?.path
+          .trim()
+          .replace(/^\/+/u, "")
+          .replace(/\/+$/u, "")
+          .replace(/\.git$/iu, "") ?? "";
+      const segments = normalizedPath.split("/").filter((segment) => segment.length > 0);
+      const [workspace, repoSlug] = segments;
+      const repositoryNameWithOwner =
+        segments.length === 2 && workspace && repoSlug ? `${workspace}/${repoSlug}` : null;
+      return {
+        repositoryNameWithOwner,
+        ownerLogin: parseRepositoryOwnerLogin(repositoryNameWithOwner),
+      };
+    }
     const parsedRemote = parseGitHubRemoteSpecFromRemoteUrl(remoteUrl, {
       allowAnyHost: allowAnyHost || config.get(`remote.${remoteName}.gh-resolved`) !== null,
     });
@@ -1500,9 +1544,14 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
   ) {
     const provider = yield* sourceControlProviderForContext(cwd, headContext.targetContext);
     for (const headSelector of headContext.headSelectors) {
+      const source =
+        provider.kind === "bitbucket"
+          ? bitbucketSourceSelector(headContext.headRepositoryNameWithOwner, headSelector)
+          : undefined;
       const pullRequests = yield* provider.listChangeRequests({
         cwd,
         headSelector,
+        ...(source ? { source } : {}),
         state: "open",
         limit: 1,
         ...(headContext.targetContext ? { context: headContext.targetContext } : {}),
@@ -1617,11 +1666,16 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
     const provider = yield* sourceControlProviderForContext(cwd, headContext.targetContext);
 
     for (const headSelector of headContext.headSelectors) {
+      const source =
+        provider.kind === "bitbucket"
+          ? bitbucketSourceSelector(headContext.headRepositoryNameWithOwner, headSelector)
+          : undefined;
       const pullRequests = yield* pullRequestObservations
         .observe(
           provider.listChangeRequests({
             cwd,
             headSelector,
+            ...(source ? { source } : {}),
             state: "all",
             limit: 20,
             ...(headContext.targetContext ? { context: headContext.targetContext } : {}),

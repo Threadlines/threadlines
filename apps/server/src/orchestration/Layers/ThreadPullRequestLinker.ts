@@ -30,13 +30,17 @@ import {
 
 type MessageSentEvent = Extract<OrchestrationEvent, { type: "thread.message-sent" }>;
 
-/** GitHub pull requests and GitLab merge requests are read out of messages. */
-function toSupportedProvider(provider: string | undefined): "github" | "gitlab" | null {
-  return provider === "github" || provider === "gitlab" ? provider : null;
+/** GitHub, GitLab, and Bitbucket Cloud change requests are read out of messages. */
+function toSupportedProvider(
+  provider: string | undefined,
+): "github" | "gitlab" | "bitbucket" | null {
+  return provider === "github" || provider === "gitlab" || provider === "bitbucket"
+    ? provider
+    : null;
 }
 
 const CHANGE_REQUEST_LINK_HINT_PATTERN =
-  /https:\/\/[^/\s]+\/[^/\s]+(?:\/[^/\s]+)+\/(?:pull|(?:-\/)?merge_requests)\/\d+/i;
+  /https:\/\/[^/\s]+\/[^/\s]+(?:\/[^/\s]+)+\/(?:pull|pull-requests|(?:-\/)?merge_requests)\/\d+/i;
 
 const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
 

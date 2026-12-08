@@ -42,6 +42,7 @@ import {
   PULL_REQUEST_FRESH_PUSH_WATCH_MS,
   pullRequestChecksInMotion,
   pullRequestChecksWait,
+  sameCommitSha,
 } from "@threadlines/shared/pullRequestPolling";
 import {
   canonicalHostFromUrl,
@@ -103,9 +104,13 @@ const MAX_IN_MOTION_MS = 30 * 60 * 1_000;
 const MAX_REST_MS = 30 * 60 * 1_000;
 const REST_SHARE_OF_IDLE_TIME = 10;
 
-/** GitHub and GitLab answer the reads this needs; see `WRITE_ACCESS_HOSTS`. */
-function toSupportedProvider(provider: string | undefined): "github" | "gitlab" | null {
-  return provider === "github" || provider === "gitlab" ? provider : null;
+/** GitHub, GitLab, and Bitbucket Cloud answer the reads this needs; see `WRITE_ACCESS_HOSTS`. */
+function toSupportedProvider(
+  provider: string | undefined,
+): "github" | "gitlab" | "bitbucket" | null {
+  return provider === "github" || provider === "gitlab" || provider === "bitbucket"
+    ? provider
+    : null;
 }
 
 const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
@@ -234,24 +239,36 @@ function mergeSwitchArmed(
   );
 }
 
-/** Every remark on a pull request: the conversation, then each diff thread's. */
+/** Every non-empty remark on a pull request: the conversation, then each diff thread's. */
 function listActivityComments(activity: PullRequestActivity): ReadonlyArray<AutoFixComment> {
-  return [
-    ...activity.comments.map((comment) => ({
+  const seen = new Set<string>();
+  const collected: AutoFixComment[] = [];
+  const push = (comment: {
+    readonly id: string;
+    readonly author: { readonly login: string } | null;
+    readonly body: string;
+    readonly viewerIsAuthor: boolean;
+  }) => {
+    if (seen.has(comment.id) || comment.body.trim().length === 0) {
+      return;
+    }
+    seen.add(comment.id);
+    collected.push({
       id: comment.id,
       author: comment.author?.login ?? null,
       body: comment.body,
       viewerIsAuthor: comment.viewerIsAuthor,
-    })),
-    ...activity.reviewThreads.flatMap((thread) =>
-      thread.comments.map((comment) => ({
-        id: comment.id,
-        author: comment.author?.login ?? null,
-        body: comment.body,
-        viewerIsAuthor: comment.viewerIsAuthor,
-      })),
-    ),
-  ];
+    });
+  };
+  for (const comment of activity.comments) {
+    push(comment);
+  }
+  for (const thread of activity.reviewThreads) {
+    for (const comment of thread.comments) {
+      push(comment);
+    }
+  }
+  return collected;
 }
 
 function failingCheckNames(detail: PullRequestDetail): ReadonlySet<string> {
@@ -390,7 +407,7 @@ function combineOutcomes(left: LookOutcome, right: LookOutcome): LookOutcome {
 interface SweepCandidate {
   readonly thread: OrchestrationThreadShell;
   readonly project: OrchestrationProjectShell;
-  readonly provider: "github" | "gitlab";
+  readonly provider: "github" | "gitlab" | "bitbucket";
   readonly host: string;
   readonly repository: string;
 }
@@ -954,7 +971,7 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
           ((afterDetail?.state === "open" &&
             detail.headSha !== undefined &&
             afterDetail.headSha !== undefined &&
-            afterDetail.headSha !== detail.headSha) ||
+            !sameCommitSha(afterDetail.headSha, detail.headSha)) ||
             ((afterDetail === null || afterDetail.state === "open") &&
               (isGitLabShaMismatch || isGitHubShaMismatch)));
         if (headChangedWhileMerging) {
@@ -1342,7 +1359,7 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
         // news again even when it failed quickly before an intermediate poll.
         // Preserve the last known non-null head SHA across reads that omit it.
         const sameHead =
-          baseline.headSha === null || headSha === null || baseline.headSha === headSha;
+          baseline.headSha === null || headSha === null || sameCommitSha(baseline.headSha, headSha);
         const nextHeadSha = headSha ?? baseline.headSha;
         const carriedFailing = sameHead
           ? new Set([...baseline.failingCheckNames].filter((name) => currentFailing.has(name)))
@@ -1356,7 +1373,13 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
                 .filter((check) => check.status === "failure" && !carriedFailing.has(check.name))
                 .map((check) => ({ name: check.name, url: check.url }));
         const { mode: autoFixMode } = yield* readAutoFixSettings(thread.projectId);
-        const includeComments = autoFixMode !== "checks";
+        // Bitbucket scoped repository/workspace access tokens cannot read `/user`,
+        // so the server cannot tell the viewer's own comments apart from reviewers'.
+        // Keep failing-check auto-fix active while skipping comment auto-fix so the
+        // watcher never replies to the viewer's own remarks in a loop.
+        const viewerKnown = detail.viewerIsAuthor || detail.viewer.canReview;
+        const includeComments =
+          autoFixMode !== "checks" && (detail.provider !== "bitbucket" || viewerKnown);
         const newComments: PullRequestAutoFixComment[] = includeComments
           ? comments
               .filter((comment) => !comment.viewerIsAuthor && !baseline.commentIds.has(comment.id))

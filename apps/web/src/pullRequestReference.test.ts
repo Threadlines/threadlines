@@ -21,6 +21,12 @@ describe("parsePullRequestReference", () => {
     );
   });
 
+  it("accepts Bitbucket Cloud pull request URLs", () => {
+    expect(
+      parsePullRequestReference("https://bitbucket.org/acme/widgets/pull-requests/42/diff"),
+    ).toBe("https://bitbucket.org/acme/widgets/pull-requests/42/diff");
+  });
+
   it("accepts legacy Azure DevOps pull request URLs", () => {
     expect(
       parsePullRequestReference("https://acme.visualstudio.com/project/_git/t3code/pullrequest/42"),

@@ -5,6 +5,7 @@ import {
   pullRequestArmedToMerge,
   pullRequestChecksInMotion,
   pullRequestChecksWait,
+  sameCommitSha,
   shouldPollPullRequestDetail,
 } from "./pullRequestPolling.ts";
 
@@ -151,5 +152,19 @@ describe("pullRequestChecksWait", () => {
 
   it("has nothing to wait for once the pull request is settled", () => {
     expect(pullRequestChecksWait({ ...open, state: "merged" }, "c3d4e5f", readAt)).toBeNull();
+  });
+
+  it("matches 12-char Bitbucket short SHAs against 40-char git SHAs", () => {
+    const fullSha = "9e0b7a1f3c4d5e6f708192a3b4c5d6e7f8091a2b";
+    expect(sameCommitSha("9e0b7a1f3c4d", fullSha)).toBe(true);
+    expect(sameCommitSha("9E0B7A1F3C4D", fullSha)).toBe(true);
+    expect(sameCommitSha("9e0b7a1f3c4e", fullSha)).toBe(false);
+    expect(sameCommitSha("9e0b7a", fullSha)).toBe(false);
+    expect(sameCommitSha("sha-commit-1", "sha-commit-1")).toBe(true);
+    expect(sameCommitSha("sha-commit-1", "sha-commit-2")).toBe(false);
+    expect(pullRequestChecksWait({ ...open, headSha: "9e0b7a1f3c4d" }, fullSha, readAt)).toBeNull();
+    expect(pullRequestChecksWait({ ...open, headSha: "9e0b7a1f3c4e" }, fullSha, readAt)).toBe(
+      "push",
+    );
   });
 });

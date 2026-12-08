@@ -132,6 +132,9 @@ export function resolvePullRequestAutoMergeStep(
   if (detail.state !== "open") {
     return { kind: "stop", reason: `The pull request is ${detail.state}` };
   }
+  if (detail.provider === "bitbucket") {
+    return { kind: "stop", reason: "Bitbucket Cloud does not support automatic merge" };
+  }
   const writeAccess = resolvePullRequestWriteAccess(detail.viewer);
   if (writeAccess === "unknown") {
     return { kind: "stop", reason: "Write access could not be confirmed" };

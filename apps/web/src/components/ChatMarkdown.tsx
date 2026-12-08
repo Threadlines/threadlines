@@ -86,12 +86,17 @@ import { ChatWebLink } from "./chat/ChatWebLink";
 import {
   PullRequestHoverCard,
   PullRequestLinkRead,
+  useAllowedBitbucketHosts,
   useAllowedGitHubHosts,
   useAllowedGitLabHosts,
   usePullRequestChip,
 } from "./pull-requests/PullRequestHoverCard";
 import { pullRequestBadgeTone } from "./pull-requests/pullRequests.logic";
-import { parseGitLabMergeRequestUrl, parsePullRequestUrl } from "@threadlines/shared/sourceControl";
+import {
+  parseBitbucketPullRequestUrl,
+  parseGitLabMergeRequestUrl,
+  parsePullRequestUrl,
+} from "@threadlines/shared/sourceControl";
 import { isPlaceLinkHref } from "@threadlines/shared/placeHref";
 import { isBrowserPanelHref } from "./browser/openInBrowserPanel";
 import {
@@ -837,6 +842,7 @@ function MarkdownAnchor({ node: _node, href, children, ...props }: MarkdownRende
   const documentContext = useContext(MarkdownDocumentContext);
   const allowedGitHubHosts = useAllowedGitHubHosts();
   const allowedGitLabHosts = useAllowedGitLabHosts();
+  const allowedBitbucketHosts = useAllowedBitbucketHosts();
   const { cwd, threadRef, searchHighlightQuery, markdownFileLinkMetaByHref } = documentContext;
   if (href && isPlaceLinkHref(href)) {
     return (
@@ -865,6 +871,10 @@ function MarkdownAnchor({ node: _node, href, children, ...props }: MarkdownRende
         parseGitLabMergeRequestUrl(
           href,
           allowedGitLabHosts ? { allowedHosts: allowedGitLabHosts } : undefined,
+        ) ??
+        parseBitbucketPullRequestUrl(
+          href,
+          allowedBitbucketHosts ? { allowedHosts: allowedBitbucketHosts } : undefined,
         ))
       : null;
     if (href && pullRequest) {

@@ -431,4 +431,54 @@ describe("ThreadPullRequestLinker", () => {
     expect(attempts).toBe(2);
     expect(linkCommands()[0]).toMatchObject({ number: 294 });
   });
+
+  it("links a Bitbucket Cloud pull request authored by the viewer", async () => {
+    const bitbucketRepo = "acme/widgets";
+    const bitbucketProject: OrchestrationProjectShell = {
+      ...PROJECT,
+      repositoryIdentity: {
+        canonicalKey: `bitbucket.org/${bitbucketRepo}`,
+        host: "bitbucket.org",
+        locator: {
+          source: "git-remote",
+          remoteName: "origin",
+          remoteUrl: `https://bitbucket.org/${bitbucketRepo}.git`,
+        },
+        displayName: bitbucketRepo,
+        provider: "bitbucket",
+        owner: "acme",
+        name: "widgets",
+      },
+    };
+    const { detailInputs, finishMessage, linkCommands } = await startLinker(
+      (number) =>
+        Effect.succeed({
+          ...pullRequest(number, { headBranch: "feat/bitbucket-pr" }),
+          provider: "bitbucket",
+          url: `https://bitbucket.org/${bitbucketRepo}/pull-requests/${number}`,
+          host: "bitbucket.org",
+        } as PullRequestDetail),
+      {
+        project: bitbucketProject,
+        messageText:
+          "Opened [#31](https://bitbucket.org/acme/widgets/pull-requests/31/diff) for review.",
+      },
+    );
+
+    finishMessage();
+    await vi.waitFor(() => expect(linkCommands()).toHaveLength(1));
+
+    expect(detailInputs).toEqual([
+      {
+        host: "bitbucket.org",
+        repository: bitbucketRepo,
+        number: 31,
+      },
+    ]);
+    expect(linkCommands()[0]).toMatchObject({
+      threadId: THREAD_ID,
+      number: 31,
+      url: `https://bitbucket.org/${bitbucketRepo}/pull-requests/31`,
+    });
+  });
 });

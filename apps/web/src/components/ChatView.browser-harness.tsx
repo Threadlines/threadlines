@@ -693,7 +693,11 @@ export function withPullRequestFixture(
     pullRequests: true,
     ...(options.olderServer === true
       ? {}
-      : { pullRequestSwitchesByNumber: true, gitLabPullRequestAutomation: true }),
+      : {
+          pullRequestSwitchesByNumber: true,
+          gitLabPullRequestAutomation: true,
+          bitbucketPullRequestAutomation: true,
+        }),
   } as const;
   nextFixture.serverConfig = {
     ...nextFixture.serverConfig,

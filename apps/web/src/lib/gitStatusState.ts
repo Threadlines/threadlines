@@ -1,6 +1,7 @@
 import {
   canonicalHostFromUrl,
   parseAzureDevOpsPullRequestUrlRepository,
+  parseBitbucketPullRequestUrl,
   parseGitLabMergeRequestUrl,
   parsePullRequestUrl,
 } from "@threadlines/shared/sourceControl";
@@ -419,7 +420,10 @@ export function useGitStatus(target: GitStatusTarget): GitStatusState {
   const statusPullRequest = state.data?.pr ?? null;
   const statusProviderKind = state.data?.sourceControlProvider?.kind;
   const statusHost =
-    statusPullRequest && (statusProviderKind === "github" || statusProviderKind === "gitlab")
+    statusPullRequest &&
+    (statusProviderKind === "github" ||
+      statusProviderKind === "gitlab" ||
+      statusProviderKind === "bitbucket")
       ? canonicalHostFromUrl(statusPullRequest.url)
       : null;
   const parsedGitHub = statusPullRequest
@@ -439,8 +443,17 @@ export function useGitStatus(target: GitStatusTarget): GitStatusState {
             : undefined,
         )
       : null;
-  const parsedAzureRepository =
+  const parsedBitbucket =
     statusPullRequest && parsedGitHub === null && parsedGitLab === null
+      ? parseBitbucketPullRequestUrl(
+          statusPullRequest.url,
+          statusHost && statusProviderKind === "bitbucket"
+            ? { allowedHosts: new Set([statusHost]) }
+            : undefined,
+        )
+      : null;
+  const parsedAzureRepository =
+    statusPullRequest && parsedGitHub === null && parsedGitLab === null && parsedBitbucket === null
       ? parseAzureDevOpsPullRequestUrlRepository(statusPullRequest.url)
       : null;
   const record = usePullRequestRecord(target.environmentId, {
@@ -448,11 +461,16 @@ export function useGitStatus(target: GitStatusTarget): GitStatusState {
     host:
       parsedGitHub?.host ??
       parsedGitLab?.host ??
+      parsedBitbucket?.host ??
       (parsedAzureRepository !== null
         ? "dev.azure.com"
         : (canonicalHostFromUrl(statusPullRequest?.url) ?? statusHost ?? undefined)),
     repository:
-      parsedGitHub?.repository ?? parsedGitLab?.repository ?? parsedAzureRepository ?? undefined,
+      parsedGitHub?.repository ??
+      parsedGitLab?.repository ??
+      parsedBitbucket?.repository ??
+      parsedAzureRepository ??
+      undefined,
     number: statusPullRequest?.number ?? 0,
   });
   return useMemo(() => withRecordedStatusPullRequest(state, record), [state, record]);

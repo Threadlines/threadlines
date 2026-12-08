@@ -56,6 +56,7 @@ import {
   type SourceControlProviderKind,
 } from "@threadlines/contracts";
 
+import { sameCommitSha } from "@threadlines/shared/pullRequestPolling";
 import { resolveEffectiveSourceControlSettings } from "@threadlines/shared/serverSettings";
 import {
   canonicalSourceControlHost,
@@ -111,10 +112,14 @@ const LOOKUP_SHARED_TTL = Duration.seconds(30);
 const LOOKUP_CACHE_CAPACITY = 2_000;
 /**
  * The hosts whose list rows say whether the viewer may push. Every host can be
- * asked, but only GitHub and GitLab answers are wired through listing/automation
- * write-access checks; other hosts omit the flag rather than guessing.
+ * asked, but only GitHub, GitLab, and Bitbucket Cloud answers are wired through
+ * listing/automation write-access checks; other hosts omit the flag rather than guessing.
  */
-const WRITE_ACCESS_HOSTS: ReadonlySet<SourceControlProviderKind> = new Set(["github", "gitlab"]);
+const WRITE_ACCESS_HOSTS: ReadonlySet<SourceControlProviderKind> = new Set([
+  "github",
+  "gitlab",
+  "bitbucket",
+]);
 
 /** The one thing a caller can get wrong that is not the host's fault. */
 const FOREIGN_PULL_REQUEST_DETAIL = "Pull request is not in this workspace.";
@@ -1654,17 +1659,18 @@ export const make = Effect.fn("makePullRequestService")(function* () {
    * A caller that knows the branch was just pushed names the commit, and a
    * cached read of another head is read again without touching anything else.
    */
-  const readDetail = (input: PullRequestDetailInput) =>
-    cachedRead({
+  const readDetail = (input: PullRequestDetailInput) => {
+    const expectedHeadSha = input.expectedHeadSha;
+    return cachedRead({
       operation: "detail",
       cache: detailCache,
       reference: input,
       force: input.force === true,
-      ...(input.expectedHeadSha === undefined
+      ...(expectedHeadSha === undefined
         ? {}
         : {
             outdated: (cached: PullRequestDetail) =>
-              cached.headSha !== undefined && cached.headSha !== input.expectedHeadSha,
+              cached.headSha !== undefined && !sameCommitSha(cached.headSha, expectedHeadSha),
             onOutdated: (target: PullRequestTarget) =>
               Cache.invalidate(
                 diffCache,
@@ -1705,6 +1711,7 @@ export const make = Effect.fn("makePullRequestService")(function* () {
           ),
         ),
     });
+  };
 
   /** A write that changes what a list row says drops every cached listing. */
   const invalidateAfterWrite = (input: {
