@@ -26,7 +26,7 @@ import {
   usePrimaryEnvironmentDescriptor,
   usePrimaryEnvironmentId,
 } from "../environments/primary";
-import { isProviderComputerThisOne } from "../environments/providerComputer";
+import { isPrimaryEnvironmentOnThisComputer } from "../environments/primary/target";
 import {
   readEnvironmentConnection,
   useSavedEnvironmentRegistryStore,
@@ -391,7 +391,7 @@ export function useComputerServerSettings(
     ? isConnected && savedRuntime?.serverConfig !== null && !isConfigStale
     : primaryReadiness.isConfigReady;
 
-  const isLocalDesktopComputer = !useSavedBackend && isProviderComputerThisOne(targetEnvironmentId);
+  const isLocalDesktopComputer = !useSavedBackend && isPrimaryEnvironmentOnThisComputer();
 
   const unifiedSettings = useMemo<UnifiedSettings>(
     () => ({

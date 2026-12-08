@@ -310,6 +310,13 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
    */
   sourceControlProjectOverrides: Schema.optionalKey(Schema.Boolean),
   /**
+   * The server persists and enforces scoped Agent Git rules (`agentGitBlock*`
+   * computer defaults and per-project overrides) across provider hooks,
+   * approval gates, and turn instructions. Older servers omit it; clients hide
+   * the Agent Git rules section in both computer and project views.
+   */
+  sourceControlAgentGitRules: Schema.optionalKey(Schema.Boolean),
+  /**
    * A Grok agent can answer and review on the side in a room on this server:
    * it runs locked down in Grok's own read-only sandbox, which keeps a
    * checkout read-only on macOS only. Codex and Claude always can. Older

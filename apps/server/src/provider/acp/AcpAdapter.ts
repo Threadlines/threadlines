@@ -112,6 +112,7 @@ import { buildScheduleInstructions } from "../../mcp/scheduleTools.ts";
 import { ensurePageAssetsDir } from "../../pages/PageStore.ts";
 import { withoutProjectNoteWriteInstruction } from "../../projectContext/projectNotesAccess.ts";
 import { isLinkedWorktreeCheckout } from "../../vcs/CheckoutPresence.ts";
+import { agentGitGuardLookup } from "../agentGitGuardLookup.ts";
 import { buildDeviceInstructions } from "../deviceInstructions.ts";
 import { FILE_LINK_INSTRUCTIONS } from "../fileLinkInstructions.ts";
 import {
@@ -3350,6 +3351,35 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                     ctx.sessionApprovalGrants,
                     ctx.cwdRoots,
                   );
+                // Enforce active Agent Git rules before full-access or session
+                // grants auto-approve a command. If command text is missing or
+                // truncated while rules restrict this turn, ask the user instead
+                // of blindly auto-approving an uninspectable command.
+                let uninspectableRestrictedCommand = false;
+                const isCommandPermission =
+                  permissionRequest.kind === "execute" ||
+                  permissionRequest.kind === "command" ||
+                  permissionRequest.toolCall?.itemType === "command_execution";
+                if (isCommandPermission) {
+                  const rawCommand = permissionRequest.toolCall?.command?.trim();
+                  const commandTruncated =
+                    rawCommand !== undefined &&
+                    (rawCommand.includes("\n\n[Command truncated]") ||
+                      rawCommand.includes("[Earlier output truncated]\n\n"));
+                  if (rawCommand && !commandTruncated) {
+                    const verdict = yield* agentGitGuardLookup.checkCommand({
+                      sessionKey: input.threadId,
+                      command: rawCommand,
+                    });
+                    if (!verdict.allowed) {
+                      return selected(acpPermissionOptionId("decline", offered));
+                    }
+                  } else {
+                    uninspectableRestrictedCommand = yield* agentGitGuardLookup.hasAnyRestriction(
+                      input.threadId,
+                    );
+                  }
+                }
                 // Full access answers each request once: an "always" option
                 // would leave a standing rule behind in the agent's own store.
                 // A request with no "once" to give goes to the user instead.
@@ -3357,6 +3387,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                 // waiting for the first dispatched prompt is never auto-approved.
                 if (
                   !receivedBeforeFirstTurn &&
+                  !uninspectableRestrictedCommand &&
                   (input.runtimeMode === "full-access" ||
                     planFileWrite ||
                     preapprovedThreadlinesMcpCall ||
@@ -3373,7 +3404,9 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                   permissionRequest,
                 };
                 const grantIfCovered =
-                  clientSessionApprovalEligible && ctx !== undefined
+                  clientSessionApprovalEligible &&
+                  !uninspectableRestrictedCommand &&
+                  ctx !== undefined
                     ? () =>
                         ctx.activeInteractionMode !== "plan" &&
                         isAcpSessionApprovalGranted(

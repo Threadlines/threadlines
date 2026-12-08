@@ -94,6 +94,7 @@ import {
 } from "../../mcp/McpHttpServer.ts";
 import { buildAgentPageInstructions } from "../../mcp/pageTools.ts";
 import { buildCommandRequestInstructions } from "../../mcp/commandTools.ts";
+import { agentGitGuardLookup } from "../agentGitGuardLookup.ts";
 import { buildDeviceInstructions } from "../deviceInstructions.ts";
 import { buildGuideInstructions } from "../../mcp/guideTools.ts";
 import { roomEndpointGrant } from "../../mcp/roomToolAccess.ts";
@@ -1458,10 +1459,40 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
         if (callId && isRecord(permission.metadata) && Array.isArray(permission.metadata.files)) {
           ctx.approvalPreviews.set(callId, permission.metadata);
         }
+        let uninspectableRestrictedShell = false;
+        if (permission.action === "shell") {
+          const command = permission.resources.join("\n").trim();
+          if (command.length > 0) {
+            const verdict = yield* agentGitGuardLookup.checkCommand({
+              sessionKey: ctx.threadId,
+              command,
+            });
+            if (!verdict.allowed) {
+              ctx.inFlightAutoApprovals.set(permission.id, permission.sessionID);
+              yield* replyPermission(ctx, permission, "reject", verdict.reason).pipe(
+                Effect.retry({ times: 2 }),
+                Effect.catch((error) =>
+                  Effect.logWarning("OpenCode Agent Git rule reject failed", { error }),
+                ),
+                Effect.ensuring(
+                  Effect.sync(() => {
+                    ctx.inFlightAutoApprovals.delete(permission.id);
+                  }),
+                ),
+                Effect.forkIn(ctx.scope, { startImmediately: true }),
+              );
+              return;
+            }
+          } else {
+            uninspectableRestrictedShell = yield* agentGitGuardLookup.hasAnyRestriction(
+              ctx.threadId,
+            );
+          }
+        }
         // Full access approves whatever OpenCode would ask; the user's own
         // denies never reach here, so they still hold. Fork the HTTP reply off
         // the session's event loop so streaming deltas don't stall behind it.
-        if (ctx.runtimeMode === "full-access") {
+        if (ctx.runtimeMode === "full-access" && !uninspectableRestrictedShell) {
           ctx.inFlightAutoApprovals.set(permission.id, permission.sessionID);
           yield* replyPermission(ctx, permission, "once").pipe(
             Effect.retry({ times: 1 }),

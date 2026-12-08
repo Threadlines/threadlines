@@ -1026,6 +1026,13 @@ export const SourceControlWritingStyleOverride = Schema.Struct({
 });
 export type SourceControlWritingStyleOverride = typeof SourceControlWritingStyleOverride.Type;
 
+export const AGENT_GIT_SCOPES = ["chats", "childThreads", "goals", "scheduledTasks"] as const;
+export const AgentGitScope = Schema.Literals(AGENT_GIT_SCOPES);
+export type AgentGitScope = typeof AgentGitScope.Type;
+
+export const AgentGitBlockedScopes = Schema.Array(AgentGitScope);
+export type AgentGitBlockedScopes = typeof AgentGitBlockedScopes.Type;
+
 export const SOURCE_CONTROL_PROJECT_OVERRIDE_KEYS = [
   "defaultCommitAction",
   "defaultBranchPushPolicy",
@@ -1040,6 +1047,11 @@ export const SOURCE_CONTROL_PROJECT_OVERRIDE_KEYS = [
   "writingStyle",
   "followPrTemplates",
   "writerModelSelection",
+  "agentGitBlockCommitsIn",
+  "agentGitBlockPushIn",
+  "agentGitBlockPullRequestsIn",
+  "agentGitBlockForcePushIn",
+  "agentGitBlockAiTrailers",
 ] as const;
 export const SourceControlProjectOverrideKey = Schema.Literals(
   SOURCE_CONTROL_PROJECT_OVERRIDE_KEYS,
@@ -1066,6 +1078,11 @@ export const SourceControlProjectOverride = Schema.Struct({
   writingStyle: Schema.optionalKey(SourceControlWritingStyleOverride),
   followPrTemplates: Schema.optionalKey(Schema.Boolean),
   writerModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),
+  agentGitBlockCommitsIn: Schema.optionalKey(AgentGitBlockedScopes),
+  agentGitBlockPushIn: Schema.optionalKey(AgentGitBlockedScopes),
+  agentGitBlockPullRequestsIn: Schema.optionalKey(AgentGitBlockedScopes),
+  agentGitBlockForcePushIn: Schema.optionalKey(AgentGitBlockedScopes),
+  agentGitBlockAiTrailers: Schema.optionalKey(Schema.Boolean),
 });
 export type SourceControlProjectOverride = typeof SourceControlProjectOverride.Type;
 
@@ -1089,6 +1106,11 @@ export const SourceControlProjectOverridePatch = Schema.Struct({
   writingStyle: Schema.optionalKey(SourceControlWritingStyleOverride),
   followPrTemplates: Schema.optionalKey(Schema.Boolean),
   writerModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),
+  agentGitBlockCommitsIn: Schema.optionalKey(AgentGitBlockedScopes),
+  agentGitBlockPushIn: Schema.optionalKey(AgentGitBlockedScopes),
+  agentGitBlockPullRequestsIn: Schema.optionalKey(AgentGitBlockedScopes),
+  agentGitBlockForcePushIn: Schema.optionalKey(AgentGitBlockedScopes),
+  agentGitBlockAiTrailers: Schema.optionalKey(Schema.Boolean),
   clear: Schema.optionalKey(Schema.Array(SourceControlProjectOverrideKey)),
 });
 export type SourceControlProjectOverridePatch = typeof SourceControlProjectOverridePatch.Type;
@@ -1168,6 +1190,22 @@ export const ServerSettings = Schema.Struct({
   ),
   /** Strip recognized AI Co-Authored-By trailers on GitHub merge and squash commits. */
   removeAgentCreditsOnMerge: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  /** Run scopes where agents are blocked from creating commits with `git commit`. */
+  agentGitBlockCommitsIn: AgentGitBlockedScopes.pipe(
+    Schema.withDecodingDefault(Effect.succeed([])),
+  ),
+  /** Run scopes where agents are blocked from pushing branches with `git push`. */
+  agentGitBlockPushIn: AgentGitBlockedScopes.pipe(Schema.withDecodingDefault(Effect.succeed([]))),
+  /** Run scopes where agents are blocked from creating or merging pull/merge requests. */
+  agentGitBlockPullRequestsIn: AgentGitBlockedScopes.pipe(
+    Schema.withDecodingDefault(Effect.succeed([])),
+  ),
+  /** Run scopes where agents are blocked from force-pushing or rewriting remote refs. */
+  agentGitBlockForcePushIn: AgentGitBlockedScopes.pipe(
+    Schema.withDecodingDefault(Effect.succeed([])),
+  ),
+  /** Prevent agents from adding AI Co-Authored-By or Generated-with trailers to commits and PRs. */
+  agentGitBlockAiTrailers: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   defaultThreadEnvMode: ThreadEnvMode.pipe(
     Schema.withDecodingDefault(Effect.succeed("local" as const satisfies ThreadEnvMode)),
   ),
@@ -1528,6 +1566,11 @@ export const ServerSettingsPatch = Schema.Struct({
   pullRequestAutoFixDefault: Schema.optionalKey(PullRequestAutoFixDefaultMode),
   pullRequestAutoFixMaxRounds: Schema.optionalKey(PullRequestAutoFixMaxRounds),
   removeAgentCreditsOnMerge: Schema.optionalKey(Schema.Boolean),
+  agentGitBlockCommitsIn: Schema.optionalKey(AgentGitBlockedScopes),
+  agentGitBlockPushIn: Schema.optionalKey(AgentGitBlockedScopes),
+  agentGitBlockPullRequestsIn: Schema.optionalKey(AgentGitBlockedScopes),
+  agentGitBlockForcePushIn: Schema.optionalKey(AgentGitBlockedScopes),
+  agentGitBlockAiTrailers: Schema.optionalKey(Schema.Boolean),
   defaultThreadEnvMode: Schema.optionalKey(ThreadEnvMode),
   newWorktreeBase: Schema.optionalKey(
     Schema.Struct({

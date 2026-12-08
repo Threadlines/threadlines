@@ -1,4 +1,5 @@
 import {
+  type AgentGitScope,
   type AgentInvitesMode,
   type AgentThreadsMode,
   type ModelSelection,
@@ -19,6 +20,7 @@ import {
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { deepMerge } from "./Struct.ts";
+import { normalizeAgentGitBlockedScopes } from "./agentGitGuardrails.ts";
 import { fromLenientJson } from "./schemaJson.ts";
 import { createModelSelection } from "./model.ts";
 
@@ -105,7 +107,14 @@ function mergeSourceControlProjectOverrides(
     }
     for (const key of SOURCE_CONTROL_PROJECT_OVERRIDE_KEYS) {
       if (Object.prototype.hasOwnProperty.call(entryPatch, key) && entryPatch[key] !== undefined) {
-        merged[key] = entryPatch[key];
+        const value = entryPatch[key];
+        merged[key] =
+          key === "agentGitBlockCommitsIn" ||
+          key === "agentGitBlockPushIn" ||
+          key === "agentGitBlockPullRequestsIn" ||
+          key === "agentGitBlockForcePushIn"
+            ? normalizeAgentGitBlockedScopes(value as ReadonlyArray<AgentGitScope>)
+            : value;
       }
     }
     if (Object.keys(merged).length === 0) {
@@ -135,11 +144,15 @@ export function applyServerSettingsPatch(
     newThreadRoomAgents,
     sourceControlReviewModelSelection,
     sourceControlProjectOverrides: projectOverridesPatch,
+    agentGitBlockCommitsIn,
+    agentGitBlockPushIn,
+    agentGitBlockPullRequestsIn,
+    agentGitBlockForcePushIn,
     ...patchForMerge
   } = patch;
   const next = deepMerge(current, patchForMerge);
   // Whole values: merging would keep an old default's options in a new one,
-  // and turns a list into an object.
+  // and blocked scope arrays are deduplicated and canonically ordered.
   let nextWithReplacements = {
     ...next,
     ...(patch.providerInstances !== undefined
@@ -150,6 +163,20 @@ export function applyServerSettingsPatch(
     ...(newThreadRoomAgents !== undefined ? { newThreadRoomAgents } : {}),
     ...(sourceControlReviewModelSelection !== undefined
       ? { sourceControlReviewModelSelection }
+      : {}),
+    ...(agentGitBlockCommitsIn !== undefined
+      ? { agentGitBlockCommitsIn: normalizeAgentGitBlockedScopes(agentGitBlockCommitsIn) }
+      : {}),
+    ...(agentGitBlockPushIn !== undefined
+      ? { agentGitBlockPushIn: normalizeAgentGitBlockedScopes(agentGitBlockPushIn) }
+      : {}),
+    ...(agentGitBlockPullRequestsIn !== undefined
+      ? {
+          agentGitBlockPullRequestsIn: normalizeAgentGitBlockedScopes(agentGitBlockPullRequestsIn),
+        }
+      : {}),
+    ...(agentGitBlockForcePushIn !== undefined
+      ? { agentGitBlockForcePushIn: normalizeAgentGitBlockedScopes(agentGitBlockForcePushIn) }
       : {}),
     ...(projectOverridesPatch !== undefined
       ? {
@@ -282,6 +309,11 @@ export interface EffectiveSourceControlSettings {
   readonly removeAgentCreditsOnMerge: boolean;
   readonly writingStyle: SourceControlWritingStyleSettings;
   readonly writerModelSelection: ModelSelection | null;
+  readonly agentGitBlockCommitsIn: ReadonlyArray<AgentGitScope>;
+  readonly agentGitBlockPushIn: ReadonlyArray<AgentGitScope>;
+  readonly agentGitBlockPullRequestsIn: ReadonlyArray<AgentGitScope>;
+  readonly agentGitBlockForcePushIn: ReadonlyArray<AgentGitScope>;
+  readonly agentGitBlockAiTrailers: boolean;
 }
 
 export function getSourceControlProjectOverride(
@@ -335,6 +367,11 @@ export function resolveEffectiveSourceControlSettings(
     | "removeAgentCreditsOnMerge"
     | "sourceControlWritingStyle"
     | "sourceControlWriterModelSelection"
+    | "agentGitBlockCommitsIn"
+    | "agentGitBlockPushIn"
+    | "agentGitBlockPullRequestsIn"
+    | "agentGitBlockForcePushIn"
+    | "agentGitBlockAiTrailers"
     | "sourceControlProjectOverrides"
   >,
   projectId: ProjectId | null | undefined,
@@ -372,6 +409,30 @@ export function resolveEffectiveSourceControlSettings(
       override && isSourceControlProjectOverrideFieldSet(override, "writerModelSelection")
         ? (override.writerModelSelection ?? null)
         : settings.sourceControlWriterModelSelection,
+    agentGitBlockCommitsIn: normalizeAgentGitBlockedScopes(
+      override && isSourceControlProjectOverrideFieldSet(override, "agentGitBlockCommitsIn")
+        ? override.agentGitBlockCommitsIn
+        : settings.agentGitBlockCommitsIn,
+    ),
+    agentGitBlockPushIn: normalizeAgentGitBlockedScopes(
+      override && isSourceControlProjectOverrideFieldSet(override, "agentGitBlockPushIn")
+        ? override.agentGitBlockPushIn
+        : settings.agentGitBlockPushIn,
+    ),
+    agentGitBlockPullRequestsIn: normalizeAgentGitBlockedScopes(
+      override && isSourceControlProjectOverrideFieldSet(override, "agentGitBlockPullRequestsIn")
+        ? override.agentGitBlockPullRequestsIn
+        : settings.agentGitBlockPullRequestsIn,
+    ),
+    agentGitBlockForcePushIn: normalizeAgentGitBlockedScopes(
+      override && isSourceControlProjectOverrideFieldSet(override, "agentGitBlockForcePushIn")
+        ? override.agentGitBlockForcePushIn
+        : settings.agentGitBlockForcePushIn,
+    ),
+    agentGitBlockAiTrailers:
+      override && isSourceControlProjectOverrideFieldSet(override, "agentGitBlockAiTrailers")
+        ? override.agentGitBlockAiTrailers === true
+        : settings.agentGitBlockAiTrailers,
   };
 }
 

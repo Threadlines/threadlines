@@ -236,8 +236,13 @@ export const ANTIGRAVITY_THREAD_GOALS: AcpThreadGoals = {
     if (objective.length === 0) {
       return { error: "Goal objective cannot be empty." };
     }
+    const extraContext = input.context?.trim();
+    const prompt =
+      extraContext && extraContext.length > 0
+        ? `/goal ${objective}\n\n${extraContext}`
+        : `/goal ${objective}`;
     return {
-      prompt: `/goal ${objective}`,
+      prompt,
       cancelRunning: current !== null && current.status === "active",
       startsWorkTurn: true,
       fallbackGoal: (now) => ({

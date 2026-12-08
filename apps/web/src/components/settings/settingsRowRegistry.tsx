@@ -44,6 +44,11 @@ import {
   WrapDiffLinesRow,
 } from "./SettingsPanels";
 import {
+  AgentGitCommitsRow,
+  AgentGitForcePushRow,
+  AgentGitPullRequestsRow,
+  AgentGitPushRow,
+  AgentGitTrailersRow,
   AutoNameWorktreeBranchesRow,
   BranchPrefixRow,
   DefaultBranchPushPolicyRow,
@@ -211,6 +216,11 @@ export const SETTINGS_ROWS = {
   "sourceControl.pullRequestAutoFixDefault": live(PullRequestAutoFixDefaultRow),
   "sourceControl.pullRequestAutoFixMaxRounds": live(PullRequestAutoFixMaxRoundsRow),
   "sourceControl.removeAgentCreditsOnMerge": live(RemoveAgentCreditsOnMergeRow),
+  "sourceControl.agentGitCommits": live(AgentGitCommitsRow),
+  "sourceControl.agentGitPush": live(AgentGitPushRow),
+  "sourceControl.agentGitPullRequests": live(AgentGitPullRequestsRow),
+  "sourceControl.agentGitForcePush": live(AgentGitForcePushRow),
+  "sourceControl.agentGitTrailers": live(AgentGitTrailersRow),
   "sourceControl.writingStyle": live(WritingStyleRow),
   "sourceControl.followPrTemplates": live(FollowPrTemplatesRow),
   "sourceControl.writerModel": live(WriterModelRow),

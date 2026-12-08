@@ -69,6 +69,7 @@ import { canMakeSymlinks } from "../../testUtils/symlinks.ts";
 import { ProviderAdapterValidationError } from "../Errors.ts";
 import { mcpSessionRegistry } from "../../mcp/McpSessionRegistry.ts";
 import { outsideWorkLookup } from "../outsideWorkLookup.ts";
+import { agentGitGuardLookup } from "../agentGitGuardLookup.ts";
 import { ROOM_REQUEST_DEADLINE } from "../../mcp/roomToolTimeouts.ts";
 import { ROOM_TOOL_NAMES } from "../../mcp/roomToolAccess.ts";
 import type { ClaudeAdapterShape } from "../Services/ClaudeAdapter.ts";
@@ -161,6 +162,7 @@ class FakeClaudeQuery implements AsyncIterable<SDKMessage> {
     readonly fastMode?: boolean | null;
     readonly ultracode?: boolean | null;
     readonly workflowSizeGuideline?: string | null;
+    readonly attribution?: { readonly commit: string; readonly pr: string } | null;
     readonly env?: Readonly<Record<string, string>> | null;
   }> = [];
   public readonly getContextUsageCalls: Array<
@@ -302,6 +304,7 @@ class FakeClaudeQuery implements AsyncIterable<SDKMessage> {
     readonly fastMode?: boolean | null;
     readonly ultracode?: boolean | null;
     readonly workflowSizeGuideline?: string | null;
+    readonly attribution?: { readonly commit: string; readonly pr: string } | null;
     readonly env?: Readonly<Record<string, string>> | null;
   }): Promise<void> => {
     this.applyFlagSettingsCalls.push(settings);
@@ -11342,9 +11345,9 @@ describe("ClaudeAdapterLive", () => {
       );
     };
     return Effect.gen(function* () {
-      assert.deepEqual(yield* guardFailures(undefined), [undefined]);
-      assert.deepEqual(yield* guardFailures("2.1.316"), [undefined]);
-      assert.deepEqual(yield* guardFailures("2.1.317"), ["block"]);
+      assert.deepEqual(yield* guardFailures(undefined), [undefined, undefined]);
+      assert.deepEqual(yield* guardFailures("2.1.316"), [undefined, undefined]);
+      assert.deepEqual(yield* guardFailures("2.1.317"), ["block", "block"]);
       assert.deepEqual(yield* guardFailures("2.1.316", "side-review"), [undefined]);
       assert.deepEqual(yield* guardFailures("2.1.318", "side-review"), ["block"]);
     });
@@ -11453,6 +11456,154 @@ describe("ClaudeAdapterLive", () => {
       Effect.provide(harness.layer),
     );
   });
+
+  it.effect(
+    "enforces Agent Git rules in Claude's PreToolUse Bash hook and refreshes attribution in-session",
+    () => {
+      const harness = makeHarness();
+      return Effect.gen(function* () {
+        let blockTrailers = true;
+        let blockForcePush = true;
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            yield* agentGitGuardLookup.provide({
+              resolvePolicy: () =>
+                Effect.succeed({
+                  activeScopes: ["chats"],
+                  rules: {
+                    blockCommitsIn: [],
+                    blockPushIn: [],
+                    blockPullRequestsIn: [],
+                    blockForcePushIn: blockForcePush ? ["chats"] : [],
+                    blockAiTrailers: blockTrailers,
+                  },
+                }),
+              checkInspection: ({ inspection }) =>
+                Effect.succeed(
+                  inspection.forcePush && blockForcePush
+                    ? {
+                        allowed: false as const,
+                        rule: "forcePush" as const,
+                        matchingScopes: ["chats"] as const,
+                        reason: "Blocked by Agent Git rules: force-pushing is disabled.",
+                      }
+                    : { allowed: true as const },
+                ),
+            });
+
+            const adapter = yield* ClaudeAdapter;
+            yield* adapter.startSession({
+              threadId: RESUME_THREAD_ID,
+              provider: ProviderDriverKind.make("claudeAgent"),
+              runtimeMode: "full-access",
+            });
+            const options = harness.getLastCreateQueryInput()!.options;
+            assert.deepEqual(
+              (options.settings as { attribution?: unknown } | undefined)?.attribution,
+              {
+                commit: "",
+                pr: "",
+              },
+            );
+
+            const bashEntry = options.hooks?.PreToolUse?.find(
+              (candidate) => candidate.matcher === "Bash|PowerShell",
+            );
+            assert.isDefined(bashEntry);
+
+            const blockedOutput = (yield* Effect.promise(() =>
+              bashEntry!.hooks[0]!(
+                {
+                  tool_name: "Bash",
+                  tool_input: { command: "git push --force origin feat" },
+                } as never,
+                undefined,
+                { signal: new AbortController().signal },
+              ),
+            )) as {
+              hookSpecificOutput?: {
+                permissionDecision?: string;
+                permissionDecisionReason?: string;
+              };
+            };
+            assert.equal(blockedOutput.hookSpecificOutput?.permissionDecision, "deny");
+            assert.include(
+              blockedOutput.hookSpecificOutput?.permissionDecisionReason ?? "",
+              "force-pushing is disabled",
+            );
+
+            const blockedPowerShellOutput = (yield* Effect.promise(() =>
+              bashEntry!.hooks[0]!(
+                {
+                  tool_name: "PowerShell",
+                  tool_input: { command: "git push --force origin feat" },
+                } as never,
+                undefined,
+                { signal: new AbortController().signal },
+              ),
+            )) as {
+              hookSpecificOutput?: {
+                permissionDecision?: string;
+                permissionDecisionReason?: string;
+              };
+            };
+            assert.equal(blockedPowerShellOutput.hookSpecificOutput?.permissionDecision, "deny");
+
+            const allowedOutput = (yield* Effect.promise(() =>
+              bashEntry!.hooks[0]!(
+                {
+                  tool_name: "Bash",
+                  tool_input: { command: "git status" },
+                } as never,
+                undefined,
+                { signal: new AbortController().signal },
+              ),
+            )) as { hookSpecificOutput?: { permissionDecision?: string } };
+            assert.equal(allowedOutput.hookSpecificOutput, undefined);
+
+            blockForcePush = false;
+            blockTrailers = false;
+            const unblockedOutput = (yield* Effect.promise(() =>
+              bashEntry!.hooks[0]!(
+                {
+                  tool_name: "Bash",
+                  tool_input: { command: "git push --force origin feat" },
+                } as never,
+                undefined,
+                { signal: new AbortController().signal },
+              ),
+            )) as { hookSpecificOutput?: { permissionDecision?: string } };
+            assert.equal(unblockedOutput.hookSpecificOutput, undefined);
+
+            // Toggling blockAiTrailers off mid-session clears attribution via applyFlagSettings.
+            yield* adapter.sendTurn({
+              threadId: RESUME_THREAD_ID,
+              input: "continue",
+              attachments: [],
+            });
+            assert.equal(harness.query.applyFlagSettingsCalls.length, 1);
+            assert.equal(harness.query.applyFlagSettingsCalls[0]?.attribution, null);
+
+            // Toggling it back on re-applies empty commit/pr attribution.
+            blockTrailers = true;
+            yield* adapter.sendTurn({
+              threadId: RESUME_THREAD_ID,
+              input: "continue again",
+              attachments: [],
+            });
+            assert.equal(harness.query.applyFlagSettingsCalls.length, 2);
+            assert.deepEqual(harness.query.applyFlagSettingsCalls[1]?.attribution, {
+              commit: "",
+              pr: "",
+            });
+          }),
+        );
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
+      );
+    },
+  );
 
   it.effect("preserves durable resume ids across Claude resume hooks", () => {
     const seeded = seedClaudeTranscript("550e8400-e29b-41d4-a716-446655440000");

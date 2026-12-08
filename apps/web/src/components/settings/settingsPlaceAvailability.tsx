@@ -83,6 +83,8 @@ export interface PlaceSignals {
   readonly projectContext: boolean;
   /** This computer's server supports configuring a custom worktrees directory. */
   readonly customWorktreesDirectory: boolean;
+  /** This computer's server supports scoped Agent Git rules. */
+  readonly sourceControlAgentGitRules: boolean;
   /** This computer's server has devices (capability `devices`). */
   readonly devices: boolean;
   /** At least one Claude Code instance is turned on. */
@@ -110,6 +112,12 @@ const SHOWN_WHEN: Partial<Record<SettingsPlaceSearchId, (signals: PlaceSignals) 
   "sourceControl.panel": (s) => !s.phone,
   "sourceControl.openPanelByDefault": (s) => !s.phone,
   "sourceControl.worktreesDirectory": (s) => s.customWorktreesDirectory,
+  "sourceControl.agentGitRules": (s) => s.sourceControlAgentGitRules,
+  "sourceControl.agentGitCommits": (s) => s.sourceControlAgentGitRules,
+  "sourceControl.agentGitPush": (s) => s.sourceControlAgentGitRules,
+  "sourceControl.agentGitPullRequests": (s) => s.sourceControlAgentGitRules,
+  "sourceControl.agentGitForcePush": (s) => s.sourceControlAgentGitRules,
+  "sourceControl.agentGitTrailers": (s) => s.sourceControlAgentGitRules,
   "general.speechModel": (s) => s.dictationSupported,
   "general.holdToRecord": (s) => s.dictationSupported,
   "general.downloadedModels": (s) => s.dictationSupported && s.dictationModelsDownloaded,
@@ -169,6 +177,7 @@ const STATIC_SIGNALS: PlaceSignals = {
   remotelyReachable: true,
   projectContext: true,
   customWorktreesDirectory: true,
+  sourceControlAgentGitRules: true,
   devices: true,
   claudeEnabled: true,
   codexEnabled: true,
@@ -254,6 +263,7 @@ function usePlaceSignals(phone: boolean, host: SettingsSearchHost): PlaceSignals
   const outsideAgents = primaryCapabilities?.outsideAgents === true;
   const projectContext = primaryCapabilities?.projectContext === true;
   const customWorktreesDirectory = primaryCapabilities?.customWorktreesDirectory === true;
+  const sourceControlAgentGitRules = primaryCapabilities?.sourceControlAgentGitRules === true;
   const devices = primaryCapabilities?.devices === true;
   const alertsSupport = pushAlertsSupport();
   const alertsShown = alertsSupport !== "unsupported" && alertComputers > 0;
@@ -278,6 +288,7 @@ function usePlaceSignals(phone: boolean, host: SettingsSearchHost): PlaceSignals
       remotelyReachable: isElectron ? desktopReach : authPolicy === "remote-reachable",
       projectContext,
       customWorktreesDirectory,
+      sourceControlAgentGitRules,
       devices,
       claudeEnabled,
       codexEnabled,
@@ -302,6 +313,7 @@ function usePlaceSignals(phone: boolean, host: SettingsSearchHost): PlaceSignals
       phone,
       projectContext,
       role,
+      sourceControlAgentGitRules,
     ],
   );
 }

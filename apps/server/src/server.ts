@@ -150,6 +150,8 @@ import { AcpRegistryAgentsLive } from "./provider/acpRegistry/AcpRegistryAgents.
 import { ProviderAuthSessionsLive } from "./provider/auth/ProviderAuthSessions.ts";
 import { ProviderRegistryLive } from "./provider/Layers/ProviderRegistry.ts";
 import { OutsideWorkLookupLive } from "./orchestration/Layers/OutsideWorkLookupLive.ts";
+import { AgentGitGuardLookupLive } from "./orchestration/Layers/AgentGitGuardLookupLive.ts";
+import { agentGitGuardRouteLayer } from "./provider/agentGitGuardRoute.ts";
 import { ServerSettingsLive } from "./serverSettings.ts";
 import { ProjectFaviconResolverLive } from "./project/Layers/ProjectFaviconResolver.ts";
 import { RepositoryIdentityResolverLive } from "./project/Layers/RepositoryIdentityResolver.ts";
@@ -488,7 +490,12 @@ const ReactorLayerLive = Layer.empty.pipe(
     // docs/design/assistants.md). The pull request watcher and the move share
     // the action gate: no act for a thread lands across its freeze
     // (docs/design/fleet.md, Part 3e).
-    Layer.mergeAll(ThreadPullRequestLinkerLive, OutsideWorkLookupLive, ThreadActionGateLive),
+    Layer.mergeAll(
+      ThreadPullRequestLinkerLive,
+      OutsideWorkLookupLive,
+      AgentGitGuardLookupLive,
+      ThreadActionGateLive,
+    ),
   ),
 );
 
@@ -948,6 +955,7 @@ export const makeRoutesLayer = Layer.mergeAll(
   McpCommandsServer.layer,
   McpDeviceServer.layer,
   mcpElicitationRouteLayer,
+  agentGitGuardRouteLayer,
   // Outside agents' tools (docs/design/outside-agents.md).
   McpConnectServer.layer,
   // The same tools for assistants, over the relay (docs/design/assistants.md).

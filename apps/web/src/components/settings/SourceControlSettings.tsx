@@ -20,6 +20,14 @@ import {
 } from "react";
 import { useShallow } from "zustand/react/shallow";
 import {
+  AGENT_GIT_SCOPE_DESCRIPTIONS,
+  AGENT_GIT_SCOPE_LABELS,
+  areAgentGitBlockedScopesEqual,
+  formatAgentGitBlockedScopesDescription,
+  formatAgentGitBlockedScopesTriggerLabel,
+  normalizeAgentGitBlockedScopes,
+} from "@threadlines/shared/agentGitGuardrails";
+import {
   NEW_WORKTREE_BASE_LABELS,
   PULL_REQUEST_AUTO_FIX_DEFAULT_LABELS,
   SOURCE_CONTROL_DEFAULT_BRANCH_PUSH_POLICY_LABELS,
@@ -46,7 +54,9 @@ import {
   resolveEffectiveSourceControlSettings,
 } from "@threadlines/shared/serverSettings";
 import {
+  AGENT_GIT_SCOPES,
   ProviderInstanceId,
+  type AgentGitScope,
   type EnvironmentId,
   type GitDiscoveryDetails,
   type ModelSelection,
@@ -124,6 +134,7 @@ import {
   Menu,
   MENU_PICK_ITEM_CLASS_NAME,
   MENU_PICK_ITEM_SELECTED_CLASS_NAME,
+  MenuCheckboxItem,
   MenuGroup,
   MenuGroupLabel,
   MenuItem,
@@ -142,6 +153,7 @@ import {
 import {
   DropdownChevron,
   Select,
+  SelectButton,
   SelectItem,
   SelectPopup,
   SelectTrigger,
@@ -2250,6 +2262,294 @@ function ReviewsAndPullRequestsSection({
   );
 }
 
+const AGENT_GIT_RULES_SECTION_NOTE =
+  "Limit Git and pull request actions by run type. Enforced directly in Claude Code and Pi, and through instructions and approval checks in other agents.";
+
+type AgentGitBlockedScopeSettingKey =
+  | "agentGitBlockCommitsIn"
+  | "agentGitBlockPushIn"
+  | "agentGitBlockPullRequestsIn"
+  | "agentGitBlockForcePushIn";
+
+function AgentGitScopeRuleRow({
+  place,
+  settingKey,
+  ariaLabel,
+  resetLabel,
+  projectId = null,
+}: {
+  readonly place: SettingsPlaceId;
+  readonly settingKey: AgentGitBlockedScopeSettingKey;
+  readonly ariaLabel: string;
+  readonly resetLabel: string;
+  readonly projectId?: ProjectId | null;
+}) {
+  const { settings, isConfigReady, updateSettings } = useScopedSourceControlServerSettings();
+  const effective = resolveEffectiveSourceControlSettings(settings, projectId);
+  const blocked = effective[settingKey];
+  const defaultBlocked = DEFAULT_UNIFIED_SETTINGS[settingKey];
+  const isOverridden = isProjectFieldOverridden(settings, projectId, settingKey);
+  const isDirty = !areAgentGitBlockedScopesEqual(blocked, defaultBlocked);
+
+  const commitBlocked = (next: ReadonlyArray<AgentGitScope>) => {
+    const normalized = normalizeAgentGitBlockedScopes(next);
+    if (projectId !== null) {
+      updateSettings(
+        buildSourceControlProjectOverridePatch(projectId, {
+          [settingKey]: normalized,
+        }),
+      );
+    } else {
+      updateSettings({ [settingKey]: normalized });
+    }
+  };
+
+  const triggerLabel = formatAgentGitBlockedScopesTriggerLabel(blocked);
+  const statusText =
+    blocked.length > 0
+      ? formatAgentGitBlockedScopesDescription(blocked)
+      : isOverridden
+        ? "Allowed everywhere for this project."
+        : null;
+
+  return (
+    <SettingsRow
+      place={place}
+      badge={isOverridden ? <ProjectOverrideBadge /> : null}
+      status={statusText}
+      resetAction={
+        !isConfigReady ? null : projectId !== null ? (
+          isOverridden ? (
+            <ProjectSettingResetButton
+              label={resetLabel}
+              onClick={() =>
+                updateSettings(
+                  buildSourceControlProjectOverridePatch(projectId, {
+                    clear: [settingKey],
+                  }),
+                )
+              }
+            />
+          ) : null
+        ) : isDirty ? (
+          <SettingResetButton
+            label={resetLabel}
+            onClick={() => updateSettings({ [settingKey]: defaultBlocked })}
+          />
+        ) : null
+      }
+      control={
+        <Menu>
+          <MenuTrigger
+            disabled={!isConfigReady}
+            render={
+              <SelectButton
+                disabled={!isConfigReady}
+                className="w-full sm:w-56"
+                aria-label={`${ariaLabel}: ${triggerLabel}`}
+              />
+            }
+          >
+            {triggerLabel}
+          </MenuTrigger>
+          <MenuPopup align="end" className="w-64">
+            <MenuGroup>
+              <MenuGroupLabel>Allowed in</MenuGroupLabel>
+              {AGENT_GIT_SCOPES.map((scope) => {
+                const isAllowed = !blocked.includes(scope);
+                return (
+                  <MenuCheckboxItem
+                    key={scope}
+                    checked={isAllowed}
+                    onCheckedChange={(checked) => {
+                      const nextBlocked = checked
+                        ? blocked.filter((entry) => entry !== scope)
+                        : [...blocked, scope];
+                      commitBlocked(nextBlocked);
+                    }}
+                  >
+                    <span className="flex flex-col py-0.5">
+                      <span className="leading-snug">{AGENT_GIT_SCOPE_LABELS[scope]}</span>
+                      <span className="text-[11px] leading-snug text-muted-foreground">
+                        {AGENT_GIT_SCOPE_DESCRIPTIONS[scope]}
+                      </span>
+                    </span>
+                  </MenuCheckboxItem>
+                );
+              })}
+            </MenuGroup>
+            <MenuSeparator />
+            <MenuItem disabled={blocked.length === 0} onClick={() => commitBlocked([])}>
+              Allow everywhere
+            </MenuItem>
+            <MenuItem
+              disabled={blocked.length === AGENT_GIT_SCOPES.length}
+              onClick={() => commitBlocked(AGENT_GIT_SCOPES)}
+            >
+              Block everywhere
+            </MenuItem>
+          </MenuPopup>
+        </Menu>
+      }
+    />
+  );
+}
+
+export function AgentGitCommitsRow({
+  projectId = null,
+}: {
+  readonly projectId?: ProjectId | null;
+} = {}) {
+  return (
+    <AgentGitScopeRuleRow
+      place="sourceControl.agentGitCommits"
+      settingKey="agentGitBlockCommitsIn"
+      ariaLabel="Agent commits rule"
+      resetLabel="agent commits rule"
+      projectId={projectId}
+    />
+  );
+}
+
+export function AgentGitPushRow({
+  projectId = null,
+}: {
+  readonly projectId?: ProjectId | null;
+} = {}) {
+  return (
+    <AgentGitScopeRuleRow
+      place="sourceControl.agentGitPush"
+      settingKey="agentGitBlockPushIn"
+      ariaLabel="Agent pushes rule"
+      resetLabel="agent pushes rule"
+      projectId={projectId}
+    />
+  );
+}
+
+export function AgentGitPullRequestsRow({
+  projectId = null,
+}: {
+  readonly projectId?: ProjectId | null;
+} = {}) {
+  return (
+    <AgentGitScopeRuleRow
+      place="sourceControl.agentGitPullRequests"
+      settingKey="agentGitBlockPullRequestsIn"
+      ariaLabel="Agent pull requests rule"
+      resetLabel="agent pull requests rule"
+      projectId={projectId}
+    />
+  );
+}
+
+export function AgentGitForcePushRow({
+  projectId = null,
+}: {
+  readonly projectId?: ProjectId | null;
+} = {}) {
+  return (
+    <AgentGitScopeRuleRow
+      place="sourceControl.agentGitForcePush"
+      settingKey="agentGitBlockForcePushIn"
+      ariaLabel="Agent force-pushes rule"
+      resetLabel="agent force-pushes rule"
+      projectId={projectId}
+    />
+  );
+}
+
+export function AgentGitTrailersRow({
+  projectId = null,
+}: {
+  readonly projectId?: ProjectId | null;
+} = {}) {
+  const { settings, isConfigReady, updateSettings } = useScopedSourceControlServerSettings();
+  const effective = resolveEffectiveSourceControlSettings(settings, projectId);
+  const enabled = effective.agentGitBlockAiTrailers;
+  const isOverridden = isProjectFieldOverridden(settings, projectId, "agentGitBlockAiTrailers");
+  return (
+    <SettingsRow
+      place="sourceControl.agentGitTrailers"
+      badge={isOverridden ? <ProjectOverrideBadge /> : null}
+      resetAction={
+        !isConfigReady ? null : projectId !== null ? (
+          isOverridden ? (
+            <ProjectSettingResetButton
+              label="block AI co-author trailers"
+              onClick={() =>
+                updateSettings(
+                  buildSourceControlProjectOverridePatch(projectId, {
+                    clear: ["agentGitBlockAiTrailers"],
+                  }),
+                )
+              }
+            />
+          ) : null
+        ) : enabled !== DEFAULT_UNIFIED_SETTINGS.agentGitBlockAiTrailers ? (
+          <SettingResetButton
+            label="block AI co-author trailers"
+            onClick={() =>
+              updateSettings({
+                agentGitBlockAiTrailers: DEFAULT_UNIFIED_SETTINGS.agentGitBlockAiTrailers,
+              })
+            }
+          />
+        ) : null
+      }
+      control={
+        <Switch
+          disabled={!isConfigReady}
+          checked={enabled}
+          onCheckedChange={(checked) => {
+            const next = Boolean(checked);
+            if (projectId !== null) {
+              updateSettings(
+                buildSourceControlProjectOverridePatch(projectId, {
+                  agentGitBlockAiTrailers: next,
+                }),
+              );
+            } else {
+              updateSettings({ agentGitBlockAiTrailers: next });
+            }
+          }}
+          aria-label="Block AI co-author trailers"
+        />
+      }
+    />
+  );
+}
+
+function AgentGitRulesSection({
+  description,
+  projectId = null,
+}: {
+  readonly description?: ReactNode;
+  readonly projectId?: ProjectId | null;
+}) {
+  const { isPrimaryBackend, descriptor } = useScopedSourceControlServerSettings();
+  const sectionDescription = description ? (
+    <>
+      {AGENT_GIT_RULES_SECTION_NOTE} {description}
+    </>
+  ) : (
+    AGENT_GIT_RULES_SECTION_NOTE
+  );
+  const content = (
+    <SettingsSection place="sourceControl.agentGitRules" description={sectionDescription}>
+      <AgentGitCommitsRow projectId={projectId} />
+      <AgentGitPushRow projectId={projectId} />
+      <AgentGitPullRequestsRow projectId={projectId} />
+      <AgentGitForcePushRow projectId={projectId} />
+      <AgentGitTrailersRow projectId={projectId} />
+    </SettingsSection>
+  );
+  if (isPrimaryBackend) {
+    return <ShownPlace place="sourceControl.agentGitRules">{content}</ShownPlace>;
+  }
+  return descriptor?.capabilities.sourceControlAgentGitRules === true ? content : null;
+}
+
 function SourceControlPanelSection() {
   return (
     <SettingsSection place="sourceControl.panel">
@@ -2998,6 +3298,7 @@ function SourceControlConnectedBody({
       <Fragment key={scopeSectionKey}>
         <CommitsAndBranchesSection projectId={selectedProject.id} description={computerNote} />
         <ReviewsAndPullRequestsSection projectId={selectedProject.id} description={computerNote} />
+        <AgentGitRulesSection projectId={selectedProject.id} description={computerNote} />
         <TextGenerationSection projectId={selectedProject.id} description={computerNote} />
       </Fragment>
     );
@@ -3124,6 +3425,7 @@ function SourceControlConnectedBody({
         </>
       )}
       <ReviewsAndPullRequestsSection description={computerNote} />
+      <AgentGitRulesSection description={computerNote} />
       <TextGenerationSection description={computerNote} />
     </Fragment>
   );
