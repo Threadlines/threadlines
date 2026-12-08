@@ -11,16 +11,21 @@ import type {
   IssueUpdateCommentInput,
   IssueUpdateInput,
 } from "@threadlines/contracts";
-import { canonicalSourceControlHost } from "@threadlines/shared/sourceControl";
+import {
+  canonicalSourceControlHost,
+  toChangeRequestProviderKind,
+} from "@threadlines/shared/sourceControl";
 import {
   mutationOptions,
   queryOptions,
   useQueries,
+  useQueryClient,
   type Query,
   type QueryClient,
 } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { create } from "zustand";
+import { useShallow } from "zustand/react/shallow";
 
 import { resolveEnvironmentOptionLabel } from "~/components/BranchToolbar.logic";
 import {
@@ -37,11 +42,30 @@ import {
   useSavedEnvironmentRegistryStore,
   useSavedEnvironmentRuntimeStore,
 } from "~/environments/runtime";
+import {
+  extractWorkspaceIssueActivity,
+  hasUnreadWorkspaceIssueActivity,
+  useIssuesUnreadStore,
+  type WorkspaceContainerActivity,
+} from "~/lib/issuesUnreadStore";
 import { orderPullRequestEnvironments } from "~/lib/pullRequestsReactQuery";
+import { type AppState, selectWorkspaceProjectsAcrossEnvironments, useStore } from "~/store";
 
 const ISSUE_LIST_STALE_TIME_MS = 30_000;
 const ISSUE_DETAIL_STALE_TIME_MS = 15_000;
 const ISSUE_DETAIL_GC_TIME_MS = 15 * 60_000;
+const WORKSPACE_ISSUE_ACTIVITY_STALE_TIME_MS = 60_000;
+
+/** Background polling cadence for local workspace issue unread activity (matches PRs). */
+export const ISSUE_ACTIVITY_REFETCH_INTERVAL_MS = 300_000;
+
+export const WORKSPACE_ISSUES_ACTIVITY_LIST_INPUT: Omit<IssueListInput, "cursor" | "force"> = {
+  scope: "maintained",
+  state: "open",
+  workspaceOnly: true,
+  sort: "updated",
+  limit: 20,
+};
 
 /**
  * Monotonic revision bumped whenever source control credentials change so any
@@ -75,6 +99,7 @@ export function evictIssueQueriesForEnvironment(
 ): void {
   useIssueAuthEpochStore.getState().bump(environmentId);
   useIssueTabsStore.getState().clearForEnvironment(environmentId);
+  useIssuesUnreadStore.getState().clearForEnvironment(environmentId);
   const predicate = (query: Query) => {
     const key = query.queryKey;
     if (!Array.isArray(key) || key[0] !== "issues") return false;
@@ -201,13 +226,114 @@ export interface IssueEnvironmentFailure {
 export function issueListFirstPageQueryOptions(input: {
   readonly environmentId: EnvironmentId;
   readonly listInput: Omit<IssueListInput, "cursor" | "force">;
+  readonly staleTimeMs?: number;
+  readonly refetchIntervalMs?: number | false;
+  readonly refetchOnWindowFocus?: boolean;
 }) {
   return queryOptions({
     queryKey: issueQueryKeys.list(input.environmentId, input.listInput),
     queryFn: () => ensureEnvironmentApi(input.environmentId).issues.list(input.listInput),
-    staleTime: ISSUE_LIST_STALE_TIME_MS,
-    refetchOnWindowFocus: false,
+    staleTime: input.staleTimeMs ?? ISSUE_LIST_STALE_TIME_MS,
+    refetchOnWindowFocus: input.refetchOnWindowFocus ?? false,
+    ...(input.refetchIntervalMs !== undefined
+      ? {
+          refetchInterval: input.refetchIntervalMs,
+          refetchIntervalInBackground: false,
+        }
+      : {}),
   });
+}
+
+function isIssueSupportedProvider(provider: string | null | undefined): boolean {
+  const kind = toChangeRequestProviderKind(provider ?? undefined);
+  return kind === "github" || kind === "gitlab" || kind === "azure-devops";
+}
+
+function selectIssueEligibleWorkspaceEnvIds(state: AppState): EnvironmentId[] {
+  const ids: EnvironmentId[] = [];
+  const seen = new Set<EnvironmentId>();
+  for (const project of selectWorkspaceProjectsAcrossEnvironments(state)) {
+    if (seen.has(project.environmentId)) continue;
+    if (isIssueSupportedProvider(project.repositoryIdentity?.provider)) {
+      seen.add(project.environmentId);
+      ids.push(project.environmentId);
+    }
+  }
+  return ids;
+}
+
+/**
+ * Polls open issues on local workspace repositories (only for environments that
+ * actually have an eligible GitHub, GitLab, or Azure DevOps workspace repo) and
+ * reports whether any workspace repo has newer activity than the user last saw.
+ */
+export function useWorkspaceIssuesUnread(options: { readonly viewingIssues: boolean }): boolean {
+  const queryClient = useQueryClient();
+  const environments = useIssueEnvironments();
+  const eligibleWorkspaceEnvIds = useStore(useShallow(selectIssueEligibleWorkspaceEnvIds));
+
+  const polledEnvironments = useMemo(() => {
+    if (eligibleWorkspaceEnvIds.length === 0) return [];
+    const eligibleSet = new Set(eligibleWorkspaceEnvIds);
+    return environments.filter((env) => eligibleSet.has(env.environmentId));
+  }, [eligibleWorkspaceEnvIds, environments]);
+
+  const queryResults = useQueries({
+    queries: polledEnvironments.map((env) =>
+      issueListFirstPageQueryOptions({
+        environmentId: env.environmentId,
+        listInput: WORKSPACE_ISSUES_ACTIVITY_LIST_INPUT,
+        staleTimeMs: WORKSPACE_ISSUE_ACTIVITY_STALE_TIME_MS,
+        refetchIntervalMs: ISSUE_ACTIVITY_REFETCH_INTERVAL_MS,
+        refetchOnWindowFocus: true,
+      }),
+    ),
+  });
+
+  const { activityByKey, authoritativeContainersByEnv } = useMemo(() => {
+    const mergedActivity = new Map<string, WorkspaceContainerActivity>();
+    const authoritative = new Map<EnvironmentId, ReadonlySet<string>>();
+    polledEnvironments.forEach((env, index) => {
+      const data = queryResults[index]?.data;
+      if (!data) return;
+      const extracted = extractWorkspaceIssueActivity(env.environmentId, data);
+      for (const [key, value] of extracted.activityByKey) {
+        mergedActivity.set(key, value);
+      }
+      if (extracted.authoritativeContainerKeys !== null) {
+        authoritative.set(env.environmentId, extracted.authoritativeContainerKeys);
+      }
+    });
+    return { activityByKey: mergedActivity, authoritativeContainersByEnv: authoritative };
+  }, [polledEnvironments, queryResults]);
+
+  const seenByKey = useIssuesUnreadStore((state) => state.seenByKey);
+  const pendingLocalMutationIssues = useIssuesUnreadStore(
+    (state) => state.pendingLocalMutationIssues,
+  );
+
+  useEffect(() => {
+    if (activityByKey.size === 0 && authoritativeContainersByEnv.size === 0) return;
+    const store = useIssuesUnreadStore.getState();
+    const hadUnread = hasUnreadWorkspaceIssueActivity(
+      activityByKey,
+      store.seenByKey,
+      store.pendingLocalMutationIssues,
+    );
+    store.observeWorkspaceActivity(activityByKey, {
+      markAllSeen: options.viewingIssues,
+      authoritativeContainersByEnv,
+    });
+    if (options.viewingIssues && hadUnread) {
+      // Ensure opening Issues via the unread dot shows the latest activity immediately.
+      void queryClient.invalidateQueries({ queryKey: ["issues", "list"] });
+    }
+  }, [activityByKey, authoritativeContainersByEnv, options.viewingIssues, queryClient]);
+
+  if (options.viewingIssues) {
+    return false;
+  }
+  return hasUnreadWorkspaceIssueActivity(activityByKey, seenByKey, pendingLocalMutationIssues);
 }
 
 export interface UseIssueListsSnapshot {
@@ -474,7 +600,13 @@ export function issueCreateMutationOptions(input: {
   return mutationOptions({
     mutationFn: (payload: IssueCreateInput) =>
       ensureEnvironmentApi(input.environmentId).issues.create(payload),
-    onSuccess: () => {
+    onSuccess: (created) => {
+      useIssuesUnreadStore.getState().noteLocalMutation(input.environmentId, {
+        provider: created.provider,
+        host: created.host,
+        container: created.container,
+        number: created.number,
+      });
       invalidateIssueAfterMutation(input.queryClient, input.environmentId);
     },
   });
@@ -492,6 +624,7 @@ export function issueCommentMutationOptions(input: {
         body,
       } satisfies IssueCommentInput),
     onSuccess: () => {
+      useIssuesUnreadStore.getState().noteLocalMutation(input.environmentId, input.reference);
       invalidateIssueAfterMutation(input.queryClient, input.environmentId, input.reference);
     },
   });
@@ -509,6 +642,7 @@ export function issueUpdateMutationOptions(input: {
         ...patch,
       }),
     onSuccess: () => {
+      useIssuesUnreadStore.getState().noteLocalMutation(input.environmentId, input.reference);
       invalidateIssueAfterMutation(input.queryClient, input.environmentId, input.reference);
     },
   });
@@ -526,6 +660,7 @@ export function issueUpdateCommentMutationOptions(input: {
         ...patch,
       }),
     onSuccess: () => {
+      useIssuesUnreadStore.getState().noteLocalMutation(input.environmentId, input.reference);
       invalidateIssueAfterMutation(input.queryClient, input.environmentId, input.reference);
     },
   });
@@ -543,6 +678,7 @@ export function issueSetStateMutationOptions(input: {
         ...patch,
       }),
     onSuccess: () => {
+      useIssuesUnreadStore.getState().noteLocalMutation(input.environmentId, input.reference);
       invalidateIssueAfterMutation(input.queryClient, input.environmentId, input.reference);
     },
   });
@@ -560,6 +696,7 @@ export function issueSetReactionMutationOptions(input: {
         ...patch,
       }),
     onSuccess: () => {
+      useIssuesUnreadStore.getState().noteLocalMutation(input.environmentId, input.reference);
       invalidateIssueAfterMutation(input.queryClient, input.environmentId, input.reference);
     },
   });

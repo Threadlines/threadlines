@@ -690,13 +690,20 @@ export const make = Effect.fn("makeGitLabIssueProvider")(function* () {
       // Scope === "maintained": query each discovered writable project directly (never /issues?scope=all,
       // which GitLab.com rejects with HTTP 400) and merge losslessly across projects.
       const allMaintained = input.maintainedContainers ?? [];
+      const alwaysInclude = new Set(
+        (input.alwaysIncludeContainers ?? []).map((name) => name.trim().toLowerCase()),
+      );
       const targetContainers = input.container
         ? allMaintained.filter(
             (candidate) =>
               candidate.container.toLowerCase() === input.container!.trim().toLowerCase(),
           )
         : input.state === "open"
-          ? allMaintained.filter((candidate) => candidate.openIssueCount !== 0)
+          ? allMaintained.filter(
+              (candidate) =>
+                candidate.openIssueCount !== 0 ||
+                alwaysInclude.has(candidate.container.toLowerCase()),
+            )
           : allMaintained;
 
       if (targetContainers.length === 0) {

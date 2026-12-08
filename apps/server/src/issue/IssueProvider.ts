@@ -146,6 +146,12 @@ export interface ProviderIssueListInput extends ProviderIssueContext {
   readonly state: IssueState;
   /** Maintained containers discovered for this `(host, account)`, used when `scope === "maintained"`. */
   readonly maintainedContainers?: ReadonlyArray<DiscoveredIssueContainer>;
+  /**
+   * Container names (e.g. local workspace repos) that open maintained queries
+   * must still read even if cached `openIssueCount` was 0, so a newly opened
+   * issue shows up both in workspace activity checks and when opening Issues.
+   */
+  readonly alwaysIncludeContainers?: ReadonlyArray<string>;
   readonly container?: string;
   readonly query?: string;
   readonly labels?: ReadonlyArray<string>;

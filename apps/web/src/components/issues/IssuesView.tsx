@@ -29,6 +29,12 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { useNewThreadHandler } from "../../hooks/useHandleNewThread";
 import { openExternalUrl } from "../../lib/externalLinks";
 import { useIssueLists, type IssueEnvironmentFailure } from "../../lib/issuesReactQuery";
+import {
+  useIssuesUnreadStore,
+  workspaceIssueContainerKey,
+  type WorkspaceContainerActivity,
+  type WorkspaceIssueActivityEntry,
+} from "../../lib/issuesUnreadStore";
 import { cn } from "../../lib/utils";
 import { glassPage } from "../../theme/glassPage";
 import { PageTitlebar } from "../PageTitlebar";
@@ -182,6 +188,56 @@ export function IssuesView({
     () => snapshot.containers.filter((container) => container.viewerWriteAccess !== "denied"),
     [snapshot.containers],
   );
+
+  // Advance the workspace unread watermark whenever the user views open issues
+  // directly (including after pressing Refresh), so already-viewed updates
+  // never re-trigger the rail dot.
+  useEffect(() => {
+    if (state !== "open" || snapshot.isPending) return;
+    const entriesByKey = new Map<string, WorkspaceIssueActivityEntry[]>();
+    for (const entry of snapshot.entries) {
+      if (!entry.inWorkspace) continue;
+      const key = workspaceIssueContainerKey(entry.environmentId, entry);
+      const list = entriesByKey.get(key) ?? [];
+      list.push({ number: entry.number, updatedAt: entry.updatedAt });
+      entriesByKey.set(key, list);
+    }
+
+    const activity = new Map<string, WorkspaceContainerActivity>();
+    const hasNarrowingFilters = query.trim().length > 0 || issueFilterChips(filters).length > 0;
+    if (
+      scope === "maintained" &&
+      !hasNarrowingFilters &&
+      !snapshot.hasMore &&
+      snapshot.errors.length === 0
+    ) {
+      for (const container of snapshot.containers) {
+        if (!container.inWorkspace) continue;
+        const key = workspaceIssueContainerKey(container.environmentId, container);
+        if (!activity.has(key)) {
+          activity.set(key, { floorAt: "", entries: entriesByKey.get(key) ?? [] });
+        }
+      }
+    }
+    for (const [key, entries] of entriesByKey) {
+      if (!activity.has(key)) {
+        activity.set(key, { floorAt: "", entries });
+      }
+    }
+    if (activity.size > 0) {
+      useIssuesUnreadStore.getState().observeWorkspaceActivity(activity, { markAllSeen: true });
+    }
+  }, [
+    filters,
+    query,
+    scope,
+    snapshot.containers,
+    snapshot.entries,
+    snapshot.errors.length,
+    snapshot.hasMore,
+    snapshot.isPending,
+    state,
+  ]);
 
   // Open issue tabs beside the list.
   const tabs = useIssueTabsStore((store) => store.tabs);
