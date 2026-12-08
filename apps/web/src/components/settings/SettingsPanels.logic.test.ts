@@ -13,9 +13,12 @@ import {
   deriveRetiredProviderSettingsRows,
   filterArchivedThreads,
   formatArchivedThreadDeleteAgeLabel,
+  formatAutoArchiveCandidateSummary,
+  formatAutoArchiveDaysLabel,
   formatDiagnosticsDescription,
   isArchivedThreadOlderThan,
   parseArchivedThreadDeleteAgeDays,
+  parseAutoArchiveDays,
 } from "./SettingsPanels.logic";
 
 const MAINTAINED_DRIVER_KINDS = [
@@ -121,6 +124,19 @@ describe("archived thread delete helpers", () => {
     expect(parseArchivedThreadDeleteAgeDays("90")).toBe(90);
     expect(parseArchivedThreadDeleteAgeDays("7")).toBeNull();
     expect(formatArchivedThreadDeleteAgeLabel(180)).toBe("180+ days");
+  });
+
+  it("parses and formats supported auto-archive inactive day options including 7 and 14 days", () => {
+    expect(parseAutoArchiveDays("0")).toBe(0);
+    expect(parseAutoArchiveDays("7")).toBe(7);
+    expect(parseAutoArchiveDays("14")).toBe(14);
+    expect(parseAutoArchiveDays("30")).toBe(30);
+    expect(parseAutoArchiveDays("15")).toBeNull();
+    expect(formatAutoArchiveDaysLabel(0)).toBe("Off");
+    expect(formatAutoArchiveDaysLabel(7)).toBe("7 days");
+    expect(formatAutoArchiveDaysLabel(14)).toBe("14 days");
+    expect(formatAutoArchiveCandidateSummary(2, 7)).toBe("2 threads inactive for 7+ days.");
+    expect(formatAutoArchiveCandidateSummary(1, 14)).toBe("1 thread inactive for 14+ days.");
   });
 
   it("selects only threads archived at least the requested number of days ago", () => {

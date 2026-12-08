@@ -347,6 +347,44 @@ describe("ThreadAutoArchiveSweeper", () => {
     });
   });
 
+  it("supports 7-day and 14-day inactive thresholds", async () => {
+    const tenDaysOld = thread("ten-days-old", {
+      createdAt: daysAgo(10),
+      updatedAt: daysAgo(10),
+      latestUserMessageAt: daysAgo(10),
+    });
+    const twentyDaysOld = thread("twenty-days-old", {
+      createdAt: daysAgo(20),
+      updatedAt: daysAgo(20),
+      latestUserMessageAt: daysAgo(20),
+    });
+    const fiveDaysOld = thread("five-days-old", {
+      createdAt: daysAgo(5),
+      updatedAt: daysAgo(5),
+      latestUserMessageAt: daysAgo(5),
+    });
+
+    const sevenDay = await createHarness({
+      inactiveDays: 7,
+      threads: [fiveDaysOld, tenDaysOld, twentyDaysOld],
+    });
+    expect(await runtime!.runPromise(sevenDay.sweeper.sweepNow())).toBe(2);
+    expect(sevenDay.dispatched.map((command) => command.threadId)).toEqual([
+      twentyDaysOld.id,
+      tenDaysOld.id,
+    ]);
+
+    await runtime!.dispose();
+    runtime = null;
+
+    const fourteenDay = await createHarness({
+      inactiveDays: 14,
+      threads: [fiveDaysOld, tenDaysOld, twentyDaysOld],
+    });
+    expect(await runtime!.runPromise(fourteenDay.sweeper.sweepNow())).toBe(1);
+    expect(fourteenDay.dispatched.map((command) => command.threadId)).toEqual([twentyDaysOld.id]);
+  });
+
   it("stops the sessions of what it archives, and leaves a parent whose child is still at work or owes a check-back", async () => {
     const idleParent = thread("idle-parent");
     const busyParent = thread("busy-parent");
