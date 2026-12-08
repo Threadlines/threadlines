@@ -3208,6 +3208,8 @@ const CLAUDE_PROPOSE_GOAL_TOOL_NAME = "ProposeGoal";
 
 /** Claude's tools that make its own later turns: refused while outside work marks the agent. */
 const CLAUDE_SELF_SCHEDULING_TOOL_MATCHER = `CronCreate|ScheduleWakeup|${CLAUDE_PROPOSE_GOAL_TOOL_NAME}`;
+/** Claude's shell execution tools checked against live Agent Git rules. */
+const CLAUDE_AGENT_GIT_SHELL_TOOL_MATCHER = "Bash|PowerShell";
 const CLAUDE_OUTSIDE_WORK_SCHEDULE_REASON =
   "An outside agent's work ran in this session, so you can't set check-backs or goals here until it starts fresh. The outside agent can check back itself.";
 /** Unanswered goal commands remembered past their wait. */
@@ -9722,7 +9724,10 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         );
 
       const agentGitCommandGuard: HookCallback = (hookInput) => {
-        const record = hookInput as { readonly tool_input?: unknown };
+        const record = hookInput as {
+          readonly tool_name?: unknown;
+          readonly tool_input?: unknown;
+        };
         const toolInput =
           record.tool_input &&
           typeof record.tool_input === "object" &&
@@ -9733,10 +9738,12 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         if (command === undefined || command.trim().length === 0) {
           return Promise.resolve({});
         }
+        const dialect = record.tool_name === "PowerShell" ? "powershell" : "posix";
         return runPromise(
           agentGitGuardLookup.checkCommand({
             sessionKey: input.threadId,
             command,
+            dialect,
           }),
         ).then((verdict) =>
           verdict.allowed
@@ -10589,7 +10596,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               ...guardFailure,
             },
             {
-              matcher: "Bash",
+              matcher: CLAUDE_AGENT_GIT_SHELL_TOOL_MATCHER,
               hooks: [agentGitCommandGuard],
               ...guardFailure,
             },

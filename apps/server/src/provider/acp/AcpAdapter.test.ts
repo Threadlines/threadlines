@@ -44,6 +44,7 @@ import {
 
 import { ServerConfig } from "../../config.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
+import { agentGitGuardLookup } from "../agentGitGuardLookup.ts";
 import { isProcessRunning } from "../testAgentProcess.ts";
 import { FILE_LINK_INSTRUCTIONS } from "../fileLinkInstructions.ts";
 import { PROJECT_BRIEF_CLEARED_NOTE } from "../projectBriefPreface.ts";
@@ -1437,6 +1438,103 @@ cursorAdapterTestLayer("CursorAdapterLive", (it) => {
 
         yield* adapter.stopSession(threadId);
       }),
+  );
+
+  it.effect(
+    "declines restricted ACP execute commands in full-access mode when Agent Git rules block them",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          yield* agentGitGuardLookup.provide({
+            resolvePolicy: () =>
+              Effect.succeed({
+                activeScopes: ["chats"],
+                rules: {
+                  blockCommitsIn: [],
+                  blockPushIn: ["chats"],
+                  blockPullRequestsIn: [],
+                  blockForcePushIn: [],
+                  blockAiTrailers: false,
+                },
+              }),
+            checkInspection: ({ inspection }) =>
+              Effect.succeed(
+                inspection.push
+                  ? {
+                      allowed: false as const,
+                      rule: "push" as const,
+                      matchingScopes: ["chats"] as const,
+                      reason: "Blocked by Agent Git rules: pushing is disabled.",
+                    }
+                  : { allowed: true as const },
+              ),
+          });
+
+          const adapter = yield* CursorAdapter;
+          const serverSettings = yield* ServerSettingsService;
+          const threadId = ThreadId.make("cursor-full-access-git-guard");
+          const settledEventsReady = yield* Deferred.make<void>();
+          const tempDir = yield* Effect.promise(() =>
+            mkdtemp(path.join(os.tmpdir(), "cursor-acp-git-guard-")),
+          );
+          const requestLogPath = path.join(tempDir, "requests.ndjson");
+          const argvLogPath = path.join(tempDir, "argv.txt");
+          yield* Effect.promise(() => writeFile(requestLogPath, "", "utf8"));
+          const wrapperPath = yield* Effect.promise(() =>
+            makeProbeWrapper(requestLogPath, argvLogPath, {
+              T3_ACP_EMIT_TOOL_CALLS: "1",
+              T3_ACP_TOOL_COMMAND: "git push origin feat",
+            }),
+          );
+          yield* serverSettings.updateSettings({
+            providers: { cursor: { binaryPath: wrapperPath } },
+          });
+
+          const runtimeEventsFiber = yield* Stream.runForEach(adapter.streamEvents, (event) =>
+            Effect.gen(function* () {
+              if (String(event.threadId) !== String(threadId)) return;
+              if (event.type === "turn.completed") {
+                yield* Deferred.succeed(settledEventsReady, undefined).pipe(Effect.orDie);
+              }
+            }),
+          ).pipe(Effect.forkChild);
+
+          yield* adapter.startSession({
+            threadId,
+            provider: ProviderDriverKind.make("cursor"),
+            cwd: process.cwd(),
+            runtimeMode: "full-access",
+            modelSelection: { instanceId: ProviderInstanceId.make("cursor"), model: "default" },
+          });
+
+          yield* adapter.sendTurn({
+            threadId,
+            input: "push branch",
+            attachments: [],
+          });
+
+          yield* Deferred.await(settledEventsReady);
+          yield* Fiber.interrupt(runtimeEventsFiber);
+
+          const requests = yield* Effect.promise(() => readJsonLines(requestLogPath));
+          const declineResponse = requests.find(
+            (entry) =>
+              !("method" in entry) &&
+              typeof entry.result === "object" &&
+              entry.result !== null &&
+              "outcome" in entry.result &&
+              typeof entry.result.outcome === "object" &&
+              entry.result.outcome !== null &&
+              "outcome" in entry.result.outcome &&
+              entry.result.outcome.outcome === "selected" &&
+              "optionId" in entry.result.outcome &&
+              entry.result.outcome.optionId === "reject-once",
+          );
+          assert.isDefined(declineResponse);
+
+          yield* adapter.stopSession(threadId);
+        }),
+      ),
   );
 
   it.effect("segments assistant messages around ACP tool activity in full-access mode", () =>

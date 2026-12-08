@@ -344,6 +344,10 @@ function parseGitSubcommand(
 
 const GIT_COMMIT_SHORT_VALUE_FLAGS = new Set(["m", "F", "C", "c", "t", "U"]);
 
+function normalizeGitTrailerValue(value: string): string {
+  return value.replace(/^(\s*co-authored-by)\s*=/i, "$1: ");
+}
+
 function inspectGitCommit(
   rest: ReadonlyArray<string>,
   command: ExtractedShellCommand,
@@ -359,13 +363,17 @@ function inspectGitCommit(
     if (GIT_COMMIT_VALUE_OPTIONS.has(arg)) {
       const value = rest[index + 1];
       if (value !== undefined && GIT_COMMIT_MESSAGE_VALUE_OPTIONS.has(arg)) {
-        messagePayloads.push(value);
+        messagePayloads.push(arg === "--trailer" ? normalizeGitTrailerValue(value) : value);
       }
       index += 1;
       continue;
     }
-    if (arg.startsWith("--message=") || arg.startsWith("--trailer=")) {
-      messagePayloads.push(arg.slice(arg.indexOf("=") + 1));
+    if (arg.startsWith("--message=")) {
+      messagePayloads.push(arg.slice("--message=".length));
+      continue;
+    }
+    if (arg.startsWith("--trailer=")) {
+      messagePayloads.push(normalizeGitTrailerValue(arg.slice("--trailer=".length)));
       continue;
     }
     if (arg.startsWith("-") && !arg.startsWith("--") && arg.length > 1) {
@@ -390,7 +398,7 @@ function inspectGitCommit(
       }
       continue;
     }
-    if (arg === "--dry-run" || arg === "--short" || arg === "--porcelain") {
+    if (arg === "--dry-run" || arg === "--short" || arg === "--porcelain" || arg === "--long") {
       dryRun = true;
       continue;
     }
@@ -448,7 +456,6 @@ function inspectGitPush(rest: ReadonlyArray<string>): {
         arg === "--force" ||
         arg === "--force-with-lease" ||
         arg.startsWith("--force-with-lease=") ||
-        arg === "--force-if-includes" ||
         arg === "--mirror"
       ) {
         forcePush = true;
@@ -511,8 +518,18 @@ function extractLeadingPositionals(
 }
 
 function collectCommandTextPayloads(command: ExtractedShellCommand): ReadonlyArray<string> {
+  const expandedArgs: string[] = [];
+  for (const arg of command.args) {
+    expandedArgs.push(arg);
+    if (arg.startsWith("-")) {
+      const eqIndex = arg.indexOf("=");
+      if (eqIndex > 0 && eqIndex < arg.length - 1) {
+        expandedArgs.push(arg.slice(eqIndex + 1));
+      }
+    }
+  }
   return [
-    ...command.args,
+    ...expandedArgs,
     ...command.heredocs.map((entry) => entry.body),
     ...command.hereStrings,
     ...command.pipedInputs,
@@ -520,11 +537,10 @@ function collectCommandTextPayloads(command: ExtractedShellCommand): ReadonlyArr
   ];
 }
 
-function inspectApiMutatingRequest(
+function parseApiRequest(
   rest: ReadonlyArray<string>,
   valueOptions: ReadonlySet<string>,
-  endpointPattern: RegExp,
-): boolean {
+): { readonly isMutating: boolean; readonly endpoint: string | undefined } {
   let method: string | undefined;
   let hasWriteFields = false;
   let endpoint: string | undefined;
@@ -544,6 +560,10 @@ function inspectApiMutatingRequest(
       method = arg.slice("--method=".length).toUpperCase();
       continue;
     }
+    if (arg.startsWith("-X") && arg.length > 2) {
+      method = arg.slice(2).toUpperCase();
+      continue;
+    }
     if (
       arg === "-f" ||
       arg === "-F" ||
@@ -558,7 +578,8 @@ function inspectApiMutatingRequest(
     if (
       arg.startsWith("--field=") ||
       arg.startsWith("--raw-field=") ||
-      arg.startsWith("--input=")
+      arg.startsWith("--input=") ||
+      ((arg.startsWith("-f") || arg.startsWith("-F")) && arg.length > 2)
     ) {
       hasWriteFields = true;
       continue;
@@ -576,8 +597,16 @@ function inspectApiMutatingRequest(
   const isMutating =
     (method !== undefined && method !== "GET" && method !== "HEAD") ||
     (method === undefined && hasWriteFields);
-  return isMutating && endpoint !== undefined && endpointPattern.test(endpoint);
+  return { isMutating, endpoint };
 }
+
+const GITHUB_GRAPHQL_PR_ACTION_PATTERN =
+  /\b(?:createPullRequest|mergePullRequest|enablePullRequestAutoMerge)\b/;
+const GITHUB_GRAPHQL_PR_TEXT_PATTERN =
+  /\b(?:createPullRequest|mergePullRequest|enablePullRequestAutoMerge|updatePullRequest)\b/;
+const GITLAB_GRAPHQL_MR_ACTION_PATTERN = /\b(?:mergeRequestCreate|mergeRequestAccept)\b/;
+const GITLAB_GRAPHQL_MR_TEXT_PATTERN =
+  /\b(?:mergeRequestCreate|mergeRequestAccept|mergeRequestUpdate)\b/;
 
 function inspectGhCommand(command: ExtractedShellCommand): {
   readonly isPullRequest: boolean;
@@ -603,17 +632,28 @@ function inspectGhCommand(command: ExtractedShellCommand): {
   if (group === "api") {
     const apiIndex = command.args.findIndex((arg) => arg.toLowerCase() === "api");
     const rest = apiIndex >= 0 ? command.args.slice(apiIndex + 1) : [];
-    const mutatesPr = inspectApiMutatingRequest(
-      rest,
-      GH_API_VALUE_OPTIONS,
-      /(?:^|\/)pulls(?:\/\d+\/merge)?(?:\?|$)/i,
-    );
-    return {
-      isPullRequest: mutatesPr,
-      hasAiTrailer:
-        mutatesPr &&
-        collectCommandTextPayloads(command).some((text) => hasAiAttributionTrailer(text)),
-    };
+    const { isMutating, endpoint } = parseApiRequest(rest, GH_API_VALUE_OPTIONS);
+    if (!isMutating || endpoint === undefined) {
+      return { isPullRequest: false, hasAiTrailer: false };
+    }
+    if (/(?:^|\/)pulls(?:\/\d+\/merge)?(?:\?|$)/i.test(endpoint)) {
+      return {
+        isPullRequest: true,
+        hasAiTrailer: collectCommandTextPayloads(command).some((text) =>
+          hasAiAttributionTrailer(text),
+        ),
+      };
+    }
+    if (/(?:^|\/)graphql(?:\?|$)/i.test(endpoint)) {
+      const payloads = collectCommandTextPayloads(command);
+      const isPrMutation = payloads.some((text) => GITHUB_GRAPHQL_PR_ACTION_PATTERN.test(text));
+      const touchesPrText =
+        isPrMutation || payloads.some((text) => GITHUB_GRAPHQL_PR_TEXT_PATTERN.test(text));
+      return {
+        isPullRequest: isPrMutation,
+        hasAiTrailer: touchesPrText && payloads.some((text) => hasAiAttributionTrailer(text)),
+      };
+    }
   }
   return { isPullRequest: false, hasAiTrailer: false };
 }
@@ -642,17 +682,28 @@ function inspectGlabCommand(command: ExtractedShellCommand): {
   if (group === "api") {
     const apiIndex = command.args.findIndex((arg) => arg.toLowerCase() === "api");
     const rest = apiIndex >= 0 ? command.args.slice(apiIndex + 1) : [];
-    const mutatesMr = inspectApiMutatingRequest(
-      rest,
-      GLAB_API_VALUE_OPTIONS,
-      /(?:^|\/)merge_requests(?:\/\d+\/merge)?(?:\?|$)/i,
-    );
-    return {
-      isPullRequest: mutatesMr,
-      hasAiTrailer:
-        mutatesMr &&
-        collectCommandTextPayloads(command).some((text) => hasAiAttributionTrailer(text)),
-    };
+    const { isMutating, endpoint } = parseApiRequest(rest, GLAB_API_VALUE_OPTIONS);
+    if (!isMutating || endpoint === undefined) {
+      return { isPullRequest: false, hasAiTrailer: false };
+    }
+    if (/(?:^|\/)merge_requests(?:\/\d+\/merge)?(?:\?|$)/i.test(endpoint)) {
+      return {
+        isPullRequest: true,
+        hasAiTrailer: collectCommandTextPayloads(command).some((text) =>
+          hasAiAttributionTrailer(text),
+        ),
+      };
+    }
+    if (/(?:^|\/)graphql(?:\?|$)/i.test(endpoint)) {
+      const payloads = collectCommandTextPayloads(command);
+      const isMrMutation = payloads.some((text) => GITLAB_GRAPHQL_MR_ACTION_PATTERN.test(text));
+      const touchesMrText =
+        isMrMutation || payloads.some((text) => GITLAB_GRAPHQL_MR_TEXT_PATTERN.test(text));
+      return {
+        isPullRequest: isMrMutation,
+        hasAiTrailer: touchesMrText && payloads.some((text) => hasAiAttributionTrailer(text)),
+      };
+    }
   }
   return { isPullRequest: false, hasAiTrailer: false };
 }

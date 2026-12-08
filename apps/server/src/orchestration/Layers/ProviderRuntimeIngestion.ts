@@ -3853,7 +3853,11 @@ const make = Effect.gen(function* () {
           }),
           createdAt: event.createdAt,
         });
-        agentGitGuardLookup.clearPendingGoal(participantSessionKey(thread.id, eventParticipantId));
+        if (event.payload.goal.status === "active") {
+          agentGitGuardLookup.clearPendingGoal(
+            participantSessionKey(thread.id, eventParticipantId),
+          );
+        }
         return;
       }
 
@@ -3878,7 +3882,6 @@ const make = Effect.gen(function* () {
           goal: null,
           createdAt: event.createdAt,
         });
-        agentGitGuardLookup.clearPendingGoal(participantSessionKey(thread.id, eventParticipantId));
         return;
       }
 
@@ -4128,7 +4131,20 @@ const make = Effect.gen(function* () {
           shouldApplyThreadLifecycle &&
           (event.type === "turn.completed" || event.type === "turn.aborted")
         ) {
-          agentGitGuardLookup.clearActiveTurnByTurnId(runtimeSessionKey, eventTurnId);
+          const hasLiveBackgroundSubagents =
+            !turnWasInterrupted &&
+            eventTurnId !== undefined &&
+            (loadedThreadDetail?.subagents ?? []).some(
+              (subagent) =>
+                (subagent.status === "starting" ||
+                  subagent.status === "running" ||
+                  subagent.status === "waiting") &&
+                subagent.isBackgrounded !== false &&
+                sameId(subagent.turnId, eventTurnId),
+            );
+          if (!hasLiveBackgroundSubagents) {
+            agentGitGuardLookup.clearActiveTurnByTurnId(runtimeSessionKey, eventTurnId);
+          }
         }
         const nextActiveTurnId =
           event.type === "turn.started"

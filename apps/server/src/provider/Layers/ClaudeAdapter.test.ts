@@ -11507,7 +11507,7 @@ describe("ClaudeAdapterLive", () => {
             );
 
             const bashEntry = options.hooks?.PreToolUse?.find(
-              (candidate) => candidate.matcher === "Bash",
+              (candidate) => candidate.matcher === "Bash|PowerShell",
             );
             assert.isDefined(bashEntry);
 
@@ -11531,6 +11531,23 @@ describe("ClaudeAdapterLive", () => {
               blockedOutput.hookSpecificOutput?.permissionDecisionReason ?? "",
               "force-pushing is disabled",
             );
+
+            const blockedPowerShellOutput = (yield* Effect.promise(() =>
+              bashEntry!.hooks[0]!(
+                {
+                  tool_name: "PowerShell",
+                  tool_input: { command: "git push --force origin feat" },
+                } as never,
+                undefined,
+                { signal: new AbortController().signal },
+              ),
+            )) as {
+              hookSpecificOutput?: {
+                permissionDecision?: string;
+                permissionDecisionReason?: string;
+              };
+            };
+            assert.equal(blockedPowerShellOutput.hookSpecificOutput?.permissionDecision, "deny");
 
             const allowedOutput = (yield* Effect.promise(() =>
               bashEntry!.hooks[0]!(

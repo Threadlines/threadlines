@@ -41,12 +41,35 @@ export interface AgentGitGuardLookupImpl {
     readonly inspection: AgentGitCommandInspection;
   }) => Effect.Effect<AgentGitGuardVerdict>;
   readonly resolvePolicy: (sessionKey: ThreadId) => Effect.Effect<AgentGitTurnPolicy | null>;
+  readonly isAttributionBlocked?: (sessionKey: ThreadId) => Effect.Effect<boolean>;
   readonly hasAnyRestriction?: (sessionKey: ThreadId) => Effect.Effect<boolean>;
 }
 
 let current: AgentGitGuardLookupImpl | undefined;
 const activeTurnOrigins = new Map<string, ActiveAgentGitTurnContext>();
 const pendingGoals = new Map<string, string>();
+/**
+ * Records turn completions that arrived via ingestion before `sendTurn`
+ * resolved to call `bindActiveTurnId` so the late bind immediately clears
+ * instead of leaving stale turn scope behind.
+ */
+const earlyCompletedTurns = new Set<string>();
+const EARLY_COMPLETED_TURNS_MAX = 64;
+
+function earlyTurnKey(sessionKey: ThreadId, turnId: string): string {
+  return `${sessionKey}\0${turnId}`;
+}
+
+function recordEarlyCompletedTurn(sessionKey: ThreadId, turnId: string): void {
+  const key = earlyTurnKey(sessionKey, turnId);
+  earlyCompletedTurns.delete(key);
+  earlyCompletedTurns.add(key);
+  while (earlyCompletedTurns.size > EARLY_COMPLETED_TURNS_MAX) {
+    const oldest = earlyCompletedTurns.values().next().value;
+    if (oldest === undefined) break;
+    earlyCompletedTurns.delete(oldest);
+  }
+}
 
 export function defaultShellDialectForPlatform(
   platform: NodeJS.Platform = process.platform,
@@ -88,17 +111,27 @@ export const agentGitGuardLookup = {
 
   bindActiveTurnId: (sessionKey: ThreadId, token: string, turnId: string): void => {
     const currentTurn = activeTurnOrigins.get(sessionKey);
-    if (currentTurn?.token === token) {
-      activeTurnOrigins.set(sessionKey, { ...currentTurn, turnId });
+    if (currentTurn?.token !== token) {
+      return;
     }
+    if (earlyCompletedTurns.delete(earlyTurnKey(sessionKey, turnId))) {
+      activeTurnOrigins.delete(sessionKey);
+      return;
+    }
+    activeTurnOrigins.set(sessionKey, { ...currentTurn, turnId });
   },
 
   clearActiveTurnByTurnId: (sessionKey: ThreadId, turnId: string | undefined): void => {
     if (turnId === undefined) {
       return;
     }
-    if (activeTurnOrigins.get(sessionKey)?.turnId === turnId) {
+    const currentTurn = activeTurnOrigins.get(sessionKey);
+    if (currentTurn?.turnId === turnId) {
       activeTurnOrigins.delete(sessionKey);
+      return;
+    }
+    if (currentTurn !== undefined && currentTurn.turnId === undefined) {
+      recordEarlyCompletedTurn(sessionKey, turnId);
     }
   },
 
@@ -121,6 +154,12 @@ export const agentGitGuardLookup = {
   clearSessionState: (sessionKey: ThreadId): void => {
     activeTurnOrigins.delete(sessionKey);
     pendingGoals.delete(sessionKey);
+    const prefix = `${sessionKey}\0`;
+    for (const key of earlyCompletedTurns) {
+      if (key.startsWith(prefix)) {
+        earlyCompletedTurns.delete(key);
+      }
+    }
   },
 
   /**
@@ -152,10 +191,12 @@ export const agentGitGuardLookup = {
   isAttributionBlocked: (sessionKey: ThreadId): Effect.Effect<boolean> =>
     current === undefined
       ? Effect.succeed(false)
-      : current.resolvePolicy(sessionKey).pipe(
-          Effect.map((policy) => policy?.rules.blockAiTrailers === true),
-          Effect.orElseSucceed(() => false),
-        ),
+      : current.isAttributionBlocked !== undefined
+        ? current.isAttributionBlocked(sessionKey)
+        : current.resolvePolicy(sessionKey).pipe(
+            Effect.map((policy) => policy?.rules.blockAiTrailers === true),
+            Effect.orElseSucceed(() => false),
+          ),
 
   hasAnyRestriction: (sessionKey: ThreadId): Effect.Effect<boolean> =>
     current === undefined

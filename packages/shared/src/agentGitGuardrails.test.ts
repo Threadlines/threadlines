@@ -182,13 +182,19 @@ describe("agentGitGuardrails", () => {
         push: true,
         forcePush: false,
       });
+      expect(
+        inspectAgentGitCommand("git push --force-if-includes origin feat", "posix"),
+      ).toMatchObject({
+        push: true,
+        forcePush: false,
+      });
       for (const forced of [
         "git push --force origin feat",
         "git push -f origin feat",
         "git push -uf origin feat",
         "git push --force-with-lease origin feat",
         "git push --force-with-lease=feat:abc123 origin feat",
-        "git push --force-if-includes origin feat",
+        "git push --force-with-lease --force-if-includes origin feat",
         "git push --mirror origin",
         "git push origin +HEAD:feat",
         "git push -- origin +feat",
@@ -302,6 +308,61 @@ EOF
           "posix",
         ).aiTrailers,
       ).toBe(false);
+
+      // Apostrophe inside a quoted heredoc in $(cat <<'EOF' ...) must not swallow a following push.
+      expect(
+        inspectAgentGitCommand(
+          "git commit -m \"$(cat <<'EOF'\nIt's done\nEOF\n)\" && git push origin feat",
+          "posix",
+        ),
+      ).toMatchObject({ commits: true, push: true });
+
+      // Command substitution inside an unquoted heredoc executes and is detected; quoted is not.
+      expect(
+        inspectAgentGitCommand("cat <<EOF\n$(git push origin feat)\nEOF", "posix"),
+      ).toMatchObject({ push: true });
+      expect(
+        inspectAgentGitCommand("cat <<'EOF'\n$(git push origin feat)\nEOF", "posix"),
+      ).toMatchObject({ push: false });
+
+      // Attached short flags (-XPUT) and GraphQL PR mutations are caught.
+      expect(inspectAgentGitCommand("gh api repos/o/r/pulls/1/merge -XPUT", "posix")).toMatchObject(
+        { pullRequests: true },
+      );
+      expect(
+        inspectAgentGitCommand(
+          'gh api graphql -f query="mutation { mergePullRequest(input:{pullRequestId:\\"1\\"}) { pullRequest { id } } }"',
+          "posix",
+        ),
+      ).toMatchObject({ pullRequests: true });
+
+      // Git --trailer with `=`, `gh pr create --body=...`, and piped `printf` footers are detected.
+      expect(
+        inspectAgentGitCommand(
+          "git commit -m 'feat: x' --trailer 'Co-Authored-By=Claude <noreply@anthropic.com>'",
+          "posix",
+        ),
+      ).toMatchObject({ commits: true, aiTrailers: true });
+      expect(
+        inspectAgentGitCommand(
+          "gh pr create --title=Fix --body='Generated with Claude Code'",
+          "posix",
+        ),
+      ).toMatchObject({ pullRequests: true, aiTrailers: true });
+      expect(
+        inspectAgentGitCommand(
+          "printf '%s\\n' 'Generated with Claude Code' | git commit -F -",
+          "posix",
+        ),
+      ).toMatchObject({ commits: true, aiTrailers: true });
+
+      // `git commit --long` implies dry-run; `echo 'git push' | sh -c cat` does not execute stdin.
+      expect(inspectAgentGitCommand("git commit --long", "posix")).toMatchObject({
+        commits: false,
+      });
+      expect(inspectAgentGitCommand("echo 'git push' | sh -c cat", "posix")).toMatchObject({
+        push: false,
+      });
     });
   });
 

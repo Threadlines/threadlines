@@ -1470,26 +1470,15 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
             if (!verdict.allowed) {
               ctx.inFlightAutoApprovals.set(permission.id, permission.sessionID);
               yield* replyPermission(ctx, permission, "reject", verdict.reason).pipe(
-                Effect.retry({ times: 1 }),
-                Effect.as(true),
+                Effect.retry({ times: 2 }),
                 Effect.catch((error) =>
-                  Effect.logWarning("OpenCode Agent Git rule reject failed; asking the user", {
-                    error,
-                  }).pipe(Effect.as(false)),
+                  Effect.logWarning("OpenCode Agent Git rule reject failed", { error }),
                 ),
-                Effect.flatMap((rejected) => {
-                  if (rejected) {
+                Effect.ensuring(
+                  Effect.sync(() => {
                     ctx.inFlightAutoApprovals.delete(permission.id);
-                    return Effect.void;
-                  }
-                  if (!ctx.inFlightAutoApprovals.has(permission.id) || ctx.stopped) {
-                    return Effect.void;
-                  }
-                  return Queue.offer(ctx.eventQueue, {
-                    _tag: "ShowApprovalCard",
-                    permission,
-                  }).pipe(Effect.asVoid);
-                }),
+                  }),
+                ),
                 Effect.forkIn(ctx.scope, { startImmediately: true }),
               );
               return;

@@ -2304,6 +2304,7 @@ function AgentGitScopeRuleRow({
     }
   };
 
+  const triggerLabel = formatAgentGitBlockedScopesTriggerLabel(blocked);
   const statusText =
     blocked.length > 0
       ? formatAgentGitBlockedScopesDescription(blocked)
@@ -2345,11 +2346,11 @@ function AgentGitScopeRuleRow({
               <SelectButton
                 disabled={!isConfigReady}
                 className="w-full sm:w-56"
-                aria-label={ariaLabel}
+                aria-label={`${ariaLabel}: ${triggerLabel}`}
               />
             }
           >
-            {formatAgentGitBlockedScopesTriggerLabel(blocked)}
+            {triggerLabel}
           </MenuTrigger>
           <MenuPopup align="end" className="w-64">
             <MenuGroup>

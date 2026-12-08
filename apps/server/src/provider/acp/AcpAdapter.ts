@@ -3348,7 +3348,11 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                 // truncated while rules restrict this turn, ask the user instead
                 // of blindly auto-approving an uninspectable command.
                 let uninspectableRestrictedCommand = false;
-                if (permissionRequest.kind === "command") {
+                const isCommandPermission =
+                  permissionRequest.kind === "execute" ||
+                  permissionRequest.kind === "command" ||
+                  permissionRequest.toolCall?.itemType === "command_execution";
+                if (isCommandPermission) {
                   const rawCommand = permissionRequest.toolCall?.command?.trim();
                   const commandTruncated =
                     rawCommand !== undefined &&

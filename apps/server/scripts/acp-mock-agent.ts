@@ -548,6 +548,10 @@ const program = Effect.gen(function* () {
 
       if (emitToolCalls) {
         const toolCallId = "tool-call-1";
+        const toolCommand = process.env.T3_ACP_TOOL_COMMAND
+          ? process.env.T3_ACP_TOOL_COMMAND.split(" ")
+          : ["cat", "server/package.json"];
+        const toolCommandText = toolCommand.join(" ");
 
         yield* agent.client.sessionUpdate({
           sessionId: requestedSessionId,
@@ -558,7 +562,7 @@ const program = Effect.gen(function* () {
             kind: "execute",
             status: "pending",
             rawInput: {
-              command: ["cat", "server/package.json"],
+              command: toolCommand,
             },
           },
         });
@@ -576,7 +580,7 @@ const program = Effect.gen(function* () {
           sessionId: requestedSessionId,
           toolCall: {
             toolCallId,
-            title: "`cat server/package.json`",
+            title: `\`${toolCommandText}\``,
             kind: "execute",
             status: "pending",
             content: [
@@ -584,7 +588,7 @@ const program = Effect.gen(function* () {
                 type: "content",
                 content: {
                   type: "text",
-                  text: "Not in allowlist: cat server/package.json",
+                  text: `Not in allowlist: ${toolCommandText}`,
                 },
               },
             ],

@@ -2740,17 +2740,28 @@ const make = Effect.gen(function* () {
     },
   ) {
     const settings = yield* serverSettingsService.getSettings.pipe(
-      Effect.orElseSucceed(() => undefined),
+      Effect.catch((error) =>
+        Effect.logWarning("Failed to read server settings for Agent Git rules context", {
+          threadId: thread.id,
+          error,
+        }).pipe(Effect.as(undefined)),
+      ),
     );
     if (settings === undefined) {
       return undefined;
     }
     const effective = resolveEffectiveSourceControlSettings(settings, thread.projectId);
+    const goalOwnerParticipantId =
+      thread.goal === null
+        ? null
+        : thread.goal.participantId !== undefined
+          ? thread.goal.participantId
+          : sessionSlotParticipantId(thread.session);
     const goalActive =
       input.forceGoalScope === true ||
       (thread.goal !== null &&
         thread.goal.status === "active" &&
-        (thread.goal.participantId ?? null) === input.participantId);
+        goalOwnerParticipantId === input.participantId);
     const isPersonTurn =
       input.origin === "person" ||
       ((thread.scheduledRun ?? null) !== null &&
@@ -3350,6 +3361,18 @@ const make = Effect.gen(function* () {
       trimmedCarriedAttachmentCount > 0
         ? `(${trimmedCarriedAttachmentCount} earlier attachment${trimmedCarriedAttachmentCount === 1 ? "" : "s"} could not be attached because this message reached the ${PROVIDER_SEND_TURN_MAX_ATTACHMENTS}-attachment limit.)`
         : undefined;
+    const oneTimeProviderContextParts = [
+      resumeContextText,
+      trimmedCarriedAttachmentsNote,
+      forkContextText,
+      roomCatchUp?.note,
+      leadContext,
+      childContext.text,
+      outsideAgentContext(thread, input.messageId),
+      scheduleContext.text,
+      settingsContext.text,
+      secretContext.text,
+    ].filter((part): part is string => part !== undefined && part.length > 0);
     const providerContext = [
       resumeContextText,
       trimmedCarriedAttachmentsNote,
@@ -3461,7 +3484,7 @@ const make = Effect.gen(function* () {
     return {
       /** It goes with more than its words: one-time context a resend wouldn't carry. */
       carriesMore:
-        providerContext.length > 0 ||
+        oneTimeProviderContextParts.length > 0 ||
         (!nativeForkApplied && input.providerAttachments !== undefined) ||
         contextAttachments.length > 0,
       request: {
@@ -6168,6 +6191,8 @@ const make = Effect.gen(function* () {
           const pendingGoalToken = activatesGoal ? crypto.randomUUID() : undefined;
           if (pendingGoalToken !== undefined) {
             agentGitGuardLookup.setPendingGoal(goalHolderSessionKey, pendingGoalToken);
+          } else if (statusToSend !== undefined && statusToSend !== "active") {
+            agentGitGuardLookup.clearPendingGoal(goalHolderSessionKey);
           }
           return providerService
             .setThreadGoal({
@@ -6292,6 +6317,9 @@ const make = Effect.gen(function* () {
     // A ghost goal left behind on a removed or non-goal provider can still be
     // cleared out of the thread read model instead of stranding the bar.
     if (holderUnsupported) {
+      agentGitGuardLookup.clearPendingGoal(
+        participantSessionKey(event.payload.threadId, goalHolderId),
+      );
       if (thread.goal !== null) {
         yield* orchestrationEngine
           .dispatch({

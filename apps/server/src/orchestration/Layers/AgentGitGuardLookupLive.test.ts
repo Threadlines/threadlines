@@ -321,6 +321,73 @@ describe("AgentGitGuardLookupLive", () => {
             dialect: "posix",
           }),
         ).toEqual({ allowed: true });
+
+        // Fast completion before bindActiveTurnId must immediately clear once bound.
+        agentGitGuardLookup.setActiveTurn(THREAD_A, {
+          token: MessageId.make("msg-3"),
+          origin: "task",
+          fromThreadKind: undefined,
+          scheduledTaskId: "task-10",
+          continuesPerson: false,
+        });
+        agentGitGuardLookup.clearActiveTurnByTurnId(THREAD_A, TurnId.make("turn-3"));
+        agentGitGuardLookup.bindActiveTurnId(
+          THREAD_A,
+          MessageId.make("msg-3"),
+          TurnId.make("turn-3"),
+        );
+        expect(agentGitGuardLookup.getActiveTurn(THREAD_A)).toBeUndefined();
+      }).pipe(Effect.provide(layer)),
+    );
+  });
+
+  it("attributes legacy goals without participantId to the slot holder and fails attribution closed on missing thread", async () => {
+    const settings: ServerSettings = {
+      ...DEFAULT_SERVER_SETTINGS,
+      agentGitBlockPushIn: ["goals"],
+      agentGitBlockAiTrailers: true,
+    };
+    const legacyGoalShell = makeShell({
+      id: THREAD_A,
+      session: { participantId: AGENT_B } as never,
+      goal: {
+        threadId: THREAD_A,
+        objective: "Legacy room goal",
+        status: "active",
+        providerInstanceId: "claudeAgent" as never,
+        provider: ProviderDriverKind.make("claudeAgent"),
+        tokenBudget: null,
+        tokensUsed: 0,
+        timeUsedSeconds: 0,
+        createdAt: "2026-12-08T00:00:00.000Z",
+        updatedAt: "2026-12-08T00:00:00.000Z",
+      },
+    });
+    const layer = makeTestLayer({
+      getSettings: () => settings,
+      shells: new Map([[THREAD_A, legacyGoalShell]]),
+    });
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        // Slot holder AGENT_B owns the legacy goal, not primary.
+        expect(
+          yield* agentGitGuardLookup.checkCommand({
+            sessionKey: participantSessionKey(THREAD_A, AGENT_B),
+            command: "git push origin feat",
+            dialect: "posix",
+          }),
+        ).toMatchObject({ allowed: false, rule: "push", matchingScopes: ["goals"] });
+        expect(
+          yield* agentGitGuardLookup.checkCommand({
+            sessionKey: THREAD_A,
+            command: "git push origin feat",
+            dialect: "posix",
+          }),
+        ).toEqual({ allowed: true });
+
+        // Missing thread with trailer blocking configured -> fail closed.
+        expect(yield* agentGitGuardLookup.isAttributionBlocked(THREAD_B)).toBe(true);
       }).pipe(Effect.provide(layer)),
     );
   });

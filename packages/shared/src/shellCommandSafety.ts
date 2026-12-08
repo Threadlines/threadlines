@@ -329,6 +329,7 @@ const REDIRECT_OPS = [
 function findClosingParen(text: string, start: number): number | null {
   let depth = 1;
   let quote: '"' | "'" | null = null;
+  const pendingHeredocs: Array<{ delimiter: string; stripTabs: boolean }> = [];
   for (let index = start; index < text.length; index += 1) {
     const char = text[index]!;
     if (quote === "'") {
@@ -343,6 +344,82 @@ function findClosingParen(text: string, start: number): number | null {
       if (char === '"') quote = null;
       continue;
     }
+    if (char === "\n" && pendingHeredocs.length > 0) {
+      index += 1;
+      while (pendingHeredocs.length > 0 && index < text.length) {
+        const heredoc = pendingHeredocs.shift()!;
+        while (index < text.length) {
+          const lineEnd = text.indexOf("\n", index);
+          const line = text.slice(index, lineEnd === -1 ? text.length : lineEnd);
+          index = lineEnd === -1 ? text.length : lineEnd + 1;
+          const compared = heredoc.stripTabs ? line.replace(/^\t+/, "") : line;
+          if (compared === heredoc.delimiter) {
+            break;
+          }
+        }
+      }
+      index -= 1;
+      continue;
+    }
+    if (char === "<" && text[index + 1] === "<" && text[index + 2] !== "<") {
+      let cursor = index + 2;
+      let stripTabs = false;
+      if (text[cursor] === "-") {
+        stripTabs = true;
+        cursor += 1;
+      }
+      while (cursor < text.length && (text[cursor] === " " || text[cursor] === "\t")) {
+        cursor += 1;
+      }
+      let delimiter = "";
+      let delimQuote: '"' | "'" | null = null;
+      while (cursor < text.length) {
+        const ch = text[cursor]!;
+        if (delimQuote === "'") {
+          if (ch === "'") {
+            delimQuote = null;
+          } else {
+            delimiter += ch;
+          }
+          cursor += 1;
+          continue;
+        }
+        if (delimQuote === '"') {
+          if (ch === "\\" && cursor + 1 < text.length) {
+            delimiter += text[cursor + 1]!;
+            cursor += 2;
+            continue;
+          }
+          if (ch === '"') {
+            delimQuote = null;
+          } else {
+            delimiter += ch;
+          }
+          cursor += 1;
+          continue;
+        }
+        if (ch === "'" || ch === '"') {
+          delimQuote = ch;
+          cursor += 1;
+          continue;
+        }
+        if (ch === "\\" && cursor + 1 < text.length && text[cursor + 1] !== "\n") {
+          delimiter += text[cursor + 1]!;
+          cursor += 2;
+          continue;
+        }
+        if (/[\s;|&()<>]/.test(ch)) {
+          break;
+        }
+        delimiter += ch;
+        cursor += 1;
+      }
+      if (delimiter.length > 0) {
+        pendingHeredocs.push({ delimiter, stripTabs });
+        index = cursor - 1;
+        continue;
+      }
+    }
     if (char === "'" || char === '"') {
       quote = char;
       continue;
@@ -354,6 +431,44 @@ function findClosingParen(text: string, start: number): number | null {
     }
   }
   return null;
+}
+
+/**
+ * Extracts `$(...)` and (in POSIX) backtick command substitutions from an
+ * unquoted heredoc body. Inside an unquoted POSIX heredoc, single and double
+ * quotes are literal characters; only `\$`, `` \` ``, `\\`, `$(...)`, and
+ * `` `...` `` are special.
+ */
+function extractUnquotedHeredocSubstitutions(body: string, dialect: ShellDialect): string[] {
+  const found: string[] = [];
+  for (let index = 0; index < body.length; index += 1) {
+    const char = body[index]!;
+    if (char === (dialect === "powershell" ? "`" : "\\")) {
+      index += 1;
+      continue;
+    }
+    if (char === "$" && body[index + 1] === "(") {
+      const close = findClosingParen(body, index + 2);
+      if (close !== null) {
+        found.push(body.slice(index + 2, close - 1));
+        index = close - 1;
+        continue;
+      }
+      found.push(body.slice(index + 2));
+      break;
+    }
+    if (dialect === "posix" && char === "`") {
+      const close = findClosingBacktick(body, index + 1);
+      if (close !== null) {
+        found.push(body.slice(index + 1, close - 1));
+        index = close - 1;
+        continue;
+      }
+      found.push(body.slice(index + 1));
+      break;
+    }
+  }
+  return found;
 }
 
 function findClosingBacktick(text: string, start: number): number | null {
@@ -611,6 +726,11 @@ function lexShell(text: string, dialect: ShellDialect): LexResult {
         const body = bodyLines.join("\n");
         heredocBodies.push(body);
         heredoc.target.push({ body, quoted: heredoc.quoted });
+        if (!heredoc.quoted) {
+          for (const inner of extractUnquotedHeredocSubstitutions(body, dialect)) {
+            substitutions.push(inner);
+          }
+        }
       }
       if (index <= text.length) lineStartsTopLevel.push(true);
       continue;
@@ -1729,8 +1849,10 @@ function collectExtractedShellCommands(
         for (const hereString of prior.hereStrings) {
           pipedInputs.push(hereString);
         }
-        if (prior.name === "echo" || prior.name === "printf") {
+        if (prior.name === "echo") {
           pipedInputs.push(prior.args.join(" "));
+        } else if (prior.name === "printf") {
+          pipedInputs.push(prior.args.join("\n"));
         }
       }
     }
@@ -1761,7 +1883,7 @@ function collectExtractedShellCommands(
         );
       }
 
-      if (SHELLS.has(name) || POWERSHELLS.has(name)) {
+      if ((SHELLS.has(name) || POWERSHELLS.has(name)) && inline === null) {
         const innerDialect: ShellDialect = POWERSHELLS.has(name) ? "powershell" : dialect;
         for (const heredoc of command.heredocs) {
           collectExtractedShellCommands(heredoc.body, innerDialect, depth + 1, out);

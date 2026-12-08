@@ -7813,7 +7813,12 @@ describe("SourceControlSettingsPanel discovery states", () => {
       agentGitBlockAiTrailers: true,
     };
     const updatePrimarySettings = vi.fn(async (patch: Record<string, unknown>) => {
-      const nextOverrides = { ...(currentPrimarySettings.sourceControlProjectOverrides ?? {}) };
+      const nextOverrides: Record<string, Record<string, unknown>> = {
+        ...(currentPrimarySettings.sourceControlProjectOverrides as Record<
+          string,
+          Record<string, unknown>
+        >),
+      };
       if (
         patch.sourceControlProjectOverrides &&
         typeof patch.sourceControlProjectOverrides === "object"
@@ -7825,7 +7830,7 @@ describe("SourceControlSettingsPanel discovery states", () => {
             delete nextOverrides[pid];
           } else if (overridePatch && typeof overridePatch === "object") {
             const record = overridePatch as Record<string, unknown>;
-            const prev = { ...(nextOverrides[pid] ?? {}) } as Record<string, unknown>;
+            const prev: Record<string, unknown> = { ...nextOverrides[pid] };
             if (Array.isArray(record.clear)) {
               for (const key of record.clear) {
                 if (typeof key === "string") delete prev[key];
@@ -7837,7 +7842,7 @@ describe("SourceControlSettingsPanel discovery states", () => {
             if (Object.keys(prev).length === 0) {
               delete nextOverrides[pid];
             } else {
-              nextOverrides[pid] = prev as never;
+              nextOverrides[pid] = prev;
             }
           }
         }
@@ -7964,11 +7969,11 @@ describe("SourceControlSettingsPanel discovery states", () => {
       // Computer defaults view shows Agent Git rules with current blocked scope summary.
       await expect.element(page.getByRole("heading", { name: "Agent Git rules" })).toBeVisible();
       await expect
-        .element(page.getByRole("button", { name: "Agent pushes rule", exact: true }))
+        .element(page.getByRole("button", { name: /^Agent pushes rule:/ }))
         .toHaveTextContent("Blocked in scheduled tasks");
 
       // Uncheck `/goal runs` inside the scope menu to block both goals and scheduled tasks.
-      await page.getByRole("button", { name: "Agent pushes rule", exact: true }).click();
+      await page.getByRole("button", { name: /^Agent pushes rule:/ }).click();
       await page.getByRole("menuitemcheckbox", { name: /\/goal runs/ }).click();
       await expect.poll(() => updatePrimarySettings.mock.calls.length).toBeGreaterThanOrEqual(1);
       expect(updatePrimarySettings).toHaveBeenLastCalledWith({
@@ -7985,7 +7990,7 @@ describe("SourceControlSettingsPanel discovery states", () => {
         .getByTestId(`source-control-scope-project-${primaryEnvId}-${primaryProjectId}`)
         .click();
       await expect.element(page.getByRole("heading", { name: "Agent Git rules" })).toBeVisible();
-      await page.getByRole("button", { name: "Agent pushes rule", exact: true }).click();
+      await page.getByRole("button", { name: /^Agent pushes rule:/ }).click();
       await page.getByRole("menuitem", { name: "Allow everywhere" }).click();
       await expect
         .poll(() => currentPrimarySettings.sourceControlProjectOverrides?.[primaryProjectId])

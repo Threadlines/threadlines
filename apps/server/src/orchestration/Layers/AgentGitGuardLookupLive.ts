@@ -12,11 +12,10 @@ import {
   type AgentGitCommandInspection,
   type AgentGitGuardVerdict,
   type AgentGitRulesConfig,
-  type AgentGitTurnPolicy,
 } from "@threadlines/shared/agentGitGuardrails";
 import { isAttachedChild } from "@threadlines/shared/childThreads";
 import { resolveEffectiveSourceControlSettings } from "@threadlines/shared/serverSettings";
-import { parseSessionKey } from "@threadlines/shared/threadParticipants";
+import { parseSessionKey, sessionSlotParticipantId } from "@threadlines/shared/threadParticipants";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -37,14 +36,18 @@ function firstBlockedRuleForInspection(
 }
 
 function goalActiveForParticipant(
-  thread: Pick<OrchestrationThread, "goal">,
+  thread: Pick<OrchestrationThread, "goal" | "session">,
   participantId: ThreadParticipantId | null,
 ): boolean {
   const goal = thread.goal;
   if (goal === null || goal.status !== "active") {
     return false;
   }
-  return (goal.participantId ?? null) === participantId;
+  const ownerParticipantId =
+    goal.participantId !== undefined
+      ? goal.participantId
+      : sessionSlotParticipantId(thread.session);
+  return ownerParticipantId === participantId;
 }
 
 export const AgentGitGuardLookupLive = Layer.effectDiscard(
@@ -122,6 +125,14 @@ export const AgentGitGuardLookupLive = Layer.effectDiscard(
         return { activeScopes, rules };
       });
 
+    const AI_TRAILERS_INSPECTION: AgentGitCommandInspection = {
+      commits: false,
+      push: false,
+      forcePush: false,
+      pullRequests: false,
+      aiTrailers: true,
+    };
+
     const ALL_ACTIONS_INSPECTION: AgentGitCommandInspection = {
       commits: true,
       push: true,
@@ -133,6 +144,16 @@ export const AgentGitGuardLookupLive = Layer.effectDiscard(
     yield* agentGitGuardLookup.provide({
       resolvePolicy: (sessionKey) =>
         resolvePolicyForSession(sessionKey).pipe(Effect.orElseSucceed(() => null)),
+
+      isAttributionBlocked: (sessionKey) =>
+        Effect.gen(function* () {
+          const settings = yield* settingsService.getSettings;
+          if (!hasConfiguredRuleForInspection(settings, AI_TRAILERS_INSPECTION)) {
+            return false;
+          }
+          const policy = yield* resolvePolicyForSession(sessionKey);
+          return policy === null ? true : policy.rules.blockAiTrailers;
+        }).pipe(Effect.orElseSucceed(() => true)),
 
       hasAnyRestriction: (sessionKey) =>
         Effect.gen(function* () {

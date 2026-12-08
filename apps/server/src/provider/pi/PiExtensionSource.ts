@@ -353,11 +353,21 @@ export default async function threadlines(pi: ExtensionAPI) {
 
   async function checkAgentGitGuard(
     command: string,
+    dialect: "posix" | "powershell",
     signal?: AbortSignal,
   ): Promise<{ readonly allowed: true } | { readonly allowed: false; readonly reason: string }> {
-    const normalized = command.replace(/['"]/g, "");
-    if (!gitGuardUrl || !token || !GIT_GUARD_CANDIDATE.test(normalized)) {
+    const normalized = command
+      .replace(/\\\\\\r?\\n/g, "")
+      .replace(/\\\\(.)/g, "$1")
+      .replace(/['"]/g, "");
+    if (!gitGuardUrl || !GIT_GUARD_CANDIDATE.test(normalized)) {
       return { allowed: true };
+    }
+    if (!token) {
+      return {
+        allowed: false,
+        reason: "Blocked by Agent Git rules: Threadlines could not authenticate with the local guard.",
+      };
     }
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 5_000);
@@ -372,7 +382,7 @@ export default async function threadlines(pi: ExtensionAPI) {
         },
         body: JSON.stringify({
           command,
-          dialect: process.platform === "win32" ? "powershell" : "posix",
+          dialect,
         }),
         signal: controller.signal,
       });
@@ -417,13 +427,19 @@ export default async function threadlines(pi: ExtensionAPI) {
         )) ||
       (ownTools.has(name) && readOnlyTools.has(name));
     if (plan && !reads) return { block: true, reason: PLAN_REASON };
-    if (name === "bash") {
+    if (name === "bash" || name === "powershell") {
       const command =
         event.input && typeof event.input === "object" && "command" in event.input
           ? (event.input as { command?: unknown }).command
           : undefined;
       if (typeof command === "string" && command.trim().length > 0) {
-        const verdict = await checkAgentGitGuard(command, ctx.signal);
+        const dialect =
+          name === "powershell"
+            ? "powershell"
+            : process.platform === "win32"
+              ? "powershell"
+              : "posix";
+        const verdict = await checkAgentGitGuard(command, dialect, ctx.signal);
         if (!verdict.allowed) {
           return { block: true, reason: verdict.reason };
         }
