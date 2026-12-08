@@ -104,6 +104,33 @@ describe("jiraAdf", () => {
     expect(result.markdown).toContain("| Prod | Red |");
   });
 
+  it("escapes backslashes and pipes in table cells so a trailing backslash can't split a cell", () => {
+    const cell = (type: "tableHeader" | "tableCell", text: string) => ({
+      type,
+      content: [{ type: "paragraph", content: [{ type: "text", text }] }],
+    });
+    const result = adfToMarkdown({
+      type: "doc",
+      version: 1,
+      content: [
+        {
+          type: "table",
+          content: [
+            {
+              type: "tableRow",
+              content: [cell("tableHeader", "Path"), cell("tableHeader", "Note")],
+            },
+            {
+              type: "tableRow",
+              content: [cell("tableCell", "C:\\temp\\"), cell("tableCell", "a|b")],
+            },
+          ],
+        },
+      ],
+    });
+    expect(result.markdown).toContain("| C:\\\\temp\\\\ | a\\|b |");
+  });
+
   it("treats null/empty descriptions as editable empty markdown", () => {
     expect(adfToMarkdown(null)).toEqual({ markdown: "", hasUnsupportedNodes: false });
     expect(adfToMarkdown(undefined)).toEqual({ markdown: "", hasUnsupportedNodes: false });

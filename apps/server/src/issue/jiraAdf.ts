@@ -212,7 +212,7 @@ function renderTable(node: JiraAdfNode, state: { hasUnsupportedNodes: boolean })
       cells.map((cell) =>
         renderBlocks(asNodes(cell.content), state, 0)
           .replace(/\n+/gu, " ")
-          .replace(/\|/gu, "\\|")
+          .replace(/[\\|]/gu, (char) => `\\${char}`)
           .trim(),
       ),
     );
