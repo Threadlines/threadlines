@@ -1487,6 +1487,10 @@ const PullRequestsRpcLayer = WsPullRequestsRpcGroup.toLayer(
 const IssuesRpcLayer = WsIssuesRpcGroup.toLayer(
   Effect.gen(function* () {
     const issues = yield* IssueService;
+    const sourceControlAuthEvents = yield* Effect.serviceOption(SourceControlAuthEvents);
+    const notifyAuthChanged = Option.isSome(sourceControlAuthEvents)
+      ? sourceControlAuthEvents.value.notifyChanged.pipe(Effect.asVoid, Effect.ignore)
+      : Effect.void;
     return WsIssuesRpcGroup.of({
       [WS_METHODS.issuesList]: (input) =>
         observeRpcEffect(WS_METHODS.issuesList, issues.list(input), { "rpc.aggregate": "issues" }),
@@ -1526,6 +1530,30 @@ const IssuesRpcLayer = WsIssuesRpcGroup.toLayer(
         observeRpcEffect(WS_METHODS.issuesSetReaction, issues.setReaction(input), {
           "rpc.aggregate": "issues",
         }),
+      [WS_METHODS.issuesSubscribeSeen]: () =>
+        observeRpcStream(WS_METHODS.issuesSubscribeSeen, issues.subscribeSeen, {
+          "rpc.aggregate": "issues",
+        }),
+      [WS_METHODS.issuesUpdateSeen]: (input) =>
+        observeRpcEffect(WS_METHODS.issuesUpdateSeen, issues.updateSeen(input), {
+          "rpc.aggregate": "issues",
+        }),
+      [WS_METHODS.issuesJiraStatus]: () =>
+        observeRpcEffect(WS_METHODS.issuesJiraStatus, issues.jiraStatus, {
+          "rpc.aggregate": "issues",
+        }),
+      [WS_METHODS.issuesJiraSaveCredentials]: (input) =>
+        observeRpcEffect(
+          WS_METHODS.issuesJiraSaveCredentials,
+          issues.jiraSaveCredentials(input).pipe(Effect.tap(() => notifyAuthChanged)),
+          { "rpc.aggregate": "issues" },
+        ),
+      [WS_METHODS.issuesJiraClearCredentials]: (input) =>
+        observeRpcEffect(
+          WS_METHODS.issuesJiraClearCredentials,
+          issues.jiraClearCredentials(input).pipe(Effect.tap(() => notifyAuthChanged)),
+          { "rpc.aggregate": "issues" },
+        ),
     });
   }),
 );

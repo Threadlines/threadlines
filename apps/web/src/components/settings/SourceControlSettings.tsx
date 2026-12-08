@@ -193,6 +193,7 @@ import {
   type SettingsSurface,
 } from "./settingsPlaceAvailability";
 import { CompactVersionAdvisory, SourceControlToolProgress } from "./CompactVersionAdvisory";
+import { IssueTrackersSection } from "./IssueTrackersSection";
 import { GitHubSignInAction, GitHubSignInStatus } from "./GitHubSignInAction";
 import {
   BitbucketCredentialsDialog,
@@ -1207,6 +1208,7 @@ const COMPUTER_ONLY_SOURCE_CONTROL_PLACES = new Set<string>([
   "sourceControl.remoteProtocol",
   "sourceControl.worktreesDirectory",
   "sourceControl.providers",
+  "sourceControl.issueTrackers",
 ]);
 
 function ProjectOverrideBadge() {
@@ -3242,12 +3244,14 @@ function SourceControlConnectedBody({
   environmentId,
   selectedProject,
   hostAuthSupported,
+  jiraSupported,
   computerNote,
   showDevicePanelSection,
 }: {
   readonly environmentId: EnvironmentId | null;
   readonly selectedProject: SourceControlScopeProject | null;
   readonly hostAuthSupported: boolean;
+  readonly jiraSupported: boolean;
   readonly computerNote: string | undefined;
   readonly showDevicePanelSection: boolean;
 }) {
@@ -3424,6 +3428,9 @@ function SourceControlConnectedBody({
           />
         </>
       )}
+      {jiraSupported && environmentId !== null ? (
+        <IssueTrackersSection environmentId={environmentId} description={computerNote} />
+      ) : null}
       <ReviewsAndPullRequestsSection description={computerNote} />
       <AgentGitRulesSection description={computerNote} />
       <TextGenerationSection description={computerNote} />
@@ -3597,6 +3604,7 @@ export function SourceControlSettingsPanel({ surface }: { readonly surface?: Set
     selectedServer.descriptor?.capabilities.sourceControlHostAuth === true;
   const selectedProjectOverridesSupported =
     selectedServer.descriptor?.capabilities.sourceControlProjectOverrides === true;
+  const selectedJiraSupported = selectedServer.descriptor?.capabilities.issuesJira === true;
 
   const urlTargetsProject =
     !hasManualChoiceForArrival &&
@@ -3787,6 +3795,7 @@ export function SourceControlSettingsPanel({ surface }: { readonly surface?: Set
               }
               selectedProject={selectedProject}
               hostAuthSupported={selectedHostAuthSupported}
+              jiraSupported={selectedJiraSupported}
               computerNote={effectiveComputerNote}
               showDevicePanelSection={showDevicePanelSection}
             />

@@ -3,7 +3,7 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
 import {
-  SourceControlProviderKind,
+  IssueProviderKind,
   type IssueActor,
   type IssueBodyFormat,
   type IssueCandidates,
@@ -28,7 +28,7 @@ import {
 export class IssueProviderError extends Schema.TaggedError<IssueProviderError>()(
   "IssueProviderError",
   {
-    provider: SourceControlProviderKind,
+    provider: IssueProviderKind,
     operation: Schema.String,
     reason: Schema.Literals([
       "missing-tool",
@@ -55,16 +55,16 @@ export interface ProviderIssueRepositoryTarget {
 
 /** One authenticated or unauthenticated account/host discovered for a provider. */
 export interface DiscoveredIssueAccount {
-  readonly provider: SourceControlProviderKind;
+  readonly provider: IssueProviderKind;
   readonly host: string;
   readonly account: string | null;
   readonly status: IssueHostAvailability;
   readonly detail: string | null;
 }
 
-/** One writable/maintained repository or Azure DevOps project discovered for an account. */
+/** One writable/maintained repository or project discovered for an account. */
 export interface DiscoveredIssueContainer {
-  readonly provider: SourceControlProviderKind;
+  readonly provider: IssueProviderKind;
   readonly host: string;
   readonly container: string;
   readonly account?: string;
@@ -76,11 +76,12 @@ export interface DiscoveredIssueContainer {
 
 /** One issue row produced by a provider before workspace project enrichment. */
 export interface ProviderIssueItem {
-  readonly provider: SourceControlProviderKind;
+  readonly provider: IssueProviderKind;
   readonly host: string;
   readonly container: string;
   readonly account?: string;
   readonly number: number;
+  readonly displayKey?: string;
   readonly title: string;
   readonly url: string;
   readonly state: IssueState;
@@ -103,6 +104,7 @@ export interface ProviderIssueItem {
 export interface ProviderIssueDetail extends ProviderIssueItem {
   readonly body: string;
   readonly bodyFormat: IssueBodyFormat;
+  readonly bodyEditable?: boolean;
   readonly canWrite: boolean;
   readonly canManage: boolean;
   readonly canComment: boolean;
@@ -163,7 +165,7 @@ export interface ProviderIssueListInput extends ProviderIssueContext {
 }
 
 export interface IssueProviderApi {
-  readonly kind: SourceControlProviderKind;
+  readonly kind: IssueProviderKind;
   readonly capabilities: IssueCapabilities;
 
   readonly discoverAccounts: (input: {
@@ -251,7 +253,7 @@ export interface IssueProviderApi {
 }
 
 export interface IssueProviderRegistryShape {
-  readonly get: (kind: SourceControlProviderKind) => IssueProviderApi | null;
+  readonly get: (kind: IssueProviderKind) => IssueProviderApi | null;
   readonly all: ReadonlyArray<IssueProviderApi>;
   readonly invalidateAuthCaches: Effect.Effect<void>;
 }

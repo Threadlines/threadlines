@@ -276,7 +276,7 @@ export interface WsRpcClient {
       typeof WS_METHODS.pullRequestsSubscribeObservations
     >;
   };
-  /** Issues read across GitHub, GitLab, and Azure DevOps through the server. */
+  /** Issues read across GitHub, GitLab, Azure DevOps, and Jira Cloud through the server. */
   readonly issues: {
     readonly list: RpcUnaryMethod<typeof WS_METHODS.issuesList>;
     readonly detail: RpcUnaryMethod<typeof WS_METHODS.issuesDetail>;
@@ -288,6 +288,13 @@ export interface WsRpcClient {
     readonly updateComment: RpcUnaryMethod<typeof WS_METHODS.issuesUpdateComment>;
     readonly setState: RpcUnaryMethod<typeof WS_METHODS.issuesSetState>;
     readonly setReaction: RpcUnaryMethod<typeof WS_METHODS.issuesSetReaction>;
+    /** Only on servers reporting the `issuesSeenSync` capability. */
+    readonly subscribeSeen: RpcStreamMethod<typeof WS_METHODS.issuesSubscribeSeen>;
+    readonly updateSeen: RpcUnaryMethod<typeof WS_METHODS.issuesUpdateSeen>;
+    /** Only on servers reporting the `issuesJira` capability. */
+    readonly jiraStatus: RpcUnaryNoArgMethod<typeof WS_METHODS.issuesJiraStatus>;
+    readonly jiraSaveCredentials: RpcUnaryMethod<typeof WS_METHODS.issuesJiraSaveCredentials>;
+    readonly jiraClearCredentials: RpcUnaryMethod<typeof WS_METHODS.issuesJiraClearCredentials>;
   };
   readonly server: {
     readonly getConfig: RpcUnaryNoArgMethod<typeof WS_METHODS.serverGetConfig>;
@@ -1122,6 +1129,18 @@ export function createWsRpcClient(transport: WsTransport): WsRpcClient {
       setState: (input) => transport.request((client) => client[WS_METHODS.issuesSetState](input)),
       setReaction: (input) =>
         transport.request((client) => client[WS_METHODS.issuesSetReaction](input)),
+      subscribeSeen: (listener, options) =>
+        transport.subscribe((client) => client[WS_METHODS.issuesSubscribeSeen]({}), listener, {
+          ...options,
+          tag: WS_METHODS.issuesSubscribeSeen,
+        }),
+      updateSeen: (input) =>
+        transport.request((client) => client[WS_METHODS.issuesUpdateSeen](input)),
+      jiraStatus: () => transport.request((client) => client[WS_METHODS.issuesJiraStatus]({})),
+      jiraSaveCredentials: (input) =>
+        transport.request((client) => client[WS_METHODS.issuesJiraSaveCredentials](input)),
+      jiraClearCredentials: (input) =>
+        transport.request((client) => client[WS_METHODS.issuesJiraClearCredentials](input)),
     },
     server: {
       // Pure read, and the only thing standing between adding a computer and a

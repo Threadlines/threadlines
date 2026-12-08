@@ -177,7 +177,9 @@ import * as GitAuthRemediationService from "./git/GitAuthRemediationService.ts";
 import * as GitWorkflowService from "./git/GitWorkflowService.ts";
 import * as PullRequestProviderRegistry from "./pullRequest/PullRequestProviderRegistry.ts";
 import * as IssueProviderRegistry from "./issue/IssueProviderRegistry.ts";
+import * as IssuesSeenStore from "./issue/IssuesSeenStore.ts";
 import * as IssueService from "./issue/IssueService.ts";
+import * as JiraApi from "./issue/JiraApi.ts";
 import * as PullRequestService from "./pullRequest/PullRequestService.ts";
 import * as PullRequestViewedFilesStore from "./pullRequest/PullRequestViewedFilesStore.ts";
 import * as PullRequestObservations from "./pullRequest/PullRequestObservations.ts";
@@ -598,7 +600,10 @@ const PullRequestServiceLayerLive = PullRequestService.layer.pipe(
   Layer.provide(PullRequestViewedFilesStore.layer),
 );
 
+const JiraApiLayerLive = JiraApi.layer.pipe(Layer.provide(ServerSecretStoreLive));
+
 const IssueProviderRegistryLayerLive = IssueProviderRegistry.layer.pipe(
+  Layer.provide(JiraApiLayerLive),
   Layer.provide(
     Layer.mergeAll(AzureDevOpsCli.layer, GitHubCli.layer, GitLabCli.layer).pipe(
       Layer.provide(GitVcsDriver.layer),
@@ -609,6 +614,8 @@ const IssueProviderRegistryLayerLive = IssueProviderRegistry.layer.pipe(
 
 const IssueServiceLayerLive = IssueService.layer.pipe(
   Layer.provide(IssueProviderRegistryLayerLive),
+  Layer.provide(IssuesSeenStore.layer),
+  Layer.provide(JiraApiLayerLive),
   Layer.provide(
     BitbucketApi.layer.pipe(
       Layer.provide(ServerSecretStoreLive),

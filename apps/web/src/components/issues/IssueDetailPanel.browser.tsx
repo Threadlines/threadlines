@@ -184,4 +184,145 @@ describe("IssueDetailPanel", () => {
       );
     });
   });
+
+  it("keeps rich Jira bodies read-only, shows ENG-123, and assigns by accountId after a server search", async () => {
+    const updateMock = vi.fn(async () => undefined);
+    const candidatesMock = vi.fn(async (input: { readonly query?: string }) => ({
+      labels: [],
+      assignees:
+        input.query === "gra"
+          ? [{ login: "Grace Hopper", id: "acc-grace", isBot: false, avatarUrl: null }]
+          : [],
+    }));
+    const onStartThread = vi.fn();
+    const jiraDetail = makeDetail({
+      provider: "jira",
+      host: "acme.atlassian.net",
+      container: "ENG",
+      number: 123,
+      displayKey: "ENG-123",
+      title: "Checkout totals drift",
+      url: "https://acme.atlassian.net/browse/ENG-123",
+      workItemType: "Bug",
+      hostState: "In Progress",
+      body: "See the attached screenshot.",
+      bodyFormat: "markdown",
+      bodyEditable: false,
+      assignees: [{ login: "Will", id: "acc-will", isBot: false, avatarUrl: null }],
+      repositories: [],
+      capabilities: {
+        comment: true,
+        editIssue: true,
+        editComment: true,
+        closeReopen: true,
+        closeReasons: false,
+        reactions: false,
+        labels: true,
+        assignees: true,
+        create: true,
+        listLabelCandidates: true,
+        listAssigneeCandidates: true,
+      },
+      comments: [
+        {
+          id: "rich",
+          author: { login: "Will", id: "acc-will", isBot: false, avatarUrl: null },
+          body: "Screenshot attached.",
+          bodyFormat: "markdown",
+          bodyEditable: false,
+          createdAt: "2026-09-02T10:00:00.000Z",
+          url: "https://acme.atlassian.net/browse/ENG-123?focusedCommentId=1",
+          reactions: [],
+          viewerIsAuthor: true,
+        },
+        {
+          id: "plain",
+          author: { login: "Will", id: "acc-will", isBot: false, avatarUrl: null },
+          body: "Plain follow-up.",
+          bodyFormat: "markdown",
+          createdAt: "2026-09-03T10:00:00.000Z",
+          url: null,
+          reactions: [],
+          viewerIsAuthor: true,
+        },
+      ],
+      commentsHasMore: false,
+      commentsNextCursor: null,
+    });
+
+    __setEnvironmentApiOverrideForTests(ENVIRONMENT_ID, {
+      issues: {
+        detail: vi.fn(async () => jiraDetail),
+        comments: vi.fn(async () => ({ comments: [], hasMore: false, nextCursor: null })),
+        update: updateMock,
+        setState: vi.fn(async () => ({ state: "closed" as const, stateReason: null })),
+        comment: vi.fn(async () => ({ id: "c-9", url: null })),
+        updateComment: vi.fn(async () => undefined),
+        setReaction: vi.fn(async () => undefined),
+        candidates: candidatesMock,
+      },
+    } as unknown as EnvironmentApi);
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await render(
+      <QueryClientProvider client={queryClient}>
+        <div className="h-screen w-[640px] bg-background text-foreground">
+          <IssueDetailPanel
+            environmentId={ENVIRONMENT_ID}
+            reference={{
+              provider: "jira",
+              host: "acme.atlassian.net",
+              container: "ENG",
+              number: 123,
+            }}
+            onStartThread={onStartThread}
+          />
+        </div>
+      </QueryClientProvider>,
+    );
+
+    const panel = page.getByTestId("issue-detail-panel");
+    await expect.element(panel.getByText("ENG-123", { exact: true })).toBeVisible();
+    await expect
+      .element(page.getByTestId("issue-start-thread-button"))
+      .toHaveTextContent("Start thread");
+
+    // The description and the rich comment can't be overwritten from here.
+    await expect.element(page.getByTestId("issue-body-readonly-note")).toBeVisible();
+    expect(page.getByTestId("issue-body-edit-button").query()).toBeNull();
+    await expect.element(page.getByTestId("issue-comment-readonly-note-rich")).toBeVisible();
+    expect(page.getByTestId("issue-comment-edit-rich").query()).toBeNull();
+    await expect.element(page.getByTestId("issue-comment-edit-plain")).toBeVisible();
+
+    // Editing the summary sends only the title.
+    await userEvent.click(page.getByTestId("issue-title-edit-button"));
+    await userEvent.fill(
+      page.getByTestId("issue-title-edit-input"),
+      "Checkout totals drift on retry",
+    );
+    await userEvent.click(page.getByTestId("issue-title-edit-save"));
+    await vi.waitFor(() => {
+      expect(updateMock).toHaveBeenCalledTimes(1);
+    });
+    const titleUpdate = (updateMock.mock.calls[0] as unknown[] | undefined)?.[0] as Record<
+      string,
+      unknown
+    >;
+    expect(titleUpdate).toMatchObject({ title: "Checkout totals drift on retry" });
+    expect(titleUpdate).not.toHaveProperty("body");
+
+    // The assignee search goes to Jira, and the pick replaces the single assignee by accountId.
+    await userEvent.click(page.getByTestId("issue-assignees-edit"));
+    await userEvent.fill(page.getByPlaceholder("Search assignees..."), "gra");
+    await vi.waitFor(() => {
+      expect(candidatesMock).toHaveBeenCalledWith(expect.objectContaining({ query: "gra" }));
+    });
+    await userEvent.click(page.getByRole("button", { name: "Grace Hopper" }));
+    await userEvent.click(page.getByTestId("issue-assignees-save"));
+    await vi.waitFor(() => {
+      expect(updateMock).toHaveBeenLastCalledWith(
+        expect.objectContaining({ assignees: ["acc-grace"] }),
+      );
+    });
+  });
 });

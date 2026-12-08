@@ -1,15 +1,17 @@
 /**
- * Creates a new issue or Azure DevOps work item in any discovered writable
- * repository or project across GitHub, GitLab, and Azure DevOps.
+ * Creates a new issue, Azure DevOps work item, or Jira issue in any discovered
+ * writable repository or project across GitHub, GitLab, Azure DevOps, and Jira Cloud.
  */
 import type {
   EnvironmentId,
+  IssueActor,
   IssueCreateResult,
-  SourceControlProviderKind,
+  IssueProviderKind,
 } from "@threadlines/contracts";
 import { ISSUE_BODY_MAX_LENGTH, ISSUE_TITLE_MAX_LENGTH } from "@threadlines/contracts";
 import { defaultSourceControlHost } from "@threadlines/shared/sourceControl";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useDebouncedValue } from "@tanstack/react-pacer";
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { CheckIcon, PlusIcon, XIcon } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 
@@ -37,9 +39,17 @@ import {
 import { Input } from "../ui/input";
 import { Textarea } from "../ui/textarea";
 import { failureNotice, toastManager } from "../ui/toast";
-import { ISSUE_PROVIDER_LABELS, type ScopedIssueContainer } from "./issues.logic";
+import {
+  ISSUE_PROVIDER_LABELS,
+  issueAssigneeValue,
+  issueCandidatesSearchOnServer,
+  issueHasSingleAssignee,
+  type ScopedIssueContainer,
+} from "./issues.logic";
 
 const AZURE_WORK_ITEM_TYPES = ["Issue", "Bug", "Task", "User Story"] as const;
+const JIRA_FALLBACK_ISSUE_TYPES = ["Task", "Bug", "Story"] as const;
+const ASSIGNEE_SEARCH_DEBOUNCE_MS = 250;
 
 function containerOptionKey(container: ScopedIssueContainer): string {
   return `${container.environmentId}:${container.provider}:${container.host}:${container.account ?? ""}:${container.container}`;
@@ -55,8 +65,10 @@ function formatContainerOptionLabel(
       ? `${container.host}/`
       : "";
   const accountSuffix = container.account ? ` (${container.account})` : "";
+  const siteSuffix =
+    container.provider === "jira" ? ` · ${container.host.replace(/\.atlassian\.net$/iu, "")}` : "";
   const envSuffix = showEnvironment ? ` · ${container.environmentLabel}` : "";
-  return `${hostPrefix}${container.label}${accountSuffix}${envSuffix}`;
+  return `${hostPrefix}${container.label}${accountSuffix}${siteSuffix}${envSuffix}`;
 }
 
 function parseCommaList(value: string): string[] {
@@ -110,8 +122,12 @@ export function CreateIssueDialog({
   const [previewBody, setPreviewBody] = useState(false);
   const [selectedLabels, setSelectedLabels] = useState<string[]>([]);
   const [customLabelsText, setCustomLabelsText] = useState("");
-  const [selectedAssignees, setSelectedAssignees] = useState<string[]>([]);
+  const [selectedAssignees, setSelectedAssignees] = useState<IssueActor[]>([]);
   const [customAssigneesText, setCustomAssigneesText] = useState("");
+  const [assigneeSearch, setAssigneeSearch] = useState("");
+  const [debouncedAssigneeSearch] = useDebouncedValue(assigneeSearch.trim(), {
+    wait: ASSIGNEE_SEARCH_DEBOUNCE_MS,
+  });
   const [workItemType, setWorkItemType] = useState<string>("Issue");
 
   useEffect(() => {
@@ -125,6 +141,7 @@ export function CreateIssueDialog({
     setCustomLabelsText("");
     setSelectedAssignees([]);
     setCustomAssigneesText("");
+    setAssigneeSearch("");
     setWorkItemType("Issue");
   }, [initialKey, open]);
 
@@ -148,24 +165,89 @@ export function CreateIssueDialog({
     );
   }, [containerSearch, writableContainers]);
 
+  const selectedProvider = selectedContainer?.provider ?? null;
   const supportsCandidates =
-    selectedContainer !== null &&
-    (selectedContainer.provider === "github" || selectedContainer.provider === "gitlab");
+    selectedProvider === "github" || selectedProvider === "gitlab" || selectedProvider === "jira";
+  const searchesAssigneesOnServer =
+    selectedProvider !== null && issueCandidatesSearchOnServer(selectedProvider);
+  const singleAssignee = selectedProvider !== null && issueHasSingleAssignee(selectedProvider);
+
+  const candidatesEnvironmentId = (selectedContainer?.environmentId ??
+    defaultEnvironmentId ??
+    "local") as EnvironmentId;
+  const candidatesContainerInput = {
+    provider: selectedContainer?.provider ?? "github",
+    host: selectedContainer?.host ?? "github.com",
+    container: selectedContainer?.container ?? "none",
+    ...(selectedContainer?.account ? { account: selectedContainer.account } : {}),
+  } as const;
 
   const candidatesQuery = useQuery({
     ...issueCandidatesQueryOptions({
-      environmentId: (selectedContainer?.environmentId ??
-        defaultEnvironmentId ??
-        "local") as EnvironmentId,
-      containerInput: {
-        provider: selectedContainer?.provider ?? "github",
-        host: selectedContainer?.host ?? "github.com",
-        container: selectedContainer?.container ?? "none",
-        ...(selectedContainer?.account ? { account: selectedContainer.account } : {}),
-      },
+      environmentId: candidatesEnvironmentId,
+      containerInput: candidatesContainerInput,
     }),
     enabled: open && supportsCandidates && selectedContainer !== null,
   });
+
+  // Labels and issue types come from the unfiltered query above; a typed search asks
+  // the host for matching people so large GitLab projects and Jira sites are reachable.
+  const assigneeSearchQuery = useQuery({
+    ...issueCandidatesQueryOptions({
+      environmentId: candidatesEnvironmentId,
+      containerInput: { ...candidatesContainerInput, query: debouncedAssigneeSearch },
+    }),
+    enabled:
+      open &&
+      supportsCandidates &&
+      searchesAssigneesOnServer &&
+      selectedContainer !== null &&
+      debouncedAssigneeSearch.length > 0,
+    placeholderData: keepPreviousData,
+  });
+
+  const assigneeResults: readonly IssueActor[] = useMemo(() => {
+    if (searchesAssigneesOnServer && assigneeSearch.trim().length > 0) {
+      return assigneeSearchQuery.data?.assignees ?? [];
+    }
+    const all = candidatesQuery.data?.assignees ?? [];
+    const needle = assigneeSearch.trim().toLowerCase();
+    return needle.length === 0
+      ? all
+      : all.filter((person) => person.login.toLowerCase().includes(needle));
+  }, [
+    assigneeSearch,
+    assigneeSearchQuery.data?.assignees,
+    candidatesQuery.data?.assignees,
+    searchesAssigneesOnServer,
+  ]);
+
+  const assigneeChoices: readonly IssueActor[] = useMemo(() => {
+    const byValue = new Map<string, IssueActor>();
+    for (const person of selectedAssignees) byValue.set(issueAssigneeValue(person), person);
+    for (const person of assigneeResults.slice(0, 16)) {
+      const value = issueAssigneeValue(person);
+      if (!byValue.has(value)) byValue.set(value, person);
+    }
+    return [...byValue.values()];
+  }, [assigneeResults, selectedAssignees]);
+
+  const showAssigneeSearch =
+    searchesAssigneesOnServer || (candidatesQuery.data?.assignees.length ?? 0) > 16;
+  const assigneeSearchPending =
+    assigneeSearch.trim().length > 0 &&
+    searchesAssigneesOnServer &&
+    (assigneeSearch.trim() !== debouncedAssigneeSearch || assigneeSearchQuery.isFetching);
+
+  const jiraIssueTypes =
+    candidatesQuery.data?.workItemTypes && candidatesQuery.data.workItemTypes.length > 0
+      ? candidatesQuery.data.workItemTypes
+      : JIRA_FALLBACK_ISSUE_TYPES;
+  const effectiveJiraIssueType = jiraIssueTypes.includes(workItemType)
+    ? workItemType
+    : jiraIssueTypes.includes("Task")
+      ? "Task"
+      : (jiraIssueTypes[0] ?? "Task");
 
   const createMutation = useMutation(
     issueCreateMutationOptions({
@@ -184,12 +266,14 @@ export function CreateIssueDialog({
     );
   };
 
-  const toggleAssignee = (login: string) => {
-    setSelectedAssignees((current) =>
-      current.some((item) => item.toLowerCase() === login.toLowerCase())
-        ? current.filter((item) => item.toLowerCase() !== login.toLowerCase())
-        : [...current, login],
-    );
+  const toggleAssignee = (person: IssueActor) => {
+    const value = issueAssigneeValue(person).toLowerCase();
+    setSelectedAssignees((current) => {
+      if (current.some((item) => issueAssigneeValue(item).toLowerCase() === value)) {
+        return current.filter((item) => issueAssigneeValue(item).toLowerCase() !== value);
+      }
+      return singleAssignee ? [person] : [...current, person];
+    });
   };
 
   const canSubmit =
@@ -197,14 +281,21 @@ export function CreateIssueDialog({
 
   const handleSubmit = () => {
     if (!selectedContainer || title.trim().length === 0) return;
-    const provider: SourceControlProviderKind = selectedContainer.provider;
+    const provider: IssueProviderKind = selectedContainer.provider;
     const labels = [...new Set([...selectedLabels, ...parseCommaList(customLabelsText)])];
+    const pickedAssignees = selectedAssignees.map(issueAssigneeValue);
     const assignees =
       provider === "azure-devops"
         ? customAssigneesText.trim().length > 0
           ? [customAssigneesText.trim()]
           : []
-        : [...new Set([...selectedAssignees, ...parseCommaList(customAssigneesText)])];
+        : provider === "jira"
+          ? pickedAssignees.length > 0
+            ? pickedAssignees.slice(0, 1)
+            : customAssigneesText.trim().length > 0
+              ? [customAssigneesText.trim()]
+              : []
+          : [...new Set([...pickedAssignees, ...parseCommaList(customAssigneesText)])];
 
     createMutation.mutate(
       {
@@ -219,6 +310,7 @@ export function CreateIssueDialog({
         ...(provider === "azure-devops" && workItemType.trim().length > 0
           ? { workItemType: workItemType.trim() }
           : {}),
+        ...(provider === "jira" ? { workItemType: effectiveJiraIssueType } : {}),
       },
       {
         onSuccess: (created) => {
@@ -296,6 +388,7 @@ export function CreateIssueDialog({
                           setSelectedKey(key);
                           setSelectedLabels([]);
                           setSelectedAssignees([]);
+                          setAssigneeSearch("");
                         }}
                       >
                         <span className="min-w-0 truncate">
@@ -347,6 +440,32 @@ export function CreateIssueDialog({
                     placeholder="Custom type"
                     onChange={(event) => setWorkItemType(event.target.value)}
                   />
+                </div>
+              </div>
+            ) : null}
+
+            {selectedContainer?.provider === "jira" ? (
+              <div className="flex flex-col gap-1.5">
+                <span className="text-xs font-medium text-foreground/85">Issue type</span>
+                <div
+                  role="radiogroup"
+                  aria-label="Issue type"
+                  className="flex flex-wrap items-center gap-1.5"
+                  data-testid="create-issue-jira-type"
+                >
+                  {jiraIssueTypes.map((typeName) => (
+                    <Button
+                      key={typeName}
+                      type="button"
+                      size="xs"
+                      role="radio"
+                      aria-checked={effectiveJiraIssueType === typeName}
+                      variant={effectiveJiraIssueType === typeName ? "secondary" : "ghost"}
+                      onClick={() => setWorkItemType(typeName)}
+                    >
+                      {typeName}
+                    </Button>
+                  ))}
                 </div>
               </div>
             ) : null}
@@ -465,16 +584,29 @@ export function CreateIssueDialog({
                 </div>
 
                 <div className="flex flex-col gap-1.5">
-                  <span className="text-xs font-medium text-foreground/85">Assignees</span>
-                  {candidatesQuery.data && candidatesQuery.data.assignees.length > 0 ? (
+                  <span className="text-xs font-medium text-foreground/85">
+                    {singleAssignee ? "Assignee" : "Assignees"}
+                  </span>
+                  {showAssigneeSearch ? (
+                    <Input
+                      size="sm"
+                      value={assigneeSearch}
+                      placeholder="Search people..."
+                      aria-label="Search assignees"
+                      data-testid="create-issue-assignee-search"
+                      onChange={(event) => setAssigneeSearch(event.target.value)}
+                    />
+                  ) : null}
+                  {assigneeChoices.length > 0 ? (
                     <div className="flex max-h-24 flex-col gap-0.5 overflow-y-auto rounded-lg border border-border/70 p-1">
-                      {candidatesQuery.data.assignees.slice(0, 16).map((person) => {
+                      {assigneeChoices.map((person) => {
+                        const value = issueAssigneeValue(person).toLowerCase();
                         const active = selectedAssignees.some(
-                          (item) => item.toLowerCase() === person.login.toLowerCase(),
+                          (item) => issueAssigneeValue(item).toLowerCase() === value,
                         );
                         return (
                           <button
-                            key={person.login}
+                            key={issueAssigneeValue(person)}
                             type="button"
                             aria-pressed={active}
                             className={cn(
@@ -483,7 +615,7 @@ export function CreateIssueDialog({
                                 ? "bg-accent text-foreground"
                                 : "text-muted-foreground hover:bg-muted hover:text-foreground",
                             )}
-                            onClick={() => toggleAssignee(person.login)}
+                            onClick={() => toggleAssignee(person)}
                           >
                             <span className="flex min-w-0 items-center gap-1.5">
                               <PullRequestActorAvatar actor={person} />
@@ -498,6 +630,14 @@ export function CreateIssueDialog({
                         );
                       })}
                     </div>
+                  ) : assigneeSearch.trim().length > 0 ? (
+                    <p className="px-1 py-1 text-xs text-muted-foreground">
+                      {assigneeSearchPending ? "Searching..." : "No matching people."}
+                    </p>
+                  ) : showAssigneeSearch ? (
+                    <p className="px-1 py-1 text-xs text-muted-foreground">
+                      {candidatesQuery.isPending ? "Loading people..." : "Search to find people."}
+                    </p>
                   ) : (
                     <Input
                       size="sm"

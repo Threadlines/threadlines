@@ -215,6 +215,10 @@ export function createEnvironmentApi(rpcClient: WsRpcClient): EnvironmentApi {
       updateComment: rpcClient.issues.updateComment,
       setState: rpcClient.issues.setState,
       setReaction: rpcClient.issues.setReaction,
+      updateSeen: rpcClient.issues.updateSeen,
+      jiraStatus: rpcClient.issues.jiraStatus,
+      jiraSaveCredentials: rpcClient.issues.jiraSaveCredentials,
+      jiraClearCredentials: rpcClient.issues.jiraClearCredentials,
     },
     orchestration: {
       dispatchCommand: rpcClient.orchestration.dispatchCommand,

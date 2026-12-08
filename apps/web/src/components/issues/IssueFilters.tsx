@@ -2,7 +2,7 @@
  * Sort, state switch, server-side filter menus, and removable filter chips for
  * the Issues list. All filter state lives in the URL.
  */
-import type { IssueSort, IssueState, SourceControlProviderKind } from "@threadlines/contracts";
+import type { IssueSort, IssueState, IssueProviderKind } from "@threadlines/contracts";
 import { ArrowUpDownIcon, ChevronDownIcon, SlidersHorizontalIcon, XIcon } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
@@ -46,13 +46,14 @@ const SORT_OPTIONS: readonly { readonly value: IssueSort; readonly label: string
 ).map((value) => ({ value, label: ISSUE_SORT_LABELS[value] }));
 
 const PROVIDER_OPTIONS: readonly {
-  readonly value: SourceControlProviderKind | "";
+  readonly value: IssueProviderKind | "";
   readonly label: string;
 }[] = [
   { value: "", label: "All providers" },
   { value: "github", label: "GitHub" },
   { value: "gitlab", label: "GitLab" },
   { value: "azure-devops", label: "Azure DevOps" },
+  { value: "jira", label: "Jira Cloud" },
 ];
 
 /** Compact Open / Closed selector for the Issues toolbar. */
@@ -307,7 +308,7 @@ function IssueFiltersMenuContent({
           onValueChange={(value) =>
             onFiltersChange({
               ...filters,
-              provider: (value as SourceControlProviderKind | "") ?? "",
+              provider: (value as IssueProviderKind | "") ?? "",
             })
           }
         >

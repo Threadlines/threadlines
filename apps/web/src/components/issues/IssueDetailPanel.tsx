@@ -5,6 +5,7 @@
  */
 import type {
   EnvironmentId,
+  IssueActor,
   IssueComment,
   IssueDetail,
   IssueRef,
@@ -12,7 +13,8 @@ import type {
 } from "@threadlines/contracts";
 import { ISSUE_BODY_MAX_LENGTH, ISSUE_TITLE_MAX_LENGTH } from "@threadlines/contracts";
 import { defaultSourceControlHost } from "@threadlines/shared/sourceControl";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useDebouncedValue } from "@tanstack/react-pacer";
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   CheckIcon,
   ChevronDownIcon,
@@ -57,7 +59,6 @@ import {
   PullRequestLabelPill,
   SECTION_LABEL_CLASS,
   TEXT_BUTTON_CLASS,
-  pullRequestHostName,
 } from "../pull-requests/pullRequestPresentation";
 import { Button } from "../ui/button";
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyTitle } from "../ui/empty";
@@ -68,7 +69,16 @@ import { Textarea } from "../ui/textarea";
 import { failureNotice, toastManager } from "../ui/toast";
 import { TooltipWrapper } from "../ui/tooltip";
 import { IssueReactionBar } from "./IssueReactionBar";
-import { issueBadgeTone } from "./issues.logic";
+import {
+  formatIssueDisplayKey,
+  issueAssigneeValue,
+  issueBadgeTone,
+  issueCandidatesSearchOnServer,
+  issueHasSingleAssignee,
+  issueHostName,
+} from "./issues.logic";
+
+const CANDIDATE_SEARCH_DEBOUNCE_MS = 250;
 
 export interface IssueDetailPanelProps {
   readonly environmentId: EnvironmentId;
@@ -198,7 +208,7 @@ export function IssueDetailPanel({
         ) : null}
         <Empty className="flex-1">
           <EmptyHeader>
-            <EmptyTitle>Couldn't load issue #{reference.number}</EmptyTitle>
+            <EmptyTitle>Couldn't load issue {formatIssueDisplayKey(reference)}</EmptyTitle>
             <EmptyDescription>
               {detailQuery.error instanceof Error
                 ? detailQuery.error.message
@@ -216,13 +226,17 @@ export function IssueDetailPanel({
   }
 
   const tone = issueBadgeTone(detail.state, detail.stateReason, detail.hostState);
-  const hostName = pullRequestHostName(detail.provider);
+  const hostName = issueHostName(detail.provider);
   const defaultHost = defaultSourceControlHost(detail.provider);
-  const containerLabel =
-    defaultHost && detail.host.toLowerCase() !== defaultHost.toLowerCase()
+  const isJira = detail.provider === "jira";
+  const containerLabel = isJira
+    ? detail.host
+    : defaultHost && detail.host.toLowerCase() !== defaultHost.toLowerCase()
       ? `${detail.host}/${detail.container}`
       : detail.container;
-  const issueRefText = `${containerLabel}#${detail.number}`;
+  const issueKey = formatIssueDisplayKey(detail);
+  const issueRefText = isJira ? issueKey : `${containerLabel}${issueKey}`;
+  const bodyEditable = detail.bodyEditable !== false;
   const canEditIssue = detail.viewer.canManage && detail.capabilities.editIssue;
   const canCloseReopen = detail.viewer.canManage && detail.capabilities.closeReopen;
   const canManageLabels = detail.viewer.canManage && detail.capabilities.labels;
@@ -272,9 +286,7 @@ export function IssueDetailPanel({
         <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
           {onClose ? <BackToListButton label="Back to issues" onClick={onClose} /> : null}
           <span className="min-w-0 truncate font-mono text-[11px]">{containerLabel}</span>
-          <span className="shrink-0 font-mono text-[11px] text-foreground/80">
-            #{detail.number}
-          </span>
+          <span className="shrink-0 font-mono text-[11px] text-foreground/80">{issueKey}</span>
           {detail.workItemType ? (
             <>
               <MetaSeparator />
@@ -424,7 +436,9 @@ export function IssueDetailPanel({
                 onClick={() => onStartThread(detail)}
               >
                 <GitBranchPlusIcon className="size-3.5" />
-                {detail.inWorkspace ? "Start thread" : "Clone & start thread"}
+                {detail.inWorkspace || detail.repositories.length === 0
+                  ? "Start thread"
+                  : "Clone & start thread"}
               </Button>
             ) : null}
 
@@ -582,7 +596,7 @@ export function IssueDetailPanel({
         <section className="group/reactions border-b border-border/60 px-4 py-4">
           <div className="mb-2 flex items-center justify-between gap-2">
             <h3 className={cn(SECTION_LABEL_CLASS, "mb-0")}>Description</h3>
-            {canEditIssue && !editingBody ? (
+            {canEditIssue && bodyEditable && !editingBody ? (
               <button
                 type="button"
                 className={cn(TEXT_BUTTON_CLASS, "text-xs")}
@@ -632,6 +646,14 @@ export function IssueDetailPanel({
           ) : (
             <p className="text-xs text-muted-foreground">No description provided.</p>
           )}
+          {canEditIssue && !bodyEditable ? (
+            <RichBodyNote
+              testId="issue-body-readonly-note"
+              subject="description"
+              hostName={hostName}
+              url={detail.url}
+            />
+          ) : null}
 
           <IssueReactionBar
             className="mt-3"
@@ -659,6 +681,8 @@ export function IssueDetailPanel({
                   environmentId={environmentId}
                   reference={reference}
                   canEdit={comment.viewerIsAuthor && detail.capabilities.editComment}
+                  hostName={hostName}
+                  fallbackUrl={detail.url}
                   canReact={detail.capabilities.reactions && detail.viewer.canComment}
                 />
               ))}
@@ -710,19 +734,55 @@ function IssueMetaRow({
   );
 }
 
+/**
+ * Shown where a body holds attachments or formatting that Markdown editing would
+ * drop (Jira media, panels, mentions), so the edit happens on the host instead.
+ */
+function RichBodyNote({
+  testId,
+  subject,
+  hostName,
+  url,
+}: {
+  readonly testId: string;
+  readonly subject: "description" | "comment";
+  readonly hostName: string;
+  readonly url: string;
+}) {
+  return (
+    <p className="mt-2 text-[11px] text-muted-foreground" data-testid={testId}>
+      This {subject} has attachments or formatting that editing here would lose.{" "}
+      <button
+        type="button"
+        className={cn(TEXT_BUTTON_CLASS, "inline-flex items-center gap-0.5 text-[11px]")}
+        onClick={() => openExternalUrl(url)}
+      >
+        Edit in {hostName}
+        <ExternalLinkIcon aria-hidden className="size-3" />
+      </button>
+    </p>
+  );
+}
+
 function IssueCommentRow({
   comment,
   environmentId,
   reference,
-  canEdit,
+  canEdit: canEditComment,
+  hostName,
+  fallbackUrl,
   canReact,
 }: {
   readonly comment: IssueComment;
   readonly environmentId: EnvironmentId;
   readonly reference: IssueRef;
   readonly canEdit: boolean;
+  readonly hostName: string;
+  readonly fallbackUrl: string;
   readonly canReact: boolean;
 }) {
+  const richBody = comment.bodyEditable === false;
+  const canEdit = canEditComment && !richBody;
   const queryClient = useQueryClient();
   const [editing, setEditing] = useState(false);
   const updateComment = useMutation(
@@ -789,6 +849,14 @@ function IssueCommentRow({
         ) : (
           <ChatMarkdown text={comment.body} cwd="" environmentId={environmentId} html="github" />
         )}
+        {canEditComment && richBody ? (
+          <RichBodyNote
+            testId={`issue-comment-readonly-note-${comment.id}`}
+            subject="comment"
+            hostName={hostName}
+            url={comment.url ?? fallbackUrl}
+          />
+        ) : null}
       </div>
 
       <IssueReactionBar
@@ -909,6 +977,10 @@ function IssueLabelsPicker({
     }
   }, [detail.labels, open]);
 
+  const searchOnServer = issueCandidatesSearchOnServer(detail.provider);
+  const [debouncedSearch] = useDebouncedValue(search.trim(), {
+    wait: CANDIDATE_SEARCH_DEBOUNCE_MS,
+  });
   const candidatesQuery = useQuery({
     ...issueCandidatesQueryOptions({
       environmentId,
@@ -917,9 +989,11 @@ function IssueLabelsPicker({
         host: detail.host,
         container: detail.container,
         ...(detail.account ? { account: detail.account } : {}),
+        ...(searchOnServer && debouncedSearch.length > 0 ? { query: debouncedSearch } : {}),
       },
     }),
     enabled: open && detail.capabilities.listLabelCandidates,
+    placeholderData: keepPreviousData,
   });
 
   const choices = useMemo(() => {
@@ -1045,15 +1119,19 @@ function IssueAssigneesPicker({
 }) {
   const [open, setOpen] = useState(false);
   const [search, setSearch] = useState("");
-  const [draft, setDraft] = useState<string[]>(detail.assignees.map((person) => person.login));
+  const [draft, setDraft] = useState<readonly IssueActor[]>(detail.assignees);
 
   useEffect(() => {
     if (open) {
-      setDraft(detail.assignees.map((person) => person.login));
+      setDraft(detail.assignees);
       setSearch("");
     }
   }, [detail.assignees, open]);
 
+  const searchOnServer = issueCandidatesSearchOnServer(detail.provider);
+  const [debouncedSearch] = useDebouncedValue(search.trim(), {
+    wait: CANDIDATE_SEARCH_DEBOUNCE_MS,
+  });
   const candidatesQuery = useQuery({
     ...issueCandidatesQueryOptions({
       environmentId,
@@ -1062,36 +1140,42 @@ function IssueAssigneesPicker({
         host: detail.host,
         container: detail.container,
         ...(detail.account ? { account: detail.account } : {}),
+        ...(searchOnServer && debouncedSearch.length > 0 ? { query: debouncedSearch } : {}),
       },
     }),
     enabled: open && detail.capabilities.listAssigneeCandidates,
+    placeholderData: keepPreviousData,
   });
 
   const choices = useMemo(() => {
-    const map = new Map<string, { readonly login: string; readonly avatarUrl: string | null }>();
-    for (const person of detail.assignees) {
-      map.set(person.login.toLowerCase(), { login: person.login, avatarUrl: person.avatarUrl });
+    const needle = search.trim().toLowerCase();
+    const matches = (person: IssueActor) => person.login.toLowerCase().includes(needle);
+    const byValue = new Map<string, IssueActor>();
+    for (const person of [...detail.assignees, ...draft]) {
+      const value = issueAssigneeValue(person).toLowerCase();
+      if (!byValue.has(value) && matches(person)) byValue.set(value, person);
     }
     for (const person of candidatesQuery.data?.assignees ?? []) {
-      if (!map.has(person.login.toLowerCase())) {
-        map.set(person.login.toLowerCase(), { login: person.login, avatarUrl: person.avatarUrl });
-      }
+      const value = issueAssigneeValue(person).toLowerCase();
+      // Server-searched hosts already matched names and emails; keep their results.
+      if (!byValue.has(value) && (searchOnServer || matches(person))) byValue.set(value, person);
     }
-    const needle = search.trim().toLowerCase();
-    return [...map.values()].filter((person) => person.login.toLowerCase().includes(needle));
-  }, [candidatesQuery.data?.assignees, detail.assignees, search]);
+    return [...byValue.values()];
+  }, [candidatesQuery.data?.assignees, detail.assignees, draft, search, searchOnServer]);
 
-  const isSingleAssignee = detail.provider === "azure-devops";
+  const isSingleAssignee = issueHasSingleAssignee(detail.provider);
 
-  const toggle = (login: string) => {
+  const toggle = (person: IssueActor) => {
+    const value = issueAssigneeValue(person).toLowerCase();
     setDraft((current) => {
-      const exists = current.some((item) => item.toLowerCase() === login.toLowerCase());
-      if (exists) {
-        return current.filter((item) => item.toLowerCase() !== login.toLowerCase());
+      if (current.some((item) => issueAssigneeValue(item).toLowerCase() === value)) {
+        return current.filter((item) => issueAssigneeValue(item).toLowerCase() !== value);
       }
-      return isSingleAssignee ? [login] : [...current, login];
+      return isSingleAssignee ? [person] : [...current, person];
     });
   };
+
+  const typedPerson = (login: string): IssueActor => ({ login, isBot: false, avatarUrl: null });
 
   const trimmedSearch = search.trim();
   const canAddCustom =
@@ -1125,7 +1209,7 @@ function IssueAssigneesPicker({
             onKeyDown={(event) => {
               if (event.key === "Enter" && trimmedSearch.length > 0) {
                 event.preventDefault();
-                toggle(trimmedSearch);
+                toggle(typedPerson(trimmedSearch));
                 setSearch("");
               }
             }}
@@ -1136,7 +1220,7 @@ function IssueAssigneesPicker({
                 type="button"
                 className="flex cursor-pointer items-center gap-1.5 rounded px-2 py-1 text-left text-xs text-foreground hover:bg-muted"
                 onClick={() => {
-                  toggle(trimmedSearch);
+                  toggle(typedPerson(trimmedSearch));
                   setSearch("");
                 }}
               >
@@ -1145,19 +1229,20 @@ function IssueAssigneesPicker({
               </button>
             ) : null}
             {choices.map((person) => {
+              const value = issueAssigneeValue(person).toLowerCase();
               const selected = draft.some(
-                (item) => item.toLowerCase() === person.login.toLowerCase(),
+                (item) => issueAssigneeValue(item).toLowerCase() === value,
               );
               return (
                 <button
-                  key={person.login}
+                  key={issueAssigneeValue(person)}
                   type="button"
                   aria-pressed={selected}
                   className={cn(
                     "flex cursor-pointer items-center justify-between gap-2 rounded px-1.5 py-1 text-left text-xs hover:bg-muted",
                     selected && "bg-accent",
                   )}
-                  onClick={() => toggle(person.login)}
+                  onClick={() => toggle(person)}
                 >
                   <span className="flex min-w-0 items-center gap-1.5">
                     <PullRequestActorAvatar
@@ -1195,7 +1280,7 @@ function IssueAssigneesPicker({
                 disabled={saving}
                 data-testid="issue-assignees-save"
                 onClick={() => {
-                  onSave(draft);
+                  onSave(draft.map(issueAssigneeValue));
                   setOpen(false);
                 }}
               >

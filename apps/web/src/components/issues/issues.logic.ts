@@ -6,14 +6,17 @@ import type {
   IssueListEntry,
   IssueListError,
   IssueListResult,
+  IssueProviderKind,
   IssueRef,
   IssueScope,
   IssueSort,
   IssueState,
   IssueStateReason,
-  SourceControlProviderKind,
 } from "@threadlines/contracts";
-import { canonicalSourceControlHost } from "@threadlines/shared/sourceControl";
+import {
+  canonicalSourceControlHost,
+  resolveChangeRequestPresentationForKind,
+} from "@threadlines/shared/sourceControl";
 import { CheckCircle2Icon, CircleDotIcon, CircleSlashIcon } from "lucide-react";
 import type { ElementType } from "react";
 
@@ -39,7 +42,7 @@ export type ScopedIssueListError = IssueListError & {
 
 export interface IssueSelection {
   readonly environmentId: EnvironmentId;
-  readonly provider: SourceControlProviderKind;
+  readonly provider: IssueProviderKind;
   readonly host: string;
   readonly container: string;
   readonly number: number;
@@ -47,7 +50,7 @@ export interface IssueSelection {
 }
 
 export interface IssueFilters {
-  readonly provider: SourceControlProviderKind | "";
+  readonly provider: IssueProviderKind | "";
   readonly host: string;
   readonly container: string;
   readonly labels: string;
@@ -75,7 +78,7 @@ export interface IssuesSearch {
   readonly state: IssueState;
   readonly issue?: string;
   readonly q?: string;
-  readonly provider?: SourceControlProviderKind;
+  readonly provider?: IssueProviderKind;
   readonly host?: string;
   readonly container?: string;
   readonly labels?: string;
@@ -85,10 +88,58 @@ export interface IssuesSearch {
   readonly sort?: Exclude<IssueSort, "updated">;
 }
 
-function isProviderKind(value: unknown): value is SourceControlProviderKind {
+function isProviderKind(value: unknown): value is IssueProviderKind {
   return (
-    value === "github" || value === "gitlab" || value === "azure-devops" || value === "bitbucket"
+    value === "github" ||
+    value === "gitlab" ||
+    value === "azure-devops" ||
+    value === "bitbucket" ||
+    value === "jira"
   );
+}
+
+/**
+ * Hosts whose label and assignee candidates are searched on the server (GitLab
+ * projects past 100 members, Jira sites), so pickers send what the user types.
+ */
+export function issueCandidatesSearchOnServer(provider: IssueProviderKind): boolean {
+  return provider === "gitlab" || provider === "jira";
+}
+
+/** Hosts where an issue holds at most one assignee. */
+export function issueHasSingleAssignee(provider: IssueProviderKind): boolean {
+  return provider === "azure-devops" || provider === "jira";
+}
+
+/** What an assignee picker submits: Jira needs the accountId, other hosts the login. */
+export function issueAssigneeValue(person: {
+  readonly login: string;
+  readonly id?: string;
+}): string {
+  return person.id ?? person.login;
+}
+
+/** The host's name as a user reads it ("GitHub", "Jira"), for "Open on …" labels. */
+export function issueHostName(provider: IssueProviderKind): string {
+  if (provider === "jira") return "Jira";
+  if (provider === "unknown") return "the host";
+  return resolveChangeRequestPresentationForKind(provider).providerName;
+}
+
+/** Formats an issue identifier for display (`ENG-123` for Jira, `#123` for others). */
+export function formatIssueDisplayKey(issue: {
+  readonly provider: IssueProviderKind;
+  readonly container: string;
+  readonly number: number;
+  readonly displayKey?: string;
+}): string {
+  if (issue.displayKey && issue.displayKey.trim().length > 0) {
+    return issue.displayKey.trim();
+  }
+  if (issue.provider === "jira") {
+    return `${issue.container.trim().toUpperCase()}-${issue.number}`;
+  }
+  return `#${issue.number}`;
 }
 
 function searchText<Key extends string>(value: unknown, key: Key): Partial<Record<Key, string>> {
@@ -234,7 +285,7 @@ export function hasIssueLabel(value: string, label: string): boolean {
 }
 
 export function issueCanonicalKey(entry: {
-  readonly provider: SourceControlProviderKind;
+  readonly provider: IssueProviderKind;
   readonly host: string;
   readonly container: string;
   readonly number: number;
@@ -246,7 +297,7 @@ export function issueCanonicalKey(entry: {
 export function matchesIssueSelection(
   selection: IssueSelection,
   entry: {
-    readonly provider: SourceControlProviderKind;
+    readonly provider: IssueProviderKind;
     readonly host: string;
     readonly container: string;
     readonly number: number;
@@ -428,11 +479,12 @@ export const ISSUE_SORT_LABELS: Readonly<Record<IssueSort, string>> = {
   oldest: "Oldest",
 };
 
-export const ISSUE_PROVIDER_LABELS: Readonly<Record<SourceControlProviderKind, string>> = {
+export const ISSUE_PROVIDER_LABELS: Readonly<Record<IssueProviderKind, string>> = {
   github: "GitHub",
   gitlab: "GitLab",
   "azure-devops": "Azure DevOps",
   bitbucket: "Bitbucket",
+  jira: "Jira Cloud",
   unknown: "Unknown",
 };
 
@@ -525,13 +577,26 @@ export function resolveIssueListSpan(entries: readonly IssueEntry[]): {
 export function buildIssueThreadHandoff(
   issue: Pick<
     IssueDetail,
-    "provider" | "container" | "number" | "title" | "url" | "body" | "labels" | "comments"
+    | "provider"
+    | "container"
+    | "number"
+    | "displayKey"
+    | "title"
+    | "url"
+    | "body"
+    | "labels"
+    | "comments"
   >,
 ): string {
+  const keyLabel = formatIssueDisplayKey(issue);
   const closingKeyword =
-    issue.provider === "azure-devops" ? `AB#${issue.number}` : `Fixes #${issue.number}`;
+    issue.provider === "azure-devops"
+      ? `AB#${issue.number}`
+      : issue.provider === "jira"
+        ? keyLabel
+        : `Fixes #${issue.number}`;
   const lines: string[] = [
-    `Work on issue #${issue.number} in ${issue.container}: ${issue.title}`,
+    `Work on issue ${keyLabel} in ${issue.container}: ${issue.title}`,
     `URL: ${issue.url}`,
   ];
   if (issue.labels.length > 0) {

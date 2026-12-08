@@ -1,7 +1,9 @@
 import type { BitbucketCredentialAuthType, EnvironmentId } from "@threadlines/contracts";
 import { normalizeSourceControlAuthHost } from "@threadlines/shared/sourceControl";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useId, useState, type FormEvent } from "react";
 
+import { jiraSaveCredentialsMutationOptions } from "../../lib/issuesReactQuery";
 import {
   saveBitbucketCredentials,
   signInSourceControlToken,
@@ -639,6 +641,213 @@ export function BitbucketCredentialsDialog({
             environmentId={environmentId}
             initialAuthType={initialAuthType}
             initialEmail={initialEmail}
+          />
+        ) : null}
+      </DialogPopup>
+    </Dialog>
+  );
+}
+
+const JIRA_CLOUD_SITE_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.atlassian\.net$/u;
+
+/**
+ * Reads what the user typed as a Jira Cloud site: `acme`, `acme.atlassian.net`, or a
+ * pasted `https://acme.atlassian.net/jira/...` URL all become `acme.atlassian.net`.
+ * Anything outside `*.atlassian.net` is rejected so the token never goes elsewhere.
+ */
+export function normalizeJiraSiteInput(raw: string): string | null {
+  let value = raw.trim().toLowerCase();
+  if (value.length === 0) return null;
+  value = value.replace(/^https?:\/\//u, "");
+  value = value.split(/[/?#]/u)[0] ?? "";
+  if (value.length === 0) return null;
+  if (!value.includes(".")) value = `${value}.atlassian.net`;
+  return JIRA_CLOUD_SITE_PATTERN.test(value) ? value : null;
+}
+
+function JiraCredentialsForm({
+  onClose,
+  environmentId,
+  initialSite,
+  initialEmail,
+  siteLocked,
+}: {
+  readonly onClose: () => void;
+  readonly environmentId: EnvironmentId;
+  readonly initialSite: string;
+  readonly initialEmail: string;
+  readonly siteLocked: boolean;
+}) {
+  const siteId = useId();
+  const emailId = useId();
+  const tokenId = useId();
+  const queryClient = useQueryClient();
+  const saveMutation = useMutation(
+    jiraSaveCredentialsMutationOptions({ environmentId, queryClient }),
+  );
+  const [site, setSite] = useState(initialSite);
+  const [email, setEmail] = useState(initialEmail);
+  const [apiToken, setApiToken] = useState("");
+  const [error, setError] = useState<string | null>(null);
+
+  const submitting = saveMutation.isPending;
+  const normalizedSite = normalizeJiraSiteInput(site);
+  const siteInvalid = site.trim().length > 0 && normalizedSite === null;
+  const canSubmit =
+    !submitting && normalizedSite !== null && email.trim().length > 0 && apiToken.trim().length > 0;
+
+  const handleSubmit = (event: FormEvent) => {
+    event.preventDefault();
+    if (!canSubmit || normalizedSite === null) return;
+    setError(null);
+    saveMutation.mutate(
+      { site: normalizedSite, email: email.trim(), apiToken: apiToken.trim() },
+      {
+        onSuccess: (status) => {
+          const saved = status.sites.find((entry) => entry.host === normalizedSite);
+          if (saved && saved.status !== "authenticated") {
+            setError(saved.detail ?? `Jira didn't accept these credentials for ${normalizedSite}.`);
+            return;
+          }
+          setApiToken("");
+          onClose();
+        },
+        onError: (cause) => {
+          setError(cause instanceof Error ? cause.message : "Could not connect to Jira Cloud.");
+        },
+      },
+    );
+  };
+
+  return (
+    <form onSubmit={handleSubmit} className="flex min-h-0 flex-1 flex-col">
+      <DialogPanel className="space-y-4">
+        <div className="space-y-1.5">
+          <Label htmlFor={siteId} className="text-xs font-medium text-foreground">
+            Jira Cloud site
+          </Label>
+          <Input
+            id={siteId}
+            size="sm"
+            className="font-mono text-xs"
+            value={site}
+            placeholder="acme.atlassian.net"
+            spellCheck={false}
+            autoComplete="off"
+            disabled={submitting || siteLocked}
+            onChange={(event) => {
+              setSite(event.target.value);
+              setError(null);
+            }}
+          />
+          {siteInvalid ? (
+            <p className="text-xs text-destructive-foreground">
+              Enter a site ending in .atlassian.net, such as acme.atlassian.net.
+            </p>
+          ) : (
+            <p className="text-xs text-muted-foreground">
+              The address you open Jira at. Only *.atlassian.net sites are supported.
+            </p>
+          )}
+        </div>
+
+        <div className="space-y-1.5">
+          <Label htmlFor={emailId} className="text-xs font-medium text-foreground">
+            Atlassian email
+          </Label>
+          <Input
+            id={emailId}
+            type="email"
+            size="sm"
+            className="text-xs"
+            value={email}
+            placeholder="you@company.com"
+            spellCheck={false}
+            autoComplete="off"
+            disabled={submitting}
+            onChange={(event) => {
+              setEmail(event.target.value);
+              setError(null);
+            }}
+          />
+        </div>
+
+        <div className="space-y-1.5">
+          <Label htmlFor={tokenId} className="text-xs font-medium text-foreground">
+            API token
+          </Label>
+          <Input
+            id={tokenId}
+            type="password"
+            size="sm"
+            className="font-mono text-xs"
+            value={apiToken}
+            placeholder="ATATT…"
+            spellCheck={false}
+            autoComplete="off"
+            disabled={submitting}
+            onChange={(event) => {
+              setApiToken(event.target.value);
+              setError(null);
+            }}
+          />
+          <p className="text-xs text-muted-foreground">
+            Create one in Atlassian account settings under Security. Classic tokens and tokens with
+            Jira scopes both work; Threadlines detects which kind you pasted.
+          </p>
+        </div>
+
+        {error ? (
+          <p role="alert" className="text-xs text-destructive-foreground">
+            {error}
+          </p>
+        ) : null}
+      </DialogPanel>
+      <DialogFooter>
+        <Button type="button" variant="outline" size="sm" disabled={submitting} onClick={onClose}>
+          Cancel
+        </Button>
+        <Button type="submit" size="sm" disabled={!canSubmit}>
+          {submitting ? "Verifying…" : "Verify and save"}
+        </Button>
+      </DialogFooter>
+    </form>
+  );
+}
+
+export function JiraCredentialsDialog({
+  open,
+  onOpenChange,
+  environmentId,
+  initialSite = "",
+  initialEmail = "",
+  isUpdating = false,
+}: {
+  readonly open: boolean;
+  readonly onOpenChange: (open: boolean) => void;
+  readonly environmentId: EnvironmentId;
+  readonly initialSite?: string;
+  readonly initialEmail?: string;
+  readonly isUpdating?: boolean;
+}) {
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogPopup className="max-w-md">
+        <DialogHeader>
+          <DialogTitle>
+            {isUpdating ? "Update Jira Cloud credentials" : "Connect Jira Cloud"}
+          </DialogTitle>
+          <DialogDescription>
+            Credentials are checked against your Jira site and stored privately on this server.
+          </DialogDescription>
+        </DialogHeader>
+        {open ? (
+          <JiraCredentialsForm
+            onClose={() => onOpenChange(false)}
+            environmentId={environmentId}
+            initialSite={initialSite}
+            initialEmail={initialEmail}
+            siteLocked={isUpdating && initialSite.length > 0}
           />
         ) : null}
       </DialogPopup>

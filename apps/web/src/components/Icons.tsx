@@ -190,6 +190,53 @@ export const AzureDevOpsIcon: Icon = (props) => {
   );
 };
 
+export const JiraIcon: Icon = (props) => {
+  const id = useId().replaceAll(":", "");
+  const gradientA = `${id}-jira-a`;
+  const gradientB = `${id}-jira-b`;
+
+  return (
+    <svg {...props} viewBox="0 0 24 24">
+      <defs>
+        <linearGradient
+          id={gradientA}
+          x1="13.7"
+          y1="5.9"
+          x2="9.1"
+          y2="10.6"
+          gradientUnits="userSpaceOnUse"
+        >
+          <stop offset="0.18" stopColor="#0052CC" />
+          <stop offset="1" stopColor="#2684FF" />
+        </linearGradient>
+        <linearGradient
+          id={gradientB}
+          x1="7.9"
+          y1="11.7"
+          x2="3.3"
+          y2="16.4"
+          gradientUnits="userSpaceOnUse"
+        >
+          <stop offset="0.18" stopColor="#0052CC" />
+          <stop offset="1" stopColor="#2684FF" />
+        </linearGradient>
+      </defs>
+      <path
+        fill="#2684FF"
+        d="M23.013 0H11.455a5.215 5.215 0 0 0 5.215 5.215h2.129v2.057A5.215 5.215 0 0 0 24 12.483V1.005A1.001 1.001 0 0 0 23.013 0Z"
+      />
+      <path
+        fill={`url(#${gradientA})`}
+        d="M17.294 5.757H5.736a5.215 5.215 0 0 0 5.215 5.214h2.129v2.058a5.218 5.218 0 0 0 5.215 5.214V6.758a1.001 1.001 0 0 0-1.001-1.001Z"
+      />
+      <path
+        fill={`url(#${gradientB})`}
+        d="M11.571 11.513H0a5.218 5.218 0 0 0 5.232 5.215h2.13v2.057A5.215 5.215 0 0 0 12.575 24V12.518a1.005 1.005 0 0 0-1.005-1.005Z"
+      />
+    </svg>
+  );
+};
+
 export const BitbucketIcon: Icon = (props) => {
   const id = useId().replaceAll(":", "");
   const gradientId = `${id}-bitbucket-a`;

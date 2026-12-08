@@ -57,6 +57,10 @@ describe("app places", () => {
     expect(placeIdFromHref("threadlines-place:threads.codexSuggestions")).toBe(
       "providers.codexSuggestions",
     );
+    expect(placeRoute("issues")).toEqual({ to: "/issues" });
+    expect(placePathLabel("sourceControl.issueTrackers")).toBe(
+      "Settings › Source Control › Issue trackers",
+    );
     expect(placeIdFromHref("threadlines-place:nowhere.atAll")).toBeNull();
     expect(placeIdFromHref("https://example.com")).toBeNull();
   });
