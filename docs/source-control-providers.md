@@ -1,99 +1,74 @@
-# Source Control Integrations
+# Source control providers
 
-Threadlines connects directly to your Git hosting provider so you can create pull requests, review code, and manage repositories without leaving your editor. Work stays in flow—no more jumping between browser tabs and terminal windows.
+Threadlines connects to Git hosting providers from the machine running the Threadlines server. You can browse and clone repositories, publish local repositories, open and review pull requests, and manage host credentials, per-project settings, and agent Git rules from **Settings > Source Control** or a connected computer's **Fleet** page.
 
-## Supported Providers
+## Supported hosts
 
-Threadlines works with the platforms your team already uses:
+| Host                                                                        | Browse, clone, publish | PR / MR preview & templates    | PR review & diffs                                            | PR linking & auto-fix | Auth method                                |
+| --------------------------------------------------------------------------- | ---------------------- | ------------------------------ | ------------------------------------------------------------ | --------------------- | ------------------------------------------ |
+| **GitHub** (`github.com` and GitHub Enterprise Server)                      | Yes                    | Yes                            | Full review, inline diffs, synced viewed files               | Yes                   | `gh` CLI (in-app browser or token, or CLI) |
+| **GitLab** (`gitlab.com` and self-hosted GitLab)                            | Yes                    | Yes                            | Full review, inline diffs, local viewed files                | Yes                   | `glab` CLI (in-app token or CLI)           |
+| **Bitbucket Cloud** (`bitbucket.org`)                                       | Yes                    | Preview & Draft (no templates) | Full review, inline diffs, local viewed files                | No                    | In-app credentials or server env vars      |
+| **Azure DevOps** (`dev.azure.com`, `visualstudio.com`, `ssh.dev.azure.com`) | Yes                    | Yes                            | PR details, actions, conversation comments (no inline diffs) | No                    | `az` CLI + `azure-devops` extension        |
 
-- **GitHub** – Pull requests, repository creation, and clone integration
-- **GitLab** – Merge requests, repository publishing, and hosted clones
-- **Bitbucket** – Pull request workflows (via API token authentication)
-- **Azure DevOps** – Pull request support for Microsoft-hosted repositories
+PR identities include provider, canonical hostname, repository, and number, so identically named repositories on `github.com` and a GitHub Enterprise Server host (or `gitlab.com` and self-hosted GitLab) stay separate.
 
-## What You Can Do
+## Signing in to hosts
 
-### Start Projects from Anywhere
+Open **Settings > Source Control** to see installed tools, active accounts, and missing prerequisites. **GitHub** is always listed directly; other hosts that are not signed in, saved, or detected via an installed CLI sit under **Other providers**. Use the refresh button in the **Version control** header to rescan after installing a CLI or changing credentials in a terminal.
 
-**Clone repositories directly**
+### GitHub and GitHub Enterprise Server
 
-- Open the Command Palette (`Cmd/Ctrl + K`) → **Add Project**
-- Choose **GitHub repository**, **GitLab repository**, **Bitbucket repository**, **Azure DevOps repository**, or paste any **Git URL**
-- Enter the repository path (`owner/repo`, `group/project`, `workspace/repository`, or `project/repository`) or a full Git URL, pick a destination, and start coding
-
-**Publish local projects to the cloud**
-
-- Have a local Git repository without a remote?
-- Use the **Publish Repository** action to create a new hosted repository (GitHub, GitLab, Bitbucket, or Azure DevOps), add it as your origin remote, and push—all in one flow
-- Perfect for turning a weekend prototype into a real project
-
-### Manage Code Reviews Without Context Switching
-
-**Create pull requests while you work**
-
-- Push a branch and create a pull request from the Git panel
-- Threadlines can suggest titles and descriptions based on your commits
-- Supports GitHub Pull Requests, GitLab Merge Requests, and Bitbucket Pull Requests
-
-**Stay on top of open reviews**
-
-- See if your current branch already has an open PR/MR
-- Open the review directly in your browser with one click
-- Check out a teammate's branch to review code locally
-
-### Know Your Setup at a Glance
-
-The **Source Control settings** page shows you exactly what's connected:
-
-- ✅ Which providers are authenticated and ready
-- ⚠️ What's missing and how to fix it
-- 👤 Which account is signed in (when available)
-
-Run a quick **Rescan** after setting up a new machine or changing credentials.
-
-## Getting Started
-
-### For GitHub (Recommended for most users)
-
-1. Install the GitHub CLI on the machine running Threadlines:
+1. Install the GitHub CLI on the server machine:
    ```bash
    brew install gh
    ```
-2. Sign in:
-   ```bash
-   gh auth login
-   ```
-3. Open **Settings → Source Control** in Threadlines and verify GitHub shows as authenticated
+2. Open **Settings > Source Control**, find **GitHub**, and sign in with a browser device code, or click **Other host** (or **Add host**) to sign in with a personal access token or connect a GitHub Enterprise Server hostname.
+3. Each configured host and account appears under **GitHub** with a **Sign out** button (accounts authenticated through environment variables such as `GH_TOKEN` are marked `Environment` and do not show **Sign out**).
 
-That's it—you can now clone, publish, and create pull requests.
+You can also run `gh auth login` (or `gh auth login --hostname <host>`) or `gh auth switch` directly in a terminal on the server, then rescan in Settings.
 
-### For GitLab
+### GitLab Cloud and self-hosted GitLab
 
-1. Install the GitLab CLI:
+1. Install the GitLab CLI on the server machine:
    ```bash
    brew install glab
    ```
-2. Authenticate:
-   ```bash
-   glab auth login
-   ```
-3. Check **Settings → Source Control** to confirm the connection
+2. Open **Settings > Source Control**, find **GitLab**, click **Sign in** (or **Add host**), enter `gitlab.com` or your self-hosted hostname, and paste a personal access token with `api` scope (use `read_api` only for read-only repository browsing and merge request viewing; creating merge requests and publishing repositories require `api`).
+3. Threadlines verifies the token before updating `glab` so an invalid token does not replace a working sign-in. You can add multiple hosts and sign out per host from Settings (environment-variable tokens do not show **Sign out**).
 
-### For Bitbucket
+CLI sign-in via `glab auth login` on the server also works.
 
-Bitbucket uses API tokens instead of a CLI tool:
+### Bitbucket Cloud
 
-1. Create an API token in your Atlassian account with read/write access to pull requests and repositories
-2. Add these environment variables to the environment running Threadlines:
-   ```bash
-   export THREADLINES_BITBUCKET_EMAIL="you@example.com"
-   export THREADLINES_BITBUCKET_API_TOKEN="your-token"
-   ```
-3. Restart Threadlines and verify the connection in **Source Control settings**
+Bitbucket Cloud uses the Bitbucket REST API directly and does not require a CLI tool.
 
-### For Azure DevOps
+**In-app setup (recommended):**
 
-1. Install Azure CLI:
+1. Open **Settings > Source Control** and click **Configure** on **Bitbucket** (or **Update** if already connected).
+2. Choose either **API token** (your Atlassian account email plus a Bitbucket API token with pull request and repository scopes) or **Access token** (a workspace or repository access token; if a repository access token cannot list workspaces, enter a private `workspace/repo` slug so Threadlines can verify it).
+3. Threadlines verifies the credentials and stores them in the server's secret store. Use **Disconnect** on the same row to remove them.
+
+**Headless server environment variables:**
+
+Set these variables in the server environment instead of using the in-app form:
+
+```bash
+export THREADLINES_BITBUCKET_EMAIL="you@example.com"
+export THREADLINES_BITBUCKET_API_TOKEN="your-token"
+```
+
+Or use a workspace or repository access token:
+
+```bash
+export THREADLINES_BITBUCKET_ACCESS_TOKEN="your-access-token"
+```
+
+Set `THREADLINES_BITBUCKET_API_BASE_URL` only if you route API requests through a custom endpoint. When `THREADLINES_BITBUCKET_ACCESS_TOKEN`, or both `THREADLINES_BITBUCKET_EMAIL` and `THREADLINES_BITBUCKET_API_TOKEN`, are set in the server environment, they take precedence over saved credentials and cannot be modified from Settings. Setting `THREADLINES_BITBUCKET_API_BASE_URL` alone still lets you manage credentials in Settings.
+
+### Azure DevOps
+
+1. Install the Azure CLI on the server machine:
    ```bash
    brew install azure-cli
    ```
@@ -101,27 +76,54 @@ Bitbucket uses API tokens instead of a CLI tool:
    ```bash
    az extension add --name azure-devops
    ```
-3. Sign in:
+3. Sign in on the server:
    ```bash
    az login
    ```
+   If your organization requires a PAT, run `az devops login` as well.
+4. Rescan in **Settings > Source Control** to verify the connection.
 
----
+## Day-to-day workflows
 
-## Requirements & Troubleshooting
+- **Add or publish projects.** Open the command palette (`Cmd/Ctrl + K`) and run **Add Project** to browse repositories on any connected host, clone by slug or URL, or paste any Git URL. For a local Git repository without a remote, use **Publish Repository** to create the hosted repository, add `origin`, and push.
+- **Create pull requests with a preview.** **New PR** in the Source tab opens a preview dialog before pushing or creating the request. You can edit the generated title and body, pick from repository templates (`.github/`, `.gitlab/merge_request_templates/`, or `.azuredevops/pull_request_template.md`), confirm the target branch, and toggle **Draft** (remembered per repository). **Repository conventions** writing style samples recent merged PRs or MRs across all four hosts.
+- **Review code.** Open the **Pull Requests** view to browse and review PRs across projects. Use **Review changes** or right-click a commit in the Source tab to start a review thread with any enabled provider and model, or set a standing reviewer under **Default code review agent**.
 
-**Git is required** – Threadlines uses Git for all local operations. Ensure `git` is installed on your server.
+## Per-project overrides and Fleet management
 
-**Server-side setup** – Authentication happens on the machine running Threadlines (the server), not your local browser. If you're using a hosted or team instance, your administrator may have already configured providers.
+- **Per-project overrides.** Use the scope picker at the top of **Settings > Source Control** to switch from computer defaults to an individual project. Projects inherit computer defaults for commits, branch naming, worktree base branch, PR automation, writing style, and Agent Git rules until you override a field. Reset individual overrides or click **Reset all** to inherit everything again.
+- **Fleet computers.** When multiple computers are connected, the same scope picker lets you inspect and edit tools, host sign-ins, computer defaults, and per-project overrides for any connected computer. Each computer's **Fleet** page also shows its Source Control status, sign-ins, and computer defaults. Offline or syncing computers stay read-only until connected with a current settings snapshot.
 
-**Common issues:**
+## Agent Git rules
 
-- **Provider shows "Not authenticated"** – Run the login command for that provider (e.g., `gh auth login`) in a terminal on the server, then rescan in Settings
-- **Bitbucket not connecting** – Double-check your environment variables are set in the correct shell profile and the server was restarted
-- **Can't push to a remote** – Verify your Git remote URL matches the provider you've authenticated with (SSH vs HTTPS remotes may need different credentials)
+**Settings > Source Control > Agent Git rules** restricts what agents can run for commits, pushes, pull requests, force-pushes, and AI co-author trailers. You can set computer defaults and per-project overrides. **Agent commits**, **Agent pushes**, **Agent pull requests**, and **Agent force-pushes** can each be blocked per run scope:
 
-**Need more help?** Check your provider's CLI documentation:
+- **Interactive chats** (normal threads you chat in)
+- **Child threads** (spawned agent threads)
+- **`/goal` runs** (autonomous goal loops)
+- **Scheduled tasks** (timed or event-triggered tasks)
+
+**Block AI co-author trailers** is a single switch that applies across all agent runs for that computer or project.
+
+When scopes overlap, such as a `/goal` inside a child thread, any matching block applies. Rules never block your own buttons in the Source tab, and PR auto-fix runs follow the thread's active rules.
+
+Enforcement boundaries depend on the agent runtime:
+
+- **Claude Code and Pi** enforce direct visible commands in tool hooks across all access levels. Claude Code also disables its native attribution settings when AI co-author trailers are blocked.
+- **Codex, OpenCode, and ACP agents** enforce rules when asking Threadlines for command approval. Commands that bypass approval (such as Full access or existing session grants) are not intercepted by hooks.
+- **All providers** receive the active rules in turn instructions.
+- Indirect shell scripts and external body files (such as `--body-file`) are not statically inspected.
+
+## Requirements and troubleshooting
+
+- **Git is required.** Threadlines uses `git` on the server machine for all local repository and worktree operations. Set a custom executable path under **Git binary path** in **Settings > Source Control** if `git` is not on the server's `PATH`.
+- **Server-side authentication.** Credentials live on each computer running the Threadlines server, not in the browser or phone app.
+- **Provider shows "Not authenticated".** Sign in from **Settings > Source Control** (or run `gh auth login`, `glab auth login`, or `az login` on the server) and rescan in Settings.
+- **Bitbucket button is disabled or shows environment-managed credentials.** Update or unset `THREADLINES_BITBUCKET_ACCESS_TOKEN` (or `THREADLINES_BITBUCKET_EMAIL` and `THREADLINES_BITBUCKET_API_TOKEN`) on the server and restart Threadlines if you want to manage Bitbucket credentials in Settings instead.
+- **Cannot push or clone over the expected protocol.** Check **Preferred remote protocol** (`Match host CLI`, `SSH`, or `HTTPS`) in **Settings > Source Control** and verify that your SSH key or HTTPS credential helper is configured on the server.
+
+Provider CLI documentation:
 
 - [GitHub CLI](https://cli.github.com/)
 - [GitLab CLI](https://gitlab.com/gitlab-org/cli)
-- [Azure CLI](https://docs.microsoft.com/en-us/cli/azure/)
+- [Azure CLI](https://learn.microsoft.com/en-us/cli/azure/)
