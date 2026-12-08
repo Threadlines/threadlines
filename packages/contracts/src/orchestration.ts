@@ -2724,6 +2724,11 @@ export const OrchestrationAgentRequest = Schema.Struct({
    * as a reply message, like an invite's review.
    */
   replyAsMessage: Schema.optional(Schema.Boolean),
+  /**
+   * Blocking asks and reviews: when the caller's tool-call wait expires and
+   * falls back to async message delivery.
+   */
+  waitDeadlineAt: Schema.optional(IsoDateTime),
   createdAt: IsoDateTime,
 });
 export type OrchestrationAgentRequest = typeof OrchestrationAgentRequest.Type;
@@ -5492,6 +5497,8 @@ const ThreadAgentRequestSubmitCommand = Schema.Struct({
   batchId: Schema.optional(RoomAgentBatchId),
   /** Reviews and invites: what the reviewer gets besides the request. */
   reviewInput: Schema.optional(RoomReviewInput),
+  /** Blocking asks and reviews: when the caller's tool-call wait expires. */
+  waitDeadlineAt: Schema.optional(IsoDateTime),
   /**
    * Invites: the agent asked for, recorded as a guest in the same step (its
    * id is `to`), and the invite as the user sees it. With `autoChoice` (the

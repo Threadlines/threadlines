@@ -607,4 +607,65 @@ describe("buildRoomCatchUp", () => {
     expect(catchUp?.note).toContain("[Attached: logs.txt]");
     expect(catchUp?.note).not.toContain("without additional text");
   });
+
+  it("includes live wait window and audience for agent side asks, and omits timeout for user asks", () => {
+    const q = message("q1", "user", "Check the cache", astraId);
+
+    const waiting = buildRoomCatchUp({
+      thread: thread([q]),
+      participantId: astraId,
+      messageId: q.id,
+      cursor: null,
+      lane: "side",
+      askedBy: null,
+      callerWait: { kind: "waiting", remainingSeconds: 1_500 },
+    });
+    expect(waiting?.note).toContain("waits up to 25 minutes for your reply");
+    expect(waiting?.note).toContain("is visible in the room");
+
+    const flooredMinute = buildRoomCatchUp({
+      thread: thread([q]),
+      participantId: astraId,
+      messageId: q.id,
+      cursor: null,
+      lane: "side",
+      askedBy: null,
+      callerWait: { kind: "waiting", remainingSeconds: 61 },
+    });
+    expect(flooredMinute?.note).toContain("waits up to 1 minute for your reply");
+
+    const shortWait = buildRoomCatchUp({
+      thread: thread([q]),
+      participantId: astraId,
+      messageId: q.id,
+      cursor: null,
+      lane: "side",
+      askedBy: null,
+      callerWait: { kind: "waiting", remainingSeconds: 55 },
+    });
+    expect(shortWait?.note).toContain("waits up to 55 seconds for your reply");
+
+    const detached = buildRoomCatchUp({
+      thread: thread([q]),
+      participantId: astraId,
+      messageId: q.id,
+      cursor: null,
+      lane: "side",
+      askedBy: null,
+      callerWait: { kind: "async" },
+    });
+    expect(detached?.note).toContain("is no longer waiting on this call");
+    expect(detached?.note).toContain("arrives as a message when you finish");
+
+    const userAsked = buildRoomCatchUp({
+      thread: thread([q]),
+      participantId: astraId,
+      messageId: q.id,
+      cursor: null,
+      lane: "side",
+      workingParticipantId: null,
+    });
+    expect(userAsked?.note).not.toContain("waits up to");
+    expect(userAsked?.note).not.toContain("no longer waiting");
+  });
 });
