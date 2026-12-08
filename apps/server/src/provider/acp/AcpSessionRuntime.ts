@@ -95,6 +95,12 @@ export interface AcpSpawnInput {
   readonly onSpawned?: (pid: number) => Effect.Effect<void>;
 }
 
+export interface AcpSessionSetup {
+  readonly meta?: Readonly<Record<string, Schema.Json>>;
+  readonly additionalDirectories?: ReadonlyArray<string>;
+  readonly systemPromptApplied?: boolean;
+}
+
 export interface AcpSessionRuntimeOptions {
   readonly spawn: AcpSpawnInput;
   readonly cwd: string;
@@ -164,21 +170,15 @@ export interface AcpSessionRuntimeOptions {
   /** Skip `session/close` during scope teardown (see `AcpProviderDescriptor.skipCloseSessionOnTeardown`). */
   readonly skipCloseSessionOnTeardown?: boolean;
   /**
-   * Builds per-session `_meta` (e.g. `systemPrompt.append`) and `additionalDirectories`
-   * once `initialize` capabilities and attached MCP servers are known, right before
-   * `session/new`, `session/load`, or `session/resume`.
+   * Builds per-session `_meta` (e.g. `systemPrompt.append`, `eagerMcpServers`) and
+   * `additionalDirectories` once `initialize` capabilities and attached MCP servers
+   * are known, right before `session/new`, `session/fork`, `session/load`, or `session/resume`.
    */
   readonly resolveSessionSetup?: (context: {
     readonly initializeResult: EffectAcpSchema.InitializeResponse;
     readonly attachedMcpServerNames: ReadonlySet<string>;
     readonly supportsAdditionalDirectories: boolean;
-  }) =>
-    | {
-        readonly meta?: Readonly<Record<string, Schema.Json>>;
-        readonly additionalDirectories?: ReadonlyArray<string>;
-        readonly systemPromptApplied?: boolean;
-      }
-    | undefined;
+  }) => Effect.Effect<AcpSessionSetup | undefined>;
   /** Each line the agent writes to stderr (see `AcpClientOptions.onStderrLine`). */
   readonly onStderrLine?: (line: string) => Effect.Effect<void, never>;
   /**
@@ -1220,11 +1220,13 @@ const makeAcpSessionRuntime = (
           initializeResult.agentCapabilities?.sessionCapabilities?.additionalDirectories !==
             undefined &&
           initializeResult.agentCapabilities?.sessionCapabilities?.additionalDirectories !== null;
-        const sessionSetup = effectiveResolveSessionSetup?.({
-          initializeResult,
-          attachedMcpServerNames: new Set(attachedMcpServerNames),
-          supportsAdditionalDirectories,
-        });
+        const sessionSetup = effectiveResolveSessionSetup
+          ? yield* effectiveResolveSessionSetup({
+              initializeResult,
+              attachedMcpServerNames: new Set(attachedMcpServerNames),
+              supportsAdditionalDirectories,
+            })
+          : undefined;
         const sessionMeta =
           sessionSetup?.meta !== undefined && Object.keys(sessionSetup.meta).length > 0
             ? { ...sessionSetup.meta }

@@ -27,6 +27,7 @@ import {
   antigravityAgentProblem,
   antigravityModelsFromCatalog,
   antigravityModelsFromChoices,
+  antigravitySupportsNativeLazyMcp,
   antigravitySupportsSystemPromptAppend,
   extractAntigravityElicitationForm,
   foldAntigravityOrchestratorModels,
@@ -980,6 +981,52 @@ describe("Antigravity audit improvements", () => {
       pause: false,
       tokenBudget: false,
       progress: "tokens",
+    });
+  });
+
+  it("enables native lazy MCP, drops compact dispatch, and builds eagerMcpServers only on Antigravity 1.5.26+", () => {
+    const initWithVersion = (version?: string): EffectAcpSchema.InitializeResponse => ({
+      protocolVersion: 1,
+      ...(version !== undefined ? { agentInfo: { name: "agy", version } } : {}),
+      agentCapabilities: {},
+    });
+
+    expect(antigravitySupportsNativeLazyMcp(initWithVersion("1.5.24"))).toBe(false);
+    expect(antigravitySupportsNativeLazyMcp(initWithVersion("1.5.25"))).toBe(false);
+    expect(antigravitySupportsNativeLazyMcp(initWithVersion("1.5.26-rc1"))).toBe(false);
+    expect(antigravitySupportsNativeLazyMcp(initWithVersion("1.5.26"))).toBe(true);
+    expect(antigravitySupportsNativeLazyMcp(initWithVersion("v1.5.26"))).toBe(true);
+    expect(antigravitySupportsNativeLazyMcp(initWithVersion("1.5.27"))).toBe(true);
+    expect(antigravitySupportsNativeLazyMcp(initWithVersion("1.6.0"))).toBe(true);
+    expect(antigravitySupportsNativeLazyMcp(initWithVersion(undefined))).toBe(false);
+
+    const descriptor = makeAntigravityDescriptor({
+      paths: {
+        profileDir: "/tmp/antigravity-profile",
+        tempRoot: "/tmp/antigravity-temp",
+      },
+      runtime: undefined,
+      releases: undefined,
+      signIn: { method: "oauth-personal", project: "", location: "", key: "" },
+    });
+
+    const compactFn = descriptor.compactDeferredMcpTools;
+    expect(typeof compactFn).toBe("function");
+    if (typeof compactFn === "function") {
+      expect(compactFn(initWithVersion("1.5.25"))).toBe(true);
+      expect(compactFn(initWithVersion(undefined))).toBe(true);
+      expect(compactFn(initWithVersion("1.5.26"))).toBe(false);
+      expect(compactFn(initWithVersion("1.5.27"))).toBe(false);
+    }
+
+    expect(
+      descriptor.buildEagerMcpSessionMeta?.(initWithVersion("1.5.25"), ["supabase"]),
+    ).toBeUndefined();
+    expect(descriptor.buildEagerMcpSessionMeta?.(initWithVersion("1.5.26"), [])).toBeUndefined();
+    expect(
+      descriptor.buildEagerMcpSessionMeta?.(initWithVersion("1.5.26"), ["linear", "supabase"]),
+    ).toEqual({
+      antigravity: { eagerMcpServers: ["linear", "supabase"] },
     });
   });
 

@@ -581,6 +581,12 @@ export interface AcpLaunch {
    */
   readonly preloadedMcpServerNames?: ReadonlySet<string>;
   /**
+   * Suppresses account/profile-configured MCP servers for isolated tool-free
+   * launches (for example prompt suggestions) so the child process does not
+   * spawn or expose user MCP servers.
+   */
+  readonly disableAllMcpServers?: boolean;
+  /**
    * Threadlines' session-scoped loopback MCP elicitation endpoint and bearer
    * credential so providers whose ACP bridge drops MCP elicitations can route
    * them directly into the thread's composer UI.
@@ -881,9 +887,23 @@ export interface AcpProviderDescriptor<Settings extends AcpProviderSettings> {
    * `pages` MCP servers behind per-endpoint `tool_help` and `tool_call`
    * dispatchers for normal sessions. Useful when the provider forces every
    * dynamic ACP `session/new` MCP tool eager against a shared token cap
-   * (Antigravity's 20,000-token `customization_token_budget`).
+   * (Antigravity 1.5.24-1.5.25's 20,000-token `customization_token_budget`).
+   * May inspect `initializeResult` to disable compact dispatch on newer CLIs
+   * that support native lazy MCP loading.
    */
-  readonly compactDeferredMcpTools?: boolean;
+  readonly compactDeferredMcpTools?:
+    | boolean
+    | ((initializeResult: EffectAcpSchema.InitializeResponse) => boolean);
+  /**
+   * Returns session setup `_meta` entries requesting eager tool loading for
+   * attached user-managed MCP servers (`resolveSessionMcpServers`), or
+   * `undefined` when unsupported or unnecessary for `initializeResult`
+   * (Antigravity 1.5.26+ `_meta.antigravity.eagerMcpServers`).
+   */
+  readonly buildEagerMcpSessionMeta?: (
+    initializeResult: EffectAcpSchema.InitializeResponse,
+    eagerMcpServerNames: ReadonlyArray<string>,
+  ) => Readonly<Record<string, Schema.Json>> | undefined;
   /**
    * Resuming a saved session (`session/resume` / `session/load`) only stays in
    * the requested checkout when its `cwd` matches the saved session's `cwd`.

@@ -1,22 +1,21 @@
 /**
- * Which Threadlines tools Claude Code holds in its prompt from the first turn,
- * and which it looks up when it needs them.
+ * Which Threadlines tools hold their schemas in the prompt from the first turn,
+ * and which stay on demand until the model looks them up.
  *
  * Every tool definition in the prompt is sent with every request of every
  * thread. All of them together were about 24,000 tokens, most of it for tools
- * a thread rarely calls (scheduling, themes, starting other threads). Claude
- * Code can keep a tool out of the prompt and list only its name; the model
- * then loads the definition with ToolSearch before its first call. A tool
- * marked here is loaded that way. An unmarked tool stays in the prompt.
+ * a thread rarely calls (scheduling, themes, starting other threads).
  *
- * Threadlines' servers stay `alwaysLoad` in the Claude session's config, so
- * Claude Code still waits for them before the first turn and the unmarked
- * tools are there when it starts; the mark is the exception the SDK documents
- * for a tool "the server itself lists with _meta anthropic/alwaysLoad set to
- * false". A Claude Code too old to know the mark loads every tool, as before.
- * Other providers ignore it.
+ * Providers differ in their defaults, so each tool declares its loading mode:
+ * - Claude Code keeps tools on `alwaysLoad` servers up front unless the server
+ *   marks a tool with `_meta: { "anthropic/alwaysLoad": false }` (`loadedOnDemand`).
+ * - Antigravity CLI 1.5.26+ loads ACP client-configured MCP tools lazily by
+ *   default unless the server marks a tool with `_meta: { "antigravity/alwaysLoad": true }`
+ *   (`loadedUpFront`).
  *
- * Keep a tool unmarked when a model that cannot see it does the wrong thing
+ * Older Claude Code and other providers ignore unknown `_meta` keys.
+ *
+ * Keep a tool up front when a model that cannot see it does the wrong thing
  * instead of looking for it (the browser's entry tools, `show_page`,
  * `ask_user_to_run`, `room_ask`), or when a locked-down side answer needs it:
  * a side answer has no ToolSearch (`room_history`, `room_diff`, `app_guide`).
@@ -30,9 +29,16 @@ import { Tool } from "effect/ai";
 /** The `_meta` key Claude Code reads to keep a tool in or out of the prompt. */
 export const CLAUDE_ALWAYS_LOAD_META_KEY = "anthropic/alwaysLoad";
 
-/** Marks a tool Claude Code loads when the model looks it up, not up front. */
+/** The `_meta` key Antigravity CLI 1.5.26+ reads to load a tool eagerly instead of lazily. */
+export const ANTIGRAVITY_ALWAYS_LOAD_META_KEY = "antigravity/alwaysLoad";
+
+/** Marks a tool loaded when the model looks it up, not up front. */
 export const loadedOnDemand = <T extends Tool.Any>(tool: T): T =>
   tool.annotate(Tool.Meta, { [CLAUDE_ALWAYS_LOAD_META_KEY]: false }) as T;
+
+/** Marks an up-front tool eager for providers whose MCP tools default to lazy (Antigravity 1.5.26+). */
+export const loadedUpFront = <T extends Tool.Any>(tool: T): T =>
+  tool.annotate(Tool.Meta, { [ANTIGRAVITY_ALWAYS_LOAD_META_KEY]: true }) as T;
 
 /**
  * The `_meta` of a tool, for a server that registers it by hand. A toolkit
@@ -41,7 +47,7 @@ export const loadedOnDemand = <T extends Tool.Any>(tool: T): T =>
 export const toolMeta = (tool: Tool.Any): Record<string, unknown> | undefined =>
   Context.getOrUndefined(tool.annotations, Tool.Meta);
 
-/** Whether Claude Code holds this tool in its prompt from the first turn. */
+/** Whether this tool is held in the prompt from the first turn. */
 export const isLoadedUpFront = (tool: Tool.Any): boolean =>
   toolMeta(tool)?.[CLAUDE_ALWAYS_LOAD_META_KEY] !== false;
 

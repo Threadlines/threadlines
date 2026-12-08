@@ -63,6 +63,8 @@ import type * as EffectAcpSchema from "effect-acp/schema";
 import {
   ANTIGRAVITY_MIN_VERSION,
   antigravityLaunchArgs,
+  antigravityMeetsVersionFloor,
+  antigravitySupportsNativeLazyMcpVersion,
   type AntigravityPlatformRelease,
 } from "../antigravity/AntigravityRelease.ts";
 import type { AntigravityReleaseSource } from "../antigravity/AntigravityReleaseSource.ts";
@@ -317,22 +319,18 @@ export const ANTIGRAVITY_THREAD_GOALS: AcpThreadGoals = {
 };
 
 export function meetsAntigravityMinimum(version: string): boolean | undefined {
-  const parse = (value: string) => {
-    const match = /^v?(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$/u.exec(
-      value.trim(),
-    );
-    return match
-      ? { core: [Number(match[1]), Number(match[2]), Number(match[3])], prerelease: !!match[4] }
-      : undefined;
-  };
-  const got = parse(version);
-  const floor = parse(ANTIGRAVITY_MIN_VERSION)!;
-  if (!got) return undefined;
-  for (let index = 0; index < 3; index += 1) {
-    const difference = got.core[index]! - floor.core[index]!;
-    if (difference !== 0) return difference > 0;
-  }
-  return !got.prerelease;
+  return antigravityMeetsVersionFloor(version, ANTIGRAVITY_MIN_VERSION);
+}
+
+/**
+ * Whether `initialize` belongs to Antigravity CLI 1.5.26+, which loads ACP
+ * client-configured MCP servers lazily by default and honors per-tool
+ * `_meta["antigravity/alwaysLoad"]` and session `_meta.antigravity.eagerMcpServers`.
+ */
+export function antigravitySupportsNativeLazyMcp(
+  response: Pick<EffectAcpSchema.InitializeResponse, "agentInfo">,
+): boolean {
+  return antigravitySupportsNativeLazyMcpVersion(response.agentInfo?.version);
 }
 
 /** Why an agent can't run sessions, by its `initialize` answer; undefined when it can. */
@@ -1589,49 +1587,65 @@ export function makeAntigravityDescriptor(
           platform,
           credentials: antigravityCredentialEnvironment(signIn, environment ?? process.env),
         });
-        const mcpRemotePolicy = yield* Effect.tryPromise({
-          try: () =>
-            resolveAntigravitySessionMcpRemotePolicy({
-              profileDir: paths.profileDir,
-              cwd,
-              runtimeEnv: sessionEnv,
-            }),
-          catch: spawnFailure,
-        });
-        const disableMcpServers = new Set<string>([
-          ...(launch?.preloadedMcpServerNames ?? []),
-          ...mcpRemotePolicy.unauthenticatedServerNames,
-        ]);
-        const effectiveProfileDir = yield* Effect.tryPromise({
-          try: () =>
-            materializeAntigravityProjectOverlay({
-              profileDir: paths.profileDir,
-              cwd,
-              targetDir: join(tempDir, "gemini-home"),
-              userHome,
-              platform,
-              ...(disableMcpServers.size > 0 ? { disableMcpServers } : {}),
-              ...(Object.keys(mcpRemotePolicy.mcpServerEnvOverrides).length > 0
-                ? { mcpServerEnvOverrides: mcpRemotePolicy.mcpServerEnvOverrides }
-                : {}),
-              ...(mcpRemotePolicy.baseMcpConfigDoc !== null
-                ? { baseMcpConfigSnapshot: mcpRemotePolicy.baseMcpConfigDoc }
-                : {}),
-              ...(mcpRemotePolicy.hasEnabledMcpRemoteServers ||
-              mcpRemotePolicy.hasEnabledStdioMcpServers
-                ? { forceMcpConfigOverlay: true }
-                : {}),
-              transformMcpServerEntry: (serverName, entry) =>
-                wrapAntigravityMcpConfigEntryWithElicitationProxy({
-                  serverName,
-                  entry,
-                  bridge: launch?.mcpElicitationBridge,
-                  runtimeEnv: sessionEnv,
-                  platform,
-                }),
-            }),
-          catch: spawnFailure,
-        });
+        const effectiveProfileDir =
+          launch?.disableAllMcpServers === true
+            ? yield* Effect.tryPromise({
+                try: () =>
+                  materializeAntigravityProjectOverlay({
+                    profileDir: paths.profileDir,
+                    cwd,
+                    targetDir: join(tempDir, "gemini-home"),
+                    userHome,
+                    platform,
+                    disableAllMcpServers: true,
+                  }),
+                catch: spawnFailure,
+              })
+            : yield* Effect.gen(function* () {
+                const mcpRemotePolicy = yield* Effect.tryPromise({
+                  try: () =>
+                    resolveAntigravitySessionMcpRemotePolicy({
+                      profileDir: paths.profileDir,
+                      cwd,
+                      runtimeEnv: sessionEnv,
+                    }),
+                  catch: spawnFailure,
+                });
+                const disableMcpServers = new Set<string>([
+                  ...(launch?.preloadedMcpServerNames ?? []),
+                  ...mcpRemotePolicy.unauthenticatedServerNames,
+                ]);
+                return yield* Effect.tryPromise({
+                  try: () =>
+                    materializeAntigravityProjectOverlay({
+                      profileDir: paths.profileDir,
+                      cwd,
+                      targetDir: join(tempDir, "gemini-home"),
+                      userHome,
+                      platform,
+                      ...(disableMcpServers.size > 0 ? { disableMcpServers } : {}),
+                      ...(Object.keys(mcpRemotePolicy.mcpServerEnvOverrides).length > 0
+                        ? { mcpServerEnvOverrides: mcpRemotePolicy.mcpServerEnvOverrides }
+                        : {}),
+                      ...(mcpRemotePolicy.baseMcpConfigDoc !== null
+                        ? { baseMcpConfigSnapshot: mcpRemotePolicy.baseMcpConfigDoc }
+                        : {}),
+                      ...(mcpRemotePolicy.hasEnabledMcpRemoteServers ||
+                      mcpRemotePolicy.hasEnabledStdioMcpServers
+                        ? { forceMcpConfigOverlay: true }
+                        : {}),
+                      transformMcpServerEntry: (serverName, entry) =>
+                        wrapAntigravityMcpConfigEntryWithElicitationProxy({
+                          serverName,
+                          entry,
+                          bridge: launch?.mcpElicitationBridge,
+                          runtimeEnv: sessionEnv,
+                          platform,
+                        }),
+                    }),
+                  catch: spawnFailure,
+                });
+              });
         sessionEnv.GEMINI_HOME = effectiveProfileDir;
         return {
           command: executable,
@@ -1665,9 +1679,9 @@ export function makeAntigravityDescriptor(
       : {}),
     agentModeFor: ({ runtimeMode, interactionMode, availableModeIds }) =>
       antigravityAgentMode(runtimeMode, interactionMode, availableModeIds),
-    // `agy acp` 1.5 accepts `type: "http"` MCP servers in `session/new` /
+    // `agy acp` 1.5.24-1.5.25 accepts `type: "http"` MCP servers in `session/new` /
     // `session/resume` / `session/load` while omitting `mcpCapabilities.http`
-    // in `initialize` (google-antigravity/antigravity-cli#1604).
+    // in `initialize` (google-antigravity/antigravity-cli#1604); 1.5.26+ advertises it.
     assumeHttpMcp: true,
     resolveSessionMcpServers: ({ cwd, environment, mcpElicitationBridge }) => {
       const sanitizedEnv = stripAntigravityAmbientEnv(environment ?? process.env);
@@ -1938,8 +1952,16 @@ export function makeAntigravityDescriptor(
       readMemberTranscript: (readInput) =>
         readAntigravitySwarmMemberTranscript(paths.profileDir, readInput),
     },
-    compactDeferredMcpTools: true,
+    // 1.5.26+ loads ACP client MCP tools lazily by default and honors
+    // `_meta["antigravity/alwaysLoad"]` per tool, so compact `tool_help` /
+    // `tool_call` wrapping is only needed on 1.5.24-1.5.25.
+    compactDeferredMcpTools: (initializeResult) =>
+      !antigravitySupportsNativeLazyMcp(initializeResult),
     resumeRequiresSameCwd: true,
+    buildEagerMcpSessionMeta: (initializeResult, eagerMcpServerNames) =>
+      antigravitySupportsNativeLazyMcp(initializeResult) && eagerMcpServerNames.length > 0
+        ? { antigravity: { eagerMcpServers: [...eagerMcpServerNames] } }
+        : undefined,
     systemPromptAppend: {
       previewPanelProvider: "antigravity",
       mcpToolPrefix: (serverName) => `mcp_${serverName}_`,

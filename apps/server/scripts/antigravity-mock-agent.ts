@@ -220,9 +220,10 @@ const program = Effect.gen(function* () {
   yield* agent.handleInitialize(() =>
     Effect.succeed({
       protocolVersion: 1,
-      agentInfo: { name: "agy", title: "Antigravity", version: "1.5.25" },
+      agentInfo: { name: "agy", title: "Antigravity", version: "1.5.26" },
       agentCapabilities: {
         loadSession: true,
+        mcpCapabilities: { http: true },
         sessionCapabilities:
           scenario === "swarm-records" ? { resume: {}, close: {} } : { resume: {} },
         promptCapabilities: { image: true, audio: true, embeddedContext: true },

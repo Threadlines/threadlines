@@ -102,7 +102,7 @@ import {
 import { buildGuideInstructions } from "../../mcp/guideTools.ts";
 import { mcpElicitationBroker, mcpElicitationEndpointUrl } from "../../mcp/McpElicitationBroker.ts";
 import { attachElicitationBridgeToStdioServer } from "./acpMcpElicitationProxy.ts";
-import { mcpSessionRegistry } from "../../mcp/McpSessionRegistry.ts";
+import { type McpCredential, mcpSessionRegistry } from "../../mcp/McpSessionRegistry.ts";
 import {
   ROOM_MCP_SERVER_NAME,
   roomEndpointGrant,
@@ -364,6 +364,50 @@ export function buildAcpSystemPromptAppend(input: {
       ];
   return parts.join("\n\n");
 }
+function isPlainJsonObject(value: unknown): value is Readonly<Record<string, Schema.Json>> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function mergeSessionMeta(
+  base: Readonly<Record<string, Schema.Json>> | undefined,
+  extra: Readonly<Record<string, Schema.Json>> | undefined,
+): Readonly<Record<string, Schema.Json>> | undefined {
+  if (base === undefined) return extra;
+  if (extra === undefined) return base;
+  const merged: Record<string, Schema.Json> = { ...base };
+  for (const [key, value] of Object.entries(extra)) {
+    const existing = merged[key];
+    merged[key] =
+      isPlainJsonObject(existing) && isPlainJsonObject(value)
+        ? (mergeSessionMeta(existing, value) as Schema.Json)
+        : value;
+  }
+  return merged;
+}
+
+function initialCompactDeferredMcpTools<Settings extends AcpProviderSettings>(
+  descriptor: AcpProviderDescriptor<Settings>,
+  lockdown: "side-answer" | "side-review" | undefined,
+): boolean {
+  if (lockdown !== undefined) return false;
+  return (
+    descriptor.compactDeferredMcpTools === true ||
+    typeof descriptor.compactDeferredMcpTools === "function"
+  );
+}
+
+function resolveCompactDeferredMcpTools<Settings extends AcpProviderSettings>(
+  descriptor: AcpProviderDescriptor<Settings>,
+  initializeResult: EffectAcpSchema.InitializeResponse,
+  lockdown: "side-answer" | "side-review" | undefined,
+): boolean {
+  if (lockdown !== undefined) return false;
+  if (typeof descriptor.compactDeferredMcpTools === "function") {
+    return descriptor.compactDeferredMcpTools(initializeResult);
+  }
+  return descriptor.compactDeferredMcpTools === true;
+}
+
 /** How long asking the agent where a prompt landed may take before it goes unanswered. */
 const ACP_HISTORY_POSITION_TIMEOUT = Duration.seconds(5);
 const ACP_PLAN_MODE_ALIASES = ["plan", "architect"];
@@ -412,6 +456,8 @@ export interface AcpAdapterOptions<Settings extends AcpProviderSettings> {
       readonly model: string | undefined;
       readonly messages: ReadonlyArray<PromptSuggestionMessage>;
     }) => Effect.Effect<string | undefined>;
+    /** Closes any warm suggestion process owned by this provider instance. */
+    readonly close?: Effect.Effect<void>;
   };
   /**
    * Optional gate held by every running session and standby process of this
@@ -1131,6 +1177,132 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
       });
       return { poolKey, spawnCwd };
     };
+    const makeResolveSessionSetup =
+      (setup: {
+        readonly threadId: ThreadId;
+        readonly credential: McpCredential | undefined;
+        readonly lockdown: "side-answer" | "side-review" | undefined;
+        readonly cwd: string;
+        readonly realCwd: string;
+        readonly sessionCwd: string;
+        readonly getPageAssets: () =>
+          | { readonly pageAssets: string; readonly sessionPageAssetsDir: string }
+          | undefined;
+        readonly roomGrant: { readonly attach: boolean; readonly guideOnly: boolean };
+        readonly roomToolsRequested: boolean;
+        readonly scheduleTools: boolean;
+        readonly runsInManagedWorktree: boolean;
+        readonly projectInstructions: string | undefined;
+        readonly legacyProjectBriefHash: string | undefined;
+        readonly preloadedMcpServerNames: ReadonlySet<string>;
+      }): NonNullable<AcpSessionRuntimeOptions["resolveSessionSetup"]> =>
+      ({ initializeResult, attachedMcpServerNames, supportsAdditionalDirectories }) =>
+        Effect.gen(function* () {
+          const compactDeferredTools = resolveCompactDeferredMcpTools(
+            descriptor,
+            initializeResult,
+            setup.lockdown,
+          );
+          if (setup.credential !== undefined && setup.lockdown === undefined) {
+            yield* mcpSessionRegistry.setCompactDeferredTools(
+              setup.threadId,
+              setup.credential.generation,
+              compactDeferredTools,
+            );
+          }
+          const resolvedPageAssets = setup.getPageAssets();
+          const pageAssets = resolvedPageAssets?.pageAssets;
+          const sessionPageAssetsDir = resolvedPageAssets?.sessionPageAssetsDir;
+          const browserAttached =
+            setup.lockdown === undefined &&
+            setup.credential !== undefined &&
+            attachedMcpServerNames.has(BROWSER_MCP_SERVER_NAME);
+          const pagesAttached =
+            setup.lockdown === undefined &&
+            setup.credential !== undefined &&
+            attachedMcpServerNames.has(PAGES_MCP_SERVER_NAME);
+          const commandsAttached =
+            setup.lockdown === undefined &&
+            setup.credential !== undefined &&
+            attachedMcpServerNames.has(COMMANDS_MCP_SERVER_NAME);
+          const deviceAttached =
+            setup.lockdown === undefined &&
+            setup.credential !== undefined &&
+            attachedMcpServerNames.has(DEVICE_MCP_SERVER_NAME);
+          const roomAttached =
+            setup.credential !== undefined && attachedMcpServerNames.has(ROOM_MCP_SERVER_NAME);
+          const additionalDirectories =
+            supportsAdditionalDirectories &&
+            pagesAttached &&
+            pageAssets !== undefined &&
+            sessionPageAssetsDir !== undefined &&
+            pageAssets !== setup.cwd &&
+            pageAssets !== setup.realCwd &&
+            sessionPageAssetsDir !== setup.sessionCwd
+              ? [sessionPageAssetsDir]
+              : undefined;
+          const attachedEagerMcpServerNames =
+            setup.lockdown === undefined
+              ? [...setup.preloadedMcpServerNames]
+                  .filter((name) => attachedMcpServerNames.has(name))
+                  .toSorted()
+              : [];
+          const eagerMcpMeta =
+            attachedEagerMcpServerNames.length > 0
+              ? descriptor.buildEagerMcpSessionMeta?.(initializeResult, attachedEagerMcpServerNames)
+              : undefined;
+          const systemPromptAppend = descriptor.systemPromptAppend;
+          const systemPromptMeta =
+            systemPromptAppend === undefined
+              ? undefined
+              : systemPromptAppend.buildSessionMeta(
+                  initializeResult,
+                  buildAcpSystemPromptAppend({
+                    lockdown: setup.lockdown !== undefined,
+                    ...(systemPromptAppend.previewPanelProvider !== undefined
+                      ? { previewPanelProvider: systemPromptAppend.previewPanelProvider }
+                      : {}),
+                    ...(systemPromptAppend.mcpToolPrefix !== undefined
+                      ? { mcpToolPrefix: systemPromptAppend.mcpToolPrefix }
+                      : {}),
+                    browserAttached,
+                    ...(pagesAttached && sessionPageAssetsDir !== undefined
+                      ? { pageAssetsDir: sessionPageAssetsDir }
+                      : {}),
+                    commandRequests: commandsAttached,
+                    deviceTools: deviceAttached,
+                    scheduleTools:
+                      setup.lockdown === undefined &&
+                      roomAttached &&
+                      setup.roomToolsRequested &&
+                      setup.scheduleTools,
+                    guide: setup.lockdown === undefined && roomAttached,
+                    ...(setup.roomGrant.guideOnly ? { roomGuideOnly: true } : {}),
+                    ...(compactDeferredTools ? { compactDeferredTools: true } : {}),
+                    managedWorktree: setup.runsInManagedWorktree,
+                    ...(setup.lockdown === undefined
+                      ? (() => {
+                          const sessionProjectInstructions = roomAttached
+                            ? setup.projectInstructions
+                            : withoutProjectNoteWriteInstruction(setup.projectInstructions);
+                          return sessionProjectInstructions !== undefined
+                            ? { projectInstructions: sessionProjectInstructions }
+                            : {};
+                        })()
+                      : {}),
+                    ...(setup.legacyProjectBriefHash !== undefined
+                      ? { legacyProjectBriefHash: setup.legacyProjectBriefHash }
+                      : {}),
+                  }),
+                );
+          const meta = mergeSessionMeta(systemPromptMeta, eagerMcpMeta);
+          return {
+            ...(meta !== undefined ? { meta } : {}),
+            ...(additionalDirectories ? { additionalDirectories } : {}),
+            systemPromptApplied: systemPromptMeta !== undefined,
+          };
+        });
+
     /**
      * Each agent session's turn history by its id, kept after the session
      * stops: a fork of it finds its boundary here.
@@ -2511,7 +2683,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                   ...(sideKind !== undefined ? { sideKind } : {}),
                   scheduledRun: lockdown === undefined && input.scheduledRunTools === true,
                   guideOnly: roomGrant.guideOnly,
-                  ...(descriptor.compactDeferredMcpTools === true && lockdown === undefined
+                  ...(initialCompactDeferredMcpTools(descriptor, lockdown)
                     ? { compactDeferredTools: true }
                     : {}),
                 })
@@ -2643,89 +2815,26 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                     initializeResult.agentCapabilities?.sessionCapabilities?.fork !== null;
                 }
               : undefined;
-          const resolveSessionSetup: NonNullable<
-            AcpSessionRuntimeOptions["resolveSessionSetup"]
-          > = ({ initializeResult, attachedMcpServerNames, supportsAdditionalDirectories }) => {
-            const browserAttached =
-              lockdown === undefined &&
-              credential !== undefined &&
-              attachedMcpServerNames.has(BROWSER_MCP_SERVER_NAME);
-            const pagesAttached =
-              lockdown === undefined &&
-              credential !== undefined &&
-              attachedMcpServerNames.has(PAGES_MCP_SERVER_NAME);
-            const commandsAttached =
-              lockdown === undefined &&
-              credential !== undefined &&
-              attachedMcpServerNames.has(COMMANDS_MCP_SERVER_NAME);
-            const deviceAttached =
-              lockdown === undefined &&
-              credential !== undefined &&
-              attachedMcpServerNames.has(DEVICE_MCP_SERVER_NAME);
-            const roomAttached =
-              credential !== undefined && attachedMcpServerNames.has(ROOM_MCP_SERVER_NAME);
-            const additionalDirectories =
-              supportsAdditionalDirectories &&
-              pagesAttached &&
-              pageAssets !== undefined &&
-              sessionPageAssetsDir !== undefined &&
-              pageAssets !== cwd &&
-              pageAssets !== realCwd &&
-              sessionPageAssetsDir !== sessionCwd
-                ? [sessionPageAssetsDir]
-                : undefined;
-            const systemPromptAppend = descriptor.systemPromptAppend;
-            if (systemPromptAppend === undefined) {
-              return {
-                ...(additionalDirectories ? { additionalDirectories } : {}),
-                systemPromptApplied: false,
-              };
-            }
-            const sessionProjectInstructions =
-              lockdown !== undefined
-                ? undefined
-                : roomAttached
-                  ? input.projectInstructions
-                  : withoutProjectNoteWriteInstruction(input.projectInstructions);
-            const legacyProjectBriefHash =
-              resumeSessionId !== undefined && !isFork ? resumed?.projectBriefHash : undefined;
-            const appendText = buildAcpSystemPromptAppend({
-              lockdown: lockdown !== undefined,
-              ...(systemPromptAppend.previewPanelProvider !== undefined
-                ? { previewPanelProvider: systemPromptAppend.previewPanelProvider }
-                : {}),
-              ...(systemPromptAppend.mcpToolPrefix !== undefined
-                ? { mcpToolPrefix: systemPromptAppend.mcpToolPrefix }
-                : {}),
-              browserAttached,
-              ...(pagesAttached && sessionPageAssetsDir !== undefined
-                ? { pageAssetsDir: sessionPageAssetsDir }
-                : {}),
-              commandRequests: commandsAttached,
-              deviceTools: deviceAttached,
-              scheduleTools:
-                lockdown === undefined &&
-                roomAttached &&
-                roomToolsRequested &&
-                input.scheduleTools === true,
-              guide: lockdown === undefined && roomAttached,
-              ...(roomGrant.guideOnly ? { roomGuideOnly: true } : {}),
-              ...(descriptor.compactDeferredMcpTools === true && lockdown === undefined
-                ? { compactDeferredTools: true }
-                : {}),
-              managedWorktree: runsInManagedWorktree,
-              ...(sessionProjectInstructions !== undefined
-                ? { projectInstructions: sessionProjectInstructions }
-                : {}),
-              ...(legacyProjectBriefHash !== undefined ? { legacyProjectBriefHash } : {}),
-            });
-            const meta = systemPromptAppend.buildSessionMeta(initializeResult, appendText);
-            return {
-              ...(meta !== undefined ? { meta } : {}),
-              ...(additionalDirectories ? { additionalDirectories } : {}),
-              systemPromptApplied: meta !== undefined,
-            };
-          };
+          const resolveSessionSetup = makeResolveSessionSetup({
+            threadId: input.threadId,
+            credential,
+            lockdown,
+            cwd,
+            realCwd,
+            sessionCwd,
+            getPageAssets: () =>
+              pageAssets !== undefined && sessionPageAssetsDir !== undefined
+                ? { pageAssets, sessionPageAssetsDir }
+                : undefined,
+            roomGrant,
+            roomToolsRequested,
+            scheduleTools: input.scheduleTools === true,
+            runsInManagedWorktree,
+            projectInstructions: input.projectInstructions,
+            legacyProjectBriefHash:
+              resumeSessionId !== undefined && !isFork ? resumed?.projectBriefHash : undefined,
+            preloadedMcpServerNames,
+          });
           const acp = adoptedStandby
             ? adoptedStandby.value.acp
             : yield* makeAcpProviderRuntime(runtimeDescriptor, {
@@ -6070,7 +6179,14 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
     const noteExtensionsChanged: NonNullable<AcpAdapterShape["noteExtensionsChanged"]> = () =>
       Effect.sync(() => {
         extensionsGeneration += 1;
-      }).pipe(Effect.andThen(standbyRuntimes.closeAll));
+      }).pipe(
+        Effect.andThen(standbyRuntimes.closeAll),
+        Effect.andThen(
+          options?.promptSuggestions?.close
+            ? options.promptSuggestions.close.pipe(Effect.ignore)
+            : Effect.void,
+        ),
+      );
 
     /** `ProviderAdapterShape.whenStopped`: the stopping session stays in `sessions` until its scope closed. */
     const whenStopped = (threadId: ThreadId): Effect.Effect<void> =>
@@ -6090,11 +6206,17 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
     const stopAll: AcpAdapterShape["stopAll"] = () =>
       Effect.gen(function* () {
         yield* standbyRuntimes.closeAll;
+        if (options?.promptSuggestions?.close !== undefined) {
+          yield* options.promptSuggestions.close.pipe(Effect.ignore);
+        }
         const exits = yield* Effect.forEach(
           Array.from(sessions.values()),
           (ctx) => Effect.exit(stopSessionInternal(ctx)),
           { concurrency: "unbounded" },
         );
+        if (options?.promptSuggestions?.close !== undefined) {
+          yield* options.promptSuggestions.close.pipe(Effect.ignore);
+        }
         const firstFailure = exits.find(Exit.isFailure);
         if (firstFailure) {
           return yield* Effect.failCause(firstFailure.cause);
@@ -6619,7 +6741,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                   device: deviceToolsRequested,
                   scheduledRun: input.scheduledRunTools === true,
                   guideOnly: roomGrant.guideOnly,
-                  ...(descriptor.compactDeferredMcpTools === true
+                  ...(initialCompactDeferredMcpTools(descriptor, undefined)
                     ? { compactDeferredTools: true }
                     : {}),
                 })
@@ -6720,80 +6842,29 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
               mcpServers: sessionMcpServers,
               ...(preloadedMcpServerNames.size > 0 ? { preloadedMcpServerNames } : {}),
               ...(mcpElicitationBridge !== undefined ? { mcpElicitationBridge } : {}),
-              resolveSessionSetup: ({
-                initializeResult,
-                attachedMcpServerNames,
-                supportsAdditionalDirectories,
-              }) => {
-                const pageAssets = pageAssetsRef.current;
-                const sessionPageAssetsDir =
-                  pageAssets !== undefined
-                    ? descriptor.resolveSessionCwd
-                      ? descriptor.resolveSessionCwd(pageAssets)
-                      : pageAssets
-                    : undefined;
-                const browserAttached =
-                  credential !== undefined && attachedMcpServerNames.has(BROWSER_MCP_SERVER_NAME);
-                const pagesAttached =
-                  credential !== undefined && attachedMcpServerNames.has(PAGES_MCP_SERVER_NAME);
-                const commandsAttached =
-                  credential !== undefined && attachedMcpServerNames.has(COMMANDS_MCP_SERVER_NAME);
-                const deviceAttached =
-                  credential !== undefined && attachedMcpServerNames.has(DEVICE_MCP_SERVER_NAME);
-                const roomAttached =
-                  credential !== undefined && attachedMcpServerNames.has(ROOM_MCP_SERVER_NAME);
-                const additionalDirectories =
-                  supportsAdditionalDirectories &&
-                  pagesAttached &&
-                  pageAssets !== undefined &&
-                  sessionPageAssetsDir !== undefined &&
-                  pageAssets !== cwd &&
-                  pageAssets !== realCwd &&
-                  sessionPageAssetsDir !== sessionCwd
-                    ? [sessionPageAssetsDir]
-                    : undefined;
-                const systemPromptAppend = descriptor.systemPromptAppend;
-                if (systemPromptAppend === undefined) {
-                  return {
-                    ...(additionalDirectories ? { additionalDirectories } : {}),
-                    systemPromptApplied: false,
-                  };
-                }
-                const sessionProjectInstructions = roomAttached
-                  ? input.projectInstructions
-                  : withoutProjectNoteWriteInstruction(input.projectInstructions);
-                const appendText = buildAcpSystemPromptAppend({
-                  lockdown: false,
-                  ...(systemPromptAppend.previewPanelProvider !== undefined
-                    ? { previewPanelProvider: systemPromptAppend.previewPanelProvider }
-                    : {}),
-                  ...(systemPromptAppend.mcpToolPrefix !== undefined
-                    ? { mcpToolPrefix: systemPromptAppend.mcpToolPrefix }
-                    : {}),
-                  browserAttached,
-                  ...(pagesAttached && sessionPageAssetsDir !== undefined
-                    ? { pageAssetsDir: sessionPageAssetsDir }
-                    : {}),
-                  commandRequests: commandsAttached,
-                  deviceTools: deviceAttached,
-                  scheduleTools: roomAttached && roomToolsRequested && input.scheduleTools === true,
-                  guide: roomAttached,
-                  ...(roomGrant.guideOnly ? { roomGuideOnly: true } : {}),
-                  ...(descriptor.compactDeferredMcpTools === true
-                    ? { compactDeferredTools: true }
-                    : {}),
-                  managedWorktree: runsInManagedWorktree,
-                  ...(sessionProjectInstructions !== undefined
-                    ? { projectInstructions: sessionProjectInstructions }
-                    : {}),
-                });
-                const meta = systemPromptAppend.buildSessionMeta(initializeResult, appendText);
-                return {
-                  ...(meta !== undefined ? { meta } : {}),
-                  ...(additionalDirectories ? { additionalDirectories } : {}),
-                  systemPromptApplied: meta !== undefined,
-                };
-              },
+              resolveSessionSetup: makeResolveSessionSetup({
+                threadId: input.threadId,
+                credential,
+                lockdown: undefined,
+                cwd,
+                realCwd,
+                sessionCwd,
+                getPageAssets: () => {
+                  const pageAssets = pageAssetsRef.current;
+                  if (pageAssets === undefined) return undefined;
+                  const sessionPageAssetsDir = descriptor.resolveSessionCwd
+                    ? descriptor.resolveSessionCwd(pageAssets)
+                    : pageAssets;
+                  return { pageAssets, sessionPageAssetsDir };
+                },
+                roomGrant,
+                roomToolsRequested,
+                scheduleTools: input.scheduleTools === true,
+                runsInManagedWorktree,
+                projectInstructions: input.projectInstructions,
+                legacyProjectBriefHash: undefined,
+                preloadedMcpServerNames,
+              }),
               runtimeMode: input.runtimeMode,
               ...(descriptor.agentTurns || descriptor.turnMachine
                 ? { liveOutsidePrompt: true }

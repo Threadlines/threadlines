@@ -30,12 +30,14 @@ import { BrowserScreenshotToolkit, BrowserStandardToolkit } from "../../mcp/brow
 import { AskUserToRunTool } from "../../mcp/commandTools.ts";
 import { measureDeferredDispatchPairBytes } from "../../mcp/deferredToolDispatch.ts";
 import { DEVICE_TOOLS } from "../../mcp/deviceTools.ts";
+import { BROWSER_MCP_SERVER_NAME } from "../../mcp/McpHttpServer.ts";
 import { RoomEndpointToolkit } from "../../mcp/McpRoomServer.ts";
-import { PreviewPageTool, ShowPageTool } from "../../mcp/pageTools.ts";
+import { PAGES_MCP_SERVER_NAME, PreviewPageTool, ShowPageTool } from "../../mcp/pageTools.ts";
 import {
   INVITE_TOOL_NAMES,
   MULTI_AGENT_ROOM_TOOL_NAMES,
   PROJECT_NOTE_WRITE_TOOL_NAME,
+  ROOM_MCP_SERVER_NAME,
   SCHEDULE_TOOL_NAMES,
   SCHEDULED_RUN_TOOL_NAME,
   THREAD_TOOL_NAMES,
@@ -45,6 +47,7 @@ import { isLoadedUpFront } from "../../mcp/toolLoading.ts";
 import type { AntigravityInstalledPluginRecord } from "./AntigravityExtensions.ts";
 import { readRegularFile } from "./AntigravityFileReads.ts";
 import { antigravityAgentDir } from "./AntigravityProfile.ts";
+import { antigravitySupportsNativeLazyMcpVersion } from "./AntigravityRelease.ts";
 
 /** Hard eager customization token budget enforced by Antigravity CLI (`customization_token_budget`). */
 export const ANTIGRAVITY_EAGER_TOKEN_LIMIT = 20_000;
@@ -80,14 +83,24 @@ function measureToolBytes(tool: Tool.Any): number {
   );
 }
 
+function lazyMcpToolBytes(serverName: string, toolName: string): number {
+  // Lazy MCP tools count only bare server + tool name in Antigravity's
+  // customization budget (`SplitEnabledToolsByEagerLazy`).
+  const lineBytes = Buffer.byteLength(`${serverName} ${toolName}\n`, "utf8");
+  return Math.max(LAZY_MCP_TOOL_MIN_BYTES, lineBytes);
+}
+
 let cachedToolBytes: Readonly<{
-  browser: { readonly bytes: number; readonly count: number };
+  browserAllEager: { readonly bytes: number; readonly count: number };
+  browserNativeLazy: { readonly bytes: number; readonly count: number };
   pagesCompact: { readonly bytes: number; readonly count: number };
+  pagesNativeLazy: { readonly bytes: number; readonly count: number };
   commands: { readonly bytes: number; readonly count: number };
   device: { readonly bytes: number; readonly count: number };
   roomTools: ReadonlyArray<{
     readonly name: string;
     readonly bytes: number;
+    readonly lazyBytes: number;
     readonly upFront: boolean;
   }>;
 }> | null = null;
@@ -98,9 +111,23 @@ function threadlinesToolBytesTable() {
     bytes: tools.reduce((total, tool) => total + measureToolBytes(tool), 0),
     count: tools.length,
   });
+  const sumNativeLazy = (serverName: string, tools: ReadonlyArray<Tool.Any>) => ({
+    bytes: tools.reduce(
+      (total, tool) =>
+        total +
+        (isLoadedUpFront(tool) ? measureToolBytes(tool) : lazyMcpToolBytes(serverName, tool.name)),
+      0,
+    ),
+    count: tools.length,
+  });
+  const browserTools: ReadonlyArray<Tool.Any> = [
+    ...Object.values(BrowserStandardToolkit.tools),
+    ...Object.values(BrowserScreenshotToolkit.tools),
+  ];
   const roomTools = Object.values(RoomEndpointToolkit.tools).map((tool) => ({
     name: tool.name,
     bytes: measureToolBytes(tool),
+    lazyBytes: lazyMcpToolBytes(ROOM_MCP_SERVER_NAME, tool.name),
     upFront: isLoadedUpFront(tool),
   }));
   const pageTools = [
@@ -117,14 +144,13 @@ function threadlinesToolBytesTable() {
   const pagesUpFront = sumToolkit(upFrontPageTools);
   const pagesDispatchBytes = measureDeferredDispatchPairBytes(deferredPageNames);
   cachedToolBytes = {
-    browser: sumToolkit([
-      ...Object.values(BrowserStandardToolkit.tools),
-      ...Object.values(BrowserScreenshotToolkit.tools),
-    ]),
+    browserAllEager: sumToolkit(browserTools),
+    browserNativeLazy: sumNativeLazy(BROWSER_MCP_SERVER_NAME, browserTools),
     pagesCompact: {
       bytes: pagesUpFront.bytes + pagesDispatchBytes,
       count: pagesUpFront.count + (deferredPageNames.length > 0 ? 2 : 0),
     },
+    pagesNativeLazy: sumNativeLazy(PAGES_MCP_SERVER_NAME, pageTools),
     commands: sumToolkit([AskUserToRunTool]),
     device: sumToolkit(DEVICE_TOOLS),
     roomTools,
@@ -133,21 +159,30 @@ function threadlinesToolBytesTable() {
 }
 
 /**
- * Measures Threadlines' own eager MCP tools enabled by `settings` for a
- * typical Antigravity chat session (compact on-demand dispatch on
- * `threadlines_room` and `threadlines_pages`, direct tools elsewhere).
+ * Measures Threadlines' own MCP tools enabled by `settings` for a typical
+ * Antigravity chat session. On `agy 1.5.26+` (`nativeLazyMcp: true`), only
+ * up-front tools marked `_meta["antigravity/alwaysLoad"]: true` count their
+ * full schemas while `loadedOnDemand` tools bill bare lazy names. Older
+ * versions (`1.5.24-1.5.25`) force dynamic MCP servers eager and use compact
+ * `tool_help` / `tool_call` dispatch on `threadlines_room` and `threadlines_pages`.
  */
-export function measureThreadlinesEagerMcpTools(settings: ServerSettings | undefined): {
+export function measureThreadlinesEagerMcpTools(
+  settings: ServerSettings | undefined,
+  options?: { readonly nativeLazyMcp?: boolean | undefined },
+): {
   readonly bytes: number;
   readonly count: number;
 } {
   const table = threadlinesToolBytesTable();
-  let bytes = table.browser.bytes;
-  let count = table.browser.count;
+  const nativeLazyMcp = options?.nativeLazyMcp === true;
+  const browser = nativeLazyMcp ? table.browserNativeLazy : table.browserAllEager;
+  let bytes = browser.bytes;
+  let count = browser.count;
 
   if (settings?.enableAgentPages !== false) {
-    bytes += table.pagesCompact.bytes;
-    count += table.pagesCompact.count;
+    const pages = nativeLazyMcp ? table.pagesNativeLazy : table.pagesCompact;
+    bytes += pages.bytes;
+    count += pages.count;
   }
   if (settings?.enableCommandRequests !== false) {
     bytes += table.commands.bytes;
@@ -172,11 +207,14 @@ export function measureThreadlinesEagerMcpTools(settings: ServerSettings | undef
     if (tool.upFront) {
       bytes += tool.bytes;
       count += 1;
+    } else if (nativeLazyMcp) {
+      bytes += tool.lazyBytes;
+      count += 1;
     } else {
       deferredRoomNames.push(tool.name);
     }
   }
-  if (deferredRoomNames.length > 0) {
+  if (!nativeLazyMcp && deferredRoomNames.length > 0) {
     bytes += measureDeferredDispatchPairBytes(deferredRoomNames);
     count += 2;
   }
@@ -232,10 +270,7 @@ function mcpServerToolBytes(server: ProviderExtensionMcpServer): {
         "utf8",
       );
     } else {
-      // Lazy MCP tools count only bare server + tool name in Antigravity's
-      // customization budget (`SplitEnabledToolsByEagerLazy`).
-      const lineBytes = Buffer.byteLength(`${serverLabel} ${tool.name}\n`, "utf8");
-      bytes += Math.max(LAZY_MCP_TOOL_MIN_BYTES, lineBytes);
+      bytes += lazyMcpToolBytes(serverLabel, tool.name);
     }
   }
   return {
@@ -539,12 +574,14 @@ export async function computeAntigravityCustomizationBudget(input: {
   readonly skills: ReadonlyArray<ProviderExtensionSkill>;
   readonly mcpServers: ReadonlyArray<ProviderExtensionMcpServer>;
   readonly serverSettings?: ServerSettings | undefined;
+  readonly antigravityVersion?: string | null | undefined;
   readonly projectCwd?: string | undefined;
   readonly projectBoundary?: string | undefined;
   readonly scope: "machine" | "project";
 }): Promise<ProviderExtensionCustomizationBudget> {
+  const nativeLazyMcp = antigravitySupportsNativeLazyMcpVersion(input.antigravityVersion);
   const [threadlines, builtin, standaloneCustom] = await Promise.all([
-    Promise.resolve(measureThreadlinesEagerMcpTools(input.serverSettings)),
+    Promise.resolve(measureThreadlinesEagerMcpTools(input.serverSettings, { nativeLazyMcp })),
     measureBuiltinAntigravitySkills(input.profileDir),
     measureStandaloneWorkflowsAndAgents({
       profileDir: input.profileDir,

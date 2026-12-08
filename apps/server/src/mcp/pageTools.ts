@@ -20,6 +20,7 @@ import {
   THEME_PREVIEW_TOOL_NAME,
   THEME_SHOW_TOOL_NAME,
 } from "./themeTools.ts";
+import { loadedUpFront } from "./toolLoading.ts";
 
 /** How the tools are namespaced to a provider: `mcp__threadlines_pages__show_page`. */
 export const PAGES_MCP_SERVER_NAME = "threadlines_pages";
@@ -106,28 +107,32 @@ export const PreviewPageParameters = Schema.Struct({
 
 // Read-only in the MCP sense: a page shows in the caller's own thread and
 // touches no workspace, so plan mode and read-only sandboxes can use it.
-export const ShowPageTool = Tool.make(AGENT_PAGE_SHOW_TOOL_NAME, {
-  description: `Show an HTML or Markdown page inline above your reply (chart, table, diagram, interactive mockup, or doc). Call before replying and don't restate it. Check with preview_page first, then pass its previewId (or path) to avoid resending HTML. ${AGENT_PAGE_INLINE_RULES} Call preview_page({ guide: true }) for the CDN allowlist and image rules.`,
-  parameters: ShowPageParameters,
-  success: ShowPageResult,
-})
-  .annotate(Tool.Title, "Show a page")
-  .annotate(Tool.Readonly, true)
-  .annotate(Tool.Destructive, false)
-  .annotate(Tool.Idempotent, false)
-  .annotate(Tool.OpenWorld, false);
+export const ShowPageTool = loadedUpFront(
+  Tool.make(AGENT_PAGE_SHOW_TOOL_NAME, {
+    description: `Show an HTML or Markdown page inline above your reply (chart, table, diagram, interactive mockup, or doc). Call before replying and don't restate it. Check with preview_page first, then pass its previewId (or path) to avoid resending HTML. ${AGENT_PAGE_INLINE_RULES} Call preview_page({ guide: true }) for the CDN allowlist and image rules.`,
+    parameters: ShowPageParameters,
+    success: ShowPageResult,
+  })
+    .annotate(Tool.Title, "Show a page")
+    .annotate(Tool.Readonly, true)
+    .annotate(Tool.Destructive, false)
+    .annotate(Tool.Idempotent, false)
+    .annotate(Tool.OpenWorld, false),
+);
 
-export const PreviewPageTool = Tool.make(AGENT_PAGE_PREVIEW_TOOL_NAME, {
-  description:
-    "Render an HTML/Markdown page (inline or via path in the page assets folder) and return a PNG screenshot, contentHeight, console output, and a previewId to pass to show_page. Call preview_page({ guide: true }) for full CSS theme vars, CDN allowlist, layout, and image rules.",
-  parameters: PreviewPageParameters,
-  success: Schema.Struct({}),
-})
-  .annotate(Tool.Title, "Preview a page")
-  .annotate(Tool.Readonly, true)
-  .annotate(Tool.Destructive, false)
-  .annotate(Tool.Idempotent, true)
-  .annotate(Tool.OpenWorld, false);
+export const PreviewPageTool = loadedUpFront(
+  Tool.make(AGENT_PAGE_PREVIEW_TOOL_NAME, {
+    description:
+      "Render an HTML/Markdown page (inline or via path in the page assets folder) and return a PNG screenshot, contentHeight, console output, and a previewId to pass to show_page. Call preview_page({ guide: true }) for full CSS theme vars, CDN allowlist, layout, and image rules.",
+    parameters: PreviewPageParameters,
+    success: Schema.Struct({}),
+  })
+    .annotate(Tool.Title, "Preview a page")
+    .annotate(Tool.Readonly, true)
+    .annotate(Tool.Destructive, false)
+    .annotate(Tool.Idempotent, true)
+    .annotate(Tool.OpenWorld, false),
+);
 
 /**
  * The short note a provider gets at session start: that pages exist, and

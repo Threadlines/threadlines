@@ -58,7 +58,10 @@ import {
   makeAcpAdapter,
   PROJECT_BRIEF_SUPERSEDED_NOTE,
 } from "./AcpAdapter.ts";
-import { antigravitySupportsSystemPromptAppend } from "./AntigravityAcpSupport.ts";
+import {
+  antigravitySupportsNativeLazyMcp,
+  antigravitySupportsSystemPromptAppend,
+} from "./AntigravityAcpSupport.ts";
 import { discoverAcpModels } from "./AcpProvider.ts";
 import { TEST_ACP_DESCRIPTOR as CURSOR_ACP_DESCRIPTOR } from "./TestAcpDescriptor.test-helper.ts";
 import { makeLaunchGate, withLaunchGateClosed } from "../managedRuntime/LaunchGate.ts";
@@ -2524,6 +2527,7 @@ it.effect(
       const seenBatches: Array<ReadonlyArray<{ readonly role: string; readonly text: string }>> =
         [];
 
+      let closeCalls = 0;
       const adapter = yield* makeAcpAdapter(
         CURSOR_ACP_DESCRIPTOR,
         decodeCursorSettings({ enabled: true, binaryPath: mockBinary }),
@@ -2540,6 +2544,9 @@ it.effect(
                 }
                 return '  "Run the browser suite."  ';
               }),
+            close: Effect.sync(() => {
+              closeCalls += 1;
+            }),
           },
         },
       );
@@ -2629,7 +2636,12 @@ it.effect(
         false,
       );
 
-      yield* adapter.stopSession(threadId);
+      assert.equal(closeCalls, 0);
+      yield* adapter.noteExtensionsChanged!();
+      assert.equal(closeCalls, 1);
+
+      yield* adapter.stopAll();
+      assert.isAtLeast(closeCalls, 2);
       yield* Fiber.interrupt(eventFiber);
     }).pipe(
       Effect.scoped,
@@ -3041,6 +3053,216 @@ it.effect(
       Effect.provide(
         ServerConfig.layerTest(process.cwd(), {
           prefix: "threadlines-acp-system-prompt-test-",
+        }).pipe(Layer.provideMerge(NodeServices.layer)),
+      ),
+    ),
+);
+
+it.live(
+  "toggles compactDeferredMcpTools by initialize version and merges eagerMcpServers across cold and standby starts",
+  () =>
+    Effect.gen(function* () {
+      const tempDir = yield* Effect.promise(() =>
+        mkdtemp(path.join(os.tmpdir(), "acp-eager-mcp-")),
+      );
+      const requestLogPath = path.join(tempDir, "requests.ndjson");
+      const argvLogPath = path.join(tempDir, "argv.txt");
+      yield* Effect.promise(() => writeFile(requestLogPath, "", "utf8"));
+
+      const v1526Binary = yield* Effect.promise(() =>
+        makeProbeWrapper(requestLogPath, argvLogPath, {
+          T3_ACP_ADVERTISE_HTTP_MCP: "1",
+          T3_ACP_ADVERTISE_SYSTEM_PROMPT_APPEND: "1",
+          T3_ACP_AGENT_INFO: JSON.stringify({ name: "agy", version: "1.5.26" }),
+        }),
+      );
+      const v1526NoPromptBinary = yield* Effect.promise(() =>
+        makeProbeWrapper(requestLogPath, argvLogPath, {
+          T3_ACP_ADVERTISE_HTTP_MCP: "1",
+          T3_ACP_AGENT_INFO: JSON.stringify({ name: "agy", version: "1.5.26" }),
+        }),
+      );
+      const v1525Binary = yield* Effect.promise(() =>
+        makeProbeWrapper(requestLogPath, argvLogPath, {
+          T3_ACP_ADVERTISE_HTTP_MCP: "1",
+          T3_ACP_ADVERTISE_SYSTEM_PROMPT_APPEND: "1",
+          T3_ACP_AGENT_INFO: JSON.stringify({ name: "agy", version: "1.5.25" }),
+        }),
+      );
+
+      const antigravityStyleDescriptor = {
+        ...CURSOR_ACP_DESCRIPTOR,
+        standbyWarmUp: true,
+        standbyPoolScope: "thread" as const,
+        compactDeferredMcpTools: (
+          initializeResult: Parameters<typeof antigravitySupportsNativeLazyMcp>[0],
+        ) => !antigravitySupportsNativeLazyMcp(initializeResult),
+        buildEagerMcpSessionMeta: (
+          initializeResult: Parameters<typeof antigravitySupportsNativeLazyMcp>[0],
+          eagerMcpServerNames: ReadonlyArray<string>,
+        ) =>
+          antigravitySupportsNativeLazyMcp(initializeResult) && eagerMcpServerNames.length > 0
+            ? { antigravity: { eagerMcpServers: [...eagerMcpServerNames] } }
+            : undefined,
+        resolveSessionMcpServers: () =>
+          Effect.succeed([
+            {
+              type: "http" as const,
+              name: "supabase",
+              url: "https://mcp.supabase.example/mcp",
+              headers: [],
+            },
+          ]),
+        systemPromptAppend: {
+          previewPanelProvider: "antigravity" as const,
+          mcpToolPrefix: (serverName: string) => `mcp_${serverName}_`,
+          buildSessionMeta: (
+            initializeResult: Parameters<typeof antigravitySupportsSystemPromptAppend>[0],
+            append: string,
+          ) =>
+            antigravitySupportsSystemPromptAppend(initializeResult) && append.trim().length > 0
+              ? { antigravity: { systemPrompt: { append } } }
+              : undefined,
+        },
+      };
+
+      const readLatestRoomToken = Effect.gen(function* () {
+        const logged = yield* Effect.promise(() => readJsonLines(requestLogPath));
+        const latestNew = logged.filter((entry) => entry.method === "session/new").at(-1);
+        const servers =
+          (
+            latestNew?.params as {
+              readonly mcpServers?: ReadonlyArray<{
+                readonly name: string;
+                readonly headers?: ReadonlyArray<{ readonly name: string; readonly value: string }>;
+              }>;
+            }
+          )?.mcpServers ?? [];
+        const roomServer = servers.find((server) => server.name === "threadlines_room");
+        const auth = roomServer?.headers?.find((header) => header.name === "Authorization")?.value;
+        return auth?.replace(/^Bearer\s+/u, "") ?? "";
+      });
+
+      const runSessionAndInspect = (
+        adapter: AcpAdapterShape,
+        threadId: ThreadId,
+        options?: { readonly warmUp?: boolean },
+      ) =>
+        Effect.gen(function* () {
+          const startInput = {
+            provider: ProviderDriverKind.make("cursor"),
+            threadId,
+            cwd: process.cwd(),
+            runtimeMode: "full-access" as const,
+            projectInstructions: "Always run vp lint.",
+            agentPages: true,
+            roomTools: true,
+            scheduleTools: true,
+          };
+          if (options?.warmUp === true) {
+            yield* adapter.warmUpStandby!(startInput);
+          }
+          yield* adapter.startSession(startInput);
+          const token = yield* readLatestRoomToken;
+          const liveScope = yield* mcpSessionRegistry.resolve(token);
+          const done = yield* adapter.streamEvents.pipe(
+            Stream.takeUntil((event) => event.type === "turn.completed"),
+            Stream.runDrain,
+            Effect.forkChild,
+          );
+          yield* adapter.sendTurn({ threadId, input: "hello", attachments: [] });
+          yield* Fiber.join(done);
+          yield* adapter.stopSession(threadId);
+          return liveScope;
+        });
+
+      const adapter1526 = yield* makeAcpAdapter(
+        antigravityStyleDescriptor,
+        decodeCursorSettings({ enabled: true, binaryPath: v1526Binary }),
+      );
+      const adapter1526NoPrompt = yield* makeAcpAdapter(
+        antigravityStyleDescriptor,
+        decodeCursorSettings({ enabled: true, binaryPath: v1526NoPromptBinary }),
+      );
+      const adapter1525 = yield* makeAcpAdapter(
+        antigravityStyleDescriptor,
+        decodeCursorSettings({ enabled: true, binaryPath: v1525Binary }),
+      );
+
+      // 1. Cold start on 1.5.26: native lazy MCP disables compact dispatch on the credential
+      //    and system prompt while merging eagerMcpServers alongside systemPrompt.append.
+      const scope1526Cold = yield* runSessionAndInspect(
+        adapter1526,
+        ThreadId.make("acp-1526-cold"),
+      );
+      assert.isUndefined(scope1526Cold?.compactDeferredTools);
+
+      // 2. Thread standby warm-up adoption on 1.5.26: same native lazy MCP behavior.
+      const scope1526Standby = yield* runSessionAndInspect(
+        adapter1526,
+        ThreadId.make("acp-1526-standby"),
+        { warmUp: true },
+      );
+      assert.isUndefined(scope1526Standby?.compactDeferredTools);
+
+      // 3. 1.5.26 without systemPrompt.append capability: still sends eagerMcpServers,
+      //    while keeping systemPromptApplied false so the project brief prepends to Turn 1.
+      const scope1526NoPrompt = yield* runSessionAndInspect(
+        adapter1526NoPrompt,
+        ThreadId.make("acp-1526-no-prompt"),
+      );
+      assert.isUndefined(scope1526NoPrompt?.compactDeferredTools);
+
+      // 4. Legacy 1.5.25: keeps compactDeferredTools enabled and omits eagerMcpServers.
+      const scope1525 = yield* runSessionAndInspect(adapter1525, ThreadId.make("acp-1525-cold"));
+      assert.isTrue(scope1525?.compactDeferredTools);
+
+      const logged = yield* Effect.promise(() => readJsonLines(requestLogPath));
+      const newSessions = logged.filter((entry) => entry.method === "session/new");
+      const prompts = logged
+        .filter((entry) => entry.method === "session/prompt")
+        .map((entry) =>
+          (entry.params as { prompt: Array<{ text?: string }> }).prompt
+            .map((part) => part.text ?? "")
+            .join(""),
+        );
+
+      assert.equal(newSessions.length, 4);
+      type AntigravitySessionParams = {
+        readonly _meta?: {
+          readonly antigravity?: {
+            readonly systemPrompt?: { readonly append?: string };
+            readonly eagerMcpServers?: ReadonlyArray<string>;
+          };
+        };
+      };
+      const [cold1526, standby1526, noPrompt1526, cold1525] = newSessions.map(
+        (entry) => entry.params as AntigravitySessionParams,
+      );
+
+      for (const params of [cold1526!, standby1526!]) {
+        const append = params._meta?.antigravity?.systemPrompt?.append ?? "";
+        assert.include(append, "mcp_threadlines_room_schedule_create");
+        assert.notInclude(append, "mcp_threadlines_room_tool_help");
+        assert.notInclude(append, "mcp_threadlines_pages_tool_help");
+        assert.deepEqual(params._meta?.antigravity?.eagerMcpServers, ["supabase"]);
+      }
+
+      assert.isUndefined(noPrompt1526!._meta?.antigravity?.systemPrompt);
+      assert.deepEqual(noPrompt1526!._meta?.antigravity?.eagerMcpServers, ["supabase"]);
+
+      const append1525 = cold1525!._meta?.antigravity?.systemPrompt?.append ?? "";
+      assert.include(append1525, "mcp_threadlines_room_tool_help");
+      assert.include(append1525, "mcp_threadlines_pages_tool_help");
+      assert.isUndefined(cold1525!._meta?.antigravity?.eagerMcpServers);
+
+      // Only the binary without systemPrompt.append falls back to prepending the brief to Turn 1.
+      assert.deepEqual(prompts, ["hello", "hello", "Always run vp lint.\n\nhello", "hello"]);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        ServerConfig.layerTest(process.cwd(), {
+          prefix: "threadlines-acp-eager-mcp-test-",
         }).pipe(Layer.provideMerge(NodeServices.layer)),
       ),
     ),
