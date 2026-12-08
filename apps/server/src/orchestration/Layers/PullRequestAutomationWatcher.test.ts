@@ -570,7 +570,9 @@ describe("PullRequestAutomationWatcher", () => {
             url:
               script.detail.provider === "gitlab"
                 ? `https://${host ?? "gitlab.com"}/${script.renamedTo ?? repository}/-/merge_requests/${number}`
-                : `https://${host ?? "github.com"}/${script.renamedTo ?? repository}/pull/${number}`,
+                : script.detail.provider === "bitbucket"
+                  ? `https://${host ?? "bitbucket.org"}/${script.renamedTo ?? repository}/pull-requests/${number}`
+                  : `https://${host ?? "github.com"}/${script.renamedTo ?? repository}/pull/${number}`,
           });
         }),
       activity: () => Effect.sync(() => script.activity),
@@ -2538,6 +2540,168 @@ describe("PullRequestAutomationWatcher", () => {
       });
       await sweep();
       expect(dispatched).toHaveLength(1);
+    });
+
+    it("watches Bitbucket Cloud PRs, matches 12-char short headSha, ignores empty vote rows, and skips comments when viewer is unknown", async () => {
+      const bitbucketRepo = "acme/widgets";
+      const bitbucketProject = project({
+        repositoryIdentity: {
+          canonicalKey: `bitbucket.org/${bitbucketRepo}`,
+          host: "bitbucket.org",
+          locator: {
+            source: "git-remote",
+            remoteName: "origin",
+            remoteUrl: `https://bitbucket.org/${bitbucketRepo}.git`,
+          },
+          displayName: bitbucketRepo,
+          provider: "bitbucket",
+          owner: "acme",
+          name: "widgets",
+        },
+      });
+      const bitbucketUrl = `https://bitbucket.org/${bitbucketRepo}/pull-requests/${PR_NUMBER}`;
+      const fullSha = "9e0b7a1f3c4d5e6f708192a3b4c5d6e7f8091a2b";
+      const bitbucketRemote: VcsStatusRemoteResult = {
+        ...OPEN_PULL_REQUEST,
+        upstreamHeadSha: fullSha,
+        pr: {
+          ...OPEN_PULL_REQUEST.pr!,
+          url: bitbucketUrl,
+        },
+      };
+      const bitbucketDetail = (
+        checks: readonly PullRequestCheck[],
+        overrides: Partial<PullRequestDetail> = {},
+      ): PullRequestDetail => {
+        const { mergeGate: _mergeGate, ...base } = detail(checks);
+        return {
+          ...base,
+          provider: "bitbucket",
+          host: "bitbucket.org",
+          repository: bitbucketRepo,
+          url: bitbucketUrl,
+          headSha: "9e0b7a1f3c4d",
+          capabilities: {
+            ...base.capabilities,
+            actions: ["merge", "close"],
+          },
+          ...overrides,
+        };
+      };
+
+      const { dispatched, setScript, sweep } = await createHarness({
+        projects: [bitbucketProject],
+        threads: [thread({ pullRequestAutoFix: true, pullRequestAutoMerge: null })],
+        script: {
+          remote: bitbucketRemote,
+          detail: bitbucketDetail([PASSING_CHECK]),
+          activity: activity(),
+        },
+      });
+
+      // Baseline sweep records passing state; 12-char headSha matches 40-char upstreamHeadSha.
+      await sweep();
+      expect(dispatched).toEqual([]);
+
+      // Empty-body approval vote entry from Bitbucket must NOT trigger a turn.
+      setScript({
+        remote: bitbucketRemote,
+        detail: bitbucketDetail([PASSING_CHECK]),
+        activity: activity([reviewerComment("vote:alice", "")]),
+      });
+      await sweep();
+      expect(dispatched).toEqual([]);
+
+      // Real failing check and reviewer comment trigger auto-fix when viewer is known.
+      setScript({
+        remote: bitbucketRemote,
+        detail: bitbucketDetail([FAILING_CHECK]),
+        activity: activity([
+          reviewerComment("vote:alice", ""),
+          reviewerComment("c-bb-1", "Please tighten the null check"),
+        ]),
+      });
+      await sweep();
+      expect(dispatched).toHaveLength(1);
+      expect(dispatched[0]?.message.text).toContain("typecheck");
+      expect(dispatched[0]?.message.text).toContain("Please tighten the null check");
+
+      // Scoped Bitbucket access token (viewer unknown: viewerIsAuthor=false, canReview=false):
+      // skips comment auto-fix so it never self-replies, while still auto-fixing failing checks.
+      const scopedHarness = await createHarness({
+        projects: [bitbucketProject],
+        threads: [thread({ pullRequestAutoFix: true, pullRequestAutoMerge: null })],
+        script: {
+          remote: bitbucketRemote,
+          detail: bitbucketDetail([PASSING_CHECK], {
+            viewerIsAuthor: false,
+            viewer: {
+              canWrite: false,
+              writeAccess: "unknown",
+              canReview: false,
+              canManage: false,
+            },
+          }),
+          activity: activity(),
+        },
+      });
+      await scopedHarness.sweep();
+      expect(scopedHarness.dispatched).toEqual([]);
+
+      scopedHarness.setScript({
+        remote: bitbucketRemote,
+        detail: bitbucketDetail([PASSING_CHECK], {
+          viewerIsAuthor: false,
+          viewer: {
+            canWrite: false,
+            writeAccess: "unknown",
+            canReview: false,
+            canManage: false,
+          },
+        }),
+        activity: activity([reviewerComment("c-bb-unknown", "Could be viewer's own remark")]),
+      });
+      await scopedHarness.sweep();
+      expect(scopedHarness.dispatched).toEqual([]);
+
+      scopedHarness.setScript({
+        remote: bitbucketRemote,
+        detail: bitbucketDetail([FAILING_CHECK], {
+          viewerIsAuthor: false,
+          viewer: {
+            canWrite: false,
+            writeAccess: "unknown",
+            canReview: false,
+            canManage: false,
+          },
+        }),
+        activity: activity([reviewerComment("c-bb-unknown", "Could be viewer's own remark")]),
+      });
+      await scopedHarness.sweep();
+      expect(scopedHarness.dispatched).toHaveLength(1);
+      expect(scopedHarness.dispatched[0]?.message.text).toContain("typecheck");
+      expect(scopedHarness.dispatched[0]?.message.text).not.toContain("Could be viewer's own");
+
+      // Armed auto-merge on Bitbucket disarms safely without ever calling merge.
+      const mergeHarness = await createHarness({
+        projects: [bitbucketProject],
+        threads: [thread({ pullRequestAutoFix: false, pullRequestAutoMerge: "squash" })],
+        script: {
+          remote: bitbucketRemote,
+          detail: bitbucketDetail([PASSING_CHECK], {
+            updatedAt: "2026-05-04T09:50:00.000Z",
+          }),
+          activity: activity(),
+          merge: () => Effect.succeed({ state: "merged" }),
+        },
+      });
+      await mergeHarness.sweep();
+      expect(mergeHarness.actions).toEqual([]);
+      expect(
+        mergeHarness.commands.some(
+          (command) => command.type === "thread.pull-request-automation.set",
+        ),
+      ).toBe(true);
     });
   });
 });

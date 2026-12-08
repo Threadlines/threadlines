@@ -163,8 +163,13 @@ const RawBitbucketRecentPullRequestListSchema = Schema.Struct({
 
 const DEFAULT_BITBUCKET_LIST_REPOSITORIES_LIMIT = 100;
 const MAX_BITBUCKET_LIST_REPOSITORIES_LIMIT = 100;
-const MAX_BITBUCKET_WORKSPACE_PAGES = 5;
-const MAX_BITBUCKET_REPO_PAGES_PER_WORKSPACE = 2;
+const MAX_WORKSPACE_PAGES = 5;
+const MAX_REPO_PAGES_PER_WORKSPACE = 2;
+const MAX_GET_REDIRECTS = 3;
+
+function isRedirectStatus(status: number): boolean {
+  return status === 301 || status === 302 || status === 303 || status === 307 || status === 308;
+}
 
 const RawBitbucketBranchingModelSchema = Schema.Struct({
   development: Schema.optional(
@@ -235,10 +240,11 @@ export interface BitbucketRepositoryLocator {
   readonly repoSlug: string;
 }
 
-/** One raw Bitbucket response: the body as text, and the status it came with. */
+/** One raw Bitbucket response: the body as text, status, and optional Location header. */
 export interface BitbucketApiResponse {
   readonly status: number;
   readonly body: string;
+  readonly location?: string | null;
 }
 
 export interface BitbucketApiShape {
@@ -1170,47 +1176,78 @@ export const make = Effect.fn("makeBitbucketApi")(function* () {
 
   return BitbucketApi.of({
     request: (input) =>
-      resolveAuthorizedRequestUrl("request", config.baseUrl, input.path).pipe(
-        Effect.flatMap((url) =>
-          resolveActiveCredentials().pipe(
-            Effect.flatMap((credentials) =>
-              httpClient
-                .execute(
-                  applyBitbucketCredentials(
-                    HttpClientRequest.make(input.method)(url).pipe(
-                      HttpClientRequest.acceptJson,
-                      (request) =>
-                        input.body === undefined
-                          ? request
-                          : HttpClientRequest.bodyText(request, input.body, "application/json"),
-                    ),
-                    credentials,
-                  ),
-                )
-                .pipe(
-                  Effect.provideService(FetchHttpClient.RequestInit, NO_REDIRECT_FETCH_INIT),
-                  Effect.mapError((cause) => requestError("request", cause)),
+      Effect.gen(function* () {
+        const credentials = yield* resolveActiveCredentials();
+        let currentUrl = yield* resolveAuthorizedRequestUrl("request", config.baseUrl, input.path);
+        for (let hop = 0; hop <= MAX_GET_REDIRECTS; hop += 1) {
+          const response = yield* httpClient
+            .execute(
+              applyBitbucketCredentials(
+                HttpClientRequest.make(input.method)(currentUrl).pipe(
+                  HttpClientRequest.acceptJson,
+                  (request) =>
+                    input.body === undefined
+                      ? request
+                      : HttpClientRequest.bodyText(request, input.body, "application/json"),
                 ),
-            ),
-          ),
-        ),
-        Effect.flatMap((response) =>
-          response.status >= 200 && response.status < 300
-            ? response.text.pipe(
-                Effect.mapError(
-                  (cause) =>
-                    new BitbucketApiError({
-                      operation: "request",
-                      status: response.status,
-                      detail: "Bitbucket returned a response body that could not be read.",
-                      cause,
-                    }),
-                ),
-                Effect.map((body) => ({ status: response.status, body })),
-              )
-            : responseError("request", response),
-        ),
-      ),
+                credentials,
+              ),
+            )
+            .pipe(
+              Effect.provideService(FetchHttpClient.RequestInit, NO_REDIRECT_FETCH_INIT),
+              Effect.mapError((cause) => requestError("request", cause)),
+            );
+          const rawLocation = response.headers["location"]?.trim();
+          if (
+            input.method === "GET" &&
+            isRedirectStatus(response.status) &&
+            rawLocation &&
+            hop < MAX_GET_REDIRECTS
+          ) {
+            let resolvedTarget: string;
+            try {
+              resolvedTarget = new URL(rawLocation, currentUrl).toString();
+            } catch {
+              return yield* new BitbucketApiError({
+                operation: "request",
+                status: response.status,
+                detail: "Bitbucket returned an invalid redirect location.",
+              });
+            }
+            // Re-validate every redirect hop against the configured API origin so
+            // credentials are never forwarded to an untrusted host.
+            currentUrl = yield* resolveAuthorizedRequestUrl(
+              "request",
+              config.baseUrl,
+              resolvedTarget,
+            );
+            continue;
+          }
+          if (response.status >= 200 && response.status < 300) {
+            const body = yield* response.text.pipe(
+              Effect.mapError(
+                (cause) =>
+                  new BitbucketApiError({
+                    operation: "request",
+                    status: response.status,
+                    detail: "Bitbucket returned a response body that could not be read.",
+                    cause,
+                  }),
+              ),
+            );
+            return {
+              status: response.status,
+              body,
+              ...(rawLocation ? { location: rawLocation } : {}),
+            };
+          }
+          return yield* responseError("request", response);
+        }
+        return yield* new BitbucketApiError({
+          operation: "request",
+          detail: "Bitbucket returned too many redirects.",
+        });
+      }),
     probeAuth: Effect.suspend(() =>
       resolveActiveCredentials().pipe(
         Effect.flatMap((credentials) =>
@@ -1344,13 +1381,30 @@ export const make = Effect.fn("makeBitbucketApi")(function* () {
       resolveRepository(input).pipe(
         Effect.flatMap((repository) => {
           const states = toBitbucketStates(input.state);
+          const escapedBranch = SourceControlProvider.sourceBranch(input)
+            .replaceAll("\\", "\\\\")
+            .replaceAll('"', '\\"');
+          const explicitSourceRepo =
+            input.source?.owner !== undefined && input.source?.repository !== undefined
+              ? `${input.source.owner}/${input.source.repository}`
+              : null;
+          const filters = [
+            `source.branch.name = "${escapedBranch}"`,
+            ...(explicitSourceRepo !== null
+              ? [
+                  `source.repository.full_name = "${explicitSourceRepo.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`,
+                ]
+              : []),
+            bitbucketStateFilter(states),
+          ];
           const query: Record<string, string | ReadonlyArray<string>> = {
-            pagelen: String(Math.max(1, Math.min(input.limit ?? 20, 50))),
+            // Keep at least 10 results when no source repo filter was supplied so
+            // a single fork PR on the same branch name cannot shadow a same-repo PR.
+            pagelen: String(
+              Math.max(explicitSourceRepo === null ? 10 : 1, Math.min(input.limit ?? 20, 50)),
+            ),
             sort: "-updated_on",
-            q: bitbucketQueryString([
-              `source.branch.name = "${SourceControlProvider.sourceBranch(input).replaceAll('"', '\\"')}"`,
-              bitbucketStateFilter(states),
-            ]),
+            q: bitbucketQueryString(filters),
             state: states,
           };
 
@@ -1400,7 +1454,7 @@ export const make = Effect.fn("makeBitbucketApi")(function* () {
         const workspacesResult = yield* Effect.gen(function* () {
           const slugs: string[] = [];
           let nextUrl: string | null = apiUrl("/workspaces?pagelen=50");
-          for (let page = 0; page < MAX_BITBUCKET_WORKSPACE_PAGES && nextUrl !== null; page += 1) {
+          for (let page = 0; page < MAX_WORKSPACE_PAGES && nextUrl !== null; page += 1) {
             const authorizedUrl: string = yield* resolveAuthorizedRequestUrl(
               "listRepositories",
               config.baseUrl,
@@ -1458,9 +1512,7 @@ export const make = Effect.fn("makeBitbucketApi")(function* () {
                 );
                 for (
                   let page = 0;
-                  page < MAX_BITBUCKET_REPO_PAGES_PER_WORKSPACE &&
-                  nextUrl !== null &&
-                  items.length < limit;
+                  page < MAX_REPO_PAGES_PER_WORKSPACE && nextUrl !== null && items.length < limit;
                   page += 1
                 ) {
                   const authorizedUrl: string = yield* resolveAuthorizedRequestUrl(

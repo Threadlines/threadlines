@@ -29,6 +29,7 @@ import {
 import {
   canAttemptPullRequestWrite,
   hasConfirmedPullRequestWriteAccess,
+  parseBitbucketPullRequestUrl,
   parseGitLabMergeRequestUrl,
 } from "@threadlines/shared/sourceControl";
 
@@ -392,6 +393,9 @@ export function composerAutoMergeControl(
       status: step.kind === "merge" ? "Merging shortly" : step.reason,
     };
   }
+  if (detail.provider === "bitbucket") {
+    return { kind: "hidden" };
+  }
   if (!canAttemptPullRequestWrite(detail.viewer)) {
     return { kind: "unavailable", reason: "Write access is needed to merge" };
   }
@@ -535,19 +539,26 @@ function serverAutoMergeStep(
 
 /**
  * Whether the popover offers "Fix failing checks and review comments". GitHub
- * is always watched, and GitLab is watched when the connected server advertises
- * `gitLabPullRequestAutomation`. Until the detail lands there is nothing to say
- * the host is one the server can read, so the switch waits rather than
- * appearing and then vanishing.
+ * is always watched, GitLab is watched when the connected server advertises
+ * `gitLabPullRequestAutomation`, and Bitbucket Cloud is watched when the server
+ * advertises `bitbucketPullRequestAutomation`. Until the detail lands there is
+ * nothing to say the host is one the server can read, so the switch waits
+ * rather than appearing and then vanishing.
  */
 export function composerAutoFixOffered(
   detail: PullRequestDetail | undefined,
-  options?: { readonly gitLabPullRequestAutomation?: boolean },
+  options?: {
+    readonly gitLabPullRequestAutomation?: boolean;
+    readonly bitbucketPullRequestAutomation?: boolean;
+  },
 ): boolean {
   if (detail?.provider === "github") {
     return true;
   }
-  return detail?.provider === "gitlab" && options?.gitLabPullRequestAutomation === true;
+  if (detail?.provider === "gitlab") {
+    return options?.gitLabPullRequestAutomation === true;
+  }
+  return detail?.provider === "bitbucket" && options?.bitbucketPullRequestAutomation === true;
 }
 
 /** The host's own checks or pipelines page for a change request. */
@@ -558,6 +569,12 @@ export function pullRequestChecksUrl(url: string, provider?: SourceControlProvid
     (provider === undefined && parseGitLabMergeRequestUrl(normalized) !== null)
   ) {
     return `${normalized}/pipelines`;
+  }
+  if (
+    provider === "bitbucket" ||
+    (provider === undefined && parseBitbucketPullRequestUrl(normalized) !== null)
+  ) {
+    return normalized;
   }
   return `${normalized}/checks`;
 }

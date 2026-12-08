@@ -59,6 +59,29 @@ export function pullRequestChecksInMotion(
 /** What a read's checks are still waiting on; see `pullRequestChecksWait`. */
 export type PullRequestChecksWait = "push" | "checks";
 
+const HEX_COMMIT_SHA_PATTERN = /^[0-9a-f]{7,40}$/u;
+
+/**
+ * Whether two commit SHAs name the same commit. Bitbucket Cloud's pull request
+ * object carries a 12-character short hash while Git status carries the full
+ * 40-character SHA, so prefix-matching two hex SHAs (at least 7 hex chars each)
+ * treats the short and full spellings of the same commit as equal.
+ */
+export function sameCommitSha(left: string, right: string): boolean {
+  const a = left.trim().toLowerCase();
+  const b = right.trim().toLowerCase();
+  if (a.length === 0 || b.length === 0) {
+    return false;
+  }
+  if (a === b) {
+    return true;
+  }
+  if (!HEX_COMMIT_SHA_PATTERN.test(a) || !HEX_COMMIT_SHA_PATTERN.test(b)) {
+    return false;
+  }
+  return a.length < b.length ? b.startsWith(a) : a.startsWith(b);
+}
+
 /**
  * What a read of an open pull request is still waiting on the host for, where
  * its checks cannot be taken at their word yet. `push`: the read names another
@@ -80,7 +103,11 @@ export function pullRequestChecksWait(
   if (detail.state !== "open") {
     return null;
   }
-  if (pushedHead !== null && detail.headSha !== undefined && detail.headSha !== pushedHead) {
+  if (
+    pushedHead !== null &&
+    detail.headSha !== undefined &&
+    !sameCommitSha(detail.headSha, pushedHead)
+  ) {
     return "push";
   }
   const updatedAt = Date.parse(detail.updatedAt);

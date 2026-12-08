@@ -199,6 +199,21 @@ describe("decider inbox lifecycle", () => {
       payload: { threadId, number: 77, url: gitlabUrl, linkedAt: now },
     });
 
+    const bitbucketUrl = "https://bitbucket.org/acme/widgets/pull-requests/88/diff";
+    expect(
+      await decide({
+        type: "thread.pull-request.link",
+        commandId: CommandId.make("cmd-link-bitbucket"),
+        threadId,
+        number: 88,
+        url: bitbucketUrl,
+        createdAt: now,
+      }),
+    ).toMatchObject({
+      type: "thread.pull-request-linked",
+      payload: { threadId, number: 88, url: bitbucketUrl, linkedAt: now },
+    });
+
     const linked = makeReadModel();
     const withLinked: OrchestrationReadModel = {
       ...linked,

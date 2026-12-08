@@ -194,4 +194,15 @@ describe("resolvePullRequestAutoMergeStep", () => {
       kind: "merge",
     });
   });
+
+  it("stops immediately on Bitbucket Cloud because unattended auto-merge is unsupported", () => {
+    expect(
+      resolvePullRequestAutoMergeStep(
+        input({ provider: "bitbucket", headSha: "9e0b7a1f3c4d", mergeGate: "clear" }),
+      ),
+    ).toEqual({
+      kind: "stop",
+      reason: "Bitbucket Cloud does not support automatic merge",
+    });
+  });
 });

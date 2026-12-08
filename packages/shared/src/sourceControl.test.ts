@@ -10,6 +10,7 @@ import {
   defaultSourceControlHost,
   detectSourceControlProviderFromRemoteUrl,
   extractTrailingCoAuthorTrailers,
+  findBitbucketPullRequestUrls,
   findChangeRequestUrls,
   findGitLabMergeRequestUrls,
   findPullRequestUrls,
@@ -19,6 +20,7 @@ import {
   isValidSourceControlAccountLogin,
   normalizeSourceControlAuthHost,
   parseAzureDevOpsPullRequestUrlRepository,
+  parseBitbucketPullRequestUrl,
   parseChangeRequestUrl,
   parseGitLabMergeRequestUrl,
   parsePullRequestUrl,
@@ -427,6 +429,71 @@ describe("parseGitLabMergeRequestUrl and findGitLabMergeRequestUrls", () => {
       { provider: "github", host: "github.com", repository: "acme/app", number: 5 },
       { provider: "gitlab", host: "gitlab.com", repository: "acme/sub/app", number: 12 },
       { provider: "gitlab", host: "code.corp.internal", repository: "org/repo", number: 3 },
+    ]);
+  });
+});
+
+describe("parseBitbucketPullRequestUrl and findBitbucketPullRequestUrls", () => {
+  it("parses Bitbucket Cloud PR URLs with subpaths and rejects arbitrary bitbucket hosts or invalid paths", () => {
+    expect(
+      parseBitbucketPullRequestUrl("https://bitbucket.org/acme/widgets/pull-requests/42/diff"),
+    ).toEqual({
+      host: "bitbucket.org",
+      repository: "acme/widgets",
+      number: 42,
+    });
+    expect(
+      parseBitbucketPullRequestUrl("https://altssh.bitbucket.org/acme/widgets/pull-requests/7"),
+    ).toEqual({
+      host: "bitbucket.org",
+      repository: "acme/widgets",
+      number: 7,
+    });
+    expect(
+      parseBitbucketPullRequestUrl("https://bitbucket.acme.internal/acme/widgets/pull-requests/9"),
+    ).toBeNull();
+    expect(
+      parseBitbucketPullRequestUrl("https://bitbucket.acme.internal/acme/widgets/pull-requests/9", {
+        allowedHosts: new Set(["bitbucket.acme.internal"]),
+      }),
+    ).toEqual({
+      host: "bitbucket.acme.internal",
+      repository: "acme/widgets",
+      number: 9,
+    });
+    expect(
+      parseBitbucketPullRequestUrl("https://bitbucket.org/acme/../pull-requests/42"),
+    ).toBeNull();
+    expect(
+      parseBitbucketPullRequestUrl("https://bitbucket.org/acme/sub/widgets/pull-requests/42"),
+    ).toBeNull();
+  });
+
+  it("extracts deduplicated Bitbucket PR URLs and wires parseChangeRequestUrl and findChangeRequestUrls", () => {
+    const text = [
+      "Opened [#18](https://bitbucket.org/Acme/Widgets/pull-requests/18).",
+      "See https://bitbucket.org/acme/widgets/pull-requests/18/commits and",
+      "https://bitbucket.org/acme/widgets/pull-requests/19/diff plus",
+      "https://github.com/acme/widgets/pull/5.",
+    ].join("\n");
+    expect(findBitbucketPullRequestUrls(text)).toEqual([
+      { host: "bitbucket.org", repository: "Acme/Widgets", number: 18 },
+      { host: "bitbucket.org", repository: "acme/widgets", number: 19 },
+    ]);
+    expect(
+      parseChangeRequestUrl("https://bitbucket.org/acme/widgets/pull-requests/18/diff", {
+        provider: "bitbucket",
+      }),
+    ).toEqual({
+      provider: "bitbucket",
+      host: "bitbucket.org",
+      repository: "acme/widgets",
+      number: 18,
+    });
+    expect(findChangeRequestUrls(text)).toEqual([
+      { provider: "github", host: "github.com", repository: "acme/widgets", number: 5 },
+      { provider: "bitbucket", host: "bitbucket.org", repository: "Acme/Widgets", number: 18 },
+      { provider: "bitbucket", host: "bitbucket.org", repository: "acme/widgets", number: 19 },
     ]);
   });
 });

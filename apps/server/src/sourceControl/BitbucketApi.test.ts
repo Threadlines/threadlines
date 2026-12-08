@@ -1271,3 +1271,120 @@ it.effect(
     });
   },
 );
+
+it.effect(
+  "follows same-origin GET redirects, blocks cross-origin redirects, and returns Location on HTTP 202",
+  () => {
+    const requestedUrls: string[] = [];
+    const { layer } = makeLayer({
+      response: (request) => {
+        requestedUrls.push(request.url);
+        if (request.url.endsWith("/pullrequests/7/diffstat")) {
+          return new Response("", {
+            status: 302,
+            headers: { location: "/2.0/repositories/pingdotgg/t3code/diffstat/abc..def" },
+          });
+        }
+        if (request.url.endsWith("/diffstat/abc..def")) {
+          return Response.json({ values: [{ lines_added: 3, lines_removed: 1 }] });
+        }
+        if (request.url.endsWith("/pullrequests/7/cross-origin")) {
+          return new Response("", {
+            status: 302,
+            headers: { location: "https://evil.example/steal-auth" },
+          });
+        }
+        if (request.url.endsWith("/pullrequests/7/merge")) {
+          return new Response(JSON.stringify({ task_status: "PENDING" }), {
+            status: 202,
+            headers: {
+              "content-type": "application/json",
+              location:
+                "https://api.test.local/2.0/repositories/pingdotgg/t3code/pullrequests/7/merge/task-status/t1",
+            },
+          });
+        }
+        return Response.json({});
+      },
+    });
+
+    return Effect.gen(function* () {
+      const bitbucket = yield* BitbucketApi.BitbucketApi;
+      const redirected = yield* bitbucket.request({
+        method: "GET",
+        path: "/repositories/pingdotgg/t3code/pullrequests/7/diffstat",
+      });
+      assert.equal(redirected.status, 200);
+      assert.include(redirected.body, '"lines_added":3');
+      assert.deepStrictEqual(requestedUrls.slice(0, 2), [
+        "https://api.test.local/2.0/repositories/pingdotgg/t3code/pullrequests/7/diffstat",
+        "https://api.test.local/2.0/repositories/pingdotgg/t3code/diffstat/abc..def",
+      ]);
+
+      const blocked = yield* bitbucket
+        .request({
+          method: "GET",
+          path: "/repositories/pingdotgg/t3code/pullrequests/7/cross-origin",
+        })
+        .pipe(Effect.flip);
+      assert.include(blocked.detail, "different host");
+      assert.equal(
+        requestedUrls.some((url) => url.includes("evil.example")),
+        false,
+      );
+
+      const accepted = yield* bitbucket.request({
+        method: "POST",
+        path: "/repositories/pingdotgg/t3code/pullrequests/7/merge",
+        body: JSON.stringify({ merge_strategy: "squash" }),
+      });
+      assert.equal(accepted.status, 202);
+      assert.equal(
+        accepted.location,
+        "https://api.test.local/2.0/repositories/pingdotgg/t3code/pullrequests/7/merge/task-status/t1",
+      );
+    }).pipe(Effect.provide(layer));
+  },
+);
+
+it.effect(
+  "filters listPullRequests by source.repository.full_name only when both owner and repository are given",
+  () => {
+    const { execute, layer } = makeLayer({
+      response: () => Response.json({ values: [] }),
+    });
+
+    return Effect.gen(function* () {
+      const bitbucket = yield* BitbucketApi.BitbucketApi;
+      yield* bitbucket.listPullRequests({
+        cwd: "/repo",
+        headSelector: "feature/scoped",
+        source: { owner: "pingdotgg", repository: "t3code", refName: "feature/scoped" },
+        state: "open",
+        limit: 1,
+      });
+      assert.deepStrictEqual(execute.mock.calls[0]?.[0].urlParams.params, [
+        ["pagelen", "1"],
+        ["sort", "-updated_on"],
+        [
+          "q",
+          'source.branch.name = "feature/scoped" AND source.repository.full_name = "pingdotgg/t3code" AND state = "OPEN"',
+        ],
+        ["state", "OPEN"],
+      ]);
+
+      yield* bitbucket.listPullRequests({
+        cwd: "/repo",
+        headSelector: "origin:feature/unscoped",
+        state: "open",
+        limit: 1,
+      });
+      assert.deepStrictEqual(execute.mock.calls[1]?.[0].urlParams.params, [
+        ["pagelen", "10"],
+        ["sort", "-updated_on"],
+        ["q", 'source.branch.name = "feature/unscoped" AND state = "OPEN"'],
+        ["state", "OPEN"],
+      ]);
+    }).pipe(Effect.provide(layer));
+  },
+);

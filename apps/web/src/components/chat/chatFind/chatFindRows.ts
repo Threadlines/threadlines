@@ -25,6 +25,7 @@ export interface ChatFindRowContext {
   readonly sideAnswerRequests: { has(requestId: NonNullable<ChatMessage["requestId"]>): boolean };
   readonly allowedPullRequestHosts?: ReadonlySet<string> | undefined;
   readonly allowedGitLabHosts?: ReadonlySet<string> | undefined;
+  readonly allowedBitbucketHosts?: ReadonlySet<string> | undefined;
 }
 
 const blocksCache = new WeakMap<object, { readonly key: string; readonly blocks: string[] }>();
@@ -64,6 +65,7 @@ function messageBlocks(
           visualizations: context.visualizations,
           allowedPullRequestHosts: context.allowedPullRequestHosts,
           allowedGitLabHosts: context.allowedGitLabHosts,
+          allowedBitbucketHosts: context.allowedBitbucketHosts,
         }),
       );
     }
@@ -92,6 +94,7 @@ function messageBlocks(
           visualizations: false,
           allowedPullRequestHosts: context.allowedPullRequestHosts,
           allowedGitLabHosts: context.allowedGitLabHosts,
+          allowedBitbucketHosts: context.allowedBitbucketHosts,
         }),
       );
     case "outside-message":
@@ -107,6 +110,7 @@ function messageBlocks(
           visualizations: false,
           allowedPullRequestHosts: context.allowedPullRequestHosts,
           allowedGitLabHosts: context.allowedGitLabHosts,
+          allowedBitbucketHosts: context.allowedBitbucketHosts,
         }),
       );
     case "thread-message":
@@ -120,6 +124,7 @@ function messageBlocks(
           visualizations: false,
           allowedPullRequestHosts: context.allowedPullRequestHosts,
           allowedGitLabHosts: context.allowedGitLabHosts,
+          allowedBitbucketHosts: context.allowedBitbucketHosts,
         }),
       );
     case "invite": {
@@ -140,7 +145,10 @@ export function chatFindContextKey(context: ChatFindRowContext): string {
   const gitlabHosts = context.allowedGitLabHosts
     ? [...context.allowedGitLabHosts].toSorted().join(",")
     : "";
-  return `${context.cwd ?? ""}|${context.visualizations}|${skillsKey(context.skills)}|${hosts}|${gitlabHosts}`;
+  const bitbucketHosts = context.allowedBitbucketHosts
+    ? [...context.allowedBitbucketHosts].toSorted().join(",")
+    : "";
+  return `${context.cwd ?? ""}|${context.visualizations}|${skillsKey(context.skills)}|${hosts}|${gitlabHosts}|${bitbucketHosts}`;
 }
 
 /**
@@ -166,6 +174,8 @@ export function findableRowBlocks(
         isStreaming: false,
         visualizations: context.visualizations,
         allowedPullRequestHosts: context.allowedPullRequestHosts,
+        allowedGitLabHosts: context.allowedGitLabHosts,
+        allowedBitbucketHosts: context.allowedBitbucketHosts,
       }),
     ]);
   }

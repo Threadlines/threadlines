@@ -241,9 +241,9 @@ function withEventBase(
 type PlannedOrchestrationEvent = Omit<OrchestrationEvent, "sequence">;
 
 /**
- * The number a change request address ends in (`…/pull/42` on GitHub or
- * `…/-/merge_requests/42` on GitLab, self-hosted included); null for any other
- * address.
+ * The number a change request address ends in (`…/pull/42` on GitHub,
+ * `…/-/merge_requests/42` on GitLab, or `…/pull-requests/42` on Bitbucket
+ * Cloud, self-hosted included); null for any other address.
  */
 function pullRequestUrlNumber(url: string): number | null {
   const trimmed = url.trim();
@@ -251,7 +251,8 @@ function pullRequestUrlNumber(url: string): number | null {
     /\/pull\/(\d+)\/?(?:[?#].*)?$/u.exec(trimmed)?.[1] ??
     /\/(?:-\/)?merge_requests\/(\d+)(?:\/(?:diffs|commits|pipelines|reports))?\/?(?:[?#].*)?$/u.exec(
       trimmed,
-    )?.[1];
+    )?.[1] ??
+    /\/pull-requests\/(\d+)(?:\/[^?#]*)?(?:[?#].*)?$/u.exec(trimmed)?.[1];
   return digits === undefined ? null : Number(digits);
 }
 

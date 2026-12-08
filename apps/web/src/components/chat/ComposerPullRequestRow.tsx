@@ -508,6 +508,10 @@ function ComposerPullRequestChecksPopover({
     pullRequest.environmentId,
     "gitLabPullRequestAutomation",
   );
+  const bitbucketPullRequestAutomation = useConnectedComputerCapability(
+    pullRequest.environmentId,
+    "bitbucketPullRequestAutomation",
+  );
   const notice = composerPullRequestChecksNotice({
     detail,
     failed: read.error !== null,
@@ -564,7 +568,10 @@ function ComposerPullRequestChecksPopover({
           onOpenExternal={onOpenExternal}
         />
       ) : null}
-      {composerAutoFixOffered(detail, { gitLabPullRequestAutomation }) ? (
+      {composerAutoFixOffered(detail, {
+        gitLabPullRequestAutomation,
+        bitbucketPullRequestAutomation,
+      }) ? (
         <ComposerPullRequestThreadSwitch
           checked={pullRequest.autoFix.checked}
           onCheckedChange={pullRequest.autoFix.onChange}

@@ -303,6 +303,12 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
    */
   gitLabPullRequestAutomation: Schema.optionalKey(Schema.Boolean),
   /**
+   * The server links Bitbucket Cloud pull requests from assistant messages,
+   * supports Bitbucket PR lookup, and watches them for auto-fix. Older servers
+   * omit it; clients keep Bitbucket auto-fix hidden for them.
+   */
+  bitbucketPullRequestAutomation: Schema.optionalKey(Schema.Boolean),
+  /**
    * The server persists and applies per-project Source Control overrides
    * (`ServerSettings.sourceControlProjectOverrides`) and honors optional
    * `projectId` on Git and worktree RPC inputs. Older servers omit it; clients

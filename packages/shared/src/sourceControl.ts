@@ -503,6 +503,17 @@ const GITLAB_MERGE_REQUEST_URL_PATTERN =
 const GITLAB_MERGE_REQUEST_URL_IN_TEXT_PATTERN =
   /https:\/\/([^/\s()[\]<>"'`]+)\/([^/\s()[\]<>"'`]+(?:\/[^/\s()[\]<>"'`]+)+?)\/(?:-\/)?merge_requests\/(\d+)(?:\/(?:diffs|commits|pipelines|reports))?/gi;
 
+/**
+ * A Bitbucket Cloud pull request's address: host, `workspace/repository`,
+ * `/pull-requests/<number>`, and optional subpaths (`/diff`, `/commits`,
+ * `/activity`, `/overview`, or a legacy slug).
+ */
+const BITBUCKET_PULL_REQUEST_URL_PATTERN =
+  /^https:\/\/(?<host>[^/\s?#]+)\/(?<repository>[^/\s?#]+\/[^/\s?#]+)\/pull-requests\/(?<number>\d+)(?:[/?#].*)?$/i;
+
+const BITBUCKET_PULL_REQUEST_URL_IN_TEXT_PATTERN =
+  /https:\/\/([^/\s()[\]<>"'`]+)\/([^/\s()[\]<>"'`]+\/[^/\s()[\]<>"'`]+)\/pull-requests\/(\d+)/gi;
+
 /** A GitHub pull request the app can address by itself: its host, repository, and number. */
 export interface PullRequestUrlReference {
   /** Canonical lowercase host, e.g. `github.com` or `github.acme.internal`. */
@@ -547,6 +558,49 @@ function isAllowedGitLabMergeRequestHost(
     return false;
   }
   return options.allowedHosts.has(host) || options.allowedHosts.has(hostname);
+}
+
+function isAllowedBitbucketPullRequestHost(
+  host: string,
+  options?: PullRequestUrlParseOptions,
+): boolean {
+  const hostname = parseHostName(host);
+  if (isBitbucketHost(hostname)) {
+    return true;
+  }
+  if (!options?.allowedHosts || options.allowedHosts.size === 0) {
+    return false;
+  }
+  return options.allowedHosts.has(host) || options.allowedHosts.has(hostname);
+}
+
+function isValidBitbucketRepositoryPath(repository: string): boolean {
+  const segments = repository.split("/");
+  if (segments.length !== 2) {
+    return false;
+  }
+  return segments.every((segment) => segment.length > 0 && segment !== "." && segment !== "..");
+}
+
+function toBitbucketPullRequestUrlReference(
+  rawHost: string | undefined,
+  repository: string | undefined,
+  rawNumber: string | undefined,
+  options?: PullRequestUrlParseOptions,
+): PullRequestUrlReference | null {
+  const host = canonicalSourceControlHost(rawHost);
+  const number = Number(rawNumber ?? Number.NaN);
+  if (
+    host === null ||
+    !isAllowedBitbucketPullRequestHost(host, options) ||
+    repository === undefined ||
+    !isValidBitbucketRepositoryPath(repository) ||
+    !Number.isSafeInteger(number) ||
+    number <= 0
+  ) {
+    return null;
+  }
+  return { host, repository, number };
 }
 
 function isValidGitLabRepositoryPath(repository: string): boolean {
@@ -640,18 +694,38 @@ export function parseGitLabMergeRequestUrl(
   );
 }
 
+/**
+ * The Bitbucket Cloud pull request a web address points at, or null when it
+ * points at something else. Matches `bitbucket.org`, `altssh.bitbucket.org`,
+ * and any host explicitly listed in `options.allowedHosts`.
+ */
+export function parseBitbucketPullRequestUrl(
+  href: string,
+  options?: PullRequestUrlParseOptions,
+): PullRequestUrlReference | null {
+  const match = BITBUCKET_PULL_REQUEST_URL_PATTERN.exec(href.trim());
+  return toBitbucketPullRequestUrlReference(
+    match?.groups?.["host"],
+    match?.groups?.["repository"],
+    match?.groups?.["number"],
+    options,
+  );
+}
+
+export type ChangeRequestUrlProvider = "github" | "gitlab" | "bitbucket";
+
 export interface ChangeRequestUrlReference extends PullRequestUrlReference {
-  readonly provider: "github" | "gitlab";
+  readonly provider: ChangeRequestUrlProvider;
 }
 
 /**
- * Parse a GitHub pull request or GitLab merge request web URL. Pass `provider`
- * to constrain matching to one host family.
+ * Parse a GitHub, GitLab, or Bitbucket Cloud change request web URL. Pass
+ * `provider` to constrain matching to one host family.
  */
 export function parseChangeRequestUrl(
   href: string,
   options?: PullRequestUrlParseOptions & {
-    readonly provider?: "github" | "gitlab";
+    readonly provider?: ChangeRequestUrlProvider;
   },
 ): ChangeRequestUrlReference | null {
   if (options?.provider === "github") {
@@ -662,12 +736,20 @@ export function parseChangeRequestUrl(
     const ref = parseGitLabMergeRequestUrl(href, options);
     return ref === null ? null : { ...ref, provider: "gitlab" };
   }
+  if (options?.provider === "bitbucket") {
+    const ref = parseBitbucketPullRequestUrl(href, options);
+    return ref === null ? null : { ...ref, provider: "bitbucket" };
+  }
   const github = parsePullRequestUrl(href, options);
   if (github !== null) {
     return { ...github, provider: "github" };
   }
   const gitlab = parseGitLabMergeRequestUrl(href, options);
-  return gitlab === null ? null : { ...gitlab, provider: "gitlab" };
+  if (gitlab !== null) {
+    return { ...gitlab, provider: "gitlab" };
+  }
+  const bitbucket = parseBitbucketPullRequestUrl(href, options);
+  return bitbucket === null ? null : { ...bitbucket, provider: "bitbucket" };
 }
 
 /**
@@ -779,13 +861,34 @@ export function findGitLabMergeRequestUrls(
 }
 
 /**
- * Find GitHub pull request and/or GitLab merge request URLs in text,
+ * Every Bitbucket Cloud pull request a piece of text links to, each once per
+ * host and repository, in first-mention order.
+ */
+export function findBitbucketPullRequestUrls(
+  text: string,
+  options?: PullRequestUrlParseOptions,
+): ReadonlyArray<PullRequestUrlReference> {
+  const found = new Map<string, PullRequestUrlReference>();
+  for (const match of text.matchAll(BITBUCKET_PULL_REQUEST_URL_IN_TEXT_PATTERN)) {
+    const reference = toBitbucketPullRequestUrlReference(match[1], match[2], match[3], options);
+    const key = reference
+      ? `${reference.host}/${reference.repository.toLowerCase()}#${reference.number}`
+      : null;
+    if (reference && key !== null && !found.has(key)) {
+      found.set(key, reference);
+    }
+  }
+  return [...found.values()];
+}
+
+/**
+ * Find GitHub, GitLab, and/or Bitbucket Cloud change request URLs in text,
  * deduplicated per provider, host, repository, and number.
  */
 export function findChangeRequestUrls(
   text: string,
   options?: PullRequestUrlParseOptions & {
-    readonly provider?: "github" | "gitlab";
+    readonly provider?: ChangeRequestUrlProvider;
   },
 ): ReadonlyArray<ChangeRequestUrlReference> {
   if (options?.provider === "github") {
@@ -793,6 +896,12 @@ export function findChangeRequestUrls(
   }
   if (options?.provider === "gitlab") {
     return findGitLabMergeRequestUrls(text, options).map((ref) => ({ ...ref, provider: "gitlab" }));
+  }
+  if (options?.provider === "bitbucket") {
+    return findBitbucketPullRequestUrls(text, options).map((ref) => ({
+      ...ref,
+      provider: "bitbucket",
+    }));
   }
   return [
     ...findPullRequestUrls(text, options).map((ref) => ({
@@ -802,6 +911,10 @@ export function findChangeRequestUrls(
     ...findGitLabMergeRequestUrls(text, options).map((ref) => ({
       ...ref,
       provider: "gitlab" as const,
+    })),
+    ...findBitbucketPullRequestUrls(text, options).map((ref) => ({
+      ...ref,
+      provider: "bitbucket" as const,
     })),
   ];
 }
