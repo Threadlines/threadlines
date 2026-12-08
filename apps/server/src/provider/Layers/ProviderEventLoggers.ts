@@ -32,8 +32,10 @@ import path from "node:path";
 
 import * as Config from "effect/Config";
 import * as Context from "effect/Context";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Schedule from "effect/Schedule";
 
 import { ServerConfig } from "../../config.ts";
 import { SecretScrubber, type SecretScrubberShape } from "../../secrets/SecretScrubber.ts";
@@ -41,7 +43,17 @@ import {
   cleanupProviderEventLogDirectory,
   type EventNdjsonLogger,
   makeEventNdjsonLogger,
+  type ProviderEventLogCleanupOptions,
 } from "./EventNdjsonLogger.ts";
+
+const DEFAULT_WRITER_IDLE_MS = 5 * 60 * 1_000;
+const DEFAULT_CLEANUP_INTERVAL_MS = 2 * 60 * 60 * 1_000;
+
+export interface ProviderEventLoggersLiveOptions {
+  readonly cleanupIntervalMs?: number;
+  readonly writerIdleMs?: number;
+  readonly cleanupOptions?: Omit<ProviderEventLogCleanupOptions, "isFileActive">;
+}
 
 export interface ProviderEventLoggersShape {
   readonly native: EventNdjsonLogger | undefined;
@@ -94,59 +106,76 @@ function scrubJsonLine(
  * If the directory create fails for either stream, the corresponding field
  * is `undefined` and writes from that stream become no-ops downstream.
  */
-export const ProviderEventLoggersLive = Layer.effect(
-  ProviderEventLoggers,
-  Effect.gen(function* () {
-    const { providerEventLogPath } = yield* ServerConfig;
-    // Token-sized stream pieces are left out of both logs unless this is set
-    // (see EventLogWriteOptions.streamFragment).
-    const keepStreamFragments = yield* Config.Boolean(
-      "THREADLINES_PROVIDER_LOG_STREAM_FRAGMENTS",
-    ).pipe(
-      Config.withDefault(false),
-      Effect.orElseSucceed(() => false),
-    );
-    // Raw provider messages, written before any event passes the hook in
-    // ProviderService: saved keys are hidden here, line by line. The
-    // canonical log only ever gets events the hook already scrubbed.
-    const secretScrubber = yield* SecretScrubber;
-    const native = yield* makeEventNdjsonLogger(providerEventLogPath, {
-      stream: "native",
-      keepStreamFragments,
-      scrubLine: (line) => scrubJsonLine(secretScrubber, line),
-    });
-    const canonical = yield* makeEventNdjsonLogger(providerEventLogPath, {
-      stream: "canonical",
-      keepStreamFragments,
-    });
-    yield* cleanupProviderEventLogDirectory(path.dirname(providerEventLogPath), {
-      isFileActive: (candidatePath) =>
-        (native?.hasActivePath?.(candidatePath) ?? false) ||
-        (canonical?.hasActivePath?.(candidatePath) ?? false),
-    }).pipe(
-      Effect.flatMap((cleanup) => {
+export const makeProviderEventLoggersLive = (options?: ProviderEventLoggersLiveOptions) =>
+  Layer.effect(
+    ProviderEventLoggers,
+    Effect.gen(function* () {
+      const { providerEventLogPath } = yield* ServerConfig;
+      const writerIdleMs = Math.max(0, options?.writerIdleMs ?? DEFAULT_WRITER_IDLE_MS);
+      const cleanupIntervalMs = Math.max(
+        1,
+        options?.cleanupIntervalMs ?? DEFAULT_CLEANUP_INTERVAL_MS,
+      );
+      // Token-sized stream pieces are left out of both logs unless this is set
+      // (see EventLogWriteOptions.streamFragment).
+      const keepStreamFragments = yield* Config.Boolean(
+        "THREADLINES_PROVIDER_LOG_STREAM_FRAGMENTS",
+      ).pipe(
+        Config.withDefault(false),
+        Effect.orElseSucceed(() => false),
+      );
+      // Raw provider messages, written before any event passes the hook in
+      // ProviderService: saved keys are hidden here, line by line. The
+      // canonical log only ever gets events the hook already scrubbed.
+      const secretScrubber = yield* SecretScrubber;
+      const native = yield* makeEventNdjsonLogger(providerEventLogPath, {
+        stream: "native",
+        keepStreamFragments,
+        scrubLine: (line) => scrubJsonLine(secretScrubber, line),
+      });
+      const canonical = yield* makeEventNdjsonLogger(providerEventLogPath, {
+        stream: "canonical",
+        keepStreamFragments,
+      });
+
+      const runCleanupPass = Effect.gen(function* () {
+        yield* native?.evictIdleWriters?.(writerIdleMs) ?? Effect.void;
+        yield* canonical?.evictIdleWriters?.(writerIdleMs) ?? Effect.void;
+        const cleanup = yield* cleanupProviderEventLogDirectory(
+          path.dirname(providerEventLogPath),
+          {
+            ...options?.cleanupOptions,
+            isFileActive: (candidatePath) =>
+              (native?.hasActivePath?.(candidatePath) ?? false) ||
+              (canonical?.hasActivePath?.(candidatePath) ?? false),
+          },
+        );
         if (cleanup.deletedFiles > 0 || cleanup.errorCount > 0) {
           const logCleanupResult = cleanup.errorCount > 0 ? Effect.logWarning : Effect.logInfo;
-          return logCleanupResult("provider event log cleanup completed", {
+          yield* logCleanupResult("provider event log cleanup completed", {
             deletedFiles: cleanup.deletedFiles,
             deletedBytes: cleanup.deletedBytes,
             retainedBytes: cleanup.retainedBytes,
             errorCount: cleanup.errorCount,
           });
         }
-        return Effect.void;
-      }),
-      Effect.ignoreCause({ log: true }),
-      Effect.forkScoped,
-    );
-    yield* Effect.addFinalizer(() =>
-      Effect.all([native?.close() ?? Effect.void, canonical?.close() ?? Effect.void], {
-        discard: true,
-      }).pipe(Effect.ignore),
-    );
-    return {
-      native,
-      canonical,
-    } satisfies ProviderEventLoggersShape;
-  }),
-);
+      }).pipe(Effect.ignoreCause({ log: true }));
+
+      yield* runCleanupPass.pipe(
+        Effect.repeat(Schedule.spaced(Duration.millis(cleanupIntervalMs))),
+        Effect.forkScoped,
+      );
+
+      yield* Effect.addFinalizer(() =>
+        Effect.all([native?.close() ?? Effect.void, canonical?.close() ?? Effect.void], {
+          discard: true,
+        }).pipe(Effect.ignore),
+      );
+      return {
+        native,
+        canonical,
+      } satisfies ProviderEventLoggersShape;
+    }),
+  );
+
+export const ProviderEventLoggersLive = makeProviderEventLoggersLive();

@@ -420,9 +420,41 @@ describe("ProviderActivityProjection", () => {
     expect(item?.status).toBe("completed");
     expect(item?.aggregatedOutput).toEqual(expect.stringContaining("line 999"));
     expect(item?.aggregatedOutput?.startsWith("...")).toBe(true);
-    expect(item?.aggregatedOutput?.length).toBeLessThanOrEqual(
-      MAX_THREAD_ACTIVITY_PAYLOAD_TEXT_LENGTH,
-    );
+    expect(item?.aggregatedOutput?.length).toBeLessThanOrEqual(1_200);
+  });
+
+  it("caps output-like keys to 1,200 chars while keeping non-output text up to the general cap", () => {
+    const mediumText = "x".repeat(2_000);
+    const activities = projectRuntimeEventToActivities({
+      type: "item.completed",
+      eventId: EventId.make("evt-output-vs-text"),
+      provider: ProviderDriverKind.make("codex"),
+      threadId: ThreadId.make("thread-1"),
+      turnId: TurnId.make("turn-1"),
+      createdAt: "2026-06-01T12:00:00.000Z",
+      payload: {
+        itemType: "command_execution",
+        title: "Ran command",
+        data: {
+          item: {
+            command: mediumText,
+            stdout: mediumText,
+            note: mediumText,
+          },
+        },
+      },
+    } satisfies ProviderRuntimeEvent);
+
+    const item = (
+      activities[0]?.payload as {
+        data?: { item?: { command?: string; stdout?: string; note?: string } };
+      }
+    )?.data?.item;
+
+    expect(item?.stdout?.length).toBeLessThanOrEqual(1_200);
+    expect(item?.stdout?.startsWith("...")).toBe(true);
+    expect(item?.command).toBe(mediumText);
+    expect(item?.note).toBe(mediumText);
   });
 
   it("keeps the start of a long command line", () => {

@@ -22,7 +22,7 @@ import * as SynchronizedRef from "effect/SynchronizedRef";
 import { toSafeThreadAttachmentSegment } from "../../attachmentStore.ts";
 
 const DEFAULT_MAX_BYTES = 10 * 1024 * 1024;
-const DEFAULT_MAX_FILES = 10;
+const DEFAULT_MAX_FILES = 4;
 const DEFAULT_BATCH_WINDOW_MS = 200;
 const MAX_RETRY_DELAY_MS = 30_000;
 const FLUSH_BUFFER_THRESHOLD = 32;
@@ -30,9 +30,16 @@ const DEFAULT_MAX_BUFFERED_BYTES = 1024 * 1024;
 const GLOBAL_THREAD_SEGMENT = "_global";
 const LOG_SCOPE = "provider-observability";
 const DEFAULT_LOG_CLEANUP_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1_000;
-const DEFAULT_LOG_CLEANUP_MAX_TOTAL_BYTES = 1024 * 1024 * 1024;
+const DEFAULT_LOG_CLEANUP_MAX_TOTAL_BYTES = 512 * 1024 * 1024;
 const DEFAULT_LOG_CLEANUP_PROTECT_RECENT_MS = 24 * 60 * 60 * 1_000;
 const PROVIDER_LOG_FILE_NAME_PATTERN = /\.log(?:\.\d+)?$/;
+const ACTIVE_LOG_FILE_NAME_PATTERN = /^(.+)\.log$/;
+const ROTATED_LOG_FILE_NAME_PATTERN = /\.log\.(\d+)$/;
+const BASE64_REDACTION_MIN_PAYLOAD_CHARS = 4_096;
+const BASE64_DATA_URL_PATTERN =
+  /data:([a-zA-Z0-9.+-]+\/[a-zA-Z0-9.+-]+(?:;[a-zA-Z0-9.=+-]+)*);base64,([A-Za-z0-9+/=_-]{4096,})/g;
+const BASE64_JSON_FIELD_PATTERN =
+  /"(data|base64Data|b64_json|result)":"([A-Za-z0-9+/=_-]{4096,})"/g;
 
 export type EventNdjsonStream = "native" | "canonical" | "orchestration";
 
@@ -52,8 +59,10 @@ export interface EventNdjsonLogger {
   readonly filePath: string;
   /** False when records tagged `streamFragment: true` are discarded without writing. */
   readonly keepsStreamFragments?: boolean;
-  /** True when this logger currently holds an open writer for `filePath` (or its rotations). */
+  /** True when this logger currently holds an open writer for the active base file `filePath`. */
   readonly hasActivePath?: (filePath: string) => boolean;
+  /** Closes and removes thread writers that have had no activity for at least `maxIdleMs`. */
+  readonly evictIdleWriters?: (maxIdleMs: number, nowMs?: number) => Effect.Effect<number>;
   write: (
     event: unknown,
     threadId: ThreadId | null,
@@ -97,7 +106,9 @@ export interface ProviderEventLogCleanupResult {
 }
 
 interface ThreadWriter {
-  writeMessage: (message: string) => Effect.Effect<void>;
+  writeMessage: (message: string) => Effect.Effect<boolean>;
+  isIdle: (cutoffMs: number) => boolean;
+  markClosed: () => void;
   close: () => Effect.Effect<void>;
 }
 
@@ -142,6 +153,42 @@ function isFileNotFoundError(error: unknown): boolean {
 
 function isProviderLogFileName(fileName: string): boolean {
   return PROVIDER_LOG_FILE_NAME_PATTERN.test(fileName);
+}
+
+function getLogRotationIndex(filePath: string): number {
+  const match = ROTATED_LOG_FILE_NAME_PATTERN.exec(path.basename(filePath));
+  if (!match?.[1]) {
+    return 0;
+  }
+  const index = Number.parseInt(match[1], 10);
+  return Number.isFinite(index) && index > 0 ? index : 0;
+}
+
+function redactLargeBase64Payloads(line: string): string {
+  if (line.length <= BASE64_REDACTION_MIN_PAYLOAD_CHARS) {
+    return line;
+  }
+  let next = line;
+  if (next.includes(";base64,")) {
+    next = next.replace(
+      BASE64_DATA_URL_PATTERN,
+      (_match, mimeType: string, payload: string) =>
+        `data:${mimeType};base64,[base64 omitted: ${payload.length} chars]`,
+    );
+  }
+  if (
+    next.includes('"data":"') ||
+    next.includes('"base64Data":"') ||
+    next.includes('"b64_json":"') ||
+    next.includes('"result":"')
+  ) {
+    next = next.replace(
+      BASE64_JSON_FIELD_PATTERN,
+      (_match, key: string, payload: string) =>
+        `"${key}":"[base64 omitted: ${payload.length} chars]"`,
+    );
+  }
+  return next;
 }
 
 export function cleanupProviderEventLogDirectory(
@@ -256,6 +303,7 @@ export function cleanupProviderEventLogDirectory(
       }
     }
 
+    const skippedPaths = new Set<string>();
     yield* Effect.forEach(
       expired,
       (candidate) =>
@@ -263,6 +311,7 @@ export function cleanupProviderEventLogDirectory(
           Effect.tap((deleted) =>
             Effect.sync(() => {
               if (!deleted) {
+                skippedPaths.add(candidate.filePath);
                 remaining.push(candidate);
               }
             }),
@@ -274,16 +323,54 @@ export function cleanupProviderEventLogDirectory(
     let retainedBytes = remaining.reduce((total, candidate) => total + candidate.size, 0);
     if (retainedBytes > maxTotalBytes) {
       const protectedAfterMs = nowMs - protectRecentMs;
-      const sizeCleanupCandidates = remaining
-        .filter((candidate) => candidate.mtimeMs < protectedAfterMs)
+      const olderCandidates = remaining
+        .filter(
+          (candidate) =>
+            !skippedPaths.has(candidate.filePath) && candidate.mtimeMs < protectedAfterMs,
+        )
         .toSorted((left, right) => left.mtimeMs - right.mtimeMs);
 
-      for (const candidate of sizeCleanupCandidates) {
+      for (const candidate of olderCandidates) {
         if (retainedBytes <= maxTotalBytes) {
           break;
         }
         if (yield* deleteCandidate(candidate)) {
           retainedBytes -= candidate.size;
+        } else {
+          skippedPaths.add(candidate.filePath);
+        }
+      }
+
+      // If files within the recent window still exceed the total byte cap
+      // (for example on a long-running server with many busy threads), prune
+      // non-active rotated backups first and then oldest non-active logs.
+      if (retainedBytes > maxTotalBytes) {
+        const recentCandidates = remaining
+          .filter(
+            (candidate) =>
+              !skippedPaths.has(candidate.filePath) && candidate.mtimeMs >= protectedAfterMs,
+          )
+          .toSorted((left, right) => {
+            const leftRotation = getLogRotationIndex(left.filePath);
+            const rightRotation = getLogRotationIndex(right.filePath);
+            const leftIsRotated = leftRotation > 0;
+            const rightIsRotated = rightRotation > 0;
+            if (leftIsRotated !== rightIsRotated) {
+              return leftIsRotated ? -1 : 1;
+            }
+            if (left.mtimeMs !== right.mtimeMs) {
+              return left.mtimeMs - right.mtimeMs;
+            }
+            return rightRotation - leftRotation;
+          });
+
+        for (const candidate of recentCandidates) {
+          if (retainedBytes <= maxTotalBytes) {
+            break;
+          }
+          if (yield* deleteCandidate(candidate)) {
+            retainedBytes -= candidate.size;
+          }
         }
       }
     }
@@ -416,6 +503,8 @@ const makeThreadWriter = Effect.fnUntraced(function* (input: {
   let oversizedRecordWarningReported = false;
   let nextRetryDelayMs = initialRetryDelayMs;
   let bufferedBytes = 0;
+  let activeFlushes = 0;
+  let lastActivityMs = DateTime.toEpochMillis(yield* DateTime.now);
   let buffer: Array<{ readonly line: string; readonly bytes: number }> = [];
 
   type FlushAttemptResult =
@@ -430,6 +519,7 @@ const makeThreadWriter = Effect.fnUntraced(function* (input: {
   const runFlushAsync = (allowDuringBackoff: boolean) =>
     flushSemaphore.withPermits(1)(
       Effect.gen(function* () {
+        activeFlushes += 1;
         if (buffer.length === 0 || (!allowDuringBackoff && recovering)) {
           return {
             result: { ok: true as const, attempted: false } satisfies FlushAttemptResult,
@@ -516,7 +606,17 @@ const makeThreadWriter = Effect.fnUntraced(function* (input: {
           } satisfies FlushAttemptResult,
           reportFailure,
         };
-      }).pipe(Effect.uninterruptible, Effect.withTracerEnabled(false)),
+      }).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            if (activeFlushes > 0) {
+              activeFlushes -= 1;
+            }
+          }),
+        ),
+        Effect.uninterruptible,
+        Effect.withTracerEnabled(false),
+      ),
     );
 
   const reportFlushResult = (outcome: {
@@ -574,25 +674,20 @@ const makeThreadWriter = Effect.fnUntraced(function* (input: {
     ).pipe(Effect.asVoid);
   }
 
-  const writeMessage = (message: string) =>
+  const writeMessage = (message: string): Effect.Effect<boolean> =>
     Effect.gen(function* () {
-      const observedAt = DateTime.formatIso(yield* DateTime.now);
+      const now = yield* DateTime.now;
+      const observedAt = DateTime.formatIso(now);
+      const observedAtMs = DateTime.toEpochMillis(now);
       const line = formatLogLine(input.streamLabel, observedAt, message);
       const bytes = Buffer.byteLength(line);
 
       const enqueueAttempt = (allowFlushRetry: boolean) =>
         Effect.sync(() => {
           if (closed) {
-            return {
-              kind: "done" as const,
-              flushNow: false,
-              schedule: false,
-              scheduleImmediate: false,
-              droppedBytes: 0,
-              reportDrop: false,
-              reportOversized: false,
-            };
+            return { kind: "closed" as const };
           }
+          lastActivityMs = observedAtMs;
           if (bytes > input.maxBytes) {
             const reportOversized = !oversizedRecordWarningReported;
             oversizedRecordWarningReported = true;
@@ -690,8 +785,11 @@ const makeThreadWriter = Effect.fnUntraced(function* (input: {
         firstAttempt.kind === "drain_and_retry"
           ? yield* flush.pipe(Effect.andThen(enqueueAttempt(false)))
           : firstAttempt;
+      if (action.kind === "closed") {
+        return false;
+      }
       if (action.kind !== "done") {
-        return;
+        return true;
       }
       if (action.reportOversized) {
         yield* logWarning("provider event log record exceeds file limit; dropping record", {
@@ -722,6 +820,7 @@ const makeThreadWriter = Effect.fnUntraced(function* (input: {
       if (scheduleAfterFlush) {
         yield* scheduleFlush(action.scheduleImmediate);
       }
+      return true;
     }).pipe(Effect.uninterruptible, Effect.withTracerEnabled(false));
 
   const close = Effect.gen(function* () {
@@ -737,6 +836,17 @@ const makeThreadWriter = Effect.fnUntraced(function* (input: {
 
   return {
     writeMessage,
+    isIdle: (cutoffMs) =>
+      !closed &&
+      activeFlushes === 0 &&
+      buffer.length === 0 &&
+      !flushScheduled &&
+      !immediateFlushScheduled &&
+      !recovering &&
+      lastActivityMs <= cutoffMs,
+    markClosed: () => {
+      closed = true;
+    },
     close: () => close,
   } satisfies ThreadWriter;
 });
@@ -779,9 +889,10 @@ export const makeEventNdjsonLogger = Effect.fnUntraced(function* (
   const threadWritersFastPath = new Map<string, ThreadWriter>();
   const failedSegmentsFastPath = new Set<string>();
   const bufferBudget = makeBufferBudget(maxBufferedBytes);
+  let loggerClosed = false;
 
   const resolveThreadWriter = (threadSegment: string): Effect.Effect<ThreadWriter | undefined> => {
-    if (failedSegmentsFastPath.has(threadSegment)) {
+    if (loggerClosed || failedSegmentsFastPath.has(threadSegment)) {
       return Effect.succeed(undefined);
     }
     const fastExisting = threadWritersFastPath.get(threadSegment);
@@ -789,7 +900,7 @@ export const makeEventNdjsonLogger = Effect.fnUntraced(function* (
       return Effect.succeed(fastExisting);
     }
     return SynchronizedRef.modifyEffect(stateRef, (state) => {
-      if (state.failedSegments.has(threadSegment)) {
+      if (loggerClosed || state.failedSegments.has(threadSegment)) {
         return Effect.succeed([undefined, state] as const);
       }
 
@@ -841,27 +952,76 @@ export const makeEventNdjsonLogger = Effect.fnUntraced(function* (
     if (!serialized) {
       return;
     }
-    const message = options.scrubLine === undefined ? serialized : options.scrubLine(serialized);
+    const redacted = redactLargeBase64Payloads(serialized);
+    const message = options.scrubLine === undefined ? redacted : options.scrubLine(redacted);
 
-    const writer = yield* resolveThreadWriter(threadSegment);
-    if (!writer) {
-      return;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      if (loggerClosed) {
+        return;
+      }
+      const writer = yield* resolveThreadWriter(threadSegment);
+      if (!writer) {
+        return;
+      }
+      const accepted = yield* writer.writeMessage(message);
+      if (accepted) {
+        return;
+      }
     }
+  });
 
-    yield* writer.writeMessage(message);
+  const evictIdleWriters = Effect.fnUntraced(function* (
+    maxIdleMs: number,
+    nowMs?: number,
+  ): Effect.fn.Return<number> {
+    const resolvedNowMs = nowMs ?? DateTime.toEpochMillis(yield* DateTime.now);
+    const cutoffMs = resolvedNowMs - Math.max(0, maxIdleMs);
+    const evicted = yield* SynchronizedRef.modifyEffect(stateRef, (state) =>
+      Effect.sync(() => {
+        const toEvict: Array<ThreadWriter> = [];
+        let nextThreadWriters: Map<string, ThreadWriter> | undefined;
+        for (const [segment, writer] of state.threadWriters) {
+          if (!writer.isIdle(cutoffMs)) {
+            continue;
+          }
+          if (nextThreadWriters === undefined) {
+            nextThreadWriters = new Map(state.threadWriters);
+          }
+          writer.markClosed();
+          nextThreadWriters.delete(segment);
+          threadWritersFastPath.delete(segment);
+          toEvict.push(writer);
+        }
+        if (nextThreadWriters === undefined) {
+          return [toEvict, state] as const;
+        }
+        return [
+          toEvict,
+          {
+            ...state,
+            threadWriters: nextThreadWriters,
+          },
+        ] as const;
+      }),
+    );
+    for (const writer of evicted) {
+      yield* writer.close();
+    }
+    return evicted.length;
   });
 
   const close = Effect.fnUntraced(function* () {
-    yield* SynchronizedRef.modifyEffect(stateRef, (state) =>
-      Effect.gen(function* () {
+    const writers = yield* SynchronizedRef.modifyEffect(stateRef, (state) =>
+      Effect.sync(() => {
+        loggerClosed = true;
         threadWritersFastPath.clear();
         failedSegmentsFastPath.clear();
-        for (const writer of state.threadWriters.values()) {
-          yield* writer.close();
+        const existingWriters = Array.from(state.threadWriters.values());
+        for (const writer of existingWriters) {
+          writer.markClosed();
         }
-
         return [
-          undefined,
+          existingWriters,
           {
             threadWriters: new Map<string, ThreadWriter>(),
             failedSegments: new Set<string>(),
@@ -869,6 +1029,9 @@ export const makeEventNdjsonLogger = Effect.fnUntraced(function* (
         ] as const;
       }),
     );
+    for (const writer of writers) {
+      yield* writer.close();
+    }
   });
 
   const keepStreamFragments = options.keepStreamFragments === true;
@@ -877,15 +1040,16 @@ export const makeEventNdjsonLogger = Effect.fnUntraced(function* (
     if (path.dirname(candidatePath) !== logDirectory) {
       return false;
     }
-    const baseName = path.basename(candidatePath);
-    const segment = baseName.replace(PROVIDER_LOG_FILE_NAME_PATTERN, "");
-    return segment.length > 0 && threadWritersFastPath.has(segment);
+    const match = ACTIVE_LOG_FILE_NAME_PATTERN.exec(path.basename(candidatePath));
+    const segment = match?.[1];
+    return segment !== undefined && segment.length > 0 && threadWritersFastPath.has(segment);
   };
 
   return {
     filePath,
     keepsStreamFragments: keepStreamFragments,
     hasActivePath,
+    evictIdleWriters,
     write: (event, threadId, writeOptions) =>
       writeOptions?.streamFragment === true && !keepStreamFragments
         ? Effect.void

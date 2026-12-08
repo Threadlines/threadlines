@@ -190,9 +190,12 @@ function compactActivityPayloadData(
 ): unknown {
   if (typeof value === "string") {
     if (!shouldCompactPayloadString(key, value, limits)) return value;
-    return key !== undefined && COMMAND_LINE_PAYLOAD_KEYS.has(key)
-      ? truncateCommandLine(value, limits.text)
-      : truncateBlock(value, limits.text);
+    if (key !== undefined && COMMAND_LINE_PAYLOAD_KEYS.has(key)) {
+      return truncateCommandLine(value, limits.text);
+    }
+    const maxLength =
+      key !== undefined && OUTPUT_LIKE_PAYLOAD_KEYS.has(key) ? limits.outputText : limits.text;
+    return truncateBlock(value, maxLength);
   }
 
   if (value === null || typeof value !== "object") {

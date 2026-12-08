@@ -468,9 +468,15 @@ const ReactorLayerLive = Layer.empty.pipe(
   Layer.provideMerge(ProviderCommandReactorLive),
   // Both reactors above take the remote request layers (optionally), so they
   // come after them. The goal wait reactor (started by the orchestration
-  // reactor) reads the scheduler's waiting cards, so it comes before it.
+  // reactor) and auto-archive sweeper read the scheduler's waiting cards, so
+  // they come before it.
   Layer.provideMerge(
-    Layer.mergeAll(GoalWaitReactorLive, RemoteRequestTurnEndsLive, RemoteRequestGateLive),
+    Layer.mergeAll(
+      GoalWaitReactorLive,
+      ThreadAutoArchiveSweeperLive,
+      RemoteRequestTurnEndsLive,
+      RemoteRequestGateLive,
+    ),
   ),
   // Ingestion reads who spoke; the WebSocket route notes it.
   Layer.provideMerge(RealtimeVoiceDevicesLive),
@@ -708,7 +714,6 @@ const OutsideAgentsLayerLive = OutsideAgentConnectionsLive.pipe(
 
 const ProviderRuntimeLayerLive = Layer.mergeAll(
   ProviderSessionReaperLive,
-  ThreadAutoArchiveSweeperLive,
   ContinueAtResetSweeperLive.pipe(Layer.provide(SystemWakeLayerLive)),
 ).pipe(Layer.provideMerge(ProviderLayerLive), Layer.provideMerge(OrchestrationLayerLive));
 
