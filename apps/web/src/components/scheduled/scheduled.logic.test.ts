@@ -14,6 +14,8 @@ import {
   customCadencePatch,
   DEFAULT_WEBHOOK_FORM,
   describeNextRun,
+  describeRecentProblems,
+  describeRecentProblemsCount,
   describeScheduleCall,
   describeTaskSchedule,
   describeWebhookEventOutcome,
@@ -23,9 +25,15 @@ import {
   formProblems,
   formatWhen,
   githubEventFields,
+  hasRunProblems,
   parseScheduleCallResult,
+  RUN_PROBLEM_KIND_LABELS,
+  runStatusDotClass,
+  runStatusLabel,
   scheduleSummary,
   taskForm,
+  taskNeedsAttention,
+  taskRunIndicator,
   webhookFormWithContext,
 } from "./scheduled.logic";
 
@@ -95,6 +103,73 @@ describe("how a task reads", () => {
       "Runs when you start it",
     );
     expect(formatWhen("2026-10-20T07:00:00.000Z", NOW.getTime(), "UTC")).toMatch(/^Yesterday at/);
+  });
+
+  it("formats reported run problems and attention indicators", () => {
+    expect(RUN_PROBLEM_KIND_LABELS.credentials).toBe("Credentials");
+    expect(RUN_PROBLEM_KIND_LABELS.tool_failure).toBe("Tool failure");
+    expect(describeRecentProblemsCount({ consecutiveRuns: 1 })).toBe("Problem in last run");
+    expect(describeRecentProblemsCount({ consecutiveRuns: 4 })).toBe("Problems in last 4 runs");
+    expect(hasRunProblems({ problems: [{ kind: "credentials", detail: "Token expired" }] })).toBe(
+      true,
+    );
+    expect(hasRunProblems({ problems: [] })).toBe(false);
+    expect(
+      runStatusDotClass({
+        status: "finished",
+        problems: [{ kind: "environment", detail: "Missing bun" }],
+      }),
+    ).toBe("bg-warning");
+    expect(runStatusDotClass({ status: "finished" })).toBe("bg-success");
+    expect(taskNeedsAttention(task())).toBe(false);
+    expect(
+      taskNeedsAttention(
+        task({
+          recentProblems: {
+            consecutiveRuns: 2,
+            byKind: [{ kind: "credentials", runs: 2, latestDetail: "Expired" }],
+            latestAt: "2026-10-21T08:00:00.000Z",
+          },
+        }),
+      ),
+    ).toBe(true);
+  });
+
+  it("puts a task's streak of runs with problems ahead of how its last run ended", () => {
+    const recentProblems = {
+      consecutiveRuns: 3,
+      byKind: [
+        { kind: "credentials" as const, runs: 3, latestDetail: "Expired" },
+        { kind: "environment" as const, runs: 1, latestDetail: "No network" },
+      ],
+      latestAt: "2026-10-21T08:00:00.000Z",
+    };
+    expect(describeRecentProblems(recentProblems)).toBe("Its last 3 runs reported problems.");
+    expect(
+      describeRecentProblems({ consecutiveRuns: 1, byKind: recentProblems.byKind.slice(0, 1) }),
+    ).toBe("Its last run reported a problem.");
+    expect(describeRecentProblems({ ...recentProblems, consecutiveRuns: 1 })).toBe(
+      "Its last run reported problems.",
+    );
+    expect(
+      runStatusLabel({
+        status: "finished",
+        problems: [{ kind: "tool_failure", detail: "gh crashed" }],
+      }),
+    ).toBe("Finished with problems");
+    expect(runStatusLabel({ status: "nothing_to_report" })).toBe("Nothing to report");
+
+    expect(taskRunIndicator(task({ recentProblems }))).toEqual({
+      dotClass: "bg-warning",
+      label: "Problems in last 3 runs",
+      problems: true,
+    });
+    // A run working now shows over an older streak.
+    expect(taskRunIndicator(task({ recentProblems, workingRuns: 1 }))).toMatchObject({
+      label: "Working",
+      problems: false,
+    });
+    expect(taskRunIndicator(task())).toBeNull();
   });
 });
 

@@ -1,4 +1,9 @@
-import type { ScheduledRun, ThreadId, WebhookEventDetail } from "@threadlines/contracts";
+import type {
+  ScheduledRun,
+  ScheduledTaskProblemSummary,
+  ThreadId,
+  WebhookEventDetail,
+} from "@threadlines/contracts";
 import { keepPreviousData, useInfiniteQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { ChevronLeftIcon } from "lucide-react";
@@ -31,12 +36,14 @@ import {
 } from "./EventTaskPanels";
 import {
   describeNextRun,
+  describeRecentProblems,
   describeTaskSchedule,
   eventTaskDetailRows,
   formatWhen,
-  RUN_STATUS_DOT_CLASSES,
-  RUN_STATUS_LABELS,
+  RUN_PROBLEM_KIND_LABELS,
   RUN_TRIGGER_LABELS,
+  runStatusDotClass,
+  runStatusLabel,
   webhookCadenceOfTask,
 } from "./scheduled.logic";
 import { setTaskActive } from "./ScheduledView";
@@ -73,15 +80,12 @@ function RunRow({
     >
       <span
         aria-hidden="true"
-        className={cn(
-          "mt-1.5 size-[7px] shrink-0 rounded-full",
-          RUN_STATUS_DOT_CLASSES[run.status],
-        )}
+        className={cn("mt-1.5 size-[7px] shrink-0 rounded-full", runStatusDotClass(run))}
       />
       <span className="flex min-w-0 flex-1 flex-col gap-0.5">
         <span className="flex min-w-0 flex-wrap items-baseline gap-x-2">
           <span className="text-[13.5px] leading-[19px] font-medium text-foreground">
-            {RUN_STATUS_LABELS[run.status]}
+            {runStatusLabel(run)}
           </span>
           <span className="font-mono text-[11px] text-muted-foreground">
             {formatWhen(run.slotUtc, nowMs)}
@@ -100,6 +104,20 @@ function RunRow({
         ) : null}
         {note ? (
           <span className="text-[12.5px] leading-[18px] text-muted-foreground">{note}</span>
+        ) : null}
+        {run.problems !== undefined && run.problems.length > 0 ? (
+          <ul
+            className="flex flex-col gap-0.5 text-[12.5px] leading-[18px]"
+            data-testid={`scheduled-run-problems-${run.slotUtc}`}
+          >
+            {run.problems.map((problem) => (
+              <li key={`${problem.kind}:${problem.detail}`} className="min-w-0 text-foreground">
+                <span className="font-medium">{RUN_PROBLEM_KIND_LABELS[problem.kind]}</span>
+                <span className="text-muted-foreground">: </span>
+                {problem.detail}
+              </li>
+            ))}
+          </ul>
         ) : null}
       </span>
       {run.threadId !== null ? (
@@ -184,6 +202,34 @@ function RunHistory({ located }: { readonly located: LocatedTask }) {
         </>
       )}
     </SettingsSection>
+  );
+}
+
+/** What the task's latest runs reported, newest detail per kind; gone once a run is clean. */
+function RecentProblemsNotice({ summary }: { readonly summary: ScheduledTaskProblemSummary }) {
+  const showRuns = summary.consecutiveRuns > 1;
+  return (
+    <div
+      className="flex flex-col gap-1 rounded-lg bg-warning/8 px-3 py-2 text-[12.5px] leading-[18px]"
+      data-testid="scheduled-task-problems"
+    >
+      <p className="font-medium text-warning-foreground">{describeRecentProblems(summary)}</p>
+      <ul className="flex flex-col gap-0.5">
+        {summary.byKind.map((kind) => (
+          <li key={kind.kind} className="min-w-0 text-foreground">
+            <span className="font-medium">{RUN_PROBLEM_KIND_LABELS[kind.kind]}</span>
+            {showRuns ? (
+              <span className="text-muted-foreground">
+                {" "}
+                · {kind.runs === 1 ? "1 run" : `${kind.runs} runs`}
+              </span>
+            ) : null}
+            <span className="text-muted-foreground">: </span>
+            {kind.latestDetail}
+          </li>
+        ))}
+      </ul>
+    </div>
   );
 }
 
@@ -415,6 +461,9 @@ export function ScheduledTaskDetail({ located }: { readonly located: LocatedTask
           <p className="rounded-lg bg-destructive/8 px-3 py-2 text-[12.5px] text-destructive-foreground">
             It stopped running: {task.error}
           </p>
+        ) : null}
+        {task.recentProblems !== undefined ? (
+          <RecentProblemsNotice summary={task.recentProblems} />
         ) : null}
       </header>
 

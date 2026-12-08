@@ -1859,4 +1859,159 @@ it.layer(NodeServices.layer)("schedule tools", (it) => {
       assert.deepEqual((yield* service.snapshot).tasks, []);
     }),
   );
+
+  it.effect(
+    "scheduled_run_finish preserves problems across calls, keeps threads visible, tracks streaks including interrupted runs, and clears on a clean run",
+    () =>
+      Effect.gen(function* () {
+        const computer = yield* makeComputer;
+        yield* setClock("2026-10-20T08:00:00.000Z");
+        const service = yield* computer.boot();
+        const task = yield* service.create(draft({ cadence: { kind: "manual" } }));
+        const tools = makeScheduleToolHandlers({
+          scheduledTasks: service,
+          readThread: (threadId) => computer.thread(threadId).pipe(Effect.orDie),
+          threadsMode: Effect.succeed("auto"),
+          providers: Effect.succeed([PROVIDER]),
+          userDefaultModel: Effect.succeed(null),
+          localTimeZone: "UTC",
+        });
+
+        // Run 1: reports a credential problem, then calls again with only
+        // nothing_to_report: true. Earlier problems must survive and the
+        // thread must stay unwrapped.
+        const run1 = yield* service.runNow({ id: task.id });
+        const thread1 = scheduledRunThreadId(task.id, run1.slotUtc);
+        yield* eventually(
+          computer.runs(task.id).pipe(Effect.map((rows) => rows[0]?.status === "started")),
+          "run 1 started",
+        );
+        const turn1 = TurnId.make("run-1-turn");
+        yield* computer.turnRuns(thread1, turn1);
+        const scope1 = callerScope(thread1, true);
+        const [firstFinish, secondFinish] = yield* Effect.all(
+          [
+            tools.scheduled_run_finish(scope1, {
+              nothing_to_report: true,
+              summary: "Could not reach GitHub.",
+              problems: [
+                { kind: "credentials", detail: "  GitHub token expired  " },
+                { kind: "environment", detail: "   " },
+              ],
+            }),
+            tools.scheduled_run_finish(scope1, {
+              nothing_to_report: true,
+              summary: "No PRs checked.",
+            }),
+          ],
+          { concurrency: "unbounded" },
+        );
+        assert.equal(firstFinish.outcome, "recorded");
+        assert.include(firstFinish.detail ?? "", "stays visible");
+        assert.equal(secondFinish.outcome, "recorded");
+        // Follow-up call after the concurrent pair must also preserve the problem.
+        const thirdFinish = yield* tools.scheduled_run_finish(scope1, {
+          nothing_to_report: true,
+          summary: "No PRs checked.",
+        });
+        assert.equal(thirdFinish.outcome, "recorded");
+        assert.include(thirdFinish.detail ?? "", "stays visible");
+
+        yield* service.onTurnEnd({
+          threadId: thread1,
+          turnId: turn1,
+          outcome: "completed",
+          error: undefined,
+          pendingMessageId: scheduledRunMessageId(task.id, run1.slotUtc),
+        });
+        const ended1 = (yield* computer.runs(task.id))[0]!;
+        assert.equal(ended1.status, "finished");
+        assert.deepEqual(ended1.finish?.problems, [
+          { kind: "credentials", detail: "GitHub token expired" },
+        ]);
+        const listedRuns1 = yield* service.listRuns({ id: task.id });
+        assert.deepEqual(listedRuns1.runs[0]?.problems, [
+          { kind: "credentials", detail: "GitHub token expired" },
+        ]);
+        assert.notEqual((yield* computer.thread(thread1))?.doneOverride?.state, "done");
+
+        // Run 2: records a problem and is interrupted before finishing.
+        yield* setClock("2026-10-20T09:00:00.000Z");
+        const run2 = yield* service.runNow({ id: task.id });
+        const thread2 = scheduledRunThreadId(task.id, run2.slotUtc);
+        yield* eventually(
+          computer
+            .runs(task.id)
+            .pipe(
+              Effect.map(
+                (rows) => rows.find((row) => row.slotUtc === run2.slotUtc)?.status === "started",
+              ),
+            ),
+          "run 2 started",
+        );
+        const turn2 = TurnId.make("run-2-turn");
+        yield* computer.turnRuns(thread2, turn2);
+        yield* tools.scheduled_run_finish(callerScope(thread2, true), {
+          nothing_to_report: false,
+          problems: [
+            { kind: "credentials", detail: "GitHub token still expired" },
+            { kind: "tool_failure", detail: "gh exited 4" },
+          ],
+        });
+        yield* service.onTurnEnd({
+          threadId: thread2,
+          turnId: turn2,
+          outcome: "interrupted",
+          error: undefined,
+          pendingMessageId: scheduledRunMessageId(task.id, run2.slotUtc),
+        });
+
+        const after2 = (yield* service.getTask(task.id))!;
+        assert.equal(after2.recentProblems?.consecutiveRuns, 2);
+        assert.equal(after2.recentProblems?.latestAt, run2.slotUtc);
+        assert.deepEqual(after2.recentProblems?.byKind, [
+          { kind: "credentials", runs: 2, latestDetail: "GitHub token still expired" },
+          { kind: "tool_failure", runs: 1, latestDetail: "gh exited 4" },
+        ]);
+
+        // schedule_list exposes both lastRun.problems and recentProblems for audits.
+        const listed = yield* tools.schedule_list(scope1, {});
+        assert.equal(listed.outcome, "ok");
+        assert.equal(listed.tasks[0]?.recentProblems?.consecutiveRuns, 2);
+        assert.equal(listed.tasks[0]?.lastRun?.problems?.length, 2);
+
+        // Run 3: finishes cleanly with no problems; recentProblems clears.
+        yield* setClock("2026-10-20T10:00:00.000Z");
+        const run3 = yield* service.runNow({ id: task.id });
+        const thread3 = scheduledRunThreadId(task.id, run3.slotUtc);
+        yield* eventually(
+          computer
+            .runs(task.id)
+            .pipe(
+              Effect.map(
+                (rows) => rows.find((row) => row.slotUtc === run3.slotUtc)?.status === "started",
+              ),
+            ),
+          "run 3 started",
+        );
+        const turn3 = TurnId.make("run-3-turn");
+        yield* computer.turnRuns(thread3, turn3);
+        const cleanFinish = yield* tools.scheduled_run_finish(callerScope(thread3, true), {
+          nothing_to_report: true,
+          summary: "All good.",
+        });
+        assert.include(cleanFinish.detail ?? "", "filed away as read");
+        yield* service.onTurnEnd({
+          threadId: thread3,
+          turnId: turn3,
+          outcome: "completed",
+          error: undefined,
+          pendingMessageId: scheduledRunMessageId(task.id, run3.slotUtc),
+        });
+
+        const after3 = (yield* service.getTask(task.id))!;
+        assert.isUndefined(after3.recentProblems);
+        assert.equal(after3.lastRun?.status, "nothing_to_report");
+      }),
+  );
 });

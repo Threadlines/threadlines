@@ -11,9 +11,8 @@ import { SidebarContent, useCloseSidebarSheet } from "../ui/sidebar";
 import {
   describeNextRun,
   describeTaskSchedule,
-  RUN_STATUS_DOT_CLASSES,
-  RUN_STATUS_LABELS,
-  taskRunStatus,
+  taskNeedsAttention,
+  taskRunIndicator,
 } from "./scheduled.logic";
 import { CheckBacksListSection } from "./ScheduledCheckBacks";
 import { useScheduledNavigation, useScheduledSearch } from "./useScheduledPage";
@@ -29,7 +28,7 @@ function TaskRow({
   readonly nowMs: number;
   readonly onSelect: () => void;
 }) {
-  const runStatus = taskRunStatus(task);
+  const indicator = taskRunIndicator(task);
   return (
     <li>
       <button
@@ -51,15 +50,17 @@ function TaskRow({
           >
             {task.name}
           </span>
-          {runStatus ? (
+          {indicator ? (
             <span
               role="img"
               aria-label={
                 task.workingRuns > 0
                   ? "A run is working"
-                  : `Last run: ${RUN_STATUS_LABELS[runStatus]}`
+                  : indicator.problems
+                    ? indicator.label
+                    : `Last run: ${indicator.label}`
               }
-              className={cn("size-[7px] shrink-0 rounded-full", RUN_STATUS_DOT_CLASSES[runStatus])}
+              className={cn("size-[7px] shrink-0 rounded-full", indicator.dotClass)}
             />
           ) : null}
         </span>
@@ -130,7 +131,7 @@ export function ScheduledTasksList() {
               icon={<LayersIcon aria-hidden="true" className="size-4" />}
               title="All tasks"
               meta={active === 0 ? null : `${active} active`}
-              needsYou={tasks.filter((task) => task.status === "error").length}
+              needsYou={tasks.filter(taskNeedsAttention).length}
               working={tasks.filter((task) => task.workingRuns > 0).length}
               onSelect={() => {
                 closeSheet();

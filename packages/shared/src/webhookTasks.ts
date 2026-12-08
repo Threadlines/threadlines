@@ -806,7 +806,7 @@ export function renderWebhookRunMessage(input: WebhookRunMessageInput): WebhookR
       ? `GitHub sent ${/^[aeiou]/u.test(input.eventName) ? "an" : "a"} ${input.eventName} event.`
       : null,
     input.withFinishTool
-      ? "If there is nothing to report, call scheduled_run_finish with nothing_to_report: true."
+      ? "If there is nothing to report, call scheduled_run_finish with nothing_to_report: true. If broken credentials, missing environment setup, an unclear task, or a failing tool got in the way, call scheduled_run_finish with problems."
       : null,
   ]
     .filter((part) => part !== null)

@@ -25,7 +25,7 @@ import { GuideToolkit } from "../mcp/guideTools.ts";
 import { PreviewPageTool, ShowPageTool } from "../mcp/pageTools.ts";
 import { roomToolsFor } from "../mcp/roomToolAccess.ts";
 import { RoomToolkit } from "../mcp/roomTools.ts";
-import { ScheduleToolkit } from "../mcp/scheduleTools.ts";
+import { ScheduleToolkit, ScheduledRunFinishTool } from "../mcp/scheduleTools.ts";
 import { SecretRequestToolkit } from "../mcp/secretRequestTools.ts";
 import { SettingsChangeToolkit } from "../mcp/settingsChangeTools.ts";
 import { FindVsCodeThemeTool, PreviewThemeTool, ShowThemeTool } from "../mcp/themeTools.ts";
@@ -138,7 +138,7 @@ it("what a Claude thread is sent on every request matches the committed budget",
 });
 
 it("keeps every Threadlines MCP tool definition under the per-tool size ceiling", () => {
-  for (const tool of [...threadTools, ...DEVICE_TOOLS]) {
+  for (const tool of [...threadTools, ScheduledRunFinishTool, ...DEVICE_TOOLS]) {
     expect(
       toolDefinitionBytes(tool),
       `${tool.name} exceeds ${MAX_SINGLE_TOOL_DEFINITION_BYTES} bytes; trim its description or move long guides behind a guide: true parameter.`,
