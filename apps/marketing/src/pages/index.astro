@@ -427,7 +427,7 @@ const linuxIcon = `<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="tru
     let downloadSlot: InstallerSlot | undefined;
 
     dl.addEventListener("click", () => {
-      if (downloadSlot) trackInstallerDownload(downloadSlot, location.pathname, "hero");
+      if (downloadSlot) trackInstallerDownload(downloadSlot, "hero");
     });
 
     const applyHeroInstaller = (installers: InstallerSet, arch?: CpuArch) => {

@@ -278,10 +278,10 @@ const siteStructuredData = {
     </script>
     <script>
       import { trackLinkArrival } from "../lib/analytics";
-      import { linkSource, withoutLinkSource } from "../lib/linkSource";
+      import { captureLinkSource, withoutLinkSource } from "../lib/linkSource";
 
       const here = new URL(location.href);
-      const source = linkSource(here);
+      const source = captureLinkSource(here, { referrer: document.referrer });
       if (source) {
         trackLinkArrival(source, here.pathname);
         history.replaceState(history.state, "", withoutLinkSource(here));
