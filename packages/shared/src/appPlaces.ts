@@ -1581,6 +1581,14 @@ const ROWS = [
     keywords: ["bug", "issue", "feedback", "github", "help", "crash"],
   },
   {
+    id: "general.github",
+    kind: "row",
+    parent: "general.about",
+    title: "Threadlines on GitHub",
+    about: "Threadlines is open source. Star the repository on GitHub or sponsor development.",
+    keywords: ["github", "star", "repository", "repo", "open source", "source code", "sponsor"],
+  },
+  {
     id: "general.phoneSettings",
     kind: "row",
     parent: "general.about",

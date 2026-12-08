@@ -29,6 +29,7 @@ import {
   ClearBrowserDataRow,
   DiagnosticsRow,
   FollowUpDeliveryRow,
+  GitHubRepositoryRow,
   ReportProblemRow,
   HideWhitespaceRow,
   OpenLinksRow,
@@ -150,6 +151,7 @@ export const SETTINGS_ROWS = {
   "general.usageAnalytics": live(UsageAnalyticsRow),
   "general.diagnostics": live(DiagnosticsRow),
   "general.reportProblem": live(ReportProblemRow),
+  "general.github": live(GitHubRepositoryRow),
   "general.phoneSettings": live(PhoneSettingsRow),
   // Appearance: the gallery's filter and dialogs are the page's, so a result opens it.
   "appearance.theme": LINK,

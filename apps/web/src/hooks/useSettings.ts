@@ -22,6 +22,7 @@ import { ensureLocalApi } from "~/localApi";
 import * as Equal from "effect/Equal";
 import * as Struct from "effect/Struct";
 import { applyServerSettingsPatch } from "@threadlines/shared/serverSettings";
+import { mergeClientSettingsPatch } from "@threadlines/shared/githubStarState";
 import { applySettingsUpdated, getServerConfig, useServerSettings } from "~/rpc/serverState";
 
 const CLIENT_SETTINGS_PERSISTENCE_ERROR_SCOPE = "[CLIENT_SETTINGS]";
@@ -30,7 +31,8 @@ const clientSettingsListeners = new Set<() => void>();
 const clientSettingsHydrationListeners = new Set<() => void>();
 let clientSettingsSnapshot = DEFAULT_CLIENT_SETTINGS;
 let clientSettingsHydrated = false;
-let clientSettingsHydrationPromise: Promise<void> | null = null;
+let clientSettingsHydrationSucceeded = false;
+let clientSettingsHydrationPromise: Promise<boolean> | null = null;
 
 function emitClientSettingsChange() {
   for (const listener of clientSettingsListeners) {
@@ -81,9 +83,9 @@ function subscribeClientSettingsHydration(listener: () => void): () => void {
   };
 }
 
-async function hydrateClientSettings(): Promise<void> {
+async function hydrateClientSettings(): Promise<boolean> {
   if (clientSettingsHydrated) {
-    return;
+    return clientSettingsHydrationSucceeded;
   }
   if (clientSettingsHydrationPromise) {
     return clientSettingsHydrationPromise;
@@ -99,8 +101,11 @@ async function hydrateClientSettings(): Promise<void> {
       if (persistedSettings) {
         takeStoredClientSettings(persistedSettings);
       }
+      clientSettingsHydrationSucceeded = true;
+      return true;
     } catch (error) {
       console.error(`${CLIENT_SETTINGS_PERSISTENCE_ERROR_SCOPE} hydrate failed`, error);
+      return false;
     } finally {
       setClientSettingsHydrated(true);
     }
@@ -114,6 +119,18 @@ async function hydrateClientSettings(): Promise<void> {
   clientSettingsHydrationPromise = hydrationPromise;
 
   return clientSettingsHydrationPromise;
+}
+
+/**
+ * Ensures stored client settings have been read, returning true only when the
+ * durable read succeeded (never on a storage read failure).
+ */
+export function ensureClientSettingsHydrated(): Promise<boolean> {
+  return hydrateClientSettings();
+}
+
+export function isClientSettingsHydrationSucceeded(): boolean {
+  return clientSettingsHydrationSucceeded;
 }
 
 /** The save in flight, so the next one starts only after it. */
@@ -168,10 +185,17 @@ function saveClientSettingsInOrder(): Promise<void> {
     const keys = [...unsavedClientSettings];
     const patch = Object.fromEntries(keys.map((key) => [key, settings[key]]));
     savedClientSettings = await persistence.updateClientSettings(patch as ClientSettingsPatch);
+    const mergedKeys: Record<string, unknown> = {};
     for (const key of keys) {
       if ((clientSettingsLastWrite.get(key) ?? 0) <= savedThroughWrite) {
         unsavedClientSettings.delete(key);
+        if (!Equal.equals(getClientSettingsSnapshot()[key], savedClientSettings[key])) {
+          mergedKeys[key] = savedClientSettings[key];
+        }
       }
+    }
+    if (Object.keys(mergedKeys).length > 0) {
+      replaceClientSettingsSnapshot({ ...getClientSettingsSnapshot(), ...mergedKeys });
     }
   });
   clientSettingsSaveChain = save.catch(() => undefined);
@@ -185,7 +209,7 @@ function applyClientPatch(patch: ClientSettingsPatch): number {
     clientSettingsLastWrite.set(key, clientSettingsWriteCount);
     unsavedClientSettings.add(key);
   }
-  replaceClientSettingsSnapshot({ ...getClientSettingsSnapshot(), ...patch });
+  replaceClientSettingsSnapshot(mergeClientSettingsPatch(getClientSettingsSnapshot(), patch));
   return clientSettingsWriteCount;
 }
 
@@ -374,6 +398,7 @@ export function useUpdateSettings() {
 export function __resetClientSettingsPersistenceForTests(): void {
   clientSettingsSnapshot = DEFAULT_CLIENT_SETTINGS;
   clientSettingsHydrated = false;
+  clientSettingsHydrationSucceeded = false;
   clientSettingsHydrationPromise = null;
   clientSettingsSaveChain = Promise.resolve();
   savedClientSettings = DEFAULT_CLIENT_SETTINGS;

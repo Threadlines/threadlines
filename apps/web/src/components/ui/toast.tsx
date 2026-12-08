@@ -81,6 +81,8 @@ export type ThreadToastData = {
     | "link"
     | "outline"
     | "secondary";
+  /** Renders a real anchor in the primary action slot (safe against browser popup blockers). */
+  actionLinkProps?: ComponentPropsWithoutRef<"a">;
   /** Optional extra body shown after toggling “Show details” (e.g. a list of pending RPCs). */
   expandableContent?: ReactNode;
   expandableLabels?: { expand?: string; collapse?: string };
@@ -461,6 +463,7 @@ function deriveToastBodyDescriptor(
   const hasDescription = hasRenderableToastDescription(toast.description);
   const hasButtons =
     toast.actionProps !== undefined ||
+    toast.data?.actionLinkProps !== undefined ||
     toast.data?.secondaryActionProps !== undefined ||
     otherThread !== null;
   const stacked = shouldStackNoticeBody({
@@ -520,9 +523,11 @@ function ToastBodyContent({
   toastDescription,
 }: ToastBodyContentProps) {
   const secondaryActionProps = toastData?.secondaryActionProps;
+  const actionLinkProps = toastData?.actionLinkProps;
   const leadingIcon = toastData?.leadingIcon;
   const { className: secondaryActionClassName, ...secondaryActionRest } =
     secondaryActionProps ?? {};
+  const { className: actionLinkClassName, ...actionLinkRest } = actionLinkProps ?? {};
   const canOpen =
     !stacked && hasRenderableToastDescription(toastDescription) && !toastData?.expandableContent;
   const [opened, setOpened] = useState(false);
@@ -619,7 +624,17 @@ function ToastBodyContent({
               type="button"
             />
           ) : null}
-          {actionProps ? (
+          {actionLinkProps ? (
+            <a
+              {...actionLinkRest}
+              className={cn(
+                buttonVariants({ size: "xs", variant: actionVariant }),
+                "shrink-0",
+                actionLinkClassName,
+              )}
+              data-slot="toast-action"
+            />
+          ) : actionProps ? (
             <Toast.Action
               className={cn(buttonVariants({ size: "xs", variant: actionVariant }), "shrink-0")}
               data-slot="toast-action"

@@ -1,0 +1,270 @@
+/**
+ * Checks whether the owner's GitHub account on this computer has starred
+ * Threadlines and stars it in place on explicit click, always pinning a single
+ * credential across account verification, PUT, and timeout recovery so a
+ * concurrent `gh auth switch` can never mutate or verify the wrong account.
+ */
+import * as NodeOS from "node:os";
+
+import {
+  type RepositoryStarStatus,
+  type StarRepositoryInput,
+  type StarRepositoryResult,
+} from "@threadlines/contracts";
+import { THREADLINES_REPOSITORY } from "@threadlines/shared/reportIssue";
+import { isValidSourceControlAccountLogin } from "@threadlines/shared/sourceControl";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Semaphore from "effect/Semaphore";
+
+import {
+  GitHubCli,
+  type GitHubCliError,
+  gitHubFailureKind,
+  gitHubHttpStatus,
+} from "./GitHubCli.ts";
+
+const GITHUB_HOST = "github.com";
+const STAR_ENDPOINT = `user/starred/${THREADLINES_REPOSITORY}`;
+const LOOKUP_TIMEOUT_MS = 10_000;
+const STAR_TIMEOUT_MS = 15_000;
+
+const REASONS = {
+  rateLimited: "GitHub is limiting requests right now. Open GitHub to star instead.",
+  permissionDenied:
+    "This GitHub token does not have permission to star repositories. Open GitHub to star instead.",
+  permissionUnavailable:
+    "This GitHub token cannot check repository stars. Open GitHub to star instead.",
+  unreachable: "Could not reach GitHub. Open GitHub to star instead.",
+  uncertain:
+    "GitHub did not answer in time, so the star could not be confirmed. Try again or open GitHub.",
+  invalidLogin: "Invalid GitHub account name.",
+} as const;
+
+export interface RepositoryStarsShape {
+  readonly getStatus: Effect.Effect<RepositoryStarStatus>;
+  readonly star: (input: StarRepositoryInput) => Effect.Effect<StarRepositoryResult>;
+}
+
+export class RepositoryStars extends Context.Service<RepositoryStars, RepositoryStarsShape>()(
+  "threadlines/source-control/RepositoryStars",
+) {}
+
+function isRateLimitError(error: GitHubCliError): boolean {
+  const status = gitHubHttpStatus(error);
+  if (status === 429) return true;
+  if (status !== 403) return false;
+  return /rate limit/iu.test(error.detail);
+}
+
+type TokenResolution =
+  | { readonly ok: true; readonly token: string }
+  | { readonly ok: false; readonly kind: "noGitHubCli" | "signedOut" | "unavailable" };
+
+export const make = Effect.fn("makeRepositoryStars")(function* () {
+  const github = yield* GitHubCli;
+  const lock = yield* Semaphore.make(1);
+  const cwd = NodeOS.homedir();
+
+  const ghApi = (
+    token: string,
+    args: ReadonlyArray<string>,
+    timeoutMs: number,
+  ): Effect.Effect<string, GitHubCliError> =>
+    github
+      .execute({
+        cwd,
+        host: GITHUB_HOST,
+        token,
+        args: ["api", "--hostname", GITHUB_HOST, ...args],
+        timeoutMs,
+      })
+      .pipe(Effect.map((result) => result.stdout.trim()));
+
+  const resolveActiveToken = (): Effect.Effect<TokenResolution> =>
+    github
+      .execute({
+        cwd,
+        host: GITHUB_HOST,
+        args: ["auth", "token", "--hostname", GITHUB_HOST],
+        timeoutMs: LOOKUP_TIMEOUT_MS,
+      })
+      .pipe(
+        Effect.map((result): TokenResolution => {
+          const token = result.stdout.trim();
+          return token.length > 0 ? { ok: true, token } : { ok: false, kind: "signedOut" };
+        }),
+        Effect.catch((error): Effect.Effect<TokenResolution> => {
+          const kind = gitHubFailureKind(error);
+          if (kind === "noGitHubCli") return Effect.succeed({ ok: false, kind: "noGitHubCli" });
+          if (kind === "signedOut") return Effect.succeed({ ok: false, kind: "signedOut" });
+          return Effect.succeed({ ok: false, kind: "unavailable" });
+        }),
+      );
+
+  const resolveTokenForLogin = (login: string): Effect.Effect<TokenResolution> =>
+    github
+      .execute({
+        cwd,
+        host: GITHUB_HOST,
+        args: ["auth", "token", "--hostname", GITHUB_HOST, "--user", login],
+        timeoutMs: LOOKUP_TIMEOUT_MS,
+      })
+      .pipe(
+        Effect.flatMap((result): Effect.Effect<TokenResolution> => {
+          const token = result.stdout.trim();
+          return token.length > 0 ? Effect.succeed({ ok: true, token }) : resolveActiveToken();
+        }),
+        Effect.catch((error): Effect.Effect<TokenResolution> => {
+          if (gitHubFailureKind(error) === "noGitHubCli") {
+            return Effect.succeed({ ok: false, kind: "noGitHubCli" });
+          }
+          // Env-var tokens (GH_TOKEN/GITHUB_TOKEN) and logged-out accounts can
+          // fail `--user`; fall back to the active token and let login check
+          // confirm identity or report an account mismatch.
+          return resolveActiveToken();
+        }),
+      );
+
+  const verifyLogin = (token: string) =>
+    ghApi(token, ["user", "--jq", ".login"], LOOKUP_TIMEOUT_MS);
+
+  type CheckStarredOutcome =
+    | { readonly state: "starred" }
+    | { readonly state: "unstarred" }
+    | { readonly state: "signedOut" }
+    | { readonly state: "noGitHubCli" }
+    | { readonly state: "unavailable"; readonly reason: string };
+
+  const checkStarred = (token: string): Effect.Effect<CheckStarredOutcome> =>
+    ghApi(token, [STAR_ENDPOINT, "--silent"], LOOKUP_TIMEOUT_MS).pipe(
+      Effect.as<CheckStarredOutcome>({ state: "starred" }),
+      Effect.catch((error): Effect.Effect<CheckStarredOutcome> => {
+        const status = gitHubHttpStatus(error);
+        if (status === 404) return Effect.succeed({ state: "unstarred" });
+        const kind = gitHubFailureKind(error);
+        if (kind === "noGitHubCli") return Effect.succeed({ state: "noGitHubCli" });
+        if (kind === "signedOut") return Effect.succeed({ state: "signedOut" });
+        if (status === 403 || status === 429) {
+          return Effect.succeed({
+            state: "unavailable",
+            reason: isRateLimitError(error) ? REASONS.rateLimited : REASONS.permissionUnavailable,
+          });
+        }
+        return Effect.succeed({ state: "unavailable", reason: REASONS.unreachable });
+      }),
+    );
+
+  const getStatus: RepositoryStarsShape["getStatus"] = Effect.gen(function* () {
+    const resolved = yield* resolveActiveToken();
+    if (!resolved.ok) {
+      if (resolved.kind === "noGitHubCli") return { status: "noGitHubCli" as const };
+      if (resolved.kind === "signedOut") return { status: "signedOut" as const };
+      return { status: "unavailable" as const, reason: REASONS.unreachable };
+    }
+
+    const loginResult = yield* verifyLogin(resolved.token).pipe(Effect.result);
+    if (loginResult._tag === "Failure") {
+      const kind = gitHubFailureKind(loginResult.failure);
+      if (kind === "noGitHubCli") return { status: "noGitHubCli" as const };
+      if (kind === "signedOut") return { status: "signedOut" as const };
+      if (kind === "rateLimited") {
+        return {
+          status: "unavailable" as const,
+          reason: isRateLimitError(loginResult.failure)
+            ? REASONS.rateLimited
+            : REASONS.permissionUnavailable,
+        };
+      }
+      return { status: "unavailable" as const, reason: REASONS.unreachable };
+    }
+
+    const login = loginResult.success;
+    if (login.length === 0) {
+      return { status: "unavailable" as const, reason: REASONS.unreachable };
+    }
+
+    const starState = yield* checkStarred(resolved.token);
+    switch (starState.state) {
+      case "starred":
+        return { status: "signedIn" as const, login, starred: true };
+      case "unstarred":
+        return { status: "signedIn" as const, login, starred: false };
+      case "signedOut":
+        return { status: "signedOut" as const };
+      case "noGitHubCli":
+        return { status: "noGitHubCli" as const };
+      case "unavailable":
+        return { status: "unavailable" as const, reason: starState.reason };
+    }
+  }).pipe(lock.withPermits(1));
+
+  const star: RepositoryStarsShape["star"] = (input) =>
+    Effect.gen(function* () {
+      const requestedLogin = input.login.trim();
+      if (!isValidSourceControlAccountLogin(requestedLogin)) {
+        return { status: "unavailable" as const, reason: REASONS.invalidLogin };
+      }
+
+      const resolved = yield* resolveTokenForLogin(requestedLogin);
+      if (!resolved.ok) {
+        if (resolved.kind === "noGitHubCli") return { status: "noGitHubCli" as const };
+        if (resolved.kind === "signedOut") return { status: "signedOut" as const };
+        return { status: "unavailable" as const, reason: REASONS.unreachable };
+      }
+
+      const loginResult = yield* verifyLogin(resolved.token).pipe(Effect.result);
+      if (loginResult._tag === "Failure") {
+        const kind = gitHubFailureKind(loginResult.failure);
+        if (kind === "noGitHubCli") return { status: "noGitHubCli" as const };
+        if (kind === "signedOut") return { status: "signedOut" as const };
+        return {
+          status: "unavailable" as const,
+          reason: isRateLimitError(loginResult.failure) ? REASONS.rateLimited : REASONS.unreachable,
+        };
+      }
+
+      const activeLogin = loginResult.success;
+      if (activeLogin.length === 0) {
+        return { status: "unavailable" as const, reason: REASONS.unreachable };
+      }
+      if (activeLogin.toLowerCase() !== requestedLogin.toLowerCase()) {
+        return { status: "accountMismatch" as const, activeLogin };
+      }
+
+      const putResult = yield* ghApi(
+        resolved.token,
+        ["--method", "PUT", STAR_ENDPOINT, "--silent"],
+        STAR_TIMEOUT_MS,
+      ).pipe(Effect.result);
+
+      if (putResult._tag === "Success") {
+        return { status: "starred" as const, login: activeLogin };
+      }
+
+      const error = putResult.failure;
+      const status = gitHubHttpStatus(error);
+      const kind = gitHubFailureKind(error);
+      if (kind === "noGitHubCli") return { status: "noGitHubCli" as const };
+      if (kind === "signedOut") return { status: "signedOut" as const };
+      if (status === 429 || isRateLimitError(error)) {
+        return { status: "unavailable" as const, reason: REASONS.rateLimited };
+      }
+      if (status === 403 || status === 404 || kind === "rejected") {
+        return { status: "permissionDenied" as const, reason: REASONS.permissionDenied };
+      }
+
+      // Timeout or dropped response: check once with the same pinned credential
+      // before reporting an uncertain outcome.
+      const confirmed = yield* checkStarred(resolved.token);
+      if (confirmed.state === "starred") {
+        return { status: "starred" as const, login: activeLogin };
+      }
+      return { status: "uncertain" as const, reason: REASONS.uncertain };
+    }).pipe(lock.withPermits(1));
+
+  return RepositoryStars.of({ getStatus, star });
+});
+
+export const layer = Layer.effect(RepositoryStars, make());

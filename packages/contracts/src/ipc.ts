@@ -376,6 +376,11 @@ import type {
   ReportProblemInput,
   ReportProblemResult,
 } from "./reportProblem.ts";
+import type {
+  RepositoryStarStatus,
+  StarRepositoryInput,
+  StarRepositoryResult,
+} from "./repositoryStar.ts";
 
 export interface ContextMenuItem<T extends string = string> {
   id: T;
@@ -2242,6 +2247,10 @@ export interface LocalApi {
     getReportProblemAccount: () => Promise<ReportProblemAccount>;
     /** Posts a bug report to GitHub from this computer's GitHub account. */
     reportProblem: (input: ReportProblemInput) => Promise<ReportProblemResult>;
+    /** Whether the owner's GitHub account on this computer has starred Threadlines. */
+    getRepositoryStarStatus: () => Promise<RepositoryStarStatus>;
+    /** Stars Threadlines on GitHub from the owner's verified GitHub account. */
+    starRepository: (input: StarRepositoryInput) => Promise<StarRepositoryResult>;
     updateSourceControlTool: (
       input: SourceControlToolUpdateInput,
     ) => Promise<SourceControlToolUpdateResult>;

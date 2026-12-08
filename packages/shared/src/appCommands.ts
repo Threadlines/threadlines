@@ -174,6 +174,12 @@ export const APP_COMMANDS = {
     group: "app",
     keywords: ["report a problem", "report", "bug", "issue", "feedback", "github", "crash"],
   },
+  "app.starOnGitHub": {
+    title: "Star Threadlines on GitHub",
+    about: "Star or open the Threadlines repository on GitHub",
+    group: "app",
+    keywords: ["star", "github", "repository", "repo", "open source", "support"],
+  },
   "computer.connect": {
     title: "Connect to a computer",
     about: "Use projects from another computer that runs Threadlines",

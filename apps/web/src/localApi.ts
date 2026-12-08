@@ -176,6 +176,8 @@ function createBrowserLocalApi(resolveRpcClient?: () => WsRpcClient | null): Loc
       clearBitbucketCredentials: () => withServer((server) => server.clearBitbucketCredentials()),
       getReportProblemAccount: () => withServer((server) => server.getReportProblemAccount()),
       reportProblem: (input) => withServer((server) => server.reportProblem(input)),
+      getRepositoryStarStatus: () => withServer((server) => server.getRepositoryStarStatus()),
+      starRepository: (input) => withServer((server) => server.starRepository(input)),
       getTraceDiagnostics: () => withServer((server) => server.getTraceDiagnostics()),
       getProcessDiagnostics: () => withServer((server) => server.getProcessDiagnostics()),
       getProcessResourceHistory: (input) =>
