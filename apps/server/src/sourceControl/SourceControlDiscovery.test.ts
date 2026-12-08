@@ -12,6 +12,7 @@ import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as AzureDevOpsCli from "./AzureDevOpsCli.ts";
 import * as BitbucketApi from "./BitbucketApi.ts";
+import * as GiteaApi from "./GiteaApi.ts";
 import * as GitHubCli from "./GitHubCli.ts";
 import { THREADLINES_GITHUB_CLI_ENV } from "./GitHubCliEnvironment.ts";
 import * as GitLabCli from "./GitLabCli.ts";
@@ -26,6 +27,7 @@ const noLatestToolVersion = () => Effect.succeed(null);
 
 const sourceControlProviderRegistryTestLayer = (input: {
   readonly bitbucket: Partial<BitbucketApi.BitbucketApiShape>;
+  readonly gitea?: Partial<GiteaApi.GiteaApiShape>;
   readonly process: Partial<VcsProcess.VcsProcessShape>;
   readonly commandAvailable?: (command: string) => boolean;
 }) =>
@@ -42,6 +44,17 @@ const sourceControlProviderRegistryTestLayer = (input: {
         ),
         Layer.mock(AzureDevOpsCli.AzureDevOpsCli)({}),
         Layer.mock(BitbucketApi.BitbucketApi)(input.bitbucket),
+        Layer.mock(GiteaApi.GiteaApi)({
+          probeAuth: Effect.succeed({
+            status: "unauthenticated",
+            account: Option.none(),
+            host: Option.none(),
+            detail: Option.none(),
+            accounts: [],
+          }),
+          refineUnknownRemote: () => Effect.succeed(null),
+          ...input.gitea,
+        }),
         Layer.mock(GitHubCli.GitHubCli)({}),
         Layer.mock(GitLabCli.GitLabCli)({}),
         Layer.mock(VcsDriverRegistry.VcsDriverRegistry)({}),
@@ -277,11 +290,20 @@ it.effect("reports implemented tools separately from locally available executabl
           auth: "unauthenticated",
           account: Option.none(),
         },
+        {
+          kind: "gitea",
+          status: "available",
+          auth: "unauthenticated",
+          account: Option.none(),
+        },
       ],
     );
     const bitbucket = result.sourceControlProviders.find((item) => item.kind === "bitbucket");
     assert.ok(bitbucket);
     assert.strictEqual(bitbucket.executable, undefined);
+    const gitea = result.sourceControlProviders.find((item) => item.kind === "gitea");
+    assert.ok(gitea);
+    assert.strictEqual(gitea.executable, undefined);
     const github = result.sourceControlProviders.find((item) => item.kind === "github");
     assert.ok(github);
     assert.deepStrictEqual(github.versionAdvisory, {
@@ -444,6 +466,12 @@ it.effect("probes provider authentication without exposing token details", () =>
           account: Option.some("bitbucket-user"),
           detail: Option.none(),
         },
+        {
+          kind: "gitea",
+          auth: "unauthenticated",
+          account: Option.none(),
+          detail: Option.none(),
+        },
       ],
     );
     assert.strictEqual(
@@ -509,7 +537,7 @@ it.effect("skips unavailable discovery commands before spawning probes", () => {
     );
     assert.deepStrictEqual(
       result.sourceControlProviders
-        .filter((item) => item.kind !== "bitbucket")
+        .filter((item) => item.kind !== "bitbucket" && item.kind !== "gitea")
         .map((item) => ({
           kind: item.kind,
           status: item.status,

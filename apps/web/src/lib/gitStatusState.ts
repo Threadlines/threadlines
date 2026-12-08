@@ -1,7 +1,9 @@
 import {
   canonicalHostFromUrl,
+  normalizeSourceControlAuthHost,
   parseAzureDevOpsPullRequestUrl,
   parseBitbucketPullRequestUrl,
+  parseGiteaPullRequestUrl,
   parseGitLabMergeRequestUrl,
   parsePullRequestUrl,
 } from "@threadlines/shared/sourceControl";
@@ -419,14 +421,27 @@ export function useGitStatus(target: GitStatusTarget): GitStatusState {
   // computer has heard since about the same pull request, from any read, wins.
   const statusPullRequest = state.data?.pr ?? null;
   const statusProviderKind = state.data?.sourceControlProvider?.kind;
-  const statusHost =
-    statusPullRequest &&
-    (statusProviderKind === "github" ||
+  const statusHost = (() => {
+    if (!statusPullRequest) {
+      return null;
+    }
+    if (statusProviderKind === "gitea") {
+      try {
+        return normalizeSourceControlAuthHost(new URL(statusPullRequest.url).host);
+      } catch {
+        return null;
+      }
+    }
+    if (
+      statusProviderKind === "github" ||
       statusProviderKind === "gitlab" ||
       statusProviderKind === "bitbucket" ||
-      statusProviderKind === "azure-devops")
-      ? canonicalHostFromUrl(statusPullRequest.url)
-      : null;
+      statusProviderKind === "azure-devops"
+    ) {
+      return canonicalHostFromUrl(statusPullRequest.url);
+    }
+    return null;
+  })();
   const parsedGitHub = statusPullRequest
     ? parsePullRequestUrl(
         statusPullRequest.url,
@@ -462,6 +477,19 @@ export function useGitStatus(target: GitStatusTarget): GitStatusState {
             : undefined,
         )
       : null;
+  const parsedGitea =
+    statusPullRequest &&
+    parsedGitHub === null &&
+    parsedGitLab === null &&
+    parsedBitbucket === null &&
+    parsedAzureDevOps === null
+      ? parseGiteaPullRequestUrl(
+          statusPullRequest.url,
+          statusHost && statusProviderKind === "gitea"
+            ? { allowedHosts: new Set([statusHost]) }
+            : undefined,
+        )
+      : null;
   const record = usePullRequestRecord(target.environmentId, {
     url: statusPullRequest?.url,
     host:
@@ -469,6 +497,7 @@ export function useGitStatus(target: GitStatusTarget): GitStatusState {
       parsedGitLab?.host ??
       parsedBitbucket?.host ??
       parsedAzureDevOps?.host ??
+      parsedGitea?.host ??
       canonicalHostFromUrl(statusPullRequest?.url) ??
       statusHost ??
       undefined,
@@ -477,6 +506,7 @@ export function useGitStatus(target: GitStatusTarget): GitStatusState {
       parsedGitLab?.repository ??
       parsedBitbucket?.repository ??
       parsedAzureDevOps?.repository ??
+      parsedGitea?.repository ??
       undefined,
     number: statusPullRequest?.number ?? 0,
   });

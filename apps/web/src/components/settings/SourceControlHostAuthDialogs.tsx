@@ -420,6 +420,166 @@ export function GitLabHostAuthDialog({
   );
 }
 
+function GiteaHostAuthForm({
+  onClose,
+  environmentId,
+}: {
+  readonly onClose: () => void;
+  readonly environmentId?: EnvironmentId | null | undefined;
+}) {
+  const hostId = useId();
+  const tokenId = useId();
+  const [host, setHost] = useState("");
+  const [token, setToken] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const trimmedHost = host.trim();
+  const normalizedHost =
+    trimmedHost.length > 0 ? normalizeSourceControlAuthHost(trimmedHost) : null;
+  const hostInvalid = trimmedHost.length > 0 && normalizedHost === null;
+
+  const handleSubmit = async (event: FormEvent) => {
+    event.preventDefault();
+    if (submitting) return;
+    if (normalizedHost === null) {
+      setError("Enter a valid hostname, such as codeberg.org or git.company.com.");
+      return;
+    }
+    const trimmedToken = token.trim();
+    if (trimmedToken.length === 0) {
+      setError("Enter a personal access token.");
+      return;
+    }
+    setSubmitting(true);
+    setError(null);
+    try {
+      await signInSourceControlToken({
+        environmentId,
+        provider: "gitea",
+        host: normalizedHost,
+        token: trimmedToken,
+      });
+      setToken("");
+      onClose();
+    } catch (cause: unknown) {
+      setError(cause instanceof Error ? cause.message : "Could not sign in to Gitea or Forgejo.");
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <form onSubmit={(event) => void handleSubmit(event)} className="flex min-h-0 flex-1 flex-col">
+      <DialogPanel className="space-y-4">
+        <div className="space-y-1.5">
+          <Label htmlFor={hostId} className="text-xs font-medium text-foreground">
+            Hostname
+          </Label>
+          <Input
+            id={hostId}
+            size="sm"
+            className="font-mono text-xs"
+            value={host}
+            placeholder="codeberg.org or git.company.com"
+            spellCheck={false}
+            autoComplete="off"
+            disabled={submitting}
+            onChange={(event) => {
+              setHost(event.target.value);
+              setError(null);
+            }}
+          />
+          {hostInvalid ? (
+            <p className="text-xs text-destructive-foreground">
+              Enter a hostname like codeberg.org or git.company.com:8443 (no path or http://).
+            </p>
+          ) : (
+            <p className="text-xs text-muted-foreground">
+              Enter your Codeberg, Gitea, or Forgejo HTTPS host. Include a port if needed.
+            </p>
+          )}
+        </div>
+
+        <div className="space-y-1.5">
+          <Label htmlFor={tokenId} className="text-xs font-medium text-foreground">
+            Personal access token
+          </Label>
+          <Input
+            id={tokenId}
+            type="password"
+            size="sm"
+            className="font-mono text-xs"
+            value={token}
+            placeholder="Token with repository and user scopes"
+            spellCheck={false}
+            autoComplete="off"
+            disabled={submitting}
+            onChange={(event) => {
+              setToken(event.target.value);
+              setError(null);
+            }}
+          />
+          <p className="text-xs text-muted-foreground">
+            Include <code className="font-mono">read:user</code> and{" "}
+            <code className="font-mono">write:repository</code> scopes. Verified over HTTPS before
+            saving on this server.
+          </p>
+        </div>
+
+        {error ? (
+          <p role="alert" className="text-xs text-destructive-foreground">
+            {error}
+          </p>
+        ) : null}
+      </DialogPanel>
+      <DialogFooter>
+        <Button type="button" variant="outline" size="sm" disabled={submitting} onClick={onClose}>
+          Cancel
+        </Button>
+        <Button
+          type="submit"
+          size="sm"
+          disabled={submitting || normalizedHost === null || token.trim().length === 0}
+        >
+          {submitting ? "Verifying…" : "Verify and sign in"}
+        </Button>
+      </DialogFooter>
+    </form>
+  );
+}
+
+export function GiteaHostAuthDialog({
+  open,
+  onOpenChange,
+  environmentId,
+  isAddingHost,
+}: {
+  readonly open: boolean;
+  readonly onOpenChange: (open: boolean) => void;
+  readonly environmentId?: EnvironmentId | null | undefined;
+  readonly isAddingHost: boolean;
+}) {
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogPopup className="max-w-md">
+        <DialogHeader>
+          <DialogTitle>
+            {isAddingHost ? "Add Gitea / Forgejo host" : "Sign in to Gitea / Forgejo"}
+          </DialogTitle>
+          <DialogDescription>
+            Verify a personal access token against your Codeberg, Gitea, or Forgejo host and store
+            it privately on this server.
+          </DialogDescription>
+        </DialogHeader>
+        {open ? (
+          <GiteaHostAuthForm onClose={() => onOpenChange(false)} environmentId={environmentId} />
+        ) : null}
+      </DialogPopup>
+    </Dialog>
+  );
+}
+
 function BitbucketCredentialsForm({
   onClose,
   environmentId,

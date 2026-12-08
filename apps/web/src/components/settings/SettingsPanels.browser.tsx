@@ -6421,6 +6421,163 @@ describe("SourceControlSettingsPanel discovery states", () => {
     expect(saveBitbucket).not.toHaveBeenCalled();
   });
 
+  it("signs in and out of Gitea / Forgejo hosts when giteaHostAuth capability is present and hides controls without it", async () => {
+    const envId = EnvironmentId.make("env-gitea");
+    writePrimaryEnvironmentDescriptor({
+      environmentId: envId,
+      label: "Local",
+      platform: { os: "darwin", arch: "arm64" },
+      serverVersion: "0.1.0",
+      capabilities: {
+        repositoryIdentity: true,
+        sourceControlHostAuth: true,
+        giteaHostAuth: true,
+      },
+    });
+
+    let giteaSignedIn = false;
+    const signInToken = vi.fn<LocalApi["server"]["signInSourceControlToken"]>(async (input) => {
+      giteaSignedIn = true;
+      return {
+        provider: input.provider,
+        host: input.host ?? "codeberg.org",
+        account: "alice",
+        message: "Signed in.",
+      };
+    });
+    const signOutHost = vi.fn<LocalApi["server"]["signOutSourceControlHost"]>(async (input) => {
+      giteaSignedIn = false;
+      return {
+        provider: input.provider,
+        host: input.host,
+        account: null,
+        message: "Signed out.",
+      };
+    });
+
+    setSourceControlDiscoveryStub(
+      async () => ({
+        versionControlSystems: [],
+        sourceControlProviders: [
+          {
+            kind: "github",
+            label: "GitHub",
+            executable: "gh",
+            status: "available",
+            version: Option.some("2.98.0"),
+            installHint: "Install GitHub CLI.",
+            detail: Option.none(),
+            auth: {
+              status: "authenticated",
+              account: Option.some("octocat"),
+              host: Option.some("github.com"),
+              detail: Option.none(),
+              accounts: [],
+            },
+          },
+          {
+            kind: "gitea",
+            label: "Gitea / Forgejo",
+            status: "available",
+            version: Option.none(),
+            installHint: "Configure Gitea / Forgejo.",
+            detail: Option.none(),
+            auth: giteaSignedIn
+              ? {
+                  status: "authenticated",
+                  account: Option.some("alice"),
+                  host: Option.some("codeberg.org"),
+                  detail: Option.none(),
+                  accounts: [
+                    {
+                      host: "codeberg.org",
+                      account: Option.some("alice"),
+                      status: "authenticated",
+                      source: "saved",
+                      detail: Option.none(),
+                    },
+                    {
+                      host: "env.forge.internal",
+                      account: Option.some("env-bot"),
+                      status: "authenticated",
+                      source: "env",
+                      detail: Option.none(),
+                    },
+                  ],
+                }
+              : {
+                  status: "unauthenticated",
+                  account: Option.none(),
+                  host: Option.none(),
+                  detail: Option.none(),
+                  accounts: [],
+                },
+          },
+        ],
+      }),
+      undefined,
+      {
+        signInSourceControlToken: signInToken,
+        signOutSourceControlHost: signOutHost,
+      },
+      envId,
+    );
+
+    mounted = await renderWithTestRouter(
+      <TestAppProviders>
+        <SourceControlSettingsPanel />
+      </TestAppProviders>,
+    );
+
+    // Expand Other providers -> sign in to Codeberg via PAT.
+    await page.getByRole("button", { name: /Other providers/ }).click();
+    await page.getByRole("button", { name: "Sign in to Gitea / Forgejo" }).click();
+    await page.getByLabelText("Hostname").fill("codeberg.org");
+    await page.getByLabelText("Personal access token").fill("gitea_tok_123");
+    await page.getByRole("button", { name: "Verify and sign in" }).click();
+    expect(signInToken).toHaveBeenCalledWith({
+      provider: "gitea",
+      host: "codeberg.org",
+      token: "gitea_tok_123",
+    });
+
+    await expect.element(page.getByText("codeberg.org", { exact: true })).toBeVisible();
+    await expect.element(page.getByText("env.forge.internal", { exact: true })).toBeVisible();
+    await expect.element(page.getByText("Environment", { exact: true })).toBeVisible();
+
+    // Env-managed host has no Sign out button; saved host can sign out.
+    await expect
+      .element(page.getByRole("button", { name: /Sign out.*env\.forge\.internal/ }))
+      .not.toBeInTheDocument();
+    await page.getByRole("button", { name: "Sign out alice from codeberg.org" }).click();
+    expect(signOutHost).toHaveBeenCalledWith({
+      provider: "gitea",
+      host: "codeberg.org",
+    });
+
+    // Without giteaHostAuth capability (even with sourceControlHostAuth), Gitea auth button stays hidden.
+    await mounted.unmount();
+    writePrimaryEnvironmentDescriptor({
+      environmentId: envId,
+      label: "Older server",
+      platform: { os: "darwin", arch: "arm64" },
+      serverVersion: "0.0.9",
+      capabilities: {
+        repositoryIdentity: true,
+        sourceControlHostAuth: true,
+      },
+    });
+    mounted = await renderWithTestRouter(
+      <TestAppProviders>
+        <SourceControlSettingsPanel />
+      </TestAppProviders>,
+    );
+    await page.getByRole("button", { name: /Other providers/ }).click();
+    await expect
+      .element(page.getByRole("button", { name: "Sign in to Gitea / Forgejo" }))
+      .not.toBeInTheDocument();
+  });
+
   it("keeps an in-progress GHES browser sign-in visible and cancellable even when github.com is already signed in", async () => {
     const envId = EnvironmentId.make("env-concurrent");
     writePrimaryEnvironmentDescriptor({

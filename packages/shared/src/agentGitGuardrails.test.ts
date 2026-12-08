@@ -145,6 +145,8 @@ describe("agentGitGuardrails", () => {
         "glab mr view 42",
         "glab api projects/1/merge_requests",
         "az repos pr show --id 12",
+        "tea pr list",
+        "tea pulls checkout 4",
         'echo "git push --force"',
       ]) {
         expect(inspectAgentGitCommand(cmd, "posix"), cmd).toEqual({
@@ -220,12 +222,27 @@ describe("agentGitGuardrails", () => {
         'az repos pr create --org https://dev.azure.com/o --project p --title "Fix"',
         "az repos pr update --id 9 --status completed",
         "az repos pr update --id 9 --auto-complete true",
+        'tea pr create --title "Fix" --description "Done"',
+        "tea -r org/repo pulls merge 14",
+        'tea pull create --title "Another"',
       ]) {
         expect(inspectAgentGitCommand(prCmd, "posix").pullRequests, prCmd).toBe(true);
       }
       expect(
         inspectAgentGitCommand('az repos pr update --id 9 --title "Rename"', "posix").pullRequests,
       ).toBe(false);
+      expect(
+        inspectAgentGitCommand(
+          'tea pr create --title "Fix" --description "Done\n\nCo-Authored-By: Claude <noreply@anthropic.com>"',
+          "posix",
+        ),
+      ).toMatchObject({ pullRequests: true, aiTrailers: true });
+      expect(
+        inspectAgentGitCommand(
+          'tea pr edit 14 --description "Updated\n\nGenerated with Claude"',
+          "posix",
+        ),
+      ).toMatchObject({ pullRequests: false, aiTrailers: true });
     });
 
     it("does not misclassify a quoted cat heredoc as shell code when sh runs separately", () => {

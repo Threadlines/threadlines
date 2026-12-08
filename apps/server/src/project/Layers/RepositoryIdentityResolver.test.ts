@@ -11,6 +11,8 @@ import { TestClock } from "effect/testing";
 import { ChildProcessSpawner } from "effect/process";
 
 import * as ProcessRunner from "../../processRunner.ts";
+import { ServerSecretStore } from "../../auth/Services/ServerSecretStore.ts";
+import { GITEA_CREDENTIALS_SECRET_KEY } from "../../sourceControl/GiteaApi.ts";
 import { RepositoryIdentityResolver } from "../Services/RepositoryIdentityResolver.ts";
 import {
   makeRepositoryIdentityResolver,
@@ -604,6 +606,185 @@ it.layer(NodeServices.layer)("RepositoryIdentityResolverLive", (it) => {
         signedIn = true;
         yield* resolver.invalidateAuthCache!;
         expect((yield* resolver.resolve(cwd))?.provider).toBe("github");
+      }).pipe(Effect.provide(resolverLayer));
+    },
+  );
+
+  it.effect(
+    "refines custom-domain Gitea/Forgejo SSH remotes with exact HTTPS host authority from secret storage",
+    () => {
+      const secrets = new Map<string, Uint8Array>([
+        [
+          GITEA_CREDENTIALS_SECRET_KEY,
+          new TextEncoder().encode(
+            JSON.stringify({
+              version: 1,
+              hosts: [
+                {
+                  host: "forge.corp.internal:8443",
+                  token: "pat-123",
+                  login: "alice",
+                  flavor: "forgejo",
+                },
+              ],
+            }),
+          ),
+        ],
+      ]);
+      const customRunner = Layer.succeed(ProcessRunner.ProcessRunner, {
+        run: (input) => {
+          if (input.command === "git" && input.args.includes("--show-toplevel")) {
+            const cwd = input.args[1] ?? "";
+            return Effect.succeed({
+              stdout: `${cwd}\n`,
+              stderr: "",
+              code: ChildProcessSpawner.ExitCode(0),
+              timedOut: false,
+              stdoutTruncated: false,
+              stderrTruncated: false,
+            });
+          }
+          if (input.command === "git" && input.args.includes("remote")) {
+            return Effect.succeed({
+              stdout: "origin\tssh://git@forge.corp.internal:2222/Team/Service.git (fetch)\n",
+              stderr: "",
+              code: ChildProcessSpawner.ExitCode(0),
+              timedOut: false,
+              stdoutTruncated: false,
+              stderrTruncated: false,
+            });
+          }
+          return Effect.succeed({
+            stdout: "",
+            stderr: "",
+            code: ChildProcessSpawner.ExitCode(1),
+            timedOut: false,
+            stdoutTruncated: false,
+            stderrTruncated: false,
+          });
+        },
+      });
+      const secretStoreLayer = Layer.succeed(ServerSecretStore, {
+        get: (name) => Effect.sync(() => secrets.get(name) ?? null),
+        set: () => Effect.void,
+        getOrCreateRandom: () => Effect.succeed(new Uint8Array(16)),
+        remove: () => Effect.void,
+        list: () => Effect.succeed([...secrets.keys()]),
+      });
+      const resolverLayer = Layer.effect(
+        RepositoryIdentityResolver,
+        makeRepositoryIdentityResolver({ cacheCapacity: 16 }),
+      ).pipe(Layer.provide(Layer.merge(customRunner, secretStoreLayer)));
+
+      return Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const cwd = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-repository-identity-gitea-custom-",
+        });
+        yield* fileSystem.makeDirectory(`${cwd}/.git`, { recursive: true });
+
+        const resolver = yield* RepositoryIdentityResolver;
+        const identity = yield* resolver.resolve(cwd);
+
+        expect(identity?.provider).toBe("gitea");
+        expect(identity?.host).toBe("forge.corp.internal:8443");
+        expect(identity?.canonicalKey).toBe("forge.corp.internal:8443/team/service");
+        expect(identity?.owner).toBe("team");
+        expect(identity?.name).toBe("service");
+      }).pipe(Effect.provide(resolverLayer));
+    },
+  );
+
+  it.effect(
+    "prefers exact-port Gitea host over port-443 GitLab CLI and strips embedded HTTPS credentials",
+    () => {
+      const secrets = new Map<string, Uint8Array>([
+        [
+          GITEA_CREDENTIALS_SECRET_KEY,
+          new TextEncoder().encode(
+            JSON.stringify({
+              version: 1,
+              hosts: [
+                {
+                  host: "git.corp.internal:8443",
+                  token: "pat-8443",
+                  login: "alice",
+                },
+              ],
+            }),
+          ),
+        ],
+      ]);
+      const customRunner = Layer.succeed(ProcessRunner.ProcessRunner, {
+        run: (input) => {
+          if (input.command === "git" && input.args.includes("--show-toplevel")) {
+            const cwd = input.args[1] ?? "";
+            return Effect.succeed({
+              stdout: `${cwd}\n`,
+              stderr: "",
+              code: ChildProcessSpawner.ExitCode(0),
+              timedOut: false,
+              stdoutTruncated: false,
+              stderrTruncated: false,
+            });
+          }
+          if (input.command === "git" && input.args.includes("remote")) {
+            return Effect.succeed({
+              stdout:
+                "origin\thttps://alice:secret-pat@git.corp.internal:8443/Team/Service.git (fetch)\n",
+              stderr: "",
+              code: ChildProcessSpawner.ExitCode(0),
+              timedOut: false,
+              stdoutTruncated: false,
+              stderrTruncated: false,
+            });
+          }
+          if (input.command === "glab") {
+            return Effect.succeed({
+              stdout: "git.corp.internal\n  ✓ Logged in to git.corp.internal as gl-user\n",
+              stderr: "",
+              code: ChildProcessSpawner.ExitCode(0),
+              timedOut: false,
+              stdoutTruncated: false,
+              stderrTruncated: false,
+            });
+          }
+          return Effect.succeed({
+            stdout: "",
+            stderr: "",
+            code: ChildProcessSpawner.ExitCode(1),
+            timedOut: false,
+            stdoutTruncated: false,
+            stderrTruncated: false,
+          });
+        },
+      });
+      const secretStoreLayer = Layer.succeed(ServerSecretStore, {
+        get: (name) => Effect.sync(() => secrets.get(name) ?? null),
+        set: () => Effect.void,
+        getOrCreateRandom: () => Effect.succeed(new Uint8Array(16)),
+        remove: () => Effect.void,
+        list: () => Effect.succeed([...secrets.keys()]),
+      });
+      const resolverLayer = Layer.effect(
+        RepositoryIdentityResolver,
+        makeRepositoryIdentityResolver({ cacheCapacity: 16 }),
+      ).pipe(Layer.provide(Layer.merge(customRunner, secretStoreLayer)));
+
+      return Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const cwd = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-repository-identity-gitea-port-precedence-",
+        });
+        yield* fileSystem.makeDirectory(`${cwd}/.git`, { recursive: true });
+
+        const resolver = yield* RepositoryIdentityResolver;
+        const identity = yield* resolver.resolve(cwd);
+
+        expect(identity?.provider).toBe("gitea");
+        expect(identity?.host).toBe("git.corp.internal:8443");
+        expect(identity?.canonicalKey).toBe("git.corp.internal:8443/team/service");
+        expect(identity?.locator.remoteUrl).toBe("https://git.corp.internal:8443/Team/Service.git");
       }).pipe(Effect.provide(resolverLayer));
     },
   );

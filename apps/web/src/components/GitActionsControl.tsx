@@ -6,7 +6,10 @@ import type {
   SourceControlPublishRepositoryResult,
   SourceControlRepositoryVisibility,
 } from "@threadlines/contracts";
-import { resolveRemoteCloneProtocol } from "@threadlines/shared/sourceControl";
+import {
+  normalizeSourceControlAuthHost,
+  resolveRemoteCloneProtocol,
+} from "@threadlines/shared/sourceControl";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import * as Option from "effect/Option";
@@ -14,7 +17,13 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { flushSync } from "react-dom";
 import { CheckIcon, ChevronDownIcon, ExternalLinkIcon, GlobeIcon, LockIcon } from "lucide-react";
 import { Radio as RadioPrimitive } from "@base-ui/react/radio";
-import { AzureDevOpsIcon, BitbucketIcon, GitHubIcon, GitLabIcon } from "~/components/Icons";
+import {
+  AzureDevOpsIcon,
+  BitbucketIcon,
+  GiteaIcon,
+  GitHubIcon,
+  GitLabIcon,
+} from "~/components/Icons";
 import { RadioGroup } from "~/components/ui/radio-group";
 import { Spinner } from "~/components/ui/spinner";
 import { cn } from "~/lib/utils";
@@ -31,6 +40,7 @@ import {
 } from "~/components/ui/dialog";
 import { Input } from "~/components/ui/input";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "~/components/ui/tooltip";
+import { useConnectedComputerCapability } from "~/environments/computerCapabilities";
 import { useEnvironmentServerSetting } from "~/hooks/useEnvironmentServerSetting";
 import { sourceControlPublishRepositoryMutationOptions } from "~/lib/gitReactQuery";
 import { refreshGitStatus, useGitStatus } from "~/lib/gitStatusState";
@@ -39,7 +49,7 @@ import { readLocalApi } from "~/localApi";
 
 type PublishProviderKind = Extract<
   SourceControlProviderKind,
-  "github" | "gitlab" | "bitbucket" | "azure-devops"
+  "github" | "gitlab" | "bitbucket" | "azure-devops" | "gitea"
 >;
 
 const PUBLISH_PROVIDER_OPTIONS = [
@@ -86,6 +96,17 @@ const PUBLISH_PROVIDER_OPTIONS = [
     supportsTeam: false,
     supportsVisibility: false,
     Icon: AzureDevOpsIcon,
+  },
+  {
+    value: "gitea",
+    label: "Gitea / Forgejo",
+    description: "Codeberg, Gitea, or Forgejo",
+    host: "",
+    pathPlaceholder: "owner/repo",
+    supportsDescription: true,
+    supportsTeam: false,
+    supportsVisibility: true,
+    Icon: GiteaIcon,
   },
 ] as const satisfies ReadonlyArray<{
   readonly value: PublishProviderKind;
@@ -136,6 +157,25 @@ function getPublishProviderReadiness(input: {
         `${discovered.label} is not authenticated. Open Settings -> Source Control for setup guidance.`,
     };
   }
+  if (input.provider === "gitea") {
+    const hasAuthenticatedHost =
+      (discovered.auth.accounts ?? []).some(
+        (account) =>
+          account.status === "authenticated" &&
+          normalizeSourceControlAuthHost(account.host) !== null,
+      ) ||
+      (discovered.auth.status === "authenticated" &&
+        Option.getOrNull(discovered.auth.host) !== null &&
+        normalizeSourceControlAuthHost(Option.getOrNull(discovered.auth.host)!) !== null);
+    if (!hasAuthenticatedHost) {
+      return {
+        ready: false,
+        hint:
+          Option.getOrNull(discovered.auth.detail) ??
+          "No reachable Gitea / Forgejo hosts. Check Settings -> Source Control.",
+      };
+    }
+  }
   return { ready: true, hint: null };
 }
 
@@ -149,8 +189,13 @@ interface PublishRepositoryDialogProps {
 export function PublishRepositoryDialog(props: PublishRepositoryDialogProps) {
   const queryClient = useQueryClient();
   const navigate = useNavigate();
-  const sourceControlDiscovery = useSourceControlDiscovery();
+  const sourceControlDiscovery = useSourceControlDiscovery({ environmentId: props.environmentId });
+  const giteaHostAuthSupported = useConnectedComputerCapability(
+    props.environmentId,
+    "giteaHostAuth",
+  );
   const [publishProvider, setPublishProvider] = useState<PublishProviderKind>("github");
+  const [selectedPublishGiteaHost, setSelectedPublishGiteaHost] = useState<string | null>(null);
   const [publishRepository, setPublishRepository] = useState("");
   const [publishDescription, setPublishDescription] = useState("");
   const [publishTeam, setPublishTeam] = useState("");
@@ -183,6 +228,7 @@ export function PublishRepositoryDialog(props: PublishRepositoryDialogProps) {
       gitlab: null,
       bitbucket: null,
       "azure-devops": null,
+      gitea: null,
     };
     for (const provider of sourceControlDiscovery.data?.sourceControlProviders ?? []) {
       if (isPublishProviderKind(provider.kind)) {
@@ -191,18 +237,73 @@ export function PublishRepositoryDialog(props: PublishRepositoryDialogProps) {
     }
     return accounts;
   }, [sourceControlDiscovery.data]);
+  const authenticatedGiteaAccounts = useMemo(() => {
+    const discovered = sourceControlDiscovery.data?.sourceControlProviders.find(
+      (provider) => provider.kind === "gitea",
+    );
+    if (!discovered) {
+      return [];
+    }
+    const byHost = new Map<
+      string,
+      {
+        readonly host: string;
+        readonly account: string | null;
+        readonly preferredProtocol: SourceControlCloneProtocol | null;
+      }
+    >();
+    for (const entry of discovered.auth.accounts ?? []) {
+      if (entry.status !== "authenticated") continue;
+      const host = normalizeSourceControlAuthHost(entry.host);
+      if (host === null || byHost.has(host)) continue;
+      byHost.set(host, {
+        host,
+        account: Option.getOrNull(entry.account),
+        preferredProtocol: entry.preferredProtocol ?? null,
+      });
+    }
+    if (byHost.size === 0 && discovered.auth.status === "authenticated") {
+      const rawHost = Option.getOrNull(discovered.auth.host);
+      const host = rawHost ? normalizeSourceControlAuthHost(rawHost) : null;
+      if (host !== null) {
+        byHost.set(host, {
+          host,
+          account: Option.getOrNull(discovered.auth.account),
+          preferredProtocol: discovered.auth.preferredProtocol ?? null,
+        });
+      }
+    }
+    return [...byHost.values()].toSorted((left, right) => left.host.localeCompare(right.host));
+  }, [sourceControlDiscovery.data]);
+  const selectedGiteaAccount = useMemo(() => {
+    if (authenticatedGiteaAccounts.length === 0) {
+      return null;
+    }
+    if (selectedPublishGiteaHost !== null) {
+      const exact = authenticatedGiteaAccounts.find(
+        (entry) => entry.host === selectedPublishGiteaHost,
+      );
+      if (exact) return exact;
+    }
+    return authenticatedGiteaAccounts[0] ?? null;
+  }, [authenticatedGiteaAccounts, selectedPublishGiteaHost]);
   const publishProviderReadiness = useMemo(() => {
     const sourceControlProviders = sourceControlDiscovery.data?.sourceControlProviders ?? [];
     return Object.fromEntries(
       PUBLISH_PROVIDER_OPTIONS.map((option) => [
         option.value,
-        getPublishProviderReadiness({
-          provider: option.value,
-          sourceControlProviders,
-        }),
+        option.value === "gitea" && !giteaHostAuthSupported
+          ? {
+              ready: false,
+              hint: "Update this server to publish repositories to Gitea or Forgejo.",
+            }
+          : getPublishProviderReadiness({
+              provider: option.value,
+              sourceControlProviders,
+            }),
       ]),
     ) as Record<PublishProviderKind, { readonly ready: boolean; readonly hint: string | null }>;
-  }, [sourceControlDiscovery.data]);
+  }, [giteaHostAuthSupported, sourceControlDiscovery.data]);
   const hasReadyPublishProvider = useMemo(
     () => PUBLISH_PROVIDER_OPTIONS.some((option) => publishProviderReadiness[option.value].ready),
     [publishProviderReadiness],
@@ -220,11 +321,14 @@ export function PublishRepositoryDialog(props: PublishRepositoryDialogProps) {
     [publishProviderReadiness],
   );
   const selectedPublishProviderReadiness = publishProviderReadiness[publishProvider];
-  const publishRepositoryPrefill = publishAccountByProvider[publishProvider]
-    ? `${publishAccountByProvider[publishProvider]}/`
-    : "";
+  const activePublishAccount =
+    publishProvider === "gitea"
+      ? (selectedGiteaAccount?.account ?? publishAccountByProvider.gitea)
+      : publishAccountByProvider[publishProvider];
+  const publishRepositoryPrefill = activePublishAccount ? `${activePublishAccount}/` : "";
   const currentPublishProvider = publishProviderOption(publishProvider);
-  const publishHost = currentPublishProvider.host;
+  const publishHost =
+    publishProvider === "gitea" ? (selectedGiteaAccount?.host ?? "") : currentPublishProvider.host;
   const publishPathPlaceholder = currentPublishProvider.pathPlaceholder;
   const publishProviderLabel = currentPublishProvider.label;
   const publishWizardSteps = ["Provider", "Details", "Review", "Done"] as const;
@@ -296,7 +400,10 @@ export function PublishRepositoryDialog(props: PublishRepositoryDialogProps) {
     setPublishProtocol(
       resolveRemoteCloneProtocol({
         configuredProtocol: configuredRemoteProtocol,
-        providerPreferredProtocol: discovered?.auth.preferredProtocol ?? null,
+        providerPreferredProtocol:
+          (publishProvider === "gitea" ? selectedGiteaAccount?.preferredProtocol : null) ??
+          discovered?.auth.preferredProtocol ??
+          null,
       }),
     );
   }, [
@@ -304,6 +411,7 @@ export function PublishRepositoryDialog(props: PublishRepositoryDialogProps) {
     hasUserEditedPublishProtocol,
     props.open,
     publishProvider,
+    selectedGiteaAccount,
     sourceControlDiscovery.data,
   ]);
 
@@ -320,8 +428,22 @@ export function PublishRepositoryDialog(props: PublishRepositoryDialogProps) {
     const owner = repositoryParts[0]?.trim() ?? "";
     const rest = repositoryParts.slice(1);
     const name = rest.join("/").trim();
+    if (publishProvider === "gitea") {
+      return (
+        publishHost.length > 0 &&
+        repositoryParts.length === 2 &&
+        owner.length > 0 &&
+        (repositoryParts[1]?.trim().length ?? 0) > 0
+      );
+    }
     return owner.length > 0 && name.length > 0;
-  }, [publishRepository, publishRepositoryMutation.isPending, selectedPublishProviderReadiness]);
+  }, [
+    publishHost,
+    publishProvider,
+    publishRepository,
+    publishRepositoryMutation.isPending,
+    selectedPublishProviderReadiness,
+  ]);
 
   useEffect(() => {
     if (!props.open) {
@@ -348,6 +470,9 @@ export function PublishRepositoryDialog(props: PublishRepositoryDialogProps) {
     void publishRepositoryMutation
       .mutateAsync({
         provider: publishProvider,
+        ...(publishProvider === "gitea" && giteaHostAuthSupported && publishHost.length > 0
+          ? { host: publishHost }
+          : {}),
         repository: publishRepository.trim(),
         visibility: publishVisibility,
         ...(publishDescription.trim() ? { description: publishDescription.trim() } : {}),
@@ -369,8 +494,10 @@ export function PublishRepositoryDialog(props: PublishRepositoryDialogProps) {
       });
   }, [
     canSubmitPublishRepository,
+    giteaHostAuthSupported,
     props.environmentId,
     props.gitCwd,
+    publishHost,
     publishProtocol,
     publishDescription,
     publishProvider,
@@ -383,6 +510,7 @@ export function PublishRepositoryDialog(props: PublishRepositoryDialogProps) {
   ]);
 
   const resetState = useCallback(() => {
+    setSelectedPublishGiteaHost(null);
     setPublishRemoteName("origin");
     setPublishRepository("");
     setPublishDescription("");
@@ -552,6 +680,56 @@ export function PublishRepositoryDialog(props: PublishRepositoryDialogProps) {
               </div>
 
               <div className={cn("space-y-5", publishWizardStep !== 1 && "hidden")}>
+                {publishProvider === "gitea" && authenticatedGiteaAccounts.length > 1 ? (
+                  <div className="space-y-2">
+                    <span
+                      id="publish-gitea-host-label"
+                      className="text-xs font-medium text-foreground"
+                    >
+                      Host
+                    </span>
+                    <div
+                      role="group"
+                      aria-labelledby="publish-gitea-host-label"
+                      className="flex flex-wrap gap-1.5"
+                    >
+                      {authenticatedGiteaAccounts.map((entry) => {
+                        const isSelected = entry.host === publishHost;
+                        return (
+                          <Button
+                            key={entry.host}
+                            type="button"
+                            size="xs"
+                            variant={isSelected ? "secondary" : "outline"}
+                            aria-pressed={isSelected}
+                            disabled={publishRepositoryMutation.isPending}
+                            className="font-mono text-xs"
+                            onClick={() => {
+                              const previousOwner = selectedGiteaAccount?.account ?? null;
+                              const nextOwner = entry.account;
+                              if (
+                                previousOwner &&
+                                nextOwner &&
+                                previousOwner.toLowerCase() !== nextOwner.toLowerCase()
+                              ) {
+                                const trimmedRepo = publishRepository.trim();
+                                const prefix = `${previousOwner}/`;
+                                if (trimmedRepo.toLowerCase().startsWith(prefix.toLowerCase())) {
+                                  setPublishRepository(
+                                    `${nextOwner}/${trimmedRepo.slice(prefix.length)}`,
+                                  );
+                                }
+                              }
+                              setSelectedPublishGiteaHost(entry.host);
+                            }}
+                          >
+                            {entry.host}
+                          </Button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ) : null}
                 <div className="space-y-2">
                   <label
                     htmlFor="publish-repository-path"

@@ -97,6 +97,30 @@ describe("deriveSourceControlQuickLinks", () => {
     );
   });
 
+  it("builds Gitea, Forgejo, and Codeberg pull-request, actions, and branch links", () => {
+    expect(
+      deriveSourceControlQuickLinks({
+        ...githubStatus,
+        sourceControlProvider: {
+          kind: "gitea",
+          name: "Codeberg",
+          baseUrl: "https://codeberg.org",
+        },
+        remoteWebUrl: "https://codeberg.org/alice/widget",
+      }),
+    ).toEqual({
+      provider: { kind: "gitea", name: "Codeberg", baseUrl: "https://codeberg.org" },
+      repository: "https://codeberg.org/alice/widget",
+      changeRequests: "https://codeberg.org/alice/widget/pulls",
+      automation: {
+        label: "Actions",
+        url: "https://codeberg.org/alice/widget/actions",
+      },
+      currentBranch: "https://codeberg.org/alice/widget/src/branch/feature/open-menu",
+      changeRequest: null,
+    });
+  });
+
   it("keeps branch path slashes while encoding unsafe GitHub segment characters", () => {
     const links = deriveSourceControlQuickLinks({ ...githubStatus, refName: "fix/#12 attach" });
     expect(links?.currentBranch).toBe(

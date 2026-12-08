@@ -283,6 +283,16 @@ const AZ_GLOBAL_VALUE_OPTIONS = new Set([
   "--query",
 ]);
 
+const TEA_GLOBAL_VALUE_OPTIONS = new Set([
+  "-l",
+  "--login",
+  "-r",
+  "--repo",
+  "--remote",
+  "-o",
+  "--output",
+]);
+
 const MARKDOWN_FENCE_PATTERN = /^\s*(`{3,}|~{3,})/;
 
 const AI_FOOTER_PATTERN =
@@ -769,6 +779,25 @@ function inspectAzCommand(command: ExtractedShellCommand): {
   return { isPullRequest: false, hasAiTrailer: false };
 }
 
+function inspectTeaCommand(command: ExtractedShellCommand): {
+  readonly isPullRequest: boolean;
+  readonly hasAiTrailer: boolean;
+} {
+  const [first, second] = extractLeadingPositionals(command.args, TEA_GLOBAL_VALUE_OPTIONS, 2);
+  if (
+    (first === "pr" || first === "pulls" || first === "pull") &&
+    (second === "create" || second === "merge" || second === "edit")
+  ) {
+    return {
+      isPullRequest: second === "create" || second === "merge",
+      hasAiTrailer: collectCommandTextPayloads(command).some((text) =>
+        hasAiAttributionTrailer(text),
+      ),
+    };
+  }
+  return { isPullRequest: false, hasAiTrailer: false };
+}
+
 /** Inspects a shell command string for guarded Git and pull/merge request actions. */
 export function inspectAgentGitCommand(
   commandText: string,
@@ -810,6 +839,12 @@ export function inspectAgentGitCommand(
     }
     if (command.name === "az") {
       const result = inspectAzCommand(command);
+      if (result.isPullRequest) pullRequests = true;
+      if (result.hasAiTrailer) aiTrailers = true;
+      continue;
+    }
+    if (command.name === "tea") {
+      const result = inspectTeaCommand(command);
       if (result.isPullRequest) pullRequests = true;
       if (result.hasAiTrailer) aiTrailers = true;
     }
@@ -994,7 +1029,7 @@ export function formatAgentGitRulesInstruction(policy: AgentGitTurnPolicy): stri
   }
   if (blockPullRequests) {
     lines.push(
-      "- Do not create or merge pull requests or merge requests (`gh pr create/merge`, `glab mr create/merge`, `az repos pr create`, or API equivalents).",
+      "- Do not create or merge pull requests or merge requests (`gh pr create/merge`, `glab mr create/merge`, `az repos pr create`, `tea pr create/merge`, or API equivalents).",
     );
   }
   if (policy.rules.blockAiTrailers) {

@@ -172,6 +172,7 @@ import {
 import {
   AzureDevOpsIcon,
   BitbucketIcon,
+  GiteaIcon,
   GitHubIcon,
   GitIcon,
   GitLabIcon,
@@ -197,6 +198,7 @@ import { IssueTrackersSection } from "./IssueTrackersSection";
 import { GitHubSignInAction, GitHubSignInStatus } from "./GitHubSignInAction";
 import {
   BitbucketCredentialsDialog,
+  GiteaHostAuthDialog,
   GitHubHostAuthDialog,
   GitLabHostAuthDialog,
 } from "./SourceControlHostAuthDialogs";
@@ -214,6 +216,7 @@ const SOURCE_CONTROL_PROVIDER_ICONS: Partial<Record<SourceControlProviderKind, I
   gitlab: GitLabIcon,
   "azure-devops": AzureDevOpsIcon,
   bitbucket: BitbucketIcon,
+  gitea: GiteaIcon,
 };
 
 const VCS_ICONS: Partial<Record<VcsDriverKind, Icon>> = {
@@ -320,6 +323,7 @@ function itemStatusDot(item: VcsDiscoveryItem | SourceControlProviderDiscoveryIt
 function itemStatusLabel(
   item: VcsDiscoveryItem | SourceControlProviderDiscoveryItem,
   hostAuthSupported: boolean,
+  giteaHostAuthSupported: boolean,
 ): { readonly label: string; readonly tone: "muted" | "warning" } | null {
   if (isProviderDiscoveryItem(item)) {
     if (item.status !== "available") {
@@ -331,10 +335,11 @@ function itemStatusLabel(
       item.kind === "bitbucket" &&
       Boolean(item.auth.accounts?.some((entry) => entry.source === "env"));
     const hasInlineHostAuthAction =
-      hostAuthSupported &&
-      (item.kind === "github" ||
-        item.kind === "gitlab" ||
-        (item.kind === "bitbucket" && !isBitbucketEnvManaged));
+      (hostAuthSupported &&
+        (item.kind === "github" ||
+          item.kind === "gitlab" ||
+          (item.kind === "bitbucket" && !isBitbucketEnvManaged))) ||
+      (giteaHostAuthSupported && item.kind === "gitea");
     if (item.auth.status === "authenticated") {
       return hasInlineHostAuthAction ? null : { label: "Ready", tone: "muted" };
     }
@@ -385,11 +390,13 @@ function itemSummary({
   auth,
   authAccount,
   hostAuthSupported,
+  giteaHostAuthSupported,
 }: {
   readonly item: VcsDiscoveryItem | SourceControlProviderDiscoveryItem;
   readonly auth: SourceControlProviderAuth | null;
   readonly authAccount: string | null;
   readonly hostAuthSupported: boolean;
+  readonly giteaHostAuthSupported: boolean;
 }) {
   if (item.status !== "available") {
     return <span>Not available on this server: {item.installHint}</span>;
@@ -446,6 +453,14 @@ function itemSummary({
           </span>
         );
       }
+      if (item.kind === "gitea" && giteaHostAuthSupported) {
+        return (
+          <span>
+            Sign in with a personal access token for Codeberg, Gitea, or Forgejo to browse
+            repositories and create pull requests.
+          </span>
+        );
+      }
       return <span>{item.installHint}</span>;
     }
 
@@ -482,6 +497,7 @@ function ProviderAccountList({
   provider,
   accounts,
   hostAuthSupported,
+  giteaHostAuthSupported,
   busyKey,
   onSignOut,
   onDisconnectBitbucket,
@@ -489,6 +505,7 @@ function ProviderAccountList({
   readonly provider: SourceControlProviderKind;
   readonly accounts: ReadonlyArray<SourceControlProviderAccount>;
   readonly hostAuthSupported: boolean;
+  readonly giteaHostAuthSupported: boolean;
   readonly busyKey: string | null;
   readonly onSignOut: (entry: SourceControlProviderAccount) => void;
   readonly onDisconnectBitbucket: () => void;
@@ -502,9 +519,9 @@ function ProviderAccountList({
         const detail = optionLabel(entry.detail);
         const entryKey = `${entry.host}:${account ?? ""}`;
         const isBusy = busyKey === entryKey || busyKey === "bitbucket";
-        const canSignOutCli =
-          hostAuthSupported &&
-          (provider === "github" || provider === "gitlab") &&
+        const canSignOutHost =
+          ((hostAuthSupported && (provider === "github" || provider === "gitlab")) ||
+            (giteaHostAuthSupported && provider === "gitea")) &&
           entry.source !== "env";
         const canDisconnectBitbucket =
           hostAuthSupported && provider === "bitbucket" && entry.source === "saved";
@@ -540,7 +557,7 @@ function ProviderAccountList({
                 <span className="text-warning-foreground">{detail}</span>
               ) : null}
             </div>
-            {canSignOutCli ? (
+            {canSignOutHost ? (
               <Button
                 type="button"
                 size="xs"
@@ -578,14 +595,17 @@ function DiscoveryItemRow({
   item,
   environmentId,
   hostAuthSupported,
+  giteaHostAuthSupported,
 }: {
   readonly item: VcsDiscoveryItem | SourceControlProviderDiscoveryItem;
   readonly environmentId?: EnvironmentId | null;
   readonly hostAuthSupported: boolean;
+  readonly giteaHostAuthSupported: boolean;
 }) {
   const { githubAuth } = useSourceControlSetup({ environmentId });
   const [githubDialogOpen, setGitHubDialogOpen] = useState(false);
   const [gitlabDialogOpen, setGitLabDialogOpen] = useState(false);
+  const [giteaDialogOpen, setGiteaDialogOpen] = useState(false);
   const [bitbucketDialogOpen, setBitbucketDialogOpen] = useState(false);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -594,7 +614,7 @@ function DiscoveryItemRow({
   const auth = isProviderDiscoveryItem(item) ? item.auth : null;
   const authAccount = auth ? optionLabel(auth.account) : null;
   const accounts = auth?.accounts ?? [];
-  const statusLabel = itemStatusLabel(item, hostAuthSupported);
+  const statusLabel = itemStatusLabel(item, hostAuthSupported, giteaHostAuthSupported);
   const githubBrowserRunning =
     isProviderDiscoveryItem(item) &&
     item.kind === "github" &&
@@ -615,6 +635,11 @@ function DiscoveryItemRow({
     hostAuthSupported &&
     isProviderDiscoveryItem(item) &&
     item.kind === "gitlab" &&
+    item.status === "available";
+  const showGiteaAuthButton =
+    giteaHostAuthSupported &&
+    isProviderDiscoveryItem(item) &&
+    item.kind === "gitea" &&
     item.status === "available";
   const isBitbucketEnvManaged =
     isProviderDiscoveryItem(item) &&
@@ -648,7 +673,10 @@ function DiscoveryItemRow({
         optionLabel(item.auth.host) === "gitlab.com"));
 
   const handleSignOut = (entry: SourceControlProviderAccount) => {
-    if (!isProviderDiscoveryItem(item) || (item.kind !== "github" && item.kind !== "gitlab")) {
+    if (
+      !isProviderDiscoveryItem(item) ||
+      (item.kind !== "github" && item.kind !== "gitlab" && item.kind !== "gitea")
+    ) {
       return;
     }
     const account = optionLabel(entry.account);
@@ -720,7 +748,13 @@ function DiscoveryItemRow({
               ) : null}
             </div>
             <p className="flex min-w-0 flex-wrap items-center gap-x-1 text-[12.5px] text-muted-foreground">
-              {itemSummary({ item, auth, authAccount, hostAuthSupported })}
+              {itemSummary({
+                item,
+                auth,
+                authAccount,
+                hostAuthSupported,
+                giteaHostAuthSupported,
+              })}
             </p>
           </div>
           <div
@@ -781,6 +815,24 @@ function DiscoveryItemRow({
                 {item.auth.status === "authenticated" ? "Add host" : "Sign in"}
               </Button>
             ) : null}
+            {showGiteaAuthButton ? (
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                aria-label={
+                  item.auth.status === "authenticated"
+                    ? "Add Gitea / Forgejo host"
+                    : "Sign in to Gitea / Forgejo"
+                }
+                onClick={() => {
+                  setActionError(null);
+                  setGiteaDialogOpen(true);
+                }}
+              >
+                {item.auth.status === "authenticated" ? "Add host" : "Sign in"}
+              </Button>
+            ) : null}
             {showBitbucketConfigButton ? (
               <Button
                 type="button"
@@ -816,6 +868,7 @@ function DiscoveryItemRow({
             provider={item.kind}
             accounts={accounts}
             hostAuthSupported={hostAuthSupported}
+            giteaHostAuthSupported={giteaHostAuthSupported}
             busyKey={busyKey}
             onSignOut={handleSignOut}
             onDisconnectBitbucket={handleDisconnectBitbucket}
@@ -842,6 +895,14 @@ function DiscoveryItemRow({
           onOpenChange={setGitLabDialogOpen}
           environmentId={environmentId}
           defaultHost={hasGitLabCloudSignedIn ? "" : "gitlab.com"}
+          isAddingHost={item.auth.status === "authenticated"}
+        />
+      ) : null}
+      {isProviderDiscoveryItem(item) && item.kind === "gitea" && giteaHostAuthSupported ? (
+        <GiteaHostAuthDialog
+          open={giteaDialogOpen}
+          onOpenChange={setGiteaDialogOpen}
+          environmentId={environmentId}
           isAddingHost={item.auth.status === "authenticated"}
         />
       ) : null}
@@ -3244,6 +3305,7 @@ function SourceControlConnectedBody({
   environmentId,
   selectedProject,
   hostAuthSupported,
+  giteaHostAuthSupported,
   jiraSupported,
   computerNote,
   showDevicePanelSection,
@@ -3251,6 +3313,7 @@ function SourceControlConnectedBody({
   readonly environmentId: EnvironmentId | null;
   readonly selectedProject: SourceControlScopeProject | null;
   readonly hostAuthSupported: boolean;
+  readonly giteaHostAuthSupported: boolean;
   readonly jiraSupported: boolean;
   readonly computerNote: string | undefined;
   readonly showDevicePanelSection: boolean;
@@ -3347,6 +3410,7 @@ function SourceControlConnectedBody({
                   item={item}
                   environmentId={environmentId}
                   hostAuthSupported={hostAuthSupported}
+                  giteaHostAuthSupported={giteaHostAuthSupported}
                 />
               </Fragment>
             ))}
@@ -3366,6 +3430,7 @@ function SourceControlConnectedBody({
                   item={item}
                   environmentId={environmentId}
                   hostAuthSupported={hostAuthSupported}
+                  giteaHostAuthSupported={giteaHostAuthSupported}
                 />
               ))}
               {collapsedProviders.length > 0 ? (
@@ -3403,6 +3468,7 @@ function SourceControlConnectedBody({
                           item={item}
                           environmentId={environmentId}
                           hostAuthSupported={hostAuthSupported}
+                          giteaHostAuthSupported={giteaHostAuthSupported}
                         />
                       ))
                     : null}
@@ -3602,6 +3668,8 @@ export function SourceControlSettingsPanel({ surface }: { readonly surface?: Set
   );
   const selectedHostAuthSupported =
     selectedServer.descriptor?.capabilities.sourceControlHostAuth === true;
+  const selectedGiteaHostAuthSupported =
+    selectedServer.descriptor?.capabilities.giteaHostAuth === true;
   const selectedProjectOverridesSupported =
     selectedServer.descriptor?.capabilities.sourceControlProjectOverrides === true;
   const selectedJiraSupported = selectedServer.descriptor?.capabilities.issuesJira === true;
@@ -3795,6 +3863,7 @@ export function SourceControlSettingsPanel({ surface }: { readonly surface?: Set
               }
               selectedProject={selectedProject}
               hostAuthSupported={selectedHostAuthSupported}
+              giteaHostAuthSupported={selectedGiteaHostAuthSupported}
               jiraSupported={selectedJiraSupported}
               computerNote={effectiveComputerNote}
               showDevicePanelSection={showDevicePanelSection}

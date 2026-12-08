@@ -145,6 +145,7 @@ export const makeServerEnvironment = Effect.fn("makeServerEnvironment")(function
       worktreeHandoff: true,
       hostScopedPullRequests: true,
       sourceControlHostAuth: true,
+      giteaHostAuth: true,
       sourceControlMultiHostBrowse: true,
       gitLabPullRequestAutomation: true,
       bitbucketPullRequestAutomation: true,

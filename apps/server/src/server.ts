@@ -84,6 +84,7 @@ import { CheckpointRevertLive } from "./checkpointing/Layers/CheckpointRevert.ts
 import { CheckpointStoreLive } from "./checkpointing/Layers/CheckpointStore.ts";
 import * as AzureDevOpsCli from "./sourceControl/AzureDevOpsCli.ts";
 import * as BitbucketApi from "./sourceControl/BitbucketApi.ts";
+import * as GiteaApi from "./sourceControl/GiteaApi.ts";
 import * as GitHubCli from "./sourceControl/GitHubCli.ts";
 import * as GitLabCli from "./sourceControl/GitLabCli.ts";
 import * as TextGeneration from "./textGeneration/TextGeneration.ts";
@@ -546,6 +547,7 @@ const SourceControlProviderRegistryLayerLive = SourceControlProviderRegistry.lay
     Layer.mergeAll(
       AzureDevOpsCli.layer,
       BitbucketApi.layer.pipe(Layer.provide(ServerSecretStoreLive)),
+      GiteaApi.layer.pipe(Layer.provide(ServerSecretStoreLive)),
       GitHubCli.layer,
       GitLabCli.layer,
     ),
@@ -851,7 +853,7 @@ const RuntimeCoreDependenciesLive = ReactorLayerLive.pipe(
   Layer.provideMerge(ServerSettingsLive),
   Layer.provideMerge(WorkspaceLayerLive),
   Layer.provideMerge(ProjectFaviconResolverLive),
-  Layer.provideMerge(RepositoryIdentityResolverLive),
+  Layer.provideMerge(RepositoryIdentityResolverLive.pipe(Layer.provide(ServerSecretStoreLive))),
   // Below the settings in this chain but follows the computer's name in them:
   // the same layer, so the one instance.
   Layer.provideMerge(ServerEnvironmentLive.pipe(Layer.provide(ServerSettingsLive))),
@@ -910,6 +912,7 @@ const makeSourceControlAuthInvalidation = Effect.gen(function* () {
   const providerRegistry = yield* Effect.serviceOption(
     SourceControlProviderRegistry.SourceControlProviderRegistry,
   );
+  const gitManager = yield* Effect.serviceOption(GitManager.GitManager);
   return Effect.gen(function* () {
     if (Option.isSome(pullRequests) && pullRequests.value.invalidateAuthCaches) {
       yield* pullRequests.value.invalidateAuthCaches;
@@ -922,6 +925,9 @@ const makeSourceControlAuthInvalidation = Effect.gen(function* () {
     }
     if (Option.isSome(providerRegistry) && providerRegistry.value.invalidateCache) {
       yield* providerRegistry.value.invalidateCache;
+    }
+    if (Option.isSome(gitManager) && gitManager.value.invalidateAuthCaches) {
+      yield* gitManager.value.invalidateAuthCaches;
     }
   }).pipe(Effect.ignore);
 });

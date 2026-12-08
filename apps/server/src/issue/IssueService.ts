@@ -607,6 +607,15 @@ export const make = Effect.fn("makeIssueService")(function* () {
         }),
       );
     }
+    if (providerKind === "gitea") {
+      return Effect.fail(
+        new IssueServiceError({
+          operation,
+          reason: "unsupported",
+          detail: "Gitea and Forgejo issues are not supported yet.",
+        }),
+      );
+    }
     const provider = registry.get(providerKind);
     if (provider === null) {
       return Effect.fail(
@@ -1215,7 +1224,12 @@ export const make = Effect.fn("makeIssueService")(function* () {
         const workspace = yield* readWorkspaceIndex("updateSeen");
         const keys = new Set<string>();
         for (const repo of workspace.byRepoKey.values()) {
-          if (repo.provider === "bitbucket" || repo.provider === "unknown") continue;
+          if (
+            repo.provider === "bitbucket" ||
+            repo.provider === "gitea" ||
+            repo.provider === "unknown"
+          )
+            continue;
           keys.add(
             issuesSeenContainerKey({
               provider: repo.provider,

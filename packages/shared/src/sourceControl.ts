@@ -91,7 +91,7 @@ export function changeRequestRepositoryName(
 }
 
 export interface ChangeRequestPresentation {
-  readonly icon: "github" | "gitlab" | "azure-devops" | "bitbucket" | "change-request";
+  readonly icon: "github" | "gitlab" | "azure-devops" | "bitbucket" | "gitea" | "change-request";
   readonly providerName: string;
   readonly shortName: string;
   readonly longName: string;
@@ -154,6 +154,16 @@ const BITBUCKET_CHANGE_REQUEST_PRESENTATION: ChangeRequestPresentation = {
   urlExample: "https://bitbucket.org/workspace/repo/pull-requests/42",
 };
 
+const GITEA_CHANGE_REQUEST_PRESENTATION: ChangeRequestPresentation = {
+  icon: "gitea",
+  providerName: "Gitea",
+  shortName: "PR",
+  longName: "pull request",
+  pluralLongName: "pull requests",
+  providerLongName: "Gitea pull request",
+  urlExample: "https://codeberg.org/owner/repo/pulls/42",
+};
+
 const GENERIC_CHANGE_REQUEST_PRESENTATION: ChangeRequestPresentation = {
   icon: "change-request",
   providerName: "source control",
@@ -177,6 +187,16 @@ export function resolveChangeRequestPresentation(
       return AZURE_DEVOPS_CHANGE_REQUEST_PRESENTATION;
     case "bitbucket":
       return BITBUCKET_CHANGE_REQUEST_PRESENTATION;
+    case "gitea": {
+      const displayName = provider?.name?.trim();
+      return displayName && displayName.length > 0 && displayName !== "gitea"
+        ? {
+            ...GITEA_CHANGE_REQUEST_PRESENTATION,
+            providerName: displayName,
+            providerLongName: `${displayName} pull request`,
+          }
+        : GITEA_CHANGE_REQUEST_PRESENTATION;
+    }
     case "unknown":
       return GENERIC_CHANGE_REQUEST_PRESENTATION;
   }
@@ -430,6 +450,20 @@ function isBitbucketHost(host: string): boolean {
   return host === "bitbucket.org" || host === "altssh.bitbucket.org";
 }
 
+function isGiteaOrForgejoHost(host: string): boolean {
+  return host === "codeberg.org" || host.includes("gitea") || host.includes("forgejo");
+}
+
+function giteaDisplayNameForHost(hostname: string): string {
+  if (hostname === "codeberg.org") {
+    return "Codeberg";
+  }
+  if (hostname.includes("forgejo")) {
+    return "Forgejo";
+  }
+  return "Gitea";
+}
+
 export function detectSourceControlProviderFromRemoteUrl(
   remoteUrl: string,
 ): SourceControlProviderInfo | null {
@@ -471,6 +505,14 @@ export function detectSourceControlProviderFromRemoteUrl(
       kind: "bitbucket",
       name: "Bitbucket",
       baseUrl: hostname === "altssh.bitbucket.org" ? "https://bitbucket.org" : toBaseUrl(host),
+    };
+  }
+
+  if (isGiteaOrForgejoHost(hostname)) {
+    return {
+      kind: "gitea",
+      name: giteaDisplayNameForHost(hostname),
+      baseUrl: toBaseUrl(host),
     };
   }
 
@@ -526,6 +568,16 @@ const AZURE_DEVOPS_PULL_REQUEST_URL_PATTERN =
 
 const AZURE_DEVOPS_PULL_REQUEST_URL_IN_TEXT_PATTERN =
   /https:\/\/([^/\s()[\]<>"'`]+)\/((?:[^/\s()[\]<>"'`]+\/){0,2}_git\/[^/\s()[\]<>"'`]+)\/pullrequest\/(\d+)/gi;
+
+/**
+ * A Gitea, Forgejo, or Codeberg pull request web URL: `https://<host>/<owner>/<repo>/pulls/<number>`,
+ * with optional tab suffix (`/files`, `/commits`) or query/hash.
+ */
+const GITEA_PULL_REQUEST_URL_PATTERN =
+  /^https:\/\/(?<host>[^/\s?#]+)\/(?<repository>[^/\s?#]+\/[^/\s?#]+)\/pulls\/(?<number>\d+)(?:[/?#].*)?$/i;
+
+const GITEA_PULL_REQUEST_URL_IN_TEXT_PATTERN =
+  /https:\/\/([^/\s()[\]<>"'`]+)\/([^/\s()[\]<>"'`]+\/[^/\s()[\]<>"'`]+)\/pulls\/(\d+)/gi;
 
 /** A GitHub pull request the app can address by itself: its host, repository, and number. */
 export interface PullRequestUrlReference {
@@ -610,6 +662,49 @@ function isAllowedAzureDevOpsPullRequestHost(
     options.allowedHosts.has(hostname) ||
     (canonical !== null && options.allowedHosts.has(canonical))
   );
+}
+
+function isAllowedGiteaPullRequestHost(
+  host: string,
+  options?: PullRequestUrlParseOptions,
+): boolean {
+  const hostname = parseHostName(host);
+  if (isGiteaOrForgejoHost(hostname)) {
+    return true;
+  }
+  if (!options?.allowedHosts || options.allowedHosts.size === 0) {
+    return false;
+  }
+  return options.allowedHosts.has(host) || options.allowedHosts.has(hostname);
+}
+
+function isValidTwoSegmentRepositoryPath(repository: string): boolean {
+  const segments = repository.split("/");
+  if (segments.length !== 2) {
+    return false;
+  }
+  return segments.every((segment) => segment.length > 0 && segment !== "." && segment !== "..");
+}
+
+function toGiteaPullRequestUrlReference(
+  rawHost: string | undefined,
+  repository: string | undefined,
+  rawNumber: string | undefined,
+  options?: PullRequestUrlParseOptions,
+): PullRequestUrlReference | null {
+  const host = rawHost ? normalizeSourceControlAuthHost(rawHost) : null;
+  const number = Number(rawNumber ?? Number.NaN);
+  if (
+    host === null ||
+    !isAllowedGiteaPullRequestHost(host, options) ||
+    repository === undefined ||
+    !isValidTwoSegmentRepositoryPath(repository) ||
+    !Number.isSafeInteger(number) ||
+    number <= 0
+  ) {
+    return null;
+  }
+  return { host, repository, number };
 }
 
 function parseAzureDevOpsUrlRepositoryFromHostAndPath(
@@ -839,6 +934,24 @@ export function parseAzureDevOpsPullRequestUrl(
 }
 
 /**
+ * The Gitea, Forgejo, or Codeberg pull request a web address points at, or null
+ * when it points at something else. Matches `codeberg.org`, `*gitea*`,
+ * `*forgejo*`, and any custom host listed in `options.allowedHosts`.
+ */
+export function parseGiteaPullRequestUrl(
+  href: string,
+  options?: PullRequestUrlParseOptions,
+): PullRequestUrlReference | null {
+  const match = GITEA_PULL_REQUEST_URL_PATTERN.exec(href.trim());
+  return toGiteaPullRequestUrlReference(
+    match?.groups?.["host"],
+    match?.groups?.["repository"],
+    match?.groups?.["number"],
+    options,
+  );
+}
+
+/**
  * Normalize an Azure DevOps repository key or web URL (across `dev.azure.com`,
  * `*.visualstudio.com`, and short `/_git/{repo}` forms) into a canonical
  * lowercase `dev.azure.com/{org}/{project}/{repo}` string for matching
@@ -864,15 +977,16 @@ export function canonicalAzureDevOpsRepositoryScope(value: string): string | nul
   return host === "dev.azure.com" ? `dev.azure.com/${repository.toLowerCase()}` : null;
 }
 
-export type ChangeRequestUrlProvider = "github" | "gitlab" | "bitbucket" | "azure-devops";
+export type ChangeRequestUrlProvider = "github" | "gitlab" | "bitbucket" | "azure-devops" | "gitea";
 
 export interface ChangeRequestUrlReference extends PullRequestUrlReference {
   readonly provider: ChangeRequestUrlProvider;
 }
 
 /**
- * Parse a GitHub, GitLab, Bitbucket Cloud, or Azure DevOps change request web
- * URL. Pass `provider` to constrain matching to one host family.
+ * Parse a GitHub, GitLab, Bitbucket Cloud, Azure DevOps, or Gitea/Forgejo
+ * change request web URL. Pass `provider` to constrain matching to one host
+ * family.
  */
 export function parseChangeRequestUrl(
   href: string,
@@ -896,6 +1010,10 @@ export function parseChangeRequestUrl(
     const ref = parseAzureDevOpsPullRequestUrl(href, options);
     return ref === null ? null : { ...ref, provider: "azure-devops" };
   }
+  if (options?.provider === "gitea") {
+    const ref = parseGiteaPullRequestUrl(href, options);
+    return ref === null ? null : { ...ref, provider: "gitea" };
+  }
   const github = parsePullRequestUrl(href, options);
   if (github !== null) {
     return { ...github, provider: "github" };
@@ -909,7 +1027,11 @@ export function parseChangeRequestUrl(
     return { ...bitbucket, provider: "bitbucket" };
   }
   const azureDevOps = parseAzureDevOpsPullRequestUrl(href, options);
-  return azureDevOps === null ? null : { ...azureDevOps, provider: "azure-devops" };
+  if (azureDevOps !== null) {
+    return { ...azureDevOps, provider: "azure-devops" };
+  }
+  const gitea = parseGiteaPullRequestUrl(href, options);
+  return gitea === null ? null : { ...gitea, provider: "gitea" };
 }
 
 /**
@@ -1063,8 +1185,30 @@ export function findAzureDevOpsPullRequestUrls(
 }
 
 /**
- * Find GitHub, GitLab, Bitbucket Cloud, and/or Azure DevOps change request URLs
- * in text, deduplicated per provider, host, repository, and number.
+ * Every Gitea, Forgejo, or Codeberg pull request a piece of text links to,
+ * deduplicated per authority, repository, and number in first-mention order.
+ */
+export function findGiteaPullRequestUrls(
+  text: string,
+  options?: PullRequestUrlParseOptions,
+): ReadonlyArray<PullRequestUrlReference> {
+  const found = new Map<string, PullRequestUrlReference>();
+  for (const match of text.matchAll(GITEA_PULL_REQUEST_URL_IN_TEXT_PATTERN)) {
+    const reference = toGiteaPullRequestUrlReference(match[1], match[2], match[3], options);
+    const key = reference
+      ? `${reference.host}/${reference.repository.toLowerCase()}#${reference.number}`
+      : null;
+    if (reference && key !== null && !found.has(key)) {
+      found.set(key, reference);
+    }
+  }
+  return [...found.values()];
+}
+
+/**
+ * Find GitHub, GitLab, Bitbucket Cloud, Azure DevOps, and/or Gitea/Forgejo
+ * change request URLs in text, deduplicated per provider, host, repository,
+ * and number.
  */
 export function findChangeRequestUrls(
   text: string,
@@ -1090,6 +1234,12 @@ export function findChangeRequestUrls(
       provider: "azure-devops",
     }));
   }
+  if (options?.provider === "gitea") {
+    return findGiteaPullRequestUrls(text, options).map((ref) => ({
+      ...ref,
+      provider: "gitea",
+    }));
+  }
   return [
     ...findPullRequestUrls(text, options).map((ref) => ({
       ...ref,
@@ -1106,6 +1256,10 @@ export function findChangeRequestUrls(
     ...findAzureDevOpsPullRequestUrls(text, options).map((ref) => ({
       ...ref,
       provider: "azure-devops" as const,
+    })),
+    ...findGiteaPullRequestUrls(text, options).map((ref) => ({
+      ...ref,
+      provider: "gitea" as const,
     })),
   ];
 }

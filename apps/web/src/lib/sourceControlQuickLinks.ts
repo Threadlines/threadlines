@@ -88,6 +88,12 @@ const PROVIDER_ROUTES: Partial<Record<SourceControlProviderKind, ProviderRoutes>
     }),
     branch: (repository, branch) => appendPath(repository, `/src/${encodeURIComponent(branch)}/`),
   },
+  gitea: {
+    changeRequests: (repository) => appendPath(repository, "/pulls"),
+    automation: (repository) => ({ label: "Actions", url: appendPath(repository, "/actions") }),
+    branch: (repository, branch) =>
+      appendPath(repository, `/src/branch/${encodePathSegments(branch)}`),
+  },
 };
 
 /**

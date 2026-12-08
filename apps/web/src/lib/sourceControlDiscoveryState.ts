@@ -74,6 +74,19 @@ export function supportsSourceControlHostAuth(input?: SourceControlDiscoveryTarg
   return readEnvironmentDescriptor(environmentId)?.capabilities.sourceControlHostAuth === true;
 }
 
+/** Whether the target server advertises Gitea / Forgejo host token authentication. */
+export function supportsGiteaHostAuth(input?: SourceControlDiscoveryTargetInput): boolean {
+  const environmentId = input?.environmentId ?? null;
+  if (!environmentId) {
+    return readPrimaryEnvironmentDescriptor()?.capabilities.giteaHostAuth === true;
+  }
+  const primary = readPrimaryEnvironmentDescriptor();
+  if (primary?.environmentId === environmentId) {
+    return primary.capabilities.giteaHostAuth === true;
+  }
+  return readEnvironmentDescriptor(environmentId)?.capabilities.giteaHostAuth === true;
+}
+
 /** The server whose Git and GitHub tools act: the primary computer's, or the one named. */
 export function readSourceControlServer(
   input?: SourceControlDiscoveryTargetInput,
@@ -194,6 +207,9 @@ export async function cancelGitHubSignIn(
 export async function signInSourceControlToken(
   input: SourceControlDiscoveryTargetInput & SourceControlTokenSignInInput,
 ): Promise<SourceControlHostAuthResult> {
+  if (input.provider === "gitea" && !supportsGiteaHostAuth(input)) {
+    throw new Error("Update the connected server before signing in to Gitea or Forgejo.");
+  }
   if (!supportsSourceControlHostAuth(input)) {
     throw new Error("Update the connected server before signing in with a token.");
   }
@@ -212,6 +228,9 @@ export async function signInSourceControlToken(
 export async function signOutSourceControlHost(
   input: SourceControlDiscoveryTargetInput & SourceControlHostSignOutInput,
 ): Promise<SourceControlHostAuthResult> {
+  if (input.provider === "gitea" && !supportsGiteaHostAuth(input)) {
+    throw new Error("Update the connected server before signing out of Gitea or Forgejo.");
+  }
   if (!supportsSourceControlHostAuth(input)) {
     throw new Error("Update the connected server before signing out of a host.");
   }

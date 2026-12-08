@@ -699,3 +699,198 @@ it.effect(
       assert.deepStrictEqual(lookedUpHosts, ["github.acme.internal"]);
     }).pipe(Effect.provide(NodeServices.layer)),
 );
+
+it.effect(
+  "requires an unambiguous authorized host for Gitea/Forgejo lookup, list, and publish",
+  () =>
+    Effect.gen(function* () {
+      const createdCalls: Array<{
+        readonly repository: string;
+        readonly host?: string;
+      }> = [];
+      const giteaProvider = makeProvider({
+        kind: "gitea",
+        listRepositories: (input) =>
+          Effect.succeed([
+            {
+              provider: "gitea",
+              nameWithOwner: "alice/widget",
+              url: `https://${input.host}/alice/widget`,
+              sshUrl: `git@${input.host}:alice/widget.git`,
+            },
+          ]),
+        createRepository: (input) =>
+          Effect.sync(() => {
+            createdCalls.push({
+              repository: input.repository,
+              ...(input.host !== undefined ? { host: input.host } : {}),
+            });
+            return {
+              nameWithOwner: input.repository,
+              url: `https://${input.host}/${input.repository}`,
+              sshUrl: `git@${input.host}:${input.repository}.git`,
+            };
+          }),
+      });
+
+      const makeGiteaLayer = (hosts: ReadonlyArray<string>) =>
+        SourceControlRepositoryService.layer.pipe(
+          Layer.provide(
+            Layer.mock(SourceControlProviderRegistry.SourceControlProviderRegistry)({
+              get: () => Effect.succeed(giteaProvider),
+              discover: Effect.succeed([
+                {
+                  kind: "gitea" as const,
+                  label: "Gitea / Forgejo",
+                  status: "available" as const,
+                  version: Option.none(),
+                  installHint: "",
+                  detail: Option.none(),
+                  auth: {
+                    status:
+                      hosts.length > 0 ? ("authenticated" as const) : ("unauthenticated" as const),
+                    account: hosts.length > 0 ? Option.some("alice") : Option.none(),
+                    host: hosts[0] ? Option.some(hosts[0]) : Option.none(),
+                    detail: Option.none(),
+                    accounts: hosts.map((host) => ({
+                      host,
+                      account: Option.some("alice"),
+                      status: "authenticated" as const,
+                      source: "saved" as const,
+                      detail: Option.none(),
+                    })),
+                  },
+                },
+              ]),
+            }),
+          ),
+          Layer.provide(ServerSettingsService.layerTest()),
+          Layer.provide(
+            Layer.mock(GitVcsDriver.GitVcsDriver)({
+              execute: () => Effect.succeed(processOutput()),
+              statusDetails: () =>
+                Effect.succeed({
+                  isRepo: true,
+                  hasOriginRemote: false,
+                  isDefaultBranch: false,
+                  branch: "main",
+                  headSha: "abc123",
+                  upstreamRef: null,
+                  hasWorkingTreeChanges: false,
+                  workingTree: { files: [], insertions: 0, deletions: 0 },
+                  hasUpstream: false,
+                  aheadCount: 0,
+                  behindCount: 0,
+                  aheadOfDefaultCount: 0,
+                }),
+              ensureRemote: () => Effect.succeed("origin"),
+              renameBranch: (request) => Effect.succeed({ branch: request.newBranch }),
+              pushCurrentBranch: () =>
+                Effect.succeed({
+                  status: "pushed" as const,
+                  branch: "main",
+                  upstreamBranch: "origin/main",
+                  setUpstream: true,
+                }),
+            }),
+          ),
+          Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-gitea-repos-" })),
+          Layer.provideMerge(NodeServices.layer),
+        );
+
+      const multiHostLayer = makeGiteaLayer(["codeberg.org", "forge.company.internal:8443"]);
+
+      // Omitting host with multiple Gitea hosts must fail rather than guessing.
+      const ambiguousPublish = yield* Effect.gen(function* () {
+        const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
+        return yield* service.publishRepository({
+          cwd: "/repo",
+          provider: "gitea",
+          repository: "alice/widget",
+          visibility: "private",
+          remoteName: "origin",
+          protocol: "https",
+        });
+      }).pipe(Effect.provide(multiHostLayer), Effect.result);
+      assert.equal(ambiguousPublish._tag, "Failure");
+      assert.deepStrictEqual(createdCalls, []);
+
+      // Invalid 3-segment slug rejected before calling provider.
+      const badSlug = yield* Effect.gen(function* () {
+        const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
+        return yield* service.lookupRepository({
+          provider: "gitea",
+          host: "codeberg.org",
+          repository: "org/sub/widget",
+        });
+      }).pipe(Effect.provide(multiHostLayer), Effect.result);
+      assert.equal(badSlug._tag, "Failure");
+
+      // Publish also enforces owner/repo for Gitea.
+      const badPublishSlug = yield* Effect.gen(function* () {
+        const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
+        return yield* service.publishRepository({
+          cwd: "/repo",
+          provider: "gitea",
+          host: "codeberg.org",
+          repository: "widget-without-owner",
+          visibility: "private",
+          remoteName: "origin",
+          protocol: "https",
+        });
+      }).pipe(Effect.provide(multiHostLayer), Effect.result);
+      assert.equal(badPublishSlug._tag, "Failure");
+
+      // URL clone with provider="gitea" rejects an unauthorized or mismatched host.
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const cloneParent = yield* fs.makeTempDirectoryScoped({ prefix: "t3-gitea-clone-auth-" });
+      const unauthorizedUrlClone = yield* Effect.gen(function* () {
+        const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
+        return yield* service.cloneRepository({
+          provider: "gitea",
+          host: "codeberg.org",
+          remoteUrl: "https://evil.example/alice/widget.git",
+          destinationPath: path.join(cloneParent, "widget"),
+        });
+      }).pipe(Effect.provide(multiHostLayer), Effect.result);
+      assert.equal(unauthorizedUrlClone._tag, "Failure");
+
+      // Explicit host forwards cleanly.
+      const explicitPublish = yield* Effect.gen(function* () {
+        const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
+        return yield* service.publishRepository({
+          cwd: "/repo",
+          provider: "gitea",
+          host: "forge.company.internal:8443",
+          repository: "alice/widget",
+          visibility: "private",
+          remoteName: "origin",
+          protocol: "https",
+        });
+      }).pipe(Effect.provide(multiHostLayer));
+      assert.equal(explicitPublish.remoteUrl, "https://forge.company.internal:8443/alice/widget");
+      assert.deepStrictEqual(createdCalls, [
+        { repository: "alice/widget", host: "forge.company.internal:8443" },
+      ]);
+
+      // Single authenticated Gitea host auto-resolves when host is omitted.
+      const singleHostLayer = makeGiteaLayer(["codeberg.org"]);
+      const singlePublish = yield* Effect.gen(function* () {
+        const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
+        return yield* service.publishRepository({
+          cwd: "/repo",
+          provider: "gitea",
+          repository: "alice/solo",
+          visibility: "public",
+          remoteName: "origin",
+          protocol: "https",
+        });
+      }).pipe(Effect.provide(singleHostLayer));
+      assert.equal(singlePublish.remoteUrl, "https://codeberg.org/alice/solo");
+      assert.deepStrictEqual(createdCalls.at(-1), {
+        repository: "alice/solo",
+        host: "codeberg.org",
+      });
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
