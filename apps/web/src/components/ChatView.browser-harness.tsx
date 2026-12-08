@@ -59,7 +59,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { HttpResponse, http, ws } from "msw";
 import { setupWorker } from "msw/browser";
-import { page } from "vite-plus/test/browser";
+import { page, userEvent } from "vite-plus/test/browser";
 import { afterAll, afterEach, beforeAll, beforeEach, expect, vi } from "vite-plus/test";
 import { render } from "vitest-browser-react";
 
@@ -3494,6 +3494,10 @@ export function registerChatViewSuiteHooks(): void {
     // and threads, which a first run would leave for the setup screen.
     dismissFirstRunSetup(LOCAL_ENVIRONMENT_ID);
     await resetTestPage();
+    // Move Playwright's virtual pointer to the top-left corner so a previous
+    // spec that clicked or hovered a rail button does not leave it parked
+    // under the next spec's instant rail tooltip.
+    await userEvent.hover(document.documentElement, { position: { x: 0, y: 0 }, force: true });
     wsRequests.length = 0;
     customWsRpcResolver = null;
     suppressInitialShellSnapshot = false;
@@ -3566,5 +3570,6 @@ export function registerChatViewSuiteHooks(): void {
     customWsRpcResolver = null;
     suppressInitialShellSnapshot = false;
     await resetTestPage();
+    await userEvent.hover(document.documentElement, { position: { x: 0, y: 0 }, force: true });
   });
 }
