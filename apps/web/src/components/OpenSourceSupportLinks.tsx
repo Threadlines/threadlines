@@ -4,6 +4,7 @@ import { useState } from "react";
 import {
   THREADLINES_GITHUB_URL,
   THREADLINES_SPONSOR_URL,
+  useEnsureGitHubStarStatus,
   useGitHubStarSurfaceState,
 } from "../lib/githubStar";
 import {
@@ -25,8 +26,10 @@ const LINK_CLASS_NAME =
 
 /** Quiet repository links, and the way to report a problem, on the app's everyday empty states. */
 export function OpenSourceSupportLinks({ delay = "0.34s" }: OpenSourceSupportLinksProps) {
-  const { starred, isOwner, login, environmentId } = useGitHubStarSurfaceState();
+  const { starred, sponsoring, isOwner, login, environmentId } = useGitHubStarSurfaceState();
   const [starring, setStarring] = useState(false);
+
+  useEnsureGitHubStarStatus({ enabled: isOwner, environmentId });
 
   const canStarInPlace = !starred && isOwner && login !== null;
 
@@ -79,15 +82,29 @@ export function OpenSourceSupportLinks({ delay = "0.34s" }: OpenSourceSupportLin
           <ExternalLinkIcon className="size-3" aria-hidden="true" />
         </a>
       )}
-      <a
-        className={LINK_CLASS_NAME}
-        href={THREADLINES_SPONSOR_URL}
-        target="_blank"
-        rel="noopener noreferrer"
-      >
-        <HeartIcon className="size-3.5" aria-hidden="true" />
-        Sponsor
-      </a>
+      {sponsoring ? (
+        <TooltipWrapper tooltip="Thank you for sponsoring Threadlines">
+          <a
+            className={LINK_CLASS_NAME}
+            href={THREADLINES_SPONSOR_URL}
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            <HeartIcon className="size-3.5 fill-current" aria-hidden="true" />
+            Sponsoring
+          </a>
+        </TooltipWrapper>
+      ) : (
+        <a
+          className={LINK_CLASS_NAME}
+          href={THREADLINES_SPONSOR_URL}
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          <HeartIcon className="size-3.5" aria-hidden="true" />
+          Sponsor
+        </a>
+      )}
       <button type="button" className={LINK_CLASS_NAME} onClick={openReportProblemDialog}>
         <MessageCircleWarningIcon className="size-3.5" aria-hidden="true" />
         Report a problem

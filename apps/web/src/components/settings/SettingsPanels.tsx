@@ -2,6 +2,7 @@ import {
   ArchiveIcon,
   ChevronRightIcon,
   ExternalLinkIcon,
+  HeartIcon,
   LoaderIcon,
   PlusIcon,
   RefreshCwIcon,
@@ -101,6 +102,7 @@ import { openWhatsNewDialog } from "../WhatsNewDialog";
 import {
   THREADLINES_GITHUB_URL,
   THREADLINES_SPONSOR_URL,
+  useEnsureGitHubStarStatus,
   useGitHubStarSurfaceState,
 } from "../../lib/githubStar";
 import {
@@ -1500,8 +1502,10 @@ export function ReportProblemRow() {
 
 /** Links to Threadlines on GitHub to star (in one click when signed in) or sponsor. */
 export function GitHubRepositoryRow() {
-  const { starred, isOwner, login, environmentId } = useGitHubStarSurfaceState();
+  const { starred, sponsoring, isOwner, login, environmentId } = useGitHubStarSurfaceState();
   const [starring, setStarring] = useState(false);
+
+  useEnsureGitHubStarStatus({ enabled: isOwner, environmentId });
 
   const canStarInPlace = !starred && isOwner && login !== null;
 
@@ -1520,20 +1524,41 @@ export function GitHubRepositoryRow() {
       place="general.github"
       control={
         <div className="flex flex-wrap items-center justify-end gap-2">
-          <Button
-            render={<a href={THREADLINES_SPONSOR_URL} target="_blank" rel="noopener noreferrer" />}
-            size="xs"
-            variant="outline"
-          >
-            Sponsor
-          </Button>
+          {sponsoring ? (
+            <Button
+              render={
+                <a href={THREADLINES_SPONSOR_URL} target="_blank" rel="noopener noreferrer" />
+              }
+              size="xs"
+              variant="outline"
+              className="gap-1.5"
+              tooltip="Thank you for sponsoring Threadlines"
+            >
+              <HeartIcon aria-hidden="true" className="size-3 mx-0! fill-current" />
+              Sponsoring
+            </Button>
+          ) : (
+            <Button
+              render={
+                <a href={THREADLINES_SPONSOR_URL} target="_blank" rel="noopener noreferrer" />
+              }
+              size="xs"
+              variant="outline"
+              className="gap-1.5"
+            >
+              Sponsor
+              <ExternalLinkIcon aria-hidden="true" className="size-3 mx-0!" />
+            </Button>
+          )}
           {starred ? (
             <Button
               render={<a href={THREADLINES_GITHUB_URL} target="_blank" rel="noopener noreferrer" />}
               size="xs"
               variant="outline"
+              className="gap-1.5"
             >
               View on GitHub
+              <ExternalLinkIcon aria-hidden="true" className="size-3 mx-0!" />
             </Button>
           ) : canStarInPlace ? (
             <Button

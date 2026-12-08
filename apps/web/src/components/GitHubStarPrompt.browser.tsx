@@ -301,4 +301,39 @@ describe("GitHub star prompts and UI surfaces", () => {
     await page.getByRole("button", { name: "Star on GitHub" }).click();
     expect(starRepository).toHaveBeenCalledWith({ login: "workbot" });
   });
+
+  it("recognizes existing sponsors in Settings and preserves Sponsoring after starring", async () => {
+    const { getRepositoryStarStatus, starRepository } = stubOwnerEnvironment({
+      starStatus: { status: "signedIn", login: "octocat", starred: false, sponsoring: true },
+    });
+    await mountWithToast(
+      <SettingsSection place="general.about">
+        <GitHubRepositoryRow />
+      </SettingsSection>,
+    );
+
+    await expect.element(page.getByRole("link", { name: "Sponsoring" })).toBeVisible();
+    expect(getRepositoryStarStatus).toHaveBeenCalledTimes(1);
+
+    await page.getByRole("button", { name: "Star on GitHub" }).click();
+    expect(starRepository).toHaveBeenCalledWith({ login: "octocat" });
+    await expect.element(page.getByRole("link", { name: "View on GitHub" })).toBeVisible();
+    await expect.element(page.getByRole("link", { name: "Sponsoring" })).toBeVisible();
+  });
+
+  it("recognizes existing sponsors in empty-state footer links on a cold load", async () => {
+    const { getRepositoryStarStatus } = stubOwnerEnvironment({
+      starStatus: {
+        status: "signedIn",
+        login: "octocat",
+        starred: true,
+        sponsoring: true,
+      },
+    });
+    await mountWithToast(<OpenSourceSupportLinks delay="0s" />);
+
+    await expect.element(page.getByRole("link", { name: "Sponsoring" })).toBeVisible();
+    await expect.element(page.getByRole("link", { name: "View on GitHub" })).toBeVisible();
+    expect(getRepositoryStarStatus).toHaveBeenCalledTimes(1);
+  });
 });

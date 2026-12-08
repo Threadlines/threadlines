@@ -3,14 +3,16 @@ import * as Schema from "effect/Schema";
 import { TrimmedNonEmptyString } from "./baseSchemas.ts";
 
 /**
- * Status of Threadlines' GitHub repository star for the active `gh` account on
- * github.com on the owner's computer.
+ * Status of Threadlines' GitHub repository star and sponsorship for the active
+ * `gh` account on github.com on the owner's computer.
  */
 export const RepositoryStarStatus = Schema.Union([
   Schema.Struct({
     status: Schema.Literal("signedIn"),
     login: TrimmedNonEmptyString,
     starred: Schema.Boolean,
+    /** Present when GitHub reported whether this account sponsors Threadlines. */
+    sponsoring: Schema.optional(Schema.Boolean),
   }),
   Schema.Struct({ status: Schema.Literal("signedOut") }),
   Schema.Struct({ status: Schema.Literal("noGitHubCli") }),
