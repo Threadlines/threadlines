@@ -557,6 +557,27 @@ The ↓ count is only as fresh as the last fetch, and {place:sourceControl.fetch
 {place:sourceControl.agentGitRules} lets you limit {place:sourceControl.agentGitCommits}, {place:sourceControl.agentGitPush}, {place:sourceControl.agentGitPullRequests}, {place:sourceControl.agentGitForcePush}, and {place:sourceControl.agentGitTrailers} across interactive chats, child threads, /goal runs, and scheduled tasks. When scopes overlap (for example, a /goal running inside a child thread), any matching block applies. Rules never block your own Source tab buttons, and PR auto-fix runs respect the thread's active rules. Enforcement varies by agent: Claude Code and Pi enforce direct visible commands in tool hooks across all access levels (and Claude Code also disables native attribution settings when blocking AI co-author trailers); Codex, OpenCode, and ACP agents enforce rules only when asking Threadlines for command approval (not when running commands without asking, such as Full access or session grants); every provider receives active rules as turn instructions. Indirect scripts and external body files (such as --body-file) cannot be statically inspected. Individual projects can override repo-specific Source Control settings and Agent Git rules; this guide shows computer defaults, while each thread's hook and turn instructions follow its project's effective rules.`,
   },
   {
+    id: "issues",
+    title: "Issues",
+    keywords: [
+      "issue",
+      "issues",
+      "bug",
+      "bugs",
+      "work item",
+      "jira",
+      "jira cloud",
+      "azure boards",
+      "unread dot",
+      "ticket",
+    ],
+    body: `{place:issues}, beside Pull Requests in the left bar, lists issues and work items across your connected GitHub, GitLab, Azure DevOps Boards, and Jira Cloud accounts. Bitbucket Cloud retired its native issue tracker in August 2026 and shows as unsupported.
+
+Switch between Maintained (every repository or project you can write to, including ones not cloned locally), Opened by me, and Assigned to me, or toggle Open and Closed. Search runs on the host, and you can filter by host, repository or project, labels, assignee, author, or local workspace repositories only. Clicking a row opens it in the split detail view with tabs across the top, comments, reactions where supported, title and body editing, close or reopen, label and assignee pickers, and New issue. Start thread opens a thread with the issue context, cloning the repository first or letting you pick a local workspace project when the issue has no Git repository (such as Jira Cloud).
+
+A blue dot on the Issues icon marks new open issues or comments on local workspace repositories. Opening Issues clears the dot across your connected devices until newer activity arrives. Connect or remove Jira Cloud sites in {place:sourceControl.issueTrackers} using your *.atlassian.net site, email, and an Atlassian API token (classic or scoped).`,
+  },
+  {
     id: "pages-and-command-requests",
     title: "Agent pages and command requests",
     keywords: ["page", "chart", "diagram", "mockup", "run command", "card", "artifact"],

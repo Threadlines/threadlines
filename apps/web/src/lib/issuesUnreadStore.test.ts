@@ -396,4 +396,235 @@ describe("issuesUnreadStore", () => {
     );
     expect(nonWorkspaceOnly.activityByKey.size).toBe(0);
   });
+
+  it("waits for initial server hydration before seeding or flagging unread on synced environments", () => {
+    const synced = new Set<EnvironmentId>([ENV_ID]);
+    const extracted = extractWorkspaceIssueActivity(
+      ENV_ID,
+      makeListResult({
+        entries: [makeIssueEntry("Threadlines/threadlines", 12, "2026-12-08T10:00:00Z")],
+      }),
+    );
+
+    // Before the server snapshot arrives, observeWorkspaceActivity neither seeds nor queues writes.
+    const preHydrationUpdates = useIssuesUnreadStore
+      .getState()
+      .observeWorkspaceActivity(extracted.activityByKey, {
+        markAllSeen: false,
+        syncedEnvironments: synced,
+      });
+    expect(preHydrationUpdates.size).toBe(0);
+    expect(Object.keys(useIssuesUnreadStore.getState().seenByKey)).toHaveLength(0);
+
+    // Hydrate from server with an older baseline -> immediately shows unread.
+    useIssuesUnreadStore.getState().applyServerSnapshot(ENV_ID, {
+      version: 2,
+      authEpoch: 0,
+      watermarks: [
+        {
+          provider: "github",
+          host: "github.com",
+          container: "threadlines/threadlines",
+          at: "2026-12-08T09:00:00Z",
+          numbers: [11],
+        },
+      ],
+    });
+    expect(
+      hasUnreadWorkspaceIssueActivity(
+        extracted.activityByKey,
+        useIssuesUnreadStore.getState().seenByKey,
+        {},
+        Date.now(),
+        {
+          syncedEnvironments: synced,
+          serverSyncByEnv: useIssuesUnreadStore.getState().serverSyncByEnv,
+        },
+      ),
+    ).toBe(true);
+
+    // Another device opens Issues and server broadcasts the updated watermark -> dot clears here.
+    useIssuesUnreadStore.getState().applyServerSnapshot(ENV_ID, {
+      version: 3,
+      authEpoch: 0,
+      watermarks: [
+        {
+          provider: "github",
+          host: "github.com",
+          container: "threadlines/threadlines",
+          at: "2026-12-08T10:00:00Z",
+          numbers: [12],
+        },
+      ],
+    });
+    expect(
+      hasUnreadWorkspaceIssueActivity(
+        extracted.activityByKey,
+        useIssuesUnreadStore.getState().seenByKey,
+        {},
+        Date.now(),
+        {
+          syncedEnvironments: synced,
+          serverSyncByEnv: useIssuesUnreadStore.getState().serverSyncByEnv,
+        },
+      ),
+    ).toBe(false);
+  });
+
+  it("signals authEpochChanged on remote account resets and does not replay legacy storage after a reset", () => {
+    // Seed local watermark before server sync attaches.
+    const key = workspaceIssueContainerKey(ENV_ID, {
+      provider: "github",
+      host: "github.com",
+      container: "Threadlines/threadlines",
+    });
+    useIssuesUnreadStore.setState({
+      seenByKey: {
+        [key]: { at: "2026-12-08T08:00:00Z", numbers: [1] },
+      },
+    });
+
+    // Server already had an auth reset (authEpoch = 1, version = 1) -> must NOT migrate old local watermark.
+    const afterResetConnect = useIssuesUnreadStore.getState().applyServerSnapshot(ENV_ID, {
+      version: 1,
+      authEpoch: 1,
+      watermarks: [],
+    });
+    expect(afterResetConnect.legacyUpsertsToMigrate).toEqual([]);
+    expect(useIssuesUnreadStore.getState().seenByKey[key]).toBeUndefined();
+
+    // Subsequent authEpoch bump while connected signals authEpochChanged = true.
+    const liveReset = useIssuesUnreadStore.getState().applyServerSnapshot(ENV_ID, {
+      version: 2,
+      authEpoch: 2,
+      watermarks: [],
+    });
+    expect(liveReset.authEpochChanged).toBe(true);
+  });
+
+  it("migrates legacy localStorage watermarks once on a fresh version-0 server store", () => {
+    const key = workspaceIssueContainerKey(ENV_ID, {
+      provider: "github",
+      host: "github.com",
+      container: "Threadlines/threadlines",
+    });
+    useIssuesUnreadStore.setState({
+      seenByKey: {
+        [key]: { at: "2026-12-08T08:00:00Z", numbers: [5, 6] },
+      },
+    });
+
+    const result = useIssuesUnreadStore.getState().applyServerSnapshot(ENV_ID, {
+      version: 0,
+      authEpoch: 0,
+      watermarks: [],
+    });
+    expect(result.authEpochChanged).toBe(false);
+    expect(result.legacyUpsertsToMigrate).toEqual([
+      {
+        provider: "github",
+        host: "github.com",
+        container: "threadlines/threadlines",
+        at: "2026-12-08T08:00:00Z",
+        numbers: [5, 6],
+      },
+    ]);
+  });
+
+  it("keeps 60+ tied-timestamp issues marked seen without relighting the dot", () => {
+    const entries = Array.from({ length: 65 }, (_, index) =>
+      makeIssueEntry("Threadlines/threadlines", index + 1, "2026-12-08T10:00:00Z"),
+    );
+    const extracted = extractWorkspaceIssueActivity(ENV_ID, makeListResult({ entries }));
+    useIssuesUnreadStore.getState().observeWorkspaceActivity(extracted.activityByKey, {
+      markAllSeen: true,
+    });
+    expect(
+      hasUnreadWorkspaceIssueActivity(
+        extracted.activityByKey,
+        useIssuesUnreadStore.getState().seenByKey,
+      ),
+    ).toBe(false);
+  });
+
+  it("ignores delayed lower-authEpoch snapshots and retries unacknowledged server updates", () => {
+    const synced = new Set<EnvironmentId>([ENV_ID]);
+    const key = workspaceIssueContainerKey(ENV_ID, {
+      provider: "github",
+      host: "github.com",
+      container: "Threadlines/threadlines",
+    });
+
+    // Hydrate at authEpoch 1 with an empty watermark list.
+    useIssuesUnreadStore.getState().applyServerSnapshot(ENV_ID, {
+      version: 1,
+      authEpoch: 1,
+      watermarks: [],
+    });
+
+    // A delayed response from authEpoch 0 carrying old account watermarks must be ignored.
+    const delayed = useIssuesUnreadStore.getState().applyServerSnapshot(ENV_ID, {
+      version: 9,
+      authEpoch: 0,
+      watermarks: [
+        {
+          provider: "github",
+          host: "github.com",
+          container: "threadlines/threadlines",
+          at: "2026-12-08T08:00:00Z",
+          numbers: [1],
+        },
+      ],
+    });
+    expect(delayed.authEpochChanged).toBe(false);
+    expect(useIssuesUnreadStore.getState().seenByKey[key]).toBeUndefined();
+    expect(useIssuesUnreadStore.getState().serverSyncByEnv[ENV_ID]?.authEpoch).toBe(1);
+
+    // First observe queues an updateSeen upsert; simulate a transient network failure
+    // (no applyServerSnapshot called). A subsequent observe MUST still re-queue it
+    // because lastServerSeenByKey has not been acknowledged yet!
+    const extracted = extractWorkspaceIssueActivity(
+      ENV_ID,
+      makeListResult({
+        entries: [makeIssueEntry("Threadlines/threadlines", 15, "2026-12-08T14:00:00Z")],
+      }),
+    );
+    const firstUpdates = useIssuesUnreadStore
+      .getState()
+      .observeWorkspaceActivity(extracted.activityByKey, {
+        markAllSeen: true,
+        syncedEnvironments: synced,
+      });
+    expect(firstUpdates.get(ENV_ID)?.upserts).toHaveLength(1);
+
+    const retryUpdates = useIssuesUnreadStore
+      .getState()
+      .observeWorkspaceActivity(extracted.activityByKey, {
+        markAllSeen: true,
+        syncedEnvironments: synced,
+      });
+    expect(retryUpdates.get(ENV_ID)?.upserts).toHaveLength(1);
+
+    // Once the server acknowledges the snapshot, further identical observes send nothing.
+    useIssuesUnreadStore.getState().applyServerSnapshot(ENV_ID, {
+      version: 2,
+      authEpoch: 1,
+      watermarks: [
+        {
+          provider: "github",
+          host: "github.com",
+          container: "threadlines/threadlines",
+          at: "2026-12-08T14:00:00Z",
+          numbers: [15],
+        },
+      ],
+    });
+    const afterAck = useIssuesUnreadStore
+      .getState()
+      .observeWorkspaceActivity(extracted.activityByKey, {
+        markAllSeen: true,
+        syncedEnvironments: synced,
+      });
+    expect(afterAck.size).toBe(0);
+  });
 });

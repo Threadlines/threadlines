@@ -3,6 +3,7 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Stream from "effect/Stream";
 
 import {
   ISSUE_LIST_DEFAULT_LIMIT,
@@ -23,15 +24,20 @@ import {
   type IssueListError,
   type IssueListInput,
   type IssueListResult,
+  type IssueProviderKind,
   type IssueReactionInput,
   type IssueRepositoryTarget,
+  type IssueSeenSnapshot,
+  type IssueSeenUpdateInput,
   type IssueSetStateInput,
   type IssueSetStateResult,
   type IssueUpdateCommentInput,
   type IssueUpdateInput,
+  type JiraAuthStatusResult,
+  type JiraCredentialsClearInput,
+  type JiraCredentialsSaveInput,
   type OrchestrationProjectShell,
   type ProjectId,
-  type SourceControlProviderKind,
 } from "@threadlines/contracts";
 import {
   canonicalSourceControlHost,
@@ -46,6 +52,12 @@ import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSna
 import { BitbucketApi } from "../sourceControl/BitbucketApi.ts";
 import { parseAzureContainer } from "./AzureDevOpsIssueProvider.ts";
 import { advanceMergedIssueStreams, type MergeStreamSourceState } from "./issuePagination.ts";
+import {
+  IssuesSeenStore,
+  issuesSeenContainerKey,
+  makeMemoryIssuesSeenStore,
+} from "./IssuesSeenStore.ts";
+import { JiraApi } from "./JiraApi.ts";
 import {
   IssueProviderRegistry,
   type DiscoveredIssueAccount,
@@ -86,6 +98,17 @@ export interface IssueServiceShape {
     input: IssueSetStateInput,
   ) => Effect.Effect<IssueSetStateResult, IssueServiceError>;
   readonly setReaction: (input: IssueReactionInput) => Effect.Effect<void, IssueServiceError>;
+  readonly subscribeSeen: Stream.Stream<IssueSeenSnapshot, IssueServiceError>;
+  readonly updateSeen: (
+    input: IssueSeenUpdateInput,
+  ) => Effect.Effect<IssueSeenSnapshot, IssueServiceError>;
+  readonly jiraStatus: Effect.Effect<JiraAuthStatusResult, IssueServiceError>;
+  readonly jiraSaveCredentials: (
+    input: JiraCredentialsSaveInput,
+  ) => Effect.Effect<JiraAuthStatusResult, IssueServiceError>;
+  readonly jiraClearCredentials: (
+    input: JiraCredentialsClearInput,
+  ) => Effect.Effect<JiraAuthStatusResult, IssueServiceError>;
   /**
    * Drop all cached discovery, container, detail, and pager session state and
    * bump the auth generation so in-flight reads from an earlier account cannot
@@ -101,7 +124,7 @@ export class IssueService extends Context.Service<IssueService, IssueServiceShap
 interface WorkspaceRepoRecord {
   readonly projectId: ProjectId;
   readonly projectTitle: string;
-  readonly provider: SourceControlProviderKind;
+  readonly provider: IssueProviderKind;
   readonly host: string;
   readonly repository: string;
   readonly container: string;
@@ -109,21 +132,22 @@ interface WorkspaceRepoRecord {
 
 interface WorkspaceIndex {
   readonly byRepoKey: ReadonlyMap<string, WorkspaceRepoRecord>;
-  readonly hostsByProvider: ReadonlyMap<SourceControlProviderKind, ReadonlyArray<string>>;
+  readonly hostsByProvider: ReadonlyMap<IssueProviderKind, ReadonlyArray<string>>;
   readonly containersByProviderHost: ReadonlyMap<string, ReadonlyArray<string>>;
   readonly hasBitbucket: boolean;
 }
 
-function repoScopeKey(
-  provider: SourceControlProviderKind,
-  host: string,
-  repository: string,
-): string {
+function defaultIssueHost(provider: IssueProviderKind): string {
+  if (provider === "jira") return "jira";
+  return defaultSourceControlHost(provider) ?? provider;
+}
+
+function repoScopeKey(provider: IssueProviderKind, host: string, repository: string): string {
   return `${provider}|${host.toLowerCase()}|${repository.trim().toLowerCase()}`;
 }
 
 function accountScopeKey(
-  provider: SourceControlProviderKind,
+  provider: IssueProviderKind,
   host: string,
   account: string | null | undefined,
 ): string {
@@ -131,7 +155,7 @@ function accountScopeKey(
 }
 
 function detailCacheKey(input: {
-  readonly provider: SourceControlProviderKind;
+  readonly provider: IssueProviderKind;
   readonly host: string;
   readonly container: string;
   readonly number: number;
@@ -142,7 +166,7 @@ function detailCacheKey(input: {
 
 function buildWorkspaceIndex(projects: ReadonlyArray<OrchestrationProjectShell>): WorkspaceIndex {
   const byRepoKey = new Map<string, WorkspaceRepoRecord>();
-  const hostsByProvider = new Map<SourceControlProviderKind, Set<string>>();
+  const hostsByProvider = new Map<IssueProviderKind, Set<string>>();
   const containersByProviderHost = new Map<string, Set<string>>();
   let hasBitbucket = false;
 
@@ -202,7 +226,7 @@ function buildWorkspaceIndex(projects: ReadonlyArray<OrchestrationProjectShell>)
 }
 
 function enrichRepositories(
-  provider: SourceControlProviderKind,
+  provider: IssueProviderKind,
   host: string,
   targets: ReadonlyArray<ProviderIssueRepositoryTarget>,
   workspace: WorkspaceIndex,
@@ -265,6 +289,7 @@ function enrichEntry(item: ProviderIssueItem, workspace: WorkspaceIndex): IssueL
     container: item.container,
     ...(item.account ? { account: item.account } : {}),
     number: item.number,
+    ...(item.displayKey ? { displayKey: item.displayKey } : {}),
     title: item.title,
     url: item.url,
     state: item.state,
@@ -308,7 +333,7 @@ function mapListErrorReason(reason: IssueProviderError["reason"]): IssueListErro
 
 interface AccountSourceDescriptor {
   readonly id: string;
-  readonly provider: SourceControlProviderKind;
+  readonly provider: IssueProviderKind;
   readonly host: string;
   readonly account?: string;
   readonly maintainedContainers: ReadonlyArray<DiscoveredIssueContainer>;
@@ -330,6 +355,11 @@ export const make = Effect.fn("makeIssueService")(function* () {
   const registry = yield* IssueProviderRegistry;
   const projections = yield* ProjectionSnapshotQuery;
   const bitbucketApiOption = yield* Effect.serviceOption(BitbucketApi);
+  const jiraApiOption = yield* Effect.serviceOption(JiraApi);
+  const seenStoreOption = yield* Effect.serviceOption(IssuesSeenStore);
+  const seenStore = Option.isSome(seenStoreOption)
+    ? seenStoreOption.value
+    : yield* makeMemoryIssuesSeenStore();
 
   let authGeneration = 0;
 
@@ -371,7 +401,7 @@ export const make = Effect.fn("makeIssueService")(function* () {
   };
 
   const invalidateDetailKey = (input: {
-    readonly provider: SourceControlProviderKind;
+    readonly provider: IssueProviderKind;
     readonly host: string;
     readonly container: string;
     readonly number: number;
@@ -405,6 +435,13 @@ export const make = Effect.fn("makeIssueService")(function* () {
     detailCache.clear();
     pagerSessions.clear();
     yield* registry.invalidateAuthCaches;
+    yield* seenStore.clearAllAndBumpAuthEpoch.pipe(
+      Effect.catch((error) =>
+        Effect.logWarning("Failed to persist issue seen watermark reset on auth change", {
+          error: error.detail,
+        }),
+      ),
+    );
   });
 
   const readWorkspaceIndex = (operation: string) =>
@@ -446,7 +483,7 @@ export const make = Effect.fn("makeIssueService")(function* () {
                 Effect.succeed<ReadonlyArray<DiscoveredIssueAccount>>([
                   {
                     provider: provider.kind,
-                    host: defaultSourceControlHost(provider.kind) ?? provider.kind,
+                    host: defaultIssueHost(provider.kind),
                     account: null,
                     status:
                       error.reason === "missing-tool"
@@ -560,7 +597,7 @@ export const make = Effect.fn("makeIssueService")(function* () {
       return { containers: result.success, error: null };
     });
 
-  const requireProvider = (operation: string, providerKind: SourceControlProviderKind) => {
+  const requireProvider = (operation: string, providerKind: IssueProviderKind) => {
     if (providerKind === "bitbucket") {
       return Effect.fail(
         new IssueServiceError({
@@ -951,6 +988,7 @@ export const make = Effect.fn("makeIssueService")(function* () {
       ...enrichedBase,
       body: rawDetail.body,
       bodyFormat: rawDetail.bodyFormat,
+      ...(rawDetail.bodyEditable !== undefined ? { bodyEditable: rawDetail.bodyEditable } : {}),
       viewer: {
         canWrite: rawDetail.canWrite,
         writeAccess: rawDetail.viewerWriteAccess,
@@ -1170,6 +1208,79 @@ export const make = Effect.fn("makeIssueService")(function* () {
     },
   );
 
+  const updateSeen: IssueServiceShape["updateSeen"] = Effect.fn("IssueService.updateSeen")(
+    function* (input) {
+      let authoritativeContainerKeys: ReadonlySet<string> | null = null;
+      if (input.pruneRemovedWorkspaceRepos === true) {
+        const workspace = yield* readWorkspaceIndex("updateSeen");
+        const keys = new Set<string>();
+        for (const repo of workspace.byRepoKey.values()) {
+          if (repo.provider === "bitbucket" || repo.provider === "unknown") continue;
+          keys.add(
+            issuesSeenContainerKey({
+              provider: repo.provider,
+              host: repo.host,
+              container: repo.container,
+            }),
+          );
+        }
+        authoritativeContainerKeys = keys;
+      }
+      return yield* seenStore
+        .update({
+          authEpoch: input.authEpoch,
+          upserts: input.upserts,
+          authoritativeContainerKeys,
+        })
+        .pipe(
+          Effect.mapError(
+            (error) =>
+              new IssueServiceError({
+                operation: "updateSeen",
+                reason: "failed",
+                detail: error.detail,
+              }),
+          ),
+        );
+    },
+  );
+
+  const requireJiraApi = (operation: string) =>
+    Option.isSome(jiraApiOption)
+      ? Effect.succeed(jiraApiOption.value)
+      : Effect.fail(
+          new IssueServiceError({
+            operation,
+            reason: "unsupported",
+            detail: "Jira Cloud is not enabled on this server.",
+          }),
+        );
+
+  const jiraStatus: IssueServiceShape["jiraStatus"] = Effect.gen(function* () {
+    if (Option.isNone(jiraApiOption)) {
+      return { sites: [] } satisfies JiraAuthStatusResult;
+    }
+    return yield* jiraApiOption.value.getStatus;
+  });
+
+  const jiraSaveCredentials: IssueServiceShape["jiraSaveCredentials"] = Effect.fn(
+    "IssueService.jiraSaveCredentials",
+  )(function* (input) {
+    const jiraApi = yield* requireJiraApi("jiraSaveCredentials");
+    const status = yield* jiraApi.saveCredentials(input);
+    yield* invalidateAuthCaches;
+    return status;
+  });
+
+  const jiraClearCredentials: IssueServiceShape["jiraClearCredentials"] = Effect.fn(
+    "IssueService.jiraClearCredentials",
+  )(function* (input) {
+    const jiraApi = yield* requireJiraApi("jiraClearCredentials");
+    const status = yield* jiraApi.clearCredentials(input);
+    yield* invalidateAuthCaches;
+    return status;
+  });
+
   return {
     list,
     detail,
@@ -1181,6 +1292,11 @@ export const make = Effect.fn("makeIssueService")(function* () {
     updateComment,
     setState,
     setReaction,
+    subscribeSeen: seenStore.changes,
+    updateSeen,
+    jiraStatus,
+    jiraSaveCredentials,
+    jiraClearCredentials,
     invalidateAuthCaches,
   } satisfies IssueServiceShape;
 });

@@ -350,10 +350,21 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
    */
   devices: Schema.optionalKey(Schema.Boolean),
   /**
-   * The Issues page and `issues.*` RPCs across GitHub, GitLab, and Azure DevOps.
+   * The Issues page and `issues.*` RPCs across GitHub, GitLab, Azure DevOps, and Jira Cloud.
    * Older servers omit it; clients hide the Issues rail button and palette entry for them.
    */
   issues: Schema.optionalKey(Schema.Boolean),
+  /**
+   * The server persists and streams workspace issue seen watermarks (`issues.subscribeSeen`,
+   * `issues.updateSeen`) so unread dots and auth evictions sync across desktop and phone.
+   * Older servers omit it; clients keep localStorage watermarks for them.
+   */
+  issuesSeenSync: Schema.optionalKey(Schema.Boolean),
+  /**
+   * The server supports Jira Cloud integration and credential RPCs (`issues.jiraStatus`,
+   * `issues.jiraSaveCredentials`, `issues.jiraClearCredentials`). Older servers omit it.
+   */
+  issuesJira: Schema.optionalKey(Schema.Boolean),
 });
 export type ExecutionEnvironmentCapabilities = typeof ExecutionEnvironmentCapabilities.Type;
 

@@ -630,6 +630,15 @@ const PAGES = [
     route: { to: "/pull-requests" },
     keywords: ["pr", "github", "checks"],
   },
+  {
+    id: "issues",
+    kind: "page",
+    title: "Issues",
+    about:
+      "Issues and work items across GitHub, GitLab, Azure DevOps, and Jira Cloud, with search, filters, comments, and thread handoffs.",
+    route: { to: "/issues" },
+    keywords: ["issue", "issues", "bug", "bugs", "work item", "jira", "ticket"],
+  },
 ] as const satisfies ReadonlyArray<AppPlaceSpec>;
 
 // ----- sections --------------------------------------------------------------------
@@ -926,6 +935,14 @@ const SECTIONS = [
     about:
       "Sign-ins and credentials for GitHub, GitHub Enterprise Server, GitLab, and Bitbucket Cloud.",
     keywords: ["github", "github enterprise", "ghes", "gitlab", "bitbucket", "sign in", "token"],
+  },
+  {
+    id: "sourceControl.issueTrackers",
+    kind: "section",
+    parent: "settings.sourceControl",
+    title: "Issue trackers",
+    about: "Connect Jira Cloud sites to work with Jira issues in Threadlines.",
+    keywords: ["jira", "jira cloud", "atlassian", "issue tracker", "tickets"],
   },
   {
     id: "sourceControl.reviewsAndPullRequests",

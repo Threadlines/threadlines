@@ -3,11 +3,18 @@
  * repository so the navigation rail can show an unread dot when a workspace
  * repo gets new issues or comments without false positives on first launch,
  * page-boundary shifts, clock skew, or the user's own edits inside Threadlines.
+ *
+ * When a server supports `issuesSeenSync`, watermarks and auth epochs sync
+ * live over `issues.subscribeSeen` / `issues.updateSeen` so clearing the dot
+ * or switching accounts on one device updates every other connected device.
+ * Older servers continue using browser `localStorage` seamlessly.
  */
 import type {
   EnvironmentId,
   IssueListResult,
-  SourceControlProviderKind,
+  IssueProviderKind,
+  IssueSeenSnapshot,
+  IssueSeenWatermarkEntry,
 } from "@threadlines/contracts";
 import { canonicalSourceControlHost } from "@threadlines/shared/sourceControl";
 import { create } from "zustand";
@@ -15,10 +22,10 @@ import { create } from "zustand";
 export const ISSUES_SEEN_STORAGE_KEY = "threadlines:issues:seen:v1";
 const LOCAL_MUTATION_GRACE_MS = 60_000;
 const MAX_STORED_CONTAINERS = 500;
-const MAX_NUMBERS_PER_WATERMARK = 50;
+const MAX_NUMBERS_PER_WATERMARK = 500;
 
 export interface WorkspaceIssueContainerTarget {
-  readonly provider: SourceControlProviderKind;
+  readonly provider: IssueProviderKind;
   readonly host: string;
   readonly container: string;
 }
@@ -61,6 +68,23 @@ export interface ExtractedWorkspaceIssueActivity {
   readonly authoritativeContainerKeys: ReadonlySet<string> | null;
 }
 
+export interface ServerSeenSyncState {
+  readonly authEpoch: number;
+  readonly version: number;
+  readonly hydrated: boolean;
+}
+
+export interface ServerSeenUpdatePayload {
+  readonly authEpoch: number;
+  readonly upserts: readonly IssueSeenWatermarkEntry[];
+  readonly pruneRemovedWorkspaceRepos: boolean;
+}
+
+export interface ApplyServerSnapshotResult {
+  readonly authEpochChanged: boolean;
+  readonly legacyUpsertsToMigrate: readonly IssueSeenWatermarkEntry[];
+}
+
 function normalizeHost(host: string): string {
   return canonicalSourceControlHost(host) ?? host.trim().toLowerCase();
 }
@@ -74,6 +98,39 @@ export function workspaceIssueContainerKey(
 
 function workspaceIssueItemKey(environmentId: EnvironmentId, target: WorkspaceIssueTarget): string {
   return `${workspaceIssueContainerKey(environmentId, target)}#${target.number}`;
+}
+
+function parseWorkspaceIssueContainerKey(key: string): {
+  readonly environmentId: EnvironmentId;
+  readonly provider: IssueProviderKind;
+  readonly host: string;
+  readonly container: string;
+} | null {
+  // Format: `${environmentId}:${provider}:${host}:${container}`.
+  // Environment IDs may contain colons (e.g. `env:local`), while provider is a
+  // known literal token without colons and host/container are encoded from the right.
+  const providers: readonly IssueProviderKind[] = [
+    "github",
+    "gitlab",
+    "azure-devops",
+    "bitbucket",
+    "jira",
+    "unknown",
+  ];
+  for (const provider of providers) {
+    const marker = `:${provider}:`;
+    const idx = key.lastIndexOf(marker);
+    if (idx <= 0) continue;
+    const environmentId = key.slice(0, idx) as EnvironmentId;
+    const rest = key.slice(idx + marker.length);
+    const hostSep = rest.indexOf(":");
+    if (hostSep <= 0) continue;
+    const host = rest.slice(0, hostSep);
+    const container = rest.slice(hostSep + 1);
+    if (!host || !container) continue;
+    return { environmentId, provider, host, container };
+  }
+  return null;
 }
 
 export function compareIssueTimestamps(a: string, b: string): number {
@@ -94,6 +151,19 @@ export function isIssueTimestampNewer(candidate: string, baseline: string): bool
   return compareIssueTimestamps(candidate, baseline) > 0;
 }
 
+function normalizeNumbers(numbers: readonly number[]): readonly number[] {
+  const unique = new Set<number>();
+  for (const n of numbers) {
+    if (typeof n === "number" && Number.isSafeInteger(n) && n > 0) {
+      unique.add(n);
+    }
+  }
+  const sorted = [...unique].toSorted((a, b) => a - b);
+  return sorted.length > MAX_NUMBERS_PER_WATERMARK
+    ? sorted.slice(sorted.length - MAX_NUMBERS_PER_WATERMARK)
+    : sorted;
+}
+
 function advanceWatermarkWithTimestamp(
   current: IssueSeenWatermark,
   updatedAt: string,
@@ -109,13 +179,9 @@ function advanceWatermarkWithTimestamp(
     };
   }
   if (cmp === 0 && issueNumber !== undefined && !current.numbers.includes(issueNumber)) {
-    const nextNumbers = [...current.numbers, issueNumber];
     return {
       at: current.at,
-      numbers:
-        nextNumbers.length > MAX_NUMBERS_PER_WATERMARK
-          ? nextNumbers.slice(nextNumbers.length - MAX_NUMBERS_PER_WATERMARK)
-          : nextNumbers,
+      numbers: normalizeNumbers([...current.numbers, issueNumber]),
     };
   }
   return current;
@@ -144,13 +210,9 @@ function mergeWatermarks(a: IssueSeenWatermark, b: IssueSeenWatermark): IssueSee
   const cmp = compareIssueTimestamps(a.at, b.at);
   if (cmp > 0) return a;
   if (cmp < 0) return b;
-  const mergedNumbers = [...new Set([...a.numbers, ...b.numbers])];
   return {
     at: a.at,
-    numbers:
-      mergedNumbers.length > MAX_NUMBERS_PER_WATERMARK
-        ? mergedNumbers.slice(mergedNumbers.length - MAX_NUMBERS_PER_WATERMARK)
-        : mergedNumbers,
+    numbers: normalizeNumbers([...a.numbers, ...b.numbers]),
   };
 }
 
@@ -261,8 +323,23 @@ export function hasUnreadWorkspaceIssueActivity(
   seenByKey: Readonly<Record<string, IssueSeenWatermark>>,
   pendingLocalMutationIssues: Readonly<Record<string, number>> = {},
   nowMs: number = Date.now(),
+  options?: {
+    readonly syncedEnvironments?: ReadonlySet<EnvironmentId>;
+    readonly serverSyncByEnv?: Readonly<Record<string, ServerSeenSyncState>>;
+  },
 ): boolean {
   for (const [key, activity] of activityByKey) {
+    if (options?.syncedEnvironments && options.syncedEnvironments.size > 0) {
+      const parsed = parseWorkspaceIssueContainerKey(key);
+      if (
+        parsed &&
+        options.syncedEnvironments.has(parsed.environmentId) &&
+        options.serverSyncByEnv?.[parsed.environmentId]?.hydrated !== true
+      ) {
+        // Wait for the server's initial snapshot before reporting unread.
+        continue;
+      }
+    }
     const watermark = seenByKey[key];
     // First time observing this workspace repo: baseline is seeded quietly.
     if (watermark === undefined) continue;
@@ -290,10 +367,7 @@ function parseWatermark(raw: unknown): IssueSeenWatermark | null {
     : [];
   return {
     at: candidate.at,
-    numbers:
-      numbers.length > MAX_NUMBERS_PER_WATERMARK
-        ? numbers.slice(numbers.length - MAX_NUMBERS_PER_WATERMARK)
-        : numbers,
+    numbers: normalizeNumbers(numbers),
   };
 }
 
@@ -333,15 +407,24 @@ function writeStoredSeenMap(map: Readonly<Record<string, IssueSeenWatermark>>): 
 
 interface IssuesUnreadState {
   readonly seenByKey: Readonly<Record<string, IssueSeenWatermark>>;
+  /** Watermarks confirmed by the server via `issues.subscribeSeen` or `issues.updateSeen`. */
+  readonly lastServerSeenByKey: Readonly<Record<string, IssueSeenWatermark>>;
   readonly pendingLocalMutationIssues: Readonly<Record<string, number>>;
+  readonly serverSyncByEnv: Readonly<Record<string, ServerSeenSyncState>>;
   readonly observeWorkspaceActivity: (
     activityByKey: ReadonlyMap<string, WorkspaceContainerActivity>,
     options: {
       readonly markAllSeen: boolean;
       readonly authoritativeContainersByEnv?: ReadonlyMap<EnvironmentId, ReadonlySet<string>>;
+      readonly syncedEnvironments?: ReadonlySet<EnvironmentId>;
       readonly nowMs?: number;
     },
-  ) => void;
+  ) => ReadonlyMap<EnvironmentId, ServerSeenUpdatePayload>;
+  readonly applyServerSnapshot: (
+    environmentId: EnvironmentId,
+    snapshot: IssueSeenSnapshot,
+  ) => ApplyServerSnapshotResult;
+  readonly detachServerSync: (environmentId: EnvironmentId) => void;
   readonly noteLocalMutation: (
     environmentId: EnvironmentId,
     target: WorkspaceIssueTarget,
@@ -353,18 +436,57 @@ interface IssuesUnreadState {
 
 export const useIssuesUnreadStore = create<IssuesUnreadState>((set, get) => ({
   seenByKey: readStoredSeenMap(),
+  lastServerSeenByKey: {},
   pendingLocalMutationIssues: {},
+  serverSyncByEnv: {},
 
   observeWorkspaceActivity: (activityByKey, options) => {
+    const serverUpdates = new Map<
+      EnvironmentId,
+      {
+        authEpoch: number;
+        upserts: IssueSeenWatermarkEntry[];
+        pruneRemovedWorkspaceRepos: boolean;
+      }
+    >();
     const hasAuthoritative = (options.authoritativeContainersByEnv?.size ?? 0) > 0;
-    if (activityByKey.size === 0 && !hasAuthoritative) return;
+    if (activityByKey.size === 0 && !hasAuthoritative) return serverUpdates;
 
     const nowMs = options.nowMs ?? Date.now();
     const current = get();
+    const syncedEnvs = options.syncedEnvironments;
     let seenChanged = false;
     let pendingChanged = false;
     const nextSeen: Record<string, IssueSeenWatermark> = { ...current.seenByKey };
     const nextPending: Record<string, number> = { ...current.pendingLocalMutationIssues };
+
+    const isSyncedEnv = (envId: EnvironmentId): boolean => syncedEnvs?.has(envId) === true;
+    const isSyncedEnvHydrated = (envId: EnvironmentId): boolean =>
+      current.serverSyncByEnv[envId]?.hydrated === true;
+
+    const queueServerUpsert = (envId: EnvironmentId, entry: IssueSeenWatermarkEntry): void => {
+      const syncState = current.serverSyncByEnv[envId];
+      if (!syncState?.hydrated) return;
+      const bucket = serverUpdates.get(envId) ?? {
+        authEpoch: syncState.authEpoch,
+        upserts: [],
+        pruneRemovedWorkspaceRepos: false,
+      };
+      bucket.upserts.push(entry);
+      serverUpdates.set(envId, bucket);
+    };
+
+    const queueServerPrune = (envId: EnvironmentId): void => {
+      const syncState = current.serverSyncByEnv[envId];
+      if (!syncState?.hydrated) return;
+      const bucket = serverUpdates.get(envId) ?? {
+        authEpoch: syncState.authEpoch,
+        upserts: [],
+        pruneRemovedWorkspaceRepos: false,
+      };
+      bucket.pruneRemovedWorkspaceRepos = true;
+      serverUpdates.set(envId, bucket);
+    };
 
     for (const [issueKey, until] of Object.entries(nextPending)) {
       if (until <= nowMs) {
@@ -375,8 +497,21 @@ export const useIssuesUnreadStore = create<IssuesUnreadState>((set, get) => ({
 
     // Prune watermarks for repos removed from a workspace so re-adding a repo
     // later starts fresh instead of replaying an older stored timestamp.
+    // For server-synced environments, ask the server to prune against its own
+    // authoritative workspace snapshot instead of trusting a partial client list.
     if (options.authoritativeContainersByEnv) {
       for (const [envId, activeKeys] of options.authoritativeContainersByEnv) {
+        if (isSyncedEnv(envId)) {
+          if (!isSyncedEnvHydrated(envId)) continue;
+          const prefix = `${envId}:`;
+          const hasStaleKey = Object.keys(nextSeen).some(
+            (storedKey) => storedKey.startsWith(prefix) && !activeKeys.has(storedKey),
+          );
+          if (hasStaleKey) {
+            queueServerPrune(envId);
+          }
+          continue;
+        }
         const prefix = `${envId}:`;
         for (const storedKey of Object.keys(nextSeen)) {
           if (storedKey.startsWith(prefix) && !activeKeys.has(storedKey)) {
@@ -388,10 +523,34 @@ export const useIssuesUnreadStore = create<IssuesUnreadState>((set, get) => ({
     }
 
     for (const [key, activity] of activityByKey) {
+      const parsed = parseWorkspaceIssueContainerKey(key);
+      const synced = parsed !== null && isSyncedEnv(parsed.environmentId);
+      if (synced && !isSyncedEnvHydrated(parsed.environmentId)) {
+        // Wait for the server's initial snapshot before seeding so a fresh
+        // browser never overwrites or misses another device's existing watermark.
+        continue;
+      }
+
+      const needsServerSync = (desired: IssueSeenWatermark): boolean => {
+        const acked = current.lastServerSeenByKey[key];
+        if (acked === undefined) return true;
+        return !watermarksEqual(mergeWatermarks(acked, desired), acked);
+      };
+
       const existing = nextSeen[key];
       if (existing === undefined) {
-        nextSeen[key] = advanceWatermarkWithActivity({ at: "", numbers: [] }, activity);
+        const seeded = advanceWatermarkWithActivity({ at: "", numbers: [] }, activity);
+        nextSeen[key] = seeded;
         seenChanged = true;
+        if (synced && parsed && needsServerSync(seeded)) {
+          queueServerUpsert(parsed.environmentId, {
+            provider: parsed.provider,
+            host: parsed.host,
+            container: parsed.container,
+            at: seeded.at,
+            numbers: seeded.numbers,
+          });
+        }
         continue;
       }
 
@@ -400,6 +559,15 @@ export const useIssuesUnreadStore = create<IssuesUnreadState>((set, get) => ({
         if (!watermarksEqual(advanced, existing)) {
           nextSeen[key] = advanced;
           seenChanged = true;
+        }
+        if (synced && parsed && needsServerSync(advanced)) {
+          queueServerUpsert(parsed.environmentId, {
+            provider: parsed.provider,
+            host: parsed.host,
+            container: parsed.container,
+            at: advanced.at,
+            numbers: advanced.numbers,
+          });
         }
         const issuePrefix = `${key}#`;
         for (const pendingKey of Object.keys(nextPending)) {
@@ -433,6 +601,15 @@ export const useIssuesUnreadStore = create<IssuesUnreadState>((set, get) => ({
         nextSeen[key] = updatedWatermark;
         seenChanged = true;
       }
+      if (synced && parsed && needsServerSync(updatedWatermark)) {
+        queueServerUpsert(parsed.environmentId, {
+          provider: parsed.provider,
+          host: parsed.host,
+          container: parsed.container,
+          at: updatedWatermark.at,
+          numbers: updatedWatermark.numbers,
+        });
+      }
     }
 
     if (seenChanged || pendingChanged) {
@@ -444,6 +621,130 @@ export const useIssuesUnreadStore = create<IssuesUnreadState>((set, get) => ({
         writeStoredSeenMap(nextSeen);
       }
     }
+
+    return serverUpdates;
+  },
+
+  applyServerSnapshot: (environmentId, snapshot) => {
+    const current = get();
+    const prevSync = current.serverSyncByEnv[environmentId];
+    // Reject any delayed frame from an earlier authEpoch or an earlier version in the same epoch.
+    if (
+      prevSync?.hydrated &&
+      (snapshot.authEpoch < prevSync.authEpoch ||
+        (snapshot.authEpoch === prevSync.authEpoch && snapshot.version < prevSync.version))
+    ) {
+      return { authEpochChanged: false, legacyUpsertsToMigrate: [] };
+    }
+
+    const authEpochChanged = prevSync !== undefined && snapshot.authEpoch > prevSync.authEpoch;
+
+    const prefix = `${environmentId}:`;
+    const legacyUpsertsToMigrate: IssueSeenWatermarkEntry[] = [];
+
+    // On initial hydration of a brand-new server store (authEpoch 0, version 0, empty watermarks),
+    // migrate any existing localStorage watermarks for this computer once so
+    // upgrading from local-only tracking keeps the user's seen baseline.
+    if (
+      !prevSync?.hydrated &&
+      snapshot.authEpoch === 0 &&
+      snapshot.version === 0 &&
+      snapshot.watermarks.length === 0
+    ) {
+      for (const [key, watermark] of Object.entries(current.seenByKey)) {
+        if (!key.startsWith(prefix)) continue;
+        const parsed = parseWorkspaceIssueContainerKey(key);
+        if (!parsed || parsed.environmentId !== environmentId) continue;
+        legacyUpsertsToMigrate.push({
+          provider: parsed.provider,
+          host: parsed.host,
+          container: parsed.container,
+          at: watermark.at,
+          numbers: normalizeNumbers(watermark.numbers),
+        });
+      }
+    }
+
+    const nextSeen: Record<string, IssueSeenWatermark> = {};
+    for (const [key, value] of Object.entries(current.seenByKey)) {
+      if (!key.startsWith(prefix)) {
+        nextSeen[key] = value;
+      }
+    }
+
+    const nextLastServerSeen: Record<string, IssueSeenWatermark> = {};
+    for (const [key, value] of Object.entries(current.lastServerSeenByKey)) {
+      if (!key.startsWith(prefix)) {
+        nextLastServerSeen[key] = value;
+      }
+    }
+
+    if (legacyUpsertsToMigrate.length > 0) {
+      for (const entry of legacyUpsertsToMigrate) {
+        const key = workspaceIssueContainerKey(environmentId, entry);
+        nextSeen[key] = { at: entry.at, numbers: entry.numbers };
+      }
+    } else {
+      for (const entry of snapshot.watermarks) {
+        const key = workspaceIssueContainerKey(environmentId, entry);
+        const normalized: IssueSeenWatermark = {
+          at: entry.at,
+          numbers: normalizeNumbers(entry.numbers),
+        };
+        nextSeen[key] = normalized;
+        nextLastServerSeen[key] = normalized;
+      }
+    }
+
+    let nextPending = current.pendingLocalMutationIssues;
+    if (authEpochChanged) {
+      const cleaned: Record<string, number> = {};
+      for (const [key, until] of Object.entries(current.pendingLocalMutationIssues)) {
+        if (!key.startsWith(prefix)) {
+          cleaned[key] = until;
+        }
+      }
+      nextPending = cleaned;
+    }
+
+    set({
+      seenByKey: nextSeen,
+      lastServerSeenByKey: nextLastServerSeen,
+      pendingLocalMutationIssues: nextPending,
+      serverSyncByEnv: {
+        ...current.serverSyncByEnv,
+        [environmentId]: {
+          authEpoch: snapshot.authEpoch,
+          version: snapshot.version,
+          hydrated: true,
+        },
+      },
+    });
+    writeStoredSeenMap(nextSeen);
+
+    return { authEpochChanged, legacyUpsertsToMigrate };
+  },
+
+  detachServerSync: (environmentId) => {
+    const current = get();
+    const prefix = `${environmentId}:`;
+    const nextServerSync = { ...current.serverSyncByEnv };
+    const hadSync = environmentId in nextServerSync;
+    delete nextServerSync[environmentId];
+    const nextLastServerSeen: Record<string, IssueSeenWatermark> = {};
+    let hadAcked = false;
+    for (const [key, value] of Object.entries(current.lastServerSeenByKey)) {
+      if (key.startsWith(prefix)) {
+        hadAcked = true;
+      } else {
+        nextLastServerSeen[key] = value;
+      }
+    }
+    if (!hadSync && !hadAcked) return;
+    set({
+      serverSyncByEnv: nextServerSync,
+      lastServerSeenByKey: nextLastServerSeen,
+    });
   },
 
   noteLocalMutation: (environmentId, target, nowMs = Date.now()) => {
@@ -461,11 +762,12 @@ export const useIssuesUnreadStore = create<IssuesUnreadState>((set, get) => ({
     if (!environmentId) {
       if (
         Object.keys(current.seenByKey).length === 0 &&
+        Object.keys(current.lastServerSeenByKey).length === 0 &&
         Object.keys(current.pendingLocalMutationIssues).length === 0
       ) {
         return;
       }
-      set({ seenByKey: {}, pendingLocalMutationIssues: {} });
+      set({ seenByKey: {}, lastServerSeenByKey: {}, pendingLocalMutationIssues: {} });
       writeStoredSeenMap({});
       return;
     }
@@ -480,6 +782,15 @@ export const useIssuesUnreadStore = create<IssuesUnreadState>((set, get) => ({
         nextSeen[key] = value;
       }
     }
+    let ackedChanged = false;
+    const nextLastServerSeen: Record<string, IssueSeenWatermark> = {};
+    for (const [key, value] of Object.entries(current.lastServerSeenByKey)) {
+      if (key.startsWith(prefix)) {
+        ackedChanged = true;
+      } else {
+        nextLastServerSeen[key] = value;
+      }
+    }
     const nextPending: Record<string, number> = {};
     let pendingChanged = false;
     for (const [key, value] of Object.entries(current.pendingLocalMutationIssues)) {
@@ -489,8 +800,12 @@ export const useIssuesUnreadStore = create<IssuesUnreadState>((set, get) => ({
         nextPending[key] = value;
       }
     }
-    if (changed || pendingChanged) {
-      set({ seenByKey: nextSeen, pendingLocalMutationIssues: nextPending });
+    if (changed || ackedChanged || pendingChanged) {
+      set({
+        seenByKey: nextSeen,
+        lastServerSeenByKey: nextLastServerSeen,
+        pendingLocalMutationIssues: nextPending,
+      });
       if (changed) {
         writeStoredSeenMap(nextSeen);
       }
@@ -499,9 +814,15 @@ export const useIssuesUnreadStore = create<IssuesUnreadState>((set, get) => ({
 
   syncFromStorage: () => {
     const stored = readStoredSeenMap();
-    const current = get().seenByKey;
+    const current = get();
     const merged: Record<string, IssueSeenWatermark> = { ...stored };
-    for (const [key, value] of Object.entries(current)) {
+    for (const [key, value] of Object.entries(current.seenByKey)) {
+      // Server-synced environments are governed by the live RPC stream, not localStorage.
+      const parsed = parseWorkspaceIssueContainerKey(key);
+      if (parsed && current.serverSyncByEnv[parsed.environmentId]?.hydrated) {
+        merged[key] = value;
+        continue;
+      }
       const fromStorage = merged[key];
       if (fromStorage !== undefined) {
         merged[key] = mergeWatermarks(fromStorage, value);
@@ -520,7 +841,12 @@ if (typeof window !== "undefined" && typeof window.addEventListener === "functio
 }
 
 export function __resetIssuesUnreadStoreForTests(): void {
-  useIssuesUnreadStore.setState({ seenByKey: {}, pendingLocalMutationIssues: {} });
+  useIssuesUnreadStore.setState({
+    seenByKey: {},
+    lastServerSeenByKey: {},
+    pendingLocalMutationIssues: {},
+    serverSyncByEnv: {},
+  });
   if (typeof window !== "undefined") {
     try {
       window.localStorage.removeItem(ISSUES_SEEN_STORAGE_KEY);

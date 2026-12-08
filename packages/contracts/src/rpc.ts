@@ -17,11 +17,16 @@ import {
   IssueListInput,
   IssueListResult,
   IssueReactionInput,
+  IssueSeenSnapshot,
+  IssueSeenUpdateInput,
   IssueServiceError,
   IssueSetStateInput,
   IssueSetStateResult,
   IssueUpdateCommentInput,
   IssueUpdateInput,
+  JiraAuthStatusResult,
+  JiraCredentialsClearInput,
+  JiraCredentialsSaveInput,
 } from "./issue.ts";
 import { ThreadId } from "./baseSchemas.ts";
 import { AuthAccessStreamEvent } from "./auth.ts";
@@ -734,6 +739,11 @@ export const WS_METHODS = {
   issuesUpdateComment: "issues.updateComment",
   issuesSetState: "issues.setState",
   issuesSetReaction: "issues.setReaction",
+  issuesSubscribeSeen: "issues.subscribeSeen",
+  issuesUpdateSeen: "issues.updateSeen",
+  issuesJiraStatus: "issues.jiraStatus",
+  issuesJiraSaveCredentials: "issues.jiraSaveCredentials",
+  issuesJiraClearCredentials: "issues.jiraClearCredentials",
 
   // Terminal methods
   terminalOpen: "terminal.open",
@@ -2056,6 +2066,37 @@ export const WsIssuesSetStateRpc = Rpc.make(WS_METHODS.issuesSetState, {
 export const WsIssuesSetReactionRpc = Rpc.make(WS_METHODS.issuesSetReaction, {
   payload: IssueReactionInput,
   success: Schema.Void,
+  error: IssueServiceError,
+});
+
+export const WsIssuesSubscribeSeenRpc = Rpc.make(WS_METHODS.issuesSubscribeSeen, {
+  payload: Schema.Struct({}),
+  success: IssueSeenSnapshot,
+  error: IssueServiceError,
+  stream: true,
+});
+
+export const WsIssuesUpdateSeenRpc = Rpc.make(WS_METHODS.issuesUpdateSeen, {
+  payload: IssueSeenUpdateInput,
+  success: IssueSeenSnapshot,
+  error: IssueServiceError,
+});
+
+export const WsIssuesJiraStatusRpc = Rpc.make(WS_METHODS.issuesJiraStatus, {
+  payload: Schema.Struct({}),
+  success: JiraAuthStatusResult,
+  error: IssueServiceError,
+});
+
+export const WsIssuesJiraSaveCredentialsRpc = Rpc.make(WS_METHODS.issuesJiraSaveCredentials, {
+  payload: JiraCredentialsSaveInput,
+  success: JiraAuthStatusResult,
+  error: IssueServiceError,
+});
+
+export const WsIssuesJiraClearCredentialsRpc = Rpc.make(WS_METHODS.issuesJiraClearCredentials, {
+  payload: JiraCredentialsClearInput,
+  success: JiraAuthStatusResult,
   error: IssueServiceError,
 });
 
@@ -3677,6 +3718,11 @@ export const WsIssuesRpcGroup = RpcGroup.make(
   WsIssuesUpdateCommentRpc,
   WsIssuesSetStateRpc,
   WsIssuesSetReactionRpc,
+  WsIssuesSubscribeSeenRpc,
+  WsIssuesUpdateSeenRpc,
+  WsIssuesJiraStatusRpc,
+  WsIssuesJiraSaveCredentialsRpc,
+  WsIssuesJiraClearCredentialsRpc,
 );
 
 export const WsRpcGroup = WsCoreRpcGroup.merge(

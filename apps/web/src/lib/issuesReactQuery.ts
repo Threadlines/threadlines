@@ -7,9 +7,12 @@ import type {
   IssueListResult,
   IssueReactionInput,
   IssueRef,
+  IssueSeenSnapshot,
   IssueSetStateInput,
   IssueUpdateCommentInput,
   IssueUpdateInput,
+  JiraCredentialsClearInput,
+  JiraCredentialsSaveInput,
 } from "@threadlines/contracts";
 import {
   canonicalSourceControlHost,
@@ -46,6 +49,7 @@ import {
   extractWorkspaceIssueActivity,
   hasUnreadWorkspaceIssueActivity,
   useIssuesUnreadStore,
+  type ApplyServerSnapshotResult,
   type WorkspaceContainerActivity,
 } from "~/lib/issuesUnreadStore";
 import { orderPullRequestEnvironments } from "~/lib/pullRequestsReactQuery";
@@ -96,10 +100,13 @@ const useIssueAuthEpochStore = create<{
 export function evictIssueQueriesForEnvironment(
   queryClient: QueryClient,
   environmentId: EnvironmentId | null | undefined,
+  options?: { readonly skipClearUnread?: boolean },
 ): void {
   useIssueAuthEpochStore.getState().bump(environmentId);
   useIssueTabsStore.getState().clearForEnvironment(environmentId);
-  useIssuesUnreadStore.getState().clearForEnvironment(environmentId);
+  if (options?.skipClearUnread !== true) {
+    useIssuesUnreadStore.getState().clearForEnvironment(environmentId);
+  }
   const predicate = (query: Query) => {
     const key = query.queryKey;
     if (!Array.isArray(key) || key[0] !== "issues") return false;
@@ -158,17 +165,22 @@ export const issueQueryKeys = {
       input.container.trim().toLowerCase(),
       input.query?.trim().toLowerCase() ?? "",
     ] as const,
+  jiraStatus: (environmentId: EnvironmentId) => ["issues", "jiraStatus", environmentId] as const,
 };
 
 export interface IssueEnvironment {
   readonly environmentId: EnvironmentId;
   readonly label: string;
+  readonly supportsSeenSync?: boolean;
+  readonly supportsJira?: boolean;
 }
 
 export function useIssueEnvironments(): readonly IssueEnvironment[] {
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   const primaryDescriptor = usePrimaryEnvironmentDescriptor();
   const primarySupported = primaryDescriptor?.capabilities.issues === true;
+  const primarySeenSync = primaryDescriptor?.capabilities.issuesSeenSync === true;
+  const primaryJira = primaryDescriptor?.capabilities.issuesJira === true;
   const primaryLabel = primaryDescriptor?.label ?? null;
   const savedEnvironmentsById = useSavedEnvironmentRegistryStore((state) => state.byId);
   const savedEnvironmentRuntimeById = useSavedEnvironmentRuntimeStore((state) => state.byId);
@@ -183,6 +195,8 @@ export function useIssueEnvironments(): readonly IssueEnvironment[] {
               environmentId: primaryEnvironmentId,
               runtimeLabel: primaryLabel,
             }),
+            supportsSeenSync: primarySeenSync,
+            supportsJira: primaryJira,
           }
         : null;
     const others: IssueEnvironment[] = [];
@@ -204,13 +218,17 @@ export function useIssueEnvironments(): readonly IssueEnvironment[] {
           runtimeLabel: descriptor.label,
           savedLabel: savedEnvironmentsById[environmentId]?.label ?? null,
         }),
+        supportsSeenSync: descriptor.capabilities.issuesSeenSync === true,
+        supportsJira: descriptor.capabilities.issuesJira === true,
       });
     }
 
     return orderPullRequestEnvironments({ primary, others });
   }, [
     primaryEnvironmentId,
+    primaryJira,
     primaryLabel,
+    primarySeenSync,
     primarySupported,
     savedEnvironmentRuntimeById,
     savedEnvironmentsById,
@@ -263,6 +281,56 @@ function selectIssueEligibleWorkspaceEnvIds(state: AppState): EnvironmentId[] {
 }
 
 /**
+ * Single entry point for applying a server seen-watermark snapshot from either
+ * the live `issues.subscribeSeen` stream or an `issues.updateSeen` response.
+ * Ensures both paths perform identical stale-epoch rejection and immediate
+ * cross-device eviction on `authEpoch` bumps.
+ */
+export function applySyncedIssueSnapshot(
+  queryClient: QueryClient,
+  environmentId: EnvironmentId,
+  snapshot: IssueSeenSnapshot,
+): ApplyServerSnapshotResult {
+  const result = useIssuesUnreadStore.getState().applyServerSnapshot(environmentId, snapshot);
+  if (result.authEpochChanged) {
+    evictIssueQueriesForEnvironment(queryClient, environmentId, {
+      skipClearUnread: true,
+    });
+  }
+  return result;
+}
+
+/**
+ * Observes workspace issue activity locally and pushes any unacknowledged
+ * watermark advances or server-authoritative prunes to synced servers.
+ */
+export function syncWorkspaceIssueActivity(
+  queryClient: QueryClient,
+  activityByKey: ReadonlyMap<string, WorkspaceContainerActivity>,
+  options: {
+    readonly markAllSeen: boolean;
+    readonly authoritativeContainersByEnv?: ReadonlyMap<EnvironmentId, ReadonlySet<string>>;
+    readonly syncedEnvironments?: ReadonlySet<EnvironmentId>;
+  },
+): void {
+  const serverUpdates = useIssuesUnreadStore
+    .getState()
+    .observeWorkspaceActivity(activityByKey, options);
+  for (const [environmentId, payload] of serverUpdates) {
+    void ensureEnvironmentApi(environmentId)
+      .issues.updateSeen({
+        authEpoch: payload.authEpoch,
+        upserts: [...payload.upserts],
+        ...(payload.pruneRemovedWorkspaceRepos ? { pruneRemovedWorkspaceRepos: true } : {}),
+      })
+      .then((snapshot) => {
+        applySyncedIssueSnapshot(queryClient, environmentId, snapshot);
+      })
+      .catch(() => undefined);
+  }
+}
+
+/**
  * Polls open issues on local workspace repositories (only for environments that
  * actually have an eligible GitHub, GitLab, or Azure DevOps workspace repo) and
  * reports whether any workspace repo has newer activity than the user last saw.
@@ -277,6 +345,14 @@ export function useWorkspaceIssuesUnread(options: { readonly viewingIssues: bool
     const eligibleSet = new Set(eligibleWorkspaceEnvIds);
     return environments.filter((env) => eligibleSet.has(env.environmentId));
   }, [eligibleWorkspaceEnvIds, environments]);
+
+  const syncedEnvironments = useMemo(() => {
+    const set = new Set<EnvironmentId>();
+    for (const env of polledEnvironments) {
+      if (env.supportsSeenSync) set.add(env.environmentId);
+    }
+    return set;
+  }, [polledEnvironments]);
 
   const queryResults = useQueries({
     queries: polledEnvironments.map((env) =>
@@ -311,6 +387,7 @@ export function useWorkspaceIssuesUnread(options: { readonly viewingIssues: bool
   const pendingLocalMutationIssues = useIssuesUnreadStore(
     (state) => state.pendingLocalMutationIssues,
   );
+  const serverSyncByEnv = useIssuesUnreadStore((state) => state.serverSyncByEnv);
 
   useEffect(() => {
     if (activityByKey.size === 0 && authoritativeContainersByEnv.size === 0) return;
@@ -319,21 +396,37 @@ export function useWorkspaceIssuesUnread(options: { readonly viewingIssues: bool
       activityByKey,
       store.seenByKey,
       store.pendingLocalMutationIssues,
+      Date.now(),
+      { syncedEnvironments, serverSyncByEnv: store.serverSyncByEnv },
     );
-    store.observeWorkspaceActivity(activityByKey, {
+    syncWorkspaceIssueActivity(queryClient, activityByKey, {
       markAllSeen: options.viewingIssues,
       authoritativeContainersByEnv,
+      syncedEnvironments,
     });
     if (options.viewingIssues && hadUnread) {
       // Ensure opening Issues via the unread dot shows the latest activity immediately.
       void queryClient.invalidateQueries({ queryKey: ["issues", "list"] });
     }
-  }, [activityByKey, authoritativeContainersByEnv, options.viewingIssues, queryClient]);
+  }, [
+    activityByKey,
+    authoritativeContainersByEnv,
+    options.viewingIssues,
+    queryClient,
+    serverSyncByEnv,
+    syncedEnvironments,
+  ]);
 
   if (options.viewingIssues) {
     return false;
   }
-  return hasUnreadWorkspaceIssueActivity(activityByKey, seenByKey, pendingLocalMutationIssues);
+  return hasUnreadWorkspaceIssueActivity(
+    activityByKey,
+    seenByKey,
+    pendingLocalMutationIssues,
+    Date.now(),
+    { syncedEnvironments, serverSyncByEnv },
+  );
 }
 
 export interface UseIssueListsSnapshot {
@@ -698,6 +791,43 @@ export function issueSetReactionMutationOptions(input: {
     onSuccess: () => {
       useIssuesUnreadStore.getState().noteLocalMutation(input.environmentId, input.reference);
       invalidateIssueAfterMutation(input.queryClient, input.environmentId, input.reference);
+    },
+  });
+}
+
+export function jiraAuthStatusQueryOptions(input: { readonly environmentId: EnvironmentId }) {
+  return queryOptions({
+    queryKey: issueQueryKeys.jiraStatus(input.environmentId),
+    queryFn: () => ensureEnvironmentApi(input.environmentId).issues.jiraStatus(),
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
+  });
+}
+
+export function jiraSaveCredentialsMutationOptions(input: {
+  readonly environmentId: EnvironmentId;
+  readonly queryClient: QueryClient;
+}) {
+  return mutationOptions({
+    mutationFn: (payload: JiraCredentialsSaveInput) =>
+      ensureEnvironmentApi(input.environmentId).issues.jiraSaveCredentials(payload),
+    onSuccess: (status) => {
+      input.queryClient.setQueryData(issueQueryKeys.jiraStatus(input.environmentId), status);
+      evictIssueQueriesForEnvironment(input.queryClient, input.environmentId);
+    },
+  });
+}
+
+export function jiraClearCredentialsMutationOptions(input: {
+  readonly environmentId: EnvironmentId;
+  readonly queryClient: QueryClient;
+}) {
+  return mutationOptions({
+    mutationFn: (payload: JiraCredentialsClearInput) =>
+      ensureEnvironmentApi(input.environmentId).issues.jiraClearCredentials(payload),
+    onSuccess: (status) => {
+      input.queryClient.setQueryData(issueQueryKeys.jiraStatus(input.environmentId), status);
+      evictIssueQueriesForEnvironment(input.queryClient, input.environmentId);
     },
   });
 }

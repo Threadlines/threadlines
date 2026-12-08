@@ -83,10 +83,15 @@ import type {
   IssueListInput,
   IssueListResult,
   IssueReactionInput,
+  IssueSeenSnapshot,
+  IssueSeenUpdateInput,
   IssueSetStateInput,
   IssueSetStateResult,
   IssueUpdateCommentInput,
   IssueUpdateInput,
+  JiraAuthStatusResult,
+  JiraCredentialsClearInput,
+  JiraCredentialsSaveInput,
 } from "./issue.ts";
 import type {
   PullRequestActionInput,
@@ -2719,6 +2724,10 @@ export interface EnvironmentApi {
     updateComment: (input: IssueUpdateCommentInput) => Promise<void>;
     setState: (input: IssueSetStateInput) => Promise<IssueSetStateResult>;
     setReaction: (input: IssueReactionInput) => Promise<void>;
+    updateSeen: (input: IssueSeenUpdateInput) => Promise<IssueSeenSnapshot>;
+    jiraStatus: () => Promise<JiraAuthStatusResult>;
+    jiraSaveCredentials: (input: JiraCredentialsSaveInput) => Promise<JiraAuthStatusResult>;
+    jiraClearCredentials: (input: JiraCredentialsClearInput) => Promise<JiraAuthStatusResult>;
   };
   orchestration: {
     dispatchCommand: (command: ClientOrchestrationCommand) => Promise<{ sequence: number }>;

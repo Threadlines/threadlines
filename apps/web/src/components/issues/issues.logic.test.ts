@@ -4,6 +4,7 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   buildIssueThreadHandoff,
   EMPTY_ISSUE_FILTERS,
+  formatIssueDisplayKey,
   formatIssueSelection,
   issueFilterChips,
   mergeIssueListResults,
@@ -184,5 +185,25 @@ describe("issues.logic", () => {
       comments: [],
     });
     expect(azPrompt).toContain("AB#99");
+
+    const jiraPrompt = buildIssueThreadHandoff({
+      provider: "jira",
+      container: "ENG",
+      number: 42,
+      displayKey: "ENG-42",
+      title: "Support Jira Cloud",
+      url: "https://acme.atlassian.net/browse/ENG-42",
+      body: "Add Jira support",
+      labels: [],
+      comments: [],
+    });
+    expect(jiraPrompt).toContain("Work on issue ENG-42 in ENG");
+    expect(jiraPrompt).toContain("reference ENG-42 in the commit or PR");
+    expect(formatIssueDisplayKey({ provider: "jira", container: "ENG", number: 42 })).toBe(
+      "ENG-42",
+    );
+    expect(formatIssueDisplayKey({ provider: "github", container: "acme/app", number: 7 })).toBe(
+      "#7",
+    );
   });
 });

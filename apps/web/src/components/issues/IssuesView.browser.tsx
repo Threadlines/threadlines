@@ -415,4 +415,222 @@ describe("IssuesView", () => {
       );
     });
   });
+
+  it("shows Jira keys, offers Start thread for repo-less issues, and files Jira issues with a type and accountId", async () => {
+    seedStore();
+    const createMock = vi.fn(async (input) => ({
+      provider: input.provider,
+      host: input.host,
+      container: input.container,
+      number: 124,
+      displayKey: "ENG-124",
+      title: input.title,
+      url: "https://acme.atlassian.net/browse/ENG-124",
+      state: "open" as const,
+    }));
+    const candidatesMock = vi.fn(async (input: { readonly query?: string }) => ({
+      labels: [{ name: "checkout", color: null }],
+      assignees:
+        input.query === "gra"
+          ? [{ login: "Grace Hopper", id: "acc-grace", isBot: false, avatarUrl: null }]
+          : [{ login: "Will", id: "acc-will", isBot: false, avatarUrl: null }],
+      workItemTypes: ["Task", "Bug", "Story", "Epic"],
+    }));
+    const jiraEntry = makeEntry({
+      provider: "jira",
+      host: "acme.atlassian.net",
+      container: "ENG",
+      number: 123,
+      displayKey: "ENG-123",
+      title: "Checkout totals drift",
+      url: "https://acme.atlassian.net/browse/ENG-123",
+      labels: [],
+      repositories: [],
+    });
+    const result: IssueListResult = {
+      entries: [jiraEntry],
+      containers: [
+        {
+          provider: "jira",
+          host: "acme.atlassian.net",
+          container: "ENG",
+          label: "Engineering",
+          openIssueCount: 1,
+          viewerWriteAccess: "allowed",
+          repositories: [],
+          inWorkspace: false,
+        },
+      ],
+      hosts: [
+        {
+          provider: "jira",
+          host: "acme.atlassian.net",
+          account: "will@acme.dev",
+          status: "ready",
+          detail: null,
+        },
+      ],
+      nextCursor: null,
+      hasMore: false,
+      errors: [],
+    };
+
+    __setEnvironmentApiOverrideForTests(ENVIRONMENT_ID, {
+      issues: {
+        list: vi.fn(async () => result),
+        detail: vi.fn(async (ref) =>
+          makeDetail({
+            ...jiraEntry,
+            number: ref.number,
+            displayKey: `ENG-${ref.number}`,
+            capabilities: {
+              comment: true,
+              editIssue: true,
+              editComment: true,
+              closeReopen: true,
+              closeReasons: false,
+              reactions: false,
+              labels: true,
+              assignees: true,
+              create: true,
+              listLabelCandidates: true,
+              listAssigneeCandidates: true,
+            },
+          }),
+        ),
+        comments: vi.fn(async () => ({ comments: [], hasMore: false, nextCursor: null })),
+        candidates: candidatesMock,
+        create: createMock,
+        comment: vi.fn(async () => ({ id: "c1", url: null })),
+        update: vi.fn(async () => undefined),
+        updateComment: vi.fn(async () => undefined),
+        setState: vi.fn(async () => ({ state: "closed" as const, stateReason: null })),
+        setReaction: vi.fn(async () => undefined),
+      },
+    } as unknown as EnvironmentApi);
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const router = createTestRouter(<StatefulIssuesHarness />);
+    await router.load();
+    await render(
+      <AppAtomRegistryProvider>
+        <QueryClientProvider client={queryClient}>
+          <RouterProvider router={router} />
+        </QueryClientProvider>
+      </AppAtomRegistryProvider>,
+    );
+
+    const row = page.getByRole("button", { name: /issue ENG-123 in ENG: Checkout totals drift/ });
+    await expect.element(row).toBeInTheDocument();
+    await expect
+      .element(page.getByTestId("issues-list-rows").getByText("ENG-123", { exact: true }))
+      .toBeVisible();
+    await expect
+      .element(page.getByTestId("issues-row-start-thread"))
+      .toHaveAttribute("aria-label", "Start thread");
+
+    await userEvent.click(row);
+    await expect
+      .element(page.getByTestId("issue-tab-strip").getByText("ENG-123", { exact: true }))
+      .toBeVisible();
+    await expect
+      .element(page.getByTestId("issue-start-thread-button"))
+      .toHaveTextContent("Start thread");
+
+    // File a Jira bug assigned by accountId found through a server-side search.
+    await userEvent.click(page.getByTestId("issues-new-button"));
+    await expect.element(page.getByTestId("create-issue-dialog")).toBeVisible();
+    await userEvent.click(
+      page.getByTestId("create-issue-jira-type").getByRole("radio", { name: "Bug" }),
+    );
+    await userEvent.fill(page.getByTestId("create-issue-title-input"), "Refund rounding is off");
+    await userEvent.fill(page.getByTestId("create-issue-assignee-search"), "gra");
+    await vi.waitFor(() => {
+      expect(candidatesMock).toHaveBeenCalledWith(expect.objectContaining({ query: "gra" }));
+    });
+    await userEvent.click(page.getByRole("button", { name: "Grace Hopper" }));
+    await userEvent.click(page.getByTestId("create-issue-submit"));
+    await vi.waitFor(() => {
+      expect(createMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          provider: "jira",
+          container: "ENG",
+          title: "Refund rounding is off",
+          workItemType: "Bug",
+          assignees: ["acc-grace"],
+        }),
+      );
+    });
+  });
+
+  it("offers Connect Jira Cloud when nothing is signed in and saves a normalized site", async () => {
+    seedStore();
+    useSavedEnvironmentRuntimeStore.setState({
+      byId: {
+        [ENVIRONMENT_ID]: {
+          environmentId: ENVIRONMENT_ID,
+          connectionState: "connected",
+          descriptor: {
+            ...DESCRIPTOR,
+            capabilities: { ...DESCRIPTOR.capabilities, issuesJira: true },
+          },
+        } as never,
+      },
+    });
+    const saveMock = vi.fn(async (input: { readonly site: string; readonly email: string }) => ({
+      sites: [
+        {
+          host: input.site,
+          account: "Will",
+          accountId: "acc-will",
+          email: input.email,
+          source: "saved" as const,
+          status: "authenticated" as const,
+          detail: null,
+        },
+      ],
+    }));
+    __setEnvironmentApiOverrideForTests(ENVIRONMENT_ID, {
+      issues: {
+        list: vi.fn(async () => ({
+          entries: [],
+          containers: [],
+          hosts: [],
+          nextCursor: null,
+          hasMore: false,
+          errors: [],
+        })),
+        jiraStatus: vi.fn(async () => ({ sites: [] })),
+        jiraSaveCredentials: saveMock,
+      },
+    } as unknown as EnvironmentApi);
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const router = createTestRouter(<StatefulIssuesHarness />);
+    await router.load();
+    await render(
+      <AppAtomRegistryProvider>
+        <QueryClientProvider client={queryClient}>
+          <RouterProvider router={router} />
+        </QueryClientProvider>
+      </AppAtomRegistryProvider>,
+    );
+
+    await expect.element(page.getByTestId("issues-signin-empty")).toBeVisible();
+    await userEvent.click(page.getByTestId("issues-connect-jira"));
+    await userEvent.fill(
+      page.getByLabelText("Jira Cloud site"),
+      "https://Acme.atlassian.net/jira/",
+    );
+    await userEvent.fill(page.getByLabelText("Atlassian email"), "will@acme.dev");
+    await userEvent.fill(page.getByLabelText("API token"), "ATATT-test");
+    await userEvent.click(page.getByRole("button", { name: "Verify and save" }));
+    await vi.waitFor(() => {
+      expect(saveMock).toHaveBeenCalledWith({
+        site: "acme.atlassian.net",
+        email: "will@acme.dev",
+        apiToken: "ATATT-test",
+      });
+    });
+  });
 });

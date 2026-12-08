@@ -47,11 +47,19 @@ import {
 } from "../ui/dialog";
 import { Input } from "../ui/input";
 import { failureNotice, toastManager } from "../ui/toast";
-import { buildIssueThreadHandoff } from "./issues.logic";
+import { buildIssueThreadHandoff, formatIssueDisplayKey } from "./issues.logic";
 
 export type IssueThreadStartSource = Pick<
   IssueListEntry,
-  "provider" | "host" | "container" | "number" | "title" | "url" | "labels" | "repositories"
+  | "provider"
+  | "host"
+  | "container"
+  | "number"
+  | "displayKey"
+  | "title"
+  | "url"
+  | "labels"
+  | "repositories"
 > & {
   readonly body?: string;
   readonly comments?: IssueDetail["comments"];
@@ -149,10 +157,12 @@ export function CloneIssueRepoDialog({
 
   if (!issue) return null;
 
+  const issueKey = formatIssueDisplayKey(issue);
   const handoffPrompt = buildIssueThreadHandoff({
     provider: issue.provider,
     container: issue.container,
     number: issue.number,
+    ...(issue.displayKey ? { displayKey: issue.displayKey } : {}),
     title: issue.title,
     url: issue.url,
     body: issue.body ?? "",
@@ -181,6 +191,9 @@ export function CloneIssueRepoDialog({
 
   const handleCloneAndStart = async () => {
     if (!selectedRepo || !cloneUrl || destinationPath.trim().length === 0) return;
+    // Jira issues have no Git remote; the dialog never offers a clone for them.
+    const cloneProvider = issue.provider;
+    if (cloneProvider === "jira") return;
     const api = readEnvironmentApi(environmentId);
     if (!api) {
       toastManager.add(
@@ -200,7 +213,7 @@ export function CloneIssueRepoDialog({
         {
           remoteUrl: cloneUrl,
           destinationPath: destinationPath.trim(),
-          provider: issue.provider,
+          provider: cloneProvider,
           host: issue.host,
         },
       );
@@ -244,20 +257,22 @@ export function CloneIssueRepoDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogPopup className="max-w-lg" data-testid="clone-issue-repo-dialog">
         <DialogHeader>
-          <DialogTitle>Start a thread for #{issue.number}</DialogTitle>
+          <DialogTitle>Start a thread for {issueKey}</DialogTitle>
           <DialogDescription>
             {selectedRepo?.projectId
               ? "Choose which repository to work in for this issue."
               : repositories.length > 0
                 ? "This repository is not in your Threadlines workspace yet. Clone it directly or start in an existing project."
-                : "This work item is not linked to a Git repository. Pick a workspace project or copy the issue prompt."}
+                : issue.provider === "jira"
+                  ? "Jira issues aren't tied to a Git repository. Pick a workspace project or copy the issue prompt."
+                  : "This work item is not linked to a Git repository. Pick a workspace project or copy the issue prompt."}
           </DialogDescription>
         </DialogHeader>
         <DialogPanel>
           <div className="flex flex-col gap-4">
             <div className="rounded-lg bg-muted/50 px-3 py-2 text-xs">
               <div className="font-mono text-[11px] text-muted-foreground">
-                {issue.container} #{issue.number}
+                {issue.provider === "jira" ? issueKey : `${issue.container} ${issueKey}`}
               </div>
               <div className="mt-0.5 font-medium text-foreground">{issue.title}</div>
             </div>
@@ -392,6 +407,11 @@ export function CloneIssueRepoDialog({
               {isWorking
                 ? "Starting..."
                 : `Start in ${selectedRepo.projectTitle ?? selectedRepo.repository}`}
+            </Button>
+          ) : repositories.length === 0 ? (
+            <Button size="sm" disabled data-testid="start-issue-pick-project">
+              <GitBranchPlusIcon className="size-3.5" />
+              Start thread
             </Button>
           ) : (
             <Button

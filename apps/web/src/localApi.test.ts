@@ -156,6 +156,11 @@ const rpcClientMock = {
     updateComment: vi.fn(),
     setState: vi.fn(),
     setReaction: vi.fn(),
+    subscribeSeen: vi.fn(() => () => {}),
+    updateSeen: vi.fn(),
+    jiraStatus: vi.fn(),
+    jiraSaveCredentials: vi.fn(),
+    jiraClearCredentials: vi.fn(),
   },
   server: {
     getConfig: vi.fn(),

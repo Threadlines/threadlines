@@ -16,6 +16,7 @@ import {
 
 import { readPullRequestRecord } from "~/environments/pullRequests/pullRequestRecordsStore";
 import { startPullRequestRecordsSync } from "~/environments/pullRequests/pullRequestRecords";
+import { startIssuesSeenSync } from "~/lib/issuesSeenSync";
 import { isPageAttended, onPageAttentionChange } from "~/lib/pageAttention";
 import { pullRequestLookupQueryOptions } from "~/lib/pullRequestLookups";
 import { watchedPullRequestsOnScreen } from "~/lib/pullRequestWatch";
@@ -106,7 +107,9 @@ export function startPullRequestBackground(queryClient: QueryClient): () => void
       markPullRequestListSettled(queryClient, { environmentId, state: record.state });
     },
   });
+  const stopIssuesSeen = startIssuesSeenSync(queryClient);
   return () => {
+    stopIssuesSeen();
     stopRecords();
     stopWatch();
     stopAttention();
