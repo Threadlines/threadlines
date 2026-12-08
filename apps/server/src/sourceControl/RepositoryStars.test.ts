@@ -22,6 +22,7 @@ interface AccountRecord {
   readonly login: string;
   readonly token: string;
   starred: boolean;
+  sponsoring?: boolean;
 }
 
 function fakeGitHub(options: {
@@ -30,6 +31,9 @@ function fakeGitHub(options: {
   onPut?: (
     account: AccountRecord,
     switchActive: (next: string | null) => void,
+  ) => Effect.Effect<VcsProcess.VcsProcessOutput, GitHubCli.GitHubCliError>;
+  onGraphQl?: (
+    account: AccountRecord,
   ) => Effect.Effect<VcsProcess.VcsProcessOutput, GitHubCli.GitHubCliError>;
   noCli?: boolean;
 }) {
@@ -66,6 +70,22 @@ function fakeGitHub(options: {
     if (!account) {
       return Effect.fail(ghFailure("gh: Bad credentials (HTTP 401)"));
     }
+    if (input.args[3] === "graphql") {
+      if (options.onGraphQl) {
+        return options.onGraphQl(account);
+      }
+      return Effect.succeed(
+        output(
+          JSON.stringify({
+            data: {
+              viewer: { login: account.login },
+              repository: { viewerHasStarred: account.starred },
+              organization: { viewerIsSponsoring: account.sponsoring === true },
+            },
+          }),
+        ),
+      );
+    }
     if (input.args[3] === "user") {
       return Effect.succeed(output(`${account.login}\n`));
     }
@@ -101,12 +121,12 @@ function fakeGitHub(options: {
   };
 }
 
-it.effect("checks starred status and stars the repository with a pinned credential", () =>
+it.effect("checks starred and sponsoring status and stars with a pinned credential", () =>
   Effect.gen(function* () {
     const github = fakeGitHub({
       accounts: {
-        octocat: { login: "octocat", token: "tok-octocat", starred: false },
-        workbot: { login: "workbot", token: "tok-workbot", starred: true },
+        octocat: { login: "octocat", token: "tok-octocat", starred: false, sponsoring: true },
+        workbot: { login: "workbot", token: "tok-workbot", starred: true, sponsoring: false },
       },
       activeAccount: "octocat",
     });
@@ -116,6 +136,7 @@ it.effect("checks starred status and stars the repository with a pinned credenti
       status: "signedIn",
       login: "octocat",
       starred: false,
+      sponsoring: true,
     });
 
     const result = yield* stars.star({ login: "octocat" });
@@ -124,11 +145,32 @@ it.effect("checks starred status and stars the repository with a pinned credenti
       status: "signedIn",
       login: "octocat",
       starred: true,
+      sponsoring: true,
     });
     assert.strictEqual(
       github.calls.filter((call) => call.token === "tok-octocat").length >= 4,
       true,
     );
+  }),
+);
+
+it.effect("falls back to REST star check when GraphQL is rejected for a restricted token", () =>
+  Effect.gen(function* () {
+    const github = fakeGitHub({
+      accounts: {
+        octocat: { login: "octocat", token: "tok-octocat", starred: true },
+      },
+      activeAccount: "octocat",
+      onGraphQl: () =>
+        Effect.fail(ghFailure("gh: Resource not accessible by personal access token (HTTP 403)")),
+    });
+    const stars = yield* github.service;
+
+    assert.deepStrictEqual(yield* stars.getStatus, {
+      status: "signedIn",
+      login: "octocat",
+      starred: true,
+    });
   }),
 );
 

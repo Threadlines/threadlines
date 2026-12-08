@@ -26,7 +26,12 @@ import {
 } from "./GitHubCli.ts";
 
 const GITHUB_HOST = "github.com";
+const [THREADLINES_OWNER, THREADLINES_REPO_NAME] = THREADLINES_REPOSITORY.split("/") as [
+  string,
+  string,
+];
 const STAR_ENDPOINT = `user/starred/${THREADLINES_REPOSITORY}`;
+const STATUS_GRAPHQL_QUERY = `query { viewer { login } repository(owner: "${THREADLINES_OWNER}", name: "${THREADLINES_REPO_NAME}") { viewerHasStarred } organization(login: "${THREADLINES_OWNER}") { viewerIsSponsoring } }`;
 const LOOKUP_TIMEOUT_MS = 10_000;
 const STAR_TIMEOUT_MS = 15_000;
 
@@ -56,6 +61,35 @@ function isRateLimitError(error: GitHubCliError): boolean {
   if (status === 429) return true;
   if (status !== 403) return false;
   return /rate limit/iu.test(error.detail);
+}
+
+function parseGraphQlStatusResponse(
+  stdout: string,
+): Extract<RepositoryStarStatus, { readonly status: "signedIn" }> | null {
+  try {
+    const parsed = JSON.parse(stdout) as {
+      readonly data?: {
+        readonly viewer?: { readonly login?: unknown } | null;
+        readonly repository?: { readonly viewerHasStarred?: unknown } | null;
+        readonly organization?: { readonly viewerIsSponsoring?: unknown } | null;
+      } | null;
+    };
+    const login =
+      typeof parsed?.data?.viewer?.login === "string" ? parsed.data.viewer.login.trim() : "";
+    const starred = parsed?.data?.repository?.viewerHasStarred;
+    if (login.length === 0 || typeof starred !== "boolean") {
+      return null;
+    }
+    const sponsoring = parsed?.data?.organization?.viewerIsSponsoring;
+    return {
+      status: "signedIn",
+      login,
+      starred,
+      ...(typeof sponsoring === "boolean" ? { sponsoring } : {}),
+    };
+  } catch {
+    return null;
+  }
 }
 
 type TokenResolution =
@@ -156,6 +190,44 @@ export const make = Effect.fn("makeRepositoryStars")(function* () {
       }),
     );
 
+  const getStatusViaRest = (token: string): Effect.Effect<RepositoryStarStatus> =>
+    Effect.gen(function* () {
+      const loginResult = yield* verifyLogin(token).pipe(Effect.result);
+      if (loginResult._tag === "Failure") {
+        const kind = gitHubFailureKind(loginResult.failure);
+        if (kind === "noGitHubCli") return { status: "noGitHubCli" as const };
+        if (kind === "signedOut") return { status: "signedOut" as const };
+        if (kind === "rateLimited") {
+          return {
+            status: "unavailable" as const,
+            reason: isRateLimitError(loginResult.failure)
+              ? REASONS.rateLimited
+              : REASONS.permissionUnavailable,
+          };
+        }
+        return { status: "unavailable" as const, reason: REASONS.unreachable };
+      }
+
+      const login = loginResult.success;
+      if (login.length === 0) {
+        return { status: "unavailable" as const, reason: REASONS.unreachable };
+      }
+
+      const starState = yield* checkStarred(token);
+      switch (starState.state) {
+        case "starred":
+          return { status: "signedIn" as const, login, starred: true };
+        case "unstarred":
+          return { status: "signedIn" as const, login, starred: false };
+        case "signedOut":
+          return { status: "signedOut" as const };
+        case "noGitHubCli":
+          return { status: "noGitHubCli" as const };
+        case "unavailable":
+          return { status: "unavailable" as const, reason: starState.reason };
+      }
+    });
+
   const getStatus: RepositoryStarsShape["getStatus"] = Effect.gen(function* () {
     const resolved = yield* resolveActiveToken();
     if (!resolved.ok) {
@@ -164,40 +236,29 @@ export const make = Effect.fn("makeRepositoryStars")(function* () {
       return { status: "unavailable" as const, reason: REASONS.unreachable };
     }
 
-    const loginResult = yield* verifyLogin(resolved.token).pipe(Effect.result);
-    if (loginResult._tag === "Failure") {
-      const kind = gitHubFailureKind(loginResult.failure);
+    // Fetch login, repository star, and organization sponsorship in one GraphQL
+    // request; fall back to REST if a restricted token rejects GraphQL.
+    const graphQlResult = yield* ghApi(
+      resolved.token,
+      ["graphql", "-f", `query=${STATUS_GRAPHQL_QUERY}`],
+      LOOKUP_TIMEOUT_MS,
+    ).pipe(Effect.result);
+
+    if (graphQlResult._tag === "Success") {
+      const parsed = parseGraphQlStatusResponse(graphQlResult.success);
+      if (parsed !== null) {
+        return parsed;
+      }
+    } else {
+      const kind = gitHubFailureKind(graphQlResult.failure);
       if (kind === "noGitHubCli") return { status: "noGitHubCli" as const };
       if (kind === "signedOut") return { status: "signedOut" as const };
-      if (kind === "rateLimited") {
-        return {
-          status: "unavailable" as const,
-          reason: isRateLimitError(loginResult.failure)
-            ? REASONS.rateLimited
-            : REASONS.permissionUnavailable,
-        };
+      if (isRateLimitError(graphQlResult.failure)) {
+        return { status: "unavailable" as const, reason: REASONS.rateLimited };
       }
-      return { status: "unavailable" as const, reason: REASONS.unreachable };
     }
 
-    const login = loginResult.success;
-    if (login.length === 0) {
-      return { status: "unavailable" as const, reason: REASONS.unreachable };
-    }
-
-    const starState = yield* checkStarred(resolved.token);
-    switch (starState.state) {
-      case "starred":
-        return { status: "signedIn" as const, login, starred: true };
-      case "unstarred":
-        return { status: "signedIn" as const, login, starred: false };
-      case "signedOut":
-        return { status: "signedOut" as const };
-      case "noGitHubCli":
-        return { status: "noGitHubCli" as const };
-      case "unavailable":
-        return { status: "unavailable" as const, reason: starState.reason };
-    }
+    return yield* getStatusViaRest(resolved.token);
   }).pipe(lock.withPermits(1));
 
   const star: RepositoryStarsShape["star"] = (input) =>

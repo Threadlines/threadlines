@@ -9,7 +9,7 @@ import type {
 } from "@threadlines/contracts";
 import { THREADLINES_GITHUB_URL, THREADLINES_SPONSOR_URL } from "@threadlines/shared/reportIssue";
 import * as Option from "effect/Option";
-import { useSyncExternalStore } from "react";
+import { useEffect, useSyncExternalStore } from "react";
 
 import {
   readPrimaryEnvironmentDescriptor,
@@ -42,7 +42,10 @@ interface CachedStarEntry {
 }
 
 const starCacheByEnv = new Map<string, CachedStarEntry>();
+const inFlightStatusFetchByEnv = new Map<string, Promise<RepositoryStarStatus | null>>();
+const attemptedPassiveFetchByEnv = new Set<string>();
 const cacheListeners = new Set<() => void>();
+let authEpoch = 0;
 
 function emitCacheChange(): void {
   for (const listener of cacheListeners) listener();
@@ -61,12 +64,19 @@ function cacheKeyFor(environmentId?: EnvironmentId | null): string {
 
 // Clear cached star state whenever GitHub sign-in/sign-out happens on any computer.
 subscribeSourceControlAuthChanges((environmentId) => {
+  authEpoch += 1;
   if (environmentId === null) {
     starCacheByEnv.clear();
+    inFlightStatusFetchByEnv.clear();
+    attemptedPassiveFetchByEnv.clear();
   } else {
     starCacheByEnv.delete(environmentId);
+    inFlightStatusFetchByEnv.delete(environmentId);
+    attemptedPassiveFetchByEnv.delete(environmentId);
     if (readPrimaryEnvironmentDescriptor()?.environmentId === environmentId) {
       starCacheByEnv.delete(PRIMARY_CACHE_KEY);
+      inFlightStatusFetchByEnv.delete(PRIMARY_CACHE_KEY);
+      attemptedPassiveFetchByEnv.delete(PRIMARY_CACHE_KEY);
     }
   }
   emitCacheChange();
@@ -87,7 +97,10 @@ export function setCachedRepositoryStarStatus(
 }
 
 export function resetGitHubStarCacheForTests(): void {
+  authEpoch += 1;
   starCacheByEnv.clear();
+  inFlightStatusFetchByEnv.clear();
+  attemptedPassiveFetchByEnv.clear();
   emitCacheChange();
 }
 
@@ -125,11 +138,12 @@ export function extractActiveGitHubLoginFromDiscovery(
 }
 
 /**
- * Passive view of GitHub star state for UI surfaces (empty states, Settings,
- * command palette) without firing `gh` subprocesses on render.
+ * Passive view of GitHub star and sponsor state for UI surfaces (empty states,
+ * Settings, command palette) without firing `gh` subprocesses on render.
  */
 export function useGitHubStarSurfaceState(): {
   readonly starred: boolean;
+  readonly sponsoring: boolean;
   readonly isOwner: boolean;
   readonly login: string | null;
   readonly environmentId: EnvironmentId | null;
@@ -151,6 +165,7 @@ export function useGitHubStarSurfaceState(): {
   );
 
   const starred = cached?.status === "signedIn" ? cached.starred : promptStatus === "starred";
+  const sponsoring = cached?.status === "signedIn" && cached.sponsoring === true;
 
   let login: string | null = null;
   if (isOwner) {
@@ -161,29 +176,79 @@ export function useGitHubStarSurfaceState(): {
     }
   }
 
-  return { starred, isOwner, login, environmentId };
+  return { starred, sponsoring, isOwner, login, environmentId };
 }
 
 /**
- * Queries the owner's server for GitHub star status and caches the result.
- * Returns `null` when the server cannot be reached or rejects the RPC so
- * callers can skip prompting without saving a permanent dismissal.
+ * Queries the owner's server for GitHub star and sponsor status and caches the
+ * result, deduplicating concurrent calls for the same computer. Returns `null`
+ * when the server cannot be reached or rejects the RPC so callers can skip
+ * prompting without saving a permanent dismissal.
  */
 export async function fetchRepositoryStarStatus(
   environmentId?: EnvironmentId | null,
 ): Promise<RepositoryStarStatus | null> {
   const server = readSourceControlServer(environmentId ? { environmentId } : undefined);
   if (!server) return null;
-  try {
-    const status = await server.getRepositoryStarStatus();
-    setCachedRepositoryStarStatus(status, environmentId);
-    if (status.status === "signedIn" && status.starred) {
-      void markGitHubStarStatus("starred");
+  const key = cacheKeyFor(environmentId);
+  const existing = inFlightStatusFetchByEnv.get(key);
+  if (existing) return existing;
+
+  const epoch = authEpoch;
+  const request = (async (): Promise<RepositoryStarStatus | null> => {
+    try {
+      const status = await server.getRepositoryStarStatus();
+      if (epoch !== authEpoch) return null;
+      setCachedRepositoryStarStatus(status, environmentId);
+      if (status.status === "signedIn" && status.starred) {
+        void markGitHubStarStatus("starred");
+      }
+      return status;
+    } catch {
+      return null;
     }
-    return status;
-  } catch {
-    return null;
+  })().finally(() => {
+    if (inFlightStatusFetchByEnv.get(key) === request) {
+      inFlightStatusFetchByEnv.delete(key);
+    }
+  });
+
+  inFlightStatusFetchByEnv.set(key, request);
+  return request;
+}
+
+/**
+ * Triggers at most one background star/sponsor lookup per computer per session
+ * (reset on GitHub auth changes) once the server is reachable, so existing
+ * sponsors and stars show accurately without spawning repeated `gh` checks.
+ */
+export function ensureRepositoryStarStatusLoaded(environmentId?: EnvironmentId | null): void {
+  const key = cacheKeyFor(environmentId);
+  if (
+    starCacheByEnv.has(key) ||
+    attemptedPassiveFetchByEnv.has(key) ||
+    inFlightStatusFetchByEnv.has(key)
+  ) {
+    return;
   }
+  const server = readSourceControlServer(environmentId ? { environmentId } : undefined);
+  if (!server) return;
+  attemptedPassiveFetchByEnv.add(key);
+  void fetchRepositoryStarStatus(environmentId);
+}
+
+/** Keeps a mounted owner surface loaded across initial connect and GitHub account switches. */
+export function useEnsureGitHubStarStatus(options: {
+  readonly enabled: boolean;
+  readonly environmentId: EnvironmentId | null;
+}): void {
+  useEffect(() => {
+    if (!options.enabled) return;
+    ensureRepositoryStarStatusLoaded(options.environmentId);
+    return subscribeSourceControlAuthChanges(() => {
+      ensureRepositoryStarStatusLoaded(options.environmentId);
+    });
+  }, [options.enabled, options.environmentId]);
 }
 
 /**
@@ -206,8 +271,19 @@ export async function starThreadlinesRepository(input: {
   try {
     const result = await server.starRepository({ login: input.login });
     if (result.status === "starred") {
+      const existing = readCachedRepositoryStarStatus(input.environmentId);
+      const sponsoring =
+        existing?.status === "signedIn" &&
+        existing.login.toLowerCase() === result.login.toLowerCase()
+          ? existing.sponsoring
+          : undefined;
       setCachedRepositoryStarStatus(
-        { status: "signedIn", login: result.login, starred: true },
+        {
+          status: "signedIn",
+          login: result.login,
+          starred: true,
+          ...(sponsoring !== undefined ? { sponsoring } : {}),
+        },
         input.environmentId,
       );
       await markGitHubStarStatus("starred");
