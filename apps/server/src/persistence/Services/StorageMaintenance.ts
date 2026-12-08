@@ -7,11 +7,14 @@
  * to forget:
  *
  * - Command receipts older than the idempotency window.
- * - Events of deleted threads (their projections are already gone).
+ * - Events and projections of deleted threads (batched, once projected).
  * - `thread.activity-appended` events beyond the per-thread projection cap
- *   (`MAX_THREAD_ACTIVITIES`) — projections surface at most the cap plus a
- *   few pinned rows (see `retainThreadActivities`), so older activity events
- *   cannot influence a rebuild beyond those.
+ *   (`MAX_THREAD_ACTIVITIES`).
+ * - Superseded rows in `projection_thread_activities` (exact-duplicate
+ *   `tool.updated` rows covered by `tool.completed`, superseded
+ *   `context-window.updated` and `account.rate-limits.updated` snapshots).
+ * - Freed SQLite pages via bounded `PRAGMA incremental_vacuum` when
+ *   `auto_vacuum = INCREMENTAL`.
  *
  * Event pruning never crosses the minimum projector checkpoint, so a
  * lagging or newly added projector can still replay everything it has not
@@ -33,6 +36,12 @@ export interface StorageMaintenanceReport {
   readonly deletedActivityEvents: number;
   /** Checkpoint diff blobs removed for deleted threads. */
   readonly deletedDiffBlobs: number;
+  /** Projected activity rows removed (deleted threads + superseded updates/telemetry). */
+  readonly deletedProjectedActivities: number;
+  /** Projected media rows removed alongside deleted/superseded activities. */
+  readonly deletedProjectedMedia: number;
+  /** SQLite freelist pages returned to the filesystem by incremental_vacuum. */
+  readonly reclaimedPages: number;
   /** SQLite freelist page count after the run (space reusable in-place). */
   readonly freePages: number;
   /** SQLite total page count after the run. */

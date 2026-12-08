@@ -13,7 +13,11 @@ import * as Layer from "effect/Layer";
 
 import { ServerConfig } from "../../config.ts";
 import { layer as SecretScrubberLayer, SecretScrubber } from "../../secrets/SecretScrubber.ts";
-import { ProviderEventLoggers, ProviderEventLoggersLive } from "./ProviderEventLoggers.ts";
+import {
+  makeProviderEventLoggersLive,
+  ProviderEventLoggers,
+  ProviderEventLoggersLive,
+} from "./ProviderEventLoggers.ts";
 
 import {
   cleanupProviderEventLogDirectory,
@@ -682,5 +686,215 @@ describe("EventNdjsonLogger", () => {
         fs.rmSync(tempDir, { recursive: true, force: true });
       }
     }),
+  );
+
+  it.effect(
+    "protects only active base log files, evicts idle writers, and reopens on later writes",
+    () =>
+      Effect.gen(function* () {
+        const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "t3-provider-log-"));
+        const basePath = path.join(tempDir, "provider-native.ndjson");
+        const activeLogPath = path.join(tempDir, "thread-active.log");
+        const rotatedLogPath = path.join(tempDir, "thread-active.log.1");
+        let logger: EventNdjsonLogger | undefined;
+
+        try {
+          yield* TestClock.setTime(1_000_000);
+          logger = yield* makeEventNdjsonLogger(basePath, {
+            stream: "native",
+            batchWindowMs: 0,
+          });
+          assert.notEqual(logger, undefined);
+          if (!logger) {
+            return;
+          }
+
+          yield* logger.write({ id: "evt-1" }, ThreadId.make("thread-active"));
+          assert.equal(logger.hasActivePath?.(activeLogPath), true);
+          assert.equal(logger.hasActivePath?.(rotatedLogPath), false);
+
+          // Not idle yet at +4 minutes when maxIdleMs is 5 minutes.
+          yield* TestClock.adjust("4 minutes");
+          assert.equal(yield* logger.evictIdleWriters!(5 * 60 * 1_000), 0);
+          assert.equal(logger.hasActivePath?.(activeLogPath), true);
+
+          // Idle at +5 minutes: evicted and no longer marked active.
+          yield* TestClock.adjust("1 minutes");
+          assert.equal(yield* logger.evictIdleWriters!(5 * 60 * 1_000), 1);
+          assert.equal(logger.hasActivePath?.(activeLogPath), false);
+
+          // A subsequent write recreates the writer cleanly without losing data.
+          yield* logger.write({ id: "evt-2" }, ThreadId.make("thread-active"));
+          assert.equal(logger.hasActivePath?.(activeLogPath), true);
+          yield* logger.close();
+          logger = undefined;
+
+          const ids = fs
+            .readFileSync(activeLogPath, "utf8")
+            .trim()
+            .split("\n")
+            .map((line) => (JSON.parse(parseLogLine(line).payload) as { id: string }).id);
+          assert.deepEqual(ids, ["evt-1", "evt-2"]);
+        } finally {
+          if (logger) {
+            yield* logger.close();
+          }
+          fs.rmSync(tempDir, { recursive: true, force: true });
+        }
+      }),
+  );
+
+  it.effect(
+    "enforces maxTotalBytes across recent logs by pruning rotated backups before idle base logs",
+    () =>
+      Effect.gen(function* () {
+        const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "t3-provider-log-cleanup-"));
+        const nowMs = Date.parse("2026-06-17T12:00:00.000Z");
+        const activeBase = path.join(tempDir, "thread-active.log");
+        const activeRotated = path.join(tempDir, "thread-active.log.1");
+        const idleBaseOlder = path.join(tempDir, "thread-idle-older.log");
+        const idleBaseNewer = path.join(tempDir, "thread-idle-newer.log");
+
+        try {
+          fs.writeFileSync(activeBase, "a".repeat(100));
+          fs.writeFileSync(activeRotated, "b".repeat(100));
+          fs.writeFileSync(idleBaseOlder, "c".repeat(100));
+          fs.writeFileSync(idleBaseNewer, "d".repeat(100));
+
+          // All four files are within the 24h recent window.
+          fs.utimesSync(activeBase, (nowMs - 10_000) / 1_000, (nowMs - 10_000) / 1_000);
+          fs.utimesSync(activeRotated, (nowMs - 20_000) / 1_000, (nowMs - 20_000) / 1_000);
+          fs.utimesSync(idleBaseOlder, (nowMs - 120_000) / 1_000, (nowMs - 120_000) / 1_000);
+          fs.utimesSync(idleBaseNewer, (nowMs - 30_000) / 1_000, (nowMs - 30_000) / 1_000);
+
+          const result = yield* cleanupProviderEventLogDirectory(tempDir, {
+            nowMs,
+            maxAgeMs: 30 * 24 * 60 * 60 * 1_000,
+            maxTotalBytes: 220,
+            protectRecentMs: 24 * 60 * 60 * 1_000,
+            isFileActive: (candidatePath) => candidatePath === activeBase,
+          });
+
+          assert.equal(result.deletedFiles, 2);
+          assert.equal(result.retainedBytes, 200);
+          // Rotated backup and oldest idle base log were pruned; active base and newest idle base remain.
+          assert.equal(fs.existsSync(activeRotated), false);
+          assert.equal(fs.existsSync(idleBaseOlder), false);
+          assert.equal(fs.existsSync(activeBase), true);
+          assert.equal(fs.existsSync(idleBaseNewer), true);
+        } finally {
+          fs.rmSync(tempDir, { recursive: true, force: true });
+        }
+      }),
+  );
+
+  it.effect(
+    "redacts large inline base64 payloads while preserving valid JSON and small values",
+    () =>
+      Effect.gen(function* () {
+        const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "t3-provider-log-"));
+        const basePath = path.join(tempDir, "provider-native.ndjson");
+        const threadPath = path.join(tempDir, "thread-media.log");
+        const largeBase64 = "A".repeat(5_000);
+        const exactThresholdBase64 = "C".repeat(4_096);
+        const longPlainText = "normal text output ".repeat(300);
+        const smallBase64 = "B".repeat(256);
+
+        try {
+          const logger = yield* makeEventNdjsonLogger(basePath, {
+            stream: "native",
+            batchWindowMs: 0,
+          });
+          assert.notEqual(logger, undefined);
+          if (!logger) {
+            return;
+          }
+
+          yield* logger.write(
+            {
+              id: "evt-large",
+              imageBlock: {
+                type: "image",
+                source: { type: "base64", media_type: "image/png", data: largeBase64 },
+              },
+              museBlock: { base64Data: largeBase64 },
+              codexImageGen: { type: "image_generation_call", result: exactThresholdBase64 },
+              plainTextTool: { result: longPlainText },
+              dataUrl: `data:image/png;base64,${largeBase64}`,
+              smallData: { data: smallBase64 },
+            },
+            ThreadId.make("thread-media"),
+          );
+          yield* logger.close();
+
+          const rawLine = fs.readFileSync(threadPath, "utf8").trim();
+          const parsed = JSON.parse(parseLogLine(rawLine).payload) as {
+            id: string;
+            imageBlock: { source: { data: string } };
+            museBlock: { base64Data: string };
+            codexImageGen: { result: string };
+            plainTextTool: { result: string };
+            dataUrl: string;
+            smallData: { data: string };
+          };
+
+          assert.equal(parsed.id, "evt-large");
+          assert.equal(parsed.imageBlock.source.data, "[base64 omitted: 5000 chars]");
+          assert.equal(parsed.museBlock.base64Data, "[base64 omitted: 5000 chars]");
+          assert.equal(parsed.codexImageGen.result, "[base64 omitted: 4096 chars]");
+          assert.equal(parsed.plainTextTool.result, longPlainText);
+          assert.equal(parsed.dataUrl, "data:image/png;base64,[base64 omitted: 5000 chars]");
+          assert.equal(parsed.smallData.data, smallBase64);
+        } finally {
+          fs.rmSync(tempDir, { recursive: true, force: true });
+        }
+      }),
+  );
+
+  it.effect("periodically evicts idle writers and enforces the directory size cap", () =>
+    Effect.gen(function* () {
+      const { native } = yield* ProviderEventLoggers;
+      const { providerEventLogPath } = yield* ServerConfig;
+      const logDir = path.dirname(providerEventLogPath);
+      const idleLogPath = path.join(logDir, "thread-idle.log");
+      const activeLogPath = path.join(logDir, "thread-busy.log");
+      assert.notEqual(native, undefined);
+      if (!native) return;
+
+      yield* native.write({ id: "idle-1", payload: "x".repeat(200) }, ThreadId.make("thread-idle"));
+      yield* TestClock.adjust("500 millis");
+      yield* waitUntil(() => fs.existsSync(idleLogPath));
+      // Pin mtimes relative to TestClock epoch 0 so cleanup deterministically evicts idleLogPath.
+      fs.utimesSync(idleLogPath, 1, 1);
+
+      // Advance past writerIdleMs (5m) and write to thread-busy right before the periodic sweep fires (10m).
+      yield* TestClock.adjust("9 minutes");
+      yield* native.write({ id: "busy-1", payload: "y".repeat(200) }, ThreadId.make("thread-busy"));
+      yield* TestClock.adjust("500 millis");
+      yield* waitUntil(() => fs.existsSync(activeLogPath));
+      fs.utimesSync(activeLogPath, 540, 540);
+
+      // Trigger the scheduled 10-minute cleanup pass.
+      yield* TestClock.adjust("2 minutes");
+      yield* waitUntil(() => !fs.existsSync(idleLogPath));
+
+      assert.equal(fs.existsSync(idleLogPath), false);
+      assert.equal(fs.existsSync(activeLogPath), true);
+      assert.equal(native.hasActivePath?.(activeLogPath), true);
+    }).pipe(
+      Effect.provide(
+        makeProviderEventLoggersLive({
+          cleanupIntervalMs: 10 * 60 * 1_000,
+          writerIdleMs: 5 * 60 * 1_000,
+          cleanupOptions: {
+            maxTotalBytes: 300,
+          },
+        }).pipe(
+          Layer.provideMerge(SecretScrubberLayer),
+          Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "tl-periodic-log-" })),
+          Layer.provideMerge(NodeServices.layer),
+        ),
+      ),
+    ),
   );
 });

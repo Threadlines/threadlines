@@ -13,6 +13,7 @@ import { FOREIGN_DATABASE_EXIT_CODE } from "@threadlines/contracts";
 import * as NetService from "@threadlines/shared/Net";
 import packageJson from "../package.json" with { type: "json" };
 import { authCommand } from "./cli/auth.ts";
+import { compactDbCommand } from "./cli/compactDb.ts";
 import {
   agentsCommand,
   computersCommand,
@@ -50,6 +51,7 @@ export const cli = Command.make("threadlines", { ...sharedServerCommandFlags }).
     agentsCommand,
     threadCommand,
     dictationWorkerCommand,
+    compactDbCommand,
   ]),
 );
 

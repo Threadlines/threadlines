@@ -4446,7 +4446,7 @@ describe("ClaudeAdapterLive", () => {
     return Effect.gen(function* () {
       const adapter = yield* ClaudeAdapter;
 
-      const runtimeEventsFiber = yield* Stream.take(adapter.streamEvents, 13).pipe(
+      const runtimeEventsFiber = yield* Stream.take(adapter.streamEvents, 12).pipe(
         Stream.runCollect,
         Effect.forkChild,
       );
@@ -4581,7 +4581,6 @@ describe("ClaudeAdapterLive", () => {
           "item.completed",
           "item.started",
           "item.updated",
-          "item.updated",
           "item.completed",
           "turn.completed",
         ],
@@ -4636,17 +4635,17 @@ describe("ClaudeAdapterLive", () => {
         });
       }
 
-      const toolResultUpdated = runtimeEvents.find(
+      const toolResultCompleted = runtimeEvents.find(
         (event) =>
-          event.type === "item.updated" &&
+          event.type === "item.completed" &&
           (event.payload.data as { result?: { tool_use_id?: string } } | undefined)?.result
             ?.tool_use_id === "tool-grep-1",
       );
-      assert.equal(toolResultUpdated?.type, "item.updated");
-      if (toolResultUpdated?.type === "item.updated") {
+      assert.equal(toolResultCompleted?.type, "item.completed");
+      if (toolResultCompleted?.type === "item.completed") {
         assert.equal(
           (
-            toolResultUpdated.payload.data as {
+            toolResultCompleted.payload.data as {
               result?: { content?: string };
             }
           ).result?.content,
@@ -4807,7 +4806,7 @@ describe("ClaudeAdapterLive", () => {
     return Effect.gen(function* () {
       const adapter = yield* ClaudeAdapter;
 
-      const runtimeEventsFiber = yield* Stream.take(adapter.streamEvents, 10).pipe(
+      const runtimeEventsFiber = yield* Stream.take(adapter.streamEvents, 9).pipe(
         Stream.runCollect,
         Effect.forkChild,
       );
@@ -4937,7 +4936,6 @@ describe("ClaudeAdapterLive", () => {
           "turn.started",
           "thread.started",
           "item.started",
-          "item.updated",
           "content.delta",
           "item.completed",
           "turn.completed",
@@ -5061,7 +5059,7 @@ describe("ClaudeAdapterLive", () => {
     return Effect.gen(function* () {
       const adapter = yield* ClaudeAdapter;
 
-      const runtimeEventsFiber = yield* Stream.take(adapter.streamEvents, 21).pipe(
+      const runtimeEventsFiber = yield* Stream.take(adapter.streamEvents, 18).pipe(
         Stream.runCollect,
         Effect.forkChild,
       );
@@ -5290,7 +5288,7 @@ describe("ClaudeAdapterLive", () => {
     return Effect.gen(function* () {
       const adapter = yield* ClaudeAdapter;
 
-      const runtimeEventsFiber = yield* Stream.take(adapter.streamEvents, 10).pipe(
+      const runtimeEventsFiber = yield* Stream.take(adapter.streamEvents, 9).pipe(
         Stream.runCollect,
         Effect.forkChild,
       );
@@ -7411,7 +7409,7 @@ describe("ClaudeAdapterLive", () => {
     return Effect.gen(function* () {
       const adapter = yield* ClaudeAdapter;
 
-      const runtimeEventsFiber = yield* Stream.take(adapter.streamEvents, 12).pipe(
+      const runtimeEventsFiber = yield* Stream.take(adapter.streamEvents, 10).pipe(
         Stream.runCollect,
         Effect.forkChild,
       );
@@ -8498,7 +8496,7 @@ describe("ClaudeAdapterLive", () => {
     return Effect.gen(function* () {
       const adapter = yield* ClaudeAdapter;
 
-      const runtimeEventsFiber = yield* Stream.take(adapter.streamEvents, 12).pipe(
+      const runtimeEventsFiber = yield* Stream.take(adapter.streamEvents, 11).pipe(
         Stream.runCollect,
         Effect.forkChild,
       );
@@ -10276,7 +10274,7 @@ describe("ClaudeAdapterLive", () => {
     return Effect.gen(function* () {
       const adapter = yield* ClaudeAdapter;
 
-      const runtimeEventsFiber = yield* Stream.take(adapter.streamEvents, 13).pipe(
+      const runtimeEventsFiber = yield* Stream.take(adapter.streamEvents, 12).pipe(
         Stream.runCollect,
         Effect.forkChild,
       );
@@ -10444,7 +10442,6 @@ describe("ClaudeAdapterLive", () => {
           "content.delta",
           "item.completed",
           "item.started",
-          "item.updated",
           "item.completed",
           "content.delta",
           "item.completed",

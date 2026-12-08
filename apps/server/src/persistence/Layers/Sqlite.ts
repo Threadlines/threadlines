@@ -3,7 +3,6 @@ import * as Layer from "effect/Layer";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as SqlClient from "effect/sql/SqlClient";
-import type { SqlError } from "effect/sql/SqlError";
 
 import { assertOwnMigrationHistory } from "../MigrationHistory.ts";
 import { DEFAULT_SQLITE_CACHE_SIZE_KIB, runMigrations } from "../Migrations.ts";
@@ -16,20 +15,19 @@ type RuntimeSqliteLayerConfig = {
   readonly spanAttributes?: Record<string, unknown>;
 };
 
-type Loader = {
-  layer: (config: RuntimeSqliteLayerConfig) => Layer.Layer<SqlClient.SqlClient, SqlError>;
-};
-const defaultSqliteClientLoaders = {
-  bun: () => import("@effect/sql-sqlite-bun/SqliteClient"),
-  node: () => import("../NodeSqliteClient.ts"),
-} satisfies Record<string, () => Promise<Loader>>;
-
 const makeRuntimeSqliteLayer = Effect.fn("makeRuntimeSqliteLayer")(function* (
   config: RuntimeSqliteLayerConfig,
 ) {
-  const runtime = process.versions.bun !== undefined ? "bun" : "node";
-  const loader = defaultSqliteClientLoaders[runtime];
-  const clientModule = yield* Effect.promise<Loader>(loader);
+  if (process.versions.bun !== undefined) {
+    const clientModule = yield* Effect.promise(() => import("@effect/sql-sqlite-bun/SqliteClient"));
+    return clientModule.layer({
+      ...config,
+      // Defer WAL until `setup` inspects `page_count` so brand-new databases
+      // enable `auto_vacuum = INCREMENTAL` before page 1 is initialized.
+      ...(config.readonly ? {} : { disableWAL: true }),
+    });
+  }
+  const clientModule = yield* Effect.promise(() => import("../NodeSqliteClient.ts"));
   return clientModule.layer(config);
 }, Layer.unwrap);
 
@@ -38,13 +36,26 @@ const setup = (readAhead?: Effect.Effect<DatabaseReadAheadResult>) =>
   Layer.effectDiscard(
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
+      // Enable incremental auto-vacuum on brand-new databases before WAL or
+      // migrations initialize page 1. Existing mode-0 databases stay untouched
+      // here so desktop startup never blocks on a synchronous full VACUUM; use
+      // the offline `compact-db` CLI command to convert an existing database.
+      const existingPages = yield* sql<{ readonly count: number }>`
+        SELECT page_count AS "count" FROM pragma_page_count
+      `.pipe(
+        Effect.map((rows) => rows[0]?.count ?? 1),
+        Effect.orElseSucceed(() => 1),
+      );
+      if (existingPages === 0) {
+        yield* sql`PRAGMA auto_vacuum = INCREMENTAL;`;
+      }
+      yield* sql`PRAGMA busy_timeout = 5000;`;
       yield* sql`PRAGMA journal_mode = WAL;`;
       // NORMAL is the recommended pairing with WAL: commits skip the per-commit
       // fsync (expensive on Windows/laptop disks) while remaining crash-safe;
       // only an OS/power failure can lose the most recent commits, never
       // corrupt the database.
       yield* sql`PRAGMA synchronous = NORMAL;`;
-      yield* sql`PRAGMA busy_timeout = 5000;`;
       yield* sql`PRAGMA foreign_keys = ON;`;
       // Keep temp B-trees (ORDER BY, GROUP BY, FTS5, migration index builds) in
       // RAM instead of spilling temporary files into %TEMP% under NTFS/Defender.
