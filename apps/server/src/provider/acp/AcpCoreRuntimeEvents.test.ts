@@ -139,6 +139,50 @@ describe("AcpCoreRuntimeEvents", () => {
     });
   });
 
+  it("forwards trimmed escalation reason and defaultToNo on request.opened", () => {
+    const base = {
+      stamp: { eventId: "event-1" as never, createdAt: "2026-09-25T00:00:00.000Z" },
+      provider: ProviderDriverKind.make("antigravity"),
+      threadId: "thread-1" as never,
+      turnId: TurnId.make("turn-1"),
+      requestId: RuntimeRequestId.make("request-1"),
+      permissionRequest: {
+        kind: "execute",
+        detail: "rm -rf build",
+      },
+      detail: "rm -rf build",
+      args: { sessionId: "session-1" },
+      source: "acp.jsonrpc" as const,
+      method: "session/request_permission",
+      rawPayload: { sessionId: "session-1" },
+    };
+
+    const escalated = makeAcpRequestOpenedEvent({
+      ...base,
+      reason: "  Required by a force_ask hook: block-rm.  ",
+      defaultToNo: true,
+    });
+    expect(escalated).toMatchObject({
+      type: "request.opened",
+      payload: {
+        requestType: "exec_command_approval",
+        reason: "Required by a force_ask hook: block-rm.",
+        defaultToNo: true,
+      },
+    });
+
+    const plain = makeAcpRequestOpenedEvent({
+      ...base,
+      reason: "   ",
+      defaultToNo: false,
+    });
+    expect(plain.type).toBe("request.opened");
+    if (plain.type === "request.opened") {
+      expect(plain.payload.reason).toBeUndefined();
+      expect(plain.payload.defaultToNo).toBeUndefined();
+    }
+  });
+
   it("maps ACP core plan, tool-call, and content updates", () => {
     const stamp = { eventId: "event-1" as never, createdAt: "2026-03-27T00:00:00.000Z" };
     const turnId = TurnId.make("turn-1");

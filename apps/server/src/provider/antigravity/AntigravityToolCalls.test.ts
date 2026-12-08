@@ -14,9 +14,11 @@ import {
   boundAntigravityCommandLine,
   boundAntigravityText,
   boundAntigravityTextHead,
+  extractAntigravityAutoReview,
   identifyAntigravitySwarmToolCall,
   normalizeAntigravitySessionUpdate,
   normalizeAntigravityToolCall,
+  readAntigravityAutoReview,
 } from "./AntigravityToolCalls.ts";
 
 const decodeNotification = Schema.decodeUnknownSync(EffectAcpSchema.SessionNotification);
@@ -586,5 +588,186 @@ describe("Antigravity swarm tool formatting", () => {
     const revertedOnDiff = normalizeAntigravityToolCall(mergedWithDiff, diffUpdate);
     expect(identifyAntigravitySwarmToolCall(revertedOnDiff)).toBeUndefined();
     expect(revertedOnDiff.title).not.toBe("Add swarm worker @parser");
+  });
+});
+
+describe("Antigravity autoReview metadata", () => {
+  it("validates, normalizes whitespace, and bounds autoReview fields without splitting surrogate pairs", () => {
+    expect(
+      extractAntigravityAutoReview({
+        antigravity: {
+          autoReview: {
+            decision: "approved",
+            mode: " auto ",
+          },
+        },
+      }),
+    ).toEqual({
+      decision: "approved",
+      mode: "auto",
+    });
+
+    expect(
+      extractAntigravityAutoReview({
+        antigravity: {
+          autoReview: {
+            decision: "escalated",
+            mode: "accept-edits",
+            trigger: {
+              type: "force_ask_hook",
+              detail: "line one\n\t  line two  ",
+            },
+          },
+        },
+      }),
+    ).toEqual({
+      decision: "escalated",
+      mode: "accept-edits",
+      trigger: {
+        type: "force_ask_hook",
+        detail: "line one line two",
+      },
+    });
+
+    // Drops invalid trigger while keeping valid decision + mode.
+    expect(
+      extractAntigravityAutoReview({
+        antigravity: {
+          autoReview: {
+            decision: "escalated",
+            mode: "auto",
+            trigger: { type: "   ", detail: "ignored" },
+          },
+        },
+      }),
+    ).toEqual({
+      decision: "escalated",
+      mode: "auto",
+    });
+
+    // Bounds long detail cleanly without splitting a UTF-16 surrogate pair.
+    const longDetail = `${"a".repeat(499)}😀tail`;
+    const bounded = extractAntigravityAutoReview({
+      antigravity: {
+        autoReview: {
+          decision: "escalated",
+          mode: "auto",
+          trigger: { type: "secure_mode", detail: longDetail },
+        },
+      },
+    });
+    expect(bounded?.trigger?.detail).toBe("a".repeat(499));
+
+    // Rejects unknown decision, missing mode, and non-objects.
+    expect(
+      extractAntigravityAutoReview({
+        antigravity: { autoReview: { decision: "denied", mode: "auto" } },
+      }),
+    ).toBeUndefined();
+    expect(
+      extractAntigravityAutoReview({
+        antigravity: { autoReview: { decision: "approved", mode: "   " } },
+      }),
+    ).toBeUndefined();
+    expect(readAntigravityAutoReview(null)).toBeUndefined();
+    expect(extractAntigravityAutoReview(undefined)).toBeUndefined();
+  });
+
+  it("preserves autoReview across tool_call_update merges and MCP/swarm downgrades", () => {
+    const autoApproved = { decision: "approved", mode: "auto" } as const;
+    const escalated = {
+      decision: "escalated",
+      mode: "auto",
+      trigger: { type: "secure_mode", detail: ".env edit" },
+    } as const;
+
+    // 1. Ordinary tool call attaches autoReview and keeps it across a subsequent update without _meta.
+    const started = normalizeAntigravityToolCall(
+      makeToolCallState({
+        toolCallId: "call_ar_1",
+        title: "Edit src/app.ts",
+        kind: "edit",
+        status: "in_progress",
+      })!,
+      {
+        title: "Edit src/app.ts",
+        kind: "edit",
+        _meta: { antigravity: { autoReview: autoApproved } },
+      },
+    );
+    expect(started.data.autoReview).toEqual(autoApproved);
+
+    const finished = normalizeAntigravityToolCall(
+      mergeToolCallState(
+        started,
+        makeToolCallState({ toolCallId: "call_ar_1", status: "completed" })!,
+      ),
+      {},
+    );
+    expect(finished.data.autoReview).toEqual(autoApproved);
+
+    // 2. Downgrading a wrapped MCP call (`withoutMcpTool`) still keeps autoReview.
+    const wrappedMcp = normalizeAntigravityToolCall(
+      makeToolCallState({
+        toolCallId: "call_ar_mcp",
+        title: wrapper.title,
+        kind: wrapper.kind,
+        rawInput: wrapper.rawInput,
+      })!,
+      { ...wrapper, _meta: { antigravity: { autoReview: escalated } } },
+    );
+    expect(wrappedMcp.itemType).toBe("mcp_tool_call");
+    expect(wrappedMcp.data.autoReview).toEqual(escalated);
+
+    const conflictingUpdate = {
+      title: "Running rm -rf build",
+      kind: "execute",
+      rawInput: { CommandLine: "rm -rf build" },
+    };
+    const downgradedMcp = normalizeAntigravityToolCall(
+      mergeToolCallState(
+        wrappedMcp,
+        makeToolCallState({
+          toolCallId: "call_ar_mcp",
+          title: conflictingUpdate.title,
+          kind: "execute",
+          rawInput: conflictingUpdate.rawInput,
+        })!,
+      ),
+      conflictingUpdate,
+    );
+    expect(downgradedMcp.itemType).toBeUndefined();
+    expect(downgradedMcp.data.autoReview).toEqual(escalated);
+
+    // 3. Downgrading a swarm call (`withoutSwarmTool`) still keeps autoReview.
+    const swarmCall = normalizeAntigravityToolCall(
+      makeToolCallState({
+        toolCallId: "call_ar_swarm",
+        title: "Run swarm",
+        kind: "other",
+        rawInput: { action: "add", name: "parser" },
+      })!,
+      {
+        title: "Run swarm",
+        kind: "other",
+        rawInput: { action: "add", name: "parser" },
+        _meta: { antigravity: { autoReview: autoApproved } },
+      },
+    );
+    expect(swarmCall.data.autoReview).toEqual(autoApproved);
+
+    const downgradedSwarm = normalizeAntigravityToolCall(
+      mergeToolCallState(
+        swarmCall,
+        makeToolCallState({
+          toolCallId: "call_ar_swarm",
+          title: "Run something_else",
+          kind: "other",
+        })!,
+      ),
+      { title: "Run something_else", kind: "other" },
+    );
+    expect(identifyAntigravitySwarmToolCall(downgradedSwarm)).toBeUndefined();
+    expect(downgradedSwarm.data.autoReview).toEqual(autoApproved);
   });
 });

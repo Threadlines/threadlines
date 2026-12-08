@@ -102,6 +102,40 @@ export interface AcpPermissionQuestion {
   readonly optionIdForAnswers: (answers: ProviderUserInputAnswers) => string | undefined;
 }
 
+/** Options describing whether permission metadata is read on initial ask or a later tool update. */
+export interface AcpPermissionRequestMetadataOptions {
+  /**
+   * `"request"` when evaluating `session/request_permission` itself (request
+   * `_meta` takes precedence over an older `knownToolCall`). `"update"` when
+   * re-evaluating after a newer `tool_call_update` arrived for the open
+   * request (`knownToolCall` takes precedence over the original request `_meta`).
+   */
+  readonly source?: "request" | "update";
+}
+
+/**
+ * Structured metadata a provider attaches to a `session/request_permission`
+ * request (e.g. Antigravity's `_meta.antigravity.autoReview` escalation details).
+ */
+export interface AcpPermissionRequestMetadata {
+  /** Plain-language explanation shown as "Why: ..." on the approval card. */
+  readonly reason?: string;
+  /** Demotes the primary "Approve once" button to an outline button. */
+  readonly defaultToNo?: boolean;
+  /**
+   * Refuses client-side standing session grants, hides "Always allow this
+   * session", and strips `allow_always` when `allow_once` is offered so strict
+   * safety escalations are confirmed one action at a time.
+   */
+  readonly suppressSessionApproval?: boolean;
+  /**
+   * Refuses non-full-access client auto-approvals (plan-file writes and
+   * pre-approved Threadlines MCP tools) when a hook, Secure mode, or explicit
+   * permission rule demanded human confirmation.
+   */
+  readonly suppressImplicitAutoApproval?: boolean;
+}
+
 /** An ACP form elicitation request (`elicitation/create` or `session/elicitation`). */
 export interface AcpElicitationFormRequest {
   readonly sessionId?: string;
@@ -958,6 +992,16 @@ export interface AcpProviderDescriptor<Settings extends AcpProviderSettings> {
   readonly permissionOptionWarning?: (
     option: EffectAcpSchema.PermissionOption,
   ) => string | undefined;
+  /**
+   * Escalation metadata read from a permission request (or its merged tool
+   * call), such as why the agent asked and whether to demote approval or
+   * suppress session-wide grants.
+   */
+  readonly permissionRequestMetadata?: (
+    request: EffectAcpSchema.RequestPermissionRequest,
+    knownToolCall?: AcpToolCallState,
+    options?: AcpPermissionRequestMetadataOptions,
+  ) => AcpPermissionRequestMetadata | undefined;
   /**
    * Rewrites each session update before the core reads it: the runtime
    * events (and so what is stored and shown) carry only what this returns.

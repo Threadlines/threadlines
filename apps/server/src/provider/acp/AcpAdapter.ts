@@ -156,6 +156,7 @@ import {
 import { makeAcpNativeLoggers } from "./AcpNativeLogging.ts";
 import type {
   AcpExtensionContext,
+  AcpPermissionRequestMetadata,
   AcpPromptOutcomeWatch,
   AcpPromptFailure,
   AcpPromptPlanMode,
@@ -3409,6 +3410,48 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                   parsePermissionRequest(params, known),
                   params.toolCall,
                 );
+                const initialPermissionMetadata = descriptor.permissionRequestMetadata?.(
+                  params,
+                  permissionRequest.toolCall,
+                  { source: "request" },
+                );
+                let latchedDefaultToNo = initialPermissionMetadata?.defaultToNo === true;
+                let latchedSuppressSessionApproval =
+                  initialPermissionMetadata?.suppressSessionApproval === true;
+                let latchedSuppressImplicitAutoApproval =
+                  initialPermissionMetadata?.suppressImplicitAutoApproval === true;
+                const permissionMetadataFor = (
+                  toolCall: AcpToolCallState | undefined,
+                  source: "request" | "update",
+                ): AcpPermissionRequestMetadata | undefined => {
+                  const latest = descriptor.permissionRequestMetadata?.(params, toolCall, {
+                    source,
+                  });
+                  if (latest?.defaultToNo === true) latchedDefaultToNo = true;
+                  if (latest?.suppressSessionApproval === true) {
+                    latchedSuppressSessionApproval = true;
+                  }
+                  if (latest?.suppressImplicitAutoApproval === true) {
+                    latchedSuppressImplicitAutoApproval = true;
+                  }
+                  const reason = latest?.reason ?? initialPermissionMetadata?.reason;
+                  if (
+                    reason === undefined &&
+                    !latchedDefaultToNo &&
+                    !latchedSuppressSessionApproval &&
+                    !latchedSuppressImplicitAutoApproval
+                  ) {
+                    return undefined;
+                  }
+                  return {
+                    ...(reason !== undefined ? { reason } : {}),
+                    ...(latchedDefaultToNo ? { defaultToNo: true } : {}),
+                    ...(latchedSuppressSessionApproval ? { suppressSessionApproval: true } : {}),
+                    ...(latchedSuppressImplicitAutoApproval
+                      ? { suppressImplicitAutoApproval: true }
+                      : {}),
+                  };
+                };
                 const ownSession =
                   ctx !== undefined && String(params.sessionId) === ctx.acpSessionId;
                 const planFileWrite =
@@ -3420,12 +3463,6 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                     ownSession ? ctx.acpSessionId : undefined,
                     "approval",
                   ) === true;
-                if (planFileWrite && permissionRequest.toolCall) {
-                  const planMarkdown = descriptor.planMode?.planMarkdown(
-                    permissionRequest.toolCall,
-                  );
-                  if (planMarkdown !== undefined && ctx) ctx.planMarkdown = planMarkdown;
-                }
                 // Threadlines' own room, page, command, and device tools follow
                 // the same pre-approval rule as Claude and Codex (never
                 // browser or third-party MCP servers, and only when normalized
@@ -3447,12 +3484,21 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                 const hasExplicitAllowOnce = offered.some(
                   (option) => option.kind === "allow_once" && option.optionId.trim().length > 0,
                 );
-                const clientSessionApprovalEligible =
+                const offeredFor = (metadata: AcpPermissionRequestMetadata | undefined) =>
+                  metadata?.suppressSessionApproval === true
+                    ? offered.filter((option) => option.kind !== "allow_always")
+                    : offered;
+                const clientSessionApprovalEligibleFor = (
+                  metadata: AcpPermissionRequestMetadata | undefined,
+                ) =>
                   descriptor.clientSessionApprovals === true &&
                   ownSession &&
                   ctx.activeInteractionMode !== "plan" &&
+                  metadata?.suppressSessionApproval !== true &&
                   !offered.some((option) => option.kind === "allow_always") &&
                   hasExplicitAllowOnce;
+                const clientSessionApprovalEligible =
+                  clientSessionApprovalEligibleFor(initialPermissionMetadata);
                 const sessionGranted =
                   clientSessionApprovalEligible &&
                   isAcpSessionApprovalGranted(
@@ -3498,12 +3544,20 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                   !receivedBeforeFirstTurn &&
                   !uninspectableRestrictedCommand &&
                   (input.runtimeMode === "full-access" ||
-                    planFileWrite ||
-                    preapprovedThreadlinesMcpCall ||
+                    (!latchedSuppressImplicitAutoApproval &&
+                      (planFileWrite || preapprovedThreadlinesMcpCall)) ||
                     sessionGranted)
                 ) {
                   const once = acpPermissionOptionId("accept", offered);
-                  if (once !== undefined) return selected(once);
+                  if (once !== undefined) {
+                    if (planFileWrite && permissionRequest.toolCall && ctx) {
+                      const planMarkdown = descriptor.planMode?.planMarkdown(
+                        permissionRequest.toolCall,
+                      );
+                      if (planMarkdown !== undefined) ctx.planMarkdown = planMarkdown;
+                    }
+                    return selected(once);
+                  }
                 }
                 const decision = yield* Deferred.make<ProviderApprovalDecision>();
                 // The card the user can answer now: asked again under a new
@@ -3511,37 +3565,56 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                 const card = {
                   requestId: ApprovalRequestId.make(crypto.randomUUID()),
                   permissionRequest,
+                  updatedFromToolCall: false,
                 };
+                const cardMetadataSource = () =>
+                  card.updatedFromToolCall ? ("update" as const) : ("request" as const);
                 const grantIfCovered =
                   clientSessionApprovalEligible &&
                   !uninspectableRestrictedCommand &&
                   ctx !== undefined
-                    ? () =>
-                        ctx.activeInteractionMode !== "plan" &&
-                        isAcpSessionApprovalGranted(
-                          card.permissionRequest,
-                          ctx.sessionApprovalGrants,
-                          ctx.cwdRoots,
-                        )
+                    ? () => {
+                        const currentMetadata = permissionMetadataFor(
+                          card.permissionRequest.toolCall,
+                          cardMetadataSource(),
+                        );
+                        return clientSessionApprovalEligibleFor(currentMetadata) &&
+                          ctx.activeInteractionMode !== "plan" &&
+                          isAcpSessionApprovalGranted(
+                            card.permissionRequest,
+                            ctx.sessionApprovalGrants,
+                            ctx.cwdRoots,
+                          )
                           ? Deferred.succeed(decision, "accept").pipe(Effect.asVoid)
-                          : Effect.void
+                          : Effect.void;
+                      }
                     : undefined;
                 pendingApprovals.set(card.requestId, {
                   decision,
                   kind: permissionRequest.kind,
                   ...(grantIfCovered ? { grantIfCovered } : {}),
                 });
-                const warningFor = (kind: EffectAcpSchema.PermissionOption["kind"]) => {
-                  const option = offered.find((candidate) => candidate.kind === kind);
+                const warningFor = (
+                  kind: EffectAcpSchema.PermissionOption["kind"],
+                  options: ReadonlyArray<EffectAcpSchema.PermissionOption>,
+                ) => {
+                  const option = options.find((candidate) => candidate.kind === kind);
                   return option ? descriptor.permissionOptionWarning?.(option) : undefined;
                 };
-                const acceptForSessionWarning = warningFor("allow_always");
-                const acceptWarning = warningFor("allow_once");
-                const baseDecisions = acpAvailableDecisions(offered);
-                const decisionsForCard = () => {
+                const decisionsForCard = (
+                  metadata: AcpPermissionRequestMetadata | undefined,
+                  effectiveOffered: ReadonlyArray<EffectAcpSchema.PermissionOption>,
+                ) => {
+                  const suppressed = metadata?.suppressSessionApproval === true;
+                  const baseDecisions =
+                    suppressed && offered.length > 0 && effectiveOffered.length === 0
+                      ? (["cancel"] as const)
+                      : suppressed && offered.length === 0
+                        ? (["cancel", "decline", "accept"] as const)
+                        : acpAvailableDecisions(effectiveOffered);
                   if (
                     !baseDecisions ||
-                    !clientSessionApprovalEligible ||
+                    !clientSessionApprovalEligibleFor(metadata) ||
                     baseDecisions.includes("acceptForSession") ||
                     acpSessionApprovalGrantKey(card.permissionRequest, ctx.cwdRoots) === undefined
                   ) {
@@ -3555,12 +3628,19 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                 };
                 const openCard = (turnId: TurnId | undefined) =>
                   Effect.gen(function* () {
-                    const availableDecisions = decisionsForCard();
+                    const cardMetadata = permissionMetadataFor(
+                      card.permissionRequest.toolCall,
+                      cardMetadataSource(),
+                    );
+                    const effectiveOffered = offeredFor(cardMetadata);
+                    const availableDecisions = decisionsForCard(cardMetadata, effectiveOffered);
+                    const acceptForSessionWarning = warningFor("allow_always", effectiveOffered);
+                    const acceptWarning = warningFor("allow_once", effectiveOffered);
                     // A synthesized session grant authorizes the same `allow_once`
                     // option, so it must carry any warning attached to `allow_once`.
                     const effectiveSessionWarning =
                       acceptForSessionWarning ??
-                      (clientSessionApprovalEligible &&
+                      (clientSessionApprovalEligibleFor(cardMetadata) &&
                       availableDecisions?.includes("acceptForSession")
                         ? acceptWarning
                         : undefined);
@@ -3588,6 +3668,8 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                         args: params,
                         ...(availableDecisions ? { availableDecisions } : {}),
                         ...(decisionWarnings ? { decisionWarnings } : {}),
+                        ...(cardMetadata?.reason ? { reason: cardMetadata.reason } : {}),
+                        ...(cardMetadata?.defaultToNo === true ? { defaultToNo: true } : {}),
                         source: "acp.jsonrpc",
                         method: "session/request_permission",
                         rawPayload: params,
@@ -3601,14 +3683,20 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                     Effect.gen(function* () {
                       const next = reaskedPermissionRequest(params, card.permissionRequest, latest);
                       if (next === undefined) return;
+                      // Latch any newly escalated safety flags immediately before yielding.
+                      permissionMetadataFor(next.toolCall, "update");
                       if (!(yield* Deferred.isDone(shown))) {
                         // Not on screen yet: it shows as it now is.
                         card.permissionRequest = next;
+                        card.updatedFromToolCall = true;
                         return;
                       }
                       const turnId = yield* Deferred.await(shown);
                       const withdrawn = card.requestId;
+                      const withdrawnPermissionRequest = card.permissionRequest;
                       pendingApprovals.delete(withdrawn);
+                      card.updatedFromToolCall = true;
+                      card.permissionRequest = next;
                       yield* offerRuntimeEvent(
                         makeAcpRequestResolvedEvent({
                           stamp: yield* makeEventStamp(),
@@ -3616,11 +3704,10 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                           threadId: input.threadId,
                           turnId,
                           requestId: RuntimeRequestId.make(withdrawn),
-                          permissionRequest: card.permissionRequest,
+                          permissionRequest: withdrawnPermissionRequest,
                         }),
                       );
                       card.requestId = ApprovalRequestId.make(crypto.randomUUID());
-                      card.permissionRequest = next;
                       pendingApprovals.set(card.requestId, {
                         decision,
                         kind: next.kind,
@@ -3643,9 +3730,15 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                     }),
                   ),
                 );
+                const resolvedMetadata = permissionMetadataFor(
+                  card.permissionRequest.toolCall,
+                  cardMetadataSource(),
+                );
+                const resolvedOffered = offeredFor(resolvedMetadata);
+                const suppressSession = resolvedMetadata?.suppressSessionApproval === true;
                 if (
                   resolved === "acceptForSession" &&
-                  clientSessionApprovalEligible &&
+                  clientSessionApprovalEligibleFor(resolvedMetadata) &&
                   ctx.activeInteractionMode !== "plan"
                 ) {
                   const grantKey = acpSessionApprovalGrantKey(card.permissionRequest, ctx.cwdRoots);
@@ -3657,6 +3750,29 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                       }
                     }
                   }
+                }
+                const effectiveDecision: ProviderApprovalDecision =
+                  suppressSession && resolved === "acceptForSession" ? "accept" : resolved;
+                const selectedOptionId =
+                  effectiveDecision === "cancel" ||
+                  (suppressSession && offered.length > 0 && resolvedOffered.length === 0)
+                    ? undefined
+                    : acpPermissionOptionId(effectiveDecision, resolvedOffered);
+                if (
+                  selectedOptionId !== undefined &&
+                  (effectiveDecision === "accept" || effectiveDecision === "acceptForSession") &&
+                  card.permissionRequest.toolCall !== undefined &&
+                  descriptor.planMode?.isPlanFile(
+                    card.permissionRequest.toolCall,
+                    ownSession ? ctx.acpSessionId : undefined,
+                    "approval",
+                  ) === true &&
+                  ctx
+                ) {
+                  const planMarkdown = descriptor.planMode?.planMarkdown(
+                    card.permissionRequest.toolCall,
+                  );
+                  if (planMarkdown !== undefined) ctx.planMarkdown = planMarkdown;
                 }
                 const turnId = yield* Deferred.await(shown);
                 yield* offerRuntimeEvent(
@@ -3670,9 +3786,9 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                     decision: resolved,
                   }),
                 );
-                return resolved === "cancel"
+                return effectiveDecision === "cancel"
                   ? { outcome: { outcome: "cancelled" as const } }
-                  : selected(acpPermissionOptionId(resolved, offered));
+                  : selected(selectedOptionId);
               }).pipe(
                 Effect.ensuring(
                   Effect.sync(() => {
@@ -4179,8 +4295,10 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                         "display",
                       ) === true;
                     if (isPlanWrite) {
-                      const planMarkdown = descriptor.planMode?.planMarkdown(event.toolCall);
-                      if (planMarkdown !== undefined) ctx.planMarkdown = planMarkdown;
+                      if (event.toolCall.status === "completed") {
+                        const planMarkdown = descriptor.planMode?.planMarkdown(event.toolCall);
+                        if (planMarkdown !== undefined) ctx.planMarkdown = planMarkdown;
+                      }
                       // An initial update without a diff may already have opened a tool item.
                       // Let its completion close the same item in the timeline.
                       if (!ctx.toolCallTurns.has(event.toolCall.toolCallId)) return;

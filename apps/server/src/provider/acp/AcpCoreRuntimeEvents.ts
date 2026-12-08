@@ -145,6 +145,8 @@ export function makeAcpRequestOpenedEvent(input: {
   readonly args: object;
   readonly availableDecisions?: ReadonlyArray<ProviderApprovalDecision>;
   readonly decisionWarnings?: ProviderApprovalDecisionWarnings;
+  readonly reason?: string;
+  readonly defaultToNo?: boolean;
   readonly source: AcpAdapterRawSource;
   readonly method: string;
   readonly rawPayload: unknown;
@@ -152,6 +154,7 @@ export function makeAcpRequestOpenedEvent(input: {
   const requestType = canonicalRequestTypeFromAcpKind(input.permissionRequest.kind);
   const toolName =
     requestType === "dynamic_tool_call" ? acpApprovalToolName(input.permissionRequest) : undefined;
+  const reason = input.reason?.trim() || undefined;
   return {
     type: "request.opened",
     ...input.stamp,
@@ -164,6 +167,8 @@ export function makeAcpRequestOpenedEvent(input: {
       detail: input.detail,
       ...(input.availableDecisions ? { availableDecisions: input.availableDecisions } : {}),
       ...(input.decisionWarnings ? { decisionWarnings: input.decisionWarnings } : {}),
+      ...(reason ? { reason } : {}),
+      ...(input.defaultToNo === true ? { defaultToNo: true } : {}),
       args: toolName ? { ...input.args, toolName } : input.args,
     },
     raw: {
