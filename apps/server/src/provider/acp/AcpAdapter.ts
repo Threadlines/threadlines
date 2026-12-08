@@ -140,6 +140,7 @@ import {
   acpAvailableDecisions,
   acpPermissionOptionId,
   isAcpAuthRequiredError,
+  isAcpQuotaExceededError,
   mapAcpToAdapterError,
 } from "./AcpAdapterSupport.ts";
 import { acpSessionApprovalGrantKey, isAcpSessionApprovalGranted } from "./AcpSessionApprovals.ts";
@@ -1018,6 +1019,13 @@ function isAuthRequiredFailure(error: unknown): boolean {
   const wrapped =
     typeof error === "object" && error !== null && "cause" in error ? error.cause : undefined;
   return isAcpAuthRequiredError(error) || isAcpAuthRequiredError(wrapped);
+}
+
+/** An ACP quota-exceeded error (`-32003`), as thrown or as the cause of the adapter's wrapper. */
+function isQuotaExceededFailure(error: unknown): boolean {
+  const wrapped =
+    typeof error === "object" && error !== null && "cause" in error ? error.cause : undefined;
+  return isAcpQuotaExceededError(error) || isAcpQuotaExceededError(wrapped);
 }
 
 export function makeAcpAdapter<Settings extends AcpProviderSettings>(
@@ -4363,7 +4371,11 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
       const reportedFailure = reportedOutcome?.errorMessage;
       const failureCategory =
         reportedFailureCategory(reportedOutcome?.failureCategory, ctx.lastProviderStatus) ??
-        (isAuthRequiredFailure(failure) ? ("auth" as const) : undefined);
+        (isAuthRequiredFailure(failure)
+          ? ("auth" as const)
+          : isQuotaExceededFailure(failure)
+            ? ("rate_limit" as const)
+            : undefined);
       const detail = reportedFailure
         ? reportedFailure
         : failure instanceof Error

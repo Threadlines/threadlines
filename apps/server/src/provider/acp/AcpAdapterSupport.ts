@@ -20,6 +20,11 @@ export function isAcpAuthRequiredError(error: unknown): boolean {
   return isAcpRequestError(error) && error.code === -32000;
 }
 
+/** ACP's `quota_exceeded`: the agent rejected a request because a quota limit was reached. */
+export function isAcpQuotaExceededError(error: unknown): boolean {
+  return isAcpRequestError(error) && error.code === -32003;
+}
+
 export function mapAcpToAdapterError(
   provider: ProviderDriverKind,
   threadId: ThreadId,
