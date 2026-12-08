@@ -88,9 +88,11 @@ export const DiffRenderMode = Schema.Literals(["stacked", "split"]);
 export type DiffRenderMode = typeof DiffRenderMode.Type;
 export const DEFAULT_DIFF_RENDER_MODE: DiffRenderMode = "stacked";
 
-export const AUTO_ARCHIVE_INACTIVE_THREADS_DAY_OPTIONS = [0, 30, 60, 90, 180] as const;
+export const AUTO_ARCHIVE_INACTIVE_THREADS_DAY_OPTIONS = [0, 7, 14, 30, 60, 90, 180] as const;
 export const AutoArchiveInactiveThreadsDays = Schema.Union([
   Schema.Literal(0),
+  Schema.Literal(7),
+  Schema.Literal(14),
   Schema.Literal(30),
   Schema.Literal(60),
   Schema.Literal(90),
