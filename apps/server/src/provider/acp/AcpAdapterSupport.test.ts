@@ -5,6 +5,7 @@ import { ProviderDriverKind } from "@threadlines/contracts";
 import {
   acpAvailableDecisions,
   acpPermissionOptionId,
+  isAcpQuotaExceededError,
   mapAcpToAdapterError,
 } from "./AcpAdapterSupport.ts";
 
@@ -52,5 +53,11 @@ describe("AcpAdapterSupport", () => {
 
     expect(error._tag).toBe("ProviderAdapterRequestError");
     expect(error.message).toContain("Invalid params");
+  });
+
+  it("recognizes ACP -32003 quota-exceeded errors", () => {
+    expect(isAcpQuotaExceededError(EffectAcpErrors.AcpRequestError.quotaExceeded())).toBe(true);
+    expect(isAcpQuotaExceededError(EffectAcpErrors.AcpRequestError.authRequired())).toBe(false);
+    expect(isAcpQuotaExceededError(new Error("Quota exceeded"))).toBe(false);
   });
 });

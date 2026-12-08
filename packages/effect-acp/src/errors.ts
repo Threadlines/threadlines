@@ -134,6 +134,14 @@ export class AcpRequestError extends Schema.TaggedError<AcpRequestError>()("AcpR
     });
   }
 
+  static quotaExceeded(message = "Quota exceeded", data?: unknown) {
+    return new AcpRequestError({
+      code: -32003,
+      errorMessage: message,
+      ...(data !== undefined ? { data } : {}),
+    });
+  }
+
   toProtocolError() {
     const data = Schema.is(Schema.Json)(this.data) ? this.data : undefined;
     return AcpSchema.Error.make({

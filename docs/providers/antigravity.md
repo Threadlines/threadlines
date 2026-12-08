@@ -5,12 +5,13 @@ mode (`agy acp`), and downloads and checks the CLI for you (`Install` on the Ant
 `Settings -> Providers`), so there is nothing to install by hand. Each Antigravity account in
 Threadlines has its own profile, separate from your own `~/.gemini`.
 
-Threadlines needs Antigravity 1.5.23 or newer, for the managed copy and for one you point it at
+Threadlines needs Antigravity 1.5.24 or newer, for the managed copy and for one you point it at
 (`Binary path`). That version includes background wake-up delivery (1.5.10), attached file
 handling (1.5.13), the Windows UNC-path security fix (1.5.14), `agy usage --json` for official
-quota checks without starting a conversation (1.5.22), and ACP `session/fork` plus `-32002`
-unknown-session errors (1.5.23). An older custom `agy` is refused with a message saying so; run
-`agy update`, or clear the path to use the copy Threadlines installs.
+quota checks without starting a conversation (1.5.22), ACP `session/fork` plus `-32002`
+unknown-session errors (1.5.23), and fixes for permission and sensitive-path bypasses in `default`,
+`accept-edits`, and `auto` modes (1.5.24). An older custom `agy` is refused with a message saying
+so; run `agy update`, or clear the path to use the copy Threadlines installs.
 
 ## Updates
 

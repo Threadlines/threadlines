@@ -3,7 +3,7 @@
  * instance has used, and the signed-in Google account's email.
  *
  * Quota windows are read through Google's official `agy usage --json`
- * subcommand (Antigravity CLI 1.5.22+; Threadlines requires 1.5.23+). Because
+ * subcommand (Antigravity CLI 1.5.22+; Threadlines requires 1.5.24+). Because
  * `agy usage` ignores `GEMINI_HOME` and `--gemini-dir` and always reads
  * `$HOME/.gemini/antigravity-cli`, Threadlines runs it in a private temp home
  * holding only the instance's `antigravity-oauth-token` and `settings.json`, so
