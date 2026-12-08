@@ -13,6 +13,7 @@
  * not listed one by one: their section is the place, and its `about` says what
  * each row holds.
  */
+import { formatAgentGitBlockedScopesDescription } from "./agentGitGuardrails.ts";
 import { PLACE_HREF_SCHEME } from "./placeHref.ts";
 import type {
   AgentInvitesMode,
@@ -97,6 +98,11 @@ export type AppPlaceValue =
       readonly read: (settings: ServerSettings) => number;
       /** Plural, as a value is said: "60 seconds". */
       readonly unit: string;
+    }
+  | {
+      readonly kind: "summary";
+      /** Plain-English summary of a structured setting value, matching the UI. */
+      readonly read: (settings: ServerSettings) => string;
     }
   | {
       readonly kind: "state";
@@ -928,6 +934,25 @@ const SECTIONS = [
     title: "Reviews and pull requests",
     about: "Default code reviewer, pull request auto-fix defaults, and GitHub merge trailers.",
     keywords: ["code review", "pull request", "auto-fix", "co-author"],
+  },
+  {
+    id: "sourceControl.agentGitRules",
+    kind: "section",
+    parent: "settings.sourceControl",
+    title: "Agent Git rules",
+    about:
+      "Limit commits, pushes, force-pushes, pull requests, and AI co-author trailers for agents by run type.",
+    keywords: [
+      "guardrails",
+      "block",
+      "force push",
+      "force-with-lease",
+      "co-authored-by",
+      "merge request",
+      "scheduled",
+      "goal",
+      "child threads",
+    ],
   },
   {
     id: "sourceControl.textGeneration",
@@ -2162,6 +2187,99 @@ const ROWS = [
       "Remove recognized AI Co-Authored-By trailers from GitHub merge and squash commits while keeping human co-authors.",
     keywords: ["co-authored-by", "attribution", "merge", "squash", "github", "trailers"],
     ...editableServerSwitch("removeAgentCreditsOnMerge"),
+  },
+  // Source Control › Agent Git rules
+  {
+    id: "sourceControl.agentGitCommits",
+    kind: "row",
+    parent: "sourceControl.agentGitRules",
+    title: "Agent commits",
+    about:
+      "Choose which run types allow agents to create commits with git commit. Does not affect your own Source tab buttons.",
+    keywords: ["commit", "guardrails", "block", "child threads", "goal", "scheduled"],
+    value: {
+      kind: "summary",
+      read: (settings) => formatAgentGitBlockedScopesDescription(settings.agentGitBlockCommitsIn),
+    },
+    widensAgents: true,
+  },
+  {
+    id: "sourceControl.agentGitPush",
+    kind: "row",
+    parent: "sourceControl.agentGitRules",
+    title: "Agent pushes",
+    about:
+      "Choose which run types allow agents to push branches with git push. Does not affect your own Source tab buttons.",
+    keywords: ["push", "guardrails", "block", "child threads", "goal", "scheduled"],
+    value: {
+      kind: "summary",
+      read: (settings) => formatAgentGitBlockedScopesDescription(settings.agentGitBlockPushIn),
+    },
+    widensAgents: true,
+  },
+  {
+    id: "sourceControl.agentGitPullRequests",
+    kind: "row",
+    parent: "sourceControl.agentGitRules",
+    title: "Agent pull requests",
+    about:
+      "Choose which run types allow agents to create or merge pull requests and GitLab merge requests via gh, glab, or az.",
+    keywords: [
+      "pull request",
+      "merge request",
+      "gh pr create",
+      "glab mr create",
+      "guardrails",
+      "block",
+    ],
+    value: {
+      kind: "summary",
+      read: (settings) =>
+        formatAgentGitBlockedScopesDescription(settings.agentGitBlockPullRequestsIn),
+    },
+    widensAgents: true,
+  },
+  {
+    id: "sourceControl.agentGitForcePush",
+    kind: "row",
+    parent: "sourceControl.agentGitRules",
+    title: "Agent force-pushes",
+    about:
+      "Choose which run types allow agents to force-push or rewrite remote refs with --force, --force-with-lease, --mirror, or +ref.",
+    keywords: [
+      "force push",
+      "force-with-lease",
+      "rewrite",
+      "guardrails",
+      "block",
+      "child threads",
+      "goal",
+      "scheduled",
+    ],
+    value: {
+      kind: "summary",
+      read: (settings) => formatAgentGitBlockedScopesDescription(settings.agentGitBlockForcePushIn),
+    },
+    widensAgents: true,
+  },
+  {
+    id: "sourceControl.agentGitTrailers",
+    kind: "row",
+    parent: "sourceControl.agentGitRules",
+    title: "Block AI co-author trailers",
+    about:
+      "Stop agents from adding AI Co-Authored-By or Generated-with trailers to commits and pull requests. Pair with Strip AI co-author trailers on merge for GitHub merges.",
+    keywords: [
+      "co-authored-by",
+      "co-author",
+      "trailers",
+      "attribution",
+      "generated with",
+      "guardrails",
+      "block",
+    ],
+    value: onOff((settings) => settings.agentGitBlockAiTrailers),
+    widensAgents: true,
   },
   // Source Control › Text generation
   {

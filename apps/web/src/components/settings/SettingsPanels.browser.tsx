@@ -7766,6 +7766,265 @@ describe("SourceControlSettingsPanel discovery states", () => {
         .element(page.getByRole("textbox", { name: "Worktrees directory" }))
         .toBeVisible();
     } finally {
+      Reflect.deleteProperty(window, "desktopBridge");
+      __resetEnvironmentApiOverridesForTests();
+      resetWsConnectionStateForTests();
+      savedComputersHarness.reset();
+      projectContextHarness.reset();
+      useStore.setState({ environmentStateById: {}, activeEnvironmentId: null });
+    }
+  });
+
+  it("edits Agent Git rules for computer defaults, explicit empty project overrides, and hides on older linked servers", async () => {
+    const baseConfig = createBaseServerConfig();
+    const primaryEnvId = baseConfig.environment.environmentId;
+    const primaryProjectId = ProjectId.make("project-agent-git-primary");
+    const legacyEnvId = EnvironmentId.make("environment-legacy-linux");
+    const legacyProjectId = ProjectId.make("project-agent-git-legacy");
+
+    const primaryDescriptor = {
+      ...baseConfig.environment,
+      label: "Primary Mac",
+      capabilities: {
+        repositoryIdentity: true,
+        sourceControlHostAuth: true,
+        sourceControlProjectOverrides: true,
+        sourceControlAgentGitRules: true,
+      },
+    };
+    const legacyDescriptor = {
+      environmentId: legacyEnvId,
+      label: "Older Linux Box",
+      platform: { os: "linux" as const, arch: "x64" as const },
+      serverVersion: "0.13.0",
+      capabilities: {
+        repositoryIdentity: true,
+        sourceControlHostAuth: true,
+        sourceControlProjectOverrides: true,
+        sourceControlAgentGitRules: false,
+      },
+    };
+
+    let currentPrimarySettings = {
+      ...DEFAULT_SERVER_SETTINGS,
+      agentGitBlockPushIn: ["scheduledTasks"] as Array<
+        "chats" | "childThreads" | "goals" | "scheduledTasks"
+      >,
+      agentGitBlockAiTrailers: true,
+    };
+    const updatePrimarySettings = vi.fn(async (patch: Record<string, unknown>) => {
+      const nextOverrides = { ...(currentPrimarySettings.sourceControlProjectOverrides ?? {}) };
+      if (
+        patch.sourceControlProjectOverrides &&
+        typeof patch.sourceControlProjectOverrides === "object"
+      ) {
+        for (const [pid, overridePatch] of Object.entries(
+          patch.sourceControlProjectOverrides as Record<string, unknown>,
+        )) {
+          if (overridePatch === null) {
+            delete nextOverrides[pid];
+          } else if (overridePatch && typeof overridePatch === "object") {
+            const record = overridePatch as Record<string, unknown>;
+            const prev = { ...(nextOverrides[pid] ?? {}) } as Record<string, unknown>;
+            if (Array.isArray(record.clear)) {
+              for (const key of record.clear) {
+                if (typeof key === "string") delete prev[key];
+              }
+            }
+            for (const [k, v] of Object.entries(record)) {
+              if (k !== "clear") prev[k] = v;
+            }
+            if (Object.keys(prev).length === 0) {
+              delete nextOverrides[pid];
+            } else {
+              nextOverrides[pid] = prev as never;
+            }
+          }
+        }
+      }
+      currentPrimarySettings = {
+        ...currentPrimarySettings,
+        ...patch,
+        sourceControlProjectOverrides: nextOverrides,
+      } as typeof currentPrimarySettings;
+      setServerConfigSnapshot({
+        ...baseConfig,
+        environment: primaryDescriptor,
+        settings: currentPrimarySettings,
+      });
+      return currentPrimarySettings;
+    });
+
+    const legacyConfig: ServerConfig = {
+      ...baseConfig,
+      environment: legacyDescriptor,
+      settings: { ...DEFAULT_SERVER_SETTINGS },
+    };
+
+    try {
+      window.desktopBridge = {
+        getLocalEnvironmentBootstrap: () => ({
+          httpBaseUrl: "http://127.0.0.1:3773",
+          wsBaseUrl: "ws://127.0.0.1:3773",
+        }),
+      } as unknown as DesktopBridge;
+      writePrimaryEnvironmentDescriptor(primaryDescriptor);
+      setServerConfigSnapshot({
+        ...baseConfig,
+        environment: primaryDescriptor,
+        settings: currentPrimarySettings,
+      });
+      setSourceControlDiscoveryStub(
+        async () => ({ versionControlSystems: [], sourceControlProviders: [] }),
+        undefined,
+        {},
+      );
+      (window.nativeApi as unknown as { server: Record<string, unknown> }).server.updateSettings =
+        updatePrimarySettings;
+      useStore.setState({ environmentStateById: {}, activeEnvironmentId: primaryEnvId });
+      useStore.getState().syncServerShellSnapshot(
+        {
+          snapshotSequence: 1,
+          projects: [
+            {
+              id: primaryProjectId,
+              kind: "workspace",
+              title: "app-repo",
+              workspaceRoot: "/repo/app-repo",
+              defaultModelSelection: null,
+              scripts: [],
+              createdAt: "2026-10-23T00:00:00.000Z",
+              updatedAt: "2026-10-24T00:00:00.000Z",
+            },
+          ],
+          threads: [],
+          updatedAt: "2026-10-24T00:00:00.000Z",
+        },
+        primaryEnvId,
+      );
+      useStore.getState().syncServerShellSnapshot(
+        {
+          snapshotSequence: 1,
+          projects: [
+            {
+              id: legacyProjectId,
+              kind: "workspace",
+              title: "legacy-repo",
+              workspaceRoot: "/srv/legacy-repo",
+              defaultModelSelection: null,
+              scripts: [],
+              createdAt: "2026-10-23T00:00:00.000Z",
+              updatedAt: "2026-10-24T00:00:00.000Z",
+            },
+          ],
+          threads: [],
+          updatedAt: "2026-10-24T00:00:00.000Z",
+        },
+        legacyEnvId,
+      );
+      savedComputersHarness.setRegistry(legacyEnvId, {
+        environmentId: legacyEnvId,
+        label: "Older Linux Box",
+      });
+      savedComputersHarness.patchRuntime(legacyEnvId, {
+        connectionState: "connected",
+        authState: "authenticated",
+        descriptor: legacyDescriptor,
+        serverConfig: legacyConfig,
+        serverConfigStale: false,
+        serverConfigStreamVersion: 1,
+      });
+      projectContextHarness.connections.set(legacyEnvId, {
+        environmentId: legacyEnvId,
+        client: {
+          server: {
+            discoverSourceControl: vi.fn(async () => ({
+              versionControlSystems: [],
+              sourceControlProviders: [],
+            })),
+            getSourceControlSetup: vi.fn(async () => ({
+              tools: [],
+              githubAuth: {
+                status: "idle" as const,
+                verificationUrl: null,
+                userCode: null,
+                message: null,
+              },
+            })),
+          },
+        },
+      });
+
+      mounted = await renderWithTestRouter(
+        <TestAppProviders>
+          <SourceControlSettingsPanel />
+        </TestAppProviders>,
+      );
+
+      // Computer defaults view shows Agent Git rules with current blocked scope summary.
+      await expect.element(page.getByRole("heading", { name: "Agent Git rules" })).toBeVisible();
+      await expect
+        .element(page.getByRole("button", { name: "Agent pushes rule", exact: true }))
+        .toHaveTextContent("Blocked in scheduled tasks");
+
+      // Uncheck `/goal runs` inside the scope menu to block both goals and scheduled tasks.
+      await page.getByRole("button", { name: "Agent pushes rule", exact: true }).click();
+      await page.getByRole("menuitemcheckbox", { name: /\/goal runs/ }).click();
+      await expect.poll(() => updatePrimarySettings.mock.calls.length).toBeGreaterThanOrEqual(1);
+      expect(updatePrimarySettings).toHaveBeenLastCalledWith({
+        agentGitBlockPushIn: ["goals", "scheduledTasks"],
+      });
+      await expect
+        .element(page.getByText("Blocked in /goal runs and scheduled tasks"))
+        .toBeVisible();
+      await userEvent.keyboard("{Escape}");
+
+      // Switch to primary project scope and relax push rule with explicit empty override `[]`.
+      await page.getByTestId("source-control-scope-trigger").click();
+      await page
+        .getByTestId(`source-control-scope-project-${primaryEnvId}-${primaryProjectId}`)
+        .click();
+      await expect.element(page.getByRole("heading", { name: "Agent Git rules" })).toBeVisible();
+      await page.getByRole("button", { name: "Agent pushes rule", exact: true }).click();
+      await page.getByRole("menuitem", { name: "Allow everywhere" }).click();
+      await expect
+        .poll(() => currentPrimarySettings.sourceControlProjectOverrides?.[primaryProjectId])
+        .toEqual({ agentGitBlockPushIn: [] });
+      await expect.element(page.getByText("Allowed everywhere for this project.")).toBeVisible();
+
+      // Reset project override back to computer default.
+      await page
+        .getByRole("button", { name: "Reset agent pushes rule to computer default" })
+        .click();
+      await expect
+        .poll(() => currentPrimarySettings.sourceControlProjectOverrides?.[primaryProjectId])
+        .toBeUndefined();
+
+      // Switch to older linked computer: Agent Git rules hidden in BOTH computer and project views.
+      await page.getByTestId("source-control-scope-trigger").click();
+      await page.getByTestId(`source-control-scope-machine-${legacyEnvId}`).click();
+      await expect
+        .element(page.getByRole("heading", { name: "Reviews and pull requests" }))
+        .toBeVisible();
+      await expect
+        .element(page.getByRole("heading", { name: "Agent Git rules" }))
+        .not.toBeInTheDocument();
+
+      await page.getByTestId("source-control-scope-trigger").click();
+      await page
+        .getByTestId(`source-control-scope-project-${legacyEnvId}-${legacyProjectId}`)
+        .click();
+      await expect
+        .element(page.getByRole("heading", { name: "Reviews and pull requests" }))
+        .toBeVisible();
+      await expect
+        .element(page.getByRole("heading", { name: "Agent Git rules" }))
+        .not.toBeInTheDocument();
+    } finally {
+      Reflect.deleteProperty(window, "desktopBridge");
+      __resetEnvironmentApiOverridesForTests();
+      resetWsConnectionStateForTests();
+      savedComputersHarness.reset();
       projectContextHarness.reset();
       useStore.setState({ environmentStateById: {}, activeEnvironmentId: null });
     }
