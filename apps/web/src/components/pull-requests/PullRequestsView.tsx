@@ -140,6 +140,10 @@ const SIGN_IN_COPY: Record<SourceControlProviderKind | "mixed", { title: string;
     title: "Sign in to Azure CLI",
     body: "Threadlines reads pull requests through az on the server.",
   },
+  gitea: {
+    title: "Sign in to Gitea or Forgejo",
+    body: "Add a personal access token for your Codeberg, Gitea, or Forgejo host in Settings.",
+  },
   unknown: {
     title: "Sign in to your source control tool",
     body: "Threadlines reads pull requests through each host's own tool on the server.",

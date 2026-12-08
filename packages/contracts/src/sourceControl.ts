@@ -7,6 +7,7 @@ export const SourceControlProviderKind = Schema.Literals([
   "gitlab",
   "azure-devops",
   "bitbucket",
+  "gitea",
   "unknown",
 ]);
 export type SourceControlProviderKind = typeof SourceControlProviderKind.Type;
@@ -104,6 +105,8 @@ export type SourceControlCloneRepositoryResult = typeof SourceControlCloneReposi
 export const SourceControlPublishRepositoryInput = Schema.Struct({
   cwd: TrimmedNonEmptyString,
   provider: SourceControlProviderKind,
+  /** Optional target host (e.g. `codeberg.org` or `git.company.internal:8443`) for multi-host providers. */
+  host: Schema.optional(TrimmedNonEmptyString),
   repository: TrimmedNonEmptyString,
   visibility: SourceControlRepositoryVisibility,
   description: Schema.optional(TrimmedNonEmptyString),
@@ -219,7 +222,7 @@ export const CancelGitHubAuthInput = Schema.Struct({
 });
 export type CancelGitHubAuthInput = typeof CancelGitHubAuthInput.Type;
 
-export const SourceControlTokenAuthProvider = Schema.Literals(["github", "gitlab"]);
+export const SourceControlTokenAuthProvider = Schema.Literals(["github", "gitlab", "gitea"]);
 export type SourceControlTokenAuthProvider = typeof SourceControlTokenAuthProvider.Type;
 
 export const SourceControlTokenSignInInput = Schema.Struct({

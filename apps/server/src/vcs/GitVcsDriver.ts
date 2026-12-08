@@ -285,6 +285,8 @@ export interface GitFetchPullRequestBranchInput {
   cwd: string;
   prNumber: number;
   branch: string;
+  /** Optional explicit remote name to fetch `refs/pull/<n>/head` from (defaults to primary remote). */
+  remoteName?: string;
 }
 
 export interface GitEnsureRemoteInput {

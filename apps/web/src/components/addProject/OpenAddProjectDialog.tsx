@@ -17,6 +17,7 @@ import { deriveRepositoryDirectoryName, normalizeGitRemoteUrl } from "@threadlin
 import {
   canonicalSourceControlHost,
   defaultSourceControlHost,
+  normalizeSourceControlAuthHost,
   resolveRemoteCloneProtocol,
 } from "@threadlines/shared/sourceControl";
 import { shortenHomePath } from "@threadlines/shared/path";
@@ -107,7 +108,7 @@ import {
 import { CommandPaletteResults } from "../CommandPaletteResults";
 import { addComputerNotConnectedNotice } from "../computerConnectionNotices";
 import { editorLabel } from "../../editorLabels";
-import { AzureDevOpsIcon, BitbucketIcon, GitHubIcon, GitLabIcon } from "../Icons";
+import { AzureDevOpsIcon, BitbucketIcon, GiteaIcon, GitHubIcon, GitLabIcon } from "../Icons";
 import { Button } from "../ui/button";
 import {
   COMMAND_GROUP_CLASS,
@@ -149,7 +150,7 @@ interface AddProjectView extends CommandPaletteView {
 
 type AddProjectRemoteProviderKind = Extract<
   SourceControlProviderKind,
-  "github" | "gitlab" | "bitbucket" | "azure-devops"
+  "github" | "gitlab" | "bitbucket" | "azure-devops" | "gitea"
 >;
 type AddProjectRemoteSource = AddProjectRemoteProviderKind | "url";
 
@@ -184,12 +185,14 @@ const REMOTE_PROJECT_SOURCES: ReadonlyArray<AddProjectRemoteSource> = [
   "gitlab",
   "bitbucket",
   "azure-devops",
+  "gitea",
 ];
 const REMOTE_PROJECT_PROVIDER_SOURCES: ReadonlyArray<AddProjectRemoteProviderKind> = [
   "github",
   "gitlab",
   "bitbucket",
   "azure-devops",
+  "gitea",
 ];
 
 function remoteProjectSourceLabel(source: AddProjectRemoteSource): string {
@@ -202,6 +205,8 @@ function remoteProjectSourceLabel(source: AddProjectRemoteSource): string {
       return "Bitbucket";
     case "azure-devops":
       return "Azure DevOps";
+    case "gitea":
+      return "Gitea / Forgejo";
     case "url":
       return "Git URL";
   }
@@ -217,6 +222,8 @@ function remoteProjectSourcePathHint(source: AddProjectRemoteSource): string {
       return "workspace/repository";
     case "azure-devops":
       return "org/project/repository";
+    case "gitea":
+      return "owner/repo";
     case "url":
       return "URL";
   }
@@ -238,6 +245,8 @@ function remoteProjectSourceIcon(source: AddProjectRemoteSource, className: stri
       return <BitbucketIcon className={className} />;
     case "azure-devops":
       return <AzureDevOpsIcon className={className} />;
+    case "gitea":
+      return <GiteaIcon className={className} />;
     case "url":
       return <LinkIcon className={className} />;
   }
@@ -270,6 +279,16 @@ type AddProjectRemoteSourceReadiness = Record<
   { readonly ready: boolean; readonly hint: string | null }
 >;
 
+function normalizeAddProjectProviderHost(
+  provider: SourceControlProviderKind,
+  host: string | null | undefined,
+): string | null {
+  if (provider === "gitea") {
+    return typeof host === "string" ? normalizeSourceControlAuthHost(host) : null;
+  }
+  return canonicalSourceControlHost(host);
+}
+
 function authenticatedHostsForProvider(
   discovery: SourceControlDiscoveryResult | null | undefined,
   provider: AddProjectRemoteProviderKind,
@@ -284,7 +303,7 @@ function authenticatedHostsForProvider(
     if (account.status !== "authenticated") {
       continue;
     }
-    const host = canonicalSourceControlHost(account.host);
+    const host = normalizeAddProjectProviderHost(provider, account.host);
     if (host === null) {
       continue;
     }
@@ -294,7 +313,10 @@ function authenticatedHostsForProvider(
     }
   }
   if (byHost.size === 0 && discovered.auth.status === "authenticated") {
-    const singleHost = canonicalSourceControlHost(Option.getOrNull(discovered.auth.host));
+    const singleHost = normalizeAddProjectProviderHost(
+      provider,
+      Option.getOrNull(discovered.auth.host),
+    );
     if (singleHost !== null) {
       byHost.set(singleHost, { host: singleHost, active: true });
     }
@@ -326,6 +348,7 @@ function buildAddProjectRemoteSourceReadiness(
     gitlab: unavailable,
     bitbucket: unavailable,
     "azure-devops": unavailable,
+    gitea: unavailable,
   };
 
   if (!discovery) {
@@ -358,6 +381,15 @@ function buildAddProjectRemoteSourceReadiness(
         hint:
           Option.getOrNull(provider.auth.detail) ??
           `${provider.label} is not authenticated. Open Settings -> Source Control for setup guidance.`,
+      };
+      continue;
+    }
+    if (kind === "gitea" && authenticatedHostsForProvider(discovery, "gitea").length === 0) {
+      readiness[source] = {
+        ready: false,
+        hint:
+          Option.getOrNull(provider.auth.detail) ??
+          "No reachable Gitea / Forgejo hosts. Open Settings -> Source Control to check your connection.",
       };
       continue;
     }
@@ -680,7 +712,8 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
     if (!supportsMultiHostBrowse) {
       return defaultSourceControlHost(repositorySelectionProvider);
     }
-    const requested = canonicalSourceControlHost(
+    const requested = normalizeAddProjectProviderHost(
+      repositorySelectionProvider,
       addProjectCloneFlow?.step === "repository" ? addProjectCloneFlow.host : undefined,
     );
     if (requested !== null && availableRepositoryHosts.includes(requested)) {
@@ -966,11 +999,22 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
           </span>
         );
 
+        const extraSearchTerms = source === "gitea" ? ["gitea", "forgejo", "codeberg"] : [];
+
         if (!readiness.ready) {
           sourceItems.push({
             kind: "action",
             value: `action:add-project:${environmentId}:${source}:not-ready`,
-            searchTerms: ["clone", "remote", "repository", "repo", "git", label, "setup required"],
+            searchTerms: [
+              "clone",
+              "remote",
+              "repository",
+              "repo",
+              "git",
+              label,
+              ...extraSearchTerms,
+              "setup required",
+            ],
             title,
             description,
             disabled: true,
@@ -984,7 +1028,7 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
         sourceItems.push({
           kind: "action",
           value: `action:add-project:${environmentId}:${source}`,
-          searchTerms: ["clone", "remote", "repository", "repo", "git", label],
+          searchTerms: ["clone", "remote", "repository", "repo", "git", label, ...extraSearchTerms],
           title,
           description,
           icon: remoteProjectSourceIcon(source, ITEM_ICON_CLASS),
@@ -1326,11 +1370,13 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
       const discovered = getSourceControlDiscoverySnapshot({
         environmentId,
       }).data?.sourceControlProviders.find((item) => item.kind === repository.provider);
-      const normalizedHost = canonicalSourceControlHost(host);
+      const normalizedHost = normalizeAddProjectProviderHost(repository.provider, host);
       const hostAccountProtocol =
         normalizedHost !== null
           ? ((discovered?.auth.accounts ?? []).find(
-              (account) => canonicalSourceControlHost(account.host) === normalizedHost,
+              (account) =>
+                normalizeAddProjectProviderHost(repository.provider, account.host) ===
+                normalizedHost,
             )?.preferredProtocol ?? null)
           : null;
       const effectiveProtocol = resolveRemoteCloneProtocol({
@@ -1400,6 +1446,27 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
           remoteUrl: rawRepository,
         });
         return;
+      }
+
+      if (provider === "gitea") {
+        const segments = rawRepository.split("/");
+        const validSlug =
+          !rawRepository.includes("://") &&
+          !/\s/.test(rawRepository) &&
+          segments.length === 2 &&
+          segments.every(
+            (segment) =>
+              segment.length > 0 && segment !== "." && segment !== ".." && !segment.startsWith("-"),
+          );
+        if (!validSlug) {
+          toastManager.add(
+            failureNotice({
+              title: "Couldn't look up the repository",
+              reason: "Enter a Gitea / Forgejo repository as owner/repo.",
+            }),
+          );
+          return;
+        }
       }
 
       setIsRemoteProjectLookingUp(true);

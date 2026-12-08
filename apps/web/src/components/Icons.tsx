@@ -268,6 +268,42 @@ export const BitbucketIcon: Icon = (props) => {
   );
 };
 
+export const GiteaIcon: Icon = (props) => {
+  const id = useId().replaceAll(":", "");
+  const maskId = `${id}-gitea-branch`;
+
+  return (
+    <svg {...props} viewBox="0 0 24 24" fill="none">
+      <defs>
+        <mask id={maskId}>
+          <rect width="24" height="24" fill="white" />
+          <path
+            d="M12.2 9.1v6.2M12.2 13.7c0-1.8 4.4-1.1 4.4-3.2"
+            stroke="black"
+            strokeWidth="1.55"
+            strokeLinecap="round"
+            fill="none"
+          />
+          <circle cx="12.2" cy="9.1" r="1.45" fill="black" />
+          <circle cx="12.2" cy="15.3" r="1.45" fill="black" />
+          <circle cx="16.6" cy="10.4" r="1.45" fill="black" />
+        </mask>
+      </defs>
+      <path
+        d="M7.6 9.1H5.1a2.65 2.65 0 0 0 0 5.3h2.8"
+        stroke="#609926"
+        strokeWidth="2.1"
+        strokeLinecap="round"
+      />
+      <path
+        d="M7.9 5.5h13a1 1 0 0 1 1 1.05c-.22 6.85-2.35 12.65-7.5 12.65s-7.28-5.8-7.5-12.65a1 1 0 0 1 1-1.05Z"
+        fill="#609926"
+        mask={`url(#${maskId})`}
+      />
+    </svg>
+  );
+};
+
 /** Grok Build's cube mark (also used for the Cursor editor and assistant). */
 export const CursorIcon: Icon = ({ className, ...props }) => (
   <svg

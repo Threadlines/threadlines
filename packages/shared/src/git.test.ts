@@ -322,6 +322,12 @@ describe("parseCommitWebUrlFromRemoteUrl", () => {
     expect(parseCommitWebUrlFromRemoteUrl("https://acme.visualstudio.com/_git/repo", sha)).toBe(
       `https://acme.visualstudio.com/_git/repo/commit/${sha}`,
     );
+    expect(parseCommitWebUrlFromRemoteUrl("git@codeberg.org:alice/widget.git", sha)).toBe(
+      `https://codeberg.org/alice/widget/commit/${sha}`,
+    );
+    expect(
+      parseCommitWebUrlFromRemoteUrl("https://forgejo.example.org:8443/team/service.git", sha),
+    ).toBe(`https://forgejo.example.org:8443/team/service/commit/${sha}`);
   });
 
   it("returns null for unsupported hosts, local paths, or invalid SHAs", () => {

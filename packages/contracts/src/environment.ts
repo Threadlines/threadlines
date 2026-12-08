@@ -293,6 +293,12 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
    */
   sourceControlHostAuth: Schema.optionalKey(Schema.Boolean),
   /**
+   * The server supports Gitea / Forgejo / Codeberg multi-host token sign-in,
+   * sign-out, repository browsing, and publishing (including optional `host` on
+   * `sourceControl.publishRepository`). Older servers omit it.
+   */
+  giteaHostAuth: Schema.optionalKey(Schema.Boolean),
+  /**
    * The server honors `host` on `sourceControl.listRepositories` and supports
    * repository browsing across GitHub, GitLab, Bitbucket, and Azure DevOps.
    * Older servers ignore `host` and browse GitHub only.

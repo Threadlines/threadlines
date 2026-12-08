@@ -27,6 +27,20 @@ describe("parsePullRequestReference", () => {
     ).toBe("https://bitbucket.org/acme/widgets/pull-requests/42/diff");
   });
 
+  it("accepts Codeberg, Gitea, and Forgejo pull request URLs and tea checkout commands", () => {
+    expect(parsePullRequestReference("https://codeberg.org/alice/widget/pulls/42")).toBe(
+      "https://codeberg.org/alice/widget/pulls/42",
+    );
+    expect(
+      parsePullRequestReference("https://git.company.internal:8443/team/app/pulls/19/files"),
+    ).toBe("https://git.company.internal:8443/team/app/pulls/19/files");
+    expect(parsePullRequestReference("tea pr checkout 42")).toBe("42");
+    expect(parsePullRequestReference("tea pulls checkout #19")).toBe("19");
+    expect(
+      parsePullRequestReference("tea pr checkout https://codeberg.org/alice/widget/pulls/42"),
+    ).toBe("https://codeberg.org/alice/widget/pulls/42");
+  });
+
   it("accepts legacy and short-form Azure DevOps pull request URLs", () => {
     expect(
       parsePullRequestReference("https://acme.visualstudio.com/project/_git/t3code/pullrequest/42"),

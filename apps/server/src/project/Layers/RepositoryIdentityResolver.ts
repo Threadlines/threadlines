@@ -1,10 +1,12 @@
 import type { RepositoryIdentity, SourceControlProviderKind } from "@threadlines/contracts";
 import * as Cache from "effect/Cache";
+import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import {
   detectSourceControlProviderFromGitRemoteUrl,
@@ -16,7 +18,13 @@ import {
   canonicalSourceControlHost,
 } from "@threadlines/shared/sourceControl";
 
+import { ServerSecretStore } from "../../auth/Services/ServerSecretStore.ts";
 import * as ProcessRunner from "../../processRunner.ts";
+import {
+  matchConfiguredGiteaHost,
+  readAllConfiguredGiteaHosts,
+  type GiteaConfiguredHost,
+} from "../../sourceControl/GiteaApi.ts";
 import { THREADLINES_GITHUB_CLI_ENV } from "../../sourceControl/GitHubCliEnvironment.ts";
 import {
   hasAuthenticatedGitHubHost,
@@ -67,9 +75,34 @@ export function pickPrimaryRemote(
 interface AuthenticatedHostInventory {
   readonly githubAccounts: ReadonlyArray<GitHubAuthStatusAccount>;
   readonly gitlabHosts: ReadonlyArray<GitLabAuthStatusHost>;
+  readonly giteaHosts: ReadonlyArray<GiteaConfiguredHost>;
+}
+
+interface RefinedRemoteProvider {
+  readonly provider: SourceControlProviderKind;
+  /** Exact HTTPS API authority when an SSH remote uniquely matched a configured host. */
+  readonly host?: string;
 }
 
 const AUTH_HOST_PROBE_TIMEOUT = Duration.seconds(3);
+
+function sanitizeRemoteUrlForIdentity(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (!/^https?:\/\//iu.test(trimmed)) {
+    return rawUrl;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.username.length === 0 && parsed.password.length === 0) {
+      return rawUrl;
+    }
+    parsed.username = "";
+    parsed.password = "";
+    return parsed.toString();
+  } catch {
+    return rawUrl;
+  }
+}
 
 function matchGitLabHost(hosts: ReadonlyArray<GitLabAuthStatusHost>, targetHost: string): boolean {
   const normalizedTarget = canonicalSourceControlHost(targetHost) ?? targetHost.toLowerCase();
@@ -82,32 +115,48 @@ function matchGitLabHost(hosts: ReadonlyArray<GitLabAuthStatusHost>, targetHost:
     if (entryHost === normalizedTarget) {
       return true;
     }
-    if (entryHost.includes(":") && normalizedTarget.includes(":")) {
+    // Never let a default-port CLI entry mask an explicit non-default HTTPS port
+    // (or vice versa), while still matching bare SSH hostnames.
+    if (entryHost.includes(":") || normalizedTarget.includes(":")) {
       return false;
     }
     return entryHost.replace(/:\d+$/u, "") === targetHostname;
   });
 }
 
-function refineProviderKindFromAuthInventory(
+function refineProviderFromAuthInventory(
+  remoteUrl: string,
   host: string,
   inventory: AuthenticatedHostInventory,
-): SourceControlProviderKind | null {
+): RefinedRemoteProvider | null {
+  const isExplicitPortHttp = /^https?:\/\//iu.test(remoteUrl.trim()) && host.includes(":");
+  if (isExplicitPortHttp) {
+    const exactGitea = matchConfiguredGiteaHost(remoteUrl, inventory.giteaHosts);
+    if (exactGitea !== null) {
+      return { provider: "gitea", host: exactGitea.host };
+    }
+  }
   if (hasAuthenticatedGitHubHost(inventory.githubAccounts, host)) {
-    return "github";
+    return { provider: "github" };
   }
   if (matchGitLabHost(inventory.gitlabHosts, host)) {
-    return "gitlab";
+    return { provider: "gitlab" };
+  }
+  const matchedGitea = matchConfiguredGiteaHost(remoteUrl, inventory.giteaHosts);
+  if (matchedGitea !== null) {
+    return { provider: "gitea", host: matchedGitea.host };
   }
   if (hasConfiguredGitHubHost(inventory.githubAccounts, host)) {
-    return "github";
+    return { provider: "github" };
   }
   return null;
 }
 
-const probeAuthenticatedHostInventory = Effect.fn("probeAuthenticatedHostInventory")(function* () {
+const probeAuthenticatedHostInventory = Effect.fn("probeAuthenticatedHostInventory")(function* (
+  secretStore: Option.Option<Context.Service.Shape<typeof ServerSecretStore>>,
+) {
   const processRunner = yield* ProcessRunner.ProcessRunner;
-  const [ghResult, glabResult] = yield* Effect.all(
+  const [ghResult, glabResult, giteaHosts] = yield* Effect.all(
     [
       processRunner
         .run({
@@ -128,8 +177,9 @@ const probeAuthenticatedHostInventory = Effect.fn("probeAuthenticatedHostInvento
           timeoutBehavior: "timedOutResult",
         })
         .pipe(Effect.option),
+      readAllConfiguredGiteaHosts(secretStore),
     ],
-    { concurrency: 2 },
+    { concurrency: 3 },
   );
 
   const githubAccounts =
@@ -144,23 +194,28 @@ const probeAuthenticatedHostInventory = Effect.fn("probeAuthenticatedHostInvento
       ? parseGitLabAuthStatusHosts(`${glabResult.value.stdout}\n${glabResult.value.stderr}`)
       : [];
 
-  return { githubAccounts, gitlabHosts } satisfies AuthenticatedHostInventory;
+  return { githubAccounts, gitlabHosts, giteaHosts } satisfies AuthenticatedHostInventory;
 });
 
 function buildRepositoryIdentity(input: {
   readonly remoteName: string;
   readonly remoteUrl: string;
   readonly rootPath: string;
-  readonly refinedProvider?: SourceControlProviderKind | null;
+  readonly refined?: RefinedRemoteProvider | null;
 }): RepositoryIdentity {
-  const canonicalKey = normalizeGitRemoteUrl(input.remoteUrl);
-  const sourceControlProvider = detectSourceControlProviderFromGitRemoteUrl(input.remoteUrl);
-  const host = canonicalHostFromUrl(input.remoteUrl);
+  const safeRemoteUrl = sanitizeRemoteUrlForIdentity(input.remoteUrl);
+  const normalizedKey = normalizeGitRemoteUrl(safeRemoteUrl);
+  const sourceControlProvider = detectSourceControlProviderFromGitRemoteUrl(safeRemoteUrl);
+  const host = input.refined?.host ?? canonicalHostFromUrl(safeRemoteUrl);
   const provider =
-    sourceControlProvider?.kind === "unknown" && input.refinedProvider
-      ? input.refinedProvider
+    sourceControlProvider?.kind === "unknown" && input.refined
+      ? input.refined.provider
       : sourceControlProvider?.kind;
-  const repositoryPath = canonicalKey.split("/").slice(1).join("/");
+  const repositoryPath = normalizedKey.split("/").slice(1).join("/");
+  const canonicalKey =
+    provider === "gitea" && host && host.includes(":") && repositoryPath.length > 0
+      ? `${host}/${repositoryPath}`
+      : normalizedKey;
   const repositoryPathSegments = repositoryPath.split("/").filter((segment) => segment.length > 0);
   const [owner] = repositoryPathSegments;
   const repositoryName = repositoryPathSegments.at(-1);
@@ -170,7 +225,7 @@ function buildRepositoryIdentity(input: {
     locator: {
       source: "git-remote",
       remoteName: input.remoteName,
-      remoteUrl: input.remoteUrl,
+      remoteUrl: safeRemoteUrl,
     },
     rootPath: input.rootPath,
     ...(repositoryPath ? { displayName: repositoryPath } : {}),
@@ -348,13 +403,22 @@ const resolveRepositoryIdentityFromCacheKey = Effect.fn("resolveRepositoryIdenti
 
     const detected = detectSourceControlProviderFromGitRemoteUrl(remote.remoteUrl);
     const host = canonicalHostFromUrl(remote.remoteUrl);
-    let refinedProvider: SourceControlProviderKind | null = null;
-    if (detected?.kind === "unknown" && host !== null) {
+    let refined: RefinedRemoteProvider | null = null;
+    if (host !== null && (detected?.kind === "unknown" || detected?.kind === "gitea")) {
       const inventory = yield* getAuthHostInventory;
-      refinedProvider = refineProviderKindFromAuthInventory(host, inventory);
+      if (detected?.kind === "unknown") {
+        refined = refineProviderFromAuthInventory(remote.remoteUrl, host, inventory);
+      } else {
+        // Even for heuristic Gitea/Forgejo hostnames (e.g. ssh://git@forgejo.local:2222/...),
+        // carry the exact configured HTTPS authority when uniquely matched.
+        const matchedGitea = matchConfiguredGiteaHost(remote.remoteUrl, inventory.giteaHosts);
+        if (matchedGitea !== null) {
+          refined = { provider: "gitea", host: matchedGitea.host };
+        }
+      }
     }
 
-    return buildRepositoryIdentity({ ...remote, rootPath: cacheKey, refinedProvider });
+    return buildRepositoryIdentity({ ...remote, rootPath: cacheKey, refined });
   },
 );
 
@@ -377,6 +441,7 @@ const resolveRepositoryIdentityFromCacheKey = Effect.fn("resolveRepositoryIdenti
 export const makeRepositoryIdentityResolver = Effect.fn("makeRepositoryIdentityResolver")(
   function* (options: RepositoryIdentityResolverOptions = {}) {
     const processRunner = yield* ProcessRunner.ProcessRunner;
+    const secretStore = yield* Effect.serviceOption(ServerSecretStore);
     const checks = yield* makeRepositoryRootChecks();
     const capacity = options.cacheCapacity ?? DEFAULT_REPOSITORY_IDENTITY_CACHE_CAPACITY;
 
@@ -399,7 +464,7 @@ export const makeRepositoryIdentityResolver = Effect.fn("makeRepositoryIdentityR
 
     const authHostInventoryCache = yield* Cache.makeWith<string, AuthenticatedHostInventory>(
       () =>
-        probeAuthenticatedHostInventory().pipe(
+        probeAuthenticatedHostInventory(secretStore).pipe(
           Effect.provideService(ProcessRunner.ProcessRunner, processRunner),
         ),
       {

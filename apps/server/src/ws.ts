@@ -245,6 +245,7 @@ import { sessionKeyThreadId } from "@threadlines/shared/threadParticipants";
 import { SourceControlRepositoryService } from "./sourceControl/SourceControlRepositoryService.ts";
 import * as AzureDevOpsCli from "./sourceControl/AzureDevOpsCli.ts";
 import * as BitbucketApi from "./sourceControl/BitbucketApi.ts";
+import * as GiteaApi from "./sourceControl/GiteaApi.ts";
 import * as GitHubCli from "./sourceControl/GitHubCli.ts";
 import * as GitLabCli from "./sourceControl/GitLabCli.ts";
 import * as SourceControlProviderRegistry from "./sourceControl/SourceControlProviderRegistry.ts";
@@ -1677,6 +1678,7 @@ const makeCoreRpcLayer = (
       const githubAuth = yield* GitHubAuth.GitHubAuth;
       const gitlabAuth = yield* GitLabAuth.GitLabAuth;
       const bitbucketApi = yield* BitbucketApi.BitbucketApi;
+      const giteaApi = yield* GiteaApi.GiteaApi;
       const sourceControlAuthEvents = yield* Effect.serviceOption(SourceControlAuthEvents);
       const sourceControlProviderRegistry = yield* Effect.serviceOption(
         SourceControlProviderRegistry.SourceControlProviderRegistry,
@@ -2767,10 +2769,17 @@ const makeCoreRpcLayer = (
                   ...(input.host !== undefined ? { host: input.host } : {}),
                   token: input.token,
                 })
-              : gitlabAuth.signInWithToken({
-                  ...(input.host !== undefined ? { host: input.host } : {}),
-                  token: input.token,
-                }),
+              : input.provider === "gitlab"
+                ? gitlabAuth.signInWithToken({
+                    ...(input.host !== undefined ? { host: input.host } : {}),
+                    token: input.token,
+                  })
+                : giteaApi
+                    .signInWithToken({
+                      ...(input.host !== undefined ? { host: input.host } : {}),
+                      token: input.token,
+                    })
+                    .pipe(Effect.tap(() => invalidateSourceControlAuthCaches)),
             { "rpc.aggregate": "server" },
           ),
         [WS_METHODS.serverSignOutSourceControlHost]: (input) =>
@@ -2781,9 +2790,15 @@ const makeCoreRpcLayer = (
                   host: input.host,
                   ...(input.account !== undefined ? { account: input.account } : {}),
                 })
-              : gitlabAuth.signOut({
-                  host: input.host,
-                }),
+              : input.provider === "gitlab"
+                ? gitlabAuth.signOut({
+                    host: input.host,
+                  })
+                : giteaApi
+                    .signOut({
+                      host: input.host,
+                    })
+                    .pipe(Effect.tap(() => invalidateSourceControlAuthCaches)),
             { "rpc.aggregate": "server" },
           ),
         [WS_METHODS.serverSaveBitbucketCredentials]: (input) =>
@@ -4686,6 +4701,12 @@ export const websocketRpcRouteLayer = Layer.unwrap(
                         Layer.provide(Layer.succeed(ServerSecretStore, secretStoreOption.value)),
                       )
                     : BitbucketApi.layer.pipe(Layer.provide(vcsLayer));
+                  const giteaLayer = Option.isSome(secretStoreOption)
+                    ? GiteaApi.layer.pipe(
+                        Layer.provide(vcsLayer),
+                        Layer.provide(Layer.succeed(ServerSecretStore, secretStoreOption.value)),
+                      )
+                    : GiteaApi.layer.pipe(Layer.provide(vcsLayer));
                   const discoveryLayer = SourceControlDiscoveryLayer.layer.pipe(
                     Layer.provide(
                       SourceControlProviderRegistry.layer.pipe(
@@ -4693,6 +4714,7 @@ export const websocketRpcRouteLayer = Layer.unwrap(
                           Layer.mergeAll(
                             AzureDevOpsCli.layer,
                             bitbucketLayer,
+                            giteaLayer,
                             GitHubCli.layer,
                             GitLabCli.layer,
                           ),
@@ -4706,7 +4728,7 @@ export const websocketRpcRouteLayer = Layer.unwrap(
                     Layer.provide(VcsProcess.layer),
                     Layer.provide(Layer.succeed(ServerSettingsService, serverSettings)),
                   );
-                  return Layer.mergeAll(discoveryLayer, bitbucketLayer).pipe(
+                  return Layer.mergeAll(discoveryLayer, bitbucketLayer, giteaLayer).pipe(
                     Layer.provide(VcsProcess.layer),
                   );
                 })(),

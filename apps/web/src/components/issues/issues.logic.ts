@@ -484,6 +484,7 @@ export const ISSUE_PROVIDER_LABELS: Readonly<Record<IssueProviderKind, string>> 
   gitlab: "GitLab",
   "azure-devops": "Azure DevOps",
   bitbucket: "Bitbucket",
+  gitea: "Gitea / Forgejo",
   jira: "Jira Cloud",
   unknown: "Unknown",
 };

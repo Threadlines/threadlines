@@ -1205,6 +1205,8 @@ export function parseCommitWebUrlFromRemoteUrl(url: string | null, sha: string):
       return pathSegments.length >= 2 ? `${repositoryWebUrl}/-/commit/${trimmedSha}` : null;
     case "bitbucket":
       return pathSegments.length === 2 ? `${repositoryWebUrl}/commits/${trimmedSha}` : null;
+    case "gitea":
+      return pathSegments.length === 2 ? `${repositoryWebUrl}/commit/${trimmedSha}` : null;
     case "azure-devops": {
       const gitSegmentIndex = pathSegments.findIndex((segment) => segment.toLowerCase() === "_git");
       const minGitSegmentIndex = parsedUrl.hostname.toLowerCase().endsWith(".visualstudio.com")

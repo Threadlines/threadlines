@@ -28,6 +28,7 @@ export const IssueProviderKind = Schema.Literals([
   "gitlab",
   "azure-devops",
   "bitbucket",
+  "gitea",
   "jira",
   "unknown",
 ]);

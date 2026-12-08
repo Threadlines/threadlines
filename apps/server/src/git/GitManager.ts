@@ -126,6 +126,7 @@ export interface GitManagerShape {
   readonly invalidateLocalStatus: (cwd: string) => Effect.Effect<void, never>;
   readonly invalidateRemoteStatus: (cwd: string) => Effect.Effect<void, never>;
   readonly invalidateStatus: (cwd: string) => Effect.Effect<void, never>;
+  readonly invalidateAuthCaches?: Effect.Effect<void, never>;
   readonly resolvePullRequest: (
     input: GitPullRequestRefInput,
   ) => Effect.Effect<GitResolvePullRequestResult, GitManagerServiceError>;
@@ -891,6 +892,69 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
       ),
     );
 
+  const resolvePullRequestBaseRemoteName = Effect.fn("resolvePullRequestBaseRemoteName")(function* (
+    cwd: string,
+    pullRequest: Pick<ResolvedPullRequest, "url">,
+  ) {
+    const config = yield* gitCore
+      .readConfigSnapshot(cwd)
+      .pipe(Effect.catch(() => Effect.succeed(parseGitConfigList(""))));
+    const prUrl = pullRequest.url.trim();
+    const prRef = (() => {
+      try {
+        const parsed = new URL(prUrl);
+        const host = parsed.host.toLowerCase();
+        const hostname = parsed.hostname.toLowerCase();
+        const match = /^\/([^/]+)\/([^/]+)\/(?:pull|pulls|pull-requests)\/\d+/iu.exec(
+          parsed.pathname,
+        );
+        if (!match?.[1] || !match[2]) return null;
+        return {
+          host,
+          hostname,
+          ownerRepo:
+            `${decodeURIComponent(match[1])}/${decodeURIComponent(match[2])}`.toLowerCase(),
+        };
+      } catch {
+        return null;
+      }
+    })();
+
+    if (prRef !== null) {
+      for (const remoteName of config.remoteNames) {
+        const remoteUrl = config.get(`remote.${remoteName}.url`);
+        if (!remoteUrl) continue;
+        const endpoint = parseGitRemoteEndpoint(remoteUrl);
+        if (endpoint === null) continue;
+        const repoPath = endpoint.path
+          .trim()
+          .replace(/^\/+/u, "")
+          .replace(/\/+$/u, "")
+          .replace(/\.git$/iu, "")
+          .toLowerCase();
+        if (repoPath !== prRef.ownerRepo) continue;
+        if (/^https?:\/\//iu.test(remoteUrl.trim())) {
+          try {
+            if (new URL(remoteUrl.trim()).host.toLowerCase() === prRef.host) {
+              return remoteName;
+            }
+          } catch {
+            // Ignore malformed URL.
+          }
+          continue;
+        }
+        if (endpoint.host.trim().toLowerCase() === prRef.hostname) {
+          return remoteName;
+        }
+      }
+    }
+
+    return yield* sourceControlProviders.resolveHandle({ cwd }).pipe(
+      Effect.map((handle) => handle.context?.remoteName),
+      Effect.catch(() => Effect.succeed(undefined)),
+    );
+  });
+
   const materializePullRequestHeadBranchBase = Effect.fn("materializePullRequestHeadBranch")(
     function* (
       cwd: string,
@@ -900,10 +964,12 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
       const repositoryNameWithOwner = resolveHeadRepositoryNameWithOwner(pullRequest) ?? "";
 
       if (repositoryNameWithOwner.length === 0) {
+        const baseRemoteName = yield* resolvePullRequestBaseRemoteName(cwd, pullRequest);
         yield* gitCore.fetchPullRequestBranch({
           cwd,
           prNumber: pullRequest.number,
           branch: localBranch,
+          ...(baseRemoteName ? { remoteName: baseRemoteName } : {}),
         });
         return;
       }
@@ -946,10 +1012,16 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
   ) =>
     materializePullRequestHeadBranchBase(cwd, pullRequest, localBranch).pipe(
       Effect.catch(() =>
-        gitCore.fetchPullRequestBranch({
-          cwd,
-          prNumber: pullRequest.number,
-          branch: localBranch,
+        Effect.gen(function* () {
+          // Match the PR's base repository URL against configured remotes first
+          // so fork checkouts (origin=fork, upstream=base) never fetch the fork's PR ref.
+          const baseRemoteName = yield* resolvePullRequestBaseRemoteName(cwd, pullRequest);
+          yield* gitCore.fetchPullRequestBranch({
+            cwd,
+            prNumber: pullRequest.number,
+            branch: localBranch,
+            ...(baseRemoteName ? { remoteName: baseRemoteName } : {}),
+          });
         }),
       ),
     );
@@ -1335,6 +1407,7 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
     config: GitConfigSnapshot,
     remoteName: string | null,
     allowAnyHost = false,
+    allowTwoSegmentOwnerRepo = false,
   ) {
     if (!remoteName) {
       return {
@@ -1344,7 +1417,13 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
     }
 
     const remoteUrl = config.get(`remote.${remoteName}.url`);
-    if (remoteUrl && detectSourceControlProviderFromRemoteUrl(remoteUrl)?.kind === "bitbucket") {
+    const detectedKind = remoteUrl
+      ? detectSourceControlProviderFromRemoteUrl(remoteUrl)?.kind
+      : undefined;
+    if (
+      remoteUrl &&
+      (detectedKind === "bitbucket" || detectedKind === "gitea" || allowTwoSegmentOwnerRepo)
+    ) {
       const endpoint = parseGitRemoteEndpoint(remoteUrl);
       const normalizedPath =
         endpoint?.path
@@ -1461,10 +1540,16 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
           }
         : null;
     const baseIsGitHub = baseDetectedProvider?.kind === "github";
+    const baseIsGitea = baseDetectedProvider?.kind === "gitea";
     const baseHost = baseRemoteUrl ? canonicalHostFromUrl(baseRemoteUrl) : null;
     const pushRemoteUrl = remoteName ? config.get(`remote.${remoteName}.url`) : null;
     const pushSharesGitHubHost =
       baseIsGitHub &&
+      baseHost !== null &&
+      pushRemoteUrl !== null &&
+      canonicalHostFromUrl(pushRemoteUrl) === baseHost;
+    const pushSharesGiteaHost =
+      baseIsGitea &&
       baseHost !== null &&
       pushRemoteUrl !== null &&
       canonicalHostFromUrl(pushRemoteUrl) === baseHost;
@@ -1473,11 +1558,18 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
       config,
       baseRemoteName,
       baseIsGitHub,
+      baseIsGitea,
     );
     const remoteRepository =
       remoteName === baseRemoteName
         ? baseRepository
-        : yield* resolveRemoteRepositoryContext(cwd, config, remoteName, pushSharesGitHubHost);
+        : yield* resolveRemoteRepositoryContext(
+            cwd,
+            config,
+            remoteName,
+            pushSharesGitHubHost,
+            pushSharesGiteaHost,
+          );
 
     const isCrossRepository =
       remoteRepository.repositoryNameWithOwner !== null &&
@@ -1548,7 +1640,7 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
     const provider = yield* sourceControlProviderForContext(cwd, headContext.targetContext);
     for (const headSelector of headContext.headSelectors) {
       const source =
-        provider.kind === "bitbucket"
+        provider.kind === "bitbucket" || provider.kind === "gitea"
           ? bitbucketSourceSelector(headContext.headRepositoryNameWithOwner, headSelector)
           : undefined;
       const pullRequests = yield* provider.listChangeRequests({
@@ -1670,7 +1762,7 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
 
     for (const headSelector of headContext.headSelectors) {
       const source =
-        provider.kind === "bitbucket"
+        provider.kind === "bitbucket" || provider.kind === "gitea"
           ? bitbucketSourceSelector(headContext.headRepositoryNameWithOwner, headSelector)
           : undefined;
       const pullRequests = yield* pullRequestObservations
@@ -2404,11 +2496,19 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
       phase: "pr",
       label: `Creating ${terms.singular}...`,
     });
+    const createSource =
+      provider.kind === "bitbucket" || provider.kind === "gitea"
+        ? bitbucketSourceSelector(
+            headContext.headRepositoryNameWithOwner,
+            headContext.preferredHeadSelector,
+          )
+        : undefined;
     yield* provider
       .createChangeRequest({
         cwd,
         baseRefName: baseBranch,
         headSelector: headContext.preferredHeadSelector,
+        ...(createSource ? { source: createSource } : {}),
         title: prTitle,
         bodyFile,
         ...(overrides?.draft !== undefined ? { draft: overrides.draft } : {}),
@@ -2474,10 +2574,17 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
       headContext.targetContext?.remoteUrl ??
       config.get(`remote.${headContext.pullRemoteName ?? "origin"}.url`) ??
       config.get("remote.origin.url");
-    const providerInfo =
+    const detectedProviderInfo =
       headContext.targetContext?.provider ??
       (targetRemoteUrl ? detectSourceControlProviderFromGitRemoteUrl(targetRemoteUrl) : null) ??
       hosting.provider;
+    const providerInfo =
+      detectedProviderInfo && detectedProviderInfo.kind !== "unknown"
+        ? detectedProviderInfo
+        : ((yield* sourceControlProviders.resolveHandle({ cwd: input.cwd }).pipe(
+            Effect.map((handle) => handle.context?.provider ?? null),
+            Effect.catch(() => Effect.succeed(null)),
+          )) ?? detectedProviderInfo);
     const providerKind = providerInfo?.kind ?? "unknown";
     const repository = resolveRepositoryDisplayName(targetRemoteUrl);
 
@@ -3332,6 +3439,10 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
     invalidateLocalStatus,
     invalidateRemoteStatus,
     invalidateStatus,
+    invalidateAuthCaches: Effect.all([
+      Ref.set(lastKnownPrByCwdRef, new Map()),
+      Cache.invalidateAll(remoteStatusResultCache),
+    ]).pipe(Effect.asVoid),
     resolvePullRequest,
     preparePullRequestThread,
     runStackedAction,

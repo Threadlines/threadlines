@@ -7189,7 +7189,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
 
   const fetchPullRequestBranch: GitVcsDriver.GitVcsDriverShape["fetchPullRequestBranch"] =
     Effect.fn("fetchPullRequestBranch")(function* (input) {
-      const remoteName = yield* resolvePrimaryRemoteName(input.cwd);
+      const remoteName = input.remoteName ?? (yield* resolvePrimaryRemoteName(input.cwd));
       yield* withGitMutationPermitForCwd(
         input.cwd,
         executeGit(

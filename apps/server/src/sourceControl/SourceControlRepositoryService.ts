@@ -21,7 +21,7 @@ import {
   type SourceControlRepositoryInfo,
   type SourceControlRepositoryLookupInput,
 } from "@threadlines/contracts";
-import { deriveRepositoryDirectoryName } from "@threadlines/shared/git";
+import { deriveRepositoryDirectoryName, parseGitRemoteEndpoint } from "@threadlines/shared/git";
 import {
   canonicalSourceControlHost,
   defaultSourceControlHost,
@@ -220,7 +220,57 @@ export const make = Effect.fn("makeSourceControlRepositoryService")(function* ()
     readonly host: string | undefined;
   }): Effect.Effect<string | undefined, SourceControlRepositoryError> =>
     Effect.gen(function* () {
+      const readAllowedHosts = Effect.gen(function* () {
+        const discovered = yield* providers.discover.pipe(
+          Effect.map((items) => items.find((item) => item.kind === input.provider) ?? null),
+          Effect.catch(() => Effect.succeed(null)),
+        );
+        const allowedHosts = new Set<string>();
+        const normalizeAccountHost = (raw: string): string | null =>
+          input.provider === "gitea"
+            ? normalizeSourceControlAuthHost(raw)
+            : canonicalSourceControlHost(raw);
+        if (discovered !== null) {
+          if (discovered.auth.status === "authenticated" && Option.isSome(discovered.auth.host)) {
+            const singleHost = normalizeAccountHost(discovered.auth.host.value);
+            if (singleHost !== null) {
+              allowedHosts.add(singleHost);
+            }
+          }
+          for (const account of discovered.auth.accounts ?? []) {
+            if (account.status !== "authenticated") {
+              continue;
+            }
+            const accountHost = normalizeAccountHost(account.host);
+            if (accountHost !== null) {
+              allowedHosts.add(accountHost);
+            }
+          }
+        }
+        return allowedHosts;
+      });
+
       if (input.host === undefined) {
+        if (input.provider === "gitea") {
+          const allowedHosts = yield* readAllowedHosts;
+          if (allowedHosts.size === 1) {
+            return [...allowedHosts][0];
+          }
+          if (allowedHosts.size === 0) {
+            return yield* repositoryError({
+              operation: input.operation,
+              provider: input.provider,
+              detail:
+                "No Gitea or Forgejo host is authenticated on this server. Sign in from Source Control settings first.",
+            });
+          }
+          return yield* repositoryError({
+            operation: input.operation,
+            provider: input.provider,
+            detail:
+              "Multiple Gitea / Forgejo hosts are signed in. Select a target host before continuing.",
+          });
+        }
         return undefined;
       }
       const normalized = normalizeSourceControlAuthHost(input.host);
@@ -235,28 +285,7 @@ export const make = Effect.fn("makeSourceControlRepositoryService")(function* ()
       if (defaultHost !== null && normalized === defaultHost) {
         return normalized;
       }
-      const discovered = yield* providers.discover.pipe(
-        Effect.map((items) => items.find((item) => item.kind === input.provider) ?? null),
-        Effect.catch(() => Effect.succeed(null)),
-      );
-      const allowedHosts = new Set<string>();
-      if (discovered !== null) {
-        if (discovered.auth.status === "authenticated" && Option.isSome(discovered.auth.host)) {
-          const singleHost = canonicalSourceControlHost(discovered.auth.host.value);
-          if (singleHost !== null) {
-            allowedHosts.add(singleHost);
-          }
-        }
-        for (const account of discovered.auth.accounts ?? []) {
-          if (account.status !== "authenticated") {
-            continue;
-          }
-          const accountHost = canonicalSourceControlHost(account.host);
-          if (accountHost !== null) {
-            allowedHosts.add(accountHost);
-          }
-        }
-      }
+      const allowedHosts = yield* readAllowedHosts;
       if (allowedHosts.has(normalized)) {
         return normalized;
       }
@@ -285,7 +314,11 @@ export const make = Effect.fn("makeSourceControlRepositoryService")(function* ()
         detail: "Enter a valid repository path without a URL scheme or leading dash.",
       });
     }
-    if (input.provider === "github" || input.provider === "bitbucket") {
+    if (
+      input.provider === "github" ||
+      input.provider === "bitbucket" ||
+      input.provider === "gitea"
+    ) {
       const segments = trimmed.split("/");
       if (
         segments.length !== 2 ||
@@ -300,7 +333,9 @@ export const make = Effect.fn("makeSourceControlRepositoryService")(function* ()
           detail:
             input.provider === "github"
               ? "Enter a GitHub repository as owner/repo."
-              : "Enter a Bitbucket repository as workspace/repo.",
+              : input.provider === "gitea"
+                ? "Enter a Gitea / Forgejo repository as owner/repo."
+                : "Enter a Bitbucket repository as workspace/repo.",
         });
       }
     }
@@ -480,6 +515,44 @@ export const make = Effect.fn("makeSourceControlRepositoryService")(function* ()
       });
     }
 
+    if (input.provider === "gitea" && !input.repository) {
+      const authorizedHost = yield* ensureAuthorizedHost({
+        operation: "cloneRepository",
+        provider: "gitea",
+        host: input.host,
+      });
+      if (authorizedHost !== undefined) {
+        const endpoint = parseGitRemoteEndpoint(remoteUrl);
+        if (endpoint === null) {
+          return yield* repositoryError({
+            operation: "cloneRepository",
+            provider: "gitea",
+            detail: "Invalid Gitea / Forgejo clone URL.",
+          });
+        }
+        let remoteMatchesHost = false;
+        if (/^https?:\/\//iu.test(remoteUrl)) {
+          try {
+            remoteMatchesHost =
+              normalizeSourceControlAuthHost(new URL(remoteUrl).host) === authorizedHost;
+          } catch {
+            remoteMatchesHost = false;
+          }
+        } else {
+          const sshHostname = endpoint.host.trim().toLowerCase().replace(/:\d+$/u, "");
+          const authorizedHostname = authorizedHost.replace(/:\d+$/u, "");
+          remoteMatchesHost = sshHostname === authorizedHostname;
+        }
+        if (!remoteMatchesHost) {
+          return yield* repositoryError({
+            operation: "cloneRepository",
+            provider: "gitea",
+            detail: `Clone URL does not match authorized Gitea / Forgejo host "${authorizedHost}".`,
+          });
+        }
+      }
+    }
+
     yield* git.execute({
       operation: "SourceControlRepositoryService.cloneRepository",
       cwd: preparedDestination.parentPath,
@@ -501,6 +574,19 @@ export const make = Effect.fn("makeSourceControlRepositoryService")(function* ()
         operation: "publishRepository",
         provider: input.provider,
       });
+      const authorizedHost = yield* ensureAuthorizedHost({
+        operation: "publishRepository",
+        provider: providerKind,
+        host: input.host,
+      });
+      const validatedRepository =
+        providerKind === "gitea"
+          ? yield* ensureValidLookupRepository({
+              operation: "publishRepository",
+              provider: providerKind,
+              repository: input.repository,
+            })
+          : input.repository.trim();
       const provider = yield* providers.get(providerKind);
       const localDetails = yield* git
         .statusDetails(input.cwd)
@@ -517,13 +603,15 @@ export const make = Effect.fn("makeSourceControlRepositoryService")(function* ()
         );
       const urls = yield* provider.createRepository({
         cwd: input.cwd,
-        repository: input.repository.trim(),
+        ...(authorizedHost !== undefined ? { host: authorizedHost } : {}),
+        repository: validatedRepository,
         visibility: input.visibility,
         ...(input.description ? { description: input.description.trim() } : {}),
         ...(input.team ? { team: input.team.trim() } : {}),
       });
       const effectiveProtocol = yield* resolveEffectiveProtocol({
         provider: providerKind,
+        ...(authorizedHost !== undefined ? { host: authorizedHost } : {}),
         requestedProtocol: input.protocol,
       });
       const remoteUrl = selectRemoteUrl(urls, effectiveProtocol);

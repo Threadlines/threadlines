@@ -14,6 +14,7 @@ import {
   findAzureDevOpsPullRequestUrls,
   findBitbucketPullRequestUrls,
   findChangeRequestUrls,
+  findGiteaPullRequestUrls,
   findGitLabMergeRequestUrls,
   findPullRequestUrls,
   getChangeRequestTerminologyForKind,
@@ -25,6 +26,7 @@ import {
   parseAzureDevOpsPullRequestUrlRepository,
   parseBitbucketPullRequestUrl,
   parseChangeRequestUrl,
+  parseGiteaPullRequestUrl,
   parseGitLabMergeRequestUrl,
   parsePullRequestUrl,
   pullRequestIdentityKey,
@@ -783,6 +785,76 @@ describe("Azure DevOps pull request URL parsing and canonical identity", () => {
       ["github", 5],
       ["azure-devops", 12],
       ["azure-devops", 19],
+    ]);
+  });
+});
+
+describe("Gitea, Forgejo, and Codeberg support", () => {
+  it("detects Codeberg, Forgejo, and Gitea remotes and leaves default host unset", () => {
+    expect(defaultSourceControlHost("gitea")).toBeNull();
+    expect(
+      detectSourceControlProviderFromRemoteUrl("https://codeberg.org/alice/widget.git"),
+    ).toEqual({
+      kind: "gitea",
+      name: "Codeberg",
+      baseUrl: "https://codeberg.org",
+    });
+    expect(
+      detectSourceControlProviderFromRemoteUrl("git@forgejo.example.org:team/service.git"),
+    ).toEqual({
+      kind: "gitea",
+      name: "Forgejo",
+      baseUrl: "https://forgejo.example.org",
+    });
+    expect(
+      detectSourceControlProviderFromRemoteUrl("https://gitea.corp.internal:8443/team/app.git"),
+    ).toEqual({
+      kind: "gitea",
+      name: "Gitea",
+      baseUrl: "https://gitea.corp.internal:8443",
+    });
+  });
+
+  it("parses and finds Gitea/Forgejo PR URLs with exact HTTPS authority matching", () => {
+    expect(parseGiteaPullRequestUrl("https://codeberg.org/alice/widget/pulls/14/files")).toEqual({
+      host: "codeberg.org",
+      repository: "alice/widget",
+      number: 14,
+    });
+    expect(parseGiteaPullRequestUrl("https://git.corp.internal:8443/team/app/pulls/9")).toBeNull();
+    expect(
+      parseGiteaPullRequestUrl("https://git.corp.internal:8443/team/app/pulls/9", {
+        allowedHosts: new Set(["git.corp.internal:8443"]),
+      }),
+    ).toEqual({
+      host: "git.corp.internal:8443",
+      repository: "team/app",
+      number: 9,
+    });
+    expect(parseChangeRequestUrl("https://forgejo.example.org/team/app/pulls/22")).toEqual({
+      provider: "gitea",
+      host: "forgejo.example.org",
+      repository: "team/app",
+      number: 22,
+    });
+
+    const prose = [
+      "See https://codeberg.org/alice/widget/pulls/14 and https://codeberg.org/alice/widget/pulls/14/commits.",
+      "Custom: https://git.corp.internal:8443/team/app/pulls/9.",
+    ].join("\n");
+    expect(
+      findGiteaPullRequestUrls(prose, { allowedHosts: new Set(["git.corp.internal:8443"]) }),
+    ).toEqual([
+      { host: "codeberg.org", repository: "alice/widget", number: 14 },
+      { host: "git.corp.internal:8443", repository: "team/app", number: 9 },
+    ]);
+    expect(
+      findChangeRequestUrls(prose, {
+        allowedHosts: new Set(["git.corp.internal:8443"]),
+      }).map((entry) => [entry.provider, entry.host, entry.number]),
+    ).toEqual([
+      ["gitea", "codeberg.org", 14],
+      ["gitea", "git.corp.internal:8443", 9],
     ]);
   });
 });
