@@ -1203,11 +1203,11 @@ function sanitizeTerminalHistoryChunk(
   return result(null);
 }
 
-function legacySafeThreadId(threadId: string): string {
+export function legacySafeThreadId(threadId: string): string {
   return threadId.replace(/[^a-zA-Z0-9._-]/g, "_");
 }
 
-function toSafeThreadId(threadId: string): string {
+export function toSafeThreadId(threadId: string): string {
   return `terminal_${Base64Url.encode(threadId)}`;
 }
 
@@ -1636,7 +1636,7 @@ const decodeTerminalCatalogFile = Schema.decodeUnknownEffect(
   Schema.fromJsonString(TerminalCatalogFile),
 );
 
-const CATALOG_FILE_SUFFIX = ".tabs.json";
+export const CATALOG_FILE_SUFFIX = ".tabs.json";
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function decodeSafeId(encoded: string): string | null {

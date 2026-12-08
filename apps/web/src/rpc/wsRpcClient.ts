@@ -702,6 +702,12 @@ export interface WsRpcClient {
     readonly getArchivedShellSnapshot: RpcUnaryNoArgMethod<
       typeof ORCHESTRATION_WS_METHODS.getArchivedShellSnapshot
     >;
+    readonly estimateThreadStorage: RpcUnaryMethod<
+      typeof ORCHESTRATION_WS_METHODS.estimateThreadStorage
+    >;
+    readonly measureDeletedThreadRecovery: RpcUnaryMethod<
+      typeof ORCHESTRATION_WS_METHODS.measureDeletedThreadRecovery
+    >;
     readonly subscribeShell: RpcStreamMethod<typeof ORCHESTRATION_WS_METHODS.subscribeShell>;
     readonly subscribeThread: RpcInputStreamMethod<typeof ORCHESTRATION_WS_METHODS.subscribeThread>;
   };
@@ -1815,6 +1821,14 @@ export function createWsRpcClient(transport: WsTransport): WsRpcClient {
       getArchivedShellSnapshot: () =>
         transport.request((client) =>
           client[ORCHESTRATION_WS_METHODS.getArchivedShellSnapshot]({}),
+        ),
+      estimateThreadStorage: (input) =>
+        transport.request((client) =>
+          client[ORCHESTRATION_WS_METHODS.estimateThreadStorage](input),
+        ),
+      measureDeletedThreadRecovery: (input) =>
+        transport.request((client) =>
+          client[ORCHESTRATION_WS_METHODS.measureDeletedThreadRecovery](input),
         ),
       subscribeShell: (listener, options) =>
         transport.subscribe(

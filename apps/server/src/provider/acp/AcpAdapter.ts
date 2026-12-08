@@ -7125,6 +7125,26 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
             },
           }
         : {}),
+      ...(descriptor.measureStoredSession
+        ? {
+            measureStoredSession: ({
+              resumeCursor,
+              protectedCursors,
+            }: {
+              readonly resumeCursor: unknown;
+              readonly protectedCursors: ReadonlyArray<unknown>;
+            }) => {
+              const parsed = parseAcpResumeCursor(resumeCursor);
+              if (parsed === undefined) return Effect.succeed([]);
+              const protectedIds = new Set<string>();
+              for (const cursor of protectedCursors) {
+                const other = parseAcpResumeCursor(cursor);
+                if (other !== undefined) protectedIds.add(other.sessionId);
+              }
+              return descriptor.measureStoredSession!(parsed.sessionId, protectedIds);
+            },
+          }
+        : {}),
       streamEvents: Stream.fromPubSub(runtimeEventPubSub),
     } satisfies AcpAdapterShape;
   });

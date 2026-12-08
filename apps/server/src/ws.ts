@@ -27,6 +27,7 @@ import {
   type GitActionProgressEvent,
   type GitManagerServiceError,
   OrchestrationDispatchCommandError,
+  OrchestrationEstimateThreadStorageError,
   type OrchestrationEvent,
   type OrchestrationShellStreamEvent,
   type ServerConfigStreamEvent,
@@ -122,6 +123,7 @@ import { AgentSettingsChanges } from "./settingsChanges/AgentSettingsChanges.ts"
 import { AgentSecretRequests } from "./secrets/AgentSecretRequests.ts";
 import { ThreadBootstrap } from "./orchestration/Services/ThreadBootstrap.ts";
 import { ThreadSearch } from "./orchestration/Services/ThreadSearch.ts";
+import { ThreadStorageEstimator } from "./orchestration/Services/ThreadStorageEstimator.ts";
 import { UsageService } from "./usage/UsageService.ts";
 import {
   observeRpcEffect,
@@ -1624,6 +1626,7 @@ const makeCoreRpcLayer = (
       const agentSettingsChanges = yield* AgentSettingsChanges;
       const agentSecretRequests = yield* AgentSecretRequests;
       const threadSearch = yield* ThreadSearch;
+      const threadStorageEstimatorOption = yield* Effect.serviceOption(ThreadStorageEstimator);
       const usage = yield* UsageService;
       const orchestrationEngine = yield* OrchestrationEngineService;
       const threadBootstrap = yield* ThreadBootstrap;
@@ -2334,6 +2337,42 @@ const makeCoreRpcLayer = (
                   }),
               ),
             ),
+            { "rpc.aggregate": "orchestration" },
+          ),
+        [ORCHESTRATION_WS_METHODS.estimateThreadStorage]: (input) =>
+          observeRpcEffect(
+            ORCHESTRATION_WS_METHODS.estimateThreadStorage,
+            Option.isSome(threadStorageEstimatorOption)
+              ? threadStorageEstimatorOption.value
+                  .estimateThreadStorage(input)
+                  .pipe(
+                    Effect.tapError((cause) =>
+                      Effect.logError("orchestration thread storage estimate failed", { cause }),
+                    ),
+                  )
+              : Effect.fail(
+                  new OrchestrationEstimateThreadStorageError({
+                    message: "Thread storage estimation is not available on this server",
+                  }),
+                ),
+            { "rpc.aggregate": "orchestration" },
+          ),
+        [ORCHESTRATION_WS_METHODS.measureDeletedThreadRecovery]: (input) =>
+          observeRpcEffect(
+            ORCHESTRATION_WS_METHODS.measureDeletedThreadRecovery,
+            Option.isSome(threadStorageEstimatorOption)
+              ? threadStorageEstimatorOption.value.measureDeletedThreadRecovery(input).pipe(
+                  Effect.tapError((cause) =>
+                    Effect.logError("orchestration deleted thread recovery check failed", {
+                      cause,
+                    }),
+                  ),
+                )
+              : Effect.fail(
+                  new OrchestrationEstimateThreadStorageError({
+                    message: "Thread storage recovery measurement is not available on this server",
+                  }),
+                ),
             { "rpc.aggregate": "orchestration" },
           ),
         [ORCHESTRATION_WS_METHODS.subscribeThread]: (input) =>
@@ -3733,9 +3772,46 @@ const makeCoreRpcLayer = (
             // gone the thread that lived in it has no way back.
             ensureWorktreeRemovable({
               worktreePath: input.path,
-              readThreads: projectionSnapshotQuery
-                .getShellSnapshot()
-                .pipe(Effect.map((snapshot) => snapshot.threads)),
+              failClosed: input.onlyIfUnreferenced === true,
+              readThreads:
+                input.onlyIfUnreferenced === true
+                  ? Effect.all([
+                      projectionSnapshotQuery.getShellSnapshot(),
+                      projectionSnapshotQuery.getArchivedShellSnapshot(),
+                    ]).pipe(
+                      Effect.map(([live, archived]) => {
+                        const projectById = new Map<
+                          string,
+                          { readonly title: string; readonly workspaceRoot: string }
+                        >();
+                        for (const project of [...live.projects, ...archived.projects]) {
+                          projectById.set(project.id, {
+                            title: project.title,
+                            workspaceRoot: project.workspaceRoot,
+                          });
+                        }
+                        const survivingThreads = [...live.threads, ...archived.threads].map(
+                          (thread) => ({
+                            ...thread,
+                            worktreePath:
+                              thread.worktreePath ??
+                              projectById.get(thread.projectId)?.workspaceRoot ??
+                              null,
+                          }),
+                        );
+                        const projectRootGuards = [...projectById.entries()].map(
+                          ([projectId, project]) => ({
+                            id: `project:${projectId}`,
+                            title: project.title,
+                            worktreePath: project.workspaceRoot,
+                          }),
+                        );
+                        return [...survivingThreads, ...projectRootGuards];
+                      }),
+                    )
+                  : projectionSnapshotQuery
+                      .getShellSnapshot()
+                      .pipe(Effect.map((snapshot) => snapshot.threads)),
             }).pipe(
               Effect.andThen(
                 gitWorkflow

@@ -623,6 +623,12 @@ export const VcsRemoveWorktreeInput = Schema.Struct({
    * already shipped, and it is not checked out elsewhere.
    */
   deleteBranchName: Schema.optional(TrimmedNonEmptyStringSchema),
+  /**
+   * When true, the server verifies before removal that neither live nor
+   * archived non-deleted threads reference this worktree, and fails closed if
+   * thread ownership cannot be checked.
+   */
+  onlyIfUnreferenced: Schema.optional(Schema.Boolean),
 });
 export type VcsRemoveWorktreeInput = typeof VcsRemoveWorktreeInput.Type;
 

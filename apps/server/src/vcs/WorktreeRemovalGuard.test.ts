@@ -149,4 +149,20 @@ describe("ensureCheckoutHandoffSafe", () => {
       assert.strictEqual((error as { _tag?: string })?._tag, "VcsWorktreeInUseError");
     }),
   );
+
+  it.effect(
+    "ensureWorktreeRemovable fails closed when failClosed is true and readThreads fails",
+    () =>
+      Effect.gen(function* () {
+        const exit = yield* ensureWorktreeRemovable({
+          worktreePath: "/repo/wt-1",
+          failClosed: true,
+          readThreads: Effect.fail(new TestFailure({ message: "snapshot unavailable" })),
+        }).pipe(Effect.exit);
+
+        assert.isTrue(Exit.isFailure(exit));
+        const error = Exit.isFailure(exit) ? Cause.squash(exit.cause) : null;
+        assert.strictEqual((error as { _tag?: string })?._tag, "VcsWorktreeInUseError");
+      }),
+  );
 });

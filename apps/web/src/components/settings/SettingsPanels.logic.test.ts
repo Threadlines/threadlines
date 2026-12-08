@@ -1,21 +1,27 @@
 import {
   DEFAULT_SERVER_SETTINGS,
+  EnvironmentId,
   ProviderDriverKind,
   ProviderInstanceId,
+  ThreadId,
   type ProviderInstanceConfig,
 } from "@threadlines/contracts";
 import { describe, expect, it } from "vite-plus/test";
 import {
+  aggregateArchivedStorageEstimates,
   buildArchivedThreadBulkDeleteConfirmationMessage,
   buildProviderInstanceUpdatePatch,
   buildRestoreDefaultsConfirmationMessage,
   deriveProviderSettingsRows,
   deriveRetiredProviderSettingsRows,
   filterArchivedThreads,
+  formatArchivedBulkDeleteRecoverySummary,
+  formatArchivedDeleteRowStatus,
   formatArchivedThreadDeleteAgeLabel,
   formatAutoArchiveCandidateSummary,
   formatAutoArchiveDaysLabel,
   formatDiagnosticsDescription,
+  isArchiveChangedRefusalError,
   isArchivedThreadOlderThan,
   parseArchivedThreadDeleteAgeDays,
   parseAutoArchiveDays,
@@ -455,5 +461,105 @@ describe("deriveProviderSettingsRows", () => {
       { id: defaultGrokId, isDefault: false },
       { id: extraGrokId, isDefault: false },
     ]);
+  });
+});
+
+describe("archived bulk delete storage helpers", () => {
+  it("aggregates storage estimates across environments and tracks uncovered computers", () => {
+    const envA = EnvironmentId.make("env-a");
+    const envB = EnvironmentId.make("env-b");
+    const agg = aggregateArchivedStorageEstimates({
+      environments: [
+        {
+          environmentId: envA,
+          environmentName: "MacBook Pro",
+          estimate: {
+            estimateToken: "tok-1",
+            threadCount: 4,
+            fileBytes: 50 * 1024 * 1024,
+            databaseBytes: 12 * 1024 * 1024,
+            databaseBytesPartial: false,
+            databaseAutoReclaimsSpace: false,
+            unmeasuredProviderCount: 1,
+            orphanedWorktrees: [
+              {
+                worktreePath: "/tmp/wt-1",
+                projectCwd: "/tmp/repo",
+                bytes: 2 * 1024 * 1024 * 1024,
+                bytesPartial: true,
+                threadIds: [ThreadId.make("t-1")],
+              },
+            ],
+          },
+        },
+        {
+          environmentId: envB,
+          environmentName: "Mac mini",
+          estimate: null,
+        },
+      ],
+    });
+
+    expect(agg.coveredEnvironmentCount).toBe(1);
+    expect(agg.uncoveredEnvironmentNames).toEqual(["Mac mini"]);
+    expect(agg.anyDatabaseWithoutAutoReclaim).toBe(true);
+    expect(agg.worktreeBytesPartial).toBe(true);
+    expect(agg.orphanedWorktrees).toHaveLength(1);
+    expect(agg.orphanedWorktrees[0]?.environmentName).toBe("MacBook Pro");
+
+    expect(
+      formatArchivedDeleteRowStatus({
+        threadCount: 4,
+        days: 90,
+        isEstimating: false,
+        estimate: agg,
+      }),
+    ).toBe(
+      "4 threads archived for 90+ days. ~50.0 MB files, ~12.0 MB database, 1 orphaned worktree (excludes 1 computer).",
+    );
+  });
+
+  it("formats honest post-delete recovery summaries separating freed disk bytes from queued DB cleanup", () => {
+    const summary = formatArchivedBulkDeleteRecoverySummary({
+      days: 90,
+      recoveries: [
+        {
+          verified: true,
+          freedFileBytes: 40 * 1024 * 1024,
+          pendingFileBytes: 2 * 1024 * 1024,
+          remainingFileBytes: 512 * 1024,
+          clearedDatabaseBytes: 1024 * 1024,
+          queuedDatabaseBytes: 20 * 1024 * 1024,
+          databaseBytesPartial: false,
+          databaseAutoReclaimsSpace: false,
+          removedWorktreeCount: 2,
+          removedWorktreeBytes: 1024 * 1024 * 1024,
+          removedWorktreeBytesPartial: true,
+          removedWorktreeBytesUnknownCount: 0,
+          unmeasuredProviderCount: 1,
+        },
+      ],
+      uncoveredEnvironmentCount: 1,
+      skippedCount: 1,
+      requestedWorktreesRemoved: 2,
+    });
+
+    expect(summary).toContain("Freed ~1.04+ GB on disk (including 2 worktrees).");
+    expect(summary).toContain("Cleared ~1.00 MB in database rows.");
+    expect(summary).toContain(
+      "~20.0 MB of database history queued for cleanup (reused inside state.sqlite until compacted).",
+    );
+    expect(summary).toContain("~2.00 MB of page files queued for cleanup.");
+    expect(summary).toContain("~512.0 KB of files remained on disk.");
+    expect(summary).toContain("Excludes external agent history.");
+    expect(summary).toContain("Excludes 1 computer without storage reporting.");
+    expect(summary).toContain("Skipped 1 thread that changed before deletion.");
+  });
+
+  it("detects archive_changed refusals on direct and nested errors", () => {
+    expect(isArchiveChangedRefusalError({ refusal: "archive_changed" })).toBe(true);
+    expect(isArchiveChangedRefusalError({ cause: { refusal: "archive_changed" } })).toBe(true);
+    expect(isArchiveChangedRefusalError({ refusal: "thread_busy" })).toBe(false);
+    expect(isArchiveChangedRefusalError(new Error("network"))).toBe(false);
   });
 });

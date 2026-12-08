@@ -329,6 +329,10 @@ export interface GitWorktreeEntry {
    * was cut short.
    */
   readonly lockReason?: string;
+  /** True for the repository's main working tree or a bare repository entry. */
+  readonly isMain?: boolean;
+  /** True when git marks the worktree registration as prunable. */
+  readonly prunable?: boolean;
 }
 
 export interface GitVcsDriverShape {

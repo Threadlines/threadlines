@@ -312,11 +312,15 @@ import type {
   CommandRunStartResult,
   ClientOrchestrationCommand,
   OrchestrationGetFullThreadDiffInput,
+  OrchestrationEstimateThreadStorageInput,
+  OrchestrationEstimateThreadStorageResult,
   OrchestrationGetFullThreadDiffResult,
   OrchestrationGetTurnFileInput,
   OrchestrationGetTurnFileResult,
   OrchestrationListProjectMediaInput,
   OrchestrationListProjectMediaResult,
+  OrchestrationMeasureDeletedThreadRecoveryInput,
+  OrchestrationMeasureDeletedThreadRecoveryResult,
   OrchestrationReadChatMediaInput,
   OrchestrationReadChatMediaResult,
   OrchestrationGetRevertPlanInput,
@@ -2759,6 +2763,12 @@ export interface EnvironmentApi {
       input: OrchestrationGetTurnActivitiesInput,
     ) => Promise<OrchestrationGetTurnActivitiesResult>;
     getArchivedShellSnapshot: () => Promise<OrchestrationShellSnapshot>;
+    estimateThreadStorage?: (
+      input: OrchestrationEstimateThreadStorageInput,
+    ) => Promise<OrchestrationEstimateThreadStorageResult>;
+    measureDeletedThreadRecovery?: (
+      input: OrchestrationMeasureDeletedThreadRecoveryInput,
+    ) => Promise<OrchestrationMeasureDeletedThreadRecoveryResult>;
     subscribeShell: (
       callback: (event: OrchestrationShellStreamItem) => void,
       options?: {

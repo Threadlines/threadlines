@@ -225,4 +225,71 @@ describe("decider deletion flows", () => {
 
     expect(normalizeDeleteEvent(forcedResult)).toEqual(normalizeDeleteEvent(sequentialEvents));
   });
+
+  it("enforces expectedArchivedAt on thread.delete with archive_changed refusal", async () => {
+    const readModel = await seedReadModel();
+    const archivedAt = "2026-02-01T00:00:00.000Z";
+    const archivedModel = await Effect.runPromise(
+      projectEvent(readModel, {
+        sequence: 4,
+        eventId: asEventId("evt-thread-archive-1"),
+        aggregateKind: "thread",
+        aggregateId: asThreadId("thread-delete-1"),
+        type: "thread.archived",
+        occurredAt: archivedAt,
+        commandId: asCommandId("cmd-thread-archive-1"),
+        causationEventId: null,
+        correlationId: asCommandId("cmd-thread-archive-1"),
+        metadata: {},
+        payload: {
+          threadId: asThreadId("thread-delete-1"),
+          archivedAt,
+          updatedAt: archivedAt,
+        },
+      }),
+    );
+
+    // Unarchived thread rejects expectedArchivedAt with refusal = "archive_changed".
+    const unarchivedError = await Effect.runPromise(
+      decideOrchestrationCommand({
+        command: {
+          type: "thread.delete",
+          commandId: asCommandId("cmd-del-unarchived"),
+          threadId: asThreadId("thread-delete-1"),
+          expectedArchivedAt: archivedAt,
+        },
+        readModel,
+      }).pipe(Effect.flip),
+    );
+    expect(unarchivedError.refusal).toBe("archive_changed");
+
+    // Re-archived at a different timestamp also rejects.
+    const mismatchError = await Effect.runPromise(
+      decideOrchestrationCommand({
+        command: {
+          type: "thread.delete",
+          commandId: asCommandId("cmd-del-mismatch"),
+          threadId: asThreadId("thread-delete-1"),
+          expectedArchivedAt: "2026-01-15T00:00:00.000Z",
+        },
+        readModel: archivedModel,
+      }).pipe(Effect.flip),
+    );
+    expect(mismatchError.refusal).toBe("archive_changed");
+
+    // Exact archivedAt matches and succeeds.
+    const ok = await Effect.runPromise(
+      decideOrchestrationCommand({
+        command: {
+          type: "thread.delete",
+          commandId: asCommandId("cmd-del-match"),
+          threadId: asThreadId("thread-delete-1"),
+          expectedArchivedAt: archivedAt,
+        },
+        readModel: archivedModel,
+      }),
+    );
+    const events = Array.isArray(ok) ? ok : [ok];
+    expect(events[0]?.type).toBe("thread.deleted");
+  });
 });
