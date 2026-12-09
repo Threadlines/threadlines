@@ -2278,12 +2278,12 @@ function extractOcrText(framePaths: ReadonlyArray<string>): string | null {
   return null;
 }
 
-function assertOcrIsPublishSafe(text: string): void {
+export function assertOcrIsPublishSafe(text: string): void {
   const riskyPatterns = [
     { label: "personal macOS path", pattern: /\/Users\/(?!Shared(?:\/|$))[^/\s]+/i },
     { label: "personal Windows path", pattern: /[A-Z]:\\Users\\(?!Public(?:\\|$))[^\\\s]+/i },
     { label: "AWS access key", pattern: /\bAKIA[0-9A-Z]{16}\b/ },
-    { label: "GitHub token", pattern: /\bgh[pousr]_[A-Za-z0-9_]{20,}\b/ },
+    { label: "GitHub token", pattern: /\bgh[pousr]_[A-Za-z0-9_][A-Za-z0-9._-]{18,}[A-Za-z0-9_-]/ },
     { label: "API key", pattern: /\bsk-[A-Za-z0-9_-]{20,}\b/ },
   ];
   for (const risk of riskyPatterns) {
