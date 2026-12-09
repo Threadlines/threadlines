@@ -4,14 +4,16 @@
  *
  * Nothing here takes a command from the model. The views are a fixed set of
  * git invocations, run without a shell. The model supplies at most a
- * revision and a path, and neither reaches git as an option: a revision is
- * resolved to a commit id with `rev-parse --verify --end-of-options` first
- * and only the id is used after; a path must be repo-relative, cannot climb
- * out with `..`, is taken literally (no pathspec magic), and always follows
- * `--`. No external diff or text conversion runs (`--no-ext-diff
- * --no-textconv`), the fsmonitor hook is off, and git takes no optional
- * locks, so a reader never writes the index under the agent that is working.
- * Output is bounded.
+ * revision, a path, a log search string, or blame line bounds, and none
+ * reaches git as an option: a revision is resolved to a commit id with
+ * `rev-parse --verify --end-of-options` first and only the id is used after;
+ * a path must be repo-relative, cannot climb out with `..`, is taken
+ * literally (no pathspec magic), and always follows `--`; a log search string
+ * is attached directly to `-S` or `-G` with control characters refused; blame
+ * line bounds are positive integers. No external diff or text conversion runs
+ * (`--no-ext-diff --no-textconv`), the fsmonitor hook is off, and git takes
+ * no optional locks, so a reader never writes the index under the agent that
+ * is working. Output is bounded.
  *
  * The uncommitted view (untracked files included) goes through the git
  * driver's temp-index helper, the same capture checkpoints use. It runs the
@@ -23,7 +25,7 @@ import * as Effect from "effect/Effect";
 
 import type { GitVcsDriverShape } from "../vcs/GitVcsDriver.ts";
 
-export const ROOM_DIFF_VIEWS = ["status", "diff", "diff_stat", "log", "show"] as const;
+export const ROOM_DIFF_VIEWS = ["status", "diff", "diff_stat", "log", "show", "blame"] as const;
 export type RoomDiffView = (typeof ROOM_DIFF_VIEWS)[number];
 
 /** What `room_diff` returns at most, in characters. */
@@ -35,6 +37,7 @@ const GIT_TIMEOUT_MS = 20_000;
 const GIT_MAX_OUTPUT_BYTES = 512 * 1024;
 const REVISION_MAX_LENGTH = 256;
 const PATH_MAX_LENGTH = 1_024;
+const SEARCH_MAX_LENGTH = 256;
 
 /**
  * Every command runs with these: no fsmonitor hook, no untracked cache writes,
@@ -104,6 +107,47 @@ function plausibleRevision(input: string): string | RoomGitError {
   return trimmed;
 }
 
+/** Whether a log search query is safe to attach to `git log -S` or `-G`. */
+function plausibleSearch(input: string): string | RoomGitError {
+  if (
+    input.length === 0 ||
+    input.length > SEARCH_MAX_LENGTH * 2 ||
+    Array.from(input).length > SEARCH_MAX_LENGTH ||
+    /\p{Cc}/u.test(input)
+  ) {
+    return refuse(
+      `Search text must be 1 to ${SEARCH_MAX_LENGTH} characters with no control characters.`,
+    );
+  }
+  return input;
+}
+
+/** Validated `-L` arguments for `git blame`, or a refusal. */
+function blameLineRangeArgs(
+  startLine: number | undefined,
+  endLine: number | undefined,
+): ReadonlyArray<string> | RoomGitError {
+  if (startLine === undefined && endLine === undefined) {
+    return [];
+  }
+  if (startLine !== undefined && (!Number.isSafeInteger(startLine) || startLine < 1)) {
+    return refuse("`startLine` must be a positive integer.");
+  }
+  if (endLine !== undefined && (!Number.isSafeInteger(endLine) || endLine < 1)) {
+    return refuse("`endLine` must be a positive integer.");
+  }
+  if (startLine !== undefined && endLine !== undefined && endLine < startLine) {
+    return refuse("`endLine` must be greater than or equal to `startLine`.");
+  }
+  const range =
+    startLine !== undefined && endLine !== undefined
+      ? `${startLine},${endLine}`
+      : startLine !== undefined
+        ? `${startLine},`
+        : `1,${endLine}`;
+  return ["-L", range];
+}
+
 const clipOutput = (text: string, limit: number) =>
   text.length > limit
     ? { text: `${text.slice(0, limit)}\n[clipped at ${limit} characters]`, truncated: true }
@@ -112,9 +156,17 @@ const clipOutput = (text: string, limit: number) =>
 export interface RoomDiffInput {
   readonly cwd: string;
   readonly view: RoomDiffView;
-  /** `diff`, `diff_stat`, `log`: from this revision to HEAD. `show`: the revision. */
+  /** `diff`, `diff_stat`, `log`: from this revision to HEAD. `show`, `blame`: the revision. */
   readonly base?: string | undefined;
   readonly path?: string | undefined;
+  /** `log` only: filter commits whose diff changes occurrences of this string (`-S`), or regex (`-G` when `regex` is true). */
+  readonly search?: string | undefined;
+  /** `log` only, with `search`: use regex search (`-G`) instead of literal pickaxe (`-S`). */
+  readonly regex?: boolean | undefined;
+  /** `blame` only: 1-based inclusive starting line. */
+  readonly startLine?: number | undefined;
+  /** `blame` only: 1-based inclusive ending line. */
+  readonly endLine?: number | undefined;
 }
 
 export interface RoomDiffResult {
@@ -215,6 +267,22 @@ export function makeRoomGit(git: Pick<GitVcsDriverShape, "execute" | "workingTre
 
   const view = (input: RoomDiffInput) =>
     Effect.gen(function* () {
+      if (input.view !== "log" && (input.search !== undefined || input.regex !== undefined)) {
+        return yield* Effect.fail(
+          refuse('`search` and `regex` are only supported with `view: "log"`.'),
+        );
+      }
+      if (
+        input.view !== "blame" &&
+        (input.startLine !== undefined || input.endLine !== undefined)
+      ) {
+        return yield* Effect.fail(
+          refuse('`startLine` and `endLine` are only supported with `view: "blame"`.'),
+        );
+      }
+      if (input.regex === true && input.search === undefined) {
+        return yield* Effect.fail(refuse("`regex: true` requires `search`."));
+      }
       const paths = yield* pathArgs(input.path);
       const clipped = (text: string, extra?: { base?: string; head?: string }) => {
         const bounded = clipOutput(text, ROOM_DIFF_CHAR_LIMIT);
@@ -251,18 +319,50 @@ export function makeRoomGit(git: Pick<GitVcsDriverShape, "execute" | "workingTre
             { head: commit },
           );
         }
+        case "blame": {
+          if (paths.length === 0) {
+            return yield* Effect.fail(refuse("`blame` requires a repo-relative file `path`."));
+          }
+          const lineRange = blameLineRangeArgs(input.startLine, input.endLine);
+          if (lineRange instanceof RoomGitError) {
+            return yield* Effect.fail(lineRange);
+          }
+          const commit = yield* resolveCommit(input.cwd, input.base ?? "HEAD");
+          return clipped(
+            yield* run(input.cwd, "blame", [
+              "-c",
+              "color.ui=false",
+              "-c",
+              "blame.coloring=none",
+              "blame",
+              "--no-textconv",
+              "--date=short",
+              ...lineRange,
+              commit,
+              ...paths,
+            ]),
+            { head: commit },
+          );
+        }
         case "log": {
+          const search = input.search !== undefined ? plausibleSearch(input.search) : undefined;
+          if (search instanceof RoomGitError) {
+            return yield* Effect.fail(search);
+          }
+          const searchArgs =
+            search !== undefined ? [input.regex === true ? `-G${search}` : `-S${search}`] : [];
           const base =
             input.base !== undefined ? yield* resolveCommit(input.cwd, input.base) : undefined;
           const head = base !== undefined ? yield* resolveCommit(input.cwd, "HEAD") : undefined;
           return clipped(
             yield* run(input.cwd, "log", [
               "log",
-              "--no-color",
+              ...NO_CONVERSION,
               "-n",
               String(LOG_ENTRIES),
               "--date=iso-strict",
               "--format=%H %ad %an%n    %s",
+              ...searchArgs,
               ...(base !== undefined && head !== undefined ? [`${base}..${head}`] : []),
               ...paths,
             ]),
