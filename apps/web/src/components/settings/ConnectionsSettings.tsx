@@ -1,6 +1,5 @@
 import {
   ChevronDownIcon,
-  ChevronRightIcon,
   LaptopIcon,
   MonitorIcon,
   QrCodeIcon,
@@ -1583,19 +1582,7 @@ export function ConnectionsSettings({
   const connectionOptionsSection = (
     <SettingsSection
       place="connections.options"
-      headerAction={
-        <Button
-          size="xs"
-          variant="ghost"
-          className="h-5 gap-1 rounded-sm px-1 text-[11px] font-normal text-muted-foreground hover:text-muted-foreground"
-          aria-expanded={connectionOptionsOpen}
-          onClick={() => setConnectionOptionsOpen((value) => !value)}
-        >
-          {connectionOptionsOpen ? "Hide" : "Show"}
-          <ChevronRightIcon className={cn("size-3", connectionOptionsOpen && "rotate-90")} />
-        </Button>
-      }
-      {...(connectionOptionsOpen ? {} : { contentClassName: "hidden" })}
+      collapsible={{ open: connectionOptionsOpen, onOpenChange: setConnectionOptionsOpen }}
     >
       {desktopBridge ? (
         <>
@@ -1756,6 +1743,8 @@ export function ConnectionsSettings({
         </SettingsSection>
       )}
 
+      {computersSection}
+
       {showsOutsideAgents ? (
         <OutsideAgentsSection revealOnArrival={focusSection === "agents"} />
       ) : null}
@@ -1763,8 +1752,6 @@ export function ConnectionsSettings({
       {showsOutsideAgents ? (
         <AssistantsSection revealOnArrival={focusSection === "assistants"} />
       ) : null}
-
-      {computersSection}
 
       {!isPhoneSurface && canManageLocalBackend ? connectionOptionsSection : null}
 

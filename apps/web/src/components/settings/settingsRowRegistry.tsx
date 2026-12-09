@@ -28,7 +28,6 @@ import {
   BrowserSearchEngineRow,
   ChangedFilesInChatRow,
   ClearBrowserDataRow,
-  DiagnosticsRow,
   FollowUpDeliveryRow,
   GitHubRepositoryRow,
   ReportProblemRow,
@@ -159,7 +158,6 @@ export const SETTINGS_ROWS = {
   "general.version": live(VersionRow),
   "general.updateTrack": live(UpdateTrackRow),
   "general.usageAnalytics": live(UsageAnalyticsRow),
-  "general.diagnostics": live(DiagnosticsRow),
   "general.reportProblem": live(ReportProblemRow),
   "general.github": live(GitHubRepositoryRow),
   "general.phoneSettings": live(PhoneSettingsRow),
@@ -196,7 +194,7 @@ export const SETTINGS_ROWS = {
   "threads.confirmArchive": live(ConfirmArchiveRow),
   "threads.confirmDelete": live(ConfirmDeleteRow),
   "threads.generalChats": live(GeneralChatsPlacementRow),
-  // Agent Instructions: one setting for every project on this computer.
+  // Agent abilities: one setting for every project on this computer.
   "instructions.notesMode": live(() => <ProjectNotesModeRow />),
   // Archives: each row reads the page's archived and inactive thread lists.
   "archived.autoArchive": LINK,

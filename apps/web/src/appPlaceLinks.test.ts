@@ -36,7 +36,7 @@ describe("resolvePlaceLink", () => {
     expect(fromThread(placeHref("threads.agentThreads"), THIS_MAC)).toEqual({
       kind: "open",
       placeId: "threads.agentThreads",
-      href: "/settings/threads",
+      href: "/settings/abilities",
     });
     expect(fromThread(placeHref("plugins.skills"), THIS_MAC)).toMatchObject({
       kind: "open",
@@ -70,7 +70,7 @@ describe("resolvePlaceLink", () => {
     // This device's settings and the desktop app's are here whatever the thread.
     expect(fromThread(placeHref("general.alerts"), WINDOWS_PC)).toMatchObject({
       kind: "open",
-      href: "/settings/general",
+      href: "/settings/alerts",
     });
     expect(fromThread(placeHref("connections.threadlinesCommand"), WINDOWS_PC)).toMatchObject({
       kind: "open",
@@ -90,9 +90,47 @@ describe("resolvePlaceLink", () => {
       }),
     ).toMatchObject({
       kind: "open",
-      href: "/settings/source-control?environment=environment-windows-pc&project=C%3A%2Fcode%2Fsite",
+      href: "/settings/commits?environment=environment-windows-pc&project=C%3A%2Fcode%2Fsite",
     });
     expect(fromThread(placeHref("scheduled"), WINDOWS_PC)).toMatchObject({ kind: "open" });
+  });
+
+  it("opens Commits & pull requests and Worktrees on the thread's computer and project", () => {
+    const inProject = (href: string) =>
+      resolvePlaceLink({
+        href,
+        threadEnvironmentId: WINDOWS_PC,
+        primaryEnvironmentId: THIS_MAC,
+        isDesktopApp: true,
+        threadProjectRoot: "C:/code/site",
+      });
+    expect(inProject(placeHref("sourceControl.defaultCommitAction"))).toMatchObject({
+      kind: "open",
+      href: "/settings/commits?environment=environment-windows-pc&project=C%3A%2Fcode%2Fsite",
+    });
+    expect(inProject(placeHref("sourceControl.agentGitCommits"))).toMatchObject({
+      kind: "open",
+      href: "/settings/commits?environment=environment-windows-pc&project=C%3A%2Fcode%2Fsite",
+    });
+    expect(inProject(placeHref("sourceControl.worktreesDirectory"))).toMatchObject({
+      kind: "open",
+      href: "/settings/worktrees?environment=environment-windows-pc&project=C%3A%2Fcode%2Fsite",
+    });
+  });
+
+  it("names the built-in browser's settings without linking outside the desktop app", () => {
+    expect(
+      resolvePlaceLink({
+        href: placeHref("general.openLinksIn"),
+        threadEnvironmentId: THIS_MAC,
+        primaryEnvironmentId: THIS_MAC,
+        isDesktopApp: false,
+      }),
+    ).toEqual({ kind: "desktopOnly", placeId: "general.openLinksIn" });
+    expect(fromThread(placeHref("general.openLinksIn"), THIS_MAC)).toMatchObject({
+      kind: "open",
+      href: "/settings/browser",
+    });
   });
 
   it("opens a Fleet section on the thread's computer's page", () => {

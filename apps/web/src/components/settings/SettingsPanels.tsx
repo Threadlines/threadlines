@@ -26,22 +26,16 @@ import {
   ProviderDriverKind,
   type ProviderInstanceConfig,
   type ProviderInstanceId,
-  THEME_GLASS_LEVEL_DEFAULT,
   type ThreadId,
   type UsageWindowDays,
 } from "@threadlines/contracts";
 import { scopeThreadRef } from "@threadlines/client-runtime";
 import { findWorktreeBlockingThreads } from "@threadlines/shared/worktreeUsage";
-import { themeGlassLevel } from "@threadlines/shared/themeGlassLevel";
-import {
-  agentInvitesChoice,
-  agentThreadsMode,
-  agentThreadsShareWorktrees,
-} from "@threadlines/shared/serverSettings";
 import {
   FOLLOW_UP_DELIVERY_LABELS,
   OPEN_LINKS_IN_LABELS,
   placeById,
+  type PlaceId,
   TIMESTAMP_FORMAT_LABELS,
 } from "@threadlines/shared/appPlaces";
 import { DEFAULT_UNIFIED_SETTINGS } from "@threadlines/contracts/settings";
@@ -49,8 +43,6 @@ import {
   PROVIDER_ACCOUNT_DRIVER_KINDS,
   supportsProviderAccounts,
 } from "@threadlines/shared/providerAccounts";
-import * as Duration from "effect/Duration";
-import * as Equal from "effect/Equal";
 import { placeIdFromArrivalHash } from "../../appPlaceLinks";
 import { APP_VERSION } from "../../branding";
 import { getDesktopUpdateButtonTooltip } from "../../components/desktopUpdate.logic";
@@ -66,12 +58,10 @@ import {
   useSystemPair,
   useThemeChoice,
 } from "../../theme/themeStore";
-import { PushAlertsSettingsSection } from "../../pushAlerts/PushAlertsSettings";
 import { updateSettingsAndPersist, useSettings, useUpdateSettings } from "../../hooks/useSettings";
 import { useThreadActions } from "../../hooks/useThreadActions";
 import { readEnvironmentApi } from "../../environmentApi";
 import { setDesktopUpdateStateQueryData } from "../../lib/desktopUpdateReactQuery";
-import { openExternalUrl } from "../../lib/externalLinks";
 import {
   deriveUsageWindow,
   usageSummaryQueryOptions,
@@ -182,6 +172,7 @@ import {
   type SuggestionDriverKind,
 } from "./ProviderSuggestionsSection";
 import { addAccountMenuLabel, isThreadlinesAccountFolder } from "./providerAccounts.logic";
+import { CLAUDE_CONFIGURATION_PLACES } from "./ProviderClaudeSection";
 import { formatProviderInstanceName } from "../../providerInstances";
 import { isRetiredProviderDriver } from "../../retiredProviders";
 import { getDriverOption } from "./providerDriverMeta";
@@ -214,7 +205,6 @@ import {
   formatArchivedThreadDeleteAgeLabel,
   formatAutoArchiveCandidateSummary,
   formatAutoArchiveDaysLabel,
-  formatDiagnosticsDescription,
   formatThreadCount,
   isArchiveChangedRefusalError,
   isArchivedThreadOlderThan,
@@ -232,9 +222,9 @@ import {
   SettingsRow,
   SettingsSection,
 } from "./settingsLayout";
-import { useServerObservability, useServerProviders } from "../../rpc/serverState";
+import { useServerProviders } from "../../rpc/serverState";
 import { newCommandId } from "../../lib/utils";
-import { roomsEnabledFor } from "../../hooks/useRoomsEnabled";
+import { settingsRestoreEntriesForPage } from "./settingsRestoreRegistry";
 
 const INACTIVE_THREAD_ARCHIVE_COMMAND_DELAY_MS = 25;
 const ARCHIVED_THREAD_DELETE_COMMAND_DELAY_MS = 25;
@@ -451,245 +441,25 @@ export function UpdateTrackRow() {
   );
 }
 
-export function useSettingsRestore(onRestored?: () => void) {
+/**
+ * Restore defaults for one page: only the settings whose home is on it
+ * (settingsRestoreRegistry.ts).
+ */
+export function useSettingsRestore(pageId: PlaceId, onRestored?: () => void) {
   const themeChoice = useThemeChoice();
   const systemPair = useSystemPair();
-  // Plain System, with no light and dark themes of the user's for it.
   const themeIsDefault =
     themeChoice.kind === "builtin" && themeChoice.id === "system" && systemPair === null;
   const settings = useSettings();
   const { updateSettings } = useUpdateSettings();
-  const glassLevel = themeGlassLevel(settings);
-
-  const isGitWritingModelDirty = !Equal.equals(
-    settings.textGenerationModelSelection ?? null,
-    DEFAULT_UNIFIED_SETTINGS.textGenerationModelSelection ?? null,
-  );
-  const isGitWritingBackupModelDirty = !Equal.equals(
-    settings.textGenerationBackupModelSelection ?? null,
-    DEFAULT_UNIFIED_SETTINGS.textGenerationBackupModelSelection ?? null,
-  );
-  const writingStyle = settings.sourceControlWritingStyle;
-  const defaultWritingStyle = DEFAULT_UNIFIED_SETTINGS.sourceControlWritingStyle;
-  const isSourceControlWritingStyleDirty =
-    writingStyle.mode !== defaultWritingStyle.mode ||
-    writingStyle.customInstructions !== defaultWritingStyle.customInstructions ||
-    writingStyle.followPrTemplates !== defaultWritingStyle.followPrTemplates;
-  const isSourceControlWriterModelDirty = !Equal.equals(
-    settings.sourceControlWriterModelSelection ?? null,
-    DEFAULT_UNIFIED_SETTINGS.sourceControlWriterModelSelection ?? null,
-  );
+  const entries = useMemo(() => settingsRestoreEntriesForPage(pageId), [pageId]);
 
   const changedSettingLabels = useMemo(
-    () => [
-      ...(!themeIsDefault ? ["Theme"] : []),
-      ...(glassLevel !== THEME_GLASS_LEVEL_DEFAULT ? ["Glass"] : []),
-      ...(settings.themeMotion !== DEFAULT_UNIFIED_SETTINGS.themeMotion ? ["Motion"] : []),
-      ...(settings.themeSameEverywhere !== DEFAULT_UNIFIED_SETTINGS.themeSameEverywhere
-        ? ["Same theme on all my devices"]
-        : []),
-      ...(settings.timestampFormat !== DEFAULT_UNIFIED_SETTINGS.timestampFormat
-        ? ["Time format"]
-        : []),
-      ...(settings.sidebarThreadPreviewCount !== DEFAULT_UNIFIED_SETTINGS.sidebarThreadPreviewCount
-        ? ["Visible threads"]
-        : []),
-      ...(settings.diffRenderMode !== DEFAULT_UNIFIED_SETTINGS.diffRenderMode
-        ? ["Diff layout"]
-        : []),
-      ...(settings.diffWordWrap !== DEFAULT_UNIFIED_SETTINGS.diffWordWrap
-        ? ["Wrap diff lines"]
-        : []),
-      ...(settings.diffIgnoreWhitespace !== DEFAULT_UNIFIED_SETTINGS.diffIgnoreWhitespace
-        ? ["Diff whitespace changes"]
-        : []),
-      ...(settings.diffChangesOnly !== DEFAULT_UNIFIED_SETTINGS.diffChangesOnly
-        ? ["Diff changes-only view"]
-        : []),
-      ...(settings.chatChangedFilesDefaultExpanded !==
-      DEFAULT_UNIFIED_SETTINGS.chatChangedFilesDefaultExpanded
-        ? ["Changed files in chat"]
-        : []),
-      ...(settings.alertSound !== DEFAULT_UNIFIED_SETTINGS.alertSound ? ["Play a sound"] : []),
-      ...(settings.autoOpenAgentsPanel !== DEFAULT_UNIFIED_SETTINGS.autoOpenAgentsPanel
-        ? ["Agents panel"]
-        : []),
-      ...(settings.autoArchiveInactiveThreadsDays !==
-      DEFAULT_UNIFIED_SETTINGS.autoArchiveInactiveThreadsDays
-        ? ["Auto-archive inactive threads"]
-        : []),
-      ...(settings.enableAssistantStreaming !== DEFAULT_UNIFIED_SETTINGS.enableAssistantStreaming
-        ? ["Stream replies"]
-        : []),
-      ...(settings.preventSleepDuringActiveTurns !==
-      DEFAULT_UNIFIED_SETTINGS.preventSleepDuringActiveTurns
-        ? ["Keep awake during turns"]
-        : []),
-      ...(settings.usageAnalyticsEnabled !== DEFAULT_UNIFIED_SETTINGS.usageAnalyticsEnabled
-        ? ["Usage analytics"]
-        : []),
-      ...(Duration.toMillis(settings.automaticGitFetchInterval) !==
-      Duration.toMillis(DEFAULT_UNIFIED_SETTINGS.automaticGitFetchInterval)
-        ? ["Automatic Git fetch interval"]
-        : []),
-      ...(settings.sourceControlPanelDefaultOpen !==
-      DEFAULT_UNIFIED_SETTINGS.sourceControlPanelDefaultOpen
-        ? ["Source control panel default"]
-        : []),
-      ...(settings.defaultThreadEnvMode !== DEFAULT_UNIFIED_SETTINGS.defaultThreadEnvMode
-        ? ["Start in"]
-        : []),
-      ...(settings.newWorktreeBase.from !== DEFAULT_UNIFIED_SETTINGS.newWorktreeBase.from
-        ? ["New worktrees from"]
-        : []),
-      ...(settings.addProjectBaseDirectory !== DEFAULT_UNIFIED_SETTINGS.addProjectBaseDirectory
-        ? ["Add project base directory"]
-        : []),
-      ...(settings.confirmThreadArchive !== DEFAULT_UNIFIED_SETTINGS.confirmThreadArchive
-        ? ["Confirm archive"]
-        : []),
-      ...(settings.confirmThreadDelete !== DEFAULT_UNIFIED_SETTINGS.confirmThreadDelete
-        ? ["Confirm delete"]
-        : []),
-      ...(settings.wrapUpIdleThreads !== DEFAULT_UNIFIED_SETTINGS.wrapUpIdleThreads
-        ? ["Wrap up idle threads"]
-        : []),
-      ...(settings.generalChatsPlacement !== DEFAULT_UNIFIED_SETTINGS.generalChatsPlacement
-        ? [placeById("threads.generalChats").title]
-        : []),
-      ...(settings.wrapUpThreadsOnPullRequestSettled !==
-      DEFAULT_UNIFIED_SETTINGS.wrapUpThreadsOnPullRequestSettled
-        ? ["Wrap up merged threads"]
-        : []),
-      ...(settings.newThreadModelSelection !== null ? ["New thread agent"] : []),
-      ...(settings.newThreadRoomAgents.length > 0 ? ["New thread room"] : []),
-      ...(settings.newThreadInteractionMode !== DEFAULT_UNIFIED_SETTINGS.newThreadInteractionMode
-        ? ["Build or Plan"]
-        : []),
-      ...(settings.newThreadRuntimeMode !== DEFAULT_UNIFIED_SETTINGS.newThreadRuntimeMode
-        ? ["New thread access"]
-        : []),
-      ...(settings.openLinksIn !== DEFAULT_UNIFIED_SETTINGS.openLinksIn ? ["Open links in"] : []),
-      ...(settings.browserNewTabSize !== null ? ["Browser page size"] : []),
-      ...(settings.browserSearchEngine !== DEFAULT_UNIFIED_SETTINGS.browserSearchEngine
-        ? ["Browser search engine"]
-        : []),
-      ...(settings.terminalFontSize !== DEFAULT_UNIFIED_SETTINGS.terminalFontSize
-        ? ["Terminal text size"]
-        : []),
-      ...(settings.terminalScreenReaderMode !== DEFAULT_UNIFIED_SETTINGS.terminalScreenReaderMode
-        ? ["Terminal screen reader support"]
-        : []),
-      ...(settings.agentBrowserSitePolicy !== DEFAULT_UNIFIED_SETTINGS.agentBrowserSitePolicy
-        ? ["Sites agents can visit"]
-        : []),
-      ...(!roomsEnabledFor(settings) ? [placeById("threads.enableRooms").title] : []),
-      ...(settings.enableAgentPages === false ? [placeById("threads.agentPages").title] : []),
-      ...(settings.enableClaudeArtifacts === true ? ["Claude artifacts"] : []),
-      ...(settings.claudeWorkflowSize !== DEFAULT_UNIFIED_SETTINGS.claudeWorkflowSize
-        ? ["Claude workflow size"]
-        : []),
-      ...(settings.enableClaudeCodeMode === true
-        ? [placeById("threads.claudeCodeMode").title]
-        : []),
-      ...(settings.claudeSuggestions !== DEFAULT_UNIFIED_SETTINGS.claudeSuggestions
-        ? [placeById("providers.claudeSuggestions").title]
-        : []),
-      ...(settings.codexSuggestions !== DEFAULT_UNIFIED_SETTINGS.codexSuggestions
-        ? [placeById("providers.codexSuggestions").title]
-        : []),
-      ...(settings.antigravitySuggestions !== DEFAULT_UNIFIED_SETTINGS.antigravitySuggestions
-        ? [placeById("providers.antigravitySuggestions").title]
-        : []),
-      ...(settings.opencodeSuggestions !== DEFAULT_UNIFIED_SETTINGS.opencodeSuggestions
-        ? [placeById("providers.opencodeSuggestions").title]
-        : []),
-      ...(settings.continueAfterUsageLimits !== DEFAULT_UNIFIED_SETTINGS.continueAfterUsageLimits
-        ? ["Continue after usage limits"]
-        : []),
-      ...(settings.continueAfterRestart !== DEFAULT_UNIFIED_SETTINGS.continueAfterRestart
-        ? [placeById("threads.continueAfterRestart").title]
-        : []),
-      ...(settings.enableCommandRequests === false
-        ? [placeById("threads.commandRequests").title]
-        : []),
-      ...(settings.startAgentsWhileTyping === false
-        ? [placeById("threads.startWhileTyping").title]
-        : []),
-      ...(agentInvitesChoice(settings) !== "ask" ? [placeById("threads.agentInvites").title] : []),
-      ...(agentThreadsMode(settings) !== "ask" ? [placeById("threads.agentThreads").title] : []),
-      ...(agentThreadsShareWorktrees(settings)
-        ? [placeById("threads.agentThreadsShareWorktrees").title]
-        : []),
-      ...(settings.wrapUpChildThreadsOnFinish !==
-      DEFAULT_UNIFIED_SETTINGS.wrapUpChildThreadsOnFinish
-        ? ["Wrap up finished child threads"]
-        : []),
-      ...(isGitWritingModelDirty ? ["Writing model"] : []),
-      ...(isGitWritingBackupModelDirty ? ["Backup writing model"] : []),
-      ...(isSourceControlWritingStyleDirty ? ["Source control writing style"] : []),
-      ...(isSourceControlWriterModelDirty ? ["Source control writer model"] : []),
-    ],
-    [
-      isGitWritingBackupModelDirty,
-      isGitWritingModelDirty,
-      isSourceControlWriterModelDirty,
-      isSourceControlWritingStyleDirty,
-      settings.alertSound,
-      settings.autoArchiveInactiveThreadsDays,
-      settings.autoOpenAgentsPanel,
-      settings.chatChangedFilesDefaultExpanded,
-      settings.confirmThreadArchive,
-      settings.confirmThreadDelete,
-      settings.wrapUpIdleThreads,
-      settings.generalChatsPlacement,
-      settings.wrapUpThreadsOnPullRequestSettled,
-      settings.newThreadModelSelection,
-      settings.newThreadRoomAgents,
-      settings.newThreadInteractionMode,
-      settings.newThreadRuntimeMode,
-      settings.enableRooms,
-      settings.enableAgentPages,
-      settings.enableClaudeArtifacts,
-      settings.claudeWorkflowSize,
-      settings.enableClaudeCodeMode,
-      settings.claudeSuggestions,
-      settings.codexSuggestions,
-      settings.antigravitySuggestions,
-      settings.opencodeSuggestions,
-      settings.continueAfterUsageLimits,
-      settings.continueAfterRestart,
-      settings.enableCommandRequests,
-      settings.startAgentsWhileTyping,
-      settings.agentInvites,
-      settings.agentThreads,
-      settings.agentThreadsShareWorktrees,
-      settings.wrapUpChildThreadsOnFinish,
-      settings.addProjectBaseDirectory,
-      settings.openLinksIn,
-      settings.browserNewTabSize,
-      settings.browserSearchEngine,
-      settings.terminalFontSize,
-      settings.terminalScreenReaderMode,
-      settings.agentBrowserSitePolicy,
-      settings.defaultThreadEnvMode,
-      settings.newWorktreeBase.from,
-      settings.diffChangesOnly,
-      settings.diffIgnoreWhitespace,
-      settings.diffRenderMode,
-      settings.diffWordWrap,
-      settings.automaticGitFetchInterval,
-      settings.enableAssistantStreaming,
-      settings.preventSleepDuringActiveTurns,
-      settings.sourceControlPanelDefaultOpen,
-      settings.usageAnalyticsEnabled,
-      settings.sidebarThreadPreviewCount,
-      glassLevel,
-      settings.themeMotion,
-      settings.themeSameEverywhere,
-      settings.timestampFormat,
-      themeIsDefault,
-    ],
+    () =>
+      entries
+        .filter((entry) => entry.changed({ settings, themeIsDefault }))
+        .map((entry) => entry.label),
+    [entries, settings, themeIsDefault],
   );
 
   const restoreDefaults = useCallback(async () => {
@@ -700,70 +470,13 @@ export function useSettingsRestore(onRestored?: () => void) {
     );
     if (!confirmed) return;
 
-    rememberSystemPair(null);
-    chooseTheme({ kind: "builtin", id: "system" });
-    updateSettings({
-      themeGlass: THEME_GLASS_LEVEL_DEFAULT,
-      themeMotion: DEFAULT_UNIFIED_SETTINGS.themeMotion,
-      themeSameEverywhere: DEFAULT_UNIFIED_SETTINGS.themeSameEverywhere,
-      timestampFormat: DEFAULT_UNIFIED_SETTINGS.timestampFormat,
-      diffChangesOnly: DEFAULT_UNIFIED_SETTINGS.diffChangesOnly,
-      diffRenderMode: DEFAULT_UNIFIED_SETTINGS.diffRenderMode,
-      diffWordWrap: DEFAULT_UNIFIED_SETTINGS.diffWordWrap,
-      diffIgnoreWhitespace: DEFAULT_UNIFIED_SETTINGS.diffIgnoreWhitespace,
-      chatChangedFilesDefaultExpanded: DEFAULT_UNIFIED_SETTINGS.chatChangedFilesDefaultExpanded,
-      alertSound: DEFAULT_UNIFIED_SETTINGS.alertSound,
-      autoOpenAgentsPanel: DEFAULT_UNIFIED_SETTINGS.autoOpenAgentsPanel,
-      sidebarThreadPreviewCount: DEFAULT_UNIFIED_SETTINGS.sidebarThreadPreviewCount,
-      autoArchiveInactiveThreadsDays: DEFAULT_UNIFIED_SETTINGS.autoArchiveInactiveThreadsDays,
-      enableAssistantStreaming: DEFAULT_UNIFIED_SETTINGS.enableAssistantStreaming,
-      preventSleepDuringActiveTurns: DEFAULT_UNIFIED_SETTINGS.preventSleepDuringActiveTurns,
-      usageAnalyticsEnabled: DEFAULT_UNIFIED_SETTINGS.usageAnalyticsEnabled,
-      automaticGitFetchInterval: DEFAULT_UNIFIED_SETTINGS.automaticGitFetchInterval,
-      sourceControlPanelDefaultOpen: DEFAULT_UNIFIED_SETTINGS.sourceControlPanelDefaultOpen,
-      defaultThreadEnvMode: DEFAULT_UNIFIED_SETTINGS.defaultThreadEnvMode,
-      newWorktreeBase: DEFAULT_UNIFIED_SETTINGS.newWorktreeBase,
-      addProjectBaseDirectory: DEFAULT_UNIFIED_SETTINGS.addProjectBaseDirectory,
-      confirmThreadArchive: DEFAULT_UNIFIED_SETTINGS.confirmThreadArchive,
-      confirmThreadDelete: DEFAULT_UNIFIED_SETTINGS.confirmThreadDelete,
-      wrapUpIdleThreads: DEFAULT_UNIFIED_SETTINGS.wrapUpIdleThreads,
-      generalChatsPlacement: DEFAULT_UNIFIED_SETTINGS.generalChatsPlacement,
-      wrapUpThreadsOnPullRequestSettled: DEFAULT_UNIFIED_SETTINGS.wrapUpThreadsOnPullRequestSettled,
-      newThreadModelSelection: DEFAULT_UNIFIED_SETTINGS.newThreadModelSelection,
-      newThreadRoomAgents: DEFAULT_UNIFIED_SETTINGS.newThreadRoomAgents,
-      newThreadInteractionMode: DEFAULT_UNIFIED_SETTINGS.newThreadInteractionMode,
-      newThreadRuntimeMode: DEFAULT_UNIFIED_SETTINGS.newThreadRuntimeMode,
-      openLinksIn: DEFAULT_UNIFIED_SETTINGS.openLinksIn,
-      browserNewTabSize: DEFAULT_UNIFIED_SETTINGS.browserNewTabSize,
-      browserSearchEngine: DEFAULT_UNIFIED_SETTINGS.browserSearchEngine,
-      terminalFontSize: DEFAULT_UNIFIED_SETTINGS.terminalFontSize,
-      terminalScreenReaderMode: DEFAULT_UNIFIED_SETTINGS.terminalScreenReaderMode,
-      agentBrowserSitePolicy: DEFAULT_UNIFIED_SETTINGS.agentBrowserSitePolicy,
-      enableRooms: true,
-      enableAgentPages: true,
-      enableClaudeArtifacts: false,
-      claudeWorkflowSize: DEFAULT_UNIFIED_SETTINGS.claudeWorkflowSize,
-      enableClaudeCodeMode: false,
-      claudeSuggestions: DEFAULT_UNIFIED_SETTINGS.claudeSuggestions,
-      codexSuggestions: DEFAULT_UNIFIED_SETTINGS.codexSuggestions,
-      antigravitySuggestions: DEFAULT_UNIFIED_SETTINGS.antigravitySuggestions,
-      opencodeSuggestions: DEFAULT_UNIFIED_SETTINGS.opencodeSuggestions,
-      continueAfterUsageLimits: DEFAULT_UNIFIED_SETTINGS.continueAfterUsageLimits,
-      continueAfterRestart: DEFAULT_UNIFIED_SETTINGS.continueAfterRestart,
-      enableCommandRequests: true,
-      startAgentsWhileTyping: true,
-      agentInvites: "ask",
-      agentThreads: "ask",
-      agentThreadsShareWorktrees: false,
-      wrapUpChildThreadsOnFinish: DEFAULT_UNIFIED_SETTINGS.wrapUpChildThreadsOnFinish,
-      textGenerationModelSelection: DEFAULT_UNIFIED_SETTINGS.textGenerationModelSelection,
-      textGenerationBackupModelSelection:
-        DEFAULT_UNIFIED_SETTINGS.textGenerationBackupModelSelection,
-      sourceControlWritingStyle: DEFAULT_UNIFIED_SETTINGS.sourceControlWritingStyle,
-      sourceControlWriterModelSelection: DEFAULT_UNIFIED_SETTINGS.sourceControlWriterModelSelection,
-    });
+    if (entries.some((entry) => entry.resetsThemeChoice)) {
+      rememberSystemPair(null);
+      chooseTheme({ kind: "builtin", id: "system" });
+    }
+    updateSettings(Object.assign({}, ...entries.map((entry) => entry.patch)));
     onRestored?.();
-  }, [changedSettingLabels, onRestored, settings, updateSettings]);
+  }, [changedSettingLabels, entries, onRestored, settings, updateSettings]);
 
   return {
     changedSettingLabels,
@@ -1486,27 +1199,6 @@ export function AddProjectStartsInRow() {
   );
 }
 
-export function DiagnosticsRow() {
-  const observability = useServerObservability();
-  return (
-    <SettingsRow
-      place="general.diagnostics"
-      description={formatDiagnosticsDescription({
-        localTracingEnabled: observability?.localTracingEnabled ?? false,
-        otlpTracesEnabled: observability?.otlpTracesEnabled ?? false,
-        otlpTracesUrl: observability?.otlpTracesUrl,
-        otlpMetricsEnabled: observability?.otlpMetricsEnabled ?? false,
-        otlpMetricsUrl: observability?.otlpMetricsUrl,
-      })}
-      control={
-        <Button render={<Link to="/settings/diagnostics" />} size="xs" variant="outline">
-          View diagnostics
-        </Button>
-      }
-    />
-  );
-}
-
 /** Opens the "Report a problem" form. */
 export function ReportProblemRow() {
   return (
@@ -1663,16 +1355,17 @@ export function PhoneSettingsRow() {
     <SettingsRow
       place="general.phoneSettings"
       description={
-        'Appearance, chat and thread-closing preferences are stored in this browser. Settings under "This Computer", and the Threads page\'s new-thread, Rooms and writing settings, apply to your paired computer.'
+        'Appearance, alerts, chat and thread-closing preferences are stored in this browser. Settings under "This computer", the Threads page\'s new-thread, keeping-going and writing settings, and the Agent abilities page apply to your paired computer.'
       }
     />
   );
 }
 
 /**
- * Settings › General: alerts, chat and diff display, the terminal, dictation,
- * this computer, privacy and version. Themes live on the Appearance page, how
- * threads start and end on the Threads page. On a phone, settings stored with the paired computer sit under
+ * Settings › General: chat and diff display, the terminal, dictation, this
+ * computer, privacy and version. Themes live on the Appearance page, alerts
+ * on Alerts, the built-in browser on Browser, how threads start and end on
+ * the Threads page. On a phone, settings stored with the paired computer sit under
  * "This Computer"; the rest are stored in the phone's browser. Rows a surface
  * doesn't draw are left out through `ShownPlace`, which the settings search
  * asks too.
@@ -1683,7 +1376,6 @@ export function GeneralSettingsPanel({ surface = "full" }: { surface?: "full" | 
     <SettingsSurfaceContext.Provider value={surface}>
       <SettingsPageContainer>
         <SettingsPageHeader section="/settings/general" />
-        <PushAlertsSettingsSection />
         <SettingsSection place="general.chatAndDiffs">
           {/* On a phone this one is the paired computer's: it sits under This Computer. */}
           {!isPhoneSurface ? <AssistantStreamingRow /> : null}
@@ -1717,24 +1409,6 @@ export function GeneralSettingsPanel({ surface = "full" }: { surface?: "full" | 
             <AddProjectStartsInRow />
           </ShownPlace>
           {isPhoneSurface ? <UsageAnalyticsRow /> : null}
-          <ShownPlace place="general.openLinksIn">
-            <OpenLinksRow />
-          </ShownPlace>
-          <ShownPlace place="general.browserPageSize">
-            <BrowserPageSizeRow />
-          </ShownPlace>
-          <ShownPlace place="general.browserSearchEngine">
-            <BrowserSearchEngineRow />
-          </ShownPlace>
-          <ShownPlace place="general.sitesAgentsCanVisit">
-            <AgentBrowserSitesRow />
-          </ShownPlace>
-          <ShownPlace place="general.browserSignIns">
-            <BrowserSignInsRow />
-          </ShownPlace>
-          <ShownPlace place="general.clearBrowserData">
-            <ClearBrowserDataRow />
-          </ShownPlace>
         </SettingsSection>
 
         {/* A phone has no privacy rows here, so the section is only "About". */}
@@ -1744,9 +1418,6 @@ export function GeneralSettingsPanel({ surface = "full" }: { surface?: "full" | 
             <UpdateTrackRow />
           </ShownPlace>
           {!isPhoneSurface ? <UsageAnalyticsRow /> : null}
-          <ShownPlace place="general.diagnostics">
-            <DiagnosticsRow />
-          </ShownPlace>
           <ReportProblemRow />
           <GitHubRepositoryRow />
           <ShownPlace place="general.phoneSettings">
@@ -2164,17 +1835,19 @@ export function ProviderSettingsPanel({
   const arrivalSuggestionDriver =
     arrivalPlace !== null && arrivalPlace in SUGGESTION_PLACE_DRIVER
       ? SUGGESTION_PLACE_DRIVER[arrivalPlace as keyof typeof SUGGESTION_PLACE_DRIVER]
-      : arrivalPlace === SUGGESTIONS_SECTION_PLACE.place
-        ? ((["claudeAgent", "codex", "antigravity"] as const).find((driver) => {
-            const anchorId = suggestionAnchorByDriver.get(driver);
-            const anchorRow = rows.find((row) => row.instanceId === anchorId);
-            return anchorRow !== undefined && isProviderRowEnabled(anchorRow);
-          }) ??
-          (["claudeAgent", "codex", "antigravity"] as const).find((driver) =>
-            suggestionAnchorByDriver.has(driver),
-          ) ??
-          null)
-        : null;
+      : arrivalPlace !== null && CLAUDE_CONFIGURATION_PLACES.has(arrivalPlace)
+        ? "claudeAgent"
+        : arrivalPlace === SUGGESTIONS_SECTION_PLACE.place
+          ? ((["claudeAgent", "codex", "antigravity"] as const).find((driver) => {
+              const anchorId = suggestionAnchorByDriver.get(driver);
+              const anchorRow = rows.find((row) => row.instanceId === anchorId);
+              return anchorRow !== undefined && isProviderRowEnabled(anchorRow);
+            }) ??
+            (["claudeAgent", "codex", "antigravity"] as const).find((driver) =>
+              suggestionAnchorByDriver.has(driver),
+            ) ??
+            null)
+          : null;
   const arrivalAnchorId =
     arrivalSuggestionDriver !== null
       ? suggestionAnchorByDriver.get(arrivalSuggestionDriver)

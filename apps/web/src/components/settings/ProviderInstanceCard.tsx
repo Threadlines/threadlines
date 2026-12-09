@@ -110,6 +110,7 @@ import {
   offAgentAction,
 } from "./agentStatus";
 import { ProviderUpdatePopover } from "./ProviderUpdatePopover";
+import { ProviderConfigurationClaudeSection } from "./ProviderClaudeSection";
 import { useSignInEndsWarning } from "../../hooks/useSignInEndsWarning";
 import { signInEndsShortText } from "../../lib/signInEnds";
 import { signInMethodNeeds, signInNextStep } from "./useSignInNextStep";
@@ -2072,6 +2073,12 @@ export function ProviderInstanceCard({
               {isSuggestionDriverKind(driverKind) ? (
                 <ProviderConfigurationSuggestionsSection
                   driverKind={driverKind}
+                  sharedAcrossAccounts={sharedSuggestionAccounts}
+                  includePlaceAnchor={suggestionPlaceAnchor}
+                />
+              ) : null}
+              {driverKind === "claudeAgent" ? (
+                <ProviderConfigurationClaudeSection
                   sharedAcrossAccounts={sharedSuggestionAccounts}
                   includePlaceAnchor={suggestionPlaceAnchor}
                 />

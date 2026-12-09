@@ -1,0 +1,27 @@
+import { APP_PLACES, placeRoute } from "@threadlines/shared/appPlaces";
+import { describe, expect, it } from "vite-plus/test";
+
+import {
+  placeShown,
+  STATIC_SIGNALS,
+  type SettingsPlaceSearchId,
+} from "./settingsPlaceAvailability";
+import { isHostedStaticSettingsSectionPath } from "./settingsPaths";
+
+const SETTINGS_PLACE_IDS = APP_PLACES.map((place) => place.id).filter((id) =>
+  placeRoute(id).to.startsWith("/settings/"),
+) as ReadonlyArray<SettingsPlaceSearchId>;
+
+describe("settings places on the phone", () => {
+  it("shows the phone only places on pages the phone app opens", () => {
+    // Every other fact on, so only the phone rule can hide a place.
+    const phone = { ...STATIC_SIGNALS, phone: true };
+    const offPhonePages = SETTINGS_PLACE_IDS.filter(
+      (id) => placeShown(phone, id) && !isHostedStaticSettingsSectionPath(placeRoute(id).to),
+    );
+    expect(offPhonePages).toEqual([]);
+    expect(placeShown(phone, "settings.alerts" as SettingsPlaceSearchId)).toBe(true);
+    expect(placeShown(phone, "settings.diagnostics" as SettingsPlaceSearchId)).toBe(false);
+    expect(placeShown(phone, "settings.keybindings" as SettingsPlaceSearchId)).toBe(false);
+  });
+});

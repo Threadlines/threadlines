@@ -40,7 +40,7 @@ describe("app places", () => {
 
   it("names a place as the screen does and links it", () => {
     expect(placePathLabel("threads.agentThreads")).toBe(
-      "Settings › Threads › New threads › Agents can start threads",
+      "Settings › Agent abilities › What agents may do › Agents can start threads",
     );
     expect(placePathLabel("fleet.worksWith")).toBe("Fleet › Works with other computers");
     expect(placeRoute("connections.threadlinesCommand")).toEqual({
@@ -48,7 +48,7 @@ describe("app places", () => {
       search: { section: "agents" },
     });
     expect(placeMarkdownLink("threads.enableRooms")).toBe(
-      "[Settings › Threads › Rooms › Rooms](threadlines-place:threads.enableRooms)",
+      "[Settings › Agent abilities › Rooms › Rooms](threadlines-place:threads.enableRooms)",
     );
     expect(placeIdFromHref("threadlines-place:threads.enableRooms")).toBe("threads.enableRooms");
     expect(placeIdFromHref("threadlines-place:threads.claudeSuggestions")).toBe(
@@ -63,6 +63,19 @@ describe("app places", () => {
     );
     expect(placeIdFromHref("threadlines-place:nowhere.atAll")).toBeNull();
     expect(placeIdFromHref("https://example.com")).toBeNull();
+  });
+
+  it("puts each row of the December 2026 rework on its new page", () => {
+    expect(placeRoute("general.alertSound")).toEqual({ to: "/settings/alerts" });
+    expect(placeRoute("general.openLinksIn")).toEqual({ to: "/settings/browser" });
+    expect(placeRoute("threads.agentThreads")).toEqual({ to: "/settings/abilities" });
+    expect(placeRoute("sourceControl.defaultCommitAction")).toEqual({ to: "/settings/commits" });
+    expect(placeRoute("sourceControl.worktreesDirectory")).toEqual({ to: "/settings/worktrees" });
+    expect(placeRoute("connections.assistantAlerts")).toEqual({ to: "/settings/alerts" });
+    expect(placeIdFromHref("threadlines-place:general.diagnostics")).toBe("settings.diagnostics");
+    expect(placeIdFromHref("threadlines-place:sourceControl.textGeneration")).toBe(
+      "sourceControl.commitsAndBranches",
+    );
   });
 });
 

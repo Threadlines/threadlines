@@ -1,8 +1,9 @@
 /**
  * Settings › Instructions › Notes (docs/design/project-brief-notes.md): the
  * picked project's notes on the picked computer only (notes don't sync
- * between computers), the suggestions waiting there, and the one setting for
- * what agents' notes become. Shown only when that computer keeps notes.
+ * between computers) and the suggestions waiting there. The one setting for
+ * what agents' notes become is on Agent abilities (ProjectNotesModeRow).
+ * Shown only when that computer keeps notes.
  *
  * Mount it keyed by the picked project: a pick starts with nothing open.
  */
@@ -26,7 +27,7 @@ import { type ReactNode, useEffect, useMemo, useState } from "react";
 
 import { useSettings, useUpdateSettings } from "../../hooks/useSettings";
 import { cn } from "../../lib/utils";
-import { computerInSentence } from "../../projectBrief";
+import { SettingsPlaceLink } from "./SettingsPlaceLink";
 import {
   changeProjectNote,
   noteActionErrorText,
@@ -59,8 +60,6 @@ export function ProjectNotesSection({
   projectId,
   supported,
   threadTitle,
-  ownComputer,
-  ownComputerLabel,
 }: {
   /** The picked project's computer: the notes listed are the ones kept there. */
   environmentId: EnvironmentId;
@@ -68,10 +67,6 @@ export function ProjectNotesSection({
   /** That computer's server keeps notes (the `projectContext` capability). */
   supported: boolean;
   threadTitle: ThreadTitleLookup;
-  /** The picked computer is the one this app's settings belong to. */
-  ownComputer: boolean;
-  /** This app's own computer, as the page names it. */
-  ownComputerLabel: string;
 }) {
   const following = useMemo(() => (supported ? [environmentId] : []), [environmentId, supported]);
   const snapshot = useProjectContextSnapshots(following)[environmentId];
@@ -102,6 +97,12 @@ export function ProjectNotesSection({
   return (
     <SettingsSection
       place="instructions.notes"
+      description={
+        <>
+          Whether agents may write notes is set in{" "}
+          <SettingsPlaceLink place="instructions.notesMode">Agent abilities</SettingsPlaceLink>.
+        </>
+      }
       headerAction={
         <Button
           size="xs"
@@ -117,7 +118,6 @@ export function ProjectNotesSection({
         </Button>
       }
     >
-      <ProjectNotesModeRow ownComputer={ownComputer} ownComputerLabel={ownComputerLabel} />
       {adding ? (
         <div className={cn(SETTINGS_GROUP_ROW_CLASS, "px-3.5 py-3")}>
           <NoteForm
@@ -173,15 +173,9 @@ export function ProjectNotesSection({
 
 /**
  * "Notes agents write": one setting for every project on this app's own
- * computer. On the notes of another computer's project it says whose it is.
+ * computer, on Settings › Agent abilities.
  */
-export function ProjectNotesModeRow({
-  ownComputer = true,
-  ownComputerLabel = "This device",
-}: {
-  ownComputer?: boolean;
-  ownComputerLabel?: string;
-}) {
+export function ProjectNotesModeRow() {
   const mode = useSettings((settings) => settings.projectNotes);
   const { updateSettings } = useUpdateSettings();
   const what =
@@ -189,15 +183,11 @@ export function ProjectNotesModeRow({
       ? "Agents don't write notes. Kept notes still reach new threads."
       : mode === "auto"
         ? "An agent's note is kept at once, but only threads with no more access than its writer see it until you show it to all."
-        : "Each note an agent writes waits here, and in its thread, until you keep or discard it.";
+        : "Each note an agent writes waits in its project's notes, and in its thread, until you keep or discard it.";
   return (
     <SettingsRow
       place="instructions.notesMode"
-      description={
-        ownComputer
-          ? what
-          : `${what} This sets it on ${computerInSentence(ownComputerLabel)}. Each computer has its own.`
-      }
+      description={what}
       resetAction={
         mode !== "ask" ? (
           <SettingResetButton

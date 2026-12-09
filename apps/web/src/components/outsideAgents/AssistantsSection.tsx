@@ -6,8 +6,8 @@
  * (a sign-in code to type into the page the assistant opened, with how long
  * it lasts; once that page signs in, the approval dialog takes over), and
  * Create a key for assistants that take a key instead. Below it, in groups
- * of their own, the assistants connected (OutsideAgentConnectionList) and
- * the web addresses their alerts go to (AssistantAlertsSection). Owner only,
+ * of its own, the assistants connected (OutsideAgentConnectionList). The web
+ * addresses alerts go to are on the Alerts page (AlertsSettings.tsx). Owner only,
  * never on a phone: ConnectionsSettings shows it beside the Agents group,
  * under the same gate.
  */
@@ -32,7 +32,6 @@ import { SETTINGS_GROUP_ROW_CLASS, SettingsRow, SettingsSection } from "../setti
 import { Button } from "../ui/button";
 import { Dialog } from "../ui/dialog";
 import { Skeleton } from "../ui/skeleton";
-import { AssistantAlertsSection } from "./AssistantAlertsSection";
 import { OutsideAgentConnectionList } from "./OutsideAgentConnectionList";
 import { OutsideAgentsQuietRow } from "./OutsideAgentsQuietRow";
 import { OutsideAgentDialog } from "./outsideAgentDialog";
@@ -204,13 +203,6 @@ export function AssistantsSection({ revealOnArrival }: { readonly revealOnArriva
         place="connections.assistantsUsingThis"
         testId="assistants-connections"
       />
-
-      {assistants !== null ? (
-        <AssistantAlertsSection
-          targets={assistants.alertTargets}
-          connections={assistantConnections}
-        />
-      ) : null}
 
       {/* A stray click mustn't close it: its last view is a key shown once. */}
       <Dialog

@@ -36,6 +36,7 @@ import {
   SOURCE_CONTROL_REMOTE_PROTOCOL_LABELS,
   SOURCE_CONTROL_WRITING_STYLE_LABELS,
   WORKTREE_SUBMODULES_LABELS,
+  placeById,
   type SettingsPlaceId,
 } from "@threadlines/shared/appPlaces";
 import {
@@ -77,6 +78,7 @@ import {
   type SourceControlCloneProtocol,
   type SourceControlDefaultBranchPushPolicy,
   type SourceControlDefaultCommitAction,
+  type SourceControlProjectOverride,
   type SourceControlProjectOverrideKey,
   type SourceControlProviderKind,
   type SourceControlDiscoveryResult,
@@ -102,6 +104,13 @@ import {
 } from "@threadlines/contracts/settings";
 
 import { placeIdFromArrivalHash } from "../../appPlaceLinks";
+import {
+  type CodeSettingsTab,
+  describeProjectScopeOverrides,
+  presentTabOverrideKeys,
+  resolveCodeScopeSource,
+  useCodeSettingsScopeStore,
+} from "./codeSettingsScope";
 import { useComposerDraftStore } from "../../composerDraftStore";
 import { readEnvironmentApi } from "../../environmentApi";
 import { usePrimaryEnvironmentDescriptor } from "../../environments/primary";
@@ -125,6 +134,7 @@ import {
   useStore,
 } from "../../store";
 import { cn } from "../../lib/utils";
+import { Checkbox } from "../ui/checkbox";
 import { gitQueryKeys } from "../../lib/gitReactQuery";
 import { evictIssueQueriesForEnvironment } from "../../lib/issuesReactQuery";
 import { evictPullRequestQueriesForEnvironment } from "../../lib/pullRequestsReactQuery";
@@ -1750,6 +1760,7 @@ const COMPUTER_ONLY_SOURCE_CONTROL_PLACES = new Set<string>([
   "sourceControl.autoCleanupWorktreesDeleteBranch",
   "sourceControl.providers",
   "sourceControl.issueTrackers",
+  "worktrees.cleanup",
 ]);
 
 function ProjectOverrideBadge() {
@@ -2891,12 +2902,18 @@ export function AutoCleanupWorktreesRow() {
   );
 }
 
-export function AutoCleanupWorktreesDeleteBranchRow() {
+export function AutoCleanupWorktreesDeleteBranchRow({
+  nested = false,
+}: {
+  /** Drawn under Clean up unused worktrees. */
+  readonly nested?: boolean;
+} = {}) {
   const { settings, isConfigReady, updateSettings } = useScopedSourceControlServerSettings();
   const deleteBranch = settings.autoCleanupUnusedWorktreesDeleteBranch;
   return (
     <SettingsRow
       place="sourceControl.autoCleanupWorktreesDeleteBranch"
+      nested={nested}
       resetAction={
         isConfigReady && deleteBranch !== DEFAULT_AUTO_CLEANUP_UNUSED_WORKTREES_DELETE_BRANCH ? (
           <SettingResetButton
@@ -2924,7 +2941,30 @@ export function AutoCleanupWorktreesDeleteBranchRow() {
   );
 }
 
+/** Commits & pull requests › Commits and writing. */
 function CommitsAndBranchesSection({
+  description,
+  projectId = null,
+}: {
+  readonly description?: ReactNode;
+  readonly projectId?: ProjectId | null;
+}) {
+  return (
+    <SettingsSection place="sourceControl.commitsAndBranches" description={description}>
+      <DefaultCommitActionRow projectId={projectId} />
+      <DefaultBranchPushPolicyRow projectId={projectId} />
+      <BranchPrefixRow projectId={projectId} />
+      <WritingStyleRow projectId={projectId} />
+      <WriterModelRow projectId={projectId} />
+    </SettingsSection>
+  );
+}
+
+/**
+ * Worktrees › New worktrees. The folder is the computer's alone, so a project
+ * shows where its worktrees branch from in its place.
+ */
+function NewWorktreesSection({
   description,
   projectId = null,
 }: {
@@ -2933,42 +2973,34 @@ function CommitsAndBranchesSection({
 }) {
   const { isPrimaryBackend, descriptor } = useScopedSourceControlServerSettings();
   return (
-    <SettingsSection place="sourceControl.commitsAndBranches" description={description}>
-      <DefaultCommitActionRow projectId={projectId} />
-      <DefaultBranchPushPolicyRow projectId={projectId} />
-      <BranchPrefixRow projectId={projectId} />
+    <SettingsSection place="worktrees.newWorktrees" description={description}>
+      {projectId === null ? (
+        isPrimaryBackend ? (
+          <ShownPlace place="sourceControl.worktreesDirectory">
+            <WorktreesDirectoryRow />
+          </ShownPlace>
+        ) : descriptor?.capabilities.customWorktreesDirectory === true ? (
+          <WorktreesDirectoryRow />
+        ) : null
+      ) : null}
       <AutoNameWorktreeBranchesRow projectId={projectId} />
       {projectId !== null ? <ProjectNewWorktreeBaseRow projectId={projectId} /> : null}
       <WorktreeSubmodulesRow projectId={projectId} />
-      {projectId === null ? (
-        isPrimaryBackend ? (
-          <>
-            <ShownPlace place="sourceControl.worktreesDirectory">
-              <WorktreesDirectoryRow />
-            </ShownPlace>
-            <ShownPlace place="sourceControl.autoCleanupWorktrees">
-              <AutoCleanupWorktreesRow />
-            </ShownPlace>
-            <ShownPlace place="sourceControl.autoCleanupWorktreesDeleteBranch">
-              <AutoCleanupWorktreesDeleteBranchRow />
-            </ShownPlace>
-          </>
-        ) : (
-          <>
-            {descriptor?.capabilities.customWorktreesDirectory === true ? (
-              <WorktreesDirectoryRow />
-            ) : null}
-            {descriptor?.capabilities.automaticWorktreeCleanup === true ? (
-              <>
-                <AutoCleanupWorktreesRow />
-                <AutoCleanupWorktreesDeleteBranchRow />
-              </>
-            ) : null}
-          </>
-        )
-      ) : null}
     </SettingsSection>
   );
+}
+
+/** Worktrees › Cleanup: the computer's own, never a project's. */
+function WorktreeCleanupSection({ description }: { readonly description?: ReactNode }) {
+  const { isPrimaryBackend, descriptor } = useScopedSourceControlServerSettings();
+  const content = (
+    <SettingsSection place="worktrees.cleanup" description={description}>
+      <AutoCleanupWorktreesRow />
+      <AutoCleanupWorktreesDeleteBranchRow nested />
+    </SettingsSection>
+  );
+  if (isPrimaryBackend) return <ShownPlace place="worktrees.cleanup">{content}</ShownPlace>;
+  return descriptor?.capabilities.automaticWorktreeCleanup === true ? content : null;
 }
 
 function unusableReviewModelNote(
@@ -3180,8 +3212,11 @@ export function PullRequestAutoFixDefaultRow({
 
 export function PullRequestAutoFixMaxRoundsRow({
   projectId = null,
+  nested = false,
 }: {
   readonly projectId?: ProjectId | null;
+  /** Drawn under PR auto-fix default. It stays on: it also limits auto-fix turned on for one PR. */
+  readonly nested?: boolean;
 } = {}) {
   const { settings, isConfigReady, updateSettings } = useScopedSourceControlServerSettings();
   const effective = resolveEffectiveSourceControlSettings(settings, projectId);
@@ -3190,6 +3225,7 @@ export function PullRequestAutoFixMaxRoundsRow({
   return (
     <SettingsRow
       place="sourceControl.pullRequestAutoFixMaxRounds"
+      nested={nested}
       badge={isOverridden ? <ProjectOverrideBadge /> : null}
       resetAction={
         !isConfigReady ? null : projectId !== null ? (
@@ -3324,7 +3360,8 @@ function ReviewsAndPullRequestsSection({
     <SettingsSection place="sourceControl.reviewsAndPullRequests" description={description}>
       <ReviewModelRow projectId={projectId} />
       <PullRequestAutoFixDefaultRow projectId={projectId} />
-      <PullRequestAutoFixMaxRoundsRow projectId={projectId} />
+      <PullRequestAutoFixMaxRoundsRow projectId={projectId} nested />
+      <FollowPrTemplatesRow projectId={projectId} />
       <RemoveAgentCreditsOnMergeRow projectId={projectId} />
     </SettingsSection>
   );
@@ -3339,6 +3376,66 @@ type AgentGitBlockedScopeSettingKey =
   | "agentGitBlockPullRequestsIn"
   | "agentGitBlockForcePushIn";
 
+/** One run-type rule: its stored blocked list, and how to change or reset it. */
+function useAgentGitScopeRule(
+  settingKey: AgentGitBlockedScopeSettingKey,
+  projectId: ProjectId | null,
+) {
+  const { settings, isConfigReady, updateSettings } = useScopedSourceControlServerSettings();
+  const effective = resolveEffectiveSourceControlSettings(settings, projectId);
+  const blocked = effective[settingKey];
+  const defaultBlocked = DEFAULT_UNIFIED_SETTINGS[settingKey];
+  const isOverridden = isProjectFieldOverridden(settings, projectId, settingKey);
+  const isDirty = !areAgentGitBlockedScopesEqual(blocked, defaultBlocked);
+
+  // An empty list in a project is a real override: it allows everything there
+  // even when the computer blocks it.
+  const commitBlocked = (next: ReadonlyArray<AgentGitScope>) => {
+    const normalized = normalizeAgentGitBlockedScopes(next);
+    if (projectId !== null) {
+      updateSettings(
+        buildSourceControlProjectOverridePatch(projectId, {
+          [settingKey]: normalized,
+        }),
+      );
+    } else {
+      updateSettings({ [settingKey]: normalized });
+    }
+  };
+  const setAllowed = (scope: AgentGitScope, allowed: boolean) =>
+    commitBlocked(allowed ? blocked.filter((entry) => entry !== scope) : [...blocked, scope]);
+  const reset =
+    projectId !== null
+      ? isOverridden
+        ? () =>
+            updateSettings(
+              buildSourceControlProjectOverridePatch(projectId, {
+                clear: [settingKey],
+              }),
+            )
+        : null
+      : isDirty
+        ? () => updateSettings({ [settingKey]: defaultBlocked })
+        : null;
+
+  return { blocked, isConfigReady, isOverridden, commitBlocked, setAllowed, reset, projectId };
+}
+
+function AgentGitScopeRuleResetAction({
+  rule,
+  resetLabel,
+}: {
+  readonly rule: ReturnType<typeof useAgentGitScopeRule>;
+  readonly resetLabel: string;
+}) {
+  if (!rule.isConfigReady || rule.reset === null) return null;
+  return rule.projectId !== null ? (
+    <ProjectSettingResetButton label={resetLabel} onClick={rule.reset} />
+  ) : (
+    <SettingResetButton label={resetLabel} onClick={rule.reset} />
+  );
+}
+
 function AgentGitScopeRuleRow({
   place,
   settingKey,
@@ -3352,25 +3449,8 @@ function AgentGitScopeRuleRow({
   readonly resetLabel: string;
   readonly projectId?: ProjectId | null;
 }) {
-  const { settings, isConfigReady, updateSettings } = useScopedSourceControlServerSettings();
-  const effective = resolveEffectiveSourceControlSettings(settings, projectId);
-  const blocked = effective[settingKey];
-  const defaultBlocked = DEFAULT_UNIFIED_SETTINGS[settingKey];
-  const isOverridden = isProjectFieldOverridden(settings, projectId, settingKey);
-  const isDirty = !areAgentGitBlockedScopesEqual(blocked, defaultBlocked);
-
-  const commitBlocked = (next: ReadonlyArray<AgentGitScope>) => {
-    const normalized = normalizeAgentGitBlockedScopes(next);
-    if (projectId !== null) {
-      updateSettings(
-        buildSourceControlProjectOverridePatch(projectId, {
-          [settingKey]: normalized,
-        }),
-      );
-    } else {
-      updateSettings({ [settingKey]: normalized });
-    }
-  };
+  const rule = useAgentGitScopeRule(settingKey, projectId);
+  const { blocked, isConfigReady, isOverridden, commitBlocked } = rule;
 
   const triggerLabel = formatAgentGitBlockedScopesTriggerLabel(blocked);
   const statusText =
@@ -3385,27 +3465,7 @@ function AgentGitScopeRuleRow({
       place={place}
       badge={isOverridden ? <ProjectOverrideBadge /> : null}
       status={statusText}
-      resetAction={
-        !isConfigReady ? null : projectId !== null ? (
-          isOverridden ? (
-            <ProjectSettingResetButton
-              label={resetLabel}
-              onClick={() =>
-                updateSettings(
-                  buildSourceControlProjectOverridePatch(projectId, {
-                    clear: [settingKey],
-                  }),
-                )
-              }
-            />
-          ) : null
-        ) : isDirty ? (
-          <SettingResetButton
-            label={resetLabel}
-            onClick={() => updateSettings({ [settingKey]: defaultBlocked })}
-          />
-        ) : null
-      }
+      resetAction={<AgentGitScopeRuleResetAction rule={rule} resetLabel={resetLabel} />}
       control={
         <Menu>
           <MenuTrigger
@@ -3423,28 +3483,20 @@ function AgentGitScopeRuleRow({
           <MenuPopup align="end" className="w-64">
             <MenuGroup>
               <MenuGroupLabel>Allowed in</MenuGroupLabel>
-              {AGENT_GIT_SCOPES.map((scope) => {
-                const isAllowed = !blocked.includes(scope);
-                return (
-                  <MenuCheckboxItem
-                    key={scope}
-                    checked={isAllowed}
-                    onCheckedChange={(checked) => {
-                      const nextBlocked = checked
-                        ? blocked.filter((entry) => entry !== scope)
-                        : [...blocked, scope];
-                      commitBlocked(nextBlocked);
-                    }}
-                  >
-                    <span className="flex flex-col py-0.5">
-                      <span className="leading-snug">{AGENT_GIT_SCOPE_LABELS[scope]}</span>
-                      <span className="text-[11px] leading-snug text-muted-foreground">
-                        {AGENT_GIT_SCOPE_DESCRIPTIONS[scope]}
-                      </span>
+              {AGENT_GIT_SCOPES.map((scope) => (
+                <MenuCheckboxItem
+                  key={scope}
+                  checked={!blocked.includes(scope)}
+                  onCheckedChange={(checked) => rule.setAllowed(scope, checked)}
+                >
+                  <span className="flex flex-col py-0.5">
+                    <span className="leading-snug">{AGENT_GIT_SCOPE_LABELS[scope]}</span>
+                    <span className="text-[11px] leading-snug text-muted-foreground">
+                      {AGENT_GIT_SCOPE_DESCRIPTIONS[scope]}
                     </span>
-                  </MenuCheckboxItem>
-                );
-              })}
+                  </span>
+                </MenuCheckboxItem>
+              ))}
             </MenuGroup>
             <MenuSeparator />
             <MenuItem disabled={blocked.length === 0} onClick={() => commitBlocked([])}>
@@ -3527,6 +3579,114 @@ export function AgentGitForcePushRow({
   );
 }
 
+/**
+ * The four run-type rules. The grid shows them side by side at `sm` and up;
+ * below that, and in settings search, each is a row with a menu.
+ */
+const AGENT_GIT_SCOPE_RULES: ReadonlyArray<{
+  readonly place: SettingsPlaceId;
+  readonly settingKey: AgentGitBlockedScopeSettingKey;
+  readonly resetLabel: string;
+  readonly shortDescription: string;
+}> = [
+  {
+    place: "sourceControl.agentGitCommits",
+    settingKey: "agentGitBlockCommitsIn",
+    resetLabel: "agent commits rule",
+    shortDescription: "git commit and jj commit commands.",
+  },
+  {
+    place: "sourceControl.agentGitPush",
+    settingKey: "agentGitBlockPushIn",
+    resetLabel: "agent pushes rule",
+    shortDescription: "git push, jj git push, or jj gerrit upload.",
+  },
+  {
+    place: "sourceControl.agentGitPullRequests",
+    settingKey: "agentGitBlockPullRequestsIn",
+    resetLabel: "agent pull requests rule",
+    shortDescription:
+      "Creating or merging pull requests and merge requests with gh, glab, az or tea.",
+  },
+  {
+    place: "sourceControl.agentGitForcePush",
+    settingKey: "agentGitBlockForcePushIn",
+    resetLabel: "agent force-pushes rule",
+    shortDescription: "Force-pushing or rewriting remote refs.",
+  },
+];
+
+const AGENT_GIT_GRID_COLUMNS_CLASS = "grid grid-cols-[minmax(0,1fr)_repeat(4,96px)]";
+
+function AgentGitScopeRuleGridRow({
+  place,
+  settingKey,
+  resetLabel,
+  shortDescription,
+  projectId,
+}: (typeof AGENT_GIT_SCOPE_RULES)[number] & { readonly projectId: ProjectId | null }) {
+  const rule = useAgentGitScopeRule(settingKey, projectId);
+  const title = placeById(place).title;
+  return (
+    <div
+      data-place={place}
+      className={cn(
+        SETTINGS_GROUP_ROW_CLASS,
+        AGENT_GIT_GRID_COLUMNS_CLASS,
+        "items-center px-3.5 py-2",
+      )}
+    >
+      <div className="min-w-0 space-y-0.5 pe-3">
+        <div className="flex min-h-5 items-center gap-1.5">
+          <h3 className="text-[13.5px] leading-[19px] font-medium text-foreground">{title}</h3>
+          {rule.isOverridden ? <ProjectOverrideBadge /> : null}
+          <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center">
+            <AgentGitScopeRuleResetAction rule={rule} resetLabel={resetLabel} />
+          </span>
+        </div>
+        <p className="text-[12.5px] leading-[18px] text-muted-foreground">{shortDescription}</p>
+      </div>
+      {AGENT_GIT_SCOPES.map((scope) => (
+        <label
+          key={scope}
+          className="flex min-h-8 cursor-pointer items-center justify-center self-stretch has-data-disabled:cursor-default"
+        >
+          <Checkbox
+            checked={!rule.blocked.includes(scope)}
+            disabled={!rule.isConfigReady}
+            onCheckedChange={(checked) => rule.setAllowed(scope, checked)}
+            aria-label={`${title} in ${AGENT_GIT_SCOPE_LABELS[scope]}`}
+          />
+        </label>
+      ))}
+    </div>
+  );
+}
+
+/** Each rule as a row of checkboxes, one column per run type. Checked means allowed. */
+function AgentGitScopeRulesGrid({ projectId }: { readonly projectId: ProjectId | null }) {
+  return (
+    <div className="hidden sm:block" data-testid="agent-git-rules-grid">
+      <div
+        className={cn(
+          AGENT_GIT_GRID_COLUMNS_CLASS,
+          "items-end px-3.5 pt-2 pb-1.5 text-[11.5px] leading-4 text-muted-foreground select-none",
+        )}
+      >
+        <span>Allowed in</span>
+        {AGENT_GIT_SCOPES.map((scope) => (
+          <span key={scope} className="px-1 text-center text-balance">
+            {AGENT_GIT_SCOPE_LABELS[scope]}
+          </span>
+        ))}
+      </div>
+      {AGENT_GIT_SCOPE_RULES.map((rule) => (
+        <AgentGitScopeRuleGridRow key={rule.place} {...rule} projectId={projectId} />
+      ))}
+    </div>
+  );
+}
+
 export function AgentGitTrailersRow({
   projectId = null,
 }: {
@@ -3605,10 +3765,14 @@ function AgentGitRulesSection({
   );
   const content = (
     <SettingsSection place="sourceControl.agentGitRules" description={sectionDescription}>
-      <AgentGitCommitsRow projectId={projectId} />
-      <AgentGitPushRow projectId={projectId} />
-      <AgentGitPullRequestsRow projectId={projectId} />
-      <AgentGitForcePushRow projectId={projectId} />
+      <AgentGitScopeRulesGrid projectId={projectId} />
+      {/* Below `sm` the grid is hidden and these menu rows take its place. */}
+      <div className="sm:hidden">
+        <AgentGitCommitsRow projectId={projectId} />
+        <AgentGitPushRow projectId={projectId} />
+        <AgentGitPullRequestsRow projectId={projectId} />
+        <AgentGitForcePushRow projectId={projectId} />
+      </div>
       <AgentGitTrailersRow projectId={projectId} />
     </SettingsSection>
   );
@@ -3690,22 +3854,6 @@ const WRITING_STYLE_OPTIONS: ReadonlyArray<{
 
 function isWritingStyleMode(value: string): value is SourceControlWritingStyleMode {
   return WRITING_STYLE_OPTIONS.some((option) => option.value === value);
-}
-
-function TextGenerationSection({
-  description,
-  projectId = null,
-}: {
-  readonly description?: ReactNode;
-  readonly projectId?: ProjectId | null;
-}) {
-  return (
-    <SettingsSection place="sourceControl.textGeneration" description={description}>
-      <WritingStyleRow projectId={projectId} />
-      <FollowPrTemplatesRow projectId={projectId} />
-      <WriterModelRow projectId={projectId} />
-    </SettingsSection>
-  );
 }
 
 export function WritingStyleRow({
@@ -4079,6 +4227,8 @@ interface SourceControlScopeProject {
   readonly cwd: string;
   readonly disambiguationPath: string | null;
   readonly overrideCount: number;
+  /** The project's override, for counting and clearing one tab's keys. */
+  readonly override: SourceControlProjectOverride | undefined;
 }
 
 function splitPathSegments(cwd: string): string[] {
@@ -4154,11 +4304,14 @@ function SourceControlScopePicker({
   groups,
   selectedGroup,
   selectedProject,
+  showProjects,
   onSelectScope,
 }: {
   readonly groups: ReadonlyArray<SourceControlScopeMachineGroup>;
   readonly selectedGroup: SourceControlScopeMachineGroup | null;
   readonly selectedProject: SourceControlScopeProject | null;
+  /** Source Control lists computers only: its settings are never a project's. */
+  readonly showProjects: boolean;
   readonly onSelectScope: (environmentId: EnvironmentId, projectId: ProjectId | null) => void;
 }) {
   const showMachineGroups = groups.length > 1;
@@ -4214,7 +4367,7 @@ function SourceControlScopePicker({
   };
 
   const renderProjectRows = (group: SourceControlScopeMachineGroup) =>
-    group.projects.map((project) => (
+    (showProjects ? group.projects : []).map((project) => (
       <MenuItem
         key={`${group.environmentId}:${project.id}`}
         data-testid={
@@ -4297,7 +4450,7 @@ function SourceControlScopePicker({
         ) : soleGroup ? (
           <>
             {renderComputerRow(soleGroup)}
-            {soleGroup.projects.length > 0 ? <MenuSeparator /> : null}
+            {showProjects && soleGroup.projects.length > 0 ? <MenuSeparator /> : null}
             {renderProjectRows(soleGroup)}
           </>
         ) : null}
@@ -4308,7 +4461,6 @@ function SourceControlScopePicker({
 
 function SourceControlConnectedBody({
   environmentId,
-  selectedProject,
   hostAuthSupported,
   giteaHostAuthSupported,
   gitHubAccountSwitchSupported,
@@ -4318,7 +4470,6 @@ function SourceControlConnectedBody({
   showDevicePanelSection,
 }: {
   readonly environmentId: EnvironmentId | null;
-  readonly selectedProject: SourceControlScopeProject | null;
   readonly hostAuthSupported: boolean;
   readonly giteaHostAuthSupported: boolean;
   readonly gitHubAccountSwitchSupported: boolean;
@@ -4368,18 +4519,7 @@ function SourceControlConnectedBody({
 
   const gitDiscoveryItem = implementedVcs.find((item) => item.kind === "git");
   const jjDiscoveryItem = implementedVcs.find((item) => item.kind === "jj");
-  const scopeSectionKey = `${environmentId ?? "primary"}:${selectedProject?.id ?? "computer"}`;
-
-  if (selectedProject !== null) {
-    return (
-      <Fragment key={scopeSectionKey}>
-        <CommitsAndBranchesSection projectId={selectedProject.id} description={computerNote} />
-        <ReviewsAndPullRequestsSection projectId={selectedProject.id} description={computerNote} />
-        <AgentGitRulesSection projectId={selectedProject.id} description={computerNote} />
-        <TextGenerationSection projectId={selectedProject.id} description={computerNote} />
-      </Fragment>
-    );
-  }
+  const scopeSectionKey = environmentId ?? "primary";
 
   return (
     <Fragment key={scopeSectionKey}>
@@ -4402,7 +4542,6 @@ function SourceControlConnectedBody({
             <FetchPruneRow />
             <RemoteProtocolRow />
           </SettingsSection>
-          <CommitsAndBranchesSection description={computerNote} />
           <SourceControlSectionSkeleton
             place="sourceControl.providers"
             description={computerNote}
@@ -4435,8 +4574,6 @@ function SourceControlConnectedBody({
             <FetchPruneRow />
             <RemoteProtocolRow />
           </SettingsSection>
-
-          <CommitsAndBranchesSection description={computerNote} />
 
           {result.sourceControlProviders.length > 0 ? (
             <SettingsSection place="sourceControl.providers" description={computerNote}>
@@ -4506,7 +4643,6 @@ function SourceControlConnectedBody({
             <FetchPruneRow />
             <RemoteProtocolRow />
           </SettingsSection>
-          <CommitsAndBranchesSection description={computerNote} />
           <EmptySourceControlDiscovery
             description={computerNote}
             error={discovery.error}
@@ -4518,19 +4654,43 @@ function SourceControlConnectedBody({
       {jiraSupported && environmentId !== null ? (
         <IssueTrackersSection environmentId={environmentId} description={computerNote} />
       ) : null}
-      <ReviewsAndPullRequestsSection description={computerNote} />
-      <AgentGitRulesSection description={computerNote} />
-      <TextGenerationSection description={computerNote} />
     </Fragment>
   );
 }
 
-export function SourceControlSettingsPanel({ surface }: { readonly surface?: SettingsSurface }) {
-  const inheritedSurface = useSettingsSurface();
-  const effectiveSurface = surface ?? inheritedSurface;
-  const computerNote = effectiveSurface === "phone" ? PAIRED_COMPUTER_NOTE : undefined;
-  const queryClient = useQueryClient();
-  const navigate = useNavigate();
+/** What one Code tab draws for the computer or project picked. */
+interface CodeSettingsBodyProps {
+  readonly environmentId: EnvironmentId | null;
+  readonly projectId: ProjectId | null;
+  readonly computerNote: string | undefined;
+}
+
+function CommitsSettingsBody({ environmentId, projectId, computerNote }: CodeSettingsBodyProps) {
+  return (
+    <Fragment key={`${environmentId ?? "primary"}:${projectId ?? "computer"}`}>
+      <CommitsAndBranchesSection projectId={projectId} description={computerNote} />
+      <ReviewsAndPullRequestsSection projectId={projectId} description={computerNote} />
+      <AgentGitRulesSection projectId={projectId} description={computerNote} />
+    </Fragment>
+  );
+}
+
+function WorktreesSettingsBody({ environmentId, projectId, computerNote }: CodeSettingsBodyProps) {
+  return (
+    <Fragment key={`${environmentId ?? "primary"}:${projectId ?? "computer"}`}>
+      <NewWorktreesSection projectId={projectId} description={computerNote} />
+      {projectId === null ? <WorktreeCleanupSection description={computerNote} /> : null}
+    </Fragment>
+  );
+}
+
+/**
+ * The computer and project a Code tab shows (codeSettingsScope.ts). The pick
+ * is shared by all three tabs; this works out which one applies here, from a
+ * link's arrival, the stored pick, or this computer, and keeps an arrival's
+ * pick once it has settled so the next Code tab opens on it.
+ */
+function useCodeSettingsScope(tab: CodeSettingsTab) {
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   const primaryEnvironment = usePrimaryEnvironmentDescriptor();
   const appServerConfig = useServerConfig();
@@ -4588,16 +4748,18 @@ export function SourceControlSettingsPanel({ surface }: { readonly surface?: Set
         isPrimary: machine.isPrimary,
         connectionState,
         projectOverridesSupported,
-        projects: sortedProjects.map((project) => ({
-          id: project.id,
-          environmentId: project.environmentId,
-          name: project.name,
-          cwd: project.cwd,
-          disambiguationPath: disambiguationPaths.get(project.id) ?? null,
-          overrideCount: countSourceControlProjectOverrides(
-            getSourceControlProjectOverride(machineSettings, project.id),
-          ),
-        })),
+        projects: sortedProjects.map((project) => {
+          const override = getSourceControlProjectOverride(machineSettings, project.id);
+          return {
+            id: project.id,
+            environmentId: project.environmentId,
+            name: project.name,
+            cwd: project.cwd,
+            disambiguationPath: disambiguationPaths.get(project.id) ?? null,
+            overrideCount: countSourceControlProjectOverrides(override),
+            override,
+          };
+        }),
       };
     });
   }, [allProjects, allThreads, appServerConfig, machines, primaryEnvironment, savedRuntimeById]);
@@ -4636,16 +4798,14 @@ export function SourceControlSettingsPanel({ surface }: { readonly surface?: Set
   const arrivalTargetsComputerOnly =
     arrivalPlaceId !== null && COMPUTER_ONLY_SOURCE_CONTROL_PLACES.has(arrivalPlaceId);
 
-  const [manualScopeChoice, setManualScopeChoice] = useState<{
-    readonly environmentId: EnvironmentId | null;
-    readonly projectId: ProjectId | null;
-    readonly arrivalKey: string;
-  } | null>(null);
-  const handleSelectScope = (environmentId: EnvironmentId, projectId: ProjectId | null) => {
-    setManualScopeChoice({ environmentId, projectId, arrivalKey });
-  };
-  const hasManualChoiceForArrival =
-    manualScopeChoice !== null && manualScopeChoice.arrivalKey === arrivalKey;
+  const storedChoice = useCodeSettingsScopeStore((state) => state.choice);
+  const setStoredChoice = useCodeSettingsScopeStore((state) => state.setChoice);
+  const scopeSource = resolveCodeScopeSource({
+    stored: storedChoice,
+    arrivalKey,
+    urlHasArrival: urlScopeKey !== null || arrivalPlaceId !== null,
+  });
+  const usesStoredChoice = scopeSource === "stored" && storedChoice !== null;
 
   const requestedMachineGroup = useMemo(() => {
     if (requestedEnvironmentId === null) {
@@ -4660,14 +4820,14 @@ export function SourceControlSettingsPanel({ surface }: { readonly surface?: Set
   }, [defaultEnvironmentId, requestedEnvironmentId, scopeMachineGroups]);
 
   const requestedEnvironmentMissing =
-    !hasManualChoiceForArrival &&
+    !usesStoredChoice &&
     !arrivalTargetsDeviceOnly &&
     requestedEnvironmentId !== null &&
     scopeMachineGroups.length > 0 &&
     requestedMachineGroup === null;
 
-  const selectedEnvironmentId: EnvironmentId | null = hasManualChoiceForArrival
-    ? manualScopeChoice.environmentId
+  const selectedEnvironmentId: EnvironmentId | null = usesStoredChoice
+    ? storedChoice.environmentId
     : arrivalTargetsDeviceOnly
       ? defaultEnvironmentId
       : (requestedMachineGroup?.environmentId ?? defaultEnvironmentId);
@@ -4687,20 +4847,11 @@ export function SourceControlSettingsPanel({ surface }: { readonly surface?: Set
       ? false
       : selectEnvironmentState(state, selectedEnvironmentId).bootstrapComplete,
   );
-  const selectedHostAuthSupported =
-    selectedServer.descriptor?.capabilities.sourceControlHostAuth === true;
-  const selectedGiteaHostAuthSupported =
-    selectedServer.descriptor?.capabilities.giteaHostAuth === true;
-  const selectedGitHubAccountSwitchSupported =
-    selectedServer.descriptor?.capabilities.gitHubAccountSwitch === true;
-  const selectedAzureDevOpsHostAuthSupported =
-    selectedServer.descriptor?.capabilities.azureDevOpsHostAuth === true;
   const selectedProjectOverridesSupported =
     selectedServer.descriptor?.capabilities.sourceControlProjectOverrides === true;
-  const selectedJiraSupported = selectedServer.descriptor?.capabilities.issuesJira === true;
 
   const urlTargetsProject =
-    !hasManualChoiceForArrival &&
+    !usesStoredChoice &&
     !arrivalTargetsDeviceOnly &&
     !arrivalTargetsComputerOnly &&
     !requestedEnvironmentMissing &&
@@ -4738,41 +4889,56 @@ export function SourceControlSettingsPanel({ surface }: { readonly surface?: Set
     selectedProjectOverridesSupported &&
     selectedBootstrapComplete;
 
-  const selectedProjectId: ProjectId | null = hasManualChoiceForArrival
-    ? manualScopeChoice.projectId
+  // The project the pick holds, whether or not this tab offers projects.
+  const pickedProjectId: ProjectId | null = usesStoredChoice
+    ? storedChoice.projectId
     : arrivalTargetsDeviceOnly || arrivalTargetsComputerOnly
       ? null
       : urlMatchedProjectId;
 
+  // An arrival's pick, once it has settled, becomes the stored one, so the
+  // other Code tabs open on it. A computer or project the address named but
+  // this app doesn't know is not kept: those tabs open on this computer.
+  const arrivalSettled =
+    scopeSource === "arrival" &&
+    !isWaitingForRequestedProject &&
+    !requestedEnvironmentMissing &&
+    !requestedProjectMissing;
+  useEffect(() => {
+    if (!arrivalSettled) return;
+    setStoredChoice({
+      environmentId: selectedEnvironmentId,
+      projectId: pickedProjectId,
+      arrivalKey,
+    });
+  }, [arrivalKey, arrivalSettled, pickedProjectId, selectedEnvironmentId, setStoredChoice]);
+
+  const offersProjects = tab !== "sourceControl";
   const selectedProject = useMemo(
     () =>
-      selectedProjectId === null || selectedGroup === null
+      !offersProjects || pickedProjectId === null || selectedGroup === null
         ? null
-        : (selectedGroup.projects.find((project) => project.id === selectedProjectId) ?? null),
-    [selectedGroup, selectedProjectId],
+        : (selectedGroup.projects.find((project) => project.id === pickedProjectId) ?? null),
+    [offersProjects, pickedProjectId, selectedGroup],
   );
 
-  useEffect(
-    () =>
-      subscribeSourceControlAuthChanges((changedEnvironmentId) => {
-        evictPullRequestQueriesForEnvironment(queryClient, changedEnvironmentId);
-        evictIssueQueriesForEnvironment(queryClient, changedEnvironmentId);
-      }),
-    [queryClient],
-  );
+  const handleSelectScope = (environmentId: EnvironmentId, projectId: ProjectId | null) => {
+    // Source Control picks a computer only; a project picked on another tab
+    // stays while it is on that computer.
+    const keptProjectId =
+      !offersProjects && environmentId === selectedEnvironmentId ? pickedProjectId : projectId;
+    setStoredChoice({ environmentId, projectId: keptProjectId, arrivalKey });
+  };
 
-  const showScopeBar =
-    scopeMachineGroups.length > 1 ||
-    (selectedProjectOverridesSupported && (selectedGroup?.projects.length ?? 0) > 0);
+  const showScopeBar = offersProjects
+    ? scopeMachineGroups.length > 1 ||
+      (selectedProjectOverridesSupported && (selectedGroup?.projects.length ?? 0) > 0)
+    : scopeMachineGroups.length > 1;
   const selectedComputerLabel =
     selectedGroup?.label ?? selectedServer.descriptor?.label ?? "this computer";
   const isViewingLinkedComputer =
     !selectedServer.isPrimaryBackend && selectedEnvironmentId !== null;
-  const showDevicePanelSection =
-    selectedProject === null && (selectedServer.isPrimaryBackend || effectiveSurface === "phone");
-  const effectiveComputerNote = isViewingLinkedComputer
-    ? `Changes apply to ${selectedComputerLabel}.`
-    : computerNote;
+  const tabOverrideKeys = presentTabOverrideKeys(selectedProject?.override, tab);
 
   const scopeStatusText = (() => {
     if (requestedEnvironmentMissing) {
@@ -4788,63 +4954,140 @@ export function SourceControlSettingsPanel({ surface }: { readonly surface?: Set
       return `${selectedComputerLabel} is not connected.`;
     }
     if (selectedProject === null) {
-      if (requestedProjectMissing) {
+      if (requestedProjectMissing && offersProjects) {
         return isViewingLinkedComputer
           ? `Project not found. Showing defaults for all projects on ${selectedComputerLabel}.`
           : "Project not found. Showing defaults for all projects on this computer.";
+      }
+      if (!offersProjects) {
+        return isViewingLinkedComputer
+          ? `Git and sign-ins on ${selectedComputerLabel}.`
+          : "Git and sign-ins on this computer.";
       }
       return isViewingLinkedComputer
         ? `Defaults for all projects on ${selectedComputerLabel}.`
         : "Defaults for all projects on this computer.";
     }
-    if (selectedProject.overrideCount === 0) {
-      return isViewingLinkedComputer
-        ? `Inheriting all settings from ${selectedComputerLabel}.`
-        : "Inheriting all settings from this computer.";
-    }
-    return selectedProject.overrideCount === 1
-      ? "1 override for this project."
-      : `${selectedProject.overrideCount} overrides for this project.`;
+    return describeProjectScopeOverrides({
+      tabCount: tabOverrideKeys.length,
+      totalCount: selectedProject.overrideCount,
+      computerLabel: isViewingLinkedComputer ? selectedComputerLabel : null,
+    });
   })();
+
+  return {
+    primaryEnvironmentId,
+    scopeMachineGroups,
+    selectedGroup,
+    selectedEnvironmentId,
+    selectedProject,
+    selectedServer,
+    offersProjects,
+    showScopeBar,
+    scopeStatusText,
+    tabOverrideKeys,
+    selectedComputerLabel,
+    isViewingLinkedComputer,
+    isWaitingForRequestedProject,
+    handleSelectScope,
+  };
+}
+
+type CodeSettingsScope = ReturnType<typeof useCodeSettingsScope>;
+
+/**
+ * The picker under a Code tab's title, with what it shows in words and, for a
+ * project with overrides on this tab, Reset all (which clears only this tab's).
+ */
+function CodeSettingsScopeBar({ scope }: { readonly scope: CodeSettingsScope }) {
+  const { selectedProject, selectedServer, tabOverrideKeys } = scope;
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
+      <div className="flex flex-wrap items-center gap-2.5">
+        <SourceControlScopePicker
+          groups={scope.scopeMachineGroups}
+          selectedGroup={scope.selectedGroup}
+          selectedProject={selectedProject}
+          showProjects={scope.offersProjects}
+          onSelectScope={scope.handleSelectScope}
+        />
+        <span className="text-xs text-muted-foreground">{scope.scopeStatusText}</span>
+      </div>
+      {selectedProject !== null && tabOverrideKeys.length > 0 && selectedServer.isConfigReady ? (
+        <Button
+          type="button"
+          size="xs"
+          variant="ghost"
+          className="text-muted-foreground hover:text-foreground"
+          onClick={() =>
+            selectedServer.updateSettings(
+              buildSourceControlProjectOverridePatch(selectedProject.id, {
+                clear: [...tabOverrideKeys],
+              }),
+            )
+          }
+        >
+          Reset all
+        </Button>
+      ) : null}
+    </div>
+  );
+}
+
+const CODE_TAB_PATHS = {
+  sourceControl: "/settings/source-control",
+  commits: "/settings/commits",
+  worktrees: "/settings/worktrees",
+} as const satisfies Record<CodeSettingsTab, string>;
+
+/**
+ * One Code tab: its title, the shared picker, then either a linked computer's
+ * waiting state or the tab's body for what is picked.
+ */
+function CodeSettingsPanel({
+  tab,
+  surface,
+  children,
+}: {
+  readonly tab: CodeSettingsTab;
+  readonly surface: SettingsSurface | undefined;
+  readonly children: (input: {
+    readonly scope: CodeSettingsScope;
+    readonly computerNote: string | undefined;
+    readonly effectiveSurface: SettingsSurface;
+  }) => ReactNode;
+}) {
+  const inheritedSurface = useSettingsSurface();
+  const effectiveSurface = surface ?? inheritedSurface;
+  const queryClient = useQueryClient();
+  const navigate = useNavigate();
+  const scope = useCodeSettingsScope(tab);
+  const { selectedEnvironmentId, selectedServer, selectedComputerLabel } = scope;
+
+  useEffect(
+    () =>
+      subscribeSourceControlAuthChanges((changedEnvironmentId) => {
+        evictPullRequestQueriesForEnvironment(queryClient, changedEnvironmentId);
+        evictIssueQueriesForEnvironment(queryClient, changedEnvironmentId);
+      }),
+    [queryClient],
+  );
+
+  const computerNote = scope.isViewingLinkedComputer
+    ? `Changes apply to ${selectedComputerLabel}.`
+    : effectiveSurface === "phone"
+      ? PAIRED_COMPUTER_NOTE
+      : undefined;
 
   return (
     <SettingsSurfaceContext.Provider value={effectiveSurface}>
       <SourceControlSettingsEnvironmentContext.Provider value={selectedEnvironmentId}>
         <SettingsPageContainer>
-          <div className={showScopeBar ? "space-y-4" : undefined}>
-            <SettingsPageHeader section="/settings/source-control" />
-            {showScopeBar ? (
-              <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
-                <div className="flex flex-wrap items-center gap-2.5">
-                  <SourceControlScopePicker
-                    groups={scopeMachineGroups}
-                    selectedGroup={selectedGroup}
-                    selectedProject={selectedProject}
-                    onSelectScope={handleSelectScope}
-                  />
-                  <span className="text-xs text-muted-foreground">{scopeStatusText}</span>
-                </div>
-                {selectedProject !== null &&
-                selectedProject.overrideCount > 0 &&
-                selectedServer.isConfigReady ? (
-                  <Button
-                    type="button"
-                    size="xs"
-                    variant="ghost"
-                    className="text-muted-foreground hover:text-foreground"
-                    onClick={() =>
-                      selectedServer.updateSettings(
-                        buildSourceControlProjectOverridePatch(selectedProject.id, null),
-                      )
-                    }
-                  >
-                    Reset all
-                  </Button>
-                ) : null}
-              </div>
-            ) : null}
+          <div className={scope.showScopeBar ? "space-y-4" : undefined}>
+            <SettingsPageHeader section={CODE_TAB_PATHS[tab]} />
+            {scope.showScopeBar ? <CodeSettingsScopeBar scope={scope} /> : null}
           </div>
-          {isViewingLinkedComputer && !selectedServer.isConfigReady ? (
+          {scope.isViewingLinkedComputer && !selectedServer.isConfigReady ? (
             <SettingsSection title={selectedComputerLabel}>
               <SettingsRow
                 title={
@@ -4878,26 +5121,73 @@ export function SourceControlSettingsPanel({ surface }: { readonly surface?: Set
                 }
               />
             </SettingsSection>
-          ) : isWaitingForRequestedProject ? (
+          ) : scope.isWaitingForRequestedProject ? (
             <p className="text-xs text-muted-foreground">Loading project settings...</p>
           ) : (
-            <SourceControlConnectedBody
-              key={selectedEnvironmentId ?? "primary"}
-              environmentId={
-                selectedServer.isPrimaryBackend ? primaryEnvironmentId : selectedEnvironmentId
-              }
-              selectedProject={selectedProject}
-              hostAuthSupported={selectedHostAuthSupported}
-              giteaHostAuthSupported={selectedGiteaHostAuthSupported}
-              gitHubAccountSwitchSupported={selectedGitHubAccountSwitchSupported}
-              azureDevOpsHostAuthSupported={selectedAzureDevOpsHostAuthSupported}
-              jiraSupported={selectedJiraSupported}
-              computerNote={effectiveComputerNote}
-              showDevicePanelSection={showDevicePanelSection}
-            />
+            children({ scope, computerNote, effectiveSurface })
           )}
         </SettingsPageContainer>
       </SourceControlSettingsEnvironmentContext.Provider>
     </SettingsSurfaceContext.Provider>
+  );
+}
+
+/** Settings › Source Control: Git on the picked computer, and its host sign-ins. */
+export function SourceControlSettingsPanel({ surface }: { readonly surface?: SettingsSurface }) {
+  return (
+    <CodeSettingsPanel tab="sourceControl" surface={surface}>
+      {({ scope, computerNote, effectiveSurface }) => {
+        const descriptor = scope.selectedServer.descriptor;
+        return (
+          <SourceControlConnectedBody
+            key={scope.selectedEnvironmentId ?? "primary"}
+            environmentId={
+              scope.selectedServer.isPrimaryBackend
+                ? scope.primaryEnvironmentId
+                : scope.selectedEnvironmentId
+            }
+            hostAuthSupported={descriptor?.capabilities.sourceControlHostAuth === true}
+            giteaHostAuthSupported={descriptor?.capabilities.giteaHostAuth === true}
+            gitHubAccountSwitchSupported={descriptor?.capabilities.gitHubAccountSwitch === true}
+            azureDevOpsHostAuthSupported={descriptor?.capabilities.azureDevOpsHostAuth === true}
+            jiraSupported={descriptor?.capabilities.issuesJira === true}
+            computerNote={computerNote}
+            showDevicePanelSection={
+              scope.selectedServer.isPrimaryBackend || effectiveSurface === "phone"
+            }
+          />
+        );
+      }}
+    </CodeSettingsPanel>
+  );
+}
+
+/** Settings › Commits & pull requests: for the picked computer, or one of its projects. */
+export function CommitsSettingsPanel({ surface }: { readonly surface?: SettingsSurface }) {
+  return (
+    <CodeSettingsPanel tab="commits" surface={surface}>
+      {({ scope, computerNote }) => (
+        <CommitsSettingsBody
+          environmentId={scope.selectedEnvironmentId}
+          projectId={scope.selectedProject?.id ?? null}
+          computerNote={computerNote}
+        />
+      )}
+    </CodeSettingsPanel>
+  );
+}
+
+/** Settings › Worktrees: for the picked computer, or one of its projects. */
+export function WorktreesSettingsPanel({ surface }: { readonly surface?: SettingsSurface }) {
+  return (
+    <CodeSettingsPanel tab="worktrees" surface={surface}>
+      {({ scope, computerNote }) => (
+        <WorktreesSettingsBody
+          environmentId={scope.selectedEnvironmentId}
+          projectId={scope.selectedProject?.id ?? null}
+          computerNote={computerNote}
+        />
+      )}
+    </CodeSettingsPanel>
   );
 }

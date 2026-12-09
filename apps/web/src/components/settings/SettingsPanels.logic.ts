@@ -27,7 +27,7 @@ export type ArchivedThreadDeleteAgeDays = (typeof ARCHIVED_THREAD_DELETE_AGE_OPT
 
 const MS_PER_DAY = 24 * 60 * 60 * 1_000;
 
-/** The settings Restore defaults can turn back on for agents. Each one's default lets them. */
+/** The settings a Restore defaults can turn back on for agents. Each one's default lets them. */
 const AGENT_ABILITY_PLACES = [
   "threads.enableRooms",
   "threads.agentPages",
@@ -75,7 +75,10 @@ export function buildRestoreDefaultsConfirmationMessage(input: {
   readonly changedSettingLabels: ReadonlyArray<string>;
   readonly settings: ServerSettings;
 }): string {
-  const abilities = agentAbilitiesBackOn(input.settings);
+  // Only what this page's restore resets: another page's settings stay put.
+  const abilities = agentAbilitiesBackOn(input.settings).filter((ability) =>
+    input.changedSettingLabels.includes(ability.title),
+  );
   const others = input.changedSettingLabels.filter(
     (label) => !abilities.some((ability) => ability.title === label),
   );

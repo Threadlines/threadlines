@@ -13,16 +13,22 @@ export const HOSTED_STATIC_DEFAULT_SETTINGS_SECTION_PATH = "/settings/general" a
 export const VISIBLE_SETTINGS_SECTION_PATHS = [
   DEFAULT_SETTINGS_SECTION_PATH,
   "/settings/appearance",
+  "/settings/alerts",
+  "/settings/browser",
+  "/settings/keybindings",
   "/settings/threads",
   "/settings/archived",
   "/settings/providers",
+  "/settings/abilities",
   "/settings/plugins",
   "/settings/instructions",
-  "/settings/source-control",
-  "/settings/connections",
   "/settings/devices",
   "/settings/computer",
-  "/settings/keybindings",
+  "/settings/source-control",
+  "/settings/commits",
+  "/settings/worktrees",
+  CONNECTIONS_SETTINGS_SECTION_PATH,
+  "/settings/diagnostics",
 ] as const;
 
 export type SettingsSectionPath = (typeof VISIBLE_SETTINGS_SECTION_PATHS)[number];
@@ -30,13 +36,17 @@ export type SettingsSectionPath = (typeof VISIBLE_SETTINGS_SECTION_PATHS)[number
 export const HOSTED_STATIC_SETTINGS_SECTION_PATHS = [
   HOSTED_STATIC_DEFAULT_SETTINGS_SECTION_PATH,
   "/settings/appearance",
+  "/settings/alerts",
   "/settings/threads",
   "/settings/archived",
   "/settings/providers",
+  "/settings/abilities",
   "/settings/plugins",
   "/settings/instructions",
   "/settings/source-control",
-  "/settings/connections",
+  "/settings/commits",
+  "/settings/worktrees",
+  CONNECTIONS_SETTINGS_SECTION_PATH,
 ] as const satisfies ReadonlyArray<SettingsSectionPath>;
 
 export type HostedStaticSettingsSectionPath = (typeof HOSTED_STATIC_SETTINGS_SECTION_PATHS)[number];

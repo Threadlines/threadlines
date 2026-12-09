@@ -1059,9 +1059,9 @@ describe("ChatMarkdown", () => {
       serverVersion: "0.8.0",
       capabilities: { repositoryIdentity: true },
     });
-    // Stands in for the Threads settings page: its row mounts a beat after the
-    // page does, as settings rows do while their data loads.
-    function ThreadsSettingsPage() {
+    // Stands in for the Agent abilities settings page: its row mounts a beat
+    // after the page does, as settings rows do while their data loads.
+    function AgentAbilitiesSettingsPage() {
       usePlaceArrival();
       const [drawn, setDrawn] = useState(false);
       useEffect(() => {
@@ -1075,7 +1075,7 @@ describe("ChatMarkdown", () => {
         <>
           <ChatMarkdown
             text={[
-              "Turn on [Settings › Threads › New threads › Agents can start threads](threadlines-place:threads.agentThreads).",
+              "Turn on [Settings › Agent abilities › What agents may do › Agents can start threads](threadlines-place:threads.agentThreads).",
               "The [old switch](threadlines-place:threads.renamedSince) is gone.",
             ].join(" ")}
             cwd="/repo/project"
@@ -1091,8 +1091,8 @@ describe("ChatMarkdown", () => {
         createRoute({ getParentRoute: () => rootRoute, path: "/" }),
         createRoute({
           getParentRoute: () => rootRoute,
-          path: "/settings/threads",
-          component: ThreadsSettingsPage,
+          path: "/settings/abilities",
+          component: AgentAbilitiesSettingsPage,
         }),
       ]),
       history: createMemoryHistory({ initialEntries: ["/"] }),
@@ -1101,18 +1101,18 @@ describe("ChatMarkdown", () => {
 
     try {
       const chip = page.getByRole("link", {
-        name: "Settings › Threads › New threads › Agents can start threads",
+        name: "Settings › Agent abilities › What agents may do › Agents can start threads",
       });
       // Opened another way (a new tab), it still names the place to highlight.
       await expect
         .element(chip)
-        .toHaveAttribute("href", "/settings/threads#place=threads.agentThreads&n=0");
+        .toHaveAttribute("href", "/settings/abilities#place=threads.agentThreads&n=0");
       // A place this build doesn't know keeps its words and loses its link.
       await expect.element(page.getByText("old switch")).toBeVisible();
       expect(document.querySelectorAll("a")).toHaveLength(1);
 
       await chip.click();
-      await vi.waitFor(() => expect(router.state.location.pathname).toBe("/settings/threads"));
+      await vi.waitFor(() => expect(router.state.location.pathname).toBe("/settings/abilities"));
       const overlayIn = () =>
         document.querySelector('[data-place="threads.agentThreads"] > .place-arrival-overlay');
       await vi.waitFor(() => expect(overlayIn()).not.toBeNull());

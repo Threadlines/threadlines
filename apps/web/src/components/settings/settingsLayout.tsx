@@ -1,7 +1,13 @@
 import { placeById, type SettingsPlaceId } from "@threadlines/shared/appPlaces";
 import { type SearchQuery, searchMatchRanges } from "@threadlines/shared/placeSearch";
-import { Undo2Icon } from "lucide-react";
-import { type ComponentPropsWithoutRef, createContext, type ReactNode, useContext } from "react";
+import { ChevronRightIcon, Undo2Icon } from "lucide-react";
+import {
+  type ComponentPropsWithoutRef,
+  createContext,
+  type ReactNode,
+  useContext,
+  useId,
+} from "react";
 
 import { cn } from "../../lib/utils";
 import { Button } from "../ui/button";
@@ -32,6 +38,9 @@ export function SettingsGroup({ className, ...props }: ComponentPropsWithoutRef<
  */
 export const SETTINGS_GROUP_ROW_CLASS =
   "relative not-first:before:pointer-events-none not-first:before:absolute not-first:before:top-0 not-first:before:right-0 not-first:before:left-3.5 not-first:before:h-px not-first:before:bg-group-divider";
+
+/** A row that depends on the row above it: its text and its hairline start 36px in. */
+const NESTED_ROW_CLASS = "ps-9 not-first:before:left-9";
 
 /**
  * The page's title with optional page-wide actions on its line (plain, as
@@ -91,6 +100,10 @@ export function SettingsPageHeader({
  * passes `place`: its title comes from the catalog, so agents and the screen
  * use the same words, and `data-place` lets a place link find it. Unlike rows,
  * a section shows no description unless it passes one.
+ *
+ * `collapsible` folds the rows away behind the header: the whole header row
+ * is one button (the title's, stretched over it), with Show or Hide and a
+ * chevron at its right edge. Folded rows stay mounted, only hidden.
  */
 export function SettingsSection({
   place,
@@ -98,6 +111,7 @@ export function SettingsSection({
   description,
   headerAction,
   bare = false,
+  collapsible,
   children,
   className,
   contentClassName,
@@ -112,20 +126,43 @@ export function SettingsSection({
   headerAction?: ReactNode;
   /** Render the content as is, without the group around it. */
   bare?: boolean;
+  /** Folds the rows behind the header, which opens and closes them from anywhere on it. */
+  collapsible?: { readonly open: boolean; readonly onOpenChange: (open: boolean) => void };
   children: ReactNode;
   contentClassName?: string;
 }) {
+  const contentId = useId();
   const resolvedTitle = title ?? (place === undefined ? undefined : placeById(place).title);
   const hasHeader =
     resolvedTitle !== undefined || description !== undefined || headerAction !== undefined;
+  const folded = collapsible !== undefined && !collapsible.open;
+  const resolvedContentClassName = cn(contentClassName, folded && "hidden");
   return (
     <section {...sectionProps} data-place={place} className={cn("flex flex-col gap-2", className)}>
       {hasHeader ? (
-        <div className="flex items-end justify-between gap-3 px-1">
+        <div
+          className={cn(
+            "flex items-end justify-between gap-3 px-1",
+            collapsible &&
+              "group/fold relative -mx-1 rounded-md px-2 py-1 select-none has-focus-visible:ring-1 has-focus-visible:ring-focus-ring",
+          )}
+        >
           <div className="min-w-0 space-y-0.5">
             {resolvedTitle !== undefined ? (
               <h2 className="text-[15px] leading-5 font-semibold text-foreground">
-                {resolvedTitle}
+                {collapsible ? (
+                  <button
+                    type="button"
+                    aria-expanded={collapsible.open}
+                    aria-controls={contentId}
+                    onClick={() => collapsible.onOpenChange(!collapsible.open)}
+                    className="cursor-pointer text-left outline-hidden after:absolute after:inset-0 after:rounded-md after:content-['']"
+                  >
+                    {resolvedTitle}
+                  </button>
+                ) : (
+                  resolvedTitle
+                )}
               </h2>
             ) : null}
             {description ? (
@@ -135,12 +172,30 @@ export function SettingsSection({
           {headerAction ? (
             <div className="flex shrink-0 items-center gap-1.5">{headerAction}</div>
           ) : null}
+          {collapsible ? (
+            <span
+              aria-hidden="true"
+              className="flex h-5 shrink-0 items-center gap-1 text-[11px] text-muted-foreground transition-colors group-hover/fold:text-foreground"
+            >
+              {collapsible.open ? "Hide" : "Show"}
+              <ChevronRightIcon
+                className={cn(
+                  "size-3 transition-transform motion-reduce:transition-none",
+                  collapsible.open && "rotate-90",
+                )}
+              />
+            </span>
+          ) : null}
         </div>
       ) : null}
       {bare ? (
-        <div className={cn("relative", contentClassName)}>{children}</div>
+        <div id={contentId} className={cn("relative", resolvedContentClassName)}>
+          {children}
+        </div>
       ) : (
-        <SettingsGroup className={contentClassName}>{children}</SettingsGroup>
+        <SettingsGroup id={contentId} className={resolvedContentClassName}>
+          {children}
+        </SettingsGroup>
       )}
     </section>
   );
@@ -206,6 +261,8 @@ export function SettingsRow({
   status,
   resetAction,
   control,
+  nested = false,
+  inactive = false,
   children,
   className,
   ...rowProps
@@ -215,6 +272,13 @@ export function SettingsRow({
     status?: ReactNode;
     resetAction?: ReactNode;
     control?: ReactNode;
+    /** Depends on the row above it, so it sits indented under that row. */
+    nested?: boolean;
+    /**
+     * The row it depends on is off, so its title reads muted. The description
+     * stays full strength: it says why the control is off.
+     */
+    inactive?: boolean;
     children?: ReactNode;
   }) {
   const words = place === undefined ? null : placeById(place);
@@ -237,6 +301,7 @@ export function SettingsRow({
       className={cn(
         SETTINGS_GROUP_ROW_CLASS,
         "px-3.5",
+        nested && NESTED_ROW_CLASS,
         children ? "pt-2.5 pb-0" : "py-2.5",
         className,
       )}
@@ -244,7 +309,12 @@ export function SettingsRow({
       <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
         <div className="min-w-0 flex-1 space-y-0.5">
           <div className="flex min-h-5 items-center gap-1.5">
-            <h3 className="text-[13.5px] leading-[19px] font-medium text-foreground">
+            <h3
+              className={cn(
+                "text-[13.5px] leading-[19px] font-medium",
+                inactive ? "text-muted-foreground" : "text-foreground",
+              )}
+            >
               {shownTitle}
             </h3>
             {badge}

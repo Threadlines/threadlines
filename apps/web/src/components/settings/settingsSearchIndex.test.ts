@@ -6,7 +6,12 @@ import {
 import { DEFAULT_RESOLVED_KEYBINDINGS } from "@threadlines/shared/keybindings";
 import { describe, expect, it } from "vite-plus/test";
 
-import type { SettingsPlaceSearchId, SettingsSurface } from "./settingsPlaceAvailability";
+import {
+  placeShown,
+  STATIC_SIGNALS,
+  type SettingsPlaceSearchId,
+  type SettingsSurface,
+} from "./settingsPlaceAvailability";
 import { rankSettingsSearch, settingsSearchItems } from "./settingsSearchIndex";
 
 function provider(overrides: Partial<ServerProvider>): ServerProvider {
@@ -96,6 +101,29 @@ describe("settings search", () => {
     const results = search("wrap", { shown }).results;
     expect(results.some((result) => result.item.type === "shortcut")).toBe(false);
     expect(search("wrap", { shown }).countByPage.get("settings.threads")).toBe(3);
+  });
+
+  it("finds Diagnostics by what people notice", () => {
+    expect(keysOf("cpu")).toContain("settings.diagnostics");
+  });
+
+  it("offers the phone only what the phone app opens", () => {
+    const phoneShown = (id: SettingsPlaceSearchId) =>
+      placeShown({ ...STATIC_SIGNALS, phone: true, desktopApp: false }, id);
+    const keys = search("", { surface: "phone", shown: phoneShown }).results.map(
+      (result) => result.item.key,
+    );
+    const all = settingsSearchItems({
+      surface: "phone",
+      shown: phoneShown,
+      providers: [],
+      keybindings: DEFAULT_RESOLVED_KEYBINDINGS,
+    }).map((item) => item.key);
+    for (const key of [...keys, ...all]) {
+      expect(key).not.toMatch(/^(computer|keybindings|diagnostics)\./);
+      expect(key).not.toMatch(/^settings\.(computer|keybindings|diagnostics)$/);
+    }
+    expect(all.some((key) => key.startsWith("shortcut:"))).toBe(false);
   });
 
   it("files the phone's paired-computer settings under This computer", () => {

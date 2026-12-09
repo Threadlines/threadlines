@@ -23,6 +23,23 @@ export function placeScopeFromSearch(
   };
 }
 
+/**
+ * The computer and project a Code settings page keeps (`?environment=&project=`),
+ * each on its own: a Source Control address may name a project with no
+ * computer, which means that project on this computer.
+ */
+export function codeSettingsScopeSearch(search: Record<string, unknown>): {
+  readonly environment?: string;
+  readonly project?: string;
+} {
+  const environment = search["environment"];
+  const project = search["project"];
+  return {
+    ...(typeof environment === "string" && environment.length > 0 ? { environment } : {}),
+    ...(typeof project === "string" && project.length > 0 ? { project } : {}),
+  };
+}
+
 /** The search params a page keeps for placeScopeFromSearch. */
 export function placeScopeSearch(search: Record<string, unknown>): {
   readonly environment?: string;

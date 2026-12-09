@@ -67,7 +67,7 @@ describe("app_guide", () => {
     const result = await Effect.runPromise(guide({ query: "why can't you start threads" }));
     expect(result.outcome).toBe("ok");
     expect(result.answer).toContain(
-      "[Settings › Threads › New threads › Agents can start threads](threadlines-place:threads.agentThreads)",
+      "[Settings › Agent abilities › What agents may do › Agents can start threads](threadlines-place:threads.agentThreads)",
     );
     expect(result.answer).toContain("Now on Denys's MacBook Pro: Ask me first");
     // Only what an answer shows is read: none of this computer's values for the theme.

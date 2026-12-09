@@ -41,7 +41,13 @@ import { ScrollArea } from "../ui/scroll-area";
 import { Skeleton } from "../ui/skeleton";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { failureNotice, toastManager } from "../ui/toast";
-import { SettingsPageContainer, SettingsPageHeader, SettingsSection } from "./settingsLayout";
+import {
+  SettingsGroup,
+  SettingsPageContainer,
+  SettingsPageHeader,
+  SettingsSection,
+} from "./settingsLayout";
+import { formatDiagnosticsDescription } from "./SettingsPanels.logic";
 import { ThreadCpuUsageSection } from "./ThreadCpuUsageSection";
 
 const NUMBER_FORMAT = new Intl.NumberFormat();
@@ -1143,10 +1149,21 @@ export function DiagnosticsSettingsPanel() {
 
   return (
     <SettingsPageContainer>
-      <SettingsPageHeader
-        title="Diagnostics"
-        description="What Threadlines is running and how long things take, for troubleshooting."
-      />
+      <SettingsPageHeader section="/settings/diagnostics" />
+      <SettingsGroup>
+        <p
+          className="px-3.5 py-2.5 text-[12.5px] leading-[18px] text-muted-foreground"
+          data-testid="diagnostics-tracing-note"
+        >
+          {formatDiagnosticsDescription({
+            localTracingEnabled: observability?.localTracingEnabled ?? false,
+            otlpTracesEnabled: observability?.otlpTracesEnabled ?? false,
+            otlpTracesUrl: observability?.otlpTracesUrl,
+            otlpMetricsEnabled: observability?.otlpMetricsEnabled ?? false,
+            otlpMetricsUrl: observability?.otlpMetricsUrl,
+          })}
+        </p>
+      </SettingsGroup>
       {isProcessInitialLoading || isResourceInitialLoading || isInitialLoading ? (
         <span className="sr-only" role="status">
           Loading diagnostics

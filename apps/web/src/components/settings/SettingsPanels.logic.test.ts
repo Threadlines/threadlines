@@ -77,6 +77,15 @@ describe("buildRestoreDefaultsConfirmationMessage", () => {
     );
   });
 
+  it("leaves out abilities another page's restore covers", () => {
+    expect(
+      buildRestoreDefaultsConfirmationMessage({
+        changedSettingLabels: ["Time format"],
+        settings: { ...DEFAULT_SERVER_SETTINGS, enableRooms: false },
+      }),
+    ).toBe("Restore default settings?\n\nThis will reset: Time format.");
+  });
+
   it("only lists what resets when agents get nothing back", () => {
     expect(
       buildRestoreDefaultsConfirmationMessage({

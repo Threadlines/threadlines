@@ -44,7 +44,6 @@ import {
 import { useScopeMachines } from "./useScopeMachines";
 import { ProjectBriefSection } from "./ProjectBriefSection";
 import { ProjectNotesSection, type ThreadTitleLookup } from "./ProjectNotesSection";
-import { usePrimaryEnvironmentDescriptor } from "../../environments/primary";
 import { useProjectBriefSupport } from "../../projectBrief";
 
 interface InstructionDraft {
@@ -265,7 +264,6 @@ export function AgentInstructionsSettingsPanel() {
     [machines],
   );
   const keepsProjectContext = useProjectBriefSupport();
-  const primaryEnvironmentId = usePrimaryEnvironmentDescriptor()?.environmentId ?? null;
   const threadTitle = useCallback<ThreadTitleLookup>(
     (environmentId, threadId) =>
       sidebarThreads.find(
@@ -641,10 +639,6 @@ export function AgentInstructionsSettingsPanel() {
           projectId={selectedProjectRecord.id}
           supported={keepsProjectContext(selectedProjectRecord.environmentId)}
           threadTitle={threadTitle}
-          ownComputer={selectedProjectRecord.environmentId === primaryEnvironmentId}
-          ownComputerLabel={
-            primaryEnvironmentId === null ? "this device" : computerLabel(primaryEnvironmentId)
-          }
         />
       ) : null}
 
