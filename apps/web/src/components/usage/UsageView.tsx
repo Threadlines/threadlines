@@ -470,39 +470,41 @@ function UsagePlanLimits({
                         {meter.detail}
                       </span>
                     </span>
-                    <div
-                      role="meter"
-                      aria-label={`${row.label} ${meter.label} ${meter.usedPercent}% used${usagePaceLabel(meter.paceDetail)}`}
-                      aria-valuemin={0}
-                      aria-valuemax={100}
-                      aria-valuenow={meter.usedPercent}
-                      className="relative h-[3px] w-full"
-                    >
+                    {!meter.unlimited ? (
                       <div
-                        className="h-full w-full overflow-hidden bg-border/40"
-                        style={usagePaceCutoutStyle(
-                          meter.elapsedPercent !== undefined && meter.paceDetail !== undefined
-                            ? meter.elapsedPercent
-                            : undefined,
-                        )}
+                        role="meter"
+                        aria-label={`${row.label} ${meter.label} ${meter.usedPercent}% used${usagePaceLabel(meter.paceDetail)}`}
+                        aria-valuemin={0}
+                        aria-valuemax={100}
+                        aria-valuenow={meter.usedPercent}
+                        className="relative h-[3px] w-full"
                       >
                         <div
-                          className="h-full"
-                          style={{
-                            width: `${Math.max(0, Math.min(100, meter.usedPercent))}%`,
-                            backgroundColor:
-                              usageMeterColor(meter.usedPercent, meter.warning) ?? fill,
-                          }}
-                        />
+                          className="h-full w-full overflow-hidden bg-border/40"
+                          style={usagePaceCutoutStyle(
+                            meter.elapsedPercent !== undefined && meter.paceDetail !== undefined
+                              ? meter.elapsedPercent
+                              : undefined,
+                          )}
+                        >
+                          <div
+                            className="h-full"
+                            style={{
+                              width: `${Math.max(0, Math.min(100, meter.usedPercent))}%`,
+                              backgroundColor:
+                                usageMeterColor(meter.usedPercent, meter.warning) ?? fill,
+                            }}
+                          />
+                        </div>
+                        {meter.elapsedPercent !== undefined && meter.paceDetail !== undefined ? (
+                          <UsagePaceMark
+                            elapsedPercent={meter.elapsedPercent}
+                            usedPercent={meter.usedPercent}
+                            detail={meter.paceDetail}
+                          />
+                        ) : null}
                       </div>
-                      {meter.elapsedPercent !== undefined && meter.paceDetail !== undefined ? (
-                        <UsagePaceMark
-                          elapsedPercent={meter.elapsedPercent}
-                          usedPercent={meter.usedPercent}
-                          detail={meter.paceDetail}
-                        />
-                      ) : null}
-                    </div>
+                    ) : null}
                   </div>
                 ))}
                 {row.notice ? (
@@ -531,35 +533,101 @@ function UsagePlanLimits({
   );
 }
 
-/** "Last 7 days, mostly from long chats 92% · ...", each habit's tip on hover. */
+const USAGE_LIMIT_SOURCE_KIND_LABELS = {
+  agent: "Agent",
+  skill: "Skill",
+  plugin: "Plugin",
+  mcpServer: "MCP server",
+} as const;
+
+/** "Last 7 days, mostly from long chats 92% · ...", plus attributed sources and suggestions. */
 function UsageLimitHabitsText({ line }: { readonly line: UsageLimitHabitsLine }) {
   const requests = line.requestCount.toLocaleString();
   const chats = `${line.sessionCount.toLocaleString()} ${line.sessionCount === 1 ? "chat" : "chats"}`;
+  const windowLabel = line.window === "day" ? "Last 24 hours" : "Last 7 days";
+  const historyTooltip = `From ${requests} requests in ${chats} in this computer's Claude history. Approximate: the categories overlap, and other devices and claude.ai aren't counted.`;
+  const hasHabits = line.habits.length > 0;
+  const hasSources = line.sources.length > 0;
+  const hasRecommendations = line.recommendations.length > 0;
+
   return (
-    <p
-      className="min-w-0 text-xs leading-5 text-muted-foreground @xl:col-span-2"
+    <div
+      className="min-w-0 space-y-0.5 text-xs leading-5 text-muted-foreground @xl:col-span-2"
       data-testid="usage-limit-habits"
     >
-      <TooltipWrapper
-        tooltip={`From ${requests} requests in ${chats} in this computer's Claude history. Approximate: the habits overlap, and other devices and claude.ai aren't counted.`}
-      >
-        <span>{line.window === "day" ? "Last 24 hours" : "Last 7 days"}, mostly from </span>
-      </TooltipWrapper>
-      {line.habits.map((habit, index) => (
-        <Fragment key={habit.key}>
-          {index > 0 ? " · " : null}
-          {/* A habit and its share stay on one line when the text wraps. */}
-          <span className="whitespace-nowrap">
-            <TooltipWrapper tooltip={habit.tip}>
-              <span className="text-foreground/90 underline decoration-muted-foreground/50 decoration-dotted underline-offset-[3px]">
-                {habit.phrase}
+      {hasHabits ? (
+        <p className="min-w-0">
+          <TooltipWrapper tooltip={historyTooltip}>
+            <span>{windowLabel}, mostly from </span>
+          </TooltipWrapper>
+          {line.habits.map((habit, index) => (
+            <Fragment key={habit.key}>
+              {index > 0 ? " · " : null}
+              {/* A habit and its share stay on one line when the text wraps. */}
+              <span className="whitespace-nowrap">
+                <TooltipWrapper tooltip={habit.tip}>
+                  <span className="text-foreground/90 underline decoration-muted-foreground/50 decoration-dotted underline-offset-[3px]">
+                    {habit.phrase}
+                  </span>
+                </TooltipWrapper>{" "}
+                <span className={NUMBER_CLASS}>{Math.round(habit.pct)}%</span>
               </span>
-            </TooltipWrapper>{" "}
-            <span className={NUMBER_CLASS}>{Math.round(habit.pct)}%</span>
-          </span>
-        </Fragment>
-      ))}
-    </p>
+            </Fragment>
+          ))}
+        </p>
+      ) : null}
+      {hasSources ? (
+        <p className="min-w-0" data-testid="usage-limit-sources">
+          {!hasHabits ? (
+            <TooltipWrapper tooltip={historyTooltip}>
+              <span>{windowLabel}, top sources </span>
+            </TooltipWrapper>
+          ) : (
+            <span>Top sources </span>
+          )}
+          {line.sources.map((source, index) => (
+            <Fragment key={`${source.kind}:${source.name}`}>
+              {index > 0 ? " · " : null}
+              <span className="whitespace-nowrap">
+                <TooltipWrapper
+                  tooltip={`${USAGE_LIMIT_SOURCE_KIND_LABELS[source.kind]} · ${Math.round(source.pct)}% of weighted local usage`}
+                >
+                  <span className="text-foreground/90 underline decoration-muted-foreground/50 decoration-dotted underline-offset-[3px]">
+                    {source.name}
+                  </span>
+                </TooltipWrapper>{" "}
+                <span className={NUMBER_CLASS}>{Math.round(source.pct)}%</span>
+              </span>
+            </Fragment>
+          ))}
+        </p>
+      ) : null}
+      {hasRecommendations ? (
+        <p className="min-w-0" data-testid="usage-limit-recommendations">
+          {!hasHabits && !hasSources ? (
+            <TooltipWrapper tooltip={historyTooltip}>
+              <span>{windowLabel}, suggested </span>
+            </TooltipWrapper>
+          ) : (
+            <span>Suggested </span>
+          )}
+          {line.recommendations.map((rec, index) => (
+            <Fragment key={`${rec.key}:${rec.title}`}>
+              {index > 0 ? " · " : null}
+              {rec.detail ? (
+                <TooltipWrapper tooltip={rec.detail}>
+                  <span className="text-foreground/90 underline decoration-muted-foreground/50 decoration-dotted underline-offset-[3px]">
+                    {rec.title}
+                  </span>
+                </TooltipWrapper>
+              ) : (
+                <span className="text-foreground/90">{rec.title}</span>
+              )}
+            </Fragment>
+          ))}
+        </p>
+      ) : null}
+    </div>
   );
 }
 

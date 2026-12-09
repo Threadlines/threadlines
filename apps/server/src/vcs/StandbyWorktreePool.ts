@@ -63,6 +63,7 @@ import {
   GitVcsDriver,
   STANDBY_WORKTREE_LOCK_PREFIX,
 } from "./GitVcsDriver.ts";
+import { writeWorktreeOriginMarker } from "./worktreeRoots.ts";
 
 export const DEFAULT_MAX_STANDBYS_PER_SERVER = 2;
 export const DEFAULT_STANDBY_IDLE_MS = 15 * 60_000;
@@ -1875,6 +1876,12 @@ export const makeStandbyWorktreePool = (options?: StandbyWorktreePoolOptions) =>
         if (git.invalidateListRefsCache !== undefined) {
           yield* git.invalidateListRefsCache(picked.record.repoRoot).pipe(Effect.ignore);
         }
+        // Stamp a fresh Threadlines provenance marker so automatic cleanup and
+        // manual cleanup know when this checkout was claimed for a thread.
+        yield* writeWorktreeOriginMarker({
+          worktreePath: picked.record.worktreePath,
+          copyWorktreeInclude: false,
+        }).pipe(Effect.ignore);
         entriesById.delete(picked.entryId);
         yield* repository.deleteById(picked.entryId).pipe(Effect.ignore);
         return { path: picked.record.worktreePath, branch: input.newBranch };

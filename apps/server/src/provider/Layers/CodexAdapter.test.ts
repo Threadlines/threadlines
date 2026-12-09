@@ -26,6 +26,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it, vi } from "@effect/vitest";
 
 import * as Context from "effect/Context";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
@@ -495,6 +496,19 @@ class FakeCodexRuntime implements CodexSessionRuntimeShape {
       this.listSkillsCalls.push(input);
       return Effect.promise(() => this.listSkillsImpl(input));
     });
+
+  public readThreadUsageImpl?: () => Promise<{
+    readonly providerThreadId: string;
+    readonly response: EffectCodexSchema.V2GetAccountTokenUsageResponse;
+  }>;
+
+  readThreadUsage = () =>
+    this.readThreadUsageImpl
+      ? Effect.promise(() => this.readThreadUsageImpl!())
+      : Effect.succeed({
+          providerThreadId: "provider-thread-1",
+          response: { dailyUsageBuckets: [], summary: {}, threadUsage: null },
+        });
 
   readMcpResource = () =>
     Effect.succeed<EffectCodexSchema.V2McpResourceReadResponse>({ contents: [] });
@@ -3465,6 +3479,334 @@ lifecycleLayer("CodexAdapterLive lifecycle", (it) => {
         compactsAutomatically: true,
       });
     }),
+  );
+
+  it.effect(
+    "attaches per-thread Codex usage estimates after turn completion and invalidates them on rollback",
+    () =>
+      Effect.gen(function* () {
+        const { adapter, runtime } = yield* startLifecycleRuntime();
+        const secondReadStarted = yield* Deferred.make<void>();
+        let resolveRollbackRead:
+          | ((value: {
+              readonly providerThreadId: string;
+              readonly response: EffectCodexSchema.V2GetAccountTokenUsageResponse;
+            }) => void)
+          | undefined;
+        let callCount = 0;
+        runtime.readThreadUsageImpl = () => {
+          callCount += 1;
+          if (callCount === 1) {
+            return Promise.resolve({
+              providerThreadId: "codex-thread-1",
+              response: {
+                dailyUsageBuckets: [],
+                summary: {},
+                threadUsage: {
+                  threadId: "codex-thread-1",
+                  estimatedUsageCreditsMicros: 2_500_000,
+                  estimatedUsageUsdMicros: 45_000,
+                  groups: [
+                    {
+                      model: "gpt-6.2-sol",
+                      reasoningEffort: "high",
+                      estimatedUsageCreditsMicros: 2_500_000,
+                      totalTokens: 11_839,
+                    },
+                  ],
+                },
+              },
+            });
+          }
+          Effect.runSync(Deferred.succeed(secondReadStarted, undefined));
+          return new Promise((resolve) => {
+            resolveRollbackRead = resolve;
+          });
+        };
+
+        const firstThreeFiber = yield* Stream.runCollect(Stream.take(adapter.streamEvents, 3)).pipe(
+          Effect.forkChild,
+        );
+
+        yield* runtime.emit({
+          id: asEventId("evt-usage-1"),
+          kind: "notification",
+          provider: ProviderDriverKind.make("codex"),
+          threadId: asThreadId("thread-1"),
+          providerThreadId: "codex-thread-1",
+          turnId: asTurnId("turn-1"),
+          createdAt: "2026-01-01T00:00:00.000Z",
+          method: "thread/tokenUsage/updated",
+          payload: {
+            threadId: "codex-thread-1",
+            turnId: "turn-1",
+            tokenUsage: {
+              total: {
+                inputTokens: 11_833,
+                cachedInputTokens: 3456,
+                outputTokens: 6,
+                reasoningOutputTokens: 0,
+                totalTokens: 11_839,
+              },
+              last: {
+                inputTokens: 120,
+                cachedInputTokens: 0,
+                outputTokens: 6,
+                reasoningOutputTokens: 0,
+                totalTokens: 126,
+              },
+              modelContextWindow: 258_400,
+            },
+          },
+        } satisfies ProviderEvent);
+
+        yield* runtime.emit({
+          id: asEventId("evt-turn-1-done"),
+          kind: "notification",
+          provider: ProviderDriverKind.make("codex"),
+          threadId: asThreadId("thread-1"),
+          providerThreadId: "codex-thread-1",
+          turnId: asTurnId("turn-1"),
+          createdAt: "2026-01-01T00:00:01.000Z",
+          method: "turn/completed",
+          payload: {
+            threadId: "codex-thread-1",
+            turn: { id: "turn-1", items: [], status: "completed", error: null },
+          },
+        } satisfies ProviderEvent);
+
+        const firstBatch = Array.from(yield* Fiber.join(firstThreeFiber));
+        assert.equal(firstBatch.length, 3);
+        const enriched = firstBatch[2];
+        assert.equal(enriched?.type, "thread.token-usage.updated");
+        if (enriched?.type === "thread.token-usage.updated") {
+          assert.equal(enriched.eventId, asEventId("evt-turn-1-done:thread-usage"));
+          assert.equal(enriched.turnId, asTurnId("turn-1"));
+          assert.deepEqual(enriched.payload.usage.threadUsage, {
+            estimatedUsageCreditsMicros: 2_500_000,
+            estimatedUsageUsdMicros: 45_000,
+            groups: [
+              {
+                model: "gpt-6.2-sol",
+                reasoningEffort: "high",
+                estimatedUsageCreditsMicros: 2_500_000,
+                totalTokens: 11_839,
+              },
+            ],
+          });
+        }
+
+        // Emit a mid-turn update for turn 2; it carries forward turn 1's threadUsage
+        // until turn 2 completes, then rollback drops it completely.
+        const carriedFiber = yield* Stream.runHead(adapter.streamEvents).pipe(Effect.forkChild);
+        yield* runtime.emit({
+          id: asEventId("evt-usage-2"),
+          kind: "notification",
+          provider: ProviderDriverKind.make("codex"),
+          threadId: asThreadId("thread-1"),
+          providerThreadId: "codex-thread-1",
+          turnId: asTurnId("turn-2"),
+          createdAt: "2026-01-01T00:00:02.000Z",
+          method: "thread/tokenUsage/updated",
+          payload: {
+            threadId: "codex-thread-1",
+            turnId: "turn-2",
+            tokenUsage: {
+              total: {
+                inputTokens: 20_000,
+                cachedInputTokens: 5000,
+                outputTokens: 100,
+                reasoningOutputTokens: 0,
+                totalTokens: 20_100,
+              },
+              last: {
+                inputTokens: 200,
+                cachedInputTokens: 0,
+                outputTokens: 50,
+                reasoningOutputTokens: 0,
+                totalTokens: 250,
+              },
+              modelContextWindow: 258_400,
+            },
+          },
+        } satisfies ProviderEvent);
+
+        const carried = yield* Fiber.join(carriedFiber);
+        assert.equal(carried._tag, "Some");
+        if (carried._tag === "Some" && carried.value.type === "thread.token-usage.updated") {
+          assert.equal(
+            carried.value.payload.usage.threadUsage?.estimatedUsageCreditsMicros,
+            2_500_000,
+          );
+        }
+
+        // Complete turn 2 (starting an in-flight readThreadUsage), then immediately roll back.
+        const turn2DoneFiber = yield* Stream.runHead(adapter.streamEvents).pipe(Effect.forkChild);
+        yield* runtime.emit({
+          id: asEventId("evt-turn-2-done"),
+          kind: "notification",
+          provider: ProviderDriverKind.make("codex"),
+          threadId: asThreadId("thread-1"),
+          providerThreadId: "codex-thread-1",
+          turnId: asTurnId("turn-2"),
+          createdAt: "2026-01-01T00:00:03.000Z",
+          method: "turn/completed",
+          payload: {
+            threadId: "codex-thread-1",
+            turn: { id: "turn-2", items: [], status: "completed", error: null },
+          },
+        } satisfies ProviderEvent);
+        const turn2Done = yield* Fiber.join(turn2DoneFiber);
+        assert.equal(turn2Done._tag, "Some");
+        yield* Deferred.await(secondReadStarted);
+
+        yield* adapter.rollbackThread(asThreadId("thread-1"), 1);
+
+        // Even if the superseded in-flight read resolves late, it must be discarded.
+        resolveRollbackRead?.({
+          providerThreadId: "codex-thread-1",
+          response: {
+            dailyUsageBuckets: [],
+            summary: {},
+            threadUsage: {
+              threadId: "codex-thread-1",
+              estimatedUsageCreditsMicros: 9_999_999,
+              groups: [],
+            },
+          },
+        });
+        yield* Effect.yieldNow;
+
+        // Next token notification after rollback must NOT inherit pre-rollback spend.
+        const afterRollbackFiber = yield* Stream.runHead(adapter.streamEvents).pipe(
+          Effect.forkChild,
+        );
+        yield* runtime.emit({
+          id: asEventId("evt-usage-after-rollback"),
+          kind: "notification",
+          provider: ProviderDriverKind.make("codex"),
+          threadId: asThreadId("thread-1"),
+          providerThreadId: "codex-thread-1",
+          turnId: asTurnId("turn-3"),
+          createdAt: "2026-01-01T00:00:04.000Z",
+          method: "thread/tokenUsage/updated",
+          payload: {
+            threadId: "codex-thread-1",
+            turnId: "turn-3",
+            tokenUsage: {
+              total: {
+                inputTokens: 1_000,
+                cachedInputTokens: 0,
+                outputTokens: 10,
+                reasoningOutputTokens: 0,
+                totalTokens: 1_010,
+              },
+              last: {
+                inputTokens: 1_000,
+                cachedInputTokens: 0,
+                outputTokens: 10,
+                reasoningOutputTokens: 0,
+                totalTokens: 1_010,
+              },
+              modelContextWindow: 258_400,
+            },
+          },
+        } satisfies ProviderEvent);
+
+        const afterRollback = yield* Fiber.join(afterRollbackFiber);
+        assert.equal(afterRollback._tag, "Some");
+        if (afterRollback._tag === "Some") {
+          assert.equal(afterRollback.value.type, "thread.token-usage.updated");
+          if (afterRollback.value.type === "thread.token-usage.updated") {
+            assert.equal(afterRollback.value.payload.usage.threadUsage, undefined);
+          }
+        }
+      }),
+  );
+
+  it.effect(
+    "reads Codex threadUsage even when turn/completed precedes the first tokenUsage notification",
+    () =>
+      Effect.gen(function* () {
+        const { adapter, runtime } = yield* startLifecycleRuntime();
+        const readDone = yield* Deferred.make<void>();
+        runtime.readThreadUsageImpl = () =>
+          Promise.resolve({
+            providerThreadId: "codex-thread-resumed",
+            response: {
+              dailyUsageBuckets: [],
+              summary: {},
+              threadUsage: {
+                threadId: "codex-thread-resumed",
+                estimatedUsageCreditsMicros: 1_250_000,
+                groups: [],
+              },
+            },
+          }).finally(() => {
+            Effect.runSync(Deferred.succeed(readDone, undefined));
+          });
+
+        const completedFiber = yield* Stream.runHead(adapter.streamEvents).pipe(Effect.forkChild);
+        yield* runtime.emit({
+          id: asEventId("evt-resumed-done"),
+          kind: "notification",
+          provider: ProviderDriverKind.make("codex"),
+          threadId: asThreadId("thread-1"),
+          providerThreadId: "codex-thread-resumed",
+          turnId: asTurnId("turn-resumed"),
+          createdAt: "2026-01-01T00:00:00.000Z",
+          method: "turn/completed",
+          payload: {
+            threadId: "codex-thread-resumed",
+            turn: { id: "turn-resumed", items: [], status: "completed", error: null },
+          },
+        } satisfies ProviderEvent);
+        yield* Fiber.join(completedFiber);
+        yield* Deferred.await(readDone);
+        yield* Effect.yieldNow;
+
+        const tokenFiber = yield* Stream.runHead(adapter.streamEvents).pipe(Effect.forkChild);
+        yield* runtime.emit({
+          id: asEventId("evt-resumed-tokens"),
+          kind: "notification",
+          provider: ProviderDriverKind.make("codex"),
+          threadId: asThreadId("thread-1"),
+          providerThreadId: "codex-thread-resumed",
+          turnId: asTurnId("turn-resumed"),
+          createdAt: "2026-01-01T00:00:01.000Z",
+          method: "thread/tokenUsage/updated",
+          payload: {
+            threadId: "codex-thread-resumed",
+            turnId: "turn-resumed",
+            tokenUsage: {
+              total: {
+                inputTokens: 4_000,
+                cachedInputTokens: 1_000,
+                outputTokens: 50,
+                reasoningOutputTokens: 0,
+                totalTokens: 4_050,
+              },
+              last: {
+                inputTokens: 4_000,
+                cachedInputTokens: 1_000,
+                outputTokens: 50,
+                reasoningOutputTokens: 0,
+                totalTokens: 4_050,
+              },
+              modelContextWindow: 258_400,
+            },
+          },
+        } satisfies ProviderEvent);
+
+        const tokenEvent = yield* Fiber.join(tokenFiber);
+        assert.equal(tokenEvent._tag, "Some");
+        if (tokenEvent._tag === "Some" && tokenEvent.value.type === "thread.token-usage.updated") {
+          assert.equal(
+            tokenEvent.value.payload.usage.threadUsage?.estimatedUsageCreditsMicros,
+            1_250_000,
+          );
+        }
+      }),
   );
 });
 

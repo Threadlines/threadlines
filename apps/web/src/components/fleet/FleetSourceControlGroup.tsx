@@ -7,6 +7,7 @@ import {
   SOURCE_CONTROL_DEFAULT_BRANCH_PUSH_POLICY_LABELS,
   SOURCE_CONTROL_DEFAULT_COMMIT_ACTION_LABELS,
 } from "@threadlines/shared/appPlaces";
+import { formatWorktreeAutoCleanupSummaryPhrase } from "@threadlines/shared/worktreeAutoCleanup";
 import { countSourceControlProjectOverrides } from "@threadlines/shared/serverSettings";
 import { useNavigate } from "@tanstack/react-router";
 import * as Option from "effect/Option";
@@ -83,6 +84,11 @@ export function formatFleetSourceControlDefaults(settings: ServerSettings): stri
   const prefix = settings.sourceControlBranchPrefix.trim();
   if (prefix.length > 0) {
     parts.push(`Prefix "${prefix}"`);
+  }
+  if (settings.autoCleanupUnusedWorktreesDays > 0) {
+    parts.push(
+      `Clean up worktrees after ${formatWorktreeAutoCleanupSummaryPhrase(settings.autoCleanupUnusedWorktreesDays)}`,
+    );
   }
   const overriddenProjects = Object.values(settings.sourceControlProjectOverrides ?? {}).filter(
     (override) => countSourceControlProjectOverrides(override) > 0,

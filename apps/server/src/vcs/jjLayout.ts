@@ -49,6 +49,25 @@ export interface JjWorkspaceLayout {
 export interface RecordedJjWorkspaceEntry {
   readonly path: string;
   readonly createdAt: string;
+  /**
+   * Filesystem identity (`dev:ino:birthtimeMs`) of the workspace folder when
+   * Threadlines created it, used to verify the folder was not forgotten and
+   * recreated externally at the same name or path.
+   */
+  readonly folderIdentity?: string;
+}
+
+export function readJjFolderIdentitySync(folderPath: string): string | null {
+  try {
+    const info = NodeFS.statSync(folderPath, { bigint: true });
+    const birthMs =
+      info.birthtime instanceof Date && Number.isFinite(info.birthtime.getTime())
+        ? String(info.birthtime.getTime())
+        : "";
+    return `${info.dev}:${info.ino}:${birthMs}`;
+  } catch {
+    return null;
+  }
 }
 
 export interface RecordedJjWorkspacesFile {
@@ -426,6 +445,10 @@ export function readRecordedJjWorkspacesSync(jjRepoDir: string): RecordedJjWorks
               typeof (entry as { createdAt?: unknown }).createdAt === "string"
                 ? (entry as { createdAt: string }).createdAt
                 : "",
+            ...(typeof (entry as { folderIdentity?: unknown }).folderIdentity === "string" &&
+            (entry as { folderIdentity: string }).folderIdentity.length > 0
+              ? { folderIdentity: (entry as { folderIdentity: string }).folderIdentity }
+              : {}),
           };
         }
       }
@@ -443,12 +466,15 @@ export function recordJjWorkspacePathSync(
   workspacePath: string,
 ): void {
   const current = readRecordedJjWorkspacesSync(jjRepoDir);
+  const realPath = safeRealPathSync(workspacePath);
+  const folderIdentity = readJjFolderIdentitySync(realPath);
   const next: RecordedJjWorkspacesFile = {
     workspaces: {
       ...current.workspaces,
       [workspaceName]: {
-        path: safeRealPathSync(workspacePath),
+        path: realPath,
         createdAt: new Date().toISOString(),
+        ...(folderIdentity !== null ? { folderIdentity } : {}),
       },
     },
   };

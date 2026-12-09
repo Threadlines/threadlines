@@ -4223,6 +4223,85 @@ describe("ClaudeAdapterLive", () => {
           assert.equal(ordinary.value.payload.usageLimit, undefined);
         }
       }
+
+      // Overage covering sends (allowed_warning or overageInUse) clears any
+      // prior blocking rejection rather than treating a later error as a
+      // resetting personal plan window.
+      const overageFiber = yield* nextCompletion();
+      yield* adapter.sendTurn({ threadId: session.threadId, input: "overage", attachments: [] });
+      harness.query.emit({
+        type: "rate_limit_event",
+        rate_limit_info: {
+          status: "rejected",
+          resetsAt: 1_767_268_800,
+          rateLimitType: "five_hour",
+        },
+        uuid: "00000000-0000-0000-0000-000000000001",
+        session_id: "sdk-session-api-error",
+      } as SDKMessage);
+      harness.query.emit({
+        type: "rate_limit_event",
+        rate_limit_info: {
+          status: "rejected",
+          resetsAt: 1_767_268_800,
+          rateLimitType: "five_hour",
+          overageStatus: "allowed_warning",
+          overageInUse: true,
+        },
+        uuid: "00000000-0000-0000-0000-000000000002",
+        session_id: "sdk-session-api-error",
+      } as SDKMessage);
+      harness.query.emit(
+        apiErrorNote({
+          error: "rate_limit",
+          text: "You've hit your session limit · resets 2:20pm (America/New_York)",
+        }),
+      );
+      harness.query.emit(
+        apiErrorResult({
+          result: "You've hit your session limit · resets 2:20pm (America/New_York)",
+          status: 429,
+          uuid: "result-overage-500",
+        }),
+      );
+      const overageEnd = yield* Fiber.join(overageFiber);
+      assert.equal(overageEnd._tag, "Some");
+      if (overageEnd._tag === "Some" && overageEnd.value.type === "turn.completed") {
+        assert.equal(overageEnd.value.payload.usageLimit, undefined);
+      }
+
+      // A pooled group budget denial (`limitScope: "group_pool"`) must not
+      // attach a personal resetting usageLimit even when the CLI error starts
+      // with "You've hit your", and clarifies that it came from a shared pool.
+      const groupPoolFiber = yield* nextCompletion();
+      yield* adapter.sendTurn({ threadId: session.threadId, input: "group pool", attachments: [] });
+      const groupPoolText = "You've hit your monthly spend limit";
+      harness.query.emit({
+        ...(apiErrorNote({ error: "rate_limit", text: groupPoolText }) as object),
+        api_error: "usage_limit_reached",
+        api_error_params: {
+          rate_limit_info: {
+            status: "rejected",
+            resetsAt: 1_767_484_800,
+            rateLimitType: "seven_day",
+            overageStatus: "rejected",
+            limitScope: "group_pool",
+          },
+        },
+      } as unknown as SDKMessage);
+      harness.query.emit(
+        apiErrorResult({ result: groupPoolText, status: 429, uuid: "result-group-pool" }),
+      );
+      const groupPoolEnd = yield* Fiber.join(groupPoolFiber);
+      assert.equal(groupPoolEnd._tag, "Some");
+      if (groupPoolEnd._tag === "Some" && groupPoolEnd.value.type === "turn.completed") {
+        assert.equal(groupPoolEnd.value.payload.state, "failed");
+        assert.equal(groupPoolEnd.value.payload.usageLimit, undefined);
+        assert.match(
+          groupPoolEnd.value.payload.errorMessage ?? "",
+          /shared spend pool, not your personal limit/i,
+        );
+      }
     }).pipe(
       Effect.provideService(Random.Random, makeDeterministicRandomService()),
       Effect.provide(harness.layer),

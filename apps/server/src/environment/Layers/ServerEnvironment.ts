@@ -146,6 +146,7 @@ export const makeServerEnvironment = Effect.fn("makeServerEnvironment")(function
       worktreeRecoverySnapshots: true,
       worktreeRemoveDeleteBranch: true,
       worktreeHandoff: true,
+      automaticWorktreeCleanup: true,
       hostScopedPullRequests: true,
       sourceControlHostAuth: true,
       giteaHostAuth: true,

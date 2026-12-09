@@ -1738,19 +1738,50 @@ export const readClaudeNormalSignInUsage = (
 // on a busy week here, so a big history gets plenty of room.
 const USAGE_BREAKDOWN_TIMEOUT_MS = 90_000;
 
-type ClaudeUsageBehaviors = NonNullable<SDKControlGetUsageResponse["behaviors"]>;
+export type ClaudeUsageBehaviorsWindow = NonNullable<
+  SDKControlGetUsageResponse["behaviors"]
+>["day"];
 
-function usageBreakdownWindow(window: ClaudeUsageBehaviors["day"]): UsageBreakdownWindow {
+export function usageBreakdownWindow(window: ClaudeUsageBehaviorsWindow): UsageBreakdownWindow {
   const count = (value: number) => (Number.isSafeInteger(value) && value > 0 ? value : 0);
+  const clampPct = (value: number) => Math.min(100, Math.max(0, value));
+  const mapSources = (
+    items: ReadonlyArray<{ readonly name: string; readonly pct: number }> | undefined,
+  ) => {
+    const mapped = (items ?? []).flatMap((item) => {
+      const name = typeof item.name === "string" ? item.name.trim() : "";
+      return name.length > 0 && Number.isFinite(item.pct)
+        ? [{ name, pct: clampPct(item.pct) }]
+        : [];
+    });
+    return mapped.length > 0 ? mapped : undefined;
+  };
+  const agents = mapSources(window.agents);
+  const skills = mapSources(window.skills);
+  const plugins = mapSources(window.plugins);
+  const mcpServers = mapSources(window.mcp_servers);
+  const recommendations = (window.recommendations ?? []).flatMap((item) => {
+    const key = typeof item.key === "string" ? item.key.trim() : "";
+    const title = typeof item.title === "string" ? item.title.trim() : "";
+    const detail = typeof item.detail === "string" ? item.detail.trim() : "";
+    return key.length > 0 && title.length > 0 && Number.isFinite(item.pct)
+      ? [{ key, pct: clampPct(item.pct), title, ...(detail.length > 0 ? { detail } : {}) }]
+      : [];
+  });
   return {
     requestCount: count(window.request_count),
     sessionCount: count(window.session_count),
     behaviors: (window.behaviors ?? []).flatMap((behavior) => {
       const key = typeof behavior.key === "string" ? behavior.key.trim() : "";
       return key.length > 0 && Number.isFinite(behavior.pct)
-        ? [{ key, pct: Math.min(100, Math.max(0, behavior.pct)), count: count(behavior.count) }]
+        ? [{ key, pct: clampPct(behavior.pct), count: count(behavior.count) }]
         : [];
     }),
+    ...(agents ? { agents } : {}),
+    ...(skills ? { skills } : {}),
+    ...(plugins ? { plugins } : {}),
+    ...(mcpServers ? { mcpServers } : {}),
+    ...(recommendations.length > 0 ? { recommendations } : {}),
   };
 }
 

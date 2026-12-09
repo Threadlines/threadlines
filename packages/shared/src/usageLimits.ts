@@ -14,6 +14,7 @@ import type {
   RuntimeUsageLimit,
   ServerProvider,
   ServerProviderAccountUsage,
+  ServerProviderUsageLimit,
   ServerProviderUsageWindow,
 } from "@threadlines/contracts";
 
@@ -61,6 +62,36 @@ function isUsedUpTo(
   percent: number,
 ): boolean {
   return window.usedPercent >= percent || window.remainingPercent <= 100 - percent;
+}
+
+function parseTimestampMs(value: string | undefined): number | undefined {
+  if (value === undefined) return undefined;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? ms : undefined;
+}
+
+function spendControlReadAtMs(limit: ServerProviderUsageLimit, fallbackCheckedAt: string): number {
+  const individualMs = parseTimestampMs(limit.individualLimit?.checkedAt);
+  const reachedMs = parseTimestampMs(limit.spendControlCheckedAt);
+  if (individualMs !== undefined && reachedMs !== undefined) {
+    return Math.max(individualMs, reachedMs);
+  }
+  if (individualMs !== undefined) return individualMs;
+  if (reachedMs !== undefined) return reachedMs;
+  return parseTimestampMs(fallbackCheckedAt) ?? 0;
+}
+
+/**
+ * True when an explicit `spendControlReached: false` arrived more recently than
+ * the last `individualLimit` snapshot (for example an admin raised the cap and
+ * Codex sent a sparse recovery update without resending `individualLimit`).
+ */
+function isSpendControlClearedByNewerFalse(limit: ServerProviderUsageLimit): boolean {
+  if (limit.spendControlReached !== false) return false;
+  const reachedMs = parseTimestampMs(limit.spendControlCheckedAt);
+  if (reachedMs === undefined) return false;
+  const individualMs = parseTimestampMs(limit.individualLimit?.checkedAt);
+  return individualMs === undefined || reachedMs > individualMs;
 }
 
 /**
@@ -142,6 +173,53 @@ function readAccountUsageBlockAt(
         resetsAtMs = resetMs;
         window = usageLimitWindowFromMinutes(candidate.windowDurationMins);
       }
+    }
+    const individualLimit = limit.individualLimit;
+    const clearedByNewerFalse = isSpendControlClearedByNewerFalse(limit);
+    const spendReachedMs = parseTimestampMs(limit.spendControlCheckedAt);
+    if (individualLimit !== undefined && individualLimit.unlimited !== true) {
+      sawWindow = true;
+      const resetMs = usageResetTimeMs(individualLimit.resetsAt);
+      const hasReset = resetMs !== undefined && resetMs <= nowMs;
+      const reachedAfterReset =
+        limit.spendControlReached === true &&
+        spendReachedMs !== undefined &&
+        resetMs !== undefined &&
+        spendReachedMs > resetMs;
+      const remainingPercent = Math.max(0, Math.min(100, individualLimit.remainingPercent));
+      const usedPercent = Math.max(0, 100 - remainingPercent);
+      const explicitlyReached =
+        limit.spendControlReached === true || individualLimit.reached === true;
+      const spent =
+        !clearedByNewerFalse &&
+        (reachedAfterReset ||
+          (!hasReset &&
+            (explicitlyReached || isUsedUpTo({ usedPercent, remainingPercent }, spentAtPercent))));
+      if (spent) {
+        blocked = true;
+        if (!hasReset && resetMs !== undefined && (resetsAtMs === null || resetMs > resetsAtMs)) {
+          resetsAtMs = resetMs;
+          window = undefined;
+        }
+      }
+    } else if (limit.spendControlReached === true || individualLimit?.reached === true) {
+      sawWindow = true;
+      const resetMs = usageResetTimeMs(individualLimit?.resetsAt);
+      const hasReset = resetMs !== undefined && resetMs <= nowMs;
+      const reachedAfterReset =
+        limit.spendControlReached === true &&
+        spendReachedMs !== undefined &&
+        resetMs !== undefined &&
+        spendReachedMs > resetMs;
+      if (!clearedByNewerFalse && (reachedAfterReset || !hasReset)) {
+        blocked = true;
+        if (!hasReset && resetMs !== undefined && (resetsAtMs === null || resetMs > resetsAtMs)) {
+          resetsAtMs = resetMs;
+          window = undefined;
+        }
+      }
+    } else if (limit.spendControlReached === false) {
+      sawWindow = true;
     }
   }
   if (accountUsage.ordinaryUsageAllowed === false) blocked = true;
@@ -226,6 +304,30 @@ export function listProviderUsageWindows(
     const limitKey = limit.limitId ?? String(index);
     if (limit.primary) add(`${limitKey}:primary`, limit.primary);
     if (limit.secondary) add(`${limitKey}:secondary`, limit.secondary);
+    if (limit.individualLimit && limit.individualLimit.unlimited !== true) {
+      const resetsAtMs = usageResetTimeMs(limit.individualLimit.resetsAt);
+      const clearedByNewerFalse = isSpendControlClearedByNewerFalse(limit);
+      const spendReachedMs = parseTimestampMs(limit.spendControlCheckedAt);
+      const reachedAfterReset =
+        limit.spendControlReached === true &&
+        spendReachedMs !== undefined &&
+        resetsAtMs !== undefined &&
+        spendReachedMs > resetsAtMs;
+      const remainingPercent = Math.max(0, Math.min(100, limit.individualLimit.remainingPercent));
+      const spent =
+        !clearedByNewerFalse &&
+        (reachedAfterReset ||
+          ((limit.spendControlReached === true ||
+            limit.individualLimit.reached === true ||
+            remainingPercent <= 0) &&
+            (resetsAtMs === undefined || resetsAtMs > nowMs)));
+      windows.push({
+        key: `${limitKey}:individualLimit`,
+        spent,
+        resetsAtMs: reachedAfterReset ? undefined : resetsAtMs,
+        readAtMs: spendControlReadAtMs(limit, accountUsage.checkedAt),
+      });
+    }
     // One label can name a model's session, daily and weekly windows at once.
     for (const scoped of limit.scoped ?? []) {
       add(

@@ -589,6 +589,16 @@ export interface ProviderServiceShape {
   readonly listAgentProcesses: Effect.Effect<ReadonlyArray<ProviderListedProcess>>;
 
   /**
+   * Strict variant of {@link listAgentProcesses} that reports `complete: false`
+   * if any driver fails to enumerate its live processes, used by fail-closed
+   * callers such as automatic worktree cleanup.
+   */
+  readonly listAgentProcessesStrict?: Effect.Effect<{
+    readonly complete: boolean;
+    readonly processes: ReadonlyArray<ProviderListedProcess>;
+  }>;
+
+  /**
    * Canonical provider runtime event stream.
    *
    * Fan-out is owned by ProviderService (not by a standalone event-bus service).

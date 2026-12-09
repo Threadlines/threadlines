@@ -15,6 +15,7 @@
  */
 import { formatAgentGitBlockedScopesDescription } from "./agentGitGuardrails.ts";
 import { PLACE_HREF_SCHEME } from "./placeHref.ts";
+import { formatWorktreeAutoCleanupDaysLabel } from "./worktreeAutoCleanup.ts";
 import type {
   AgentInvitesMode,
   AgentThreadsMode,
@@ -2246,6 +2247,33 @@ const ROWS = [
       "Folder where Threadlines creates new worktrees. Leave blank to use the default ~/.threadlines/worktrees folder.",
     keywords: ["worktree", "directory", "folder", "path", "location"],
     widensAgents: true,
+  },
+  {
+    id: "sourceControl.autoCleanupWorktrees",
+    kind: "row",
+    parent: "sourceControl.commitsAndBranches",
+    title: "Clean up unused worktrees",
+    about:
+      "Automatically remove unused Threadlines worktrees that have no uncommitted or ignored files and whose branch is already merged.",
+    keywords: ["worktree", "cleanup", "prune", "delete worktrees", "disk space", "unused"],
+    value: {
+      kind: "summary",
+      read: (settings) =>
+        formatWorktreeAutoCleanupDaysLabel(settings.autoCleanupUnusedWorktreesDays),
+    },
+  },
+  {
+    id: "sourceControl.autoCleanupWorktreesDeleteBranch",
+    kind: "row",
+    parent: "sourceControl.commitsAndBranches",
+    title: "Delete merged branches during cleanup",
+    about:
+      "Also delete the local branch when automatic worktree cleanup removes a merged worktree.",
+    keywords: ["worktree", "cleanup", "prune", "delete worktrees", "disk space", "branches"],
+    value: {
+      kind: "switch",
+      read: (settings) => settings.autoCleanupUnusedWorktreesDeleteBranch,
+    },
   },
   // Source Control › Reviews and pull requests
   {

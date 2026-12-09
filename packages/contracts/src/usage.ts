@@ -281,6 +281,24 @@ export const UsageSummary = Schema.Struct({
 });
 export type UsageSummary = typeof UsageSummary.Type;
 
+/** One attributed source (agent, skill, plugin, or MCP server) in a usage breakdown. */
+export const UsageBreakdownSourceItem = Schema.Struct({
+  name: TrimmedNonEmptyString,
+  /** Share of the weighted usage attributed to this source, 0-100. */
+  pct: Schema.Number,
+});
+export type UsageBreakdownSourceItem = typeof UsageBreakdownSourceItem.Type;
+
+/** One provider-suggested change for reducing limit usage. */
+export const UsageBreakdownRecommendation = Schema.Struct({
+  key: TrimmedNonEmptyString,
+  /** Share of the weighted usage this touches, 0-100. */
+  pct: Schema.Number,
+  title: TrimmedNonEmptyString,
+  detail: Schema.optional(TrimmedNonEmptyString),
+});
+export type UsageBreakdownRecommendation = typeof UsageBreakdownRecommendation.Type;
+
 /**
  * What used a provider's limits over one window, as the provider's own
  * `/usage` reports it from this machine's transcripts. Approximate: it
@@ -304,6 +322,11 @@ export const UsageBreakdownWindow = Schema.Struct({
       count: NonNegativeInt,
     }),
   ),
+  agents: Schema.optional(Schema.Array(UsageBreakdownSourceItem)),
+  skills: Schema.optional(Schema.Array(UsageBreakdownSourceItem)),
+  plugins: Schema.optional(Schema.Array(UsageBreakdownSourceItem)),
+  mcpServers: Schema.optional(Schema.Array(UsageBreakdownSourceItem)),
+  recommendations: Schema.optional(Schema.Array(UsageBreakdownRecommendation)),
 });
 export type UsageBreakdownWindow = typeof UsageBreakdownWindow.Type;
 

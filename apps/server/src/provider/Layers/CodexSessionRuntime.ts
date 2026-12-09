@@ -424,6 +424,19 @@ export interface CodexSessionRuntimeShape {
     readonly forceReload?: boolean | undefined;
   }) => Effect.Effect<EffectCodexSchema.V2SkillsListResponse, CodexSessionRuntimeError>;
   /**
+   * Reads server-estimated per-thread usage (`account/usage/read`) for the
+   * session's current provider thread, returning the queried `providerThreadId`
+   * alongside the response so callers can discard replies superseded by a
+   * rollback.
+   */
+  readonly readThreadUsage?: () => Effect.Effect<
+    {
+      readonly providerThreadId: string;
+      readonly response: EffectCodexSchema.V2GetAccountTokenUsageResponse;
+    },
+    CodexSessionRuntimeError
+  >;
+  /**
    * MCP Apps (docs/mcp-apps.md), through this thread's MCP servers with no
    * model turn: a server's `ui://` resource, a tool call (no approval prompt;
    * the caller has decided it may run), and one server's tools as it
@@ -3602,6 +3615,17 @@ const makeCodexSessionRuntimeIn = (
             ...(input.forceReload !== undefined ? { forceReload: input.forceReload } : {}),
           }),
         ),
+      readThreadUsage: () =>
+        Effect.gen(function* () {
+          const providerThreadId = yield* readProviderThreadId;
+          const response = yield* withCodexRequestTimeout(
+            "read Codex thread usage",
+            client.request("account/usage/read", {
+              threadId: providerThreadId,
+            }),
+          );
+          return { providerThreadId, response };
+        }),
       readMcpResource: (input) =>
         Effect.gen(function* () {
           const providerThreadId = yield* readProviderThreadId;

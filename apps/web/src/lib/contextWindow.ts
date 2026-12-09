@@ -1,4 +1,8 @@
-import type { OrchestrationThreadActivity, ThreadTokenUsageSnapshot } from "@threadlines/contracts";
+import type {
+  OrchestrationThreadActivity,
+  ThreadTokenUsageSnapshot,
+  ThreadUsageEstimate,
+} from "@threadlines/contracts";
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" ? (value as Record<string, unknown>) : null;
@@ -32,6 +36,66 @@ function asContextCategories(value: unknown): ContextWindowCategories | null {
   });
 
   return categories.length > 0 ? categories : null;
+}
+
+function asNonEmptyString(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function asNonNegativeNumber(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+function asThreadUsage(value: unknown): ThreadUsageEstimate | null {
+  const record = asRecord(value);
+  if (!record) return null;
+  const estimatedUsageCreditsMicros = asNonNegativeNumber(record.estimatedUsageCreditsMicros);
+  if (estimatedUsageCreditsMicros === undefined) return null;
+  const estimatedUsageUsdMicros = asNonNegativeNumber(record.estimatedUsageUsdMicros);
+  const nativeUsageUsdMicros = asNonNegativeNumber(record.nativeUsageUsdMicros);
+  const rawGroups = Array.isArray(record.groups) ? record.groups : [];
+  const groups = rawGroups.flatMap((entry) => {
+    const groupRecord = asRecord(entry);
+    const groupCredits = asNonNegativeNumber(groupRecord?.estimatedUsageCreditsMicros);
+    if (!groupRecord || groupCredits === undefined) return [];
+    const model = asNonEmptyString(groupRecord.model);
+    const reasoningEffort = asNonEmptyString(groupRecord.reasoningEffort);
+    const speed = asNonEmptyString(groupRecord.speed);
+    const inputTokens = asNonNegativeNumber(groupRecord.inputTokens);
+    const cachedInputTokens = asNonNegativeNumber(groupRecord.cachedInputTokens);
+    const netNewInputTokens = asNonNegativeNumber(groupRecord.netNewInputTokens);
+    const outputTokens = asNonNegativeNumber(groupRecord.outputTokens);
+    const totalTokens = asNonNegativeNumber(groupRecord.totalTokens);
+    return [
+      {
+        ...(model ? { model } : {}),
+        ...(reasoningEffort ? { reasoningEffort } : {}),
+        ...(speed ? { speed } : {}),
+        estimatedUsageCreditsMicros: Math.round(groupCredits),
+        ...(inputTokens !== undefined ? { inputTokens: Math.round(inputTokens) } : {}),
+        ...(cachedInputTokens !== undefined
+          ? { cachedInputTokens: Math.round(cachedInputTokens) }
+          : {}),
+        ...(netNewInputTokens !== undefined
+          ? { netNewInputTokens: Math.round(netNewInputTokens) }
+          : {}),
+        ...(outputTokens !== undefined ? { outputTokens: Math.round(outputTokens) } : {}),
+        ...(totalTokens !== undefined ? { totalTokens: Math.round(totalTokens) } : {}),
+      },
+    ];
+  });
+  return {
+    estimatedUsageCreditsMicros: Math.round(estimatedUsageCreditsMicros),
+    ...(estimatedUsageUsdMicros !== undefined
+      ? { estimatedUsageUsdMicros: Math.round(estimatedUsageUsdMicros) }
+      : {}),
+    ...(nativeUsageUsdMicros !== undefined
+      ? { nativeUsageUsdMicros: Math.round(nativeUsageUsdMicros) }
+      : {}),
+    groups,
+  };
 }
 
 type NullableContextWindowUsage = {
@@ -94,6 +158,7 @@ export function deriveLatestContextWindowSnapshot(
       durationMs: asFiniteNumber(payload?.durationMs),
       compactsAutomatically: asBoolean(payload?.compactsAutomatically) ?? false,
       contextCategories: asContextCategories(payload?.contextCategories),
+      threadUsage: asThreadUsage(payload?.threadUsage),
       updatedAt: activity.createdAt,
     };
   }
@@ -158,4 +223,34 @@ export function formatContextWindowTokensCompact(value: number | null): string {
     return `${Math.floor(value / 1_000)}k`;
   }
   return formatContextWindowTokens(value);
+}
+
+/** Formats micro-credits (`1_000_000` = 1 credit) cleanly for compact UI labels. */
+export function formatThreadUsageCredits(micros: number): string {
+  if (!Number.isFinite(micros) || micros <= 0) return "0 credits";
+  const credits = micros / 1_000_000;
+  if (credits < 0.01) return "<0.01 credits";
+  const formatted =
+    credits >= 100
+      ? Math.round(credits).toLocaleString("en-US")
+      : Number(credits.toFixed(credits >= 10 ? 1 : 2)).toLocaleString("en-US", {
+          maximumFractionDigits: credits >= 10 ? 1 : 2,
+        });
+  return `${formatted} ${credits === 1 ? "credit" : "credits"}`;
+}
+
+/** Formats micro-USD (`1_000_000` = $1.00) cleanly for compact UI labels. */
+export function formatThreadUsageUsd(micros: number): string {
+  if (!Number.isFinite(micros) || micros <= 0) return "$0.00";
+  const dollars = micros / 1_000_000;
+  if (dollars < 0.001) return "<$0.001";
+  if (dollars < 0.1) {
+    return `$${dollars.toFixed(3).replace(/0$/, "")}`;
+  }
+  return new Intl.NumberFormat("en-US", {
+    style: "currency",
+    currency: "USD",
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  }).format(dollars);
 }

@@ -87,6 +87,8 @@ export interface PlaceSignals {
   readonly projectContext: boolean;
   /** This computer's server supports configuring a custom worktrees directory. */
   readonly customWorktreesDirectory: boolean;
+  /** This computer's server supports opt-in automatic cleanup of safe unused worktrees. */
+  readonly automaticWorktreeCleanup: boolean;
   /** This computer's server supports scoped Agent Git rules. */
   readonly sourceControlAgentGitRules: boolean;
   /** This computer's server supports Jujutsu (jj) VCS repositories and settings. */
@@ -123,6 +125,8 @@ const SHOWN_WHEN: Partial<Record<SettingsPlaceSearchId, (signals: PlaceSignals) 
   "sourceControl.openPanelByDefault": (s) => !s.phone,
   "sourceControl.jjBinaryPath": (s) => s.vcsJujutsu,
   "sourceControl.worktreesDirectory": (s) => s.customWorktreesDirectory,
+  "sourceControl.autoCleanupWorktrees": (s) => s.automaticWorktreeCleanup,
+  "sourceControl.autoCleanupWorktreesDeleteBranch": (s) => s.automaticWorktreeCleanup,
   "sourceControl.agentGitRules": (s) => s.sourceControlAgentGitRules,
   "sourceControl.agentGitCommits": (s) => s.sourceControlAgentGitRules,
   "sourceControl.agentGitPush": (s) => s.sourceControlAgentGitRules,
@@ -199,6 +203,7 @@ const STATIC_SIGNALS: PlaceSignals = {
   remotelyReachable: true,
   projectContext: true,
   customWorktreesDirectory: true,
+  automaticWorktreeCleanup: true,
   sourceControlAgentGitRules: true,
   vcsJujutsu: true,
   devices: true,
@@ -307,6 +312,7 @@ function usePlaceSignals(phone: boolean, host: SettingsSearchHost): PlaceSignals
   const outsideAgents = capabilities?.outsideAgents === true;
   const projectContext = capabilities?.projectContext === true;
   const customWorktreesDirectory = capabilities?.customWorktreesDirectory === true;
+  const automaticWorktreeCleanup = capabilities?.automaticWorktreeCleanup === true;
   const sourceControlAgentGitRules = capabilities?.sourceControlAgentGitRules === true;
   const vcsJujutsu = capabilities?.vcsJujutsu === true;
   const devices = capabilities?.devices === true;
@@ -336,6 +342,7 @@ function usePlaceSignals(phone: boolean, host: SettingsSearchHost): PlaceSignals
       remotelyReachable: isElectron ? desktopReach : authPolicy === "remote-reachable",
       projectContext,
       customWorktreesDirectory,
+      automaticWorktreeCleanup,
       sourceControlAgentGitRules,
       vcsJujutsu,
       devices,
@@ -352,6 +359,7 @@ function usePlaceSignals(phone: boolean, host: SettingsSearchHost): PlaceSignals
       alertsSupport,
       antigravityEnabled,
       authPolicy,
+      automaticWorktreeCleanup,
       background,
       canSetBackground,
       claudeEnabled,

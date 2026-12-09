@@ -101,6 +101,19 @@ export const AutoArchiveInactiveThreadsDays = Schema.Union([
 export type AutoArchiveInactiveThreadsDays = typeof AutoArchiveInactiveThreadsDays.Type;
 export const DEFAULT_AUTO_ARCHIVE_INACTIVE_THREADS_DAYS: AutoArchiveInactiveThreadsDays = 0;
 
+export const AUTO_CLEANUP_UNUSED_WORKTREES_DAY_OPTIONS = [0, 1, 3, 7, 14, 30] as const;
+export const AutoCleanupUnusedWorktreesDays = Schema.Union([
+  Schema.Literal(0),
+  Schema.Literal(1),
+  Schema.Literal(3),
+  Schema.Literal(7),
+  Schema.Literal(14),
+  Schema.Literal(30),
+]);
+export type AutoCleanupUnusedWorktreesDays = typeof AutoCleanupUnusedWorktreesDays.Type;
+export const DEFAULT_AUTO_CLEANUP_UNUSED_WORKTREES_DAYS: AutoCleanupUnusedWorktreesDays = 0;
+export const DEFAULT_AUTO_CLEANUP_UNUSED_WORKTREES_DELETE_BRANCH = false;
+
 /**
  * Where agents may take the built-in browser without asking: `ask` stops at a
  * site this project has not been allowed and asks the user; `any` goes
@@ -1180,6 +1193,14 @@ export const ServerSettings = Schema.Struct({
   ),
   /** Optional custom directory where new managed worktrees are created. Empty uses `~/.threadlines/worktrees`. */
   worktreesDirectory: TrimmedString.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
+  /** Automatically remove safe unused Threadlines worktrees after this many inactive days. `0` disables automatic cleanup. */
+  autoCleanupUnusedWorktreesDays: AutoCleanupUnusedWorktreesDays.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_AUTO_CLEANUP_UNUSED_WORKTREES_DAYS)),
+  ),
+  /** Also delete shipped local branches when automatic worktree cleanup removes a merged worktree. */
+  autoCleanupUnusedWorktreesDeleteBranch: Schema.Boolean.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_AUTO_CLEANUP_UNUSED_WORKTREES_DELETE_BRANCH)),
+  ),
   /** Default provider and model for Source Control code reviews. `null` asks each time. */
   sourceControlReviewModelSelection: Schema.NullOr(ModelSelection).pipe(
     Schema.withDecodingDefault(Effect.succeed(null)),
@@ -1595,6 +1616,8 @@ export const ServerSettingsPatch = Schema.Struct({
   sourceControlAutoNameWorktreeBranches: Schema.optionalKey(Schema.Boolean),
   worktreeSubmodules: Schema.optionalKey(WorktreeSubmodulesMode),
   worktreesDirectory: Schema.optionalKey(TrimmedString),
+  autoCleanupUnusedWorktreesDays: Schema.optionalKey(AutoCleanupUnusedWorktreesDays),
+  autoCleanupUnusedWorktreesDeleteBranch: Schema.optionalKey(Schema.Boolean),
   sourceControlReviewModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),
   pullRequestAutoFixDefault: Schema.optionalKey(PullRequestAutoFixDefaultMode),
   pullRequestAutoFixMaxRounds: Schema.optionalKey(PullRequestAutoFixMaxRounds),

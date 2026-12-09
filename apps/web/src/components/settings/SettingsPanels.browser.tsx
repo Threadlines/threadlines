@@ -7616,6 +7616,168 @@ describe("SourceControlSettingsPanel discovery states", () => {
     });
   });
 
+  it("previews and confirms automatic worktree cleanup in Source Control settings while gating on capability", async () => {
+    const baseConfig = createBaseServerConfig();
+    const envId = baseConfig.environment.environmentId;
+    const previewWorktreeCleanup = vi.fn(async () => ({
+      olderThanDays: 7,
+      deleteBranch: true,
+      scannedProjectCount: 1,
+      skippedProjectCount: 0,
+      keptUnusedCount: 1,
+      candidates: [
+        {
+          projectId: ProjectId.make("project-demo"),
+          projectTitle: "Demo Repo",
+          projectWorkspaceRoot: "/Users/will/code/demo",
+          path: "/Users/will/.threadlines/worktrees/demo/feat-shipped",
+          refName: "feat/shipped",
+          baseBranchName: "main",
+          lastActivityAt: "2026-11-20T12:00:00.000Z",
+          willDeleteBranch: true,
+        },
+        {
+          projectId: ProjectId.make("project-demo"),
+          projectTitle: "Demo Repo",
+          projectWorkspaceRoot: "/Users/will/code/demo",
+          path: "/Users/will/.threadlines/worktrees/demo/feat-skipped",
+          refName: "feat/skipped",
+          baseBranchName: "main",
+          lastActivityAt: "2026-11-21T12:00:00.000Z",
+          willDeleteBranch: false,
+        },
+      ],
+    }));
+    const runWorktreeCleanup = vi.fn(async () => ({
+      removedCount: 1,
+      deletedBranchCount: 1,
+      skipped: [
+        {
+          projectTitle: "Demo Repo",
+          path: "/Users/will/.threadlines/worktrees/demo/feat-skipped",
+          reason: "Contains initialized submodules; remove manually if no longer needed.",
+        },
+      ],
+      failed: [],
+    }));
+    let latestConfig: ServerConfig = {
+      ...baseConfig,
+      environment: {
+        ...baseConfig.environment,
+        capabilities: {
+          ...baseConfig.environment.capabilities,
+          customWorktreesDirectory: true,
+          automaticWorktreeCleanup: true,
+        },
+      },
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        autoCleanupUnusedWorktreesDays: 0,
+        autoCleanupUnusedWorktreesDeleteBranch: false,
+      },
+    };
+    const updateSettingsSpy = vi.fn(async (patch: Partial<typeof DEFAULT_SERVER_SETTINGS>) => {
+      latestConfig = {
+        ...latestConfig,
+        settings: { ...latestConfig.settings, ...patch },
+      };
+      setServerConfigSnapshot(latestConfig);
+      return latestConfig.settings;
+    });
+
+    setServerConfigSnapshot(latestConfig);
+    writePrimaryEnvironmentDescriptor(latestConfig.environment);
+    setSourceControlDiscoveryStub(
+      async () => ({
+        versionControlSystems: [],
+        sourceControlProviders: [],
+      }),
+      undefined,
+      {},
+    );
+    __setEnvironmentApiOverrideForTests(envId, {
+      settings: { update: updateSettingsSpy },
+      vcs: { previewWorktreeCleanup, runWorktreeCleanup },
+    } as unknown as EnvironmentApi);
+    (window.nativeApi as unknown as { server: Record<string, unknown> }).server.updateSettings =
+      updateSettingsSpy;
+
+    try {
+      mounted = await renderWithTestRouter(
+        <TestAppProviders>
+          <SourceControlSettingsPanel />
+        </TestAppProviders>,
+      );
+
+      // Zero background scans run on mount.
+      expect(previewWorktreeCleanup).not.toHaveBeenCalled();
+
+      const deleteBranchSwitch = page.getByRole("switch", {
+        name: "Delete merged branches during cleanup",
+      });
+      await expect.element(deleteBranchSwitch).toBeVisible();
+      await expect.element(deleteBranchSwitch).not.toBeDisabled();
+      await deleteBranchSwitch.click();
+      await vi.waitFor(() =>
+        expect(updateSettingsSpy).toHaveBeenCalledWith({
+          autoCleanupUnusedWorktreesDeleteBranch: true,
+        }),
+      );
+
+      const previewButton = page.getByRole("button", { name: "Preview" });
+      await previewButton.click();
+      await vi.waitFor(() =>
+        expect(previewWorktreeCleanup).toHaveBeenCalledWith({
+          olderThanDays: 7,
+          deleteBranch: true,
+        }),
+      );
+
+      await expect
+        .element(page.getByText(/Previewing unused worktrees with no commits/i))
+        .toBeVisible();
+      await expect.element(page.getByText("Demo Repo")).toBeVisible();
+
+      const cleanUpButton = page.getByRole("button", { name: "Clean up 2 worktrees..." });
+      await expect.element(cleanUpButton).toBeVisible();
+      await cleanUpButton.click();
+
+      // Destructive confirmation dialog names count, project, and branch deletion.
+      await expect
+        .element(page.getByRole("heading", { name: "Clean up 2 worktrees?" }))
+        .toBeVisible();
+      await expect.element(page.getByText(/1 merged branch will also be deleted/i)).toBeVisible();
+
+      const confirmButton = page.getByRole("button", { name: "Clean up", exact: true });
+      await confirmButton.click();
+
+      await vi.waitFor(() =>
+        expect(runWorktreeCleanup).toHaveBeenCalledWith({
+          olderThanDays: 7,
+          deleteBranch: true,
+          paths: [
+            "/Users/will/.threadlines/worktrees/demo/feat-shipped",
+            "/Users/will/.threadlines/worktrees/demo/feat-skipped",
+          ],
+        }),
+      );
+
+      await expect
+        .element(page.getByText("Removed 1 worktree and deleted 1 merged branch."))
+        .toBeVisible();
+      await expect
+        .element(
+          page.getByText(
+            "Skipped feat-skipped: Contains initialized submodules; remove manually if no longer needed.",
+          ),
+        )
+        .toBeVisible();
+    } finally {
+      __resetEnvironmentApiOverridesForTests();
+      resetPrimaryEnvironmentDescriptorForTests();
+    }
+  });
+
   it("hides the Source Control scope picker when the server lacks sourceControlProjectOverrides", async () => {
     const baseConfig = createBaseServerConfig();
     const environmentId = baseConfig.environment.environmentId;
@@ -10610,6 +10772,7 @@ describe("Settings search rows", () => {
       capabilities: {
         repositoryIdentity: true,
         customWorktreesDirectory: true,
+        automaticWorktreeCleanup: true,
         sourceControlAgentGitRules: true,
         projectContext: true,
         outsideAgents: true,
@@ -10720,6 +10883,8 @@ describe("Settings search rows", () => {
 
       await vi.waitFor(() => {
         expect(shown?.("sourceControl.worktreesDirectory")).toBe(true);
+        expect(shown?.("sourceControl.autoCleanupWorktrees")).toBe(true);
+        expect(shown?.("sourceControl.autoCleanupWorktreesDeleteBranch")).toBe(true);
         expect(shown?.("sourceControl.agentGitRules")).toBe(true);
         expect(shown?.("sourceControl.agentGitCommits")).toBe(true);
         expect(shown?.("sourceControl.agentGitTrailers")).toBe(true);
@@ -10762,6 +10927,8 @@ describe("Settings search rows", () => {
       });
       await vi.waitFor(() => {
         expect(shown?.("sourceControl.worktreesDirectory")).toBe(false);
+        expect(shown?.("sourceControl.autoCleanupWorktrees")).toBe(false);
+        expect(shown?.("sourceControl.autoCleanupWorktreesDeleteBranch")).toBe(false);
         expect(shown?.("sourceControl.agentGitRules")).toBe(false);
         expect(shown?.("sourceControl.agentGitCommits")).toBe(false);
         expect(shown?.("sourceControl.agentGitTrailers")).toBe(false);
@@ -10800,6 +10967,8 @@ describe("Settings search rows", () => {
       useStore.setState({ activeEnvironmentId: legacyEnvId });
       await vi.waitFor(() => {
         expect(shown?.("sourceControl.worktreesDirectory")).toBe(false);
+        expect(shown?.("sourceControl.autoCleanupWorktrees")).toBe(false);
+        expect(shown?.("sourceControl.autoCleanupWorktreesDeleteBranch")).toBe(false);
         expect(shown?.("sourceControl.agentGitRules")).toBe(false);
         expect(shown?.("sourceControl.agentGitCommits")).toBe(false);
         expect(shown?.("sourceControl.agentGitTrailers")).toBe(false);

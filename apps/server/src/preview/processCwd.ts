@@ -100,6 +100,82 @@ export async function readProcessCwds(
   });
 }
 
+/**
+ * Checks whether a process PID is still alive (`ESRCH` returns false; success
+ * or `EPERM` returns true so unreadable live processes still fail closed).
+ */
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException | null)?.code !== "ESRCH";
+  }
+}
+
+export interface StrictProcessCwdsResult {
+  /** False when one or more live PIDs could not be inspected on this POSIX host. */
+  readonly complete: boolean;
+  readonly cwds: ReadonlyMap<number, string>;
+}
+
+/**
+ * Strict variant of {@link readProcessCwds} for safety-critical callers such as
+ * automatic worktree cleanup. Reports `complete: false` on POSIX whenever `lsof`
+ * or `/proc/<pid>/cwd` cannot inspect any still-running PID.
+ *
+ * On Windows, every process holds an OS directory handle on its current working
+ * directory so folder removal already fails if a process is standing inside it.
+ */
+export async function readProcessCwdsStrict(
+  pids: ReadonlyArray<number>,
+): Promise<StrictProcessCwdsResult> {
+  const uniquePids = [...new Set(pids.filter((pid) => Number.isInteger(pid) && pid > 0))];
+  if (uniquePids.length === 0 || process.platform === "win32") {
+    return { complete: true, cwds: new Map() };
+  }
+  if (process.platform === "linux") {
+    const cwds = new Map<number, string>();
+    let complete = true;
+    await Promise.all(
+      uniquePids.map(async (pid) => {
+        try {
+          const target = await NodeFs.readlink(`/proc/${pid}/cwd`);
+          cwds.set(pid, target);
+        } catch {
+          if (isPidAlive(pid)) {
+            complete = false;
+          }
+        }
+      }),
+    );
+    return { complete, cwds };
+  }
+  return new Promise((resolve) => {
+    execFile(
+      "lsof",
+      ["-a", "-p", uniquePids.join(","), "-d", "cwd", "-Fn"],
+      { encoding: "utf8", timeout: CWD_LOOKUP_TIMEOUT_MS, maxBuffer: 2_000_000 },
+      (error, stdout) => {
+        const exitedWithCode = typeof (error as { code?: unknown } | null)?.code === "number";
+        if (error !== null && (!exitedWithCode || error.killed === true)) {
+          resolve({ complete: false, cwds: new Map() });
+          return;
+        }
+        const cwds = parseLsofCwds(stdout);
+        let complete = true;
+        for (const pid of uniquePids) {
+          if (!cwds.has(pid) && isPidAlive(pid)) {
+            complete = false;
+            break;
+          }
+        }
+        resolve({ complete, cwds });
+      },
+    );
+  });
+}
+
 function normalizePath(value: string): string {
   const resolved = NodePath.resolve(value);
   const trimmed = resolved.length > 1 ? resolved.replace(/[\\/]+$/, "") : resolved;
