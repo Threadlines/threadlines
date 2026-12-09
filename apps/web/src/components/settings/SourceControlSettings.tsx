@@ -107,6 +107,7 @@ import { placeIdFromArrivalHash } from "../../appPlaceLinks";
 import {
   type CodeSettingsTab,
   describeProjectScopeOverrides,
+  isCodeScopeArrivalSettled,
   presentTabOverrideKeys,
   resolveCodeScopeSource,
   useCodeSettingsScopeStore,
@@ -4899,11 +4900,16 @@ function useCodeSettingsScope(tab: CodeSettingsTab) {
   // An arrival's pick, once it has settled, becomes the stored one, so the
   // other Code tabs open on it. A computer or project the address named but
   // this app doesn't know is not kept: those tabs open on this computer.
-  const arrivalSettled =
-    scopeSource === "arrival" &&
-    !isWaitingForRequestedProject &&
-    !requestedEnvironmentMissing &&
-    !requestedProjectMissing;
+  const arrivalSettled = isCodeScopeArrivalSettled({
+    scopeSource,
+    selectedEnvironmentId,
+    arrivalTargetsDeviceOnly,
+    requestedEnvironmentId,
+    requestedEnvironmentFound: requestedMachineGroup !== null,
+    requestedEnvironmentMissing,
+    isWaitingForRequestedProject,
+    requestedProjectMissing,
+  });
   useEffect(() => {
     if (!arrivalSettled) return;
     setStoredChoice({

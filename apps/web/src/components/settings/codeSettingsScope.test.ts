@@ -7,6 +7,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   CODE_TAB_OVERRIDE_KEYS,
+  isCodeScopeArrivalSettled,
   presentTabOverrideKeys,
   resolveCodeScopeSource,
 } from "./codeSettingsScope";
@@ -45,5 +46,53 @@ describe("Code tabs scope", () => {
     expect(resolveCodeScopeSource({ stored: null, arrivalKey: "", urlHasArrival: false })).toBe(
       "default",
     );
+  });
+
+  it("waits for a requested computer to load before settling an arrival", () => {
+    const fallbackEnv = EnvironmentId.make("environment-local");
+    const requestedEnv = EnvironmentId.make("environment-remote");
+
+    // Empty machine list: requestedEnvironmentMissing is false, but the
+    // requested computer has not resolved yet, so do not store the fallback.
+    expect(
+      isCodeScopeArrivalSettled({
+        scopeSource: "arrival",
+        selectedEnvironmentId: fallbackEnv,
+        arrivalTargetsDeviceOnly: false,
+        requestedEnvironmentId: requestedEnv,
+        requestedEnvironmentFound: false,
+        requestedEnvironmentMissing: false,
+        isWaitingForRequestedProject: false,
+        requestedProjectMissing: false,
+      }),
+    ).toBe(false);
+
+    // Once the requested computer loads, the arrival settles on it.
+    expect(
+      isCodeScopeArrivalSettled({
+        scopeSource: "arrival",
+        selectedEnvironmentId: requestedEnv,
+        arrivalTargetsDeviceOnly: false,
+        requestedEnvironmentId: requestedEnv,
+        requestedEnvironmentFound: true,
+        requestedEnvironmentMissing: false,
+        isWaitingForRequestedProject: false,
+        requestedProjectMissing: false,
+      }),
+    ).toBe(true);
+
+    // Never settle while even the fallback computer is unknown.
+    expect(
+      isCodeScopeArrivalSettled({
+        scopeSource: "arrival",
+        selectedEnvironmentId: null,
+        arrivalTargetsDeviceOnly: false,
+        requestedEnvironmentId: null,
+        requestedEnvironmentFound: false,
+        requestedEnvironmentMissing: false,
+        isWaitingForRequestedProject: false,
+        requestedProjectMissing: false,
+      }),
+    ).toBe(false);
   });
 });

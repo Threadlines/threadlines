@@ -263,6 +263,7 @@ export function SettingsRow({
   control,
   nested = false,
   inactive = false,
+  includePlaceAnchor = true,
   children,
   className,
   ...rowProps
@@ -279,6 +280,8 @@ export function SettingsRow({
      * stays full strength: it says why the control is off.
      */
     inactive?: boolean;
+    /** Set false when the same row renders on multiple cards so only one carries `data-place`. */
+    includePlaceAnchor?: boolean;
     children?: ReactNode;
   }) {
   const words = place === undefined ? null : placeById(place);
@@ -297,7 +300,7 @@ export function SettingsRow({
   return (
     <div
       {...rowProps}
-      data-place={place}
+      data-place={includePlaceAnchor ? place : undefined}
       className={cn(
         SETTINGS_GROUP_ROW_CLASS,
         "px-3.5",

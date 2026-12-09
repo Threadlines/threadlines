@@ -12161,6 +12161,64 @@ describe("ProviderSettingsPanel suggestions", () => {
     await expect.element(page.getByRole("switch", { name: "Claude suggestions" })).toBeVisible();
     expect(document.querySelectorAll('[data-place="providers.claude"]')).toHaveLength(1);
   });
+
+  it("emits Claude row place anchors only on the designated Claude account card", async () => {
+    const workId = ProviderInstanceId.make("claudeAgent_work_ab12cd");
+    const baseConfig = createBaseServerConfig();
+    const defaultClaude = createClaudeProvider();
+    setServerConfigSnapshot({
+      ...baseConfig,
+      settings: {
+        ...baseConfig.settings,
+        providerInstances: {
+          ...baseConfig.settings.providerInstances,
+          [workId]: {
+            driver: ProviderDriverKind.make("claudeAgent"),
+            displayName: "Work",
+            accentColor: "#16a34a",
+            enabled: true,
+            config: { accountFolder: "/state/accounts/claudeAgent_work_ab12cd" },
+          },
+        },
+      },
+      providers: [
+        {
+          ...defaultClaude,
+          instanceId: workId,
+          displayName: "Work",
+          accentColor: "#16a34a",
+        },
+        defaultClaude,
+      ],
+    });
+
+    await renderWithTestRouter(
+      <TestAppProviders>
+        <ProviderSettingsPanel />
+      </TestAppProviders>,
+      "/#place=threads.claudeCodeMode&n=1",
+    );
+
+    // Open the non-default Claude account's Configuration tab too.
+    await openProviderDetails("Claude · Work", workId);
+    const workRow = document.querySelector<HTMLElement>(`[data-provider-instance-id="${workId}"]`);
+    expect(workRow).not.toBeNull();
+    await page.elementLocator(workRow!).getByRole("button", { name: "Configuration" }).click();
+
+    await vi.waitFor(() => {
+      expect(document.querySelectorAll('[aria-label="Enable Claude Code Mode"]')).toHaveLength(2);
+    });
+
+    const claudeSections = document.querySelectorAll('[data-place="providers.claude"]');
+    const workflowRows = document.querySelectorAll('[data-place="threads.claudeWorkflowSize"]');
+    const codeModeRows = document.querySelectorAll('[data-place="threads.claudeCodeMode"]');
+    expect(claudeSections).toHaveLength(1);
+    expect(workflowRows).toHaveLength(1);
+    expect(codeModeRows).toHaveLength(1);
+    expect(claudeSections[0]!.contains(workflowRows[0]!)).toBe(true);
+    expect(claudeSections[0]!.contains(codeModeRows[0]!)).toBe(true);
+    expect(workRow!.contains(codeModeRows[0]!)).toBe(false);
+  });
 });
 
 describe("ExtensionsSettingsPanel multi-provider support", () => {

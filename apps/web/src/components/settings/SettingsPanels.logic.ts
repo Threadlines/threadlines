@@ -15,7 +15,7 @@ import {
   defaultInstanceIdForDriver,
 } from "@threadlines/contracts";
 import { DEFAULT_UNIFIED_SETTINGS } from "@threadlines/contracts/settings";
-import { placeById, type PlaceId } from "@threadlines/shared/appPlaces";
+import { placeById, placePage, type PlaceId } from "@threadlines/shared/appPlaces";
 import { agentInvitesMode } from "@threadlines/shared/serverSettings";
 import * as Equal from "effect/Equal";
 
@@ -35,6 +35,7 @@ const AGENT_ABILITY_PLACES = [
   "threads.startWhileTyping",
   "threads.agentInvites",
   "threads.agentThreads",
+  "instructions.notesMode",
 ] as const satisfies ReadonlyArray<PlaceId>;
 
 /**
@@ -44,8 +45,10 @@ const AGENT_ABILITY_PLACES = [
  */
 function agentAbilitiesBackOn(
   settings: ServerSettings,
+  pageId?: PlaceId,
 ): ReadonlyArray<{ readonly title: string; readonly restoredTo: string }> {
   return AGENT_ABILITY_PLACES.flatMap((id) => {
+    if (pageId !== undefined && placePage(id).id !== pageId) return [];
     const { title, value } = placeById(id);
     if (value?.kind === "switch") {
       return !value.read(settings) && value.read(DEFAULT_UNIFIED_SETTINGS)
@@ -74,11 +77,12 @@ function agentAbilitiesBackOn(
 export function buildRestoreDefaultsConfirmationMessage(input: {
   readonly changedSettingLabels: ReadonlyArray<string>;
   readonly settings: ServerSettings;
+  readonly pageId?: PlaceId;
 }): string {
-  // Only what this page's restore resets: another page's settings stay put.
-  const abilities = agentAbilitiesBackOn(input.settings).filter((ability) =>
-    input.changedSettingLabels.includes(ability.title),
-  );
+  // Filter warnings by the page being restored so effective permissions that a
+  // parent setting re-enables (such as invites when Rooms turns back on) still
+  // warn even when their stored value already matches the default.
+  const abilities = agentAbilitiesBackOn(input.settings, input.pageId);
   const others = input.changedSettingLabels.filter(
     (label) => !abilities.some((ability) => ability.title === label),
   );

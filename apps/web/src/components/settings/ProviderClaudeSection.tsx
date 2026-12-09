@@ -40,8 +40,8 @@ export function ProviderConfigurationClaudeSection({
         </p>
       </div>
       <div className="pb-1">
-        <ClaudeWorkflowSizeRow />
-        <ClaudeCodeModeRow />
+        <ClaudeWorkflowSizeRow includePlaceAnchor={includePlaceAnchor} />
+        <ClaudeCodeModeRow includePlaceAnchor={includePlaceAnchor} />
       </div>
     </section>
   );

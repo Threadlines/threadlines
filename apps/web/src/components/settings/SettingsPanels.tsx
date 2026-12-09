@@ -466,7 +466,7 @@ export function useSettingsRestore(pageId: PlaceId, onRestored?: () => void) {
     if (changedSettingLabels.length === 0) return;
     const api = readLocalApi();
     const confirmed = await (api ?? ensureLocalApi()).dialogs.confirm(
-      buildRestoreDefaultsConfirmationMessage({ changedSettingLabels, settings }),
+      buildRestoreDefaultsConfirmationMessage({ changedSettingLabels, settings, pageId }),
     );
     if (!confirmed) return;
 

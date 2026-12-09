@@ -97,6 +97,37 @@ export function resolveCodeScopeSource(input: {
   return "default";
 }
 
+/**
+ * Whether an arrival's computer and project have resolved and can be stored as
+ * the shared Code-tab pick. Waits while a requested computer or project has not
+ * loaded yet, so a slow computer list never persists a fallback computer.
+ */
+export function isCodeScopeArrivalSettled(input: {
+  readonly scopeSource: "arrival" | "stored" | "default";
+  readonly selectedEnvironmentId: EnvironmentId | null;
+  readonly arrivalTargetsDeviceOnly: boolean;
+  readonly requestedEnvironmentId: string | null;
+  readonly requestedEnvironmentFound: boolean;
+  readonly requestedEnvironmentMissing: boolean;
+  readonly isWaitingForRequestedProject: boolean;
+  readonly requestedProjectMissing: boolean;
+}): boolean {
+  if (input.scopeSource !== "arrival") return false;
+  if (input.selectedEnvironmentId === null) return false;
+  if (
+    !input.arrivalTargetsDeviceOnly &&
+    input.requestedEnvironmentId !== null &&
+    !input.requestedEnvironmentFound
+  ) {
+    return false;
+  }
+  return (
+    !input.requestedEnvironmentMissing &&
+    !input.isWaitingForRequestedProject &&
+    !input.requestedProjectMissing
+  );
+}
+
 /** The line beside the picker while a project is picked, counting this tab's overrides. */
 export function describeProjectScopeOverrides(input: {
   readonly tabCount: number;

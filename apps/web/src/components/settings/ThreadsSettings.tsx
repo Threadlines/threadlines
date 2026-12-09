@@ -788,12 +788,17 @@ function isClaudeWorkflowSize(value: unknown): value is ClaudeWorkflowSize {
  * server, read before each message, so running threads follow it from their
  * next message.
  */
-export function ClaudeWorkflowSizeRow() {
+export function ClaudeWorkflowSizeRow({
+  includePlaceAnchor = true,
+}: {
+  readonly includePlaceAnchor?: boolean;
+} = {}) {
   const size = useSettings((settings) => settings.claudeWorkflowSize);
   const { updateSettings } = useUpdateSettings();
   return (
     <SettingsRow
       place="threads.claudeWorkflowSize"
+      includePlaceAnchor={includePlaceAnchor}
       description={CLAUDE_WORKFLOW_SIZE_NOTES[size]}
       resetAction={
         size !== "default" ? (
@@ -835,12 +840,17 @@ export function ClaudeWorkflowSizeRow() {
  * Code reopens a Code Mode conversation only in Code Mode, so a change never
  * restarts or switches a chat already under way.
  */
-export function ClaudeCodeModeRow() {
+export function ClaudeCodeModeRow({
+  includePlaceAnchor = true,
+}: {
+  readonly includePlaceAnchor?: boolean;
+} = {}) {
   const on = useSettings((settings) => settings.enableClaudeCodeMode === true);
   const { updateSettings } = useUpdateSettings();
   return (
     <SettingsRow
       place="threads.claudeCodeMode"
+      includePlaceAnchor={includePlaceAnchor}
       description="Experimental. Claude runs several tools from one short script, which uses less context. New Claude chats only, and auto mode checks the script rather than each tool call."
       resetAction={
         on ? (
