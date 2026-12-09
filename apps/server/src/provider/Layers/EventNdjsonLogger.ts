@@ -36,10 +36,39 @@ const PROVIDER_LOG_FILE_NAME_PATTERN = /\.log(?:\.\d+)?$/;
 const ACTIVE_LOG_FILE_NAME_PATTERN = /^(.+)\.log$/;
 const ROTATED_LOG_FILE_NAME_PATTERN = /\.log\.(\d+)$/;
 const BASE64_REDACTION_MIN_PAYLOAD_CHARS = 4_096;
-const BASE64_DATA_URL_PATTERN =
-  /data:([a-zA-Z0-9.+-]+\/[a-zA-Z0-9.+-]+(?:;[a-zA-Z0-9.=+-]+)*);base64,([A-Za-z0-9+/=_-]{4096,})/g;
-const BASE64_JSON_FIELD_PATTERN =
-  /"(data|base64Data|b64_json|result)":"([A-Za-z0-9+/=_-]{4096,})"/g;
+const DATA_URL_BASE64_MARKER = ";base64,";
+const DATA_URL_SCHEME = "data:";
+const SLASH_CHAR_CODE = "/".charCodeAt(0);
+const SEMICOLON_CHAR_CODE = ";".charCodeAt(0);
+const BACKSLASH_CHAR_CODE = "\\".charCodeAt(0);
+const ASCII_ALNUM = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+
+function makeAsciiCharTable(chars: string): Uint8Array {
+  const table = new Uint8Array(128);
+  for (let index = 0; index < chars.length; index += 1) {
+    table[chars.charCodeAt(index)] = 1;
+  }
+  return table;
+}
+
+const BASE64_CHAR_TABLE = makeAsciiCharTable(`${ASCII_ALNUM}+/=_-`);
+const MIME_TOKEN_CHAR_TABLE = makeAsciiCharTable(`${ASCII_ALNUM}.+-`);
+const MIME_PARAM_CHAR_TABLE = makeAsciiCharTable(`${ASCII_ALNUM}.=+-`);
+const MIME_SCAN_CHAR_TABLE = makeAsciiCharTable(`${ASCII_ALNUM}.=+-/;`);
+
+const BASE64_JSON_FIELD_DELIMITERS: ReadonlyArray<{
+  readonly prefix: string;
+  readonly closing: string;
+}> = [
+  { prefix: '"data":"', closing: '"' },
+  { prefix: '\\"data\\":\\"', closing: '\\"' },
+  { prefix: '"base64Data":"', closing: '"' },
+  { prefix: '\\"base64Data\\":\\"', closing: '\\"' },
+  { prefix: '"b64_json":"', closing: '"' },
+  { prefix: '\\"b64_json\\":\\"', closing: '\\"' },
+  { prefix: '"result":"', closing: '"' },
+  { prefix: '\\"result\\":\\"', closing: '\\"' },
+];
 
 export type EventNdjsonStream = "native" | "canonical" | "orchestration";
 
@@ -164,29 +193,159 @@ function getLogRotationIndex(filePath: string): number {
   return Number.isFinite(index) && index > 0 ? index : 0;
 }
 
+function isInCharTable(table: Uint8Array, charCode: number): boolean {
+  return charCode < 128 && table[charCode] === 1;
+}
+
+function isValidDataUrlMimeType(line: string, start: number, end: number): boolean {
+  if (start === end) {
+    return true;
+  }
+  let index = start;
+  const typeStart = index;
+  while (index < end && isInCharTable(MIME_TOKEN_CHAR_TABLE, line.charCodeAt(index))) {
+    index += 1;
+  }
+  if (index === typeStart || index >= end || line.charCodeAt(index) !== SLASH_CHAR_CODE) {
+    return false;
+  }
+  index += 1;
+  const subtypeStart = index;
+  while (index < end && isInCharTable(MIME_TOKEN_CHAR_TABLE, line.charCodeAt(index))) {
+    index += 1;
+  }
+  if (index === subtypeStart) {
+    return false;
+  }
+  while (index < end) {
+    if (line.charCodeAt(index) !== SEMICOLON_CHAR_CODE) {
+      return false;
+    }
+    index += 1;
+    const paramStart = index;
+    while (index < end && isInCharTable(MIME_PARAM_CHAR_TABLE, line.charCodeAt(index))) {
+      index += 1;
+    }
+    if (index === paramStart) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function hasOddPrecedingBackslashes(line: string, index: number): boolean {
+  let backslashes = 0;
+  for (let i = index - 1; i >= 0 && line.charCodeAt(i) === BACKSLASH_CHAR_CODE; i -= 1) {
+    backslashes += 1;
+  }
+  return (backslashes & 1) === 1;
+}
+
+function redactDataUrlBase64Payloads(line: string): string {
+  let markerIndex = line.indexOf(DATA_URL_BASE64_MARKER, 0);
+  if (markerIndex === -1) {
+    return line;
+  }
+  let parts: Array<string> | undefined;
+  let cursor = 0;
+  while (markerIndex !== -1) {
+    let mimeStart = markerIndex;
+    while (
+      mimeStart > cursor &&
+      isInCharTable(MIME_SCAN_CHAR_TABLE, line.charCodeAt(mimeStart - 1))
+    ) {
+      mimeStart -= 1;
+    }
+    const schemeStart = mimeStart - DATA_URL_SCHEME.length;
+    if (
+      schemeStart >= cursor &&
+      line.startsWith(DATA_URL_SCHEME, schemeStart) &&
+      isValidDataUrlMimeType(line, mimeStart, markerIndex)
+    ) {
+      const payloadStart = markerIndex + DATA_URL_BASE64_MARKER.length;
+      let payloadEnd = payloadStart;
+      while (
+        payloadEnd < line.length &&
+        isInCharTable(BASE64_CHAR_TABLE, line.charCodeAt(payloadEnd))
+      ) {
+        payloadEnd += 1;
+      }
+      const payloadLength = payloadEnd - payloadStart;
+      if (payloadLength >= BASE64_REDACTION_MIN_PAYLOAD_CHARS) {
+        parts ??= [];
+        parts.push(line.slice(cursor, payloadStart), `[base64 omitted: ${payloadLength} chars]`);
+        cursor = payloadEnd;
+      }
+      markerIndex = line.indexOf(DATA_URL_BASE64_MARKER, payloadEnd);
+      continue;
+    }
+    markerIndex = line.indexOf(DATA_URL_BASE64_MARKER, markerIndex + DATA_URL_BASE64_MARKER.length);
+  }
+  if (parts === undefined) {
+    return line;
+  }
+  parts.push(line.slice(cursor));
+  return parts.join("");
+}
+
+function redactJsonFieldBase64Payloads(line: string, prefix: string, closing: string): string {
+  let matchIndex = line.indexOf(prefix, 0);
+  if (matchIndex === -1) {
+    return line;
+  }
+  let parts: Array<string> | undefined;
+  let cursor = 0;
+  while (matchIndex !== -1) {
+    if (hasOddPrecedingBackslashes(line, matchIndex)) {
+      matchIndex = line.indexOf(prefix, matchIndex + prefix.length);
+      continue;
+    }
+    const payloadStart = matchIndex + prefix.length;
+    let payloadEnd = payloadStart;
+    while (
+      payloadEnd < line.length &&
+      isInCharTable(BASE64_CHAR_TABLE, line.charCodeAt(payloadEnd))
+    ) {
+      payloadEnd += 1;
+    }
+    const payloadLength = payloadEnd - payloadStart;
+    if (
+      payloadLength >= BASE64_REDACTION_MIN_PAYLOAD_CHARS &&
+      line.startsWith(closing, payloadEnd)
+    ) {
+      parts ??= [];
+      parts.push(line.slice(cursor, payloadStart), `[base64 omitted: ${payloadLength} chars]`);
+      cursor = payloadEnd;
+      matchIndex = line.indexOf(prefix, payloadEnd + closing.length);
+      continue;
+    }
+    matchIndex = line.indexOf(prefix, payloadEnd > payloadStart ? payloadEnd : payloadStart);
+  }
+  if (parts === undefined) {
+    return line;
+  }
+  parts.push(line.slice(cursor));
+  return parts.join("");
+}
+
+/**
+ * Redacts large inline base64 payloads without regex backtracking so multi-megabyte
+ * image/audio attachments cannot overflow V8's stack. Handles both direct JSON fields
+ * and singly-escaped JSON strings (such as raw ACP protocol log records).
+ */
 function redactLargeBase64Payloads(line: string): string {
   if (line.length <= BASE64_REDACTION_MIN_PAYLOAD_CHARS) {
     return line;
   }
-  let next = line;
-  if (next.includes(";base64,")) {
-    next = next.replace(
-      BASE64_DATA_URL_PATTERN,
-      (_match, mimeType: string, payload: string) =>
-        `data:${mimeType};base64,[base64 omitted: ${payload.length} chars]`,
-    );
+  let next = redactDataUrlBase64Payloads(line);
+  if (next.length <= BASE64_REDACTION_MIN_PAYLOAD_CHARS) {
+    return next;
   }
-  if (
-    next.includes('"data":"') ||
-    next.includes('"base64Data":"') ||
-    next.includes('"b64_json":"') ||
-    next.includes('"result":"')
-  ) {
-    next = next.replace(
-      BASE64_JSON_FIELD_PATTERN,
-      (_match, key: string, payload: string) =>
-        `"${key}":"[base64 omitted: ${payload.length} chars]"`,
-    );
+  for (const { prefix, closing } of BASE64_JSON_FIELD_DELIMITERS) {
+    next = redactJsonFieldBase64Payloads(next, prefix, closing);
+    if (next.length <= BASE64_REDACTION_MIN_PAYLOAD_CHARS) {
+      return next;
+    }
   }
   return next;
 }
@@ -952,8 +1111,22 @@ export const makeEventNdjsonLogger = Effect.fnUntraced(function* (
     if (!serialized) {
       return;
     }
-    const redacted = redactLargeBase64Payloads(serialized);
-    const message = options.scrubLine === undefined ? redacted : options.scrubLine(redacted);
+    const prepared = yield* Effect.sync(() => {
+      try {
+        const redacted = redactLargeBase64Payloads(serialized);
+        const message = options.scrubLine === undefined ? redacted : options.scrubLine(redacted);
+        return { ok: true as const, value: message };
+      } catch (error) {
+        return { ok: false as const, error };
+      }
+    });
+    if (!prepared.ok) {
+      yield* logWarning("failed to prepare provider event log record", {
+        errorName: prepared.error instanceof Error ? prepared.error.name : typeof prepared.error,
+      });
+      return;
+    }
+    const message = prepared.value;
 
     for (let attempt = 0; attempt < 2; attempt += 1) {
       if (loggerClosed) {
@@ -1053,7 +1226,14 @@ export const makeEventNdjsonLogger = Effect.fnUntraced(function* (
     write: (event, threadId, writeOptions) =>
       writeOptions?.streamFragment === true && !keepStreamFragments
         ? Effect.void
-        : write(event, threadId).pipe(Effect.withTracerEnabled(false)),
+        : write(event, threadId).pipe(
+            Effect.catchDefect((defect) =>
+              logWarning("unexpected failure while writing provider event log record", {
+                errorName: defect instanceof Error ? defect.name : typeof defect,
+              }),
+            ),
+            Effect.withTracerEnabled(false),
+          ),
     close,
   } satisfies EventNdjsonLogger;
 });

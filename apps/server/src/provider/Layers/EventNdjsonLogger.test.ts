@@ -6,6 +6,7 @@ import path from "node:path";
 import { ThreadId } from "@threadlines/contracts";
 import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as Logger from "effect/Logger";
 import * as TestClock from "effect/testing/TestClock";
 import { vi } from "vite-plus/test";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -845,6 +846,156 @@ describe("EventNdjsonLogger", () => {
           assert.equal(parsed.plainTextTool.result, longPlainText);
           assert.equal(parsed.dataUrl, "data:image/png;base64,[base64 omitted: 5000 chars]");
           assert.equal(parsed.smallData.data, smallBase64);
+        } finally {
+          fs.rmSync(tempDir, { recursive: true, force: true });
+        }
+      }),
+  );
+
+  it.effect(
+    "redacts multi-megabyte base64 payloads in direct fields, data URLs, and raw escaped protocol strings without stack overflow",
+    () =>
+      Effect.gen(function* () {
+        const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "t3-provider-log-"));
+        const basePath = path.join(tempDir, "provider-native.ndjson");
+        const threadPath = path.join(tempDir, "thread-huge-media.log");
+        // Over V8's ~6M-char regex quantifier stack overflow threshold.
+        const hugeBase64 = "A".repeat(8_000_000);
+        const hugeBase64Second = "B".repeat(7_000_000);
+        const belowThresholdBase64 = "D".repeat(4_095);
+        const parameterizedBase64 = "E".repeat(5_000);
+        const mixedSuffixText = `${"F".repeat(5_000)} trailing text`;
+        const nonDataUrlText = `not-a-data-url;base64,${"G".repeat(5_000)}`;
+        const invalidMimeDataUrl = `data:not-a-mime;base64,${"H".repeat(5_000)}`;
+
+        try {
+          const logger = yield* makeEventNdjsonLogger(basePath, {
+            stream: "native",
+            batchWindowMs: 0,
+          });
+          assert.notEqual(logger, undefined);
+          if (!logger) {
+            return;
+          }
+
+          const rawAcpFrame = `${JSON.stringify({
+            jsonrpc: "2.0",
+            method: "session/prompt",
+            params: {
+              sessionId: "sess-1",
+              prompt: [
+                { type: "image", data: hugeBase64, mimeType: "image/png" },
+                { type: "image", data: hugeBase64Second, mimeType: "image/png" },
+              ],
+            },
+          })}\n`;
+
+          yield* logger.write(
+            {
+              id: "evt-huge",
+              images: [
+                { type: "image", data: hugeBase64, mimeType: "image/png" },
+                { type: "image", data: hugeBase64Second, mimeType: "image/jpeg" },
+              ],
+              dataUrl: `data:image/png;base64,${hugeBase64}`,
+              emptyMimeDataUrl: `data:;base64,${parameterizedBase64}`,
+              parameterizedDataUrl: `data:text/plain;charset=utf-8;base64,${parameterizedBase64}`,
+              rawProtocol: { direction: "outgoing", stage: "raw", payload: rawAcpFrame },
+              belowThreshold: { data: belowThresholdBase64 },
+              mixedSuffix: { result: mixedSuffixText },
+              nonDataUrl: nonDataUrlText,
+              invalidMime: invalidMimeDataUrl,
+            },
+            ThreadId.make("thread-huge-media"),
+          );
+          yield* logger.close();
+
+          const rawLine = fs.readFileSync(threadPath, "utf8").trim();
+          const parsed = JSON.parse(parseLogLine(rawLine).payload) as {
+            id: string;
+            images: Array<{ data: string }>;
+            dataUrl: string;
+            emptyMimeDataUrl: string;
+            parameterizedDataUrl: string;
+            rawProtocol: { payload: string };
+            belowThreshold: { data: string };
+            mixedSuffix: { result: string };
+            nonDataUrl: string;
+            invalidMime: string;
+          };
+
+          assert.equal(parsed.id, "evt-huge");
+          assert.equal(parsed.images[0]?.data, "[base64 omitted: 8000000 chars]");
+          assert.equal(parsed.images[1]?.data, "[base64 omitted: 7000000 chars]");
+          assert.equal(parsed.dataUrl, "data:image/png;base64,[base64 omitted: 8000000 chars]");
+          assert.equal(parsed.emptyMimeDataUrl, "data:;base64,[base64 omitted: 5000 chars]");
+          assert.equal(
+            parsed.parameterizedDataUrl,
+            "data:text/plain;charset=utf-8;base64,[base64 omitted: 5000 chars]",
+          );
+          const parsedRawFrame = JSON.parse(parsed.rawProtocol.payload) as {
+            params: { prompt: Array<{ data: string }> };
+          };
+          assert.equal(parsedRawFrame.params.prompt[0]?.data, "[base64 omitted: 8000000 chars]");
+          assert.equal(parsedRawFrame.params.prompt[1]?.data, "[base64 omitted: 7000000 chars]");
+          assert.equal(parsed.belowThreshold.data, belowThresholdBase64);
+          assert.equal(parsed.mixedSuffix.result, mixedSuffixText);
+          assert.equal(parsed.nonDataUrl, nonDataUrlText);
+          assert.equal(parsed.invalidMime, invalidMimeDataUrl);
+        } finally {
+          fs.rmSync(tempDir, { recursive: true, force: true });
+        }
+      }),
+  );
+
+  it.effect(
+    "drops the record without failing callers or logging the raw line when scrubLine throws",
+    () =>
+      Effect.gen(function* () {
+        const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "t3-provider-log-"));
+        const basePath = path.join(tempDir, "provider-native.ndjson");
+        const threadPath = path.join(tempDir, "thread-scrub-throw.log");
+        let calls = 0;
+        const warnings: Array<string> = [];
+        const captureLogger = Logger.make((options) => {
+          warnings.push(JSON.stringify(options.message));
+        });
+
+        try {
+          const logger = yield* makeEventNdjsonLogger(basePath, {
+            stream: "native",
+            batchWindowMs: 0,
+            scrubLine: (line) => {
+              calls += 1;
+              if (calls === 1) {
+                throw new RangeError(`scrubber failed on: ${line}`);
+              }
+              return line;
+            },
+          });
+          assert.notEqual(logger, undefined);
+          if (!logger) {
+            return;
+          }
+
+          yield* logger
+            .write(
+              { id: "evt-secret-dropped", secret: "sk_should_never_be_written" },
+              ThreadId.make("thread-scrub-throw"),
+            )
+            .pipe(Effect.provide(Logger.layer([captureLogger])));
+          yield* logger.write({ id: "evt-after-throw" }, ThreadId.make("thread-scrub-throw"));
+          yield* logger.close();
+
+          const content = fs.readFileSync(threadPath, "utf8");
+          assert.notInclude(content, "sk_should_never_be_written");
+          assert.isTrue(warnings.length > 0);
+          assert.isFalse(warnings.some((entry) => entry.includes("sk_should_never_be_written")));
+          const ids = content
+            .trim()
+            .split("\n")
+            .map((line) => (JSON.parse(parseLogLine(line).payload) as { id: string }).id);
+          assert.deepEqual(ids, ["evt-after-throw"]);
         } finally {
           fs.rmSync(tempDir, { recursive: true, force: true });
         }

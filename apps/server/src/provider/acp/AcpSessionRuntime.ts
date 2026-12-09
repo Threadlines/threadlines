@@ -562,8 +562,19 @@ const makeAcpSessionRuntime = (
     let currentRequestLogger = options.requestLogger;
     let currentProtocolLogger = options.protocolLogging?.logger;
     let currentReportRevisedToolCalls = options.reportRevisedToolCalls;
-    const logRequest = (event: AcpSessionRequestLogEvent) =>
-      currentRequestLogger ? currentRequestLogger(event) : Effect.void;
+    const logRequest = (event: AcpSessionRequestLogEvent) => {
+      const requestLogger = currentRequestLogger;
+      if (!requestLogger) return Effect.void;
+      return Effect.suspend(() => requestLogger(event)).pipe(
+        Effect.catchDefect((defect) =>
+          Effect.logWarning("acp request logger failed", {
+            method: event.method,
+            status: event.status,
+            errorName: defect instanceof Error ? defect.name : typeof defect,
+          }),
+        ),
+      );
+    };
     // Set once a stderr line ended the process; requests then fail with it
     // rather than with the bare "process exited" the transport reports.
     const fatalRef = yield* Ref.make<string | undefined>(undefined);
@@ -698,8 +709,19 @@ const makeAcpSessionRuntime = (
           : {}),
         ...(options.protocolLogging
           ? {
-              logger: (event: EffectAcpProtocol.AcpProtocolLogEvent) =>
-                currentProtocolLogger ? currentProtocolLogger(event) : Effect.void,
+              logger: (event: EffectAcpProtocol.AcpProtocolLogEvent) => {
+                const protocolLogger = currentProtocolLogger;
+                if (!protocolLogger) return Effect.void;
+                return Effect.suspend(() => protocolLogger(event)).pipe(
+                  Effect.catchDefect((defect) =>
+                    Effect.logWarning("acp protocol logger failed", {
+                      direction: event.direction,
+                      stage: event.stage,
+                      errorName: defect instanceof Error ? defect.name : typeof defect,
+                    }),
+                  ),
+                );
+              },
             }
           : {}),
         ...(options.onStderrLine || options.stderrFailure
