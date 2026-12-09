@@ -167,6 +167,7 @@ import * as VcsDriverRegistry from "./vcs/VcsDriverRegistry.ts";
 import * as VcsProjectConfig from "./vcs/VcsProjectConfig.ts";
 import * as VcsProcess from "./vcs/VcsProcess.ts";
 import * as SourceControlToolMaintenance from "./sourceControl/SourceControlToolMaintenance.ts";
+import * as AzureDevOpsAuth from "./sourceControl/AzureDevOpsAuth.ts";
 import * as GitHubAuth from "./sourceControl/GitHubAuth.ts";
 import * as GitLabAuth from "./sourceControl/GitLabAuth.ts";
 import * as SourceControlAuthEvents from "./sourceControl/SourceControlAuthEvents.ts";
@@ -556,13 +557,14 @@ const VcsDriverRegistryLayerLive = VcsDriverRegistry.layer.pipe(
 const SourceControlProviderRegistryLayerLive = SourceControlProviderRegistry.layer.pipe(
   Layer.provide(
     Layer.mergeAll(
-      AzureDevOpsCli.layer,
+      AzureDevOpsCli.layer.pipe(Layer.provide(ServerSecretStoreLive)),
       BitbucketApi.layer.pipe(Layer.provide(ServerSecretStoreLive)),
       GiteaApi.layer.pipe(Layer.provide(ServerSecretStoreLive)),
       GitHubCli.layer,
       GitLabCli.layer,
     ),
   ),
+  Layer.provide(ServerSecretStoreLive),
   Layer.provideMerge(GitVcsDriver.layer),
   Layer.provideMerge(VcsDriverRegistryLayerLive),
 );
@@ -975,9 +977,20 @@ const GitLabAuthLayerLive = Layer.effect(
   ),
 );
 
-const SourceControlAuthLayerLive = Layer.mergeAll(GitHubAuthLayerLive, GitLabAuthLayerLive).pipe(
-  Layer.provideMerge(SourceControlAuthEventsLayerLive),
+const AzureDevOpsAuthLayerLive = Layer.effect(
+  AzureDevOpsAuth.AzureDevOpsAuth,
+  SourceControlAuthEvents.SourceControlAuthEvents.pipe(
+    Effect.flatMap((authEvents) =>
+      AzureDevOpsAuth.make({ onAuthChanged: authEvents.notifyChanged.pipe(Effect.asVoid) }),
+    ),
+  ),
 );
+
+const SourceControlAuthLayerLive = Layer.mergeAll(
+  GitHubAuthLayerLive,
+  GitLabAuthLayerLive,
+  AzureDevOpsAuthLayerLive,
+).pipe(Layer.provide(ServerSecretStoreLive), Layer.provideMerge(SourceControlAuthEventsLayerLive));
 
 export const makeRoutesLayer = Layer.mergeAll(
   McpHttpServer.layer,

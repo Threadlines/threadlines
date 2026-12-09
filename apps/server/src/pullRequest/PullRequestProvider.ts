@@ -1,5 +1,5 @@
 import * as Context from "effect/Context";
-import type * as Effect from "effect/Effect";
+import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
 import type { PullRequestProviderDiff } from "./pullRequestDiff.ts";
@@ -434,11 +434,15 @@ export interface PullRequestProviderApi {
   readonly getRepositoryAccess: (
     input: ProviderRepositoryRef,
   ) => Effect.Effect<ProviderRepositoryAccess, PullRequestProviderError>;
+
+  /** Clear any provider-local caches and advance monotonic auth generation on account changes. */
+  readonly invalidateAuthCaches?: Effect.Effect<void>;
 }
 
 export interface PullRequestProviderRegistryShape {
   /** Null for a host with no implementation, whose projects are skipped. */
   readonly get: (kind: SourceControlProviderKind) => PullRequestProviderApi | null;
+  readonly invalidateAuthCaches?: Effect.Effect<void>;
 }
 
 export class PullRequestProviderRegistry extends Context.Service<
@@ -451,5 +455,12 @@ export function fromProviders(
   providers: ReadonlyArray<PullRequestProviderApi>,
 ): PullRequestProviderRegistryShape {
   const byKind = new Map(providers.map((provider) => [provider.kind, provider]));
-  return { get: (kind) => byKind.get(kind) ?? null };
+  return {
+    get: (kind) => byKind.get(kind) ?? null,
+    invalidateAuthCaches: Effect.forEach(
+      providers,
+      (provider) => provider.invalidateAuthCaches ?? Effect.void,
+      { discard: true },
+    ),
+  };
 }

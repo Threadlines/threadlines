@@ -9,7 +9,7 @@ Threadlines connects to Git hosting providers from the machine running the Threa
 | **GitHub** (`github.com` and GitHub Enterprise Server)                      | Yes                    | Yes                            | Full review, inline diffs, synced viewed files | Yes                        | `gh` CLI (in-app browser or token, or CLI) |
 | **GitLab** (`gitlab.com` and self-hosted GitLab)                            | Yes                    | Yes                            | Full review, inline diffs, local viewed files  | Yes                        | `glab` CLI (in-app token or CLI)           |
 | **Bitbucket Cloud** (`bitbucket.org`)                                       | Yes                    | Preview & Draft (no templates) | Full review, inline diffs, local viewed files  | Yes (manual merge only)    | In-app credentials or server env vars      |
-| **Azure DevOps** (`dev.azure.com`, `visualstudio.com`, `ssh.dev.azure.com`) | Yes                    | Yes                            | Full review, inline diffs, local viewed files  | Yes (native auto-complete) | `az` CLI + `azure-devops` extension        |
+| **Azure DevOps** (`dev.azure.com`, `visualstudio.com`, `ssh.dev.azure.com`) | Yes                    | Yes                            | Full review, inline diffs, local viewed files  | Yes (native auto-complete) | `az` CLI (in-app browser or PAT, or CLI)   |
 | **Gitea, Forgejo, and Codeberg** (`codeberg.org` and self-hosted HTTPS)     | Yes                    | Yes                            | Full review, inline diffs, local viewed files  | Yes (manual merge only)    | In-app personal access tokens or env vars  |
 
 PR identities include provider, canonical hostname (including non-default ports for Gitea and Forgejo), repository, and number, so identically named repositories on different hosts stay separate.
@@ -25,9 +25,9 @@ Open **Settings > Source Control** to see installed tools, active accounts, and 
    brew install gh
    ```
 2. Open **Settings > Source Control**, find **GitHub**, and sign in with a browser device code, or click **Other host** (or **Add host**) to sign in with a personal access token or connect a GitHub Enterprise Server hostname.
-3. Each configured host and account appears under **GitHub** with a **Sign out** button (accounts authenticated through environment variables such as `GH_TOKEN` are marked `Environment` and do not show **Sign out**).
+3. Each configured host and account appears under **GitHub** with a **Sign out** button (accounts authenticated through environment variables such as `GH_TOKEN` are marked `Environment` and do not show **Sign out**). When multiple accounts are signed in on the same host (such as personal and work accounts on `github.com`), click **Use account** on an inactive row to switch the active `gh` account directly in Settings (requires GitHub CLI v2.81.0 or newer).
 
-You can also run `gh auth login` (or `gh auth login --hostname <host>`) or `gh auth switch` directly in a terminal on the server, then rescan in Settings.
+You can also run `gh auth login` (or `gh auth login --hostname <host>`), `gh auth switch`, or `gh auth logout` directly in a terminal on the server, then rescan in Settings.
 
 ### GitLab Cloud and self-hosted GitLab
 
@@ -77,12 +77,12 @@ Set `THREADLINES_BITBUCKET_API_BASE_URL` only if you route API requests through 
    ```bash
    az extension add --name azure-devops
    ```
-3. Sign in on the server:
-   ```bash
-   az login
-   ```
-   If your organization requires a PAT, run `az devops login` as well.
-4. Rescan in **Settings > Source Control** to verify the connection.
+3. Open **Settings > Source Control**, find **Azure DevOps**, and click **Sign in**:
+   - **Browser (Microsoft Entra ID, recommended):** runs `az login --use-device-code --allow-no-subscriptions` and shows the device code and `microsoft.com/devicelogin` link (or `microsoft.com/deviceloginchina` for Azure China) in Settings. Unlocks repository browsing across organizations, pull requests, inline diffs, PR automation, and Azure Boards issues.
+   - **Access token (organization PAT):** verifies your personal access token directly against `https://dev.azure.com/<org>` before saving it through `az devops login`. Stored using Azure CLI's credential store (OS keyring when available, or a local file fallback on systems without a keyring). Supports pull requests, Git actions, and browsing repositories in that organization; Azure Boards requires Microsoft Entra ID.
+4. Use **Sign out** on an Entra ID row to run `az logout --username <account>` on that computer, or on an organization token row to run `az devops logout --organization <url>`. Environment-variable tokens (`AZURE_DEVOPS_EXT_PAT`) appear as `Environment` and take precedence over saved organization tokens.
+
+CLI sign-in via `az login` or `az devops login` on the server also works; rescan in Settings afterward to refresh status.
 
 Azure DevOps supports branch-policy build checks, PR status checks, automatic PR linking, and failing-check and review-comment auto-fix. Use Azure DevOps native auto-complete in the PR popover instead of server-side auto-merge.
 

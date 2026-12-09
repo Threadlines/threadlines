@@ -2492,6 +2492,9 @@ export const make = Effect.fn("makePullRequestService")(function* () {
       yield* Cache.invalidateAll(detailCache);
       yield* Cache.invalidateAll(activityCache);
       yield* Cache.invalidateAll(diffCache);
+      if (registry.invalidateAuthCaches) {
+        yield* registry.invalidateAuthCaches;
+      }
     }),
   });
 });

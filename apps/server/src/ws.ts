@@ -235,6 +235,7 @@ import * as StallMonitor from "./observability/StallMonitor.ts";
 import * as TraceDiagnostics from "./diagnostics/TraceDiagnostics.ts";
 import * as SourceControlDiscoveryLayer from "./sourceControl/SourceControlDiscovery.ts";
 import * as SourceControlToolMaintenance from "./sourceControl/SourceControlToolMaintenance.ts";
+import * as AzureDevOpsAuth from "./sourceControl/AzureDevOpsAuth.ts";
 import * as GitHubAuth from "./sourceControl/GitHubAuth.ts";
 import * as GitLabAuth from "./sourceControl/GitLabAuth.ts";
 import { SourceControlAuthEvents } from "./sourceControl/SourceControlAuthEvents.ts";
@@ -1677,6 +1678,7 @@ const makeCoreRpcLayer = (
         yield* SourceControlToolMaintenance.SourceControlToolMaintenance;
       const githubAuth = yield* GitHubAuth.GitHubAuth;
       const gitlabAuth = yield* GitLabAuth.GitLabAuth;
+      const azureDevOpsAuth = yield* AzureDevOpsAuth.AzureDevOpsAuth;
       const bitbucketApi = yield* BitbucketApi.BitbucketApi;
       const giteaApi = yield* GiteaApi.GiteaApi;
       const sourceControlAuthEvents = yield* Effect.serviceOption(SourceControlAuthEvents);
@@ -2758,9 +2760,32 @@ const makeCoreRpcLayer = (
           Effect.all({
             tools: sourceControlToolMaintenance.getState,
             githubAuth: githubAuth.getState,
+            azureAuth: azureDevOpsAuth.getState,
           }),
         [WS_METHODS.serverStartGitHubAuth]: (input) => githubAuth.start(input),
         [WS_METHODS.serverCancelGitHubAuth]: (input) => githubAuth.cancel(input),
+        [WS_METHODS.serverSwitchGitHubAccount]: (input) =>
+          observeRpcEffect(WS_METHODS.serverSwitchGitHubAccount, githubAuth.switchAccount(input), {
+            "rpc.aggregate": "server",
+          }),
+        [WS_METHODS.serverStartAzureDevOpsAuth]: () =>
+          observeRpcEffect(WS_METHODS.serverStartAzureDevOpsAuth, azureDevOpsAuth.start, {
+            "rpc.aggregate": "server",
+          }),
+        [WS_METHODS.serverCancelAzureDevOpsAuth]: () =>
+          observeRpcEffect(WS_METHODS.serverCancelAzureDevOpsAuth, azureDevOpsAuth.cancel, {
+            "rpc.aggregate": "server",
+          }),
+        [WS_METHODS.serverSignInAzureDevOpsPat]: (input) =>
+          observeRpcEffect(
+            WS_METHODS.serverSignInAzureDevOpsPat,
+            azureDevOpsAuth.signInWithPat(input),
+            { "rpc.aggregate": "server" },
+          ),
+        [WS_METHODS.serverSignOutAzureDevOps]: (input) =>
+          observeRpcEffect(WS_METHODS.serverSignOutAzureDevOps, azureDevOpsAuth.signOut(input), {
+            "rpc.aggregate": "server",
+          }),
         [WS_METHODS.serverSignInSourceControlToken]: (input) =>
           observeRpcEffect(
             WS_METHODS.serverSignInSourceControlToken,
@@ -4510,6 +4535,7 @@ export const websocketRpcRouteLayer = Layer.unwrap(
     const providerMaintenance = yield* ProviderMaintenanceRunner.ProviderMaintenanceRunner;
     const githubSignIn = yield* GitHubAuth.GitHubAuth;
     const gitlabSignIn = yield* GitLabAuth.GitLabAuth;
+    const azureDevOpsSignIn = yield* AzureDevOpsAuth.AzureDevOpsAuth;
     const sourceControlAuthEventsOption = yield* Effect.serviceOption(SourceControlAuthEvents);
     const secretStoreOption = yield* Effect.serviceOption(ServerSecretStore);
     const problemReports = yield* ProblemReports.ProblemReports;
@@ -4680,6 +4706,7 @@ export const websocketRpcRouteLayer = Layer.unwrap(
               ),
               Layer.provide(Layer.succeed(GitHubAuth.GitHubAuth, githubSignIn)),
               Layer.provide(Layer.succeed(GitLabAuth.GitLabAuth, gitlabSignIn)),
+              Layer.provide(Layer.succeed(AzureDevOpsAuth.AzureDevOpsAuth, azureDevOpsSignIn)),
               Layer.provide(
                 Option.isSome(sourceControlAuthEventsOption)
                   ? Layer.succeed(SourceControlAuthEvents, sourceControlAuthEventsOption.value)
@@ -4707,17 +4734,27 @@ export const websocketRpcRouteLayer = Layer.unwrap(
                         Layer.provide(Layer.succeed(ServerSecretStore, secretStoreOption.value)),
                       )
                     : GiteaApi.layer.pipe(Layer.provide(vcsLayer));
+                  const azureDevOpsLayer = Option.isSome(secretStoreOption)
+                    ? AzureDevOpsCli.layer.pipe(
+                        Layer.provide(Layer.succeed(ServerSecretStore, secretStoreOption.value)),
+                      )
+                    : AzureDevOpsCli.layer;
                   const discoveryLayer = SourceControlDiscoveryLayer.layer.pipe(
                     Layer.provide(
                       SourceControlProviderRegistry.layer.pipe(
                         Layer.provide(
                           Layer.mergeAll(
-                            AzureDevOpsCli.layer,
+                            azureDevOpsLayer,
                             bitbucketLayer,
                             giteaLayer,
                             GitHubCli.layer,
                             GitLabCli.layer,
                           ),
+                        ),
+                        Layer.provide(
+                          Option.isSome(secretStoreOption)
+                            ? Layer.succeed(ServerSecretStore, secretStoreOption.value)
+                            : Layer.empty,
                         ),
                         Layer.provideMerge(GitVcsDriver.layer),
                         Layer.provide(

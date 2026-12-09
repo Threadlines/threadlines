@@ -1598,3 +1598,139 @@ export function buildGitHubDeviceVerificationUrl(host: string): string | null {
   const normalized = normalizeSourceControlAuthHost(host);
   return normalized === null ? null : `https://${normalized}/login/device`;
 }
+
+const AZURE_DEVOPS_ORGANIZATION_NAME_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,62}[A-Za-z0-9])?$/u;
+const RESERVED_AZURE_DEVOPS_SUBDOMAINS = new Set(["vs-ssh", "vssps", "app"]);
+const SAFE_AZURE_ACCOUNT_USERNAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._+@#-]{0,253}$/u;
+
+/**
+ * Normalizes an Azure DevOps organization identifier from a bare organization
+ * name (`contoso`), a `dev.azure.com` URL (`https://dev.azure.com/contoso`),
+ * or a legacy Visual Studio URL (`https://contoso.visualstudio.com`).
+ * Rejects non-HTTPS schemes, untrusted hosts, ports, credentials, extra path
+ * segments, queries, fragments, and shell-unsafe characters.
+ */
+export function normalizeAzureDevOpsOrganization(raw: string | null | undefined): string | null {
+  const trimmed = raw?.trim() ?? "";
+  if (trimmed.length === 0 || trimmed.length > 265) {
+    return null;
+  }
+  if (trimmed.startsWith("-") || hasAsciiControlChar(trimmed) || /\s/u.test(trimmed)) {
+    return null;
+  }
+
+  if (
+    trimmed.includes("://") ||
+    trimmed.includes("/") ||
+    /visualstudio\.com$/iu.test(trimmed) ||
+    /^dev\.azure\.com$/iu.test(trimmed)
+  ) {
+    let candidate = trimmed;
+    if (/^[a-z][a-z0-9+.-]*:\/\//iu.test(candidate)) {
+      if (!/^https:\/\//iu.test(candidate)) {
+        return null;
+      }
+    } else {
+      candidate = `https://${candidate}`;
+    }
+
+    let parsed: URL;
+    try {
+      parsed = new URL(candidate);
+    } catch {
+      return null;
+    }
+
+    if (
+      parsed.protocol !== "https:" ||
+      parsed.port.length > 0 ||
+      parsed.username.length > 0 ||
+      parsed.password.length > 0 ||
+      parsed.search.length > 0 ||
+      parsed.hash.length > 0
+    ) {
+      return null;
+    }
+
+    const hostname = parsed.hostname.toLowerCase();
+    if (hostname === "dev.azure.com") {
+      const segments = parsed.pathname.replace(/^\/+|\/+$/gu, "").split("/");
+      if (segments.length !== 1) {
+        return null;
+      }
+      const org = segments[0] ?? "";
+      return AZURE_DEVOPS_ORGANIZATION_NAME_PATTERN.test(org) ? org : null;
+    }
+
+    if (hostname.endsWith(".visualstudio.com")) {
+      if (parsed.pathname !== "" && parsed.pathname !== "/") {
+        return null;
+      }
+      const subdomain = hostname.slice(0, -".visualstudio.com".length);
+      if (
+        subdomain.includes(".") ||
+        RESERVED_AZURE_DEVOPS_SUBDOMAINS.has(subdomain) ||
+        !AZURE_DEVOPS_ORGANIZATION_NAME_PATTERN.test(subdomain)
+      ) {
+        return null;
+      }
+      return subdomain;
+    }
+
+    return null;
+  }
+
+  return AZURE_DEVOPS_ORGANIZATION_NAME_PATTERN.test(trimmed) ? trimmed : null;
+}
+
+/** Build the canonical `https://dev.azure.com/<org>` URL for a validated org. */
+export function buildAzureDevOpsOrganizationUrl(raw: string | null | undefined): string | null {
+  const organization = normalizeAzureDevOpsOrganization(raw);
+  return organization === null ? null : `https://dev.azure.com/${organization}`;
+}
+
+/**
+ * Strictly allowlists official Microsoft Entra device-login URLs returned by
+ * `az login --use-device-code` across commercial and Azure China clouds.
+ */
+export function normalizeAzureDevOpsDeviceVerificationUrl(
+  rawUrl: string | null | undefined,
+): string | null {
+  const trimmed = rawUrl?.trim() ?? "";
+  if (trimmed.length === 0 || hasAsciiControlChar(trimmed)) {
+    return null;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (
+    parsed.protocol !== "https:" ||
+    parsed.port.length > 0 ||
+    parsed.username.length > 0 ||
+    parsed.password.length > 0 ||
+    parsed.search.length > 0 ||
+    parsed.hash.length > 0
+  ) {
+    return null;
+  }
+  const hostname = parsed.hostname.toLowerCase();
+  if (hostname !== "microsoft.com" && hostname !== "www.microsoft.com") {
+    return null;
+  }
+  const pathname = parsed.pathname.replace(/\/+$/u, "").toLowerCase();
+  if (pathname === "/devicelogin") {
+    return "https://microsoft.com/devicelogin";
+  }
+  if (pathname === "/deviceloginchina") {
+    return "https://microsoft.com/deviceloginchina";
+  }
+  return null;
+}
+
+/** Strict Entra username/UPN grammar safe across POSIX exec and Windows batch shims. */
+export function isValidAzureDevOpsAccountUsername(username: string): boolean {
+  return SAFE_AZURE_ACCOUNT_USERNAME_PATTERN.test(username);
+}

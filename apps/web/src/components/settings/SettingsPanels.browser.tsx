@@ -140,7 +140,11 @@ import {
   __setProviderAuthClientForTests,
   type ProviderAuthClient,
 } from "../../environments/providerComputer";
-import { resetSourceControlDiscoveryStateForTests } from "../../lib/sourceControlDiscoveryState";
+import {
+  refreshSourceControlDiscovery,
+  resetSourceControlDiscoveryStateForTests,
+  sourceControlSetupManager,
+} from "../../lib/sourceControlDiscoveryState";
 import { pullRequestQueryKeys } from "../../lib/pullRequestsReactQuery";
 import { resetTestPage } from "../../lib/testPage.browser-harness";
 import { readAfterEachPaint } from "../../lib/frameProbe.browser-harness";
@@ -5530,6 +5534,11 @@ describe("SourceControlSettingsPanel discovery states", () => {
         | "getSourceControlSetup"
         | "startGitHubAuth"
         | "cancelGitHubAuth"
+        | "switchGitHubAccount"
+        | "startAzureDevOpsAuth"
+        | "cancelAzureDevOpsAuth"
+        | "signInAzureDevOpsPat"
+        | "signOutAzureDevOps"
         | "signInSourceControlToken"
         | "signOutSourceControlHost"
         | "saveBitbucketCredentials"
@@ -6575,6 +6584,358 @@ describe("SourceControlSettingsPanel discovery states", () => {
     await page.getByRole("button", { name: /Other providers/ }).click();
     await expect
       .element(page.getByRole("button", { name: "Sign in to Gitea / Forgejo" }))
+      .not.toBeInTheDocument();
+  });
+
+  it("switches same-host GitHub accounts without reordering rows and hides switch when unsupported or env-managed", async () => {
+    const envId = EnvironmentId.make("env-gh-switch");
+    writePrimaryEnvironmentDescriptor({
+      environmentId: envId,
+      label: "Local",
+      platform: { os: "darwin", arch: "arm64" },
+      serverVersion: "0.14.0",
+      capabilities: {
+        repositoryIdentity: true,
+        sourceControlHostAuth: true,
+        gitHubAccountSwitch: true,
+      },
+    });
+
+    let activeAccount = "work-octo";
+    const switchCalls: Array<{ host: string; account: string }> = [];
+    setSourceControlDiscoveryStub(
+      async () => ({
+        versionControlSystems: [],
+        sourceControlProviders: [
+          {
+            kind: "github",
+            label: "GitHub",
+            executable: "gh",
+            status: "available",
+            version: Option.some("gh version 2.86.0"),
+            installHint: "Install GitHub CLI.",
+            detail: Option.none(),
+            auth: {
+              status: "authenticated",
+              account: Option.some(activeAccount),
+              host: Option.some("github.com"),
+              detail: Option.none(),
+              accounts: [
+                {
+                  host: "github.com",
+                  account: Option.some("personal-octo"),
+                  status: "authenticated",
+                  active: activeAccount === "personal-octo",
+                  source: "cli",
+                  detail: Option.none(),
+                },
+                {
+                  host: "github.com",
+                  account: Option.some("work-octo"),
+                  status: "authenticated",
+                  active: activeAccount === "work-octo",
+                  source: "cli",
+                  detail: Option.none(),
+                },
+              ],
+            },
+          },
+        ],
+      }),
+      undefined,
+      {
+        switchGitHubAccount: async (input) => {
+          switchCalls.push(input);
+          activeAccount = input.account;
+          return {
+            provider: "github",
+            host: input.host,
+            account: input.account,
+            message: `Switched ${input.host} to ${input.account}.`,
+          };
+        },
+      },
+      envId,
+    );
+
+    mounted = await renderWithTestRouter(
+      <TestAppProviders>
+        <SourceControlSettingsPanel />
+      </TestAppProviders>,
+    );
+
+    await expect.element(page.getByText("Signed in on 1 host (2 accounts).")).toBeVisible();
+    await expect.element(page.getByText("Active", { exact: true })).toBeVisible();
+    const usePersonal = page.getByRole("button", { name: "Use personal-octo on github.com" });
+    await expect.element(usePersonal).toBeVisible();
+    await expect
+      .element(page.getByRole("button", { name: "Use work-octo on github.com" }))
+      .not.toBeInTheDocument();
+
+    await usePersonal.click();
+    expect(switchCalls).toEqual([{ host: "github.com", account: "personal-octo" }]);
+    await expect
+      .element(page.getByRole("button", { name: "Use work-octo on github.com" }))
+      .toBeVisible();
+    await expect
+      .element(page.getByRole("button", { name: "Use personal-octo on github.com" }))
+      .not.toBeInTheDocument();
+
+    // Without gitHubAccountSwitch capability, Use account stays hidden.
+    await mounted.unmount();
+    writePrimaryEnvironmentDescriptor({
+      environmentId: envId,
+      label: "Older server",
+      platform: { os: "darwin", arch: "arm64" },
+      serverVersion: "0.13.0",
+      capabilities: {
+        repositoryIdentity: true,
+        sourceControlHostAuth: true,
+      },
+    });
+    mounted = await renderWithTestRouter(
+      <TestAppProviders>
+        <SourceControlSettingsPanel />
+      </TestAppProviders>,
+    );
+    await expect.element(page.getByText("Signed in on 1 host (2 accounts).")).toBeVisible();
+    await expect
+      .element(page.getByRole("button", { name: "Use work-octo on github.com" }))
+      .not.toBeInTheDocument();
+  });
+
+  it("supports guided Azure DevOps browser and PAT sign-in, sign-out, and capability gating", async () => {
+    const envId = EnvironmentId.make("env-azure-auth");
+    writePrimaryEnvironmentDescriptor({
+      environmentId: envId,
+      label: "Local",
+      platform: { os: "darwin", arch: "arm64" },
+      serverVersion: "0.14.0",
+      capabilities: {
+        repositoryIdentity: true,
+        sourceControlHostAuth: true,
+        azureDevOpsHostAuth: true,
+      },
+    });
+
+    let entraSignedIn = false;
+    let patOrgSignedIn = false;
+    let setupState: SourceControlSetupState = {
+      tools: [],
+      githubAuth: { status: "idle", verificationUrl: null, userCode: null, message: null },
+      azureAuth: { status: "idle", verificationUrl: null, userCode: null, message: null },
+    };
+    const patSignInCalls: Array<{ organization: string; token: string }> = [];
+    const signOutCalls: Array<Record<string, unknown>> = [];
+
+    setSourceControlDiscoveryStub(
+      async () => ({
+        versionControlSystems: [],
+        sourceControlProviders: [
+          {
+            kind: "azure-devops",
+            label: "Azure DevOps",
+            executable: "az",
+            status: "available",
+            version: Option.some("azure-cli 2.68.0"),
+            installHint: "Install Azure CLI.",
+            detail: Option.none(),
+            auth: {
+              status: entraSignedIn || patOrgSignedIn ? "authenticated" : "unauthenticated",
+              account: entraSignedIn
+                ? Option.some("alice@contoso.com")
+                : patOrgSignedIn
+                  ? Option.some("contoso")
+                  : Option.none(),
+              host: entraSignedIn || patOrgSignedIn ? Option.some("dev.azure.com") : Option.none(),
+              detail: Option.none(),
+              accounts: [
+                ...(entraSignedIn
+                  ? [
+                      {
+                        host: "dev.azure.com",
+                        account: Option.some("alice@contoso.com"),
+                        status: "authenticated" as const,
+                        active: true,
+                        source: "cli" as const,
+                        azureAuthMode: "entra" as const,
+                        detail: Option.none(),
+                      },
+                    ]
+                  : []),
+                ...(patOrgSignedIn
+                  ? [
+                      {
+                        host: "dev.azure.com",
+                        organization: "contoso",
+                        account: Option.some("Alice Dev"),
+                        status: entraSignedIn ? ("unknown" as const) : ("authenticated" as const),
+                        source: "cli" as const,
+                        azureAuthMode: "pat" as const,
+                        detail: entraSignedIn
+                          ? Option.some("Saved organization token.")
+                          : Option.none(),
+                      },
+                    ]
+                  : []),
+              ],
+            },
+          },
+        ],
+      }),
+      undefined,
+      {
+        getSourceControlSetup: async () => setupState,
+        startAzureDevOpsAuth: async () => {
+          setupState = {
+            ...setupState,
+            azureAuth: {
+              status: "running",
+              verificationUrl: "https://microsoft.com/devicelogin",
+              userCode: "AZ12CD34E",
+              message: "Enter this code on Microsoft to finish signing in to Azure CLI.",
+            },
+          };
+          return setupState.azureAuth!;
+        },
+        cancelAzureDevOpsAuth: async () => {
+          setupState = {
+            ...setupState,
+            azureAuth: {
+              status: "cancelled",
+              verificationUrl: null,
+              userCode: null,
+              message: "Azure DevOps sign-in cancelled.",
+            },
+          };
+        },
+        signInAzureDevOpsPat: async (input) => {
+          patSignInCalls.push(input);
+          patOrgSignedIn = true;
+          return {
+            provider: "azure-devops",
+            host: "dev.azure.com",
+            account: "Alice Dev",
+            message: `Signed in to Azure DevOps organization ${input.organization}.`,
+          };
+        },
+        signOutAzureDevOps: async (input) => {
+          signOutCalls.push(input);
+          if (input.mode === "entra") entraSignedIn = false;
+          if (input.mode === "pat") patOrgSignedIn = false;
+          return {
+            provider: "azure-devops",
+            host: "dev.azure.com",
+            account: input.mode === "entra" ? input.account : input.organization,
+            message: "Signed out.",
+          };
+        },
+      },
+      envId,
+    );
+
+    mounted = await renderWithTestRouter(
+      <TestAppProviders>
+        <SourceControlSettingsPanel />
+      </TestAppProviders>,
+    );
+
+    // Open Azure sign-in dialog and test browser device-code flow, dialog-close handoff, and cancel.
+    await page.getByRole("button", { name: "Sign in to Azure DevOps" }).click();
+    const dialog = page.getByRole("dialog");
+    await dialog
+      .getByRole("button", { name: "Sign in to Azure DevOps with Microsoft Entra ID" })
+      .click();
+    await expect.element(dialog.getByText("AZ12CD34E")).toBeVisible();
+    await expect.element(dialog.getByRole("button", { name: "Open Microsoft" })).toBeVisible();
+    // Switching to the Access token tab stays disabled while browser login is running.
+    await expect
+      .element(dialog.getByRole("button", { name: "Access token", exact: true }))
+      .toBeDisabled();
+    // Closing the dialog hands the live device code and Cancel action to the Azure DevOps row.
+    await dialog.getByText("Close", { exact: true }).click();
+    await expect.element(page.getByText("AZ12CD34E")).toBeVisible();
+    await page.getByRole("button", { name: "Cancel" }).click();
+    await expect.element(page.getByText("AZ12CD34E")).not.toBeInTheDocument();
+
+    // Failed browser sign-in after closing the dialog surfaces an inline alert on the row.
+    setupState = {
+      ...setupState,
+      azureAuth: {
+        status: "failed",
+        verificationUrl: null,
+        userCode: null,
+        message: "Azure CLI sign-in timed out.",
+      },
+    };
+    await sourceControlSetupManager.refresh("primary");
+    await expect.element(page.getByText("Azure CLI sign-in timed out.")).toBeVisible();
+    setupState = {
+      ...setupState,
+      azureAuth: {
+        status: "succeeded",
+        verificationUrl: null,
+        userCode: null,
+        message: "Signed in to Azure CLI as alice@contoso.com.",
+      },
+    };
+    entraSignedIn = true;
+    patOrgSignedIn = true;
+    await sourceControlSetupManager.refresh("primary");
+    await refreshSourceControlDiscovery({ environmentId: envId, force: true });
+    await expect
+      .element(page.getByText("Signed in to Azure CLI as alice@contoso.com."))
+      .toBeVisible();
+    // Signing out Entra clears the stale succeeded status even while a PAT org stays connected.
+    await page.getByRole("button", { name: "Sign out alice@contoso.com from Azure CLI" }).click();
+    await expect
+      .element(page.getByText("Signed in to Azure CLI as alice@contoso.com."))
+      .not.toBeInTheDocument();
+    await expect.element(page.getByText("Signed in to 1 organization.")).toBeVisible();
+
+    // Sign out of the organization PAT so we can verify fresh PAT sign-in via the dialog.
+    await page
+      .getByRole("button", { name: "Sign out of Azure DevOps organization contoso" })
+      .click();
+    await expect.element(page.getByText("dev.azure.com/contoso")).not.toBeInTheDocument();
+    signOutCalls.length = 0;
+
+    // Reopen dialog, switch to Access token tab, and sign in to an organization with a PAT.
+    await page.getByRole("button", { name: "Sign in to Azure DevOps" }).click();
+    await page.getByRole("button", { name: "Access token", exact: true }).click();
+    await page.getByLabelText("Organization").fill("https://dev.azure.com/contoso");
+    await page.getByLabelText("Personal access token").fill("pat-secret-123");
+    await page.getByRole("button", { name: "Sign in", exact: true }).click();
+    expect(patSignInCalls).toEqual([{ organization: "contoso", token: "pat-secret-123" }]);
+    await expect.element(page.getByText("Signed in to 1 organization.")).toBeVisible();
+    await expect.element(page.getByText("dev.azure.com/contoso")).toBeVisible();
+
+    // Sign out of the organization PAT.
+    await page
+      .getByRole("button", { name: "Sign out of Azure DevOps organization contoso" })
+      .click();
+    expect(signOutCalls).toEqual([{ mode: "pat", organization: "contoso" }]);
+    await expect.element(page.getByText("dev.azure.com/contoso")).not.toBeInTheDocument();
+
+    // Older server without azureDevOpsHostAuth hides inline Sign in button.
+    await mounted.unmount();
+    writePrimaryEnvironmentDescriptor({
+      environmentId: envId,
+      label: "Older server",
+      platform: { os: "darwin", arch: "arm64" },
+      serverVersion: "0.13.0",
+      capabilities: {
+        repositoryIdentity: true,
+        sourceControlHostAuth: true,
+      },
+    });
+    mounted = await renderWithTestRouter(
+      <TestAppProviders>
+        <SourceControlSettingsPanel />
+      </TestAppProviders>,
+    );
+    await expect
+      .element(page.getByRole("button", { name: "Sign in to Azure DevOps" }))
       .not.toBeInTheDocument();
   });
 

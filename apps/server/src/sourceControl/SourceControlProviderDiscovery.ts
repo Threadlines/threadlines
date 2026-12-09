@@ -60,6 +60,11 @@ export type SourceControlCliDiscoverySpec = SourceControlDiscoverySpecBase & {
   readonly authArgs: ReadonlyArray<string>;
   readonly env?: NodeJS.ProcessEnv;
   readonly parseAuth: (input: SourceControlAuthProbeInput) => SourceControlProviderAuth;
+  /** Optional custom auth probe used after CLI and prerequisite checks pass. */
+  readonly probeAuth?: (input: {
+    readonly process: VcsProcess.VcsProcessShape;
+    readonly cwd: string;
+  }) => Effect.Effect<SourceControlProviderAuth, never>;
   readonly refineUnknownRemote?: (
     input: SourceControlUnknownRemoteRefinementInput,
   ) => SourceControlProviderInfo | null;
@@ -368,6 +373,18 @@ export function probeSourceControlProvider(input: {
           ...item,
           auth: authOverride,
         } satisfies SourceControlProviderDiscoveryItem);
+      }
+
+      if (spec.probeAuth !== undefined) {
+        return spec.probeAuth({ process: input.process, cwd: input.cwd }).pipe(
+          Effect.map(
+            (auth) =>
+              ({
+                ...item,
+                auth,
+              }) satisfies SourceControlProviderDiscoveryItem,
+          ),
+        );
       }
 
       return input.process

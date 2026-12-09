@@ -2,6 +2,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it, afterEach, describe, expect, vi } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import { HttpClient, HttpClientResponse } from "effect/http";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import { ChildProcessSpawner } from "effect/process";
@@ -740,5 +741,97 @@ describe("AzureDevOpsCli.layer", () => {
           "https://dev.azure.com/acme",
         );
       }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect(
+    "lists repositories directly with Basic auth when AZURE_DEVOPS_EXT_PAT is set and never uses az devops invoke",
+    () =>
+      Effect.gen(function* () {
+        const prevPat = process.env.AZURE_DEVOPS_EXT_PAT;
+        process.env.AZURE_DEVOPS_EXT_PAT = "env-pat-secret";
+        try {
+          const requests: Array<{ url: string; auth: string | undefined }> = [];
+          let status = 200;
+          let responseBody = JSON.stringify({
+            value: [
+              {
+                name: "web",
+                project: { name: "Platform" },
+                remoteUrl: "https://dev.azure.com/contoso/Platform/_git/web",
+                sshUrl: "git@ssh.dev.azure.com:v3/contoso/Platform/web",
+                webUrl: "https://dev.azure.com/contoso/Platform/_git/web",
+              },
+            ],
+          });
+
+          const envPatLayer = AzureDevOpsCli.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                supportLayer,
+                Layer.succeed(
+                  HttpClient.HttpClient,
+                  HttpClient.make((request) => {
+                    requests.push({
+                      url: request.url,
+                      auth: request.headers["authorization"],
+                    });
+                    return Effect.succeed(
+                      HttpClientResponse.fromWeb(request, new Response(responseBody, { status })),
+                    );
+                  }),
+                ),
+              ),
+            ),
+          );
+
+          const az = yield* AzureDevOpsCli.AzureDevOpsCli.pipe(Effect.provide(envPatLayer));
+
+          // 1. Valid env PAT fetches repos directly over HTTPS without calling `az devops invoke`.
+          mockRun.mockReturnValueOnce(
+            Effect.succeed(
+              processOutput("[defaults]\norganization = https://dev.azure.com/contoso\n"),
+            ),
+          );
+          const repos = yield* az.listRepositories({ cwd: "/repo" });
+          assert.deepStrictEqual(repos, [
+            {
+              nameWithOwner: "contoso/Platform/web",
+              url: "https://dev.azure.com/contoso/Platform/_git/web",
+              sshUrl: "git@ssh.dev.azure.com:v3/contoso/Platform/web",
+            },
+          ]);
+          assert.strictEqual(requests.length, 1);
+          assert.strictEqual(
+            requests[0]?.url,
+            "https://dev.azure.com/contoso/_apis/git/repositories?api-version=7.1",
+          );
+          assert.strictEqual(
+            requests[0]?.auth,
+            `Basic ${Buffer.from(":env-pat-secret", "utf8").toString("base64")}`,
+          );
+          assert.isFalse(
+            mockRun.mock.calls.some(
+              (call) => call[0].args[0] === "devops" && call[0].args[1] === "invoke",
+            ),
+          );
+
+          // 2. Rejected env PAT (HTTP 203 sign-in page) fails instead of falling back to Entra.
+          status = 203;
+          responseBody = "<html>Sign in</html>";
+          mockRun.mockReturnValueOnce(
+            Effect.succeed(
+              processOutput("[defaults]\norganization = https://dev.azure.com/contoso\n"),
+            ),
+          );
+          const failed = yield* az.listRepositories({ cwd: "/repo" }).pipe(Effect.flip);
+          assert.include(failed.detail, "AZURE_DEVOPS_EXT_PAT");
+        } finally {
+          if (prevPat === undefined) {
+            delete process.env.AZURE_DEVOPS_EXT_PAT;
+          } else {
+            process.env.AZURE_DEVOPS_EXT_PAT = prevPat;
+          }
+        }
+      }),
   );
 });

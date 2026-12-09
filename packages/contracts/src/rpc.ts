@@ -617,6 +617,10 @@ import {
   GitHubAuthState,
   StartGitHubAuthInput,
   CancelGitHubAuthInput,
+  GitHubAccountSwitchInput,
+  AzureDevOpsAuthState,
+  AzureDevOpsPatSignInInput,
+  AzureDevOpsSignOutInput,
   SourceControlTokenSignInInput,
   SourceControlHostSignOutInput,
   SourceControlHostAuthResult,
@@ -805,6 +809,11 @@ export const WS_METHODS = {
   serverGetSourceControlSetup: "server.getSourceControlSetup",
   serverStartGitHubAuth: "server.startGitHubAuth",
   serverCancelGitHubAuth: "server.cancelGitHubAuth",
+  serverSwitchGitHubAccount: "server.switchGitHubAccount",
+  serverStartAzureDevOpsAuth: "server.startAzureDevOpsAuth",
+  serverCancelAzureDevOpsAuth: "server.cancelAzureDevOpsAuth",
+  serverSignInAzureDevOpsPat: "server.signInAzureDevOpsPat",
+  serverSignOutAzureDevOps: "server.signOutAzureDevOps",
   serverSignInSourceControlToken: "server.signInSourceControlToken",
   serverSignOutSourceControlHost: "server.signOutSourceControlHost",
   serverSaveBitbucketCredentials: "server.saveBitbucketCredentials",
@@ -1190,6 +1199,30 @@ export const WsServerStartGitHubAuthRpc = Rpc.make(WS_METHODS.serverStartGitHubA
 export const WsServerCancelGitHubAuthRpc = Rpc.make(WS_METHODS.serverCancelGitHubAuth, {
   payload: CancelGitHubAuthInput,
   success: Schema.Void,
+});
+export const WsServerSwitchGitHubAccountRpc = Rpc.make(WS_METHODS.serverSwitchGitHubAccount, {
+  payload: GitHubAccountSwitchInput,
+  success: SourceControlHostAuthResult,
+  error: SourceControlProviderError,
+});
+export const WsServerStartAzureDevOpsAuthRpc = Rpc.make(WS_METHODS.serverStartAzureDevOpsAuth, {
+  payload: Schema.Struct({}),
+  success: AzureDevOpsAuthState,
+  error: SourceControlProviderError,
+});
+export const WsServerCancelAzureDevOpsAuthRpc = Rpc.make(WS_METHODS.serverCancelAzureDevOpsAuth, {
+  payload: Schema.Struct({}),
+  success: Schema.Void,
+});
+export const WsServerSignInAzureDevOpsPatRpc = Rpc.make(WS_METHODS.serverSignInAzureDevOpsPat, {
+  payload: AzureDevOpsPatSignInInput,
+  success: SourceControlHostAuthResult,
+  error: SourceControlProviderError,
+});
+export const WsServerSignOutAzureDevOpsRpc = Rpc.make(WS_METHODS.serverSignOutAzureDevOps, {
+  payload: AzureDevOpsSignOutInput,
+  success: SourceControlHostAuthResult,
+  error: SourceControlProviderError,
 });
 export const WsServerSignInSourceControlTokenRpc = Rpc.make(
   WS_METHODS.serverSignInSourceControlToken,
@@ -3367,6 +3400,11 @@ export const WsCoreRpcGroup = RpcGroup.make(
   WsServerGetSourceControlSetupRpc,
   WsServerStartGitHubAuthRpc,
   WsServerCancelGitHubAuthRpc,
+  WsServerSwitchGitHubAccountRpc,
+  WsServerStartAzureDevOpsAuthRpc,
+  WsServerCancelAzureDevOpsAuthRpc,
+  WsServerSignInAzureDevOpsPatRpc,
+  WsServerSignOutAzureDevOpsRpc,
   WsServerSignInSourceControlTokenRpc,
   WsServerSignOutSourceControlHostRpc,
   WsServerSaveBitbucketCredentialsRpc,

@@ -276,6 +276,7 @@ export const make = Effect.fn("makeSourceControlProviderRegistry")(function* (
   const gitea = yield* GiteaSourceControlProvider.make();
   const giteaDiscovery = yield* GiteaSourceControlProvider.makeDiscovery();
   const azureDevOps = yield* AzureDevOpsSourceControlProvider.make();
+  const azureDevOpsDiscovery = yield* AzureDevOpsSourceControlProvider.makeDiscovery();
   return yield* makeWithProviders(
     [
       {
@@ -291,7 +292,7 @@ export const make = Effect.fn("makeSourceControlProviderRegistry")(function* (
       {
         kind: "azure-devops",
         provider: azureDevOps,
-        discovery: AzureDevOpsSourceControlProvider.discovery,
+        discovery: azureDevOpsDiscovery,
       },
       {
         kind: "bitbucket",

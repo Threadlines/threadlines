@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  buildAzureDevOpsOrganizationUrl,
   buildGitHubDeviceVerificationUrl,
   canAttemptPullRequestManage,
   canAttemptPullRequestWrite,
@@ -20,7 +21,10 @@ import {
   getChangeRequestTerminologyForKind,
   hasConfirmedPullRequestWriteAccess,
   isGitHubCloudHost,
+  isValidAzureDevOpsAccountUsername,
   isValidSourceControlAccountLogin,
+  normalizeAzureDevOpsDeviceVerificationUrl,
+  normalizeAzureDevOpsOrganization,
   normalizeSourceControlAuthHost,
   parseAzureDevOpsPullRequestUrl,
   parseAzureDevOpsPullRequestUrlRepository,
@@ -884,5 +888,46 @@ describe("Gitea, Forgejo, and Codeberg support", () => {
       ["gitea", "codeberg.org", 14],
       ["gitea", "git.corp.internal:8443", 9],
     ]);
+  });
+
+  it("normalizes Azure DevOps organizations, device-login URLs, and Entra usernames safely", () => {
+    expect(normalizeAzureDevOpsOrganization("contoso")).toBe("contoso");
+    expect(normalizeAzureDevOpsOrganization("https://dev.azure.com/contoso/")).toBe("contoso");
+    expect(normalizeAzureDevOpsOrganization("dev.azure.com/my-org_1")).toBe("my-org_1");
+    expect(normalizeAzureDevOpsOrganization("https://contoso.visualstudio.com/")).toBe("contoso");
+    expect(buildAzureDevOpsOrganizationUrl("https://contoso.visualstudio.com")).toBe(
+      "https://dev.azure.com/contoso",
+    );
+
+    expect(normalizeAzureDevOpsOrganization("http://dev.azure.com/contoso")).toBeNull();
+    expect(normalizeAzureDevOpsOrganization("https://dev.azure.com/contoso/project")).toBeNull();
+    expect(normalizeAzureDevOpsOrganization("https://dev.azure.com:8443/contoso")).toBeNull();
+    expect(normalizeAzureDevOpsOrganization("https://vs-ssh.visualstudio.com")).toBeNull();
+    expect(normalizeAzureDevOpsOrganization("https://app.vssps.visualstudio.com")).toBeNull();
+    expect(normalizeAzureDevOpsOrganization("https://evil.example/contoso")).toBeNull();
+    expect(normalizeAzureDevOpsOrganization("--organization")).toBeNull();
+    expect(normalizeAzureDevOpsOrganization("contoso?foo=1")).toBeNull();
+
+    expect(normalizeAzureDevOpsDeviceVerificationUrl("https://microsoft.com/devicelogin")).toBe(
+      "https://microsoft.com/devicelogin",
+    );
+    expect(
+      normalizeAzureDevOpsDeviceVerificationUrl("https://www.microsoft.com/devicelogin/"),
+    ).toBe("https://microsoft.com/devicelogin");
+    expect(
+      normalizeAzureDevOpsDeviceVerificationUrl("https://microsoft.com/deviceloginchina"),
+    ).toBe("https://microsoft.com/deviceloginchina");
+    expect(
+      normalizeAzureDevOpsDeviceVerificationUrl("https://microsoft.com/devicelogin?x=1"),
+    ).toBeNull();
+    expect(
+      normalizeAzureDevOpsDeviceVerificationUrl("https://evil.microsoft.com/devicelogin"),
+    ).toBeNull();
+
+    expect(isValidAzureDevOpsAccountUsername("alice@contoso.com")).toBe(true);
+    expect(isValidAzureDevOpsAccountUsername("alice_ext#EXT#@contoso.onmicrosoft.com")).toBe(true);
+    expect(isValidAzureDevOpsAccountUsername("--all")).toBe(false);
+    expect(isValidAzureDevOpsAccountUsername("alice@contoso.com & calc")).toBe(false);
+    expect(isValidAzureDevOpsAccountUsername("alice%PATH%@contoso.com")).toBe(false);
   });
 });
