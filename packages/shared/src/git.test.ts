@@ -799,6 +799,7 @@ describe("normalizeBranchPrefix and resolveAutoFeatureBranchName", () => {
     expect(validateWorktreesDirectory("./worktrees", "posix")).not.toBeNull();
     expect(validateWorktreesDirectory("/Users/will/../worktrees", "posix")).not.toBeNull();
     expect(validateWorktreesDirectory("/Users/will/repo/.git/worktrees", "posix")).not.toBeNull();
+    expect(validateWorktreesDirectory("/Users/will/repo/.jj/workspaces", "posix")).not.toBeNull();
     expect(validateWorktreesDirectory("/Users/will/worktrees\0bad", "posix")).not.toBeNull();
   });
 });
@@ -829,6 +830,18 @@ describe("applyGitStatusStreamEvent", () => {
   it("preserves local-only fields when applying a remote update", () => {
     const current: VcsStatusResult = {
       isRepo: true,
+      vcsKind: "jj",
+      jj: {
+        changeId: "k".repeat(32),
+        shortChangeId: "kkkkkkkk",
+        description: "WIP",
+        isEmpty: false,
+        hasConflicts: false,
+        workspaceName: "default",
+        colocated: true,
+        bookmarksOnWorkingCopy: ["feature/demo"],
+        bookmarksOnParent: [],
+      },
       repositoryRoot: "/repo",
       repositoryRootRelation: "ancestor",
       sourceControlProvider: {

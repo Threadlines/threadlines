@@ -33,8 +33,8 @@ const makeCheckpointStore = Effect.gen(function* () {
   });
 
   const isGitRepository: CheckpointStoreShape["isGitRepository"] = (cwd) =>
-    vcsRegistry.resolve({ cwd, requestedKind: "git" }).pipe(
-      Effect.map(() => true),
+    vcsRegistry.resolve({ cwd }).pipe(
+      Effect.map((handle) => handle.driver.checkpoints !== undefined),
       Effect.catch(() => Effect.succeed(false)),
     );
 

@@ -36,6 +36,8 @@ import {
   parseGitLabAuthStatusHosts,
   type GitLabAuthStatusHost,
 } from "../../sourceControl/gitLabAuthStatus.ts";
+import { findNearestVcsMarker, resolveJjWorkspaceLayout } from "../../vcs/jjLayout.ts";
+import { parseJjRemoteList } from "../../vcs/jjParsers.ts";
 import {
   RepositoryIdentityResolver,
   type RepositoryIdentityResolverShape,
@@ -261,19 +263,21 @@ interface RepositoryIdentityResolverOptions {
  * would give the same answer, so the answer is reused without starting git.
  */
 interface RepositoryRootCheck {
-  /** The folder with symlinks resolved, as it was when git was asked. */
+  /** The folder with symlinks resolved, as it was when VCS root was resolved. */
   readonly realCwd: string;
   /** The folder and its parents, up to the top level, that held no repository. */
   readonly withoutGit: ReadonlyArray<string>;
-  /** The top level, whose `.git` must still exist; null outside a repository. */
+  /** The top level, whose `.git` or `.jj` must still exist; null outside a repository. */
   readonly withGit: string | null;
+  /** Which marker existed at `withGit` when recorded. */
+  readonly marker: ".git" | ".jj" | null;
 }
 
 /**
  * Which repository root a folder belongs to. `root` keys the identity cache:
- * git's top level, or the folder itself outside a repository. `check` is null
- * when the answer must not be reused: git didn't finish, or the `.git` entries
- * on disk don't explain its answer.
+ * the repository top level, or the folder itself outside a repository. `check`
+ * is null when the answer must not be reused: the VCS check didn't finish, or
+ * the entries on disk don't explain its answer.
  */
 interface RepositoryRootLookup {
   readonly root: string;
@@ -285,7 +289,7 @@ const makeRepositoryRootChecks = Effect.fn("makeRepositoryRootChecks")(function*
   const path = yield* Path.Path;
 
   /** Null when the disk can't be read, which counts as a change. */
-  const hasEntry = (directory: string, name: ".git" | "HEAD") =>
+  const hasEntry = (directory: string, name: ".git" | ".jj" | "HEAD") =>
     fileSystem.exists(path.join(directory, name)).pipe(Effect.orElseSucceed(() => null));
 
   /** Whether the entries recorded in `check` are all as they were. */
@@ -302,26 +306,28 @@ const makeRepositoryRootChecks = Effect.fn("makeRepositoryRootChecks")(function*
     for (const directory of check.withoutGit) {
       checks.push(
         hasEntry(directory, ".git").pipe(Effect.map((exists) => exists === false)),
+        hasEntry(directory, ".jj").pipe(Effect.map((exists) => exists === false)),
         hasEntry(directory, "HEAD").pipe(Effect.map((exists) => exists === false)),
       );
     }
-    if (check.withGit !== null) {
-      checks.push(hasEntry(check.withGit, ".git").pipe(Effect.map((exists) => exists === true)));
+    if (check.withGit !== null && check.marker !== null) {
+      checks.push(
+        hasEntry(check.withGit, check.marker).pipe(Effect.map((exists) => exists === true)),
+      );
     }
     const results = yield* Effect.all(checks, { concurrency: "unbounded" });
     return results.every(Boolean);
   });
 
   /**
-   * Records the folders between `cwd` and git's top level, or every parent of
-   * `cwd` when git found no repository. Null when the top level is not one of
-   * those folders (a symlink git resolved differently) or when the disk
-   * disagrees with git right now (a `.git` git skipped, as in a clone still
-   * being written), since such an answer can't be confirmed later.
+   * Records the folders between `cwd` and the repository top level, or every
+   * parent of `cwd` when no repository was found. Null when the top level is
+   * not one of those folders or when the disk disagrees right now.
    */
   const record = Effect.fn("RepositoryRootCheck.record")(function* (
     cwd: string,
     topLevel: string | null,
+    marker: ".git" | ".jj" | null = topLevel !== null ? ".git" : null,
   ) {
     const realCwd = yield* fileSystem.realPath(cwd).pipe(Effect.orElseSucceed(() => null));
     if (realCwd === null) {
@@ -347,7 +353,7 @@ const makeRepositoryRootChecks = Effect.fn("makeRepositoryRootChecks")(function*
       }
       directory = parent;
     }
-    const check: RepositoryRootCheck = { realCwd, withoutGit, withGit };
+    const check: RepositoryRootCheck = { realCwd, withoutGit, withGit, marker };
     return (yield* stillHolds(cwd, check)) ? check : null;
   });
 
@@ -358,6 +364,20 @@ const resolveRepositoryRoot = Effect.fn("resolveRepositoryIdentityCacheKey")(fun
   cwd: string,
   checks: Effect.Success<ReturnType<typeof makeRepositoryRootChecks>>,
 ): Effect.fn.Return<RepositoryRootLookup, never, ProcessRunner.ProcessRunner> {
+  // Check nearest on-disk VCS marker first so a pure `.jj` workspace nested
+  // inside an outer Git checkout resolves to its own `.jj` root rather than
+  // inheriting the enclosing Git repository's identity.
+  const marker = yield* findNearestVcsMarker(cwd);
+  if (marker !== null && marker.hasJj && !marker.hasGit) {
+    const jjLayout = yield* resolveJjWorkspaceLayout(cwd);
+    if (jjLayout !== null) {
+      return {
+        root: jjLayout.workspaceRoot,
+        check: yield* checks.record(cwd, jjLayout.workspaceRoot, ".jj"),
+      };
+    }
+  }
+
   const processRunner = yield* ProcessRunner.ProcessRunner;
   const topLevelResult = yield* processRunner
     .run({
@@ -367,16 +387,30 @@ const resolveRepositoryRoot = Effect.fn("resolveRepositoryIdentityCacheKey")(fun
     })
     .pipe(Effect.option);
   if (topLevelResult._tag === "None" || topLevelResult.value.timedOut) {
+    const jjLayout = yield* resolveJjWorkspaceLayout(cwd);
+    if (jjLayout !== null) {
+      return {
+        root: jjLayout.workspaceRoot,
+        check: yield* checks.record(cwd, jjLayout.workspaceRoot, ".jj"),
+      };
+    }
     return { root: cwd, check: null };
   }
   if (topLevelResult.value.code !== 0) {
-    return { root: cwd, check: yield* checks.record(cwd, null) };
+    const jjLayout = yield* resolveJjWorkspaceLayout(cwd);
+    if (jjLayout !== null) {
+      return {
+        root: jjLayout.workspaceRoot,
+        check: yield* checks.record(cwd, jjLayout.workspaceRoot, ".jj"),
+      };
+    }
+    return { root: cwd, check: yield* checks.record(cwd, null, null) };
   }
   const topLevel = topLevelResult.value.stdout.trim();
   if (topLevel.length === 0) {
     return { root: cwd, check: null };
   }
-  return { root: topLevel, check: yield* checks.record(cwd, topLevel) };
+  return { root: topLevel, check: yield* checks.record(cwd, topLevel, ".git") };
 });
 
 const resolveRepositoryIdentityFromCacheKey = Effect.fn("resolveRepositoryIdentityFromCacheKey")(
@@ -385,18 +419,58 @@ const resolveRepositoryIdentityFromCacheKey = Effect.fn("resolveRepositoryIdenti
     getAuthHostInventory: Effect.Effect<AuthenticatedHostInventory>,
   ): Effect.fn.Return<RepositoryIdentity | null, never, ProcessRunner.ProcessRunner> {
     const processRunner = yield* ProcessRunner.ProcessRunner;
-    const remoteResult = yield* processRunner
-      .run({
-        command: "git",
-        args: ["-C", cacheKey, "remote", "-v"],
-        timeoutBehavior: "timedOutResult",
-      })
-      .pipe(Effect.option);
-    if (remoteResult._tag === "None" || remoteResult.value.code !== 0) {
+    let remoteUrls: Map<string, string> | null = null;
+    const marker = yield* findNearestVcsMarker(cacheKey);
+    const isPureJjRoot = marker !== null && marker.hasJj && !marker.hasGit;
+
+    if (!isPureJjRoot) {
+      const remoteResult = yield* processRunner
+        .run({
+          command: "git",
+          args: ["-C", cacheKey, "remote", "-v"],
+          timeoutBehavior: "timedOutResult",
+        })
+        .pipe(Effect.option);
+      if (remoteResult._tag === "Some" && remoteResult.value.code === 0) {
+        remoteUrls = parseRemoteFetchUrls(remoteResult.value.stdout);
+      }
+    }
+
+    if (remoteUrls === null) {
+      const jjLayout = yield* resolveJjWorkspaceLayout(cacheKey);
+      if (jjLayout?.realBackingGitDir) {
+        const backingResult = yield* processRunner
+          .run({
+            command: "git",
+            args: ["--git-dir", jjLayout.realBackingGitDir, "remote", "-v"],
+            timeoutBehavior: "timedOutResult",
+          })
+          .pipe(Effect.option);
+        if (backingResult._tag === "Some" && backingResult.value.code === 0) {
+          remoteUrls = parseRemoteFetchUrls(backingResult.value.stdout);
+        }
+      }
+      if (remoteUrls === null && jjLayout !== null) {
+        const jjRemoteResult = yield* processRunner
+          .run({
+            command: "jj",
+            args: ["--color=never", "--no-pager", "git", "remote", "list", "--ignore-working-copy"],
+            cwd: jjLayout.workspaceRoot,
+            timeoutBehavior: "timedOutResult",
+          })
+          .pipe(Effect.option);
+        if (jjRemoteResult._tag === "Some" && jjRemoteResult.value.code === 0) {
+          remoteUrls = new Map(
+            parseJjRemoteList(jjRemoteResult.value.stdout).map((r) => [r.name, r.url]),
+          );
+        }
+      }
+    }
+    if (remoteUrls === null) {
       return null;
     }
 
-    const remote = pickPrimaryRemote(parseRemoteFetchUrls(remoteResult.value.stdout));
+    const remote = pickPrimaryRemote(remoteUrls);
     if (!remote) {
       return null;
     }

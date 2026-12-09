@@ -13,6 +13,7 @@ import {
   isLinkedWorktreeCheckout,
   resolveEditedCheckout,
   resolveFollowedSessionCwd,
+  resolveLinkedWorktreeMainCheckout,
   systemErrorCode,
 } from "./CheckoutPresence.ts";
 
@@ -293,6 +294,63 @@ describe("resolveEditedCheckout", () => {
         assert.strictEqual(
           yield* edited(NodePath.join(helper, "shared", "a.ts")),
           yield* real(repo),
+        );
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("recognizes secondary Jujutsu workspaces across colocated and pure repositories", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const dir = yield* makeTempDir;
+        const mainRepo = NodePath.join(dir, "jj-main");
+        const secondaryWs = NodePath.join(dir, "jj-ws");
+        const otherRepo = NodePath.join(dir, "jj-other");
+        const real = (value: string) => Effect.promise(() => NodeFS.realpath(value));
+
+        yield* Effect.promise(async () => {
+          await NodeFS.mkdir(NodePath.join(mainRepo, ".jj", "repo", "store"), { recursive: true });
+          await NodeFS.mkdir(NodePath.join(mainRepo, ".git"), { recursive: true });
+          await NodeFS.writeFile(
+            NodePath.join(mainRepo, ".jj", "repo", "store", "git_target"),
+            "../../../.git",
+          );
+          await NodeFS.mkdir(NodePath.join(secondaryWs, ".jj"), { recursive: true });
+          await NodeFS.writeFile(
+            NodePath.join(secondaryWs, ".jj", "repo"),
+            NodePath.relative(
+              NodePath.join(secondaryWs, ".jj"),
+              NodePath.join(mainRepo, ".jj", "repo"),
+            ),
+          );
+          await NodeFS.mkdir(NodePath.join(otherRepo, ".jj", "repo", "store"), { recursive: true });
+        });
+
+        assert.strictEqual(yield* isLinkedWorktreeCheckout(mainRepo), false);
+        assert.strictEqual(yield* isLinkedWorktreeCheckout(secondaryWs), true);
+        assert.strictEqual(
+          yield* resolveLinkedWorktreeMainCheckout(secondaryWs),
+          yield* real(mainRepo),
+        );
+        assert.strictEqual(
+          yield* resolveFollowedSessionCwd({
+            observedCwd: NodePath.join(secondaryWs, "sub"),
+            configuredCwd: mainRepo,
+          }),
+          secondaryWs,
+        );
+        assert.strictEqual(
+          yield* resolveEditedCheckout({
+            filePath: NodePath.join(secondaryWs, "src", "file.ts"),
+            configuredCwd: mainRepo,
+          }),
+          yield* real(secondaryWs),
+        );
+        assert.isUndefined(
+          yield* resolveEditedCheckout({
+            filePath: NodePath.join(otherRepo, "src", "file.ts"),
+            configuredCwd: mainRepo,
+          }),
         );
       }),
     ).pipe(Effect.provide(NodeServices.layer)),

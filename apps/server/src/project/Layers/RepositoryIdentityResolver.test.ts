@@ -788,4 +788,55 @@ it.layer(NodeServices.layer)("RepositoryIdentityResolverLive", (it) => {
       }).pipe(Effect.provide(resolverLayer));
     },
   );
+
+  it.effect(
+    "resolves repository identity for pure .jj repositories and secondary .jj workspaces",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const mainRoot = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-repository-identity-jj-main-",
+        });
+        const wsRoot = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-repository-identity-jj-ws-",
+        });
+        const storeDir = `${mainRoot}/.jj/repo/store`;
+        const bareGitDir = `${storeDir}/git`;
+        yield* fileSystem.makeDirectory(bareGitDir, { recursive: true });
+        yield* git(bareGitDir, ["init", "--bare"]);
+        yield* git(bareGitDir, ["remote", "add", "origin", "https://github.com/acme/jj-app.git"]);
+        yield* fileSystem.writeFileString(`${storeDir}/git_target`, "git");
+
+        yield* fileSystem.makeDirectory(`${wsRoot}/.jj`, { recursive: true });
+        yield* fileSystem.writeFileString(`${wsRoot}/.jj/repo`, `${mainRoot}/.jj/repo`);
+
+        const resolver = yield* RepositoryIdentityResolver;
+        const mainIdentity = yield* resolver.resolve(mainRoot);
+        expect(mainIdentity).not.toBeNull();
+        expect(mainIdentity?.canonicalKey).toBe("github.com/acme/jj-app");
+        expect(mainIdentity?.displayName).toBe("acme/jj-app");
+
+        const wsIdentity = yield* resolver.resolve(wsRoot);
+        expect(wsIdentity).not.toBeNull();
+        expect(wsIdentity?.canonicalKey).toBe("github.com/acme/jj-app");
+
+        // A pure .jj repository nested INSIDE an outer Git checkout must resolve
+        // to its own `.jj` remote identity, NOT the enclosing Git repo's identity.
+        const outerGit = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-repository-identity-outer-git-",
+        });
+        yield* git(outerGit, ["init"]);
+        yield* git(outerGit, ["remote", "add", "origin", "https://github.com/outer/parent.git"]);
+        const nestedJj = `${outerGit}/nested-jj`;
+        const nestedStore = `${nestedJj}/.jj/repo/store`;
+        const nestedBare = `${nestedStore}/git`;
+        yield* fileSystem.makeDirectory(nestedBare, { recursive: true });
+        yield* git(nestedBare, ["init", "--bare"]);
+        yield* git(nestedBare, ["remote", "add", "origin", "https://github.com/inner/child.git"]);
+        yield* fileSystem.writeFileString(`${nestedStore}/git_target`, "git");
+
+        const nestedIdentity = yield* resolver.resolve(nestedJj);
+        expect(nestedIdentity?.canonicalKey).toBe("github.com/inner/child");
+      }).pipe(Effect.provide(RepositoryIdentityResolverLive)),
+  );
 });

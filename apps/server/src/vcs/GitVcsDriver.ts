@@ -16,7 +16,9 @@ import {
   GitCommandError,
   type GitForceWithLeaseInput,
   type GitInspectForcePushResult,
+  type VcsDriverKind,
   type VcsError,
+  type VcsJujutsuStatusSummary,
   VcsProcessExitError,
   type VcsSwitchRefInput,
   type VcsSwitchRefResult,
@@ -111,6 +113,8 @@ export interface ExecuteGitResult {
 /** The working tree and branch identity, without divergence from the upstream or default branch. */
 export interface GitLocalStatusDetails {
   isRepo: boolean;
+  vcsKind?: VcsDriverKind;
+  jj?: VcsJujutsuStatusSummary;
   sourceControlProvider?: VcsStatusResult["sourceControlProvider"];
   hasOriginRemote: boolean;
   isDefaultBranch: boolean;

@@ -1,0 +1,384 @@
+// @effect-diagnostics nodeBuiltinImport:off
+import { execFileSync } from "node:child_process";
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { CheckpointRef } from "@threadlines/contracts";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import { ChildProcessSpawner } from "effect/process";
+import { afterEach, describe, expect, it } from "vitest";
+
+import * as ProcessRunner from "../processRunner.ts";
+import * as JjVcsDriver from "./JjVcsDriver.ts";
+import { JJ_FIELD_SEP, JJ_RECORD_SEP } from "./jjParsers.ts";
+import * as VcsProcess from "./VcsProcess.ts";
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function createPureJjFixture(): {
+  root: string;
+  jjRepoDir: string;
+  backingGitDir: string;
+  parentCommitSha: string;
+} {
+  const root = makeTempDir("jj-driver-pure-");
+  const jjRepoDir = NodePath.join(root, ".jj", "repo");
+  const storeDir = NodePath.join(jjRepoDir, "store");
+  const backingGitDir = NodePath.join(storeDir, "git");
+  NodeFS.mkdirSync(NodePath.join(root, ".jj", "working_copy"), { recursive: true });
+  NodeFS.mkdirSync(NodePath.join(jjRepoDir, "op_heads", "heads"), { recursive: true });
+  NodeFS.mkdirSync(backingGitDir, { recursive: true });
+  execFileSync("git", ["init", "--bare", "--quiet"], { cwd: backingGitDir });
+  NodeFS.writeFileSync(NodePath.join(storeDir, "git_target"), "git", "utf8");
+
+  // Seed an initial parent commit in the backing git store.
+  NodeFS.writeFileSync(NodePath.join(root, "app.ts"), "line 1\nline 2\nline 3\n", "utf8");
+  const tmpIndex = NodePath.join(root, ".tmp-seed-index");
+  const env = {
+    ...process.env,
+    GIT_DIR: backingGitDir,
+    GIT_WORK_TREE: root,
+    GIT_INDEX_FILE: tmpIndex,
+    GIT_AUTHOR_NAME: "Test",
+    GIT_AUTHOR_EMAIL: "test@example.com",
+    GIT_COMMITTER_NAME: "Test",
+    GIT_COMMITTER_EMAIL: "test@example.com",
+  };
+  execFileSync("git", ["add", "--all", "--", "app.ts"], { cwd: root, env });
+  const treeSha = execFileSync("git", ["write-tree"], { cwd: root, env, encoding: "utf8" }).trim();
+  const parentCommitSha = execFileSync("git", ["commit-tree", treeSha, "-m", "Initial"], {
+    cwd: root,
+    env,
+    encoding: "utf8",
+  }).trim();
+  NodeFS.rmSync(tmpIndex, { force: true });
+
+  return { root, jjRepoDir, backingGitDir, parentCommitSha };
+}
+
+function createSecondaryWorkspace(mainJjRepoDir: string): string {
+  const wsRoot = makeTempDir("jj-driver-secondary-");
+  NodeFS.mkdirSync(NodePath.join(wsRoot, ".jj", "working_copy"), { recursive: true });
+  const rel = NodePath.relative(NodePath.join(wsRoot, ".jj"), mainJjRepoDir);
+  NodeFS.writeFileSync(NodePath.join(wsRoot, ".jj", "repo"), rel, "utf8");
+  return wsRoot;
+}
+
+function makeCommitRecord(opts: {
+  commitId: string;
+  changeId?: string;
+  parents: string[];
+  parentConflicts?: boolean[];
+  hasConflict?: boolean;
+  isEmpty?: boolean;
+  description?: string;
+}): string {
+  return (
+    [
+      opts.commitId,
+      opts.changeId ?? "k".repeat(32),
+      opts.parents.join(" "),
+      (opts.parentConflicts ?? opts.parents.map(() => false)).map((c) => (c ? "1" : "0")).join(" "),
+      "",
+      "",
+      "",
+      "",
+      "Test",
+      "2026-09-01 10:00:00.000 +00:00",
+      opts.isEmpty ? "1" : "0",
+      opts.hasConflict ? "1" : "0",
+      "0",
+      "1",
+      opts.description ?? "",
+    ].join(JJ_FIELD_SEP) + JJ_RECORD_SEP
+  );
+}
+
+function makeHybridVcsProcessLayer(
+  jjHandler: (input: VcsProcess.VcsProcessInput) => VcsProcess.VcsProcessOutput,
+) {
+  return Layer.effect(
+    VcsProcess.VcsProcess,
+    Effect.gen(function* () {
+      const real = yield* VcsProcess.VcsProcess;
+      return VcsProcess.VcsProcess.of({
+        run: (input) =>
+          input.command === "jj" ? Effect.sync(() => jjHandler(input)) : real.run(input),
+      });
+    }),
+  ).pipe(
+    Layer.provide(VcsProcess.layer),
+    Layer.provide(ProcessRunner.layer),
+    Layer.provide(NodeServices.layer),
+  );
+}
+
+const okOut = (stdout: string): VcsProcess.VcsProcessOutput => ({
+  exitCode: ChildProcessSpawner.ExitCode(0),
+  stdout,
+  stderr: "",
+  stdoutTruncated: false,
+  stderrTruncated: false,
+});
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    NodeFS.rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+describe("JjVcsDriver", () => {
+  it("implements VcsDriverShape (detect, listWorkspaceFiles, listRemotes, filterIgnoredPaths)", async () => {
+    const { root, jjRepoDir } = createPureJjFixture();
+    NodeFS.writeFileSync(NodePath.join(root, ".gitignore"), "*.log\n", "utf8");
+
+    const hybridLayer = makeHybridVcsProcessLayer((input) => {
+      const sub = input.args.filter((a) => !a.startsWith("--color") && !a.startsWith("--no-pager"));
+      if (sub[0] === "workspace" && sub[1] === "root") {
+        return okOut(`${root}\n`);
+      }
+      if (sub[0] === "file" && sub[1] === "list") {
+        return okOut("app.ts\n.jj/repo/store/git\nsrc/index.ts\n");
+      }
+      if (sub[0] === "git" && sub[1] === "remote" && sub[2] === "list") {
+        return okOut("origin https://github.com/acme/repo.git\n");
+      }
+      return okOut("");
+    });
+
+    const driver = await Effect.runPromise(
+      JjVcsDriver.makeVcsDriverShape().pipe(
+        Effect.provide(Layer.mergeAll(hybridLayer, NodeServices.layer)),
+      ),
+    );
+
+    const detected = await Effect.runPromise(driver.detectRepository(root));
+    expect(detected?.kind).toBe("jj");
+    expect(detected?.rootPath).toBe(root);
+    expect(detected?.metadataPath).toBe(NodeFS.realpathSync.native(jjRepoDir));
+
+    const files = await Effect.runPromise(driver.listWorkspaceFiles(root));
+    expect(files.paths).toEqual(["app.ts", "src/index.ts"]);
+
+    const remotes = await Effect.runPromise(driver.listRemotes(root));
+    expect(remotes.remotes).toHaveLength(1);
+    expect(remotes.remotes[0]?.name).toBe("origin");
+    expect(remotes.remotes[0]?.isPrimary).toBe(true);
+
+    const kept = await Effect.runPromise(
+      driver.filterIgnoredPaths(root, ["app.ts", "debug.log", ".jj/working_copy/checkout"]),
+    );
+    expect(kept).toEqual(["app.ts"]);
+  });
+
+  it("captures, diffs, isolates workspace ownership, and restores clean and conflicted checkpoints", async () => {
+    const { root, jjRepoDir, parentCommitSha } = createPureJjFixture();
+    const secondaryRoot = createSecondaryWorkspace(jjRepoDir);
+    const jjCalls: string[][] = [];
+
+    let wcConflict = false;
+    let wcParents: string[] = [parentCommitSha];
+    let wcParentConflicts: boolean[] = [false];
+    const wcCommitId = "c".repeat(40);
+
+    const hybridLayer = makeHybridVcsProcessLayer((input) => {
+      const sub = input.args.filter((a) => !a.startsWith("--color") && !a.startsWith("--no-pager"));
+      jjCalls.push(sub);
+      if (sub[0] === "workspace" && sub[1] === "list") {
+        const isSecondary =
+          NodeFS.realpathSync.native(input.cwd) === NodeFS.realpathSync.native(secondaryRoot);
+        const rows = [
+          ["default", root, isSecondary ? "0" : "1", wcCommitId, "main"].join(JJ_FIELD_SEP),
+          ["ws-2", secondaryRoot, isSecondary ? "1" : "0", wcCommitId, "feat"].join(JJ_FIELD_SEP),
+        ].join(JJ_RECORD_SEP);
+        return okOut(`${rows}${JJ_RECORD_SEP}`);
+      }
+      if (sub[0] === "file" && sub[1] === "list") {
+        return okOut("app.ts\ntracked-ignored.txt\n");
+      }
+      if (sub[0] === "log") {
+        return okOut(
+          makeCommitRecord({
+            commitId: wcCommitId,
+            parents: wcParents,
+            parentConflicts: wcParentConflicts,
+            hasConflict: wcConflict,
+          }),
+        );
+      }
+      return okOut("");
+    });
+
+    const driver = await Effect.runPromise(
+      JjVcsDriver.makeVcsDriverShape().pipe(
+        Effect.provide(Layer.mergeAll(hybridLayer, NodeServices.layer)),
+      ),
+    );
+    const cp = driver.checkpoints!;
+
+    const ref0 = CheckpointRef.make("refs/threadlines/checkpoints/t1/turn/0");
+    const ref1 = CheckpointRef.make("refs/threadlines/checkpoints/t1/turn/1");
+
+    // Turn 0 baseline capture
+    await Effect.runPromise(cp.captureCheckpoint({ cwd: root, checkpointRef: ref0 }));
+    expect(await Effect.runPromise(cp.hasCheckpointRef({ cwd: root, checkpointRef: ref0 }))).toBe(
+      true,
+    );
+
+    // Edit file, add untracked file, add leading-space file, AND verify previously-tracked gitignored file is captured.
+    NodeFS.writeFileSync(NodePath.join(root, ".gitignore"), "tracked-ignored.txt\n", "utf8");
+    NodeFS.writeFileSync(NodePath.join(root, "tracked-ignored.txt"), "kept-secret\n", "utf8");
+    NodeFS.writeFileSync(NodePath.join(root, "app.ts"), "line 1\nline 2 edited\nline 3\n", "utf8");
+    NodeFS.writeFileSync(NodePath.join(root, "added.ts"), "export const x = 1;\n", "utf8");
+    await Effect.runPromise(cp.captureCheckpoint({ cwd: root, checkpointRef: ref1 }));
+
+    // Add a leading-space file " app.ts" after ref0 capture; restoring ref0 must remove " app.ts" WITHOUT deleting "app.ts".
+    NodeFS.writeFileSync(NodePath.join(root, " app.ts"), "leading space file\n", "utf8");
+
+    // Checkout ownership isolates primary workspace from secondary workspace sharing the same backing Git dir.
+    expect(
+      await Effect.runPromise(cp.checkpointCheckouts({ cwd: root, checkpointRefs: [ref0, ref1] })),
+    ).toEqual(["here", "here"]);
+    expect(
+      await Effect.runPromise(
+        cp.checkpointCheckouts({ cwd: secondaryRoot, checkpointRefs: [ref0, ref1] }),
+      ),
+    ).toEqual(["elsewhere", "elsewhere"]);
+
+    // Diff checkpoints & diff against single non-conflicted parent baseline.
+    const patch = await Effect.runPromise(
+      cp.diffCheckpoints({
+        cwd: root,
+        fromCheckpointRef: ref0,
+        toCheckpointRef: ref1,
+        ignoreWhitespace: false,
+      }),
+    );
+    expect(patch).toContain("line 2 edited");
+    expect(patch).toContain("added.ts");
+
+    const headStats = await Effect.runPromise(
+      cp.diffCheckpointAgainstHead({ cwd: root, checkpointRef: ref1 }),
+    );
+    expect(
+      headStats?.some((s) => s.path === "app.ts" && s.additions === 1 && s.deletions === 1),
+    ).toBe(true);
+
+    // listHeadMovementPaths always returns [] on jj
+    expect(
+      await Effect.runPromise(
+        cp.listHeadMovementPaths({ cwd: root, fromCheckpointRef: ref0, toCheckpointRef: ref1 }),
+      ),
+    ).toEqual([]);
+
+    // readRevisionFile handles HEAD -> @-
+    const headFile = await Effect.runPromise(
+      cp.readRevisionFile({ cwd: root, revision: "HEAD", path: "app.ts", maxBytes: 10_000 }),
+    );
+    expect(headFile.kind).toBe("file");
+    if (headFile.kind === "file") {
+      expect(Buffer.from(headFile.base64, "base64").toString("utf8")).toBe(
+        "line 1\nline 2\nline 3\n",
+      );
+    }
+
+    // Restore turn 0: restores app.ts, deletes added.ts and " app.ts", preserves .jj/
+    expect(await Effect.runPromise(cp.restoreCheckpoint({ cwd: root, checkpointRef: ref0 }))).toBe(
+      true,
+    );
+    expect(NodeFS.readFileSync(NodePath.join(root, "app.ts"), "utf8")).toBe(
+      "line 1\nline 2\nline 3\n",
+    );
+    expect(NodeFS.existsSync(NodePath.join(root, "added.ts"))).toBe(false);
+    expect(NodeFS.existsSync(NodePath.join(root, " app.ts"))).toBe(false);
+    expect(NodeFS.existsSync(NodePath.join(root, ".jj", "repo", "store", "git_target"))).toBe(true);
+
+    // Previously-tracked gitignored file was captured in ref1.
+    const ignoredTrackedInRef1 = await Effect.runPromise(
+      cp.readRevisionFile({
+        cwd: root,
+        revision: ref1,
+        path: "tracked-ignored.txt",
+        maxBytes: 10_000,
+      }),
+    );
+    expect(ignoredTrackedInRef1.kind).toBe("file");
+
+    // Multi-parent merge working copy and conflicted single parent yield null head baseline.
+    wcParents = [parentCommitSha, "d".repeat(40)];
+    const refMerge = CheckpointRef.make("refs/threadlines/checkpoints/t1/turn/2");
+    await Effect.runPromise(cp.captureCheckpoint({ cwd: root, checkpointRef: refMerge }));
+    expect(
+      await Effect.runPromise(cp.diffCheckpointAgainstHead({ cwd: root, checkpointRef: refMerge })),
+    ).toBeNull();
+
+    wcParents = [parentCommitSha];
+    wcParentConflicts = [true];
+    const refConflictedParent = CheckpointRef.make("refs/threadlines/checkpoints/t1/turn/3");
+    await Effect.runPromise(
+      cp.captureCheckpoint({ cwd: root, checkpointRef: refConflictedParent }),
+    );
+    expect(
+      await Effect.runPromise(
+        cp.diffCheckpointAgainstHead({ cwd: root, checkpointRef: refConflictedParent }),
+      ),
+    ).toBeNull();
+
+    // Conflicted working copy checkpoint restores via `jj restore --from <jjCommitId> --to @`
+    wcParentConflicts = [false];
+    wcConflict = true;
+    const refConflictedWc = CheckpointRef.make("refs/threadlines/checkpoints/t1/turn/4");
+    await Effect.runPromise(cp.captureCheckpoint({ cwd: root, checkpointRef: refConflictedWc }));
+    jjCalls.length = 0;
+    await Effect.runPromise(cp.restoreCheckpoint({ cwd: root, checkpointRef: refConflictedWc }));
+    expect(
+      jjCalls.some(
+        (args) =>
+          args[0] === "restore" &&
+          args.includes("--from") &&
+          args.includes(wcCommitId) &&
+          args.includes("--to") &&
+          args.includes("@"),
+      ),
+    ).toBe(true);
+
+    // Selective path restore on conflicted checkpoint ALSO preserves conflict sides via `jj restore --from`
+    const conflictedOid = (await Effect.runPromise(
+      cp.resolveCheckpointCommit({ cwd: root, checkpointRef: refConflictedWc }),
+    ))!;
+    jjCalls.length = 0;
+    await Effect.runPromise(
+      cp.restoreCheckpointPaths({
+        cwd: root,
+        checkpointCommit: conflictedOid,
+        restorePaths: ["app.ts"],
+        deletePaths: [],
+      }),
+    );
+    expect(
+      jjCalls.some(
+        (args) =>
+          args[0] === "restore" &&
+          args.includes("--from") &&
+          args.includes(wcCommitId) &&
+          args.includes("--to") &&
+          args.includes("@") &&
+          args.includes("app.ts"),
+      ),
+    ).toBe(true);
+
+    // Delete refs cleans up cleanly.
+    await Effect.runPromise(cp.deleteCheckpointRefs({ cwd: root, checkpointRefs: [ref0, ref1] }));
+    expect(await Effect.runPromise(cp.hasCheckpointRef({ cwd: root, checkpointRef: ref0 }))).toBe(
+      false,
+    );
+  });
+});

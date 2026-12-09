@@ -527,7 +527,11 @@ export const copyWorktreeIncludeFiles = Effect.fn("copyWorktreeIncludeFiles")(fu
         break;
       }
       visited += 1;
-      if (dirent.isSymbolicLink() || dirent.name.toLowerCase() === ".git") {
+      if (
+        dirent.isSymbolicLink() ||
+        dirent.name.toLowerCase() === ".git" ||
+        dirent.name.toLowerCase() === ".jj"
+      ) {
         continue;
       }
       const childRel = `${dirRel.replace(/\/+$/u, "")}/${dirent.name}`;

@@ -5,6 +5,7 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 
 import {
   GitManagerError,
@@ -83,10 +84,12 @@ import {
 import {
   GitVcsDriver,
   type GitListWorktreeStatusesInput,
+  type GitVcsDriverShape,
   type GitWorktreeBaseCommitRef,
   type GitWorktreeBaseRef,
   type GitWorktreeEntry,
 } from "../vcs/GitVcsDriver.ts";
+import { JjVcsWorkflow } from "../vcs/JjVcsWorkflow.ts";
 import { VcsDriverRegistry, type VcsDriverHandle } from "../vcs/VcsDriverRegistry.ts";
 import { checkoutPresence } from "../vcs/CheckoutPresence.ts";
 
@@ -348,8 +351,19 @@ function nonRepositoryCommitGraph(): VcsCommitGraphResult {
 export const make = Effect.fn("makeGitWorkflowService")(function* () {
   const registry = yield* VcsDriverRegistry;
   const git = yield* GitVcsDriver;
+  const jjWorkflow = yield* Effect.serviceOption(JjVcsWorkflow);
   const gitManager = yield* GitManager;
   const fileSystem = yield* FileSystem.FileSystem;
+
+  const selectWorkflowDriver = (handle: VcsDriverHandle): GitVcsDriverShape | null => {
+    if (handle.kind === "git") {
+      return git;
+    }
+    if (handle.kind === "jj" && Option.isSome(jjWorkflow)) {
+      return jjWorkflow.value;
+    }
+    return null;
+  };
 
   /**
    * "Not a repository" and "not there at all" both arrive here as a null
@@ -378,11 +392,11 @@ export const make = Effect.fn("makeGitWorkflowService")(function* () {
           ),
         ),
       );
-    if (handle.kind !== "git") {
+    if (selectWorkflowDriver(handle) === null) {
       return yield* unsupportedGitWorkflow(
         operation,
         cwd,
-        `The ${operation} workflow currently supports Git repositories only; detected ${handle.kind}.`,
+        `The ${operation} workflow is not supported for detected VCS kind ${handle.kind}.`,
       );
     }
   });
@@ -390,7 +404,7 @@ export const make = Effect.fn("makeGitWorkflowService")(function* () {
   const ensureGitCommand = Effect.fn("GitWorkflowService.ensureGitCommand")(function* (
     operation: string,
     cwd: string,
-  ) {
+  ): Effect.fn.Return<GitVcsDriverShape, GitCommandError> {
     const handle = yield* registry
       .resolve({ cwd })
       .pipe(
@@ -402,13 +416,15 @@ export const make = Effect.fn("makeGitWorkflowService")(function* () {
           ),
         ),
       );
-    if (handle.kind !== "git") {
+    const driver = selectWorkflowDriver(handle);
+    if (driver === null) {
       return yield* unsupportedGitCommand(
         operation,
         cwd,
-        `The ${operation} command currently supports Git repositories only; detected ${handle.kind}.`,
+        `The ${operation} command is not supported for detected VCS kind ${handle.kind}.`,
       );
     }
+    return driver;
   });
 
   const detectGitRepositoryForStatus = Effect.fn("GitWorkflowService.detectGitRepositoryForStatus")(
@@ -427,11 +443,11 @@ export const make = Effect.fn("makeGitWorkflowService")(function* () {
       if (!handle) {
         return null;
       }
-      if (handle.kind !== "git") {
+      if (selectWorkflowDriver(handle) === null) {
         return yield* unsupportedGitWorkflow(
           operation,
           cwd,
-          `The ${operation} workflow currently supports Git repositories only; detected ${handle.kind}.`,
+          `The ${operation} workflow is not supported for detected VCS kind ${handle.kind}.`,
         );
       }
       return handle;
@@ -440,7 +456,10 @@ export const make = Effect.fn("makeGitWorkflowService")(function* () {
 
   const detectGitRepositoryForCommand = Effect.fn(
     "GitWorkflowService.detectGitRepositoryForCommand",
-  )(function* (operation: string, cwd: string) {
+  )(function* (
+    operation: string,
+    cwd: string,
+  ): Effect.fn.Return<GitVcsDriverShape | null, GitCommandError> {
     const handle = yield* registry
       .detect({ cwd })
       .pipe(
@@ -453,16 +472,17 @@ export const make = Effect.fn("makeGitWorkflowService")(function* () {
         ),
       );
     if (!handle) {
-      return false;
+      return null;
     }
-    if (handle.kind !== "git") {
+    const driver = selectWorkflowDriver(handle);
+    if (driver === null) {
       return yield* unsupportedGitCommand(
         operation,
         cwd,
-        `The ${operation} command currently supports Git repositories only; detected ${handle.kind}.`,
+        `The ${operation} command is not supported for detected VCS kind ${handle.kind}.`,
       );
     }
-    return true;
+    return driver;
   });
 
   const routeGitManager =
@@ -505,23 +525,23 @@ export const make = Effect.fn("makeGitWorkflowService")(function* () {
     invalidateStatus: gitManager.invalidateStatus,
     pullCurrentBranch: (input) =>
       ensureGitCommand("GitWorkflowService.pullCurrentBranch", input.cwd).pipe(
-        Effect.andThen(git.pullCurrentBranch(input)),
+        Effect.flatMap((driver) => driver.pullCurrentBranch(input)),
       ),
     listStashes: (input) =>
       ensureGitCommand("GitWorkflowService.listStashes", input.cwd).pipe(
-        Effect.andThen(git.listStashes(input)),
+        Effect.flatMap((driver) => driver.listStashes(input)),
       ),
     createStash: (input) =>
       ensureGitCommand("GitWorkflowService.createStash", input.cwd).pipe(
-        Effect.andThen(git.createStash(input)),
+        Effect.flatMap((driver) => driver.createStash(input)),
       ),
     applyStash: (input) =>
       ensureGitCommand("GitWorkflowService.applyStash", input.cwd).pipe(
-        Effect.andThen(git.applyStash(input)),
+        Effect.flatMap((driver) => driver.applyStash(input)),
       ),
     dropStash: (input) =>
       ensureGitCommand("GitWorkflowService.dropStash", input.cwd).pipe(
-        Effect.andThen(git.dropStash(input)),
+        Effect.flatMap((driver) => driver.dropStash(input)),
       ),
     runStackedAction: (input, options) =>
       ensureGit("GitWorkflowService.runStackedAction", input.cwd).pipe(
@@ -553,145 +573,148 @@ export const make = Effect.fn("makeGitWorkflowService")(function* () {
     ),
     listRefs: (input) =>
       detectGitRepositoryForCommand("GitWorkflowService.listRefs", input.cwd).pipe(
-        Effect.flatMap((isGitRepository) =>
-          isGitRepository ? git.listRefs(input) : Effect.succeed(nonRepositoryListRefs()),
+        Effect.flatMap((driver) =>
+          driver ? driver.listRefs(input) : Effect.succeed(nonRepositoryListRefs()),
         ),
       ),
     listWorktrees: (input) =>
       detectGitRepositoryForCommand("GitWorkflowService.listWorktrees", input.cwd).pipe(
-        Effect.flatMap((isGitRepository) =>
-          isGitRepository
-            ? git.listWorktrees(input)
+        Effect.flatMap((driver) =>
+          driver
+            ? driver.listWorktrees(input)
             : Effect.succeed<ReadonlyArray<GitWorktreeEntry>>([]),
         ),
       ),
     findWorktreeByBranch: (input) =>
       detectGitRepositoryForCommand("GitWorkflowService.findWorktreeByBranch", input.cwd).pipe(
-        Effect.flatMap((isGitRepository) =>
-          isGitRepository ? git.findWorktreeByBranch(input) : Effect.succeed(null),
+        Effect.flatMap((driver) =>
+          driver ? driver.findWorktreeByBranch(input) : Effect.succeed(null),
         ),
       ),
     branchExists: (input) =>
       detectGitRepositoryForCommand("GitWorkflowService.branchExists", input.cwd).pipe(
-        Effect.flatMap((isGitRepository) =>
-          isGitRepository ? git.branchExists(input) : Effect.succeed(false),
-        ),
+        Effect.flatMap((driver) => (driver ? driver.branchExists(input) : Effect.succeed(false))),
       ),
     listWorktreeStatuses: (input) =>
       detectGitRepositoryForCommand("GitWorkflowService.listWorktreeStatuses", input.cwd).pipe(
-        Effect.flatMap((isGitRepository) =>
-          isGitRepository
-            ? git.listWorktreeStatuses(input)
+        Effect.flatMap((driver) =>
+          driver
+            ? driver.listWorktreeStatuses(input)
             : Effect.succeed<VcsListWorktreesResult>({ worktrees: [] }),
         ),
       ),
     commitGraph: (input) =>
       detectGitRepositoryForCommand("GitWorkflowService.commitGraph", input.cwd).pipe(
-        Effect.flatMap((isGitRepository) =>
-          isGitRepository ? git.commitGraph(input) : Effect.succeed(nonRepositoryCommitGraph()),
+        Effect.flatMap((driver) =>
+          driver ? driver.commitGraph(input) : Effect.succeed(nonRepositoryCommitGraph()),
         ),
       ),
     commitDetails: (input) =>
       ensureGitCommand("GitWorkflowService.commitDetails", input.cwd).pipe(
-        Effect.andThen(git.commitDetails(input)),
+        Effect.flatMap((driver) => driver.commitDetails(input)),
       ),
     workingTreeDiff: (input) =>
       ensureGitCommand("GitWorkflowService.workingTreeDiff", input.cwd).pipe(
-        Effect.andThen(git.workingTreeDiff(input)),
+        Effect.flatMap((driver) => driver.workingTreeDiff(input)),
       ),
     discardChanges: (input) =>
       ensureGitCommand("GitWorkflowService.discardChanges", input.cwd).pipe(
-        Effect.andThen(git.discardChanges(input)),
+        Effect.flatMap((driver) => driver.discardChanges(input)),
       ),
     stageChanges: (input) =>
       ensureGitCommand("GitWorkflowService.stageChanges", input.cwd).pipe(
-        Effect.andThen(git.stageChanges(input)),
+        Effect.flatMap((driver) => driver.stageChanges(input)),
       ),
     unstageChanges: (input) =>
       ensureGitCommand("GitWorkflowService.unstageChanges", input.cwd).pipe(
-        Effect.andThen(git.unstageChanges(input)),
+        Effect.flatMap((driver) => driver.unstageChanges(input)),
       ),
     createWorktree: (input) =>
       ensureGitCommand("GitWorkflowService.createWorktree", input.cwd).pipe(
-        Effect.andThen(git.createWorktree(input)),
+        Effect.flatMap((driver) => driver.createWorktree(input)),
       ),
     resolveFreshWorktreeBase: (input) =>
       ensureGitCommand("GitWorkflowService.resolveFreshWorktreeBase", input.cwd).pipe(
-        Effect.andThen(git.resolveFreshWorktreeBase(input)),
+        Effect.flatMap((driver) => driver.resolveFreshWorktreeBase(input)),
       ),
     resolveFreshWorktreeBaseCommit: (input) =>
       ensureGitCommand("GitWorkflowService.resolveFreshWorktreeBaseCommit", input.cwd).pipe(
-        Effect.andThen(
-          git.resolveFreshWorktreeBaseCommit !== undefined
-            ? git.resolveFreshWorktreeBaseCommit(input)
-            : git
+        Effect.flatMap((driver) =>
+          driver.resolveFreshWorktreeBaseCommit !== undefined
+            ? driver.resolveFreshWorktreeBaseCommit(input)
+            : driver
                 .resolveFreshWorktreeBase(input)
                 .pipe(Effect.map((base) => ({ ...base, commitSha: null }))),
         ),
       ),
     resolveCommitSha: (input) =>
       ensureGitCommand("GitWorkflowService.resolveCommitSha", input.cwd).pipe(
-        Effect.andThen(
-          git.resolveCommitSha !== undefined
-            ? git.resolveCommitSha(input)
+        Effect.flatMap((driver) =>
+          driver.resolveCommitSha !== undefined
+            ? driver.resolveCommitSha(input)
             : Effect.succeed<string | null>(null),
         ),
       ),
     prefetchWorktreeBase: (input) =>
-      git.prefetchWorktreeBase !== undefined
-        ? ensureGitCommand("GitWorkflowService.prefetchWorktreeBase", input.cwd).pipe(
-            Effect.andThen(git.prefetchWorktreeBase(input)),
-            Effect.ignore,
-          )
-        : Effect.void,
+      ensureGitCommand("GitWorkflowService.prefetchWorktreeBase", input.cwd).pipe(
+        Effect.flatMap((driver) =>
+          driver.prefetchWorktreeBase !== undefined
+            ? driver.prefetchWorktreeBase(input)
+            : Effect.void,
+        ),
+        Effect.ignore,
+      ),
     removeWorktree: (input) =>
       ensureGitCommand("GitWorkflowService.removeWorktree", input.cwd).pipe(
-        Effect.andThen(git.removeWorktree(input)),
+        Effect.flatMap((driver) => driver.removeWorktree(input)),
       ),
     listWorktreeSnapshots: (input) =>
       detectGitRepositoryForCommand("GitWorkflowService.listWorktreeSnapshots", input.cwd).pipe(
-        Effect.flatMap((isGitRepository) =>
-          isGitRepository
-            ? git.listWorktreeSnapshots(input)
+        Effect.flatMap((driver) =>
+          driver
+            ? driver.listWorktreeSnapshots(input)
             : Effect.succeed<VcsListWorktreeSnapshotsResult>({ snapshots: [] }),
         ),
       ),
     restoreWorktreeSnapshot: (input) =>
       ensureGitCommand("GitWorkflowService.restoreWorktreeSnapshot", input.cwd).pipe(
-        Effect.andThen(git.restoreWorktreeSnapshot(input)),
+        Effect.flatMap((driver) => driver.restoreWorktreeSnapshot(input)),
       ),
     deleteWorktreeSnapshot: (input) =>
       ensureGitCommand("GitWorkflowService.deleteWorktreeSnapshot", input.cwd).pipe(
-        Effect.andThen(git.deleteWorktreeSnapshot(input)),
+        Effect.flatMap((driver) => driver.deleteWorktreeSnapshot(input)),
       ),
     handoffCheckout: (input) =>
       ensureGitCommand("GitWorkflowService.handoffCheckout", input.cwd).pipe(
-        Effect.andThen(ensureGitCommand("GitWorkflowService.handoffCheckout", input.projectCwd)),
-        Effect.andThen(git.handoffCheckout(input)),
+        Effect.flatMap((driver) =>
+          ensureGitCommand("GitWorkflowService.handoffCheckout", input.projectCwd).pipe(
+            Effect.andThen(driver.handoffCheckout(input)),
+          ),
+        ),
       ),
     createRef: (input) =>
       ensureGitCommand("GitWorkflowService.createRef", input.cwd).pipe(
-        Effect.andThen(git.createRef(input)),
+        Effect.flatMap((driver) => driver.createRef(input)),
       ),
     createTag: (input) =>
       ensureGitCommand("GitWorkflowService.createTag", input.cwd).pipe(
-        Effect.andThen(git.createTag(input)),
+        Effect.flatMap((driver) => driver.createTag(input)),
       ),
     deleteBranch: (input) =>
       ensureGitCommand("GitWorkflowService.deleteBranch", input.cwd).pipe(
-        Effect.andThen(git.deleteBranch(input)),
+        Effect.flatMap((driver) => driver.deleteBranch(input)),
       ),
     switchRef: (input) =>
       ensureGitCommand("GitWorkflowService.switchRef", input.cwd).pipe(
-        Effect.andThen(Effect.scoped(git.switchRef(input))),
+        Effect.flatMap((driver) => Effect.scoped(driver.switchRef(input))),
       ),
     mergeRef: (input) =>
       ensureGitCommand("GitWorkflowService.mergeRef", input.cwd).pipe(
-        Effect.andThen(git.mergeRef(input)),
+        Effect.flatMap((driver) => driver.mergeRef(input)),
       ),
     renameBranch: (input) =>
-      ensureGit("GitWorkflowService.renameBranch", input.cwd).pipe(
-        Effect.andThen(git.renameBranch(input)),
+      ensureGitCommand("GitWorkflowService.renameBranch", input.cwd).pipe(
+        Effect.flatMap((driver) => driver.renameBranch(input)),
       ),
   });
 });

@@ -392,6 +392,11 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
    * `issues.jiraSaveCredentials`, `issues.jiraClearCredentials`). Older servers omit it.
    */
   issuesJira: Schema.optionalKey(Schema.Boolean),
+  /**
+   * The server implements the Jujutsu (`jj`) VCS driver, repository detection,
+   * checkpoints, workspaces, and optional `vcsKind`/`jj` status metadata.
+   */
+  vcsJujutsu: Schema.optionalKey(Schema.Boolean),
 });
 export type ExecutionEnvironmentCapabilities = typeof ExecutionEnvironmentCapabilities.Type;
 

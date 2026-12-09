@@ -154,6 +154,7 @@ export const makeServerEnvironment = Effect.fn("makeServerEnvironment")(function
       giteaPullRequestAutomation: true,
       sourceControlProjectOverrides: true,
       sourceControlAgentGitRules: true,
+      vcsJujutsu: true,
       ...(driverAnswersOnTheSide("grok") ? { grokAnswersOnTheSide: true } : {}),
     },
   } satisfies Omit<ExecutionEnvironmentDescriptor, "label" | "systemLabel">;

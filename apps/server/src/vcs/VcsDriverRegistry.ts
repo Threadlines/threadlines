@@ -8,6 +8,8 @@ import * as Layer from "effect/Layer";
 import type { VcsDriverKind, VcsError, VcsRepositoryIdentity } from "@threadlines/contracts";
 import { VcsUnsupportedOperationError } from "@threadlines/contracts";
 import * as GitVcsDriver from "./GitVcsDriver.ts";
+import * as JjVcsDriver from "./JjVcsDriver.ts";
+import { findNearestVcsMarker } from "./jjLayout.ts";
 import * as VcsProjectConfig from "./VcsProjectConfig.ts";
 import * as VcsDriver from "./VcsDriver.ts";
 
@@ -71,8 +73,10 @@ function parseDetectionCacheKey(key: string): {
 export const make = Effect.fn("makeVcsDriverRegistry")(function* () {
   const projectConfig = yield* VcsProjectConfig.VcsProjectConfig;
   const git = yield* GitVcsDriver.makeVcsDriverShape();
+  const jj = yield* JjVcsDriver.makeVcsDriverShape();
   const drivers: Partial<Record<VcsDriverKind, VcsDriver.VcsDriverShape>> = {
     git,
+    jj,
   };
   const hasMultipleDrivers = Object.keys(drivers).length > 1;
 
@@ -111,6 +115,16 @@ export const make = Effect.fn("makeVcsDriverRegistry")(function* () {
     if (requestedKind !== "auto" && requestedKind !== "unknown") {
       const driver = yield* get(requestedKind);
       return yield* detectWithDriver(requestedKind, driver, input.cwd);
+    }
+
+    // Fast filesystem marker walk avoids spawning `jj` on Git repositories
+    // while routing pure `.jj` repos and secondary `jj` workspaces (which have
+    // no `.git` entry) to the Jujutsu driver. Colocated `.jj` + `.git` repos
+    // stay on Git by default until the Jujutsu Source Control UI lands in
+    // Phase 6D-2 (users can still opt in via `.threadlines/vcs.json`).
+    const marker = yield* findNearestVcsMarker(input.cwd);
+    if (marker !== null && marker.hasJj && !marker.hasGit) {
+      return yield* detectWithDriver("jj", jj, input.cwd);
     }
 
     return yield* detectWithDriver("git", git, input.cwd);
