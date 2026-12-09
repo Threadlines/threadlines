@@ -534,6 +534,92 @@ describe("UsageView", () => {
     expect(text).toContain("WeeklyNear limit81% used");
   });
 
+  it("renders Claude extra usage, unlimited Codex spend caps without bars, and breakdown sources without behaviors", async () => {
+    const resetsAt = Math.floor(Date.now() / 1000) + 2 * 60 * 60;
+    setServerConfigSnapshot(
+      serverConfigWith([
+        provider("claudeAgent", {
+          source: "claude-oauth-usage",
+          checkedAt: new Date().toISOString(),
+          primaryLimitId: "claude",
+          limits: [
+            {
+              limitId: "claude",
+              primary: { usedPercent: 62, remainingPercent: 38, resetsAt, windowDurationMins: 300 },
+              extraUsage: {
+                limit: "$50.00",
+                used: "$12.50",
+                remainingPercent: 75,
+              },
+            },
+          ],
+        }),
+        provider("codex", {
+          source: "codex-rate-limits",
+          checkedAt: new Date().toISOString(),
+          primaryLimitId: "codex",
+          limits: [
+            {
+              limitId: "codex",
+              limitName: "Codex",
+              planType: "enterprise",
+              primary: { usedPercent: 20, remainingPercent: 80, resetsAt, windowDurationMins: 300 },
+              individualLimit: {
+                limit: "unlimited",
+                used: "$12.50",
+                remainingPercent: 100,
+                resetsAt,
+                unlimited: true,
+              },
+            },
+          ],
+        }),
+      ]),
+    );
+    registerEnvironments(async (input) => summaryFor(input, () => []));
+    __setEnvironmentApiOverrideForTests(REPORTING_ENVIRONMENT_ID, {
+      usage: {
+        summary: async (input: UsageSummaryInput) => summaryFor(input, () => []),
+        breakdowns: async () => ({
+          breakdowns: [
+            {
+              instanceId: ProviderInstanceId.make("claudeAgent"),
+              status: "ready",
+              readAt: new Date().toISOString(),
+              day: { requestCount: 0, sessionCount: 0, behaviors: [] },
+              week: {
+                requestCount: 30,
+                sessionCount: 4,
+                behaviors: [],
+                skills: [{ name: "council", pct: 34 }],
+                recommendations: [
+                  {
+                    key: "skill",
+                    pct: 34,
+                    title: "Keep council prompts concise",
+                    detail: "34% of weighted local usage",
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+      },
+    } as never);
+
+    renderWithProviders(<UsageView />);
+
+    await expect.element(page.getByTestId("usage-limit-sources")).toMatchTextContent("council");
+    await expect
+      .element(page.getByTestId("usage-limit-recommendations"))
+      .toMatchTextContent("Keep council prompts concise");
+    const planLimits = page.getByTestId("usage-plan-limits");
+    await expect.element(planLimits).toMatchTextContent("$12.50 used of $50.00");
+    await expect.element(planLimits).toMatchTextContent("$12.50 used - no cap");
+    // Only finite meters (Claude 5h, Claude Extra usage, Codex 5h) get a meter bar; unlimited Codex Monthly omits it.
+    expect(planLimits.getByRole("meter").elements()).toHaveLength(3);
+  });
+
   it("says a plan's limits can't be read instead of drawing empty meters", async () => {
     setServerConfigSnapshot(serverConfigWith([provider("claudeAgent")]));
     registerEnvironments(async (input) => summaryFor(input, () => []));

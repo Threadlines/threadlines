@@ -58,6 +58,7 @@ export interface ProviderAccountUsageSpendControlPresentation {
   readonly remainingPercent: number;
   readonly reachedLimit: boolean;
   readonly warning: boolean;
+  readonly unlimited?: boolean;
 }
 
 export interface ProviderAccountUsageResetCreditsPresentation {
@@ -205,6 +206,7 @@ export interface ProviderAccountUsagePresentation {
   readonly label: string;
   readonly notice?: ProviderAccountUsageNotice;
   readonly spendControl?: ProviderAccountUsageSpendControlPresentation;
+  readonly extraUsage?: ProviderAccountUsageSpendControlPresentation;
   readonly resetCredits?: ProviderAccountUsageResetCreditsPresentation;
   readonly externalResets?: ProviderExternalResetsLink;
   readonly tokenUsage?: ProviderAccountTokenUsagePresentation;
@@ -367,7 +369,9 @@ function selectProviderUsageLimit(
 export function headlineUsageMeter(
   usage: Pick<ProviderAccountUsagePresentation, "spendControl" | "windows">,
 ): ProviderAccountUsageSpendControlPresentation | ProviderAccountUsageWindowPresentation | null {
-  if (usage.spendControl) return usage.spendControl;
+  if (usage.spendControl && !usage.spendControl.unlimited) {
+    return usage.spendControl;
+  }
   return usage.windows.reduce<ProviderAccountUsageWindowPresentation | null>(
     (worst, window) => (worst === null || window.usedPercent > worst.usedPercent ? window : worst),
     null,
@@ -410,7 +414,7 @@ export function compactUsageMeters(
     shortLabelCounts.set(window.shortLabel, (shortLabelCounts.get(window.shortLabel) ?? 0) + 1);
   }
   const lines: ReadonlyArray<ProviderUsageMeterLine> = [
-    ...(usage.spendControl
+    ...(usage.spendControl && !usage.spendControl.unlimited
       ? [
           {
             key: "spend-control",
@@ -467,7 +471,41 @@ function hasReachedUsageWindow(window: ServerProviderUsageWindow): boolean {
   return window.usedPercent >= 100 || window.remainingPercent <= 0;
 }
 
-function hasReachedSpendControlLimit(limit: ServerProviderSpendControlLimit): boolean {
+function isSpendControlClearedByNewerFalse(
+  parentLimit: Pick<
+    ServerProviderUsageLimit,
+    "spendControlReached" | "spendControlCheckedAt" | "individualLimit"
+  >,
+): boolean {
+  if (parentLimit.spendControlReached !== false) return false;
+  const reachedMs =
+    parentLimit.spendControlCheckedAt === undefined
+      ? Number.NaN
+      : Date.parse(parentLimit.spendControlCheckedAt);
+  if (!Number.isFinite(reachedMs)) return false;
+  const individualMs =
+    parentLimit.individualLimit?.checkedAt === undefined
+      ? Number.NaN
+      : Date.parse(parentLimit.individualLimit.checkedAt);
+  return !Number.isFinite(individualMs) || reachedMs > individualMs;
+}
+
+function hasReachedSpendControlLimit(
+  limit: ServerProviderSpendControlLimit,
+  parentLimit?: Pick<
+    ServerProviderUsageLimit,
+    "spendControlReached" | "spendControlCheckedAt" | "individualLimit"
+  >,
+): boolean {
+  if (parentLimit && isSpendControlClearedByNewerFalse(parentLimit)) {
+    return false;
+  }
+  if (parentLimit?.spendControlReached === true || limit.reached === true) {
+    return true;
+  }
+  if (limit.unlimited === true) {
+    return false;
+  }
   return limit.remainingPercent <= 0;
 }
 
@@ -592,28 +630,61 @@ function formatSpendControlPresentation(
   reachedLimit: boolean,
   blockingLimitLabels: ReadonlyArray<string>,
   nowMs: number,
+  label = "Monthly",
+  clearedByNewerFalse = false,
 ): ProviderAccountUsageSpendControlPresentation {
-  const remainingPercent = Math.max(0, Math.min(100, limit.remainingPercent));
-  const usedPercent = Math.max(0, 100 - remainingPercent);
-  const spendControlReachedLimit = reachedLimit || usedPercent >= 100 || remainingPercent <= 0;
   const resetDetail = formatResetDetail(limit.resetsAt, nowMs);
+  const readingAgeDetail = formatReadingAgeDetail(limit.checkedAt, nowMs);
+
+  if (limit.unlimited === true) {
+    const spendControlReachedLimit =
+      !clearedByNewerFalse && (reachedLimit || limit.reached === true);
+    const blockedByLimitDetail = spendControlReachedLimit
+      ? null
+      : formatBlockedByLimitDetail(blockingLimitLabels);
+    const detailParts = [
+      `${limit.used} used`,
+      spendControlReachedLimit ? "limit reached" : "no cap",
+      blockedByLimitDetail,
+      resetDetail,
+      readingAgeDetail,
+    ].filter((part): part is string => Boolean(part));
+
+    return {
+      label,
+      detail: detailParts.join(" - "),
+      usedPercent: spendControlReachedLimit ? 100 : 0,
+      remainingPercent: spendControlReachedLimit ? 0 : 100,
+      reachedLimit: spendControlReachedLimit,
+      warning: spendControlReachedLimit,
+      unlimited: true,
+    };
+  }
+
+  const remainingPercent = Math.max(0, Math.min(100, limit.remainingPercent));
+  const measuredUsedPercent = Math.max(0, 100 - remainingPercent);
+  const spendControlReachedLimit =
+    !clearedByNewerFalse &&
+    (reachedLimit || limit.reached === true || measuredUsedPercent >= 100 || remainingPercent <= 0);
+  const displayUsedPercent = spendControlReachedLimit ? 100 : measuredUsedPercent;
   const blockedByLimitDetail = spendControlReachedLimit
     ? null
     : formatBlockedByLimitDetail(blockingLimitLabels);
   const detailParts = [
     `${limit.used} used of ${limit.limit}`,
-    spendControlReachedLimit ? "limit reached" : `${usedPercent}% used`,
+    spendControlReachedLimit ? "limit reached" : `${measuredUsedPercent}% used`,
     blockedByLimitDetail,
     resetDetail,
+    readingAgeDetail,
   ].filter((part): part is string => Boolean(part));
 
   return {
-    label: "Monthly",
+    label,
     detail: detailParts.join(" - "),
-    usedPercent,
+    usedPercent: displayUsedPercent,
     remainingPercent,
     reachedLimit: spendControlReachedLimit,
-    warning: spendControlReachedLimit || usedPercent >= USAGE_WARNING_THRESHOLD_PERCENT,
+    warning: spendControlReachedLimit || displayUsedPercent >= USAGE_WARNING_THRESHOLD_PERCENT,
   };
 }
 
@@ -830,15 +901,18 @@ export function deriveProviderAccountUsagePresentation(
         ]
       : []),
   ];
+  const clearedSpendControl = isSpendControlClearedByNewerFalse(limit);
+  const spendControlReachedLimit = limit.individualLimit
+    ? hasReachedSpendControlLimit(limit.individualLimit, limit)
+    : limit.spendControlReached === true;
   const reachedLimitLabels = [
     ...windowInputs
       .filter((input) => hasReachedUsageWindow(input.window))
       .map((input) => input.label),
-    ...(limit.individualLimit && hasReachedSpendControlLimit(limit.individualLimit)
-      ? ["Monthly"]
-      : []),
+    ...(spendControlReachedLimit ? ["Monthly"] : []),
   ];
-  const useProviderLevelLimitFallback = reachedLimit && reachedLimitLabels.length === 0;
+  const useProviderLevelLimitFallback =
+    (reachedLimit || limit.spendControlReached === true) && reachedLimitLabels.length === 0;
   const windows = [
     ...windowInputs.map((input) => {
       const windowReachedLimit = hasReachedUsageWindow(input.window);
@@ -855,29 +929,50 @@ export function deriveProviderAccountUsagePresentation(
       formatScopedUsageWindowPresentation(scopedWindow, index, nowMs),
     ),
   ];
-  const spendControlReachedLimit = limit.individualLimit
-    ? hasReachedSpendControlLimit(limit.individualLimit)
-    : false;
   const spendControl = limit.individualLimit
     ? formatSpendControlPresentation(
         limit.individualLimit,
         useProviderLevelLimitFallback || spendControlReachedLimit,
         spendControlReachedLimit ? [] : reachedLimitLabels,
         nowMs,
+        "Monthly",
+        clearedSpendControl,
+      )
+    : limit.spendControlReached === true
+      ? {
+          label: "Monthly",
+          detail: "limit reached",
+          usedPercent: 100,
+          remainingPercent: 0,
+          reachedLimit: true,
+          warning: true,
+        }
+      : undefined;
+  const extraUsage = limit.extraUsage
+    ? formatSpendControlPresentation(
+        limit.extraUsage,
+        limit.extraUsage.reached === true,
+        [],
+        nowMs,
+        "Extra usage",
       )
     : undefined;
-  if (windows.length === 0 && !spendControl && !resetCredits && !tokenUsage) return null;
+  if (windows.length === 0 && !spendControl && !extraUsage && !resetCredits && !tokenUsage) {
+    return null;
+  }
   const externalResets = providerExternalResetsLink(usage);
 
   return {
     label: limit.limitName ?? PROVIDER_USAGE_SOURCE_LABELS[usage.source],
     ...(spendControl ? { spendControl } : {}),
+    ...(extraUsage ? { extraUsage } : {}),
     ...(resetCredits ? { resetCredits } : {}),
     ...(externalResets ? { externalResets } : {}),
     ...(tokenUsage ? { tokenUsage } : {}),
     windows,
     reachedLimit:
       reachedLimit ||
+      spendControlReachedLimit ||
       Boolean(spendControl?.reachedLimit) ||
       windows.some((window) => window.reachedLimit),
   };
@@ -889,7 +984,7 @@ function hasStaleUsageReading(
 ): boolean {
   const limit = usage ? selectProviderUsageLimit(usage) : null;
   if (!limit) return false;
-  return [limit.primary, limit.secondary, ...(limit.scoped ?? [])].some(
+  return [limit.primary, limit.secondary, limit.extraUsage, ...(limit.scoped ?? [])].some(
     (window) => window !== undefined && isUsageReadingStale(window.checkedAt, nowMs),
   );
 }
@@ -987,7 +1082,9 @@ export function deriveProviderAccountUsagePresentationForProvider(
   if (!provider) return presentation;
   const hasNumbers =
     presentation !== null &&
-    (presentation.windows.length > 0 || presentation.spendControl !== undefined);
+    (presentation.windows.length > 0 ||
+      presentation.spendControl !== undefined ||
+      presentation.extraUsage !== undefined);
   const hasStaleReading = hasStaleUsageReading(provider.accountUsage, nowMs);
   const notice =
     deriveClaudeUsageNotice(provider, hasNumbers, hasStaleReading) ??

@@ -28,6 +28,7 @@ const TEST_CONTEXT_WINDOW: ContextWindowSnapshot = {
   durationMs: null,
   compactsAutomatically: false,
   contextCategories: null,
+  threadUsage: null,
   updatedAt: "2026-06-19T12:00:00.000Z",
 };
 
@@ -314,6 +315,86 @@ describe("ContextWindowMeter", () => {
 
       await compactButton.click();
       expect(onCompactContext).toHaveBeenCalledTimes(1);
+    } finally {
+      await screen.unmount();
+    }
+  });
+
+  it("shows Codex per-thread usage estimates behind a collapsed toggle and omits bars on unlimited caps", async () => {
+    const screen = await render(
+      <ContextWindowMeter
+        usage={{
+          ...TEST_CONTEXT_WINDOW,
+          threadUsage: {
+            estimatedUsageCreditsMicros: 2_500_000,
+            estimatedUsageUsdMicros: 45_000,
+            groups: [
+              {
+                model: "gpt-6.2-sol",
+                reasoningEffort: "high",
+                estimatedUsageCreditsMicros: 2_000_000,
+                totalTokens: 60_000,
+              },
+              {
+                model: "gpt-6.1-sol",
+                reasoningEffort: "medium",
+                estimatedUsageCreditsMicros: 500_000,
+                totalTokens: 20_000,
+              },
+            ],
+          },
+        }}
+        accountUsage={{
+          label: "Codex usage",
+          reachedLimit: false,
+          spendControl: {
+            label: "Monthly",
+            detail: "$12.50 used - no cap - resets in 12d",
+            usedPercent: 0,
+            remainingPercent: 100,
+            reachedLimit: false,
+            warning: false,
+            unlimited: true,
+          },
+          windows: [
+            {
+              key: "primary",
+              label: "5h",
+              detail: "24% used - resets in 3h",
+              usedPercent: 24,
+              remainingPercent: 76,
+              reachedLimit: false,
+              warning: false,
+            },
+          ],
+          extraUsage: {
+            label: "Extra usage",
+            detail: "$18.50 used - no cap",
+            usedPercent: 0,
+            remainingPercent: 100,
+            reachedLimit: false,
+            warning: false,
+            unlimited: true,
+          },
+        }}
+      />,
+    );
+
+    try {
+      await page.getByRole("button", { name: /Context window/ }).click();
+
+      await expect.element(page.getByText("Thread usage")).toBeVisible();
+      await expect.element(page.getByText("2.5 credits ⋅ ~$0.045")).toBeVisible();
+      await expect.element(page.getByText("gpt-6.2-sol (high)")).not.toBeInTheDocument();
+
+      // Unlimited monthly + extra usage rows render without a percentage progress bar; only 5h gets a meter.
+      await expect.element(page.getByText("$12.50 used - no cap - resets in 12d")).toBeVisible();
+      await expect.element(page.getByText("$18.50 used - no cap")).toBeVisible();
+      expect(page.getByRole("meter").elements()).toHaveLength(1);
+
+      await page.getByRole("button", { name: "Show thread usage breakdown" }).click();
+      await expect.element(page.getByText("gpt-6.2-sol (high)")).toBeVisible();
+      await expect.element(page.getByText("gpt-6.1-sol (medium)")).toBeVisible();
     } finally {
       await screen.unmount();
     }

@@ -58,6 +58,7 @@ import {
   makePendingCodexProvider,
   mergeCodexAccountUsageRateLimits,
   parseCodexSkillsListResponse,
+  reconcileCodexSnapshotAccountUsage,
 } from "../Layers/CodexProvider.ts";
 import { invalidateCodexAppsCacheForInstance } from "../providerExtensions.ts";
 import { ProviderEventLoggers } from "../Layers/ProviderEventLoggers.ts";
@@ -281,6 +282,7 @@ export const CodexDriver: ProviderDriver<CodexSettings, CodexDriverEnv> = {
         initialSnapshot: (settings) =>
           makePendingCodexProvider(settings, processEnv).pipe(Effect.map(stampIdentity)),
         checkProvider,
+        reconcileSnapshot: reconcileCodexSnapshotAccountUsage,
         // Only the advisory is this enrichment's to write. Account usage and
         // live skills may have been patched since it started from `snapshot`.
         enrichSnapshot: ({ snapshot, updateSnapshot }) =>

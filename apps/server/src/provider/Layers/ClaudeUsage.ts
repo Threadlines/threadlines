@@ -25,6 +25,7 @@ import type {
   ServerProviderAccountUsage,
   ServerProviderAuthCapabilityReason,
   ServerProviderScopedUsageWindow,
+  ServerProviderSpendControlLimit,
   ServerProviderUsageWindow,
 } from "@threadlines/contracts";
 import { createHash } from "node:crypto";
@@ -102,12 +103,35 @@ const ClaudeUsageLimitEntry = Schema.Struct({
             }),
           ),
         ),
-        surface: Schema.optional(Schema.NullOr(Schema.String)),
+        surface: Schema.optional(
+          Schema.NullOr(
+            Schema.Union([
+              Schema.String,
+              Schema.Struct({
+                display_name: Schema.optional(Schema.NullOr(Schema.String)),
+              }),
+            ]),
+          ),
+        ),
       }),
     ),
   ),
 });
 export type ClaudeUsageLimitEntry = typeof ClaudeUsageLimitEntry.Type;
+
+/**
+ * Extra-usage (overage) spend for the billing period, as Claude Code's
+ * `get_usage` reports it. Amounts are in minor units of `currency` (cents for
+ * USD); `is_enabled` is false while extra usage cannot cover sends.
+ */
+const ClaudeExtraUsage = Schema.Struct({
+  is_enabled: Schema.Boolean,
+  monthly_limit: Schema.optional(Schema.NullOr(Schema.Number)),
+  used_credits: Schema.optional(Schema.NullOr(Schema.Number)),
+  utilization: Schema.optional(Schema.NullOr(Schema.Number)),
+  currency: Schema.optional(Schema.NullOr(Schema.String)),
+});
+export type ClaudeExtraUsage = typeof ClaudeExtraUsage.Type;
 
 /**
  * One per-model weekly window as Claude Code reports it beside the raw rows:
@@ -121,14 +145,15 @@ const ClaudeModelScopedWindow = Schema.Struct({
 
 /**
  * The usage endpoint's body, as Claude Code passes it on in `get_usage`'s
- * `rate_limits`: the two main windows, the server's own rows (`limits`), and
- * Claude Code's per-model summary (`model_scoped`).
+ * `rate_limits`: the two main windows, the server's own rows (`limits`),
+ * Claude Code's per-model summary (`model_scoped`), and extra-usage spend.
  */
 const ClaudeOAuthUsageResponse = Schema.Struct({
   five_hour: Schema.optional(Schema.NullOr(ClaudeUsageWindow)),
   seven_day: Schema.optional(Schema.NullOr(ClaudeUsageWindow)),
   limits: Schema.optional(Schema.NullOr(Schema.Array(ClaudeUsageLimitEntry))),
   model_scoped: Schema.optional(Schema.NullOr(Schema.Array(ClaudeModelScopedWindow))),
+  extra_usage: Schema.optional(Schema.NullOr(ClaudeExtraUsage)),
 });
 export type ClaudeOAuthUsageResponse = typeof ClaudeOAuthUsageResponse.Type;
 const decodeClaudeOAuthUsageResponse = Schema.decodeUnknownOption(ClaudeOAuthUsageResponse);
@@ -188,7 +213,11 @@ export function normalizeClaudeScopedUsageWindow(
 ): ServerProviderScopedUsageWindow | undefined {
   if (!entry.scope || typeof entry.percent !== "number") return undefined;
 
-  const scopeLabel = entry.scope.model?.display_name?.trim() || entry.scope.surface?.trim();
+  const surfaceLabel =
+    typeof entry.scope.surface === "string"
+      ? entry.scope.surface.trim()
+      : entry.scope.surface?.display_name?.trim();
+  const scopeLabel = entry.scope.model?.display_name?.trim() || surfaceLabel;
   if (!scopeLabel) return undefined;
 
   const usedPercent = normalizeUsagePercent(entry.percent);
@@ -232,6 +261,69 @@ function claudeScopedUsageWindows(
   });
 }
 
+function formatClaudeCurrencyMinorUnits(
+  minorAmount: number,
+  currencyCode: string | null | undefined,
+): string {
+  const code = currencyCode?.trim().toUpperCase() || "USD";
+  try {
+    const formatter = new Intl.NumberFormat("en-US", {
+      style: "currency",
+      currency: code,
+    });
+    const fractionDigits = formatter.resolvedOptions().maximumFractionDigits ?? 2;
+    const divisor = 10 ** fractionDigits;
+    return formatter.format(minorAmount / divisor);
+  } catch {
+    return `$${(minorAmount / 100).toFixed(2)}`;
+  }
+}
+
+export function normalizeClaudeExtraUsage(
+  extraUsage: ClaudeExtraUsage | null | undefined,
+  checkedAt?: string,
+): ServerProviderSpendControlLimit | undefined {
+  if (!extraUsage?.is_enabled) return undefined;
+
+  const usedMinor =
+    typeof extraUsage.used_credits === "number" &&
+    Number.isFinite(extraUsage.used_credits) &&
+    extraUsage.used_credits >= 0
+      ? extraUsage.used_credits
+      : extraUsage.utilization === 0
+        ? 0
+        : undefined;
+  if (usedMinor === undefined) return undefined;
+
+  const used = formatClaudeCurrencyMinorUnits(usedMinor, extraUsage.currency);
+  const monthlyLimit = extraUsage.monthly_limit;
+  if (monthlyLimit === null || monthlyLimit === undefined) {
+    return {
+      limit: "unlimited",
+      used,
+      remainingPercent: 100,
+      unlimited: true,
+      ...(checkedAt ? { checkedAt } : {}),
+    };
+  }
+  if (!Number.isFinite(monthlyLimit) || monthlyLimit < 0) return undefined;
+
+  const usedPercent =
+    typeof extraUsage.utilization === "number" && Number.isFinite(extraUsage.utilization)
+      ? normalizeUsagePercent(extraUsage.utilization)
+      : monthlyLimit > 0
+        ? normalizeUsagePercent((usedMinor / monthlyLimit) * 100)
+        : 100;
+  const remainingPercent = Math.max(0, 100 - usedPercent);
+  return {
+    limit: formatClaudeCurrencyMinorUnits(monthlyLimit, extraUsage.currency),
+    used,
+    remainingPercent,
+    ...(monthlyLimit === 0 ? { reached: true } : {}),
+    ...(checkedAt ? { checkedAt } : {}),
+  };
+}
+
 export function normalizeClaudeAccountUsage(
   payload: ClaudeOAuthUsageResponse,
   checkedAt: string,
@@ -239,7 +331,8 @@ export function normalizeClaudeAccountUsage(
   const primary = normalizeClaudeUsageWindow(payload.five_hour, FIVE_HOUR_WINDOW_MINS);
   const secondary = normalizeClaudeUsageWindow(payload.seven_day, SEVEN_DAY_WINDOW_MINS);
   const scoped = claudeScopedUsageWindows(payload);
-  if (!primary && !secondary && scoped.length === 0) return undefined;
+  const extraUsage = normalizeClaudeExtraUsage(payload.extra_usage, checkedAt);
+  if (!primary && !secondary && scoped.length === 0 && !extraUsage) return undefined;
 
   // Each window records when it was read, so a reading kept across a failed
   // check can say how old it is.
@@ -255,6 +348,7 @@ export function normalizeClaudeAccountUsage(
         ...(scoped.length > 0
           ? { scoped: scoped.map((window) => ({ ...window, checkedAt })) }
           : {}),
+        ...(extraUsage ? { extraUsage } : {}),
       },
     ],
   };
@@ -315,12 +409,21 @@ export function carryClaudeAccountUsageForward(
     const { resetsAt: _resetsAt, severity: _severity, ...rest } = window;
     return { ...rest, usedPercent: 0, remainingPercent: 100 };
   };
+  const rollExtraUsage = (
+    stored: ServerProviderSpendControlLimit,
+  ): ServerProviderSpendControlLimit => {
+    const extra = stored.checkedAt ? stored : { ...stored, checkedAt: previous.checkedAt };
+    if (!hasUsageWindowReset(extra, nowMs)) return extra;
+    const { resetsAt: _resetsAt, reached: _reached, ...rest } = extra;
+    return extra.unlimited ? rest : { ...rest, remainingPercent: 100 };
+  };
 
   const limits = previous.limits.flatMap((limit) => {
     const hasWindows =
       limit.primary !== undefined ||
       limit.secondary !== undefined ||
-      (limit.scoped?.length ?? 0) > 0;
+      (limit.scoped?.length ?? 0) > 0 ||
+      limit.extraUsage !== undefined;
     if (!hasWindows) return [];
     return [
       {
@@ -328,6 +431,7 @@ export function carryClaudeAccountUsageForward(
         ...(limit.primary ? { primary: rollWindow(limit.primary) } : {}),
         ...(limit.secondary ? { secondary: rollWindow(limit.secondary) } : {}),
         ...(limit.scoped ? { scoped: limit.scoped.map(rollScopedWindow) } : {}),
+        ...(limit.extraUsage ? { extraUsage: rollExtraUsage(limit.extraUsage) } : {}),
       },
     ];
   });
@@ -347,6 +451,54 @@ function isNewerReading(candidate: string | undefined, than: string | undefined)
  * The endpoint still decides which windows exist, so only windows it
  * returned are considered. Returns `fresh` itself when nothing was newer.
  */
+/**
+ * Combine `get_usage`'s measured spend amounts (`fresh`) with live overage
+ * status/reset metadata (`earlier`). `get_usage` carries balances (`used`,
+ * `limit`, `remainingPercent`) but omits live overage rejection/reset fields,
+ * while `rate_limit_event` carries `reached` and `resetsAt` without balances.
+ */
+function mergeClaudeExtraUsage(
+  fresh: ServerProviderSpendControlLimit | undefined,
+  earlier: ServerProviderSpendControlLimit | undefined,
+): { readonly value: ServerProviderSpendControlLimit | undefined; readonly changed: boolean } {
+  if (fresh === undefined || earlier === undefined) {
+    return { value: fresh, changed: false };
+  }
+  const freshCheckedMs = fresh.checkedAt === undefined ? Number.NaN : Date.parse(fresh.checkedAt);
+  const earlierResetMs = usageResetTimeMs(earlier.resetsAt);
+  const earlierResetUnexpired =
+    earlierResetMs !== undefined &&
+    (!Number.isFinite(freshCheckedMs) || freshCheckedMs < earlierResetMs);
+  const earlierIsNewer = isNewerReading(earlier.checkedAt, fresh.checkedAt);
+
+  const nextResetsAt = fresh.resetsAt ?? (earlierResetUnexpired ? earlier.resetsAt : undefined);
+  const sameMeasuredBalance =
+    fresh.limit === earlier.limit &&
+    fresh.used === earlier.used &&
+    fresh.remainingPercent === earlier.remainingPercent &&
+    Boolean(fresh.unlimited) === Boolean(earlier.unlimited);
+  const keepEarlierReached = earlierIsNewer
+    ? earlier.reached
+    : (fresh.reached ??
+      (earlier.reached === true && sameMeasuredBalance && earlierResetUnexpired
+        ? true
+        : undefined));
+  const nextCheckedAt = earlierIsNewer ? earlier.checkedAt : fresh.checkedAt;
+
+  const { reached: _freshReached, ...freshBase } = fresh;
+  const merged: ServerProviderSpendControlLimit = {
+    ...freshBase,
+    ...(nextResetsAt !== undefined ? { resetsAt: nextResetsAt } : {}),
+    ...(keepEarlierReached === true ? { reached: true } : {}),
+    ...(nextCheckedAt !== undefined ? { checkedAt: nextCheckedAt } : {}),
+  };
+  const changed =
+    merged.resetsAt !== fresh.resetsAt ||
+    merged.reached !== fresh.reached ||
+    merged.checkedAt !== fresh.checkedAt;
+  return { value: changed ? merged : fresh, changed };
+}
+
 export function preferNewerClaudeUsageReadings(
   previous: ServerProviderAccountUsage | undefined,
   fresh: ServerProviderAccountUsage | undefined,
@@ -372,6 +524,9 @@ export function preferNewerClaudeUsageReadings(
     };
     const primary = pick(limit.primary, earlier.primary);
     const secondary = pick(limit.secondary, earlier.secondary);
+    const extraMerged = mergeClaudeExtraUsage(limit.extraUsage, earlier.extraUsage);
+    if (extraMerged.changed) changed = true;
+    const extraUsage = extraMerged.value;
     const scoped = limit.scoped?.map(
       (window) =>
         pick(
@@ -383,6 +538,7 @@ export function preferNewerClaudeUsageReadings(
       ...limit,
       ...(primary ? { primary } : {}),
       ...(secondary ? { secondary } : {}),
+      ...(extraUsage ? { extraUsage } : {}),
       ...(scoped ? { scoped } : {}),
     };
   });
@@ -409,6 +565,9 @@ export interface ClaudeRateLimitEventWindow {
 export interface ClaudeRateLimitEventInfo extends ClaudeRateLimitEventWindow {
   readonly rateLimitType?: string | undefined;
   readonly unifiedWindows?: unknown;
+  readonly overageStatus?: string | undefined;
+  readonly overageResetsAt?: number | undefined;
+  readonly limitScope?: string | undefined;
 }
 
 const CLAUDE_RATE_LIMIT_EVENT_WINDOWS: Record<
@@ -495,7 +654,56 @@ export function applyClaudeRateLimitInfoToAccountUsage(
   for (const [rateLimitType, window] of readClaudeRateLimitEventWindows(info)) {
     next = applyClaudeRateLimitWindow(next, rateLimitType, window, checkedAt) ?? next;
   }
+  next = applyClaudeRateLimitOverage(next, info, checkedAt) ?? next;
   return next === current ? undefined : next;
+}
+
+/**
+ * Patch an existing `extraUsage` entry from a live `rate_limit_event`'s
+ * overage status and reset time. Preserves the last measured `remainingPercent`
+ * when toggling `reached` so a subsequent `allowed` event restores the row
+ * instead of leaving it stuck at zero. Pooled team denials (`group_pool`) leave
+ * the member's own extra-usage balance untouched.
+ */
+function applyClaudeRateLimitOverage(
+  current: ServerProviderAccountUsage | undefined,
+  info: ClaudeRateLimitEventInfo,
+  checkedAt: string,
+): ServerProviderAccountUsage | undefined {
+  if (!current || info.limitScope === "group_pool") return undefined;
+
+  const resetsAt = normalizeClaudeUsageResetsAt(info.overageResetsAt);
+  const status = info.overageStatus;
+  const isRejected = status === "rejected";
+  const isAllowed = status === "allowed" || status === "allowed_warning";
+  if (!isRejected && !isAllowed && resetsAt === undefined) return undefined;
+
+  const limitIndex = claudeUsageLimitIndex(current);
+  const existingLimit = current.limits[limitIndex];
+  const existing = existingLimit?.extraUsage;
+  if (!existingLimit || !existing) return undefined;
+
+  const { reached: _prevReached, ...base } = existing;
+  const nextExtraUsage: ServerProviderSpendControlLimit = {
+    ...base,
+    ...(resetsAt !== undefined ? { resetsAt } : {}),
+    ...(isRejected ? { reached: true } : !isAllowed && existing.reached ? { reached: true } : {}),
+    checkedAt,
+  };
+  if (
+    existing.resetsAt === nextExtraUsage.resetsAt &&
+    Boolean(existing.reached) === Boolean(nextExtraUsage.reached) &&
+    !isReadingDueForConfirmation(existing.checkedAt, checkedAt)
+  ) {
+    return undefined;
+  }
+  return {
+    ...current,
+    checkedAt,
+    limits: current.limits.map((limit, index) =>
+      index === limitIndex ? { ...limit, extraUsage: nextExtraUsage } : limit,
+    ),
+  };
 }
 
 function applyClaudeRateLimitWindow(

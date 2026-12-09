@@ -460,6 +460,10 @@ interface ClaudeTurnState {
   apiErrorKind?: SDKAssistantMessageError | undefined;
   /** The plan usage limit Claude refused this turn on, from its rate-limit report. */
   usageLimitRejection?: SDKRateLimitInfo | undefined;
+  /** Shared team spend-pool rejection (`limitScope: "group_pool"`), kept separate from resetting plan windows. */
+  groupPoolRejection?: SDKRateLimitInfo | undefined;
+  /** True when a rate-limit report confirmed extra usage (overage) covers this turn, suppressing personal plan-window text fallbacks. */
+  overageCovered?: boolean | undefined;
 }
 
 /** A thinking block as a reasoning item. With summaries on, Claude streams a
@@ -1835,19 +1839,74 @@ export function isClaudeSharedCallResult(result: SDKResultMessage): boolean {
   );
 }
 
+/** Whether extra usage (overage) is currently covering Claude sends. */
+function isClaudeOverageCovering(info: SDKRateLimitInfo): boolean {
+  return (
+    info.overageStatus === "allowed" ||
+    info.overageStatus === "allowed_warning" ||
+    info.isUsingOverage === true ||
+    info.overageInUse === true
+  );
+}
+
 /**
  * Whether a rate-limit report refuses the plan's ordinary usage for one of its
- * windows (the 5-hour session, a weekly one): rejected, and not carried on by
- * extra usage the account pays for. Spent extra usage has no window to reset.
+ * windows (the 5-hour session, a weekly one): rejected, not a shared group
+ * spend pool, and not carried on by extra usage the account pays for. Spent
+ * extra usage and pooled team caps have no personal plan window to reset.
  */
 function isBlockingClaudeRateLimit(info: SDKRateLimitInfo): boolean {
   return (
     info.status === "rejected" &&
     info.rateLimitType !== undefined &&
     info.rateLimitType !== "overage" &&
-    info.overageStatus !== "allowed" &&
-    info.isUsingOverage !== true
+    info.limitScope !== "group_pool" &&
+    !isClaudeOverageCovering(info)
   );
+}
+
+function isClaudeGroupPoolRejection(info: SDKRateLimitInfo): boolean {
+  return info.status === "rejected" && info.limitScope === "group_pool";
+}
+
+function applyClaudeTurnRateLimitInfo(turnState: ClaudeTurnState, info: SDKRateLimitInfo): void {
+  if (isClaudeGroupPoolRejection(info)) {
+    turnState.groupPoolRejection = info;
+    turnState.usageLimitRejection = undefined;
+    turnState.overageCovered = false;
+    return;
+  }
+  if (isBlockingClaudeRateLimit(info)) {
+    turnState.usageLimitRejection = info;
+    turnState.groupPoolRejection = undefined;
+    turnState.overageCovered = false;
+    return;
+  }
+  if (isClaudeOverageCovering(info)) {
+    turnState.usageLimitRejection = undefined;
+    turnState.groupPoolRejection = undefined;
+    turnState.overageCovered = true;
+    return;
+  }
+  if (info.status !== "rejected") {
+    turnState.usageLimitRejection = undefined;
+    turnState.groupPoolRejection = undefined;
+    turnState.overageCovered = false;
+  }
+}
+
+function withClaudeGroupPoolNote(
+  errorMessage: string | undefined,
+  groupPoolRejection: SDKRateLimitInfo | undefined,
+): string | undefined {
+  if (groupPoolRejection === undefined) return errorMessage;
+  if (!errorMessage) {
+    return "Your team's shared Claude spend pool has been reached.";
+  }
+  if (/\b(group|team)\b.{0,30}\b(pool|budget|limit|cap|spend)\b/i.test(errorMessage)) {
+    return errorMessage;
+  }
+  return `${errorMessage} (This came from your team's shared spend pool, not your personal limit.)`;
 }
 
 /**
@@ -5516,7 +5575,17 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
   const claudeTurnUsageLimit = Effect.fn("claudeTurnUsageLimit")(function* (
     rejection: SDKRateLimitInfo | undefined,
     errorMessage: string | undefined,
+    rejectionContext?: {
+      readonly groupPoolRejection?: SDKRateLimitInfo | undefined;
+      readonly overageCovered?: boolean | undefined;
+    },
   ) {
+    if (
+      rejectionContext?.groupPoolRejection !== undefined ||
+      rejectionContext?.overageCovered === true
+    ) {
+      return undefined;
+    }
     if (rejection === undefined && !isClaudeUsageLimitMessage(errorMessage)) {
       return undefined;
     }
@@ -5548,16 +5617,23 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     // still owed now never came, and must not swallow a later turn's end.
     context.pendingAppendOnlyResults = 0;
     const resultContextWindow = maxClaudeContextWindowFromModelUsage(result?.modelUsage);
-    const providerErrorMessage =
+    const baseErrorMessage =
       status === "failed" && errorMessage
         ? addProviderAuthHint(PROVIDER, errorMessage)
         : errorMessage;
+    const providerErrorMessage =
+      status === "failed"
+        ? withClaudeGroupPoolNote(baseErrorMessage, turnState?.groupPoolRejection)
+        : baseErrorMessage;
     if (resultContextWindow !== undefined) {
       context.lastKnownContextWindow = resultContextWindow;
     }
     const usageLimit =
       status === "failed" && turnState
-        ? yield* claudeTurnUsageLimit(turnState.usageLimitRejection, errorMessage)
+        ? yield* claudeTurnUsageLimit(turnState.usageLimitRejection, errorMessage, {
+            groupPoolRejection: turnState.groupPoolRejection,
+            overageCovered: turnState.overageCovered,
+          })
         : undefined;
 
     // Claude result usage is accumulated processed-token metadata, not the
@@ -7682,14 +7758,16 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         );
         context.turnState.apiErrorKind = message.error;
         const rejection = apiErrorRateLimitInfo(message);
-        if (rejection !== undefined && isBlockingClaudeRateLimit(rejection)) {
-          context.turnState.usageLimitRejection = rejection;
+        if (rejection !== undefined) {
+          applyClaudeTurnRateLimitInfo(context.turnState, rejection);
         }
       } else {
         // Claude carried on, so an earlier API error (or usage limit) did not end the turn.
         context.turnState.apiErrorText = undefined;
         context.turnState.apiErrorKind = undefined;
         context.turnState.usageLimitRejection = undefined;
+        context.turnState.groupPoolRejection = undefined;
+        context.turnState.overageCovered = false;
         yield* backfillAssistantTextBlocksFromSnapshot(context, message);
       }
     }
@@ -8810,11 +8888,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     if (message.type === "rate_limit_event") {
       if (context.turnState) {
         // A later report that lets usage through means the limit passed.
-        context.turnState.usageLimitRejection = isBlockingClaudeRateLimit(message.rate_limit_info)
-          ? message.rate_limit_info
-          : message.rate_limit_info.status === "rejected"
-            ? context.turnState.usageLimitRejection
-            : undefined;
+        applyClaudeTurnRateLimitInfo(context.turnState, message.rate_limit_info);
       }
       yield* offerRuntimeEvent({
         ...base,

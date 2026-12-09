@@ -8,6 +8,8 @@ import {
   formatContextWindowPercentage,
   formatContextWindowTokens,
   formatContextWindowTokensCompact,
+  formatThreadUsageCredits,
+  formatThreadUsageUsd,
 } from "./contextWindow";
 
 function makeActivity(id: string, kind: string, payload: unknown): OrchestrationThreadActivity {
@@ -43,6 +45,7 @@ function makeSnapshot(overrides: Partial<ContextWindowSnapshot> = {}): ContextWi
     durationMs: null,
     compactsAutomatically: false,
     contextCategories: null,
+    threadUsage: null,
     updatedAt: "2026-03-23T00:00:00.000Z",
     ...overrides,
   };
@@ -192,5 +195,46 @@ describe("contextWindow", () => {
 
     expect(snapshot?.usedPercentage).toBeCloseTo(17.13, 2);
     expect(snapshot?.compactsAutomatically).toBe(true);
+  });
+
+  it("parses and formats provider-estimated per-thread usage", () => {
+    const snapshot = deriveLatestContextWindowSnapshot([
+      makeActivity("activity-1", "context-window.updated", {
+        usedTokens: 40_000,
+        maxTokens: 200_000,
+        threadUsage: {
+          estimatedUsageCreditsMicros: 2_500_000,
+          estimatedUsageUsdMicros: 45_000,
+          groups: [
+            {
+              model: "gpt-6.2-sol",
+              reasoningEffort: "high",
+              estimatedUsageCreditsMicros: 2_500_000,
+              totalTokens: 54_000,
+            },
+            { model: "bad-group", estimatedUsageCreditsMicros: -1 },
+          ],
+        },
+      }),
+    ]);
+
+    expect(snapshot?.threadUsage).toEqual({
+      estimatedUsageCreditsMicros: 2_500_000,
+      estimatedUsageUsdMicros: 45_000,
+      groups: [
+        {
+          model: "gpt-6.2-sol",
+          reasoningEffort: "high",
+          estimatedUsageCreditsMicros: 2_500_000,
+          totalTokens: 54_000,
+        },
+      ],
+    });
+    expect(formatThreadUsageCredits(1_000_000)).toBe("1 credit");
+    expect(formatThreadUsageCredits(2_500_000)).toBe("2.5 credits");
+    expect(formatThreadUsageCredits(5_000)).toBe("<0.01 credits");
+    expect(formatThreadUsageUsd(45_000)).toBe("$0.045");
+    expect(formatThreadUsageUsd(1_250_000)).toBe("$1.25");
+    expect(formatThreadUsageUsd(500)).toBe("<$0.001");
   });
 });

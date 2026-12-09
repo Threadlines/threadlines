@@ -20,6 +20,7 @@ import {
   extractClaudeOAuthCredential,
   keepEarlierScopedWindows,
   normalizeClaudeAccountUsage,
+  normalizeClaudeExtraUsage,
   normalizeClaudeScopedUsageWindow,
   normalizeClaudeUsageResetsAt,
   normalizeClaudeUsageWindow,
@@ -29,6 +30,7 @@ import {
   preferNewerClaudeUsageReadings,
   readClaudeStoredSignIn,
 } from "./ClaudeUsage.ts";
+import { usageBreakdownWindow } from "./ClaudeProvider.ts";
 
 const encoder = new TextEncoder();
 
@@ -529,6 +531,13 @@ describe("normalizeClaudeAccountUsage", () => {
             remainingPercent: 91,
             resetsAt: Date.parse("2026-06-12T03:00:00.000Z"),
             windowDurationMins: 10_080,
+            checkedAt,
+          },
+          extraUsage: {
+            limit: "unlimited",
+            used: "$92.02",
+            remainingPercent: 100,
+            unlimited: true,
             checkedAt,
           },
         },
@@ -1162,5 +1171,284 @@ describe("Claude keychain item per account", () => {
     expect(new Set(services)).toEqual(
       new Set([claudeKeychainServiceName({ CLAUDE_CONFIG_DIR: NodePath.resolve("/tmp/work") })]),
     );
+  });
+});
+
+describe("Claude extra_usage, surface object scope, and overage events", () => {
+  const checkedAt = "2026-07-09T00:00:00.000Z";
+
+  it("normalizes extra_usage minor currency units, unlimited caps, and disabled states", () => {
+    expect(
+      normalizeClaudeExtraUsage(
+        {
+          is_enabled: false,
+          monthly_limit: 5000,
+          used_credits: 1250,
+          utilization: 25,
+          currency: "usd",
+        },
+        checkedAt,
+      ),
+    ).toBeUndefined();
+
+    expect(
+      normalizeClaudeExtraUsage(
+        {
+          is_enabled: true,
+          monthly_limit: 5000,
+          used_credits: 1250,
+          utilization: 25,
+          currency: "usd",
+        },
+        checkedAt,
+      ),
+    ).toEqual({
+      limit: "$50.00",
+      used: "$12.50",
+      remainingPercent: 75,
+      checkedAt,
+    });
+
+    expect(
+      normalizeClaudeExtraUsage(
+        {
+          is_enabled: true,
+          monthly_limit: null,
+          used_credits: 1850,
+          utilization: null,
+          currency: "USD",
+        },
+        checkedAt,
+      ),
+    ).toEqual({
+      limit: "unlimited",
+      used: "$18.50",
+      remainingPercent: 100,
+      unlimited: true,
+      checkedAt,
+    });
+
+    // Zero-decimal currency (JPY) divides by 1 instead of 100.
+    expect(
+      normalizeClaudeExtraUsage(
+        {
+          is_enabled: true,
+          monthly_limit: 10000,
+          used_credits: 2500,
+          utilization: null,
+          currency: "JPY",
+        },
+        checkedAt,
+      ),
+    ).toEqual({
+      limit: "¥10,000",
+      used: "¥2,500",
+      remainingPercent: 75,
+      checkedAt,
+    });
+  });
+
+  it("accepts object-shaped scope.surface in limits[] and carries extra_usage through get_usage", () => {
+    expect(
+      normalizeClaudeScopedUsageWindow({
+        group: "weekly",
+        percent: 45,
+        scope: { surface: { display_name: "Claude Code" } },
+      }),
+    ).toEqual({
+      scopeLabel: "Claude Code",
+      usedPercent: 45,
+      remainingPercent: 55,
+      windowDurationMins: 10_080,
+    });
+
+    const check = claudeUsageCheckFromGetUsage(
+      {
+        rate_limits_available: true,
+        rate_limits: {
+          five_hour: { utilization: 100, resets_at: "2026-07-09T05:00:00.000Z" },
+          extra_usage: {
+            is_enabled: true,
+            monthly_limit: 10000,
+            used_credits: 2400,
+            utilization: 24,
+            currency: "USD",
+          },
+        },
+      } as ClaudeGetUsageAnswer,
+      checkedAt,
+    );
+    expect(check._tag).toBe("Fresh");
+    if (check._tag !== "Fresh") return;
+    expect(check.usage.limits[0]?.extraUsage).toEqual({
+      limit: "$100.00",
+      used: "$24.00",
+      remainingPercent: 76,
+      checkedAt,
+    });
+  });
+
+  it("toggles extraUsage reached on live overage events without clobbering remainingPercent, and ignores group_pool", () => {
+    const initial = normalizeClaudeAccountUsage(
+      {
+        five_hour: { utilization: 100, resets_at: "2026-07-09T05:00:00.000Z" },
+        extra_usage: {
+          is_enabled: true,
+          monthly_limit: 5000,
+          used_credits: 1200,
+          utilization: 24,
+          currency: "USD",
+        },
+      },
+      checkedAt,
+    )!;
+
+    // A pooled team denial leaves the member's own extra usage untouched.
+    expect(
+      applyClaudeRateLimitInfoToAccountUsage(
+        initial,
+        {
+          overageStatus: "rejected",
+          overageResetsAt: 1_783_600_000,
+          limitScope: "group_pool",
+        },
+        "2026-07-09T00:01:00.000Z",
+      ),
+    ).toBeUndefined();
+
+    // A member overage rejection marks reached: true while preserving remainingPercent: 76.
+    const rejected = applyClaudeRateLimitInfoToAccountUsage(
+      initial,
+      {
+        overageStatus: "rejected",
+        overageResetsAt: 1_783_600_000,
+      },
+      "2026-07-09T00:02:00.000Z",
+    )!;
+    expect(rejected.limits[0]?.extraUsage).toEqual({
+      limit: "$50.00",
+      used: "$12.00",
+      remainingPercent: 76,
+      resetsAt: 1_783_600_000,
+      reached: true,
+      checkedAt: "2026-07-09T00:02:00.000Z",
+    });
+
+    // Recovery (even with no overageResetsAt) clears reached and restores the preserved 76%.
+    const recovered = applyClaudeRateLimitInfoToAccountUsage(
+      rejected,
+      { overageStatus: "allowed" },
+      "2026-07-09T00:03:00.000Z",
+    )!;
+    expect(recovered.limits[0]?.extraUsage).toEqual({
+      limit: "$50.00",
+      used: "$12.00",
+      remainingPercent: 76,
+      resetsAt: 1_783_600_000,
+      checkedAt: "2026-07-09T00:03:00.000Z",
+    });
+
+    // Carrying forward past reset clears reached and resets remainingPercent; preferNewer keeps newer extraUsage.
+    const carried = carryClaudeAccountUsageForward(rejected, 1_783_600_001 * 1000)!;
+    expect(carried.limits[0]?.extraUsage).toEqual({
+      limit: "$50.00",
+      used: "$12.00",
+      remainingPercent: 100,
+      checkedAt: "2026-07-09T00:02:00.000Z",
+    });
+    const merged = preferNewerClaudeUsageReadings(recovered, initial);
+    expect(merged?.limits[0]?.extraUsage?.checkedAt).toBe("2026-07-09T00:03:00.000Z");
+
+    // Probe with updated dollar amount started before a live rejection keeps
+    // the fresh dollar balance while preserving live reached + resetsAt.
+    const fresherAmounts = normalizeClaudeAccountUsage(
+      {
+        five_hour: { utilization: 100, resets_at: "2026-07-09T05:00:00.000Z" },
+        extra_usage: {
+          is_enabled: true,
+          monthly_limit: 5000,
+          used_credits: 1500,
+          utilization: 30,
+          currency: "USD",
+        },
+      },
+      "2026-07-09T00:01:00.000Z",
+    )!;
+    const probeAfterLiveReject = preferNewerClaudeUsageReadings(rejected, fresherAmounts);
+    expect(probeAfterLiveReject?.limits[0]?.extraUsage).toEqual({
+      limit: "$50.00",
+      used: "$15.00",
+      remainingPercent: 70,
+      resetsAt: 1_783_600_000,
+      reached: true,
+      checkedAt: "2026-07-09T00:02:00.000Z",
+    });
+
+    // Later get_usage with the exact same balance before reset retains live
+    // reached + resetsAt instead of silently clearing the rejection.
+    const laterUnchangedProbe = normalizeClaudeAccountUsage(
+      {
+        five_hour: { utilization: 100, resets_at: "2026-07-09T05:00:00.000Z" },
+        extra_usage: {
+          is_enabled: true,
+          monthly_limit: 5000,
+          used_credits: 1200,
+          utilization: 24,
+          currency: "USD",
+        },
+      },
+      "2026-07-09T00:05:00.000Z",
+    )!;
+    const preservedReject = preferNewerClaudeUsageReadings(rejected, laterUnchangedProbe);
+    expect(preservedReject?.limits[0]?.extraUsage).toEqual({
+      limit: "$50.00",
+      used: "$12.00",
+      remainingPercent: 76,
+      resetsAt: 1_783_600_000,
+      reached: true,
+      checkedAt: "2026-07-09T00:05:00.000Z",
+    });
+  });
+
+  it("maps Claude usage breakdown attribution sources and recommendations", () => {
+    expect(
+      usageBreakdownWindow({
+        request_count: 18,
+        session_count: 4,
+        behaviors: [{ key: "long_context", pct: 64, count: 11 }],
+        agents: [
+          { name: "reviewer", pct: 32 },
+          { name: "  ", pct: 10 },
+        ],
+        skills: [{ name: "council", pct: 18 }],
+        plugins: [{ name: "supabase", pct: 9 }],
+        mcp_servers: [{ name: "threadlines_browser", pct: 15 }],
+        recommendations: [
+          {
+            key: "long_context",
+            pct: 64,
+            title: "Compact long sessions",
+            detail: "Start fresh or run /compact",
+          },
+          { key: "empty", pct: 5, title: "   " },
+        ],
+      }),
+    ).toEqual({
+      requestCount: 18,
+      sessionCount: 4,
+      behaviors: [{ key: "long_context", pct: 64, count: 11 }],
+      agents: [{ name: "reviewer", pct: 32 }],
+      skills: [{ name: "council", pct: 18 }],
+      plugins: [{ name: "supabase", pct: 9 }],
+      mcpServers: [{ name: "threadlines_browser", pct: 15 }],
+      recommendations: [
+        {
+          key: "long_context",
+          pct: 64,
+          title: "Compact long sessions",
+          detail: "Start fresh or run /compact",
+        },
+      ],
+    });
   });
 });
