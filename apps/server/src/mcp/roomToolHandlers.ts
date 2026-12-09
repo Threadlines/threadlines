@@ -440,6 +440,10 @@ export function makeRoomToolHandlers(deps: RoomToolDeps) {
       readonly view: RoomDiffView;
       readonly base?: string | undefined;
       readonly path?: string | undefined;
+      readonly search?: string | undefined;
+      readonly regex?: boolean | undefined;
+      readonly startLine?: number | undefined;
+      readonly endLine?: number | undefined;
     },
   ): Effect.Effect<RoomDiffResult> =>
     Effect.gen(function* () {

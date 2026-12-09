@@ -2161,7 +2161,7 @@ process.stdin.on("end", () => process.exit(0));
     );
   });
 
-  it("leaves the brief out when Codex's config can't be read, and out of a side answer", async () => {
+  it("leaves the brief out when Codex's config can't be read, and passes only the brief on a side answer", async () => {
     await Effect.runPromise(
       Effect.gen(function* () {
         // Codex would drop the user's own instructions for ours.
@@ -2194,7 +2194,72 @@ process.stdin.on("end", () => process.exit(0));
         });
         assert.ok(paramsOf(side.requests, "thread/start") !== undefined);
         assert.equal(paramsOf(side.requests, "config/read"), undefined);
-        assert.equal(paramsOf(side.requests, "thread/start")?.developerInstructions, undefined);
+        assert.equal(paramsOf(side.requests, "thread/start")?.developerInstructions, BRIEF);
+
+        const sideWithoutBrief = yield* startAgainstPeer("own", {
+          threadId: sideSessionKey(
+            ThreadId.make("0f8f5a52-4d0e-4c1b-9d56-1e7c1f9b7a02"),
+            SideTurnId.make("b2c4d6e8-1a3b-4c5d-8e9f-0a1b2c3d4e61"),
+            null,
+          ),
+          serverPort: 0,
+          runtimeMode: "full-access",
+          lockdown: {
+            kind: "review",
+            signIn: () => Effect.succeed({ kind: "apiKey", apiKey: "sk-test" }),
+          },
+        });
+        assert.equal(paramsOf(sideWithoutBrief.requests, "config/read"), undefined);
+        assert.equal(
+          paramsOf(sideWithoutBrief.requests, "thread/start")?.developerInstructions,
+          undefined,
+        );
+
+        const forkedSide = yield* startAgainstPeer("own", {
+          threadId: sideSessionKey(
+            ThreadId.make("0f8f5a52-4d0e-4c1b-9d56-1e7c1f9b7a02"),
+            SideTurnId.make("b2c4d6e8-1a3b-4c5d-8e9f-0a1b2c3d4e62"),
+            null,
+          ),
+          serverPort: 0,
+          runtimeMode: "full-access",
+          projectInstructions: BRIEF,
+          lockdown: {
+            kind: "ask",
+            rolloutPath: "/tmp/copied-rollout.jsonl",
+            sourceProviderThreadId: "thread-parent",
+            signIn: () => Effect.succeed({ kind: "apiKey", apiKey: "sk-test" }),
+          },
+        });
+        assert.equal(paramsOf(forkedSide.requests, "config/read"), undefined);
+        assert.equal(paramsOf(forkedSide.requests, "thread/resume")?.developerInstructions, BRIEF);
+        assert.deepEqual(injectedTexts(forkedSide.requests), [`developer: ${BRIEF}`]);
+        assert.equal(
+          paramsOf(forkedSide.requests, "thread/inject_items")?.threadId,
+          "thread-parent",
+        );
+
+        const forkedSideWithoutBrief = yield* startAgainstPeer("own", {
+          threadId: sideSessionKey(
+            ThreadId.make("0f8f5a52-4d0e-4c1b-9d56-1e7c1f9b7a02"),
+            SideTurnId.make("b2c4d6e8-1a3b-4c5d-8e9f-0a1b2c3d4e63"),
+            null,
+          ),
+          serverPort: 0,
+          runtimeMode: "full-access",
+          lockdown: {
+            kind: "ask",
+            rolloutPath: "/tmp/copied-rollout.jsonl",
+            sourceProviderThreadId: "thread-parent",
+            signIn: () => Effect.succeed({ kind: "apiKey", apiKey: "sk-test" }),
+          },
+        });
+        assert.equal(paramsOf(forkedSideWithoutBrief.requests, "config/read"), undefined);
+        assert.equal(
+          paramsOf(forkedSideWithoutBrief.requests, "thread/resume")?.developerInstructions,
+          undefined,
+        );
+        assert.deepEqual(injectedTexts(forkedSideWithoutBrief.requests), []);
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer), Effect.timeout("20 seconds")),
     );
   });

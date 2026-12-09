@@ -726,6 +726,7 @@ validationLayer("CodexAdapterLive validation", (it) => {
         runtimeMode: "full-access",
         lockdown: "side-review",
         roomTools: true,
+        projectInstructions: "Use vp for repo scripts.",
         forkFrom: { providerThreadId: "reviewer-own-thread" },
       });
 
@@ -734,6 +735,7 @@ validationLayer("CodexAdapterLive validation", (it) => {
       assert.equal(options?.lockdown?.rolloutPath, undefined);
       assert.equal(options?.forkFrom, undefined);
       assert.equal(options?.roomTools, true);
+      assert.equal(options?.projectInstructions, "Use vp for repo scripts.");
       const config = fs.readFileSync(path.join(options!.homePath!, "config.toml"), "utf8");
       assert.ok(config.includes("project_doc_max_bytes = 0"));
       assert.ok(config.includes('enabled_tools = ["room_diff"]'));

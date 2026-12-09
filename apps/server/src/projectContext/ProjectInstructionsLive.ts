@@ -44,8 +44,6 @@ export const makeProjectInstructions = Effect.gen(function* () {
   }) =>
     Effect.gen(function* () {
       const target = parseSessionKey(sessionKey);
-      // A side answer is short, read-only and locked down.
-      if (target.kind === "side") return undefined;
       const thread = Option.getOrUndefined(yield* threads.getById({ threadId: target.threadId }));
       if (thread === undefined || thread.deletedAt !== null) return undefined;
       if (thread.projectId === GENERAL_CHATS_PROJECT_ID) return undefined;
@@ -56,6 +54,13 @@ export const makeProjectInstructions = Effect.gen(function* () {
         yield* projects.getById({ projectId: thread.projectId }),
       );
       if (project === undefined || project.deletedAt !== null) return undefined;
+      if (project.kind === "general-chat") return undefined;
+      if (target.kind === "side") {
+        // Side answers are read-only and have no note tools, so they get only
+        // the user-written project brief and never project notes.
+        const brief = Option.getOrUndefined(yield* briefs.get(thread.projectId));
+        return projectInstructionsText({ projectTitle: project.title, brief: brief?.text ?? "" });
+      }
       const [briefOption, projectNotes, mode] = yield* Effect.all(
         [
           briefs.get(thread.projectId),
