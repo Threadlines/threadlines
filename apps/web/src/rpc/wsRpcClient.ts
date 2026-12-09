@@ -517,6 +517,18 @@ export interface WsRpcClient {
     readonly search: RpcUnaryMethod<typeof WS_METHODS.themeVsCodeSearch>;
     readonly read: RpcUnaryMethod<typeof WS_METHODS.themeVsCodeRead>;
   };
+  /** Mac app and real Chrome control (docs/design/native-computer-use-and-chrome.md), on servers reporting `computerControl`. */
+  readonly computer: {
+    readonly getState: RpcUnaryMethod<typeof WS_METHODS.computerGetState>;
+    readonly subscribeState: RpcStreamMethod<typeof WS_METHODS.subscribeComputerState>;
+    readonly respondApproval: RpcUnaryMethod<typeof WS_METHODS.computerRespondApproval>;
+    readonly refreshApprovalTabs: RpcUnaryMethod<typeof WS_METHODS.computerRefreshApprovalTabs>;
+    readonly pauseGrant: RpcUnaryMethod<typeof WS_METHODS.computerPauseGrant>;
+    readonly stopGrant: RpcUnaryMethod<typeof WS_METHODS.computerStopGrant>;
+    readonly stopAll: RpcUnaryMethod<typeof WS_METHODS.computerStopAll>;
+    readonly updateAppList: RpcUnaryMethod<typeof WS_METHODS.computerUpdateAppList>;
+    readonly disconnectChrome: RpcUnaryMethod<typeof WS_METHODS.computerDisconnectChrome>;
+  };
   /** Simulators and emulators (docs/design/devices.md), on servers reporting `devices`. */
   readonly device: {
     readonly list: RpcUnaryMethod<typeof WS_METHODS.deviceList>;
@@ -1509,6 +1521,28 @@ export function createWsRpcClient(transport: WsTransport): WsRpcClient {
     themeVsCode: {
       search: (input) => transport.request((client) => client[WS_METHODS.themeVsCodeSearch](input)),
       read: (input) => transport.request((client) => client[WS_METHODS.themeVsCodeRead](input)),
+    },
+    computer: {
+      getState: (input) =>
+        transport.request((client) => client[WS_METHODS.computerGetState](input)),
+      subscribeState: (listener, options) =>
+        transport.subscribe((client) => client[WS_METHODS.subscribeComputerState]({}), listener, {
+          ...options,
+          tag: WS_METHODS.subscribeComputerState,
+        }),
+      respondApproval: (input) =>
+        transport.request((client) => client[WS_METHODS.computerRespondApproval](input)),
+      refreshApprovalTabs: (input) =>
+        transport.request((client) => client[WS_METHODS.computerRefreshApprovalTabs](input)),
+      pauseGrant: (input) =>
+        transport.request((client) => client[WS_METHODS.computerPauseGrant](input)),
+      stopGrant: (input) =>
+        transport.request((client) => client[WS_METHODS.computerStopGrant](input)),
+      stopAll: (input) => transport.request((client) => client[WS_METHODS.computerStopAll](input)),
+      updateAppList: (input) =>
+        transport.request((client) => client[WS_METHODS.computerUpdateAppList](input)),
+      disconnectChrome: (input) =>
+        transport.request((client) => client[WS_METHODS.computerDisconnectChrome](input)),
     },
     device: {
       list: (input) => transport.request((client) => client[WS_METHODS.deviceList](input)),

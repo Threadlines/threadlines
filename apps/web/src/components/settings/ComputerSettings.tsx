@@ -1,0 +1,803 @@
+import type {
+  ChromeBrowserId,
+  ChromeBrowserProbeEntry,
+  ComputerControlStatus,
+  ComputerPermissionStatus,
+  ConnectedChromeBrowser,
+  DesktopComputerPrivacyPane,
+  EnvironmentId,
+} from "@threadlines/contracts";
+import { type FormEvent, type ReactNode, useCallback, useEffect, useRef, useState } from "react";
+
+import { isElectron } from "../../env";
+import { isPrimaryEnvironmentOnThisComputer } from "../../environments/primary";
+import { usePrimaryEnvironmentId } from "../../environments/primary/context";
+import { updateSettingsAndPersist, useSettings } from "../../hooks/useSettings";
+import { applySettingsUpdated, getServerConfig } from "../../rpc/serverState";
+import { cn } from "../../lib/utils";
+import {
+  computerErrorText,
+  disconnectChromeControl,
+  refreshComputerState,
+  updateComputerAppList,
+  useComputerControlState,
+  useComputerControlSupported,
+} from "../computer/computerState";
+import { Badge } from "../ui/badge";
+import { Button } from "../ui/button";
+import { copyWithNotice } from "../ui/copyWithNotice";
+import { Input } from "../ui/input";
+import { Spinner } from "../ui/spinner";
+import { Switch } from "../ui/switch";
+import {
+  SETTINGS_GROUP_ROW_CLASS,
+  SettingsGroup,
+  SettingsPageContainer,
+  SettingsPageHeader,
+  SettingsRow,
+  SettingsSection,
+} from "./settingsLayout";
+import { useSettingsPlaceShown } from "./settingsPlaceAvailability";
+
+/** A macOS bundle identifier, as Settings takes one to block. */
+const BUNDLE_ID_PATTERN = /^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$/u;
+
+/** The page every browser's remote debugging switch lives on, in its own scheme. */
+const REMOTE_DEBUGGING_PAGE: Record<ChromeBrowserId, string> = {
+  chrome: "chrome://inspect/#remote-debugging",
+  "chrome-beta": "chrome://inspect/#remote-debugging",
+  "chrome-canary": "chrome://inspect/#remote-debugging",
+  brave: "brave://inspect/#remote-debugging",
+  edge: "edge://inspect/#remote-debugging",
+  custom: "chrome://inspect/#remote-debugging",
+};
+
+const NOTE_CLASS = "px-3.5 py-2.5 text-[12.5px] leading-[18px] text-muted-foreground";
+const SETUP_PROBE_POLL_INTERVAL_MS = 2_500;
+
+function isPendingPermission(status: ComputerPermissionStatus): boolean {
+  return status === "not_granted" || status === "unavailable";
+}
+
+function needsSetupRefresh(state: ComputerControlStatus | null): boolean {
+  if (state === null || !state.desktopBridgeAvailable) return false;
+  const macPending =
+    state.enableComputerUse &&
+    (isPendingPermission(state.accessibility) || isPendingPermission(state.screenRecording));
+  const installedBrowsers = state.chromeBrowsers.filter(
+    (browser) => browser.status !== "not_installed",
+  );
+  const chromePending =
+    state.enableChromeControl &&
+    (state.chromeBrowsers.length === 0 ||
+      (installedBrowsers.length > 0 &&
+        !installedBrowsers.some((browser) => browser.status === "ready")));
+  return macPending || chromePending;
+}
+
+/** What this app can do for the Mac itself: open its privacy panes, and relaunch. */
+function useLocalMacActions() {
+  const bridge = typeof window === "undefined" ? undefined : window.desktopBridge;
+  const local = isElectron && isPrimaryEnvironmentOnThisComputer();
+  return {
+    openPrivacy:
+      local && bridge?.openComputerPrivacySettings !== undefined
+        ? (pane: DesktopComputerPrivacyPane) => bridge.openComputerPrivacySettings!(pane)
+        : null,
+    relaunch: local && bridge?.relaunchApp !== undefined ? () => bridge.relaunchApp!() : null,
+  };
+}
+
+/** The primary computer's control state, followed while mounted, and whether this client may change it. */
+function usePrimaryComputerControl() {
+  const environmentId = usePrimaryEnvironmentId();
+  const supported = useComputerControlSupported(environmentId);
+  const state = useComputerControlState(environmentId, supported);
+  // Controls wait for the computer to say this client may change them.
+  const trusted = state?.trustedClient === true;
+  return { environmentId, state, trusted };
+}
+
+/**
+ * Settings › Computer & Chrome: whether agents can control Mac apps and a tab
+ * in the user's real Chrome, the macOS permissions that takes, and which apps
+ * they may use without asking or never
+ * (docs/design/native-computer-use-and-chrome.md). Always the app's own
+ * computer. Only the desktop app's window and paired phones or tablets may
+ * change it: a browser tab on the Mac could be one an agent controls.
+ */
+export function ComputerSettingsPanel() {
+  const shown = useSettingsPlaceShown();
+  const { environmentId, state, trusted } = usePrimaryComputerControl();
+  const supported = useComputerControlSupported(environmentId);
+  const [checking, setChecking] = useState(false);
+  const [checkError, setCheckError] = useState<string | null>(null);
+  const refreshInFlightRef = useRef(false);
+
+  const runBackgroundRefresh = useCallback(() => {
+    if (!supported || environmentId === null || refreshInFlightRef.current) return;
+    refreshInFlightRef.current = true;
+    refreshComputerState(environmentId)
+      .catch(() => undefined)
+      .finally(() => {
+        refreshInFlightRef.current = false;
+      });
+  }, [environmentId, supported]);
+
+  // Check permissions and Chrome readiness on open and whenever the window regains
+  // focus, so granting access in System Settings or Chrome updates without leaving this page.
+  useEffect(() => {
+    if (!supported || environmentId === null) return;
+    runBackgroundRefresh();
+
+    const onFocus = () => {
+      runBackgroundRefresh();
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        runBackgroundRefresh();
+      }
+    };
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [environmentId, runBackgroundRefresh, supported]);
+
+  // Lightly poll while an enabled capability is still waiting on setup (for example,
+  // when System Settings or Chrome sits side by side without a focus change).
+  const pollingForSetup = supported && environmentId !== null && needsSetupRefresh(state);
+  useEffect(() => {
+    if (!pollingForSetup) return;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") {
+        runBackgroundRefresh();
+      }
+    }, SETUP_PROBE_POLL_INTERVAL_MS);
+    return () => window.clearInterval(timer);
+  }, [pollingForSetup, runBackgroundRefresh]);
+
+  const checkAgain = () => {
+    if (environmentId === null) return;
+    setChecking(true);
+    setCheckError(null);
+    refreshComputerState(environmentId)
+      .catch((cause: unknown) => setCheckError(computerErrorText(cause)))
+      .finally(() => setChecking(false));
+  };
+
+  if (!shown("settings.computer")) {
+    return (
+      <SettingsPageContainer>
+        <SettingsPageHeader section="/settings/computer" />
+        <SettingsGroup>
+          <p className={NOTE_CLASS}>
+            Agents can control apps and Chrome only on a Mac running an up-to-date Threadlines.
+          </p>
+        </SettingsGroup>
+      </SettingsPageContainer>
+    );
+  }
+
+  return (
+    <SettingsPageContainer>
+      <SettingsPageHeader
+        section="/settings/computer"
+        actions={
+          <Button
+            size="xs"
+            variant="ghost"
+            disabled={checking || environmentId === null}
+            onClick={checkAgain}
+          >
+            {checking ? <Spinner className="size-3.5" /> : null}
+            Check again
+          </Button>
+        }
+      />
+      {state?.trustedClient === false ? <UntrustedClientNotice /> : null}
+      {state !== null && !state.desktopBridgeAvailable ? (
+        <SettingsGroup data-testid="computer-settings-no-bridge">
+          <p className={NOTE_CLASS}>
+            {state.helperDetail ??
+              "Agent control needs the Threadlines desktop app running on this Mac."}
+          </p>
+        </SettingsGroup>
+      ) : null}
+      {checkError !== null ? (
+        <p className="px-1 text-[12.5px] text-destructive-foreground" role="alert">
+          {checkError}
+        </p>
+      ) : null}
+      <SettingsSection place="computer.mac">
+        <ControlMacAppsRow />
+        {state !== null && state.enableComputerUse && state.desktopBridgeAvailable ? (
+          <>
+            <PermissionRow
+              title="Accessibility"
+              purpose="Lets agents read and press the controls of apps you approve."
+              status={state.accessibility}
+              pane="accessibility"
+            />
+            <PermissionRow
+              title="Screen Recording"
+              purpose="Lets agents take pictures of the one window they work in."
+              status={state.screenRecording}
+              pane="screen_recording"
+            />
+          </>
+        ) : null}
+      </SettingsSection>
+      <SettingsSection place="computer.chrome">
+        <ControlRealChromeRow />
+        {state !== null && state.enableChromeControl && state.desktopBridgeAvailable ? (
+          <ChromeBrowserRows
+            environmentId={environmentId}
+            browsers={state.chromeBrowsers}
+            connected={state.connectedChromeBrowsers ?? []}
+          />
+        ) : null}
+      </SettingsSection>
+      <AppPermissionsSection environmentId={environmentId} trusted={trusted} />
+    </SettingsPageContainer>
+  );
+}
+
+/** Opened in a browser tab on the Mac: it can look, not change. */
+function UntrustedClientNotice() {
+  return (
+    <SettingsGroup data-testid="computer-settings-untrusted">
+      <p className={NOTE_CLASS}>
+        <span className="font-medium text-foreground">
+          You can't change these from a browser tab.
+        </span>{" "}
+        Open the Threadlines app on this Mac, or Threadlines on a paired phone or tablet. A tab on
+        the Mac could be one an agent controls, so it can't approve or turn on control.
+      </p>
+    </SettingsGroup>
+  );
+}
+
+/** Saves a Computer & Chrome setting, and says why when the computer refuses. */
+function useComputerSettingWrite() {
+  const [error, setError] = useState<string | null>(null);
+  const [pending, setPending] = useState(false);
+  const write = (
+    patch: Parameters<typeof updateSettingsAndPersist>[0],
+    environmentId: EnvironmentId | null,
+  ) => {
+    setPending(true);
+    setError(null);
+    const before = getServerConfig()?.settings;
+    updateSettingsAndPersist(patch)
+      // Turning control on runs the permission and Chrome checks again.
+      .then(() => (environmentId === null ? undefined : refreshComputerState(environmentId)))
+      .catch((cause: unknown) => {
+        // The switch moved before the computer answered: a refusal puts back
+        // what it still has, so a failed Turn off never reads as off.
+        const current = getServerConfig()?.settings;
+        if (before !== undefined && current !== undefined) {
+          applySettingsUpdated({
+            ...current,
+            ...Object.fromEntries(
+              Object.keys(patch).map((key) => [key, before[key as keyof typeof before]]),
+            ),
+          });
+        }
+        setError(computerErrorText(cause));
+      })
+      .finally(() => setPending(false));
+  };
+  return { error, pending, write };
+}
+
+function SettingError({ error }: { readonly error: string | null }) {
+  return error === null ? null : (
+    <span className="text-destructive-foreground" role="alert">
+      {error}
+    </span>
+  );
+}
+
+export function ControlMacAppsRow() {
+  const on = useSettings((settings) => settings.enableComputerUse);
+  const { environmentId, trusted } = usePrimaryComputerControl();
+  const { error, pending, write } = useComputerSettingWrite();
+  return (
+    <SettingsRow
+      place="computer.enableMac"
+      status={error === null ? undefined : <SettingError error={error} />}
+      control={
+        <Switch
+          checked={on}
+          disabled={!trusted || pending}
+          onCheckedChange={(checked) =>
+            write({ enableComputerUse: Boolean(checked) }, environmentId)
+          }
+          aria-label="Control Mac apps"
+        />
+      }
+    />
+  );
+}
+
+export function ControlRealChromeRow() {
+  const on = useSettings((settings) => settings.enableChromeControl);
+  const { environmentId, trusted } = usePrimaryComputerControl();
+  const { error, pending, write } = useComputerSettingWrite();
+  return (
+    <SettingsRow
+      place="computer.enableChrome"
+      status={error === null ? undefined : <SettingError error={error} />}
+      control={
+        <Switch
+          checked={on}
+          disabled={!trusted || pending}
+          onCheckedChange={(checked) =>
+            write({ enableChromeControl: Boolean(checked) }, environmentId)
+          }
+          aria-label="Control real Chrome"
+        />
+      }
+    />
+  );
+}
+
+const PERMISSION_BADGE: Record<
+  ComputerPermissionStatus,
+  { readonly label: string; readonly variant: "success" | "warning" | "outline" }
+> = {
+  ready: { label: "Ready", variant: "success" },
+  not_granted: { label: "Not granted", variant: "warning" },
+  relaunch_required: { label: "Relaunch required", variant: "warning" },
+  restricted: { label: "Restricted", variant: "outline" },
+  unavailable: { label: "Unavailable", variant: "outline" },
+};
+
+/** One macOS permission: what it is for, whether it works, and the one step that fixes it. */
+function PermissionRow({
+  title,
+  purpose,
+  status,
+  pane,
+}: {
+  readonly title: string;
+  readonly purpose: string;
+  readonly status: ComputerPermissionStatus;
+  readonly pane: DesktopComputerPrivacyPane;
+}) {
+  const { openPrivacy, relaunch } = useLocalMacActions();
+  const badge = PERMISSION_BADGE[status];
+  let next: ReactNode = null;
+  let control: ReactNode = null;
+  switch (status) {
+    case "not_granted":
+      next = openPrivacy
+        ? `Turn on Threadlines in System Settings › Privacy & Security › ${title}.`
+        : `On the Mac, turn on Threadlines in System Settings › Privacy & Security › ${title}.`;
+      control = openPrivacy ? (
+        <Button size="xs" variant="outline" onClick={() => void openPrivacy(pane)}>
+          Open System Settings
+        </Button>
+      ) : null;
+      break;
+    case "relaunch_required":
+      next = relaunch
+        ? "macOS turns it on after Threadlines restarts."
+        : "macOS turns it on after Threadlines restarts on the Mac.";
+      control = relaunch ? (
+        <Button size="xs" variant="outline" onClick={() => void relaunch()}>
+          Quit and reopen
+        </Button>
+      ) : null;
+      break;
+    case "restricted":
+      next = "Your organization's Mac settings don't allow it.";
+      break;
+    case "unavailable":
+      next = "The Threadlines desktop app on this Mac checks it.";
+      break;
+    case "ready":
+      break;
+  }
+  return (
+    <SettingsRow
+      title={title}
+      description={purpose}
+      data-computer-permission={pane}
+      data-status={status}
+      status={
+        next !== null || (import.meta.env.DEV && status !== "ready") ? (
+          <span className="space-y-0.5">
+            {next !== null ? <span className="block">{next}</span> : null}
+            {import.meta.env.DEV && status !== "ready" ? (
+              <span className="block">In local development, macOS lists the app as Electron.</span>
+            ) : null}
+          </span>
+        ) : undefined
+      }
+      control={
+        <>
+          <Badge variant={badge.variant} size="default">
+            {badge.label}
+          </Badge>
+          {control}
+        </>
+      }
+    />
+  );
+}
+
+const CHROME_BADGE: Record<
+  ChromeBrowserProbeEntry["status"],
+  { readonly label: string; readonly variant: "success" | "warning" | "outline" }
+> = {
+  ready: { label: "Ready", variant: "success" },
+  toggle_off: { label: "Turn on in browser", variant: "warning" },
+  permission_denied: { label: "Needs folder access", variant: "warning" },
+  invalid_port_file: { label: "Restart browser", variant: "warning" },
+  not_installed: { label: "Not installed", variant: "outline" },
+};
+
+/** Each browser Threadlines looked for, and whether an agent could reach it now. */
+function ChromeBrowserRows({
+  environmentId,
+  browsers,
+  connected,
+}: {
+  readonly environmentId: EnvironmentId | null;
+  readonly browsers: ReadonlyArray<ChromeBrowserProbeEntry>;
+  readonly connected: ReadonlyArray<ConnectedChromeBrowser>;
+}) {
+  const { openPrivacy } = useLocalMacActions();
+  const connectedIds = new Set(connected.map((browser) => browser.id));
+  // A connection the checks didn't list (a custom browser) still gets its row and Disconnect.
+  const unlisted = connected.filter(
+    (browser) => !browsers.some((probed) => probed.id === browser.id),
+  );
+  if (browsers.length === 0 && unlisted.length === 0) {
+    return <p className={cn(SETTINGS_GROUP_ROW_CLASS, NOTE_CLASS)}>Looking for browsers…</p>;
+  }
+  const installed = browsers.filter((browser) => browser.status !== "not_installed");
+  const missing = browsers.filter(
+    (browser) => browser.status === "not_installed" && !connectedIds.has(browser.id),
+  );
+  return (
+    <>
+      {unlisted.map((browser) => (
+        <ConnectedBrowserRow key={browser.id} environmentId={environmentId} browser={browser} />
+      ))}
+      {installed.map((browser) => {
+        if (connectedIds.has(browser.id)) {
+          return (
+            <ConnectedBrowserRow key={browser.id} environmentId={environmentId} browser={browser} />
+          );
+        }
+        const badge = CHROME_BADGE[browser.status];
+        const page = REMOTE_DEBUGGING_PAGE[browser.id];
+        let description: string;
+        let control: ReactNode = null;
+        switch (browser.status) {
+          case "ready":
+            description = `Remote debugging is on. When an agent connects, ${browser.label} asks you to allow remote debugging without naming Threadlines. Click Allow there, then pick the tab in Threadlines.`;
+            break;
+          case "toggle_off":
+            description = `Open ${page} in ${browser.label} and turn on remote debugging.`;
+            control = (
+              <Button
+                size="xs"
+                variant="outline"
+                onClick={() => void copyWithNotice(page, "address")}
+              >
+                Copy address
+              </Button>
+            );
+            break;
+          case "permission_denied":
+            description = openPrivacy
+              ? `macOS kept Threadlines from reading ${browser.label}'s folder. Allow it under Files & Folders.`
+              : `macOS kept Threadlines from reading ${browser.label}'s folder. Allow it under Files & Folders on the Mac.`;
+            control = openPrivacy ? (
+              <Button
+                size="xs"
+                variant="outline"
+                onClick={() => void openPrivacy("files_and_folders")}
+              >
+                Open System Settings
+              </Button>
+            ) : null;
+            break;
+          default:
+            description = `${browser.label} left an old connection file. Quit and reopen ${browser.label}.`;
+            break;
+        }
+        return (
+          <SettingsRow
+            key={browser.id}
+            title={browser.label}
+            description={description}
+            data-chrome-browser={browser.id}
+            data-status={browser.status}
+            status={
+              browser.detail ? <span className="break-words">{browser.detail}</span> : undefined
+            }
+            control={
+              <>
+                <Badge variant={badge.variant} size="default">
+                  {badge.label}
+                </Badge>
+                {control}
+              </>
+            }
+          />
+        );
+      })}
+      {installed.length === 0 && unlisted.length === 0 ? (
+        <p className={cn(SETTINGS_GROUP_ROW_CLASS, NOTE_CLASS)}>
+          No Chrome, Brave or Edge on this Mac.
+        </p>
+      ) : missing.length > 0 ? (
+        <p className={cn(SETTINGS_GROUP_ROW_CLASS, NOTE_CLASS)} data-testid="chrome-not-installed">
+          Not installed: {missing.map((browser) => browser.label).join(", ")}
+        </p>
+      ) : null}
+    </>
+  );
+}
+
+/**
+ * A browser Threadlines holds a connection to: Connected, and Disconnect,
+ * which closes it and ends any tab shared through it. Open to any client,
+ * like Stop: closing never needs trust.
+ */
+function ConnectedBrowserRow({
+  environmentId,
+  browser,
+}: {
+  readonly environmentId: EnvironmentId | null;
+  readonly browser: ConnectedChromeBrowser;
+}) {
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const disconnect = () => {
+    if (environmentId === null) return;
+    setPending(true);
+    setError(null);
+    disconnectChromeControl(environmentId, browser.id)
+      // The row turns back into the browser's readiness once the computer says it closed.
+      .catch((cause: unknown) => setError(computerErrorText(cause)))
+      .finally(() => setPending(false));
+  };
+  return (
+    <SettingsRow
+      title={browser.label}
+      description={`Threadlines stays connected for 15 minutes after a task ends, so ${browser.label} doesn't ask again. No tab is shared until you pick one. Disconnect, Stop all, turning this off, sleep or quitting closes it.`}
+      data-chrome-browser={browser.id}
+      data-status="connected"
+      status={error === null ? undefined : <SettingError error={error} />}
+      control={
+        <>
+          <Badge variant="success" size="default">
+            Connected
+          </Badge>
+          <Button
+            size="xs"
+            variant="outline"
+            disabled={pending || environmentId === null}
+            onClick={disconnect}
+          >
+            {pending ? <Spinner className="size-3.5" /> : null}
+            Disconnect
+          </Button>
+        </>
+      }
+    />
+  );
+}
+
+/** Always allowed and blocked apps, by bundle identifier. */
+type AppListError =
+  | { readonly target: "add_blocked"; readonly message: string }
+  | {
+      readonly target: "row";
+      readonly list: "always_allowed" | "blocked";
+      readonly bundleId: string;
+      readonly message: string;
+    };
+
+function AppPermissionsSection({
+  environmentId,
+  trusted,
+}: {
+  readonly environmentId: EnvironmentId | null;
+  readonly trusted: boolean;
+}) {
+  const allowed = useSettings((settings) => settings.computerAlwaysAllowedApps);
+  const blocked = useSettings((settings) => settings.computerBlockedApps);
+  const [error, setError] = useState<AppListError | null>(null);
+  const [pending, setPending] = useState(false);
+  const [draft, setDraft] = useState("");
+  const [draftError, setDraftError] = useState<string | null>(null);
+
+  const mutateList = (input: {
+    readonly list: "always_allowed" | "blocked";
+    readonly operation: "add" | "remove";
+    readonly bundleId: string;
+    readonly onAccepted?: () => void;
+  }) => {
+    if (environmentId === null) return;
+    const settingsBefore = getServerConfig()?.settings;
+    setPending(true);
+    setError(null);
+    updateComputerAppList(environmentId, {
+      list: input.list,
+      operation: input.operation,
+      bundleId: input.bundleId,
+    })
+      .then((next) => {
+        const current = getServerConfig()?.settings;
+        // Skip applying the RPC snapshot if a newer server settingsUpdated push
+        // already landed while this request was in flight.
+        if (current !== undefined && current === settingsBefore) {
+          applySettingsUpdated({
+            ...current,
+            computerAlwaysAllowedApps: next.computerAlwaysAllowedApps,
+            computerBlockedApps: next.computerBlockedApps,
+          });
+        }
+        input.onAccepted?.();
+      })
+      .catch((cause: unknown) => {
+        const message = computerErrorText(cause);
+        setError(
+          input.operation === "add" && input.list === "blocked"
+            ? { target: "add_blocked", message }
+            : { target: "row", list: input.list, bundleId: input.bundleId, message },
+        );
+      })
+      .finally(() => setPending(false));
+  };
+
+  const block = (event: FormEvent) => {
+    event.preventDefault();
+    const bundleId = draft.trim();
+    if (!BUNDLE_ID_PATTERN.test(bundleId)) {
+      setDraftError("Enter a bundle ID, like com.example.App.");
+      return;
+    }
+    setDraftError(null);
+    mutateList({
+      list: "blocked",
+      operation: "add",
+      bundleId,
+      onAccepted: () => setDraft(""),
+    });
+  };
+
+  const blockedHeaderError = draftError ?? (error?.target === "add_blocked" ? error.message : null);
+
+  return (
+    <SettingsSection place="computer.apps" bare>
+      <div className="flex flex-col gap-3">
+        <SettingsGroup data-testid="computer-always-allowed">
+          <SettingsRow place="computer.alwaysAllowed" />
+          {allowed.map((bundleId) => (
+            <BundleRow
+              key={bundleId}
+              bundleId={bundleId}
+              disabled={!trusted || pending || environmentId === null}
+              error={
+                error?.target === "row" &&
+                error.list === "always_allowed" &&
+                error.bundleId === bundleId
+                  ? error.message
+                  : null
+              }
+              onRemove={() =>
+                mutateList({
+                  list: "always_allowed",
+                  operation: "remove",
+                  bundleId,
+                })
+              }
+            />
+          ))}
+        </SettingsGroup>
+        <SettingsGroup data-testid="computer-blocked">
+          <SettingsRow
+            place="computer.blocked"
+            status={
+              blockedHeaderError !== null ? <SettingError error={blockedHeaderError} /> : undefined
+            }
+            control={
+              <form className="flex w-full items-center gap-2 sm:w-auto" onSubmit={block}>
+                <Input
+                  size="sm"
+                  className="sm:w-52"
+                  placeholder="com.example.App"
+                  aria-label="Bundle ID to block"
+                  value={draft}
+                  disabled={!trusted}
+                  onChange={(event) => {
+                    setDraft(event.target.value);
+                    if (draftError !== null) setDraftError(null);
+                  }}
+                />
+                <Button
+                  size="xs"
+                  variant="outline"
+                  type="submit"
+                  disabled={
+                    !trusted || pending || environmentId === null || draft.trim().length === 0
+                  }
+                >
+                  Block
+                </Button>
+              </form>
+            }
+          />
+          {blocked.map((bundleId) => (
+            <BundleRow
+              key={bundleId}
+              bundleId={bundleId}
+              disabled={!trusted || pending || environmentId === null}
+              error={
+                error?.target === "row" && error.list === "blocked" && error.bundleId === bundleId
+                  ? error.message
+                  : null
+              }
+              onRemove={() =>
+                mutateList({
+                  list: "blocked",
+                  operation: "remove",
+                  bundleId,
+                })
+              }
+            />
+          ))}
+          <p className={cn(SETTINGS_GROUP_ROW_CLASS, NOTE_CLASS)}>
+            Password managers, Keychain Access, System Settings and Threadlines are always blocked.
+            Browsers can't be always allowed: agents use one Chrome tab you pick instead.
+          </p>
+        </SettingsGroup>
+      </div>
+    </SettingsSection>
+  );
+}
+
+function BundleRow({
+  bundleId,
+  disabled,
+  error,
+  onRemove,
+}: {
+  readonly bundleId: string;
+  readonly disabled: boolean;
+  readonly error: string | null;
+  readonly onRemove: () => void;
+}) {
+  return (
+    <div
+      data-bundle-id={bundleId}
+      className={cn(SETTINGS_GROUP_ROW_CLASS, "flex flex-col gap-1 px-3.5 py-2")}
+    >
+      <div className="flex min-w-0 items-center gap-3">
+        <span className="min-w-0 flex-1 truncate font-mono text-[12.5px] text-foreground">
+          {bundleId}
+        </span>
+        <Button
+          size="xs"
+          variant="destructive-outline"
+          disabled={disabled}
+          aria-label={`Remove ${bundleId}`}
+          onClick={onRemove}
+        >
+          Remove
+        </Button>
+      </div>
+      {error !== null ? <SettingError error={error} /> : null}
+    </div>
+  );
+}

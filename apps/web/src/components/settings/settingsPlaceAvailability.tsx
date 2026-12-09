@@ -85,6 +85,8 @@ export interface PlaceSignals {
   readonly customWorktreesDirectory: boolean;
   /** This computer's server has devices (capability `devices`). */
   readonly devices: boolean;
+  /** This computer is a Mac whose server offers Mac app and Chrome control (capability `computerControl`). */
+  readonly computerControl: boolean;
   /** At least one Claude Code instance is turned on. */
   readonly claudeEnabled: boolean;
   /** At least one Codex instance is turned on. */
@@ -143,6 +145,15 @@ const SHOWN_WHEN: Partial<Record<SettingsPlaceSearchId, (signals: PlaceSignals) 
   "devices.enable": (s) => !s.phone && s.devices,
   "devices.agentAccess": (s) => !s.phone && s.devices,
   "devices.tools": (s) => !s.phone && s.devices,
+  // A paired phone may change these too, so the page shows there; only Macs have it.
+  "settings.computer": (s) => s.computerControl,
+  "computer.mac": (s) => s.computerControl,
+  "computer.enableMac": (s) => s.computerControl,
+  "computer.chrome": (s) => s.computerControl,
+  "computer.enableChrome": (s) => s.computerControl,
+  "computer.apps": (s) => s.computerControl,
+  "computer.alwaysAllowed": (s) => s.computerControl,
+  "computer.blocked": (s) => s.computerControl,
   // Providers › Suggestions: only providers the user currently has turned on.
   "providers.suggestions": (s) => s.claudeEnabled || s.codexEnabled || s.antigravityEnabled,
   "providers.claudeSuggestions": (s) => s.claudeEnabled,
@@ -170,6 +181,7 @@ const STATIC_SIGNALS: PlaceSignals = {
   projectContext: true,
   customWorktreesDirectory: true,
   devices: true,
+  computerControl: true,
   claudeEnabled: true,
   codexEnabled: true,
   antigravityEnabled: true,
@@ -250,11 +262,14 @@ function usePlaceSignals(phone: boolean, host: SettingsSearchHost): PlaceSignals
     isElectron && !phone && role === "owner" && host.searchActive,
     host.searchSession,
   );
-  const primaryCapabilities = usePrimaryEnvironmentDescriptor()?.capabilities;
+  const primaryDescriptor = usePrimaryEnvironmentDescriptor();
+  const primaryCapabilities = primaryDescriptor?.capabilities;
   const outsideAgents = primaryCapabilities?.outsideAgents === true;
   const projectContext = primaryCapabilities?.projectContext === true;
   const customWorktreesDirectory = primaryCapabilities?.customWorktreesDirectory === true;
   const devices = primaryCapabilities?.devices === true;
+  const computerControl =
+    primaryCapabilities?.computerControl === true && primaryDescriptor?.platform.os === "darwin";
   const alertsSupport = pushAlertsSupport();
   const alertsShown = alertsSupport !== "unsupported" && alertComputers > 0;
   const canSetBackground = background !== null && canSetDesktopBackgroundOptions();
@@ -279,6 +294,7 @@ function usePlaceSignals(phone: boolean, host: SettingsSearchHost): PlaceSignals
       projectContext,
       customWorktreesDirectory,
       devices,
+      computerControl,
       claudeEnabled,
       codexEnabled,
       antigravityEnabled,
@@ -294,6 +310,7 @@ function usePlaceSignals(phone: boolean, host: SettingsSearchHost): PlaceSignals
       canSetBackground,
       claudeEnabled,
       codexEnabled,
+      computerControl,
       customWorktreesDirectory,
       desktopReach,
       devices,

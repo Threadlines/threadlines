@@ -9,12 +9,14 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
+import * as Semaphore from "effect/Semaphore";
 import type * as Electron from "electron";
 
 import * as DesktopAssets from "../app/DesktopAssets.ts";
 import * as DesktopState from "../app/DesktopState.ts";
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 import * as DesktopObservability from "../app/DesktopObservability.ts";
+import * as DesktopControlServer from "../computerUse/DesktopControlServer.ts";
 import * as ElectronApp from "../electron/ElectronApp.ts";
 import * as ElectronTray from "../electron/ElectronTray.ts";
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
@@ -25,6 +27,8 @@ const THREAD_COUNT_DISPLAY_MAX = 99;
 const MACOS_TRAY_TITLE_OPTIONS = { fontType: "monospacedDigit" } as const;
 const MACOS_TRAY_MENU_THREAD_LIMIT = 5;
 const MACOS_TRAY_MENU_TITLE_MAX_LENGTH = 44;
+export const STOP_COMPUTER_CONTROL_MENU_LABEL = "Stop agent computer control";
+export const TRAY_STOP_COMPUTER_CONTROL_REASON = "TRAY_STOP";
 
 export interface DesktopStatusIndicatorShape {
   readonly configure: Effect.Effect<void>;
@@ -33,6 +37,8 @@ export interface DesktopStatusIndicatorShape {
    * Windows and Linux: a tray icon while the app keeps running in the
    * background ("Keep running in the background"), so a hidden window can
    * be shown again and the app quit. macOS always has its menu bar item.
+   * While agents control apps or browser tabs the tray shows anyway, so its
+   * Stop item stays in reach.
    */
   readonly setBackgroundTray: (enabled: boolean) => Effect.Effect<void>;
 }
@@ -163,6 +169,22 @@ function resolveStatusMenuSublabel(input: DesktopTaskbarStatusInput): string {
   }
 }
 
+function hasActiveComputerControl(control: DesktopControlServer.ActiveComputerControl): boolean {
+  return control.apps > 0 || control.browserTabs > 0;
+}
+
+/** "Agents control 1 app", "Agents control 2 apps and 1 browser tab". */
+export function describeActiveComputerControl(
+  control: DesktopControlServer.ActiveComputerControl,
+): string {
+  const parts: string[] = [];
+  if (control.apps > 0) parts.push(control.apps === 1 ? "1 app" : `${control.apps} apps`);
+  if (control.browserTabs > 0) {
+    parts.push(control.browserTabs === 1 ? "1 browser tab" : `${control.browserTabs} browser tabs`);
+  }
+  return `Agents control ${parts.join(" and ")}`;
+}
+
 function createDefaultStatus(): DesktopTaskbarStatusInput {
   return { status: "idle", description: "No active agent sessions" };
 }
@@ -196,6 +218,8 @@ const make = Effect.gen(function* () {
   const environment = yield* DesktopEnvironment.DesktopEnvironment;
   const state = yield* DesktopState.DesktopState;
   const assets = yield* DesktopAssets.DesktopAssets;
+  // Built beneath this service in the app; absent in tests that leave it out.
+  const controlServer = yield* Effect.serviceOption(DesktopControlServer.DesktopControlServer);
   const context = yield* Effect.context<DesktopStatusIndicatorRuntimeServices>();
   const runPromise = Effect.runPromiseWith(context);
   const appName = environment.displayName;
@@ -215,6 +239,11 @@ const make = Effect.gen(function* () {
   // (e.g. thread titles or terminal counts) change.
   const windowsAppliedTaskbarKey = new WeakMap<Electron.BrowserWindow, string>();
   let nonMacTrayRenderKey: string | null = null;
+  let backgroundTrayEnabled = false;
+  let activeComputerControl = DesktopControlServer.NO_ACTIVE_COMPUTER_CONTROL;
+  // The listener and the background setting both create or remove the
+  // Windows and Linux tray; one at a time, so neither makes a second icon.
+  const nonMacTrayLock = yield* Semaphore.make(1);
 
   const runTrayEffect = <E>(
     action: string,
@@ -448,9 +477,29 @@ const make = Effect.gen(function* () {
     return [...items, { type: "separator" }];
   };
 
+  const buildComputerControlMenuItems = (): Electron.MenuItemConstructorOptions[] => {
+    if (Option.isNone(controlServer) || !hasActiveComputerControl(activeComputerControl)) {
+      return [];
+    }
+    const server = controlServer.value;
+    return [
+      { label: describeActiveComputerControl(activeComputerControl), enabled: false },
+      {
+        label: STOP_COMPUTER_CONTROL_MENU_LABEL,
+        click: () =>
+          runTrayEffect(
+            "stop-computer-control",
+            server.stopAll(TRAY_STOP_COMPUTER_CONTROL_REASON).pipe(Effect.asVoid),
+          ),
+      },
+      { type: "separator" },
+    ];
+  };
+
   const buildTrayMenuTemplate = (
     status: DesktopTaskbarStatusInput,
   ): Electron.MenuItemConstructorOptions[] => [
+    ...buildComputerControlMenuItems(),
     {
       label: resolveStatusMenuLabel(status),
       sublabel: resolveStatusMenuSublabel(status),
@@ -532,6 +581,9 @@ const make = Effect.gen(function* () {
         resolveStatusMenuLabel(currentStatus),
         resolveStatusMenuSublabel(currentStatus) ?? "",
         resolveStatusDescription(currentStatus) ?? "",
+        hasActiveComputerControl(activeComputerControl)
+          ? describeActiveComputerControl(activeComputerControl)
+          : "",
       ].join("\0");
       if (nonMacTrayRenderKey === nextKey) {
         return;
@@ -553,10 +605,9 @@ const make = Effect.gen(function* () {
     });
   });
 
-  const setBackgroundTray = Effect.fn("desktop.status.setBackgroundTray")(function* (
-    enabled: boolean,
-  ) {
+  const syncNonMacTray = Effect.fn("desktop.status.syncNonMacTray")(function* () {
     if (environment.platform === "darwin") return;
+    const enabled = backgroundTrayEnabled || hasActiveComputerControl(activeComputerControl);
     if (!enabled) {
       if (tray !== null) {
         const current = tray;
@@ -591,6 +642,21 @@ const make = Effect.gen(function* () {
         ),
       ),
     );
+    yield* updateTray();
+  });
+
+  const setBackgroundTray = Effect.fn("desktop.status.setBackgroundTray")(function* (
+    enabled: boolean,
+  ) {
+    if (environment.platform === "darwin") return;
+    backgroundTrayEnabled = enabled;
+    yield* nonMacTrayLock.withPermit(syncNonMacTray());
+  });
+
+  const syncComputerControl = Effect.gen(function* () {
+    if (environment.platform !== "darwin") {
+      yield* nonMacTrayLock.withPermit(syncNonMacTray());
+    }
     yield* updateTray();
   });
 
@@ -753,6 +819,13 @@ const make = Effect.gen(function* () {
     tray = yield* electronTray.create(trayImages.value.idle);
     yield* updateTray();
   }).pipe(Effect.withSpan("desktop.status.configure"));
+
+  if (Option.isSome(controlServer)) {
+    yield* controlServer.value.subscribeActiveControl((control) => {
+      activeComputerControl = control;
+      runTrayEffect("computer-control-changed", syncComputerControl);
+    });
+  }
 
   return DesktopStatusIndicator.of({
     configure,

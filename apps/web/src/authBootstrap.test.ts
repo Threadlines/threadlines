@@ -594,6 +594,66 @@ describe("resolveInitialServerAuthGateState", () => {
       await expect(ensureDesktopSession()).resolves.toBe("renewed");
     });
 
+    it("upgrades a local dev browser fallback session to desktop-bootstrap when a desktop token is present", async () => {
+      const devFallbackSession = {
+        authenticated: true,
+        auth,
+        role: "owner",
+        subject: "loopback-browser-dev",
+        sessionMethod: "browser-session-cookie",
+        expiresAt: signedIn.expiresAt,
+      };
+      const desktopSignedIn = {
+        ...signedIn,
+        role: "owner",
+        subject: "desktop-bootstrap",
+      };
+      const fetchMock = vi
+        .fn<typeof fetch>()
+        .mockResolvedValueOnce(sessionResponse(devFallbackSession))
+        .mockResolvedValueOnce(jsonResponse({ authenticated: true, expiresAt: signedIn.expiresAt }))
+        .mockResolvedValueOnce(sessionResponse(desktopSignedIn));
+      vi.stubGlobal("fetch", fetchMock);
+      installDesktopWindow();
+
+      const { resolveInitialServerAuthGateState } = await import("./environments/primary");
+
+      await expect(resolveInitialServerAuthGateState()).resolves.toEqual({
+        status: "authenticated",
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+      expect(fetchMock.mock.calls[1]?.[0]).toBe("http://localhost:3773/api/auth/bootstrap");
+    });
+
+    it("upgrades a local dev browser fallback session in ensureDesktopSession", async () => {
+      const devFallbackSession = {
+        authenticated: true,
+        auth,
+        role: "owner",
+        subject: "loopback-browser-dev",
+        sessionMethod: "browser-session-cookie",
+        expiresAt: signedIn.expiresAt,
+      };
+      const desktopSignedIn = {
+        ...signedIn,
+        role: "owner",
+        subject: "desktop-bootstrap",
+      };
+      const fetchMock = vi
+        .fn<typeof fetch>()
+        .mockResolvedValueOnce(sessionResponse(devFallbackSession))
+        .mockResolvedValueOnce(jsonResponse({ authenticated: true, expiresAt: signedIn.expiresAt }))
+        .mockResolvedValueOnce(sessionResponse(desktopSignedIn));
+      vi.stubGlobal("fetch", fetchMock);
+      installDesktopWindow();
+
+      const { ensureDesktopSession } = await import("./environments/primary");
+
+      await expect(ensureDesktopSession()).resolves.toBe("renewed");
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+      expect(fetchMock.mock.calls[1]?.[0]).toBe("http://localhost:3773/api/auth/bootstrap");
+    });
+
     it("has nothing to sign in with in a browser, which was paired instead", async () => {
       const fetchMock = vi.fn<typeof fetch>();
       vi.stubGlobal("fetch", fetchMock);

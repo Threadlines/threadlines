@@ -28,6 +28,7 @@ import { Tool } from "effect/ai";
 
 import { BrowserScreenshotToolkit, BrowserStandardToolkit } from "../../mcp/browserTools.ts";
 import { AskUserToRunTool } from "../../mcp/commandTools.ts";
+import { COMPUTER_TOOLS } from "../../mcp/computerTools.ts";
 import { measureDeferredDispatchPairBytes } from "../../mcp/deferredToolDispatch.ts";
 import { DEVICE_TOOLS } from "../../mcp/deviceTools.ts";
 import { RoomEndpointToolkit } from "../../mcp/McpRoomServer.ts";
@@ -85,6 +86,7 @@ let cachedToolBytes: Readonly<{
   pagesCompact: { readonly bytes: number; readonly count: number };
   commands: { readonly bytes: number; readonly count: number };
   device: { readonly bytes: number; readonly count: number };
+  computer: { readonly bytes: number; readonly count: number };
   roomTools: ReadonlyArray<{
     readonly name: string;
     readonly bytes: number;
@@ -127,6 +129,7 @@ function threadlinesToolBytesTable() {
     },
     commands: sumToolkit([AskUserToRunTool]),
     device: sumToolkit(DEVICE_TOOLS),
+    computer: sumToolkit(COMPUTER_TOOLS),
     roomTools,
   };
   return cachedToolBytes;
@@ -156,6 +159,10 @@ export function measureThreadlinesEagerMcpTools(settings: ServerSettings | undef
   if (settings?.enableDevices === true && settings.agentDeviceAccess === true) {
     bytes += table.device.bytes;
     count += table.device.count;
+  }
+  if (settings?.enableComputerUse === true || settings?.enableChromeControl === true) {
+    bytes += table.computer.bytes;
+    count += table.computer.count;
   }
 
   const invitesOn = settings ? agentInvitesMode(settings) !== "off" : true;

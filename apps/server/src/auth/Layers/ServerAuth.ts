@@ -299,6 +299,7 @@ export const makeServerAuth = Effect.gen(function* () {
             authenticated: true,
             auth: descriptor,
             role: session.role,
+            subject: session.subject,
             sessionMethod: session.method,
             ...(session.expiresAt ? { expiresAt: DateTime.toUtc(session.expiresAt) } : {}),
           }) satisfies AuthSessionState,

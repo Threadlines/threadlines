@@ -14,6 +14,7 @@ import * as DesktopConfig from "../app/DesktopConfig.ts";
 import * as DesktopAssets from "../app/DesktopAssets.ts";
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 import * as DesktopState from "../app/DesktopState.ts";
+import * as DesktopControlServer from "../computerUse/DesktopControlServer.ts";
 import * as ElectronApp from "../electron/ElectronApp.ts";
 import * as ElectronTray from "../electron/ElectronTray.ts";
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
@@ -58,6 +59,7 @@ interface TrayCalls {
   readonly createImages: (readonly ElectronTray.TrayImageRepresentation[])[];
   readonly createTemplateImages: (readonly ElectronTray.TrayImageRepresentation[])[];
   readonly images: Electron.NativeImage[];
+  readonly lifecycle: Array<"create" | "destroy">;
   readonly titles: string[];
   readonly tooltips: string[];
 }
@@ -107,15 +109,21 @@ const makeElectronTrayLayer = (calls: TrayCalls) =>
         calls.createTemplateImages.push(representations);
         return Option.some({ representations } as unknown as Electron.NativeImage);
       }),
-    createImageFromPath: () => Effect.succeed(Option.none()),
+    createImageFromPath: (path) =>
+      Effect.succeed(Option.some({ path } as unknown as Electron.NativeImage)),
     create: (initialImage) =>
-      Effect.succeed({
-        setContextMenu: (menu: Electron.Menu) => calls.contextMenu.push(menu),
-        setImage: (image: Electron.NativeImage) => calls.images.push(image),
-        setTitle: (title: string) => calls.titles.push(title),
-        setToolTip: (tooltip: string) => calls.tooltips.push(tooltip),
-        initialImage,
-      } as unknown as Electron.Tray),
+      Effect.sync(() => {
+        calls.lifecycle.push("create");
+        return {
+          destroy: () => calls.lifecycle.push("destroy"),
+          on: () => undefined,
+          setContextMenu: (menu: Electron.Menu) => calls.contextMenu.push(menu),
+          setImage: (image: Electron.NativeImage) => calls.images.push(image),
+          setTitle: (title: string) => calls.titles.push(title),
+          setToolTip: (tooltip: string) => calls.tooltips.push(tooltip),
+          initialImage,
+        } as unknown as Electron.Tray;
+      }),
     buildMenu: (template) =>
       Effect.sync(() => {
         calls.buildMenu.push([...template]);
@@ -173,18 +181,53 @@ const makeDesktopWindowLayer = (input: {
     syncAppearance: Effect.void,
   } satisfies DesktopWindow.DesktopWindowShape);
 
+function makeFakeControlServer() {
+  const listeners = new Set<DesktopControlServer.ActiveComputerControlListener>();
+  const stopAllReasons: string[] = [];
+  const layer = Layer.succeed(DesktopControlServer.DesktopControlServer, {
+    endpoint: Effect.die("unexpected endpoint"),
+    onBackendExited: Effect.void,
+    stopAll: (reason) =>
+      Effect.sync(() => {
+        stopAllReasons.push(reason);
+        return 1;
+      }),
+    subscribeActiveControl: (listener) =>
+      Effect.acquireRelease(
+        Effect.sync(() => {
+          listeners.add(listener);
+          listener(DesktopControlServer.NO_ACTIVE_COMPUTER_CONTROL);
+        }),
+        () => Effect.sync(() => listeners.delete(listener)),
+      ).pipe(Effect.asVoid),
+  } satisfies DesktopControlServer.DesktopControlServerShape);
+  const publish = (control: DesktopControlServer.ActiveComputerControl) =>
+    Effect.gen(function* () {
+      for (const listener of listeners) listener(control);
+      // The tray applies each change in its own run.
+      yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 0)));
+    });
+  return { layer, publish, stopAllReasons };
+}
+
 function makeTestLayer(input: {
   readonly appCalls: ElectronAppCalls;
+  readonly controlServerLayer?: Layer.Layer<DesktopControlServer.DesktopControlServer>;
   readonly dispatchedActions?: DispatchedMenuAction[];
   readonly platform?: NodeJS.Platform;
   readonly trayCalls: TrayCalls;
   readonly window: Electron.BrowserWindow;
 }) {
   return DesktopStatusIndicator.layer.pipe(
+    Layer.provideMerge(input.controlServerLayer ?? Layer.empty),
     Layer.provideMerge(DesktopState.layer),
     Layer.provideMerge(
       Layer.succeed(DesktopAssets.DesktopAssets, {
-        iconPaths: Effect.succeed({ ico: Option.none(), icns: Option.none(), png: Option.none() }),
+        iconPaths: Effect.succeed({
+          ico: Option.some("/repo/resources/icon.ico"),
+          icns: Option.none(),
+          png: Option.some("/repo/resources/icon.png"),
+        }),
         resolveResourcePath: () => Effect.succeed(Option.none()),
       }),
     ),
@@ -222,6 +265,7 @@ function makeCalls(): {
       createImages: [],
       createTemplateImages: [],
       images: [],
+      lifecycle: [],
       titles: [],
       tooltips: [],
     },
@@ -616,6 +660,111 @@ describe("DesktopStatusIndicator", () => {
           payload: { environmentId: "env-1", threadId: "thread-done" },
         },
       ]);
+    }),
+  );
+
+  it.effect("shows a Stop item in the macOS status menu while agents control apps", () =>
+    Effect.gen(function* () {
+      const { appCalls, trayCalls } = makeCalls();
+      const control = makeFakeControlServer();
+      const window = makeFakeWindow({ focused: false });
+
+      yield* Effect.gen(function* () {
+        const indicator = yield* DesktopStatusIndicator.DesktopStatusIndicator;
+        yield* indicator.configure;
+        assert.isUndefined(
+          trayCalls.buildMenu
+            .at(-1)
+            ?.find(
+              (item) => item.label === DesktopStatusIndicator.STOP_COMPUTER_CONTROL_MENU_LABEL,
+            ),
+        );
+
+        yield* control.publish({ apps: 1, browserTabs: 0 });
+        const activeMenu = trayCalls.buildMenu.at(-1);
+        assert.isDefined(activeMenu);
+        assert.equal(activeMenu[0]?.label, "Agents control 1 app");
+        assert.isFalse(activeMenu[0]?.enabled);
+        const stopItem = activeMenu[1];
+        assert.equal(stopItem?.label, DesktopStatusIndicator.STOP_COMPUTER_CONTROL_MENU_LABEL);
+        assert.equal(activeMenu[2]?.type, "separator");
+        assert.equal(activeMenu[3]?.label, "Ready");
+        if (typeof stopItem?.click !== "function") {
+          throw new Error("Expected the Stop item to have a click handler.");
+        }
+        stopItem.click({} as Electron.MenuItem, {} as Electron.BrowserWindow, {} as KeyboardEvent);
+        yield* Effect.promise(() => Promise.resolve());
+        assert.deepEqual(control.stopAllReasons, ["TRAY_STOP"]);
+
+        yield* control.publish({ apps: 2, browserTabs: 1 });
+        assert.equal(
+          trayCalls.buildMenu.at(-1)?.[0]?.label,
+          "Agents control 2 apps and 1 browser tab",
+        );
+
+        yield* control.publish({ apps: 0, browserTabs: 0 });
+        const idleMenu = trayCalls.buildMenu.at(-1);
+        assert.equal(idleMenu?.[0]?.label, "Ready");
+        assert.isUndefined(
+          idleMenu?.find(
+            (item) => item.label === DesktopStatusIndicator.STOP_COMPUTER_CONTROL_MENU_LABEL,
+          ),
+        );
+      }).pipe(
+        Effect.provide(
+          makeTestLayer({ appCalls, trayCalls, window, controlServerLayer: control.layer }),
+        ),
+      );
+    }),
+  );
+
+  it.effect("shows the Windows tray while agents control browser tabs, then removes it", () =>
+    Effect.gen(function* () {
+      const { appCalls, trayCalls } = makeCalls();
+      const control = makeFakeControlServer();
+      const window = makeFakeWindow({ focused: false });
+
+      yield* Effect.gen(function* () {
+        const indicator = yield* DesktopStatusIndicator.DesktopStatusIndicator;
+        yield* indicator.configure;
+        assert.deepEqual(trayCalls.lifecycle, []);
+
+        yield* control.publish({ apps: 0, browserTabs: 1 });
+        assert.deepEqual(trayCalls.lifecycle, ["create"]);
+        const activeMenu = trayCalls.buildMenu.at(-1);
+        assert.equal(activeMenu?.[0]?.label, "Agents control 1 browser tab");
+        assert.equal(
+          activeMenu?.[1]?.label,
+          DesktopStatusIndicator.STOP_COMPUTER_CONTROL_MENU_LABEL,
+        );
+
+        yield* control.publish({ apps: 0, browserTabs: 0 });
+        assert.deepEqual(trayCalls.lifecycle, ["create", "destroy"]);
+
+        // With "Keep running in the background" on, the tray stays and only the item goes.
+        yield* indicator.setBackgroundTray(true);
+        yield* control.publish({ apps: 0, browserTabs: 2 });
+        assert.equal(trayCalls.buildMenu.at(-1)?.[0]?.label, "Agents control 2 browser tabs");
+        yield* control.publish({ apps: 0, browserTabs: 0 });
+        assert.deepEqual(trayCalls.lifecycle, ["create", "destroy", "create"]);
+        assert.isUndefined(
+          trayCalls.buildMenu
+            .at(-1)
+            ?.find(
+              (item) => item.label === DesktopStatusIndicator.STOP_COMPUTER_CONTROL_MENU_LABEL,
+            ),
+        );
+      }).pipe(
+        Effect.provide(
+          makeTestLayer({
+            appCalls,
+            trayCalls,
+            window,
+            platform: "win32",
+            controlServerLayer: control.layer,
+          }),
+        ),
+      );
     }),
   );
 });

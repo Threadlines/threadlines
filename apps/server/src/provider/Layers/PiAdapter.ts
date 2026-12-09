@@ -79,6 +79,7 @@ import { ServerConfig } from "../../config.ts";
 import {
   BROWSER_MCP_SERVER_NAME,
   mcpCommandsEndpointUrl,
+  mcpComputerEndpointUrl,
   mcpDeviceEndpointUrl,
   mcpEndpointUrl,
   mcpPagesEndpointUrl,
@@ -88,7 +89,9 @@ import {
   buildCommandRequestInstructions,
   COMMANDS_MCP_SERVER_NAME,
 } from "../../mcp/commandTools.ts";
+import { COMPUTER_MCP_SERVER_NAME } from "../../mcp/computerTools.ts";
 import { DEVICE_MCP_SERVER_NAME } from "../../mcp/deviceTools.ts";
+import { buildComputerInstructions } from "../computerInstructions.ts";
 import { buildDeviceInstructions } from "../deviceInstructions.ts";
 import { mcpSessionRegistry } from "../../mcp/McpSessionRegistry.ts";
 import { buildAgentPageInstructions, PAGES_MCP_SERVER_NAME } from "../../mcp/pageTools.ts";
@@ -314,6 +317,7 @@ interface SessionContext {
   readonly agentPageAssetsDir: string | undefined;
   readonly commandRequests: boolean;
   readonly deviceTools: boolean;
+  readonly computerTools: boolean;
   readonly managedWorktree: boolean;
   readonly mcpToken: string;
   readonly launchArgs: ReadonlyArray<string>;
@@ -506,6 +510,7 @@ export function makePiAdapter(options: PiAdapterOptions) {
       readonly agentPageAssetsDir: string | undefined;
       readonly commandRequests: boolean;
       readonly deviceTools: boolean;
+      readonly computerTools: boolean;
       readonly scheduleTools: boolean;
       readonly roomEndpoint: boolean;
       readonly managedWorktree: boolean;
@@ -519,6 +524,9 @@ export function makePiAdapter(options: PiAdapterOptions) {
           ? [buildCommandRequestInstructions({ toolPrefix: `mcp__${COMMANDS_MCP_SERVER_NAME}__` })]
           : []),
         ...(input.deviceTools ? [buildDeviceInstructions(`mcp__${DEVICE_MCP_SERVER_NAME}__`)] : []),
+        ...(input.computerTools
+          ? [buildComputerInstructions(`mcp__${COMPUTER_MCP_SERVER_NAME}__`)]
+          : []),
         ...(input.scheduleTools
           ? [buildScheduleInstructions({ toolPrefix: `mcp__${ROOM_MCP_SERVER_NAME}__` })]
           : []),
@@ -534,6 +542,7 @@ export function makePiAdapter(options: PiAdapterOptions) {
       readonly agentPageAssetsDir: string | undefined;
       readonly commandRequests: boolean;
       readonly deviceTools: boolean;
+      readonly computerTools: boolean;
     }): ReadonlyArray<PiToolServer> => [
       { name: BROWSER_MCP_SERVER_NAME, url: mcpEndpointUrl(serverConfig.port) },
       ...(ctx.roomEndpoint
@@ -547,6 +556,9 @@ export function makePiAdapter(options: PiAdapterOptions) {
         : []),
       ...(ctx.deviceTools
         ? [{ name: DEVICE_MCP_SERVER_NAME, url: mcpDeviceEndpointUrl(serverConfig.port) }]
+        : []),
+      ...(ctx.computerTools
+        ? [{ name: COMPUTER_MCP_SERVER_NAME, url: mcpComputerEndpointUrl(serverConfig.port) }]
         : []),
     ];
 
@@ -1802,6 +1814,7 @@ export function makePiAdapter(options: PiAdapterOptions) {
           const roomGrant = roomEndpointGrant(input, undefined);
           const commandRequests = input.commandRequests === true;
           const deviceTools = input.deviceTools === true;
+          const computerTools = input.computerTools === true;
           const [agentPageAssetsDir, managedWorktree] = yield* Effect.all(
             [
               input.agentPages === true
@@ -1824,6 +1837,7 @@ export function makePiAdapter(options: PiAdapterOptions) {
             pages: agentPageAssetsDir !== undefined,
             commands: commandRequests,
             device: deviceTools,
+            computer: computerTools,
             scheduledRun: input.scheduledRunTools === true,
             guideOnly: roomGrant.guideOnly,
           });
@@ -1838,6 +1852,7 @@ export function makePiAdapter(options: PiAdapterOptions) {
               agentPageAssetsDir,
               commandRequests,
               deviceTools,
+              computerTools,
               scheduleTools: roomTools && input.scheduleTools === true,
               roomEndpoint: roomGrant.attach,
               managedWorktree,
@@ -1889,6 +1904,7 @@ export function makePiAdapter(options: PiAdapterOptions) {
             agentPageAssetsDir,
             commandRequests,
             deviceTools,
+            computerTools,
             managedWorktree,
             mcpToken: credential.token,
             launchArgs: launchArgs.args,

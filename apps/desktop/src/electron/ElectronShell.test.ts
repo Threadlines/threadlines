@@ -58,6 +58,41 @@ describe("ElectronShell", () => {
     }).pipe(Effect.provide(ElectronShell.layer)),
   );
 
+  it.effect("opens a macOS privacy pane through the narrow settings method", () =>
+    Effect.gen(function* () {
+      openExternalMock.mockResolvedValue(undefined);
+
+      const electronShell = yield* ElectronShell.ElectronShell;
+      const url = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
+      const result = yield* electronShell.openMacosPrivacySettings(url);
+
+      assert.equal(result, true);
+      assert.deepEqual(openExternalMock.mock.calls, [[url]]);
+    }).pipe(Effect.provide(ElectronShell.layer)),
+  );
+
+  it.effect("refuses anything but a macOS privacy pane", () =>
+    Effect.gen(function* () {
+      const electronShell = yield* ElectronShell.ElectronShell;
+      for (const url of [
+        "https://example.com",
+        "x-apple.systempreferences:com.apple.preference.general",
+        "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility&x=1",
+        "file:///Applications",
+      ]) {
+        assert.equal(yield* electronShell.openMacosPrivacySettings(url), false);
+      }
+      // The general allowlist still refuses the settings scheme.
+      assert.equal(
+        yield* electronShell.openExternal(
+          "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+        ),
+        false,
+      );
+      assert.equal(openExternalMock.mock.calls.length, 0);
+    }).pipe(Effect.provide(ElectronShell.layer)),
+  );
+
   it.effect("returns false when Electron rejects openExternal", () =>
     Effect.gen(function* () {
       openExternalMock.mockRejectedValue(new Error("open failed"));

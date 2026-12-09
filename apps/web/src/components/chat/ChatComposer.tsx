@@ -165,6 +165,12 @@ const LazyThemePickerStrip = lazy(() =>
 import { type ComposerNotice, selectComposerNotices } from "./composerNotices";
 import { useModelRetirementNotice } from "./modelRetirementNotice";
 import { ComposerDock, hasComposerDockContent } from "./ComposerDock";
+import { ComputerApprovalCard } from "../computer/ComputerApprovalCard";
+import {
+  ComputerLiveControlRows,
+  hasComputerLiveControlRows,
+} from "../computer/ComputerLiveControlRows";
+import { useThreadComputerControl } from "../computer/computerState";
 import { NO_COMPOSER_PULL_REQUESTS, type ComposerPullRequest } from "./ComposerPullRequestRow";
 import { ComposerPendingDrawingContexts } from "./ComposerPendingDrawingContexts";
 import { ComposerPendingPickedElementContexts } from "./ComposerPendingPickedElementContexts";
@@ -2738,6 +2744,25 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     onSwitch: (slug) => onProviderModelSelect(selectedInstanceId, slug),
   });
   const dockedNotices = selectComposerNotices([...notices, dictationNotice, modelRetirementNotice]);
+  // Agents asking for, or holding, control of Mac apps and Chrome tabs on the thread's computer.
+  const computerControl = useThreadComputerControl(
+    routeThreadRef.environmentId,
+    routeThreadRef.threadId,
+  );
+  const pendingComputerApproval = computerControl?.approvals[0] ?? null;
+  const showsComputerLiveControl = hasComputerLiveControlRows(computerControl);
+  const computerApprovalCard =
+    pendingComputerApproval !== null && computerControl !== null ? (
+      <ComputerApprovalCard
+        // A new request gets a fresh card: a pick or focus left on one answer
+        // must not carry over to the next request.
+        key={pendingComputerApproval.requestId}
+        environmentId={routeThreadRef.environmentId}
+        request={pendingComputerApproval}
+        position={1}
+        count={computerControl.approvals.length}
+      />
+    ) : null;
 
   const readComposerSnapshot = useCallback((): {
     value: string;
@@ -3838,6 +3863,14 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         <ComposerDock
           pullRequests={isComposerCollapsedMobile ? NO_COMPOSER_PULL_REQUESTS : pullRequests}
           notices={dockedNotices}
+          liveControl={
+            showsComputerLiveControl ? (
+              <ComputerLiveControlRows
+                environmentId={routeThreadRef.environmentId}
+                control={computerControl}
+              />
+            ) : null
+          }
         />
         <div
           ref={composerSurfaceRef}
@@ -3845,7 +3878,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           className={cn(
             COMPOSER_SURFACE_CLASS_NAME,
             !isComposerCollapsedMobile &&
-              hasComposerDockContent({ pullRequests, notices: dockedNotices }) &&
+              hasComposerDockContent({
+                pullRequests,
+                notices: dockedNotices,
+                liveControl: showsComputerLiveControl,
+              }) &&
               "rounded-t-none",
             isDragOverComposer ? "border-primary/70 bg-accent/30" : "border-border",
             composerUnavailable ? "opacity-75" : null,
@@ -3877,6 +3914,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                   approval={activePendingApproval}
                   pendingCount={pendingApprovals.length}
                 />
+              </div>
+            ) : computerApprovalCard !== null ? (
+              <div className="rounded-t-[11px] border-b border-border/65 bg-muted/20">
+                {computerApprovalCard}
               </div>
             ) : pendingUserInputs.length > 0 ? (
               <div className="rounded-t-[11px] border-b border-border/65 bg-muted/20">
@@ -3988,6 +4029,15 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                 />
                 {sideStopButton}
               </div>
+            </div>
+          ) : null}
+
+          {isComposerCollapsedMobile && !activePendingApproval && computerApprovalCard !== null ? (
+            <div
+              className="rounded-t-[11px] border-b border-border/65 bg-muted/20"
+              data-chat-composer-collapsed-controls="true"
+            >
+              {computerApprovalCard}
             </div>
           ) : null}
 

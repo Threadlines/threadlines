@@ -84,6 +84,10 @@ export interface ServerConfigShape extends ServerDerivedPaths {
   readonly desktopBootstrapToken: string | undefined;
   /** Non-secret per-spawn id echoed on the environment route; see contracts. */
   readonly desktopLaunchId: string | undefined;
+  /** Loopback URL for the local Electron main-process computer/Chrome control bridge. */
+  readonly desktopControlUrl?: string | undefined;
+  /** Per-launch bearer secret authenticating this server to `desktopControlUrl`. */
+  readonly desktopControlToken?: string | undefined;
   /** The desktop already loaded the user's shell environment into this process. */
   readonly shellEnvironmentPrepared: boolean;
   readonly autoBootstrapProjectFromCwd: boolean;
@@ -224,6 +228,8 @@ export class ServerConfig extends Context.Service<ServerConfig, ServerConfigShap
           advertisedHost: undefined,
           desktopBootstrapToken: undefined,
           desktopLaunchId: undefined,
+          desktopControlUrl: undefined,
+          desktopControlToken: undefined,
           shellEnvironmentPrepared: false,
           staticDir: undefined,
           devUrl,

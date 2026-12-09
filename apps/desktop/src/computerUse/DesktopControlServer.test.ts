@@ -1,0 +1,498 @@
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+
+import { describe, expect, it, vi } from "vitest";
+
+import { type ActiveComputerControl, DesktopControlRuntime } from "./DesktopControlServer.ts";
+import { COMPUTER_CONTROL_PANIC_ACCELERATOR } from "./DesktopOverlayCoordinator.ts";
+import {
+  isSupportedMacosComputerUseDarwinRelease,
+  MacosComputerUseHelper,
+  resolveMacosHelperBinaryPath,
+} from "./MacosComputerUseHelper.ts";
+
+const desktopRootDir = path.resolve(import.meta.dirname, "..", "..");
+const helperBinaryPath = resolveMacosHelperBinaryPath({ desktopRootDir });
+
+const testCaller = {
+  desktopLaunchId: "launch_test_1",
+  sessionKey: "session_test_1",
+  sessionGeneration: 1,
+  threadId: "thread_test_1",
+  participantId: "part_claude",
+  agentId: "agent_claude",
+};
+
+async function postJson(
+  url: string,
+  route: string,
+  token: string,
+  body: Record<string, unknown> = {},
+): Promise<{ readonly status: number; readonly json: Record<string, unknown> }> {
+  const res = await fetch(`${url}${route}`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(body),
+  });
+  return {
+    status: res.status,
+    json: (await res.json()) as Record<string, unknown>,
+  };
+}
+
+describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
+  it("enforces bearer auth, registers panic shortcut for Chrome-only grants, and tears down on suspend and backend exit", async () => {
+    const registerShortcut = vi.fn();
+    const unregisterShortcut = vi.fn();
+    const focusThread = vi.fn();
+    const suspendRef: { fn: (() => void) | null } = { fn: null };
+
+    const runtime = new DesktopControlRuntime({
+      initialFlags: { enableComputerUse: true, enableChromeControl: true },
+      helperOptions: {
+        binaryPath: "/nonexistent-helper-for-pure-bridge-test",
+        idleTimeoutMs: 500,
+      },
+      overlayHooks: {
+        registerGlobalShortcut: registerShortcut,
+        unregisterGlobalShortcut: unregisterShortcut,
+        subscribePowerSuspend: (cb) => {
+          suspendRef.fn = cb;
+          return () => {
+            suspendRef.fn = null;
+          };
+        },
+        onFocusThread: focusThread,
+      },
+    });
+    const endpoint = await runtime.start();
+
+    try {
+      // Unauthenticated request is rejected with 401.
+      const unauth = await postJson(endpoint.url, "/v1/grants/stop-all", "wrong-token");
+      expect(unauth.status).toBe(401);
+
+      // Registering a Chrome-only tab grant activates the global panic shortcut immediately.
+      const reg = await postJson(endpoint.url, "/v1/grants/register", endpoint.token, {
+        kind: "chrome_tab",
+        caller: testCaller,
+        agentLabel: "Claude",
+        targetLabel: "app.linear.app",
+        chromeTargetId: "target_42",
+        approvedOrigin: "https://app.linear.app",
+      });
+      expect(reg.status).toBe(200);
+      expect(reg.json.ok).toBe(true);
+      const grant = reg.json.result as { readonly grantId: string };
+      expect(registerShortcut).toHaveBeenCalledWith(
+        COMPUTER_CONTROL_PANIC_ACCELERATOR,
+        expect.any(Function),
+      );
+
+      // A Chrome tab grant cannot authorize native Mac computer-use endpoints.
+      const chromeOnNative = await postJson(endpoint.url, "/v1/computer/snapshot", endpoint.token, {
+        grantId: grant.grantId,
+        caller: testCaller,
+        params: { pid: 1, windowId: 1, bundleId: "com.apple.finder" },
+      });
+      expect(chromeOnNative.json.ok).toBe(false);
+      expect((chromeOnNative.json.error as { code: string }).code).toBe("GRANT_KIND_MISMATCH");
+
+      // Stopping one grant via the pill while another grant stays active keeps the panic shortcut active.
+      const regOther = await postJson(endpoint.url, "/v1/grants/register", endpoint.token, {
+        kind: "app",
+        caller: { ...testCaller, threadId: "thread_2", agentId: "agent_2" },
+        agentLabel: "Codex",
+        targetLabel: "Figma",
+        bundleId: "com.figma.Desktop",
+      });
+      const otherGrant = regOther.json.result as { readonly grantId: string };
+      runtime.overlay.handlePillEvent({
+        event: "pill_stop",
+        grantId: otherGrant.grantId,
+        threadId: "thread_2",
+      });
+      expect(runtime.registry.listActiveGrants().map((g) => g.grantId)).toEqual([grant.grantId]);
+      expect(unregisterShortcut).not.toHaveBeenCalled();
+
+      // Pill events pause, resume, and focus thread cleanly.
+      runtime.overlay.handlePillEvent({
+        event: "pill_pause",
+        grantId: grant.grantId,
+        threadId: testCaller.threadId,
+      });
+      expect(runtime.registry.getGrant(grant.grantId)?.status).toBe("paused");
+      runtime.overlay.handlePillEvent({
+        event: "pill_resume",
+        grantId: grant.grantId,
+        threadId: testCaller.threadId,
+      });
+      expect(runtime.registry.getGrant(grant.grantId)?.status).toBe("active");
+      runtime.overlay.handlePillEvent({
+        event: "pill_focus_thread",
+        grantId: grant.grantId,
+        threadId: testCaller.threadId,
+      });
+      expect(focusThread).toHaveBeenCalledWith(testCaller.threadId);
+
+      // Turn-end thread-idle hides overlays without revoking the thread's permission grant.
+      const invalidIdle = await postJson(
+        endpoint.url,
+        "/v1/overlay/thread-idle",
+        endpoint.token,
+        {},
+      );
+      expect(invalidIdle.status).toBe(400);
+      expect((invalidIdle.json.error as { code: string }).code).toBe("INVALID_REQUEST");
+
+      const otherThreadIdle = await postJson(
+        endpoint.url,
+        "/v1/overlay/thread-idle",
+        endpoint.token,
+        { threadId: "unrelated_thread" },
+      );
+      expect(otherThreadIdle.status).toBe(200);
+      expect(otherThreadIdle.json.ok).toBe(true);
+      expect(runtime.registry.getGrant(grant.grantId)?.status).toBe("active");
+
+      const matchingIdle = await postJson(endpoint.url, "/v1/overlay/thread-idle", endpoint.token, {
+        threadId: testCaller.threadId,
+      });
+      expect(matchingIdle.status).toBe(200);
+      expect(matchingIdle.json.ok).toBe(true);
+      expect(runtime.registry.getGrant(grant.grantId)?.status).toBe("active");
+
+      // macOS suspend revokes all grants and unregisters the panic shortcut.
+      suspendRef.fn?.();
+      await new Promise((r) => setTimeout(r, 20));
+      expect(runtime.registry.listActiveGrants()).toHaveLength(0);
+      expect(unregisterShortcut).toHaveBeenCalledWith(COMPUTER_CONTROL_PANIC_ACCELERATOR);
+
+      // Register another grant and verify backend exit revokes it cleanly too.
+      const reg2 = await postJson(endpoint.url, "/v1/grants/register", endpoint.token, {
+        kind: "app",
+        caller: testCaller,
+        agentLabel: "Claude",
+        targetLabel: "Figma",
+        bundleId: "com.figma.Desktop",
+      });
+      expect(reg2.json.ok).toBe(true);
+      expect(runtime.registry.listActiveGrants()).toHaveLength(1);
+      await runtime.onBackendExited();
+      expect(runtime.registry.listActiveGrants()).toHaveLength(0);
+    } finally {
+      await runtime.close();
+    }
+  });
+
+  it("closes idle Chrome transport on toggle-off, stop-all, macOS suspend, and explicit disconnect even with zero active grants", async () => {
+    const suspendRef: { fn: (() => void) | null } = { fn: null };
+    const runtime = new DesktopControlRuntime({
+      initialFlags: { enableComputerUse: true, enableChromeControl: true },
+      helperOptions: {
+        binaryPath: "/nonexistent-helper-for-pure-bridge-test",
+        idleTimeoutMs: 500,
+      },
+      overlayHooks: {
+        subscribePowerSuspend: (cb) => {
+          suspendRef.fn = cb;
+          return () => {
+            suspendRef.fn = null;
+          };
+        },
+      },
+    });
+    const endpoint = await runtime.start();
+    const closeAllSpy = vi.spyOn(runtime.liveChrome, "closeAll");
+    const disconnectSpy = vi.spyOn(runtime.liveChrome, "disconnectBrowser");
+
+    try {
+      expect(runtime.registry.listActiveGrants()).toHaveLength(0);
+
+      // 1) Turning off Control real Chrome closes idle Chrome sockets immediately.
+      const toggleOff = await postJson(endpoint.url, "/v1/settings/sync", endpoint.token, {
+        enableComputerUse: true,
+        enableChromeControl: false,
+      });
+      expect(toggleOff.status).toBe(200);
+      expect(closeAllSpy).toHaveBeenCalledWith("CHROME_CONTROL_DISABLED");
+
+      closeAllSpy.mockClear();
+      await postJson(endpoint.url, "/v1/settings/sync", endpoint.token, {
+        enableComputerUse: true,
+        enableChromeControl: true,
+      });
+
+      // 2) Stop all closes idle Chrome sockets even with zero active grants.
+      const stopAllRes = await postJson(endpoint.url, "/v1/grants/stop-all", endpoint.token, {
+        reason: "USER_STOPPED",
+      });
+      expect(stopAllRes.status).toBe(200);
+      expect(closeAllSpy).toHaveBeenCalledWith("USER_STOPPED");
+
+      // 3) macOS suspend closes idle Chrome sockets even with zero active grants.
+      closeAllSpy.mockClear();
+      suspendRef.fn?.();
+      await new Promise((r) => setTimeout(r, 20));
+      expect(closeAllSpy).toHaveBeenCalledWith("SYSTEM_SUSPENDED");
+
+      // 4) Explicit /v1/chrome/disconnect invokes liveChrome.disconnectBrowser cleanly.
+      const discRes = await postJson(endpoint.url, "/v1/chrome/disconnect", endpoint.token, {
+        browserId: "chrome",
+        reason: "USER_DISCONNECTED",
+      });
+      expect(discRes.status).toBe(200);
+      expect(discRes.json.ok).toBe(true);
+      expect(disconnectSpy).toHaveBeenCalledWith({
+        browserId: "chrome",
+        idleOnly: false,
+        reason: "USER_DISCONNECTED",
+      });
+    } finally {
+      await runtime.close();
+    }
+  });
+
+  it("tells subscribers how many apps and browser tabs agents control, once per burst", async () => {
+    const runtime = new DesktopControlRuntime({
+      initialFlags: { enableComputerUse: true, enableChromeControl: true },
+      helperOptions: {
+        binaryPath: "/nonexistent-helper-for-pure-bridge-test",
+        idleTimeoutMs: 500,
+      },
+    });
+    const seen: ActiveComputerControl[] = [];
+    const unsubscribe = runtime.subscribeActiveControl((control) => {
+      seen.push(control);
+    });
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+    try {
+      expect(seen).toEqual([{ apps: 0, browserTabs: 0 }]);
+
+      runtime.registry.registerGrant({
+        kind: "app",
+        caller: testCaller,
+        agentLabel: "Codex",
+        targetLabel: "Figma",
+        bundleId: "com.figma.Desktop",
+      });
+      runtime.registry.registerGrant({
+        kind: "chrome_tab",
+        caller: { ...testCaller, threadId: "thread_2" },
+        agentLabel: "Claude",
+        targetLabel: "app.linear.app",
+        chromeTargetId: "target_42",
+        approvedOrigin: "https://app.linear.app",
+      });
+      await settle();
+      expect(seen).toEqual([
+        { apps: 0, browserTabs: 0 },
+        { apps: 1, browserTabs: 1 },
+      ]);
+      expect(runtime.currentActiveControl()).toEqual({ apps: 1, browserTabs: 1 });
+
+      await runtime.overlay.stopAll("TRAY_STOP");
+      await settle();
+      expect(seen.at(-1)).toEqual({ apps: 0, browserTabs: 0 });
+      expect(seen).toHaveLength(3);
+
+      unsubscribe();
+      runtime.registry.registerGrant({
+        kind: "app",
+        caller: testCaller,
+        agentLabel: "Codex",
+        targetLabel: "Figma",
+        bundleId: "com.figma.Desktop",
+      });
+      await settle();
+      expect(seen).toHaveLength(3);
+    } finally {
+      await runtime.close();
+    }
+  });
+
+  it.skipIf(
+    process.platform !== "darwin" || helperBinaryPath === null || !fs.existsSync(helperBinaryPath),
+  )(
+    "runs live macOS Swift helper probe, redacted apps, self-click block, idle shutdown, and SIGKILL parent-death teardown",
+    async () => {
+      const runtime = new DesktopControlRuntime({
+        initialFlags: { enableComputerUse: true, enableChromeControl: true },
+        helperOptions: {
+          binaryPath: helperBinaryPath!,
+          idleTimeoutMs: 300,
+          ownerPid: process.pid,
+        },
+      });
+      const endpoint = await runtime.start();
+
+      try {
+        // 1. Live macOS TCC & ScreenCaptureKit readiness probe.
+        const probe = await postJson(endpoint.url, "/v1/probe", endpoint.token);
+        expect(probe.status).toBe(200);
+        expect(probe.json.ok).toBe(true);
+        const probeResult = probe.json.result as {
+          readonly accessibility: string;
+          readonly screenRecording: string;
+        };
+        expect(["ready", "not_granted"]).toContain(probeResult.accessibility);
+        expect(["ready", "not_granted", "relaunch_required"]).toContain(
+          probeResult.screenRecording,
+        );
+
+        // 2. Redacted pre-approval app inventory hides all window titles and bounds.
+        const appsRes = await postJson(endpoint.url, "/v1/computer/apps", endpoint.token, {
+          caller: testCaller,
+        });
+        expect(appsRes.status).toBe(200);
+        expect(appsRes.json.ok).toBe(true);
+        const appsPayload = appsRes.json.result as {
+          readonly apps: ReadonlyArray<{
+            readonly bundleId: string;
+            readonly approved: boolean;
+            readonly windows?: unknown;
+          }>;
+        };
+        expect(appsPayload.apps.length).toBeGreaterThan(0);
+        for (const app of appsPayload.apps) {
+          expect(app.approved).toBe(false);
+          expect(app.windows).toBeUndefined();
+        }
+
+        // 3. Hard self-click block inside Swift helper refuses ownerPid AND rejects live PID/bundleId mismatch.
+        const selfClick = await runtime.helper.call("click", {
+          pid: process.pid,
+          windowId: 1,
+          bundleId: "com.example.spoofed",
+          point: { x: 10, y: 10 },
+        });
+        expect(selfClick.ok).toBe(false);
+        if (!selfClick.ok) expect(selfClick.error.code).toBe("TARGET_BLOCKED");
+
+        const finderApp = appsPayload.apps.find((a) => a.bundleId === "com.apple.finder") as
+          | { readonly pid: number; readonly bundleId: string }
+          | undefined;
+        if (finderApp !== undefined) {
+          // Passing Finder's live PID under a spoofed approved bundleId must be rejected by Swift.
+          const spoofedPid = await runtime.helper.call("click", {
+            pid: finderApp.pid,
+            windowId: 1,
+            bundleId: "com.figma.Desktop",
+            point: { x: 10, y: 10 },
+          });
+          expect(spoofedPid.ok).toBe(false);
+          if (!spoofedPid.ok) expect(spoofedPid.error.code).toBe("TARGET_BLOCKED");
+
+          // Passing ref: null with allowForegroundFallback: false must refuse unguarded foreground click.
+          const nullRefBypass = await runtime.helper.call("click", {
+            pid: finderApp.pid,
+            windowId: 1,
+            bundleId: "com.apple.finder",
+            ref: null,
+            point: { x: 10, y: 10 },
+            allowForegroundFallback: false,
+          });
+          expect(nullRefBypass.ok).toBe(false);
+          if (!nullRefBypass.ok) expect(nullRefBypass.error.code).toBe("NEEDS_FOREGROUND");
+        }
+
+        // 4. Overlay update + hide round-trip succeeds without leaving overlays behind.
+        const ov = await postJson(endpoint.url, "/v1/overlay/update", endpoint.token, {
+          grantId: "g_smoke",
+          threadId: testCaller.threadId,
+          agentLabel: "Claude",
+          targetLabel: "Finder",
+          modeLabel: "Background",
+          actionLabel: "Testing overlay",
+          pointerPoint: { x: 240, y: 240 },
+          pulse: true,
+        });
+        expect(ov.json.ok).toBe(true);
+        const hideRes = await runtime.helper.call("overlay_hide");
+        expect(hideRes.ok).toBe(true);
+
+        // 5. Idle timeout shuts down the Swift helper cleanly when zero grants are active.
+        expect(runtime.helper.isRunning()).toBe(true);
+        await new Promise((r) => setTimeout(r, 650));
+        expect(runtime.helper.isRunning()).toBe(false);
+      } finally {
+        await runtime.close();
+      }
+
+      // 6. Parent-death SIGKILL watchdog: if Electron is SIGKILLed, the Swift helper exits by itself!
+      const launcherScript = `
+        const { spawn } = require("node:child_process");
+        const helper = spawn(${JSON.stringify(helperBinaryPath!)}, ["--owner-pid", String(process.pid)], {
+          stdio: ["pipe", "pipe", "pipe"],
+        });
+        helper.stdout.once("data", (d) => {
+          process.stdout.write(JSON.stringify({ helperPid: helper.pid, probe: d.toString().trim() }) + "\\n");
+        });
+        helper.stdin.write(JSON.stringify({ id: "p1", method: "probe" }) + "\\n");
+        setInterval(() => {}, 10000);
+      `;
+      const parentProc = spawn(process.execPath, ["-e", launcherScript], {
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+
+      const info = await new Promise<{ readonly helperPid: number }>((resolve, reject) => {
+        const timer = setTimeout(
+          () => reject(new Error("Timed out waiting for helper spawn")),
+          5_000,
+        );
+        parentProc.stdout.once("data", (chunk: Buffer) => {
+          clearTimeout(timer);
+          resolve(JSON.parse(chunk.toString("utf8")) as { readonly helperPid: number });
+        });
+        parentProc.once("error", (err) => {
+          clearTimeout(timer);
+          reject(err);
+        });
+      });
+
+      // Verify helper PID is alive before SIGKILLing its parent.
+      expect(() => process.kill(info.helperPid, 0)).not.toThrow();
+
+      // SIGKILL parent abruptly (simulating Electron crash).
+      parentProc.kill("SIGKILL");
+
+      let exited = false;
+      for (let i = 0; i < 30; i += 1) {
+        try {
+          process.kill(info.helperPid, 0);
+        } catch {
+          exited = true;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      expect(exited).toBe(true);
+    },
+    20_000,
+  );
+
+  it("rejects macOS 13 cleanly without spawning the macOS 14+ Swift helper", async () => {
+    expect(isSupportedMacosComputerUseDarwinRelease("22.6.0")).toBe(false);
+    expect(isSupportedMacosComputerUseDarwinRelease("23.0.0")).toBe(true);
+    expect(isSupportedMacosComputerUseDarwinRelease("24.3.0")).toBe(true);
+    expect(isSupportedMacosComputerUseDarwinRelease("invalid")).toBe(false);
+
+    const helper = new MacosComputerUseHelper({
+      binaryPath: "/nonexistent-helper",
+      platform: "darwin",
+      darwinRelease: "22.6.0",
+    });
+    const outcome = await helper.call("probe");
+    expect(outcome.ok).toBe(false);
+    if (!outcome.ok) {
+      expect(outcome.error.code).toBe("UNSUPPORTED_OS_VERSION");
+      expect(outcome.error.message).toContain("macOS 14");
+    }
+    expect(helper.isRunning()).toBe(false);
+  });
+});

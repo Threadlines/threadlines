@@ -48,6 +48,7 @@ const caller = (side?: "ask"): McpInvocationScope => ({
   pages: true,
   commands: false,
   device: false,
+  computer: false,
   roomTools: new Set(roomToolsFor(side, { guideOnly: side === undefined })),
   ...(side !== undefined ? { side: { sideTurnId: SideTurnId.make("side-1"), kind: side } } : {}),
 });

@@ -21,6 +21,7 @@ export const VISIBLE_SETTINGS_SECTION_PATHS = [
   "/settings/source-control",
   "/settings/connections",
   "/settings/devices",
+  "/settings/computer",
   "/settings/keybindings",
 ] as const;
 

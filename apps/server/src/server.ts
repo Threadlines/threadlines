@@ -110,8 +110,10 @@ import * as McpHttpServer from "./mcp/McpHttpServer.ts";
 import * as McpRoomServer from "./mcp/McpRoomServer.ts";
 import * as McpPagesServer from "./mcp/McpPagesServer.ts";
 import * as McpCommandsServer from "./mcp/McpCommandsServer.ts";
+import * as McpComputerServer from "./mcp/McpComputerServer.ts";
 import * as McpDeviceServer from "./mcp/McpDeviceServer.ts";
 import { mcpElicitationRouteLayer } from "./mcp/McpElicitationBroker.ts";
+import * as ComputerControlService from "./computerUse/ComputerControlService.ts";
 import * as DeviceChannels from "./device/DeviceChannels.ts";
 import * as DeviceService from "./device/DeviceService.ts";
 import * as DeviceThreadReactor from "./device/DeviceThreadReactor.ts";
@@ -750,6 +752,7 @@ const RuntimeCoreDependenciesLive = ReactorLayerLive.pipe(
         Layer.provideMerge(DeviceService.layer),
         Layer.provide(ProcessRunnerLive),
       ),
+      ComputerControlService.layer,
       // The calls' table also serves thread deletion's cleanup.
       McpApps.layer.pipe(Layer.provideMerge(McpAppCallRepositoryLive)),
       // Outside agents' starts and sends by request id (`/mcp/connect`);
@@ -946,6 +949,7 @@ export const makeRoutesLayer = Layer.mergeAll(
   McpPagesServer.layer,
   McpCommandsServer.layer,
   McpDeviceServer.layer,
+  McpComputerServer.layer,
   mcpElicitationRouteLayer,
   // Outside agents' tools (docs/design/outside-agents.md).
   McpConnectServer.layer,

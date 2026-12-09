@@ -6,7 +6,7 @@
   "type": "module",
   "main": "dist-electron/main.cjs",
   "scripts": {
-    "build": "vp pack && node scripts/preview-vendor.mjs",
+    "build": "vp pack && node scripts/preview-vendor.mjs && node scripts/build-macos-computer-use.mjs",
     "dev": "node scripts/dev.mjs",
     "dev:bundle": "vp pack --watch",
     "dev:electron": "node scripts/dev-electron.mjs",
@@ -25,7 +25,8 @@
     "@threadlines/tailscale": "workspace:*",
     "effect": "catalog:",
     "electron": "45.2.3",
-    "electron-updater": "^6.8.11"
+    "electron-updater": "^6.8.11",
+    "tldts": "7.4.8"
   },
   "devDependencies": {
     "@effect/vitest": "catalog:",

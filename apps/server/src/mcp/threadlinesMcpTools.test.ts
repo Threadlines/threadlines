@@ -8,6 +8,7 @@ import { describe, expect, it } from "vite-plus/test";
 import { BrowserScreenshotToolkit, BrowserStandardToolkit } from "./browserTools.ts";
 import { ASK_USER_TO_RUN_TOOL_NAME } from "./commandTools.ts";
 import { DEFERRED_DISPATCH_TOOL_NAMES } from "./deferredToolDispatch.ts";
+import { COMPUTER_TOOLS } from "./computerTools.ts";
 import { DEVICE_TOOLS } from "./deviceTools.ts";
 import { ROOM_TOOL_NAMES, SCHEDULED_RUN_TOOL_NAME } from "./roomToolAccess.ts";
 import {
@@ -46,6 +47,10 @@ describe("THREADLINES_MCP_TOOL_INVENTORY", () => {
 
     expect([...THREADLINES_MCP_TOOL_INVENTORY.threadlines_device].toSorted()).toEqual(
       DEVICE_TOOLS.map((tool) => tool.name).toSorted(),
+    );
+
+    expect([...THREADLINES_MCP_TOOL_INVENTORY.threadlines_computer].toSorted()).toEqual(
+      COMPUTER_TOOLS.map((tool) => tool.name).toSorted(),
     );
   });
 });

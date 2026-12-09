@@ -1,0 +1,801 @@
+import type {
+  ComputerAppApprovalRequest,
+  ComputerApprovalDecision,
+  ComputerApprovalRequest,
+  ComputerChromeOpenTabApprovalRequest,
+  ComputerChromeRedirectApprovalRequest,
+  ComputerChromeTabApprovalRequest,
+  ComputerRespondApprovalInput,
+  EligibleChromeTabSummary,
+  EnvironmentId,
+} from "@threadlines/contracts";
+import { Radio as RadioPrimitive } from "@base-ui/react/radio";
+import { CheckIcon, RefreshCwIcon, SearchIcon, TriangleAlertIcon } from "lucide-react";
+import { Fragment, memo, useCallback, useEffect, useRef, useState } from "react";
+
+import { Button } from "../ui/button";
+import { Input } from "../ui/input";
+import { RadioGroup } from "../ui/radio-group";
+import { Spinner } from "../ui/spinner";
+import {
+  computerErrorText,
+  refreshComputerApprovalTabs,
+  respondComputerApproval,
+} from "./computerState";
+
+/**
+ * A site for display: `https://app.example.com` reads as app.example.com.
+ * Any other scheme keeps it, so an http tab never reads like its https twin.
+ */
+export function originHost(origin: string): string {
+  try {
+    const url = new URL(origin);
+    if (url.host.length === 0) return origin;
+    return url.protocol === "https:" ? url.host : `${url.protocol}//${url.host}`;
+  } catch {
+    return origin;
+  }
+}
+
+/** Answers one request, and keeps the card's own busy and failure state. */
+function useApprovalAnswer(environmentId: EnvironmentId, requestId: string) {
+  const [responding, setResponding] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const clearError = useCallback(() => setError(null), []);
+  const respond = async (
+    decision: ComputerApprovalDecision,
+    extra?: Omit<ComputerRespondApprovalInput, "requestId" | "decision">,
+  ) => {
+    setResponding(true);
+    setError(null);
+    try {
+      await respondComputerApproval(environmentId, { requestId, decision, ...extra });
+      // The card leaves when the computer's state drops the request.
+    } catch (cause) {
+      setError(computerErrorText(cause));
+      setResponding(false);
+    }
+  };
+  return { responding, error, clearError, respond };
+}
+
+function CardHeading({
+  heading,
+  position,
+  count,
+}: {
+  readonly heading: string;
+  readonly position: number;
+  readonly count: number;
+}) {
+  return (
+    <div className="flex flex-wrap items-center gap-2">
+      <span className="text-sm tracking-[0.2em] uppercase">Agent request</span>
+      <span className="text-sm font-medium" data-testid="computer-approval-heading">
+        {heading}
+      </span>
+      {count > 1 ? (
+        <span className="text-xs text-muted-foreground">
+          {position}/{count}
+        </span>
+      ) : null}
+    </div>
+  );
+}
+
+function CardError({ error }: { readonly error: string | null }) {
+  return error === null ? null : (
+    <p className="text-[13px] text-destructive-foreground" role="alert">
+      {error}
+    </p>
+  );
+}
+
+/**
+ * An agent asks to control a Mac app or a tab in the user's real Chrome
+ * (docs/design/native-computer-use-and-chrome.md). Docked above the message
+ * box like the other agent requests. Only the desktop app's window and paired
+ * phones or tablets ever receive these, so the buttons always work here.
+ */
+export const ComputerApprovalCard = memo(function ComputerApprovalCard(props: {
+  readonly environmentId: EnvironmentId;
+  readonly request: ComputerApprovalRequest;
+  /** Where this one sits among the thread's waiting requests, from 1. */
+  readonly position: number;
+  readonly count: number;
+}) {
+  return props.request.kind === "app" ? (
+    <AppApprovalCard {...props} request={props.request} />
+  ) : props.request.kind === "chrome_tab" ? (
+    <ChromeTabApprovalCard {...props} request={props.request} />
+  ) : props.request.kind === "chrome_open_tab" ? (
+    <ChromeOpenTabApprovalCard {...props} request={props.request} />
+  ) : (
+    <ChromeRedirectApprovalCard {...props} request={props.request} />
+  );
+});
+
+function AppApprovalCard({
+  environmentId,
+  request,
+  position,
+  count,
+}: {
+  readonly environmentId: EnvironmentId;
+  readonly request: ComputerAppApprovalRequest;
+  readonly position: number;
+  readonly count: number;
+}) {
+  const { responding, error, respond } = useApprovalAnswer(environmentId, request.requestId);
+  const appName = request.appName.trim() || request.bundleId;
+  return (
+    <div
+      className="px-4 py-3.5 sm:px-5 sm:py-4"
+      data-testid="computer-approval-card"
+      data-kind="app"
+    >
+      <div className="space-y-2">
+        <CardHeading
+          heading={`${request.agentLabel} wants to control ${appName}`}
+          position={position}
+          count={count}
+        />
+        {request.reason ? (
+          <p className="text-[13px] break-words text-muted-foreground">Why: {request.reason}</p>
+        ) : null}
+        <p className="font-mono text-[12px] break-all text-muted-foreground">{request.bundleId}</p>
+        {request.isBrowser ? (
+          <p
+            className="flex items-start gap-1.5 text-[13px] text-warning-foreground"
+            data-testid="computer-approval-browser-warning"
+          >
+            <TriangleAlertIcon className="mt-0.5 size-3.5 shrink-0" aria-hidden />
+            <span>
+              This gives the agent all of {appName}: every window and tab it has open, and whatever
+              you are signed in to. To share one tab, deny this and ask it to use Chrome control.
+            </span>
+          </p>
+        ) : null}
+        <CardError error={error} />
+      </div>
+      <div className="mt-3 flex flex-wrap items-center justify-end gap-2">
+        <Button
+          size="sm"
+          variant="destructive-outline"
+          disabled={responding}
+          onClick={() => void respond("deny")}
+        >
+          Deny
+        </Button>
+        {request.isBrowser ? null : (
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={responding}
+            onClick={() => void respond("always_allow")}
+          >
+            Always allow
+          </Button>
+        )}
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={responding}
+          onClick={() => void respond("allow_thread")}
+        >
+          Allow for this thread
+        </Button>
+        <Button
+          size="sm"
+          variant="default"
+          disabled={responding}
+          onClick={() => void respond("allow_once")}
+        >
+          Allow once
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+function ChromeTabApprovalCard({
+  environmentId,
+  request,
+  position,
+  count,
+}: {
+  readonly environmentId: EnvironmentId;
+  readonly request: ComputerChromeTabApprovalRequest;
+  readonly position: number;
+  readonly count: number;
+}) {
+  if (request.phase === "connecting") {
+    const browserLabel = request.connectingBrowserLabel?.trim() || "Chrome";
+    return (
+      <ChromeConnectingCard
+        environmentId={environmentId}
+        request={request}
+        heading={`${request.agentLabel} wants to use a tab in ${browserLabel}`}
+        nextStep="You'll pick the tab here next."
+        position={position}
+        count={count}
+      />
+    );
+  }
+  return (
+    <ChromeTabPickerCard
+      environmentId={environmentId}
+      request={request}
+      position={position}
+      count={count}
+    />
+  );
+}
+
+/**
+ * Before the tab list: the browser shows its own "Allow remote debugging?"
+ * prompt, which doesn't say who is asking. This card says it is Threadlines,
+ * so the user knows to click Allow there.
+ */
+function ChromeConnectingCard({
+  environmentId,
+  request,
+  heading,
+  nextStep,
+  position,
+  count,
+}: {
+  readonly environmentId: EnvironmentId;
+  readonly request: ComputerChromeTabApprovalRequest | ComputerChromeOpenTabApprovalRequest;
+  readonly heading: string;
+  /** What the card asks for once the browser connects. */
+  readonly nextStep: string;
+  readonly position: number;
+  readonly count: number;
+}) {
+  const { responding, error, respond } = useApprovalAnswer(environmentId, request.requestId);
+  const browserLabel = request.connectingBrowserLabel?.trim() || "Chrome";
+  return (
+    <div
+      className="px-4 py-3.5 sm:px-5 sm:py-4"
+      data-testid="computer-approval-card"
+      data-kind={request.kind}
+      data-phase="connecting"
+    >
+      <div className="space-y-2">
+        <CardHeading heading={heading} position={position} count={count} />
+        {request.reason ? (
+          <p className="text-[13px] break-words text-muted-foreground">Why: {request.reason}</p>
+        ) : null}
+        <div className="flex items-start gap-2 text-[13px]" role="status">
+          <Spinner className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" />
+          <p className="min-w-0">
+            <span className="font-medium text-foreground">Click Allow in {browserLabel}.</span>{" "}
+            <span className="text-muted-foreground">
+              {browserLabel} is asking whether to allow remote debugging. That's Threadlines
+              connecting, though the prompt doesn't name it. {nextStep}
+            </span>
+          </p>
+        </div>
+        <CardError error={error} />
+      </div>
+      <div className="mt-3 flex flex-wrap items-center justify-end gap-2">
+        <Button
+          size="sm"
+          variant="destructive-outline"
+          disabled={responding}
+          onClick={() => void respond("deny")}
+        >
+          Cancel
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * The agent asks to open an address in a new background tab, which it then
+ * controls on that site only. The card shows the site large and whole, since
+ * the site is what the user approves (a look-alike host must be easy to spot),
+ * and the rest of the address small.
+ */
+function ChromeOpenTabApprovalCard({
+  environmentId,
+  request,
+  position,
+  count,
+}: {
+  readonly environmentId: EnvironmentId;
+  readonly request: ComputerChromeOpenTabApprovalRequest;
+  readonly position: number;
+  readonly count: number;
+}) {
+  const { responding, error, respond } = useApprovalAnswer(environmentId, request.requestId);
+  const host = originHost(request.origin);
+  if (request.phase === "connecting") {
+    const browserLabel = request.connectingBrowserLabel?.trim() || request.browserLabel;
+    return (
+      <ChromeConnectingCard
+        environmentId={environmentId}
+        request={request}
+        heading={`${request.agentLabel} wants to open ${host} in ${browserLabel}`}
+        nextStep="You'll confirm the page here next."
+        position={position}
+        count={count}
+      />
+    );
+  }
+  const rest = request.displayUrl.startsWith(request.origin)
+    ? request.displayUrl.slice(request.origin.length)
+    : "";
+  const open = (decision: "allow_once" | "allow_thread") =>
+    void respond(decision, { browserId: request.browserId, expectedOrigin: request.origin });
+  return (
+    <div
+      className="px-4 py-3.5 sm:px-5 sm:py-4"
+      data-testid="computer-approval-card"
+      data-kind="chrome_open_tab"
+    >
+      <div className="space-y-2">
+        <CardHeading
+          heading={`${request.agentLabel} wants to open a tab in ${request.browserLabel}`}
+          position={position}
+          count={count}
+        />
+        {request.reason ? (
+          <p className="text-[13px] break-words text-muted-foreground">Why: {request.reason}</p>
+        ) : null}
+        <div className="surface-group px-3 py-2" data-testid="computer-open-tab-address">
+          <p className="text-sm font-medium break-all text-foreground">{host}</p>
+          {rest.length > 0 ? (
+            <p className="line-clamp-2 font-mono text-[12px] break-all text-muted-foreground">
+              {rest}
+            </p>
+          ) : null}
+        </div>
+        <p className="text-[12.5px] text-muted-foreground">
+          It opens in the background. The agent sees only this tab, and loses it if the tab leaves{" "}
+          {host}.
+        </p>
+        <CardError error={error} />
+      </div>
+      <div className="mt-3 flex flex-wrap items-center justify-end gap-2">
+        <Button
+          size="sm"
+          variant="destructive-outline"
+          disabled={responding}
+          onClick={() => void respond("deny")}
+        >
+          Deny
+        </Button>
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={responding}
+          onClick={() => open("allow_once")}
+        >
+          Open once
+        </Button>
+        <Button
+          size="sm"
+          variant="default"
+          disabled={responding}
+          onClick={() => open("allow_thread")}
+        >
+          Open for this thread
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+/** "Chrome" for Google Chrome, as the live rows say it; any other browser by its name. */
+function shortBrowserLabel(label: string): string {
+  return label === "Google Chrome" ? "Chrome" : label;
+}
+
+/**
+ * A tab the agent controls went to another site (a sign-in, or stripe.com
+ * sending it to docs.stripe.com). Threadlines has already let go of the tab;
+ * this card asks whether the agent may follow it there. Like the open-tab
+ * card, the new site is shown large and whole so a look-alike is easy to spot.
+ */
+function ChromeRedirectApprovalCard({
+  environmentId,
+  request,
+  position,
+  count,
+}: {
+  readonly environmentId: EnvironmentId;
+  readonly request: ComputerChromeRedirectApprovalRequest;
+  readonly position: number;
+  readonly count: number;
+}) {
+  const { responding, error, respond } = useApprovalAnswer(environmentId, request.requestId);
+  const fromHost = originHost(request.fromOrigin);
+  const toHost = originHost(request.toOrigin);
+  const rest = request.toDisplayUrl.startsWith(request.toOrigin)
+    ? request.toDisplayUrl.slice(request.toOrigin.length)
+    : "";
+  return (
+    <div
+      className="px-4 py-3.5 sm:px-5 sm:py-4"
+      data-testid="computer-approval-card"
+      data-kind="chrome_redirect"
+    >
+      <div className="space-y-2">
+        <CardHeading
+          heading={`${request.agentLabel}'s tab in ${shortBrowserLabel(request.browserLabel)} went to another site`}
+          position={position}
+          count={count}
+        />
+        <p className="text-[13px] break-words text-muted-foreground">{fromHost} sent the tab to:</p>
+        <div className="surface-group px-3 py-2" data-testid="computer-redirect-destination">
+          <p className="text-sm font-medium break-all text-foreground">{toHost}</p>
+          {rest.length > 1 ? (
+            <p className="line-clamp-2 font-mono text-[12px] break-all text-muted-foreground">
+              {rest}
+            </p>
+          ) : null}
+        </div>
+        <p className="text-[12.5px] text-muted-foreground">
+          {request.agentLabel} can't use the tab until you choose. Follow lets it keep this tab on{" "}
+          {toHost} only. Stop leaves the tab open without {request.agentLabel}.
+        </p>
+        <CardError error={error} />
+      </div>
+      <div className="mt-3 flex flex-wrap items-center justify-end gap-2">
+        <Button
+          size="sm"
+          variant="destructive-outline"
+          disabled={responding}
+          onClick={() => void respond("deny")}
+        >
+          Stop
+        </Button>
+        <Button
+          size="sm"
+          variant="default"
+          disabled={responding}
+          onClick={() =>
+            void respond("allow_thread", {
+              browserId: request.browserId,
+              expectedOrigin: request.toOrigin,
+            })
+          }
+        >
+          Follow
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+/** More tabs than this, and the list gets a filter. */
+const TAB_FILTER_FROM = 6;
+
+/** Whether a tab's title or site contains the filter text. */
+function tabMatches(tab: EligibleChromeTabSummary, query: string): boolean {
+  const needle = query.trim().toLocaleLowerCase();
+  if (needle.length === 0) return true;
+  return [tab.title, originHost(tab.origin)].some((text) =>
+    text.toLocaleLowerCase().includes(needle),
+  );
+}
+
+/**
+ * A pick names the tab and the site it showed. If the tab moves to another
+ * site before Share, a refresh drops the pick, so the user confirms the new one.
+ */
+function tabKey(tab: EligibleChromeTabSummary): string {
+  return `${tab.browserId}:${tab.targetId}:${tab.origin}`;
+}
+
+/**
+ * Keeps the card's tab list current: it asks again when the user comes back
+ * to Threadlines (from Chrome, most likely, with a new tab open), and on
+ * Refresh. Coming back only asks browsers already connected, so it never
+ * brings up the browser's Allow prompt; Refresh may connect again.
+ */
+function useTabListRefresh(environmentId: EnvironmentId, requestId: string, paused: boolean) {
+  const [refreshing, setRefreshing] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const clearError = useCallback(() => setError(null), []);
+  const inFlightCount = useRef(0);
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (paused) return;
+    const refreshQuietly = () => {
+      if (inFlightCount.current > 0 || document.visibilityState !== "visible") return;
+      inFlightCount.current += 1;
+      // A quiet refresh that fails (the card is closing, the browser quit) says
+      // nothing: the list on screen stays, and Refresh is there to try again.
+      // Async, so a computer gone offline (which throws at once) lands in catch too.
+      void (async () => refreshComputerApprovalTabs(environmentId, requestId))()
+        .catch(() => undefined)
+        .finally(() => {
+          inFlightCount.current = Math.max(0, inFlightCount.current - 1);
+        });
+    };
+    window.addEventListener("focus", refreshQuietly);
+    document.addEventListener("visibilitychange", refreshQuietly);
+    return () => {
+      window.removeEventListener("focus", refreshQuietly);
+      document.removeEventListener("visibilitychange", refreshQuietly);
+    };
+  }, [environmentId, requestId, paused]);
+
+  const refresh = useCallback(async () => {
+    setRefreshing(true);
+    setError(null);
+    inFlightCount.current += 1;
+    try {
+      await refreshComputerApprovalTabs(environmentId, requestId, { allowReconnect: true });
+    } catch (cause) {
+      if (mounted.current) setError(computerErrorText(cause));
+    } finally {
+      inFlightCount.current = Math.max(0, inFlightCount.current - 1);
+      if (mounted.current) setRefreshing(false);
+    }
+  }, [environmentId, requestId]);
+
+  return { refreshing, error, clearError, refresh };
+}
+
+function ChromeTabPickerCard({
+  environmentId,
+  request,
+  position,
+  count,
+}: {
+  readonly environmentId: EnvironmentId;
+  readonly request: ComputerChromeTabApprovalRequest;
+  readonly position: number;
+  readonly count: number;
+}) {
+  const {
+    responding,
+    error,
+    clearError: clearAnswerError,
+    respond,
+  } = useApprovalAnswer(environmentId, request.requestId);
+  // The list doesn't say which tab is in front, so with several the user picks one.
+  const [picked, setPicked] = useState<string | null>(
+    request.tabs.length === 1 ? tabKey(request.tabs[0]!) : null,
+  );
+  const [prevTabs, setPrevTabs] = useState(request.tabs);
+  // Once a picked tab leaves its origin or closes on refresh, clear the selection so
+  // returning to the old origin later still requires an explicit pick.
+  if (prevTabs !== request.tabs) {
+    setPrevTabs(request.tabs);
+    if (picked !== null && !request.tabs.some((candidate) => tabKey(candidate) === picked)) {
+      setPicked(null);
+    }
+  }
+  const [query, setQuery] = useState("");
+  const tabList = useTabListRefresh(environmentId, request.requestId, responding);
+  const listRef = useRef<HTMLDivElement>(null);
+  const filterable = request.tabs.length >= TAB_FILTER_FROM;
+  const shown = filterable
+    ? request.tabs.filter((candidate) => tabMatches(candidate, query))
+    : request.tabs;
+  // Only a tab the user can see can be shared: a pick the filter hides waits
+  // until the filter shows it again.
+  const tab = shown.find((candidate) => tabKey(candidate) === picked) ?? null;
+  const browserLabels = new Set(request.tabs.map((candidate) => candidate.browserLabel));
+  const browserLabel =
+    browserLabels.size === 1
+      ? request.tabs[0]!.browserLabel
+      : request.tabs.length === 0
+        ? "Chrome"
+        : null;
+  // With tabs from several browsers, each browser's tabs sit under its name.
+  const groups =
+    browserLabel === null
+      ? [...browserLabels]
+          .map((label) => ({
+            label,
+            tabs: shown.filter((candidate) => candidate.browserLabel === label),
+          }))
+          .filter((group) => group.tabs.length > 0)
+      : [{ label: null, tabs: shown }];
+
+  const share = (decision: "allow_once" | "allow_thread") => {
+    if (tab === null) return;
+    tabList.clearError();
+    void respond(decision, {
+      browserId: tab.browserId,
+      targetId: tab.targetId,
+      expectedOrigin: tab.origin,
+    });
+  };
+
+  const focusList = () => {
+    const radios = [...(listRef.current?.querySelectorAll<HTMLElement>('[role="radio"]') ?? [])];
+    (radios.find((radio) => radio.getAttribute("aria-checked") === "true") ?? radios[0])?.focus();
+  };
+
+  return (
+    <div
+      className="px-4 py-3.5 sm:px-5 sm:py-4"
+      data-testid="computer-approval-card"
+      data-kind="chrome_tab"
+    >
+      <div className="space-y-2">
+        <CardHeading
+          heading={
+            browserLabel === null
+              ? `${request.agentLabel} wants to use a browser tab`
+              : `${request.agentLabel} wants to use a tab in ${browserLabel}`
+          }
+          position={position}
+          count={count}
+        />
+        {request.reason ? (
+          <p className="text-[13px] break-words text-muted-foreground">Why: {request.reason}</p>
+        ) : null}
+        {request.tabs.length === 0 ? (
+          <p className="text-[13px] text-muted-foreground">
+            No tab can be shared. Open the page in {browserLabel ?? "your browser"}, then click
+            Refresh.
+          </p>
+        ) : (
+          <div
+            ref={listRef}
+            className="surface-group overflow-hidden"
+            data-testid="computer-tab-list"
+          >
+            {filterable ? (
+              <div className="flex items-center gap-2.5 border-b border-(--group-divider) ps-3 pe-3">
+                <SearchIcon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
+                <Input
+                  unstyled
+                  nativeInput
+                  type="search"
+                  size="sm"
+                  value={query}
+                  placeholder="Filter tabs"
+                  aria-label="Filter tabs"
+                  className="min-w-0 flex-1 text-sm [&_input]:px-0 [&_input]:placeholder:text-muted-foreground"
+                  onChange={(event) => setQuery(event.currentTarget.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === "ArrowDown") {
+                      event.preventDefault();
+                      focusList();
+                    } else if (event.key === "Enter" && shown.length === 1) {
+                      event.preventDefault();
+                      setPicked(tabKey(shown[0]!));
+                    } else if (event.key === "Escape" && query.length > 0) {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      setQuery("");
+                    }
+                  }}
+                />
+                <span
+                  className="shrink-0 text-xs text-muted-foreground tabular-nums select-none"
+                  data-testid="computer-tab-count"
+                >
+                  {shown.length === request.tabs.length
+                    ? `${request.tabs.length} tabs`
+                    : `${shown.length} of ${request.tabs.length}`}
+                </span>
+              </div>
+            ) : null}
+            {shown.length === 0 ? (
+              <div className="flex items-center justify-between gap-2 py-1.5 ps-3 pe-1.5">
+                <p className="min-w-0 truncate text-[13px] text-muted-foreground" role="status">
+                  No tab matches "{query.trim()}".
+                </p>
+                <Button size="xs" variant="ghost" onClick={() => setQuery("")}>
+                  Clear
+                </Button>
+              </div>
+            ) : (
+              <RadioGroup
+                aria-label="Tab to share"
+                value={tab ? tabKey(tab) : null}
+                onValueChange={(value) => setPicked(typeof value === "string" ? value : null)}
+                // Seven rows, then it scrolls. The height is whole rows, so none is cut in half at rest.
+                className="max-h-[calc(7*--spacing(8)+--spacing(2))] gap-0 overflow-y-auto p-1 sm:max-h-[calc(7*--spacing(7)+--spacing(2))]"
+              >
+                {groups.map((group) => (
+                  <Fragment key={group.label ?? "tabs"}>
+                    {group.label === null ? null : (
+                      <p className="shrink-0 px-2 pt-1.5 pb-0.5 text-xs text-muted-foreground select-none">
+                        {group.label}
+                      </p>
+                    )}
+                    {group.tabs.map((candidate) => (
+                      <TabOption
+                        key={`${candidate.browserId}:${candidate.targetId}`}
+                        tab={candidate}
+                      />
+                    ))}
+                  </Fragment>
+                ))}
+              </RadioGroup>
+            )}
+          </div>
+        )}
+        {tab !== null ? (
+          <p className="text-[12.5px] text-muted-foreground">
+            The agent sees only this tab, and loses it if the tab leaves {originHost(tab.origin)}.
+          </p>
+        ) : null}
+        <CardError error={error ?? tabList.error} />
+      </div>
+      <div className="mt-3 flex flex-wrap items-center justify-end gap-2">
+        <Button
+          size="sm"
+          variant="ghost"
+          className="me-auto"
+          disabled={responding || tabList.refreshing}
+          onClick={() => {
+            clearAnswerError();
+            void tabList.refresh();
+          }}
+        >
+          <RefreshCwIcon className={tabList.refreshing ? "animate-spin" : undefined} aria-hidden />
+          Refresh
+        </Button>
+        <Button
+          size="sm"
+          variant="destructive-outline"
+          disabled={responding}
+          onClick={() => {
+            tabList.clearError();
+            void respond("deny");
+          }}
+        >
+          Deny
+        </Button>
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={responding || tab === null}
+          onClick={() => share("allow_once")}
+        >
+          Share once
+        </Button>
+        <Button
+          size="sm"
+          variant="default"
+          disabled={responding || tab === null}
+          onClick={() => share("allow_thread")}
+        >
+          Share for this thread
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+/** One tab on one line: a check when picked, the title, and its site on the right. */
+function TabOption({ tab }: { readonly tab: EligibleChromeTabSummary }) {
+  const host = originHost(tab.origin);
+  const title = tab.title.trim() || host;
+  return (
+    <RadioPrimitive.Root
+      value={tabKey(tab)}
+      data-testid="computer-tab-option"
+      data-target-id={tab.targetId}
+      className="grid h-8 w-full shrink-0 cursor-pointer grid-cols-[1rem_minmax(0,1fr)_auto] items-center gap-x-2 rounded-md px-2 text-sm text-foreground outline-none select-none hover:bg-accent/60 focus-visible:inset-ring-2 focus-visible:inset-ring-focus-ring data-checked:bg-accent sm:h-7"
+    >
+      <RadioPrimitive.Indicator className="col-start-1 flex items-center">
+        <CheckIcon className="size-3.5" strokeWidth={2.5} aria-hidden />
+      </RadioPrimitive.Indicator>
+      <span className="col-start-2 truncate">{title}</span>
+      <span className="col-start-3 max-w-40 truncate text-xs text-muted-foreground sm:max-w-56">
+        {host}
+      </span>
+    </RadioPrimitive.Root>
+  );
+}

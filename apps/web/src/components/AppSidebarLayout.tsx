@@ -15,6 +15,7 @@ import { useLocation, useNavigate } from "@tanstack/react-router";
 import { useAppHistory } from "../appHistory";
 import { useCommandPaletteStore } from "../commandPaletteStore";
 import { isKeyboardOwnedByDialog, isPaletteLaunchedDialogOpen } from "../commands/shortcutBlock";
+import { readPrimaryEnvironmentDescriptor } from "../environments/primary";
 import { isKnownEnvironment } from "../environments/runtime";
 import { useHandleNewThread } from "../hooks/useHandleNewThread";
 import { getClientSettings } from "../hooks/useSettings";
@@ -185,7 +186,8 @@ function AppShellCommands({ hasList }: { readonly hasList: boolean }) {
           });
           return;
         case "open-thread": {
-          const environmentId = payload?.environmentId;
+          const environmentId =
+            payload?.environmentId ?? readPrimaryEnvironmentDescriptor()?.environmentId;
           const threadId = payload?.threadId;
           if (!environmentId || !threadId) {
             return;

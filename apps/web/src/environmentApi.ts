@@ -41,6 +41,17 @@ export function createEnvironmentApi(rpcClient: WsRpcClient): EnvironmentApi {
       claim: (claim) => rpcClient.previewAutomation.claim(claim),
       active: (activity) => rpcClient.previewAutomation.active(activity),
     },
+    computer: {
+      getState: rpcClient.computer.getState,
+      subscribeState: (listener) => rpcClient.computer.subscribeState(listener),
+      respondApproval: rpcClient.computer.respondApproval,
+      refreshApprovalTabs: rpcClient.computer.refreshApprovalTabs,
+      pauseGrant: rpcClient.computer.pauseGrant,
+      stopGrant: rpcClient.computer.stopGrant,
+      stopAll: rpcClient.computer.stopAll,
+      updateAppList: rpcClient.computer.updateAppList,
+      disconnectChrome: rpcClient.computer.disconnectChrome,
+    },
     device: {
       list: rpcClient.device.list,
       updateTool: rpcClient.device.updateTool,

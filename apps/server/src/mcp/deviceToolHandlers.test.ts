@@ -46,6 +46,7 @@ describe("device tools under outside work", () => {
           pages: true,
           commands: true,
           device: true,
+          computer: false,
           roomTools: new Set(),
           outsideLimit: { names: ["Helper laptop"], projectIds: null },
         };

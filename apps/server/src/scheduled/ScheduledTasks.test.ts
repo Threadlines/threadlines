@@ -1398,6 +1398,7 @@ it.layer(NodeServices.layer)("schedule tools", (it) => {
     pages: false,
     commands: false,
     device: false,
+    computer: false,
     roomTools: new Set(roomToolsFor(undefined, { scheduledRun })),
   });
 

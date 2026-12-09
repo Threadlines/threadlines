@@ -10,6 +10,7 @@ import * as Ref from "effect/Ref";
 import * as NetService from "@threadlines/shared/Net";
 
 import * as DesktopAppSettings from "../settings/DesktopAppSettings.ts";
+import * as DesktopControlServer from "../computerUse/DesktopControlServer.ts";
 import * as DesktopBackendManager from "./DesktopBackendManager.ts";
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 import * as DesktopObservability from "../app/DesktopObservability.ts";
@@ -189,6 +190,7 @@ const resolveBackendStartConfig = Effect.fn("desktop.backendConfiguration.resolv
     readonly observabilitySettings: BackendObservabilitySettings;
     /** The desktop already read the user's shell environment, which the backend inherits. */
     readonly shellEnvironmentPrepared: boolean;
+    readonly desktopControl?: DesktopControlServer.DesktopControlEndpointInfo | undefined;
   }): Effect.fn.Return<
     DesktopBackendManager.DesktopBackendStartConfig,
     never,
@@ -220,6 +222,12 @@ const resolveBackendStartConfig = Effect.fn("desktop.backendConfiguration.resolv
         tailscaleServeEnabled: backendExposure.tailscaleServeEnabled,
         tailscaleServePort: backendExposure.tailscaleServePort,
         ...(input.shellEnvironmentPrepared ? { shellEnvironmentPrepared: true } : {}),
+        ...(input.desktopControl !== undefined
+          ? {
+              desktopControlUrl: input.desktopControl.url,
+              desktopControlToken: input.desktopControl.token,
+            }
+          : {}),
         ...Option.match(input.observabilitySettings.otlpTracesUrl, {
           onNone: () => ({}),
           onSome: (otlpTracesUrl) => ({ otlpTracesUrl }),
@@ -244,6 +252,7 @@ export const layer = Layer.effect(
     const desktopSettings = yield* DesktopAppSettings.DesktopAppSettings;
     const net = yield* NetService.NetService;
     const shellEnvironment = yield* DesktopShellEnvironment.DesktopShellEnvironment;
+    const desktopControl = yield* Effect.serviceOption(DesktopControlServer.DesktopControlServer);
     const tokenRef = yield* Ref.make(Option.none<string>());
 
     return DesktopBackendConfiguration.of({
@@ -262,11 +271,15 @@ export const layer = Layer.effect(
           Effect.provideService(FileSystem.FileSystem, fileSystem),
           Effect.provideService(DesktopEnvironment.DesktopEnvironment, environment),
         );
+        const controlEndpoint = Option.isSome(desktopControl)
+          ? yield* desktopControl.value.endpoint
+          : undefined;
         return yield* resolveBackendStartConfig({
           bootstrapToken,
           launchId,
           observabilitySettings,
           shellEnvironmentPrepared: yield* shellEnvironment.prepared,
+          desktopControl: controlEndpoint,
         }).pipe(
           Effect.provideService(DesktopEnvironment.DesktopEnvironment, environment),
           Effect.provideService(DesktopServerExposure.DesktopServerExposure, serverExposure),

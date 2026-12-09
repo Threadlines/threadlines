@@ -279,6 +279,12 @@ export const ProviderSessionStartInput = Schema.Struct({
    */
   deviceTools: Schema.optional(Schema.Boolean),
   /**
+   * Attach native macOS computer-use and real Chrome tools (`threadlines_computer`,
+   * docs/design/native-computer-use-and-chrome.md). Set when either `enableComputerUse`
+   * or `enableChromeControl` is on. Never for a locked-down side runtime.
+   */
+  computerTools: Schema.optional(Schema.Boolean),
+  /**
    * Whether provider-native prompt suggestions may run in this session.
    * Defaults to true when omitted; set to false for automated or
    * non-interactive threads (attached children, scheduled runs, outside-agent

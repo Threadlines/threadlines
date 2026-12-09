@@ -84,6 +84,7 @@ import { ComputerLinkRepository, isUsableLink } from "../../links/ComputerLinkRe
 import { OutsideAgentConnectionRepository } from "../../outsideAgents/OutsideAgentConnectionRepository.ts";
 import { OutsideAgentConnections } from "../../outsideAgents/OutsideAgentConnections.ts";
 import { ProjectContext } from "../../projectContext/ProjectContext.ts";
+import { ComputerControlService } from "../../computerUse/ComputerControlService.ts";
 import { CLAUDE_GOALS_UPDATE_DETAIL } from "../../provider/Drivers/ClaudeGoals.ts";
 import {
   hasAgentRecords,
@@ -673,6 +674,7 @@ const make = Effect.gen(function* () {
   const vcsStatusBroadcaster = yield* VcsStatusBroadcaster;
   const textGeneration = yield* TextGeneration;
   const serverSettingsService = yield* ServerSettingsService;
+  const computerControl = yield* Effect.serviceOption(ComputerControlService);
   const analytics = yield* Effect.serviceOption(AnalyticsService);
   // Absent on a CLI-only server, which has no agents to bring in.
   const providerRegistry = yield* Effect.serviceOption(ProviderRegistry);
@@ -768,6 +770,13 @@ const make = Effect.gen(function* () {
    * session starts again with the thread as it is then.
    */
   const sessionsStartedFenced = new Set<ThreadId>();
+  /**
+   * Whether `computerTools` (`threadlines_computer`) was enabled when a live
+   * runtime started. Turning on Mac app or real Chrome control in Settings
+   * while a conversation is already running restarts the runtime on its next
+   * idle turn so the model receives the MCP server and instructions.
+   */
+  const sessionsStartedWithComputerTools = new Map<ThreadId, boolean>();
 
   /**
    * Which optional groups on `threadlines_room` were listed when a live
@@ -1733,9 +1742,13 @@ const make = Effect.gen(function* () {
       (thread.remoteOrigin ?? null) !== null ||
       (thread.scheduledRun ?? null) !== null ||
       (thread.outsideOrigin ?? null) !== null;
+    const computerToolsWanted =
+      !fencedOff &&
+      (toolSettings?.enableComputerUse === true || toolSettings?.enableChromeControl === true);
     const noteSessionFence = Effect.sync(() => {
       if (fencedOff) sessionsStartedFenced.add(sessionKey);
       else sessionsStartedFenced.delete(sessionKey);
+      sessionsStartedWithComputerTools.set(sessionKey, computerToolsWanted);
       if (roomToolsWanted || guideTools) {
         sessionsStartedRoomScope.set(sessionKey, {
           inRoom: threadInRoom,
@@ -1975,6 +1988,7 @@ const make = Effect.gen(function* () {
       toolSettings.agentDeviceAccess === true
         ? { deviceTools: true }
         : {}),
+      ...(computerToolsWanted ? { computerTools: true } : {}),
       ...(suppressPromptSuggestions ? { promptSuggestions: false } : {}),
       runtimeMode: desiredRuntimeMode,
       interactionMode: desiredInteractionMode,
@@ -2412,9 +2426,14 @@ const make = Effect.gen(function* () {
             activeSession !== undefined &&
             activeSession.roomTools !== false &&
             appToolsExpanded));
+      const computerToolsMissing =
+        computerToolsWanted &&
+        activeSession !== undefined &&
+        sessionsStartedWithComputerTools.get(sessionKey) === false;
       const roomToolsMissing =
         (roomToolsWanted && activeSession?.roomTools === undefined) ||
         roomScopeExpanded ||
+        computerToolsMissing ||
         (!fencedOff && activeSession !== undefined && sessionsStartedFenced.has(sessionKey));
       // An agent outside text reached sheds it by starting fresh for a turn
       // that isn't from outside: the old runtime, and whatever it left
@@ -7981,14 +8000,17 @@ const make = Effect.gen(function* () {
     }
     const turnFinished =
       previousStatus === "running" && session.status === "ready" && !session.activeTurnId;
-    // A turn that ended any other way sends nothing on its own: an outside
-    // agent's message waiting for it is taken back, as Stop takes it back.
-    if (
+    const turnEndedAbnormally =
       (previousStatus === "running" || previousStatus === "starting") &&
       (session.status === "error" ||
         session.status === "interrupted" ||
-        session.status === "stopped")
-    ) {
+        session.status === "stopped");
+    if ((turnFinished || turnEndedAbnormally) && Option.isSome(computerControl)) {
+      yield* computerControl.value.notifyThreadTurnEnded(threadId).pipe(Effect.ignore);
+    }
+    // A turn that ended any other way sends nothing on its own: an outside
+    // agent's message waiting for it is taken back, as Stop takes it back.
+    if (turnEndedAbnormally) {
       yield* takeBackOutsideQueued(threadId, event.occurredAt);
     }
     // In a room, a message queued for another agent can not take the slot
@@ -9707,6 +9729,9 @@ const make = Effect.gen(function* () {
         settings.agentDeviceAccess === true
           ? { deviceTools: true }
           : {}),
+        ...(settings?.enableComputerUse === true || settings?.enableChromeControl === true
+          ? { computerTools: true }
+          : {}),
       });
 
       if (isWorktreeDraft && Option.isSome(standbyWorktreePool) && reactorScope !== undefined) {
@@ -9932,6 +9957,10 @@ const make = Effect.gen(function* () {
           settings?.enableDevices === true &&
           settings.agentDeviceAccess === true
             ? { deviceTools: true }
+            : {}),
+          ...(!fencedOff &&
+          (settings?.enableComputerUse === true || settings?.enableChromeControl === true)
+            ? { computerTools: true }
             : {}),
         })
         .pipe(Effect.forkIn(reactorScope), Effect.asVoid);

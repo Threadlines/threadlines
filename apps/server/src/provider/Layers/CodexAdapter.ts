@@ -3348,6 +3348,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
     readonly agentPages: boolean;
     readonly commandRequests: boolean;
     readonly deviceTools: boolean;
+    readonly computerTools: boolean;
   }) =>
     fileSystem.realPath(input.cwd).pipe(
       Effect.orElseSucceed(() => input.cwd),
@@ -3366,6 +3367,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           agentPages: input.agentPages,
           commandRequests: input.commandRequests,
           deviceTools: input.deviceTools,
+          computerTools: input.computerTools,
           hasRealtimeAudio: options?.publishRealtimeAudio !== undefined,
         }),
       ),
@@ -3614,6 +3616,9 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             ? { commandRequests: true }
             : {}),
           ...(input.deviceTools === true && sideAnswer === undefined ? { deviceTools: true } : {}),
+          ...(input.computerTools === true && sideAnswer === undefined
+            ? { computerTools: true }
+            : {}),
           runtimeMode: input.runtimeMode,
           ...(input.modelSelection?.instanceId === boundInstanceId
             ? { model: input.modelSelection.model }
@@ -3656,6 +3661,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 agentPages: runtimeInput.agentPages === true,
                 commandRequests: runtimeInput.commandRequests === true,
                 deviceTools: runtimeInput.deviceTools === true,
+                computerTools: runtimeInput.computerTools === true,
               })
             : undefined;
         const rawAdoptedStandby =
@@ -4996,6 +5002,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
       const agentPages = input.agentPages === true;
       const commandRequests = input.commandRequests === true;
       const deviceTools = input.deviceTools === true;
+      const computerTools = input.computerTools === true;
       const fingerprint = yield* codexStandbyFingerprint({
         cwd,
         runtimeMode: input.runtimeMode,
@@ -5007,6 +5014,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
         agentPages,
         commandRequests,
         deviceTools,
+        computerTools,
       });
       const standbyRuntimeInput: CodexSessionRuntimeOptions = {
         threadId: input.threadId,
@@ -5023,6 +5031,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
         ...(agentPages ? { agentPages: true } : {}),
         ...(commandRequests ? { commandRequests: true } : {}),
         ...(deviceTools ? { deviceTools: true } : {}),
+        ...(computerTools ? { computerTools: true } : {}),
         runtimeMode: input.runtimeMode,
         ...(options?.publishRealtimeAudio
           ? {

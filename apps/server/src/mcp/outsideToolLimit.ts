@@ -54,6 +54,9 @@ export const outsideBrowserDetail = (limit: OutsideToolLimit) =>
 export const outsideDeviceDetail = (limit: OutsideToolLimit) =>
   `Devices are off for this agent while ${namesText(limit.names)}'s work limits its session. They're back once the agent starts fresh.`;
 
+export const outsideComputerDetail = (limit: OutsideToolLimit) =>
+  `Computer and real Chrome control are off for this agent while ${namesText(limit.names)}'s work limits its session. They're back once the agent starts fresh.`;
+
 /** Whether a read of `projectId` stays inside the limit. */
 export const limitReaches = (limit: OutsideToolLimit, projectId: ProjectId) =>
   limit.projectIds === null || limit.projectIds.has(projectId);

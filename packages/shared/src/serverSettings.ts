@@ -89,6 +89,8 @@ export function applyServerSettingsPatch(
   const writerSelectionPatch = patch.sourceControlWriterModelSelection;
   const {
     automaticGitFetchInterval,
+    computerAlwaysAllowedApps,
+    computerBlockedApps,
     newThreadModelSelection,
     newThreadRoomAgents,
     sourceControlReviewModelSelection,
@@ -103,6 +105,8 @@ export function applyServerSettingsPatch(
       ? { providerInstances: patch.providerInstances }
       : {}),
     ...(automaticGitFetchInterval !== undefined ? { automaticGitFetchInterval } : {}),
+    ...(computerAlwaysAllowedApps !== undefined ? { computerAlwaysAllowedApps } : {}),
+    ...(computerBlockedApps !== undefined ? { computerBlockedApps } : {}),
     ...(newThreadModelSelection !== undefined ? { newThreadModelSelection } : {}),
     ...(newThreadRoomAgents !== undefined ? { newThreadRoomAgents } : {}),
     ...(sourceControlReviewModelSelection !== undefined

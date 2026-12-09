@@ -25,6 +25,7 @@ import { Route as ChatUsageRouteImport } from './routes/_chat.usage'
 import { Route as SettingsIndexRouteImport } from './routes/settings.index'
 import { Route as SettingsAppearanceRouteImport } from './routes/settings.appearance'
 import { Route as SettingsArchivedRouteImport } from './routes/settings.archived'
+import { Route as SettingsComputerRouteImport } from './routes/settings.computer'
 import { Route as SettingsConnectionsRouteImport } from './routes/settings.connections'
 import { Route as SettingsDevicesRouteImport } from './routes/settings.devices'
 import { Route as SettingsDiagnosticsRouteImport } from './routes/settings.diagnostics'
@@ -119,6 +120,11 @@ const SettingsAppearanceRoute = SettingsAppearanceRouteImport.update({
 const SettingsArchivedRoute = SettingsArchivedRouteImport.update({
   id: '/archived',
   path: '/archived',
+  getParentRoute: () => SettingsRoute,
+} as any)
+const SettingsComputerRoute = SettingsComputerRouteImport.update({
+  id: '/computer',
+  path: '/computer',
   getParentRoute: () => SettingsRoute,
 } as any)
 const SettingsConnectionsRoute = SettingsConnectionsRouteImport.update({
@@ -219,6 +225,7 @@ export interface FileRoutesByFullPath {
   '/usage': typeof ChatUsageRoute
   '/settings/appearance': typeof SettingsAppearanceRoute
   '/settings/archived': typeof SettingsArchivedRoute
+  '/settings/computer': typeof SettingsComputerRoute
   '/settings/connections': typeof SettingsConnectionsRoute
   '/settings/devices': typeof SettingsDevicesRoute
   '/settings/diagnostics': typeof SettingsDiagnosticsRoute
@@ -249,6 +256,7 @@ export interface FileRoutesByTo {
   '/usage': typeof ChatUsageRoute
   '/settings/appearance': typeof SettingsAppearanceRoute
   '/settings/archived': typeof SettingsArchivedRoute
+  '/settings/computer': typeof SettingsComputerRoute
   '/settings/connections': typeof SettingsConnectionsRoute
   '/settings/devices': typeof SettingsDevicesRoute
   '/settings/diagnostics': typeof SettingsDiagnosticsRoute
@@ -284,6 +292,7 @@ export interface FileRoutesById {
   '/_chat/usage': typeof ChatUsageRoute
   '/settings/appearance': typeof SettingsAppearanceRoute
   '/settings/archived': typeof SettingsArchivedRoute
+  '/settings/computer': typeof SettingsComputerRoute
   '/settings/connections': typeof SettingsConnectionsRoute
   '/settings/devices': typeof SettingsDevicesRoute
   '/settings/diagnostics': typeof SettingsDiagnosticsRoute
@@ -320,6 +329,7 @@ export interface FileRouteTypes {
     | '/usage'
     | '/settings/appearance'
     | '/settings/archived'
+    | '/settings/computer'
     | '/settings/connections'
     | '/settings/devices'
     | '/settings/diagnostics'
@@ -350,6 +360,7 @@ export interface FileRouteTypes {
     | '/usage'
     | '/settings/appearance'
     | '/settings/archived'
+    | '/settings/computer'
     | '/settings/connections'
     | '/settings/devices'
     | '/settings/diagnostics'
@@ -384,6 +395,7 @@ export interface FileRouteTypes {
     | '/_chat/usage'
     | '/settings/appearance'
     | '/settings/archived'
+    | '/settings/computer'
     | '/settings/connections'
     | '/settings/devices'
     | '/settings/diagnostics'
@@ -524,6 +536,13 @@ declare module '@tanstack/react-router' {
       path: '/archived'
       fullPath: '/settings/archived'
       preLoaderRoute: typeof SettingsArchivedRouteImport
+      parentRoute: typeof SettingsRoute
+    }
+    '/settings/computer': {
+      id: '/settings/computer'
+      path: '/computer'
+      fullPath: '/settings/computer'
+      preLoaderRoute: typeof SettingsComputerRouteImport
       parentRoute: typeof SettingsRoute
     }
     '/settings/connections': {
@@ -691,6 +710,7 @@ const ChatRouteWithChildren = ChatRoute._addFileChildren(ChatRouteChildren)
 interface SettingsRouteChildren {
   SettingsAppearanceRoute: typeof SettingsAppearanceRoute
   SettingsArchivedRoute: typeof SettingsArchivedRoute
+  SettingsComputerRoute: typeof SettingsComputerRoute
   SettingsConnectionsRoute: typeof SettingsConnectionsRoute
   SettingsDevicesRoute: typeof SettingsDevicesRoute
   SettingsDiagnosticsRoute: typeof SettingsDiagnosticsRoute
@@ -707,6 +727,7 @@ interface SettingsRouteChildren {
 const SettingsRouteChildren: SettingsRouteChildren = {
   SettingsAppearanceRoute: SettingsAppearanceRoute,
   SettingsArchivedRoute: SettingsArchivedRoute,
+  SettingsComputerRoute: SettingsComputerRoute,
   SettingsConnectionsRoute: SettingsConnectionsRoute,
   SettingsDevicesRoute: SettingsDevicesRoute,
   SettingsDiagnosticsRoute: SettingsDiagnosticsRoute,

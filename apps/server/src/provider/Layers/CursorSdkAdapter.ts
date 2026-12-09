@@ -58,6 +58,7 @@ import { ServerConfig } from "../../config.ts";
 import {
   BROWSER_MCP_SERVER_NAME,
   mcpCommandsEndpointUrl,
+  mcpComputerEndpointUrl,
   mcpDeviceEndpointUrl,
   mcpEndpointUrl,
   mcpPagesEndpointUrl,
@@ -67,6 +68,7 @@ import {
   buildCommandRequestInstructions,
   COMMANDS_MCP_SERVER_NAME,
 } from "../../mcp/commandTools.ts";
+import { COMPUTER_MCP_SERVER_NAME } from "../../mcp/computerTools.ts";
 import { DEVICE_MCP_SERVER_NAME } from "../../mcp/deviceTools.ts";
 import { buildGuideInstructions } from "../../mcp/guideTools.ts";
 import { mcpSessionRegistry } from "../../mcp/McpSessionRegistry.ts";
@@ -75,6 +77,7 @@ import { ROOM_MCP_SERVER_NAME, roomEndpointGrant } from "../../mcp/roomToolAcces
 import { buildScheduleInstructions } from "../../mcp/scheduleTools.ts";
 import { ensurePageAssetsDir } from "../../pages/PageStore.ts";
 import { isLinkedWorktreeCheckout } from "../../vcs/CheckoutPresence.ts";
+import { buildComputerInstructions } from "../computerInstructions.ts";
 import { buildDeviceInstructions } from "../deviceInstructions.ts";
 import {
   type ProviderAdapterError,
@@ -173,6 +176,7 @@ interface SessionState {
   readonly agentPageAssetsDir: string | undefined;
   readonly commandRequests: boolean;
   readonly deviceTools: boolean;
+  readonly computerTools: boolean;
   readonly instructionsPrefix: string;
   readonly hostMcpBridgeUrls: ReadonlyArray<string>;
   agentId: string;
@@ -282,6 +286,7 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
     mcpPagesEndpointUrl(serverConfig.port),
     mcpCommandsEndpointUrl(serverConfig.port),
     mcpDeviceEndpointUrl(serverConfig.port),
+    mcpComputerEndpointUrl(serverConfig.port),
   ];
 
   const buildSessionMcpServers = (
@@ -320,6 +325,13 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
       servers[DEVICE_MCP_SERVER_NAME] = {
         type: "http",
         url: mcpDeviceEndpointUrl(serverConfig.port),
+        headers: authHeader,
+      };
+    }
+    if (ctx.computerTools) {
+      servers[COMPUTER_MCP_SERVER_NAME] = {
+        type: "http",
+        url: mcpComputerEndpointUrl(serverConfig.port),
         headers: authHeader,
       };
     }
@@ -1021,6 +1033,7 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
     readonly agentPageAssetsDir: string | undefined;
     readonly commandRequests: boolean;
     readonly deviceTools: boolean;
+    readonly computerTools: boolean;
     readonly scheduleTools: boolean;
     readonly roomEndpoint: boolean;
     readonly managedWorktree: boolean;
@@ -1035,6 +1048,9 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
         ? [buildCommandRequestInstructions({ toolPrefix: `mcp__${COMMANDS_MCP_SERVER_NAME}__` })]
         : []),
       ...(input.deviceTools ? [buildDeviceInstructions(`mcp__${DEVICE_MCP_SERVER_NAME}__`)] : []),
+      ...(input.computerTools
+        ? [buildComputerInstructions(`mcp__${COMPUTER_MCP_SERVER_NAME}__`)]
+        : []),
       ...(input.scheduleTools
         ? [buildScheduleInstructions({ toolPrefix: `mcp__${ROOM_MCP_SERVER_NAME}__` })]
         : []),
@@ -1179,6 +1195,7 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
         const roomGrant = roomEndpointGrant(input, undefined);
         const commandRequests = input.commandRequests === true;
         const deviceTools = input.deviceTools === true;
+        const computerTools = input.computerTools === true;
         const [agentPageAssetsDir, managedWorktree] = yield* Effect.all(
           [
             input.agentPages === true
@@ -1201,6 +1218,7 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
           pages: agentPageAssetsDir !== undefined,
           commands: commandRequests,
           device: deviceTools,
+          computer: computerTools,
           scheduledRun: input.scheduledRunTools === true,
           guideOnly: roomGrant.guideOnly,
         });
@@ -1325,6 +1343,7 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
           agentPageAssetsDir,
           commandRequests,
           deviceTools,
+          computerTools,
           scheduleTools: roomTools && input.scheduleTools === true,
           roomEndpoint: roomGrant.attach,
           managedWorktree,
@@ -1348,6 +1367,7 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
           agentPageAssetsDir,
           commandRequests,
           deviceTools,
+          computerTools,
           instructionsPrefix,
           hostMcpBridgeUrls,
           agentId,

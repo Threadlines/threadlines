@@ -31,6 +31,7 @@ import {
   DEFERRED_TOOL_CALL_NAME,
   DEFERRED_TOOL_HELP_NAME,
 } from "../../mcp/deferredToolDispatch.ts";
+import { COMPUTER_MCP_SERVER_NAME, COMPUTER_TOOLS } from "../../mcp/computerTools.ts";
 import { DEVICE_MCP_SERVER_NAME, DEVICE_TOOLS } from "../../mcp/deviceTools.ts";
 import { BROWSER_MCP_SERVER_NAME } from "../../mcp/McpHttpServer.ts";
 import { PAGES_MCP_SERVER_NAME } from "../../mcp/pageTools.ts";
@@ -350,6 +351,10 @@ const DIRECT_THREADLINES_MCP_TITLES: ReadonlyMap<
   register(
     DEVICE_MCP_SERVER_NAME,
     DEVICE_TOOLS.map((tool) => tool.name),
+  );
+  register(
+    COMPUTER_MCP_SERVER_NAME,
+    COMPUTER_TOOLS.map((tool) => tool.name),
   );
   register(BROWSER_MCP_SERVER_NAME, [
     ...Object.keys(BrowserStandardToolkit.tools),

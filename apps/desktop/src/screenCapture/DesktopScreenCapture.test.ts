@@ -119,6 +119,7 @@ function screenCaptureLayer(input: {
     openExternal: input.openExternal ?? (() => Effect.succeed(true)),
     openPath: () => Effect.succeed(true),
     openScreenClip: input.openScreenClip ?? (() => Effect.succeed(true)),
+    openMacosPrivacySettings: () => Effect.succeed(true),
     copyText: () => Effect.void,
   } satisfies ElectronShell.ElectronShellShape);
   const spawnerLayer =

@@ -84,6 +84,7 @@ import {
   BROWSER_MCP_SERVER_NAME,
   mcpEndpointUrl,
   mcpCommandsEndpointUrl,
+  mcpComputerEndpointUrl,
   mcpDeviceEndpointUrl,
   mcpPagesEndpointUrl,
   mcpRoomEndpointUrl,
@@ -93,6 +94,7 @@ import {
   buildCommandRequestInstructions,
   COMMANDS_MCP_SERVER_NAME,
 } from "../../mcp/commandTools.ts";
+import { COMPUTER_MCP_SERVER_NAME } from "../../mcp/computerTools.ts";
 import { DEVICE_MCP_SERVER_NAME } from "../../mcp/deviceTools.ts";
 import {
   DEFERRED_TOOL_CALL_NAME,
@@ -111,6 +113,7 @@ import { buildScheduleInstructions } from "../../mcp/scheduleTools.ts";
 import { ensurePageAssetsDir } from "../../pages/PageStore.ts";
 import { withoutProjectNoteWriteInstruction } from "../../projectContext/projectNotesAccess.ts";
 import { isLinkedWorktreeCheckout } from "../../vcs/CheckoutPresence.ts";
+import { buildComputerInstructions } from "../computerInstructions.ts";
 import { buildDeviceInstructions } from "../deviceInstructions.ts";
 import { FILE_LINK_INSTRUCTIONS } from "../fileLinkInstructions.ts";
 import {
@@ -276,6 +279,7 @@ export function buildAcpSystemPromptAppend(input: {
   readonly pageAssetsDir?: string;
   readonly commandRequests: boolean;
   readonly deviceTools: boolean;
+  readonly computerTools?: boolean;
   readonly scheduleTools: boolean;
   readonly guide: boolean;
   /** True when the room endpoint only exposes `app_guide` (no deferred room tools). */
@@ -338,6 +342,9 @@ export function buildAcpSystemPromptAppend(input: {
             ]
           : []),
         ...(input.deviceTools ? [buildDeviceInstructions(prefixFor(DEVICE_MCP_SERVER_NAME))] : []),
+        ...(input.computerTools
+          ? [buildComputerInstructions(prefixFor(COMPUTER_MCP_SERVER_NAME))]
+          : []),
         ...(input.scheduleTools
           ? [
               buildScheduleInstructions({
@@ -443,6 +450,7 @@ const PREAPPROVED_THREADLINES_MCP_SERVERS: ReadonlySet<string> = new Set([
   PAGES_MCP_SERVER_NAME,
   COMMANDS_MCP_SERVER_NAME,
   DEVICE_MCP_SERVER_NAME,
+  COMPUTER_MCP_SERVER_NAME,
 ]);
 
 interface AcpSessionContext {
@@ -2261,6 +2269,8 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
           const commandRequestsRequested = input.commandRequests === true && lockdown === undefined;
           // The device tools likewise.
           const deviceToolsRequested = input.deviceTools === true && lockdown === undefined;
+          // Native Mac computer-use and real Chrome tools likewise.
+          const computerToolsRequested = input.computerTools === true && lockdown === undefined;
           // Run user MCP server resolution, worktree detection, and page-asset
           // folder setup in parallel before checking for a thread-scoped standby
           // or minting credentials and spawning.
@@ -2296,6 +2306,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
             PAGES_MCP_SERVER_NAME.toLowerCase(),
             COMMANDS_MCP_SERVER_NAME.toLowerCase(),
             DEVICE_MCP_SERVER_NAME.toLowerCase(),
+            COMPUTER_MCP_SERVER_NAME.toLowerCase(),
           ]);
           const preloadedUserMcpServers = rawPreloadedUserMcpServers.filter((server) => {
             const lower = server.name.trim().toLowerCase();
@@ -2336,6 +2347,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                   agentPagesRequested,
                   commandRequestsRequested,
                   deviceToolsRequested,
+                  computerToolsRequested,
                   projectInstructions: input.projectInstructions ?? "",
                   runsInManagedWorktree,
                   preloadedMcp: [...preloadedUserMcpServers].sort((a, b) =>
@@ -2430,6 +2442,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                   pages: agentPagesRequested,
                   commands: commandRequestsRequested,
                   device: deviceToolsRequested,
+                  computer: computerToolsRequested,
                   ...(sideKind !== undefined ? { sideKind } : {}),
                   scheduledRun: lockdown === undefined && input.scheduledRunTools === true,
                   guideOnly: roomGrant.guideOnly,
@@ -2504,6 +2517,16 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                           type: "http" as const,
                           name: DEVICE_MCP_SERVER_NAME,
                           url: mcpDeviceEndpointUrl(serverConfig.port),
+                          headers: authorization,
+                        },
+                      ]
+                    : []),
+                  ...(computerToolsRequested
+                    ? [
+                        {
+                          type: "http" as const,
+                          name: COMPUTER_MCP_SERVER_NAME,
+                          url: mcpComputerEndpointUrl(serverConfig.port),
                           headers: authorization,
                         },
                       ]
@@ -2584,6 +2607,10 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
               lockdown === undefined &&
               credential !== undefined &&
               attachedMcpServerNames.has(DEVICE_MCP_SERVER_NAME);
+            const computerAttached =
+              lockdown === undefined &&
+              credential !== undefined &&
+              attachedMcpServerNames.has(COMPUTER_MCP_SERVER_NAME);
             const roomAttached =
               credential !== undefined && attachedMcpServerNames.has(ROOM_MCP_SERVER_NAME);
             const additionalDirectories =
@@ -2625,6 +2652,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                 : {}),
               commandRequests: commandsAttached,
               deviceTools: deviceAttached,
+              computerTools: computerAttached,
               scheduleTools:
                 lockdown === undefined &&
                 roomAttached &&
@@ -6424,6 +6452,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
         const agentPagesRequested = input.agentPages === true;
         const commandRequestsRequested = input.commandRequests === true;
         const deviceToolsRequested = input.deviceTools === true;
+        const computerToolsRequested = input.computerTools === true;
         const { rawPreloadedUserMcpServers, runsInManagedWorktree } = yield* Effect.all(
           {
             rawPreloadedUserMcpServers:
@@ -6446,6 +6475,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
           PAGES_MCP_SERVER_NAME.toLowerCase(),
           COMMANDS_MCP_SERVER_NAME.toLowerCase(),
           DEVICE_MCP_SERVER_NAME.toLowerCase(),
+          COMPUTER_MCP_SERVER_NAME.toLowerCase(),
         ]);
         const preloadedUserMcpServers = rawPreloadedUserMcpServers.filter((server) => {
           const lower = server.name.trim().toLowerCase();
@@ -6469,6 +6499,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
           agentPagesRequested,
           commandRequestsRequested,
           deviceToolsRequested,
+          computerToolsRequested,
           projectInstructions: input.projectInstructions ?? "",
           runsInManagedWorktree,
           preloadedMcp: [...preloadedUserMcpServers].sort((a, b) => a.name.localeCompare(b.name)),
@@ -6500,6 +6531,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                   pages: agentPagesRequested,
                   commands: commandRequestsRequested,
                   device: deviceToolsRequested,
+                  computer: computerToolsRequested,
                   scheduledRun: input.scheduledRunTools === true,
                   guideOnly: roomGrant.guideOnly,
                   ...(descriptor.compactDeferredMcpTools === true
@@ -6573,6 +6605,16 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                           },
                         ]
                       : []),
+                    ...(computerToolsRequested
+                      ? [
+                          {
+                            type: "http" as const,
+                            name: COMPUTER_MCP_SERVER_NAME,
+                            url: mcpComputerEndpointUrl(serverConfig.port),
+                            headers: authorization,
+                          },
+                        ]
+                      : []),
                   ];
             const bridgedPreloadedUserMcpServers =
               mcpElicitationBridge !== undefined
@@ -6623,6 +6665,8 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                   credential !== undefined && attachedMcpServerNames.has(COMMANDS_MCP_SERVER_NAME);
                 const deviceAttached =
                   credential !== undefined && attachedMcpServerNames.has(DEVICE_MCP_SERVER_NAME);
+                const computerAttached =
+                  credential !== undefined && attachedMcpServerNames.has(COMPUTER_MCP_SERVER_NAME);
                 const roomAttached =
                   credential !== undefined && attachedMcpServerNames.has(ROOM_MCP_SERVER_NAME);
                 const additionalDirectories =
@@ -6659,6 +6703,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                     : {}),
                   commandRequests: commandsAttached,
                   deviceTools: deviceAttached,
+                  computerTools: computerAttached,
                   scheduleTools: roomAttached && roomToolsRequested && input.scheduleTools === true,
                   guide: roomAttached,
                   ...(roomGrant.guideOnly ? { roomGuideOnly: true } : {}),

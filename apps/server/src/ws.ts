@@ -32,6 +32,7 @@ import {
   type ServerConfigStreamEvent,
   type ServerLifecycleStreamEvent,
   type ServerSettings,
+  ServerSettingsError,
   OrchestrationGetFullThreadDiffError,
   OrchestrationGetTurnFileError,
   OrchestrationListProjectMediaError,
@@ -79,6 +80,7 @@ import {
   WsThemeShowcaseRpcGroup,
   WsThemeVsCodeRpcGroup,
   WsDeviceRpcGroup,
+  WsComputerRpcGroup,
   WsThemesRpcGroup,
   WsOwnerRequiredError,
   OutsideAgentError,
@@ -138,6 +140,13 @@ import { mapPreviewRemoteCommand } from "./preview/previewRemoteCommand.ts";
 import { PreviewTunnel } from "./preview/PreviewTunnel.ts";
 import { DeviceChannels } from "./device/DeviceChannels.ts";
 import { DeviceService } from "./device/DeviceService.ts";
+import { ComputerControlService } from "./computerUse/ComputerControlService.ts";
+import {
+  isBrowserBundle,
+  isBundleHardBlocked,
+  isTrustedComputerApprovalClient,
+  patchTouchesComputerControlSettings,
+} from "./computerUse/trustedApprovalClient.ts";
 import { ProjectFaviconResolver } from "./project/Services/ProjectFaviconResolver.ts";
 import { IssueService } from "./issue/IssueService.ts";
 import { PullRequestService } from "./pullRequest/PullRequestService.ts";
@@ -1002,6 +1011,73 @@ const makeDeviceRpcLayer = (viewerId: string) =>
     }),
   );
 
+/**
+ * Native macOS computer-use and zero-extension real Chrome RPCs
+ * (docs/design/native-computer-use-and-chrome.md). Approval responses and
+ * grant resumes enforce `isTrustedComputerApprovalClient(currentSession)` so a
+ * browser tab on this computer cannot self-approve control.
+ */
+const makeComputerRpcLayer = (currentSession: {
+  readonly sessionId: AuthSessionId;
+  readonly role: "owner" | "client";
+  readonly subject: string;
+  readonly client: AuthClientMetadata;
+}) =>
+  WsComputerRpcGroup.toLayer(
+    Effect.gen(function* () {
+      const computer = yield* ComputerControlService;
+      const aggregate = { "rpc.aggregate": "computer" } as const;
+      return WsComputerRpcGroup.of({
+        [WS_METHODS.computerGetState]: (input) =>
+          observeRpcEffect(
+            WS_METHODS.computerGetState,
+            computer.getState(currentSession, input),
+            aggregate,
+          ),
+        [WS_METHODS.subscribeComputerState]: (_input) =>
+          observeRpcStream(
+            WS_METHODS.subscribeComputerState,
+            computer.streamFor(currentSession),
+            aggregate,
+          ),
+        [WS_METHODS.computerRespondApproval]: (input) =>
+          observeRpcEffect(
+            WS_METHODS.computerRespondApproval,
+            computer.respondApproval(currentSession, input),
+            aggregate,
+          ),
+        [WS_METHODS.computerRefreshApprovalTabs]: (input) =>
+          observeRpcEffect(
+            WS_METHODS.computerRefreshApprovalTabs,
+            computer.refreshApprovalTabs(currentSession, input),
+            aggregate,
+          ),
+        [WS_METHODS.computerPauseGrant]: (input) =>
+          observeRpcEffect(
+            WS_METHODS.computerPauseGrant,
+            computer.pauseGrant(currentSession, input),
+            aggregate,
+          ),
+        [WS_METHODS.computerStopGrant]: (input) =>
+          observeRpcEffect(WS_METHODS.computerStopGrant, computer.stopGrant(input), aggregate),
+        [WS_METHODS.computerStopAll]: (input) =>
+          observeRpcEffect(WS_METHODS.computerStopAll, computer.stopAll(input), aggregate),
+        [WS_METHODS.computerUpdateAppList]: (input) =>
+          observeRpcEffect(
+            WS_METHODS.computerUpdateAppList,
+            computer.updateAppList(currentSession, input),
+            aggregate,
+          ),
+        [WS_METHODS.computerDisconnectChrome]: (input) =>
+          observeRpcEffect(
+            WS_METHODS.computerDisconnectChrome,
+            computer.disconnectChrome(input),
+            aggregate,
+          ),
+      });
+    }),
+  );
+
 const SHELL_SUBSCRIBER_QUEUE_CAPACITY = 256;
 const THREAD_SUBSCRIBER_QUEUE_CAPACITY = 512;
 
@@ -1551,6 +1627,7 @@ const makeWsRpcLayer = (
     MovesRpcLayer,
     ThemeVsCodeRpcLayer,
     makeDeviceRpcLayer(viewerId),
+    makeComputerRpcLayer(currentSession),
     LinkedThreadsRpcLayer,
     SwarmRpcLayer,
     PullRequestsRpcLayer,
@@ -2646,7 +2723,31 @@ const makeCoreRpcLayer = (
         [WS_METHODS.serverUpdateSettings]: ({ patch }) =>
           observeRpcEffect(
             WS_METHODS.serverUpdateSettings,
-            serverSettings.updateSettings(patch).pipe(Effect.map(redactServerSettingsForClient)),
+            Effect.gen(function* () {
+              if (patchTouchesComputerControlSettings(patch)) {
+                if (!isTrustedComputerApprovalClient(currentSession)) {
+                  return yield* new ServerSettingsError({
+                    settingsPath: "<policy>",
+                    detail:
+                      "Computer and Chrome control settings can only be changed from the Threadlines desktop app or a paired remote device.",
+                  });
+                }
+                if (patch.computerAlwaysAllowedApps !== undefined) {
+                  const forbidden = patch.computerAlwaysAllowedApps.find(
+                    (bundleId) => isBundleHardBlocked(bundleId) || isBrowserBundle(bundleId),
+                  );
+                  if (forbidden !== undefined) {
+                    return yield* new ServerSettingsError({
+                      settingsPath: "<policy>",
+                      detail: `Application '${forbidden}' cannot be added to always-allowed apps.`,
+                    });
+                  }
+                }
+              }
+              return yield* serverSettings
+                .updateSettings(patch)
+                .pipe(Effect.map(redactServerSettingsForClient));
+            }),
             {
               "rpc.aggregate": "server",
             },

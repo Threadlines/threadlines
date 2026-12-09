@@ -36,6 +36,7 @@ const ROOM_SERVER_PREFIX = "threadlines_r_";
 const PAGES_SERVER_PREFIX = "threadlines_p_";
 const COMMANDS_SERVER_PREFIX = "threadlines_c_";
 const DEVICE_SERVER_PREFIX = "threadlines_d_";
+const COMPUTER_SERVER_PREFIX = "threadlines_k_";
 
 /** Short, stable, tool-name-safe key for one thread's tool servers. */
 export function openCodeThreadToolKey(threadKey: string): string {
@@ -60,6 +61,10 @@ export function openCodeCommandsServerName(toolKey: string): string {
 
 export function openCodeDeviceServerName(toolKey: string): string {
   return `${DEVICE_SERVER_PREFIX}${toolKey}`;
+}
+
+export function openCodeComputerServerName(toolKey: string): string {
+  return `${COMPUTER_SERVER_PREFIX}${toolKey}`;
 }
 
 /** OpenCode's own wildcard: `*` is any run of characters, `?` any one. */
@@ -131,6 +136,8 @@ export function openCodeSessionRules(input: {
   readonly commandRequests?: boolean;
   /** The device tools: the user turned on "Agents can use devices", so they never ask. */
   readonly deviceTools?: boolean;
+  /** Computer-use and Chrome tools: ComputerControlService handles per-app/tab approvals itself. */
+  readonly computerTools?: boolean;
 }): ReadonlyArray<OpenCodeRule> {
   const mode = modeRules(input.runtimeMode);
   return [
@@ -140,6 +147,7 @@ export function openCodeSessionRules(input: {
     { action: `${PAGES_SERVER_PREFIX}*`, resource: "*", effect: "deny" },
     { action: `${COMMANDS_SERVER_PREFIX}*`, resource: "*", effect: "deny" },
     { action: `${DEVICE_SERVER_PREFIX}*`, resource: "*", effect: "deny" },
+    { action: `${COMPUTER_SERVER_PREFIX}*`, resource: "*", effect: "deny" },
     ...(input.browserTools !== false
       ? [
           {
@@ -180,6 +188,15 @@ export function openCodeSessionRules(input: {
       ? [
           {
             action: `${openCodeDeviceServerName(input.toolKey)}_*`,
+            resource: "*",
+            effect: "allow",
+          } satisfies OpenCodeRule,
+        ]
+      : []),
+    ...(input.computerTools === true
+      ? [
+          {
+            action: `${openCodeComputerServerName(input.toolKey)}_*`,
             resource: "*",
             effect: "allow",
           } satisfies OpenCodeRule,
