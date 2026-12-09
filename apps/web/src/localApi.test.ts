@@ -39,6 +39,17 @@ const gitStatusListeners = new Set<(event: VcsStatusResult) => void>();
 
 const rpcClientMock = {
   dispose: vi.fn(),
+  computer: {
+    getState: vi.fn(),
+    subscribeState: vi.fn(() => () => undefined),
+    respondApproval: vi.fn(),
+    refreshApprovalTabs: vi.fn(),
+    pauseGrant: vi.fn(),
+    stopGrant: vi.fn(),
+    stopAll: vi.fn(),
+    updateAppList: vi.fn(),
+    disconnectChrome: vi.fn(),
+  },
   device: {
     list: vi.fn(),
     updateTool: vi.fn(),
