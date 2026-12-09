@@ -103,14 +103,10 @@ async function readRequiredStatTimestampsMs(
 ): Promise<ReadonlyArray<number> | null> {
   try {
     const info = await NodeFs.stat(filePath);
-    const values: number[] = [];
     if (Number.isFinite(info.mtimeMs) && info.mtimeMs > 0) {
-      values.push(info.mtimeMs);
+      return [info.mtimeMs];
     }
-    if (Number.isFinite(info.birthtimeMs) && info.birthtimeMs > 0) {
-      values.push(info.birthtimeMs);
-    }
-    return values.length > 0 ? values : null;
+    return null;
   } catch {
     return null;
   }
