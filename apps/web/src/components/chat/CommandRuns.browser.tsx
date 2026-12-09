@@ -59,6 +59,7 @@ describe("CommandRequestRow", () => {
     const screen = await renderCard(request("gh auth login --web"), actions);
     try {
       await expect.element(page.getByText("Codex needs you to run a command")).toBeInTheDocument();
+      await expect.element(page.getByText("in ~/repo", { exact: true })).toBeInTheDocument();
       await expect
         .element(page.getByText("Codex gets the output when it finishes"))
         .toBeInTheDocument();

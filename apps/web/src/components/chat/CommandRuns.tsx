@@ -469,9 +469,7 @@ export const CommandRequestRow = memo(function CommandRequestRow(props: {
         {request.command}
       </pre>
       {actions.cwdLabel !== null && runnable ? (
-        <p className="font-mono text-[11px] text-muted-foreground">
-          in {actions.cwdLabel} · opens a new terminal tab
-        </p>
+        <p className="font-mono text-[11px] text-muted-foreground">in {actions.cwdLabel}</p>
       ) : null}
       <CautionLine assessment={assessment} />
       {!runnable && assessment.blocked === null ? (
