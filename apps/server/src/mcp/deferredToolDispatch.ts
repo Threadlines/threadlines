@@ -25,6 +25,7 @@ import { McpSchema, McpServer, Tool } from "effect/ai";
 import { HttpBody, HttpServerResponse } from "effect/http";
 
 import type { McpInvocationScope } from "./McpSessionRegistry.ts";
+import { loadedUpFront, toolMeta } from "./toolLoading.ts";
 
 export const DEFERRED_TOOL_HELP_NAME = "tool_help";
 export const DEFERRED_TOOL_CALL_NAME = "tool_call";
@@ -54,27 +55,31 @@ export const DeferredToolCallParameters = Schema.Struct({
   ),
 });
 
-export const DeferredToolHelpTool = Tool.make(DEFERRED_TOOL_HELP_NAME, {
-  description: "List or inspect on-demand tools on this server.",
-  parameters: DeferredToolHelpParameters,
-  success: Schema.Struct({}),
-})
-  .annotate(Tool.Title, "Inspect on-demand tools")
-  .annotate(Tool.Readonly, true)
-  .annotate(Tool.Destructive, false)
-  .annotate(Tool.Idempotent, true)
-  .annotate(Tool.OpenWorld, false);
+export const DeferredToolHelpTool = loadedUpFront(
+  Tool.make(DEFERRED_TOOL_HELP_NAME, {
+    description: "List or inspect on-demand tools on this server.",
+    parameters: DeferredToolHelpParameters,
+    success: Schema.Struct({}),
+  })
+    .annotate(Tool.Title, "Inspect on-demand tools")
+    .annotate(Tool.Readonly, true)
+    .annotate(Tool.Destructive, false)
+    .annotate(Tool.Idempotent, true)
+    .annotate(Tool.OpenWorld, false),
+);
 
-export const DeferredToolCallTool = Tool.make(DEFERRED_TOOL_CALL_NAME, {
-  description: "Call an on-demand tool listed by tool_help. Pass { tool, arguments }.",
-  parameters: DeferredToolCallParameters,
-  success: Schema.Struct({}),
-})
-  .annotate(Tool.Title, "Call an on-demand tool")
-  .annotate(Tool.Readonly, false)
-  .annotate(Tool.Destructive, true)
-  .annotate(Tool.Idempotent, false)
-  .annotate(Tool.OpenWorld, true);
+export const DeferredToolCallTool = loadedUpFront(
+  Tool.make(DEFERRED_TOOL_CALL_NAME, {
+    description: "Call an on-demand tool listed by tool_help. Pass { tool, arguments }.",
+    parameters: DeferredToolCallParameters,
+    success: Schema.Struct({}),
+  })
+    .annotate(Tool.Title, "Call an on-demand tool")
+    .annotate(Tool.Readonly, false)
+    .annotate(Tool.Destructive, true)
+    .annotate(Tool.Idempotent, false)
+    .annotate(Tool.OpenWorld, true),
+);
 
 /** Dynamic `tool_help` description naming the session's live on-demand tools. */
 export function deferredToolHelpDescription(deferredNames: ReadonlyArray<string>): string {
@@ -127,6 +132,8 @@ const describeDispatchTool = (tool: typeof DeferredToolHelpTool | typeof Deferre
       idempotentHint: Context.get(tool.annotations, Tool.Idempotent),
       openWorldHint: Context.get(tool.annotations, Tool.OpenWorld),
     },
+    // A toolkit passes `_meta` on by itself; here it is by hand (toolLoading.ts).
+    _meta: toolMeta(tool),
   });
 
 const textResult = (text: string, isError: boolean, structured?: Record<string, unknown>) =>

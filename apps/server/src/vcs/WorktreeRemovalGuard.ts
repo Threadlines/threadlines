@@ -152,16 +152,43 @@ export const ensureCheckoutHandoffSafe = <E>(input: {
 export const ensureWorktreeRemovable = <E>(input: {
   readonly worktreePath: string;
   readonly readThreads: Effect.Effect<ReadonlyArray<WorktreeUsageThread>, E>;
+  /**
+   * When true, a failure reading threads refuses removal instead of falling
+   * through, used for automated bulk cleanup where an unread owner could
+   * still depend on the folder.
+   */
+  readonly failClosed?: boolean;
 }): Effect.Effect<void, VcsWorktreeInUseError> =>
   Effect.gen(function* () {
-    const threads = yield* input.readThreads.pipe(
+    const threadsResult = yield* input.readThreads.pipe(
+      Effect.map((threads) => ({ ok: true as const, threads })),
       Effect.catchCause((cause) =>
-        Effect.logWarning("worktree removal guard could not read threads; allowing removal", {
-          worktreePath: input.worktreePath,
-          detail: cause.toString(),
-        }).pipe(Effect.as([] as ReadonlyArray<WorktreeUsageThread>)),
+        Effect.logWarning(
+          input.failClosed
+            ? "worktree removal guard could not read threads; failing closed"
+            : "worktree removal guard could not read threads; allowing removal",
+          {
+            worktreePath: input.worktreePath,
+            detail: cause.toString(),
+          },
+        ).pipe(
+          Effect.as({ ok: false as const, threads: [] as ReadonlyArray<WorktreeUsageThread> }),
+        ),
       ),
     );
+    if (!threadsResult.ok && input.failClosed) {
+      return yield* new VcsWorktreeInUseError({
+        worktreePath: input.worktreePath,
+        blockingThreads: [
+          {
+            threadId: "unknown",
+            title: "Unable to verify thread ownership",
+            hasLiveSession: false,
+          },
+        ],
+      });
+    }
+    const threads = threadsResult.threads;
     // Each distinct folder is resolved once; one that is gone keeps its spelling.
     const resolved = new Map<string, string>();
     const realPath = (path: string) =>

@@ -102,6 +102,40 @@ export interface AcpPermissionQuestion {
   readonly optionIdForAnswers: (answers: ProviderUserInputAnswers) => string | undefined;
 }
 
+/** Options describing whether permission metadata is read on initial ask or a later tool update. */
+export interface AcpPermissionRequestMetadataOptions {
+  /**
+   * `"request"` when evaluating `session/request_permission` itself (request
+   * `_meta` takes precedence over an older `knownToolCall`). `"update"` when
+   * re-evaluating after a newer `tool_call_update` arrived for the open
+   * request (`knownToolCall` takes precedence over the original request `_meta`).
+   */
+  readonly source?: "request" | "update";
+}
+
+/**
+ * Structured metadata a provider attaches to a `session/request_permission`
+ * request (e.g. Antigravity's `_meta.antigravity.autoReview` escalation details).
+ */
+export interface AcpPermissionRequestMetadata {
+  /** Plain-language explanation shown as "Why: ..." on the approval card. */
+  readonly reason?: string;
+  /** Demotes the primary "Approve once" button to an outline button. */
+  readonly defaultToNo?: boolean;
+  /**
+   * Refuses client-side standing session grants, hides "Always allow this
+   * session", and strips `allow_always` when `allow_once` is offered so strict
+   * safety escalations are confirmed one action at a time.
+   */
+  readonly suppressSessionApproval?: boolean;
+  /**
+   * Refuses non-full-access client auto-approvals (plan-file writes and
+   * pre-approved Threadlines MCP tools) when a hook, Secure mode, or explicit
+   * permission rule demanded human confirmation.
+   */
+  readonly suppressImplicitAutoApproval?: boolean;
+}
+
 /** An ACP form elicitation request (`elicitation/create` or `session/elicitation`). */
 export interface AcpElicitationFormRequest {
   readonly sessionId?: string;
@@ -581,6 +615,12 @@ export interface AcpLaunch {
    */
   readonly preloadedMcpServerNames?: ReadonlySet<string>;
   /**
+   * Suppresses account/profile-configured MCP servers for isolated tool-free
+   * launches (for example prompt suggestions) so the child process does not
+   * spawn or expose user MCP servers.
+   */
+  readonly disableAllMcpServers?: boolean;
+  /**
    * Threadlines' session-scoped loopback MCP elicitation endpoint and bearer
    * credential so providers whose ACP bridge drops MCP elicitations can route
    * them directly into the thread's composer UI.
@@ -881,9 +921,32 @@ export interface AcpProviderDescriptor<Settings extends AcpProviderSettings> {
    * `pages` MCP servers behind per-endpoint `tool_help` and `tool_call`
    * dispatchers for normal sessions. Useful when the provider forces every
    * dynamic ACP `session/new` MCP tool eager against a shared token cap
-   * (Antigravity's 20,000-token `customization_token_budget`).
+   * (Antigravity 1.5.24-1.5.25's 20,000-token `customization_token_budget`).
+   * May inspect `initializeResult` to disable compact dispatch on newer CLIs
+   * that support native lazy MCP loading.
    */
-  readonly compactDeferredMcpTools?: boolean;
+  readonly compactDeferredMcpTools?:
+    | boolean
+    | ((initializeResult: EffectAcpSchema.InitializeResponse) => boolean);
+  /**
+   * Returns session setup `_meta` entries requesting eager tool loading for
+   * attached user-managed MCP servers (`resolveSessionMcpServers`), or
+   * `undefined` when unsupported or unnecessary for `initializeResult`
+   * (Antigravity 1.5.26+ `_meta.antigravity.eagerMcpServers`).
+   */
+  readonly buildEagerMcpSessionMeta?: (
+    initializeResult: EffectAcpSchema.InitializeResponse,
+    eagerMcpServerNames: ReadonlyArray<string>,
+  ) => Readonly<Record<string, Schema.Json>> | undefined;
+  /**
+   * Resuming a saved session (`session/resume` / `session/load`) only stays in
+   * the requested checkout when its `cwd` matches the saved session's `cwd`.
+   * Agents that keep the original workspace as their command working directory
+   * on resume (such as Antigravity) set this so a checkout switch starts a
+   * fresh `session/new` and lets the reactor seed the thread's history, while
+   * `resumePolicy: "required"` and cross-checkout native forks are refused.
+   */
+  readonly resumeRequiresSameCwd?: boolean;
   /**
    * Optional provider-managed user MCP servers to attach synchronously on ACP
    * `session/new`, `session/resume`, and `session/load` for normal (non-side,
@@ -913,6 +976,14 @@ export interface AcpProviderDescriptor<Settings extends AcpProviderSettings> {
     protectedSessionIds: ReadonlySet<string>,
   ) => Effect.Effect<void>;
   /**
+   * Measures the on-disk files `deleteStoredSession` would remove for
+   * `sessionId`, respecting `protectedSessionIds`.
+   */
+  readonly measureStoredSession?: (
+    sessionId: string,
+    protectedSessionIds: ReadonlySet<string>,
+  ) => Effect.Effect<ReadonlyArray<{ readonly path: string; readonly bytes: number }>>;
+  /**
    * A permission option whose "always" outlives the session (Grok's
    * `always-allow` saves a grant for the whole project). Never offered or
    * chosen; "Accept for session" then appears only for a real session grant.
@@ -929,6 +1000,16 @@ export interface AcpProviderDescriptor<Settings extends AcpProviderSettings> {
   readonly permissionOptionWarning?: (
     option: EffectAcpSchema.PermissionOption,
   ) => string | undefined;
+  /**
+   * Escalation metadata read from a permission request (or its merged tool
+   * call), such as why the agent asked and whether to demote approval or
+   * suppress session-wide grants.
+   */
+  readonly permissionRequestMetadata?: (
+    request: EffectAcpSchema.RequestPermissionRequest,
+    knownToolCall?: AcpToolCallState,
+    options?: AcpPermissionRequestMetadataOptions,
+  ) => AcpPermissionRequestMetadata | undefined;
   /**
    * Rewrites each session update before the core reads it: the runtime
    * events (and so what is stored and shown) carry only what this returns.
@@ -959,6 +1040,7 @@ export interface AcpProviderDescriptor<Settings extends AcpProviderSettings> {
   readonly attachmentDelivery?: (
     attachment: ChatAttachment,
     promptCapabilities: EffectAcpSchema.PromptCapabilities | null | undefined,
+    initializeResult?: EffectAcpSchema.InitializeResponse | null | undefined,
   ) => AcpAttachmentDelivery | undefined;
   /** Text the agent appends when a prompt is cancelled; dropped from the reply. */
   readonly cancellationNotice?: string;

@@ -60,7 +60,11 @@ import { renderThreadContextSeed, withContextSeedPreamble } from "@threadlines/s
 import { ATTACHMENT_ONLY_PROVIDER_PROMPT } from "@threadlines/shared/fileAttachments";
 import { type GoalWaitMark, goalWaitOf, turnAboutToStart } from "@threadlines/shared/goalWaitPause";
 import { LEAD_WITHOUT_TOOLS_TEXT, leadRoleText } from "@threadlines/shared/projectLead";
-import { agentInvitesMode, agentThreadsMode } from "@threadlines/shared/serverSettings";
+import {
+  agentInvitesMode,
+  agentThreadsMode,
+  resolveEffectiveSourceControlSettings,
+} from "@threadlines/shared/serverSettings";
 import {
   isAttachedChild,
   isOwedReport,
@@ -134,11 +138,18 @@ import { CheckpointStore } from "../../checkpointing/Services/CheckpointStore.ts
 import type { CheckpointStoreError } from "../../checkpointing/Errors.ts";
 import { ensureGeneralChatThreadScratchCwd } from "../generalChats.ts";
 import { makeSessionLaunchGenerations, withoutLaunchMark } from "../sessionLaunches.ts";
-import { buildIndependentReviewPrompt } from "../roomReviewPrompt.ts";
+import { buildIndependentReviewPrompt, type ReviewCallerWait } from "../roomReviewPrompt.ts";
+import { ROOM_REQUEST_DEADLINE } from "../../mcp/roomToolTimeouts.ts";
 import { messageSentFromNote, previousMessageSentFrom } from "../messageSentFrom.ts";
 import { sameProviderOptionSelections } from "@threadlines/shared/model";
 import { type McpListedRoomScope, mcpSessionRegistry } from "../../mcp/McpSessionRegistry.ts";
-import { shouldSuggestNextMessage, turnMessageOrigin } from "../turnOrigin.ts";
+import {
+  formatAgentGitRulesInstruction,
+  resolveActiveAgentGitScopes,
+} from "@threadlines/shared/agentGitGuardrails";
+import type { ProviderTurnOrigin } from "@threadlines/contracts";
+import { shouldSuggestNextMessage, continuesPersonTurn, turnMessageOrigin } from "../turnOrigin.ts";
+import { agentGitGuardLookup } from "../../provider/agentGitGuardLookup.ts";
 import { AnalyticsService } from "../../telemetry/Services/AnalyticsService.ts";
 import { providerTurnClientFromSentFrom } from "../../telemetry/AnalyticsProperties.ts";
 import { agentMessageFrame, buildRoomCatchUp } from "../roomCatchUp.ts";
@@ -2737,6 +2748,72 @@ const make = Effect.gen(function* () {
       : leadRoleText(project.title);
   });
 
+  const agentGitRulesContext = Effect.fnUntraced(function* (
+    thread: OrchestrationThread,
+    input: {
+      readonly participantId: ThreadParticipantId | null;
+      readonly messageId?: MessageId | undefined;
+      readonly origin?: ProviderTurnOrigin | undefined;
+      readonly fromThread?: ThreadMessageOrigin | undefined;
+      readonly scheduledTaskId?: string | undefined;
+      readonly forceGoalScope?: boolean | undefined;
+    },
+  ) {
+    const settings = yield* serverSettingsService.getSettings.pipe(
+      Effect.catch((error) =>
+        Effect.logWarning("Failed to read server settings for Agent Git rules context", {
+          threadId: thread.id,
+          error,
+        }).pipe(Effect.as(undefined)),
+      ),
+    );
+    if (settings === undefined) {
+      return undefined;
+    }
+    const effective = resolveEffectiveSourceControlSettings(settings, thread.projectId);
+    const goalOwnerParticipantId =
+      thread.goal === null
+        ? null
+        : thread.goal.participantId !== undefined
+          ? thread.goal.participantId
+          : sessionSlotParticipantId(thread.session);
+    const goalActive =
+      input.forceGoalScope === true ||
+      (thread.goal !== null &&
+        thread.goal.status === "active" &&
+        goalOwnerParticipantId === input.participantId);
+    const isPersonTurn =
+      input.origin === "person" ||
+      ((thread.scheduledRun ?? null) !== null &&
+        continuesPersonTurn({
+          messages: thread.messages,
+          queuedMessageIds: new Set((thread.queuedFollowUps ?? []).map((entry) => entry.messageId)),
+          currentMessageId: input.messageId,
+          participantId: input.participantId,
+        }));
+    const activeScopes = resolveActiveAgentGitScopes({
+      goalActive,
+      isAttachedChild: isAttachedChild(thread),
+      hasRemoteOrigin: (thread.remoteOrigin ?? null) !== null,
+      stopsWithParent: thread.stopsWithParent === true,
+      hasScheduledRun: (thread.scheduledRun ?? null) !== null,
+      turnOrigin: input.origin,
+      fromThreadKind: input.fromThread?.kind,
+      scheduledTaskId: input.scheduledTaskId,
+      isPersonTurn,
+    });
+    return formatAgentGitRulesInstruction({
+      activeScopes,
+      rules: {
+        blockCommitsIn: effective.agentGitBlockCommitsIn,
+        blockPushIn: effective.agentGitBlockPushIn,
+        blockPullRequestsIn: effective.agentGitBlockPullRequestsIn,
+        blockForcePushIn: effective.agentGitBlockForcePushIn,
+        blockAiTrailers: effective.agentGitBlockAiTrailers,
+      },
+    });
+  });
+
   /**
    * Outside agents (docs/design/outside-agents.md): a message one wrote is
    * named as its, so the agent here never takes it for the user's own words.
@@ -2884,6 +2961,8 @@ const make = Effect.gen(function* () {
     readonly fromThread?: ThreadMessageOrigin | undefined;
     /** An outside agent's turn: runs only within its ceiling. */
     readonly fromOutside?: OutsideTurnOrigin | undefined;
+    readonly turnOrigin?: ProviderTurnOrigin | undefined;
+    readonly scheduledTaskId?: string | undefined;
     /** A parent request's (or its continue's) access limit. */
     readonly requestCeiling?: LeadPassCeiling | undefined;
     /**
@@ -3239,6 +3318,13 @@ const make = Effect.gen(function* () {
     // did since its last turn without waking it (notes are its alone).
     const childContext = yield* childThreadContext(thread, input.participantId, input.fromThread);
     const leadContext = yield* leadChatContext(thread, activeSession?.roomTools);
+    const gitRulesContext = yield* agentGitRulesContext(thread, {
+      participantId: input.participantId,
+      messageId: input.messageId,
+      origin: input.turnOrigin,
+      fromThread: input.fromThread,
+      scheduledTaskId: input.scheduledTaskId,
+    });
     const scheduleContext = yield* scheduledTaskContext(thread, input.participantId);
     const settingsContext = settingsChangeContext(thread, input.participantId);
     const secretContext = secretRequestContext(thread, input.participantId);
@@ -3295,6 +3381,18 @@ const make = Effect.gen(function* () {
       trimmedCarriedAttachmentCount > 0
         ? `(${trimmedCarriedAttachmentCount} earlier attachment${trimmedCarriedAttachmentCount === 1 ? "" : "s"} could not be attached because this message reached the ${PROVIDER_SEND_TURN_MAX_ATTACHMENTS}-attachment limit.)`
         : undefined;
+    const oneTimeProviderContextParts = [
+      resumeContextText,
+      trimmedCarriedAttachmentsNote,
+      forkContextText,
+      roomCatchUp?.note,
+      leadContext,
+      childContext.text,
+      outsideAgentContext(thread, input.messageId),
+      scheduleContext.text,
+      settingsContext.text,
+      secretContext.text,
+    ].filter((part): part is string => part !== undefined && part.length > 0);
     const providerContext = [
       resumeContextText,
       trimmedCarriedAttachmentsNote,
@@ -3302,6 +3400,7 @@ const make = Effect.gen(function* () {
       roomCatchUp?.note,
       leadContext,
       childContext.text,
+      gitRulesContext,
       outsideAgentContext(thread, input.messageId),
       scheduleContext.text,
       settingsContext.text,
@@ -3405,7 +3504,7 @@ const make = Effect.gen(function* () {
     return {
       /** It goes with more than its words: one-time context a resend wouldn't carry. */
       carriesMore:
-        providerContext.length > 0 ||
+        oneTimeProviderContextParts.length > 0 ||
         (!nativeForkApplied && input.providerAttachments !== undefined) ||
         contextAttachments.length > 0,
       request: {
@@ -3845,12 +3944,15 @@ const make = Effect.gen(function* () {
 
   const applyRenamedWorktreeBranch = Effect.fn("applyRenamedWorktreeBranch")(function* (input: {
     readonly threadId: ThreadId;
+    readonly projectId: ProjectId;
     readonly cwd: string;
     readonly oldBranch: string;
     readonly generatedBranch: string;
   }) {
     const branchPrefix = yield* serverSettingsService.readStored.pipe(
-      Effect.map((settings) => settings.sourceControlBranchPrefix),
+      Effect.map(
+        (settings) => resolveEffectiveSourceControlSettings(settings, input.projectId).branchPrefix,
+      ),
       Effect.catch(() => Effect.succeed("")),
     );
     const targetBranch = buildWorkBranchName(input.generatedBranch, branchPrefix);
@@ -3875,6 +3977,7 @@ const make = Effect.gen(function* () {
     "maybeGenerateAndRenameWorktreeBranchForFirstTurn",
   )(function* (input: {
     readonly threadId: ThreadId;
+    readonly projectId: ProjectId;
     readonly branch: string | null;
     readonly worktreePath: string | null;
     readonly messageText: string;
@@ -3892,12 +3995,14 @@ const make = Effect.gen(function* () {
     const attachments = input.attachments ?? [];
     yield* Effect.gen(function* () {
       const settings = yield* serverSettingsService.getSettings;
-      if (!settings.sourceControlAutoNameWorktreeBranches) {
+      if (
+        !resolveEffectiveSourceControlSettings(settings, input.projectId).autoNameWorktreeBranches
+      ) {
         return;
       }
       // Branch names are source control text, so they follow the dedicated
       // writer model when one is set.
-      const modelSelection = resolveSourceControlWriterModelSelection(settings);
+      const modelSelection = resolveSourceControlWriterModelSelection(settings, input.projectId);
       const backupModelSelection = settings.textGenerationBackupModelSelection;
 
       const generated = yield* textGeneration.generateBranchName({
@@ -3911,6 +4016,7 @@ const make = Effect.gen(function* () {
 
       yield* applyRenamedWorktreeBranch({
         threadId: input.threadId,
+        projectId: input.projectId,
         cwd,
         oldBranch,
         generatedBranch: generated.branch,
@@ -3985,6 +4091,7 @@ const make = Effect.gen(function* () {
     "maybeGenerateThreadTitleAndBranchForFirstTurn",
   )(function* (input: {
     readonly threadId: ThreadId;
+    readonly projectId: ProjectId;
     readonly cwd: string;
     readonly branch: string;
     readonly worktreePath: string;
@@ -3996,12 +4103,16 @@ const make = Effect.gen(function* () {
     yield* Effect.gen(function* () {
       const settings = yield* serverSettingsService.getSettings;
       const titleModelSelection = settings.textGenerationModelSelection;
-      const branchModelSelection = resolveSourceControlWriterModelSelection(settings);
+      const branchModelSelection = resolveSourceControlWriterModelSelection(
+        settings,
+        input.projectId,
+      );
       if (!sameModelSelection(titleModelSelection, branchModelSelection)) {
         yield* Effect.all(
           [
             maybeGenerateAndRenameWorktreeBranchForFirstTurn({
               threadId: input.threadId,
+              projectId: input.projectId,
               branch: input.branch,
               worktreePath: input.worktreePath,
               messageText: input.messageText,
@@ -4053,6 +4164,7 @@ const make = Effect.gen(function* () {
       if (generated.branch) {
         yield* applyRenamedWorktreeBranch({
           threadId: input.threadId,
+          projectId: input.projectId,
           cwd: input.worktreePath,
           oldBranch: input.branch,
           generatedBranch: generated.branch,
@@ -4071,6 +4183,7 @@ const make = Effect.gen(function* () {
         // rename working instead of silently leaving the temporary branch name.
         yield* maybeGenerateAndRenameWorktreeBranchForFirstTurn({
           threadId: input.threadId,
+          projectId: input.projectId,
           branch: input.branch,
           worktreePath: input.worktreePath,
           messageText: input.messageText,
@@ -4161,7 +4274,11 @@ const make = Effect.gen(function* () {
       // A worktree another thread lent is that thread's to name
       // (ThreadWorktreeOrigin): a guest's first message never renames it.
       const autoNameWorktreeBranches = yield* serverSettingsService.readStored.pipe(
-        Effect.map((settings) => settings.sourceControlAutoNameWorktreeBranches),
+        Effect.map(
+          (settings) =>
+            resolveEffectiveSourceControlSettings(settings, thread.projectId)
+              .autoNameWorktreeBranches,
+        ),
         Effect.catch(() => Effect.succeed(true)),
       );
       const shouldRenameBranch =
@@ -4175,6 +4292,7 @@ const make = Effect.gen(function* () {
       if (shouldRenameBranch && shouldGenerateTitle && thread.branch && thread.worktreePath) {
         yield* maybeGenerateThreadTitleAndBranchForFirstTurn({
           threadId: event.payload.threadId,
+          projectId: thread.projectId,
           cwd: generationCwd,
           branch: thread.branch,
           worktreePath: thread.worktreePath,
@@ -4184,6 +4302,7 @@ const make = Effect.gen(function* () {
         if (shouldRenameBranch) {
           yield* maybeGenerateAndRenameWorktreeBranchForFirstTurn({
             threadId: event.payload.threadId,
+            projectId: thread.projectId,
             branch: thread.branch,
             worktreePath: thread.worktreePath,
             ...generationInput,
@@ -4635,6 +4754,10 @@ const make = Effect.gen(function* () {
               ...(event.payload.fromOutside !== undefined
                 ? { fromOutside: event.payload.fromOutside }
                 : {}),
+              turnOrigin: origin,
+              ...(event.payload.scheduledTaskId !== undefined
+                ? { scheduledTaskId: event.payload.scheduledTaskId }
+                : {}),
               ...(event.payload.requestCeiling !== undefined
                 ? { requestCeiling: event.payload.requestCeiling }
                 : {}),
@@ -5013,6 +5136,25 @@ const make = Effect.gen(function* () {
       const suggestionThread =
         origin === "person" ? thread : ((yield* resolveThread(event.payload.threadId)) ?? thread);
       const clientDevice = providerTurnClientFromSentFrom(message.sentFrom);
+      const activeGitTurnToken = event.payload.messageId;
+      const activeGitContinuesPerson =
+        origin === "person" ||
+        ((suggestionThread.scheduledRun ?? null) !== null &&
+          continuesPersonTurn({
+            messages: suggestionThread.messages,
+            queuedMessageIds: new Set(
+              (suggestionThread.queuedFollowUps ?? []).map((entry) => entry.messageId),
+            ),
+            currentMessageId: message.id,
+            participantId: event.payload.participantId ?? null,
+          }));
+      agentGitGuardLookup.setActiveTurn(turnRequest.threadId, {
+        token: activeGitTurnToken,
+        origin,
+        fromThreadKind: event.payload.fromThread?.kind ?? message.fromThread?.kind,
+        scheduledTaskId: event.payload.scheduledTaskId,
+        continuesPerson: activeGitContinuesPerson,
+      });
       yield* checkpointHandover.markPreTurnSent(event.payload.threadId, preTurnRequestKey);
       yield* providerService
         .sendTurn({
@@ -5042,9 +5184,14 @@ const make = Effect.gen(function* () {
         })
         .pipe(
           // The provider has the history now, whatever the bookkeeping below does.
-          Effect.tap(() =>
+          Effect.tap((turn) =>
             Effect.sync(() => {
               providerTookTurn = true;
+              agentGitGuardLookup.bindActiveTurnId(
+                turnRequest.threadId,
+                activeGitTurnToken,
+                turn.turnId,
+              );
             }),
           ),
           // The history and a fork's summary count as delivered only once
@@ -5061,7 +5208,11 @@ const make = Effect.gen(function* () {
                 : Effect.andThen(historyDebtPaid, contextDelivered);
             }),
           ),
-          Effect.onError(() => historyDebtReturned),
+          Effect.onError(() =>
+            Effect.sync(() => {
+              agentGitGuardLookup.clearActiveTurn(turnRequest.threadId, activeGitTurnToken);
+            }).pipe(Effect.andThen(historyDebtReturned)),
+          ),
           // Recovery opened a conversation without the history: this message
           // stays sent, and the next one carries the history.
           Effect.tap((turn) => (turn.historyOwed === true ? historyOwedAfterSend : Effect.void)),
@@ -5788,6 +5939,10 @@ const make = Effect.gen(function* () {
     const leadContext = yield* leadChatContext(thread, activeSession?.roomTools).pipe(
       Effect.orElseSucceed(() => undefined),
     );
+    const gitRulesContext = yield* agentGitRulesContext(thread, {
+      participantId: goalHolderId,
+      forceGoalScope: true,
+    }).pipe(Effect.orElseSucceed(() => undefined));
     const syntheticMessageId = MessageId.make(crypto.randomUUID());
     const owed = owedHistorySeeds.get(goalHolderSessionKey);
     const owedCandidate = owed !== undefined && !owed.claimed ? owed : undefined;
@@ -5827,9 +5982,12 @@ const make = Effect.gen(function* () {
           lane: "main",
         })
       : undefined;
-    const contextParts = [resumeContextText, roomCatchUp?.note, leadContext].filter(
-      (part): part is string => part !== undefined && part.length > 0,
-    );
+    const contextParts = [
+      resumeContextText,
+      roomCatchUp?.note,
+      leadContext,
+      gitRulesContext,
+    ].filter((part): part is string => part !== undefined && part.length > 0);
     const context = contextParts.length > 0 ? contextParts.join("\n\n") : undefined;
 
     const dispatchCreatedAt = yield* nowIso;
@@ -5955,6 +6113,9 @@ const make = Effect.gen(function* () {
       threadModelSelections.get(goalHolderSessionKey) ??
       thread.participants.find((entry) => entry.id === goalHolderId)?.modelSelection ??
       thread.modelSelection;
+    agentGitGuardLookup.clearPendingGoal(
+      participantSessionKey(event.payload.threadId, goalHolderId),
+    );
     yield* ensureSessionForThread(event.payload.threadId, event.payload.createdAt, {
       participantId: goalHolderId,
       ...(ownModelSelection !== undefined ? { modelSelection: ownModelSelection } : {}),
@@ -5993,20 +6154,34 @@ const make = Effect.gen(function* () {
         ),
         // A goal that starts work in the lead carries the lead's role, as a
         // turn there would: the provider runs that work without a turn start
-        // of ours (docs/design/lead-chat.md, "Role text").
+        // of ours (docs/design/lead-chat.md, "Role text"). Include active
+        // Agent Git rules for `/goal` runs as well.
         Effect.flatMap(({ restored, isManaged }) =>
           (event.payload.objective !== undefined || event.payload.status === "active"
-            ? providerService
-                .listSessions()
-                .pipe(
-                  Effect.flatMap((sessions) =>
-                    leadChatContext(
-                      thread,
-                      sessions.find((session) => session.threadId === goalHolderSessionKey)
-                        ?.roomTools,
+            ? Effect.all({
+                leadContext: providerService
+                  .listSessions()
+                  .pipe(
+                    Effect.flatMap((sessions) =>
+                      leadChatContext(
+                        thread,
+                        sessions.find((session) => session.threadId === goalHolderSessionKey)
+                          ?.roomTools,
+                      ),
                     ),
                   ),
-                )
+                gitRulesContext: agentGitRulesContext(thread, {
+                  participantId: goalHolderId,
+                  forceGoalScope: true,
+                }),
+              }).pipe(
+                Effect.map(({ leadContext, gitRulesContext }) => {
+                  const parts = [leadContext, gitRulesContext].filter(
+                    (part): part is string => part !== undefined && part.length > 0,
+                  );
+                  return parts.length > 0 ? parts.join("\n\n") : undefined;
+                }),
+              )
             : Effect.succeed(undefined)
           ).pipe(Effect.map((context) => ({ restored, isManaged, context }))),
         ),
@@ -6030,30 +6205,56 @@ const make = Effect.gen(function* () {
                 : isResumingCold && restored.tokenBudget !== null
                   ? Math.max(1, restored.tokenBudget - restored.tokensUsed)
                   : undefined;
-          return providerService.setThreadGoal({
-            threadId: goalHolderSessionKey,
-            modelSelection: goalModelSelection,
-            ...(context !== undefined ? { context } : {}),
-            // A pause or resume for a wait (thread.goal.wait.sync) is ours, not the user's.
-            ...(event.payload.origin !== undefined ? { origin: event.payload.origin } : {}),
-            ...(event.payload.objective !== undefined
-              ? { objective: event.payload.objective }
-              : isResumingCold || hydrateManaged
-                ? { objective: restored.objective }
+          const activatesGoal =
+            statusToSend === "active" ||
+            (statusToSend === undefined && event.payload.objective !== undefined);
+          const pendingGoalToken = activatesGoal ? crypto.randomUUID() : undefined;
+          if (pendingGoalToken !== undefined) {
+            agentGitGuardLookup.setPendingGoal(goalHolderSessionKey, pendingGoalToken);
+          } else if (statusToSend !== undefined && statusToSend !== "active") {
+            agentGitGuardLookup.clearPendingGoal(goalHolderSessionKey);
+          }
+          return providerService
+            .setThreadGoal({
+              threadId: goalHolderSessionKey,
+              modelSelection: goalModelSelection,
+              ...(context !== undefined ? { context } : {}),
+              // A pause or resume for a wait (thread.goal.wait.sync) is ours, not the user's.
+              ...(event.payload.origin !== undefined ? { origin: event.payload.origin } : {}),
+              ...(event.payload.objective !== undefined
+                ? { objective: event.payload.objective }
+                : isResumingCold || hydrateManaged
+                  ? { objective: restored.objective }
+                  : {}),
+              ...(statusToSend !== undefined ? { status: statusToSend } : {}),
+              ...(tokenBudgetToSend !== undefined ? { tokenBudget: tokenBudgetToSend } : {}),
+              ...(hydrateManaged
+                ? {
+                    restore: {
+                      tokensUsed: restored.tokensUsed,
+                      timeUsedSeconds: restored.timeUsedSeconds,
+                      ...(restored.checks !== undefined ? { checks: restored.checks } : {}),
+                      createdAt: restored.createdAt,
+                    },
+                  }
                 : {}),
-            ...(statusToSend !== undefined ? { status: statusToSend } : {}),
-            ...(tokenBudgetToSend !== undefined ? { tokenBudget: tokenBudgetToSend } : {}),
-            ...(hydrateManaged
-              ? {
-                  restore: {
-                    tokensUsed: restored.tokensUsed,
-                    timeUsedSeconds: restored.timeUsedSeconds,
-                    ...(restored.checks !== undefined ? { checks: restored.checks } : {}),
-                    createdAt: restored.createdAt,
-                  },
-                }
-              : {}),
-          });
+            })
+            .pipe(
+              Effect.tap((goal) =>
+                Effect.sync(() => {
+                  if (goal.status !== "active") {
+                    agentGitGuardLookup.clearPendingGoal(goalHolderSessionKey, pendingGoalToken);
+                  }
+                }),
+              ),
+              Effect.onError(() =>
+                Effect.sync(() => {
+                  if (pendingGoalToken !== undefined) {
+                    agentGitGuardLookup.clearPendingGoal(goalHolderSessionKey, pendingGoalToken);
+                  }
+                }),
+              ),
+            );
         }),
         Effect.tap((goal) => {
           if (goal.status !== "active") {
@@ -6136,6 +6337,9 @@ const make = Effect.gen(function* () {
     // A ghost goal left behind on a removed or non-goal provider can still be
     // cleared out of the thread read model instead of stranding the bar.
     if (holderUnsupported) {
+      agentGitGuardLookup.clearPendingGoal(
+        participantSessionKey(event.payload.threadId, goalHolderId),
+      );
       if (thread.goal !== null) {
         yield* orchestrationEngine
           .dispatch({
@@ -6149,6 +6353,9 @@ const make = Effect.gen(function* () {
       }
       return;
     }
+    agentGitGuardLookup.clearPendingGoal(
+      participantSessionKey(event.payload.threadId, goalHolderId),
+    );
     yield* ensureSessionForThread(event.payload.threadId, event.payload.createdAt, {
       participantId: goalHolderId,
     })
@@ -6874,14 +7081,20 @@ const make = Effect.gen(function* () {
             sessionKeyThreadId(session.threadId) === event.payload.threadId,
         ),
         (session) =>
-          providerService.stopSession({ threadId: session.threadId }).pipe(
-            Effect.catchCause((cause) =>
-              Effect.logWarning(
-                "provider command reactor could not stop an archived thread's session",
-                {
-                  threadId: event.payload.threadId,
-                  cause: Cause.pretty(cause),
-                },
+          Effect.sync(() => {
+            agentGitGuardLookup.clearSessionState(session.threadId);
+          }).pipe(
+            Effect.andThen(
+              providerService.stopSession({ threadId: session.threadId }).pipe(
+                Effect.catchCause((cause) =>
+                  Effect.logWarning(
+                    "provider command reactor could not stop an archived thread's session",
+                    {
+                      threadId: event.payload.threadId,
+                      cause: Cause.pretty(cause),
+                    },
+                  ),
+                ),
               ),
             ),
           ),
@@ -6921,8 +7134,10 @@ const make = Effect.gen(function* () {
           ),
         );
       }
+      const stoppedKey = participantSessionKey(thread.id, sessionSlotParticipantId(thread.session));
+      agentGitGuardLookup.clearSessionState(stoppedKey);
       yield* providerService.stopSession({
-        threadId: participantSessionKey(thread.id, sessionSlotParticipantId(thread.session)),
+        threadId: stoppedKey,
       });
     }
     // In a room, the other agents' runtimes stop with the thread too.
@@ -8497,32 +8712,10 @@ const make = Effect.gen(function* () {
         ),
       );
     const storedCursor = thread.roomContext?.[roomAgentKey(sideTurn.participantId)] ?? null;
-    const catchUp = isReview
-      ? undefined
-      : buildRoomCatchUp({
-          thread,
-          participantId: sideTurn.participantId,
-          messageId: sideTurn.messageId,
-          // The fork continues the agent's conversation, so it has been told what
-          // that conversation was told. A fresh start knows nothing.
-          cursor:
-            forked &&
-            storedCursor !== null &&
-            storedCursor.conversationId === forkFrom?.providerThreadId
-              ? storedCursor
-              : null,
-          fresh: !forked,
-          lane: "side",
-          workingParticipantId: sessionSlotParticipantId(thread.session),
-          ...(sideTurn.askedBy !== undefined ? { askedBy: sideTurn.askedBy.participantId } : {}),
-        });
     const changes =
       cwd !== undefined && !isReview
         ? yield* describeCheckoutChanges(cwd, { hasDiffTool: sideSession.roomTools === true })
         : undefined;
-    const note = [catchUp?.note, changes]
-      .filter((part): part is string => part !== undefined && part.length > 0)
-      .join("\n\n");
     // Its runtime may carry on the agent's conversation (a fork): the main
     // lane is what it last heard from.
     const deviceNote = isReview
@@ -8536,7 +8729,7 @@ const make = Effect.gen(function* () {
     // Stopped while it was starting: the question is never sent.
     const latest = yield* resolveThread(threadId);
     const latestTurn = latest === undefined ? undefined : liveSideTurn(latest, sideTurnId);
-    if (latestTurn === undefined || latestTurn.status === "cancelling") {
+    if (latest === undefined || latestTurn === undefined || latestTurn.status === "cancelling") {
       yield* stopSideRuntime(threadId, sideTurn);
       yield* settleSideTurn({
         threadId,
@@ -8546,8 +8739,52 @@ const make = Effect.gen(function* () {
       });
       return;
     }
+    const openRequest =
+      sideTurn.requestId === undefined
+        ? undefined
+        : latest.agentRequests.open.find((entry) => entry.requestId === sideTurn.requestId);
+    let callerWait: ReviewCallerWait | undefined;
+    if (sideTurn.askedBy !== undefined && openRequest !== undefined) {
+      if (openRequest.kind === "invite" || openRequest.replyAsMessage === true) {
+        callerWait = { kind: "async" };
+      } else {
+        const nowMs = yield* Clock.currentTimeMillis;
+        const deadlineMs =
+          openRequest.waitDeadlineAt !== undefined
+            ? Date.parse(openRequest.waitDeadlineAt)
+            : Date.parse(openRequest.createdAt) + Duration.toMillis(ROOM_REQUEST_DEADLINE);
+        const remainingSeconds = Number.isFinite(deadlineMs)
+          ? Math.floor((deadlineMs - nowMs) / 1_000)
+          : 0;
+        callerWait =
+          remainingSeconds > 0 ? { kind: "waiting", remainingSeconds } : { kind: "async" };
+      }
+    }
+    const catchUp = isReview
+      ? undefined
+      : buildRoomCatchUp({
+          thread: latest,
+          participantId: sideTurn.participantId,
+          messageId: sideTurn.messageId,
+          // The fork continues the agent's conversation, so it has been told what
+          // that conversation was told. A fresh start knows nothing.
+          cursor:
+            forked &&
+            storedCursor !== null &&
+            storedCursor.conversationId === forkFrom?.providerThreadId
+              ? storedCursor
+              : null,
+          fresh: !forked,
+          lane: "side",
+          workingParticipantId: sessionSlotParticipantId(latest.session),
+          ...(sideTurn.askedBy !== undefined ? { askedBy: sideTurn.askedBy.participantId } : {}),
+          ...(callerWait !== undefined ? { callerWait } : {}),
+        });
+    const note = [catchUp?.note, changes]
+      .filter((part): part is string => part !== undefined && part.length > 0)
+      .join("\n\n");
     const text = isReview
-      ? buildIndependentReviewPrompt(question.text, question.reviewInput)
+      ? buildIndependentReviewPrompt(question.text, question.reviewInput, { callerWait })
       : note.length > 0
         ? withContextSeedPreamble(note, question.text)
         : question.text;

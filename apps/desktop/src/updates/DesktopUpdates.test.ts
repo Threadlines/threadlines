@@ -1,4 +1,5 @@
 import { assert, describe, it } from "@effect/vitest";
+import * as NodeHttpClient from "@effect/platform-node/NodeHttpClient";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import type { DesktopUpdateState } from "@threadlines/contracts";
 import * as Cause from "effect/Cause";
@@ -11,11 +12,14 @@ import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as DesktopBackendManager from "../backend/DesktopBackendManager.ts";
 import * as DesktopConfig from "../app/DesktopConfig.ts";
+import * as DesktopDataMigration from "../app/DesktopDataMigration.ts";
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
+import * as DesktopObservability from "../app/DesktopObservability.ts";
 import * as ElectronUpdater from "../electron/ElectronUpdater.ts";
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
 import * as DesktopAppSettings from "../settings/DesktopAppSettings.ts";
@@ -91,6 +95,7 @@ function makeHarness(options: UpdatesHarnessOptions = {}) {
   let downloadCount = 0;
   let installCount = 0;
   let allowDowngrade = false;
+  let registeredLogger: ElectronUpdater.ElectronUpdaterLogger | null = null;
   const feedUrls: ElectronUpdater.ElectronUpdaterFeedUrl[] = [];
   const listeners = new Map<string, Set<(...args: readonly unknown[]) => void>>();
   const sentStates: DesktopUpdateState[] = [];
@@ -113,7 +118,10 @@ function makeHarness(options: UpdatesHarnessOptions = {}) {
   };
 
   const updaterLayer = Layer.succeed(ElectronUpdater.ElectronUpdater, {
-    setLogger: () => Effect.void,
+    setLogger: (logger) =>
+      Effect.sync(() => {
+        registeredLogger = logger;
+      }),
     setFeedURL: (options) =>
       Effect.sync(() => {
         feedUrls.push(options);
@@ -226,9 +234,11 @@ function makeHarness(options: UpdatesHarnessOptions = {}) {
 
   return {
     layer,
+    environmentLayer,
     checkCount: () => checkCount,
     downloadCount: () => downloadCount,
     installCount: () => installCount,
+    logger: () => registeredLogger,
     feedUrls: () => feedUrls,
     listenerCount: () =>
       Array.from(listeners.values()).reduce(
@@ -568,6 +578,27 @@ describe("DesktopUpdates", () => {
       ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
     });
 
+    it.effect("tries once more after an idle request timeout", () => {
+      const harness = makeHarness({
+        downloadUpdate: (attempt) =>
+          attempt === 1
+            ? Effect.fail(
+                new ElectronUpdater.ElectronUpdaterDownloadUpdateError({
+                  cause: ElectronUpdater.createRequestTimeoutError(30_000),
+                }),
+              )
+            : Effect.void,
+      });
+      return run(harness).pipe(
+        Effect.tap((result) =>
+          Effect.sync(() => {
+            assert.equal(harness.downloadCount(), 2);
+            assert.isTrue(result.completed);
+          }),
+        ),
+      );
+    });
+
     it.effect("does not try again when another try can't help", () => {
       const harness = makeHarness({
         downloadUpdate: () => failed("sha512 checksum mismatch"),
@@ -892,5 +923,113 @@ describe("DesktopUpdates", () => {
         }),
       ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
     }),
+  );
+
+  it.effect(
+    "persists electron-updater logs to desktop.trace.ndjson after configure finishes",
+    () => {
+      const TraceRecordLine = Schema.Struct({
+        name: Schema.String,
+        events: Schema.Array(
+          Schema.Struct({
+            name: Schema.String,
+            attributes: Schema.Record(Schema.String, Schema.Unknown),
+          }),
+        ),
+      });
+      const decodeTraceRecordLine = Schema.decodeUnknownSync(
+        Schema.fromJsonString(TraceRecordLine),
+      );
+
+      return Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const baseDir = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "threadlines-updater-log-trace-",
+        });
+        const harness = makeHarness({
+          env: { THREADLINES_HOME: baseDir },
+        });
+        const observabilityLayer = DesktopObservability.layer.pipe(
+          Layer.provideMerge(DesktopDataMigration.layer),
+          Layer.provideMerge(harness.environmentLayer),
+          Layer.provideMerge(NodeHttpClient.layerUndici),
+        );
+
+        const tracePath = yield* Effect.gen(function* () {
+          const environment = yield* DesktopEnvironment.DesktopEnvironment;
+          return environment.path.join(environment.logDir, "desktop.trace.ndjson");
+        }).pipe(Effect.provide(harness.environmentLayer));
+
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const updates = yield* DesktopUpdates.DesktopUpdates;
+            yield* updates.configure;
+
+            const logger = harness.logger();
+            assert.isNotNull(logger);
+            logger?.info(
+              "Redirect to https://release-assets.githubusercontent.com/file.zip?sig=secret-signature",
+            );
+            logger?.warn("Retrying after hiccup");
+            logger?.error(
+              "Cannot download differentially, fallback to full download: Request timed out",
+            );
+
+            // Also verify download progress logs again when progress resets during fallback.
+            harness.emit("update-available", { version: "1.2.4" });
+            harness.emit("download-progress", { percent: 33 });
+            harness.emit("download-progress", { percent: 12 });
+            harness.emit("download-progress", { percent: 25 });
+
+            // Let the fire-and-forget logger and event effects run and close their spans before scope exit.
+            for (let turn = 0; turn < 20; turn += 1) {
+              yield* flushCallbacks;
+            }
+          }).pipe(Effect.provide(Layer.merge(harness.layer, observabilityLayer))),
+        );
+
+        const records = (yield* fileSystem.readFileString(tracePath))
+          .trim()
+          .split("\n")
+          .filter((line) => line.length > 0)
+          .map((line) => decodeTraceRecordLine(line));
+
+        const updaterLogEvents = records
+          .filter((record) => record.name === "desktop.updates.electronUpdaterLog")
+          .flatMap((record) => record.events)
+          .filter((event) => event.name === "electron updater log");
+
+        assert.equal(updaterLogEvents.length, 3);
+        assert.deepEqual(
+          updaterLogEvents.map((event) => ({
+            level: event.attributes["effect.logLevel"],
+            message: event.attributes.updaterMessage,
+          })),
+          [
+            {
+              level: "INFO",
+              message: "Redirect to https://release-assets.githubusercontent.com/file.zip",
+            },
+            {
+              level: "WARN",
+              message: "Retrying after hiccup",
+            },
+            {
+              level: "ERROR",
+              message:
+                "Cannot download differentially, fallback to full download: Request timed out",
+            },
+          ],
+        );
+
+        const progressPercents = records
+          .filter((record) => record.name === "desktop.updates.applyDownloadProgress")
+          .flatMap((record) => record.events)
+          .filter((event) => event.name === "download progress")
+          .map((event) => event.attributes.percent);
+
+        assert.deepEqual(progressPercents, [33, 12, 25]);
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer));
+    },
   );
 });

@@ -48,9 +48,11 @@ import {
 import { areFilesystemPathsEqual } from "@threadlines/shared/path";
 import { compactTraceAttributes } from "@threadlines/shared/observability";
 import { decodeJsonResult } from "@threadlines/shared/schemaJson";
+import { resolveEffectiveSourceControlSettings } from "@threadlines/shared/serverSettings";
 import { gitCommandDuration, gitCommandsTotal, withMetrics } from "../observability/Metrics.ts";
 import * as GitVcsDriver from "./GitVcsDriver.ts";
 import { makeGitFastRefs } from "./gitFastRefs.ts";
+import { makeCheckoutProjectResolver } from "./resolveProjectForCheckout.ts";
 import { makeScratchIndexes } from "./scratchIndex.ts";
 import { resolveGitLaunch, spawnGitWithFallback } from "./gitLaunch.ts";
 import { parseGitConfigList, type GitConfigSnapshot } from "./gitConfigSnapshot.ts";
@@ -67,6 +69,7 @@ import {
   findWorktreeAdminEntry,
   loadWorktreeAdminEntries,
   readLocalWorktreeSnapshotMeta,
+  readWorktreeFolderIdentity,
   readWorktreeOriginMarker,
   recordLocalWorktreeSnapshotMeta,
   resolveActiveWorktreesDir,
@@ -874,6 +877,8 @@ interface WorktreeRegistration {
   readonly lockReason: string | null;
   /** Git would prune it: the folder or its `.git` link is gone. */
   readonly prunable: boolean;
+  /** The repository's bare root entry. */
+  readonly bare: boolean;
 }
 
 /**
@@ -897,6 +902,7 @@ function parseWorktreeRegistrations(stdout: string): ReadonlyArray<WorktreeRegis
       branch: branchLine?.slice("branch refs/heads/".length) ?? null,
       lockReason: lockLine === undefined ? null : lockLine.slice("locked".length).trim(),
       prunable: lines.some((line) => line === "prunable" || line.startsWith("prunable ")),
+      bare: lines.includes("bare"),
     });
   }
   return registrations;
@@ -909,10 +915,25 @@ interface BranchShipping {
   readonly mergedByContent: boolean;
 }
 
+interface BranchShippingResult extends BranchShipping {
+  readonly baseBranchName: string | null;
+  readonly isDefaultBranch: boolean;
+  readonly repoDefaultKnown: boolean;
+  readonly tipSha: string | null;
+}
+
 const UNKNOWN_BRANCH_SHIPPING: BranchShipping = {
   count: null,
   unrelatedHistory: false,
   mergedByContent: false,
+};
+
+const UNKNOWN_BRANCH_SHIPPING_RESULT: BranchShippingResult = {
+  ...UNKNOWN_BRANCH_SHIPPING,
+  baseBranchName: null,
+  isDefaultBranch: false,
+  repoDefaultKnown: false,
+  tipSha: null,
 };
 
 /** The commit id `git patch-id` reports for a patch that had no `commit` header. */
@@ -1228,6 +1249,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   const commandSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const { worktreesDir } = yield* ServerConfig;
   const serverSettings = yield* Effect.serviceOption(ServerSettingsService);
+  const projectResolver = yield* makeCheckoutProjectResolver();
   const readServerSettings = (): Effect.Effect<ServerSettings> =>
     Option.match(serverSettings, {
       onNone: () => Effect.succeed(DEFAULT_SERVER_SETTINGS),
@@ -3998,6 +4020,89 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       });
     });
 
+  const evaluatePushTargetDefaultBranch = Effect.fn("evaluatePushTargetDefaultBranch")(
+    function* (input: {
+      readonly cwd: string;
+      readonly branch: string;
+      readonly details: GitVcsDriver.GitStatusDetails;
+      readonly reads: StatusReads;
+      readonly target: ResolvedPushTarget | null;
+      readonly probeRemoteIfUnknown: boolean;
+    }): Effect.fn.Return<
+      { readonly isDefault: false } | { readonly isDefault: true; readonly displayRef: string },
+      GitCommandError
+    > {
+      if (input.details.isDefaultBranch) {
+        return { isDefault: true, displayRef: input.branch };
+      }
+      if (!input.target) {
+        return { isDefault: false };
+      }
+      const localRemoteDefault = yield* input.reads
+        .defaultBranch(input.target.remoteName)
+        .pipe(Effect.catch(() => Effect.succeed(null)));
+      if (localRemoteDefault !== null) {
+        if (input.target.remoteBranch === localRemoteDefault) {
+          return { isDefault: true, displayRef: input.target.remoteDisplayRef };
+        }
+        return { isDefault: false };
+      }
+      if (input.target.remoteBranch === "main" || input.target.remoteBranch === "master") {
+        return { isDefault: true, displayRef: input.target.remoteDisplayRef };
+      }
+      if (input.probeRemoteIfUnknown) {
+        const endpoint = yield* resolveSinglePushEndpoint(input.cwd, input.target.remoteName).pipe(
+          Effect.catch(() => Effect.succeed({ ok: false as const, reason: "" })),
+        );
+        if (endpoint.ok) {
+          const probe = yield* probeRemotePushEndpoint(
+            input.cwd,
+            input.target.remoteName,
+            endpoint.pushUrl,
+            input.target.remoteRef,
+          ).pipe(Effect.catch(() => Effect.succeed({ ok: false as const, reason: "" })));
+          if (
+            probe.ok &&
+            probe.advertisedDefaultBranch !== null &&
+            probe.advertisedDefaultBranch === input.target.remoteBranch
+          ) {
+            return { isDefault: true, displayRef: input.target.remoteDisplayRef };
+          }
+        }
+      }
+      return { isDefault: false };
+    },
+  );
+
+  const isPushTargetingDefaultBranch: GitVcsDriver.GitVcsDriverShape["isPushTargetingDefaultBranch"] =
+    Effect.fn("isPushTargetingDefaultBranch")(function* (cwd, options) {
+      const details = yield* statusDetails(cwd);
+      const branch = details.branch;
+      if (!branch) {
+        return false;
+      }
+      const reads = yield* makeStatusReads(cwd);
+      const currentUpstream = yield* reads.upstream.pipe(Effect.catch(() => Effect.succeed(null)));
+      const requestedRemoteName = options?.remoteName?.trim() || null;
+      const resolvedTarget = yield* resolveEffectivePushTarget({
+        cwd,
+        branch,
+        details,
+        reads,
+        currentUpstream,
+        requestedRemoteName,
+      });
+      const check = yield* evaluatePushTargetDefaultBranch({
+        cwd,
+        branch,
+        details,
+        reads,
+        target: resolvedTarget,
+        probeRemoteIfUnknown: true,
+      });
+      return check.isDefault;
+    });
+
   const pushCurrentBranch: GitVcsDriver.GitVcsDriverShape["pushCurrentBranch"] = Effect.fn(
     "pushCurrentBranch",
   )(function* (cwd, fallbackBranch, options) {
@@ -4012,6 +4117,20 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       );
     }
 
+    if (
+      options?.disallowDefaultBranchPush === true &&
+      fallbackBranch !== null &&
+      details.branch !== null &&
+      details.branch !== fallbackBranch
+    ) {
+      return yield* createGitCommandError(
+        "GitVcsDriver.pushCurrentBranch.branchChanged",
+        cwd,
+        ["push"],
+        `The checked-out branch changed before pushing (expected '${fallbackBranch}', found '${details.branch}').`,
+      );
+    }
+
     const reads = yield* makeStatusReads(cwd);
     const currentUpstream = yield* reads.upstream.pipe(Effect.catch(() => Effect.succeed(null)));
     const requestedRemoteName = options?.remoteName?.trim() || null;
@@ -4023,6 +4142,25 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       currentUpstream,
       requestedRemoteName,
     });
+
+    if (options?.disallowDefaultBranchPush === true) {
+      const defaultCheck = yield* evaluatePushTargetDefaultBranch({
+        cwd,
+        branch,
+        details,
+        reads,
+        target: resolvedTarget,
+        probeRemoteIfUnknown: true,
+      });
+      if (defaultCheck.isDefault) {
+        return yield* createGitCommandError(
+          "GitVcsDriver.pushCurrentBranch.defaultBranchPolicy",
+          cwd,
+          ["push"],
+          `This project is configured to push to a feature branch instead of default branch '${defaultCheck.displayRef}'.`,
+        );
+      }
+    }
 
     if (options?.forceWithLease !== undefined) {
       const lease = options.forceWithLease;
@@ -5278,6 +5416,8 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             {
               path: registration.path,
               branch: registration.branch,
+              isMain: index === 0 || registration.bare,
+              prunable: registration.prunable,
               ...(registration.lockReason === null ? {} : { lockReason: registration.lockReason }),
             },
           ]
@@ -5385,10 +5525,15 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
    * the cleanup dialog force-deletes whatever this reports as clean.
    */
   const readWorktreeChangedFileCount = (cwd: string): Effect.Effect<number | null> =>
-    executeGit("GitVcsDriver.listWorktreeStatuses.status", cwd, ["status", "--porcelain"], {
-      timeoutMs: 10_000,
-      allowNonZeroExit: true,
-    }).pipe(
+    executeGit(
+      "GitVcsDriver.listWorktreeStatuses.status",
+      cwd,
+      ["status", "--porcelain", "--ignore-submodules=none"],
+      {
+        timeoutMs: 10_000,
+        allowNonZeroExit: true,
+      },
+    ).pipe(
       Effect.map((result) =>
         result.exitCode === 0
           ? result.stdout.split("\n").filter((line) => line.trim().length > 0).length
@@ -5424,44 +5569,190 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     return shipping;
   };
 
+  const normalizeBaseCandidateName = (
+    candidate: string,
+    primaryRemoteName: string | null,
+  ): string => {
+    const remotePrefix =
+      primaryRemoteName && primaryRemoteName !== "origin" ? `${primaryRemoteName}/` : null;
+    if (candidate.startsWith("origin/")) {
+      return candidate.slice("origin/".length);
+    }
+    if (remotePrefix && candidate.startsWith(remotePrefix)) {
+      return candidate.slice(remotePrefix.length);
+    }
+    return candidate;
+  };
+
   /**
-   * The ref a branch's shipping is judged against: the default branch, or its
-   * remote-tracking copy when the local one is merely behind it. A pull request
-   * merged on the host lands there first, and a local default branch nobody
-   * pulled would otherwise report that work as unshipped. Memoized per listing.
+   * Resolves the repository's own default branch independently of any
+   * per-branch `gh-merge-base` override, returning fully qualified refs
+   * (`refs/heads/...` or `refs/remotes/...`) so tags of the same name cannot
+   * hijack resolution. Falls back to the shared repository's own `HEAD`
+   * symbolic ref (e.g. a bare repo pointing at `trunk`).
    */
-  const resolveShippingBaseRef = (
+  const resolveRepoDefaultBranchCandidate = (cwd: string, reads?: StatusReads) =>
+    Effect.gen(function* () {
+      const statusReads = reads ?? (yield* makeStatusReads(cwd));
+      const primaryRemoteName = yield* statusReads.primaryRemoteName;
+      const defaultBranch =
+        primaryRemoteName === null ? null : yield* statusReads.defaultBranch(primaryRemoteName);
+      for (const candidate of [defaultBranch, ...DEFAULT_BASE_BRANCH_CANDIDATES]) {
+        if (!candidate) {
+          continue;
+        }
+        const normalizedCandidate = normalizeBaseCandidateName(candidate, primaryRemoteName);
+        if (normalizedCandidate.length === 0) {
+          continue;
+        }
+        if (yield* branchExists(cwd, normalizedCandidate)) {
+          return { branch: normalizedCandidate, ref: `refs/heads/${normalizedCandidate}` };
+        }
+        if (
+          primaryRemoteName &&
+          (yield* remoteBranchExists(cwd, primaryRemoteName, normalizedCandidate))
+        ) {
+          return {
+            branch: normalizedCandidate,
+            ref: remoteTrackingRef(primaryRemoteName, normalizedCandidate),
+          };
+        }
+      }
+      // Fallback for custom-default repos (such as a bare repo whose HEAD
+      // points at `trunk` with no remote, `main`, or `master`).
+      const gitCommonDir = yield* resolveGitCommonDir(cwd).pipe(
+        Effect.catch(() => Effect.succeed(null)),
+      );
+      if (gitCommonDir !== null) {
+        const commonHead = yield* executeGit(
+          "GitVcsDriver.resolveRepoDefaultBranch.commonHead",
+          cwd,
+          ["--git-dir", gitCommonDir, "symbolic-ref", "--quiet", "--short", "HEAD"],
+          { timeoutMs: 5_000, allowNonZeroExit: true },
+        ).pipe(Effect.catch(() => Effect.succeed(null)));
+        const headBranch = commonHead?.exitCode === 0 ? commonHead.stdout.trim() : "";
+        if (headBranch.length > 0 && (yield* branchExists(cwd, headBranch))) {
+          return { branch: headBranch, ref: `refs/heads/${headBranch}` };
+        }
+      }
+      return null;
+    });
+
+  /**
+   * The ref a branch's shipping is judged against: the default branch (or a
+   * non-default branch's configured merge base), freshened to its
+   * remote-tracking copy when the local one is merely behind it. All returned
+   * refs are fully qualified (`refs/heads/...` or `refs/remotes/...`).
+   * Memoized per listing.
+   */
+  interface ShippingBaseCache {
+    readonly freshenedBaseRefs: Map<string, string>;
+    repoDefaultResolved: boolean;
+    repoDefault: { readonly branch: string; readonly ref: string } | null;
+  }
+
+  const createShippingBaseCache = (): ShippingBaseCache => ({
+    freshenedBaseRefs: new Map(),
+    repoDefaultResolved: false,
+    repoDefault: null,
+  });
+
+  const resolveShippingBase = (
     cwd: string,
     branch: string,
-    freshenedBaseRefs: Map<string, string>,
+    cache: ShippingBaseCache,
     reads?: StatusReads,
   ) =>
     Effect.gen(function* () {
-      const baseRef = yield* resolveBaseBranchForNoUpstream(cwd, branch, reads);
-      if (!baseRef) {
+      const statusReads = reads ?? (yield* makeStatusReads(cwd));
+      const primaryRemoteName = yield* statusReads.primaryRemoteName;
+      if (!cache.repoDefaultResolved) {
+        cache.repoDefault = yield* resolveRepoDefaultBranchCandidate(cwd, statusReads);
+        cache.repoDefaultResolved = true;
+      }
+      const repoDefault = cache.repoDefault;
+      const repoDefaultKnown = repoDefault !== null;
+      const isDefaultBranch = repoDefault !== null && repoDefault.branch === branch;
+
+      // A linked worktree checked out on the repository's default branch itself
+      // always reports 0 unmerged commits against itself, even if a stale
+      // `gh-merge-base` config or another candidate like `master` exists.
+      if (isDefaultBranch) {
+        return {
+          kind: "is-default" as const,
+          baseBranchName: branch,
+          isDefaultBranch: true,
+          repoDefaultKnown: true,
+        };
+      }
+
+      let chosenCandidate: { readonly branch: string; readonly ref: string } | null = null;
+      const configuredBaseBranch = (yield* statusReads.config).get(
+        `branch.${branch}.gh-merge-base`,
+      );
+      if (configuredBaseBranch) {
+        const normalizedConfigured = normalizeBaseCandidateName(
+          configuredBaseBranch,
+          primaryRemoteName,
+        );
+        if (normalizedConfigured.length > 0 && normalizedConfigured !== branch) {
+          if (yield* branchExists(cwd, normalizedConfigured)) {
+            chosenCandidate = {
+              branch: normalizedConfigured,
+              ref: `refs/heads/${normalizedConfigured}`,
+            };
+          } else if (
+            primaryRemoteName &&
+            (yield* remoteBranchExists(cwd, primaryRemoteName, normalizedConfigured))
+          ) {
+            chosenCandidate = {
+              branch: normalizedConfigured,
+              ref: remoteTrackingRef(primaryRemoteName, normalizedConfigured),
+            };
+          }
+        }
+      }
+
+      if (chosenCandidate === null) {
+        chosenCandidate = repoDefault;
+      }
+
+      if (chosenCandidate === null) {
         return null;
       }
-      const known = freshenedBaseRefs.get(baseRef);
+
+      const baseRef = chosenCandidate.ref;
+      const known = cache.freshenedBaseRefs.get(baseRef);
       if (known !== undefined) {
-        return known;
+        return {
+          kind: "compare" as const,
+          baseRef: known,
+          baseBranchName: chosenCandidate.branch,
+          isDefaultBranch,
+          repoDefaultKnown,
+        };
       }
-      const remoteName = yield* resolvePrimaryRemoteName(cwd).pipe(
-        Effect.catch(() => Effect.succeed(null)),
-      );
       let freshest = baseRef;
-      if (remoteName !== null && !baseRef.startsWith(`${remoteName}/`)) {
+      if (primaryRemoteName !== null && !baseRef.startsWith("refs/remotes/")) {
+        const remoteRef = remoteTrackingRef(primaryRemoteName, chosenCandidate.branch);
         const behind = yield* executeGit(
           "GitVcsDriver.listWorktreeStatuses.baseFreshness",
           cwd,
-          ["merge-base", "--is-ancestor", baseRef, remoteTrackingRef(remoteName, baseRef)],
+          ["merge-base", "--is-ancestor", baseRef, remoteRef],
           { timeoutMs: 5_000, allowNonZeroExit: true },
         );
         if (behind.exitCode === 0) {
-          freshest = `${remoteName}/${baseRef}`;
+          freshest = remoteRef;
         }
       }
-      freshenedBaseRefs.set(baseRef, freshest);
-      return freshest;
+      cache.freshenedBaseRefs.set(baseRef, freshest);
+      return {
+        kind: "compare" as const,
+        baseRef: freshest,
+        baseBranchName: chosenCandidate.branch,
+        isDefaultBranch,
+        repoDefaultKnown,
+      };
     });
 
   /**
@@ -5664,17 +5955,32 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   const readBranchShipping = (
     cwd: string,
     branch: string | null,
-    freshenedBaseRefs: Map<string, string>,
+    cache: ShippingBaseCache,
     reads?: StatusReads,
-  ): Effect.Effect<BranchShipping> =>
+  ): Effect.Effect<BranchShippingResult> =>
     Effect.gen(function* () {
       if (branch === null) {
-        return UNKNOWN_BRANCH_SHIPPING;
+        return UNKNOWN_BRANCH_SHIPPING_RESULT;
       }
-      const baseRef = yield* resolveShippingBaseRef(cwd, branch, freshenedBaseRefs, reads);
-      if (!baseRef) {
-        return UNKNOWN_BRANCH_SHIPPING;
+      const shippingBase = yield* resolveShippingBase(cwd, branch, cache, reads);
+      if (!shippingBase) {
+        return UNKNOWN_BRANCH_SHIPPING_RESULT;
       }
+      if (shippingBase.kind === "is-default") {
+        const tipSha = yield* resolveCommit(cwd, `refs/heads/${branch}`).pipe(
+          Effect.catch(() => Effect.succeed(null)),
+        );
+        return {
+          count: 0,
+          unrelatedHistory: false,
+          mergedByContent: false,
+          baseBranchName: shippingBase.baseBranchName,
+          isDefaultBranch: true,
+          repoDefaultKnown: true,
+          tipSha,
+        };
+      }
+      const { baseRef, baseBranchName, isDefaultBranch, repoDefaultKnown } = shippingBase;
       const revParse = yield* executeGit(
         "GitVcsDriver.listWorktreeStatuses.revParse",
         cwd,
@@ -5683,12 +5989,25 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       );
       const [base, baseTree, tip] = revParse.stdout.split("\n").map((line) => line.trim());
       if (revParse.exitCode !== 0 || !base || !baseTree || !tip) {
-        return UNKNOWN_BRANCH_SHIPPING;
+        return {
+          ...UNKNOWN_BRANCH_SHIPPING,
+          baseBranchName,
+          isDefaultBranch,
+          repoDefaultKnown,
+          tipSha: null,
+        };
       }
+      const withMeta = (verdict: BranchShipping): BranchShippingResult => ({
+        ...verdict,
+        baseBranchName,
+        isDefaultBranch,
+        repoDefaultKnown,
+        tipSha: tip,
+      });
       const cacheKey = `${base}:${tip}`;
       const cached = branchShippingCache.get(cacheKey);
       if (cached) {
-        return cached;
+        return withMeta(cached);
       }
 
       const mergeBase = yield* executeGit(
@@ -5700,15 +6019,17 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       // Exit 1 is git's specific "no merge base"; anything higher is a broken
       // ref or a failed call, which says nothing about the histories.
       if (mergeBase.exitCode === 1) {
-        return rememberBranchShipping(cacheKey, {
-          count: null,
-          unrelatedHistory: true,
-          mergedByContent: false,
-        });
+        return withMeta(
+          rememberBranchShipping(cacheKey, {
+            count: null,
+            unrelatedHistory: true,
+            mergedByContent: false,
+          }),
+        );
       }
       const mergeBaseSha = mergeBase.stdout.trim();
       if (mergeBase.exitCode !== 0 || mergeBaseSha.length === 0) {
-        return UNKNOWN_BRANCH_SHIPPING;
+        return withMeta(UNKNOWN_BRANCH_SHIPPING);
       }
       const revList = yield* executeGit(
         "GitVcsDriver.listWorktreeStatuses.revList",
@@ -5718,15 +6039,17 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       );
       const parsed = Number.parseInt(revList.stdout.trim(), 10);
       if (revList.exitCode !== 0 || !Number.isFinite(parsed)) {
-        return UNKNOWN_BRANCH_SHIPPING;
+        return withMeta(UNKNOWN_BRANCH_SHIPPING);
       }
       const count = Math.max(0, parsed);
       if (count === 0) {
-        return rememberBranchShipping(cacheKey, {
-          count,
-          unrelatedHistory: false,
-          mergedByContent: false,
-        });
+        return withMeta(
+          rememberBranchShipping(cacheKey, {
+            count,
+            unrelatedHistory: false,
+            mergedByContent: false,
+          }),
+        );
       }
       const mergedByContent = yield* isBranchContentOnBase(cwd, {
         base,
@@ -5734,14 +6057,16 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         tip,
         mergeBase: mergeBaseSha,
       });
-      const shipping = {
+      const shipping: BranchShipping = {
         count,
         unrelatedHistory: false,
         mergedByContent: mergedByContent === true,
       };
       // An unreadable content check is retried on the next listing.
-      return mergedByContent === null ? shipping : rememberBranchShipping(cacheKey, shipping);
-    }).pipe(Effect.catch(() => Effect.succeed(UNKNOWN_BRANCH_SHIPPING)));
+      return withMeta(
+        mergedByContent === null ? shipping : rememberBranchShipping(cacheKey, shipping),
+      );
+    }).pipe(Effect.catch(() => Effect.succeed(UNKNOWN_BRANCH_SHIPPING_RESULT)));
 
   const listWorktreeStatuses: GitVcsDriver.GitVcsDriverShape["listWorktreeStatuses"] = Effect.fn(
     "listWorktreeStatuses",
@@ -5766,7 +6091,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       Effect.catch(() => Effect.succeed(null)),
     );
     const adminEntries = gitCommonDir !== null ? yield* loadWorktreeAdminEntries(gitCommonDir) : [];
-    const freshenedBaseRefs = new Map<string, string>();
+    const shippingBaseCache = createShippingBaseCache();
     // Share repo-level config/remote/ref reads across all worktrees in this
     // listing instead of re-spawning git config/symbolic-ref per worktree.
     const sharedStatusReads =
@@ -5777,7 +6102,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       (registration) =>
         Effect.gen(function* () {
           const realPath = yield* realPathOrSelf(registration.path);
-          const isRoot = mainRealPath !== null && realPath === mainRealPath;
+          const isRoot = registration.bare || (mainRealPath !== null && realPath === mainRealPath);
           // Custom worktree directories use per-worktree admin provenance so
           // a user's pre-existing worktrees under a shared root are never
           // misclassified as Threadlines-managed. The default ~/.threadlines/worktrees
@@ -5824,6 +6149,8 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
               managed,
               changedFileCount: null,
               lastCommitAt: null,
+              baseBranchName: null,
+              prunable: registration.prunable,
             } satisfies VcsWorktreeStatus;
           }
           if (input.statuses === false) {
@@ -5842,6 +6169,8 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
               managed,
               changedFileCount: null,
               lastCommitAt: null,
+              baseBranchName: null,
+              prunable: registration.prunable,
             } satisfies VcsWorktreeStatus;
           }
           // A registration git would prune has lost its `.git` link, so
@@ -5859,7 +6188,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
               readBranchShipping(
                 input.cwd,
                 registration.branch,
-                freshenedBaseRefs,
+                shippingBaseCache,
                 sharedStatusReads,
               ),
             ],
@@ -5879,6 +6208,8 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             managed,
             changedFileCount,
             lastCommitAt,
+            baseBranchName: shipping.baseBranchName,
+            prunable: registration.prunable,
           } satisfies VcsWorktreeStatus;
         }),
       { concurrency: WORKTREE_STATUS_CONCURRENCY },
@@ -6390,6 +6721,16 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     "createWorktree",
   )(function* (input) {
     const settings = yield* readServerSettings();
+    const projectId = yield* projectResolver.resolveProjectId({
+      explicitProjectId: input.projectId,
+      cwd: input.cwd,
+      resolveMainCheckoutPath: (cwd) =>
+        resolveMainWorktreePath(cwd).pipe(Effect.catch(() => Effect.succeed(null))),
+    });
+    const effectiveWorktreeSubmodules = resolveEffectiveSourceControlSettings(
+      settings,
+      projectId,
+    ).worktreeSubmodules;
     const activeWorktreesDir = resolveActiveWorktreesDir(worktreesDir, settings.worktreesDirectory);
     const targetBranch = input.newRefName ?? input.refName;
     const repoName = path.basename(input.cwd);
@@ -6534,7 +6875,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       copyWorktreeInclude: copyIncludeAllowed,
       gitCommonDir: createdCommonDir,
     });
-    if (settings.worktreeSubmodules !== "none") {
+    if (effectiveWorktreeSubmodules !== "none") {
       const hasGitmodules = yield* fileSystem
         .exists(path.join(worktreePath, ".gitmodules"))
         .pipe(Effect.catch(() => Effect.succeed(false)));
@@ -6543,7 +6884,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           "submodule",
           "update",
           "--init",
-          ...(settings.worktreeSubmodules === "recursive" ? ["--recursive"] : []),
+          ...(effectiveWorktreeSubmodules === "recursive" ? ["--recursive"] : []),
         ];
         yield* executeGit("GitVcsDriver.createWorktree.submodules", worktreePath, submoduleArgs, {
           env: BACKGROUND_GIT_FETCH_ENV,
@@ -6553,7 +6894,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           Effect.catch((error) =>
             Effect.logWarning("worktree.submodule-init.failed", {
               worktreePath,
-              mode: settings.worktreeSubmodules,
+              mode: effectiveWorktreeSubmodules,
               detail: error.detail,
             }).pipe(
               Effect.tap(() =>
@@ -6848,7 +7189,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
 
   const fetchPullRequestBranch: GitVcsDriver.GitVcsDriverShape["fetchPullRequestBranch"] =
     Effect.fn("fetchPullRequestBranch")(function* (input) {
-      const remoteName = yield* resolvePrimaryRemoteName(input.cwd);
+      const remoteName = input.remoteName ?? (yield* resolvePrimaryRemoteName(input.cwd));
       yield* withGitMutationPermitForCwd(
         input.cwd,
         executeGit(
@@ -7149,6 +7490,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       allowNonZeroExit: true,
       timeoutMs: 15_000,
     });
+    const indexWriteStderr = indexWriteResult.stderr.trim();
     const indexTreeSha =
       indexWriteResult.exitCode === 0 && indexWriteResult.stdout.trim().length > 0
         ? indexWriteResult.stdout.trim()
@@ -7158,8 +7500,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
               `${operation}.indexTree`,
               root,
               ["write-tree"],
-              indexWriteResult.stderr.trim() ||
-                "Could not capture the checkout index (resolve unmerged conflicts first).",
+              /: unmerged \(|error building trees|index file is unmerged/iu.test(
+                indexWriteStderr,
+              ) || indexWriteStderr.length === 0
+                ? "Could not capture the checkout index (resolve unmerged conflicts first)."
+                : indexWriteStderr,
             );
 
     // Seed from the current index tree rather than HEAD so force-added ignored
@@ -7367,7 +7712,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           entry.copyWorktreeInclude === options.copyWorktreeInclude,
       );
       if (duplicate !== undefined) {
-        return duplicate.refName;
+        return {
+          refName: duplicate.refName,
+          commitSha: duplicate.commitSha,
+          created: false,
+        };
       }
 
       let indexCommitSha: string | null = null;
@@ -7444,7 +7793,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           copyWorktreeInclude: options.copyWorktreeInclude,
         });
       }
-      return refName;
+      return {
+        refName,
+        commitSha: snapshotCommitSha,
+        created: true,
+      };
     },
   );
 
@@ -7611,19 +7964,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
    */
   const unfinishedWorktreeRemovals = new Map<string, string>();
   const readFolderIdentity = (folder: string) =>
-    fileSystem.stat(folder).pipe(
-      Effect.map((info) =>
-        Option.match(info.ino, {
-          onNone: () => null,
-          onSome: (inode) =>
-            `${info.dev}:${inode}:${Option.match(info.birthtime, {
-              onNone: () => "",
-              onSome: (created) => String(created.getTime()),
-            })}`,
-        }),
-      ),
-      Effect.catch(() => Effect.succeed(null)),
-    );
+    Effect.promise(() => readWorktreeFolderIdentity(folder));
 
   const resolveWorktreePathForRemoval = Effect.fn("resolveWorktreePathForRemoval")(function* (
     cwd: string,
@@ -7646,6 +7987,8 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         resolvedPath: resolvedFromCwd,
         registration: "registered" as const,
         isMainCheckout: false,
+        branch: null as string | null,
+        lockReason: null as string | null,
       };
     }
     const registrations = parseWorktreeRegistrations(listing.stdout);
@@ -7682,14 +8025,172 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         resolvedPath: resolvedFromCwd,
         registration: "absent" as const,
         isMainCheckout: false,
+        branch: null as string | null,
+        lockReason: null as string | null,
       };
     }
-    const isMainCheckout = mainPath !== null && areFilesystemPathsEqual(matched.path, mainPath);
+    const isMainCheckout =
+      matched.bare || (mainPath !== null && areFilesystemPathsEqual(matched.path, mainPath));
     return {
       resolvedPath: matched.path,
       registration: matched.prunable ? ("prunable" as const) : ("registered" as const),
       isMainCheckout,
+      branch: matched.branch,
+      lockReason: matched.lockReason,
     };
+  });
+
+  /**
+   * Removes only a single prunable worktree's Git admin directory under
+   * `<gitCommonDir>/worktrees/<name>` rather than running repo-wide
+   * `git worktree prune`, so unrelated prunable entries stay untouched.
+   */
+  const pruneSingleWorktreeRegistration = Effect.fn("pruneSingleWorktreeRegistration")(function* (
+    cwd: string,
+    worktreePath: string,
+  ) {
+    const gitCommonDir = yield* resolveGitCommonDir(cwd).pipe(
+      Effect.catch(() => Effect.succeed(null)),
+    );
+    if (gitCommonDir === null) {
+      return { pruned: false, folderIdentityMatches: false };
+    }
+    const adminEntries = yield* loadWorktreeAdminEntries(gitCommonDir);
+    const realTarget = yield* realPathOrSelf(worktreePath);
+    const resolvedParentTarget = path.join(
+      yield* realPathOrSelf(path.dirname(worktreePath)),
+      path.basename(worktreePath),
+    );
+    const matched =
+      findWorktreeAdminEntry(adminEntries, worktreePath, realTarget) ??
+      findWorktreeAdminEntry(adminEntries, resolvedParentTarget);
+    if (matched === undefined) {
+      return { pruned: false, folderIdentityMatches: false };
+    }
+    const adminRoot = path.join(gitCommonDir, "worktrees");
+    if (!areFilesystemPathsEqual(path.dirname(matched.adminDir), adminRoot)) {
+      return { pruned: false, folderIdentityMatches: false };
+    }
+    // Only authorize recursive folder deletion when the current directory on
+    // disk has the exact filesystem identity recorded when Threadlines created
+    // that worktree, so a replacement folder placed at the old path is never erased.
+    const recordedIdentity = matched.origin?.folderIdentity;
+    const currentIdentity = yield* readFolderIdentity(worktreePath);
+    const folderIdentityMatches =
+      recordedIdentity !== undefined &&
+      currentIdentity !== null &&
+      recordedIdentity === currentIdentity;
+    yield* fileSystem
+      .remove(matched.adminDir, { recursive: true, force: true })
+      .pipe(Effect.catch(() => Effect.void));
+    const after = yield* readWorktreeRegistration(cwd, worktreePath);
+    return { pruned: after === "absent", folderIdentityMatches };
+  });
+
+  /**
+   * Verifies that no tracked entry in the index carries `--assume-unchanged`
+   * (lowercase tag) or `--skip-worktree` (`S`/`s`), which can hide locally
+   * modified tracked files from `git status --porcelain`.
+   */
+  const hasCleanIndexFlags = (worktreeRoot: string): Effect.Effect<boolean> =>
+    executeGit("GitVcsDriver.removeWorktree.lsFiles", worktreeRoot, ["ls-files", "-v", "-z"], {
+      timeoutMs: 15_000,
+      allowNonZeroExit: true,
+      maxOutputBytes: 32 * 1024 * 1024,
+    }).pipe(
+      Effect.map((result) => {
+        if (result.exitCode !== 0 || result.stdoutTruncated) {
+          return false;
+        }
+        for (const item of result.stdout.split("\0")) {
+          if (item.length === 0) continue;
+          if (!item.startsWith("H ")) {
+            return false;
+          }
+        }
+        return true;
+      }),
+      Effect.catch(() => Effect.succeed(false)),
+    );
+
+  /**
+   * Recursively verifies that every initialized submodule inside `root` has
+   * clean index flags (no `--assume-unchanged` / `--skip-worktree`), preventing
+   * hidden local edits inside submodules from being discarded without notice.
+   */
+  const hasCleanSubmoduleIndexFlags = (root: string, depth = 0): Effect.Effect<boolean> =>
+    Effect.gen(function* () {
+      if (depth > 8) {
+        return false;
+      }
+      const hasGitmodules = yield* fileSystem
+        .exists(path.join(root, ".gitmodules"))
+        .pipe(Effect.catch(() => Effect.succeed(false)));
+      if (!hasGitmodules) {
+        return true;
+      }
+      const stageResult = yield* executeGit(
+        "GitVcsDriver.removeWorktree.submoduleGitlinks",
+        root,
+        ["ls-files", "-s", "-z"],
+        {
+          timeoutMs: 15_000,
+          allowNonZeroExit: true,
+          maxOutputBytes: 32 * 1024 * 1024,
+        },
+      ).pipe(Effect.catch(() => Effect.succeed(null)));
+      if (stageResult === null || stageResult.exitCode !== 0 || stageResult.stdoutTruncated) {
+        return false;
+      }
+      for (const entry of stageResult.stdout.split("\0")) {
+        if (!entry.startsWith("160000 ")) {
+          continue;
+        }
+        const tabIndex = entry.indexOf("\t");
+        if (tabIndex === -1) {
+          continue;
+        }
+        const relPath = entry.slice(tabIndex + 1);
+        if (relPath.length === 0) {
+          continue;
+        }
+        const subRoot = path.join(root, relPath);
+        const subInitialized = yield* fileSystem
+          .exists(path.join(subRoot, ".git"))
+          .pipe(Effect.catch(() => Effect.succeed(false)));
+        if (!subInitialized) {
+          continue;
+        }
+        const subClean = yield* hasCleanIndexFlags(subRoot);
+        if (!subClean) {
+          return false;
+        }
+        const nestedClean = yield* hasCleanSubmoduleIndexFlags(subRoot, depth + 1);
+        if (!nestedClean) {
+          return false;
+        }
+      }
+      return true;
+    });
+
+  const rollbackWorktreeSnapshotRef = Effect.fn("rollbackWorktreeSnapshotRef")(function* (
+    repoCwd: string,
+    snapshot: { readonly refName: string; readonly commitSha: string },
+  ) {
+    const deleted = yield* executeGit(
+      "GitVcsDriver.removeWorktree.rollbackSnapshot",
+      repoCwd,
+      ["update-ref", "-d", snapshot.refName, snapshot.commitSha],
+      { allowNonZeroExit: true, timeoutMs: 10_000 },
+    ).pipe(Effect.catch(() => Effect.succeed(null)));
+    if (deleted !== null && deleted.exitCode === 0) {
+      const gitCommonDir = yield* resolveGitCommonDir(repoCwd).pipe(
+        Effect.catch(() => Effect.succeed(null)),
+      );
+      if (gitCommonDir !== null) {
+        yield* deleteLocalWorktreeSnapshotMeta(gitCommonDir, snapshot.commitSha);
+      }
+    }
   });
 
   const removeWorktreeUnlocked = Effect.fn("removeWorktreeUnlocked")(function* (input: {
@@ -7724,9 +8225,10 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     // A removal that died halfway (a long-path failure before core.longpaths,
     // a kill mid-delete) leaves the folder without its `.git` file. Git then
     // lists the registration as prunable and refuses to remove it
-    // ("validation failed ... '.git' does not exist"). Nothing left in that
-    // folder is a checkout anymore, so drop the dead registration and delete
-    // the leftovers ourselves.
+    // ("validation failed ... '.git' does not exist"). Drop only that single
+    // registration, and remove leftovers on disk only when the folder is known
+    // to be Threadlines-managed or remembered from our own interrupted delete
+    // (never erasing an unrelated replacement directory).
     const deleteLeftoverFolder = Effect.fn("GitVcsDriver.removeWorktree.deleteLeftover")(
       function* () {
         for (let attempt = 0; attempt < LEFTOVER_WORKTREE_REMOVE_ATTEMPTS; attempt += 1) {
@@ -7755,10 +8257,26 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           return yield* Effect.fail(cause);
         }
         if (registration === "prunable") {
-          yield* executeGit("GitVcsDriver.removeWorktree.prune", input.cwd, ["worktree", "prune"], {
-            timeoutMs: 15_000,
-            fallbackErrorMessage: "git worktree prune failed",
-          });
+          const pruneResult = yield* pruneSingleWorktreeRegistration(input.cwd, input.path);
+          if (!pruneResult.pruned) {
+            return yield* Effect.fail(cause);
+          }
+          const folderSurvived = yield* fileSystem
+            .exists(input.path)
+            .pipe(Effect.catch(() => Effect.succeed(true)));
+          if (!folderSurvived) {
+            unfinishedWorktreeRemovals.delete(removalKey);
+            return;
+          }
+          const remembered = unfinishedWorktreeRemovals.get(removalKey);
+          const sameUnfinishedFolder =
+            remembered !== undefined && remembered === (yield* readFolderIdentity(input.path));
+          if (!pruneResult.folderIdentityMatches && !sameUnfinishedFolder) {
+            // Dropped the dead registration, but leave a directory whose
+            // identity does not match the created worktree or our own
+            // interrupted deletion untouched so replacement folders are safe.
+            return;
+          }
         } else if (/is not a working tree/iu.test(cause.detail)) {
           // Already unregistered: an earlier attempt finished, someone else
           // removed it, or an earlier attempt of ours stopped partway. Only
@@ -7822,6 +8340,72 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       input.cwd,
       Effect.gen(function* () {
         const target = yield* resolveWorktreePathForRemoval(input.cwd, input.path);
+
+        // Fail fast on a locked checkout before capturing any recovery snapshot
+        // so a refused removal never leaves a phantom snapshot ref behind.
+        if (
+          target.registration === "registered" &&
+          !target.isMainCheckout &&
+          target.lockReason !== null &&
+          !input.unlock
+        ) {
+          return yield* createGitCommandError(
+            "GitVcsDriver.removeWorktree",
+            input.cwd,
+            ["worktree", "remove", target.resolvedPath],
+            `fatal: cannot remove a locked working tree '${target.resolvedPath}'`,
+          );
+        }
+
+        // Pre-authorize optional local branch deletion against the exact branch
+        // name the caller requested and its verified shipped tip SHA.
+        let verifiedBranchToDelete: {
+          readonly branchName: string;
+          readonly tipSha: string;
+        } | null = null;
+        if (
+          input.deleteBranchName !== undefined &&
+          !target.isMainCheckout &&
+          target.branch !== null &&
+          target.branch === input.deleteBranchName
+        ) {
+          const shipping = yield* readBranchShipping(
+            input.cwd,
+            target.branch,
+            createShippingBaseCache(),
+          );
+          const gitCommonDir = yield* resolveGitCommonDir(input.cwd).pipe(
+            Effect.catch(() => Effect.succeed(null)),
+          );
+          const commonHeadBranch =
+            gitCommonDir === null
+              ? null
+              : yield* executeGit(
+                  "GitVcsDriver.removeWorktree.commonHead",
+                  input.cwd,
+                  ["--git-dir", gitCommonDir, "symbolic-ref", "--quiet", "--short", "HEAD"],
+                  { timeoutMs: 5_000, allowNonZeroExit: true },
+                ).pipe(
+                  Effect.map((res) => (res.exitCode === 0 ? res.stdout.trim() || null : null)),
+                  Effect.catch(() => Effect.succeed(null)),
+                );
+          const isCommonHead = commonHeadBranch !== null && commonHeadBranch === target.branch;
+          const shipped =
+            shipping.repoDefaultKnown &&
+            !shipping.isDefaultBranch &&
+            !isCommonHead &&
+            !shipping.unrelatedHistory &&
+            shipping.count !== null &&
+            (shipping.count === 0 || shipping.mergedByContent);
+          if (shipped && shipping.tipSha !== null) {
+            verifiedBranchToDelete = {
+              branchName: target.branch,
+              tipSha: shipping.tipSha,
+            };
+          }
+        }
+
+        let removed = false;
         if (
           input.saveSnapshot !== false &&
           target.registration === "registered" &&
@@ -7835,59 +8419,240 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
               "GitVcsDriver.removeWorktree.topLevel",
               target.resolvedPath,
             );
-            yield* assertNoDirtySubmodules(
+            const statusPorcelain = yield* assertNoDirtySubmodules(
               "GitVcsDriver.removeWorktree.submodules",
               worktreeRoot,
               "A submodule in this worktree contains local changes that cannot be saved in a recovery snapshot. Commit, stash, or discard the submodule changes first.",
             );
-            const captured = yield* captureCheckoutState(
-              "GitVcsDriver.removeWorktree.snapshot",
-              worktreeRoot,
-              "worktree-snapshot",
-            );
-            const needsSnapshot =
-              captured.hasAnyChanges || (captured.branch === null && captured.headSha !== null);
-            if (needsSnapshot) {
-              const origin = yield* readWorktreeOriginMarker(worktreeRoot);
-              yield* createWorktreeSnapshotRefUnlocked(
-                "GitVcsDriver.removeWorktree.saveSnapshot",
-                input.cwd,
-                captured,
-                {
-                  worktreePath: target.resolvedPath,
-                  // Fail closed: only allow `.worktreeinclude` copy on restore if
-                  // the original worktree explicitly allowed it.
-                  copyWorktreeInclude: origin?.copyWorktreeInclude === true,
-                },
+            const submodulesCleanFlags = yield* hasCleanSubmoduleIndexFlags(worktreeRoot);
+            if (!submodulesCleanFlags) {
+              return yield* createGitCommandError(
+                "GitVcsDriver.removeWorktree.submodules",
+                worktreeRoot,
+                ["ls-files", "-v"],
+                "A submodule in this worktree contains local changes or index flags that cannot be saved in a recovery snapshot. Commit, stash, or discard the submodule changes first.",
               );
             }
-            // Revalidate right before deletion so external writes racing with
-            // snapshot capture are never lost on force-remove.
-            const latest = yield* captureCheckoutState(
-              "GitVcsDriver.removeWorktree.revalidate",
-              worktreeRoot,
-              "worktree-snapshot",
-            );
-            if (
-              latest.headSha !== captured.headSha ||
-              latest.indexTreeSha !== captured.indexTreeSha ||
-              latest.workingTreeSha !== captured.workingTreeSha
-            ) {
-              return yield* createGitCommandError(
-                "GitVcsDriver.removeWorktree.changedDuringRemoval",
-                input.cwd,
-                ["worktree", "remove", target.resolvedPath],
-                "Worktree files changed while saving a recovery snapshot. Retry removal once edits finish.",
+
+            // Fast path for clean, unlocked, named-branch worktrees with no
+            // `--assume-unchanged` / `--skip-worktree` flags: avoid two full
+            // scratch-index `git add -A` passes by removing without `--force`
+            // first (Git refuses if an external write races in).
+            if (target.lockReason === null && statusPorcelain.trim().length === 0) {
+              const [branchResult, headResult, cleanIndexFlags] = yield* Effect.all([
+                executeGit(
+                  "GitVcsDriver.removeWorktree.fastPathBranch",
+                  worktreeRoot,
+                  ["symbolic-ref", "--quiet", "--short", "HEAD"],
+                  { allowNonZeroExit: true, timeoutMs: 5_000 },
+                ),
+                executeGit(
+                  "GitVcsDriver.removeWorktree.fastPathHead",
+                  worktreeRoot,
+                  ["rev-parse", "--verify", "--quiet", "HEAD"],
+                  { allowNonZeroExit: true, timeoutMs: 5_000 },
+                ),
+                hasCleanIndexFlags(worktreeRoot),
+              ]);
+              const namedBranch =
+                branchResult.exitCode === 0 ? branchResult.stdout.trim() || null : null;
+              const hasHead = headResult.exitCode === 0 && headResult.stdout.trim().length > 0;
+              if (namedBranch !== null && hasHead && cleanIndexFlags) {
+                const fastResult = yield* removeWorktreeUnlocked({
+                  cwd: input.cwd,
+                  path: target.resolvedPath,
+                  force: false,
+                  unlock: false,
+                }).pipe(Effect.result);
+                if (fastResult._tag === "Success") {
+                  removed = true;
+                } else {
+                  const err = fastResult.failure;
+                  if (!input.force) {
+                    return yield* Effect.fail(err);
+                  }
+                  if (/submodules/iu.test(err.detail)) {
+                    // Clean worktree with initialized submodules requiring `--force`:
+                    // reverify cleanliness, submodule index flags, and named branch
+                    // before applying explicit force.
+                    const [recheckPorcelain, recheckFlags, recheckSubFlags, recheckBranch] =
+                      yield* Effect.all([
+                        assertNoDirtySubmodules(
+                          "GitVcsDriver.removeWorktree.submodulesRecheck",
+                          worktreeRoot,
+                          "A submodule in this worktree contains local changes that cannot be saved in a recovery snapshot. Commit, stash, or discard the submodule changes first.",
+                        ),
+                        hasCleanIndexFlags(worktreeRoot),
+                        hasCleanSubmoduleIndexFlags(worktreeRoot),
+                        executeGit(
+                          "GitVcsDriver.removeWorktree.submodulesRecheckBranch",
+                          worktreeRoot,
+                          ["symbolic-ref", "--quiet", "--short", "HEAD"],
+                          { allowNonZeroExit: true, timeoutMs: 5_000 },
+                        ),
+                      ]);
+                    if (!recheckSubFlags) {
+                      return yield* createGitCommandError(
+                        "GitVcsDriver.removeWorktree.submodules",
+                        worktreeRoot,
+                        ["ls-files", "-v"],
+                        "A submodule in this worktree contains local changes or index flags that cannot be saved in a recovery snapshot. Commit, stash, or discard the submodule changes first.",
+                      );
+                    }
+                    const stillNamedBranch =
+                      recheckBranch.exitCode === 0 && recheckBranch.stdout.trim().length > 0;
+                    if (recheckPorcelain.trim().length === 0 && recheckFlags && stillNamedBranch) {
+                      yield* removeWorktreeUnlocked({
+                        cwd: input.cwd,
+                        path: target.resolvedPath,
+                        force: true,
+                        unlock: false,
+                      });
+                      removed = true;
+                    }
+                  } else if (
+                    !/modified or untracked files|contains modified|use --force/iu.test(err.detail)
+                  ) {
+                    return yield* Effect.fail(err);
+                  }
+                  // Otherwise an external write raced in and dirtied the checkout:
+                  // fall through to capture a recovery snapshot before force-removing.
+                }
+              }
+            }
+
+            if (!removed) {
+              const captured = yield* captureCheckoutState(
+                "GitVcsDriver.removeWorktree.snapshot",
+                worktreeRoot,
+                "worktree-snapshot",
               );
+              const needsSnapshot =
+                captured.hasAnyChanges || (captured.branch === null && captured.headSha !== null);
+              let createdSnapshot: { readonly refName: string; readonly commitSha: string } | null =
+                null;
+              if (needsSnapshot) {
+                const origin = yield* readWorktreeOriginMarker(worktreeRoot);
+                const saved = yield* createWorktreeSnapshotRefUnlocked(
+                  "GitVcsDriver.removeWorktree.saveSnapshot",
+                  input.cwd,
+                  captured,
+                  {
+                    worktreePath: target.resolvedPath,
+                    // Fail closed: only allow `.worktreeinclude` copy on restore if
+                    // the original worktree explicitly allowed it.
+                    copyWorktreeInclude: origin?.copyWorktreeInclude === true,
+                  },
+                );
+                if (saved.created) {
+                  createdSnapshot = { refName: saved.refName, commitSha: saved.commitSha };
+                }
+              }
+              // Revalidate right before deletion so external writes racing with
+              // snapshot capture are never lost on force-remove.
+              const latest = yield* captureCheckoutState(
+                "GitVcsDriver.removeWorktree.revalidate",
+                worktreeRoot,
+                "worktree-snapshot",
+              );
+              if (
+                latest.headSha !== captured.headSha ||
+                latest.indexTreeSha !== captured.indexTreeSha ||
+                latest.workingTreeSha !== captured.workingTreeSha
+              ) {
+                if (createdSnapshot !== null) {
+                  yield* rollbackWorktreeSnapshotRef(input.cwd, createdSnapshot);
+                }
+                return yield* createGitCommandError(
+                  "GitVcsDriver.removeWorktree.changedDuringRemoval",
+                  input.cwd,
+                  ["worktree", "remove", target.resolvedPath],
+                  "Worktree files changed while saving a recovery snapshot. Retry removal once edits finish.",
+                );
+              }
+              const removalResult = yield* removeWorktreeUnlocked({
+                cwd: input.cwd,
+                path: target.resolvedPath,
+                force: input.force,
+                unlock: input.unlock,
+              }).pipe(Effect.result);
+              if (removalResult._tag === "Failure") {
+                if (createdSnapshot !== null) {
+                  // Only roll back the newly created snapshot if we can prove the
+                  // captured contents survived untouched on disk.
+                  const stillRegistered =
+                    (yield* readWorktreeRegistration(input.cwd, target.resolvedPath)) ===
+                    "registered";
+                  const stillHasDotGit = stillRegistered
+                    ? yield* fileSystem
+                        .exists(path.join(target.resolvedPath, ".git"))
+                        .pipe(Effect.catch(() => Effect.succeed(false)))
+                    : false;
+                  if (stillRegistered && stillHasDotGit) {
+                    const intact = yield* captureCheckoutState(
+                      "GitVcsDriver.removeWorktree.verifyIntactAfterFailure",
+                      worktreeRoot,
+                      "worktree-snapshot",
+                    ).pipe(
+                      Effect.map(
+                        (after) =>
+                          after.headSha === captured.headSha &&
+                          after.indexTreeSha === captured.indexTreeSha &&
+                          after.workingTreeSha === captured.workingTreeSha,
+                      ),
+                      Effect.catch(() => Effect.succeed(false)),
+                    );
+                    if (intact) {
+                      yield* rollbackWorktreeSnapshotRef(input.cwd, createdSnapshot);
+                    }
+                  }
+                }
+                return yield* Effect.fail(removalResult.failure);
+              }
+              removed = true;
             }
           }
         }
-        yield* removeWorktreeUnlocked({
-          cwd: input.cwd,
-          path: target.resolvedPath,
-          force: input.force,
-          unlock: input.unlock,
-        });
+
+        if (!removed) {
+          yield* removeWorktreeUnlocked({
+            cwd: input.cwd,
+            path: target.resolvedPath,
+            force: input.force,
+            unlock: input.unlock,
+          });
+        }
+
+        if (verifiedBranchToDelete !== null) {
+          const { branchName, tipSha } = verifiedBranchToDelete;
+          const remainingListing = yield* executeGit(
+            "GitVcsDriver.removeWorktree.verifyBranchUnused",
+            input.cwd,
+            ["worktree", "list", "--porcelain"],
+            { timeoutMs: 5_000, allowNonZeroExit: true },
+          ).pipe(Effect.catch(() => Effect.succeed(null)));
+          const stillCheckedOut =
+            remainingListing === null ||
+            remainingListing.exitCode !== 0 ||
+            parseWorktreeRegistrations(remainingListing.stdout).some(
+              (entry) => entry.branch === branchName,
+            );
+          if (!stillCheckedOut) {
+            const deletedRef = yield* executeGit(
+              "GitVcsDriver.removeWorktree.deleteBranch",
+              input.cwd,
+              ["update-ref", "-d", `refs/heads/${branchName}`, tipSha],
+              { timeoutMs: 10_000, allowNonZeroExit: true },
+            ).pipe(Effect.catch(() => Effect.succeed(null)));
+            if (deletedRef === null || deletedRef.exitCode !== 0) {
+              yield* Effect.logWarning("could not delete shipped branch after worktree removal", {
+                cwd: input.cwd,
+                branchName,
+                detail: deletedRef?.stderr.trim() ?? "git update-ref failed",
+              });
+            }
+          }
+        }
       }),
     );
   });
@@ -8311,6 +9076,16 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             input.refName,
           );
           const settings = yield* readServerSettings();
+          const resolvedProjectId = yield* projectResolver.resolveProjectId({
+            explicitProjectId: input.projectId,
+            cwd: input.cwd,
+            resolveMainCheckoutPath: (cwd) =>
+              resolveMainWorktreePath(cwd).pipe(Effect.catch(() => Effect.succeed(null))),
+          });
+          const effectiveBranchPrefix = resolveEffectiveSourceControlSettings(
+            settings,
+            resolvedProjectId,
+          ).branchPrefix;
           const activeWorktreesDir = resolveActiveWorktreesDir(
             worktreesDir,
             settings.worktreesDirectory,
@@ -8399,7 +9174,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
               ? resolveAutoFeatureBranchName(
                   existingBranches,
                   `${desired}-restored`,
-                  settings.sourceControlBranchPrefix,
+                  effectiveBranchPrefix,
                 )
               : desired;
             createNewBranch = true;
@@ -8452,7 +9227,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
                   targetBranch = resolveAutoFeatureBranchName(
                     existingBranches,
                     `${verified.branch}-restored`,
-                    settings.sourceControlBranchPrefix,
+                    effectiveBranchPrefix,
                   );
                   createNewBranch = true;
                 }
@@ -8461,7 +9236,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
               targetBranch = resolveAutoFeatureBranchName(
                 existingBranches,
                 `restored-${verified.headSha.slice(0, 7)}`,
-                settings.sourceControlBranchPrefix,
+                effectiveBranchPrefix,
               );
               createNewBranch = true;
             }
@@ -8542,6 +9317,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           } else {
             const created = yield* createWorktree({
               cwd: repoRoot,
+              ...(resolvedProjectId !== undefined ? { projectId: resolvedProjectId } : {}),
               refName: createNewBranch ? verified.headSha! : targetBranch,
               ...(createNewBranch ? { newRefName: targetBranch } : {}),
               path: targetPath,
@@ -8682,6 +9458,17 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           "handoff",
         );
         const settings = yield* readServerSettings();
+        const resolvedProjectId = yield* projectResolver.resolveProjectId({
+          explicitProjectId: input.projectId,
+          cwd: input.cwd,
+          projectCwd: input.projectCwd,
+          resolveMainCheckoutPath: (cwd) =>
+            resolveMainWorktreePath(cwd).pipe(Effect.catch(() => Effect.succeed(null))),
+        });
+        const effectiveBranchPrefix = resolveEffectiveSourceControlSettings(
+          settings,
+          resolvedProjectId,
+        ).branchPrefix;
         const warnings: string[] = [];
 
         if (input.direction === "local-to-worktree") {
@@ -8725,12 +9512,13 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             targetBranch = resolveAutoFeatureBranchName(
               existingBranches,
               "worktree",
-              settings.sourceControlBranchPrefix,
+              effectiveBranchPrefix,
             );
           }
 
           const created = yield* createWorktree({
             cwd: projectRoot,
+            ...(resolvedProjectId !== undefined ? { projectId: resolvedProjectId } : {}),
             refName: captured.headSha,
             newRefName: targetBranch,
             path: null,
@@ -8797,7 +9585,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
 
           let snapshotRef: string | null = null;
           if (input.mode === "move" && captured.hasAnyChanges) {
-            snapshotRef = yield* createWorktreeSnapshotRefUnlocked(
+            snapshotRef = (yield* createWorktreeSnapshotRefUnlocked(
               "GitVcsDriver.handoffCheckout.safetySnapshot",
               projectRoot,
               captured,
@@ -8805,7 +9593,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
                 worktreePath: sourceRoot,
                 copyWorktreeInclude: true,
               },
-            );
+            )).refName;
             const cleanResult = yield* cleanTransferredSourceChanges(
               "GitVcsDriver.handoffCheckout.cleanLocal",
               sourceRoot,
@@ -9003,7 +9791,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         let snapshotRef: string | null = null;
         if (input.mode === "move") {
           const origin = yield* readWorktreeOriginMarker(sourceRoot);
-          snapshotRef = yield* createWorktreeSnapshotRefUnlocked(
+          snapshotRef = (yield* createWorktreeSnapshotRefUnlocked(
             "GitVcsDriver.handoffCheckout.safetySnapshot",
             projectRoot,
             captured,
@@ -9011,7 +9799,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
               worktreePath: sourceRoot,
               copyWorktreeInclude: origin?.copyWorktreeInclude === true,
             },
-          );
+          )).refName;
           const cleanResult = yield* cleanTransferredSourceChanges(
             "GitVcsDriver.handoffCheckout.cleanWorktree",
             sourceRoot,
@@ -9051,6 +9839,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       withListRefsInvalidation(cwd, commit(cwd, subject, body, options)),
     pushCurrentBranch: (cwd, fallbackBranch, options) =>
       withListRefsInvalidation(cwd, pushCurrentBranch(cwd, fallbackBranch, options)),
+    isPushTargetingDefaultBranch,
     inspectForcePush,
     pullCurrentBranch: (input) => withListRefsInvalidation(input.cwd, pullCurrentBranch(input)),
     listStashes,

@@ -349,7 +349,7 @@ describe.skipIf(process.platform === "win32")(
         },
       ];
       cache.remember(
-        "1.5.25\u0000authenticated\u0000oauth-personal\u0000\u0000",
+        "1.5.26\u0000authenticated\u0000oauth-personal\u0000\u0000",
         staleModels,
         Date.now(),
         {
@@ -362,7 +362,7 @@ describe.skipIf(process.platform === "win32")(
         probe: () =>
           Effect.succeed({
             installed: true,
-            version: "1.5.25",
+            version: "1.5.26",
             status: "ready" as const,
             auth: { status: "authenticated" as const, type: "oauth-personal" },
             bypassCatalogCache: true,

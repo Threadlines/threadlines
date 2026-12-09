@@ -7,7 +7,7 @@ import {
   type VcsDiscoveryItem,
   type VcsDriverKind,
 } from "@threadlines/contracts";
-import { validateCustomGitBinaryPath } from "@threadlines/shared/git";
+import { validateCustomGitBinaryPath, validateCustomJjBinaryPath } from "@threadlines/shared/git";
 import { isCommandAvailable, resolveCommandPath } from "@threadlines/shared/shell";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -63,6 +63,15 @@ const VCS_PROBES: ReadonlyArray<VcsProbe> = [
     implemented: true,
     installHint: "Install Git from https://git-scm.com/downloads or with your package manager.",
   },
+  {
+    kind: "jj",
+    label: "Jujutsu",
+    executable: "jj",
+    versionArgs: ["--version"],
+    implemented: true,
+    installHint:
+      "Install Jujutsu from https://docs.jj-vcs.dev/latest/install-and-setup/ or with your package manager.",
+  },
 ];
 
 export interface SourceControlDiscoveryShape {
@@ -110,15 +119,51 @@ export const make = Effect.fn("makeSourceControlDiscovery")(function* (
   const vcsProcess = yield* VcsProcess.VcsProcess;
   const serverSettings = yield* Effect.serviceOption(ServerSettingsService);
   const sourceControlProviders = yield* SourceControlProviderRegistry.SourceControlProviderRegistry;
-  const readGitBinaryPath: Effect.Effect<string> = Option.match(serverSettings, {
-    onNone: () => Effect.succeed(""),
+  type CustomBinaryPathReadResult =
+    | { readonly ok: true; readonly path: string }
+    | { readonly ok: false; readonly detail: string };
+
+  const readGitBinaryPath: Effect.Effect<CustomBinaryPathReadResult> = Option.match(
+    serverSettings,
+    {
+      onNone: () => Effect.succeed<CustomBinaryPathReadResult>({ ok: true, path: "" }),
+      onSome: (service) =>
+        service.readStored.pipe(
+          Effect.map((settings): CustomBinaryPathReadResult => ({
+            ok: true,
+            path: settings.gitBinaryPath.trim(),
+          })),
+          Effect.catch((cause) =>
+            Effect.succeed<CustomBinaryPathReadResult>({
+              ok: false,
+              detail:
+                Option.getOrNull(SourceControlProviderDiscovery.detailFromCause(cause)) ??
+                "Could not read server settings for Git binary path.",
+            }),
+          ),
+        ),
+    },
+  );
+  const readJjBinaryPath: Effect.Effect<CustomBinaryPathReadResult> = Option.match(serverSettings, {
+    onNone: () => Effect.succeed<CustomBinaryPathReadResult>({ ok: true, path: "" }),
     onSome: (service) =>
       service.readStored.pipe(
-        Effect.map((settings) => settings.gitBinaryPath.trim()),
-        Effect.catch(() => Effect.succeed("")),
+        Effect.map((settings): CustomBinaryPathReadResult => ({
+          ok: true,
+          path: settings.jjBinaryPath.trim(),
+        })),
+        Effect.catch((cause) =>
+          Effect.succeed<CustomBinaryPathReadResult>({
+            ok: false,
+            detail:
+              Option.getOrNull(SourceControlProviderDiscovery.detailFromCause(cause)) ??
+              "Could not read server settings for Jujutsu binary path.",
+          }),
+        ),
       ),
   });
   const platform = options?.platform ?? process.platform;
+  const binaryPathPlatform = platform === "win32" ? "windows" : "posix";
   const commandAvailable =
     options?.commandAvailable ?? ((command) => isCommandAvailable(command, { platform }));
   const latestVersionResolver =
@@ -147,14 +192,16 @@ export const make = Effect.fn("makeSourceControlDiscovery")(function* (
   // on kegs Homebrew itself installed, so the tool in use must resolve
   // into the Cellar — Apple's `/usr/bin/git` or a `gh` from its own installer
   // would make it fail with "Error: <formula> not installed".
-  const isCustomGitBinary = (
+  const isCustomVcsBinary = (
     item: VcsDiscoveryItem | SourceControlProviderDiscoveryItem,
-  ): boolean => item.kind === "git" && item.executable !== undefined && item.executable !== "git";
+  ): boolean =>
+    (item.kind === "git" && item.executable !== undefined && item.executable !== "git") ||
+    (item.kind === "jj" && item.executable !== undefined && item.executable !== "jj");
 
   const canRunToolUpdateFor = (
     item: VcsDiscoveryItem | SourceControlProviderDiscoveryItem,
   ): boolean => {
-    if (isCustomGitBinary(item)) {
+    if (isCustomVcsBinary(item)) {
       return false;
     }
     if (platform === "win32" && item.status === "available" && item.kind === "git") {
@@ -210,20 +257,33 @@ export const make = Effect.fn("makeSourceControlDiscovery")(function* (
     input: DiscoveryProbe & { readonly kind: Kind },
   ): Effect.Effect<DiscoveryProbeResult<Kind>> =>
     Effect.gen(function* () {
-      const configuredGitBinary = input.kind === "git" ? yield* readGitBinaryPath : "";
-      if (input.kind === "git" && configuredGitBinary.length > 0) {
-        const invalidReason = validateCustomGitBinaryPath(configuredGitBinary);
+      const configuredBinaryRead: CustomBinaryPathReadResult =
+        input.kind === "git"
+          ? yield* readGitBinaryPath
+          : input.kind === "jj"
+            ? yield* readJjBinaryPath
+            : { ok: true, path: "" };
+      if (!configuredBinaryRead.ok) {
+        return missingProbeResult(input, {
+          detail: Option.some(configuredBinaryRead.detail),
+        });
+      }
+      const configuredBinary = configuredBinaryRead.path;
+      if (configuredBinary.length > 0) {
+        const invalidReason =
+          input.kind === "git"
+            ? validateCustomGitBinaryPath(configuredBinary, binaryPathPlatform)
+            : input.kind === "jj"
+              ? validateCustomJjBinaryPath(configuredBinary, binaryPathPlatform)
+              : null;
         if (invalidReason !== null) {
           return missingProbeResult(input, {
-            executable: configuredGitBinary,
+            executable: configuredBinary,
             detail: Option.some(invalidReason),
           });
         }
       }
-      const executable =
-        input.kind === "git" && configuredGitBinary.length > 0
-          ? configuredGitBinary
-          : input.executable;
+      const executable = configuredBinary.length > 0 ? configuredBinary : input.executable;
       const versionArgs = input.versionArgs;
 
       if (!executable || !versionArgs) {
@@ -234,7 +294,7 @@ export const make = Effect.fn("makeSourceControlDiscovery")(function* (
         return missingProbeResult(input, {
           executable,
           detail: Option.some(
-            configuredGitBinary.length > 0
+            configuredBinary.length > 0
               ? `${executable} was not found or is not executable.`
               : `${executable} was not found on the server PATH.`,
           ),
@@ -297,7 +357,7 @@ export const make = Effect.fn("makeSourceControlDiscovery")(function* (
       canRunUpdate: canRunToolUpdateFor(item),
       packageManager: sourceControlToolPackageManager,
       canRunInstall:
-        !isCustomGitBinary(item) &&
+        !isCustomVcsBinary(item) &&
         sourceControlToolPackageManager !== null &&
         item.status !== "available" &&
         item.executable !== undefined &&

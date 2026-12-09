@@ -12,6 +12,7 @@ import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as AzureDevOpsCli from "./AzureDevOpsCli.ts";
 import * as BitbucketApi from "./BitbucketApi.ts";
+import * as GiteaApi from "./GiteaApi.ts";
 import * as GitHubCli from "./GitHubCli.ts";
 import * as GitLabCli from "./GitLabCli.ts";
 import * as SourceControlProviderRegistry from "./SourceControlProviderRegistry.ts";
@@ -38,6 +39,7 @@ function makeRegistry(input: {
     readonly url: string;
   }>;
   readonly process?: Partial<VcsProcess.VcsProcessShape>;
+  readonly gitea?: Partial<GiteaApi.GiteaApiShape>;
 }) {
   const driver = {
     listRemotes: () =>
@@ -86,6 +88,10 @@ function makeRegistry(input: {
         processLayer,
         Layer.mock(AzureDevOpsCli.AzureDevOpsCli)({}),
         Layer.mock(BitbucketApi.BitbucketApi)({}),
+        Layer.mock(GiteaApi.GiteaApi)({
+          refineUnknownRemote: () => Effect.succeed(null),
+          ...input.gitea,
+        }),
         Layer.mock(GitHubCli.GitHubCli)({}),
         Layer.mock(GitLabCli.GitLabCli)({}),
         ServerConfig.layerTest(process.cwd(), { prefix: "t3-source-control-registry-test-" }).pipe(
@@ -306,5 +312,44 @@ it.effect("falls back to a non-origin remote when origin is not configured", () 
     const provider = yield* registry.resolve({ cwd: "/repo" });
 
     assert.strictEqual(provider.kind, "azure-devops");
+  }),
+);
+
+it.effect("routes Codeberg and Forgejo remotes to the Gitea provider", () =>
+  Effect.gen(function* () {
+    const codeberg = yield* makeRegistry({
+      remotes: [{ name: "origin", url: "git@codeberg.org:alice/widget.git" }],
+    });
+    const codebergHandle = yield* codeberg.resolveHandle({ cwd: "/repo" });
+    assert.strictEqual(codebergHandle.provider.kind, "gitea");
+    assert.strictEqual(codebergHandle.context?.provider.name, "Codeberg");
+
+    const forgejo = yield* makeRegistry({
+      remotes: [{ name: "origin", url: "https://forgejo.example.org/team/app.git" }],
+    });
+    const forgejoHandle = yield* forgejo.resolveHandle({ cwd: "/repo" });
+    assert.strictEqual(forgejoHandle.provider.kind, "gitea");
+    assert.strictEqual(forgejoHandle.context?.provider.name, "Forgejo");
+  }),
+);
+
+it.effect("refines custom-domain Gitea/Forgejo remotes via authenticated host discovery", () =>
+  Effect.gen(function* () {
+    const registry = yield* makeRegistry({
+      remotes: [{ name: "origin", url: "ssh://git@git.company.internal:2222/team/app.git" }],
+      gitea: {
+        refineUnknownRemote: () =>
+          Effect.succeed({
+            kind: "gitea" as const,
+            name: "Forgejo",
+            baseUrl: "https://git.company.internal:8443",
+          }),
+      },
+    });
+
+    const handle = yield* registry.resolveHandle({ cwd: "/repo" });
+    assert.strictEqual(handle.provider.kind, "gitea");
+    assert.strictEqual(handle.context?.provider.name, "Forgejo");
+    assert.strictEqual(handle.context?.provider.baseUrl, "https://git.company.internal:8443");
   }),
 );

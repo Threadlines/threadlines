@@ -88,3 +88,52 @@ it("does not let an older poll replace a newly started sign-in", async () => {
   manager.reset();
   registry.dispose();
 });
+
+it("polls azureAuth at 1s while running, normalizes missing azureAuth from older servers, and settles on success", async () => {
+  vi.useFakeTimers();
+  const registry = AtomRegistry.make();
+  let state: SourceControlSetupState = {
+    tools: [],
+    githubAuth: { status: "idle", verificationUrl: null, userCode: null, message: null },
+  };
+  const getSourceControlSetup = vi.fn(async () => state);
+  const onSettled = vi.fn();
+  const manager = createSourceControlSetupManager({
+    getRegistry: () => registry,
+    getClient: () => ({ getSourceControlSetup }),
+    onSettled,
+  });
+
+  const stop = manager.watch("primary");
+  await manager.refresh("primary");
+  expect(registry.get(sourceControlSetupStateAtom("primary")).azureAuth?.status).toBe("idle");
+
+  state = {
+    ...state,
+    azureAuth: {
+      status: "running",
+      verificationUrl: "https://microsoft.com/devicelogin",
+      userCode: "AZ123456",
+      message: "Enter this code on Microsoft.",
+    },
+  };
+  await vi.advanceTimersByTimeAsync(5_000);
+  expect(registry.get(sourceControlSetupStateAtom("primary")).azureAuth?.status).toBe("running");
+
+  state = {
+    ...state,
+    azureAuth: {
+      status: "succeeded",
+      verificationUrl: null,
+      userCode: null,
+      message: "Signed in to Azure CLI as alice@contoso.com.",
+    },
+  };
+  await vi.advanceTimersByTimeAsync(1_000);
+  expect(registry.get(sourceControlSetupStateAtom("primary")).azureAuth?.status).toBe("succeeded");
+  expect(onSettled).toHaveBeenCalledExactlyOnceWith("primary");
+
+  stop();
+  manager.reset();
+  registry.dispose();
+});

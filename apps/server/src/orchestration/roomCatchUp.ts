@@ -81,6 +81,14 @@ export interface RoomCatchUpInput {
    * Null: the thread's own agent asked. Absent: the user asked.
    */
   readonly askedBy?: ThreadParticipantId | null;
+  /**
+   * How the asking agent receives this side answer (`askedBy !== undefined`):
+   * `waiting` with remaining seconds while its tool call is still open, or
+   * `async` once it has moved on and the reply arrives later as a message.
+   */
+  readonly callerWait?:
+    | { readonly kind: "waiting"; readonly remainingSeconds: number }
+    | { readonly kind: "async" };
 }
 
 export interface RoomCatchUp {
@@ -424,6 +432,13 @@ export function buildRoomCatchUp(input: RoomCatchUpInput): RoomCatchUp | undefin
       .map((entry) => entry.id),
   ].map(nameOf);
 
+  const sideWaitNote =
+    input.lane === "side" && input.askedBy !== undefined && input.callerWait !== undefined
+      ? input.callerWait.kind === "waiting"
+        ? `${nameOf(input.askedBy)} waits up to ${formatSideWaitWindow(input.callerWait.remainingSeconds)} for your reply before moving on (if you take longer, your answer arrives later as a message); your reply goes to ${nameOf(input.askedBy)} and is visible in the room.`
+        : `${nameOf(input.askedBy)} is no longer waiting on this call; your reply arrives as a message when you finish, and is visible in the room.`
+      : "";
+
   const header = [
     `You are working in a Threadlines room: one thread shared by the user and several coding agents, each with its own conversation. You are ${nameOf(participantId)}.` +
       (others.length > 0 ? ` Also here: ${others.join(", ")}.` : ""),
@@ -434,6 +449,7 @@ export function buildRoomCatchUp(input: RoomCatchUpInput): RoomCatchUp | undefin
             : `The user is asking you something on the side while ${nameOf(input.workingParticipantId ?? null)} is working in this checkout.`
         } Answer it. You can look through the checkout, but nothing you do can change it, and you cannot ask questions. The files may be mid-edit, so treat what you read as a snapshot, not a finished result.`
       : "Only one agent works at a time, in the same checkout, so the files already reflect the others' changes.",
+    sideWaitNote,
     currentFrame ?? "",
     joining
       ? "You were just brought into this thread. These are its most recent messages."
@@ -462,4 +478,18 @@ export function buildRoomCatchUp(input: RoomCatchUpInput): RoomCatchUp | undefin
 
 function clip(text: string, limit: number): string {
   return text.length <= limit ? text : `${text.slice(0, limit)} [clipped]`;
+}
+
+/**
+ * Formats remaining seconds for a side-answer wait window ("55 seconds",
+ * "25 minutes"), rounding down to whole minutes so it never overstates the
+ * remaining deadline.
+ */
+export function formatSideWaitWindow(seconds: number): string {
+  const whole = Math.max(1, Math.floor(seconds));
+  if (whole < 60) {
+    return `${whole} second${whole === 1 ? "" : "s"}`;
+  }
+  const minutes = Math.floor(whole / 60);
+  return `${minutes} minute${minutes === 1 ? "" : "s"}`;
 }

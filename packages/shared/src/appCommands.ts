@@ -116,6 +116,9 @@ export const APP_COMMANDS = {
       "bitbucket",
       "azure",
       "devops",
+      "gitea",
+      "forgejo",
+      "codeberg",
       "url",
       "environment",
     ],
@@ -173,6 +176,12 @@ export const APP_COMMANDS = {
     about: "Write a bug report and post it to GitHub",
     group: "app",
     keywords: ["report a problem", "report", "bug", "issue", "feedback", "github", "crash"],
+  },
+  "app.starOnGitHub": {
+    title: "Star Threadlines on GitHub",
+    about: "Star or open the Threadlines repository on GitHub",
+    group: "app",
+    keywords: ["star", "github", "repository", "repo", "open source", "support"],
   },
   "computer.connect": {
     title: "Connect to a computer",
@@ -232,7 +241,19 @@ export const APP_COMMANDS = {
   "navigate.issues": {
     title: "Open issues",
     group: "goTo",
-    keywords: ["issues", "bugs", "tickets", "work items", "github", "gitlab", "azure"],
+    keywords: [
+      "issues",
+      "bugs",
+      "tickets",
+      "work items",
+      "github",
+      "gitlab",
+      "azure",
+      "gitea",
+      "forgejo",
+      "codeberg",
+      "jira",
+    ],
   },
   "thread.pullRequest": {
     title: "Open pull request",

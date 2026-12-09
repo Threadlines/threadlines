@@ -4,7 +4,6 @@ import {
   SideTurnId,
   ThreadId,
   ThreadParticipantId,
-  type ServerSettingsPatch,
 } from "@threadlines/contracts";
 import { participantSessionKey, sideSessionKey } from "@threadlines/shared/threadParticipants";
 import * as Duration from "effect/Duration";
@@ -460,7 +459,7 @@ const waitFor = async (predicate: () => Promise<boolean> | boolean, timeoutMs = 
 
 const withComputerTestHarness = async <A>(
   options: {
-    readonly settings?: Partial<ServerSettingsPatch>;
+    readonly settings?: Parameters<typeof ServerSettingsService.layerTest>[0];
     readonly serviceOptions?: MakeComputerControlServiceOptions;
     readonly bridgeOverrides?: Readonly<Record<string, FakeBridgeRouteOverride>>;
   },

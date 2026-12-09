@@ -4,6 +4,7 @@ import {
   ProviderInstanceId,
   type ProviderRuntimeEvent,
   RuntimeItemId,
+  RuntimeRequestId,
   RuntimeTaskId,
   ThreadId,
   TurnId,
@@ -420,9 +421,41 @@ describe("ProviderActivityProjection", () => {
     expect(item?.status).toBe("completed");
     expect(item?.aggregatedOutput).toEqual(expect.stringContaining("line 999"));
     expect(item?.aggregatedOutput?.startsWith("...")).toBe(true);
-    expect(item?.aggregatedOutput?.length).toBeLessThanOrEqual(
-      MAX_THREAD_ACTIVITY_PAYLOAD_TEXT_LENGTH,
-    );
+    expect(item?.aggregatedOutput?.length).toBeLessThanOrEqual(1_200);
+  });
+
+  it("caps output-like keys to 1,200 chars while keeping non-output text up to the general cap", () => {
+    const mediumText = "x".repeat(2_000);
+    const activities = projectRuntimeEventToActivities({
+      type: "item.completed",
+      eventId: EventId.make("evt-output-vs-text"),
+      provider: ProviderDriverKind.make("codex"),
+      threadId: ThreadId.make("thread-1"),
+      turnId: TurnId.make("turn-1"),
+      createdAt: "2026-06-01T12:00:00.000Z",
+      payload: {
+        itemType: "command_execution",
+        title: "Ran command",
+        data: {
+          item: {
+            command: mediumText,
+            stdout: mediumText,
+            note: mediumText,
+          },
+        },
+      },
+    } satisfies ProviderRuntimeEvent);
+
+    const item = (
+      activities[0]?.payload as {
+        data?: { item?: { command?: string; stdout?: string; note?: string } };
+      }
+    )?.data?.item;
+
+    expect(item?.stdout?.length).toBeLessThanOrEqual(1_200);
+    expect(item?.stdout?.startsWith("...")).toBe(true);
+    expect(item?.command).toBe(mediumText);
+    expect(item?.note).toBe(mediumText);
   });
 
   it("keeps the start of a long command line", () => {
@@ -720,5 +753,37 @@ describe("ProviderActivityProjection", () => {
         },
       },
     });
+  });
+
+  it("projects all distinct command allowedDomains separately from truncated command detail", () => {
+    const longCommand = `./run-checks ${"a".repeat(800)}`;
+    const hosts = Array.from({ length: 103 }, (_, index) => `host-${index}.example.com`);
+    const [activity] = projectRuntimeEventToActivities({
+      type: "request.opened",
+      eventId: EventId.make("evt-request-allowed-domains"),
+      provider: ProviderDriverKind.make("claudeAgent"),
+      threadId: ThreadId.make("thread-1"),
+      turnId: TurnId.make("turn-1"),
+      requestId: RuntimeRequestId.make("req-domains-1"),
+      createdAt: "2026-12-08T20:00:00.000Z",
+      payload: {
+        requestType: "command_execution_approval",
+        detail: longCommand,
+        allowedDomains: [" host-0.example.com ", ...hosts],
+        args: {
+          toolName: "Bash",
+          input: { command: longCommand, allowed_domains: hosts },
+        },
+      },
+    } satisfies ProviderRuntimeEvent);
+
+    const payload = activity?.payload as {
+      detail?: string;
+      allowedDomains?: string[];
+    };
+    expect(payload.detail?.length).toBeLessThanOrEqual(600);
+    expect(payload.allowedDomains).toHaveLength(103);
+    expect(payload.allowedDomains?.[0]).toBe("host-0.example.com");
+    expect(payload.allowedDomains?.[102]).toBe("host-102.example.com");
   });
 });

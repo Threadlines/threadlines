@@ -190,6 +190,53 @@ export const AzureDevOpsIcon: Icon = (props) => {
   );
 };
 
+export const JiraIcon: Icon = (props) => {
+  const id = useId().replaceAll(":", "");
+  const gradientA = `${id}-jira-a`;
+  const gradientB = `${id}-jira-b`;
+
+  return (
+    <svg {...props} viewBox="0 0 24 24">
+      <defs>
+        <linearGradient
+          id={gradientA}
+          x1="13.7"
+          y1="5.9"
+          x2="9.1"
+          y2="10.6"
+          gradientUnits="userSpaceOnUse"
+        >
+          <stop offset="0.18" stopColor="#0052CC" />
+          <stop offset="1" stopColor="#2684FF" />
+        </linearGradient>
+        <linearGradient
+          id={gradientB}
+          x1="7.9"
+          y1="11.7"
+          x2="3.3"
+          y2="16.4"
+          gradientUnits="userSpaceOnUse"
+        >
+          <stop offset="0.18" stopColor="#0052CC" />
+          <stop offset="1" stopColor="#2684FF" />
+        </linearGradient>
+      </defs>
+      <path
+        fill="#2684FF"
+        d="M23.013 0H11.455a5.215 5.215 0 0 0 5.215 5.215h2.129v2.057A5.215 5.215 0 0 0 24 12.483V1.005A1.001 1.001 0 0 0 23.013 0Z"
+      />
+      <path
+        fill={`url(#${gradientA})`}
+        d="M17.294 5.757H5.736a5.215 5.215 0 0 0 5.215 5.214h2.129v2.058a5.218 5.218 0 0 0 5.215 5.214V6.758a1.001 1.001 0 0 0-1.001-1.001Z"
+      />
+      <path
+        fill={`url(#${gradientB})`}
+        d="M11.571 11.513H0a5.218 5.218 0 0 0 5.232 5.215h2.13v2.057A5.215 5.215 0 0 0 12.575 24V12.518a1.005 1.005 0 0 0-1.005-1.005Z"
+      />
+    </svg>
+  );
+};
+
 export const BitbucketIcon: Icon = (props) => {
   const id = useId().replaceAll(":", "");
   const gradientId = `${id}-bitbucket-a`;
@@ -216,6 +263,42 @@ export const BitbucketIcon: Icon = (props) => {
       <path
         fill={`url(#${gradientId})`}
         d="M2379.27,763.06h-745.5l-125.12,730.42H992.31l-609.67,723.67c19.32,16.71,43.96,26,69.5,26.21h1618.13 c39.35,0.51,73.14-27.88,79.44-66.72L2379.27,763.06z"
+      />
+    </svg>
+  );
+};
+
+export const GiteaIcon: Icon = (props) => {
+  const id = useId().replaceAll(":", "");
+  const maskId = `${id}-gitea-branch`;
+
+  return (
+    <svg {...props} viewBox="0 0 24 24" fill="none">
+      <defs>
+        <mask id={maskId}>
+          <rect width="24" height="24" fill="white" />
+          <path
+            d="M12.2 9.1v6.2M12.2 13.7c0-1.8 4.4-1.1 4.4-3.2"
+            stroke="black"
+            strokeWidth="1.55"
+            strokeLinecap="round"
+            fill="none"
+          />
+          <circle cx="12.2" cy="9.1" r="1.45" fill="black" />
+          <circle cx="12.2" cy="15.3" r="1.45" fill="black" />
+          <circle cx="16.6" cy="10.4" r="1.45" fill="black" />
+        </mask>
+      </defs>
+      <path
+        d="M7.6 9.1H5.1a2.65 2.65 0 0 0 0 5.3h2.8"
+        stroke="#609926"
+        strokeWidth="2.1"
+        strokeLinecap="round"
+      />
+      <path
+        d="M7.9 5.5h13a1 1 0 0 1 1 1.05c-.22 6.85-2.35 12.65-7.5 12.65s-7.28-5.8-7.5-12.65a1 1 0 0 1 1-1.05Z"
+        fill="#609926"
+        mask={`url(#${maskId})`}
       />
     </svg>
   );

@@ -3,6 +3,7 @@ import { memo } from "react";
 
 import { cn } from "../../lib/utils";
 import { useRelativeTimeTick } from "../../hooks/useRelativeTimeTick";
+import { useWindowDragPress } from "../../hooks/useWindowDragPress";
 import { formatWorkingDurationLabel } from "../../timestampFormat";
 import { Button } from "../ui/button";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
@@ -49,6 +50,7 @@ export const HeaderAgentFaces = memo(function HeaderAgentFaces({
   providerDriverKind: ProviderDriverKind | null;
   onOpenAgents: () => void;
 }) {
+  const dragPress = useWindowDragPress();
   const shown = liveAgents.agents.slice(0, MAX_FACES);
   const summary = formatLiveAgentsTooltip(liveAgents);
 
@@ -57,6 +59,7 @@ export const HeaderAgentFaces = memo(function HeaderAgentFaces({
       <TooltipTrigger
         render={
           <Button
+            {...(dragPress ?? {})}
             type="button"
             variant="ghost"
             size="xs"

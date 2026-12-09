@@ -99,6 +99,30 @@ dispatch from the CLI:
 gh workflow run release.yml --ref main -f channel=nightly
 ```
 
+### Automated nightly schedule
+
+`.github/workflows/nightly-release.yml` runs `scripts/should-dispatch-nightly.ts`
+after `CI` (on pushes to `main`) or `Desktop Release` completes, and every 2
+hours on a schedule. It dispatches `release.yml` with `expected_sha` pinned to
+the verified `main` commit when any of these thresholds match and required CI
+checks are green:
+
+- `NIGHTLY_IMMEDIATE_THRESHOLD` (default `8` commits since the last release):
+  dispatches right away on merge bursts.
+- `NIGHTLY_QUIET_THRESHOLD` (default `6` commits) plus `NIGHTLY_QUIET_MINUTES`
+  (default `30` minutes since the last commit on `main`): dispatches once
+  merges pause.
+- `NIGHTLY_DAILY_HOURS` (default `20` hours since the last release): dispatches
+  a daily catch-up with at least 1 unreleased commit once `main` is quiet (or
+  after `24` hours).
+
+Automatic dispatches skip when a `Desktop Release` run is already active on
+`main` or when a prior nightly run already failed on the exact same commit. If
+`main` advances between evaluation and dispatch, `release.yml` skips the stale
+`expected_sha` cleanly so the newer commit's own `CI` completion can evaluate
+it. Run **Nightly Release Cron** by hand with `dry_run` to inspect the current
+decision or `force` to bypass the thresholds and failure backoff.
+
 To publish a stable manually from `main`, choose `stable` and enter a version
 such as `0.2.0`, or leave it blank to use the next patch after the latest
 stable tag.

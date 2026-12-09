@@ -356,3 +356,50 @@ it.effect("returns no committed templates for Bitbucket Cloud", () =>
     assert.deepStrictEqual(templates, []);
   }),
 );
+
+it.effect("prefers .gitea and .forgejo templates over .github for Gitea/Forgejo", () =>
+  Effect.gen(function* () {
+    const executeGit = makeExecuteGit({
+      entries: [
+        {
+          path: ".github/pull_request_template.md",
+          objectId: objectId("a"),
+          content: "## GitHub fallback",
+        },
+        {
+          path: ".forgejo/PULL_REQUEST_TEMPLATE.md",
+          objectId: objectId("b"),
+          content: "## Forgejo template",
+        },
+        {
+          path: ".gitea/pull_request_template.md",
+          objectId: objectId("c"),
+          content: "## Gitea template",
+        },
+      ],
+    });
+    const detected = yield* detectPrTemplate({
+      cwd: CWD,
+      treeish: TREEISH,
+      providerKind: "gitea",
+      executeGit,
+    });
+    assert.equal(detected, "## Gitea template");
+
+    const forgejoOnly = yield* detectPrTemplate({
+      cwd: CWD,
+      treeish: TREEISH,
+      providerKind: "gitea",
+      executeGit: makeExecuteGit({
+        entries: [
+          {
+            path: ".forgejo/PULL_REQUEST_TEMPLATE/feature.md",
+            objectId: objectId("f"),
+            content: "## Forgejo dir template",
+          },
+        ],
+      }),
+    });
+    assert.equal(forgejoOnly, "## Forgejo dir template");
+  }),
+);

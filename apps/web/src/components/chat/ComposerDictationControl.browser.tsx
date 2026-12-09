@@ -199,6 +199,34 @@ describe("ComposerDictationControl", () => {
     await mounted.unmount();
   });
 
+  it("keeps both setup buttons inside the popover on a phone", async () => {
+    await page.viewport(390, 844);
+    try {
+      installEnvironmentApi(makeStatus("missing"));
+      const mounted = await renderInApp(<Harness />);
+
+      await page.getByRole("button", { name: "Dictate" }).click();
+      const settings = page.getByRole("link", { name: "Choose a model in Settings" });
+      await expect.element(settings, { timeout: 5_000 }).toBeVisible();
+
+      const settingsElement = settings.element();
+      const popup = settingsElement.closest<HTMLElement>('[data-slot="popover-popup"]');
+      expect(popup).not.toBeNull();
+      const popupRect = popup!.getBoundingClientRect();
+      for (const element of [
+        page.getByRole("button", { name: "Download Parakeet · 631 MB" }).element(),
+        settingsElement,
+      ]) {
+        const rect = element.getBoundingClientRect();
+        expect(rect.left).toBeGreaterThanOrEqual(popupRect.left);
+        expect(rect.right).toBeLessThanOrEqual(popupRect.right);
+      }
+      await mounted.unmount();
+    } finally {
+      await page.viewport(1_600, 1_300);
+    }
+  });
+
   it("explains why the mic is off when the composer is blocked", async () => {
     installEnvironmentApi(makeStatus("ready"));
     const mounted = await renderInApp(<Harness disabled />);

@@ -7,6 +7,7 @@ import {
   formatPullRequestSelection,
   parsePullRequestSelection,
   parsePullRequestsSearch,
+  pullRequestFiltersForState,
   pullRequestFiltersFromSearch,
   pullRequestFiltersToSearch,
 } from "../components/pull-requests/pullRequests.logic";
@@ -35,9 +36,13 @@ function PullRequestsRoute() {
         // change, not a place the back button should walk through. The open
         // pull request is dropped with it, since the row it came from is no
         // longer in the list.
+        // A release bucket only means something on the Merged tab.
         void navigate({
           to: "/pull-requests",
-          search: { state: nextState, ...narrowing },
+          search: {
+            state: nextState,
+            ...pullRequestFiltersToSearch(pullRequestFiltersForState(filters, nextState), sort),
+          },
           replace: true,
         });
       }}

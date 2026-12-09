@@ -1,11 +1,11 @@
 import type { EditorId, EnvironmentId, ResolvedKeybindingsConfig } from "@threadlines/contracts";
 import { areFilesystemPathsEqual, shortenHomePath } from "@threadlines/shared/path";
 import { threadWorkingCwdLabel } from "@threadlines/shared/threadCwd";
-import { memo, type MouseEvent, useCallback, useEffect, useMemo, useState } from "react";
+import { memo, useCallback, useEffect, useMemo } from "react";
 import { ChevronDownIcon, CopyIcon, FolderGit2Icon } from "lucide-react";
 import { isOpenFavoriteEditorShortcut, shortcutLabelForCommand } from "../../keybindings";
 import { usePreferredEditor } from "../../editorPreferences";
-import { useWindowDragPress } from "../../hooks/useWindowDragPress";
+import { useWindowDragMenu } from "../../hooks/useWindowDragPress";
 import {
   Menu,
   MenuGroup,
@@ -134,25 +134,15 @@ export const ProjectCrumbMenu = memo(function ProjectCrumbMenu({
     </>
   );
 
-  // In the desktop app, press and drag moves the window instead. The press
-  // then doesn't open the menu on mousedown, so a click (not a key, which
-  // the trigger handles itself) opens it here.
-  const dragPress = useWindowDragPress();
-  const [open, setOpen] = useState(false);
+  // In the desktop app, press and drag moves the window instead.
+  const dragMenu = useWindowDragMenu();
 
   return (
-    <Menu open={open} onOpenChange={setOpen}>
+    <Menu open={dragMenu.open} onOpenChange={dragMenu.onOpenChange}>
       <MenuTrigger
         render={
           <button
-            {...(dragPress ?? {})}
-            {...(dragPress
-              ? {
-                  onClick: (event: MouseEvent<HTMLButtonElement>) => {
-                    if (event.detail > 0) setOpen((current) => !current);
-                  },
-                }
-              : {})}
+            {...(dragMenu.triggerProps ?? {})}
             type="button"
             className="-ms-1 inline-flex min-w-0 max-w-48 items-center gap-0.5 rounded-md px-1 py-0.5 text-sm text-muted-foreground outline-none transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring data-popup-open:bg-accent data-popup-open:text-foreground"
             aria-label={`${projectName}, project options`}

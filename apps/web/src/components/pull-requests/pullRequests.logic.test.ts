@@ -23,6 +23,7 @@ import {
   buildReviewCommentHandoff,
   countNeedsYou,
   formatPullRequestBaseFreshness,
+  formatPullRequestBehindLabel,
   formatPullRequestSelection,
   formatPullRequestChecksHeadline,
   formatPullRequestChecksSummary,
@@ -43,13 +44,17 @@ import {
   pullRequestsOnProjectRepositories,
   pullRequestFilterChips,
   pullRequestProjectFacets,
+  pullRequestFiltersForState,
   pullRequestFiltersFromSearch,
   pullRequestFromGitStatus,
+  pullRequestBlockedLabel,
   pullRequestBadgeTone,
   pullRequestDetailOutranksListing,
   pullRequestFiltersToSearch,
   pullRequestLabelColor,
   pullRequestMergeQueueLabel,
+  pullRequestNeedsBranchUpdateLabel,
+  reconcilePullRequestFilters,
   resolveDefaultMergeMethod,
   resolveMergeWhenReadyBlock,
   resolveNeedsYouReason,
@@ -537,6 +542,43 @@ describe("mergePullRequestListResults", () => {
     expect(merged.entries.map((row) => [row.number, row.environmentId])).toEqual([
       [214, ENVIRONMENT_ID],
       [9, OTHER_ENVIRONMENT_ID],
+    ]);
+  });
+
+  it("keeps each project's release tags, scoped and seated with the first environment", () => {
+    const track = {
+      projectId: PROJECT_ID,
+      defaultBranch: "main",
+      headSha: "a".repeat(40),
+      unreleasedCommitCount: 2,
+      prereleaseCommitCount: 0,
+      prereleases: [],
+      isShallow: false,
+    };
+    const merged = mergePullRequestListResults({
+      state: "merged",
+      results: [
+        {
+          ...listing(ENVIRONMENT_ID, []),
+          data: { viewer: "ada", entries: [], errors: [], projectReleases: [track] },
+        },
+        {
+          ...listing(OTHER_ENVIRONMENT_ID, []),
+          data: {
+            viewer: "ada",
+            entries: [],
+            errors: [],
+            projectReleases: [{ ...track, projectId: OTHER_PROJECT_ID }],
+          },
+        },
+        // An older server says nothing about tags.
+        listing(ENVIRONMENT_ID, []),
+      ],
+    });
+
+    expect(merged.releaseTracks.map((row) => [row.environmentId, row.projectId])).toEqual([
+      [ENVIRONMENT_ID, PROJECT_ID],
+      [OTHER_ENVIRONMENT_ID, OTHER_PROJECT_ID],
     ]);
   });
 
@@ -1259,6 +1301,60 @@ describe("matchesPullRequestQuery", () => {
 
   it("keeps everything for an empty query", () => {
     expect(matchesPullRequestQuery(row, "   ")).toBe(true);
+  });
+});
+
+describe("release bucket filter", () => {
+  const rows = [
+    entry({ number: 1, state: "merged", release: { channel: "unreleased", commitIndex: 0 } }),
+    entry({
+      number: 2,
+      state: "merged",
+      release: { channel: "prerelease", tag: "v1.1.0-nightly.3", commitIndex: 2 },
+    }),
+    entry({ number: 3, state: "merged", release: { channel: "stable", tag: "v1.0.0" } }),
+    entry({ number: 4, state: "merged", baseBranch: "release/1.0" }),
+  ];
+  const stable = { ...EMPTY_PULL_REQUEST_FILTERS, release: "stable" as const };
+
+  it("narrows to one bucket only while the summary that set it is on screen", () => {
+    expect(
+      narrowPullRequests(rows, stable, { applyRelease: true }).map((row) => row.number),
+    ).toEqual([3]);
+    // No summary to clear it, so it hides nothing.
+    expect(narrowPullRequests(rows, stable)).toBe(rows);
+  });
+
+  it("reads and writes the bucket as a URL param, dropping anything else", () => {
+    expect(parsePullRequestsSearch({ state: "merged", release: "prerelease" })).toEqual({
+      state: "merged",
+      release: "prerelease",
+    });
+    expect(parsePullRequestsSearch({ state: "merged", release: "nightly" })).toEqual({
+      state: "merged",
+    });
+    const filters = pullRequestFiltersFromSearch({ state: "merged", release: "stable" });
+    expect(filters.release).toBe("stable");
+    expect(pullRequestFiltersToSearch(filters, "updated")).toEqual({ release: "stable" });
+    expect(pullRequestFiltersToSearch(EMPTY_PULL_REQUEST_FILTERS, "updated")).toEqual({});
+  });
+
+  it("stays on the Merged tab and goes on any other", () => {
+    expect(pullRequestFiltersForState(stable, "merged")).toBe(stable);
+    expect(pullRequestFiltersForState(stable, "open")).toEqual(EMPTY_PULL_REQUEST_FILTERS);
+    expect(pullRequestFiltersForState(stable, "closed").release).toBeUndefined();
+  });
+
+  it("lets the bucket go when the project changes or clears, and keeps it otherwise", () => {
+    const scoped = { ...stable, project: "environment-local:project-threadlines" };
+    expect(reconcilePullRequestFilters(scoped, { ...scoped, author: "ada" }).release).toBe(
+      "stable",
+    );
+    expect(reconcilePullRequestFilters(scoped, { ...scoped, project: "" }).release).toBeUndefined();
+    expect(
+      reconcilePullRequestFilters(scoped, { ...scoped, project: "environment-local:project-other" })
+        .release,
+    ).toBeUndefined();
   });
 });
 
@@ -2484,5 +2580,255 @@ describe("host-scoped pull request identity", () => {
     };
     expect(withListedLanding(checkoutPr, mergedForkPr)).toBe(checkoutPr);
     expect(withListedLanding(checkoutPr, mergedOtherHostPr)).toBe(checkoutPr);
+  });
+});
+
+describe("branch update status, expected checks, and merge block diagnostics", () => {
+  it("surfaces update-branch and conflicts in Needs you, list badges, and readiness sort order", () => {
+    const ready = entry({
+      number: 1,
+      viewerIsAuthor: true,
+      reviewDecision: "approved",
+      checksState: "success",
+      mergeGate: "clear",
+    });
+    const behind = entry({
+      number: 2,
+      viewerIsAuthor: true,
+      reviewDecision: "approved",
+      checksState: "success",
+      mergeGate: "behind",
+      needsBranchUpdate: true,
+    });
+    const conflicting = entry({
+      number: 3,
+      viewerIsAuthor: true,
+      mergeability: "conflicting",
+    });
+    const blocked = entry({
+      number: 4,
+      viewerIsAuthor: true,
+      mergeGate: "blocked",
+    });
+
+    expect(resolveNeedsYouReason(behind)).toBe("Update branch");
+    expect(resolveNeedsYouReason(conflicting)).toBe("Conflicts");
+    expect(pullRequestNeedsBranchUpdateLabel(behind)).toBe("Update branch");
+    expect(pullRequestBlockedLabel(blocked)).toBe("Blocked");
+    expect(pullRequestBlockedLabel(behind)).toBeNull();
+
+    // Readiness sort puts clear PRs ahead of blocked and behind PRs.
+    expect(
+      sortPullRequests([blocked, behind, ready], "readiness").map((row) => row.number),
+    ).toEqual([1, 4, 2]);
+  });
+
+  it("syncs mergeGate and needsBranchUpdate from shared observations onto list entries", () => {
+    const listed = entry({
+      number: 1256,
+      mergeGate: "blocked",
+      observedAt: "2026-10-26T10:00:00.000Z",
+    });
+    const updated = withPullRequestRecordOnEntry(listed, {
+      provider: "github",
+      repository: "threadlines/threadlines",
+      number: 1256,
+      sequence: 2,
+      observedAt: "2026-10-26T10:05:00.000Z",
+      title: listed.title,
+      url: listed.url,
+      headBranch: listed.headBranch,
+      state: "open",
+      mergeGate: "blocked",
+      needsBranchUpdate: true,
+    });
+    expect(updated.needsBranchUpdate).toBe(true);
+    expect(pullRequestNeedsBranchUpdateLabel(updated)).toBe("Update branch");
+  });
+
+  it("counts expected required checks separately from running checks and diagnoses strict-behind and unresolved threads", () => {
+    const checks: PullRequestCheck[] = [
+      { name: "Vercel", status: "success", description: null, url: null },
+      {
+        name: "Release Smoke",
+        status: "pending",
+        description: "Waiting for status to be reported",
+        url: null,
+        required: true,
+        expected: true,
+      },
+      {
+        name: "Browser Test",
+        status: "pending",
+        description: "Waiting for status to be reported",
+        url: null,
+        required: true,
+        expected: true,
+      },
+    ];
+    const summary = summarizePullRequestChecks(checks);
+    expect(summary).toMatchObject({
+      total: 3,
+      passing: 1,
+      failing: 0,
+      pending: 2,
+      expected: 2,
+      skipped: 0,
+      state: "pending",
+    });
+    expect(formatPullRequestChecksHeadline(summary)).toBe("2 of 3 expected");
+    expect(formatPullRequestChecksSummary(summary)).toBe("2 expected, 1 passed");
+
+    const baseDetail = {
+      state: "open" as const,
+      isDraft: false,
+      mergeability: "mergeable" as const,
+      mergeGate: "blocked" as const,
+      reviewDecision: "approved" as const,
+      checks,
+      checksState: "pending" as const,
+      baseComparison: "behind" as const,
+      behindBy: 4,
+      requiresUpToDateBranch: true,
+      requiresConversationResolution: true,
+      unresolvedThreadCount: 2,
+    };
+
+    expect(resolvePullRequestMergeBlock(baseDetail)).toBe("Update the branch first");
+    expect(
+      resolvePullRequestMergeBlock({
+        ...baseDetail,
+        baseComparison: "up-to-date",
+      }),
+    ).toBe("Waiting on 2 required checks");
+    expect(
+      resolvePullRequestMergeBlock({
+        ...baseDetail,
+        baseComparison: "up-to-date",
+        checks: [{ name: "Vercel", status: "success", description: null, url: null }],
+      }),
+    ).toBe("Resolve 2 review conversations first");
+    expect(
+      formatPullRequestBehindLabel({
+        baseComparison: "unknown",
+        behindBy: null,
+        mergeGate: "behind",
+      }),
+    ).toBe("behind");
+    expect(
+      formatPullRequestBaseFreshness({
+        baseBranch: "main",
+        baseComparison: "unknown",
+        behindBy: null,
+        mergeGate: "behind",
+      }),
+    ).toBe("Behind main");
+  });
+
+  it("extracts Azure DevOps PRs from gitStatus and matches bare Azure DevOps URL aliases", () => {
+    const fromStatus = pullRequestFromGitStatus(
+      "feat/azure-checks",
+      gitStatus({
+        refName: "feat/azure-checks",
+        sourceControlProvider: {
+          kind: "azure-devops",
+          name: "Azure DevOps",
+          baseUrl: "https://dev.azure.com",
+        },
+        pr: {
+          number: 74,
+          title: "Wire Azure DevOps checks",
+          url: "https://acme.visualstudio.com/Platform/_git/tools/pullrequest/74",
+          baseRef: "main",
+          headRef: "feat/azure-checks",
+          state: "open",
+          autoMergeEnabled: true,
+        },
+      }),
+    );
+
+    expect(fromStatus).toMatchObject({
+      number: 74,
+      host: "dev.azure.com",
+      repository: "acme/Platform/tools",
+      autoMergeEnabled: true,
+    });
+
+    const targetUrl = "https://dev.azure.com/acme/Platform/_git/Platform/pullrequest/74";
+    expect(
+      isLinkToPullRequest(
+        "https://dev.azure.com/acme/Platform/_git/Platform/pullrequest/74",
+        targetUrl,
+      ),
+    ).toBe(true);
+    expect(
+      isLinkToPullRequest("https://acme.visualstudio.com/_git/Platform/pullrequest/74", targetUrl),
+    ).toBe(true);
+    expect(
+      isLinkToPullRequest(
+        "https://dev.azure.com/acme/_git/Platform/pullrequest/74?_a=files",
+        targetUrl,
+      ),
+    ).toBe(false);
+    expect(
+      isLinkToPullRequest(
+        "https://dev.azure.com/acme/Platform/_git/Platform/pullrequest/74/files",
+        targetUrl,
+      ),
+    ).toBe(false);
+  });
+
+  it("extracts Gitea/Forgejo PRs from gitStatus preserving custom HTTPS ports", () => {
+    const fromCodeberg = pullRequestFromGitStatus(
+      "feat/gitea",
+      gitStatus({
+        refName: "feat/gitea",
+        sourceControlProvider: {
+          kind: "gitea",
+          name: "Codeberg",
+          baseUrl: "https://codeberg.org",
+        },
+        pr: {
+          number: 14,
+          title: "Add Forgejo support",
+          url: "https://codeberg.org/alice/widget/pulls/14",
+          baseRef: "main",
+          headRef: "feat/gitea",
+          state: "open",
+        },
+      }),
+    );
+    expect(fromCodeberg).toMatchObject({
+      number: 14,
+      host: "codeberg.org",
+      repository: "alice/widget",
+    });
+
+    const fromCustomPort = pullRequestFromGitStatus(
+      "feat/custom",
+      gitStatus({
+        refName: "feat/custom",
+        sourceControlProvider: {
+          kind: "gitea",
+          name: "Forgejo",
+          baseUrl: "https://git.corp.internal:8443",
+        },
+        pr: {
+          number: 9,
+          title: "Custom port PR",
+          url: "https://git.corp.internal:8443/team/app/pulls/9",
+          baseRef: "main",
+          headRef: "feat/custom",
+          state: "open",
+        },
+      }),
+      "team/app",
+      "git.corp.internal:8443",
+    );
+    expect(fromCustomPort).toMatchObject({
+      number: 9,
+      host: "git.corp.internal:8443",
+      repository: "team/app",
+    });
   });
 });

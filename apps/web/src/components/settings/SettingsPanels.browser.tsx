@@ -63,7 +63,7 @@ import * as Option from "effect/Option";
 import { page, userEvent } from "vite-plus/test/browser";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vite-plus/test";
 import { render } from "vitest-browser-react";
-import { useState, type ReactNode } from "react";
+import { useState, useSyncExternalStore, type ReactNode } from "react";
 import {
   Outlet,
   RouterProvider,
@@ -140,7 +140,11 @@ import {
   __setProviderAuthClientForTests,
   type ProviderAuthClient,
 } from "../../environments/providerComputer";
-import { resetSourceControlDiscoveryStateForTests } from "../../lib/sourceControlDiscoveryState";
+import {
+  refreshSourceControlDiscovery,
+  resetSourceControlDiscoveryStateForTests,
+  sourceControlSetupManager,
+} from "../../lib/sourceControlDiscoveryState";
 import { pullRequestQueryKeys } from "../../lib/pullRequestsReactQuery";
 import { resetTestPage } from "../../lib/testPage.browser-harness";
 import { readAfterEachPaint } from "../../lib/frameProbe.browser-harness";
@@ -451,9 +455,57 @@ const mockConnectDesktopSshEnvironment = vi.hoisted(() => vi.fn());
  * (Fleet's Connection group, the Connect dialog's other ways).
  */
 const savedComputersHarness = vi.hoisted(() => {
+  const listeners = new Set<() => void>();
+  let version = 0;
+  const emit = () => {
+    version += 1;
+    for (const listener of listeners) {
+      listener();
+    }
+  };
   const harness = {
     registryById: {} as Record<string, unknown>,
     runtimeById: {} as Record<string, unknown>,
+    subscribe: (listener: () => void) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    getVersion: () => version,
+    patchRuntime: (environmentId: string, patch: Record<string, unknown>) => {
+      const existing = (harness.runtimeById[environmentId] as
+        | Record<string, unknown>
+        | undefined) ?? {
+        connectionState: "disconnected",
+        authState: "unknown",
+        lastError: null,
+        lastErrorAt: null,
+        role: null,
+        descriptor: null,
+        serverConfig: null,
+        serverConfigStale: false,
+        serverConfigStreamVersion: 0,
+        connectedAt: null,
+        disconnectedAt: null,
+        route: null,
+        waitingToReconnect: false,
+        disconnectedByUser: false,
+        replacedByAnotherWindow: false,
+      };
+      harness.runtimeById = {
+        ...harness.runtimeById,
+        [environmentId]: { ...existing, ...patch },
+      };
+      emit();
+    },
+    setRegistry: (environmentId: string, record: Record<string, unknown>) => {
+      harness.registryById = {
+        ...harness.registryById,
+        [environmentId]: record,
+      };
+      emit();
+    },
     disconnectByUser: vi.fn(async (_environmentId: string) => undefined),
     reconnect: vi.fn(async (_environmentId: string) => undefined),
     cancelPending: vi.fn(async (_environmentId: string) => undefined),
@@ -465,6 +517,7 @@ const savedComputersHarness = vi.hoisted(() => {
       harness.reconnect.mockClear();
       harness.cancelPending.mockClear();
       harness.addSavedEnvironment.mockReset();
+      emit();
     },
   };
   return harness;
@@ -639,7 +692,12 @@ vi.mock("../../environments/runtime", () => {
     readBackendEnvironmentConnection: () => primaryConnection,
     readEnvironmentConnection: (environmentId: string) =>
       projectContextHarness.connections.get(environmentId) ?? primaryConnection,
-    readEnvironmentDescriptor: () => null,
+    readEnvironmentDescriptor: (environmentId: string) => {
+      const runtime = savedComputersHarness.runtimeById[environmentId] as
+        | { descriptor?: unknown; serverConfig?: { environment?: unknown } | null }
+        | undefined;
+      return runtime?.descriptor ?? runtime?.serverConfig?.environment ?? null;
+    },
     listEnvironmentConnections: () => [primaryConnection],
     reconnectSavedEnvironment: savedComputersHarness.reconnect,
     removeSavedEnvironment: vi.fn(),
@@ -660,12 +718,38 @@ vi.mock("../../environments/runtime", () => {
         selector({ byEnvironmentId: {} }),
       { getState: () => ({ dismiss: () => undefined }) },
     ),
-    useSavedEnvironmentRegistryStore: (
-      selector: (state: { byId: Record<string, unknown> }) => unknown,
-    ) => selector({ byId: savedComputersHarness.registryById }),
-    useSavedEnvironmentRuntimeStore: (
-      selector: (state: { byId: Record<string, unknown> }) => unknown,
-    ) => selector({ byId: savedComputersHarness.runtimeById }),
+    useSavedEnvironmentRegistryStore: Object.assign(
+      (selector: (state: { byId: Record<string, unknown> }) => unknown) => {
+        useSyncExternalStore(
+          savedComputersHarness.subscribe,
+          savedComputersHarness.getVersion,
+          savedComputersHarness.getVersion,
+        );
+        return selector({ byId: savedComputersHarness.registryById });
+      },
+      {
+        getState: () => ({
+          byId: savedComputersHarness.registryById,
+        }),
+      },
+    ),
+    useSavedEnvironmentRuntimeStore: Object.assign(
+      (selector: (state: { byId: Record<string, unknown> }) => unknown) => {
+        useSyncExternalStore(
+          savedComputersHarness.subscribe,
+          savedComputersHarness.getVersion,
+          savedComputersHarness.getVersion,
+        );
+        return selector({ byId: savedComputersHarness.runtimeById });
+      },
+      {
+        getState: () => ({
+          byId: savedComputersHarness.runtimeById,
+          patch: (environmentId: string, patch: Record<string, unknown>) =>
+            savedComputersHarness.patchRuntime(environmentId, patch),
+        }),
+      },
+    ),
   };
 });
 
@@ -5450,6 +5534,11 @@ describe("SourceControlSettingsPanel discovery states", () => {
         | "getSourceControlSetup"
         | "startGitHubAuth"
         | "cancelGitHubAuth"
+        | "switchGitHubAccount"
+        | "startAzureDevOpsAuth"
+        | "cancelAzureDevOpsAuth"
+        | "signInAzureDevOpsPat"
+        | "signOutAzureDevOps"
         | "signInSourceControlToken"
         | "signOutSourceControlHost"
         | "saveBitbucketCredentials"
@@ -6341,6 +6430,515 @@ describe("SourceControlSettingsPanel discovery states", () => {
     expect(saveBitbucket).not.toHaveBeenCalled();
   });
 
+  it("signs in and out of Gitea / Forgejo hosts when giteaHostAuth capability is present and hides controls without it", async () => {
+    const envId = EnvironmentId.make("env-gitea");
+    writePrimaryEnvironmentDescriptor({
+      environmentId: envId,
+      label: "Local",
+      platform: { os: "darwin", arch: "arm64" },
+      serverVersion: "0.1.0",
+      capabilities: {
+        repositoryIdentity: true,
+        sourceControlHostAuth: true,
+        giteaHostAuth: true,
+      },
+    });
+
+    let giteaSignedIn = false;
+    const signInToken = vi.fn<LocalApi["server"]["signInSourceControlToken"]>(async (input) => {
+      giteaSignedIn = true;
+      return {
+        provider: input.provider,
+        host: input.host ?? "codeberg.org",
+        account: "alice",
+        message: "Signed in.",
+      };
+    });
+    const signOutHost = vi.fn<LocalApi["server"]["signOutSourceControlHost"]>(async (input) => {
+      giteaSignedIn = false;
+      return {
+        provider: input.provider,
+        host: input.host,
+        account: null,
+        message: "Signed out.",
+      };
+    });
+
+    setSourceControlDiscoveryStub(
+      async () => ({
+        versionControlSystems: [],
+        sourceControlProviders: [
+          {
+            kind: "github",
+            label: "GitHub",
+            executable: "gh",
+            status: "available",
+            version: Option.some("2.98.0"),
+            installHint: "Install GitHub CLI.",
+            detail: Option.none(),
+            auth: {
+              status: "authenticated",
+              account: Option.some("octocat"),
+              host: Option.some("github.com"),
+              detail: Option.none(),
+              accounts: [],
+            },
+          },
+          {
+            kind: "gitea",
+            label: "Gitea / Forgejo",
+            status: "available",
+            version: Option.none(),
+            installHint: "Configure Gitea / Forgejo.",
+            detail: Option.none(),
+            auth: giteaSignedIn
+              ? {
+                  status: "authenticated",
+                  account: Option.some("alice"),
+                  host: Option.some("codeberg.org"),
+                  detail: Option.none(),
+                  accounts: [
+                    {
+                      host: "codeberg.org",
+                      account: Option.some("alice"),
+                      status: "authenticated",
+                      source: "saved",
+                      detail: Option.none(),
+                    },
+                    {
+                      host: "env.forge.internal",
+                      account: Option.some("env-bot"),
+                      status: "authenticated",
+                      source: "env",
+                      detail: Option.none(),
+                    },
+                  ],
+                }
+              : {
+                  status: "unauthenticated",
+                  account: Option.none(),
+                  host: Option.none(),
+                  detail: Option.none(),
+                  accounts: [],
+                },
+          },
+        ],
+      }),
+      undefined,
+      {
+        signInSourceControlToken: signInToken,
+        signOutSourceControlHost: signOutHost,
+      },
+      envId,
+    );
+
+    mounted = await renderWithTestRouter(
+      <TestAppProviders>
+        <SourceControlSettingsPanel />
+      </TestAppProviders>,
+    );
+
+    // Expand Other providers -> sign in to Codeberg via PAT.
+    await page.getByRole("button", { name: /Other providers/ }).click();
+    await page.getByRole("button", { name: "Sign in to Gitea / Forgejo" }).click();
+    await page.getByLabelText("Hostname").fill("codeberg.org");
+    await page.getByLabelText("Personal access token").fill("gitea_tok_123");
+    await page.getByRole("button", { name: "Verify and sign in" }).click();
+    expect(signInToken).toHaveBeenCalledWith({
+      provider: "gitea",
+      host: "codeberg.org",
+      token: "gitea_tok_123",
+    });
+
+    await expect.element(page.getByText("codeberg.org", { exact: true })).toBeVisible();
+    await expect.element(page.getByText("env.forge.internal", { exact: true })).toBeVisible();
+    await expect.element(page.getByText("Environment", { exact: true })).toBeVisible();
+
+    // Env-managed host has no Sign out button; saved host can sign out.
+    await expect
+      .element(page.getByRole("button", { name: /Sign out.*env\.forge\.internal/ }))
+      .not.toBeInTheDocument();
+    await page.getByRole("button", { name: "Sign out alice from codeberg.org" }).click();
+    expect(signOutHost).toHaveBeenCalledWith({
+      provider: "gitea",
+      host: "codeberg.org",
+    });
+
+    // Without giteaHostAuth capability (even with sourceControlHostAuth), Gitea auth button stays hidden.
+    await mounted.unmount();
+    writePrimaryEnvironmentDescriptor({
+      environmentId: envId,
+      label: "Older server",
+      platform: { os: "darwin", arch: "arm64" },
+      serverVersion: "0.0.9",
+      capabilities: {
+        repositoryIdentity: true,
+        sourceControlHostAuth: true,
+      },
+    });
+    mounted = await renderWithTestRouter(
+      <TestAppProviders>
+        <SourceControlSettingsPanel />
+      </TestAppProviders>,
+    );
+    await page.getByRole("button", { name: /Other providers/ }).click();
+    await expect
+      .element(page.getByRole("button", { name: "Sign in to Gitea / Forgejo" }))
+      .not.toBeInTheDocument();
+  });
+
+  it("switches same-host GitHub accounts without reordering rows and hides switch when unsupported or env-managed", async () => {
+    const envId = EnvironmentId.make("env-gh-switch");
+    writePrimaryEnvironmentDescriptor({
+      environmentId: envId,
+      label: "Local",
+      platform: { os: "darwin", arch: "arm64" },
+      serverVersion: "0.14.0",
+      capabilities: {
+        repositoryIdentity: true,
+        sourceControlHostAuth: true,
+        gitHubAccountSwitch: true,
+      },
+    });
+
+    let activeAccount = "work-octo";
+    const switchCalls: Array<{ host: string; account: string }> = [];
+    setSourceControlDiscoveryStub(
+      async () => ({
+        versionControlSystems: [],
+        sourceControlProviders: [
+          {
+            kind: "github",
+            label: "GitHub",
+            executable: "gh",
+            status: "available",
+            version: Option.some("gh version 2.86.0"),
+            installHint: "Install GitHub CLI.",
+            detail: Option.none(),
+            auth: {
+              status: "authenticated",
+              account: Option.some(activeAccount),
+              host: Option.some("github.com"),
+              detail: Option.none(),
+              accounts: [
+                {
+                  host: "github.com",
+                  account: Option.some("personal-octo"),
+                  status: "authenticated",
+                  active: activeAccount === "personal-octo",
+                  source: "cli",
+                  detail: Option.none(),
+                },
+                {
+                  host: "github.com",
+                  account: Option.some("work-octo"),
+                  status: "authenticated",
+                  active: activeAccount === "work-octo",
+                  source: "cli",
+                  detail: Option.none(),
+                },
+              ],
+            },
+          },
+        ],
+      }),
+      undefined,
+      {
+        switchGitHubAccount: async (input) => {
+          switchCalls.push(input);
+          activeAccount = input.account;
+          return {
+            provider: "github",
+            host: input.host,
+            account: input.account,
+            message: `Switched ${input.host} to ${input.account}.`,
+          };
+        },
+      },
+      envId,
+    );
+
+    mounted = await renderWithTestRouter(
+      <TestAppProviders>
+        <SourceControlSettingsPanel />
+      </TestAppProviders>,
+    );
+
+    await expect.element(page.getByText("Signed in on 1 host (2 accounts).")).toBeVisible();
+    await expect.element(page.getByText("Active", { exact: true })).toBeVisible();
+    const usePersonal = page.getByRole("button", { name: "Use personal-octo on github.com" });
+    await expect.element(usePersonal).toBeVisible();
+    await expect
+      .element(page.getByRole("button", { name: "Use work-octo on github.com" }))
+      .not.toBeInTheDocument();
+
+    await usePersonal.click();
+    expect(switchCalls).toEqual([{ host: "github.com", account: "personal-octo" }]);
+    await expect
+      .element(page.getByRole("button", { name: "Use work-octo on github.com" }))
+      .toBeVisible();
+    await expect
+      .element(page.getByRole("button", { name: "Use personal-octo on github.com" }))
+      .not.toBeInTheDocument();
+
+    // Without gitHubAccountSwitch capability, Use account stays hidden.
+    await mounted.unmount();
+    writePrimaryEnvironmentDescriptor({
+      environmentId: envId,
+      label: "Older server",
+      platform: { os: "darwin", arch: "arm64" },
+      serverVersion: "0.13.0",
+      capabilities: {
+        repositoryIdentity: true,
+        sourceControlHostAuth: true,
+      },
+    });
+    mounted = await renderWithTestRouter(
+      <TestAppProviders>
+        <SourceControlSettingsPanel />
+      </TestAppProviders>,
+    );
+    await expect.element(page.getByText("Signed in on 1 host (2 accounts).")).toBeVisible();
+    await expect
+      .element(page.getByRole("button", { name: "Use work-octo on github.com" }))
+      .not.toBeInTheDocument();
+  });
+
+  it("supports guided Azure DevOps browser and PAT sign-in, sign-out, and capability gating", async () => {
+    const envId = EnvironmentId.make("env-azure-auth");
+    writePrimaryEnvironmentDescriptor({
+      environmentId: envId,
+      label: "Local",
+      platform: { os: "darwin", arch: "arm64" },
+      serverVersion: "0.14.0",
+      capabilities: {
+        repositoryIdentity: true,
+        sourceControlHostAuth: true,
+        azureDevOpsHostAuth: true,
+      },
+    });
+
+    let entraSignedIn = false;
+    let patOrgSignedIn = false;
+    let setupState: SourceControlSetupState = {
+      tools: [],
+      githubAuth: { status: "idle", verificationUrl: null, userCode: null, message: null },
+      azureAuth: { status: "idle", verificationUrl: null, userCode: null, message: null },
+    };
+    const patSignInCalls: Array<{ organization: string; token: string }> = [];
+    const signOutCalls: Array<Record<string, unknown>> = [];
+
+    setSourceControlDiscoveryStub(
+      async () => ({
+        versionControlSystems: [],
+        sourceControlProviders: [
+          {
+            kind: "azure-devops",
+            label: "Azure DevOps",
+            executable: "az",
+            status: "available",
+            version: Option.some("azure-cli 2.68.0"),
+            installHint: "Install Azure CLI.",
+            detail: Option.none(),
+            auth: {
+              status: entraSignedIn || patOrgSignedIn ? "authenticated" : "unauthenticated",
+              account: entraSignedIn
+                ? Option.some("alice@contoso.com")
+                : patOrgSignedIn
+                  ? Option.some("contoso")
+                  : Option.none(),
+              host: entraSignedIn || patOrgSignedIn ? Option.some("dev.azure.com") : Option.none(),
+              detail: Option.none(),
+              accounts: [
+                ...(entraSignedIn
+                  ? [
+                      {
+                        host: "dev.azure.com",
+                        account: Option.some("alice@contoso.com"),
+                        status: "authenticated" as const,
+                        active: true,
+                        source: "cli" as const,
+                        azureAuthMode: "entra" as const,
+                        detail: Option.none(),
+                      },
+                    ]
+                  : []),
+                ...(patOrgSignedIn
+                  ? [
+                      {
+                        host: "dev.azure.com",
+                        organization: "contoso",
+                        account: Option.some("Alice Dev"),
+                        status: entraSignedIn ? ("unknown" as const) : ("authenticated" as const),
+                        source: "cli" as const,
+                        azureAuthMode: "pat" as const,
+                        detail: entraSignedIn
+                          ? Option.some("Saved organization token.")
+                          : Option.none(),
+                      },
+                    ]
+                  : []),
+              ],
+            },
+          },
+        ],
+      }),
+      undefined,
+      {
+        getSourceControlSetup: async () => setupState,
+        startAzureDevOpsAuth: async () => {
+          setupState = {
+            ...setupState,
+            azureAuth: {
+              status: "running",
+              verificationUrl: "https://microsoft.com/devicelogin",
+              userCode: "AZ12CD34E",
+              message: "Enter this code on Microsoft to finish signing in to Azure CLI.",
+            },
+          };
+          return setupState.azureAuth!;
+        },
+        cancelAzureDevOpsAuth: async () => {
+          setupState = {
+            ...setupState,
+            azureAuth: {
+              status: "cancelled",
+              verificationUrl: null,
+              userCode: null,
+              message: "Azure DevOps sign-in cancelled.",
+            },
+          };
+        },
+        signInAzureDevOpsPat: async (input) => {
+          patSignInCalls.push(input);
+          patOrgSignedIn = true;
+          return {
+            provider: "azure-devops",
+            host: "dev.azure.com",
+            account: "Alice Dev",
+            message: `Signed in to Azure DevOps organization ${input.organization}.`,
+          };
+        },
+        signOutAzureDevOps: async (input) => {
+          signOutCalls.push(input);
+          if (input.mode === "entra") entraSignedIn = false;
+          if (input.mode === "pat") patOrgSignedIn = false;
+          return {
+            provider: "azure-devops",
+            host: "dev.azure.com",
+            account: input.mode === "entra" ? input.account : input.organization,
+            message: "Signed out.",
+          };
+        },
+      },
+      envId,
+    );
+
+    mounted = await renderWithTestRouter(
+      <TestAppProviders>
+        <SourceControlSettingsPanel />
+      </TestAppProviders>,
+    );
+
+    // Open Azure sign-in dialog and test browser device-code flow, dialog-close handoff, and cancel.
+    await page.getByRole("button", { name: "Sign in to Azure DevOps" }).click();
+    const dialog = page.getByRole("dialog");
+    await dialog
+      .getByRole("button", { name: "Sign in to Azure DevOps with Microsoft Entra ID" })
+      .click();
+    await expect.element(dialog.getByText("AZ12CD34E")).toBeVisible();
+    await expect.element(dialog.getByRole("button", { name: "Open Microsoft" })).toBeVisible();
+    // Switching to the Access token tab stays disabled while browser login is running.
+    await expect
+      .element(dialog.getByRole("button", { name: "Access token", exact: true }))
+      .toBeDisabled();
+    // Closing the dialog hands the live device code and Cancel action to the Azure DevOps row.
+    await dialog.getByText("Close", { exact: true }).click();
+    await expect.element(page.getByText("AZ12CD34E")).toBeVisible();
+    await page.getByRole("button", { name: "Cancel" }).click();
+    await expect.element(page.getByText("AZ12CD34E")).not.toBeInTheDocument();
+
+    // Failed browser sign-in after closing the dialog surfaces an inline alert on the row.
+    setupState = {
+      ...setupState,
+      azureAuth: {
+        status: "failed",
+        verificationUrl: null,
+        userCode: null,
+        message: "Azure CLI sign-in timed out.",
+      },
+    };
+    await sourceControlSetupManager.refresh("primary");
+    await expect.element(page.getByText("Azure CLI sign-in timed out.")).toBeVisible();
+    setupState = {
+      ...setupState,
+      azureAuth: {
+        status: "succeeded",
+        verificationUrl: null,
+        userCode: null,
+        message: "Signed in to Azure CLI as alice@contoso.com.",
+      },
+    };
+    entraSignedIn = true;
+    patOrgSignedIn = true;
+    await sourceControlSetupManager.refresh("primary");
+    await refreshSourceControlDiscovery({ environmentId: envId, force: true });
+    await expect
+      .element(page.getByText("Signed in to Azure CLI as alice@contoso.com."))
+      .toBeVisible();
+    // Signing out Entra clears the stale succeeded status even while a PAT org stays connected.
+    await page.getByRole("button", { name: "Sign out alice@contoso.com from Azure CLI" }).click();
+    await expect
+      .element(page.getByText("Signed in to Azure CLI as alice@contoso.com."))
+      .not.toBeInTheDocument();
+    await expect.element(page.getByText("Signed in to 1 organization.")).toBeVisible();
+
+    // Sign out of the organization PAT so we can verify fresh PAT sign-in via the dialog.
+    await page
+      .getByRole("button", { name: "Sign out of Azure DevOps organization contoso" })
+      .click();
+    await expect.element(page.getByText("dev.azure.com/contoso")).not.toBeInTheDocument();
+    signOutCalls.length = 0;
+
+    // Reopen dialog, switch to Access token tab, and sign in to an organization with a PAT.
+    await page.getByRole("button", { name: "Sign in to Azure DevOps" }).click();
+    await page.getByRole("button", { name: "Access token", exact: true }).click();
+    await page.getByLabelText("Organization").fill("https://dev.azure.com/contoso");
+    await page.getByLabelText("Personal access token").fill("pat-secret-123");
+    await page.getByRole("button", { name: "Sign in", exact: true }).click();
+    expect(patSignInCalls).toEqual([{ organization: "contoso", token: "pat-secret-123" }]);
+    await expect.element(page.getByText("Signed in to 1 organization.")).toBeVisible();
+    await expect.element(page.getByText("dev.azure.com/contoso")).toBeVisible();
+
+    // Sign out of the organization PAT.
+    await page
+      .getByRole("button", { name: "Sign out of Azure DevOps organization contoso" })
+      .click();
+    expect(signOutCalls).toEqual([{ mode: "pat", organization: "contoso" }]);
+    await expect.element(page.getByText("dev.azure.com/contoso")).not.toBeInTheDocument();
+
+    // Older server without azureDevOpsHostAuth hides inline Sign in button.
+    await mounted.unmount();
+    writePrimaryEnvironmentDescriptor({
+      environmentId: envId,
+      label: "Older server",
+      platform: { os: "darwin", arch: "arm64" },
+      serverVersion: "0.13.0",
+      capabilities: {
+        repositoryIdentity: true,
+        sourceControlHostAuth: true,
+      },
+    });
+    mounted = await renderWithTestRouter(
+      <TestAppProviders>
+        <SourceControlSettingsPanel />
+      </TestAppProviders>,
+    );
+    await expect
+      .element(page.getByRole("button", { name: "Sign in to Azure DevOps" }))
+      .not.toBeInTheDocument();
+  });
+
   it("keeps an in-progress GHES browser sign-in visible and cancellable even when github.com is already signed in", async () => {
     const envId = EnvironmentId.make("env-concurrent");
     writePrimaryEnvironmentDescriptor({
@@ -6650,7 +7248,10 @@ describe("SourceControlSettingsPanel discovery states", () => {
     await expect.element(page.getByText("GitLab", { exact: true })).toBeVisible();
     await expect.element(page.getByText("Azure DevOps", { exact: true })).toBeVisible();
     await expect.element(page.getByText("Setup required", { exact: true })).toBeVisible();
-    await expect.element(page.getByText("Jujutsu")).not.toBeInTheDocument();
+    await expect.element(page.getByText("Jujutsu", { exact: true })).not.toBeInTheDocument();
+    await expect
+      .element(page.getByText("Jujutsu details", { exact: true }))
+      .not.toBeInTheDocument();
     const otherProviders = page.getByRole("button", { name: /Other providers/ });
     await expect.element(otherProviders).toBeVisible();
 
@@ -6660,6 +7261,113 @@ describe("SourceControlSettingsPanel discovery states", () => {
         page.getByText("Set THREADLINES_BITBUCKET_EMAIL and THREADLINES_BITBUCKET_API_TOKEN."),
       )
       .toBeVisible();
+  });
+
+  it("renders implemented Jujutsu row, binary path validation, and saves jjBinaryPath", async () => {
+    const primaryEnvId = EnvironmentId.make("env-sc-jj-settings");
+    const updateCalls: Array<Record<string, unknown>> = [];
+    const discoveryResult: SourceControlDiscoveryResult = {
+      versionControlSystems: [
+        {
+          kind: "git",
+          label: "Git",
+          executable: "git",
+          implemented: true,
+          status: "available",
+          version: Option.some("git version 2.50.0"),
+          installHint: "Install Git.",
+          detail: Option.none(),
+        },
+        {
+          kind: "jj",
+          label: "Jujutsu",
+          executable: "jj",
+          implemented: true,
+          status: "available",
+          version: Option.some("jj 0.28.0"),
+          installHint: "Install Jujutsu.",
+          detail: Option.none(),
+        },
+      ],
+      sourceControlProviders: [],
+    };
+    onTestFinished(() => {
+      projectContextHarness.reset();
+      resetPrimaryEnvironmentDescriptorForTests();
+      resetServerStateForTests();
+    });
+    resetSourceControlDiscoveryStateForTests();
+    setSourceControlDiscoveryStub(async () => discoveryResult);
+    const baseServer = window.nativeApi!.server;
+    const updateSettings = vi.fn(async (patch: Record<string, unknown>) => {
+      updateCalls.push(patch);
+      return {
+        ...DEFAULT_SERVER_SETTINGS,
+        ...patch,
+      };
+    });
+    window.nativeApi!.server = {
+      ...baseServer,
+      updateSettings,
+    };
+    projectContextHarness.connections.set(primaryEnvId, {
+      client: {
+        server: {
+          discoverSourceControl: vi.fn(async () => discoveryResult),
+          getSourceControlSetup: vi.fn(async () => ({
+            tools: [],
+            githubAuth: { status: "idle", verificationUrl: null, userCode: null, message: null },
+          })),
+          updateSettings,
+        },
+      },
+    });
+    const baseConfig = createBaseServerConfig();
+    setServerConfigSnapshot({
+      ...baseConfig,
+      environment: {
+        ...baseConfig.environment,
+        environmentId: primaryEnvId,
+        platform: { os: "darwin", arch: "arm64" },
+        capabilities: { ...baseConfig.environment.capabilities, vcsJujutsu: true },
+      },
+    });
+    writePrimaryEnvironmentDescriptor({
+      environmentId: primaryEnvId,
+      label: "Local",
+      platform: { os: "darwin", arch: "arm64" },
+      serverVersion: "0.1.0",
+      capabilities: { repositoryIdentity: true, vcsJujutsu: true },
+    });
+
+    mounted = await renderWithTestRouter(
+      <TestAppProviders>
+        <SourceControlSettingsPanel />
+      </TestAppProviders>,
+    );
+
+    await expect.element(page.getByText("Jujutsu", { exact: true })).toBeVisible();
+    await expect.element(page.getByText("jj 0.28.0", { exact: true })).toBeVisible();
+    await expect
+      .element(page.getByText("Ready for local repositories, bookmarks, and workspaces."))
+      .toBeVisible();
+
+    await page.getByRole("button", { name: /Jujutsu details/ }).click();
+    const input = page.getByLabelText("Jujutsu binary path");
+    await expect.element(input).toBeVisible();
+
+    // Rejects wrong-OS path on macOS without saving.
+    await input.fill("C:/tools/jj.exe");
+    await userEvent.keyboard("{Enter}");
+    await expect.element(page.getByText(/must be an absolute path/i)).toBeVisible();
+    expect(updateCalls).toHaveLength(0);
+
+    // Accepts POSIX absolute path and persists jjBinaryPath.
+    await input.fill("/opt/homebrew/bin/jj");
+    await userEvent.keyboard("{Enter}");
+    await vi.waitFor(() => {
+      expect(updateCalls).toContainEqual({ jjBinaryPath: "/opt/homebrew/bin/jj" });
+    });
   });
 
   it("queries the primary computer even when another environment is selected in the sidebar", async () => {
@@ -6906,6 +7614,1053 @@ describe("SourceControlSettingsPanel discovery states", () => {
     await vi.waitFor(() => {
       expect(updateSettings).toHaveBeenCalledWith({ worktreesDirectory: "~/my-worktrees" });
     });
+  });
+
+  it("hides the Source Control scope picker when the server lacks sourceControlProjectOverrides", async () => {
+    const baseConfig = createBaseServerConfig();
+    const environmentId = baseConfig.environment.environmentId;
+    useStore.getState().syncServerShellSnapshot(
+      {
+        snapshotSequence: 1,
+        projects: [
+          {
+            id: ProjectId.make("project-legacy"),
+            kind: "workspace",
+            title: "legacy-repo",
+            workspaceRoot: "/repo/legacy-repo",
+            defaultModelSelection: null,
+            scripts: [],
+            createdAt: "2026-10-23T00:00:00.000Z",
+            updatedAt: "2026-10-23T00:00:00.000Z",
+          },
+        ],
+        threads: [],
+        updatedAt: "2026-10-23T00:00:00.000Z",
+      },
+      environmentId,
+    );
+    writePrimaryEnvironmentDescriptor({
+      ...baseConfig.environment,
+      capabilities: {
+        ...baseConfig.environment.capabilities,
+        sourceControlProjectOverrides: false,
+      },
+    });
+    setServerConfigSnapshot({
+      ...baseConfig,
+      environment: {
+        ...baseConfig.environment,
+        capabilities: {
+          ...baseConfig.environment.capabilities,
+          sourceControlProjectOverrides: false,
+        },
+      },
+    });
+    setSourceControlDiscoveryStub(
+      async () => ({ versionControlSystems: [], sourceControlProviders: [] }),
+      undefined,
+      {},
+    );
+    try {
+      mounted = await renderWithTestRouter(
+        <TestAppProviders>
+          <SourceControlSettingsPanel />
+        </TestAppProviders>,
+      );
+      await expect.element(page.getByText("Commits and branches")).toBeVisible();
+      await expect
+        .element(page.getByTestId("source-control-scope-trigger"))
+        .not.toBeInTheDocument();
+    } finally {
+      useStore.setState({ environmentStateById: {}, activeEnvironmentId: null });
+    }
+  });
+
+  it("supports per-project Source Control overrides with scope picker, badges, individual reset, and Reset all", async () => {
+    const baseConfig = createBaseServerConfig();
+    const environmentId = baseConfig.environment.environmentId;
+    const projectApi = ProjectId.make("project-api");
+    const projectWeb = ProjectId.make("project-web");
+    const projectGeneral = ProjectId.make("project-general");
+    const claudeInstanceId = ProviderInstanceId.make("claudeAgent");
+
+    useStore.getState().syncServerShellSnapshot(
+      {
+        snapshotSequence: 1,
+        projects: [
+          {
+            id: projectApi,
+            kind: "workspace",
+            title: "api-service",
+            workspaceRoot: "/repo/api-service",
+            defaultModelSelection: null,
+            scripts: [],
+            createdAt: "2026-10-23T00:00:00.000Z",
+            updatedAt: "2026-10-23T00:00:00.000Z",
+          },
+          {
+            id: projectWeb,
+            kind: "workspace",
+            title: "web-app",
+            workspaceRoot: "/repo/web-app",
+            defaultModelSelection: null,
+            scripts: [],
+            createdAt: "2026-10-24T00:00:00.000Z",
+            updatedAt: "2026-10-24T00:00:00.000Z",
+          },
+          {
+            id: projectGeneral,
+            kind: "general-chat",
+            title: "General Chats",
+            workspaceRoot: "/repo/general",
+            defaultModelSelection: null,
+            scripts: [],
+            createdAt: "2026-10-25T00:00:00.000Z",
+            updatedAt: "2026-10-25T00:00:00.000Z",
+          },
+        ],
+        threads: [],
+        updatedAt: "2026-10-25T00:00:00.000Z",
+      },
+      environmentId,
+    );
+
+    const updateSettings = vi.fn(async (patch: object) => ({
+      ...DEFAULT_SERVER_SETTINGS,
+      ...patch,
+    }));
+
+    try {
+      writePrimaryEnvironmentDescriptor({
+        ...baseConfig.environment,
+        capabilities: {
+          ...baseConfig.environment.capabilities,
+          sourceControlProjectOverrides: true,
+        },
+      });
+      setServerConfigSnapshot({
+        ...baseConfig,
+        environment: {
+          ...baseConfig.environment,
+          capabilities: {
+            ...baseConfig.environment.capabilities,
+            sourceControlProjectOverrides: true,
+          },
+        },
+        providers: [
+          {
+            instanceId: claudeInstanceId,
+            driver: ProviderDriverKind.make("claudeAgent"),
+            enabled: true,
+            installed: true,
+            version: null,
+            status: "ready",
+            auth: { status: "authenticated" },
+            checkedAt: "2026-10-25T00:00:00.000Z",
+            models: [
+              {
+                slug: "claude-haiku-4-5",
+                name: "Claude Haiku 4.5",
+                isCustom: false,
+                capabilities: {},
+              },
+            ],
+            slashCommands: [],
+            skills: [],
+          },
+        ],
+        settings: {
+          ...DEFAULT_SERVER_SETTINGS,
+          sourceControlBranchPrefix: "will/",
+          sourceControlWriterModelSelection: {
+            instanceId: claudeInstanceId,
+            model: "claude-haiku-4-5",
+          },
+          sourceControlProjectOverrides: {
+            [projectWeb]: {
+              defaultCommitAction: "commit",
+            },
+          },
+        },
+      });
+      setSourceControlDiscoveryStub(
+        async () => ({ versionControlSystems: [], sourceControlProviders: [] }),
+        undefined,
+        {},
+      );
+      (window.nativeApi as unknown as { server: Record<string, unknown> }).server.updateSettings =
+        updateSettings;
+
+      mounted = await renderWithTestRouter(
+        <TestAppProviders>
+          <SourceControlSettingsPanel />
+        </TestAppProviders>,
+      );
+
+      const scopeTrigger = page.getByTestId("source-control-scope-trigger");
+      await expect.element(scopeTrigger).toHaveTextContent("This computer");
+      await expect.element(page.getByText("Version control")).toBeVisible();
+      await expect.element(page.getByText("Worktrees directory")).toBeVisible();
+
+      // Open the scope menu: workspace projects appear (excluding General Chats) with override counts.
+      await scopeTrigger.click();
+      await expect
+        .element(page.getByTestId(`source-control-scope-project-${projectApi}`))
+        .toBeVisible();
+      await expect
+        .element(page.getByTestId(`source-control-scope-project-${projectWeb}`))
+        .toHaveTextContent("web-app1");
+      await expect
+        .element(page.getByTestId(`source-control-scope-project-${projectGeneral}`))
+        .not.toBeInTheDocument();
+
+      // Select api-service: computer-only sections hide, project-scoped "New worktrees from" appears.
+      await page.getByTestId(`source-control-scope-project-${projectApi}`).click();
+      await expect.element(scopeTrigger).toHaveTextContent("api-service");
+      await expect
+        .element(page.getByText("Inheriting all settings from this computer."))
+        .toBeVisible();
+      await expect.element(page.getByText("Version control")).not.toBeInTheDocument();
+      await expect.element(page.getByText("Worktrees directory")).not.toBeInTheDocument();
+      await expect.element(page.getByText("New worktrees from")).toBeVisible();
+
+      // Clear branch prefix explicitly to "" (overriding computer's "will/").
+      const prefixInput = page.getByRole("textbox", { name: "Branch prefix" });
+      await expect.element(prefixInput).toHaveValue("will/");
+      await userEvent.clear(prefixInput);
+      await userEvent.keyboard("{Enter}");
+      await vi.waitFor(() => {
+        expect(updateSettings).toHaveBeenCalledWith({
+          sourceControlProjectOverrides: {
+            [projectApi]: { branchPrefix: "" },
+          },
+        });
+      });
+      await expect.element(page.getByText("1 override for this project.")).toBeVisible();
+      await expect.element(page.getByText("This project", { exact: true })).toBeVisible();
+
+      // Turn dedicated writer model OFF for this project (explicit `null`, overriding computer's Haiku).
+      const writerSwitch = page.getByRole("switch", {
+        name: "Use a dedicated source control writer model",
+      });
+      await expect.element(writerSwitch).toBeChecked();
+      await writerSwitch.click();
+      await vi.waitFor(() => {
+        expect(updateSettings).toHaveBeenCalledWith({
+          sourceControlProjectOverrides: {
+            [projectApi]: { writerModelSelection: null },
+          },
+        });
+      });
+      await expect.element(page.getByText("2 overrides for this project.")).toBeVisible();
+
+      // Reset branch prefix back to computer default individually.
+      await page.getByRole("button", { name: "Reset branch prefix to computer default" }).click();
+      await vi.waitFor(() => {
+        expect(updateSettings).toHaveBeenCalledWith({
+          sourceControlProjectOverrides: {
+            [projectApi]: { clear: ["branchPrefix"] },
+          },
+        });
+      });
+      await expect.element(page.getByText("1 override for this project.")).toBeVisible();
+      await expect.element(prefixInput).toHaveValue("will/");
+
+      // Reset all clears the whole project entry with null.
+      await page.getByRole("button", { name: "Reset all" }).click();
+      await vi.waitFor(() => {
+        expect(updateSettings).toHaveBeenCalledWith({
+          sourceControlProjectOverrides: {
+            [projectApi]: null,
+          },
+        });
+      });
+      await expect
+        .element(page.getByText("Inheriting all settings from this computer."))
+        .toBeVisible();
+      await expect.element(writerSwitch).toBeChecked();
+    } finally {
+      useStore.setState({ environmentStateById: {}, activeEnvironmentId: null });
+    }
+  });
+
+  it("opens directly in project scope for query-only ?project= links, waits for late-arriving projects, and disambiguates duplicate project names", async () => {
+    const baseConfig = createBaseServerConfig();
+    const environmentId = baseConfig.environment.environmentId;
+    const workApp = ProjectId.make("project-app-work");
+    const personalApp = ProjectId.make("project-app-personal");
+
+    try {
+      writePrimaryEnvironmentDescriptor({
+        ...baseConfig.environment,
+        capabilities: {
+          ...baseConfig.environment.capabilities,
+          sourceControlProjectOverrides: true,
+        },
+      });
+      setServerConfigSnapshot({
+        ...baseConfig,
+        environment: {
+          ...baseConfig.environment,
+          capabilities: {
+            ...baseConfig.environment.capabilities,
+            sourceControlProjectOverrides: true,
+          },
+        },
+        settings: {
+          ...DEFAULT_SERVER_SETTINGS,
+          sourceControlBranchPrefix: "default/",
+          sourceControlProjectOverrides: {
+            [workApp]: { branchPrefix: "work/" },
+          },
+        },
+      });
+      setSourceControlDiscoveryStub(
+        async () => ({ versionControlSystems: [], sourceControlProviders: [] }),
+        undefined,
+        {},
+      );
+
+      // Start BEFORE projects have loaded (`bootstrapComplete: false`) with a query-only ?project= link
+      // plus a #place= hash. Computer-scope rows must not render while waiting for the project snapshot.
+      mounted = await renderWithTestRouter(
+        <TestAppProviders>
+          <SourceControlSettingsPanel />
+        </TestAppProviders>,
+        "/?project=/Users/will/work/app#place=sourceControl.branchPrefix&n=1",
+      );
+
+      await expect.element(page.getByText("Loading project settings...")).toBeVisible();
+      await expect.element(page.getByText("Version control")).not.toBeInTheDocument();
+      await expect
+        .element(page.getByRole("textbox", { name: "Branch prefix" }))
+        .not.toBeInTheDocument();
+
+      // Deliver the workspace snapshot with two same-named checkouts.
+      useStore.getState().syncServerShellSnapshot(
+        {
+          snapshotSequence: 1,
+          projects: [
+            {
+              id: workApp,
+              kind: "workspace",
+              title: "app",
+              workspaceRoot: "/Users/will/work/app",
+              defaultModelSelection: null,
+              scripts: [],
+              createdAt: "2026-10-23T00:00:00.000Z",
+              updatedAt: "2026-10-24T00:00:00.000Z",
+            },
+            {
+              id: personalApp,
+              kind: "workspace",
+              title: "app",
+              workspaceRoot: "/Users/will/personal/app",
+              defaultModelSelection: null,
+              scripts: [],
+              createdAt: "2026-10-23T00:00:00.000Z",
+              updatedAt: "2026-10-23T00:00:00.000Z",
+            },
+          ],
+          threads: [],
+          updatedAt: "2026-10-24T00:00:00.000Z",
+        },
+        environmentId,
+      );
+
+      // The requested project loads directly into project scope with its disambiguated path.
+      const scopeTrigger = page.getByTestId("source-control-scope-trigger");
+      await expect.element(scopeTrigger.getByText("app", { exact: true })).toBeVisible();
+      await expect.element(scopeTrigger.getByText("~/work/app", { exact: true })).toBeVisible();
+      await expect
+        .element(page.getByRole("textbox", { name: "Branch prefix" }))
+        .toHaveValue("work/");
+      await expect.element(page.getByText("Version control")).not.toBeInTheDocument();
+
+      // Opening the scope menu shows distinct checkout paths for both same-named clones.
+      await scopeTrigger.click();
+      await expect
+        .element(
+          page
+            .getByTestId(`source-control-scope-project-${workApp}`)
+            .getByText("~/work/app", { exact: true }),
+        )
+        .toBeVisible();
+      await expect
+        .element(
+          page
+            .getByTestId(`source-control-scope-project-${personalApp}`)
+            .getByText("~/personal/app", { exact: true }),
+        )
+        .toBeVisible();
+
+      // Manually switching back to This computer sticks even while ?project= stays in the URL.
+      await page.getByTestId("source-control-scope-computer").click();
+      await expect.element(scopeTrigger).toHaveTextContent("This computer");
+      await expect.element(page.getByText("Version control")).toBeVisible();
+    } finally {
+      useStore.setState({ environmentStateById: {}, activeEnvironmentId: null });
+    }
+  });
+
+  it("manages Source Control settings across two connected computers with isolated Reset all, remote controls, and cross-computer deep links", async () => {
+    const baseConfig = createBaseServerConfig();
+    const macEnvId = baseConfig.environment.environmentId;
+    const winEnvId = EnvironmentId.make("environment-windows-pc");
+    const sharedProjectId = ProjectId.make("project-shared");
+    const originalDesktopBridge = window.desktopBridge;
+
+    const macDescriptor = {
+      ...baseConfig.environment,
+      label: "Primary Mac",
+      platform: { os: "darwin" as const, arch: "arm64" as const },
+      capabilities: {
+        ...baseConfig.environment.capabilities,
+        sourceControlHostAuth: true,
+        sourceControlProjectOverrides: true,
+        customWorktreesDirectory: true,
+      },
+    };
+    const winDescriptor = {
+      environmentId: winEnvId,
+      label: "Windows PC",
+      platform: { os: "windows" as const, arch: "x64" as const },
+      serverVersion: "0.0.0-test",
+      capabilities: {
+        repositoryIdentity: true,
+        sourceControlHostAuth: true,
+        sourceControlProjectOverrides: true,
+        customWorktreesDirectory: true,
+      },
+    };
+    const winConfig: ServerConfig = {
+      ...baseConfig,
+      environment: winDescriptor,
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        sourceControlDefaultCommitAction: "commit",
+        sourceControlBranchPrefix: "win/",
+        worktreesDirectory: "C:\\worktrees",
+        sourceControlProjectOverrides: {
+          [sharedProjectId]: { branchPrefix: "win-proj/" },
+        },
+      },
+    };
+
+    const updatePrimary = vi.fn(async (patch: object) => ({
+      ...DEFAULT_SERVER_SETTINGS,
+      ...patch,
+    }));
+    const updateWindows = vi.fn(async (patch: Partial<typeof DEFAULT_SERVER_SETTINGS>) => {
+      const current = (
+        savedComputersHarness.runtimeById[winEnvId] as { serverConfig: ServerConfig }
+      ).serverConfig.settings;
+      return {
+        ...current,
+        ...patch,
+        ...(patch.sourceControlProjectOverrides?.[sharedProjectId] === null
+          ? { sourceControlProjectOverrides: {} }
+          : {}),
+      };
+    });
+    const discoverWindows = vi.fn(async () => ({
+      versionControlSystems: [
+        {
+          kind: "git" as const,
+          label: "Git",
+          executable: "git",
+          implemented: true,
+          status: "available" as const,
+          version: Option.some("git version 2.49.0.windows.1"),
+          installHint: "Install Git.",
+          detail: Option.none(),
+          gitDetails: {
+            userName: "Win Dev",
+            userEmail: "win@example.com",
+            commitSigning: false,
+            signingFormat: null,
+            signingKeyConfigured: false,
+            resolvedBinaryPath: "C:\\Program Files\\Git\\cmd\\git.exe",
+          },
+        },
+      ],
+      sourceControlProviders: [],
+    }));
+
+    try {
+      window.desktopBridge = {
+        getLocalEnvironmentBootstrap: () => ({
+          httpBaseUrl: "http://127.0.0.1:3773",
+          wsBaseUrl: "ws://127.0.0.1:3773",
+        }),
+      } as unknown as DesktopBridge;
+      writePrimaryEnvironmentDescriptor(macDescriptor);
+      setServerConfigSnapshot({
+        ...baseConfig,
+        environment: macDescriptor,
+        settings: {
+          ...DEFAULT_SERVER_SETTINGS,
+          sourceControlDefaultCommitAction: "commit_push",
+          sourceControlBranchPrefix: "mac/",
+          sourceControlProjectOverrides: {
+            [sharedProjectId]: { branchPrefix: "mac-proj/" },
+          },
+        },
+      });
+      savedComputersHarness.setRegistry(winEnvId, {
+        environmentId: winEnvId,
+        label: "Windows PC",
+      });
+      savedComputersHarness.patchRuntime(winEnvId, {
+        connectionState: "connected",
+        authState: "authenticated",
+        descriptor: winDescriptor,
+        serverConfig: winConfig,
+        serverConfigStale: false,
+        serverConfigStreamVersion: 1,
+      });
+      __setEnvironmentApiOverrideForTests(winEnvId, {
+        settings: { update: updateWindows },
+      } as unknown as EnvironmentApi);
+      projectContextHarness.connections.set(winEnvId, {
+        environmentId: winEnvId,
+        client: {
+          server: {
+            discoverSourceControl: discoverWindows,
+            getSourceControlSetup: vi.fn(async () => ({
+              tools: [],
+              githubAuth: {
+                status: "idle" as const,
+                verificationUrl: null,
+                userCode: null,
+                message: null,
+              },
+            })),
+          },
+        },
+      });
+
+      useStore.getState().syncServerShellSnapshot(
+        {
+          snapshotSequence: 1,
+          projects: [
+            {
+              id: sharedProjectId,
+              kind: "workspace",
+              title: "shared-repo",
+              workspaceRoot: "/Users/will/shared-repo",
+              defaultModelSelection: null,
+              scripts: [],
+              createdAt: "2026-10-23T00:00:00.000Z",
+              updatedAt: "2026-10-24T00:00:00.000Z",
+            },
+          ],
+          threads: [],
+          updatedAt: "2026-10-24T00:00:00.000Z",
+        },
+        macEnvId,
+      );
+      useStore.getState().syncServerShellSnapshot(
+        {
+          snapshotSequence: 1,
+          projects: [
+            {
+              id: sharedProjectId,
+              kind: "workspace",
+              title: "shared-repo",
+              workspaceRoot: "C:/code/shared-repo",
+              defaultModelSelection: null,
+              scripts: [],
+              createdAt: "2026-10-23T00:00:00.000Z",
+              updatedAt: "2026-10-24T00:00:00.000Z",
+            },
+          ],
+          threads: [],
+          updatedAt: "2026-10-24T00:00:00.000Z",
+        },
+        winEnvId,
+      );
+      setSourceControlDiscoveryStub(
+        async () => ({ versionControlSystems: [], sourceControlProviders: [] }),
+        undefined,
+        {},
+      );
+      (window.nativeApi as unknown as { server: Record<string, unknown> }).server.updateSettings =
+        updatePrimary;
+
+      // Open via a cross-computer deep link targeting Windows PC's shared-repo.
+      mounted = await renderWithTestRouter(
+        <TestAppProviders>
+          <SourceControlSettingsPanel />
+        </TestAppProviders>,
+        `/?environment=${winEnvId}&project=C%3A%2Fcode%2Fshared-repo#place=sourceControl.branchPrefix&n=1`,
+      );
+
+      const scopeTrigger = page.getByTestId("source-control-scope-trigger");
+      await expect.element(scopeTrigger.getByText("shared-repo", { exact: true })).toBeVisible();
+      await expect.element(scopeTrigger.getByText("Windows PC", { exact: true })).toBeVisible();
+      await expect
+        .element(page.getByRole("textbox", { name: "Branch prefix" }))
+        .toHaveValue("win-proj/");
+      await expect.element(page.getByText("1 override for this project.")).toBeVisible();
+
+      // Clicking Reset all on Windows PC clears Windows PC's override without touching Primary Mac's.
+      await page.getByRole("button", { name: "Reset all" }).click();
+      await vi.waitFor(() => {
+        expect(updateWindows).toHaveBeenCalledWith({
+          sourceControlProjectOverrides: { [sharedProjectId]: null },
+        });
+      });
+      expect(updatePrimary).not.toHaveBeenCalled();
+      await expect
+        .element(page.getByRole("textbox", { name: "Branch prefix" }))
+        .toHaveValue("win/");
+
+      // Switch to Windows PC computer defaults: remote Git/settings show, local Browse & Panel toggle hide.
+      await scopeTrigger.click();
+      await page.getByTestId(`source-control-scope-machine-${winEnvId}`).click();
+      await expect.element(scopeTrigger.getByText("Windows PC", { exact: true })).toBeVisible();
+      await expect
+        .element(page.getByText("Defaults for all projects on Windows PC."))
+        .toBeVisible();
+      await expect.element(page.getByText("git version 2.49.0.windows.1")).toBeVisible();
+      await expect
+        .element(page.getByRole("textbox", { name: "Worktrees directory" }))
+        .toHaveValue("C:\\worktrees");
+      await expect.element(page.getByRole("button", { name: "Browse" })).not.toBeInTheDocument();
+      await expect
+        .element(page.getByRole("switch", { name: "Open source control panel by default" }))
+        .not.toBeInTheDocument();
+
+      // Switch to Primary Mac computer defaults: Mac defaults, local Browse, and Panel toggle return.
+      await scopeTrigger.click();
+      await page.getByTestId("source-control-scope-computer").click();
+      await expect
+        .element(page.getByRole("textbox", { name: "Branch prefix" }))
+        .toHaveValue("mac/");
+      await expect.element(page.getByRole("button", { name: "Browse" })).toBeVisible();
+      await expect
+        .element(page.getByRole("switch", { name: "Open source control panel by default" }))
+        .toBeVisible();
+      // Confirm Primary Mac's override on the same projectId survived Windows PC's Reset all.
+      await scopeTrigger.click();
+      await page.getByTestId(`source-control-scope-project-${macEnvId}-${sharedProjectId}`).click();
+      await expect
+        .element(page.getByRole("textbox", { name: "Branch prefix" }))
+        .toHaveValue("mac-proj/");
+    } finally {
+      if (originalDesktopBridge === undefined) {
+        delete window.desktopBridge;
+      } else {
+        window.desktopBridge = originalDesktopBridge;
+      }
+      projectContextHarness.reset();
+      useStore.setState({ environmentStateById: {}, activeEnvironmentId: null });
+    }
+  });
+
+  it("blocks edits on offline or reconnecting stale linked computers and preserves hosted phone capabilities", async () => {
+    const baseConfig = createBaseServerConfig();
+    const linuxEnvId = EnvironmentId.make("environment-linux-box");
+    const linuxProjectId = ProjectId.make("project-linux");
+    const linuxDescriptor = {
+      environmentId: linuxEnvId,
+      label: "Linux Box",
+      platform: { os: "linux" as const, arch: "x64" as const },
+      serverVersion: "0.0.0-test",
+      capabilities: {
+        repositoryIdentity: true,
+        sourceControlHostAuth: true,
+        sourceControlProjectOverrides: true,
+        customWorktreesDirectory: true,
+      },
+    };
+    const linuxConfig: ServerConfig = {
+      ...baseConfig,
+      environment: linuxDescriptor,
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        sourceControlBranchPrefix: "linux/",
+      },
+    };
+    const discoverLinux = vi.fn(async () => ({
+      versionControlSystems: [],
+      sourceControlProviders: [],
+    }));
+
+    try {
+      // Simulate hosted-static phone mode: no primary descriptor, only a paired saved computer.
+      resetPrimaryEnvironmentDescriptorForTests();
+      useStore.setState({ environmentStateById: {}, activeEnvironmentId: linuxEnvId });
+      useStore.getState().syncServerShellSnapshot(
+        {
+          snapshotSequence: 1,
+          projects: [
+            {
+              id: linuxProjectId,
+              kind: "workspace",
+              title: "backend",
+              workspaceRoot: "/srv/backend",
+              defaultModelSelection: null,
+              scripts: [],
+              createdAt: "2026-10-23T00:00:00.000Z",
+              updatedAt: "2026-10-24T00:00:00.000Z",
+            },
+          ],
+          threads: [],
+          updatedAt: "2026-10-24T00:00:00.000Z",
+        },
+        linuxEnvId,
+      );
+      savedComputersHarness.setRegistry(linuxEnvId, {
+        environmentId: linuxEnvId,
+        label: "Linux Box",
+      });
+      savedComputersHarness.patchRuntime(linuxEnvId, {
+        connectionState: "disconnected",
+        authState: "authenticated",
+        descriptor: linuxDescriptor,
+        serverConfig: linuxConfig,
+        serverConfigStale: true,
+        serverConfigStreamVersion: 1,
+      });
+      projectContextHarness.connections.set(linuxEnvId, {
+        environmentId: linuxEnvId,
+        client: {
+          server: {
+            discoverSourceControl: discoverLinux,
+            getSourceControlSetup: vi.fn(async () => ({
+              tools: [],
+              githubAuth: {
+                status: "idle" as const,
+                verificationUrl: null,
+                userCode: null,
+                message: null,
+              },
+            })),
+          },
+        },
+      });
+
+      mounted = await renderWithTestRouter(
+        <TestAppProviders>
+          <SourceControlSettingsPanel surface="phone" />
+        </TestAppProviders>,
+      );
+
+      // Disconnected: shows offline notice with Open in Fleet, hides editable settings, does not scan.
+      await expect
+        .element(page.getByRole("heading", { name: "Linux Box is not connected" }))
+        .toBeVisible();
+      await expect.element(page.getByRole("button", { name: "Open in Fleet" })).toBeVisible();
+      await expect
+        .element(page.getByRole("textbox", { name: "Branch prefix" }))
+        .not.toBeInTheDocument();
+      expect(discoverLinux).not.toHaveBeenCalled();
+
+      // Reconnected socket before fresh config snapshot arrives (`serverConfigStale: true`): still gated.
+      __setEnvironmentApiOverrideForTests(linuxEnvId, {
+        settings: { update: vi.fn(async () => linuxConfig.settings) },
+      } as unknown as EnvironmentApi);
+      savedComputersHarness.patchRuntime(linuxEnvId, {
+        connectionState: "connected",
+        serverConfigStale: true,
+      });
+      await expect
+        .element(page.getByRole("heading", { name: "Syncing settings from Linux Box..." }))
+        .toBeVisible();
+      await expect
+        .element(page.getByRole("textbox", { name: "Branch prefix" }))
+        .not.toBeInTheDocument();
+
+      // Fresh snapshot arrives (`serverConfigStale: false`): live settings AND saved-computer capabilities appear.
+      savedComputersHarness.patchRuntime(linuxEnvId, {
+        connectionState: "connected",
+        serverConfig: {
+          ...linuxConfig,
+          settings: {
+            ...linuxConfig.settings,
+            sourceControlBranchPrefix: "fresh-linux/",
+          },
+        },
+        serverConfigStale: false,
+        serverConfigStreamVersion: 2,
+      });
+      await expect
+        .element(page.getByRole("textbox", { name: "Branch prefix" }))
+        .toHaveValue("fresh-linux/");
+      await expect.element(page.getByTestId("source-control-scope-trigger")).toBeVisible();
+      await expect
+        .element(page.getByRole("textbox", { name: "Worktrees directory" }))
+        .toBeVisible();
+    } finally {
+      Reflect.deleteProperty(window, "desktopBridge");
+      __resetEnvironmentApiOverridesForTests();
+      resetWsConnectionStateForTests();
+      savedComputersHarness.reset();
+      projectContextHarness.reset();
+      useStore.setState({ environmentStateById: {}, activeEnvironmentId: null });
+    }
+  });
+
+  it("edits Agent Git rules for computer defaults, explicit empty project overrides, and hides on older linked servers", async () => {
+    const baseConfig = createBaseServerConfig();
+    const primaryEnvId = baseConfig.environment.environmentId;
+    const primaryProjectId = ProjectId.make("project-agent-git-primary");
+    const legacyEnvId = EnvironmentId.make("environment-legacy-linux");
+    const legacyProjectId = ProjectId.make("project-agent-git-legacy");
+
+    const primaryDescriptor = {
+      ...baseConfig.environment,
+      label: "Primary Mac",
+      capabilities: {
+        repositoryIdentity: true,
+        sourceControlHostAuth: true,
+        sourceControlProjectOverrides: true,
+        sourceControlAgentGitRules: true,
+      },
+    };
+    const legacyDescriptor = {
+      environmentId: legacyEnvId,
+      label: "Older Linux Box",
+      platform: { os: "linux" as const, arch: "x64" as const },
+      serverVersion: "0.13.0",
+      capabilities: {
+        repositoryIdentity: true,
+        sourceControlHostAuth: true,
+        sourceControlProjectOverrides: true,
+        sourceControlAgentGitRules: false,
+      },
+    };
+
+    let currentPrimarySettings = {
+      ...DEFAULT_SERVER_SETTINGS,
+      agentGitBlockPushIn: ["scheduledTasks"] as Array<
+        "chats" | "childThreads" | "goals" | "scheduledTasks"
+      >,
+      agentGitBlockAiTrailers: true,
+    };
+    const updatePrimarySettings = vi.fn(async (patch: Record<string, unknown>) => {
+      const nextOverrides: Record<string, Record<string, unknown>> = {
+        ...(currentPrimarySettings.sourceControlProjectOverrides as Record<
+          string,
+          Record<string, unknown>
+        >),
+      };
+      if (
+        patch.sourceControlProjectOverrides &&
+        typeof patch.sourceControlProjectOverrides === "object"
+      ) {
+        for (const [pid, overridePatch] of Object.entries(
+          patch.sourceControlProjectOverrides as Record<string, unknown>,
+        )) {
+          if (overridePatch === null) {
+            delete nextOverrides[pid];
+          } else if (overridePatch && typeof overridePatch === "object") {
+            const record = overridePatch as Record<string, unknown>;
+            const prev: Record<string, unknown> = { ...nextOverrides[pid] };
+            if (Array.isArray(record.clear)) {
+              for (const key of record.clear) {
+                if (typeof key === "string") delete prev[key];
+              }
+            }
+            for (const [k, v] of Object.entries(record)) {
+              if (k !== "clear") prev[k] = v;
+            }
+            if (Object.keys(prev).length === 0) {
+              delete nextOverrides[pid];
+            } else {
+              nextOverrides[pid] = prev;
+            }
+          }
+        }
+      }
+      currentPrimarySettings = {
+        ...currentPrimarySettings,
+        ...patch,
+        sourceControlProjectOverrides: nextOverrides,
+      } as typeof currentPrimarySettings;
+      setServerConfigSnapshot({
+        ...baseConfig,
+        environment: primaryDescriptor,
+        settings: currentPrimarySettings,
+      });
+      return currentPrimarySettings;
+    });
+
+    const legacyConfig: ServerConfig = {
+      ...baseConfig,
+      environment: legacyDescriptor,
+      settings: { ...DEFAULT_SERVER_SETTINGS },
+    };
+
+    try {
+      window.desktopBridge = {
+        getLocalEnvironmentBootstrap: () => ({
+          httpBaseUrl: "http://127.0.0.1:3773",
+          wsBaseUrl: "ws://127.0.0.1:3773",
+        }),
+      } as unknown as DesktopBridge;
+      writePrimaryEnvironmentDescriptor(primaryDescriptor);
+      setServerConfigSnapshot({
+        ...baseConfig,
+        environment: primaryDescriptor,
+        settings: currentPrimarySettings,
+      });
+      setSourceControlDiscoveryStub(
+        async () => ({ versionControlSystems: [], sourceControlProviders: [] }),
+        undefined,
+        {},
+      );
+      (window.nativeApi as unknown as { server: Record<string, unknown> }).server.updateSettings =
+        updatePrimarySettings;
+      useStore.setState({ environmentStateById: {}, activeEnvironmentId: primaryEnvId });
+      useStore.getState().syncServerShellSnapshot(
+        {
+          snapshotSequence: 1,
+          projects: [
+            {
+              id: primaryProjectId,
+              kind: "workspace",
+              title: "app-repo",
+              workspaceRoot: "/repo/app-repo",
+              defaultModelSelection: null,
+              scripts: [],
+              createdAt: "2026-10-23T00:00:00.000Z",
+              updatedAt: "2026-10-24T00:00:00.000Z",
+            },
+          ],
+          threads: [],
+          updatedAt: "2026-10-24T00:00:00.000Z",
+        },
+        primaryEnvId,
+      );
+      useStore.getState().syncServerShellSnapshot(
+        {
+          snapshotSequence: 1,
+          projects: [
+            {
+              id: legacyProjectId,
+              kind: "workspace",
+              title: "legacy-repo",
+              workspaceRoot: "/srv/legacy-repo",
+              defaultModelSelection: null,
+              scripts: [],
+              createdAt: "2026-10-23T00:00:00.000Z",
+              updatedAt: "2026-10-24T00:00:00.000Z",
+            },
+          ],
+          threads: [],
+          updatedAt: "2026-10-24T00:00:00.000Z",
+        },
+        legacyEnvId,
+      );
+      savedComputersHarness.setRegistry(legacyEnvId, {
+        environmentId: legacyEnvId,
+        label: "Older Linux Box",
+      });
+      savedComputersHarness.patchRuntime(legacyEnvId, {
+        connectionState: "connected",
+        authState: "authenticated",
+        descriptor: legacyDescriptor,
+        serverConfig: legacyConfig,
+        serverConfigStale: false,
+        serverConfigStreamVersion: 1,
+      });
+      projectContextHarness.connections.set(legacyEnvId, {
+        environmentId: legacyEnvId,
+        client: {
+          server: {
+            discoverSourceControl: vi.fn(async () => ({
+              versionControlSystems: [],
+              sourceControlProviders: [],
+            })),
+            getSourceControlSetup: vi.fn(async () => ({
+              tools: [],
+              githubAuth: {
+                status: "idle" as const,
+                verificationUrl: null,
+                userCode: null,
+                message: null,
+              },
+            })),
+          },
+        },
+      });
+
+      mounted = await renderWithTestRouter(
+        <TestAppProviders>
+          <SourceControlSettingsPanel />
+        </TestAppProviders>,
+      );
+
+      // Computer defaults view shows Agent Git rules with current blocked scope summary.
+      await expect.element(page.getByRole("heading", { name: "Agent Git rules" })).toBeVisible();
+      await expect
+        .element(page.getByRole("button", { name: /^Agent pushes rule:/ }))
+        .toHaveTextContent("Blocked in scheduled tasks");
+
+      // Uncheck `/goal runs` inside the scope menu to block both goals and scheduled tasks.
+      await page.getByRole("button", { name: /^Agent pushes rule:/ }).click();
+      await page.getByRole("menuitemcheckbox", { name: /\/goal runs/ }).click();
+      await expect.poll(() => updatePrimarySettings.mock.calls.length).toBeGreaterThanOrEqual(1);
+      expect(updatePrimarySettings).toHaveBeenLastCalledWith({
+        agentGitBlockPushIn: ["goals", "scheduledTasks"],
+      });
+      await expect
+        .element(page.getByText("Blocked in /goal runs and scheduled tasks"))
+        .toBeVisible();
+      await userEvent.keyboard("{Escape}");
+
+      // Switch to primary project scope and relax push rule with explicit empty override `[]`.
+      await page.getByTestId("source-control-scope-trigger").click();
+      await page
+        .getByTestId(`source-control-scope-project-${primaryEnvId}-${primaryProjectId}`)
+        .click();
+      await expect.element(page.getByRole("heading", { name: "Agent Git rules" })).toBeVisible();
+      await page.getByRole("button", { name: /^Agent pushes rule:/ }).click();
+      await page.getByRole("menuitem", { name: "Allow everywhere" }).click();
+      await expect
+        .poll(() => currentPrimarySettings.sourceControlProjectOverrides?.[primaryProjectId])
+        .toEqual({ agentGitBlockPushIn: [] });
+      await expect.element(page.getByText("Allowed everywhere for this project.")).toBeVisible();
+
+      // Reset project override back to computer default.
+      await page
+        .getByRole("button", { name: "Reset agent pushes rule to computer default" })
+        .click();
+      await expect
+        .poll(() => currentPrimarySettings.sourceControlProjectOverrides?.[primaryProjectId])
+        .toBeUndefined();
+
+      // Switch to older linked computer: Agent Git rules hidden in BOTH computer and project views.
+      await page.getByTestId("source-control-scope-trigger").click();
+      await page.getByTestId(`source-control-scope-machine-${legacyEnvId}`).click();
+      await expect
+        .element(page.getByRole("heading", { name: "Reviews and pull requests" }))
+        .toBeVisible();
+      await expect
+        .element(page.getByRole("heading", { name: "Agent Git rules" }))
+        .not.toBeInTheDocument();
+
+      await page.getByTestId("source-control-scope-trigger").click();
+      await page
+        .getByTestId(`source-control-scope-project-${legacyEnvId}-${legacyProjectId}`)
+        .click();
+      await expect
+        .element(page.getByRole("heading", { name: "Reviews and pull requests" }))
+        .toBeVisible();
+      await expect
+        .element(page.getByRole("heading", { name: "Agent Git rules" }))
+        .not.toBeInTheDocument();
+    } finally {
+      Reflect.deleteProperty(window, "desktopBridge");
+      __resetEnvironmentApiOverridesForTests();
+      resetWsConnectionStateForTests();
+      savedComputersHarness.reset();
+      projectContextHarness.reset();
+      useStore.setState({ environmentStateById: {}, activeEnvironmentId: null });
+    }
   });
 });
 
@@ -8841,6 +10596,224 @@ describe("Settings search rows", () => {
       Reflect.deleteProperty(window, "desktopBridge");
     }
     expect(drawnAlone).toBe(liveRows.length - cannotDrawAlone.size);
+  });
+
+  it("resolves active paired-computer capabilities for Settings Search on hosted phone", async () => {
+    const linuxEnvId = EnvironmentId.make("environment-phone-linux");
+    const legacyEnvId = EnvironmentId.make("environment-phone-legacy");
+    const baseConfig = createBaseServerConfig();
+    const linuxDescriptor = {
+      ...baseConfig.environment,
+      environmentId: linuxEnvId,
+      label: "Linux Box",
+      platform: { os: "linux" as const, arch: "x64" as const },
+      capabilities: {
+        repositoryIdentity: true,
+        customWorktreesDirectory: true,
+        sourceControlAgentGitRules: true,
+        projectContext: true,
+        outsideAgents: true,
+        devices: true,
+      },
+    };
+    const linuxConfig: ServerConfig = {
+      ...baseConfig,
+      environment: linuxDescriptor,
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        agentGitBlockAiTrailers: false,
+      },
+    };
+    const legacyDescriptor = {
+      ...baseConfig.environment,
+      environmentId: legacyEnvId,
+      label: "Legacy Box",
+      platform: { os: "linux" as const, arch: "x64" as const },
+      capabilities: {
+        repositoryIdentity: true,
+      },
+    };
+    const legacyConfig: ServerConfig = {
+      ...baseConfig,
+      environment: legacyDescriptor,
+      settings: DEFAULT_SERVER_SETTINGS,
+    };
+
+    const updateLinuxSettings = vi.fn(async (patch: Partial<typeof DEFAULT_SERVER_SETTINGS>) => ({
+      ...linuxConfig.settings,
+      ...patch,
+    }));
+
+    let shown: ((id: SettingsPlaceSearchId) => boolean) | null = null;
+    function ReadShown() {
+      shown = useSettingsPlaceShown();
+      return null;
+    }
+
+    let mounted: Awaited<ReturnType<typeof renderWithTestRouter>> | null = null;
+    try {
+      // Simulate hosted-static phone mode: no primary descriptor, only paired saved computers.
+      resetPrimaryEnvironmentDescriptorForTests();
+      setServerConfigSnapshot(linuxConfig);
+      useStore.setState({ environmentStateById: {}, activeEnvironmentId: linuxEnvId });
+      savedComputersHarness.setRegistry(linuxEnvId, {
+        environmentId: linuxEnvId,
+        label: "Linux Box",
+      });
+      savedComputersHarness.setRegistry(legacyEnvId, {
+        environmentId: legacyEnvId,
+        label: "Legacy Box",
+      });
+      savedComputersHarness.patchRuntime(linuxEnvId, {
+        connectionState: "connected",
+        authState: "authenticated",
+        descriptor: linuxDescriptor,
+        serverConfig: linuxConfig,
+        serverConfigStale: false,
+        serverConfigStreamVersion: 1,
+      });
+      savedComputersHarness.patchRuntime(legacyEnvId, {
+        connectionState: "connected",
+        authState: "authenticated",
+        descriptor: legacyDescriptor,
+        serverConfig: legacyConfig,
+        serverConfigStale: false,
+        serverConfigStreamVersion: 1,
+      });
+      __setEnvironmentApiOverrideForTests(linuxEnvId, {
+        settings: { update: updateLinuxSettings },
+      } as unknown as EnvironmentApi);
+      projectContextHarness.connections.set(linuxEnvId, {
+        environmentId: linuxEnvId,
+        client: {
+          server: {
+            discoverSourceControl: vi.fn(async () => ({
+              versionControlSystems: [],
+              sourceControlProviders: [],
+            })),
+            getSourceControlSetup: vi.fn(async () => ({
+              tools: [],
+              githubAuth: {
+                status: "idle" as const,
+                verificationUrl: null,
+                userCode: null,
+                message: null,
+              },
+            })),
+          },
+        },
+      });
+
+      useSettingsSearchStore.getState().setQuery("co-author");
+      mounted = await renderWithTestRouter(
+        <TestAppProviders>
+          <SettingsAvailabilityProvider
+            surface="phone"
+            host={{ searchActive: true, searchSession: 1 }}
+          >
+            <ReadShown />
+            <SettingsSearchResultsBody />
+            <SourceControlSettingsPanel surface="phone" />
+          </SettingsAvailabilityProvider>
+        </TestAppProviders>,
+      );
+
+      await vi.waitFor(() => {
+        expect(shown?.("sourceControl.worktreesDirectory")).toBe(true);
+        expect(shown?.("sourceControl.agentGitRules")).toBe(true);
+        expect(shown?.("sourceControl.agentGitCommits")).toBe(true);
+        expect(shown?.("sourceControl.agentGitTrailers")).toBe(true);
+        expect(shown?.("instructions.notesMode")).toBe(true);
+        // Phone-excluded sections stay hidden even when the paired computer supports them.
+        expect(shown?.("connections.agents")).toBe(false);
+        expect(shown?.("settings.devices")).toBe(false);
+      });
+
+      // Settings Search and Source Control page agree on every Source Control live row on phone.
+      const scLiveRows = Object.entries(SETTINGS_ROWS).flatMap(([id, entry]) =>
+        entry.kind === "live" && placePage(id as SettingsRowPlaceId).id === "settings.sourceControl"
+          ? [id as SettingsRowPlaceId]
+          : [],
+      );
+      await vi.waitFor(() => {
+        for (const id of scLiveRows) {
+          const drawnOnPage =
+            document.querySelector(
+              `[data-place="${id}"]:not([data-testid="settings-search-results"] *)`,
+            ) !== null;
+          expect(drawnOnPage, id).toBe(shown!(id));
+        }
+      });
+
+      // Live search result on phone updates the paired computer's server settings.
+      const results = page.getByTestId("settings-search-results");
+      await expect.element(results).toBeInTheDocument();
+      const trailerSwitch = results.getByRole("switch", { name: "Block AI co-author trailers" });
+      await expect.element(trailerSwitch).toBeVisible();
+      await trailerSwitch.click();
+      await vi.waitFor(() =>
+        expect(updateLinuxSettings).toHaveBeenCalledWith({ agentGitBlockAiTrailers: true }),
+      );
+
+      // Disconnecting or syncing a stale config hides capability-gated rows so
+      // offline or stale computers are not offered as live controls in Search.
+      savedComputersHarness.patchRuntime(linuxEnvId, {
+        connectionState: "disconnected",
+      });
+      await vi.waitFor(() => {
+        expect(shown?.("sourceControl.worktreesDirectory")).toBe(false);
+        expect(shown?.("sourceControl.agentGitRules")).toBe(false);
+        expect(shown?.("sourceControl.agentGitCommits")).toBe(false);
+        expect(shown?.("sourceControl.agentGitTrailers")).toBe(false);
+        expect(shown?.("instructions.notesMode")).toBe(false);
+      });
+
+      savedComputersHarness.patchRuntime(linuxEnvId, {
+        connectionState: "connected",
+        serverConfigStale: true,
+      });
+      await vi.waitFor(() => {
+        expect(shown?.("sourceControl.worktreesDirectory")).toBe(false);
+        expect(shown?.("instructions.notesMode")).toBe(false);
+      });
+
+      savedComputersHarness.patchRuntime(linuxEnvId, {
+        connectionState: "connected",
+        serverConfigStale: false,
+      });
+      await vi.waitFor(() => {
+        expect(shown?.("sourceControl.worktreesDirectory")).toBe(true);
+        expect(shown?.("instructions.notesMode")).toBe(true);
+      });
+
+      // Unpairing clears activeEnvironmentId before the server config mirror clears;
+      // capabilities must disappear on that render instead of leaking from the mirror.
+      useStore.setState({ activeEnvironmentId: null });
+      await vi.waitFor(() => {
+        expect(shown?.("sourceControl.worktreesDirectory")).toBe(false);
+        expect(shown?.("sourceControl.agentGitRules")).toBe(false);
+        expect(shown?.("instructions.notesMode")).toBe(false);
+      });
+
+      // Switching the active computer to an older server hides capability-gated rows immediately,
+      // even before appServerConfig catches up from the previous computer.
+      useStore.setState({ activeEnvironmentId: legacyEnvId });
+      await vi.waitFor(() => {
+        expect(shown?.("sourceControl.worktreesDirectory")).toBe(false);
+        expect(shown?.("sourceControl.agentGitRules")).toBe(false);
+        expect(shown?.("sourceControl.agentGitCommits")).toBe(false);
+        expect(shown?.("sourceControl.agentGitTrailers")).toBe(false);
+        expect(shown?.("instructions.notesMode")).toBe(false);
+      });
+    } finally {
+      useSettingsSearchStore.getState().clear();
+      if (mounted) await mounted.unmount();
+      savedComputersHarness.reset();
+      projectContextHarness.reset();
+      __resetEnvironmentApiOverridesForTests();
+      useStore.setState({ environmentStateById: {}, activeEnvironmentId: null });
+      resetPrimaryEnvironmentDescriptorForTests();
+    }
   });
 });
 

@@ -46,6 +46,11 @@ import {
 } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
 
+import {
+  pullRequestReviewKey,
+  usePullRequestReviewStore,
+  type SubmittedReviewCommentSnapshot,
+} from "~/components/pull-requests/pullRequestReviewStore";
 import { resolveEnvironmentOptionLabel } from "~/components/BranchToolbar.logic";
 import {
   mergePullRequestListResults,
@@ -53,6 +58,7 @@ import {
   withPullRequestRecordOnEntry,
   type PullRequestEntry,
   type PullRequestProjectFailure,
+  type PullRequestReleaseTrack,
 } from "~/components/pull-requests/pullRequests.logic";
 import { ensureEnvironmentApi } from "~/environmentApi";
 import { usePrimaryEnvironmentDescriptor, usePrimaryEnvironmentId } from "~/environments/primary";
@@ -666,16 +672,36 @@ function pullRequestWriteBase(
 
 /** Posting a comment. The server drops its own caches for this pull request and
  * every listing, so the client follows: the conversation gains the comment and
- * the list's "updated" column stops lying.
+ * the list's "updated" column stops lying. Draft, error, and in-flight state
+ * live in the review store so closing or switching tabs never drops them.
  */
 export function pullRequestCommentMutationOptions(input: PullRequestWriteInput) {
+  const base = pullRequestWriteBase(input, "comment");
+  const reviewKey = pullRequestReviewKey(input.environmentId, input.reference);
   return mutationOptions({
-    ...pullRequestWriteBase(input, "comment"),
+    mutationKey: base.mutationKey,
     mutationFn: (body: string) =>
       ensureEnvironmentApi(input.environmentId).pullRequests.comment({
         ...wirePullRequestRef(input.environmentId, input.reference),
         body,
       }),
+    onMutate: () => {
+      usePullRequestReviewStore.getState().beginCommentSubmit(reviewKey);
+    },
+    onSuccess: async (_data, body) => {
+      usePullRequestReviewStore.getState().clearSubmittedComment(reviewKey, body.trim());
+      await base.onSuccess();
+    },
+    onError: (error) => {
+      const message =
+        error instanceof Error && error.message.trim().length > 0
+          ? error.message
+          : "That could not be posted.";
+      usePullRequestReviewStore.getState().setCommentError(reviewKey, message);
+    },
+    onSettled: () => {
+      usePullRequestReviewStore.getState().endCommentSubmit(reviewKey);
+    },
   });
 }
 
@@ -803,7 +829,7 @@ export function pullRequestSetFileViewedMutationOptions(input: PullRequestWriteI
   });
 }
 
-/** Merging, closing, reopening, the draft switches, update branch and auto-merge. */
+/** Merging, closing, reopening, the draft switches, update branch, re-running checks and auto-merge. */
 export function pullRequestActionMutationOptions(input: PullRequestWriteInput) {
   return mutationOptions({
     ...pullRequestWriteBase(input, "action", ["detail"]),
@@ -812,6 +838,7 @@ export function pullRequestActionMutationOptions(input: PullRequestWriteInput) {
       readonly mergeMethod?: PullRequestMergeMethod;
       readonly updateMethod?: PullRequestUpdateMethod;
       readonly deleteBranch?: boolean;
+      readonly expectedHeadSha?: string;
     }) =>
       ensureEnvironmentApi(input.environmentId).pullRequests.runAction({
         ...wirePullRequestRef(input.environmentId, input.reference),
@@ -826,19 +853,68 @@ export function pullRequestActionMutationOptions(input: PullRequestWriteInput) {
  * sends the same shape with no comments.
  */
 export function pullRequestReviewMutationOptions(input: PullRequestWriteInput) {
+  const base = pullRequestWriteBase(input, "review");
+  const reviewKey = pullRequestReviewKey(input.environmentId, input.reference);
   return mutationOptions({
-    ...pullRequestWriteBase(input, "review"),
+    mutationKey: base.mutationKey,
     mutationFn: (variables: {
       readonly verdict: PullRequestReviewVerdict;
       readonly body: string;
       readonly comments?: readonly PullRequestReviewCommentDraft[];
+      readonly commitId?: string;
+      readonly draftCleanup?: {
+        readonly reviewKey: string;
+        readonly comments: readonly SubmittedReviewCommentSnapshot[];
+        readonly summary: string;
+      };
+      readonly commentDraftCleanup?: {
+        readonly submittedTrimmedBody: string;
+      };
     }) =>
       ensureEnvironmentApi(input.environmentId).pullRequests.submitReview({
         ...wirePullRequestRef(input.environmentId, input.reference),
         verdict: variables.verdict,
         body: variables.body,
         comments: variables.comments ?? [],
+        ...(variables.commitId ? { commitId: variables.commitId } : {}),
       }),
+    onMutate: (variables) => {
+      const store = usePullRequestReviewStore.getState();
+      store.beginSubmit(variables.draftCleanup?.reviewKey ?? reviewKey);
+      if (variables.commentDraftCleanup) {
+        store.beginCommentSubmit(reviewKey);
+      }
+    },
+    onSuccess: async (_data, variables) => {
+      const store = usePullRequestReviewStore.getState();
+      if (variables.draftCleanup) {
+        store.clearSubmitted(
+          variables.draftCleanup.reviewKey,
+          variables.draftCleanup.comments,
+          variables.draftCleanup.summary,
+        );
+      }
+      if (variables.commentDraftCleanup) {
+        store.clearSubmittedComment(reviewKey, variables.commentDraftCleanup.submittedTrimmedBody);
+      }
+      await base.onSuccess();
+    },
+    onError: (error, variables) => {
+      if (variables.commentDraftCleanup) {
+        const message =
+          error instanceof Error && error.message.trim().length > 0
+            ? error.message
+            : "That could not be posted.";
+        usePullRequestReviewStore.getState().setCommentError(reviewKey, message);
+      }
+    },
+    onSettled: (_data, _error, variables) => {
+      const store = usePullRequestReviewStore.getState();
+      store.endSubmit(variables.draftCleanup?.reviewKey ?? reviewKey);
+      if (variables.commentDraftCleanup) {
+        store.endCommentSubmit(reviewKey);
+      }
+    },
   });
 }
 
@@ -1165,6 +1241,11 @@ export interface PullRequestListSnapshot {
   readonly failures: readonly PullRequestProjectFailure[];
   readonly environmentFailures: readonly PullRequestEnvironmentFailure[];
   readonly viewer: string | null;
+  /**
+   * Release tags per project, on the Merged tab of a server that reads them.
+   * Empty for untagged repositories, other tabs, and older servers.
+   */
+  readonly releaseTracks: readonly PullRequestReleaseTrack[];
   /** Nothing to show yet, not even a previous answer, and a read still going. */
   readonly isPending: boolean;
   /** Nothing to show, and every environment's read has failed. */
@@ -1269,6 +1350,7 @@ export function usePullRequestLists(input: {
             : [];
         }),
         viewer: merged.viewer,
+        releaseTracks: merged.releaseTracks,
         isPending: hasNoAnswer && !allFailed,
         isUnavailable: hasNoAnswer && allFailed,
         isFetching: results.some((result) => result.isFetching),

@@ -217,6 +217,7 @@ export function decideAgentRequestSubmit(
         requestMessageId: command.message.messageId,
         ...(command.sideTurnId !== undefined ? { sideTurnId: command.sideTurnId } : {}),
         ...(command.batchId !== undefined ? { batchId: command.batchId } : {}),
+        ...(command.waitDeadlineAt !== undefined ? { waitDeadlineAt: command.waitDeadlineAt } : {}),
         createdAt: command.createdAt,
       },
     },

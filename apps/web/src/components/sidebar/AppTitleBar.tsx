@@ -159,7 +159,7 @@ export function AppTitleBar({
           className={cn("flex min-w-0 overflow-hidden", nameHidden ? "w-0" : "me-2.5")}
         >
           <div ref={nameRef} className="flex w-max shrink-0">
-            <AppWordmark />
+            <AppWordmark dragWindow={!nameHidden} />
           </div>
         </div>
         <div ref={buttonsRef} className="flex shrink-0 items-center gap-0.5">

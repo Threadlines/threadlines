@@ -95,6 +95,7 @@ import {
   CODEX_PLAN_MODE_DEVELOPER_INSTRUCTIONS,
   CODEX_PREVIEW_PANEL_DEVELOPER_INSTRUCTIONS,
 } from "../CodexDeveloperInstructions.ts";
+import { agentGitGuardLookup } from "../agentGitGuardLookup.ts";
 import { FILE_LINK_INSTRUCTIONS } from "../fileLinkInstructions.ts";
 import { processExit, type TrackedAgentProcess } from "../agentProcessLedger.ts";
 import {
@@ -709,7 +710,7 @@ function buildThreadStartParams(input: {
     ...(config.approvalsReviewer ? { approvalsReviewer: config.approvalsReviewer } : {}),
     ...(input.model ? { model: input.model } : {}),
     ...(input.serviceTier !== undefined ? { serviceTier: input.serviceTier } : {}),
-    ...(input.developerInstructions !== undefined && input.lockdown !== true
+    ...(input.developerInstructions !== undefined
       ? { developerInstructions: input.developerInstructions }
       : {}),
   };
@@ -2651,6 +2652,21 @@ const makeCodexSessionRuntimeIn = (
               decision: "decline",
             } satisfies EffectCodexSchema.CommandExecutionRequestApprovalResponse;
           }
+          if (
+            payload.kind !== "writeStdin" &&
+            typeof payload.command === "string" &&
+            payload.command.trim().length > 0
+          ) {
+            const verdict = yield* agentGitGuardLookup.checkCommand({
+              sessionKey: options.threadId,
+              command: payload.command,
+            });
+            if (!verdict.allowed) {
+              return {
+                decision: "decline",
+              } satisfies EffectCodexSchema.CommandExecutionRequestApprovalResponse;
+            }
+          }
           const requestId = ApprovalRequestId.make(yield* randomUUIDv4);
           const turnId = TurnId.make(payload.turnId);
           const itemId = ProviderItemId.make(payload.itemId);
@@ -3140,13 +3156,20 @@ const makeCodexSessionRuntimeIn = (
       // The reactor owes a session that came up without its conversation the
       // thread's history (ProviderSession.resumeFailed).
       let resumeFailed = false;
+      // Side answers run in an isolated CODEX_HOME without the user's config,
+      // so pass the trimmed project brief directly instead of calling config/read.
+      const lockdownBrief = effectiveProjectInstructions?.trim();
       threadDeveloperInstructions =
-        lockdown === undefined && effectiveProjectInstructions !== undefined
-          ? codexThreadDeveloperInstructions({
-              projectInstructions: effectiveProjectInstructions,
-              config: yield* readConfiguredDeveloperInstructions(effectiveCwd),
-            })
-          : undefined;
+        lockdown !== undefined
+          ? lockdownBrief !== undefined && lockdownBrief.length > 0
+            ? lockdownBrief
+            : undefined
+          : effectiveProjectInstructions !== undefined
+            ? codexThreadDeveloperInstructions({
+                projectInstructions: effectiveProjectInstructions,
+                config: yield* readConfiguredDeveloperInstructions(effectiveCwd),
+              })
+            : undefined;
       const opened = yield* openCodexThread({
         client,
         threadId: options.threadId,
@@ -3179,8 +3202,16 @@ const makeCodexSessionRuntimeIn = (
       if (threadDeveloperInstructions !== undefined || effectiveProjectInstructions === undefined) {
         // Left alone when Codex's config could not be read: the brief was
         // left out, so what the conversation holds is unknown.
-        const resumed = resumeThreadId !== undefined && providerThreadId === resumeThreadId;
-        const heldBefore = resumed
+        const resumedNormal = resumeThreadId !== undefined && providerThreadId === resumeThreadId;
+        // A forked side answer resumes a copy of the parent's rollout, which
+        // keeps its opening developer context; inject the current brief so
+        // edits made after the parent started reach the side answer too.
+        const resumedLockdown =
+          lockdown?.rolloutPath !== undefined &&
+          lockdown.sourceProviderThreadId !== undefined &&
+          providerThreadId === lockdown.sourceProviderThreadId;
+        const resumed = resumedNormal || resumedLockdown;
+        const heldBefore = resumedNormal
           ? readResumeCursorProjectBriefHash(effectiveResumeCursor)
           : undefined;
         const preface = projectBriefPreface({

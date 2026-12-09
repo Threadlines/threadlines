@@ -17,7 +17,22 @@ import {
   PullRequestState,
   PullRequestWriteAccess,
 } from "./pullRequest.ts";
-import { SourceControlProviderKind } from "./sourceControl.ts";
+
+/**
+ * Providers supported by the Issues surface. Superset of `SourceControlProviderKind`
+ * so issue trackers without Git remotes (such as Jira Cloud) stay cleanly separated
+ * from Git source-control RPCs.
+ */
+export const IssueProviderKind = Schema.Literals([
+  "github",
+  "gitlab",
+  "azure-devops",
+  "bitbucket",
+  "gitea",
+  "jira",
+  "unknown",
+]);
+export type IssueProviderKind = typeof IssueProviderKind.Type;
 
 /** Whether an issue is still active or settled. */
 export const IssueState = Schema.Literals(["open", "closed"]);
@@ -42,7 +57,11 @@ export type IssueBodyFormat = typeof IssueBodyFormat.Type;
 export const IssueWriteAccess = PullRequestWriteAccess;
 export type IssueWriteAccess = typeof IssueWriteAccess.Type;
 
-export const IssueActor = PullRequestActor;
+export const IssueActor = Schema.Struct({
+  ...PullRequestActor.fields,
+  /** Host-native unique user identifier where display names are not unique (e.g. Jira accountId). */
+  id: Schema.optionalKey(TrimmedNonEmptyString),
+});
 export type IssueActor = typeof IssueActor.Type;
 
 export const IssueLabel = PullRequestLabel;
@@ -65,12 +84,13 @@ export const ISSUE_LIST_MAX_LIMIT = 100;
  * - GitHub: `owner/repo`
  * - GitLab: `group/subgroup/project`
  * - Azure DevOps: `org/project` (work items belong to a project, not one Git repo)
+ * - Jira Cloud: `PROJ` (project key on `<site>.atlassian.net`)
  *
  * `account` pins the authenticated account on hosts that support multiple logins
  * (for example personal and work accounts on `github.com`).
  */
 export const IssueContainerRef = Schema.Struct({
-  provider: SourceControlProviderKind,
+  provider: IssueProviderKind,
   host: TrimmedNonEmptyString,
   container: TrimmedNonEmptyString,
   account: Schema.optionalKey(TrimmedNonEmptyString),
@@ -97,9 +117,9 @@ export const IssueRepositoryTarget = Schema.Struct({
 });
 export type IssueRepositoryTarget = typeof IssueRepositoryTarget.Type;
 
-/** One discovered writable/maintained repository or Azure DevOps project. */
+/** One discovered writable/maintained repository or project. */
 export const IssueContainerSummary = Schema.Struct({
-  provider: SourceControlProviderKind,
+  provider: IssueProviderKind,
   host: TrimmedNonEmptyString,
   container: TrimmedNonEmptyString,
   account: Schema.optionalKey(TrimmedNonEmptyString),
@@ -122,7 +142,7 @@ export type IssueHostAvailability = typeof IssueHostAvailability.Type;
 
 /** Status of one discovered provider host/account so gaps never read like an empty inbox. */
 export const IssueHostStatus = Schema.Struct({
-  provider: SourceControlProviderKind,
+  provider: IssueProviderKind,
   host: TrimmedNonEmptyString,
   account: Schema.NullOr(TrimmedNonEmptyString),
   status: IssueHostAvailability,
@@ -131,7 +151,7 @@ export const IssueHostStatus = Schema.Struct({
 export type IssueHostStatus = typeof IssueHostStatus.Type;
 
 export const IssueListError = Schema.Struct({
-  provider: SourceControlProviderKind,
+  provider: IssueProviderKind,
   host: TrimmedNonEmptyString,
   container: Schema.NullOr(TrimmedNonEmptyString),
   account: Schema.optionalKey(TrimmedNonEmptyString),
@@ -142,11 +162,13 @@ export type IssueListError = typeof IssueListError.Type;
 
 /** One issue row as the Issues list renders it. */
 export const IssueListEntry = Schema.Struct({
-  provider: SourceControlProviderKind,
+  provider: IssueProviderKind,
   host: TrimmedNonEmptyString,
   container: TrimmedNonEmptyString,
   account: Schema.optionalKey(TrimmedNonEmptyString),
   number: PositiveInt,
+  /** Host-native display key where issues are not rendered as `#<number>` (e.g. Jira `ENG-123`). */
+  displayKey: Schema.optionalKey(TrimmedNonEmptyString),
   title: TrimmedNonEmptyString,
   url: TrimmedNonEmptyString,
   state: IssueState,
@@ -174,7 +196,7 @@ export const IssueListInput = Schema.Struct({
   scope: IssueScope,
   state: IssueState,
   query: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(ISSUE_QUERY_MAX_LENGTH))),
-  provider: Schema.optionalKey(SourceControlProviderKind),
+  provider: Schema.optionalKey(IssueProviderKind),
   host: Schema.optionalKey(TrimmedNonEmptyString),
   account: Schema.optionalKey(TrimmedNonEmptyString),
   container: Schema.optionalKey(TrimmedNonEmptyString),
@@ -240,6 +262,8 @@ export const IssueComment = Schema.Struct({
   author: Schema.NullOr(IssueActor),
   body: Schema.String,
   bodyFormat: IssueBodyFormat,
+  /** False when the comment contains attachments or rich host nodes that Markdown editing would lose. */
+  bodyEditable: Schema.optionalKey(Schema.Boolean),
   createdAt: IsoDateTime,
   updatedAt: Schema.optionalKey(IsoDateTime),
   url: Schema.NullOr(Schema.String),
@@ -252,6 +276,8 @@ export const IssueDetail = Schema.Struct({
   ...IssueListEntry.fields,
   body: Schema.String,
   bodyFormat: IssueBodyFormat,
+  /** False when the body contains attachments or rich host nodes that Markdown editing would lose. */
+  bodyEditable: Schema.optionalKey(Schema.Boolean),
   viewer: IssueViewerPermissions,
   capabilities: IssueCapabilities,
   linkedPullRequests: Schema.Array(IssueLinkedPullRequest),
@@ -291,6 +317,8 @@ export type IssueCandidatesInput = typeof IssueCandidatesInput.Type;
 export const IssueCandidates = Schema.Struct({
   labels: Schema.Array(IssueLabel),
   assignees: Schema.Array(IssueActor),
+  /** Host-native issue/work-item types available for creation in this project (e.g. Jira Task/Bug/Story). */
+  workItemTypes: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString)),
 });
 export type IssueCandidates = typeof IssueCandidates.Type;
 
@@ -306,6 +334,7 @@ export type IssueCreateInput = typeof IssueCreateInput.Type;
 
 export const IssueCreateResult = Schema.Struct({
   ...IssueRef.fields,
+  displayKey: Schema.optionalKey(TrimmedNonEmptyString),
   title: TrimmedNonEmptyString,
   url: TrimmedNonEmptyString,
   state: IssueState,
@@ -366,6 +395,65 @@ export const IssueReactionInput = Schema.Struct({
   reacted: Schema.Boolean,
 });
 export type IssueReactionInput = typeof IssueReactionInput.Type;
+
+/** One server-synced unread watermark for a local workspace repository. */
+export const IssueSeenWatermarkEntry = Schema.Struct({
+  provider: IssueProviderKind,
+  host: TrimmedNonEmptyString,
+  container: TrimmedNonEmptyString,
+  /** Host ISO timestamp of newest seen issue activity, or `""` when observed empty. */
+  at: Schema.String,
+  /** Issue numbers already seen at timestamp `at` (resolves same-timestamp ties). */
+  numbers: Schema.Array(PositiveInt),
+});
+export type IssueSeenWatermarkEntry = typeof IssueSeenWatermarkEntry.Type;
+
+/** Authoritative snapshot of workspace issue seen watermarks synced across connected devices. */
+export const IssueSeenSnapshot = Schema.Struct({
+  /** Monotonic revision incremented on every watermark update or reset. */
+  version: NonNegativeInt,
+  /** Monotonic auth generation incremented on source-control or Jira credential changes. */
+  authEpoch: NonNegativeInt,
+  watermarks: Schema.Array(IssueSeenWatermarkEntry),
+});
+export type IssueSeenSnapshot = typeof IssueSeenSnapshot.Type;
+
+export const IssueSeenUpdateInput = Schema.Struct({
+  /** Auth epoch the client read before computing these updates; stale writes are ignored. */
+  authEpoch: NonNegativeInt,
+  upserts: Schema.Array(IssueSeenWatermarkEntry).check(Schema.isMaxLength(500)),
+  /** When true, the server prunes stored watermarks not present in its current workspace projects. */
+  pruneRemovedWorkspaceRepos: Schema.optionalKey(Schema.Boolean),
+});
+export type IssueSeenUpdateInput = typeof IssueSeenUpdateInput.Type;
+
+export const JiraAuthSiteStatus = Schema.Struct({
+  host: TrimmedNonEmptyString,
+  account: Schema.NullOr(TrimmedNonEmptyString),
+  accountId: Schema.NullOr(TrimmedNonEmptyString),
+  email: Schema.NullOr(TrimmedNonEmptyString),
+  source: Schema.Literals(["saved", "env"]),
+  status: Schema.Literals(["authenticated", "unauthenticated", "error"]),
+  detail: Schema.NullOr(Schema.String),
+});
+export type JiraAuthSiteStatus = typeof JiraAuthSiteStatus.Type;
+
+export const JiraAuthStatusResult = Schema.Struct({
+  sites: Schema.Array(JiraAuthSiteStatus),
+});
+export type JiraAuthStatusResult = typeof JiraAuthStatusResult.Type;
+
+export const JiraCredentialsSaveInput = Schema.Struct({
+  site: TrimmedNonEmptyString,
+  email: TrimmedNonEmptyString,
+  apiToken: TrimmedNonEmptyString,
+});
+export type JiraCredentialsSaveInput = typeof JiraCredentialsSaveInput.Type;
+
+export const JiraCredentialsClearInput = Schema.Struct({
+  host: TrimmedNonEmptyString,
+});
+export type JiraCredentialsClearInput = typeof JiraCredentialsClearInput.Type;
 
 export class IssueServiceError extends Schema.TaggedError<IssueServiceError>()(
   "IssueServiceError",

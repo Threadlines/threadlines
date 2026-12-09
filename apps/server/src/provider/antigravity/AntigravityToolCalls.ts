@@ -294,6 +294,67 @@ export function normalizeAntigravitySessionUpdate(
   } as EffectAcpSchema.SessionNotification;
 }
 
+// ── Auto-review escalation metadata (`_meta.antigravity.autoReview`) ──
+
+export type AntigravityAutoReviewDecision = "approved" | "escalated";
+
+export interface AntigravityAutoReviewTrigger {
+  readonly type: string;
+  readonly detail?: string;
+}
+
+export interface AntigravityAutoReview {
+  readonly decision: AntigravityAutoReviewDecision;
+  readonly mode: string;
+  readonly trigger?: AntigravityAutoReviewTrigger;
+}
+
+const AUTO_REVIEW_FIELD_LIMIT = 64;
+const AUTO_REVIEW_DETAIL_LIMIT = 500;
+
+function trimAutoReviewField(value: unknown, limit: number): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const collapsed = value.replace(/\s+/gu, " ").trim();
+  if (collapsed.length === 0) return undefined;
+  if (collapsed.length <= limit) return copyText(collapsed);
+  const sliced = collapsed
+    .slice(0, limit)
+    .replace(/[\uD800-\uDBFF]$/u, "")
+    .trimEnd();
+  return sliced.length > 0 ? copyText(sliced) : undefined;
+}
+
+/** Validates an already-extracted `autoReview` record (e.g. from `toolCall.data`). */
+export function readAntigravityAutoReview(value: unknown): AntigravityAutoReview | undefined {
+  if (!isRecord(value)) return undefined;
+  if (value.decision !== "approved" && value.decision !== "escalated") return undefined;
+  const mode = trimAutoReviewField(value.mode, AUTO_REVIEW_FIELD_LIMIT);
+  if (mode === undefined) return undefined;
+  let trigger: AntigravityAutoReviewTrigger | undefined;
+  if (isRecord(value.trigger)) {
+    const type = trimAutoReviewField(value.trigger.type, AUTO_REVIEW_FIELD_LIMIT);
+    if (type !== undefined) {
+      const detail = trimAutoReviewField(value.trigger.detail, AUTO_REVIEW_DETAIL_LIMIT);
+      trigger = detail !== undefined ? { type, detail } : { type };
+    }
+  }
+  return trigger !== undefined
+    ? { decision: value.decision, mode, trigger }
+    : { decision: value.decision, mode };
+}
+
+/**
+ * Extracts Antigravity's `_meta.antigravity.autoReview` decision and trigger
+ * metadata from a `tool_call`, `tool_call_update`, or `session/request_permission`
+ * `_meta` object.
+ */
+export function extractAntigravityAutoReview(meta: unknown): AntigravityAutoReview | undefined {
+  if (!isRecord(meta)) return undefined;
+  const antigravity = meta.antigravity;
+  if (!isRecord(antigravity)) return undefined;
+  return readAntigravityAutoReview(antigravity.autoReview);
+}
+
 // ── MCP tools reached through `call_mcp_tool` ────────────────────────
 
 /** An MCP tool call through `call_mcp_tool`, as its input names it. */
@@ -593,15 +654,7 @@ function isWrapperInput(value: unknown, shown: { server: string; tool: string })
   );
 }
 
-/**
- * A tool call as the timeline should show it, given the update that just
- * arrived, as the agent sent it. A call the update positively shows to be
- * `call_mcp_tool` or a direct Threadlines MCP tool (`Run mcp_<server>_<tool>`)
- * is that MCP tool, with its server and tool, not a command; a later update
- * with no command or edit about it keeps it so, with the newest arguments.
- * Anything else stays, or goes back to, what the agent described.
- */
-export function normalizeAntigravityToolCall(
+function normalizeAntigravityToolCallShape(
   toolCall: AcpToolCallState,
   update: AntigravityToolCallUpdate,
 ): AcpToolCallState {
@@ -668,6 +721,33 @@ export function normalizeAntigravityToolCall(
       : asMcpToolCall(toolCall, direct, "direct");
   }
   return normalizeAntigravitySwarmToolCall(toolCall, update);
+}
+
+/**
+ * A tool call as the timeline should show it, given the update that just
+ * arrived, as the agent sent it. A call the update positively shows to be
+ * `call_mcp_tool` or a direct Threadlines MCP tool (`Run mcp_<server>_<tool>`)
+ * is that MCP tool, with its server and tool, not a command; a later update
+ * with no command or edit about it keeps it so, with the newest arguments.
+ * Anything else stays, or goes back to, what the agent described. Validated
+ * `_meta.antigravity.autoReview` metadata is preserved across every rebuild.
+ */
+export function normalizeAntigravityToolCall(
+  toolCall: AcpToolCallState,
+  update: AntigravityToolCallUpdate,
+): AcpToolCallState {
+  const autoReview =
+    extractAntigravityAutoReview(update._meta) ??
+    readAntigravityAutoReview(toolCall.data.autoReview);
+  const normalized = normalizeAntigravityToolCallShape(toolCall, update);
+  if (autoReview === undefined) return normalized;
+  return {
+    ...normalized,
+    data: {
+      ...normalized.data,
+      autoReview,
+    },
+  };
 }
 
 // ── Native swarm tools (`swarm`, `post_message`, `read_board`, `swarm_wait`) ──

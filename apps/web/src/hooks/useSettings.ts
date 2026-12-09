@@ -22,6 +22,7 @@ import { ensureLocalApi } from "~/localApi";
 import * as Equal from "effect/Equal";
 import * as Struct from "effect/Struct";
 import { applyServerSettingsPatch } from "@threadlines/shared/serverSettings";
+import { mergeClientSettingsPatch } from "@threadlines/shared/githubStarState";
 import { applySettingsUpdated, getServerConfig, useServerSettings } from "~/rpc/serverState";
 
 const CLIENT_SETTINGS_PERSISTENCE_ERROR_SCOPE = "[CLIENT_SETTINGS]";
@@ -30,7 +31,8 @@ const clientSettingsListeners = new Set<() => void>();
 const clientSettingsHydrationListeners = new Set<() => void>();
 let clientSettingsSnapshot = DEFAULT_CLIENT_SETTINGS;
 let clientSettingsHydrated = false;
-let clientSettingsHydrationPromise: Promise<void> | null = null;
+let clientSettingsHydrationSucceeded = false;
+let clientSettingsHydrationPromise: Promise<boolean> | null = null;
 
 function emitClientSettingsChange() {
   for (const listener of clientSettingsListeners) {
@@ -81,9 +83,9 @@ function subscribeClientSettingsHydration(listener: () => void): () => void {
   };
 }
 
-async function hydrateClientSettings(): Promise<void> {
+async function hydrateClientSettings(): Promise<boolean> {
   if (clientSettingsHydrated) {
-    return;
+    return clientSettingsHydrationSucceeded;
   }
   if (clientSettingsHydrationPromise) {
     return clientSettingsHydrationPromise;
@@ -99,8 +101,11 @@ async function hydrateClientSettings(): Promise<void> {
       if (persistedSettings) {
         takeStoredClientSettings(persistedSettings);
       }
+      clientSettingsHydrationSucceeded = true;
+      return true;
     } catch (error) {
       console.error(`${CLIENT_SETTINGS_PERSISTENCE_ERROR_SCOPE} hydrate failed`, error);
+      return false;
     } finally {
       setClientSettingsHydrated(true);
     }
@@ -114,6 +119,18 @@ async function hydrateClientSettings(): Promise<void> {
   clientSettingsHydrationPromise = hydrationPromise;
 
   return clientSettingsHydrationPromise;
+}
+
+/**
+ * Ensures stored client settings have been read, returning true only when the
+ * durable read succeeded (never on a storage read failure).
+ */
+export function ensureClientSettingsHydrated(): Promise<boolean> {
+  return hydrateClientSettings();
+}
+
+export function isClientSettingsHydrationSucceeded(): boolean {
+  return clientSettingsHydrationSucceeded;
 }
 
 /** The save in flight, so the next one starts only after it. */
@@ -168,10 +185,17 @@ function saveClientSettingsInOrder(): Promise<void> {
     const keys = [...unsavedClientSettings];
     const patch = Object.fromEntries(keys.map((key) => [key, settings[key]]));
     savedClientSettings = await persistence.updateClientSettings(patch as ClientSettingsPatch);
+    const mergedKeys: Record<string, unknown> = {};
     for (const key of keys) {
       if ((clientSettingsLastWrite.get(key) ?? 0) <= savedThroughWrite) {
         unsavedClientSettings.delete(key);
+        if (!Equal.equals(getClientSettingsSnapshot()[key], savedClientSettings[key])) {
+          mergedKeys[key] = savedClientSettings[key];
+        }
       }
+    }
+    if (Object.keys(mergedKeys).length > 0) {
+      replaceClientSettingsSnapshot({ ...getClientSettingsSnapshot(), ...mergedKeys });
     }
   });
   clientSettingsSaveChain = save.catch(() => undefined);
@@ -185,7 +209,7 @@ function applyClientPatch(patch: ClientSettingsPatch): number {
     clientSettingsLastWrite.set(key, clientSettingsWriteCount);
     unsavedClientSettings.add(key);
   }
-  replaceClientSettingsSnapshot({ ...getClientSettingsSnapshot(), ...patch });
+  replaceClientSettingsSnapshot(mergeClientSettingsPatch(getClientSettingsSnapshot(), patch));
   return clientSettingsWriteCount;
 }
 
@@ -200,7 +224,9 @@ function persistClientPatch(patch: ClientSettingsPatch): void {
 
 const SERVER_SETTINGS_KEYS = new Set<string>(Struct.keys(ServerSettings.fields));
 
-function splitPatch(patch: Partial<UnifiedSettings>): {
+export type UnifiedSettingsPatch = ServerSettingsPatch & ClientSettingsPatch;
+
+function splitPatch(patch: UnifiedSettingsPatch): {
   serverPatch: ServerSettingsPatch;
   clientPatch: ClientSettingsPatch;
 } {
@@ -272,7 +298,7 @@ export function useSettings<T = UnifiedSettings>(selector?: (s: UnifiedSettings)
  * handler that writes an approval on its way to somewhere else -- can settle a
  * setting without first being a component.
  */
-export function updateSettings(patch: Partial<UnifiedSettings>): void {
+export function updateSettings(patch: UnifiedSettingsPatch): void {
   // Fire-and-forget: the server's push reconciles on success.
   void writeSettings(patch);
 }
@@ -282,8 +308,11 @@ export function updateSettings(patch: Partial<UnifiedSettings>): void {
  * change: it resolves once the server stored it, and rejects if it refused.
  * Setup waits on this before installing an agent it just turned on.
  */
-export function updateSettingsAndPersist(patch: Partial<UnifiedSettings>): Promise<void> {
-  return writeSettings(patch);
+export function updateSettingsAndPersist(
+  patch: UnifiedSettingsPatch,
+  options?: { readonly optimistic?: boolean },
+): Promise<void> {
+  return writeSettings(patch, options);
 }
 
 /**
@@ -317,16 +346,32 @@ export async function updateClientSettingsAndPersist(patch: ClientSettingsPatch)
   }
 }
 
-function writeSettings(patch: Partial<UnifiedSettings>): Promise<void> {
+function writeSettings(
+  patch: UnifiedSettingsPatch,
+  options?: { readonly optimistic?: boolean },
+): Promise<void> {
   const { serverPatch, clientPatch } = splitPatch(patch);
   let serverWrite: Promise<unknown> = Promise.resolve();
 
   if (Object.keys(serverPatch).length > 0) {
-    const currentServerConfig = getServerConfig();
-    if (currentServerConfig) {
-      applySettingsUpdated(applyServerSettingsPatch(currentServerConfig.settings, serverPatch));
+    const optimistic = options?.optimistic !== false;
+    if (optimistic) {
+      const currentServerConfig = getServerConfig();
+      if (currentServerConfig) {
+        applySettingsUpdated(applyServerSettingsPatch(currentServerConfig.settings, serverPatch));
+      }
+      serverWrite = ensureLocalApi().server.updateSettings(serverPatch);
+    } else {
+      const settingsBeforeWrite = getServerConfig()?.settings;
+      serverWrite = ensureLocalApi()
+        .server.updateSettings(serverPatch)
+        .then((updated) => {
+          // Only apply the RPC reply if no newer config stream update landed meanwhile.
+          if (getServerConfig()?.settings === settingsBeforeWrite) {
+            applySettingsUpdated(updated);
+          }
+        });
     }
-    serverWrite = ensureLocalApi().server.updateSettings(serverPatch);
   }
 
   if (Object.keys(clientPatch).length > 0) {
@@ -353,6 +398,7 @@ export function useUpdateSettings() {
 export function __resetClientSettingsPersistenceForTests(): void {
   clientSettingsSnapshot = DEFAULT_CLIENT_SETTINGS;
   clientSettingsHydrated = false;
+  clientSettingsHydrationSucceeded = false;
   clientSettingsHydrationPromise = null;
   clientSettingsSaveChain = Promise.resolve();
   savedClientSettings = DEFAULT_CLIENT_SETTINGS;

@@ -39,7 +39,7 @@ import {
 } from "@threadlines/contracts";
 import * as Schema from "effect/Schema";
 import { Tool, Toolkit } from "effect/ai";
-import { loadedOnDemand } from "./toolLoading.ts";
+import { loadedOnDemand, loadedUpFront } from "./toolLoading.ts";
 
 // Flat target struct for MCP JSON Schema: avoids repeating the 5-branch target
 // anyOf union across 6 tools (7 occurrences) and keeps providers that strip
@@ -114,24 +114,28 @@ const readsOnly = <T extends Tool.Any>(tool: T): T =>
 const changesThePage = <T extends Tool.Any>(tool: T): T =>
   pageTool(tool).annotate(Tool.Readonly, false).annotate(Tool.Destructive, true) as T;
 
-export const BrowserSnapshotTool = readsOnly(
-  Tool.make("browser_snapshot", {
-    description:
-      "Read the open page (or a subtree via `selector`/`ref`, bounded by `maxChars`) as an aria tree with `[ref=eN]` (iframes nested, e.g. `f2e7`), plus URL, title, console output, and failed requests. Call before acting; prefer `ref` or `locator`.",
-    parameters: PreviewAutomationSnapshotInputSchema,
-    success: PreviewAutomationSnapshotSchema,
-    failure: PreviewAutomationErrorSchema,
-  }).annotate(Tool.Title, "Read the page"),
+export const BrowserSnapshotTool = loadedUpFront(
+  readsOnly(
+    Tool.make("browser_snapshot", {
+      description:
+        "Read the open page (or a subtree via `selector`/`ref`, bounded by `maxChars`) as an aria tree with `[ref=eN]` (iframes nested, e.g. `f2e7`), plus URL, title, console output, and failed requests. Call before acting; prefer `ref` or `locator`.",
+      parameters: PreviewAutomationSnapshotInputSchema,
+      success: PreviewAutomationSnapshotSchema,
+      failure: PreviewAutomationErrorSchema,
+    }).annotate(Tool.Title, "Read the page"),
+  ),
 );
 
-export const BrowserScreenshotTool = readsOnly(
-  Tool.make("browser_screenshot", {
-    description:
-      "Capture what the browser panel looks like visually (viewport, `fullPage: true`, or cropped to `target`). Use browser_snapshot instead to act on elements or read console errors.",
-    parameters: BrowserScreenshotParameters,
-    success: PreviewAutomationScreenshotSchema,
-    failure: PreviewAutomationErrorSchema,
-  }).annotate(Tool.Title, "Look at the page"),
+export const BrowserScreenshotTool = loadedUpFront(
+  readsOnly(
+    Tool.make("browser_screenshot", {
+      description:
+        "Capture what the browser panel looks like visually (viewport, `fullPage: true`, or cropped to `target`). Use browser_snapshot instead to act on elements or read console errors.",
+      parameters: BrowserScreenshotParameters,
+      success: PreviewAutomationScreenshotSchema,
+      failure: PreviewAutomationErrorSchema,
+    }).annotate(Tool.Title, "Look at the page"),
+  ),
 );
 
 export const BrowserStatusTool = loadedOnDemand(
@@ -193,24 +197,28 @@ export const BrowserSelectTabTool = loadedOnDemand(
   ),
 );
 
-export const BrowserNavigateTool = changesThePage(
-  Tool.make("browser_navigate", {
-    description:
-      "Navigate the browser tab to a URL. Local/private addresses load immediately; external sites may wait up to 5 minutes for user approval.",
-    parameters: PreviewAutomationNavigateInputSchema,
-    success: PreviewAutomationStatusSchema,
-    failure: PreviewAutomationErrorSchema,
-  }).annotate(Tool.Title, "Go to a page"),
+export const BrowserNavigateTool = loadedUpFront(
+  changesThePage(
+    Tool.make("browser_navigate", {
+      description:
+        "Navigate the browser tab to a URL. Local/private addresses load immediately; external sites may wait up to 5 minutes for user approval.",
+      parameters: PreviewAutomationNavigateInputSchema,
+      success: PreviewAutomationStatusSchema,
+      failure: PreviewAutomationErrorSchema,
+    }).annotate(Tool.Title, "Go to a page"),
+  ),
 );
 
-export const BrowserClickTool = changesThePage(
-  Tool.make("browser_click", {
-    description:
-      'Click an element and return updated page state. Prefer `ref` from browser_snapshot; `locator` takes a strict Playwright locator (e.g. `internal:role=button[name="Save"i]`), `selector` is CSS, `text` matches visible text (searches page then frames). Do not retry a succeeded destructive click. New tabs appear in `openedTabs` (use browser_select_tab); sign-in pop-ups appear in `openedWindows` (ask the user to complete them). Intercepted `alert`/`confirm`/`prompt` dialogs appear in `dialogs` (call browser_dialog before retrying to accept a confirm or answer a prompt).',
-    parameters: BrowserClickParameters,
-    success: PreviewAutomationActionStatusSchema,
-    failure: PreviewAutomationErrorSchema,
-  }).annotate(Tool.Title, "Click"),
+export const BrowserClickTool = loadedUpFront(
+  changesThePage(
+    Tool.make("browser_click", {
+      description:
+        'Click an element and return updated page state. Prefer `ref` from browser_snapshot; `locator` takes a strict Playwright locator (e.g. `internal:role=button[name="Save"i]`), `selector` is CSS, `text` matches visible text (searches page then frames). Do not retry a succeeded destructive click. New tabs appear in `openedTabs` (use browser_select_tab); sign-in pop-ups appear in `openedWindows` (ask the user to complete them). Intercepted `alert`/`confirm`/`prompt` dialogs appear in `dialogs` (call browser_dialog before retrying to accept a confirm or answer a prompt).',
+      parameters: BrowserClickParameters,
+      success: PreviewAutomationActionStatusSchema,
+      failure: PreviewAutomationErrorSchema,
+    }).annotate(Tool.Title, "Click"),
+  ),
 );
 
 export const BrowserMoveTool = loadedOnDemand(
@@ -237,14 +245,16 @@ export const BrowserDragTool = loadedOnDemand(
   ),
 );
 
-export const BrowserTypeTool = changesThePage(
-  Tool.make("browser_type", {
-    description:
-      "Click and type into a text field (`clear` replaces existing text, `submit` presses Enter). Fails if the target does not accept text.",
-    parameters: BrowserTypeParameters,
-    success: PreviewAutomationActionStatusSchema,
-    failure: PreviewAutomationErrorSchema,
-  }).annotate(Tool.Title, "Type"),
+export const BrowserTypeTool = loadedUpFront(
+  changesThePage(
+    Tool.make("browser_type", {
+      description:
+        "Click and type into a text field (`clear` replaces existing text, `submit` presses Enter). Fails if the target does not accept text.",
+      parameters: BrowserTypeParameters,
+      success: PreviewAutomationActionStatusSchema,
+      failure: PreviewAutomationErrorSchema,
+    }).annotate(Tool.Title, "Type"),
+  ),
 );
 
 export const BrowserPressTool = loadedOnDemand(

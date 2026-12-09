@@ -9,6 +9,7 @@ import {
   appendManagedGoalReplyTail,
   evaluateManagedGoalTurn,
   formatManagedGoalContinuePrompt,
+  formatManagedGoalElapsed,
   formatManagedGoalStartPrompt,
 } from "./ManagedThreadGoals.ts";
 
@@ -50,6 +51,9 @@ describe("ManagedThreadGoals", () => {
     expect(start).toContain("50,000 tokens");
     expect(start).toContain(MANAGED_GOAL_COMPLETE_MARKER);
     expect(start).toContain(MANAGED_GOAL_CANCELLED_MARKER);
+    expect(start).toContain("Keep working until the goal is complete or you are blocked");
+    expect(start).not.toContain("summarize your progress briefly and stop");
+    expect(start).toContain("broken environment");
 
     const cont = formatManagedGoalContinuePrompt({
       objective: "Refactor auth",
@@ -57,10 +61,24 @@ describe("ManagedThreadGoals", () => {
       maxRounds: MANAGED_GOAL_MAX_ROUNDS,
       tokensUsed: 12_000,
       tokenBudget: 50_000,
+      timeUsedSeconds: 245,
     });
-    expect(cont).toContain("round 2 of 25");
-    expect(cont).toContain("38,000 of 50,000 tokens remaining");
+    expect(cont).toContain("round 2 of 25, 4m elapsed, 38,000 of 50,000 tokens remaining");
     expect(cont).toContain("Refactor auth");
+    expect(cont).toContain("broken environment");
+    const subSecondCont = formatManagedGoalContinuePrompt({
+      objective: "Refactor auth",
+      round: 2,
+      maxRounds: MANAGED_GOAL_MAX_ROUNDS,
+      tokensUsed: 1_000,
+      tokenBudget: null,
+      timeUsedSeconds: 0,
+    });
+    expect(subSecondCont).toContain("round 2 of 25, 0s elapsed");
+    expect(formatManagedGoalElapsed(45)).toBe("45s");
+    expect(formatManagedGoalElapsed(245)).toBe("4m");
+    expect(formatManagedGoalElapsed(4_320)).toBe("1h 12m");
+    expect(formatManagedGoalElapsed(3_600)).toBe("1h");
   });
 
   it("evaluates completion, cancellation, blocked, budget, max-rounds, stop, and failure outcomes", () => {

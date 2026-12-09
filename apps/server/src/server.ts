@@ -84,6 +84,7 @@ import { CheckpointRevertLive } from "./checkpointing/Layers/CheckpointRevert.ts
 import { CheckpointStoreLive } from "./checkpointing/Layers/CheckpointStore.ts";
 import * as AzureDevOpsCli from "./sourceControl/AzureDevOpsCli.ts";
 import * as BitbucketApi from "./sourceControl/BitbucketApi.ts";
+import * as GiteaApi from "./sourceControl/GiteaApi.ts";
 import * as GitHubCli from "./sourceControl/GitHubCli.ts";
 import * as GitLabCli from "./sourceControl/GitLabCli.ts";
 import * as TextGeneration from "./textGeneration/TextGeneration.ts";
@@ -102,6 +103,7 @@ import { GoalWaitReactorLive } from "./orchestration/Layers/GoalWaitReactor.ts";
 import { ThreadContextSeedBuilderLive } from "./provider/contextSeed/ThreadContextSeedBuilder.ts";
 import { CheckpointReactorLive } from "./orchestration/Layers/CheckpointReactor.ts";
 import { ThreadDeletionReactorLive } from "./orchestration/Layers/ThreadDeletionReactor.ts";
+import { ThreadStorageEstimatorLive } from "./orchestration/Layers/ThreadStorageEstimator.ts";
 import { ThreadDiffStatBaselineReactorLive } from "./orchestration/Layers/ThreadDiffStatBaselineReactor.ts";
 import { SleepInhibitorLive } from "./power/Layers/SleepInhibitor.ts";
 import { SystemWakeLive } from "./power/Layers/SystemWake.ts";
@@ -152,6 +154,8 @@ import { AcpRegistryAgentsLive } from "./provider/acpRegistry/AcpRegistryAgents.
 import { ProviderAuthSessionsLive } from "./provider/auth/ProviderAuthSessions.ts";
 import { ProviderRegistryLive } from "./provider/Layers/ProviderRegistry.ts";
 import { OutsideWorkLookupLive } from "./orchestration/Layers/OutsideWorkLookupLive.ts";
+import { AgentGitGuardLookupLive } from "./orchestration/Layers/AgentGitGuardLookupLive.ts";
+import { agentGitGuardRouteLayer } from "./provider/agentGitGuardRoute.ts";
 import { ServerSettingsLive } from "./serverSettings.ts";
 import { ProjectFaviconResolverLive } from "./project/Layers/ProjectFaviconResolver.ts";
 import { RepositoryIdentityResolverLive } from "./project/Layers/RepositoryIdentityResolver.ts";
@@ -160,14 +164,17 @@ import { WorkspaceEntriesLive } from "./workspace/Layers/WorkspaceEntries.ts";
 import { WorkspaceFileSystemLive } from "./workspace/Layers/WorkspaceFileSystem.ts";
 import { WorkspacePathsLive } from "./workspace/Layers/WorkspacePaths.ts";
 import * as GitVcsDriver from "./vcs/GitVcsDriver.ts";
+import * as JjVcsWorkflow from "./vcs/JjVcsWorkflow.ts";
 import * as VcsDriverRegistry from "./vcs/VcsDriverRegistry.ts";
 import * as VcsProjectConfig from "./vcs/VcsProjectConfig.ts";
 import * as VcsProcess from "./vcs/VcsProcess.ts";
 import * as SourceControlToolMaintenance from "./sourceControl/SourceControlToolMaintenance.ts";
+import * as AzureDevOpsAuth from "./sourceControl/AzureDevOpsAuth.ts";
 import * as GitHubAuth from "./sourceControl/GitHubAuth.ts";
 import * as GitLabAuth from "./sourceControl/GitLabAuth.ts";
 import * as SourceControlAuthEvents from "./sourceControl/SourceControlAuthEvents.ts";
 import * as ProblemReports from "./sourceControl/ProblemReports.ts";
+import * as RepositoryStars from "./sourceControl/RepositoryStars.ts";
 import * as ProviderMaintenanceRunner from "./provider/providerMaintenanceRunner.ts";
 import * as VcsProvisioningService from "./vcs/VcsProvisioningService.ts";
 import * as VcsStatusBroadcaster from "./vcs/VcsStatusBroadcaster.ts";
@@ -176,7 +183,9 @@ import * as GitAuthRemediationService from "./git/GitAuthRemediationService.ts";
 import * as GitWorkflowService from "./git/GitWorkflowService.ts";
 import * as PullRequestProviderRegistry from "./pullRequest/PullRequestProviderRegistry.ts";
 import * as IssueProviderRegistry from "./issue/IssueProviderRegistry.ts";
+import * as IssuesSeenStore from "./issue/IssuesSeenStore.ts";
 import * as IssueService from "./issue/IssueService.ts";
+import * as JiraApi from "./issue/JiraApi.ts";
 import * as PullRequestService from "./pullRequest/PullRequestService.ts";
 import * as PullRequestViewedFilesStore from "./pullRequest/PullRequestViewedFilesStore.ts";
 import * as PullRequestObservations from "./pullRequest/PullRequestObservations.ts";
@@ -465,9 +474,15 @@ const ReactorLayerLive = Layer.empty.pipe(
   Layer.provideMerge(ProviderCommandReactorLive),
   // Both reactors above take the remote request layers (optionally), so they
   // come after them. The goal wait reactor (started by the orchestration
-  // reactor) reads the scheduler's waiting cards, so it comes before it.
+  // reactor) and auto-archive sweeper read the scheduler's waiting cards, so
+  // they come before it.
   Layer.provideMerge(
-    Layer.mergeAll(GoalWaitReactorLive, RemoteRequestTurnEndsLive, RemoteRequestGateLive),
+    Layer.mergeAll(
+      GoalWaitReactorLive,
+      ThreadAutoArchiveSweeperLive,
+      RemoteRequestTurnEndsLive,
+      RemoteRequestGateLive,
+    ),
   ),
   // Ingestion reads who spoke; the WebSocket route notes it.
   Layer.provideMerge(RealtimeVoiceDevicesLive),
@@ -475,8 +490,11 @@ const ReactorLayerLive = Layer.empty.pipe(
   Layer.provideMerge(ProjectSetupsLayerLive),
   Layer.provideMerge(ComputerLinksLayerLive),
   Layer.provideMerge(ChildThreadReactorLive),
-  Layer.provideMerge(CheckpointReactorLive),
-  Layer.provideMerge(ThreadDeletionReactorLive),
+  Layer.provideMerge(
+    Layer.mergeAll(CheckpointReactorLive, ThreadStorageEstimatorLive).pipe(
+      Layer.provideMerge(ThreadDeletionReactorLive),
+    ),
+  ),
   Layer.provideMerge(ThreadDiffStatBaselineReactorLive),
   Layer.provideMerge(SleepInhibitorLive),
   Layer.provideMerge(StorageMaintenanceDaemonLive),
@@ -489,7 +507,12 @@ const ReactorLayerLive = Layer.empty.pipe(
     // docs/design/assistants.md). The pull request watcher and the move share
     // the action gate: no act for a thread lands across its freeze
     // (docs/design/fleet.md, Part 3e).
-    Layer.mergeAll(ThreadPullRequestLinkerLive, OutsideWorkLookupLive, ThreadActionGateLive),
+    Layer.mergeAll(
+      ThreadPullRequestLinkerLive,
+      OutsideWorkLookupLive,
+      AgentGitGuardLookupLive,
+      ThreadActionGateLive,
+    ),
   ),
 );
 
@@ -536,19 +559,25 @@ const VcsDriverRegistryLayerLive = VcsDriverRegistry.layer.pipe(
 const SourceControlProviderRegistryLayerLive = SourceControlProviderRegistry.layer.pipe(
   Layer.provide(
     Layer.mergeAll(
-      AzureDevOpsCli.layer,
+      AzureDevOpsCli.layer.pipe(Layer.provide(ServerSecretStoreLive)),
       BitbucketApi.layer.pipe(Layer.provide(ServerSecretStoreLive)),
+      GiteaApi.layer.pipe(Layer.provide(ServerSecretStoreLive)),
       GitHubCli.layer,
       GitLabCli.layer,
     ),
   ),
+  Layer.provide(ServerSecretStoreLive),
   Layer.provideMerge(GitVcsDriver.layer),
   Layer.provideMerge(VcsDriverRegistryLayerLive),
 );
 
+const JjVcsWorkflowLayerLive = JjVcsWorkflow.layer;
+
 const GitManagerLayerLive = GitManager.layer.pipe(
   Layer.provideMerge(ProjectSetupScriptRunnerLive),
   Layer.provideMerge(GitVcsDriver.layer),
+  Layer.provideMerge(JjVcsWorkflowLayerLive),
+  Layer.provideMerge(VcsDriverRegistryLayerLive),
   Layer.provideMerge(SourceControlProviderRegistryLayerLive),
   Layer.provideMerge(TextGeneration.layer),
 );
@@ -556,6 +585,7 @@ const GitManagerLayerLive = GitManager.layer.pipe(
 const GitLayerLive = Layer.empty.pipe(
   Layer.provideMerge(GitManagerLayerLive),
   Layer.provideMerge(GitVcsDriver.layer),
+  Layer.provideMerge(JjVcsWorkflowLayerLive),
 );
 
 const GitWorkflowLayerLive = GitWorkflowService.layer.pipe(
@@ -569,6 +599,8 @@ const GitAuthRemediationLayerLive = GitAuthRemediationService.layer.pipe(
 
 const SourceControlRepositoryServiceLayerLive = SourceControlRepositoryService.layer.pipe(
   Layer.provideMerge(GitVcsDriver.layer),
+  Layer.provideMerge(JjVcsWorkflowLayerLive),
+  Layer.provideMerge(VcsDriverRegistryLayerLive),
   Layer.provideMerge(SourceControlProviderRegistryLayerLive),
 );
 
@@ -581,6 +613,7 @@ const PullRequestProviderRegistryLayerLive = PullRequestProviderRegistry.layer.p
     Layer.mergeAll(
       AzureDevOpsCli.layer,
       BitbucketApi.layer.pipe(Layer.provide(ServerSecretStoreLive)),
+      GiteaApi.layer.pipe(Layer.provide(ServerSecretStoreLive)),
       GitHubCli.layer,
       GitLabCli.layer,
     ).pipe(Layer.provide(GitVcsDriver.layer), Layer.provide(VcsDriverRegistryLayerLive)),
@@ -592,17 +625,24 @@ const PullRequestServiceLayerLive = PullRequestService.layer.pipe(
   Layer.provide(PullRequestViewedFilesStore.layer),
 );
 
+const JiraApiLayerLive = JiraApi.layer.pipe(Layer.provide(ServerSecretStoreLive));
+
 const IssueProviderRegistryLayerLive = IssueProviderRegistry.layer.pipe(
+  Layer.provide(JiraApiLayerLive),
   Layer.provide(
-    Layer.mergeAll(AzureDevOpsCli.layer, GitHubCli.layer, GitLabCli.layer).pipe(
-      Layer.provide(GitVcsDriver.layer),
-      Layer.provide(VcsDriverRegistryLayerLive),
-    ),
+    Layer.mergeAll(
+      AzureDevOpsCli.layer,
+      GiteaApi.layer.pipe(Layer.provide(ServerSecretStoreLive)),
+      GitHubCli.layer,
+      GitLabCli.layer,
+    ).pipe(Layer.provide(GitVcsDriver.layer), Layer.provide(VcsDriverRegistryLayerLive)),
   ),
 );
 
 const IssueServiceLayerLive = IssueService.layer.pipe(
   Layer.provide(IssueProviderRegistryLayerLive),
+  Layer.provide(IssuesSeenStore.layer),
+  Layer.provide(JiraApiLayerLive),
   Layer.provide(
     BitbucketApi.layer.pipe(
       Layer.provide(ServerSecretStoreLive),
@@ -695,7 +735,6 @@ const OutsideAgentsLayerLive = OutsideAgentConnectionsLive.pipe(
 
 const ProviderRuntimeLayerLive = Layer.mergeAll(
   ProviderSessionReaperLive,
-  ThreadAutoArchiveSweeperLive,
   ContinueAtResetSweeperLive.pipe(Layer.provide(SystemWakeLayerLive)),
 ).pipe(Layer.provideMerge(ProviderLayerLive), Layer.provideMerge(OrchestrationLayerLive));
 
@@ -839,7 +878,7 @@ const RuntimeCoreDependenciesLive = ReactorLayerLive.pipe(
   Layer.provideMerge(ServerSettingsLive),
   Layer.provideMerge(WorkspaceLayerLive),
   Layer.provideMerge(ProjectFaviconResolverLive),
-  Layer.provideMerge(RepositoryIdentityResolverLive),
+  Layer.provideMerge(RepositoryIdentityResolverLive.pipe(Layer.provide(ServerSecretStoreLive))),
   // Below the settings in this chain but follows the computer's name in them:
   // the same layer, so the one instance.
   Layer.provideMerge(ServerEnvironmentLive.pipe(Layer.provide(ServerSettingsLive))),
@@ -898,6 +937,7 @@ const makeSourceControlAuthInvalidation = Effect.gen(function* () {
   const providerRegistry = yield* Effect.serviceOption(
     SourceControlProviderRegistry.SourceControlProviderRegistry,
   );
+  const gitManager = yield* Effect.serviceOption(GitManager.GitManager);
   return Effect.gen(function* () {
     if (Option.isSome(pullRequests) && pullRequests.value.invalidateAuthCaches) {
       yield* pullRequests.value.invalidateAuthCaches;
@@ -910,6 +950,9 @@ const makeSourceControlAuthInvalidation = Effect.gen(function* () {
     }
     if (Option.isSome(providerRegistry) && providerRegistry.value.invalidateCache) {
       yield* providerRegistry.value.invalidateCache;
+    }
+    if (Option.isSome(gitManager) && gitManager.value.invalidateAuthCaches) {
+      yield* gitManager.value.invalidateAuthCaches;
     }
   }).pipe(Effect.ignore);
 });
@@ -939,9 +982,20 @@ const GitLabAuthLayerLive = Layer.effect(
   ),
 );
 
-const SourceControlAuthLayerLive = Layer.mergeAll(GitHubAuthLayerLive, GitLabAuthLayerLive).pipe(
-  Layer.provideMerge(SourceControlAuthEventsLayerLive),
+const AzureDevOpsAuthLayerLive = Layer.effect(
+  AzureDevOpsAuth.AzureDevOpsAuth,
+  SourceControlAuthEvents.SourceControlAuthEvents.pipe(
+    Effect.flatMap((authEvents) =>
+      AzureDevOpsAuth.make({ onAuthChanged: authEvents.notifyChanged.pipe(Effect.asVoid) }),
+    ),
+  ),
 );
+
+const SourceControlAuthLayerLive = Layer.mergeAll(
+  GitHubAuthLayerLive,
+  GitLabAuthLayerLive,
+  AzureDevOpsAuthLayerLive,
+).pipe(Layer.provide(ServerSecretStoreLive), Layer.provideMerge(SourceControlAuthEventsLayerLive));
 
 export const makeRoutesLayer = Layer.mergeAll(
   McpHttpServer.layer,
@@ -951,6 +1005,7 @@ export const makeRoutesLayer = Layer.mergeAll(
   McpDeviceServer.layer,
   McpComputerServer.layer,
   mcpElicitationRouteLayer,
+  agentGitGuardRouteLayer,
   // Outside agents' tools (docs/design/outside-agents.md).
   McpConnectServer.layer,
   // The same tools for assistants, over the relay (docs/design/assistants.md).
@@ -989,6 +1044,9 @@ export const makeRoutesLayer = Layer.mergeAll(
   // One for the server: it remembers reports posted and posts GitHub may have taken.
   Layer.provide(
     ProblemReports.layer.pipe(Layer.provide(GitHubCli.layer), Layer.provide(VcsProcess.layer)),
+  ),
+  Layer.provide(
+    RepositoryStars.layer.pipe(Layer.provide(GitHubCli.layer), Layer.provide(VcsProcess.layer)),
   ),
   Layer.provide(ProviderMaintenanceRunner.layer),
   // One registry for the whole server: a retried bootstrap turn start must

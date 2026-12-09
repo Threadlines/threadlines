@@ -4,8 +4,10 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   buildIssueThreadHandoff,
   EMPTY_ISSUE_FILTERS,
+  formatIssueDisplayKey,
   formatIssueSelection,
   issueFilterChips,
+  issueHostName,
   mergeIssueListResults,
   parseIssueSelection,
   parseIssuesSearch,
@@ -184,5 +186,49 @@ describe("issues.logic", () => {
       comments: [],
     });
     expect(azPrompt).toContain("AB#99");
+
+    const jiraPrompt = buildIssueThreadHandoff({
+      provider: "jira",
+      container: "ENG",
+      number: 42,
+      displayKey: "ENG-42",
+      title: "Support Jira Cloud",
+      url: "https://acme.atlassian.net/browse/ENG-42",
+      body: "Add Jira support",
+      labels: [],
+      comments: [],
+    });
+    expect(jiraPrompt).toContain("Work on issue ENG-42 in ENG");
+    expect(jiraPrompt).toContain("reference ENG-42 in the commit or PR");
+    expect(formatIssueDisplayKey({ provider: "jira", container: "ENG", number: 42 })).toBe(
+      "ENG-42",
+    );
+    expect(formatIssueDisplayKey({ provider: "github", container: "acme/app", number: 7 })).toBe(
+      "#7",
+    );
+  });
+
+  it("round-trips Gitea/Forgejo URL selections with custom ports and resolves host open labels", () => {
+    const envId = EnvironmentId.make("env-gitea");
+    const selection = {
+      environmentId: envId,
+      provider: "gitea" as const,
+      host: "git.corp.internal:8443",
+      container: "team/app",
+      number: 19,
+    };
+    const encoded = formatIssueSelection(selection);
+    expect(parseIssueSelection(encoded)).toEqual(selection);
+
+    const parsedSearch = parseIssuesSearch({ provider: "gitea", host: "git.corp.internal:8443" });
+    expect(parsedSearch.provider).toBe("gitea");
+    expect(parsedSearch.host).toBe("git.corp.internal:8443");
+
+    const chips = issueFilterChips({ ...EMPTY_ISSUE_FILTERS, provider: "gitea" });
+    expect(chips.map((c) => c.label)).toEqual(["Gitea / Forgejo"]);
+
+    expect(issueHostName("gitea", "codeberg.org")).toBe("Codeberg");
+    expect(issueHostName("gitea", "forgejo.internal")).toBe("Forgejo");
+    expect(issueHostName("gitea", "git.corp.internal:8443")).toBe("git.corp.internal:8443");
   });
 });

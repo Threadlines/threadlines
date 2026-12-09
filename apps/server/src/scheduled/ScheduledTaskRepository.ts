@@ -7,12 +7,17 @@ import {
   ProjectId,
   ProviderInteractionMode,
   RuntimeMode,
+  SCHEDULED_RUN_PROBLEM_MAX_COUNT,
+  ScheduledRunProblem,
+  type ScheduledRunProblemKind,
   ScheduledRunStatus,
   ScheduledRunTrigger,
   ScheduledTaskCadence,
   ScheduledTaskCheckout,
   ScheduledTaskDraft,
   ScheduledTaskId,
+  type ScheduledTaskProblemKindSummary,
+  type ScheduledTaskProblemSummary,
   ScheduledTaskStatus,
   ScheduledTaskTarget,
   ScheduledTaskUpdateInput,
@@ -100,8 +105,98 @@ export const ScheduledRunFinish = Schema.Struct({
   nothingToReport: Schema.Boolean,
   summary: Schema.NullOr(Schema.String),
   turnId: TurnId,
+  problems: Schema.optionalKey(Schema.Array(ScheduledRunProblem)),
 });
 export type ScheduledRunFinish = typeof ScheduledRunFinish.Type;
+
+/**
+ * Merges newly reported problems with any already recorded on the same turn so
+ * overlapping or follow-up `scheduled_run_finish` calls without `problems`
+ * never drop an earlier report. Deduplicates exact `(kind, detail)` pairs and
+ * keeps up to `SCHEDULED_RUN_PROBLEM_MAX_COUNT` items.
+ */
+export function mergeScheduledRunProblems(
+  existing: ReadonlyArray<ScheduledRunProblem> | undefined,
+  incoming: ReadonlyArray<ScheduledRunProblem> | undefined,
+): ReadonlyArray<ScheduledRunProblem> {
+  const combined = [...(existing ?? []), ...(incoming ?? [])];
+  if (combined.length === 0) return [];
+  const seen = new Set<string>();
+  const unique: Array<ScheduledRunProblem> = [];
+  for (const item of combined) {
+    const key = `${item.kind}\u0000${item.detail}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    unique.push(item);
+  }
+  return unique.length <= SCHEDULED_RUN_PROBLEM_MAX_COUNT
+    ? unique
+    : unique.slice(unique.length - SCHEDULED_RUN_PROBLEM_MAX_COUNT);
+}
+
+/**
+ * Problems reported by a run's own turn, or empty when none were reported or
+ * the finish came from a different turn.
+ */
+export function validRunProblems(
+  row: Pick<ScheduledRunRow, "turnId" | "finish">,
+): ReadonlyArray<ScheduledRunProblem> {
+  if (
+    row.finish === null ||
+    row.turnId === null ||
+    row.finish.turnId !== row.turnId ||
+    row.finish.problems === undefined ||
+    row.finish.problems.length === 0
+  ) {
+    return [];
+  }
+  return row.finish.problems;
+}
+
+const RECENT_PROBLEMS_WINDOW = 20;
+
+/**
+ * Summarizes the newest consecutive streak of terminal runs (ordered newest
+ * first) that reported problems. Stops at the first clean run so fixed issues
+ * clear automatically.
+ */
+export function summarizeRecentRunProblems(
+  rowsNewestFirst: ReadonlyArray<Pick<ScheduledRunRow, "slotUtc" | "turnId" | "finish">>,
+): ScheduledTaskProblemSummary | null {
+  let consecutiveRuns = 0;
+  let latestAt: string | null = null;
+  const byKind = new Map<
+    ScheduledRunProblemKind,
+    { runs: number; readonly latestDetail: ScheduledRunProblem["detail"] }
+  >();
+  for (const row of rowsNewestFirst) {
+    const problems = validRunProblems(row);
+    if (problems.length === 0) break;
+    consecutiveRuns += 1;
+    if (latestAt === null) latestAt = row.slotUtc;
+    const seenKinds = new Set<ScheduledRunProblemKind>();
+    for (const problem of problems) {
+      if (seenKinds.has(problem.kind)) continue;
+      seenKinds.add(problem.kind);
+      const entry = byKind.get(problem.kind);
+      if (entry === undefined) {
+        byKind.set(problem.kind, { runs: 1, latestDetail: problem.detail });
+      } else {
+        entry.runs += 1;
+      }
+    }
+  }
+  if (consecutiveRuns === 0 || latestAt === null) return null;
+  return {
+    consecutiveRuns,
+    byKind: [...byKind.entries()].map(([kind, entry]): ScheduledTaskProblemKindSummary => ({
+      kind,
+      runs: entry.runs,
+      latestDetail: entry.latestDetail,
+    })),
+    latestAt,
+  };
+}
 
 /** How far a run's launch got. */
 export const ScheduledRunStage = Schema.Literals([
@@ -186,6 +281,12 @@ const TaskDbRow = Schema.Struct({
 const RunDbRow = Schema.Struct({
   ...ScheduledRunRow.fields,
   launch: Schema.NullOr(Schema.fromJsonString(ScheduledRunLaunch)),
+  finish: Schema.NullOr(Schema.fromJsonString(ScheduledRunFinish)),
+});
+const RecentRunProblemDbRow = Schema.Struct({
+  taskId: ScheduledTaskId,
+  slotUtc: IsoDateTime,
+  turnId: Schema.NullOr(TurnId),
   finish: Schema.NullOr(Schema.fromJsonString(ScheduledRunFinish)),
 });
 
@@ -354,11 +455,15 @@ export interface ScheduledTaskRepositoryShape {
     | { readonly kind: "changed" },
     ScheduledTaskRepositoryError
   >;
-  /** Each task's newest run, and how many of its runs are working. */
+  /** Each task's newest run, working count, and active streak of runs with reported problems. */
   readonly runSummaries: Effect.Effect<
     ReadonlyMap<
       ScheduledTaskId,
-      { readonly last: ScheduledRunRow | null; readonly working: number }
+      {
+        readonly last: ScheduledRunRow | null;
+        readonly working: number;
+        readonly recentProblems: ScheduledTaskProblemSummary | null;
+      }
     >,
     ScheduledTaskRepositoryError
   >;
@@ -389,6 +494,22 @@ export interface ScheduledTaskRepositoryShape {
     readonly summary?: string | null;
     readonly now: string;
   }) => Effect.Effect<boolean, ScheduledTaskRepositoryError>;
+  /**
+   * Atomically records a working run's `scheduled_run_finish` payload, merging
+   * any problems already recorded for the same `turnId` inside a transaction.
+   */
+  readonly recordRunFinish: (input: {
+    readonly taskId: ScheduledTaskId;
+    readonly slotUtc: string;
+    readonly turnId: TurnId;
+    readonly nothingToReport: boolean;
+    readonly summary: string | null;
+    readonly problems?: ReadonlyArray<ScheduledRunProblem> | undefined;
+    readonly now: string;
+  }) => Effect.Effect<
+    "recorded" | "recorded_with_problems" | "already_ended",
+    ScheduledTaskRepositoryError
+  >;
   /** Records an agent's change unless its id exists; returns the stored row. */
   readonly insertRequest: (
     row: Omit<ScheduledTaskRequestRow, "status" | "detail" | "decidedAt" | "notedAt">,
@@ -856,14 +977,62 @@ const make = Effect.gen(function* () {
       WHERE status IN ('launching', 'queued', 'started')
       GROUP BY task_id
     `;
+    const recentTerminal = yield* SqlSchema.findAll({
+      Request: Schema.Void,
+      Result: RecentRunProblemDbRow,
+      execute: () =>
+        sql.unsafe(
+          `SELECT
+             task_id AS "taskId",
+             slot_utc AS "slotUtc",
+             turn_id AS "turnId",
+             finish_json AS "finish"
+           FROM (
+             SELECT
+               task_id,
+               slot_utc,
+               turn_id,
+               finish_json,
+               ROW_NUMBER() OVER (PARTITION BY task_id ORDER BY slot_utc DESC) AS rn
+             FROM scheduled_runs
+             WHERE status IN ('finished', 'nothing_to_report', 'failed', 'interrupted')
+           )
+           WHERE rn <= ?
+           ORDER BY task_id, slot_utc DESC`,
+          [RECENT_PROBLEMS_WINDOW],
+        ),
+    })(undefined);
+    const terminalByTask = new Map<ScheduledTaskId, Array<typeof RecentRunProblemDbRow.Type>>();
+    for (const row of recentTerminal) {
+      const list = terminalByTask.get(row.taskId);
+      if (list === undefined) {
+        terminalByTask.set(row.taskId, [row]);
+      } else {
+        list.push(row);
+      }
+    }
     const summaries = new Map<
       ScheduledTaskId,
-      { readonly last: ScheduledRunRow | null; working: number }
+      {
+        readonly last: ScheduledRunRow | null;
+        working: number;
+        recentProblems: ScheduledTaskProblemSummary | null;
+      }
     >();
-    for (const run of latest) summaries.set(run.taskId, { last: run, working: 0 });
+    for (const run of latest) {
+      summaries.set(run.taskId, {
+        last: run,
+        working: 0,
+        recentProblems: summarizeRecentRunProblems(terminalByTask.get(run.taskId) ?? []),
+      });
+    }
     for (const count of counts) {
       const taskId = ScheduledTaskId.make(count.taskId);
-      const entry = summaries.get(taskId) ?? { last: null, working: 0 };
+      const entry = summaries.get(taskId) ?? {
+        last: null,
+        working: 0,
+        recentProblems: summarizeRecentRunProblems(terminalByTask.get(taskId) ?? []),
+      };
       entry.working = Number(count.working);
       summaries.set(taskId, entry);
     }
@@ -907,6 +1076,37 @@ const make = Effect.gen(function* () {
       );
       return rows.length > 0;
     }).pipe(wrap("updateRun"));
+
+  const recordRunFinish: ScheduledTaskRepositoryShape["recordRunFinish"] = (input) =>
+    Effect.gen(function* () {
+      const current = yield* getRunRow(input.taskId, input.slotUtc);
+      if (Option.isNone(current) || !isWorkingRun(current.value)) {
+        return "already_ended" as const;
+      }
+      const existingProblems =
+        current.value.finish !== null && current.value.finish.turnId === input.turnId
+          ? current.value.finish.problems
+          : undefined;
+      const mergedProblems = mergeScheduledRunProblems(existingProblems, input.problems);
+      const nextFinish: ScheduledRunFinish = {
+        nothingToReport: input.nothingToReport,
+        summary: input.summary,
+        turnId: input.turnId,
+        ...(mergedProblems.length > 0 ? { problems: mergedProblems } : {}),
+      };
+      const updated = yield* sql<{ readonly taskId: string }>`
+        UPDATE scheduled_runs
+        SET finish_json = ${encodeFinish(nextFinish)}, updated_at = ${input.now}
+        WHERE task_id = ${input.taskId}
+          AND slot_utc = ${input.slotUtc}
+          AND status IN ('launching', 'queued', 'started')
+        RETURNING task_id AS "taskId"
+      `;
+      if (updated.length === 0) return "already_ended" as const;
+      return mergedProblems.length > 0
+        ? ("recorded_with_problems" as const)
+        : ("recorded" as const);
+    }).pipe(sql.withTransaction, wrap("recordRunFinish"));
 
   const selectRequest = `
     SELECT
@@ -1005,6 +1205,7 @@ const make = Effect.gen(function* () {
     listWorkingRuns,
     listRunsByThread,
     updateRun,
+    recordRunFinish,
   });
 });
 

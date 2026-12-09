@@ -5,6 +5,7 @@ import {
   pullRequestArmedToMerge,
   pullRequestChecksInMotion,
   pullRequestChecksWait,
+  sameCommitSha,
   shouldPollPullRequestDetail,
 } from "./pullRequestPolling.ts";
 
@@ -77,11 +78,45 @@ describe("shouldPollPullRequestDetail", () => {
     const armed = { ...settled, checks: [check("success")], autoMergeEnabled: true };
     expect(shouldPollPullRequestDetail({ ...armed, mergeGate: "clear" as const }, now)).toBe(true);
     expect(shouldPollPullRequestDetail(armed, now)).toBe(true);
-    // Armed but blocked is a settled state: a review still owed does not
-    // clear itself, and reading every twenty seconds would only find that out.
+    // Armed but blocked or behind is a settled state: a review still owed or a
+    // stale branch does not clear itself, and reading every twenty seconds would
+    // only find that out.
     expect(shouldPollPullRequestDetail({ ...armed, mergeGate: "blocked" as const }, now)).toBe(
       false,
     );
+    expect(shouldPollPullRequestDetail({ ...armed, mergeGate: "behind" as const }, now)).toBe(
+      false,
+    );
+  });
+
+  it("fast-polls expected required checks only right after a push, while truly running checks keep polling", () => {
+    const expectedOnly = {
+      ...settled,
+      checks: [
+        {
+          name: "Browser Test",
+          status: "pending" as const,
+          description: "Waiting for status to be reported",
+          url: null,
+          required: true,
+          expected: true,
+        },
+      ],
+    };
+    expect(pullRequestChecksInMotion(expectedOnly, now)).toBe(false);
+    expect(shouldPollPullRequestDetail(expectedOnly, now)).toBe(false);
+    expect(
+      pullRequestChecksInMotion({ ...expectedOnly, updatedAt: "2026-09-04T11:59:30.000Z" }, now),
+    ).toBe(true);
+    expect(
+      pullRequestChecksInMotion(
+        {
+          ...expectedOnly,
+          checks: [...expectedOnly.checks, check("pending")],
+        },
+        now,
+      ),
+    ).toBe(true);
   });
 });
 
@@ -117,5 +152,19 @@ describe("pullRequestChecksWait", () => {
 
   it("has nothing to wait for once the pull request is settled", () => {
     expect(pullRequestChecksWait({ ...open, state: "merged" }, "c3d4e5f", readAt)).toBeNull();
+  });
+
+  it("matches 12-char Bitbucket short SHAs against 40-char git SHAs", () => {
+    const fullSha = "9e0b7a1f3c4d5e6f708192a3b4c5d6e7f8091a2b";
+    expect(sameCommitSha("9e0b7a1f3c4d", fullSha)).toBe(true);
+    expect(sameCommitSha("9E0B7A1F3C4D", fullSha)).toBe(true);
+    expect(sameCommitSha("9e0b7a1f3c4e", fullSha)).toBe(false);
+    expect(sameCommitSha("9e0b7a", fullSha)).toBe(false);
+    expect(sameCommitSha("sha-commit-1", "sha-commit-1")).toBe(true);
+    expect(sameCommitSha("sha-commit-1", "sha-commit-2")).toBe(false);
+    expect(pullRequestChecksWait({ ...open, headSha: "9e0b7a1f3c4d" }, fullSha, readAt)).toBeNull();
+    expect(pullRequestChecksWait({ ...open, headSha: "9e0b7a1f3c4e" }, fullSha, readAt)).toBe(
+      "push",
+    );
   });
 });

@@ -13,6 +13,7 @@
  * not listed one by one: their section is the place, and its `about` says what
  * each row holds.
  */
+import { formatAgentGitBlockedScopesDescription } from "./agentGitGuardrails.ts";
 import { PLACE_HREF_SCHEME } from "./placeHref.ts";
 import type {
   AgentInvitesMode,
@@ -97,6 +98,11 @@ export type AppPlaceValue =
       readonly read: (settings: ServerSettings) => number;
       /** Plural, as a value is said: "60 seconds". */
       readonly unit: string;
+    }
+  | {
+      readonly kind: "summary";
+      /** Plain-English summary of a structured setting value, matching the UI. */
+      readonly read: (settings: ServerSettings) => string;
     }
   | {
       readonly kind: "state";
@@ -536,6 +542,7 @@ const PAGES = [
     title: "Source Control",
     about: "How Threadlines works with Git and the sites that host your code.",
     route: { to: "/settings/source-control" },
+    target: "thread",
     keywords: ["git", "github", "pull request"],
   },
   {
@@ -639,6 +646,26 @@ const PAGES = [
     about: "Your pull requests across projects, with their checks and reviews.",
     route: { to: "/pull-requests" },
     keywords: ["pr", "github", "checks"],
+  },
+  {
+    id: "issues",
+    kind: "page",
+    title: "Issues",
+    about:
+      "Issues and work items across GitHub, GitLab, Azure DevOps, Gitea, Forgejo, Codeberg, and Jira Cloud, with search, filters, comments, and thread handoffs.",
+    route: { to: "/issues" },
+    keywords: [
+      "issue",
+      "issues",
+      "bug",
+      "bugs",
+      "work item",
+      "jira",
+      "ticket",
+      "gitea",
+      "forgejo",
+      "codeberg",
+    ],
   },
 ] as const satisfies ReadonlyArray<AppPlaceSpec>;
 
@@ -934,8 +961,27 @@ const SECTIONS = [
     parent: "settings.sourceControl",
     title: "Source control providers",
     about:
-      "Sign-ins and credentials for GitHub, GitHub Enterprise Server, GitLab, and Bitbucket Cloud.",
-    keywords: ["github", "github enterprise", "ghes", "gitlab", "bitbucket", "sign in", "token"],
+      "Sign-ins and credentials for GitHub, GitHub Enterprise Server, GitLab, Bitbucket Cloud, and Gitea / Forgejo.",
+    keywords: [
+      "github",
+      "github enterprise",
+      "ghes",
+      "gitlab",
+      "bitbucket",
+      "gitea",
+      "forgejo",
+      "codeberg",
+      "sign in",
+      "token",
+    ],
+  },
+  {
+    id: "sourceControl.issueTrackers",
+    kind: "section",
+    parent: "settings.sourceControl",
+    title: "Issue trackers",
+    about: "Connect Jira Cloud sites to work with Jira issues in Threadlines.",
+    keywords: ["jira", "jira cloud", "atlassian", "issue tracker", "tickets"],
   },
   {
     id: "sourceControl.reviewsAndPullRequests",
@@ -944,6 +990,25 @@ const SECTIONS = [
     title: "Reviews and pull requests",
     about: "Default code reviewer, pull request auto-fix defaults, and GitHub merge trailers.",
     keywords: ["code review", "pull request", "auto-fix", "co-author"],
+  },
+  {
+    id: "sourceControl.agentGitRules",
+    kind: "section",
+    parent: "settings.sourceControl",
+    title: "Agent Git rules",
+    about:
+      "Limit commits, pushes, force-pushes, pull requests, and AI co-author trailers for agents by run type.",
+    keywords: [
+      "guardrails",
+      "block",
+      "force push",
+      "force-with-lease",
+      "co-authored-by",
+      "merge request",
+      "scheduled",
+      "goal",
+      "child threads",
+    ],
   },
   {
     id: "sourceControl.textGeneration",
@@ -1108,6 +1173,25 @@ const SECTIONS = [
     keywords: ["link", "pc", "mac", "windows", "start work", "permission", "unlink"],
     value: { kind: "state", state: "linkedComputers" },
     widensAgents: true,
+  },
+  {
+    id: "fleet.sourceControl",
+    kind: "section",
+    parent: "fleet",
+    title: "Source Control",
+    about: "Git tools, hosting accounts, and Source Control defaults for this computer.",
+    keywords: [
+      "git",
+      "github",
+      "gitlab",
+      "bitbucket",
+      "azure",
+      "gitea",
+      "forgejo",
+      "codeberg",
+      "pull request",
+      "worktree",
+    ],
   },
   {
     id: "fleet.devices",
@@ -1616,6 +1700,14 @@ const ROWS = [
     keywords: ["bug", "issue", "feedback", "github", "help", "crash"],
   },
   {
+    id: "general.github",
+    kind: "row",
+    parent: "general.about",
+    title: "Threadlines on GitHub",
+    about: "Threadlines is open source. Star the repository on GitHub or sponsor development.",
+    keywords: ["github", "star", "repository", "repo", "open source", "source code", "sponsor"],
+  },
+  {
     id: "general.phoneSettings",
     kind: "row",
     parent: "general.about",
@@ -2031,6 +2123,15 @@ const ROWS = [
     widensAgents: true,
   },
   {
+    id: "sourceControl.jjBinaryPath",
+    kind: "row",
+    parent: "sourceControl.versionControl",
+    title: "Jujutsu binary path",
+    about: "Optional path to a custom jj executable. Leave blank to use jj from PATH.",
+    keywords: ["jj", "jujutsu", "binary", "executable", "path"],
+    widensAgents: true,
+  },
+  {
     id: "sourceControl.fetchInterval",
     kind: "row",
     parent: "sourceControl.versionControl",
@@ -2156,8 +2257,19 @@ const ROWS = [
     parent: "sourceControl.reviewsAndPullRequests",
     title: "PR auto-fix default",
     about:
-      "Automatically turns on PR auto-fix for GitHub pull requests and GitLab merge requests created in Threadlines, and chooses whether auto-fix responds to failing checks only or also review comments.",
-    keywords: ["pull request", "merge request", "gitlab", "auto-fix", "checks", "ci", "comments"],
+      "Automatically turns on PR auto-fix for GitHub, GitLab, Bitbucket Cloud, and Azure DevOps pull requests created in Threadlines, and chooses whether auto-fix responds to failing checks only or also review comments.",
+    keywords: [
+      "pull request",
+      "merge request",
+      "gitlab",
+      "bitbucket",
+      "azure",
+      "azure devops",
+      "auto-fix",
+      "checks",
+      "ci",
+      "comments",
+    ],
     value: {
       kind: "choice",
       read: (settings) => settings.pullRequestAutoFixDefault,
@@ -2189,6 +2301,119 @@ const ROWS = [
       "Remove recognized AI Co-Authored-By trailers from GitHub merge and squash commits while keeping human co-authors.",
     keywords: ["co-authored-by", "attribution", "merge", "squash", "github", "trailers"],
     ...editableServerSwitch("removeAgentCreditsOnMerge"),
+  },
+  // Source Control › Agent Git rules
+  {
+    id: "sourceControl.agentGitCommits",
+    kind: "row",
+    parent: "sourceControl.agentGitRules",
+    title: "Agent commits",
+    about:
+      "Choose which run types allow agents to create or reshape commits with git commit or Jujutsu (jj) commit commands. Does not affect your own Source tab buttons.",
+    keywords: [
+      "commit",
+      "jj",
+      "jujutsu",
+      "guardrails",
+      "block",
+      "child threads",
+      "goal",
+      "scheduled",
+    ],
+    value: {
+      kind: "summary",
+      read: (settings) => formatAgentGitBlockedScopesDescription(settings.agentGitBlockCommitsIn),
+    },
+    widensAgents: true,
+  },
+  {
+    id: "sourceControl.agentGitPush",
+    kind: "row",
+    parent: "sourceControl.agentGitRules",
+    title: "Agent pushes",
+    about:
+      "Choose which run types allow agents to push with git push, jj git push, or jj gerrit upload. Does not affect your own Source tab buttons.",
+    keywords: [
+      "push",
+      "jj",
+      "jujutsu",
+      "guardrails",
+      "block",
+      "child threads",
+      "goal",
+      "scheduled",
+    ],
+    value: {
+      kind: "summary",
+      read: (settings) => formatAgentGitBlockedScopesDescription(settings.agentGitBlockPushIn),
+    },
+    widensAgents: true,
+  },
+  {
+    id: "sourceControl.agentGitPullRequests",
+    kind: "row",
+    parent: "sourceControl.agentGitRules",
+    title: "Agent pull requests",
+    about:
+      "Choose which run types allow agents to create or merge pull requests and GitLab merge requests via gh, glab, az, or tea.",
+    keywords: [
+      "pull request",
+      "merge request",
+      "gh pr create",
+      "glab mr create",
+      "tea pr create",
+      "guardrails",
+      "block",
+    ],
+    value: {
+      kind: "summary",
+      read: (settings) =>
+        formatAgentGitBlockedScopesDescription(settings.agentGitBlockPullRequestsIn),
+    },
+    widensAgents: true,
+  },
+  {
+    id: "sourceControl.agentGitForcePush",
+    kind: "row",
+    parent: "sourceControl.agentGitRules",
+    title: "Agent force-pushes",
+    about:
+      "Choose which run types allow agents to force-push or rewrite remote refs (git push --force, --force-with-lease, --mirror, +ref, or jj git push).",
+    keywords: [
+      "force push",
+      "force-with-lease",
+      "jj git push",
+      "rewrite",
+      "guardrails",
+      "block",
+      "child threads",
+      "goal",
+      "scheduled",
+    ],
+    value: {
+      kind: "summary",
+      read: (settings) => formatAgentGitBlockedScopesDescription(settings.agentGitBlockForcePushIn),
+    },
+    widensAgents: true,
+  },
+  {
+    id: "sourceControl.agentGitTrailers",
+    kind: "row",
+    parent: "sourceControl.agentGitRules",
+    title: "Block AI co-author trailers",
+    about:
+      "Stop agents from adding AI Co-Authored-By or Generated-with trailers to commits and pull requests. Pair with Strip AI co-author trailers on merge for GitHub merges.",
+    keywords: [
+      "co-authored-by",
+      "co-author",
+      "trailers",
+      "attribution",
+      "generated with",
+      "guardrails",
+      "block",
+    ],
+    value: onOff((settings) => settings.agentGitBlockAiTrailers),
+    widensAgents: true,
   },
   // Source Control › Text generation
   {

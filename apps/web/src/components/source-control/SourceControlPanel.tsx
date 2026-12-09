@@ -6,6 +6,7 @@ import {
   type GitPushNonFastForwardFailure,
   type GitStackedAction,
   type ModelSelection,
+  type ProjectId,
   PROVIDER_DISPLAY_NAMES,
   ProviderDriverKind,
   type ProviderReviewTarget,
@@ -13,6 +14,7 @@ import {
   type ScopedThreadRef,
   type VcsCommitDetailsResult,
   type VcsCommitGraphCommit,
+  type VcsDriverKind,
   type VcsHandoffDirection,
   type VcsRef,
   type VcsStashEntry,
@@ -27,6 +29,9 @@ import {
 } from "@threadlines/shared/git";
 import {
   detectSourceControlProviderFromRemoteUrl,
+  parseAzureDevOpsPullRequestUrl,
+  parseBitbucketPullRequestUrl,
+  parseGiteaPullRequestUrl,
   parseGitLabMergeRequestUrl,
   parsePullRequestUrl,
 } from "@threadlines/shared/sourceControl";
@@ -121,11 +126,16 @@ import {
   useGitStatus,
 } from "~/lib/gitStatusState";
 import { copyTextToClipboard } from "~/lib/clipboard";
+import { useSourceControlDiscovery } from "~/lib/sourceControlDiscoveryState";
 import { setThreadPullRequestAutoFix } from "~/lib/threadPullRequestCommands";
+import { JujutsuIcon } from "../ToolIcons";
 import { cn, newThreadId, randomUUID } from "~/lib/utils";
 import { useLocalStorage } from "~/hooks/useLocalStorage";
 import { useEnvironmentProviders } from "~/hooks/useEnvironmentProviders";
-import { useEnvironmentServerSetting } from "~/hooks/useEnvironmentServerSetting";
+import {
+  useEffectiveSourceControlSettings,
+  useEnvironmentServerSetting,
+} from "~/hooks/useEnvironmentServerSetting";
 import { useSettings } from "~/hooks/useSettings";
 import { useCheckoutRecovery } from "~/hooks/useCheckoutRecovery";
 import { useThreadCheckoutSelection } from "~/hooks/useThreadCheckoutSelection";
@@ -148,7 +158,11 @@ import {
 import { buildThreadRouteParams } from "~/threadRoutes";
 import { resolvePathLinkTarget } from "~/terminal-links";
 import { getVcsRefBadge, type WorktreeCleanupRow } from "~/worktreeCleanup";
-import { BranchMenuCleanupItem, WorktreeCleanupDialogBody } from "./WorktreeCleanupDialog";
+import {
+  BranchMenuCleanupItem,
+  WorktreeCleanupDialogBody,
+  type WorktreeCleanupTarget,
+} from "./WorktreeCleanupDialog";
 import { WorktreeHandoffDialog } from "./WorktreeHandoffDialog";
 import {
   CreatePullRequestDialog,
@@ -251,6 +265,7 @@ import { useRelativeTimeTick } from "../../hooks/useRelativeTimeTick";
 
 export interface SourceControlProjectTarget {
   readonly environmentId: EnvironmentId;
+  readonly projectId?: ProjectId | null | undefined;
   readonly projectCwd: string;
   readonly cwd: string;
   readonly name: string;
@@ -472,7 +487,15 @@ function workingTreeFileStatusClassName(entry: WorkingTreeSectionFile): string {
   return "border-warning/25 bg-warning/8 text-warning-foreground";
 }
 
-function buildDiscardChangesDescription(pending: PendingDiscardChanges): string {
+function buildDiscardChangesDescription(pending: PendingDiscardChanges, isJj = false): string {
+  if (isJj) {
+    const scope =
+      pending.count === 1
+        ? `Discard working-copy changes to ${pending.label}.`
+        : `Discard working-copy changes in ${pending.count} files.`;
+    const removal = pending.includesNewFiles ? " New files will be deleted." : "";
+    return `${scope}${removal} This cannot be undone.`;
+  }
   if (pending.scope === "unstaged") {
     const scope =
       pending.count === 1
@@ -529,6 +552,7 @@ function ActionButton({
 
 type CommitGraphContextAction =
   | "copy-full-sha"
+  | "copy-change-id"
   | "copy-title"
   | "copy-full-message"
   | "open-commit"
@@ -563,8 +587,13 @@ function getCommitGraphStatusRefreshKey(status: VcsStatusResult | null | undefin
   }
 
   return [
+    status.vcsKind ?? "git",
     status.refName ?? "",
     status.headSha ?? "",
+    status.jj?.changeId ?? "",
+    status.jj?.description ?? "",
+    status.jj?.isEmpty ? "1" : "0",
+    status.jj?.hasConflicts ? "1" : "0",
     status.hasPrimaryRemote ? "1" : "0",
     status.isDefaultRef ? "1" : "0",
     status.hasUpstream ? "1" : "0",
@@ -1056,6 +1085,43 @@ function CommitGraphHoverCard({
         <CommitGraphDetailRow label="Parents">
           <span className="truncate">{parentSummary}</span>
         </CommitGraphDetailRow>
+        {commit.changeId ? (
+          <CommitGraphDetailRow label="Change">
+            <span className="flex min-w-0 items-center gap-1">
+              <code className="truncate font-mono text-[10px] text-popover-foreground">
+                {commit.shortChangeId ?? commit.changeId.slice(0, 8)}
+              </code>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-xs"
+                className="size-5"
+                aria-label="Copy change id"
+                onClick={(event) => {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  onCopyCommitValue(commit.changeId!, "Change id");
+                }}
+              >
+                <CopyIcon className="size-2.5" />
+              </Button>
+            </span>
+          </CommitGraphDetailRow>
+        ) : null}
+        {commit.isWorkingCopy || commit.isImmutable || commit.isEmpty || commit.hasConflict ? (
+          <CommitGraphDetailRow label="State">
+            <span className="truncate text-popover-foreground">
+              {[
+                commit.isWorkingCopy ? "Working copy (@)" : null,
+                commit.hasConflict ? "Conflict" : null,
+                commit.isImmutable ? "Immutable" : null,
+                commit.isEmpty ? "Empty" : null,
+              ]
+                .filter((label): label is string => label !== null)
+                .join(", ")}
+            </span>
+          </CommitGraphDetailRow>
+        ) : null}
         {displayRefs.length > 0 ? (
           <CommitGraphDetailRow label="Refs">
             <span className="flex min-w-0 flex-wrap gap-1">
@@ -1184,7 +1250,9 @@ function CommitGraphRow({
 }) {
   const [hoverCardOpen, setHoverCardOpen] = useState(false);
   const displayRefs = buildCommitGraphDisplayRefs(visibleRefs, currentBranch);
-  const isCurrentBranchCommit = displayRefs.some((displayRef) => displayRef.kind === "current");
+  const isCurrentBranchCommit =
+    displayRefs.some((displayRef) => displayRef.kind === "current") ||
+    commit.isWorkingCopy === true;
   const rowRefs = takeCommitGraphRowRefs(displayRefs);
   const graphWidth = commitGraphLaneX(layout.laneCount - 1) + COMMIT_GRAPH_LEFT_PADDING;
   const detailsCardOpen = isPinned || (!isAnyCommitPinned && hoverCardOpen);
@@ -1200,7 +1268,18 @@ function CommitGraphRow({
         render={
           <button
             type="button"
-            aria-label={`Commit ${commit.shortSha}: ${commit.subject || "Untitled commit"}`}
+            aria-label={(() => {
+              if (!commit.shortChangeId) {
+                return `Commit ${commit.shortSha}: ${commit.subject || "Untitled commit"}`;
+              }
+              const markers = [
+                commit.isWorkingCopy ? "@" : null,
+                commit.hasConflict ? "conflict" : null,
+                commit.isEmpty ? "empty" : null,
+              ].filter((marker): marker is string => marker !== null);
+              const suffix = markers.length > 0 ? ` (${markers.join(", ")})` : "";
+              return `Change ${commit.shortChangeId}${suffix}: ${commit.subject || (commit.isEmpty ? "(empty)" : "Untitled commit")}`;
+            })()}
             aria-pressed={isPinned}
             data-commit-details-surface
             onClick={(event: ReactMouseEvent<HTMLButtonElement>) => {
@@ -1230,15 +1309,56 @@ function CommitGraphRow({
               highlighted={isCurrentBranchCommit}
               mergeCommit={commit.parents.length > 1}
             />
-            <span className="flex min-w-0 items-center gap-2">
+            <span
+              className={cn(
+                "flex min-w-0 items-center",
+                commit.shortChangeId ? "gap-1.5" : "gap-2",
+              )}
+            >
+              {commit.shortChangeId ? (
+                <span
+                  className={cn(
+                    "shrink-0 font-mono text-[10px] leading-none",
+                    commit.isWorkingCopy
+                      ? "font-medium text-primary-readable"
+                      : "text-muted-foreground",
+                  )}
+                >
+                  {commit.shortChangeId}
+                </span>
+              ) : null}
               <span
                 className={cn(
                   "min-w-0 flex-1 truncate text-xs leading-tight text-foreground",
                   isCurrentBranchCommit && "font-medium",
+                  commit.isEmpty && !commit.subject && "text-muted-foreground",
                 )}
               >
-                {commit.subject || "Untitled commit"}
+                {commit.subject || (commit.isEmpty ? "(empty)" : "Untitled commit")}
               </span>
+              {commit.isWorkingCopy ? (
+                <span
+                  aria-hidden="true"
+                  className="shrink-0 font-mono text-[10px] font-semibold leading-none text-primary-readable"
+                >
+                  @
+                </span>
+              ) : null}
+              {commit.hasConflict ? (
+                <span
+                  aria-hidden="true"
+                  className="shrink-0 font-mono text-[10px] font-medium leading-none text-destructive-foreground"
+                >
+                  conflict
+                </span>
+              ) : commit.isEmpty && commit.subject ? (
+                <span
+                  aria-hidden="true"
+                  className="shrink-0 font-mono text-[10px] leading-none text-muted-foreground"
+                >
+                  empty
+                </span>
+              ) : null}
               {rowRefs.rendered.length > 0 ? (
                 // Chips yield to the subject: the cap reserves 4rem (plus the
                 // 0.5rem gap) of title width before chips start truncating.
@@ -1457,23 +1577,24 @@ function getBranchActionDisabledReason(input: {
   if (input.repositorySafetyReason) {
     return input.repositorySafetyReason;
   }
+  const isJj = input.status?.vcsKind === "jj";
   if (input.isBusy) {
-    return "Git action in progress.";
+    return isJj ? "Source control action in progress." : "Git action in progress.";
   }
   if (!input.status?.isRepo) {
     return "No Git repository.";
   }
   if (input.action === "switch") {
-    if (input.status.hasWorkingTreeChanges && input.allowDirtyCheckoutExit !== true) {
+    if (!isJj && input.status.hasWorkingTreeChanges && input.allowDirtyCheckoutExit !== true) {
       return "Commit or stash changes before switching branches.";
     }
   }
   if (input.action === "merge") {
     if (input.status.refName === null) {
-      return "Detached HEAD.";
+      return isJj ? "No active bookmark." : "Detached HEAD.";
     }
     if (input.status.hasWorkingTreeChanges) {
-      return "Commit or stash changes before merging.";
+      return isJj ? "Commit changes before merging." : "Commit or stash changes before merging.";
     }
   }
   return null;
@@ -1507,6 +1628,13 @@ function SourceControlBranchMenu({
   const activeThread = useStore(
     useMemo(() => createThreadCheckoutSelectorByRef(activeThreadRef), [activeThreadRef]),
   );
+  const resolvedTarget = useMemo(
+    () =>
+      target.projectId != null || !activeThread?.projectId
+        ? target
+        : { ...target, projectId: activeThread.projectId },
+    [activeThread?.projectId, target],
+  );
   const activeThreadSession = activeThread?.session ?? null;
   const selectServerThreadCheckout = useThreadCheckoutSelection({
     threadRef: activeThread ? activeThreadRef : null,
@@ -1520,12 +1648,29 @@ function SourceControlBranchMenu({
   const [createBranchName, setCreateBranchName] = useState("");
   const [menuOpen, setMenuOpen] = useState(false);
   // Held in the panel, not the menu: opening the dialog closes the menu, which
-  // would unmount a dialog rendered inside it.
-  const [cleanupOpen, setCleanupOpen] = useState(false);
+  // would unmount a dialog rendered inside it. Pin the target for the lifetime
+  // of an open dialog so switching threads mid-batch never remounts or swaps
+  // targets under a running deletion loop.
+  const [cleanupSession, setCleanupSession] = useState<{
+    readonly key: string;
+    readonly target: WorktreeCleanupTarget;
+    readonly projectName: string;
+    readonly defaultBranchName: string | null;
+  } | null>(null);
   const cleanupBusyRef = useRef(false);
   const handleCleanupBusyChange = useCallback((busy: boolean) => {
     cleanupBusyRef.current = busy;
   }, []);
+  useEffect(() => {
+    setCleanupSession((current) =>
+      current === null ||
+      cleanupBusyRef.current ||
+      (current.target.environmentId === resolvedTarget.environmentId &&
+        current.target.projectCwd === resolvedTarget.projectCwd)
+        ? current
+        : null,
+    );
+  }, [resolvedTarget.environmentId, resolvedTarget.projectCwd]);
   const [handoffDirection, setHandoffDirection] = useState<VcsHandoffDirection | null>(null);
   const supportsWorktreeHandoff = useConnectedComputerCapability(
     target.environmentId,
@@ -1606,6 +1751,7 @@ function SourceControlBranchMenu({
   const { isMadeElsewhere } = useWorktreesMadeElsewhere({
     environmentId: target.environmentId,
     cwd: target.projectCwd,
+    enabled: repositorySafetyReason === null,
   });
   const syncActiveThreadBranch = useCallback(
     (branch: string | null, worktreePath: string | null = target.worktreePath) => {
@@ -1675,12 +1821,13 @@ function SourceControlBranchMenu({
         );
         return;
       }
-      setCleanupOpen(false);
+      setCleanupSession(null);
       applyCheckoutSwitch(row.refName, row.path);
     },
     [applyCheckoutSwitch],
   );
 
+  const isJj = status?.vcsKind === "jj";
   const executeSwitchRef = useCallback(
     (ref: VcsRef) => {
       const selectionTarget = resolveBranchSelectionTarget({
@@ -1692,24 +1839,44 @@ function SourceControlBranchMenu({
         applyCheckoutSwitch(ref.name, selectionTarget.nextWorktreePath);
         return;
       }
+      const previousChangeId =
+        isJj && status?.hasWorkingTreeChanges ? (status.jj?.shortChangeId ?? null) : null;
       const promise = checkoutMutation
         .mutateAsync({ cwd: selectionTarget.checkoutCwd, refName: ref.name })
         .then((result) => {
           const nextBranch = result.refName ?? ref.name;
           applyCheckoutSwitch(nextBranch, selectionTarget.nextWorktreePath);
+          if (previousChangeId) {
+            toastManager.add(
+              stackedThreadToast({
+                type: "info",
+                title: `Switched to ${nextBranch}`,
+                description: `Your previous edits remain on change ${previousChangeId}.`,
+              }),
+            );
+          }
           return nextBranch;
         });
       // The branch picker shows the switch; only a failure needs a notice.
       void promise.then(refreshPanel, (error: unknown) => {
         toastManager.add(
           failureNotice({
-            title: "Couldn't switch branch",
+            title: isJj ? "Couldn't switch bookmark" : "Couldn't switch branch",
             reason: toGitActionErrorMessage(error),
           }),
         );
       });
     },
-    [applyCheckoutSwitch, checkoutMutation, refreshPanel, target.projectCwd, target.worktreePath],
+    [
+      applyCheckoutSwitch,
+      checkoutMutation,
+      isJj,
+      refreshPanel,
+      status?.hasWorkingTreeChanges,
+      status?.jj?.shortChangeId,
+      target.projectCwd,
+      target.worktreePath,
+    ],
   );
 
   /**
@@ -1738,7 +1905,7 @@ function SourceControlBranchMenu({
         notifyRepositorySafetyBlocked(repositorySafetyReason);
         return;
       }
-      if (!selectionTarget.reuseExistingWorktree && status?.hasWorkingTreeChanges) {
+      if (!selectionTarget.reuseExistingWorktree && !isJj && status?.hasWorkingTreeChanges) {
         notifyRepositorySafetyBlocked("Commit or stash changes before switching branches.");
         return;
       }
@@ -1756,6 +1923,7 @@ function SourceControlBranchMenu({
       executeSwitchRef,
       notifyRepositorySafetyBlocked,
       repositorySafetyReason,
+      isJj,
       status?.hasWorkingTreeChanges,
       target.projectCwd,
       target.worktreePath,
@@ -1781,7 +1949,7 @@ function SourceControlBranchMenu({
     void promise.then(refreshPanel, (error: unknown) => {
       toastManager.add(
         failureNotice({
-          title: "Couldn't create the branch",
+          title: isJj ? "Couldn't create the bookmark" : "Couldn't create the branch",
           reason: toGitActionErrorMessage(error),
         }),
       );
@@ -1789,6 +1957,7 @@ function SourceControlBranchMenu({
   }, [
     createBranchMutation,
     createBranchName,
+    isJj,
     notifyRepositorySafetyBlocked,
     refreshPanel,
     repositorySafetyReason,
@@ -1851,7 +2020,13 @@ function SourceControlBranchMenu({
           <MenuTrigger
             render={
               <Button
-                aria-label={currentBranch ? `Branch: ${currentBranch}` : "Select branch"}
+                aria-label={
+                  currentBranch
+                    ? `${isJj ? "Bookmark" : "Branch"}: ${currentBranch}`
+                    : isJj
+                      ? "Select bookmark"
+                      : "Select branch"
+                }
                 type="button"
                 variant="outline"
                 size="xs"
@@ -1862,16 +2037,20 @@ function SourceControlBranchMenu({
           >
             <span className="flex min-w-0 items-center gap-1.5">
               <GitBranchIcon className="size-3 shrink-0" />
-              <span className="truncate">{currentBranch ?? "Select branch"}</span>
+              <span className="truncate">
+                {currentBranch ?? (isJj ? "Select bookmark" : "Select branch")}
+              </span>
             </span>
             <DropdownChevron solid />
           </MenuTrigger>
           <MenuPopup align="start" side="top" className="w-72">
             <MenuGroup>
-              <MenuGroupLabel>Branch</MenuGroupLabel>
+              <MenuGroupLabel>{isJj ? "Bookmark" : "Branch"}</MenuGroupLabel>
               <MenuItem disabled>
                 <GitBranchIcon className="size-3.5" />
-                <span className="min-w-0 truncate">{currentBranch ?? "Detached HEAD"}</span>
+                <span className="min-w-0 truncate">
+                  {currentBranch ?? (isJj ? "No active bookmark" : "Detached HEAD")}
+                </span>
               </MenuItem>
             </MenuGroup>
             <MenuSeparator />
@@ -1880,7 +2059,7 @@ function SourceControlBranchMenu({
               onClick={() => setCreateBranchOpen(true)}
             >
               <PlusIcon className="size-3.5" />
-              <span>Create branch...</span>
+              <span>{isJj ? "Create bookmark..." : "Create branch..."}</span>
             </MenuItem>
             <MenuSub>
               <MenuSubTrigger>
@@ -1894,7 +2073,9 @@ function SourceControlBranchMenu({
                   </MenuItem>
                 ) : switchRefs.length === 0 ? (
                   <MenuItem disabled>
-                    <span className="min-w-0 text-muted-foreground">No branches found.</span>
+                    <span className="min-w-0 text-muted-foreground">
+                      {isJj ? "No bookmarks found." : "No branches found."}
+                    </span>
                   </MenuItem>
                 ) : (
                   switchRefs.map((ref) => (
@@ -1925,7 +2106,9 @@ function SourceControlBranchMenu({
                   </MenuItem>
                 ) : mergeRefs.length === 0 ? (
                   <MenuItem disabled>
-                    <span className="min-w-0 text-muted-foreground">No other branches found.</span>
+                    <span className="min-w-0 text-muted-foreground">
+                      {isJj ? "No other bookmarks found." : "No other branches found."}
+                    </span>
                   </MenuItem>
                 ) : (
                   mergeRefs.map((ref) => (
@@ -1936,7 +2119,7 @@ function SourceControlBranchMenu({
                 )}
               </MenuSubPopup>
             </MenuSub>
-            {supportsWorktreeHandoff ? (
+            {supportsWorktreeHandoff && !isJj ? (
               isWorktreeCheckout ? (
                 <MenuItem
                   disabled={
@@ -1958,7 +2141,22 @@ function SourceControlBranchMenu({
               )
             ) : null}
             {menuOpen ? (
-              <BranchMenuCleanupItem target={target} onOpen={() => setCleanupOpen(true)} />
+              <BranchMenuCleanupItem
+                target={resolvedTarget}
+                disabledReason={repositorySafetyReason}
+                onOpen={() => {
+                  if (repositorySafetyReason !== null) {
+                    notifyRepositorySafetyBlocked(repositorySafetyReason);
+                    return;
+                  }
+                  setCleanupSession({
+                    key: `${resolvedTarget.environmentId}:${resolvedTarget.projectCwd}`,
+                    target: resolvedTarget,
+                    projectName: resolvedTarget.name,
+                    defaultBranchName,
+                  });
+                }}
+              />
             ) : null}
           </MenuPopup>
         </Menu>
@@ -1973,7 +2171,7 @@ function SourceControlBranchMenu({
             }
           }}
           direction={handoffDirection}
-          target={target}
+          target={resolvedTarget}
           currentBranch={currentBranch}
           changedFileCount={changedFileCount}
           canSwitchThread={Boolean(activeThreadRef || onActiveBranchChange)}
@@ -1983,23 +2181,32 @@ function SourceControlBranchMenu({
       ) : null}
 
       <AlertDialog
-        open={cleanupOpen}
+        open={cleanupSession !== null}
         onOpenChange={(nextOpen) => {
           if (!nextOpen && cleanupBusyRef.current) {
             return;
           }
-          setCleanupOpen(nextOpen);
+          if (!nextOpen) {
+            setCleanupSession(null);
+          }
         }}
       >
         <AlertDialogPopup className="max-w-lg">
-          {cleanupOpen ? (
+          {cleanupSession !== null ? (
             <WorktreeCleanupDialogBody
-              defaultBranchName={defaultBranchName}
+              key={cleanupSession.key}
+              defaultBranchName={cleanupSession.defaultBranchName}
               onBusyChange={handleCleanupBusyChange}
-              onDone={() => setCleanupOpen(false)}
-              onSwitchCheckout={activeThreadRef ? switchCheckoutToWorktree : undefined}
-              projectName={target.name}
-              target={target}
+              onDone={() => setCleanupSession(null)}
+              onSwitchCheckout={
+                activeThreadRef &&
+                cleanupSession.target.environmentId === resolvedTarget.environmentId &&
+                cleanupSession.target.projectCwd === resolvedTarget.projectCwd
+                  ? switchCheckoutToWorktree
+                  : undefined
+              }
+              projectName={cleanupSession.projectName}
+              target={cleanupSession.target}
             />
           ) : null}
         </AlertDialogPopup>
@@ -2015,11 +2222,15 @@ function SourceControlBranchMenu({
       >
         <AlertDialogPopup className="max-w-md">
           <AlertDialogHeader>
-            <AlertDialogTitle>Switch branch while the agent is working?</AlertDialogTitle>
+            <AlertDialogTitle>
+              {isJj
+                ? "Switch bookmark while the agent is working?"
+                : "Switch branch while the agent is working?"}
+            </AlertDialogTitle>
             <AlertDialogDescription>
               Switching to{" "}
               <span className="font-mono">
-                {pendingWorkingTreeSwitchRef?.name ?? "this branch"}
+                {pendingWorkingTreeSwitchRef?.name ?? (isJj ? "this bookmark" : "this branch")}
               </span>{" "}
               changes the files in this checkout. The agent is running a turn here and will see the
               new files mid-task.
@@ -2052,11 +2263,11 @@ function SourceControlBranchMenu({
       >
         <DialogPopup className="max-w-md">
           <DialogHeader>
-            <DialogTitle>Merge branch?</DialogTitle>
+            <DialogTitle>{isJj ? "Merge bookmark?" : "Merge branch?"}</DialogTitle>
             <DialogDescription>
-              Merge {pendingMergeRef?.name ?? "this branch"} into{" "}
-              {currentBranch ?? "the current branch"} locally. Your working tree must stay clean
-              before the merge starts.
+              Merge {pendingMergeRef?.name ?? (isJj ? "this bookmark" : "this branch")} into{" "}
+              {currentBranch ?? (isJj ? "the current bookmark" : "the current branch")} locally.
+              Your working tree must stay clean before the merge starts.
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
@@ -2091,10 +2302,10 @@ function SourceControlBranchMenu({
             }}
           >
             <DialogHeader>
-              <DialogTitle>Create branch</DialogTitle>
+              <DialogTitle>{isJj ? "Create bookmark" : "Create branch"}</DialogTitle>
               <DialogDescription>
-                Create a new branch from {currentBranch ?? "the current ref"} and switch this thread
-                to it.
+                Create a new {isJj ? "bookmark" : "branch"} from{" "}
+                {currentBranch ?? "the current ref"} and switch this thread to it.
               </DialogDescription>
             </DialogHeader>
             <Input
@@ -2131,6 +2342,102 @@ function SourceControlBranchMenu({
         </DialogPopup>
       </Dialog>
     </>
+  );
+}
+
+function NoRepoInitCardBody({
+  jjAvailable,
+  isPending,
+  onInitialize,
+}: {
+  readonly jjAvailable: boolean;
+  readonly isPending: boolean;
+  readonly onInitialize: (kind: VcsDriverKind) => void;
+}) {
+  return (
+    <section className="mb-3 rounded-md border border-border/70 bg-background/40 px-3 py-3 text-xs">
+      <p className="font-medium text-foreground">
+        {jjAvailable ? "No repository" : "No Git repository"}
+      </p>
+      <p className="mt-1 text-muted-foreground">
+        {jjAvailable
+          ? "Initialize Git or Jujutsu for this project to enable commits, push, and pull requests."
+          : "Initialize Git for this project to enable commits, push, and pull requests."}
+      </p>
+      <div className="mt-3 flex flex-wrap items-center gap-1.5">
+        <Button
+          type="button"
+          variant="outline"
+          size="xs"
+          disabled={isPending}
+          onClick={() => onInitialize("git")}
+        >
+          <GitCommitIcon className="size-3" />
+          {isPending ? "Initializing" : "Initialize Git"}
+        </Button>
+        {jjAvailable ? (
+          <Button
+            type="button"
+            variant="outline"
+            size="xs"
+            disabled={isPending}
+            onClick={() => onInitialize("jj")}
+          >
+            <JujutsuIcon className="size-3" />
+            {isPending ? "Initializing" : "Initialize Jujutsu"}
+          </Button>
+        ) : null}
+      </div>
+    </section>
+  );
+}
+
+function NoRepoInitCardWithJujutsuProbe({
+  environmentId,
+  isPending,
+  onInitialize,
+}: {
+  readonly environmentId: EnvironmentId | null;
+  readonly isPending: boolean;
+  readonly onInitialize: (kind: VcsDriverKind) => void;
+}) {
+  const discovery = useSourceControlDiscovery({ environmentId });
+  const jjAvailable =
+    discovery.data?.versionControlSystems.some(
+      (item) => item.kind === "jj" && item.implemented && item.status === "available",
+    ) ?? false;
+
+  return (
+    <NoRepoInitCardBody
+      jjAvailable={jjAvailable}
+      isPending={isPending}
+      onInitialize={onInitialize}
+    />
+  );
+}
+
+function NoRepoInitCard({
+  environmentId,
+  supportsVcsJujutsu,
+  isPending,
+  onInitialize,
+}: {
+  readonly environmentId: EnvironmentId | null;
+  readonly supportsVcsJujutsu: boolean;
+  readonly isPending: boolean;
+  readonly onInitialize: (kind: VcsDriverKind) => void;
+}) {
+  if (!supportsVcsJujutsu) {
+    return (
+      <NoRepoInitCardBody jjAvailable={false} isPending={isPending} onInitialize={onInitialize} />
+    );
+  }
+  return (
+    <NoRepoInitCardWithJujutsuProbe
+      environmentId={environmentId}
+      isPending={isPending}
+      onInitialize={onInitialize}
+    />
   );
 }
 
@@ -2237,22 +2544,23 @@ export function SourceControlPanel({
     environmentId,
     "gitLabPullRequestAutomation",
   );
-  const defaultCommitAction = useEnvironmentServerSetting(
+  const supportsBitbucketPullRequestAutomation = useConnectedComputerCapability(
     environmentId,
-    "sourceControlDefaultCommitAction",
+    "bitbucketPullRequestAutomation",
   );
-  const defaultBranchPushPolicy = useEnvironmentServerSetting(
+  const supportsAzureDevOpsPullRequestAutomation = useConnectedComputerCapability(
     environmentId,
-    "sourceControlDefaultBranchPushPolicy",
+    "azureDevOpsPullRequestAutomation",
   );
-  const preferredReviewModelSelection = useEnvironmentServerSetting(
+  const supportsGiteaPullRequestAutomation = useConnectedComputerCapability(
     environmentId,
-    "sourceControlReviewModelSelection",
+    "giteaPullRequestAutomation",
   );
-  const pullRequestAutoFixDefault = useEnvironmentServerSetting(
+  const supportsProjectSourceControlOverrides = useConnectedComputerCapability(
     environmentId,
-    "pullRequestAutoFixDefault",
+    "sourceControlProjectOverrides",
   );
+  const supportsVcsJujutsu = useConnectedComputerCapability(environmentId, "vcsJujutsu");
 
   useEffect(() => {
     setStashDialogMode(null);
@@ -2275,6 +2583,25 @@ export function SourceControlPanel({
   const reviewDraftSession = useComposerDraftStore((store) =>
     activeThreadRef ? store.getDraftSessionByRef(activeThreadRef) : null,
   );
+  const effectiveProjectId =
+    target?.projectId ?? reviewThread?.projectId ?? reviewDraftSession?.projectId ?? null;
+  const branchMenuTarget = useMemo(
+    () =>
+      !target || target.projectId != null || !effectiveProjectId
+        ? target
+        : { ...target, projectId: effectiveProjectId },
+    [effectiveProjectId, target],
+  );
+  const rpcProjectId =
+    supportsProjectSourceControlOverrides && effectiveProjectId ? effectiveProjectId : undefined;
+  const effectiveSourceControlSettings = useEffectiveSourceControlSettings(
+    environmentId,
+    effectiveProjectId,
+  );
+  const defaultCommitAction = effectiveSourceControlSettings.defaultCommitAction;
+  const defaultBranchPushPolicy = effectiveSourceControlSettings.defaultBranchPushPolicy;
+  const preferredReviewModelSelection = effectiveSourceControlSettings.reviewModelSelection;
+  const pullRequestAutoFixDefault = effectiveSourceControlSettings.pullRequestAutoFixDefault;
   const reviewComposerDraft = useComposerDraftStore(
     useShallow((store) => {
       const draft = activeThreadRef ? store.getComposerDraft(activeThreadRef) : null;
@@ -2373,11 +2700,13 @@ export function SourceControlPanel({
   // render model while its API is absent, otherwise that stale `isRepo` value
   // enables graph, stash, and branch queries against a missing connection.
   const status = environmentApiAvailable ? gitStatus.data : null;
+  const isJj = status?.vcsKind === "jj";
   // A deleted checkout reaches this panel as a status with no repository, which
   // used to read as "not a repo yet" and offered to initialize one. The same
   // hook the composer notice uses tells the two apart and carries the actions.
   const checkoutRecoveryView = useCheckoutRecovery({
     environmentId,
+    projectId: effectiveProjectId,
     threadId: activeThreadRef?.threadId ?? null,
     cwd,
     projectCwd: target?.projectCwd ?? reviewProject?.cwd ?? null,
@@ -2562,6 +2891,7 @@ export function SourceControlPanel({
     gitRunStackedActionMutationOptions({
       environmentId,
       cwd,
+      projectId: rpcProjectId,
       queryClient,
     }),
   );
@@ -2569,6 +2899,7 @@ export function SourceControlPanel({
     gitGenerateCommitMessageMutationOptions({
       environmentId,
       cwd,
+      projectId: rpcProjectId,
     }),
   );
   const inspectForcePushMutation = useMutation(
@@ -2589,7 +2920,7 @@ export function SourceControlPanel({
     gitStashesQueryOptions({
       environmentId,
       cwd,
-      enabled: Boolean(status?.isRepo),
+      enabled: Boolean(status?.isRepo) && !isJj,
     }),
   );
   const createStashMutation = useMutation(
@@ -2800,9 +3131,13 @@ export function SourceControlPanel({
     effectivePushBehindCount > 0,
   );
   const forcePushMenuDisabledReason = isGitActionRunning
-    ? "Git action in progress."
+    ? isJj
+      ? "Source control action in progress."
+      : "Git action in progress."
     : status?.hasWorkingTreeChanges
-      ? "Commit or stash changes first."
+      ? isJj
+        ? "Commit changes first."
+        : "Commit or stash changes first."
       : repositorySafetyReason;
   const primaryCommitDisabledReason = generateCommitMessageMutation.isPending
     ? "Commit message generation in progress."
@@ -2812,7 +3147,9 @@ export function SourceControlPanel({
     : commitAndPushDisabledReason;
   const changeRequestDisabledReason = openPullRequest
     ? isGitActionRunning
-      ? "Git action in progress."
+      ? isJj
+        ? "Source control action in progress."
+        : "Git action in progress."
       : null
     : prDisabledReason;
   const pendingDefaultBranchActionCopy = pendingDefaultBranchAction
@@ -3075,11 +3412,19 @@ export function SourceControlPanel({
           const providerKind = status?.sourceControlProvider?.kind;
           const isAutoFixSupportedProvider =
             providerKind === "github" ||
-            (providerKind === "gitlab" && supportsGitLabPullRequestAutomation);
+            (providerKind === "gitlab" && supportsGitLabPullRequestAutomation) ||
+            (providerKind === "bitbucket" && supportsBitbucketPullRequestAutomation) ||
+            (providerKind === "azure-devops" && supportsAzureDevOpsPullRequestAutomation) ||
+            (providerKind === "gitea" && supportsGiteaPullRequestAutomation);
           const isAutoFixSupportedUrl = (candidateUrl: string): boolean =>
             parsePullRequestUrl(candidateUrl) !== null ||
             (supportsGitLabPullRequestAutomation &&
-              parseGitLabMergeRequestUrl(candidateUrl) !== null);
+              parseGitLabMergeRequestUrl(candidateUrl) !== null) ||
+            (supportsBitbucketPullRequestAutomation &&
+              parseBitbucketPullRequestUrl(candidateUrl) !== null) ||
+            (supportsAzureDevOpsPullRequestAutomation &&
+              parseAzureDevOpsPullRequestUrl(candidateUrl) !== null) ||
+            (supportsGiteaPullRequestAutomation && parseGiteaPullRequestUrl(candidateUrl) !== null);
           const expectedPrBranch =
             result.branch.status === "created" ? (result.branch.name ?? null) : previousBranch;
           if (!activePanelThread) {
@@ -3236,7 +3581,11 @@ export function SourceControlPanel({
       status?.pushRef,
       status?.refName,
       status?.sourceControlProvider?.kind,
+      supportsAzureDevOpsPullRequestAutomation,
+      supportsBitbucketPullRequestAutomation,
       supportsGitCommitNoVerify,
+      supportsGiteaPullRequestAutomation,
+      supportsGitLabPullRequestAutomation,
       supportsGitPushForceWithLease,
       supportsPullRequestSwitchesByNumber,
       target?.worktreePath,
@@ -3557,23 +3906,27 @@ export function SourceControlPanel({
     );
   }, [dropStashMutation, pendingDropStash, refreshPanel, threadToastData]);
 
-  const initializeRepository = useCallback(() => {
-    const promise = initMutation.mutateAsync();
-    void toastManager.promise(promise, {
-      loading: { title: "Initializing Git...", data: threadToastData },
-      success: {
-        title: "Git initialized",
-        data: threadToastData,
-      },
-      error: (error) =>
-        failureNotice({
-          title: "Couldn't initialize Git",
-          error,
-          ...(threadToastData ? { data: threadToastData } : {}),
-        }),
-    });
-    void promise.then(refreshPanel, () => undefined);
-  }, [initMutation, refreshPanel, threadToastData]);
+  const initializeRepository = useCallback(
+    (kind: VcsDriverKind = "git") => {
+      const label = kind === "jj" ? "Jujutsu" : "Git";
+      const promise = initMutation.mutateAsync(kind === "jj" ? "jj" : undefined);
+      void toastManager.promise(promise, {
+        loading: { title: `Initializing ${label}...`, data: threadToastData },
+        success: {
+          title: `${label} initialized`,
+          data: threadToastData,
+        },
+        error: (error) =>
+          failureNotice({
+            title: `Couldn't initialize ${label}`,
+            error,
+            ...(threadToastData ? { data: threadToastData } : {}),
+          }),
+      });
+      void promise.then(refreshPanel, () => undefined);
+    },
+    [initMutation, refreshPanel, threadToastData],
+  );
 
   const runStageChanges = useCallback(
     (filePaths: string[]) => {
@@ -4157,6 +4510,11 @@ export function SourceControlPanel({
       const clicked = await api.contextMenu.show<CommitGraphContextAction>(
         [
           { id: "copy-full-sha", label: "Copy commit id" },
+          ...(commit.changeId
+            ? ([
+                { id: "copy-change-id", label: "Copy change id" },
+              ] satisfies readonly ContextMenuItem<CommitGraphContextAction>[])
+            : []),
           { id: "copy-title", label: "Copy title" },
           { id: "copy-full-message", label: "Copy full message" },
           ...(canOpenCommitUrl
@@ -4186,14 +4544,18 @@ export function SourceControlPanel({
                 },
               ] satisfies readonly ContextMenuItem<CommitGraphContextAction>[])
             : []),
-          {
-            id: "create-tag",
-            label: "Create tag...",
-            disabled: createTagMutation.isPending || isParentRepositoryConfirmationRequired,
-          },
+          ...(!isJj
+            ? ([
+                {
+                  id: "create-tag",
+                  label: "Create tag...",
+                  disabled: createTagMutation.isPending || isParentRepositoryConfirmationRequired,
+                },
+              ] satisfies readonly ContextMenuItem<CommitGraphContextAction>[])
+            : []),
           ...deletableBranches.map((branchName) => ({
             id: `delete-branch:${branchName}` as const,
-            label: `Delete branch '${branchName}'...`,
+            label: isJj ? `Delete bookmark '${branchName}'...` : `Delete branch '${branchName}'...`,
             disabled:
               !environmentId ||
               !cwd ||
@@ -4206,6 +4568,10 @@ export function SourceControlPanel({
 
       if (clicked === "copy-full-sha") {
         void copyCommitValue(commit.sha, "Commit id");
+        return;
+      }
+      if (clicked === "copy-change-id" && commit.changeId) {
+        void copyCommitValue(commit.changeId, "Change id");
         return;
       }
       if (clicked === "copy-title") {
@@ -4251,6 +4617,7 @@ export function SourceControlPanel({
       deleteBranchMutation.isPending,
       environmentId,
       hasKnownHostingProvider,
+      isJj,
       isParentRepositoryConfirmationRequired,
       openCreateTagDialog,
       openCommitUrl,
@@ -4532,27 +4899,31 @@ export function SourceControlPanel({
                   {repositorySafetyReason ?? "Discard changes"}
                 </TooltipPopup>
               </Tooltip>
-              <Tooltip>
-                <TooltipTrigger
-                  render={
-                    <Button
-                      type="button"
-                      aria-label={`Stage changes to ${entry.path}`}
-                      variant="ghost"
-                      size="icon-xs"
-                      className={cn(
-                        CHANGED_FILE_ROW_ACTION_BUTTON_CLASS_NAME,
-                        "hover:text-foreground",
-                      )}
-                      disabled={isSourceControlMutationDisabled}
-                      onClick={() => stageFileChanges(entry)}
-                    />
-                  }
-                >
-                  <PlusIcon className="size-3" />
-                </TooltipTrigger>
-                <TooltipPopup side="top">{repositorySafetyReason ?? "Stage changes"}</TooltipPopup>
-              </Tooltip>
+              {!isJj ? (
+                <Tooltip>
+                  <TooltipTrigger
+                    render={
+                      <Button
+                        type="button"
+                        aria-label={`Stage changes to ${entry.path}`}
+                        variant="ghost"
+                        size="icon-xs"
+                        className={cn(
+                          CHANGED_FILE_ROW_ACTION_BUTTON_CLASS_NAME,
+                          "hover:text-foreground",
+                        )}
+                        disabled={isSourceControlMutationDisabled}
+                        onClick={() => stageFileChanges(entry)}
+                      />
+                    }
+                  >
+                    <PlusIcon className="size-3" />
+                  </TooltipTrigger>
+                  <TooltipPopup side="top">
+                    {repositorySafetyReason ?? "Stage changes"}
+                  </TooltipPopup>
+                </Tooltip>
+              ) : null}
             </>
           ) : (
             <Tooltip>
@@ -4736,7 +5107,35 @@ export function SourceControlPanel({
         </TooltipWrapper>
       ) : null}
       {sourceControlLinks ? <SourceControlLinksMenu links={sourceControlLinks} /> : null}
-      {status?.refName ? (
+      {isJj && status?.jj ? (
+        <TooltipWrapper
+          tooltip={[
+            status.refName ? `Bookmark: ${status.refName}` : "No active bookmark",
+            `Change: ${status.jj.shortChangeId}`,
+            status.jj.hasConflicts ? "Conflicts in working copy" : null,
+          ]
+            .filter((part): part is string => part !== null)
+            .join(" · ")}
+        >
+          <span
+            className="inline-flex min-w-0 max-w-[45%] items-center gap-1 font-mono text-[10px] leading-none text-muted-foreground"
+            data-source-control-branch-chip="true"
+            data-source-control-vcs="jj"
+          >
+            <JujutsuIcon className="size-3 shrink-0 opacity-75" aria-hidden />
+            <span className="min-w-0 truncate">{status.refName ?? status.jj.shortChangeId}</span>
+            {status.refName ? (
+              <span className="shrink-0 text-muted-foreground">{status.jj.shortChangeId}</span>
+            ) : null}
+            {status.jj.hasConflicts ? (
+              <TriangleAlertIcon
+                className="size-3 shrink-0 text-destructive-foreground"
+                aria-label="Working copy has conflicts"
+              />
+            ) : null}
+          </span>
+        </TooltipWrapper>
+      ) : status?.refName ? (
         <TooltipWrapper tooltip={`Branch: ${status.refName}`}>
           {/* Which branch, in the same voice as the left sidebar's version text:
               mono, muted, no fill. It is a fact about the header, not a control
@@ -4831,7 +5230,7 @@ export function SourceControlPanel({
                       variant="ghost"
                       size="xs"
                       disabled={initMutation.isPending}
-                      onClick={initializeRepository}
+                      onClick={() => initializeRepository("git")}
                     >
                       {initMutation.isPending ? "Initializing" : "Initialize here"}
                     </Button>
@@ -4905,23 +5304,12 @@ export function SourceControlPanel({
             `git init` there would recreate the directory as an unrelated empty
             repository and quietly strand the thread's real work. */}
         {status?.isRepo === false && !checkoutRecoveryView.recovery ? (
-          <section className="mb-3 rounded-md border border-border/70 bg-background/40 px-3 py-3 text-xs">
-            <p className="font-medium text-foreground">No Git repository</p>
-            <p className="mt-1 text-muted-foreground/70">
-              Initialize Git for this project to enable commits, push, and pull requests.
-            </p>
-            <Button
-              type="button"
-              variant="outline"
-              size="xs"
-              className="mt-3"
-              disabled={initMutation.isPending}
-              onClick={initializeRepository}
-            >
-              <GitCommitIcon className="size-3" />
-              {initMutation.isPending ? "Initializing" : "Initialize Git"}
-            </Button>
-          </section>
+          <NoRepoInitCard
+            environmentId={environmentId}
+            supportsVcsJujutsu={supportsVcsJujutsu}
+            isPending={initMutation.isPending}
+            onInitialize={initializeRepository}
+          />
         ) : null}
         <section
           ref={changesSectionRef}
@@ -5023,38 +5411,40 @@ export function SourceControlPanel({
             </div>
           ) : (
             <div className="min-h-0 flex-1 overflow-y-auto rounded-md border border-border/70 bg-background/35 recess">
-              {renderWorkingTreeChangeSection({
-                title: "Staged Changes",
-                entries: stagedChangeFiles,
-                tree: stagedChangeFileTree,
-                actions: (
-                  <Tooltip>
-                    <TooltipTrigger
-                      render={
-                        <Button
-                          type="button"
-                          aria-label="Unstage all changes"
-                          variant="ghost"
-                          size="icon-xs"
-                          className="text-muted-foreground/70 hover:text-foreground"
-                          disabled={
-                            stagedChangeFiles.length === 0 || isSourceControlMutationDisabled
+              {!isJj
+                ? renderWorkingTreeChangeSection({
+                    title: "Staged Changes",
+                    entries: stagedChangeFiles,
+                    tree: stagedChangeFileTree,
+                    actions: (
+                      <Tooltip>
+                        <TooltipTrigger
+                          render={
+                            <Button
+                              type="button"
+                              aria-label="Unstage all changes"
+                              variant="ghost"
+                              size="icon-xs"
+                              className="text-muted-foreground/70 hover:text-foreground"
+                              disabled={
+                                stagedChangeFiles.length === 0 || isSourceControlMutationDisabled
+                              }
+                              onClick={unstageAllStagedChanges}
+                            />
                           }
-                          onClick={unstageAllStagedChanges}
-                        />
-                      }
-                    >
-                      <MinusIcon className="size-3.5" />
-                    </TooltipTrigger>
-                    <TooltipPopup side="top">Unstage all changes</TooltipPopup>
-                  </Tooltip>
-                ),
-              })}
+                        >
+                          <MinusIcon className="size-3.5" />
+                        </TooltipTrigger>
+                        <TooltipPopup side="top">Unstage all changes</TooltipPopup>
+                      </Tooltip>
+                    ),
+                  })
+                : null}
               {renderWorkingTreeChangeSection({
                 title: "Changes",
                 entries: unstagedChangeFiles,
                 tree: unstagedChangeFileTree,
-                ...(stagedChangeFiles.length > 0
+                ...(!isJj && stagedChangeFiles.length > 0
                   ? { emptyMessage: "No unstaged working tree changes" }
                   : {}),
                 actions: (
@@ -5079,26 +5469,28 @@ export function SourceControlPanel({
                       </TooltipTrigger>
                       <TooltipPopup side="top">Discard all changes</TooltipPopup>
                     </Tooltip>
-                    <Tooltip>
-                      <TooltipTrigger
-                        render={
-                          <Button
-                            type="button"
-                            aria-label="Stage all changes"
-                            variant="ghost"
-                            size="icon-xs"
-                            className="text-muted-foreground/70 hover:text-foreground"
-                            disabled={
-                              unstagedChangeFiles.length === 0 || isSourceControlMutationDisabled
-                            }
-                            onClick={stageAllUnstagedChanges}
-                          />
-                        }
-                      >
-                        <PlusIcon className="size-3.5" />
-                      </TooltipTrigger>
-                      <TooltipPopup side="top">Stage all changes</TooltipPopup>
-                    </Tooltip>
+                    {!isJj ? (
+                      <Tooltip>
+                        <TooltipTrigger
+                          render={
+                            <Button
+                              type="button"
+                              aria-label="Stage all changes"
+                              variant="ghost"
+                              size="icon-xs"
+                              className="text-muted-foreground/70 hover:text-foreground"
+                              disabled={
+                                unstagedChangeFiles.length === 0 || isSourceControlMutationDisabled
+                              }
+                              onClick={stageAllUnstagedChanges}
+                            />
+                          }
+                        >
+                          <PlusIcon className="size-3.5" />
+                        </TooltipTrigger>
+                        <TooltipPopup side="top">Stage all changes</TooltipPopup>
+                      </Tooltip>
+                    ) : null}
                   </>
                 ),
               })}
@@ -5277,10 +5669,14 @@ export function SourceControlPanel({
                     >
                       <GitCommitIcon className="size-3.5" />
                       <span>
-                        {hasStagedChanges ? "Commit staged changes" : "Commit all changes"}
+                        {isJj
+                          ? "Commit changes"
+                          : hasStagedChanges
+                            ? "Commit staged changes"
+                            : "Commit all changes"}
                       </span>
                     </MenuItem>
-                    {supportsGitCommitNoVerify ? (
+                    {supportsGitCommitNoVerify && !isJj ? (
                       <MenuItem
                         disabled={commitDisabledReason !== null}
                         onClick={() => void runAction("commit", { noVerify: true })}
@@ -5294,14 +5690,26 @@ export function SourceControlPanel({
                       onClick={() => void runAction("commit_push")}
                     >
                       <UploadIcon className="size-3.5" />
-                      <span>{hasStagedChanges ? "Commit staged & push" : "Commit all & push"}</span>
+                      <span>
+                        {isJj
+                          ? "Commit & push"
+                          : hasStagedChanges
+                            ? "Commit staged & push"
+                            : "Commit all & push"}
+                      </span>
                     </MenuItem>
                     <MenuItem
                       disabled={pushDisabledReason !== null}
                       onClick={() => void runAction("push")}
                     >
                       <UploadIcon className="size-3.5" />
-                      <span>{shouldPublishBranch ? "Publish branch" : "Push only"}</span>
+                      <span>
+                        {shouldPublishBranch
+                          ? isJj
+                            ? "Publish bookmark"
+                            : "Publish branch"
+                          : "Push only"}
+                      </span>
                     </MenuItem>
                     {canInspectForcePush ? (
                       <MenuItem
@@ -5312,21 +5720,27 @@ export function SourceControlPanel({
                         <span>Force push with lease...</span>
                       </MenuItem>
                     ) : null}
-                    <MenuSeparator />
-                    <MenuItem
-                      disabled={stashChangesDisabledReason !== null}
-                      onClick={() => setStashDialogMode("create")}
-                    >
-                      <ArchiveIcon className="size-3.5" />
-                      <span>Stash changes...</span>
-                    </MenuItem>
-                    <MenuItem
-                      disabled={!status?.isRepo || isGitActionRunning}
-                      onClick={() => setStashDialogMode("manage")}
-                    >
-                      <ArchiveIcon className="size-3.5" />
-                      <span>View stashes{stashes.length > 0 ? ` (${stashes.length})` : ""}</span>
-                    </MenuItem>
+                    {!isJj ? (
+                      <>
+                        <MenuSeparator />
+                        <MenuItem
+                          disabled={stashChangesDisabledReason !== null}
+                          onClick={() => setStashDialogMode("create")}
+                        >
+                          <ArchiveIcon className="size-3.5" />
+                          <span>Stash changes...</span>
+                        </MenuItem>
+                        <MenuItem
+                          disabled={!status?.isRepo || isGitActionRunning}
+                          onClick={() => setStashDialogMode("manage")}
+                        >
+                          <ArchiveIcon className="size-3.5" />
+                          <span>
+                            View stashes{stashes.length > 0 ? ` (${stashes.length})` : ""}
+                          </span>
+                        </MenuItem>
+                      </>
+                    ) : null}
                   </MenuGroup>
                 </MenuPopup>
               </Menu>
@@ -5391,7 +5805,7 @@ export function SourceControlPanel({
               </Button>
             ) : null}
             <SourceControlBranchMenu
-              target={target}
+              target={branchMenuTarget!}
               activeThreadRef={activeThreadRef}
               onActiveBranchChange={onActiveBranchChange}
               status={status}
@@ -5399,7 +5813,7 @@ export function SourceControlPanel({
               repositorySafetyReason={repositorySafetyReason}
               refreshPanel={refreshPanel}
             />
-            {status?.isRepo && stashes.length > 0 ? (
+            {status?.isRepo && !isJj && stashes.length > 0 ? (
               <Button
                 type="button"
                 variant="outline"
@@ -5642,15 +6056,23 @@ export function SourceControlPanel({
       >
         <AlertDialogPopup className="max-w-md">
           <AlertDialogHeader>
-            <AlertDialogTitle>Delete branch?</AlertDialogTitle>
+            <AlertDialogTitle>{isJj ? "Delete bookmark?" : "Delete branch?"}</AlertDialogTitle>
             <AlertDialogDescription>
               {pendingDeleteBranch ? (
                 <>
-                  Delete local branch{" "}
+                  Delete local {isJj ? "bookmark" : "branch"}{" "}
                   <span className="font-mono">{pendingDeleteBranch.branchName}</span> at{" "}
-                  <span className="font-mono">{pendingDeleteBranch.commit.shortSha}</span>. Git will
-                  refuse if the branch is not fully merged.
+                  <span className="font-mono">
+                    {pendingDeleteBranch.commit.shortChangeId ??
+                      pendingDeleteBranch.commit.shortSha}
+                  </span>
+                  .{" "}
+                  {isJj
+                    ? "Jujutsu will refuse if the bookmark is not fully merged, and the remote bookmark will stay intact."
+                    : "Git will refuse if the branch is not fully merged."}
                 </>
+              ) : isJj ? (
+                "Delete the selected local bookmark."
               ) : (
                 "Delete the selected local branch."
               )}
@@ -5666,7 +6088,7 @@ export function SourceControlPanel({
               disabled={deleteBranchMutation.isPending || isParentRepositoryConfirmationRequired}
               onClick={runDeleteBranch}
             >
-              Delete branch
+              {isJj ? "Delete bookmark" : "Delete branch"}
             </Button>
           </AlertDialogFooter>
         </AlertDialogPopup>
@@ -5684,7 +6106,7 @@ export function SourceControlPanel({
             <AlertDialogTitle>Discard changes?</AlertDialogTitle>
             <AlertDialogDescription>
               {pendingDiscardChanges
-                ? buildDiscardChangesDescription(pendingDiscardChanges)
+                ? buildDiscardChangesDescription(pendingDiscardChanges, isJj)
                 : "Discard selected working tree changes. This cannot be undone."}
             </AlertDialogDescription>
           </AlertDialogHeader>
@@ -5774,8 +6196,10 @@ export function SourceControlPanel({
             }
           }}
           environmentId={environmentId}
+          projectId={rpcProjectId}
           cwd={cwd}
           featureBranch={createPrDialogState?.featureBranch === true}
+          vcsKind={status?.vcsKind}
           provider={status?.sourceControlProvider}
           onOpenExistingPr={handleOpenExistingPrFromDialog}
           onSubmit={handleSubmitCreatePrDialog}

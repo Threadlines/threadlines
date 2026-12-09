@@ -6,7 +6,12 @@
  * rounds stays readable; a verdict never folds, because whether the change was
  * approved is the question the tab is opened with.
  */
-import type { EnvironmentId, PullRequestDetail, PullRequestRef } from "@threadlines/contracts";
+import type {
+  EnvironmentId,
+  PullRequestActivity,
+  PullRequestDetail,
+  PullRequestRef,
+} from "@threadlines/contracts";
 import {
   ChevronDownIcon,
   ExternalLinkIcon,
@@ -24,7 +29,12 @@ import ChatMarkdown from "../ChatMarkdown";
 import { Button } from "../ui/button";
 import { Skeleton } from "../ui/skeleton";
 import { PullRequestReactionBar } from "./PullRequestReactions";
-import { MetaSeparator, REVIEW_STATE_WORDS, TEXT_BUTTON_CLASS } from "./pullRequestPresentation";
+import {
+  MetaSeparator,
+  REVIEW_STATE_WORDS,
+  TEXT_BUTTON_CLASS,
+  pullRequestHostName,
+} from "./pullRequestPresentation";
 import {
   buildPullRequestTimeline,
   groupTimelineRows,
@@ -53,7 +63,9 @@ export function PullRequestTimelineTab({
   readonly environmentId: EnvironmentId;
   readonly reference: PullRequestRef;
   readonly detail: PullRequestDetail;
-  readonly activity: Parameters<typeof buildPullRequestTimeline>[1];
+  readonly activity:
+    | (Parameters<typeof buildPullRequestTimeline>[1] & Pick<PullRequestActivity, "truncated">)
+    | null;
   readonly order: PullRequestTimelineOrder;
   readonly isPending: boolean;
   readonly isError: boolean;
@@ -76,6 +88,18 @@ export function PullRequestTimelineTab({
           <Skeleton className="h-2.5 w-40 rounded-full" />
           <Skeleton className="h-2.5 w-full rounded-full" />
         </div>
+      ) : activity?.truncated === true ? (
+        <p className="mb-2 text-xs text-muted-foreground">
+          Some comments or review conversations could not be loaded.{" "}
+          <button
+            type="button"
+            className={TEXT_BUTTON_CLASS}
+            onClick={() => openExternalUrl(detail.url)}
+          >
+            Open on {pullRequestHostName(detail.provider)}
+          </button>{" "}
+          for the full timeline.
+        </p>
       ) : null}
       <div className="mt-2 flex flex-col divide-y divide-border/50">
         {rows.map((row) =>
@@ -252,7 +276,10 @@ function TimelineComment({
       <PullRequestReactionBar
         className="mt-1.5"
         reactions={event.reactions}
-        canReact={detail.capabilities.reactions}
+        canReact={
+          detail.capabilities.reactions &&
+          !(detail.provider === "gitea" && event.reviewState !== null)
+        }
         subjectId={event.id}
         environmentId={environmentId}
         reference={reference}

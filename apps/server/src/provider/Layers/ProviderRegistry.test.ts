@@ -1579,7 +1579,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, ServerSettingsService.layerTest(), T
             installed: true,
             auth: { status: "authenticated", type: "oauth-personal", accountId },
             checkedAt: "2026-06-10T15:05:00.000Z",
-            version: "1.5.23",
+            version: "1.5.26",
             models: [],
             slashCommands: [],
             skills: [],

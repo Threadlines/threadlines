@@ -1,14 +1,27 @@
 import {
   SOURCE_CONTROL_TOOL_PREFLIGHT_MESSAGE,
+  type AzureDevOpsAuthState,
   type SourceControlSetupState,
   type SourceControlToolUpdateInput,
 } from "@threadlines/contracts";
 import { Atom, type AtomRegistry } from "effect/reactivity";
 
+export const IDLE_AZURE_DEVOPS_AUTH: AzureDevOpsAuthState = {
+  status: "idle",
+  verificationUrl: null,
+  userCode: null,
+  message: null,
+};
+
 export const EMPTY_SOURCE_CONTROL_SETUP: SourceControlSetupState = {
   tools: [],
   githubAuth: { status: "idle", verificationUrl: null, userCode: null, message: null },
+  azureAuth: IDLE_AZURE_DEVOPS_AUTH,
 };
+
+function normalizeSetupState(state: SourceControlSetupState): SourceControlSetupState {
+  return state.azureAuth === undefined ? { ...state, azureAuth: IDLE_AZURE_DEVOPS_AUTH } : state;
+}
 
 export const sourceControlSetupStateAtom = Atom.family((key: string) =>
   Atom.make(EMPTY_SOURCE_CONTROL_SETUP).pipe(
@@ -38,13 +51,19 @@ export function createSourceControlSetupManager(config: {
   const revisions = new Map<string, number>();
   let generation = 0;
 
-  function applySnapshot(key: string, next: SourceControlSetupState): void {
+  function applySnapshot(key: string, rawNext: SourceControlSetupState): void {
     knownKeys.add(key);
-    const previous = config.getRegistry().get(sourceControlSetupStateAtom(key));
+    const next = normalizeSetupState(rawNext);
+    const previous = normalizeSetupState(
+      config.getRegistry().get(sourceControlSetupStateAtom(key)),
+    );
     if (JSON.stringify(previous) === JSON.stringify(next)) return;
     config.getRegistry().set(sourceControlSetupStateAtom(key), next);
+    const prevAzureStatus = previous.azureAuth?.status ?? "idle";
+    const nextAzureStatus = next.azureAuth?.status ?? "idle";
     if (
       (next.githubAuth.status === "succeeded" && previous.githubAuth.status !== "succeeded") ||
+      (nextAzureStatus === "succeeded" && prevAzureStatus !== "succeeded") ||
       next.tools.some(
         (tool) =>
           !isSourceControlToolBusy(tool.status) &&
@@ -65,9 +84,10 @@ export function createSourceControlSetupManager(config: {
 
   function schedule(key: string): void {
     if (!watchers.has(key) || timers.has(key)) return;
-    const state = config.getRegistry().get(sourceControlSetupStateAtom(key));
+    const state = normalizeSetupState(config.getRegistry().get(sourceControlSetupStateAtom(key)));
     const active =
       state.githubAuth.status === "running" ||
+      state.azureAuth?.status === "running" ||
       state.tools.some((tool) => isSourceControlToolBusy(tool.status));
     timers.set(
       key,

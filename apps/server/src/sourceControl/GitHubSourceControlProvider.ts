@@ -121,29 +121,33 @@ function repositoryFlagArgs(repository: string | undefined): ReadonlyArray<strin
   return trimmed.length > 0 ? ["--repo", trimmed] : [];
 }
 
+function sortGitHubAuthAccounts(
+  accounts: ReadonlyArray<ReturnType<typeof parseGitHubAuthStatus>["accounts"][number]>,
+): ReadonlyArray<ReturnType<typeof parseGitHubAuthStatus>["accounts"][number]> {
+  return [...accounts].toSorted((left, right) => {
+    if (left.host !== right.host) {
+      if (left.host === "github.com") return -1;
+      if (right.host === "github.com") return 1;
+      return left.host.localeCompare(right.host);
+    }
+    return left.account.localeCompare(right.account);
+  });
+}
+
 function toGitHubProviderAccounts(
   accounts: ReadonlyArray<ReturnType<typeof parseGitHubAuthStatus>["accounts"][number]>,
 ): ReadonlyArray<SourceControlProviderAccount> {
-  return [...accounts]
-    .toSorted((left, right) => {
-      if (left.host !== right.host) {
-        if (left.host === "github.com") return -1;
-        if (right.host === "github.com") return 1;
-        return left.host.localeCompare(right.host);
-      }
-      if (left.authenticated !== right.authenticated) return left.authenticated ? -1 : 1;
-      if (left.active !== right.active) return left.active ? -1 : 1;
-      return left.account.localeCompare(right.account);
-    })
-    .map((entry) => ({
-      host: entry.host,
-      account: Option.some(entry.account),
-      status: entry.authenticated ? ("authenticated" as const) : ("unauthenticated" as const),
-      active: entry.active,
-      ...(entry.preferredProtocol !== null ? { preferredProtocol: entry.preferredProtocol } : {}),
-      source: entry.source ?? "cli",
-      detail: entry.error ? Option.some(entry.error) : Option.none(),
-    }));
+  // Keep rows in stable host + account order so switching the active account
+  // never reorders buttons under the user's pointer.
+  return sortGitHubAuthAccounts(accounts).map((entry) => ({
+    host: entry.host,
+    account: Option.some(entry.account),
+    status: entry.authenticated ? ("authenticated" as const) : ("unauthenticated" as const),
+    active: entry.active,
+    ...(entry.preferredProtocol !== null ? { preferredProtocol: entry.preferredProtocol } : {}),
+    source: entry.source ?? "cli",
+    detail: entry.error ? Option.some(entry.error) : Option.none(),
+  }));
 }
 
 function parseGitHubAuth(input: SourceControlProviderDiscovery.SourceControlAuthProbeInput) {
@@ -156,8 +160,9 @@ function parseGitHubAuth(input: SourceControlProviderDiscovery.SourceControlAuth
 
   const output = SourceControlProviderDiscovery.combinedAuthOutput(input);
   const authStatus = parseGitHubAuthStatus(input.stdout);
+  const sortedAccounts = authStatus.parsed ? sortGitHubAuthAccounts(authStatus.accounts) : [];
   const accounts = authStatus.parsed ? toGitHubProviderAccounts(authStatus.accounts) : undefined;
-  const authenticatedAccount = findAuthenticatedGitHubAccount(authStatus.accounts);
+  const authenticatedAccount = findAuthenticatedGitHubAccount(sortedAccounts);
   const host = authenticatedAccount?.host;
 
   if (authenticatedAccount) {

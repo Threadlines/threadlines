@@ -326,6 +326,7 @@ export function BranchToolbarBranchSelector({
   const newWorktreeBase = useNewWorktreeBaseBranch({
     environmentId,
     cwd: refsCwd,
+    projectId: activeProject?.id ?? null,
     currentGitBranch,
     currentIsDefault: branchStatusQuery.data?.isDefaultRef === true,
     canStartWorktree: !envLocked && !activeWorktreePath,
@@ -443,11 +444,17 @@ export function BranchToolbarBranchSelector({
     }
   };
 
+  const isJj = branchStatusQuery.data?.vcsKind === "jj";
+
   const runSwitchRef = (refName: VcsRef, checkoutCwd: string, nextWorktreePath: string | null) => {
     if (!readEnvironmentApi(environmentId)) return;
     const selectedBranchName = refName.isRemote
       ? deriveLocalBranchNameFromRemoteRef(refName.name)
       : refName.name;
+    const previousChangeId =
+      isJj && branchStatusQuery.data?.hasWorkingTreeChanges
+        ? (branchStatusQuery.data.jj?.shortChangeId ?? null)
+        : null;
 
     runBranchAction(async () => {
       const previousBranch = resolvedActiveBranch;
@@ -463,11 +470,20 @@ export function BranchToolbarBranchSelector({
         setOptimisticBranch(nextBranchName);
         setThreadBranch(nextBranchName, nextWorktreePath);
         announceQueuedCheckoutSwitch(nextWorktreePath);
+        if (previousChangeId) {
+          toastManager.add(
+            stackedThreadToast({
+              type: "info",
+              title: `Switched to ${nextBranchName}`,
+              description: `Your previous edits remain on change ${previousChangeId}.`,
+            }),
+          );
+        }
       } catch (error) {
         setOptimisticBranch(previousBranch);
         toastManager.add(
           failureNotice({
-            title: "Couldn't switch branch",
+            title: isJj ? "Couldn't switch bookmark" : "Couldn't switch branch",
             reason: toBranchActionErrorMessage(error),
           }),
         );
@@ -489,7 +505,7 @@ export function BranchToolbarBranchSelector({
         setOptimisticBranch(previousBranch);
         toastManager.add(
           failureNotice({
-            title: "Couldn't create the branch",
+            title: isJj ? "Couldn't create the bookmark" : "Couldn't create the branch",
             reason: toBranchActionErrorMessage(error),
           }),
         );
@@ -522,7 +538,7 @@ export function BranchToolbarBranchSelector({
       return;
     }
 
-    if (branchStatusQuery.data?.hasWorkingTreeChanges) {
+    if (!isJj && branchStatusQuery.data?.hasWorkingTreeChanges) {
       setIsBranchMenuOpen(false);
       onComposerFocusRequest?.();
       toastManager.add(
@@ -774,7 +790,11 @@ export function BranchToolbarBranchSelector({
       >
         <AlertDialogPopup className="max-w-md">
           <AlertDialogHeader>
-            <AlertDialogTitle>Switch branch while the agent is working?</AlertDialogTitle>
+            <AlertDialogTitle>
+              {isJj
+                ? "Switch bookmark while the agent is working?"
+                : "Switch branch while the agent is working?"}
+            </AlertDialogTitle>
             <AlertDialogDescription>
               {pendingWorkingTreeAction?.kind === "create"
                 ? `Creating "${pendingWorkingTreeAction.name}" switches this checkout to it.`

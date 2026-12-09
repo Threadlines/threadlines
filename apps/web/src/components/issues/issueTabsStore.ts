@@ -6,9 +6,9 @@
  */
 import type {
   EnvironmentId,
+  IssueProviderKind,
   IssueState,
   IssueStateReason,
-  SourceControlProviderKind,
 } from "@threadlines/contracts";
 import { canonicalSourceControlHost } from "@threadlines/shared/sourceControl";
 import { create } from "zustand";
@@ -21,10 +21,11 @@ export interface IssueTabStatus {
 export interface IssueTab extends IssueTabStatus {
   readonly id: string;
   readonly environmentId: EnvironmentId;
-  readonly provider: SourceControlProviderKind;
+  readonly provider: IssueProviderKind;
   readonly host: string;
   readonly container: string;
   readonly number: number;
+  readonly displayKey?: string;
   readonly account?: string;
 }
 
@@ -66,6 +67,7 @@ export const useIssueTabsStore = create<IssueTabsState>((set, get) => ({
       host,
       container: target.container,
       number: target.number,
+      ...(target.displayKey ? { displayKey: target.displayKey } : {}),
       ...(target.account ? { account: target.account } : {}),
       state: target.state ?? "open",
       stateReason: target.stateReason ?? null,

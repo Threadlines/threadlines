@@ -42,6 +42,7 @@ import {
 } from "../pull-requests/PullRequestHoverCard";
 import { CHECK_TONES, pullRequestHostName } from "../pull-requests/pullRequestPresentation";
 import {
+  formatPullRequestBaseFreshness,
   pullRequestBadgeTone,
   resolveDefaultMergeMethod,
   type ThreadPullRequest,
@@ -55,6 +56,7 @@ import {
   composerAutoFixOffered,
   composerAutoMergeControl,
   composerAutoMergePendingLabel,
+  composerCanUpdateBranch,
   composerPullRequestCheckBuckets,
   composerPullRequestChecksFootnote,
   composerPullRequestChecksNotice,
@@ -140,12 +142,13 @@ const CHIP_TONE_CLASS: Readonly<
   closed: { chip: "text-zinc-500 dark:text-zinc-400/80", dot: "bg-current" },
 };
 
-/** The host-side auto-merge write owned by the row so closing the popover keeps it alive. */
+/** The host-side write owned by the row so closing the popover keeps it alive. */
 interface ComposerAutoMergeMutation {
   readonly isPending: boolean;
   readonly isError: boolean;
   readonly error: unknown;
   readonly pendingAction: ComposerPendingAutoMergeAction | null;
+  readonly activeAction: PullRequestAction | null;
   readonly mutate: (variables: {
     readonly action: PullRequestAction;
     readonly mergeMethod?: PullRequestMergeMethod;
@@ -200,6 +203,7 @@ export function ComposerPullRequestRow({
     isError: action.isError,
     error: action.error,
     pendingAction,
+    activeAction: action.isPending ? (action.variables?.action ?? null) : null,
     mutate: action.mutate,
     reset: action.reset,
   };
@@ -392,8 +396,11 @@ function ComposerPullRequestQueueFailure({
         <PopoverRowDot className={CHIP_TONE_CLASS.failure.dot} />
         Failed in the merge queue
       </p>
-      {removal.failedChecks.map((check) => (
-        <div key={check.name} className="flex items-center gap-2 px-3 py-1">
+      {removal.failedChecks.map((check, index) => (
+        <div
+          key={check.id ?? `${check.name}:${check.url ?? index}`}
+          className="flex items-center gap-2 px-3 py-1"
+        >
           <failed.Icon aria-hidden className={cn("size-3.5 shrink-0", failed.className)} />
           <span className="min-w-0 truncate">{check.name}</span>
           {check.url ? (
@@ -501,6 +508,18 @@ function ComposerPullRequestChecksPopover({
     pullRequest.environmentId,
     "gitLabPullRequestAutomation",
   );
+  const bitbucketPullRequestAutomation = useConnectedComputerCapability(
+    pullRequest.environmentId,
+    "bitbucketPullRequestAutomation",
+  );
+  const azureDevOpsPullRequestAutomation = useConnectedComputerCapability(
+    pullRequest.environmentId,
+    "azureDevOpsPullRequestAutomation",
+  );
+  const giteaPullRequestAutomation = useConnectedComputerCapability(
+    pullRequest.environmentId,
+    "giteaPullRequestAutomation",
+  );
   const notice = composerPullRequestChecksNotice({
     detail,
     failed: read.error !== null,
@@ -529,7 +548,7 @@ function ComposerPullRequestChecksPopover({
         <p className="px-3 py-1 text-muted-foreground">No checks on this pull request</p>
       ) : (
         buckets.map((bucket) => {
-          const checkTone = CHECK_TONES[bucket.id];
+          const checkTone = CHECK_TONES[bucket.id === "expected" ? "pending" : bucket.id];
           return (
             <div key={bucket.id} className="flex items-center gap-2 px-3 py-1">
               <checkTone.Icon
@@ -537,7 +556,9 @@ function ComposerPullRequestChecksPopover({
                 className={cn("size-3.5 shrink-0", checkTone.className)}
               />
               <span>{bucket.label}</span>
-              <span className="ml-auto font-mono text-muted-foreground">{bucket.count}</span>
+              <span className="ml-auto font-mono text-muted-foreground tabular-nums">
+                {bucket.count}
+              </span>
             </div>
           );
         })
@@ -555,7 +576,12 @@ function ComposerPullRequestChecksPopover({
           onOpenExternal={onOpenExternal}
         />
       ) : null}
-      {composerAutoFixOffered(detail, { gitLabPullRequestAutomation }) ? (
+      {composerAutoFixOffered(detail, {
+        gitLabPullRequestAutomation,
+        bitbucketPullRequestAutomation,
+        azureDevOpsPullRequestAutomation,
+        giteaPullRequestAutomation,
+      }) ? (
         <ComposerPullRequestThreadSwitch
           checked={pullRequest.autoFix.checked}
           onCheckedChange={pullRequest.autoFix.onChange}
@@ -629,8 +655,29 @@ function ComposerPullRequestAutoMergeSection({
     pendingAction: action.pendingAction,
   });
 
+  const canUpdateBranch = composerCanUpdateBranch(detail);
+  const freshnessLabel = formatPullRequestBaseFreshness(detail) ?? `Behind ${detail.baseBranch}`;
+
   return (
     <>
+      {canUpdateBranch ? (
+        <div
+          className="flex items-center gap-2 px-3 py-1 text-warning-foreground"
+          data-testid="composer-pull-request-update-branch-row"
+        >
+          <PopoverRowDot className={CHIP_TONE_CLASS.pending.dot} />
+          <span className="min-w-0 flex-1 truncate">{freshnessLabel}</span>
+          <button
+            type="button"
+            disabled={action.isPending}
+            data-testid="composer-pull-request-update-branch"
+            className="shrink-0 cursor-pointer rounded-sm font-medium text-foreground transition-colors hover:text-primary-readable disabled:cursor-default disabled:opacity-60 focus-ring"
+            onClick={() => action.mutate({ action: "update-branch" })}
+          >
+            {action.activeAction === "update-branch" ? "Updating…" : "Update branch"}
+          </button>
+        </div>
+      ) : null}
       {detail.mergeQueue?.removal ? (
         <ComposerPullRequestQueueFailure
           removal={detail.mergeQueue.removal}
@@ -638,15 +685,15 @@ function ComposerPullRequestAutoMergeSection({
         />
       ) : null}
       {autoMergeControl.kind === "toggle" ? (
-        <div className="flex items-center gap-2 px-3 py-1 transition-colors hover:bg-accent">
+        <div className="flex items-start gap-2 px-3 py-1 transition-colors hover:bg-accent">
           <label
             className={cn(
-              "flex min-w-0 flex-1 items-center gap-2",
+              "flex min-w-0 flex-1 items-start gap-2",
               action.isPending ? "cursor-default" : "cursor-pointer",
             )}
           >
             <Checkbox
-              className={POPOVER_CHECKBOX_CLASS}
+              className={cn("mt-px", POPOVER_CHECKBOX_CLASS)}
               checked={autoMergeControl.checked}
               disabled={action.isPending}
               onCheckedChange={(checked) => {
@@ -656,7 +703,17 @@ function ComposerPullRequestAutoMergeSection({
                 action.mutate(checked ? { action: next, mergeMethod } : { action: next });
               }}
             />
-            Merge when checks pass
+            <span className="min-w-0">
+              Merge when checks pass
+              {autoMergeControl.checked && autoMergeControl.status ? (
+                <span
+                  className="block text-muted-foreground"
+                  data-testid="composer-auto-merge-status"
+                >
+                  {autoMergeControl.status}
+                </span>
+              ) : null}
+            </span>
           </label>
           {pendingLabel !== null ? (
             <span aria-live="polite" className="shrink-0 text-[11px] text-muted-foreground">

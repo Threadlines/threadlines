@@ -28,15 +28,26 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 
 import { useNewThreadHandler } from "../../hooks/useHandleNewThread";
 import { openExternalUrl } from "../../lib/externalLinks";
-import { useIssueLists, type IssueEnvironmentFailure } from "../../lib/issuesReactQuery";
+import {
+  syncWorkspaceIssueActivity,
+  useIssueLists,
+  type IssueEnvironmentFailure,
+} from "../../lib/issuesReactQuery";
+import {
+  useIssuesUnreadStore,
+  workspaceIssueContainerKey,
+  type WorkspaceContainerActivity,
+  type WorkspaceIssueActivityEntry,
+} from "../../lib/issuesUnreadStore";
 import { cn } from "../../lib/utils";
 import { glassPage } from "../../theme/glassPage";
+import { JiraIcon } from "../Icons";
 import { PageTitlebar } from "../PageTitlebar";
+import { JiraCredentialsDialog } from "../settings/SourceControlHostAuthDialogs";
 import { RelativeTimeLabel } from "../RelativeTimeLabel";
 import {
   PullRequestActorAvatar,
   PullRequestLabelPill,
-  pullRequestHostName,
 } from "../pull-requests/pullRequestPresentation";
 import { Button } from "../ui/button";
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyTitle } from "../ui/empty";
@@ -71,6 +82,8 @@ import {
   type IssueSelection,
   type ScopedIssueHostStatus,
   type ScopedIssueListError,
+  formatIssueDisplayKey,
+  issueHostName,
 } from "./issues.logic";
 import {
   issueTabId,
@@ -142,6 +155,7 @@ export function IssuesView({
   const [draftQuery, setDraftQuery] = useState(query);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [createOpen, setCreateOpen] = useState(false);
+  const [jiraDialogOpen, setJiraDialogOpen] = useState(false);
   const [threadStartTarget, setThreadStartTarget] = useState<{
     readonly environmentId: EnvironmentId;
     readonly issue: IssueThreadStartSource;
@@ -183,6 +197,71 @@ export function IssuesView({
     [snapshot.containers],
   );
 
+  const serverSyncByEnv = useIssuesUnreadStore((store) => store.serverSyncByEnv);
+  const syncedEnvironments = useMemo(() => {
+    const set = new Set<EnvironmentId>();
+    for (const env of snapshot.environments) {
+      if (env.supportsSeenSync) set.add(env.environmentId);
+    }
+    return set;
+  }, [snapshot.environments]);
+
+  // Advance the workspace unread watermark whenever the user views open issues
+  // directly (including after pressing Refresh) and push to server-synced
+  // environments so other connected devices clear their rail dot immediately.
+  useEffect(() => {
+    if (state !== "open" || snapshot.isPending) return;
+    const entriesByKey = new Map<string, WorkspaceIssueActivityEntry[]>();
+    for (const entry of snapshot.entries) {
+      if (!entry.inWorkspace) continue;
+      const key = workspaceIssueContainerKey(entry.environmentId, entry);
+      const list = entriesByKey.get(key) ?? [];
+      list.push({ number: entry.number, updatedAt: entry.updatedAt });
+      entriesByKey.set(key, list);
+    }
+
+    const activity = new Map<string, WorkspaceContainerActivity>();
+    const hasNarrowingFilters = query.trim().length > 0 || issueFilterChips(filters).length > 0;
+    if (
+      scope === "maintained" &&
+      !hasNarrowingFilters &&
+      !snapshot.hasMore &&
+      snapshot.errors.length === 0
+    ) {
+      for (const container of snapshot.containers) {
+        if (!container.inWorkspace) continue;
+        const key = workspaceIssueContainerKey(container.environmentId, container);
+        if (!activity.has(key)) {
+          activity.set(key, { floorAt: "", entries: entriesByKey.get(key) ?? [] });
+        }
+      }
+    }
+    for (const [key, entries] of entriesByKey) {
+      if (!activity.has(key)) {
+        activity.set(key, { floorAt: "", entries });
+      }
+    }
+    if (activity.size > 0) {
+      syncWorkspaceIssueActivity(queryClient, activity, {
+        markAllSeen: true,
+        syncedEnvironments,
+      });
+    }
+  }, [
+    filters,
+    query,
+    queryClient,
+    scope,
+    serverSyncByEnv,
+    snapshot.containers,
+    snapshot.entries,
+    snapshot.errors.length,
+    snapshot.hasMore,
+    snapshot.isPending,
+    state,
+    syncedEnvironments,
+  ]);
+
   // Open issue tabs beside the list.
   const tabs = useIssueTabsStore((store) => store.tabs);
   const openTab = useIssueTabsStore((store) => store.open);
@@ -223,6 +302,7 @@ export function IssuesView({
         host: entry.host,
         container: entry.container,
         number: entry.number,
+        ...(entry.displayKey ? { displayKey: entry.displayKey } : {}),
         ...(entry.account ? { account: entry.account } : {}),
         state: entry.state,
         stateReason: entry.stateReason,
@@ -353,6 +433,7 @@ export function IssuesView({
             provider: issue.provider,
             container: issue.container,
             number: issue.number,
+            ...(issue.displayKey ? { displayKey: issue.displayKey } : {}),
             title: issue.title,
             url: issue.url,
             body: issue.body ?? "",
@@ -375,6 +456,7 @@ export function IssuesView({
         host: created.host,
         container: created.container,
         number: created.number,
+        ...(created.displayKey ? { displayKey: created.displayKey } : {}),
         ...(created.account ? { account: created.account } : {}),
         state: created.state,
         stateReason: null,
@@ -386,6 +468,9 @@ export function IssuesView({
   );
 
   const isNarrowed = query.trim().length > 0 || issueFilterChips(filters).length > 0;
+  const jiraEnvironment =
+    snapshot.environments.find((environment) => environment.supportsJira) ?? null;
+  const supportsGitea = snapshot.environments.some((environment) => environment.supportsGitea);
   const readyHosts = snapshot.hosts.filter((host) => host.status === "ready");
   const authIssueHosts = snapshot.hosts.filter(
     (host) => host.status === "unauthenticated" || host.status === "missing-tool",
@@ -430,11 +515,27 @@ export function IssuesView({
           <EmptyHeader>
             <EmptyTitle>Sign in to a source control tool</EmptyTitle>
             <EmptyDescription>
-              Threadlines reads issues from GitHub (gh), GitLab (glab), and Azure DevOps (az) on the
-              server.
+              {supportsGitea
+                ? jiraEnvironment
+                  ? "Threadlines reads issues from GitHub (gh), GitLab (glab), Azure DevOps (az), and Gitea, Forgejo, or Codeberg on the server, and from Jira Cloud sites you connect."
+                  : "Threadlines reads issues from GitHub (gh), GitLab (glab), Azure DevOps (az), and Gitea, Forgejo, or Codeberg on the server."
+                : jiraEnvironment
+                  ? "Threadlines reads issues from GitHub (gh), GitLab (glab), and Azure DevOps (az) on the server, and from Jira Cloud sites you connect."
+                  : "Threadlines reads issues from GitHub (gh), GitLab (glab), and Azure DevOps (az) on the server."}
             </EmptyDescription>
           </EmptyHeader>
-          <EmptyContent>
+          <EmptyContent className="flex-row flex-wrap justify-center gap-2">
+            {jiraEnvironment ? (
+              <Button
+                variant="ghost"
+                size="sm"
+                data-testid="issues-connect-jira"
+                onClick={() => setJiraDialogOpen(true)}
+              >
+                <JiraIcon className="size-3.5" aria-hidden />
+                Connect Jira Cloud
+              </Button>
+            ) : null}
             <Button
               variant="outline"
               size="sm"
@@ -678,6 +779,14 @@ export function IssuesView({
         onCreated={handleIssueCreated}
       />
 
+      {jiraEnvironment ? (
+        <JiraCredentialsDialog
+          open={jiraDialogOpen}
+          onOpenChange={setJiraDialogOpen}
+          environmentId={jiraEnvironment.environmentId}
+        />
+      ) : null}
+
       <CloneIssueRepoDialog
         open={threadStartTarget !== null}
         environmentId={
@@ -875,17 +984,23 @@ function IssueRow({
   readonly onStartThread: (entry: IssueEntry) => void;
 }) {
   const tone = issueBadgeTone(entry.state, entry.stateReason, entry.hostState);
-  const openOnHostLabel = `Open on ${pullRequestHostName(entry.provider)}`;
-  const startThreadLabel = entry.inWorkspace ? "Start thread" : "Clone and start thread";
+  const openOnHostLabel = `Open on ${issueHostName(entry.provider, entry.host)}`;
+  const startThreadLabel =
+    entry.inWorkspace || entry.repositories.length === 0
+      ? "Start thread"
+      : "Clone and start thread";
+  const issueKey = formatIssueDisplayKey(entry);
   const defaultHost = defaultSourceControlHost(entry.provider);
   const containerLabel =
-    showHost && defaultHost && entry.host.toLowerCase() !== defaultHost.toLowerCase()
+    showHost &&
+    entry.provider !== "jira" &&
+    (!defaultHost || entry.host.toLowerCase() !== defaultHost.toLowerCase())
       ? `${entry.host}/${entry.container}`
       : entry.container;
 
   const visibleLabels = entry.labels.slice(0, 2);
   const hiddenLabelCount = entry.labels.length - visibleLabels.length;
-  const rowLabel = `${tone.label} issue #${entry.number} in ${containerLabel}: ${entry.title}`;
+  const rowLabel = `${tone.label} issue ${issueKey} in ${containerLabel}: ${entry.title}`;
 
   const meta: readonly {
     readonly key: string;
@@ -894,7 +1009,7 @@ function IssueRow({
     readonly hideOnNarrow?: boolean;
     readonly content: ReactNode;
   }[] = [
-    { key: "number", fit: "whole", className: "font-mono", content: `#${entry.number}` },
+    { key: "number", fit: "whole", className: "font-mono", content: issueKey },
     {
       key: "container",
       fit: "truncate",

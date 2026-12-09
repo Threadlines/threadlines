@@ -63,11 +63,15 @@ import type * as EffectAcpSchema from "effect-acp/schema";
 import {
   ANTIGRAVITY_MIN_VERSION,
   antigravityLaunchArgs,
+  antigravityMeetsVersionFloor,
+  antigravitySupportsEmbeddedMediaVersion,
+  antigravitySupportsNativeLazyMcpVersion,
   type AntigravityPlatformRelease,
 } from "../antigravity/AntigravityRelease.ts";
 import type { AntigravityReleaseSource } from "../antigravity/AntigravityReleaseSource.ts";
 import { antigravityAttachmentDelivery } from "../antigravity/AntigravityAttachments.ts";
 import {
+  measureAntigravityConversationTree,
   removeAntigravityConversationTree,
   removeAntigravitySessionFiles,
 } from "../antigravity/AntigravitySessionLog.ts";
@@ -77,8 +81,11 @@ import {
   readAntigravitySwarmState,
 } from "../antigravity/AntigravitySwarmBoard.ts";
 import {
+  type AntigravityAutoReview,
+  extractAntigravityAutoReview,
   normalizeAntigravitySessionUpdate,
   normalizeAntigravityToolCall,
+  readAntigravityAutoReview,
 } from "../antigravity/AntigravityToolCalls.ts";
 import { antigravityTurnBehavior } from "../antigravity/AntigravityTurns.ts";
 import {
@@ -142,6 +149,8 @@ import type {
   AcpElicitationFormResponse,
   AcpElicitationQuestions,
   AcpModelOptions,
+  AcpPermissionRequestMetadata,
+  AcpPermissionRequestMetadataOptions,
   AcpProviderDescriptor,
   AcpProviderProbeOutcome,
   AcpThreadGoals,
@@ -236,8 +245,13 @@ export const ANTIGRAVITY_THREAD_GOALS: AcpThreadGoals = {
     if (objective.length === 0) {
       return { error: "Goal objective cannot be empty." };
     }
+    const extraContext = input.context?.trim();
+    const prompt =
+      extraContext && extraContext.length > 0
+        ? `/goal ${objective}\n\n${extraContext}`
+        : `/goal ${objective}`;
     return {
-      prompt: `/goal ${objective}`,
+      prompt,
       cancelRunning: current !== null && current.status === "active",
       startsWorkTurn: true,
       fallbackGoal: (now) => ({
@@ -312,22 +326,29 @@ export const ANTIGRAVITY_THREAD_GOALS: AcpThreadGoals = {
 };
 
 export function meetsAntigravityMinimum(version: string): boolean | undefined {
-  const parse = (value: string) => {
-    const match = /^v?(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$/u.exec(
-      value.trim(),
-    );
-    return match
-      ? { core: [Number(match[1]), Number(match[2]), Number(match[3])], prerelease: !!match[4] }
-      : undefined;
-  };
-  const got = parse(version);
-  const floor = parse(ANTIGRAVITY_MIN_VERSION)!;
-  if (!got) return undefined;
-  for (let index = 0; index < 3; index += 1) {
-    const difference = got.core[index]! - floor.core[index]!;
-    if (difference !== 0) return difference > 0;
-  }
-  return !got.prerelease;
+  return antigravityMeetsVersionFloor(version, ANTIGRAVITY_MIN_VERSION);
+}
+
+/**
+ * Whether `initialize` belongs to Antigravity CLI 1.5.26+, which loads ACP
+ * client-configured MCP servers lazily by default and honors per-tool
+ * `_meta["antigravity/alwaysLoad"]` and session `_meta.antigravity.eagerMcpServers`.
+ */
+export function antigravitySupportsNativeLazyMcp(
+  response: Pick<EffectAcpSchema.InitializeResponse, "agentInfo">,
+): boolean {
+  return antigravitySupportsNativeLazyMcpVersion(response.agentInfo?.version);
+}
+
+/**
+ * Whether `initialize` belongs to Antigravity CLI 1.5.27+, which accepts
+ * embedded binary media `resource` blocks (`audio/*`, `video/*`,
+ * `application/pdf`) in `session/prompt`.
+ */
+export function antigravitySupportsEmbeddedMedia(
+  response: Pick<EffectAcpSchema.InitializeResponse, "agentInfo">,
+): boolean {
+  return antigravitySupportsEmbeddedMediaVersion(response.agentInfo?.version);
 }
 
 /** Why an agent can't run sessions, by its `initialize` answer; undefined when it can. */
@@ -959,6 +980,119 @@ function antigravityOptionWarning(option: EffectAcpSchema.PermissionOption): str
   return text.length > 0 ? `${text.slice(0, 500)}.` : undefined;
 }
 
+const STRICT_AUTO_REVIEW_SESSION_TRIGGERS = new Set([
+  "force_ask_hook",
+  "secure_mode",
+  "cross_project_isolation",
+  "effective_grant",
+]);
+
+const STRICT_AUTO_REVIEW_IMPLICIT_TRIGGERS = new Set([
+  "force_ask_hook",
+  "secure_mode",
+  "effective_grant",
+]);
+
+function formatAntigravityModeLabel(mode: string): string {
+  switch (mode.toLowerCase()) {
+    case "auto":
+      return "Auto mode";
+    case "accept-edits":
+      return "Auto-accept edits";
+    case "default":
+      return "Supervised mode";
+    default:
+      return `${mode} mode`;
+  }
+}
+
+function appendSentencePeriod(text: string): string {
+  return /[.!?]$/u.test(text) ? text : `${text}.`;
+}
+
+function formatAutoReviewReason(autoReview: AntigravityAutoReview): string | undefined {
+  const modeLower = autoReview.mode.toLowerCase();
+  const modeLabel = formatAntigravityModeLabel(autoReview.mode);
+  const trigger = autoReview.trigger;
+  const detail = trigger?.detail;
+  const withDetail = (lead: string) =>
+    detail !== undefined ? appendSentencePeriod(`${lead}: ${detail}`) : appendSentencePeriod(lead);
+
+  if (trigger === undefined) {
+    return modeLower === "default" ? undefined : `Escalated from ${modeLabel}.`;
+  }
+
+  switch (trigger.type) {
+    case "force_ask_hook":
+      return withDetail("Required by a force_ask hook");
+    case "secure_mode":
+      return withDetail("Required by Secure mode");
+    case "cross_project_isolation":
+      return withDetail("Targets a path outside this project");
+    case "effective_grant":
+      return withDetail("Matched a permission rule");
+    case "default_grant":
+      if (modeLower === "default" && detail === undefined) return undefined;
+      return modeLower === "default"
+        ? withDetail("Requires approval in Supervised mode")
+        : withDetail(`Not auto-approved in ${modeLabel}`);
+    case "default_fallback":
+      if (modeLower === "default" && detail === undefined) return undefined;
+      return modeLower === "default"
+        ? withDetail("Requires approval in Supervised mode")
+        : withDetail(`Escalated from ${modeLabel}`);
+    default: {
+      const triggerLabel = trigger.type.replace(/[_-]+/gu, " ").trim();
+      return withDetail(
+        triggerLabel.length > 0 ? `Escalated by ${triggerLabel}` : `Escalated from ${modeLabel}`,
+      );
+    }
+  }
+}
+
+/**
+ * Extracts approval card metadata from Antigravity's `_meta.antigravity.autoReview`
+ * escalation payload (1.5.25+). Strict safety escalations demote approval to
+ * default-no and refuse standing session grants.
+ */
+export function extractAntigravityPermissionMetadata(
+  request: EffectAcpSchema.RequestPermissionRequest,
+  knownToolCall?: AcpToolCallState,
+  options?: AcpPermissionRequestMetadataOptions,
+): AcpPermissionRequestMetadata | undefined {
+  const fromRequest =
+    extractAntigravityAutoReview(request._meta) ??
+    extractAntigravityAutoReview(request.toolCall._meta);
+  const fromToolCall = readAntigravityAutoReview(knownToolCall?.data.autoReview);
+  const autoReview =
+    options?.source === "update" ? (fromToolCall ?? fromRequest) : (fromRequest ?? fromToolCall);
+  if (autoReview === undefined || autoReview.decision !== "escalated") return undefined;
+
+  const reason = formatAutoReviewReason(autoReview);
+  const triggerType = autoReview.trigger?.type;
+  const suppressSessionApproval =
+    triggerType !== undefined && STRICT_AUTO_REVIEW_SESSION_TRIGGERS.has(triggerType);
+  const suppressImplicitAutoApproval =
+    triggerType !== undefined && STRICT_AUTO_REVIEW_IMPLICIT_TRIGGERS.has(triggerType);
+  const defaultToNo = suppressSessionApproval;
+
+  if (
+    reason === undefined &&
+    !defaultToNo &&
+    !suppressSessionApproval &&
+    !suppressImplicitAutoApproval
+  ) {
+    return undefined;
+  }
+
+  return {
+    ...(reason !== undefined ? { reason } : {}),
+    ...(defaultToNo ? { defaultToNo: true } : {}),
+    ...(suppressSessionApproval ? { suppressSessionApproval: true } : {}),
+    ...(suppressImplicitAutoApproval ? { suppressImplicitAutoApproval: true } : {}),
+  };
+}
+
 interface AntigravityElicitationOption {
   readonly const: string;
   readonly label: string;
@@ -1395,6 +1529,20 @@ export function antigravitySupportsSystemPromptAppend(
   return (systemPrompt as Record<string, unknown>).append === true;
 }
 
+/**
+ * Whether `initialize` advertised Antigravity's `_meta.antigravity.autoReview`
+ * escalation metadata capability (shipped in Antigravity CLI 1.5.25+).
+ */
+export function antigravitySupportsAutoReview(
+  response: EffectAcpSchema.InitializeResponse,
+): boolean {
+  const meta = response.agentCapabilities?._meta;
+  if (typeof meta !== "object" || meta === null) return false;
+  const antigravity = (meta as Record<string, unknown>).antigravity;
+  if (typeof antigravity !== "object" || antigravity === null) return false;
+  return (antigravity as Record<string, unknown>).autoReview === true;
+}
+
 // ── Descriptor ───────────────────────────────────────────────────────
 
 const MANUAL_ONLY: ProviderMaintenanceCapabilities = {
@@ -1584,49 +1732,65 @@ export function makeAntigravityDescriptor(
           platform,
           credentials: antigravityCredentialEnvironment(signIn, environment ?? process.env),
         });
-        const mcpRemotePolicy = yield* Effect.tryPromise({
-          try: () =>
-            resolveAntigravitySessionMcpRemotePolicy({
-              profileDir: paths.profileDir,
-              cwd,
-              runtimeEnv: sessionEnv,
-            }),
-          catch: spawnFailure,
-        });
-        const disableMcpServers = new Set<string>([
-          ...(launch?.preloadedMcpServerNames ?? []),
-          ...mcpRemotePolicy.unauthenticatedServerNames,
-        ]);
-        const effectiveProfileDir = yield* Effect.tryPromise({
-          try: () =>
-            materializeAntigravityProjectOverlay({
-              profileDir: paths.profileDir,
-              cwd,
-              targetDir: join(tempDir, "gemini-home"),
-              userHome,
-              platform,
-              ...(disableMcpServers.size > 0 ? { disableMcpServers } : {}),
-              ...(Object.keys(mcpRemotePolicy.mcpServerEnvOverrides).length > 0
-                ? { mcpServerEnvOverrides: mcpRemotePolicy.mcpServerEnvOverrides }
-                : {}),
-              ...(mcpRemotePolicy.baseMcpConfigDoc !== null
-                ? { baseMcpConfigSnapshot: mcpRemotePolicy.baseMcpConfigDoc }
-                : {}),
-              ...(mcpRemotePolicy.hasEnabledMcpRemoteServers ||
-              mcpRemotePolicy.hasEnabledStdioMcpServers
-                ? { forceMcpConfigOverlay: true }
-                : {}),
-              transformMcpServerEntry: (serverName, entry) =>
-                wrapAntigravityMcpConfigEntryWithElicitationProxy({
-                  serverName,
-                  entry,
-                  bridge: launch?.mcpElicitationBridge,
-                  runtimeEnv: sessionEnv,
-                  platform,
-                }),
-            }),
-          catch: spawnFailure,
-        });
+        const effectiveProfileDir =
+          launch?.disableAllMcpServers === true
+            ? yield* Effect.tryPromise({
+                try: () =>
+                  materializeAntigravityProjectOverlay({
+                    profileDir: paths.profileDir,
+                    cwd,
+                    targetDir: join(tempDir, "gemini-home"),
+                    userHome,
+                    platform,
+                    disableAllMcpServers: true,
+                  }),
+                catch: spawnFailure,
+              })
+            : yield* Effect.gen(function* () {
+                const mcpRemotePolicy = yield* Effect.tryPromise({
+                  try: () =>
+                    resolveAntigravitySessionMcpRemotePolicy({
+                      profileDir: paths.profileDir,
+                      cwd,
+                      runtimeEnv: sessionEnv,
+                    }),
+                  catch: spawnFailure,
+                });
+                const disableMcpServers = new Set<string>([
+                  ...(launch?.preloadedMcpServerNames ?? []),
+                  ...mcpRemotePolicy.unauthenticatedServerNames,
+                ]);
+                return yield* Effect.tryPromise({
+                  try: () =>
+                    materializeAntigravityProjectOverlay({
+                      profileDir: paths.profileDir,
+                      cwd,
+                      targetDir: join(tempDir, "gemini-home"),
+                      userHome,
+                      platform,
+                      ...(disableMcpServers.size > 0 ? { disableMcpServers } : {}),
+                      ...(Object.keys(mcpRemotePolicy.mcpServerEnvOverrides).length > 0
+                        ? { mcpServerEnvOverrides: mcpRemotePolicy.mcpServerEnvOverrides }
+                        : {}),
+                      ...(mcpRemotePolicy.baseMcpConfigDoc !== null
+                        ? { baseMcpConfigSnapshot: mcpRemotePolicy.baseMcpConfigDoc }
+                        : {}),
+                      ...(mcpRemotePolicy.hasEnabledMcpRemoteServers ||
+                      mcpRemotePolicy.hasEnabledStdioMcpServers
+                        ? { forceMcpConfigOverlay: true }
+                        : {}),
+                      transformMcpServerEntry: (serverName, entry) =>
+                        wrapAntigravityMcpConfigEntryWithElicitationProxy({
+                          serverName,
+                          entry,
+                          bridge: launch?.mcpElicitationBridge,
+                          runtimeEnv: sessionEnv,
+                          platform,
+                        }),
+                    }),
+                  catch: spawnFailure,
+                });
+              });
         sessionEnv.GEMINI_HOME = effectiveProfileDir;
         return {
           command: executable,
@@ -1660,9 +1824,9 @@ export function makeAntigravityDescriptor(
       : {}),
     agentModeFor: ({ runtimeMode, interactionMode, availableModeIds }) =>
       antigravityAgentMode(runtimeMode, interactionMode, availableModeIds),
-    // `agy acp` 1.5 accepts `type: "http"` MCP servers in `session/new` /
+    // `agy acp` 1.5.24-1.5.25 accepts `type: "http"` MCP servers in `session/new` /
     // `session/resume` / `session/load` while omitting `mcpCapabilities.http`
-    // in `initialize` (google-antigravity/antigravity-cli#1604).
+    // in `initialize` (google-antigravity/antigravity-cli#1604); 1.5.26+ advertises it.
     assumeHttpMcp: true,
     resolveSessionMcpServers: ({ cwd, environment, mcpElicitationBridge }) => {
       const sanitizedEnv = stripAntigravityAmbientEnv(environment ?? process.env);
@@ -1697,16 +1861,19 @@ export function makeAntigravityDescriptor(
     classifyPermissionRequest: antigravityQuestion,
     classifyElicitationForm: extractAntigravityElicitationForm,
     permissionOptionWarning: antigravityOptionWarning,
+    permissionRequestMetadata: extractAntigravityPermissionMetadata,
     clientSessionApprovals: true,
     onEphemeralSessionClosed: (sessionId) =>
       removeAntigravitySessionFiles(paths.profileDir, sessionId),
     deleteStoredSession: (sessionId, protectedSessionIds) =>
       removeAntigravityConversationTree(paths.profileDir, sessionId, protectedSessionIds),
+    measureStoredSession: (sessionId, protectedSessionIds) =>
+      measureAntigravityConversationTree(paths.profileDir, sessionId, protectedSessionIds),
     cancellationNotice: "The request was cancelled by the client.",
     // Tool text bounded, no inline images, `call_mcp_tool` shown as the MCP tool.
     normalizeSessionUpdate: normalizeAntigravitySessionUpdate,
     normalizeToolCall: normalizeAntigravityToolCall,
-    // Images and audio inline, PDFs linked, text files embedded.
+    // Images and audio inline, videos and PDFs embedded on 1.5.27+ (PDFs linked on older/oversized), text embedded.
     attachmentDelivery: antigravityAttachmentDelivery,
     // Each launch shows as a subagent, read from the CLI's own records.
     subagents: antigravitySubagents(paths.profileDir),
@@ -1933,7 +2100,16 @@ export function makeAntigravityDescriptor(
       readMemberTranscript: (readInput) =>
         readAntigravitySwarmMemberTranscript(paths.profileDir, readInput),
     },
-    compactDeferredMcpTools: true,
+    // 1.5.26+ loads ACP client MCP tools lazily by default and honors
+    // `_meta["antigravity/alwaysLoad"]` per tool, so compact `tool_help` /
+    // `tool_call` wrapping is only needed on 1.5.24-1.5.25.
+    compactDeferredMcpTools: (initializeResult) =>
+      !antigravitySupportsNativeLazyMcp(initializeResult),
+    resumeRequiresSameCwd: true,
+    buildEagerMcpSessionMeta: (initializeResult, eagerMcpServerNames) =>
+      antigravitySupportsNativeLazyMcp(initializeResult) && eagerMcpServerNames.length > 0
+        ? { antigravity: { eagerMcpServers: [...eagerMcpServerNames] } }
+        : undefined,
     systemPromptAppend: {
       previewPanelProvider: "antigravity",
       mcpToolPrefix: (serverName) => `mcp_${serverName}_`,

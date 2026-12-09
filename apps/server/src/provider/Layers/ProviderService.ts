@@ -41,6 +41,7 @@ import {
   ThreadGoalStatus,
   TrimmedNonEmptyString,
   ProviderInstanceId,
+  defaultInstanceIdForDriver,
   type ProviderDriverKind,
   type ProviderRuntimeEvent,
   type ProviderSession,
@@ -434,6 +435,18 @@ function readPersistedCwd(
   if (typeof rawCwd !== "string") return undefined;
   const trimmed = rawCwd.trim();
   return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function readResumeCursorIdentity(cursor: unknown): string | undefined {
+  if (!cursor || typeof cursor !== "object" || Array.isArray(cursor)) return undefined;
+  const record = cursor as { readonly sessionId?: unknown; readonly resume?: unknown };
+  if (typeof record.sessionId === "string" && record.sessionId.trim().length > 0) {
+    return `sessionId:${record.sessionId.trim()}`;
+  }
+  if (typeof record.resume === "string" && record.resume.trim().length > 0) {
+    return `resume:${record.resume.trim()}`;
+  }
+  return undefined;
 }
 
 const dieOnMissingBindingInstanceId = (
@@ -1395,7 +1408,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
             threadId: input.binding.threadId,
             provider: input.binding.provider,
             providerInstanceId: bindingInstanceId,
-            ...(persistedCwd ? { cwd: persistedCwd } : {}),
+            ...(persistedCwd ? { cwd: persistedCwd, resumeCursorCwd: persistedCwd } : {}),
             ...(persistedModelSelection ? { modelSelection: persistedModelSelection } : {}),
             ...(hasResumeCursor ? { resumeCursor: input.binding.resumeCursor } : {}),
             ...(readPersistedRoomToolsRequest(input.binding.runtimePayload)
@@ -1667,9 +1680,23 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
       // (a start handed a seed carries it already).
       const owesHistorySeed =
         historyOwed && input.contextSeed === undefined && input.forkFrom === undefined;
-      const effectiveCwd =
-        input.cwd ??
-        (persistedSharesHistory ? readPersistedCwd(persistedBinding?.runtimePayload) : undefined);
+      const persistedCwd = persistedSharesHistory
+        ? readPersistedCwd(persistedBinding?.runtimePayload)
+        : undefined;
+      const effectiveCwd = input.cwd ?? persistedCwd;
+      const resumeCursorCwd =
+        effectiveResumeCursor !== undefined &&
+        effectiveResumeCursor !== null &&
+        persistedCwd !== undefined &&
+        (input.resumeCursor === undefined ||
+          input.resumeCursor === null ||
+          (persistedBinding?.resumeCursor !== undefined &&
+            (input.resumeCursor === persistedBinding.resumeCursor ||
+              (readResumeCursorIdentity(input.resumeCursor) !== undefined &&
+                readResumeCursorIdentity(input.resumeCursor) ===
+                  readResumeCursorIdentity(persistedBinding.resumeCursor)))))
+          ? persistedCwd
+          : undefined;
       yield* Effect.annotateCurrentSpan({
         "provider.kind": resolvedProvider,
         "provider.resume_cursor.source":
@@ -1711,6 +1738,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
       // strip any caller-supplied cursor and derive it from the persisted binding
       // so stale cursors or `historyOwed` bindings cannot slip through.
       let forkFromWithCursor = rawStartInput.forkFrom;
+      let forkSourceCwd: string | undefined;
       if (forkFromWithCursor !== undefined) {
         const { sourceResumeCursor: _ignoredSourceCursor, ...cleanForkFrom } = forkFromWithCursor;
         const sourceSessionId = cleanForkFrom.providerThreadId;
@@ -1731,6 +1759,8 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
             (cursor.sessionId === sourceSessionId || cursor.resume === sourceSessionId)
           );
         });
+        forkSourceCwd =
+          matchedSource !== undefined ? readPersistedCwd(matchedSource.runtimePayload) : undefined;
         forkFromWithCursor =
           matchedSource !== undefined && matchedSource.resumeCursor !== null
             ? {
@@ -1758,6 +1788,8 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
             providerInstanceId: resolvedInstanceId,
             ...(effectiveCwd !== undefined ? { cwd: effectiveCwd } : {}),
             ...(effectiveResumeCursor !== undefined ? { resumeCursor: effectiveResumeCursor } : {}),
+            ...(resumeCursorCwd !== undefined ? { resumeCursorCwd } : {}),
+            ...(forkSourceCwd !== undefined ? { forkSourceCwd } : {}),
             // An early start reopens the conversation or fails: starting it fresh
             // instead is left to the ordinary start, which tells the thread.
             ...(early &&
@@ -3908,6 +3940,10 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
                   tokenBudget: current.supportsTokenBudget
                     ? (current.snapshot.tokenBudget ?? null)
                     : null,
+                  timeUsedSeconds: accumulateManagedGoalElapsedSeconds(
+                    current,
+                    yield* Clock.currentTimeMillis,
+                  ),
                   context: input.context,
                 });
           current.pendingPromptKind = null;
@@ -5128,9 +5164,100 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
       managedGoals.delete(input.threadId);
       managedTurnRunning.delete(input.threadId);
       managedLatestContextTokens.delete(input.threadId);
-      return yield* deleteProviderThreadByKey(input.threadId);
+      yield* deleteProviderThreadByKey(input.threadId);
     },
   );
+
+  const inspectThreadStoredSessions: NonNullable<
+    ProviderServiceShape["inspectThreadStoredSessions"]
+  > = Effect.fn("inspectThreadStoredSessions")(function* (threadIds) {
+    const targetSet = new Set<ThreadId>(threadIds);
+    if (targetSet.size === 0) {
+      return { targets: [], unmeasuredThreadIds: [] };
+    }
+    const allBindings = yield* directory
+      .listBindings()
+      .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<Awaited<never>>));
+    const protectedCursorsByInstance = new Map<ProviderInstanceId, Array<unknown>>();
+
+    for (const binding of allBindings) {
+      const parsedKey = parseSessionKey(binding.threadId);
+      const belongsToBatch =
+        parsedKey.kind !== "side" && targetSet.has(sessionKeyThreadId(binding.threadId));
+      if (!belongsToBatch && binding.resumeCursor !== undefined && binding.resumeCursor !== null) {
+        const instanceId =
+          binding.providerInstanceId ?? defaultInstanceIdForDriver(binding.provider);
+        const list = protectedCursorsByInstance.get(instanceId) ?? [];
+        list.push(binding.resumeCursor);
+        protectedCursorsByInstance.set(instanceId, list);
+      }
+    }
+
+    const targetsByPath = new Map<
+      string,
+      { readonly path: string; bytes: number; readonly threadIds: Set<ThreadId> }
+    >();
+    const unmeasuredThreadIds = new Set<ThreadId>();
+    const admissionCache = new Map<ThreadId, boolean>();
+
+    for (const binding of allBindings) {
+      const parsedKey = parseSessionKey(binding.threadId);
+      if (parsedKey.kind === "side") continue;
+      const baseThreadId = sessionKeyThreadId(binding.threadId);
+      if (!targetSet.has(baseThreadId)) continue;
+
+      let admitted = admissionCache.get(baseThreadId);
+      if (admitted === undefined) {
+        admitted = (yield* admission.refusal(baseThreadId)) === null;
+        admissionCache.set(baseThreadId, admitted);
+      }
+      if (!admitted) continue;
+
+      const instanceId = binding.providerInstanceId ?? defaultInstanceIdForDriver(binding.provider);
+      const adapterOption = yield* registry.getByInstance(instanceId).pipe(Effect.option);
+      if (Option.isNone(adapterOption)) continue;
+      const adapter = adapterOption.value;
+
+      if (
+        adapter.measureStoredSession !== undefined &&
+        binding.resumeCursor !== undefined &&
+        binding.resumeCursor !== null
+      ) {
+        const protectedCursors = protectedCursorsByInstance.get(instanceId) ?? [];
+        const measured = yield* adapter
+          .measureStoredSession({
+            resumeCursor: binding.resumeCursor,
+            protectedCursors,
+          })
+          .pipe(Effect.catchCause(() => Effect.succeed([])));
+        for (const item of measured) {
+          const canonical = NodePath.resolve(item.path);
+          const existing = targetsByPath.get(canonical);
+          if (existing) {
+            existing.bytes = Math.max(existing.bytes, item.bytes);
+            existing.threadIds.add(baseThreadId);
+          } else {
+            targetsByPath.set(canonical, {
+              path: canonical,
+              bytes: item.bytes,
+              threadIds: new Set([baseThreadId]),
+            });
+          }
+        }
+      } else if (adapter.deleteThread !== undefined) {
+        unmeasuredThreadIds.add(baseThreadId);
+      }
+    }
+
+    return {
+      targets: [...targetsByPath.values()].map((entry) => ({
+        path: entry.path,
+        bytes: entry.bytes,
+        threadIds: [...entry.threadIds],
+      })),
+      unmeasuredThreadIds: [...unmeasuredThreadIds],
+    };
+  });
 
   const deleteProviderThreadByKey = Effect.fn("deleteProviderThreadByKey")(function* (
     threadId: ThreadId,
@@ -5551,6 +5678,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
     agentSession,
     sendSubagentInput,
     deleteThread,
+    inspectThreadStoredSessions,
     listAgentProcesses: getAdapterEntries.pipe(
       Effect.flatMap((entries) =>
         Effect.forEach(entries, ([, adapter]) =>

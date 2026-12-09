@@ -83,10 +83,15 @@ import type {
   IssueListInput,
   IssueListResult,
   IssueReactionInput,
+  IssueSeenSnapshot,
+  IssueSeenUpdateInput,
   IssueSetStateInput,
   IssueSetStateResult,
   IssueUpdateCommentInput,
   IssueUpdateInput,
+  JiraAuthStatusResult,
+  JiraCredentialsClearInput,
+  JiraCredentialsSaveInput,
 } from "./issue.ts";
 import type {
   PullRequestActionInput,
@@ -323,11 +328,15 @@ import type {
   CommandRunStartResult,
   ClientOrchestrationCommand,
   OrchestrationGetFullThreadDiffInput,
+  OrchestrationEstimateThreadStorageInput,
+  OrchestrationEstimateThreadStorageResult,
   OrchestrationGetFullThreadDiffResult,
   OrchestrationGetTurnFileInput,
   OrchestrationGetTurnFileResult,
   OrchestrationListProjectMediaInput,
   OrchestrationListProjectMediaResult,
+  OrchestrationMeasureDeletedThreadRecoveryInput,
+  OrchestrationMeasureDeletedThreadRecoveryResult,
   OrchestrationReadChatMediaInput,
   OrchestrationReadChatMediaResult,
   OrchestrationGetRevertPlanInput,
@@ -381,6 +390,10 @@ import type {
   GitHubAuthState,
   StartGitHubAuthInput,
   CancelGitHubAuthInput,
+  GitHubAccountSwitchInput,
+  AzureDevOpsAuthState,
+  AzureDevOpsPatSignInInput,
+  AzureDevOpsSignOutInput,
   SourceControlTokenSignInInput,
   SourceControlHostSignOutInput,
   SourceControlHostAuthResult,
@@ -392,6 +405,12 @@ import type {
   ReportProblemInput,
   ReportProblemResult,
 } from "./reportProblem.ts";
+import type {
+  GitHubStarTelemetryEvent,
+  RepositoryStarStatus,
+  StarRepositoryInput,
+  StarRepositoryResult,
+} from "./repositoryStar.ts";
 
 export interface ContextMenuItem<T extends string = string> {
   id: T;
@@ -2264,6 +2283,13 @@ export interface LocalApi {
     getSourceControlSetup: () => Promise<SourceControlSetupState>;
     startGitHubAuth: (input?: StartGitHubAuthInput) => Promise<GitHubAuthState>;
     cancelGitHubAuth: (input?: CancelGitHubAuthInput) => Promise<void>;
+    switchGitHubAccount: (input: GitHubAccountSwitchInput) => Promise<SourceControlHostAuthResult>;
+    startAzureDevOpsAuth: () => Promise<AzureDevOpsAuthState>;
+    cancelAzureDevOpsAuth: () => Promise<void>;
+    signInAzureDevOpsPat: (
+      input: AzureDevOpsPatSignInInput,
+    ) => Promise<SourceControlHostAuthResult>;
+    signOutAzureDevOps: (input: AzureDevOpsSignOutInput) => Promise<SourceControlHostAuthResult>;
     signInSourceControlToken: (
       input: SourceControlTokenSignInInput,
     ) => Promise<SourceControlHostAuthResult>;
@@ -2278,6 +2304,12 @@ export interface LocalApi {
     getReportProblemAccount: () => Promise<ReportProblemAccount>;
     /** Posts a bug report to GitHub from this computer's GitHub account. */
     reportProblem: (input: ReportProblemInput) => Promise<ReportProblemResult>;
+    /** Whether the owner's GitHub account on this computer has starred Threadlines. */
+    getRepositoryStarStatus: () => Promise<RepositoryStarStatus>;
+    /** Stars Threadlines on GitHub from the owner's verified GitHub account. */
+    starRepository: (input: StarRepositoryInput) => Promise<StarRepositoryResult>;
+    /** Records an anonymous GitHub star prompt or external support link click. */
+    recordGitHubStarEvent: (input: GitHubStarTelemetryEvent) => Promise<void>;
     updateSourceControlTool: (
       input: SourceControlToolUpdateInput,
     ) => Promise<SourceControlToolUpdateResult>;
@@ -2772,6 +2804,10 @@ export interface EnvironmentApi {
     updateComment: (input: IssueUpdateCommentInput) => Promise<void>;
     setState: (input: IssueSetStateInput) => Promise<IssueSetStateResult>;
     setReaction: (input: IssueReactionInput) => Promise<void>;
+    updateSeen: (input: IssueSeenUpdateInput) => Promise<IssueSeenSnapshot>;
+    jiraStatus: () => Promise<JiraAuthStatusResult>;
+    jiraSaveCredentials: (input: JiraCredentialsSaveInput) => Promise<JiraAuthStatusResult>;
+    jiraClearCredentials: (input: JiraCredentialsClearInput) => Promise<JiraAuthStatusResult>;
   };
   orchestration: {
     dispatchCommand: (command: ClientOrchestrationCommand) => Promise<{ sequence: number }>;
@@ -2800,6 +2836,12 @@ export interface EnvironmentApi {
       input: OrchestrationGetTurnActivitiesInput,
     ) => Promise<OrchestrationGetTurnActivitiesResult>;
     getArchivedShellSnapshot: () => Promise<OrchestrationShellSnapshot>;
+    estimateThreadStorage?: (
+      input: OrchestrationEstimateThreadStorageInput,
+    ) => Promise<OrchestrationEstimateThreadStorageResult>;
+    measureDeletedThreadRecovery?: (
+      input: OrchestrationMeasureDeletedThreadRecoveryInput,
+    ) => Promise<OrchestrationMeasureDeletedThreadRecoveryResult>;
     subscribeShell: (
       callback: (event: OrchestrationShellStreamItem) => void,
       options?: {

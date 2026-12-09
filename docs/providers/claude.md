@@ -94,19 +94,22 @@ output Claude needs. Turn it on in `Settings -> Threads` under New threads (`Cla
 is off unless you turn it on, and applies to every Claude account.
 
 - **No restart.** The next new Claude chat starts in Code Mode. Chats already started keep the mode
-  they began in, whichever way you set the switch later, because Claude Code reopens a Code Mode
-  conversation only in Code Mode. Turning it off never breaks an old Code Mode chat.
+  they began in, whichever way you set the switch later, so turning it off never changes an active
+  Code Mode chat.
 - **In the chat.** The tool calls a program makes show up as ordinary steps (Read, Bash, Edit and
   so on) and ask for approval one by one, as they would without Code Mode. The program itself
   isn't shown.
 - **When Claude Code can't use it**, for example on a model older than Opus 5.5 or Sonnet 5.5, or
   with an API key helper, the chat shows Claude Code's reason once and that chat goes on without
-  Code Mode. A chat that already ran in Code Mode keeps it: Claude Code won't reopen it until the
-  cause is fixed, such as switching back to a model that supports it.
+  Code Mode. On Claude Code 2.1.339 and later, a resumed Code Mode chat whose model or setup can't
+  use Code Mode usually switches to ordinary tools for good, and Threadlines clears Code Mode from
+  that chat's resume state once it opens. On older Claude Code versions (or when Claude Code refuses
+  a resume over a temporary error), the chat keeps Code Mode until the cause is fixed.
 - **Auto mode.** Claude Code's safety check reads each program once before it runs, not each tool
   call the program makes, so it can't see values the program works out as it runs.
-- **Rooms.** A quick side answer from a Code Mode chat can't copy that chat (its read-only tools
-  rule Code Mode out), so it answers from the room's recent messages instead.
+- **Rooms.** On Claude Code 2.1.339 and later with a direct Anthropic connection, a quick side
+  answer forks a Code Mode chat into ordinary read-only tools. On older versions, or behind a custom
+  gateway or third-party provider, it answers from the room's recent messages instead.
 
 Threadlines turns it on with `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1` in the session's `--settings`,
 the only place `claude -p` and the Agent SDK read it, and records the choice in the chat's resume

@@ -7,9 +7,15 @@ import {
   decodeBitbucketCommentsJson,
   decodeBitbucketConflictsJson,
   decodeBitbucketDiffStatJson,
+  decodeBitbucketKeyedStatusesJson,
+  decodeBitbucketPullRequestJson,
   decodeBitbucketPullRequestPageJson,
   decodeBitbucketRepositoryPermissionJson,
   decodeBitbucketStatusesJson,
+  deriveBitbucketChecksState,
+  deriveBitbucketReviewDecision,
+  mergeBitbucketKeyedChecks,
+  partitionBitbucketComments,
 } from "./bitbucketPullRequest.ts";
 
 const pullRequest = (overrides: Record<string, unknown>) => ({
@@ -57,6 +63,22 @@ describe("decodeBitbucketPullRequestPageJson", () => {
     );
     assert.equal(page.items[0]?.createdAt, "2026-08-30T10:00:00.123Z");
     assert.equal(page.next, "https://api.bitbucket.org/2.0/next");
+  });
+
+  it("decodes merge_commit.hash into mergeCommitShas", () => {
+    const page = success(
+      decodeBitbucketPullRequestPageJson(
+        JSON.stringify({
+          values: [
+            pullRequest({ id: 1, state: "MERGED", merge_commit: { hash: "abcdef123456" } }),
+            pullRequest({ id: 2, state: "OPEN", merge_commit: null }),
+          ],
+        }),
+      ),
+    );
+
+    assert.deepStrictEqual(page.items[0]?.mergeCommitShas, ["abcdef123456"]);
+    assert.isUndefined(page.items[1]?.mergeCommitShas);
   });
 
   it("keeps the reviewers under the uuid a write takes, and reads a vote as a verdict", () => {
@@ -271,5 +293,130 @@ describe("decodeBitbucketRepositoryPermissionJson", () => {
       ),
       true,
     );
+  });
+});
+
+describe("Bitbucket PR automation decoders", () => {
+  it("decodes headSha, isCrossRepository, and participant viewerIsAuthor", () => {
+    const decoded = success(
+      decodeBitbucketPullRequestJson(
+        JSON.stringify(
+          pullRequest({
+            source: {
+              branch: { name: "feature/tidy" },
+              commit: { hash: "9e0b7a1f3c4d" },
+              repository: { full_name: "forker/tools" },
+            },
+            destination: {
+              branch: { name: "main" },
+              repository: { full_name: "acme/tools" },
+            },
+            participants: [
+              {
+                user: { nickname: "octocat" },
+                state: "approved",
+                approved: true,
+                participated_on: "2026-08-31T09:00:00+00:00",
+              },
+              {
+                user: { nickname: "hubot" },
+                state: "changes_requested",
+                participated_on: "2026-08-31T09:05:00+00:00",
+              },
+            ],
+          }),
+        ),
+        "octocat",
+      ),
+    );
+
+    assert.equal(decoded.headSha, "9e0b7a1f3c4d");
+    assert.equal(decoded.isCrossRepository, true);
+    assert.deepStrictEqual(
+      decoded.reviews.map((review) => [
+        review.author?.login,
+        review.reviewState,
+        review.viewerIsAuthor,
+      ]),
+      [
+        ["octocat", "approved", true],
+        ["hubot", "changes-requested", false],
+      ],
+    );
+    assert.equal(deriveBitbucketReviewDecision(decoded.reviews), "changes-requested");
+  });
+
+  it("partitions inline replies solely into reviewThreads without duplicating into conversation comments", () => {
+    const { comments, reviewThreads } = partitionBitbucketComments(
+      [
+        {
+          id: 10,
+          content: { raw: "Top-level feedback" },
+          user: { nickname: "hubot" },
+          created_on: "2026-08-31T10:00:00+00:00",
+        },
+        {
+          id: 20,
+          content: { raw: "Inline root" },
+          user: { nickname: "hubot" },
+          created_on: "2026-08-31T10:01:00+00:00",
+          inline: { path: "src/app.ts", to: 14 },
+        },
+        {
+          id: 21,
+          content: { raw: "Reply to inline root without inline.path" },
+          user: { nickname: "octocat" },
+          created_on: "2026-08-31T10:02:00+00:00",
+          parent: { id: 20 },
+        },
+        {
+          id: 22,
+          content: { raw: "Nested reply" },
+          user: { nickname: "hubot" },
+          created_on: "2026-08-31T10:03:00+00:00",
+          parent: { id: 21 },
+        },
+      ],
+      "octocat",
+    );
+
+    assert.deepStrictEqual(
+      comments.map((comment) => comment.id),
+      ["10"],
+    );
+    assert.deepStrictEqual(
+      reviewThreads.map((thread) => [thread.id, thread.comments.map((c) => c.id)]),
+      [["20", ["20", "21", "22"]]],
+    );
+  });
+
+  it("merges paginated keyed statuses and derives checksState", () => {
+    const page1 = success(
+      decodeBitbucketKeyedStatusesJson(
+        JSON.stringify({
+          values: [
+            { key: "ci", name: "CI", state: "FAILED" },
+            { key: "lint", name: "Lint", state: "INPROGRESS" },
+          ],
+          next: "https://api.bitbucket.org/2.0/next",
+        }),
+      ),
+    );
+    const page2 = success(
+      decodeBitbucketKeyedStatusesJson(
+        JSON.stringify({
+          values: [{ key: "ci", name: "CI", state: "SUCCESSFUL" }],
+        }),
+      ),
+    );
+    const merged = mergeBitbucketKeyedChecks([...page1.items, ...page2.items]);
+    assert.deepStrictEqual(
+      merged.map((check) => [check.name, check.status]),
+      [
+        ["CI", "success"],
+        ["Lint", "pending"],
+      ],
+    );
+    assert.equal(deriveBitbucketChecksState(merged), "pending");
   });
 });

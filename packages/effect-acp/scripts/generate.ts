@@ -13,7 +13,7 @@ import { Command, Flag } from "effect/cli";
 import { FetchHttpClient, HttpClient, HttpClientResponse } from "effect/http";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
-const CURRENT_SCHEMA_RELEASE = "schema-v1.35.0";
+const CURRENT_SCHEMA_RELEASE = "schema-v1.36.1";
 
 interface GenerateCommandError {
   readonly _tag: "GenerateCommandError";

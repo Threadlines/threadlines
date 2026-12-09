@@ -158,7 +158,15 @@ export const isLinkedWorktreeCheckout = (
     const fs = yield* FileSystem.FileSystem;
     const separator = trimmed.includes("\\") && !trimmed.includes("/") ? "\\" : "/";
     const dotGit = `${trimmed.replace(/[/\\]+$/u, "")}${separator}.git`;
-    return yield* fs.stat(dotGit).pipe(
+    const isGitLinked = yield* fs.stat(dotGit).pipe(
+      Effect.map((info) => info.type === "File"),
+      Effect.orElseSucceed(() => false),
+    );
+    if (isGitLinked) {
+      return true;
+    }
+    const jjRepoPointer = `${trimmed.replace(/[/\\]+$/u, "")}${separator}.jj${separator}repo`;
+    return yield* fs.stat(jjRepoPointer).pipe(
       Effect.map((info) => info.type === "File"),
       Effect.orElseSucceed(() => false),
     );
@@ -183,23 +191,45 @@ export const resolveLinkedWorktreeMainCheckout = (
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const checkout = path.resolve(cwd.trim());
-    const pointer = yield* fs.readFileString(path.join(checkout, ".git"));
-    const gitdirLine = pointer
-      .split(/\r?\n/u)
-      .find((line) => line.startsWith("gitdir:"))
-      ?.slice("gitdir:".length)
-      .trim();
-    if (!gitdirLine) return undefined;
-    const adminDir = yield* fs.realPath(path.resolve(checkout, gitdirLine));
-    const commonDirLine = (yield* fs.readFileString(path.join(adminDir, "commondir"))).trim();
-    const commonDir = yield* fs.realPath(path.resolve(adminDir, commonDirLine));
-    if (path.basename(commonDir) !== ".git") return undefined;
-    const mainCheckout = path.dirname(commonDir);
-    const mainDotGit = path.join(mainCheckout, ".git");
-    if ((yield* fs.stat(mainDotGit)).type !== "Directory") return undefined;
-    if ((yield* fs.realPath(mainDotGit)) !== commonDir) return undefined;
-    // The admin folder must be one of this repository's own worktrees.
-    if (path.dirname(adminDir) !== path.join(commonDir, "worktrees")) return undefined;
+    const dotGitStat = yield* fs
+      .stat(path.join(checkout, ".git"))
+      .pipe(Effect.orElseSucceed(() => null));
+    if (dotGitStat?.type === "File") {
+      const pointer = yield* fs.readFileString(path.join(checkout, ".git"));
+      const gitdirLine = pointer
+        .split(/\r?\n/u)
+        .find((line) => line.startsWith("gitdir:"))
+        ?.slice("gitdir:".length)
+        .trim();
+      if (!gitdirLine) return undefined;
+      const adminDir = yield* fs.realPath(path.resolve(checkout, gitdirLine));
+      const commonDirLine = (yield* fs.readFileString(path.join(adminDir, "commondir"))).trim();
+      const commonDir = yield* fs.realPath(path.resolve(adminDir, commonDirLine));
+      if (path.basename(commonDir) !== ".git") return undefined;
+      const mainCheckout = path.dirname(commonDir);
+      const mainDotGit = path.join(mainCheckout, ".git");
+      if ((yield* fs.stat(mainDotGit)).type !== "Directory") return undefined;
+      if ((yield* fs.realPath(mainDotGit)) !== commonDir) return undefined;
+      // The admin folder must be one of this repository's own worktrees.
+      if (path.dirname(adminDir) !== path.join(commonDir, "worktrees")) return undefined;
+      return mainCheckout;
+    }
+
+    // Secondary Jujutsu workspace: `.jj/repo` is a file pointing to `<main>/.jj/repo`.
+    const dotJjDir = path.join(checkout, ".jj");
+    const jjRepoPointerPath = path.join(dotJjDir, "repo");
+    const jjRepoStat = yield* fs.stat(jjRepoPointerPath).pipe(Effect.orElseSucceed(() => null));
+    if (jjRepoStat?.type !== "File") return undefined;
+    const rawPointer = (yield* fs.readFileString(jjRepoPointerPath)).trim();
+    if (rawPointer.length === 0) return undefined;
+    const jjRepoDir = yield* fs.realPath(path.resolve(dotJjDir, rawPointer));
+    if (path.basename(jjRepoDir) !== "repo") return undefined;
+    const mainDotJj = path.dirname(jjRepoDir);
+    if (path.basename(mainDotJj) !== ".jj") return undefined;
+    const mainCheckout = path.dirname(mainDotJj);
+    const mainJjRepo = path.join(mainCheckout, ".jj", "repo");
+    if ((yield* fs.stat(mainJjRepo)).type !== "Directory") return undefined;
+    if ((yield* fs.realPath(mainJjRepo)) !== jjRepoDir) return undefined;
     return mainCheckout;
   }).pipe(Effect.orElseSucceed(() => undefined));
 
@@ -229,8 +259,12 @@ export const resolveFollowedSessionCwd = (input: {
       const dotGit = yield* fs
         .stat(path.join(candidate, ".git"))
         .pipe(Effect.orElseSucceed(() => null));
-      if (dotGit !== null) {
-        return dotGit.type === "File" ? candidate : input.configuredCwd;
+      const jjRepo = yield* fs
+        .stat(path.join(candidate, ".jj", "repo"))
+        .pipe(Effect.orElseSucceed(() => null));
+      if (dotGit !== null || jjRepo !== null) {
+        const isLinked = dotGit?.type === "File" || jjRepo?.type === "File";
+        return isLinked ? candidate : input.configuredCwd;
       }
       const parent = path.dirname(candidate);
       if (parent === candidate) {
@@ -240,11 +274,16 @@ export const resolveFollowedSessionCwd = (input: {
     }
   });
 
-/** The nearest checkout containing `start`, and whether it is a linked worktree. */
+/** The nearest checkout containing `start`, and its VCS marker kinds. */
 const nearestCheckout = (
   start: string,
 ): Effect.Effect<
-  { readonly root: string; readonly linked: boolean } | undefined,
+  | {
+      readonly root: string;
+      readonly gitKind: "dir" | "file" | null;
+      readonly jjRepoKind: "dir" | "file" | null;
+    }
+  | undefined,
   never,
   FileSystem.FileSystem | Path.Path
 > =>
@@ -256,8 +295,15 @@ const nearestCheckout = (
       const dotGit = yield* fs
         .stat(path.join(candidate, ".git"))
         .pipe(Effect.orElseSucceed(() => null));
-      if (dotGit !== null) {
-        return { root: candidate, linked: dotGit.type === "File" };
+      const jjRepo = yield* fs
+        .stat(path.join(candidate, ".jj", "repo"))
+        .pipe(Effect.orElseSucceed(() => null));
+      const gitKind =
+        dotGit?.type === "Directory" ? "dir" : dotGit?.type === "File" ? "file" : null;
+      const jjRepoKind =
+        jjRepo?.type === "Directory" ? "dir" : jjRepo?.type === "File" ? "file" : null;
+      if (gitKind !== null || jjRepoKind !== null) {
+        return { root: candidate, gitKind, jjRepoKind };
       }
       const parent = path.dirname(candidate);
       if (parent === candidate) {
@@ -268,36 +314,68 @@ const nearestCheckout = (
   });
 
 /**
- * The repository a checkout belongs to, as the real path of its shared git
- * directory. A primary clone owns `.git` itself; a linked worktree's `.git`
- * file points at its own git dir, whose `commondir` file names the shared one.
- * Undefined when the pointer can't be read.
+ * Canonical repository identity paths a checkout belongs to (shared `.git`
+ * common dir, shared `.jj/repo` dir, and backing Git store from `git_target`).
+ * Comparing sets lets colocated main checkouts, Git linked worktrees, and
+ * secondary Jujutsu workspaces all recognize the same underlying repository.
  */
-const repositoryOf = (checkout: {
+const repositoriesOf = (checkout: {
   readonly root: string;
-  readonly linked: boolean;
-}): Effect.Effect<string | undefined, never, FileSystem.FileSystem | Path.Path> =>
+  readonly gitKind: "dir" | "file" | null;
+  readonly jjRepoKind: "dir" | "file" | null;
+}): Effect.Effect<ReadonlyArray<string>, never, FileSystem.FileSystem | Path.Path> =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const realPath = (value: string) => fs.realPath(value).pipe(Effect.orElseSucceed(() => value));
-    if (!checkout.linked) {
-      return yield* realPath(path.join(checkout.root, ".git"));
+    const identities: string[] = [];
+
+    if (checkout.gitKind === "dir") {
+      identities.push(yield* realPath(path.join(checkout.root, ".git")));
+    } else if (checkout.gitKind === "file") {
+      const pointer = yield* fs
+        .readFileString(path.join(checkout.root, ".git"))
+        .pipe(Effect.orElseSucceed(() => ""));
+      const gitDirLine = /^gitdir:\s*(.+)$/mu.exec(pointer)?.[1]?.trim();
+      if (gitDirLine && gitDirLine.length > 0) {
+        const gitDir = path.resolve(checkout.root, gitDirLine);
+        const commonDir = yield* fs
+          .readFileString(path.join(gitDir, "commondir"))
+          .pipe(Effect.orElseSucceed(() => ""));
+        identities.push(
+          yield* realPath(
+            commonDir.trim().length > 0 ? path.resolve(gitDir, commonDir.trim()) : gitDir,
+          ),
+        );
+      }
     }
-    const pointer = yield* fs
-      .readFileString(path.join(checkout.root, ".git"))
-      .pipe(Effect.orElseSucceed(() => ""));
-    const gitDirLine = /^gitdir:\s*(.+)$/mu.exec(pointer)?.[1]?.trim();
-    if (gitDirLine === undefined || gitDirLine.length === 0) {
-      return undefined;
+
+    if (checkout.jjRepoKind !== null) {
+      const dotJjDir = path.join(checkout.root, ".jj");
+      let jjRepoDir: string | null = null;
+      if (checkout.jjRepoKind === "dir") {
+        jjRepoDir = yield* realPath(path.join(dotJjDir, "repo"));
+      } else {
+        const rawPointer = (yield* fs
+          .readFileString(path.join(dotJjDir, "repo"))
+          .pipe(Effect.orElseSucceed(() => ""))).trim();
+        if (rawPointer.length > 0) {
+          jjRepoDir = yield* realPath(path.resolve(dotJjDir, rawPointer));
+        }
+      }
+      if (jjRepoDir !== null) {
+        identities.push(jjRepoDir);
+        const storeDir = path.join(jjRepoDir, "store");
+        const gitTarget = (yield* fs
+          .readFileString(path.join(storeDir, "git_target"))
+          .pipe(Effect.orElseSucceed(() => ""))).trim();
+        if (gitTarget.length > 0) {
+          identities.push(yield* realPath(path.resolve(storeDir, gitTarget)));
+        }
+      }
     }
-    const gitDir = path.resolve(checkout.root, gitDirLine);
-    const commonDir = yield* fs
-      .readFileString(path.join(gitDir, "commondir"))
-      .pipe(Effect.orElseSucceed(() => ""));
-    return yield* realPath(
-      commonDir.trim().length > 0 ? path.resolve(gitDir, commonDir.trim()) : gitDir,
-    );
+
+    return identities;
   });
 
 /**
@@ -357,11 +435,11 @@ export const resolveEditedCheckout = (input: {
     if (areFilesystemPathsEqual(home.root, edited.root)) {
       return input.configuredCwd;
     }
-    const homeRepository = yield* repositoryOf(home);
-    const editedRepository = yield* repositoryOf(edited);
-    return homeRepository !== undefined &&
-      editedRepository !== undefined &&
-      areFilesystemPathsEqual(homeRepository, editedRepository)
+    const homeRepositories = yield* repositoriesOf(home);
+    const editedRepositories = yield* repositoriesOf(edited);
+    return homeRepositories.some((homeRepo) =>
+      editedRepositories.some((editedRepo) => areFilesystemPathsEqual(homeRepo, editedRepo)),
+    )
       ? edited.root
       : undefined;
   });

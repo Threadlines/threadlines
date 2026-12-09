@@ -38,7 +38,10 @@ const failLoadSession = process.env.T3_ACP_FAIL_LOAD_SESSION === "1";
 /** `agentInfo` to report on `initialize`, as JSON (`{"name":…,"version":…}`). */
 const agentInfo = process.env.T3_ACP_AGENT_INFO;
 /** Refuses the first prompt it gets, as an agent that errors before taking it does. */
-let failFirstPrompt = process.env.T3_ACP_FAIL_FIRST_PROMPT === "1";
+let failFirstPrompt =
+  process.env.T3_ACP_FAIL_FIRST_PROMPT === "1" || process.env.T3_ACP_FAIL_FIRST_PROMPT === "quota"
+    ? process.env.T3_ACP_FAIL_FIRST_PROMPT
+    : undefined;
 /** Ends every prompt with this stop reason and no reply, as a refusing model does. */
 const silentPromptStopReason = process.env.T3_ACP_SILENT_PROMPT_STOP_REASON;
 /** fx's retry notice, sent before that silent stop. */
@@ -456,9 +459,12 @@ const program = Effect.gen(function* () {
     Effect.gen(function* () {
       const requestedSessionId = String(request.sessionId ?? sessionId);
 
-      if (failFirstPrompt) {
-        failFirstPrompt = false;
-        return yield* AcpError.AcpRequestError.invalidParams("The mock agent refused this prompt.");
+      if (failFirstPrompt !== undefined) {
+        const mode = failFirstPrompt;
+        failFirstPrompt = undefined;
+        return yield* mode === "quota"
+          ? AcpError.AcpRequestError.quotaExceeded("Cannot continue right now.")
+          : AcpError.AcpRequestError.invalidParams("The mock agent refused this prompt.");
       }
 
       if (silentPromptStopReason) {
@@ -548,6 +554,10 @@ const program = Effect.gen(function* () {
 
       if (emitToolCalls) {
         const toolCallId = "tool-call-1";
+        const toolCommand = process.env.T3_ACP_TOOL_COMMAND
+          ? process.env.T3_ACP_TOOL_COMMAND.split(" ")
+          : ["cat", "server/package.json"];
+        const toolCommandText = toolCommand.join(" ");
 
         yield* agent.client.sessionUpdate({
           sessionId: requestedSessionId,
@@ -558,7 +568,7 @@ const program = Effect.gen(function* () {
             kind: "execute",
             status: "pending",
             rawInput: {
-              command: ["cat", "server/package.json"],
+              command: toolCommand,
             },
           },
         });
@@ -576,7 +586,7 @@ const program = Effect.gen(function* () {
           sessionId: requestedSessionId,
           toolCall: {
             toolCallId,
-            title: "`cat server/package.json`",
+            title: `\`${toolCommandText}\``,
             kind: "execute",
             status: "pending",
             content: [
@@ -584,7 +594,7 @@ const program = Effect.gen(function* () {
                 type: "content",
                 content: {
                   type: "text",
-                  text: "Not in allowlist: cat server/package.json",
+                  text: `Not in allowlist: ${toolCommandText}`,
                 },
               },
             ],

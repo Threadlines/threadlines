@@ -7,6 +7,7 @@ import {
   type OrchestrationThreadShell,
   ProjectId,
   ProviderInstanceId,
+  ScheduledTaskId,
   ThreadId,
 } from "@threadlines/contracts";
 import {
@@ -33,6 +34,13 @@ import {
   type ProjectionSnapshotQueryShape,
 } from "../Services/ProjectionSnapshotQuery.ts";
 import { ThreadAutoArchiveSweeper } from "../Services/ThreadAutoArchiveSweeper.ts";
+import { PersistenceSqlError } from "../../persistence/Errors.ts";
+import { SqlitePersistenceMemory } from "../../persistence/Layers/Sqlite.ts";
+import {
+  ScheduledTaskRepository,
+  ScheduledTaskRepositoryLive,
+  type ScheduledTaskRepositoryShape,
+} from "../../scheduled/ScheduledTaskRepository.ts";
 import { ServerSettingsService, type ServerSettingsShape } from "../../serverSettings.ts";
 import { makeThreadAutoArchiveSweeperLive } from "./ThreadAutoArchiveSweeper.ts";
 
@@ -112,6 +120,7 @@ function makeSnapshotQuery(
   leadThreadId?: ThreadId,
   /** A thread as read right before its archive, when it changed since the snapshot. */
   latest: Readonly<Record<string, OrchestrationThreadShell>> = {},
+  failingLookupThreadIds?: ReadonlySet<ThreadId>,
 ): ProjectionSnapshotQueryShape {
   const shellSnapshot = {
     snapshotSequence: 1,
@@ -157,9 +166,18 @@ function makeSnapshotQuery(
     listSecretRequests: () => Effect.succeed([]),
     listThreadShells: () => Effect.succeed([]),
     getThreadShellById: (threadId) =>
-      Effect.succeed(
-        Option.fromNullishOr(latest[threadId] ?? threads.find((entry) => entry.id === threadId)),
-      ),
+      failingLookupThreadIds?.has(threadId) === true
+        ? Effect.fail(
+            new PersistenceSqlError({
+              operation: "getThreadShellById",
+              detail: "simulated shell lookup failure",
+            }),
+          )
+        : Effect.succeed(
+            Option.fromNullishOr(
+              latest[threadId] ?? threads.find((entry) => entry.id === threadId),
+            ),
+          ),
     getTurnActivities: () => Effect.succeed([]),
     getThreadMessage: () => Effect.succeed(Option.none()),
     hasAssistantMessageForTurn: () => Effect.succeed(false),
@@ -185,10 +203,12 @@ describe("ThreadAutoArchiveSweeper", () => {
     readonly threads: readonly OrchestrationThreadShell[];
     readonly leadThreadId?: ThreadId;
     readonly failingThreadIds?: ReadonlySet<ThreadId>;
+    readonly failingLookupThreadIds?: ReadonlySet<ThreadId>;
     readonly settingsShape?: ServerSettingsShape;
     /** The children each parent's archive takes along, as the decider would decide. */
     readonly takesAlong?: Readonly<Record<string, readonly string[]>>;
     readonly latest?: Readonly<Record<string, OrchestrationThreadShell>>;
+    readonly withScheduledTaskRepository?: boolean;
   }) {
     const dispatched: Array<Extract<OrchestrationCommand, { type: "thread.archive" }>> = [];
     const stopped: string[] = [];
@@ -263,7 +283,7 @@ describe("ThreadAutoArchiveSweeper", () => {
       streamDomainEvents: Stream.empty,
       subscribeDomainEvents: Effect.succeed(Stream.empty),
     };
-    const layer = makeThreadAutoArchiveSweeperLive({ sweepIntervalMs: 60_000 }).pipe(
+    const baseLayer = makeThreadAutoArchiveSweeperLive({ sweepIntervalMs: 60_000 }).pipe(
       Layer.provideMerge(
         input.settingsShape === undefined
           ? ServerSettingsService.layerTest({
@@ -274,14 +294,31 @@ describe("ThreadAutoArchiveSweeper", () => {
       Layer.provideMerge(
         Layer.succeed(
           ProjectionSnapshotQuery,
-          makeSnapshotQuery(input.threads, input.leadThreadId, input.latest),
+          makeSnapshotQuery(
+            input.threads,
+            input.leadThreadId,
+            input.latest,
+            input.failingLookupThreadIds,
+          ),
         ),
       ),
       Layer.provideMerge(Layer.succeed(OrchestrationEngineService, orchestrationEngine)),
     );
-    runtime = ManagedRuntime.make(layer);
+    let scheduleRepo: ScheduledTaskRepositoryShape | null = null;
+    if (input.withScheduledTaskRepository) {
+      const repoLayer = baseLayer.pipe(
+        Layer.provideMerge(
+          ScheduledTaskRepositoryLive.pipe(Layer.provide(SqlitePersistenceMemory)),
+        ),
+      );
+      const repoRuntime = ManagedRuntime.make(repoLayer);
+      runtime = repoRuntime;
+      scheduleRepo = await repoRuntime.runPromise(Effect.service(ScheduledTaskRepository));
+    } else {
+      runtime = ManagedRuntime.make(baseLayer);
+    }
     const sweeper = await runtime.runPromise(Effect.service(ThreadAutoArchiveSweeper));
-    return { dispatched, stopped, nextDispatch, sweeper };
+    return { dispatched, stopped, nextDispatch, sweeper, scheduleRepo };
   }
 
   it("archives nothing when disabled", async () => {
@@ -308,6 +345,44 @@ describe("ThreadAutoArchiveSweeper", () => {
       commandId: expect.stringContaining(`thread-auto-archive:${candidate.id}:`),
       threadId: candidate.id,
     });
+  });
+
+  it("supports 7-day and 14-day inactive thresholds", async () => {
+    const tenDaysOld = thread("ten-days-old", {
+      createdAt: daysAgo(10),
+      updatedAt: daysAgo(10),
+      latestUserMessageAt: daysAgo(10),
+    });
+    const twentyDaysOld = thread("twenty-days-old", {
+      createdAt: daysAgo(20),
+      updatedAt: daysAgo(20),
+      latestUserMessageAt: daysAgo(20),
+    });
+    const fiveDaysOld = thread("five-days-old", {
+      createdAt: daysAgo(5),
+      updatedAt: daysAgo(5),
+      latestUserMessageAt: daysAgo(5),
+    });
+
+    const sevenDay = await createHarness({
+      inactiveDays: 7,
+      threads: [fiveDaysOld, tenDaysOld, twentyDaysOld],
+    });
+    expect(await runtime!.runPromise(sevenDay.sweeper.sweepNow())).toBe(2);
+    expect(sevenDay.dispatched.map((command) => command.threadId)).toEqual([
+      twentyDaysOld.id,
+      tenDaysOld.id,
+    ]);
+
+    await runtime!.dispose();
+    runtime = null;
+
+    const fourteenDay = await createHarness({
+      inactiveDays: 14,
+      threads: [fiveDaysOld, tenDaysOld, twentyDaysOld],
+    });
+    expect(await runtime!.runPromise(fourteenDay.sweeper.sweepNow())).toBe(1);
+    expect(fourteenDay.dispatched.map((command) => command.threadId)).toEqual([twentyDaysOld.id]);
   });
 
   it("stops the sessions of what it archives, and leaves a parent whose child is still at work or owes a check-back", async () => {
@@ -479,5 +554,132 @@ describe("ThreadAutoArchiveSweeper", () => {
 
     expect(await runtime!.runPromise(sweeper.sweepNow())).toBe(1);
     expect(dispatched.map((command) => command.threadId)).toEqual([failing.id, remaining.id]);
+  });
+
+  it("archives wrapped attached child threads after 1 day and re-checks parent state before dispatch", async () => {
+    const activeParent = thread("active-parent", {
+      createdAt: daysAgo(5),
+      updatedAt: daysAgo(0.1),
+      latestUserMessageAt: daysAgo(0.1),
+    });
+    const busyLaterParent = thread("busy-later-parent", {
+      createdAt: daysAgo(5),
+      updatedAt: daysAgo(0.1),
+      latestUserMessageAt: daysAgo(0.1),
+    });
+    const unreadableParent = thread("unreadable-parent", {
+      createdAt: daysAgo(5),
+      updatedAt: daysAgo(0.1),
+      latestUserMessageAt: daysAgo(0.1),
+    });
+    const wrappedChild = thread("wrapped-child", {
+      parentThreadId: activeParent.id,
+      attachedToParent: true,
+      createdAt: daysAgo(3),
+      updatedAt: daysAgo(2),
+      latestUserMessageAt: daysAgo(2),
+      doneOverride: { state: "done", at: daysAgo(2) },
+    });
+    const unwrappedChild = thread("unwrapped-child", {
+      parentThreadId: activeParent.id,
+      attachedToParent: true,
+      createdAt: daysAgo(3),
+      updatedAt: daysAgo(2),
+      latestUserMessageAt: daysAgo(2),
+    });
+    const parentStartedAwaitingChild = thread("parent-started-awaiting-child", {
+      parentThreadId: busyLaterParent.id,
+      attachedToParent: true,
+      createdAt: daysAgo(3),
+      updatedAt: daysAgo(2),
+      latestUserMessageAt: daysAgo(2),
+      doneOverride: { state: "done", at: daysAgo(2) },
+    });
+    const parentLookupFailedChild = thread("parent-lookup-failed-child", {
+      parentThreadId: unreadableParent.id,
+      attachedToParent: true,
+      createdAt: daysAgo(3),
+      updatedAt: daysAgo(2),
+      latestUserMessageAt: daysAgo(2),
+      doneOverride: { state: "done", at: daysAgo(2) },
+    });
+
+    const { dispatched, stopped, sweeper } = await createHarness({
+      inactiveDays: 30,
+      threads: [
+        activeParent,
+        busyLaterParent,
+        unreadableParent,
+        wrappedChild,
+        unwrappedChild,
+        parentStartedAwaitingChild,
+        parentLookupFailedChild,
+      ],
+      // Between snapshot and dispatch, busyLaterParent began awaiting a child and
+      // unreadableParent fails to load (must fail closed).
+      latest: {
+        [busyLaterParent.id]: {
+          ...busyLaterParent,
+          awaitedChildThreadCount: 1,
+        },
+      },
+      failingLookupThreadIds: new Set([unreadableParent.id]),
+    });
+
+    expect(await runtime!.runPromise(sweeper.sweepNow())).toBe(1);
+    expect(dispatched.map((command) => command.threadId)).toEqual([wrappedChild.id]);
+    expect(stopped).toEqual([wrappedChild.id]);
+  });
+
+  it("does not archive a wrapped child with a persisted waiting schedule approval request", async () => {
+    const activeParent = thread("schedule-parent", {
+      createdAt: daysAgo(5),
+      updatedAt: daysAgo(0.1),
+      latestUserMessageAt: daysAgo(0.1),
+    });
+    const wrappedChildWithSchedule = thread("wrapped-child-schedule", {
+      parentThreadId: activeParent.id,
+      attachedToParent: true,
+      createdAt: daysAgo(3),
+      updatedAt: daysAgo(2),
+      latestUserMessageAt: daysAgo(2),
+      doneOverride: { state: "done", at: daysAgo(2) },
+    });
+    const wrappedChildEligible = thread("wrapped-child-eligible", {
+      parentThreadId: activeParent.id,
+      attachedToParent: true,
+      createdAt: daysAgo(3),
+      updatedAt: daysAgo(2),
+      latestUserMessageAt: daysAgo(2),
+      doneOverride: { state: "done", at: daysAgo(2) },
+    });
+
+    const { dispatched, sweeper, scheduleRepo } = await createHarness({
+      inactiveDays: 30,
+      threads: [activeParent, wrappedChildWithSchedule, wrappedChildEligible],
+      withScheduledTaskRepository: true,
+    });
+
+    await runtime!.runPromise(
+      scheduleRepo!.insertRequest({
+        requestId: "sched-req-1",
+        threadId: wrappedChildWithSchedule.id,
+        participantId: null,
+        action: "update",
+        taskId: ScheduledTaskId.make("task-1"),
+        payload: {
+          change: {
+            kind: "update",
+            input: { id: ScheduledTaskId.make("task-1"), status: "paused" },
+          },
+          name: "Nightly check",
+          details: ["Pause task"],
+        },
+        createdAt: daysAgo(0.1),
+      }),
+    );
+
+    expect(await runtime!.runPromise(sweeper.sweepNow())).toBe(1);
+    expect(dispatched.map((command) => command.threadId)).toEqual([wrappedChildEligible.id]);
   });
 });

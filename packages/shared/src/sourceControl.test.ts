@@ -1,24 +1,38 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  buildAzureDevOpsOrganizationUrl,
   buildGitHubDeviceVerificationUrl,
   canAttemptPullRequestManage,
   canAttemptPullRequestWrite,
+  canonicalAzureDevOpsRepositoryScope,
   canonicalHostFromUrl,
   canonicalSourceControlHost,
   changeRequestRepositoryName,
   defaultSourceControlHost,
   detectSourceControlProviderFromRemoteUrl,
+  extractTrailingCoAuthorTrailers,
+  findAzureDevOpsPullRequestUrls,
+  findBitbucketPullRequestUrls,
   findChangeRequestUrls,
+  findGiteaPullRequestUrls,
   findGitLabMergeRequestUrls,
   findPullRequestUrls,
   getChangeRequestTerminologyForKind,
+  giteaDisplayNameForHost,
+  giteaHostOpenLabel,
   hasConfirmedPullRequestWriteAccess,
   isGitHubCloudHost,
+  isValidAzureDevOpsAccountUsername,
   isValidSourceControlAccountLogin,
+  normalizeAzureDevOpsDeviceVerificationUrl,
+  normalizeAzureDevOpsOrganization,
   normalizeSourceControlAuthHost,
+  parseAzureDevOpsPullRequestUrl,
   parseAzureDevOpsPullRequestUrlRepository,
+  parseBitbucketPullRequestUrl,
   parseChangeRequestUrl,
+  parseGiteaPullRequestUrl,
   parseGitLabMergeRequestUrl,
   parsePullRequestUrl,
   pullRequestIdentityKey,
@@ -27,6 +41,7 @@ import {
   resolvePullRequestWriteAccess,
   resolveRemoteCloneProtocol,
   stripAiCoAuthorTrailers,
+  toChangeRequestProviderKind,
 } from "./sourceControl.ts";
 
 describe("source control presentation", () => {
@@ -430,6 +445,71 @@ describe("parseGitLabMergeRequestUrl and findGitLabMergeRequestUrls", () => {
   });
 });
 
+describe("parseBitbucketPullRequestUrl and findBitbucketPullRequestUrls", () => {
+  it("parses Bitbucket Cloud PR URLs with subpaths and rejects arbitrary bitbucket hosts or invalid paths", () => {
+    expect(
+      parseBitbucketPullRequestUrl("https://bitbucket.org/acme/widgets/pull-requests/42/diff"),
+    ).toEqual({
+      host: "bitbucket.org",
+      repository: "acme/widgets",
+      number: 42,
+    });
+    expect(
+      parseBitbucketPullRequestUrl("https://altssh.bitbucket.org/acme/widgets/pull-requests/7"),
+    ).toEqual({
+      host: "bitbucket.org",
+      repository: "acme/widgets",
+      number: 7,
+    });
+    expect(
+      parseBitbucketPullRequestUrl("https://bitbucket.acme.internal/acme/widgets/pull-requests/9"),
+    ).toBeNull();
+    expect(
+      parseBitbucketPullRequestUrl("https://bitbucket.acme.internal/acme/widgets/pull-requests/9", {
+        allowedHosts: new Set(["bitbucket.acme.internal"]),
+      }),
+    ).toEqual({
+      host: "bitbucket.acme.internal",
+      repository: "acme/widgets",
+      number: 9,
+    });
+    expect(
+      parseBitbucketPullRequestUrl("https://bitbucket.org/acme/../pull-requests/42"),
+    ).toBeNull();
+    expect(
+      parseBitbucketPullRequestUrl("https://bitbucket.org/acme/sub/widgets/pull-requests/42"),
+    ).toBeNull();
+  });
+
+  it("extracts deduplicated Bitbucket PR URLs and wires parseChangeRequestUrl and findChangeRequestUrls", () => {
+    const text = [
+      "Opened [#18](https://bitbucket.org/Acme/Widgets/pull-requests/18).",
+      "See https://bitbucket.org/acme/widgets/pull-requests/18/commits and",
+      "https://bitbucket.org/acme/widgets/pull-requests/19/diff plus",
+      "https://github.com/acme/widgets/pull/5.",
+    ].join("\n");
+    expect(findBitbucketPullRequestUrls(text)).toEqual([
+      { host: "bitbucket.org", repository: "Acme/Widgets", number: 18 },
+      { host: "bitbucket.org", repository: "acme/widgets", number: 19 },
+    ]);
+    expect(
+      parseChangeRequestUrl("https://bitbucket.org/acme/widgets/pull-requests/18/diff", {
+        provider: "bitbucket",
+      }),
+    ).toEqual({
+      provider: "bitbucket",
+      host: "bitbucket.org",
+      repository: "acme/widgets",
+      number: 18,
+    });
+    expect(findChangeRequestUrls(text)).toEqual([
+      { provider: "github", host: "github.com", repository: "acme/widgets", number: 5 },
+      { provider: "bitbucket", host: "bitbucket.org", repository: "Acme/Widgets", number: 18 },
+      { provider: "bitbucket", host: "bitbucket.org", repository: "acme/widgets", number: 19 },
+    ]);
+  });
+});
+
 describe("resolveRemoteCloneProtocol", () => {
   it("applies explicit override, configured setting, provider CLI default, then ssh fallback", () => {
     expect(
@@ -511,6 +591,39 @@ describe("stripAiCoAuthorTrailers", () => {
       stripped: false,
     });
   });
+
+  it("handles malformed co-author lines and long whitespace runs linearly", () => {
+    const longTabs = `Co-Authored-By:${"\t".repeat(10_000)}x`;
+    const longTabsBadEmail = `Co-Authored-By:${"\t".repeat(10_000)}<bad email>`;
+    const emptyEmail = "Co-Authored-By: Codex <>";
+    const extraAngle = "Co-Authored-By: Codex <codex@openai.com><extra>";
+    const emptyName = "Co-Authored-By: <codex@openai.com>";
+
+    expect(stripAiCoAuthorTrailers(longTabs)).toEqual({ text: longTabs, stripped: false });
+    expect(stripAiCoAuthorTrailers(longTabsBadEmail)).toEqual({
+      text: longTabsBadEmail,
+      stripped: false,
+    });
+    expect(stripAiCoAuthorTrailers(emptyEmail)).toEqual({ text: emptyEmail, stripped: false });
+    expect(stripAiCoAuthorTrailers(extraAngle)).toEqual({ text: extraAngle, stripped: false });
+    expect(stripAiCoAuthorTrailers(`Summary\n\n${emptyName}`)).toEqual({
+      text: "Summary",
+      stripped: true,
+    });
+
+    expect(extractTrailingCoAuthorTrailers(longTabs)).toEqual({ body: longTabs, trailers: [] });
+    expect(
+      extractTrailingCoAuthorTrailers(
+        "Body text\n\n  Co-Authored-By: Alice <alice@example.com>  \nCo-Authored-By: Bob <bob@example.com>\n",
+      ),
+    ).toEqual({
+      body: "Body text",
+      trailers: [
+        "Co-Authored-By: Alice <alice@example.com>",
+        "Co-Authored-By: Bob <bob@example.com>",
+      ],
+    });
+  });
 });
 
 describe("source control host auth validation", () => {
@@ -562,5 +675,273 @@ describe("source control host auth validation", () => {
       "https://github.acme.internal/login/device",
     );
     expect(buildGitHubDeviceVerificationUrl("http://github.acme.internal")).toBeNull();
+  });
+});
+
+describe("Azure DevOps pull request URL parsing and canonical identity", () => {
+  it("parses modern, legacy visualstudio.com, and default-project short Azure DevOps PR URLs", () => {
+    const parsedModern = parseAzureDevOpsPullRequestUrl(
+      "https://dev.azure.com/Acme/My%20Platform/_git/tools/pullrequest/42?_a=files#comment-1",
+    );
+    expect(parsedModern).toEqual({
+      host: "dev.azure.com",
+      repository: "Acme/My%20Platform/tools",
+      number: 42,
+    });
+
+    const parsedShort = parseAzureDevOpsPullRequestUrl(
+      "https://dev.azure.com/Acme/_git/Platform/pullrequest/42",
+    );
+    expect(parsedShort).toEqual({
+      host: "dev.azure.com",
+      repository: "Acme/Platform/Platform",
+      number: 42,
+    });
+
+    const parsedLegacy = parseAzureDevOpsPullRequestUrl(
+      "https://acme.visualstudio.com/My%20Platform/_git/tools/pullrequest/42",
+    );
+    expect(parsedLegacy).toEqual({
+      host: "dev.azure.com",
+      repository: "acme/My%20Platform/tools",
+      number: 42,
+    });
+
+    const parsedLegacyShort = parseAzureDevOpsPullRequestUrl(
+      "https://acme.visualstudio.com/_git/Platform/pullrequest/42",
+    );
+    expect(parsedLegacyShort).toEqual({
+      host: "dev.azure.com",
+      repository: "acme/Platform/Platform",
+      number: 42,
+    });
+
+    expect(
+      parseAzureDevOpsPullRequestUrl(
+        "https://ssh.dev.azure.com/acme/Platform/_git/tools/pullrequest/42",
+      ),
+    ).toBeNull();
+    expect(
+      parseAzureDevOpsPullRequestUrl(
+        "https://vs-ssh.visualstudio.com/Platform/_git/tools/pullrequest/42",
+      ),
+    ).toBeNull();
+    expect(
+      parseAzureDevOpsPullRequestUrl(
+        "https://dev.azure.com/acme/Platform/_git/tools/pullrequest/0",
+      ),
+    ).toBeNull();
+  });
+
+  it("canonicalizes Azure DevOps identity keys across dev.azure.com, visualstudio.com, and default-project URLs", () => {
+    const modernUrl = "https://dev.azure.com/Acme/Platform/_git/Platform/pullrequest/7";
+    const legacyUrl = "https://acme.visualstudio.com/_git/Platform/pullrequest/7";
+    const modern = parseChangeRequestUrl(modernUrl);
+    const legacy = parseChangeRequestUrl(legacyUrl);
+    expect(modern).toMatchObject({ provider: "azure-devops", host: "dev.azure.com", number: 7 });
+    expect(legacy).toMatchObject({ provider: "azure-devops", host: "dev.azure.com", number: 7 });
+    expect(
+      pullRequestIdentityKey({
+        url: modernUrl,
+        host: modern?.host,
+        repository: modern!.repository,
+        number: 7,
+      }),
+    ).toBe(
+      pullRequestIdentityKey({
+        url: legacyUrl,
+        host: legacy?.host,
+        repository: legacy!.repository,
+        number: 7,
+      }),
+    );
+
+    expect(
+      canonicalAzureDevOpsRepositoryScope("acme.visualstudio.com/My%20Platform/_git/tools"),
+    ).toBe("dev.azure.com/acme/my%20platform/tools");
+    expect(canonicalAzureDevOpsRepositoryScope("dev.azure.com/Acme/My Platform/_git/Tools")).toBe(
+      "dev.azure.com/acme/my%20platform/tools",
+    );
+    expect(canonicalAzureDevOpsRepositoryScope("dev.azure.com/Acme/_git/Platform")).toBe(
+      "dev.azure.com/acme/platform/platform",
+    );
+  });
+
+  it("finds and deduplicates Azure DevOps PR URLs in prose alongside other providers", () => {
+    const text = [
+      "Opened https://dev.azure.com/acme/Platform/_git/tools/pullrequest/12?_a=overview.",
+      "Legacy alias: https://acme.visualstudio.com/Platform/_git/tools/pullrequest/12)",
+      "Short link: https://dev.azure.com/acme/_git/Platform/pullrequest/19,",
+      "GitHub ref: https://github.com/acme/tools/pull/5.",
+    ].join("\n");
+
+    expect(findAzureDevOpsPullRequestUrls(text)).toEqual([
+      {
+        host: "dev.azure.com",
+        repository: "acme/Platform/tools",
+        number: 12,
+      },
+      {
+        host: "dev.azure.com",
+        repository: "acme/Platform/Platform",
+        number: 19,
+      },
+    ]);
+
+    expect(findChangeRequestUrls(text).map((item) => [item.provider, item.number])).toEqual([
+      ["github", 5],
+      ["azure-devops", 12],
+      ["azure-devops", 19],
+    ]);
+  });
+});
+
+describe("Gitea, Forgejo, and Codeberg support", () => {
+  it("detects Codeberg, Forgejo, and Gitea remotes and leaves default host unset", () => {
+    expect(defaultSourceControlHost("gitea")).toBeNull();
+    expect(
+      detectSourceControlProviderFromRemoteUrl("https://codeberg.org/alice/widget.git"),
+    ).toEqual({
+      kind: "gitea",
+      name: "Codeberg",
+      baseUrl: "https://codeberg.org",
+    });
+    expect(
+      detectSourceControlProviderFromRemoteUrl("git@forgejo.example.org:team/service.git"),
+    ).toEqual({
+      kind: "gitea",
+      name: "Forgejo",
+      baseUrl: "https://forgejo.example.org",
+    });
+    expect(
+      detectSourceControlProviderFromRemoteUrl("https://gitea.corp.internal:8443/team/app.git"),
+    ).toEqual({
+      kind: "gitea",
+      name: "Gitea",
+      baseUrl: "https://gitea.corp.internal:8443",
+    });
+  });
+
+  it("parses and finds Gitea/Forgejo PR URLs with exact HTTPS authority matching", () => {
+    expect(parseGiteaPullRequestUrl("https://codeberg.org/alice/widget/pulls/14/files")).toEqual({
+      host: "codeberg.org",
+      repository: "alice/widget",
+      number: 14,
+    });
+    expect(parseGiteaPullRequestUrl("https://git.corp.internal:8443/team/app/pulls/9")).toBeNull();
+    expect(
+      parseGiteaPullRequestUrl("https://git.corp.internal:8443/team/app/pulls/9", {
+        allowedHosts: new Set(["git.corp.internal"]),
+      }),
+    ).toBeNull();
+    expect(
+      parseGiteaPullRequestUrl("https://gitea.corp:9443/team/app/pulls/9", {
+        allowedHosts: new Set(["gitea.corp:8443"]),
+      }),
+    ).toBeNull();
+    expect(parseGiteaPullRequestUrl("https://codeberg.org:9443/alice/widget/pulls/14")).toBeNull();
+    expect(
+      parseGiteaPullRequestUrl("https://git.corp.internal:8443/team/app/pulls/9", {
+        allowedHosts: new Set(["git.corp.internal:8443"]),
+      }),
+    ).toEqual({
+      host: "git.corp.internal:8443",
+      repository: "team/app",
+      number: 9,
+    });
+    expect(toChangeRequestProviderKind("gitea")).toBe("gitea");
+    expect(
+      changeRequestRepositoryName({
+        provider: "gitea",
+        host: "git.corp.internal:8443",
+        canonicalKey: "git.corp.internal:8443/team/app",
+        owner: "team",
+        name: "app",
+        displayName: "team/app",
+        locator: {
+          source: "git-remote",
+          remoteName: "origin",
+          remoteUrl: "https://git.corp.internal:8443/team/app.git",
+        },
+      }),
+    ).toBe("team/app");
+    expect(parseChangeRequestUrl("https://forgejo.example.org/team/app/pulls/22")).toEqual({
+      provider: "gitea",
+      host: "forgejo.example.org",
+      repository: "team/app",
+      number: 22,
+    });
+
+    const prose = [
+      "See https://codeberg.org/alice/widget/pulls/14 and https://codeberg.org/alice/widget/pulls/14/commits.",
+      "Custom: https://git.corp.internal:8443/team/app/pulls/9.",
+    ].join("\n");
+    expect(
+      findGiteaPullRequestUrls(prose, { allowedHosts: new Set(["git.corp.internal:8443"]) }),
+    ).toEqual([
+      { host: "codeberg.org", repository: "alice/widget", number: 14 },
+      { host: "git.corp.internal:8443", repository: "team/app", number: 9 },
+    ]);
+    expect(
+      findChangeRequestUrls(prose, {
+        allowedHosts: new Set(["git.corp.internal:8443"]),
+      }).map((entry) => [entry.provider, entry.host, entry.number]),
+    ).toEqual([
+      ["gitea", "codeberg.org", 14],
+      ["gitea", "git.corp.internal:8443", 9],
+    ]);
+  });
+
+  it("normalizes Azure DevOps organizations, device-login URLs, and Entra usernames safely", () => {
+    expect(normalizeAzureDevOpsOrganization("contoso")).toBe("contoso");
+    expect(normalizeAzureDevOpsOrganization("https://dev.azure.com/contoso/")).toBe("contoso");
+    expect(normalizeAzureDevOpsOrganization("dev.azure.com/my-org_1")).toBe("my-org_1");
+    expect(normalizeAzureDevOpsOrganization("https://contoso.visualstudio.com/")).toBe("contoso");
+    expect(buildAzureDevOpsOrganizationUrl("https://contoso.visualstudio.com")).toBe(
+      "https://dev.azure.com/contoso",
+    );
+
+    expect(normalizeAzureDevOpsOrganization("http://dev.azure.com/contoso")).toBeNull();
+    expect(normalizeAzureDevOpsOrganization("https://dev.azure.com/contoso/project")).toBeNull();
+    expect(normalizeAzureDevOpsOrganization("https://dev.azure.com:8443/contoso")).toBeNull();
+    expect(normalizeAzureDevOpsOrganization("https://vs-ssh.visualstudio.com")).toBeNull();
+    expect(normalizeAzureDevOpsOrganization("https://app.vssps.visualstudio.com")).toBeNull();
+    expect(normalizeAzureDevOpsOrganization("https://evil.example/contoso")).toBeNull();
+    expect(normalizeAzureDevOpsOrganization("--organization")).toBeNull();
+    expect(normalizeAzureDevOpsOrganization("contoso?foo=1")).toBeNull();
+
+    expect(normalizeAzureDevOpsDeviceVerificationUrl("https://microsoft.com/devicelogin")).toBe(
+      "https://microsoft.com/devicelogin",
+    );
+    expect(
+      normalizeAzureDevOpsDeviceVerificationUrl("https://www.microsoft.com/devicelogin/"),
+    ).toBe("https://microsoft.com/devicelogin");
+    expect(
+      normalizeAzureDevOpsDeviceVerificationUrl("https://microsoft.com/deviceloginchina"),
+    ).toBe("https://microsoft.com/deviceloginchina");
+    expect(
+      normalizeAzureDevOpsDeviceVerificationUrl("https://microsoft.com/devicelogin?x=1"),
+    ).toBeNull();
+    expect(
+      normalizeAzureDevOpsDeviceVerificationUrl("https://evil.microsoft.com/devicelogin"),
+    ).toBeNull();
+
+    expect(isValidAzureDevOpsAccountUsername("alice@contoso.com")).toBe(true);
+    expect(isValidAzureDevOpsAccountUsername("alice_ext#EXT#@contoso.onmicrosoft.com")).toBe(true);
+    expect(isValidAzureDevOpsAccountUsername("--all")).toBe(false);
+    expect(isValidAzureDevOpsAccountUsername("alice@contoso.com & calc")).toBe(false);
+    expect(isValidAzureDevOpsAccountUsername("alice%PATH%@contoso.com")).toBe(false);
+  });
+
+  it("formats Gitea, Forgejo, Codeberg, and custom-host display labels", () => {
+    expect(giteaDisplayNameForHost("codeberg.org")).toBe("Codeberg");
+    expect(giteaDisplayNameForHost("forgejo.company.internal:8443")).toBe("Forgejo");
+    expect(giteaDisplayNameForHost("git.corp.internal:8443")).toBe("Gitea");
+
+    expect(giteaHostOpenLabel("codeberg.org")).toBe("Codeberg");
+    expect(giteaHostOpenLabel("forgejo.company.internal:8443")).toBe("Forgejo");
+    expect(giteaHostOpenLabel("gitea.company.internal")).toBe("Gitea");
+    expect(giteaHostOpenLabel("git.corp.internal:8443")).toBe("git.corp.internal:8443");
+    expect(giteaHostOpenLabel(null)).toBe("Gitea");
   });
 });

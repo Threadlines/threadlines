@@ -61,6 +61,8 @@ const clientSettings: ClientSettings = {
   themeArtInThreads: "some",
   themeMotion: "live",
   themeSameEverywhere: false,
+  githubStarPromptStatus: "pending",
+  githubStarProgress: { days: [], turnKeys: [] },
 };
 
 const decodeClientSettingsJson = Schema.decodeEffect(Schema.fromJsonString(ClientSettingsSchema));

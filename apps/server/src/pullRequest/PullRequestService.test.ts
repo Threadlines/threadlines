@@ -18,21 +18,25 @@ import {
 import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
 import * as AzureDevOpsCli from "../sourceControl/AzureDevOpsCli.ts";
 import * as BitbucketApi from "../sourceControl/BitbucketApi.ts";
+import * as GiteaApi from "../sourceControl/GiteaApi.ts";
 import * as GitHubCli from "../sourceControl/GitHubCli.ts";
 import * as GitLabCli from "../sourceControl/GitLabCli.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import { GITHUB_PULL_REQUEST_CAPABILITIES } from "./GitHubPullRequestProvider.ts";
 import {
   fromProviders,
+  PullRequestProviderError,
   PullRequestProviderRegistry,
   type PullRequestProviderApi,
 } from "./PullRequestProvider.ts";
 import * as PullRequestProviderRegistryLayer from "./PullRequestProviderRegistry.ts";
 import * as PullRequestService from "./PullRequestService.ts";
+import { PullRequestReleaseTracker } from "./pullRequestReleases.ts";
 import * as PullRequestObservations from "./PullRequestObservations.ts";
 import * as PullRequestViewedFilesStore from "./PullRequestViewedFilesStore.ts";
 import * as NodeSqliteClient from "../persistence/NodeSqliteClient.ts";
 import { runMigrations } from "../persistence/Migrations.ts";
+import { ServerSettingsService } from "../serverSettings.ts";
 
 const processOutput = (stdout: string): VcsProcess.VcsProcessOutput => ({
   exitCode: ChildProcessSpawner.ExitCode(0),
@@ -129,6 +133,7 @@ const hostClientsLayer = Layer.mergeAll(
   Layer.mock(GitLabCli.GitLabCli)({ execute: mockGitLabExecute }),
   Layer.mock(BitbucketApi.BitbucketApi)({}),
   Layer.mock(AzureDevOpsCli.AzureDevOpsCli)({}),
+  Layer.mock(GiteaApi.GiteaApi)({}),
 );
 
 const layer = PullRequestService.layer.pipe(
@@ -2271,6 +2276,567 @@ describe("PullRequestService viewed files", () => {
           });
           assert.strictEqual(knownAfterFresh.length, 1);
           assert.strictEqual(knownAfterFresh[0]?.title, "PR seen by bob");
+        }).pipe(Effect.provide(customLayer));
+      }),
+  );
+
+  it.effect(
+    "propagates viewerCanUpdateBranch, invalidates diffCache on update-branch, forwards review commitId, and falls back when post-action readDetail fails",
+    () =>
+      Effect.gen(function* () {
+        const projectId = ProjectId.make("project-service-pass2");
+        withProjects([
+          project({
+            id: projectId,
+            title: "Acme Repo",
+            provider: "github",
+            repository: "acme/repo",
+          }),
+        ]);
+
+        let diffReads = 0;
+        let failNextRead = false;
+        let capturedCommitId: string | undefined;
+
+        const baseProviderDetail = {
+          number: 1256,
+          title: "Stuck behind main",
+          url: "https://github.com/acme/repo/pull/1256",
+          author: { login: "alice", isBot: false, avatarUrl: null },
+          headBranch: "fix/stuck",
+          baseBranch: "main",
+          headSha: "1111111",
+          state: "open" as const,
+          isDraft: false,
+          additions: 12,
+          deletions: 3,
+          changedFiles: 1,
+          createdAt: "2026-08-30T10:00:00Z",
+          updatedAt: "2026-08-31T10:00:00Z",
+          settledAt: null,
+          mergedAt: null,
+          closedAt: null,
+          body: "Details",
+          mergeability: "mergeable" as const,
+          mergeGate: "blocked" as const,
+          reviewDecision: "approved" as const,
+          reviewRequestedLogins: [],
+          reviewers: [],
+          labels: [],
+          checks: [],
+          baseComparison: "behind" as const,
+          behindBy: 4,
+          viewerCanUpdateBranch: true,
+          requiresUpToDateBranch: true,
+          requiresConversationResolution: true,
+          unresolvedThreadCount: 2,
+        };
+
+        const provider: PullRequestProviderApi = {
+          ...stubProvider(GITHUB_PULL_REQUEST_CAPABILITIES),
+          getViewer: () => Effect.succeed("alice"),
+          getRepositoryAccess: () =>
+            Effect.succeed({
+              writeAccess: "denied" as const,
+              mergeMethods: ["squash" as const],
+              defaultBranch: "main",
+              autoMergeAllowed: true,
+            }),
+          getChangeRequest: () =>
+            failNextRead
+              ? Effect.fail({
+                  _tag: "PullRequestProviderError" as const,
+                  provider: "github" as const,
+                  operation: "detail",
+                  reason: "failed" as const,
+                  detail: "temporary read failure",
+                } as never)
+              : Effect.succeed(baseProviderDetail),
+          getDiff: () =>
+            Effect.sync(() => {
+              diffReads += 1;
+              return {
+                patch: `diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-old\n+new${diffReads}\n`,
+                truncated: false,
+              };
+            }),
+          runAction: () => Effect.void,
+          submitReview: (input) =>
+            Effect.sync(() => {
+              capturedCommitId = input.commitId;
+              return { url: null };
+            }),
+        };
+
+        const observationsLayer = PullRequestObservations.layer;
+        const customLayer = Layer.mergeAll(
+          PullRequestService.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                Layer.succeed(PullRequestProviderRegistry, fromProviders([provider])),
+                projectionsLayer,
+                observationsLayer,
+              ),
+            ),
+          ),
+          observationsLayer,
+        );
+
+        yield* Effect.gen(function* () {
+          const service = yield* PullRequestService.PullRequestService;
+          const observations = yield* PullRequestObservations.PullRequestObservations;
+
+          const detail = yield* service.detail({
+            projectId,
+            repository: "acme/repo",
+            number: 1256,
+          });
+          assert.strictEqual(detail.viewer.canWrite, false);
+          assert.strictEqual(detail.viewer.canUpdateBranch, true);
+          assert.strictEqual(detail.requiresUpToDateBranch, true);
+          assert.strictEqual(detail.requiresConversationResolution, true);
+          assert.strictEqual(detail.unresolvedThreadCount, 2);
+          const known = yield* observations.known({
+            repositoryKey: "github.com/acme/repo",
+            branch: "fix/stuck",
+            urls: [detail.url],
+          });
+          assert.strictEqual(known[0]?.needsBranchUpdate, true);
+
+          // Load diff, then update-branch invalidates the cached diff.
+          const firstDiff = yield* service.diff({
+            projectId,
+            repository: "acme/repo",
+            number: 1256,
+          });
+          assert.strictEqual(firstDiff.headSha, "1111111");
+          yield* service.diff({ projectId, repository: "acme/repo", number: 1256 });
+          assert.strictEqual(diffReads, 1);
+
+          yield* service.runAction({
+            projectId,
+            repository: "acme/repo",
+            number: 1256,
+            action: "update-branch",
+          });
+          yield* service.diff({ projectId, repository: "acme/repo", number: 1256 });
+          assert.strictEqual(diffReads, 2);
+
+          // submitReview forwards commitId to the provider.
+          yield* service.submitReview({
+            projectId,
+            repository: "acme/repo",
+            number: 1256,
+            verdict: "comment",
+            body: "Checked",
+            commitId: "1111111",
+            comments: [{ path: "a.ts", position: { kind: "added", newLine: 1 }, body: "Nit" }],
+          });
+          assert.strictEqual(capturedCommitId, "1111111");
+
+          // If post-action readDetail fails after the write succeeded, return best-effort detail.
+          failNextRead = true;
+          const closedFallback = yield* service.runAction({
+            projectId,
+            repository: "acme/repo",
+            number: 1256,
+            action: "close",
+          });
+          assert.strictEqual(closedFallback.state, "closed");
+        }).pipe(Effect.provide(customLayer));
+      }),
+  );
+
+  it.effect("forwards per-project removeAgentCreditsOnMerge override into provider.runAction", () =>
+    Effect.gen(function* () {
+      const projectStrip = ProjectId.make("project-strip");
+      const projectKeep = ProjectId.make("project-keep");
+      withProjects([
+        project({
+          id: projectStrip,
+          title: "Strip Credits",
+          provider: "github",
+          repository: "acme/strip",
+        }),
+        project({
+          id: projectKeep,
+          title: "Keep Credits",
+          provider: "github",
+          repository: "acme/keep",
+        }),
+      ]);
+
+      const seenRemoveCredits: Array<boolean | undefined> = [];
+      const provider: PullRequestProviderApi = {
+        ...stubProvider(GITHUB_PULL_REQUEST_CAPABILITIES),
+        getRepositoryAccess: () =>
+          Effect.succeed({
+            writeAccess: "allowed",
+            mergeMethods: ["squash", "merge", "rebase"],
+            defaultBranch: "main",
+            autoMergeAllowed: true,
+          }),
+        getChangeRequest: (input) =>
+          Effect.succeed({
+            number: input.number,
+            title: `PR #${input.number}`,
+            body: "",
+            url: `https://github.com/${input.repository}/pull/${input.number}`,
+            author: { login: "octocat", isBot: false, avatarUrl: null },
+            reviewRequestedLogins: [],
+            headBranch: "feat/test",
+            baseBranch: "main",
+            state: "merged",
+            isDraft: false,
+            additions: 1,
+            deletions: 0,
+            changedFiles: 1,
+            createdAt: "2026-08-30T10:00:00Z",
+            updatedAt: "2026-08-31T10:00:00Z",
+            mergedAt: "2026-08-31T10:01:00Z",
+            closedAt: null,
+            mergeability: "mergeable",
+            reviewDecision: "approved",
+            reviewers: [],
+            checks: [],
+            labels: [],
+            baseComparison: "up-to-date",
+            behindBy: 0,
+          }),
+        runAction: (input) =>
+          Effect.sync(() => {
+            seenRemoveCredits.push(input.removeAgentCreditsOnMerge);
+            return {
+              action: input.action,
+              state: "merged",
+              isDraft: false,
+              autoMergeMethod: null,
+            };
+          }),
+      };
+
+      const customLayer = PullRequestService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.succeed(PullRequestProviderRegistry, fromProviders([provider])),
+            projectionsLayer,
+            PullRequestObservations.layer,
+            ServerSettingsService.layerTest({
+              removeAgentCreditsOnMerge: false,
+              sourceControlProjectOverrides: {
+                [projectStrip]: {
+                  removeAgentCreditsOnMerge: true,
+                },
+              },
+            }),
+          ),
+        ),
+      );
+
+      yield* Effect.gen(function* () {
+        const service = yield* PullRequestService.PullRequestService;
+        yield* service.runAction({
+          projectId: projectStrip,
+          repository: "acme/strip",
+          number: 1,
+          action: "merge",
+          mergeMethod: "squash",
+        });
+        yield* service.runAction({
+          projectId: projectKeep,
+          repository: "acme/keep",
+          number: 2,
+          action: "merge",
+          mergeMethod: "squash",
+        });
+        assert.deepStrictEqual(seenRemoveCredits, [true, false]);
+      }).pipe(Effect.provide(customLayer));
+    }),
+  );
+
+  it.effect(
+    "preserves provider-reported diff headSha over cached detail headSha and invalidates activity cache on failed submitReview",
+    () =>
+      Effect.gen(function* () {
+        const projectId = ProjectId.make("project-ado-headsha");
+        withProjects([
+          project({
+            id: projectId,
+            title: "Azure Tools",
+            provider: "azure-devops",
+            repository: "acme/Platform/tools",
+          }),
+        ]);
+
+        let activityReads = 0;
+        const provider: PullRequestProviderApi = {
+          ...stubProvider(GITHUB_PULL_REQUEST_CAPABILITIES),
+          kind: "azure-devops",
+          getViewer: () => Effect.succeed("alice@acme.test"),
+          getRepositoryAccess: () =>
+            Effect.succeed({
+              writeAccess: "unknown",
+              mergeMethods: ["merge", "squash"],
+              defaultBranch: "main",
+            }),
+          getChangeRequest: () =>
+            Effect.succeed({
+              number: 7,
+              title: "Diff SHA pin",
+              url: "https://dev.azure.com/acme/Platform/_git/tools/pullrequest/7",
+              author: { login: "bob@acme.test", isBot: false, avatarUrl: null },
+              headBranch: "feature/pin",
+              baseBranch: "main",
+              state: "open",
+              isDraft: false,
+              additions: 0,
+              deletions: 0,
+              createdAt: "2026-08-30T10:00:00Z",
+              updatedAt: "2026-08-30T10:00:00Z",
+              reviewRequestedLogins: [],
+              labels: [],
+              body: "",
+              changedFiles: 1,
+              mergeability: "mergeable",
+              mergedAt: null,
+              closedAt: null,
+              reviewers: [],
+              checks: [],
+              headSha: "stale-detail-sha-111111111111111111111111",
+              baseComparison: "unknown",
+              behindBy: null,
+            }),
+          getChangeRequestActivity: () =>
+            Effect.sync(() => {
+              activityReads += 1;
+              return { comments: [], commits: [], reviewThreads: [], reactions: [] };
+            }),
+          getDiff: () =>
+            Effect.succeed({
+              patch: "diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-a\n+b\n",
+              truncated: false,
+              headSha: "actual-iteration-sha-22222222222222222222",
+            }),
+          submitReview: () =>
+            Effect.fail(
+              new PullRequestProviderError({
+                provider: "azure-devops",
+                operation: "submitReview",
+                reason: "failed",
+                detail: "Posted 1 comment before failing: HTTP 503",
+              }),
+            ),
+        };
+
+        const customLayer = PullRequestService.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.succeed(PullRequestProviderRegistry, fromProviders([provider])),
+              projectionsLayer,
+              PullRequestObservations.layer,
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const service = yield* PullRequestService.PullRequestService;
+          const ref = { projectId, repository: "acme/Platform/tools", number: 7 };
+
+          // Prime both detail and activity caches.
+          const detail = yield* service.detail(ref);
+          assert.equal(detail.headSha, "stale-detail-sha-111111111111111111111111");
+          yield* service.activity(ref);
+          assert.equal(activityReads, 1);
+
+          // Diff preserves provider-supplied headSha over the cached detail headSha.
+          const diff = yield* service.diff(ref);
+          assert.equal(diff.headSha, "actual-iteration-sha-22222222222222222222");
+
+          // A partially failed submitReview still invalidates cached activity.
+          yield* service
+            .submitReview({
+              ...ref,
+              verdict: "comment",
+              body: "Partial review",
+              comments: [],
+            })
+            .pipe(Effect.flip);
+
+          yield* service.activity(ref);
+          assert.equal(activityReads, 2);
+        }).pipe(Effect.provide(customLayer));
+      }),
+  );
+
+  it.effect(
+    "attaches projectReleases and entry release metadata on merged listings and invalidates release cache on forced refresh",
+    () =>
+      Effect.gen(function* () {
+        const projectId = ProjectId.make("project-release-test");
+        let invalidations = 0;
+        let resolveCount = 0;
+
+        const projectShell = {
+          id: projectId,
+          kind: "workspace" as const,
+          title: "threadlines",
+          workspaceRoot: "/work/threadlines",
+          defaultModelSelection: null,
+          scripts: [],
+          repositoryIdentity: {
+            canonicalKey: "github:Threadlines/threadlines",
+            locator: {
+              source: "git-remote" as const,
+              remoteName: "origin",
+              remoteUrl: "https://github.com/Threadlines/threadlines.git",
+            },
+            displayName: "Threadlines/threadlines",
+            provider: "github",
+            host: "github.com",
+            owner: "Threadlines",
+            name: "threadlines",
+          },
+          createdAt: "2026-08-30T10:00:00Z",
+          updatedAt: "2026-08-30T10:00:00Z",
+        };
+        const projectionsLayer = Layer.succeed(ProjectionSnapshotQuery, {
+          getSnapshot: () => Effect.die("unused"),
+          getShellSnapshot: () =>
+            Effect.succeed({
+              snapshotSequence: 1,
+              projects: [projectShell],
+              threads: [],
+              updatedAt: "2026-08-30T10:00:00Z",
+            }),
+          getProjectShellById: (id: ProjectId) =>
+            Effect.succeed(id === projectId ? Option.some(projectShell) : Option.none()),
+          getThreadDetail: () => Effect.die("unused"),
+        } as never);
+
+        const provider: PullRequestProviderApi = {
+          ...stubProvider(GITHUB_PULL_REQUEST_CAPABILITIES),
+          getViewer: () => Effect.succeed("will"),
+          getRepositoryAccess: () =>
+            Effect.succeed({
+              writeAccess: "allowed" as const,
+              mergeMethods: ["squash" as const],
+              defaultBranch: "main",
+              autoMergeAllowed: true,
+            }),
+          listChangeRequests: (input) =>
+            Effect.succeed(
+              input.state === "merged"
+                ? [
+                    {
+                      number: 1287,
+                      title: "Add release markers",
+                      url: "https://github.com/Threadlines/threadlines/pull/1287",
+                      author: { login: "will", isBot: false, avatarUrl: null },
+                      headBranch: "feat/releases",
+                      baseBranch: "main",
+                      state: "merged" as const,
+                      isDraft: false,
+                      additions: 120,
+                      deletions: 10,
+                      createdAt: "2026-12-08T20:00:00Z",
+                      updatedAt: "2026-12-08T22:00:00Z",
+                      settledAt: "2026-12-08T22:00:00Z",
+                      mergeCommitShas: ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+                      reviewRequestedLogins: [],
+                      labels: [],
+                    },
+                  ]
+                : [],
+            ),
+        };
+
+        const mockTracker = PullRequestReleaseTracker.of({
+          resolveForProject: () =>
+            Effect.sync(() => {
+              resolveCount += 1;
+              return {
+                track: {
+                  projectId,
+                  defaultBranch: "main",
+                  headSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  unreleasedCommitCount: resolveCount === 1 ? 1 : 0,
+                  prereleaseCommitCount: resolveCount === 1 ? 42 : 43,
+                  latestStable: {
+                    tag: "v0.13.2",
+                    sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    taggedAt: "2026-12-06T21:00:00.000Z",
+                    commitIndex: 43,
+                  },
+                  prereleases: [
+                    {
+                      tag: "v0.14.0-nightly.20261208.437",
+                      sha: "cccccccccccccccccccccccccccccccccccccccc",
+                      taggedAt: "2026-12-08T21:19:00.000Z",
+                      commitIndex: resolveCount === 1 ? 1 : 0,
+                      commitCount: 15,
+                    },
+                  ],
+                  isShallow: false,
+                },
+                classify: () =>
+                  Effect.succeed({
+                    mergeCommitSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    release:
+                      resolveCount === 1
+                        ? { channel: "unreleased" as const, commitIndex: 0 }
+                        : {
+                            channel: "prerelease" as const,
+                            tag: "v0.14.0-nightly.20261208.437",
+                            commitIndex: 0,
+                          },
+                  }),
+              };
+            }),
+          invalidateProjects: () =>
+            Effect.sync(() => {
+              invalidations += 1;
+            }),
+        });
+
+        const customLayer = PullRequestService.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.succeed(PullRequestProviderRegistry, fromProviders([provider])),
+              projectionsLayer,
+              PullRequestObservations.layer,
+              Layer.succeed(PullRequestReleaseTracker, mockTracker),
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const service = yield* PullRequestService.PullRequestService;
+
+          const openList = yield* service.list({ state: "open", includeAuthored: false });
+          assert.isUndefined(openList.projectReleases);
+          assert.equal(resolveCount, 0);
+
+          const mergedFirst = yield* service.list({ state: "merged", includeAuthored: false });
+          assert.equal(mergedFirst.projectReleases?.length, 1);
+          assert.equal(mergedFirst.projectReleases?.[0]?.unreleasedCommitCount, 1);
+          assert.deepStrictEqual(mergedFirst.entries[0]?.release, {
+            channel: "unreleased",
+            commitIndex: 0,
+          });
+          assert.equal(invalidations, 0);
+
+          const mergedForced = yield* service.list({
+            state: "merged",
+            includeAuthored: false,
+            force: true,
+          });
+          assert.equal(invalidations, 1);
+          assert.equal(mergedForced.projectReleases?.[0]?.unreleasedCommitCount, 0);
+          assert.deepStrictEqual(mergedForced.entries[0]?.release, {
+            channel: "prerelease",
+            tag: "v0.14.0-nightly.20261208.437",
+            commitIndex: 0,
+          });
         }).pipe(Effect.provide(customLayer));
       }),
   );

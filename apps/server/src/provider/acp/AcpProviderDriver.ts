@@ -13,6 +13,7 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import { HttpClient } from "effect/http";
 import { ChildProcessSpawner } from "effect/process";
@@ -157,7 +158,11 @@ export interface AcpProviderDriverOptions<Settings extends AcpProviderSettings, 
     readonly settings: Settings;
     readonly environment: NodeJS.ProcessEnv;
     readonly getSnapshot: Effect.Effect<ServerProvider>;
-  }) => Effect.Effect<NonNullable<AcpAdapterOptions<Settings>["promptSuggestions"]>, never, R>;
+  }) => Effect.Effect<
+    NonNullable<AcpAdapterOptions<Settings>["promptSuggestions"]>,
+    never,
+    R | Scope.Scope
+  >;
   readonly launchGate?: LaunchGate;
   readonly authFlows?: (context: {
     readonly settings: Settings;

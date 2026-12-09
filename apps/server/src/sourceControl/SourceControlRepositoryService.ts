@@ -21,7 +21,7 @@ import {
   type SourceControlRepositoryInfo,
   type SourceControlRepositoryLookupInput,
 } from "@threadlines/contracts";
-import { deriveRepositoryDirectoryName } from "@threadlines/shared/git";
+import { deriveRepositoryDirectoryName, parseGitRemoteEndpoint } from "@threadlines/shared/git";
 import {
   canonicalSourceControlHost,
   defaultSourceControlHost,
@@ -32,6 +32,8 @@ import {
 import { ServerConfig } from "../config.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import * as JjVcsWorkflow from "../vcs/JjVcsWorkflow.ts";
+import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
 import * as SourceControlProviderRegistry from "./SourceControlProviderRegistry.ts";
 const isSourceControlRepositoryError = Schema.is(SourceControlRepositoryError);
 
@@ -136,6 +138,8 @@ export const make = Effect.fn("makeSourceControlRepositoryService")(function* ()
   const config = yield* ServerConfig;
   const fileSystem = yield* FileSystem.FileSystem;
   const git = yield* GitVcsDriver.GitVcsDriver;
+  const jjWorkflow = yield* Effect.serviceOption(JjVcsWorkflow.JjVcsWorkflow);
+  const vcsRegistry = yield* Effect.serviceOption(VcsDriverRegistry.VcsDriverRegistry);
   const path = yield* Path.Path;
   const providers = yield* SourceControlProviderRegistry.SourceControlProviderRegistry;
   const serverSettings = yield* Effect.serviceOption(ServerSettingsService);
@@ -171,9 +175,15 @@ export const make = Effect.fn("makeSourceControlRepositoryService")(function* ()
                   return null;
                 }
                 if (normalizedHost !== null) {
-                  const hostAccount = (matched.auth.accounts ?? []).find(
+                  const hostAccounts = (matched.auth.accounts ?? []).filter(
                     (account) => canonicalSourceControlHost(account.host) === normalizedHost,
                   );
+                  const hostAccount =
+                    hostAccounts.find(
+                      (account) => account.status === "authenticated" && account.active === true,
+                    ) ??
+                    hostAccounts.find((account) => account.status === "authenticated") ??
+                    hostAccounts[0];
                   if (hostAccount?.preferredProtocol) {
                     return hostAccount.preferredProtocol;
                   }
@@ -220,7 +230,57 @@ export const make = Effect.fn("makeSourceControlRepositoryService")(function* ()
     readonly host: string | undefined;
   }): Effect.Effect<string | undefined, SourceControlRepositoryError> =>
     Effect.gen(function* () {
+      const readAllowedHosts = Effect.gen(function* () {
+        const discovered = yield* providers.discover.pipe(
+          Effect.map((items) => items.find((item) => item.kind === input.provider) ?? null),
+          Effect.catch(() => Effect.succeed(null)),
+        );
+        const allowedHosts = new Set<string>();
+        const normalizeAccountHost = (raw: string): string | null =>
+          input.provider === "gitea"
+            ? normalizeSourceControlAuthHost(raw)
+            : canonicalSourceControlHost(raw);
+        if (discovered !== null) {
+          if (discovered.auth.status === "authenticated" && Option.isSome(discovered.auth.host)) {
+            const singleHost = normalizeAccountHost(discovered.auth.host.value);
+            if (singleHost !== null) {
+              allowedHosts.add(singleHost);
+            }
+          }
+          for (const account of discovered.auth.accounts ?? []) {
+            if (account.status !== "authenticated") {
+              continue;
+            }
+            const accountHost = normalizeAccountHost(account.host);
+            if (accountHost !== null) {
+              allowedHosts.add(accountHost);
+            }
+          }
+        }
+        return allowedHosts;
+      });
+
       if (input.host === undefined) {
+        if (input.provider === "gitea") {
+          const allowedHosts = yield* readAllowedHosts;
+          if (allowedHosts.size === 1) {
+            return [...allowedHosts][0];
+          }
+          if (allowedHosts.size === 0) {
+            return yield* repositoryError({
+              operation: input.operation,
+              provider: input.provider,
+              detail:
+                "No Gitea or Forgejo host is authenticated on this server. Sign in from Source Control settings first.",
+            });
+          }
+          return yield* repositoryError({
+            operation: input.operation,
+            provider: input.provider,
+            detail:
+              "Multiple Gitea / Forgejo hosts are signed in. Select a target host before continuing.",
+          });
+        }
         return undefined;
       }
       const normalized = normalizeSourceControlAuthHost(input.host);
@@ -235,28 +295,7 @@ export const make = Effect.fn("makeSourceControlRepositoryService")(function* ()
       if (defaultHost !== null && normalized === defaultHost) {
         return normalized;
       }
-      const discovered = yield* providers.discover.pipe(
-        Effect.map((items) => items.find((item) => item.kind === input.provider) ?? null),
-        Effect.catch(() => Effect.succeed(null)),
-      );
-      const allowedHosts = new Set<string>();
-      if (discovered !== null) {
-        if (discovered.auth.status === "authenticated" && Option.isSome(discovered.auth.host)) {
-          const singleHost = canonicalSourceControlHost(discovered.auth.host.value);
-          if (singleHost !== null) {
-            allowedHosts.add(singleHost);
-          }
-        }
-        for (const account of discovered.auth.accounts ?? []) {
-          if (account.status !== "authenticated") {
-            continue;
-          }
-          const accountHost = canonicalSourceControlHost(account.host);
-          if (accountHost !== null) {
-            allowedHosts.add(accountHost);
-          }
-        }
-      }
+      const allowedHosts = yield* readAllowedHosts;
       if (allowedHosts.has(normalized)) {
         return normalized;
       }
@@ -285,7 +324,11 @@ export const make = Effect.fn("makeSourceControlRepositoryService")(function* ()
         detail: "Enter a valid repository path without a URL scheme or leading dash.",
       });
     }
-    if (input.provider === "github" || input.provider === "bitbucket") {
+    if (
+      input.provider === "github" ||
+      input.provider === "bitbucket" ||
+      input.provider === "gitea"
+    ) {
       const segments = trimmed.split("/");
       if (
         segments.length !== 2 ||
@@ -300,7 +343,9 @@ export const make = Effect.fn("makeSourceControlRepositoryService")(function* ()
           detail:
             input.provider === "github"
               ? "Enter a GitHub repository as owner/repo."
-              : "Enter a Bitbucket repository as workspace/repo.",
+              : input.provider === "gitea"
+                ? "Enter a Gitea / Forgejo repository as owner/repo."
+                : "Enter a Bitbucket repository as workspace/repo.",
         });
       }
     }
@@ -480,6 +525,44 @@ export const make = Effect.fn("makeSourceControlRepositoryService")(function* ()
       });
     }
 
+    if (input.provider === "gitea" && !input.repository) {
+      const authorizedHost = yield* ensureAuthorizedHost({
+        operation: "cloneRepository",
+        provider: "gitea",
+        host: input.host,
+      });
+      if (authorizedHost !== undefined) {
+        const endpoint = parseGitRemoteEndpoint(remoteUrl);
+        if (endpoint === null) {
+          return yield* repositoryError({
+            operation: "cloneRepository",
+            provider: "gitea",
+            detail: "Invalid Gitea / Forgejo clone URL.",
+          });
+        }
+        let remoteMatchesHost = false;
+        if (/^https?:\/\//iu.test(remoteUrl)) {
+          try {
+            remoteMatchesHost =
+              normalizeSourceControlAuthHost(new URL(remoteUrl).host) === authorizedHost;
+          } catch {
+            remoteMatchesHost = false;
+          }
+        } else {
+          const sshHostname = endpoint.host.trim().toLowerCase().replace(/:\d+$/u, "");
+          const authorizedHostname = authorizedHost.replace(/:\d+$/u, "");
+          remoteMatchesHost = sshHostname === authorizedHostname;
+        }
+        if (!remoteMatchesHost) {
+          return yield* repositoryError({
+            operation: "cloneRepository",
+            provider: "gitea",
+            detail: `Clone URL does not match authorized Gitea / Forgejo host "${authorizedHost}".`,
+          });
+        }
+      }
+    }
+
     yield* git.execute({
       operation: "SourceControlRepositoryService.cloneRepository",
       cwd: preparedDestination.parentPath,
@@ -501,7 +584,172 @@ export const make = Effect.fn("makeSourceControlRepositoryService")(function* ()
         operation: "publishRepository",
         provider: input.provider,
       });
+      const authorizedHost = yield* ensureAuthorizedHost({
+        operation: "publishRepository",
+        provider: providerKind,
+        host: input.host,
+      });
+      const validatedRepository =
+        providerKind === "gitea"
+          ? yield* ensureValidLookupRepository({
+              operation: "publishRepository",
+              provider: providerKind,
+              repository: input.repository,
+            })
+          : input.repository.trim();
       const provider = yield* providers.get(providerKind);
+      // Propagate VCS detection failures instead of silently falling back to Git
+      // (VcsDriverRegistry already handles the narrow default-ENOENT colocated fallback).
+      const detectedVcs = Option.isSome(vcsRegistry)
+        ? yield* vcsRegistry.value.detect({ cwd: input.cwd })
+        : null;
+      const useJjWorkflow = detectedVcs?.kind === "jj" && Option.isSome(jjWorkflow);
+
+      if (useJjWorkflow && detectedVcs !== null) {
+        const jj = jjWorkflow.value;
+        // Propagate local inspection errors BEFORE creating a remote so a transient
+        // timeout never creates an empty remote or misreports a populated repo.
+        const [localDetails, localBranches] = yield* Effect.all([
+          jj.statusDetails(input.cwd),
+          jj.listLocalBranchNames(input.cwd),
+        ]);
+        const isNonRootSha = (sha: string | null | undefined): sha is string =>
+          typeof sha === "string" && sha.length > 0 && !/^0+$/u.test(sha);
+        type JjPublishTarget =
+          | {
+              readonly kind: "bookmark";
+              readonly name: string;
+              readonly isDefault: boolean;
+              readonly commitSha: string;
+            }
+          | { readonly kind: "completed_parent"; readonly revision: string }
+          | null;
+        let publishTarget: JjPublishTarget = null;
+        if (localDetails.branch && isNonRootSha(localDetails.headSha)) {
+          publishTarget = {
+            kind: "bookmark",
+            name: localDetails.branch,
+            isDefault: localDetails.isDefaultBranch,
+            commitSha: localDetails.headSha,
+          };
+        } else {
+          const resolveHeadCommit = detectedVcs.driver.checkpoints?.resolveHeadCommit;
+          if (!resolveHeadCommit) {
+            return yield* repositoryError({
+              operation: "publishRepository",
+              provider: providerKind,
+              detail: "Could not inspect the Jujutsu repository's completed revision.",
+            });
+          }
+          const completedParentSha = yield* resolveHeadCommit(input.cwd);
+          if (isNonRootSha(completedParentSha)) {
+            publishTarget = {
+              kind: "completed_parent",
+              revision: completedParentSha,
+            };
+          }
+        }
+
+        const urls = yield* provider.createRepository({
+          cwd: input.cwd,
+          ...(authorizedHost !== undefined ? { host: authorizedHost } : {}),
+          repository: validatedRepository,
+          visibility: input.visibility,
+          ...(input.description ? { description: input.description.trim() } : {}),
+          ...(input.team ? { team: input.team.trim() } : {}),
+        });
+        const effectiveProtocol = yield* resolveEffectiveProtocol({
+          provider: providerKind,
+          ...(authorizedHost !== undefined ? { host: authorizedHost } : {}),
+          requestedProtocol: input.protocol,
+        });
+        const remoteUrl = selectRemoteUrl(urls, effectiveProtocol);
+        const remoteName = yield* jj.ensureRemote({
+          cwd: input.cwd,
+          preferredName: input.remoteName?.trim() || "origin",
+          url: remoteUrl,
+        });
+        const providerDefaultBranch =
+          urls.defaultBranch ??
+          (yield* provider
+            .getDefaultBranch({
+              cwd: input.cwd,
+              context: {
+                provider: {
+                  kind: providerKind,
+                  name: providerKind,
+                  baseUrl: repositoryBaseUrl(urls.url),
+                },
+                remoteName,
+                remoteUrl,
+              },
+            })
+            .pipe(Effect.catch(() => Effect.succeed(null)))) ??
+          "main";
+
+        if (publishTarget === null) {
+          return {
+            repository: toRepositoryInfo(providerKind, urls),
+            remoteName,
+            remoteUrl,
+            branch: localDetails.branch ?? providerDefaultBranch,
+            status: "remote_added" as const,
+          };
+        }
+
+        let publishBranch: string;
+        let expectedCommitSha: string;
+        if (publishTarget.kind === "bookmark") {
+          publishBranch = publishTarget.name;
+          expectedCommitSha = publishTarget.commitSha;
+          if (
+            publishTarget.isDefault &&
+            publishBranch !== providerDefaultBranch &&
+            !localBranches.includes(providerDefaultBranch)
+          ) {
+            const renamed = yield* jj.renameBranch({
+              cwd: input.cwd,
+              oldBranch: publishBranch,
+              newBranch: providerDefaultBranch,
+            });
+            publishBranch = renamed.branch;
+          }
+        } else {
+          publishBranch = providerDefaultBranch;
+          expectedCommitSha = publishTarget.revision;
+          if (localBranches.includes(publishBranch)) {
+            return {
+              repository: toRepositoryInfo(providerKind, urls),
+              remoteName,
+              remoteUrl,
+              branch: publishBranch,
+              status: "remote_added" as const,
+            };
+          }
+          yield* jj.createBookmarkAtRevision({
+            cwd: input.cwd,
+            refName: publishBranch,
+            revision: publishTarget.revision,
+            setActive: true,
+          });
+        }
+
+        const pushResult = yield* jj.pushBookmark({
+          cwd: input.cwd,
+          bookmark: publishBranch,
+          remoteName,
+          expectedCommitSha,
+        });
+        return {
+          repository: toRepositoryInfo(providerKind, urls),
+          remoteName,
+          remoteUrl,
+          branch: pushResult.branch,
+          ...(pushResult.upstreamBranch ? { upstreamBranch: pushResult.upstreamBranch } : {}),
+          status: "pushed" as const,
+        };
+      }
+
       const localDetails = yield* git
         .statusDetails(input.cwd)
         .pipe(Effect.catch(() => Effect.succeed(null)));
@@ -517,13 +765,15 @@ export const make = Effect.fn("makeSourceControlRepositoryService")(function* ()
         );
       const urls = yield* provider.createRepository({
         cwd: input.cwd,
-        repository: input.repository.trim(),
+        ...(authorizedHost !== undefined ? { host: authorizedHost } : {}),
+        repository: validatedRepository,
         visibility: input.visibility,
         ...(input.description ? { description: input.description.trim() } : {}),
         ...(input.team ? { team: input.team.trim() } : {}),
       });
       const effectiveProtocol = yield* resolveEffectiveProtocol({
         provider: providerKind,
+        ...(authorizedHost !== undefined ? { host: authorizedHost } : {}),
         requestedProtocol: input.protocol,
       });
       const remoteUrl = selectRemoteUrl(urls, effectiveProtocol);

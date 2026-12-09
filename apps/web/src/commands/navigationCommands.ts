@@ -22,6 +22,13 @@ import {
 import { usePrimaryEnvironmentId } from "../environments/primary";
 import { useIsMobile } from "../hooks/useMediaQuery";
 import { useSettings } from "../hooks/useSettings";
+import { openExternalUrl } from "../lib/externalLinks";
+import {
+  recordGitHubStarEvent,
+  THREADLINES_GITHUB_URL,
+  useGitHubStarSurfaceState,
+} from "../lib/githubStar";
+import { starRepositoryWithFeedback } from "../lib/githubStarActions";
 import { useIssueEnvironments } from "../lib/issuesReactQuery";
 import { usePullRequestEnvironments } from "../lib/pullRequestsReactQuery";
 import { useScheduledTaskEnvironments } from "../lib/scheduledTasksState";
@@ -48,6 +55,7 @@ export function useNavigationCommands(): void {
   // Clearing this computer (Part 3c): several of its threads to a linked one.
   const moveThreadsOffered = useMoveThreadsOffered(primaryEnvironmentId, null);
   const history = useAppHistory();
+  const starSurface = useGitHubStarSurfaceState();
 
   useCommandHandlers({
     "navigate.home": !isHomeRoute && { run: () => navigate({ to: "/" }) },
@@ -78,6 +86,36 @@ export function useNavigationCommands(): void {
       run: () => openWhatsNewDialog(),
     },
     "app.reportProblem": { run: () => openReportProblemDialog() },
+    "app.starOnGitHub": starSurface.starred
+      ? {
+          title: "View Threadlines on GitHub",
+          description: "Open github.com/Threadlines/threadlines",
+          run: () => openExternalUrl(THREADLINES_GITHUB_URL),
+        }
+      : starSurface.isOwner && starSurface.login !== null
+        ? {
+            description: `Star as @${starSurface.login} on GitHub`,
+            run: () =>
+              void starRepositoryWithFeedback({
+                login: starSurface.login!,
+                environmentId: starSurface.environmentId,
+                placement: "command_palette",
+              }),
+          }
+        : {
+            run: () => {
+              void recordGitHubStarEvent(
+                {
+                  kind: "link_clicked",
+                  placement: "command_palette",
+                  target: "star",
+                  fallback: false,
+                },
+                starSurface.environmentId,
+              );
+              openExternalUrl(THREADLINES_GITHUB_URL);
+            },
+          },
     "computer.connect": { run: () => openConnectComputerDialog() },
     "outsideAgents.connect": managesOutsideAgents && {
       run: () => navigate({ to: "/settings/connections", search: { section: "agents" } }),

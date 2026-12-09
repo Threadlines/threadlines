@@ -5,12 +5,13 @@ mode (`agy acp`), and downloads and checks the CLI for you (`Install` on the Ant
 `Settings -> Providers`), so there is nothing to install by hand. Each Antigravity account in
 Threadlines has its own profile, separate from your own `~/.gemini`.
 
-Threadlines needs Antigravity 1.5.23 or newer, for the managed copy and for one you point it at
+Threadlines needs Antigravity 1.5.24 or newer, for the managed copy and for one you point it at
 (`Binary path`). That version includes background wake-up delivery (1.5.10), attached file
 handling (1.5.13), the Windows UNC-path security fix (1.5.14), `agy usage --json` for official
-quota checks without starting a conversation (1.5.22), and ACP `session/fork` plus `-32002`
-unknown-session errors (1.5.23). An older custom `agy` is refused with a message saying so; run
-`agy update`, or clear the path to use the copy Threadlines installs.
+quota checks without starting a conversation (1.5.22), ACP `session/fork` plus `-32002`
+unknown-session errors (1.5.23), and fixes for permission and sensitive-path bypasses in `default`,
+`accept-edits`, and `auto` modes (1.5.24). An older custom `agy` is refused with a message saying
+so; run `agy update`, or clear the path to use the copy Threadlines installs.
 
 ## Updates
 
@@ -51,19 +52,23 @@ has them. The reasoning level is its own choice next to the model, probed per mo
 session during sign-in or the first status check and cached per account and Antigravity version.
 Questions asked via Antigravity's `ask_question` tool appear as normal multi-step question cards
 (supporting single-select, multi-select, and custom answers). Threadlines' built-in HTTP MCP tools
-(browser panel, rooms, pages, commands, devices) are attached to every session even though
-`agy acp` omits `mcpCapabilities.http` in its `initialize` response. Because `agy acp` loads
-session-attached MCP servers eagerly against its 20,000-token customization budget, Antigravity
-sessions expose on-demand room and theme tools through compact `tool_help` and `tool_call`
-dispatchers on `threadlines_room` and `threadlines_pages` while keeping up-front tools and browser
-tools direct. In `Settings -> Plugins & Skills`, you can also toggle Antigravity plugins, personal
-skills, and user-managed MCP connections per project (stored beside the profile and materialized
-into a per-session `GEMINI_HOME` overlay, shared across linked git worktrees), enable, disable,
-or mark individual tools on user-managed MCP servers eager vs on demand, and opt supported HTTP,
-stdio, or signed-in OAuth (`mcp-remote`) connections into `Load before first turn` (suppressing
-the duplicate entry in the overlay `mcp_config.json` and attaching it synchronously over ACP
-session setup so it is ready on Turn 1 while counting all of its tools eagerly against the 20k
-budget). When `agy acp` advertises
+(browser panel, rooms, pages, commands, devices) are attached to every session (Antigravity 1.5.26+
+advertises `mcpCapabilities.http`; Threadlines also keeps `assumeHttpMcp` enabled for 1.5.24 and
+1.5.25). On Antigravity 1.5.26+, ACP client-configured MCP servers default to lazy loading, so
+Threadlines marks its up-front tools with `_meta["antigravity/alwaysLoad"]: true`, leaves
+on-demand browser, room, and theme tools natively lazy, and omits the `tool_help` / `tool_call`
+wrapper. On Antigravity 1.5.24 and 1.5.25, where session-attached MCP servers load every tool
+eagerly against the 20,000-token customization budget, sessions keep the compact `tool_help` and
+`tool_call` dispatchers on `threadlines_room` and `threadlines_pages` while keeping up-front tools
+and browser tools direct. In `Settings -> Plugins & Skills`, you can also toggle Antigravity
+plugins, personal skills, and user-managed MCP connections per project (stored beside the profile
+and materialized into a per-session `GEMINI_HOME` overlay, shared across linked git worktrees),
+enable, disable, or mark individual tools on user-managed MCP servers eager vs on demand, and opt
+supported HTTP, stdio, or signed-in OAuth (`mcp-remote`) connections into `Load before first turn`
+(suppressing the duplicate entry in the overlay `mcp_config.json`, attaching the server
+synchronously over ACP session setup, and listing it in `_meta.antigravity.eagerMcpServers` on
+1.5.26+ so all of its tools stay eager on Turn 1 while counting eagerly against the 20k budget).
+When `agy acp` advertises
 `_meta.antigravity.systemPrompt.append`, Threadlines passes its standing instructions (browser
 panel, pages, command requests, devices, schedules, guide, file links, managed worktree, and the
 project brief) in session setup `_meta` on `session/new`, `session/fork`, `session/resume`, and `session/load`
@@ -263,6 +268,13 @@ The view is read-only: you can't message a subagent or swarm worker directly. Th
   `git`/`gh` subcommand in the same working directory, exact command in the same working directory,
   or verified workspace edit) and answers matching requests once automatically; grants clear when
   the session ends, are never written to disk, and stay off in Plan mode.
+- On Antigravity 1.5.25+, Threadlines reads `_meta.antigravity.autoReview` on permission requests
+  and tool calls. Approval cards show why Antigravity escalated an action, and strict escalations
+  (`force_ask_hook`, `secure_mode`, `cross_project_isolation`, and `effective_grant`) default to no
+  and require one-off confirmation without reusing or offering Always allow this session. Hook,
+  Secure mode, and explicit permission-rule escalations also skip implicit plan-file and
+  Threadlines MCP auto-approval, while auto-approved tool calls keep their `autoReview` record on
+  tool items.
 - An approval shows everything known about its call, even when Antigravity's request names only
   the call. If an update while you decide shows the approval is for something else, the card is
   withdrawn and asked again in the new words; the old card can't be answered.
@@ -274,15 +286,7 @@ The view is read-only: you can't message a subagent or swarm worker directly. Th
 
 ### Attachments
 
-Images (PNG, JPEG, WebP, BMP) and audio go to Antigravity inline. PDFs go as a link to the saved file,
-which Antigravity reads as a document. Text files go as text, in UTF-8, or UTF-16 when the file
-starts with its byte order mark; one over 100 KB goes as a path instead, so it doesn't crowd the
-conversation. Anything else (a spreadsheet, a video) goes as the saved file's path for the agent to
-open with its tools. Images, audio and text each need Antigravity to say it reads that kind;
-otherwise the file goes as a path. Antigravity 1.5.15 reads images and embedded text, not audio, so
-audio goes as a path today. A PDF link needs nothing: every ACP agent reads links. A MIME
-type's parameters (`; charset=utf-8`) don't change the choice. Files are read as they are on disk,
-never through a link, up to each kind's limit and 50 MB inline per message.
+Images (PNG, JPEG, WebP, BMP, GIF) and audio (1.5.27+, when Antigravity advertises `promptCapabilities.audio`) go to Antigravity inline. On Antigravity 1.5.27+, videos and PDFs go as embedded binary `resource` blocks within Antigravity's 20 MB per-file and 30 MB per-message inline media caps (Threadlines' composer upload cap stays 10 MB per file); PDFs over budget (and PDFs on 1.5.24 to 1.5.26) go as `resource_link` blocks, and videos over budget (and videos on 1.5.24 to 1.5.26) go as saved file paths. Text files go as embedded text `resource` blocks in UTF-8, or UTF-16 when the file starts with its byte order mark; text over 100 KB goes as a path instead, so it doesn't crowd the conversation, and embedded text does not count against the 30 MB inline media cap. Anything else (such as a spreadsheet or archive) goes as the saved file's path for the agent to open with its tools. Images, audio, embedded text, and embedded media each require Antigravity to advertise the matching capability; otherwise the file falls back to a path or link. A MIME type's parameters (`; charset=utf-8`) don't change the choice. Files are read directly from disk, never through a symlink, up to each kind's limit and 30 MB of inline media per message.
 
 ### When a turn fails
 

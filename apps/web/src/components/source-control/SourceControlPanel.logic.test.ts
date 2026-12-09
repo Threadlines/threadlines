@@ -630,3 +630,127 @@ describe("SourceControlPanel.logic", () => {
     expect(rows[2]?.visibleRefs).toEqual(["origin/feature"]);
   });
 });
+
+describe("Jujutsu source control logic", () => {
+  it("never uses stash_and_pull on Jujutsu while preserving resolve_divergence", () => {
+    expect(
+      resolveSourceControlPullKind({
+        vcsKind: "jj",
+        aheadCount: 0,
+        behindCount: 2,
+        hasWorkingTreeChanges: true,
+      }),
+    ).toBe("pull");
+    expect(
+      resolveSourceControlPullKind({
+        vcsKind: "jj",
+        aheadCount: 1,
+        behindCount: 2,
+        hasWorkingTreeChanges: false,
+      }),
+    ).toBe("resolve_divergence");
+    expect(
+      resolveSourceControlPullKind({
+        vcsKind: "git",
+        aheadCount: 0,
+        behindCount: 2,
+        hasWorkingTreeChanges: true,
+      }),
+    ).toBe("stash_and_pull");
+  });
+
+  it("uses bookmark/conflict disabled reasons and omits staged/all split for Jujutsu", () => {
+    const baseJj: VcsStatusResult = {
+      isRepo: true,
+      vcsKind: "jj",
+      jj: {
+        changeId: "qpvuntsmwlqtqxzk",
+        shortChangeId: "qpvuntsm",
+        description: "",
+        isEmpty: false,
+        hasConflicts: false,
+        workspaceName: "default",
+        colocated: true,
+        bookmarksOnWorkingCopy: [],
+        bookmarksOnParent: ["feat/jj"],
+      },
+      hasPrimaryRemote: true,
+      isDefaultRef: false,
+      refName: "feat/jj",
+      headSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      hasUpstream: true,
+      aheadCount: 0,
+      behindCount: 1,
+      hasWorkingTreeChanges: true,
+      workingTree: {
+        files: [
+          {
+            path: "a.ts",
+            indexStatus: null,
+            worktreeStatus: "modified",
+            insertions: 1,
+            deletions: 0,
+            stagedInsertions: 0,
+            stagedDeletions: 0,
+          },
+        ],
+        insertions: 1,
+        deletions: 0,
+      },
+      pr: null,
+    };
+
+    expect(
+      sourceControlActionDisabledReason({
+        status: { ...baseJj, refName: null },
+        action: "pull",
+        isBusy: false,
+      }),
+    ).toBe("No active bookmark.");
+
+    expect(
+      sourceControlActionDisabledReason({
+        status: {
+          ...baseJj,
+          jj: { ...baseJj.jj!, hasConflicts: true },
+        },
+        action: "pull",
+        isBusy: false,
+      }),
+    ).toBe("Resolve conflicts first.");
+
+    expect(
+      sourceControlActionDisabledReason({
+        status: { ...baseJj, aheadCount: 1, behindCount: 1 },
+        action: "pull",
+        isBusy: false,
+      }),
+    ).toBe("Commit changes before resolving bookmark divergence.");
+
+    expect(
+      resolveSourceControlPrimaryAction({
+        status: baseJj,
+        hasCommitMessage: false,
+        hasStagedChanges: false,
+        defaultCommitAction: "commit",
+        commitDisabledReason: null,
+        commitAndPushDisabledReason: null,
+        pushDisabledReason: "Commit changes first.",
+      }).label,
+    ).toBe("Generate & commit");
+
+    expect(
+      resolveSourceControlPrimaryAction({
+        status: {
+          ...baseJj,
+          hasWorkingTreeChanges: false,
+          hasUpstream: false,
+        },
+        hasCommitMessage: false,
+        defaultCommitAction: "commit_push",
+        commitAndPushDisabledReason: "No working tree changes.",
+        pushDisabledReason: null,
+      }).label,
+    ).toBe("Publish bookmark");
+  });
+});

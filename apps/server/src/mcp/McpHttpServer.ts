@@ -38,6 +38,7 @@ import {
 import { McpInvocationContext } from "./McpInvocationContext.ts";
 import { mcpSessionRegistry } from "./McpSessionRegistry.ts";
 import { makeOutsideToolLimits } from "./outsideToolLimit.ts";
+import { toolMeta } from "./toolLoading.ts";
 
 /** How the tools are namespaced to a provider, so `browser_click` arrives as
  *  something the user can recognise in the transcript. */
@@ -289,6 +290,8 @@ const registerScreenshot = Effect.fn("McpHttpServer.registerScreenshot")(functio
         idempotentHint: Context.get(tool.annotations, Tool.Idempotent),
         openWorldHint: Context.get(tool.annotations, Tool.OpenWorld),
       },
+      // A toolkit passes `_meta` on by itself; here it is by hand (toolLoading.ts).
+      _meta: toolMeta(tool),
     }),
     annotations: tool.annotations,
     handle: (payload) =>

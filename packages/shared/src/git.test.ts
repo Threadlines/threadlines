@@ -32,6 +32,7 @@ import {
   resolveNewWorktreeBaseBranch,
   sanitizeBranchFragment,
   validateCustomGitBinaryPath,
+  validateCustomJjBinaryPath,
   validateWorktreesDirectory,
   WORKTREE_BRANCH_PREFIX,
   worktreeFolderNameForBranch,
@@ -322,6 +323,12 @@ describe("parseCommitWebUrlFromRemoteUrl", () => {
     expect(parseCommitWebUrlFromRemoteUrl("https://acme.visualstudio.com/_git/repo", sha)).toBe(
       `https://acme.visualstudio.com/_git/repo/commit/${sha}`,
     );
+    expect(parseCommitWebUrlFromRemoteUrl("git@codeberg.org:alice/widget.git", sha)).toBe(
+      `https://codeberg.org/alice/widget/commit/${sha}`,
+    );
+    expect(
+      parseCommitWebUrlFromRemoteUrl("https://forgejo.example.org:8443/team/service.git", sha),
+    ).toBe(`https://forgejo.example.org:8443/team/service/commit/${sha}`);
   });
 
   it("returns null for unsupported hosts, local paths, or invalid SHAs", () => {
@@ -521,6 +528,19 @@ describe("commit hook and push rejection classifiers", () => {
         "remote: Permission to acme/repo.git denied to alice.\nfatal: unable to access 'https://github.com/acme/repo.git/': The requested URL returned error: 403",
       ),
     ).toBe(false);
+    expect(
+      isGitPushNonFastForwardErrorMessage("! [  rejected  ] HEAD -> feature/x (non-fast-forward)"),
+    ).toBe(true);
+    expect(
+      isGitPushNonFastForwardErrorMessage("(non-fast-forward) before [rejected] on same line"),
+    ).toBe(false);
+    expect(
+      isGitPushNonFastForwardErrorMessage("! [rejected] HEAD -> feature/x\n(non-fast-forward)"),
+    ).toBe(false);
+    expect(isGitPushNonFastForwardErrorMessage("[rejected]".repeat(5_000))).toBe(false);
+    expect(isGitPushNonFastForwardErrorMessage(`${"[rejected]".repeat(5_000)} (fetch first)`)).toBe(
+      true,
+    );
   });
 
   it("extracts structured pushRejected only when full SHAs and refs/heads/ ref are valid", () => {
@@ -745,7 +765,7 @@ describe("normalizeBranchPrefix and resolveAutoFeatureBranchName", () => {
     expect(resolveAutoFeatureBranchName(["team"], "add-login", "team/")).toBe("team-add-login");
   });
 
-  it("validates custom gitBinaryPath values as blank, bare git, or absolute paths only", () => {
+  it("validates custom gitBinaryPath and jjBinaryPath values per platform", () => {
     expect(validateCustomGitBinaryPath("")).toBeNull();
     expect(validateCustomGitBinaryPath("git")).toBeNull();
     expect(validateCustomGitBinaryPath("/opt/homebrew/bin/git")).toBeNull();
@@ -754,6 +774,22 @@ describe("normalizeBranchPrefix and resolveAutoFeatureBranchName", () => {
     expect(validateCustomGitBinaryPath("../git")).not.toBeNull();
     expect(validateCustomGitBinaryPath("git-wrapper")).not.toBeNull();
     expect(validateCustomGitBinaryPath("C:git.exe")).not.toBeNull();
+
+    // Host-OS enforcement rejects Windows drive paths on POSIX and POSIX paths on Windows.
+    expect(validateCustomGitBinaryPath("C:/tools/git", "posix")).not.toBeNull();
+    expect(validateCustomGitBinaryPath("\\\\server\\share\\git.exe", "posix")).not.toBeNull();
+    expect(validateCustomGitBinaryPath("/opt/homebrew/bin/git", "windows")).not.toBeNull();
+
+    expect(validateCustomJjBinaryPath("")).toBeNull();
+    expect(validateCustomJjBinaryPath("jj")).toBeNull();
+    expect(validateCustomJjBinaryPath("/opt/homebrew/bin/jj", "posix")).toBeNull();
+    expect(validateCustomJjBinaryPath("C:\\tools\\jj.exe", "windows")).toBeNull();
+    expect(validateCustomJjBinaryPath("\\\\server\\share\\jj.exe", "windows")).toBeNull();
+    expect(validateCustomJjBinaryPath("//server/share/jj.exe", "windows")).toBeNull();
+    expect(validateCustomJjBinaryPath("C:/tools/jj", "posix")).not.toBeNull();
+    expect(validateCustomJjBinaryPath("/usr/local/bin/jj", "windows")).not.toBeNull();
+    expect(validateCustomJjBinaryPath("./tools/jj", "posix")).not.toBeNull();
+    expect(validateCustomJjBinaryPath("/opt/bin/jj\0bad", "posix")).not.toBeNull();
   });
 
   it("validates custom worktreesDirectory paths per target platform", () => {
@@ -780,6 +816,7 @@ describe("normalizeBranchPrefix and resolveAutoFeatureBranchName", () => {
     expect(validateWorktreesDirectory("./worktrees", "posix")).not.toBeNull();
     expect(validateWorktreesDirectory("/Users/will/../worktrees", "posix")).not.toBeNull();
     expect(validateWorktreesDirectory("/Users/will/repo/.git/worktrees", "posix")).not.toBeNull();
+    expect(validateWorktreesDirectory("/Users/will/repo/.jj/workspaces", "posix")).not.toBeNull();
     expect(validateWorktreesDirectory("/Users/will/worktrees\0bad", "posix")).not.toBeNull();
   });
 });
@@ -810,6 +847,18 @@ describe("applyGitStatusStreamEvent", () => {
   it("preserves local-only fields when applying a remote update", () => {
     const current: VcsStatusResult = {
       isRepo: true,
+      vcsKind: "jj",
+      jj: {
+        changeId: "k".repeat(32),
+        shortChangeId: "kkkkkkkk",
+        description: "WIP",
+        isEmpty: false,
+        hasConflicts: false,
+        workspaceName: "default",
+        colocated: true,
+        bookmarksOnWorkingCopy: ["feature/demo"],
+        bookmarksOnParent: [],
+      },
       repositoryRoot: "/repo",
       repositoryRootRelation: "ancestor",
       sourceControlProvider: {

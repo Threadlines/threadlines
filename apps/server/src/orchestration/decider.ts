@@ -21,6 +21,11 @@ import {
   type ThreadParticipantId,
 } from "@threadlines/contracts";
 import { saferRuntimeMode } from "@threadlines/shared/runtimeMode";
+import {
+  canonicalHostFromUrl,
+  parseChangeRequestUrl,
+  pullRequestIdentityKey,
+} from "@threadlines/shared/sourceControl";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import { areFilesystemPathsEqual } from "@threadlines/shared/path";
@@ -241,18 +246,69 @@ function withEventBase(
 type PlannedOrchestrationEvent = Omit<OrchestrationEvent, "sequence">;
 
 /**
- * The number a change request address ends in (`…/pull/42` on GitHub or
- * `…/-/merge_requests/42` on GitLab, self-hosted included); null for any other
- * address.
+ * The number a change request address names in its pathname (`…/pull/42` on
+ * GitHub, `…/-/merge_requests/42` on GitLab, `…/pull-requests/42` on Bitbucket
+ * Cloud, `…/_git/repo/pullrequest/42` on Azure DevOps, or `…/pulls/42` on
+ * Gitea/Forgejo, self-hosted included); null for any other address.
  */
 function pullRequestUrlNumber(url: string): number | null {
   const trimmed = url.trim();
+  let pathname: string;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      return null;
+    }
+    pathname = parsed.pathname;
+  } catch {
+    return null;
+  }
+  // Check provider-specific multi-segment routes before `/pull/` and `/pulls/`
+  // so nested GitLab groups containing a `pull` segment (for example
+  // `/team/tools/pull/2026/-/merge_requests/42`) still resolve to `42`.
   const digits =
-    /\/pull\/(\d+)\/?(?:[?#].*)?$/u.exec(trimmed)?.[1] ??
-    /\/(?:-\/)?merge_requests\/(\d+)(?:\/(?:diffs|commits|pipelines|reports))?\/?(?:[?#].*)?$/u.exec(
-      trimmed,
-    )?.[1];
-  return digits === undefined ? null : Number(digits);
+    /^\/(?:[^/]+\/)+(?:-\/)?merge_requests\/(\d+)(?:\/.*)?$/iu.exec(pathname)?.[1] ??
+    /^\/(?:[^/]+\/){0,2}_git\/[^/]+\/pullrequest\/(\d+)(?:\/.*)?$/iu.exec(pathname)?.[1] ??
+    /^\/[^/]+\/[^/]+\/pull-requests\/(\d+)(?:\/.*)?$/iu.exec(pathname)?.[1] ??
+    /^\/[^/]+\/[^/]+\/pull\/(\d+)(?:\/.*)?$/iu.exec(pathname)?.[1] ??
+    /^\/[^/]+\/[^/]+\/pulls\/(\d+)(?:\/.*)?$/iu.exec(pathname)?.[1];
+  if (digits === undefined) {
+    return null;
+  }
+  const number = Number(digits);
+  return Number.isSafeInteger(number) && number > 0 ? number : null;
+}
+
+function samePullRequestUrl(left: string, right: string): boolean {
+  const normalize = (value: string) => value.trim().replace(/\/+$/u, "").toLowerCase();
+  if (normalize(left) === normalize(right)) {
+    return true;
+  }
+  const parseWithOwnHost = (value: string) => {
+    const host = canonicalHostFromUrl(value);
+    return parseChangeRequestUrl(
+      value,
+      host !== null ? { allowedHosts: new Set([host]) } : undefined,
+    );
+  };
+  const leftParsed = parseWithOwnHost(left);
+  const rightParsed = parseWithOwnHost(right);
+  if (leftParsed === null || rightParsed === null || leftParsed.provider !== rightParsed.provider) {
+    return false;
+  }
+  const leftKey = pullRequestIdentityKey({
+    url: left,
+    host: leftParsed.host,
+    repository: leftParsed.repository,
+    number: leftParsed.number,
+  });
+  const rightKey = pullRequestIdentityKey({
+    url: right,
+    host: rightParsed.host,
+    repository: rightParsed.repository,
+    number: rightParsed.number,
+  });
+  return leftKey !== null && leftKey === rightKey;
 }
 
 /**
@@ -2017,6 +2073,16 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         command,
         threadId: command.threadId,
       });
+      if (
+        command.expectedArchivedAt !== undefined &&
+        thread.archivedAt !== command.expectedArchivedAt
+      ) {
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: "Thread is no longer archived at the expected timestamp.",
+          refusal: "archive_changed",
+        });
+      }
       const occurredAt = yield* nowIso;
       const deletedEvent: PlannedOrchestrationEvent = {
         ...withEventBase({
@@ -2295,21 +2361,31 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       // moves to another branch.
       const pullRequestNumber = command.pullRequestNumber;
       let takenOn: { readonly number: number; readonly url: string } | null = null;
-      if (
-        pullRequestNumber !== undefined &&
-        !thread.linkedPullRequests.some((linked) => linked.number === pullRequestNumber)
-      ) {
-        const url = command.pullRequestUrl;
-        if (url === undefined || pullRequestUrlNumber(url) !== pullRequestNumber) {
+      if (pullRequestNumber !== undefined) {
+        const existingLinked = thread.linkedPullRequests.find(
+          (linked) => linked.number === pullRequestNumber,
+        );
+        if (existingLinked === undefined) {
+          const url = command.pullRequestUrl;
+          if (url === undefined || pullRequestUrlNumber(url) !== pullRequestNumber) {
+            return yield* new OrchestrationCommandInvariantError({
+              commandType: command.type,
+              detail:
+                url === undefined
+                  ? `Pull request #${pullRequestNumber} is not linked to thread '${command.threadId}'.`
+                  : `'${url}' is not pull request #${pullRequestNumber}.`,
+            });
+          }
+          takenOn = { number: pullRequestNumber, url };
+        } else if (
+          command.pullRequestUrl !== undefined &&
+          !samePullRequestUrl(existingLinked.url, command.pullRequestUrl)
+        ) {
           return yield* new OrchestrationCommandInvariantError({
             commandType: command.type,
-            detail:
-              url === undefined
-                ? `Pull request #${pullRequestNumber} is not linked to thread '${command.threadId}'.`
-                : `'${url}' is not pull request #${pullRequestNumber}.`,
+            detail: `'${command.pullRequestUrl}' does not match linked pull request #${pullRequestNumber} (${existingLinked.url}).`,
           });
         }
-        takenOn = { number: pullRequestNumber, url };
       }
       const occurredAt = yield* nowIso;
       const changed: PlannedOrchestrationEvent = {

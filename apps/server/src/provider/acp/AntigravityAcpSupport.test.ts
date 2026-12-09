@@ -27,8 +27,12 @@ import {
   antigravityAgentProblem,
   antigravityModelsFromCatalog,
   antigravityModelsFromChoices,
+  antigravitySupportsAutoReview,
+  antigravitySupportsEmbeddedMedia,
+  antigravitySupportsNativeLazyMcp,
   antigravitySupportsSystemPromptAppend,
   extractAntigravityElicitationForm,
+  extractAntigravityPermissionMetadata,
   foldAntigravityOrchestratorModels,
   isAntigravityCatalogComplete,
   isAntigravityPlanFileEdit,
@@ -126,14 +130,14 @@ describe("antigravityAgentProblem", () => {
     });
 
   it("refuses an agent older than the minimum, or one that won't say its version", () => {
-    expect(problem("1.5.23")).toBeUndefined();
+    expect(problem("1.5.24")).toBeUndefined();
     expect(problem("1.6.0")).toBeUndefined();
-    expect(problem("1.5.22")).toContain("needs 1.5.23 or newer");
+    expect(problem("1.5.23")).toContain("needs 1.5.24 or newer");
     expect(problem("1.5.2")).toContain("is 1.5.2");
     // Build tags and prereleases don't lift a version over the minimum.
-    expect(problem("1.5.9+local")).toContain("needs 1.5.23 or newer");
-    expect(problem("1.5.23-rc.1")).toContain("needs 1.5.23 or newer");
-    expect(problem("1.5.23+build.7")).toBeUndefined();
+    expect(problem("1.5.9+local")).toContain("needs 1.5.24 or newer");
+    expect(problem("1.5.24-rc.1")).toContain("needs 1.5.24 or newer");
+    expect(problem("1.5.24+build.7")).toBeUndefined();
     expect(problem(undefined)).toContain("doesn't say its version");
   });
 
@@ -961,6 +965,7 @@ describe("Antigravity audit improvements", () => {
       releases: undefined,
       signIn: { method: "oauth-personal", project: "", location: "", key: "" },
     });
+    expect(descriptor.resumeRequiresSameCwd).toBe(true);
     expect(descriptor.systemPromptAppend?.previewPanelProvider).toBe("antigravity");
     expect(descriptor.systemPromptAppend?.mcpToolPrefix?.("threadlines_browser")).toBe(
       "mcp_threadlines_browser_",
@@ -979,6 +984,346 @@ describe("Antigravity audit improvements", () => {
       pause: false,
       tokenBudget: false,
       progress: "tokens",
+    });
+  });
+
+  it("enables native lazy MCP, drops compact dispatch, and builds eagerMcpServers only on Antigravity 1.5.26+", () => {
+    const initWithVersion = (version?: string): EffectAcpSchema.InitializeResponse => ({
+      protocolVersion: 1,
+      ...(version !== undefined ? { agentInfo: { name: "agy", version } } : {}),
+      agentCapabilities: {},
+    });
+
+    expect(antigravitySupportsNativeLazyMcp(initWithVersion("1.5.24"))).toBe(false);
+    expect(antigravitySupportsNativeLazyMcp(initWithVersion("1.5.25"))).toBe(false);
+    expect(antigravitySupportsNativeLazyMcp(initWithVersion("1.5.26-rc1"))).toBe(false);
+    expect(antigravitySupportsNativeLazyMcp(initWithVersion("1.5.26"))).toBe(true);
+    expect(antigravitySupportsNativeLazyMcp(initWithVersion("v1.5.26"))).toBe(true);
+    expect(antigravitySupportsNativeLazyMcp(initWithVersion("1.5.27"))).toBe(true);
+    expect(antigravitySupportsNativeLazyMcp(initWithVersion("1.6.0"))).toBe(true);
+    expect(antigravitySupportsNativeLazyMcp(initWithVersion(undefined))).toBe(false);
+
+    const descriptor = makeAntigravityDescriptor({
+      paths: {
+        profileDir: "/tmp/antigravity-profile",
+        tempRoot: "/tmp/antigravity-temp",
+      },
+      runtime: undefined,
+      releases: undefined,
+      signIn: { method: "oauth-personal", project: "", location: "", key: "" },
+    });
+
+    const compactFn = descriptor.compactDeferredMcpTools;
+    expect(typeof compactFn).toBe("function");
+    if (typeof compactFn === "function") {
+      expect(compactFn(initWithVersion("1.5.25"))).toBe(true);
+      expect(compactFn(initWithVersion(undefined))).toBe(true);
+      expect(compactFn(initWithVersion("1.5.26"))).toBe(false);
+      expect(compactFn(initWithVersion("1.5.27"))).toBe(false);
+    }
+
+    expect(
+      descriptor.buildEagerMcpSessionMeta?.(initWithVersion("1.5.25"), ["supabase"]),
+    ).toBeUndefined();
+    expect(descriptor.buildEagerMcpSessionMeta?.(initWithVersion("1.5.26"), [])).toBeUndefined();
+    expect(
+      descriptor.buildEagerMcpSessionMeta?.(initWithVersion("1.5.26"), ["linear", "supabase"]),
+    ).toEqual({
+      antigravity: { eagerMcpServers: ["linear", "supabase"] },
+    });
+
+    expect(antigravitySupportsEmbeddedMedia(initWithVersion("1.5.26"))).toBe(false);
+    expect(antigravitySupportsEmbeddedMedia(initWithVersion("1.5.27-rc1"))).toBe(false);
+    expect(antigravitySupportsEmbeddedMedia(initWithVersion("1.5.27"))).toBe(true);
+    expect(antigravitySupportsEmbeddedMedia(initWithVersion("v1.5.27"))).toBe(true);
+    expect(antigravitySupportsEmbeddedMedia(initWithVersion("1.5.28"))).toBe(true);
+    expect(antigravitySupportsEmbeddedMedia(initWithVersion(undefined))).toBe(false);
+  });
+
+  it("detects autoReview capability and maps escalation triggers to approval metadata", () => {
+    const supported: EffectAcpSchema.InitializeResponse = {
+      protocolVersion: 1,
+      agentCapabilities: {
+        _meta: {
+          antigravity: { autoReview: true },
+        },
+      },
+    };
+    const unsupported: EffectAcpSchema.InitializeResponse = {
+      protocolVersion: 1,
+      agentCapabilities: {},
+    };
+    const disabled: EffectAcpSchema.InitializeResponse = {
+      protocolVersion: 1,
+      agentCapabilities: {
+        _meta: {
+          antigravity: { autoReview: false },
+        },
+      },
+    };
+    expect(antigravitySupportsAutoReview(supported)).toBe(true);
+    expect(antigravitySupportsAutoReview(unsupported)).toBe(false);
+    expect(antigravitySupportsAutoReview(disabled)).toBe(false);
+
+    const requestWithMeta = (
+      meta?: EffectAcpSchema.RequestPermissionRequest["_meta"],
+      toolCallMeta?: EffectAcpSchema.ToolCallUpdate["_meta"],
+    ): EffectAcpSchema.RequestPermissionRequest => ({
+      sessionId: "s-1",
+      toolCall: {
+        toolCallId: "call-1",
+        title: "Run command",
+        kind: "execute",
+        ...(toolCallMeta !== undefined ? { _meta: toolCallMeta } : {}),
+      },
+      options: [
+        { optionId: "allow", name: "Allow", kind: "allow_once" },
+        { optionId: "deny", name: "Deny", kind: "reject_once" },
+      ],
+      ...(meta !== undefined ? { _meta: meta } : {}),
+    });
+
+    // Approved calls never produce escalation metadata.
+    expect(
+      extractAntigravityPermissionMetadata(
+        requestWithMeta({
+          antigravity: { autoReview: { decision: "approved", mode: "auto" } },
+        }),
+      ),
+    ).toBeUndefined();
+
+    // Strict triggers: defaultToNo + suppressSessionApproval (+ suppressImplicitAutoApproval except cross_project_isolation).
+    expect(
+      extractAntigravityPermissionMetadata(
+        requestWithMeta({
+          antigravity: {
+            autoReview: {
+              decision: "escalated",
+              mode: "auto",
+              trigger: { type: "force_ask_hook", detail: "Confirm prod deploy." },
+            },
+          },
+        }),
+      ),
+    ).toEqual({
+      reason: "Required by a force_ask hook: Confirm prod deploy.",
+      defaultToNo: true,
+      suppressSessionApproval: true,
+      suppressImplicitAutoApproval: true,
+    });
+
+    expect(
+      extractAntigravityPermissionMetadata(
+        requestWithMeta({
+          antigravity: {
+            autoReview: {
+              decision: "escalated",
+              mode: "auto",
+              trigger: { type: "secure_mode", detail: ".env edit" },
+            },
+          },
+        }),
+      ),
+    ).toEqual({
+      reason: "Required by Secure mode: .env edit.",
+      defaultToNo: true,
+      suppressSessionApproval: true,
+      suppressImplicitAutoApproval: true,
+    });
+
+    expect(
+      extractAntigravityPermissionMetadata(
+        requestWithMeta({
+          antigravity: {
+            autoReview: {
+              decision: "escalated",
+              mode: "accept-edits",
+              trigger: { type: "cross_project_isolation", detail: "/Users/me/.ssh/config" },
+            },
+          },
+        }),
+      ),
+    ).toEqual({
+      reason: "Targets a path outside this project: /Users/me/.ssh/config.",
+      defaultToNo: true,
+      suppressSessionApproval: true,
+    });
+
+    expect(
+      extractAntigravityPermissionMetadata(
+        requestWithMeta({
+          antigravity: {
+            autoReview: {
+              decision: "escalated",
+              mode: "auto",
+              trigger: { type: "effective_grant", detail: "ask: rm -rf" },
+            },
+          },
+        }),
+      ),
+    ).toEqual({
+      reason: "Matched a permission rule: ask: rm -rf.",
+      defaultToNo: true,
+      suppressSessionApproval: true,
+      suppressImplicitAutoApproval: true,
+    });
+
+    // Ordinary mode escalations: plain reason, no defaultToNo or suppression.
+    expect(
+      extractAntigravityPermissionMetadata(
+        requestWithMeta({
+          antigravity: {
+            autoReview: {
+              decision: "escalated",
+              mode: "accept-edits",
+              trigger: { type: "default_grant" },
+            },
+          },
+        }),
+      ),
+    ).toEqual({
+      reason: "Not auto-approved in Auto-accept edits.",
+    });
+
+    expect(
+      extractAntigravityPermissionMetadata(
+        requestWithMeta({
+          antigravity: {
+            autoReview: {
+              decision: "escalated",
+              mode: "auto",
+              trigger: { type: "default_fallback" },
+            },
+          },
+        }),
+      ),
+    ).toEqual({
+      reason: "Escalated from Auto mode.",
+    });
+
+    // Ordinary Supervised mode requests without detail stay quiet; with detail show the reason.
+    expect(
+      extractAntigravityPermissionMetadata(
+        requestWithMeta({
+          antigravity: {
+            autoReview: {
+              decision: "escalated",
+              mode: "default",
+              trigger: { type: "default_grant" },
+            },
+          },
+        }),
+      ),
+    ).toBeUndefined();
+    expect(
+      extractAntigravityPermissionMetadata(
+        requestWithMeta({
+          antigravity: {
+            autoReview: {
+              decision: "escalated",
+              mode: "default",
+              trigger: { type: "default_grant", detail: "shell commands ask" },
+            },
+          },
+        }),
+      ),
+    ).toEqual({
+      reason: "Requires approval in Supervised mode: shell commands ask.",
+    });
+
+    // Missing trigger and unknown future trigger degrade cleanly.
+    expect(
+      extractAntigravityPermissionMetadata(
+        requestWithMeta({
+          antigravity: { autoReview: { decision: "escalated", mode: "auto" } },
+        }),
+      ),
+    ).toEqual({
+      reason: "Escalated from Auto mode.",
+    });
+    expect(
+      extractAntigravityPermissionMetadata(
+        requestWithMeta({
+          antigravity: {
+            autoReview: {
+              decision: "escalated",
+              mode: "auto",
+              trigger: { type: "network_egress_guard", detail: "api.example.com" },
+            },
+          },
+        }),
+      ),
+    ).toEqual({
+      reason: "Escalated by network egress guard: api.example.com.",
+    });
+
+    // Precedence: request._meta > request.toolCall._meta > knownToolCall.data.autoReview.
+    const knownToolCall = {
+      toolCallId: "call-1",
+      kind: "execute",
+      data: {
+        autoReview: {
+          decision: "escalated",
+          mode: "auto",
+          trigger: { type: "secure_mode" },
+        },
+      },
+    };
+    expect(extractAntigravityPermissionMetadata(requestWithMeta(), knownToolCall)).toEqual({
+      reason: "Required by Secure mode.",
+      defaultToNo: true,
+      suppressSessionApproval: true,
+      suppressImplicitAutoApproval: true,
+    });
+    expect(
+      extractAntigravityPermissionMetadata(
+        requestWithMeta(undefined, {
+          antigravity: {
+            autoReview: {
+              decision: "escalated",
+              mode: "auto",
+              trigger: { type: "force_ask_hook" },
+            },
+          },
+        }),
+        knownToolCall,
+      ),
+    ).toEqual({
+      reason: "Required by a force_ask hook.",
+      defaultToNo: true,
+      suppressSessionApproval: true,
+      suppressImplicitAutoApproval: true,
+    });
+    expect(
+      extractAntigravityPermissionMetadata(
+        requestWithMeta({
+          antigravity: { autoReview: { decision: "approved", mode: "auto" } },
+        }),
+        knownToolCall,
+      ),
+    ).toBeUndefined();
+
+    // On a later tool_call_update re-evaluation (`source: "update"`), newer knownToolCall
+    // autoReview overrides stale ordinary metadata from the original request._meta.
+    expect(
+      extractAntigravityPermissionMetadata(
+        requestWithMeta({
+          antigravity: {
+            autoReview: {
+              decision: "escalated",
+              mode: "auto",
+              trigger: { type: "default_grant" },
+            },
+          },
+        }),
+        knownToolCall,
+        { source: "update" },
+      ),
+    ).toEqual({
+      reason: "Required by Secure mode.",
+      defaultToNo: true,
+      suppressSessionApproval: true,
+      suppressImplicitAutoApproval: true,
     });
   });
 

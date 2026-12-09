@@ -263,6 +263,52 @@ describe("AcpSessionRuntime", () => {
     );
   });
 
+  it.effect("completes prompts even when request and protocol loggers throw", () =>
+    Effect.gen(function* () {
+      const runtime = yield* AcpSessionRuntime;
+      yield* runtime.start();
+
+      const promptResult = yield* runtime.prompt({
+        prompt: [{ type: "text", text: "hi" }],
+      });
+      expect(promptResult).toMatchObject({ stopReason: "end_turn" });
+
+      yield* runtime.promptInOrder(1, {
+        prompt: [{ type: "text", text: "in-order" }],
+      });
+      const answered = yield* runtime.getEvents().pipe(
+        Stream.filter((event) => event._tag === "PromptAnswered" && event.key === 1),
+        Stream.runHead,
+      );
+      expect(answered._tag).toBe("Some");
+      if (answered._tag === "Some" && answered.value._tag === "PromptAnswered") {
+        expect(answered.value.answer._tag).toBe("Success");
+      }
+    }).pipe(
+      Effect.provide(
+        AcpSessionRuntime.layer({
+          authMethodId: "test",
+          spawn: {
+            command: nodeExe,
+            args: [mockAgentPath],
+          },
+          cwd: process.cwd(),
+          clientInfo: { name: "t3-test", version: "0.0.0" },
+          requestLogger: () => {
+            throw new RangeError("simulated request logger stack overflow");
+          },
+          protocolLogging: {
+            logIncoming: true,
+            logOutgoing: true,
+            logger: () => Effect.die(new RangeError("simulated protocol logger stack overflow")),
+          },
+        }),
+      ),
+      Effect.scoped,
+      Effect.provide(NodeServices.layer),
+    ),
+  );
+
   it.effect("skips no-op session config writes when the requested value is already active", () => {
     const requestEvents: Array<AcpSessionRequestLogEvent> = [];
     return Effect.gen(function* () {

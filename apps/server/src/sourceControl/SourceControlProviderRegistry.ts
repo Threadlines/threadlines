@@ -13,6 +13,7 @@ import { detectSourceControlProviderFromRemoteUrl } from "@threadlines/shared/so
 
 import * as AzureDevOpsSourceControlProvider from "./AzureDevOpsSourceControlProvider.ts";
 import * as BitbucketSourceControlProvider from "./BitbucketSourceControlProvider.ts";
+import * as GiteaSourceControlProvider from "./GiteaSourceControlProvider.ts";
 import * as GitHubSourceControlProvider from "./GitHubSourceControlProvider.ts";
 import * as GitLabSourceControlProvider from "./GitLabSourceControlProvider.ts";
 import * as SourceControlProvider from "./SourceControlProvider.ts";
@@ -272,7 +273,10 @@ export const make = Effect.fn("makeSourceControlProviderRegistry")(function* (
   const gitlab = yield* GitLabSourceControlProvider.make();
   const bitbucket = yield* BitbucketSourceControlProvider.make();
   const bitbucketDiscovery = yield* BitbucketSourceControlProvider.makeDiscovery();
+  const gitea = yield* GiteaSourceControlProvider.make();
+  const giteaDiscovery = yield* GiteaSourceControlProvider.makeDiscovery();
   const azureDevOps = yield* AzureDevOpsSourceControlProvider.make();
+  const azureDevOpsDiscovery = yield* AzureDevOpsSourceControlProvider.makeDiscovery();
   return yield* makeWithProviders(
     [
       {
@@ -288,12 +292,17 @@ export const make = Effect.fn("makeSourceControlProviderRegistry")(function* (
       {
         kind: "azure-devops",
         provider: azureDevOps,
-        discovery: AzureDevOpsSourceControlProvider.discovery,
+        discovery: azureDevOpsDiscovery,
       },
       {
         kind: "bitbucket",
         provider: bitbucket,
         discovery: bitbucketDiscovery,
+      },
+      {
+        kind: "gitea",
+        provider: gitea,
+        discovery: giteaDiscovery,
       },
     ],
     options,

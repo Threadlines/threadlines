@@ -57,6 +57,10 @@ export interface GitHubAuthShape {
     readonly host: string;
     readonly account?: string;
   }) => Effect.Effect<SourceControlHostAuthResult, SourceControlProviderError>;
+  readonly switchAccount: (input: {
+    readonly host: string;
+    readonly account: string;
+  }) => Effect.Effect<SourceControlHostAuthResult, SourceControlProviderError>;
   readonly configureGit: Effect.Effect<void, SourceControlProviderError>;
 }
 
@@ -353,6 +357,34 @@ export const make = Effect.fn("makeGitHubAuth")(function* (options: GitHubAuthOp
     );
   };
 
+  const inspectAccountsForHost = (operation: string, host: string) =>
+    Effect.gen(function* () {
+      const statusResult = yield* runCommand(["auth", "status", "--json", "hosts"], {
+        captureStdoutLimit: STATUS_OUTPUT_LIMIT,
+        captureStderrLimit: AUTH_OUTPUT_LIMIT,
+      }).pipe(
+        Effect.scoped,
+        Effect.timeout("15 seconds"),
+        Effect.mapError(() =>
+          authError(operation, `Could not inspect GitHub CLI accounts for ${host}.`),
+        ),
+      );
+      if (statusResult.exitCode !== 0 && /unknown flag:\s*--json/iu.test(statusResult.stderr)) {
+        return yield* authError(
+          operation,
+          "Your installed GitHub CLI does not support `gh auth status --json`. Update GitHub CLI (v2.81.0 or newer) and try again.",
+        );
+      }
+      const parsedStatus = parseGitHubAuthStatus(statusResult.stdout);
+      if (!parsedStatus.parsed) {
+        return yield* authError(
+          operation,
+          `Could not verify configured GitHub CLI accounts for ${host}.`,
+        );
+      }
+      return parsedStatus.accounts.filter((entry) => hostMatches(entry.host, host));
+    });
+
   return GitHubAuth.of({
     getState: Ref.get(state),
     // Git may be installed after GitHub sign-in, including across server restarts.
@@ -512,23 +544,7 @@ export const make = Effect.fn("makeGitHubAuth")(function* (options: GitHubAuthOp
           return yield* authError("signOut", "GitHub CLI is not installed on this server.");
         }
 
-        const statusResult = yield* runCommand(["auth", "status", "--json", "hosts"], {
-          captureStdoutLimit: STATUS_OUTPUT_LIMIT,
-        }).pipe(
-          Effect.scoped,
-          Effect.timeout("15 seconds"),
-          Effect.mapError(() =>
-            authError("signOut", `Could not inspect GitHub CLI accounts for ${host}.`),
-          ),
-        );
-        const parsedStatus = parseGitHubAuthStatus(statusResult.stdout);
-        if (!parsedStatus.parsed) {
-          return yield* authError(
-            "signOut",
-            `Could not verify configured GitHub CLI accounts for ${host}.`,
-          );
-        }
-        const hostAccounts = parsedStatus.accounts.filter((entry) => hostMatches(entry.host, host));
+        const hostAccounts = yield* inspectAccountsForHost("signOut", host);
         if (hostAccounts.length === 0) {
           return yield* authError("signOut", `No GitHub CLI account is configured for ${host}.`);
         }
@@ -605,6 +621,115 @@ export const make = Effect.fn("makeGitHubAuth")(function* (options: GitHubAuthOp
           host,
           account: matchedAccount.account,
           message: `Signed out ${matchedAccount.account} from ${host}.`,
+        } satisfies SourceControlHostAuthResult;
+      }).pipe(lock.withPermits(1)),
+    switchAccount: (input) =>
+      Effect.gen(function* () {
+        const host = yield* resolveRequestedHost(input.host, "switchAccount");
+        const requestedAccount = input.account.trim();
+        if (requestedAccount.length === 0 || !isValidSourceControlAccountLogin(requestedAccount)) {
+          return yield* authError("switchAccount", "Invalid GitHub account name.");
+        }
+        const envBlock = envOverrideForHost(environment(), host);
+        if (envBlock !== null) {
+          return yield* authError("switchAccount", envBlock);
+        }
+        if (!commandAvailable("gh")) {
+          return yield* authError("switchAccount", "GitHub CLI is not installed on this server.");
+        }
+        const current = yield* Ref.get(state);
+        if (
+          current.status === "running" &&
+          hostMatches(current.host ?? DEFAULT_GITHUB_HOST, host)
+        ) {
+          return yield* authError(
+            "switchAccount",
+            `Cancel the in-progress browser sign-in for ${host} before switching accounts.`,
+          );
+        }
+
+        const hostAccounts = yield* inspectAccountsForHost("switchAccount", host);
+        if (hostAccounts.length === 0) {
+          return yield* authError(
+            "switchAccount",
+            `No GitHub CLI account is configured for ${host}.`,
+          );
+        }
+        if (hostAccounts.some((entry) => entry.source === "env")) {
+          return yield* authError(
+            "switchAccount",
+            `GitHub credentials for ${host} are provided by server environment variables, so switching CLI accounts would not take effect.`,
+          );
+        }
+
+        const matchedAccount = hostAccounts.find(
+          (entry) => entry.account.toLowerCase() === requestedAccount.toLowerCase(),
+        );
+        if (!matchedAccount) {
+          return yield* authError(
+            "switchAccount",
+            `GitHub account "${requestedAccount}" is not configured for ${host}.`,
+          );
+        }
+        if (!matchedAccount.authenticated) {
+          return yield* authError(
+            "switchAccount",
+            `GitHub account "${matchedAccount.account}" on ${host} needs to be signed in again before switching to it.`,
+          );
+        }
+        if (!isValidSourceControlAccountLogin(matchedAccount.account)) {
+          return yield* authError(
+            "switchAccount",
+            `Could not safely pass account name for ${host} to GitHub CLI.`,
+          );
+        }
+        if (matchedAccount.active) {
+          return {
+            provider: "github",
+            host,
+            account: matchedAccount.account,
+            message: `Already using ${matchedAccount.account} on ${host}.`,
+          } satisfies SourceControlHostAuthResult;
+        }
+
+        const switchResult = yield* runCommand(
+          ["auth", "switch", "--hostname", host, "--user", matchedAccount.account],
+          {
+            captureStderrLimit: AUTH_OUTPUT_LIMIT,
+          },
+        ).pipe(
+          Effect.scoped,
+          Effect.timeout("30 seconds"),
+          Effect.mapError(() =>
+            authError(
+              "switchAccount",
+              `Could not switch GitHub CLI to ${matchedAccount.account} on ${host}.`,
+            ),
+          ),
+        );
+        if (switchResult.exitCode !== 0) {
+          if (/unknown command\s+"?switch"?/iu.test(switchResult.stderr)) {
+            return yield* authError(
+              "switchAccount",
+              "Your installed GitHub CLI does not support account switching. Update GitHub CLI (v2.81.0 or newer) and try again.",
+            );
+          }
+          return yield* authError(
+            "switchAccount",
+            `GitHub CLI could not switch to ${matchedAccount.account} on ${host}.`,
+          );
+        }
+
+        yield* notifyAuthChanged;
+        if (commandAvailable("git")) {
+          yield* setupGitForHost(host).pipe(Effect.catch(() => Effect.void));
+        }
+
+        return {
+          provider: "github",
+          host,
+          account: matchedAccount.account,
+          message: `Switched ${host} to ${matchedAccount.account}.`,
         } satisfies SourceControlHostAuthResult;
       }).pipe(lock.withPermits(1)),
   });

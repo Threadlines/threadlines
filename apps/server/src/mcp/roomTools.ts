@@ -19,7 +19,7 @@ import { Tool, Toolkit } from "effect/ai";
 import type { McpInvocationScope } from "./McpSessionRegistry.ts";
 import { ROOM_DIFF_VIEWS } from "./roomGit.ts";
 import { ROOM_HISTORY_MAX_LIMIT } from "./roomHistory.ts";
-import { loadedOnDemand } from "./toolLoading.ts";
+import { loadedOnDemand, loadedUpFront } from "./toolLoading.ts";
 
 /**
  * Who called a room tool, from the credential the request arrived with (see
@@ -218,24 +218,28 @@ const asksAgent = <T extends Tool.Any>(tool: T): T =>
     .annotate(Tool.Destructive, false)
     .annotate(Tool.OpenWorld, false) as T;
 
-export const RoomAgentsTool = readsRoom(
-  Tool.make("room_agents", {
-    description:
-      "List agents in this room: key, name, model, status, whether it can answer on the side, and which is you.",
-    success: RoomAgentsResult,
-  }).annotate(Tool.Title, "List the room's agents"),
+export const RoomAgentsTool = loadedUpFront(
+  readsRoom(
+    Tool.make("room_agents", {
+      description:
+        "List agents in this room: key, name, model, status, whether it can answer on the side, and which is you.",
+      success: RoomAgentsResult,
+    }).annotate(Tool.Title, "List the room's agents"),
+  ),
 );
 
-export const RoomAskTool = asksAgent(
-  Tool.make("room_ask", {
-    description:
-      "Ask another room agent a read-only question (it sees room conversation). Long answers or user interruptions return `continuing` and arrive later as a message. Up to 3 side answers at once.",
-    parameters: Schema.Struct({
-      agent: AgentName,
-      question: Schema.String.annotate({ description: "Question to ask." }),
-    }),
-    success: RoomAnswerResult,
-  }).annotate(Tool.Title, "Ask another agent"),
+export const RoomAskTool = loadedUpFront(
+  asksAgent(
+    Tool.make("room_ask", {
+      description:
+        "Ask another room agent a read-only question (it sees room conversation). Long answers or user interruptions return `continuing` and arrive later as a message. Up to 3 side answers at once.",
+      parameters: Schema.Struct({
+        agent: AgentName,
+        question: Schema.String.annotate({ description: "Question to ask." }),
+      }),
+      success: RoomAnswerResult,
+    }).annotate(Tool.Title, "Ask another agent"),
+  ),
 );
 
 export const RoomReviewTool = loadedOnDemand(
@@ -274,29 +278,37 @@ export const RoomHandOffTool = loadedOnDemand(
   ),
 );
 
-export const RoomHistoryTool = readsRoom(
-  Tool.make("room_history", {
-    description: `Read earlier room messages oldest-first (including side exchanges). Pass \`before\` for older pages, \`limit\` (max ${ROOM_HISTORY_MAX_LIMIT}), or \`query\` to filter text.`,
-    parameters: Schema.Struct({
-      before: Schema.optionalKey(Schema.Finite),
-      limit: Schema.optionalKey(Schema.Finite),
-      query: Schema.optionalKey(Schema.String),
-    }),
-    success: RoomHistoryResult,
-  }).annotate(Tool.Title, "Read earlier room messages"),
+export const RoomHistoryTool = loadedUpFront(
+  readsRoom(
+    Tool.make("room_history", {
+      description: `Read earlier room messages oldest-first (including side exchanges). Pass \`before\` for older pages, \`limit\` (max ${ROOM_HISTORY_MAX_LIMIT}), or \`query\` to filter text.`,
+      parameters: Schema.Struct({
+        before: Schema.optionalKey(Schema.Finite),
+        limit: Schema.optionalKey(Schema.Finite),
+        query: Schema.optionalKey(Schema.String),
+      }),
+      success: RoomHistoryResult,
+    }).annotate(Tool.Title, "Read earlier room messages"),
+  ),
 );
 
-export const RoomDiffTool = readsRoom(
-  Tool.make("room_diff", {
-    description:
-      "Read-only git views of this checkout: `status`, `diff` / `diff_stat` (uncommitted or `base..HEAD`), `log` (last 20 or `base..HEAD`), `show` (`base` or HEAD). `path` narrows to a relative path.",
-    parameters: Schema.Struct({
-      view: Schema.Literals(ROOM_DIFF_VIEWS),
-      base: Schema.optionalKey(Schema.String),
-      path: Schema.optionalKey(Schema.String),
-    }),
-    success: RoomDiffResult,
-  }).annotate(Tool.Title, "Read the checkout's changes"),
+export const RoomDiffTool = loadedUpFront(
+  readsRoom(
+    Tool.make("room_diff", {
+      description:
+        "Read-only git views of this checkout: `status`, `diff` / `diff_stat` (uncommitted or `base..HEAD`), `log` (last 20 or `base..HEAD`; optional `search` for `-S`, plus `regex: true` for `-G`), `show` (`base` or HEAD), `blame` (`path` required, optional `base`, `startLine`/`endLine`). `path` narrows to a relative path.",
+      parameters: Schema.Struct({
+        view: Schema.Literals(ROOM_DIFF_VIEWS),
+        base: Schema.optionalKey(Schema.String),
+        path: Schema.optionalKey(Schema.String),
+        search: Schema.optionalKey(Schema.String),
+        regex: Schema.optionalKey(Schema.Boolean),
+        startLine: Schema.optionalKey(Schema.Finite),
+        endLine: Schema.optionalKey(Schema.Finite),
+      }),
+      success: RoomDiffResult,
+    }).annotate(Tool.Title, "Read the checkout's changes"),
+  ),
 );
 
 export const RoomAvailableAgentsTool = loadedOnDemand(

@@ -121,27 +121,82 @@ export function normalizeBranchPrefix(raw: string | null | undefined): string {
   return trimMatchingCharacters(joined, isOuterSeparator);
 }
 
-/**
- * Validate an optional custom `gitBinaryPath` setting. Returns `null` when
- * blank, bare `"git"`, or an absolute path; returns a user-facing error message
- * for relative paths so a checked-out repository can never supply the server's
- * Git executable.
- */
-export function validateCustomGitBinaryPath(raw: string | null | undefined): string | null {
-  const trimmed = raw?.trim() ?? "";
-  if (trimmed.length === 0 || trimmed === "git") {
+export type CustomBinaryPathPlatform = "posix" | "windows" | "any";
+
+function validateCustomVcsBinaryPath(input: {
+  readonly raw: string | null | undefined;
+  readonly defaultCommand: "git" | "jj";
+  readonly label: "Git" | "Jujutsu";
+  readonly examplePosix: string;
+  readonly exampleWindows: string;
+  readonly platform: CustomBinaryPathPlatform;
+}): string | null {
+  const trimmed = input.raw?.trim() ?? "";
+  if (trimmed.length === 0 || trimmed === input.defaultCommand) {
     return null;
   }
   if (trimmed.includes("\0")) {
-    return "Git binary path contains invalid characters.";
+    return `${input.label} binary path contains invalid characters.`;
   }
   const isPosixAbsolute = trimmed.startsWith("/");
   const isWindowsDriveAbsolute = /^[a-zA-Z]:[\\/]/u.test(trimmed);
-  const isWindowsUncAbsolute = /^\\\\[^\\]+\\[^\\]+/u.test(trimmed);
+  const isWindowsUncAbsolute = /^(?:\\\\|\/\/)[^\\/]+[\\/][^\\/]+/u.test(trimmed);
+  if (input.platform === "posix") {
+    if (isPosixAbsolute) {
+      return null;
+    }
+    return `${input.label} binary path must be an absolute path (for example ${input.examplePosix}), or leave blank to use ${input.defaultCommand} from PATH.`;
+  }
+  if (input.platform === "windows") {
+    if (isWindowsDriveAbsolute || isWindowsUncAbsolute) {
+      return null;
+    }
+    return `${input.label} binary path must be an absolute Windows path (for example ${input.exampleWindows}), or leave blank to use ${input.defaultCommand} from PATH.`;
+  }
   if (isPosixAbsolute || isWindowsDriveAbsolute || isWindowsUncAbsolute) {
     return null;
   }
-  return "Git binary path must be an absolute path (for example /opt/homebrew/bin/git), or leave blank to use git from PATH.";
+  return `${input.label} binary path must be an absolute path (for example ${input.examplePosix}), or leave blank to use ${input.defaultCommand} from PATH.`;
+}
+
+/**
+ * Validate an optional custom `gitBinaryPath` setting. Returns `null` when
+ * blank, bare `"git"`, or an absolute path for `platform`; returns a
+ * user-facing error message for relative or wrong-OS paths so a checked-out
+ * repository can never supply the server's Git executable.
+ */
+export function validateCustomGitBinaryPath(
+  raw: string | null | undefined,
+  platform: CustomBinaryPathPlatform = "any",
+): string | null {
+  return validateCustomVcsBinaryPath({
+    raw,
+    defaultCommand: "git",
+    label: "Git",
+    examplePosix: "/opt/homebrew/bin/git",
+    exampleWindows: "C:\\Program Files\\Git\\cmd\\git.exe",
+    platform,
+  });
+}
+
+/**
+ * Validate an optional custom `jjBinaryPath` setting. Returns `null` when
+ * blank, bare `"jj"`, or an absolute path for `platform`; returns a
+ * user-facing error message for relative or wrong-OS paths so a checked-out
+ * repository can never supply the server's Jujutsu executable.
+ */
+export function validateCustomJjBinaryPath(
+  raw: string | null | undefined,
+  platform: CustomBinaryPathPlatform = "any",
+): string | null {
+  return validateCustomVcsBinaryPath({
+    raw,
+    defaultCommand: "jj",
+    label: "Jujutsu",
+    examplePosix: "/opt/homebrew/bin/jj",
+    exampleWindows: "C:\\Users\\you\\AppData\\Local\\Programs\\jj\\jj.exe",
+    platform,
+  });
 }
 
 export type WorktreesDirectoryPlatform = "posix" | "windows" | "any";
@@ -209,6 +264,9 @@ export function validateWorktreesDirectory(
   }
   if (segments.some((segment) => segment.toLowerCase() === ".git")) {
     return "Worktrees directory cannot point inside a .git folder.";
+  }
+  if (segments.some((segment) => segment.toLowerCase() === ".jj")) {
+    return "Worktrees directory cannot point inside a .jj folder.";
   }
   return null;
 }
@@ -772,6 +830,29 @@ export function gitCommitHookFailureFromError(error: unknown): GitCommitHookFail
   };
 }
 
+const GIT_PUSH_REJECTED_MARKER_PATTERN = /\[\s*rejected\s*\]/u;
+const GIT_PUSH_NON_FAST_FORWARD_REASONS = [
+  "(non-fast-forward)",
+  "(fetch first)",
+  "(stale info)",
+] as const;
+
+function hasGitPushNonFastForwardRejectionLine(lower: string): boolean {
+  for (const line of lower.split("\n")) {
+    const rejectedMatch = GIT_PUSH_REJECTED_MARKER_PATTERN.exec(line);
+    if (rejectedMatch === null) {
+      continue;
+    }
+    const afterRejected = rejectedMatch.index + rejectedMatch[0].length;
+    if (
+      GIT_PUSH_NON_FAST_FORWARD_REASONS.some((reason) => line.indexOf(reason, afterRejected) !== -1)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Returns true when `git push` stderr reports a non-fast-forward / diverged
  * remote tip rejection. Explicitly excludes authentication, permission,
@@ -803,7 +884,7 @@ export function isGitPushNonFastForwardErrorMessage(message: string): boolean {
     return false;
   }
   return (
-    /\[\s*rejected\s*\][^\n]*\((?:non-fast-forward|fetch first|stale info)\)/u.test(lower) ||
+    hasGitPushNonFastForwardRejectionLine(lower) ||
     lower.includes("updates were rejected because the tip of your current branch is behind") ||
     lower.includes("updates were rejected because the remote contains work that you do not have") ||
     lower.includes("updates were rejected because a pushed branch tip is behind its remote")
@@ -1182,6 +1263,8 @@ export function parseCommitWebUrlFromRemoteUrl(url: string | null, sha: string):
       return pathSegments.length >= 2 ? `${repositoryWebUrl}/-/commit/${trimmedSha}` : null;
     case "bitbucket":
       return pathSegments.length === 2 ? `${repositoryWebUrl}/commits/${trimmedSha}` : null;
+    case "gitea":
+      return pathSegments.length === 2 ? `${repositoryWebUrl}/commit/${trimmedSha}` : null;
     case "azure-devops": {
       const gitSegmentIndex = pathSegments.findIndex((segment) => segment.toLowerCase() === "_git");
       const minGitSegmentIndex = parsedUrl.hostname.toLowerCase().endsWith(".visualstudio.com")
@@ -1375,6 +1458,8 @@ function toRemoteStatusPart(status: VcsStatusResult): VcsStatusRemoteResult {
 function toLocalStatusPart(status: VcsStatusResult): VcsStatusLocalResult {
   return {
     isRepo: status.isRepo,
+    ...(status.vcsKind === undefined ? {} : { vcsKind: status.vcsKind }),
+    ...(status.jj === undefined ? {} : { jj: status.jj }),
     // Dropping this on a remote update would flip a deleted checkout back to a
     // plain "not a repo", collapsing the recovery UI moments after it appeared.
     ...(status.pathMissing === undefined ? {} : { pathMissing: status.pathMissing }),

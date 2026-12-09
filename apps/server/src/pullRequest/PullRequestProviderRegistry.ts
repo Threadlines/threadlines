@@ -3,6 +3,7 @@ import * as Layer from "effect/Layer";
 
 import * as AzureDevOpsPullRequestProvider from "./AzureDevOpsPullRequestProvider.ts";
 import * as BitbucketPullRequestProvider from "./BitbucketPullRequestProvider.ts";
+import * as GiteaPullRequestProvider from "./GiteaPullRequestProvider.ts";
 import * as GitHubPullRequestProvider from "./GitHubPullRequestProvider.ts";
 import * as GitLabPullRequestProvider from "./GitLabPullRequestProvider.ts";
 import { fromProviders, PullRequestProviderRegistry } from "./PullRequestProvider.ts";
@@ -19,6 +20,7 @@ export const make = Effect.map(
       GitLabPullRequestProvider.make(),
       BitbucketPullRequestProvider.make(),
       AzureDevOpsPullRequestProvider.make(),
+      GiteaPullRequestProvider.make(),
     ],
     { concurrency: 1 },
   ),

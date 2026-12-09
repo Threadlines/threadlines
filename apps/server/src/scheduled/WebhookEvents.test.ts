@@ -868,6 +868,9 @@ it.layer(NodeServices.layer)("event tasks", (it) => {
         );
         assert.equal(queued?.runtimeMode, "approval-required");
         assert.include(queued?.text ?? "", "Fix the flaky test 9");
+        assert.include(thread.messages[0]?.text ?? "", "scheduled_run_finish");
+        assert.include(thread.messages[0]?.text ?? "", "problems");
+        assert.notInclude(queued?.text ?? "", "scheduled_run_finish");
         assert.equal(thread.session?.activeTurnId, working);
       }),
   );

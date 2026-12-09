@@ -1,9 +1,12 @@
 import {
   ArchiveIcon,
   ChevronRightIcon,
+  ExternalLinkIcon,
+  HeartIcon,
   LoaderIcon,
   PlusIcon,
   RefreshCwIcon,
+  StarIcon,
   Trash2Icon,
 } from "lucide-react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -17,13 +20,18 @@ import {
   BrowserSearchEngine,
   defaultInstanceIdForDriver,
   type DesktopUpdateChannel,
+  type EnvironmentId,
+  type OrchestrationEstimateThreadStorageResult,
+  type OrchestrationMeasureDeletedThreadRecoveryResult,
   ProviderDriverKind,
   type ProviderInstanceConfig,
   type ProviderInstanceId,
   THEME_GLASS_LEVEL_DEFAULT,
+  type ThreadId,
   type UsageWindowDays,
 } from "@threadlines/contracts";
 import { scopeThreadRef } from "@threadlines/client-runtime";
+import { findWorktreeBlockingThreads } from "@threadlines/shared/worktreeUsage";
 import { themeGlassLevel } from "@threadlines/shared/themeGlassLevel";
 import {
   agentInvitesChoice,
@@ -80,8 +88,14 @@ import {
   selectProjectsAcrossEnvironments,
   selectSidebarThreadSummaryByRef,
   selectSidebarThreadsAcrossEnvironments,
+  selectThreadsForEnvironment,
   useStore,
 } from "../../store";
+import {
+  gitRemoveWorktreeMutationOptions,
+  invalidateGitQueries,
+  runGitMutation,
+} from "../../lib/gitReactQuery";
 import {
   refreshArchivedThreadsForEnvironment,
   useArchivedThreadSnapshots,
@@ -96,6 +110,18 @@ import {
 import { Button } from "../ui/button";
 import { openReportProblemDialog } from "../ReportProblemDialog";
 import { openWhatsNewDialog } from "../WhatsNewDialog";
+import {
+  recordGitHubStarEvent,
+  THREADLINES_GITHUB_URL,
+  THREADLINES_SPONSOR_URL,
+  useEnsureGitHubStarStatus,
+  useGitHubStarSurfaceState,
+} from "../../lib/githubStar";
+import {
+  formatStarLoginTooltip,
+  STAR_BUTTON_LABEL,
+  starRepositoryWithFeedback,
+} from "../../lib/githubStarActions";
 import { DraftInput } from "../ui/draft-input";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Switch } from "../ui/switch";
@@ -138,6 +164,7 @@ import {
   ShownPlace,
   type SettingsRowPlaceId,
 } from "./settingsPlaceAvailability";
+import { ArchivedBulkDeleteDialog } from "./ArchivedBulkDeleteDialog";
 import {
   type ArchivedThreadItem,
   type ArchivedThreadProject,
@@ -177,16 +204,19 @@ import { usePrimaryEnvironmentDescriptor } from "../../environments/primary/cont
 import {
   ARCHIVED_THREAD_DELETE_AGE_OPTIONS,
   type ArchivedThreadDeleteAgeDays,
-  buildArchivedThreadBulkDeleteConfirmationMessage,
+  aggregateArchivedStorageEstimates,
   buildProviderInstanceUpdatePatch,
   buildRestoreDefaultsConfirmationMessage,
   compareArchivedThreadsNewestFirst,
   deriveRetiredProviderSettingsRows,
+  formatArchivedBulkDeleteRecoverySummary,
+  formatArchivedDeleteRowStatus,
   formatArchivedThreadDeleteAgeLabel,
   formatAutoArchiveCandidateSummary,
   formatAutoArchiveDaysLabel,
   formatDiagnosticsDescription,
   formatThreadCount,
+  isArchiveChangedRefusalError,
   isArchivedThreadOlderThan,
   parseArchivedThreadDeleteAgeDays,
   parseAutoArchiveDays,
@@ -1486,6 +1516,143 @@ export function ReportProblemRow() {
   );
 }
 
+/** Links to Threadlines on GitHub to star (in one click when signed in) or sponsor. */
+export function GitHubRepositoryRow() {
+  const { starred, sponsoring, isOwner, login, environmentId } = useGitHubStarSurfaceState();
+  const [starring, setStarring] = useState(false);
+
+  useEnsureGitHubStarStatus({ enabled: isOwner, environmentId });
+
+  const canStarInPlace = !starred && isOwner && login !== null;
+
+  const handleStarClick = async () => {
+    if (!login || starring) return;
+    setStarring(true);
+    try {
+      await starRepositoryWithFeedback({ login, environmentId, placement: "settings" });
+    } finally {
+      setStarring(false);
+    }
+  };
+
+  return (
+    <SettingsRow
+      place="general.github"
+      control={
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          {sponsoring ? (
+            <Button
+              render={
+                <a href={THREADLINES_SPONSOR_URL} target="_blank" rel="noopener noreferrer" />
+              }
+              size="xs"
+              variant="outline"
+              className="gap-1.5"
+              tooltip="Thank you for sponsoring Threadlines"
+            >
+              <HeartIcon aria-hidden="true" className="size-3 mx-0! fill-current" />
+              Sponsoring
+            </Button>
+          ) : (
+            <Button
+              render={
+                <a
+                  href={THREADLINES_SPONSOR_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={() => {
+                    void recordGitHubStarEvent(
+                      { kind: "link_clicked", placement: "settings", target: "sponsor" },
+                      environmentId,
+                    );
+                  }}
+                  onAuxClick={(event) => {
+                    if (event.button === 1) {
+                      void recordGitHubStarEvent(
+                        { kind: "link_clicked", placement: "settings", target: "sponsor" },
+                        environmentId,
+                      );
+                    }
+                  }}
+                />
+              }
+              size="xs"
+              variant="outline"
+              className="gap-1.5"
+            >
+              Sponsor
+              <ExternalLinkIcon aria-hidden="true" className="size-3 mx-0!" />
+            </Button>
+          )}
+          {starred ? (
+            <Button
+              render={<a href={THREADLINES_GITHUB_URL} target="_blank" rel="noopener noreferrer" />}
+              size="xs"
+              variant="outline"
+              className="gap-1.5"
+            >
+              View on GitHub
+              <ExternalLinkIcon aria-hidden="true" className="size-3 mx-0!" />
+            </Button>
+          ) : canStarInPlace ? (
+            <Button
+              size="xs"
+              variant="outline"
+              className="gap-1.5"
+              disabled={starring}
+              tooltip={formatStarLoginTooltip(login)}
+              onClick={() => void handleStarClick()}
+            >
+              <StarIcon aria-hidden="true" className="size-3 mx-0!" />
+              {starring ? "Starring…" : STAR_BUTTON_LABEL}
+            </Button>
+          ) : (
+            <Button
+              render={
+                <a
+                  href={THREADLINES_GITHUB_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={() => {
+                    void recordGitHubStarEvent(
+                      {
+                        kind: "link_clicked",
+                        placement: "settings",
+                        target: "star",
+                        fallback: false,
+                      },
+                      environmentId,
+                    );
+                  }}
+                  onAuxClick={(event) => {
+                    if (event.button === 1) {
+                      void recordGitHubStarEvent(
+                        {
+                          kind: "link_clicked",
+                          placement: "settings",
+                          target: "star",
+                          fallback: false,
+                        },
+                        environmentId,
+                      );
+                    }
+                  }}
+                />
+              }
+              size="xs"
+              variant="outline"
+              className="gap-1.5"
+            >
+              {STAR_BUTTON_LABEL}
+              <ExternalLinkIcon aria-hidden="true" className="size-3 mx-0!" />
+            </Button>
+          )}
+        </div>
+      }
+    />
+  );
+}
+
 export function PhoneSettingsRow() {
   return (
     <SettingsRow
@@ -1576,6 +1743,7 @@ export function GeneralSettingsPanel({ surface = "full" }: { surface?: "full" | 
             <DiagnosticsRow />
           </ShownPlace>
           <ReportProblemRow />
+          <GitHubRepositoryRow />
           <ShownPlace place="general.phoneSettings">
             <PhoneSettingsRow />
           </ShownPlace>
@@ -2476,15 +2644,47 @@ function AutoArchiveCandidatePreview({
 }
 
 export function ArchivedThreadsPanel({ hostedStatic }: { readonly hostedStatic: boolean }) {
+  const queryClient = useQueryClient();
   const projects = useStore(useShallow(selectProjectsAcrossEnvironments));
   const sidebarThreads = useStore(useShallow(selectSidebarThreadsAcrossEnvironments));
   const settings = useSettings();
   const { updateSettings } = useUpdateSettings();
   const { unarchiveThread, deleteThread, confirmAndDeleteThread } = useThreadActions();
+  const usageEnvironmentTargets = useUsageEnvironmentTargets();
+  const environmentNameById = useMemo(
+    () => new Map(usageEnvironmentTargets.map((target) => [target.environmentId, target.label])),
+    [usageEnvironmentTargets],
+  );
   const [isArchivingInactiveThreads, setIsArchivingInactiveThreads] = useState(false);
   const [isDeletingArchivedThreads, setIsDeletingArchivedThreads] = useState(false);
   const [archivedThreadDeleteAgeDays, setArchivedThreadDeleteAgeDays] =
     useState<ArchivedThreadDeleteAgeDays>(DEFAULT_ARCHIVED_THREAD_DELETE_AGE_DAYS);
+  const [rowStorageEstimateState, setRowStorageEstimateState] = useState<{
+    readonly selectionKey: string;
+    readonly byEnvironment: ReadonlyMap<
+      EnvironmentId,
+      OrchestrationEstimateThreadStorageResult | null
+    >;
+  } | null>(null);
+  const [isEstimatingRowStorage, setIsEstimatingRowStorage] = useState(false);
+  const [bulkDeleteDialog, setBulkDeleteDialog] = useState<{
+    readonly sessionId: number;
+    readonly days: ArchivedThreadDeleteAgeDays;
+    readonly threads: ReadonlyArray<ArchivedThreadItem>;
+    readonly groups: ReadonlyArray<{
+      readonly projectKey: string;
+      readonly projectName: string | null;
+      readonly count: number;
+    }>;
+    readonly environmentIds: ReadonlyArray<EnvironmentId>;
+    readonly estimatesByEnvironment: ReadonlyMap<
+      EnvironmentId,
+      OrchestrationEstimateThreadStorageResult | null
+    >;
+    readonly isEstimatingBase: boolean;
+    readonly isMeasuringWorktrees: boolean;
+  } | null>(null);
+  const bulkDeleteDialogSessionCounterRef = useRef(0);
   const environmentIds = useMemo(
     () => [...new Set(projects.map((project) => project.environmentId))],
     [projects],
@@ -2554,10 +2754,14 @@ export function ArchivedThreadsPanel({ hostedStatic }: { readonly hostedStatic: 
         nowMs,
       }),
     );
-    const groupsByProjectKey = new Map<string, { projectName: string; count: number }>();
+    const groupsByProjectKey = new Map<
+      string,
+      { projectKey: string; projectName: string; count: number }
+    >();
     for (const thread of threads) {
       const group = groupsByProjectKey.get(thread.project.key);
       groupsByProjectKey.set(thread.project.key, {
+        projectKey: thread.project.key,
         projectName: thread.project.name,
         count: (group?.count ?? 0) + 1,
       });
@@ -2565,6 +2769,189 @@ export function ArchivedThreadsPanel({ hostedStatic }: { readonly hostedStatic: 
 
     return { groups: [...groupsByProjectKey.values()], threads };
   }, [archivedThreads, archivedThreadDeleteAgeDays]);
+
+  const archivedDeleteSelectionByEnvironment = useMemo(() => {
+    const grouped = new Map<EnvironmentId, Array<ThreadId>>();
+    for (const thread of archivedDeleteSelection.threads) {
+      const list = grouped.get(thread.environmentId) ?? [];
+      list.push(thread.id);
+      grouped.set(thread.environmentId, list);
+    }
+    return grouped;
+  }, [archivedDeleteSelection.threads]);
+
+  const archivedDeleteSelectionKey = useMemo(
+    () =>
+      archivedDeleteSelection.threads
+        .map((thread) => `${thread.environmentId}:${thread.id}`)
+        .toSorted()
+        .join(","),
+    [archivedDeleteSelection.threads],
+  );
+
+  const isBulkDeleteFrozen = bulkDeleteDialog !== null || isDeletingArchivedThreads;
+
+  useEffect(() => {
+    if (isBulkDeleteFrozen) {
+      return;
+    }
+    if (archivedDeleteSelection.threads.length === 0) {
+      setRowStorageEstimateState(null);
+      setIsEstimatingRowStorage(false);
+      return;
+    }
+    if (rowStorageEstimateState?.selectionKey === archivedDeleteSelectionKey) {
+      return;
+    }
+
+    let cancelled = false;
+    setIsEstimatingRowStorage(true);
+
+    const entries = [...archivedDeleteSelectionByEnvironment.entries()];
+    void Promise.all(
+      entries.map(async ([environmentId, threadIds]) => {
+        const api = readEnvironmentApi(environmentId);
+        if (!api?.orchestration.estimateThreadStorage) {
+          return [environmentId, null] as const;
+        }
+        try {
+          const result = await api.orchestration.estimateThreadStorage({
+            threadIds,
+            includeWorktrees: false,
+          });
+          return [environmentId, result] as const;
+        } catch {
+          return [environmentId, null] as const;
+        }
+      }),
+    ).then((resolved) => {
+      if (cancelled) return;
+      setRowStorageEstimateState({
+        selectionKey: archivedDeleteSelectionKey,
+        byEnvironment: new Map(resolved),
+      });
+      setIsEstimatingRowStorage(false);
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    archivedDeleteSelection.threads.length,
+    archivedDeleteSelectionByEnvironment,
+    archivedDeleteSelectionKey,
+    isBulkDeleteFrozen,
+    rowStorageEstimateState?.selectionKey,
+  ]);
+
+  const aggregatedRowStorageEstimate = useMemo(() => {
+    if (
+      rowStorageEstimateState === null ||
+      rowStorageEstimateState.selectionKey !== archivedDeleteSelectionKey
+    ) {
+      return null;
+    }
+    const environments = [...archivedDeleteSelectionByEnvironment.keys()].map((environmentId) => ({
+      environmentId,
+      environmentName: environmentNameById.get(environmentId) ?? null,
+      estimate: rowStorageEstimateState.byEnvironment.get(environmentId) ?? null,
+    }));
+    return aggregateArchivedStorageEstimates({ environments });
+  }, [
+    archivedDeleteSelectionByEnvironment,
+    archivedDeleteSelectionKey,
+    environmentNameById,
+    rowStorageEstimateState,
+  ]);
+
+  const bulkDeleteDialogSessionId = bulkDeleteDialog?.sessionId ?? null;
+
+  useEffect(() => {
+    if (bulkDeleteDialogSessionId === null) {
+      return;
+    }
+    const snapshot = bulkDeleteDialog;
+    if (!snapshot) {
+      return;
+    }
+
+    const threadIdsByEnv = new Map<EnvironmentId, Array<ThreadId>>();
+    for (const thread of snapshot.threads) {
+      const list = threadIdsByEnv.get(thread.environmentId) ?? [];
+      list.push(thread.id);
+      threadIdsByEnv.set(thread.environmentId, list);
+    }
+
+    const environmentsToMeasure = snapshot.environmentIds.filter((environmentId) => {
+      if (snapshot.isEstimatingBase) return true;
+      const existing = snapshot.estimatesByEnvironment.get(environmentId);
+      return (
+        existing !== null &&
+        existing !== undefined &&
+        existing.orphanedWorktrees.some((wt) => wt.bytes === null)
+      );
+    });
+
+    if (environmentsToMeasure.length === 0) {
+      return;
+    }
+
+    let cancelled = false;
+    void Promise.all(
+      environmentsToMeasure.map(async (environmentId) => {
+        const api = readEnvironmentApi(environmentId);
+        const threadIds = threadIdsByEnv.get(environmentId) ?? [];
+        if (!api?.orchestration.estimateThreadStorage || threadIds.length === 0) {
+          return [environmentId, null] as const;
+        }
+        try {
+          const result = await api.orchestration.estimateThreadStorage({
+            threadIds,
+            includeWorktrees: true,
+          });
+          return [environmentId, result] as const;
+        } catch {
+          return [
+            environmentId,
+            snapshot.estimatesByEnvironment.get(environmentId) ?? null,
+          ] as const;
+        }
+      }),
+    ).then((measured) => {
+      if (cancelled) return;
+      setBulkDeleteDialog((current) => {
+        if (!current || current.sessionId !== bulkDeleteDialogSessionId) {
+          return current;
+        }
+        const nextMap = new Map(current.estimatesByEnvironment);
+        for (const [environmentId, result] of measured) {
+          nextMap.set(environmentId, result);
+        }
+        return {
+          ...current,
+          estimatesByEnvironment: nextMap,
+          isEstimatingBase: false,
+          isMeasuringWorktrees: false,
+        };
+      });
+    });
+
+    return () => {
+      cancelled = true;
+    };
+    // Trigger once per dialog open session; snapshot fields are frozen at open time.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [bulkDeleteDialogSessionId]);
+
+  const aggregatedDialogEstimate = useMemo(() => {
+    if (!bulkDeleteDialog) return null;
+    const environments = bulkDeleteDialog.environmentIds.map((environmentId) => ({
+      environmentId,
+      environmentName: environmentNameById.get(environmentId) ?? null,
+      estimate: bulkDeleteDialog.estimatesByEnvironment.get(environmentId) ?? null,
+    }));
+    return aggregateArchivedStorageEstimates({ environments });
+  }, [bulkDeleteDialog, environmentNameById]);
 
   const handleAutoArchiveDaysChange = useCallback(
     async (value: string) => {
@@ -2708,83 +3095,289 @@ export function ArchivedThreadsPanel({ hostedStatic }: { readonly hostedStatic: 
     }
   }, []);
 
-  const deleteArchivedThreadsByAge = useCallback(async () => {
+  const openBulkDeleteDialog = useCallback(() => {
     const threads = archivedDeleteSelection.threads;
     if (threads.length === 0 || isDeletingArchivedThreads) {
       return;
     }
-
-    const confirmed = await ensureLocalApi().dialogs.confirm(
-      buildArchivedThreadBulkDeleteConfirmationMessage({
-        days: archivedThreadDeleteAgeDays,
-        groups: archivedDeleteSelection.groups,
-      }),
-    );
-    if (!confirmed) {
-      return;
-    }
-
-    setIsDeletingArchivedThreads(true);
-    let deletedCount = 0;
-    let failedCount = 0;
-
-    try {
-      for (const thread of threads) {
-        const api = readEnvironmentApi(thread.environmentId);
-        if (!api) {
-          failedCount += 1;
-          continue;
-        }
-
-        try {
-          await deleteThread(scopeThreadRef(thread.environmentId, thread.id));
-          deletedCount += 1;
-        } catch (error) {
-          failedCount += 1;
-          console.warn("Failed to delete archived thread", {
-            threadId: thread.id,
-            environmentId: thread.environmentId,
-            error,
-          });
-        }
-
-        await waitForArchivedThreadDeleteCommandSlot();
-      }
-
-      if (deletedCount > 0) {
-        toastManager.add({
-          type: "success",
-          title:
-            deletedCount === 1
-              ? "Deleted one archived thread"
-              : `Deleted ${deletedCount} archived threads`,
-          description: `Deleted threads archived for ${archivedThreadDeleteAgeDays}+ days.`,
-        });
-        refreshArchivedThreads();
-      }
-
-      if (failedCount > 0) {
-        toastManager.add(
-          stackedThreadToast({
-            type: "warning",
-            title:
-              failedCount === 1
-                ? "One archived thread couldn't be deleted"
-                : `${failedCount} archived threads couldn't be deleted`,
-            description: "Some computers may still be reconnecting.",
-          }),
+    const selectionEnvironmentIds = [...archivedDeleteSelectionByEnvironment.keys()];
+    const hasCurrentRowEstimate =
+      rowStorageEstimateState !== null &&
+      rowStorageEstimateState.selectionKey === archivedDeleteSelectionKey;
+    const initialEstimates = hasCurrentRowEstimate
+      ? new Map(rowStorageEstimateState.byEnvironment)
+      : new Map<EnvironmentId, OrchestrationEstimateThreadStorageResult | null>();
+    const needsWorktreeMeasurement =
+      !hasCurrentRowEstimate ||
+      selectionEnvironmentIds.some((environmentId) => {
+        const entry = initialEstimates.get(environmentId);
+        return (
+          entry !== null &&
+          entry !== undefined &&
+          entry.orphanedWorktrees.some((wt) => wt.bytes === null)
         );
-      }
-    } finally {
-      setIsDeletingArchivedThreads(false);
-    }
+      });
+
+    bulkDeleteDialogSessionCounterRef.current += 1;
+    setBulkDeleteDialog({
+      sessionId: bulkDeleteDialogSessionCounterRef.current,
+      days: archivedThreadDeleteAgeDays,
+      threads,
+      groups: archivedDeleteSelection.groups,
+      environmentIds: selectionEnvironmentIds,
+      estimatesByEnvironment: initialEstimates,
+      isEstimatingBase: !hasCurrentRowEstimate,
+      isMeasuringWorktrees: needsWorktreeMeasurement,
+    });
   }, [
     archivedDeleteSelection,
+    archivedDeleteSelectionByEnvironment,
+    archivedDeleteSelectionKey,
     archivedThreadDeleteAgeDays,
-    deleteThread,
     isDeletingArchivedThreads,
-    refreshArchivedThreads,
+    rowStorageEstimateState,
   ]);
+
+  const executeBulkDeleteArchivedThreads = useCallback(
+    async (options: { readonly deleteOrphanedWorktrees: boolean }) => {
+      const dialogSnapshot = bulkDeleteDialog;
+      if (!dialogSnapshot || isDeletingArchivedThreads) {
+        return;
+      }
+
+      setBulkDeleteDialog(null);
+      setIsDeletingArchivedThreads(true);
+
+      let deletedCount = 0;
+      let skippedCount = 0;
+      let failedCount = 0;
+      let removedWorktreeCount = 0;
+      let failedWorktreeCount = 0;
+      const succeededThreadIdsByEnv = new Map<EnvironmentId, Set<ThreadId>>();
+      const removedWorktreePathsByEnv = new Map<EnvironmentId, Array<string>>();
+
+      try {
+        for (const thread of dialogSnapshot.threads) {
+          const api = readEnvironmentApi(thread.environmentId);
+          if (!api) {
+            failedCount += 1;
+            continue;
+          }
+          const supportsStorageRpc =
+            dialogSnapshot.estimatesByEnvironment.get(thread.environmentId) !== null &&
+            dialogSnapshot.estimatesByEnvironment.get(thread.environmentId) !== undefined;
+
+          try {
+            await deleteThread(scopeThreadRef(thread.environmentId, thread.id), {
+              orphanedWorktreePolicy: "keep",
+              skipArchiveRefresh: true,
+              ...(supportsStorageRpc && thread.archivedAt !== null
+                ? { expectedArchivedAt: thread.archivedAt }
+                : {}),
+            });
+            deletedCount += 1;
+            const succeeded = succeededThreadIdsByEnv.get(thread.environmentId) ?? new Set();
+            succeeded.add(thread.id);
+            succeededThreadIdsByEnv.set(thread.environmentId, succeeded);
+          } catch (error) {
+            if (isArchiveChangedRefusalError(error)) {
+              skippedCount += 1;
+            } else {
+              failedCount += 1;
+              console.warn("Failed to delete archived thread", {
+                threadId: thread.id,
+                environmentId: thread.environmentId,
+                error,
+              });
+            }
+          }
+
+          await waitForArchivedThreadDeleteCommandSlot();
+        }
+
+        // Remove orphaned worktrees once upfront choice was enabled, only when
+        // every referencing batch thread succeeded and a fresh live + archived
+        // ownership check confirms the folder is still unreferenced.
+        if (options.deleteOrphanedWorktrees) {
+          for (const environmentId of dialogSnapshot.environmentIds) {
+            const estimate = dialogSnapshot.estimatesByEnvironment.get(environmentId);
+            if (!estimate || estimate.orphanedWorktrees.length === 0) continue;
+            const succeededSet = succeededThreadIdsByEnv.get(environmentId);
+            if (!succeededSet || succeededSet.size === 0) continue;
+
+            const eligibleWorktrees = estimate.orphanedWorktrees.filter((wt) =>
+              wt.threadIds.every((id) => succeededSet.has(id)),
+            );
+            if (eligibleWorktrees.length === 0) continue;
+
+            const api = readEnvironmentApi(environmentId);
+            if (!api) {
+              failedWorktreeCount += eligibleWorktrees.length;
+              continue;
+            }
+
+            // Fail closed if archived thread ownership cannot be verified.
+            const freshArchivedSnapshot = await api.orchestration
+              .getArchivedShellSnapshot()
+              .catch(() => null);
+            if (!freshArchivedSnapshot) {
+              failedWorktreeCount += eligibleWorktrees.length;
+              continue;
+            }
+            const latestStoreState = useStore.getState();
+            const liveThreads = selectThreadsForEnvironment(latestStoreState, environmentId);
+            const projectRootById = new Map<string, string>();
+            for (const project of selectProjectsAcrossEnvironments(latestStoreState)) {
+              if (project.environmentId === environmentId) {
+                projectRootById.set(project.id, project.cwd);
+              }
+            }
+            for (const project of freshArchivedSnapshot.projects) {
+              projectRootById.set(project.id, project.workspaceRoot);
+            }
+            const allSurvivingThreads = [
+              ...[...liveThreads, ...freshArchivedSnapshot.threads].map((thread) => ({
+                ...thread,
+                worktreePath: thread.worktreePath ?? projectRootById.get(thread.projectId) ?? null,
+              })),
+              ...[...projectRootById.entries()].map(([projectId, workspaceRoot]) => ({
+                id: `project:${projectId}`,
+                worktreePath: workspaceRoot,
+              })),
+            ];
+
+            let removedAnyInEnv = false;
+            for (const worktree of eligibleWorktrees) {
+              const blocking = findWorktreeBlockingThreads({
+                worktreePath: worktree.worktreePath,
+                threads: allSurvivingThreads,
+              });
+              if (blocking.length > 0) {
+                continue;
+              }
+              try {
+                await runGitMutation(
+                  queryClient,
+                  gitRemoveWorktreeMutationOptions({ environmentId }),
+                  {
+                    cwd: worktree.projectCwd,
+                    path: worktree.worktreePath,
+                    force: true,
+                    onlyIfUnreferenced: true,
+                  },
+                );
+                removedAnyInEnv = true;
+                removedWorktreeCount += 1;
+                const removedList = removedWorktreePathsByEnv.get(environmentId) ?? [];
+                removedList.push(worktree.worktreePath);
+                removedWorktreePathsByEnv.set(environmentId, removedList);
+              } catch (error) {
+                failedWorktreeCount += 1;
+                console.warn("Failed to remove orphaned worktree during bulk archive cleanup", {
+                  environmentId,
+                  worktreePath: worktree.worktreePath,
+                  error,
+                });
+              }
+            }
+
+            if (removedAnyInEnv) {
+              await invalidateGitQueries(queryClient, { environmentId });
+            }
+          }
+        }
+
+        // Verify actual disk and database cleanup outcomes per environment.
+        const recoveries: Array<OrchestrationMeasureDeletedThreadRecoveryResult> = [];
+        let uncoveredEnvironmentCount = 0;
+
+        for (const [environmentId, succeededSet] of succeededThreadIdsByEnv) {
+          const estimate = dialogSnapshot.estimatesByEnvironment.get(environmentId);
+          const api = readEnvironmentApi(environmentId);
+          if (!estimate || !api?.orchestration.measureDeletedThreadRecovery) {
+            uncoveredEnvironmentCount += 1;
+            continue;
+          }
+          try {
+            const recovery = await api.orchestration.measureDeletedThreadRecovery({
+              estimateToken: estimate.estimateToken,
+              deletedThreadIds: [...succeededSet],
+              removedWorktreePaths: removedWorktreePathsByEnv.get(environmentId) ?? [],
+            });
+            recoveries.push(recovery);
+          } catch {
+            uncoveredEnvironmentCount += 1;
+          }
+        }
+
+        if (deletedCount > 0) {
+          toastManager.add(
+            stackedThreadToast({
+              type: "success",
+              title:
+                deletedCount === 1
+                  ? "Deleted one archived thread"
+                  : `Deleted ${deletedCount} archived threads`,
+              description: formatArchivedBulkDeleteRecoverySummary({
+                days: dialogSnapshot.days,
+                recoveries,
+                uncoveredEnvironmentCount,
+                skippedCount,
+                requestedWorktreesRemoved: removedWorktreeCount,
+              }),
+            }),
+          );
+          refreshArchivedThreads();
+        } else if (skippedCount > 0 && failedCount === 0) {
+          toastManager.add(
+            stackedThreadToast({
+              type: "info",
+              title: "No archived threads deleted",
+              description: `Skipped ${formatThreadCount(skippedCount)} that changed before deletion.`,
+            }),
+          );
+          refreshArchivedThreads();
+        }
+
+        if (failedCount > 0 || failedWorktreeCount > 0) {
+          const warningParts: Array<string> = [];
+          if (failedCount > 0) {
+            warningParts.push(
+              failedCount === 1
+                ? "1 archived thread couldn't be deleted"
+                : `${failedCount} archived threads couldn't be deleted`,
+            );
+          }
+          if (failedWorktreeCount > 0) {
+            warningParts.push(
+              failedWorktreeCount === 1
+                ? "1 orphaned worktree couldn't be removed"
+                : `${failedWorktreeCount} orphaned worktrees couldn't be removed`,
+            );
+          }
+          toastManager.add(
+            stackedThreadToast({
+              type: "warning",
+              title: warningParts.join(" and "),
+              description:
+                failedWorktreeCount > 0 && failedCount === 0
+                  ? "Open Worktree Cleanup in Source Control to inspect remaining folders."
+                  : "Some computers may still be reconnecting.",
+            }),
+          );
+        }
+      } finally {
+        setIsDeletingArchivedThreads(false);
+      }
+    },
+    [
+      bulkDeleteDialog,
+      deleteThread,
+      isDeletingArchivedThreads,
+      queryClient,
+      refreshArchivedThreads,
+    ],
+  );
 
   const deleteArchivedThread = useCallback(
     async (thread: ArchivedThreadItem) => {
@@ -2928,7 +3521,12 @@ export function ArchivedThreadsPanel({ hostedStatic }: { readonly hostedStatic: 
         />
         <SettingsRow
           place="archived.deleteOld"
-          status={`${formatThreadCount(archivedDeleteSelection.threads.length)} archived for ${archivedThreadDeleteAgeDays}+ days.`}
+          status={formatArchivedDeleteRowStatus({
+            threadCount: archivedDeleteSelection.threads.length,
+            days: archivedThreadDeleteAgeDays,
+            isEstimating: isEstimatingRowStorage,
+            estimate: aggregatedRowStorageEstimate,
+          })}
           control={
             <div className="flex w-full flex-col gap-2 sm:w-auto sm:flex-row sm:items-center sm:justify-end">
               <Select
@@ -2958,7 +3556,7 @@ export function ArchivedThreadsPanel({ hostedStatic }: { readonly hostedStatic: 
                 size="sm"
                 className="h-7 shrink-0 cursor-pointer gap-1.5 px-2.5"
                 disabled={archivedDeleteSelection.threads.length === 0 || isDeletingArchivedThreads}
-                onClick={() => void deleteArchivedThreadsByAge()}
+                onClick={openBulkDeleteDialog}
               >
                 {isDeletingArchivedThreads ? (
                   <LoaderIcon className="size-3.5 animate-spin" />
@@ -2977,6 +3575,18 @@ export function ArchivedThreadsPanel({ hostedStatic }: { readonly hostedStatic: 
           }
         />
       </SettingsSection>
+      <ArchivedBulkDeleteDialog
+        open={bulkDeleteDialog !== null}
+        days={bulkDeleteDialog?.days ?? archivedThreadDeleteAgeDays}
+        threadCount={bulkDeleteDialog?.threads.length ?? 0}
+        groups={bulkDeleteDialog?.groups ?? []}
+        estimate={aggregatedDialogEstimate}
+        isEstimating={bulkDeleteDialog?.isEstimatingBase ?? false}
+        isMeasuringWorktrees={bulkDeleteDialog?.isMeasuringWorktrees ?? false}
+        showEnvironmentNames={(bulkDeleteDialog?.environmentIds.length ?? 0) > 1}
+        onCancel={() => setBulkDeleteDialog(null)}
+        onConfirm={(options) => void executeBulkDeleteArchivedThreads(options)}
+      />
       <ArchivedThreadsSection
         threads={archivedThreads}
         isLoading={isLoadingArchive || isWorkspaceLoading}

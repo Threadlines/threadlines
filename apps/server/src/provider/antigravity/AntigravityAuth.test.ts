@@ -141,7 +141,7 @@ process.exit(2);
 for arg in "$@"; do
   if [ "$arg" = "--login" ]; then exec ${JSON.stringify(process.execPath)} ${JSON.stringify(login)} "$@"; fi
 done
-export T3_ACP_AGENT_INFO='{"name":"Antigravity ACP Server","version":"1.5.23"}'
+export T3_ACP_AGENT_INFO='{"name":"Antigravity ACP Server","version":"1.5.26"}'
 exec ${JSON.stringify(process.execPath)} ${JSON.stringify(mockAgentPath)} "$@"
 `,
       { mode: 0o755 },

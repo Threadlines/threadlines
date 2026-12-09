@@ -692,6 +692,7 @@ const make = Effect.gen(function* () {
 
     yield* Ref.set(updateDownloadInFlightRef, true);
     return yield* Effect.gen(function* () {
+      yield* Ref.set(lastLoggedDownloadMilestoneRef, -1);
       yield* setState(reduceDesktopUpdateStateOnDownloadStart(state));
       yield* electronUpdater.setDisableDifferentialDownload(
         isArm64HostRunningIntelBuild(environment.runtimeInfo),
@@ -706,12 +707,18 @@ const make = Effect.gen(function* () {
         Effect.catch((error) =>
           classifyUpdaterRequestFailure(error.cause) === "other"
             ? Effect.fail(error)
-            : logUpdaterInfo("download failed, trying once more").pipe(
+            : logUpdaterInfo("download failed, trying once more", {
+                message: describeUpdaterRequestFailure(error.cause, error.message),
+              }).pipe(
                 Effect.andThen(Effect.sleep(UPDATE_DOWNLOAD_RETRY_DELAY)),
                 // The app may have started quitting during the wait.
                 Effect.andThen(Ref.get(desktopState.quitting)),
                 Effect.flatMap((quitting) =>
-                  quitting ? Effect.fail(error) : electronUpdater.downloadUpdate,
+                  quitting
+                    ? Effect.fail(error)
+                    : Ref.set(lastLoggedDownloadMilestoneRef, -1).pipe(
+                        Effect.andThen(electronUpdater.downloadUpdate),
+                      ),
                 ),
               ),
         ),
@@ -900,7 +907,7 @@ const make = Effect.gen(function* () {
           }
           const milestone = percent - (percent % 10);
           const lastLoggedMilestone = yield* Ref.get(lastLoggedDownloadMilestoneRef);
-          if (milestone > lastLoggedMilestone) {
+          if (milestone !== lastLoggedMilestone) {
             yield* Ref.set(lastLoggedDownloadMilestoneRef, milestone);
             yield* logUpdaterInfo("download progress", { percent });
           }
@@ -943,27 +950,32 @@ const make = Effect.gen(function* () {
         void Effect.runPromiseWith(context)(effect);
       };
 
+      const logElectronUpdater = (
+        log: (
+          message: string,
+          annotations?: DesktopObservability.DesktopLogAnnotations,
+        ) => Effect.Effect<void>,
+        message: unknown,
+      ) => {
+        // Wrap in a fresh span: `context` holds the configure span, which ends
+        // before updater callbacks fire, and Effect's tracerLogger ignores
+        // logs written onto an already-ended span.
+        runEffect(
+          log("electron updater log", {
+            updaterMessage: redactUpdaterLogMessage(message),
+          }).pipe(Effect.withSpan("desktop.updates.electronUpdaterLog")),
+        );
+      };
+
       yield* electronUpdater.setLogger({
         info: (message) => {
-          runEffect(
-            logUpdaterInfo("electron updater log", {
-              updaterMessage: redactUpdaterLogMessage(message),
-            }),
-          );
+          logElectronUpdater(logUpdaterInfo, message);
         },
         warn: (message) => {
-          runEffect(
-            logUpdaterWarning("electron updater log", {
-              updaterMessage: redactUpdaterLogMessage(message),
-            }),
-          );
+          logElectronUpdater(logUpdaterWarning, message);
         },
         error: (message) => {
-          runEffect(
-            logUpdaterError("electron updater log", {
-              updaterMessage: redactUpdaterLogMessage(message),
-            }),
-          );
+          logElectronUpdater(logUpdaterError, message);
         },
       });
 

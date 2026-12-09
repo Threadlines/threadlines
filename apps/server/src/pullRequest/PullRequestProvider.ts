@@ -1,5 +1,5 @@
 import * as Context from "effect/Context";
-import type * as Effect from "effect/Effect";
+import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
 import type { PullRequestProviderDiff } from "./pullRequestDiff.ts";
@@ -87,6 +87,12 @@ export interface ProviderChangeRequest {
   readonly updatedAt: string;
   /** When the row merged or closed; absent or null while open, or where the host did not say. */
   readonly settledAt?: string | null;
+  /**
+   * Candidate commit SHAs produced when the change request merged, ordered
+   * best-first (for example, GitLab's `merge_commit_sha` before
+   * `squash_commit_sha`). Absent while open or where the host did not say.
+   */
+  readonly mergeCommitShas?: ReadonlyArray<string>;
   /** Accounts with a review outstanding; team requests are dropped by each host. */
   readonly reviewRequestedLogins: ReadonlyArray<string>;
   readonly labels: ReadonlyArray<PullRequestLabel>;
@@ -99,8 +105,16 @@ export interface ProviderChangeRequest {
   readonly mergeability?: PullRequestMergeability;
   /** Absent where there are no checks, or where the listing did not ask for them. */
   readonly checksState?: PullRequestChecksState;
+  /** Head commit SHA where the listing carries it; used for strict branch-freshness checks. */
+  readonly headSha?: string;
+  /** Absent where the listing does not say whether branch rules allow a merge right now. */
+  readonly mergeGate?: PullRequestMergeGate;
+  /** True when the listing already verified the branch must be updated before merging. */
+  readonly needsBranchUpdate?: boolean;
   /** Whether the host is armed to merge it on its own; absent where the host does not say. */
   readonly autoMergeEnabled?: boolean;
+  /** True when the change request originates from a fork / cross-repository source. */
+  readonly isCrossRepository?: boolean;
 }
 
 /**
@@ -133,6 +147,7 @@ export type ProviderChangeRequestSummary = Pick<
   | "updatedAt"
   | "settledAt"
   | "autoMergeEnabled"
+  | "isCrossRepository"
 >;
 
 /**
@@ -171,6 +186,16 @@ export interface ProviderChangeRequestDetail extends ProviderChangeRequest {
   readonly baseComparison: PullRequestBaseComparison;
   /** Null where the host could not compare the branch with its base. */
   readonly behindBy: number | null;
+  /** Whether the host allows the viewer to update this PR's branch (e.g. GitHub fork PR author). */
+  readonly viewerCanUpdateBranch?: boolean;
+  /** Whether base branch protection requires the head branch to be up to date before merging. */
+  readonly requiresUpToDateBranch?: boolean;
+  /** Whether base branch protection requires review threads to be resolved before merging. */
+  readonly requiresConversationResolution?: boolean;
+  /** Number of unresolved review threads reported by the host. */
+  readonly unresolvedThreadCount?: number;
+  /** True when thread pagination stopped at the read cap before reading every thread. */
+  readonly unresolvedThreadCountIncomplete?: boolean;
 }
 
 /**
@@ -302,6 +327,12 @@ export interface PullRequestProviderApi {
       readonly deleteBranch?: boolean;
       /** Meaningful for `merge`; hosts that support commit guards refuse to merge a different head commit. */
       readonly expectedHeadSha?: string;
+      /**
+       * Project-resolved preference for stripping recognized AI Co-Authored-By
+       * trailers on merge/squash. When absent, the provider falls back to the
+       * computer-wide `removeAgentCreditsOnMerge` setting.
+       */
+      readonly removeAgentCreditsOnMerge?: boolean;
     },
   ) => Effect.Effect<void, PullRequestProviderError>;
 
@@ -321,6 +352,7 @@ export interface PullRequestProviderApi {
       readonly verdict: PullRequestReviewVerdict;
       readonly body: string;
       readonly comments: ReadonlyArray<PullRequestReviewCommentDraft>;
+      readonly commitId?: string;
     },
   ) => Effect.Effect<PullRequestReviewResult, PullRequestProviderError>;
 
@@ -402,11 +434,15 @@ export interface PullRequestProviderApi {
   readonly getRepositoryAccess: (
     input: ProviderRepositoryRef,
   ) => Effect.Effect<ProviderRepositoryAccess, PullRequestProviderError>;
+
+  /** Clear any provider-local caches and advance monotonic auth generation on account changes. */
+  readonly invalidateAuthCaches?: Effect.Effect<void>;
 }
 
 export interface PullRequestProviderRegistryShape {
   /** Null for a host with no implementation, whose projects are skipped. */
   readonly get: (kind: SourceControlProviderKind) => PullRequestProviderApi | null;
+  readonly invalidateAuthCaches?: Effect.Effect<void>;
 }
 
 export class PullRequestProviderRegistry extends Context.Service<
@@ -419,5 +455,12 @@ export function fromProviders(
   providers: ReadonlyArray<PullRequestProviderApi>,
 ): PullRequestProviderRegistryShape {
   const byKind = new Map(providers.map((provider) => [provider.kind, provider]));
-  return { get: (kind) => byKind.get(kind) ?? null };
+  return {
+    get: (kind) => byKind.get(kind) ?? null,
+    invalidateAuthCaches: Effect.forEach(
+      providers,
+      (provider) => provider.invalidateAuthCaches ?? Effect.void,
+      { discard: true },
+    ),
+  };
 }

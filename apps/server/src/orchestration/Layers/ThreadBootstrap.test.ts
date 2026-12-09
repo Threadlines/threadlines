@@ -351,7 +351,7 @@ describe("ThreadBootstrap.startChild", () => {
         yield* startChild();
 
         expect(world.createWorktreeCalls).toEqual([
-          { cwd: PROJECT_CWD, refName: BASE, newRefName: branch, path: null },
+          { cwd: PROJECT_CWD, projectId: PROJECT, refName: BASE, newRefName: branch, path: null },
         ]);
         // Nothing could reach the thread while its worktree was cut: it didn't exist.
         expect(world.threadsWhileCutting).toEqual([false]);
@@ -666,7 +666,13 @@ describe("ThreadBootstrap.runTurnStart", () => {
       // Named by the command, whatever placeholder the client sent.
       const branch = firstSendWorktreeBranch("client-first-send");
       expect(world.createWorktreeCalls).toEqual([
-        { cwd: PROJECT_CWD, refName: "origin/main", newRefName: branch, path: null },
+        {
+          cwd: PROJECT_CWD,
+          projectId: PROJECT,
+          refName: "origin/main",
+          newRefName: branch,
+          path: null,
+        },
       ]);
       expect(world.threadsWhileCutting).toEqual([false]);
       const [start] = world.starts();

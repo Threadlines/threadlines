@@ -280,6 +280,10 @@ describe("room_ask", () => {
         chainEpoch: 0,
         message: { text: "Is the migration safe?" },
       });
+      expect(submit?.waitDeadlineAt).toBeDefined();
+      expect(Date.parse(submit!.waitDeadlineAt!) - Date.parse(submit!.createdAt)).toBe(
+        25 * 60 * 1_000,
+      );
       expect(result).toEqual({
         outcome: "answered",
         agent: { key: REVIEWER, name: "Opus 5.5 (Reviewer)" },

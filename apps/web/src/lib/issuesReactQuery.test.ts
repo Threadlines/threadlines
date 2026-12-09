@@ -4,9 +4,15 @@ import { afterEach, describe, expect, it } from "vite-plus/test";
 
 import { resetIssueTabsForTests, useIssueTabsStore } from "../components/issues/issueTabsStore";
 import { evictIssueQueriesForEnvironment, issueQueryKeys } from "./issuesReactQuery";
+import {
+  __resetIssuesUnreadStoreForTests,
+  useIssuesUnreadStore,
+  workspaceIssueContainerKey,
+} from "./issuesUnreadStore";
 
 afterEach(() => {
   resetIssueTabsForTests();
+  __resetIssuesUnreadStoreForTests();
 });
 
 describe("evictIssueQueriesForEnvironment", () => {
@@ -49,10 +55,39 @@ describe("evictIssueQueriesForEnvironment", () => {
       number: 2,
     });
 
+    useIssuesUnreadStore.getState().observeWorkspaceActivity(
+      new Map([
+        [
+          workspaceIssueContainerKey(envA, {
+            provider: "github",
+            host: "github.com",
+            container: "private/repo",
+          }),
+          { floorAt: "", entries: [{ number: 1, updatedAt: "2026-12-07T10:00:00Z" }] },
+        ],
+        [
+          workspaceIssueContainerKey(envB, {
+            provider: "gitlab",
+            host: "gitlab.com",
+            container: "other/repo",
+          }),
+          { floorAt: "", entries: [{ number: 2, updatedAt: "2026-12-07T11:00:00Z" }] },
+        ],
+      ]),
+      { markAllSeen: true },
+    );
+
     evictIssueQueriesForEnvironment(queryClient, envA);
 
     expect(queryClient.getQueryData(keyA)).toBeUndefined();
     expect(queryClient.getQueryData(keyB)).toBeDefined();
     expect(useIssueTabsStore.getState().tabs.map((tab) => tab.environmentId)).toEqual([envB]);
+    expect(Object.keys(useIssuesUnreadStore.getState().seenByKey)).toEqual([
+      workspaceIssueContainerKey(envB, {
+        provider: "gitlab",
+        host: "gitlab.com",
+        container: "other/repo",
+      }),
+    ]);
   });
 });

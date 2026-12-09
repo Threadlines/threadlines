@@ -88,9 +88,11 @@ export const DiffRenderMode = Schema.Literals(["stacked", "split"]);
 export type DiffRenderMode = typeof DiffRenderMode.Type;
 export const DEFAULT_DIFF_RENDER_MODE: DiffRenderMode = "stacked";
 
-export const AUTO_ARCHIVE_INACTIVE_THREADS_DAY_OPTIONS = [0, 30, 60, 90, 180] as const;
+export const AUTO_ARCHIVE_INACTIVE_THREADS_DAY_OPTIONS = [0, 7, 14, 30, 60, 90, 180] as const;
 export const AutoArchiveInactiveThreadsDays = Schema.Union([
   Schema.Literal(0),
+  Schema.Literal(7),
+  Schema.Literal(14),
   Schema.Literal(30),
   Schema.Literal(60),
   Schema.Literal(90),
@@ -161,6 +163,21 @@ export const BrowserPageSize = Schema.Struct({
   height: BrowserPageDimension,
 });
 export type BrowserPageSize = typeof BrowserPageSize.Type;
+
+export const GitHubStarPromptStatus = Schema.Literals(["pending", "shown", "dismissed", "starred"]);
+export type GitHubStarPromptStatus = typeof GitHubStarPromptStatus.Type;
+export const DEFAULT_GITHUB_STAR_PROMPT_STATUS: GitHubStarPromptStatus = "pending";
+
+export const GitHubStarProgress = Schema.Struct({
+  /** Distinct local calendar days (YYYY-MM-DD) with at least one completed turn. */
+  days: Schema.Array(TrimmedNonEmptyString).pipe(Schema.withDecodingDefault(Effect.succeed([]))),
+  /** Unique scoped turn keys counted toward star-prompt eligibility. */
+  turnKeys: Schema.Array(TrimmedNonEmptyString).pipe(
+    Schema.withDecodingDefault(Effect.succeed([])),
+  ),
+});
+export type GitHubStarProgress = typeof GitHubStarProgress.Type;
+export const DEFAULT_GITHUB_STAR_PROGRESS: GitHubStarProgress = { days: [], turnKeys: [] };
 
 export const ClientSettingsSchema = Schema.Struct({
   // Sites the browser panel may be driven to, per project, while that project
@@ -350,6 +367,16 @@ export const ClientSettingsSchema = Schema.Struct({
   // any device with it on, and its own picks become that theme
   // (docs/design/custom-themes.md, "Storage and devices"). On by default.
   themeSameEverywhere: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+  // One-time GitHub star prompt state on this client. Monotonic:
+  // pending < shown < dismissed < starred.
+  githubStarPromptStatus: GitHubStarPromptStatus.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_GITHUB_STAR_PROMPT_STATUS)),
+  ),
+  // Completed turns and distinct local days observed on this client toward
+  // showing the one-time GitHub star prompt.
+  githubStarProgress: GitHubStarProgress.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_GITHUB_STAR_PROGRESS)),
+  ),
 });
 export type ClientSettings = typeof ClientSettingsSchema.Type;
 
@@ -688,7 +715,7 @@ export const AntigravitySettings = makeProviderSettingsSchema(
       Schema.annotateKey({
         title: "Binary path",
         description:
-          "Leave empty to use the Antigravity CLI Threadlines installs. Set it to run your own `agy` (1.5.23 or newer).",
+          "Leave empty to use the Antigravity CLI Threadlines installs. Set it to run your own `agy` (1.5.24 or newer).",
         providerSettingsForm: { placeholder: "Managed by Threadlines", clearWhenEmpty: "omit" },
       }),
     ),
@@ -995,6 +1022,101 @@ export const PullRequestAutoFixMaxRounds = Schema.Int.check(
 ).check(Schema.isLessThanOrEqualTo(PULL_REQUEST_AUTO_FIX_MAX_ROUNDS_MAX));
 export type PullRequestAutoFixMaxRounds = typeof PullRequestAutoFixMaxRounds.Type;
 
+export const SourceControlWritingStyleOverride = Schema.Struct({
+  mode: SourceControlWritingStyleMode,
+  customInstructions: TrimmedString.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
+});
+export type SourceControlWritingStyleOverride = typeof SourceControlWritingStyleOverride.Type;
+
+export const AGENT_GIT_SCOPES = ["chats", "childThreads", "goals", "scheduledTasks"] as const;
+export const AgentGitScope = Schema.Literals(AGENT_GIT_SCOPES);
+export type AgentGitScope = typeof AgentGitScope.Type;
+
+export const AgentGitBlockedScopes = Schema.Array(AgentGitScope);
+export type AgentGitBlockedScopes = typeof AgentGitBlockedScopes.Type;
+
+export const SOURCE_CONTROL_PROJECT_OVERRIDE_KEYS = [
+  "defaultCommitAction",
+  "defaultBranchPushPolicy",
+  "branchPrefix",
+  "autoNameWorktreeBranches",
+  "newWorktreeBase",
+  "worktreeSubmodules",
+  "reviewModelSelection",
+  "pullRequestAutoFixDefault",
+  "pullRequestAutoFixMaxRounds",
+  "removeAgentCreditsOnMerge",
+  "writingStyle",
+  "followPrTemplates",
+  "writerModelSelection",
+  "agentGitBlockCommitsIn",
+  "agentGitBlockPushIn",
+  "agentGitBlockPullRequestsIn",
+  "agentGitBlockForcePushIn",
+  "agentGitBlockAiTrailers",
+] as const;
+export const SourceControlProjectOverrideKey = Schema.Literals(
+  SOURCE_CONTROL_PROJECT_OVERRIDE_KEYS,
+);
+export type SourceControlProjectOverrideKey = typeof SourceControlProjectOverrideKey.Type;
+
+/**
+ * Per-project overrides for repo-specific Source Control settings. Every key
+ * is optional: an omitted key inherits the computer-wide setting, while an
+ * explicit `null` (`reviewModelSelection`, `writerModelSelection`) or `""`
+ * (`branchPrefix`) overrides the computer default to off or empty.
+ */
+export const SourceControlProjectOverride = Schema.Struct({
+  defaultCommitAction: Schema.optionalKey(SourceControlDefaultCommitAction),
+  defaultBranchPushPolicy: Schema.optionalKey(SourceControlDefaultBranchPushPolicy),
+  branchPrefix: Schema.optionalKey(TrimmedString),
+  autoNameWorktreeBranches: Schema.optionalKey(Schema.Boolean),
+  newWorktreeBase: Schema.optionalKey(NewWorktreeBaseSettings),
+  worktreeSubmodules: Schema.optionalKey(WorktreeSubmodulesMode),
+  reviewModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),
+  pullRequestAutoFixDefault: Schema.optionalKey(PullRequestAutoFixDefaultMode),
+  pullRequestAutoFixMaxRounds: Schema.optionalKey(PullRequestAutoFixMaxRounds),
+  removeAgentCreditsOnMerge: Schema.optionalKey(Schema.Boolean),
+  writingStyle: Schema.optionalKey(SourceControlWritingStyleOverride),
+  followPrTemplates: Schema.optionalKey(Schema.Boolean),
+  writerModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),
+  agentGitBlockCommitsIn: Schema.optionalKey(AgentGitBlockedScopes),
+  agentGitBlockPushIn: Schema.optionalKey(AgentGitBlockedScopes),
+  agentGitBlockPullRequestsIn: Schema.optionalKey(AgentGitBlockedScopes),
+  agentGitBlockForcePushIn: Schema.optionalKey(AgentGitBlockedScopes),
+  agentGitBlockAiTrailers: Schema.optionalKey(Schema.Boolean),
+});
+export type SourceControlProjectOverride = typeof SourceControlProjectOverride.Type;
+
+/**
+ * Per-field patch for one project's Source Control override. Sending only the
+ * edited field avoids concurrent-edit clobbering across rows of the same
+ * project; `clear` removes listed keys so they inherit computer defaults again
+ * without colliding with explicit `null` values.
+ */
+export const SourceControlProjectOverridePatch = Schema.Struct({
+  defaultCommitAction: Schema.optionalKey(SourceControlDefaultCommitAction),
+  defaultBranchPushPolicy: Schema.optionalKey(SourceControlDefaultBranchPushPolicy),
+  branchPrefix: Schema.optionalKey(TrimmedString),
+  autoNameWorktreeBranches: Schema.optionalKey(Schema.Boolean),
+  newWorktreeBase: Schema.optionalKey(NewWorktreeBaseSettings),
+  worktreeSubmodules: Schema.optionalKey(WorktreeSubmodulesMode),
+  reviewModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),
+  pullRequestAutoFixDefault: Schema.optionalKey(PullRequestAutoFixDefaultMode),
+  pullRequestAutoFixMaxRounds: Schema.optionalKey(PullRequestAutoFixMaxRounds),
+  removeAgentCreditsOnMerge: Schema.optionalKey(Schema.Boolean),
+  writingStyle: Schema.optionalKey(SourceControlWritingStyleOverride),
+  followPrTemplates: Schema.optionalKey(Schema.Boolean),
+  writerModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),
+  agentGitBlockCommitsIn: Schema.optionalKey(AgentGitBlockedScopes),
+  agentGitBlockPushIn: Schema.optionalKey(AgentGitBlockedScopes),
+  agentGitBlockPullRequestsIn: Schema.optionalKey(AgentGitBlockedScopes),
+  agentGitBlockForcePushIn: Schema.optionalKey(AgentGitBlockedScopes),
+  agentGitBlockAiTrailers: Schema.optionalKey(Schema.Boolean),
+  clear: Schema.optionalKey(Schema.Array(SourceControlProjectOverrideKey)),
+});
+export type SourceControlProjectOverridePatch = typeof SourceControlProjectOverridePatch.Type;
+
 /**
  * An agent every new thread on this computer starts with, beside its own
  * (Settings › Threads › Room). Becomes a `thread.create` participant with a
@@ -1030,6 +1152,8 @@ export const ServerSettings = Schema.Struct({
   ),
   /** Optional custom `git` executable path. Empty uses `git` from PATH. */
   gitBinaryPath: TrimmedString.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
+  /** Optional custom `jj` executable path. Empty uses `jj` from PATH. */
+  jjBinaryPath: TrimmedString.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
   /** Whether remote ref fetches prune deleted remote-tracking branches. */
   gitFetchPrune: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   /** Preferred remote protocol when cloning or publishing repositories. */
@@ -1070,6 +1194,22 @@ export const ServerSettings = Schema.Struct({
   ),
   /** Strip recognized AI Co-Authored-By trailers on GitHub merge and squash commits. */
   removeAgentCreditsOnMerge: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  /** Run scopes where agents are blocked from creating commits with `git commit`. */
+  agentGitBlockCommitsIn: AgentGitBlockedScopes.pipe(
+    Schema.withDecodingDefault(Effect.succeed([])),
+  ),
+  /** Run scopes where agents are blocked from pushing branches with `git push`. */
+  agentGitBlockPushIn: AgentGitBlockedScopes.pipe(Schema.withDecodingDefault(Effect.succeed([]))),
+  /** Run scopes where agents are blocked from creating or merging pull/merge requests. */
+  agentGitBlockPullRequestsIn: AgentGitBlockedScopes.pipe(
+    Schema.withDecodingDefault(Effect.succeed([])),
+  ),
+  /** Run scopes where agents are blocked from force-pushing or rewriting remote refs. */
+  agentGitBlockForcePushIn: AgentGitBlockedScopes.pipe(
+    Schema.withDecodingDefault(Effect.succeed([])),
+  ),
+  /** Prevent agents from adding AI Co-Authored-By or Generated-with trailers to commits and PRs. */
+  agentGitBlockAiTrailers: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   defaultThreadEnvMode: ThreadEnvMode.pipe(
     Schema.withDecodingDefault(Effect.succeed("local" as const satisfies ThreadEnvMode)),
   ),
@@ -1100,6 +1240,10 @@ export const ServerSettings = Schema.Struct({
   // `textGenerationModelSelection`. Thread titles never use this selection.
   sourceControlWriterModelSelection: Schema.NullOr(ModelSelection).pipe(
     Schema.withDecodingDefault(Effect.succeed(null)),
+  ),
+  /** Per-project overrides for repo-specific Source Control settings on this computer. */
+  sourceControlProjectOverrides: Schema.Record(ProjectId, SourceControlProjectOverride).pipe(
+    Schema.withDecodingDefault(Effect.succeed({})),
   ),
 
   // Legacy single-instance-per-driver settings. Continues to be the source
@@ -1434,6 +1578,7 @@ export const ServerSettingsPatch = Schema.Struct({
   usageAnalyticsEnabled: Schema.optionalKey(Schema.Boolean),
   automaticGitFetchInterval: Schema.optionalKey(Schema.DurationFromMillis),
   gitBinaryPath: Schema.optionalKey(TrimmedString),
+  jjBinaryPath: Schema.optionalKey(TrimmedString),
   gitFetchPrune: Schema.optionalKey(Schema.Boolean),
   sourceControlRemoteProtocol: Schema.optionalKey(SourceControlCloneProtocol),
   sourceControlDefaultCommitAction: Schema.optionalKey(SourceControlDefaultCommitAction),
@@ -1446,6 +1591,11 @@ export const ServerSettingsPatch = Schema.Struct({
   pullRequestAutoFixDefault: Schema.optionalKey(PullRequestAutoFixDefaultMode),
   pullRequestAutoFixMaxRounds: Schema.optionalKey(PullRequestAutoFixMaxRounds),
   removeAgentCreditsOnMerge: Schema.optionalKey(Schema.Boolean),
+  agentGitBlockCommitsIn: Schema.optionalKey(AgentGitBlockedScopes),
+  agentGitBlockPushIn: Schema.optionalKey(AgentGitBlockedScopes),
+  agentGitBlockPullRequestsIn: Schema.optionalKey(AgentGitBlockedScopes),
+  agentGitBlockForcePushIn: Schema.optionalKey(AgentGitBlockedScopes),
+  agentGitBlockAiTrailers: Schema.optionalKey(Schema.Boolean),
   defaultThreadEnvMode: Schema.optionalKey(ThreadEnvMode),
   newWorktreeBase: Schema.optionalKey(
     Schema.Struct({
@@ -1465,6 +1615,10 @@ export const ServerSettingsPatch = Schema.Struct({
     }),
   ),
   sourceControlWriterModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelectionPatch)),
+  // Per-project, per-field patches; `null` clears all overrides for that project.
+  sourceControlProjectOverrides: Schema.optionalKey(
+    Schema.Record(ProjectId, Schema.NullOr(SourceControlProjectOverridePatch)),
+  ),
   observability: Schema.optionalKey(
     Schema.Struct({
       otlpTracesUrl: Schema.optionalKey(TrimmedString),
@@ -1598,5 +1752,7 @@ export const ClientSettingsPatch = Schema.Struct({
   themeArtInThreads: Schema.optionalKey(ThemeArtInThreads),
   themeMotion: Schema.optionalKey(ThemeMotion),
   themeSameEverywhere: Schema.optionalKey(Schema.Boolean),
+  githubStarPromptStatus: Schema.optionalKey(GitHubStarPromptStatus),
+  githubStarProgress: Schema.optionalKey(GitHubStarProgress),
 });
 export type ClientSettingsPatch = typeof ClientSettingsPatch.Type;

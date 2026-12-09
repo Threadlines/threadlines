@@ -431,4 +431,159 @@ describe("ThreadPullRequestLinker", () => {
     expect(attempts).toBe(2);
     expect(linkCommands()[0]).toMatchObject({ number: 294 });
   });
+
+  it("links a Bitbucket Cloud pull request authored by the viewer", async () => {
+    const bitbucketRepo = "acme/widgets";
+    const bitbucketProject: OrchestrationProjectShell = {
+      ...PROJECT,
+      repositoryIdentity: {
+        canonicalKey: `bitbucket.org/${bitbucketRepo}`,
+        host: "bitbucket.org",
+        locator: {
+          source: "git-remote",
+          remoteName: "origin",
+          remoteUrl: `https://bitbucket.org/${bitbucketRepo}.git`,
+        },
+        displayName: bitbucketRepo,
+        provider: "bitbucket",
+        owner: "acme",
+        name: "widgets",
+      },
+    };
+    const { detailInputs, finishMessage, linkCommands } = await startLinker(
+      (number) =>
+        Effect.succeed({
+          ...pullRequest(number, { headBranch: "feat/bitbucket-pr" }),
+          provider: "bitbucket",
+          url: `https://bitbucket.org/${bitbucketRepo}/pull-requests/${number}`,
+          host: "bitbucket.org",
+        } as PullRequestDetail),
+      {
+        project: bitbucketProject,
+        messageText:
+          "Opened [#31](https://bitbucket.org/acme/widgets/pull-requests/31/diff) for review.",
+      },
+    );
+
+    finishMessage();
+    await vi.waitFor(() => expect(linkCommands()).toHaveLength(1));
+
+    expect(detailInputs).toEqual([
+      {
+        host: "bitbucket.org",
+        repository: bitbucketRepo,
+        number: 31,
+      },
+    ]);
+    expect(linkCommands()[0]).toMatchObject({
+      threadId: THREAD_ID,
+      number: 31,
+      url: `https://bitbucket.org/${bitbucketRepo}/pull-requests/31`,
+    });
+  });
+
+  it("links an Azure DevOps pull request authored by the viewer across dev.azure.com and visualstudio.com URLs", async () => {
+    const azureRepo = "acme/Platform/tools";
+    const azureProject: OrchestrationProjectShell = {
+      ...PROJECT,
+      repositoryIdentity: {
+        canonicalKey: "dev.azure.com/acme/platform/_git/tools",
+        host: "dev.azure.com",
+        locator: {
+          source: "git-remote",
+          remoteName: "origin",
+          remoteUrl: "https://dev.azure.com/acme/Platform/_git/tools",
+        },
+        displayName: "acme/Platform/_git/tools",
+        provider: "azure-devops",
+        owner: "acme/Platform",
+        name: "tools",
+      },
+    };
+    const { detailInputs, finishMessage, linkCommands } = await startLinker(
+      (number) =>
+        Effect.succeed({
+          ...pullRequest(number, { headBranch: "feat/azure-pr" }),
+          provider: "azure-devops",
+          url: `https://dev.azure.com/acme/Platform/_git/tools/pullrequest/${number}`,
+          host: "dev.azure.com",
+        } as PullRequestDetail),
+      {
+        project: azureProject,
+        messageText: [
+          "Opened [#74](https://acme.visualstudio.com/Platform/_git/tools/pullrequest/74?_a=files).",
+          "Also discussed https://dev.azure.com/acme/OtherProject/_git/tools/pullrequest/12.",
+        ].join("\n"),
+      },
+    );
+
+    finishMessage();
+    await vi.waitFor(() => expect(linkCommands()).toHaveLength(1));
+
+    expect(detailInputs).toEqual([
+      {
+        host: "dev.azure.com",
+        repository: azureRepo,
+        number: 74,
+      },
+    ]);
+    expect(linkCommands()[0]).toMatchObject({
+      threadId: THREAD_ID,
+      number: 74,
+      url: "https://dev.azure.com/acme/Platform/_git/tools/pullrequest/74",
+    });
+  });
+
+  it("links a custom-port Gitea/Forgejo pull request and ignores other hosts and ports", async () => {
+    const giteaRepo = "team/app";
+    const giteaProject: OrchestrationProjectShell = {
+      ...PROJECT,
+      repositoryIdentity: {
+        canonicalKey: `git.corp.internal:8443/${giteaRepo}`,
+        host: "git.corp.internal:8443",
+        locator: {
+          source: "git-remote",
+          remoteName: "origin",
+          remoteUrl: `https://git.corp.internal:8443/${giteaRepo}.git`,
+        },
+        displayName: giteaRepo,
+        provider: "gitea",
+        owner: "team",
+        name: "app",
+      },
+    };
+    const { detailInputs, finishMessage, linkCommands } = await startLinker(
+      (number) =>
+        Effect.succeed({
+          ...pullRequest(number, { headBranch: "feat/gitea-pr" }),
+          provider: "gitea",
+          url: `https://git.corp.internal:8443/${giteaRepo}/pulls/${number}`,
+          host: "git.corp.internal:8443",
+        } as PullRequestDetail),
+      {
+        project: giteaProject,
+        messageText: [
+          "Other port: https://git.corp.internal:9443/team/app/pulls/88.",
+          "Other host: https://codeberg.org/team/app/pulls/11.",
+          "Opened [#19](https://git.corp.internal:8443/team/app/pulls/19/files).",
+        ].join("\n"),
+      },
+    );
+
+    finishMessage();
+    await vi.waitFor(() => expect(linkCommands()).toHaveLength(1));
+
+    expect(detailInputs).toEqual([
+      {
+        host: "git.corp.internal:8443",
+        repository: giteaRepo,
+        number: 19,
+      },
+    ]);
+    expect(linkCommands()[0]).toMatchObject({
+      threadId: THREAD_ID,
+      number: 19,
+      url: "https://git.corp.internal:8443/team/app/pulls/19",
+    });
+  });
 });

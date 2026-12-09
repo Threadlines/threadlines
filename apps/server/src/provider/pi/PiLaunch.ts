@@ -334,6 +334,8 @@ export const PI_EXTENSION_ENV = {
    * (see `PiSecrets`), never the secrets themselves.
    */
   secretsFile: "THREADLINES_PI_SECRETS_FILE",
+  /** Loopback URL for live Agent Git rule checks on bash commands. */
+  gitGuardUrl: "THREADLINES_PI_GIT_GUARD_URL",
 } as const;
 
 /** The access levels the extension knows. Pi has no classifier, so no Auto. */
@@ -365,6 +367,7 @@ export function piProcessEnvironment(input: {
     readonly plan: boolean;
     readonly toolServers: ReadonlyArray<PiToolServer>;
     readonly secretsFile: string;
+    readonly gitGuardUrl?: string;
   };
   /** Only for a sign-in: the file holding the sign-in extension's nonce. */
   readonly signInSecretsFile?: string;
@@ -383,6 +386,9 @@ export function piProcessEnvironment(input: {
     env[PI_EXTENSION_ENV.plan] = input.extension.plan ? "1" : "0";
     env[PI_EXTENSION_ENV.toolServers] = JSON.stringify(input.extension.toolServers);
     env[PI_EXTENSION_ENV.secretsFile] = input.extension.secretsFile;
+    if (input.extension.gitGuardUrl) {
+      env[PI_EXTENSION_ENV.gitGuardUrl] = input.extension.gitGuardUrl;
+    }
   }
   if (input.signInSecretsFile) env[PI_EXTENSION_ENV.secretsFile] = input.signInSecretsFile;
   return env;

@@ -12,6 +12,8 @@ import type {
   PullRequestListResult,
   PullRequestListState,
   PullRequestLookupEntry,
+  PullRequestProjectReleaseTrack,
+  PullRequestReleaseChannel,
   PullRequestLookupItem,
   PullRequestMergeMethod,
   PullRequestReaction,
@@ -58,6 +60,14 @@ export type PullRequestEntry = PullRequestListEntry & {
   readonly environmentLabel: string;
 };
 
+/**
+ * A project's release tags, scoped to the environment that read them: two
+ * computers can hold the same project id, and their checkouts can disagree.
+ */
+export type PullRequestReleaseTrack = PullRequestProjectReleaseTrack & {
+  readonly environmentId: EnvironmentId;
+};
+
 /** A project the host refused to list, scoped the same way as an entry. */
 export type PullRequestProjectFailure = PullRequestListProjectError & {
   readonly environmentId: EnvironmentId;
@@ -68,7 +78,9 @@ export type PullRequestProjectFailure = PullRequestListProjectError & {
 export type PullRequestNeedsYouReason =
   | "Review required"
   | "Changes requested"
+  | "Conflicts"
   | "Checks failing"
+  | "Update branch"
   | "Approved";
 
 export type PullRequestGroupId = PullRequestInvolvement | "all";
@@ -155,6 +167,12 @@ export interface PullRequestFilters {
   readonly checks: PullRequestChecksFilter;
   /** One project, spelled {@link pullRequestProjectKey}; empty for all of them. */
   readonly project: string;
+  /**
+   * One release bucket on the Merged tab. Only read while a single tagged
+   * project's release summary is on screen, since that is the only control
+   * that sets or clears it.
+   */
+  readonly release?: PullRequestReleaseChannel;
 }
 
 export const EMPTY_PULL_REQUEST_FILTERS: PullRequestFilters = {
@@ -184,6 +202,7 @@ export interface PullRequestsSearch {
   readonly draft?: Exclude<PullRequestDraftFilter, "any">;
   readonly review?: Exclude<PullRequestReviewFilter, "any">;
   readonly checks?: Exclude<PullRequestChecksFilter, "any">;
+  readonly release?: PullRequestReleaseChannel;
   readonly sort?: Exclude<PullRequestSort, "updated">;
 }
 
@@ -200,6 +219,7 @@ export function parsePullRequestsSearch(search: Record<string, unknown>): PullRe
   const draft = search["draft"];
   const review = search["review"];
   const checks = search["checks"];
+  const release = search["release"];
   const sort = parseSort(search["sort"]);
   return {
     state: state === "merged" || state === "closed" ? state : "open",
@@ -216,6 +236,9 @@ export function parsePullRequestsSearch(search: Record<string, unknown>): PullRe
       ? { review }
       : {}),
     ...(checks === "passing" || checks === "failing" || checks === "running" ? { checks } : {}),
+    ...(release === "unreleased" || release === "prerelease" || release === "stable"
+      ? { release }
+      : {}),
     ...(sort === null ? {} : { sort }),
   };
 }
@@ -255,6 +278,7 @@ export function pullRequestFiltersFromSearch(search: PullRequestsSearch): PullRe
     review: search.review ?? "any",
     checks: search.checks ?? "any",
     project: search.project ?? "",
+    ...(search.release === undefined ? {} : { release: search.release }),
   };
 }
 
@@ -271,8 +295,41 @@ export function pullRequestFiltersToSearch(
     ...(filters.draft === "any" ? {} : { draft: filters.draft }),
     ...(filters.review === "any" ? {} : { review: filters.review }),
     ...(filters.checks === "any" ? {} : { checks: filters.checks }),
+    ...(filters.release === undefined ? {} : { release: filters.release }),
     ...(sort === "updated" ? {} : { sort }),
   };
+}
+
+/** The filters with no release bucket chosen. */
+export function withoutPullRequestReleaseFilter(filters: PullRequestFilters): PullRequestFilters {
+  if (filters.release === undefined) return filters;
+  const { release: _release, ...rest } = filters;
+  return rest;
+}
+
+/**
+ * The filters a tab carries over. A release bucket only means something on the
+ * Merged tab, so it stays behind rather than waiting in the URL to come back.
+ */
+export function pullRequestFiltersForState(
+  filters: PullRequestFilters,
+  state: PullRequestListState,
+): PullRequestFilters {
+  return state === "merged" ? filters : withoutPullRequestReleaseFilter(filters);
+}
+
+/**
+ * The filters a change in the Filters menu or the chips leaves in force. A
+ * release bucket belongs to the one project whose summary set it, so choosing
+ * another project, or all of them, lets it go.
+ */
+export function reconcilePullRequestFilters(
+  previous: PullRequestFilters,
+  next: PullRequestFilters,
+): PullRequestFilters {
+  return next.project.trim() === previous.project.trim()
+    ? next
+    : withoutPullRequestReleaseFilter(next);
 }
 
 /** A whole positive number and nothing else, which is what a segment must be. */
@@ -605,9 +662,12 @@ export function mergePullRequestListResults(input: {
   readonly entries: readonly PullRequestEntry[];
   readonly failures: readonly PullRequestProjectFailure[];
   readonly viewer: string | null;
+  /** One per project, keyed the way {@link pullRequestProjectKey} spells it. */
+  readonly releaseTracks: readonly PullRequestReleaseTrack[];
 } {
   const entries = new Map<string, PullRequestEntry>();
   const failures: PullRequestProjectFailure[] = [];
+  const releaseTracks = new Map<string, PullRequestReleaseTrack>();
   let viewer: string | null = null;
 
   for (const result of input.results) {
@@ -626,6 +686,11 @@ export function mergePullRequestListResults(input: {
         entries.set(key, scoped);
       }
     }
+    for (const track of result.data.projectReleases ?? []) {
+      const scoped = { ...track, environmentId: result.environmentId };
+      const key = pullRequestProjectKey(scoped);
+      if (!releaseTracks.has(key)) releaseTracks.set(key, scoped);
+    }
     for (const failure of result.data.errors) {
       failures.push({
         ...failure,
@@ -635,7 +700,12 @@ export function mergePullRequestListResults(input: {
     }
   }
 
-  return { entries: [...entries.values()], failures, viewer };
+  return {
+    entries: [...entries.values()],
+    failures,
+    viewer,
+    releaseTracks: [...releaseTracks.values()],
+  };
 }
 
 /**
@@ -831,9 +901,25 @@ export function isLinkToPullRequest(href: string, pullRequestUrl: string): boole
   if (link.search !== "" || link.hash !== "") {
     return false;
   }
-  return (
+  if (
     link.origin.toLowerCase() === target.origin.toLowerCase() &&
     stripTrailingSlash(link.pathname) === stripTrailingSlash(target.pathname)
+  ) {
+    return true;
+  }
+  // Azure DevOps serves the same PR at `dev.azure.com/{org}/{project}/_git/{repo}/pullrequest/{id}`,
+  // `{org}.visualstudio.com/...`, and short `/_git/{repo}` aliases. Only match bare PR links.
+  if (!/\/pullrequest\/\d+\/?$/i.test(link.pathname)) {
+    return false;
+  }
+  const parsedLink = parseChangeRequestUrl(href, { provider: "azure-devops" });
+  const parsedTarget = parseChangeRequestUrl(pullRequestUrl, { provider: "azure-devops" });
+  return (
+    parsedLink !== null &&
+    parsedTarget !== null &&
+    parsedLink.number === parsedTarget.number &&
+    parsedLink.host === parsedTarget.host &&
+    parsedLink.repository.toLowerCase() === parsedTarget.repository.toLowerCase()
   );
 }
 
@@ -890,13 +976,19 @@ export function pullRequestFromGitStatus(
     return null;
   }
   const providerKind = gitStatus.sourceControlProvider?.kind;
+  const supportedUrlProvider =
+    providerKind === "github" ||
+    providerKind === "gitlab" ||
+    providerKind === "bitbucket" ||
+    providerKind === "azure-devops" ||
+    providerKind === "gitea"
+      ? providerKind
+      : null;
   const statusHost =
     canonicalSourceControlHost(host) ??
-    (providerKind === "github" || providerKind === "gitlab"
-      ? canonicalHostFromUrl(gitStatus.pr.url)
-      : null);
+    (supportedUrlProvider !== null ? canonicalHostFromUrl(gitStatus.pr.url) : null);
   const parsed = parseChangeRequestUrl(gitStatus.pr.url, {
-    ...(providerKind === "github" || providerKind === "gitlab" ? { provider: providerKind } : {}),
+    ...(supportedUrlProvider !== null ? { provider: supportedUrlProvider } : {}),
     ...(statusHost ? { allowedHosts: new Set([statusHost]) } : {}),
   });
   const resolvedHost = parsed?.host ?? statusHost ?? canonicalHostFromUrl(gitStatus.pr.url);
@@ -945,7 +1037,13 @@ export function withPullRequestRecordOnEntry(
   if (!takesState && !takesChecks) {
     return entry;
   }
-  const { settledAt: _settledAt, checksState: _checksState, ...rest } = entry;
+  const {
+    settledAt: _settledAt,
+    checksState: _checksState,
+    mergeGate: _mergeGate,
+    needsBranchUpdate: _needsBranchUpdate,
+    ...rest
+  } = entry;
   const open = record.state === "open";
   const state = takesState ? record.state : entry.state;
   const settledAt = takesState
@@ -954,6 +1052,16 @@ export function withPullRequestRecordOnEntry(
       : (record.settledAt ?? entry.settledAt)
     : entry.settledAt;
   const checksState = takesChecks ? (record.checks?.state ?? undefined) : entry.checksState;
+  const mergeGate = takesState
+    ? open
+      ? (record.mergeGate ?? entry.mergeGate)
+      : undefined
+    : entry.mergeGate;
+  const needsBranchUpdate = takesState
+    ? open
+      ? (record.needsBranchUpdate ?? entry.needsBranchUpdate)
+      : undefined
+    : entry.needsBranchUpdate;
   return {
     ...rest,
     state,
@@ -967,6 +1075,8 @@ export function withPullRequestRecordOnEntry(
       : {}),
     ...(settledAt === undefined ? {} : { settledAt }),
     ...(checksState === undefined ? {} : { checksState }),
+    ...(mergeGate === undefined ? {} : { mergeGate }),
+    ...(needsBranchUpdate === undefined ? {} : { needsBranchUpdate }),
   };
 }
 
@@ -992,6 +1102,15 @@ export function withPullRequestRecordOnDetail(
   const open = record.state === "open";
   const isDraft = open && (record.isDraft ?? detail.isDraft);
   const autoMergeEnabled = open ? (record.autoMergeEnabled ?? detail.autoMergeEnabled) : false;
+  const mergeGate = open ? (record.mergeGate ?? detail.mergeGate) : undefined;
+  const currentNeedsBranchUpdate =
+    detail.state === "open" &&
+    (detail.mergeGate === "behind" ||
+      (detail.requiresUpToDateBranch === true && detail.baseComparison === "behind"));
+  const needsBranchUpdateMoved =
+    open &&
+    record.needsBranchUpdate !== undefined &&
+    record.needsBranchUpdate !== currentNeedsBranchUpdate;
   const checksMoved =
     record.checks !== undefined &&
     Date.parse(record.checks.observedAt) > Date.parse(detail.observedAt) &&
@@ -1001,17 +1120,21 @@ export function withPullRequestRecordOnDetail(
     record.state !== detail.state ||
     isDraft !== detail.isDraft ||
     autoMergeEnabled !== detail.autoMergeEnabled ||
+    mergeGate !== detail.mergeGate ||
+    needsBranchUpdateMoved ||
     checksMoved;
   if (!behind) {
     return { detail, behind };
   }
   const settledAt = record.settledAt ?? null;
+  const { mergeGate: _previousMergeGate, ...restDetail } = detail;
   return {
     detail: {
-      ...detail,
+      ...restDetail,
       state: record.state,
       isDraft,
       autoMergeEnabled,
+      ...(mergeGate === undefined ? {} : { mergeGate }),
       title: record.title,
       mergedAt: record.state === "merged" ? (settledAt ?? detail.mergedAt) : null,
       closedAt: open ? null : (detail.closedAt ?? settledAt),
@@ -1575,8 +1698,14 @@ export function resolveNeedsYouReason(entry: PullRequestEntry): PullRequestNeeds
   if (entry.reviewDecision === "changes-requested") {
     return "Changes requested";
   }
+  if (!entry.isDraft && entry.mergeability === "conflicting") {
+    return "Conflicts";
+  }
   if (entry.checksState === "failure") {
     return "Checks failing";
+  }
+  if (!entry.isDraft && (entry.needsBranchUpdate === true || entry.mergeGate === "behind")) {
+    return "Update branch";
   }
   if (entry.reviewDecision === "approved" && !entry.isDraft && writeAccess === "allowed") {
     return "Approved";
@@ -1686,11 +1815,21 @@ function parseNameList(value: string): readonly string[] {
 export function narrowPullRequests(
   entries: readonly PullRequestEntry[],
   filters: PullRequestFilters,
+  options?: {
+    /**
+     * Whether the release bucket applies. It does only while a single tagged
+     * project's summary is on screen: otherwise nothing visible would say why
+     * rows were missing, or offer a way to bring them back.
+     */
+    readonly applyRelease?: boolean;
+  },
 ): readonly PullRequestEntry[] {
   const author = filters.author.trim().toLowerCase();
   const included = parseNameList(filters.labels);
   const project = filters.project.trim();
+  const release = options?.applyRelease === true ? filters.release : undefined;
   if (
+    release === undefined &&
     filters.involvement === "all" &&
     author.length === 0 &&
     included.length === 0 &&
@@ -1734,6 +1873,7 @@ export function narrowPullRequests(
     if (filters.checks === "passing" && entry.checksState !== "success") return false;
     if (filters.checks === "failing" && entry.checksState !== "failure") return false;
     if (filters.checks === "running" && entry.checksState !== "pending") return false;
+    if (release !== undefined && entry.release?.channel !== release) return false;
     return true;
   });
 }
@@ -1755,12 +1895,14 @@ function entrySize(entry: PullRequestEntry): number {
  * approved and green is the next thing to merge.
  */
 function readinessRank(entry: PullRequestEntry): number {
-  if (entry.state !== "open") return 7;
-  if (entry.isDraft) return 6;
-  if (entry.mergeability === "conflicting") return 5;
-  if (entry.checksState === "failure") return 4;
-  if (entry.reviewDecision === "changes-requested") return 3;
-  if (entry.checksState === "pending") return 2;
+  if (entry.state !== "open") return 9;
+  if (entry.isDraft) return 8;
+  if (entry.mergeability === "conflicting") return 7;
+  if (entry.checksState === "failure") return 6;
+  if (entry.reviewDecision === "changes-requested") return 5;
+  if (entry.needsBranchUpdate === true || entry.mergeGate === "behind") return 4;
+  if (entry.checksState === "pending") return 3;
+  if (entry.mergeGate === "blocked") return 2;
   if (entry.reviewDecision === "approved" && entry.checksState === "success") return 0;
   return 1;
 }
@@ -1926,6 +2068,54 @@ export function pullRequestLabelColor(color: string | null | undefined): string 
 export function pullRequestConflictLabel(entry: PullRequestEntry): string | null {
   return entry.state === "open" && !entry.isDraft && entry.mergeability === "conflicting"
     ? `Conflicts with ${entry.baseBranch}`
+    : null;
+}
+
+/**
+ * The words for an open non-draft row whose branch must be brought up to date
+ * with its base before the host will merge it, or null otherwise.
+ */
+export function pullRequestNeedsBranchUpdateLabel(
+  entry: Pick<
+    PullRequestEntry,
+    "state" | "isDraft" | "mergeability" | "mergeGate" | "needsBranchUpdate"
+  >,
+): string | null {
+  return entry.state === "open" &&
+    !entry.isDraft &&
+    entry.mergeability !== "conflicting" &&
+    (entry.needsBranchUpdate === true || entry.mergeGate === "behind")
+    ? "Update branch"
+    : null;
+}
+
+/**
+ * Quiet indicator for a row blocked by branch rules when no other row icon
+ * (conflicts, failing/running checks, review needed, or branch update) already
+ * explains why it cannot merge.
+ */
+export function pullRequestBlockedLabel(
+  entry: Pick<
+    PullRequestEntry,
+    | "state"
+    | "isDraft"
+    | "mergeability"
+    | "mergeGate"
+    | "needsBranchUpdate"
+    | "checksState"
+    | "reviewDecision"
+  >,
+): string | null {
+  return entry.state === "open" &&
+    !entry.isDraft &&
+    entry.mergeability !== "conflicting" &&
+    entry.needsBranchUpdate !== true &&
+    entry.mergeGate === "blocked" &&
+    entry.checksState !== "failure" &&
+    entry.checksState !== "pending" &&
+    entry.reviewDecision !== "changes-requested" &&
+    entry.reviewDecision !== "review-required"
+    ? "Blocked"
     : null;
 }
 
@@ -2165,9 +2355,11 @@ export interface PullRequestChecksSummary {
   readonly total: number;
   readonly failing: number;
   readonly pending: number;
+  /** Required checks that have not reported yet (a subset of `pending`). */
+  readonly expected: number;
   readonly passing: number;
   readonly skipped: number;
-  /** Failures first, then whatever is still running: the rows worth listing on their own. */
+  /** Failures first, then running, then expected required checks: the rows worth listing on their own. */
   readonly attention: readonly PullRequestCheck[];
   readonly state: "failure" | "pending" | "success" | "none";
 }
@@ -2175,7 +2367,7 @@ export interface PullRequestChecksSummary {
 /**
  * Collapses a check list to its counts. A run with sixteen green checks is one
  * line; a run with one red one is that row and one line. The summary mirrors
- * the list decoder's rollup rule: any failure outranks running, running
+ * the list decoder's rollup rule: any failure outranks running/expected, which
  * outranks passing.
  */
 export function summarizePullRequestChecks(
@@ -2183,6 +2375,7 @@ export function summarizePullRequestChecks(
 ): PullRequestChecksSummary {
   let failing = 0;
   let pending = 0;
+  let expected = 0;
   let passing = 0;
   let skipped = 0;
   for (const check of checks) {
@@ -2192,6 +2385,9 @@ export function summarizePullRequestChecks(
         break;
       case "pending":
         pending += 1;
+        if (check.expected === true) {
+          expected += 1;
+        }
         break;
       case "success":
         passing += 1;
@@ -2203,12 +2399,14 @@ export function summarizePullRequestChecks(
   }
   const attention = [
     ...checks.filter((check) => check.status === "failure"),
-    ...checks.filter((check) => check.status === "pending"),
+    ...checks.filter((check) => check.status === "pending" && check.expected !== true),
+    ...checks.filter((check) => check.status === "pending" && check.expected === true),
   ];
   return {
     total: checks.length,
     failing,
     pending,
+    expected,
     passing,
     skipped,
     attention,
@@ -2217,11 +2415,13 @@ export function summarizePullRequestChecks(
   };
 }
 
-/** "2 failing, 3 running, 11 passed" and so on; only the non-zero parts. */
+/** "2 failing, 3 running, 1 expected, 11 passed" and so on; only the non-zero parts. */
 export function formatPullRequestChecksSummary(summary: PullRequestChecksSummary): string {
+  const running = summary.pending - summary.expected;
   const parts = [
     summary.failing > 0 ? `${summary.failing} failing` : null,
-    summary.pending > 0 ? `${summary.pending} running` : null,
+    running > 0 ? `${running} running` : null,
+    summary.expected > 0 ? `${summary.expected} expected` : null,
     summary.passing > 0 ? `${summary.passing} passed` : null,
     summary.skipped > 0 ? `${summary.skipped} skipped` : null,
   ].filter((part) => part !== null);
@@ -2231,8 +2431,8 @@ export function formatPullRequestChecksSummary(summary: PullRequestChecksSummary
 /**
  * The check rollup in one phrase, for the header's tab strip: what is wrong if
  * anything is, and otherwise how far along the run is. Failures outrank running
- * the way the glyph beside it does, and skipped checks count towards the total
- * without ever being the thing the phrase is about.
+ * and expected checks the way the glyph beside it does, and skipped checks
+ * count towards the total without ever being the thing the phrase is about.
  */
 export function formatPullRequestChecksHeadline(summary: PullRequestChecksSummary): string {
   if (summary.total === 0) {
@@ -2241,8 +2441,12 @@ export function formatPullRequestChecksHeadline(summary: PullRequestChecksSummar
   if (summary.failing > 0) {
     return `${summary.failing} of ${summary.total} failing`;
   }
-  if (summary.pending > 0) {
-    return `${summary.pending} of ${summary.total} running`;
+  const running = summary.pending - summary.expected;
+  if (running > 0) {
+    return `${running} of ${summary.total} running`;
+  }
+  if (summary.expected > 0) {
+    return `${summary.expected} of ${summary.total} expected`;
   }
   return summary.passing === summary.total
     ? "All checks passed"
@@ -2290,7 +2494,19 @@ export function resolveDefaultMergeMethod(
  */
 export function resolvePullRequestMergeBlock(
   detail: Pick<PullRequestDetail, "mergeability" | "isDraft"> &
-    Partial<Pick<PullRequestDetail, "mergeGate" | "checks" | "reviewDecision">>,
+    Partial<
+      Pick<
+        PullRequestDetail,
+        | "mergeGate"
+        | "checks"
+        | "reviewDecision"
+        | "baseComparison"
+        | "requiresUpToDateBranch"
+        | "requiresConversationResolution"
+        | "unresolvedThreadCount"
+      >
+    >,
+  options?: { readonly unresolvedThreadCount?: number },
 ): string | null {
   if (detail.isDraft) {
     return "Mark as ready first";
@@ -2302,14 +2518,27 @@ export function resolvePullRequestMergeBlock(
     return "Update the branch first";
   }
   if (detail.mergeGate === "blocked") {
-    // The host does not say which rule refused, so this reads the most likely
-    // one off what it did say: running checks, then failed ones, then reviews.
-    const { pending, failing } = summarizePullRequestChecks(detail.checks ?? []);
-    if (pending > 0) {
-      return pending === 1 ? "Waiting on 1 check" : `Waiting on ${pending} checks`;
+    const summary = summarizePullRequestChecks(detail.checks ?? []);
+    const running = summary.pending - summary.expected;
+    if (running > 0) {
+      return running === 1 ? "Waiting on 1 check" : `Waiting on ${running} checks`;
     }
-    if (failing > 0) {
-      return failing === 1 ? "A check failed" : "Checks failed";
+    if (summary.failing > 0) {
+      return summary.failing === 1 ? "A check failed" : "Checks failed";
+    }
+    if (detail.requiresUpToDateBranch === true && detail.baseComparison === "behind") {
+      return "Update the branch first";
+    }
+    if (summary.expected > 0) {
+      return summary.expected === 1
+        ? "Waiting on 1 required check"
+        : `Waiting on ${summary.expected} required checks`;
+    }
+    const unresolved = options?.unresolvedThreadCount ?? detail.unresolvedThreadCount ?? 0;
+    if (detail.requiresConversationResolution === true && unresolved > 0) {
+      return unresolved === 1
+        ? "Resolve 1 review conversation first"
+        : `Resolve ${unresolved} review conversations first`;
     }
     if (
       detail.reviewDecision === "review-required" ||
@@ -2822,9 +3051,10 @@ export function groupTimelineRows(
  * host could not say. The line sits under the meta with the update control.
  */
 export function formatPullRequestBaseFreshness(
-  detail: Pick<PullRequestDetail, "baseComparison" | "behindBy" | "baseBranch">,
+  detail: Pick<PullRequestDetail, "baseComparison" | "behindBy" | "baseBranch"> &
+    Partial<Pick<PullRequestDetail, "mergeGate">>,
 ): string | null {
-  if (detail.baseComparison !== "behind") {
+  if (detail.baseComparison !== "behind" && detail.mergeGate !== "behind") {
     return null;
   }
   // A host that will not say how far behind gets the bare fact rather than a
@@ -2841,9 +3071,10 @@ export function formatPullRequestBaseFreshness(
  * base, so this says only how far behind it the branch is.
  */
 export function formatPullRequestBehindLabel(
-  detail: Pick<PullRequestDetail, "baseComparison" | "behindBy">,
+  detail: Pick<PullRequestDetail, "baseComparison" | "behindBy"> &
+    Partial<Pick<PullRequestDetail, "mergeGate">>,
 ): string | null {
-  if (detail.baseComparison !== "behind") {
+  if (detail.baseComparison !== "behind" && detail.mergeGate !== "behind") {
     return null;
   }
   return detail.behindBy === null || detail.behindBy <= 0

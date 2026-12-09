@@ -39,16 +39,19 @@ import { RelativeTimeLabel } from "../RelativeTimeLabel";
 export function PendingReviewCommentCard({
   comment,
   rangeLabel,
+  disabled = false,
   onEdit,
   onRemove,
 }: {
   readonly comment: PendingReviewComment;
   readonly rangeLabel: string;
+  readonly disabled?: boolean;
   readonly onEdit: (body: string) => void;
   readonly onRemove: () => void;
 }) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(comment.body);
+  const isEditing = editing && !disabled;
 
   return (
     <DiffCommentAnnotation
@@ -60,13 +63,14 @@ export function PendingReviewCommentCard({
         </>
       }
       actions={
-        editing ? null : (
+        isEditing ? null : (
           <>
             <Button
               variant="ghost"
               size="icon-xs"
               tooltip="Edit"
               aria-label="Edit this comment"
+              disabled={disabled}
               onClick={() => {
                 setDraft(comment.body);
                 setEditing(true);
@@ -79,6 +83,7 @@ export function PendingReviewCommentCard({
               size="icon-xs"
               tooltip="Discard"
               aria-label="Discard this comment"
+              disabled={disabled}
               onClick={onRemove}
             >
               <Trash2Icon />
@@ -87,7 +92,7 @@ export function PendingReviewCommentCard({
         )
       }
     >
-      {editing ? (
+      {isEditing ? (
         <div className="mt-1.5">
           <Textarea
             autoFocus
@@ -266,7 +271,7 @@ export function ReviewThreadCard({
                   <span className="shrink-0 font-mono text-[11px] tabular-nums">
                     <RelativeTimeLabel at={comment.createdAt} />
                   </span>
-                  {capabilities.edit.comment &&
+                  {(capabilities.edit.reviewComment ?? capabilities.edit.comment) &&
                   comment.viewerIsAuthor &&
                   editingId !== comment.id ? (
                     <Button

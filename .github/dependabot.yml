@@ -60,25 +60,35 @@ updates:
         update-types: ["version-update:semver-major"]
     groups:
       # lexical and its @lexical/* packages ship in lockstep: bumping
-      # @lexical/react alone breaks typecheck against the core (PR #85). One
-      # group for every update type, majors too, listed first so it wins.
+      # @lexical/react alone breaks typecheck against the core (PR #85).
+      # Broad dependency-type groups below explicitly exclude both patterns
+      # because Dependabot still split lexical (#1263) and @lexical/react
+      # (#1265) across two PRs when relying on group order alone.
       lexical:
         patterns:
           - "lexical"
           - "@lexical/*"
       production-dependencies:
         dependency-type: production
+        exclude-patterns:
+          - "lexical"
+          - "@lexical/*"
         update-types:
           - minor
           - patch
       development-dependencies:
         dependency-type: development
+        exclude-patterns:
+          - "lexical"
+          - "@lexical/*"
         update-types:
           - minor
           - patch
 
   - package-ecosystem: github-actions
-    directory: /
+    directories:
+      - "/"
+      - "/.github/actions/*"
     schedule:
       interval: weekly
       day: monday
@@ -86,6 +96,11 @@ updates:
       timezone: America/New_York
     open-pull-requests-limit: 5
     groups:
+      # Keep actions/cache, actions/cache/restore, and actions/cache/save pinned
+      # to the same commit across workflows and composite actions.
+      actions-cache:
+        patterns:
+          - "actions/cache*"
       # CodeQL rejects a workflow whose init and analyze steps are on different
       # versions, so bump every github/codeql-action step together.
       codeql-action:

@@ -72,6 +72,34 @@ export const AZURE_DEVOPS_PR_TEMPLATE_DIRECTORIES: ReadonlyArray<string> = [
   "PULL_REQUEST_TEMPLATE",
 ];
 
+/** Exact Gitea and Forgejo pull request template paths, most specific first. */
+export const GITEA_PR_TEMPLATE_PATHS: ReadonlyArray<string> = [
+  ".gitea/pull_request_template.md",
+  ".gitea/PULL_REQUEST_TEMPLATE.md",
+  ".forgejo/pull_request_template.md",
+  ".forgejo/PULL_REQUEST_TEMPLATE.md",
+  ".github/pull_request_template.md",
+  ".github/PULL_REQUEST_TEMPLATE.md",
+  "pull_request_template.md",
+  "PULL_REQUEST_TEMPLATE.md",
+  "docs/pull_request_template.md",
+  "docs/PULL_REQUEST_TEMPLATE.md",
+];
+
+/** Gitea and Forgejo directories that may hold multiple template variants. */
+export const GITEA_PR_TEMPLATE_DIRECTORIES: ReadonlyArray<string> = [
+  ".gitea/PULL_REQUEST_TEMPLATE",
+  ".gitea/pull_request_template",
+  ".forgejo/PULL_REQUEST_TEMPLATE",
+  ".forgejo/pull_request_template",
+  ".github/PULL_REQUEST_TEMPLATE",
+  ".github/pull_request_template",
+  "PULL_REQUEST_TEMPLATE",
+  "pull_request_template",
+  "docs/PULL_REQUEST_TEMPLATE",
+  "docs/pull_request_template",
+];
+
 /** Cap on the tree listing. A repository that needs more than this to list a
  *  handful of known paths is not one we want to keep parsing. */
 const TREE_LISTING_MAX_OUTPUT_BYTES = 100_000;
@@ -117,6 +145,11 @@ function templateRulesForProvider(
       return {
         defaultPaths: AZURE_DEVOPS_PR_TEMPLATE_PATHS,
         directories: AZURE_DEVOPS_PR_TEMPLATE_DIRECTORIES,
+      };
+    case "gitea":
+      return {
+        defaultPaths: GITEA_PR_TEMPLATE_PATHS,
+        directories: GITEA_PR_TEMPLATE_DIRECTORIES,
       };
     case "bitbucket":
     case "unknown":

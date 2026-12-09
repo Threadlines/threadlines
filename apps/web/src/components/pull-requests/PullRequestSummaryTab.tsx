@@ -33,6 +33,7 @@ import {
 import { useCallback, useMemo, useRef, useState, type ReactNode } from "react";
 
 import {
+  pullRequestActionMutationOptions,
   pullRequestCommentMutationOptions,
   pullRequestCommentUpdateMutationOptions,
   pullRequestReviewMutationOptions,
@@ -48,6 +49,7 @@ import { TooltipWrapper } from "../ui/tooltip";
 import { PullRequestMarkdownEditor } from "./PullRequestMarkdownEditor";
 import { PullRequestReactionBar } from "./PullRequestReactions";
 import { PullRequestReviewerPicker } from "./PullRequestReviewerPicker";
+import { pullRequestReviewKey, usePullRequestReviewStore } from "./pullRequestReviewStore";
 import {
   CHECK_TONES,
   MetaSeparator,
@@ -57,6 +59,7 @@ import {
   SECTION_LABEL_CLASS,
   TEXT_BUTTON_CLASS,
   TextChoice,
+  pullRequestHostName,
   scrollPullRequestSummaryTo,
 } from "./pullRequestPresentation";
 import { formatPullRequestChecksSummary, summarizePullRequestChecks } from "./pullRequests.logic";
@@ -73,6 +76,8 @@ export function PullRequestSummaryTab({
   activityPending,
   activityError,
   onRetryActivity,
+  unresolvedThreadCount,
+  onOpenCodeTab,
   onSendToThread,
   onFixCheck,
 }: {
@@ -83,6 +88,8 @@ export function PullRequestSummaryTab({
   readonly activityPending: boolean;
   readonly activityError: boolean;
   readonly onRetryActivity: () => void;
+  readonly unresolvedThreadCount?: number;
+  readonly onOpenCodeTab?: () => void;
   /** Absent when a hand-off has nowhere to land, which hides the action. */
   readonly onSendToThread?: (comment: PullRequestComment) => void;
   /** Hands a failing check to an agent. Absent for the same reason. */
@@ -93,6 +100,10 @@ export function PullRequestSummaryTab({
   const scrollToConversation = useCallback(() => {
     scrollPullRequestSummaryTo(conversation.current);
   }, []);
+  const showUnresolvedCount = unresolvedThreadCount !== undefined && unresolvedThreadCount > 0;
+  const unresolvedCountLabel = showUnresolvedCount
+    ? `${unresolvedThreadCount}${detail.unresolvedThreadCountIncomplete ? "+" : ""} unresolved`
+    : null;
 
   return (
     <div className="h-full min-h-0 overflow-y-auto" data-pull-request-summary-scroll>
@@ -146,13 +157,45 @@ export function PullRequestSummaryTab({
           ) : (
             <button
               type="button"
-              className={cn(TEXT_BUTTON_CLASS, "min-w-0 text-left")}
+              className={cn(TEXT_BUTTON_CLASS, "min-w-0 text-left tabular-nums")}
               data-testid="pull-request-comment-count"
               onClick={scrollToConversation}
             >
               {pluralize(comments.length, "comment")}
             </button>
           )}
+          {unresolvedCountLabel ? (
+            <>
+              <MetaSeparator />
+              {onOpenCodeTab ? (
+                <button
+                  type="button"
+                  className={cn(
+                    TEXT_BUTTON_CLASS,
+                    "shrink-0 tabular-nums",
+                    detail.requiresConversationResolution === true &&
+                      "font-medium text-warning-foreground hover:text-warning-foreground",
+                  )}
+                  data-testid="pull-request-unresolved-threads"
+                  onClick={onOpenCodeTab}
+                >
+                  {unresolvedCountLabel}
+                </button>
+              ) : (
+                <span
+                  className={cn(
+                    "shrink-0 tabular-nums",
+                    detail.requiresConversationResolution === true
+                      ? "font-medium text-warning-foreground"
+                      : "text-muted-foreground",
+                  )}
+                  data-testid="pull-request-unresolved-threads"
+                >
+                  {unresolvedCountLabel}
+                </span>
+              )}
+            </>
+          ) : null}
         </PullRequestMetaRow>
       </section>
 
@@ -164,10 +207,31 @@ export function PullRequestSummaryTab({
       />
 
       <div className="px-4 pb-4">
-        <PullRequestChecksSection checks={detail.checks} {...(onFixCheck ? { onFixCheck } : {})} />
+        <PullRequestChecksSection
+          environmentId={environmentId}
+          reference={reference}
+          detail={detail}
+          {...(onFixCheck ? { onFixCheck } : {})}
+        />
 
         <section className="mt-6" ref={conversation}>
           <h3 className={SECTION_LABEL_CLASS}>Comments · {comments?.length ?? 0}</h3>
+          {activity?.truncated === true ? (
+            <p
+              className="mb-2 text-xs text-muted-foreground"
+              data-testid="pull-request-activity-truncated"
+            >
+              Some comments or review conversations could not be loaded.{" "}
+              <button
+                type="button"
+                className={TEXT_BUTTON_CLASS}
+                onClick={() => openExternalUrl(detail.url)}
+              >
+                Open on {pullRequestHostName(detail.provider)}
+              </button>{" "}
+              for the full thread.
+            </p>
+          ) : null}
           {activityError ? (
             <p className="flex items-center gap-2 text-xs text-muted-foreground/60">
               The conversation could not be read.
@@ -400,14 +464,32 @@ function PullRequestDescription({
  * anything runs the detail query polls, so the rows update on their own.
  */
 function PullRequestChecksSection({
-  checks,
+  environmentId,
+  reference,
+  detail,
   onFixCheck,
 }: {
-  readonly checks: readonly PullRequestCheck[];
+  readonly environmentId: EnvironmentId;
+  readonly reference: PullRequestRef;
+  readonly detail: PullRequestDetail;
   readonly onFixCheck?: (check: PullRequestCheck) => void;
 }) {
+  const queryClient = useQueryClient();
   const [showAll, setShowAll] = useState(false);
+  const checks = detail.checks;
   const summary = useMemo(() => summarizePullRequestChecks(checks), [checks]);
+  const rerunMutation = useMutation(
+    pullRequestActionMutationOptions({ environmentId, reference, queryClient }),
+  );
+  const canRerunFailed =
+    detail.state === "open" &&
+    detail.capabilities.actions.includes("rerun-failed-checks") &&
+    canAttemptPullRequestWrite(detail.viewer) &&
+    checks.some((check) => check.status === "failure" && check.rerunnable === true);
+  const queueRemoval =
+    detail.mergeQueue && detail.mergeQueue.position === null
+      ? (detail.mergeQueue.removal ?? null)
+      : null;
   const tone =
     summary.state === "none"
       ? null
@@ -428,6 +510,20 @@ function PullRequestChecksSection({
         <span className="min-w-0 flex-1 truncate text-muted-foreground/70">
           {formatPullRequestChecksSummary(summary)}
         </span>
+        {canRerunFailed ? (
+          <button
+            type="button"
+            disabled={rerunMutation.isPending}
+            className={cn(
+              TEXT_BUTTON_CLASS,
+              "shrink-0 text-xs disabled:cursor-default disabled:opacity-60",
+            )}
+            data-testid="pull-request-rerun-failed-checks"
+            onClick={() => rerunMutation.mutate({ action: "rerun-failed-checks" })}
+          >
+            {rerunMutation.isPending ? "Re-running…" : "Re-run failed"}
+          </button>
+        ) : null}
         {summary.total > summary.attention.length ? (
           <button
             type="button"
@@ -439,15 +535,43 @@ function PullRequestChecksSection({
           </button>
         ) : null}
       </div>
+      {rerunMutation.isError ? (
+        <p role="alert" className="mt-1 break-words text-xs text-destructive">
+          {rerunMutation.error instanceof Error && rerunMutation.error.message.trim().length > 0
+            ? rerunMutation.error.message
+            : "Failed checks could not be re-run."}
+        </p>
+      ) : null}
       {rows.length > 0 ? (
         <div className="mt-1 flex flex-col divide-y divide-border/50">
-          {rows.map((check) => (
+          {rows.map((check, index) => (
             <PullRequestCheckRow
-              key={check.name}
+              key={check.id ?? `${check.name}:${check.url ?? index}`}
               check={check}
               {...(onFixCheck ? { onFixCheck } : {})}
             />
           ))}
+        </div>
+      ) : null}
+      {queueRemoval ? (
+        <div
+          className="mt-3 border-t border-border/50 pt-2.5"
+          data-testid="pull-request-merge-queue-failure"
+        >
+          <p className="text-xs font-medium text-destructive">
+            Removed from merge queue after checks failed
+          </p>
+          {queueRemoval.failedChecks.length > 0 ? (
+            <div className="mt-1 flex flex-col divide-y divide-border/50">
+              {queueRemoval.failedChecks.map((check, index) => (
+                <PullRequestCheckRow
+                  key={check.id ?? `queue:${check.name}:${check.url ?? index}`}
+                  check={check}
+                  {...(onFixCheck ? { onFixCheck } : {})}
+                />
+              ))}
+            </div>
+          ) : null}
         </div>
       ) : null}
     </section>
@@ -466,9 +590,14 @@ function PullRequestCheckRow({
     <div className="group/pr-check flex min-w-0 items-center gap-2 py-1.5 text-xs">
       <span className={cn("shrink-0", tone.className)}>
         <tone.Icon aria-hidden className="size-3.5" />
-        <span className="sr-only">{check.status}</span>
+        <span className="sr-only">{check.expected ? "expected" : check.status}</span>
       </span>
       <span className="min-w-0 max-w-[60%] truncate text-foreground/85">{check.name}</span>
+      {check.required ? (
+        <span className="shrink-0 select-none font-mono text-[11px] text-muted-foreground">
+          Required
+        </span>
+      ) : null}
       {check.description ? (
         <span className="min-w-0 flex-1 truncate text-muted-foreground/55">
           {check.description}
@@ -616,7 +745,10 @@ function PullRequestCommentRow({
       <PullRequestReactionBar
         className="mt-1.5"
         reactions={comment.reactions}
-        canReact={detail.capabilities.reactions}
+        canReact={
+          detail.capabilities.reactions &&
+          !(detail.provider === "gitea" && comment.kind === "review")
+        }
         subjectId={comment.id}
         environmentId={environmentId}
         reference={reference}
@@ -656,8 +788,17 @@ function PullRequestCommentComposer({
   readonly canReview: boolean;
 }) {
   const queryClient = useQueryClient();
-  const [body, setBody] = useState("");
-  const [verdict, setVerdict] = useState<PullRequestReviewVerdict>("comment");
+  const reviewKey = pullRequestReviewKey(environmentId, reference);
+  const body = usePullRequestReviewStore((store) => store.commentDrafts[reviewKey] ?? "");
+  const verdict = usePullRequestReviewStore(
+    (store) => store.commentVerdicts[reviewKey] ?? "comment",
+  );
+  const storePending = usePullRequestReviewStore(
+    (store) => (store.commentSubmittingCounts[reviewKey] ?? 0) > 0,
+  );
+  const storeError = usePullRequestReviewStore((store) => store.commentErrors[reviewKey] ?? null);
+  const setCommentDraft = usePullRequestReviewStore((store) => store.setCommentDraft);
+  const setCommentVerdict = usePullRequestReviewStore((store) => store.setCommentVerdict);
   const comment = useMutation(
     pullRequestCommentMutationOptions({ environmentId, reference, queryClient }),
   );
@@ -673,26 +814,34 @@ function PullRequestCommentComposer({
     ...(canReview ? capabilities.review.verdicts.filter((entry) => entry !== "comment") : []),
   ];
   const effectiveVerdict = options.includes(verdict) ? verdict : (options[0] ?? "comment");
-  const isPending = comment.isPending || review.isPending;
+  const isPending = comment.isPending || review.isPending || storePending;
   const canSubmit = !isPending && (effectiveVerdict === "approve" || body.trim().length > 0);
   const submit = useCallback(() => {
     if (isPending) return;
     const trimmed = body.trim();
     if (effectiveVerdict !== "approve" && trimmed.length === 0) return;
-    // Clearing on this call rather than in the shared options: the box belongs
-    // to this composer, the invalidation belongs to everyone.
-    const onSuccess = () => {
-      setBody("");
-      setVerdict("comment");
-    };
     if (effectiveVerdict === "comment") {
-      comment.mutate(trimmed, { onSuccess });
+      comment.mutate(trimmed);
       return;
     }
-    review.mutate({ verdict: effectiveVerdict, body: trimmed }, { onSuccess });
+    review.mutate({
+      verdict: effectiveVerdict,
+      body: trimmed,
+      commentDraftCleanup: { submittedTrimmedBody: trimmed },
+    });
   }, [body, comment, effectiveVerdict, isPending, review]);
 
-  const failure = comment.isError ? comment.error : review.isError ? review.error : null;
+  const failure =
+    storeError ??
+    (comment.isError
+      ? comment.error instanceof Error && comment.error.message.trim().length > 0
+        ? comment.error.message
+        : "That could not be posted."
+      : review.isError
+        ? review.error instanceof Error && review.error.message.trim().length > 0
+          ? review.error.message
+          : "That could not be posted."
+        : null);
 
   // Nothing to write with: this host takes neither a comment nor a verdict.
   if (options.length === 0) {
@@ -707,7 +856,7 @@ function PullRequestCommentComposer({
           label="Review verdict"
           value={effectiveVerdict}
           options={options.map((entry) => ({ value: entry, label: VERDICT_WORDS[entry] }))}
-          onChange={setVerdict}
+          onChange={(next) => setCommentVerdict(reviewKey, next)}
           testIdPrefix="pull-request-verdict"
         />
       ) : null}
@@ -715,10 +864,11 @@ function PullRequestCommentComposer({
         rows={3}
         value={body}
         maxLength={PULL_REQUEST_COMMENT_MAX_LENGTH}
+        disabled={isPending}
         placeholder={VERDICT_PLACEHOLDERS[effectiveVerdict]}
         aria-label={VERDICT_WORDS[effectiveVerdict]}
         data-testid="pull-request-comment-input"
-        onChange={(event) => setBody(event.target.value)}
+        onChange={(event) => setCommentDraft(reviewKey, event.target.value)}
         onKeyDown={(event) => {
           if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
             event.preventDefault();
@@ -728,11 +878,7 @@ function PullRequestCommentComposer({
       />
       <div className="mt-2 flex items-center justify-end gap-2">
         {failure ? (
-          <span className="min-w-0 flex-1 break-words text-xs text-destructive">
-            {failure instanceof Error && failure.message.trim().length > 0
-              ? failure.message
-              : "That could not be posted."}
-          </span>
+          <span className="min-w-0 flex-1 break-words text-xs text-destructive">{failure}</span>
         ) : null}
         <Button
           size="xs"

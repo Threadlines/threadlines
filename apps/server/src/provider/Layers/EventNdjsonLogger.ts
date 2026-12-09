@@ -22,7 +22,7 @@ import * as SynchronizedRef from "effect/SynchronizedRef";
 import { toSafeThreadAttachmentSegment } from "../../attachmentStore.ts";
 
 const DEFAULT_MAX_BYTES = 10 * 1024 * 1024;
-const DEFAULT_MAX_FILES = 10;
+const DEFAULT_MAX_FILES = 4;
 const DEFAULT_BATCH_WINDOW_MS = 200;
 const MAX_RETRY_DELAY_MS = 30_000;
 const FLUSH_BUFFER_THRESHOLD = 32;
@@ -30,9 +30,45 @@ const DEFAULT_MAX_BUFFERED_BYTES = 1024 * 1024;
 const GLOBAL_THREAD_SEGMENT = "_global";
 const LOG_SCOPE = "provider-observability";
 const DEFAULT_LOG_CLEANUP_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1_000;
-const DEFAULT_LOG_CLEANUP_MAX_TOTAL_BYTES = 1024 * 1024 * 1024;
+const DEFAULT_LOG_CLEANUP_MAX_TOTAL_BYTES = 512 * 1024 * 1024;
 const DEFAULT_LOG_CLEANUP_PROTECT_RECENT_MS = 24 * 60 * 60 * 1_000;
 const PROVIDER_LOG_FILE_NAME_PATTERN = /\.log(?:\.\d+)?$/;
+const ACTIVE_LOG_FILE_NAME_PATTERN = /^(.+)\.log$/;
+const ROTATED_LOG_FILE_NAME_PATTERN = /\.log\.(\d+)$/;
+const BASE64_REDACTION_MIN_PAYLOAD_CHARS = 4_096;
+const DATA_URL_BASE64_MARKER = ";base64,";
+const DATA_URL_SCHEME = "data:";
+const SLASH_CHAR_CODE = "/".charCodeAt(0);
+const SEMICOLON_CHAR_CODE = ";".charCodeAt(0);
+const BACKSLASH_CHAR_CODE = "\\".charCodeAt(0);
+const ASCII_ALNUM = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+
+function makeAsciiCharTable(chars: string): Uint8Array {
+  const table = new Uint8Array(128);
+  for (let index = 0; index < chars.length; index += 1) {
+    table[chars.charCodeAt(index)] = 1;
+  }
+  return table;
+}
+
+const BASE64_CHAR_TABLE = makeAsciiCharTable(`${ASCII_ALNUM}+/=_-`);
+const MIME_TOKEN_CHAR_TABLE = makeAsciiCharTable(`${ASCII_ALNUM}.+-`);
+const MIME_PARAM_CHAR_TABLE = makeAsciiCharTable(`${ASCII_ALNUM}.=+-`);
+const MIME_SCAN_CHAR_TABLE = makeAsciiCharTable(`${ASCII_ALNUM}.=+-/;`);
+
+const BASE64_JSON_FIELD_DELIMITERS: ReadonlyArray<{
+  readonly prefix: string;
+  readonly closing: string;
+}> = [
+  { prefix: '"data":"', closing: '"' },
+  { prefix: '\\"data\\":\\"', closing: '\\"' },
+  { prefix: '"base64Data":"', closing: '"' },
+  { prefix: '\\"base64Data\\":\\"', closing: '\\"' },
+  { prefix: '"b64_json":"', closing: '"' },
+  { prefix: '\\"b64_json\\":\\"', closing: '\\"' },
+  { prefix: '"result":"', closing: '"' },
+  { prefix: '\\"result\\":\\"', closing: '\\"' },
+];
 
 export type EventNdjsonStream = "native" | "canonical" | "orchestration";
 
@@ -52,8 +88,10 @@ export interface EventNdjsonLogger {
   readonly filePath: string;
   /** False when records tagged `streamFragment: true` are discarded without writing. */
   readonly keepsStreamFragments?: boolean;
-  /** True when this logger currently holds an open writer for `filePath` (or its rotations). */
+  /** True when this logger currently holds an open writer for the active base file `filePath`. */
   readonly hasActivePath?: (filePath: string) => boolean;
+  /** Closes and removes thread writers that have had no activity for at least `maxIdleMs`. */
+  readonly evictIdleWriters?: (maxIdleMs: number, nowMs?: number) => Effect.Effect<number>;
   write: (
     event: unknown,
     threadId: ThreadId | null,
@@ -97,7 +135,9 @@ export interface ProviderEventLogCleanupResult {
 }
 
 interface ThreadWriter {
-  writeMessage: (message: string) => Effect.Effect<void>;
+  writeMessage: (message: string) => Effect.Effect<boolean>;
+  isIdle: (cutoffMs: number) => boolean;
+  markClosed: () => void;
   close: () => Effect.Effect<void>;
 }
 
@@ -142,6 +182,172 @@ function isFileNotFoundError(error: unknown): boolean {
 
 function isProviderLogFileName(fileName: string): boolean {
   return PROVIDER_LOG_FILE_NAME_PATTERN.test(fileName);
+}
+
+function getLogRotationIndex(filePath: string): number {
+  const match = ROTATED_LOG_FILE_NAME_PATTERN.exec(path.basename(filePath));
+  if (!match?.[1]) {
+    return 0;
+  }
+  const index = Number.parseInt(match[1], 10);
+  return Number.isFinite(index) && index > 0 ? index : 0;
+}
+
+function isInCharTable(table: Uint8Array, charCode: number): boolean {
+  return charCode < 128 && table[charCode] === 1;
+}
+
+function isValidDataUrlMimeType(line: string, start: number, end: number): boolean {
+  if (start === end) {
+    return true;
+  }
+  let index = start;
+  const typeStart = index;
+  while (index < end && isInCharTable(MIME_TOKEN_CHAR_TABLE, line.charCodeAt(index))) {
+    index += 1;
+  }
+  if (index === typeStart || index >= end || line.charCodeAt(index) !== SLASH_CHAR_CODE) {
+    return false;
+  }
+  index += 1;
+  const subtypeStart = index;
+  while (index < end && isInCharTable(MIME_TOKEN_CHAR_TABLE, line.charCodeAt(index))) {
+    index += 1;
+  }
+  if (index === subtypeStart) {
+    return false;
+  }
+  while (index < end) {
+    if (line.charCodeAt(index) !== SEMICOLON_CHAR_CODE) {
+      return false;
+    }
+    index += 1;
+    const paramStart = index;
+    while (index < end && isInCharTable(MIME_PARAM_CHAR_TABLE, line.charCodeAt(index))) {
+      index += 1;
+    }
+    if (index === paramStart) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function hasOddPrecedingBackslashes(line: string, index: number): boolean {
+  let backslashes = 0;
+  for (let i = index - 1; i >= 0 && line.charCodeAt(i) === BACKSLASH_CHAR_CODE; i -= 1) {
+    backslashes += 1;
+  }
+  return (backslashes & 1) === 1;
+}
+
+function redactDataUrlBase64Payloads(line: string): string {
+  let markerIndex = line.indexOf(DATA_URL_BASE64_MARKER, 0);
+  if (markerIndex === -1) {
+    return line;
+  }
+  let parts: Array<string> | undefined;
+  let cursor = 0;
+  while (markerIndex !== -1) {
+    let mimeStart = markerIndex;
+    while (
+      mimeStart > cursor &&
+      isInCharTable(MIME_SCAN_CHAR_TABLE, line.charCodeAt(mimeStart - 1))
+    ) {
+      mimeStart -= 1;
+    }
+    const schemeStart = mimeStart - DATA_URL_SCHEME.length;
+    if (
+      schemeStart >= cursor &&
+      line.startsWith(DATA_URL_SCHEME, schemeStart) &&
+      isValidDataUrlMimeType(line, mimeStart, markerIndex)
+    ) {
+      const payloadStart = markerIndex + DATA_URL_BASE64_MARKER.length;
+      let payloadEnd = payloadStart;
+      while (
+        payloadEnd < line.length &&
+        isInCharTable(BASE64_CHAR_TABLE, line.charCodeAt(payloadEnd))
+      ) {
+        payloadEnd += 1;
+      }
+      const payloadLength = payloadEnd - payloadStart;
+      if (payloadLength >= BASE64_REDACTION_MIN_PAYLOAD_CHARS) {
+        parts ??= [];
+        parts.push(line.slice(cursor, payloadStart), `[base64 omitted: ${payloadLength} chars]`);
+        cursor = payloadEnd;
+      }
+      markerIndex = line.indexOf(DATA_URL_BASE64_MARKER, payloadEnd);
+      continue;
+    }
+    markerIndex = line.indexOf(DATA_URL_BASE64_MARKER, markerIndex + DATA_URL_BASE64_MARKER.length);
+  }
+  if (parts === undefined) {
+    return line;
+  }
+  parts.push(line.slice(cursor));
+  return parts.join("");
+}
+
+function redactJsonFieldBase64Payloads(line: string, prefix: string, closing: string): string {
+  let matchIndex = line.indexOf(prefix, 0);
+  if (matchIndex === -1) {
+    return line;
+  }
+  let parts: Array<string> | undefined;
+  let cursor = 0;
+  while (matchIndex !== -1) {
+    if (hasOddPrecedingBackslashes(line, matchIndex)) {
+      matchIndex = line.indexOf(prefix, matchIndex + prefix.length);
+      continue;
+    }
+    const payloadStart = matchIndex + prefix.length;
+    let payloadEnd = payloadStart;
+    while (
+      payloadEnd < line.length &&
+      isInCharTable(BASE64_CHAR_TABLE, line.charCodeAt(payloadEnd))
+    ) {
+      payloadEnd += 1;
+    }
+    const payloadLength = payloadEnd - payloadStart;
+    if (
+      payloadLength >= BASE64_REDACTION_MIN_PAYLOAD_CHARS &&
+      line.startsWith(closing, payloadEnd)
+    ) {
+      parts ??= [];
+      parts.push(line.slice(cursor, payloadStart), `[base64 omitted: ${payloadLength} chars]`);
+      cursor = payloadEnd;
+      matchIndex = line.indexOf(prefix, payloadEnd + closing.length);
+      continue;
+    }
+    matchIndex = line.indexOf(prefix, payloadEnd > payloadStart ? payloadEnd : payloadStart);
+  }
+  if (parts === undefined) {
+    return line;
+  }
+  parts.push(line.slice(cursor));
+  return parts.join("");
+}
+
+/**
+ * Redacts large inline base64 payloads without regex backtracking so multi-megabyte
+ * image/audio attachments cannot overflow V8's stack. Handles both direct JSON fields
+ * and singly-escaped JSON strings (such as raw ACP protocol log records).
+ */
+function redactLargeBase64Payloads(line: string): string {
+  if (line.length <= BASE64_REDACTION_MIN_PAYLOAD_CHARS) {
+    return line;
+  }
+  let next = redactDataUrlBase64Payloads(line);
+  if (next.length <= BASE64_REDACTION_MIN_PAYLOAD_CHARS) {
+    return next;
+  }
+  for (const { prefix, closing } of BASE64_JSON_FIELD_DELIMITERS) {
+    next = redactJsonFieldBase64Payloads(next, prefix, closing);
+    if (next.length <= BASE64_REDACTION_MIN_PAYLOAD_CHARS) {
+      return next;
+    }
+  }
+  return next;
 }
 
 export function cleanupProviderEventLogDirectory(
@@ -256,6 +462,7 @@ export function cleanupProviderEventLogDirectory(
       }
     }
 
+    const skippedPaths = new Set<string>();
     yield* Effect.forEach(
       expired,
       (candidate) =>
@@ -263,6 +470,7 @@ export function cleanupProviderEventLogDirectory(
           Effect.tap((deleted) =>
             Effect.sync(() => {
               if (!deleted) {
+                skippedPaths.add(candidate.filePath);
                 remaining.push(candidate);
               }
             }),
@@ -274,16 +482,54 @@ export function cleanupProviderEventLogDirectory(
     let retainedBytes = remaining.reduce((total, candidate) => total + candidate.size, 0);
     if (retainedBytes > maxTotalBytes) {
       const protectedAfterMs = nowMs - protectRecentMs;
-      const sizeCleanupCandidates = remaining
-        .filter((candidate) => candidate.mtimeMs < protectedAfterMs)
+      const olderCandidates = remaining
+        .filter(
+          (candidate) =>
+            !skippedPaths.has(candidate.filePath) && candidate.mtimeMs < protectedAfterMs,
+        )
         .toSorted((left, right) => left.mtimeMs - right.mtimeMs);
 
-      for (const candidate of sizeCleanupCandidates) {
+      for (const candidate of olderCandidates) {
         if (retainedBytes <= maxTotalBytes) {
           break;
         }
         if (yield* deleteCandidate(candidate)) {
           retainedBytes -= candidate.size;
+        } else {
+          skippedPaths.add(candidate.filePath);
+        }
+      }
+
+      // If files within the recent window still exceed the total byte cap
+      // (for example on a long-running server with many busy threads), prune
+      // non-active rotated backups first and then oldest non-active logs.
+      if (retainedBytes > maxTotalBytes) {
+        const recentCandidates = remaining
+          .filter(
+            (candidate) =>
+              !skippedPaths.has(candidate.filePath) && candidate.mtimeMs >= protectedAfterMs,
+          )
+          .toSorted((left, right) => {
+            const leftRotation = getLogRotationIndex(left.filePath);
+            const rightRotation = getLogRotationIndex(right.filePath);
+            const leftIsRotated = leftRotation > 0;
+            const rightIsRotated = rightRotation > 0;
+            if (leftIsRotated !== rightIsRotated) {
+              return leftIsRotated ? -1 : 1;
+            }
+            if (left.mtimeMs !== right.mtimeMs) {
+              return left.mtimeMs - right.mtimeMs;
+            }
+            return rightRotation - leftRotation;
+          });
+
+        for (const candidate of recentCandidates) {
+          if (retainedBytes <= maxTotalBytes) {
+            break;
+          }
+          if (yield* deleteCandidate(candidate)) {
+            retainedBytes -= candidate.size;
+          }
         }
       }
     }
@@ -416,6 +662,8 @@ const makeThreadWriter = Effect.fnUntraced(function* (input: {
   let oversizedRecordWarningReported = false;
   let nextRetryDelayMs = initialRetryDelayMs;
   let bufferedBytes = 0;
+  let activeFlushes = 0;
+  let lastActivityMs = DateTime.toEpochMillis(yield* DateTime.now);
   let buffer: Array<{ readonly line: string; readonly bytes: number }> = [];
 
   type FlushAttemptResult =
@@ -430,6 +678,7 @@ const makeThreadWriter = Effect.fnUntraced(function* (input: {
   const runFlushAsync = (allowDuringBackoff: boolean) =>
     flushSemaphore.withPermits(1)(
       Effect.gen(function* () {
+        activeFlushes += 1;
         if (buffer.length === 0 || (!allowDuringBackoff && recovering)) {
           return {
             result: { ok: true as const, attempted: false } satisfies FlushAttemptResult,
@@ -516,7 +765,17 @@ const makeThreadWriter = Effect.fnUntraced(function* (input: {
           } satisfies FlushAttemptResult,
           reportFailure,
         };
-      }).pipe(Effect.uninterruptible, Effect.withTracerEnabled(false)),
+      }).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            if (activeFlushes > 0) {
+              activeFlushes -= 1;
+            }
+          }),
+        ),
+        Effect.uninterruptible,
+        Effect.withTracerEnabled(false),
+      ),
     );
 
   const reportFlushResult = (outcome: {
@@ -574,25 +833,20 @@ const makeThreadWriter = Effect.fnUntraced(function* (input: {
     ).pipe(Effect.asVoid);
   }
 
-  const writeMessage = (message: string) =>
+  const writeMessage = (message: string): Effect.Effect<boolean> =>
     Effect.gen(function* () {
-      const observedAt = DateTime.formatIso(yield* DateTime.now);
+      const now = yield* DateTime.now;
+      const observedAt = DateTime.formatIso(now);
+      const observedAtMs = DateTime.toEpochMillis(now);
       const line = formatLogLine(input.streamLabel, observedAt, message);
       const bytes = Buffer.byteLength(line);
 
       const enqueueAttempt = (allowFlushRetry: boolean) =>
         Effect.sync(() => {
           if (closed) {
-            return {
-              kind: "done" as const,
-              flushNow: false,
-              schedule: false,
-              scheduleImmediate: false,
-              droppedBytes: 0,
-              reportDrop: false,
-              reportOversized: false,
-            };
+            return { kind: "closed" as const };
           }
+          lastActivityMs = observedAtMs;
           if (bytes > input.maxBytes) {
             const reportOversized = !oversizedRecordWarningReported;
             oversizedRecordWarningReported = true;
@@ -690,8 +944,11 @@ const makeThreadWriter = Effect.fnUntraced(function* (input: {
         firstAttempt.kind === "drain_and_retry"
           ? yield* flush.pipe(Effect.andThen(enqueueAttempt(false)))
           : firstAttempt;
+      if (action.kind === "closed") {
+        return false;
+      }
       if (action.kind !== "done") {
-        return;
+        return true;
       }
       if (action.reportOversized) {
         yield* logWarning("provider event log record exceeds file limit; dropping record", {
@@ -722,6 +979,7 @@ const makeThreadWriter = Effect.fnUntraced(function* (input: {
       if (scheduleAfterFlush) {
         yield* scheduleFlush(action.scheduleImmediate);
       }
+      return true;
     }).pipe(Effect.uninterruptible, Effect.withTracerEnabled(false));
 
   const close = Effect.gen(function* () {
@@ -737,6 +995,17 @@ const makeThreadWriter = Effect.fnUntraced(function* (input: {
 
   return {
     writeMessage,
+    isIdle: (cutoffMs) =>
+      !closed &&
+      activeFlushes === 0 &&
+      buffer.length === 0 &&
+      !flushScheduled &&
+      !immediateFlushScheduled &&
+      !recovering &&
+      lastActivityMs <= cutoffMs,
+    markClosed: () => {
+      closed = true;
+    },
     close: () => close,
   } satisfies ThreadWriter;
 });
@@ -779,9 +1048,10 @@ export const makeEventNdjsonLogger = Effect.fnUntraced(function* (
   const threadWritersFastPath = new Map<string, ThreadWriter>();
   const failedSegmentsFastPath = new Set<string>();
   const bufferBudget = makeBufferBudget(maxBufferedBytes);
+  let loggerClosed = false;
 
   const resolveThreadWriter = (threadSegment: string): Effect.Effect<ThreadWriter | undefined> => {
-    if (failedSegmentsFastPath.has(threadSegment)) {
+    if (loggerClosed || failedSegmentsFastPath.has(threadSegment)) {
       return Effect.succeed(undefined);
     }
     const fastExisting = threadWritersFastPath.get(threadSegment);
@@ -789,7 +1059,7 @@ export const makeEventNdjsonLogger = Effect.fnUntraced(function* (
       return Effect.succeed(fastExisting);
     }
     return SynchronizedRef.modifyEffect(stateRef, (state) => {
-      if (state.failedSegments.has(threadSegment)) {
+      if (loggerClosed || state.failedSegments.has(threadSegment)) {
         return Effect.succeed([undefined, state] as const);
       }
 
@@ -841,27 +1111,90 @@ export const makeEventNdjsonLogger = Effect.fnUntraced(function* (
     if (!serialized) {
       return;
     }
-    const message = options.scrubLine === undefined ? serialized : options.scrubLine(serialized);
-
-    const writer = yield* resolveThreadWriter(threadSegment);
-    if (!writer) {
+    const prepared = yield* Effect.sync(() => {
+      try {
+        const redacted = redactLargeBase64Payloads(serialized);
+        const message = options.scrubLine === undefined ? redacted : options.scrubLine(redacted);
+        return { ok: true as const, value: message };
+      } catch (error) {
+        return { ok: false as const, error };
+      }
+    });
+    if (!prepared.ok) {
+      yield* logWarning("failed to prepare provider event log record", {
+        errorName: prepared.error instanceof Error ? prepared.error.name : typeof prepared.error,
+      });
       return;
     }
+    const message = prepared.value;
 
-    yield* writer.writeMessage(message);
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      if (loggerClosed) {
+        return;
+      }
+      const writer = yield* resolveThreadWriter(threadSegment);
+      if (!writer) {
+        return;
+      }
+      const accepted = yield* writer.writeMessage(message);
+      if (accepted) {
+        return;
+      }
+    }
+  });
+
+  const evictIdleWriters = Effect.fnUntraced(function* (
+    maxIdleMs: number,
+    nowMs?: number,
+  ): Effect.fn.Return<number> {
+    const resolvedNowMs = nowMs ?? DateTime.toEpochMillis(yield* DateTime.now);
+    const cutoffMs = resolvedNowMs - Math.max(0, maxIdleMs);
+    const evicted = yield* SynchronizedRef.modifyEffect(stateRef, (state) =>
+      Effect.sync(() => {
+        const toEvict: Array<ThreadWriter> = [];
+        let nextThreadWriters: Map<string, ThreadWriter> | undefined;
+        for (const [segment, writer] of state.threadWriters) {
+          if (!writer.isIdle(cutoffMs)) {
+            continue;
+          }
+          if (nextThreadWriters === undefined) {
+            nextThreadWriters = new Map(state.threadWriters);
+          }
+          writer.markClosed();
+          nextThreadWriters.delete(segment);
+          threadWritersFastPath.delete(segment);
+          toEvict.push(writer);
+        }
+        if (nextThreadWriters === undefined) {
+          return [toEvict, state] as const;
+        }
+        return [
+          toEvict,
+          {
+            ...state,
+            threadWriters: nextThreadWriters,
+          },
+        ] as const;
+      }),
+    );
+    for (const writer of evicted) {
+      yield* writer.close();
+    }
+    return evicted.length;
   });
 
   const close = Effect.fnUntraced(function* () {
-    yield* SynchronizedRef.modifyEffect(stateRef, (state) =>
-      Effect.gen(function* () {
+    const writers = yield* SynchronizedRef.modifyEffect(stateRef, (state) =>
+      Effect.sync(() => {
+        loggerClosed = true;
         threadWritersFastPath.clear();
         failedSegmentsFastPath.clear();
-        for (const writer of state.threadWriters.values()) {
-          yield* writer.close();
+        const existingWriters = Array.from(state.threadWriters.values());
+        for (const writer of existingWriters) {
+          writer.markClosed();
         }
-
         return [
-          undefined,
+          existingWriters,
           {
             threadWriters: new Map<string, ThreadWriter>(),
             failedSegments: new Set<string>(),
@@ -869,6 +1202,9 @@ export const makeEventNdjsonLogger = Effect.fnUntraced(function* (
         ] as const;
       }),
     );
+    for (const writer of writers) {
+      yield* writer.close();
+    }
   });
 
   const keepStreamFragments = options.keepStreamFragments === true;
@@ -877,19 +1213,27 @@ export const makeEventNdjsonLogger = Effect.fnUntraced(function* (
     if (path.dirname(candidatePath) !== logDirectory) {
       return false;
     }
-    const baseName = path.basename(candidatePath);
-    const segment = baseName.replace(PROVIDER_LOG_FILE_NAME_PATTERN, "");
-    return segment.length > 0 && threadWritersFastPath.has(segment);
+    const match = ACTIVE_LOG_FILE_NAME_PATTERN.exec(path.basename(candidatePath));
+    const segment = match?.[1];
+    return segment !== undefined && segment.length > 0 && threadWritersFastPath.has(segment);
   };
 
   return {
     filePath,
     keepsStreamFragments: keepStreamFragments,
     hasActivePath,
+    evictIdleWriters,
     write: (event, threadId, writeOptions) =>
       writeOptions?.streamFragment === true && !keepStreamFragments
         ? Effect.void
-        : write(event, threadId).pipe(Effect.withTracerEnabled(false)),
+        : write(event, threadId).pipe(
+            Effect.catchDefect((defect) =>
+              logWarning("unexpected failure while writing provider event log record", {
+                errorName: defect instanceof Error ? defect.name : typeof defect,
+              }),
+            ),
+            Effect.withTracerEnabled(false),
+          ),
     close,
   } satisfies EventNdjsonLogger;
 });

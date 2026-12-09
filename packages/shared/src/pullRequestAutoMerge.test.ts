@@ -59,7 +59,49 @@ describe("resolvePullRequestAutoMergeStep", () => {
 
   it.each([
     [{ checksState: "pending" as const }, "Waiting for checks"],
-    [{ mergeGate: "blocked" as const }, "Waiting for required reviews"],
+    [{ mergeGate: "blocked" as const }, "Blocked by branch rules"],
+    [
+      { mergeGate: "blocked" as const, reviewDecision: "review-required" as const },
+      "Waiting for required reviews",
+    ],
+    [
+      { mergeGate: "blocked" as const, reviewDecision: "changes-requested" as const },
+      "Waiting for requested changes to be resolved",
+    ],
+    [
+      {
+        mergeGate: "blocked" as const,
+        requiresUpToDateBranch: true,
+        baseComparison: "behind" as const,
+      },
+      "Waiting for the branch to be updated",
+    ],
+    [
+      {
+        mergeGate: "blocked" as const,
+        requiresConversationResolution: true,
+        unresolvedThreadCount: 2,
+      },
+      "Waiting for review conversations to be resolved",
+    ],
+    [
+      {
+        mergeGate: "blocked" as const,
+        checksState: "pending" as const,
+        checks: [
+          { name: "Vercel", status: "success", description: null, url: null },
+          {
+            name: "Browser Test",
+            status: "pending",
+            description: "Waiting for status to be reported",
+            url: null,
+            required: true,
+            expected: true,
+          },
+        ],
+      },
+      "Waiting for required checks",
+    ],
     [{ mergeGate: "behind" as const }, "Waiting for the branch to be updated"],
     [{ mergeGate: undefined }, "Waiting for GitHub to allow the merge"],
     [{ isDraft: true }, "Waiting for it to be marked ready"],
@@ -150,6 +192,49 @@ describe("resolvePullRequestAutoMergeStep", () => {
       resolvePullRequestAutoMergeStep(input({ provider: "gitlab", headSha: "abc123" })),
     ).toEqual({
       kind: "merge",
+    });
+  });
+
+  it("stops immediately on Bitbucket Cloud because unattended auto-merge is unsupported", () => {
+    expect(
+      resolvePullRequestAutoMergeStep(
+        input({ provider: "bitbucket", headSha: "9e0b7a1f3c4d", mergeGate: "clear" }),
+      ),
+    ).toEqual({
+      kind: "stop",
+      reason: "Bitbucket Cloud does not support automatic merge",
+    });
+  });
+
+  it("stops immediately on Azure DevOps because it uses native auto-complete instead of server-side auto-merge", () => {
+    expect(
+      resolvePullRequestAutoMergeStep(
+        input({
+          provider: "azure-devops",
+          headSha: "1111111111111111111111111111111111111111",
+          mergeGate: "clear",
+          viewer: { canWrite: true, writeAccess: "allowed", canReview: false, canManage: true },
+        }),
+      ),
+    ).toEqual({
+      kind: "stop",
+      reason: "Azure DevOps uses native auto-complete instead of server-side auto-merge",
+    });
+  });
+
+  it("stops immediately on Gitea and Forgejo because unattended auto-merge is unsupported", () => {
+    expect(
+      resolvePullRequestAutoMergeStep(
+        input({
+          provider: "gitea",
+          headSha: "2222222222222222222222222222222222222222",
+          mergeGate: "clear",
+          viewer: { canWrite: true, writeAccess: "allowed", canReview: false, canManage: true },
+        }),
+      ),
+    ).toEqual({
+      kind: "stop",
+      reason: "Gitea and Forgejo do not support automatic merge",
     });
   });
 });

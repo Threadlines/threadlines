@@ -1,7 +1,16 @@
 // @effect-diagnostics nodeBuiltinImport:off
 import * as path from "node:path";
 import * as os from "node:os";
-import { chmod, mkdtemp, readFile, symlink, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -10,6 +19,7 @@ import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import { mcpSessionRegistry } from "../../mcp/McpSessionRegistry.ts";
 import {
   mcpElicitationEndpointUrl,
@@ -34,6 +44,7 @@ import {
 
 import { ServerConfig } from "../../config.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
+import { agentGitGuardLookup } from "../agentGitGuardLookup.ts";
 import { isProcessRunning } from "../testAgentProcess.ts";
 import { FILE_LINK_INSTRUCTIONS } from "../fileLinkInstructions.ts";
 import { PROJECT_BRIEF_CLEARED_NOTE } from "../projectBriefPreface.ts";
@@ -47,7 +58,10 @@ import {
   makeAcpAdapter,
   PROJECT_BRIEF_SUPERSEDED_NOTE,
 } from "./AcpAdapter.ts";
-import { antigravitySupportsSystemPromptAppend } from "./AntigravityAcpSupport.ts";
+import {
+  antigravitySupportsNativeLazyMcp,
+  antigravitySupportsSystemPromptAppend,
+} from "./AntigravityAcpSupport.ts";
 import { discoverAcpModels } from "./AcpProvider.ts";
 import { TEST_ACP_DESCRIPTOR as CURSOR_ACP_DESCRIPTOR } from "./TestAcpDescriptor.test-helper.ts";
 import { makeLaunchGate, withLaunchGateClosed } from "../managedRuntime/LaunchGate.ts";
@@ -403,6 +417,44 @@ nativeControlsAdapterTestLayer("an agent driven through its own controls", (it) 
       }),
   );
 
+  it.effect(
+    "classifies an ACP -32003 quota-exceeded prompt error as rate_limit without quota keywords",
+    () =>
+      Effect.gen(function* () {
+        const adapter = yield* NativeControlsAdapter;
+        const serverSettings = yield* ServerSettingsService;
+        const threadId = ThreadId.make("native-controls-quota-exceeded");
+        const wrapperPath = yield* Effect.promise(() =>
+          makeMockAgentWrapper({ T3_ACP_FAIL_FIRST_PROMPT: "quota" }),
+        );
+        yield* serverSettings.updateSettings({
+          providers: { cursor: { binaryPath: wrapperPath } },
+        });
+        const turnCompletedFiber = yield* Stream.filter(
+          adapter.streamEvents,
+          (event) => String(event.threadId) === String(threadId) && event.type === "turn.completed",
+        ).pipe(Stream.runHead, Effect.forkChild);
+        yield* adapter.startSession({
+          threadId,
+          provider: ProviderDriverKind.make("cursor"),
+          cwd: process.cwd(),
+          runtimeMode: "full-access",
+        });
+        yield* adapter.sendTurn({ threadId, input: "do the thing", attachments: [] });
+        const turnCompleted = yield* Fiber.join(turnCompletedFiber);
+        assert.equal(turnCompleted._tag, "Some");
+        if (turnCompleted._tag !== "Some" || turnCompleted.value.type !== "turn.completed") {
+          return;
+        }
+        assert.equal(turnCompleted.value.payload.state, "failed");
+        assert.equal(turnCompleted.value.payload.failureCategory, "rate_limit");
+        assert.include(
+          turnCompleted.value.payload.errorMessage ?? "",
+          "Cannot continue right now.",
+        );
+      }),
+  );
+
   it.effect("tells its driver when a model change is refused until sign-in", () =>
     Effect.gen(function* () {
       const adapter = yield* NativeControlsAdapter;
@@ -541,9 +593,11 @@ cursorAdapterTestLayer("CursorAdapterLive", (it) => {
       });
 
       assert.equal(session.provider, "cursor");
+      const canonicalProcessCwd = yield* Effect.promise(() => realpath(process.cwd()));
       assert.deepStrictEqual(session.resumeCursor, {
         schemaVersion: 1,
         sessionId: "mock-session-1",
+        cwd: canonicalProcessCwd,
       });
 
       yield* adapter.sendTurn({
@@ -1425,6 +1479,103 @@ cursorAdapterTestLayer("CursorAdapterLive", (it) => {
 
         yield* adapter.stopSession(threadId);
       }),
+  );
+
+  it.effect(
+    "declines restricted ACP execute commands in full-access mode when Agent Git rules block them",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          yield* agentGitGuardLookup.provide({
+            resolvePolicy: () =>
+              Effect.succeed({
+                activeScopes: ["chats"],
+                rules: {
+                  blockCommitsIn: [],
+                  blockPushIn: ["chats"],
+                  blockPullRequestsIn: [],
+                  blockForcePushIn: [],
+                  blockAiTrailers: false,
+                },
+              }),
+            checkInspection: ({ inspection }) =>
+              Effect.succeed(
+                inspection.push
+                  ? {
+                      allowed: false as const,
+                      rule: "push" as const,
+                      matchingScopes: ["chats"] as const,
+                      reason: "Blocked by Agent Git rules: pushing is disabled.",
+                    }
+                  : { allowed: true as const },
+              ),
+          });
+
+          const adapter = yield* CursorAdapter;
+          const serverSettings = yield* ServerSettingsService;
+          const threadId = ThreadId.make("cursor-full-access-git-guard");
+          const settledEventsReady = yield* Deferred.make<void>();
+          const tempDir = yield* Effect.promise(() =>
+            mkdtemp(path.join(os.tmpdir(), "cursor-acp-git-guard-")),
+          );
+          const requestLogPath = path.join(tempDir, "requests.ndjson");
+          const argvLogPath = path.join(tempDir, "argv.txt");
+          yield* Effect.promise(() => writeFile(requestLogPath, "", "utf8"));
+          const wrapperPath = yield* Effect.promise(() =>
+            makeProbeWrapper(requestLogPath, argvLogPath, {
+              T3_ACP_EMIT_TOOL_CALLS: "1",
+              T3_ACP_TOOL_COMMAND: "git push origin feat",
+            }),
+          );
+          yield* serverSettings.updateSettings({
+            providers: { cursor: { binaryPath: wrapperPath } },
+          });
+
+          const runtimeEventsFiber = yield* Stream.runForEach(adapter.streamEvents, (event) =>
+            Effect.gen(function* () {
+              if (String(event.threadId) !== String(threadId)) return;
+              if (event.type === "turn.completed") {
+                yield* Deferred.succeed(settledEventsReady, undefined).pipe(Effect.orDie);
+              }
+            }),
+          ).pipe(Effect.forkChild);
+
+          yield* adapter.startSession({
+            threadId,
+            provider: ProviderDriverKind.make("cursor"),
+            cwd: process.cwd(),
+            runtimeMode: "full-access",
+            modelSelection: { instanceId: ProviderInstanceId.make("cursor"), model: "default" },
+          });
+
+          yield* adapter.sendTurn({
+            threadId,
+            input: "push branch",
+            attachments: [],
+          });
+
+          yield* Deferred.await(settledEventsReady);
+          yield* Fiber.interrupt(runtimeEventsFiber);
+
+          const requests = yield* Effect.promise(() => readJsonLines(requestLogPath));
+          const declineResponse = requests.find(
+            (entry) =>
+              !("method" in entry) &&
+              typeof entry.result === "object" &&
+              entry.result !== null &&
+              "outcome" in entry.result &&
+              typeof entry.result.outcome === "object" &&
+              entry.result.outcome !== null &&
+              "outcome" in entry.result.outcome &&
+              entry.result.outcome.outcome === "selected" &&
+              "optionId" in entry.result.outcome &&
+              entry.result.outcome.optionId === "reject-once",
+          );
+          assert.isDefined(declineResponse);
+
+          yield* adapter.stopSession(threadId);
+        }),
+      ),
   );
 
   it.effect("segments assistant messages around ACP tool activity in full-access mode", () =>
@@ -2376,6 +2527,7 @@ it.effect(
       const seenBatches: Array<ReadonlyArray<{ readonly role: string; readonly text: string }>> =
         [];
 
+      let closeCalls = 0;
       const adapter = yield* makeAcpAdapter(
         CURSOR_ACP_DESCRIPTOR,
         decodeCursorSettings({ enabled: true, binaryPath: mockBinary }),
@@ -2392,6 +2544,9 @@ it.effect(
                 }
                 return '  "Run the browser suite."  ';
               }),
+            close: Effect.sync(() => {
+              closeCalls += 1;
+            }),
           },
         },
       );
@@ -2481,7 +2636,12 @@ it.effect(
         false,
       );
 
-      yield* adapter.stopSession(threadId);
+      assert.equal(closeCalls, 0);
+      yield* adapter.noteExtensionsChanged!();
+      assert.equal(closeCalls, 1);
+
+      yield* adapter.stopAll();
+      assert.isAtLeast(closeCalls, 2);
       yield* Fiber.interrupt(eventFiber);
     }).pipe(
       Effect.scoped,
@@ -2893,6 +3053,216 @@ it.effect(
       Effect.provide(
         ServerConfig.layerTest(process.cwd(), {
           prefix: "threadlines-acp-system-prompt-test-",
+        }).pipe(Layer.provideMerge(NodeServices.layer)),
+      ),
+    ),
+);
+
+it.live(
+  "toggles compactDeferredMcpTools by initialize version and merges eagerMcpServers across cold and standby starts",
+  () =>
+    Effect.gen(function* () {
+      const tempDir = yield* Effect.promise(() =>
+        mkdtemp(path.join(os.tmpdir(), "acp-eager-mcp-")),
+      );
+      const requestLogPath = path.join(tempDir, "requests.ndjson");
+      const argvLogPath = path.join(tempDir, "argv.txt");
+      yield* Effect.promise(() => writeFile(requestLogPath, "", "utf8"));
+
+      const v1526Binary = yield* Effect.promise(() =>
+        makeProbeWrapper(requestLogPath, argvLogPath, {
+          T3_ACP_ADVERTISE_HTTP_MCP: "1",
+          T3_ACP_ADVERTISE_SYSTEM_PROMPT_APPEND: "1",
+          T3_ACP_AGENT_INFO: JSON.stringify({ name: "agy", version: "1.5.26" }),
+        }),
+      );
+      const v1526NoPromptBinary = yield* Effect.promise(() =>
+        makeProbeWrapper(requestLogPath, argvLogPath, {
+          T3_ACP_ADVERTISE_HTTP_MCP: "1",
+          T3_ACP_AGENT_INFO: JSON.stringify({ name: "agy", version: "1.5.26" }),
+        }),
+      );
+      const v1525Binary = yield* Effect.promise(() =>
+        makeProbeWrapper(requestLogPath, argvLogPath, {
+          T3_ACP_ADVERTISE_HTTP_MCP: "1",
+          T3_ACP_ADVERTISE_SYSTEM_PROMPT_APPEND: "1",
+          T3_ACP_AGENT_INFO: JSON.stringify({ name: "agy", version: "1.5.25" }),
+        }),
+      );
+
+      const antigravityStyleDescriptor = {
+        ...CURSOR_ACP_DESCRIPTOR,
+        standbyWarmUp: true,
+        standbyPoolScope: "thread" as const,
+        compactDeferredMcpTools: (
+          initializeResult: Parameters<typeof antigravitySupportsNativeLazyMcp>[0],
+        ) => !antigravitySupportsNativeLazyMcp(initializeResult),
+        buildEagerMcpSessionMeta: (
+          initializeResult: Parameters<typeof antigravitySupportsNativeLazyMcp>[0],
+          eagerMcpServerNames: ReadonlyArray<string>,
+        ) =>
+          antigravitySupportsNativeLazyMcp(initializeResult) && eagerMcpServerNames.length > 0
+            ? { antigravity: { eagerMcpServers: [...eagerMcpServerNames] } }
+            : undefined,
+        resolveSessionMcpServers: () =>
+          Effect.succeed([
+            {
+              type: "http" as const,
+              name: "supabase",
+              url: "https://mcp.supabase.example/mcp",
+              headers: [],
+            },
+          ]),
+        systemPromptAppend: {
+          previewPanelProvider: "antigravity" as const,
+          mcpToolPrefix: (serverName: string) => `mcp_${serverName}_`,
+          buildSessionMeta: (
+            initializeResult: Parameters<typeof antigravitySupportsSystemPromptAppend>[0],
+            append: string,
+          ) =>
+            antigravitySupportsSystemPromptAppend(initializeResult) && append.trim().length > 0
+              ? { antigravity: { systemPrompt: { append } } }
+              : undefined,
+        },
+      };
+
+      const readLatestRoomToken = Effect.gen(function* () {
+        const logged = yield* Effect.promise(() => readJsonLines(requestLogPath));
+        const latestNew = logged.filter((entry) => entry.method === "session/new").at(-1);
+        const servers =
+          (
+            latestNew?.params as {
+              readonly mcpServers?: ReadonlyArray<{
+                readonly name: string;
+                readonly headers?: ReadonlyArray<{ readonly name: string; readonly value: string }>;
+              }>;
+            }
+          )?.mcpServers ?? [];
+        const roomServer = servers.find((server) => server.name === "threadlines_room");
+        const auth = roomServer?.headers?.find((header) => header.name === "Authorization")?.value;
+        return auth?.replace(/^Bearer\s+/u, "") ?? "";
+      });
+
+      const runSessionAndInspect = (
+        adapter: AcpAdapterShape,
+        threadId: ThreadId,
+        options?: { readonly warmUp?: boolean },
+      ) =>
+        Effect.gen(function* () {
+          const startInput = {
+            provider: ProviderDriverKind.make("cursor"),
+            threadId,
+            cwd: process.cwd(),
+            runtimeMode: "full-access" as const,
+            projectInstructions: "Always run vp lint.",
+            agentPages: true,
+            roomTools: true,
+            scheduleTools: true,
+          };
+          if (options?.warmUp === true) {
+            yield* adapter.warmUpStandby!(startInput);
+          }
+          yield* adapter.startSession(startInput);
+          const token = yield* readLatestRoomToken;
+          const liveScope = yield* mcpSessionRegistry.resolve(token);
+          const done = yield* adapter.streamEvents.pipe(
+            Stream.takeUntil((event) => event.type === "turn.completed"),
+            Stream.runDrain,
+            Effect.forkChild,
+          );
+          yield* adapter.sendTurn({ threadId, input: "hello", attachments: [] });
+          yield* Fiber.join(done);
+          yield* adapter.stopSession(threadId);
+          return liveScope;
+        });
+
+      const adapter1526 = yield* makeAcpAdapter(
+        antigravityStyleDescriptor,
+        decodeCursorSettings({ enabled: true, binaryPath: v1526Binary }),
+      );
+      const adapter1526NoPrompt = yield* makeAcpAdapter(
+        antigravityStyleDescriptor,
+        decodeCursorSettings({ enabled: true, binaryPath: v1526NoPromptBinary }),
+      );
+      const adapter1525 = yield* makeAcpAdapter(
+        antigravityStyleDescriptor,
+        decodeCursorSettings({ enabled: true, binaryPath: v1525Binary }),
+      );
+
+      // 1. Cold start on 1.5.26: native lazy MCP disables compact dispatch on the credential
+      //    and system prompt while merging eagerMcpServers alongside systemPrompt.append.
+      const scope1526Cold = yield* runSessionAndInspect(
+        adapter1526,
+        ThreadId.make("acp-1526-cold"),
+      );
+      assert.isUndefined(scope1526Cold?.compactDeferredTools);
+
+      // 2. Thread standby warm-up adoption on 1.5.26: same native lazy MCP behavior.
+      const scope1526Standby = yield* runSessionAndInspect(
+        adapter1526,
+        ThreadId.make("acp-1526-standby"),
+        { warmUp: true },
+      );
+      assert.isUndefined(scope1526Standby?.compactDeferredTools);
+
+      // 3. 1.5.26 without systemPrompt.append capability: still sends eagerMcpServers,
+      //    while keeping systemPromptApplied false so the project brief prepends to Turn 1.
+      const scope1526NoPrompt = yield* runSessionAndInspect(
+        adapter1526NoPrompt,
+        ThreadId.make("acp-1526-no-prompt"),
+      );
+      assert.isUndefined(scope1526NoPrompt?.compactDeferredTools);
+
+      // 4. Legacy 1.5.25: keeps compactDeferredTools enabled and omits eagerMcpServers.
+      const scope1525 = yield* runSessionAndInspect(adapter1525, ThreadId.make("acp-1525-cold"));
+      assert.isTrue(scope1525?.compactDeferredTools);
+
+      const logged = yield* Effect.promise(() => readJsonLines(requestLogPath));
+      const newSessions = logged.filter((entry) => entry.method === "session/new");
+      const prompts = logged
+        .filter((entry) => entry.method === "session/prompt")
+        .map((entry) =>
+          (entry.params as { prompt: Array<{ text?: string }> }).prompt
+            .map((part) => part.text ?? "")
+            .join(""),
+        );
+
+      assert.equal(newSessions.length, 4);
+      type AntigravitySessionParams = {
+        readonly _meta?: {
+          readonly antigravity?: {
+            readonly systemPrompt?: { readonly append?: string };
+            readonly eagerMcpServers?: ReadonlyArray<string>;
+          };
+        };
+      };
+      const [cold1526, standby1526, noPrompt1526, cold1525] = newSessions.map(
+        (entry) => entry.params as AntigravitySessionParams,
+      );
+
+      for (const params of [cold1526!, standby1526!]) {
+        const append = params._meta?.antigravity?.systemPrompt?.append ?? "";
+        assert.include(append, "mcp_threadlines_room_schedule_create");
+        assert.notInclude(append, "mcp_threadlines_room_tool_help");
+        assert.notInclude(append, "mcp_threadlines_pages_tool_help");
+        assert.deepEqual(params._meta?.antigravity?.eagerMcpServers, ["supabase"]);
+      }
+
+      assert.isUndefined(noPrompt1526!._meta?.antigravity?.systemPrompt);
+      assert.deepEqual(noPrompt1526!._meta?.antigravity?.eagerMcpServers, ["supabase"]);
+
+      const append1525 = cold1525!._meta?.antigravity?.systemPrompt?.append ?? "";
+      assert.include(append1525, "mcp_threadlines_room_tool_help");
+      assert.include(append1525, "mcp_threadlines_pages_tool_help");
+      assert.isUndefined(cold1525!._meta?.antigravity?.eagerMcpServers);
+
+      // Only the binary without systemPrompt.append falls back to prepending the brief to Turn 1.
+      assert.deepEqual(prompts, ["hello", "hello", "Always run vp lint.\n\nhello", "hello"]);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        ServerConfig.layerTest(process.cwd(), {
+          prefix: "threadlines-acp-eager-mcp-test-",
         }).pipe(Layer.provideMerge(NodeServices.layer)),
       ),
     ),
@@ -4129,6 +4499,241 @@ rl.on("line", (line) => {
       Effect.provide(
         ServerConfig.layerTest(process.cwd(), {
           prefix: "threadlines-acp-config-callback-test-",
+        }).pipe(Layer.provideMerge(NodeServices.layer)),
+      ),
+    ),
+);
+
+it.effect(
+  "opens a fresh seeded session on cwd change and refuses cross-cwd required resumes and forks when resumeRequiresSameCwd is set",
+  () =>
+    Effect.gen(function* () {
+      const tempDir = yield* Effect.promise(() =>
+        mkdtemp(path.join(os.tmpdir(), "acp-cwd-resume-")),
+      );
+      yield* Effect.addFinalizer(() =>
+        Effect.promise(() => rm(tempDir, { recursive: true, force: true })),
+      );
+      const worktreeDir = path.join(tempDir, "worktree-a");
+      const mainDir = path.join(tempDir, "main-repo");
+      const worktreeLink = path.join(tempDir, "worktree-link");
+      yield* Effect.promise(async () => {
+        await mkdir(worktreeDir, { recursive: true });
+        await mkdir(mainDir, { recursive: true });
+        await symlink(worktreeDir, worktreeLink);
+      });
+      const canonicalWorktreeDir = yield* Effect.promise(() => realpath(worktreeDir));
+      const canonicalMainDir = yield* Effect.promise(() => realpath(mainDir));
+      const requestLog = path.join(tempDir, "requests.jsonl");
+      const agentScript = path.join(tempDir, "agent.mjs");
+      yield* Effect.promise(() =>
+        writeFile(
+          agentScript,
+          `
+import { appendFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+const requestLog = ${JSON.stringify(requestLog)};
+const send = (msg) => process.stdout.write(JSON.stringify(msg) + "\\n");
+let nextId = 1;
+const rl = createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  appendFileSync(requestLog, JSON.stringify({ method: msg.method, params: msg.params }) + "\\n");
+  if (msg.method === "initialize") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        protocolVersion: 1,
+        agentCapabilities: { sessionCapabilities: { resume: {}, fork: {} } },
+      },
+    });
+  } else if (msg.method === "session/new") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { sessionId: "sess-new-" + process.pid + "-" + (nextId++) },
+    });
+  } else if (msg.method === "session/resume") {
+    send({ jsonrpc: "2.0", id: msg.id, result: {} });
+  } else if (msg.method === "session/fork") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { sessionId: "sess-fork-" + process.pid + "-" + (nextId++) },
+    });
+  } else {
+    send({ jsonrpc: "2.0", id: msg.id, result: {} });
+  }
+});
+`,
+          "utf8",
+        ),
+      );
+      const wrapper = path.join(tempDir, isWindows ? "agent.cmd" : "agent.sh");
+      yield* Effect.promise(() =>
+        writeFile(
+          wrapper,
+          isWindows
+            ? `@echo off\r\n"${nodeExe}" "${agentScript}" %*\r\n`
+            : `#!/bin/sh\nexec "${nodeExe}" "${agentScript}" "$@"\n`,
+          "utf8",
+        ),
+      );
+      if (!isWindows) {
+        yield* Effect.promise(() => chmod(wrapper, 0o755));
+      }
+
+      const adapter = yield* makeAcpAdapter(
+        {
+          ...CURSOR_ACP_DESCRIPTOR,
+          resumeRequiresSameCwd: true,
+        },
+        decodeCursorSettings({ enabled: true, binaryPath: wrapper }),
+      );
+      const warnings: Array<ProviderRuntimeEvent> = [];
+      const warningFiber = yield* Stream.runForEach(adapter.streamEvents, (event) =>
+        Effect.sync(() => {
+          if (event.type === "runtime.warning") warnings.push(event);
+        }),
+      ).pipe(Effect.forkScoped);
+
+      const readLoggedMethods = () =>
+        Effect.promise(() =>
+          readFile(requestLog, "utf8").then((raw) =>
+            raw
+              .trim()
+              .split("\n")
+              .filter(Boolean)
+              .map(
+                (line) =>
+                  JSON.parse(line) as {
+                    readonly method: string;
+                    readonly params?: { readonly sessionId?: string; readonly cwd?: string };
+                  },
+              ),
+          ),
+        );
+
+      // 1. Initial start via symlink persists the canonical target cwd on resumeCursor.
+      const threadId = ThreadId.make("acp-cwd-thread");
+      const first = yield* adapter.startSession({
+        provider: ProviderDriverKind.make("cursor"),
+        threadId,
+        cwd: worktreeLink,
+        runtimeMode: "full-access",
+      });
+      assert.equal(first.resumeFailed, undefined);
+      const firstSessionId = first.providerThreadId!;
+      assert.deepStrictEqual(first.resumeCursor, {
+        schemaVersion: 1,
+        sessionId: firstSessionId,
+        cwd: canonicalWorktreeDir,
+      });
+
+      // 2. Resuming through the real path of the same worktree still reuses session/resume.
+      const resumedSame = yield* adapter.startSession({
+        provider: ProviderDriverKind.make("cursor"),
+        threadId,
+        cwd: worktreeDir,
+        runtimeMode: "full-access",
+        resumeCursor: first.resumeCursor,
+      });
+      assert.equal(resumedSame.providerThreadId, firstSessionId);
+      assert.equal(resumedSame.resumeFailed, undefined);
+
+      // 3. Repointing the symlink to main triggers a fresh session even when requesting the same link path.
+      yield* Effect.promise(async () => {
+        await rm(worktreeLink);
+        await symlink(mainDir, worktreeLink);
+      });
+      const retargetedRequiredExit = yield* adapter
+        .startSession({
+          provider: ProviderDriverKind.make("cursor"),
+          threadId: ThreadId.make("acp-cwd-required"),
+          cwd: worktreeLink,
+          runtimeMode: "full-access",
+          resumeCursor: first.resumeCursor,
+          resumePolicy: "required",
+        })
+        .pipe(Effect.exit);
+      assert.isTrue(Exit.isFailure(retargetedRequiredExit));
+
+      // 4. Switching to main opens a fresh session/new in mainDir, sets resumeFailed for history seeding,
+      //    and does not emit a misleading resume-failed runtime.warning.
+      const moved = yield* adapter.startSession({
+        provider: ProviderDriverKind.make("cursor"),
+        threadId,
+        cwd: mainDir,
+        runtimeMode: "full-access",
+        resumeCursor: first.resumeCursor,
+      });
+      assert.notEqual(moved.providerThreadId, firstSessionId);
+      assert.isTrue(moved.resumeFailed);
+      assert.deepStrictEqual(moved.resumeCursor, {
+        schemaVersion: 1,
+        sessionId: moved.providerThreadId,
+        cwd: canonicalMainDir,
+      });
+
+      // 5. Legacy cursor (no cwd field) still detects a checkout switch via resumeCursorCwd.
+      const legacyMoved = yield* adapter.startSession({
+        provider: ProviderDriverKind.make("cursor"),
+        threadId: ThreadId.make("acp-cwd-legacy"),
+        cwd: mainDir,
+        runtimeMode: "full-access",
+        resumeCursor: { schemaVersion: 1, sessionId: "legacy-sess-9" },
+        resumeCursorCwd: worktreeDir,
+      });
+      assert.notEqual(legacyMoved.providerThreadId, "legacy-sess-9");
+      assert.isTrue(legacyMoved.resumeFailed);
+
+      // 6. Native fork in the same checkout uses session/fork, while cross-checkout fork is refused.
+      const forkedSame = yield* adapter.startSession({
+        provider: ProviderDriverKind.make("cursor"),
+        threadId: ThreadId.make("acp-cwd-fork-same"),
+        cwd: mainDir,
+        runtimeMode: "full-access",
+        forkFrom: {
+          providerThreadId: moved.providerThreadId!,
+          sourceResumeCursor: moved.resumeCursor,
+        },
+      });
+      assert.isTrue(forkedSame.providerThreadId?.startsWith("sess-fork-"));
+
+      const forkedOtherExit = yield* adapter
+        .startSession({
+          provider: ProviderDriverKind.make("cursor"),
+          threadId: ThreadId.make("acp-cwd-fork-other"),
+          cwd: worktreeDir,
+          runtimeMode: "full-access",
+          forkFrom: {
+            providerThreadId: moved.providerThreadId!,
+            sourceResumeCursor: moved.resumeCursor,
+          },
+        })
+        .pipe(Effect.exit);
+      assert.isTrue(Exit.isFailure(forkedOtherExit));
+
+      const logged = yield* readLoggedMethods();
+      const resumeCalls = logged.filter((entry) => entry.method === "session/resume");
+      assert.equal(resumeCalls.length, 1);
+      assert.equal(resumeCalls[0]?.params?.sessionId, firstSessionId);
+      const newCalls = logged.filter((entry) => entry.method === "session/new");
+      assert.equal(newCalls.length, 3);
+      assert.equal(newCalls[1]?.params?.cwd, mainDir);
+      assert.equal(newCalls[2]?.params?.cwd, mainDir);
+      const forkCalls = logged.filter((entry) => entry.method === "session/fork");
+      assert.equal(forkCalls.length, 1);
+
+      yield* Fiber.interrupt(warningFiber);
+      assert.deepStrictEqual(warnings, []);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        ServerConfig.layerTest(process.cwd(), {
+          prefix: "threadlines-acp-cwd-resume-test-",
         }).pipe(Layer.provideMerge(NodeServices.layer)),
       ),
     ),

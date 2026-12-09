@@ -64,14 +64,35 @@ jobs:
           ref: ${{ inputs.ref || github.sha }}
           fetch-depth: 0
 
+      # Keep setup inline rather than calling ./.github/actions/setup-vp:
+      # workflow_dispatch can check out an older release tag that predates the
+      # local composite action.
       - name: Setup Vite+
         uses: voidzero-dev/setup-vp@cab1ab9eaff52d4857875f4f2c016e36af8f2c76 # v1.22.0
         with:
           node-version: "24"
-          cache: true
+          cache: false
           run-install: false
 
+      - id: pnpm_store
+        name: Resolve pnpm store path
+        shell: bash
+        run: |
+          set -euo pipefail
+          store_dir="$(vp pm cache dir | tr -d '\r' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+          printf 'path=%s\n' "$store_dir" >> "$GITHUB_OUTPUT"
+
+      - name: Restore pnpm store cache (read-only)
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.pnpm_store.outputs.path }}
+          key: pnpm-store-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml') }}
+          restore-keys: |
+            pnpm-store-v1-${{ runner.os }}-${{ runner.arch }}-
+
       - name: Install dependencies
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
         run: vp install --frozen-lockfile
 
       - name: Install Vercel CLI

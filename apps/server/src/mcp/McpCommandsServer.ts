@@ -28,6 +28,7 @@ import {
   unauthorizedMcpResponse,
 } from "./McpHttpServer.ts";
 import { type McpInvocationScope, mcpSessionRegistry } from "./McpSessionRegistry.ts";
+import { toolMeta } from "./toolLoading.ts";
 
 /** Which runtime a command tool call came from: the full credential scope. */
 export class McpCommandsInvocation extends Context.Service<
@@ -73,6 +74,8 @@ const toolDescription = new McpSchema.Tool({
     idempotentHint: Context.get(AskUserToRunTool.annotations, Tool.Idempotent),
     openWorldHint: Context.get(AskUserToRunTool.annotations, Tool.OpenWorld),
   },
+  // A toolkit passes `_meta` on by itself; here it is by hand (toolLoading.ts).
+  _meta: toolMeta(AskUserToRunTool),
 });
 
 const textResult = (text: string, isError: boolean, structured?: Record<string, unknown>) =>

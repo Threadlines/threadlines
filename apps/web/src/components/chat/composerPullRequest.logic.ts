@@ -28,7 +28,11 @@ import {
 } from "@threadlines/shared/pullRequestPolling";
 import {
   canAttemptPullRequestWrite,
+  canonicalHostFromUrl,
   hasConfirmedPullRequestWriteAccess,
+  parseAzureDevOpsPullRequestUrl,
+  parseBitbucketPullRequestUrl,
+  parseGiteaPullRequestUrl,
   parseGitLabMergeRequestUrl,
 } from "@threadlines/shared/sourceControl";
 
@@ -39,6 +43,7 @@ import {
   summarizePullRequestChecks,
   resolveMergeWhenReadyBlock,
   resolvePullRequestAutoMergeBlock,
+  resolvePullRequestMergeBlock,
   type ThreadPullRequest,
 } from "../pull-requests/pullRequests.logic";
 
@@ -73,7 +78,7 @@ export interface ComposerPullRequestChip {
 
 /** One status bucket of a check run, as the popover lists it. */
 export interface ComposerPullRequestCheckBucket {
-  readonly id: "pending" | "failure" | "success" | "skipped";
+  readonly id: "pending" | "expected" | "failure" | "success" | "skipped";
   readonly label: string;
   readonly count: number;
 }
@@ -150,9 +155,11 @@ export function composerPullRequestCheckBuckets(
   checks: readonly PullRequestCheck[],
 ): readonly ComposerPullRequestCheckBucket[] {
   const summary = summarizePullRequestChecks(checks);
+  const running = summary.pending - summary.expected;
   return (
     [
-      { id: "pending", label: "In progress", count: summary.pending },
+      { id: "pending", label: "In progress", count: running },
+      { id: "expected", label: "Expected", count: summary.expected },
       { id: "failure", label: "Failed", count: summary.failing },
       { id: "success", label: "Passed", count: summary.passing },
       { id: "skipped", label: "Skipped", count: summary.skipped },
@@ -315,8 +322,38 @@ export type ComposerAutoMergeControl =
   | { readonly kind: "hidden" }
   | { readonly kind: "queued" }
   | { readonly kind: "unavailable"; readonly reason: string }
-  | { readonly kind: "toggle"; readonly checked: boolean }
+  | { readonly kind: "toggle"; readonly checked: boolean; readonly status?: string | null }
   | { readonly kind: "server"; readonly checked: boolean; readonly status: string | null };
+
+/** Whether the branch must be updated before merging (and is not already queued or conflicting). */
+export function composerNeedsBranchUpdate(
+  detail: Pick<
+    PullRequestDetail,
+    | "state"
+    | "mergeability"
+    | "mergeGate"
+    | "baseComparison"
+    | "requiresUpToDateBranch"
+    | "mergeQueue"
+  >,
+): boolean {
+  if (detail.state !== "open" || detail.mergeability === "conflicting" || isInMergeQueue(detail)) {
+    return false;
+  }
+  return (
+    detail.mergeGate === "behind" ||
+    (detail.requiresUpToDateBranch === true && detail.baseComparison === "behind")
+  );
+}
+
+/** Whether the composer popover can offer an inline Update branch button for this pull request. */
+export function composerCanUpdateBranch(detail: PullRequestDetail): boolean {
+  return (
+    composerNeedsBranchUpdate(detail) &&
+    (detail.viewer.canUpdateBranch ?? canAttemptPullRequestWrite(detail.viewer)) &&
+    detail.capabilities.actions.includes("update-branch")
+  );
+}
 
 /** What the server weighs, besides the pull request itself, before it merges. */
 interface ServerAutoMergeContext {
@@ -359,6 +396,9 @@ export function composerAutoMergeControl(
       status: step.kind === "merge" ? "Merging shortly" : step.reason,
     };
   }
+  if (detail.provider === "bitbucket" || detail.provider === "gitea") {
+    return { kind: "hidden" };
+  }
   if (!canAttemptPullRequestWrite(detail.viewer)) {
     return { kind: "unavailable", reason: "Write access is needed to merge" };
   }
@@ -374,7 +414,10 @@ export function composerAutoMergeControl(
       detail.autoMergeEnabled ? "disable-auto-merge" : "enable-auto-merge",
     );
   if (hostCanArm && detail.autoMergeEnabled) {
-    return { kind: "toggle", checked: true };
+    const status = resolvePullRequestMergeBlock(detail);
+    return status === null
+      ? { kind: "toggle", checked: true }
+      : { kind: "toggle", checked: true, status };
   }
   const hostBlock = hostCanArm ? resolvePullRequestAutoMergeBlock(detail) : null;
   if (hostCanArm && hostBlock === null) {
@@ -499,19 +542,34 @@ function serverAutoMergeStep(
 
 /**
  * Whether the popover offers "Fix failing checks and review comments". GitHub
- * is always watched, and GitLab is watched when the connected server advertises
- * `gitLabPullRequestAutomation`. Until the detail lands there is nothing to say
- * the host is one the server can read, so the switch waits rather than
- * appearing and then vanishing.
+ * is always watched, and GitLab, Bitbucket Cloud, Azure DevOps, and
+ * Gitea/Forgejo are watched when the connected server advertises the matching
+ * capability. Until the detail lands there is nothing to say the host is one
+ * the server can read, so the switch waits rather than appearing and then
+ * vanishing.
  */
 export function composerAutoFixOffered(
   detail: PullRequestDetail | undefined,
-  options?: { readonly gitLabPullRequestAutomation?: boolean },
+  options?: {
+    readonly gitLabPullRequestAutomation?: boolean;
+    readonly bitbucketPullRequestAutomation?: boolean;
+    readonly azureDevOpsPullRequestAutomation?: boolean;
+    readonly giteaPullRequestAutomation?: boolean;
+  },
 ): boolean {
   if (detail?.provider === "github") {
     return true;
   }
-  return detail?.provider === "gitlab" && options?.gitLabPullRequestAutomation === true;
+  if (detail?.provider === "gitlab") {
+    return options?.gitLabPullRequestAutomation === true;
+  }
+  if (detail?.provider === "bitbucket") {
+    return options?.bitbucketPullRequestAutomation === true;
+  }
+  if (detail?.provider === "azure-devops") {
+    return options?.azureDevOpsPullRequestAutomation === true;
+  }
+  return detail?.provider === "gitea" && options?.giteaPullRequestAutomation === true;
 }
 
 /** The host's own checks or pipelines page for a change request. */
@@ -522,6 +580,32 @@ export function pullRequestChecksUrl(url: string, provider?: SourceControlProvid
     (provider === undefined && parseGitLabMergeRequestUrl(normalized) !== null)
   ) {
     return `${normalized}/pipelines`;
+  }
+  if (
+    provider === "bitbucket" ||
+    (provider === undefined && parseBitbucketPullRequestUrl(normalized) !== null)
+  ) {
+    return normalized;
+  }
+  if (
+    provider === "azure-devops" ||
+    (provider === undefined && parseAzureDevOpsPullRequestUrl(normalized) !== null)
+  ) {
+    return normalized;
+  }
+  if (provider === "gitea") {
+    return normalized;
+  }
+  if (provider === undefined) {
+    const urlHost = canonicalHostFromUrl(normalized);
+    if (
+      parseGiteaPullRequestUrl(
+        normalized,
+        urlHost !== null ? { allowedHosts: new Set([urlHost]) } : undefined,
+      ) !== null
+    ) {
+      return normalized;
+    }
   }
   return `${normalized}/checks`;
 }

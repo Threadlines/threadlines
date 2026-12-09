@@ -34,6 +34,8 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
+import { measurePathBytes } from "../../storage/measurePathBytes.ts";
+
 import * as Effect from "effect/Effect";
 
 import { openRegularFile } from "./AntigravityFileReads.ts";
@@ -330,6 +332,16 @@ export const antigravityTurnSteps = (profileDir: string, sessionId: string, afte
     }
   }).pipe(Effect.orElseSucceed(() => undefined));
 
+function antigravitySessionFileSegments(sessionId: string): ReadonlyArray<ReadonlyArray<string>> {
+  return [
+    ["conversations", `${sessionId}.db`],
+    ["conversations", `${sessionId}.db-wal`],
+    ["conversations", `${sessionId}.db-shm`],
+    ["conversations", `${sessionId}.db-journal`],
+    ["annotations", `${sessionId}.pbtxt`],
+  ];
+}
+
 /**
  * Removes the CLI's on-disk files for one throwaway session (model discovery,
  * sign-in verification, text generation) once its process has exited. Every
@@ -339,14 +351,7 @@ export const antigravityTurnSteps = (profileDir: string, sessionId: string, afte
 export const removeAntigravitySessionFiles = (profileDir: string, sessionId: string) =>
   Effect.promise(async () => {
     if (!SESSION_ID.test(sessionId)) return;
-    const files: ReadonlyArray<ReadonlyArray<string>> = [
-      ["conversations", `${sessionId}.db`],
-      ["conversations", `${sessionId}.db-wal`],
-      ["conversations", `${sessionId}.db-shm`],
-      ["conversations", `${sessionId}.db-journal`],
-      ["annotations", `${sessionId}.pbtxt`],
-    ];
-    for (const segments of files) {
+    for (const segments of antigravitySessionFileSegments(sessionId)) {
       const entry = await antigravityProfileEntry(profileDir, segments, "file");
       if (typeof entry !== "string") {
         await NodeFSP.rm(entry.path, { force: true }).catch(() => undefined);
@@ -538,6 +543,72 @@ async function verifiedChildConversationIds(
   return [...verified];
 }
 
+async function collectAntigravityConversationTree(
+  profileDir: string,
+  sessionId: string,
+  protectedSessionIds?: ReadonlySet<string>,
+): Promise<ReadonlyArray<string>> {
+  if (!SESSION_ID.test(sessionId)) return [];
+  if (protectedSessionIds?.has(sessionId)) return [];
+  const collected: Array<string> = [];
+  const seen = new Set<string>([sessionId]);
+  const queue: Array<{ readonly id: string; readonly depth: number }> = [
+    { id: sessionId, depth: 0 },
+  ];
+  while (queue.length > 0) {
+    const current = queue.shift()!;
+    collected.push(current.id);
+    if (current.depth >= MAX_DELETE_TREE_DEPTH || seen.size >= MAX_DELETE_TREE_NODES) continue;
+    const children = await verifiedChildConversationIds(profileDir, current.id).catch(() => []);
+    for (const childId of children) {
+      if (seen.size >= MAX_DELETE_TREE_NODES) break;
+      if (seen.has(childId) || protectedSessionIds?.has(childId)) continue;
+      seen.add(childId);
+      queue.push({ id: childId, depth: current.depth + 1 });
+    }
+  }
+  return collected;
+}
+
+/**
+ * Measures the on-disk paths and logical byte sizes that
+ * `removeAntigravityConversationTree` would delete for `sessionId`.
+ */
+export const measureAntigravityConversationTree = (
+  profileDir: string,
+  sessionId: string,
+  protectedSessionIds?: ReadonlySet<string>,
+) =>
+  Effect.promise(
+    async (): Promise<ReadonlyArray<{ readonly path: string; readonly bytes: number }>> => {
+      const ids = await collectAntigravityConversationTree(
+        profileDir,
+        sessionId,
+        protectedSessionIds,
+      );
+      const results: Array<{ readonly path: string; readonly bytes: number }> = [];
+      for (const id of ids) {
+        for (const segments of antigravitySessionFileSegments(id)) {
+          const entry = await antigravityProfileEntry(profileDir, segments, "file");
+          if (typeof entry !== "string") {
+            const measured = await measurePathBytes(entry.path);
+            if (measured.exists) {
+              results.push({ path: entry.path, bytes: measured.bytes });
+            }
+          }
+        }
+        const brainEntry = await antigravityProfileEntry(profileDir, ["brain", id], "directory");
+        if (typeof brainEntry !== "string") {
+          const measured = await measurePathBytes(brainEntry.path);
+          if (measured.exists) {
+            results.push({ path: brainEntry.path, bytes: measured.bytes });
+          }
+        }
+      }
+      return results;
+    },
+  );
+
 /**
  * Removes an Antigravity conversation and any verified descendant subagent
  * conversations owned by it inside `profileDir`. Skips `sessionId` or any
@@ -550,27 +621,9 @@ export const removeAntigravityConversationTree = (
   protectedSessionIds?: ReadonlySet<string>,
 ) =>
   Effect.gen(function* () {
-    if (!SESSION_ID.test(sessionId)) return;
-    if (protectedSessionIds?.has(sessionId)) return;
-    const toDelete: Array<string> = [];
-    const seen = new Set<string>([sessionId]);
-    const queue: Array<{ readonly id: string; readonly depth: number }> = [
-      { id: sessionId, depth: 0 },
-    ];
-    while (queue.length > 0) {
-      const current = queue.shift()!;
-      toDelete.push(current.id);
-      if (current.depth >= MAX_DELETE_TREE_DEPTH || seen.size >= MAX_DELETE_TREE_NODES) continue;
-      const children = yield* Effect.promise(() =>
-        verifiedChildConversationIds(profileDir, current.id).catch(() => []),
-      );
-      for (const childId of children) {
-        if (seen.size >= MAX_DELETE_TREE_NODES) break;
-        if (seen.has(childId) || protectedSessionIds?.has(childId)) continue;
-        seen.add(childId);
-        queue.push({ id: childId, depth: current.depth + 1 });
-      }
-    }
+    const toDelete = yield* Effect.promise(() =>
+      collectAntigravityConversationTree(profileDir, sessionId, protectedSessionIds),
+    );
     // Delete children before parents so a partial failure keeps parent links intact for inspection.
     for (const id of toDelete.toReversed()) {
       yield* removeAntigravitySessionFiles(profileDir, id);

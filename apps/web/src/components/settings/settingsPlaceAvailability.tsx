@@ -15,11 +15,15 @@ import {
   usePrimaryEnvironmentDescriptor,
   usePrimaryEnvironmentId,
 } from "../../environments/primary/context";
-import { useSavedEnvironmentRegistryStore } from "../../environments/runtime";
+import {
+  useSavedEnvironmentRegistryStore,
+  useSavedEnvironmentRuntimeStore,
+} from "../../environments/runtime";
 import { isElectron } from "../../env";
 import { usePrimarySessionAccess } from "../../hooks/useAuthAccess";
 import { useSettings } from "../../hooks/useSettings";
 import { pushAlertsSupport, relayLinkOf, usePushAlertsStore } from "../../pushAlerts/pushAlerts";
+import { useStore } from "../../store";
 import {
   canSetDesktopBackgroundOptions,
   useDesktopBackgroundOptions,
@@ -83,6 +87,10 @@ export interface PlaceSignals {
   readonly projectContext: boolean;
   /** This computer's server supports configuring a custom worktrees directory. */
   readonly customWorktreesDirectory: boolean;
+  /** This computer's server supports scoped Agent Git rules. */
+  readonly sourceControlAgentGitRules: boolean;
+  /** This computer's server supports Jujutsu (jj) VCS repositories and settings. */
+  readonly vcsJujutsu: boolean;
   /** This computer's server has devices (capability `devices`). */
   readonly devices: boolean;
   /** This computer is a Mac whose server offers Mac app and Chrome control (capability `computerControl`). */
@@ -111,7 +119,14 @@ const SHOWN_WHEN: Partial<Record<SettingsPlaceSearchId, (signals: PlaceSignals) 
   "general.agentsPanel": (s) => !s.phone,
   "sourceControl.panel": (s) => !s.phone,
   "sourceControl.openPanelByDefault": (s) => !s.phone,
+  "sourceControl.jjBinaryPath": (s) => s.vcsJujutsu,
   "sourceControl.worktreesDirectory": (s) => s.customWorktreesDirectory,
+  "sourceControl.agentGitRules": (s) => s.sourceControlAgentGitRules,
+  "sourceControl.agentGitCommits": (s) => s.sourceControlAgentGitRules,
+  "sourceControl.agentGitPush": (s) => s.sourceControlAgentGitRules,
+  "sourceControl.agentGitPullRequests": (s) => s.sourceControlAgentGitRules,
+  "sourceControl.agentGitForcePush": (s) => s.sourceControlAgentGitRules,
+  "sourceControl.agentGitTrailers": (s) => s.sourceControlAgentGitRules,
   "general.speechModel": (s) => s.dictationSupported,
   "general.holdToRecord": (s) => s.dictationSupported,
   "general.downloadedModels": (s) => s.dictationSupported && s.dictationModelsDownloaded,
@@ -180,6 +195,8 @@ const STATIC_SIGNALS: PlaceSignals = {
   remotelyReachable: true,
   projectContext: true,
   customWorktreesDirectory: true,
+  sourceControlAgentGitRules: true,
+  vcsJujutsu: true,
   devices: true,
   computerControl: true,
   claudeEnabled: true,
@@ -263,13 +280,31 @@ function usePlaceSignals(phone: boolean, host: SettingsSearchHost): PlaceSignals
     host.searchSession,
   );
   const primaryDescriptor = usePrimaryEnvironmentDescriptor();
-  const primaryCapabilities = primaryDescriptor?.capabilities;
-  const outsideAgents = primaryCapabilities?.outsideAgents === true;
-  const projectContext = primaryCapabilities?.projectContext === true;
-  const customWorktreesDirectory = primaryCapabilities?.customWorktreesDirectory === true;
-  const devices = primaryCapabilities?.devices === true;
+  const activeEnvironmentId = useStore((state) => (phone ? state.activeEnvironmentId : null));
+  const activeSavedDescriptor = useSavedEnvironmentRuntimeStore((state) => {
+    if (!phone || !activeEnvironmentId) return null;
+    const runtime = state.byId[activeEnvironmentId];
+    if (
+      runtime?.connectionState !== "connected" ||
+      runtime.serverConfig === null ||
+      runtime.serverConfigStale
+    ) {
+      return null;
+    }
+    return runtime.descriptor ?? runtime.serverConfig.environment ?? null;
+  });
+  const effectiveDescriptor = phone
+    ? (primaryDescriptor ?? activeSavedDescriptor)
+    : primaryDescriptor;
+  const capabilities = effectiveDescriptor?.capabilities;
+  const outsideAgents = capabilities?.outsideAgents === true;
+  const projectContext = capabilities?.projectContext === true;
+  const customWorktreesDirectory = capabilities?.customWorktreesDirectory === true;
+  const sourceControlAgentGitRules = capabilities?.sourceControlAgentGitRules === true;
+  const vcsJujutsu = capabilities?.vcsJujutsu === true;
+  const devices = capabilities?.devices === true;
   const computerControl =
-    primaryCapabilities?.computerControl === true && primaryDescriptor?.platform.os === "darwin";
+    capabilities?.computerControl === true && effectiveDescriptor?.platform.os === "darwin";
   const alertsSupport = pushAlertsSupport();
   const alertsShown = alertsSupport !== "unsupported" && alertComputers > 0;
   const canSetBackground = background !== null && canSetDesktopBackgroundOptions();
@@ -293,6 +328,8 @@ function usePlaceSignals(phone: boolean, host: SettingsSearchHost): PlaceSignals
       remotelyReachable: isElectron ? desktopReach : authPolicy === "remote-reachable",
       projectContext,
       customWorktreesDirectory,
+      sourceControlAgentGitRules,
+      vcsJujutsu,
       devices,
       computerControl,
       claudeEnabled,
@@ -319,6 +356,8 @@ function usePlaceSignals(phone: boolean, host: SettingsSearchHost): PlaceSignals
       phone,
       projectContext,
       role,
+      sourceControlAgentGitRules,
+      vcsJujutsu,
     ],
   );
 }

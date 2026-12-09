@@ -38,6 +38,7 @@ import {
 import { worktreeFolderNameForBranch } from "@threadlines/shared/git";
 import { areFilesystemPathsEqual } from "@threadlines/shared/path";
 import { setupProjectScript } from "@threadlines/shared/projectScripts";
+import { resolveEffectiveSourceControlSettings } from "@threadlines/shared/serverSettings";
 import * as NodeFs from "node:fs/promises";
 import { basename, join } from "node:path";
 
@@ -225,7 +226,7 @@ interface PlacedWorktree {
 const make = Effect.gen(function* () {
   const { worktreesDir } = yield* ServerConfig;
   const serverSettings = yield* Effect.serviceOption(ServerSettingsService);
-  const readWorktreePreferences = () =>
+  const readWorktreePreferences = (projectId: ProjectId | undefined) =>
     Option.match(serverSettings, {
       onNone: () =>
         Effect.succeed({
@@ -241,7 +242,9 @@ const make = Effect.gen(function* () {
               settings.worktreesDirectory,
             ),
             usesCustomDirectory: settings.worktreesDirectory.trim().length > 0,
-            usesSubmodules: settings.worktreeSubmodules !== "none",
+            usesSubmodules:
+              resolveEffectiveSourceControlSettings(settings, projectId).worktreeSubmodules !==
+              "none",
           })),
           Effect.catch(() =>
             Effect.succeed({
@@ -297,6 +300,7 @@ const make = Effect.gen(function* () {
   const ensureWorktree = (
     worktree: NonNullable<SetupPlan["worktree"]>,
     claimantThreadId: ThreadId,
+    projectId: ProjectId | undefined,
   ) =>
     Effect.gen(function* () {
       const cwd = worktree.projectCwd;
@@ -327,7 +331,7 @@ const make = Effect.gen(function* () {
           saveSnapshot: false,
         });
       }
-      const worktreePrefs = yield* readWorktreePreferences();
+      const worktreePrefs = yield* readWorktreePreferences(projectId);
       const branchExists = yield* gitWorkflow.branchExists({
         cwd,
         branchName: worktree.branch,
@@ -335,6 +339,7 @@ const make = Effect.gen(function* () {
       if (branchExists) {
         const created = yield* gitWorkflow.createWorktree({
           cwd,
+          ...(projectId !== undefined ? { projectId } : {}),
           refName: worktree.branch,
           path: `${join(worktreePrefs.activeWorktreesDir, basename(cwd), worktreeFolderNameForBranch(worktree.branch))}-${crypto.randomUUID().slice(0, 4)}`,
         });
@@ -397,6 +402,7 @@ const make = Effect.gen(function* () {
 
       const created = yield* gitWorkflow.createWorktree({
         cwd,
+        ...(projectId !== undefined ? { projectId } : {}),
         refName: resolvedBase.refName,
         newRefName: worktree.branch,
         path: null,
@@ -610,10 +616,11 @@ const make = Effect.gen(function* () {
         found !== undefined && plan.fitExisting !== undefined
           ? yield* plan.fitExisting(found)
           : found;
+      const projectId = existing?.projectId ?? plan.create?.projectId;
       const placed =
         plan.worktree === undefined || (existing?.worktreePath ?? null) !== null
           ? undefined
-          : yield* ensureWorktree(plan.worktree, plan.threadId).pipe(
+          : yield* ensureWorktree(plan.worktree, plan.threadId, projectId).pipe(
               Effect.mapError(failedAt("worktree")),
             );
 
@@ -625,7 +632,6 @@ const make = Effect.gen(function* () {
             );
 
       yield* plan.proceed("turn");
-      const projectId = existing?.projectId ?? plan.create?.projectId;
       const worktreePath =
         placed?.path ?? existing?.worktreePath ?? plan.create?.worktreePath ?? null;
       const claim =

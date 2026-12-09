@@ -4257,13 +4257,36 @@ routing.layer("ProviderServiceLive routing", (it) => {
             provider?: string;
             cwd?: string;
             resumeCursor?: unknown;
+            resumeCursorCwd?: string;
             threadId?: string;
           };
           assert.equal(startPayload.provider, "claudeAgent");
           assert.equal(startPayload.cwd, "/tmp/project-claude-cwd");
+          assert.equal(startPayload.resumeCursorCwd, "/tmp/project-claude-cwd");
           assert.deepEqual(startPayload.resumeCursor, initial.resumeCursor);
           assert.equal(startPayload.threadId, initial.threadId);
         }
+
+        // Switching to a new cwd still passes the persisted binding's old cwd as resumeCursorCwd
+        // even when resumeCursor is explicitly null, so cwd-bound adapters catch legacy switches.
+        secondClaude.startSession.mockClear();
+        yield* Effect.gen(function* () {
+          const provider = yield* ProviderService;
+          yield* provider.startSession(initial.threadId, {
+            provider: ProviderDriverKind.make("claudeAgent"),
+            providerInstanceId: claudeAgentInstanceId,
+            threadId: initial.threadId,
+            cwd: "/tmp/project-claude-main",
+            resumeCursor: null,
+            runtimeMode: "full-access",
+          });
+        }).pipe(Effect.provide(secondProviderLayer));
+
+        const switchedStartInput = secondClaude.startSession.mock.calls[0]?.[0] as
+          | { cwd?: string; resumeCursorCwd?: string }
+          | undefined;
+        assert.equal(switchedStartInput?.cwd, "/tmp/project-claude-main");
+        assert.equal(switchedStartInput?.resumeCursorCwd, "/tmp/project-claude-cwd");
 
         fs.rmSync(tempDir, { recursive: true, force: true });
       }).pipe(Effect.provide(NodeServices.layer)),

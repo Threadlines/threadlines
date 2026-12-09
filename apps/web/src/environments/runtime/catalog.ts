@@ -523,6 +523,18 @@ export interface SavedEnvironmentRuntimeState {
   readonly role: AuthSessionRole | null;
   readonly descriptor: ExecutionEnvironmentDescriptor | null;
   readonly serverConfig: ServerConfig | null;
+  /**
+   * True after a disconnect, reconnect, or connection error while the retained
+   * `serverConfig` has not yet been replaced by a fresh snapshot on the current
+   * connection. Settings writers refuse edits until a fresh snapshot lands.
+   */
+  readonly serverConfigStale?: boolean;
+  /**
+   * Monotonic counter bumped each time the ordered config stream delivers a
+   * snapshot or settings update for this computer, so stale RPC replies never
+   * overwrite newer server-pushed state.
+   */
+  readonly serverConfigStreamVersion?: number;
   readonly connectedAt: string | null;
   readonly disconnectedAt: string | null;
   /** "Connect a device" computers: how the current connection reaches it. */
@@ -561,6 +573,8 @@ const DEFAULT_SAVED_ENVIRONMENT_RUNTIME_STATE: SavedEnvironmentRuntimeState = Ob
   role: null,
   descriptor: null,
   serverConfig: null,
+  serverConfigStale: false,
+  serverConfigStreamVersion: 0,
   connectedAt: null,
   disconnectedAt: null,
   route: null,
@@ -653,5 +667,6 @@ export function readEnvironmentDescriptor(
   if (primary?.environmentId === environmentId) {
     return primary;
   }
-  return useSavedEnvironmentRuntimeStore.getState().byId[environmentId]?.descriptor ?? null;
+  const runtime = useSavedEnvironmentRuntimeStore.getState().byId[environmentId];
+  return runtime?.descriptor ?? runtime?.serverConfig?.environment ?? null;
 }

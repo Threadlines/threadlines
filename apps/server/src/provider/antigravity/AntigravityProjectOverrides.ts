@@ -799,6 +799,12 @@ export async function materializeAntigravityProjectOverlay(input: {
    */
   readonly forceMcpConfigOverlay?: boolean | undefined;
   /**
+   * Disables all account-configured MCP servers in the overlay by writing an
+   * empty `{ "mcpServers": {} }` `config/mcp_config.json`, while keeping
+   * `config/plugins` intact so Antigravity does not prune `plugin_data/`.
+   */
+  readonly disableAllMcpServers?: boolean | undefined;
+  /**
    * Optional per-server transform applied to each entry in the overlay's `config/mcp_config.json`
    * after overrides, env patches, and disable flags have been merged (e.g. wrapping stdio entries
    * with the MCP elicitation proxy).
@@ -809,6 +815,7 @@ export async function materializeAntigravityProjectOverlay(input: {
   ) => Record<string, unknown>;
 }): Promise<string> {
   const overrides = await readAntigravityProjectOverrides(input.profileDir, input.cwd);
+  const hasDisableAllMcpServers = input.disableAllMcpServers === true;
   const hasDisableMcpServers =
     input.disableMcpServers !== undefined && input.disableMcpServers.size > 0;
   const hasMcpEnvOverrides =
@@ -818,6 +825,7 @@ export async function materializeAntigravityProjectOverlay(input: {
     input.forceMcpConfigOverlay === true && input.baseMcpConfigSnapshot != null;
   if (
     !hasAnyAntigravityProjectOverrides(overrides) &&
+    !hasDisableAllMcpServers &&
     !hasDisableMcpServers &&
     !hasMcpEnvOverrides &&
     !hasForcedMcpOverlay
@@ -858,6 +866,7 @@ export async function materializeAntigravityProjectOverlay(input: {
   await fs.mkdir(overlayConfigDir, { recursive: true, mode: 0o700 });
   const hasConfigSkillOverrides = Object.keys(overrides.skills["config/skills"]).length > 0;
   const hasMcpServerOverrides =
+    hasDisableAllMcpServers ||
     Object.keys(overrides.mcpServers).length > 0 ||
     hasDisableMcpServers ||
     hasMcpEnvOverrides ||
@@ -893,7 +902,13 @@ export async function materializeAntigravityProjectOverlay(input: {
     { mode: 0o600 },
   );
 
-  if (hasMcpServerOverrides) {
+  if (hasDisableAllMcpServers) {
+    await fs.writeFile(
+      join(overlayConfigDir, "mcp_config.json"),
+      `${JSON.stringify({ mcpServers: {} }, null, 2)}\n`,
+      { mode: 0o600 },
+    );
+  } else if (hasMcpServerOverrides) {
     const baseMcpConfig =
       input.baseMcpConfigSnapshot !== undefined
         ? input.baseMcpConfigSnapshot

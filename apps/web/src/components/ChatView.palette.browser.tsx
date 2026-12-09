@@ -250,6 +250,7 @@ describe("ChatView (full app): command palette and search", () => {
       await vi.waitFor(() => expect(getOfferedCommands().has("thread.rename")).toBe(true));
       expect([...getOfferedCommands().keys()].toSorted()).toEqual([
         "app.reportProblem",
+        "app.starOnGitHub",
         "app.whatsNew",
         "chat.find",
         "chat.new",
@@ -307,6 +308,7 @@ describe("ChatView (full app): command palette and search", () => {
       await vi.waitFor(() => expect(getOfferedCommands().has("terminal.toggle")).toBe(false));
       expect([...getOfferedCommands().keys()].toSorted()).toEqual([
         "app.reportProblem",
+        "app.starOnGitHub",
         "app.whatsNew",
         "chat.newGeneral",
         "chat.newIn",

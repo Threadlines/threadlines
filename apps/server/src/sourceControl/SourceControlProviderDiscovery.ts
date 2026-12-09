@@ -9,6 +9,7 @@ import type {
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import { isCommandAvailable } from "@threadlines/shared/shell";
+import { normalizeSourceControlAuthHost } from "@threadlines/shared/sourceControl";
 
 import type * as SourceControlProvider from "./SourceControlProvider.ts";
 import type * as VcsProcess from "../vcs/VcsProcess.ts";
@@ -59,6 +60,11 @@ export type SourceControlCliDiscoverySpec = SourceControlDiscoverySpecBase & {
   readonly authArgs: ReadonlyArray<string>;
   readonly env?: NodeJS.ProcessEnv;
   readonly parseAuth: (input: SourceControlAuthProbeInput) => SourceControlProviderAuth;
+  /** Optional custom auth probe used after CLI and prerequisite checks pass. */
+  readonly probeAuth?: (input: {
+    readonly process: VcsProcess.VcsProcessShape;
+    readonly cwd: string;
+  }) => Effect.Effect<SourceControlProviderAuth, never>;
   readonly refineUnknownRemote?: (
     input: SourceControlUnknownRemoteRefinementInput,
   ) => SourceControlProviderInfo | null;
@@ -67,6 +73,10 @@ export type SourceControlCliDiscoverySpec = SourceControlDiscoverySpecBase & {
 export type SourceControlApiDiscoverySpec = SourceControlDiscoverySpecBase & {
   readonly type: "api";
   readonly probeAuth: Effect.Effect<SourceControlProviderAuth, never>;
+  readonly refineUnknownRemote?: (input: {
+    readonly cwd: string;
+    readonly context: SourceControlProvider.SourceControlProviderContext;
+  }) => Effect.Effect<SourceControlProviderInfo | null>;
 };
 
 export type SourceControlProviderDiscoverySpec =
@@ -75,6 +85,10 @@ export type SourceControlProviderDiscoverySpec =
 
 type SourceControlCliRemoteRefinementSpec = SourceControlCliDiscoverySpec & {
   readonly refineUnknownRemote: NonNullable<SourceControlCliDiscoverySpec["refineUnknownRemote"]>;
+};
+
+type SourceControlApiRemoteRefinementSpec = SourceControlApiDiscoverySpec & {
+  readonly refineUnknownRemote: NonNullable<SourceControlApiDiscoverySpec["refineUnknownRemote"]>;
 };
 
 export type CommandAvailability = (command: string) => boolean;
@@ -361,6 +375,18 @@ export function probeSourceControlProvider(input: {
         } satisfies SourceControlProviderDiscoveryItem);
       }
 
+      if (spec.probeAuth !== undefined) {
+        return spec.probeAuth({ process: input.process, cwd: input.cwd }).pipe(
+          Effect.map(
+            (auth) =>
+              ({
+                ...item,
+                auth,
+              }) satisfies SourceControlProviderDiscoveryItem,
+          ),
+        );
+      }
+
       return input.process
         .run({
           operation: "source-control.discovery.auth",
@@ -404,32 +430,76 @@ export const refineUnknownRemoteProvider = Effect.fn("refineUnknownRemoteProvide
     }
     const context = input.context;
 
-    const providers = yield* Effect.forEach(input.specs.filter(isCliRemoteRefinementSpec), (spec) =>
-      input.process
-        .run({
-          operation: "source-control.discovery.refine-unknown-remote",
-          command: spec.executable,
-          args: spec.authArgs,
-          cwd: input.cwd,
-          ...(spec.env !== undefined ? { env: spec.env } : {}),
-          allowNonZeroExit: true,
-          timeoutMs: 5_000,
-          maxOutputBytes: 131_072,
-          appendTruncationMarker: false,
-        })
-        .pipe(
-          Effect.map((auth) =>
-            spec.refineUnknownRemote({
-              cwd: input.cwd,
-              context,
-              auth,
-            }),
-          ),
-          Effect.catch(() => Effect.succeed(null)),
-        ),
+    const apiSpecs = input.specs.filter(
+      (spec): spec is SourceControlApiRemoteRefinementSpec =>
+        spec.type === "api" && spec.refineUnknownRemote !== undefined,
     );
-    const provider = providers.find((candidate) => candidate !== null);
+    const remoteHttpAuthority = (() => {
+      const trimmed = context.remoteUrl.trim();
+      if (!/^https?:\/\//iu.test(trimmed)) return null;
+      try {
+        return normalizeSourceControlAuthHost(new URL(trimmed).host);
+      } catch {
+        return null;
+      }
+    })();
 
-    return provider ? { ...context, provider } : context;
+    // When an HTTPS remote uses a non-default port, prefer an exact-authority
+    // API match (e.g. Gitea on :8443) before a default-port CLI hostname match.
+    if (remoteHttpAuthority !== null && remoteHttpAuthority.includes(":")) {
+      const apiProviders = yield* Effect.forEach(apiSpecs, (spec) =>
+        spec
+          .refineUnknownRemote({ cwd: input.cwd, context })
+          .pipe(Effect.catch(() => Effect.succeed(null))),
+      );
+      const exactApiMatch = apiProviders.find(
+        (candidate) =>
+          candidate !== null &&
+          normalizeSourceControlAuthHost(candidate.baseUrl) === remoteHttpAuthority,
+      );
+      if (exactApiMatch) {
+        return { ...context, provider: exactApiMatch };
+      }
+    }
+
+    const cliProviders = yield* Effect.forEach(
+      input.specs.filter(isCliRemoteRefinementSpec),
+      (spec) =>
+        input.process
+          .run({
+            operation: "source-control.discovery.refine-unknown-remote",
+            command: spec.executable,
+            args: spec.authArgs,
+            cwd: input.cwd,
+            ...(spec.env !== undefined ? { env: spec.env } : {}),
+            allowNonZeroExit: true,
+            timeoutMs: 5_000,
+            maxOutputBytes: 131_072,
+            appendTruncationMarker: false,
+          })
+          .pipe(
+            Effect.map((auth) =>
+              spec.refineUnknownRemote({
+                cwd: input.cwd,
+                context,
+                auth,
+              }),
+            ),
+            Effect.catch(() => Effect.succeed(null)),
+          ),
+    );
+    const cliMatch = cliProviders.find((candidate) => candidate !== null);
+    if (cliMatch) {
+      return { ...context, provider: cliMatch };
+    }
+
+    const apiProviders = yield* Effect.forEach(apiSpecs, (spec) =>
+      spec
+        .refineUnknownRemote({ cwd: input.cwd, context })
+        .pipe(Effect.catch(() => Effect.succeed(null))),
+    );
+    const apiMatch = apiProviders.find((candidate) => candidate !== null);
+
+    return apiMatch ? { ...context, provider: apiMatch } : context;
   },
 );

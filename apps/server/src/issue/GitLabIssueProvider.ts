@@ -44,6 +44,47 @@ const PROVIDER_KIND = "gitlab" as const;
 const MAX_PAGE_SIZE = 100;
 const PROJECT_CONCURRENCY = 4;
 const GITLAB_DEVELOPER_ACCESS_LEVEL = 30;
+const MAX_AWARD_GRAPHQL_PAGES = 10;
+const MAX_REST_AWARD_PAGES = 5;
+
+const GITLAB_ISSUE_AWARDS_GRAPHQL_QUERY = `query($fullPath: ID!, $iid: String!, $after: String) {
+  project(fullPath: $fullPath) {
+    issue(iid: $iid) {
+      awardEmoji(first: 100) {
+        pageInfo {
+          hasNextPage
+        }
+        nodes {
+          name
+          user { username }
+        }
+      }
+      notes(first: 100, after: $after) {
+        pageInfo {
+          hasNextPage
+          endCursor
+        }
+        nodes {
+          id
+          awardEmoji(first: 100) {
+            pageInfo {
+              hasNextPage
+            }
+            nodes {
+              name
+              user { username }
+            }
+          }
+        }
+      }
+    }
+  }
+}`;
+
+function gitLabNoteIdFromGid(gid: string | null | undefined): string | null {
+  const id = gid?.trim().split("/").at(-1);
+  return id !== undefined && /^\d+$/u.test(id) ? id : null;
+}
 
 export const GITLAB_ISSUE_CAPABILITIES: IssueCapabilities = {
   comment: true,
@@ -690,13 +731,20 @@ export const make = Effect.fn("makeGitLabIssueProvider")(function* () {
       // Scope === "maintained": query each discovered writable project directly (never /issues?scope=all,
       // which GitLab.com rejects with HTTP 400) and merge losslessly across projects.
       const allMaintained = input.maintainedContainers ?? [];
+      const alwaysInclude = new Set(
+        (input.alwaysIncludeContainers ?? []).map((name) => name.trim().toLowerCase()),
+      );
       const targetContainers = input.container
         ? allMaintained.filter(
             (candidate) =>
               candidate.container.toLowerCase() === input.container!.trim().toLowerCase(),
           )
         : input.state === "open"
-          ? allMaintained.filter((candidate) => candidate.openIssueCount !== 0)
+          ? allMaintained.filter(
+              (candidate) =>
+                candidate.openIssueCount !== 0 ||
+                alwaysInclude.has(candidate.container.toLowerCase()),
+            )
           : allMaintained;
 
       if (targetContainers.length === 0) {
@@ -783,6 +831,158 @@ export const make = Effect.fn("makeGitLabIssueProvider")(function* () {
       } satisfies ProviderIssuePage;
     });
 
+  const readRestAwardEmoji = (input: {
+    readonly operation: string;
+    readonly cwd: string;
+    readonly host: string;
+    readonly basePath: string;
+    readonly viewerLogin: string | null;
+  }): Effect.Effect<ReadonlyArray<IssueReaction>> =>
+    Effect.gen(function* () {
+      const allAwards: RawGitLabAward[] = [];
+      for (let page = 1; page <= MAX_REST_AWARD_PAGES; page += 1) {
+        const payload = yield* api({
+          operation: input.operation,
+          cwd: input.cwd,
+          host: input.host,
+          path: `${input.basePath}?per_page=100&page=${page}`,
+        }).pipe(Effect.catch(() => Effect.succeed([])));
+        const rows = Array.isArray(payload) ? (payload as ReadonlyArray<RawGitLabAward>) : [];
+        allAwards.push(...rows);
+        if (rows.length < 100) break;
+      }
+      return aggregateAwards(allAwards, input.viewerLogin);
+    });
+
+  const readIssueAwardsGraphQl = (input: {
+    readonly cwd: string;
+    readonly host: string;
+    readonly container: string;
+    readonly number: number;
+    readonly viewerLogin: string | null;
+    readonly targetNoteIds: ReadonlySet<string>;
+  }): Effect.Effect<
+    {
+      readonly issueReactions: ReadonlyArray<IssueReaction> | null;
+      readonly reactionsByNoteId: ReadonlyMap<string, ReadonlyArray<IssueReaction>>;
+      readonly seenNoteIds: ReadonlySet<string>;
+      readonly truncatedNoteIds: ReadonlySet<string>;
+    },
+    IssueProviderError
+  > =>
+    Effect.gen(function* () {
+      let issueReactions: ReadonlyArray<IssueReaction> | null = [];
+      const reactionsByNoteId = new Map<string, ReadonlyArray<IssueReaction>>();
+      const seenNoteIds = new Set<string>();
+      const truncatedNoteIds = new Set<string>();
+      let after: string | null = null;
+
+      for (let pageIndex = 0; pageIndex < MAX_AWARD_GRAPHQL_PAGES; pageIndex += 1) {
+        const payload = yield* api({
+          operation: "getIssue.awardsGraphQl",
+          cwd: input.cwd,
+          host: input.host,
+          method: "POST",
+          path: "graphql",
+          body: {
+            query: GITLAB_ISSUE_AWARDS_GRAPHQL_QUERY,
+            variables: {
+              fullPath: input.container,
+              iid: String(input.number),
+              ...(after ? { after } : {}),
+            },
+          },
+        });
+
+        const envelope = payload as {
+          readonly data?: {
+            readonly project?: {
+              readonly issue?: {
+                readonly awardEmoji?: {
+                  readonly pageInfo?: { readonly hasNextPage?: boolean } | null;
+                  readonly nodes?: ReadonlyArray<RawGitLabAward | null> | null;
+                } | null;
+                readonly notes?: {
+                  readonly pageInfo?: {
+                    readonly hasNextPage?: boolean;
+                    readonly endCursor?: string | null;
+                  } | null;
+                  readonly nodes?: ReadonlyArray<{
+                    readonly id?: string | null;
+                    readonly awardEmoji?: {
+                      readonly pageInfo?: { readonly hasNextPage?: boolean } | null;
+                      readonly nodes?: ReadonlyArray<RawGitLabAward | null> | null;
+                    } | null;
+                  } | null> | null;
+                } | null;
+              } | null;
+            } | null;
+          } | null;
+          readonly errors?: ReadonlyArray<{ readonly message?: string }>;
+        } | null;
+
+        // Treat any GraphQL error (including partial field errors on `awardEmoji`) as
+        // a failure so callers fall back cleanly to REST instead of hiding reactions.
+        if (Array.isArray(envelope?.errors) && envelope.errors.length > 0) {
+          return yield* new IssueProviderError({
+            provider: PROVIDER_KIND,
+            operation: "getIssue.awardsGraphQl",
+            reason: "failed",
+            detail: envelope.errors[0]?.message ?? "GitLab GraphQL returned an error.",
+          });
+        }
+
+        const issue = envelope?.data?.project?.issue;
+        if (!issue) {
+          return yield* new IssueProviderError({
+            provider: PROVIDER_KIND,
+            operation: "getIssue.awardsGraphQl",
+            reason: "failed",
+            detail: "GitLab GraphQL did not return issue award data.",
+          });
+        }
+
+        if (pageIndex === 0) {
+          if (issue.awardEmoji?.pageInfo?.hasNextPage === true) {
+            // More than 100 awards on the issue itself; let getIssue paginate via REST.
+            issueReactions = null;
+          } else {
+            const rawIssueAwards = (issue.awardEmoji?.nodes ?? []).filter(
+              (award): award is RawGitLabAward => award !== null,
+            );
+            issueReactions = aggregateAwards(rawIssueAwards, input.viewerLogin);
+          }
+        }
+
+        for (const note of issue.notes?.nodes ?? []) {
+          const noteId = gitLabNoteIdFromGid(note?.id);
+          if (noteId === null) continue;
+          seenNoteIds.add(noteId);
+          if (note?.awardEmoji?.pageInfo?.hasNextPage === true) {
+            truncatedNoteIds.add(noteId);
+            continue;
+          }
+          const rawNoteAwards = (note?.awardEmoji?.nodes ?? []).filter(
+            (award): award is RawGitLabAward => award !== null,
+          );
+          if (rawNoteAwards.length > 0) {
+            reactionsByNoteId.set(noteId, aggregateAwards(rawNoteAwards, input.viewerLogin));
+          }
+        }
+
+        const allTargetsCovered =
+          input.targetNoteIds.size === 0 ||
+          [...input.targetNoteIds].every((id) => seenNoteIds.has(id));
+        const pageInfo = issue.notes?.pageInfo;
+        if (allTargetsCovered || !pageInfo?.hasNextPage || !pageInfo.endCursor) {
+          break;
+        }
+        after = pageInfo.endCursor;
+      }
+
+      return { issueReactions, reactionsByNoteId, seenNoteIds, truncatedNoteIds };
+    });
+
   const readIssueNotes = (input: {
     readonly cwd: string;
     readonly host: string;
@@ -808,6 +1008,7 @@ export const make = Effect.fn("makeGitLabIssueProvider")(function* () {
       const rows = Array.isArray(payload) ? payload : [];
       const viewerLower = input.viewerLogin?.trim().toLowerCase() ?? "";
       const comments: IssueComment[] = [];
+      const targetNoteIds = new Set<string>();
       for (const item of rows) {
         const note = item as {
           readonly id?: number;
@@ -818,9 +1019,11 @@ export const make = Effect.fn("makeGitLabIssueProvider")(function* () {
           readonly author?: RawGitLabUser | null;
         };
         if (note.system === true || typeof note.id !== "number" || !note.created_at) continue;
+        const id = String(note.id);
+        targetNoteIds.add(id);
         const author = normalizeActor(note.author);
         comments.push({
-          id: String(note.id),
+          id,
           author,
           body: note.body ?? "",
           bodyFormat: "markdown",
@@ -831,65 +1034,119 @@ export const make = Effect.fn("makeGitLabIssueProvider")(function* () {
           viewerIsAuthor: viewerLower.length > 0 && author?.login.toLowerCase() === viewerLower,
         });
       }
+
+      const awards = yield* readIssueAwardsGraphQl({
+        cwd: input.cwd,
+        host: input.host,
+        container: input.container,
+        number: input.number,
+        viewerLogin: input.viewerLogin,
+        targetNoteIds,
+      }).pipe(Effect.catch(() => Effect.succeed(null)));
+
+      const reactionsByNoteId = new Map<string, ReadonlyArray<IssueReaction>>(
+        awards?.reactionsByNoteId ?? [],
+      );
+
+      // Fall back to paginated REST note awards ONLY for notes on this page that
+      // GraphQL did not cover (GraphQL disabled/errored, >1000 notes, or >100 awards on a note).
+      const notesNeedingRestFallback = [...targetNoteIds].filter(
+        (id) => awards === null || !awards.seenNoteIds.has(id) || awards.truncatedNoteIds.has(id),
+      );
+      if (notesNeedingRestFallback.length > 0) {
+        const noteBasePrefix = `projects/${encodeProjectPath(input.container)}/issues/${input.number}/notes`;
+        yield* Effect.forEach(
+          notesNeedingRestFallback,
+          (noteId) =>
+            readRestAwardEmoji({
+              operation: "listComments.noteAwardsFallback",
+              cwd: input.cwd,
+              host: input.host,
+              basePath: `${noteBasePrefix}/${encodeURIComponent(noteId)}/award_emoji`,
+              viewerLogin: input.viewerLogin,
+            }).pipe(
+              Effect.tap((noteReactions) =>
+                Effect.sync(() => {
+                  reactionsByNoteId.set(noteId, noteReactions);
+                }),
+              ),
+              Effect.asVoid,
+            ),
+          { concurrency: PROJECT_CONCURRENCY, discard: true },
+        );
+      }
+
+      const enrichedComments = comments.map((comment) => ({
+        ...comment,
+        reactions: reactionsByNoteId.get(comment.id) ?? [],
+      }));
+
       const hasMore = rows.length >= Math.min(input.limit, MAX_PAGE_SIZE);
       return {
-        comments,
+        comments: enrichedComments,
         hasMore,
         nextCursor: hasMore ? String(input.page + 1) : null,
-      } satisfies IssueCommentsPage;
+        issueReactions: awards?.issueReactions ?? null,
+      };
     });
 
   const getIssue: IssueProviderApi["getIssue"] = (input) =>
     Effect.gen(function* () {
       const host = resolveHost(input.host);
       const base = `projects/${encodeProjectPath(input.container)}/issues/${input.number}`;
-      const [issuePayload, projectPayload, notesPage, awardsPayload, relatedMrsPayload] =
-        yield* Effect.all(
-          [
-            api({
-              operation: "getIssue",
-              cwd: input.cwd,
-              host,
-              path: `${base}?with_labels_details=true`,
-            }),
-            api({
-              operation: "getIssue.project",
-              cwd: input.cwd,
-              host,
-              path: `projects/${encodeProjectPath(input.container)}`,
-            }).pipe(Effect.catch(() => Effect.succeed(null))),
-            readIssueNotes({
-              cwd: input.cwd,
-              host,
-              container: input.container,
-              number: input.number,
-              viewerLogin: input.account ?? null,
-              page: 1,
-              limit: 50,
-            }).pipe(
-              Effect.catch(() =>
-                Effect.succeed<IssueCommentsPage>({
-                  comments: [],
-                  hasMore: false,
-                  nextCursor: null,
-                }),
-              ),
+      const [issuePayload, projectPayload, notesPage, relatedMrsPayload] = yield* Effect.all(
+        [
+          api({
+            operation: "getIssue",
+            cwd: input.cwd,
+            host,
+            path: `${base}?with_labels_details=true`,
+          }),
+          api({
+            operation: "getIssue.project",
+            cwd: input.cwd,
+            host,
+            path: `projects/${encodeProjectPath(input.container)}`,
+          }).pipe(Effect.catch(() => Effect.succeed(null))),
+          readIssueNotes({
+            cwd: input.cwd,
+            host,
+            container: input.container,
+            number: input.number,
+            viewerLogin: input.account ?? null,
+            page: 1,
+            limit: 50,
+          }).pipe(
+            Effect.catch(() =>
+              Effect.succeed({
+                comments: [] as ReadonlyArray<IssueComment>,
+                hasMore: false,
+                nextCursor: null,
+                issueReactions: null as ReadonlyArray<IssueReaction> | null,
+              }),
             ),
-            api({
+          ),
+          api({
+            operation: "getIssue.relatedMrs",
+            cwd: input.cwd,
+            host,
+            path: `${base}/related_merge_requests?per_page=20`,
+          }).pipe(Effect.catch(() => Effect.succeed([]))),
+        ],
+        { concurrency: 4 },
+      );
+
+      // Fall back to paginated REST issue-level awards if GraphQL failed or truncated >100 awards.
+      const issueReactions =
+        notesPage.issueReactions !== null
+          ? notesPage.issueReactions
+          : yield* readRestAwardEmoji({
               operation: "getIssue.awards",
               cwd: input.cwd,
               host,
-              path: `${base}/award_emoji?per_page=100`,
-            }).pipe(Effect.catch(() => Effect.succeed([]))),
-            api({
-              operation: "getIssue.relatedMrs",
-              cwd: input.cwd,
-              host,
-              path: `${base}/related_merge_requests?per_page=20`,
-            }).pipe(Effect.catch(() => Effect.succeed([]))),
-          ],
-          { concurrency: 4 },
-        );
+              basePath: `${base}/award_emoji`,
+              viewerLogin: input.account ?? null,
+            });
 
       if (!issuePayload || typeof issuePayload !== "object") {
         return yield* new IssueProviderError({
@@ -964,10 +1221,7 @@ export const make = Effect.fn("makeGitLabIssueProvider")(function* () {
         canManage: writeAccess === "allowed" || baseItem.viewerIsAuthor,
         canComment: true,
         linkedPullRequests,
-        reactions: aggregateAwards(
-          Array.isArray(awardsPayload) ? (awardsPayload as ReadonlyArray<RawGitLabAward>) : [],
-          input.account ?? null,
-        ),
+        reactions: issueReactions,
         comments: notesPage.comments,
         commentsHasMore: notesPage.hasMore,
         commentsNextCursor: notesPage.nextCursor,
@@ -983,7 +1237,13 @@ export const make = Effect.fn("makeGitLabIssueProvider")(function* () {
       viewerLogin: input.account ?? null,
       page: Math.max(1, Number(input.cursor ?? "1") || 1),
       limit: input.limit,
-    });
+    }).pipe(
+      Effect.map(({ comments, hasMore, nextCursor }): IssueCommentsPage => ({
+        comments,
+        hasMore,
+        nextCursor,
+      })),
+    );
 
   const listCandidates: IssueProviderApi["listCandidates"] = (input) =>
     Effect.gen(function* () {
@@ -1040,24 +1300,76 @@ export const make = Effect.fn("makeGitLabIssueProvider")(function* () {
     readonly logins: ReadonlyArray<string>;
   }): Effect.Effect<ReadonlyArray<number>, IssueProviderError> =>
     Effect.gen(function* () {
-      if (input.logins.length === 0) return [];
-      const payload = yield* api({
-        operation: "resolveAssignees",
-        cwd: input.cwd,
-        host: input.host,
-        path: `projects/${encodeProjectPath(input.container)}/users?per_page=100`,
-      });
+      const normalizedLogins = [
+        ...new Set(input.logins.map((login) => login.trim()).filter((login) => login.length > 0)),
+      ];
+      if (normalizedLogins.length === 0) return [];
+
       const idByLogin = new Map<string, number>();
-      if (Array.isArray(payload)) {
+      const recordUsers = (payload: unknown) => {
+        if (!Array.isArray(payload)) return;
         for (const item of payload) {
           const user = item as RawGitLabUser;
           if (typeof user.id === "number" && user.username?.trim()) {
             idByLogin.set(user.username.trim().toLowerCase(), user.id);
           }
         }
+      };
+
+      const pageOnePayload = yield* api({
+        operation: "resolveAssignees",
+        cwd: input.cwd,
+        host: input.host,
+        path: `projects/${encodeProjectPath(input.container)}/users?per_page=100`,
+      });
+      recordUsers(pageOnePayload);
+
+      // For projects with >100 members, resolve any remaining logins via project search
+      // first, then fall back to exact global username lookup (`GET users?username=...`).
+      const missingAfterPageOne = normalizedLogins.filter(
+        (login) => !idByLogin.has(login.toLowerCase()),
+      );
+      if (missingAfterPageOne.length > 0) {
+        yield* Effect.forEach(
+          missingAfterPageOne,
+          (login) =>
+            Effect.gen(function* () {
+              const projectSearch = yield* api({
+                operation: "resolveAssignees.search",
+                cwd: input.cwd,
+                host: input.host,
+                path: `projects/${encodeProjectPath(input.container)}/users?${queryString([
+                  ["search", login],
+                  ["per_page", "20"],
+                ])}`,
+              }).pipe(Effect.catch(() => Effect.succeed([])));
+              recordUsers(projectSearch);
+              if (idByLogin.has(login.toLowerCase())) return;
+
+              const exactUser = yield* api({
+                operation: "resolveAssignees.username",
+                cwd: input.cwd,
+                host: input.host,
+                path: `users?${queryString([["username", login]])}`,
+              }).pipe(Effect.catch(() => Effect.succeed([])));
+              recordUsers(exactUser);
+            }),
+          { concurrency: PROJECT_CONCURRENCY, discard: true },
+        );
       }
-      return input.logins
-        .map((login) => idByLogin.get(login.trim().toLowerCase()))
+
+      const unresolved = normalizedLogins.filter((login) => !idByLogin.has(login.toLowerCase()));
+      if (unresolved.length > 0) {
+        return yield* new IssueProviderError({
+          provider: PROVIDER_KIND,
+          operation: "resolveAssignees",
+          reason: "not-found",
+          detail: `Could not find GitLab user${unresolved.length > 1 ? "s" : ""}: ${unresolved.join(", ")}.`,
+        });
+      }
+
+      return normalizedLogins
+        .map((login) => idByLogin.get(login.toLowerCase()))
         .filter((id): id is number => id !== undefined);
     });
 

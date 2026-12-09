@@ -6,6 +6,7 @@ import path from "node:path";
 import { ThreadId } from "@threadlines/contracts";
 import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as Logger from "effect/Logger";
 import * as TestClock from "effect/testing/TestClock";
 import { vi } from "vite-plus/test";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -13,7 +14,11 @@ import * as Layer from "effect/Layer";
 
 import { ServerConfig } from "../../config.ts";
 import { layer as SecretScrubberLayer, SecretScrubber } from "../../secrets/SecretScrubber.ts";
-import { ProviderEventLoggers, ProviderEventLoggersLive } from "./ProviderEventLoggers.ts";
+import {
+  makeProviderEventLoggersLive,
+  ProviderEventLoggers,
+  ProviderEventLoggersLive,
+} from "./ProviderEventLoggers.ts";
 
 import {
   cleanupProviderEventLogDirectory,
@@ -682,5 +687,365 @@ describe("EventNdjsonLogger", () => {
         fs.rmSync(tempDir, { recursive: true, force: true });
       }
     }),
+  );
+
+  it.effect(
+    "protects only active base log files, evicts idle writers, and reopens on later writes",
+    () =>
+      Effect.gen(function* () {
+        const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "t3-provider-log-"));
+        const basePath = path.join(tempDir, "provider-native.ndjson");
+        const activeLogPath = path.join(tempDir, "thread-active.log");
+        const rotatedLogPath = path.join(tempDir, "thread-active.log.1");
+        let logger: EventNdjsonLogger | undefined;
+
+        try {
+          yield* TestClock.setTime(1_000_000);
+          logger = yield* makeEventNdjsonLogger(basePath, {
+            stream: "native",
+            batchWindowMs: 0,
+          });
+          assert.notEqual(logger, undefined);
+          if (!logger) {
+            return;
+          }
+
+          yield* logger.write({ id: "evt-1" }, ThreadId.make("thread-active"));
+          assert.equal(logger.hasActivePath?.(activeLogPath), true);
+          assert.equal(logger.hasActivePath?.(rotatedLogPath), false);
+
+          // Not idle yet at +4 minutes when maxIdleMs is 5 minutes.
+          yield* TestClock.adjust("4 minutes");
+          assert.equal(yield* logger.evictIdleWriters!(5 * 60 * 1_000), 0);
+          assert.equal(logger.hasActivePath?.(activeLogPath), true);
+
+          // Idle at +5 minutes: evicted and no longer marked active.
+          yield* TestClock.adjust("1 minutes");
+          assert.equal(yield* logger.evictIdleWriters!(5 * 60 * 1_000), 1);
+          assert.equal(logger.hasActivePath?.(activeLogPath), false);
+
+          // A subsequent write recreates the writer cleanly without losing data.
+          yield* logger.write({ id: "evt-2" }, ThreadId.make("thread-active"));
+          assert.equal(logger.hasActivePath?.(activeLogPath), true);
+          yield* logger.close();
+          logger = undefined;
+
+          const ids = fs
+            .readFileSync(activeLogPath, "utf8")
+            .trim()
+            .split("\n")
+            .map((line) => (JSON.parse(parseLogLine(line).payload) as { id: string }).id);
+          assert.deepEqual(ids, ["evt-1", "evt-2"]);
+        } finally {
+          if (logger) {
+            yield* logger.close();
+          }
+          fs.rmSync(tempDir, { recursive: true, force: true });
+        }
+      }),
+  );
+
+  it.effect(
+    "enforces maxTotalBytes across recent logs by pruning rotated backups before idle base logs",
+    () =>
+      Effect.gen(function* () {
+        const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "t3-provider-log-cleanup-"));
+        const nowMs = Date.parse("2026-06-17T12:00:00.000Z");
+        const activeBase = path.join(tempDir, "thread-active.log");
+        const activeRotated = path.join(tempDir, "thread-active.log.1");
+        const idleBaseOlder = path.join(tempDir, "thread-idle-older.log");
+        const idleBaseNewer = path.join(tempDir, "thread-idle-newer.log");
+
+        try {
+          fs.writeFileSync(activeBase, "a".repeat(100));
+          fs.writeFileSync(activeRotated, "b".repeat(100));
+          fs.writeFileSync(idleBaseOlder, "c".repeat(100));
+          fs.writeFileSync(idleBaseNewer, "d".repeat(100));
+
+          // All four files are within the 24h recent window.
+          fs.utimesSync(activeBase, (nowMs - 10_000) / 1_000, (nowMs - 10_000) / 1_000);
+          fs.utimesSync(activeRotated, (nowMs - 20_000) / 1_000, (nowMs - 20_000) / 1_000);
+          fs.utimesSync(idleBaseOlder, (nowMs - 120_000) / 1_000, (nowMs - 120_000) / 1_000);
+          fs.utimesSync(idleBaseNewer, (nowMs - 30_000) / 1_000, (nowMs - 30_000) / 1_000);
+
+          const result = yield* cleanupProviderEventLogDirectory(tempDir, {
+            nowMs,
+            maxAgeMs: 30 * 24 * 60 * 60 * 1_000,
+            maxTotalBytes: 220,
+            protectRecentMs: 24 * 60 * 60 * 1_000,
+            isFileActive: (candidatePath) => candidatePath === activeBase,
+          });
+
+          assert.equal(result.deletedFiles, 2);
+          assert.equal(result.retainedBytes, 200);
+          // Rotated backup and oldest idle base log were pruned; active base and newest idle base remain.
+          assert.equal(fs.existsSync(activeRotated), false);
+          assert.equal(fs.existsSync(idleBaseOlder), false);
+          assert.equal(fs.existsSync(activeBase), true);
+          assert.equal(fs.existsSync(idleBaseNewer), true);
+        } finally {
+          fs.rmSync(tempDir, { recursive: true, force: true });
+        }
+      }),
+  );
+
+  it.effect(
+    "redacts large inline base64 payloads while preserving valid JSON and small values",
+    () =>
+      Effect.gen(function* () {
+        const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "t3-provider-log-"));
+        const basePath = path.join(tempDir, "provider-native.ndjson");
+        const threadPath = path.join(tempDir, "thread-media.log");
+        const largeBase64 = "A".repeat(5_000);
+        const exactThresholdBase64 = "C".repeat(4_096);
+        const longPlainText = "normal text output ".repeat(300);
+        const smallBase64 = "B".repeat(256);
+
+        try {
+          const logger = yield* makeEventNdjsonLogger(basePath, {
+            stream: "native",
+            batchWindowMs: 0,
+          });
+          assert.notEqual(logger, undefined);
+          if (!logger) {
+            return;
+          }
+
+          yield* logger.write(
+            {
+              id: "evt-large",
+              imageBlock: {
+                type: "image",
+                source: { type: "base64", media_type: "image/png", data: largeBase64 },
+              },
+              museBlock: { base64Data: largeBase64 },
+              codexImageGen: { type: "image_generation_call", result: exactThresholdBase64 },
+              plainTextTool: { result: longPlainText },
+              dataUrl: `data:image/png;base64,${largeBase64}`,
+              smallData: { data: smallBase64 },
+            },
+            ThreadId.make("thread-media"),
+          );
+          yield* logger.close();
+
+          const rawLine = fs.readFileSync(threadPath, "utf8").trim();
+          const parsed = JSON.parse(parseLogLine(rawLine).payload) as {
+            id: string;
+            imageBlock: { source: { data: string } };
+            museBlock: { base64Data: string };
+            codexImageGen: { result: string };
+            plainTextTool: { result: string };
+            dataUrl: string;
+            smallData: { data: string };
+          };
+
+          assert.equal(parsed.id, "evt-large");
+          assert.equal(parsed.imageBlock.source.data, "[base64 omitted: 5000 chars]");
+          assert.equal(parsed.museBlock.base64Data, "[base64 omitted: 5000 chars]");
+          assert.equal(parsed.codexImageGen.result, "[base64 omitted: 4096 chars]");
+          assert.equal(parsed.plainTextTool.result, longPlainText);
+          assert.equal(parsed.dataUrl, "data:image/png;base64,[base64 omitted: 5000 chars]");
+          assert.equal(parsed.smallData.data, smallBase64);
+        } finally {
+          fs.rmSync(tempDir, { recursive: true, force: true });
+        }
+      }),
+  );
+
+  it.effect(
+    "redacts multi-megabyte base64 payloads in direct fields, data URLs, and raw escaped protocol strings without stack overflow",
+    () =>
+      Effect.gen(function* () {
+        const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "t3-provider-log-"));
+        const basePath = path.join(tempDir, "provider-native.ndjson");
+        const threadPath = path.join(tempDir, "thread-huge-media.log");
+        // Over V8's ~6M-char regex quantifier stack overflow threshold.
+        const hugeBase64 = "A".repeat(8_000_000);
+        const hugeBase64Second = "B".repeat(7_000_000);
+        const belowThresholdBase64 = "D".repeat(4_095);
+        const parameterizedBase64 = "E".repeat(5_000);
+        const mixedSuffixText = `${"F".repeat(5_000)} trailing text`;
+        const nonDataUrlText = `not-a-data-url;base64,${"G".repeat(5_000)}`;
+        const invalidMimeDataUrl = `data:not-a-mime;base64,${"H".repeat(5_000)}`;
+
+        try {
+          const logger = yield* makeEventNdjsonLogger(basePath, {
+            stream: "native",
+            batchWindowMs: 0,
+          });
+          assert.notEqual(logger, undefined);
+          if (!logger) {
+            return;
+          }
+
+          const rawAcpFrame = `${JSON.stringify({
+            jsonrpc: "2.0",
+            method: "session/prompt",
+            params: {
+              sessionId: "sess-1",
+              prompt: [
+                { type: "image", data: hugeBase64, mimeType: "image/png" },
+                { type: "image", data: hugeBase64Second, mimeType: "image/png" },
+              ],
+            },
+          })}\n`;
+
+          yield* logger.write(
+            {
+              id: "evt-huge",
+              images: [
+                { type: "image", data: hugeBase64, mimeType: "image/png" },
+                { type: "image", data: hugeBase64Second, mimeType: "image/jpeg" },
+              ],
+              dataUrl: `data:image/png;base64,${hugeBase64}`,
+              emptyMimeDataUrl: `data:;base64,${parameterizedBase64}`,
+              parameterizedDataUrl: `data:text/plain;charset=utf-8;base64,${parameterizedBase64}`,
+              rawProtocol: { direction: "outgoing", stage: "raw", payload: rawAcpFrame },
+              belowThreshold: { data: belowThresholdBase64 },
+              mixedSuffix: { result: mixedSuffixText },
+              nonDataUrl: nonDataUrlText,
+              invalidMime: invalidMimeDataUrl,
+            },
+            ThreadId.make("thread-huge-media"),
+          );
+          yield* logger.close();
+
+          const rawLine = fs.readFileSync(threadPath, "utf8").trim();
+          const parsed = JSON.parse(parseLogLine(rawLine).payload) as {
+            id: string;
+            images: Array<{ data: string }>;
+            dataUrl: string;
+            emptyMimeDataUrl: string;
+            parameterizedDataUrl: string;
+            rawProtocol: { payload: string };
+            belowThreshold: { data: string };
+            mixedSuffix: { result: string };
+            nonDataUrl: string;
+            invalidMime: string;
+          };
+
+          assert.equal(parsed.id, "evt-huge");
+          assert.equal(parsed.images[0]?.data, "[base64 omitted: 8000000 chars]");
+          assert.equal(parsed.images[1]?.data, "[base64 omitted: 7000000 chars]");
+          assert.equal(parsed.dataUrl, "data:image/png;base64,[base64 omitted: 8000000 chars]");
+          assert.equal(parsed.emptyMimeDataUrl, "data:;base64,[base64 omitted: 5000 chars]");
+          assert.equal(
+            parsed.parameterizedDataUrl,
+            "data:text/plain;charset=utf-8;base64,[base64 omitted: 5000 chars]",
+          );
+          const parsedRawFrame = JSON.parse(parsed.rawProtocol.payload) as {
+            params: { prompt: Array<{ data: string }> };
+          };
+          assert.equal(parsedRawFrame.params.prompt[0]?.data, "[base64 omitted: 8000000 chars]");
+          assert.equal(parsedRawFrame.params.prompt[1]?.data, "[base64 omitted: 7000000 chars]");
+          assert.equal(parsed.belowThreshold.data, belowThresholdBase64);
+          assert.equal(parsed.mixedSuffix.result, mixedSuffixText);
+          assert.equal(parsed.nonDataUrl, nonDataUrlText);
+          assert.equal(parsed.invalidMime, invalidMimeDataUrl);
+        } finally {
+          fs.rmSync(tempDir, { recursive: true, force: true });
+        }
+      }),
+  );
+
+  it.effect(
+    "drops the record without failing callers or logging the raw line when scrubLine throws",
+    () =>
+      Effect.gen(function* () {
+        const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "t3-provider-log-"));
+        const basePath = path.join(tempDir, "provider-native.ndjson");
+        const threadPath = path.join(tempDir, "thread-scrub-throw.log");
+        let calls = 0;
+        const warnings: Array<string> = [];
+        const captureLogger = Logger.make((options) => {
+          warnings.push(JSON.stringify(options.message));
+        });
+
+        try {
+          const logger = yield* makeEventNdjsonLogger(basePath, {
+            stream: "native",
+            batchWindowMs: 0,
+            scrubLine: (line) => {
+              calls += 1;
+              if (calls === 1) {
+                throw new RangeError(`scrubber failed on: ${line}`);
+              }
+              return line;
+            },
+          });
+          assert.notEqual(logger, undefined);
+          if (!logger) {
+            return;
+          }
+
+          yield* logger
+            .write(
+              { id: "evt-secret-dropped", secret: "sk_should_never_be_written" },
+              ThreadId.make("thread-scrub-throw"),
+            )
+            .pipe(Effect.provide(Logger.layer([captureLogger])));
+          yield* logger.write({ id: "evt-after-throw" }, ThreadId.make("thread-scrub-throw"));
+          yield* logger.close();
+
+          const content = fs.readFileSync(threadPath, "utf8");
+          assert.notInclude(content, "sk_should_never_be_written");
+          assert.isTrue(warnings.length > 0);
+          assert.isFalse(warnings.some((entry) => entry.includes("sk_should_never_be_written")));
+          const ids = content
+            .trim()
+            .split("\n")
+            .map((line) => (JSON.parse(parseLogLine(line).payload) as { id: string }).id);
+          assert.deepEqual(ids, ["evt-after-throw"]);
+        } finally {
+          fs.rmSync(tempDir, { recursive: true, force: true });
+        }
+      }),
+  );
+
+  it.effect("periodically evicts idle writers and enforces the directory size cap", () =>
+    Effect.gen(function* () {
+      const { native } = yield* ProviderEventLoggers;
+      const { providerEventLogPath } = yield* ServerConfig;
+      const logDir = path.dirname(providerEventLogPath);
+      const idleLogPath = path.join(logDir, "thread-idle.log");
+      const activeLogPath = path.join(logDir, "thread-busy.log");
+      assert.notEqual(native, undefined);
+      if (!native) return;
+
+      yield* native.write({ id: "idle-1", payload: "x".repeat(200) }, ThreadId.make("thread-idle"));
+      yield* TestClock.adjust("500 millis");
+      yield* waitUntil(() => fs.existsSync(idleLogPath));
+      // Pin mtimes relative to TestClock epoch 0 so cleanup deterministically evicts idleLogPath.
+      fs.utimesSync(idleLogPath, 1, 1);
+
+      // Advance past writerIdleMs (5m) and write to thread-busy right before the periodic sweep fires (10m).
+      yield* TestClock.adjust("9 minutes");
+      yield* native.write({ id: "busy-1", payload: "y".repeat(200) }, ThreadId.make("thread-busy"));
+      yield* TestClock.adjust("500 millis");
+      yield* waitUntil(() => fs.existsSync(activeLogPath));
+      fs.utimesSync(activeLogPath, 540, 540);
+
+      // Trigger the scheduled 10-minute cleanup pass.
+      yield* TestClock.adjust("2 minutes");
+      yield* waitUntil(() => !fs.existsSync(idleLogPath));
+
+      assert.equal(fs.existsSync(idleLogPath), false);
+      assert.equal(fs.existsSync(activeLogPath), true);
+      assert.equal(native.hasActivePath?.(activeLogPath), true);
+    }).pipe(
+      Effect.provide(
+        makeProviderEventLoggersLive({
+          cleanupIntervalMs: 10 * 60 * 1_000,
+          writerIdleMs: 5 * 60 * 1_000,
+          cleanupOptions: {
+            maxTotalBytes: 300,
+          },
+        }).pipe(
+          Layer.provideMerge(SecretScrubberLayer),
+          Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "tl-periodic-log-" })),
+          Layer.provideMerge(NodeServices.layer),
+        ),
+      ),
+    ),
   );
 });

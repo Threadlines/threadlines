@@ -57,7 +57,7 @@ export const DictationDownloaderLive = Layer.effect(
     const fs = yield* FileSystem.FileSystem;
     // Redirects are followed by the underlying fetch, which Hugging Face
     // relies on to hand off to its CDN.
-    const client = yield* HttpClient.HttpClient;
+    const client = HttpClient.withScope(yield* HttpClient.HttpClient);
 
     const downloadFile: DictationDownloaderShape["downloadFile"] = Effect.fn(
       "dictation.downloadFile",
@@ -73,52 +73,87 @@ export const DictationDownloaderLive = Layer.effect(
         );
       yield* removeQuietly(fs, partPath);
 
-      const download = Effect.gen(function* () {
-        const response = yield* client
-          .execute(HttpClientRequest.get(options.url))
-          .pipe(
-            Effect.mapError(
-              (cause) => new DictationDownloadError(`Failed to request ${options.url}: ${cause}`),
+      const download = Effect.scoped(
+        Effect.gen(function* () {
+          // Request uncompressed bytes so `content-length` matches the catalog
+          // file size and servers don't compress text assets like `tokens.txt`.
+          const request = HttpClientRequest.get(options.url).pipe(
+            HttpClientRequest.setHeader("accept-encoding", "identity"),
+          );
+          const response = yield* client
+            .execute(request)
+            .pipe(
+              Effect.mapError(
+                (cause) => new DictationDownloadError(`Failed to request ${options.url}: ${cause}`),
+              ),
+            );
+
+          if (response.status < 200 || response.status >= 300) {
+            return yield* Effect.fail(
+              new DictationDownloadError(
+                `Download of ${options.url} failed with HTTP ${response.status}`,
+              ),
+            );
+          }
+
+          if (options.expectedBytes !== undefined) {
+            const encoding = response.headers["content-encoding"]?.trim().toLowerCase();
+            const declaredLength = response.headers["content-length"]?.trim();
+            if (
+              (encoding === undefined || encoding === "" || encoding === "identity") &&
+              declaredLength !== undefined &&
+              /^\d+$/.test(declaredLength)
+            ) {
+              const declaredBytes = Number(declaredLength);
+              if (declaredBytes !== options.expectedBytes) {
+                return yield* Effect.fail(
+                  new DictationDownloadError(
+                    `Download of ${options.url} declared ${declaredBytes} bytes, expected ${options.expectedBytes}`,
+                  ),
+                );
+              }
+            }
+          }
+
+          let bytesDownloaded = 0;
+          yield* response.stream.pipe(
+            Stream.mapEffect((chunk) => {
+              bytesDownloaded += chunk.length;
+              if (options.expectedBytes !== undefined && bytesDownloaded > options.expectedBytes) {
+                return Effect.fail(
+                  new DictationDownloadError(
+                    `Download of ${options.url} exceeded expected size of ${options.expectedBytes} bytes`,
+                  ),
+                );
+              }
+              return (options.onProgress?.(bytesDownloaded) ?? Effect.void).pipe(Effect.as(chunk));
+            }),
+            Stream.run(fs.sink(partPath)),
+            Effect.mapError((cause) =>
+              cause instanceof DictationDownloadError
+                ? cause
+                : new DictationDownloadError(`Download of ${options.url} failed: ${cause}`),
             ),
           );
 
-        if (response.status < 200 || response.status >= 300) {
-          return yield* Effect.fail(
-            new DictationDownloadError(
-              `Download of ${options.url} failed with HTTP ${response.status}`,
-            ),
-          );
-        }
+          if (options.expectedBytes !== undefined && bytesDownloaded !== options.expectedBytes) {
+            return yield* Effect.fail(
+              new DictationDownloadError(
+                `Download of ${options.url} returned ${bytesDownloaded} bytes, expected ${options.expectedBytes}`,
+              ),
+            );
+          }
 
-        let bytesDownloaded = 0;
-        yield* response.stream.pipe(
-          Stream.tap((chunk) => {
-            bytesDownloaded += chunk.length;
-            return options.onProgress?.(bytesDownloaded) ?? Effect.void;
-          }),
-          Stream.run(fs.sink(partPath)),
-          Effect.mapError(
-            (cause) => new DictationDownloadError(`Download of ${options.url} failed: ${cause}`),
-          ),
-        );
-
-        if (options.expectedBytes !== undefined && bytesDownloaded !== options.expectedBytes) {
-          return yield* Effect.fail(
-            new DictationDownloadError(
-              `Download of ${options.url} returned ${bytesDownloaded} bytes, expected ${options.expectedBytes}`,
-            ),
-          );
-        }
-
-        yield* fs
-          .rename(partPath, options.destPath)
-          .pipe(
-            Effect.mapError(
-              (cause) =>
-                new DictationDownloadError(`Failed to finish ${options.destPath}: ${cause}`),
-            ),
-          );
-      });
+          yield* fs
+            .rename(partPath, options.destPath)
+            .pipe(
+              Effect.mapError(
+                (cause) =>
+                  new DictationDownloadError(`Failed to finish ${options.destPath}: ${cause}`),
+              ),
+            );
+        }),
+      );
 
       yield* download.pipe(
         Effect.onExit((exit) =>

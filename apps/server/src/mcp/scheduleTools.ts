@@ -10,10 +10,13 @@
  * scheduled run's own: only its thread's runtime gets it.
  */
 import {
+  ScheduledRunProblem,
+  ScheduledRunProblemKind,
   ScheduledRunStatus,
   ScheduledTaskCadence,
   ScheduledTaskClock,
   ScheduledTaskDate,
+  ScheduledTaskProblemSummary,
   ScheduledTaskStatus,
 } from "@threadlines/contracts";
 import * as Schema from "effect/Schema";
@@ -21,7 +24,7 @@ import { Tool, Toolkit } from "effect/ai";
 
 import { reasoningParameter, ROOM_REASONING } from "./threadTools.ts";
 import { DEFERRED_TOOL_CALL_NAME, DEFERRED_TOOL_HELP_NAME } from "./deferredToolDispatch.ts";
-import { loadedOnDemand } from "./toolLoading.ts";
+import { loadedOnDemand, loadedUpFront } from "./toolLoading.ts";
 
 export const AgentScheduledTask = Schema.Struct({
   id: Schema.String,
@@ -40,8 +43,10 @@ export const AgentScheduledTask = Schema.Struct({
       status: ScheduledRunStatus,
       reason: Schema.optional(Schema.String),
       threadId: Schema.optional(Schema.String),
+      problems: Schema.optional(Schema.Array(ScheduledRunProblem)),
     }),
   ),
+  recentProblems: Schema.optional(ScheduledTaskProblemSummary),
   /** `this_thread`: each run continues the thread that set it up. */
   eachRun: Schema.Literals(["new_thread", "this_thread", "another_thread"]),
   runsIn: Schema.Literals(["local", "worktree"]),
@@ -221,18 +226,30 @@ export const ScheduleUpdateTool = loadedOnDemand(
   ),
 );
 
-export const ScheduledRunFinishTool = changesSchedules(
-  Tool.make("scheduled_run_finish", {
-    description:
-      "Record whether this scheduled run found anything worth attention (`nothing_to_report: true` files it away as read when your turn ends) plus a one-line `summary`.",
-    parameters: Schema.Struct({
-      nothing_to_report: Schema.Boolean,
-      summary: Schema.optionalKey(
-        Schema.String.annotate({ description: "One-line summary for task history." }),
-      ),
-    }),
-    success: ScheduledRunFinishResult,
-  }).annotate(Tool.Title, "Finish a scheduled run"),
+const ScheduledRunProblemInput = Schema.Struct({
+  kind: ScheduledRunProblemKind,
+  detail: Schema.String.annotate({ description: "Short, specific description." }),
+});
+
+export const ScheduledRunFinishTool = loadedUpFront(
+  changesSchedules(
+    Tool.make("scheduled_run_finish", {
+      description:
+        "Finish this scheduled run: set `nothing_to_report: true` to file it away as read when no problems were reported, add a one-line `summary`, and pass `problems` when unclear instructions, environment, credentials, or tool failures got in the way (keeps the run visible).",
+      parameters: Schema.Struct({
+        nothing_to_report: Schema.Boolean,
+        summary: Schema.optionalKey(
+          Schema.String.annotate({ description: "One-line summary for task history." }),
+        ),
+        problems: Schema.optionalKey(
+          Schema.Array(ScheduledRunProblemInput).annotate({
+            description: "Task or environment problems hit during this run.",
+          }),
+        ),
+      }),
+      success: ScheduledRunFinishResult,
+    }).annotate(Tool.Title, "Finish a scheduled run"),
+  ),
 );
 
 /**

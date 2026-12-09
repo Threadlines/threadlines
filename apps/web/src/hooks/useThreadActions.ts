@@ -255,33 +255,58 @@ export function useThreadActions() {
          * dialog listed (deletableChildThreadIds), instead of separating them.
          */
         alsoDelete?: ReadonlyArray<ThreadId>;
+        /**
+         * How to handle an orphaned worktree. Defaults to `"ask"`; bulk archive
+         * deletion passes `"keep"` because it asks once upfront and removes
+         * verified worktrees after thread deletion succeeds.
+         */
+        orphanedWorktreePolicy?: "ask" | "keep";
+        /**
+         * Archive precondition forwarded to the server so a thread restored on
+         * another device during bulk cleanup is refused with `archive_changed`.
+         */
+        expectedArchivedAt?: string;
+        /**
+         * Skip refreshing the archived thread snapshot immediately after this
+         * command (bulk cleanup refreshes once after the batch finishes).
+         */
+        skipArchiveRefresh?: boolean;
       } = {},
     ) => {
       const api = readEnvironmentApi(target.environmentId);
       if (!api) return;
+      const shouldAskOrphanedWorktree = (opts.orphanedWorktreePolicy ?? "ask") === "ask";
       const resolved = resolveThreadTarget(target);
       if (!resolved) {
         // Thread not in the main store (archived): its worktree link only
         // survives in the archived snapshot, so read it from there and offer
         // the same cleanup the live path offers.
-        const snapshot = await api.orchestration.getArchivedShellSnapshot().catch(() => null);
-        const archivedThreads = snapshot?.threads ?? [];
-        const archivedThread = archivedThreads.find((entry) => entry.id === target.threadId);
-        const liveThreads = selectThreadsForEnvironment(useStore.getState(), target.environmentId);
-        const orphanedWorktreePath = getOrphanedWorktreePathForThread(
-          liveThreads,
-          target.threadId,
-          archivedThreads,
-        );
-        const projectCwd =
-          archivedThread === undefined
-            ? undefined
-            : snapshot?.projects.find((project) => project.id === archivedThread.projectId)
-                ?.workspaceRoot;
-        const shouldDeleteWorktree =
-          orphanedWorktreePath !== null &&
-          projectCwd !== undefined &&
-          (await confirmOrphanedWorktreeDeletion(orphanedWorktreePath));
+        let orphanedWorktreePath: string | null = null;
+        let projectCwd: string | undefined;
+        let shouldDeleteWorktree = false;
+        if (shouldAskOrphanedWorktree) {
+          const snapshot = await api.orchestration.getArchivedShellSnapshot().catch(() => null);
+          const archivedThreads = snapshot?.threads ?? [];
+          const archivedThread = archivedThreads.find((entry) => entry.id === target.threadId);
+          const liveThreads = selectThreadsForEnvironment(
+            useStore.getState(),
+            target.environmentId,
+          );
+          orphanedWorktreePath = getOrphanedWorktreePathForThread(
+            liveThreads,
+            target.threadId,
+            archivedThreads,
+          );
+          projectCwd =
+            archivedThread === undefined
+              ? undefined
+              : snapshot?.projects.find((project) => project.id === archivedThread.projectId)
+                  ?.workspaceRoot;
+          shouldDeleteWorktree =
+            orphanedWorktreePath !== null &&
+            projectCwd !== undefined &&
+            (await confirmOrphanedWorktreeDeletion(orphanedWorktreePath));
+        }
 
         // An archived parent can still have live threads in its family. The
         // server winds down and deletes the ones it takes along; a child open
@@ -291,8 +316,13 @@ export function useThreadActions() {
           commandId: newCommandId(),
           threadId: target.threadId,
           ...familyDeleteFields(opts.alsoDelete),
+          ...(opts.expectedArchivedAt !== undefined
+            ? { expectedArchivedAt: opts.expectedArchivedAt }
+            : {}),
         });
-        refreshArchivedThreadsForEnvironment(target.environmentId);
+        if (!opts.skipArchiveRefresh) {
+          refreshArchivedThreadsForEnvironment(target.environmentId);
+        }
 
         if (shouldDeleteWorktree && orphanedWorktreePath && projectCwd) {
           await removeOrphanedWorktree({
@@ -326,18 +356,22 @@ export function useThreadActions() {
           : threads;
       // Archived threads keep their worktree link, so they have to be weighed
       // before offering to remove the folder one of them still points at.
-      const archivedThreads = thread.worktreePath
-        ? ((await api.orchestration.getArchivedShellSnapshot().catch(() => null))?.threads ?? [])
-        : [];
-      const orphanedWorktreePath = getOrphanedWorktreePathForThread(
-        survivingThreads,
-        threadRef.threadId,
-        archivedThreads,
-      );
-      const shouldDeleteWorktree =
-        orphanedWorktreePath !== null &&
-        threadProject !== undefined &&
-        (await confirmOrphanedWorktreeDeletion(orphanedWorktreePath));
+      let orphanedWorktreePath: string | null = null;
+      let shouldDeleteWorktree = false;
+      if (shouldAskOrphanedWorktree) {
+        const archivedThreads = thread.worktreePath
+          ? ((await api.orchestration.getArchivedShellSnapshot().catch(() => null))?.threads ?? [])
+          : [];
+        orphanedWorktreePath = getOrphanedWorktreePathForThread(
+          survivingThreads,
+          threadRef.threadId,
+          archivedThreads,
+        );
+        shouldDeleteWorktree =
+          orphanedWorktreePath !== null &&
+          threadProject !== undefined &&
+          (await confirmOrphanedWorktreeDeletion(orphanedWorktreePath));
+      }
 
       // Its family goes with it when asked: the threads the dialog listed. The
       // server winds each one down and may keep one that left the family
@@ -363,8 +397,13 @@ export function useThreadActions() {
         commandId: newCommandId(),
         threadId: threadRef.threadId,
         ...familyDeleteFields(opts.alsoDelete),
+        ...(opts.expectedArchivedAt !== undefined
+          ? { expectedArchivedAt: opts.expectedArchivedAt }
+          : {}),
       });
-      refreshArchivedThreadsForEnvironment(threadRef.environmentId);
+      if (!opts.skipArchiveRefresh) {
+        refreshArchivedThreadsForEnvironment(threadRef.environmentId);
+      }
       forgetDeletedThread(threadRef.environmentId, thread);
 
       if (shouldNavigateToFallback) {

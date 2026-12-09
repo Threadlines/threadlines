@@ -226,6 +226,10 @@ export function createEnvironmentApi(rpcClient: WsRpcClient): EnvironmentApi {
       updateComment: rpcClient.issues.updateComment,
       setState: rpcClient.issues.setState,
       setReaction: rpcClient.issues.setReaction,
+      updateSeen: rpcClient.issues.updateSeen,
+      jiraStatus: rpcClient.issues.jiraStatus,
+      jiraSaveCredentials: rpcClient.issues.jiraSaveCredentials,
+      jiraClearCredentials: rpcClient.issues.jiraClearCredentials,
     },
     orchestration: {
       dispatchCommand: rpcClient.orchestration.dispatchCommand,
@@ -240,6 +244,8 @@ export function createEnvironmentApi(rpcClient: WsRpcClient): EnvironmentApi {
       searchThreads: rpcClient.orchestration.searchThreads,
       getTurnActivities: rpcClient.orchestration.getTurnActivities,
       getArchivedShellSnapshot: rpcClient.orchestration.getArchivedShellSnapshot,
+      estimateThreadStorage: rpcClient.orchestration.estimateThreadStorage,
+      measureDeletedThreadRecovery: rpcClient.orchestration.measureDeletedThreadRecovery,
       subscribeShell: (callback, options) =>
         rpcClient.orchestration.subscribeShell(callback, options),
       subscribeThread: (input, callback, options) =>

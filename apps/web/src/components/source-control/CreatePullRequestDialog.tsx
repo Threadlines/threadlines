@@ -1,6 +1,7 @@
 import type {
   EnvironmentId,
   GitPreparePullRequestDraftResult,
+  ProjectId,
   SourceControlProviderInfo,
 } from "@threadlines/contracts";
 import { formatGitErrorMessage } from "@threadlines/shared/git";
@@ -62,8 +63,10 @@ export interface CreatePullRequestDialogProps {
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
   readonly environmentId: EnvironmentId;
+  readonly projectId?: ProjectId | null | undefined;
   readonly cwd: string;
   readonly featureBranch: boolean;
+  readonly vcsKind?: "git" | "jj" | "unknown" | undefined;
   readonly provider: SourceControlProviderInfo | null | undefined;
   readonly onOpenExistingPr?:
     | ((pr: { readonly number: number; readonly url: string }) => void)
@@ -86,12 +89,16 @@ export function CreatePullRequestDialog({
   open,
   onOpenChange,
   environmentId,
+  projectId,
   cwd,
   featureBranch,
+  vcsKind,
   provider,
   onOpenExistingPr,
   onSubmit,
 }: CreatePullRequestDialogProps) {
+  const isJj = vcsKind === "jj";
+  const refNoun = isJj ? "bookmark" : "branch";
   const [prepared, setPrepared] = useState<GitPreparePullRequestDraftResult | null>(null);
   const [isPreparing, setIsPreparing] = useState(false);
   const [prepareError, setPrepareError] = useState<string | null>(null);
@@ -100,10 +107,10 @@ export function CreatePullRequestDialog({
   const { shortLabel, singular } = presentation.terminology;
 
   const { mutateAsync: prepareDraftAsync } = useMutation(
-    gitPreparePullRequestDraftMutationOptions({ environmentId, cwd }),
+    gitPreparePullRequestDraftMutationOptions({ environmentId, cwd, projectId }),
   );
   const { mutateAsync: generateDraftAsync } = useMutation(
-    gitGeneratePullRequestDraftMutationOptions({ environmentId, cwd }),
+    gitGeneratePullRequestDraftMutationOptions({ environmentId, cwd, projectId }),
   );
 
   const [title, setTitle] = useState("");
@@ -448,7 +455,7 @@ export function CreatePullRequestDialog({
                 <div className="flex min-w-0 items-center gap-2">
                   <presentation.Icon className="size-4 shrink-0 text-muted-foreground" />
                   <span className="min-w-0 truncate font-medium text-foreground">
-                    An open {singular} already exists for this branch
+                    An open {singular} already exists for this {refNoun}
                   </span>
                 </div>
                 <p className="font-mono text-xs text-muted-foreground">
@@ -478,7 +485,7 @@ export function CreatePullRequestDialog({
                       </span>
                       {willCreateFeatureBranch ? (
                         <span className="shrink-0 font-sans text-[11px] text-muted-foreground">
-                          (new branch)
+                          (new {refNoun})
                         </span>
                       ) : null}
                       <ArrowRightIcon aria-hidden className="size-3 shrink-0" />
@@ -489,12 +496,12 @@ export function CreatePullRequestDialog({
                   </div>
                   {willCreateFeatureBranch ? (
                     <p className="text-xs text-muted-foreground">
-                      Will create branch <span className="font-mono">{prepared.headBranch}</span>{" "}
+                      Will create {refNoun} <span className="font-mono">{prepared.headBranch}</span>{" "}
                       and push local commits before opening.
                     </p>
                   ) : prepared.needsPush ? (
                     <p className="text-xs text-muted-foreground">
-                      Will push local commits to the remote branch before opening.
+                      Will push local commits to the remote {refNoun} before opening.
                     </p>
                   ) : null}
                 </div>

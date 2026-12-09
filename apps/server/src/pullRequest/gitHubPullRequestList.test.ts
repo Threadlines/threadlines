@@ -93,21 +93,26 @@ describe("decodeGitHubPullRequestListJson", () => {
     );
   });
 
-  it("carries the merge state, the author's node id, and no picture of its own", () => {
+  it("carries the merge state, merge gate, the author's node id, and no picture of its own", () => {
     const rows = decodeRows([
-      { ...baseRow, number: 1, mergeable: "CONFLICTING" },
-      { ...baseRow, number: 2, mergeable: "UNKNOWN" },
-      { ...baseRow, number: 3, author: { login: "dependabot[bot]", is_bot: true, id: "BOT_1" } },
-      { ...baseRow, number: 4 },
+      { ...baseRow, number: 1, mergeable: "CONFLICTING", mergeStateStatus: "DIRTY" },
+      { ...baseRow, number: 2, mergeable: "UNKNOWN", mergeStateStatus: "BEHIND" },
+      {
+        ...baseRow,
+        number: 3,
+        author: { login: "dependabot[bot]", is_bot: true, id: "BOT_1" },
+        mergeStateStatus: "BLOCKED",
+      },
+      { ...baseRow, number: 4, mergeStateStatus: "CLEAN" },
     ]);
 
     assert.deepStrictEqual(
-      rows.map((row) => [row.number, row.mergeability, row.authorId]),
+      rows.map((row) => [row.number, row.mergeability, row.mergeGate, row.authorId]),
       [
-        [1, "conflicting", null],
-        [2, "unknown", null],
-        [3, undefined, "BOT_1"],
-        [4, undefined, null],
+        [1, "conflicting", undefined, null],
+        [2, "unknown", "behind", null],
+        [3, undefined, "blocked", "BOT_1"],
+        [4, undefined, "clear", null],
       ],
     );
     // `gh pr list --json author` names no picture; the provider resolves it.
@@ -116,6 +121,87 @@ describe("decodeGitHubPullRequestListJson", () => {
       isBot: false,
       avatarUrl: null,
     });
+  });
+
+  it("keeps checks with the same name from different workflows and collapses re-runs by timestamp", () => {
+    const rows = decodeRows([
+      {
+        ...baseRow,
+        number: 1,
+        statusCheckRollup: [
+          {
+            __typename: "CheckRun",
+            name: "test",
+            workflowName: "CI",
+            status: "COMPLETED",
+            conclusion: "FAILURE",
+            completedAt: "2026-08-31T09:00:00Z",
+          },
+          {
+            __typename: "CheckRun",
+            name: "test",
+            workflowName: "CI",
+            status: "COMPLETED",
+            conclusion: "SUCCESS",
+            completedAt: "2026-08-31T09:05:00Z",
+          },
+          {
+            __typename: "CheckRun",
+            name: "test",
+            workflowName: "Nightly",
+            status: "COMPLETED",
+            conclusion: "FAILURE",
+            completedAt: "2026-08-31T09:01:00Z",
+          },
+        ],
+      },
+      {
+        ...baseRow,
+        number: 2,
+        statusCheckRollup: [
+          {
+            __typename: "CheckRun",
+            name: "test",
+            workflowName: "CI",
+            status: "COMPLETED",
+            conclusion: "SUCCESS",
+            completedAt: "2026-08-31T09:05:00Z",
+          },
+          {
+            __typename: "CheckRun",
+            name: "test",
+            workflowName: "CI",
+            status: "COMPLETED",
+            conclusion: "FAILURE",
+            completedAt: "2026-08-31T09:00:00Z",
+          },
+        ],
+      },
+    ]);
+
+    assert.deepStrictEqual(
+      rows.map((row) => [row.number, row.checksState]),
+      [
+        [1, "failure"],
+        [2, "success"],
+      ],
+    );
+  });
+
+  it("preserves requested team reviewers alongside user review requests", () => {
+    const rows = decodeRows([
+      {
+        ...baseRow,
+        number: 1,
+        reviewRequests: [
+          { __typename: "User", login: "hubot" },
+          { __typename: "Team", slug: "core", name: "Core Team" },
+        ],
+      },
+    ]);
+
+    assert.deepStrictEqual(rows[0]?.reviewRequestedLogins, ["hubot"]);
+    assert.deepStrictEqual(rows[0]?.reviewRequestedTeams, [{ slug: "core", name: "Core Team" }]);
   });
 
   it("reads the auto-merge instruction, and says nothing where the CLI did not carry it", () => {
@@ -146,6 +232,16 @@ describe("decodeGitHubPullRequestListJson", () => {
       rows.map((row) => row.number),
       [8],
     );
+  });
+
+  it("decodes mergeCommit.oid into mergeCommitShas for merged rows", () => {
+    const rows = decodeRows([
+      { ...baseRow, number: 1, state: "MERGED", mergeCommit: { oid: "abc123def456" } },
+      { ...baseRow, number: 2, state: "MERGED", mergeCommit: null },
+    ]);
+
+    assert.deepStrictEqual(rows[0]?.mergeCommitShas, ["abc123def456"]);
+    assert.isUndefined(rows[1]?.mergeCommitShas);
   });
 
   it("fails only when the payload itself cannot be read", () => {

@@ -110,6 +110,8 @@ export interface DictationModelEntry {
   readonly id: DictationModelId;
   readonly label: string;
   readonly hfRepo: string;
+  /** Pinned commit SHA so upstream pushes to `main` cannot break exact-size checks. */
+  readonly hfRevision: string;
   readonly files: ReadonlyArray<DictationModelFile>;
   readonly recognizerConfig: (modelDir: string, numThreads: number) => DictationRecognizerConfig;
 }
@@ -123,6 +125,7 @@ export const DICTATION_MODELS: ReadonlyArray<DictationModelEntry> = [
     id: "parakeet",
     label: "Parakeet TDT 0.6B v2",
     hfRepo: "csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8",
+    hfRevision: "1ab9323565ddb038682214b292f588070a538ce2",
     files: [
       { name: "encoder.int8.onnx", bytes: 652184296 },
       { name: "decoder.int8.onnx", bytes: 7257753 },
@@ -149,6 +152,7 @@ export const DICTATION_MODELS: ReadonlyArray<DictationModelEntry> = [
     id: "moonshine",
     label: "Moonshine tiny en",
     hfRepo: "csukuangfj/sherpa-onnx-moonshine-tiny-en-int8",
+    hfRevision: "bf2b762c076d8ea61e2af0b3851c9564fb77552e",
     files: [
       { name: "preprocess.onnx", bytes: 6800738 },
       { name: "encode.int8.onnx", bytes: 18249187 },
@@ -186,9 +190,9 @@ export function modelTotalBytes(entry: DictationModelEntry): number {
   return entry.files.reduce((total, file) => total + file.bytes, 0);
 }
 
-/** Hugging Face serves individual files, so no archive extraction is needed. */
+/** Hugging Face serves individual files at a pinned commit, so no archive extraction is needed. */
 export function modelFileUrl(entry: DictationModelEntry, file: DictationModelFile): string {
-  return `https://huggingface.co/${entry.hfRepo}/resolve/main/${file.name}`;
+  return `https://huggingface.co/${entry.hfRepo}/resolve/${entry.hfRevision}/${file.name}`;
 }
 
 /** Decoding threads: enough to matter, few enough to leave the UI responsive. */

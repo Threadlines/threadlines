@@ -9,6 +9,7 @@ import {
   PersistedRelayLinkV2Schema,
   type PersistedSavedEnvironmentRecord,
 } from "@threadlines/contracts";
+import { mergeClientSettingsPatch } from "@threadlines/shared/githubStarState";
 import * as Schema from "effect/Schema";
 
 import { getLocalStorageItemWithLegacyKeys, setLocalStorageItem } from "./hooks/useLocalStorage";
@@ -86,10 +87,14 @@ export function readBrowserClientSettings(): ClientSettings | null {
 }
 
 function mergeBrowserClientSettings(patch: ClientSettingsPatch): ClientSettings {
-  const settings: ClientSettings = {
-    ...(readBrowserClientSettings() ?? DEFAULT_CLIENT_SETTINGS),
-    ...patch,
-  };
+  const current = hasWindow()
+    ? (getLocalStorageItemWithLegacyKeys(
+        CLIENT_SETTINGS_STORAGE_KEY,
+        LEGACY_CLIENT_SETTINGS_STORAGE_KEYS,
+        ClientSettingsSchema,
+      ) ?? DEFAULT_CLIENT_SETTINGS)
+    : DEFAULT_CLIENT_SETTINGS;
+  const settings: ClientSettings = mergeClientSettingsPatch(current, patch);
   if (hasWindow()) {
     setLocalStorageItem(CLIENT_SETTINGS_STORAGE_KEY, settings, ClientSettingsSchema);
   }

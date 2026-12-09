@@ -2,6 +2,7 @@ import { scopeProjectRef, scopeThreadRef } from "@threadlines/client-runtime";
 import type {
   EnvironmentId,
   ProjectId,
+  PullRequestEntryRelease,
   PullRequestListState,
   SourceControlProviderKind,
   ThreadId,
@@ -55,6 +56,11 @@ import {
   PullRequestFiltersButton,
   PullRequestSortMenu,
 } from "./PullRequestFilters";
+import {
+  PullRequestReleaseDivider,
+  PullRequestReleaseNote,
+  PullRequestReleaseSummary,
+} from "./PullRequestReleaseMarkers";
 import { PullRequestTabStrip, pullRequestTabButtonId } from "./PullRequestTabStrip";
 import { glassPage } from "../../theme/glassPage";
 import {
@@ -85,21 +91,35 @@ import {
   projectRepositoryHost,
   pullRequestBadgeTone,
   pullRequestAutoMergeLabel,
+  pullRequestBlockedLabel,
   pullRequestConflictLabel,
+  pullRequestNeedsBranchUpdateLabel,
   pullRequestEntryHost,
   pullRequestEntryKey,
   pullRequestEntryRepository,
   pullRequestFilterChips,
   pullRequestProjectFacets,
+  reconcilePullRequestFilters,
   requiresHostSignIn,
   resolvePullRequestListSpan,
   resolveSignInHost,
+  withoutPullRequestReleaseFilter,
   type PullRequestEntry,
   type PullRequestFilters,
   type PullRequestProjectFailure,
   type PullRequestSelection,
   type PullRequestSort,
 } from "./pullRequests.logic";
+import {
+  buildPullRequestReleaseSections,
+  describeEmptyPullRequestReleaseBucket,
+  effectivePullRequestReleaseFilter,
+  isPullRequestReleaseTimelineSort,
+  pullRequestReleaseBuckets,
+  pullRequestReleaseProjectEntries,
+  pullRequestReleaseWord,
+  resolveActivePullRequestReleaseTrack,
+} from "./pullRequestsReleases.logic";
 import { RelativeTimeLabel } from "../RelativeTimeLabel";
 
 const STATE_TABS = [
@@ -137,6 +157,10 @@ const SIGN_IN_COPY: Record<SourceControlProviderKind | "mixed", { title: string;
   "azure-devops": {
     title: "Sign in to Azure CLI",
     body: "Threadlines reads pull requests through az on the server.",
+  },
+  gitea: {
+    title: "Sign in to Gitea or Forgejo",
+    body: "Add a personal access token for your Codeberg, Gitea, or Forgejo host in Settings.",
   },
   unknown: {
     title: "Sign in to your source control tool",
@@ -225,6 +249,50 @@ export function PullRequestsView({
     refetchIntervalMs: PULL_REQUEST_PAGE_REFETCH_INTERVAL_MS,
   });
 
+  const workspaceRepositoryCount = useMemo(() => {
+    const keys = new Set<string>();
+    for (const project of projects) {
+      const repo = projectRepository(project);
+      if (repo === null) continue;
+      const host = projectRepositoryHost(project) ?? "";
+      keys.add(`${host.toLowerCase()}/${repo.toLowerCase()}`);
+    }
+    return keys.size;
+  }, [projects]);
+
+  // The Merged tab of one tagged project reads against its release tags: a
+  // summary to narrow by and tag dividers through the list. Anywhere else the
+  // release bucket in the filters is ignored, since nothing on screen would
+  // say why rows were missing.
+  const releaseTrack = useMemo(
+    () =>
+      resolveActivePullRequestReleaseTrack({
+        state,
+        filters,
+        entries: snapshot.entries,
+        tracks: snapshot.releaseTracks,
+        workspaceRepositoryCount,
+      }),
+    [filters, snapshot.entries, snapshot.releaseTracks, state, workspaceRepositoryCount],
+  );
+  const releaseProjectEntries = useMemo(
+    () => (releaseTrack ? pullRequestReleaseProjectEntries(snapshot.entries, releaseTrack) : []),
+    [releaseTrack, snapshot.entries],
+  );
+  const releaseBuckets = useMemo(
+    () => (releaseTrack ? pullRequestReleaseBuckets(releaseTrack, releaseProjectEntries) : null),
+    [releaseProjectEntries, releaseTrack],
+  );
+  const releaseFilter = effectivePullRequestReleaseFilter(filters, releaseBuckets);
+  const showsReleaseTimeline = releaseTrack !== null && isPullRequestReleaseTimelineSort(sort);
+
+  // A release bucket belongs to the project whose summary set it, so a new
+  // project choice lets it go.
+  const handleFiltersChange = useCallback(
+    (next: PullRequestFilters) => onFiltersChange(reconcilePullRequestFilters(filters, next)),
+    [filters, onFiltersChange],
+  );
+
   // Search first, because it is what the user is typing at; then the filters,
   // which are the standing rules; then the groups, which read what is left.
   const visibleEntries = useMemo(
@@ -232,8 +300,21 @@ export function PullRequestsView({
       narrowPullRequests(
         snapshot.entries.filter((entry) => matchesPullRequestQuery(entry, query)),
         filters,
+        { applyRelease: releaseFilter !== undefined },
       ),
-    [filters, query, snapshot.entries],
+    [filters, query, releaseFilter, snapshot.entries],
+  );
+  const releaseSections = useMemo(
+    () =>
+      showsReleaseTimeline && releaseTrack
+        ? buildPullRequestReleaseSections({
+            track: releaseTrack,
+            entries: visibleEntries,
+            projectEntries: releaseProjectEntries,
+            ...(releaseFilter === undefined ? {} : { release: releaseFilter }),
+          })
+        : null,
+    [releaseFilter, releaseProjectEntries, releaseTrack, showsReleaseTimeline, visibleEntries],
   );
   const groups = useMemo(
     () =>
@@ -552,7 +633,10 @@ export function PullRequestsView({
   }, [closeSelection, selection]);
 
   // An empty list reads differently when the user narrowed it themselves.
-  const isNarrowed = query.trim().length > 0 || pullRequestFilterChips(filters).length > 0;
+  const isNarrowed =
+    query.trim().length > 0 ||
+    pullRequestFilterChips(filters).length > 0 ||
+    releaseFilter !== undefined;
   const showSignIn = requiresHostSignIn({
     entries: snapshot.entries,
     failures: snapshot.failures,
@@ -620,13 +704,88 @@ export function PullRequestsView({
       );
     }
     if (visibleEntries.length === 0) {
+      const narrowedBeyondProject =
+        query.trim().length > 0 ||
+        pullRequestFilterChips(filters).some((chip) => chip.id !== "project");
+      if (releaseFilter !== undefined && releaseTrack) {
+        return (
+          <PullRequestsEmpty
+            description={
+              narrowedBeyondProject
+                ? "No pull requests match."
+                : describeEmptyPullRequestReleaseBucket({
+                    release: releaseFilter,
+                    track: releaseTrack,
+                    projectEntries: releaseProjectEntries,
+                  })
+            }
+            action={
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => onFiltersChange(withoutPullRequestReleaseFilter(filters))}
+              >
+                Show all merged
+              </Button>
+            }
+          />
+        );
+      }
+      if (!narrowedBeyondProject && releaseSections !== null && releaseSections.length > 0) {
+        // Fall through to render release timeline notes (for example, direct
+        // commits on the default branch when the repository has zero merged PRs).
+      } else {
+        return (
+          <PullRequestsEmpty
+            description={isNarrowed ? "No pull requests match." : EMPTY_LIST_COPY[state]}
+          />
+        );
+      }
+    }
+
+    const renderRow = (entry: PullRequestEntry, release: PullRequestEntryRelease | null) => (
+      <PullRequestRow
+        key={pullRequestEntryKey(entry)}
+        entry={entry}
+        linkedThread={threadsByEntryKey.get(pullRequestEntryKey(entry))?.[0] ?? null}
+        showRepository={span.multipleRepositories}
+        showHost={span.multipleHosts}
+        showEnvironment={span.multipleEnvironments}
+        release={release}
+        selected={
+          effectiveSelection !== null && matchesPullRequestSelection(effectiveSelection, entry)
+        }
+        onSelect={handleSelect}
+        onOpenThread={handleOpenThread}
+        onReviewInThread={handleReviewInThread}
+      />
+    );
+
+    // One tagged project in release order: each run of rows under the tag it
+    // shipped in, so the dividers stand where the releases were cut.
+    if (releaseSections) {
       return (
-        <PullRequestsEmpty
-          description={isNarrowed ? "No pull requests match." : EMPTY_LIST_COPY[state]}
-        />
+        <div className="mt-6 flex flex-col gap-4" data-testid="pull-requests-release-timeline">
+          {releaseSections.map((section) => (
+            <section key={section.id} className="flex flex-col">
+              {section.heading ? <PullRequestReleaseDivider heading={section.heading} /> : null}
+              {section.note ? (
+                <PullRequestReleaseNote>{section.note}</PullRequestReleaseNote>
+              ) : null}
+              {section.entries.length > 0 ? (
+                <div className="flex flex-col divide-y divide-border/50">
+                  {section.entries.map((entry) => renderRow(entry, null))}
+                </div>
+              ) : null}
+            </section>
+          ))}
+        </div>
       );
     }
 
+    // Anywhere else on the Merged tab, a tagged row says where it shipped in
+    // one quiet word, and an untagged one says nothing extra.
+    const showsReleaseWords = state === "merged";
     return groups.map((group) => (
       <section key={group.id} className="mt-8 first:mt-6">
         {group.label ? (
@@ -635,23 +794,9 @@ export function PullRequestsView({
           </h2>
         ) : null}
         <div className="flex flex-col divide-y divide-border/50">
-          {group.entries.map((entry) => (
-            <PullRequestRow
-              key={pullRequestEntryKey(entry)}
-              entry={entry}
-              linkedThread={threadsByEntryKey.get(pullRequestEntryKey(entry))?.[0] ?? null}
-              showRepository={span.multipleRepositories}
-              showHost={span.multipleHosts}
-              showEnvironment={span.multipleEnvironments}
-              selected={
-                effectiveSelection !== null &&
-                matchesPullRequestSelection(effectiveSelection, entry)
-              }
-              onSelect={handleSelect}
-              onOpenThread={handleOpenThread}
-              onReviewInThread={handleReviewInThread}
-            />
-          ))}
+          {group.entries.map((entry) =>
+            renderRow(entry, showsReleaseWords ? (entry.release ?? null) : null),
+          )}
         </div>
       </section>
     ));
@@ -735,7 +880,10 @@ export function PullRequestsView({
                     onChange={(event) => setQuery(event.target.value)}
                   />
                   <PullRequestSortMenu sort={sort} onSortChange={onSortChange} />
-                  <PullRequestFiltersButton filters={filters} onFiltersChange={onFiltersChange} />
+                  <PullRequestFiltersButton
+                    filters={filters}
+                    onFiltersChange={handleFiltersChange}
+                  />
                   <Button
                     variant="ghost"
                     size="icon-sm"
@@ -757,8 +905,22 @@ export function PullRequestsView({
                 <PullRequestFilterChipsRow
                   filters={filters}
                   {...(projectLabel === undefined ? {} : { projectLabel })}
-                  onFiltersChange={onFiltersChange}
+                  onFiltersChange={handleFiltersChange}
                 />
+                {releaseTrack && releaseBuckets && !snapshot.isPending ? (
+                  <PullRequestReleaseSummary
+                    buckets={releaseBuckets}
+                    defaultBranch={releaseTrack.defaultBranch}
+                    active={releaseFilter}
+                    onToggle={(release) =>
+                      onFiltersChange(
+                        release === undefined
+                          ? withoutPullRequestReleaseFilter(filters)
+                          : { ...filters, release },
+                      )
+                    }
+                  />
+                ) : null}
               </>
             ) : null}
 
@@ -829,6 +991,7 @@ export function PullRequestsView({
           key={dialogTarget.key}
           open
           environmentId={dialogTarget.environmentId}
+          projectId={dialogTarget.projectId}
           threadId={dialogTarget.threadId}
           cwd={dialogTarget.cwd}
           initialReference={dialogTarget.url}
@@ -859,12 +1022,20 @@ export function PullRequestsView({
   );
 }
 
-function PullRequestsEmpty({ description }: { readonly description: string }) {
+function PullRequestsEmpty({
+  description,
+  action,
+}: {
+  readonly description: string;
+  /** The one thing that fills the space again, when there is one. */
+  readonly action?: ReactNode;
+}) {
   return (
     <Empty>
       <EmptyHeader>
         <EmptyDescription>{description}</EmptyDescription>
       </EmptyHeader>
+      {action ? <EmptyContent>{action}</EmptyContent> : null}
     </Empty>
   );
 }
@@ -1009,11 +1180,14 @@ function PullRequestRow({
   showRepository,
   showHost,
   showEnvironment,
+  release,
   selected,
   onSelect,
   onOpenThread,
   onReviewInThread,
 }: {
+  /** Where a merged row shipped, as one word in its meta line; null to say nothing. */
+  readonly release: PullRequestEntryRelease | null;
   readonly entry: PullRequestEntry;
   readonly linkedThread: SidebarThreadSummary | null;
   readonly showRepository: boolean;
@@ -1040,9 +1214,13 @@ function PullRequestRow({
   // Armed to land on its own is worth a word on an open row: it is the one that
   // needs nobody to come back for it.
   const autoMergeLabel = pullRequestAutoMergeLabel(entry);
+  const needsBranchUpdateLabel = pullRequestNeedsBranchUpdateLabel(entry);
+  const blockedLabel = pullRequestBlockedLabel(entry);
   const rowLabel = `${[
     `${glyphLabel} pull request #${entry.number}`,
     ...(conflictLabel ? [lowerFirst(conflictLabel)] : []),
+    ...(needsBranchUpdateLabel ? [lowerFirst(needsBranchUpdateLabel)] : []),
+    ...(blockedLabel ? [lowerFirst(blockedLabel)] : []),
     ...(checksLabel ? [lowerFirst(checksLabel)] : []),
   ].join(", ")}: ${entry.title}`;
   const reviewTone = pullRequestReviewTone({
@@ -1061,6 +1239,7 @@ function PullRequestRow({
       : entry.repository;
   const visibleLabels = entry.labels.slice(0, 2);
   const hiddenLabelCount = entry.labels.length - visibleLabels.length;
+  const releaseWord = release ? pullRequestReleaseWord(release) : null;
   // A fixed, ordered set of optional slots, so the absent ones simply drop out
   // and the separators still land between what is left. A slot either keeps
   // its width whole or gives it up, and the one that gives it up truncates its
@@ -1076,6 +1255,24 @@ function PullRequestRow({
     content: ReactNode;
   }[] = [
     { key: "number", fit: "whole", className: "font-mono", content: `#${entry.number}` },
+    // Where a merged row shipped, as a mono word like the number beside it:
+    // the tag it went out in, or that it has not gone out yet.
+    ...(releaseWord === null
+      ? []
+      : [
+          {
+            key: "release",
+            fit: "whole" as const,
+            className: "font-mono",
+            content: (
+              <TooltipWrapper tooltip={releaseWord.description}>
+                <span className="pointer-events-auto" data-testid="pull-request-row-release">
+                  {releaseWord.word}
+                </span>
+              </TooltipWrapper>
+            ),
+          },
+        ]),
     ...(namesRepository
       ? [
           {
@@ -1144,6 +1341,38 @@ function PullRequestRow({
             content: (
               <TooltipWrapper tooltip="Merges on its own once every requirement passes">
                 <span className="pointer-events-auto">{autoMergeLabel.toLowerCase()}</span>
+              </TooltipWrapper>
+            ),
+          },
+        ]),
+    ...(needsBranchUpdateLabel === null
+      ? []
+      : [
+          {
+            key: "update-branch",
+            fit: "whole" as const,
+            className: "font-mono text-warning-foreground",
+            content: (
+              <TooltipWrapper tooltip={`Behind ${entry.baseBranch}, update branch before merging`}>
+                <span className="pointer-events-auto" data-testid="pull-request-row-update-branch">
+                  {needsBranchUpdateLabel.toLowerCase()}
+                </span>
+              </TooltipWrapper>
+            ),
+          },
+        ]),
+    ...(blockedLabel === null
+      ? []
+      : [
+          {
+            key: "blocked",
+            fit: "whole" as const,
+            className: "font-mono",
+            content: (
+              <TooltipWrapper tooltip="Blocked by branch rules">
+                <span className="pointer-events-auto" data-testid="pull-request-row-blocked">
+                  {blockedLabel.toLowerCase()}
+                </span>
               </TooltipWrapper>
             ),
           },

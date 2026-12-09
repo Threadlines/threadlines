@@ -63,6 +63,8 @@ export const ORCHESTRATION_WS_METHODS = {
   getTurnActivities: "orchestration.getTurnActivities",
   replayEvents: "orchestration.replayEvents",
   getArchivedShellSnapshot: "orchestration.getArchivedShellSnapshot",
+  estimateThreadStorage: "orchestration.estimateThreadStorage",
+  measureDeletedThreadRecovery: "orchestration.measureDeletedThreadRecovery",
   subscribeShell: "orchestration.subscribeShell",
   subscribeThread: "orchestration.subscribeThread",
   warmUpTurn: "orchestration.warmUpTurn",
@@ -2724,6 +2726,11 @@ export const OrchestrationAgentRequest = Schema.Struct({
    * as a reply message, like an invite's review.
    */
   replyAsMessage: Schema.optional(Schema.Boolean),
+  /**
+   * Blocking asks and reviews: when the caller's tool-call wait expires and
+   * falls back to async message delivery.
+   */
+  waitDeadlineAt: Schema.optional(IsoDateTime),
   createdAt: IsoDateTime,
 });
 export type OrchestrationAgentRequest = typeof OrchestrationAgentRequest.Type;
@@ -3780,6 +3787,7 @@ export const ProjectCreateCommand = Schema.Struct({
   workspaceRoot: TrimmedNonEmptyString,
   createWorkspaceRootIfMissing: Schema.optional(Schema.Boolean),
   initializeGit: Schema.optional(Schema.Boolean),
+  vcsKind: Schema.optional(Schema.Literals(["git", "jj"])),
   defaultModelSelection: Schema.optional(Schema.NullOr(ModelSelection)),
   createdAt: IsoDateTime,
 });
@@ -3960,6 +3968,12 @@ const ThreadDeleteCommand = Schema.Struct({
    * attached child, one level.
    */
   alsoDelete: Schema.optional(Schema.Array(ThreadId)),
+  /**
+   * Archive precondition for bulk cleanup: when set, the server refuses the
+   * delete with `archive_changed` if the thread is no longer archived at this
+   * exact timestamp.
+   */
+  expectedArchivedAt: Schema.optional(IsoDateTime),
 });
 
 const ThreadArchiveCommand = Schema.Struct({
@@ -5492,6 +5506,8 @@ const ThreadAgentRequestSubmitCommand = Schema.Struct({
   batchId: Schema.optional(RoomAgentBatchId),
   /** Reviews and invites: what the reviewer gets besides the request. */
   reviewInput: Schema.optional(RoomReviewInput),
+  /** Blocking asks and reviews: when the caller's tool-call wait expires. */
+  waitDeadlineAt: Schema.optional(IsoDateTime),
   /**
    * Invites: the agent asked for, recorded as a guest in the same step (its
    * id is `to`), and the invite as the user sees it. With `autoChoice` (the
@@ -8545,6 +8561,63 @@ export type OrchestrationReplayEventsInput = typeof OrchestrationReplayEventsInp
 const OrchestrationReplayEventsResult = Schema.Array(OrchestrationEvent);
 export type OrchestrationReplayEventsResult = typeof OrchestrationReplayEventsResult.Type;
 
+export const OrchestrationOrphanedWorktreeEstimate = Schema.Struct({
+  worktreePath: TrimmedNonEmptyString,
+  projectCwd: TrimmedNonEmptyString,
+  /** Logical file contents size in bytes, or null when not requested or unreadable. */
+  bytes: Schema.NullOr(NonNegativeInt),
+  bytesPartial: Schema.Boolean,
+  threadIds: Schema.Array(ThreadId),
+});
+export type OrchestrationOrphanedWorktreeEstimate =
+  typeof OrchestrationOrphanedWorktreeEstimate.Type;
+
+export const OrchestrationEstimateThreadStorageInput = Schema.Struct({
+  threadIds: Schema.Array(ThreadId),
+  includeWorktrees: Schema.optional(Schema.Boolean),
+});
+export type OrchestrationEstimateThreadStorageInput =
+  typeof OrchestrationEstimateThreadStorageInput.Type;
+
+export const OrchestrationEstimateThreadStorageResult = Schema.Struct({
+  estimateToken: TrimmedNonEmptyString,
+  threadCount: NonNegativeInt,
+  fileBytes: NonNegativeInt,
+  databaseBytes: NonNegativeInt,
+  databaseBytesPartial: Schema.Boolean,
+  databaseAutoReclaimsSpace: Schema.Boolean,
+  unmeasuredProviderCount: NonNegativeInt,
+  orphanedWorktrees: Schema.Array(OrchestrationOrphanedWorktreeEstimate),
+});
+export type OrchestrationEstimateThreadStorageResult =
+  typeof OrchestrationEstimateThreadStorageResult.Type;
+
+export const OrchestrationMeasureDeletedThreadRecoveryInput = Schema.Struct({
+  estimateToken: TrimmedNonEmptyString,
+  deletedThreadIds: Schema.Array(ThreadId),
+  removedWorktreePaths: Schema.optional(Schema.Array(TrimmedNonEmptyString)),
+});
+export type OrchestrationMeasureDeletedThreadRecoveryInput =
+  typeof OrchestrationMeasureDeletedThreadRecoveryInput.Type;
+
+export const OrchestrationMeasureDeletedThreadRecoveryResult = Schema.Struct({
+  verified: Schema.Boolean,
+  freedFileBytes: NonNegativeInt,
+  pendingFileBytes: NonNegativeInt,
+  remainingFileBytes: NonNegativeInt,
+  clearedDatabaseBytes: NonNegativeInt,
+  queuedDatabaseBytes: NonNegativeInt,
+  databaseBytesPartial: Schema.Boolean,
+  databaseAutoReclaimsSpace: Schema.Boolean,
+  removedWorktreeCount: NonNegativeInt,
+  removedWorktreeBytes: NonNegativeInt,
+  removedWorktreeBytesPartial: Schema.Boolean,
+  removedWorktreeBytesUnknownCount: NonNegativeInt,
+  unmeasuredProviderCount: NonNegativeInt,
+});
+export type OrchestrationMeasureDeletedThreadRecoveryResult =
+  typeof OrchestrationMeasureDeletedThreadRecoveryResult.Type;
+
 export const OrchestrationRpcSchemas = {
   dispatchCommand: {
     input: ClientOrchestrationCommand,
@@ -8590,6 +8663,14 @@ export const OrchestrationRpcSchemas = {
     input: Schema.Struct({}),
     output: OrchestrationShellSnapshot,
   },
+  estimateThreadStorage: {
+    input: OrchestrationEstimateThreadStorageInput,
+    output: OrchestrationEstimateThreadStorageResult,
+  },
+  measureDeletedThreadRecovery: {
+    input: OrchestrationMeasureDeletedThreadRecoveryInput,
+    output: OrchestrationMeasureDeletedThreadRecoveryResult,
+  },
   subscribeThread: {
     input: OrchestrationSubscribeThreadInput,
     output: OrchestrationThreadStreamItem,
@@ -8615,8 +8696,20 @@ export class OrchestrationGetSnapshotError extends Schema.TaggedError<Orchestrat
  * running or about to start, or waits on the user; `above_ceiling`, its
  * access is above what the agent may use.
  */
-export const OrchestrationCommandRefusal = Schema.Literals(["thread_busy", "above_ceiling"]);
+export const OrchestrationCommandRefusal = Schema.Literals([
+  "thread_busy",
+  "above_ceiling",
+  "archive_changed",
+]);
 export type OrchestrationCommandRefusal = typeof OrchestrationCommandRefusal.Type;
+
+export class OrchestrationEstimateThreadStorageError extends Schema.TaggedError<OrchestrationEstimateThreadStorageError>()(
+  "OrchestrationEstimateThreadStorageError",
+  {
+    message: TrimmedNonEmptyString,
+    cause: Schema.optional(Schema.Defect()),
+  },
+) {}
 
 export class OrchestrationDispatchCommandError extends Schema.TaggedError<OrchestrationDispatchCommandError>()(
   "OrchestrationDispatchCommandError",

@@ -18,7 +18,11 @@ export const REQUIRED_CI_CHECKS = [
 
 // Any PR that changes these files must run full CI in merge_group so workflow
 // or precheck edits cannot alter the semantics of a reused pull_request verdict.
-export const TRUSTED_CI_FILES = [".github/workflows/ci.yml", "scripts/ci-precheck.mjs"];
+export const TRUSTED_CI_FILES = [
+  ".github/workflows/ci.yml",
+  ".github/actions/setup-vp/action.yml",
+  "scripts/ci-precheck.mjs",
+];
 
 export const CI_WORKFLOW_PATH = ".github/workflows/ci.yml";
 export const REFERENCED_DEPLOY_WORKFLOW_PATH = ".github/workflows/deploy-web.yml";
@@ -28,6 +32,7 @@ const CLOCK_SKEW_MARGIN_MS = 60_000;
 const MERGE_QUEUE_MAIN_PREFIX = "gh-readonly-queue/main/";
 const MERGE_QUEUE_SINGLE_PR_RE = /^gh-readonly-queue\/main\/pr-(\d+)-/;
 const HEX_SHA_RE = /^[0-9a-f]{40}$/u;
+const HEX_SHA256_RE = /^[0-9a-f]{64}$/u;
 const ZERO_SHA = "0000000000000000000000000000000000000000";
 
 function stripRefsHeads(ref) {
@@ -171,7 +176,15 @@ async function areFilesIdenticalAtRefs({ api, repository, paths, baseRef, headRe
   return checks.every(Boolean);
 }
 
-async function evaluatePush({ api, repository, githubRef, githubSha, pushBefore }) {
+async function evaluatePush({
+  api,
+  repository,
+  githubRef,
+  githubSha,
+  pushBefore,
+  pnpmCacheKeyPrefix = "",
+  pnpmLockHash = "",
+}) {
   if (githubRef !== "refs/heads/main") {
     return {
       skipPushCi: false,
@@ -214,10 +227,30 @@ async function evaluatePush({ api, repository, githubRef, githubSha, pushBefore 
     };
   }
 
-  // Keep the main-scoped pnpm store cache warm when pnpm-lock.yaml changed
-  // (caches saved on PR/merge_group branches are not visible to future PRs).
+  // Keep the main-scoped pnpm store cache warm whenever the exact main cache
+  // key is missing (lockfile change, cache key rollout, or cache eviction).
+  // Fall back to comparing pnpm-lock.yaml blob SHAs if the cache key was not
+  // provided or the caches API fails.
   let warmCache = true;
-  if (pushBefore && pushBefore !== ZERO_SHA) {
+  let checkedMainCache = false;
+  if (pnpmCacheKeyPrefix && HEX_SHA256_RE.test(pnpmLockHash)) {
+    const expectedKey = `${pnpmCacheKeyPrefix}${pnpmLockHash}`;
+    try {
+      const cachesPayload = await api.get(
+        `repos/${repository}/actions/caches?ref=refs/heads/main&key=${encodeURIComponent(expectedKey)}&per_page=100`,
+      );
+      if (Array.isArray(cachesPayload?.actions_caches)) {
+        const hasMainCache = cachesPayload.actions_caches.some(
+          (entry) => entry?.key === expectedKey,
+        );
+        warmCache = !hasMainCache;
+        checkedMainCache = true;
+      }
+    } catch {
+      checkedMainCache = false;
+    }
+  }
+  if (!checkedMainCache && pushBefore && pushBefore !== ZERO_SHA) {
     try {
       const [beforeFile, afterFile] = await Promise.all([
         api.get(
@@ -461,6 +494,8 @@ export async function evaluatePrecheck(input) {
     githubRef = "",
     githubSha,
     pushBefore = "",
+    pnpmCacheKeyPrefix = "",
+    pnpmLockHash = "",
     mergeGroupHeadRef = "",
     mergeGroupBaseRef = "",
     mergeGroupBaseSha = "",
@@ -469,7 +504,15 @@ export async function evaluatePrecheck(input) {
 
   try {
     if (eventName === "push") {
-      return await evaluatePush({ api, repository, githubRef, githubSha, pushBefore });
+      return await evaluatePush({
+        api,
+        repository,
+        githubRef,
+        githubSha,
+        pushBefore,
+        pnpmCacheKeyPrefix,
+        pnpmLockHash,
+      });
     }
     if (eventName === "merge_group") {
       return await evaluateMergeGroup({
@@ -522,6 +565,8 @@ async function main() {
   const githubRef = process.env.GITHUB_REF ?? "";
   const githubSha = process.env.GITHUB_SHA ?? "";
   const pushBefore = process.env.BEFORE ?? "";
+  const pnpmCacheKeyPrefix = process.env.PNPM_CACHE_KEY_PREFIX ?? "";
+  const pnpmLockHash = process.env.PNPM_LOCK_HASH ?? "";
   const mergeGroupHeadRef = process.env.MERGE_GROUP_HEAD_REF ?? "";
   const mergeGroupBaseRef = process.env.MERGE_GROUP_BASE_REF ?? "";
   const mergeGroupBaseSha = process.env.MERGE_GROUP_BASE_SHA ?? "";
@@ -547,6 +592,8 @@ async function main() {
     githubRef,
     githubSha,
     pushBefore,
+    pnpmCacheKeyPrefix,
+    pnpmLockHash,
     mergeGroupHeadRef,
     mergeGroupBaseRef,
     mergeGroupBaseSha,

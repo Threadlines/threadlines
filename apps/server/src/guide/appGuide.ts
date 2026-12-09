@@ -252,6 +252,8 @@ function valueWords(place: AppPlace, values: GuideValues): string | null {
       const current = value.read(values.settings);
       return "edit" in place ? describeEditValue(place.id, current) : `${current} ${value.unit}`;
     }
+    case "summary":
+      return values.settings === undefined ? null : value.read(values.settings);
     case "state":
       return stateWords(value.state, values);
   }

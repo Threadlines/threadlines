@@ -1,6 +1,12 @@
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
-import { NonNegativeInt, PositiveInt, ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
+import {
+  NonNegativeInt,
+  PositiveInt,
+  ProjectId,
+  ThreadId,
+  TrimmedNonEmptyString,
+} from "./baseSchemas.ts";
 import { ProjectRevisionFileResult } from "./project.ts";
 import { SourceControlProviderError, SourceControlProviderInfo } from "./sourceControl.ts";
 import { VcsDriverKind } from "./vcs.ts";
@@ -166,6 +172,19 @@ export const VcsWorktreeStatus = Schema.Struct({
   ),
   /** When the commit the checkout is on was made; null when it has none. */
   lastCommitAt: Schema.NullOr(Schema.String).pipe(Schema.withDecodingDefault(Effect.succeed(null))),
+  /**
+   * The branch name `unmergedCommitCount`, `mergedByContent`, and
+   * `unrelatedHistory` were compared against; null when detached or no base
+   * branch could be resolved.
+   */
+  baseBranchName: Schema.NullOr(TrimmedNonEmptyStringSchema).pipe(
+    Schema.withDecodingDefault(Effect.succeed(null)),
+  ),
+  /**
+   * Git marks the worktree registration as prunable (for example, its folder
+   * was deleted out of band or lost its `.git` link).
+   */
+  prunable: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
 });
 export type VcsWorktreeStatus = typeof VcsWorktreeStatus.Type;
 const GitResolvedPullRequest = Schema.Struct({
@@ -367,6 +386,7 @@ export type GitInspectForcePushResult = typeof GitInspectForcePushResult.Type;
 export const GitRunStackedActionInput = Schema.Struct({
   actionId: TrimmedNonEmptyStringSchema,
   cwd: TrimmedNonEmptyStringSchema,
+  projectId: Schema.optionalKey(ProjectId),
   action: GitStackedAction,
   commitMessage: Schema.optional(TrimmedNonEmptyStringSchema.check(Schema.isMaxLength(10_000))),
   featureBranch: Schema.optional(Schema.Boolean),
@@ -396,6 +416,7 @@ export type GitRunStackedActionInput = typeof GitRunStackedActionInput.Type;
 
 export const GitGenerateCommitMessageInput = Schema.Struct({
   cwd: TrimmedNonEmptyStringSchema,
+  projectId: Schema.optionalKey(ProjectId),
   filePaths: Schema.optional(
     Schema.Array(TrimmedNonEmptyStringSchema).check(Schema.isMinLength(1)),
   ),
@@ -416,6 +437,7 @@ export type GitPrTemplateOption = typeof GitPrTemplateOption.Type;
 
 export const GitPreparePullRequestDraftInput = Schema.Struct({
   cwd: TrimmedNonEmptyStringSchema,
+  projectId: Schema.optionalKey(ProjectId),
   /** True when creating a new feature branch off the current default branch before opening the PR. */
   featureBranch: Schema.optional(Schema.Boolean),
 });
@@ -423,6 +445,7 @@ export type GitPreparePullRequestDraftInput = typeof GitPreparePullRequestDraftI
 
 export const GitGeneratePullRequestDraftInput = Schema.Struct({
   cwd: TrimmedNonEmptyStringSchema,
+  projectId: Schema.optionalKey(ProjectId),
   /** True when generating from local commits ahead of the remote default branch. */
   featureBranch: Schema.optional(Schema.Boolean),
   /**
@@ -531,6 +554,7 @@ export type VcsUnstageChangesResult = typeof VcsUnstageChangesResult.Type;
 
 export const VcsCreateWorktreeInput = Schema.Struct({
   cwd: TrimmedNonEmptyStringSchema,
+  projectId: Schema.optionalKey(ProjectId),
   refName: TrimmedNonEmptyStringSchema,
   newRefName: Schema.optional(TrimmedNonEmptyStringSchema),
   path: Schema.NullOr(TrimmedNonEmptyStringSchema),
@@ -570,6 +594,7 @@ export type GitPullRequestRefInput = typeof GitPullRequestRefInput.Type;
 
 export const GitPreparePullRequestThreadInput = Schema.Struct({
   cwd: TrimmedNonEmptyStringSchema,
+  projectId: Schema.optionalKey(ProjectId),
   reference: GitPullRequestReference,
   mode: GitPreparePullRequestThreadMode,
   threadId: Schema.optional(ThreadId),
@@ -591,6 +616,19 @@ export const VcsRemoveWorktreeInput = Schema.Struct({
    * false so aborted creations do not leave recovery snapshots behind.
    */
   saveSnapshot: Schema.optional(Schema.Boolean),
+  /**
+   * Optional local branch name to also delete after removing the worktree.
+   * Only deleted when the server verifies the checkout is still on this exact
+   * branch, the branch is not the repository's default branch, its work is
+   * already shipped, and it is not checked out elsewhere.
+   */
+  deleteBranchName: Schema.optional(TrimmedNonEmptyStringSchema),
+  /**
+   * When true, the server verifies before removal that neither live nor
+   * archived non-deleted threads reference this worktree, and fails closed if
+   * thread ownership cannot be checked.
+   */
+  onlyIfUnreferenced: Schema.optional(Schema.Boolean),
 });
 export type VcsRemoveWorktreeInput = typeof VcsRemoveWorktreeInput.Type;
 
@@ -621,6 +659,7 @@ export type VcsListWorktreeSnapshotsResult = typeof VcsListWorktreeSnapshotsResu
 
 export const VcsRestoreWorktreeSnapshotInput = Schema.Struct({
   cwd: TrimmedNonEmptyStringSchema,
+  projectId: Schema.optionalKey(ProjectId),
   refName: TrimmedNonEmptyStringSchema,
   path: Schema.optional(Schema.NullOr(TrimmedNonEmptyStringSchema)),
   branch: Schema.optional(Schema.NullOr(TrimmedNonEmptyStringSchema)),
@@ -655,6 +694,7 @@ export type VcsHandoffMode = typeof VcsHandoffMode.Type;
 export const VcsHandoffCheckoutInput = Schema.Struct({
   cwd: TrimmedNonEmptyStringSchema,
   projectCwd: TrimmedNonEmptyStringSchema,
+  projectId: Schema.optionalKey(ProjectId),
   direction: VcsHandoffDirection,
   mode: VcsHandoffMode,
   branchName: Schema.optional(Schema.NullOr(TrimmedNonEmptyStringSchema)),
@@ -750,8 +790,25 @@ const VcsStatusChangeRequest = Schema.Struct({
   autoMergeEnabled: Schema.optional(Schema.Boolean),
 });
 
+export const VcsJujutsuStatusSummary = Schema.Struct({
+  changeId: TrimmedNonEmptyStringSchema,
+  shortChangeId: TrimmedNonEmptyStringSchema,
+  description: Schema.String,
+  isEmpty: Schema.Boolean,
+  hasConflicts: Schema.Boolean,
+  workspaceName: TrimmedNonEmptyStringSchema,
+  colocated: Schema.Boolean,
+  bookmarksOnWorkingCopy: Schema.Array(TrimmedNonEmptyStringSchema),
+  bookmarksOnParent: Schema.Array(TrimmedNonEmptyStringSchema),
+});
+export type VcsJujutsuStatusSummary = typeof VcsJujutsuStatusSummary.Type;
+
 const VcsStatusLocalShape = {
   isRepo: Schema.Boolean,
+  /** Active VCS driver kind for this repository; absent on servers that predate multi-VCS status. */
+  vcsKind: Schema.optional(VcsDriverKind),
+  /** Jujutsu working-copy summary when `vcsKind === "jj"`. */
+  jj: Schema.optional(VcsJujutsuStatusSummary),
   /**
    * The directory the status was asked for no longer exists. Distinct from
    * `isRepo: false`, which means the directory is there but holds no
@@ -860,6 +917,12 @@ export const VcsCommitGraphCommit = Schema.Struct({
   subject: Schema.String,
   authorName: Schema.String,
   committedAt: Schema.String,
+  changeId: Schema.optional(TrimmedNonEmptyStringSchema),
+  shortChangeId: Schema.optional(TrimmedNonEmptyStringSchema),
+  isWorkingCopy: Schema.optional(Schema.Boolean),
+  isImmutable: Schema.optional(Schema.Boolean),
+  isEmpty: Schema.optional(Schema.Boolean),
+  hasConflict: Schema.optional(Schema.Boolean),
 });
 export type VcsCommitGraphCommit = typeof VcsCommitGraphCommit.Type;
 

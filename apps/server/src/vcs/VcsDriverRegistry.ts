@@ -4,10 +4,14 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 
 import type { VcsDriverKind, VcsError, VcsRepositoryIdentity } from "@threadlines/contracts";
 import { VcsUnsupportedOperationError } from "@threadlines/contracts";
+import { ServerSettingsService } from "../serverSettings.ts";
 import * as GitVcsDriver from "./GitVcsDriver.ts";
+import * as JjVcsDriver from "./JjVcsDriver.ts";
+import { findNearestVcsMarker } from "./jjLayout.ts";
 import * as VcsProjectConfig from "./VcsProjectConfig.ts";
 import * as VcsDriver from "./VcsDriver.ts";
 
@@ -68,11 +72,59 @@ function parseDetectionCacheKey(key: string): {
   };
 }
 
+function isMissingExecutableCause(cause: unknown, depth = 0): boolean {
+  if (depth > 5 || cause === null || cause === undefined) {
+    return false;
+  }
+  if (typeof cause === "string") {
+    return /\bENOENT\b/u.test(cause);
+  }
+  if (typeof cause !== "object") {
+    return false;
+  }
+  const record = cause as Record<string, unknown>;
+  if (record._tag === "InvalidJjBinaryPathError") {
+    return false;
+  }
+  if (record.code === "EACCES" || record.code === "EPERM") {
+    return false;
+  }
+  if (record.code === "ENOENT" || record._tag === "NotFound") {
+    return true;
+  }
+  if (typeof record.message === "string" && /\bENOENT\b/u.test(record.message)) {
+    return true;
+  }
+  if ("reason" in record && isMissingExecutableCause(record.reason, depth + 1)) {
+    return true;
+  }
+  if ("cause" in record && isMissingExecutableCause(record.cause, depth + 1)) {
+    return true;
+  }
+  return false;
+}
+
 export const make = Effect.fn("makeVcsDriverRegistry")(function* () {
   const projectConfig = yield* VcsProjectConfig.VcsProjectConfig;
+  const serverSettings = yield* Effect.serviceOption(ServerSettingsService);
   const git = yield* GitVcsDriver.makeVcsDriverShape();
+  const jj = yield* JjVcsDriver.makeVcsDriverShape();
+  const hasCustomJjBinaryPath: Effect.Effect<boolean> = Option.match(serverSettings, {
+    onNone: () => Effect.succeed(false),
+    onSome: (service) =>
+      service.readStored.pipe(
+        Effect.map((settings) => {
+          const trimmed = settings.jjBinaryPath.trim();
+          return trimmed.length > 0 && trimmed !== "jj";
+        }),
+        // Fail closed on settings read failure so a broken settings store never
+        // silently downgrades a configured Jujutsu path to Git.
+        Effect.catch(() => Effect.succeed(true)),
+      ),
+  });
   const drivers: Partial<Record<VcsDriverKind, VcsDriver.VcsDriverShape>> = {
     git,
+    jj,
   };
   const hasMultipleDrivers = Object.keys(drivers).length > 1;
 
@@ -111,6 +163,29 @@ export const make = Effect.fn("makeVcsDriverRegistry")(function* () {
     if (requestedKind !== "auto" && requestedKind !== "unknown") {
       const driver = yield* get(requestedKind);
       return yield* detectWithDriver(requestedKind, driver, input.cwd);
+    }
+
+    // Fast filesystem marker walk avoids spawning `jj` on pure Git repos while
+    // routing pure `.jj` repos, secondary `jj` workspaces, and colocated
+    // `.jj` + `.git` repos to Jujutsu. When a colocated repo runs on a machine
+    // without `jj` on PATH (and no custom `jjBinaryPath` is configured), fall
+    // back to Git on ENOENT so the repository remains usable.
+    const marker = yield* findNearestVcsMarker(input.cwd);
+    if (marker !== null && marker.hasJj) {
+      if (!marker.hasGit) {
+        return yield* detectWithDriver("jj", jj, input.cwd);
+      }
+      return yield* detectWithDriver("jj", jj, input.cwd).pipe(
+        Effect.catchTag("VcsProcessSpawnError", (spawnError) =>
+          Effect.gen(function* () {
+            const customJjConfigured = yield* hasCustomJjBinaryPath;
+            if (!customJjConfigured && isMissingExecutableCause(spawnError.cause)) {
+              return yield* detectWithDriver("git", git, input.cwd);
+            }
+            return yield* Effect.fail(spawnError);
+          }),
+        ),
+      );
     }
 
     return yield* detectWithDriver("git", git, input.cwd);

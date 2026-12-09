@@ -17,6 +17,7 @@ import { deriveRepositoryDirectoryName, normalizeGitRemoteUrl } from "@threadlin
 import {
   canonicalSourceControlHost,
   defaultSourceControlHost,
+  normalizeSourceControlAuthHost,
   resolveRemoteCloneProtocol,
 } from "@threadlines/shared/sourceControl";
 import { shortenHomePath } from "@threadlines/shared/path";
@@ -107,7 +108,7 @@ import {
 import { CommandPaletteResults } from "../CommandPaletteResults";
 import { addComputerNotConnectedNotice } from "../computerConnectionNotices";
 import { editorLabel } from "../../editorLabels";
-import { AzureDevOpsIcon, BitbucketIcon, GitHubIcon, GitLabIcon } from "../Icons";
+import { AzureDevOpsIcon, BitbucketIcon, GiteaIcon, GitHubIcon, GitLabIcon } from "../Icons";
 import { Button } from "../ui/button";
 import {
   COMMAND_GROUP_CLASS,
@@ -149,7 +150,7 @@ interface AddProjectView extends CommandPaletteView {
 
 type AddProjectRemoteProviderKind = Extract<
   SourceControlProviderKind,
-  "github" | "gitlab" | "bitbucket" | "azure-devops"
+  "github" | "gitlab" | "bitbucket" | "azure-devops" | "gitea"
 >;
 type AddProjectRemoteSource = AddProjectRemoteProviderKind | "url";
 
@@ -175,6 +176,7 @@ interface AddProjectCreateFlow {
   readonly name: string;
   readonly location: string;
   readonly initializeGit: boolean;
+  readonly vcsKind: "git" | "jj";
   readonly pickingLocation: boolean;
 }
 
@@ -184,12 +186,14 @@ const REMOTE_PROJECT_SOURCES: ReadonlyArray<AddProjectRemoteSource> = [
   "gitlab",
   "bitbucket",
   "azure-devops",
+  "gitea",
 ];
 const REMOTE_PROJECT_PROVIDER_SOURCES: ReadonlyArray<AddProjectRemoteProviderKind> = [
   "github",
   "gitlab",
   "bitbucket",
   "azure-devops",
+  "gitea",
 ];
 
 function remoteProjectSourceLabel(source: AddProjectRemoteSource): string {
@@ -202,6 +206,8 @@ function remoteProjectSourceLabel(source: AddProjectRemoteSource): string {
       return "Bitbucket";
     case "azure-devops":
       return "Azure DevOps";
+    case "gitea":
+      return "Gitea / Forgejo";
     case "url":
       return "Git URL";
   }
@@ -217,6 +223,8 @@ function remoteProjectSourcePathHint(source: AddProjectRemoteSource): string {
       return "workspace/repository";
     case "azure-devops":
       return "org/project/repository";
+    case "gitea":
+      return "owner/repo";
     case "url":
       return "URL";
   }
@@ -238,6 +246,8 @@ function remoteProjectSourceIcon(source: AddProjectRemoteSource, className: stri
       return <BitbucketIcon className={className} />;
     case "azure-devops":
       return <AzureDevOpsIcon className={className} />;
+    case "gitea":
+      return <GiteaIcon className={className} />;
     case "url":
       return <LinkIcon className={className} />;
   }
@@ -270,6 +280,16 @@ type AddProjectRemoteSourceReadiness = Record<
   { readonly ready: boolean; readonly hint: string | null }
 >;
 
+function normalizeAddProjectProviderHost(
+  provider: SourceControlProviderKind,
+  host: string | null | undefined,
+): string | null {
+  if (provider === "gitea") {
+    return typeof host === "string" ? normalizeSourceControlAuthHost(host) : null;
+  }
+  return canonicalSourceControlHost(host);
+}
+
 function authenticatedHostsForProvider(
   discovery: SourceControlDiscoveryResult | null | undefined,
   provider: AddProjectRemoteProviderKind,
@@ -284,7 +304,7 @@ function authenticatedHostsForProvider(
     if (account.status !== "authenticated") {
       continue;
     }
-    const host = canonicalSourceControlHost(account.host);
+    const host = normalizeAddProjectProviderHost(provider, account.host);
     if (host === null) {
       continue;
     }
@@ -294,7 +314,10 @@ function authenticatedHostsForProvider(
     }
   }
   if (byHost.size === 0 && discovered.auth.status === "authenticated") {
-    const singleHost = canonicalSourceControlHost(Option.getOrNull(discovered.auth.host));
+    const singleHost = normalizeAddProjectProviderHost(
+      provider,
+      Option.getOrNull(discovered.auth.host),
+    );
     if (singleHost !== null) {
       byHost.set(singleHost, { host: singleHost, active: true });
     }
@@ -326,6 +349,7 @@ function buildAddProjectRemoteSourceReadiness(
     gitlab: unavailable,
     bitbucket: unavailable,
     "azure-devops": unavailable,
+    gitea: unavailable,
   };
 
   if (!discovery) {
@@ -358,6 +382,15 @@ function buildAddProjectRemoteSourceReadiness(
         hint:
           Option.getOrNull(provider.auth.detail) ??
           `${provider.label} is not authenticated. Open Settings -> Source Control for setup guidance.`,
+      };
+      continue;
+    }
+    if (kind === "gitea" && authenticatedHostsForProvider(discovery, "gitea").length === 0) {
+      readiness[source] = {
+        ready: false,
+        hint:
+          Option.getOrNull(provider.auth.detail) ??
+          "No reachable Gitea / Forgejo hosts. Open Settings -> Source Control to check your connection.",
       };
       continue;
     }
@@ -653,6 +686,49 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
     isProviderRepositorySelectionStep && addProjectCloneFlow
       ? addProjectCloneFlow.environmentId
       : null;
+  const createFlowEnvironmentId =
+    addProjectCreateFlow && !addProjectCreateFlow.pickingLocation
+      ? addProjectCreateFlow.environmentId
+      : null;
+  const createFlowSupportsJujutsu = useConnectedComputerCapability(
+    createFlowEnvironmentId,
+    "vcsJujutsu",
+  );
+  const [createFlowJjAvailable, setCreateFlowJjAvailable] = useState(false);
+
+  useEffect(() => {
+    if (!createFlowEnvironmentId || !createFlowSupportsJujutsu) {
+      setCreateFlowJjAvailable(false);
+      return;
+    }
+    const isJjInstalled = (
+      discovery: ReturnType<typeof getSourceControlDiscoverySnapshot>["data"],
+    ) =>
+      discovery?.versionControlSystems.some(
+        (item) => item.kind === "jj" && item.implemented && item.status === "available",
+      ) === true;
+
+    const cached = getSourceControlDiscoverySnapshot({
+      environmentId: createFlowEnvironmentId,
+    }).data;
+    if (cached !== null) {
+      setCreateFlowJjAvailable(isJjInstalled(cached));
+      return;
+    }
+    setCreateFlowJjAvailable(false);
+    let cancelled = false;
+    void refreshSourceControlDiscovery({ environmentId: createFlowEnvironmentId }).then(
+      (discovery) => {
+        if (!cancelled) {
+          setCreateFlowJjAvailable(isJjInstalled(discovery));
+        }
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [createFlowEnvironmentId, createFlowSupportsJujutsu]);
+
   const supportsMultiHostBrowse = useConnectedComputerCapability(
     repositorySelectionEnvironmentId,
     "sourceControlMultiHostBrowse",
@@ -680,7 +756,8 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
     if (!supportsMultiHostBrowse) {
       return defaultSourceControlHost(repositorySelectionProvider);
     }
-    const requested = canonicalSourceControlHost(
+    const requested = normalizeAddProjectProviderHost(
+      repositorySelectionProvider,
       addProjectCloneFlow?.step === "repository" ? addProjectCloneFlow.host : undefined,
     );
     if (requested !== null && availableRepositoryHosts.includes(requested)) {
@@ -821,6 +898,7 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
         name: "",
         location,
         initializeGit: true,
+        vcsKind: "git",
         pickingLocation: false,
       });
       setViewStack((previousViews) => [
@@ -966,11 +1044,22 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
           </span>
         );
 
+        const extraSearchTerms = source === "gitea" ? ["gitea", "forgejo", "codeberg"] : [];
+
         if (!readiness.ready) {
           sourceItems.push({
             kind: "action",
             value: `action:add-project:${environmentId}:${source}:not-ready`,
-            searchTerms: ["clone", "remote", "repository", "repo", "git", label, "setup required"],
+            searchTerms: [
+              "clone",
+              "remote",
+              "repository",
+              "repo",
+              "git",
+              label,
+              ...extraSearchTerms,
+              "setup required",
+            ],
             title,
             description,
             disabled: true,
@@ -984,7 +1073,7 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
         sourceItems.push({
           kind: "action",
           value: `action:add-project:${environmentId}:${source}`,
-          searchTerms: ["clone", "remote", "repository", "repo", "git", label],
+          searchTerms: ["clone", "remote", "repository", "repo", "git", label, ...extraSearchTerms],
           title,
           description,
           icon: remoteProjectSourceIcon(source, ITEM_ICON_CLASS),
@@ -1196,6 +1285,7 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
       rawCwd: string,
       options?: {
         readonly initializeGit?: boolean;
+        readonly vcsKind?: "git" | "jj";
         readonly title?: string;
         readonly onInlineError?: (message: string) => void;
       },
@@ -1256,7 +1346,12 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
           title,
           workspaceRoot: cwd,
           createWorkspaceRootIfMissing: true,
-          ...(options?.initializeGit ? { initializeGit: true } : {}),
+          ...(options?.initializeGit
+            ? {
+                initializeGit: true,
+                ...(options.vcsKind === "jj" ? { vcsKind: "jj" as const } : {}),
+              }
+            : {}),
           // Keep newly added projects on the provider's live default until
           // the user explicitly chooses a project/thread model.
           defaultModelSelection: null,
@@ -1270,21 +1365,26 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
         // to the project's real identity. If it does not arrive in time the
         // draft is adopted (re-keyed) on the next new-thread call instead.
         const createdProject = await waitForProjectInStore(createdProjectRef);
-        // Verify and refresh Git status when initialization was requested:
-        // handles older Fleet servers that ignore `initializeGit` and surfaces
-        // a clear warning if Git is missing or `git init` failed.
+        // Verify and refresh VCS status when initialization was requested:
+        // handles older Fleet servers that ignore `initializeGit` / `vcsKind`
+        // and surfaces a clear warning if init failed.
         if (options?.initializeGit && createdProject) {
+          const requestedVcsKind = options.vcsKind ?? "git";
+          const vcsLabel = requestedVcsKind === "jj" ? "Jujutsu" : "Git";
           const status = await api.vcs
             .refreshLocalStatus({ cwd: createdProject.cwd })
             .catch(() => null);
           if (status?.isRepo === false) {
             try {
-              await api.vcs.init({ cwd: createdProject.cwd });
+              await api.vcs.init({
+                cwd: createdProject.cwd,
+                ...(requestedVcsKind === "jj" ? { kind: "jj" } : {}),
+              });
             } catch (gitInitError) {
               toastManager.add(
                 stackedThreadToast({
                   type: "warning",
-                  title: `Created ${title}, but couldn't initialize Git`,
+                  title: `Created ${title}, but couldn't initialize ${vcsLabel}`,
                   description: errorMessage(gitInitError),
                 }),
               );
@@ -1326,11 +1426,13 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
       const discovered = getSourceControlDiscoverySnapshot({
         environmentId,
       }).data?.sourceControlProviders.find((item) => item.kind === repository.provider);
-      const normalizedHost = canonicalSourceControlHost(host);
+      const normalizedHost = normalizeAddProjectProviderHost(repository.provider, host);
       const hostAccountProtocol =
         normalizedHost !== null
           ? ((discovered?.auth.accounts ?? []).find(
-              (account) => canonicalSourceControlHost(account.host) === normalizedHost,
+              (account) =>
+                normalizeAddProjectProviderHost(repository.provider, account.host) ===
+                normalizedHost,
             )?.preferredProtocol ?? null)
           : null;
       const effectiveProtocol = resolveRemoteCloneProtocol({
@@ -1400,6 +1502,27 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
           remoteUrl: rawRepository,
         });
         return;
+      }
+
+      if (provider === "gitea") {
+        const segments = rawRepository.split("/");
+        const validSlug =
+          !rawRepository.includes("://") &&
+          !/\s/.test(rawRepository) &&
+          segments.length === 2 &&
+          segments.every(
+            (segment) =>
+              segment.length > 0 && segment !== "." && segment !== ".." && !segment.startsWith("-"),
+          );
+        if (!validSlug) {
+          toastManager.add(
+            failureNotice({
+              title: "Couldn't look up the repository",
+              reason: "Enter a Gitea / Forgejo repository as owner/repo.",
+            }),
+          );
+          return;
+        }
       }
 
       setIsRemoteProjectLookingUp(true);
@@ -2066,6 +2189,7 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
           addProjectCreateFlow.initializeGit &&
           newProjectExistingFolderEntry === null &&
           newProjectAlreadyAddedProject === null,
+        ...(createFlowJjAvailable ? { vcsKind: addProjectCreateFlow.vcsKind } : {}),
         onInlineError: (message) => {
           setNewProjectSubmitError(message);
         },
@@ -2075,6 +2199,7 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
     }
   }, [
     addProjectCreateFlow,
+    createFlowJjAvailable,
     handleAddProject,
     isCreatingNewProject,
     newProjectAlreadyAddedProject,
@@ -2215,6 +2340,8 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
           location={addProjectCreateFlow.location}
           locationPlaceholder={defaultHomeBrowsePath(browseEnvironmentPlatform)}
           initializeGit={addProjectCreateFlow.initializeGit}
+          vcsKind={addProjectCreateFlow.vcsKind}
+          canUseJujutsu={createFlowJjAvailable}
           previewPath={newProjectPreviewPath}
           validationError={newProjectValidationError}
           submitError={newProjectSubmitError}
@@ -2240,6 +2367,11 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
           onInitializeGitChange={(nextValue) => {
             setAddProjectCreateFlow((previous) =>
               previous ? { ...previous, initializeGit: nextValue } : null,
+            );
+          }}
+          onVcsKindChange={(nextKind) => {
+            setAddProjectCreateFlow((previous) =>
+              previous ? { ...previous, vcsKind: nextKind } : null,
             );
           }}
           onBrowseLocation={handleBrowseNewProjectLocation}

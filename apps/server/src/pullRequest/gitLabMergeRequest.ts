@@ -85,6 +85,8 @@ const GitLabMergeRequestSchema = Schema.Struct({
   updated_at: TrimmedNonEmptyString,
   merged_at: Schema.optional(Schema.NullOr(Schema.String)),
   closed_at: Schema.optional(Schema.NullOr(Schema.String)),
+  merge_commit_sha: Schema.optional(Schema.NullOr(Schema.String)),
+  squash_commit_sha: Schema.optional(Schema.NullOr(Schema.String)),
   reviewers: Schema.optional(Schema.NullOr(Schema.Array(GitLabUserSchema))),
   labels: Schema.optional(Schema.NullOr(Schema.Array(Schema.String))),
   /** A string, and "1000+" past GitLab's counting limit, so it is parsed rather than decoded. */
@@ -233,9 +235,13 @@ export interface GitLabMergeRequestRow {
   readonly isDraft: boolean;
   /** `unknown` while GitLab is still checking, which every listing may see. */
   readonly mergeability: PullRequestMergeability;
+  /** Absent where GitLab does not say its rules hold the merge. */
+  readonly mergeGate?: PullRequestMergeGate;
   readonly createdAt: string;
   readonly updatedAt: string;
   readonly settledAt?: string | null;
+  /** Ordered merge commit SHA candidates (`merge_commit_sha`, then `squash_commit_sha`). */
+  readonly mergeCommitShas?: ReadonlyArray<string>;
   readonly reviewRequestedLogins: ReadonlyArray<string>;
   readonly labels: ReadonlyArray<PullRequestLabel>;
   readonly checksState?: PullRequestChecksState;
@@ -467,6 +473,7 @@ function toRow(raw: Schema.Schema.Type<typeof GitLabMergeRequestSchema>): GitLab
   const state = toState(raw);
   const headSha = trimmed(raw.diff_refs?.head_sha) ?? trimmed(raw.sha);
   const checksState = toChecksState(raw, headSha);
+  const mergeGate = toMergeGate(raw);
   const autoMergeEnabled =
     raw.merge_when_pipeline_succeeds == null && raw.auto_merge_enabled == null
       ? undefined
@@ -477,6 +484,11 @@ function toRow(raw: Schema.Schema.Type<typeof GitLabMergeRequestSchema>): GitLab
       : state === "closed"
         ? trimmed(raw.closed_at)
         : null;
+  const mergeCommitShas = [trimmed(raw.merge_commit_sha), trimmed(raw.squash_commit_sha)].filter(
+    (sha, index, all): sha is string =>
+      sha !== null &&
+      all.findIndex((candidate) => candidate?.toLowerCase() === sha.toLowerCase()) === index,
+  );
   const isCrossRepository =
     typeof raw.source_project_id === "number" && typeof raw.target_project_id === "number"
       ? raw.source_project_id !== raw.target_project_id
@@ -494,12 +506,14 @@ function toRow(raw: Schema.Schema.Type<typeof GitLabMergeRequestSchema>): GitLab
     createdAt: raw.created_at,
     updatedAt: raw.updated_at,
     ...(settledAt !== null ? { settledAt } : {}),
+    ...(mergeCommitShas.length > 0 ? { mergeCommitShas } : {}),
     reviewRequestedLogins: (raw.reviewers ?? []).flatMap((reviewer) => {
       const login = trimmed(reviewer.username);
       return login === null ? [] : [login];
     }),
     labels: toLabels(raw.labels),
     ...(checksState === undefined ? {} : { checksState }),
+    ...(mergeGate === undefined ? {} : { mergeGate }),
     ...(autoMergeEnabled === undefined ? {} : { autoMergeEnabled }),
     ...(isCrossRepository === undefined ? {} : { isCrossRepository }),
   };

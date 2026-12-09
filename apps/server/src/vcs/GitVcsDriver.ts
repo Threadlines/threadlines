@@ -16,7 +16,9 @@ import {
   GitCommandError,
   type GitForceWithLeaseInput,
   type GitInspectForcePushResult,
+  type VcsDriverKind,
   type VcsError,
+  type VcsJujutsuStatusSummary,
   VcsProcessExitError,
   type VcsSwitchRefInput,
   type VcsSwitchRefResult,
@@ -111,6 +113,8 @@ export interface ExecuteGitResult {
 /** The working tree and branch identity, without divergence from the upstream or default branch. */
 export interface GitLocalStatusDetails {
   isRepo: boolean;
+  vcsKind?: VcsDriverKind;
+  jj?: VcsJujutsuStatusSummary;
   sourceControlProvider?: VcsStatusResult["sourceControlProvider"];
   hasOriginRemote: boolean;
   isDefaultBranch: boolean;
@@ -251,6 +255,11 @@ export interface GitCommitOptions {
 export interface GitPushOptions {
   readonly remoteName?: string | null;
   readonly forceWithLease?: GitForceWithLeaseInput;
+  /**
+   * Refuse pushing when the current branch or its resolved remote push
+   * destination targets the repository's default branch.
+   */
+  readonly disallowDefaultBranchPush?: boolean;
 }
 
 export interface GitPushResult {
@@ -280,6 +289,8 @@ export interface GitFetchPullRequestBranchInput {
   cwd: string;
   prNumber: number;
   branch: string;
+  /** Optional explicit remote name to fetch `refs/pull/<n>/head` from (defaults to primary remote). */
+  remoteName?: string;
 }
 
 export interface GitEnsureRemoteInput {
@@ -324,6 +335,10 @@ export interface GitWorktreeEntry {
    * was cut short.
    */
   readonly lockReason?: string;
+  /** True for the repository's main working tree or a bare repository entry. */
+  readonly isMain?: boolean;
+  /** True when git marks the worktree registration as prunable. */
+  readonly prunable?: boolean;
 }
 
 export interface GitVcsDriverShape {
@@ -365,6 +380,15 @@ export interface GitVcsDriverShape {
     fallbackBranch: string | null,
     options?: GitPushOptions,
   ) => Effect.Effect<GitPushResult, GitCommandError>;
+  /**
+   * Whether pushing `cwd`'s current branch would update the repository's
+   * default branch (either because the local branch is default or its push
+   * destination resolves to the remote's default branch).
+   */
+  readonly isPushTargetingDefaultBranch: (
+    cwd: string,
+    options?: { readonly remoteName?: string | null },
+  ) => Effect.Effect<boolean, GitCommandError>;
   /**
    * Inspects whether the current non-default branch is eligible for a safe
    * `--force-with-lease` push against the live push destination. Read-only.

@@ -15,10 +15,9 @@ function daysAgo(days: number): string {
 
 function thread(
   id: string,
-  overrides: Partial<AutoArchiveThreadFields> = {},
+  overrides: Partial<Omit<AutoArchiveThreadFields, "id">> = {},
 ): AutoArchiveThreadFields & { readonly id: string } {
   return {
-    id,
     createdAt: daysAgo(45),
     updatedAt: daysAgo(45),
     latestUserMessageAt: daysAgo(45),
@@ -30,6 +29,7 @@ function thread(
     latestTurn: null,
     session: null,
     ...overrides,
+    id,
   };
 }
 
@@ -148,5 +148,158 @@ describe("thread auto-archive rules", () => {
       "stale",
       "stale-repeating",
     ]);
+  });
+
+  it.each([
+    ["pending settings change", { pendingSettingsChange: true }],
+    ["pending secret request", { pendingSecretRequest: true }],
+    ["pending schedule approval", { pendingScheduleApproval: true }],
+    ["live side turns", { sideTurns: [{ sideTurnId: "side-1" }] }],
+    ["legacy live side turn", { sideTurn: { sideTurnId: "side-1" } }],
+    ["queued follow-ups", { queuedFollowUps: [{ messageId: "msg-1" }] }],
+    ["queued follow-up count", { queuedFollowUpCount: 1 }],
+    ["in-flight move", { move: { movedAway: undefined } }],
+    ["pending move", { pendingMove: { requestId: "move-1" } }],
+    ["moving status", { moveStatus: "moving" }],
+    ["active goal status", { goalStatus: "active" }],
+  ] satisfies ReadonlyArray<readonly [string, Partial<AutoArchiveThreadFields>]>)(
+    "protects a thread with %s",
+    (_label, overrides) => {
+      expect(isAutoArchiveProtectedThread(thread("protected", overrides), NOW_MS)).toBe(true);
+    },
+  );
+
+  it("does not protect a thread whose move already completed", () => {
+    expect(
+      isAutoArchiveProtectedThread(
+        thread("moved", {
+          move: { movedAway: { threadId: "remote-1", movedAt: daysAgo(40) } },
+          moveStatus: "moved",
+        }),
+        NOW_MS,
+      ),
+    ).toBe(false);
+  });
+
+  it("expedites settled attached wrapped child threads after 1 day while respecting guards", () => {
+    const activeParent = thread("parent-active", {
+      createdAt: daysAgo(5),
+      updatedAt: daysAgo(0.1),
+      latestUserMessageAt: daysAgo(0.1),
+    });
+    const awaitingParent = thread("parent-awaiting", {
+      createdAt: daysAgo(5),
+      updatedAt: daysAgo(0.1),
+      latestUserMessageAt: daysAgo(0.1),
+      awaitedChildThreadCount: 1,
+      localChildStarts: [{ childThreadId: "child-setting-up" }],
+    });
+
+    const candidates = selectAutoArchiveCandidates({
+      threads: [
+        activeParent,
+        awaitingParent,
+        // Eligible: attached, wrapped 2 days ago, settled.
+        thread("child-wrapped-ready", {
+          parentThreadId: activeParent.id,
+          attachedToParent: true,
+          createdAt: daysAgo(3),
+          updatedAt: daysAgo(2),
+          latestUserMessageAt: daysAgo(2),
+          doneOverride: { state: "done", at: daysAgo(2) },
+        }),
+        // Eligible even when parent awaits another child, because this child handed back its latest turn.
+        thread("child-handed-back-sibling", {
+          parentThreadId: awaitingParent.id,
+          attachedToParent: true,
+          createdAt: daysAgo(3),
+          updatedAt: daysAgo(2),
+          latestUserMessageAt: daysAgo(2),
+          handedBackTurnId: "turn-1",
+          latestTurn: { state: "completed", turnId: "turn-1", completedAt: daysAgo(2) },
+          doneOverride: { state: "done", at: daysAgo(2) },
+        }),
+        // Too fresh since wrap: updated 5 days ago, but only wrapped 12 hours ago.
+        thread("child-wrapped-recently", {
+          parentThreadId: activeParent.id,
+          attachedToParent: true,
+          createdAt: daysAgo(5),
+          updatedAt: daysAgo(5),
+          latestUserMessageAt: daysAgo(5),
+          doneOverride: { state: "done", at: daysAgo(0.5) },
+        }),
+        // Detached child keeps the full 30-day window.
+        thread("child-detached", {
+          parentThreadId: activeParent.id,
+          attachedToParent: false,
+          createdAt: daysAgo(3),
+          updatedAt: daysAgo(2),
+          latestUserMessageAt: daysAgo(2),
+          doneOverride: { state: "done", at: daysAgo(2) },
+        }),
+        // Activity after wrap invalidates the stale doneOverride.
+        thread("child-active-after-wrap", {
+          parentThreadId: activeParent.id,
+          attachedToParent: true,
+          createdAt: daysAgo(5),
+          updatedAt: daysAgo(2),
+          latestUserMessageAt: daysAgo(2),
+          doneOverride: { state: "done", at: daysAgo(3) },
+        }),
+        // Reopened explicitly.
+        thread("child-reopened", {
+          parentThreadId: activeParent.id,
+          attachedToParent: true,
+          createdAt: daysAgo(5),
+          updatedAt: daysAgo(2),
+          latestUserMessageAt: daysAgo(2),
+          doneOverride: { state: "active", at: daysAgo(2) },
+        }),
+        // Parent still awaiting an un-handed-back child.
+        thread("child-awaiting-parent", {
+          parentThreadId: awaitingParent.id,
+          attachedToParent: true,
+          createdAt: daysAgo(3),
+          updatedAt: daysAgo(2),
+          latestUserMessageAt: daysAgo(2),
+          doneOverride: { state: "done", at: daysAgo(2) },
+        }),
+        // Parent still setting this child up.
+        thread("child-setting-up", {
+          parentThreadId: awaitingParent.id,
+          attachedToParent: true,
+          createdAt: daysAgo(45),
+          updatedAt: daysAgo(45),
+          latestUserMessageAt: daysAgo(45),
+          doneOverride: { state: "done", at: daysAgo(45) },
+        }),
+      ],
+      inactiveDays: 30,
+      nowMs: NOW_MS,
+    });
+
+    expect(candidates.map(({ id }) => id)).toEqual([
+      "child-wrapped-ready",
+      "child-handed-back-sibling",
+    ]);
+
+    // Still archives nothing when auto-archive is disabled.
+    expect(
+      selectAutoArchiveCandidates({
+        threads: [
+          activeParent,
+          thread("child-wrapped-disabled", {
+            parentThreadId: activeParent.id,
+            attachedToParent: true,
+            createdAt: daysAgo(3),
+            updatedAt: daysAgo(2),
+            latestUserMessageAt: daysAgo(2),
+            doneOverride: { state: "done", at: daysAgo(2) },
+          }),
+        ],
+        inactiveDays: 0,
+        nowMs: NOW_MS,
+      }),
+    ).toEqual([]);
   });
 });

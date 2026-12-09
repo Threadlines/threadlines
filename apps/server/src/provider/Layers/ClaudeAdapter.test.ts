@@ -29,6 +29,7 @@ import {
   type ClaudeWorkflowSize,
   LEGACY_RUNTIME_MODES,
   MessageId,
+  type ModelSelection,
   ProviderDriverKind,
   ProviderItemId,
   ProviderRuntimeEvent,
@@ -59,6 +60,7 @@ import * as Random from "effect/Random";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
+import * as Tracer from "effect/Tracer";
 
 import { attachmentRelativePath, createAttachmentId } from "../../attachmentStore.ts";
 import { ServerConfig } from "../../config.ts";
@@ -68,6 +70,7 @@ import { canMakeSymlinks } from "../../testUtils/symlinks.ts";
 import { ProviderAdapterValidationError } from "../Errors.ts";
 import { mcpSessionRegistry } from "../../mcp/McpSessionRegistry.ts";
 import { outsideWorkLookup } from "../outsideWorkLookup.ts";
+import { agentGitGuardLookup } from "../agentGitGuardLookup.ts";
 import { ROOM_REQUEST_DEADLINE } from "../../mcp/roomToolTimeouts.ts";
 import { ROOM_TOOL_NAMES } from "../../mcp/roomToolAccess.ts";
 import type { ClaudeAdapterShape } from "../Services/ClaudeAdapter.ts";
@@ -79,6 +82,7 @@ import {
 } from "../claudeLongRunningTool.ts";
 import {
   claudeAutoModeUncheckedNotice,
+  claudeCommandAllowedDomains,
   claudeStartFailureCategory,
   lockDownClaudeQueryOptions,
   makeClaudeAdapter,
@@ -160,6 +164,7 @@ class FakeClaudeQuery implements AsyncIterable<SDKMessage> {
     readonly fastMode?: boolean | null;
     readonly ultracode?: boolean | null;
     readonly workflowSizeGuideline?: string | null;
+    readonly attribution?: { readonly commit: string; readonly pr: string } | null;
     readonly env?: Readonly<Record<string, string>> | null;
   }> = [];
   public readonly getContextUsageCalls: Array<
@@ -301,6 +306,7 @@ class FakeClaudeQuery implements AsyncIterable<SDKMessage> {
     readonly fastMode?: boolean | null;
     readonly ultracode?: boolean | null;
     readonly workflowSizeGuideline?: string | null;
+    readonly attribution?: { readonly commit: string; readonly pr: string } | null;
     readonly env?: Readonly<Record<string, string>> | null;
   }): Promise<void> => {
     this.applyFlagSettingsCalls.push(settings);
@@ -1929,6 +1935,165 @@ describe("ClaudeAdapterLive", () => {
         Effect.ensuring(Effect.sync(seeded.cleanup)),
       );
     });
+
+    it.effect(
+      "clears Code Mode on a resumed conversation once init confirms Claude Code 2.1.339+ opened it in ordinary tools",
+      () => {
+        const sessionId = "7b2c3d4e-5f6a-4b8c-9d0e-1f2a3b4c5d6e";
+        const seeded = seedClaudeTranscript(sessionId);
+        let claudeSuggestions: boolean | undefined = true;
+        const harness = makeHarness({
+          environment: seeded.environment,
+          promptSuggestions: Effect.sync(() => claudeSuggestions),
+        });
+        return Effect.gen(function* () {
+          const adapter = yield* ClaudeAdapter;
+          const configuredFiber = yield* Stream.runHead(
+            adapter.streamEvents.pipe(
+              Stream.filter((event) => event.type === "session.configured"),
+            ),
+          ).pipe(Effect.forkChild);
+          const session = yield* adapter.startSession({
+            threadId: RESUME_THREAD_ID,
+            provider: ProviderDriverKind.make("claudeAgent"),
+            resumeCursor: { threadId: "resume-thread-1", resume: sessionId, codeMode: true },
+            runtimeMode: "full-access",
+          });
+          harness.query.emit({
+            type: "system",
+            subtype: "notification",
+            key: "code-mode-opt-in",
+            text: "Code Mode (experimental) isn't available on this model. Starting with the ordinary tools.",
+            code_mode_refusal: "model",
+            uuid: "code-mode-downgrade-resume",
+            session_id: sessionId,
+          } as unknown as SDKMessage);
+          harness.query.emit(claudeInitMessage("2.1.339"));
+
+          yield* Fiber.join(configuredFiber);
+          const [current] = yield* adapter.listSessions();
+          assert.equal(
+            (current?.resumeCursor as { codeMode?: unknown } | undefined)?.codeMode,
+            undefined,
+          );
+
+          // Later mid-session env changes must not re-enable Code Mode.
+          claudeSuggestions = false;
+          yield* adapter.sendTurn({ threadId: session.threadId, input: "go on", attachments: [] });
+          assert.deepEqual(
+            harness.query.applyFlagSettingsCalls.map((call) => call.env),
+            [{ CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION: "false" }],
+          );
+          harness.query.finish();
+        }).pipe(
+          Effect.provideService(Random.Random, makeDeterministicRandomService()),
+          Effect.provide(harness.layer),
+          Effect.ensuring(Effect.sync(seeded.cleanup)),
+        );
+      },
+    );
+
+    it.effect(
+      "forks a Code Mode conversation for a room side answer on Claude Code 2.1.339+ over first-party Anthropic",
+      () => {
+        const sessionId = "8c3d4e5f-6a7b-4c9d-8e1f-2a3b4c5d6e7f";
+        const seeded = seedClaudeTranscript(sessionId);
+        const { ANTHROPIC_BASE_URL: _ignoredBaseUrl, ...directEnv } = seeded.environment;
+        let versionReads = 0;
+        const harness = makeHarness({
+          environment: { ...directEnv, ANTHROPIC_BASE_URL: "https://api.anthropic.com" },
+          readLaunchVersion: () => {
+            versionReads += 1;
+            return Effect.succeed("2.1.339");
+          },
+        });
+        return Effect.gen(function* () {
+          const adapter = yield* ClaudeAdapter;
+          const started = yield* adapter.startSession({
+            threadId: RESUME_THREAD_ID,
+            provider: ProviderDriverKind.make("claudeAgent"),
+            lockdown: "side-answer",
+            forkFrom: {
+              providerThreadId: sessionId,
+              sourceResumeCursor: { resume: sessionId, codeMode: true },
+            },
+            runtimeMode: "full-access",
+          });
+          assert.equal(versionReads, 1);
+          assert.equal(harness.getLastCreateQueryInput()?.options.resume, sessionId);
+          assert.equal(harness.getLastCreateQueryInput()?.options.forkSession, true);
+          assert.equal(
+            (
+              harness.getLastCreateQueryInput()?.options.settings as
+                | { env?: Record<string, string> }
+                | undefined
+            )?.env?.CLAUDE_CODE_EXPERIMENTAL_CODE_MODE,
+            undefined,
+          );
+          assert.equal((started.resumeCursor as { codeMode?: unknown }).codeMode, undefined);
+          harness.query.finish();
+        }).pipe(
+          Effect.provideService(Random.Random, makeDeterministicRandomService()),
+          Effect.provide(harness.layer),
+          Effect.ensuring(Effect.sync(seeded.cleanup)),
+        );
+      },
+    );
+
+    it.effect(
+      "still declines a Code Mode side answer on Claude Code 2.1.337 or behind a custom gateway",
+      () => {
+        const sessionId = "9d4e5f6a-7b8c-4d0e-9f2a-3b4c5d6e7f80";
+        const seeded = seedClaudeTranscript(sessionId);
+        const olderHarness = makeHarness({
+          environment: seeded.environment,
+          readLaunchVersion: () => Effect.succeed("2.1.337"),
+        });
+        const gatewayHarness = makeHarness({
+          environment: {
+            ...seeded.environment,
+            ANTHROPIC_BASE_URL: "https://gateway.example.com/anthropic",
+          },
+          readLaunchVersion: () => Effect.succeed("2.1.339"),
+        });
+        const bedrockHarness = makeHarness({
+          environment: {
+            ...seeded.environment,
+            CLAUDE_CODE_USE_BEDROCK: "1",
+          },
+          readLaunchVersion: () => Effect.succeed("2.1.339"),
+        });
+        const startSide = (harness: ReturnType<typeof makeHarness>) =>
+          Effect.gen(function* () {
+            const adapter = yield* ClaudeAdapter;
+            return yield* adapter
+              .startSession({
+                threadId: RESUME_THREAD_ID,
+                provider: ProviderDriverKind.make("claudeAgent"),
+                lockdown: "side-answer",
+                forkFrom: {
+                  providerThreadId: sessionId,
+                  sourceResumeCursor: { resume: sessionId, codeMode: true },
+                },
+                runtimeMode: "full-access",
+              })
+              .pipe(Effect.exit);
+          }).pipe(
+            Effect.provideService(Random.Random, makeDeterministicRandomService()),
+            Effect.provide(harness.layer),
+          );
+        return Effect.gen(function* () {
+          for (const harness of [olderHarness, gatewayHarness, bedrockHarness]) {
+            const started = yield* startSide(harness);
+            assert.equal(Exit.isFailure(started), true);
+            if (Exit.isFailure(started)) {
+              assert.include(Cause.pretty(started.cause), "runs in Code Mode");
+            }
+            assert.equal(harness.getLastCreateQueryInput(), undefined);
+          }
+        }).pipe(Effect.ensuring(Effect.sync(seeded.cleanup)));
+      },
+    );
   });
 
   it.effect("ignores claude fast mode for non-opus models", () => {
@@ -4283,7 +4448,7 @@ describe("ClaudeAdapterLive", () => {
     return Effect.gen(function* () {
       const adapter = yield* ClaudeAdapter;
 
-      const runtimeEventsFiber = yield* Stream.take(adapter.streamEvents, 13).pipe(
+      const runtimeEventsFiber = yield* Stream.take(adapter.streamEvents, 12).pipe(
         Stream.runCollect,
         Effect.forkChild,
       );
@@ -4418,7 +4583,6 @@ describe("ClaudeAdapterLive", () => {
           "item.completed",
           "item.started",
           "item.updated",
-          "item.updated",
           "item.completed",
           "turn.completed",
         ],
@@ -4473,17 +4637,17 @@ describe("ClaudeAdapterLive", () => {
         });
       }
 
-      const toolResultUpdated = runtimeEvents.find(
+      const toolResultCompleted = runtimeEvents.find(
         (event) =>
-          event.type === "item.updated" &&
+          event.type === "item.completed" &&
           (event.payload.data as { result?: { tool_use_id?: string } } | undefined)?.result
             ?.tool_use_id === "tool-grep-1",
       );
-      assert.equal(toolResultUpdated?.type, "item.updated");
-      if (toolResultUpdated?.type === "item.updated") {
+      assert.equal(toolResultCompleted?.type, "item.completed");
+      if (toolResultCompleted?.type === "item.completed") {
         assert.equal(
           (
-            toolResultUpdated.payload.data as {
+            toolResultCompleted.payload.data as {
               result?: { content?: string };
             }
           ).result?.content,
@@ -4639,12 +4803,327 @@ describe("ClaudeAdapterLive", () => {
     );
   });
 
+  it.effect(
+    "throttles partial file-change rechecks after unchanged estimates and large pre-path buffers without opening spans",
+    () => {
+      const harness = makeHarness();
+      const openedSpanNames: string[] = [];
+      const spyTracer = Tracer.make({
+        span: (options) => {
+          openedSpanNames.push(options.name);
+          return new Tracer.NativeSpan(options);
+        },
+      });
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        const events: ProviderRuntimeEvent[] = [];
+        const fenceWaiters = new Map<string, Deferred.Deferred<void>>();
+
+        const collectorFiber = yield* adapter.streamEvents.pipe(
+          Stream.runForEach((event) =>
+            Effect.gen(function* () {
+              events.push(event);
+              if (event.type === "tool.progress" && event.payload.toolUseId !== undefined) {
+                const waiter = fenceWaiters.get(event.payload.toolUseId);
+                if (waiter) {
+                  fenceWaiters.delete(event.payload.toolUseId);
+                  yield* Deferred.succeed(waiter, undefined);
+                }
+              }
+            }),
+          ),
+          Effect.forkChild,
+        );
+
+        const waitForFence = (id: string) =>
+          Effect.gen(function* () {
+            const waiter = yield* Deferred.make<void>();
+            fenceWaiters.set(id, waiter);
+            harness.query.emit({
+              type: "tool_progress",
+              session_id: "sdk-session-throttle",
+              uuid: `fence-${id}`,
+              tool_use_id: id,
+              tool_name: "Fence",
+              elapsed_time_seconds: 0,
+            } as unknown as SDKMessage);
+            yield* Deferred.await(waiter);
+          });
+
+        const session = yield* adapter.startSession({
+          threadId: THREAD_ID,
+          provider: ProviderDriverKind.make("claudeAgent"),
+          runtimeMode: "full-access",
+          cwd: "/repo",
+        });
+
+        yield* adapter.sendTurn({
+          threadId: session.threadId,
+          input: "hello",
+          attachments: [],
+        });
+
+        const emitDelta = (index: number, uuid: string, partialJson: string) => {
+          harness.query.emit({
+            type: "stream_event",
+            session_id: "sdk-session-throttle",
+            uuid,
+            parent_tool_use_id: null,
+            event: {
+              type: "content_block_delta",
+              index,
+              delta: {
+                type: "input_json_delta",
+                partial_json: partialJson,
+              },
+            },
+          } as unknown as SDKMessage);
+        };
+
+        // Tool 1: leading file_path split across small chunks emits as soon as the path closes.
+        harness.query.emit({
+          type: "stream_event",
+          session_id: "sdk-session-throttle",
+          uuid: "start-1",
+          parent_tool_use_id: null,
+          event: {
+            type: "content_block_start",
+            index: 1,
+            content_block: {
+              type: "tool_use",
+              id: "tool-write-1",
+              name: "Write",
+              input: {},
+            },
+          },
+        } as unknown as SDKMessage);
+        emitDelta(1, "d1-a", '{"file_path":"/repo/');
+        emitDelta(1, "d1-b", 'src/live.ts","content":"line1');
+        yield* waitForFence("after-first-emit");
+
+        const estimateUpdatesFor = (itemId: string) =>
+          events.filter(
+            (event) =>
+              event.type === "item.updated" &&
+              String(event.itemId) === itemId &&
+              Array.isArray((event.payload.data as { changes?: unknown } | undefined)?.changes),
+          );
+
+        assert.equal(estimateUpdatesFor("tool-write-1").length, 1);
+
+        // At 500 ms the line count is still 1 (unchanged). Checking must advance
+        // the throttle timestamp so a newline 100 ms later stays throttled.
+        yield* TestClock.adjust("500 millis");
+        emitDelta(1, "d1-same-line", "-still-line1");
+        yield* waitForFence("after-unchanged-check");
+        assert.equal(estimateUpdatesFor("tool-write-1").length, 1);
+
+        yield* TestClock.adjust("100 millis");
+        emitDelta(1, "d1-throttled-after-unchanged", "\\nline2\\nline3");
+        yield* waitForFence("after-throttled-delta");
+        assert.equal(estimateUpdatesFor("tool-write-1").length, 1);
+
+        // Once 500 ms have elapsed since the unchanged check, the next delta emits.
+        yield* TestClock.adjust("400 millis");
+        emitDelta(1, "d1-next-emit", "\\nline4");
+        yield* waitForFence("after-second-emit");
+        const tool1Updates = estimateUpdatesFor("tool-write-1");
+        assert.equal(tool1Updates.length, 2);
+        const latestTool1 = tool1Updates[1];
+        if (latestTool1?.type === "item.updated") {
+          assert.deepEqual((latestTool1.payload.data as { changes?: unknown }).changes, [
+            { path: "/repo/src/live.ts", kind: "update", additions: 4, deletions: 0 },
+          ]);
+        }
+
+        // Tool 2: large content (> 1 KiB) streams before file_path, so null checks
+        // are throttled on the same 500 ms cadence instead of rescanning every delta.
+        harness.query.emit({
+          type: "stream_event",
+          session_id: "sdk-session-throttle",
+          uuid: "start-2",
+          parent_tool_use_id: null,
+          event: {
+            type: "content_block_start",
+            index: 2,
+            content_block: {
+              type: "tool_use",
+              id: "tool-write-2",
+              name: "Write",
+              input: {},
+            },
+          },
+        } as unknown as SDKMessage);
+        emitDelta(2, "d2-big-content", `{"content":"${"x".repeat(1_500)}`);
+        yield* waitForFence("after-pre-path-null");
+        assert.equal(estimateUpdatesFor("tool-write-2").length, 0);
+
+        // 100 ms later the path arrives, still within the 500 ms null-check throttle.
+        yield* TestClock.adjust("100 millis");
+        emitDelta(2, "d2-late-path", '","file_path":"/repo/src/late.ts"');
+        yield* waitForFence("after-late-path-throttled");
+        assert.equal(estimateUpdatesFor("tool-write-2").length, 0);
+
+        // 400 ms later (500 ms since the null check), the estimate emits.
+        yield* TestClock.adjust("400 millis");
+        emitDelta(2, "d2-late-path-emit", " ");
+        yield* waitForFence("after-late-path-emit");
+        assert.equal(estimateUpdatesFor("tool-write-2").length, 1);
+
+        harness.query.emit({
+          type: "result",
+          subtype: "success",
+          is_error: false,
+          errors: [],
+          session_id: "sdk-session-throttle",
+          uuid: "result-throttle",
+        } as unknown as SDKMessage);
+        yield* waitForFence("after-result");
+        yield* Fiber.interrupt(collectorFiber);
+
+        assert.include(openedSpanNames, "handleResultMessage");
+        assert.notInclude(openedSpanNames, "emitPartialFileChangeProgress");
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(
+          harness.layer.pipe(Layer.provideMerge(Layer.succeed(Tracer.Tracer, spyTracer))),
+        ),
+      );
+    },
+  );
+
+  it.effect(
+    "skips tracing spans for dropped subagent stream events and thinking_tokens ticks",
+    () => {
+      const harness = makeHarness();
+      const openedSpanNames: string[] = [];
+      const spyTracer = Tracer.make({
+        span: (options) => {
+          openedSpanNames.push(options.name);
+          return new Tracer.NativeSpan(options);
+        },
+      });
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+
+        const runtimeEventsFiber = yield* adapter.streamEvents.pipe(
+          Stream.takeUntil((event) => event.type === "turn.completed"),
+          Stream.runCollect,
+          Effect.forkChild,
+        );
+
+        const session = yield* adapter.startSession({
+          threadId: THREAD_ID,
+          provider: ProviderDriverKind.make("claudeAgent"),
+          runtimeMode: "full-access",
+          cwd: "/repo",
+        });
+
+        yield* adapter.sendTurn({
+          threadId: session.threadId,
+          input: "hello",
+          attachments: [],
+        });
+
+        harness.query.emit({
+          type: "system",
+          subtype: "init",
+          session_id: "sdk-session-span-filter",
+          uuid: "sys-init",
+          tools: [],
+        } as unknown as SDKMessage);
+
+        harness.query.emit({
+          type: "stream_event",
+          session_id: "sdk-session-span-filter",
+          uuid: "task-start",
+          parent_tool_use_id: null,
+          event: {
+            type: "content_block_start",
+            index: 0,
+            content_block: {
+              type: "tool_use",
+              id: "tool-task-span-filter",
+              name: "Agent",
+              input: { description: "helper" },
+            },
+          },
+        } as unknown as SDKMessage);
+
+        for (let index = 0; index < 25; index += 1) {
+          harness.query.emit({
+            type: "stream_event",
+            session_id: "sdk-session-span-filter",
+            uuid: `subagent-stream-${index}`,
+            parent_tool_use_id: "tool-task-span-filter",
+            event: {
+              type: "content_block_delta",
+              index: 0,
+              delta: { type: "text_delta", text: "chunk" },
+            },
+          } as unknown as SDKMessage);
+          harness.query.emit({
+            type: "system",
+            subtype: "thinking_tokens",
+            session_id: "sdk-session-span-filter",
+            uuid: `thinking-tick-${index}`,
+            thinking_tokens: (index + 1) * 10,
+          } as unknown as SDKMessage);
+        }
+
+        harness.query.emit({
+          type: "user",
+          session_id: "sdk-session-span-filter",
+          uuid: "subagent-user-1",
+          parent_tool_use_id: "tool-task-span-filter",
+          message: {
+            content: [{ type: "tool_result", tool_use_id: "inner-1", content: "ok" }],
+          },
+        } as unknown as SDKMessage);
+
+        harness.query.emit({
+          type: "assistant",
+          session_id: "sdk-session-span-filter",
+          uuid: "subagent-assistant-1",
+          parent_tool_use_id: "tool-task-span-filter",
+          message: {
+            id: "subagent-msg-1",
+            content: [{ type: "text", text: "Working on it." }],
+          },
+        } as unknown as SDKMessage);
+
+        harness.query.emit({
+          type: "result",
+          subtype: "success",
+          is_error: false,
+          errors: [],
+          session_id: "sdk-session-span-filter",
+          uuid: "result-span-filter",
+        } as unknown as SDKMessage);
+
+        yield* Fiber.join(runtimeEventsFiber);
+
+        assert.equal(
+          openedSpanNames.filter((name) => name === "handleSubagentForwardedMessage").length,
+          1,
+        );
+        assert.equal(openedSpanNames.filter((name) => name === "handleSystemMessage").length, 1);
+        assert.equal(openedSpanNames.filter((name) => name === "handleResultMessage").length, 1);
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(
+          harness.layer.pipe(Layer.provideMerge(Layer.succeed(Tracer.Tracer, spyTracer))),
+        ),
+      );
+    },
+  );
+
   it.effect("summarizes Edit calls with workspace paths and per-file diff stats", () => {
     const harness = makeHarness();
     return Effect.gen(function* () {
       const adapter = yield* ClaudeAdapter;
 
-      const runtimeEventsFiber = yield* Stream.take(adapter.streamEvents, 10).pipe(
+      const runtimeEventsFiber = yield* Stream.take(adapter.streamEvents, 9).pipe(
         Stream.runCollect,
         Effect.forkChild,
       );
@@ -4774,7 +5253,6 @@ describe("ClaudeAdapterLive", () => {
           "turn.started",
           "thread.started",
           "item.started",
-          "item.updated",
           "content.delta",
           "item.completed",
           "turn.completed",
@@ -4898,7 +5376,7 @@ describe("ClaudeAdapterLive", () => {
     return Effect.gen(function* () {
       const adapter = yield* ClaudeAdapter;
 
-      const runtimeEventsFiber = yield* Stream.take(adapter.streamEvents, 21).pipe(
+      const runtimeEventsFiber = yield* Stream.take(adapter.streamEvents, 18).pipe(
         Stream.runCollect,
         Effect.forkChild,
       );
@@ -5127,7 +5605,7 @@ describe("ClaudeAdapterLive", () => {
     return Effect.gen(function* () {
       const adapter = yield* ClaudeAdapter;
 
-      const runtimeEventsFiber = yield* Stream.take(adapter.streamEvents, 10).pipe(
+      const runtimeEventsFiber = yield* Stream.take(adapter.streamEvents, 9).pipe(
         Stream.runCollect,
         Effect.forkChild,
       );
@@ -6153,6 +6631,25 @@ describe("ClaudeAdapterLive", () => {
     assert.equal(locked.sessionId, "fork-id");
     assert.equal(locked.persistSession, false);
     assert.equal(locked.model, "claude-haiku-4-5");
+    assert.equal(locked.env?.CLAUDE_CODE_DISABLE_AUTO_MEMORY, "1");
+    assert.equal(locked.env?.CLAUDE_CODE_SILENT_TURN_REMINDER, "0");
+    assert.equal(typeof locked.systemPrompt, "object");
+    const baseAppend = (locked.systemPrompt as { readonly append?: string }).append ?? "";
+    assert.ok(baseAppend.includes("<threadlines_file_links>"));
+
+    // Plain-text project brief appends after the shared file-link instructions
+    // without loosening any lockdown setting.
+    const withBrief = lockDownClaudeQueryOptions(
+      { model: "claude-haiku-4-5", settingSources: ["user", "project"] },
+      { resume: undefined, forkSessionId: undefined },
+      undefined,
+      "Use vp for repo scripts.",
+    );
+    const briefAppend = (withBrief.systemPrompt as { readonly append?: string }).append ?? "";
+    assert.equal(briefAppend, `${baseAppend}\n\nUse vp for repo scripts.`);
+    assert.deepEqual(withBrief.settingSources, []);
+    assert.equal(withBrief.strictMcpConfig, true);
+    assert.equal(withBrief.env?.CLAUDE_CODE_SILENT_TURN_REMINDER, "0");
 
     const hook = locked.hooks?.PreToolUse?.[0]?.hooks[0];
     const decide = async (toolName: string) => {
@@ -7248,7 +7745,7 @@ describe("ClaudeAdapterLive", () => {
     return Effect.gen(function* () {
       const adapter = yield* ClaudeAdapter;
 
-      const runtimeEventsFiber = yield* Stream.take(adapter.streamEvents, 12).pipe(
+      const runtimeEventsFiber = yield* Stream.take(adapter.streamEvents, 10).pipe(
         Stream.runCollect,
         Effect.forkChild,
       );
@@ -8335,7 +8832,7 @@ describe("ClaudeAdapterLive", () => {
     return Effect.gen(function* () {
       const adapter = yield* ClaudeAdapter;
 
-      const runtimeEventsFiber = yield* Stream.take(adapter.streamEvents, 12).pipe(
+      const runtimeEventsFiber = yield* Stream.take(adapter.streamEvents, 11).pipe(
         Stream.runCollect,
         Effect.forkChild,
       );
@@ -10113,7 +10610,7 @@ describe("ClaudeAdapterLive", () => {
     return Effect.gen(function* () {
       const adapter = yield* ClaudeAdapter;
 
-      const runtimeEventsFiber = yield* Stream.take(adapter.streamEvents, 13).pipe(
+      const runtimeEventsFiber = yield* Stream.take(adapter.streamEvents, 12).pipe(
         Stream.runCollect,
         Effect.forkChild,
       );
@@ -10281,7 +10778,6 @@ describe("ClaudeAdapterLive", () => {
           "content.delta",
           "item.completed",
           "item.started",
-          "item.updated",
           "item.completed",
           "content.delta",
           "item.completed",
@@ -10961,7 +11457,7 @@ describe("ClaudeAdapterLive", () => {
   });
 
   it.effect(
-    "puts the project's brief after Threadlines' own text, and not in a side answer",
+    "puts the project's brief after Threadlines' own text, including on a locked-down side answer",
     () => {
       const sessionId = "0f0e0d0c-0b0a-4908-8706-050403020100";
       const seeded = seedClaudeTranscript(sessionId);
@@ -10996,7 +11492,14 @@ describe("ClaudeAdapterLive", () => {
           runtimeMode: "full-access",
           projectInstructions: brief,
         });
-        assert.notInclude(appendOf(harness.getLastCreateQueryInput()!.options), brief);
+        const sideAppend = appendOf(harness.getLastCreateQueryInput()!.options);
+        assert.include(sideAppend, "<threadlines_file_links>");
+        assert.notInclude(sideAppend, "<threadlines_browser>");
+        assert.ok(sideAppend.endsWith(`\n\n${brief}`));
+        assert.equal(
+          harness.getLastCreateQueryInput()!.options.env?.CLAUDE_CODE_SILENT_TURN_REMINDER,
+          "0",
+        );
       }).pipe(
         Effect.provideService(Random.Random, makeDeterministicRandomService()),
         Effect.provide(harness.layer),
@@ -11182,9 +11685,9 @@ describe("ClaudeAdapterLive", () => {
       );
     };
     return Effect.gen(function* () {
-      assert.deepEqual(yield* guardFailures(undefined), [undefined]);
-      assert.deepEqual(yield* guardFailures("2.1.316"), [undefined]);
-      assert.deepEqual(yield* guardFailures("2.1.317"), ["block"]);
+      assert.deepEqual(yield* guardFailures(undefined), [undefined, undefined]);
+      assert.deepEqual(yield* guardFailures("2.1.316"), [undefined, undefined]);
+      assert.deepEqual(yield* guardFailures("2.1.317"), ["block", "block"]);
       assert.deepEqual(yield* guardFailures("2.1.316", "side-review"), [undefined]);
       assert.deepEqual(yield* guardFailures("2.1.318", "side-review"), ["block"]);
     });
@@ -11293,6 +11796,154 @@ describe("ClaudeAdapterLive", () => {
       Effect.provide(harness.layer),
     );
   });
+
+  it.effect(
+    "enforces Agent Git rules in Claude's PreToolUse Bash hook and refreshes attribution in-session",
+    () => {
+      const harness = makeHarness();
+      return Effect.gen(function* () {
+        let blockTrailers = true;
+        let blockForcePush = true;
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            yield* agentGitGuardLookup.provide({
+              resolvePolicy: () =>
+                Effect.succeed({
+                  activeScopes: ["chats"],
+                  rules: {
+                    blockCommitsIn: [],
+                    blockPushIn: [],
+                    blockPullRequestsIn: [],
+                    blockForcePushIn: blockForcePush ? ["chats"] : [],
+                    blockAiTrailers: blockTrailers,
+                  },
+                }),
+              checkInspection: ({ inspection }) =>
+                Effect.succeed(
+                  inspection.forcePush && blockForcePush
+                    ? {
+                        allowed: false as const,
+                        rule: "forcePush" as const,
+                        matchingScopes: ["chats"] as const,
+                        reason: "Blocked by Agent Git rules: force-pushing is disabled.",
+                      }
+                    : { allowed: true as const },
+                ),
+            });
+
+            const adapter = yield* ClaudeAdapter;
+            yield* adapter.startSession({
+              threadId: RESUME_THREAD_ID,
+              provider: ProviderDriverKind.make("claudeAgent"),
+              runtimeMode: "full-access",
+            });
+            const options = harness.getLastCreateQueryInput()!.options;
+            assert.deepEqual(
+              (options.settings as { attribution?: unknown } | undefined)?.attribution,
+              {
+                commit: "",
+                pr: "",
+              },
+            );
+
+            const bashEntry = options.hooks?.PreToolUse?.find(
+              (candidate) => candidate.matcher === "Bash|PowerShell",
+            );
+            assert.isDefined(bashEntry);
+
+            const blockedOutput = (yield* Effect.promise(() =>
+              bashEntry!.hooks[0]!(
+                {
+                  tool_name: "Bash",
+                  tool_input: { command: "git push --force origin feat" },
+                } as never,
+                undefined,
+                { signal: new AbortController().signal },
+              ),
+            )) as {
+              hookSpecificOutput?: {
+                permissionDecision?: string;
+                permissionDecisionReason?: string;
+              };
+            };
+            assert.equal(blockedOutput.hookSpecificOutput?.permissionDecision, "deny");
+            assert.include(
+              blockedOutput.hookSpecificOutput?.permissionDecisionReason ?? "",
+              "force-pushing is disabled",
+            );
+
+            const blockedPowerShellOutput = (yield* Effect.promise(() =>
+              bashEntry!.hooks[0]!(
+                {
+                  tool_name: "PowerShell",
+                  tool_input: { command: "git push --force origin feat" },
+                } as never,
+                undefined,
+                { signal: new AbortController().signal },
+              ),
+            )) as {
+              hookSpecificOutput?: {
+                permissionDecision?: string;
+                permissionDecisionReason?: string;
+              };
+            };
+            assert.equal(blockedPowerShellOutput.hookSpecificOutput?.permissionDecision, "deny");
+
+            const allowedOutput = (yield* Effect.promise(() =>
+              bashEntry!.hooks[0]!(
+                {
+                  tool_name: "Bash",
+                  tool_input: { command: "git status" },
+                } as never,
+                undefined,
+                { signal: new AbortController().signal },
+              ),
+            )) as { hookSpecificOutput?: { permissionDecision?: string } };
+            assert.equal(allowedOutput.hookSpecificOutput, undefined);
+
+            blockForcePush = false;
+            blockTrailers = false;
+            const unblockedOutput = (yield* Effect.promise(() =>
+              bashEntry!.hooks[0]!(
+                {
+                  tool_name: "Bash",
+                  tool_input: { command: "git push --force origin feat" },
+                } as never,
+                undefined,
+                { signal: new AbortController().signal },
+              ),
+            )) as { hookSpecificOutput?: { permissionDecision?: string } };
+            assert.equal(unblockedOutput.hookSpecificOutput, undefined);
+
+            // Toggling blockAiTrailers off mid-session clears attribution via applyFlagSettings.
+            yield* adapter.sendTurn({
+              threadId: RESUME_THREAD_ID,
+              input: "continue",
+              attachments: [],
+            });
+            assert.equal(harness.query.applyFlagSettingsCalls.length, 1);
+            assert.equal(harness.query.applyFlagSettingsCalls[0]?.attribution, null);
+
+            // Toggling it back on re-applies empty commit/pr attribution.
+            blockTrailers = true;
+            yield* adapter.sendTurn({
+              threadId: RESUME_THREAD_ID,
+              input: "continue again",
+              attachments: [],
+            });
+            assert.equal(harness.query.applyFlagSettingsCalls.length, 2);
+            assert.deepEqual(harness.query.applyFlagSettingsCalls[1]?.attribution, {
+              commit: "",
+              pr: "",
+            });
+          }),
+        );
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
+      );
+    },
+  );
 
   it.effect("preserves durable resume ids across Claude resume hooks", () => {
     const seeded = seedClaudeTranscript("550e8400-e29b-41d4-a716-446655440000");
@@ -14047,6 +14698,322 @@ describe("Claude Code 2.1.336 and 2.1.337 changes", () => {
     }).pipe(
       Effect.provideService(Random.Random, makeDeterministicRandomService()),
       Effect.provide(harness.layer),
+    );
+  });
+
+  describe("askWhenAutoModeCannotCheck and autoModeUnchecked", () => {
+    it.effect(
+      "enables askWhenAutoModeCannotCheck only on interactive Auto sessions, including legacy models clamped to acceptEdits",
+      () => {
+        const opus = createModelSelection(
+          ProviderInstanceId.make("claudeAgent"),
+          "claude-opus-5-5",
+          [],
+        );
+        const haiku45 = createModelSelection(
+          ProviderInstanceId.make("claudeAgent"),
+          "claude-haiku-4-5",
+          [],
+        );
+        const startWith = (input: {
+          readonly runtimeMode: "auto" | "full-access" | "approval-required" | "auto-accept-edits";
+          readonly modelSelection?: ModelSelection;
+          readonly lockdown?: "side-answer";
+        }) => {
+          const harness = makeHarness();
+          return Effect.gen(function* () {
+            const adapter = yield* ClaudeAdapter;
+            yield* adapter.startSession({
+              threadId: THREAD_ID,
+              provider: ProviderDriverKind.make("claudeAgent"),
+              runtimeMode: input.runtimeMode,
+              ...(input.modelSelection ? { modelSelection: input.modelSelection } : {}),
+              ...(input.lockdown ? { lockdown: input.lockdown } : {}),
+            });
+            return harness.getLastCreateQueryInput()?.options.askWhenAutoModeCannotCheck;
+          }).pipe(
+            Effect.provideService(Random.Random, makeDeterministicRandomService()),
+            Effect.provide(harness.layer),
+          );
+        };
+
+        return Effect.gen(function* () {
+          assert.equal(yield* startWith({ runtimeMode: "auto", modelSelection: opus }), true);
+          assert.equal(yield* startWith({ runtimeMode: "auto", modelSelection: haiku45 }), true);
+          assert.equal(
+            yield* startWith({ runtimeMode: "full-access", modelSelection: opus }),
+            undefined,
+          );
+          assert.equal(
+            yield* startWith({ runtimeMode: "approval-required", modelSelection: opus }),
+            undefined,
+          );
+          assert.equal(
+            yield* startWith({ runtimeMode: "auto-accept-edits", modelSelection: opus }),
+            undefined,
+          );
+          assert.equal(
+            yield* startWith({
+              runtimeMode: "auto",
+              modelSelection: opus,
+              lockdown: "side-answer",
+            }),
+            undefined,
+          );
+        });
+      },
+    );
+
+    it.effect(
+      "prompts the user for autoModeUnchecked calls, hides Always allow, and classifies allows as temporary",
+      () => {
+        const harness = makeHarness();
+        return Effect.gen(function* () {
+          const adapter = yield* ClaudeAdapter;
+          const configuredFiber = yield* Stream.runHead(
+            adapter.streamEvents.pipe(
+              Stream.filter((event) => event.type === "session.configured"),
+            ),
+          ).pipe(Effect.forkChild);
+          // Even if a session started in full-access, an explicit autoModeUnchecked
+          // callback must still prompt a human rather than auto-allow.
+          const session = yield* adapter.startSession({
+            threadId: THREAD_ID,
+            provider: ProviderDriverKind.make("claudeAgent"),
+            runtimeMode: "full-access",
+          });
+          harness.query.emit(claudeInitMessage("2.1.339"));
+          yield* Fiber.join(configuredFiber);
+
+          const canUseTool = harness.getLastCreateQueryInput()?.options.canUseTool;
+          assert.equal(typeof canUseTool, "function");
+          if (!canUseTool) {
+            return;
+          }
+          const permissionPromise = canUseTool(
+            "Bash",
+            { command: "npm publish" },
+            {
+              signal: new AbortController().signal,
+              autoModeUnchecked: true,
+              suggestions: [
+                {
+                  type: "addRules",
+                  rules: [{ toolName: "Bash", ruleContent: "npm publish" }],
+                  behavior: "allow",
+                  destination: "session",
+                },
+              ],
+              toolUseID: "tool-auto-unchecked",
+              requestId: "req-auto-unchecked",
+            },
+          );
+
+          const requested = yield* Stream.runHead(
+            adapter.streamEvents.pipe(Stream.filter((event) => event.type === "request.opened")),
+          );
+          assert.equal(requested._tag, "Some");
+          if (requested._tag !== "Some" || requested.value.type !== "request.opened") {
+            return;
+          }
+          assert.equal(
+            requested.value.payload.reason,
+            "Auto mode's safety check couldn't run for this action.",
+          );
+          assert.deepEqual(requested.value.payload.availableDecisions, [
+            "accept",
+            "decline",
+            "cancel",
+          ]);
+
+          // Even if a client sends acceptForSession, no permission rule is sent
+          // and the classification stays temporary.
+          yield* adapter.respondToRequest(
+            session.threadId,
+            ApprovalRequestId.make(requested.value.requestId!),
+            "acceptForSession",
+          );
+          const permissionResult = yield* Effect.promise(() => permissionPromise);
+          assert.notEqual(permissionResult, null);
+          if (permissionResult === null) {
+            return;
+          }
+          assert.equal(permissionResult.behavior, "allow");
+          assert.notProperty(permissionResult, "updatedPermissions");
+          assert.equal(permissionResult.decisionClassification, "user_temporary");
+        }).pipe(
+          Effect.provideService(Random.Random, makeDeterministicRandomService()),
+          Effect.provide(harness.layer),
+        );
+      },
+    );
+  });
+
+  describe("command allowed_domains on approvals", () => {
+    it("extracts trimmed, deduplicated allowed_domains only for Bash, PowerShell, and command Monitor calls", () => {
+      assert.deepEqual(
+        claudeCommandAllowedDomains("Bash", {
+          command: "./run-checks",
+          allowed_domains: [
+            " registry.npmjs.org ",
+            "*.pythonhosted.org",
+            "registry.npmjs.org",
+            "",
+            "   ",
+            42,
+            "[2001:db8::1]:443",
+          ],
+        }),
+        ["registry.npmjs.org", "*.pythonhosted.org", "[2001:db8::1]:443"],
+      );
+      assert.deepEqual(
+        claudeCommandAllowedDomains("PowerShell", {
+          command: "Invoke-WebRequest https://example.com",
+          allowed_domains: ["example.com"],
+        }),
+        ["example.com"],
+      );
+      assert.deepEqual(
+        claudeCommandAllowedDomains("Monitor", {
+          command: "./watch-deploy.sh",
+          description: "Watch deploy",
+          allowed_domains: ["api.example.com"],
+        }),
+        ["api.example.com"],
+      );
+      // WebSocket monitors do not use command sandbox allowed_domains.
+      assert.isUndefined(
+        claudeCommandAllowedDomains("Monitor", {
+          ws: { url: "wss://example.com/events" },
+          description: "Watch events",
+          allowed_domains: ["api.example.com"],
+        }),
+      );
+      // WebSearch uses allowed_domains as a search filter, not sandbox egress.
+      assert.isUndefined(
+        claudeCommandAllowedDomains("WebSearch", {
+          query: "effect schema",
+          allowed_domains: ["effect.website"],
+        }),
+      );
+      assert.isUndefined(
+        claudeCommandAllowedDomains("mcp__custom__fetch", {
+          allowed_domains: ["example.com"],
+        }),
+      );
+      assert.isUndefined(claudeCommandAllowedDomains("Bash", { command: "ls" }));
+      assert.isUndefined(
+        claudeCommandAllowedDomains("Bash", { command: "ls", allowed_domains: [" ", ""] }),
+      );
+    });
+
+    it.effect(
+      "passes Bash and Monitor allowed_domains onto request.opened while keeping WebSearch unfiltered",
+      () => {
+        const harness = makeHarness();
+        return Effect.gen(function* () {
+          const adapter = yield* ClaudeAdapter;
+          const session = yield* adapter.startSession({
+            threadId: THREAD_ID,
+            provider: ProviderDriverKind.make("claudeAgent"),
+            runtimeMode: "approval-required",
+          });
+          const canUseTool = harness.getLastCreateQueryInput()?.options.canUseTool;
+          assert.equal(typeof canUseTool, "function");
+          if (!canUseTool) {
+            return;
+          }
+
+          const bashPromise = canUseTool(
+            "Bash",
+            {
+              command: "./run-checks",
+              allowed_domains: ["registry.npmjs.org", "uploads.example.com"],
+            },
+            {
+              signal: new AbortController().signal,
+              toolUseID: "tool-bash-domains",
+              requestId: "req-bash-domains",
+            },
+          );
+          const bashOpened = yield* Stream.runHead(
+            adapter.streamEvents.pipe(Stream.filter((event) => event.type === "request.opened")),
+          );
+          assert.equal(bashOpened._tag, "Some");
+          if (bashOpened._tag !== "Some" || bashOpened.value.type !== "request.opened") {
+            return;
+          }
+          assert.equal(bashOpened.value.payload.detail, "./run-checks");
+          assert.deepEqual(bashOpened.value.payload.allowedDomains, [
+            "registry.npmjs.org",
+            "uploads.example.com",
+          ]);
+          yield* adapter.respondToRequest(
+            session.threadId,
+            ApprovalRequestId.make(bashOpened.value.requestId!),
+            "accept",
+          );
+          yield* Effect.promise(() => bashPromise);
+
+          const monitorPromise = canUseTool(
+            "Monitor",
+            {
+              command: "./watch-build.sh",
+              description: "Watch build",
+              allowed_domains: ["*.pythonhosted.org"],
+            },
+            {
+              signal: new AbortController().signal,
+              toolUseID: "tool-monitor-domains",
+              requestId: "req-monitor-domains",
+            },
+          );
+          const monitorOpened = yield* Stream.runHead(
+            adapter.streamEvents.pipe(Stream.filter((event) => event.type === "request.opened")),
+          );
+          assert.equal(monitorOpened._tag, "Some");
+          if (monitorOpened._tag !== "Some" || monitorOpened.value.type !== "request.opened") {
+            return;
+          }
+          assert.deepEqual(monitorOpened.value.payload.allowedDomains, ["*.pythonhosted.org"]);
+          yield* adapter.respondToRequest(
+            session.threadId,
+            ApprovalRequestId.make(monitorOpened.value.requestId!),
+            "accept",
+          );
+          yield* Effect.promise(() => monitorPromise);
+
+          const webSearchPromise = canUseTool(
+            "WebSearch",
+            {
+              query: "vitest browser",
+              allowed_domains: ["vitest.dev"],
+            },
+            {
+              signal: new AbortController().signal,
+              toolUseID: "tool-websearch-domains",
+              requestId: "req-websearch-domains",
+            },
+          );
+          const webSearchOpened = yield* Stream.runHead(
+            adapter.streamEvents.pipe(Stream.filter((event) => event.type === "request.opened")),
+          );
+          assert.equal(webSearchOpened._tag, "Some");
+          if (webSearchOpened._tag !== "Some" || webSearchOpened.value.type !== "request.opened") {
+            return;
+          }
+          assert.isUndefined(webSearchOpened.value.payload.allowedDomains);
+          yield* adapter.respondToRequest(
+            session.threadId,
+            ApprovalRequestId.make(webSearchOpened.value.requestId!),
+            "decline",
+          );
+          yield* Effect.promise(() => webSearchPromise);
+        }).pipe(
+          Effect.provideService(Random.Random, makeDeterministicRandomService()),
+          Effect.provide(harness.layer),
+        );
+      },
     );
   });
 });

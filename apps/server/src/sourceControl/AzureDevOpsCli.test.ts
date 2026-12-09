@@ -2,6 +2,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it, afterEach, describe, expect, vi } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import { HttpClient, HttpClientResponse } from "effect/http";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import { ChildProcessSpawner } from "effect/process";
@@ -583,5 +584,254 @@ describe("AzureDevOpsCli.layer", () => {
         .pipe(Effect.flip);
       assert.include(error.detail, "not available on PATH");
     }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect(
+    "validates organization host, stages --in-file bodies, and cleans up temp files in invoke",
+    () =>
+      Effect.gen(function* () {
+        const az = yield* AzureDevOpsCli.AzureDevOpsCli;
+        const untrusted = yield* Effect.result(
+          az.invoke({
+            operation: "test.untrustedOrg",
+            cwd: "/repo",
+            organization: "https://evil.example.com/acme",
+            area: "git",
+            resource: "pullRequestThreads",
+            method: "GET",
+          }),
+        );
+        assert.equal(untrusted._tag, "Failure");
+        expect(mockRun).not.toHaveBeenCalled();
+
+        let stagedInFile: string | null = null;
+        mockRun.mockImplementationOnce((input) => {
+          const idx = input.args.indexOf("--in-file");
+          if (idx >= 0) {
+            stagedInFile = input.args[idx + 1] ?? null;
+          }
+          return Effect.succeed(processOutput('{"id":99}'));
+        });
+
+        const ok = yield* az.invoke({
+          operation: "test.invokePost",
+          cwd: "/repo",
+          organization: "https://dev.azure.com/acme",
+          area: "git",
+          resource: "pullRequestThreads",
+          method: "POST",
+          routeParameters: { project: "Platform", repositoryId: "tools", pullRequestId: "7" },
+          queryParameters: { $iteration: "2", $baseIteration: "0" },
+          body: { status: 1 },
+        });
+        assert.equal(ok.stdout, '{"id":99}');
+        const args = mockRun.mock.calls[0]?.[0].args ?? [];
+        expect(args.slice(0, 12)).toEqual([
+          "devops",
+          "invoke",
+          "--detect",
+          "false",
+          "--org",
+          "https://dev.azure.com/acme",
+          "--area",
+          "git",
+          "--resource",
+          "pullRequestThreads",
+          "--http-method",
+          "POST",
+        ]);
+        expect(args).toContain("--route-parameters");
+        expect(args).toContain("project=Platform");
+        expect(args).toContain("--query-parameters");
+        expect(args).toContain("$iteration=2");
+        expect(stagedInFile).not.toBeNull();
+        const fs = yield* FileSystem.FileSystem;
+        assert.equal(yield* fs.exists(stagedInFile!), false);
+      }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect(
+    "downloads binary output via --out-file, enforces maxBytes, and cleans up temp files",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const az = yield* AzureDevOpsCli.AzureDevOpsCli;
+
+        let outFilePath: string | null = null;
+        mockRun.mockImplementationOnce((input) => {
+          const outIdx = input.args.indexOf("--out-file");
+          outFilePath = outIdx >= 0 ? (input.args[outIdx + 1] ?? null) : null;
+          return fs
+            .writeFile(outFilePath!, new Uint8Array([0x50, 0x4b, 0x05, 0x06]))
+            .pipe(Effect.orDie, Effect.as(processOutput("")));
+        });
+
+        const bytes = yield* az.invokeBinary({
+          operation: "test.blobs",
+          cwd: "/repo",
+          organization: "https://dev.azure.com/acme",
+          area: "git",
+          resource: "blobs",
+          method: "POST",
+          routeParameters: { project: "Platform", repositoryId: "tools" },
+          body: ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+          acceptMediaType: "application/zip",
+          maxBytes: 1024,
+        });
+        assert.deepStrictEqual([...bytes], [0x50, 0x4b, 0x05, 0x06]);
+        expect(mockRun.mock.calls[0]?.[0].args).not.toContain("--output");
+        assert.equal(yield* fs.exists(outFilePath!), false);
+
+        let oversizedOutFile: string | null = null;
+        mockRun.mockImplementationOnce((input) => {
+          const outIdx = input.args.indexOf("--out-file");
+          oversizedOutFile = outIdx >= 0 ? (input.args[outIdx + 1] ?? null) : null;
+          return fs
+            .writeFile(oversizedOutFile!, new Uint8Array(64))
+            .pipe(Effect.orDie, Effect.as(processOutput("")));
+        });
+
+        const tooLarge = yield* az
+          .invokeBinary({
+            operation: "test.blobsTooLarge",
+            cwd: "/repo",
+            organization: "https://dev.azure.com/acme",
+            area: "git",
+            resource: "blobs",
+            method: "POST",
+            body: ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+            acceptMediaType: "application/zip",
+            maxBytes: 16,
+          })
+          .pipe(Effect.flip);
+        assert.include(tooLarge.detail, AzureDevOpsCli.AZURE_DEVOPS_BINARY_LIMIT_EXCEEDED_MARKER);
+        assert.equal(yield* fs.exists(oversizedOutFile!), false);
+      }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect(
+    "rejects sub-revision preview api versions in invoke and resolves checkout organization from git remotes",
+    () =>
+      Effect.gen(function* () {
+        const az = yield* AzureDevOpsCli.AzureDevOpsCli;
+        const badVersion = yield* az
+          .invoke({
+            operation: "test.badVersion",
+            cwd: "/repo",
+            organization: "https://dev.azure.com/acme",
+            area: "Location",
+            resource: "connectionData",
+            apiVersion: "7.1-preview.1",
+            method: "GET",
+          })
+          .pipe(Effect.flip);
+        assert.include(badVersion.detail, "Invalid Azure DevOps invoke API version");
+        expect(mockRun).not.toHaveBeenCalled();
+
+        assert.equal(
+          yield* az.getCheckoutOrganization({ cwd: "/repo", host: "contoso.visualstudio.com" }),
+          "https://contoso.visualstudio.com",
+        );
+
+        mockRun.mockReturnValueOnce(
+          Effect.succeed(processOutput("git@ssh.dev.azure.com:v3/acme/Platform/tools\n")),
+        );
+        assert.equal(
+          yield* az.getCheckoutOrganization({ cwd: "/repo" }),
+          "https://dev.azure.com/acme",
+        );
+      }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect(
+    "lists repositories directly with Basic auth when AZURE_DEVOPS_EXT_PAT is set and never uses az devops invoke",
+    () =>
+      Effect.gen(function* () {
+        const prevPat = process.env.AZURE_DEVOPS_EXT_PAT;
+        process.env.AZURE_DEVOPS_EXT_PAT = "env-pat-secret";
+        try {
+          const requests: Array<{ url: string; auth: string | undefined }> = [];
+          let status = 200;
+          let responseBody = JSON.stringify({
+            value: [
+              {
+                name: "web",
+                project: { name: "Platform" },
+                remoteUrl: "https://dev.azure.com/contoso/Platform/_git/web",
+                sshUrl: "git@ssh.dev.azure.com:v3/contoso/Platform/web",
+                webUrl: "https://dev.azure.com/contoso/Platform/_git/web",
+              },
+            ],
+          });
+
+          const envPatLayer = AzureDevOpsCli.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                supportLayer,
+                Layer.succeed(
+                  HttpClient.HttpClient,
+                  HttpClient.make((request) => {
+                    requests.push({
+                      url: request.url,
+                      auth: request.headers["authorization"],
+                    });
+                    return Effect.succeed(
+                      HttpClientResponse.fromWeb(request, new Response(responseBody, { status })),
+                    );
+                  }),
+                ),
+              ),
+            ),
+          );
+
+          const az = yield* AzureDevOpsCli.AzureDevOpsCli.pipe(Effect.provide(envPatLayer));
+
+          // 1. Valid env PAT fetches repos directly over HTTPS without calling `az devops invoke`.
+          mockRun.mockReturnValueOnce(
+            Effect.succeed(
+              processOutput("[defaults]\norganization = https://dev.azure.com/contoso\n"),
+            ),
+          );
+          const repos = yield* az.listRepositories({ cwd: "/repo" });
+          assert.deepStrictEqual(repos, [
+            {
+              nameWithOwner: "contoso/Platform/web",
+              url: "https://dev.azure.com/contoso/Platform/_git/web",
+              sshUrl: "git@ssh.dev.azure.com:v3/contoso/Platform/web",
+            },
+          ]);
+          assert.strictEqual(requests.length, 1);
+          assert.strictEqual(
+            requests[0]?.url,
+            "https://dev.azure.com/contoso/_apis/git/repositories?api-version=7.1",
+          );
+          assert.strictEqual(
+            requests[0]?.auth,
+            `Basic ${Buffer.from(":env-pat-secret", "utf8").toString("base64")}`,
+          );
+          assert.isFalse(
+            mockRun.mock.calls.some(
+              (call) => call[0].args[0] === "devops" && call[0].args[1] === "invoke",
+            ),
+          );
+
+          // 2. Rejected env PAT (HTTP 203 sign-in page) fails instead of falling back to Entra.
+          status = 203;
+          responseBody = "<html>Sign in</html>";
+          mockRun.mockReturnValueOnce(
+            Effect.succeed(
+              processOutput("[defaults]\norganization = https://dev.azure.com/contoso\n"),
+            ),
+          );
+          const failed = yield* az.listRepositories({ cwd: "/repo" }).pipe(Effect.flip);
+          assert.include(failed.detail, "AZURE_DEVOPS_EXT_PAT");
+        } finally {
+          if (prevPat === undefined) {
+            delete process.env.AZURE_DEVOPS_EXT_PAT;
+          } else {
+            process.env.AZURE_DEVOPS_EXT_PAT = prevPat;
+          }
+        }
+      }),
   );
 });

@@ -17,6 +17,7 @@
 import {
   type AgentInvitesMode,
   CommandId,
+  IsoDateTime,
   MessageId,
   type ModelSelection,
   type OrchestrationEvent,
@@ -47,6 +48,7 @@ import { resolveThreadWorkingCwd } from "@threadlines/shared/threadCwd";
 import { agentInviteRefusal, agentRequestRefusal } from "@threadlines/shared/roomAgentRequests";
 import { findReasoningOptionDescriptor, offersSelectedReasoning } from "@threadlines/shared/model";
 import { randomUUID } from "node:crypto";
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -438,6 +440,10 @@ export function makeRoomToolHandlers(deps: RoomToolDeps) {
       readonly view: RoomDiffView;
       readonly base?: string | undefined;
       readonly path?: string | undefined;
+      readonly search?: string | undefined;
+      readonly regex?: boolean | undefined;
+      readonly startLine?: number | undefined;
+      readonly endLine?: number | undefined;
     },
   ): Effect.Effect<RoomDiffResult> =>
     Effect.gen(function* () {
@@ -530,6 +536,7 @@ export function makeRoomToolHandlers(deps: RoomToolDeps) {
     readonly sideTurnId?: SideTurnId;
     readonly reviewInput?: RoomReviewInput;
     readonly batchId?: RoomAgentBatchId;
+    readonly waitDeadlineAt?: IsoDateTime;
   }) =>
     Effect.gen(function* () {
       const createdAt = yield* nowIso;
@@ -548,6 +555,7 @@ export function makeRoomToolHandlers(deps: RoomToolDeps) {
           ...(input.sideTurnId !== undefined ? { sideTurnId: input.sideTurnId } : {}),
           ...(input.reviewInput !== undefined ? { reviewInput: input.reviewInput } : {}),
           ...(input.batchId !== undefined ? { batchId: input.batchId } : {}),
+          ...(input.waitDeadlineAt !== undefined ? { waitDeadlineAt: input.waitDeadlineAt } : {}),
           createdAt,
         })
         .pipe(
@@ -723,6 +731,9 @@ export function makeRoomToolHandlers(deps: RoomToolDeps) {
 
         // One clock for the whole call, capture included. The call ends when
         // it runs out, or when the last waiter leaves.
+        const waitDeadlineAt = IsoDateTime.make(
+          new Date((yield* Clock.currentTimeMillis) + Duration.toMillis(deadline)).toISOString(),
+        );
         const clock = yield* Effect.forkScoped(Effect.sleep(deadline));
         const callEnds = Effect.raceFirst(
           Fiber.join(clock).pipe(Effect.as("timeout" as const)),
@@ -797,6 +808,7 @@ export function makeRoomToolHandlers(deps: RoomToolDeps) {
             requestId,
             text: input.text,
             sideTurnId,
+            waitDeadlineAt,
             ...(reviewInput !== undefined ? { reviewInput } : {}),
             ...(input.batch !== undefined ? { batchId: input.batch.batchId } : {}),
           }).pipe(

@@ -1428,13 +1428,20 @@ export const make = Effect.fn("makeGitHubIssueProvider")(function* () {
 
       // Scope === "maintained"
       const allMaintained = input.maintainedContainers ?? [];
+      const alwaysInclude = new Set(
+        (input.alwaysIncludeContainers ?? []).map((name) => name.trim().toLowerCase()),
+      );
       const targetContainers = input.container
         ? allMaintained.filter(
             (candidate) =>
               candidate.container.toLowerCase() === input.container!.trim().toLowerCase(),
           )
         : input.state === "open"
-          ? allMaintained.filter((candidate) => candidate.openIssueCount !== 0)
+          ? allMaintained.filter(
+              (candidate) =>
+                candidate.openIssueCount !== 0 ||
+                alwaysInclude.has(candidate.container.toLowerCase()),
+            )
           : allMaintained;
 
       if (targetContainers.length === 0) {

@@ -6,8 +6,11 @@ import {
   type EnvironmentApi,
   type ExecutionEnvironmentDescriptor,
   type PullRequestDetail,
+  type PullRequestEntryRelease,
   type PullRequestListEntry,
   type PullRequestListResult,
+  type PullRequestListState,
+  type PullRequestProjectReleaseTrack,
 } from "@threadlines/contracts";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
@@ -38,6 +41,7 @@ import { resetPullRequestTabsForTests } from "./pullRequestTabsStore";
 import {
   DEFAULT_PULL_REQUEST_SORT,
   EMPTY_PULL_REQUEST_FILTERS,
+  pullRequestFiltersForState,
   pullRequestFiltersToSearch,
   type PullRequestFilters,
   type PullRequestSelection,
@@ -93,6 +97,108 @@ function makeEntry(overrides: Partial<PullRequestListEntry> = {}): PullRequestLi
     origin: "workspace",
     ...overrides,
   };
+}
+
+const SHA = (seed: string) => seed.repeat(40).slice(0, 40);
+
+/** A merged row on the main checkout, placed against its release tags. */
+function makeMergedEntry(
+  number: number,
+  title: string,
+  release: PullRequestEntryRelease | undefined,
+  overrides: Partial<PullRequestListEntry> = {},
+): PullRequestListEntry {
+  return makeEntry({
+    number,
+    title,
+    state: "merged",
+    url: `https://github.com/threadlines/threadlines/pull/${number}`,
+    headBranch: `feature/${number}`,
+    settledAt: "2026-09-01T12:00:00.000Z",
+    ...(release ? { release } : {}),
+    ...overrides,
+  });
+}
+
+/** A main branch with two nightlies ahead of its latest stable tag. */
+function makeReleaseTrack(
+  overrides: Partial<PullRequestProjectReleaseTrack> = {},
+): PullRequestProjectReleaseTrack {
+  return {
+    projectId: PROJECT_ID,
+    defaultBranch: "main",
+    headSha: SHA("a"),
+    unreleasedCommitCount: 3,
+    prereleaseCommitCount: 4,
+    latestStable: {
+      tag: "v0.13.2",
+      sha: SHA("b"),
+      taggedAt: "2026-08-28T12:00:00.000Z",
+      commitIndex: 7,
+    },
+    prereleases: [
+      {
+        tag: "v0.14.0-nightly.20261208.437",
+        sha: SHA("c"),
+        taggedAt: "2026-08-31T12:00:00.000Z",
+        commitIndex: 3,
+        commitCount: 2,
+      },
+      {
+        tag: "v0.13.3-nightly.20261207.435",
+        sha: SHA("d"),
+        taggedAt: "2026-08-30T12:00:00.000Z",
+        commitIndex: 5,
+        commitCount: 2,
+      },
+    ],
+    isShallow: false,
+    ...overrides,
+  };
+}
+
+/** Rows for {@link makeReleaseTrack}: three unreleased, one per nightly, two stable, one off main. */
+function makeReleaseEntries(): PullRequestListEntry[] {
+  return [
+    makeMergedEntry(1240, "Fold the release summary into the merged tab", {
+      channel: "unreleased",
+      commitIndex: 0,
+    }),
+    // Updated most recently, but landed earlier: it keeps its landing place.
+    makeMergedEntry(
+      1237,
+      "Keep the thread rail steady while it scrolls",
+      { channel: "unreleased", commitIndex: 2 },
+      { updatedAt: "2026-09-05T12:00:00.000Z" },
+    ),
+    makeMergedEntry(1238, "Read release tags from the default branch", {
+      channel: "unreleased",
+      commitIndex: 1,
+    }),
+    makeMergedEntry(1235, "Cap provider logs at a fixed size", {
+      channel: "prerelease",
+      tag: "v0.14.0-nightly.20261208.437",
+      commitIndex: 3,
+    }),
+    makeMergedEntry(1231, "Show storage savings on bulk delete", {
+      channel: "prerelease",
+      tag: "v0.13.3-nightly.20261207.435",
+      commitIndex: 5,
+    }),
+    makeMergedEntry(1228, "Add Gitea and Forgejo providers", {
+      channel: "stable",
+      tag: "v0.13.2",
+      commitIndex: 7,
+    }),
+    makeMergedEntry(1226, "Archive inactive threads after a week", {
+      channel: "stable",
+      tag: "v0.13.2",
+      commitIndex: 9,
+    }),
+    makeMergedEntry(1230, "Backport the sign-in fix", undefined, {
+      baseBranch: "release/0.13",
+    }),
+  ];
 }
 
 /** What the GitHub provider reports it can do, as the detail carries it. */
@@ -247,18 +353,33 @@ function createTestRouter(children: ReactNode) {
 /** The params the route would have navigated with, as the page last wrote them. */
 let lastSearch: Record<string, unknown> = {};
 
-/** Stands in for the route, which owns the selection, the filters and the sort. */
-function SelectablePullRequestsView() {
+interface PageStart {
+  readonly state?: PullRequestListState;
+  readonly filters?: PullRequestFilters;
+  readonly sort?: PullRequestSort;
+}
+
+/** Stands in for the route, which owns the state, the selection, the filters and the sort. */
+function SelectablePullRequestsView({ start }: { readonly start?: PageStart }) {
+  const [state, setState] = useState<PullRequestListState>(start?.state ?? "open");
   const [selection, setSelection] = useState<PullRequestSelection | null>(null);
-  const [filters, setFilters] = useState<PullRequestFilters>(EMPTY_PULL_REQUEST_FILTERS);
-  const [sort, setSort] = useState<PullRequestSort>(DEFAULT_PULL_REQUEST_SORT);
+  const [filters, setFilters] = useState<PullRequestFilters>(
+    start?.filters ?? EMPTY_PULL_REQUEST_FILTERS,
+  );
+  const [sort, setSort] = useState<PullRequestSort>(start?.sort ?? DEFAULT_PULL_REQUEST_SORT);
   return (
     <PullRequestsView
-      state="open"
+      state={state}
       selection={selection}
       filters={filters}
       sort={sort}
-      onStateChange={() => undefined}
+      onStateChange={(next) => {
+        // The route carries the filters over to the new tab the same way.
+        const carried = pullRequestFiltersForState(filters, next);
+        lastSearch = pullRequestFiltersToSearch(carried, sort);
+        setFilters(carried);
+        setState(next);
+      }}
       onSelectionChange={setSelection}
       onFiltersChange={(next) => {
         lastSearch = pullRequestFiltersToSearch(next, sort);
@@ -274,7 +395,10 @@ function SelectablePullRequestsView() {
 
 async function renderPage(
   result: PullRequestListResult,
-  options?: { readonly list?: () => Promise<PullRequestListResult> },
+  options?: {
+    readonly list?: () => Promise<PullRequestListResult>;
+    readonly start?: PageStart;
+  },
 ) {
   __setEnvironmentApiOverrideForTests(ENVIRONMENT_ID, makeEnvironmentApi(result, options?.list));
   useSavedEnvironmentRuntimeStore.getState().patch(ENVIRONMENT_ID, {
@@ -295,7 +419,7 @@ async function renderPage(
     <AppAtomRegistryProvider>
       <SidebarProvider>
         <QueryClientProvider client={queryClient}>
-          <SelectablePullRequestsView />
+          <SelectablePullRequestsView {...(options?.start ? { start: options.start } : {})} />
         </QueryClientProvider>
       </SidebarProvider>
     </AppAtomRegistryProvider>,
@@ -649,5 +773,411 @@ describe("PullRequestsView", () => {
       .toHaveValue("https://github.com/threadlines/threadlines/pull/42");
 
     await rendered.cleanup();
+  });
+
+  it("shows update branch and blocked status indicators on open list rows", async () => {
+    const rendered = await renderPage({
+      viewer: "ada",
+      entries: [
+        makeEntry({
+          number: 1256,
+          title: "Strict merge queue PR behind main",
+          viewerIsAuthor: true,
+          mergeGate: "blocked",
+          needsBranchUpdate: true,
+          autoMergeEnabled: true,
+        }),
+        makeEntry({
+          number: 1257,
+          title: "Blocked by required check",
+          viewerIsAuthor: true,
+          mergeGate: "blocked",
+        }),
+      ],
+      errors: [],
+    });
+
+    await expect.element(page.getByText("Strict merge queue PR behind main")).toBeVisible();
+    await expect.element(page.getByTestId("pull-request-row-update-branch")).toBeVisible();
+    await expect.element(page.getByTestId("pull-request-row-blocked")).toBeVisible();
+
+    await rendered.cleanup();
+  });
+
+  describe("release tags on the Merged tab", () => {
+    const PROJECT_KEY = `${ENVIRONMENT_ID}:${PROJECT_ID}`;
+
+    /** Dividers, notes and rows in the order they stand on the page. */
+    function listOrder(): string[] {
+      return [
+        ...document.querySelectorAll(
+          '[data-testid="pull-requests-release-divider"], [data-testid="pull-requests-release-note"], [data-testid="pull-requests-row"]',
+        ),
+      ].map((element) => {
+        const testId = element.getAttribute("data-testid");
+        if (testId === "pull-requests-row") {
+          return /#\d+/.exec(element.getAttribute("aria-label") ?? "")?.[0] ?? "?";
+        }
+        if (testId === "pull-requests-release-divider") {
+          return `[${element.querySelector("span")?.textContent ?? ""}]`;
+        }
+        return element.textContent ?? "";
+      });
+    }
+
+    /** Each row's release word, keyed by its number; null where it carries none. */
+    function rowReleaseWords(): Record<string, string | null> {
+      return Object.fromEntries(
+        [...document.querySelectorAll('[data-testid="pull-requests-row"]')].map((row) => [
+          /#\d+/.exec(row.getAttribute("aria-label") ?? "")?.[0] ?? "?",
+          row.parentElement?.querySelector('[data-testid="pull-request-row-release"]')
+            ?.textContent ?? null,
+        ]),
+      );
+    }
+
+    function bucket(channel: "unreleased" | "prerelease" | "stable") {
+      return page.getByTestId(`pull-requests-release-bucket-${channel}`);
+    }
+
+    it("cuts a tagged project's merged list by the tags its rows shipped in", async () => {
+      const rendered = await renderPage(
+        {
+          viewer: "ada",
+          entries: makeReleaseEntries(),
+          errors: [],
+          projectReleases: [makeReleaseTrack()],
+        },
+        { start: { state: "merged" } },
+      );
+
+      await expect.element(page.getByTestId("pull-requests-release-summary")).toBeVisible();
+      await expect
+        .element(bucket("unreleased"))
+        .toHaveAttribute("aria-label", "Unreleased: 3 pull requests");
+      await expect
+        .element(bucket("prerelease"))
+        .toHaveAttribute(
+          "aria-label",
+          "In prerelease: 2 pull requests, v0.14.0-nightly.20261208.437",
+        );
+      await expect
+        .element(bucket("stable"))
+        .toHaveAttribute("aria-label", "Latest stable: 2 pull requests, v0.13.2");
+      expect(bucket("unreleased").element().textContent).toContain("3 commits on main");
+      // Each run of rows sits under the tag it shipped in, newest first, in the
+      // order the commits landed: #1237 was touched last but landed before #1238.
+      await vi.waitFor(() => {
+        expect(listOrder()).toEqual([
+          "#1240",
+          "#1238",
+          "#1237",
+          "[v0.14.0-nightly.20261208.437]",
+          "#1235",
+          "[v0.13.3-nightly.20261207.435]",
+          "#1231",
+          "[v0.13.2]",
+          "#1228",
+          "#1226",
+          "[Other branches]",
+          "#1230",
+        ]);
+      });
+      // The dividers already say where each row shipped.
+      expect(page.getByTestId("pull-request-row-release").elements()).toHaveLength(0);
+
+      await rendered.cleanup();
+    });
+
+    it("narrows to one bucket and shows every row again on a second press", async () => {
+      const rendered = await renderPage(
+        {
+          viewer: "ada",
+          entries: makeReleaseEntries(),
+          errors: [],
+          projectReleases: [makeReleaseTrack()],
+        },
+        { start: { state: "merged" } },
+      );
+
+      await userEvent.click(bucket("prerelease"));
+      await expect.element(bucket("prerelease")).toHaveAttribute("aria-pressed", "true");
+      expect(lastSearch).toEqual({ release: "prerelease" });
+      await vi.waitFor(() => {
+        expect(listOrder()).toEqual([
+          "[v0.14.0-nightly.20261208.437]",
+          "#1235",
+          "[v0.13.3-nightly.20261207.435]",
+          "#1231",
+        ]);
+      });
+
+      await userEvent.click(bucket("prerelease"));
+      await expect.element(bucket("prerelease")).toHaveAttribute("aria-pressed", "false");
+      expect(lastSearch).toEqual({});
+      await vi.waitFor(() => {
+        expect(page.getByTestId("pull-requests-row").elements()).toHaveLength(8);
+      });
+
+      await rendered.cleanup();
+    });
+
+    it("offers two buckets on a stable-only repository and warns once five wait unreleased", async () => {
+      const unreleased = [1250, 1249, 1248, 1247, 1246].map((number, index) =>
+        makeMergedEntry(number, `Unreleased change ${number}`, {
+          channel: "unreleased",
+          commitIndex: index,
+        }),
+      );
+      const rendered = await renderPage(
+        {
+          viewer: "ada",
+          entries: [
+            ...unreleased,
+            makeMergedEntry(1228, "Add Gitea and Forgejo providers", {
+              channel: "stable",
+              tag: "v0.13.2",
+              commitIndex: 5,
+            }),
+          ],
+          errors: [],
+          projectReleases: [
+            makeReleaseTrack({
+              unreleasedCommitCount: 5,
+              prereleaseCommitCount: 0,
+              prereleases: [],
+              latestStable: {
+                tag: "v0.13.2",
+                sha: SHA("b"),
+                taggedAt: "2026-08-28T12:00:00.000Z",
+                commitIndex: 5,
+              },
+            }),
+          ],
+        },
+        { start: { state: "merged" } },
+      );
+
+      await expect.element(bucket("unreleased")).toBeVisible();
+      await expect.element(bucket("stable")).toBeVisible();
+      expect(bucket("prerelease").elements()).toHaveLength(0);
+      const count = bucket("unreleased").element().querySelector("span:nth-child(2)");
+      expect(count?.textContent).toBe("5");
+      expect(count?.className).toContain("text-warning-foreground");
+
+      await rendered.cleanup();
+    });
+
+    it("lets the bucket go when the project changes or the tab leaves Merged", async () => {
+      const rendered = await renderPage(
+        {
+          viewer: "ada",
+          entries: makeReleaseEntries(),
+          errors: [],
+          projectReleases: [makeReleaseTrack()],
+        },
+        {
+          start: {
+            state: "merged",
+            filters: { ...EMPTY_PULL_REQUEST_FILTERS, project: PROJECT_KEY, release: "prerelease" },
+          },
+        },
+      );
+
+      await expect.element(bucket("prerelease")).toHaveAttribute("aria-pressed", "true");
+      await vi.waitFor(() => {
+        expect(page.getByTestId("pull-requests-row").elements()).toHaveLength(2);
+      });
+
+      // Clearing the project takes the bucket with it, even though the list is
+      // still one project and the summary stays.
+      await userEvent.click(
+        page.getByRole("button", { name: "Remove filter Project: Threadlines" }),
+      );
+      expect(lastSearch).toEqual({});
+      await expect.element(bucket("prerelease")).toHaveAttribute("aria-pressed", "false");
+      await vi.waitFor(() => {
+        expect(page.getByTestId("pull-requests-row").elements()).toHaveLength(8);
+      });
+
+      await userEvent.click(bucket("stable"));
+      expect(lastSearch).toEqual({ release: "stable" });
+      await userEvent.click(page.getByRole("tab", { name: "Closed" }));
+      expect(lastSearch).toEqual({});
+      expect(page.getByTestId("pull-requests-release-summary").elements()).toHaveLength(0);
+
+      await rendered.cleanup();
+    });
+
+    it("labels tagged rows in one word across several projects and ignores a stale bucket", async () => {
+      const otherProject = ProjectId.make("project-docs");
+      const rendered = await renderPage(
+        {
+          viewer: "ada",
+          entries: [
+            ...makeReleaseEntries(),
+            makeMergedEntry(77, "Fix a typo in the docs", undefined, {
+              projectId: otherProject,
+              projectTitle: "Docs",
+              repository: "threadlines/docs",
+              url: "https://github.com/threadlines/docs/pull/77",
+            }),
+          ],
+          errors: [],
+          projectReleases: [makeReleaseTrack()],
+        },
+        // A bucket in a link with no summary to clear it hides nothing.
+        {
+          start: { state: "merged", filters: { ...EMPTY_PULL_REQUEST_FILTERS, release: "stable" } },
+        },
+      );
+
+      await vi.waitFor(() => {
+        expect(page.getByTestId("pull-requests-row").elements()).toHaveLength(9);
+      });
+      expect(page.getByTestId("pull-requests-release-summary").elements()).toHaveLength(0);
+      expect(page.getByTestId("pull-requests-release-divider").elements()).toHaveLength(0);
+      expect(rowReleaseWords()).toEqual({
+        "#1240": "unreleased",
+        "#1237": "unreleased",
+        "#1238": "unreleased",
+        "#1235": "nightly.20261208.437",
+        "#1231": "nightly.20261207.435",
+        "#1228": "v0.13.2",
+        "#1226": "v0.13.2",
+        "#1230": null,
+        "#77": null,
+      });
+
+      await rendered.cleanup();
+    });
+
+    it("leaves an untagged repository's merged list as it was", async () => {
+      const rendered = await renderPage(
+        { viewer: "ada", entries: makeReleaseEntries(), errors: [] },
+        { start: { state: "merged" } },
+      );
+
+      await vi.waitFor(() => {
+        expect(page.getByTestId("pull-requests-row").elements()).toHaveLength(8);
+      });
+      expect(page.getByTestId("pull-requests-release-summary").elements()).toHaveLength(0);
+      expect(page.getByTestId("pull-requests-release-divider").elements()).toHaveLength(0);
+
+      await rendered.cleanup();
+    });
+
+    it("keeps a flat list with a release word per row under the size sorts", async () => {
+      const rendered = await renderPage(
+        {
+          viewer: "ada",
+          entries: makeReleaseEntries(),
+          errors: [],
+          projectReleases: [makeReleaseTrack()],
+        },
+        { start: { state: "merged", sort: "largest" } },
+      );
+
+      await expect.element(page.getByTestId("pull-requests-release-summary")).toBeVisible();
+      await vi.waitFor(() => {
+        expect(page.getByTestId("pull-requests-row").elements()).toHaveLength(8);
+      });
+      expect(page.getByTestId("pull-requests-release-divider").elements()).toHaveLength(0);
+      expect(rowReleaseWords()["#1235"]).toBe("nightly.20261208.437");
+
+      await userEvent.click(bucket("stable"));
+      await vi.waitFor(() => {
+        expect(Object.keys(rowReleaseWords()).toSorted()).toEqual(["#1226", "#1228"]);
+      });
+
+      await rendered.cleanup();
+    });
+
+    it("explains a latest stable tag older than the 30 loaded rows", async () => {
+      const entries = Array.from({ length: 30 }, (_, index) =>
+        makeMergedEntry(2000 - index, `Nightly change ${index + 1}`, {
+          channel: "prerelease",
+          tag: "v0.14.0-nightly.20261208.437",
+          commitIndex: index + 3,
+        }),
+      );
+      const rendered = await renderPage(
+        {
+          viewer: "ada",
+          entries,
+          errors: [],
+          projectReleases: [
+            makeReleaseTrack({
+              latestStable: {
+                tag: "v0.13.2",
+                sha: SHA("b"),
+                taggedAt: "2026-08-20T12:00:00.000Z",
+                commitIndex: 48,
+              },
+              prereleases: [
+                {
+                  tag: "v0.14.0-nightly.20261208.437",
+                  sha: SHA("c"),
+                  taggedAt: "2026-08-31T12:00:00.000Z",
+                  commitIndex: 3,
+                  commitCount: 45,
+                },
+              ],
+            }),
+          ],
+        },
+        { start: { state: "merged" } },
+      );
+
+      await expect
+        .element(
+          page.getByText(
+            "48 commits since v0.13.2 · showing the 30 most recent merged pull requests",
+          ),
+        )
+        .toBeInTheDocument();
+
+      await userEvent.click(bucket("stable"));
+      await expect
+        .element(
+          page.getByText(
+            "v0.13.2 is older than the 30 most recent merged pull requests. 48 commits landed on main since.",
+          ),
+        )
+        .toBeVisible();
+      await userEvent.click(page.getByRole("button", { name: "Show all merged" }));
+      expect(lastSearch).toEqual({});
+      await vi.waitFor(() => {
+        expect(page.getByTestId("pull-requests-row").elements()).toHaveLength(30);
+      });
+
+      await rendered.cleanup();
+    });
+
+    it("notes direct commits when no unreleased pull request accounts for them", async () => {
+      const rendered = await renderPage(
+        {
+          viewer: "ada",
+          entries: makeReleaseEntries().filter((entry) => entry.release?.channel !== "unreleased"),
+          errors: [],
+          projectReleases: [makeReleaseTrack({ unreleasedCommitCount: 2 })],
+        },
+        { start: { state: "merged" } },
+      );
+
+      await expect
+        .element(bucket("unreleased"))
+        .toHaveAttribute("aria-label", "Unreleased: 0 pull requests");
+      expect(bucket("unreleased").element().textContent).toContain("2 commits on main");
+      await vi.waitFor(() => {
+        expect(listOrder().slice(0, 3)).toEqual([
+          "2 direct commits on main",
+          "[v0.14.0-nightly.20261208.437]",
+          "#1235",
+        ]);
+      });
+
+      await rendered.cleanup();
+    });
   });
 });

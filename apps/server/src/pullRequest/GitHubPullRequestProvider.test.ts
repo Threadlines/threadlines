@@ -198,21 +198,24 @@ describe("GitHubPullRequestProvider.getChangeRequest", () => {
   it.effect("reuses the comparison with the base while the head and the clock allow", () =>
     Effect.gen(function* () {
       let head = "aaa111";
+      let base = "base111";
       let armed = false;
       mockExecute.mockImplementation((input) =>
         Effect.succeed(
           processOutput(
             input.args[0] === "api"
-              ? JSON.stringify({
-                  data: {
-                    repository: {
-                      pullRequest: {
-                        baseRef: { compare: { behindBy: 2 } },
-                        isMergeQueueEnabled: false,
+              ? String(input.stdin ?? "").includes("branchProtectionRule")
+                ? JSON.stringify({ data: { repository: { ref: null } } })
+                : JSON.stringify({
+                    data: {
+                      repository: {
+                        pullRequest: {
+                          baseRef: { compare: { behindBy: 2 } },
+                          isMergeQueueEnabled: false,
+                        },
                       },
                     },
-                  },
-                })
+                  })
               : JSON.stringify({
                   number: 12,
                   title: "Add the pull request detail panel",
@@ -221,6 +224,7 @@ describe("GitHubPullRequestProvider.getChangeRequest", () => {
                   headRefName: "feature/pull-request-detail",
                   headRefOid: head,
                   baseRefName: "main",
+                  baseRefOid: base,
                   state: "OPEN",
                   mergedAt: null,
                   closedAt: null,
@@ -243,7 +247,10 @@ describe("GitHubPullRequestProvider.getChangeRequest", () => {
         ),
       );
       const provider = yield* GitHubPullRequestProvider.make();
-      const comparisons = () => calls().filter((call) => call.args[0] === "api").length;
+      const comparisons = () =>
+        calls().filter(
+          (call) => call.args[0] === "api" && String(call.stdin ?? "").includes("compare("),
+        ).length;
       const read = (fresh?: boolean) =>
         provider.getChangeRequest({
           ...repository,
@@ -257,18 +264,21 @@ describe("GitHubPullRequestProvider.getChangeRequest", () => {
       // The Refresh control reads every part again.
       yield* read(true);
       assert.strictEqual(comparisons(), 2);
-      // So does a new head commit, and the hold running out.
+      // So does a new head commit, a new base commit, and the hold running out.
       head = "bbb222";
       yield* read();
       assert.strictEqual(comparisons(), 3);
-      yield* TestClock.adjust("121 seconds");
+      base = "base222";
       yield* read();
       assert.strictEqual(comparisons(), 4);
+      yield* TestClock.adjust("121 seconds");
+      yield* read();
+      assert.strictEqual(comparisons(), 5);
       // A pull request armed to merge may join a queue at any moment.
       armed = true;
       yield* read();
       yield* read();
-      assert.strictEqual(comparisons(), 6);
+      assert.strictEqual(comparisons(), 7);
     }).pipe(Effect.provide(layer)),
   );
 
@@ -1327,5 +1337,506 @@ describe("GitHubPullRequestProvider host scoping", () => {
         const shaIndex = (mergeCall?.args ?? []).indexOf("--match-head-commit");
         assert.equal(mergeCall?.args[shaIndex + 1], "1111111111111111111111111111111111111111");
       }),
+  );
+
+  it.effect(
+    "falls back without compare on GraphQL error, paginates unresolved threads, and keeps detail alive when branch rules fail",
+    () =>
+      Effect.gen(function* () {
+        mockExecute.mockImplementation((input) => {
+          if (input.args[0] === "pr" && input.args[1] === "view") {
+            return Effect.succeed(
+              processOutput(
+                JSON.stringify({
+                  number: 12,
+                  title: "Fork update",
+                  url: "https://github.com/octocat/example-app/pull/12",
+                  author: { login: "octocat", is_bot: false },
+                  headRefName: "fork-branch",
+                  headRefOid: "aaa111",
+                  baseRefName: "main",
+                  baseRefOid: "bbb222",
+                  state: "OPEN",
+                  mergedAt: null,
+                  closedAt: null,
+                  isDraft: false,
+                  additions: 10,
+                  deletions: 2,
+                  changedFiles: 1,
+                  createdAt: "2026-08-30T10:00:00Z",
+                  updatedAt: "2026-08-31T10:00:00Z",
+                  body: "",
+                  mergeable: "MERGEABLE",
+                  mergeStateStatus: "BEHIND",
+                  reviewDecision: "",
+                  reviewRequests: [],
+                  reviews: [],
+                  labels: [],
+                  statusCheckRollup: [],
+                  autoMergeRequest: null,
+                }),
+              ),
+            );
+          }
+          const stdin = String(input.stdin ?? "");
+          if (stdin.includes("compare(")) {
+            return Effect.succeed({
+              ...processOutput(""),
+              exitCode: ChildProcessSpawner.ExitCode(1),
+              stderr: "GraphQL: Could not resolve to a Comparison",
+            });
+          }
+          if (stdin.includes("branchProtectionRule")) {
+            return Effect.succeed({
+              ...processOutput(""),
+              exitCode: ChildProcessSpawner.ExitCode(1),
+              stderr: "FORBIDDEN",
+            });
+          }
+          if (stdin.includes("$after: String")) {
+            return Effect.succeed(
+              processOutput(
+                JSON.stringify({
+                  data: {
+                    repository: {
+                      pullRequest: {
+                        reviewThreads: {
+                          pageInfo: { hasNextPage: false, endCursor: null },
+                          nodes: [{ isResolved: false }, { isResolved: true }],
+                        },
+                      },
+                    },
+                  },
+                }),
+              ),
+            );
+          }
+          return Effect.succeed(
+            processOutput(
+              JSON.stringify({
+                data: {
+                  repository: {
+                    pullRequest: {
+                      viewerCanUpdateBranch: true,
+                      isMergeQueueEnabled: true,
+                      isInMergeQueue: false,
+                      mergeQueueEntry: null,
+                      reviewThreads: {
+                        pageInfo: { hasNextPage: true, endCursor: "cursor-2" },
+                        nodes: [{ isResolved: false }, { isResolved: false }],
+                      },
+                    },
+                  },
+                },
+              }),
+            ),
+          );
+        });
+
+        const provider = yield* GitHubPullRequestProvider.make();
+        const detail = yield* provider.getChangeRequest({ ...repository, number: 12 });
+
+        assert.strictEqual(detail.behindBy, null);
+        assert.strictEqual(detail.viewerCanUpdateBranch, true);
+        assert.deepStrictEqual(detail.mergeQueue, { position: null });
+        assert.strictEqual(detail.unresolvedThreadCount, 3);
+        assert.strictEqual(detail.unresolvedThreadCountIncomplete, undefined);
+      }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect(
+    "re-runs unique failing GitHub Actions workflow runs and fails cleanly when none failed",
+    () =>
+      Effect.gen(function* () {
+        mockExecute
+          .mockReturnValueOnce(
+            Effect.succeed(
+              processOutput(
+                JSON.stringify({
+                  data: {
+                    repository: {
+                      pullRequest: {
+                        commits: {
+                          nodes: [
+                            {
+                              commit: {
+                                statusCheckRollup: {
+                                  contexts: {
+                                    pageInfo: { hasNextPage: false, endCursor: null },
+                                    nodes: [
+                                      {
+                                        __typename: "CheckRun",
+                                        name: "lint",
+                                        status: "COMPLETED",
+                                        conclusion: "FAILURE",
+                                        completedAt: "2026-08-31T10:00:00Z",
+                                        checkSuite: {
+                                          workflowRun: {
+                                            databaseId: 501,
+                                            workflow: { name: "CI" },
+                                          },
+                                        },
+                                      },
+                                      {
+                                        __typename: "CheckRun",
+                                        name: "test",
+                                        status: "COMPLETED",
+                                        conclusion: "FAILURE",
+                                        completedAt: "2026-08-31T10:00:00Z",
+                                        checkSuite: {
+                                          workflowRun: {
+                                            databaseId: 501,
+                                            workflow: { name: "CI" },
+                                          },
+                                        },
+                                      },
+                                    ],
+                                  },
+                                },
+                              },
+                            },
+                          ],
+                        },
+                      },
+                    },
+                  },
+                }),
+              ),
+            ),
+          )
+          .mockReturnValueOnce(Effect.succeed(processOutput("")));
+
+        const provider = yield* GitHubPullRequestProvider.make();
+        yield* provider.runAction({
+          ...repository,
+          number: 42,
+          action: "rerun-failed-checks",
+        });
+
+        assert.deepStrictEqual(calls()[1]?.args, [
+          "run",
+          "rerun",
+          "501",
+          "--failed",
+          "--repo",
+          "octocat/example-app",
+        ]);
+
+        mockExecute.mockReturnValueOnce(
+          Effect.succeed(
+            processOutput(
+              JSON.stringify({
+                data: {
+                  repository: {
+                    pullRequest: {
+                      commits: {
+                        nodes: [
+                          {
+                            commit: {
+                              statusCheckRollup: {
+                                contexts: {
+                                  pageInfo: { hasNextPage: false, endCursor: null },
+                                  nodes: [],
+                                },
+                              },
+                            },
+                          },
+                        ],
+                      },
+                    },
+                  },
+                },
+              }),
+            ),
+          ),
+        );
+        const err = yield* provider
+          .runAction({ ...repository, number: 42, action: "rerun-failed-checks" })
+          .pipe(Effect.flip);
+        assert.match(err.detail, /no failed GitHub Actions checks/i);
+      }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect(
+    "paginates conversation review threads and marks truncated when comments overflow",
+    () =>
+      Effect.gen(function* () {
+        mockExecute.mockImplementation((input) => {
+          if (input.args[0] === "pr" && input.args[1] === "view") {
+            return Effect.succeed(
+              processOutput(JSON.stringify({ comments: [], reviews: [], commits: [] })),
+            );
+          }
+          const stdin = String(input.stdin ?? "");
+          if (stdin.includes("$after: String")) {
+            return Effect.succeed(
+              processOutput(
+                JSON.stringify({
+                  data: {
+                    repository: {
+                      pullRequest: {
+                        reviewThreads: {
+                          pageInfo: { hasNextPage: false, endCursor: null },
+                          nodes: [
+                            {
+                              id: "RT_2",
+                              isResolved: false,
+                              isOutdated: false,
+                              path: "src/b.ts",
+                              line: 8,
+                              diffSide: "RIGHT",
+                              comments: {
+                                pageInfo: { hasNextPage: false },
+                                nodes: [
+                                  {
+                                    id: "PRRC_2",
+                                    body: "Second page thread",
+                                    createdAt: "2026-08-31T11:00:00Z",
+                                    url: "https://github.com/octocat/example-app/pull/12#discussion_r2",
+                                    author: { login: "hubot" },
+                                    reactionGroups: [],
+                                  },
+                                ],
+                              },
+                            },
+                          ],
+                        },
+                      },
+                    },
+                  },
+                }),
+              ),
+            );
+          }
+          return Effect.succeed(
+            processOutput(
+              JSON.stringify({
+                data: {
+                  repository: {
+                    pullRequest: {
+                      reactionGroups: [],
+                      comments: { pageInfo: { hasNextPage: true }, nodes: [] },
+                      reviews: { pageInfo: { hasNextPage: false }, nodes: [] },
+                      reviewThreads: {
+                        pageInfo: { hasNextPage: true, endCursor: "cursor-t2" },
+                        nodes: [
+                          {
+                            id: "RT_1",
+                            isResolved: false,
+                            isOutdated: false,
+                            path: "src/a.ts",
+                            line: 3,
+                            diffSide: "RIGHT",
+                            comments: {
+                              pageInfo: { hasNextPage: false },
+                              nodes: [
+                                {
+                                  id: "PRRC_1",
+                                  body: "First page thread",
+                                  createdAt: "2026-08-31T10:00:00Z",
+                                  url: "https://github.com/octocat/example-app/pull/12#discussion_r1",
+                                  author: { login: "hubot" },
+                                  reactionGroups: [],
+                                },
+                              ],
+                            },
+                          },
+                        ],
+                      },
+                    },
+                  },
+                },
+              }),
+            ),
+          );
+        });
+
+        const provider = yield* GitHubPullRequestProvider.make();
+        const activity = yield* provider.getChangeRequestActivity({ ...repository, number: 12 });
+        assert.deepStrictEqual(
+          activity.reviewThreads.map((thread) => thread.id),
+          ["RT_1", "RT_2"],
+        );
+        assert.strictEqual(activity.truncated, true);
+      }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect(
+    "merges org teams into reviewer candidates and ignores org-team permission errors",
+    () =>
+      Effect.gen(function* () {
+        mockExecute
+          .mockReturnValueOnce(
+            Effect.succeed(
+              processOutput(
+                JSON.stringify({
+                  data: {
+                    repository: {
+                      assignableUsers: { nodes: [{ login: "hubot", name: "Hubot" }] },
+                      pullRequest: {
+                        author: { login: "octocat" },
+                        reviewRequests: {
+                          nodes: [{ requestedReviewer: { slug: "core", name: "Core" } }],
+                        },
+                      },
+                    },
+                  },
+                }),
+              ),
+            ),
+          )
+          .mockReturnValueOnce(
+            Effect.succeed(
+              processOutput(
+                JSON.stringify({
+                  data: {
+                    repository: {
+                      owner: {
+                        teams: {
+                          nodes: [
+                            { slug: "core", name: "Core", avatarUrl: null },
+                            { slug: "infra", name: "Infra", avatarUrl: null },
+                          ],
+                        },
+                      },
+                    },
+                  },
+                }),
+              ),
+            ),
+          );
+
+        const provider = yield* GitHubPullRequestProvider.make();
+        const result = yield* provider.listReviewerCandidates({ ...repository, number: 12 });
+        assert.deepStrictEqual(
+          result.candidates.map((candidate) => [candidate.id, candidate.kind, candidate.requested]),
+          [
+            ["core", "team", true],
+            ["hubot", "user", false],
+            ["infra", "team", false],
+          ],
+        );
+
+        // Personal repos or restricted tokens fail the org teams query without breaking reviewer listing.
+        mockExecute
+          .mockReturnValueOnce(
+            Effect.succeed(
+              processOutput(
+                JSON.stringify({
+                  data: {
+                    repository: {
+                      assignableUsers: { nodes: [{ login: "hubot", name: "Hubot" }] },
+                      pullRequest: {
+                        author: { login: "octocat" },
+                        reviewRequests: { nodes: [] },
+                      },
+                    },
+                  },
+                }),
+              ),
+            ),
+          )
+          .mockReturnValueOnce(
+            Effect.succeed({
+              ...processOutput(""),
+              exitCode: ChildProcessSpawner.ExitCode(1),
+              stderr: "FORBIDDEN",
+            }),
+          );
+        const fallbackResult = yield* provider.listReviewerCandidates({
+          ...repository,
+          number: 12,
+        });
+        assert.deepStrictEqual(
+          fallbackResult.candidates.map((candidate) => candidate.id),
+          ["hubot"],
+        );
+      }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect(
+    "marks blocked open PRs on a strict base branch with needsBranchUpdate on a cold list",
+    () =>
+      Effect.gen(function* () {
+        mockExecute.mockImplementation((input) => {
+          if (input.args[0] === "pr" && input.args[1] === "list") {
+            return Effect.succeed(
+              processOutput(
+                JSON.stringify([
+                  {
+                    number: 1256,
+                    title: "Stuck behind strict main",
+                    url: "https://github.com/octocat/example-app/pull/1256",
+                    author: { login: "octocat", is_bot: false },
+                    headRefName: "fix/stuck",
+                    headRefOid: "aaa111",
+                    baseRefName: "main",
+                    state: "OPEN",
+                    mergedAt: null,
+                    closedAt: null,
+                    isDraft: false,
+                    additions: 10,
+                    deletions: 2,
+                    createdAt: "2026-08-30T10:00:00Z",
+                    updatedAt: "2026-08-31T10:00:00Z",
+                    mergeable: "MERGEABLE",
+                    mergeStateStatus: "BLOCKED",
+                    reviewDecision: "APPROVED",
+                    reviewRequests: [],
+                    labels: [],
+                    statusCheckRollup: [],
+                    autoMergeRequest: { enabledAt: "2026-08-31T09:00:00Z" },
+                  },
+                ]),
+              ),
+            );
+          }
+          const stdin = String(input.stdin ?? "");
+          if (stdin.includes("branchProtectionRule")) {
+            return Effect.succeed(
+              processOutput(
+                JSON.stringify({
+                  data: {
+                    repository: {
+                      ref: {
+                        branchProtectionRule: {
+                          requiresStrictStatusChecks: true,
+                          requiresConversationResolution: true,
+                          requiredStatusChecks: [],
+                        },
+                        refUpdateRule: null,
+                      },
+                    },
+                  },
+                }),
+              ),
+            );
+          }
+          if (stdin.includes("compare(headRef:")) {
+            return Effect.succeed(
+              processOutput(
+                JSON.stringify({
+                  data: {
+                    repository: {
+                      p0: { baseRef: { compare: { behindBy: 4 } } },
+                    },
+                  },
+                }),
+              ),
+            );
+          }
+          return Effect.succeed(processOutput(JSON.stringify({ data: { nodes: [] } })));
+        });
+
+        const provider = yield* GitHubPullRequestProvider.make();
+        const rows = yield* provider.listChangeRequests({
+          ...repository,
+          state: "open",
+          limit: 20,
+        });
+        assert.strictEqual(rows.length, 1);
+        assert.strictEqual(rows[0]?.mergeGate, "blocked");
+        assert.strictEqual(rows[0]?.needsBranchUpdate, true);
+      }).pipe(Effect.provide(layer)),
   );
 });

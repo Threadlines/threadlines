@@ -42,6 +42,7 @@ import {
 } from "@threadlines/shared/contextSeed";
 import { parseSessionKey } from "@threadlines/shared/threadParticipants";
 import { randomUUIDv4 } from "@threadlines/shared/uuid";
+import { measurePathBytes } from "../../storage/measurePathBytes.ts";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
@@ -1783,6 +1784,26 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
       );
     });
 
+  const measureStoredSession: NonNullable<
+    ProviderAdapterShape<ProviderAdapterError>["measureStoredSession"]
+  > = ({ resumeCursor, protectedCursors }) =>
+    Effect.gen(function* () {
+      const parsed = parseCursorSdkResumeCursor(resumeCursor);
+      if (!parsed || parsed.stateRoot !== instancePaths.sessionsDir) return [];
+      const protectedIds = new Set<string>();
+      for (const cursor of protectedCursors) {
+        const p = parseCursorSdkResumeCursor(cursor);
+        if (p) protectedIds.add(p.agentId);
+      }
+      if (protectedIds.has(parsed.agentId)) return [];
+      for (const ctx of sessions.values()) {
+        if (!ctx.stopped && ctx.agentId === parsed.agentId) return [];
+      }
+      const agentDir = NodePath.join(instancePaths.sessionsDir, encodeURIComponent(parsed.agentId));
+      const measured = yield* Effect.promise(() => measurePathBytes(agentDir));
+      return measured.exists ? [{ path: agentDir, bytes: measured.bytes }] : [];
+    });
+
   const listProcesses: NonNullable<
     ProviderAdapterShape<ProviderAdapterError>["listProcesses"]
   > = () =>
@@ -1805,6 +1826,7 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
     respondToUserInput,
     stopSession,
     deleteStoredSession,
+    measureStoredSession,
     listProcesses,
     listSessions: () => Effect.sync(() => [...sessions.values()].map((ctx) => ctx.session)),
     hasSession: (threadId) =>

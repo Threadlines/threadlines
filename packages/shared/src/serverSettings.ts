@@ -1,12 +1,26 @@
 import {
+  type AgentGitScope,
   type AgentInvitesMode,
   type AgentThreadsMode,
+  type ModelSelection,
+  type NewWorktreeBaseSettings,
+  type ProjectId,
+  type PullRequestAutoFixDefaultMode,
+  SOURCE_CONTROL_PROJECT_OVERRIDE_KEYS,
+  type SourceControlDefaultBranchPushPolicy,
+  type SourceControlDefaultCommitAction,
+  type SourceControlProjectOverride,
+  type SourceControlProjectOverrideKey,
+  type SourceControlProjectOverridePatch,
+  type SourceControlWritingStyleSettings,
+  type WorktreeSubmodulesMode,
   ServerSettings,
   type ServerSettingsPatch,
 } from "@threadlines/contracts";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { deepMerge } from "./Struct.ts";
+import { normalizeAgentGitBlockedScopes } from "./agentGitGuardrails.ts";
 import { fromLenientJson } from "./schemaJson.ts";
 import { createModelSelection } from "./model.ts";
 
@@ -75,6 +89,43 @@ function mergeModelSelectionOptionsById(input: {
   return [...merged.entries()].map(([id, value]) => ({ id, value }));
 }
 
+function mergeSourceControlProjectOverrides(
+  current: ServerSettings["sourceControlProjectOverrides"],
+  patch: NonNullable<ServerSettingsPatch["sourceControlProjectOverrides"]>,
+): ServerSettings["sourceControlProjectOverrides"] {
+  const next: Record<string, SourceControlProjectOverride> = { ...current };
+  for (const [projectId, entryPatch] of Object.entries(patch)) {
+    if (entryPatch === null) {
+      delete next[projectId];
+      continue;
+    }
+    const merged: Record<string, unknown> = { ...next[projectId] };
+    if (entryPatch.clear) {
+      for (const key of entryPatch.clear) {
+        delete merged[key];
+      }
+    }
+    for (const key of SOURCE_CONTROL_PROJECT_OVERRIDE_KEYS) {
+      if (Object.prototype.hasOwnProperty.call(entryPatch, key) && entryPatch[key] !== undefined) {
+        const value = entryPatch[key];
+        merged[key] =
+          key === "agentGitBlockCommitsIn" ||
+          key === "agentGitBlockPushIn" ||
+          key === "agentGitBlockPullRequestsIn" ||
+          key === "agentGitBlockForcePushIn"
+            ? normalizeAgentGitBlockedScopes(value as ReadonlyArray<AgentGitScope>)
+            : value;
+      }
+    }
+    if (Object.keys(merged).length === 0) {
+      delete next[projectId];
+    } else {
+      next[projectId] = merged as SourceControlProjectOverride;
+    }
+  }
+  return next as ServerSettings["sourceControlProjectOverrides"];
+}
+
 /**
  * Applies a server settings patch while treating textGenerationModelSelection as
  * replace-on-provider/model updates. This prevents stale nested options from
@@ -94,11 +145,16 @@ export function applyServerSettingsPatch(
     newThreadModelSelection,
     newThreadRoomAgents,
     sourceControlReviewModelSelection,
+    sourceControlProjectOverrides: projectOverridesPatch,
+    agentGitBlockCommitsIn,
+    agentGitBlockPushIn,
+    agentGitBlockPullRequestsIn,
+    agentGitBlockForcePushIn,
     ...patchForMerge
   } = patch;
   const next = deepMerge(current, patchForMerge);
   // Whole values: merging would keep an old default's options in a new one,
-  // and turns a list into an object.
+  // and blocked scope arrays are deduplicated and canonically ordered.
   let nextWithReplacements = {
     ...next,
     ...(patch.providerInstances !== undefined
@@ -111,6 +167,28 @@ export function applyServerSettingsPatch(
     ...(newThreadRoomAgents !== undefined ? { newThreadRoomAgents } : {}),
     ...(sourceControlReviewModelSelection !== undefined
       ? { sourceControlReviewModelSelection }
+      : {}),
+    ...(agentGitBlockCommitsIn !== undefined
+      ? { agentGitBlockCommitsIn: normalizeAgentGitBlockedScopes(agentGitBlockCommitsIn) }
+      : {}),
+    ...(agentGitBlockPushIn !== undefined
+      ? { agentGitBlockPushIn: normalizeAgentGitBlockedScopes(agentGitBlockPushIn) }
+      : {}),
+    ...(agentGitBlockPullRequestsIn !== undefined
+      ? {
+          agentGitBlockPullRequestsIn: normalizeAgentGitBlockedScopes(agentGitBlockPullRequestsIn),
+        }
+      : {}),
+    ...(agentGitBlockForcePushIn !== undefined
+      ? { agentGitBlockForcePushIn: normalizeAgentGitBlockedScopes(agentGitBlockForcePushIn) }
+      : {}),
+    ...(projectOverridesPatch !== undefined
+      ? {
+          sourceControlProjectOverrides: mergeSourceControlProjectOverrides(
+            current.sourceControlProjectOverrides,
+            projectOverridesPatch,
+          ),
+        }
       : {}),
   };
 
@@ -220,3 +298,155 @@ export const agentThreadsMode = (
 export const agentThreadsShareWorktrees = (
   settings: Pick<Partial<ServerSettings>, "agentThreadsShareWorktrees"> | null | undefined,
 ): boolean => settings?.agentThreadsShareWorktrees === true;
+
+/** Effective repo-specific Source Control settings after applying any project override. */
+export interface EffectiveSourceControlSettings {
+  readonly defaultCommitAction: SourceControlDefaultCommitAction;
+  readonly defaultBranchPushPolicy: SourceControlDefaultBranchPushPolicy;
+  readonly branchPrefix: string;
+  readonly autoNameWorktreeBranches: boolean;
+  readonly newWorktreeBase: NewWorktreeBaseSettings;
+  readonly worktreeSubmodules: WorktreeSubmodulesMode;
+  readonly reviewModelSelection: ModelSelection | null;
+  readonly pullRequestAutoFixDefault: PullRequestAutoFixDefaultMode;
+  readonly pullRequestAutoFixMaxRounds: number;
+  readonly removeAgentCreditsOnMerge: boolean;
+  readonly writingStyle: SourceControlWritingStyleSettings;
+  readonly writerModelSelection: ModelSelection | null;
+  readonly agentGitBlockCommitsIn: ReadonlyArray<AgentGitScope>;
+  readonly agentGitBlockPushIn: ReadonlyArray<AgentGitScope>;
+  readonly agentGitBlockPullRequestsIn: ReadonlyArray<AgentGitScope>;
+  readonly agentGitBlockForcePushIn: ReadonlyArray<AgentGitScope>;
+  readonly agentGitBlockAiTrailers: boolean;
+}
+
+export function getSourceControlProjectOverride(
+  settings: Partial<Pick<ServerSettings, "sourceControlProjectOverrides">> | null | undefined,
+  projectId: ProjectId | null | undefined,
+): SourceControlProjectOverride | undefined {
+  if (!settings || !projectId) {
+    return undefined;
+  }
+  return settings.sourceControlProjectOverrides?.[projectId];
+}
+
+export function isSourceControlProjectOverrideFieldSet(
+  override: SourceControlProjectOverride | undefined,
+  key: SourceControlProjectOverrideKey,
+): boolean {
+  return (
+    override !== undefined &&
+    Object.prototype.hasOwnProperty.call(override, key) &&
+    override[key] !== undefined
+  );
+}
+
+export function countSourceControlProjectOverrides(
+  override: SourceControlProjectOverride | undefined,
+): number {
+  if (!override) {
+    return 0;
+  }
+  let count = 0;
+  for (const key of SOURCE_CONTROL_PROJECT_OVERRIDE_KEYS) {
+    if (isSourceControlProjectOverrideFieldSet(override, key)) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+export function resolveEffectiveSourceControlSettings(
+  settings: Pick<
+    ServerSettings,
+    | "sourceControlDefaultCommitAction"
+    | "sourceControlDefaultBranchPushPolicy"
+    | "sourceControlBranchPrefix"
+    | "sourceControlAutoNameWorktreeBranches"
+    | "newWorktreeBase"
+    | "worktreeSubmodules"
+    | "sourceControlReviewModelSelection"
+    | "pullRequestAutoFixDefault"
+    | "pullRequestAutoFixMaxRounds"
+    | "removeAgentCreditsOnMerge"
+    | "sourceControlWritingStyle"
+    | "sourceControlWriterModelSelection"
+    | "agentGitBlockCommitsIn"
+    | "agentGitBlockPushIn"
+    | "agentGitBlockPullRequestsIn"
+    | "agentGitBlockForcePushIn"
+    | "agentGitBlockAiTrailers"
+    | "sourceControlProjectOverrides"
+  >,
+  projectId: ProjectId | null | undefined,
+): EffectiveSourceControlSettings {
+  const override = getSourceControlProjectOverride(settings, projectId);
+  return {
+    defaultCommitAction: override?.defaultCommitAction ?? settings.sourceControlDefaultCommitAction,
+    defaultBranchPushPolicy:
+      override?.defaultBranchPushPolicy ?? settings.sourceControlDefaultBranchPushPolicy,
+    branchPrefix: override?.branchPrefix ?? settings.sourceControlBranchPrefix,
+    autoNameWorktreeBranches:
+      override?.autoNameWorktreeBranches ?? settings.sourceControlAutoNameWorktreeBranches,
+    newWorktreeBase: override?.newWorktreeBase ?? settings.newWorktreeBase,
+    worktreeSubmodules: override?.worktreeSubmodules ?? settings.worktreeSubmodules,
+    reviewModelSelection:
+      override && isSourceControlProjectOverrideFieldSet(override, "reviewModelSelection")
+        ? (override.reviewModelSelection ?? null)
+        : settings.sourceControlReviewModelSelection,
+    pullRequestAutoFixDefault:
+      override?.pullRequestAutoFixDefault ?? settings.pullRequestAutoFixDefault,
+    pullRequestAutoFixMaxRounds:
+      override?.pullRequestAutoFixMaxRounds ?? settings.pullRequestAutoFixMaxRounds,
+    removeAgentCreditsOnMerge:
+      override?.removeAgentCreditsOnMerge ?? settings.removeAgentCreditsOnMerge,
+    writingStyle: {
+      mode: override?.writingStyle?.mode ?? settings.sourceControlWritingStyle.mode,
+      customInstructions:
+        override?.writingStyle !== undefined
+          ? override.writingStyle.customInstructions
+          : settings.sourceControlWritingStyle.customInstructions,
+      followPrTemplates:
+        override?.followPrTemplates ?? settings.sourceControlWritingStyle.followPrTemplates,
+    },
+    writerModelSelection:
+      override && isSourceControlProjectOverrideFieldSet(override, "writerModelSelection")
+        ? (override.writerModelSelection ?? null)
+        : settings.sourceControlWriterModelSelection,
+    agentGitBlockCommitsIn: normalizeAgentGitBlockedScopes(
+      override && isSourceControlProjectOverrideFieldSet(override, "agentGitBlockCommitsIn")
+        ? override.agentGitBlockCommitsIn
+        : settings.agentGitBlockCommitsIn,
+    ),
+    agentGitBlockPushIn: normalizeAgentGitBlockedScopes(
+      override && isSourceControlProjectOverrideFieldSet(override, "agentGitBlockPushIn")
+        ? override.agentGitBlockPushIn
+        : settings.agentGitBlockPushIn,
+    ),
+    agentGitBlockPullRequestsIn: normalizeAgentGitBlockedScopes(
+      override && isSourceControlProjectOverrideFieldSet(override, "agentGitBlockPullRequestsIn")
+        ? override.agentGitBlockPullRequestsIn
+        : settings.agentGitBlockPullRequestsIn,
+    ),
+    agentGitBlockForcePushIn: normalizeAgentGitBlockedScopes(
+      override && isSourceControlProjectOverrideFieldSet(override, "agentGitBlockForcePushIn")
+        ? override.agentGitBlockForcePushIn
+        : settings.agentGitBlockForcePushIn,
+    ),
+    agentGitBlockAiTrailers:
+      override && isSourceControlProjectOverrideFieldSet(override, "agentGitBlockAiTrailers")
+        ? override.agentGitBlockAiTrailers === true
+        : settings.agentGitBlockAiTrailers,
+  };
+}
+
+export function buildSourceControlProjectOverridePatch(
+  projectId: ProjectId,
+  patch: SourceControlProjectOverridePatch | null,
+): Pick<ServerSettingsPatch, "sourceControlProjectOverrides"> {
+  return {
+    sourceControlProjectOverrides: {
+      [projectId]: patch,
+    },
+  };
+}

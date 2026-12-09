@@ -70,6 +70,42 @@ describe("room_diff", () => {
         expect(stat.output).toContain("notes.txt");
         const log = yield* roomGit.view({ cwd: checkout.repo, view: "log" });
         expect(log.output).toContain("    first");
+        const pickaxe = yield* roomGit.view({ cwd: checkout.repo, view: "log", search: "second" });
+        expect(pickaxe.output).toContain("    second");
+        expect(pickaxe.output).not.toContain("    first");
+        const regexLog = yield* roomGit.view({
+          cwd: checkout.repo,
+          view: "log",
+          search: "^sec.*d$",
+          regex: true,
+        });
+        expect(regexLog.output).toContain("    second");
+        expect(regexLog.output).not.toContain("    first");
+        const blamed = yield* roomGit.view({
+          cwd: checkout.repo,
+          view: "blame",
+          path: "notes.txt",
+        });
+        expect(blamed.head).toMatch(/^[0-9a-f]{40}$/);
+        expect(blamed.output).toContain("1) first");
+        expect(blamed.output).toContain("2) second");
+        const blamedLine = yield* roomGit.view({
+          cwd: checkout.repo,
+          view: "blame",
+          path: "notes.txt",
+          startLine: 2,
+          endLine: 2,
+        });
+        expect(blamedLine.output).not.toContain("1) first");
+        expect(blamedLine.output).toContain("2) second");
+        const blamedOlder = yield* roomGit.view({
+          cwd: checkout.repo,
+          view: "blame",
+          base: "HEAD~1",
+          path: "notes.txt",
+        });
+        expect(blamedOlder.output).toContain("1) first");
+        expect(blamedOlder.output).not.toContain("second");
         const status = yield* roomGit.view({ cwd: checkout.repo, view: "status" });
         expect(status.output).toContain("?? fresh.ts");
         const pending = yield* roomGit.view({ cwd: checkout.repo, view: "diff_stat" });
@@ -84,6 +120,66 @@ describe("room_diff", () => {
       }),
     );
 
+    it.effect("searches log literally even for option-like queries and scopes blame ranges", () =>
+      Effect.gen(function* () {
+        const checkout = hostileCheckout();
+        const roomGit = makeRoomGit(yield* GitVcsDriver.GitVcsDriver);
+        const written = path.join(checkout.root, "log-search-written");
+        const optionLike = `--output=${written}`;
+        fs.writeFileSync(
+          path.join(checkout.repo, "flags.ts"),
+          `export const flag = "${optionLike}";\n`,
+        );
+        git(checkout.repo, "add", "flags.ts");
+        git(checkout.repo, "commit", "-q", "-m", "add flag literal");
+
+        const found = yield* roomGit.view({
+          cwd: checkout.repo,
+          view: "log",
+          search: optionLike,
+          path: "flags.ts",
+        });
+        expect(found.output).toContain("    add flag literal");
+        expect(fs.existsSync(written)).toBe(false);
+
+        const missed = yield* roomGit.view({
+          cwd: checkout.repo,
+          view: "log",
+          search: "no-such-symbol-anywhere",
+        });
+        expect(missed.output).toBe("(nothing)");
+
+        const fromStart = yield* roomGit.view({
+          cwd: checkout.repo,
+          view: "blame",
+          path: "notes.txt",
+          startLine: 2,
+        });
+        expect(fromStart.output).not.toContain("1) first");
+        expect(fromStart.output).toContain("2) second");
+
+        const toEnd = yield* roomGit.view({
+          cwd: checkout.repo,
+          view: "blame",
+          path: "notes.txt",
+          endLine: 1,
+        });
+        expect(toEnd.output).toContain("1) first");
+        expect(toEnd.output).not.toContain("2) second");
+
+        const badRegex = yield* roomGit
+          .view({ cwd: checkout.repo, view: "log", search: "[unclosed", regex: true })
+          .pipe(
+            Effect.map(() => "ran"),
+            Effect.catch((error) => Effect.succeed(error.outcome)),
+          );
+        expect(badRegex).toBe("failed");
+
+        expect(fs.existsSync(checkout.markers.textconv)).toBe(false);
+        expect(fs.existsSync(checkout.markers.external)).toBe(false);
+      }),
+    );
+
     it.effect("never lets a revision or path act as an option or leave the checkout", () =>
       Effect.gen(function* () {
         const checkout = hostileCheckout();
@@ -92,6 +188,18 @@ describe("room_diff", () => {
         const attempts = [
           { view: "diff" as const, base: `--output=${written}` },
           { view: "show" as const, base: `--output=${written}` },
+          { view: "blame" as const, base: `--output=${written}`, path: "notes.txt" },
+          { view: "blame" as const },
+          { view: "blame" as const, path: "../outside" },
+          { view: "blame" as const, path: "notes.txt", startLine: 0 },
+          { view: "blame" as const, path: "notes.txt", startLine: 1.5 },
+          { view: "blame" as const, path: "notes.txt", startLine: 3, endLine: 2 },
+          { view: "diff" as const, startLine: 1, endLine: 2 },
+          { view: "diff" as const, search: "first" },
+          { view: "blame" as const, path: "notes.txt", search: "first" },
+          { view: "log" as const, regex: true },
+          { view: "log" as const, search: "" },
+          { view: "log" as const, search: "bad\nline" },
           { view: "log" as const, base: "HEAD --output=x" },
           { view: "show" as const, base: "no-such-branch" },
           { view: "status" as const, path: "../outside" },

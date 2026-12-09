@@ -52,6 +52,11 @@ import {
 import { placeMarkdownLink } from "@threadlines/shared/appPlaces";
 import { areFilesystemPathsEqual } from "@threadlines/shared/path";
 import { saferRuntimeMode } from "@threadlines/shared/runtimeMode";
+import {
+  canonicalHostFromUrl,
+  parseChangeRequestUrl,
+  pullRequestIdentityKey,
+} from "@threadlines/shared/sourceControl";
 import { resolveMainParticipantId } from "@threadlines/shared/threadParticipants";
 import {
   type ChildRequestRefusal,
@@ -1575,19 +1580,39 @@ export function makeThreadToolHandlers(deps: ThreadToolDeps) {
             })
         ).pipe(
           Effect.map((known) => {
-            const byUrl = new Map<string, KnownPullRequest>(
+            const linkDedupKey = (url: string): string => {
+              const urlHost = canonicalHostFromUrl(url);
+              const parsed = parseChangeRequestUrl(
+                url,
+                urlHost !== null ? { allowedHosts: new Set([urlHost]) } : undefined,
+              );
+              if (parsed !== null) {
+                const key = pullRequestIdentityKey({
+                  url,
+                  host: parsed.host,
+                  repository: parsed.repository,
+                  number: parsed.number,
+                });
+                if (key !== null) {
+                  return key;
+                }
+              }
+              return url.trim().replace(/\/+$/u, "").toLowerCase();
+            };
+            const byKey = new Map<string, KnownPullRequest>(
               known.map((entry) => [
-                entry.url,
+                linkDedupKey(entry.url),
                 { number: entry.number, url: entry.url, state: entry.state },
               ]),
             );
             // One its agent opened that nobody has read yet: no state to say.
             for (const linked of shell.linkedPullRequests) {
-              if (!byUrl.has(linked.url)) {
-                byUrl.set(linked.url, { number: linked.number, url: linked.url });
+              const key = linkDedupKey(linked.url);
+              if (!byKey.has(key)) {
+                byKey.set(key, { number: linked.number, url: linked.url });
               }
             }
-            return [...byUrl.values()];
+            return [...byKey.values()];
           }),
         );
       const summaries = yield* Effect.forEach(listed, (shell) =>

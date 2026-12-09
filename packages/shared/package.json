@@ -79,6 +79,10 @@
       "types": "./src/agentPages.ts",
       "import": "./src/agentPages.ts"
     },
+    "./agentGitGuardrails": {
+      "types": "./src/agentGitGuardrails.ts",
+      "import": "./src/agentGitGuardrails.ts"
+    },
     "./themeGlassLevel": {
       "types": "./src/themes/glassLevel.ts",
       "import": "./src/themes/glassLevel.ts"
@@ -174,6 +178,10 @@
     "./reportIssue": {
       "types": "./src/reportIssue.ts",
       "import": "./src/reportIssue.ts"
+    },
+    "./githubStarState": {
+      "types": "./src/githubStarState.ts",
+      "import": "./src/githubStarState.ts"
     },
     "./appThreadLinks": {
       "types": "./src/appThreadLinks.ts",

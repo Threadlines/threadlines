@@ -156,6 +156,11 @@ const rpcClientMock = {
     updateComment: vi.fn(),
     setState: vi.fn(),
     setReaction: vi.fn(),
+    subscribeSeen: vi.fn(() => () => {}),
+    updateSeen: vi.fn(),
+    jiraStatus: vi.fn(),
+    jiraSaveCredentials: vi.fn(),
+    jiraClearCredentials: vi.fn(),
   },
   server: {
     getConfig: vi.fn(),
@@ -559,6 +564,8 @@ describe("wsApi", () => {
       themeMotion: "live" as const,
       themeSameEverywhere: true,
       timestampFormat: "24-hour" as const,
+      githubStarPromptStatus: "pending" as const,
+      githubStarProgress: { days: [], turnKeys: [] },
     };
     const getClientSettings = vi.fn().mockResolvedValue({
       ...clientSettings,
@@ -968,6 +975,8 @@ describe("wsApi", () => {
       themeMotion: "live" as const,
       themeSameEverywhere: true,
       timestampFormat: "24-hour" as const,
+      githubStarPromptStatus: "pending" as const,
+      githubStarProgress: { days: [], turnKeys: [] },
     };
 
     await expect(api.persistence.updateClientSettings(clientSettings)).resolves.toEqual(

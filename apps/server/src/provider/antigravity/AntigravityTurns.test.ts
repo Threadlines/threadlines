@@ -48,15 +48,21 @@ const mockAgentPath = path.join(
 const isWindows = process.platform === "win32";
 
 /** An `agy` stand-in playing `scenario`: the mock behind a wrapper the descriptor launches. */
-async function makeAgyMock(scenario: string) {
+async function makeAgyMock(scenario: string, options?: { readonly agentVersion?: string }) {
   const dir = await mkdtemp(path.join(os.tmpdir(), "agy-acp-mock-"));
   const log = path.join(dir, "frames.jsonl");
   const wrapper = path.join(dir, isWindows ? "agy.cmd" : "agy");
+  const versionLineWin = options?.agentVersion
+    ? `set "AGYMOCK_VERSION=${options.agentVersion}"\r\n`
+    : "";
+  const versionLineUnix = options?.agentVersion
+    ? `export AGYMOCK_VERSION=${JSON.stringify(options.agentVersion)}\n`
+    : "";
   await writeFile(
     wrapper,
     isWindows
-      ? `@echo off\r\nset "AGYMOCK_SCENARIO=${scenario}"\r\nset "AGYMOCK_LOG=${log}"\r\n"${process.execPath}" "${mockAgentPath}" %*\r\n`
-      : `#!/bin/sh\nexport AGYMOCK_SCENARIO=${JSON.stringify(scenario)}\nexport AGYMOCK_LOG=${JSON.stringify(log)}\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(mockAgentPath)} "$@"\n`,
+      ? `@echo off\r\nset "AGYMOCK_SCENARIO=${scenario}"\r\nset "AGYMOCK_LOG=${log}"\r\n${versionLineWin}"${process.execPath}" "${mockAgentPath}" %*\r\n`
+      : `#!/bin/sh\nexport AGYMOCK_SCENARIO=${JSON.stringify(scenario)}\nexport AGYMOCK_LOG=${JSON.stringify(log)}\n${versionLineUnix}exec ${JSON.stringify(process.execPath)} ${JSON.stringify(mockAgentPath)} "$@"\n`,
     "utf8",
   );
   await chmod(wrapper, 0o755);
@@ -89,10 +95,16 @@ const startAgy = (
     readonly roomTools?: boolean;
     /** The thread's workspace, in place of the server's folder: `"mock"` is the mock's own folder, which holds the profile. */
     readonly cwd?: "mock";
+    readonly agentVersion?: string;
   },
 ) =>
   Effect.gen(function* () {
-    const mock = yield* Effect.promise(() => makeAgyMock(scenario));
+    const mock = yield* Effect.promise(() =>
+      makeAgyMock(
+        scenario,
+        startOverrides?.agentVersion ? { agentVersion: startOverrides.agentVersion } : undefined,
+      ),
+    );
     const baseDescriptor = makeAntigravityDescriptor({
       paths: { profileDir: path.join(mock.dir, "profile"), tempRoot: path.join(mock.dir, "tmp") },
       runtime: undefined,
@@ -118,6 +130,9 @@ const startAgy = (
                   ...resolved.env,
                   AGYMOCK_SCENARIO: scenario,
                   AGYMOCK_LOG: mock.log,
+                  ...(startOverrides?.agentVersion
+                    ? { AGYMOCK_VERSION: startOverrides.agentVersion }
+                    : {}),
                 },
               };
             }),
@@ -2179,6 +2194,269 @@ describe("Antigravity tool rows and attachments", () => {
       }).pipe(Effect.scoped, Effect.provide(testServices)),
   );
 
+  it.live(
+    "surfaces autoReview escalation metadata, blocks session/implicit bypasses on strict triggers, and preserves auto-approved metadata",
+    () =>
+      Effect.gen(function* () {
+        const agy = yield* startAgy("auto-review", undefined, "auto", undefined, undefined, {
+          roomTools: true,
+        });
+        yield* agy.adapter.sendTurn({ threadId: agy.threadId, input: "go", attachments: [] });
+
+        // 1. Ordinary default_grant card shows reason and still offers acceptForSession.
+        yield* agy.waitFor((events) => opened(events).length === 1);
+        const ghViewCard = opened(agy.events)[0]!;
+        expect(ghViewCard.payload).toMatchObject({
+          detail: "gh pr view 201 --json state",
+          reason: "Not auto-approved in Auto mode.",
+          availableDecisions: ["cancel", "decline", "acceptForSession", "accept"],
+        });
+        expect(ghViewCard.payload.defaultToNo).toBeUndefined();
+        yield* agy.adapter.respondToRequest(
+          agy.threadId,
+          ApprovalRequestId.make(String(ghViewCard.requestId)),
+          "acceptForSession",
+        );
+
+        // 2. Matching command with default_grant auto-approves; matching command with force_ask_hook still asks.
+        yield* agy.waitFor((events) => opened(events).length === 2);
+        const hookCard = opened(agy.events)[1]!;
+        expect(hookCard.payload).toMatchObject({
+          detail: "gh pr view 203 --json state",
+          reason: "Required by a force_ask hook: confirm-sensitive-pr.",
+          defaultToNo: true,
+          availableDecisions: ["cancel", "decline", "accept"],
+        });
+        yield* agy.adapter.respondToRequest(
+          agy.threadId,
+          ApprovalRequestId.make(String(hookCard.requestId)),
+          "accept",
+        );
+
+        // 3. Concurrent browser_snapshot pair: granting the ordinary one must not auto-resolve the secure_mode card.
+        yield* agy.waitFor((events) => opened(events).length === 4);
+        const concurrentCards = opened(agy.events).slice(2, 4);
+        const plainSnapCard = concurrentCards.find((card) => card.payload.defaultToNo !== true)!;
+        const secureSnapCard = concurrentCards.find((card) => card.payload.defaultToNo === true)!;
+        expect(plainSnapCard.payload).toMatchObject({
+          reason: "Not auto-approved in Auto mode.",
+          availableDecisions: ["cancel", "decline", "acceptForSession", "accept"],
+        });
+        expect(secureSnapCard.payload).toMatchObject({
+          reason: "Required by Secure mode: Protected page.",
+          defaultToNo: true,
+          availableDecisions: ["cancel", "decline", "accept"],
+        });
+        yield* agy.adapter.respondToRequest(
+          agy.threadId,
+          ApprovalRequestId.make(String(plainSnapCard.requestId)),
+          "acceptForSession",
+        );
+        // The secure_mode card must still be awaiting an explicit response, not auto-resolved by grantIfCovered.
+        yield* Effect.sleep("50 millis");
+        expect(
+          agy.events.some(
+            (event) =>
+              event.type === "request.resolved" &&
+              String(event.requestId) === String(secureSnapCard.requestId),
+          ),
+        ).toBe(false);
+        yield* agy.adapter.respondToRequest(
+          agy.threadId,
+          ApprovalRequestId.make(String(secureSnapCard.requestId)),
+          "accept",
+        );
+
+        // 4. Pre-approved room_agents with default_grant auto-approves; effective_grant opens a card.
+        yield* agy.waitFor((events) => opened(events).length === 5);
+        const roomRuleCard = opened(agy.events)[4]!;
+        expect(roomRuleCard.payload).toMatchObject({
+          reason: "Matched a permission rule: ask: room_agents.",
+          defaultToNo: true,
+          availableDecisions: ["cancel", "decline", "accept"],
+        });
+        yield* agy.adapter.respondToRequest(
+          agy.threadId,
+          ApprovalRequestId.make(String(roomRuleCard.requestId)),
+          "accept",
+        );
+
+        // 5. Cross-project escalation strips agent-offered allow_always and refuses sending it even if requested.
+        yield* agy.waitFor((events) => opened(events).length === 6);
+        const crossProjectCard = opened(agy.events)[5]!;
+        expect(crossProjectCard.payload).toMatchObject({
+          detail: "/Users/me/.ssh/config",
+          reason: "Targets a path outside this project: /Users/me/.ssh/config.",
+          defaultToNo: true,
+          availableDecisions: ["cancel", "decline", "accept"],
+        });
+        // Even if a stale caller sends acceptForSession, adapter must fall back to allow_once, never allow_always.
+        yield* agy.adapter.respondToRequest(
+          agy.threadId,
+          ApprovalRequestId.make(String(crossProjectCard.requestId)),
+          "acceptForSession",
+        );
+
+        yield* agy.waitFor((events) => completedTurns(events).length === 1);
+
+        // Auto-approved tool call kept its autoReview record on completion.
+        const autoApprovedCompleted = agy.events.find(
+          (event) =>
+            event.type === "item.completed" && String(event.itemId) === "call_auto_approved",
+        );
+        expect(autoApprovedCompleted?.type).toBe("item.completed");
+        if (autoApprovedCompleted?.type === "item.completed") {
+          expect(autoApprovedCompleted.payload.data).toMatchObject({
+            autoReview: { decision: "approved", mode: "auto" },
+          });
+        }
+
+        // 6. Turn 2 in Plan mode: cross_project_isolation still auto-approves plan.md; force_ask_hook asks.
+        yield* agy.adapter.sendTurn({
+          threadId: agy.threadId,
+          input: "plan it",
+          attachments: [],
+          interactionMode: "plan",
+        });
+        yield* agy.waitFor((events) => opened(events).length === 7);
+        const planHookCard = opened(agy.events)[6]!;
+        expect(planHookCard.payload).toMatchObject({
+          reason: "Required by a force_ask hook: review plan write.",
+          defaultToNo: true,
+          availableDecisions: ["cancel", "decline", "accept"],
+        });
+        yield* agy.adapter.respondToRequest(
+          agy.threadId,
+          ApprovalRequestId.make(String(planHookCard.requestId)),
+          "decline",
+        );
+        yield* agy.waitFor((events) => completedTurns(events).length === 2);
+
+        // Declining the hooked plan v2 write keeps v1 (auto-approved) rather than overwriting with v2.
+        const proposedPlan = agy.events.find((event) => event.type === "turn.proposed.completed");
+        expect(proposedPlan?.type).toBe("turn.proposed.completed");
+        if (proposedPlan?.type === "turn.proposed.completed") {
+          expect(proposedPlan.payload.planMarkdown).toBe("# Plan v1");
+        }
+
+        // Every approved wire answer used `allow` (`allow_once`), never `allow_always`.
+        const wireAnswers = answers(yield* agy.frames());
+        expect(wireAnswers).toHaveLength(10);
+        expect(wireAnswers.slice(0, 9)).toEqual(
+          Array.from({ length: 9 }, () => ({
+            outcome: { outcome: "selected", optionId: "allow" },
+          })),
+        );
+        expect(wireAnswers[9]).toEqual({ outcome: { outcome: "selected", optionId: "deny" } });
+      }).pipe(Effect.scoped, Effect.provide(testServices)),
+  );
+
+  it.live(
+    "re-asks an open approval on a metadata-only strict update and refuses allow_always-only strict approvals",
+    () =>
+      Effect.gen(function* () {
+        const agy = yield* startAgy("auto-review-edge-cases", undefined, "auto");
+        yield* agy.adapter.sendTurn({ threadId: agy.threadId, input: "go", attachments: [] });
+
+        // 1. Initial ordinary card opens, then a metadata-only secure_mode tool_call_update
+        // withdraws it and re-opens a strict card alongside the concurrent ordinary card.
+        yield* agy.waitFor((events) => opened(events).length === 3);
+        const [initialCard, card2, card3] = opened(agy.events);
+        expect(initialCard?.payload).toMatchObject({
+          reason: "Not auto-approved in Auto mode.",
+          availableDecisions: ["cancel", "decline", "acceptForSession", "accept"],
+        });
+        const reaskedStrictCard = [card2!, card3!].find(
+          (card) => card.payload.defaultToNo === true,
+        )!;
+        const concurrentPlainCard = [card2!, card3!].find(
+          (card) => card.payload.defaultToNo !== true,
+        )!;
+        expect(reaskedStrictCard.payload).toMatchObject({
+          reason: "Required by Secure mode: Late policy check.",
+          defaultToNo: true,
+          availableDecisions: ["cancel", "decline", "accept"],
+        });
+        // Granting the concurrent ordinary card must NOT resolve the late-escalated strict card.
+        yield* agy.adapter.respondToRequest(
+          agy.threadId,
+          ApprovalRequestId.make(String(concurrentPlainCard.requestId)),
+          "acceptForSession",
+        );
+        yield* Effect.sleep("50 millis");
+        expect(
+          agy.events.some(
+            (event) =>
+              event.type === "request.resolved" &&
+              String(event.requestId) === String(reaskedStrictCard.requestId),
+          ),
+        ).toBe(false);
+        yield* agy.adapter.respondToRequest(
+          agy.threadId,
+          ApprovalRequestId.make(String(reaskedStrictCard.requestId)),
+          "accept",
+        );
+
+        // 2. Strict escalation with only allow_always + reject_once exposes only cancel/decline
+        // and cancels a stale acceptForSession response rather than sending allow_always.
+        yield* agy.waitFor((events) => opened(events).length === 4);
+        const alwaysWithDenyCard = opened(agy.events)[3]!;
+        expect(alwaysWithDenyCard.payload).toMatchObject({
+          reason: "Required by Secure mode: No one-off option.",
+          defaultToNo: true,
+          availableDecisions: ["cancel", "decline"],
+        });
+        yield* agy.adapter.respondToRequest(
+          agy.threadId,
+          ApprovalRequestId.make(String(alwaysWithDenyCard.requestId)),
+          "acceptForSession",
+        );
+
+        // 3. Strict escalation with only allow_always exposes only cancel and cancels stale grants.
+        yield* agy.waitFor((events) => opened(events).length === 5);
+        const alwaysOnlyCard = opened(agy.events)[4]!;
+        expect(alwaysOnlyCard.payload).toMatchObject({
+          reason: "Required by a force_ask hook: Always-only option.",
+          defaultToNo: true,
+          availableDecisions: ["cancel"],
+        });
+        yield* agy.adapter.respondToRequest(
+          agy.threadId,
+          ApprovalRequestId.make(String(alwaysOnlyCard.requestId)),
+          "acceptForSession",
+        );
+
+        yield* agy.waitFor((events) => completedTurns(events).length === 1);
+
+        const wireAnswers = answers(yield* agy.frames());
+        expect(wireAnswers).toEqual([
+          { outcome: { outcome: "selected", optionId: "allow" } },
+          { outcome: { outcome: "selected", optionId: "allow" } },
+          { outcome: { outcome: "cancelled" } },
+          { outcome: { outcome: "cancelled" } },
+        ]);
+      }).pipe(Effect.scoped, Effect.provide(testServices)),
+  );
+
+  it.live("keeps proposed plan markdown when full-access approves a hooked plan write", () =>
+    Effect.gen(function* () {
+      const agy = yield* startAgy("auto-review-full-access-plan", undefined, "full-access");
+      yield* agy.adapter.sendTurn({
+        threadId: agy.threadId,
+        input: "plan it",
+        attachments: [],
+        interactionMode: "plan",
+      });
+      yield* agy.waitFor((events) => completedTurns(events).length === 1);
+      expect(opened(agy.events)).toHaveLength(0);
+      const proposedPlan = agy.events.find((event) => event.type === "turn.proposed.completed");
+      expect(proposedPlan?.type).toBe("turn.proposed.completed");
+      if (proposedPlan?.type === "turn.proposed.completed") {
+        expect(proposedPlan.payload.planMarkdown).toBe("# Plan full-access");
+      }
+    }).pipe(Effect.scoped, Effect.provide(testServices)),
+  );
+
   const opened = (events: ReadonlyArray<ProviderRuntimeEvent>) =>
     events.filter((event) => event.type === "request.opened") as ReadonlyArray<
       Extract<ProviderRuntimeEvent, { type: "request.opened" }>
@@ -2439,12 +2717,13 @@ describe("Antigravity tool rows and attachments", () => {
   );
 
   it.live(
-    "sends images and audio inline, PDFs as links, text files as text, the rest as paths",
+    "sends images and audio inline, embeds videos, PDFs, and text on 1.5.27+, and falls back on 1.5.26",
     () =>
       Effect.gen(function* () {
         const config = yield* ServerConfig;
         const attachments: ReadonlyArray<ChatAttachment> = [
           { type: "image", id: "img-1", name: "shot.png", mimeType: "image/png", sizeBytes: 4 },
+          { type: "image", id: "gif-1", name: "anim.gif", mimeType: "image/gif", sizeBytes: 6 },
           {
             type: "file",
             kind: "pdf",
@@ -2480,6 +2759,14 @@ describe("Antigravity tool rows and attachments", () => {
           {
             type: "file",
             kind: "other",
+            id: "vid-1",
+            name: "demo.mp4",
+            mimeType: "video/mp4",
+            sizeBytes: 8,
+          },
+          {
+            type: "file",
+            kind: "other",
             id: "xls-1",
             name: "budget.xlsx",
             mimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -2488,11 +2775,13 @@ describe("Antigravity tool rows and attachments", () => {
         ];
         const bytes: Record<string, Uint8Array> = {
           "img-1": Uint8Array.from([0x89, 0x50, 0x4e, 0x47]),
+          "gif-1": new TextEncoder().encode("GIF89a"),
           "pdf-1": new TextEncoder().encode("%PDF-1.7\n"),
           "txt-1": new TextEncoder().encode("hello"),
           // "hi!" in UTF-16LE with its byte order mark.
           "u16-1": Uint8Array.from([0xff, 0xfe, 0x68, 0x00, 0x69, 0x00, 0x21, 0x00]),
           "aud-1": Uint8Array.from([1, 2, 3]),
+          "vid-1": Uint8Array.from([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70]),
           "xls-1": Uint8Array.from([0x50, 0x4b]),
         };
         for (const attachment of attachments) {
@@ -2515,21 +2804,64 @@ describe("Antigravity tool rows and attachments", () => {
         expect(blocks.map((block) => block.type)).toEqual([
           "text",
           "image",
-          "resource_link",
+          "image",
+          "resource",
           "resource",
           "resource",
           "audio",
+          "resource",
           "text",
         ]);
         expect(blocks[1]).toMatchObject({ mimeType: "image/png", data: "iVBORw==" });
-        expect(blocks[2]).toMatchObject({ name: "spec.pdf", mimeType: "application/pdf" });
-        expect(String(blocks[2]!.uri).startsWith("file://")).toBe(true);
-        expect(blocks[3]).toMatchObject({ resource: { mimeType: "text/plain", text: "hello" } });
+        expect(blocks[2]).toMatchObject({
+          mimeType: "image/gif",
+          data: Buffer.from("GIF89a").toString("base64"),
+        });
+        expect(blocks[3]).toMatchObject({
+          resource: {
+            mimeType: "application/pdf",
+            blob: Buffer.from("%PDF-1.7\n").toString("base64"),
+          },
+        });
+        expect(String((blocks[3]!.resource as { uri?: unknown }).uri).startsWith("file://")).toBe(
+          true,
+        );
+        expect(blocks[4]).toMatchObject({ resource: { mimeType: "text/plain", text: "hello" } });
         // The charset parameter is dropped; the byte order mark picks UTF-16.
-        expect(blocks[4]).toMatchObject({ resource: { mimeType: "text/plain", text: "hi!" } });
-        expect(blocks[5]).toMatchObject({ mimeType: "audio/mpeg", data: "AQID" });
-        expect(blocks[6]).toMatchObject({ type: "text" });
-        expect(String(blocks[6]!.text)).toContain('Attached file "budget.xlsx"');
+        expect(blocks[5]).toMatchObject({ resource: { mimeType: "text/plain", text: "hi!" } });
+        expect(blocks[6]).toMatchObject({ mimeType: "audio/mpeg", data: "AQID" });
+        expect(blocks[7]).toMatchObject({
+          resource: {
+            mimeType: "video/mp4",
+            blob: Buffer.from(bytes["vid-1"]!).toString("base64"),
+          },
+        });
+        expect(blocks[8]).toMatchObject({ type: "text" });
+        expect(String(blocks[8]!.text)).toContain('Attached file "budget.xlsx"');
+
+        // On 1.5.26, PDFs stay resource links and videos stay file path notes.
+        const agy1526 = yield* startAgy("simple", undefined, "full-access", undefined, undefined, {
+          agentVersion: "1.5.26",
+        });
+        yield* agy1526.adapter.sendTurn({
+          threadId: agy1526.threadId,
+          input: "older",
+          attachments: [attachments[2]!, attachments[6]!],
+        });
+        yield* agy1526.waitFor((events) => completedTurns(events).length === 1);
+        const oldPrompt = (yield* agy1526.frames()).find(
+          (frame) => frame.method === "session/prompt",
+        )?.params as { prompt: ReadonlyArray<Record<string, unknown>> };
+        expect(oldPrompt.prompt.map((block) => block.type)).toEqual([
+          "text",
+          "resource_link",
+          "text",
+        ]);
+        expect(oldPrompt.prompt[1]).toMatchObject({
+          name: "spec.pdf",
+          mimeType: "application/pdf",
+        });
+        expect(String(oldPrompt.prompt[2]!.text)).toContain('Attached file "demo.mp4"');
       }).pipe(Effect.scoped, Effect.provide(testServices)),
   );
 

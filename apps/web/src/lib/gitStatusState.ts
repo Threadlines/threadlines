@@ -1,6 +1,9 @@
 import {
   canonicalHostFromUrl,
-  parseAzureDevOpsPullRequestUrlRepository,
+  normalizeSourceControlAuthHost,
+  parseAzureDevOpsPullRequestUrl,
+  parseBitbucketPullRequestUrl,
+  parseGiteaPullRequestUrl,
   parseGitLabMergeRequestUrl,
   parsePullRequestUrl,
 } from "@threadlines/shared/sourceControl";
@@ -418,10 +421,27 @@ export function useGitStatus(target: GitStatusTarget): GitStatusState {
   // computer has heard since about the same pull request, from any read, wins.
   const statusPullRequest = state.data?.pr ?? null;
   const statusProviderKind = state.data?.sourceControlProvider?.kind;
-  const statusHost =
-    statusPullRequest && (statusProviderKind === "github" || statusProviderKind === "gitlab")
-      ? canonicalHostFromUrl(statusPullRequest.url)
-      : null;
+  const statusHost = (() => {
+    if (!statusPullRequest) {
+      return null;
+    }
+    if (statusProviderKind === "gitea") {
+      try {
+        return normalizeSourceControlAuthHost(new URL(statusPullRequest.url).host);
+      } catch {
+        return null;
+      }
+    }
+    if (
+      statusProviderKind === "github" ||
+      statusProviderKind === "gitlab" ||
+      statusProviderKind === "bitbucket" ||
+      statusProviderKind === "azure-devops"
+    ) {
+      return canonicalHostFromUrl(statusPullRequest.url);
+    }
+    return null;
+  })();
   const parsedGitHub = statusPullRequest
     ? parsePullRequestUrl(
         statusPullRequest.url,
@@ -439,20 +459,55 @@ export function useGitStatus(target: GitStatusTarget): GitStatusState {
             : undefined,
         )
       : null;
-  const parsedAzureRepository =
+  const parsedBitbucket =
     statusPullRequest && parsedGitHub === null && parsedGitLab === null
-      ? parseAzureDevOpsPullRequestUrlRepository(statusPullRequest.url)
+      ? parseBitbucketPullRequestUrl(
+          statusPullRequest.url,
+          statusHost && statusProviderKind === "bitbucket"
+            ? { allowedHosts: new Set([statusHost]) }
+            : undefined,
+        )
+      : null;
+  const parsedAzureDevOps =
+    statusPullRequest && parsedGitHub === null && parsedGitLab === null && parsedBitbucket === null
+      ? parseAzureDevOpsPullRequestUrl(
+          statusPullRequest.url,
+          statusHost && statusProviderKind === "azure-devops"
+            ? { allowedHosts: new Set([statusHost]) }
+            : undefined,
+        )
+      : null;
+  const parsedGitea =
+    statusPullRequest &&
+    parsedGitHub === null &&
+    parsedGitLab === null &&
+    parsedBitbucket === null &&
+    parsedAzureDevOps === null
+      ? parseGiteaPullRequestUrl(
+          statusPullRequest.url,
+          statusHost && statusProviderKind === "gitea"
+            ? { allowedHosts: new Set([statusHost]) }
+            : undefined,
+        )
       : null;
   const record = usePullRequestRecord(target.environmentId, {
     url: statusPullRequest?.url,
     host:
       parsedGitHub?.host ??
       parsedGitLab?.host ??
-      (parsedAzureRepository !== null
-        ? "dev.azure.com"
-        : (canonicalHostFromUrl(statusPullRequest?.url) ?? statusHost ?? undefined)),
+      parsedBitbucket?.host ??
+      parsedAzureDevOps?.host ??
+      parsedGitea?.host ??
+      canonicalHostFromUrl(statusPullRequest?.url) ??
+      statusHost ??
+      undefined,
     repository:
-      parsedGitHub?.repository ?? parsedGitLab?.repository ?? parsedAzureRepository ?? undefined,
+      parsedGitHub?.repository ??
+      parsedGitLab?.repository ??
+      parsedBitbucket?.repository ??
+      parsedAzureDevOps?.repository ??
+      parsedGitea?.repository ??
+      undefined,
     number: statusPullRequest?.number ?? 0,
   });
   return useMemo(() => withRecordedStatusPullRequest(state, record), [state, record]);

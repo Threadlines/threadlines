@@ -29,6 +29,7 @@ export * from "./git.ts";
 export * from "./vcs.ts";
 export * from "./sourceControl.ts";
 export * from "./reportProblem.ts";
+export * from "./repositoryStar.ts";
 export * from "./pullRequest.ts";
 export * from "./issue.ts";
 export * from "./workflow.ts";

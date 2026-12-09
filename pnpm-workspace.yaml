@@ -6,8 +6,8 @@ packages:
   - scripts
 
 catalog:
-  "@anthropic-ai/claude-agent-sdk": ^0.3.337
-  "@anthropic-ai/sdk": ^1.14.0
+  "@anthropic-ai/claude-agent-sdk": ^0.3.340
+  "@anthropic-ai/sdk": ^1.17.0
   "@effect/atom-react": 4.1.2
   "@effect/openapi-generator": 4.1.2
   "@effect/platform-bun": 4.1.2
@@ -48,6 +48,10 @@ overrides:
   "@effect/platform-node-shared": "catalog:"
   "@effect/sql-sqlite-bun": "catalog:"
   "@effect/vitest": "catalog:"
+  # Move electron-builder and electron-winstaller off @electron/asar 3 (glob 7.2.3, CVE-2026-144291).
+  # Pair with @electron/universal 3, which uses @electron/asar 4's named ESM exports.
+  "@electron/asar@3": ^4.3.4
+  "@electron/universal@2": ^3.0.6
   # Keep emnapi on 1.x. rolldown's wasm binding pins a 2.0 beta, and pnpm then hands
   # that beta to astro check's wasm runtime next to a 1.x core, which crashes on load.
   # Drop these once emnapi 2.0 is final and the astro checker runs on it.
@@ -60,6 +64,8 @@ overrides:
   cross-spawn@7: 7.1.2
   effect: "catalog:"
   fast-uri: 3.1.9
+  # Keep glob 14 on a release that fixes CVE-2026-144291 / GHSA-c6wh-w8c3-cv3g (fixed in 14.0.6).
+  glob@14: ^14.0.8
   js-yaml@4: 4.3.2
   # Keep remark-math's nested KaTeX on the fixed version used by chat.
   "micromark-extension-math>katex": 0.19.1
@@ -68,12 +74,18 @@ overrides:
   # Pin node-gyp 12 to the version patched below for tar v8 streaming extraction.
   node-gyp@12: 12.4.0
   postcss: 8.5.34
-  sharp: 0.35.5
+  # Move temp@0.9.4 off rimraf 2 (glob 7.2.3, CVE-2026-144291); temp@0.9.4 is patched below for rimraf 6.
+  rimraf@2: ^6.1.4
+  sharp: 0.35.6
   # Move electron-builder and node-gyp off vulnerable tar 7; node-gyp@12.4.0 is patched below for tar 8.
-  tar@7: ^8.1.0
+  tar@7: ^8.1.2
+  # Pin temp 0.9 to the version patched below for rimraf v6.
+  temp@0.9: 0.9.4
   tinypool@2.1.0: 2.1.2
-  undici@7: 7.30.1
+  undici@7: 7.30.2
   undici@8: 8.12.3
+  # Fix Zip Slip sibling-prefix bypass (CVE-2026-59972 / GHSA-2756-j7rr-9464; 0.12.5 ships the path.relative check).
+  unzipper@0.12: ^0.12.5
   ws@8: 8.23.1
   yaml: "catalog:"
   vite@*: "catalog:"
@@ -93,6 +105,8 @@ patchedDependencies:
   brace-expansion@5.0.12: patches/brace-expansion@5.0.12.patch
   # Adapt node-gyp's streaming tar.extract() pipeline call to tar v8's promise + input API.
   node-gyp@12.4.0: patches/node-gyp@12.4.0.patch
+  # Adapt temp's rimraf calls to rimraf v6's named sync and promise APIs.
+  temp@0.9.4: patches/temp@0.9.4.patch
 
 peerDependencyRules:
   allowAny:

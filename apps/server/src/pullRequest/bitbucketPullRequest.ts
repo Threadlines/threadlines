@@ -9,11 +9,13 @@ import {
   type PullRequestActor,
   type PullRequestCheck,
   type PullRequestCheckStatus,
+  type PullRequestChecksState,
   type PullRequestComment,
   type PullRequestCommit,
   type PullRequestMergeability,
   type PullRequestMergeMethod,
   type PullRequestReviewCommentDraft,
+  type PullRequestReviewDecision,
   type PullRequestReviewerCandidate,
   type PullRequestReviewPosition,
   type PullRequestReviewState,
@@ -58,6 +60,20 @@ const BitbucketUserSchema = Schema.Struct({
  */
 const BitbucketBranchSchema = Schema.Struct({
   branch: Schema.Struct({ name: TrimmedNonEmptyString }),
+  commit: Schema.optional(
+    Schema.NullOr(
+      Schema.Struct({
+        hash: Schema.optional(Schema.NullOr(Schema.String)),
+      }),
+    ),
+  ),
+  repository: Schema.optional(
+    Schema.NullOr(
+      Schema.Struct({
+        full_name: Schema.optional(Schema.NullOr(Schema.String)),
+      }),
+    ),
+  ),
 });
 
 const BitbucketPullRequestSchema = Schema.Struct({
@@ -69,6 +85,9 @@ const BitbucketPullRequestSchema = Schema.Struct({
   author: Schema.optional(Schema.NullOr(BitbucketUserSchema)),
   source: BitbucketBranchSchema,
   destination: BitbucketBranchSchema,
+  merge_commit: Schema.optional(
+    Schema.NullOr(Schema.Struct({ hash: Schema.optional(Schema.NullOr(Schema.String)) })),
+  ),
   created_on: TrimmedNonEmptyString,
   updated_on: TrimmedNonEmptyString,
   reviewers: Schema.optional(Schema.NullOr(Schema.Array(BitbucketUserSchema))),
@@ -183,6 +202,22 @@ const BitbucketRepositorySchema = Schema.Struct({
   ),
 });
 
+const BitbucketWorkspaceRepositoryEntrySchema = Schema.Struct({
+  slug: Schema.optional(Schema.NullOr(Schema.String)),
+  full_name: Schema.optional(Schema.NullOr(Schema.String)),
+});
+
+const BitbucketMergeTaskStatusSchema = Schema.Struct({
+  task_status: Schema.optional(Schema.NullOr(Schema.String)),
+  merge_result: Schema.optional(
+    Schema.NullOr(
+      Schema.Struct({
+        state: Schema.optional(Schema.NullOr(Schema.String)),
+      }),
+    ),
+  ),
+});
+
 /** One decoded pull request, before the service attaches its project. */
 export interface BitbucketPullRequestRow {
   readonly number: number;
@@ -190,7 +225,11 @@ export interface BitbucketPullRequestRow {
   readonly url: string;
   readonly author: PullRequestActor | null;
   readonly headBranch: string;
+  readonly headSha?: string;
+  readonly mergeCommitShas?: ReadonlyArray<string>;
+  readonly sourceRepository?: string;
   readonly baseBranch: string;
+  readonly isCrossRepository?: boolean;
   readonly state: PullRequestState;
   readonly isDraft: boolean;
   readonly createdAt: string;
@@ -288,7 +327,9 @@ function toReviewState(input: {
  */
 function toReviews(
   raw: Schema.Schema.Type<typeof BitbucketPullRequestSchema>,
+  viewer: string | null = null,
 ): ReadonlyArray<PullRequestComment> {
+  const viewerLogin = viewer?.trim().toLowerCase() || null;
   return (raw.participants ?? []).flatMap((participant): ReadonlyArray<PullRequestComment> => {
     const author = toActor(participant.user);
     const votedAt = trimmed(participant.participated_on);
@@ -307,7 +348,7 @@ function toReviews(
         url: null,
         reviewState,
         reactions: [],
-        viewerIsAuthor: false,
+        viewerIsAuthor: viewerLogin !== null && author.login.toLowerCase() === viewerLogin,
       },
     ];
   });
@@ -315,6 +356,7 @@ function toReviews(
 
 function toRow(
   raw: Schema.Schema.Type<typeof BitbucketPullRequestSchema>,
+  viewer: string | null = null,
 ): BitbucketPullRequestRow {
   const reviewers = (raw.reviewers ?? []).flatMap((reviewer) => {
     const actor = toActor(reviewer);
@@ -323,13 +365,24 @@ function toRow(
       ? []
       : [{ id, login: actor.login, avatarUrl: actor.avatarUrl }];
   });
+  const headSha = trimmed(raw.source.commit?.hash);
+  const mergeCommitSha = trimmed(raw.merge_commit?.hash);
+  const rawSourceRepo = trimmed(raw.source.repository?.full_name);
+  const sourceRepo = rawSourceRepo?.toLowerCase() ?? null;
+  const destinationRepo = trimmed(raw.destination.repository?.full_name)?.toLowerCase() ?? null;
+  const isCrossRepository =
+    sourceRepo !== null && destinationRepo !== null ? sourceRepo !== destinationRepo : undefined;
   return {
     number: raw.id,
     title: raw.title,
     url: raw.links.html.href,
     author: toActor(raw.author),
     headBranch: raw.source.branch.name,
+    ...(headSha === null ? {} : { headSha }),
+    ...(mergeCommitSha === null ? {} : { mergeCommitShas: [mergeCommitSha] }),
+    ...(rawSourceRepo === null ? {} : { sourceRepository: rawSourceRepo }),
     baseBranch: raw.destination.branch.name,
+    ...(isCrossRepository === undefined ? {} : { isCrossRepository }),
     state: toState(raw),
     isDraft: raw.draft === true,
     createdAt: toIsoUtc(raw.created_on),
@@ -337,7 +390,7 @@ function toRow(
     body: raw.description ?? "",
     reviewRequestedLogins: reviewers.map((reviewer) => reviewer.login),
     reviewers,
-    reviews: toReviews(raw),
+    reviews: toReviews(raw, viewer),
   };
 }
 
@@ -349,9 +402,13 @@ const decodeCommitEntry = Schema.decodeUnknownExit(BitbucketCommitSchema);
 const decodeStatusEntry = Schema.decodeUnknownExit(BitbucketStatusSchema);
 const decodeDiffStatEntry = Schema.decodeUnknownExit(BitbucketDiffStatSchema);
 const decodeMemberEntry = Schema.decodeUnknownExit(BitbucketMemberSchema);
+const decodeWorkspaceRepositoryEntry = Schema.decodeUnknownExit(
+  BitbucketWorkspaceRepositoryEntrySchema,
+);
 const decodeViewer = decodeJsonResult(BitbucketViewerSchema);
 const decodeRepositoryPermissions = decodeJsonResult(BitbucketRepositoryPermissionsSchema);
 const decodeRepository = decodeJsonResult(BitbucketRepositorySchema);
+const decodeMergeTaskStatus = decodeJsonResult(BitbucketMergeTaskStatusSchema);
 
 /** Malformed entries are skipped rather than failing the page, as on the other hosts. */
 export function decodeBitbucketPullRequestPageJson(
@@ -373,10 +430,11 @@ export function decodeBitbucketPullRequestPageJson(
 
 export function decodeBitbucketPullRequestJson(
   raw: string,
+  viewer: string | null = null,
 ): Result.Result<BitbucketPullRequestRow, DecodeFailure> {
   const payload = decodePullRequest(raw);
   return Result.isSuccess(payload)
-    ? Result.succeed(toRow(payload.success))
+    ? Result.succeed(toRow(payload.success, viewer))
     : Result.fail(payload.failure);
 }
 
@@ -415,6 +473,84 @@ export function decodeBitbucketRepositoryJson(
     : Result.fail(payload.failure);
 }
 
+/**
+ * Whether a workspace repository listing filtered by `role` and `slug` matched
+ * the expected `workspace/slug` repository.
+ */
+export function decodeBitbucketWorkspaceRepositoryMatchJson(
+  raw: string,
+  expectedRepository: string,
+): Result.Result<boolean, DecodeFailure> {
+  const payload = decodePage(raw);
+  if (!Result.isSuccess(payload)) {
+    return Result.fail(payload.failure);
+  }
+  const normalizedExpected = expectedRepository.trim().toLowerCase();
+  const expectedSlug = normalizedExpected.split("/")[1] ?? "";
+  for (const entry of payload.success.values) {
+    const decoded = decodeWorkspaceRepositoryEntry(entry);
+    if (Exit.isFailure(decoded)) {
+      continue;
+    }
+    const fullName = trimmed(decoded.value.full_name)?.toLowerCase() ?? null;
+    const slug = trimmed(decoded.value.slug)?.toLowerCase() ?? null;
+    if (
+      (fullName !== null && fullName === normalizedExpected) ||
+      (fullName === null && slug !== null && slug === expectedSlug)
+    ) {
+      return Result.succeed(true);
+    }
+  }
+  return Result.succeed(false);
+}
+
+export interface BitbucketMergeTaskStatus {
+  readonly taskStatus: string | null;
+  readonly merged: boolean;
+}
+
+export function decodeBitbucketMergeTaskStatusJson(
+  raw: string,
+): Result.Result<BitbucketMergeTaskStatus, DecodeFailure> {
+  const payload = decodeMergeTaskStatus(raw);
+  if (!Result.isSuccess(payload)) {
+    return Result.fail(payload.failure);
+  }
+  const taskStatus = trimmed(payload.success.task_status)?.toUpperCase() ?? null;
+  const mergeState = trimmed(payload.success.merge_result?.state)?.toUpperCase() ?? null;
+  return Result.succeed({
+    taskStatus,
+    merged: taskStatus === "SUCCESS" || mergeState === "MERGED",
+  });
+}
+
+export function deriveBitbucketChecksState(
+  checks: ReadonlyArray<PullRequestCheck>,
+): PullRequestChecksState | undefined {
+  if (checks.some((check) => check.status === "failure")) {
+    return "failure";
+  }
+  if (checks.some((check) => check.status === "pending")) {
+    return "pending";
+  }
+  if (checks.some((check) => check.status === "success")) {
+    return "success";
+  }
+  return undefined;
+}
+
+export function deriveBitbucketReviewDecision(
+  reviews: ReadonlyArray<PullRequestComment>,
+): PullRequestReviewDecision | undefined {
+  if (reviews.some((review) => review.reviewState === "changes-requested")) {
+    return "changes-requested";
+  }
+  if (reviews.some((review) => review.reviewState === "approved")) {
+    return "approved";
+  }
+  return undefined;
+}
+
 /** One comment as Bitbucket sent it, kept so threads can be assembled from them. */
 export type BitbucketRawComment = Schema.Schema.Type<typeof BitbucketCommentSchema>;
 
@@ -426,22 +562,15 @@ export interface BitbucketComments {
   readonly next: string | null;
 }
 
-/**
- * Deleted comments and ones their author has not posted yet carry nothing to
- * show. A comment pinned to a file opens a line conversation, which the Code
- * tab reads from `buildBitbucketReviewThreads` rather than the Summary.
- */
-export function decodeBitbucketCommentsJson(
+/** Decodes one raw page of Bitbucket comments for multi-page collection before threading. */
+export function decodeBitbucketRawCommentsPageJson(
   raw: string,
-  viewer: string | null,
-): Result.Result<BitbucketComments, DecodeFailure> {
+): Result.Result<BitbucketPage<BitbucketRawComment>, DecodeFailure> {
   const payload = decodePage(raw);
   if (!Result.isSuccess(payload)) {
     return Result.fail(payload.failure);
   }
-  const viewerLogin = viewer?.toLowerCase() ?? null;
-  const comments: PullRequestComment[] = [];
-  const kept: BitbucketRawComment[] = [];
+  const items: BitbucketRawComment[] = [];
   for (const entry of payload.success.values) {
     const decoded = decodeCommentEntry(entry);
     if (Exit.isFailure(decoded)) {
@@ -452,8 +581,51 @@ export function decodeBitbucketCommentsJson(
     if (comment.deleted === true || comment.pending === true || body.trim().length === 0) {
       continue;
     }
-    kept.push(comment);
-    if (trimmed(comment.inline?.path) !== null) {
+    items.push(comment);
+  }
+  return Result.succeed({ items, next: trimmed(payload.success.next) });
+}
+
+function commentRootOf(
+  comment: BitbucketRawComment,
+  byId: ReadonlyMap<number, BitbucketRawComment>,
+): BitbucketRawComment {
+  // Bounded by the number of comments read, so a parent cycle cannot spin.
+  let current = comment;
+  for (let step = 0; step < byId.size; step += 1) {
+    const parentId = current.parent?.id;
+    const parent = parentId === undefined ? undefined : byId.get(parentId);
+    if (parent === undefined) {
+      return current;
+    }
+    current = parent;
+  }
+  return current;
+}
+
+/**
+ * Splits collected Bitbucket comments into top-level conversation remarks and
+ * inline review threads. Walking parent chains first ensures replies to an
+ * inline comment (which carry `parent.id` without `inline.path`) live solely in
+ * their review thread instead of appearing in both `comments` and `reviewThreads`.
+ */
+export function partitionBitbucketComments(
+  rawComments: ReadonlyArray<BitbucketRawComment>,
+  viewer: string | null,
+): {
+  readonly comments: ReadonlyArray<PullRequestComment>;
+  readonly reviewThreads: ReadonlyArray<PullRequestReviewThread>;
+} {
+  const byId = new Map<number, BitbucketRawComment>();
+  for (const comment of rawComments) {
+    byId.set(comment.id, comment);
+  }
+  const deduped = [...byId.values()];
+  const viewerLogin = viewer?.trim().toLowerCase() || null;
+  const comments: PullRequestComment[] = [];
+  for (const comment of deduped) {
+    const root = commentRootOf(comment, byId);
+    if (trimmed(root.inline?.path) !== null) {
       continue;
     }
     const author = toActor(comment.user);
@@ -461,7 +633,7 @@ export function decodeBitbucketCommentsJson(
       id: String(comment.id),
       kind: "issue-comment",
       author,
-      body,
+      body: comment.content?.raw ?? "",
       createdAt: toIsoUtc(comment.created_on),
       url: trimmed(comment.links?.html?.href),
       reviewState: null,
@@ -470,7 +642,32 @@ export function decodeBitbucketCommentsJson(
       viewerIsAuthor: viewerLogin !== null && author?.login.toLowerCase() === viewerLogin,
     });
   }
-  return Result.succeed({ comments, entries: kept, next: trimmed(payload.success.next) });
+  return {
+    comments,
+    reviewThreads: buildBitbucketReviewThreads(deduped, viewer),
+  };
+}
+
+/**
+ * Deleted comments and ones their author has not posted yet carry nothing to
+ * show. A comment pinned to a file (and any reply leading back to it) opens a
+ * line conversation, which the Code tab reads from `buildBitbucketReviewThreads`
+ * rather than the Summary.
+ */
+export function decodeBitbucketCommentsJson(
+  raw: string,
+  viewer: string | null,
+): Result.Result<BitbucketComments, DecodeFailure> {
+  const page = decodeBitbucketRawCommentsPageJson(raw);
+  if (!Result.isSuccess(page)) {
+    return Result.fail(page.failure);
+  }
+  const partitioned = partitionBitbucketComments(page.success.items, viewer);
+  return Result.succeed({
+    comments: partitioned.comments,
+    entries: page.success.items,
+    next: page.success.next,
+  });
 }
 
 /**
@@ -482,26 +679,13 @@ export function buildBitbucketReviewThreads(
   comments: ReadonlyArray<BitbucketRawComment>,
   viewer: string | null,
 ): ReadonlyArray<PullRequestReviewThread> {
-  const viewerLogin = viewer?.toLowerCase() ?? null;
+  const viewerLogin = viewer?.trim().toLowerCase() || null;
   const byId = new Map(comments.map((comment) => [comment.id, comment]));
-  const rootOf = (comment: BitbucketRawComment) => {
-    // Bounded by the number of comments read, so a parent cycle cannot spin.
-    let current = comment;
-    for (let step = 0; step < byId.size; step += 1) {
-      const parentId = current.parent?.id;
-      const parent = parentId === undefined ? undefined : byId.get(parentId);
-      if (parent === undefined) {
-        return current;
-      }
-      current = parent;
-    }
-    return current;
-  };
 
   const threads = new Map<number, PullRequestReviewThread>();
   const replies = new Map<number, BitbucketRawComment[]>();
   for (const comment of comments) {
-    const root = rootOf(comment);
+    const root = commentRootOf(comment, byId);
     const inline = root.inline;
     const path = trimmed(inline?.path);
     if (path === null) {
@@ -579,19 +763,33 @@ export function decodeBitbucketCommitsJson(
   return Result.succeed({ items: commits.toReversed(), next: trimmed(payload.success.next) });
 }
 
+export interface BitbucketKeyedCheck {
+  readonly key: string;
+  readonly check: PullRequestCheck;
+}
+
+export function mergeBitbucketKeyedChecks(
+  entries: ReadonlyArray<BitbucketKeyedCheck>,
+): ReadonlyArray<PullRequestCheck> {
+  const byKey = new Map<string, PullRequestCheck>();
+  for (const entry of entries) {
+    byKey.set(entry.key, entry.check);
+  }
+  return [...byKey.values()];
+}
+
 /**
- * Bitbucket re-uses a status key when a pipeline runs again, so the same check
- * can appear twice on one page. Nothing decoded says which copy is newer, so the
- * later one wins, which is the order Bitbucket writes an update in.
+ * Decodes one page of Bitbucket statuses while preserving each status's dedupe
+ * key so multi-page reads merge later runs over earlier runs cleanly.
  */
-export function decodeBitbucketStatusesJson(
+export function decodeBitbucketKeyedStatusesJson(
   raw: string,
-): Result.Result<BitbucketPage<PullRequestCheck>, DecodeFailure> {
+): Result.Result<BitbucketPage<BitbucketKeyedCheck>, DecodeFailure> {
   const payload = decodePage(raw);
   if (!Result.isSuccess(payload)) {
     return Result.fail(payload.failure);
   }
-  const byName = new Map<string, PullRequestCheck>();
+  const items: BitbucketKeyedCheck[] = [];
   for (const entry of payload.success.values) {
     const decoded = decodeStatusEntry(entry);
     if (Exit.isFailure(decoded)) {
@@ -602,14 +800,34 @@ export function decodeBitbucketStatusesJson(
     if (name === null) {
       continue;
     }
-    byName.set(trimmed(status.key) ?? name, {
-      name,
-      status: toBuildStatus(status.state),
-      description: trimmed(status.description),
-      url: trimmed(status.url),
+    items.push({
+      key: trimmed(status.key) ?? name,
+      check: {
+        name,
+        status: toBuildStatus(status.state),
+        description: trimmed(status.description),
+        url: trimmed(status.url),
+      },
     });
   }
-  return Result.succeed({ items: [...byName.values()], next: trimmed(payload.success.next) });
+  return Result.succeed({ items, next: trimmed(payload.success.next) });
+}
+
+/**
+ * Bitbucket re-uses a status key when a pipeline runs again, so the same check
+ * can appear twice on one page. Nothing decoded says which copy is newer, so the
+ * later one wins, which is the order Bitbucket writes an update in.
+ */
+export function decodeBitbucketStatusesJson(
+  raw: string,
+): Result.Result<BitbucketPage<PullRequestCheck>, DecodeFailure> {
+  const page = decodeBitbucketKeyedStatusesJson(raw);
+  return Result.isSuccess(page)
+    ? Result.succeed({
+        items: mergeBitbucketKeyedChecks(page.success.items),
+        next: page.success.next,
+      })
+    : Result.fail(page.failure);
 }
 
 export interface BitbucketDiffStat {
@@ -784,11 +1002,22 @@ export function buildBitbucketPullRequestUpdateJson(input: {
   });
 }
 
-const BitbucketMergeSchema = Schema.Struct({ merge_strategy: Schema.String });
+const BitbucketMergeSchema = Schema.Struct({
+  merge_strategy: Schema.String,
+  close_source_branch: Schema.optionalKey(Schema.Boolean),
+});
 const encodeMerge = Schema.encodeSync(Schema.fromJsonString(BitbucketMergeSchema));
 
-export function buildBitbucketMergeJson(method: PullRequestMergeMethod | undefined): string {
-  return encodeMerge({ merge_strategy: bitbucketMergeStrategy(method) });
+export function buildBitbucketMergeJson(
+  method: PullRequestMergeMethod | undefined,
+  options?: { readonly closeSourceBranch?: boolean },
+): string {
+  return encodeMerge({
+    merge_strategy: bitbucketMergeStrategy(method),
+    ...(options?.closeSourceBranch === undefined
+      ? {}
+      : { close_source_branch: options.closeSourceBranch }),
+  });
 }
 
 const BitbucketReviewersSchema = Schema.Struct({

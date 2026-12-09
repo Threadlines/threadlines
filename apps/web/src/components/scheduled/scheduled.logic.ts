@@ -12,6 +12,8 @@ import {
   type ModelSelection,
   type ProjectId,
   type RuntimeMode,
+  type ScheduledRun,
+  type ScheduledRunProblemKind,
   type ScheduledRunStatus,
   type ScheduledRunTrigger,
   type ScheduledTask,
@@ -21,6 +23,7 @@ import {
   type ScheduledTaskDraft,
   type ScheduledTaskGitHubContext,
   type ScheduledTaskId,
+  type ScheduledTaskProblemSummary,
   type ScheduledTaskWebhookCadence,
   type ThreadId,
   type ThreadParticipantId,
@@ -93,6 +96,81 @@ export const RUN_TRIGGER_LABELS: Record<ScheduledRunTrigger, string | null> = {
   manual: "Run now",
   webhook: "Event",
 };
+
+export const RUN_PROBLEM_KIND_LABELS: Record<ScheduledRunProblemKind, string> = {
+  task_unclear: "Task unclear",
+  environment: "Environment",
+  credentials: "Credentials",
+  tool_failure: "Tool failure",
+};
+
+export const hasRunProblems = (run: Pick<ScheduledRun, "problems"> | null | undefined): boolean =>
+  (run?.problems?.length ?? 0) > 0;
+
+/** A task needs attention when its schedule errored or its latest runs reported problems. */
+export const taskNeedsAttention = (
+  task: Pick<ScheduledTask, "status" | "recentProblems">,
+): boolean => task.status === "error" || task.recentProblems !== undefined;
+
+/** Short label for a task's current streak of runs with reported problems. */
+export function describeRecentProblemsCount(
+  summary: Pick<ScheduledTaskProblemSummary, "consecutiveRuns">,
+): string {
+  return summary.consecutiveRuns === 1
+    ? "Problem in last run"
+    : `Problems in last ${summary.consecutiveRuns} runs`;
+}
+
+/** Sentence over a task's detail page for its current streak of runs with problems. */
+export function describeRecentProblems(
+  summary: Pick<ScheduledTaskProblemSummary, "consecutiveRuns" | "byKind">,
+): string {
+  if (summary.consecutiveRuns > 1) {
+    return `Its last ${summary.consecutiveRuns} runs reported problems.`;
+  }
+  return summary.byKind.length === 1
+    ? "Its last run reported a problem."
+    : "Its last run reported problems.";
+}
+
+/** Dot color for a single run, showing amber when a finished run reported problems. */
+export function runStatusDotClass(run: Pick<ScheduledRun, "status" | "problems">): string {
+  if (run.status === "finished" && hasRunProblems(run)) {
+    return "bg-warning";
+  }
+  return RUN_STATUS_DOT_CLASSES[run.status];
+}
+
+/** A run's status in words; a finished run that reported problems says so. */
+export function runStatusLabel(run: Pick<ScheduledRun, "status" | "problems">): string {
+  if (run.status === "finished" && hasRunProblems(run)) {
+    return "Finished with problems";
+  }
+  return RUN_STATUS_LABELS[run.status];
+}
+
+/**
+ * The dot and words a task's row shows for its runs: working while one runs,
+ * else its streak of runs with problems, else how the last run ended.
+ */
+export function taskRunIndicator(
+  task: Pick<ScheduledTask, "workingRuns" | "lastRun" | "recentProblems">,
+): { readonly dotClass: string; readonly label: string; readonly problems: boolean } | null {
+  if (task.workingRuns === 0 && task.recentProblems !== undefined) {
+    return {
+      dotClass: "bg-warning",
+      label: describeRecentProblemsCount(task.recentProblems),
+      problems: true,
+    };
+  }
+  const status = taskRunStatus(task);
+  if (status === null) return null;
+  return {
+    dotClass: RUN_STATUS_DOT_CLASSES[status],
+    label: RUN_STATUS_LABELS[status],
+    problems: false,
+  };
+}
 
 export const isWorkingRunStatus = (status: ScheduledRunStatus) =>
   status === "launching" || status === "queued" || status === "started";

@@ -71,8 +71,10 @@ describe("ServerSettings.providerInstances (slice-2 invariant)", () => {
   it("keeps inactive thread auto-archive off by default and patchable", () => {
     expect(DEFAULT_SERVER_SETTINGS.autoArchiveInactiveThreadsDays).toBe(0);
     expect(decodeServerSettings({}).autoArchiveInactiveThreadsDays).toBe(0);
-    const patch = decodeServerSettingsPatch({ autoArchiveInactiveThreadsDays: 30 });
-    expect(patch.autoArchiveInactiveThreadsDays).toBe(30);
+    for (const days of [7, 14, 30, 60, 90, 180] as const) {
+      const patch = decodeServerSettingsPatch({ autoArchiveInactiveThreadsDays: days });
+      expect(patch.autoArchiveInactiveThreadsDays).toBe(days);
+    }
   });
 
   it("prevents sleep during active turns by default", () => {

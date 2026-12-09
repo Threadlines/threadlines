@@ -3,19 +3,35 @@ import {
   AGENT_PAGE_SHOW_TOOL_NAME,
 } from "@threadlines/shared/agentPages";
 import { THREADLINES_MCP_TOOL_INVENTORY } from "@threadlines/shared/threadlinesMcpTools";
+import type { Tool } from "effect/ai";
 import { describe, expect, it } from "vite-plus/test";
 
 import { BrowserScreenshotToolkit, BrowserStandardToolkit } from "./browserTools.ts";
-import { ASK_USER_TO_RUN_TOOL_NAME } from "./commandTools.ts";
-import { DEFERRED_DISPATCH_TOOL_NAMES } from "./deferredToolDispatch.ts";
+import { ASK_USER_TO_RUN_TOOL_NAME, AskUserToRunTool } from "./commandTools.ts";
 import { COMPUTER_TOOLS } from "./computerTools.ts";
+import {
+  DEFERRED_DISPATCH_TOOL_NAMES,
+  DeferredToolCallTool,
+  DeferredToolHelpTool,
+} from "./deferredToolDispatch.ts";
 import { DEVICE_TOOLS } from "./deviceTools.ts";
+import { RoomEndpointToolkit } from "./McpRoomServer.ts";
+import { PreviewPageTool, ShowPageTool } from "./pageTools.ts";
 import { ROOM_TOOL_NAMES, SCHEDULED_RUN_TOOL_NAME } from "./roomToolAccess.ts";
 import {
+  FindVsCodeThemeTool,
+  PreviewThemeTool,
+  ShowThemeTool,
   THEME_FIND_VSCODE_TOOL_NAME,
   THEME_PREVIEW_TOOL_NAME,
   THEME_SHOW_TOOL_NAME,
 } from "./themeTools.ts";
+import {
+  ANTIGRAVITY_ALWAYS_LOAD_META_KEY,
+  CLAUDE_ALWAYS_LOAD_META_KEY,
+  isLoadedUpFront,
+  toolMeta,
+} from "./toolLoading.ts";
 
 describe("THREADLINES_MCP_TOOL_INVENTORY", () => {
   it("matches every tool registered on Threadlines' own MCP servers", () => {
@@ -52,5 +68,40 @@ describe("THREADLINES_MCP_TOOL_INVENTORY", () => {
     expect([...THREADLINES_MCP_TOOL_INVENTORY.threadlines_computer].toSorted()).toEqual(
       COMPUTER_TOOLS.map((tool) => tool.name).toSorted(),
     );
+  });
+
+  it("annotates every up-front tool with antigravity/alwaysLoad and every on-demand tool with anthropic/alwaysLoad: false", () => {
+    const allTools: ReadonlyArray<Tool.Any> = [
+      ...Object.values(BrowserStandardToolkit.tools),
+      ...Object.values(BrowserScreenshotToolkit.tools),
+      ...Object.values(RoomEndpointToolkit.tools),
+      ShowPageTool,
+      PreviewPageTool,
+      ShowThemeTool,
+      PreviewThemeTool,
+      FindVsCodeThemeTool,
+      AskUserToRunTool,
+      ...DEVICE_TOOLS,
+      ...COMPUTER_TOOLS,
+      DeferredToolHelpTool,
+      DeferredToolCallTool,
+    ];
+
+    for (const tool of allTools) {
+      const meta = toolMeta(tool);
+      if (isLoadedUpFront(tool)) {
+        expect(
+          meta?.[ANTIGRAVITY_ALWAYS_LOAD_META_KEY],
+          `Up-front tool ${tool.name} must be wrapped in loadedUpFront() so Antigravity 1.5.26+ loads it eagerly`,
+        ).toBe(true);
+        expect(meta?.[CLAUDE_ALWAYS_LOAD_META_KEY]).not.toBe(false);
+      } else {
+        expect(
+          meta?.[CLAUDE_ALWAYS_LOAD_META_KEY],
+          `On-demand tool ${tool.name} must be wrapped in loadedOnDemand()`,
+        ).toBe(false);
+        expect(meta?.[ANTIGRAVITY_ALWAYS_LOAD_META_KEY]).toBeUndefined();
+      }
+    }
   });
 });

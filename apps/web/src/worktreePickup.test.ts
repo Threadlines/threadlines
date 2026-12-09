@@ -23,6 +23,8 @@ function worktree(overrides: Partial<VcsWorktreeStatus> = {}): VcsWorktreeStatus
     managed: false,
     changedFileCount: 0,
     lastCommitAt: null,
+    baseBranchName: null,
+    prunable: false,
     ...overrides,
   };
 }

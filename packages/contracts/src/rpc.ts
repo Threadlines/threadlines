@@ -17,11 +17,16 @@ import {
   IssueListInput,
   IssueListResult,
   IssueReactionInput,
+  IssueSeenSnapshot,
+  IssueSeenUpdateInput,
   IssueServiceError,
   IssueSetStateInput,
   IssueSetStateResult,
   IssueUpdateCommentInput,
   IssueUpdateInput,
+  JiraAuthStatusResult,
+  JiraCredentialsClearInput,
+  JiraCredentialsSaveInput,
 } from "./issue.ts";
 import { ThreadId } from "./baseSchemas.ts";
 import { AuthAccessStreamEvent } from "./auth.ts";
@@ -404,12 +409,15 @@ import {
   ClientOrchestrationCommand,
   ORCHESTRATION_WS_METHODS,
   OrchestrationDispatchCommandError,
+  OrchestrationEstimateThreadStorageError,
+  OrchestrationEstimateThreadStorageInput,
   OrchestrationGetFullThreadDiffError,
   OrchestrationGetFullThreadDiffInput,
   OrchestrationGetTurnFileError,
   OrchestrationGetTurnFileInput,
   OrchestrationListProjectMediaError,
   OrchestrationListProjectMediaInput,
+  OrchestrationMeasureDeletedThreadRecoveryInput,
   OrchestrationReadChatMediaInput,
   OrchestrationGetRevertPlanError,
   OrchestrationGetRevertPlanInput,
@@ -626,6 +634,10 @@ import {
   GitHubAuthState,
   StartGitHubAuthInput,
   CancelGitHubAuthInput,
+  GitHubAccountSwitchInput,
+  AzureDevOpsAuthState,
+  AzureDevOpsPatSignInInput,
+  AzureDevOpsSignOutInput,
   SourceControlTokenSignInInput,
   SourceControlHostSignOutInput,
   SourceControlHostAuthResult,
@@ -640,6 +652,12 @@ import {
   ReportProblemInput,
   ReportProblemResult,
 } from "./reportProblem.ts";
+import {
+  GitHubStarTelemetryEvent,
+  RepositoryStarStatus,
+  StarRepositoryInput,
+  StarRepositoryResult,
+} from "./repositoryStar.ts";
 
 export const WS_METHODS = {
   // Project registry methods
@@ -746,6 +764,11 @@ export const WS_METHODS = {
   issuesUpdateComment: "issues.updateComment",
   issuesSetState: "issues.setState",
   issuesSetReaction: "issues.setReaction",
+  issuesSubscribeSeen: "issues.subscribeSeen",
+  issuesUpdateSeen: "issues.updateSeen",
+  issuesJiraStatus: "issues.jiraStatus",
+  issuesJiraSaveCredentials: "issues.jiraSaveCredentials",
+  issuesJiraClearCredentials: "issues.jiraClearCredentials",
 
   // Terminal methods
   terminalOpen: "terminal.open",
@@ -803,12 +826,20 @@ export const WS_METHODS = {
   serverGetSourceControlSetup: "server.getSourceControlSetup",
   serverStartGitHubAuth: "server.startGitHubAuth",
   serverCancelGitHubAuth: "server.cancelGitHubAuth",
+  serverSwitchGitHubAccount: "server.switchGitHubAccount",
+  serverStartAzureDevOpsAuth: "server.startAzureDevOpsAuth",
+  serverCancelAzureDevOpsAuth: "server.cancelAzureDevOpsAuth",
+  serverSignInAzureDevOpsPat: "server.signInAzureDevOpsPat",
+  serverSignOutAzureDevOps: "server.signOutAzureDevOps",
   serverSignInSourceControlToken: "server.signInSourceControlToken",
   serverSignOutSourceControlHost: "server.signOutSourceControlHost",
   serverSaveBitbucketCredentials: "server.saveBitbucketCredentials",
   serverClearBitbucketCredentials: "server.clearBitbucketCredentials",
   serverGetReportProblemAccount: "server.getReportProblemAccount",
   serverReportProblem: "server.reportProblem",
+  serverGetRepositoryStarStatus: "server.getRepositoryStarStatus",
+  serverStarRepository: "server.starRepository",
+  serverRecordGitHubStarEvent: "server.recordGitHubStarEvent",
   serverGetTraceDiagnostics: "server.getTraceDiagnostics",
   serverGetProcessDiagnostics: "server.getProcessDiagnostics",
   serverGetProcessResourceHistory: "server.getProcessResourceHistory",
@@ -1195,6 +1226,30 @@ export const WsServerCancelGitHubAuthRpc = Rpc.make(WS_METHODS.serverCancelGitHu
   payload: CancelGitHubAuthInput,
   success: Schema.Void,
 });
+export const WsServerSwitchGitHubAccountRpc = Rpc.make(WS_METHODS.serverSwitchGitHubAccount, {
+  payload: GitHubAccountSwitchInput,
+  success: SourceControlHostAuthResult,
+  error: SourceControlProviderError,
+});
+export const WsServerStartAzureDevOpsAuthRpc = Rpc.make(WS_METHODS.serverStartAzureDevOpsAuth, {
+  payload: Schema.Struct({}),
+  success: AzureDevOpsAuthState,
+  error: SourceControlProviderError,
+});
+export const WsServerCancelAzureDevOpsAuthRpc = Rpc.make(WS_METHODS.serverCancelAzureDevOpsAuth, {
+  payload: Schema.Struct({}),
+  success: Schema.Void,
+});
+export const WsServerSignInAzureDevOpsPatRpc = Rpc.make(WS_METHODS.serverSignInAzureDevOpsPat, {
+  payload: AzureDevOpsPatSignInInput,
+  success: SourceControlHostAuthResult,
+  error: SourceControlProviderError,
+});
+export const WsServerSignOutAzureDevOpsRpc = Rpc.make(WS_METHODS.serverSignOutAzureDevOps, {
+  payload: AzureDevOpsSignOutInput,
+  success: SourceControlHostAuthResult,
+  error: SourceControlProviderError,
+});
 export const WsServerSignInSourceControlTokenRpc = Rpc.make(
   WS_METHODS.serverSignInSourceControlToken,
   {
@@ -1241,6 +1296,25 @@ export const WsServerReportProblemRpc = Rpc.make(WS_METHODS.serverReportProblem,
   payload: ReportProblemInput,
   success: ReportProblemResult,
   error: ReportProblemError,
+});
+/** Whether the owner's GitHub account on this computer has starred Threadlines. */
+export const WsServerGetRepositoryStarStatusRpc = Rpc.make(
+  WS_METHODS.serverGetRepositoryStarStatus,
+  {
+    payload: Schema.Struct({}),
+    success: RepositoryStarStatus,
+    error: WsOwnerRequiredError,
+  },
+);
+/** Stars Threadlines on GitHub from the owner's verified GitHub account. */
+export const WsServerStarRepositoryRpc = Rpc.make(WS_METHODS.serverStarRepository, {
+  payload: StarRepositoryInput,
+  success: StarRepositoryResult,
+  error: WsOwnerRequiredError,
+});
+/** Records an anonymous GitHub star prompt or external support link click. */
+export const WsServerRecordGitHubStarEventRpc = Rpc.make(WS_METHODS.serverRecordGitHubStarEvent, {
+  payload: GitHubStarTelemetryEvent,
 });
 
 export const WsServerGetProcessDiagnosticsRpc = Rpc.make(WS_METHODS.serverGetProcessDiagnostics, {
@@ -2063,6 +2137,37 @@ export const WsIssuesSetReactionRpc = Rpc.make(WS_METHODS.issuesSetReaction, {
   error: IssueServiceError,
 });
 
+export const WsIssuesSubscribeSeenRpc = Rpc.make(WS_METHODS.issuesSubscribeSeen, {
+  payload: Schema.Struct({}),
+  success: IssueSeenSnapshot,
+  error: IssueServiceError,
+  stream: true,
+});
+
+export const WsIssuesUpdateSeenRpc = Rpc.make(WS_METHODS.issuesUpdateSeen, {
+  payload: IssueSeenUpdateInput,
+  success: IssueSeenSnapshot,
+  error: IssueServiceError,
+});
+
+export const WsIssuesJiraStatusRpc = Rpc.make(WS_METHODS.issuesJiraStatus, {
+  payload: Schema.Struct({}),
+  success: JiraAuthStatusResult,
+  error: IssueServiceError,
+});
+
+export const WsIssuesJiraSaveCredentialsRpc = Rpc.make(WS_METHODS.issuesJiraSaveCredentials, {
+  payload: JiraCredentialsSaveInput,
+  success: JiraAuthStatusResult,
+  error: IssueServiceError,
+});
+
+export const WsIssuesJiraClearCredentialsRpc = Rpc.make(WS_METHODS.issuesJiraClearCredentials, {
+  payload: JiraCredentialsClearInput,
+  success: JiraAuthStatusResult,
+  error: IssueServiceError,
+});
+
 export const WsVcsListRefsRpc = Rpc.make(WS_METHODS.vcsListRefs, {
   payload: VcsListRefsInput,
   success: VcsListRefsResult,
@@ -2318,6 +2423,24 @@ export const WsOrchestrationGetArchivedShellSnapshotRpc = Rpc.make(
     payload: OrchestrationRpcSchemas.getArchivedShellSnapshot.input,
     success: OrchestrationRpcSchemas.getArchivedShellSnapshot.output,
     error: OrchestrationGetSnapshotError,
+  },
+);
+
+export const WsOrchestrationEstimateThreadStorageRpc = Rpc.make(
+  ORCHESTRATION_WS_METHODS.estimateThreadStorage,
+  {
+    payload: OrchestrationEstimateThreadStorageInput,
+    success: OrchestrationRpcSchemas.estimateThreadStorage.output,
+    error: OrchestrationEstimateThreadStorageError,
+  },
+);
+
+export const WsOrchestrationMeasureDeletedThreadRecoveryRpc = Rpc.make(
+  ORCHESTRATION_WS_METHODS.measureDeletedThreadRecovery,
+  {
+    payload: OrchestrationMeasureDeletedThreadRecoveryInput,
+    success: OrchestrationRpcSchemas.measureDeletedThreadRecovery.output,
+    error: OrchestrationEstimateThreadStorageError,
   },
 );
 
@@ -3303,12 +3426,20 @@ export const WsCoreRpcGroup = RpcGroup.make(
   WsServerGetSourceControlSetupRpc,
   WsServerStartGitHubAuthRpc,
   WsServerCancelGitHubAuthRpc,
+  WsServerSwitchGitHubAccountRpc,
+  WsServerStartAzureDevOpsAuthRpc,
+  WsServerCancelAzureDevOpsAuthRpc,
+  WsServerSignInAzureDevOpsPatRpc,
+  WsServerSignOutAzureDevOpsRpc,
   WsServerSignInSourceControlTokenRpc,
   WsServerSignOutSourceControlHostRpc,
   WsServerSaveBitbucketCredentialsRpc,
   WsServerClearBitbucketCredentialsRpc,
   WsServerGetReportProblemAccountRpc,
   WsServerReportProblemRpc,
+  WsServerGetRepositoryStarStatusRpc,
+  WsServerStarRepositoryRpc,
+  WsServerRecordGitHubStarEventRpc,
   WsServerGetTraceDiagnosticsRpc,
   WsServerGetProcessDiagnosticsRpc,
   WsServerGetProcessResourceHistoryRpc,
@@ -3490,6 +3621,8 @@ export const WsCoreRpcGroup = RpcGroup.make(
   WsOrchestrationGetTurnActivitiesRpc,
   WsOrchestrationReplayEventsRpc,
   WsOrchestrationGetArchivedShellSnapshotRpc,
+  WsOrchestrationEstimateThreadStorageRpc,
+  WsOrchestrationMeasureDeletedThreadRecoveryRpc,
   WsOrchestrationSubscribeShellRpc,
   WsOrchestrationSubscribeThreadRpc,
 );
@@ -3746,6 +3879,11 @@ export const WsIssuesRpcGroup = RpcGroup.make(
   WsIssuesUpdateCommentRpc,
   WsIssuesSetStateRpc,
   WsIssuesSetReactionRpc,
+  WsIssuesSubscribeSeenRpc,
+  WsIssuesUpdateSeenRpc,
+  WsIssuesJiraStatusRpc,
+  WsIssuesJiraSaveCredentialsRpc,
+  WsIssuesJiraClearCredentialsRpc,
 );
 
 export const WsRpcGroup = WsCoreRpcGroup.merge(

@@ -276,7 +276,7 @@ export interface WsRpcClient {
       typeof WS_METHODS.pullRequestsSubscribeObservations
     >;
   };
-  /** Issues read across GitHub, GitLab, and Azure DevOps through the server. */
+  /** Issues read across GitHub, GitLab, Azure DevOps, and Jira Cloud through the server. */
   readonly issues: {
     readonly list: RpcUnaryMethod<typeof WS_METHODS.issuesList>;
     readonly detail: RpcUnaryMethod<typeof WS_METHODS.issuesDetail>;
@@ -288,6 +288,13 @@ export interface WsRpcClient {
     readonly updateComment: RpcUnaryMethod<typeof WS_METHODS.issuesUpdateComment>;
     readonly setState: RpcUnaryMethod<typeof WS_METHODS.issuesSetState>;
     readonly setReaction: RpcUnaryMethod<typeof WS_METHODS.issuesSetReaction>;
+    /** Only on servers reporting the `issuesSeenSync` capability. */
+    readonly subscribeSeen: RpcStreamMethod<typeof WS_METHODS.issuesSubscribeSeen>;
+    readonly updateSeen: RpcUnaryMethod<typeof WS_METHODS.issuesUpdateSeen>;
+    /** Only on servers reporting the `issuesJira` capability. */
+    readonly jiraStatus: RpcUnaryNoArgMethod<typeof WS_METHODS.issuesJiraStatus>;
+    readonly jiraSaveCredentials: RpcUnaryMethod<typeof WS_METHODS.issuesJiraSaveCredentials>;
+    readonly jiraClearCredentials: RpcUnaryMethod<typeof WS_METHODS.issuesJiraClearCredentials>;
   };
   readonly server: {
     readonly getConfig: RpcUnaryNoArgMethod<typeof WS_METHODS.serverGetConfig>;
@@ -356,6 +363,15 @@ export interface WsRpcClient {
     readonly cancelGitHubAuth: (
       input?: CancelGitHubAuthInput,
     ) => ReturnType<RpcUnaryMethod<typeof WS_METHODS.serverCancelGitHubAuth>>;
+    readonly switchGitHubAccount: RpcUnaryMethod<typeof WS_METHODS.serverSwitchGitHubAccount>;
+    readonly startAzureDevOpsAuth: RpcUnaryNoArgMethod<
+      typeof WS_METHODS.serverStartAzureDevOpsAuth
+    >;
+    readonly cancelAzureDevOpsAuth: RpcUnaryNoArgMethod<
+      typeof WS_METHODS.serverCancelAzureDevOpsAuth
+    >;
+    readonly signInAzureDevOpsPat: RpcUnaryMethod<typeof WS_METHODS.serverSignInAzureDevOpsPat>;
+    readonly signOutAzureDevOps: RpcUnaryMethod<typeof WS_METHODS.serverSignOutAzureDevOps>;
     readonly signInSourceControlToken: RpcUnaryMethod<
       typeof WS_METHODS.serverSignInSourceControlToken
     >;
@@ -372,6 +388,11 @@ export interface WsRpcClient {
       typeof WS_METHODS.serverGetReportProblemAccount
     >;
     readonly reportProblem: RpcUnaryMethod<typeof WS_METHODS.serverReportProblem>;
+    readonly getRepositoryStarStatus: RpcUnaryNoArgMethod<
+      typeof WS_METHODS.serverGetRepositoryStarStatus
+    >;
+    readonly starRepository: RpcUnaryMethod<typeof WS_METHODS.serverStarRepository>;
+    readonly recordGitHubStarEvent: RpcUnaryMethod<typeof WS_METHODS.serverRecordGitHubStarEvent>;
     readonly getTraceDiagnostics: RpcUnaryNoArgMethod<typeof WS_METHODS.serverGetTraceDiagnostics>;
     readonly getProcessDiagnostics: RpcUnaryNoArgMethod<
       typeof WS_METHODS.serverGetProcessDiagnostics
@@ -701,6 +722,12 @@ export interface WsRpcClient {
     readonly getTurnActivities: RpcUnaryMethod<typeof ORCHESTRATION_WS_METHODS.getTurnActivities>;
     readonly getArchivedShellSnapshot: RpcUnaryNoArgMethod<
       typeof ORCHESTRATION_WS_METHODS.getArchivedShellSnapshot
+    >;
+    readonly estimateThreadStorage: RpcUnaryMethod<
+      typeof ORCHESTRATION_WS_METHODS.estimateThreadStorage
+    >;
+    readonly measureDeletedThreadRecovery: RpcUnaryMethod<
+      typeof ORCHESTRATION_WS_METHODS.measureDeletedThreadRecovery
     >;
     readonly subscribeShell: RpcStreamMethod<typeof ORCHESTRATION_WS_METHODS.subscribeShell>;
     readonly subscribeThread: RpcInputStreamMethod<typeof ORCHESTRATION_WS_METHODS.subscribeThread>;
@@ -1130,6 +1157,18 @@ export function createWsRpcClient(transport: WsTransport): WsRpcClient {
       setState: (input) => transport.request((client) => client[WS_METHODS.issuesSetState](input)),
       setReaction: (input) =>
         transport.request((client) => client[WS_METHODS.issuesSetReaction](input)),
+      subscribeSeen: (listener, options) =>
+        transport.subscribe((client) => client[WS_METHODS.issuesSubscribeSeen]({}), listener, {
+          ...options,
+          tag: WS_METHODS.issuesSubscribeSeen,
+        }),
+      updateSeen: (input) =>
+        transport.request((client) => client[WS_METHODS.issuesUpdateSeen](input)),
+      jiraStatus: () => transport.request((client) => client[WS_METHODS.issuesJiraStatus]({})),
+      jiraSaveCredentials: (input) =>
+        transport.request((client) => client[WS_METHODS.issuesJiraSaveCredentials](input)),
+      jiraClearCredentials: (input) =>
+        transport.request((client) => client[WS_METHODS.issuesJiraClearCredentials](input)),
     },
     server: {
       // Pure read, and the only thing standing between adding a computer and a
@@ -1211,6 +1250,16 @@ export function createWsRpcClient(transport: WsTransport): WsRpcClient {
         transport.request((client) =>
           client[WS_METHODS.serverCancelGitHubAuth](input?.host ? { host: input.host } : {}),
         ),
+      switchGitHubAccount: (input) =>
+        transport.request((client) => client[WS_METHODS.serverSwitchGitHubAccount](input)),
+      startAzureDevOpsAuth: () =>
+        transport.request((client) => client[WS_METHODS.serverStartAzureDevOpsAuth]({})),
+      cancelAzureDevOpsAuth: () =>
+        transport.request((client) => client[WS_METHODS.serverCancelAzureDevOpsAuth]({})),
+      signInAzureDevOpsPat: (input) =>
+        transport.request((client) => client[WS_METHODS.serverSignInAzureDevOpsPat](input)),
+      signOutAzureDevOps: (input) =>
+        transport.request((client) => client[WS_METHODS.serverSignOutAzureDevOps](input)),
       signInSourceControlToken: (input) =>
         transport.request((client) => client[WS_METHODS.serverSignInSourceControlToken](input)),
       signOutSourceControlHost: (input) =>
@@ -1223,6 +1272,12 @@ export function createWsRpcClient(transport: WsTransport): WsRpcClient {
         transport.request((client) => client[WS_METHODS.serverGetReportProblemAccount]({})),
       reportProblem: (input) =>
         transport.request((client) => client[WS_METHODS.serverReportProblem](input)),
+      getRepositoryStarStatus: () =>
+        transport.request((client) => client[WS_METHODS.serverGetRepositoryStarStatus]({})),
+      starRepository: (input) =>
+        transport.request((client) => client[WS_METHODS.serverStarRepository](input)),
+      recordGitHubStarEvent: (input) =>
+        transport.request((client) => client[WS_METHODS.serverRecordGitHubStarEvent](input)),
       getTraceDiagnostics: () =>
         transport.request((client) =>
           client[WS_METHODS.serverGetTraceDiagnostics]({}).pipe(Effect.withTracerEnabled(false)),
@@ -1819,6 +1874,14 @@ export function createWsRpcClient(transport: WsTransport): WsRpcClient {
       getArchivedShellSnapshot: () =>
         transport.request((client) =>
           client[ORCHESTRATION_WS_METHODS.getArchivedShellSnapshot]({}),
+        ),
+      estimateThreadStorage: (input) =>
+        transport.request((client) =>
+          client[ORCHESTRATION_WS_METHODS.estimateThreadStorage](input),
+        ),
+      measureDeletedThreadRecovery: (input) =>
+        transport.request((client) =>
+          client[ORCHESTRATION_WS_METHODS.measureDeletedThreadRecovery](input),
         ),
       subscribeShell: (listener, options) =>
         transport.subscribe(

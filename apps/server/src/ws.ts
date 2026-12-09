@@ -27,6 +27,7 @@ import {
   type GitActionProgressEvent,
   type GitManagerServiceError,
   OrchestrationDispatchCommandError,
+  OrchestrationEstimateThreadStorageError,
   type OrchestrationEvent,
   type OrchestrationShellStreamEvent,
   type ServerConfigStreamEvent,
@@ -124,6 +125,7 @@ import { AgentSettingsChanges } from "./settingsChanges/AgentSettingsChanges.ts"
 import { AgentSecretRequests } from "./secrets/AgentSecretRequests.ts";
 import { ThreadBootstrap } from "./orchestration/Services/ThreadBootstrap.ts";
 import { ThreadSearch } from "./orchestration/Services/ThreadSearch.ts";
+import { ThreadStorageEstimator } from "./orchestration/Services/ThreadStorageEstimator.ts";
 import { UsageService } from "./usage/UsageService.ts";
 import {
   observeRpcEffect,
@@ -242,15 +244,18 @@ import * as StallMonitor from "./observability/StallMonitor.ts";
 import * as TraceDiagnostics from "./diagnostics/TraceDiagnostics.ts";
 import * as SourceControlDiscoveryLayer from "./sourceControl/SourceControlDiscovery.ts";
 import * as SourceControlToolMaintenance from "./sourceControl/SourceControlToolMaintenance.ts";
+import * as AzureDevOpsAuth from "./sourceControl/AzureDevOpsAuth.ts";
 import * as GitHubAuth from "./sourceControl/GitHubAuth.ts";
 import * as GitLabAuth from "./sourceControl/GitLabAuth.ts";
 import { SourceControlAuthEvents } from "./sourceControl/SourceControlAuthEvents.ts";
 import * as ProblemReports from "./sourceControl/ProblemReports.ts";
+import * as RepositoryStars from "./sourceControl/RepositoryStars.ts";
 import { refreshWindowsPath } from "@threadlines/shared/shell";
 import { sessionKeyThreadId } from "@threadlines/shared/threadParticipants";
 import { SourceControlRepositoryService } from "./sourceControl/SourceControlRepositoryService.ts";
 import * as AzureDevOpsCli from "./sourceControl/AzureDevOpsCli.ts";
 import * as BitbucketApi from "./sourceControl/BitbucketApi.ts";
+import * as GiteaApi from "./sourceControl/GiteaApi.ts";
 import * as GitHubCli from "./sourceControl/GitHubCli.ts";
 import * as GitLabCli from "./sourceControl/GitLabCli.ts";
 import * as SourceControlProviderRegistry from "./sourceControl/SourceControlProviderRegistry.ts";
@@ -1562,6 +1567,10 @@ const PullRequestsRpcLayer = WsPullRequestsRpcGroup.toLayer(
 const IssuesRpcLayer = WsIssuesRpcGroup.toLayer(
   Effect.gen(function* () {
     const issues = yield* IssueService;
+    const sourceControlAuthEvents = yield* Effect.serviceOption(SourceControlAuthEvents);
+    const notifyAuthChanged = Option.isSome(sourceControlAuthEvents)
+      ? sourceControlAuthEvents.value.notifyChanged.pipe(Effect.asVoid, Effect.ignore)
+      : Effect.void;
     return WsIssuesRpcGroup.of({
       [WS_METHODS.issuesList]: (input) =>
         observeRpcEffect(WS_METHODS.issuesList, issues.list(input), { "rpc.aggregate": "issues" }),
@@ -1601,6 +1610,30 @@ const IssuesRpcLayer = WsIssuesRpcGroup.toLayer(
         observeRpcEffect(WS_METHODS.issuesSetReaction, issues.setReaction(input), {
           "rpc.aggregate": "issues",
         }),
+      [WS_METHODS.issuesSubscribeSeen]: () =>
+        observeRpcStream(WS_METHODS.issuesSubscribeSeen, issues.subscribeSeen, {
+          "rpc.aggregate": "issues",
+        }),
+      [WS_METHODS.issuesUpdateSeen]: (input) =>
+        observeRpcEffect(WS_METHODS.issuesUpdateSeen, issues.updateSeen(input), {
+          "rpc.aggregate": "issues",
+        }),
+      [WS_METHODS.issuesJiraStatus]: () =>
+        observeRpcEffect(WS_METHODS.issuesJiraStatus, issues.jiraStatus, {
+          "rpc.aggregate": "issues",
+        }),
+      [WS_METHODS.issuesJiraSaveCredentials]: (input) =>
+        observeRpcEffect(
+          WS_METHODS.issuesJiraSaveCredentials,
+          issues.jiraSaveCredentials(input).pipe(Effect.tap(() => notifyAuthChanged)),
+          { "rpc.aggregate": "issues" },
+        ),
+      [WS_METHODS.issuesJiraClearCredentials]: (input) =>
+        observeRpcEffect(
+          WS_METHODS.issuesJiraClearCredentials,
+          issues.jiraClearCredentials(input).pipe(Effect.tap(() => notifyAuthChanged)),
+          { "rpc.aggregate": "issues" },
+        ),
     });
   }),
 );
@@ -1672,6 +1705,7 @@ const makeCoreRpcLayer = (
       const agentSettingsChanges = yield* AgentSettingsChanges;
       const agentSecretRequests = yield* AgentSecretRequests;
       const threadSearch = yield* ThreadSearch;
+      const threadStorageEstimatorOption = yield* Effect.serviceOption(ThreadStorageEstimator);
       const usage = yield* UsageService;
       const orchestrationEngine = yield* OrchestrationEngineService;
       const threadBootstrap = yield* ThreadBootstrap;
@@ -1721,8 +1755,11 @@ const makeCoreRpcLayer = (
         yield* SourceControlToolMaintenance.SourceControlToolMaintenance;
       const githubAuth = yield* GitHubAuth.GitHubAuth;
       const gitlabAuth = yield* GitLabAuth.GitLabAuth;
+      const azureDevOpsAuth = yield* AzureDevOpsAuth.AzureDevOpsAuth;
       const bitbucketApi = yield* BitbucketApi.BitbucketApi;
+      const giteaApi = yield* GiteaApi.GiteaApi;
       const sourceControlAuthEvents = yield* Effect.serviceOption(SourceControlAuthEvents);
+      const issueService = yield* Effect.serviceOption(IssueService);
       const sourceControlProviderRegistry = yield* Effect.serviceOption(
         SourceControlProviderRegistry.SourceControlProviderRegistry,
       );
@@ -1739,12 +1776,16 @@ const makeCoreRpcLayer = (
           if (pullRequests.invalidateAuthCaches) {
             yield* pullRequests.invalidateAuthCaches;
           }
+          if (Option.isSome(issueService)) {
+            yield* issueService.value.invalidateAuthCaches;
+          }
           if (repositoryIdentityResolver.invalidateAuthCache) {
             yield* repositoryIdentityResolver.invalidateAuthCache;
           }
         }
       }).pipe(Effect.ignore);
       const problemReports = yield* ProblemReports.ProblemReports;
+      const repositoryStars = yield* RepositoryStars.RepositoryStars;
       const automaticGitFetchInterval = serverSettings.getSettings.pipe(
         Effect.map((settings) => settings.automaticGitFetchInterval),
         Effect.catch((cause) =>
@@ -2383,6 +2424,42 @@ const makeCoreRpcLayer = (
             ),
             { "rpc.aggregate": "orchestration" },
           ),
+        [ORCHESTRATION_WS_METHODS.estimateThreadStorage]: (input) =>
+          observeRpcEffect(
+            ORCHESTRATION_WS_METHODS.estimateThreadStorage,
+            Option.isSome(threadStorageEstimatorOption)
+              ? threadStorageEstimatorOption.value
+                  .estimateThreadStorage(input)
+                  .pipe(
+                    Effect.tapError((cause) =>
+                      Effect.logError("orchestration thread storage estimate failed", { cause }),
+                    ),
+                  )
+              : Effect.fail(
+                  new OrchestrationEstimateThreadStorageError({
+                    message: "Thread storage estimation is not available on this server",
+                  }),
+                ),
+            { "rpc.aggregate": "orchestration" },
+          ),
+        [ORCHESTRATION_WS_METHODS.measureDeletedThreadRecovery]: (input) =>
+          observeRpcEffect(
+            ORCHESTRATION_WS_METHODS.measureDeletedThreadRecovery,
+            Option.isSome(threadStorageEstimatorOption)
+              ? threadStorageEstimatorOption.value.measureDeletedThreadRecovery(input).pipe(
+                  Effect.tapError((cause) =>
+                    Effect.logError("orchestration deleted thread recovery check failed", {
+                      cause,
+                    }),
+                  ),
+                )
+              : Effect.fail(
+                  new OrchestrationEstimateThreadStorageError({
+                    message: "Thread storage recovery measurement is not available on this server",
+                  }),
+                ),
+            { "rpc.aggregate": "orchestration" },
+          ),
         [ORCHESTRATION_WS_METHODS.subscribeThread]: (input) =>
           observeRpcStreamEffect(
             ORCHESTRATION_WS_METHODS.subscribeThread,
@@ -2788,9 +2865,32 @@ const makeCoreRpcLayer = (
           Effect.all({
             tools: sourceControlToolMaintenance.getState,
             githubAuth: githubAuth.getState,
+            azureAuth: azureDevOpsAuth.getState,
           }),
         [WS_METHODS.serverStartGitHubAuth]: (input) => githubAuth.start(input),
         [WS_METHODS.serverCancelGitHubAuth]: (input) => githubAuth.cancel(input),
+        [WS_METHODS.serverSwitchGitHubAccount]: (input) =>
+          observeRpcEffect(WS_METHODS.serverSwitchGitHubAccount, githubAuth.switchAccount(input), {
+            "rpc.aggregate": "server",
+          }),
+        [WS_METHODS.serverStartAzureDevOpsAuth]: () =>
+          observeRpcEffect(WS_METHODS.serverStartAzureDevOpsAuth, azureDevOpsAuth.start, {
+            "rpc.aggregate": "server",
+          }),
+        [WS_METHODS.serverCancelAzureDevOpsAuth]: () =>
+          observeRpcEffect(WS_METHODS.serverCancelAzureDevOpsAuth, azureDevOpsAuth.cancel, {
+            "rpc.aggregate": "server",
+          }),
+        [WS_METHODS.serverSignInAzureDevOpsPat]: (input) =>
+          observeRpcEffect(
+            WS_METHODS.serverSignInAzureDevOpsPat,
+            azureDevOpsAuth.signInWithPat(input),
+            { "rpc.aggregate": "server" },
+          ),
+        [WS_METHODS.serverSignOutAzureDevOps]: (input) =>
+          observeRpcEffect(WS_METHODS.serverSignOutAzureDevOps, azureDevOpsAuth.signOut(input), {
+            "rpc.aggregate": "server",
+          }),
         [WS_METHODS.serverSignInSourceControlToken]: (input) =>
           observeRpcEffect(
             WS_METHODS.serverSignInSourceControlToken,
@@ -2799,10 +2899,17 @@ const makeCoreRpcLayer = (
                   ...(input.host !== undefined ? { host: input.host } : {}),
                   token: input.token,
                 })
-              : gitlabAuth.signInWithToken({
-                  ...(input.host !== undefined ? { host: input.host } : {}),
-                  token: input.token,
-                }),
+              : input.provider === "gitlab"
+                ? gitlabAuth.signInWithToken({
+                    ...(input.host !== undefined ? { host: input.host } : {}),
+                    token: input.token,
+                  })
+                : giteaApi
+                    .signInWithToken({
+                      ...(input.host !== undefined ? { host: input.host } : {}),
+                      token: input.token,
+                    })
+                    .pipe(Effect.tap(() => invalidateSourceControlAuthCaches)),
             { "rpc.aggregate": "server" },
           ),
         [WS_METHODS.serverSignOutSourceControlHost]: (input) =>
@@ -2813,9 +2920,15 @@ const makeCoreRpcLayer = (
                   host: input.host,
                   ...(input.account !== undefined ? { account: input.account } : {}),
                 })
-              : gitlabAuth.signOut({
-                  host: input.host,
-                }),
+              : input.provider === "gitlab"
+                ? gitlabAuth.signOut({
+                    host: input.host,
+                  })
+                : giteaApi
+                    .signOut({
+                      host: input.host,
+                    })
+                    .pipe(Effect.tap(() => invalidateSourceControlAuthCaches)),
             { "rpc.aggregate": "server" },
           ),
         [WS_METHODS.serverSaveBitbucketCredentials]: (input) =>
@@ -2840,6 +2953,30 @@ const makeCoreRpcLayer = (
           observeRpcEffect(WS_METHODS.serverReportProblem, problemReports.submit(input), {
             "rpc.aggregate": "server",
           }),
+        [WS_METHODS.serverGetRepositoryStarStatus]: () =>
+          observeRpcEffect(
+            WS_METHODS.serverGetRepositoryStarStatus,
+            requireOwner(WS_METHODS.serverGetRepositoryStarStatus).pipe(
+              Effect.andThen(repositoryStars.getStatus),
+            ),
+            { "rpc.aggregate": "server" },
+          ),
+        [WS_METHODS.serverStarRepository]: (input) =>
+          observeRpcEffect(
+            WS_METHODS.serverStarRepository,
+            requireOwner(WS_METHODS.serverStarRepository).pipe(
+              Effect.andThen(repositoryStars.star(input)),
+            ),
+            { "rpc.aggregate": "server" },
+          ),
+        [WS_METHODS.serverRecordGitHubStarEvent]: (input) =>
+          observeRpcEffect(
+            WS_METHODS.serverRecordGitHubStarEvent,
+            input.kind === "link_clicked" || currentSession.role === "owner"
+              ? repositoryStars.recordEvent(input)
+              : Effect.void,
+            { "rpc.aggregate": "server" },
+          ),
         [WS_METHODS.serverUpdateSourceControlTool]: (input) =>
           observeRpcEffect(
             WS_METHODS.serverUpdateSourceControlTool,
@@ -3780,9 +3917,46 @@ const makeCoreRpcLayer = (
             // gone the thread that lived in it has no way back.
             ensureWorktreeRemovable({
               worktreePath: input.path,
-              readThreads: projectionSnapshotQuery
-                .getShellSnapshot()
-                .pipe(Effect.map((snapshot) => snapshot.threads)),
+              failClosed: input.onlyIfUnreferenced === true,
+              readThreads:
+                input.onlyIfUnreferenced === true
+                  ? Effect.all([
+                      projectionSnapshotQuery.getShellSnapshot(),
+                      projectionSnapshotQuery.getArchivedShellSnapshot(),
+                    ]).pipe(
+                      Effect.map(([live, archived]) => {
+                        const projectById = new Map<
+                          string,
+                          { readonly title: string; readonly workspaceRoot: string }
+                        >();
+                        for (const project of [...live.projects, ...archived.projects]) {
+                          projectById.set(project.id, {
+                            title: project.title,
+                            workspaceRoot: project.workspaceRoot,
+                          });
+                        }
+                        const survivingThreads = [...live.threads, ...archived.threads].map(
+                          (thread) => ({
+                            ...thread,
+                            worktreePath:
+                              thread.worktreePath ??
+                              projectById.get(thread.projectId)?.workspaceRoot ??
+                              null,
+                          }),
+                        );
+                        const projectRootGuards = [...projectById.entries()].map(
+                          ([projectId, project]) => ({
+                            id: `project:${projectId}`,
+                            title: project.title,
+                            worktreePath: project.workspaceRoot,
+                          }),
+                        );
+                        return [...survivingThreads, ...projectRootGuards];
+                      }),
+                    )
+                  : projectionSnapshotQuery
+                      .getShellSnapshot()
+                      .pipe(Effect.map((snapshot) => snapshot.threads)),
             }).pipe(
               Effect.andThen(
                 gitWorkflow
@@ -4466,9 +4640,11 @@ export const websocketRpcRouteLayer = Layer.unwrap(
     const providerMaintenance = yield* ProviderMaintenanceRunner.ProviderMaintenanceRunner;
     const githubSignIn = yield* GitHubAuth.GitHubAuth;
     const gitlabSignIn = yield* GitLabAuth.GitLabAuth;
+    const azureDevOpsSignIn = yield* AzureDevOpsAuth.AzureDevOpsAuth;
     const sourceControlAuthEventsOption = yield* Effect.serviceOption(SourceControlAuthEvents);
     const secretStoreOption = yield* Effect.serviceOption(ServerSecretStore);
     const problemReports = yield* ProblemReports.ProblemReports;
+    const repositoryStars = yield* RepositoryStars.RepositoryStars;
     const threadBootstrap = yield* ThreadBootstrap;
     const terminalManager = yield* TerminalManager;
     const pushAlerts = yield* PushAlerts;
@@ -4635,12 +4811,14 @@ export const websocketRpcRouteLayer = Layer.unwrap(
               ),
               Layer.provide(Layer.succeed(GitHubAuth.GitHubAuth, githubSignIn)),
               Layer.provide(Layer.succeed(GitLabAuth.GitLabAuth, gitlabSignIn)),
+              Layer.provide(Layer.succeed(AzureDevOpsAuth.AzureDevOpsAuth, azureDevOpsSignIn)),
               Layer.provide(
                 Option.isSome(sourceControlAuthEventsOption)
                   ? Layer.succeed(SourceControlAuthEvents, sourceControlAuthEventsOption.value)
                   : Layer.empty,
               ),
               Layer.provide(Layer.succeed(ProblemReports.ProblemReports, problemReports)),
+              Layer.provide(Layer.succeed(RepositoryStars.RepositoryStars, repositoryStars)),
               Layer.provide(Layer.succeed(ThreadBootstrap, threadBootstrap)),
               Layer.provideMerge(RpcSerialization.layerJson),
               Layer.provide(
@@ -4655,16 +4833,33 @@ export const websocketRpcRouteLayer = Layer.unwrap(
                         Layer.provide(Layer.succeed(ServerSecretStore, secretStoreOption.value)),
                       )
                     : BitbucketApi.layer.pipe(Layer.provide(vcsLayer));
+                  const giteaLayer = Option.isSome(secretStoreOption)
+                    ? GiteaApi.layer.pipe(
+                        Layer.provide(vcsLayer),
+                        Layer.provide(Layer.succeed(ServerSecretStore, secretStoreOption.value)),
+                      )
+                    : GiteaApi.layer.pipe(Layer.provide(vcsLayer));
+                  const azureDevOpsLayer = Option.isSome(secretStoreOption)
+                    ? AzureDevOpsCli.layer.pipe(
+                        Layer.provide(Layer.succeed(ServerSecretStore, secretStoreOption.value)),
+                      )
+                    : AzureDevOpsCli.layer;
                   const discoveryLayer = SourceControlDiscoveryLayer.layer.pipe(
                     Layer.provide(
                       SourceControlProviderRegistry.layer.pipe(
                         Layer.provide(
                           Layer.mergeAll(
-                            AzureDevOpsCli.layer,
+                            azureDevOpsLayer,
                             bitbucketLayer,
+                            giteaLayer,
                             GitHubCli.layer,
                             GitLabCli.layer,
                           ),
+                        ),
+                        Layer.provide(
+                          Option.isSome(secretStoreOption)
+                            ? Layer.succeed(ServerSecretStore, secretStoreOption.value)
+                            : Layer.empty,
                         ),
                         Layer.provideMerge(GitVcsDriver.layer),
                         Layer.provide(
@@ -4675,7 +4870,7 @@ export const websocketRpcRouteLayer = Layer.unwrap(
                     Layer.provide(VcsProcess.layer),
                     Layer.provide(Layer.succeed(ServerSettingsService, serverSettings)),
                   );
-                  return Layer.mergeAll(discoveryLayer, bitbucketLayer).pipe(
+                  return Layer.mergeAll(discoveryLayer, bitbucketLayer, giteaLayer).pipe(
                     Layer.provide(VcsProcess.layer),
                   );
                 })(),

@@ -96,6 +96,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   linkedThreadRead: Schema.optionalKey(Schema.Boolean),
   /** The server accepts `links.noteFleetViewed` for anonymous Fleet visit counts. */
   fleetViewTelemetry: Schema.optionalKey(Schema.Boolean),
+  /** The server accepts `server.recordGitHubStarEvent` for anonymous GitHub star prompt telemetry. */
+  githubStarTelemetry: Schema.optionalKey(Schema.Boolean),
   /** The server runs scheduled tasks. Absent until a server ships them. */
   scheduledTasks: Schema.optionalKey(Schema.Boolean),
   /** The server keeps a theme library (`themes.*`, docs/design/custom-themes.md). */
@@ -266,6 +268,12 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
    */
   worktreeRecoverySnapshots: Schema.optionalKey(Schema.Boolean),
   /**
+   * The server honors `deleteBranchName` on `vcs.removeWorktree` to also remove
+   * shipped local branches after deleting their worktrees. Older servers omit
+   * it; clients hide the branch-deletion option and omit `deleteBranchName`.
+   */
+  worktreeRemoveDeleteBranch: Schema.optionalKey(Schema.Boolean),
+  /**
    * The server supports transferring uncommitted changes between the local
    * checkout and a worktree (`vcs.handoffCheckout`). Older servers omit it;
    * clients hide checkout handoff actions for them.
@@ -285,6 +293,26 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
    */
   sourceControlHostAuth: Schema.optionalKey(Schema.Boolean),
   /**
+   * The server supports Gitea / Forgejo / Codeberg multi-host token sign-in,
+   * sign-out, repository browsing, and publishing (including optional `host` on
+   * `sourceControl.publishRepository`). Older servers omit it.
+   */
+  giteaHostAuth: Schema.optionalKey(Schema.Boolean),
+  /**
+   * The server supports switching the active GitHub CLI account on a host
+   * (`server.switchGitHubAccount`). Older servers omit it; clients hide the
+   * same-host account switch button for them.
+   */
+  gitHubAccountSwitch: Schema.optionalKey(Schema.Boolean),
+  /**
+   * The server supports guided in-app Azure DevOps sign-in (Microsoft Entra ID
+   * device-code login and organization PAT login) and sign-out
+   * (`server.startAzureDevOpsAuth`, `server.cancelAzureDevOpsAuth`,
+   * `server.signInAzureDevOpsPat`, `server.signOutAzureDevOps`). Older servers
+   * omit it; clients keep the CLI sign-in hint unchanged for them.
+   */
+  azureDevOpsHostAuth: Schema.optionalKey(Schema.Boolean),
+  /**
    * The server honors `host` on `sourceControl.listRepositories` and supports
    * repository browsing across GitHub, GitLab, Bitbucket, and Azure DevOps.
    * Older servers ignore `host` and browse GitHub only.
@@ -296,6 +324,39 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
    * clients keep GitLab auto-fix and server-side auto-merge hidden for them.
    */
   gitLabPullRequestAutomation: Schema.optionalKey(Schema.Boolean),
+  /**
+   * The server links Bitbucket Cloud pull requests from assistant messages,
+   * supports Bitbucket PR lookup, and watches them for auto-fix. Older servers
+   * omit it; clients keep Bitbucket auto-fix hidden for them.
+   */
+  bitbucketPullRequestAutomation: Schema.optionalKey(Schema.Boolean),
+  /**
+   * The server links Azure DevOps pull requests from assistant messages,
+   * supports Azure DevOps PR lookup and policy checks, and watches them for
+   * auto-fix. Older servers omit it; clients keep Azure DevOps auto-fix hidden
+   * for them.
+   */
+  azureDevOpsPullRequestAutomation: Schema.optionalKey(Schema.Boolean),
+  /**
+   * The server links Gitea, Forgejo, and Codeberg pull requests from assistant
+   * messages, supports PR lookup and review, and watches them for auto-fix.
+   * Older servers omit it; clients keep Gitea auto-fix hidden for them.
+   */
+  giteaPullRequestAutomation: Schema.optionalKey(Schema.Boolean),
+  /**
+   * The server persists and applies per-project Source Control overrides
+   * (`ServerSettings.sourceControlProjectOverrides`) and honors optional
+   * `projectId` on Git and worktree RPC inputs. Older servers omit it; clients
+   * hide the per-project Source Control scope picker and omit `projectId`.
+   */
+  sourceControlProjectOverrides: Schema.optionalKey(Schema.Boolean),
+  /**
+   * The server persists and enforces scoped Agent Git rules (`agentGitBlock*`
+   * computer defaults and per-project overrides) across provider hooks,
+   * approval gates, and turn instructions. Older servers omit it; clients hide
+   * the Agent Git rules section in both computer and project views.
+   */
+  sourceControlAgentGitRules: Schema.optionalKey(Schema.Boolean),
   /**
    * A Grok agent can answer and review on the side in a room on this server:
    * it runs locked down in Grok's own read-only sandbox, which keeps a
@@ -337,10 +398,32 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
    */
   computerControl: Schema.optionalKey(Schema.Boolean),
   /**
-   * The Issues page and `issues.*` RPCs across GitHub, GitLab, and Azure DevOps.
-   * Older servers omit it; clients hide the Issues rail button and palette entry for them.
+   * The Issues page and `issues.*` RPCs across GitHub, GitLab, Azure DevOps,
+   * Gitea/Forgejo/Codeberg, and Jira Cloud. Older servers omit it; clients hide
+   * the Issues rail button and palette entry for them.
    */
   issues: Schema.optionalKey(Schema.Boolean),
+  /**
+   * The server persists and streams workspace issue seen watermarks (`issues.subscribeSeen`,
+   * `issues.updateSeen`) so unread dots and auth evictions sync across desktop and phone.
+   * Older servers omit it; clients keep localStorage watermarks for them.
+   */
+  issuesSeenSync: Schema.optionalKey(Schema.Boolean),
+  /**
+   * The server supports Jira Cloud integration and credential RPCs (`issues.jiraStatus`,
+   * `issues.jiraSaveCredentials`, `issues.jiraClearCredentials`). Older servers omit it.
+   */
+  issuesJira: Schema.optionalKey(Schema.Boolean),
+  /**
+   * The server supports Gitea, Forgejo, and Codeberg issues through `issues.*` RPCs.
+   * Older servers omit it; clients skip polling Gitea-only workspaces for them.
+   */
+  issuesGitea: Schema.optionalKey(Schema.Boolean),
+  /**
+   * The server implements the Jujutsu (`jj`) VCS driver, repository detection,
+   * checkpoints, workspaces, and optional `vcsKind`/`jj` status metadata.
+   */
+  vcsJujutsu: Schema.optionalKey(Schema.Boolean),
 });
 export type ExecutionEnvironmentCapabilities = typeof ExecutionEnvironmentCapabilities.Type;
 

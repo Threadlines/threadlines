@@ -304,11 +304,18 @@ const listTools = async (url: string, token: string) => {
     opened.session,
   );
   const body = (await response.json()) as {
-    result: { tools: Array<{ name: string; inputSchema: { type?: unknown } }> };
+    result: {
+      tools: Array<{
+        name: string;
+        inputSchema: { type?: unknown };
+        _meta?: Record<string, unknown>;
+      }>;
+    };
   };
   return {
     status: 200,
     tools: body.result.tools.map((tool) => tool.name).toSorted(),
+    metaByTool: Object.fromEntries(body.result.tools.map((tool) => [tool.name, tool._meta])),
     // MCP clients reject a whole list over one tool whose input isn't an
     // object; Claude then drops every tool on the endpoint.
     nonObjectInputs: body.result.tools
@@ -1262,6 +1269,162 @@ describe("MCP endpoints", () => {
           yield* mcpSessionRegistry.revoke(
             participantSessionKey(THREAD, AGENT),
             standard.generation,
+          );
+        }),
+      ).pipe(onLoopback),
+    );
+  });
+
+  it("emits antigravity/alwaysLoad on up-front tools across all five MCP servers and supports toggling compactDeferredTools on live credentials", async () => {
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const base = yield* serve(
+            Layer.mergeAll(
+              McpHttpServer.layer.pipe(
+                Layer.provide(Layer.mock(PreviewAutomationBroker.PreviewAutomationBroker)({})),
+                Layer.provide(
+                  Layer.succeed(ProjectionSnapshotQuery, {
+                    getThreadShellById: () => Effect.succeed(Option.none()),
+                    getThreadDetailById: () => Effect.succeed(Option.none()),
+                  } as never),
+                ),
+              ),
+              McpRoomServer.layer.pipe(Layer.provide(roomServerStubs(undefined, ROOM_THREAD))),
+              McpPagesServer.layer.pipe(
+                Layer.provide(Layer.mock(AgentPages)({ assetsDirOf: () => null })),
+              ),
+              McpCommandsServer.layer.pipe(Layer.provide(Layer.mock(CommandRuns)({}))),
+              McpDeviceServer.layer.pipe(
+                Layer.provide(Layer.mock(DeviceService)({})),
+                Layer.provide(
+                  Layer.succeed(ProjectionSnapshotQuery, {
+                    getThreadShellById: () => Effect.succeed(Option.none()),
+                    getThreadDetailById: () => Effect.succeed(Option.none()),
+                  } as never),
+                ),
+              ),
+            ),
+          );
+
+          const credential = yield* mcpSessionRegistry.credentialFor({
+            sessionKey: THREAD,
+            browser: true,
+            room: true,
+            pages: true,
+            commands: true,
+            device: true,
+            compactDeferredTools: true,
+          });
+          const side = yield* mcpSessionRegistry.credentialFor({
+            sessionKey: sideSessionKey(THREAD, SIDE_TURN, AGENT),
+            browser: false,
+            room: true,
+            sideKind: "review",
+            compactDeferredTools: true,
+          });
+          // Normal thread key minted with `sideKind` must also refuse compact dispatch updates.
+          const sideByKind = yield* mcpSessionRegistry.credentialFor({
+            sessionKey: THREAD,
+            browser: false,
+            room: true,
+            sideKind: "review",
+            compactDeferredTools: true,
+          });
+
+          // Before flipping off compact mode, room and pages list tool_help / tool_call.
+          const compactPages = yield* Effect.promise(() =>
+            listTools(`${base}/mcp/pages`, credential.token),
+          );
+          expect("tools" in compactPages ? compactPages.tools : []).toContain("tool_help");
+
+          // Toggling compactDeferredTools off on the live credential exposes all tools directly
+          // while keeping side runtimes untouched.
+          yield* mcpSessionRegistry.setCompactDeferredTools(THREAD, credential.generation, false);
+          yield* mcpSessionRegistry.setCompactDeferredTools(
+            sideSessionKey(THREAD, SIDE_TURN, AGENT),
+            side.generation,
+            true,
+          );
+          yield* mcpSessionRegistry.setCompactDeferredTools(THREAD, sideByKind.generation, true);
+          const sideScope = yield* mcpSessionRegistry.resolve(side.token);
+          const sideByKindScope = yield* mcpSessionRegistry.resolve(sideByKind.token);
+          expect(sideScope?.compactDeferredTools).toBeUndefined();
+          expect(sideByKindScope?.compactDeferredTools).toBeUndefined();
+
+          const browserListed = yield* Effect.promise(() =>
+            listTools(`${base}/mcp`, credential.token),
+          );
+          const roomListed = yield* Effect.promise(() =>
+            listTools(`${base}/mcp/room`, credential.token),
+          );
+          const pagesListed = yield* Effect.promise(() =>
+            listTools(`${base}/mcp/pages`, credential.token),
+          );
+          const commandsListed = yield* Effect.promise(() =>
+            listTools(`${base}/mcp/commands`, credential.token),
+          );
+          const deviceListed = yield* Effect.promise(() =>
+            listTools(`${base}/mcp/device`, credential.token),
+          );
+
+          if (
+            !("metaByTool" in browserListed) ||
+            !("metaByTool" in roomListed) ||
+            !("metaByTool" in pagesListed) ||
+            !("metaByTool" in commandsListed) ||
+            !("metaByTool" in deviceListed)
+          ) {
+            throw new Error("Expected tools/list responses from all five MCP servers");
+          }
+
+          // Browser: 5 up-front tools (including hand-registered browser_screenshot) eager;
+          // on-demand tools carry anthropic/alwaysLoad: false without antigravity/alwaysLoad.
+          for (const name of [
+            "browser_snapshot",
+            "browser_screenshot",
+            "browser_navigate",
+            "browser_click",
+            "browser_type",
+          ]) {
+            expect(browserListed.metaByTool[name]).toEqual({ "antigravity/alwaysLoad": true });
+          }
+          expect(browserListed.metaByTool["browser_tabs"]).toEqual({
+            "anthropic/alwaysLoad": false,
+          });
+
+          // Room: direct tools (no tool_help/tool_call), up-front tools eager, on-demand lazy.
+          expect(roomListed.tools).not.toContain("tool_help");
+          expect(roomListed.tools).not.toContain("tool_call");
+          expect(roomListed.metaByTool["app_guide"]).toEqual({ "antigravity/alwaysLoad": true });
+          expect(roomListed.metaByTool["room_ask"]).toEqual({ "antigravity/alwaysLoad": true });
+          expect(roomListed.metaByTool["schedule_create"]).toEqual({
+            "anthropic/alwaysLoad": false,
+          });
+
+          // Pages: direct tools (no tool_help/tool_call), show_page/preview_page eager, themes lazy.
+          expect(pagesListed.tools).not.toContain("tool_help");
+          expect(pagesListed.metaByTool["show_page"]).toEqual({ "antigravity/alwaysLoad": true });
+          expect(pagesListed.metaByTool["preview_page"]).toEqual({
+            "antigravity/alwaysLoad": true,
+          });
+          expect(pagesListed.metaByTool["preview_theme"]).toEqual({
+            "anthropic/alwaysLoad": false,
+          });
+
+          // Commands & device: hand-registered tools emit antigravity/alwaysLoad: true.
+          expect(commandsListed.metaByTool["ask_user_to_run"]).toEqual({
+            "antigravity/alwaysLoad": true,
+          });
+          for (const name of ["device_list", "device_open", "device_screenshot", "device_close"]) {
+            expect(deviceListed.metaByTool[name]).toEqual({ "antigravity/alwaysLoad": true });
+          }
+
+          yield* mcpSessionRegistry.revoke(THREAD, credential.generation);
+          yield* mcpSessionRegistry.revoke(THREAD, sideByKind.generation);
+          yield* mcpSessionRegistry.revoke(
+            sideSessionKey(THREAD, SIDE_TURN, AGENT),
+            side.generation,
           );
         }),
       ).pipe(onLoopback),

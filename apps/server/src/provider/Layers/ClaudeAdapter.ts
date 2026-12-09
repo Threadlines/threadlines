@@ -33,6 +33,7 @@ import {
 } from "@anthropic-ai/claude-agent-sdk";
 import { CLAUDE_SYNTHETIC_MODEL } from "@threadlines/shared/claudeSubagentActivity";
 import { parseCliArgs } from "@threadlines/shared/cliArgs";
+import { parseBooleanEnvFlag } from "@threadlines/shared/envFlag";
 import { effectiveRuntimeMode } from "@threadlines/shared/runtimeMode";
 import { usageResetTimeMs } from "@threadlines/shared/usageLimits";
 import { compareSemverVersions, parseSemver } from "@threadlines/shared/semver";
@@ -129,6 +130,7 @@ import {
 import { PAGE_ASSETS_DIR_NAME, ensurePageAssetsDir } from "../../pages/PageStore.ts";
 import { FILE_LINK_INSTRUCTIONS } from "../fileLinkInstructions.ts";
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Deferred from "effect/Deferred";
@@ -178,6 +180,7 @@ import { buildComputerInstructions } from "../computerInstructions.ts";
 import { buildDeviceInstructions } from "../deviceInstructions.ts";
 import { mcpSessionRegistry } from "../../mcp/McpSessionRegistry.ts";
 import { outsideWorkLookup } from "../outsideWorkLookup.ts";
+import { agentGitGuardLookup } from "../agentGitGuardLookup.ts";
 import { ROOM_TOOL_CALL_TIMEOUT } from "../../mcp/roomToolTimeouts.ts";
 import { buildGuideInstructions } from "../../mcp/guideTools.ts";
 import {
@@ -272,6 +275,7 @@ import {
   claudeWorkflowSnapshot,
 } from "../Drivers/ClaudeWorkflowRuns.ts";
 import { addProviderAuthHint, isProviderAuthErrorMessage } from "../providerAuthHints.ts";
+import { readEnvVar } from "../ProviderInstanceEnvironment.ts";
 import {
   type ClaudeLaunchTarget,
   claudeModelSupportsAutoRuntimeMode,
@@ -290,7 +294,11 @@ import {
   steerRejectedError,
 } from "../Errors.ts";
 import { type ClaudeAdapterShape } from "../Services/ClaudeAdapter.ts";
-import { estimatePartialFileChangeStat } from "./claudePartialToolInput.ts";
+import {
+  estimateFileChangeStatFromInput,
+  estimatePartialFileChangeStat,
+  supportsPartialFileChangeStat,
+} from "./claudePartialToolInput.ts";
 import { type EventNdjsonLogger, makeEventNdjsonLogger } from "./EventNdjsonLogger.ts";
 const encodeUnknownJsonStringExit = Schema.encodeUnknownExit(Schema.fromJsonString(Schema.Unknown));
 
@@ -574,13 +582,14 @@ interface ToolInFlight {
   readonly partialInputJson: string;
   readonly partialInputScan?: PartialJsonScanState;
   readonly lastEmittedInputFingerprint?: string;
-  /** Throttle marker for streamed file-change estimates: last emitted +/-
-   *  counts and when, so unchanged counts and sub-interval deltas are
-   *  skipped. */
+  /** Throttle marker for streamed file-change estimates: when the partial
+   *  buffer was last checked (monotonic ns) and the last emitted +/- counts, so
+   *  unchanged counts, sub-interval deltas, and large pre-path buffers are all
+   *  throttled even across wall-clock adjustments. */
   readonly partialStatsEmit?: {
-    readonly atMs: number;
-    readonly additions: number;
-    readonly deletions: number;
+    readonly checkedAtNs: bigint;
+    readonly additions?: number;
+    readonly deletions?: number;
   };
 }
 
@@ -708,11 +717,20 @@ interface ClaudeSessionContext {
   resumeSessionId: string | undefined;
   /**
    * The conversation runs in Code Mode (experimental). Decided when it
-   * starts and kept in the resume cursor, because Claude Code resumes a Code
-   * Mode conversation only with Code Mode on. Cleared if Claude Code says a
-   * new conversation started without it.
+   * starts and kept in the resume cursor so turning off the new-thread switch
+   * never downgrades an active Code Mode chat. Cleared if Claude Code opens
+   * the session without Code Mode.
    */
   codeMode: boolean;
+  /** True once Claude Code's `system:init` frame has arrived for this process. */
+  initObserved: boolean;
+  /**
+   * Claude Code reported `code_mode_refusal` on a resumed session before
+   * `system:init`. If `init` arrives next (2.1.339+ moving the session to
+   * ordinary tools for good), `codeMode` clears; if the CLI refuses startup
+   * instead (older CLIs or transient failures), `codeMode` stays set.
+   */
+  codeModeRefusedBeforeInit: boolean;
   readonly pendingApprovals: Map<ApprovalRequestId, PendingApproval>;
   readonly pendingUserInputs: Map<ApprovalRequestId, PendingUserInput>;
   readonly turns: Array<{
@@ -873,6 +891,7 @@ interface ClaudeQueryRuntime extends AsyncIterable<SDKMessage> {
     readonly fastMode?: boolean | null;
     readonly ultracode?: boolean | null;
     readonly workflowSizeGuideline?: ClaudeWorkflowSizeGuideline | null;
+    readonly attribution?: { readonly commit: string; readonly pr: string } | null;
     readonly env?: Readonly<Record<string, string>> | null;
   }) => Promise<void>;
   readonly getContextUsage?: (opts?: {
@@ -1221,6 +1240,7 @@ export function lockDownClaudeQueryOptions(
   base: ClaudeQueryOptions,
   fork: { readonly resume: string | undefined; readonly forkSessionId: string | undefined },
   room?: ClaudeSideRoomTools,
+  projectInstructions?: string,
 ): ClaudeQueryOptions {
   // A settings file path would load that file; only the inline flags pass.
   const inline = typeof base.settings === "object" ? base.settings : undefined;
@@ -1232,6 +1252,7 @@ export function lockDownClaudeQueryOptions(
     autoMemoryEnabled: false,
   };
   const allowedTools = [...SIDE_ANSWER_CLAUDE_TOOLS, ...(room?.toolIds ?? [])];
+  const brief = projectInstructions?.trim();
   return {
     ...(base.cwd !== undefined ? { cwd: base.cwd } : {}),
     ...(base.additionalDirectories !== undefined
@@ -1244,14 +1265,21 @@ export function lockDownClaudeQueryOptions(
       ? { pathToClaudeCodeExecutable: base.pathToClaudeCodeExecutable }
       : {}),
     // The setting and the switch both: the switch wins over any setting.
+    // Disable Claude Code's silent-turn progress reminder: side answers return
+    // one reply instead of narrating mid-turn updates to a waiting user.
     env: {
       ...withUsualCommandLookup(base.env ?? process.env),
       CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1",
+      CLAUDE_CODE_SILENT_TURN_REMINDER: "0",
     },
     settings,
     extraArgs: { "thinking-display": "summarized" },
     includePartialMessages: true,
-    systemPrompt: { type: "preset", preset: "claude_code", append: FILE_LINK_INSTRUCTIONS },
+    systemPrompt: {
+      type: "preset",
+      preset: "claude_code",
+      append: withClaudeProjectInstructions(FILE_LINK_INSTRUCTIONS, brief),
+    },
     mcpServers: room !== undefined ? { [ROOM_MCP_SERVER_NAME]: room.server } : {},
     ...(base.mcpServersDelivery !== undefined
       ? { mcpServersDelivery: base.mcpServersDelivery }
@@ -1391,6 +1419,8 @@ interface ClaudeFlagSettingsSnapshot {
   readonly promptSuggestionsSupported: boolean;
   /** Settings override for `CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION`, or inherit. */
   readonly promptSuggestions: ClaudePromptSuggestionsMode;
+  /** Whether Agent Git rules disable Claude's built-in commit and PR attribution. */
+  readonly disableAttribution: boolean;
 }
 
 type ClaudeWorkflowSizeGuideline = Exclude<ClaudeWorkflowSize, "default">;
@@ -1400,6 +1430,7 @@ type ClaudePromptSuggestionsMode = "on" | "off" | "inherit";
 interface ClaudeSettingsChoices {
   readonly workflowSize: ClaudeWorkflowSize;
   readonly promptSuggestions: ClaudePromptSuggestionsMode;
+  readonly disableAttribution: boolean;
 }
 
 /**
@@ -1421,6 +1452,7 @@ function withSettingsChoices(
         ? choices.workflowSize
         : null,
     promptSuggestions: snapshot.promptSuggestionsSupported ? choices.promptSuggestions : "inherit",
+    disableAttribution: choices.disableAttribution,
   };
 }
 
@@ -1496,6 +1528,7 @@ function deriveClaudeFlagSettings(
       workflowSizeGuideline: null,
       promptSuggestionsSupported,
       promptSuggestions: "inherit",
+      disableAttribution: false,
     },
     choices,
   );
@@ -1513,7 +1546,8 @@ function claudeFlagSettingsEqual(
     left.workflowSizeSupported === right.workflowSizeSupported &&
     left.workflowSizeGuideline === right.workflowSizeGuideline &&
     left.promptSuggestionsSupported === right.promptSuggestionsSupported &&
-    left.promptSuggestions === right.promptSuggestions
+    left.promptSuggestions === right.promptSuggestions &&
+    left.disableAttribution === right.disableAttribution
   );
 }
 
@@ -3196,6 +3230,46 @@ const CLAUDE_PROPOSE_GOAL_TOOL_NAME = "ProposeGoal";
 
 /** Claude's tools that make its own later turns: refused while outside work marks the agent. */
 const CLAUDE_SELF_SCHEDULING_TOOL_MATCHER = `CronCreate|ScheduleWakeup|${CLAUDE_PROPOSE_GOAL_TOOL_NAME}`;
+/** Claude's shell execution tools checked against live Agent Git rules. */
+const CLAUDE_AGENT_GIT_SHELL_TOOL_MATCHER = "Bash|PowerShell";
+const CLAUDE_COMMAND_ALLOWED_DOMAINS_TOOLS = new Set(["bash", "powershell", "monitor"]);
+
+/**
+ * Extra outbound hosts a sandboxed command asked to reach for this run alone
+ * (Claude Code 2.1.340+ `allowed_domains` on `Bash`, `PowerShell`, or
+ * `Monitor`). Ignores tools like `WebSearch` where `allowed_domains` filters
+ * search results instead of opening sandbox network access.
+ */
+export function claudeCommandAllowedDomains(
+  toolName: string,
+  toolInput: Record<string, unknown>,
+): ReadonlyArray<string> | undefined {
+  const normalizedTool = toolName.trim().toLowerCase();
+  if (!CLAUDE_COMMAND_ALLOWED_DOMAINS_TOOLS.has(normalizedTool)) {
+    return undefined;
+  }
+  if (
+    normalizedTool === "monitor" &&
+    nonEmptyString(toolInput.command ?? toolInput.cmd) === undefined
+  ) {
+    return undefined;
+  }
+  const raw = toolInput.allowed_domains;
+  if (!Array.isArray(raw)) {
+    return undefined;
+  }
+  const seen = new Set<string>();
+  const domains: Array<string> = [];
+  for (const entry of raw) {
+    const trimmed = nonEmptyString(entry);
+    if (trimmed === undefined || seen.has(trimmed)) {
+      continue;
+    }
+    seen.add(trimmed);
+    domains.push(trimmed);
+  }
+  return domains.length > 0 ? domains : undefined;
+}
 const CLAUDE_OUTSIDE_WORK_SCHEDULE_REASON =
   "An outside agent's work ran in this session, so you can't set check-backs or goals here until it starts fresh. The outside agent can check back itself.";
 /** Unanswered goal commands remembered past their wait. */
@@ -3242,6 +3316,61 @@ function claudeUnansweredAnnotations(input: {
 const MINIMUM_CLAUDE_HOOK_ON_FAILURE_VERSION = "2.1.317";
 /** The first Claude Code that reads CLAUDE_CODE_EXPERIMENTAL_CODE_MODE from `--settings`. */
 const MINIMUM_CLAUDE_CODE_MODE_VERSION = "2.1.323";
+
+/** The first Claude Code that can fork or resume a Code Mode conversation with Code Mode off. */
+const MINIMUM_CLAUDE_CODE_MODE_ORDINARY_FALLBACK_VERSION = "2.1.339";
+
+const CLAUDE_THIRD_PARTY_PROVIDER_ENV_NAMES = [
+  "CLAUDE_CODE_USE_BEDROCK",
+  "CLAUDE_CODE_USE_VERTEX",
+  "CLAUDE_CODE_USE_FOUNDRY",
+] as const;
+
+function isDefaultAnthropicBaseUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw);
+    return (
+      parsed.protocol === "https:" &&
+      parsed.hostname.toLowerCase() === "api.anthropic.com" &&
+      parsed.port === "" &&
+      (parsed.pathname === "" || parsed.pathname === "/") &&
+      parsed.search === "" &&
+      parsed.hash === "" &&
+      parsed.username === "" &&
+      parsed.password === ""
+    );
+  } catch {
+    return false;
+  }
+}
+
+function hasCustomClaudeApiRoute(environment: NodeJS.ProcessEnv): boolean {
+  const baseUrl = readEnvVar(environment, "ANTHROPIC_BASE_URL")?.trim();
+  if (baseUrl !== undefined && baseUrl.length > 0 && !isDefaultAnthropicBaseUrl(baseUrl)) {
+    return true;
+  }
+  return CLAUDE_THIRD_PARTY_PROVIDER_ENV_NAMES.some(
+    (name) => parseBooleanEnvFlag(readEnvVar(environment, name)?.toLowerCase()) === true,
+  );
+}
+
+/**
+ * Whether this Claude Code can open a Code Mode conversation without Code Mode
+ * (for a read-only room side answer). Older CLIs always refuse; 2.1.339+ moves
+ * first-party sessions to ordinary tools cleanly, while gateway/proxy and
+ * third-party routes still refuse.
+ */
+function claudeCanForkCodeModeWithoutCodeMode(
+  cliVersion: string | undefined,
+  environment: NodeJS.ProcessEnv,
+): boolean {
+  return (
+    !hasCustomClaudeApiRoute(environment) &&
+    cliVersion !== undefined &&
+    parseSemver(cliVersion) !== null &&
+    compareSemverVersions(cliVersion, MINIMUM_CLAUDE_CODE_MODE_ORDINARY_FALLBACK_VERSION) >= 0
+  );
+}
 
 /** The oldest Claude Code that reads MCP servers from the initialize request over stdin. */
 const MINIMUM_CLAUDE_MCP_SERVERS_DELIVERY_INITIALIZE_VERSION = "2.1.326";
@@ -3938,8 +4067,7 @@ function subagentFileChangeToolUses(
     if (classifyToolItemType(name) !== "file_change") {
       continue;
     }
-    const inputJson = encodeJsonStringForDiagnostics(input);
-    const estimate = inputJson ? estimatePartialFileChangeStat(name, inputJson) : null;
+    const estimate = estimateFileChangeStatFromInput(name, input);
     if (!estimate) {
       continue;
     }
@@ -4637,14 +4765,19 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
   options?: ClaudeAdapterLiveOptions,
 ) {
   const boundInstanceId = options?.instanceId ?? ProviderInstanceId.make("claudeAgent");
-  const currentSettingsChoices = Effect.all({
-    workflowSize: options?.workflowSize ?? Effect.succeed<ClaudeWorkflowSize>("default"),
-    promptSuggestions: (options?.promptSuggestions ?? Effect.succeed(undefined)).pipe(
-      Effect.map((value): ClaudePromptSuggestionsMode =>
-        value === true ? "on" : value === false ? "off" : "inherit",
+  const currentSettingsChoices = (sessionKey?: ThreadId) =>
+    Effect.all({
+      workflowSize: options?.workflowSize ?? Effect.succeed<ClaudeWorkflowSize>("default"),
+      promptSuggestions: (options?.promptSuggestions ?? Effect.succeed(undefined)).pipe(
+        Effect.map((value): ClaudePromptSuggestionsMode =>
+          value === true ? "on" : value === false ? "off" : "inherit",
+        ),
       ),
-    ),
-  });
+      disableAttribution:
+        sessionKey !== undefined
+          ? agentGitGuardLookup.isAttributionBlocked(sessionKey)
+          : Effect.succeed(false),
+    });
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const serverConfig = yield* ServerConfig;
@@ -5560,9 +5693,15 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     yield* updateResumeCursor(context);
   });
 
-  // Streamed file-change estimates re-emit at most twice a second per tool;
-  // between emissions the counts keep accumulating in the in-flight state.
-  const PARTIAL_FILE_CHANGE_EMIT_INTERVAL_MS = 500;
+  // Streamed file-change estimates re-check and re-emit at most twice a second
+  // per tool; between checks the counts keep accumulating in the in-flight state.
+  const PARTIAL_FILE_CHANGE_EMIT_INTERVAL_NS = 500_000_000n;
+  // Below this buffer size, a missing path usually means the leading path field
+  // is still streaming (e.g. `{"file_path":"/repo/...`), so let its closing
+  // quote emit right away. Once the buffer grows past this without a path (e.g.
+  // `content` or `old_string` arrived before `file_path`), throttle null checks
+  // on the same 500 ms cadence.
+  const PARTIAL_FILE_CHANGE_NULL_THROTTLE_MIN_BYTES = 1_024;
 
   /**
    * Surface a live `item.updated` for a file-change tool whose input JSON is
@@ -5577,12 +5716,21 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     message: SDKMessage,
   ) {
     const previousEmit = tool.partialStatsEmit;
-    const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
-    if (previousEmit && nowMs - previousEmit.atMs < PARTIAL_FILE_CHANGE_EMIT_INTERVAL_MS) {
+    const nowNs = yield* Clock.monotonicTimeNanos;
+    if (previousEmit && nowNs - previousEmit.checkedAtNs < PARTIAL_FILE_CHANGE_EMIT_INTERVAL_NS) {
       return;
     }
     const estimate = estimatePartialFileChangeStat(tool.toolName, tool.partialInputJson);
     if (!estimate) {
+      if (tool.partialInputJson.length >= PARTIAL_FILE_CHANGE_NULL_THROTTLE_MIN_BYTES) {
+        context.inFlightTools.set(blockIndex, {
+          ...tool,
+          partialStatsEmit: {
+            ...previousEmit,
+            checkedAtNs: nowNs,
+          },
+        });
+      }
       return;
     }
     if (
@@ -5590,6 +5738,14 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       previousEmit.additions === estimate.stat.additions &&
       previousEmit.deletions === estimate.stat.deletions
     ) {
+      context.inFlightTools.set(blockIndex, {
+        ...tool,
+        partialStatsEmit: {
+          checkedAtNs: nowNs,
+          additions: previousEmit.additions,
+          deletions: previousEmit.deletions,
+        },
+      });
       return;
     }
 
@@ -5600,7 +5756,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       ...tool,
       ...(detail ? { detail } : {}),
       partialStatsEmit: {
-        atMs: nowMs,
+        checkedAtNs: nowNs,
         additions: estimate.stat.additions,
         deletions: estimate.stat.deletions,
       },
@@ -5812,15 +5968,25 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
 
       if (event.delta.type === "input_json_delta") {
         const tool = context.inFlightTools.get(event.index);
-        if (!tool || typeof event.delta.partial_json !== "string") {
+        if (
+          !tool ||
+          typeof event.delta.partial_json !== "string" ||
+          event.delta.partial_json.length === 0
+        ) {
           return;
         }
 
-        const partialInputJson = tool.partialInputJson + event.delta.partial_json;
+        const wasComplete =
+          tool.partialInputScan?.complete === true && !tool.partialInputScan.invalid;
         const partialInputScan = advancePartialJsonScan(
           tool.partialInputScan,
           event.delta.partial_json,
         );
+        if (wasComplete && partialInputScan.complete && !partialInputScan.invalid) {
+          return;
+        }
+
+        const partialInputJson = tool.partialInputJson + event.delta.partial_json;
         const parsedInput =
           partialInputScan.complete && !partialInputScan.invalid
             ? tryParseJsonRecord(partialInputJson)
@@ -5830,14 +5996,15 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           : tool.detail;
         let nextTool: ToolInFlight = {
           ...tool,
-          partialInputJson,
+          partialInputJson: parsedInput ? "" : partialInputJson,
           partialInputScan,
           ...(parsedInput ? { input: parsedInput } : {}),
           ...(detail ? { detail } : {}),
         };
 
+        const hasParsedInputKeys = parsedInput !== undefined && Object.keys(parsedInput).length > 0;
         const nextFingerprint =
-          parsedInput && Object.keys(parsedInput).length > 0
+          hasParsedInputKeys && tool.lastEmittedInputFingerprint !== undefined
             ? toolInputFingerprint(parsedInput)
             : undefined;
         context.inFlightTools.set(event.index, nextTool);
@@ -5847,22 +6014,30 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
 
         if (
           !parsedInput ||
-          !nextFingerprint ||
-          tool.lastEmittedInputFingerprint === nextFingerprint
+          !hasParsedInputKeys ||
+          (tool.lastEmittedInputFingerprint !== undefined &&
+            tool.lastEmittedInputFingerprint === nextFingerprint)
         ) {
           // Input JSON still streaming: file-change tools get a live
           // path + estimated +/- update instead of total silence.
-          if (!parsedInput && nextTool.itemType === "file_change") {
+          if (
+            !parsedInput &&
+            !wasComplete &&
+            nextTool.itemType === "file_change" &&
+            supportsPartialFileChangeStat(nextTool.toolName)
+          ) {
             yield* emitPartialFileChangeProgress(context, event.index, nextTool, message);
           }
           return;
         }
 
-        nextTool = {
-          ...nextTool,
-          lastEmittedInputFingerprint: nextFingerprint,
-        };
-        context.inFlightTools.set(event.index, nextTool);
+        if (nextFingerprint !== undefined) {
+          nextTool = {
+            ...nextTool,
+            lastEmittedInputFingerprint: nextFingerprint,
+          };
+          context.inFlightTools.set(event.index, nextTool);
+        }
 
         const stamp = yield* makeEventStamp();
         yield* offerRuntimeEvent({
@@ -6055,6 +6230,12 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       const tool = context.inFlightTools.get(index);
       if (!tool) {
         return;
+      }
+      if (tool.partialInputJson.length > 0) {
+        context.inFlightTools.set(index, {
+          ...tool,
+          partialInputJson: "",
+        });
       }
     }
   });
@@ -6873,32 +7054,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         ...(fileChangeStat ? { changes: [fileChangeStat] } : {}),
       };
 
-      const updatedStamp = yield* makeEventStamp();
-      yield* offerRuntimeEvent({
-        type: "item.updated",
-        eventId: updatedStamp.eventId,
-        provider: PROVIDER,
-        createdAt: updatedStamp.createdAt,
-        threadId: context.session.threadId,
-        ...(context.turnState ? { turnId: asCanonicalTurnId(context.turnState.turnId) } : {}),
-        itemId: asRuntimeItemId(tool.itemId),
-        payload: {
-          itemType: tool.itemType,
-          status: toolResult.isError ? "failed" : "inProgress",
-          title: tool.title,
-          ...(tool.detail ? { detail: tool.detail } : {}),
-          data: toolData,
-        },
-        providerRefs: nativeProviderRefs(context, {
-          providerItemId: tool.itemId,
-        }),
-        raw: {
-          source: "claude.sdk.message",
-          method: "claude/user",
-          payload: message,
-        },
-      });
-
+      // Tool results settle the call immediately below via `item.completed`
+      // with the same `toolData`; emitting an extra `item.updated` first would
+      // store every tool result (including base64 images) twice.
       const streamKind = toolResultStreamKind(tool.itemType);
       if (streamKind && toolResult.text.length > 0 && context.turnState) {
         const deltaStamp = yield* makeEventStamp();
@@ -7944,17 +8102,6 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       return;
     }
 
-    if (sdkMessageSubtype(message) === "thinking_tokens") {
-      const thinkingTokensEstimate = normalizeClaudeThinkingTokens(message);
-      if (thinkingTokensEstimate !== undefined && context.turnState) {
-        context.turnState.thinkingTokensEstimate = Math.max(
-          context.turnState.thinkingTokensEstimate ?? 0,
-          thinkingTokensEstimate,
-        );
-      }
-      return;
-    }
-
     const stamp = yield* makeEventStamp();
     const base = {
       eventId: stamp.eventId,
@@ -7993,12 +8140,22 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     switch (message.subtype) {
       case "init": {
         // Claude started: a refusal the thread was told about is behind it.
+        context.initObserved = true;
         startFailuresTold.delete(context.session.threadId);
         const cliVersion = nonEmptyString(
           (message as { readonly claude_code_version?: unknown }).claude_code_version,
         );
         if (cliVersion) {
           context.cliVersion = cliVersion;
+        }
+        // On Claude Code 2.1.339+, a resumed Code Mode session whose model or
+        // setup no longer supports Code Mode can emit `code_mode_refusal` and
+        // still open in ordinary tools for good; clear the cursor flag once
+        // init confirms the session opened.
+        if (context.codeMode && context.codeModeRefusedBeforeInit) {
+          context.codeModeRefusedBeforeInit = false;
+          context.codeMode = false;
+          yield* updateResumeCursor(context);
         }
         // A Claude Code too old for Code Mode ignores the flag and says
         // nothing, so say it here, once, and record the chat as ordinary.
@@ -8530,15 +8687,19 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         // Claude Code says why a session asked to start in Code Mode started
         // without it (an unsupported model, say). A new conversation is then an
         // ordinary one and resumes that way. A resumed Code Mode conversation
-        // stays one: Claude Code won't reopen it without Code Mode, so the
-        // flag stays for when the cause is fixed.
+        // keeps the flag until `system:init` arrives: older CLIs and transient
+        // failures refuse startup after this notice, whereas 2.1.339+ can open
+        // the session in ordinary tools for good.
         const refusal = (message as { readonly code_mode_refusal?: unknown }).code_mode_refusal;
         if (typeof refusal !== "string" || !context.codeMode) {
           return;
         }
-        if (context.startedFresh) {
+        if (context.startedFresh || context.initObserved) {
           context.codeMode = false;
+          context.codeModeRefusedBeforeInit = false;
           yield* updateResumeCursor(context);
+        } else {
+          context.codeModeRefusedBeforeInit = true;
         }
         yield* emitRuntimeWarning(context, message.text, message, {
           warningKind: CLAUDE_CODE_MODE_REFUSED_WARNING_KIND,
@@ -8853,7 +9014,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     ) {
       const parentToolUseId = readParentToolUseId(message);
       if (parentToolUseId !== undefined) {
-        yield* handleSubagentForwardedMessage(context, message, parentToolUseId);
+        if (message.type === "assistant") {
+          yield* handleSubagentForwardedMessage(context, message, parentToolUseId);
+        }
         return;
       }
     }
@@ -8875,6 +9038,16 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         yield* handlePromptSuggestionMessage(context, message);
         return;
       case "system":
+        if (sdkMessageSubtype(message) === "thinking_tokens") {
+          const thinkingTokensEstimate = normalizeClaudeThinkingTokens(message);
+          if (thinkingTokensEstimate !== undefined && context.turnState) {
+            context.turnState.thinkingTokensEstimate = Math.max(
+              context.turnState.thinkingTokensEstimate ?? 0,
+              thinkingTokensEstimate,
+            );
+          }
+          return;
+        }
         yield* handleSystemMessage(context, message);
         return;
       case "tool_progress":
@@ -9233,10 +9406,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           : undefined
         : readClaudeResumeState(input.resumeCursor);
       const threadId = input.threadId;
-      // Claude Code reopens a Code Mode conversation only in Code Mode, and a
-      // side answer's locked-down tools leave Code Mode out. Failing lets the
-      // reactor start it fresh, told the room's recent messages instead.
-      if (
+      const isCodeModeSideFork =
         requestedResumeState?.resume !== undefined &&
         lockdown &&
         (readClaudeResumeState(input.forkFrom?.sourceResumeCursor)?.codeMode === true ||
@@ -9245,14 +9415,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           [...sessions.values()].some(
             (session) =>
               session.codeMode && session.resumeSessionId === requestedResumeState.resume,
-          ))
-      ) {
-        return yield* new ProviderAdapterProcessError({
-          provider: PROVIDER,
-          threadId,
-          detail: `Claude conversation ${requestedResumeState.resume} runs in Code Mode, which a side answer can't continue.`,
-        });
-      }
+          ));
       const modelSelection =
         input.modelSelection?.instanceId === boundInstanceId ? input.modelSelection : undefined;
       const roomGrant = roomEndpointGrant(input, sideKind);
@@ -9273,6 +9436,30 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             cause,
           }),
       });
+      // Claude Code before 2.1.339 refuses to reopen a Code Mode conversation
+      // without Code Mode, and 2.1.339+ still refuses over a custom gateway or
+      // third-party provider. A side answer's locked-down tools leave Code Mode
+      // out, so fail fast there and let the reactor start fresh with the room's
+      // recent messages. On first-party 2.1.339+, the fork moves to ordinary
+      // read-only tools cleanly.
+      const prefetchedLaunchVersion =
+        isCodeModeSideFork && options?.readLaunchVersion !== undefined
+          ? yield* options.readLaunchVersion({
+              executable: claudeBinaryPath,
+              cwd: input.cwd,
+              environment: sdkEnvironment,
+            })
+          : undefined;
+      if (
+        isCodeModeSideFork &&
+        !claudeCanForkCodeModeWithoutCodeMode(prefetchedLaunchVersion, sdkEnvironment)
+      ) {
+        return yield* new ProviderAdapterProcessError({
+          provider: PROVIDER,
+          threadId,
+          detail: `Claude conversation ${requestedResumeState.resume} runs in Code Mode, which a side answer can't continue.`,
+        });
+      }
       // Kick off independent pre-spawn lookups before transcript verification so
       // transcript relocation/reading overlaps with model metadata, worktree
       // detection, page assets setup, and launch-version probing.
@@ -9282,7 +9469,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             modelMetadata: modelSelection
               ? resolveModelMetadata(modelSelection.model)
               : Effect.succeed(undefined),
-            settingsChoices: currentSettingsChoices,
+            settingsChoices: currentSettingsChoices(threadId),
             runsInManagedWorktree: input.cwd
               ? isLinkedWorktreeCheckout(input.cwd).pipe(
                   Effect.provideService(FileSystem.FileSystem, fileSystem),
@@ -9294,8 +9481,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                   Effect.orElseSucceed(() => undefined),
                 )
               : Effect.succeed<string | undefined>(undefined),
-            launchVersion:
-              options?.readLaunchVersion !== undefined
+            launchVersion: isCodeModeSideFork
+              ? Effect.succeed(prefetchedLaunchVersion)
+              : options?.readLaunchVersion !== undefined
                 ? options.readLaunchVersion({
                     executable: claudeBinaryPath,
                     cwd: input.cwd,
@@ -9619,6 +9807,41 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               }
             : {},
         );
+
+      const agentGitCommandGuard: HookCallback = (hookInput) => {
+        const record = hookInput as {
+          readonly tool_name?: unknown;
+          readonly tool_input?: unknown;
+        };
+        const toolInput =
+          record.tool_input &&
+          typeof record.tool_input === "object" &&
+          !Array.isArray(record.tool_input)
+            ? (record.tool_input as Record<string, unknown>)
+            : undefined;
+        const command = typeof toolInput?.command === "string" ? toolInput.command : undefined;
+        if (command === undefined || command.trim().length === 0) {
+          return Promise.resolve({});
+        }
+        const dialect = record.tool_name === "PowerShell" ? "powershell" : "posix";
+        return runPromise(
+          agentGitGuardLookup.checkCommand({
+            sessionKey: input.threadId,
+            command,
+            dialect,
+          }),
+        ).then((verdict) =>
+          verdict.allowed
+            ? {}
+            : {
+                hookSpecificOutput: {
+                  hookEventName: "PreToolUse" as const,
+                  permissionDecision: "deny" as const,
+                  permissionDecisionReason: verdict.reason,
+                },
+              },
+        );
+      };
 
       // A session that started with artifacts on keeps the tool for its
       // whole life; this is what makes turning the setting off take effect
@@ -9959,10 +10182,18 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           );
         }
 
+        // Auto mode's safety check didn't run for this call (SDK 0.3.339+):
+        // always show it to a person and never offer a persistent rule, since
+        // Claude Code covers only this call and drops updatedPermissions.
+        const autoModeUnchecked = callbackOptions.autoModeUnchecked === true;
+
         // Attachments are staged outside the project for Claude to read (a
         // large text file, a Word document): reading one this session's
         // messages pointed it to is what they asked, so it needs no approval.
-        if (readsStagedAttachment(toolName, toolInput, context.stagedAttachmentPaths)) {
+        if (
+          !autoModeUnchecked &&
+          readsStagedAttachment(toolName, toolInput, context.stagedAttachmentPaths)
+        ) {
           return withClaudeDecisionClassification(
             { behavior: "allow", updatedInput: toolInput },
             "config",
@@ -9976,7 +10207,11 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         // approvals upstream and only fallback prompts reach this callback,
         // so those fall through to the in-app approval flow below.
         const runtimeMode = input.runtimeMode ?? "full-access";
-        if (runtimeMode === "full-access" && context.currentInteractionMode !== "plan") {
+        if (
+          !autoModeUnchecked &&
+          runtimeMode === "full-access" &&
+          context.currentInteractionMode !== "plan"
+        ) {
           return withClaudeDecisionClassification(
             { behavior: "allow", updatedInput: toolInput },
             "config",
@@ -10000,9 +10235,11 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               )
             : undefined;
         const decisionDeferred = yield* Deferred.make<ProviderApprovalDecision>();
-        // A rule from "Always allow" would grant more than this one ask: Claude
-        // says so, and then neither the answer nor the rule is offered.
-        const offersAlwaysAllow = callbackOptions.suppressAlwaysAllowRule !== true;
+        // A rule from "Always allow" would grant more than this one ask, or
+        // Claude Code would drop it (autoModeUnchecked): neither the answer nor
+        // the rule is offered.
+        const offersAlwaysAllow =
+          callbackOptions.suppressAlwaysAllowRule !== true && !autoModeUnchecked;
         const pendingApproval: PendingApproval = {
           requestType,
           detail,
@@ -10013,9 +10250,14 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         };
         // Claude's own words about the ask, shown with it.
         const title = nonEmptyTrimmed(callbackOptions.title);
-        const reason = nonEmptyTrimmed(callbackOptions.decisionReason);
+        const reason =
+          nonEmptyTrimmed(callbackOptions.decisionReason) ??
+          (autoModeUnchecked
+            ? "Auto mode's safety check couldn't run for this action."
+            : undefined);
         const description = nonEmptyTrimmed(callbackOptions.description);
         const blockedPath = nonEmptyTrimmed(callbackOptions.blockedPath);
+        const allowedDomains = claudeCommandAllowedDomains(toolName, toolInput);
 
         const requestedStamp = yield* makeEventStamp();
         yield* offerRuntimeEvent({
@@ -10036,6 +10278,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             ...(reason ? { reason } : {}),
             ...(description ? { description } : {}),
             ...(blockedPath ? { blockedPath } : {}),
+            ...(allowedDomains ? { allowedDomains: [...allowedDomains] } : {}),
             ...(callbackOptions.defaultToNo === true ? { defaultToNo: true } : {}),
             args: {
               toolName,
@@ -10110,7 +10353,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                   }
                 : {}),
             },
-            decision === "acceptForSession" ? "user_permanent" : "user_temporary",
+            decision === "acceptForSession" && offersAlwaysAllow
+              ? "user_permanent"
+              : "user_temporary",
             context.cliVersion,
           );
         }
@@ -10199,6 +10444,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         ...(flagSettings.workflowSizeGuideline !== null
           ? { workflowSizeGuideline: flagSettings.workflowSizeGuideline }
           : {}),
+        ...(flagSettings.disableAttribution ? { attribution: { commit: "", pr: "" } } : {}),
         ...(flagSettings.promptSuggestions !== "inherit" || codeMode
           ? {
               env: {
@@ -10427,6 +10673,14 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         // agents panel, the runs list), through `stopBackgroundTask`.
         // Without this the CLI fails closed and an interrupt kills them all.
         perTaskStopAffordance: true,
+        // Where auto mode's safety check isn't available (a gateway or router
+        // that drops it, or once the built-in client check ends), ask the user
+        // via `canUseTool` instead of refusing every checked action. Set only
+        // for `auto` sessions, never for `full-access` (whose callback
+        // auto-allows) or locked-down side answers. Using `input.runtimeMode`
+        // rather than `permissionMode` also covers starting on a legacy model
+        // (clamped to `acceptEdits`) and switching to a newer model mid-session.
+        ...(input.runtimeMode === "auto" ? { askWhenAutoModeCannotCheck: true } : {}),
         canUseTool,
         onElicitation: (request, { signal }) => runPromise(handleElicitation(request, signal)),
         hooks: {
@@ -10443,6 +10697,11 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             {
               matcher: CLAUDE_SELF_SCHEDULING_TOOL_MATCHER,
               hooks: [outsideWorkGuard],
+              ...guardFailure,
+            },
+            {
+              matcher: CLAUDE_AGENT_GIT_SHELL_TOOL_MATCHER,
+              hooks: [agentGitCommandGuard],
               ...guardFailure,
             },
             ...(artifacts
@@ -10482,6 +10741,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                   }).map(claudeRoomToolId),
                 }
               : undefined,
+            input.projectInstructions,
           )
         : normalQueryOptions;
 
@@ -10501,6 +10761,8 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         "claude.query.effort": effectiveEffort ?? "",
         "claude.query.permission_mode": permissionMode,
         "claude.query.auto_mode_clamped": autoModeClamped,
+        "claude.query.ask_when_auto_mode_cannot_check":
+          queryOptions.askWhenAutoModeCannotCheck === true,
         "claude.query.allow_dangerously_skip_permissions": permissionMode === "bypassPermissions",
         "claude.query.resume": existingResumeSessionId ?? "",
         "claude.query.session_id": newSessionId ?? "",
@@ -10600,6 +10862,8 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         currentFallbackModelIds: fallbackModelIds,
         resumeSessionId: sessionId,
         codeMode,
+        initObserved: false,
+        codeModeRefusedBeforeInit: false,
         pendingApprovals,
         pendingUserInputs,
         turns: [],
@@ -10848,7 +11112,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     // session. Best-effort: a failed apply must not block the user's turn,
     // and an un-updated snapshot means the next turn retries.
     {
-      const choices = yield* currentSettingsChoices;
+      const choices = yield* currentSettingsChoices(input.threadId);
       const desiredFlagSettings =
         modelSelection !== undefined
           ? deriveClaudeFlagSettings(
@@ -10864,6 +11128,8 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           desiredFlagSettings,
           claudeEnvironment,
         );
+        const attributionChanged =
+          desiredFlagSettings.disableAttribution !== context.currentFlagSettings.disableAttribution;
         const applyFlagSettings = context.query.applyFlagSettings?.bind(context.query);
         if (applyFlagSettings === undefined) {
           yield* Effect.logWarning("claude adapter cannot apply option changes in-session", {
@@ -10880,6 +11146,13 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                 ultracode: desiredFlagSettings.ultracode ? true : null,
                 // Null clears an earlier choice; leaving the key out would keep it.
                 workflowSizeGuideline: desiredFlagSettings.workflowSizeGuideline,
+                ...(attributionChanged
+                  ? {
+                      attribution: desiredFlagSettings.disableAttribution
+                        ? { commit: "", pr: "" }
+                        : null,
+                    }
+                  : {}),
                 ...(suggestionsEnv !== undefined
                   ? { env: withCodeModeEnv(context.codeMode, suggestionsEnv) }
                   : {}),
@@ -11799,7 +12072,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           modelSelection
             ? resolveModelMetadata(modelSelection.model).pipe(Effect.ignore)
             : Effect.void,
-          currentSettingsChoices.pipe(Effect.ignore),
+          currentSettingsChoices().pipe(Effect.ignore),
           input.cwd
             ? isLinkedWorktreeCheckout(input.cwd).pipe(
                 Effect.provideService(FileSystem.FileSystem, fileSystem),

@@ -10,17 +10,21 @@ import { cn } from "../../lib/utils";
 import { moveBetweenTabs } from "../ui/page-tabs";
 import { MINI_HORIZONTAL_SCROLLBAR_CLASS, ScrollArea } from "../ui/scroll-area";
 import { TooltipWrapper } from "../ui/tooltip";
-import { issueBadgeTone } from "./issues.logic";
+import { formatIssueDisplayKey, issueBadgeTone } from "./issues.logic";
 import type { IssueTab } from "./issueTabsStore";
 
 const DEFAULT_HOSTS = new Set(["github.com", "gitlab.com", "bitbucket.org", "dev.azure.com"]);
 
 function issueTabLabel(tab: IssueTab): string {
+  const key = formatIssueDisplayKey(tab);
+  if (tab.provider === "jira") {
+    return tab.account ? `${tab.host} ${key} (${tab.account})` : `${tab.host} ${key}`;
+  }
   const host = canonicalSourceControlHost(tab.host);
   const base =
     host && !DEFAULT_HOSTS.has(host)
-      ? `${host}/${tab.container} #${tab.number}`
-      : `${tab.container} #${tab.number}`;
+      ? `${host}/${tab.container} ${key}`
+      : `${tab.container} ${key}`;
   return tab.account ? `${base} (${tab.account})` : base;
 }
 
@@ -151,7 +155,7 @@ function IssueTabStripItem({
             <tone.Icon aria-hidden className="size-3" />
           </span>
           <span aria-hidden className="font-mono whitespace-nowrap tabular-nums">
-            #{tab.number}
+            {formatIssueDisplayKey(tab)}
           </span>
           <span className="sr-only">{`${label} ${tone.label}`}</span>
         </button>

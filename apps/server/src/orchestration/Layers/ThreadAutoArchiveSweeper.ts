@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 
-import { CommandId } from "@threadlines/contracts";
+import { CommandId, type OrchestrationThreadShell, type ThreadId } from "@threadlines/contracts";
 import {
   isAutoArchiveProtectedThread,
   selectAutoArchiveCandidates,
@@ -11,10 +11,13 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
+import * as Result from "effect/Result";
 import * as Schedule from "effect/Schedule";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
+import { ScheduledTaskRepository } from "../../scheduled/ScheduledTaskRepository.ts";
+import { ScheduledTasks } from "../../scheduled/ScheduledTasks.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
 import { OrchestrationEngineService } from "../Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "../Services/ProjectionSnapshotQuery.ts";
@@ -35,6 +38,8 @@ const makeThreadAutoArchiveSweeper = (options?: ThreadAutoArchiveSweeperLiveOpti
     const serverSettings = yield* ServerSettingsService;
     const projectionSnapshotQuery = yield* ProjectionSnapshotQuery;
     const orchestrationEngine = yield* OrchestrationEngineService;
+    const scheduledTaskRepository = yield* Effect.serviceOption(ScheduledTaskRepository);
+    const scheduledTasks = yield* Effect.serviceOption(ScheduledTasks);
     const lastObservedInactiveDaysRef = yield* Ref.make<number | null>(null);
     const sweepIntervalMs = Math.max(1, options?.sweepIntervalMs ?? DEFAULT_SWEEP_INTERVAL_MS);
     // The interval fiber, the settings-change fiber, and `sweepNow` all reach
@@ -42,6 +47,24 @@ const makeThreadAutoArchiveSweeper = (options?: ThreadAutoArchiveSweeperLiveOpti
     // dispatch `thread.archive` for one thread and leave the loser logging a
     // rejected-command warning.
     const sweepSemaphore = yield* Semaphore.make(1);
+
+    const readScheduleWaitingThreadIds: Effect.Effect<ReadonlySet<ThreadId> | null> = Option.isSome(
+      scheduledTaskRepository,
+    )
+      ? scheduledTaskRepository.value.listWaitingRequests.pipe(
+          Effect.map(
+            (requests): ReadonlySet<ThreadId> =>
+              new Set(requests.map((request) => request.threadId)),
+          ),
+          Effect.catchCause((cause) =>
+            Effect.logWarning("thread.auto-archive.schedule-requests-read-failed", {
+              cause,
+            }).pipe(Effect.as(null)),
+          ),
+        )
+      : Option.isSome(scheduledTasks)
+        ? scheduledTasks.value.waitingThreadIds
+        : Effect.succeed(new Set<ThreadId>() as ReadonlySet<ThreadId>);
 
     const runSweep = Effect.gen(function* () {
       const settings = yield* serverSettings.getSettings.pipe(
@@ -72,11 +95,33 @@ const makeThreadAutoArchiveSweeper = (options?: ThreadAutoArchiveSweeperLiveOpti
         return { archivedCount: 0, inactiveDays };
       }
 
+      const scheduleWaitingThreadIds = yield* readScheduleWaitingThreadIds;
+      if (scheduleWaitingThreadIds === null) {
+        return { archivedCount: 0, inactiveDays };
+      }
+
       const nowMs = yield* Clock.currentTimeMillis;
+      const decorateThread = (
+        thread: OrchestrationThreadShell,
+        leadThreadIds: ReadonlySet<ThreadId>,
+        waitingScheduleIds: ReadonlySet<ThreadId>,
+      ) => ({
+        ...thread,
+        ...(leadThreadIds.has(thread.id) ? { lead: true } : {}),
+        ...(waitingScheduleIds.has(thread.id) ? { pendingScheduleApproval: true } : {}),
+      });
+      const leadThreadIds = new Set(
+        snapshot.projects.flatMap((project) =>
+          project.leadThreadId != null ? [project.leadThreadId] : [],
+        ),
+      );
+      const decoratedThreads = snapshot.threads.map((thread) =>
+        decorateThread(thread, leadThreadIds, scheduleWaitingThreadIds),
+      );
       // Child threads: a parent whose family still has work going stays; so
       // does one whose threads still owe it answers (the shared protection).
       const liveChildParents = new Set(
-        snapshot.threads
+        decoratedThreads
           .filter(
             (thread) =>
               thread.parentThreadId !== null &&
@@ -88,15 +133,8 @@ const makeThreadAutoArchiveSweeper = (options?: ThreadAutoArchiveSweeperLiveOpti
           )
           .map((thread) => thread.parentThreadId),
       );
-      const leadThreadIds = new Set(
-        snapshot.projects.flatMap((project) =>
-          project.leadThreadId != null ? [project.leadThreadId] : [],
-        ),
-      );
       const candidates = selectAutoArchiveCandidates({
-        threads: snapshot.threads.map((thread) =>
-          leadThreadIds.has(thread.id) ? { ...thread, lead: true } : thread,
-        ),
+        threads: decoratedThreads,
         inactiveDays,
         nowMs,
         isExcluded: (thread) => liveChildParents.has(thread.id),
@@ -111,12 +149,46 @@ const makeThreadAutoArchiveSweeper = (options?: ThreadAutoArchiveSweeperLiveOpti
           Effect.map(Option.getOrNull),
           Effect.catch(() => Effect.succeed(null)),
         );
+        if (latest === null) {
+          continue;
+        }
+        const latestScheduleWaitingThreadIds = yield* readScheduleWaitingThreadIds;
+        if (latestScheduleWaitingThreadIds === null) {
+          continue;
+        }
+        let latestParent: OrchestrationThreadShell | null = null;
+        if (latest.parentThreadId !== null && latest.attachedToParent) {
+          const parentResult = yield* projectionSnapshotQuery
+            .getThreadShellById(latest.parentThreadId)
+            .pipe(Effect.result);
+          if (Result.isFailure(parentResult)) {
+            yield* Effect.logWarning("thread.auto-archive.parent-recheck-failed", {
+              threadId: latest.id,
+              parentThreadId: latest.parentThreadId,
+              error: parentResult.failure,
+            });
+            continue;
+          }
+          latestParent = Option.getOrNull(parentResult.success);
+        }
+        const latestDecorated = decorateThread(
+          latest,
+          leadThreadIds,
+          latestScheduleWaitingThreadIds,
+        );
+        const recheckThreads =
+          latestParent !== null && latestParent.id !== latest.id
+            ? [
+                latestDecorated,
+                decorateThread(latestParent, leadThreadIds, latestScheduleWaitingThreadIds),
+              ]
+            : [latestDecorated];
         if (
-          latest === null ||
           selectAutoArchiveCandidates({
-            threads: [leadThreadIds.has(latest.id) ? { ...latest, lead: true } : latest],
+            threads: recheckThreads,
             inactiveDays,
             nowMs,
+            isExcluded: (entry) => entry.id !== latest.id,
           }).length === 0
         ) {
           continue;

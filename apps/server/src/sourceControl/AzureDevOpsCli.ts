@@ -5,6 +5,7 @@ import * as NodePath from "node:path";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
@@ -16,8 +17,11 @@ import {
   type VcsError,
 } from "@threadlines/contracts";
 import { parseGitRemoteEndpoint } from "@threadlines/shared/git";
+import { buildAzureDevOpsOrganizationUrl } from "@threadlines/shared/sourceControl";
 
+import { ServerSecretStore } from "../auth/Services/ServerSecretStore.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
+import * as AzureDevOpsAuth from "./AzureDevOpsAuth.ts";
 import * as AzureDevOpsPullRequests from "./azureDevOpsPullRequests.ts";
 import * as SourceControlProvider from "./SourceControlProvider.ts";
 
@@ -65,6 +69,33 @@ export interface AzureDevOpsRepositoryCloneUrls {
   readonly defaultBranch?: string;
 }
 
+export interface AzureDevOpsInvokeInput {
+  readonly operation: string;
+  readonly cwd: string;
+  readonly organization: string;
+  readonly area: string;
+  readonly resource: string;
+  readonly method: "GET" | "POST" | "PATCH" | "PUT" | "DELETE";
+  readonly apiVersion?: string;
+  readonly routeParameters?: Readonly<Record<string, string>>;
+  readonly queryParameters?: Readonly<Record<string, string>>;
+  readonly body?: unknown;
+  readonly mediaType?: string;
+  readonly acceptMediaType?: string;
+  readonly timeoutMs?: number;
+  readonly maxOutputBytes?: number;
+}
+
+export interface AzureDevOpsInvokeBinaryInput extends Omit<
+  AzureDevOpsInvokeInput,
+  "method" | "maxOutputBytes"
+> {
+  readonly method: "GET" | "POST";
+  readonly maxBytes: number;
+}
+
+export const AZURE_DEVOPS_BINARY_LIMIT_EXCEEDED_MARKER = "binary response exceeded the";
+
 export interface AzureDevOpsCliShape {
   readonly execute: (input: {
     readonly cwd: string;
@@ -89,6 +120,37 @@ export interface AzureDevOpsCliShape {
     readonly timeoutMs?: number;
     readonly maxOutputBytes?: number;
   }) => Effect.Effect<VcsProcess.VcsProcessOutput, AzureDevOpsCliError>;
+
+  /**
+   * Resolves the trusted Azure DevOps organization base URL
+   * (`https://dev.azure.com/{org}` or `https://{org}.visualstudio.com`) from
+   * the checkout's Git remotes (or explicit `*.visualstudio.com` host) without
+   * making a network call.
+   */
+  readonly getCheckoutOrganization: (input: {
+    readonly cwd: string;
+    readonly host?: string;
+  }) => Effect.Effect<string | null, AzureDevOpsCliError>;
+
+  /**
+   * Executes an authenticated `az devops invoke` JSON request against a
+   * strictly validated built-in Azure DevOps HTTPS organization URL. Uses the
+   * Azure DevOps extension credential chain (`AZURE_DEVOPS_EXT_PAT`,
+   * `az devops login`, and `az login` Entra tokens) and stages any JSON body
+   * inside a private `0700`/`0600` temp file (`--in-file`).
+   */
+  readonly invoke: (
+    input: AzureDevOpsInvokeInput,
+  ) => Effect.Effect<VcsProcess.VcsProcessOutput, AzureDevOpsCliError>;
+
+  /**
+   * Executes an authenticated `az devops invoke` binary download using
+   * `--out-file` inside a private `0700` temp directory and enforces a strict
+   * size cap before reading bytes into memory.
+   */
+  readonly invokeBinary: (
+    input: AzureDevOpsInvokeBinaryInput,
+  ) => Effect.Effect<Buffer, AzureDevOpsCliError>;
 
   readonly listPullRequests: (input: {
     readonly cwd: string;
@@ -216,14 +278,17 @@ function normalizeAzureDevOpsCliError(
 
   if (
     lower.includes("az devops login") ||
-    lower.includes("please run az login") ||
+    lower.includes("az login") ||
     lower.includes("not logged in") ||
     lower.includes("authentication failed") ||
-    lower.includes("unauthorized")
+    lower.includes("unauthorized") ||
+    lower.includes("not authorized") ||
+    lower.includes("tf400813")
   ) {
     return new AzureDevOpsCliError({
       operation,
-      detail: "Azure DevOps CLI is not authenticated. Run `az devops login` and retry.",
+      detail:
+        "Azure DevOps CLI is not authenticated. Run `az login` or `az devops login` and retry.",
       cause: error,
     });
   }
@@ -467,9 +532,94 @@ function decodeAzureDevOpsJson<S extends Schema.Top>(
   );
 }
 
+const AZURE_DEVOPS_PARAM_KEY_PATTERN = /^[A-Za-z$][A-Za-z0-9_$.-]*$/;
+const AZURE_DEVOPS_IDENTIFIER_PATTERN = /^[A-Za-z0-9_.-]+$/;
+// `az devops invoke` strips `-preview` and runs `float(api_version)`, so
+// sub-revisions like `7.1-preview.1` raise `ValueError: could not convert string to float`.
+const AZURE_DEVOPS_INVOKE_API_VERSION_PATTERN = /^\d+\.\d+(?:-preview)?$/;
+
+function validateTrustedAzureDevOpsUrl(
+  operation: string,
+  rawUrl: string,
+  subject: string,
+): Effect.Effect<URL, AzureDevOpsCliError> {
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(rawUrl);
+  } catch {
+    return Effect.fail(
+      new AzureDevOpsCliError({
+        operation,
+        detail: `Invalid Azure DevOps ${subject} URL.`,
+      }),
+    );
+  }
+  if (parsedUrl.username.length > 0 || parsedUrl.password.length > 0) {
+    return Effect.fail(
+      new AzureDevOpsCliError({
+        operation,
+        detail: `Refused Azure DevOps ${subject} URL containing embedded credentials.`,
+      }),
+    );
+  }
+  if (parsedUrl.protocol !== "https:" || !isTrustedAzureDevOpsRestHost(parsedUrl.hostname)) {
+    return Effect.fail(
+      new AzureDevOpsCliError({
+        operation,
+        detail: `Refused to send Azure DevOps credentials to untrusted host "${parsedUrl.hostname}".`,
+      }),
+    );
+  }
+  return Effect.succeed(parsedUrl);
+}
+
+function encodeInvokeParamPairs(
+  operation: string,
+  kind: "route" | "query",
+  params: Readonly<Record<string, string>> | undefined,
+): Effect.Effect<ReadonlyArray<string>, AzureDevOpsCliError> {
+  if (!params) {
+    return Effect.succeed([]);
+  }
+  const encoded: string[] = [];
+  for (const [key, value] of Object.entries(params)) {
+    if (!AZURE_DEVOPS_PARAM_KEY_PATTERN.test(key)) {
+      return Effect.fail(
+        new AzureDevOpsCliError({
+          operation,
+          detail: `Invalid Azure DevOps ${kind} parameter name "${key}".`,
+        }),
+      );
+    }
+    if (/[\0\r\n]/u.test(value)) {
+      return Effect.fail(
+        new AzureDevOpsCliError({
+          operation,
+          detail: `Invalid control characters in Azure DevOps ${kind} parameter "${key}".`,
+        }),
+      );
+    }
+    encoded.push(`${key}=${value}`);
+  }
+  return Effect.succeed(encoded);
+}
+
 export const make = Effect.fn("makeAzureDevOpsCli")(function* () {
   const process = yield* VcsProcess.VcsProcess;
   const fileSystem = yield* Effect.serviceOption(FileSystem.FileSystem);
+  const httpClient = yield* Effect.serviceOption(HttpClient.HttpClient);
+  const secretStore = yield* Effect.serviceOption(ServerSecretStore);
+
+  const cleanupTempDir = (dirToRemove: string) => {
+    if (Option.isSome(fileSystem)) {
+      return fileSystem.value
+        .remove(dirToRemove, { recursive: true, force: true })
+        .pipe(Effect.ignore);
+    }
+    return Effect.promise(() => NodeFs.rm(dirToRemove, { recursive: true, force: true })).pipe(
+      Effect.ignore,
+    );
+  };
 
   const execute: AzureDevOpsCliShape["execute"] = (input) =>
     process
@@ -492,21 +642,7 @@ export const make = Effect.fn("makeAzureDevOpsCli")(function* () {
 
   const rest: AzureDevOpsCliShape["rest"] = (input) =>
     Effect.gen(function* () {
-      let parsedUrl: URL;
-      try {
-        parsedUrl = new URL(input.url);
-      } catch {
-        return yield* new AzureDevOpsCliError({
-          operation: input.operation,
-          detail: "Invalid Azure DevOps REST endpoint URL.",
-        });
-      }
-      if (parsedUrl.protocol !== "https:" || !isTrustedAzureDevOpsRestHost(parsedUrl.hostname)) {
-        return yield* new AzureDevOpsCliError({
-          operation: input.operation,
-          detail: `Refused to send Azure DevOps credentials to untrusted host "${parsedUrl.hostname}".`,
-        });
-      }
+      yield* validateTrustedAzureDevOpsUrl(input.operation, input.url, "REST endpoint");
 
       let tempDir: string | null = null;
       const runEffect = Effect.gen(function* () {
@@ -560,27 +696,312 @@ export const make = Effect.fn("makeAzureDevOpsCli")(function* () {
 
       return yield* runEffect.pipe(
         Effect.ensuring(
-          Effect.suspend(() => {
-            if (tempDir === null) {
-              return Effect.void;
-            }
-            const dirToRemove = tempDir;
-            if (Option.isSome(fileSystem)) {
-              return fileSystem.value
-                .remove(dirToRemove, { recursive: true, force: true })
-                .pipe(Effect.ignore);
-            }
-            return Effect.promise(() =>
-              NodeFs.rm(dirToRemove, { recursive: true, force: true }),
-            ).pipe(Effect.ignore);
-          }),
+          Effect.suspend(() => (tempDir === null ? Effect.void : cleanupTempDir(tempDir))),
         ),
       );
+    });
+
+  const buildInvokeArgs = (input: {
+    readonly operation: string;
+    readonly organization: string;
+    readonly area: string;
+    readonly resource: string;
+    readonly method: "GET" | "POST" | "PATCH" | "PUT" | "DELETE";
+    readonly apiVersion?: string;
+    readonly routeParameters?: Readonly<Record<string, string>>;
+    readonly queryParameters?: Readonly<Record<string, string>>;
+    readonly mediaType?: string;
+    readonly acceptMediaType?: string;
+    readonly hasBody: boolean;
+    readonly inFile: string | null;
+    readonly outFile: string | null;
+  }) =>
+    Effect.gen(function* () {
+      yield* validateTrustedAzureDevOpsUrl(input.operation, input.organization, "organization");
+      if (
+        !AZURE_DEVOPS_IDENTIFIER_PATTERN.test(input.area) ||
+        !AZURE_DEVOPS_IDENTIFIER_PATTERN.test(input.resource)
+      ) {
+        return yield* new AzureDevOpsCliError({
+          operation: input.operation,
+          detail: `Invalid Azure DevOps API area/resource "${input.area}/${input.resource}".`,
+        });
+      }
+      const apiVersion = input.apiVersion ?? AZURE_DEVOPS_REST_API_VERSION;
+      if (!AZURE_DEVOPS_INVOKE_API_VERSION_PATTERN.test(apiVersion)) {
+        return yield* new AzureDevOpsCliError({
+          operation: input.operation,
+          detail: `Invalid Azure DevOps invoke API version "${apiVersion}". Use "<major>.<minor>" or "<major>.<minor>-preview".`,
+        });
+      }
+      const routePairs = yield* encodeInvokeParamPairs(
+        input.operation,
+        "route",
+        input.routeParameters,
+      );
+      const queryPairs = yield* encodeInvokeParamPairs(
+        input.operation,
+        "query",
+        input.queryParameters,
+      );
+
+      const args = [
+        "devops",
+        "invoke",
+        "--detect",
+        "false",
+        "--org",
+        input.organization,
+        "--area",
+        input.area,
+        "--resource",
+        input.resource,
+        "--http-method",
+        input.method,
+        "--api-version",
+        apiVersion,
+      ];
+      if (routePairs.length > 0) {
+        args.push("--route-parameters", ...routePairs);
+      }
+      if (queryPairs.length > 0) {
+        args.push("--query-parameters", ...queryPairs);
+      }
+      if (input.inFile !== null) {
+        args.push("--in-file", input.inFile);
+        args.push("--media-type", input.mediaType ?? "application/json");
+      } else if (input.hasBody && input.mediaType) {
+        args.push("--media-type", input.mediaType);
+      }
+      if (input.acceptMediaType) {
+        args.push("--accept-media-type", input.acceptMediaType);
+      }
+      if (input.outFile !== null) {
+        args.push("--out-file", input.outFile);
+      }
+      args.push("--only-show-errors");
+      if (input.outFile === null) {
+        args.push("--output", "json");
+      }
+      return args;
+    });
+
+  const invoke: AzureDevOpsCliShape["invoke"] = (input) =>
+    Effect.gen(function* () {
+      let tempDir: string | null = null;
+      const runEffect = Effect.gen(function* () {
+        let inFile: string | null = null;
+        if (input.body !== undefined) {
+          tempDir = yield* Effect.tryPromise({
+            try: () => NodeFs.mkdtemp(NodePath.join(NodeOS.tmpdir(), "threadlines-ado-")),
+            catch: (cause) =>
+              new AzureDevOpsCliError({
+                operation: input.operation,
+                detail: "Could not create temporary directory for Azure DevOps request body.",
+                cause,
+              }),
+          });
+          inFile = NodePath.join(tempDir, `${NodeCrypto.randomUUID()}.json`);
+          const payload = JSON.stringify(input.body);
+          yield* Effect.tryPromise({
+            try: () => NodeFs.writeFile(inFile!, payload, { encoding: "utf8", mode: 0o600 }),
+            catch: (cause) =>
+              new AzureDevOpsCliError({
+                operation: input.operation,
+                detail: "Could not stage Azure DevOps request body.",
+                cause,
+              }),
+          });
+        }
+        const args = yield* buildInvokeArgs({
+          operation: input.operation,
+          organization: input.organization,
+          area: input.area,
+          resource: input.resource,
+          method: input.method,
+          ...(input.apiVersion === undefined ? {} : { apiVersion: input.apiVersion }),
+          ...(input.routeParameters === undefined
+            ? {}
+            : { routeParameters: input.routeParameters }),
+          ...(input.queryParameters === undefined
+            ? {}
+            : { queryParameters: input.queryParameters }),
+          ...(input.mediaType === undefined ? {} : { mediaType: input.mediaType }),
+          ...(input.acceptMediaType === undefined
+            ? {}
+            : { acceptMediaType: input.acceptMediaType }),
+          hasBody: input.body !== undefined,
+          inFile,
+          outFile: null,
+        });
+        return yield* execute({
+          cwd: input.cwd,
+          args,
+          ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
+          ...(input.maxOutputBytes !== undefined ? { maxOutputBytes: input.maxOutputBytes } : {}),
+        });
+      });
+
+      return yield* runEffect.pipe(
+        Effect.ensuring(
+          Effect.suspend(() => (tempDir === null ? Effect.void : cleanupTempDir(tempDir))),
+        ),
+      );
+    });
+
+  const invokeBinary: AzureDevOpsCliShape["invokeBinary"] = (input) =>
+    Effect.gen(function* () {
+      let tempDir: string | null = null;
+      const runEffect = Effect.gen(function* () {
+        yield* validateTrustedAzureDevOpsUrl(input.operation, input.organization, "organization");
+        tempDir = yield* Effect.tryPromise({
+          try: () => NodeFs.mkdtemp(NodePath.join(NodeOS.tmpdir(), "threadlines-ado-")),
+          catch: (cause) =>
+            new AzureDevOpsCliError({
+              operation: input.operation,
+              detail: "Could not create temporary directory for Azure DevOps binary download.",
+              cause,
+            }),
+        });
+        let inFile: string | null = null;
+        if (input.body !== undefined) {
+          inFile = NodePath.join(tempDir, `${NodeCrypto.randomUUID()}.json`);
+          const payload = JSON.stringify(input.body);
+          yield* Effect.tryPromise({
+            try: () => NodeFs.writeFile(inFile!, payload, { encoding: "utf8", mode: 0o600 }),
+            catch: (cause) =>
+              new AzureDevOpsCliError({
+                operation: input.operation,
+                detail: "Could not stage Azure DevOps request body.",
+                cause,
+              }),
+          });
+        }
+        const outFile = NodePath.join(tempDir, `${NodeCrypto.randomUUID()}.bin`);
+        const args = yield* buildInvokeArgs({
+          operation: input.operation,
+          organization: input.organization,
+          area: input.area,
+          resource: input.resource,
+          method: input.method,
+          ...(input.apiVersion === undefined ? {} : { apiVersion: input.apiVersion }),
+          ...(input.routeParameters === undefined
+            ? {}
+            : { routeParameters: input.routeParameters }),
+          ...(input.queryParameters === undefined
+            ? {}
+            : { queryParameters: input.queryParameters }),
+          ...(input.mediaType === undefined ? {} : { mediaType: input.mediaType }),
+          ...(input.acceptMediaType === undefined
+            ? {}
+            : { acceptMediaType: input.acceptMediaType }),
+          hasBody: input.body !== undefined,
+          inFile,
+          outFile,
+        });
+        yield* execute({
+          cwd: input.cwd,
+          args,
+          ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
+        });
+        const stat = yield* Effect.tryPromise({
+          try: () => NodeFs.stat(outFile),
+          catch: (cause) =>
+            new AzureDevOpsCliError({
+              operation: input.operation,
+              detail: "Azure DevOps did not produce the expected binary output file.",
+              cause,
+            }),
+        });
+        if (stat.size > input.maxBytes) {
+          return yield* new AzureDevOpsCliError({
+            operation: input.operation,
+            detail: `Azure DevOps ${AZURE_DEVOPS_BINARY_LIMIT_EXCEEDED_MARKER} ${input.maxBytes}-byte limit (${stat.size} bytes).`,
+          });
+        }
+        return yield* Effect.tryPromise({
+          try: () => NodeFs.readFile(outFile),
+          catch: (cause) =>
+            new AzureDevOpsCliError({
+              operation: input.operation,
+              detail: "Could not read Azure DevOps binary download output.",
+              cause,
+            }),
+        });
+      });
+
+      return yield* runEffect.pipe(
+        Effect.ensuring(
+          Effect.suspend(() => (tempDir === null ? Effect.void : cleanupTempDir(tempDir))),
+        ),
+      );
+    });
+
+  const getCheckoutOrganization: AzureDevOpsCliShape["getCheckoutOrganization"] = (input) =>
+    Effect.gen(function* () {
+      const explicitHost = input.host?.trim().toLowerCase();
+      if (
+        explicitHost &&
+        explicitHost !== "vs-ssh.visualstudio.com" &&
+        VISUALSTUDIO_ORG_HOST_PATTERN.test(explicitHost)
+      ) {
+        return `https://${explicitHost}`;
+      }
+
+      const originResult = yield* Effect.result(
+        process.run({
+          operation: "AzureDevOpsCli.getCheckoutOrganization",
+          command: "git",
+          args: ["remote", "get-url", "origin"],
+          cwd: input.cwd,
+          timeoutMs: 5_000,
+        }),
+      );
+      if (Result.isSuccess(originResult)) {
+        const parsed = parseAzureDevOpsRemoteTarget(originResult.success.stdout.trim());
+        if (parsed !== null) {
+          yield* validateTrustedAzureDevOpsUrl(
+            "getCheckoutOrganization",
+            parsed.organizationUrl,
+            "organization",
+          );
+          return parsed.organizationUrl;
+        }
+      }
+
+      const remotesResult = yield* Effect.result(
+        process.run({
+          operation: "AzureDevOpsCli.getCheckoutOrganization",
+          command: "git",
+          args: ["remote", "-v"],
+          cwd: input.cwd,
+          timeoutMs: 5_000,
+        }),
+      );
+      if (Result.isSuccess(remotesResult)) {
+        for (const line of remotesResult.success.stdout.split(/\r?\n/u)) {
+          const match = /^\S+\s+(\S+)/u.exec(line.trim());
+          if (!match?.[1]) continue;
+          const parsed = parseAzureDevOpsRemoteTarget(match[1]);
+          if (parsed !== null) {
+            yield* validateTrustedAzureDevOpsUrl(
+              "getCheckoutOrganization",
+              parsed.organizationUrl,
+              "organization",
+            );
+            return parsed.organizationUrl;
+          }
+        }
+      }
+      return null;
     });
 
   return AzureDevOpsCli.of({
     execute,
     rest,
+    getCheckoutOrganization,
+    invoke,
+    invokeBinary,
     listPullRequests: (input) =>
       executeJson({
         cwd: input.cwd,
@@ -773,14 +1194,243 @@ export const make = Effect.fn("makeAzureDevOpsCli")(function* () {
           });
         }
 
-        const profileOutput = yield* rest({
-          operation: "listRepositories.profile",
-          cwd: input.cwd,
-          method: "get",
-          url: `https://app.vssps.visualstudio.com/_apis/profile/profiles/me?api-version=${AZURE_DEVOPS_REST_API_VERSION}`,
+        const readPatOrganizations = Effect.gen(function* () {
+          const tracked =
+            yield* AzureDevOpsAuth.readTrackedAzureDevOpsPatOrganizations(secretStore);
+          const defaultOrg = yield* execute({
+            cwd: input.cwd,
+            args: ["devops", "configure", "-l", "--only-show-errors"],
+            timeoutMs: 5_000,
+          }).pipe(
+            Effect.map((out) => AzureDevOpsAuth.parseAzureDevOpsDefaultOrganization(out.stdout)),
+            Effect.catch(() => Effect.succeed(null)),
+          );
+          const orgs: string[] = [];
+          const seen = new Set<string>();
+          for (const candidate of [
+            ...(defaultOrg !== null ? [defaultOrg] : []),
+            ...tracked.map((entry) => entry.organization),
+          ]) {
+            const key = candidate.toLowerCase();
+            if (seen.has(key)) continue;
+            seen.add(key);
+            orgs.push(candidate);
+          }
+          return orgs;
         });
+
+        const listOrgReposViaPatInvoke = (org: string) =>
+          Effect.gen(function* () {
+            const orgUrl = buildAzureDevOpsOrganizationUrl(org);
+            if (orgUrl === null) {
+              return yield* new AzureDevOpsCliError({
+                operation: "listRepositories",
+                detail: `Invalid Azure DevOps organization "${org}".`,
+              });
+            }
+            const output = yield* executeJson({
+              cwd: input.cwd,
+              args: [
+                "devops",
+                "invoke",
+                "--area",
+                "git",
+                "--resource",
+                "repositories",
+                "--organization",
+                orgUrl,
+                "--api-version",
+                AZURE_DEVOPS_REST_API_VERSION,
+              ],
+              maxOutputBytes: AZURE_ORG_REPOSITORIES_MAX_OUTPUT_BYTES,
+            });
+            if (output.stdoutTruncated) {
+              return yield* new AzureDevOpsCliError({
+                operation: "listRepositories",
+                detail: `Azure DevOps repository listing for organization "${org}" exceeded the output size limit.`,
+              });
+            }
+            const response = yield* decodeAzureDevOpsJson(
+              output.stdout.trim(),
+              RawAzureDevOpsRepositoriesResponseSchema,
+              "listRepositories",
+              "Azure DevOps CLI returned invalid repositories JSON.",
+            );
+            return response.value
+              .filter((repo) => repo.isDisabled !== true)
+              .map((repo) => normalizeRepositoryCloneUrls(repo, org));
+          });
+
+        const collectReposFromOrgs = (
+          orgs: ReadonlyArray<string>,
+          fetchOrg: (
+            org: string,
+          ) => Effect.Effect<ReadonlyArray<AzureDevOpsRepositoryCloneUrls>, AzureDevOpsCliError>,
+        ) =>
+          Effect.gen(function* () {
+            const orgResults = yield* Effect.forEach(orgs, (org) => Effect.result(fetchOrg(org)), {
+              concurrency: 4,
+            });
+            let firstError: AzureDevOpsCliError | null = null;
+            let succeededOrgCount = 0;
+            const orgRepoLists: Array<ReadonlyArray<AzureDevOpsRepositoryCloneUrls>> = [];
+            for (const result of orgResults) {
+              if (Result.isSuccess(result)) {
+                succeededOrgCount += 1;
+                orgRepoLists.push(result.success);
+              } else if (firstError === null) {
+                firstError = result.failure;
+              }
+            }
+            if (succeededOrgCount === 0 && firstError !== null) {
+              return yield* Effect.fail(firstError);
+            }
+            return orgRepoLists.flat();
+          });
+
+        const deduplicateAndCap = (items: ReadonlyArray<AzureDevOpsRepositoryCloneUrls>) => {
+          const seen = new Set<string>();
+          const repositories: AzureDevOpsRepositoryCloneUrls[] = [];
+          for (const repo of items) {
+            const key = repo.nameWithOwner.toLowerCase();
+            if (seen.has(key)) {
+              continue;
+            }
+            seen.add(key);
+            repositories.push(repo);
+            if (repositories.length >= limit) {
+              break;
+            }
+          }
+          return repositories;
+        };
+
+        const listOrgReposViaEnvPat = (org: string, envPat: string) =>
+          Effect.gen(function* () {
+            if (Option.isNone(httpClient)) {
+              return yield* new AzureDevOpsCliError({
+                operation: "listRepositories",
+                detail:
+                  "HTTP client is unavailable to list Azure DevOps repositories with AZURE_DEVOPS_EXT_PAT.",
+              });
+            }
+            const orgUrl = buildAzureDevOpsOrganizationUrl(org);
+            if (orgUrl === null) {
+              return yield* new AzureDevOpsCliError({
+                operation: "listRepositories",
+                detail: `Invalid Azure DevOps organization "${org}".`,
+              });
+            }
+            const basic = Buffer.from(`:${envPat}`, "utf8").toString("base64");
+            const url = `${orgUrl}/_apis/git/repositories?api-version=${AZURE_DEVOPS_REST_API_VERSION}`;
+            const response = yield* httpClient.value
+              .execute(
+                HttpClientRequest.get(url).pipe(
+                  HttpClientRequest.acceptJson,
+                  HttpClientRequest.setHeader("Authorization", `Basic ${basic}`),
+                ),
+              )
+              .pipe(
+                Effect.provideService(FetchHttpClient.RequestInit, { redirect: "manual" }),
+                Effect.timeout(DEFAULT_TIMEOUT_MS),
+                Effect.mapError(
+                  (cause) =>
+                    new AzureDevOpsCliError({
+                      operation: "listRepositories",
+                      detail: `Could not reach Azure DevOps to list repositories for organization "${org}".`,
+                      cause,
+                    }),
+                ),
+              );
+            if (response.status === 200) {
+              const body = yield* response.text.pipe(
+                Effect.mapError(
+                  (cause) =>
+                    new AzureDevOpsCliError({
+                      operation: "listRepositories",
+                      detail: `Could not read Azure DevOps repositories response for organization "${org}".`,
+                      cause,
+                    }),
+                ),
+              );
+              if (Buffer.byteLength(body, "utf8") > AZURE_ORG_REPOSITORIES_MAX_OUTPUT_BYTES) {
+                return yield* new AzureDevOpsCliError({
+                  operation: "listRepositories",
+                  detail: `Azure DevOps repository listing for organization "${org}" exceeded the output size limit.`,
+                });
+              }
+              const parsed = yield* decodeAzureDevOpsJson(
+                body.trim(),
+                RawAzureDevOpsRepositoriesResponseSchema,
+                "listRepositories",
+                "Azure DevOps returned invalid repositories JSON.",
+              );
+              return parsed.value
+                .filter((repo) => repo.isDisabled !== true)
+                .map((repo) => normalizeRepositoryCloneUrls(repo, org));
+            }
+            if (
+              response.status === 203 ||
+              response.status === 401 ||
+              response.status === 403 ||
+              (response.status >= 300 && response.status < 400)
+            ) {
+              return yield* new AzureDevOpsCliError({
+                operation: "listRepositories",
+                detail: `Azure DevOps rejected AZURE_DEVOPS_EXT_PAT for organization "${org}".`,
+              });
+            }
+            if (response.status === 404) {
+              return yield* new AzureDevOpsCliError({
+                operation: "listRepositories",
+                detail: `Azure DevOps organization "${org}" was not found or AZURE_DEVOPS_EXT_PAT cannot access it.`,
+              });
+            }
+            return yield* new AzureDevOpsCliError({
+              operation: "listRepositories",
+              detail: `Azure DevOps returned HTTP ${response.status} while listing repositories for organization "${org}".`,
+            });
+          });
+
+        // When AZURE_DEVOPS_EXT_PAT is configured on the server, query the
+        // organization directly with Basic PAT auth so an active Entra CLI
+        // session cannot satisfy the call with a different identity.
+        const envPat = AzureDevOpsAuth.azureDevOpsEnvPat(globalThis.process.env);
+        if (envPat !== null) {
+          const patOrgs = yield* readPatOrganizations;
+          if (patOrgs.length === 0) {
+            return yield* new AzureDevOpsCliError({
+              operation: "listRepositories",
+              detail:
+                "AZURE_DEVOPS_EXT_PAT is set without a configured default organization. Run `az devops configure --defaults organization=https://dev.azure.com/<org>` or sign in with Microsoft Entra ID.",
+            });
+          }
+          const repos = yield* collectReposFromOrgs(patOrgs, (org) =>
+            listOrgReposViaEnvPat(org, envPat),
+          );
+          return deduplicateAndCap(repos);
+        }
+
+        const profileResult = yield* Effect.result(
+          rest({
+            operation: "listRepositories.profile",
+            cwd: input.cwd,
+            method: "get",
+            url: `https://app.vssps.visualstudio.com/_apis/profile/profiles/me?api-version=${AZURE_DEVOPS_REST_API_VERSION}`,
+          }),
+        );
+        if (Result.isFailure(profileResult)) {
+          // PAT-only fallback when Entra CLI login is not active.
+          const patOrgs = yield* readPatOrganizations;
+          if (patOrgs.length > 0) {
+            const patRepos = yield* collectReposFromOrgs(patOrgs, listOrgReposViaPatInvoke);
+            return deduplicateAndCap(patRepos);
+          }
+          return yield* Effect.fail(profileResult.failure);
+        }
+
         const profile = yield* decodeAzureDevOpsJson(
-          profileOutput.stdout.trim(),
+          profileResult.success.stdout.trim(),
           RawAzureDevOpsProfileSchema,
           "listRepositories",
           "Azure DevOps CLI returned invalid profile JSON.",
@@ -809,75 +1459,53 @@ export const make = Effect.fn("makeAzureDevOpsCli")(function* () {
           seenOrgs.add(key);
           orgs.push(name);
         }
-        if (orgs.length === 0) {
-          return [];
-        }
+        const entraRepos =
+          orgs.length === 0
+            ? ([] as ReadonlyArray<AzureDevOpsRepositoryCloneUrls>)
+            : yield* collectReposFromOrgs(orgs, (org) =>
+                rest({
+                  operation: "listRepositories.repos",
+                  cwd: input.cwd,
+                  method: "get",
+                  url: `https://dev.azure.com/${encodeURIComponent(org)}/_apis/git/repositories?api-version=${AZURE_DEVOPS_REST_API_VERSION}`,
+                  maxOutputBytes: AZURE_ORG_REPOSITORIES_MAX_OUTPUT_BYTES,
+                }).pipe(
+                  Effect.flatMap((output) =>
+                    output.stdoutTruncated
+                      ? Effect.fail(
+                          new AzureDevOpsCliError({
+                            operation: "listRepositories",
+                            detail: `Azure DevOps repository listing for organization "${org}" exceeded the output size limit.`,
+                          }),
+                        )
+                      : decodeAzureDevOpsJson(
+                          output.stdout.trim(),
+                          RawAzureDevOpsRepositoriesResponseSchema,
+                          "listRepositories",
+                          "Azure DevOps CLI returned invalid repositories JSON.",
+                        ),
+                  ),
+                  Effect.map((response) =>
+                    response.value
+                      .filter((repo) => repo.isDisabled !== true)
+                      .map((repo) => normalizeRepositoryCloneUrls(repo, org)),
+                  ),
+                ),
+              );
 
-        const orgResults = yield* Effect.forEach(
-          orgs,
-          (org) =>
-            Effect.result(
-              rest({
-                operation: "listRepositories.repos",
-                cwd: input.cwd,
-                method: "get",
-                url: `https://dev.azure.com/${encodeURIComponent(org)}/_apis/git/repositories?api-version=${AZURE_DEVOPS_REST_API_VERSION}`,
-                maxOutputBytes: AZURE_ORG_REPOSITORIES_MAX_OUTPUT_BYTES,
-              }).pipe(
-                Effect.flatMap((output) =>
-                  output.stdoutTruncated
-                    ? Effect.fail(
-                        new AzureDevOpsCliError({
-                          operation: "listRepositories",
-                          detail: `Azure DevOps repository listing for organization "${org}" exceeded the output size limit.`,
-                        }),
-                      )
-                    : decodeAzureDevOpsJson(
-                        output.stdout.trim(),
-                        RawAzureDevOpsRepositoriesResponseSchema,
-                        "listRepositories",
-                        "Azure DevOps CLI returned invalid repositories JSON.",
-                      ),
-                ),
-                Effect.map((response) =>
-                  response.value
-                    .filter((repo) => repo.isDisabled !== true)
-                    .map((repo) => normalizeRepositoryCloneUrls(repo, org)),
-                ),
-              ),
-            ),
-          { concurrency: 4 },
+        const trackedPatOrgs =
+          yield* AzureDevOpsAuth.readTrackedAzureDevOpsPatOrganizations(secretStore);
+        const entraOrgSet = new Set(orgs.map((org) => org.toLowerCase()));
+        const extraPatOrgs = trackedPatOrgs
+          .map((entry) => entry.organization)
+          .filter((org) => !entraOrgSet.has(org.toLowerCase()));
+        if (extraPatOrgs.length === 0) {
+          return deduplicateAndCap(entraRepos);
+        }
+        const extraRepos = yield* collectReposFromOrgs(extraPatOrgs, listOrgReposViaPatInvoke).pipe(
+          Effect.catch(() => Effect.succeed([] as ReadonlyArray<AzureDevOpsRepositoryCloneUrls>)),
         );
-
-        let firstError: AzureDevOpsCliError | null = null;
-        let succeededOrgCount = 0;
-        const orgRepoLists: Array<ReadonlyArray<AzureDevOpsRepositoryCloneUrls>> = [];
-        for (const result of orgResults) {
-          if (Result.isSuccess(result)) {
-            succeededOrgCount += 1;
-            orgRepoLists.push(result.success);
-          } else if (firstError === null) {
-            firstError = result.failure;
-          }
-        }
-        if (succeededOrgCount === 0 && firstError !== null) {
-          return yield* Effect.fail(firstError);
-        }
-
-        const seen = new Set<string>();
-        const repositories: AzureDevOpsRepositoryCloneUrls[] = [];
-        for (const repo of orgRepoLists.flat()) {
-          const key = repo.nameWithOwner.toLowerCase();
-          if (seen.has(key)) {
-            continue;
-          }
-          seen.add(key);
-          repositories.push(repo);
-          if (repositories.length >= limit) {
-            break;
-          }
-        }
-        return repositories;
+        return deduplicateAndCap([...entraRepos, ...extraRepos]);
       }),
     createRepository: (input) => {
       const repository = parseRepositorySpecifier(input.repository);

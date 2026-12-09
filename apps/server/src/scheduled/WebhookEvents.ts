@@ -506,26 +506,29 @@ export const makeWebhookEvents = (deps: WebhookPipelineDeps) =>
         if (today >= cadence.dailyRunLimit) {
           return skip(`This task already ran ${today} times today, its daily limit.`, checked);
         }
-        // The run's message, from the event.
+        // 8. Its target: the task's own, or the issue's thread. Resolve the
+        // target before rendering the message so `withFinishTool` matches
+        // whether this run starts a new thread or joins an existing one.
         const base = deps.launchOf(task, yield* deps.projectRoot(task));
         const eventName = github ? githubEventName(event.headers, input.body) : null;
-        const rendered = renderWebhookRunMessage({
-          taskName: task.name,
-          instructions: task.prompt,
-          event: input,
-          source: cadence.source,
-          eventName,
-          includeEvent: cadence.includeEvent,
-          withFinishTool: yield* deps.takesFinishTool(base),
-          tag: newEventDataTag(),
-        });
-        if (!rendered.ok) return skip(rendered.reason, checked);
-        const message = rendered.message.trim();
         const eventSummary = {
           eventId: event.eventId,
           summary: event.summary ?? eventName ?? "A webhook event",
         };
-        // 8. Its target: the task's own, or the issue's thread.
+        const renderMessage = (target: ScheduledRunLaunch["target"]) =>
+          Effect.gen(function* () {
+            const withFinishTool = yield* deps.takesFinishTool({ ...base, target });
+            return renderWebhookRunMessage({
+              taskName: task.name,
+              instructions: task.prompt,
+              event: input,
+              source: cadence.source,
+              eventName,
+              includeEvent: cadence.includeEvent,
+              withFinishTool,
+              tag: newEventDataTag(),
+            });
+          });
         const triggerHost =
           github && cadence.github
             ? (canonicalSourceControlHost(cadence.github.host) ?? "github.com")
@@ -539,9 +542,11 @@ export const makeWebhookEvents = (deps: WebhookPipelineDeps) =>
                 : event.subject
             : null;
         if (subjectKey === null) {
+          const rendered = yield* renderMessage(base.target);
+          if (!rendered.ok) return skip(rendered.reason, checked);
           return go({
             ...checked,
-            launch: { ...base, prompt: message, event: eventSummary },
+            launch: { ...base, prompt: rendered.message.trim(), event: eventSummary },
             subject: null,
             dedupeHash: event.dedupeHash,
             missingFields: rendered.missingFields,
@@ -557,14 +562,19 @@ export const makeWebhookEvents = (deps: WebhookPipelineDeps) =>
                 reservedByRun: row.reservedByRun,
                 updatedAt: row.updatedAt,
               };
-        const fresh = go({
-          ...checked,
-          launch: { ...base, prompt: message, event: eventSummary },
-          subject: { key: subjectKey, projectId: task.projectId, expected, reserve: true },
-          dedupeHash: event.dedupeHash,
-          missingFields: rendered.missingFields,
-        });
-        if (row === null || row.projectId !== task.projectId) return fresh;
+        const startFresh = () =>
+          Effect.gen(function* () {
+            const rendered = yield* renderMessage(base.target);
+            if (!rendered.ok) return skip(rendered.reason, checked);
+            return go({
+              ...checked,
+              launch: { ...base, prompt: rendered.message.trim(), event: eventSummary },
+              subject: { key: subjectKey, projectId: task.projectId, expected, reserve: true },
+              dedupeHash: event.dedupeHash,
+              missingFields: rendered.missingFields,
+            });
+          });
+        if (row === null || row.projectId !== task.projectId) return yield* startFresh();
         let threadId = row.threadId;
         if (threadId === null) {
           // Its first run is still starting the thread: this one waits for it,
@@ -579,12 +589,23 @@ export const makeWebhookEvents = (deps: WebhookPipelineDeps) =>
           const made =
             reserving !== null && messageDelivered(reserving) ? reserving.threadId : null;
           if (made === null) {
-            if (reserving === null || !isWorkingRun(reserving)) return fresh;
+            if (reserving === null || !isWorkingRun(reserving)) return yield* startFresh();
+            const rendered = renderWebhookRunMessage({
+              taskName: task.name,
+              instructions: task.prompt,
+              event: input,
+              source: cadence.source,
+              eventName,
+              includeEvent: cadence.includeEvent,
+              withFinishTool: false,
+              tag: newEventDataTag(),
+            });
+            if (!rendered.ok) return skip(rendered.reason, checked);
             const pull = githubSubject(event.eventName, input.body)?.pullRequest === true;
             return waitFor({
               reason: `Waiting for this ${pull ? "pull request" : "issue"}'s first run to start its thread.`,
               ...checked,
-              message,
+              message: rendered.message.trim(),
               missingFields: rendered.missingFields,
             });
           }
@@ -597,15 +618,18 @@ export const makeWebhookEvents = (deps: WebhookPipelineDeps) =>
           thread.archivedAt !== null ||
           thread.projectId !== task.projectId
         ) {
-          return fresh;
+          return yield* startFresh();
         }
+        const joinedTarget = { kind: "thread" as const, threadId };
+        const rendered = yield* renderMessage(joinedTarget);
+        if (!rendered.ok) return skip(rendered.reason, checked);
         return go({
           ...checked,
           launch: {
             ...base,
-            prompt: message,
+            prompt: rendered.message.trim(),
             event: eventSummary,
-            target: { kind: "thread", threadId },
+            target: joinedTarget,
           },
           subject: { key: subjectKey, projectId: task.projectId, expected, reserve: false },
           dedupeHash: event.dedupeHash,

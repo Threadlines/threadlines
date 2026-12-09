@@ -4,6 +4,7 @@ import { scopeThreadRef } from "@threadlines/client-runtime";
 import {
   EnvironmentId,
   GitCommandError,
+  ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
   ThreadId,
@@ -49,6 +50,7 @@ import {
 } from "../../environments/primary/context";
 import { showOnScreenKeyboard } from "../../hooks/useOnScreenKeyboardInset.browser-harness";
 import { CHAT_HEADER_BOTTOM_CSS_VAR } from "../../rightPanelLayout";
+import { useComposerDraftStore } from "../../composerDraftStore";
 import { useStore } from "../../store";
 import { resetGitActionProgressStateForTests } from "../gitActionProgressState";
 import { resetParentRepositoryApprovalForTests } from "./parentRepositoryApproval";
@@ -409,6 +411,8 @@ function makeWorktreeStatus(
     managed: false,
     changedFileCount: 0,
     lastCommitAt: null,
+    baseBranchName: null,
+    prunable: false,
     ...overrides,
   };
 }
@@ -2778,6 +2782,354 @@ describe("SourceControlPanel changes", () => {
     }
   });
 
+  it("blocks cleanup in unapproved parent repos and marks draft-held worktrees as in use", async () => {
+    const draftPath = "/Users/will/.threadlines/worktrees/repo/feat-draft";
+    const safePath = "/Users/will/.threadlines/worktrees/repo/feat-safe";
+    const listWorktrees = vi.fn(async () => ({
+      worktrees: [
+        makeWorktreeStatus({ path: CWD, refName: "main", isRoot: true }),
+        makeWorktreeStatus({ path: draftPath, refName: "feat/draft", managed: true }),
+        makeWorktreeStatus({ path: safePath, refName: "feat/safe", managed: true }),
+      ],
+    }));
+
+    // 1. Parent-repository confirmation required: cleanup menu item stays disabled
+    // and neither cleanup nor worktreePickup queries listWorktrees.
+    writePrimaryEnvironmentDescriptor({
+      environmentId: ENVIRONMENT_ID,
+      label: "Primary",
+      platform: { os: "darwin", arch: "arm64" },
+      serverVersion: "0.0.0",
+      capabilities: {
+        repositoryIdentity: true,
+        worktreePickup: true,
+        worktreeRecoverySnapshots: true,
+      },
+    });
+    const unapprovedMounted = await renderPanel({
+      status: makeStatus({
+        isRepo: true,
+        refName: "main",
+        repositoryRoot: "/repo",
+        repositoryRootRelation: "ancestor",
+      }),
+      environmentApi: makeEnvironmentApi({
+        vcs: { listWorktrees } as unknown as Partial<EnvironmentApi["vcs"]>,
+      }),
+    });
+    try {
+      await page.getByRole("button", { name: "Branch: main" }).click();
+      const cleanupItem = page.getByRole("menuitem", { name: /Clean up worktrees/ });
+      await expect.element(cleanupItem).toBeVisible();
+      await expect.element(cleanupItem).toBeDisabled();
+      expect(listWorktrees).not.toHaveBeenCalled();
+    } finally {
+      await unapprovedMounted.cleanup();
+      resetPrimaryEnvironmentDescriptorForTests();
+    }
+
+    // 2. Draft thread holding an existing worktree marks that row in use, and
+    // initial dialog focus lands on Cancel rather than Delete.
+    useComposerDraftStore.setState({
+      draftThreadsByThreadKey: {
+        "draft-test-1": {
+          threadId: ThreadId.make("draft-thread-1"),
+          environmentId: ENVIRONMENT_ID,
+          projectId: ProjectId.make("project-1"),
+          logicalProjectKey: "project-1",
+          createdAt: "2026-12-06T12:00:00.000Z",
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: "feat/draft",
+          worktreePath: draftPath,
+          existingWorktree: true,
+          envMode: "worktree",
+        },
+      },
+    });
+    const mounted = await renderPanel({
+      environmentApi: makeEnvironmentApi({
+        vcs: { listWorktrees } as unknown as Partial<EnvironmentApi["vcs"]>,
+      }),
+    });
+    try {
+      await page.getByRole("button", { name: "Branch: main" }).click();
+      const cleanupItem = page.getByRole("menuitem", { name: /Clean up worktrees/ });
+      await expect.element(cleanupItem).toMatchTextContent("1 unused");
+      await cleanupItem.click();
+
+      await expect.element(page.getByText("used by Draft (feat/draft)")).toBeVisible();
+      await expect.element(page.getByRole("button", { name: "Delete 1 worktree" })).toBeVisible();
+      await expect.element(page.getByRole("button", { name: "Cancel" })).toHaveFocus();
+    } finally {
+      useComposerDraftStore.setState({ draftThreadsByThreadKey: {} });
+      await mounted.cleanup();
+    }
+  });
+
+  it("shows Close for snapshot-only state, Discarding while discarding, and keeps restored clean snapshots unchecked", async () => {
+    writePrimaryEnvironmentDescriptor({
+      environmentId: ENVIRONMENT_ID,
+      label: "Primary",
+      platform: { os: "darwin", arch: "arm64" },
+      serverVersion: "0.0.0",
+      capabilities: {
+        repositoryIdentity: true,
+        worktreePickup: true,
+        worktreeRecoverySnapshots: true,
+      },
+    });
+    const snapKeepRef = "refs/threadlines/worktree-snapshots/detached/20261206120000-keep1";
+    const snapDiscardRef = "refs/threadlines/worktree-snapshots/feat-drop/20261206110000-drop1";
+    const restoredPath = "/Users/will/.threadlines/worktrees/repo/restored-abc1234";
+    let worktrees: VcsWorktreeStatus[] = [
+      makeWorktreeStatus({ path: CWD, refName: "main", isRoot: true }),
+    ];
+    let snapshots = [
+      {
+        id: "keep1",
+        refName: snapKeepRef,
+        commitSha: "1111111111111111111111111111111111111111",
+        worktreePath: restoredPath,
+        branch: null,
+        headSha: "2222222222222222222222222222222222222222",
+        hasWorkingTreeChanges: false,
+        hasStagedChanges: false,
+        changedFileCount: 0,
+        capturedAt: "2026-12-06T12:00:00.000Z",
+        copyWorktreeInclude: false,
+      },
+      {
+        id: "drop1",
+        refName: snapDiscardRef,
+        commitSha: "3333333333333333333333333333333333333333",
+        worktreePath: "/Users/will/.threadlines/worktrees/repo/feat-drop",
+        branch: "feat/drop",
+        headSha: "4444444444444444444444444444444444444444",
+        hasWorkingTreeChanges: true,
+        hasStagedChanges: false,
+        changedFileCount: 1,
+        capturedAt: "2026-12-06T11:00:00.000Z",
+        copyWorktreeInclude: false,
+      },
+    ];
+    let resolveDiscard: (() => void) | null = null;
+    const deleteWorktreeSnapshot = vi.fn(
+      (input: { cwd: string; refName: string }) =>
+        new Promise<void>((resolve) => {
+          resolveDiscard = () => {
+            snapshots = snapshots.filter((entry) => entry.refName !== input.refName);
+            resolve();
+          };
+        }),
+    );
+    const restoreWorktreeSnapshot = vi.fn(async (input: { cwd: string; refName: string }) => {
+      snapshots = snapshots.filter((entry) => entry.refName !== input.refName);
+      worktrees = [
+        ...worktrees,
+        makeWorktreeStatus({
+          path: restoredPath,
+          refName: "threadlines/restored-abc1234",
+          dirty: false,
+          unmergedCommitCount: 0,
+          managed: true,
+          baseBranchName: "main",
+        }),
+      ];
+      return {
+        worktree: { path: restoredPath, refName: "threadlines/restored-abc1234" },
+        restoredChanges: false,
+        snapshotDeleted: true,
+      };
+    });
+
+    const mounted = await renderPanel({
+      environmentApi: makeEnvironmentApi({
+        vcs: {
+          listWorktrees: vi.fn(async () => ({ worktrees: [...worktrees] })),
+          listWorktreeSnapshots: vi.fn(async () => ({ snapshots: [...snapshots] })),
+          deleteWorktreeSnapshot,
+          restoreWorktreeSnapshot,
+        } as unknown as Partial<EnvironmentApi["vcs"]>,
+      }),
+    });
+
+    try {
+      await page.getByRole("button", { name: "Branch: main" }).click();
+      await page.getByRole("menuitem", { name: /Clean up worktrees/ }).click();
+
+      await expect
+        .element(
+          page.getByText(
+            "Threadlines has no other worktrees. 2 recovery snapshots can still be restored.",
+          ),
+        )
+        .toBeVisible();
+      await expect.element(page.getByRole("button", { name: "Close" })).toBeVisible();
+      await expect
+        .element(page.getByRole("button", { name: /Delete 0 worktrees/ }))
+        .not.toBeInTheDocument();
+
+      // Confirming Discard shows "Discarding..." instead of flipping back to Restore.
+      await page.getByRole("button", { name: "Discard snapshot for feat-drop" }).click();
+      await page.getByRole("button", { name: "Confirm discard snapshot for feat-drop" }).click();
+      await vi.waitFor(() => {
+        expect(resolveDiscard).not.toBeNull();
+      });
+      await expect.element(page.getByText("Discarding...")).toBeVisible();
+      await expect.element(page.getByText("Restoring...")).not.toBeInTheDocument();
+      resolveDiscard!();
+      await expect.element(page.getByText("feat/drop")).not.toBeInTheDocument();
+
+      // Restoring a clean detached snapshot when no checkboxes were touched
+      // must NOT pre-check the restored worktree.
+      await page.getByRole("button", { name: "Restore", exact: true }).click();
+      const restoredCheckbox = page.getByRole("checkbox", { name: /restored-abc1234/ });
+      await expect.element(restoredCheckbox).toBeVisible();
+      await expect.element(restoredCheckbox).not.toBeChecked();
+      await expect.element(page.getByRole("button", { name: "Delete 0 worktrees" })).toBeDisabled();
+    } finally {
+      await mounted.cleanup();
+      resetPrimaryEnvironmentDescriptorForTests();
+    }
+  });
+
+  it("supports opt-in shipped branch deletion, stopping a batch, continuing, and deleting without snapshot", async () => {
+    writePrimaryEnvironmentDescriptor({
+      environmentId: ENVIRONMENT_ID,
+      label: "Primary",
+      platform: { os: "darwin", arch: "arm64" },
+      serverVersion: "0.0.0",
+      capabilities: {
+        repositoryIdentity: true,
+        worktreePickup: true,
+        worktreeRecoverySnapshots: true,
+        worktreeRemoveDeleteBranch: true,
+      },
+    });
+    const shippedOne = "/Users/will/.threadlines/worktrees/repo/feat-one";
+    const shippedTwo = "/Users/will/.threadlines/worktrees/repo/feat-two";
+    const conflictPath = "/Users/will/.threadlines/worktrees/repo/feat-conflict";
+    let worktrees: VcsWorktreeStatus[] = [
+      makeWorktreeStatus({ path: CWD, refName: "main", isRoot: true }),
+      makeWorktreeStatus({
+        path: shippedOne,
+        refName: "feat/one",
+        managed: true,
+        baseBranchName: "main",
+      }),
+      makeWorktreeStatus({
+        path: shippedTwo,
+        refName: "feat/two",
+        managed: true,
+        baseBranchName: "main",
+      }),
+      makeWorktreeStatus({
+        path: conflictPath,
+        refName: "feat/conflict",
+        dirty: true,
+        changedFileCount: 2,
+        unmergedCommitCount: 1,
+        managed: true,
+        baseBranchName: "main",
+      }),
+    ];
+    let resolveFirstDelete: (() => void) | null = null;
+    const removeWorktree = vi.fn(
+      async (input: {
+        cwd: string;
+        path: string;
+        force?: boolean;
+        saveSnapshot?: boolean;
+        deleteBranchName?: string;
+      }) => {
+        if (input.path === shippedOne) {
+          await new Promise<void>((resolve) => {
+            resolveFirstDelete = () => {
+              worktrees = worktrees.filter((entry) => entry.path !== shippedOne);
+              resolve();
+            };
+          });
+          return;
+        }
+        if (input.path === conflictPath && input.saveSnapshot !== false) {
+          throw new GitCommandError({
+            operation: "GitVcsDriver.removeWorktree.snapshot.indexTree",
+            command: "git write-tree",
+            cwd: conflictPath,
+            detail: "error: Your index file is unmerged.",
+          });
+        }
+        worktrees = worktrees.filter((entry) => entry.path !== input.path);
+      },
+    );
+
+    const mounted = await renderPanel({
+      environmentApi: makeEnvironmentApi({
+        vcs: {
+          listWorktrees: vi.fn(async () => ({ worktrees: [...worktrees] })),
+          listWorktreeSnapshots: vi.fn(async () => ({ snapshots: [] })),
+          removeWorktree,
+        } as unknown as Partial<EnvironmentApi["vcs"]>,
+      }),
+    });
+
+    try {
+      await page.getByRole("button", { name: "Branch: main" }).click();
+      await page.getByRole("menuitem", { name: /Clean up worktrees/ }).click();
+
+      // Opt into deleting shipped local branches, then start deleting the 2 pre-checked rows.
+      await page.getByText("Also delete shipped local branches (2)").click();
+      await page.getByRole("button", { name: "Delete 2 worktrees" }).click();
+
+      await vi.waitFor(() => {
+        expect(resolveFirstDelete).not.toBeNull();
+      });
+      await expect.element(page.getByText("Deleting 1 of 2 worktrees...")).toBeVisible();
+
+      // Stop before the second worktree starts.
+      await page.getByRole("button", { name: "Stop" }).click();
+      resolveFirstDelete!();
+
+      await expect.element(page.getByText("Deleted 1 worktree.")).toBeVisible();
+      expect(removeWorktree).toHaveBeenCalledTimes(1);
+      expect(removeWorktree).toHaveBeenCalledWith({
+        cwd: CWD,
+        path: shippedOne,
+        force: true,
+        deleteBranchName: "feat/one",
+      });
+
+      // Continue cleaning remaining rows without reopening the dialog.
+      await page.getByRole("button", { name: "Clean remaining" }).click();
+      await expect.element(page.getByRole("checkbox", { name: /feat-two/ })).toBeVisible();
+      await page.getByRole("checkbox", { name: /feat-two/ }).click();
+      await page.getByRole("checkbox", { name: /feat-conflict/ }).click();
+      await page.getByRole("button", { name: "Delete 1 worktree" }).click();
+
+      // Snapshot-blocked failure offers explicit "Delete without snapshot" inline confirm.
+      await expect
+        .element(page.getByRole("button", { name: "Delete without snapshot" }))
+        .toBeVisible();
+      await page.getByRole("button", { name: "Delete without snapshot" }).click();
+      await page
+        .getByRole("button", { name: "Confirm delete feat-conflict without snapshot" })
+        .click();
+
+      await vi.waitFor(() => {
+        expect(removeWorktree).toHaveBeenLastCalledWith({
+          cwd: CWD,
+          path: conflictPath,
+          force: true,
+          saveSnapshot: false,
+        });
+      });
+    } finally {
+      await mounted.cleanup();
+      resetPrimaryEnvironmentDescriptorForTests();
+    }
+  });
+
   it("offers Move to new worktree on local and Apply changes to local in a worktree", async () => {
     writePrimaryEnvironmentDescriptor({
       environmentId: ENVIRONMENT_ID,
@@ -4934,6 +5286,309 @@ describe("SourceControlPanel commit graph", () => {
       });
     } finally {
       resetSeededThreads();
+      writePrimaryEnvironmentDescriptor(null);
+      resetServerStateForTests();
+      await mounted.cleanup();
+    }
+  });
+
+  it("honors per-project Source Control overrides and forwards projectId only when supported", async () => {
+    const projectStrict = ProjectId.make("project-strict");
+    writePrimaryEnvironmentDescriptor({
+      environmentId: ENVIRONMENT_ID,
+      label: "Local",
+      platform: { os: "darwin", arch: "arm64" },
+      serverVersion: "0.9.0",
+      capabilities: {
+        repositoryIdentity: true,
+        sourceControlProjectOverrides: true,
+      },
+    });
+    setServerConfigSnapshot({
+      availableEditors: ["cursor"],
+      providers: [],
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        sourceControlDefaultCommitAction: "commit_push",
+        sourceControlDefaultBranchPushPolicy: "allow",
+        sourceControlProjectOverrides: {
+          [projectStrict]: {
+            defaultCommitAction: "commit",
+            defaultBranchPushPolicy: "feature_branch",
+          },
+        },
+      },
+    } as unknown as ServerConfig);
+    gitActionMock.runStackedAction.mockResolvedValue({
+      action: "commit",
+      branch: { status: "skipped_not_requested" },
+      commit: { status: "created", commitSha: "abc1234", subject: "Project override commit" },
+      push: { status: "skipped_not_requested" },
+      pr: { status: "skipped_not_requested" },
+      toast: { title: "Committed", description: "Project override commit" },
+    });
+
+    const status = makeStatus({
+      refName: "main",
+      isDefaultRef: true,
+      hasWorkingTreeChanges: true,
+      workingTree: {
+        files: [{ path: "src/app.ts", insertions: 2, deletions: 0, worktreeStatus: "modified" }],
+        insertions: 2,
+        deletions: 0,
+      },
+    });
+    const mounted = await renderPanel({
+      status,
+      target: {
+        environmentId: ENVIRONMENT_ID,
+        projectId: projectStrict,
+        projectCwd: CWD,
+        cwd: CWD,
+        name: "strict-repo",
+        environmentLabel: null,
+        worktreePath: null,
+        effectiveCwd: null,
+      },
+    });
+
+    try {
+      // Project override changes the primary button to commit-only and forwards `projectId`.
+      const primaryButton = page.getByRole("button", { name: "Generate & commit all" });
+      await expect.element(primaryButton).toBeVisible();
+      await primaryButton.click();
+      await vi.waitFor(() => {
+        expect(gitActionMock.runStackedAction).toHaveBeenCalledWith(
+          expect.objectContaining({
+            action: "commit",
+            projectId: projectStrict,
+          }),
+          expect.anything(),
+        );
+      });
+
+      // Project override `feature_branch` pushes on a new feature branch without prompting.
+      await page.getByRole("button", { name: "Source control actions" }).click();
+      await page.getByRole("menuitem", { name: "Commit all & push" }).click();
+      await vi.waitFor(() => {
+        expect(gitActionMock.runStackedAction).toHaveBeenLastCalledWith(
+          expect.objectContaining({
+            action: "commit_push",
+            featureBranch: true,
+            projectId: projectStrict,
+          }),
+          expect.anything(),
+        );
+      });
+
+      // When capability is absent (older server), `projectId` is NOT sent on the RPC payload.
+      writePrimaryEnvironmentDescriptor({
+        environmentId: ENVIRONMENT_ID,
+        label: "Local",
+        platform: { os: "darwin", arch: "arm64" },
+        serverVersion: "0.8.0",
+        capabilities: {
+          repositoryIdentity: true,
+        },
+      });
+      gitActionMock.runStackedAction.mockClear();
+      await primaryButton.click();
+      await vi.waitFor(() => {
+        expect(gitActionMock.runStackedAction).toHaveBeenCalledTimes(1);
+      });
+      const legacyPayload = gitActionMock.runStackedAction.mock.calls[0]?.[0] as Record<
+        string,
+        unknown
+      >;
+      expect(legacyPayload?.projectId).toBeUndefined();
+    } finally {
+      writePrimaryEnvironmentDescriptor(null);
+      resetServerStateForTests();
+      await mounted.cleanup();
+    }
+  });
+
+  it("adapts controls, pull flow, commit graph, and branch switching for Jujutsu repositories", async () => {
+    writePrimaryEnvironmentDescriptor({
+      environmentId: ENVIRONMENT_ID,
+      label: "Local",
+      platform: { os: "darwin", arch: "arm64" },
+      serverVersion: "0.9.0",
+      capabilities: {
+        repositoryIdentity: true,
+        vcsJujutsu: true,
+        gitCommitNoVerify: true,
+        worktreeHandoff: true,
+      },
+    });
+    const listStashes = vi.fn(async () => ({ stashes: [] }));
+    const switchRef = vi.fn(
+      async (input: { readonly refName: string }): Promise<VcsSwitchRefResult> => ({
+        refName: input.refName,
+      }),
+    );
+    const jjStatus: VcsStatusResult = makeStatus({
+      vcsKind: "jj",
+      jj: {
+        changeId: "qpvuntsmwlqtqxzk",
+        shortChangeId: "qpvuntsm",
+        description: "WIP jj change",
+        isEmpty: false,
+        hasConflicts: false,
+        workspaceName: "default",
+        colocated: true,
+        bookmarksOnWorkingCopy: [],
+        bookmarksOnParent: ["feat/jj"],
+      },
+      refName: "feat/jj",
+      hasUpstream: true,
+      aheadCount: 0,
+      behindCount: 2,
+      hasWorkingTreeChanges: true,
+      workingTree: {
+        files: [
+          {
+            path: "src/app.ts",
+            indexStatus: null,
+            worktreeStatus: "modified",
+            insertions: 5,
+            deletions: 1,
+            stagedInsertions: 0,
+            stagedDeletions: 0,
+          },
+        ],
+        insertions: 5,
+        deletions: 1,
+      },
+    });
+    const jjGraph: VcsCommitGraphResult = {
+      truncated: false,
+      commits: [
+        {
+          sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          shortSha: "bbbbbbb",
+          subject: "WIP jj change",
+          authorName: "Will",
+          committedAt: new Date(Date.now() - 60_000).toISOString(),
+          parents: ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+          refs: [],
+          changeId: "qpvuntsmwlqtqxzk",
+          shortChangeId: "qpvuntsm",
+          isWorkingCopy: true,
+          isImmutable: false,
+          isEmpty: false,
+          hasConflict: false,
+        },
+        {
+          sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          shortSha: "aaaaaaa",
+          subject: "Conflicted base commit",
+          authorName: "Will",
+          committedAt: new Date(Date.now() - 3600_000).toISOString(),
+          parents: [],
+          refs: ["feat/jj", "main"],
+          changeId: "mzvwutvlkqwtqrkk",
+          shortChangeId: "mzvwutvl",
+          isWorkingCopy: false,
+          isImmutable: true,
+          isEmpty: false,
+          hasConflict: true,
+        },
+      ],
+    };
+
+    const mounted = await renderPanel({
+      status: jjStatus,
+      environmentApi: makeEnvironmentApi({
+        vcs: {
+          commitGraph: vi.fn(async () => jjGraph),
+          listStashes,
+          switchRef,
+          listRefs: vi.fn(async () => ({
+            refs: [
+              { name: "feat/jj", current: true, isDefault: false, worktreePath: null },
+              { name: "main", current: false, isDefault: true, worktreePath: null },
+            ],
+            isRepo: true,
+            hasPrimaryRemote: true,
+            nextCursor: null,
+            totalCount: 2,
+          })),
+        },
+      }),
+    });
+
+    try {
+      // Header chip shows bookmark + short change id with jj marker.
+      const headerChip = document.querySelector('[data-source-control-vcs="jj"]');
+      expect(headerChip).not.toBeNull();
+      expect(headerChip?.textContent).toContain("feat/jj");
+      expect(headerChip?.textContent).toContain("qpvuntsm");
+
+      // Staging controls and Staged Changes section are hidden on jj.
+      await expect.element(page.getByText("Staged Changes")).not.toBeInTheDocument();
+      await expect
+        .element(page.getByRole("button", { name: "Stage all changes" }))
+        .not.toBeInTheDocument();
+      await expect
+        .element(page.getByRole("button", { name: "Stage changes to src/app.ts" }))
+        .not.toBeInTheDocument();
+      expect(listStashes).not.toHaveBeenCalled();
+
+      // Pull button is plain "Pull" (not "Stash & pull") even when dirty and behind.
+      await expect.element(page.getByRole("button", { name: "Pull", exact: true })).toBeVisible();
+      await expect
+        .element(page.getByRole("button", { name: "Stash & pull" }))
+        .not.toBeInTheDocument();
+
+      // Actions menu omits "Commit without hooks", "Stash changes...", and "View stashes".
+      await page.getByRole("button", { name: "Source control actions" }).click();
+      await expect.element(page.getByRole("menuitem", { name: "Commit changes" })).toBeVisible();
+      await expect
+        .element(page.getByRole("menuitem", { name: "Commit without hooks" }))
+        .not.toBeInTheDocument();
+      await expect
+        .element(page.getByRole("menuitem", { name: "Stash changes..." }))
+        .not.toBeInTheDocument();
+      await expect
+        .element(page.getByRole("menuitem", { name: /^View stashes/ }))
+        .not.toBeInTheDocument();
+      await userEvent.keyboard("{Escape}");
+
+      // Commit graph renders change IDs, working-copy @ marker, and conflict indicator.
+      await expect
+        .element(page.getByRole("button", { name: /Change qpvuntsm \(@\): WIP jj change/ }))
+        .toBeVisible();
+      await expect
+        .element(
+          page.getByRole("button", {
+            name: /Change mzvwutvl \(conflict\): Conflicted base commit/,
+          }),
+        )
+        .toBeVisible();
+
+      // Bookmark menu hides Worktree Handoff and allows dirty switch with a change-id toast.
+      await page.getByRole("button", { name: "Bookmark: feat/jj" }).click();
+      await expect
+        .element(page.getByRole("menuitem", { name: "Create bookmark..." }))
+        .toBeVisible();
+      await expect
+        .element(page.getByRole("menuitem", { name: "Move to new worktree..." }))
+        .not.toBeInTheDocument();
+      await page.getByRole("menuitem", { name: "Switch to" }).click();
+      await page.getByRole("menuitem", { name: "main" }).click();
+      await vi.waitFor(() => {
+        expect(switchRef).toHaveBeenCalledWith(expect.objectContaining({ refName: "main" }));
+      });
+      await vi.waitFor(() => {
+        expect(gitActionMock.toastAdd).toHaveBeenCalledWith(
+          expect.objectContaining({
+            title: "Switched to main",
+            description: "Your previous edits remain on change qpvuntsm.",
+          }),
+        );
+      });
+    } finally {
       writePrimaryEnvironmentDescriptor(null);
       resetServerStateForTests();
       await mounted.cleanup();

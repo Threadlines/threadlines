@@ -105,6 +105,7 @@ export interface SourceControlProviderShape {
   }) => Effect.Effect<ReadonlyArray<SourceControlRepositoryInfo>, SourceControlProviderError>;
   readonly createRepository: (input: {
     readonly cwd: string;
+    readonly host?: string;
     readonly repository: string;
     readonly visibility: SourceControlRepositoryVisibility;
     readonly description?: string;
