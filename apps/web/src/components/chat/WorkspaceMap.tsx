@@ -6,7 +6,8 @@ import {
 } from "@threadlines/client-runtime";
 import { PULL_REQUEST_SETTLED_LIST_LIMIT } from "@threadlines/contracts";
 import { useNavigate } from "@tanstack/react-router";
-import { useMemo, useState } from "react";
+import { ChevronDownIcon } from "lucide-react";
+import { useId, useMemo, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 
 import { useComposerDraftStore } from "../../composerDraftStore";
@@ -49,6 +50,7 @@ import {
   useUnsentDraftThreadKeys,
 } from "./ProjectThreadMap";
 import { THREAD_STATUS_PRESENTATION } from "./threadStatusGroups";
+import { quietProjectsLabel, splitQuietProjects } from "./WorkspaceMap.logic";
 
 /** How often Home's week-long lines are re-read against the clock. */
 const WEEK_CLOCK_INTERVAL_MS = 60_000;
@@ -295,18 +297,60 @@ function Caption({ row, withUrgent }: { row: WorkspaceRow; withUrgent: boolean }
 }
 
 /**
- * Home: the new-thread screen zoomed out to every project. Each project is one
- * line over the past week, and the whole row zooms in to that project's own
- * new-thread map. The row the composer is aimed at carries the anchor the live
- * line to the composer leaves from.
+ * Zooms into a project: its own new-thread map, over its draft. The draft the
+ * project already has opens, typed text and all, where New thread would start
+ * a fresh one beside it.
+ */
+function useOpenProject() {
+  const { handleNewThread } = useHandleNewThread();
+  const navigate = useNavigate();
+  return (snapshot: SidebarProjectSnapshot) => {
+    const ref = scopeProjectRef(snapshot.environmentId, snapshot.id);
+    // A project grouped across checkouts keeps its draft on any one of them.
+    const drafts = useComposerDraftStore.getState();
+    const draft =
+      drafts.getDraftSessionByProjectRef(ref) ??
+      snapshot.memberProjectRefs
+        .map((memberRef) => drafts.getDraftSessionByProjectRef(memberRef))
+        .find((session) => session !== null) ??
+      null;
+    if (draft) {
+      void navigate({
+        to: "/draft/$draftId",
+        params: { draftId: draft.draftId },
+        search: preserveRightPanelSearchParamsForDraftNavigation,
+      });
+      return;
+    }
+    void handleNewThread(ref);
+  };
+}
+
+/**
+ * Home: the new-thread screen zoomed out to every project. Each project that
+ * moved this week is one line over the past week, and the whole row zooms in to
+ * that project's own new-thread map. Quiet projects fold into one toggle that
+ * opens a compact grid of names. The row the composer is aimed at carries the
+ * anchor the live line to the composer leaves from.
  */
 export function WorkspaceMap({ targetProjectKey }: { targetProjectKey: string | null }) {
   const rows = useWorkspaceRows();
-  const { handleNewThread } = useHandleNewThread();
-  const navigate = useNavigate();
+  const openProject = useOpenProject();
   const [element, setElement] = useState<HTMLDivElement | null>(null);
   const width = useMeasuredWidth(element);
   const wide = width !== null && width >= THREAD_MAP_MIN_DRAWN_WIDTH;
+  // Null until the user folds or unfolds: until then the fold follows its default.
+  const [quietOpenChoice, setQuietOpenChoice] = useState<boolean | null>(null);
+  const quietGridId = useId();
+
+  const isTarget = (row: WorkspaceRow) =>
+    targetProjectKey !== null &&
+    row.snapshot.memberProjectRefs.some((ref) => scopedProjectKey(ref) === targetProjectKey);
+  const { lines, quiet, quietOpenByDefault } = splitQuietProjects(rows, {
+    isActive: (row) => row.dots.length > 0,
+    isTarget,
+  });
+  const quietOpen = quietOpenChoice ?? quietOpenByDefault;
 
   return (
     <div
@@ -315,10 +359,8 @@ export function WorkspaceMap({ targetProjectKey }: { targetProjectKey: string | 
       data-testid="workspace-map"
       ref={setElement}
     >
-      {rows.map((row, index) => {
-        const isTarget =
-          targetProjectKey !== null &&
-          row.snapshot.memberProjectRefs.some((ref) => scopedProjectKey(ref) === targetProjectKey);
+      {lines.map((row, index) => {
+        const target = isTarget(row);
         return (
           <button
             aria-label={`Open ${row.snapshot.displayName}`}
@@ -328,24 +370,10 @@ export function WorkspaceMap({ targetProjectKey }: { targetProjectKey: string | 
                 ? "grid-cols-[minmax(0,11rem)_minmax(0,1fr)] gap-x-6 gap-y-1.5"
                 : "grid-cols-1 gap-y-1.5",
             )}
-            data-target={isTarget ? "" : undefined}
+            data-target={target ? "" : undefined}
             data-testid="workspace-map-project"
             key={row.snapshot.projectKey}
-            onClick={() => {
-              const ref = scopeProjectRef(row.snapshot.environmentId, row.snapshot.id);
-              // Zooming in keeps the project's draft, typed text and all, where
-              // New thread would start a fresh one beside it.
-              const draft = useComposerDraftStore.getState().getDraftSessionByProjectRef(ref);
-              if (draft) {
-                void navigate({
-                  to: "/draft/$draftId",
-                  params: { draftId: draft.draftId },
-                  search: preserveRightPanelSearchParamsForDraftNavigation,
-                });
-                return;
-              }
-              void handleNewThread(ref);
-            }}
+            onClick={() => openProject(row.snapshot)}
             style={riseDelay(`${0.05 + index * 0.06}s`)}
             type="button"
           >
@@ -357,12 +385,61 @@ export function WorkspaceMap({ targetProjectKey }: { targetProjectKey: string | 
               />
               <span className="min-w-0 truncate">{row.snapshot.displayName}</span>
             </span>
-            <WeekLine isTarget={isTarget && wide} row={row} />
+            <WeekLine isTarget={target && wide} row={row} />
             {wide ? <span aria-hidden="true" /> : null}
             <Caption row={row} withUrgent={wide} />
           </button>
         );
       })}
+      {quiet.length > 0 ? (
+        <div
+          className={cn(
+            "no-thread-rise flex flex-col",
+            lines.length > 0 && "mt-2 border-t border-border pt-2",
+          )}
+          style={riseDelay(`${0.05 + lines.length * 0.06}s`)}
+        >
+          <button
+            aria-controls={quietGridId}
+            aria-expanded={quietOpen}
+            className="inline-flex min-h-8 cursor-pointer items-center gap-1 self-start rounded-md px-2 text-sm text-muted-foreground transition-colors select-none hover:text-foreground focus-ring pointer-coarse:min-h-11"
+            data-testid="workspace-map-quiet-toggle"
+            onClick={() => setQuietOpenChoice(!quietOpen)}
+            type="button"
+          >
+            {quietProjectsLabel(quiet.length)}
+            <ChevronDownIcon
+              aria-hidden="true"
+              className={cn("size-3.5 transition-transform", quietOpen && "rotate-180")}
+            />
+          </button>
+          {quietOpen ? (
+            <div
+              className={cn("mt-1 grid gap-x-2", wide ? "grid-cols-3" : "grid-cols-2")}
+              data-testid="workspace-map-quiet-grid"
+              id={quietGridId}
+            >
+              {quiet.map((row) => (
+                <button
+                  aria-label={`Open ${row.snapshot.displayName}`}
+                  className="flex h-[34px] min-w-0 cursor-pointer items-center gap-2 rounded-md px-2 text-left text-sm text-muted-foreground transition-colors select-none hover:bg-muted/70 hover:text-foreground focus-ring pointer-coarse:h-11"
+                  data-testid="workspace-map-quiet-project"
+                  key={row.snapshot.projectKey}
+                  onClick={() => openProject(row.snapshot)}
+                  type="button"
+                >
+                  <ProjectFavicon
+                    cwd={row.snapshot.cwd}
+                    environmentId={row.snapshot.environmentId}
+                    name={row.snapshot.displayName}
+                  />
+                  <span className="min-w-0 truncate">{row.snapshot.displayName}</span>
+                </button>
+              ))}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
     </div>
   );
 }
