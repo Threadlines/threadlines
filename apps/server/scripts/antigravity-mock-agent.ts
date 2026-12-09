@@ -217,10 +217,11 @@ const program = Effect.gen(function* () {
     rawInput: { CommandLine: "node build.mjs" },
   };
 
+  const agentVersion = process.env.AGYMOCK_VERSION?.trim() || "1.5.27";
   yield* agent.handleInitialize(() =>
     Effect.succeed({
       protocolVersion: 1,
-      agentInfo: { name: "agy", title: "Antigravity", version: "1.5.26" },
+      agentInfo: { name: "agy", title: "Antigravity", version: agentVersion },
       agentCapabilities: {
         loadSession: true,
         mcpCapabilities: { http: true },

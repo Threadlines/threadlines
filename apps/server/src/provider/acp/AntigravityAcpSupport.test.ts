@@ -28,6 +28,7 @@ import {
   antigravityModelsFromCatalog,
   antigravityModelsFromChoices,
   antigravitySupportsAutoReview,
+  antigravitySupportsEmbeddedMedia,
   antigravitySupportsNativeLazyMcp,
   antigravitySupportsSystemPromptAppend,
   extractAntigravityElicitationForm,
@@ -1030,6 +1031,13 @@ describe("Antigravity audit improvements", () => {
     ).toEqual({
       antigravity: { eagerMcpServers: ["linear", "supabase"] },
     });
+
+    expect(antigravitySupportsEmbeddedMedia(initWithVersion("1.5.26"))).toBe(false);
+    expect(antigravitySupportsEmbeddedMedia(initWithVersion("1.5.27-rc1"))).toBe(false);
+    expect(antigravitySupportsEmbeddedMedia(initWithVersion("1.5.27"))).toBe(true);
+    expect(antigravitySupportsEmbeddedMedia(initWithVersion("v1.5.27"))).toBe(true);
+    expect(antigravitySupportsEmbeddedMedia(initWithVersion("1.5.28"))).toBe(true);
+    expect(antigravitySupportsEmbeddedMedia(initWithVersion(undefined))).toBe(false);
   });
 
   it("detects autoReview capability and maps escalation triggers to approval metadata", () => {

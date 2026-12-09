@@ -64,6 +64,7 @@ import {
   ANTIGRAVITY_MIN_VERSION,
   antigravityLaunchArgs,
   antigravityMeetsVersionFloor,
+  antigravitySupportsEmbeddedMediaVersion,
   antigravitySupportsNativeLazyMcpVersion,
   type AntigravityPlatformRelease,
 } from "../antigravity/AntigravityRelease.ts";
@@ -337,6 +338,17 @@ export function antigravitySupportsNativeLazyMcp(
   response: Pick<EffectAcpSchema.InitializeResponse, "agentInfo">,
 ): boolean {
   return antigravitySupportsNativeLazyMcpVersion(response.agentInfo?.version);
+}
+
+/**
+ * Whether `initialize` belongs to Antigravity CLI 1.5.27+, which accepts
+ * embedded binary media `resource` blocks (`audio/*`, `video/*`,
+ * `application/pdf`) in `session/prompt`.
+ */
+export function antigravitySupportsEmbeddedMedia(
+  response: Pick<EffectAcpSchema.InitializeResponse, "agentInfo">,
+): boolean {
+  return antigravitySupportsEmbeddedMediaVersion(response.agentInfo?.version);
 }
 
 /** Why an agent can't run sessions, by its `initialize` answer; undefined when it can. */
@@ -1861,7 +1873,7 @@ export function makeAntigravityDescriptor(
     // Tool text bounded, no inline images, `call_mcp_tool` shown as the MCP tool.
     normalizeSessionUpdate: normalizeAntigravitySessionUpdate,
     normalizeToolCall: normalizeAntigravityToolCall,
-    // Images and audio inline, PDFs linked, text files embedded.
+    // Images and audio inline, videos and PDFs embedded on 1.5.27+ (PDFs linked on older/oversized), text embedded.
     attachmentDelivery: antigravityAttachmentDelivery,
     // Each launch shows as a subagent, read from the CLI's own records.
     subagents: antigravitySubagents(paths.profileDir),

@@ -48,15 +48,21 @@ const mockAgentPath = path.join(
 const isWindows = process.platform === "win32";
 
 /** An `agy` stand-in playing `scenario`: the mock behind a wrapper the descriptor launches. */
-async function makeAgyMock(scenario: string) {
+async function makeAgyMock(scenario: string, options?: { readonly agentVersion?: string }) {
   const dir = await mkdtemp(path.join(os.tmpdir(), "agy-acp-mock-"));
   const log = path.join(dir, "frames.jsonl");
   const wrapper = path.join(dir, isWindows ? "agy.cmd" : "agy");
+  const versionLineWin = options?.agentVersion
+    ? `set "AGYMOCK_VERSION=${options.agentVersion}"\r\n`
+    : "";
+  const versionLineUnix = options?.agentVersion
+    ? `export AGYMOCK_VERSION=${JSON.stringify(options.agentVersion)}\n`
+    : "";
   await writeFile(
     wrapper,
     isWindows
-      ? `@echo off\r\nset "AGYMOCK_SCENARIO=${scenario}"\r\nset "AGYMOCK_LOG=${log}"\r\n"${process.execPath}" "${mockAgentPath}" %*\r\n`
-      : `#!/bin/sh\nexport AGYMOCK_SCENARIO=${JSON.stringify(scenario)}\nexport AGYMOCK_LOG=${JSON.stringify(log)}\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(mockAgentPath)} "$@"\n`,
+      ? `@echo off\r\nset "AGYMOCK_SCENARIO=${scenario}"\r\nset "AGYMOCK_LOG=${log}"\r\n${versionLineWin}"${process.execPath}" "${mockAgentPath}" %*\r\n`
+      : `#!/bin/sh\nexport AGYMOCK_SCENARIO=${JSON.stringify(scenario)}\nexport AGYMOCK_LOG=${JSON.stringify(log)}\n${versionLineUnix}exec ${JSON.stringify(process.execPath)} ${JSON.stringify(mockAgentPath)} "$@"\n`,
     "utf8",
   );
   await chmod(wrapper, 0o755);
@@ -89,10 +95,16 @@ const startAgy = (
     readonly roomTools?: boolean;
     /** The thread's workspace, in place of the server's folder: `"mock"` is the mock's own folder, which holds the profile. */
     readonly cwd?: "mock";
+    readonly agentVersion?: string;
   },
 ) =>
   Effect.gen(function* () {
-    const mock = yield* Effect.promise(() => makeAgyMock(scenario));
+    const mock = yield* Effect.promise(() =>
+      makeAgyMock(
+        scenario,
+        startOverrides?.agentVersion ? { agentVersion: startOverrides.agentVersion } : undefined,
+      ),
+    );
     const baseDescriptor = makeAntigravityDescriptor({
       paths: { profileDir: path.join(mock.dir, "profile"), tempRoot: path.join(mock.dir, "tmp") },
       runtime: undefined,
@@ -118,6 +130,9 @@ const startAgy = (
                   ...resolved.env,
                   AGYMOCK_SCENARIO: scenario,
                   AGYMOCK_LOG: mock.log,
+                  ...(startOverrides?.agentVersion
+                    ? { AGYMOCK_VERSION: startOverrides.agentVersion }
+                    : {}),
                 },
               };
             }),
@@ -2702,12 +2717,13 @@ describe("Antigravity tool rows and attachments", () => {
   );
 
   it.live(
-    "sends images and audio inline, PDFs as links, text files as text, the rest as paths",
+    "sends images and audio inline, embeds videos, PDFs, and text on 1.5.27+, and falls back on 1.5.26",
     () =>
       Effect.gen(function* () {
         const config = yield* ServerConfig;
         const attachments: ReadonlyArray<ChatAttachment> = [
           { type: "image", id: "img-1", name: "shot.png", mimeType: "image/png", sizeBytes: 4 },
+          { type: "image", id: "gif-1", name: "anim.gif", mimeType: "image/gif", sizeBytes: 6 },
           {
             type: "file",
             kind: "pdf",
@@ -2743,6 +2759,14 @@ describe("Antigravity tool rows and attachments", () => {
           {
             type: "file",
             kind: "other",
+            id: "vid-1",
+            name: "demo.mp4",
+            mimeType: "video/mp4",
+            sizeBytes: 8,
+          },
+          {
+            type: "file",
+            kind: "other",
             id: "xls-1",
             name: "budget.xlsx",
             mimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -2751,11 +2775,13 @@ describe("Antigravity tool rows and attachments", () => {
         ];
         const bytes: Record<string, Uint8Array> = {
           "img-1": Uint8Array.from([0x89, 0x50, 0x4e, 0x47]),
+          "gif-1": new TextEncoder().encode("GIF89a"),
           "pdf-1": new TextEncoder().encode("%PDF-1.7\n"),
           "txt-1": new TextEncoder().encode("hello"),
           // "hi!" in UTF-16LE with its byte order mark.
           "u16-1": Uint8Array.from([0xff, 0xfe, 0x68, 0x00, 0x69, 0x00, 0x21, 0x00]),
           "aud-1": Uint8Array.from([1, 2, 3]),
+          "vid-1": Uint8Array.from([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70]),
           "xls-1": Uint8Array.from([0x50, 0x4b]),
         };
         for (const attachment of attachments) {
@@ -2778,21 +2804,64 @@ describe("Antigravity tool rows and attachments", () => {
         expect(blocks.map((block) => block.type)).toEqual([
           "text",
           "image",
-          "resource_link",
+          "image",
+          "resource",
           "resource",
           "resource",
           "audio",
+          "resource",
           "text",
         ]);
         expect(blocks[1]).toMatchObject({ mimeType: "image/png", data: "iVBORw==" });
-        expect(blocks[2]).toMatchObject({ name: "spec.pdf", mimeType: "application/pdf" });
-        expect(String(blocks[2]!.uri).startsWith("file://")).toBe(true);
-        expect(blocks[3]).toMatchObject({ resource: { mimeType: "text/plain", text: "hello" } });
+        expect(blocks[2]).toMatchObject({
+          mimeType: "image/gif",
+          data: Buffer.from("GIF89a").toString("base64"),
+        });
+        expect(blocks[3]).toMatchObject({
+          resource: {
+            mimeType: "application/pdf",
+            blob: Buffer.from("%PDF-1.7\n").toString("base64"),
+          },
+        });
+        expect(String((blocks[3]!.resource as { uri?: unknown }).uri).startsWith("file://")).toBe(
+          true,
+        );
+        expect(blocks[4]).toMatchObject({ resource: { mimeType: "text/plain", text: "hello" } });
         // The charset parameter is dropped; the byte order mark picks UTF-16.
-        expect(blocks[4]).toMatchObject({ resource: { mimeType: "text/plain", text: "hi!" } });
-        expect(blocks[5]).toMatchObject({ mimeType: "audio/mpeg", data: "AQID" });
-        expect(blocks[6]).toMatchObject({ type: "text" });
-        expect(String(blocks[6]!.text)).toContain('Attached file "budget.xlsx"');
+        expect(blocks[5]).toMatchObject({ resource: { mimeType: "text/plain", text: "hi!" } });
+        expect(blocks[6]).toMatchObject({ mimeType: "audio/mpeg", data: "AQID" });
+        expect(blocks[7]).toMatchObject({
+          resource: {
+            mimeType: "video/mp4",
+            blob: Buffer.from(bytes["vid-1"]!).toString("base64"),
+          },
+        });
+        expect(blocks[8]).toMatchObject({ type: "text" });
+        expect(String(blocks[8]!.text)).toContain('Attached file "budget.xlsx"');
+
+        // On 1.5.26, PDFs stay resource links and videos stay file path notes.
+        const agy1526 = yield* startAgy("simple", undefined, "full-access", undefined, undefined, {
+          agentVersion: "1.5.26",
+        });
+        yield* agy1526.adapter.sendTurn({
+          threadId: agy1526.threadId,
+          input: "older",
+          attachments: [attachments[2]!, attachments[6]!],
+        });
+        yield* agy1526.waitFor((events) => completedTurns(events).length === 1);
+        const oldPrompt = (yield* agy1526.frames()).find(
+          (frame) => frame.method === "session/prompt",
+        )?.params as { prompt: ReadonlyArray<Record<string, unknown>> };
+        expect(oldPrompt.prompt.map((block) => block.type)).toEqual([
+          "text",
+          "resource_link",
+          "text",
+        ]);
+        expect(oldPrompt.prompt[1]).toMatchObject({
+          name: "spec.pdf",
+          mimeType: "application/pdf",
+        });
+        expect(String(oldPrompt.prompt[2]!.text)).toContain('Attached file "demo.mp4"');
       }).pipe(Effect.scoped, Effect.provide(testServices)),
   );
 

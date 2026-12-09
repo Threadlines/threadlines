@@ -39,6 +39,13 @@ export const ANTIGRAVITY_MIN_VERSION = "1.5.24";
 export const ANTIGRAVITY_NATIVE_LAZY_MCP_MIN_VERSION = "1.5.26";
 
 /**
+ * First Antigravity CLI version where `agy acp` accepts embedded binary
+ * `resource` blocks (`audio/*`, `video/*`, and `application/pdf`) in
+ * `session/prompt` alongside inline `audio` blocks.
+ */
+export const ANTIGRAVITY_EMBEDDED_MEDIA_MIN_VERSION = "1.5.27";
+
+/**
  * Compares a semver `version` against a plain `major.minor.patch` `floor`,
  * treating prerelease tags (e.g. `1.5.26-rc1`) as older than the release.
  * Returns `undefined` when `version` is not parseable.
@@ -71,6 +78,18 @@ export function antigravitySupportsNativeLazyMcpVersion(
 ): boolean {
   if (!version) return false;
   return antigravityMeetsVersionFloor(version, ANTIGRAVITY_NATIVE_LAZY_MCP_MIN_VERSION) === true;
+}
+
+/**
+ * Whether an Antigravity CLI version accepts embedded binary media resources
+ * (`audio/*`, `video/*`, `application/pdf`) in `session/prompt` (`1.5.27+`).
+ * Returns `false` when the version is missing or unknown.
+ */
+export function antigravitySupportsEmbeddedMediaVersion(
+  version: string | null | undefined,
+): boolean {
+  if (!version) return false;
+  return antigravityMeetsVersionFloor(version, ANTIGRAVITY_EMBEDDED_MEDIA_MIN_VERSION) === true;
 }
 
 export type AntigravityAssetKey =
@@ -199,69 +218,69 @@ const asset = (
   };
 };
 
-const BUILD_1_5_26 = "1.5.26-5842117080252416";
+const BUILD_1_5_27 = "1.5.27-6126849739325440";
 
 /**
- * Google's 1.5.26 builds, from the update feed on 2026-12-08. Archive and
+ * Google's 1.5.27 builds, from the update feed on 2026-12-08. Archive and
  * unpacked executable sizes were verified directly against Google's downloads.
  */
 export const ANTIGRAVITY_RELEASE: AntigravityRelease = {
-  version: "1.5.26",
+  version: "1.5.27",
   assets: {
     "darwin-arm64": asset(
       "darwin-arm64",
-      BUILD_1_5_26,
-      "b284b807fe754bd6bf8902077bf1584cce979553663759337aa2c7e6519ffc5032f004c7a4e87bc63d18e7f885fb8fc5befb720801a12210cdda9c236c0ec162",
-      90_876_686,
-      263_363_568,
+      BUILD_1_5_27,
+      "3a6b3b50c27d2977439518818bfedb18f76df7248be7b0a9fe8cfdc2fd70e1fdd761be1fff08ef58311f9b90484ae80cf169d00a4925ecbdd8307875423b1ff2",
+      91_720_790,
+      265_953_392,
     ),
     "darwin-x64": asset(
       "darwin-x64",
-      BUILD_1_5_26,
-      "085a65a46b46aa2e37ce1683c3265b3274f1e115a0c0e10b36ba5dcbaafb436156168df7604333de003906ef58b0c0e1bcf73c375347d4d79962fba569af3802",
-      97_021_450,
-      275_030_288,
+      BUILD_1_5_27,
+      "bb9490c4279769d4e5a0c9e8719ef16e77a40815bc42f5ea5a7f67c6b93148d39c8e8ced5faacdd225532967f7b42bf6363dd525b9974a443bd0d30f5e75289a",
+      97_968_290,
+      277_795_552,
     ),
     "linux-arm64": asset(
       "linux-arm64",
-      BUILD_1_5_26,
-      "e4c21ab9f2d4e201f987eac13a57a984874d5ac5baea8f8aed7a976bd218f1a691c6cb6ac67aa9316f1653c4da83bc1df2d44748d00b4748cfe507ee5f0c7f4a",
-      99_744_999,
-      300_700_648,
+      BUILD_1_5_27,
+      "a3fd0c0844122e9c49471dca97064a34767291243466465be87ade0a258c2f3f36b206b3d0b3c4d281464a8541f56f8675c179952bb258b75d018b95e4d2bf23",
+      100_618_040,
+      303_518_696,
     ),
     "linux-x64": asset(
       "linux-x64",
-      BUILD_1_5_26,
-      "329e6075826b130477140cc53d19c51dc92336d417283902d33414a0bef4e3fbc9c504c93d8c3174ed5e2449d9378edffefbaeaca0c0a1c40a4b2fb74fb7fe81",
-      109_211_890,
-      320_197_608,
+      BUILD_1_5_27,
+      "10e4b681c388e020d56f25e07c1838d5dee2a23a57b2cd36bc354c02a58d212b6cbc3b0b7e713c8acd697ac1e74317abbd60aeebb6351ae21c3a158c7ecef8be",
+      110_165_050,
+      323_187_688,
     ),
     "linux-arm64-musl": asset(
       "linux-arm64-musl",
-      BUILD_1_5_26,
-      "8e4fed4ceacc980cdaeafbaa94783073e5a6ce6e7e82dde276c03b35f5c7c7b853b19b88d9ec733c216c0f55968377fbb5becbb10a8f6bbad1d5c48e77e373a1",
-      94_902_779,
-      271_976_744,
+      BUILD_1_5_27,
+      "f5eb581d81cebb247c7a5aefb8d6cdb1db75cb2e5a44aa438697486a1df95e919716dccd681978cbff3ecf6e401651c3decd2587cdddce1090207f609d1e66ab",
+      95_745_698,
+      274_556_864,
     ),
     "linux-x64-musl": asset(
       "linux-x64-musl",
-      BUILD_1_5_26,
-      "5a4431a730ec72f8bd6e049bc921ca34d310eb6c785f0796c64c08e210cd529c9c6fedee9386653e2dc1820e819341988473114ccc4b597f2159907d00435cb6",
-      101_155_925,
-      287_239_376,
+      BUILD_1_5_27,
+      "636f1ac4050ea1a3b6c322fa74b758805c35323e5c17d652820916d1c1e249925fea0f5a84a43a238db6cf0b5a5114462d6925ed7281a601508cfb1703d130fb",
+      102_083_326,
+      289_985_560,
     ),
     "win32-arm64": asset(
       "win32-arm64",
-      BUILD_1_5_26,
-      "0bc3525fb076d743a11e9a9a60eb2aabdd95d969ea819590908e0caec48f03e36fe3142b1ea04340c6430728fb74113d03da6a2cd80e7c519210d4413ae81fc1",
-      267_436_944,
+      BUILD_1_5_27,
+      "e0b2ab6f9dfaf4fbdf114d0a8eec1ec22789d9f7f275b752da92864b14d450987e6b7f5267474b8548e8e89f6dcd415412665ff96f396e78c79ab4e8fc70ee79",
+      270_035_776,
       undefined,
     ),
     "win32-x64": asset(
       "win32-x64",
-      BUILD_1_5_26,
-      "9cfbf2253b0f7dd4d9bf8b9e8cef9f7d3b62726a567bc7af151baa85616130b8c8673dbe8a3e45119eecd69978ba2ef98a4bec84d1286b088b9ac3f72cc99745",
-      282_555_672,
+      BUILD_1_5_27,
+      "de9b1eb9e7d32996152a3432ad3a6eadce4ca29ee60356e002a6d16849ffc15976bc8b3455d2289b2b661ec31c35e7ad7efb8cd58ecd495df73499493cdd0b39",
+      285_342_472,
       undefined,
     ),
   },
