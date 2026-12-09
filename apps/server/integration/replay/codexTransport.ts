@@ -50,10 +50,30 @@ function isCodexAppServer(command: Command): boolean {
   return args.includes("app-server");
 }
 
-type Frame = { readonly id?: unknown; readonly method?: unknown; readonly params?: unknown };
+type Frame = {
+  readonly id?: unknown;
+  readonly method?: unknown;
+  readonly params?: unknown;
+  readonly result?: unknown;
+  readonly error?: unknown;
+};
 
 const isRequest = (frame: Frame) => frame.method !== undefined && frame.id !== undefined;
 const isResponse = (frame: Frame) => frame.method === undefined && frame.id !== undefined;
+
+/**
+ * Background requests our code may send or skip depending on timing, so a
+ * replay may or may not contain them (for example Codex's post-turn thread
+ * usage read, which runs off the serial event stream after `turn/completed`).
+ */
+const TIMING_DEPENDENT_REQUESTS: ReadonlySet<string> = new Set(["account/usage/read"]);
+
+function fallbackTimingDependentResult(method: string): unknown {
+  if (method === "account/usage/read") {
+    return { dailyUsageBuckets: [], summary: {}, threadUsage: null };
+  }
+  return {};
+}
 
 /**
  * What a Codex frame is compared as. Request ids are counters that shift when
@@ -212,8 +232,47 @@ export function makeCodexReplaySpawner(
 ): { readonly spawner: SpawnerService; readonly cursor: ReplayCursor } {
   const scrub = makePathScrubber(paths);
   const materialize = makePathMaterializer(paths);
+  const timingDependentRequestMethods = new Map<string, string>();
+  const recordedTimingAnswers = new Map<string, Frame>();
+  const lastTimingAnswer = new Map<string, Frame>();
+  for (const entry of transcript.entries) {
+    if (entry.type === "out") {
+      const frame = entry.frame as Frame;
+      if (isRequest(frame) && TIMING_DEPENDENT_REQUESTS.has(String(frame.method))) {
+        timingDependentRequestMethods.set(`${entry.channel}:${frame.id}`, String(frame.method));
+      }
+    } else if (entry.type === "in") {
+      const frame = entry.frame as Frame;
+      const key = `${entry.channel}:${frame.id}`;
+      const method = isResponse(frame) ? timingDependentRequestMethods.get(key) : undefined;
+      if (method !== undefined) {
+        const materialized = materialize(frame) as Frame;
+        recordedTimingAnswers.set(key, materialized);
+        lastTimingAnswer.set(method, materialized);
+      }
+    }
+  }
+  const buildTimingDependentResponse = (frame: Frame, recordedKey?: string): Frame => {
+    const method = String(frame.method ?? "");
+    const template =
+      (recordedKey !== undefined ? recordedTimingAnswers.get(recordedKey) : undefined) ??
+      lastTimingAnswer.get(method);
+    return template !== undefined
+      ? { ...template, id: frame.id }
+      : { id: frame.id, result: fallbackTimingDependentResult(method) };
+  };
   const cursor = makeReplayCursor(transcript, {
     normalizeOutbound: (frame) => normalizeCodexFrame(scrub(frame)),
+    optional: (frame) => {
+      const value = frame as Frame;
+      return isRequest(value) && TIMING_DEPENDENT_REQUESTS.has(String(value.method));
+    },
+    unrecordedOutbound: (frame) => {
+      const value = frame as Frame;
+      return isRequest(value) && TIMING_DEPENDENT_REQUESTS.has(String(value.method))
+        ? { answer: buildTimingDependentResponse(value) }
+        : undefined;
+    },
   });
   const channels: Array<ReplayChannel> = [];
   const end = (channel: ReplayChannel, code: number) => {
@@ -230,6 +289,9 @@ export function makeCodexReplaySpawner(
         throw new Error(`Recorded frame for Codex process ${index}, which was never started.`);
       }
       const value = materialize(frame) as Frame;
+      if (isResponse(value) && timingDependentRequestMethods.has(`${index}:${value.id}`)) {
+        return;
+      }
       const delivered =
         isResponse(value) && channel.requestIds.has(String(value.id))
           ? { ...value, id: channel.requestIds.get(String(value.id)) }
@@ -257,8 +319,17 @@ export function makeCodexReplaySpawner(
         const frame = JSON.parse(line) as Frame;
         try {
           const result = cursor.outbound(index, frame);
+          if (result.kind === "unrecorded" && isRequest(frame)) {
+            Queue.offerUnsafe(channel.output, encoder.encode(`${JSON.stringify(result.answer)}\n`));
+            return;
+          }
           if (result.kind === "matched" && isRequest(frame)) {
             const recorded = cursor.entry(result.index) as { readonly frame: Frame } | undefined;
+            if (TIMING_DEPENDENT_REQUESTS.has(String(frame.method))) {
+              const answer = buildTimingDependentResponse(frame, `${index}:${recorded?.frame.id}`);
+              Queue.offerUnsafe(channel.output, encoder.encode(`${JSON.stringify(answer)}\n`));
+              return;
+            }
             channel.requestIds.set(String(recorded?.frame.id), frame.id);
           }
         } catch {
