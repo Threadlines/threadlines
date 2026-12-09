@@ -183,7 +183,7 @@ Provider instructions set the clear tier order: use the built-in `threadlines_br
 
 Owned by Opus 5.5 during implementation, following `docs/design/design-language.md` and `docs/design/polish-checklist.md`:
 
-- **Settings -> Computer & Chrome** (under the `computer` group in `apps/web/src/components/settings/settingsNavigation.ts`, next to `Devices`):
+- **Settings -> Computer & Chrome** (in the Agents cluster of `apps/web/src/components/settings/settingsNavigation.ts`, next to `Devices`):
   - **Control Mac apps** switch + two live permission rows (**Screen Recording**, **Accessibility**).
   - **Screen Recording readiness states (verified live by the helper, not just `getMediaAccessStatus`):**
     1. `Not granted` with **Open System Settings** button.

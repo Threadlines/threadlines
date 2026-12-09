@@ -1,6 +1,6 @@
 /**
- * When the open app plays its alert sound (Settings › General › Alerts › Play
- * a sound). Pure: two readings of every thread in, the sound they call for
+ * When the open app plays its alert sound (Settings › Alerts › On this device ›
+ * Play a sound). Pure: two readings of every thread in, the sound they call for
  * out. The runtime (components/AlertSoundRuntime.tsx) reads the threads, holds a sound
  * for a moment and asks {@link dueAlertSound} again before it plays, and the
  * player (alertSoundPlayer.ts) makes the sound and keeps other tabs quiet.

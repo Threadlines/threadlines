@@ -260,9 +260,13 @@ const make = Effect.gen(function* () {
       if (Option.isNone(registration)) {
         return yield* failWith("not-registered", "Turn alerts on first.");
       }
+      // General, where an older phone app keeps alerts; a newer one follows
+      // the place to Alerts. The number makes each tap a new arrival
+      // (apps/web/src/placeArrival.ts).
+      const sentAt = yield* Clock.currentTimeMillis;
       const text = testAlertPayload({
         computerLabel: yield* computerLabel,
-        navigate: `${registration.value.appOrigin}/settings/general`,
+        navigate: `${registration.value.appOrigin}/settings/general#place=general.alerts&n=${sentAt}`,
       });
       const result = yield* sealAndSend(registration.value, text, {
         kind: "test",

@@ -11,7 +11,7 @@ import { SIGN_IN_PAGE_BRAND, signInPageStyle } from "@threadlines/shared/signInP
  */
 
 const INSTRUCTION =
-  "Open Threadlines on your computer and choose Settings › Assistants › Connect an assistant. Type the code it shows here.";
+  "Open Threadlines on your computer and go to Settings › Connections › Assistants. Choose Connect an assistant, then type the code it shows here.";
 
 export function identityLine(clientName: string, identity: RelayAssistantClientIdentity): string {
   return identity.kind === "cimd"
