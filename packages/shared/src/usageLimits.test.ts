@@ -4,7 +4,10 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   isAccountUsageNearLimit,
   isModelUsageNearLimit,
+  listProviderUsageWindows,
+  readAccountUsageBlock,
   usageLimitForModel,
+  usageLimitFromAccountUsage,
   usageScopeHoldsModel,
 } from "./usageLimits.ts";
 
@@ -142,5 +145,184 @@ describe("Antigravity's family limits", () => {
     expect(isModelUsageNearLimit(usage, "Claude Opus 5.5", NOW_MS, 90)).toBe(true);
     // Past reset, the stale reading no longer blocks.
     expect(isModelUsageNearLimit(usage, "Gemini 4 Hydrogen", resetsAt + 1, 90)).toBe(false);
+  });
+});
+
+describe("spend controls and Claude extra usage", () => {
+  const resetsAtSec = Math.floor(NOW_MS / 1000) + 86_400;
+  const resetsAtMs = resetsAtSec * 1000;
+
+  it("blocks on finite spend controls and exposes them to Continue-at-reset with their own timestamp", () => {
+    const usage: ServerProviderAccountUsage = {
+      source: "codex-rate-limits",
+      checkedAt: "2026-11-06T12:00:00.000Z",
+      limits: [
+        {
+          limitId: "codex",
+          spendControlReached: true,
+          spendControlCheckedAt: "2026-11-06T11:30:00.000Z",
+          individualLimit: {
+            limit: "$100.00",
+            used: "$100.00",
+            remainingPercent: 0,
+            resetsAt: resetsAtSec,
+            reached: true,
+            checkedAt: "2026-11-06T11:30:00.000Z",
+          },
+          primary: {
+            usedPercent: 10,
+            remainingPercent: 90,
+            resetsAt: inAnHour,
+            windowDurationMins: 300,
+            checkedAt: "2026-11-06T12:00:00.000Z",
+          },
+        },
+      ],
+    };
+
+    expect(readAccountUsageBlock(usage, NOW_MS)).toEqual({
+      state: "blocked",
+      resetsAtMs,
+      window: undefined,
+    });
+    expect(usageLimitFromAccountUsage(usage, NOW_MS)).toEqual({
+      resetsAt: new Date(resetsAtMs).toISOString(),
+    });
+    const windows = listProviderUsageWindows(
+      { auth: { status: "authenticated" }, accountUsage: usage },
+      NOW_MS,
+    );
+    expect(windows?.find((entry) => entry.key === "codex:individualLimit")).toEqual({
+      key: "codex:individualLimit",
+      spent: true,
+      resetsAtMs,
+      readAtMs: Date.parse("2026-11-06T11:30:00.000Z"),
+    });
+    // Past the monthly reset, the stale reading no longer blocks.
+    expect(readAccountUsageBlock(usage, resetsAtMs + 1)).toEqual({ state: "open" });
+  });
+
+  it("recovers when a newer explicit spendControlReached: false arrives without a new individualLimit", () => {
+    const usage: ServerProviderAccountUsage = {
+      source: "codex-rate-limits",
+      checkedAt: "2026-11-06T12:00:00.000Z",
+      limits: [
+        {
+          limitId: "codex",
+          spendControlReached: false,
+          spendControlCheckedAt: "2026-11-06T11:55:00.000Z",
+          individualLimit: {
+            limit: "$100.00",
+            used: "$100.00",
+            remainingPercent: 0,
+            resetsAt: resetsAtSec,
+            checkedAt: "2026-11-06T11:30:00.000Z",
+          },
+        },
+      ],
+    };
+
+    expect(readAccountUsageBlock(usage, NOW_MS)).toEqual({ state: "open" });
+    const windows = listProviderUsageWindows(
+      { auth: { status: "authenticated" }, accountUsage: usage },
+      NOW_MS,
+    );
+    expect(windows?.find((entry) => entry.key === "codex:individualLimit")).toEqual({
+      key: "codex:individualLimit",
+      spent: false,
+      resetsAtMs,
+      readAtMs: Date.parse("2026-11-06T11:55:00.000Z"),
+    });
+  });
+
+  it("blocks on spendControlReached: true even without an individualLimit snapshot", () => {
+    const usage: ServerProviderAccountUsage = {
+      source: "codex-rate-limits",
+      checkedAt: "2026-11-06T12:00:00.000Z",
+      limits: [{ limitId: "codex", spendControlReached: true }],
+    };
+
+    expect(readAccountUsageBlock(usage, NOW_MS)).toEqual({
+      state: "blocked",
+      resetsAtMs: null,
+      window: undefined,
+    });
+  });
+
+  it("does not let an expired individualLimit reset mask a fresher spendControlReached: true", () => {
+    const pastResetSec = Math.floor((NOW_MS - 60_000) / 1000);
+    const usage: ServerProviderAccountUsage = {
+      source: "codex-rate-limits",
+      checkedAt: "2026-11-06T12:00:00.000Z",
+      limits: [
+        {
+          limitId: "codex",
+          spendControlReached: true,
+          spendControlCheckedAt: "2026-11-06T12:00:00.000Z",
+          individualLimit: {
+            limit: "$100.00",
+            used: "$100.00",
+            remainingPercent: 0,
+            resetsAt: pastResetSec,
+            reached: true,
+            checkedAt: "2026-11-06T11:50:00.000Z",
+          },
+        },
+      ],
+    };
+
+    expect(readAccountUsageBlock(usage, NOW_MS)).toEqual({
+      state: "blocked",
+      resetsAtMs: null,
+      window: undefined,
+    });
+    const windows = listProviderUsageWindows(
+      { auth: { status: "authenticated" }, accountUsage: usage },
+      NOW_MS,
+    );
+    expect(windows?.find((entry) => entry.key === "codex:individualLimit")).toEqual({
+      key: "codex:individualLimit",
+      spent: true,
+      resetsAtMs: undefined,
+      readAtMs: Date.parse("2026-11-06T12:00:00.000Z"),
+    });
+  });
+
+  it("never blocks on unlimited spend controls or Claude extraUsage", () => {
+    const usage: ServerProviderAccountUsage = {
+      source: "claude-oauth-usage",
+      checkedAt: "2026-11-06T12:00:00.000Z",
+      limits: [
+        {
+          limitId: "claude",
+          primary: {
+            usedPercent: 20,
+            remainingPercent: 80,
+            resetsAt: inAnHour,
+            windowDurationMins: 300,
+          },
+          individualLimit: {
+            limit: "unlimited",
+            used: "$12.00",
+            remainingPercent: 0,
+            unlimited: true,
+          },
+          extraUsage: {
+            limit: "$50.00",
+            used: "$50.00",
+            remainingPercent: 0,
+            reached: true,
+          },
+        },
+      ],
+    };
+
+    expect(readAccountUsageBlock(usage, NOW_MS)).toEqual({ state: "open" });
+    expect(isAccountUsageNearLimit(usage, NOW_MS, 90)).toBe(false);
+    const windows = listProviderUsageWindows(
+      { auth: { status: "authenticated" }, accountUsage: usage },
+      NOW_MS,
+    );
+    expect(windows?.some((entry) => entry.key.includes("individualLimit"))).toBe(false);
   });
 });

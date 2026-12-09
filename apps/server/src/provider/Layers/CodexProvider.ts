@@ -278,45 +278,104 @@ function normalizeCodexRateLimitResetCredits(
   };
 }
 
+const CODEX_SPEND_CONTROL_PLANS: ReadonlySet<string> = new Set([
+  "self_serve_business_prolite",
+  "self_serve_business_usage_based",
+  "business",
+  "ent26",
+  "enterprise_cbp_automation",
+  "enterprise_cbp_usage_based",
+  "enterprise",
+  "edu",
+  "edu_plus",
+  "edu_pro",
+  "sci",
+  "sci_plus",
+]);
+
 function supportsCodexSpendControlLimit(
   planType: CodexSchema.V2GetAccountRateLimitsResponse__PlanType | null | undefined,
 ): boolean {
-  return (
-    planType === "enterprise" || planType === "enterprise_cbp_usage_based" || planType === "edu"
-  );
+  return typeof planType === "string" && CODEX_SPEND_CONTROL_PLANS.has(planType);
+}
+
+function formatCodexSpendControlAmount(rawValue: string, unit: string | undefined): string {
+  if (unit === "usd") {
+    if (rawValue.startsWith("$")) return rawValue;
+    const numeric = Number(rawValue);
+    if (Number.isFinite(numeric)) {
+      return new Intl.NumberFormat("en-US", {
+        style: "currency",
+        currency: "USD",
+        minimumFractionDigits: 2,
+        maximumFractionDigits: 4,
+      }).format(numeric);
+    }
+    return `$${rawValue}`;
+  }
+  if (unit === "credit") {
+    if (/credits?$/i.test(rawValue) || rawValue.startsWith("$")) return rawValue;
+    const numeric = Number(rawValue);
+    if (Number.isFinite(numeric)) {
+      return `${rawValue} ${Math.abs(numeric) === 1 ? "credit" : "credits"}`;
+    }
+    return `${rawValue} credits`;
+  }
+  return rawValue;
 }
 
 function normalizeCodexSpendControlLimit(
   limit: CodexSchema.V2GetAccountRateLimitsResponse__SpendControlLimitSnapshot | null | undefined,
+  options?: {
+    readonly reached?: boolean;
+    readonly checkedAt?: string;
+  },
 ): ServerProviderSpendControlLimit | undefined {
   if (!limit) return undefined;
 
-  const normalizedLimit = optionalString(limit.limit);
-  const used = optionalString(limit.used);
-  if (!normalizedLimit || !used) {
+  const rawLimit = optionalString(limit.limit);
+  const rawUsed = optionalString(limit.used);
+  if (!rawLimit || !rawUsed) {
     return undefined;
   }
 
+  const unit = optionalString(limit.unit);
+  const isUnlimited = rawLimit.toLowerCase() === "unlimited";
+  const normalizedLimit = isUnlimited ? "unlimited" : formatCodexSpendControlAmount(rawLimit, unit);
+  const used = formatCodexSpendControlAmount(rawUsed, unit);
   const resetsAt = optionalNonNegativeInt(limit.resetsAt);
   return {
     limit: normalizedLimit,
     used,
-    remainingPercent: normalizeUsagePercent(limit.remainingPercent),
+    remainingPercent: isUnlimited ? 100 : normalizeUsagePercent(limit.remainingPercent),
     ...(resetsAt !== undefined ? { resetsAt } : {}),
+    ...(isUnlimited ? { unlimited: true } : {}),
+    ...(options?.reached === true ? { reached: true } : {}),
+    ...(options?.checkedAt ? { checkedAt: options.checkedAt } : {}),
   };
 }
 
 function normalizeCodexUsageLimit(
   snapshot: CodexSchema.V2GetAccountRateLimitsResponse__RateLimitSnapshot,
-  fallbackLimitId?: string,
+  options?: {
+    readonly fallbackLimitId?: string;
+    readonly inheritedPlanType?: string;
+    readonly checkedAt?: string;
+  },
 ): ServerProviderUsageLimit | undefined {
-  const limitId = optionalString(snapshot.limitId) ?? optionalString(fallbackLimitId);
+  const limitId = optionalString(snapshot.limitId) ?? optionalString(options?.fallbackLimitId);
   const limitName = optionalString(snapshot.limitName);
   const planType = optionalString(snapshot.planType);
+  const effectivePlanType = planType ?? options?.inheritedPlanType;
   const rateLimitReachedType = optionalString(snapshot.rateLimitReachedType);
+  const spendControlReached =
+    typeof snapshot.spendControlReached === "boolean" ? snapshot.spendControlReached : undefined;
   const credits = normalizeCodexUsageCredits(snapshot.credits);
-  const individualLimit = supportsCodexSpendControlLimit(snapshot.planType)
-    ? normalizeCodexSpendControlLimit(snapshot.individualLimit)
+  const individualLimit = supportsCodexSpendControlLimit(effectivePlanType)
+    ? normalizeCodexSpendControlLimit(snapshot.individualLimit, {
+        ...(spendControlReached === true ? { reached: true } : {}),
+        ...(options?.checkedAt ? { checkedAt: options.checkedAt } : {}),
+      })
     : undefined;
   const primary = normalizeCodexUsageWindow(snapshot.primary);
   const secondary = normalizeCodexUsageWindow(snapshot.secondary);
@@ -326,6 +385,7 @@ function normalizeCodexUsageLimit(
     !limitName &&
     !planType &&
     !rateLimitReachedType &&
+    spendControlReached === undefined &&
     !credits &&
     !individualLimit &&
     !primary &&
@@ -339,6 +399,10 @@ function normalizeCodexUsageLimit(
     ...(limitName ? { limitName } : {}),
     ...(planType ? { planType } : {}),
     ...(rateLimitReachedType ? { rateLimitReachedType } : {}),
+    ...(spendControlReached !== undefined ? { spendControlReached } : {}),
+    ...(spendControlReached !== undefined && options?.checkedAt
+      ? { spendControlCheckedAt: options.checkedAt }
+      : {}),
     ...(credits ? { credits } : {}),
     ...(individualLimit ? { individualLimit } : {}),
     ...(primary ? { primary } : {}),
@@ -408,7 +472,9 @@ function normalizeCodexAccountUsage(
     snapshot: CodexSchema.V2GetAccountRateLimitsResponse__RateLimitSnapshot,
     fallbackLimitId?: string,
   ) => {
-    const normalized = normalizeCodexUsageLimit(snapshot, fallbackLimitId);
+    const normalized = normalizeCodexUsageLimit(snapshot, {
+      ...(fallbackLimitId !== undefined ? { fallbackLimitId } : {}),
+    });
     if (!normalized) return;
 
     const key = normalized.limitId ?? normalized.limitName ?? `limit-${limits.length}`;
@@ -443,6 +509,34 @@ function normalizeCodexAccountUsage(
   };
 }
 
+function findMatchingCodexLimitIndex(
+  usage: ServerProviderAccountUsage,
+  limitId: string | undefined,
+): number {
+  if (limitId !== undefined) {
+    return usage.limits.findIndex((limit) => limit.limitId === limitId);
+  }
+  if (usage.primaryLimitId !== undefined) {
+    const primaryIndex = usage.limits.findIndex((limit) => limit.limitId === usage.primaryLimitId);
+    return primaryIndex >= 0 ? primaryIndex : usage.limits.length > 0 ? 0 : -1;
+  }
+  return usage.limits.length > 0 ? 0 : -1;
+}
+
+function reconcileSpendControlLimitReached(
+  limit: ServerProviderSpendControlLimit,
+  spendControlReached: boolean | undefined,
+): ServerProviderSpendControlLimit {
+  if (spendControlReached === true) {
+    return limit.reached === true ? limit : { ...limit, reached: true };
+  }
+  if (spendControlReached === false && limit.reached !== undefined) {
+    const { reached: _reached, ...rest } = limit;
+    return rest;
+  }
+  return limit;
+}
+
 /**
  * Fold a sparse `account/rateLimits/updated` notification into the usage
  * snapshot from the last full probe. Per the app-server protocol, rolling
@@ -455,7 +549,13 @@ export function mergeCodexAccountUsageRateLimits(
   rateLimits: CodexSchema.V2AccountRateLimitsUpdatedNotification["rateLimits"],
   checkedAt: string,
 ): ServerProviderAccountUsage | undefined {
-  const sparseLimit = normalizeCodexUsageLimit(rateLimits);
+  const incomingLimitId = optionalString(rateLimits.limitId);
+  const limitIndex = current ? findMatchingCodexLimitIndex(current, incomingLimitId) : -1;
+  const existingLimit = current && limitIndex >= 0 ? current.limits[limitIndex] : undefined;
+  const sparseLimit = normalizeCodexUsageLimit(rateLimits, {
+    ...(existingLimit?.planType ? { inheritedPlanType: existingLimit.planType } : {}),
+    checkedAt,
+  });
   if (!sparseLimit) return undefined;
 
   if (!current) {
@@ -467,30 +567,217 @@ export function mergeCodexAccountUsageRateLimits(
     };
   }
 
-  // An update with a limit id merges into that limit (or appends when the
-  // limit is new). An id-less update refers to the account's main limit —
-  // the primary limit when known, otherwise the first.
-  let limitIndex: number;
-  if (sparseLimit.limitId !== undefined) {
-    limitIndex = current.limits.findIndex((limit) => limit.limitId === sparseLimit.limitId);
-  } else if (current.primaryLimitId !== undefined) {
-    const primaryIndex = current.limits.findIndex(
-      (limit) => limit.limitId === current.primaryLimitId,
-    );
-    limitIndex = primaryIndex >= 0 ? primaryIndex : current.limits.length > 0 ? 0 : -1;
-  } else {
-    limitIndex = current.limits.length > 0 ? 0 : -1;
-  }
+  const mergeIntoExisting = (limit: ServerProviderUsageLimit): ServerProviderUsageLimit => {
+    const merged: ServerProviderUsageLimit = { ...limit, ...sparseLimit };
+    // Preserve prior spend-control state and pin its original reading time so
+    // an unrelated sparse window update never refreshes the cap's timestamp.
+    const nextSpendControlReached =
+      sparseLimit.spendControlReached !== undefined
+        ? sparseLimit.spendControlReached
+        : limit.spendControlReached;
+    const nextSpendControlCheckedAt =
+      sparseLimit.spendControlReached !== undefined
+        ? sparseLimit.spendControlCheckedAt
+        : limit.spendControlReached !== undefined
+          ? (limit.spendControlCheckedAt ?? current.checkedAt)
+          : undefined;
+
+    let nextIndividualLimit: ServerProviderSpendControlLimit | undefined;
+    if (sparseLimit.individualLimit !== undefined) {
+      nextIndividualLimit = reconcileSpendControlLimitReached(
+        sparseLimit.individualLimit,
+        nextSpendControlReached,
+      );
+    } else if (limit.individualLimit !== undefined) {
+      const pinned: ServerProviderSpendControlLimit = limit.individualLimit.checkedAt
+        ? limit.individualLimit
+        : { ...limit.individualLimit, checkedAt: current.checkedAt };
+      nextIndividualLimit = reconcileSpendControlLimitReached(
+        pinned,
+        sparseLimit.spendControlReached,
+      );
+    }
+
+    return {
+      ...merged,
+      ...(nextSpendControlReached !== undefined
+        ? { spendControlReached: nextSpendControlReached }
+        : {}),
+      ...(nextSpendControlCheckedAt !== undefined
+        ? { spendControlCheckedAt: nextSpendControlCheckedAt }
+        : {}),
+      ...(nextIndividualLimit !== undefined ? { individualLimit: nextIndividualLimit } : {}),
+    };
+  };
+
+  /**
+   * Pin un-updated spend-control timestamps on untouched buckets so advancing
+   * `accountUsage.checkedAt` for another bucket never refreshes their cap's
+   * apparent reading time.
+   */
+  const pinUntouchedSpendControl = (limit: ServerProviderUsageLimit): ServerProviderUsageLimit => {
+    const needsIndividualPin =
+      limit.individualLimit !== undefined && limit.individualLimit.checkedAt === undefined;
+    const needsReachedPin =
+      limit.spendControlReached !== undefined && limit.spendControlCheckedAt === undefined;
+    if (!needsIndividualPin && !needsReachedPin) return limit;
+    return {
+      ...limit,
+      ...(needsIndividualPin && limit.individualLimit
+        ? { individualLimit: { ...limit.individualLimit, checkedAt: current.checkedAt } }
+        : {}),
+      ...(needsReachedPin ? { spendControlCheckedAt: current.checkedAt } : {}),
+    };
+  };
+
   const limits =
     limitIndex === -1
-      ? [...current.limits, sparseLimit]
+      ? [...current.limits.map(pinUntouchedSpendControl), sparseLimit]
       : current.limits.map((limit, index) =>
-          index === limitIndex ? { ...limit, ...sparseLimit } : limit,
+          index === limitIndex ? mergeIntoExisting(limit) : pinUntouchedSpendControl(limit),
         );
   return {
     ...current,
     checkedAt,
     limits,
+  };
+}
+
+function parseIsoMs(value: string | undefined): number | undefined {
+  if (value === undefined) return undefined;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? ms : undefined;
+}
+
+function isSameCodexAuthAccount(
+  left: ServerProvider["auth"],
+  right: ServerProvider["auth"],
+): boolean {
+  if (left.status !== "authenticated" || right.status !== "authenticated") return false;
+  if (left.type !== right.type || left.email !== right.email) return false;
+  const leftWorkspace = left.workspaces?.find((workspace) => workspace.current)?.id;
+  const rightWorkspace = right.workspaces?.find((workspace) => workspace.current)?.id;
+  if (
+    leftWorkspace !== undefined &&
+    rightWorkspace !== undefined &&
+    leftWorkspace !== rightWorkspace
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Reconcile a newly completed Codex probe snapshot against the live snapshot.
+ * Probes fetch rate limits concurrently with models and skills, so a live
+ * `account/rateLimits/updated` spend-control change that arrived after the
+ * probe started must not be overwritten by the probe's older answer.
+ */
+export function reconcileCodexSnapshotAccountUsage(
+  previous: ServerProvider,
+  next: ServerProvider,
+): ServerProvider {
+  if (
+    !isSameCodexAuthAccount(previous.auth, next.auth) ||
+    previous.accountUsage?.source !== "codex-rate-limits"
+  ) {
+    return next;
+  }
+  const previousUsage = previous.accountUsage;
+  const nextUsage = next.accountUsage;
+  if (nextUsage !== undefined && nextUsage.source !== "codex-rate-limits") {
+    return next;
+  }
+  const nextBaseMs = parseIsoMs(nextUsage?.checkedAt ?? next.checkedAt);
+  if (nextBaseMs === undefined) return next;
+
+  let changed = false;
+  const matchedPrevIndexes = new Set<number>();
+  const reconciledExisting = (nextUsage?.limits ?? []).map((nextLimit) => {
+    const prevIndex = findMatchingCodexLimitIndex(previousUsage, nextLimit.limitId);
+    const prevLimit = prevIndex >= 0 ? previousUsage.limits[prevIndex] : undefined;
+    if (!prevLimit) return nextLimit;
+    matchedPrevIndexes.add(prevIndex);
+
+    const prevReachedMs = parseIsoMs(prevLimit.spendControlCheckedAt);
+    const nextReachedMs = parseIsoMs(nextLimit.spendControlCheckedAt) ?? nextBaseMs;
+    const keepPrevReached =
+      prevLimit.spendControlReached !== undefined &&
+      prevReachedMs !== undefined &&
+      prevReachedMs > nextReachedMs;
+
+    const prevIndividualMs = parseIsoMs(prevLimit.individualLimit?.checkedAt);
+    const nextIndividualMs = parseIsoMs(nextLimit.individualLimit?.checkedAt) ?? nextBaseMs;
+    const keepPrevIndividual =
+      prevLimit.individualLimit !== undefined &&
+      prevIndividualMs !== undefined &&
+      prevIndividualMs > nextIndividualMs;
+
+    if (!keepPrevReached && !keepPrevIndividual) return nextLimit;
+    changed = true;
+
+    const spendControlReached = keepPrevReached
+      ? prevLimit.spendControlReached
+      : nextLimit.spendControlReached;
+    const spendControlCheckedAt = keepPrevReached
+      ? prevLimit.spendControlCheckedAt
+      : nextLimit.spendControlCheckedAt;
+    const baseIndividual = keepPrevIndividual
+      ? prevLimit.individualLimit
+      : nextLimit.individualLimit;
+    const winningIndividualMs = keepPrevIndividual ? prevIndividualMs : nextIndividualMs;
+    const winningReachedMs = keepPrevReached ? prevReachedMs : nextReachedMs;
+    const individualLimit =
+      baseIndividual && spendControlReached !== undefined && winningReachedMs >= winningIndividualMs
+        ? reconcileSpendControlLimitReached(baseIndividual, spendControlReached)
+        : baseIndividual;
+
+    return {
+      ...nextLimit,
+      ...(spendControlReached !== undefined ? { spendControlReached } : {}),
+      ...(spendControlCheckedAt !== undefined ? { spendControlCheckedAt } : {}),
+      ...(individualLimit !== undefined ? { individualLimit } : {}),
+    };
+  });
+
+  // Preserve any limit carrying a newer live spend-control reading that the
+  // probe omitted (for example when `account/rateLimits/read` failed or the
+  // live notification introduced a limit ID absent from the probe response).
+  const carriedUnmatched: ServerProviderUsageLimit[] = [];
+  previousUsage.limits.forEach((prevLimit, index) => {
+    if (matchedPrevIndexes.has(index)) return;
+    const prevReachedMs = parseIsoMs(prevLimit.spendControlCheckedAt);
+    const prevIndividualMs = parseIsoMs(prevLimit.individualLimit?.checkedAt);
+    const hasNewerReached =
+      prevLimit.spendControlReached !== undefined &&
+      prevReachedMs !== undefined &&
+      prevReachedMs > nextBaseMs;
+    const hasNewerIndividual =
+      prevLimit.individualLimit !== undefined &&
+      prevIndividualMs !== undefined &&
+      prevIndividualMs > nextBaseMs;
+    if (!hasNewerReached && !hasNewerIndividual) return;
+    changed = true;
+    carriedUnmatched.push(prevLimit);
+  });
+
+  if (!changed) return next;
+  const limits = [...reconciledExisting, ...carriedUnmatched];
+  const baseUsage: ServerProviderAccountUsage = nextUsage ?? {
+    source: "codex-rate-limits",
+    checkedAt: next.checkedAt,
+    ...(previousUsage.primaryLimitId ? { primaryLimitId: previousUsage.primaryLimitId } : {}),
+    limits: [],
+  };
+  return {
+    ...next,
+    accountUsage: {
+      ...baseUsage,
+      ...(baseUsage.primaryLimitId === undefined && previousUsage.primaryLimitId !== undefined
+        ? { primaryLimitId: previousUsage.primaryLimitId }
+        : {}),
+      limits,
+    },
   };
 }
 

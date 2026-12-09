@@ -8,6 +8,8 @@ import {
   deriveCachedInputRate,
   formatContextWindowPercentage,
   formatContextWindowTokens,
+  formatThreadUsageCredits,
+  formatThreadUsageUsd,
 } from "~/lib/contextWindow";
 import {
   type ProviderAccountUsagePresentation,
@@ -36,47 +38,53 @@ function AccountUsageBar(props: {
   detail: string;
   usedPercent: number;
   warning: boolean;
+  unlimited?: boolean | undefined;
   elapsedPercent?: number | undefined;
   paceDetail?: string | undefined;
   onOpen?: (() => void) | undefined;
 }) {
   const meterColor = usageMeterColor(props.usedPercent, props.warning);
-  const meterLabel = `${props.usageLabel} ${props.rowLabel} ${props.usedPercent}% used${usagePaceLabel(props.paceDetail)}`;
-  const hasPaceMark = props.elapsedPercent !== undefined && props.paceDetail !== undefined;
+  const meterLabel = props.unlimited
+    ? `${props.usageLabel} ${props.rowLabel} ${props.detail}`
+    : `${props.usageLabel} ${props.rowLabel} ${props.usedPercent}% used${usagePaceLabel(props.paceDetail)}`;
+  const hasPaceMark =
+    !props.unlimited && props.elapsedPercent !== undefined && props.paceDetail !== undefined;
   const content = (
     <>
       <span className="flex min-w-0 items-baseline justify-between gap-3 text-xs">
         <span className="shrink-0 font-medium text-foreground">{props.rowLabel}</span>
         <span className="min-w-0 text-right text-muted-foreground">{props.detail}</span>
       </span>
-      <span
-        role="meter"
-        aria-label={meterLabel}
-        aria-valuemin={0}
-        aria-valuemax={100}
-        aria-valuenow={props.usedPercent}
-        className="relative block h-1"
-      >
+      {!props.unlimited ? (
         <span
-          className="block h-full w-full overflow-hidden rounded-full bg-muted"
-          style={usagePaceCutoutStyle(hasPaceMark ? props.elapsedPercent : undefined)}
+          role="meter"
+          aria-label={meterLabel}
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuenow={props.usedPercent}
+          className="relative block h-1"
         >
           <span
-            className={cn(
-              "block h-full rounded-full transition-[width]",
-              !meterColor && "bg-primary",
-            )}
-            style={{ width: `${props.usedPercent}%`, backgroundColor: meterColor }}
-          />
+            className="block h-full w-full overflow-hidden rounded-full bg-muted"
+            style={usagePaceCutoutStyle(hasPaceMark ? props.elapsedPercent : undefined)}
+          >
+            <span
+              className={cn(
+                "block h-full rounded-full transition-[width]",
+                !meterColor && "bg-primary",
+              )}
+              style={{ width: `${props.usedPercent}%`, backgroundColor: meterColor }}
+            />
+          </span>
+          {hasPaceMark ? (
+            <UsagePaceMark
+              elapsedPercent={props.elapsedPercent!}
+              usedPercent={props.usedPercent}
+              detail={props.paceDetail!}
+            />
+          ) : null}
         </span>
-        {hasPaceMark ? (
-          <UsagePaceMark
-            elapsedPercent={props.elapsedPercent!}
-            usedPercent={props.usedPercent}
-            detail={props.paceDetail!}
-          />
-        ) : null}
-      </span>
+      ) : null}
     </>
   );
   if (!props.onOpen) return <div className="flex flex-col gap-1">{content}</div>;
@@ -208,6 +216,7 @@ export function ContextWindowMeter(props: {
   const [isPinnedOpen, setIsPinnedOpen] = useState(false);
   const [isHoverOpenSuppressed, setIsHoverOpenSuppressed] = useState(false);
   const [isBreakdownOpen, setIsBreakdownOpen] = useState(false);
+  const [isThreadUsageOpen, setIsThreadUsageOpen] = useState(false);
   // The popover draws no calendar, so usage that is only a token calendar
   // (an API key, or a restart before the first check) has nothing to show.
   const accountUsage =
@@ -215,12 +224,28 @@ export function ContextWindowMeter(props: {
     (props.accountUsage.windows.length > 0 ||
       props.accountUsage.notice ||
       props.accountUsage.spendControl ||
+      props.accountUsage.extraUsage ||
       props.accountUsage.resetCredits ||
       props.accountUsage.externalResets)
       ? props.accountUsage
       : null;
   const breakdownSegments = buildContextBreakdownSegments(usage);
   const hasContextCategories = (usage?.contextCategories?.length ?? 0) > 0;
+  const threadUsage = usage?.threadUsage ?? null;
+  const threadUsageSummary = useMemo(() => {
+    if (!threadUsage) return null;
+    const parts: string[] = [];
+    if (threadUsage.estimatedUsageCreditsMicros > 0) {
+      parts.push(formatThreadUsageCredits(threadUsage.estimatedUsageCreditsMicros));
+    }
+    if (threadUsage.nativeUsageUsdMicros !== undefined) {
+      parts.push(formatThreadUsageUsd(threadUsage.nativeUsageUsdMicros));
+    } else if (threadUsage.estimatedUsageUsdMicros !== undefined) {
+      parts.push(`~${formatThreadUsageUsd(threadUsage.estimatedUsageUsdMicros)}`);
+    }
+    return parts.length > 0 ? parts.join(" ⋅ ") : null;
+  }, [threadUsage]);
+  const hasThreadUsageGroups = (threadUsage?.groups.length ?? 0) > 0;
   const cachedInputRate = deriveCachedInputRate(usage);
   const cachedInputDetail = cachedInputRate
     ? `${formatContextWindowPercentage(cachedInputRate.percentage) ?? "0%"} ⋅ ${formatContextWindowTokens(
@@ -494,6 +519,70 @@ export function ContextWindowMeter(props: {
                 tokens
               </div>
             ) : null}
+            {threadUsage && threadUsageSummary ? (
+              <div className="space-y-1">
+                {hasThreadUsageGroups ? (
+                  <button
+                    type="button"
+                    aria-expanded={isThreadUsageOpen}
+                    aria-label="Show thread usage breakdown"
+                    onClick={() => setIsThreadUsageOpen((open) => !open)}
+                    className="-mx-1.5 -my-0.5 flex w-[calc(100%+--spacing(3))] cursor-pointer items-center justify-between gap-2 rounded-md px-1.5 py-0.5 text-left text-xs transition-colors hover:bg-muted/60 focus-visible:bg-muted/60 focus-visible:outline-none"
+                  >
+                    <span className="flex min-w-0 items-baseline gap-2">
+                      <span className="shrink-0 font-medium text-foreground">Thread usage</span>
+                      <span className="min-w-0 truncate text-muted-foreground tabular-nums">
+                        {threadUsageSummary}
+                      </span>
+                    </span>
+                    <ChevronDownIcon
+                      aria-hidden="true"
+                      className={cn(
+                        "size-3.5 shrink-0 text-muted-foreground transition-transform",
+                        isThreadUsageOpen && "rotate-180",
+                      )}
+                    />
+                  </button>
+                ) : (
+                  <div className="flex min-w-0 items-baseline gap-2 text-xs">
+                    <span className="shrink-0 font-medium text-foreground">Thread usage</span>
+                    <span className="min-w-0 truncate text-muted-foreground tabular-nums">
+                      {threadUsageSummary}
+                    </span>
+                  </div>
+                )}
+                {hasThreadUsageGroups && isThreadUsageOpen ? (
+                  <div className="space-y-1 pt-0.5">
+                    {threadUsage.groups.map((group, index) => {
+                      const qualifiers = [group.reasoningEffort, group.speed]
+                        .filter((part): part is string => Boolean(part))
+                        .join(" · ");
+                      const groupLabel = group.model
+                        ? qualifiers
+                          ? `${group.model} (${qualifiers})`
+                          : group.model
+                        : qualifiers || "Usage";
+                      return (
+                        <div
+                          key={`${index}-${groupLabel}`}
+                          className="flex min-w-0 items-baseline justify-between gap-2 text-xs leading-tight"
+                        >
+                          <span className="min-w-0 flex-1 truncate text-foreground/90">
+                            {groupLabel}
+                          </span>
+                          <span className="shrink-0 text-muted-foreground tabular-nums">
+                            {formatThreadUsageCredits(group.estimatedUsageCreditsMicros)}
+                            {group.totalTokens !== undefined
+                              ? ` ⋅ ${formatContextWindowTokens(group.totalTokens)}`
+                              : ""}
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
             {usage?.compactsAutomatically || showCompactButton ? (
               <div className="flex min-w-0 items-center justify-between gap-3 text-xs text-muted-foreground">
                 <span className="min-w-0">
@@ -599,6 +688,7 @@ export function ContextWindowMeter(props: {
                   detail={accountUsage.spendControl.detail}
                   usedPercent={accountUsage.spendControl.usedPercent}
                   warning={accountUsage.spendControl.warning}
+                  unlimited={accountUsage.spendControl.unlimited}
                   onOpen={openUsage}
                 />
               ) : null}
@@ -615,6 +705,17 @@ export function ContextWindowMeter(props: {
                   onOpen={openUsage}
                 />
               ))}
+              {accountUsage.extraUsage ? (
+                <AccountUsageBar
+                  usageLabel={accountUsage.label}
+                  rowLabel={accountUsage.extraUsage.label}
+                  detail={accountUsage.extraUsage.detail}
+                  usedPercent={accountUsage.extraUsage.usedPercent}
+                  warning={accountUsage.extraUsage.warning}
+                  unlimited={accountUsage.extraUsage.unlimited}
+                  onOpen={openUsage}
+                />
+              ) : null}
               {accountUsage.notice ? (
                 <div
                   className="flex min-w-0 flex-wrap items-start gap-x-2 gap-y-1 text-muted-foreground text-xs"

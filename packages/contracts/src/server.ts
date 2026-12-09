@@ -235,6 +235,20 @@ export const ServerProviderSpendControlLimit = Schema.Struct({
   used: TrimmedNonEmptyString,
   remainingPercent: NonNegativeInt,
   resetsAt: Schema.optional(NonNegativeInt),
+  /**
+   * True when the provider reports an uncapped budget (for example Codex
+   * `limit: "unlimited"` or Claude extra usage with a null monthly limit).
+   * Clients ignore `remainingPercent` for display and warnings.
+   */
+  unlimited: Schema.optional(Schema.Boolean),
+  /**
+   * Explicit backend-reported exhaustion (a rejected overage event or
+   * `spendControlReached`), kept separate from `remainingPercent` so recovery
+   * restores the last measured share instead of staying stuck at zero.
+   */
+  reached: Schema.optional(Schema.Boolean),
+  /** When this spend-control reading was last observed. */
+  checkedAt: Schema.optional(IsoDateTime),
 });
 export type ServerProviderSpendControlLimit = typeof ServerProviderSpendControlLimit.Type;
 
@@ -245,6 +259,24 @@ export const ServerProviderUsageLimit = Schema.Struct({
   rateLimitReachedType: Schema.optional(TrimmedNonEmptyString),
   credits: Schema.optional(ServerProviderUsageCredits),
   individualLimit: Schema.optional(ServerProviderSpendControlLimit),
+  /**
+   * Overflow spend budget that covers sends after plan windows run out
+   * (Claude extra usage). Separate from `individualLimit` so it never blocks
+   * plan windows or overrides the headline window meter.
+   */
+  extraUsage: Schema.optional(ServerProviderSpendControlLimit),
+  /**
+   * Backend-reported spend-control exhaustion on the limit itself (Codex
+   * `spendControlReached`), carried even when no `individualLimit` snapshot is
+   * present.
+   */
+  spendControlReached: Schema.optional(Schema.Boolean),
+  /**
+   * When `spendControlReached` was last explicitly reported (`true` or
+   * `false`), so sparse updates to unrelated windows never overwrite or
+   * refresh it.
+   */
+  spendControlCheckedAt: Schema.optional(IsoDateTime),
   primary: Schema.optional(ServerProviderUsageWindow),
   secondary: Schema.optional(ServerProviderUsageWindow),
   scoped: Schema.optional(Schema.Array(ServerProviderScopedUsageWindow)),

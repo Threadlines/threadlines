@@ -33,6 +33,7 @@ import {
   type ProviderSubagentTranscriptResult,
   type RuntimeThreadGoalSnapshot,
   type ThreadTokenUsageSnapshot,
+  type ThreadUsageEstimate,
   type ProviderUserInputAnswers,
   RuntimeItemId,
   RuntimeRequestId,
@@ -735,6 +736,17 @@ interface CodexSuggestionState {
 /** How many unmarked endings a session keeps for a `sendTurn` still on its way back. */
 const ENDED_UNMARKED_KEPT = 8;
 
+/** Per-session cache of Codex's latest context snapshot and server-estimated thread spend. */
+interface CodexThreadUsageState {
+  generation: number;
+  providerThreadId: string | undefined;
+  latestSnapshot: ThreadTokenUsageSnapshot | undefined;
+  latestThreadUsage: ThreadUsageEstimate | undefined;
+  reading: Fiber.Fiber<void, never> | undefined;
+}
+
+const CODEX_THREAD_USAGE_READ_TIMEOUT = Duration.seconds(5);
+
 interface CodexAdapterSessionContext {
   readonly threadId: ThreadId;
   readonly scope: Scope.Closeable;
@@ -751,6 +763,7 @@ interface CodexAdapterSessionContext {
   extensionsGeneration: number;
   readonly turnProgress: CodexTurnProgress;
   readonly suggestions: CodexSuggestionState;
+  readonly threadUsage: CodexThreadUsageState;
 }
 
 /** What this runtime's turns have done so far, for `resendTurn`. */
@@ -828,6 +841,61 @@ const FATAL_CODEX_STDERR_SNIPPETS = ["failed to connect to websocket"];
 function isFatalCodexProcessStderrMessage(message: string): boolean {
   const normalized = message.toLowerCase();
   return FATAL_CODEX_STDERR_SNIPPETS.some((snippet) => normalized.includes(snippet));
+}
+
+function optionalNonNegativeInt(value: number | null | undefined): number | undefined {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
+export function normalizeCodexThreadUsageEstimate(
+  threadUsage: EffectCodexSchema.V2GetAccountTokenUsageResponse__ThreadUsage | null | undefined,
+): ThreadUsageEstimate | undefined {
+  if (!threadUsage) return undefined;
+  const estimatedUsageCreditsMicros = optionalNonNegativeInt(
+    threadUsage.estimatedUsageCreditsMicros,
+  );
+  if (estimatedUsageCreditsMicros === undefined) return undefined;
+  const estimatedUsageUsdMicros = optionalNonNegativeInt(threadUsage.estimatedUsageUsdMicros);
+  const nativeUsageUsdMicros = optionalNonNegativeInt(threadUsage.nativeUsageUsdMicros);
+  const groups = (threadUsage.groups ?? []).flatMap((group) => {
+    const groupCredits = optionalNonNegativeInt(group.estimatedUsageCreditsMicros);
+    if (groupCredits === undefined) return [];
+    const model = trimText(group.model);
+    const reasoningEffort = trimText(group.reasoningEffort);
+    const speed = trimText(group.speed);
+    const inputTokens = optionalNonNegativeInt(group.inputTokens);
+    const cachedInputTokens = optionalNonNegativeInt(group.cachedInputTokens);
+    const netNewInputTokens = optionalNonNegativeInt(group.netNewInputTokens);
+    const outputTokens = optionalNonNegativeInt(group.outputTokens);
+    const totalTokens = optionalNonNegativeInt(group.totalTokens);
+    return [
+      {
+        ...(model ? { model } : {}),
+        ...(reasoningEffort ? { reasoningEffort } : {}),
+        ...(speed ? { speed } : {}),
+        estimatedUsageCreditsMicros: groupCredits,
+        ...(inputTokens !== undefined ? { inputTokens } : {}),
+        ...(cachedInputTokens !== undefined ? { cachedInputTokens } : {}),
+        ...(netNewInputTokens !== undefined ? { netNewInputTokens } : {}),
+        ...(outputTokens !== undefined ? { outputTokens } : {}),
+        ...(totalTokens !== undefined ? { totalTokens } : {}),
+      },
+    ];
+  });
+  if (
+    estimatedUsageCreditsMicros === 0 &&
+    estimatedUsageUsdMicros === undefined &&
+    nativeUsageUsdMicros === undefined &&
+    groups.length === 0
+  ) {
+    return undefined;
+  }
+  return {
+    estimatedUsageCreditsMicros,
+    ...(estimatedUsageUsdMicros !== undefined ? { estimatedUsageUsdMicros } : {}),
+    ...(nativeUsageUsdMicros !== undefined ? { nativeUsageUsdMicros } : {}),
+    groups,
+  };
 }
 
 function normalizeCodexTokenUsage(
@@ -3744,6 +3812,13 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           endedUnmarked: new Map(),
           making: undefined,
         };
+        const threadUsage: CodexThreadUsageState = {
+          generation: 0,
+          providerThreadId: undefined,
+          latestSnapshot: undefined,
+          latestThreadUsage: undefined,
+          reading: undefined,
+        };
         let resendingTurn = false;
         const shownWarnings = new Set<string>();
 
@@ -3805,9 +3880,31 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               }
               shownWarnings.add(warningText);
             }
-            const mappedEvents = yield* withUsageLimitReset(
+            if (event.providerThreadId !== undefined) {
+              if (
+                threadUsage.providerThreadId !== undefined &&
+                threadUsage.providerThreadId !== event.providerThreadId
+              ) {
+                yield* invalidateThreadUsage(threadUsage);
+              }
+              threadUsage.providerThreadId = event.providerThreadId;
+            }
+            const mappedEvents = (yield* withUsageLimitReset(
               mapToRuntimeEvents(event, event.threadId),
-            );
+            )).map((runtimeEvent) => {
+              if (runtimeEvent.type !== "thread.token-usage.updated") {
+                return runtimeEvent;
+              }
+              const usage =
+                threadUsage.latestThreadUsage !== undefined &&
+                runtimeEvent.payload.usage.threadUsage === undefined
+                  ? { ...runtimeEvent.payload.usage, threadUsage: threadUsage.latestThreadUsage }
+                  : runtimeEvent.payload.usage;
+              threadUsage.latestSnapshot = usage;
+              return usage === runtimeEvent.payload.usage
+                ? runtimeEvent
+                : { ...runtimeEvent, payload: { usage } };
+            });
             if (event.turnId !== undefined && mappedEvents.some(isAgentOutputEvent)) {
               turnProgress.workedTurnIds.add(event.turnId);
               signInResends.delete(input.threadId);
@@ -3837,6 +3934,29 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               return;
             }
             yield* Queue.offerAll(runtimeEventQueue, runtimeEvents);
+            if (sideAnswer === undefined && runtime.readThreadUsage !== undefined) {
+              const completedEvent = runtimeEvents.find(
+                (
+                  runtimeEvent,
+                ): runtimeEvent is Extract<ProviderRuntimeEvent, { type: "turn.completed" }> =>
+                  runtimeEvent.type === "turn.completed",
+              );
+              if (
+                completedEvent !== undefined &&
+                (completedEvent.payload.state === "completed" ||
+                  (threadUsage.latestSnapshot !== undefined &&
+                    threadUsage.latestSnapshot.usedTokens > 0))
+              ) {
+                yield* refreshThreadUsage({
+                  threadId: input.threadId,
+                  runtime,
+                  scope: sessionScope,
+                  state: threadUsage,
+                  completedEventId: completedEvent.eventId,
+                  ...(completedEvent.turnId !== undefined ? { turnId: completedEvent.turnId } : {}),
+                });
+              }
+            }
             yield* followTurnsForSuggestions({
               threadId: input.threadId,
               runtime,
@@ -3948,6 +4068,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             extensionsGeneration: startedExtensionsGeneration,
             turnProgress,
             suggestions,
+            threadUsage,
           });
           sessionScopeTransferred = true;
           return startedResult;
@@ -4697,7 +4818,12 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
     }
 
     return requireSession(threadId).pipe(
-      Effect.flatMap((session) => session.runtime.rollbackThread(numTurns)),
+      Effect.tap((session) => invalidateThreadUsage(session.threadUsage)),
+      Effect.flatMap((session) =>
+        session.runtime
+          .rollbackThread(numTurns)
+          .pipe(Effect.tap(() => invalidateThreadUsage(session.threadUsage))),
+      ),
       Effect.mapError((cause) =>
         cause._tag === "ProviderAdapterSessionNotFoundError"
           ? cause
@@ -4897,6 +5023,93 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
       .pipe(Effect.withTracerEnabled(false));
   });
 
+  const invalidateThreadUsage = (state: CodexThreadUsageState) =>
+    Effect.gen(function* () {
+      state.generation += 1;
+      state.providerThreadId = undefined;
+      state.latestSnapshot = undefined;
+      state.latestThreadUsage = undefined;
+      const running = state.reading;
+      state.reading = undefined;
+      if (running !== undefined) {
+        yield* Fiber.interrupt(running).pipe(Effect.asVoid);
+      }
+    });
+
+  /**
+   * Fetches Codex's server-estimated per-thread usage off the serial event
+   * consumer after a turn completes, discarding replies superseded by a
+   * rollback, thread replacement, or session stop.
+   */
+  const refreshThreadUsage = Effect.fnUntraced(function* (input: {
+    readonly threadId: ThreadId;
+    readonly runtime: CodexSessionRuntimeShape;
+    readonly scope: Scope.Scope;
+    readonly state: CodexThreadUsageState;
+    readonly completedEventId: EventId;
+    readonly turnId?: TurnId;
+  }) {
+    const readThreadUsage = input.runtime.readThreadUsage;
+    if (readThreadUsage === undefined) return;
+    if (input.state.reading !== undefined) {
+      yield* Fiber.interrupt(input.state.reading).pipe(Effect.asVoid);
+      input.state.reading = undefined;
+    }
+    const generation = input.state.generation;
+    const fiber = yield* Effect.gen(function* () {
+      const result = yield* readThreadUsage().pipe(
+        Effect.timeoutOption(CODEX_THREAD_USAGE_READ_TIMEOUT),
+      );
+      if (Option.isNone(result)) return;
+      if (input.state.generation !== generation) return;
+      const liveSession = sessions.get(input.threadId);
+      if (!liveSession || liveSession.stopped || liveSession.threadUsage !== input.state) {
+        return;
+      }
+      const { providerThreadId, response } = result.value;
+      const rawThreadUsage = response.threadUsage;
+      if (!rawThreadUsage || rawThreadUsage.threadId !== providerThreadId) {
+        return;
+      }
+      if (
+        input.state.providerThreadId !== undefined &&
+        input.state.providerThreadId !== providerThreadId
+      ) {
+        return;
+      }
+      const normalized = normalizeCodexThreadUsageEstimate(rawThreadUsage);
+      if (normalized === undefined) return;
+      input.state.providerThreadId = providerThreadId;
+      input.state.latestThreadUsage = normalized;
+      const baseUsage = input.state.latestSnapshot;
+      if (!baseUsage || baseUsage.usedTokens <= 0) return;
+      const enrichedUsage: ThreadTokenUsageSnapshot = {
+        ...baseUsage,
+        threadUsage: normalized,
+      };
+      input.state.latestSnapshot = enrichedUsage;
+      yield* Queue.offer(runtimeEventQueue, {
+        type: "thread.token-usage.updated",
+        eventId: EventId.make(`${input.completedEventId}:thread-usage`),
+        provider: PROVIDER,
+        createdAt: new Date(yield* Clock.currentTimeMillis).toISOString(),
+        threadId: input.threadId,
+        ...(input.turnId !== undefined ? { turnId: input.turnId } : {}),
+        providerRefs: { providerThreadId },
+        payload: { usage: enrichedUsage },
+      });
+    }).pipe(
+      Effect.catch((cause) =>
+        Effect.logDebug("Codex thread usage read skipped", {
+          threadId: input.threadId,
+          cause,
+        }),
+      ),
+      Effect.forkIn(input.scope),
+    );
+    input.state.reading = fiber;
+  });
+
   const stopSessionInternal = Effect.fn("stopSessionInternal")(function* (
     session: CodexAdapterSessionContext,
     options?: { readonly interruptEventFiber?: boolean },
@@ -4905,6 +5118,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
       return;
     }
     session.stopped = true;
+    yield* invalidateThreadUsage(session.threadUsage);
     sessions.delete(session.threadId);
     yield* session.runtime.close.pipe(Effect.ignore);
     yield* Effect.ignore(Scope.close(session.scope, Exit.void));

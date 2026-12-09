@@ -276,4 +276,56 @@ describe("buildUsageLimitHabitLines", () => {
     expect(buildUsageLimitHabitLines(result, 30).get(claude)?.window).toBe("week");
     expect(buildUsageLimitHabitLines(result, "24h").has(claude)).toBe(false);
   });
+
+  it("still returns attribution and recommendations when behaviors is empty", () => {
+    const lines = buildUsageLimitHabitLines(
+      {
+        breakdowns: [
+          {
+            instanceId: claude,
+            status: "ready",
+            readAt: "2026-10-18T12:00:00.000Z",
+            day: window({ requestCount: 0, sessionCount: 0 }),
+            week: window({
+              requestCount: 25,
+              sessionCount: 3,
+              behaviors: [],
+              agents: [{ name: "reviewer", pct: 41 }],
+              skills: [{ name: "council", pct: 22 }],
+              plugins: [{ name: "supabase", pct: 12 }],
+              mcpServers: [{ name: "threadlines_browser", pct: 18 }],
+              recommendations: [
+                {
+                  key: "skill",
+                  pct: 22,
+                  title: "Trim council prompts",
+                  detail: "22% of local usage",
+                },
+                {
+                  key: "agent",
+                  pct: 41,
+                  title: "Run reviewer on a smaller model",
+                },
+              ],
+            }),
+          },
+        ],
+      },
+      7,
+    );
+
+    const line = lines.get(claude);
+    expect(line).toBeDefined();
+    expect(line?.habits).toEqual([]);
+    expect(line?.sources).toEqual([
+      { kind: "agent", name: "reviewer", pct: 41 },
+      { kind: "skill", name: "council", pct: 22 },
+      { kind: "mcpServer", name: "threadlines_browser", pct: 18 },
+      { kind: "plugin", name: "supabase", pct: 12 },
+    ]);
+    expect(line?.recommendations.map((item) => item.title)).toEqual([
+      "Run reviewer on a smaller model",
+      "Trim council prompts",
+    ]);
+  });
 });

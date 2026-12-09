@@ -487,6 +487,29 @@ export const SubagentMetadataUpdatedPayload = Schema.Struct({
 });
 export type SubagentMetadataUpdatedPayload = typeof SubagentMetadataUpdatedPayload.Type;
 
+/** One model/effort/speed slice of a provider's per-thread usage estimate. */
+export const ThreadUsageBreakdownGroup = Schema.Struct({
+  model: Schema.optional(TrimmedNonEmptyStringSchema),
+  reasoningEffort: Schema.optional(TrimmedNonEmptyStringSchema),
+  speed: Schema.optional(TrimmedNonEmptyStringSchema),
+  estimatedUsageCreditsMicros: NonNegativeInt,
+  inputTokens: Schema.optional(NonNegativeInt),
+  cachedInputTokens: Schema.optional(NonNegativeInt),
+  netNewInputTokens: Schema.optional(NonNegativeInt),
+  outputTokens: Schema.optional(NonNegativeInt),
+  totalTokens: Schema.optional(NonNegativeInt),
+});
+export type ThreadUsageBreakdownGroup = typeof ThreadUsageBreakdownGroup.Type;
+
+/** Provider-estimated cumulative credits and USD for one thread (Codex `account/usage/read`). */
+export const ThreadUsageEstimate = Schema.Struct({
+  estimatedUsageCreditsMicros: NonNegativeInt,
+  estimatedUsageUsdMicros: Schema.optional(NonNegativeInt),
+  nativeUsageUsdMicros: Schema.optional(NonNegativeInt),
+  groups: Schema.Array(ThreadUsageBreakdownGroup),
+});
+export type ThreadUsageEstimate = typeof ThreadUsageEstimate.Type;
+
 export const ThreadTokenUsageSnapshot = Schema.Struct({
   usedTokens: NonNegativeInt,
   totalProcessedTokens: Schema.optional(NonNegativeInt),
@@ -513,6 +536,8 @@ export const ThreadTokenUsageSnapshot = Schema.Struct({
       }),
     ),
   ),
+  /** Provider-estimated cumulative usage for this thread (credits and USD). */
+  threadUsage: Schema.optional(ThreadUsageEstimate),
 });
 export type ThreadTokenUsageSnapshot = typeof ThreadTokenUsageSnapshot.Type;
 

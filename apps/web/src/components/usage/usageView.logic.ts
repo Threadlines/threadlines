@@ -991,6 +991,7 @@ export interface UsagePlanLimitMeter {
   readonly usedPercent: number;
   readonly warning: boolean;
   readonly reachedLimit: boolean;
+  readonly unlimited?: boolean;
   /** How much of the window has passed, for the pace mark; see the shared presentation. */
   readonly elapsedPercent?: number;
   /** The pace mark's hover text, set with `elapsedPercent`. */
@@ -1052,6 +1053,18 @@ export function buildUsagePlanLimitRows(
         usedPercent: presentation.spendControl.usedPercent,
         warning: presentation.spendControl.warning,
         reachedLimit: presentation.spendControl.reachedLimit,
+        ...(presentation.spendControl.unlimited ? { unlimited: true } : {}),
+      });
+    }
+    if (presentation.extraUsage) {
+      meters.push({
+        key: "extra-usage",
+        label: presentation.extraUsage.label,
+        detail: presentation.extraUsage.detail,
+        usedPercent: presentation.extraUsage.usedPercent,
+        warning: presentation.extraUsage.warning,
+        reachedLimit: presentation.extraUsage.reachedLimit,
+        ...(presentation.extraUsage.unlimited ? { unlimited: true } : {}),
       });
     }
     if (meters.length === 0 && !presentation.notice) return [];
@@ -1118,12 +1131,29 @@ const USAGE_LIMIT_HABITS: Readonly<Record<string, { phrase: string; tip: string 
 
 /** How many habits the line names: the biggest few are what "mostly" means. */
 const USAGE_LIMIT_HABITS_SHOWN = 4;
+const USAGE_LIMIT_SOURCES_SHOWN = 4;
+const USAGE_LIMIT_RECOMMENDATIONS_SHOWN = 2;
 
 export interface UsageLimitHabit {
   readonly key: string;
   readonly phrase: string;
   readonly tip: string;
   readonly pct: number;
+}
+
+export type UsageLimitSourceKind = "agent" | "skill" | "plugin" | "mcpServer";
+
+export interface UsageLimitSourceAttribution {
+  readonly kind: UsageLimitSourceKind;
+  readonly name: string;
+  readonly pct: number;
+}
+
+export interface UsageLimitRecommendation {
+  readonly key: string;
+  readonly pct: number;
+  readonly title: string;
+  readonly detail?: string;
 }
 
 /** What used one provider instance's limits, for the line under its meters. */
@@ -1133,12 +1163,15 @@ export interface UsageLimitHabitsLine {
   readonly requestCount: number;
   readonly sessionCount: number;
   readonly habits: readonly UsageLimitHabit[];
+  readonly sources: readonly UsageLimitSourceAttribution[];
+  readonly recommendations: readonly UsageLimitRecommendation[];
 }
 
 /**
  * The line each provider instance gets under its plan-limit meters, for the
  * window the page shows. An instance with nothing to say (no report, a quiet
- * window, no habit worth naming) gets no line rather than an empty one.
+ * window, no habit/source/recommendation worth naming) gets no line rather
+ * than an empty one.
  */
 export function buildUsageLimitHabitLines(
   result: UsageBreakdownsResult,
@@ -1158,12 +1191,52 @@ export function buildUsageLimitHabitLines(
       })
       .toSorted((left, right) => right.pct - left.pct)
       .slice(0, USAGE_LIMIT_HABITS_SHOWN);
-    if (report.requestCount === 0 || habits.length === 0) continue;
+    const collectSources = (
+      kind: UsageLimitSourceKind,
+      items: ReadonlyArray<{ readonly name: string; readonly pct: number }> | undefined,
+    ): UsageLimitSourceAttribution[] =>
+      (items ?? []).flatMap((item) => {
+        const name = item.name.trim();
+        return name.length > 0 && item.pct >= 1 ? [{ kind, name, pct: item.pct }] : [];
+      });
+    const sources = [
+      ...collectSources("agent", report.agents),
+      ...collectSources("skill", report.skills),
+      ...collectSources("plugin", report.plugins),
+      ...collectSources("mcpServer", report.mcpServers),
+    ]
+      .toSorted((left, right) => right.pct - left.pct)
+      .slice(0, USAGE_LIMIT_SOURCES_SHOWN);
+    const recommendations = (report.recommendations ?? [])
+      .flatMap((item) => {
+        const title = item.title.trim();
+        const detail = item.detail?.trim();
+        return title.length > 0
+          ? [
+              {
+                key: item.key,
+                pct: item.pct,
+                title,
+                ...(detail ? { detail } : {}),
+              },
+            ]
+          : [];
+      })
+      .toSorted((left, right) => right.pct - left.pct)
+      .slice(0, USAGE_LIMIT_RECOMMENDATIONS_SHOWN);
+    if (
+      report.requestCount === 0 ||
+      (habits.length === 0 && sources.length === 0 && recommendations.length === 0)
+    ) {
+      continue;
+    }
     lines.set(breakdown.instanceId, {
       window,
       requestCount: report.requestCount,
       sessionCount: report.sessionCount,
       habits,
+      sources,
+      recommendations,
     });
   }
   return lines;

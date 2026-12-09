@@ -1535,3 +1535,214 @@ describe("providerRateLimitResetCreditExpirationUrgency", () => {
     ).toBe("critical");
   });
 });
+
+describe("unlimited spend controls, spendControlReached, and Claude extraUsage", () => {
+  const nowMs = Date.UTC(2026, 6, 14, 12, 0, 0);
+  const inOneDaySec = Math.floor((nowMs + 24 * 60 * 60 * 1000) / 1000);
+
+  it("formats unlimited spend controls without warnings and skips them in headline and compact meters", () => {
+    const presentation = deriveProviderAccountUsagePresentation(
+      {
+        source: "codex-rate-limits",
+        checkedAt: new Date(nowMs).toISOString(),
+        primaryLimitId: "codex",
+        limits: [
+          {
+            limitId: "codex",
+            limitName: "Codex",
+            planType: "enterprise",
+            individualLimit: {
+              limit: "unlimited",
+              used: "$12.50",
+              remainingPercent: 100,
+              resetsAt: inOneDaySec,
+              unlimited: true,
+            },
+            primary: {
+              usedPercent: 34,
+              remainingPercent: 66,
+              resetsAt: inOneDaySec,
+              windowDurationMins: 300,
+            },
+          },
+        ],
+      },
+      nowMs,
+    );
+
+    expect(presentation?.spendControl).toEqual({
+      label: "Monthly",
+      detail: "$12.50 used - no cap - resets in 1d",
+      usedPercent: 0,
+      remainingPercent: 100,
+      reachedLimit: false,
+      warning: false,
+      unlimited: true,
+    });
+    expect(presentation?.reachedLimit).toBe(false);
+    // Unlimited cap must fall through to the 5h window in headline and compact stacks,
+    // even when spendControlReached is true.
+    expect(headlineUsageMeter(presentation!)?.label).toBe("5h");
+    expect(compactUsageMeters(presentation!).map((line) => line.label)).toEqual(["5h"]);
+
+    const unlimitedReached = deriveProviderAccountUsagePresentation(
+      {
+        source: "codex-rate-limits",
+        checkedAt: new Date(nowMs).toISOString(),
+        primaryLimitId: "codex",
+        limits: [
+          {
+            limitId: "codex",
+            limitName: "Codex",
+            planType: "enterprise",
+            spendControlReached: true,
+            individualLimit: {
+              limit: "unlimited",
+              used: "$12.50",
+              remainingPercent: 100,
+              resetsAt: inOneDaySec,
+              unlimited: true,
+              reached: true,
+            },
+            primary: {
+              usedPercent: 34,
+              remainingPercent: 66,
+              resetsAt: inOneDaySec,
+              windowDurationMins: 300,
+            },
+          },
+        ],
+      },
+      nowMs,
+    );
+    expect(unlimitedReached?.reachedLimit).toBe(true);
+    expect(headlineUsageMeter(unlimitedReached!)?.label).toBe("5h");
+    expect(compactUsageMeters(unlimitedReached!).map((line) => line.label)).toEqual(["5h"]);
+
+    // Standalone spendControlReached: true without windows or individualLimit
+    // still produces a visible Monthly limit-reached row instead of null.
+    const standaloneBlocked = deriveProviderAccountUsagePresentation(
+      {
+        source: "codex-rate-limits",
+        checkedAt: new Date(nowMs).toISOString(),
+        primaryLimitId: "codex",
+        limits: [{ limitId: "codex", spendControlReached: true }],
+      },
+      nowMs,
+    );
+    expect(standaloneBlocked?.reachedLimit).toBe(true);
+    expect(standaloneBlocked?.spendControl).toEqual({
+      label: "Monthly",
+      detail: "limit reached",
+      usedPercent: 100,
+      remainingPercent: 0,
+      reachedLimit: true,
+      warning: true,
+    });
+  });
+
+  it("surfaces spendControlReached and clears it when a newer explicit false arrives", () => {
+    const blocked = deriveProviderAccountUsagePresentation(
+      {
+        source: "codex-rate-limits",
+        checkedAt: new Date(nowMs).toISOString(),
+        primaryLimitId: "codex",
+        limits: [
+          {
+            limitId: "codex",
+            limitName: "Codex",
+            planType: "enterprise",
+            spendControlReached: true,
+            spendControlCheckedAt: new Date(nowMs - 60_000).toISOString(),
+            individualLimit: {
+              limit: "$100.00",
+              used: "$98.00",
+              remainingPercent: 2,
+              resetsAt: inOneDaySec,
+              checkedAt: new Date(nowMs - 120_000).toISOString(),
+            },
+            primary: {
+              usedPercent: 20,
+              remainingPercent: 80,
+              resetsAt: inOneDaySec,
+              windowDurationMins: 300,
+            },
+          },
+        ],
+      },
+      nowMs,
+    );
+    expect(blocked?.reachedLimit).toBe(true);
+    expect(blocked?.spendControl?.reachedLimit).toBe(true);
+    expect(blocked?.spendControl?.usedPercent).toBe(100);
+    expect(blocked?.windows[0]?.detail).toContain("blocked by monthly limit");
+
+    const recovered = deriveProviderAccountUsagePresentation(
+      {
+        source: "codex-rate-limits",
+        checkedAt: new Date(nowMs).toISOString(),
+        primaryLimitId: "codex",
+        limits: [
+          {
+            limitId: "codex",
+            limitName: "Codex",
+            planType: "enterprise",
+            spendControlReached: false,
+            spendControlCheckedAt: new Date(nowMs - 30_000).toISOString(),
+            individualLimit: {
+              limit: "$100.00",
+              used: "$100.00",
+              remainingPercent: 0,
+              resetsAt: inOneDaySec,
+              checkedAt: new Date(nowMs - 120_000).toISOString(),
+            },
+          },
+        ],
+      },
+      nowMs,
+    );
+    expect(recovered?.reachedLimit).toBe(false);
+    expect(recovered?.spendControl?.reachedLimit).toBe(false);
+  });
+
+  it("presents Claude extraUsage separately from spendControl without blocking plan windows", () => {
+    const presentation = deriveProviderAccountUsagePresentation(
+      {
+        source: "claude-oauth-usage",
+        checkedAt: new Date(nowMs).toISOString(),
+        primaryLimitId: "claude",
+        limits: [
+          {
+            limitId: "claude",
+            primary: {
+              usedPercent: 30,
+              remainingPercent: 70,
+              resetsAt: inOneDaySec,
+              windowDurationMins: 300,
+            },
+            extraUsage: {
+              limit: "$50.00",
+              used: "$12.00",
+              remainingPercent: 76,
+              reached: true,
+            },
+          },
+        ],
+      },
+      nowMs,
+    );
+
+    expect(presentation?.spendControl).toBeUndefined();
+    expect(presentation?.extraUsage).toEqual({
+      label: "Extra usage",
+      detail: "$12.00 used of $50.00 - limit reached",
+      usedPercent: 100,
+      remainingPercent: 76,
+      reachedLimit: true,
+      warning: true,
+    });
+    expect(presentation?.reachedLimit).toBe(false);
+    expect(presentation?.windows[0]?.detail).not.toContain("blocked");
+    expect(headlineUsageMeter(presentation!)?.label).toBe("5h");
+  });
+});
