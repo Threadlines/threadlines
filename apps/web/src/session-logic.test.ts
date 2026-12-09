@@ -707,6 +707,23 @@ describe("derivePendingApprovals", () => {
     });
   });
 
+  it("carries command allowedDomains onto the pending approval", () => {
+    const [approval] = derivePendingApprovals([
+      makeActivity({
+        kind: "approval.requested",
+        tone: "approval",
+        payload: {
+          requestId: "req-domains",
+          requestKind: "command",
+          toolName: "Bash",
+          detail: "./run-checks",
+          allowedDomains: [" registry.npmjs.org ", "", "*.pythonhosted.org", 123],
+        },
+      }),
+    ]);
+    expect(approval?.allowedDomains).toEqual(["registry.npmjs.org", "*.pythonhosted.org"]);
+  });
+
   it("tracks open approvals and removes resolved ones", () => {
     const activities: OrchestrationThreadActivity[] = [
       makeActivity({

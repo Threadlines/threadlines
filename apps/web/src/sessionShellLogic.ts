@@ -86,6 +86,8 @@ export interface PendingApproval {
   description?: string;
   /** The file or folder that made the agent ask. */
   blockedPath?: string;
+  /** Extra hosts a sandboxed command asked to reach for this run alone. */
+  allowedDomains?: ReadonlyArray<string>;
   /** The agent asks that this one not be approved by habit. */
   defaultToNo?: boolean;
   /** A workflow asking to run: its plan, from the script's own header. */
@@ -382,6 +384,13 @@ export function derivePendingApprovals(
       const reason = text("reason");
       const description = text("description");
       const blockedPath = text("blockedPath");
+      const allowedDomains = Array.isArray(payload?.allowedDomains)
+        ? payload.allowedDomains
+            .filter(
+              (entry): entry is string => typeof entry === "string" && entry.trim().length > 0,
+            )
+            .map((entry) => entry.trim())
+        : undefined;
       const toolName =
         payload && typeof payload.toolName === "string" ? payload.toolName : undefined;
       const environmentId =
@@ -399,6 +408,7 @@ export function derivePendingApprovals(
           ...(reason ? { reason } : {}),
           ...(description ? { description } : {}),
           ...(blockedPath ? { blockedPath } : {}),
+          ...(allowedDomains && allowedDomains.length > 0 ? { allowedDomains } : {}),
           ...(payload?.defaultToNo === true ? { defaultToNo: true } : {}),
           ...(workflow ? { workflow } : {}),
           ...(availableDecisions && availableDecisions.length > 0 ? { availableDecisions } : {}),
