@@ -16,7 +16,10 @@ import type {
   ProjectId,
 } from "@threadlines/contracts";
 import { deriveRepositoryDirectoryName } from "@threadlines/shared/git";
-import { resolveRemoteCloneProtocol } from "@threadlines/shared/sourceControl";
+import {
+  defaultSourceControlHost,
+  resolveRemoteCloneProtocol,
+} from "@threadlines/shared/sourceControl";
 import { useQueryClient } from "@tanstack/react-query";
 import { CheckIcon, CopyIcon, FolderGit2Icon, GitBranchPlusIcon } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
@@ -272,7 +275,16 @@ export function CloneIssueRepoDialog({
           <div className="flex flex-col gap-4">
             <div className="rounded-lg bg-muted/50 px-3 py-2 text-xs">
               <div className="font-mono text-[11px] text-muted-foreground">
-                {issue.provider === "jira" ? issueKey : `${issue.container} ${issueKey}`}
+                {issue.provider === "jira"
+                  ? issueKey
+                  : (() => {
+                      const defaultHost = defaultSourceControlHost(issue.provider);
+                      const containerLabel =
+                        !defaultHost || issue.host.toLowerCase() !== defaultHost.toLowerCase()
+                          ? `${issue.host}/${issue.container}`
+                          : issue.container;
+                      return `${containerLabel} ${issueKey}`;
+                    })()}
               </div>
               <div className="mt-0.5 font-medium text-foreground">{issue.title}</div>
             </div>

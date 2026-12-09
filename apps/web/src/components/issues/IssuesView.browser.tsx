@@ -633,4 +633,177 @@ describe("IssuesView", () => {
       });
     });
   });
+
+  it("prefixes Gitea/Codeberg/custom-port hosts in rows, filters, and create dialog and loads Gitea candidates", async () => {
+    seedStore();
+    useSavedEnvironmentRuntimeStore.setState({
+      byId: {
+        [ENVIRONMENT_ID]: {
+          environmentId: ENVIRONMENT_ID,
+          connectionState: "connected",
+          descriptor: {
+            ...DESCRIPTOR,
+            capabilities: { ...DESCRIPTOR.capabilities, issuesGitea: true },
+          },
+        } as never,
+      },
+    });
+
+    const candidatesMock = vi.fn(async () => ({
+      labels: [{ name: "infra", color: "1d76db" }],
+      assignees: [{ login: "alice", avatarUrl: null, isBot: false }],
+    }));
+    const createMock = vi.fn(async (input: Record<string, unknown>) => ({
+      provider: "gitea" as const,
+      host: String(input.host),
+      container: String(input.container),
+      number: 13,
+      title: String(input.title),
+      url: `https://${String(input.host)}/${String(input.container)}/issues/13`,
+      state: "open" as const,
+    }));
+    const listMock = vi.fn(async (_input: IssueListInput): Promise<IssueListResult> => ({
+      entries: [
+        makeEntry({
+          provider: "gitea",
+          host: "codeberg.org",
+          container: "team/app",
+          number: 12,
+          title: "Codeberg issue",
+          url: "https://codeberg.org/team/app/issues/12",
+        }),
+        makeEntry({
+          provider: "gitea",
+          host: "git.corp.internal:8443",
+          container: "team/app",
+          number: 7,
+          title: "Custom port Forgejo issue",
+          url: "https://git.corp.internal:8443/team/app/issues/7",
+        }),
+        makeEntry({
+          provider: "github",
+          host: "github.com",
+          container: "team/app",
+          number: 101,
+          title: "GitHub issue",
+          url: "https://github.com/team/app/issues/101",
+        }),
+      ],
+      containers: [
+        {
+          provider: "gitea",
+          host: "codeberg.org",
+          container: "team/app",
+          label: "team/app",
+          openIssueCount: 1,
+          viewerWriteAccess: "allowed",
+          repositories: [],
+          inWorkspace: true,
+        },
+        {
+          provider: "gitea",
+          host: "git.corp.internal:8443",
+          container: "team/app",
+          label: "team/app",
+          openIssueCount: 1,
+          viewerWriteAccess: "allowed",
+          repositories: [],
+          inWorkspace: true,
+        },
+        {
+          provider: "github",
+          host: "github.com",
+          container: "team/app",
+          label: "team/app",
+          openIssueCount: 1,
+          viewerWriteAccess: "allowed",
+          repositories: [],
+          inWorkspace: true,
+        },
+      ],
+      hosts: [
+        {
+          provider: "gitea",
+          host: "codeberg.org",
+          account: "alice",
+          status: "ready",
+          detail: null,
+        },
+        {
+          provider: "gitea",
+          host: "git.corp.internal:8443",
+          account: "alice",
+          status: "ready",
+          detail: null,
+        },
+        { provider: "github", host: "github.com", account: "alice", status: "ready", detail: null },
+      ],
+      nextCursor: null,
+      hasMore: false,
+      errors: [],
+    }));
+
+    __setEnvironmentApiOverrideForTests(ENVIRONMENT_ID, {
+      issues: {
+        list: listMock,
+        detail: vi.fn(async () =>
+          makeDetail({
+            provider: "gitea",
+            host: "codeberg.org",
+            container: "team/app",
+            number: 13,
+            title: "Created on Codeberg",
+          }),
+        ),
+        comments: vi.fn(async () => ({ comments: [], hasMore: false, nextCursor: null })),
+        candidates: candidatesMock,
+        create: createMock,
+        comment: vi.fn(async () => ({ id: "1", url: null })),
+        update: vi.fn(async () => undefined),
+        updateComment: vi.fn(async () => undefined),
+        setState: vi.fn(async () => ({ state: "closed" as const, stateReason: null })),
+        setReaction: vi.fn(async () => undefined),
+      },
+    } as unknown as EnvironmentApi);
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const router = createTestRouter(<StatefulIssuesHarness />);
+    await router.load();
+    await render(
+      <AppAtomRegistryProvider>
+        <QueryClientProvider client={queryClient}>
+          <RouterProvider router={router} />
+        </QueryClientProvider>
+      </AppAtomRegistryProvider>,
+    );
+
+    // Multi-host list displays distinct host prefixes for Gitea/Codeberg/custom-port rows.
+    await expect.element(page.getByText("codeberg.org/team/app")).toBeVisible();
+    await expect.element(page.getByText("git.corp.internal:8443/team/app")).toBeVisible();
+
+    // Create dialog shows host-qualified Gitea containers and fetches candidates via issues.candidates.
+    await userEvent.click(page.getByTestId("issues-new-button"));
+    await expect.element(page.getByTestId("create-issue-dialog")).toBeVisible();
+    await vi.waitFor(() => {
+      expect(candidatesMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          provider: "gitea",
+          host: "codeberg.org",
+          container: "team/app",
+        }),
+      );
+    });
+    await userEvent.fill(page.getByTestId("create-issue-title-input"), "Created on Codeberg");
+    await userEvent.click(page.getByTestId("create-issue-submit"));
+    await vi.waitFor(() => {
+      expect(createMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          provider: "gitea",
+          host: "codeberg.org",
+          container: "team/app",
+          title: "Created on Codeberg",
+        }),
+      );
+    });
+  });
 });

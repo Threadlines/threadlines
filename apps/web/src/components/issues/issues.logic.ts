@@ -15,6 +15,7 @@ import type {
 } from "@threadlines/contracts";
 import {
   canonicalSourceControlHost,
+  giteaHostOpenLabel,
   resolveChangeRequestPresentationForKind,
 } from "@threadlines/shared/sourceControl";
 import { CheckCircle2Icon, CircleDotIcon, CircleSlashIcon } from "lucide-react";
@@ -94,6 +95,7 @@ function isProviderKind(value: unknown): value is IssueProviderKind {
     value === "gitlab" ||
     value === "azure-devops" ||
     value === "bitbucket" ||
+    value === "gitea" ||
     value === "jira"
   );
 }
@@ -119,9 +121,10 @@ export function issueAssigneeValue(person: {
   return person.id ?? person.login;
 }
 
-/** The host's name as a user reads it ("GitHub", "Jira"), for "Open on …" labels. */
-export function issueHostName(provider: IssueProviderKind): string {
+/** The host's name as a user reads it ("GitHub", "Codeberg", "Jira"), for "Open on …" labels. */
+export function issueHostName(provider: IssueProviderKind, host?: string | null): string {
   if (provider === "jira") return "Jira";
+  if (provider === "gitea") return giteaHostOpenLabel(host);
   if (provider === "unknown") return "the host";
   return resolveChangeRequestPresentationForKind(provider).providerName;
 }

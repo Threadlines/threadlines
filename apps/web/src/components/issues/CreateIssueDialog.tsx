@@ -61,7 +61,8 @@ function formatContainerOptionLabel(
 ): string {
   const defaultHost = defaultSourceControlHost(container.provider);
   const hostPrefix =
-    defaultHost && container.host.toLowerCase() !== defaultHost.toLowerCase()
+    container.provider !== "jira" &&
+    (!defaultHost || container.host.toLowerCase() !== defaultHost.toLowerCase())
       ? `${container.host}/`
       : "";
   const accountSuffix = container.account ? ` (${container.account})` : "";
@@ -167,7 +168,10 @@ export function CreateIssueDialog({
 
   const selectedProvider = selectedContainer?.provider ?? null;
   const supportsCandidates =
-    selectedProvider === "github" || selectedProvider === "gitlab" || selectedProvider === "jira";
+    selectedProvider === "github" ||
+    selectedProvider === "gitlab" ||
+    selectedProvider === "gitea" ||
+    selectedProvider === "jira";
   const searchesAssigneesOnServer =
     selectedProvider !== null && issueCandidatesSearchOnServer(selectedProvider);
   const singleAssignee = selectedProvider !== null && issueHasSingleAssignee(selectedProvider);

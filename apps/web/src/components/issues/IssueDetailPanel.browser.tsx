@@ -325,4 +325,70 @@ describe("IssueDetailPanel", () => {
       );
     });
   });
+
+  it("renders Gitea/Forgejo custom-port header, single Close button without close reasons, and reactions", async () => {
+    const giteaDetail = makeDetail({
+      provider: "gitea",
+      host: "git.corp.internal:8443",
+      container: "team/app",
+      number: 7,
+      title: "Support custom TLS port",
+      url: "https://git.corp.internal:8443/team/app/issues/7",
+      capabilities: {
+        comment: true,
+        editIssue: true,
+        editComment: true,
+        closeReopen: true,
+        closeReasons: false,
+        reactions: true,
+        labels: true,
+        assignees: true,
+        create: true,
+        listLabelCandidates: true,
+        listAssigneeCandidates: true,
+      },
+      reactions: [{ content: "thumbs-up", count: 2, viewerReacted: false }],
+      comments: [],
+      commentsHasMore: false,
+      commentsNextCursor: null,
+    });
+
+    __setEnvironmentApiOverrideForTests(ENVIRONMENT_ID, {
+      issues: {
+        detail: vi.fn(async () => giteaDetail),
+        comments: vi.fn(async () => ({ comments: [], hasMore: false, nextCursor: null })),
+        update: vi.fn(async () => undefined),
+        setState: vi.fn(async () => ({ state: "closed" as const, stateReason: null })),
+        comment: vi.fn(async () => ({ id: "1", url: null })),
+        updateComment: vi.fn(async () => undefined),
+        setReaction: vi.fn(async () => undefined),
+        candidates: vi.fn(async () => ({ labels: [], assignees: [] })),
+      },
+    } as unknown as EnvironmentApi);
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await render(
+      <QueryClientProvider client={queryClient}>
+        <div className="h-screen w-[640px] bg-background text-foreground">
+          <IssueDetailPanel
+            environmentId={ENVIRONMENT_ID}
+            reference={{
+              provider: "gitea",
+              host: "git.corp.internal:8443",
+              container: "team/app",
+              number: 7,
+            }}
+            onStartThread={vi.fn()}
+          />
+        </div>
+      </QueryClientProvider>,
+    );
+
+    const panel = page.getByTestId("issue-detail-panel");
+    await expect.element(panel.getByText("git.corp.internal:8443/team/app")).toBeVisible();
+    await expect
+      .element(panel.getByRole("button", { name: "Open on git.corp.internal:8443" }))
+      .toBeVisible();
+    await expect.element(panel.getByRole("button", { name: "Close issue" })).toBeVisible();
+  });
 });

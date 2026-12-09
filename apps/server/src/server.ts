@@ -628,10 +628,12 @@ const JiraApiLayerLive = JiraApi.layer.pipe(Layer.provide(ServerSecretStoreLive)
 const IssueProviderRegistryLayerLive = IssueProviderRegistry.layer.pipe(
   Layer.provide(JiraApiLayerLive),
   Layer.provide(
-    Layer.mergeAll(AzureDevOpsCli.layer, GitHubCli.layer, GitLabCli.layer).pipe(
-      Layer.provide(GitVcsDriver.layer),
-      Layer.provide(VcsDriverRegistryLayerLive),
-    ),
+    Layer.mergeAll(
+      AzureDevOpsCli.layer,
+      GiteaApi.layer.pipe(Layer.provide(ServerSecretStoreLive)),
+      GitHubCli.layer,
+      GitLabCli.layer,
+    ).pipe(Layer.provide(GitVcsDriver.layer), Layer.provide(VcsDriverRegistryLayerLive)),
   ),
 );
 

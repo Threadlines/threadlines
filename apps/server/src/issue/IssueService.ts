@@ -174,16 +174,16 @@ function buildWorkspaceIndex(projects: ReadonlyArray<OrchestrationProjectShell>)
     if (project.kind === "general-chat") continue;
     const identity = project.repositoryIdentity;
     const provider = toChangeRequestProviderKind(identity?.provider);
-    if (provider === null || provider === "gitea") continue;
+    if (provider === null) continue;
     if (provider === "bitbucket") {
       hasBitbucket = true;
     }
     const repository = changeRequestRepositoryName(identity);
     if (repository === null) continue;
-    const host =
-      canonicalSourceControlHost(repositoryHostOf(identity)) ??
-      defaultSourceControlHost(provider) ??
-      provider;
+    const resolvedHost =
+      canonicalSourceControlHost(repositoryHostOf(identity)) ?? defaultSourceControlHost(provider);
+    if (resolvedHost === null) continue;
+    const host = resolvedHost;
 
     const container =
       provider === "azure-devops"
@@ -604,15 +604,6 @@ export const make = Effect.fn("makeIssueService")(function* () {
           operation,
           reason: "unsupported",
           detail: BITBUCKET_UNSUPPORTED_DETAIL,
-        }),
-      );
-    }
-    if (providerKind === "gitea") {
-      return Effect.fail(
-        new IssueServiceError({
-          operation,
-          reason: "unsupported",
-          detail: "Gitea and Forgejo issues are not supported yet.",
         }),
       );
     }
@@ -1224,12 +1215,7 @@ export const make = Effect.fn("makeIssueService")(function* () {
         const workspace = yield* readWorkspaceIndex("updateSeen");
         const keys = new Set<string>();
         for (const repo of workspace.byRepoKey.values()) {
-          if (
-            repo.provider === "bitbucket" ||
-            repo.provider === "gitea" ||
-            repo.provider === "unknown"
-          )
-            continue;
+          if (repo.provider === "bitbucket" || repo.provider === "unknown") continue;
           keys.add(
             issuesSeenContainerKey({
               provider: repo.provider,

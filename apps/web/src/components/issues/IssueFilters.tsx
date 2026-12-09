@@ -3,6 +3,7 @@
  * the Issues list. All filter state lives in the URL.
  */
 import type { IssueSort, IssueState, IssueProviderKind } from "@threadlines/contracts";
+import { defaultSourceControlHost } from "@threadlines/shared/sourceControl";
 import { ArrowUpDownIcon, ChevronDownIcon, SlidersHorizontalIcon, XIcon } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
@@ -50,10 +51,11 @@ const PROVIDER_OPTIONS: readonly {
   readonly label: string;
 }[] = [
   { value: "", label: "All providers" },
-  { value: "github", label: "GitHub" },
-  { value: "gitlab", label: "GitLab" },
-  { value: "azure-devops", label: "Azure DevOps" },
-  { value: "jira", label: "Jira Cloud" },
+  { value: "github", label: ISSUE_PROVIDER_LABELS.github },
+  { value: "gitlab", label: ISSUE_PROVIDER_LABELS.gitlab },
+  { value: "azure-devops", label: ISSUE_PROVIDER_LABELS["azure-devops"] },
+  { value: "gitea", label: ISSUE_PROVIDER_LABELS.gitea },
+  { value: "jira", label: ISSUE_PROVIDER_LABELS.jira },
 ];
 
 /** Compact Open / Closed selector for the Issues toolbar. */
@@ -208,31 +210,74 @@ function IssueFiltersMenuContent({
   const containerChoices = useMemo(() => {
     const byKey = new Map<
       string,
-      { readonly container: string; readonly label: string; readonly inWorkspace: boolean }
+      {
+        readonly key: string;
+        readonly provider: IssueProviderKind;
+        readonly host: string;
+        readonly container: string;
+        readonly baseLabel: string;
+        readonly inWorkspace: boolean;
+      }
     >();
     for (const container of containers) {
-      const key = container.container.toLowerCase();
+      const key = `${container.provider}|${container.host.toLowerCase()}|${container.container.toLowerCase()}`;
       if (!byKey.has(key)) {
         byKey.set(key, {
+          key,
+          provider: container.provider,
+          host: container.host,
           container: container.container,
-          label: container.label,
+          baseLabel: container.label,
           inWorkspace: container.inWorkspace,
         });
       }
     }
     for (const entry of entries) {
-      const key = entry.container.toLowerCase();
+      const key = `${entry.provider}|${entry.host.toLowerCase()}|${entry.container.toLowerCase()}`;
       if (!byKey.has(key)) {
         byKey.set(key, {
+          key,
+          provider: entry.provider,
+          host: entry.host,
           container: entry.container,
-          label: entry.container,
+          baseLabel: entry.container,
           inWorkspace: entry.inWorkspace,
         });
       }
     }
-    return [...byKey.values()].toSorted(
-      (a, b) => Number(b.inWorkspace) - Number(a.inWorkspace) || a.label.localeCompare(b.label),
-    );
+    const countByContainer = new Map<string, number>();
+    for (const item of byKey.values()) {
+      const lower = item.container.toLowerCase();
+      countByContainer.set(lower, (countByContainer.get(lower) ?? 0) + 1);
+    }
+    return [...byKey.values()]
+      .map((item) => {
+        const isDuplicate = (countByContainer.get(item.container.toLowerCase()) ?? 0) > 1;
+        const defaultHost = defaultSourceControlHost(item.provider);
+        const showHostPrefix =
+          item.provider !== "jira" &&
+          (isDuplicate || !defaultHost || item.host.toLowerCase() !== defaultHost.toLowerCase());
+        const label =
+          item.provider === "jira"
+            ? isDuplicate
+              ? `${item.baseLabel} · ${item.host.replace(/\.atlassian\.net$/iu, "")}`
+              : item.baseLabel
+            : showHostPrefix
+              ? `${item.host}/${item.baseLabel}`
+              : item.baseLabel;
+        return {
+          key: item.key,
+          provider: item.provider,
+          host: item.host,
+          container: item.container,
+          label,
+          inWorkspace: item.inWorkspace,
+          isDuplicate,
+        };
+      })
+      .toSorted(
+        (a, b) => Number(b.inWorkspace) - Number(a.inWorkspace) || a.label.localeCompare(b.label),
+      );
   }, [containers, entries]);
 
   const labelChoices = useMemo(() => {
@@ -296,7 +341,17 @@ function IssueFiltersMenuContent({
       <ContainerSubmenu
         containers={containerChoices}
         value={filters.container}
-        onChange={(container) => onFiltersChange({ ...filters, container })}
+        selectedHost={filters.host}
+        selectedProvider={filters.provider}
+        hasMultipleHosts={hostChoices.length > 1}
+        onChange={(next) =>
+          onFiltersChange({
+            ...filters,
+            container: next.container,
+            ...(next.host !== undefined ? { host: next.host } : {}),
+            ...(next.provider !== undefined ? { provider: next.provider } : {}),
+          })
+        }
       />
 
       <FilterSubmenu
@@ -386,46 +441,99 @@ function FilterSubmenu({
 function ContainerSubmenu({
   containers,
   value,
+  selectedHost,
+  selectedProvider,
+  hasMultipleHosts,
   onChange,
 }: {
   readonly containers: readonly {
+    readonly key: string;
+    readonly provider: IssueProviderKind;
+    readonly host: string;
     readonly container: string;
     readonly label: string;
     readonly inWorkspace: boolean;
+    readonly isDuplicate: boolean;
   }[];
   readonly value: string;
-  readonly onChange: (container: string) => void;
+  readonly selectedHost: string;
+  readonly selectedProvider: IssueProviderKind | "";
+  readonly hasMultipleHosts: boolean;
+  readonly onChange: (next: {
+    readonly container: string;
+    readonly host?: string;
+    readonly provider?: IssueProviderKind | "";
+  }) => void;
 }) {
   const [search, setSearch] = useState("");
   const needle = search.trim().toLowerCase();
   const matching = containers
     .filter(
       (item) =>
-        item.container.toLowerCase().includes(needle) || item.label.toLowerCase().includes(needle),
+        item.container.toLowerCase().includes(needle) ||
+        item.label.toLowerCase().includes(needle) ||
+        item.host.toLowerCase().includes(needle),
     )
     .slice(0, MAX_LIST_CHOICES);
 
+  const normalizedValue = value.trim().toLowerCase();
+  const normalizedHost = selectedHost.trim().toLowerCase();
+  const activeChoice =
+    normalizedValue.length === 0
+      ? null
+      : (containers.find(
+          (item) =>
+            item.container.toLowerCase() === normalizedValue &&
+            (normalizedHost.length === 0 || item.host.toLowerCase() === normalizedHost) &&
+            (selectedProvider === "" || item.provider === selectedProvider),
+        ) ??
+        containers.find((item) => item.container.toLowerCase() === normalizedValue) ??
+        null);
+
   return (
-    <FilterSubmenu label="Repository" value={value.trim() === "" ? "All" : value.trim()}>
+    <FilterSubmenu
+      label="Repository"
+      value={value.trim() === "" ? "All" : (activeChoice?.label ?? value.trim())}
+    >
       <FilterSearchInput
         label="Filter by repository or project"
         placeholder="Search repositories"
         value={search}
         onChange={setSearch}
         onEnter={() => {
-          if (search.trim()) onChange(search.trim());
+          if (search.trim()) onChange({ container: search.trim() });
         }}
       />
       <MenuRadioGroup
-        value={value.trim().toLowerCase()}
+        value={activeChoice ? activeChoice.key : normalizedValue}
         onValueChange={(next) => {
-          const picked = containers.find((item) => item.container.toLowerCase() === next);
-          onChange(picked ? picked.container : String(next));
+          const nextValue = String(next);
+          if (nextValue === "") {
+            onChange({ container: "" });
+            return;
+          }
+          const picked = containers.find((item) => item.key === nextValue);
+          if (!picked) {
+            onChange({ container: nextValue });
+            return;
+          }
+          const defaultHost = defaultSourceControlHost(picked.provider);
+          const needsHost =
+            picked.isDuplicate ||
+            (normalizedHost.length > 0 && normalizedHost !== picked.host.toLowerCase()) ||
+            (hasMultipleHosts &&
+              (!defaultHost || picked.host.toLowerCase() !== defaultHost.toLowerCase()));
+          const needsProvider = selectedProvider !== "" && selectedProvider !== picked.provider;
+          onChange({
+            container: picked.container,
+            ...(needsHost ? { host: picked.host } : {}),
+            ...(needsProvider ? { provider: picked.provider } : {}),
+          });
         }}
       >
         <MenuRadioItem value="">All repositories</MenuRadioItem>
         {matching.map((item) => (
-          <MenuRadioItem key={item.container} value={item.container.toLowerCase()}>
+          <MenuRadioItem key={item.key} value={item.key}>
             <span className="min-w-0 flex-1 truncate">{item.label}</span>
             {item.inWorkspace ? (
               <span className="shrink-0 font-mono text-[10px] text-muted-foreground">local</span>

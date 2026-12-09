@@ -635,9 +635,20 @@ const PAGES = [
     kind: "page",
     title: "Issues",
     about:
-      "Issues and work items across GitHub, GitLab, Azure DevOps, and Jira Cloud, with search, filters, comments, and thread handoffs.",
+      "Issues and work items across GitHub, GitLab, Azure DevOps, Gitea, Forgejo, Codeberg, and Jira Cloud, with search, filters, comments, and thread handoffs.",
     route: { to: "/issues" },
-    keywords: ["issue", "issues", "bug", "bugs", "work item", "jira", "ticket"],
+    keywords: [
+      "issue",
+      "issues",
+      "bug",
+      "bugs",
+      "work item",
+      "jira",
+      "ticket",
+      "gitea",
+      "forgejo",
+      "codeberg",
+    ],
   },
 ] as const satisfies ReadonlyArray<AppPlaceSpec>;
 

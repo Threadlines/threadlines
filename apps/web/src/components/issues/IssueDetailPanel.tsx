@@ -226,12 +226,12 @@ export function IssueDetailPanel({
   }
 
   const tone = issueBadgeTone(detail.state, detail.stateReason, detail.hostState);
-  const hostName = issueHostName(detail.provider);
+  const hostName = issueHostName(detail.provider, detail.host);
   const defaultHost = defaultSourceControlHost(detail.provider);
   const isJira = detail.provider === "jira";
   const containerLabel = isJira
     ? detail.host
-    : defaultHost && detail.host.toLowerCase() !== defaultHost.toLowerCase()
+    : !defaultHost || detail.host.toLowerCase() !== defaultHost.toLowerCase()
       ? `${detail.host}/${detail.container}`
       : detail.container;
   const issueKey = formatIssueDisplayKey(detail);

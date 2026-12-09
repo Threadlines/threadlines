@@ -470,6 +470,7 @@ export function IssuesView({
   const isNarrowed = query.trim().length > 0 || issueFilterChips(filters).length > 0;
   const jiraEnvironment =
     snapshot.environments.find((environment) => environment.supportsJira) ?? null;
+  const supportsGitea = snapshot.environments.some((environment) => environment.supportsGitea);
   const readyHosts = snapshot.hosts.filter((host) => host.status === "ready");
   const authIssueHosts = snapshot.hosts.filter(
     (host) => host.status === "unauthenticated" || host.status === "missing-tool",
@@ -514,9 +515,13 @@ export function IssuesView({
           <EmptyHeader>
             <EmptyTitle>Sign in to a source control tool</EmptyTitle>
             <EmptyDescription>
-              {jiraEnvironment
-                ? "Threadlines reads issues from GitHub (gh), GitLab (glab), and Azure DevOps (az) on the server, and from Jira Cloud sites you connect."
-                : "Threadlines reads issues from GitHub (gh), GitLab (glab), and Azure DevOps (az) on the server."}
+              {supportsGitea
+                ? jiraEnvironment
+                  ? "Threadlines reads issues from GitHub (gh), GitLab (glab), Azure DevOps (az), and Gitea, Forgejo, or Codeberg on the server, and from Jira Cloud sites you connect."
+                  : "Threadlines reads issues from GitHub (gh), GitLab (glab), Azure DevOps (az), and Gitea, Forgejo, or Codeberg on the server."
+                : jiraEnvironment
+                  ? "Threadlines reads issues from GitHub (gh), GitLab (glab), and Azure DevOps (az) on the server, and from Jira Cloud sites you connect."
+                  : "Threadlines reads issues from GitHub (gh), GitLab (glab), and Azure DevOps (az) on the server."}
             </EmptyDescription>
           </EmptyHeader>
           <EmptyContent className="flex-row flex-wrap justify-center gap-2">
@@ -979,7 +984,7 @@ function IssueRow({
   readonly onStartThread: (entry: IssueEntry) => void;
 }) {
   const tone = issueBadgeTone(entry.state, entry.stateReason, entry.hostState);
-  const openOnHostLabel = `Open on ${issueHostName(entry.provider)}`;
+  const openOnHostLabel = `Open on ${issueHostName(entry.provider, entry.host)}`;
   const startThreadLabel =
     entry.inWorkspace || entry.repositories.length === 0
       ? "Start thread"
@@ -987,7 +992,9 @@ function IssueRow({
   const issueKey = formatIssueDisplayKey(entry);
   const defaultHost = defaultSourceControlHost(entry.provider);
   const containerLabel =
-    showHost && defaultHost && entry.host.toLowerCase() !== defaultHost.toLowerCase()
+    showHost &&
+    entry.provider !== "jira" &&
+    (!defaultHost || entry.host.toLowerCase() !== defaultHost.toLowerCase())
       ? `${entry.host}/${entry.container}`
       : entry.container;
 

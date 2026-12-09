@@ -93,6 +93,7 @@ export const makeServerEnvironment = Effect.fn("makeServerEnvironment")(function
       issues: true,
       issuesSeenSync: true,
       issuesJira: true,
+      issuesGitea: true,
       browserApprovalWait: true,
       browserClientHosts: true,
       browserLoopbackTunnel: true,

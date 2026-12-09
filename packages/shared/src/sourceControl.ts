@@ -455,14 +455,40 @@ function isGiteaOrForgejoHost(host: string): boolean {
   return host === "codeberg.org" || host.includes("gitea") || host.includes("forgejo");
 }
 
-function giteaDisplayNameForHost(hostname: string): string {
-  if (hostname === "codeberg.org") {
+export function giteaDisplayNameForHost(hostname: string): string {
+  const lower = hostname.trim().toLowerCase();
+  const bareHost = parseHostName(lower);
+  if (bareHost === "codeberg.org") {
     return "Codeberg";
   }
-  if (hostname.includes("forgejo")) {
+  if (bareHost.includes("forgejo")) {
     return "Forgejo";
   }
   return "Gitea";
+}
+
+/**
+ * Display name for "Open on …" links pointing at a Gitea/Forgejo/Codeberg host:
+ * recognizes Codeberg, Forgejo, and Gitea hostnames, and falls back to the
+ * custom host authority itself so a self-hosted Forgejo server at
+ * `git.example.com:8443` is not mislabeled as "Gitea".
+ */
+export function giteaHostOpenLabel(host: string | null | undefined): string {
+  const trimmed = host?.trim() ?? "";
+  if (trimmed.length === 0) {
+    return "Gitea";
+  }
+  const bareHost = parseHostName(trimmed.toLowerCase());
+  if (bareHost === "codeberg.org") {
+    return "Codeberg";
+  }
+  if (bareHost.includes("forgejo")) {
+    return "Forgejo";
+  }
+  if (bareHost.includes("gitea")) {
+    return "Gitea";
+  }
+  return trimmed;
 }
 
 export function detectSourceControlProviderFromRemoteUrl(

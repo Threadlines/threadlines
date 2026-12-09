@@ -19,6 +19,8 @@ import {
   findGitLabMergeRequestUrls,
   findPullRequestUrls,
   getChangeRequestTerminologyForKind,
+  giteaDisplayNameForHost,
+  giteaHostOpenLabel,
   hasConfirmedPullRequestWriteAccess,
   isGitHubCloudHost,
   isValidAzureDevOpsAccountUsername,
@@ -929,5 +931,17 @@ describe("Gitea, Forgejo, and Codeberg support", () => {
     expect(isValidAzureDevOpsAccountUsername("--all")).toBe(false);
     expect(isValidAzureDevOpsAccountUsername("alice@contoso.com & calc")).toBe(false);
     expect(isValidAzureDevOpsAccountUsername("alice%PATH%@contoso.com")).toBe(false);
+  });
+
+  it("formats Gitea, Forgejo, Codeberg, and custom-host display labels", () => {
+    expect(giteaDisplayNameForHost("codeberg.org")).toBe("Codeberg");
+    expect(giteaDisplayNameForHost("forgejo.company.internal:8443")).toBe("Forgejo");
+    expect(giteaDisplayNameForHost("git.corp.internal:8443")).toBe("Gitea");
+
+    expect(giteaHostOpenLabel("codeberg.org")).toBe("Codeberg");
+    expect(giteaHostOpenLabel("forgejo.company.internal:8443")).toBe("Forgejo");
+    expect(giteaHostOpenLabel("gitea.company.internal")).toBe("Gitea");
+    expect(giteaHostOpenLabel("git.corp.internal:8443")).toBe("git.corp.internal:8443");
+    expect(giteaHostOpenLabel(null)).toBe("Gitea");
   });
 });

@@ -1682,6 +1682,7 @@ const makeCoreRpcLayer = (
       const bitbucketApi = yield* BitbucketApi.BitbucketApi;
       const giteaApi = yield* GiteaApi.GiteaApi;
       const sourceControlAuthEvents = yield* Effect.serviceOption(SourceControlAuthEvents);
+      const issueService = yield* Effect.serviceOption(IssueService);
       const sourceControlProviderRegistry = yield* Effect.serviceOption(
         SourceControlProviderRegistry.SourceControlProviderRegistry,
       );
@@ -1697,6 +1698,9 @@ const makeCoreRpcLayer = (
         } else {
           if (pullRequests.invalidateAuthCaches) {
             yield* pullRequests.invalidateAuthCaches;
+          }
+          if (Option.isSome(issueService)) {
+            yield* issueService.value.invalidateAuthCaches;
           }
           if (repositoryIdentityResolver.invalidateAuthCache) {
             yield* repositoryIdentityResolver.invalidateAuthCache;
