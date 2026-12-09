@@ -22,6 +22,7 @@ import type { PlanTaskBadgeState } from "../../planPanelState";
 import { proposedPlanTitle } from "../../proposedPlan";
 import { formatSpanDurationLabel, formatWorkingDurationLabel } from "../../timestampFormat";
 import { useRelativeTimeTick } from "../../hooks/useRelativeTimeTick";
+import { useWindowDragPress } from "../../hooks/useWindowDragPress";
 import {
   type ActivePlanState,
   type ActivePlanStep,
@@ -948,6 +949,10 @@ export const ThreadActivityPopover = memo(function ThreadActivityPopover({
     backgroundRuns,
     workflowRunCount: workflowRuns.length,
   });
+  const dragPress = useWindowDragPress({
+    enabled: triggerState !== null,
+    onDragStart: () => setPopoverOpen(false),
+  });
 
   if (!triggerState) {
     return null;
@@ -979,6 +984,7 @@ export const ThreadActivityPopover = memo(function ThreadActivityPopover({
             <PopoverTrigger
               render={
                 <Button
+                  {...(dragPress ?? {})}
                   type="button"
                   variant="ghost"
                   size="xs"

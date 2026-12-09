@@ -27,6 +27,7 @@ import {
   primaryProjectScript,
 } from "~/projectScripts";
 import { shortcutLabelForCommand } from "~/keybindings";
+import { useWindowDragPress } from "~/hooks/useWindowDragPress";
 import {
   AlertDialog,
   AlertDialogClose,
@@ -123,6 +124,9 @@ export default function ProjectScriptsControl({
     }
     return primaryProjectScript(scripts);
   }, [preferredScriptId, scripts]);
+  const hasPrimaryScript = primaryScript !== null;
+  const runDragPress = useWindowDragPress({ enabled: hasPrimaryScript });
+  const addDragPress = useWindowDragPress({ enabled: !hasPrimaryScript });
   const isEditing = editingScriptId !== null;
   const dropdownItemClassName =
     "data-highlighted:bg-transparent data-highlighted:text-foreground hover:bg-accent hover:text-accent-foreground focus-visible:bg-accent focus-visible:text-accent-foreground data-highlighted:hover:bg-accent data-highlighted:hover:text-accent-foreground data-highlighted:focus-visible:bg-accent data-highlighted:focus-visible:text-accent-foreground";
@@ -221,6 +225,7 @@ export default function ProjectScriptsControl({
         // each with its own hover, rather than a joined, bordered pair.
         <div role="group" aria-label="Project scripts" className="flex shrink-0 items-center">
           <Button
+            {...(runDragPress ?? {})}
             aria-label={`Run ${primaryScript.name}`}
             size="xs"
             variant="ghost"
@@ -299,6 +304,7 @@ export default function ProjectScriptsControl({
         </div>
       ) : (
         <Button
+          {...(addDragPress ?? {})}
           size="xs"
           variant="ghost"
           className="text-muted-foreground hover:text-foreground"

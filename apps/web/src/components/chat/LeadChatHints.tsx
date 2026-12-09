@@ -35,14 +35,26 @@ function useThreadProject(threadRef: ScopedThreadRef) {
  */
 export function LeadChatCard({
   threadRef,
+  open: controlledOpen,
+  onOpenChange,
   renderTrigger,
 }: {
   threadRef: ScopedThreadRef;
+  open?: boolean | undefined;
+  onOpenChange?: ((open: boolean) => void) | undefined;
   renderTrigger: (showCard: () => void) => ReactElement;
 }) {
-  const [open, setOpen] = useState(false);
+  const [uncontrolledOpen, setUncontrolledOpen] = useState(false);
+  const open = controlledOpen ?? uncontrolledOpen;
+  const setOpen = useCallback(
+    (next: boolean) => {
+      if (controlledOpen === undefined) setUncontrolledOpen(next);
+      onOpenChange?.(next);
+    },
+    [controlledOpen, onOpenChange],
+  );
   const projectId = useThreadProject(threadRef);
-  const showCard = useCallback(() => setOpen(true), []);
+  const showCard = useCallback(() => setOpen(true), [setOpen]);
   const navigate = useNavigate();
   // The lead's project's brief, where its computer keeps one.
   const projectCwd = useStore((state) =>
