@@ -5008,6 +5008,24 @@ export const makeTerminalManagerWithOptions = Effect.fn("makeTerminalManagerWith
           ),
         ),
       ),
+      listActiveSessions: readManagerState.pipe(
+        Effect.map((state) =>
+          [...state.sessions.values()].flatMap((session) =>
+            session.status === "starting" || session.status === "running"
+              ? [
+                  {
+                    threadId: session.threadId,
+                    terminalId: session.terminalId,
+                    cwd: session.cwd,
+                    worktreePath: session.worktreePath,
+                    status: session.status,
+                    pid: session.pid,
+                  },
+                ]
+              : [],
+          ),
+        ),
+      ),
       subscribeCommandRuns: (listener) =>
         Effect.sync(() => {
           commandRunListeners.add(listener);

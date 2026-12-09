@@ -16,6 +16,7 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from "react";
 import { useShallow } from "zustand/react/shallow";
@@ -56,9 +57,16 @@ import {
   resolveEffectiveSourceControlSettings,
 } from "@threadlines/shared/serverSettings";
 import {
+  formatWorktreeAutoCleanupDaysLabel,
+  formatWorktreeAutoCleanupSummaryPhrase,
+  resolveWorktreeAutoCleanupPreviewDays,
+} from "@threadlines/shared/worktreeAutoCleanup";
+import { isWorkspacePathAtOrInside } from "@threadlines/shared/worktreeUsage";
+import {
   AGENT_GIT_SCOPES,
   ProviderInstanceId,
   type AgentGitScope,
+  type AutoCleanupUnusedWorktreesDays,
   type EnvironmentId,
   type GitDiscoveryDetails,
   type ModelSelection,
@@ -77,9 +85,15 @@ import {
   type SourceControlProviderDiscoveryItem,
   type VcsDriverKind,
   type VcsDiscoveryItem,
+  type VcsPreviewWorktreeCleanupResult,
+  type VcsRunWorktreeCleanupResult,
+  type VcsWorktreeCleanupCandidate,
   type WorktreeSubmodulesMode,
 } from "@threadlines/contracts";
 import {
+  AUTO_CLEANUP_UNUSED_WORKTREES_DAY_OPTIONS,
+  DEFAULT_AUTO_CLEANUP_UNUSED_WORKTREES_DAYS,
+  DEFAULT_AUTO_CLEANUP_UNUSED_WORKTREES_DELETE_BRANCH,
   DEFAULT_PULL_REQUEST_AUTO_FIX_MAX_ROUNDS,
   DEFAULT_UNIFIED_SETTINGS,
   PULL_REQUEST_AUTO_FIX_MAX_ROUNDS_MAX,
@@ -88,6 +102,8 @@ import {
 } from "@threadlines/contracts/settings";
 
 import { placeIdFromArrivalHash } from "../../appPlaceLinks";
+import { useComposerDraftStore } from "../../composerDraftStore";
+import { readEnvironmentApi } from "../../environmentApi";
 import { usePrimaryEnvironmentDescriptor } from "../../environments/primary";
 import { usePrimaryEnvironmentId } from "../../environments/primary/context";
 import { useSavedEnvironmentRuntimeStore } from "../../environments/runtime";
@@ -109,8 +125,10 @@ import {
   useStore,
 } from "../../store";
 import { cn } from "../../lib/utils";
+import { gitQueryKeys } from "../../lib/gitReactQuery";
 import { evictIssueQueriesForEnvironment } from "../../lib/issuesReactQuery";
 import { evictPullRequestQueriesForEnvironment } from "../../lib/pullRequestsReactQuery";
+import { describeWorktreeRemovalError, formatWorktreePathForDisplay } from "../../worktreeCleanup";
 import {
   clearBitbucketCredentials,
   refreshSourceControlDiscovery,
@@ -123,6 +141,15 @@ import {
 } from "../../lib/sourceControlDiscoveryState";
 import { ProjectFavicon } from "../ProjectFavicon";
 import { sortScopedProjectsByActivity } from "../Sidebar.logic";
+import {
+  AlertDialog,
+  AlertDialogClose,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogPopup,
+  AlertDialogTitle,
+} from "../ui/alert-dialog";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { DraftInput } from "../ui/draft-input";
@@ -1719,6 +1746,8 @@ const COMPUTER_ONLY_SOURCE_CONTROL_PLACES = new Set<string>([
   "sourceControl.fetchPrune",
   "sourceControl.remoteProtocol",
   "sourceControl.worktreesDirectory",
+  "sourceControl.autoCleanupWorktrees",
+  "sourceControl.autoCleanupWorktreesDeleteBranch",
   "sourceControl.providers",
   "sourceControl.issueTrackers",
 ]);
@@ -2388,6 +2417,513 @@ export function WorktreesDirectoryRow() {
   );
 }
 
+function formatWorktreeCount(count: number): string {
+  return count === 1 ? "1 worktree" : `${count} worktrees`;
+}
+
+function formatBranchCount(count: number): string {
+  return count === 1 ? "1 merged branch" : `${count} merged branches`;
+}
+
+function groupWorktreeCleanupCandidatesByProject(
+  candidates: ReadonlyArray<VcsWorktreeCleanupCandidate>,
+): ReadonlyArray<{
+  readonly projectId: string;
+  readonly projectTitle: string;
+  readonly candidates: ReadonlyArray<VcsWorktreeCleanupCandidate>;
+}> {
+  const groups = new Map<
+    string,
+    {
+      readonly projectId: string;
+      readonly projectTitle: string;
+      readonly candidates: VcsWorktreeCleanupCandidate[];
+    }
+  >();
+  for (const candidate of candidates) {
+    const existing = groups.get(candidate.projectId);
+    if (existing) {
+      existing.candidates.push(candidate);
+    } else {
+      groups.set(candidate.projectId, {
+        projectId: candidate.projectId,
+        projectTitle: candidate.projectTitle,
+        candidates: [candidate],
+      });
+    }
+  }
+  return [...groups.values()];
+}
+
+export function AutoCleanupWorktreesRow() {
+  const { settings, environmentId, isConfigReady, updateSettings } =
+    useScopedSourceControlServerSettings();
+  const primaryEnvironmentId = usePrimaryEnvironmentId();
+  const queryClient = useQueryClient();
+  const resolvedEnvironmentId = environmentId ?? primaryEnvironmentId;
+  const autoCleanupDays = settings.autoCleanupUnusedWorktreesDays;
+  const deleteBranch = settings.autoCleanupUnusedWorktreesDeleteBranch;
+  const previewDays = resolveWorktreeAutoCleanupPreviewDays(autoCleanupDays);
+
+  const draftThreadsByThreadKey = useComposerDraftStore((state) => state.draftThreadsByThreadKey);
+  const draftWorktreePaths = useMemo(() => {
+    if (!resolvedEnvironmentId) return [] as string[];
+    const paths: string[] = [];
+    for (const draft of Object.values(draftThreadsByThreadKey)) {
+      if (
+        draft.environmentId === resolvedEnvironmentId &&
+        !draft.promotedTo &&
+        draft.worktreePath
+      ) {
+        paths.push(draft.worktreePath);
+      }
+    }
+    return paths;
+  }, [draftThreadsByThreadKey, resolvedEnvironmentId]);
+
+  const scopeKey = `${resolvedEnvironmentId ?? "none"}:${autoCleanupDays}:${deleteBranch ? "1" : "0"}`;
+  const requestIdRef = useRef(0);
+  const [cleanupState, setCleanupState] = useState<{
+    readonly scopeKey: string;
+    readonly requestId: number;
+    readonly isPreviewing: boolean;
+    readonly previewResult: VcsPreviewWorktreeCleanupResult | null;
+    readonly previewError: string | null;
+    readonly confirmOpen: boolean;
+    readonly isRunning: boolean;
+    readonly runResult: VcsRunWorktreeCleanupResult | null;
+    readonly runError: string | null;
+  } | null>(null);
+
+  const activeState = cleanupState?.scopeKey === scopeKey ? cleanupState : null;
+  const isPreviewing = activeState?.isPreviewing ?? false;
+  const previewResult = activeState?.previewResult ?? null;
+  const previewError = activeState?.previewError ?? null;
+  const confirmOpen = activeState?.confirmOpen ?? false;
+  const isRunning = activeState?.isRunning ?? false;
+  const runResult = activeState?.runResult ?? null;
+  const runError = activeState?.runError ?? null;
+
+  const visibleCandidates = useMemo(() => {
+    if (!previewResult) return [] as ReadonlyArray<VcsWorktreeCleanupCandidate>;
+    if (draftWorktreePaths.length === 0) return previewResult.candidates;
+    return previewResult.candidates.filter(
+      (candidate) =>
+        !draftWorktreePaths.some((draftPath) =>
+          isWorkspacePathAtOrInside(draftPath, candidate.path),
+        ),
+    );
+  }, [draftWorktreePaths, previewResult]);
+
+  const groupedCandidates = useMemo(
+    () => groupWorktreeCleanupCandidatesByProject(visibleCandidates),
+    [visibleCandidates],
+  );
+
+  const handleDaysChange = (nextValue: string | null) => {
+    if (nextValue === null || !isConfigReady) return;
+    const parsed = Number(nextValue);
+    if (
+      !AUTO_CLEANUP_UNUSED_WORKTREES_DAY_OPTIONS.includes(parsed as AutoCleanupUnusedWorktreesDays)
+    ) {
+      return;
+    }
+    updateSettings({
+      autoCleanupUnusedWorktreesDays: parsed as AutoCleanupUnusedWorktreesDays,
+    });
+  };
+
+  const handlePreview = async () => {
+    if (!isConfigReady || !resolvedEnvironmentId || isPreviewing || isRunning) {
+      return;
+    }
+    const api = readEnvironmentApi(resolvedEnvironmentId);
+    const requestId = requestIdRef.current + 1;
+    requestIdRef.current = requestId;
+    const requestScopeKey = scopeKey;
+    if (!api) {
+      setCleanupState({
+        scopeKey: requestScopeKey,
+        requestId,
+        isPreviewing: false,
+        previewResult: null,
+        previewError: "Computer connection is not ready.",
+        confirmOpen: false,
+        isRunning: false,
+        runResult: null,
+        runError: null,
+      });
+      return;
+    }
+    setCleanupState({
+      scopeKey: requestScopeKey,
+      requestId,
+      isPreviewing: true,
+      previewResult: null,
+      previewError: null,
+      confirmOpen: false,
+      isRunning: false,
+      runResult: null,
+      runError: null,
+    });
+    try {
+      const result = await api.vcs.previewWorktreeCleanup({
+        olderThanDays: previewDays,
+        deleteBranch,
+        ...(draftWorktreePaths.length > 0 ? { excludePaths: draftWorktreePaths } : {}),
+      });
+      setCleanupState((current) =>
+        current?.requestId === requestId && current.scopeKey === requestScopeKey
+          ? {
+              ...current,
+              isPreviewing: false,
+              previewResult: result,
+              previewError: null,
+            }
+          : current,
+      );
+    } catch (error) {
+      setCleanupState((current) =>
+        current?.requestId === requestId && current.scopeKey === requestScopeKey
+          ? {
+              ...current,
+              isPreviewing: false,
+              previewResult: null,
+              previewError:
+                error instanceof Error ? error.message : "Could not scan unused worktrees.",
+            }
+          : current,
+      );
+    }
+  };
+
+  const setConfirmOpen = (open: boolean) => {
+    setCleanupState((current) =>
+      current?.scopeKey === scopeKey ? { ...current, confirmOpen: open } : current,
+    );
+  };
+
+  const handleConfirmCleanup = async () => {
+    if (!isConfigReady || !resolvedEnvironmentId || isRunning || visibleCandidates.length === 0) {
+      return;
+    }
+    const api = readEnvironmentApi(resolvedEnvironmentId);
+    const requestId = requestIdRef.current + 1;
+    requestIdRef.current = requestId;
+    const requestScopeKey = scopeKey;
+    if (!api) {
+      setCleanupState({
+        scopeKey: requestScopeKey,
+        requestId,
+        isPreviewing: false,
+        previewResult: null,
+        previewError: null,
+        confirmOpen: false,
+        isRunning: false,
+        runResult: null,
+        runError: "Computer connection is not ready.",
+      });
+      return;
+    }
+    const targetPaths = visibleCandidates.map((candidate) => candidate.path);
+    const targetDays = previewResult?.olderThanDays ?? previewDays;
+    setCleanupState((current) => ({
+      scopeKey: requestScopeKey,
+      requestId,
+      isPreviewing: false,
+      previewResult: current?.scopeKey === requestScopeKey ? current.previewResult : null,
+      previewError: null,
+      confirmOpen: true,
+      isRunning: true,
+      runResult: null,
+      runError: null,
+    }));
+    try {
+      const result = await api.vcs.runWorktreeCleanup({
+        olderThanDays: targetDays,
+        deleteBranch,
+        paths: targetPaths,
+        ...(draftWorktreePaths.length > 0 ? { excludePaths: draftWorktreePaths } : {}),
+      });
+      setCleanupState((current) =>
+        current?.requestId === requestId && current.scopeKey === requestScopeKey
+          ? {
+              ...current,
+              confirmOpen: false,
+              isRunning: false,
+              previewResult: null,
+              runResult: result,
+              runError: null,
+            }
+          : current,
+      );
+      void queryClient.invalidateQueries({ queryKey: gitQueryKeys.all });
+    } catch (error) {
+      setCleanupState((current) =>
+        current?.requestId === requestId && current.scopeKey === requestScopeKey
+          ? {
+              ...current,
+              confirmOpen: false,
+              isRunning: false,
+              runError: describeWorktreeRemovalError(error),
+            }
+          : current,
+      );
+    }
+  };
+
+  const branchesToDeleteCount = visibleCandidates.filter(
+    (candidate) => candidate.willDeleteBranch,
+  ).length;
+  const visibleGroups = groupedCandidates.slice(0, 5);
+  const remainingGroupCount = groupedCandidates.length - visibleGroups.length;
+  const showInlineDetails =
+    previewError !== null || previewResult !== null || runError !== null || runResult !== null;
+
+  return (
+    <>
+      <SettingsRow
+        place="sourceControl.autoCleanupWorktrees"
+        status={
+          previewError ? (
+            <span className="text-destructive-foreground">{previewError}</span>
+          ) : runError ? (
+            <span className="text-destructive-foreground">{runError}</span>
+          ) : null
+        }
+        resetAction={
+          isConfigReady && autoCleanupDays !== DEFAULT_AUTO_CLEANUP_UNUSED_WORKTREES_DAYS ? (
+            <SettingResetButton
+              label="clean up unused worktrees"
+              onClick={() =>
+                updateSettings({
+                  autoCleanupUnusedWorktreesDays: DEFAULT_AUTO_CLEANUP_UNUSED_WORKTREES_DAYS,
+                })
+              }
+            />
+          ) : null
+        }
+        control={
+          <div className="flex w-full items-center gap-2 sm:w-auto">
+            <Select
+              value={String(autoCleanupDays)}
+              onValueChange={handleDaysChange}
+              disabled={!isConfigReady}
+            >
+              <SelectTrigger className="w-full sm:w-36" aria-label="Clean up unused worktrees">
+                <SelectValue>{formatWorktreeAutoCleanupDaysLabel(autoCleanupDays)}</SelectValue>
+              </SelectTrigger>
+              <SelectPopup align="end" alignItemWithTrigger={false}>
+                {AUTO_CLEANUP_UNUSED_WORKTREES_DAY_OPTIONS.map((days) => (
+                  <SelectItem key={days} value={String(days)}>
+                    {formatWorktreeAutoCleanupDaysLabel(days)}
+                  </SelectItem>
+                ))}
+              </SelectPopup>
+            </Select>
+            <Button
+              type="button"
+              variant="outline"
+              disabled={!isConfigReady || !resolvedEnvironmentId || isPreviewing || isRunning}
+              onClick={() => {
+                void handlePreview();
+              }}
+            >
+              {isPreviewing ? "Scanning..." : "Preview"}
+            </Button>
+          </div>
+        }
+      >
+        {showInlineDetails ? (
+          <div className="mt-3 border-t border-group-divider py-2.5 text-xs">
+            {previewResult !== null ? (
+              <div className="grid gap-2">
+                {autoCleanupDays === 0 ? (
+                  <p className="text-muted-foreground">
+                    Previewing unused worktrees with no commits, edits, or creation activity for{" "}
+                    {formatWorktreeAutoCleanupSummaryPhrase(previewResult.olderThanDays)} (automatic
+                    cleanup is off).
+                  </p>
+                ) : null}
+                {visibleCandidates.length === 0 ? (
+                  <p className="text-muted-foreground">
+                    No safe unused worktrees have been inactive for{" "}
+                    {formatWorktreeAutoCleanupSummaryPhrase(previewResult.olderThanDays)}.
+                    {previewResult.keptUnusedCount > 0
+                      ? ` ${formatWorktreeCount(previewResult.keptUnusedCount)} with uncommitted, ignored, unmerged, locked, or recent changes ${previewResult.keptUnusedCount === 1 ? "was" : "were"} left for manual cleanup.`
+                      : ""}
+                  </p>
+                ) : (
+                  <>
+                    <div className="grid gap-1.5">
+                      {visibleGroups.map((group) => (
+                        <div
+                          key={group.projectId}
+                          className="flex min-w-0 items-baseline justify-between gap-3"
+                        >
+                          <div className="min-w-0">
+                            <span className="truncate font-medium text-foreground">
+                              {group.projectTitle}
+                            </span>
+                            <span className="ms-2 truncate font-mono text-[11px] text-muted-foreground">
+                              {group.candidates
+                                .slice(0, 3)
+                                .map(
+                                  (candidate) =>
+                                    `${formatWorktreePathForDisplay(candidate.path)} (${candidate.refName})`,
+                                )
+                                .join(", ")}
+                              {group.candidates.length > 3
+                                ? ` +${group.candidates.length - 3} more`
+                                : ""}
+                            </span>
+                          </div>
+                          <span className="shrink-0 font-mono text-[11px] text-muted-foreground tabular-nums">
+                            {formatWorktreeCount(group.candidates.length)}
+                          </span>
+                        </div>
+                      ))}
+                      {remainingGroupCount > 0 ? (
+                        <div className="text-muted-foreground">
+                          {remainingGroupCount} more{" "}
+                          {remainingGroupCount === 1 ? "project has" : "projects have"} eligible
+                          worktrees.
+                        </div>
+                      ) : null}
+                    </div>
+                    {previewResult.keptUnusedCount > 0 ? (
+                      <p className="text-muted-foreground">
+                        {formatWorktreeCount(previewResult.keptUnusedCount)} with uncommitted,
+                        ignored, unmerged, locked, or recent changes{" "}
+                        {previewResult.keptUnusedCount === 1 ? "is" : "are"} left for manual
+                        cleanup.
+                      </p>
+                    ) : null}
+                    <div className="flex items-center justify-end pt-1">
+                      <Button
+                        type="button"
+                        variant="destructive-outline"
+                        disabled={!isConfigReady || isRunning}
+                        onClick={() => setConfirmOpen(true)}
+                      >
+                        Clean up {formatWorktreeCount(visibleCandidates.length)}...
+                      </Button>
+                    </div>
+                  </>
+                )}
+              </div>
+            ) : null}
+            {runResult !== null ? (
+              <div className="grid gap-1.5">
+                <p className="text-muted-foreground">
+                  Removed {formatWorktreeCount(runResult.removedCount)}
+                  {runResult.deletedBranchCount > 0
+                    ? ` and deleted ${formatBranchCount(runResult.deletedBranchCount)}`
+                    : ""}
+                  .
+                </p>
+                {runResult.skipped.length > 0 ? (
+                  <div className="grid gap-1 text-muted-foreground">
+                    {runResult.skipped.map((item) => (
+                      <div key={`skip:${item.path}`} className="truncate">
+                        Skipped {formatWorktreePathForDisplay(item.path)}: {item.reason}
+                      </div>
+                    ))}
+                  </div>
+                ) : null}
+                {runResult.failed.length > 0 ? (
+                  <div className="grid gap-1 text-destructive-foreground">
+                    {runResult.failed.map((item) => (
+                      <div key={`fail:${item.path}`} className="truncate">
+                        {formatWorktreePathForDisplay(item.path)}:{" "}
+                        {describeWorktreeRemovalError(new Error(item.reason))}
+                      </div>
+                    ))}
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+      </SettingsRow>
+      <AlertDialog
+        open={confirmOpen}
+        onOpenChange={(open) => {
+          if (!open && !isRunning) setConfirmOpen(false);
+        }}
+      >
+        <AlertDialogPopup>
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              Clean up {formatWorktreeCount(visibleCandidates.length)}?
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              This removes {formatWorktreeCount(visibleCandidates.length)} across{" "}
+              {groupedCandidates
+                .slice(0, 4)
+                .map((group) => group.projectTitle)
+                .join(", ")}
+              {groupedCandidates.length > 4 ? ` and ${groupedCandidates.length - 4} more` : ""}.{" "}
+              {branchesToDeleteCount > 0
+                ? `${formatBranchCount(branchesToDeleteCount)} will also be deleted.`
+                : "Local branches will be kept."}{" "}
+              Each worktree is verified again right before removal and skipped if anything changed.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogClose render={<Button variant="outline" disabled={isRunning} />}>
+              Cancel
+            </AlertDialogClose>
+            <Button
+              type="button"
+              variant="destructive"
+              disabled={isRunning}
+              onClick={() => {
+                void handleConfirmCleanup();
+              }}
+            >
+              {isRunning ? "Cleaning up..." : "Clean up"}
+            </Button>
+          </AlertDialogFooter>
+        </AlertDialogPopup>
+      </AlertDialog>
+    </>
+  );
+}
+
+export function AutoCleanupWorktreesDeleteBranchRow() {
+  const { settings, isConfigReady, updateSettings } = useScopedSourceControlServerSettings();
+  const deleteBranch = settings.autoCleanupUnusedWorktreesDeleteBranch;
+  return (
+    <SettingsRow
+      place="sourceControl.autoCleanupWorktreesDeleteBranch"
+      resetAction={
+        isConfigReady && deleteBranch !== DEFAULT_AUTO_CLEANUP_UNUSED_WORKTREES_DELETE_BRANCH ? (
+          <SettingResetButton
+            label="delete merged branches during cleanup"
+            onClick={() =>
+              updateSettings({
+                autoCleanupUnusedWorktreesDeleteBranch:
+                  DEFAULT_AUTO_CLEANUP_UNUSED_WORKTREES_DELETE_BRANCH,
+              })
+            }
+          />
+        ) : null
+      }
+      control={
+        <Switch
+          checked={deleteBranch}
+          disabled={!isConfigReady}
+          onCheckedChange={(checked) =>
+            updateSettings({ autoCleanupUnusedWorktreesDeleteBranch: Boolean(checked) })
+          }
+          aria-label="Delete merged branches during cleanup"
+        />
+      }
+    />
+  );
+}
+
 function CommitsAndBranchesSection({
   description,
   projectId = null,
@@ -2406,12 +2942,30 @@ function CommitsAndBranchesSection({
       <WorktreeSubmodulesRow projectId={projectId} />
       {projectId === null ? (
         isPrimaryBackend ? (
-          <ShownPlace place="sourceControl.worktreesDirectory">
-            <WorktreesDirectoryRow />
-          </ShownPlace>
-        ) : descriptor?.capabilities.customWorktreesDirectory === true ? (
-          <WorktreesDirectoryRow />
-        ) : null
+          <>
+            <ShownPlace place="sourceControl.worktreesDirectory">
+              <WorktreesDirectoryRow />
+            </ShownPlace>
+            <ShownPlace place="sourceControl.autoCleanupWorktrees">
+              <AutoCleanupWorktreesRow />
+            </ShownPlace>
+            <ShownPlace place="sourceControl.autoCleanupWorktreesDeleteBranch">
+              <AutoCleanupWorktreesDeleteBranchRow />
+            </ShownPlace>
+          </>
+        ) : (
+          <>
+            {descriptor?.capabilities.customWorktreesDirectory === true ? (
+              <WorktreesDirectoryRow />
+            ) : null}
+            {descriptor?.capabilities.automaticWorktreeCleanup === true ? (
+              <>
+                <AutoCleanupWorktreesRow />
+                <AutoCleanupWorktreesDeleteBranchRow />
+              </>
+            ) : null}
+          </>
+        )
       ) : null}
     </SettingsSection>
   );

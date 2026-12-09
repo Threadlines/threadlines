@@ -84,7 +84,11 @@ import type { ProviderAdapterShape } from "../Services/ProviderAdapter.ts";
 import { ThreadSessionAdmission } from "../Services/ThreadSessionAdmission.ts";
 import { ProjectInstructions } from "../Services/ProjectInstructions.ts";
 import { ProviderAdapterRegistry } from "../Services/ProviderAdapterRegistry.ts";
-import { ProviderService, type ProviderServiceShape } from "../Services/ProviderService.ts";
+import {
+  type ProviderListedProcess,
+  ProviderService,
+  type ProviderServiceShape,
+} from "../Services/ProviderService.ts";
 import {
   ProviderSessionDirectory,
   type ProviderRuntimeBinding,
@@ -5692,6 +5696,28 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
         ),
       ),
       Effect.map((lists) => lists.flat()),
+    ),
+    listAgentProcessesStrict: getAdapterEntries.pipe(
+      Effect.flatMap((entries) =>
+        Effect.forEach(entries, ([, adapter]) =>
+          Effect.suspend(() => adapter.listProcesses?.() ?? Effect.succeed([])).pipe(
+            Effect.map((owners) => ({
+              complete: true,
+              processes: owners.map((owner) => ({ ...owner, provider: adapter.provider })),
+            })),
+            Effect.catchCause(() =>
+              Effect.succeed({
+                complete: false,
+                processes: [] as ReadonlyArray<ProviderListedProcess>,
+              }),
+            ),
+          ),
+        ),
+      ),
+      Effect.map((results) => ({
+        complete: results.every((entry) => entry.complete),
+        processes: results.flatMap((entry) => entry.processes),
+      })),
     ),
     // Each access creates a fresh PubSub subscription so that multiple
     // consumers (ProviderRuntimeIngestion, CheckpointReactor, etc.) each

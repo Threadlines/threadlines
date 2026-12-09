@@ -345,6 +345,10 @@ import {
   VcsPullResult,
   VcsRemoveWorktreeInput,
   VcsListWorktreeSnapshotsInput,
+  VcsPreviewWorktreeCleanupInput,
+  VcsPreviewWorktreeCleanupResult,
+  VcsRunWorktreeCleanupInput,
+  VcsRunWorktreeCleanupResult,
   VcsListWorktreeSnapshotsResult,
   VcsRestoreWorktreeSnapshotInput,
   VcsRestoreWorktreeSnapshotResult,
@@ -712,6 +716,8 @@ export const WS_METHODS = {
   vcsCreateWorktree: "vcs.createWorktree",
   vcsListWorktrees: "vcs.listWorktrees",
   vcsRemoveWorktree: "vcs.removeWorktree",
+  vcsPreviewWorktreeCleanup: "vcs.previewWorktreeCleanup",
+  vcsRunWorktreeCleanup: "vcs.runWorktreeCleanup",
   vcsListWorktreeSnapshots: "vcs.listWorktreeSnapshots",
   vcsRestoreWorktreeSnapshot: "vcs.restoreWorktreeSnapshot",
   vcsDeleteWorktreeSnapshot: "vcs.deleteWorktreeSnapshot",
@@ -2235,6 +2241,18 @@ export const WsVcsRemoveWorktreeRpc = Rpc.make(WS_METHODS.vcsRemoveWorktree, {
   error: Schema.Union([GitCommandError, VcsWorktreeInUseError]),
 });
 
+export const WsVcsPreviewWorktreeCleanupRpc = Rpc.make(WS_METHODS.vcsPreviewWorktreeCleanup, {
+  payload: VcsPreviewWorktreeCleanupInput,
+  success: VcsPreviewWorktreeCleanupResult,
+  error: GitCommandError,
+});
+
+export const WsVcsRunWorktreeCleanupRpc = Rpc.make(WS_METHODS.vcsRunWorktreeCleanup, {
+  payload: VcsRunWorktreeCleanupInput,
+  success: VcsRunWorktreeCleanupResult,
+  error: GitCommandError,
+});
+
 export const WsVcsListWorktreeSnapshotsRpc = Rpc.make(WS_METHODS.vcsListWorktreeSnapshots, {
   payload: VcsListWorktreeSnapshotsInput,
   success: VcsListWorktreeSnapshotsResult,
@@ -3518,6 +3536,8 @@ export const WsCoreRpcGroup = RpcGroup.make(
   WsVcsCreateWorktreeRpc,
   WsVcsListWorktreesRpc,
   WsVcsRemoveWorktreeRpc,
+  WsVcsPreviewWorktreeCleanupRpc,
+  WsVcsRunWorktreeCleanupRpc,
   WsVcsListWorktreeSnapshotsRpc,
   WsVcsRestoreWorktreeSnapshotRpc,
   WsVcsDeleteWorktreeSnapshotRpc,
