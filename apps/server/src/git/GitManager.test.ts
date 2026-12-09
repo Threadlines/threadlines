@@ -731,6 +731,7 @@ function makeManager(input?: {
   textGeneration?: Partial<FakeGitTextGeneration>;
   setupScriptRunner?: ProjectSetupScriptRunnerShape;
   settings?: Parameters<typeof ServerSettingsService.layerTest>[0];
+  providerKind?: "github" | "gitlab" | "bitbucket" | "azure-devops" | "gitea";
   /** Records every process the git driver starts. */
   startedProcesses?: Array<ReadonlyArray<string>>;
 }) {
@@ -767,14 +768,17 @@ function makeManager(input?: {
   const sourceControlRegistryLayer = Layer.effect(
     SourceControlProviderRegistry.SourceControlProviderRegistry,
     GitHubSourceControlProvider.make().pipe(
-      Effect.map((provider) =>
-        SourceControlProviderRegistry.SourceControlProviderRegistry.of({
+      Effect.map((baseProvider) => {
+        const provider = input?.providerKind
+          ? { ...baseProvider, kind: input.providerKind }
+          : baseProvider;
+        return SourceControlProviderRegistry.SourceControlProviderRegistry.of({
           get: () => Effect.succeed(provider),
           resolveHandle: () => Effect.succeed({ provider, context: null }),
           resolve: () => Effect.succeed(provider),
           discover: Effect.succeed([]),
-        }),
-      ),
+        });
+      }),
       Effect.provide(Layer.succeed(GitHubCli, gitHubCli)),
     ),
   );
@@ -4334,6 +4338,97 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
   );
 
   it.effect(
+    "preparePullRequestDraft and generatePullRequestDraft prefer the committed source-branch template on Bitbucket Cloud",
+    () =>
+      Effect.gen(function* () {
+        const repoDir = yield* makeTempDir("threadlines-git-manager-bb-tpl-");
+        yield* initRepo(repoDir);
+        const remoteDir = yield* createBareRemote();
+        yield* runGit(repoDir, ["remote", "add", "origin", remoteDir]);
+        fs.mkdirSync(path.join(repoDir, ".bitbucket"), { recursive: true });
+        fs.writeFileSync(
+          path.join(repoDir, ".bitbucket", "pull_request_template.md"),
+          "## Base Bitbucket Template\n",
+        );
+        yield* runGit(repoDir, ["add", "."]);
+        yield* runGit(repoDir, ["commit", "-m", "Add base Bitbucket template"]);
+        yield* runGit(repoDir, ["push", "-u", "origin", "main"]);
+        yield* configureVisibleRemoteUrlWithLocalRewrite(
+          repoDir,
+          "origin",
+          "git@bitbucket.org:acme/widgets.git",
+          remoteDir,
+        );
+
+        yield* runGit(repoDir, ["checkout", "-b", "feat/bb-template"]);
+        fs.writeFileSync(
+          path.join(repoDir, ".bitbucket", "pull_request_template.md"),
+          "## Source Branch Bitbucket Template\n",
+        );
+        yield* runGit(repoDir, ["add", ".bitbucket/pull_request_template.md"]);
+        yield* runGit(repoDir, ["commit", "-m", "Update Bitbucket template on source branch"]);
+        // Uncommitted edits on disk must never be read.
+        fs.writeFileSync(
+          path.join(repoDir, ".bitbucket", "pull_request_template.md"),
+          "## Dirty Working Tree Template\n",
+        );
+
+        const receivedTemplates: Array<string | undefined> = [];
+        const { manager } = yield* makeManager({
+          providerKind: "bitbucket",
+          textGeneration: {
+            generatePrContent: (input) => {
+              receivedTemplates.push(input.prTemplate);
+              return Effect.succeed({
+                title: "Bitbucket PR",
+                body: input.prTemplate ?? "Plain",
+              });
+            },
+          },
+        });
+
+        const prepared = yield* manager.preparePullRequestDraft({
+          cwd: repoDir,
+        });
+        expect(prepared.provider?.kind).toBe("bitbucket");
+        expect(prepared.defaultTemplatePath).toBe(".bitbucket/pull_request_template.md");
+        expect(prepared.templates[0]?.content).toBe("## Source Branch Bitbucket Template\n");
+
+        const generated = yield* manager.generatePullRequestDraft({
+          cwd: repoDir,
+          templatePath: ".bitbucket/pull_request_template.md",
+          expectedBranch: prepared.expectedBranch!,
+          expectedHeadSha: prepared.expectedHeadSha!,
+        });
+        expect(generated.body).toBe("## Source Branch Bitbucket Template\n");
+        expect(receivedTemplates[0]).toBe("## Source Branch Bitbucket Template\n");
+
+        // When the source branch removes the official template and only has an opt-in
+        // docs template, the target branch's official .bitbucket/pull_request_template.md
+        // still surfaces as the default alongside the source branch's opt-in choice.
+        yield* runGit(repoDir, ["checkout", "--", ".bitbucket/pull_request_template.md"]);
+        yield* runGit(repoDir, ["rm", ".bitbucket/pull_request_template.md"]);
+        fs.mkdirSync(path.join(repoDir, "docs"), { recursive: true });
+        fs.writeFileSync(
+          path.join(repoDir, "docs", "pull_request_template.md"),
+          "## Source Opt-In Docs Template\n",
+        );
+        yield* runGit(repoDir, ["add", "docs/pull_request_template.md"]);
+        yield* runGit(repoDir, ["commit", "-m", "Replace official template with docs opt-in"]);
+
+        const preparedFallback = yield* manager.preparePullRequestDraft({
+          cwd: repoDir,
+        });
+        expect(preparedFallback.defaultTemplatePath).toBe(".bitbucket/pull_request_template.md");
+        expect(preparedFallback.templates.map((entry) => entry.path)).toEqual([
+          ".bitbucket/pull_request_template.md",
+          "docs/pull_request_template.md",
+        ]);
+      }),
+    20_000,
+  );
+
+  it.effect(
     "runStackedAction(create_pr) honors custom prTitle, empty prBody, and prDraft without calling AI generation",
     () =>
       Effect.gen(function* () {
@@ -4549,6 +4644,7 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
         fs.writeFileSync(path.join(repoDir, "b.txt"), "change-b\n");
 
         const { manager } = yield* makeManager({
+          providerKind: "bitbucket",
           textGeneration: {
             generateCommitMessage: () =>
               Effect.succeed({

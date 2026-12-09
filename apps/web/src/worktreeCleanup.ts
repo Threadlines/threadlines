@@ -431,7 +431,7 @@ export function isWorktreeSnapshotBlockError(error: unknown): boolean {
     : error instanceof Error
       ? error.message
       : "";
-  return /cannot be saved in a recovery snapshot|cannot be preserved safely|could not capture the checkout index|index file is unmerged|unmerged conflicts|: unmerged \(|git-write-tree: error building trees/iu.test(
+  return /cannot be saved in a recovery snapshot|cannot be preserved safely|could not save a recovery snapshot before removing|could not capture the checkout index|index file is unmerged|unmerged conflicts|: unmerged \(|git-write-tree: error building trees/iu.test(
     detail,
   );
 }

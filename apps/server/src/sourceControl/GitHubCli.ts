@@ -16,6 +16,7 @@ import {
   canonicalSourceControlHost,
 } from "@threadlines/shared/sourceControl";
 
+import { jjBackingGitEnvSync } from "../vcs/jjLayout.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import { THREADLINES_GITHUB_CLI_ENV } from "./GitHubCliEnvironment.ts";
 import * as GitHubPullRequests from "./gitHubPullRequests.ts";
@@ -360,6 +361,7 @@ export const make = Effect.fn("makeGitHubCli")(function* () {
     const token = input.token?.trim();
     const env: NodeJS.ProcessEnv = {
       ...THREADLINES_GITHUB_CLI_ENV,
+      ...jjBackingGitEnvSync(input.cwd),
       ...(normalizedHost !== null ? { GH_HOST: normalizedHost } : {}),
       ...(token && token.length > 0 ? { GH_TOKEN: token } : {}),
     };

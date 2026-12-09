@@ -1096,9 +1096,13 @@ export default function DiffPanel({ mode = "inline", onClose, embedded = false }
       } else if (clicked === "unstage") {
         runUnstageDiffFile(filePath);
       } else if (clicked === "discard") {
+        const isJj = gitStatusQuery.data?.vcsKind === "jj";
         setPendingDiscardDiffFile({
           filePath,
-          isUntracked: statusFile?.worktreeStatus === "untracked",
+          isUntracked:
+            statusFile?.worktreeStatus === "untracked" ||
+            (isJj &&
+              (statusFile?.worktreeStatus === "added" || statusFile?.worktreeStatus === "renamed")),
         });
       } else {
         runFileAction(clicked, target, launchers);

@@ -12,7 +12,12 @@ import {
 import * as Effect from "effect/Effect";
 import { afterEach, beforeEach, describe, expect, it } from "vite-plus/test";
 
-import { makeSecretDestinations, type RunGit, threadKeyOf } from "./secretDestinations.ts";
+import {
+  makeSecretDestinations,
+  type RunGit,
+  type RunJj,
+  threadKeyOf,
+} from "./secretDestinations.ts";
 
 const posix = process.platform !== "win32";
 
@@ -220,6 +225,166 @@ describe("env files in a repository", () => {
       destinations().checkEnvFile({ threadFolder: plain, path: "nested/.env.local", name: "KEY" }),
     );
     expect(checked._tag === "Failure" && checked.failure.detail).toContain("tracked by git");
+  });
+
+  it("enforces ignore, @-tree tracking, broken-.jj refusal, and .jj temp placement in Jujutsu workspaces", async () => {
+    const createPureJjWorkspace = (dir: string) => {
+      const bareGit = NodePath.join(dir, ".jj", "repo", "store", "git");
+      NodeFs.mkdirSync(bareGit, { recursive: true });
+      NodeFs.mkdirSync(NodePath.join(dir, ".jj", "repo", "op_heads"), { recursive: true });
+      spawnSync("git", ["init", "--bare", "-q", bareGit]);
+      NodeFs.writeFileSync(NodePath.join(dir, ".jj", "repo", "store", "git_target"), "git\n");
+      NodeFs.writeFileSync(NodePath.join(dir, ".gitignore"), ".env.local\n");
+    };
+
+    const jjCalls: Array<{ readonly cwd: string; readonly args: ReadonlyArray<string> }> = [];
+    let trackedInJj = false;
+    const fakeRunJj: RunJj = (cwd, args) =>
+      Effect.sync(() => {
+        jjCalls.push({ cwd, args });
+        return { code: 0, stdout: trackedInJj ? ".env.local\n" : "", stderr: "" };
+      });
+    const jjDestinations = (runJj?: RunJj) =>
+      makeSecretDestinations({
+        agentSecretsDir: NodePath.join(home, "agent-secrets"),
+        runGit,
+        ...(runJj !== undefined ? { runJj } : {}),
+      });
+
+    // 1. Pure .jj workspace (no .git): rejects unignored file, allows ignored untracked file,
+    // writes temp inside .jj/threadlines-secret-saves/, and cleans it up in removeEnvTemp.
+    const pureJj = NodePath.join(home, "pure-jj");
+    createPureJjWorkspace(pureJj);
+
+    const unignored = await run(
+      jjDestinations(fakeRunJj).checkEnvFile({ threadFolder: pureJj, path: ".env", name: "KEY" }),
+    );
+    expect(unignored._tag === "Failure" && unignored.failure.detail).toContain(".gitignore");
+
+    const allowed = await run(
+      jjDestinations(fakeRunJj).checkEnvFile({
+        threadFolder: pureJj,
+        path: ".env.local",
+        name: "STRIPE_SECRET_KEY",
+      }),
+    );
+    expect(allowed._tag).toBe("Success");
+    expect(jjCalls.at(-1)?.args).toContain("--ignore-working-copy");
+    expect(jjCalls.at(-1)?.args).toContain('root-file:".env.local"');
+
+    const req = envRequest({ folder: pureJj, parent: pureJj });
+    const wrote = await run(
+      jjDestinations(fakeRunJj).writeEnvFile({
+        request: req,
+        threadFolder: pureJj,
+        written: "sk_jj_secret",
+      }),
+    );
+    expect(wrote._tag).toBe("Success");
+    expect(NodeFs.readFileSync(NodePath.join(pureJj, ".env.local"), "utf8")).toBe(
+      "STRIPE_SECRET_KEY=sk_jj_secret\n",
+    );
+    const jjSaves = NodePath.join(pureJj, ".jj", "threadlines-secret-saves");
+    expect(NodeFs.existsSync(jjSaves)).toBe(true);
+    const leftover = NodePath.join(jjSaves, `${REQUEST_ID}.tmp`);
+    NodeFs.writeFileSync(leftover, "partial\n");
+    await run(jjDestinations(fakeRunJj).removeEnvTemp(req));
+    expect(NodeFs.existsSync(leftover)).toBe(false);
+
+    // 2. Colocated .jj + .git where Git ignores .env.local (absent from Git index)
+    // but Jujutsu @ tracks it -> refused at both request and write time.
+    const colocated = NodePath.join(home, "colocated-jj");
+    NodeFs.mkdirSync(colocated);
+    spawnSync("git", ["-C", colocated, "init", "-q"]);
+    NodeFs.mkdirSync(NodePath.join(colocated, ".jj", "repo", "store"), { recursive: true });
+    NodeFs.writeFileSync(
+      NodePath.join(colocated, ".jj", "repo", "store", "git_target"),
+      "../../../.git\n",
+    );
+    NodeFs.writeFileSync(NodePath.join(colocated, ".gitignore"), ".env.local\n");
+
+    trackedInJj = true;
+    const trackedCheck = await run(
+      jjDestinations(fakeRunJj).checkEnvFile({
+        threadFolder: colocated,
+        path: ".env.local",
+        name: "STRIPE_SECRET_KEY",
+      }),
+    );
+    expect(trackedCheck._tag === "Failure" && trackedCheck.failure.detail).toContain(
+      "tracked in Jujutsu",
+    );
+    const trackedWrite = await run(
+      jjDestinations(fakeRunJj).writeEnvFile({
+        request: envRequest({ folder: colocated, parent: colocated }),
+        threadFolder: colocated,
+        written: "sk_should_not_save",
+      }),
+    );
+    expect(trackedWrite._tag === "Failure" && trackedWrite.failure.detail).toContain(
+      "tracked in Jujutsu",
+    );
+    expect(NodeFs.existsSync(NodePath.join(colocated, ".env.local"))).toBe(false);
+
+    // 3. Broken .jj/repo pointer refuses saving rather than treating it as non-repo.
+    const broken = NodePath.join(home, "broken-jj");
+    NodeFs.mkdirSync(NodePath.join(broken, ".jj"), { recursive: true });
+    NodeFs.writeFileSync(NodePath.join(broken, ".jj", "repo"), "/nonexistent/jj/repo\n");
+    trackedInJj = false;
+    const brokenCheck = await run(
+      jjDestinations(fakeRunJj).checkEnvFile({
+        threadFolder: broken,
+        path: ".env.local",
+        name: "KEY",
+      }),
+    );
+    expect(brokenCheck._tag === "Failure" && brokenCheck.failure.detail).toContain(
+      "Jujutsu couldn't check",
+    );
+
+    // 4. Missing jj runner fails closed inside a .jj workspace.
+    const noJjCheck = await run(
+      jjDestinations(undefined).checkEnvFile({
+        threadFolder: pureJj,
+        path: ".env.local",
+        name: "KEY",
+      }),
+    );
+    expect(noJjCheck._tag === "Failure" && noJjCheck.failure.detail).toContain(
+      "Jujutsu couldn't check",
+    );
+
+    // 5. Workspace directory name ending in a space is still detected (not trimmed away).
+    const trailingSpaceJj = NodePath.join(home, "jj-space ");
+    createPureJjWorkspace(trailingSpaceJj);
+    const spaceUnignored = await run(
+      jjDestinations(fakeRunJj).checkEnvFile({
+        threadFolder: trailingSpaceJj,
+        path: ".env",
+        name: "KEY",
+      }),
+    );
+    expect(spaceUnignored._tag === "Failure" && spaceUnignored.failure.detail).toContain(
+      ".gitignore",
+    );
+
+    // 6. Symlinked `.jj` entry is refused at request time.
+    if (posix) {
+      const symlinkJj = NodePath.join(home, "symlink-jj");
+      NodeFs.mkdirSync(symlinkJj);
+      NodeFs.symlinkSync(NodePath.join(pureJj, ".jj"), NodePath.join(symlinkJj, ".jj"));
+      NodeFs.writeFileSync(NodePath.join(symlinkJj, ".gitignore"), ".env.local\n");
+      const symlinkCheck = await run(
+        jjDestinations(fakeRunJj).checkEnvFile({
+          threadFolder: symlinkJj,
+          path: ".env.local",
+          name: "KEY",
+        }),
+      );
+      expect(symlinkCheck._tag === "Failure" && symlinkCheck.failure.detail).toContain(
+        "Jujutsu couldn't check",
+      );
+    }
   });
 });
 

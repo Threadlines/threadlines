@@ -253,9 +253,15 @@ export function sourceControlActionDisabledReason(input: {
     return "No Git repository.";
   }
   if (input.action === "commit") {
+    if (status.jj?.hasConflicts) {
+      return "Resolve conflicts first.";
+    }
     return status.hasWorkingTreeChanges ? null : "No working tree changes.";
   }
   if (input.action === "commit_push") {
+    if (status.jj?.hasConflicts) {
+      return "Resolve conflicts first.";
+    }
     if (!status.hasWorkingTreeChanges) {
       return "No working tree changes.";
     }
@@ -303,6 +309,9 @@ export function sourceControlActionDisabledReason(input: {
 
   if (status.refName === null) {
     return isJj ? "No active bookmark." : "Detached HEAD.";
+  }
+  if (status.jj?.hasConflicts && (input.action === "push" || status.pr?.state !== "open")) {
+    return "Resolve conflicts first.";
   }
   if (status.hasWorkingTreeChanges) {
     return "Commit changes first.";
@@ -534,7 +543,8 @@ export function normalizeCommitGraphRefName(refName: string): string {
     .replace(/^refs\/heads\//, "")
     .replace(/^refs\/remotes\//, "")
     .replace(/^refs\/tags\//, "")
-    .replace(/^tags\//, "");
+    .replace(/^tags\//, "")
+    .replace(/^tag:\s*/, "");
 }
 
 export function isVisibleCommitGraphRef(refName: string): boolean {
@@ -563,10 +573,12 @@ export function getVisibleCommitGraphRefs(refs: readonly string[]): string[] {
 }
 
 function isTagCommitGraphRef(refName: string): boolean {
-  const normalized = normalizeCommitGraphRefName(refName);
+  const trimmed = refName.trim();
+  const normalized = normalizeCommitGraphRefName(trimmed);
   return (
-    refName.startsWith("refs/tags/") ||
-    refName.startsWith("tags/") ||
+    trimmed.startsWith("refs/tags/") ||
+    trimmed.startsWith("tags/") ||
+    trimmed.startsWith("tag:") ||
     normalized.startsWith("tag/") ||
     /^v\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(normalized)
   );

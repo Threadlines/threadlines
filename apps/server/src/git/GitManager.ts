@@ -35,6 +35,7 @@ import {
   GitRunStackedActionResult,
   GitStackedAction,
   type ProjectId,
+  type SourceControlProviderKind,
   VcsStatusInput,
   type VcsStatusLocalResult,
   type VcsStatusRemoteResult,
@@ -71,11 +72,7 @@ import {
   customTextGenerationPolicy,
   repositoryConventionsTextGenerationPolicy,
 } from "../textGeneration/TextGenerationPresets.ts";
-import {
-  detectPrTemplate,
-  listPrTemplates,
-  selectDefaultPrTemplate,
-} from "../sourceControl/PrTemplateDetection.ts";
+import { listPrTemplates, selectDefaultPrTemplate } from "../sourceControl/PrTemplateDetection.ts";
 import { ProjectSetupScriptRunner } from "../project/Services/ProjectSetupScriptRunner.ts";
 import { extractBranchNameFromRemoteRef } from "./remoteRefs.ts";
 import {
@@ -784,6 +781,81 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
         }),
       );
   };
+
+  const listPrTemplatesForProvider = Effect.fn("GitManager.listPrTemplatesForProvider")(
+    function* (input: {
+      readonly cwd: string;
+      readonly vcsKind: "git" | "jj";
+      readonly providerKind: SourceControlProviderKind | "unknown";
+      readonly readableBaseRef: string;
+      readonly sourceTreeish?: string | null | undefined;
+    }) {
+      const executeGit = executeGitForTemplates(input.cwd, input.vcsKind);
+      if (input.providerKind === "bitbucket") {
+        const sourceTreeish = input.sourceTreeish?.trim();
+        const sourceTemplates = sourceTreeish
+          ? yield* listPrTemplates({
+              cwd: input.cwd,
+              treeish: sourceTreeish,
+              providerKind: input.providerKind,
+              executeGit,
+            })
+          : [];
+        if (sourceTemplates.some((template) => template.isDefault)) {
+          return sourceTemplates;
+        }
+        const baseTemplates =
+          sourceTreeish && sourceTreeish === input.readableBaseRef
+            ? []
+            : yield* listPrTemplates({
+                cwd: input.cwd,
+                treeish: input.readableBaseRef,
+                providerKind: input.providerKind,
+                executeGit,
+              });
+        if (sourceTemplates.length === 0) {
+          return baseTemplates;
+        }
+        if (baseTemplates.length === 0) {
+          return sourceTemplates;
+        }
+        const merged = [...sourceTemplates];
+        const seenPaths = new Set(sourceTemplates.map((template) => template.path));
+        for (const baseTemplate of baseTemplates) {
+          if (!seenPaths.has(baseTemplate.path)) {
+            seenPaths.add(baseTemplate.path);
+            merged.push(baseTemplate);
+          }
+        }
+        merged.sort((left, right) => {
+          if (left.isDefault !== right.isDefault) {
+            return left.isDefault ? -1 : 1;
+          }
+          return 0;
+        });
+        return merged;
+      }
+      return yield* listPrTemplates({
+        cwd: input.cwd,
+        treeish: input.readableBaseRef,
+        providerKind: input.providerKind,
+        executeGit,
+      });
+    },
+  );
+
+  const detectPrTemplateForProvider = (input: {
+    readonly cwd: string;
+    readonly vcsKind: "git" | "jj";
+    readonly providerKind: SourceControlProviderKind | "unknown";
+    readonly readableBaseRef: string;
+    readonly sourceTreeish?: string | null | undefined;
+  }) =>
+    listPrTemplatesForProvider(input).pipe(
+      Effect.map(
+        (templates) => selectDefaultPrTemplate(templates, input.providerKind)?.content ?? null,
+      ),
+    );
 
   const sourceControlProvider = (cwd: string) => sourceControlProviders.resolve({ cwd });
   const sourceControlProviderForContext = (
@@ -1514,6 +1586,7 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
     remoteName: string | null,
     allowAnyHost = false,
     allowTwoSegmentOwnerRepo = false,
+    allowGitLabPath = false,
   ) {
     if (!remoteName) {
       return {
@@ -1526,6 +1599,21 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
     const detectedKind = remoteUrl
       ? detectSourceControlProviderFromRemoteUrl(remoteUrl)?.kind
       : undefined;
+    if (remoteUrl && (detectedKind === "gitlab" || allowGitLabPath)) {
+      const endpoint = parseGitRemoteEndpoint(remoteUrl);
+      const normalizedPath =
+        endpoint?.path
+          .trim()
+          .replace(/^\/+/u, "")
+          .replace(/\/+$/u, "")
+          .replace(/\.git$/iu, "") ?? "";
+      const segments = normalizedPath.split("/").filter((segment) => segment.length > 0);
+      const repositoryNameWithOwner = segments.length >= 2 ? segments.join("/") : null;
+      return {
+        repositoryNameWithOwner,
+        ownerLogin: parseRepositoryOwnerLogin(repositoryNameWithOwner),
+      };
+    }
     if (
       remoteUrl &&
       (detectedKind === "bitbucket" || detectedKind === "gitea" || allowTwoSegmentOwnerRepo)
@@ -1647,6 +1735,7 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
         : null;
     const baseIsGitHub = baseDetectedProvider?.kind === "github";
     const baseIsGitea = baseDetectedProvider?.kind === "gitea";
+    const baseIsGitLab = baseDetectedProvider?.kind === "gitlab";
     const baseHost = baseRemoteUrl ? canonicalHostFromUrl(baseRemoteUrl) : null;
     const pushRemoteUrl = remoteName ? config.get(`remote.${remoteName}.url`) : null;
     const pushSharesGitHubHost =
@@ -1659,12 +1748,18 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
       baseHost !== null &&
       pushRemoteUrl !== null &&
       canonicalHostFromUrl(pushRemoteUrl) === baseHost;
+    const pushSharesGitLabHost =
+      baseIsGitLab &&
+      baseHost !== null &&
+      pushRemoteUrl !== null &&
+      canonicalHostFromUrl(pushRemoteUrl) === baseHost;
     const baseRepository = yield* resolveRemoteRepositoryContext(
       cwd,
       config,
       baseRemoteName,
       baseIsGitHub,
       baseIsGitea,
+      baseIsGitLab,
     );
     const remoteRepository =
       remoteName === baseRemoteName
@@ -1675,6 +1770,7 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
             remoteName,
             pushSharesGitHubHost,
             pushSharesGiteaHost,
+            pushSharesGitLabHost,
           );
 
     const isCrossRepository =
@@ -2612,11 +2708,13 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
         ),
       );
       const prTemplate = textGenerationSelections.writingStyle.followPrTemplates
-        ? yield* detectPrTemplate({
+        ? yield* detectPrTemplateForProvider({
             cwd,
-            treeish: readableBaseRef,
+            vcsKind: vcs.kind,
             providerKind: provider.kind,
-            executeGit: executeGitForTemplates(cwd, vcs.kind),
+            readableBaseRef,
+            sourceTreeish:
+              provider.kind === "bitbucket" ? yield* readCurrentHeadSha(cwd) : undefined,
           })
         : null;
 
@@ -2655,7 +2753,17 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
             headContext.headRepositoryNameWithOwner,
             headContext.preferredHeadSelector,
           )
-        : undefined;
+        : provider.kind === "gitlab" &&
+            headContext.isCrossRepository &&
+            headContext.headRepositoryNameWithOwner
+          ? {
+              refName: headContext.headBranch,
+              repository: headContext.headRepositoryNameWithOwner,
+              ...(headContext.headRepositoryOwnerLogin
+                ? { owner: headContext.headRepositoryOwnerLogin }
+                : {}),
+            }
+          : undefined;
     yield* provider
       .createChangeRequest({
         cwd,
@@ -2769,11 +2877,12 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
     );
 
     const [templates, latestSubject, existingPr] = yield* Effect.all([
-      listPrTemplates({
+      listPrTemplatesForProvider({
         cwd: input.cwd,
-        treeish: readableBaseRef,
+        vcsKind: vcs.kind,
         providerKind,
-        executeGit: executeGitForTemplates(input.cwd, vcs.kind),
+        readableBaseRef,
+        sourceTreeish: currentHeadSha,
       }),
       readLatestCommitSubject(input.cwd),
       featureBranchMode
@@ -2820,7 +2929,7 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
     const needsPush = featureBranchMode || !hasPushedTarget || pushAheadCount > 0;
     const followPrTemplates = textGenerationSelections.writingStyle.followPrTemplates;
     const defaultTemplatePath = followPrTemplates
-      ? (selectDefaultPrTemplate(templates)?.path ?? null)
+      ? (selectDefaultPrTemplate(templates, providerKind)?.path ?? null)
       : null;
     const defaultTitle = latestSubject || humanizeBranchTitle(displayHeadBranch);
 
@@ -2880,7 +2989,7 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
       input.cwd,
       headContext.targetContext,
     ).pipe(Effect.catch(() => Effect.succeed(null)));
-    const providerKind = provider?.kind ?? "unknown";
+    const providerKind = provider?.kind ?? headContext.targetContext?.provider.kind ?? "unknown";
     const baseBranch = yield* resolveBaseBranch(
       input.cwd,
       branch,
@@ -2917,20 +3026,24 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
     if (input.templatePath === null) {
       prTemplate = null;
     } else if (typeof input.templatePath === "string") {
-      const templates = yield* listPrTemplates({
+      const templates = yield* listPrTemplatesForProvider({
         cwd: input.cwd,
-        treeish: readableBaseRef,
+        vcsKind: vcs.kind,
         providerKind,
-        executeGit: executeGitForTemplates(input.cwd, vcs.kind),
+        readableBaseRef,
+        sourceTreeish:
+          providerKind === "bitbucket" ? yield* readCurrentHeadSha(input.cwd) : undefined,
       });
       prTemplate =
         templates.find((template) => template.path === input.templatePath)?.content ?? null;
     } else if (textGenerationSelections.writingStyle.followPrTemplates) {
-      prTemplate = yield* detectPrTemplate({
+      prTemplate = yield* detectPrTemplateForProvider({
         cwd: input.cwd,
-        treeish: readableBaseRef,
+        vcsKind: vcs.kind,
         providerKind,
-        executeGit: executeGitForTemplates(input.cwd, vcs.kind),
+        readableBaseRef,
+        sourceTreeish:
+          providerKind === "bitbucket" ? yield* readCurrentHeadSha(input.cwd) : undefined,
       });
     }
 

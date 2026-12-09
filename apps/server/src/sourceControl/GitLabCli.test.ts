@@ -1,3 +1,7 @@
+import { execFileSync } from "node:child_process";
+import * as NodeFs from "node:fs";
+import * as NodeOs from "node:os";
+import * as NodePath from "node:path";
 import { assert, it, afterEach, expect, vi } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -469,6 +473,87 @@ layer("GitLabCli.layer", (it) => {
             args: ["api", "--hostname", "gitlab.com", "projects/octocat%2Ft3code"],
           }),
         );
+      }),
+  );
+
+  it.effect(
+    "creates fork merge requests on the source project endpoint with numeric target_project_id and sets GIT_DIR in pure .jj workspaces",
+    () =>
+      Effect.gen(function* () {
+        const jjRoot = NodeFs.mkdtempSync(NodePath.join(NodeOs.tmpdir(), "glab-pure-jj-"));
+        try {
+          const backingGit = NodePath.join(jjRoot, ".jj", "repo", "store", "git");
+          NodeFs.mkdirSync(backingGit, { recursive: true });
+          NodeFs.mkdirSync(NodePath.join(jjRoot, ".jj", "repo", "op_heads"), { recursive: true });
+          execFileSync("git", ["init", "--bare", "--quiet"], { cwd: backingGit });
+          NodeFs.writeFileSync(NodePath.join(jjRoot, ".jj", "repo", "store", "git_target"), "git");
+          const realBackingGit = NodeFs.realpathSync.native(backingGit);
+
+          mockedRun
+            .mockReturnValueOnce(
+              Effect.succeed(
+                processOutput(
+                  // @effect-diagnostics-next-line preferSchemaOverJson:off
+                  JSON.stringify({ id: 9001 }),
+                ),
+              ),
+            )
+            .mockReturnValueOnce(Effect.succeed(processOutput("{}")));
+
+          const glab = yield* GitLabCli.GitLabCli;
+          yield* glab.createMergeRequest({
+            cwd: jjRoot,
+            host: "gitlab.acme.internal",
+            targetProject: "upstream-org/app",
+            baseBranch: "main",
+            headSelector: "fork-user:feat/fork-mr",
+            source: {
+              refName: "feat/fork-mr",
+              repository: "fork-user/app",
+              owner: "fork-user",
+            },
+            title: "Fork MR",
+            bodyFile: "/tmp/fork-mr.md",
+          });
+
+          expect(mockedRun).toHaveBeenNthCalledWith(
+            1,
+            expect.objectContaining({
+              command: "glab",
+              cwd: jjRoot,
+              env: { GIT_DIR: realBackingGit },
+              args: ["api", "--hostname", "gitlab.acme.internal", "projects/upstream-org%2Fapp"],
+            }),
+          );
+          expect(mockedRun).toHaveBeenNthCalledWith(
+            2,
+            expect.objectContaining({
+              command: "glab",
+              cwd: jjRoot,
+              env: { GIT_DIR: realBackingGit },
+              args: [
+                "api",
+                "--hostname",
+                "gitlab.acme.internal",
+                "--method",
+                "POST",
+                "projects/fork-user%2Fapp/merge_requests",
+                "--raw-field",
+                "source_branch=feat/fork-mr",
+                "--raw-field",
+                "target_branch=main",
+                "--raw-field",
+                "target_project_id=9001",
+                "--raw-field",
+                "title=Fork MR",
+                "--field",
+                "description=@/tmp/fork-mr.md",
+              ],
+            }),
+          );
+        } finally {
+          NodeFs.rmSync(jjRoot, { recursive: true, force: true });
+        }
       }),
   );
 });

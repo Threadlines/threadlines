@@ -672,6 +672,24 @@ export const layer = Layer.effect(
             ),
             Effect.orElseSucceed(() => null),
           ),
+      runJj: (cwd, args) =>
+        processes
+          .run({
+            command: "jj",
+            cwd,
+            args,
+            timeout: "10 seconds",
+            maxOutputBytes: 64 * 1024,
+            outputMode: "truncate",
+          })
+          .pipe(
+            Effect.map((output) =>
+              output.timedOut
+                ? null
+                : { code: output.code ?? null, stdout: output.stdout, stderr: output.stderr },
+            ),
+            Effect.orElseSucceed(() => null),
+          ),
     });
     const thread = (threadId: ThreadId) =>
       snapshots.getThreadDetailById(threadId, { includeArchived: true }).pipe(

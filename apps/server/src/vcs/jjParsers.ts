@@ -79,11 +79,21 @@ export function jjRemoteBookmarkRevset(bookmarkName: string, remoteName: string)
 }
 
 /**
+ * Wraps a repository-relative file path in a literal Jujutsu fileset expression
+ * (`root-file:"..."`) so paths containing `~`, `:`, `(`, `)`, `|`, `&`,
+ * whitespace, or glob characters are never parsed as fileset operators.
+ */
+export function jjLiteralFilePattern(repoRelativePath: string): string {
+  const normalized = (
+    process.platform === "win32" ? repoRelativePath.replaceAll("\\", "/") : repoRelativePath
+  ).replace(/^\.\/+/u, "");
+  return `root-file:"${escapeJjStringLiteral(normalized)}"`;
+}
+
+/**
  * Translates a UI/Git-style ref selector (such as `origin/feature/foo`,
- * `feature/foo`, a 40-char commit SHA, or `@`) into a safe Jujutsu revset
- * expression. When `refName` starts with `<remote>/` for a known remote name,
- * translates it into `remote_bookmarks(exact:"...", exact:"...")` (equivalent
- * to `branch@remote` without special-character ambiguity).
+ * `refs/remotes/origin/main`, `refs/heads/feature/foo`, `feature/foo`,
+ * a 40-char commit SHA, or `@`) into a safe Jujutsu revset expression.
  */
 export function toJjRevset(refName: string, knownRemoteNames: ReadonlyArray<string> = []): string {
   const trimmed = refName.trim();
@@ -92,6 +102,32 @@ export function toJjRevset(refName: string, knownRemoteNames: ReadonlyArray<stri
   }
   if (/^[0-9a-fA-F]{7,64}$/u.test(trimmed)) {
     return trimmed;
+  }
+  const sortedRemotes = [...knownRemoteNames].toSorted((a, b) => b.length - a.length);
+  if (trimmed.startsWith("refs/remotes/")) {
+    const rest = trimmed.slice("refs/remotes/".length);
+    for (const remote of sortedRemotes) {
+      const prefix = `${remote}/`;
+      if (rest.startsWith(prefix) && rest.length > prefix.length) {
+        return jjRemoteBookmarkRevset(rest.slice(prefix.length), remote);
+      }
+    }
+    const slash = rest.indexOf("/");
+    if (slash > 0 && slash < rest.length - 1) {
+      return jjRemoteBookmarkRevset(rest.slice(slash + 1), rest.slice(0, slash));
+    }
+  }
+  if (trimmed.startsWith("refs/heads/")) {
+    const localName = trimmed.slice("refs/heads/".length);
+    if (localName.length > 0) {
+      return jjLocalBookmarkRevset(localName);
+    }
+  }
+  if (trimmed.startsWith("refs/tags/")) {
+    const tagName = trimmed.slice("refs/tags/".length);
+    if (tagName.length > 0) {
+      return `tags(exact:"${escapeJjStringLiteral(tagName)}")`;
+    }
   }
   // Explicit Jujutsu remote syntax `<bookmark>@<remote>` when suffix matches a known remote.
   const atIndex = trimmed.lastIndexOf("@");
@@ -103,7 +139,6 @@ export function toJjRevset(refName: string, knownRemoteNames: ReadonlyArray<stri
     }
   }
   // Git-style remote tracking ref `<remote>/<bookmark>`.
-  const sortedRemotes = [...knownRemoteNames].toSorted((a, b) => b.length - a.length);
   for (const remote of sortedRemotes) {
     const prefix = `${remote}/`;
     if (trimmed.startsWith(prefix) && trimmed.length > prefix.length) {
@@ -127,8 +162,15 @@ export function normalizeRefNameForJj(
       readonly name: string;
     } {
   const trimmed = refName.trim();
+  const sortedRemotes = [...knownRemoteNames].toSorted((a, b) => b.length - a.length);
   if (trimmed.startsWith("refs/remotes/")) {
     const rest = trimmed.slice("refs/remotes/".length);
+    for (const remote of sortedRemotes) {
+      const prefix = `${remote}/`;
+      if (rest.startsWith(prefix) && rest.length > prefix.length) {
+        return { kind: "remote", remote, bookmark: rest.slice(prefix.length) };
+      }
+    }
     const slash = rest.indexOf("/");
     if (slash > 0 && slash < rest.length - 1) {
       return { kind: "remote", remote: rest.slice(0, slash), bookmark: rest.slice(slash + 1) };
@@ -137,7 +179,6 @@ export function normalizeRefNameForJj(
   if (trimmed.startsWith("refs/heads/")) {
     return { kind: "local", name: trimmed.slice("refs/heads/".length) };
   }
-  const sortedRemotes = [...knownRemoteNames].toSorted((a, b) => b.length - a.length);
   for (const remote of sortedRemotes) {
     const prefix = `${remote}/`;
     if (trimmed.startsWith(prefix) && trimmed.length > prefix.length) {
@@ -311,8 +352,8 @@ export function toVcsCommitGraphCommit(snapshot: ParsedJjCommitSnapshot): VcsCom
   const { subject } = splitDescriptionSubjectAndBody(snapshot.description);
   const refs: string[] = [
     ...snapshot.localBookmarks,
-    ...snapshot.remoteBookmarks,
-    ...snapshot.tags.map((tag) => `tag: ${tag}`),
+    ...snapshot.remoteBookmarks.map((remoteRef) => `refs/remotes/${remoteRef}`),
+    ...snapshot.tags.map((tag) => `refs/tags/${tag}`),
   ];
   return {
     sha: snapshot.commitId,
@@ -546,17 +587,29 @@ function parseDiffGitHeaderPaths(headerLine: string): {
       newPath: stripDiffPrefix(right, "b/"),
     };
   }
-  const splitMatch = /^a\/(.+?)\s+b\/(.+)$/u.exec(rest);
-  if (splitMatch?.[1] && splitMatch[2]) {
-    return { oldPath: splitMatch[1], newPath: splitMatch[2] };
+  // Exact equal-path midpoint match handles paths containing ` b/` without ambiguity.
+  if (rest.startsWith("a/") && rest.length >= 5 && (rest.length - 5) % 2 === 0) {
+    const pathLen = (rest.length - 5) / 2;
+    const leftCandidate = rest.slice(2, 2 + pathLen);
+    if (
+      pathLen > 0 &&
+      rest.slice(2 + pathLen, 5 + pathLen) === " b/" &&
+      rest.slice(5 + pathLen) === leftCandidate
+    ) {
+      return { oldPath: leftCandidate, newPath: leftCandidate };
+    }
   }
-  // Fallback when right side is quoted or no prefix.
+  // Fallback when right side is quoted (`a/foo "b/bar"`).
   const quotedRightIdx = rest.indexOf(' "b/');
   if (quotedRightIdx !== -1) {
     return {
       oldPath: stripDiffPrefix(rest.slice(0, quotedRightIdx), "a/"),
       newPath: stripDiffPrefix(rest.slice(quotedRightIdx + 1), "b/"),
     };
+  }
+  const splitMatch = /^a\/(.+?)\s+b\/(.+)$/u.exec(rest);
+  if (splitMatch?.[1] && splitMatch[2]) {
+    return { oldPath: splitMatch[1], newPath: splitMatch[2] };
   }
   return null;
 }
@@ -657,9 +710,9 @@ export function parseJjGitDiffToWorkingTree(diffText: string): JjWorkingTreeStat
     if (line.startsWith("@@ ")) {
       continue;
     }
-    if (line.startsWith("+") && !line.startsWith("+++ ")) {
+    if (line.startsWith("+")) {
       current.insertions += 1;
-    } else if (line.startsWith("-") && !line.startsWith("--- ")) {
+    } else if (line.startsWith("-")) {
       current.deletions += 1;
     }
   }
@@ -743,6 +796,24 @@ export function parseJjDiffSummaryToWorkingTree(summaryText: string): JjWorkingT
     }
   }
   return { files, insertions: 0, deletions: 0 };
+}
+
+/**
+ * Parses `jj resolve --list` output (`<path>    <N>-sided conflict...`) into
+ * normalized repository-relative conflicted file paths.
+ */
+export function parseJjResolveList(stdout: string): ReadonlyArray<string> {
+  const paths: string[] = [];
+  for (const rawLine of stdout.split(/\r?\n/u)) {
+    const trimmed = rawLine.trimEnd();
+    if (trimmed.length === 0) continue;
+    const match = /^(.*?)\s+\d+-sided\s+conflict\b/u.exec(trimmed);
+    const rawPath = match?.[1]?.trim() ?? trimmed.split(/\s{2,}/u)[0]?.trim() ?? "";
+    if (rawPath.length > 0) {
+      paths.push(unquoteGitDiffPath(rawPath).replaceAll("\\", "/"));
+    }
+  }
+  return paths;
 }
 
 /**

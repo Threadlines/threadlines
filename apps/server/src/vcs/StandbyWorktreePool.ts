@@ -64,6 +64,8 @@ import {
   STANDBY_WORKTREE_LOCK_PREFIX,
 } from "./GitVcsDriver.ts";
 import { writeWorktreeOriginMarker } from "./worktreeRoots.ts";
+import { findNearestVcsMarkerSync, resolveJjWorkspaceLayoutSync } from "./jjLayout.ts";
+import { readRepoRootConfiguredVcsKindSync } from "./VcsProjectConfig.ts";
 
 export const DEFAULT_MAX_STANDBYS_PER_SERVER = 2;
 export const DEFAULT_STANDBY_IDLE_MS = 15 * 60_000;
@@ -581,8 +583,23 @@ export const makeStandbyWorktreePool = (options?: StandbyWorktreePoolOptions) =>
         return includeInBase !== null && includeInBase.exitCode === 0;
       });
 
+    const isJujutsuManagedRepo = (repoRoot: string): boolean => {
+      const marker = findNearestVcsMarkerSync(repoRoot);
+      const layout = resolveJjWorkspaceLayoutSync(repoRoot);
+      const hasJj = marker?.hasJj === true || layout !== null;
+      if (!hasJj) {
+        return false;
+      }
+      const configRoot =
+        marker?.hasJj === true ? marker.rootDir : (layout?.realWorkspaceRoot ?? repoRoot);
+      return readRepoRootConfiguredVcsKindSync(configRoot) !== "git";
+    };
+
     const checkRepoEligible = (repoRoot: string, baseCommitSha: string): Effect.Effect<boolean> =>
       Effect.gen(function* () {
+        if (isJujutsuManagedRepo(repoRoot)) {
+          return false;
+        }
         if (yield* hasCustomWorktreeSetup(repoRoot, baseCommitSha)) {
           return false;
         }
@@ -1640,6 +1657,9 @@ export const makeStandbyWorktreePool = (options?: StandbyWorktreePoolOptions) =>
     const claim: StandbyWorktreePoolShape["claim"] = (input) =>
       Effect.gen(function* () {
         if (shuttingDown) return null;
+        if (isJujutsuManagedRepo(input.repoRoot)) {
+          return null;
+        }
         if (yield* hasCustomWorktreeSetup(input.repoRoot, input.expectedBaseCommitSha)) {
           return null;
         }

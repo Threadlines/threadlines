@@ -4017,11 +4017,13 @@ export function SourceControlPanel({
         filePaths: [entry.path],
         label: entry.path,
         count: 1,
-        includesNewFiles: entry.status === "untracked",
+        includesNewFiles:
+          entry.status === "untracked" ||
+          (isJj && (entry.status === "added" || entry.status === "renamed")),
         scope: "unstaged",
       });
     },
-    [isParentRepositoryConfirmationRequired],
+    [isJj, isParentRepositoryConfirmationRequired],
   );
 
   const requestDiscardAllUnstagedChanges = useCallback(() => {
@@ -4032,10 +4034,14 @@ export function SourceControlPanel({
       filePaths: unstagedChangeFiles.map((entry) => entry.path),
       label: "all unstaged changes",
       count: unstagedChangeFiles.length,
-      includesNewFiles: unstagedChangeFiles.some((entry) => entry.status === "untracked"),
+      includesNewFiles: unstagedChangeFiles.some(
+        (entry) =>
+          entry.status === "untracked" ||
+          (isJj && (entry.status === "added" || entry.status === "renamed")),
+      ),
       scope: "unstaged",
     });
-  }, [isParentRepositoryConfirmationRequired, unstagedChangeFiles]);
+  }, [isJj, isParentRepositoryConfirmationRequired, unstagedChangeFiles]);
 
   const toggleChangesViewMode = useCallback(() => {
     setChangesViewMode((current) => (current === "tree" ? "list" : "tree"));
@@ -5192,6 +5198,36 @@ export function SourceControlPanel({
       )}
 
       <div ref={bodyRef} className="flex min-h-0 flex-1 flex-col overflow-hidden px-3 py-3">
+        {isJj && status?.jj?.hasConflicts
+          ? (() => {
+              const jjConflictedFileCount = status.workingTree.files.filter(
+                (file) => file.worktreeStatus === "unmerged" || file.indexStatus === "unmerged",
+              ).length;
+              return (
+                <section
+                  role="alert"
+                  className="mb-3 border-y border-destructive/25 py-2.5 text-xs"
+                  data-jj-conflict-warning="true"
+                >
+                  <div className="flex items-start gap-2">
+                    <TriangleAlertIcon className="mt-0.5 size-3.5 shrink-0 text-destructive-foreground" />
+                    <div className="min-w-0 flex-1">
+                      <p className="font-medium text-foreground">
+                        {jjConflictedFileCount > 0
+                          ? `${jjConflictedFileCount} ${jjConflictedFileCount === 1 ? "file has" : "files have"} unresolved conflicts`
+                          : "Bookmark commit has unresolved conflicts"}
+                      </p>
+                      <p className="mt-0.5 leading-snug text-muted-foreground">
+                        {jjConflictedFileCount > 0
+                          ? "Resolve conflict markers before committing, pulling, or pushing."
+                          : "Run jj squash in a terminal to fold your resolution into the conflicted commit, or resolve it before committing, pulling, or pushing."}
+                      </p>
+                    </div>
+                  </div>
+                </section>
+              );
+            })()
+          : null}
         {parentRepositoryRoot ? (
           <section
             role="alert"

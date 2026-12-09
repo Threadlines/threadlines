@@ -337,23 +337,112 @@ it.effect("lists multiple GitHub templates while detectPrTemplate leaves default
   }),
 );
 
-it.effect("returns no committed templates for Bitbucket Cloud", () =>
-  Effect.gen(function* () {
-    const templates = yield* listPrTemplates({
-      cwd: CWD,
-      treeish: TREEISH,
-      providerKind: "bitbucket",
-      executeGit: makeExecuteGit({
+it.effect(
+  "discovers Bitbucket Cloud official template and explicit Threadlines variants without reading .github",
+  () =>
+    Effect.gen(function* () {
+      const executeGit = makeExecuteGit({
         entries: [
           {
             path: ".github/pull_request_template.md",
             objectId: objectId("a"),
             content: "## GitHub only",
           },
+          {
+            path: ".bitbucket/pull_request_template.md",
+            objectId: objectId("b"),
+            content: "## Bitbucket Official",
+          },
+          {
+            path: "docs/pull_request_template.md",
+            objectId: objectId("c"),
+            content: "## Docs Fallback",
+          },
+          {
+            path: ".bitbucket/pull_request_template/release.md",
+            objectId: objectId("d"),
+            content: "## Release Checklist",
+          },
         ],
-      }),
+      });
+      const templates = yield* listPrTemplates({
+        cwd: CWD,
+        treeish: TREEISH,
+        providerKind: "bitbucket",
+        executeGit,
+      });
+      assert.deepStrictEqual(
+        templates.map((entry) => ({
+          path: entry.path,
+          name: entry.name,
+          isDefault: entry.isDefault,
+        })),
+        [
+          {
+            path: ".bitbucket/pull_request_template.md",
+            name: "Default",
+            isDefault: true,
+          },
+          {
+            path: "docs/pull_request_template.md",
+            name: "pull_request_template",
+            isDefault: false,
+          },
+          {
+            path: ".bitbucket/pull_request_template/release.md",
+            name: "release",
+            isDefault: false,
+          },
+        ],
+      );
+
+      const detected = yield* detectPrTemplate({
+        cwd: CWD,
+        treeish: TREEISH,
+        providerKind: "bitbucket",
+        executeGit,
+      });
+      assert.equal(detected, "## Bitbucket Official");
+    }),
+);
+
+it.effect("keeps non-official Bitbucket template paths opt-in rather than implicit defaults", () =>
+  Effect.gen(function* () {
+    const executeGit = makeExecuteGit({
+      entries: [
+        {
+          path: ".bitbucket/PULL_REQUEST_TEMPLATE.md",
+          objectId: objectId("a"),
+          content: "## Uppercase Bitbucket",
+        },
+        {
+          path: ".github/pull_request_template.md",
+          objectId: objectId("b"),
+          content: "## GitHub ignored",
+        },
+      ],
     });
-    assert.deepStrictEqual(templates, []);
+    const templates = yield* listPrTemplates({
+      cwd: CWD,
+      treeish: TREEISH,
+      providerKind: "bitbucket",
+      executeGit,
+    });
+    assert.deepStrictEqual(
+      templates.map((entry) => ({
+        path: entry.path,
+        isDefault: entry.isDefault,
+      })),
+      [{ path: ".bitbucket/PULL_REQUEST_TEMPLATE.md", isDefault: false }],
+    );
+
+    const detected = yield* detectPrTemplate({
+      cwd: CWD,
+      treeish: TREEISH,
+      providerKind: "bitbucket",
+      executeGit,
+    });
+    assert.equal(detected, null);
   }),
 );
 

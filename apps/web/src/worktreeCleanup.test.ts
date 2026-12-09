@@ -482,6 +482,16 @@ describe("worktree cleanup selection", () => {
     expect(
       isWorktreeSnapshotBlockError(
         new GitCommandError({
+          operation: "JjVcsWorkflow.removeWorktree",
+          command: "git update-ref",
+          cwd: "/repo",
+          detail: "Could not save a recovery snapshot before removing the dirty Jujutsu workspace.",
+        }),
+      ),
+    ).toBe(true);
+    expect(
+      isWorktreeSnapshotBlockError(
+        new GitCommandError({
           operation: "GitVcsDriver.removeWorktree",
           command: "git worktree remove",
           cwd: "/repo",
