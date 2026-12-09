@@ -30,6 +30,13 @@ describe("classifyUpdaterRequestFailure", () => {
     ],
     ["net::ERR_INTERNET_DISCONNECTED", "network"],
     ["connect ETIMEDOUT 140.82.114.3:443", "network"],
+    ["Request timed out", "network"],
+    ["Request timed out after 30s without data", "network"],
+    [
+      "Unable to find latest version on GitHub (https://github.com/o/r/releases/latest): Error: Request timed out after 30s without data",
+      "network",
+    ],
+    [Object.assign(new Error("stalled"), { code: "ETIMEDOUT" }), "network"],
     ['Cannot download "https://github.com/a.exe", status 404: ', "other"],
     ["sha512 checksum mismatch, expected abc", "other"],
     ["net::ERR_CONNECTION_RESET", "network"],
