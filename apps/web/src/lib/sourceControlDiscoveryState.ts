@@ -1,5 +1,6 @@
 import { useAtomValue } from "@effect/atom-react";
 import {
+  IDLE_AZURE_DEVOPS_AUTH,
   type SourceControlDiscoveryTarget,
   type SourceControlDiscoveryState,
   createSourceControlDiscoveryManager,
@@ -10,7 +11,10 @@ import {
 } from "@threadlines/client-runtime";
 import {
   EnvironmentId,
+  type AzureDevOpsPatSignInInput,
+  type AzureDevOpsSignOutInput,
   type BitbucketCredentialsSaveInput,
+  type GitHubAccountSwitchInput,
   type LocalApi,
   type SourceControlDiscoveryResult,
   type SourceControlHostAuthResult,
@@ -87,6 +91,32 @@ export function supportsGiteaHostAuth(input?: SourceControlDiscoveryTargetInput)
   return readEnvironmentDescriptor(environmentId)?.capabilities.giteaHostAuth === true;
 }
 
+/** Whether the target server supports switching the active GitHub account on a host. */
+export function supportsGitHubAccountSwitch(input?: SourceControlDiscoveryTargetInput): boolean {
+  const environmentId = input?.environmentId ?? null;
+  if (!environmentId) {
+    return readPrimaryEnvironmentDescriptor()?.capabilities.gitHubAccountSwitch === true;
+  }
+  const primary = readPrimaryEnvironmentDescriptor();
+  if (primary?.environmentId === environmentId) {
+    return primary.capabilities.gitHubAccountSwitch === true;
+  }
+  return readEnvironmentDescriptor(environmentId)?.capabilities.gitHubAccountSwitch === true;
+}
+
+/** Whether the target server supports guided in-app Azure DevOps sign-in and sign-out. */
+export function supportsAzureDevOpsHostAuth(input?: SourceControlDiscoveryTargetInput): boolean {
+  const environmentId = input?.environmentId ?? null;
+  if (!environmentId) {
+    return readPrimaryEnvironmentDescriptor()?.capabilities.azureDevOpsHostAuth === true;
+  }
+  const primary = readPrimaryEnvironmentDescriptor();
+  if (primary?.environmentId === environmentId) {
+    return primary.capabilities.azureDevOpsHostAuth === true;
+  }
+  return readEnvironmentDescriptor(environmentId)?.capabilities.azureDevOpsHostAuth === true;
+}
+
 /** The server whose Git and GitHub tools act: the primary computer's, or the one named. */
 export function readSourceControlServer(
   input?: SourceControlDiscoveryTargetInput,
@@ -142,7 +172,7 @@ export const sourceControlSetupManager = createSourceControlSetupManager({
     ),
   onSettled: (key) => {
     const state = appAtomRegistry.get(sourceControlSetupStateAtom(key));
-    if (state.githubAuth.status === "succeeded") {
+    if (state.githubAuth.status === "succeeded" || state.azureAuth?.status === "succeeded") {
       notifySourceControlAuthChanged(resolveKeyEnvironmentId(key));
     }
     void sourceControlDiscoveryManager.refresh({ key }, undefined, { force: true });
@@ -202,6 +232,104 @@ export async function cancelGitHubSignIn(
     },
   });
   await sourceControlSetupManager.refresh(key);
+}
+
+export async function switchGitHubAccount(
+  input: SourceControlDiscoveryTargetInput & GitHubAccountSwitchInput,
+): Promise<SourceControlHostAuthResult> {
+  if (!supportsGitHubAccountSwitch(input)) {
+    throw new Error("Update the connected server before switching GitHub accounts.");
+  }
+  const server = readSourceControlServer(input);
+  if (!server) throw new Error("This environment is not connected.");
+  const result = await server.switchGitHubAccount({
+    host: input.host,
+    account: input.account,
+  });
+  notifySourceControlAuthChanged(resolveTargetEnvironmentId(input));
+  await refreshSourceControlDiscovery({ environmentId: input.environmentId, force: true });
+  return result;
+}
+
+export async function startAzureDevOpsSignIn(
+  input?: SourceControlDiscoveryTargetInput,
+): Promise<void> {
+  if (!supportsAzureDevOpsHostAuth(input)) {
+    throw new Error("Update the connected server before signing in to Azure DevOps from Settings.");
+  }
+  const server = readSourceControlServer(input);
+  if (!server) throw new Error("This environment is not connected.");
+  const key = sourceControlDiscoveryTarget(input).key ?? SOURCE_CONTROL_DISCOVERY_TARGET.key;
+  const azureAuth = await server.startAzureDevOpsAuth();
+  const current = appAtomRegistry.get(sourceControlSetupStateAtom(key));
+  sourceControlSetupManager.store(key, { ...current, azureAuth });
+  void sourceControlSetupManager.refresh(key);
+}
+
+export async function cancelAzureDevOpsSignIn(
+  input?: SourceControlDiscoveryTargetInput,
+): Promise<void> {
+  if (!supportsAzureDevOpsHostAuth(input)) {
+    throw new Error("Update the connected server before cancelling Azure DevOps sign-in.");
+  }
+  const server = readSourceControlServer(input);
+  if (!server) throw new Error("This environment is not connected.");
+  await server.cancelAzureDevOpsAuth();
+  const key = sourceControlDiscoveryTarget(input).key ?? SOURCE_CONTROL_DISCOVERY_TARGET.key;
+  const current = appAtomRegistry.get(sourceControlSetupStateAtom(key));
+  sourceControlSetupManager.store(key, {
+    ...current,
+    azureAuth: {
+      status: "cancelled",
+      verificationUrl: null,
+      userCode: null,
+      message: null,
+    },
+  });
+  await sourceControlSetupManager.refresh(key);
+}
+
+export async function signInAzureDevOpsPat(
+  input: SourceControlDiscoveryTargetInput & AzureDevOpsPatSignInInput,
+): Promise<SourceControlHostAuthResult> {
+  if (!supportsAzureDevOpsHostAuth(input)) {
+    throw new Error("Update the connected server before signing in to Azure DevOps with a token.");
+  }
+  const server = readSourceControlServer(input);
+  if (!server) throw new Error("This environment is not connected.");
+  const result = await server.signInAzureDevOpsPat({
+    organization: input.organization,
+    token: input.token,
+  });
+  notifySourceControlAuthChanged(resolveTargetEnvironmentId(input));
+  await refreshSourceControlDiscovery({ environmentId: input.environmentId, force: true });
+  return result;
+}
+
+export async function signOutAzureDevOps(
+  input: SourceControlDiscoveryTargetInput & AzureDevOpsSignOutInput,
+): Promise<SourceControlHostAuthResult> {
+  if (!supportsAzureDevOpsHostAuth(input)) {
+    throw new Error("Update the connected server before signing out of Azure DevOps.");
+  }
+  const server = readSourceControlServer(input);
+  if (!server) throw new Error("This environment is not connected.");
+  const payload: AzureDevOpsSignOutInput =
+    input.mode === "entra"
+      ? { mode: "entra", account: input.account }
+      : { mode: "pat", organization: input.organization };
+  const result = await server.signOutAzureDevOps(payload);
+  if (input.mode === "entra") {
+    const key = sourceControlDiscoveryTarget(input).key ?? SOURCE_CONTROL_DISCOVERY_TARGET.key;
+    const current = appAtomRegistry.get(sourceControlSetupStateAtom(key));
+    sourceControlSetupManager.store(key, {
+      ...current,
+      azureAuth: IDLE_AZURE_DEVOPS_AUTH,
+    });
+  }
+  notifySourceControlAuthChanged(resolveTargetEnvironmentId(input));
+  await refreshSourceControlDiscovery({ environmentId: input.environmentId, force: true });
+  return result;
 }
 
 export async function signInSourceControlToken(

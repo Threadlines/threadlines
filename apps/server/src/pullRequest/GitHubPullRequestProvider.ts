@@ -533,6 +533,10 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
    * Never while it is queued or armed to merge, when the queue moves it, and
    * never for a read asked to be fresh (the Refresh control).
    */
+  // Monotonic auth generation incremented on sign-in, switch, or sign-out so
+  // in-flight reads from an earlier account cannot repopulate provider caches.
+  let authGeneration = 0;
+
   const heldBaseStates = new Map<
     string,
     {
@@ -557,7 +561,11 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
   const rememberPullRequestNodeId = (
     input: { readonly host?: string; readonly repository: string; readonly number: number },
     nodeId: string,
+    generationAtRead: number,
   ) => {
+    if (authGeneration !== generationAtRead) {
+      return;
+    }
     const key = baseStateKey(input);
     pullRequestNodeIds.delete(key);
     pullRequestNodeIds.set(key, nodeId);
@@ -619,6 +627,7 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
       ) {
         return held.rules;
       }
+      const authGenBeforeRead = authGeneration;
       const { owner, name } = repositoryParts(input.repository);
       const read = yield* graphqlRead({
         operation: "detail",
@@ -633,7 +642,7 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
         // fail the detail read or drop base comparison / merge queue state.
         Effect.catch(() => Effect.succeed({ rules: EMPTY_BRANCH_RULES, answered: false })),
       );
-      if (read.answered) {
+      if (read.answered && authGeneration === authGenBeforeRead) {
         heldBranchRules.delete(key);
         heldBranchRules.set(key, { rules: read.rules, readAtMs: nowMs });
         if (heldBranchRules.size > HELD_BRANCH_RULES_MAX) {
@@ -708,6 +717,7 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
       ) {
         return held.state;
       }
+      const authGenBeforeRead = authGeneration;
       const epochBeforeRead = baseStateEpochs.get(key) ?? 0;
       const read = yield* graphqlRead({
         operation: "detail",
@@ -741,7 +751,10 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
           Effect.succeed({ state: { behindBy: null } as GitHubDetailBaseState, answered: false }),
         ),
       );
-      if ((baseStateEpochs.get(key) ?? 0) === epochBeforeRead) {
+      if (
+        authGeneration === authGenBeforeRead &&
+        (baseStateEpochs.get(key) ?? 0) === epochBeforeRead
+      ) {
         heldBaseStates.delete(key);
         if (read.answered) {
           heldBaseStates.set(key, { head, state: read.state, readAtMs: nowMs });
@@ -1256,6 +1269,7 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
           let hasNextPage = false;
           const maxPages = 10;
 
+          const authGenBeforeRead = authGeneration;
           for (let page = 0; page < maxPages; page += 1) {
             const result: GitHubPullRequestViewedFilesPage = yield* graphqlRead({
               operation: "viewedFiles",
@@ -1269,7 +1283,7 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
               decode: decodeGitHubPullRequestViewedFilesPageJson,
             });
             if (result.pullRequestId !== null) {
-              rememberPullRequestNodeId(validated, result.pullRequestId);
+              rememberPullRequestNodeId(validated, result.pullRequestId, authGenBeforeRead);
             }
             for (const entry of result.files) {
               files.set(entry.path, entry.state);
@@ -1291,13 +1305,14 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
     setFileViewed: (input) =>
       withValidatedRef("setFileViewed", input, (validated) =>
         Effect.gen(function* () {
+          const authGenBeforeRead = authGeneration;
           const cachedNodeId = pullRequestNodeIds.get(baseStateKey(validated));
           const id =
             cachedNodeId ??
             (yield* pullRequestNodeId("setFileViewed", validated).pipe(
               Effect.tap((resolved) =>
                 Effect.sync(() => {
-                  rememberPullRequestNodeId(validated, resolved);
+                  rememberPullRequestNodeId(validated, resolved, authGenBeforeRead);
                 }),
               ),
             ));
@@ -1825,6 +1840,13 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
           }),
         ),
       ),
+
+    invalidateAuthCaches: Effect.sync(() => {
+      authGeneration += 1;
+      heldBaseStates.clear();
+      pullRequestNodeIds.clear();
+      heldBranchRules.clear();
+    }),
   };
 
   return provider;

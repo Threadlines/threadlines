@@ -363,6 +363,15 @@ export interface WsRpcClient {
     readonly cancelGitHubAuth: (
       input?: CancelGitHubAuthInput,
     ) => ReturnType<RpcUnaryMethod<typeof WS_METHODS.serverCancelGitHubAuth>>;
+    readonly switchGitHubAccount: RpcUnaryMethod<typeof WS_METHODS.serverSwitchGitHubAccount>;
+    readonly startAzureDevOpsAuth: RpcUnaryNoArgMethod<
+      typeof WS_METHODS.serverStartAzureDevOpsAuth
+    >;
+    readonly cancelAzureDevOpsAuth: RpcUnaryNoArgMethod<
+      typeof WS_METHODS.serverCancelAzureDevOpsAuth
+    >;
+    readonly signInAzureDevOpsPat: RpcUnaryMethod<typeof WS_METHODS.serverSignInAzureDevOpsPat>;
+    readonly signOutAzureDevOps: RpcUnaryMethod<typeof WS_METHODS.serverSignOutAzureDevOps>;
     readonly signInSourceControlToken: RpcUnaryMethod<
       typeof WS_METHODS.serverSignInSourceControlToken
     >;
@@ -1229,6 +1238,16 @@ export function createWsRpcClient(transport: WsTransport): WsRpcClient {
         transport.request((client) =>
           client[WS_METHODS.serverCancelGitHubAuth](input?.host ? { host: input.host } : {}),
         ),
+      switchGitHubAccount: (input) =>
+        transport.request((client) => client[WS_METHODS.serverSwitchGitHubAccount](input)),
+      startAzureDevOpsAuth: () =>
+        transport.request((client) => client[WS_METHODS.serverStartAzureDevOpsAuth]({})),
+      cancelAzureDevOpsAuth: () =>
+        transport.request((client) => client[WS_METHODS.serverCancelAzureDevOpsAuth]({})),
+      signInAzureDevOpsPat: (input) =>
+        transport.request((client) => client[WS_METHODS.serverSignInAzureDevOpsPat](input)),
+      signOutAzureDevOps: (input) =>
+        transport.request((client) => client[WS_METHODS.serverSignOutAzureDevOps](input)),
       signInSourceControlToken: (input) =>
         transport.request((client) => client[WS_METHODS.serverSignInSourceControlToken](input)),
       signOutSourceControlHost: (input) =>

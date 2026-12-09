@@ -1,12 +1,17 @@
 import type { BitbucketCredentialAuthType, EnvironmentId } from "@threadlines/contracts";
-import { normalizeSourceControlAuthHost } from "@threadlines/shared/sourceControl";
+import {
+  normalizeAzureDevOpsOrganization,
+  normalizeSourceControlAuthHost,
+} from "@threadlines/shared/sourceControl";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useId, useState, type FormEvent } from "react";
 
 import { jiraSaveCredentialsMutationOptions } from "../../lib/issuesReactQuery";
 import {
   saveBitbucketCredentials,
+  signInAzureDevOpsPat,
   signInSourceControlToken,
+  useSourceControlSetup,
 } from "../../lib/sourceControlDiscoveryState";
 import { Button } from "../ui/button";
 import {
@@ -21,6 +26,7 @@ import {
 import { Input } from "../ui/input";
 import { Label } from "../ui/label";
 import { SegmentedControl, SegmentedControlItem } from "../ui/segmented-control";
+import { AzureDevOpsSignInAction } from "./AzureDevOpsSignInAction";
 import { GitHubSignInAction } from "./GitHubSignInAction";
 
 type GitHubAuthMethod = "browser" | "token";
@@ -802,6 +808,234 @@ export function BitbucketCredentialsDialog({
             environmentId={environmentId}
             initialAuthType={initialAuthType}
             initialEmail={initialEmail}
+          />
+        ) : null}
+      </DialogPopup>
+    </Dialog>
+  );
+}
+
+type AzureDevOpsAuthMethod = "browser" | "token";
+
+function AzureDevOpsHostAuthForm({
+  onClose,
+  environmentId,
+  hasEntraSignedIn,
+  isEnvPatActive,
+}: {
+  readonly onClose: () => void;
+  readonly environmentId?: EnvironmentId | null | undefined;
+  readonly hasEntraSignedIn: boolean;
+  readonly isEnvPatActive: boolean;
+}) {
+  const organizationId = useId();
+  const tokenId = useId();
+  const { azureAuth } = useSourceControlSetup({ environmentId });
+  const browserSignInRunning = azureAuth?.status === "running";
+  const [method, setMethod] = useState<AzureDevOpsAuthMethod>(
+    isEnvPatActive || browserSignInRunning ? "browser" : hasEntraSignedIn ? "token" : "browser",
+  );
+  const [organization, setOrganization] = useState("");
+  const [token, setToken] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const effectiveMethod: AzureDevOpsAuthMethod =
+    isEnvPatActive || browserSignInRunning ? "browser" : method;
+
+  const trimmedOrganization = organization.trim();
+  const normalizedOrganization =
+    trimmedOrganization.length > 0 ? normalizeAzureDevOpsOrganization(trimmedOrganization) : null;
+  const organizationInvalid = trimmedOrganization.length > 0 && normalizedOrganization === null;
+  const canSubmit = normalizedOrganization !== null && token.trim().length > 0;
+
+  const handleSubmit = async (event: FormEvent) => {
+    event.preventDefault();
+    if (effectiveMethod !== "token" || isEnvPatActive || browserSignInRunning || submitting) return;
+    if (normalizedOrganization === null) {
+      setError(
+        "Enter a valid Azure DevOps organization name or URL (for example contoso or https://dev.azure.com/contoso).",
+      );
+      return;
+    }
+    const trimmedToken = token.trim();
+    if (trimmedToken.length === 0) {
+      setError("Paste a personal access token.");
+      return;
+    }
+    setSubmitting(true);
+    setError(null);
+    try {
+      await signInAzureDevOpsPat({
+        environmentId,
+        organization: normalizedOrganization,
+        token: trimmedToken,
+      });
+      onClose();
+    } catch (cause) {
+      setError(
+        cause instanceof Error
+          ? cause.message
+          : `Could not sign in to Azure DevOps organization ${normalizedOrganization}.`,
+      );
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <form onSubmit={(event) => void handleSubmit(event)} className="flex min-h-0 flex-1 flex-col">
+      <DialogPanel className="space-y-4">
+        {!isEnvPatActive ? (
+          <div className="space-y-2">
+            <span className="block text-xs font-medium text-foreground">Sign-in method</span>
+            <SegmentedControl<AzureDevOpsAuthMethod>
+              value={effectiveMethod}
+              onValueChange={(value) => {
+                if (browserSignInRunning) return;
+                setMethod(value);
+                setError(null);
+              }}
+              aria-label="Azure DevOps sign-in method"
+            >
+              <SegmentedControlItem value="browser" disabled={submitting}>
+                Browser
+              </SegmentedControlItem>
+              <SegmentedControlItem value="token" disabled={submitting || browserSignInRunning}>
+                Access token
+              </SegmentedControlItem>
+            </SegmentedControl>
+          </div>
+        ) : null}
+
+        {effectiveMethod === "browser" ? (
+          <div className="space-y-3 rounded-lg bg-muted/50 px-3.5 py-3">
+            <p className="text-xs text-muted-foreground">
+              Sign in to Azure CLI with Microsoft Entra ID using a browser device code. Unlocks
+              repository browsing across organizations, pull requests, inline diffs, automation, and
+              Azure Boards.
+            </p>
+            {isEnvPatActive ? (
+              <p className="text-xs text-muted-foreground">
+                <code className="font-mono text-foreground">AZURE_DEVOPS_EXT_PAT</code> is set on
+                this server, so organization tokens are managed by server environment variables.
+              </p>
+            ) : null}
+            <AzureDevOpsSignInAction
+              environmentId={environmentId}
+              buttonLabel="Start browser sign-in"
+              align="start"
+              onSucceeded={onClose}
+            />
+          </div>
+        ) : (
+          <>
+            <div className="space-y-1.5">
+              <Label htmlFor={organizationId}>Organization</Label>
+              <Input
+                id={organizationId}
+                type="text"
+                size="sm"
+                value={organization}
+                onChange={(event) => {
+                  setOrganization(event.target.value);
+                  setError(null);
+                }}
+                placeholder="contoso or https://dev.azure.com/contoso"
+                spellCheck={false}
+                autoComplete="off"
+                autoFocus
+                disabled={submitting}
+              />
+              {organizationInvalid ? (
+                <p className="text-xs text-destructive-foreground">
+                  Enter an Azure DevOps organization name,{" "}
+                  <code className="font-mono">https://dev.azure.com/org</code>, or{" "}
+                  <code className="font-mono">https://org.visualstudio.com</code>.
+                </p>
+              ) : (
+                <p className="text-xs text-muted-foreground">
+                  Enter your Azure DevOps organization name or URL.
+                </p>
+              )}
+            </div>
+
+            <div className="space-y-1.5">
+              <Label htmlFor={tokenId}>Personal access token</Label>
+              <Input
+                id={tokenId}
+                type="password"
+                size="sm"
+                value={token}
+                onChange={(event) => {
+                  setToken(event.target.value);
+                  setError(null);
+                }}
+                placeholder="Paste your Azure DevOps PAT"
+                autoComplete="off"
+                disabled={submitting}
+              />
+              <p className="text-xs text-muted-foreground">
+                Verified directly against Azure DevOps and stored via Azure CLI&apos;s credential
+                store (OS keyring when available, or a local file fallback without a keyring).
+                Supports pull requests, Git actions, and browsing repositories in this organization;
+                Azure Boards requires Microsoft Entra ID.
+              </p>
+            </div>
+          </>
+        )}
+
+        {error ? (
+          <p role="alert" className="text-xs text-destructive-foreground">
+            {error}
+          </p>
+        ) : null}
+      </DialogPanel>
+      <DialogFooter>
+        <Button type="button" variant="outline" size="sm" disabled={submitting} onClick={onClose}>
+          {effectiveMethod === "browser" ? "Close" : "Cancel"}
+        </Button>
+        {effectiveMethod === "token" ? (
+          <Button type="submit" size="sm" disabled={submitting || !canSubmit}>
+            {submitting ? "Signing in…" : "Sign in"}
+          </Button>
+        ) : null}
+      </DialogFooter>
+    </form>
+  );
+}
+
+export function AzureDevOpsHostAuthDialog({
+  open,
+  onOpenChange,
+  environmentId,
+  hasEntraSignedIn,
+  isEnvPatActive,
+}: {
+  readonly open: boolean;
+  readonly onOpenChange: (open: boolean) => void;
+  readonly environmentId?: EnvironmentId | null | undefined;
+  readonly hasEntraSignedIn: boolean;
+  readonly isEnvPatActive: boolean;
+}) {
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogPopup className="max-w-md">
+        <DialogHeader>
+          <DialogTitle>
+            {hasEntraSignedIn && !isEnvPatActive
+              ? "Add Azure DevOps organization"
+              : "Sign in to Azure DevOps"}
+          </DialogTitle>
+          <DialogDescription>
+            Credentials are stored by Azure CLI on this server and never leave it.
+          </DialogDescription>
+        </DialogHeader>
+        {open ? (
+          <AzureDevOpsHostAuthForm
+            onClose={() => onOpenChange(false)}
+            environmentId={environmentId}
+            hasEntraSignedIn={hasEntraSignedIn}
+            isEnvPatActive={isEnvPatActive}
           />
         ) : null}
       </DialogPopup>

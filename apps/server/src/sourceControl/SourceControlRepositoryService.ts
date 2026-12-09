@@ -175,9 +175,15 @@ export const make = Effect.fn("makeSourceControlRepositoryService")(function* ()
                   return null;
                 }
                 if (normalizedHost !== null) {
-                  const hostAccount = (matched.auth.accounts ?? []).find(
+                  const hostAccounts = (matched.auth.accounts ?? []).filter(
                     (account) => canonicalSourceControlHost(account.host) === normalizedHost,
                   );
+                  const hostAccount =
+                    hostAccounts.find(
+                      (account) => account.status === "authenticated" && account.active === true,
+                    ) ??
+                    hostAccounts.find((account) => account.status === "authenticated") ??
+                    hostAccounts[0];
                   if (hostAccount?.preferredProtocol) {
                     return hostAccount.preferredProtocol;
                   }

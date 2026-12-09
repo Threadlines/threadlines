@@ -5,6 +5,7 @@ import * as NodePath from "node:path";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
@@ -16,8 +17,11 @@ import {
   type VcsError,
 } from "@threadlines/contracts";
 import { parseGitRemoteEndpoint } from "@threadlines/shared/git";
+import { buildAzureDevOpsOrganizationUrl } from "@threadlines/shared/sourceControl";
 
+import { ServerSecretStore } from "../auth/Services/ServerSecretStore.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
+import * as AzureDevOpsAuth from "./AzureDevOpsAuth.ts";
 import * as AzureDevOpsPullRequests from "./azureDevOpsPullRequests.ts";
 import * as SourceControlProvider from "./SourceControlProvider.ts";
 
@@ -603,6 +607,8 @@ function encodeInvokeParamPairs(
 export const make = Effect.fn("makeAzureDevOpsCli")(function* () {
   const process = yield* VcsProcess.VcsProcess;
   const fileSystem = yield* Effect.serviceOption(FileSystem.FileSystem);
+  const httpClient = yield* Effect.serviceOption(HttpClient.HttpClient);
+  const secretStore = yield* Effect.serviceOption(ServerSecretStore);
 
   const cleanupTempDir = (dirToRemove: string) => {
     if (Option.isSome(fileSystem)) {
@@ -1188,14 +1194,243 @@ export const make = Effect.fn("makeAzureDevOpsCli")(function* () {
           });
         }
 
-        const profileOutput = yield* rest({
-          operation: "listRepositories.profile",
-          cwd: input.cwd,
-          method: "get",
-          url: `https://app.vssps.visualstudio.com/_apis/profile/profiles/me?api-version=${AZURE_DEVOPS_REST_API_VERSION}`,
+        const readPatOrganizations = Effect.gen(function* () {
+          const tracked =
+            yield* AzureDevOpsAuth.readTrackedAzureDevOpsPatOrganizations(secretStore);
+          const defaultOrg = yield* execute({
+            cwd: input.cwd,
+            args: ["devops", "configure", "-l", "--only-show-errors"],
+            timeoutMs: 5_000,
+          }).pipe(
+            Effect.map((out) => AzureDevOpsAuth.parseAzureDevOpsDefaultOrganization(out.stdout)),
+            Effect.catch(() => Effect.succeed(null)),
+          );
+          const orgs: string[] = [];
+          const seen = new Set<string>();
+          for (const candidate of [
+            ...(defaultOrg !== null ? [defaultOrg] : []),
+            ...tracked.map((entry) => entry.organization),
+          ]) {
+            const key = candidate.toLowerCase();
+            if (seen.has(key)) continue;
+            seen.add(key);
+            orgs.push(candidate);
+          }
+          return orgs;
         });
+
+        const listOrgReposViaPatInvoke = (org: string) =>
+          Effect.gen(function* () {
+            const orgUrl = buildAzureDevOpsOrganizationUrl(org);
+            if (orgUrl === null) {
+              return yield* new AzureDevOpsCliError({
+                operation: "listRepositories",
+                detail: `Invalid Azure DevOps organization "${org}".`,
+              });
+            }
+            const output = yield* executeJson({
+              cwd: input.cwd,
+              args: [
+                "devops",
+                "invoke",
+                "--area",
+                "git",
+                "--resource",
+                "repositories",
+                "--organization",
+                orgUrl,
+                "--api-version",
+                AZURE_DEVOPS_REST_API_VERSION,
+              ],
+              maxOutputBytes: AZURE_ORG_REPOSITORIES_MAX_OUTPUT_BYTES,
+            });
+            if (output.stdoutTruncated) {
+              return yield* new AzureDevOpsCliError({
+                operation: "listRepositories",
+                detail: `Azure DevOps repository listing for organization "${org}" exceeded the output size limit.`,
+              });
+            }
+            const response = yield* decodeAzureDevOpsJson(
+              output.stdout.trim(),
+              RawAzureDevOpsRepositoriesResponseSchema,
+              "listRepositories",
+              "Azure DevOps CLI returned invalid repositories JSON.",
+            );
+            return response.value
+              .filter((repo) => repo.isDisabled !== true)
+              .map((repo) => normalizeRepositoryCloneUrls(repo, org));
+          });
+
+        const collectReposFromOrgs = (
+          orgs: ReadonlyArray<string>,
+          fetchOrg: (
+            org: string,
+          ) => Effect.Effect<ReadonlyArray<AzureDevOpsRepositoryCloneUrls>, AzureDevOpsCliError>,
+        ) =>
+          Effect.gen(function* () {
+            const orgResults = yield* Effect.forEach(orgs, (org) => Effect.result(fetchOrg(org)), {
+              concurrency: 4,
+            });
+            let firstError: AzureDevOpsCliError | null = null;
+            let succeededOrgCount = 0;
+            const orgRepoLists: Array<ReadonlyArray<AzureDevOpsRepositoryCloneUrls>> = [];
+            for (const result of orgResults) {
+              if (Result.isSuccess(result)) {
+                succeededOrgCount += 1;
+                orgRepoLists.push(result.success);
+              } else if (firstError === null) {
+                firstError = result.failure;
+              }
+            }
+            if (succeededOrgCount === 0 && firstError !== null) {
+              return yield* Effect.fail(firstError);
+            }
+            return orgRepoLists.flat();
+          });
+
+        const deduplicateAndCap = (items: ReadonlyArray<AzureDevOpsRepositoryCloneUrls>) => {
+          const seen = new Set<string>();
+          const repositories: AzureDevOpsRepositoryCloneUrls[] = [];
+          for (const repo of items) {
+            const key = repo.nameWithOwner.toLowerCase();
+            if (seen.has(key)) {
+              continue;
+            }
+            seen.add(key);
+            repositories.push(repo);
+            if (repositories.length >= limit) {
+              break;
+            }
+          }
+          return repositories;
+        };
+
+        const listOrgReposViaEnvPat = (org: string, envPat: string) =>
+          Effect.gen(function* () {
+            if (Option.isNone(httpClient)) {
+              return yield* new AzureDevOpsCliError({
+                operation: "listRepositories",
+                detail:
+                  "HTTP client is unavailable to list Azure DevOps repositories with AZURE_DEVOPS_EXT_PAT.",
+              });
+            }
+            const orgUrl = buildAzureDevOpsOrganizationUrl(org);
+            if (orgUrl === null) {
+              return yield* new AzureDevOpsCliError({
+                operation: "listRepositories",
+                detail: `Invalid Azure DevOps organization "${org}".`,
+              });
+            }
+            const basic = Buffer.from(`:${envPat}`, "utf8").toString("base64");
+            const url = `${orgUrl}/_apis/git/repositories?api-version=${AZURE_DEVOPS_REST_API_VERSION}`;
+            const response = yield* httpClient.value
+              .execute(
+                HttpClientRequest.get(url).pipe(
+                  HttpClientRequest.acceptJson,
+                  HttpClientRequest.setHeader("Authorization", `Basic ${basic}`),
+                ),
+              )
+              .pipe(
+                Effect.provideService(FetchHttpClient.RequestInit, { redirect: "manual" }),
+                Effect.timeout(DEFAULT_TIMEOUT_MS),
+                Effect.mapError(
+                  (cause) =>
+                    new AzureDevOpsCliError({
+                      operation: "listRepositories",
+                      detail: `Could not reach Azure DevOps to list repositories for organization "${org}".`,
+                      cause,
+                    }),
+                ),
+              );
+            if (response.status === 200) {
+              const body = yield* response.text.pipe(
+                Effect.mapError(
+                  (cause) =>
+                    new AzureDevOpsCliError({
+                      operation: "listRepositories",
+                      detail: `Could not read Azure DevOps repositories response for organization "${org}".`,
+                      cause,
+                    }),
+                ),
+              );
+              if (Buffer.byteLength(body, "utf8") > AZURE_ORG_REPOSITORIES_MAX_OUTPUT_BYTES) {
+                return yield* new AzureDevOpsCliError({
+                  operation: "listRepositories",
+                  detail: `Azure DevOps repository listing for organization "${org}" exceeded the output size limit.`,
+                });
+              }
+              const parsed = yield* decodeAzureDevOpsJson(
+                body.trim(),
+                RawAzureDevOpsRepositoriesResponseSchema,
+                "listRepositories",
+                "Azure DevOps returned invalid repositories JSON.",
+              );
+              return parsed.value
+                .filter((repo) => repo.isDisabled !== true)
+                .map((repo) => normalizeRepositoryCloneUrls(repo, org));
+            }
+            if (
+              response.status === 203 ||
+              response.status === 401 ||
+              response.status === 403 ||
+              (response.status >= 300 && response.status < 400)
+            ) {
+              return yield* new AzureDevOpsCliError({
+                operation: "listRepositories",
+                detail: `Azure DevOps rejected AZURE_DEVOPS_EXT_PAT for organization "${org}".`,
+              });
+            }
+            if (response.status === 404) {
+              return yield* new AzureDevOpsCliError({
+                operation: "listRepositories",
+                detail: `Azure DevOps organization "${org}" was not found or AZURE_DEVOPS_EXT_PAT cannot access it.`,
+              });
+            }
+            return yield* new AzureDevOpsCliError({
+              operation: "listRepositories",
+              detail: `Azure DevOps returned HTTP ${response.status} while listing repositories for organization "${org}".`,
+            });
+          });
+
+        // When AZURE_DEVOPS_EXT_PAT is configured on the server, query the
+        // organization directly with Basic PAT auth so an active Entra CLI
+        // session cannot satisfy the call with a different identity.
+        const envPat = AzureDevOpsAuth.azureDevOpsEnvPat(globalThis.process.env);
+        if (envPat !== null) {
+          const patOrgs = yield* readPatOrganizations;
+          if (patOrgs.length === 0) {
+            return yield* new AzureDevOpsCliError({
+              operation: "listRepositories",
+              detail:
+                "AZURE_DEVOPS_EXT_PAT is set without a configured default organization. Run `az devops configure --defaults organization=https://dev.azure.com/<org>` or sign in with Microsoft Entra ID.",
+            });
+          }
+          const repos = yield* collectReposFromOrgs(patOrgs, (org) =>
+            listOrgReposViaEnvPat(org, envPat),
+          );
+          return deduplicateAndCap(repos);
+        }
+
+        const profileResult = yield* Effect.result(
+          rest({
+            operation: "listRepositories.profile",
+            cwd: input.cwd,
+            method: "get",
+            url: `https://app.vssps.visualstudio.com/_apis/profile/profiles/me?api-version=${AZURE_DEVOPS_REST_API_VERSION}`,
+          }),
+        );
+        if (Result.isFailure(profileResult)) {
+          // PAT-only fallback when Entra CLI login is not active.
+          const patOrgs = yield* readPatOrganizations;
+          if (patOrgs.length > 0) {
+            const patRepos = yield* collectReposFromOrgs(patOrgs, listOrgReposViaPatInvoke);
+            return deduplicateAndCap(patRepos);
+          }
+          return yield* Effect.fail(profileResult.failure);
+        }
+
         const profile = yield* decodeAzureDevOpsJson(
-          profileOutput.stdout.trim(),
+          profileResult.success.stdout.trim(),
           RawAzureDevOpsProfileSchema,
           "listRepositories",
           "Azure DevOps CLI returned invalid profile JSON.",
@@ -1224,75 +1459,53 @@ export const make = Effect.fn("makeAzureDevOpsCli")(function* () {
           seenOrgs.add(key);
           orgs.push(name);
         }
-        if (orgs.length === 0) {
-          return [];
-        }
+        const entraRepos =
+          orgs.length === 0
+            ? ([] as ReadonlyArray<AzureDevOpsRepositoryCloneUrls>)
+            : yield* collectReposFromOrgs(orgs, (org) =>
+                rest({
+                  operation: "listRepositories.repos",
+                  cwd: input.cwd,
+                  method: "get",
+                  url: `https://dev.azure.com/${encodeURIComponent(org)}/_apis/git/repositories?api-version=${AZURE_DEVOPS_REST_API_VERSION}`,
+                  maxOutputBytes: AZURE_ORG_REPOSITORIES_MAX_OUTPUT_BYTES,
+                }).pipe(
+                  Effect.flatMap((output) =>
+                    output.stdoutTruncated
+                      ? Effect.fail(
+                          new AzureDevOpsCliError({
+                            operation: "listRepositories",
+                            detail: `Azure DevOps repository listing for organization "${org}" exceeded the output size limit.`,
+                          }),
+                        )
+                      : decodeAzureDevOpsJson(
+                          output.stdout.trim(),
+                          RawAzureDevOpsRepositoriesResponseSchema,
+                          "listRepositories",
+                          "Azure DevOps CLI returned invalid repositories JSON.",
+                        ),
+                  ),
+                  Effect.map((response) =>
+                    response.value
+                      .filter((repo) => repo.isDisabled !== true)
+                      .map((repo) => normalizeRepositoryCloneUrls(repo, org)),
+                  ),
+                ),
+              );
 
-        const orgResults = yield* Effect.forEach(
-          orgs,
-          (org) =>
-            Effect.result(
-              rest({
-                operation: "listRepositories.repos",
-                cwd: input.cwd,
-                method: "get",
-                url: `https://dev.azure.com/${encodeURIComponent(org)}/_apis/git/repositories?api-version=${AZURE_DEVOPS_REST_API_VERSION}`,
-                maxOutputBytes: AZURE_ORG_REPOSITORIES_MAX_OUTPUT_BYTES,
-              }).pipe(
-                Effect.flatMap((output) =>
-                  output.stdoutTruncated
-                    ? Effect.fail(
-                        new AzureDevOpsCliError({
-                          operation: "listRepositories",
-                          detail: `Azure DevOps repository listing for organization "${org}" exceeded the output size limit.`,
-                        }),
-                      )
-                    : decodeAzureDevOpsJson(
-                        output.stdout.trim(),
-                        RawAzureDevOpsRepositoriesResponseSchema,
-                        "listRepositories",
-                        "Azure DevOps CLI returned invalid repositories JSON.",
-                      ),
-                ),
-                Effect.map((response) =>
-                  response.value
-                    .filter((repo) => repo.isDisabled !== true)
-                    .map((repo) => normalizeRepositoryCloneUrls(repo, org)),
-                ),
-              ),
-            ),
-          { concurrency: 4 },
+        const trackedPatOrgs =
+          yield* AzureDevOpsAuth.readTrackedAzureDevOpsPatOrganizations(secretStore);
+        const entraOrgSet = new Set(orgs.map((org) => org.toLowerCase()));
+        const extraPatOrgs = trackedPatOrgs
+          .map((entry) => entry.organization)
+          .filter((org) => !entraOrgSet.has(org.toLowerCase()));
+        if (extraPatOrgs.length === 0) {
+          return deduplicateAndCap(entraRepos);
+        }
+        const extraRepos = yield* collectReposFromOrgs(extraPatOrgs, listOrgReposViaPatInvoke).pipe(
+          Effect.catch(() => Effect.succeed([] as ReadonlyArray<AzureDevOpsRepositoryCloneUrls>)),
         );
-
-        let firstError: AzureDevOpsCliError | null = null;
-        let succeededOrgCount = 0;
-        const orgRepoLists: Array<ReadonlyArray<AzureDevOpsRepositoryCloneUrls>> = [];
-        for (const result of orgResults) {
-          if (Result.isSuccess(result)) {
-            succeededOrgCount += 1;
-            orgRepoLists.push(result.success);
-          } else if (firstError === null) {
-            firstError = result.failure;
-          }
-        }
-        if (succeededOrgCount === 0 && firstError !== null) {
-          return yield* Effect.fail(firstError);
-        }
-
-        const seen = new Set<string>();
-        const repositories: AzureDevOpsRepositoryCloneUrls[] = [];
-        for (const repo of orgRepoLists.flat()) {
-          const key = repo.nameWithOwner.toLowerCase();
-          if (seen.has(key)) {
-            continue;
-          }
-          seen.add(key);
-          repositories.push(repo);
-          if (repositories.length >= limit) {
-            break;
-          }
-        }
-        return repositories;
+        return deduplicateAndCap([...entraRepos, ...extraRepos]);
       }),
     createRepository: (input) => {
       const repository = parseRepositorySpecifier(input.repository);

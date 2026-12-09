@@ -167,6 +167,11 @@ function createBrowserLocalApi(resolveRpcClient?: () => WsRpcClient | null): Loc
       getSourceControlSetup: () => withServer((server) => server.getSourceControlSetup()),
       startGitHubAuth: (input) => withServer((server) => server.startGitHubAuth(input)),
       cancelGitHubAuth: (input) => withServer((server) => server.cancelGitHubAuth(input)),
+      switchGitHubAccount: (input) => withServer((server) => server.switchGitHubAccount(input)),
+      startAzureDevOpsAuth: () => withServer((server) => server.startAzureDevOpsAuth()),
+      cancelAzureDevOpsAuth: () => withServer((server) => server.cancelAzureDevOpsAuth()),
+      signInAzureDevOpsPat: (input) => withServer((server) => server.signInAzureDevOpsPat(input)),
+      signOutAzureDevOps: (input) => withServer((server) => server.signOutAzureDevOps(input)),
       signInSourceControlToken: (input) =>
         withServer((server) => server.signInSourceControlToken(input)),
       signOutSourceControlHost: (input) =>

@@ -374,6 +374,10 @@ import type {
   GitHubAuthState,
   StartGitHubAuthInput,
   CancelGitHubAuthInput,
+  GitHubAccountSwitchInput,
+  AzureDevOpsAuthState,
+  AzureDevOpsPatSignInInput,
+  AzureDevOpsSignOutInput,
   SourceControlTokenSignInInput,
   SourceControlHostSignOutInput,
   SourceControlHostAuthResult,
@@ -2243,6 +2247,13 @@ export interface LocalApi {
     getSourceControlSetup: () => Promise<SourceControlSetupState>;
     startGitHubAuth: (input?: StartGitHubAuthInput) => Promise<GitHubAuthState>;
     cancelGitHubAuth: (input?: CancelGitHubAuthInput) => Promise<void>;
+    switchGitHubAccount: (input: GitHubAccountSwitchInput) => Promise<SourceControlHostAuthResult>;
+    startAzureDevOpsAuth: () => Promise<AzureDevOpsAuthState>;
+    cancelAzureDevOpsAuth: () => Promise<void>;
+    signInAzureDevOpsPat: (
+      input: AzureDevOpsPatSignInInput,
+    ) => Promise<SourceControlHostAuthResult>;
+    signOutAzureDevOps: (input: AzureDevOpsSignOutInput) => Promise<SourceControlHostAuthResult>;
     signInSourceControlToken: (
       input: SourceControlTokenSignInInput,
     ) => Promise<SourceControlHostAuthResult>;

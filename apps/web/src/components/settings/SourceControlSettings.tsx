@@ -114,8 +114,10 @@ import { evictPullRequestQueriesForEnvironment } from "../../lib/pullRequestsRea
 import {
   clearBitbucketCredentials,
   refreshSourceControlDiscovery,
+  signOutAzureDevOps,
   signOutSourceControlHost,
   subscribeSourceControlAuthChanges,
+  switchGitHubAccount,
   useSourceControlDiscovery,
   useSourceControlSetup,
 } from "../../lib/sourceControlDiscoveryState";
@@ -198,8 +200,10 @@ import {
 } from "./settingsPlaceAvailability";
 import { CompactVersionAdvisory, SourceControlToolProgress } from "./CompactVersionAdvisory";
 import { IssueTrackersSection } from "./IssueTrackersSection";
+import { AzureDevOpsSignInAction, AzureDevOpsSignInStatus } from "./AzureDevOpsSignInAction";
 import { GitHubSignInAction, GitHubSignInStatus } from "./GitHubSignInAction";
 import {
+  AzureDevOpsHostAuthDialog,
   BitbucketCredentialsDialog,
   GiteaHostAuthDialog,
   GitHubHostAuthDialog,
@@ -328,6 +332,7 @@ function itemStatusLabel(
   item: VcsDiscoveryItem | SourceControlProviderDiscoveryItem,
   hostAuthSupported: boolean,
   giteaHostAuthSupported: boolean,
+  azureDevOpsHostAuthSupported: boolean,
 ): { readonly label: string; readonly tone: "muted" | "warning" } | null {
   if (isProviderDiscoveryItem(item)) {
     if (item.status !== "available") {
@@ -338,12 +343,20 @@ function itemStatusLabel(
     const isBitbucketEnvManaged =
       item.kind === "bitbucket" &&
       Boolean(item.auth.accounts?.some((entry) => entry.source === "env"));
+    const azureAccounts = item.kind === "azure-devops" ? (item.auth.accounts ?? []) : [];
+    const hasAzureEntraSignedIn = azureAccounts.some(
+      (entry) => entry.azureAuthMode === "entra" && entry.status === "authenticated",
+    );
+    const isAzureEnvPatActive = azureAccounts.some((entry) => entry.source === "env");
     const hasInlineHostAuthAction =
       (hostAuthSupported &&
         (item.kind === "github" ||
           item.kind === "gitlab" ||
           (item.kind === "bitbucket" && !isBitbucketEnvManaged))) ||
-      (giteaHostAuthSupported && item.kind === "gitea");
+      (giteaHostAuthSupported && item.kind === "gitea") ||
+      (azureDevOpsHostAuthSupported &&
+        item.kind === "azure-devops" &&
+        !(hasAzureEntraSignedIn && isAzureEnvPatActive));
     if (item.auth.status === "authenticated") {
       return hasInlineHostAuthAction ? null : { label: "Ready", tone: "muted" };
     }
@@ -395,12 +408,14 @@ function itemSummary({
   authAccount,
   hostAuthSupported,
   giteaHostAuthSupported,
+  azureDevOpsHostAuthSupported,
 }: {
   readonly item: VcsDiscoveryItem | SourceControlProviderDiscoveryItem;
   readonly auth: SourceControlProviderAuth | null;
   readonly authAccount: string | null;
   readonly hostAuthSupported: boolean;
   readonly giteaHostAuthSupported: boolean;
+  readonly azureDevOpsHostAuthSupported: boolean;
 }) {
   if (item.status !== "available") {
     return <span>Not available on this server: {item.installHint}</span>;
@@ -419,15 +434,69 @@ function itemSummary({
           <span>Saved Bitbucket credentials need attention.</span>
         );
       }
-      const authenticatedCount = accounts.filter(
-        (entry) => entry.status === "authenticated",
-      ).length;
-      if (authenticatedCount > 0) {
+      if (item.kind === "azure-devops") {
+        const entraSignedIn = accounts.some(
+          (entry) => entry.azureAuthMode === "entra" && entry.status === "authenticated",
+        );
+        const envPatEntry = accounts.find((entry) => entry.source === "env");
+        const patEntries = accounts.filter(
+          (entry) => entry.azureAuthMode === "pat" && entry.source !== "env",
+        );
+        const authenticatedPatCount = patEntries.filter(
+          (entry) => entry.status === "authenticated",
+        ).length;
+        const activePatCount = patEntries.filter(
+          (entry) => entry.status !== "unauthenticated",
+        ).length;
+        if (entraSignedIn && envPatEntry) {
+          return <span>Signed in with Entra ID (environment token active).</span>;
+        }
+        if (envPatEntry && !entraSignedIn) {
+          return envPatEntry.status === "unauthenticated" ? (
+            <span>Environment token needs attention.</span>
+          ) : (
+            <span>Managed by server environment variables.</span>
+          );
+        }
+        if (entraSignedIn && activePatCount > 0) {
+          return (
+            <span>
+              Signed in with Entra ID and {activePatCount}{" "}
+              {activePatCount === 1 ? "organization token" : "organization tokens"}.
+            </span>
+          );
+        }
+        if (entraSignedIn) {
+          return <span>Signed in with Microsoft Entra ID.</span>;
+        }
+        if (authenticatedPatCount > 0) {
+          return (
+            <span>
+              Signed in to {authenticatedPatCount}{" "}
+              {authenticatedPatCount === 1 ? "organization" : "organizations"}.
+            </span>
+          );
+        }
+        return <span>Saved organization tokens need attention.</span>;
+      }
+      const authenticatedEntries = accounts.filter((entry) => entry.status === "authenticated");
+      if (authenticatedEntries.length > 0) {
+        const distinctHostCount = new Set(
+          authenticatedEntries.map((entry) => entry.host.toLowerCase()),
+        ).size;
+        if (authenticatedEntries.length === distinctHostCount) {
+          return (
+            <span>
+              {distinctHostCount === 1
+                ? "Signed in on 1 host."
+                : `Signed in on ${distinctHostCount} hosts.`}
+            </span>
+          );
+        }
         return (
           <span>
-            {authenticatedCount === 1
-              ? "Signed in on 1 host."
-              : `Signed in on ${authenticatedCount} hosts.`}
+            Signed in on {distinctHostCount} {distinctHostCount === 1 ? "host" : "hosts"} (
+            {authenticatedEntries.length} accounts).
           </span>
         );
       }
@@ -479,6 +548,14 @@ function itemSummary({
           </span>
         );
       }
+      if (item.kind === "azure-devops" && azureDevOpsHostAuthSupported) {
+        return (
+          <span>
+            Sign in with Microsoft Entra ID or an organization access token to browse repositories
+            and use pull requests.
+          </span>
+        );
+      }
       return (
         <span>
           {item.label} is not authenticated on this server. Sign in or configure credentials using
@@ -501,12 +578,22 @@ function itemSummary({
   return <span>Ready for local repositories and worktrees.</span>;
 }
 
+function accountEntryKey(entry: SourceControlProviderAccount): string {
+  const account = optionLabel(entry.account) ?? "";
+  return `${entry.host}:${entry.organization ?? ""}:${account}:${entry.azureAuthMode ?? ""}:${entry.source ?? ""}`;
+}
+
 function ProviderAccountList({
   provider,
   accounts,
   hostAuthSupported,
   giteaHostAuthSupported,
+  gitHubAccountSwitchSupported,
+  azureDevOpsHostAuthSupported,
+  githubBrowserRunningHost,
+  azureBrowserRunning,
   busyKey,
+  onSwitchGitHubAccount,
   onSignOut,
   onDisconnectBitbucket,
 }: {
@@ -514,25 +601,74 @@ function ProviderAccountList({
   readonly accounts: ReadonlyArray<SourceControlProviderAccount>;
   readonly hostAuthSupported: boolean;
   readonly giteaHostAuthSupported: boolean;
+  readonly gitHubAccountSwitchSupported: boolean;
+  readonly azureDevOpsHostAuthSupported: boolean;
+  readonly githubBrowserRunningHost: string | null;
+  readonly azureBrowserRunning: boolean;
   readonly busyKey: string | null;
+  readonly onSwitchGitHubAccount: (entry: SourceControlProviderAccount) => void;
   readonly onSignOut: (entry: SourceControlProviderAccount) => void;
   readonly onDisconnectBitbucket: () => void;
 }) {
   if (accounts.length === 0) return null;
+
+  const hostCounts = new Map<string, number>();
+  const hostHasEnv = new Set<string>();
+  for (const entry of accounts) {
+    const hostKey = entry.host.toLowerCase();
+    hostCounts.set(hostKey, (hostCounts.get(hostKey) ?? 0) + 1);
+    if (entry.source === "env") {
+      hostHasEnv.add(hostKey);
+    }
+  }
 
   return (
     <ul className="mt-2 space-y-1.5 pl-7" aria-label="Configured hosts">
       {accounts.map((entry) => {
         const account = optionLabel(entry.account);
         const detail = optionLabel(entry.detail);
-        const entryKey = `${entry.host}:${account ?? ""}`;
-        const isBusy = busyKey === entryKey || busyKey === "bitbucket";
+        const entryKey = accountEntryKey(entry);
+        const hostKey = entry.host.toLowerCase();
+        const isMultiAccountGitHubHost =
+          provider === "github" && (hostCounts.get(hostKey) ?? 0) > 1;
+        const isSwitching = busyKey === `switch:${entryKey}`;
+        const isSigningOut = busyKey === `signout:${entryKey}`;
+        const isDisconnectingBitbucket = busyKey === "bitbucket";
+        const canSwitchGitHubAccount =
+          isMultiAccountGitHubHost &&
+          gitHubAccountSwitchSupported &&
+          entry.status === "authenticated" &&
+          entry.active !== true &&
+          account !== null &&
+          entry.source !== "env" &&
+          !hostHasEnv.has(hostKey) &&
+          githubBrowserRunningHost?.toLowerCase() !== hostKey;
+        const canSignOutAzure =
+          provider === "azure-devops" &&
+          azureDevOpsHostAuthSupported &&
+          !azureBrowserRunning &&
+          entry.source !== "env" &&
+          ((entry.azureAuthMode === "entra" && account !== null) ||
+            (entry.azureAuthMode === "pat" && Boolean(entry.organization)));
         const canSignOutHost =
-          ((hostAuthSupported && (provider === "github" || provider === "gitlab")) ||
+          (((hostAuthSupported && (provider === "github" || provider === "gitlab")) ||
             (giteaHostAuthSupported && provider === "gitea")) &&
-          entry.source !== "env";
+            entry.source !== "env") ||
+          canSignOutAzure;
         const canDisconnectBitbucket =
           hostAuthSupported && provider === "bitbucket" && entry.source === "saved";
+        const hostDisplay =
+          provider === "azure-devops" && entry.organization
+            ? `${entry.host}/${entry.organization}`
+            : entry.host;
+        const signOutAriaLabel =
+          provider === "azure-devops"
+            ? entry.azureAuthMode === "entra" && account
+              ? `Sign out ${account} from Azure CLI`
+              : `Sign out of Azure DevOps organization ${entry.organization ?? entry.host}`
+            : account
+              ? `Sign out ${account} from ${entry.host}`
+              : `Sign out of ${entry.host}`;
 
         return (
           <li
@@ -547,10 +683,20 @@ function ProviderAccountList({
                 )}
                 aria-hidden
               />
-              <span className="truncate font-mono text-[12px] text-foreground">{entry.host}</span>
+              <span className="truncate font-mono text-[12px] text-foreground">{hostDisplay}</span>
               {account ? (
                 <RedactedAccount account={account} />
               ) : entry.authType === "access-token" ? (
+                <span className="text-muted-foreground">Access token</span>
+              ) : null}
+              {isMultiAccountGitHubHost && entry.active === true ? (
+                <span className="text-muted-foreground">Active</span>
+              ) : null}
+              {provider === "azure-devops" && entry.azureAuthMode === "entra" ? (
+                <span className="text-muted-foreground">Entra ID</span>
+              ) : provider === "azure-devops" &&
+                entry.azureAuthMode === "pat" &&
+                entry.source !== "env" ? (
                 <span className="text-muted-foreground">Access token</span>
               ) : null}
               {entry.authType === "api-token" ? (
@@ -565,32 +711,47 @@ function ProviderAccountList({
                 <span className="text-warning-foreground">{detail}</span>
               ) : null}
             </div>
-            {canSignOutHost ? (
-              <Button
-                type="button"
-                size="xs"
-                variant="ghost"
-                className="h-6 px-2 text-xs text-muted-foreground hover:text-foreground"
-                disabled={busyKey !== null}
-                aria-label={
-                  account ? `Sign out ${account} from ${entry.host}` : `Sign out of ${entry.host}`
-                }
-                onClick={() => onSignOut(entry)}
-              >
-                {isBusy ? "Signing out…" : "Sign out"}
-              </Button>
-            ) : canDisconnectBitbucket ? (
-              <Button
-                type="button"
-                size="xs"
-                variant="ghost"
-                className="h-6 px-2 text-xs text-muted-foreground hover:text-foreground"
-                disabled={busyKey !== null}
-                aria-label="Disconnect Bitbucket"
-                onClick={onDisconnectBitbucket}
-              >
-                {isBusy ? "Disconnecting…" : "Disconnect"}
-              </Button>
+            {canSwitchGitHubAccount || canSignOutHost || canDisconnectBitbucket ? (
+              <div className="flex shrink-0 items-center gap-1">
+                {canSwitchGitHubAccount && account ? (
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="ghost"
+                    className="h-6 px-2 text-xs text-muted-foreground hover:text-foreground"
+                    disabled={busyKey !== null}
+                    aria-label={`Use ${account} on ${entry.host}`}
+                    onClick={() => onSwitchGitHubAccount(entry)}
+                  >
+                    {isSwitching ? "Switching…" : "Use account"}
+                  </Button>
+                ) : null}
+                {canSignOutHost ? (
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="ghost"
+                    className="h-6 px-2 text-xs text-muted-foreground hover:text-foreground"
+                    disabled={busyKey !== null}
+                    aria-label={signOutAriaLabel}
+                    onClick={() => onSignOut(entry)}
+                  >
+                    {isSigningOut ? "Signing out…" : "Sign out"}
+                  </Button>
+                ) : canDisconnectBitbucket ? (
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="ghost"
+                    className="h-6 px-2 text-xs text-muted-foreground hover:text-foreground"
+                    disabled={busyKey !== null}
+                    aria-label="Disconnect Bitbucket"
+                    onClick={onDisconnectBitbucket}
+                  >
+                    {isDisconnectingBitbucket ? "Disconnecting…" : "Disconnect"}
+                  </Button>
+                ) : null}
+              </div>
             ) : null}
           </li>
         );
@@ -604,17 +765,22 @@ function DiscoveryItemRow({
   environmentId,
   hostAuthSupported,
   giteaHostAuthSupported,
+  gitHubAccountSwitchSupported,
+  azureDevOpsHostAuthSupported,
 }: {
   readonly item: VcsDiscoveryItem | SourceControlProviderDiscoveryItem;
   readonly environmentId?: EnvironmentId | null;
   readonly hostAuthSupported: boolean;
   readonly giteaHostAuthSupported: boolean;
+  readonly gitHubAccountSwitchSupported: boolean;
+  readonly azureDevOpsHostAuthSupported: boolean;
 }) {
-  const { githubAuth } = useSourceControlSetup({ environmentId });
+  const { githubAuth, azureAuth } = useSourceControlSetup({ environmentId });
   const [githubDialogOpen, setGitHubDialogOpen] = useState(false);
   const [gitlabDialogOpen, setGitLabDialogOpen] = useState(false);
   const [giteaDialogOpen, setGiteaDialogOpen] = useState(false);
   const [bitbucketDialogOpen, setBitbucketDialogOpen] = useState(false);
+  const [azureDialogOpen, setAzureDialogOpen] = useState(false);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
 
@@ -622,12 +788,24 @@ function DiscoveryItemRow({
   const auth = isProviderDiscoveryItem(item) ? item.auth : null;
   const authAccount = auth ? optionLabel(auth.account) : null;
   const accounts = auth?.accounts ?? [];
-  const statusLabel = itemStatusLabel(item, hostAuthSupported, giteaHostAuthSupported);
+  const statusLabel = itemStatusLabel(
+    item,
+    hostAuthSupported,
+    giteaHostAuthSupported,
+    azureDevOpsHostAuthSupported,
+  );
   const githubBrowserRunning =
     isProviderDiscoveryItem(item) &&
     item.kind === "github" &&
     item.status === "available" &&
     githubAuth.status === "running";
+  const githubBrowserRunningHost = githubBrowserRunning ? (githubAuth.host ?? "github.com") : null;
+  const azureBrowserRunning =
+    azureDevOpsHostAuthSupported &&
+    isProviderDiscoveryItem(item) &&
+    item.kind === "azure-devops" &&
+    item.status === "available" &&
+    azureAuth?.status === "running";
   const showGitHubSignInAction =
     isProviderDiscoveryItem(item) &&
     item.kind === "github" &&
@@ -663,6 +841,21 @@ function DiscoveryItemRow({
     item.kind === "bitbucket" &&
     item.status === "available" &&
     !isBitbucketEnvManaged;
+  const hasAzureEntraSignedIn =
+    isProviderDiscoveryItem(item) &&
+    item.kind === "azure-devops" &&
+    accounts.some((entry) => entry.azureAuthMode === "entra" && entry.status === "authenticated");
+  const isAzureEnvPatActive =
+    isProviderDiscoveryItem(item) &&
+    item.kind === "azure-devops" &&
+    accounts.some((entry) => entry.source === "env");
+  const showAzureAuthButton =
+    azureDevOpsHostAuthSupported &&
+    isProviderDiscoveryItem(item) &&
+    item.kind === "azure-devops" &&
+    item.status === "available" &&
+    !azureBrowserRunning &&
+    !(hasAzureEntraSignedIn && isAzureEnvPatActive);
 
   const hasGitHubCloudSignedIn =
     isProviderDiscoveryItem(item) &&
@@ -680,16 +873,70 @@ function DiscoveryItemRow({
         item.auth.status === "authenticated" &&
         optionLabel(item.auth.host) === "gitlab.com"));
 
-  const handleSignOut = (entry: SourceControlProviderAccount) => {
-    if (
-      !isProviderDiscoveryItem(item) ||
-      (item.kind !== "github" && item.kind !== "gitlab" && item.kind !== "gitea")
-    ) {
+  const handleSwitchGitHubAccount = (entry: SourceControlProviderAccount) => {
+    if (!isProviderDiscoveryItem(item) || item.kind !== "github") {
       return;
     }
     const account = optionLabel(entry.account);
-    const entryKey = `${entry.host}:${account ?? ""}`;
-    setBusyKey(entryKey);
+    if (!account) {
+      return;
+    }
+    const entryKey = accountEntryKey(entry);
+    setBusyKey(`switch:${entryKey}`);
+    setActionError(null);
+    void switchGitHubAccount({
+      environmentId,
+      host: entry.host,
+      account,
+    })
+      .catch((cause: unknown) => {
+        setActionError(
+          cause instanceof Error
+            ? cause.message
+            : `Could not switch GitHub to ${account} on ${entry.host}.`,
+        );
+      })
+      .finally(() => setBusyKey(null));
+  };
+
+  const handleSignOut = (entry: SourceControlProviderAccount) => {
+    if (!isProviderDiscoveryItem(item)) {
+      return;
+    }
+    const account = optionLabel(entry.account);
+    const entryKey = accountEntryKey(entry);
+
+    if (item.kind === "azure-devops") {
+      setBusyKey(`signout:${entryKey}`);
+      setActionError(null);
+      const request =
+        entry.azureAuthMode === "entra" && account
+          ? signOutAzureDevOps({ environmentId, mode: "entra", account })
+          : entry.azureAuthMode === "pat" && entry.organization
+            ? signOutAzureDevOps({
+                environmentId,
+                mode: "pat",
+                organization: entry.organization,
+              })
+            : null;
+      if (!request) {
+        setBusyKey(null);
+        return;
+      }
+      void request
+        .catch((cause: unknown) => {
+          setActionError(
+            cause instanceof Error ? cause.message : "Could not sign out of Azure DevOps.",
+          );
+        })
+        .finally(() => setBusyKey(null));
+      return;
+    }
+
+    if (item.kind !== "github" && item.kind !== "gitlab" && item.kind !== "gitea") {
+      return;
+    }
+    setBusyKey(`signout:${entryKey}`);
     setActionError(null);
     void signOutSourceControlHost({
       environmentId,
@@ -723,6 +970,16 @@ function DiscoveryItemRow({
     initialBitbucketAuthType === "api-token"
       ? (optionLabel(savedBitbucketEntry?.account ?? Option.none()) ?? "")
       : "";
+  const stackRowActions = showGitHubSignInAction || azureBrowserRunning;
+  const azureBrowserFailureMessage =
+    azureDevOpsHostAuthSupported &&
+    isProviderDiscoveryItem(item) &&
+    item.kind === "azure-devops" &&
+    !azureDialogOpen &&
+    azureAuth?.status === "failed" &&
+    azureAuth.message
+      ? azureAuth.message
+      : null;
 
   return (
     <div className={SETTINGS_GROUP_ROW_CLASS}>
@@ -730,7 +987,7 @@ function DiscoveryItemRow({
         <div
           className={cn(
             "flex gap-3",
-            showGitHubSignInAction
+            stackRowActions
               ? "flex-col sm:flex-row sm:items-center sm:justify-between"
               : "items-start justify-between sm:items-center",
           )}
@@ -762,21 +1019,26 @@ function DiscoveryItemRow({
                 authAccount,
                 hostAuthSupported,
                 giteaHostAuthSupported,
+                azureDevOpsHostAuthSupported,
               })}
             </p>
           </div>
           <div
             className={cn(
               "flex shrink-0 flex-wrap items-center gap-2",
-              showGitHubSignInAction
-                ? "w-full sm:w-auto sm:justify-end"
-                : "justify-end pt-0.5 sm:pt-0",
+              stackRowActions ? "w-full sm:w-auto sm:justify-end" : "justify-end pt-0.5 sm:pt-0",
             )}
           >
             {isProviderDiscoveryItem(item) &&
             item.kind === "github" &&
             item.auth.status === "authenticated" ? (
               <GitHubSignInStatus environmentId={environmentId} />
+            ) : null}
+            {isProviderDiscoveryItem(item) &&
+            item.kind === "azure-devops" &&
+            azureDevOpsHostAuthSupported &&
+            item.auth.status === "authenticated" ? (
+              <AzureDevOpsSignInStatus environmentId={environmentId} />
             ) : null}
             {showGitHubSignInAction ? (
               <GitHubSignInAction
@@ -787,6 +1049,12 @@ function DiscoveryItemRow({
                     ? (githubAuth.host ?? undefined)
                     : undefined
                 }
+              />
+            ) : null}
+            {azureBrowserRunning && !azureDialogOpen ? (
+              <AzureDevOpsSignInAction
+                key={`azure:${environmentId ?? "primary"}`}
+                environmentId={environmentId}
               />
             ) : null}
             {showGitHubHostButton ? (
@@ -821,6 +1089,24 @@ function DiscoveryItemRow({
                 }}
               >
                 {item.auth.status === "authenticated" ? "Add host" : "Sign in"}
+              </Button>
+            ) : null}
+            {showAzureAuthButton ? (
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                aria-label={
+                  hasAzureEntraSignedIn
+                    ? "Add Azure DevOps organization token"
+                    : "Sign in to Azure DevOps"
+                }
+                onClick={() => {
+                  setActionError(null);
+                  setAzureDialogOpen(true);
+                }}
+              >
+                {hasAzureEntraSignedIn ? "Add organization" : "Sign in"}
               </Button>
             ) : null}
             {showGiteaAuthButton ? (
@@ -877,7 +1163,12 @@ function DiscoveryItemRow({
             accounts={accounts}
             hostAuthSupported={hostAuthSupported}
             giteaHostAuthSupported={giteaHostAuthSupported}
+            gitHubAccountSwitchSupported={gitHubAccountSwitchSupported}
+            azureDevOpsHostAuthSupported={azureDevOpsHostAuthSupported}
+            githubBrowserRunningHost={githubBrowserRunningHost}
+            azureBrowserRunning={azureBrowserRunning}
             busyKey={busyKey}
+            onSwitchGitHubAccount={handleSwitchGitHubAccount}
             onSignOut={handleSignOut}
             onDisconnectBitbucket={handleDisconnectBitbucket}
           />
@@ -885,6 +1176,10 @@ function DiscoveryItemRow({
         {actionError ? (
           <p role="alert" className="mt-1.5 pl-7 text-xs text-destructive-foreground">
             {actionError}
+          </p>
+        ) : azureBrowserFailureMessage ? (
+          <p role="alert" className="mt-1.5 pl-7 text-xs text-warning-foreground">
+            {azureBrowserFailureMessage}
           </p>
         ) : null}
       </div>
@@ -922,6 +1217,17 @@ function DiscoveryItemRow({
           initialAuthType={initialBitbucketAuthType}
           initialEmail={initialBitbucketEmail}
           isUpdating={isBitbucketSaved}
+        />
+      ) : null}
+      {isProviderDiscoveryItem(item) &&
+      item.kind === "azure-devops" &&
+      azureDevOpsHostAuthSupported ? (
+        <AzureDevOpsHostAuthDialog
+          open={azureDialogOpen}
+          onOpenChange={setAzureDialogOpen}
+          environmentId={environmentId}
+          hasEntraSignedIn={hasAzureEntraSignedIn}
+          isEnvPatActive={isAzureEnvPatActive}
         />
       ) : null}
     </div>
@@ -3451,6 +3757,8 @@ function SourceControlConnectedBody({
   selectedProject,
   hostAuthSupported,
   giteaHostAuthSupported,
+  gitHubAccountSwitchSupported,
+  azureDevOpsHostAuthSupported,
   jiraSupported,
   computerNote,
   showDevicePanelSection,
@@ -3459,6 +3767,8 @@ function SourceControlConnectedBody({
   readonly selectedProject: SourceControlScopeProject | null;
   readonly hostAuthSupported: boolean;
   readonly giteaHostAuthSupported: boolean;
+  readonly gitHubAccountSwitchSupported: boolean;
+  readonly azureDevOpsHostAuthSupported: boolean;
   readonly jiraSupported: boolean;
   readonly computerNote: string | undefined;
   readonly showDevicePanelSection: boolean;
@@ -3558,6 +3868,8 @@ function SourceControlConnectedBody({
                   environmentId={environmentId}
                   hostAuthSupported={hostAuthSupported}
                   giteaHostAuthSupported={giteaHostAuthSupported}
+                  gitHubAccountSwitchSupported={gitHubAccountSwitchSupported}
+                  azureDevOpsHostAuthSupported={azureDevOpsHostAuthSupported}
                 />
               </Fragment>
             ))}
@@ -3581,6 +3893,8 @@ function SourceControlConnectedBody({
                   environmentId={environmentId}
                   hostAuthSupported={hostAuthSupported}
                   giteaHostAuthSupported={giteaHostAuthSupported}
+                  gitHubAccountSwitchSupported={gitHubAccountSwitchSupported}
+                  azureDevOpsHostAuthSupported={azureDevOpsHostAuthSupported}
                 />
               ))}
               {collapsedProviders.length > 0 ? (
@@ -3619,6 +3933,8 @@ function SourceControlConnectedBody({
                           environmentId={environmentId}
                           hostAuthSupported={hostAuthSupported}
                           giteaHostAuthSupported={giteaHostAuthSupported}
+                          gitHubAccountSwitchSupported={gitHubAccountSwitchSupported}
+                          azureDevOpsHostAuthSupported={azureDevOpsHostAuthSupported}
                         />
                       ))
                     : null}
@@ -3821,6 +4137,10 @@ export function SourceControlSettingsPanel({ surface }: { readonly surface?: Set
     selectedServer.descriptor?.capabilities.sourceControlHostAuth === true;
   const selectedGiteaHostAuthSupported =
     selectedServer.descriptor?.capabilities.giteaHostAuth === true;
+  const selectedGitHubAccountSwitchSupported =
+    selectedServer.descriptor?.capabilities.gitHubAccountSwitch === true;
+  const selectedAzureDevOpsHostAuthSupported =
+    selectedServer.descriptor?.capabilities.azureDevOpsHostAuth === true;
   const selectedProjectOverridesSupported =
     selectedServer.descriptor?.capabilities.sourceControlProjectOverrides === true;
   const selectedJiraSupported = selectedServer.descriptor?.capabilities.issuesJira === true;
@@ -4015,6 +4335,8 @@ export function SourceControlSettingsPanel({ surface }: { readonly surface?: Set
               selectedProject={selectedProject}
               hostAuthSupported={selectedHostAuthSupported}
               giteaHostAuthSupported={selectedGiteaHostAuthSupported}
+              gitHubAccountSwitchSupported={selectedGitHubAccountSwitchSupported}
+              azureDevOpsHostAuthSupported={selectedAzureDevOpsHostAuthSupported}
               jiraSupported={selectedJiraSupported}
               computerNote={effectiveComputerNote}
               showDevicePanelSection={showDevicePanelSection}

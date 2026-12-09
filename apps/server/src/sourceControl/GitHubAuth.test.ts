@@ -603,3 +603,141 @@ it.effect(
       assert.strictEqual(tokenInvalidated, 1);
     }).pipe(Effect.scoped),
 );
+
+it.effect(
+  "switches same-host GitHub accounts via gh auth switch, invalidates caches, and enforces guards",
+  () =>
+    Effect.gen(function* () {
+      const commands: ReadonlyArray<string>[] = [];
+      let invalidated = 0;
+      const statusJson = JSON.stringify({
+        hosts: {
+          "github.com": [
+            {
+              host: "github.com",
+              login: "work-octo",
+              state: "success",
+              active: true,
+              tokenSource: "keyring",
+              gitProtocol: "https",
+            },
+            {
+              host: "github.com",
+              login: "personal-octo",
+              state: "success",
+              active: false,
+              tokenSource: "keyring",
+              gitProtocol: "ssh",
+            },
+            {
+              host: "github.com",
+              login: "expired-octo",
+              state: "error",
+              active: false,
+              tokenSource: "keyring",
+              error: "token invalid",
+            },
+          ],
+        },
+      });
+
+      const auth = yield* make({
+        commandAvailable: () => true,
+        environment: () => ({}),
+        onAuthChanged: Effect.sync(() => {
+          invalidated += 1;
+        }),
+      }).pipe(
+        Effect.provideService(
+          ChildProcessSpawner.ChildProcessSpawner,
+          ChildProcessSpawner.make((command) => {
+            if (ChildProcess.isStandardCommand(command)) {
+              const args = command.args.map((arg) => String(arg));
+              commands.push(args);
+              if (args[0] === "auth" && args[1] === "status") {
+                return Effect.succeed(handle({ stdoutChunks: [statusJson] }));
+              }
+            }
+            return Effect.succeed(handle());
+          }),
+        ),
+      );
+
+      const switched = yield* auth.switchAccount({
+        host: "github.com",
+        account: "personal-octo",
+      });
+      assert.strictEqual(switched.account, "personal-octo");
+      assert.strictEqual(invalidated, 1);
+      assert.isTrue(
+        commands.some(
+          (args) =>
+            args[0] === "auth" &&
+            args[1] === "switch" &&
+            args.includes("--hostname") &&
+            args.includes("github.com") &&
+            args.includes("--user") &&
+            args.includes("personal-octo"),
+        ),
+      );
+
+      // Idempotent when already active.
+      const beforeIdempotentCount = commands.length;
+      const alreadyActive = yield* auth.switchAccount({
+        host: "github.com",
+        account: "work-octo",
+      });
+      assert.match(alreadyActive.message, /Already using work-octo/);
+      assert.strictEqual(invalidated, 1);
+      assert.strictEqual(commands.length, beforeIdempotentCount + 1);
+
+      // Rejects unauthenticated accounts.
+      const expiredResult = yield* Effect.result(
+        auth.switchAccount({ host: "github.com", account: "expired-octo" }),
+      );
+      assert.strictEqual(expiredResult._tag, "Failure");
+
+      // Rejects when GH_TOKEN overrides github.com.
+      const envAuth = yield* make({
+        commandAvailable: () => true,
+        environment: () => ({ GH_TOKEN: "ghp_env_override" }),
+      }).pipe(
+        Effect.provideService(
+          ChildProcessSpawner.ChildProcessSpawner,
+          ChildProcessSpawner.make(() => Effect.succeed(handle())),
+        ),
+      );
+      const envResult = yield* Effect.result(
+        envAuth.switchAccount({ host: "github.com", account: "personal-octo" }),
+      );
+      assert.strictEqual(envResult._tag, "Failure");
+      if (envResult._tag === "Failure") {
+        assert.match(envResult.failure.detail, /GH_TOKEN/);
+      }
+
+      // Reports v2.81.0 minimum when older gh rejects `auth status --json`.
+      const legacyAuth = yield* make({
+        commandAvailable: () => true,
+        environment: () => ({}),
+      }).pipe(
+        Effect.provideService(
+          ChildProcessSpawner.ChildProcessSpawner,
+          ChildProcessSpawner.make(() =>
+            Effect.succeed(
+              handle({
+                chunks: ["unknown flag: --json\n"],
+                exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(1)),
+              }),
+            ),
+          ),
+        ),
+      );
+      const legacyResult = yield* Effect.result(
+        legacyAuth.switchAccount({ host: "github.com", account: "personal-octo" }),
+      );
+      assert.strictEqual(legacyResult._tag, "Failure");
+      if (legacyResult._tag === "Failure") {
+        assert.match(legacyResult.failure.detail, /2\.81\.0/);
+      }
+    }).pipe(Effect.scoped),
+);

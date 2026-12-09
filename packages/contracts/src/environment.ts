@@ -299,6 +299,20 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
    */
   giteaHostAuth: Schema.optionalKey(Schema.Boolean),
   /**
+   * The server supports switching the active GitHub CLI account on a host
+   * (`server.switchGitHubAccount`). Older servers omit it; clients hide the
+   * same-host account switch button for them.
+   */
+  gitHubAccountSwitch: Schema.optionalKey(Schema.Boolean),
+  /**
+   * The server supports guided in-app Azure DevOps sign-in (Microsoft Entra ID
+   * device-code login and organization PAT login) and sign-out
+   * (`server.startAzureDevOpsAuth`, `server.cancelAzureDevOpsAuth`,
+   * `server.signInAzureDevOpsPat`, `server.signOutAzureDevOps`). Older servers
+   * omit it; clients keep the CLI sign-in hint unchanged for them.
+   */
+  azureDevOpsHostAuth: Schema.optionalKey(Schema.Boolean),
+  /**
    * The server honors `host` on `sourceControl.listRepositories` and supports
    * repository browsing across GitHub, GitLab, Bitbucket, and Azure DevOps.
    * Older servers ignore `host` and browse GitHub only.
