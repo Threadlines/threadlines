@@ -4454,18 +4454,28 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       // What sits beside a turn (an invite, an invited review, a message
       // steered into it while it ran) is never the turn's own message, so it
       // is never what a retry sends again.
-      // Nor is a message still waiting in the queue: it hasn't run yet, and
-      // runs from there in its turn.
+      // Nor is a message still waiting in the queue, or one taken back when
+      // Stop cancelled it: it hasn't run, so it never started a turn.
       const queuedIds = new Set(
         (targetThread.queuedFollowUps ?? []).map((queued) => queued.messageId),
       );
       const turnMessages = targetThread.messages.filter(
-        (message) => !isTurnAside(message) && !queuedIds.has(message.id),
+        (message) =>
+          !isTurnAside(message) &&
+          message.requestOutcome !== "cancelled" &&
+          !queuedIds.has(message.id),
       );
-      if (!session || (command.type === "thread.turn.retry" && session.lastError === null)) {
+      const stoppedTurn =
+        (targetThread.latestTurn?.state === "interrupted" &&
+          targetThread.latestTurn.providerInitiated !== true) ||
+        (targetThread.latestTurn === null && session?.status === "interrupted");
+      if (
+        !session ||
+        (command.type === "thread.turn.retry" && session.lastError === null && !stoppedTurn)
+      ) {
         return yield* new OrchestrationCommandInvariantError({
           commandType: command.type,
-          detail: `Thread '${command.threadId}' has no failed turn to retry.`,
+          detail: `Thread '${command.threadId}' has no failed or stopped turn to retry.`,
         });
       }
       // A child's report whose start failed was put back on the queue
@@ -4483,7 +4493,12 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
             message.role === "user" &&
             Date.parse(message.createdAt) > Date.parse(putBack.createdAt),
         );
-      if (command.type === "thread.turn.retry" && putBack !== undefined && !triedSincePutBack) {
+      if (
+        command.type === "thread.turn.retry" &&
+        session.lastError !== null &&
+        putBack !== undefined &&
+        !triedSincePutBack
+      ) {
         return yield* decideCommandSequence({
           commands: [
             {
@@ -4538,6 +4553,18 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
               : "This message was never sent. Write it again to send it.",
         });
       }
+      // Stopping a thread ends any agent hand-off or child request chain;
+      // Retry after Stop only re-sends the user's own message.
+      if (
+        command.type === "thread.turn.retry" &&
+        session.lastError === null &&
+        isAgentOrigin(lastUserMessage)
+      ) {
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: "Only your own message can be retried after stopping a turn.",
+        });
+      }
       // A lead chat's pass runs again only within the access it was passed
       // with; above it, the user sends it themselves.
       const retryPassRefusal = passCeilingRefusal(lastUserMessage, targetThread);
@@ -4555,8 +4582,8 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           detail: retryRequestRefusal,
         });
       }
-      // A failed turn is retried with the agent that failed it: the slot
-      // still holds that agent's session.
+      // A failed or stopped turn is retried with the agent that ran it: the
+      // slot still holds that agent's session.
       const retryParticipantId = sessionSlotParticipantId(session);
       if (
         retryParticipantId !== null &&
@@ -4564,7 +4591,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       ) {
         return yield* new OrchestrationCommandInvariantError({
           commandType: command.type,
-          detail: "The agent that failed this turn is no longer in the thread.",
+          detail: "The agent that ran this turn is no longer in the thread.",
         });
       }
       // Mirrors thread.turn.start, but re-points at the persisted last user

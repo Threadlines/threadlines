@@ -7890,7 +7890,7 @@ export default function ChatView(props: ChatViewProps) {
   }, [activeThread, contextCompactDisabledReason, environmentId]);
 
   const onRetryFailedTurn = useCallback(async () => {
-    if (!activeThread) {
+    if (!activeThread || isRetiredGrokThreadLocked) {
       return;
     }
     const api = readEnvironmentApi(environmentId);
@@ -7918,38 +7918,64 @@ export default function ChatView(props: ChatViewProps) {
     } finally {
       setTurnRetryDispatchingThreadId((current) => (current === threadId ? null : current));
     }
-  }, [activeThread, environmentId]);
+  }, [activeThread, environmentId, isRetiredGrokThreadLocked]);
 
+  const retryThreadId = activeThread?.id ?? null;
+  const retryMessages = activeThread?.messages;
+  const retryQueuedFollowUps = activeThread?.queuedFollowUps;
+  const retryParticipants = activeThread?.participants;
+  const retryHasSession = activeThread?.session != null;
+  const retrySessionLastError = activeThread?.session?.lastError;
+  const retrySessionOrchestrationStatus = activeThread?.session?.orchestrationStatus;
+  const retrySessionParticipantId = activeThread?.session?.participantId;
+  const retryLatestTurnState = activeThread ? (activeThread.latestTurn?.state ?? null) : undefined;
+  const retryLatestTurnProviderInitiated = activeThread?.latestTurn?.providerInitiated;
   const failedTurnRetryAction = useMemo(() => {
+    if (retryThreadId === null || retryMessages === undefined || isRetiredGrokThreadLocked) {
+      return null;
+    }
     const failedMessageId = deriveFailedTurnRetryMessageId({
-      messages: activeThread?.messages ?? [],
-      sessionLastError: activeThread?.session?.lastError,
+      messages: retryMessages,
+      queuedMessageIds: retryQueuedFollowUps?.map((queued) => queued.messageId),
+      sessionLastError: retrySessionLastError,
+      latestTurnState: retryLatestTurnState,
+      latestTurnProviderInitiated: retryLatestTurnProviderInitiated,
+      orchestrationStatus: retrySessionOrchestrationStatus,
+      hasSession: retryHasSession,
+      sessionParticipantId: retrySessionParticipantId,
+      participants: retryParticipants,
     });
     if (
-      !activeThread ||
       failedMessageId === null ||
       !shouldOfferFailedTurnRetry({
         isServerThread,
         failedMessageId,
-        orchestrationStatus: activeThread.session?.orchestrationStatus,
+        orchestrationStatus: retrySessionOrchestrationStatus,
       })
     ) {
       return null;
     }
     return {
       messageId: failedMessageId,
-      isRetrying: turnRetryDispatchingThreadId === activeThread.id,
+      isRetrying: turnRetryDispatchingThreadId === retryThreadId,
       onRetry: () => {
         void onRetryFailedTurn();
       },
     };
   }, [
-    activeThread?.id,
-    activeThread?.messages,
-    activeThread?.session?.lastError,
-    activeThread?.session?.orchestrationStatus,
+    isRetiredGrokThreadLocked,
     isServerThread,
     onRetryFailedTurn,
+    retryHasSession,
+    retryLatestTurnProviderInitiated,
+    retryLatestTurnState,
+    retryMessages,
+    retryParticipants,
+    retryQueuedFollowUps,
+    retrySessionLastError,
+    retrySessionOrchestrationStatus,
+    retrySessionParticipantId,
+    retryThreadId,
     turnRetryDispatchingThreadId,
   ]);
 

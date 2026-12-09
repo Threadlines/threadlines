@@ -25,6 +25,7 @@ const ProjectionTurnDbRowSchema = ProjectionTurn.mapFields(
   Struct.assign({
     checkpointFiles: Schema.fromJsonString(Schema.Array(OrchestrationCheckpointFile)),
     checkpointThreadDiffStat: Schema.NullOr(Schema.fromJsonString(OrchestrationThreadDiffStat)),
+    providerInitiated: Schema.NullOr(Schema.Number),
   }),
 );
 
@@ -32,8 +33,23 @@ const ProjectionTurnByIdDbRowSchema = ProjectionTurnById.mapFields(
   Struct.assign({
     checkpointFiles: Schema.fromJsonString(Schema.Array(OrchestrationCheckpointFile)),
     checkpointThreadDiffStat: Schema.NullOr(Schema.fromJsonString(OrchestrationThreadDiffStat)),
+    providerInitiated: Schema.NullOr(Schema.Number),
   }),
 );
+
+const ProjectionTurnByIdWriteSchema = ProjectionTurnById.mapFields(
+  Struct.assign({
+    checkpointFiles: Schema.fromJsonString(Schema.Array(OrchestrationCheckpointFile)),
+    checkpointThreadDiffStat: Schema.NullOr(Schema.fromJsonString(OrchestrationThreadDiffStat)),
+  }),
+);
+
+function mapProjectionTurnRow<Row extends { readonly providerInitiated: number | null }>(
+  row: Row,
+): Omit<Row, "providerInitiated"> & { readonly providerInitiated?: boolean } {
+  const { providerInitiated, ...rest } = row;
+  return providerInitiated === 1 ? { ...rest, providerInitiated: true } : rest;
+}
 
 function toPersistenceSqlOrDecodeError(sqlOperation: string, decodeOperation: string) {
   return (cause: unknown) =>
@@ -46,7 +62,7 @@ const makeProjectionTurnRepository = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
 
   const upsertProjectionTurnById = SqlSchema.void({
-    Request: ProjectionTurnByIdDbRowSchema,
+    Request: ProjectionTurnByIdWriteSchema,
     execute: (row) =>
       sql`
         INSERT INTO projection_turns (
@@ -65,7 +81,8 @@ const makeProjectionTurnRepository = Effect.gen(function* () {
           checkpoint_status,
           checkpoint_files_json,
           checkpoint_thread_diff_stat_json,
-          checkpoint_completed_at
+          checkpoint_completed_at,
+          provider_initiated
         )
         VALUES (
           ${row.threadId},
@@ -83,7 +100,8 @@ const makeProjectionTurnRepository = Effect.gen(function* () {
           ${row.checkpointStatus},
           ${row.checkpointFiles},
           ${row.checkpointThreadDiffStat},
-          ${row.checkpointCompletedAt}
+          ${row.checkpointCompletedAt},
+          ${row.providerInitiated === true ? 1 : null}
         )
         ON CONFLICT (thread_id, turn_id)
         DO UPDATE SET
@@ -100,7 +118,8 @@ const makeProjectionTurnRepository = Effect.gen(function* () {
           checkpoint_status = excluded.checkpoint_status,
           checkpoint_files_json = excluded.checkpoint_files_json,
           checkpoint_thread_diff_stat_json = excluded.checkpoint_thread_diff_stat_json,
-          checkpoint_completed_at = excluded.checkpoint_completed_at
+          checkpoint_completed_at = excluded.checkpoint_completed_at,
+          provider_initiated = excluded.provider_initiated
       `,
   });
 
@@ -200,7 +219,8 @@ const makeProjectionTurnRepository = Effect.gen(function* () {
           checkpoint_status AS "checkpointStatus",
           checkpoint_files_json AS "checkpointFiles",
           checkpoint_thread_diff_stat_json AS "checkpointThreadDiffStat",
-          checkpoint_completed_at AS "checkpointCompletedAt"
+          checkpoint_completed_at AS "checkpointCompletedAt",
+          provider_initiated AS "providerInitiated"
         FROM projection_turns
         WHERE thread_id = ${threadId}
         ORDER BY
@@ -235,7 +255,8 @@ const makeProjectionTurnRepository = Effect.gen(function* () {
           checkpoint_status AS "checkpointStatus",
           checkpoint_files_json AS "checkpointFiles",
           checkpoint_thread_diff_stat_json AS "checkpointThreadDiffStat",
-          checkpoint_completed_at AS "checkpointCompletedAt"
+          checkpoint_completed_at AS "checkpointCompletedAt",
+          provider_initiated AS "providerInitiated"
         FROM projection_turns
         WHERE thread_id = ${threadId}
           AND turn_id = ${turnId}
@@ -320,7 +341,7 @@ const makeProjectionTurnRepository = Effect.gen(function* () {
           "ProjectionTurnRepository.listByThreadId:decodeRows",
         ),
       ),
-      Effect.map((rows) => rows as ReadonlyArray<Schema.Schema.Type<typeof ProjectionTurn>>),
+      Effect.map((rows) => rows.map(mapProjectionTurnRow)),
     );
 
   const getByTurnId: ProjectionTurnRepositoryShape["getByTurnId"] = (input) =>
@@ -334,8 +355,7 @@ const makeProjectionTurnRepository = Effect.gen(function* () {
       Effect.flatMap((rowOption) =>
         Option.match(rowOption, {
           onNone: () => Effect.succeed(Option.none()),
-          onSome: (row) =>
-            Effect.succeed(Option.some(row as Schema.Schema.Type<typeof ProjectionTurnById>)),
+          onSome: (row) => Effect.succeed(Option.some(mapProjectionTurnRow(row))),
         }),
       ),
     );

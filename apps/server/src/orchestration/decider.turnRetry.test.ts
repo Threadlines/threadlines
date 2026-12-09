@@ -288,12 +288,12 @@ describe("decider turn retry", () => {
         }),
       ),
     ).rejects.toThrow("was stopped");
-    // Retry, with no failure on the session, still has nothing to do.
+    // Retry, with no failure or stop on the session, still has nothing to do.
     await expect(
       Effect.runPromise(
         decideOrchestrationCommand({ command: retryCommand, readModel: makeReadModel(quiet) }),
       ),
-    ).rejects.toThrow("no failed turn to retry");
+    ).rejects.toThrow("no failed or stopped turn to retry");
   });
 
   it("emits events the projector can apply", async () => {
@@ -360,7 +360,7 @@ describe("decider turn retry", () => {
     ).rejects.toThrow("already has a turn in flight");
   });
 
-  it("rejects retrying when the session has no error", async () => {
+  it("rejects retrying when the session has no error or stopped turn", async () => {
     const settledThread = makeThread({
       session: {
         ...failedSession,
@@ -376,7 +376,189 @@ describe("decider turn retry", () => {
           readModel: makeReadModel(settledThread),
         }),
       ),
-    ).rejects.toThrow("has no failed turn to retry");
+    ).rejects.toThrow("has no failed or stopped turn to retry");
+
+    // Reverting to a completed turn leaves no stopped turn to retry, even if
+    // the session status itself stayed interrupted.
+    const revertedToCompleted = makeThread({
+      latestTurn: {
+        turnId: TurnId.make("turn-earlier"),
+        state: "completed",
+        requestedAt: "2026-01-01T00:00:01.000Z",
+        startedAt: "2026-01-01T00:00:01.000Z",
+        completedAt: "2026-01-01T00:00:02.000Z",
+        assistantMessageId: MessageId.make("message-assistant-1"),
+      },
+      session: {
+        ...failedSession,
+        status: "interrupted",
+        lastError: null,
+      },
+    });
+    await expect(
+      Effect.runPromise(
+        decideOrchestrationCommand({
+          command: retryCommand,
+          readModel: makeReadModel(revertedToCompleted),
+        }),
+      ),
+    ).rejects.toThrow("has no failed or stopped turn to retry");
+  });
+
+  it("retries a stopped turn without a session error and ignores cancelled queued messages", async () => {
+    for (const status of ["interrupted", "ready", "stopped"] as const) {
+      const stoppedThread = makeThread({
+        latestTurn: {
+          turnId: TurnId.make("turn-stopped"),
+          state: "interrupted",
+          requestedAt: "2026-01-01T00:00:03.000Z",
+          startedAt: "2026-01-01T00:00:03.000Z",
+          completedAt: "2026-01-01T00:00:04.000Z",
+          assistantMessageId: null,
+        },
+        session: {
+          ...failedSession,
+          status,
+          lastError: null,
+          stopRequestedTurnId: TurnId.make("turn-stopped"),
+        },
+        messages: [
+          ...makeThread().messages,
+          // A queued child report cancelled when the user pressed Stop never ran.
+          {
+            id: MessageId.make("message-cancelled-report"),
+            role: "user",
+            text: "Child report cancelled on stop",
+            fromThread: {
+              threadId: ThreadId.make("thread-child"),
+              requestId: ChildRequestId.make("request-cancelled"),
+              kind: "report",
+            },
+            requestOutcome: "cancelled",
+            turnId: null,
+            streaming: false,
+            createdAt: "2026-01-01T00:00:03.500Z",
+            updatedAt: "2026-01-01T00:00:04.000Z",
+          },
+        ],
+      });
+
+      const decided = await Effect.runPromise(
+        decideOrchestrationCommand({
+          command: retryCommand,
+          readModel: makeReadModel(stoppedThread),
+        }),
+      );
+      const events = Array.isArray(decided) ? decided : [decided];
+      expect(events.map((event) => event.type)).toEqual([
+        "thread.session-set",
+        "thread.turn-start-requested",
+      ]);
+      expect(events[0]).toMatchObject({
+        payload: {
+          session: {
+            status: "starting",
+            activeTurnId: null,
+            lastError: null,
+          },
+        },
+      });
+      if (events[0]?.type === "thread.session-set") {
+        expect(events[0].payload.session.stopRequestedTurnId).toBeUndefined();
+      }
+      expect(events[1]).toMatchObject({
+        payload: {
+          messageId: MessageId.make("message-user-2"),
+          providerMessageId: expect.any(String),
+        },
+      });
+    }
+
+    // A first turn stopped before turn.started created latestTurn is also retryable.
+    const interruptedBeforeTurn = makeThread({
+      latestTurn: null,
+      session: {
+        ...failedSession,
+        status: "interrupted",
+        lastError: null,
+      },
+    });
+    const decided = await Effect.runPromise(
+      decideOrchestrationCommand({
+        command: retryCommand,
+        readModel: makeReadModel(interruptedBeforeTurn),
+      }),
+    );
+    const events = Array.isArray(decided) ? decided : [decided];
+    expect(
+      events.find((event) => event.type === "thread.turn-start-requested")?.payload,
+    ).toMatchObject({ messageId: MessageId.make("message-user-2") });
+  });
+
+  it("rejects retrying a stopped provider-initiated turn or a stopped agent hand-off", async () => {
+    const providerStopped = makeThread({
+      latestTurn: {
+        turnId: TurnId.make("turn-checkback"),
+        state: "interrupted",
+        providerInitiated: true,
+        requestedAt: "2026-01-01T00:05:00.000Z",
+        startedAt: "2026-01-01T00:05:00.000Z",
+        completedAt: "2026-01-01T00:05:05.000Z",
+        assistantMessageId: null,
+      },
+      session: {
+        ...failedSession,
+        status: "ready",
+        lastError: null,
+      },
+    });
+    await expect(
+      Effect.runPromise(
+        decideOrchestrationCommand({
+          command: retryCommand,
+          readModel: makeReadModel(providerStopped),
+        }),
+      ),
+    ).rejects.toThrow("has no failed or stopped turn to retry");
+
+    const stoppedHandOff = makeThread({
+      latestTurn: {
+        turnId: TurnId.make("turn-handoff"),
+        state: "interrupted",
+        requestedAt: "2026-01-01T00:05:00.000Z",
+        startedAt: "2026-01-01T00:05:00.000Z",
+        completedAt: "2026-01-01T00:05:05.000Z",
+        assistantMessageId: null,
+      },
+      session: {
+        ...failedSession,
+        status: "ready",
+        lastError: null,
+      },
+      messages: [
+        ...makeThread().messages,
+        {
+          id: MessageId.make("message-handoff"),
+          role: "user",
+          text: "Review the patch.",
+          fromAgent: { participantId: null },
+          requestKind: "hand_off",
+          requestOutcome: "stopped",
+          turnId: null,
+          streaming: false,
+          createdAt: "2026-01-01T00:04:00.000Z",
+          updatedAt: "2026-01-01T00:05:05.000Z",
+        },
+      ],
+    });
+    await expect(
+      Effect.runPromise(
+        decideOrchestrationCommand({
+          command: retryCommand,
+          readModel: makeReadModel(stoppedHandOff),
+        }),
+      ),
+    ).rejects.toThrow("Only your own message can be retried after stopping a turn.");
   });
 
   it("keeps a closed error closed until the session fails again", async () => {

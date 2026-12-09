@@ -1488,6 +1488,212 @@ it.layer(BaseTestLayer)("OrchestrationProjectionPipeline", (it) => {
       }),
   );
 
+  it.effect(
+    "keeps a completed turn completed on a late interrupt request and tracks provider-initiated turns",
+    () =>
+      Effect.gen(function* () {
+        const projectionPipeline = yield* OrchestrationProjectionPipeline;
+        const eventStore = yield* OrchestrationEventStore;
+        const snapshotQuery = yield* ProjectionSnapshotQuery.pipe(
+          Effect.provide(
+            OrchestrationProjectionSnapshotQueryLive.pipe(
+              Layer.provide(RepositoryIdentityResolverLive),
+            ),
+          ),
+        );
+        const appendAndProject = (event: Parameters<typeof eventStore.append>[0]) =>
+          eventStore
+            .append(event)
+            .pipe(Effect.flatMap((savedEvent) => projectionPipeline.projectEvent(savedEvent)));
+
+        const threadId = ThreadId.make("thread-late-interrupt");
+        yield* appendAndProject({
+          type: "project.created",
+          eventId: EventId.make("evt-late-1"),
+          aggregateKind: "project",
+          aggregateId: ProjectId.make("project-late"),
+          occurredAt: "2026-02-26T14:00:00.000Z",
+          commandId: CommandId.make("cmd-late-1"),
+          causationEventId: null,
+          correlationId: CorrelationId.make("cmd-late-1"),
+          metadata: {},
+          payload: {
+            projectId: ProjectId.make("project-late"),
+            title: "Project Late",
+            workspaceRoot: "/tmp/project-late",
+            defaultModelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5" },
+            scripts: [],
+            createdAt: "2026-02-26T14:00:00.000Z",
+            updatedAt: "2026-02-26T14:00:00.000Z",
+          },
+        });
+        yield* appendAndProject({
+          type: "thread.created",
+          eventId: EventId.make("evt-late-2"),
+          aggregateKind: "thread",
+          aggregateId: threadId,
+          occurredAt: "2026-02-26T14:00:01.000Z",
+          commandId: CommandId.make("cmd-late-2"),
+          causationEventId: null,
+          correlationId: CorrelationId.make("cmd-late-2"),
+          metadata: {},
+          payload: {
+            threadId,
+            projectId: ProjectId.make("project-late"),
+            title: "Thread Late",
+            modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5" },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            createdAt: "2026-02-26T14:00:01.000Z",
+            updatedAt: "2026-02-26T14:00:01.000Z",
+          },
+        });
+
+        // Turn 1 starts provisionally as provider-initiated, then binds to a user message and completes.
+        const turn1 = TurnId.make("turn-late-1");
+        yield* appendAndProject({
+          type: "thread.session-set",
+          eventId: EventId.make("evt-late-3"),
+          aggregateKind: "thread",
+          aggregateId: threadId,
+          occurredAt: "2026-02-26T14:00:02.000Z",
+          commandId: CommandId.make("cmd-late-3"),
+          causationEventId: null,
+          correlationId: CorrelationId.make("cmd-late-3"),
+          metadata: {},
+          payload: {
+            threadId,
+            turnStartedBy: { provider: true },
+            session: {
+              threadId,
+              status: "running",
+              providerName: "codex",
+              runtimeMode: "full-access",
+              activeTurnId: turn1,
+              lastError: null,
+              updatedAt: "2026-02-26T14:00:02.000Z",
+            },
+          },
+        });
+        yield* appendAndProject({
+          type: "thread.session-set",
+          eventId: EventId.make("evt-late-4"),
+          aggregateKind: "thread",
+          aggregateId: threadId,
+          occurredAt: "2026-02-26T14:00:03.000Z",
+          commandId: CommandId.make("cmd-late-4"),
+          causationEventId: null,
+          correlationId: CorrelationId.make("cmd-late-4"),
+          metadata: {},
+          payload: {
+            threadId,
+            turnStartedBy: { messageId: MessageId.make("msg-user-1"), turnId: turn1 },
+            session: {
+              threadId,
+              status: "running",
+              providerName: "codex",
+              runtimeMode: "full-access",
+              activeTurnId: turn1,
+              lastError: null,
+              updatedAt: "2026-02-26T14:00:03.000Z",
+            },
+          },
+        });
+        yield* appendAndProject({
+          type: "thread.turn-completed",
+          eventId: EventId.make("evt-late-5"),
+          aggregateKind: "thread",
+          aggregateId: threadId,
+          occurredAt: "2026-02-26T14:00:04.000Z",
+          commandId: CommandId.make("cmd-late-5"),
+          causationEventId: null,
+          correlationId: CorrelationId.make("cmd-late-5"),
+          metadata: {},
+          payload: {
+            threadId,
+            turnId: turn1,
+            state: "completed",
+            completedAt: "2026-02-26T14:00:04.000Z",
+          },
+        });
+        // A late interrupt request must not rewrite the completed turn to interrupted.
+        yield* appendAndProject({
+          type: "thread.turn-interrupt-requested",
+          eventId: EventId.make("evt-late-6"),
+          aggregateKind: "thread",
+          aggregateId: threadId,
+          occurredAt: "2026-02-26T14:00:05.000Z",
+          commandId: CommandId.make("cmd-late-6"),
+          causationEventId: null,
+          correlationId: CorrelationId.make("cmd-late-6"),
+          metadata: {},
+          payload: {
+            threadId,
+            turnId: turn1,
+            createdAt: "2026-02-26T14:00:05.000Z",
+          },
+        });
+
+        const afterLateStop = (yield* snapshotQuery.getSnapshot()).threads.find(
+          (entry) => entry.id === threadId,
+        );
+        assert.strictEqual(afterLateStop?.latestTurn?.state, "completed");
+        assert.strictEqual(afterLateStop?.latestTurn?.providerInitiated, undefined);
+
+        // Turn 2 is genuinely provider-initiated (no message ever binds to it) and gets interrupted.
+        const turn2 = TurnId.make("turn-late-2");
+        yield* appendAndProject({
+          type: "thread.session-set",
+          eventId: EventId.make("evt-late-7"),
+          aggregateKind: "thread",
+          aggregateId: threadId,
+          occurredAt: "2026-02-26T14:01:00.000Z",
+          commandId: CommandId.make("cmd-late-7"),
+          causationEventId: null,
+          correlationId: CorrelationId.make("cmd-late-7"),
+          metadata: {},
+          payload: {
+            threadId,
+            turnStartedBy: { provider: true },
+            session: {
+              threadId,
+              status: "running",
+              providerName: "codex",
+              runtimeMode: "full-access",
+              activeTurnId: turn2,
+              lastError: null,
+              updatedAt: "2026-02-26T14:01:00.000Z",
+            },
+          },
+        });
+        yield* appendAndProject({
+          type: "thread.turn-interrupt-requested",
+          eventId: EventId.make("evt-late-8"),
+          aggregateKind: "thread",
+          aggregateId: threadId,
+          occurredAt: "2026-02-26T14:01:02.000Z",
+          commandId: CommandId.make("cmd-late-8"),
+          causationEventId: null,
+          correlationId: CorrelationId.make("cmd-late-8"),
+          metadata: {},
+          payload: {
+            threadId,
+            turnId: turn2,
+            createdAt: "2026-02-26T14:01:02.000Z",
+          },
+        });
+
+        const afterProviderStop = (yield* snapshotQuery.getSnapshot()).threads.find(
+          (entry) => entry.id === threadId,
+        );
+        assert.strictEqual(afterProviderStop?.latestTurn?.turnId, turn2);
+        assert.strictEqual(afterProviderStop?.latestTurn?.state, "interrupted");
+        assert.strictEqual(afterProviderStop?.latestTurn?.providerInitiated, true);
+      }),
+  );
+
   it.effect("clears stale pending approvals from projected shell summaries", () =>
     Effect.gen(function* () {
       const projectionPipeline = yield* OrchestrationProjectionPipeline;

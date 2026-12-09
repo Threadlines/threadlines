@@ -1905,38 +1905,64 @@ export function projectEvent(
             ? added
             : childRequestStateOn.owedBound(added, binds.messageId, binds.turnId);
         });
+        const startedBy = payload.turnStartedBy;
+        const namedStart = startedBy !== undefined && "messageId" in startedBy ? startedBy : null;
+        const providerStart = startedBy !== undefined && "provider" in startedBy;
+        const clearProviderInitiated = (
+          turn: NonNullable<OrchestrationThread["latestTurn"]>,
+        ): NonNullable<OrchestrationThread["latestTurn"]> => {
+          if (turn.providerInitiated !== true) {
+            return turn;
+          }
+          const { providerInitiated: _cleared, ...rest } = turn;
+          return rest;
+        };
+        const latestTurn: OrchestrationThread["latestTurn"] =
+          session.status === "running" && session.activeTurnId !== null
+            ? (() => {
+                const sameTurn = thread.latestTurn?.turnId === session.activeTurnId;
+                const namedMatches =
+                  namedStart !== null &&
+                  (namedStart.turnId === undefined || namedStart.turnId === session.activeTurnId);
+                const nextProviderInitiated = namedMatches
+                  ? false
+                  : sameTurn
+                    ? thread.latestTurn?.providerInitiated === true
+                    : providerStart;
+                return {
+                  turnId: session.activeTurnId,
+                  state: "running",
+                  requestedAt: sameTurn ? thread.latestTurn!.requestedAt : session.updatedAt,
+                  startedAt: sameTurn
+                    ? (thread.latestTurn!.startedAt ?? session.updatedAt)
+                    : session.updatedAt,
+                  completedAt: null,
+                  assistantMessageId: sameTurn ? thread.latestTurn!.assistantMessageId : null,
+                  ...(nextProviderInitiated ? { providerInitiated: true as const } : {}),
+                };
+              })()
+            : (() => {
+                const baseTurn =
+                  thread.latestTurn !== null &&
+                  namedStart !== null &&
+                  namedStart.turnId === thread.latestTurn.turnId
+                    ? clearProviderInitiated(thread.latestTurn)
+                    : thread.latestTurn;
+                return (session.status === "interrupted" || session.status === "stopped") &&
+                  baseTurn?.state === "running"
+                  ? {
+                      ...baseTurn,
+                      state: "interrupted",
+                      startedAt: baseTurn.startedAt ?? session.updatedAt,
+                      completedAt: baseTurn.completedAt ?? session.updatedAt,
+                    }
+                  : baseTurn;
+              })();
         return {
           ...withOwed,
           threads: updateThread(withOwed.threads, payload.threadId, {
             session,
-            latestTurn:
-              session.status === "running" && session.activeTurnId !== null
-                ? {
-                    turnId: session.activeTurnId,
-                    state: "running",
-                    requestedAt:
-                      thread.latestTurn?.turnId === session.activeTurnId
-                        ? thread.latestTurn.requestedAt
-                        : session.updatedAt,
-                    startedAt:
-                      thread.latestTurn?.turnId === session.activeTurnId
-                        ? (thread.latestTurn.startedAt ?? session.updatedAt)
-                        : session.updatedAt,
-                    completedAt: null,
-                    assistantMessageId:
-                      thread.latestTurn?.turnId === session.activeTurnId
-                        ? thread.latestTurn.assistantMessageId
-                        : null,
-                  }
-                : (session.status === "interrupted" || session.status === "stopped") &&
-                    thread.latestTurn?.state === "running"
-                  ? {
-                      ...thread.latestTurn,
-                      state: "interrupted",
-                      startedAt: thread.latestTurn.startedAt ?? session.updatedAt,
-                      completedAt: thread.latestTurn.completedAt ?? session.updatedAt,
-                    }
-                  : thread.latestTurn,
+            latestTurn,
             updatedAt: event.occurredAt,
           }),
         };
@@ -2316,6 +2342,10 @@ export function projectEvent(
                   : payload.completedAt,
               completedAt: payload.completedAt,
               assistantMessageId: payload.assistantMessageId,
+              ...(thread.latestTurn?.turnId === payload.turnId &&
+              thread.latestTurn.providerInitiated === true
+                ? { providerInitiated: true as const }
+                : {}),
             }
           : thread.latestTurn;
 

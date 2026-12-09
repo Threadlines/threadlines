@@ -2416,10 +2416,14 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
                 (entry) => entry.messageId === messageId,
               );
               if (Option.isSome(targetTurn)) {
-                if (targetTurn.value.pendingMessageId === null) {
+                if (
+                  targetTurn.value.pendingMessageId === null ||
+                  targetTurn.value.providerInitiated === true
+                ) {
                   yield* projectionTurnRepository.upsertByTurnId({
                     ...targetTurn.value,
-                    pendingMessageId: messageId,
+                    pendingMessageId: targetTurn.value.pendingMessageId ?? messageId,
+                    providerInitiated: false,
                     sourceProposedPlanThreadId:
                       targetTurn.value.sourceProposedPlanThreadId ??
                       (Option.isSome(pending) ? pending.value.sourceProposedPlanThreadId : null),
@@ -2535,6 +2539,10 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
               "messageId" in startedBy &&
               startedBy.messageId === pending.messageId,
           );
+          const namedMatchesActiveTurn =
+            namedStart !== null &&
+            (namedStart.turnId === undefined || namedStart.turnId === turnId);
+          const providerStart = startedBy !== undefined && "provider" in startedBy;
           if (Option.isSome(existingTurn)) {
             const nextState =
               existingTurn.value.state === "completed" ||
@@ -2547,7 +2555,14 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
               state: nextState,
               pendingMessageId:
                 existingTurn.value.pendingMessageId ??
-                (Option.isSome(pendingTurnStart) ? pendingTurnStart.value.messageId : null),
+                (Option.isSome(pendingTurnStart)
+                  ? pendingTurnStart.value.messageId
+                  : namedMatchesActiveTurn
+                    ? namedStart.messageId
+                    : null),
+              providerInitiated: namedMatchesActiveTurn
+                ? false
+                : existingTurn.value.providerInitiated === true,
               sourceProposedPlanThreadId:
                 existingTurn.value.sourceProposedPlanThreadId ??
                 (Option.isSome(pendingTurnStart)
@@ -2575,7 +2590,10 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
               threadId: event.payload.threadId,
               pendingMessageId: Option.isSome(pendingTurnStart)
                 ? pendingTurnStart.value.messageId
-                : null,
+                : namedMatchesActiveTurn
+                  ? namedStart.messageId
+                  : null,
+              ...(providerStart ? { providerInitiated: true } : {}),
               sourceProposedPlanThreadId: Option.isSome(pendingTurnStart)
                 ? pendingTurnStart.value.sourceProposedPlanThreadId
                 : null,
@@ -2717,6 +2735,10 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
             turnId: event.payload.turnId,
           });
           if (Option.isSome(existingTurn)) {
+            // A late interrupt request must not rewrite a turn that already settled.
+            if (existingTurn.value.state !== "running") {
+              return;
+            }
             yield* projectionTurnRepository.upsertByTurnId({
               ...existingTurn.value,
               state: "interrupted",

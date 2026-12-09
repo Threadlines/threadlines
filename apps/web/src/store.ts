@@ -1259,6 +1259,7 @@ function latestTurnsEqual(
     left.startedAt === right.startedAt &&
     left.completedAt === right.completedAt &&
     left.assistantMessageId === right.assistantMessageId &&
+    left.providerInitiated === right.providerInitiated &&
     sourceProposedPlansEqual(left.sourceProposedPlan, right.sourceProposedPlan)
   );
 }
@@ -2429,11 +2430,16 @@ function buildLatestTurn(params: {
   completedAt: string | null;
   assistantMessageId: NonNullable<Thread["latestTurn"]>["assistantMessageId"];
   sourceProposedPlan?: Thread["pendingSourceProposedPlan"];
+  providerInitiated?: boolean | undefined;
 }): NonNullable<Thread["latestTurn"]> {
-  const resolvedPlan =
-    params.previous?.turnId === params.turnId
-      ? params.previous.sourceProposedPlan
-      : params.sourceProposedPlan;
+  const sameTurn = params.previous?.turnId === params.turnId;
+  const resolvedPlan = sameTurn ? params.previous?.sourceProposedPlan : params.sourceProposedPlan;
+  const resolvedProviderInitiated =
+    params.providerInitiated !== undefined
+      ? params.providerInitiated
+      : sameTurn
+        ? params.previous?.providerInitiated === true
+        : false;
   return {
     turnId: params.turnId,
     state: params.state,
@@ -2442,6 +2448,7 @@ function buildLatestTurn(params: {
     completedAt: params.completedAt,
     assistantMessageId: params.assistantMessageId,
     ...(resolvedPlan ? { sourceProposedPlan: resolvedPlan } : {}),
+    ...(resolvedProviderInitiated ? { providerInitiated: true as const } : {}),
   };
 }
 
@@ -3363,7 +3370,11 @@ function applyEnvironmentOrchestrationEvent(
       }
       return updateThreadState(state, event.payload.threadId, (thread) => {
         const latestTurn = thread.latestTurn;
-        if (latestTurn === null || latestTurn.turnId !== event.payload.turnId) {
+        if (
+          latestTurn === null ||
+          latestTurn.turnId !== event.payload.turnId ||
+          latestTurn.state !== "running"
+        ) {
           return thread;
         }
         return {
@@ -3525,46 +3536,80 @@ function applyEnvironmentOrchestrationEvent(
       });
 
     case "thread.session-set":
-      return updateThreadState(state, event.payload.threadId, (thread) => ({
-        ...thread,
-        session: mapSessionUpdate(event.payload.session, thread.session),
-        error: sessionNoticeError(event.payload.session),
-        latestTurn:
+      return updateThreadState(state, event.payload.threadId, (thread) => {
+        const startedBy = event.payload.turnStartedBy;
+        const namedStart = startedBy !== undefined && "messageId" in startedBy ? startedBy : null;
+        const providerStart = startedBy !== undefined && "provider" in startedBy;
+        const latestTurn: Thread["latestTurn"] =
           event.payload.session.status === "running" && event.payload.session.activeTurnId !== null
-            ? buildLatestTurn({
-                previous: thread.latestTurn,
-                turnId: event.payload.session.activeTurnId,
-                state: "running",
-                requestedAt:
-                  thread.latestTurn?.turnId === event.payload.session.activeTurnId
-                    ? thread.latestTurn.requestedAt
-                    : event.payload.session.updatedAt,
-                startedAt:
-                  thread.latestTurn?.turnId === event.payload.session.activeTurnId
-                    ? (thread.latestTurn.startedAt ?? event.payload.session.updatedAt)
-                    : event.payload.session.updatedAt,
-                completedAt: null,
-                assistantMessageId:
-                  thread.latestTurn?.turnId === event.payload.session.activeTurnId
-                    ? thread.latestTurn.assistantMessageId
-                    : null,
-                sourceProposedPlan: thread.pendingSourceProposedPlan,
-              })
-            : event.payload.session.status === "interrupted" &&
-                thread.latestTurn?.state === "running"
-              ? buildLatestTurn({
+            ? (() => {
+                const activeTurnId = event.payload.session.activeTurnId;
+                const sameTurn = thread.latestTurn?.turnId === activeTurnId;
+                const namedMatches =
+                  namedStart !== null &&
+                  (namedStart.turnId === undefined || namedStart.turnId === activeTurnId);
+                return buildLatestTurn({
                   previous: thread.latestTurn,
-                  turnId: thread.latestTurn.turnId,
-                  state: "interrupted",
-                  requestedAt: thread.latestTurn.requestedAt,
-                  startedAt: thread.latestTurn.startedAt ?? event.payload.session.updatedAt,
-                  completedAt: thread.latestTurn.completedAt ?? event.payload.session.updatedAt,
-                  assistantMessageId: thread.latestTurn.assistantMessageId,
-                  sourceProposedPlan: thread.latestTurn.sourceProposedPlan,
-                })
-              : thread.latestTurn,
-        updatedAt: event.occurredAt,
-      }));
+                  turnId: activeTurnId,
+                  state: "running",
+                  requestedAt: sameTurn
+                    ? thread.latestTurn!.requestedAt
+                    : event.payload.session.updatedAt,
+                  startedAt: sameTurn
+                    ? (thread.latestTurn!.startedAt ?? event.payload.session.updatedAt)
+                    : event.payload.session.updatedAt,
+                  completedAt: null,
+                  assistantMessageId: sameTurn ? thread.latestTurn!.assistantMessageId : null,
+                  sourceProposedPlan: thread.pendingSourceProposedPlan,
+                  providerInitiated: namedMatches
+                    ? false
+                    : sameTurn
+                      ? thread.latestTurn?.providerInitiated === true
+                      : providerStart,
+                });
+              })()
+            : (() => {
+                const clearNamed =
+                  thread.latestTurn !== null &&
+                  namedStart !== null &&
+                  namedStart.turnId === thread.latestTurn.turnId;
+                const baseTurn =
+                  clearNamed && thread.latestTurn!.providerInitiated === true
+                    ? buildLatestTurn({
+                        previous: thread.latestTurn,
+                        turnId: thread.latestTurn!.turnId,
+                        state: thread.latestTurn!.state,
+                        requestedAt: thread.latestTurn!.requestedAt,
+                        startedAt: thread.latestTurn!.startedAt,
+                        completedAt: thread.latestTurn!.completedAt,
+                        assistantMessageId: thread.latestTurn!.assistantMessageId,
+                        sourceProposedPlan: thread.latestTurn!.sourceProposedPlan,
+                        providerInitiated: false,
+                      })
+                    : thread.latestTurn;
+                return (event.payload.session.status === "interrupted" ||
+                  event.payload.session.status === "stopped") &&
+                  baseTurn?.state === "running"
+                  ? buildLatestTurn({
+                      previous: baseTurn,
+                      turnId: baseTurn.turnId,
+                      state: "interrupted",
+                      requestedAt: baseTurn.requestedAt,
+                      startedAt: baseTurn.startedAt ?? event.payload.session.updatedAt,
+                      completedAt: baseTurn.completedAt ?? event.payload.session.updatedAt,
+                      assistantMessageId: baseTurn.assistantMessageId,
+                      sourceProposedPlan: baseTurn.sourceProposedPlan,
+                    })
+                  : baseTurn;
+              })();
+        return {
+          ...thread,
+          session: mapSessionUpdate(event.payload.session, thread.session),
+          error: sessionNoticeError(event.payload.session),
+          latestTurn,
+          updatedAt: event.occurredAt,
+        };
+      });
 
     case "thread.session-stop-requested":
       return updateThreadState(state, event.payload.threadId, (thread) =>
