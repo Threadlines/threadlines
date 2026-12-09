@@ -39,26 +39,36 @@ interface PendingCommand {
   readonly timer: ReturnType<typeof setTimeout>;
 }
 
+const MAX_CLIENT_FRAME_BYTES = 16 * 1024 * 1024;
+const MAX_CONTROL_FRAME_BYTES = 125;
+
 function encodeClientFrame(opcode: number, payload: Buffer): Buffer {
+  const payloadLength = payload.byteLength;
+  if (payloadLength > MAX_CLIENT_FRAME_BYTES) {
+    throw new CdpError(
+      "CDP_PAYLOAD_TOO_LARGE",
+      `CDP client frame exceeds maximum size (${MAX_CLIENT_FRAME_BYTES} bytes).`,
+    );
+  }
   const mask = crypto.randomBytes(4);
-  const masked = Buffer.allocUnsafe(payload.byteLength);
-  for (let i = 0; i < payload.byteLength; i += 1) {
-    masked[i] = (payload[i] ?? 0) ^ (mask[i & 3] ?? 0);
+  const masked = Buffer.from(payload);
+  for (let i = 0; i < masked.byteLength; i += 1) {
+    masked[i] = (masked[i] ?? 0) ^ (mask[i & 3] ?? 0);
   }
   const firstByte = 0x80 | (opcode & 0x0f);
   let header: Buffer;
-  if (payload.byteLength < 126) {
-    header = Buffer.from([firstByte, 0x80 | payload.byteLength]);
-  } else if (payload.byteLength < 65536) {
+  if (payloadLength < 126) {
+    header = Buffer.from([firstByte, 0x80 | payloadLength]);
+  } else if (payloadLength < 65536) {
     header = Buffer.allocUnsafe(4);
     header[0] = firstByte;
     header[1] = 0x80 | 126;
-    header.writeUInt16BE(payload.byteLength, 2);
+    header.writeUInt16BE(payloadLength, 2);
   } else {
     header = Buffer.allocUnsafe(10);
     header[0] = firstByte;
     header[1] = 0x80 | 127;
-    header.writeBigUInt64BE(BigInt(payload.byteLength), 2);
+    header.writeBigUInt64BE(BigInt(payloadLength), 2);
   }
   return Buffer.concat([header, mask, masked]);
 }
@@ -353,7 +363,12 @@ export class CdpClient {
         }
       }
 
-      // Control frames (close, ping, pong) may appear between fragmented data frames.
+      // Control frames (close, ping, pong) may appear between fragmented data frames
+      // and per RFC 6455 section 5.5 must have a payload length of 125 bytes or less.
+      if ((opcode & 0x08) !== 0 && payload.byteLength > MAX_CONTROL_FRAME_BYTES) {
+        this.handleDisconnect("CDP_CONTROL_FRAME_TOO_LARGE");
+        return;
+      }
       if (opcode === 0x8) {
         this.handleDisconnect("CDP_PEER_CLOSED");
         return;
