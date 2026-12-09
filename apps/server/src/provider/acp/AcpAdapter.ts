@@ -558,6 +558,8 @@ interface AcpSessionContext {
   lastDefaultTurnModeId: string | undefined;
   /** What the agent's `initialize` answer says it reads in a prompt. */
   readonly promptCapabilities: EffectAcpSchema.PromptCapabilities | null | undefined;
+  /** The agent's full `initialize` response (used for version-gated prompt behavior). */
+  readonly initializeResult: EffectAcpSchema.InitializeResponse;
   /** The subagents this session's tool calls launched (`subagents`), as the thread shows them. */
   readonly subagentRoster: AcpSubagentRoster | undefined;
   /**
@@ -4018,6 +4020,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
               : undefined,
             lastDefaultTurnModeId: initialDefaultTurnModeId,
             promptCapabilities: started.initializeResult.agentCapabilities?.promptCapabilities,
+            initializeResult: started.initializeResult,
             subagentRoster:
               descriptor.subagents === undefined
                 ? undefined
@@ -4502,7 +4505,11 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
             return Effect.succeed({
               attachment,
               attachmentPath,
-              delivery: descriptor.attachmentDelivery?.(attachment, ctx.promptCapabilities),
+              delivery: descriptor.attachmentDelivery?.(
+                attachment,
+                ctx.promptCapabilities,
+                ctx.initializeResult,
+              ),
             });
           },
           { concurrency: "unbounded" },
@@ -4542,7 +4549,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
           parts.push(...blocks);
           return parts;
         }
-        const budget: AcpAttachmentBudget = { inlineBytes: 0 };
+        const budget: AcpAttachmentBudget = { inlineBytes: 0, textBytes: 0 };
         for (const { attachment, attachmentPath, delivery } of resolvedAttachments) {
           if (delivery !== undefined) {
             const blocks = yield* acpAttachmentContent({

@@ -1040,6 +1040,7 @@ export interface AcpProviderDescriptor<Settings extends AcpProviderSettings> {
   readonly attachmentDelivery?: (
     attachment: ChatAttachment,
     promptCapabilities: EffectAcpSchema.PromptCapabilities | null | undefined,
+    initializeResult?: EffectAcpSchema.InitializeResponse | null | undefined,
   ) => AcpAttachmentDelivery | undefined;
   /** Text the agent appends when a prompt is cancelled; dropped from the reply. */
   readonly cancellationNotice?: string;

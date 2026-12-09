@@ -7,12 +7,17 @@
  * attachmentDelivery`), and the ways here are plain ACP content blocks:
  *
  * - `inline`: an image or audio block with the bytes.
+ * - `blob`: an embedded binary `resource` (video, PDF, or audio), falling back
+ *   to a note when it doesn't fit.
+ * - `blob-or-link`: an embedded binary `resource`, falling back to a
+ *   `resource_link` when it doesn't fit.
  * - `link`: a `resource_link` to the staged file (ACP's baseline block).
  * - `text`: an embedded text `resource`, decoded as UTF-8, or UTF-16 when the
  *   file starts with its byte order mark.
  *
- * Anything that doesn't fit its way (too big, not text after all) falls back
- * to the note, so a file always reaches the agent one way or another.
+ * Anything that doesn't fit its way (too big, empty, not text after all) falls
+ * back to its fallback block, so a file always reaches the agent one way or
+ * another.
  *
  * @module provider/acp/AcpPromptAttachments
  */
@@ -30,12 +35,14 @@ import {
 } from "../fileAttachmentPrompt.ts";
 
 /** How one attachment travels (see the module comment). */
-export type AcpAttachmentDelivery = "inline" | "link" | "text" | "note";
+export type AcpAttachmentDelivery = "inline" | "blob" | "blob-or-link" | "link" | "text" | "note";
 
-/** The most audio one file may send inline. */
-const INLINE_AUDIO_MAX_BYTES = 20 * 1024 * 1024;
-/** The most bytes one message sends inline, images and audio together. */
-const INLINE_MESSAGE_MAX_BYTES = 50 * 1024 * 1024;
+/** The most bytes one audio, video, or PDF attachment may send inline (matches `agy acp` 1.5.27). */
+export const INLINE_MEDIA_ITEM_MAX_BYTES = 20 * 1024 * 1024;
+/** The most binary media bytes one message sends inline (matches `agy acp` 1.5.27's 30 MiB cap). */
+export const INLINE_MEDIA_MESSAGE_MAX_BYTES = 30 * 1024 * 1024;
+/** The most embedded text bytes one message sends inline (separate from the binary media cap). */
+export const INLINE_TEXT_MESSAGE_MAX_BYTES = 10 * 1024 * 1024;
 
 /** A MIME type without its parameters (`text/plain; charset=utf-8` is `text/plain`). */
 export function bareMimeType(mimeType: string): string {
@@ -44,7 +51,10 @@ export function bareMimeType(mimeType: string): string {
 
 /** What one message has sent inline so far. */
 export interface AcpAttachmentBudget {
+  /** Binary media bytes sent inline (images, audio, and embedded binary resources). */
   inlineBytes: number;
+  /** Embedded text bytes sent inline (tracked separately from the 30 MiB media cap). */
+  textBytes?: number;
 }
 
 /**
@@ -83,10 +93,14 @@ const notAFile = (name: string) =>
   new AcpAttachmentReadError({ message: `Attachment '${name}' is not a regular file.` });
 
 /** The limit one attachment sent this way may reach, before the message's own. */
-function deliveryLimit(delivery: "inline" | "text", mimeType: string): number {
+function deliveryLimit(
+  delivery: "inline" | "blob" | "blob-or-link" | "text",
+  mimeType: string,
+): number {
   if (delivery === "text") return INLINE_TEXT_ATTACHMENT_MAX_BYTES;
+  if (delivery === "blob" || delivery === "blob-or-link") return INLINE_MEDIA_ITEM_MAX_BYTES;
   return mimeType.startsWith("audio/")
-    ? INLINE_AUDIO_MAX_BYTES
+    ? INLINE_MEDIA_ITEM_MAX_BYTES
     : PROVIDER_SEND_TURN_MAX_IMAGE_BYTES;
 }
 
@@ -99,6 +113,10 @@ function deliveryLimit(delivery: "inline" | "text", mimeType: string): number {
 const readStaged = (path: string, name: string, maxBytes: number) =>
   Effect.tryPromise({
     try: async (): Promise<Uint8Array | "too-big"> => {
+      // Check lstat up front too: Windows has no O_NOFOLLOW, so open() alone
+      // would follow a symlink to a regular file.
+      const linkStat = await NodeFSP.lstat(path);
+      if (!linkStat.isFile()) throw notAFile(name);
       const handle = await NodeFSP.open(
         path,
         NodeFS.constants.O_RDONLY |
@@ -108,6 +126,9 @@ const readStaged = (path: string, name: string, maxBytes: number) =>
       try {
         const stat = await handle.stat();
         if (!stat.isFile()) throw notAFile(name);
+        if (linkStat.ino !== 0 && (stat.dev !== linkStat.dev || stat.ino !== linkStat.ino)) {
+          throw notAFile(name);
+        }
         if (stat.size > maxBytes) return "too-big";
         // Size the buffer from stat.size + 1 so small attachments don't allocate
         // maxBytes + 1 (10-20 MiB), while still growing up to maxBytes + 1 to
@@ -148,9 +169,11 @@ const isStagedFile = (path: string) =>
 
 /**
  * The content blocks for one attachment, sent the way `delivery` says, or
- * as its note when it doesn't fit that way. Bytes sent inline are charged to
- * the message's budget as read, not as recorded. Fails only when the staged
- * file can't be read, or isn't a regular file.
+ * as its fallback (`resource_link` for `blob-or-link`, else its note) when it
+ * doesn't fit that way. Binary media bytes sent inline are charged to the
+ * message's media budget as read, not as recorded; embedded text is budgeted
+ * separately so it never eats into the agent's binary media cap. Fails only
+ * when the staged file can't be read, or isn't a regular file.
  */
 export const acpAttachmentContent = (input: {
   readonly attachment: ChatAttachment;
@@ -160,35 +183,41 @@ export const acpAttachmentContent = (input: {
 }) =>
   Effect.gen(function* () {
     const { attachment, path, delivery, budget } = input;
-    const mimeType = bareMimeType(attachment.mimeType);
+    const rawBareMime = bareMimeType(attachment.mimeType);
+    const mimeType =
+      rawBareMime ||
+      (attachment.type === "file" && attachment.kind === "pdf" ? "application/pdf" : "");
+    const makeLink = () =>
+      Effect.gen(function* () {
+        if (!(yield* isStagedFile(path))) {
+          return yield* notAFile(attachment.name);
+        }
+        return [
+          {
+            type: "resource_link",
+            uri: pathToFileURL(path).href,
+            name: attachment.name,
+            mimeType,
+            size: attachment.sizeBytes,
+          },
+        ] satisfies ReadonlyArray<EffectAcpSchema.ContentBlock>;
+      });
+
     if (delivery === "note") return [note(attachment, path)];
-    if (delivery === "link") {
-      if (!(yield* isStagedFile(path))) {
-        return yield* notAFile(attachment.name);
-      }
-      return [
-        {
-          type: "resource_link",
-          uri: pathToFileURL(path).href,
-          name: attachment.name,
-          mimeType,
-          size: attachment.sizeBytes,
-        },
-      ] satisfies ReadonlyArray<EffectAcpSchema.ContentBlock>;
-    }
-    // Embedded text counts toward the message's allowance like inline bytes.
-    const cap = Math.min(
-      deliveryLimit(delivery, mimeType),
-      INLINE_MESSAGE_MAX_BYTES - budget.inlineBytes,
-    );
-    // A record already past the cap is never read.
-    if (cap <= 0 || attachment.sizeBytes > cap) return [note(attachment, path)];
-    const bytes = yield* readStaged(path, attachment.name, cap);
-    if (bytes === "too-big") return [note(attachment, path)];
+    if (delivery === "link") return yield* makeLink();
+
     if (delivery === "text") {
+      const usedTextBytes = budget.textBytes ?? 0;
+      const cap = Math.min(
+        deliveryLimit("text", mimeType),
+        INLINE_TEXT_MESSAGE_MAX_BYTES - usedTextBytes,
+      );
+      if (cap <= 0 || attachment.sizeBytes > cap) return [note(attachment, path)];
+      const bytes = yield* readStaged(path, attachment.name, cap);
+      if (bytes === "too-big") return [note(attachment, path)];
       const text = decodeAttachmentText(bytes);
       if (text === undefined) return [note(attachment, path)];
-      budget.inlineBytes += bytes.byteLength;
+      budget.textBytes = usedTextBytes + bytes.byteLength;
       return [
         {
           type: "resource",
@@ -196,8 +225,31 @@ export const acpAttachmentContent = (input: {
         },
       ] satisfies ReadonlyArray<EffectAcpSchema.ContentBlock>;
     }
+
+    const fallback = () =>
+      delivery === "blob-or-link" ? makeLink() : Effect.succeed([note(attachment, path)]);
+    const cap = Math.min(
+      deliveryLimit(delivery, mimeType),
+      INLINE_MEDIA_MESSAGE_MAX_BYTES - budget.inlineBytes,
+    );
+    // A record already past the cap is never read.
+    if (cap <= 0 || attachment.sizeBytes > cap) return yield* fallback();
+    const bytes = yield* readStaged(path, attachment.name, cap);
+    if (bytes === "too-big" || bytes.byteLength === 0) return yield* fallback();
     budget.inlineBytes += bytes.byteLength;
     const data = Buffer.from(bytes).toString("base64");
+    if (delivery === "blob" || delivery === "blob-or-link") {
+      return [
+        {
+          type: "resource",
+          resource: {
+            uri: pathToFileURL(path).href,
+            mimeType: mimeType || attachment.mimeType,
+            blob: data,
+          },
+        },
+      ] satisfies ReadonlyArray<EffectAcpSchema.ContentBlock>;
+    }
     return [
       mimeType.startsWith("audio/")
         ? { type: "audio", data, mimeType }

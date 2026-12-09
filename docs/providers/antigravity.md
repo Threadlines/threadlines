@@ -286,15 +286,7 @@ The view is read-only: you can't message a subagent or swarm worker directly. Th
 
 ### Attachments
 
-Images (PNG, JPEG, WebP, BMP) and audio go to Antigravity inline. PDFs go as a link to the saved file,
-which Antigravity reads as a document. Text files go as text, in UTF-8, or UTF-16 when the file
-starts with its byte order mark; one over 100 KB goes as a path instead, so it doesn't crowd the
-conversation. Anything else (a spreadsheet, a video) goes as the saved file's path for the agent to
-open with its tools. Images, audio and text each need Antigravity to say it reads that kind;
-otherwise the file goes as a path. Antigravity 1.5.15 reads images and embedded text, not audio, so
-audio goes as a path today. A PDF link needs nothing: every ACP agent reads links. A MIME
-type's parameters (`; charset=utf-8`) don't change the choice. Files are read as they are on disk,
-never through a link, up to each kind's limit and 50 MB inline per message.
+Images (PNG, JPEG, WebP, BMP, GIF) and audio (1.5.27+, when Antigravity advertises `promptCapabilities.audio`) go to Antigravity inline. On Antigravity 1.5.27+, videos and PDFs go as embedded binary `resource` blocks within Antigravity's 20 MB per-file and 30 MB per-message inline media caps (Threadlines' composer upload cap stays 10 MB per file); PDFs over budget (and PDFs on 1.5.24 to 1.5.26) go as `resource_link` blocks, and videos over budget (and videos on 1.5.24 to 1.5.26) go as saved file paths. Text files go as embedded text `resource` blocks in UTF-8, or UTF-16 when the file starts with its byte order mark; text over 100 KB goes as a path instead, so it doesn't crowd the conversation, and embedded text does not count against the 30 MB inline media cap. Anything else (such as a spreadsheet or archive) goes as the saved file's path for the agent to open with its tools. Images, audio, embedded text, and embedded media each require Antigravity to advertise the matching capability; otherwise the file falls back to a path or link. A MIME type's parameters (`; charset=utf-8`) don't change the choice. Files are read directly from disk, never through a symlink, up to each kind's limit and 30 MB of inline media per message.
 
 ### When a turn fails
 
