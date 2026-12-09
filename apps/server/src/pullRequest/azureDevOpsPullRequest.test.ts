@@ -78,6 +78,24 @@ describe("decodeAzureDevOpsPullRequestListJson", () => {
     assert.equal(rows[0]?.url, "https://dev.azure.com/acme/Platform/_git/tools/pullrequest/1");
   });
 
+  it("decodes lastMergeCommit.commitId into mergeCommitShas", () => {
+    const rows = success(
+      decodeAzureDevOpsPullRequestListJson(
+        JSON.stringify([
+          pullRequest({
+            pullRequestId: 1,
+            status: "completed",
+            lastMergeCommit: { commitId: "deadbeef1234" },
+          }),
+          pullRequest({ pullRequestId: 2, status: "active" }),
+        ]),
+      ),
+    );
+
+    assert.deepStrictEqual(rows[0]?.mergeCommitShas, ["deadbeef1234"]);
+    assert.isUndefined(rows[1]?.mergeCommitShas);
+  });
+
   it("prefers the web link Azure sends over one it would have to assemble", () => {
     const rows = success(
       decodeAzureDevOpsPullRequestListJson(

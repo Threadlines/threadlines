@@ -71,6 +71,60 @@ export const PullRequestWriteAccess = Schema.Literals(["allowed", "denied", "unk
 export type PullRequestWriteAccess = typeof PullRequestWriteAccess.Type;
 
 /**
+ * Which release bucket a merged pull request sits in relative to the semver
+ * tags reachable on the repository's default branch.
+ */
+export const PullRequestReleaseChannel = Schema.Literals(["unreleased", "prerelease", "stable"]);
+export type PullRequestReleaseChannel = typeof PullRequestReleaseChannel.Type;
+
+export const PullRequestEntryRelease = Schema.Struct({
+  channel: PullRequestReleaseChannel,
+  /** The earliest tag on the default branch that includes this pull request; absent while unreleased. */
+  tag: Schema.optionalKey(TrimmedNonEmptyString),
+  /** Zero-based first-parent distance from the default branch tip, when within the commit walk. */
+  commitIndex: Schema.optionalKey(NonNegativeInt),
+});
+export type PullRequestEntryRelease = typeof PullRequestEntryRelease.Type;
+
+export const PullRequestReleaseTagSummary = Schema.Struct({
+  tag: TrimmedNonEmptyString,
+  sha: TrimmedNonEmptyString,
+  taggedAt: IsoDateTime,
+  commitIndex: NonNegativeInt,
+});
+export type PullRequestReleaseTagSummary = typeof PullRequestReleaseTagSummary.Type;
+
+export const PullRequestPrereleaseTagSummary = Schema.Struct({
+  tag: TrimmedNonEmptyString,
+  sha: TrimmedNonEmptyString,
+  taggedAt: IsoDateTime,
+  commitIndex: NonNegativeInt,
+  /** First-parent commits introduced by this prerelease relative to the next older release tag. */
+  commitCount: NonNegativeInt,
+});
+export type PullRequestPrereleaseTagSummary = typeof PullRequestPrereleaseTagSummary.Type;
+
+/**
+ * Summary of semver release tags reachable on a workspace project's default
+ * branch, attached to merged listings for repositories that publish tags.
+ */
+export const PullRequestProjectReleaseTrack = Schema.Struct({
+  projectId: ProjectId,
+  defaultBranch: TrimmedNonEmptyString,
+  headSha: TrimmedNonEmptyString,
+  /** First-parent commits on the default branch ahead of the newest release tag. */
+  unreleasedCommitCount: NonNegativeInt,
+  /** First-parent commits in prerelease tags ahead of `latestStable` (0 if none). */
+  prereleaseCommitCount: NonNegativeInt,
+  latestStable: Schema.optionalKey(PullRequestReleaseTagSummary),
+  /** Prerelease tags strictly ahead of `latestStable`, ordered newest to oldest. */
+  prereleases: Schema.Array(PullRequestPrereleaseTagSummary),
+  /** True when the local repository is shallow and counts past the shallow boundary may be incomplete. */
+  isShallow: Schema.Boolean,
+});
+export type PullRequestProjectReleaseTrack = typeof PullRequestProjectReleaseTrack.Type;
+
+/**
  * One pull request as the pull requests page renders it: the host's fields plus
  * the project it belongs to and how it relates to the signed-in viewer.
  */
@@ -101,6 +155,10 @@ export const PullRequestListEntry = Schema.Struct({
   updatedAt: IsoDateTime,
   /** When the row merged or closed. Absent while open, or where the host did not say. */
   settledAt: Schema.optionalKey(IsoDateTime),
+  /** Merge commit SHA on the base branch, when reported for a merged pull request. */
+  mergeCommitSha: Schema.optionalKey(TrimmedNonEmptyString),
+  /** Release tag placement on the repository's default branch, for merged workspace rows. */
+  release: Schema.optionalKey(PullRequestEntryRelease),
   viewerIsAuthor: Schema.Boolean,
   viewerReviewRequested: Schema.Boolean,
   /**
@@ -187,6 +245,8 @@ export const PullRequestListResult = Schema.Struct({
   viewer: Schema.NullOr(Schema.String),
   entries: Schema.Array(PullRequestListEntry),
   errors: Schema.Array(PullRequestListProjectError),
+  /** Release tag tracks for workspace projects with reachable semver tags; populated on merged listings only. */
+  projectReleases: Schema.optionalKey(Schema.Array(PullRequestProjectReleaseTrack)),
 });
 export type PullRequestListResult = typeof PullRequestListResult.Type;
 

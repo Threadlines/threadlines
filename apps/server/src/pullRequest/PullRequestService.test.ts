@@ -31,6 +31,7 @@ import {
 } from "./PullRequestProvider.ts";
 import * as PullRequestProviderRegistryLayer from "./PullRequestProviderRegistry.ts";
 import * as PullRequestService from "./PullRequestService.ts";
+import { PullRequestReleaseTracker } from "./pullRequestReleases.ts";
 import * as PullRequestObservations from "./PullRequestObservations.ts";
 import * as PullRequestViewedFilesStore from "./PullRequestViewedFilesStore.ts";
 import * as NodeSqliteClient from "../persistence/NodeSqliteClient.ts";
@@ -2663,6 +2664,179 @@ describe("PullRequestService viewed files", () => {
 
           yield* service.activity(ref);
           assert.equal(activityReads, 2);
+        }).pipe(Effect.provide(customLayer));
+      }),
+  );
+
+  it.effect(
+    "attaches projectReleases and entry release metadata on merged listings and invalidates release cache on forced refresh",
+    () =>
+      Effect.gen(function* () {
+        const projectId = ProjectId.make("project-release-test");
+        let invalidations = 0;
+        let resolveCount = 0;
+
+        const projectShell = {
+          id: projectId,
+          kind: "workspace" as const,
+          title: "threadlines",
+          workspaceRoot: "/work/threadlines",
+          defaultModelSelection: null,
+          scripts: [],
+          repositoryIdentity: {
+            canonicalKey: "github:Threadlines/threadlines",
+            locator: {
+              source: "git-remote" as const,
+              remoteName: "origin",
+              remoteUrl: "https://github.com/Threadlines/threadlines.git",
+            },
+            displayName: "Threadlines/threadlines",
+            provider: "github",
+            host: "github.com",
+            owner: "Threadlines",
+            name: "threadlines",
+          },
+          createdAt: "2026-08-30T10:00:00Z",
+          updatedAt: "2026-08-30T10:00:00Z",
+        };
+        const projectionsLayer = Layer.succeed(ProjectionSnapshotQuery, {
+          getSnapshot: () => Effect.die("unused"),
+          getShellSnapshot: () =>
+            Effect.succeed({
+              snapshotSequence: 1,
+              projects: [projectShell],
+              threads: [],
+              updatedAt: "2026-08-30T10:00:00Z",
+            }),
+          getProjectShellById: (id: ProjectId) =>
+            Effect.succeed(id === projectId ? Option.some(projectShell) : Option.none()),
+          getThreadDetail: () => Effect.die("unused"),
+        } as never);
+
+        const provider: PullRequestProviderApi = {
+          ...stubProvider(GITHUB_PULL_REQUEST_CAPABILITIES),
+          getViewer: () => Effect.succeed("will"),
+          getRepositoryAccess: () =>
+            Effect.succeed({
+              writeAccess: "allowed" as const,
+              mergeMethods: ["squash" as const],
+              defaultBranch: "main",
+              autoMergeAllowed: true,
+            }),
+          listChangeRequests: (input) =>
+            Effect.succeed(
+              input.state === "merged"
+                ? [
+                    {
+                      number: 1287,
+                      title: "Add release markers",
+                      url: "https://github.com/Threadlines/threadlines/pull/1287",
+                      author: { login: "will", isBot: false, avatarUrl: null },
+                      headBranch: "feat/releases",
+                      baseBranch: "main",
+                      state: "merged" as const,
+                      isDraft: false,
+                      additions: 120,
+                      deletions: 10,
+                      createdAt: "2026-12-08T20:00:00Z",
+                      updatedAt: "2026-12-08T22:00:00Z",
+                      settledAt: "2026-12-08T22:00:00Z",
+                      mergeCommitShas: ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+                      reviewRequestedLogins: [],
+                      labels: [],
+                    },
+                  ]
+                : [],
+            ),
+        };
+
+        const mockTracker = PullRequestReleaseTracker.of({
+          resolveForProject: () =>
+            Effect.sync(() => {
+              resolveCount += 1;
+              return {
+                track: {
+                  projectId,
+                  defaultBranch: "main",
+                  headSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  unreleasedCommitCount: resolveCount === 1 ? 1 : 0,
+                  prereleaseCommitCount: resolveCount === 1 ? 42 : 43,
+                  latestStable: {
+                    tag: "v0.13.2",
+                    sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    taggedAt: "2026-12-06T21:00:00.000Z",
+                    commitIndex: 43,
+                  },
+                  prereleases: [
+                    {
+                      tag: "v0.14.0-nightly.20261208.437",
+                      sha: "cccccccccccccccccccccccccccccccccccccccc",
+                      taggedAt: "2026-12-08T21:19:00.000Z",
+                      commitIndex: resolveCount === 1 ? 1 : 0,
+                      commitCount: 15,
+                    },
+                  ],
+                  isShallow: false,
+                },
+                classify: () =>
+                  Effect.succeed({
+                    mergeCommitSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    release:
+                      resolveCount === 1
+                        ? { channel: "unreleased" as const, commitIndex: 0 }
+                        : {
+                            channel: "prerelease" as const,
+                            tag: "v0.14.0-nightly.20261208.437",
+                            commitIndex: 0,
+                          },
+                  }),
+              };
+            }),
+          invalidateProjects: () =>
+            Effect.sync(() => {
+              invalidations += 1;
+            }),
+        });
+
+        const customLayer = PullRequestService.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.succeed(PullRequestProviderRegistry, fromProviders([provider])),
+              projectionsLayer,
+              PullRequestObservations.layer,
+              Layer.succeed(PullRequestReleaseTracker, mockTracker),
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const service = yield* PullRequestService.PullRequestService;
+
+          const openList = yield* service.list({ state: "open", includeAuthored: false });
+          assert.isUndefined(openList.projectReleases);
+          assert.equal(resolveCount, 0);
+
+          const mergedFirst = yield* service.list({ state: "merged", includeAuthored: false });
+          assert.equal(mergedFirst.projectReleases?.length, 1);
+          assert.equal(mergedFirst.projectReleases?.[0]?.unreleasedCommitCount, 1);
+          assert.deepStrictEqual(mergedFirst.entries[0]?.release, {
+            channel: "unreleased",
+            commitIndex: 0,
+          });
+          assert.equal(invalidations, 0);
+
+          const mergedForced = yield* service.list({
+            state: "merged",
+            includeAuthored: false,
+            force: true,
+          });
+          assert.equal(invalidations, 1);
+          assert.equal(mergedForced.projectReleases?.[0]?.unreleasedCommitCount, 0);
+          assert.deepStrictEqual(mergedForced.entries[0]?.release, {
+            channel: "prerelease",
+            tag: "v0.14.0-nightly.20261208.437",
+            commitIndex: 0,
+          });
         }).pipe(Effect.provide(customLayer));
       }),
   );

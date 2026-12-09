@@ -49,6 +49,7 @@ export const GITHUB_PULL_REQUEST_LIST_FIELDS = [
 ] as const;
 
 export const GITHUB_PULL_REQUEST_LIST_CHECKS_FIELD = "statusCheckRollup";
+export const GITHUB_PULL_REQUEST_LIST_MERGE_COMMIT_FIELD = "mergeCommit";
 
 /** One decoded `gh pr list` row. Project and viewer context is added by the caller. */
 export interface GitHubPullRequestListRow {
@@ -74,6 +75,8 @@ export interface GitHubPullRequestListRow {
   readonly updatedAt: string;
   /** When the row merged or closed; null while open, or where the host did not say. */
   readonly settledAt: string | null;
+  /** Merge commit SHA(s) on the base branch, when reported for a merged PR. */
+  readonly mergeCommitShas?: ReadonlyArray<string>;
   /** User logins with a pending review request. */
   readonly reviewRequestedLogins: ReadonlyArray<string>;
   /** Teams with a pending review request, omitted when empty. */
@@ -146,6 +149,9 @@ export const GitHubPullRequestListRowSchema = Schema.Struct({
   state: Schema.optional(Schema.NullOr(Schema.String)),
   mergedAt: Schema.optional(Schema.NullOr(Schema.String)),
   closedAt: Schema.optional(Schema.NullOr(Schema.String)),
+  mergeCommit: Schema.optional(
+    Schema.NullOr(Schema.Struct({ oid: Schema.optional(Schema.NullOr(Schema.String)) })),
+  ),
   isDraft: Schema.optional(Schema.NullOr(Schema.Boolean)),
   additions: Schema.optional(Schema.NullOr(NonNegativeInt)),
   deletions: Schema.optional(Schema.NullOr(NonNegativeInt)),
@@ -485,6 +491,7 @@ export function normalizeGitHubPullRequestListRow(
   raw: Schema.Schema.Type<typeof GitHubPullRequestListRowSchema>,
 ): GitHubPullRequestListRow {
   const headSha = nonEmptyText(raw.headRefOid);
+  const mergeCommitSha = nonEmptyText(raw.mergeCommit?.oid);
   const reviewDecision = normalizeReviewDecision(raw.reviewDecision);
   const checksState = normalizeChecksState(raw.statusCheckRollup);
   const mergeability = normalizeMergeability(raw.mergeable);
@@ -517,6 +524,7 @@ export function normalizeGitHubPullRequestListRow(
     createdAt: raw.createdAt,
     updatedAt: raw.updatedAt,
     settledAt: normalizeSettledAt(raw),
+    ...(mergeCommitSha === null ? {} : { mergeCommitShas: [mergeCommitSha] }),
     reviewRequestedLogins: (raw.reviewRequests ?? []).flatMap((request) => {
       const typename = nonEmptyText(request.__typename);
       if (typename !== null && typename !== "User") {

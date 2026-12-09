@@ -234,6 +234,16 @@ describe("decodeGitHubPullRequestListJson", () => {
     );
   });
 
+  it("decodes mergeCommit.oid into mergeCommitShas for merged rows", () => {
+    const rows = decodeRows([
+      { ...baseRow, number: 1, state: "MERGED", mergeCommit: { oid: "abc123def456" } },
+      { ...baseRow, number: 2, state: "MERGED", mergeCommit: null },
+    ]);
+
+    assert.deepStrictEqual(rows[0]?.mergeCommitShas, ["abc123def456"]);
+    assert.isUndefined(rows[1]?.mergeCommitShas);
+  });
+
   it("fails only when the payload itself cannot be read", () => {
     assert.equal(Result.isFailure(decodeGitHubPullRequestListJson("not json at all")), true);
   });

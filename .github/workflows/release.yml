@@ -38,6 +38,11 @@ on:
         required: false
         default: "true"
         type: string
+      expected_sha:
+        description: "Optional. Commit SHA expected at main when dispatched automatically; skips cleanly if main moved."
+        required: false
+        default: ""
+        type: string
 permissions:
   actions: read
   checks: read
@@ -52,6 +57,7 @@ concurrency:
 jobs:
   preflight:
     name: Verify and prepare desktop release
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.expected_sha == '' || inputs.expected_sha == github.sha }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     outputs:

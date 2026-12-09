@@ -156,6 +156,7 @@ function toChangeRequest(row: BitbucketPullRequestRow): ProviderChangeRequest {
     deletions: 0,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
+    ...(row.mergeCommitShas === undefined ? {} : { mergeCommitShas: row.mergeCommitShas }),
     reviewRequestedLogins: row.reviewRequestedLogins,
     ...(reviewDecision === undefined ? {} : { reviewDecision }),
     // Bitbucket has no labels on a pull request.
