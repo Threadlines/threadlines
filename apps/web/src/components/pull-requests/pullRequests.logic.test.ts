@@ -44,6 +44,7 @@ import {
   pullRequestsOnProjectRepositories,
   pullRequestFilterChips,
   pullRequestProjectFacets,
+  pullRequestFiltersForState,
   pullRequestFiltersFromSearch,
   pullRequestFromGitStatus,
   pullRequestBlockedLabel,
@@ -53,6 +54,7 @@ import {
   pullRequestLabelColor,
   pullRequestMergeQueueLabel,
   pullRequestNeedsBranchUpdateLabel,
+  reconcilePullRequestFilters,
   resolveDefaultMergeMethod,
   resolveMergeWhenReadyBlock,
   resolveNeedsYouReason,
@@ -540,6 +542,43 @@ describe("mergePullRequestListResults", () => {
     expect(merged.entries.map((row) => [row.number, row.environmentId])).toEqual([
       [214, ENVIRONMENT_ID],
       [9, OTHER_ENVIRONMENT_ID],
+    ]);
+  });
+
+  it("keeps each project's release tags, scoped and seated with the first environment", () => {
+    const track = {
+      projectId: PROJECT_ID,
+      defaultBranch: "main",
+      headSha: "a".repeat(40),
+      unreleasedCommitCount: 2,
+      prereleaseCommitCount: 0,
+      prereleases: [],
+      isShallow: false,
+    };
+    const merged = mergePullRequestListResults({
+      state: "merged",
+      results: [
+        {
+          ...listing(ENVIRONMENT_ID, []),
+          data: { viewer: "ada", entries: [], errors: [], projectReleases: [track] },
+        },
+        {
+          ...listing(OTHER_ENVIRONMENT_ID, []),
+          data: {
+            viewer: "ada",
+            entries: [],
+            errors: [],
+            projectReleases: [{ ...track, projectId: OTHER_PROJECT_ID }],
+          },
+        },
+        // An older server says nothing about tags.
+        listing(ENVIRONMENT_ID, []),
+      ],
+    });
+
+    expect(merged.releaseTracks.map((row) => [row.environmentId, row.projectId])).toEqual([
+      [ENVIRONMENT_ID, PROJECT_ID],
+      [OTHER_ENVIRONMENT_ID, OTHER_PROJECT_ID],
     ]);
   });
 
@@ -1262,6 +1301,60 @@ describe("matchesPullRequestQuery", () => {
 
   it("keeps everything for an empty query", () => {
     expect(matchesPullRequestQuery(row, "   ")).toBe(true);
+  });
+});
+
+describe("release bucket filter", () => {
+  const rows = [
+    entry({ number: 1, state: "merged", release: { channel: "unreleased", commitIndex: 0 } }),
+    entry({
+      number: 2,
+      state: "merged",
+      release: { channel: "prerelease", tag: "v1.1.0-nightly.3", commitIndex: 2 },
+    }),
+    entry({ number: 3, state: "merged", release: { channel: "stable", tag: "v1.0.0" } }),
+    entry({ number: 4, state: "merged", baseBranch: "release/1.0" }),
+  ];
+  const stable = { ...EMPTY_PULL_REQUEST_FILTERS, release: "stable" as const };
+
+  it("narrows to one bucket only while the summary that set it is on screen", () => {
+    expect(
+      narrowPullRequests(rows, stable, { applyRelease: true }).map((row) => row.number),
+    ).toEqual([3]);
+    // No summary to clear it, so it hides nothing.
+    expect(narrowPullRequests(rows, stable)).toBe(rows);
+  });
+
+  it("reads and writes the bucket as a URL param, dropping anything else", () => {
+    expect(parsePullRequestsSearch({ state: "merged", release: "prerelease" })).toEqual({
+      state: "merged",
+      release: "prerelease",
+    });
+    expect(parsePullRequestsSearch({ state: "merged", release: "nightly" })).toEqual({
+      state: "merged",
+    });
+    const filters = pullRequestFiltersFromSearch({ state: "merged", release: "stable" });
+    expect(filters.release).toBe("stable");
+    expect(pullRequestFiltersToSearch(filters, "updated")).toEqual({ release: "stable" });
+    expect(pullRequestFiltersToSearch(EMPTY_PULL_REQUEST_FILTERS, "updated")).toEqual({});
+  });
+
+  it("stays on the Merged tab and goes on any other", () => {
+    expect(pullRequestFiltersForState(stable, "merged")).toBe(stable);
+    expect(pullRequestFiltersForState(stable, "open")).toEqual(EMPTY_PULL_REQUEST_FILTERS);
+    expect(pullRequestFiltersForState(stable, "closed").release).toBeUndefined();
+  });
+
+  it("lets the bucket go when the project changes or clears, and keeps it otherwise", () => {
+    const scoped = { ...stable, project: "environment-local:project-threadlines" };
+    expect(reconcilePullRequestFilters(scoped, { ...scoped, author: "ada" }).release).toBe(
+      "stable",
+    );
+    expect(reconcilePullRequestFilters(scoped, { ...scoped, project: "" }).release).toBeUndefined();
+    expect(
+      reconcilePullRequestFilters(scoped, { ...scoped, project: "environment-local:project-other" })
+        .release,
+    ).toBeUndefined();
   });
 });
 

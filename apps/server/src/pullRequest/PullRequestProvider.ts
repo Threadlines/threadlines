@@ -87,6 +87,12 @@ export interface ProviderChangeRequest {
   readonly updatedAt: string;
   /** When the row merged or closed; absent or null while open, or where the host did not say. */
   readonly settledAt?: string | null;
+  /**
+   * Candidate commit SHAs produced when the change request merged, ordered
+   * best-first (for example, GitLab's `merge_commit_sha` before
+   * `squash_commit_sha`). Absent while open or where the host did not say.
+   */
+  readonly mergeCommitShas?: ReadonlyArray<string>;
   /** Accounts with a review outstanding; team requests are dropped by each host. */
   readonly reviewRequestedLogins: ReadonlyArray<string>;
   readonly labels: ReadonlyArray<PullRequestLabel>;

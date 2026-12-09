@@ -12,6 +12,8 @@ import type {
   PullRequestListResult,
   PullRequestListState,
   PullRequestLookupEntry,
+  PullRequestProjectReleaseTrack,
+  PullRequestReleaseChannel,
   PullRequestLookupItem,
   PullRequestMergeMethod,
   PullRequestReaction,
@@ -56,6 +58,14 @@ import type { PullRequestRecordLookup } from "../../environments/pullRequests/pu
 export type PullRequestEntry = PullRequestListEntry & {
   readonly environmentId: EnvironmentId;
   readonly environmentLabel: string;
+};
+
+/**
+ * A project's release tags, scoped to the environment that read them: two
+ * computers can hold the same project id, and their checkouts can disagree.
+ */
+export type PullRequestReleaseTrack = PullRequestProjectReleaseTrack & {
+  readonly environmentId: EnvironmentId;
 };
 
 /** A project the host refused to list, scoped the same way as an entry. */
@@ -157,6 +167,12 @@ export interface PullRequestFilters {
   readonly checks: PullRequestChecksFilter;
   /** One project, spelled {@link pullRequestProjectKey}; empty for all of them. */
   readonly project: string;
+  /**
+   * One release bucket on the Merged tab. Only read while a single tagged
+   * project's release summary is on screen, since that is the only control
+   * that sets or clears it.
+   */
+  readonly release?: PullRequestReleaseChannel;
 }
 
 export const EMPTY_PULL_REQUEST_FILTERS: PullRequestFilters = {
@@ -186,6 +202,7 @@ export interface PullRequestsSearch {
   readonly draft?: Exclude<PullRequestDraftFilter, "any">;
   readonly review?: Exclude<PullRequestReviewFilter, "any">;
   readonly checks?: Exclude<PullRequestChecksFilter, "any">;
+  readonly release?: PullRequestReleaseChannel;
   readonly sort?: Exclude<PullRequestSort, "updated">;
 }
 
@@ -202,6 +219,7 @@ export function parsePullRequestsSearch(search: Record<string, unknown>): PullRe
   const draft = search["draft"];
   const review = search["review"];
   const checks = search["checks"];
+  const release = search["release"];
   const sort = parseSort(search["sort"]);
   return {
     state: state === "merged" || state === "closed" ? state : "open",
@@ -218,6 +236,9 @@ export function parsePullRequestsSearch(search: Record<string, unknown>): PullRe
       ? { review }
       : {}),
     ...(checks === "passing" || checks === "failing" || checks === "running" ? { checks } : {}),
+    ...(release === "unreleased" || release === "prerelease" || release === "stable"
+      ? { release }
+      : {}),
     ...(sort === null ? {} : { sort }),
   };
 }
@@ -257,6 +278,7 @@ export function pullRequestFiltersFromSearch(search: PullRequestsSearch): PullRe
     review: search.review ?? "any",
     checks: search.checks ?? "any",
     project: search.project ?? "",
+    ...(search.release === undefined ? {} : { release: search.release }),
   };
 }
 
@@ -273,8 +295,41 @@ export function pullRequestFiltersToSearch(
     ...(filters.draft === "any" ? {} : { draft: filters.draft }),
     ...(filters.review === "any" ? {} : { review: filters.review }),
     ...(filters.checks === "any" ? {} : { checks: filters.checks }),
+    ...(filters.release === undefined ? {} : { release: filters.release }),
     ...(sort === "updated" ? {} : { sort }),
   };
+}
+
+/** The filters with no release bucket chosen. */
+export function withoutPullRequestReleaseFilter(filters: PullRequestFilters): PullRequestFilters {
+  if (filters.release === undefined) return filters;
+  const { release: _release, ...rest } = filters;
+  return rest;
+}
+
+/**
+ * The filters a tab carries over. A release bucket only means something on the
+ * Merged tab, so it stays behind rather than waiting in the URL to come back.
+ */
+export function pullRequestFiltersForState(
+  filters: PullRequestFilters,
+  state: PullRequestListState,
+): PullRequestFilters {
+  return state === "merged" ? filters : withoutPullRequestReleaseFilter(filters);
+}
+
+/**
+ * The filters a change in the Filters menu or the chips leaves in force. A
+ * release bucket belongs to the one project whose summary set it, so choosing
+ * another project, or all of them, lets it go.
+ */
+export function reconcilePullRequestFilters(
+  previous: PullRequestFilters,
+  next: PullRequestFilters,
+): PullRequestFilters {
+  return next.project.trim() === previous.project.trim()
+    ? next
+    : withoutPullRequestReleaseFilter(next);
 }
 
 /** A whole positive number and nothing else, which is what a segment must be. */
@@ -607,9 +662,12 @@ export function mergePullRequestListResults(input: {
   readonly entries: readonly PullRequestEntry[];
   readonly failures: readonly PullRequestProjectFailure[];
   readonly viewer: string | null;
+  /** One per project, keyed the way {@link pullRequestProjectKey} spells it. */
+  readonly releaseTracks: readonly PullRequestReleaseTrack[];
 } {
   const entries = new Map<string, PullRequestEntry>();
   const failures: PullRequestProjectFailure[] = [];
+  const releaseTracks = new Map<string, PullRequestReleaseTrack>();
   let viewer: string | null = null;
 
   for (const result of input.results) {
@@ -628,6 +686,11 @@ export function mergePullRequestListResults(input: {
         entries.set(key, scoped);
       }
     }
+    for (const track of result.data.projectReleases ?? []) {
+      const scoped = { ...track, environmentId: result.environmentId };
+      const key = pullRequestProjectKey(scoped);
+      if (!releaseTracks.has(key)) releaseTracks.set(key, scoped);
+    }
     for (const failure of result.data.errors) {
       failures.push({
         ...failure,
@@ -637,7 +700,12 @@ export function mergePullRequestListResults(input: {
     }
   }
 
-  return { entries: [...entries.values()], failures, viewer };
+  return {
+    entries: [...entries.values()],
+    failures,
+    viewer,
+    releaseTracks: [...releaseTracks.values()],
+  };
 }
 
 /**
@@ -1746,11 +1814,21 @@ function parseNameList(value: string): readonly string[] {
 export function narrowPullRequests(
   entries: readonly PullRequestEntry[],
   filters: PullRequestFilters,
+  options?: {
+    /**
+     * Whether the release bucket applies. It does only while a single tagged
+     * project's summary is on screen: otherwise nothing visible would say why
+     * rows were missing, or offer a way to bring them back.
+     */
+    readonly applyRelease?: boolean;
+  },
 ): readonly PullRequestEntry[] {
   const author = filters.author.trim().toLowerCase();
   const included = parseNameList(filters.labels);
   const project = filters.project.trim();
+  const release = options?.applyRelease === true ? filters.release : undefined;
   if (
+    release === undefined &&
     filters.involvement === "all" &&
     author.length === 0 &&
     included.length === 0 &&
@@ -1794,6 +1872,7 @@ export function narrowPullRequests(
     if (filters.checks === "passing" && entry.checksState !== "success") return false;
     if (filters.checks === "failing" && entry.checksState !== "failure") return false;
     if (filters.checks === "running" && entry.checksState !== "pending") return false;
+    if (release !== undefined && entry.release?.channel !== release) return false;
     return true;
   });
 }

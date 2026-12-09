@@ -58,6 +58,37 @@ describe("decodeGitLabMergeRequestListJson", () => {
     );
   });
 
+  it("orders merge_commit_sha before squash_commit_sha and deduplicates equal SHAs", () => {
+    const rows = success(
+      decodeGitLabMergeRequestListJson(
+        JSON.stringify([
+          mergeRequest({
+            iid: 1,
+            state: "merged",
+            merge_commit_sha: "merge111",
+            squash_commit_sha: "squash222",
+          }),
+          mergeRequest({
+            iid: 2,
+            state: "merged",
+            merge_commit_sha: "same333",
+            squash_commit_sha: "same333",
+          }),
+          mergeRequest({
+            iid: 3,
+            state: "merged",
+            merge_commit_sha: null,
+            squash_commit_sha: "squash444",
+          }),
+        ]),
+      ),
+    );
+
+    assert.deepStrictEqual(rows[0]?.mergeCommitShas, ["merge111", "squash222"]);
+    assert.deepStrictEqual(rows[1]?.mergeCommitShas, ["same333"]);
+    assert.deepStrictEqual(rows[2]?.mergeCommitShas, ["squash444"]);
+  });
+
   it("collects the reviewers a review is outstanding from", () => {
     const rows = success(
       decodeGitLabMergeRequestListJson(

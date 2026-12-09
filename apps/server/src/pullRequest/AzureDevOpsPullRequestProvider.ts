@@ -967,6 +967,7 @@ export const make = Effect.fn("makeAzureDevOpsPullRequestProvider")(function* ()
       headBranch: row.headBranch,
       baseBranch: row.baseBranch,
       ...(row.headSha === undefined ? {} : { headSha: row.headSha }),
+      ...(row.mergeCommitShas === undefined ? {} : { mergeCommitShas: row.mergeCommitShas }),
       state: row.state,
       isDraft: row.isDraft,
       // Azure reports no line counts on pull request metadata without reading blobs.

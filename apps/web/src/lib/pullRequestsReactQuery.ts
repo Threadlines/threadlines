@@ -58,6 +58,7 @@ import {
   withPullRequestRecordOnEntry,
   type PullRequestEntry,
   type PullRequestProjectFailure,
+  type PullRequestReleaseTrack,
 } from "~/components/pull-requests/pullRequests.logic";
 import { ensureEnvironmentApi } from "~/environmentApi";
 import { usePrimaryEnvironmentDescriptor, usePrimaryEnvironmentId } from "~/environments/primary";
@@ -1240,6 +1241,11 @@ export interface PullRequestListSnapshot {
   readonly failures: readonly PullRequestProjectFailure[];
   readonly environmentFailures: readonly PullRequestEnvironmentFailure[];
   readonly viewer: string | null;
+  /**
+   * Release tags per project, on the Merged tab of a server that reads them.
+   * Empty for untagged repositories, other tabs, and older servers.
+   */
+  readonly releaseTracks: readonly PullRequestReleaseTrack[];
   /** Nothing to show yet, not even a previous answer, and a read still going. */
   readonly isPending: boolean;
   /** Nothing to show, and every environment's read has failed. */
@@ -1344,6 +1350,7 @@ export function usePullRequestLists(input: {
             : [];
         }),
         viewer: merged.viewer,
+        releaseTracks: merged.releaseTracks,
         isPending: hasNoAnswer && !allFailed,
         isUnavailable: hasNoAnswer && allFailed,
         isFetching: results.some((result) => result.isFetching),

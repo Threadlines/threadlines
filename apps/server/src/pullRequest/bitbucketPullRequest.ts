@@ -85,6 +85,9 @@ const BitbucketPullRequestSchema = Schema.Struct({
   author: Schema.optional(Schema.NullOr(BitbucketUserSchema)),
   source: BitbucketBranchSchema,
   destination: BitbucketBranchSchema,
+  merge_commit: Schema.optional(
+    Schema.NullOr(Schema.Struct({ hash: Schema.optional(Schema.NullOr(Schema.String)) })),
+  ),
   created_on: TrimmedNonEmptyString,
   updated_on: TrimmedNonEmptyString,
   reviewers: Schema.optional(Schema.NullOr(Schema.Array(BitbucketUserSchema))),
@@ -223,6 +226,7 @@ export interface BitbucketPullRequestRow {
   readonly author: PullRequestActor | null;
   readonly headBranch: string;
   readonly headSha?: string;
+  readonly mergeCommitShas?: ReadonlyArray<string>;
   readonly sourceRepository?: string;
   readonly baseBranch: string;
   readonly isCrossRepository?: boolean;
@@ -362,6 +366,7 @@ function toRow(
       : [{ id, login: actor.login, avatarUrl: actor.avatarUrl }];
   });
   const headSha = trimmed(raw.source.commit?.hash);
+  const mergeCommitSha = trimmed(raw.merge_commit?.hash);
   const rawSourceRepo = trimmed(raw.source.repository?.full_name);
   const sourceRepo = rawSourceRepo?.toLowerCase() ?? null;
   const destinationRepo = trimmed(raw.destination.repository?.full_name)?.toLowerCase() ?? null;
@@ -374,6 +379,7 @@ function toRow(
     author: toActor(raw.author),
     headBranch: raw.source.branch.name,
     ...(headSha === null ? {} : { headSha }),
+    ...(mergeCommitSha === null ? {} : { mergeCommitShas: [mergeCommitSha] }),
     ...(rawSourceRepo === null ? {} : { sourceRepository: rawSourceRepo }),
     baseBranch: raw.destination.branch.name,
     ...(isCrossRepository === undefined ? {} : { isCrossRepository }),

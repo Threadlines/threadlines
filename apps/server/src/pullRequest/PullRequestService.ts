@@ -41,6 +41,7 @@ import {
   type PullRequestLookupItem,
   type PullRequestLookupResult,
   type PullRequestMergeMethod,
+  type PullRequestProjectReleaseTrack,
   type PullRequestReactionInput,
   type PullRequestRef,
   type PullRequestReviewerCandidateList,
@@ -69,6 +70,11 @@ import {
 import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import { PullRequestObservations, type PullRequestRead } from "./PullRequestObservations.ts";
+import {
+  makePullRequestReleaseTracker,
+  PullRequestReleaseTracker,
+  type ResolvedProjectReleaseState,
+} from "./pullRequestReleases.ts";
 import { extractPullRequestDiffFileDigests } from "./pullRequestDiff.ts";
 import {
   makeMemoryPullRequestViewedFilesStore,
@@ -197,6 +203,8 @@ interface PullRequestProject {
   readonly title: string;
   readonly workspaceRoot: string;
   readonly repository: string;
+  /** Git remote name in `workspaceRoot` matching this host/repository (e.g. `origin`). */
+  readonly remoteName: string;
   /**
    * The remote itself, host and all. Two projects on one remote answer with the
    * same rows, and this is what says so.
@@ -229,7 +237,9 @@ interface PullRequestListCacheKey {
 
 /** What one project contributed to a listing: its rows, or the reason it failed. */
 interface PullRequestProjectRead {
+  readonly project: PullRequestProject;
   readonly entries: ReadonlyArray<PullRequestListEntry>;
+  readonly candidateShasByNumber: ReadonlyMap<number, ReadonlyArray<string>>;
   readonly error: PullRequestListProjectError | null;
 }
 
@@ -356,6 +366,7 @@ function toPullRequestProject(
     title: project.title,
     workspaceRoot: project.workspaceRoot,
     repository,
+    remoteName: identity?.locator.remoteName ?? "origin",
     remoteKey: `${host.toLowerCase()}/${repository.toLowerCase()}`,
   };
 }
@@ -474,6 +485,7 @@ function toEntry(input: {
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
     ...(row.settledAt == null ? {} : { settledAt: row.settledAt }),
+    ...(row.mergeCommitShas?.[0] ? { mergeCommitSha: row.mergeCommitShas[0] } : {}),
     viewerIsAuthor: row.author !== null && matchesViewer(row.author.login),
     viewerReviewRequested: row.reviewRequestedLogins.some(matchesViewer),
     ...(input.viewerCanWrite === undefined
@@ -803,6 +815,10 @@ export const make = Effect.fn("makePullRequestService")(function* () {
   const viewedFilesStore = Option.getOrElse(viewedFilesStoreOption, () =>
     makeMemoryPullRequestViewedFilesStore(),
   );
+  const releaseTrackerOption = yield* Effect.serviceOption(PullRequestReleaseTracker);
+  const releaseTracker = Option.isSome(releaseTrackerOption)
+    ? releaseTrackerOption.value
+    : yield* makePullRequestReleaseTracker();
 
   // Separate lightweight cache for host-synced viewed states (GitHub) so
   // toggling a file updates in place without dropping the 2MB patch cache.
@@ -905,7 +921,12 @@ export const make = Effect.fn("makePullRequestService")(function* () {
     Effect.suspend(() => {
       const providerApi = registry.get(input.project.provider);
       if (providerApi === null) {
-        return Effect.succeed<PullRequestProjectRead>({ entries: [], error: null });
+        return Effect.succeed<PullRequestProjectRead>({
+          project: input.project,
+          entries: [],
+          candidateShasByNumber: new Map(),
+          error: null,
+        });
       }
       return observations
         .observe(
@@ -923,6 +944,7 @@ export const make = Effect.fn("makePullRequestService")(function* () {
         )
         .pipe(
           Effect.map(({ result: rows, observedAt }): PullRequestProjectRead => ({
+            project: input.project,
             entries: rows.map((row) =>
               toEntry({
                 project: input.project,
@@ -932,11 +954,20 @@ export const make = Effect.fn("makePullRequestService")(function* () {
                 observedAt,
               }),
             ),
+            candidateShasByNumber: new Map(
+              rows.flatMap((row) =>
+                row.mergeCommitShas && row.mergeCommitShas.length > 0
+                  ? [[row.number, row.mergeCommitShas] as const]
+                  : [],
+              ),
+            ),
             error: null,
           })),
           Effect.catch((error) =>
             Effect.succeed<PullRequestProjectRead>({
+              project: input.project,
               entries: [],
+              candidateShasByNumber: new Map(),
               error: {
                 projectId: input.project.projectId,
                 projectTitle: input.project.title,
@@ -1198,10 +1229,10 @@ export const make = Effect.fn("makePullRequestService")(function* () {
       return { viewer: null, entries: [], errors: [] } satisfies PullRequestListResult;
     }
 
-    // The rows, write access, and account-wide authored search run together:
-    // the viewer cache deduplicates the login lookup across all three.
+    // The rows, write access, account-wide authored search, and (on merged
+    // listings) local Git release tracks run together.
     const authoredAnchors = key.includeAuthored ? firstProjectPerHost(projects) : [];
-    const [viewer, results, writeAccess, rawAuthored] = yield* Effect.all(
+    const [viewer, results, writeAccess, rawAuthored, initialReleaseStates] = yield* Effect.all(
       [
         readViewer(first),
         Effect.forEach(
@@ -1222,16 +1253,111 @@ export const make = Effect.fn("makePullRequestService")(function* () {
               (anchor) => fetchAuthored({ anchor, state: key.state }),
               { concurrency: PROJECT_CONCURRENCY },
             ),
+        key.state === "merged"
+          ? Effect.forEach(
+              projects,
+              (project) =>
+                releaseTracker
+                  .resolveForProject({
+                    projectId: project.projectId,
+                    workspaceRoot: project.workspaceRoot,
+                    remoteName: project.remoteName,
+                  })
+                  .pipe(Effect.map((state) => [project.projectId, state] as const)),
+              { concurrency: PROJECT_CONCURRENCY },
+            ).pipe(Effect.map((pairs) => new Map(pairs)))
+          : Effect.succeed(new Map<ProjectId, ResolvedProjectReleaseState | null>()),
       ],
-      { concurrency: 4 },
+      { concurrency: 5 },
     );
 
-    const entries = results.flatMap((result) =>
-      result.entries.map((entry) => withWriteAccess(entry, writeAccess)),
+    const projectReleases: PullRequestProjectReleaseTrack[] = [];
+    const classifiedResults =
+      key.state === "merged"
+        ? yield* Effect.forEach(
+            results,
+            (result) =>
+              Effect.gen(function* () {
+                let releaseState = initialReleaseStates.get(result.project.projectId) ?? null;
+                if (releaseState === null) {
+                  return result.entries;
+                }
+
+                const classifyAll = (state: ResolvedProjectReleaseState) =>
+                  Effect.forEach(result.entries, (entry) => {
+                    const candidateShas =
+                      result.candidateShasByNumber.get(entry.number) ??
+                      (entry.mergeCommitSha ? [entry.mergeCommitSha] : []);
+                    if (entry.state !== "merged" || candidateShas.length === 0) {
+                      return Effect.succeed(entry);
+                    }
+                    return state
+                      .classify({
+                        baseBranch: entry.baseBranch,
+                        mergeCommitShas: candidateShas,
+                      })
+                      .pipe(
+                        Effect.map((classified): PullRequestListEntry => ({
+                          ...entry,
+                          ...(classified.mergeCommitSha === undefined
+                            ? {}
+                            : { mergeCommitSha: classified.mergeCommitSha }),
+                          ...(classified.release === undefined
+                            ? {}
+                            : { release: classified.release }),
+                        })),
+                      );
+                  });
+
+                let enriched = yield* classifyAll(releaseState);
+
+                // If a recently merged PR's SHA was missing locally, allow one
+                // cooldown-guarded remote refresh and re-classify.
+                const missingShas = enriched.flatMap((entry) => {
+                  if (
+                    entry.state === "merged" &&
+                    entry.baseBranch === releaseState!.track.defaultBranch &&
+                    entry.release === undefined
+                  ) {
+                    const firstSha =
+                      result.candidateShasByNumber.get(entry.number)?.[0] ?? entry.mergeCommitSha;
+                    return firstSha ? [firstSha] : [];
+                  }
+                  return [];
+                });
+                if (missingShas.length > 0) {
+                  const refreshed = yield* releaseTracker.resolveForProject(
+                    {
+                      projectId: result.project.projectId,
+                      workspaceRoot: result.project.workspaceRoot,
+                      remoteName: result.project.remoteName,
+                    },
+                    { expectedShas: missingShas },
+                  );
+                  if (refreshed !== null) {
+                    releaseState = refreshed;
+                    enriched = yield* classifyAll(releaseState);
+                  }
+                }
+
+                projectReleases.push(releaseState.track);
+                return enriched;
+              }),
+            { concurrency: PROJECT_CONCURRENCY },
+          )
+        : results.map((result) => result.entries);
+
+    const entries = classifiedResults.flatMap((projectEntries) =>
+      projectEntries.map((entry) => withWriteAccess(entry, writeAccess)),
     );
     const errors = results.flatMap((result) => (result.error === null ? [] : [result.error]));
     if (!key.includeAuthored) {
-      return { viewer, entries, errors } satisfies PullRequestListResult;
+      return {
+        viewer,
+        entries,
+        errors,
+        ...(projectReleases.length > 0 ? { projectReleases } : {}),
+      } satisfies PullRequestListResult;
     }
 
     const covered = new Set(
@@ -1279,6 +1405,7 @@ export const make = Effect.fn("makePullRequestService")(function* () {
         ...errors,
         ...rawAuthored.flatMap((result) => (result.error === null ? [] : [result.error])),
       ],
+      ...(projectReleases.length > 0 ? { projectReleases } : {}),
     } satisfies PullRequestListResult;
   });
 
@@ -1735,7 +1862,15 @@ export const make = Effect.fn("makePullRequestService")(function* () {
           includeAuthored: input.includeAuthored !== false,
           ...(input.projectId === undefined ? {} : { projectId: input.projectId }),
         });
-        return (input.force === true ? Cache.invalidate(listCache, key) : Effect.void).pipe(
+        const invalidateReleases =
+          input.force === true && input.state === "merged"
+            ? readProjects(input.projectId).pipe(
+                Effect.flatMap((projects) => releaseTracker.invalidateProjects(projects)),
+                Effect.ignore,
+              )
+            : Effect.void;
+        return invalidateReleases.pipe(
+          Effect.andThen(input.force === true ? Cache.invalidate(listCache, key) : Effect.void),
           Effect.andThen(Cache.get(listCache, key)),
         );
       }),

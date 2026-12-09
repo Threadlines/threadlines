@@ -96,6 +96,13 @@ const AzurePullRequestSchema = Schema.Struct({
       }),
     ),
   ),
+  lastMergeCommit: Schema.optional(
+    Schema.NullOr(
+      Schema.Struct({
+        commitId: Schema.optional(Schema.NullOr(Schema.String)),
+      }),
+    ),
+  ),
   forkSource: Schema.optional(
     Schema.NullOr(
       Schema.Struct({
@@ -446,6 +453,8 @@ export interface AzureDevOpsPullRequestRow {
   readonly baseBranch: string;
   /** The source commit SHA reported by Azure DevOps, when present. */
   readonly headSha?: string;
+  /** The merge commit SHA produced when the pull request completed, when present. */
+  readonly mergeCommitShas?: ReadonlyArray<string>;
   readonly state: PullRequestState;
   readonly isDraft: boolean;
   readonly mergeability: PullRequestMergeability;
@@ -844,6 +853,7 @@ function toRow(
   );
   const closedAt = trimmed(raw.closedDate);
   const headSha = trimmed(raw.lastMergeSourceCommit?.commitId);
+  const mergeCommitSha = trimmed(raw.lastMergeCommit?.commitId);
   const organizationBase =
     organizationBaseFromAnyUrl(raw.url) ??
     organizationBaseFromAnyUrl(raw.repository?.webUrl) ??
@@ -866,6 +876,7 @@ function toRow(
     headBranch,
     baseBranch,
     ...(headSha === null ? {} : { headSha }),
+    ...(mergeCommitSha === null ? {} : { mergeCommitShas: [mergeCommitSha] }),
     state: toState(raw),
     isDraft: raw.isDraft === true,
     mergeability: toMergeability(raw.mergeStatus),

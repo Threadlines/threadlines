@@ -112,6 +112,7 @@ import {
   decodeGitHubPullRequestListJson,
   GITHUB_PULL_REQUEST_LIST_CHECKS_FIELD,
   GITHUB_PULL_REQUEST_LIST_FIELDS,
+  GITHUB_PULL_REQUEST_LIST_MERGE_COMMIT_FIELD,
 } from "./gitHubPullRequestList.ts";
 import { capPullRequestDiff, PULL_REQUEST_DIFF_MAX_BYTES } from "./pullRequestDiff.ts";
 import {
@@ -261,9 +262,15 @@ function repositoryParts(repository: string): { readonly owner: string; readonly
 }
 
 function listFieldsFor(state: PullRequestListState): string {
-  return state === "open"
-    ? [...GITHUB_PULL_REQUEST_LIST_FIELDS, GITHUB_PULL_REQUEST_LIST_CHECKS_FIELD].join(",")
-    : GITHUB_PULL_REQUEST_LIST_FIELDS.join(",");
+  if (state === "open") {
+    return [...GITHUB_PULL_REQUEST_LIST_FIELDS, GITHUB_PULL_REQUEST_LIST_CHECKS_FIELD].join(",");
+  }
+  if (state === "merged") {
+    return [...GITHUB_PULL_REQUEST_LIST_FIELDS, GITHUB_PULL_REQUEST_LIST_MERGE_COMMIT_FIELD].join(
+      ",",
+    );
+  }
+  return GITHUB_PULL_REQUEST_LIST_FIELDS.join(",");
 }
 
 function actionArgs(input: {

@@ -65,6 +65,22 @@ describe("decodeBitbucketPullRequestPageJson", () => {
     assert.equal(page.next, "https://api.bitbucket.org/2.0/next");
   });
 
+  it("decodes merge_commit.hash into mergeCommitShas", () => {
+    const page = success(
+      decodeBitbucketPullRequestPageJson(
+        JSON.stringify({
+          values: [
+            pullRequest({ id: 1, state: "MERGED", merge_commit: { hash: "abcdef123456" } }),
+            pullRequest({ id: 2, state: "OPEN", merge_commit: null }),
+          ],
+        }),
+      ),
+    );
+
+    assert.deepStrictEqual(page.items[0]?.mergeCommitShas, ["abcdef123456"]);
+    assert.isUndefined(page.items[1]?.mergeCommitShas);
+  });
+
   it("keeps the reviewers under the uuid a write takes, and reads a vote as a verdict", () => {
     const page = success(
       decodeBitbucketPullRequestPageJson(

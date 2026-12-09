@@ -55,7 +55,7 @@ function readRequiredEnv(name: string): string {
   return value;
 }
 
-function readRequiredChecks(): string[] {
+export function readRequiredChecks(): string[] {
   const raw = process.env.REQUIRED_CI_CHECKS;
   if (!raw) {
     return DEFAULT_REQUIRED_CHECKS;
@@ -233,7 +233,7 @@ export function evaluateRequiredChecks(
   return { checksByName, failures, pending };
 }
 
-async function fetchRequiredGithubActionCheckRuns({
+export async function fetchRequiredGithubActionCheckRuns({
   repository,
   ref,
   requiredChecks,
