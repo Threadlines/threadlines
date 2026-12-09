@@ -163,13 +163,13 @@ function stringifyUpdaterLogMessage(message: unknown): string {
   }
 }
 
-function redactUpdaterLogMessage(message: unknown): string {
+export function redactUpdaterLogMessage(message: unknown): string {
   return stringifyUpdaterLogMessage(message)
     .replace(
       /\bauthorization\b\s*[:=]\s*["']?token\s+[^"',\s}]+/gi,
       "authorization: token [redacted]",
     )
-    .replace(/\btoken\s+[A-Za-z0-9_]{20,}/gi, "token [redacted]")
+    .replace(/\btoken\s+[A-Za-z0-9_][A-Za-z0-9._-]{18,}[A-Za-z0-9_-]/gi, "token [redacted]")
     .replace(/https?:\/\/[^\s"')]+/g, (candidate) => {
       try {
         const url = new URL(candidate);

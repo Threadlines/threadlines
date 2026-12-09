@@ -316,6 +316,46 @@ describe("resolvePrivateGitHubUpdateAuthToken", () => {
   });
 });
 
+describe("redactUpdaterLogMessage", () => {
+  const makeStatelessGhsToken = () =>
+    [
+      "ghs",
+      "123456",
+      `${"eyJhbGciOiJSUzI1NiIsImtpZCI6IjEifQ"}-${"a".repeat(8)}.${"eyJpc3MiOiJnaXRodWIifQ"}${"b-c_d".repeat(48)}.${"sig-part_123".repeat(18)}`,
+    ].join("_");
+
+  it("redacts full stateless ghs JWT installation tokens across dots and hyphens", () => {
+    const statelessToken = makeStatelessGhsToken();
+    assert.isAbove(statelessToken.length, 500);
+
+    assert.equal(
+      DesktopUpdates.redactUpdaterLogMessage(`Request failed with token ${statelessToken}.`),
+      "Request failed with token [redacted].",
+    );
+    assert.equal(
+      DesktopUpdates.redactUpdaterLogMessage({ authorization: `token ${statelessToken}` }),
+      '{"authorization":"token [redacted]"}',
+    );
+    assert.equal(
+      DesktopUpdates.redactUpdaterLogMessage(`authorization: token ${statelessToken}`),
+      "authorization: token [redacted]",
+    );
+  });
+
+  it("redacts classic GitHub tokens while leaving short words and placeholders intact", () => {
+    const classicToken = ["ghp", "a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7r8"].join("_");
+
+    assert.equal(
+      DesktopUpdates.redactUpdaterLogMessage(`Using token ${classicToken}`),
+      "Using token [redacted]",
+    );
+    assert.equal(
+      DesktopUpdates.redactUpdaterLogMessage("Retry failed because token expired"),
+      "Retry failed because token expired",
+    );
+  });
+});
+
 describe("selectPrivateGitHubUpdateRelease", () => {
   it("selects the newest nightly by semver while skipping drafts and GitHub API ordering", () => {
     const release = selectPrivateGitHubUpdateRelease({
