@@ -85,6 +85,23 @@ const settled = () => new Promise((resolve) => setTimeout(resolve, 150));
  */
 const pastTypingWindow = () => new Promise((resolve) => setTimeout(resolve, 1_600));
 
+const DEFAULT_VIEWPORT = { width: 1_600, height: 1_300 } as const;
+
+/**
+ * Parks the browser pointer in the bottom-right corner so a prior test's hover
+ * or click cannot leave it resting over a newly mounted frame.
+ */
+async function parkPointerAway() {
+  const parking = document.createElement("div");
+  parking.style.cssText = "position:fixed;right:0;bottom:0;width:24px;height:24px";
+  document.body.append(parking);
+  try {
+    await userEvent.hover(parking);
+  } finally {
+    parking.remove();
+  }
+}
+
 /** Which of a frame's edges fade out, read from its mask. */
 function fadedEdges(frame: HTMLElement) {
   const mask = frame.style.maskImage;
@@ -648,6 +665,7 @@ describe("AgentPageRow", () => {
     } finally {
       publishMainAreaStart(0);
       publishMainAreaEndInset(0);
+      await page.viewport(DEFAULT_VIEWPORT.width, DEFAULT_VIEWPORT.height);
     }
   });
 
@@ -659,108 +677,115 @@ describe("AgentPageRow", () => {
         `<div style="margin-top: 380px">Bottom row</div>` +
         `</div>`,
     );
-    await page.viewport(800, 500);
+    try {
+      await page.viewport(800, 500);
+      // The test before clicks the expand button inside the top-left region of the viewport;
+      // park the pointer away before mounting so Chromium cannot fire a synthetic mouseenter.
+      await parkPointerAway();
+      const rows = [
+        { id: "intro", kind: "intro" as const },
+        { id: "page", kind: "page" as const },
+        { id: "outro", kind: "outro" as const },
+      ];
 
-    const rows = [
-      { id: "intro", kind: "intro" as const },
-      { id: "page", kind: "page" as const },
-      { id: "outro", kind: "outro" as const },
-    ];
+      await render(
+        <div data-testid="timeline-shell" className="relative h-[300px] w-[720px]">
+          <LegendList
+            data={rows}
+            keyExtractor={(item) => item.id}
+            estimatedItemSize={200}
+            recycleItems={false}
+            data-chat-messages-list="true"
+            className="h-full overflow-x-hidden px-4"
+            ListHeaderComponent={<div className="h-4" />}
+            ListFooterComponent={<div className="h-4" />}
+            renderItem={({ item }) => (
+              <div className="mx-auto w-full max-w-4xl overflow-x-clip px-2">
+                {item.kind === "intro" ? (
+                  <div data-testid="intro-row" className="pb-3 pt-2">
+                    Preceding message line
+                  </div>
+                ) : item.kind === "page" ? (
+                  <div className="pb-2">
+                    <AgentPageRow
+                      environmentId={version.environmentId}
+                      threadId={version.threadId}
+                      page={{
+                        pageId: version.pageId,
+                        versionId: version.versionId,
+                        version: 1,
+                        turnId: TurnId.make("turn-1"),
+                        participantId: null,
+                        title: "Tall report",
+                        kind: "html",
+                        height: 460,
+                        createdAt: "2026-12-07T01:00:00.000Z",
+                        updatedAt: "2026-12-07T01:00:00.000Z",
+                      }}
+                      updated={false}
+                    />
+                  </div>
+                ) : (
+                  <div className="pb-4 pt-2">Follow-up reply</div>
+                )}
+              </div>
+            )}
+          />
+        </div>,
+      );
 
-    await render(
-      <div data-testid="timeline-shell" className="relative h-[300px] w-[720px]">
-        <LegendList
-          data={rows}
-          keyExtractor={(item) => item.id}
-          estimatedItemSize={200}
-          recycleItems={false}
-          data-chat-messages-list="true"
-          className="h-full overflow-x-hidden px-4"
-          ListHeaderComponent={<div className="h-4" />}
-          ListFooterComponent={<div className="h-4" />}
-          renderItem={({ item }) => (
-            <div className="mx-auto w-full max-w-4xl overflow-x-clip px-2">
-              {item.kind === "intro" ? (
-                <div data-testid="intro-row" className="pb-3 pt-2">
-                  Preceding message line
-                </div>
-              ) : item.kind === "page" ? (
-                <div className="pb-2">
-                  <AgentPageRow
-                    environmentId={version.environmentId}
-                    threadId={version.threadId}
-                    page={{
-                      pageId: version.pageId,
-                      versionId: version.versionId,
-                      version: 1,
-                      turnId: TurnId.make("turn-1"),
-                      participantId: null,
-                      title: "Tall report",
-                      kind: "html",
-                      height: 460,
-                      createdAt: "2026-12-07T01:00:00.000Z",
-                      updatedAt: "2026-12-07T01:00:00.000Z",
-                    }}
-                    updated={false}
-                  />
-                </div>
-              ) : (
-                <div className="pb-4 pt-2">Follow-up reply</div>
-              )}
-            </div>
-          )}
-        />
-      </div>,
-    );
+      const frame = page.getByTitle("Tall report");
+      const expandButton = page.getByRole("button", { name: "Open Tall report full size" });
+      const pill = expandButton.element().parentElement!;
+      const wrapper = pill.parentElement!;
 
-    const frame = page.getByTitle("Tall report");
-    const expandButton = page.getByRole("button", { name: "Open Tall report full size" });
-    const pill = expandButton.element().parentElement!;
-    const wrapper = pill.parentElement!;
+      // At rest: hidden and does not intercept pointer events over preceding text.
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      expect(window.getComputedStyle(pill).opacity).toBe("0");
+      expect(window.getComputedStyle(wrapper).pointerEvents).toBe("none");
 
-    // At rest: hidden and does not intercept pointer events over preceding text.
-    expect(window.getComputedStyle(pill).opacity).toBe("0");
-    expect(window.getComputedStyle(wrapper).pointerEvents).toBe("none");
+      // Hovering near the top reveals the pill strictly above the HTML frame.
+      await userEvent.hover(frame, { position: { x: 120, y: 40 } });
+      await expect
+        .poll(() => Number.parseFloat(window.getComputedStyle(pill).opacity))
+        .toBeGreaterThan(0.95);
+      expect(wrapper.getAttribute("data-agent-page-controls")).toBe("top");
+      const frameTopRect = frame.element().getBoundingClientRect();
+      const topPillRect = pill.getBoundingClientRect();
+      expect(topPillRect.bottom).toBeLessThanOrEqual(frameTopRect.top);
 
-    // Hovering near the top reveals the pill strictly above the HTML frame.
-    await userEvent.hover(frame, { position: { x: 120, y: 40 } });
-    await expect
-      .poll(() => Number.parseFloat(window.getComputedStyle(pill).opacity))
-      .toBeGreaterThan(0.95);
-    expect(wrapper.getAttribute("data-agent-page-controls")).toBe("top");
-    const frameTopRect = frame.element().getBoundingClientRect();
-    const topPillRect = pill.getBoundingClientRect();
-    expect(topPillRect.bottom).toBeLessThanOrEqual(frameTopRect.top);
+      // Moving onto the pill keeps it open; moving away to the preceding message hides it again.
+      await userEvent.hover(expandButton);
+      expect(Number.parseFloat(window.getComputedStyle(pill).opacity)).toBeGreaterThan(0.95);
+      await userEvent.hover(page.getByTestId("intro-row"), { position: { x: 16, y: 12 } });
+      await expect
+        .poll(() => Number.parseFloat(window.getComputedStyle(pill).opacity))
+        .toBeLessThan(0.05);
+      expect(window.getComputedStyle(wrapper).pointerEvents).toBe("none");
 
-    // Moving onto the pill keeps it open; moving away to the preceding message hides it again.
-    await userEvent.hover(expandButton);
-    expect(Number.parseFloat(window.getComputedStyle(pill).opacity)).toBeGreaterThan(0.95);
-    await userEvent.hover(page.getByTestId("intro-row"), { position: { x: 16, y: 12 } });
-    await expect
-      .poll(() => Number.parseFloat(window.getComputedStyle(pill).opacity))
-      .toBeLessThan(0.05);
-    expect(window.getComputedStyle(wrapper).pointerEvents).toBe("none");
+      // Scroll so the top edge leaves the viewport while the bottom edge is visible.
+      const scroller = document.querySelector<HTMLElement>("[data-chat-messages-list]")!;
+      scroller.scrollTop = scroller.scrollHeight - scroller.clientHeight;
+      await settled();
 
-    // Scroll so the top edge leaves the viewport while the bottom edge is visible.
-    const scroller = document.querySelector<HTMLElement>("[data-chat-messages-list]")!;
-    scroller.scrollTop = scroller.scrollHeight - scroller.clientHeight;
-    await settled();
+      await userEvent.hover(frame, { position: { x: 120, y: 380 } });
+      await expect.poll(() => wrapper.getAttribute("data-agent-page-controls")).toBe("bottom");
+      await expect
+        .poll(() => Number.parseFloat(window.getComputedStyle(pill).opacity))
+        .toBeGreaterThan(0.95);
+      const frameBottomRect = frame.element().getBoundingClientRect();
+      const scrollerRect = scroller.getBoundingClientRect();
+      const bottomPillRect = pill.getBoundingClientRect();
+      expect(bottomPillRect.top).toBeGreaterThanOrEqual(frameBottomRect.bottom - 8);
+      expect(bottomPillRect.bottom).toBeLessThanOrEqual(scrollerRect.bottom);
 
-    await userEvent.hover(frame, { position: { x: 120, y: 380 } });
-    await expect.poll(() => wrapper.getAttribute("data-agent-page-controls")).toBe("bottom");
-    await expect
-      .poll(() => Number.parseFloat(window.getComputedStyle(pill).opacity))
-      .toBeGreaterThan(0.95);
-    const frameBottomRect = frame.element().getBoundingClientRect();
-    const scrollerRect = scroller.getBoundingClientRect();
-    const bottomPillRect = pill.getBoundingClientRect();
-    expect(bottomPillRect.top).toBeGreaterThanOrEqual(frameBottomRect.bottom - 8);
-    expect(bottomPillRect.bottom).toBeLessThanOrEqual(scrollerRect.bottom);
-
-    // Wheel scrolling while hovered over the portaled pill scrolls the transcript.
-    const beforeWheelScroll = scroller.scrollTop;
-    wrapper.dispatchEvent(new WheelEvent("wheel", { deltaY: -80, bubbles: true }));
-    expect(scroller.scrollTop).toBeLessThan(beforeWheelScroll);
+      // Wheel scrolling while hovered over the portaled pill scrolls the transcript.
+      const beforeWheelScroll = scroller.scrollTop;
+      wrapper.dispatchEvent(new WheelEvent("wheel", { deltaY: -80, bubbles: true }));
+      expect(scroller.scrollTop).toBeLessThan(beforeWheelScroll);
+    } finally {
+      await page.viewport(DEFAULT_VIEWPORT.width, DEFAULT_VIEWPORT.height);
+    }
   });
 
   it("computes top, bottom fallback, clamped last-row, and hidden placements accurately", () => {
