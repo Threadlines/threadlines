@@ -233,46 +233,97 @@ layer("ProjectContext", (it) => {
     }),
   );
 
-  it.effect("a fenced thread, a General Chat and a side answer get no brief", () =>
-    Effect.gen(function* () {
-      const context = yield* ProjectContext;
-      const projectId = ProjectId.make("project-closed");
-      yield* addProject(projectId, "Closed");
-      yield* context.setBrief({ projectId, text: "Secret plans.", expectedRevision: 0 });
+  it.effect(
+    "a fenced thread and General Chat get no brief, while a side answer gets only the plain-text brief",
+    () =>
+      Effect.gen(function* () {
+        const context = yield* ProjectContext;
+        const projectId = ProjectId.make("project-closed");
+        const notesOnlyProjectId = ProjectId.make("project-notes-only");
+        yield* addProject(projectId, "Closed");
+        yield* addProject(notesOnlyProjectId, "Notes only");
+        yield* context.setBrief({ projectId, text: "Secret plans.", expectedRevision: 0 });
+        yield* context.changeNote({
+          kind: "save",
+          projectId,
+          title: "Release checklist",
+          summary: "Steps before tagging",
+          text: "Run smoke tests.",
+        });
+        yield* context.changeNote({
+          kind: "save",
+          projectId: notesOnlyProjectId,
+          title: "Ports",
+          summary: "Local ports",
+          text: "Use 3000.",
+        });
 
-      // Session keys carry ids in the app's own form.
-      const open = ThreadId.make("6f1c2a52-3b7e-4c1d-9a8e-2f4b5c6d7e8f");
-      const fenced = ThreadId.make("thread-fenced");
-      const general = ThreadId.make("thread-general");
-      yield* addThread(open, projectId);
-      yield* addThread(fenced, projectId, {
-        remoteOrigin: {
-          linkDeviceId: "device-windows",
-          environmentId: EnvironmentId.make("env-windows"),
-          environmentLabel: "Windows PC",
-          threadId: ThreadId.make("windows-parent"),
-          threadTitle: "Ship the release",
-        },
-      });
-      yield* addThread(general, GENERAL_CHATS_PROJECT_ID);
+        // Session keys carry ids in the app's own form.
+        const open = ThreadId.make("6f1c2a52-3b7e-4c1d-9a8e-2f4b5c6d7e8f");
+        const fenced = ThreadId.make("7f1c2a52-3b7e-4c1d-9a8e-2f4b5c6d7e8f");
+        const general = ThreadId.make("8f1c2a52-3b7e-4c1d-9a8e-2f4b5c6d7e8f");
+        const notesOnly = ThreadId.make("9f1c2a52-3b7e-4c1d-9a8e-2f4b5c6d7e8f");
+        yield* addThread(open, projectId);
+        yield* addThread(fenced, projectId, {
+          remoteOrigin: {
+            linkDeviceId: "device-windows",
+            environmentId: EnvironmentId.make("env-windows"),
+            environmentLabel: "Windows PC",
+            threadId: ThreadId.make("windows-parent"),
+            threadTitle: "Ship the release",
+          },
+        });
+        yield* addThread(general, GENERAL_CHATS_PROJECT_ID);
+        yield* addThread(notesOnly, notesOnlyProjectId);
 
-      assert.include((yield* instructionsFor(open)) ?? "", "Secret plans.");
-      // A room agent's working session is the thread's too.
-      const roomAgent = participantSessionKey(
-        open,
-        ThreadParticipantId.make("a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d"),
-      );
-      assert.include((yield* instructionsFor(roomAgent)) ?? "", "Secret plans.");
-      assert.strictEqual(yield* instructionsFor(fenced), undefined);
-      assert.strictEqual(yield* instructionsFor(general), undefined);
-      const side = sideSessionKey(
-        open,
-        SideTurnId.make("0b9d8c7e-6f5a-4b3c-8d2e-1f0a9b8c7d6e"),
-        null,
-      );
-      assert.strictEqual(parseSessionKey(side).kind, "side");
-      assert.strictEqual(yield* instructionsFor(side), undefined);
-    }),
+        assert.include((yield* instructionsFor(open)) ?? "", "Secret plans.");
+        // A room agent's working session is the thread's too.
+        const roomAgent = participantSessionKey(
+          open,
+          ThreadParticipantId.make("a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d"),
+        );
+        assert.include((yield* instructionsFor(roomAgent)) ?? "", "Secret plans.");
+        assert.strictEqual(yield* instructionsFor(fenced), undefined);
+        assert.strictEqual(yield* instructionsFor(general), undefined);
+
+        const sideOpen = sideSessionKey(
+          open,
+          SideTurnId.make("0b9d8c7e-6f5a-4b3c-8d2e-1f0a9b8c7d6e"),
+          null,
+        );
+        const sideFenced = sideSessionKey(
+          fenced,
+          SideTurnId.make("1b9d8c7e-6f5a-4b3c-8d2e-1f0a9b8c7d6e"),
+          null,
+        );
+        const sideGeneral = sideSessionKey(
+          general,
+          SideTurnId.make("2b9d8c7e-6f5a-4b3c-8d2e-1f0a9b8c7d6e"),
+          null,
+        );
+        const sideNotesOnly = sideSessionKey(
+          notesOnly,
+          SideTurnId.make("3b9d8c7e-6f5a-4b3c-8d2e-1f0a9b8c7d6e"),
+          null,
+        );
+        assert.strictEqual(parseSessionKey(sideOpen).kind, "side");
+
+        const openText = yield* sessionText(open, "full-access", "auto");
+        assert.include(openText, "Secret plans.");
+        assert.include(openText, "Release checklist");
+        assert.include(openText, "project_note_write");
+
+        const sideText = yield* sessionText(sideOpen, "full-access", "auto");
+        assert.include(sideText, 'Project brief for "Closed"');
+        assert.include(sideText, "Secret plans.");
+        assert.notInclude(sideText, "Release checklist");
+        assert.notInclude(sideText, "project_note_read");
+        assert.notInclude(sideText, "project_note_write");
+
+        assert.strictEqual(yield* instructionsFor(sideFenced), undefined);
+        assert.strictEqual(yield* instructionsFor(sideGeneral), undefined);
+        assert.strictEqual(yield* instructionsFor(sideNotesOnly), undefined);
+      }),
   );
 
   it.effect("an agent's note under Ask waits for the user, and Keep keeps exactly that text", () =>
@@ -563,6 +614,22 @@ layer("ProjectContext", (it) => {
         ),
         true,
       );
+
+      // Even if a brief row exists for a custom general-chat project, neither
+      // normal nor side sessions receive it.
+      const context = yield* ProjectContext;
+      yield* context.setBrief({
+        projectId: customGeneralProject,
+        text: "Should stay withheld.",
+        expectedRevision: 0,
+      });
+      const customGeneralSide = sideSessionKey(
+        customGeneralThread,
+        SideTurnId.make("55555555-5555-4555-8555-555555555555"),
+        null,
+      );
+      assert.strictEqual(yield* instructionsFor(customGeneralThread), undefined);
+      assert.strictEqual(yield* instructionsFor(customGeneralSide), undefined);
     }),
   );
 });

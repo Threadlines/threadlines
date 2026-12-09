@@ -1228,6 +1228,7 @@ export function lockDownClaudeQueryOptions(
   base: ClaudeQueryOptions,
   fork: { readonly resume: string | undefined; readonly forkSessionId: string | undefined },
   room?: ClaudeSideRoomTools,
+  projectInstructions?: string,
 ): ClaudeQueryOptions {
   // A settings file path would load that file; only the inline flags pass.
   const inline = typeof base.settings === "object" ? base.settings : undefined;
@@ -1239,6 +1240,7 @@ export function lockDownClaudeQueryOptions(
     autoMemoryEnabled: false,
   };
   const allowedTools = [...SIDE_ANSWER_CLAUDE_TOOLS, ...(room?.toolIds ?? [])];
+  const brief = projectInstructions?.trim();
   return {
     ...(base.cwd !== undefined ? { cwd: base.cwd } : {}),
     ...(base.additionalDirectories !== undefined
@@ -1251,14 +1253,21 @@ export function lockDownClaudeQueryOptions(
       ? { pathToClaudeCodeExecutable: base.pathToClaudeCodeExecutable }
       : {}),
     // The setting and the switch both: the switch wins over any setting.
+    // Disable Claude Code's silent-turn progress reminder: side answers return
+    // one reply instead of narrating mid-turn updates to a waiting user.
     env: {
       ...withUsualCommandLookup(base.env ?? process.env),
       CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1",
+      CLAUDE_CODE_SILENT_TURN_REMINDER: "0",
     },
     settings,
     extraArgs: { "thinking-display": "summarized" },
     includePartialMessages: true,
-    systemPrompt: { type: "preset", preset: "claude_code", append: FILE_LINK_INSTRUCTIONS },
+    systemPrompt: {
+      type: "preset",
+      preset: "claude_code",
+      append: withClaudeProjectInstructions(FILE_LINK_INSTRUCTIONS, brief),
+    },
     mcpServers: room !== undefined ? { [ROOM_MCP_SERVER_NAME]: room.server } : {},
     ...(base.mcpServersDelivery !== undefined
       ? { mcpServersDelivery: base.mcpServersDelivery }
@@ -10614,6 +10623,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                   }).map(claudeRoomToolId),
                 }
               : undefined,
+            input.projectInstructions,
           )
         : normalQueryOptions;
 

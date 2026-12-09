@@ -6314,6 +6314,25 @@ describe("ClaudeAdapterLive", () => {
     assert.equal(locked.sessionId, "fork-id");
     assert.equal(locked.persistSession, false);
     assert.equal(locked.model, "claude-haiku-4-5");
+    assert.equal(locked.env?.CLAUDE_CODE_DISABLE_AUTO_MEMORY, "1");
+    assert.equal(locked.env?.CLAUDE_CODE_SILENT_TURN_REMINDER, "0");
+    assert.equal(typeof locked.systemPrompt, "object");
+    const baseAppend = (locked.systemPrompt as { readonly append?: string }).append ?? "";
+    assert.ok(baseAppend.includes("<threadlines_file_links>"));
+
+    // Plain-text project brief appends after the shared file-link instructions
+    // without loosening any lockdown setting.
+    const withBrief = lockDownClaudeQueryOptions(
+      { model: "claude-haiku-4-5", settingSources: ["user", "project"] },
+      { resume: undefined, forkSessionId: undefined },
+      undefined,
+      "Use vp for repo scripts.",
+    );
+    const briefAppend = (withBrief.systemPrompt as { readonly append?: string }).append ?? "";
+    assert.equal(briefAppend, `${baseAppend}\n\nUse vp for repo scripts.`);
+    assert.deepEqual(withBrief.settingSources, []);
+    assert.equal(withBrief.strictMcpConfig, true);
+    assert.equal(withBrief.env?.CLAUDE_CODE_SILENT_TURN_REMINDER, "0");
 
     const hook = locked.hooks?.PreToolUse?.[0]?.hooks[0];
     const decide = async (toolName: string) => {
@@ -11121,7 +11140,7 @@ describe("ClaudeAdapterLive", () => {
   });
 
   it.effect(
-    "puts the project's brief after Threadlines' own text, and not in a side answer",
+    "puts the project's brief after Threadlines' own text, including on a locked-down side answer",
     () => {
       const sessionId = "0f0e0d0c-0b0a-4908-8706-050403020100";
       const seeded = seedClaudeTranscript(sessionId);
@@ -11156,7 +11175,14 @@ describe("ClaudeAdapterLive", () => {
           runtimeMode: "full-access",
           projectInstructions: brief,
         });
-        assert.notInclude(appendOf(harness.getLastCreateQueryInput()!.options), brief);
+        const sideAppend = appendOf(harness.getLastCreateQueryInput()!.options);
+        assert.include(sideAppend, "<threadlines_file_links>");
+        assert.notInclude(sideAppend, "<threadlines_browser>");
+        assert.ok(sideAppend.endsWith(`\n\n${brief}`));
+        assert.equal(
+          harness.getLastCreateQueryInput()!.options.env?.CLAUDE_CODE_SILENT_TURN_REMINDER,
+          "0",
+        );
       }).pipe(
         Effect.provideService(Random.Random, makeDeterministicRandomService()),
         Effect.provide(harness.layer),
