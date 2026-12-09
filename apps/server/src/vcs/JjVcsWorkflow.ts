@@ -375,6 +375,55 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
     return count;
   });
 
+  const resolveLocalBookmarkRev = (
+    bookmarkName: string,
+    localEntry: ParsedJjBookmarkEntry | null,
+    localSha: string | null,
+  ): string =>
+    localEntry?.conflict === true && isValidCommitSha(localSha)
+      ? localSha
+      : jjLocalBookmarkRevset(bookmarkName);
+
+  const resolveUniqueConflictedLocalSide = Effect.fn(
+    "JjVcsWorkflow.resolveUniqueConflictedLocalSide",
+  )(function* (
+    cwd: string,
+    bookmarkName: string,
+    bookmarks: ReadonlyArray<ParsedJjBookmarkEntry>,
+  ): Effect.fn.Return<string | null, GitCommandError> {
+    const targetsRes = yield* runJj(
+      "JjVcsWorkflow.resolveConflictedBookmark",
+      cwd,
+      [
+        "log",
+        "--no-graph",
+        "--ignore-working-copy",
+        "-r",
+        jjLocalBookmarkRevset(bookmarkName),
+        "-T",
+        'commit_id ++ "\\n"',
+      ],
+      { allowNonZeroExit: true, timeoutMs: 10_000, maxOutputBytes: 64 * 1024 },
+    ).pipe(Effect.catch(() => Effect.succeed(null)));
+    if (targetsRes === null || targetsRes.exitCode !== 0) {
+      return null;
+    }
+    const remoteCommitIds = new Set(
+      bookmarks
+        .filter((b) => b.remote !== null && b.present && b.name === bookmarkName && b.commitId)
+        .map((b) => b.commitId!),
+    );
+    const localOnlySides = [
+      ...new Set(
+        targetsRes.stdout
+          .split(/\r?\n/u)
+          .map((line) => line.trim())
+          .filter((sha) => isValidCommitSha(sha) && !remoteCommitIds.has(sha)),
+      ),
+    ];
+    return localOnlySides.length === 1 ? (localOnlySides[0] ?? null) : null;
+  });
+
   const countRevset = Effect.fn("JjVcsWorkflow.countRevset")(function* (
     cwd: string,
     revset: string,
@@ -786,14 +835,89 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
       defaultBookmarkName,
     });
 
+    const wcParentSha =
+      wcSnapshot !== null &&
+      wcSnapshot.parents.length === 1 &&
+      wcSnapshot.parents[0] !== undefined &&
+      wcSnapshot.parents[0] !== JJ_ROOT_COMMIT_ID
+        ? wcSnapshot.parents[0]
+        : null;
+
+    let activeBookmark: string | null = selected.bookmark;
+    let activeBookmarkPosition: "working-copy" | "parent" | "behind-bookmark" | null =
+      selected.position;
+
+    // `jj git fetch` automatically fast-forwards tracked local bookmarks off
+    // `@-` while leaving `@` on the older parent commit. Check the workspace's
+    // recorded bookmark even when another bookmark (e.g. `main`) still sits on
+    // `@-`, so fetch advancing `feature` off a shared parent does not silently
+    // switch the workspace to `main`.
+    const recordedMatchesCurrentOrParent =
+      recordedActiveBookmark !== null &&
+      (bookmarksOnWorkingCopy.includes(recordedActiveBookmark) ||
+        bookmarksOnParent.includes(recordedActiveBookmark));
+    if (
+      recordedActiveBookmark !== null &&
+      !recordedMatchesCurrentOrParent &&
+      wcParentSha !== null
+    ) {
+      const recordedEntry =
+        bookmarks.find(
+          (b) => b.remote === null && b.present && b.name === recordedActiveBookmark,
+        ) ?? null;
+      if (
+        recordedEntry !== null &&
+        !recordedEntry.conflict &&
+        recordedEntry.commitId !== null &&
+        recordedEntry.commitId !== wcParentSha
+      ) {
+        const isAncestor =
+          (yield* countRevset(
+            layout.realWorkspaceRoot,
+            `(${wcParentSha}) & ::(${recordedEntry.commitId})`,
+          )) > 0;
+        if (isAncestor) {
+          activeBookmark = recordedActiveBookmark;
+          activeBookmarkPosition = "behind-bookmark";
+        }
+      }
+    }
+
     const activeLocalEntry =
-      selected.bookmark !== null
-        ? (bookmarks.find((b) => b.remote === null && b.present && b.name === selected.bookmark) ??
+      activeBookmark !== null
+        ? (bookmarks.find((b) => b.remote === null && b.present && b.name === activeBookmark) ??
           null)
         : null;
-    const activeBookmarkSha = activeLocalEntry?.commitId ?? null;
     const wcCommitSha =
       wcSnapshot && wcSnapshot.commitId !== JJ_ROOT_COMMIT_ID ? wcSnapshot.commitId : null;
+    // When a tracked bookmark diverges on `jj git fetch`, Jujutsu marks the local
+    // bookmark conflicted (`normal_target` is empty). Recover the local side's
+    // commit SHA, taking care not to mistake a checked-out remote side (e.g.
+    // after `switchRef("origin/topic")`) for the local side.
+    let conflictedLocalSha: string | null = null;
+    if (activeLocalEntry?.conflict === true && activeBookmark !== null) {
+      const remoteCommitIds = new Set(
+        bookmarks
+          .filter((b) => b.remote !== null && b.present && b.name === activeBookmark && b.commitId)
+          .map((b) => b.commitId!),
+      );
+      const positionSha =
+        activeBookmarkPosition === "parent"
+          ? wcParentSha
+          : activeBookmarkPosition === "working-copy"
+            ? wcCommitSha
+            : null;
+      if (positionSha !== null && !remoteCommitIds.has(positionSha)) {
+        conflictedLocalSha = positionSha;
+      } else {
+        conflictedLocalSha = yield* resolveUniqueConflictedLocalSide(
+          layout.realWorkspaceRoot,
+          activeBookmark,
+          bookmarks,
+        );
+      }
+    }
+    const activeBookmarkSha = activeLocalEntry?.commitId ?? conflictedLocalSha;
     // A brand-new empty jj repo with no commits yet has no committed HEAD SHA.
     const isFreshEmptyRoot =
       wcSnapshot !== null && wcSnapshot.isEmpty && wcSnapshot.parents.length === 0;
@@ -801,39 +925,36 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
     // real parent, report `@-`'s SHA so `createRef` placing the first bookmark
     // on `@-` preserves `headSha`.
     const emptySingleParentSha =
-      wcSnapshot !== null &&
-      wcSnapshot.isEmpty &&
-      wcSnapshot.parents.length === 1 &&
-      wcSnapshot.parents[0] !== undefined &&
-      wcSnapshot.parents[0] !== JJ_ROOT_COMMIT_ID
-        ? wcSnapshot.parents[0]
-        : null;
+      wcSnapshot !== null && wcSnapshot.isEmpty && wcParentSha !== null ? wcParentSha : null;
     // PR status and upstream comparison must track the pushable bookmark tip,
-    // not `@`, so uncommitted edits in `@` don't falsely move `headSha`.
+    // not `@`, so uncommitted edits in `@` don't falsely move `headSha`. When
+    // `@-` is behind a fast-forwarded bookmark, keep `headSha` on `@-` until pulled.
     const headSha =
-      activeBookmarkSha ?? (isFreshEmptyRoot ? null : (emptySingleParentSha ?? wcCommitSha));
+      activeBookmarkPosition === "behind-bookmark" && wcParentSha !== null
+        ? wcParentSha
+        : (activeBookmarkSha ?? (isFreshEmptyRoot ? null : (emptySingleParentSha ?? wcCommitSha)));
     const parentHasConflict =
       wcSnapshot !== null &&
       wcSnapshot.parents.length === 1 &&
-      selected.position === "parent" &&
+      activeBookmarkPosition === "parent" &&
       wcSnapshot.parentConflicts[0] === true;
 
     const trackedRemoteEntry =
-      selected.bookmark !== null
+      activeBookmark !== null
         ? (bookmarks.find(
             (b) =>
-              b.name === selected.bookmark &&
+              b.name === activeBookmark &&
               b.remote !== null &&
               b.present &&
               b.tracked &&
               (primaryRemote === null || b.remote === primaryRemote),
           ) ??
           bookmarks.find(
-            (b) => b.name === selected.bookmark && b.remote !== null && b.present && b.tracked,
+            (b) => b.name === activeBookmark && b.remote !== null && b.present && b.tracked,
           ) ??
           (primaryRemote !== null
             ? bookmarks.find(
-                (b) => b.name === selected.bookmark && b.remote === primaryRemote && b.present,
+                (b) => b.name === activeBookmark && b.remote === primaryRemote && b.present,
               )
             : undefined) ??
           null)
@@ -855,13 +976,15 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
 
     return {
       wcSnapshot,
+      wcParentSha,
       remotes,
       bookmarks,
       workspaceName,
       primaryRemote,
       defaultBookmarkName,
-      activeBookmark: selected.bookmark,
-      activeBookmarkPosition: selected.position,
+      activeBookmark,
+      activeBookmarkPosition,
+      activeLocalEntry,
       activeBookmarkSha,
       headSha,
       trackedRemoteEntry,
@@ -986,6 +1109,24 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
       const remotes = yield* listRemotesInternal(layout.realWorkspaceRoot);
       const primary = remotes.find((r) => r.name === "origin")?.name ?? remotes[0]?.name ?? null;
       if (primary !== null) {
+        // Persist the active bookmark before fetching so if `jj git fetch`
+        // automatically fast-forwards a tracked bookmark off `@-`, status and
+        // pull still recognize which bookmark this workspace belongs to.
+        const preFetch = yield* inspectActiveState(cwd, layout, true).pipe(
+          Effect.catch(() => Effect.succeed(null)),
+        );
+        if (
+          preFetch !== null &&
+          preFetch.activeBookmark !== null &&
+          (preFetch.activeBookmarkPosition === "parent" ||
+            preFetch.activeBookmarkPosition === "working-copy")
+        ) {
+          writeJjWorkspaceActiveBookmarkSync(
+            layout.realJjRepoDir,
+            preFetch.workspaceName,
+            preFetch.activeBookmark,
+          );
+        }
         const fetched = yield* runJj(
           "JjVcsWorkflow.statusDetailsRemote.fetch",
           layout.realWorkspaceRoot,
@@ -1019,13 +1160,32 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
     let aheadOfDefaultCount = 0;
 
     if (branch !== null) {
-      const localRev = jjLocalBookmarkRevset(branch);
+      const localRev = resolveLocalBookmarkRev(
+        branch,
+        active.activeLocalEntry,
+        active.activeBookmarkSha,
+      );
       if (trackedRemote?.remote) {
         const remoteRev = jjRemoteBookmarkRevset(branch, trackedRemote.remote);
         [aheadCount, behindCount] = yield* Effect.all([
           countRevset(layout.realWorkspaceRoot, `(${remoteRev})..(${localRev})`),
           countRevset(layout.realWorkspaceRoot, `(${localRev})..(${remoteRev})`),
         ]);
+        if (active.activeBookmarkPosition === "behind-bookmark" && active.wcParentSha !== null) {
+          const wcBehind = yield* countRevset(
+            layout.realWorkspaceRoot,
+            `(${active.wcParentSha})..(${remoteRev})`,
+          );
+          behindCount = Math.max(behindCount, wcBehind);
+        }
+      } else if (
+        active.activeBookmarkPosition === "behind-bookmark" &&
+        active.wcParentSha !== null
+      ) {
+        behindCount = yield* countRevset(
+          layout.realWorkspaceRoot,
+          `(${active.wcParentSha})..(${localRev})`,
+        );
       }
       if (!isDefaultBranch) {
         const defaultBaseRev = yield* resolveDefaultBaseRevset(
@@ -1152,6 +1312,15 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
       const layout = yield* requireLayout(operation, cwd);
       const before = yield* inspectActiveState(cwd, layout, false);
 
+      if (before.activeBookmark !== null && before.activeBookmarkPosition === "behind-bookmark") {
+        return yield* new GitCommandError({
+          operation,
+          command: "jj commit",
+          cwd,
+          detail: `Working copy is behind bookmark '${before.activeBookmark}'. Pull first before committing.`,
+        });
+      }
+
       if (options?.expectedCheckout) {
         if (
           options.expectedCheckout.branch !== undefined &&
@@ -1259,6 +1428,12 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
         reason: "No active Jujutsu bookmark is selected to push.",
       };
     }
+    if (active.activeBookmarkPosition === "behind-bookmark") {
+      return {
+        status: "ineligible",
+        reason: `Working copy is behind bookmark '${branch}'. Pull first.`,
+      };
+    }
     if (active.defaultBookmarkName !== null && branch === active.defaultBookmarkName) {
       return {
         status: "ineligible",
@@ -1284,6 +1459,12 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
     const localEntry = refreshedBookmarks.find(
       (b) => b.remote === null && b.present && b.name === branch,
     );
+    if (localEntry?.conflict === true) {
+      return {
+        status: "ineligible",
+        reason: `Bookmark '${branch}' is conflicted after fetch. Pull or resolve the bookmark before force-pushing.`,
+      };
+    }
     const remoteEntry = refreshedBookmarks.find(
       (b) => b.remote === remoteName && b.present && b.name === branch,
     );
@@ -1368,6 +1549,22 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
     const localEntry =
       active.bookmarks.find((b) => b.remote === null && b.present && b.name === branch) ?? null;
 
+    if (active.activeBookmark === branch && active.activeBookmarkPosition === "behind-bookmark") {
+      return yield* new GitCommandError({
+        operation,
+        command: "jj git push",
+        cwd,
+        detail: `Working copy is behind bookmark '${branch}'. Pull first before pushing.`,
+      });
+    }
+    if (localEntry?.conflict === true) {
+      return yield* new GitCommandError({
+        operation,
+        command: "jj git push",
+        cwd,
+        detail: `Bookmark '${branch}' is conflicted with '${remoteName}/${branch}'. Pull or resolve the bookmark before pushing.`,
+      });
+    }
     if (!localEntry?.commitId) {
       return yield* new GitCommandError({
         operation,
@@ -1537,8 +1734,49 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
       inspectActiveState(cwd, layout, true),
     ]);
     const remoteNames = remotes.map((r) => r.name);
-    const baseRev = toJjRevset(baseRef, remoteNames);
-    const headRev = active.activeBookmark ? jjLocalBookmarkRevset(active.activeBookmark) : "@";
+    const normalizedBase = normalizeRefNameForJj(baseRef, remoteNames);
+    let baseRev = toJjRevset(baseRef, remoteNames);
+    if (normalizedBase.kind === "local") {
+      const baseLocalEntry =
+        active.bookmarks.find(
+          (b) => b.remote === null && b.present && b.name === normalizedBase.name,
+        ) ?? null;
+      if (baseLocalEntry?.conflict === true) {
+        const resolvedBase = yield* resolveUniqueConflictedLocalSide(
+          layout.realWorkspaceRoot,
+          normalizedBase.name,
+          active.bookmarks,
+        );
+        if (!resolvedBase) {
+          return yield* new GitCommandError({
+            operation: "JjVcsWorkflow.readRangeContext",
+            command: `jj diff --from ${baseRef}`,
+            cwd,
+            detail: `Base bookmark '${normalizedBase.name}' is conflicted across multiple commits. Resolve it before generating a range diff.`,
+          });
+        }
+        baseRev = resolvedBase;
+      }
+    }
+    if (
+      active.activeBookmark !== null &&
+      active.activeLocalEntry?.conflict === true &&
+      !isValidCommitSha(active.activeBookmarkSha)
+    ) {
+      return yield* new GitCommandError({
+        operation: "JjVcsWorkflow.readRangeContext",
+        command: `jj diff --to ${active.activeBookmark}`,
+        cwd,
+        detail: `Bookmark '${active.activeBookmark}' is conflicted across multiple commits. Resolve it before generating a range diff.`,
+      });
+    }
+    const headRev = active.activeBookmark
+      ? resolveLocalBookmarkRev(
+          active.activeBookmark,
+          active.activeLocalEntry,
+          active.activeBookmarkSha,
+        )
+      : "@";
 
     const [logResult, summaryResult, diffResult] = yield* Effect.all([
       runJj(
@@ -1835,6 +2073,17 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
     const operation = "JjVcsWorkflow.pullCurrentBranch";
     const layout = yield* requireLayout(operation, input.cwd);
     const activeBefore = yield* inspectActiveState(input.cwd, layout, false);
+    if (
+      activeBefore.activeBookmark !== null &&
+      (activeBefore.activeBookmarkPosition === "parent" ||
+        activeBefore.activeBookmarkPosition === "working-copy")
+    ) {
+      writeJjWorkspaceActiveBookmarkSync(
+        layout.realJjRepoDir,
+        activeBefore.workspaceName,
+        activeBefore.activeBookmark,
+      );
+    }
     const primaryRemote =
       activeBefore.trackedRemoteEntry?.remote ??
       activeBefore.primaryRemote ??
@@ -1911,7 +2160,7 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
         });
       }
 
-      const localRev = jjLocalBookmarkRevset(targetBookmark);
+      const localRev = resolveLocalBookmarkRev(targetBookmark, refreshedLocalEntry, localSha);
       const remoteRev = jjRemoteBookmarkRevset(targetBookmark, targetRemote);
       const [ahead, behind, commonAncestors] = yield* Effect.all([
         countRevsetStrict(
@@ -2012,7 +2261,6 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
     }
 
     if (targetBookmark && targetRemote) {
-      const localRev = jjLocalBookmarkRevset(targetBookmark);
       const remoteRev = jjRemoteBookmarkRevset(targetBookmark, targetRemote);
       const refreshedLocalEntry =
         activeAfter.bookmarks.find(
@@ -2022,16 +2270,42 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
         activeAfter.bookmarks.find(
           (b) => b.remote === targetRemote && b.present && b.name === targetBookmark,
         ) ?? null;
+      const localSha = refreshedLocalEntry?.commitId ?? activeAfter.activeBookmarkSha;
+      const localRev = resolveLocalBookmarkRev(targetBookmark, refreshedLocalEntry, localSha);
 
-      // Case 1: `jj git fetch` already fast-forwarded the tracked local
-      // bookmark off `@-` (moving it to a new commit ID). Rebase `@` onto it.
-      if (
+      const movedDuringThisPull =
         activeBefore.activeBookmark === targetBookmark &&
         activeBefore.activeBookmarkPosition === "parent" &&
         activeBefore.activeBookmarkSha !== null &&
-        refreshedLocalEntry?.commitId &&
-        refreshedLocalEntry.commitId !== activeBefore.activeBookmarkSha
-      ) {
+        refreshedLocalEntry !== null &&
+        !refreshedLocalEntry.conflict &&
+        refreshedLocalEntry.commitId !== null &&
+        refreshedLocalEntry.commitId !== activeBefore.activeBookmarkSha;
+      const behindUnconflictedLocal =
+        activeAfter.activeBookmark === targetBookmark &&
+        activeAfter.activeBookmarkPosition === "behind-bookmark" &&
+        refreshedLocalEntry !== null &&
+        !refreshedLocalEntry.conflict &&
+        refreshedLocalEntry.commitId !== null;
+
+      const [ahead, behind] = yield* Effect.all([
+        countRevsetStrict(
+          `${operation}.ahead`,
+          layout.realWorkspaceRoot,
+          `(${remoteRev})..(${localRev})`,
+        ),
+        countRevsetStrict(
+          `${operation}.behind`,
+          layout.realWorkspaceRoot,
+          `(${localRev})..(${remoteRev})`,
+        ),
+      ]);
+
+      // Case 1: The local bookmark is already at or ahead of remote (either
+      // fast-forwarded by `jj git fetch` during this pull or an earlier status
+      // fetch, or advanced by another workspace) while `@` is still on an older
+      // parent commit. Rebase `@` onto the local bookmark.
+      if (behind === 0 && (movedDuringThisPull || behindUnconflictedLocal)) {
         const rebaseResult = yield* runJj(
           `${operation}.rebaseAfterFetchFastForward`,
           layout.realWorkspaceRoot,
@@ -2056,19 +2330,6 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
         return { status: "pulled", refName, upstreamRef };
       }
 
-      const [ahead, behind] = yield* Effect.all([
-        countRevsetStrict(
-          `${operation}.ahead`,
-          layout.realWorkspaceRoot,
-          `(${remoteRev})..(${localRev})`,
-        ),
-        countRevsetStrict(
-          `${operation}.behind`,
-          layout.realWorkspaceRoot,
-          `(${localRev})..(${remoteRev})`,
-        ),
-      ]);
-
       if (behind > 0 && ahead === 0) {
         // Pure fast-forward: advance local bookmark and rebase `@` onto it.
         const setResult = yield* runJj(
@@ -2087,7 +2348,8 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
         }
         if (
           activeBefore.activeBookmarkPosition === "parent" ||
-          activeAfter.activeBookmarkPosition === "parent"
+          activeAfter.activeBookmarkPosition === "parent" ||
+          activeAfter.activeBookmarkPosition === "behind-bookmark"
         ) {
           const rebaseResult = yield* runJj(
             `${operation}.rebaseWorkingCopy`,
@@ -2161,7 +2423,8 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
       const targetRev =
         active.activeBookmarkPosition === "working-copy"
           ? "@"
-          : active.activeBookmarkPosition === "parent"
+          : active.activeBookmarkPosition === "parent" ||
+              active.activeBookmarkPosition === "behind-bookmark"
             ? "@-"
             : wc && wc.isEmpty && wc.parents.length === 1 && wc.parents[0] !== JJ_ROOT_COMMIT_ID
               ? "@-"
@@ -2224,6 +2487,14 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
       const bookmarks = yield* listBookmarksInternal(layout.realWorkspaceRoot, true);
       const localEntry =
         bookmarks.find((b) => b.remote === null && b.present && b.name === input.bookmark) ?? null;
+      if (localEntry?.conflict === true) {
+        return yield* new GitCommandError({
+          operation,
+          command: `jj git push --remote ${input.remoteName} --bookmark ${input.bookmark}`,
+          cwd: input.cwd,
+          detail: `Bookmark "${input.bookmark}" is conflicted with upstream. Pull or resolve the bookmark before pushing.`,
+        });
+      }
       if (!localEntry?.commitId) {
         return yield* new GitCommandError({
           operation,
@@ -2440,13 +2711,37 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
     function* (input): Effect.fn.Return<VcsSwitchRefResult, GitCommandError> {
       const operation = "JjVcsWorkflow.switchRef";
       const layout = yield* requireLayout(operation, input.cwd);
-      const [remotes, workspaceName] = yield* Effect.all([
+      const [remotes, workspaceName, bookmarks] = yield* Effect.all([
         listRemotesInternal(layout.realWorkspaceRoot),
         resolveCurrentWorkspaceName(layout.realWorkspaceRoot, layout),
+        listBookmarksInternal(layout.realWorkspaceRoot, true),
       ]);
       const remoteNames = remotes.map((r) => r.name);
       const normalized = normalizeRefNameForJj(input.refName, remoteNames);
-      const targetRev = toJjRevset(input.refName, remoteNames);
+      let targetRev = toJjRevset(input.refName, remoteNames);
+
+      if (normalized.kind === "local") {
+        const localEntry =
+          bookmarks.find((b) => b.remote === null && b.present && b.name === normalized.name) ??
+          null;
+        if (localEntry?.conflict === true) {
+          const localSideSha = yield* resolveUniqueConflictedLocalSide(
+            layout.realWorkspaceRoot,
+            normalized.name,
+            bookmarks,
+          );
+          if (localSideSha) {
+            targetRev = localSideSha;
+          } else {
+            return yield* new GitCommandError({
+              operation,
+              command: `jj new ${targetRev}`,
+              cwd: input.cwd,
+              detail: `Bookmark '${normalized.name}' is conflicted across multiple commits. Resolve it with 'jj bookmark set ${normalized.name} -r <revision>' before switching.`,
+            });
+          }
+        }
+      }
 
       const newResult = yield* runJj(operation, layout.realWorkspaceRoot, ["new", targetRev], {
         allowNonZeroExit: true,
@@ -2481,6 +2776,22 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
           command: `jj new @ ${input.refName}`,
           cwd: input.cwd,
           detail: "Resolve conflicts in the working copy before merging another bookmark.",
+        });
+      }
+      if (active.activeBookmark !== null && active.activeBookmarkPosition === "behind-bookmark") {
+        return yield* new GitCommandError({
+          operation,
+          command: `jj new @ ${input.refName}`,
+          cwd: input.cwd,
+          detail: `Working copy is behind bookmark '${active.activeBookmark}'. Pull first before merging.`,
+        });
+      }
+      if (active.activeBookmark !== null && active.activeLocalEntry?.conflict === true) {
+        return yield* new GitCommandError({
+          operation,
+          command: `jj new @ ${input.refName}`,
+          cwd: input.cwd,
+          detail: `Bookmark '${active.activeBookmark}' is conflicted with upstream. Pull or resolve the bookmark before merging.`,
         });
       }
       if (workingTree.files.length > 0) {

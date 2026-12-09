@@ -964,4 +964,405 @@ describe("JjVcsWorkflow", () => {
     expect(Exit.isFailure(nestedExit)).toBe(true);
     expect(NodeFS.existsSync(okPath)).toBe(true);
   });
+
+  it("preserves active bookmark, behind count, and pull rebase when statusDetailsRemote fetch fast-forwards tracked bookmark off @-", async () => {
+    const { root } = createPureJjFixture();
+    const oldMainSha = "1".repeat(40);
+    const newMainSha = "2".repeat(40);
+    const wcSha = "3".repeat(40);
+    let fetched = false;
+    let rebased = false;
+    let remoteMatchesLocal = true;
+    const jjCalls: string[][] = [];
+
+    const layer = makeWorkflowLayer((input) => {
+      const sub = input.args.filter((a) => !a.startsWith("--color") && !a.startsWith("--no-pager"));
+      jjCalls.push(sub);
+      if (sub[0] === "git" && sub[1] === "remote" && sub[2] === "list") {
+        return okOut("origin https://github.com/acme/app.git\n");
+      }
+      if (sub[0] === "git" && sub[1] === "fetch") {
+        fetched = true;
+        return okOut("bookmark: main@origin [updated]\n");
+      }
+      if (sub[0] === "rebase" && sub.includes("-d")) {
+        rebased = true;
+        return okOut("");
+      }
+      if (sub[0] === "workspace" && sub[1] === "list") {
+        return okOut(
+          ["default", root, "1", wcSha, "", fetched && !rebased ? "" : "main"].join(JJ_FIELD_SEP) +
+            JJ_RECORD_SEP,
+        );
+      }
+      if (sub[0] === "bookmark" && sub[1] === "list") {
+        const mainSha = fetched ? newMainSha : oldMainSha;
+        const remoteSha = remoteMatchesLocal ? mainSha : oldMainSha;
+        return okOut(
+          [
+            ["main", "", "1", "0", "0", mainSha, "0"].join(JJ_FIELD_SEP),
+            ["main", "origin", "1", "0", "1", remoteSha, "0"].join(JJ_FIELD_SEP),
+          ].join(JJ_RECORD_SEP) + JJ_RECORD_SEP,
+        );
+      }
+      if (sub[0] === "log") {
+        const revIdx = sub.indexOf("-r");
+        const rev = revIdx >= 0 ? (sub[revIdx + 1] ?? "") : "";
+        if (rev === "@") {
+          return okOut(
+            makeCommitRecord({
+              commitId: wcSha,
+              parents: [rebased ? newMainSha : oldMainSha],
+              parentLocalBookmarks: [!fetched || rebased ? ["main"] : []],
+              isEmpty: true,
+            }),
+          );
+        }
+        if (rev === "trunk()") {
+          return okOut(
+            makeCommitRecord({
+              commitId: fetched ? newMainSha : oldMainSha,
+              localBookmarks: ["main"],
+            }),
+          );
+        }
+        if (rev === `(${oldMainSha}) & ::(${newMainSha})`) {
+          return okOut("1\n");
+        }
+        if (rev.startsWith(`(${oldMainSha})..(`)) {
+          return okOut("1\n");
+        }
+        return okOut("");
+      }
+      return okOut("");
+    });
+
+    const workflow = await Effect.runPromise(
+      Effect.gen(function* () {
+        return yield* JjVcsWorkflow.JjVcsWorkflow;
+      }).pipe(Effect.provide(layer)),
+    );
+
+    // 1. statusDetailsRemote persists pre-fetch active bookmark and preserves `main` + behindCount=1 after fast-forward.
+    const remote = await Effect.runPromise(
+      workflow.statusDetailsRemote(root, { forceRefresh: true }),
+    );
+    expect(remote.branch).toBe("main");
+    expect(remote.hasUpstream).toBe(true);
+    expect(remote.upstreamRef).toBe("origin/main");
+    expect(remote.aheadCount).toBe(0);
+    expect(remote.behindCount).toBe(1);
+
+    // 2. statusDetailsLocal also retains `main` with headSha pinned to `@-` (`oldMainSha`).
+    const local = await Effect.runPromise(workflow.statusDetailsLocal(root));
+    expect(local.branch).toBe("main");
+    expect(local.headSha).toBe(oldMainSha);
+
+    // 3. pushCurrentBranch refuses while `@-` is behind the fast-forwarded bookmark.
+    const pushExit = await Effect.runPromiseExit(workflow.pushCurrentBranch(root, "main"));
+    expect(Exit.isFailure(pushExit)).toBe(true);
+
+    // 4. commit refuses while behind-bookmark (both when remote matches local and when another workspace advanced locally),
+    // and never runs `jj commit`.
+    jjCalls.length = 0;
+    const commitWhileRemoteMatchesExit = await Effect.runPromiseExit(
+      workflow.commit(root, "Local edit", ""),
+    );
+    expect(Exit.isFailure(commitWhileRemoteMatchesExit)).toBe(true);
+    expect(jjCalls.some((c) => c[0] === "commit")).toBe(false);
+
+    remoteMatchesLocal = false;
+    jjCalls.length = 0;
+    const commitWhileAheadLocallyExit = await Effect.runPromiseExit(
+      workflow.commit(root, "Local edit", ""),
+    );
+    expect(Exit.isFailure(commitWhileAheadLocallyExit)).toBe(true);
+    expect(jjCalls.some((c) => c[0] === "commit")).toBe(false);
+
+    // 5. pullCurrentBranch rebases `@` onto `main` even when another workspace added an unpushed local commit (`ahead=1, behind=0`).
+    const pullRes = await Effect.runPromise(workflow.pullCurrentBranch({ cwd: root }));
+    expect(pullRes.status).toBe("pulled");
+    expect(rebased).toBe(true);
+    expect(jjCalls.some((c) => c[0] === "rebase" && c.includes("-s") && c.includes("@"))).toBe(
+      true,
+    );
+  });
+
+  it("keeps recorded feature bookmark behind-bookmark when fetch advances it off a parent shared with main", async () => {
+    const { root, jjRepoDir } = createPureJjFixture();
+    const sharedSha = "1".repeat(40);
+    const advancedFeatureSha = "2".repeat(40);
+    const wcSha = "3".repeat(40);
+    writeJjWorkspaceActiveBookmarkSync(jjRepoDir, "default", "feature");
+
+    const layer = makeWorkflowLayer((input) => {
+      const sub = input.args.filter((a) => !a.startsWith("--color") && !a.startsWith("--no-pager"));
+      if (sub[0] === "git" && sub[1] === "remote" && sub[2] === "list") {
+        return okOut("origin https://github.com/acme/app.git\n");
+      }
+      if (sub[0] === "workspace" && sub[1] === "list") {
+        return okOut(["default", root, "1", wcSha, "", ""].join(JJ_FIELD_SEP) + JJ_RECORD_SEP);
+      }
+      if (sub[0] === "bookmark" && sub[1] === "list") {
+        return okOut(
+          [
+            ["main", "", "1", "0", "0", sharedSha, "0"].join(JJ_FIELD_SEP),
+            ["feature", "", "1", "0", "0", advancedFeatureSha, "0"].join(JJ_FIELD_SEP),
+            ["feature", "origin", "1", "0", "1", advancedFeatureSha, "0"].join(JJ_FIELD_SEP),
+          ].join(JJ_RECORD_SEP) + JJ_RECORD_SEP,
+        );
+      }
+      if (sub[0] === "log") {
+        const revIdx = sub.indexOf("-r");
+        const rev = revIdx >= 0 ? (sub[revIdx + 1] ?? "") : "";
+        if (rev === "@") {
+          return okOut(
+            makeCommitRecord({
+              commitId: wcSha,
+              parents: [sharedSha],
+              // `main` still sits on `@-`, while `feature` was fast-forwarded away.
+              parentLocalBookmarks: [["main"]],
+              isEmpty: true,
+            }),
+          );
+        }
+        if (rev === "trunk()") {
+          return okOut(makeCommitRecord({ commitId: sharedSha, localBookmarks: ["main"] }));
+        }
+        if (rev === `(${sharedSha}) & ::(${advancedFeatureSha})`) {
+          return okOut("1\n");
+        }
+        if (rev.startsWith(`(${sharedSha})..(`)) {
+          return okOut("1\n");
+        }
+        return okOut("");
+      }
+      return okOut("");
+    });
+
+    const workflow = await Effect.runPromise(
+      Effect.gen(function* () {
+        return yield* JjVcsWorkflow.JjVcsWorkflow;
+      }).pipe(Effect.provide(layer)),
+    );
+
+    const local = await Effect.runPromise(workflow.statusDetailsLocal(root));
+    expect(local.branch).toBe("feature");
+    expect(local.headSha).toBe(sharedSha);
+    const remote = await Effect.runPromise(workflow.statusDetailsRemote(root));
+    expect(remote.branch).toBe("feature");
+    expect(remote.behindCount).toBe(1);
+  });
+
+  it("recovers local side rather than remote side when checked out on remote target of conflicted bookmark, and resolves conflicted base in readRangeContext", async () => {
+    const { root } = createPureJjFixture();
+    const localSha = "a".repeat(40);
+    const remoteSha = "b".repeat(40);
+    const wcSha = "c".repeat(40);
+    const diffCalls: string[][] = [];
+
+    const layer = makeWorkflowLayer((input) => {
+      const sub = input.args.filter((a) => !a.startsWith("--color") && !a.startsWith("--no-pager"));
+      if (sub[0] === "diff") {
+        diffCalls.push(sub);
+        return okOut("M file.ts\n");
+      }
+      if (sub[0] === "git" && sub[1] === "remote" && sub[2] === "list") {
+        return okOut("origin https://github.com/acme/app.git\n");
+      }
+      if (sub[0] === "workspace" && sub[1] === "list") {
+        return okOut(["default", root, "1", wcSha, "", "topic"].join(JJ_FIELD_SEP) + JJ_RECORD_SEP);
+      }
+      if (sub[0] === "bookmark" && sub[1] === "list") {
+        return okOut(
+          [
+            ["topic", "", "1", "1", "0", "", "0"].join(JJ_FIELD_SEP),
+            ["topic", "origin", "1", "0", "1", remoteSha, "0"].join(JJ_FIELD_SEP),
+          ].join(JJ_RECORD_SEP) + JJ_RECORD_SEP,
+        );
+      }
+      if (sub[0] === "log") {
+        const revIdx = sub.indexOf("-r");
+        const rev = revIdx >= 0 ? (sub[revIdx + 1] ?? "") : "";
+        if (rev === "@") {
+          return okOut(
+            makeCommitRecord({
+              commitId: wcSha,
+              // Workspace sits on the REMOTE side `remoteSha`, which conflicted `topic` also labels.
+              parents: [remoteSha],
+              parentLocalBookmarks: [["topic"]],
+              isEmpty: true,
+            }),
+          );
+        }
+        if (rev === 'bookmarks(exact:"topic")') {
+          return okOut(`${localSha}\n${remoteSha}\n`);
+        }
+        if (rev === `(remote_bookmarks(exact:"topic", exact:"origin"))..(${localSha})`) {
+          return okOut("1\n");
+        }
+        if (rev === `(${localSha})..(remote_bookmarks(exact:"topic", exact:"origin"))`) {
+          return okOut("1\n");
+        }
+        return okOut("");
+      }
+      return okOut("");
+    });
+
+    const workflow = await Effect.runPromise(
+      Effect.gen(function* () {
+        return yield* JjVcsWorkflow.JjVcsWorkflow;
+      }).pipe(Effect.provide(layer)),
+    );
+
+    const remote = await Effect.runPromise(workflow.statusDetailsRemote(root));
+    expect(remote.aheadCount).toBe(1);
+    expect(remote.behindCount).toBe(1);
+
+    await Effect.runPromise(workflow.readRangeContext(root, "topic"));
+    expect(diffCalls.some((args) => args.includes("--from") && args.includes(localSha))).toBe(true);
+    expect(diffCalls.some((args) => args.includes('bookmarks(exact:"topic")'))).toBe(false);
+  });
+
+  it("handles conflicted diverged and unrelated bookmarks across status, pull reconciliation, push, and switchRef", async () => {
+    const { root } = createPureJjFixture();
+    const localSha = "a".repeat(40);
+    const remoteSha = "b".repeat(40);
+    const wcSha = "c".repeat(40);
+    let conflicted = true;
+    const jjCalls: string[][] = [];
+
+    const layer = makeWorkflowLayer((input) => {
+      const sub = input.args.filter((a) => !a.startsWith("--color") && !a.startsWith("--no-pager"));
+      jjCalls.push(sub);
+      if (sub[0] === "git" && sub[1] === "remote" && sub[2] === "list") {
+        return okOut("origin https://github.com/acme/app.git\n");
+      }
+      if (sub[0] === "git" && sub[1] === "fetch") {
+        return okOut("");
+      }
+      if (sub[0] === "bookmark" && sub[1] === "set") {
+        conflicted = false;
+        return okOut("");
+      }
+      if (sub[0] === "bookmark" && sub[1] === "create") {
+        return okOut("");
+      }
+      if (sub[0] === "new") {
+        return okOut("");
+      }
+      if (sub[0] === "diff") {
+        return okOut("");
+      }
+      if (sub[0] === "workspace" && sub[1] === "list") {
+        return okOut(
+          ["default", root, "1", wcSha, "", "unrelated"].join(JJ_FIELD_SEP) + JJ_RECORD_SEP,
+        );
+      }
+      if (sub[0] === "bookmark" && sub[1] === "list") {
+        return okOut(
+          [
+            [
+              "unrelated",
+              "",
+              "1",
+              conflicted ? "1" : "0",
+              "0",
+              conflicted ? "" : remoteSha,
+              "0",
+            ].join(JJ_FIELD_SEP),
+            ["unrelated", "origin", "1", "0", "1", remoteSha, "0"].join(JJ_FIELD_SEP),
+          ].join(JJ_RECORD_SEP) + JJ_RECORD_SEP,
+        );
+      }
+      if (sub[0] === "log") {
+        const revIdx = sub.indexOf("-r");
+        const rev = revIdx >= 0 ? (sub[revIdx + 1] ?? "") : "";
+        if (rev === "@") {
+          return okOut(
+            makeCommitRecord({
+              commitId: wcSha,
+              parents: [conflicted ? localSha : remoteSha],
+              parentLocalBookmarks: [["unrelated"]],
+              isEmpty: true,
+            }),
+          );
+        }
+        if (rev === "trunk()") {
+          return okOut("");
+        }
+        if (rev === 'bookmarks(exact:"unrelated")') {
+          return okOut(`${localSha}\n${remoteSha}\n`);
+        }
+        if (rev.includes('bookmarks(exact:"unrelated")')) {
+          return errOut("Error: Name `unrelated` is conflicted");
+        }
+        if (rev === `(remote_bookmarks(exact:"unrelated", exact:"origin"))..(${localSha})`) {
+          return okOut("1\n");
+        }
+        if (rev === `(${localSha})..(remote_bookmarks(exact:"unrelated", exact:"origin"))`) {
+          return okOut("1\n");
+        }
+        if (
+          rev ===
+          `(::(${localSha}) & ::(remote_bookmarks(exact:"unrelated", exact:"origin"))) ~ root()`
+        ) {
+          return okOut("");
+        }
+        return okOut("");
+      }
+      return okOut("");
+    });
+
+    const workflow = await Effect.runPromise(
+      Effect.gen(function* () {
+        return yield* JjVcsWorkflow.JjVcsWorkflow;
+      }).pipe(Effect.provide(layer)),
+    );
+
+    // 1. switchRef resolves the single local side instead of running `jj new "unrelated"`.
+    await Effect.runPromise(workflow.switchRef({ cwd: root, refName: "unrelated" }));
+    expect(jjCalls).toContainEqual(["new", localSha]);
+
+    // 2. statusDetailsLocal & statusDetailsRemote recover `localSha` and exact ahead/behind counts.
+    const local = await Effect.runPromise(workflow.statusDetailsLocal(root));
+    expect(local.branch).toBe("unrelated");
+    expect(local.headSha).toBe(localSha);
+
+    const remote = await Effect.runPromise(workflow.statusDetailsRemote(root));
+    expect(remote.aheadCount).toBe(1);
+    expect(remote.behindCount).toBe(1);
+    expect(remote.upstreamHeadSha).toBe(remoteSha);
+
+    // 3. pushCurrentBranch & inspectForcePush refuse conflicted bookmark clearly.
+    const pushExit = await Effect.runPromiseExit(workflow.pushCurrentBranch(root, "unrelated"));
+    expect(Exit.isFailure(pushExit)).toBe(true);
+    const forceInspect = await Effect.runPromise(workflow.inspectForcePush(root));
+    expect(forceInspect.status).toBe("ineligible");
+
+    // 4. pullCurrentBranch returns `requires_history_reconciliation` and then reconciles with backup.
+    const probe = await Effect.runPromise(workflow.pullCurrentBranch({ cwd: root }));
+    expect(probe.status).toBe("requires_history_reconciliation");
+    if (probe.status !== "requires_history_reconciliation") {
+      throw new Error("Expected requires_history_reconciliation");
+    }
+    expect(probe.localSha).toBe(localSha);
+    expect(probe.upstreamSha).toBe(remoteSha);
+
+    const reconciled = await Effect.runPromise(
+      workflow.pullCurrentBranch({
+        cwd: root,
+        historyReconciliation: {
+          refName: probe.refName,
+          upstreamRef: probe.upstreamRef,
+          expectedLocalSha: probe.localSha,
+          expectedUpstreamSha: probe.upstreamSha,
+        },
+      }),
+    );
+    expect(reconciled.status).toBe("reconciled");
+    if (reconciled.status === "reconciled") {
+      expect(reconciled.recoveryRef).toBe(`backup/unrelated-${localSha.slice(0, 8)}`);
+    }
+  });
 });
