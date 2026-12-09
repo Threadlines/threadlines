@@ -31,6 +31,7 @@ export function receivedPathRefusal(path: string): string | null {
       return `"${path}" has an empty, "." or ".." part`;
     }
     if (segment.toLowerCase() === ".git") return `"${path}" is inside .git`;
+    if (segment.toLowerCase() === ".jj") return `"${path}" is inside .jj`;
     if (isWindows && /[<>"|?*]/.test(segment)) return `"${path}" has a character Windows can't`;
     if (isWindows && /[. ]$/.test(segment)) return `"${path}" ends a part with a dot or space`;
     if (isWindows && WINDOWS_RESERVED.test(segment)) return `"${path}" uses a name Windows keeps`;

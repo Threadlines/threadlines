@@ -87,7 +87,11 @@ import {
   GitVcsDriver,
   type GitRemoteStatusOptions,
   type GitStatusDetails,
+  type GitVcsDriverShape,
 } from "../vcs/GitVcsDriver.ts";
+import { JjVcsWorkflow } from "../vcs/JjVcsWorkflow.ts";
+import { resolveJjWorkspaceLayout } from "../vcs/jjLayout.ts";
+import { VcsDriverRegistry } from "../vcs/VcsDriverRegistry.ts";
 import { parseGitConfigList, type GitConfigSnapshot } from "../vcs/gitConfigSnapshot.ts";
 import { SourceControlProviderRegistry } from "../sourceControl/SourceControlProviderRegistry.ts";
 import {
@@ -722,10 +726,64 @@ function toPullRequestHeadRemoteInfo(pr: {
 
 export const makeGitManager = Effect.fn("makeGitManager")(function* () {
   const gitCore = yield* GitVcsDriver;
+  const jjWorkflowOption = yield* Effect.serviceOption(JjVcsWorkflow);
+  const vcsRegistryOption = yield* Effect.serviceOption(VcsDriverRegistry);
   const sourceControlProviders = yield* SourceControlProviderRegistry;
   const pullRequestObservations = yield* PullRequestObservations;
   const textGeneration = yield* TextGeneration;
   const projectSetupScriptRunner = yield* ProjectSetupScriptRunner;
+
+  const resolveVcsCore = (
+    cwd: string,
+  ): Effect.Effect<{ readonly kind: "git" | "jj"; readonly core: GitVcsDriverShape }> => {
+    if (Option.isNone(jjWorkflowOption) || Option.isNone(vcsRegistryOption)) {
+      return Effect.succeed({ kind: "git" as const, core: gitCore });
+    }
+    return vcsRegistryOption.value.detect({ cwd }).pipe(
+      Effect.map((handle) =>
+        handle?.kind === "jj"
+          ? ({ kind: "jj" as const, core: jjWorkflowOption.value } as const)
+          : ({ kind: "git" as const, core: gitCore } as const),
+      ),
+      Effect.catch(() => Effect.succeed({ kind: "git" as const, core: gitCore })),
+    );
+  };
+
+  /**
+   * Executes Git read commands for PR template lookup (`ls-tree`, `show`).
+   * On Jujutsu repositories, points `GIT_DIR` at the backing Git store so
+   * template lookup works on pure `.jj` workspaces as well as colocated repos.
+   */
+  const executeGitForTemplates = (
+    cwd: string,
+    vcsKind: "git" | "jj",
+  ): GitVcsDriverShape["execute"] => {
+    if (vcsKind !== "jj") {
+      return gitCore.execute;
+    }
+    return (input) =>
+      resolveJjWorkspaceLayout(cwd).pipe(
+        Effect.flatMap((layout) => {
+          if (!layout?.realBackingGitDir) {
+            return Effect.fail(
+              new GitCommandError({
+                operation: input.operation,
+                command: `git ${input.args.join(" ")}`,
+                cwd: input.cwd,
+                detail: "No backing Git store available for template lookup.",
+              }),
+            );
+          }
+          return gitCore.execute({
+            ...input,
+            env: {
+              ...input.env,
+              GIT_DIR: layout.realBackingGitDir,
+            },
+          });
+        }),
+      );
+  };
 
   const sourceControlProvider = (cwd: string) => sourceControlProviders.resolve({ cwd });
   const sourceControlProviderForContext = (
@@ -740,32 +798,41 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
   const pathService = yield* Path.Path;
 
   const resolveMainCheckoutPath = (cwd: string): Effect.Effect<string | null> =>
-    gitCore
-      .execute({
-        operation: "GitManager.resolveMainCheckoutPath",
-        cwd,
-        args: ["rev-parse", "--git-common-dir"],
-        allowNonZeroExit: true,
-        timeoutMs: 5_000,
-      })
-      .pipe(
-        Effect.map((result) => {
-          if (result.exitCode !== 0) {
-            return null;
-          }
-          const rawCommonDir = result.stdout.trim();
-          if (rawCommonDir.length === 0) {
-            return null;
-          }
-          const gitCommonDir = pathService.isAbsolute(rawCommonDir)
-            ? pathService.normalize(rawCommonDir)
-            : pathService.normalize(pathService.resolve(cwd, rawCommonDir));
-          return pathService.basename(gitCommonDir) === ".git"
-            ? pathService.dirname(gitCommonDir)
-            : null;
-        }),
-        Effect.catch(() => Effect.succeed(null)),
-      );
+    resolveVcsCore(cwd).pipe(
+      Effect.flatMap((vcs) => {
+        if (vcs.kind === "jj") {
+          return resolveJjWorkspaceLayout(cwd).pipe(
+            Effect.map((layout) => layout?.mainWorkspaceRoot ?? null),
+          );
+        }
+        return gitCore
+          .execute({
+            operation: "GitManager.resolveMainCheckoutPath",
+            cwd,
+            args: ["rev-parse", "--git-common-dir"],
+            allowNonZeroExit: true,
+            timeoutMs: 5_000,
+          })
+          .pipe(
+            Effect.map((result) => {
+              if (result.exitCode !== 0) {
+                return null;
+              }
+              const rawCommonDir = result.stdout.trim();
+              if (rawCommonDir.length === 0) {
+                return null;
+              }
+              const gitCommonDir = pathService.isAbsolute(rawCommonDir)
+                ? pathService.normalize(rawCommonDir)
+                : pathService.normalize(pathService.resolve(cwd, rawCommonDir));
+              return pathService.basename(gitCommonDir) === ".git"
+                ? pathService.dirname(gitCommonDir)
+                : null;
+            }),
+            Effect.catch(() => Effect.succeed(null)),
+          );
+      }),
+    );
 
   const resolveProjectId = (
     cwd: string,
@@ -832,15 +899,16 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
       pullRequest: ResolvedPullRequest & PullRequestHeadRemoteInfo,
       localBranch = pullRequest.headBranch,
     ) {
+      const { core } = yield* resolveVcsCore(cwd);
       const repositoryNameWithOwner = resolveHeadRepositoryNameWithOwner(pullRequest) ?? "";
       if (repositoryNameWithOwner.length === 0 && pullRequest.isCrossRepository !== true) {
-        const remoteName = yield* gitCore.resolvePrimaryRemoteName(cwd);
-        yield* gitCore.fetchRemoteTrackingBranch({
+        const remoteName = yield* core.resolvePrimaryRemoteName(cwd);
+        yield* core.fetchRemoteTrackingBranch({
           cwd,
           remoteName,
           remoteBranch: pullRequest.headBranch,
         });
-        yield* gitCore.setBranchUpstream({
+        yield* core.setBranchUpstream({
           cwd,
           branch: localBranch,
           remoteName,
@@ -857,24 +925,24 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
         cwd,
         repository: repositoryNameWithOwner,
       });
-      const originRemoteUrl = yield* gitCore.readConfigValue(cwd, "remote.origin.url");
+      const originRemoteUrl = yield* core.readConfigValue(cwd, "remote.origin.url");
       const remoteUrl = shouldPreferSshRemote(originRemoteUrl) ? cloneUrls.sshUrl : cloneUrls.url;
       const preferredRemoteName =
         pullRequest.headRepositoryOwnerLogin?.trim() ||
         repositoryNameWithOwner.split("/")[0]?.trim() ||
         "fork";
-      const remoteName = yield* gitCore.ensureRemote({
+      const remoteName = yield* core.ensureRemote({
         cwd,
         preferredName: preferredRemoteName,
         url: remoteUrl,
       });
 
-      yield* gitCore.fetchRemoteTrackingBranch({
+      yield* core.fetchRemoteTrackingBranch({
         cwd,
         remoteName,
         remoteBranch: pullRequest.headBranch,
       });
-      yield* gitCore.setBranchUpstream({
+      yield* core.setBranchUpstream({
         cwd,
         branch: localBranch,
         remoteName,
@@ -900,7 +968,8 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
     cwd: string,
     pullRequest: Pick<ResolvedPullRequest, "url">,
   ) {
-    const config = yield* gitCore
+    const { core } = yield* resolveVcsCore(cwd);
+    const config = yield* core
       .readConfigSnapshot(cwd)
       .pipe(Effect.catch(() => Effect.succeed(parseGitConfigList(""))));
     const prUrl = pullRequest.url.trim();
@@ -965,11 +1034,12 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
       pullRequest: ResolvedPullRequest & PullRequestHeadRemoteInfo,
       localBranch = pullRequest.headBranch,
     ) {
+      const { core } = yield* resolveVcsCore(cwd);
       const repositoryNameWithOwner = resolveHeadRepositoryNameWithOwner(pullRequest) ?? "";
 
       if (repositoryNameWithOwner.length === 0) {
         const baseRemoteName = yield* resolvePullRequestBaseRemoteName(cwd, pullRequest);
-        yield* gitCore.fetchPullRequestBranch({
+        yield* core.fetchPullRequestBranch({
           cwd,
           prNumber: pullRequest.number,
           branch: localBranch,
@@ -982,25 +1052,25 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
         cwd,
         repository: repositoryNameWithOwner,
       });
-      const originRemoteUrl = yield* gitCore.readConfigValue(cwd, "remote.origin.url");
+      const originRemoteUrl = yield* core.readConfigValue(cwd, "remote.origin.url");
       const remoteUrl = shouldPreferSshRemote(originRemoteUrl) ? cloneUrls.sshUrl : cloneUrls.url;
       const preferredRemoteName =
         pullRequest.headRepositoryOwnerLogin?.trim() ||
         repositoryNameWithOwner.split("/")[0]?.trim() ||
         "fork";
-      const remoteName = yield* gitCore.ensureRemote({
+      const remoteName = yield* core.ensureRemote({
         cwd,
         preferredName: preferredRemoteName,
         url: remoteUrl,
       });
 
-      yield* gitCore.fetchRemoteBranch({
+      yield* core.fetchRemoteBranch({
         cwd,
         remoteName,
         remoteBranch: pullRequest.headBranch,
         localBranch,
       });
-      yield* gitCore.setBranchUpstream({
+      yield* core.setBranchUpstream({
         cwd,
         branch: localBranch,
         remoteName,
@@ -1017,10 +1087,11 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
     materializePullRequestHeadBranchBase(cwd, pullRequest, localBranch).pipe(
       Effect.catch(() =>
         Effect.gen(function* () {
+          const { core } = yield* resolveVcsCore(cwd);
           // Match the PR's base repository URL against configured remotes first
           // so fork checkouts (origin=fork, upstream=base) never fetch the fork's PR ref.
           const baseRemoteName = yield* resolvePullRequestBaseRemoteName(cwd, pullRequest);
-          yield* gitCore.fetchPullRequestBranch({
+          yield* core.fetchPullRequestBranch({
             cwd,
             prNumber: pullRequest.number,
             branch: localBranch,
@@ -1134,6 +1205,14 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
   const readBranchOnlyStatus = Effect.fn("readBranchOnlyStatus")(function* (
     cwd: string,
   ): Effect.fn.Return<GitStatusDetails, GitCommandError> {
+    const vcs = yield* resolveVcsCore(cwd);
+    if (vcs.kind === "jj") {
+      const local = yield* vcs.core.statusDetailsLocal(cwd);
+      return {
+        ...nonRepositoryStatusDetails,
+        ...local,
+      };
+    }
     const result = yield* gitCore.execute({
       operation: "GitManager.readBranchOnlyStatus",
       cwd,
@@ -1152,7 +1231,8 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
     };
   });
   const readLocalStatus = Effect.fn("readLocalStatus")(function* (cwd: string) {
-    const details = yield* gitCore
+    const vcs = yield* resolveVcsCore(cwd);
+    const details = yield* vcs.core
       .statusDetailsLocal(cwd)
       .pipe(
         Effect.catchIf(isNotGitRepositoryError, () => Effect.succeed(nonRepositoryStatusDetails)),
@@ -1166,6 +1246,8 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
 
     return {
       isRepo: details.isRepo,
+      ...(details.vcsKind !== undefined ? { vcsKind: details.vcsKind } : {}),
+      ...(details.jj !== undefined ? { jj: details.jj } : {}),
       ...(hosting?.provider ? { sourceControlProvider: hosting.provider } : {}),
       remoteWebUrl: hosting?.remoteWebUrl ?? null,
       hasPrimaryRemote: details.hasOriginRemote,
@@ -1205,7 +1287,8 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
     cwd: string,
     options?: RemoteStatusReadOptions,
   ) {
-    const details = yield* gitCore
+    const vcs = yield* resolveVcsCore(cwd);
+    const details = yield* vcs.core
       .statusDetailsRemote(cwd, options)
       .pipe(Effect.catchIf(isNotGitRepositoryError, () => Effect.succeed(null)));
     if (details === null || !details.isRepo) {
@@ -1259,34 +1342,53 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
 
   /** The checkout's git config in one read; unreadable config reads as unset. */
   const readConfigSnapshot = (cwd: string) =>
-    gitCore
-      .readConfigSnapshot(cwd)
-      .pipe(Effect.catch(() => Effect.succeed(parseGitConfigList(""))));
+    resolveVcsCore(cwd).pipe(
+      Effect.flatMap((vcs) => vcs.core.readConfigSnapshot(cwd)),
+      Effect.catch(() => Effect.succeed(parseGitConfigList(""))),
+    );
 
-  /** Recent commit subjects, used as style samples. Empty on any git failure. */
+  /** Recent commit subjects, used as style samples. Empty on any VCS failure. */
   const readRecentCommitSubjects = (cwd: string): Effect.Effect<ReadonlyArray<string>, never> =>
-    gitCore
-      .execute({
-        operation: "GitManager.readRecentCommitSubjects",
-        cwd,
-        args: [
-          "log",
-          "-n",
-          String(RECENT_COMMIT_SUBJECT_SAMPLE_SIZE),
-          "--no-merges",
-          "--pretty=format:%s",
-        ],
-        timeoutMs: 5_000,
-      })
-      .pipe(
-        Effect.map((result) =>
-          result.stdout
-            .split(/\r?\n/g)
-            .map((subject) => subject.trim())
-            .filter((subject) => subject.length > 0),
-        ),
-        Effect.orElseSucceed(() => [] as ReadonlyArray<string>),
-      );
+    resolveVcsCore(cwd).pipe(
+      Effect.flatMap((vcs) =>
+        vcs.kind === "jj"
+          ? vcs.core.execute({
+              operation: "GitManager.readRecentCommitSubjects",
+              cwd,
+              args: [
+                "log",
+                "--no-graph",
+                "--ignore-working-copy",
+                "-r",
+                "ancestors(@, 20) ~ root()",
+                "-n",
+                String(RECENT_COMMIT_SUBJECT_SAMPLE_SIZE),
+                "-T",
+                'description.first_line() ++ "\\n"',
+              ],
+              timeoutMs: 5_000,
+            })
+          : gitCore.execute({
+              operation: "GitManager.readRecentCommitSubjects",
+              cwd,
+              args: [
+                "log",
+                "-n",
+                String(RECENT_COMMIT_SUBJECT_SAMPLE_SIZE),
+                "--no-merges",
+                "--pretty=format:%s",
+              ],
+              timeoutMs: 5_000,
+            }),
+      ),
+      Effect.map((result) =>
+        result.stdout
+          .split(/\r?\n/g)
+          .map((subject) => subject.trim())
+          .filter((subject) => subject.length > 0),
+      ),
+      Effect.orElseSucceed(() => [] as ReadonlyArray<string>),
+    );
 
   /**
    * Turn the user's writing style setting into a text generation policy. The
@@ -1820,7 +1922,8 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
     } | null = null;
 
     if (result.action !== "commit") {
-      const finalStatus = yield* gitCore.statusDetails(cwd);
+      const { core } = yield* resolveVcsCore(cwd);
+      const finalStatus = yield* core.statusDetails(cwd);
       if (finalStatus.branch) {
         finalBranchContext = {
           branch: finalStatus.branch,
@@ -1909,7 +2012,8 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
       "isCrossRepository" | "isTriangular" | "remoteName" | "pullRemoteName" | "targetContext"
     >,
   ) {
-    const configured = yield* gitCore.readConfigValue(cwd, `branch.${branch}.gh-merge-base`);
+    const { core } = yield* resolveVcsCore(cwd);
+    const configured = yield* core.readConfigValue(cwd, `branch.${branch}.gh-merge-base`);
     if (configured) return configured;
 
     if (upstreamRef && (!headContext.isCrossRepository || headContext.isTriangular)) {
@@ -1979,7 +2083,19 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
       appendUnique(candidates, `refs/remotes/origin/${baseBranch}`);
     }
 
+    const vcs = yield* resolveVcsCore(cwd);
     for (const candidate of candidates) {
+      if (vcs.kind === "jj") {
+        const sha = yield* (
+          vcs.core.resolveCommitSha
+            ? vcs.core.resolveCommitSha({ cwd, ref: candidate })
+            : Effect.succeed(null)
+        ).pipe(Effect.catch(() => Effect.succeed(null)));
+        if (sha !== null) {
+          return candidate;
+        }
+        continue;
+      }
       const verified = yield* gitCore
         .execute({
           operation: "GitManager.resolveReadableBaseRef",
@@ -2008,9 +2124,10 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
       preview?: boolean;
       textGenerationSelections: TextGenerationSelections;
     }) {
+      const { core } = yield* resolveVcsCore(input.cwd);
       const context = yield* input.preview || (input.filePaths && input.filePaths.length > 0)
-        ? gitCore.previewCommitContext(input.cwd, input.filePaths)
-        : gitCore.prepareCommitContext(input.cwd, input.filePaths);
+        ? core.previewCommitContext(input.cwd, input.filePaths)
+        : core.prepareCommitContext(input.cwd, input.filePaths);
       if (!context) {
         return null;
       }
@@ -2142,12 +2259,13 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
       return { status: "skipped_no_changes" as const };
     }
 
+    const vcs = yield* resolveVcsCore(cwd);
     const hasSelectedFilePaths = filePaths !== undefined && filePaths.length > 0;
     const resolvedSuggestion = suggestion;
     const runWithPreparedIndex = Effect.gen(function* () {
       const preparedContext = hasSelectedFilePaths
-        ? yield* gitCore.previewCommitContext(cwd, filePaths)
-        : yield* gitCore.prepareCommitContext(cwd);
+        ? yield* vcs.core.previewCommitContext(cwd, filePaths)
+        : yield* vcs.core.prepareCommitContext(cwd);
       if (!preparedContext) {
         return { status: "skipped_no_changes" as const };
       }
@@ -2225,7 +2343,7 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
               },
             }
           : null;
-      const { commitSha } = yield* gitCore
+      const { commitSha } = yield* vcs.core
         .commit(cwd, resolvedSuggestion.subject, resolvedSuggestion.body, {
           timeoutMs: COMMIT_TIMEOUT_MS,
           ...(hasSelectedFilePaths ? { filePaths } : {}),
@@ -2282,7 +2400,7 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
       };
     });
 
-    if (hasSelectedFilePaths) {
+    if (hasSelectedFilePaths || vcs.kind === "jj") {
       return yield* runWithPreparedIndex;
     }
 
@@ -2299,32 +2417,62 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
   });
 
   const readCurrentHeadSha = (cwd: string) =>
-    gitCore
-      .execute({
-        operation: "GitManager.readCurrentHeadSha",
-        cwd,
-        args: ["rev-parse", "--verify", "--quiet", "HEAD"],
-        allowNonZeroExit: true,
-        timeoutMs: 5_000,
-      })
-      .pipe(
-        Effect.map((result) => (result.exitCode === 0 ? result.stdout.trim() || null : null)),
-        Effect.catch(() => Effect.succeed(null)),
-      );
+    resolveVcsCore(cwd).pipe(
+      Effect.flatMap((vcs) =>
+        vcs.kind === "jj"
+          ? vcs.core.statusDetailsLocal(cwd).pipe(Effect.map((d) => d.headSha))
+          : gitCore
+              .execute({
+                operation: "GitManager.readCurrentHeadSha",
+                cwd,
+                args: ["rev-parse", "--verify", "--quiet", "HEAD"],
+                allowNonZeroExit: true,
+                timeoutMs: 5_000,
+              })
+              .pipe(
+                Effect.map((result) =>
+                  result.exitCode === 0 ? result.stdout.trim() || null : null,
+                ),
+              ),
+      ),
+      Effect.catch(() => Effect.succeed(null)),
+    );
 
   const readLatestCommitSubject = (cwd: string) =>
-    gitCore
-      .execute({
-        operation: "GitManager.readLatestCommitSubject",
-        cwd,
-        args: ["log", "-1", "--format=%s"],
-        allowNonZeroExit: true,
-        timeoutMs: 5_000,
-      })
-      .pipe(
-        Effect.map((result) => (result.exitCode === 0 ? result.stdout.trim() : "")),
-        Effect.catch(() => Effect.succeed("")),
-      );
+    resolveVcsCore(cwd).pipe(
+      Effect.flatMap((vcs) =>
+        vcs.kind === "jj"
+          ? vcs.core
+              .execute({
+                operation: "GitManager.readLatestCommitSubject",
+                cwd,
+                args: [
+                  "log",
+                  "--no-graph",
+                  "--ignore-working-copy",
+                  "-r",
+                  "coalesce(@-, @)",
+                  "-n",
+                  "1",
+                  "-T",
+                  "description.first_line()",
+                ],
+                allowNonZeroExit: true,
+                timeoutMs: 5_000,
+              })
+              .pipe(Effect.map((result) => (result.exitCode === 0 ? result.stdout.trim() : "")))
+          : gitCore
+              .execute({
+                operation: "GitManager.readLatestCommitSubject",
+                cwd,
+                args: ["log", "-1", "--format=%s"],
+                allowNonZeroExit: true,
+                timeoutMs: 5_000,
+              })
+              .pipe(Effect.map((result) => (result.exitCode === 0 ? result.stdout.trim() : ""))),
+      ),
+      Effect.catch(() => Effect.succeed("")),
+    );
 
   const validateExpectedCheckout = Effect.fn("validateExpectedCheckout")(function* (input: {
     readonly operation: string;
@@ -2391,7 +2539,8 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
       readonly expectedBranch?: string | undefined;
     },
   ) {
-    const details = yield* gitCore.statusDetails(cwd);
+    const vcs = yield* resolveVcsCore(cwd);
+    const details = yield* vcs.core.statusDetails(cwd);
     if (overrides?.expectedBranch && details.branch !== overrides.expectedBranch) {
       return yield* gitManagerError(
         "runPrStep",
@@ -2456,7 +2605,7 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
         phase: "pr",
         label: `Generating ${terms.shortLabel} content...`,
       });
-      const rangeContext = yield* gitCore.readRangeContext(cwd, readableBaseRef);
+      const rangeContext = yield* vcs.core.readRangeContext(cwd, readableBaseRef);
       const policy = yield* resolveStylePolicy(cwd, textGenerationSelections.writingStyle).pipe(
         Effect.flatMap((stylePolicy) =>
           withChangeRequestSamples(cwd, provider, stylePolicy, headContext.targetContext),
@@ -2467,7 +2616,7 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
             cwd,
             treeish: readableBaseRef,
             providerKind: provider.kind,
-            executeGit: gitCore.execute,
+            executeGit: executeGitForTemplates(cwd, vcs.kind),
           })
         : null;
 
@@ -2543,9 +2692,10 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
   const preparePullRequestDraft: GitManagerShape["preparePullRequestDraft"] = Effect.fn(
     "preparePullRequestDraft",
   )(function* (input) {
+    const vcs = yield* resolveVcsCore(input.cwd);
     const projectId = yield* resolveProjectId(input.cwd, input.projectId);
     const [details, config, currentHeadSha, textGenerationSelections] = yield* Effect.all([
-      gitCore.statusDetails(input.cwd),
+      vcs.core.statusDetails(input.cwd),
       readConfigSnapshot(input.cwd),
       readCurrentHeadSha(input.cwd),
       readTextGenerationSelections(projectId).pipe(
@@ -2607,7 +2757,7 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
     const featureBranchMode =
       input.featureBranch === true ||
       (effectiveSourceControl.defaultBranchPushPolicy === "feature_branch" &&
-        (yield* gitCore
+        (yield* vcs.core
           .isPushTargetingDefaultBranch(input.cwd)
           .pipe(Effect.catch(() => Effect.succeed(details.isDefaultBranch)))));
     const readableBaseRef = yield* resolveReadableBaseRef(
@@ -2623,7 +2773,7 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
         cwd: input.cwd,
         treeish: readableBaseRef,
         providerKind,
-        executeGit: gitCore.execute,
+        executeGit: executeGitForTemplates(input.cwd, vcs.kind),
       }),
       readLatestCommitSubject(input.cwd),
       featureBranchMode
@@ -2649,7 +2799,7 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
     let displayHeadSelector = headContext.preferredHeadSelector;
     if (featureBranchMode) {
       const [existingBranchNames, branchPrefix] = yield* Effect.all([
-        gitCore.listLocalBranchNames(input.cwd),
+        vcs.core.listLocalBranchNames(input.cwd),
         readBranchPrefix(projectId),
       ]);
       const prospectiveBranch = resolveAutoFeatureBranchName(
@@ -2694,9 +2844,10 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
   const generatePullRequestDraft: GitManagerShape["generatePullRequestDraft"] = Effect.fn(
     "generatePullRequestDraft",
   )(function* (input) {
+    const vcs = yield* resolveVcsCore(input.cwd);
     const projectId = yield* resolveProjectId(input.cwd, input.projectId);
     const [details, textGenerationSelections] = yield* Effect.all([
-      gitCore.statusDetails(input.cwd),
+      vcs.core.statusDetails(input.cwd),
       readTextGenerationSelections(projectId).pipe(
         Effect.mapError((cause) =>
           gitManagerError("generatePullRequestDraft", "Failed to get server settings.", cause),
@@ -2745,7 +2896,7 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
     const featureBranchMode =
       input.featureBranch === true ||
       (effectiveSourceControl.defaultBranchPushPolicy === "feature_branch" &&
-        (yield* gitCore
+        (yield* vcs.core
           .isPushTargetingDefaultBranch(input.cwd)
           .pipe(Effect.catch(() => Effect.succeed(details.isDefaultBranch)))));
     const readableBaseRef = yield* resolveReadableBaseRef(
@@ -2756,7 +2907,7 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
       { preferRemote: featureBranchMode || branch === baseBranch },
     );
 
-    const rangeContext = yield* gitCore.readRangeContext(input.cwd, readableBaseRef);
+    const rangeContext = yield* vcs.core.readRangeContext(input.cwd, readableBaseRef);
     const basePolicy = yield* resolveStylePolicy(input.cwd, textGenerationSelections.writingStyle);
     const policy = provider
       ? yield* withChangeRequestSamples(input.cwd, provider, basePolicy, headContext.targetContext)
@@ -2770,7 +2921,7 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
         cwd: input.cwd,
         treeish: readableBaseRef,
         providerKind,
-        executeGit: gitCore.execute,
+        executeGit: executeGitForTemplates(input.cwd, vcs.kind),
       });
       prTemplate =
         templates.find((template) => template.path === input.templatePath)?.content ?? null;
@@ -2779,7 +2930,7 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
         cwd: input.cwd,
         treeish: readableBaseRef,
         providerKind,
-        executeGit: gitCore.execute,
+        executeGit: executeGitForTemplates(input.cwd, vcs.kind),
       });
     }
 
@@ -2896,19 +3047,35 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
       });
       const pullRequest = toResolvedPullRequest(pullRequestSummary);
 
+      const vcs = yield* resolveVcsCore(input.cwd);
+      const pullRequestWithRemoteInfo = {
+        ...pullRequest,
+        ...toPullRequestHeadRemoteInfo(pullRequestSummary),
+      } as const;
       if (input.mode === "local") {
-        yield* (yield* sourceControlProvider(input.cwd)).checkoutChangeRequest({
-          cwd: input.cwd,
-          reference: normalizedReference,
-          force: true,
-        });
-        const details = yield* gitCore.statusDetails(input.cwd);
+        if (vcs.kind === "jj") {
+          // Materialize and switch through the Jujutsu driver rather than
+          // running `gh pr checkout` / `glab mr checkout` (which assume `.git`
+          // and can target an enclosing Git checkout).
+          yield* materializePullRequestHeadBranch(
+            input.cwd,
+            pullRequestWithRemoteInfo,
+            pullRequest.headBranch,
+          );
+          yield* Effect.scoped(
+            vcs.core.switchRef({ cwd: input.cwd, refName: pullRequest.headBranch }),
+          );
+        } else {
+          yield* (yield* sourceControlProvider(input.cwd)).checkoutChangeRequest({
+            cwd: input.cwd,
+            reference: normalizedReference,
+            force: true,
+          });
+        }
+        const details = yield* vcs.core.statusDetails(input.cwd);
         yield* configurePullRequestHeadUpstream(
           input.cwd,
-          {
-            ...pullRequest,
-            ...toPullRequestHeadRemoteInfo(pullRequestSummary),
-          },
+          pullRequestWithRemoteInfo,
           details.branch ?? pullRequest.headBranch,
         );
         return {
@@ -2921,26 +3088,20 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
       const ensureExistingWorktreeUpstream = Effect.fn("ensureExistingWorktreeUpstream")(function* (
         worktreePath: string,
       ) {
-        const details = yield* gitCore.statusDetails(worktreePath);
+        const wtVcs = yield* resolveVcsCore(worktreePath);
+        const details = yield* wtVcs.core.statusDetails(worktreePath);
         yield* configurePullRequestHeadUpstream(
           worktreePath,
-          {
-            ...pullRequest,
-            ...toPullRequestHeadRemoteInfo(pullRequestSummary),
-          },
+          pullRequestWithRemoteInfo,
           details.branch ?? pullRequest.headBranch,
         );
       });
 
-      const pullRequestWithRemoteInfo = {
-        ...pullRequest,
-        ...toPullRequestHeadRemoteInfo(pullRequestSummary),
-      } as const;
       const localPullRequestBranch =
         resolvePullRequestWorktreeLocalBranchName(pullRequestWithRemoteInfo);
 
       const findLocalHeadBranch = Effect.fn("findLocalHeadBranch")(function* (cwd: string) {
-        const result = yield* gitCore.listRefs({ cwd, refresh: true });
+        const result = yield* vcs.core.listRefs({ cwd, refresh: true });
         const localBranch = result.refs.find(
           (branch) => !branch.isRemote && branch.name === localPullRequestBranch,
         );
@@ -3019,7 +3180,7 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
       }
 
       const resolvedProjectId = yield* resolveProjectId(input.cwd, input.projectId);
-      const worktree = yield* gitCore.createWorktree({
+      const worktree = yield* vcs.core.createWorktree({
         cwd: input.cwd,
         ...(resolvedProjectId !== undefined ? { projectId: resolvedProjectId } : {}),
         refName: localPullRequestBranch,
@@ -3072,29 +3233,21 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
     if (suggestion) {
       preferredBranch = suggestion.branch ?? sanitizeFeatureBranchName(suggestion.subject);
     } else {
-      const latestSubject = yield* gitCore
-        .execute({
-          operation: "GitManager.runFeatureBranchStep.latestSubject",
-          cwd,
-          args: ["log", "-1", "--pretty=format:%s"],
-          allowNonZeroExit: true,
-          timeoutMs: 5_000,
-        })
-        .pipe(
-          Effect.map((result) => (result.exitCode === 0 ? result.stdout.trim() : "")),
-          Effect.catch(() => Effect.succeed("")),
-        );
+      const latestSubject = yield* readLatestCommitSubject(cwd);
       preferredBranch = sanitizeFeatureBranchName(latestSubject || "feature");
     }
 
-    const sourcePushRemote = branch
-      ? yield* gitCore.readConfigValue(cwd, `branch.${branch}.pushRemote`)
-      : null;
-    const sourceMergeBase = branch
-      ? yield* gitCore.readConfigValue(cwd, `branch.${branch}.gh-merge-base`)
-      : null;
+    const vcs = yield* resolveVcsCore(cwd);
+    const sourcePushRemote =
+      vcs.kind === "git" && branch
+        ? yield* gitCore.readConfigValue(cwd, `branch.${branch}.pushRemote`)
+        : null;
+    const sourceMergeBase =
+      vcs.kind === "git" && branch
+        ? yield* gitCore.readConfigValue(cwd, `branch.${branch}.gh-merge-base`)
+        : null;
     const [existingBranchNames, branchPrefix] = yield* Effect.all([
-      gitCore.listLocalBranchNames(cwd),
+      vcs.core.listLocalBranchNames(cwd),
       readBranchPrefix(options.projectId),
     ]);
     const resolvedBranch = resolveAutoFeatureBranchName(
@@ -3103,8 +3256,14 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
       branchPrefix,
     );
 
-    yield* gitCore.createRef({ cwd, refName: resolvedBranch });
-    yield* Effect.scoped(gitCore.switchRef({ cwd, refName: resolvedBranch }));
+    if (vcs.kind === "jj") {
+      // On Jujutsu, create and select the bookmark without running `jj new`
+      // so uncommitted edits in `@` stay ready for the commit step.
+      yield* vcs.core.createRef({ cwd, refName: resolvedBranch, switchRef: true });
+    } else {
+      yield* gitCore.createRef({ cwd, refName: resolvedBranch });
+      yield* Effect.scoped(gitCore.switchRef({ cwd, refName: resolvedBranch }));
+    }
     if (sourcePushRemote) {
       yield* gitCore
         .execute({
@@ -3142,9 +3301,10 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
         GitRunStackedActionResult,
         GitManagerServiceError
       > {
+        const vcs = yield* resolveVcsCore(input.cwd);
         const initialStatusEffect =
           input.action === "create_pr"
-            ? gitCore.statusDetails(input.cwd)
+            ? vcs.core.statusDetails(input.cwd)
             : readBranchOnlyStatus(input.cwd);
         const [initialStatus, projectId, settings] = yield* Effect.all([
           initialStatusEffect,
@@ -3191,7 +3351,7 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
           disallowDefaultBranchPush &&
           initialStatus.branch !== null
         ) {
-          const onDefaultBranch = yield* gitCore.isPushTargetingDefaultBranch(input.cwd);
+          const onDefaultBranch = yield* vcs.core.isPushTargetingDefaultBranch(input.cwd);
           if (onDefaultBranch) {
             if (input.forceWithLease !== undefined) {
               return yield* gitManagerError(
@@ -3358,7 +3518,7 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
                 Effect.tap(() => Ref.set(currentPhase, Option.some("push"))),
                 Effect.andThen(verifyActiveCheckoutBeforeStep("runStackedAction.push")),
                 Effect.flatMap(() =>
-                  gitCore.pushCurrentBranch(
+                  vcs.core.pushCurrentBranch(
                     input.cwd,
                     currentBranch,
                     input.forceWithLease !== undefined || disallowDefaultBranchPush
@@ -3450,7 +3610,8 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
     resolvePullRequest,
     preparePullRequestThread,
     runStackedAction,
-    inspectForcePush: (input) => gitCore.inspectForcePush(input.cwd),
+    inspectForcePush: (input) =>
+      resolveVcsCore(input.cwd).pipe(Effect.flatMap((vcs) => vcs.core.inspectForcePush(input.cwd))),
     generateCommitMessage,
     preparePullRequestDraft,
     generatePullRequestDraft,

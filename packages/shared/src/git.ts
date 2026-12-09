@@ -210,6 +210,9 @@ export function validateWorktreesDirectory(
   if (segments.some((segment) => segment.toLowerCase() === ".git")) {
     return "Worktrees directory cannot point inside a .git folder.";
   }
+  if (segments.some((segment) => segment.toLowerCase() === ".jj")) {
+    return "Worktrees directory cannot point inside a .jj folder.";
+  }
   return null;
 }
 
@@ -1400,6 +1403,8 @@ function toRemoteStatusPart(status: VcsStatusResult): VcsStatusRemoteResult {
 function toLocalStatusPart(status: VcsStatusResult): VcsStatusLocalResult {
   return {
     isRepo: status.isRepo,
+    ...(status.vcsKind === undefined ? {} : { vcsKind: status.vcsKind }),
+    ...(status.jj === undefined ? {} : { jj: status.jj }),
     // Dropping this on a remote update would flip a deleted checkout back to a
     // plain "not a repo", collapsing the recovery UI moments after it appeared.
     ...(status.pathMissing === undefined ? {} : { pathMissing: status.pathMissing }),

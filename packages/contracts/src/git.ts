@@ -790,8 +790,25 @@ const VcsStatusChangeRequest = Schema.Struct({
   autoMergeEnabled: Schema.optional(Schema.Boolean),
 });
 
+export const VcsJujutsuStatusSummary = Schema.Struct({
+  changeId: TrimmedNonEmptyStringSchema,
+  shortChangeId: TrimmedNonEmptyStringSchema,
+  description: Schema.String,
+  isEmpty: Schema.Boolean,
+  hasConflicts: Schema.Boolean,
+  workspaceName: TrimmedNonEmptyStringSchema,
+  colocated: Schema.Boolean,
+  bookmarksOnWorkingCopy: Schema.Array(TrimmedNonEmptyStringSchema),
+  bookmarksOnParent: Schema.Array(TrimmedNonEmptyStringSchema),
+});
+export type VcsJujutsuStatusSummary = typeof VcsJujutsuStatusSummary.Type;
+
 const VcsStatusLocalShape = {
   isRepo: Schema.Boolean,
+  /** Active VCS driver kind for this repository; absent on servers that predate multi-VCS status. */
+  vcsKind: Schema.optional(VcsDriverKind),
+  /** Jujutsu working-copy summary when `vcsKind === "jj"`. */
+  jj: Schema.optional(VcsJujutsuStatusSummary),
   /**
    * The directory the status was asked for no longer exists. Distinct from
    * `isRepo: false`, which means the directory is there but holds no
@@ -900,6 +917,12 @@ export const VcsCommitGraphCommit = Schema.Struct({
   subject: Schema.String,
   authorName: Schema.String,
   committedAt: Schema.String,
+  changeId: Schema.optional(TrimmedNonEmptyStringSchema),
+  shortChangeId: Schema.optional(TrimmedNonEmptyStringSchema),
+  isWorkingCopy: Schema.optional(Schema.Boolean),
+  isImmutable: Schema.optional(Schema.Boolean),
+  isEmpty: Schema.optional(Schema.Boolean),
+  hasConflict: Schema.optional(Schema.Boolean),
 });
 export type VcsCommitGraphCommit = typeof VcsCommitGraphCommit.Type;
 

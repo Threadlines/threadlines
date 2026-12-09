@@ -26,6 +26,7 @@ import { mergeGitStatusParts } from "@threadlines/shared/git";
 
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
 import { checkoutPresence } from "./CheckoutPresence.ts";
+import { resolveJjWatchRootsSync } from "./jjLayout.ts";
 import { isScratchIndexFileName } from "./scratchIndex.ts";
 
 const DEFAULT_VCS_STATUS_REFRESH_INTERVAL = Duration.minutes(2);
@@ -78,7 +79,15 @@ type GitDirChange = "local" | "full";
  *   them where reflogs are turned off.
  * - `sharedRefs`: loose branch and remote-tracking refs in the shared git dir.
  */
-type GitDirWatchRootKind = "gitDir" | "logs" | "commonRoot" | "commonLogs" | "sharedRefs";
+type GitDirWatchRootKind =
+  | "gitDir"
+  | "logs"
+  | "commonRoot"
+  | "commonLogs"
+  | "sharedRefs"
+  | "jjWorkingCopy"
+  | "jjOpHeads"
+  | "jjGitRefs";
 
 interface GitDirWatchRoot {
   readonly path: string;
@@ -116,7 +125,11 @@ const classifyGitDirEvent = (kind: GitDirWatchRootKind, fileName: string): GitDi
       return fileName === "HEAD" ? "full" : null;
     case "logs":
     case "sharedRefs":
+    case "jjOpHeads":
+    case "jjGitRefs":
       return "full";
+    case "jjWorkingCopy":
+      return fileName === "checkout" ? "local" : null;
   }
 };
 
@@ -524,26 +537,32 @@ export const layer = Layer.effect(
     const resolveGitDirWatchRoots = Effect.fn("VcsStatusBroadcaster.resolveGitDirWatchRoots")(
       function* (cwd: string) {
         const gitDir = yield* resolveGitDir(cwd);
-        if (gitDir === null) {
+        const candidates: Array<GitDirWatchRoot> = [];
+        if (gitDir !== null) {
+          const commonDirPointer = yield* fs
+            .readFileString(path.join(gitDir, "commondir"))
+            .pipe(Effect.orElseSucceed(() => null));
+          const trimmedCommonDirPointer = commonDirPointer?.trim();
+          const commonDir = trimmedCommonDirPointer
+            ? path.resolve(gitDir, trimmedCommonDirPointer)
+            : gitDir;
+          // In the main checkout the common dir is its own git dir, so the
+          // `gitDir` and `logs` entries claim it and its reflogs.
+          candidates.push(
+            { path: gitDir, kind: "gitDir" },
+            { path: path.join(gitDir, "logs"), kind: "logs" },
+            { path: commonDir, kind: "commonRoot" },
+            { path: path.join(commonDir, "logs"), kind: "commonLogs" },
+            { path: path.join(commonDir, "refs", "heads"), kind: "sharedRefs" },
+            { path: path.join(commonDir, "refs", "remotes", "origin"), kind: "sharedRefs" },
+          );
+        }
+        for (const jjRoot of resolveJjWatchRootsSync(cwd)) {
+          candidates.push(jjRoot);
+        }
+        if (candidates.length === 0) {
           return [];
         }
-        const commonDirPointer = yield* fs
-          .readFileString(path.join(gitDir, "commondir"))
-          .pipe(Effect.orElseSucceed(() => null));
-        const trimmedCommonDirPointer = commonDirPointer?.trim();
-        const commonDir = trimmedCommonDirPointer
-          ? path.resolve(gitDir, trimmedCommonDirPointer)
-          : gitDir;
-        // In the main checkout the common dir is its own git dir, so the
-        // `gitDir` and `logs` entries claim it and its reflogs.
-        const candidates: ReadonlyArray<GitDirWatchRoot> = [
-          { path: gitDir, kind: "gitDir" },
-          { path: path.join(gitDir, "logs"), kind: "logs" },
-          { path: commonDir, kind: "commonRoot" },
-          { path: path.join(commonDir, "logs"), kind: "commonLogs" },
-          { path: path.join(commonDir, "refs", "heads"), kind: "sharedRefs" },
-          { path: path.join(commonDir, "refs", "remotes", "origin"), kind: "sharedRefs" },
-        ];
         const seen = new Set<string>();
         const roots: GitDirWatchRoot[] = [];
         for (const candidate of candidates) {
