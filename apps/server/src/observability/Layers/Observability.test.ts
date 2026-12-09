@@ -30,21 +30,31 @@ const span = (
 
 describe("shouldRecordServerLocalTrace", () => {
   it("writes few of the spans a streamed message opens, but every one carrying a log line", () => {
-    const quiet = Array.from({ length: 1_000 }, (_, index) => span(index));
-    const kept = quiet.filter(shouldRecordServerLocalTrace).length;
-    assert.isAbove(kept, 0);
-    assert.isBelow(kept, 50);
+    for (const spanName of [
+      "handleSdkMessage",
+      "emitPartialFileChangeProgress",
+      "handleSubagentForwardedMessage",
+    ]) {
+      const quiet = Array.from({ length: 1_000 }, (_, index) => span(index, [], spanName));
+      const kept = quiet.filter(shouldRecordServerLocalTrace).length;
+      assert.isAbove(kept, 0, spanName);
+      assert.isBelow(kept, 50, spanName);
 
-    const logged = Array.from({ length: 1_000 }, (_, index) =>
-      span(index, [
-        {
-          name: "claude.api-retry.first-attempt",
-          timeUnixNano: "500",
-          attributes: { "effect.logLevel": "INFO" },
-        },
-      ]),
-    );
-    assert.strictEqual(logged.filter(shouldRecordServerLocalTrace).length, 1_000);
+      const logged = Array.from({ length: 1_000 }, (_, index) =>
+        span(
+          index,
+          [
+            {
+              name: "claude.api-retry.first-attempt",
+              timeUnixNano: "500",
+              attributes: { "effect.logLevel": "INFO" },
+            },
+          ],
+          spanName,
+        ),
+      );
+      assert.strictEqual(logged.filter(shouldRecordServerLocalTrace).length, 1_000, spanName);
+    }
   });
 
   it.effect("writes few of the spans our SQLite client opens for statements and transactions", () =>

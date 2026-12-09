@@ -130,6 +130,7 @@ import {
 import { PAGE_ASSETS_DIR_NAME, ensurePageAssetsDir } from "../../pages/PageStore.ts";
 import { FILE_LINK_INSTRUCTIONS } from "../fileLinkInstructions.ts";
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Deferred from "effect/Deferred";
@@ -290,7 +291,11 @@ import {
   steerRejectedError,
 } from "../Errors.ts";
 import { type ClaudeAdapterShape } from "../Services/ClaudeAdapter.ts";
-import { estimatePartialFileChangeStat } from "./claudePartialToolInput.ts";
+import {
+  estimateFileChangeStatFromInput,
+  estimatePartialFileChangeStat,
+  supportsPartialFileChangeStat,
+} from "./claudePartialToolInput.ts";
 import { type EventNdjsonLogger, makeEventNdjsonLogger } from "./EventNdjsonLogger.ts";
 const encodeUnknownJsonStringExit = Schema.encodeUnknownExit(Schema.fromJsonString(Schema.Unknown));
 
@@ -574,13 +579,14 @@ interface ToolInFlight {
   readonly partialInputJson: string;
   readonly partialInputScan?: PartialJsonScanState;
   readonly lastEmittedInputFingerprint?: string;
-  /** Throttle marker for streamed file-change estimates: last emitted +/-
-   *  counts and when, so unchanged counts and sub-interval deltas are
-   *  skipped. */
+  /** Throttle marker for streamed file-change estimates: when the partial
+   *  buffer was last checked (monotonic ns) and the last emitted +/- counts, so
+   *  unchanged counts, sub-interval deltas, and large pre-path buffers are all
+   *  throttled even across wall-clock adjustments. */
   readonly partialStatsEmit?: {
-    readonly atMs: number;
-    readonly additions: number;
-    readonly deletions: number;
+    readonly checkedAtNs: bigint;
+    readonly additions?: number;
+    readonly deletions?: number;
   };
 }
 
@@ -4054,8 +4060,7 @@ function subagentFileChangeToolUses(
     if (classifyToolItemType(name) !== "file_change") {
       continue;
     }
-    const inputJson = encodeJsonStringForDiagnostics(input);
-    const estimate = inputJson ? estimatePartialFileChangeStat(name, inputJson) : null;
+    const estimate = estimateFileChangeStatFromInput(name, input);
     if (!estimate) {
       continue;
     }
@@ -5681,9 +5686,15 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     yield* updateResumeCursor(context);
   });
 
-  // Streamed file-change estimates re-emit at most twice a second per tool;
-  // between emissions the counts keep accumulating in the in-flight state.
-  const PARTIAL_FILE_CHANGE_EMIT_INTERVAL_MS = 500;
+  // Streamed file-change estimates re-check and re-emit at most twice a second
+  // per tool; between checks the counts keep accumulating in the in-flight state.
+  const PARTIAL_FILE_CHANGE_EMIT_INTERVAL_NS = 500_000_000n;
+  // Below this buffer size, a missing path usually means the leading path field
+  // is still streaming (e.g. `{"file_path":"/repo/...`), so let its closing
+  // quote emit right away. Once the buffer grows past this without a path (e.g.
+  // `content` or `old_string` arrived before `file_path`), throttle null checks
+  // on the same 500 ms cadence.
+  const PARTIAL_FILE_CHANGE_NULL_THROTTLE_MIN_BYTES = 1_024;
 
   /**
    * Surface a live `item.updated` for a file-change tool whose input JSON is
@@ -5698,12 +5709,21 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     message: SDKMessage,
   ) {
     const previousEmit = tool.partialStatsEmit;
-    const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
-    if (previousEmit && nowMs - previousEmit.atMs < PARTIAL_FILE_CHANGE_EMIT_INTERVAL_MS) {
+    const nowNs = yield* Clock.monotonicTimeNanos;
+    if (previousEmit && nowNs - previousEmit.checkedAtNs < PARTIAL_FILE_CHANGE_EMIT_INTERVAL_NS) {
       return;
     }
     const estimate = estimatePartialFileChangeStat(tool.toolName, tool.partialInputJson);
     if (!estimate) {
+      if (tool.partialInputJson.length >= PARTIAL_FILE_CHANGE_NULL_THROTTLE_MIN_BYTES) {
+        context.inFlightTools.set(blockIndex, {
+          ...tool,
+          partialStatsEmit: {
+            ...previousEmit,
+            checkedAtNs: nowNs,
+          },
+        });
+      }
       return;
     }
     if (
@@ -5711,6 +5731,14 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       previousEmit.additions === estimate.stat.additions &&
       previousEmit.deletions === estimate.stat.deletions
     ) {
+      context.inFlightTools.set(blockIndex, {
+        ...tool,
+        partialStatsEmit: {
+          checkedAtNs: nowNs,
+          additions: previousEmit.additions,
+          deletions: previousEmit.deletions,
+        },
+      });
       return;
     }
 
@@ -5721,7 +5749,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       ...tool,
       ...(detail ? { detail } : {}),
       partialStatsEmit: {
-        atMs: nowMs,
+        checkedAtNs: nowNs,
         additions: estimate.stat.additions,
         deletions: estimate.stat.deletions,
       },
@@ -5933,15 +5961,25 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
 
       if (event.delta.type === "input_json_delta") {
         const tool = context.inFlightTools.get(event.index);
-        if (!tool || typeof event.delta.partial_json !== "string") {
+        if (
+          !tool ||
+          typeof event.delta.partial_json !== "string" ||
+          event.delta.partial_json.length === 0
+        ) {
           return;
         }
 
-        const partialInputJson = tool.partialInputJson + event.delta.partial_json;
+        const wasComplete =
+          tool.partialInputScan?.complete === true && !tool.partialInputScan.invalid;
         const partialInputScan = advancePartialJsonScan(
           tool.partialInputScan,
           event.delta.partial_json,
         );
+        if (wasComplete && partialInputScan.complete && !partialInputScan.invalid) {
+          return;
+        }
+
+        const partialInputJson = tool.partialInputJson + event.delta.partial_json;
         const parsedInput =
           partialInputScan.complete && !partialInputScan.invalid
             ? tryParseJsonRecord(partialInputJson)
@@ -5951,14 +5989,15 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           : tool.detail;
         let nextTool: ToolInFlight = {
           ...tool,
-          partialInputJson,
+          partialInputJson: parsedInput ? "" : partialInputJson,
           partialInputScan,
           ...(parsedInput ? { input: parsedInput } : {}),
           ...(detail ? { detail } : {}),
         };
 
+        const hasParsedInputKeys = parsedInput !== undefined && Object.keys(parsedInput).length > 0;
         const nextFingerprint =
-          parsedInput && Object.keys(parsedInput).length > 0
+          hasParsedInputKeys && tool.lastEmittedInputFingerprint !== undefined
             ? toolInputFingerprint(parsedInput)
             : undefined;
         context.inFlightTools.set(event.index, nextTool);
@@ -5968,22 +6007,30 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
 
         if (
           !parsedInput ||
-          !nextFingerprint ||
-          tool.lastEmittedInputFingerprint === nextFingerprint
+          !hasParsedInputKeys ||
+          (tool.lastEmittedInputFingerprint !== undefined &&
+            tool.lastEmittedInputFingerprint === nextFingerprint)
         ) {
           // Input JSON still streaming: file-change tools get a live
           // path + estimated +/- update instead of total silence.
-          if (!parsedInput && nextTool.itemType === "file_change") {
+          if (
+            !parsedInput &&
+            !wasComplete &&
+            nextTool.itemType === "file_change" &&
+            supportsPartialFileChangeStat(nextTool.toolName)
+          ) {
             yield* emitPartialFileChangeProgress(context, event.index, nextTool, message);
           }
           return;
         }
 
-        nextTool = {
-          ...nextTool,
-          lastEmittedInputFingerprint: nextFingerprint,
-        };
-        context.inFlightTools.set(event.index, nextTool);
+        if (nextFingerprint !== undefined) {
+          nextTool = {
+            ...nextTool,
+            lastEmittedInputFingerprint: nextFingerprint,
+          };
+          context.inFlightTools.set(event.index, nextTool);
+        }
 
         const stamp = yield* makeEventStamp();
         yield* offerRuntimeEvent({
@@ -6176,6 +6223,12 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       const tool = context.inFlightTools.get(index);
       if (!tool) {
         return;
+      }
+      if (tool.partialInputJson.length > 0) {
+        context.inFlightTools.set(index, {
+          ...tool,
+          partialInputJson: "",
+        });
       }
     }
   });
@@ -8042,17 +8095,6 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       return;
     }
 
-    if (sdkMessageSubtype(message) === "thinking_tokens") {
-      const thinkingTokensEstimate = normalizeClaudeThinkingTokens(message);
-      if (thinkingTokensEstimate !== undefined && context.turnState) {
-        context.turnState.thinkingTokensEstimate = Math.max(
-          context.turnState.thinkingTokensEstimate ?? 0,
-          thinkingTokensEstimate,
-        );
-      }
-      return;
-    }
-
     const stamp = yield* makeEventStamp();
     const base = {
       eventId: stamp.eventId,
@@ -8965,7 +9007,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     ) {
       const parentToolUseId = readParentToolUseId(message);
       if (parentToolUseId !== undefined) {
-        yield* handleSubagentForwardedMessage(context, message, parentToolUseId);
+        if (message.type === "assistant") {
+          yield* handleSubagentForwardedMessage(context, message, parentToolUseId);
+        }
         return;
       }
     }
@@ -8987,6 +9031,16 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         yield* handlePromptSuggestionMessage(context, message);
         return;
       case "system":
+        if (sdkMessageSubtype(message) === "thinking_tokens") {
+          const thinkingTokensEstimate = normalizeClaudeThinkingTokens(message);
+          if (thinkingTokensEstimate !== undefined && context.turnState) {
+            context.turnState.thinkingTokensEstimate = Math.max(
+              context.turnState.thinkingTokensEstimate ?? 0,
+              thinkingTokensEstimate,
+            );
+          }
+          return;
+        }
         yield* handleSystemMessage(context, message);
         return;
       case "tool_progress":
