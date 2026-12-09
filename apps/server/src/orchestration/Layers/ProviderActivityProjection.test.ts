@@ -204,6 +204,29 @@ describe("ProviderActivityProjection", () => {
         },
       }),
     ]);
+
+    const withdrawn = projectRuntimeEventToActivities({
+      type: "turn.prompt-suggestion.updated",
+      eventId: EventId.make("evt-prompt-suggestion-withdraw"),
+      provider: ProviderDriverKind.make("antigravity"),
+      threadId: ThreadId.make("thread-1"),
+      turnId: TurnId.make("turn-1"),
+      createdAt: "2026-06-01T12:00:01.000Z",
+      payload: {
+        suggestion: null,
+      },
+    } satisfies ProviderRuntimeEvent);
+
+    expect(withdrawn).toEqual([
+      expect.objectContaining({
+        kind: "prompt-suggestion.updated",
+        summary: "Prompt suggestion",
+        payload: {
+          suggestion: null,
+          provider: "antigravity",
+        },
+      }),
+    ]);
   });
 
   it("keeps provider metadata on runtime warnings", () => {

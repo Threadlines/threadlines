@@ -82,6 +82,67 @@ describe("promptSuggestions", () => {
       ]),
     ).toBeNull();
   });
+
+  it("withdraws an earlier suggestion when a newer activity carries null", () => {
+    expect(
+      deriveLatestPromptSuggestion([
+        makeActivity("activity-1", "prompt-suggestion.updated", {
+          suggestion: "Run the tests.",
+          provider: "antigravity",
+        }),
+        makeActivity("activity-2", "prompt-suggestion.updated", {
+          suggestion: null,
+          provider: "antigravity",
+        }),
+      ]),
+    ).toBeNull();
+  });
+
+  it("surfaces suggestions for OpenCode and community ACP drivers", () => {
+    const opencode = ProviderDriverKind.make("opencode");
+    const communityAcp = ProviderDriverKind.make("acpRegistry");
+    expect(
+      selectPromptSuggestion({
+        recipientDriverKind: opencode,
+        phase: "ready",
+        sideAnswerInProgress: false,
+        isSendBusy: false,
+        hasComposerApproval: false,
+        pendingUserInputCount: 0,
+        showPlanFollowUpPrompt: false,
+        queuedMessageCount: 0,
+        latestTurn: { turnId: TurnId.make("turn-1"), state: "completed" },
+        dismissedTurnId: null,
+        activities: [
+          makeActivity("activity-oc", "prompt-suggestion.updated", {
+            suggestion: "run the tests",
+            provider: opencode,
+          }),
+        ],
+      }),
+    ).toEqual({ id: "activity-oc", text: "Run the tests" });
+
+    expect(
+      selectPromptSuggestion({
+        recipientDriverKind: communityAcp,
+        phase: "ready",
+        sideAnswerInProgress: false,
+        isSendBusy: false,
+        hasComposerApproval: false,
+        pendingUserInputCount: 0,
+        showPlanFollowUpPrompt: false,
+        queuedMessageCount: 0,
+        latestTurn: { turnId: TurnId.make("turn-1"), state: "completed" },
+        dismissedTurnId: null,
+        activities: [
+          makeActivity("activity-acp", "prompt-suggestion.updated", {
+            suggestion: "check git diff",
+            provider: communityAcp,
+          }),
+        ],
+      }),
+    ).toEqual({ id: "activity-acp", text: "Check git diff" });
+  });
 });
 
 describe("selectPromptSuggestion", () => {

@@ -601,6 +601,9 @@ export function useSettingsRestore(onRestored?: () => void) {
       ...(settings.antigravitySuggestions !== DEFAULT_UNIFIED_SETTINGS.antigravitySuggestions
         ? [placeById("providers.antigravitySuggestions").title]
         : []),
+      ...(settings.opencodeSuggestions !== DEFAULT_UNIFIED_SETTINGS.opencodeSuggestions
+        ? [placeById("providers.opencodeSuggestions").title]
+        : []),
       ...(settings.continueAfterUsageLimits !== DEFAULT_UNIFIED_SETTINGS.continueAfterUsageLimits
         ? ["Continue after usage limits"]
         : []),
@@ -653,6 +656,7 @@ export function useSettingsRestore(onRestored?: () => void) {
       settings.claudeSuggestions,
       settings.codexSuggestions,
       settings.antigravitySuggestions,
+      settings.opencodeSuggestions,
       settings.continueAfterUsageLimits,
       settings.continueAfterRestart,
       settings.enableCommandRequests,
@@ -743,6 +747,7 @@ export function useSettingsRestore(onRestored?: () => void) {
       claudeSuggestions: DEFAULT_UNIFIED_SETTINGS.claudeSuggestions,
       codexSuggestions: DEFAULT_UNIFIED_SETTINGS.codexSuggestions,
       antigravitySuggestions: DEFAULT_UNIFIED_SETTINGS.antigravitySuggestions,
+      opencodeSuggestions: DEFAULT_UNIFIED_SETTINGS.opencodeSuggestions,
       continueAfterUsageLimits: DEFAULT_UNIFIED_SETTINGS.continueAfterUsageLimits,
       continueAfterRestart: DEFAULT_UNIFIED_SETTINGS.continueAfterRestart,
       enableCommandRequests: true,

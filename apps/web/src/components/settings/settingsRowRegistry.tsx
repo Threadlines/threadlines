@@ -74,6 +74,7 @@ import {
   AntigravitySuggestionsRow,
   ClaudeSuggestionsRow,
   CodexSuggestionsRow,
+  OpenCodeSuggestionsRow,
 } from "./ProviderSuggestionsSection";
 import {
   AgentInvitesRow,
@@ -249,4 +250,5 @@ export const SETTINGS_ROWS = {
   "providers.claudeSuggestions": live(ClaudeSuggestionsRow),
   "providers.codexSuggestions": live(CodexSuggestionsRow),
   "providers.antigravitySuggestions": live(AntigravitySuggestionsRow),
+  "providers.opencodeSuggestions": live(OpenCodeSuggestionsRow),
 } as const satisfies { readonly [Id in SettingsRowPlaceId]: SettingsRowEntry };

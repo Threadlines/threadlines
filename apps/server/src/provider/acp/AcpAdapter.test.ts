@@ -2747,6 +2747,399 @@ it.effect(
     ),
 );
 
+it.live(
+  "advertises session.promptSuggestions only on eligible sessions and handles native updates during turns",
+  () =>
+    Effect.gen(function* () {
+      const tempDir = yield* Effect.promise(() =>
+        mkdtemp(path.join(os.tmpdir(), "acp-native-suggestions-")),
+      );
+      const requestLogPath = path.join(tempDir, "requests.ndjson");
+      const argvLogPath = path.join(tempDir, "argv.txt");
+      yield* Effect.promise(() => writeFile(requestLogPath, "", "utf8"));
+
+      const mockBinary = yield* Effect.promise(() =>
+        makeProbeWrapper(requestLogPath, argvLogPath, {
+          T3_ACP_PROMPT_RESPONSE_TEXT: "Done implementing the feature.",
+          T3_ACP_EMIT_PROMPT_SUGGESTION_DURING: "Run the unit tests",
+        }),
+      );
+
+      let sampleCalls = 0;
+      let nativeEnabled = true;
+      const adapter = yield* makeAcpAdapter(
+        { ...CURSOR_ACP_DESCRIPTOR, standbyWarmUp: true },
+        decodeCursorSettings({ enabled: true, binaryPath: mockBinary }),
+        {
+          promptSuggestions: {
+            nativeEnabled: Effect.sync(() => nativeEnabled),
+            shouldSuggest: () => Effect.succeed(true),
+            sample: () =>
+              Effect.sync(() => {
+                sampleCalls += 1;
+                return "Fallback should not run";
+              }),
+          },
+        },
+      );
+
+      const events = yield* Queue.unbounded<ProviderRuntimeEvent>();
+      const allEvents: Array<ProviderRuntimeEvent> = [];
+      const eventFiber = yield* Stream.runForEach(adapter.streamEvents, (event) =>
+        Effect.sync(() => {
+          allEvents.push(event);
+        }).pipe(Effect.andThen(Queue.offer(events, event)), Effect.asVoid),
+      ).pipe(Effect.forkScoped);
+
+      const waitForEvent = (predicate: (event: ProviderRuntimeEvent) => boolean) =>
+        Effect.gen(function* () {
+          while (true) {
+            const next = yield* Queue.take(events);
+            if (predicate(next)) return next;
+          }
+        }).pipe(Effect.timeout("5 seconds"));
+
+      // 1. Normal interactive session advertises clientCapabilities.session.promptSuggestions: {}.
+      const normalThread = ThreadId.make("acp-native-suggestions-normal");
+      yield* adapter.startSession({
+        provider: ProviderDriverKind.make("cursor"),
+        threadId: normalThread,
+        cwd: process.cwd(),
+        runtimeMode: "full-access",
+      });
+
+      const userTurn = yield* adapter.sendTurn({
+        threadId: normalThread,
+        input: "Implement the feature",
+        suggestNextMessage: true,
+      });
+      const suggestionEvent = yield* waitForEvent(
+        (event) =>
+          event.type === "turn.prompt-suggestion.updated" && event.turnId === userTurn.turnId,
+      );
+      assert.equal(suggestionEvent.type, "turn.prompt-suggestion.updated");
+      if (suggestionEvent.type === "turn.prompt-suggestion.updated") {
+        assert.equal(suggestionEvent.payload.suggestion, "Run the unit tests");
+      }
+      assert.equal(sampleCalls, 0);
+
+      // Non-user turn drops native prompt_suggestions_update.
+      const autoTurn = yield* adapter.sendTurn({
+        threadId: normalThread,
+        input: "Background check",
+      });
+      yield* waitForEvent(
+        (event) => event.type === "turn.completed" && event.turnId === autoTurn.turnId,
+      );
+      yield* Effect.sleep(Duration.millis(25));
+      assert.equal(
+        allEvents.some(
+          (event) =>
+            event.type === "turn.prompt-suggestion.updated" && event.turnId === autoTurn.turnId,
+        ),
+        false,
+      );
+      yield* adapter.stopSession(normalThread);
+
+      // 2. Warm-up + startSession with promptSuggestions: false skips standby warm-up
+      // and does NOT advertise session.promptSuggestions.
+      const suppressedThread = ThreadId.make("acp-native-suggestions-suppressed");
+      yield* adapter.warmUpStandby!({
+        provider: ProviderDriverKind.make("cursor"),
+        threadId: suppressedThread,
+        cwd: process.cwd(),
+        runtimeMode: "full-access",
+        promptSuggestions: false,
+      });
+      yield* adapter.startSession({
+        provider: ProviderDriverKind.make("cursor"),
+        threadId: suppressedThread,
+        cwd: process.cwd(),
+        runtimeMode: "full-access",
+        promptSuggestions: false,
+      });
+      yield* adapter.stopSession(suppressedThread);
+
+      // 3. Session started while nativeEnabled is false does NOT advertise session.promptSuggestions.
+      nativeEnabled = false;
+      const disabledThread = ThreadId.make("acp-native-suggestions-disabled");
+      yield* adapter.startSession({
+        provider: ProviderDriverKind.make("cursor"),
+        threadId: disabledThread,
+        cwd: process.cwd(),
+        runtimeMode: "full-access",
+      });
+      yield* adapter.stopSession(disabledThread);
+
+      const rawLog = yield* Effect.promise(() => readFile(requestLogPath, "utf8"));
+      const initRequests = rawLog
+        .split("\n")
+        .filter((line) => line.trim().length > 0)
+        .map((line) => JSON.parse(line) as { method?: string; params?: any })
+        .filter((msg) => msg.method === "initialize");
+
+      assert.equal(initRequests.length, 3);
+      assert.deepEqual(initRequests[0]?.params?.clientCapabilities?.session?.promptSuggestions, {});
+      assert.equal(
+        initRequests[1]?.params?.clientCapabilities?.session?.promptSuggestions,
+        undefined,
+      );
+      assert.equal(
+        initRequests[2]?.params?.clientCapabilities?.session?.promptSuggestions,
+        undefined,
+      );
+
+      yield* Fiber.interrupt(eventFiber);
+      yield* Effect.promise(() => rm(tempDir, { recursive: true, force: true }));
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        ServerConfig.layerTest(process.cwd(), {
+          prefix: "threadlines-acp-native-suggestions-during-",
+        }).pipe(Layer.provideMerge(NodeServices.layer)),
+      ),
+    ),
+);
+
+it.live(
+  "handles async native prompt_suggestions_update, fallback withdrawal, withdrawal while disabled, and silent goal clear",
+  () =>
+    Effect.gen(function* () {
+      // Scenario A: Async native update cancels in-flight fallback and emits native suggestion.
+      const asyncBinary = yield* Effect.promise(() =>
+        makeMockAgentWrapper({
+          T3_ACP_PROMPT_RESPONSE_TEXT: "Updated the API.",
+          T3_ACP_EMIT_PROMPT_SUGGESTION_AFTER: "Add API tests",
+          T3_ACP_PROMPT_SUGGESTION_AFTER_DELAY_MS: "40",
+        }),
+      );
+      const fallbackStarted = yield* Deferred.make<void>();
+      const releaseFallback = yield* Deferred.make<void>();
+      const asyncAdapter = yield* makeAcpAdapter(
+        CURSOR_ACP_DESCRIPTOR,
+        decodeCursorSettings({ enabled: true, binaryPath: asyncBinary }),
+        {
+          promptSuggestions: {
+            shouldSuggest: () => Effect.succeed(true),
+            sample: () =>
+              Effect.gen(function* () {
+                yield* Deferred.succeed(fallbackStarted, undefined);
+                yield* Deferred.await(releaseFallback);
+                return "Fallback text that must lose";
+              }),
+          },
+        },
+      );
+      const asyncEvents = yield* Queue.unbounded<ProviderRuntimeEvent>();
+      const allAsyncEvents: Array<ProviderRuntimeEvent> = [];
+      const asyncFiber = yield* Stream.runForEach(asyncAdapter.streamEvents, (event) =>
+        Effect.sync(() => {
+          allAsyncEvents.push(event);
+        }).pipe(Effect.andThen(Queue.offer(asyncEvents, event)), Effect.asVoid),
+      ).pipe(Effect.forkScoped);
+
+      const asyncThread = ThreadId.make("acp-native-async-thread");
+      yield* asyncAdapter.startSession({
+        provider: ProviderDriverKind.make("cursor"),
+        threadId: asyncThread,
+        cwd: process.cwd(),
+        runtimeMode: "full-access",
+      });
+      const asyncTurn = yield* asyncAdapter.sendTurn({
+        threadId: asyncThread,
+        input: "Update the API",
+        suggestNextMessage: true,
+      });
+      yield* Deferred.await(fallbackStarted).pipe(Effect.timeout("5 seconds"));
+      const nativeEvent = yield* Effect.gen(function* () {
+        while (true) {
+          const next = yield* Queue.take(asyncEvents);
+          if (next.type === "turn.prompt-suggestion.updated" && next.turnId === asyncTurn.turnId) {
+            return next;
+          }
+        }
+      }).pipe(Effect.timeout("5 seconds"));
+      if (nativeEvent.type === "turn.prompt-suggestion.updated") {
+        assert.equal(nativeEvent.payload.suggestion, "Add API tests");
+      }
+      yield* Deferred.succeed(releaseFallback, undefined);
+      yield* Effect.sleep(Duration.millis(30));
+      const asyncSuggestions = allAsyncEvents.filter(
+        (event) =>
+          event.type === "turn.prompt-suggestion.updated" && event.turnId === asyncTurn.turnId,
+      );
+      assert.equal(asyncSuggestions.length, 1);
+      yield* asyncAdapter.stopSession(asyncThread);
+      yield* Fiber.interrupt(asyncFiber);
+
+      // Scenario B: Fallback publishes first, then native empty list [] withdraws it (even while nativeEnabled is off).
+      const withdrawBinary = yield* Effect.promise(() =>
+        makeMockAgentWrapper({
+          T3_ACP_PROMPT_RESPONSE_TEXT: "Checked the logs.",
+          T3_ACP_WITHDRAW_PROMPT_SUGGESTION_AFTER_MS: "200",
+        }),
+      );
+      let nativeEnabled = true;
+      const withdrawAdapter = yield* makeAcpAdapter(
+        CURSOR_ACP_DESCRIPTOR,
+        decodeCursorSettings({ enabled: true, binaryPath: withdrawBinary }),
+        {
+          promptSuggestions: {
+            nativeEnabled: Effect.sync(() => nativeEnabled),
+            shouldSuggest: () => Effect.succeed(true),
+            sample: () => Effect.succeed("Fallback suggestion"),
+          },
+        },
+      );
+      const withdrawEvents = yield* Queue.unbounded<ProviderRuntimeEvent>();
+      const withdrawFiber = yield* Stream.runForEach(withdrawAdapter.streamEvents, (event) =>
+        Queue.offer(withdrawEvents, event).pipe(Effect.asVoid),
+      ).pipe(Effect.forkScoped);
+
+      const withdrawThread = ThreadId.make("acp-native-withdraw-thread");
+      yield* withdrawAdapter.startSession({
+        provider: ProviderDriverKind.make("cursor"),
+        threadId: withdrawThread,
+        cwd: process.cwd(),
+        runtimeMode: "full-access",
+      });
+      const withdrawTurn = yield* withdrawAdapter.sendTurn({
+        threadId: withdrawThread,
+        input: "Check logs",
+        suggestNextMessage: true,
+      });
+      const fallbackPublished = yield* Effect.gen(function* () {
+        while (true) {
+          const next = yield* Queue.take(withdrawEvents);
+          if (
+            next.type === "turn.prompt-suggestion.updated" &&
+            next.turnId === withdrawTurn.turnId
+          ) {
+            return next;
+          }
+        }
+      }).pipe(Effect.timeout("5 seconds"));
+      if (fallbackPublished.type === "turn.prompt-suggestion.updated") {
+        assert.equal(fallbackPublished.payload.suggestion, "Fallback suggestion");
+      }
+      // Turn the setting off before the agent's empty-list withdrawal arrives.
+      nativeEnabled = false;
+      const withdrawalEvent = yield* Effect.gen(function* () {
+        while (true) {
+          const next = yield* Queue.take(withdrawEvents);
+          if (
+            next.type === "turn.prompt-suggestion.updated" &&
+            next.turnId === withdrawTurn.turnId &&
+            next.payload.suggestion === null
+          ) {
+            return next;
+          }
+        }
+      }).pipe(Effect.timeout("5 seconds"));
+      assert.equal(withdrawalEvent.type, "turn.prompt-suggestion.updated");
+      yield* withdrawAdapter.stopSession(withdrawThread);
+      yield* Fiber.interrupt(withdrawFiber);
+
+      // Scenario C: Silent goal clear while idle invalidates lastSuggestionTarget so a late update does not attach to the prior user turn.
+      const goalClearBinary = yield* Effect.promise(() =>
+        makeMockAgentWrapper({
+          T3_ACP_PROMPT_RESPONSE_TEXT: "Goal cleared.",
+          T3_ACP_EMIT_PROMPT_SUGGESTION_AFTER: "Stale goal clear hint",
+          T3_ACP_PROMPT_SUGGESTION_AFTER_DELAY_MS: "40",
+        }),
+      );
+      const goalDescriptor = {
+        ...CURSOR_ACP_DESCRIPTOR,
+        threadGoals: {
+          capabilities: {
+            pause: false,
+            tokenBudget: false,
+            progress: "checks" as const,
+          },
+          setGoal: () => ({ prompt: "/goal test", startsWorkTurn: true }),
+          clearGoal: () => ({ prompt: "/goal clear", startsWorkTurn: false }),
+        },
+      };
+      const goalAdapter = yield* makeAcpAdapter(
+        goalDescriptor,
+        decodeCursorSettings({ enabled: true, binaryPath: goalClearBinary }),
+      );
+      const goalEvents = yield* Queue.unbounded<ProviderRuntimeEvent>();
+      const allGoalEvents: Array<ProviderRuntimeEvent> = [];
+      const goalFiber = yield* Stream.runForEach(goalAdapter.streamEvents, (event) =>
+        Effect.sync(() => {
+          allGoalEvents.push(event);
+        }).pipe(Effect.andThen(Queue.offer(goalEvents, event)), Effect.asVoid),
+      ).pipe(Effect.forkScoped);
+
+      const goalThread = ThreadId.make("acp-native-goal-clear-thread");
+      yield* goalAdapter.startSession({
+        provider: ProviderDriverKind.make("cursor"),
+        threadId: goalThread,
+        cwd: process.cwd(),
+        runtimeMode: "full-access",
+      });
+      const firstGoalTurn = yield* goalAdapter.sendTurn({
+        threadId: goalThread,
+        input: "Initial user prompt",
+        suggestNextMessage: true,
+      });
+      // Wait for the first turn's suggestion to land cleanly.
+      yield* Effect.gen(function* () {
+        while (true) {
+          const next = yield* Queue.take(goalEvents);
+          if (
+            next.type === "turn.prompt-suggestion.updated" &&
+            next.turnId === firstGoalTurn.turnId
+          ) {
+            return;
+          }
+        }
+      }).pipe(Effect.timeout("5 seconds"));
+      const countBeforeGoalClear = allGoalEvents.filter(
+        (event) => event.type === "turn.prompt-suggestion.updated",
+      ).length;
+      assert.equal(countBeforeGoalClear, 1);
+
+      // Run silent goal clear while idle: it must withdraw the published hint
+      // for `firstGoalTurn` and ignore the agent's delayed suggestion after `/goal clear`.
+      yield* goalAdapter.clearThreadGoal!(goalThread);
+      const goalClearWithdrawal = yield* Effect.gen(function* () {
+        while (true) {
+          const next = yield* Queue.take(goalEvents);
+          if (
+            next.type === "turn.prompt-suggestion.updated" &&
+            next.turnId === firstGoalTurn.turnId &&
+            next.payload.suggestion === null
+          ) {
+            return next;
+          }
+        }
+      }).pipe(Effect.timeout("5 seconds"));
+      assert.equal(goalClearWithdrawal.type, "turn.prompt-suggestion.updated");
+      yield* Effect.sleep(Duration.millis(120));
+      const suggestionsAfterGoalClear = allGoalEvents.filter(
+        (event) => event.type === "turn.prompt-suggestion.updated",
+      );
+      assert.deepEqual(
+        suggestionsAfterGoalClear.map((event) =>
+          event.type === "turn.prompt-suggestion.updated" ? event.payload.suggestion : undefined,
+        ),
+        ["Stale goal clear hint", null],
+      );
+
+      yield* goalAdapter.stopSession(goalThread);
+      yield* Fiber.interrupt(goalFiber);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        ServerConfig.layerTest(process.cwd(), {
+          prefix: "threadlines-acp-native-suggestions-async-",
+        }).pipe(Layer.provideMerge(NodeServices.layer)),
+      ),
+    ),
+);
+
 it.effect(
   "sends standing instructions via systemPromptAppend and page assets via additionalDirectories when advertised, and falls back otherwise",
   () =>

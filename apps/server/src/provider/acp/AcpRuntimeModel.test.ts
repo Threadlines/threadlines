@@ -421,4 +421,118 @@ describe("AcpRuntimeModel", () => {
       exitCode: 0,
     });
   });
+
+  it("parses prompt_suggestions_update for text, resource_link, unsupported blocks, and empty withdrawals", () => {
+    const parseSuggestions = (suggestions: ReadonlyArray<EffectAcpSchema.PromptSuggestion>) =>
+      parseSessionUpdateEvent({
+        sessionId: "s",
+        update: {
+          sessionUpdate: "prompt_suggestions_update",
+          suggestions,
+        },
+      }).events;
+
+    expect(
+      parseSuggestions([
+        { prompt: [{ type: "text", text: '  "Run the test suite"  ' }] },
+        { prompt: [{ type: "text", text: "Commit the changes" }] },
+      ]),
+    ).toEqual([
+      expect.objectContaining({
+        _tag: "PromptSuggestionsUpdated",
+        suggestion: "Run the test suite",
+      }),
+    ]);
+
+    expect(
+      parseSuggestions([
+        {
+          prompt: [
+            { type: "text", text: "Review " },
+            {
+              type: "resource_link",
+              name: "src/app.ts",
+              uri: "file:///repo/src/app.ts",
+            },
+          ],
+        },
+      ]),
+    ).toEqual([
+      expect.objectContaining({
+        _tag: "PromptSuggestionsUpdated",
+        suggestion: "Review src/app.ts",
+      }),
+    ]);
+
+    expect(
+      parseSuggestions([
+        {
+          prompt: [
+            { type: "text", text: "Compare" },
+            {
+              type: "resource_link",
+              name: "README.md",
+              uri: "file:///repo/README.md",
+            },
+            { type: "text", text: "with the guide" },
+          ],
+        },
+      ]),
+    ).toEqual([
+      expect.objectContaining({
+        _tag: "PromptSuggestionsUpdated",
+        suggestion: "Compare README.md with the guide",
+      }),
+    ]);
+
+    expect(
+      parseSuggestions([
+        {
+          prompt: [
+            { type: "text", text: "Inspect" },
+            {
+              type: "resource_link",
+              name: ".env",
+              uri: "file:///repo/.env",
+            },
+            { type: "text", text: ", then run tests" },
+          ],
+        },
+      ]),
+    ).toEqual([
+      expect.objectContaining({
+        _tag: "PromptSuggestionsUpdated",
+        suggestion: "Inspect .env, then run tests",
+      }),
+    ]);
+
+    // Skips entries with unadvertised block types or link-only prompts to use the next valid entry.
+    expect(
+      parseSuggestions([
+        {
+          prompt: [
+            { type: "text", text: "Inspect this screenshot" },
+            { type: "image", mimeType: "image/png", data: "AAAA" },
+          ],
+        },
+        {
+          prompt: [{ type: "resource_link", name: "README.md", uri: "file:///repo/README.md" }],
+        },
+        { prompt: [{ type: "text", text: "Check the lint output" }] },
+      ]),
+    ).toEqual([
+      expect.objectContaining({
+        _tag: "PromptSuggestionsUpdated",
+        suggestion: "Check the lint output",
+      }),
+    ]);
+
+    // Empty suggestions list withdraws any active suggestion.
+    expect(parseSuggestions([])).toEqual([
+      expect.objectContaining({
+        _tag: "PromptSuggestionsUpdated",
+        suggestion: null,
+      }),
+    ]);
+  });
 });

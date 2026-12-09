@@ -60,10 +60,19 @@ const legacyControls = process.env.T3_ACP_LEGACY_CONTROLS === "1";
 const noModelChoice = process.env.T3_ACP_NO_MODEL === "1";
 // Announces a changed option list at the start of each prompt.
 const emitConfigOptionUpdate = process.env.T3_ACP_EMIT_CONFIG_OPTION_UPDATE === "1";
+const emitPromptSuggestionDuring = process.env.T3_ACP_EMIT_PROMPT_SUGGESTION_DURING;
+const emitPromptSuggestionAfter = process.env.T3_ACP_EMIT_PROMPT_SUGGESTION_AFTER;
+const promptSuggestionAfterDelayMs = Number(
+  process.env.T3_ACP_PROMPT_SUGGESTION_AFTER_DELAY_MS ?? "25",
+);
+const withdrawPromptSuggestionAfterMs = process.env.T3_ACP_WITHDRAW_PROMPT_SUGGESTION_AFTER_MS
+  ? Number(process.env.T3_ACP_WITHDRAW_PROMPT_SUGGESTION_AFTER_MS)
+  : undefined;
 const sessionId = "mock-session-1";
 
 let signedIn = false;
 let clientOpensPages = false;
+let clientSupportsPromptSuggestions = false;
 let currentModeId = "ask";
 let currentModelId = "default";
 let parameterizedModelPicker = false;
@@ -276,6 +285,9 @@ const program = Effect.gen(function* () {
       clientOpensPages =
         request.clientCapabilities?.elicitation?.url !== undefined &&
         request.clientCapabilities.elicitation.url !== null;
+      clientSupportsPromptSuggestions =
+        request.clientCapabilities?.session?.promptSuggestions !== undefined &&
+        request.clientCapabilities.session.promptSuggestions !== null;
       return {
         protocolVersion: 1,
         ...(agentInfo ? { agentInfo: JSON.parse(agentInfo) as AcpSchema.Implementation } : {}),
@@ -762,6 +774,56 @@ const program = Effect.gen(function* () {
           content: { type: "text", text: promptResponseText ?? "hello from mock" },
         },
       });
+
+      if (clientSupportsPromptSuggestions && emitPromptSuggestionDuring !== undefined) {
+        yield* agent.client.sessionUpdate({
+          sessionId: requestedSessionId,
+          update: {
+            sessionUpdate: "prompt_suggestions_update",
+            suggestions:
+              emitPromptSuggestionDuring.length === 0
+                ? []
+                : [{ prompt: [{ type: "text", text: emitPromptSuggestionDuring }] }],
+          },
+        });
+      }
+
+      if (clientSupportsPromptSuggestions && emitPromptSuggestionAfter !== undefined) {
+        const text = emitPromptSuggestionAfter;
+        yield* Effect.sleep(promptSuggestionAfterDelayMs).pipe(
+          Effect.andThen(
+            agent.client.sessionUpdate({
+              sessionId: requestedSessionId,
+              update: {
+                sessionUpdate: "prompt_suggestions_update",
+                suggestions: text.length === 0 ? [] : [{ prompt: [{ type: "text", text }] }],
+              },
+            }),
+          ),
+          Effect.ignore,
+          Effect.forkDetach,
+        );
+      }
+
+      if (
+        clientSupportsPromptSuggestions &&
+        withdrawPromptSuggestionAfterMs !== undefined &&
+        Number.isFinite(withdrawPromptSuggestionAfterMs)
+      ) {
+        yield* Effect.sleep(withdrawPromptSuggestionAfterMs).pipe(
+          Effect.andThen(
+            agent.client.sessionUpdate({
+              sessionId: requestedSessionId,
+              update: {
+                sessionUpdate: "prompt_suggestions_update",
+                suggestions: [],
+              },
+            }),
+          ),
+          Effect.ignore,
+          Effect.forkDetach,
+        );
+      }
 
       return { stopReason: "end_turn" };
     }),

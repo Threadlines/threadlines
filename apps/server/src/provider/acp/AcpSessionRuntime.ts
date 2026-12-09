@@ -815,6 +815,9 @@ const makeAcpSessionRuntime = (
       ...(options.clientCapabilities?.elicitation
         ? { elicitation: options.clientCapabilities.elicitation }
         : {}),
+      ...(options.clientCapabilities?.session
+        ? { session: options.clientCapabilities.session }
+        : {}),
       ...(options.clientCapabilities?._meta ? { _meta: options.clientCapabilities._meta } : {}),
     } satisfies NonNullable<EffectAcpSchema.InitializeRequest["clientCapabilities"]>;
 

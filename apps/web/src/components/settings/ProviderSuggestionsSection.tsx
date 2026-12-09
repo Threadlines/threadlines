@@ -4,14 +4,19 @@ import { useSettings, useUpdateSettings } from "../../hooks/useSettings";
 import { Switch } from "../ui/switch";
 import { SettingResetButton, SettingsRow } from "./settingsLayout";
 
-export type SuggestionDriverKind = "claudeAgent" | "codex" | "antigravity";
+export type SuggestionDriverKind = "claudeAgent" | "codex" | "antigravity" | "opencode";
 
-type SuggestionSettingKey = "claudeSuggestions" | "codexSuggestions" | "antigravitySuggestions";
+type SuggestionSettingKey =
+  | "claudeSuggestions"
+  | "codexSuggestions"
+  | "antigravitySuggestions"
+  | "opencodeSuggestions";
 
 type SuggestionPlaceId =
   | "providers.claudeSuggestions"
   | "providers.codexSuggestions"
-  | "providers.antigravitySuggestions";
+  | "providers.antigravitySuggestions"
+  | "providers.opencodeSuggestions";
 
 interface ProviderSuggestionConfig {
   readonly settingKey: SuggestionSettingKey;
@@ -46,6 +51,14 @@ const PROVIDER_SUGGESTION_CONFIG: Record<SuggestionDriverKind, ProviderSuggestio
     description:
       "After a reply to your message, Antigravity suggests what you might send next (the gray text you can take with Tab) using a fast Gemini model. Paused when that model's quota is reached.",
   },
+  opencode: {
+    settingKey: "opencodeSuggestions",
+    place: "providers.opencodeSuggestions",
+    label: "OpenCode suggestions",
+    providerName: "OpenCode",
+    description:
+      "After a reply to your message, OpenCode suggests what you might send next (the gray text you can take with Tab) using the thread's cached context. Paused when an OpenCode usage limit is reached.",
+  },
 };
 
 export const SUGGESTIONS_SECTION_PLACE = { place: "providers.suggestions" } as const;
@@ -54,12 +67,18 @@ export const SUGGESTION_PLACE_DRIVER: Readonly<Record<SuggestionPlaceId, Suggest
   "providers.claudeSuggestions": "claudeAgent",
   "providers.codexSuggestions": "codex",
   "providers.antigravitySuggestions": "antigravity",
+  "providers.opencodeSuggestions": "opencode",
 };
 
 export function isSuggestionDriverKind(
   driver: ProviderDriverKind | string | null | undefined,
 ): driver is SuggestionDriverKind {
-  return driver === "claudeAgent" || driver === "codex" || driver === "antigravity";
+  return (
+    driver === "claudeAgent" ||
+    driver === "codex" ||
+    driver === "antigravity" ||
+    driver === "opencode"
+  );
 }
 
 function ProviderSuggestionsRow({ driverKind }: { readonly driverKind: SuggestionDriverKind }) {
@@ -102,6 +121,11 @@ export function CodexSuggestionsRow() {
 /** Live settings-search row for Antigravity next-message suggestions. */
 export function AntigravitySuggestionsRow() {
   return <ProviderSuggestionsRow driverKind="antigravity" />;
+}
+
+/** Live settings-search row for OpenCode next-message suggestions. */
+export function OpenCodeSuggestionsRow() {
+  return <ProviderSuggestionsRow driverKind="opencode" />;
 }
 
 /**
