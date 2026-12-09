@@ -4168,4 +4168,143 @@ describe("selectRunningSidebarThreadsAcrossEnvironments", () => {
     );
     expect(threadsOf(sameInstanceFollowUp)[0]?.session?.providerInstanceId).toBe(workClaudeId);
   });
+
+  it("marks only running turns interrupted on turn-interrupt-requested and stopped session updates", () => {
+    const turnId = TurnId.make("turn-1");
+    const runningThread = makeThread({
+      latestTurn: {
+        turnId,
+        state: "running",
+        requestedAt: "2026-02-27T00:00:00.000Z",
+        startedAt: "2026-02-27T00:00:01.000Z",
+        completedAt: null,
+        assistantMessageId: null,
+      },
+      session: {
+        provider: ProviderDriverKind.make("codex"),
+        status: "running",
+        orchestrationStatus: "running",
+        activeTurnId: turnId,
+        createdAt: "2026-02-27T00:00:00.000Z",
+        updatedAt: "2026-02-27T00:00:01.000Z",
+      },
+    });
+
+    const interruptedByRequest = applyOrchestrationEvent(
+      makeState(runningThread),
+      makeEvent("thread.turn-interrupt-requested", {
+        threadId: runningThread.id,
+        turnId,
+        createdAt: "2026-02-27T00:00:02.000Z",
+      }),
+      localEnvironmentId,
+    );
+    expect(threadsOf(interruptedByRequest)[0]?.latestTurn?.state).toBe("interrupted");
+
+    // A late interrupt request must not rewrite an already-completed turn.
+    const completedThread = makeThread({
+      latestTurn: {
+        turnId,
+        state: "completed",
+        requestedAt: "2026-02-27T00:00:00.000Z",
+        startedAt: "2026-02-27T00:00:01.000Z",
+        completedAt: "2026-02-27T00:00:02.000Z",
+        assistantMessageId: null,
+      },
+    });
+    const lateInterrupt = applyOrchestrationEvent(
+      makeState(completedThread),
+      makeEvent("thread.turn-interrupt-requested", {
+        threadId: completedThread.id,
+        turnId,
+        createdAt: "2026-02-27T00:00:03.000Z",
+      }),
+      localEnvironmentId,
+    );
+    expect(threadsOf(lateInterrupt)[0]?.latestTurn?.state).toBe("completed");
+
+    // Stopping a running session settles latestTurn as interrupted, matching the server projector.
+    const stoppedSession = applyOrchestrationEvent(
+      makeState(runningThread),
+      makeEvent("thread.session-set", {
+        threadId: runningThread.id,
+        session: {
+          threadId: runningThread.id,
+          status: "stopped",
+          providerName: "codex",
+          runtimeMode: "full-access",
+          activeTurnId: null,
+          lastError: null,
+          updatedAt: "2026-02-27T00:00:03.000Z",
+        },
+      }),
+      localEnvironmentId,
+    );
+    expect(threadsOf(stoppedSession)[0]?.latestTurn?.state).toBe("interrupted");
+
+    // A provider-initiated turn keeps providerInitiated through Stop until a message binds to it.
+    const checkBackTurnId = TurnId.make("turn-checkback");
+    const checkBackStarted = applyOrchestrationEvent(
+      makeState(completedThread),
+      makeEvent("thread.session-set", {
+        threadId: completedThread.id,
+        turnStartedBy: { provider: true },
+        session: {
+          threadId: completedThread.id,
+          status: "running",
+          providerName: "codex",
+          runtimeMode: "full-access",
+          activeTurnId: checkBackTurnId,
+          lastError: null,
+          updatedAt: "2026-02-27T00:01:00.000Z",
+        },
+      }),
+      localEnvironmentId,
+    );
+    expect(threadsOf(checkBackStarted)[0]?.latestTurn).toMatchObject({
+      turnId: checkBackTurnId,
+      state: "running",
+      providerInitiated: true,
+    });
+    const checkBackStopped = applyOrchestrationEvent(
+      checkBackStarted,
+      makeEvent("thread.session-set", {
+        threadId: completedThread.id,
+        session: {
+          threadId: completedThread.id,
+          status: "interrupted",
+          providerName: "codex",
+          runtimeMode: "full-access",
+          activeTurnId: null,
+          lastError: null,
+          updatedAt: "2026-02-27T00:01:05.000Z",
+        },
+      }),
+      localEnvironmentId,
+    );
+    expect(threadsOf(checkBackStopped)[0]?.latestTurn).toMatchObject({
+      turnId: checkBackTurnId,
+      state: "interrupted",
+      providerInitiated: true,
+    });
+    // Late message binding (bindStartedTurn after Stop) clears providerInitiated.
+    const lateBound = applyOrchestrationEvent(
+      checkBackStopped,
+      makeEvent("thread.session-set", {
+        threadId: completedThread.id,
+        turnStartedBy: { messageId: MessageId.make("msg-1"), turnId: checkBackTurnId },
+        session: {
+          threadId: completedThread.id,
+          status: "interrupted",
+          providerName: "codex",
+          runtimeMode: "full-access",
+          activeTurnId: null,
+          lastError: null,
+          updatedAt: "2026-02-27T00:01:06.000Z",
+        },
+      }),
+      localEnvironmentId,
+    );
+    expect(threadsOf(lateBound)[0]?.latestTurn?.providerInitiated).toBeUndefined();
+  });
 });

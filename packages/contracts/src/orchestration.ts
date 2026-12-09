@@ -2513,6 +2513,11 @@ export const OrchestrationLatestTurn = Schema.Struct({
   completedAt: Schema.NullOr(IsoDateTime),
   assistantMessageId: Schema.NullOr(MessageId),
   sourceProposedPlan: Schema.optional(SourceProposedPlanReference),
+  /**
+   * True when the turn was started by the provider on its own (a check-back,
+   * a goal, background work finishing) with no message bound to it.
+   */
+  providerInitiated: Schema.optional(Schema.Literal(true)),
 });
 export type OrchestrationLatestTurn = typeof OrchestrationLatestTurn.Type;
 
@@ -4503,7 +4508,7 @@ const ThreadCheckBackCancelCommand = Schema.Struct({
   createdAt: IsoDateTime,
 });
 
-/** Re-requests the thread's last user message after a failed turn. The
+/** Re-requests the thread's last user message after a failed or stopped turn. The
  *  server recovers the message from the thread's history, so the client
  *  never rebuilds text or attachments. */
 const ThreadTurnRetryCommand = Schema.Struct({

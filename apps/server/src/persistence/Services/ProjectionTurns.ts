@@ -52,6 +52,7 @@ export const ProjectionTurn = Schema.Struct({
   /** See OrchestrationCheckpointSummary.threadDiffStat; null when unmeasured. */
   checkpointThreadDiffStat: Schema.NullOr(OrchestrationThreadDiffStat),
   checkpointCompletedAt: Schema.NullOr(IsoDateTime),
+  providerInitiated: Schema.optional(Schema.Boolean),
 });
 export type ProjectionTurn = typeof ProjectionTurn.Type;
 
@@ -73,6 +74,7 @@ export const ProjectionTurnById = Schema.Struct({
   /** See OrchestrationCheckpointSummary.threadDiffStat; null when unmeasured. */
   checkpointThreadDiffStat: Schema.NullOr(OrchestrationThreadDiffStat),
   checkpointCompletedAt: Schema.NullOr(IsoDateTime),
+  providerInitiated: Schema.optional(Schema.Boolean),
 });
 export type ProjectionTurnById = typeof ProjectionTurnById.Type;
 

@@ -2075,10 +2075,11 @@ export function deriveProviderAuthReconnectPrompt(input: {
 }
 
 /**
- * The message a failed turn's Retry sits on: the turn's own first message,
- * which is the one the server sends again (`thread.turn.retry`). Never one
- * beside the turn (a side question, an invite, a message steered in while the
- * turn ran), and never one an agent wrote to another.
+ * The message a failed or stopped turn's Retry sits on: the turn's own first
+ * message, which is the one the server sends again (`thread.turn.retry`).
+ * Never one beside the turn (a side question, an invite, a message steered in
+ * while the turn ran), never one still waiting in the queue or cancelled from
+ * it, and never one an agent wrote or one that was never sent.
  */
 export function deriveFailedTurnRetryMessageId(input: {
   readonly messages: ReadonlyArray<
@@ -2092,18 +2093,55 @@ export function deriveFailedTurnRetryMessageId(input: {
       | "requestOutcome"
       | "fromAgent"
       | "fromThread"
+      | "fromOutside"
+      | "notSent"
     >
   >;
+  readonly queuedMessageIds?: ReadonlySet<MessageId> | ReadonlyArray<MessageId> | null | undefined;
   readonly sessionLastError: string | null | undefined;
+  readonly latestTurnState?: NonNullable<Thread["latestTurn"]>["state"] | null | undefined;
+  readonly latestTurnProviderInitiated?: boolean | undefined;
+  readonly orchestrationStatus?: ThreadSession["orchestrationStatus"] | null | undefined;
+  readonly hasSession?: boolean | undefined;
+  readonly sessionParticipantId?: ThreadSession["participantId"] | null | undefined;
+  readonly participants?: Thread["participants"] | undefined;
 }): MessageId | null {
-  if (!input.sessionLastError?.trim()) {
+  if (input.hasSession === false) {
     return null;
   }
-  return (
-    input.messages.findLast(
-      (message) => message.role === "user" && !isTurnAside(message) && !isAgentOrigin(message),
-    )?.id ?? null
+  const hasSessionError = Boolean(input.sessionLastError?.trim());
+  const isStoppedTurn =
+    (input.latestTurnState === "interrupted" && input.latestTurnProviderInitiated !== true) ||
+    (input.latestTurnState === null && input.orchestrationStatus === "interrupted");
+  if (!hasSessionError && !isStoppedTurn) {
+    return null;
+  }
+  if (
+    input.sessionParticipantId != null &&
+    input.participants !== undefined &&
+    !input.participants.some(
+      (participant) => participant.id === input.sessionParticipantId && participant.leftAt === null,
+    )
+  ) {
+    return null;
+  }
+  const queuedIds =
+    input.queuedMessageIds instanceof Set
+      ? input.queuedMessageIds
+      : input.queuedMessageIds
+        ? new Set(input.queuedMessageIds)
+        : null;
+  const lastTurnMessage = input.messages.findLast(
+    (message) =>
+      message.role === "user" &&
+      !isTurnAside(message) &&
+      message.requestOutcome !== "cancelled" &&
+      !(queuedIds?.has(message.id) ?? false),
   );
+  if (!lastTurnMessage || isAgentOrigin(lastTurnMessage) || lastTurnMessage.notSent === true) {
+    return null;
+  }
+  return lastTurnMessage.id;
 }
 
 export function shouldOfferFailedTurnRetry(input: {

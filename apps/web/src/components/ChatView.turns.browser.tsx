@@ -2057,4 +2057,172 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
       await mounted.cleanup();
     }
   });
+
+  it("shows a Retry button on the last sent message after stopping a thread and dispatches thread.turn.retry", async () => {
+    const stoppedTurnId = "turn-stop-retry" as TurnId;
+    const earlierUserId = MessageId.make("msg-user-earlier");
+    const lastUserId = MessageId.make("msg-user-stopped-last");
+    const snapshot = createSnapshotForTargetUser({
+      targetMessageId: earlierUserId,
+      targetText: "Earlier message",
+      sessionStatus: "running",
+      sessionActiveTurnId: stoppedTurnId,
+    });
+
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot: {
+        ...snapshot,
+        threads: snapshot.threads.map((thread) =>
+          thread.id !== THREAD_ID
+            ? thread
+            : {
+                ...thread,
+                messages: [
+                  {
+                    id: earlierUserId,
+                    role: "user",
+                    text: "Check why the test failed",
+                    turnId: null,
+                    streaming: false,
+                    createdAt: isoAt(10),
+                    updatedAt: isoAt(10),
+                  },
+                  {
+                    id: MessageId.make("msg-assistant-earlier"),
+                    role: "assistant",
+                    text: "It is a timer race.",
+                    turnId: "turn-earlier" as TurnId,
+                    streaming: false,
+                    createdAt: isoAt(20),
+                    updatedAt: isoAt(20),
+                  },
+                  {
+                    id: lastUserId,
+                    role: "user",
+                    text: "Fix the timer race and run tests",
+                    turnId: null,
+                    streaming: false,
+                    createdAt: isoAt(30),
+                    updatedAt: isoAt(30),
+                  },
+                  {
+                    id: MessageId.make("msg-assistant-stopped"),
+                    role: "assistant",
+                    text: "Working on the timer race...",
+                    turnId: stoppedTurnId,
+                    streaming: true,
+                    createdAt: isoAt(32),
+                    updatedAt: isoAt(35),
+                  },
+                ],
+                latestTurn: {
+                  turnId: stoppedTurnId,
+                  state: "running",
+                  requestedAt: isoAt(30),
+                  startedAt: isoAt(31),
+                  completedAt: null,
+                  assistantMessageId: MessageId.make("msg-assistant-stopped"),
+                },
+              },
+        ),
+      },
+      resolveRpc: (body) => {
+        if (body._tag !== ORCHESTRATION_WS_METHODS.dispatchCommand) {
+          return undefined;
+        }
+        if (body.type === "thread.turn.interrupt") {
+          fixture.snapshot = {
+            ...fixture.snapshot,
+            snapshotSequence: fixture.snapshot.snapshotSequence + 1,
+            threads: fixture.snapshot.threads.map((thread) =>
+              thread.id !== THREAD_ID
+                ? thread
+                : {
+                    ...thread,
+                    latestTurn: {
+                      turnId: stoppedTurnId,
+                      state: "interrupted",
+                      requestedAt: isoAt(30),
+                      startedAt: isoAt(31),
+                      completedAt: isoAt(40),
+                      assistantMessageId: MessageId.make("msg-assistant-stopped"),
+                    },
+                    session: thread.session
+                      ? {
+                          ...thread.session,
+                          status: "ready",
+                          activeTurnId: null,
+                          lastError: null,
+                          updatedAt: isoAt(40),
+                        }
+                      : null,
+                  },
+            ),
+          };
+          queueMicrotask(() => sendShellThreadUpsert(THREAD_ID));
+          return { sequence: fixture.snapshot.snapshotSequence };
+        }
+        if (body.type === "thread.turn.retry") {
+          fixture.snapshot = {
+            ...fixture.snapshot,
+            snapshotSequence: fixture.snapshot.snapshotSequence + 1,
+            threads: fixture.snapshot.threads.map((thread) =>
+              thread.id !== THREAD_ID
+                ? thread
+                : {
+                    ...thread,
+                    session: thread.session
+                      ? {
+                          ...thread.session,
+                          status: "starting",
+                          activeTurnId: null,
+                          lastError: null,
+                          updatedAt: isoAt(45),
+                        }
+                      : null,
+                  },
+            ),
+          };
+          queueMicrotask(() => sendShellThreadUpsert(THREAD_ID));
+          return { sequence: fixture.snapshot.snapshotSequence };
+        }
+        return undefined;
+      },
+    });
+
+    try {
+      // No Retry button while the turn is running.
+      expect(document.querySelector('button[aria-label="Retry this message"]')).toBeNull();
+
+      await page.getByLabelText("Stop generation").click({ timeout: 5_000 });
+
+      await vi.waitFor(() => {
+        const retryButtons = document.querySelectorAll<HTMLButtonElement>(
+          'button[aria-label="Retry this message"]',
+        );
+        expect(retryButtons).toHaveLength(1);
+        expect(retryButtons[0]?.closest(`[data-message-id="${lastUserId}"]`)).not.toBeNull();
+      });
+
+      await page.getByRole("button", { name: "Retry this message" }).click({ timeout: 5_000 });
+
+      await vi.waitFor(() => {
+        expect(
+          wsRequests.find(
+            (request) =>
+              request._tag === ORCHESTRATION_WS_METHODS.dispatchCommand &&
+              request.type === "thread.turn.retry",
+          ),
+        ).toMatchObject({ threadId: THREAD_ID });
+      });
+
+      // Once retrying starts, the button disappears.
+      await vi.waitFor(() => {
+        expect(document.querySelector('button[aria-label="Retry this message"]')).toBeNull();
+      });
+    } finally {
+      await mounted.cleanup();
+    }
+  });
 });

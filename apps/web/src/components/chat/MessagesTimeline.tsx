@@ -3055,7 +3055,8 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
  */
 function SecretAnswerTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" }> }) {
   const ctx = use(TimelineRowCtx);
-  return (
+  const canRetryFailedTurn = ctx.failedTurnRetry?.messageId === row.message.id;
+  const answer = (
     <SecretAnswerRow
       messageId={row.message.id}
       messageText={row.message.text}
@@ -3063,6 +3064,15 @@ function SecretAnswerTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "m
       threadId={ctx.activeThreadId}
       timestampFormat={ctx.timestampFormat}
     />
+  );
+  if (!canRetryFailedTurn) {
+    return answer;
+  }
+  return (
+    <div className="flex items-center justify-end gap-2">
+      <RetryUserMessageButton />
+      {answer}
+    </div>
   );
 }
 
@@ -3073,6 +3083,7 @@ function SecretAnswerTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "m
 function CommandOutputTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" }> }) {
   const ctx = use(TimelineRowCtx);
   const canRevertAgentWork = typeof row.revertTurnCount === "number";
+  const canRetryFailedTurn = ctx.failedTurnRetry?.messageId === row.message.id;
   return (
     <div className="flex flex-col items-end">
       <div className="flex w-full justify-end">
@@ -3097,6 +3108,7 @@ function CommandOutputTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "
                   />
                   {canRevertAgentWork && <RevertUserMessageButton messageId={row.message.id} />}
                 </div>
+                {canRetryFailedTurn && <RetryUserMessageButton />}
                 <p className={USER_MESSAGE_TIME_CLASS}>
                   {formatTimestamp(row.message.createdAt, ctx.timestampFormat)}
                 </p>
@@ -3320,7 +3332,6 @@ function UserMessageTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "me
             footer={
               <>
                 <div className="flex items-center gap-1.5">
-                  {canRetryFailedTurn && <RetryUserMessageButton />}
                   <div className={USER_MESSAGE_ACTIONS_CLASS}>
                     {displayedUserMessage.copyText && (
                       <MessageCopyButton
@@ -3333,6 +3344,7 @@ function UserMessageTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "me
                     )}
                     {canRevertAgentWork && <RevertUserMessageButton messageId={row.message.id} />}
                   </div>
+                  {canRetryFailedTurn && <RetryUserMessageButton />}
                 </div>
                 <p className={USER_MESSAGE_TIME_CLASS}>
                   <MessageTriggerLabel
@@ -4044,8 +4056,8 @@ function RetryUserMessageButton() {
     <Button
       type="button"
       size="xs"
-      // Shown at rest under a failed message, so it is solid; the hover-only
-      // actions beside it are plain.
+      // Shown at rest under a failed or stopped message, so it is solid; the
+      // hover-only actions beside it are plain.
       variant="outline"
       disabled={retry.isRetrying || activity.isWorking}
       onClick={retry.onRetry}

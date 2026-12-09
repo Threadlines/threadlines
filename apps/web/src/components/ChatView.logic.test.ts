@@ -704,17 +704,149 @@ describe("deriveFailedTurnRetryMessageId", () => {
     ).toBe(userMessage.id);
   });
 
-  it("targets a session failure, and nothing when the turn recorded none", () => {
+  it("targets a session failure, a stopped turn, and nothing when the turn completed", () => {
     expect(
       deriveFailedTurnRetryMessageId({
         messages: [userMessage],
         sessionLastError: "Provider process exited",
       }),
     ).toBe(userMessage.id);
+    for (const orchestrationStatus of ["interrupted", "ready", "stopped"] as const) {
+      expect(
+        deriveFailedTurnRetryMessageId({
+          messages: [userMessage, { id: MessageId.make("message-partial"), role: "assistant" }],
+          sessionLastError: null,
+          latestTurnState: "interrupted",
+          orchestrationStatus,
+          hasSession: true,
+        }),
+      ).toBe(userMessage.id);
+    }
+    expect(
+      deriveFailedTurnRetryMessageId({
+        messages: [userMessage],
+        sessionLastError: null,
+        latestTurnState: null,
+        orchestrationStatus: "interrupted",
+        hasSession: true,
+      }),
+    ).toBe(userMessage.id);
+    // A completed turn gets no Retry even if session status stayed interrupted (e.g. after revert).
     expect(
       deriveFailedTurnRetryMessageId({
         messages: [userMessage, { id: MessageId.make("message-success"), role: "assistant" }],
         sessionLastError: null,
+        latestTurnState: "completed",
+        orchestrationStatus: "interrupted",
+        hasSession: true,
+      }),
+    ).toBeNull();
+    // Stopping a provider-initiated turn (check-back / background wake-up) never puts Retry on an earlier user message.
+    expect(
+      deriveFailedTurnRetryMessageId({
+        messages: [userMessage, { id: MessageId.make("message-success"), role: "assistant" }],
+        sessionLastError: null,
+        latestTurnState: "interrupted",
+        latestTurnProviderInitiated: true,
+        orchestrationStatus: "ready",
+        hasSession: true,
+      }),
+    ).toBeNull();
+    expect(
+      deriveFailedTurnRetryMessageId({
+        messages: [userMessage],
+        sessionLastError: null,
+        latestTurnState: "interrupted",
+        hasSession: false,
+      }),
+    ).toBeNull();
+    expect(
+      deriveFailedTurnRetryMessageId({
+        messages: [userMessage, { id: MessageId.make("message-success"), role: "assistant" }],
+        sessionLastError: null,
+      }),
+    ).toBeNull();
+  });
+
+  it("ignores queued or cancelled messages and never jumps past an agent-origin or unsent turn", () => {
+    const queuedId = MessageId.make("message-queued");
+    expect(
+      deriveFailedTurnRetryMessageId({
+        messages: [
+          userMessage,
+          { id: queuedId, role: "user" },
+          {
+            id: MessageId.make("message-cancelled-report"),
+            role: "user",
+            fromThread: {
+              threadId: ThreadId.make("thread-child"),
+              requestId: "req-1" as never,
+              kind: "report",
+            },
+            requestOutcome: "cancelled",
+          },
+        ],
+        queuedMessageIds: [queuedId],
+        sessionLastError: null,
+        latestTurnState: "interrupted",
+        hasSession: true,
+      }),
+    ).toBe(userMessage.id);
+
+    // If an agent hand-off was the stopped turn, do not place Retry on an earlier user bubble.
+    expect(
+      deriveFailedTurnRetryMessageId({
+        messages: [
+          userMessage,
+          {
+            id: MessageId.make("message-handoff"),
+            role: "user",
+            fromAgent: { participantId: null },
+          },
+        ],
+        sessionLastError: null,
+        latestTurnState: "interrupted",
+        hasSession: true,
+      }),
+    ).toBeNull();
+
+    // A message marked notSent cannot be retried by the server.
+    expect(
+      deriveFailedTurnRetryMessageId({
+        messages: [
+          userMessage,
+          {
+            id: MessageId.make("message-not-sent"),
+            role: "user",
+            notSent: true,
+          },
+        ],
+        sessionLastError: null,
+        latestTurnState: "interrupted",
+        hasSession: true,
+      }),
+    ).toBeNull();
+
+    // A room participant who already left cannot retry the turn.
+    expect(
+      deriveFailedTurnRetryMessageId({
+        messages: [userMessage],
+        sessionLastError: null,
+        latestTurnState: "interrupted",
+        hasSession: true,
+        sessionParticipantId: "participant-gone" as never,
+        participants: [
+          {
+            id: "participant-gone" as never,
+            handle: "Astra",
+            modelSelection: {
+              instanceId: ProviderInstanceId.make("codex"),
+              model: "gpt-6.2-astra",
+            },
+            joinedAt: "2026-01-01T00:00:00.000Z",
+            leftAt: "2026-01-01T00:05:00.000Z",
+          },
+        ],
       }),
     ).toBeNull();
   });
