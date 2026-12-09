@@ -9,6 +9,7 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 
 import { ServerConfig } from "../config.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
@@ -496,7 +497,7 @@ describe("DeviceService auto-shutdown", () => {
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
-  it.live("protects open viewers and active turns, then reaps once both are gone", () =>
+  it.effect("protects open viewers and active turns, then reaps once both are gone", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const base = yield* fs.makeTempDirectoryScoped({ prefix: "tl-device-reap-" });
@@ -508,7 +509,7 @@ describe("DeviceService auto-shutdown", () => {
       );
       yield* Effect.scoped(
         Effect.gen(function* () {
-          const service = yield* DeviceService.makeWithOptions({ idleShutdownMs: 40 });
+          const service = yield* DeviceService.makeWithOptions({ idleShutdownMs: 1_000 });
           yield* service.open({ threadId, deviceId: "SIM-1", platform: "ios" }, "agent");
 
           // Two viewers open: stays alive past idle threshold even when no turn is running.
@@ -518,14 +519,14 @@ describe("DeviceService auto-shutdown", () => {
               const viewer2 = yield* Effect.scoped(
                 Effect.gen(function* () {
                   yield* service.acquireChannel("SIM-1");
-                  yield* Effect.sleep("60 millis");
+                  yield* TestClock.adjust("2 seconds");
                   yield* service.reapIdleBootedDevices(() => Effect.succeed(false));
                   expect(shutdowns).toEqual([]);
                 }),
               );
               void viewer2;
               // First viewer still watching after second disconnected.
-              yield* Effect.sleep("60 millis");
+              yield* TestClock.adjust("2 seconds");
               yield* service.reapIdleBootedDevices(() => Effect.succeed(false));
               expect(shutdowns).toEqual([]);
             }),
@@ -533,7 +534,7 @@ describe("DeviceService auto-shutdown", () => {
           void viewer1;
 
           // All viewers gone, but claiming thread has an active turn: stays alive.
-          yield* Effect.sleep("60 millis");
+          yield* TestClock.adjust("2 seconds");
           yield* service.reapIdleBootedDevices(() => Effect.succeed(true));
           expect(shutdowns).toEqual([]);
 
@@ -541,7 +542,7 @@ describe("DeviceService auto-shutdown", () => {
           yield* service.touchThreadDevices(threadId);
           yield* service.reapIdleBootedDevices(() => Effect.succeed(false));
           expect(shutdowns).toEqual([]);
-          yield* Effect.sleep("60 millis");
+          yield* TestClock.adjust("2 seconds");
           yield* service.reapIdleBootedDevices(() => Effect.succeed(false));
           expect(shutdowns).toEqual([{ id: "SIM-1", bootInstance: "ios:101:boot-1" }]);
           expect((yield* service.state).sessions).toEqual([]);
@@ -551,7 +552,7 @@ describe("DeviceService auto-shutdown", () => {
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
-  it.live("never shuts down an externally rebooted simulator on boot-instance mismatch", () =>
+  it.effect("never shuts down an externally rebooted simulator on boot-instance mismatch", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const base = yield* fs.makeTempDirectoryScoped({ prefix: "tl-device-mismatch-" });
@@ -568,12 +569,12 @@ describe("DeviceService auto-shutdown", () => {
       );
       yield* Effect.scoped(
         Effect.gen(function* () {
-          const service = yield* DeviceService.makeWithOptions({ idleShutdownMs: 25 });
+          const service = yield* DeviceService.makeWithOptions({ idleShutdownMs: 1_000 });
           yield* service.open({ threadId, deviceId: "SIM-1", platform: "ios" }, "user");
           expect((yield* service.state).bootedByThreadlinesIds).toEqual(["SIM-1"]);
           // Developer shuts down and reboots SIM-1 in Xcode: different bootInstance.
           bootedExternally = true;
-          yield* Effect.sleep("40 millis");
+          yield* TestClock.adjust("2 seconds");
           yield* service.reapIdleBootedDevices(() => Effect.succeed(false));
           expect(shutdowns).toEqual([]);
           expect((yield* service.state).bootedByThreadlinesIds).toEqual([]);
@@ -584,7 +585,7 @@ describe("DeviceService auto-shutdown", () => {
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
-  it.live(
+  it.effect(
     "does not reap when a turn starts while the projection check is in flight, and clears stale pendingReleases on reopen",
     () =>
       Effect.gen(function* () {
@@ -666,7 +667,7 @@ describe("DeviceService auto-shutdown", () => {
 
         yield* Effect.scoped(
           Effect.gen(function* () {
-            const service = yield* DeviceService.makeWithOptions({ idleShutdownMs: 25 });
+            const service = yield* DeviceService.makeWithOptions({ idleShutdownMs: 1_000 });
             yield* service.open({ threadId, deviceId: "SIM-1", platform: "ios" }, "agent");
             // Close fails on daemon, leaving a pending release, then reopen reclaims the session.
             yield* service.close({ threadId, deviceId: "SIM-1" });
@@ -675,7 +676,7 @@ describe("DeviceService auto-shutdown", () => {
             confirmRelease = true;
 
             // Gate the projection check: a turn starts during it and refreshes activity.
-            yield* Effect.sleep("40 millis");
+            yield* TestClock.adjust("2 seconds");
             const checkStarted = yield* Deferred.make<void>();
             const checkGate = yield* Deferred.make<void>();
             const sweeping = yield* service
@@ -702,7 +703,7 @@ describe("DeviceService auto-shutdown", () => {
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
-  it.live("waits for unconfirmed pending agent releases before auto-shutting down", () =>
+  it.effect("waits for unconfirmed pending agent releases before auto-shutting down", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const base = yield* fs.makeTempDirectoryScoped({ prefix: "tl-device-pending-reap-" });
@@ -777,9 +778,9 @@ describe("DeviceService auto-shutdown", () => {
 
       yield* Effect.scoped(
         Effect.gen(function* () {
-          const service = yield* DeviceService.makeWithOptions({ idleShutdownMs: 25 });
+          const service = yield* DeviceService.makeWithOptions({ idleShutdownMs: 1_000 });
           yield* service.open({ threadId, deviceId: "SIM-1", platform: "ios" }, "agent");
-          yield* Effect.sleep("40 millis");
+          yield* TestClock.adjust("2 seconds");
           // Daemon refuses session close: reaper must not power off SIM-1 yet.
           yield* service.reapIdleBootedDevices(() => Effect.succeed(false));
           expect(shutdowns).toEqual([]);
@@ -794,7 +795,7 @@ describe("DeviceService auto-shutdown", () => {
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
-  it.live(
+  it.effect(
     "waits for an in-flight shutdown before reopening and refuses channels while shutting down",
     () =>
       Effect.gen(function* () {
@@ -812,9 +813,9 @@ describe("DeviceService auto-shutdown", () => {
         );
         yield* Effect.scoped(
           Effect.gen(function* () {
-            const service = yield* DeviceService.makeWithOptions({ idleShutdownMs: 25 });
+            const service = yield* DeviceService.makeWithOptions({ idleShutdownMs: 1_000 });
             yield* service.open({ threadId, deviceId: "SIM-1", platform: "ios" }, "user");
-            yield* Effect.sleep("40 millis");
+            yield* TestClock.adjust("2 seconds");
 
             const reaping = yield* service
               .reapIdleBootedDevices(() => Effect.succeed(false))
@@ -831,7 +832,7 @@ describe("DeviceService auto-shutdown", () => {
             const reopening = yield* service
               .open({ threadId, deviceId: "SIM-1", platform: "ios" }, "user")
               .pipe(Effect.forkScoped);
-            yield* Effect.sleep("20 millis");
+            yield* Effect.yieldNow;
             expect((yield* service.state).sessions).toEqual([]);
 
             yield* Deferred.succeed(shutdownGate.gate, undefined);
@@ -1017,7 +1018,7 @@ describe("DeviceService boot and agent activity", () => {
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
-  it.live(
+  it.effect(
     "tracks launcher activity, renews leases on heartbeat, marks screenshots, and refreshes tokens across restart",
     () =>
       Effect.gen(function* () {
@@ -1033,8 +1034,8 @@ describe("DeviceService boot and agent activity", () => {
         yield* Effect.scoped(
           Effect.gen(function* () {
             const service = yield* DeviceService.makeWithOptions({
-              agentActivityLeaseMs: 80,
-              agentActivityRecentMs: 50,
+              agentActivityLeaseMs: 800,
+              agentActivityRecentMs: 500,
             });
             yield* service.bindActivityPort(41234);
             const opened = yield* service.agentOpen({
@@ -1073,7 +1074,7 @@ describe("DeviceService boot and agent activity", () => {
               label: "opening app",
               phase: "running",
             });
-            yield* Effect.sleep("50 millis");
+            yield* TestClock.adjust("500 millis");
             expect(
               yield* service.reportAgentActivity(cfg.token, {
                 phase: "heartbeat",
@@ -1081,8 +1082,8 @@ describe("DeviceService boot and agent activity", () => {
                 runId: "r1",
               }),
             ).toBe(true);
-            yield* Effect.sleep("50 millis");
-            // Still running after 100ms (> 80ms lease) because heartbeat renewed it, without bumping sequence.
+            yield* TestClock.adjust("500 millis");
+            // Still running after 1000ms (> 800ms lease) because heartbeat renewed it, without bumping sequence.
             expect((yield* service.state).agentActivity?.[0]).toMatchObject({
               phase: "running",
               sequence: seq1,
@@ -1099,7 +1100,7 @@ describe("DeviceService boot and agent activity", () => {
               label: "opening app",
               phase: "recent",
             });
-            yield* Effect.sleep("80 millis");
+            yield* TestClock.adjust("600 millis");
             expect((yield* service.state).agentActivity).toEqual([]);
 
             // agentScreenshot reports "taking screenshot" and settles to recent.
