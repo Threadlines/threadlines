@@ -100,6 +100,7 @@ describe("settings places", () => {
       "ClaudeSuggestionsRow",
       "CodexSuggestionsRow",
       "AntigravitySuggestionsRow",
+      "OpenCodeSuggestionsRow",
     ]);
     const panelSources = sources.filter(
       ({ file }) =>

@@ -728,7 +728,8 @@ const TurnProposedCompletedPayload = Schema.Struct({
 export type TurnProposedCompletedPayload = typeof TurnProposedCompletedPayload.Type;
 
 const TurnPromptSuggestionUpdatedPayload = Schema.Struct({
-  suggestion: TrimmedNonEmptyStringSchema,
+  /** Non-empty suggested next user prompt, or `null` to withdraw an earlier suggestion for the turn. */
+  suggestion: Schema.Union([TrimmedNonEmptyStringSchema, Schema.Null]),
 });
 export type TurnPromptSuggestionUpdatedPayload = typeof TurnPromptSuggestionUpdatedPayload.Type;
 

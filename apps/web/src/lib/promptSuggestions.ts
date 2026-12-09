@@ -61,7 +61,11 @@ export function deriveLatestPromptSuggestion(
       continue;
     }
 
-    const suggestion = asTrimmedString(asRecord(activity.payload)?.suggestion);
+    const payload = asRecord(activity.payload);
+    if (payload?.suggestion === null) {
+      return null;
+    }
+    const suggestion = asTrimmedString(payload?.suggestion);
     if (suggestion) {
       return { id: activity.id, text: formatPromptSuggestionText(suggestion) };
     }

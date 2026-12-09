@@ -103,6 +103,8 @@ export interface PlaceSignals {
   readonly codexEnabled: boolean;
   /** At least one Antigravity instance is turned on. */
   readonly antigravityEnabled: boolean;
+  /** At least one OpenCode instance is turned on. */
+  readonly opencodeEnabled: boolean;
 }
 
 /**
@@ -174,10 +176,12 @@ const SHOWN_WHEN: Partial<Record<SettingsPlaceSearchId, (signals: PlaceSignals) 
   "computer.alwaysAllowed": (s) => s.computerControl,
   "computer.blocked": (s) => s.computerControl,
   // Providers › Suggestions: only providers the user currently has turned on.
-  "providers.suggestions": (s) => s.claudeEnabled || s.codexEnabled || s.antigravityEnabled,
+  "providers.suggestions": (s) =>
+    s.claudeEnabled || s.codexEnabled || s.antigravityEnabled || s.opencodeEnabled,
   "providers.claudeSuggestions": (s) => s.claudeEnabled,
   "providers.codexSuggestions": (s) => s.codexEnabled,
   "providers.antigravitySuggestions": (s) => s.antigravityEnabled,
+  "providers.opencodeSuggestions": (s) => s.opencodeEnabled,
 };
 
 /**
@@ -207,6 +211,7 @@ const STATIC_SIGNALS: PlaceSignals = {
   claudeEnabled: true,
   codexEnabled: true,
   antigravityEnabled: true,
+  opencodeEnabled: true,
 };
 
 const PlaceSignalsContext = createContext<PlaceSignals | null>(null);
@@ -261,13 +266,15 @@ function useEnabledSuggestionProviders() {
     let claudeEnabled = false;
     let codexEnabled = false;
     let antigravityEnabled = false;
+    let opencodeEnabled = false;
     for (const row of rows) {
       if (!isProviderRowEnabled(row)) continue;
       if (row.driver === "claudeAgent") claudeEnabled = true;
       else if (row.driver === "codex") codexEnabled = true;
       else if (row.driver === "antigravity") antigravityEnabled = true;
+      else if (row.driver === "opencode") opencodeEnabled = true;
     }
-    return { claudeEnabled, codexEnabled, antigravityEnabled };
+    return { claudeEnabled, codexEnabled, antigravityEnabled, opencodeEnabled };
   }, [providerInstances, providers]);
 }
 
@@ -314,7 +321,8 @@ function usePlaceSignals(phone: boolean, host: SettingsSearchHost): PlaceSignals
   const alertsSupport = pushAlertsSupport();
   const alertsShown = alertsSupport !== "unsupported" && alertComputers > 0;
   const canSetBackground = background !== null && canSetDesktopBackgroundOptions();
-  const { claudeEnabled, codexEnabled, antigravityEnabled } = useEnabledSuggestionProviders();
+  const { claudeEnabled, codexEnabled, antigravityEnabled, opencodeEnabled } =
+    useEnabledSuggestionProviders();
   return useMemo(
     () => ({
       phone,
@@ -342,6 +350,7 @@ function usePlaceSignals(phone: boolean, host: SettingsSearchHost): PlaceSignals
       claudeEnabled,
       codexEnabled,
       antigravityEnabled,
+      opencodeEnabled,
     }),
     [
       alertsEnabled,
@@ -360,6 +369,7 @@ function usePlaceSignals(phone: boolean, host: SettingsSearchHost): PlaceSignals
       desktopReach,
       devices,
       dictation,
+      opencodeEnabled,
       outsideAgents,
       phone,
       projectContext,

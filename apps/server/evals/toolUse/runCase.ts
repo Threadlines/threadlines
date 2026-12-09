@@ -56,6 +56,7 @@ export const EVAL_SERVER_SETTINGS = {
   claudeSuggestions: false,
   codexSuggestions: false,
   antigravitySuggestions: false,
+  opencodeSuggestions: false,
   enableAgentPages: false,
   enableCommandRequests: false,
 } as const;

@@ -11133,12 +11133,13 @@ describe("ProviderSettingsPanel suggestions", () => {
     await __resetLocalApiForTests();
   });
 
-  it("places suggestion switches in Claude, Codex, and Antigravity Configuration tabs and opens them on place arrival", async () => {
+  it("places suggestion switches in Claude, Codex, Antigravity, and OpenCode Configuration tabs", async () => {
     const updateSettings = vi.fn(async (patch: Record<string, unknown>) => ({
       ...DEFAULT_SERVER_SETTINGS,
       providers: {
         ...DEFAULT_SERVER_SETTINGS.providers,
         antigravity: { ...DEFAULT_SERVER_SETTINGS.providers.antigravity, enabled: true },
+        opencode: { ...DEFAULT_SERVER_SETTINGS.providers.opencode, enabled: true },
       },
       ...patch,
     }));
@@ -11161,6 +11162,7 @@ describe("ProviderSettingsPanel suggestions", () => {
         providers: {
           ...baseConfig.settings.providers,
           antigravity: { ...baseConfig.settings.providers.antigravity, enabled: true },
+          opencode: { ...baseConfig.settings.providers.opencode, enabled: true },
         },
       },
     });
@@ -11180,6 +11182,9 @@ describe("ProviderSettingsPanel suggestions", () => {
       .not.toBeInTheDocument();
     await expect
       .element(page.getByRole("switch", { name: "Antigravity suggestions" }))
+      .not.toBeInTheDocument();
+    await expect
+      .element(page.getByRole("switch", { name: "OpenCode suggestions" }))
       .not.toBeInTheDocument();
 
     // Expanding Claude -> Configuration exposes the Claude suggestions switch.
@@ -11207,10 +11212,35 @@ describe("ProviderSettingsPanel suggestions", () => {
     await vi.waitFor(() =>
       expect(updateSettings).toHaveBeenCalledWith({ antigravitySuggestions: false }),
     );
+    await page.getByLabelText("Toggle Antigravity details").click();
+
+    // Expanding OpenCode -> Configuration exposes the OpenCode suggestions switch.
+    await openProviderDetails("OpenCode");
+    await page.getByRole("button", { name: "Configuration" }).click();
+
+    const opencodeSwitch = page.getByRole("switch", {
+      name: "OpenCode suggestions",
+    });
+    await expect.element(opencodeSwitch).toBeInTheDocument();
+    await expect.element(opencodeSwitch).toBeChecked();
+    await opencodeSwitch.click();
+    await vi.waitFor(() =>
+      expect(updateSettings).toHaveBeenCalledWith({ opencodeSuggestions: false }),
+    );
   });
 
   it("auto-opens a provider row to Configuration when arriving via a suggestion place link", async () => {
-    setServerConfigSnapshot(createBaseServerConfig());
+    const baseConfig = createBaseServerConfig();
+    setServerConfigSnapshot({
+      ...baseConfig,
+      settings: {
+        ...baseConfig.settings,
+        providers: {
+          ...baseConfig.settings.providers,
+          opencode: { ...baseConfig.settings.providers.opencode, enabled: true },
+        },
+      },
+    });
 
     await renderWithTestRouter(
       <TestAppProviders>
@@ -11222,6 +11252,17 @@ describe("ProviderSettingsPanel suggestions", () => {
     const codexSwitch = page.getByRole("switch", { name: "Codex suggestions" });
     await expect.element(codexSwitch).toBeInTheDocument();
     await expect.element(codexSwitch).toBeChecked();
+
+    await renderWithTestRouter(
+      <TestAppProviders>
+        <ProviderSettingsPanel />
+      </TestAppProviders>,
+      "/#place=providers.opencodeSuggestions&n=2",
+    );
+
+    const opencodeSwitch = page.getByRole("switch", { name: "OpenCode suggestions" });
+    await expect.element(opencodeSwitch).toBeInTheDocument();
+    await expect.element(opencodeSwitch).toBeChecked();
   });
 });
 

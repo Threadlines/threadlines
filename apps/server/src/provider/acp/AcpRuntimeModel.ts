@@ -7,6 +7,8 @@ import type {
   UsageTokenTotals,
 } from "@threadlines/contracts";
 
+import { sanitizePromptSuggestion } from "../promptSuggestions.ts";
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -133,6 +135,15 @@ export type AcpParsedSessionEvent =
       /** The commands the agent runs on `/<name>`, from ACP `available_commands_update`. */
       readonly _tag: "AvailableCommandsUpdated";
       readonly commands: ReadonlyArray<ServerProviderSlashCommand>;
+    }
+  | {
+      /**
+       * Predicted next user prompts from ACP `prompt_suggestions_update`.
+       * `null` withdraws any current suggestion (empty list or no usable text).
+       */
+      readonly _tag: "PromptSuggestionsUpdated";
+      readonly suggestion: string | null;
+      readonly rawPayload: unknown;
     };
 
 type AcpSessionSetupResponse =
@@ -717,6 +728,73 @@ function sessionInfoStatusMessage(update: { readonly _meta?: unknown }): string 
   return typeof message === "string" && message.trim().length > 0 ? message.trim() : undefined;
 }
 
+function appendSuggestionSegment(
+  current: string,
+  next: string,
+  options?: { readonly separateLeadingPunctuation?: boolean },
+): string {
+  if (current.length === 0) return next;
+  if (next.length === 0) return current;
+  const endsWithWhitespaceOrOpen = /(?:\s|[([{])$/u.test(current);
+  const startsWithWhitespaceOrClose =
+    options?.separateLeadingPunctuation === false
+      ? /^\s/u.test(next)
+      : /^(?:\s|[,.;:!?)\]}])/u.test(next);
+  const needsSpace = !endsWithWhitespaceOrOpen && !startsWithWhitespaceOrClose;
+  return needsSpace ? `${current} ${next}` : `${current}${next}`;
+}
+
+/**
+ * Extracts the highest-ranked usable plain-text suggestion from an ACP
+ * `prompt_suggestions_update` list, or `null` when the list is empty or no
+ * entry can be offered in Threadlines' single-line composer hint.
+ *
+ * Accepts the baseline `text` and `resource_link` content blocks covered by
+ * `clientCapabilities.session.promptSuggestions: {}`, skipping entries that
+ * contain unadvertised block types (`image`, `audio`, `resource`) or carry no
+ * text.
+ */
+export function extractAcpPromptSuggestion(
+  suggestions: ReadonlyArray<EffectAcpSchema.PromptSuggestion>,
+): string | null {
+  for (const entry of suggestions) {
+    let rendered = "";
+    let hasText = false;
+    let supported = true;
+    let previousWasResourceLink = false;
+    for (const block of entry.prompt) {
+      if (block.type === "text") {
+        if (block.text.trim().length > 0) hasText = true;
+        rendered = previousWasResourceLink
+          ? appendSuggestionSegment(rendered, block.text)
+          : `${rendered}${block.text}`;
+        if (block.text.length > 0) {
+          previousWasResourceLink = false;
+        }
+        continue;
+      }
+      if (block.type === "resource_link") {
+        const label = block.name.trim() || block.title?.trim() || block.uri.trim();
+        if (label.length > 0) {
+          rendered = appendSuggestionSegment(rendered, label, {
+            separateLeadingPunctuation: false,
+          });
+          previousWasResourceLink = true;
+        }
+        continue;
+      }
+      supported = false;
+      break;
+    }
+    if (!supported || !hasText) continue;
+    const sanitized = sanitizePromptSuggestion(rendered);
+    if (sanitized !== undefined) {
+      return sanitized;
+    }
+  }
+  return null;
+}
+
 export function parseSessionUpdateEvent(params: EffectAcpSchema.SessionNotification): {
   readonly modeId?: string;
   readonly events: ReadonlyArray<AcpParsedSessionEvent>;
@@ -831,6 +909,14 @@ export function parseSessionUpdateEvent(params: EffectAcpSchema.SessionNotificat
       events.push({
         _tag: "AvailableCommandsUpdated",
         commands: cleanSlashCommands(upd.availableCommands),
+      });
+      break;
+    }
+    case "prompt_suggestions_update": {
+      events.push({
+        _tag: "PromptSuggestionsUpdated",
+        suggestion: extractAcpPromptSuggestion(upd.suggestions),
+        rawPayload: params,
       });
       break;
     }

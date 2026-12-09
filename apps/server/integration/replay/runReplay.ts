@@ -39,6 +39,7 @@ const decodeClaudeSettings = Schema.decodeEffect(ClaudeSettings);
 const REPLAY_SERVER_SETTINGS = {
   codexSuggestions: false,
   antigravitySuggestions: false,
+  opencodeSuggestions: false,
 } as const;
 
 type ProviderMode =

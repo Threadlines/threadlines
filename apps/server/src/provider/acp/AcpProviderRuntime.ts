@@ -69,6 +69,12 @@ export interface AcpProviderRuntimeInput<Settings extends AcpProviderSettings> e
   readonly preloadedMcpServerNames?: ReadonlySet<string>;
   /** Session-scoped loopback MCP elicitation bridge configuration. */
   readonly mcpElicitationBridge?: McpElicitationBridgeConfig;
+  /**
+   * Advertise `clientCapabilities.session.promptSuggestions: {}` during
+   * `initialize` so agents that support ACP `prompt_suggestions_update` may
+   * push predicted follow-up prompts. Only set for interactive chat sessions.
+   */
+  readonly advertisePromptSuggestions?: boolean;
 }
 
 /** What a runtime that meets a sign-in prompt fails with. */
@@ -91,8 +97,19 @@ export const makeAcpProviderRuntime = <Settings extends AcpProviderSettings>(
       runtimeMode,
       preloadedMcpServerNames,
       mcpElicitationBridge,
+      advertisePromptSuggestions,
       ...runtimeOptions
     } = input;
+    const clientCapabilities =
+      advertisePromptSuggestions === true
+        ? {
+            ...descriptor.clientCapabilities,
+            session: {
+              ...descriptor.clientCapabilities?.session,
+              promptSuggestions: {},
+            },
+          }
+        : descriptor.clientCapabilities;
     const launch =
       runtimeMode ||
       (preloadedMcpServerNames && preloadedMcpServerNames.size > 0) ||
@@ -146,9 +163,7 @@ export const makeAcpProviderRuntime = <Settings extends AcpProviderSettings>(
           : {}),
         ...(descriptor.assumeHttpMcp ? { assumeHttpMcp: true } : {}),
         ...(descriptor.skipCloseSessionOnTeardown ? { skipCloseSessionOnTeardown: true } : {}),
-        ...(descriptor.clientCapabilities
-          ? { clientCapabilities: descriptor.clientCapabilities }
-          : {}),
+        ...(clientCapabilities ? { clientCapabilities } : {}),
         ...(descriptor.initializeMeta ? { initializeMeta: descriptor.initializeMeta } : {}),
         ...(descriptor.cancelMeta ? { cancelMeta: descriptor.cancelMeta } : {}),
         ...(descriptor.contextUsage ? { contextUsage: descriptor.contextUsage } : {}),

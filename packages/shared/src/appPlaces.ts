@@ -1903,6 +1903,16 @@ const ROWS = [
     ...editableServerSwitch("antigravitySuggestions"),
   },
   {
+    id: "providers.opencodeSuggestions",
+    kind: "row",
+    parent: "providers.suggestions",
+    title: "OpenCode suggestions",
+    about:
+      "In OpenCode's Configuration tab. After a reply to your message, OpenCode suggests what you might send next using the thread's cached context until a usage limit is reached.",
+    keywords: ["autocomplete", "prompt suggestions", "opencode"],
+    ...editableServerSwitch("opencodeSuggestions"),
+  },
+  {
     id: "threads.continueAfterUsageLimits",
     kind: "row",
     parent: "threads.newThreads",

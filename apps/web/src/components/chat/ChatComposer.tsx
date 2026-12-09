@@ -1981,7 +1981,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const recipientDriverKind = addressedRoomAgent
     ? addressedRoomAgentEntry?.driverKind
     : selectedProvider;
-  // Claude, Codex, and Antigravity suggestions each have a switch in
+  // Claude, Codex, Antigravity, and OpenCode suggestions each have a switch in
   // Settings › Providers on the computer the thread runs on.
   const claudeSuggestionsOn = useEnvironmentServerSetting(environmentId, "claudeSuggestions");
   const codexSuggestionsOn = useEnvironmentServerSetting(environmentId, "codexSuggestions");
@@ -1989,10 +1989,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     environmentId,
     "antigravitySuggestions",
   );
+  const opencodeSuggestionsOn = useEnvironmentServerSetting(environmentId, "opencodeSuggestions");
   const recipientSuggestionsOff =
     (recipientDriverKind === "claudeAgent" && !claudeSuggestionsOn) ||
     (recipientDriverKind === "codex" && !codexSuggestionsOn) ||
-    (recipientDriverKind === "antigravity" && !antigravitySuggestionsOn);
+    (recipientDriverKind === "antigravity" && !antigravitySuggestionsOn) ||
+    (recipientDriverKind === "opencode" && !opencodeSuggestionsOn);
   const promptSuggestion = useMemo(
     () =>
       selectPromptSuggestion({

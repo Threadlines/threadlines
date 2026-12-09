@@ -19,6 +19,7 @@ import {
   type ServerProviderSlashCommand,
   ThreadId,
 } from "@threadlines/contracts";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -35,6 +36,7 @@ import type {
   OpenCodeServerSignal,
 } from "../opencode/OpenCodeServerManager.ts";
 import { makeOpenCodeAdapter } from "./OpenCodeAdapter.ts";
+import { OPENCODE_SUGGESTION_PROMPT } from "./OpenCodePromptSuggestions.ts";
 
 const INSTANCE_ID = ProviderInstanceId.make("opencode");
 const ROOT = "ses_root";
@@ -45,12 +47,22 @@ interface Call {
 }
 
 /** Only what the adapter calls; every call is recorded. */
-function fakeClient(calls: Array<Call>, overrides: Record<string, (input: any) => unknown> = {}) {
+function fakeClient(
+  calls: Array<Call>,
+  overrides: Record<
+    string,
+    (input: any, requestOptions?: { readonly signal?: AbortSignal }) => unknown
+  > = {},
+) {
   const call =
-    (method: string, result: (input: any) => unknown = () => undefined) =>
-    async (input: unknown) => {
+    (
+      method: string,
+      result: (input: any, requestOptions?: { readonly signal?: AbortSignal }) => unknown = () =>
+        undefined,
+    ) =>
+    async (input: unknown, requestOptions?: { readonly signal?: AbortSignal }) => {
       calls.push({ method, input });
-      return (overrides[method] ?? result)(input);
+      return (overrides[method] ?? result)(input, requestOptions);
     };
   return {
     agent: {
@@ -94,6 +106,11 @@ function fakeClient(calls: Array<Call>, overrides: Record<string, (input: any) =
       get: call("session.get", () => ({ id: ROOT })),
       update: call("session.update"),
       prompt: call("session.prompt", (input) => ({ id: input.id })),
+      generate: call("session.generate", () => ({
+        text: "",
+        tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+        cost: 0,
+      })),
       command: call("session.command"),
       interrupt: call("session.interrupt", () => ({ interrupted: true })),
       active: call("session.active", () => ({})),
@@ -115,7 +132,10 @@ function frame(type: string, data: Record<string, unknown>) {
 }
 
 const harnessWith = (
-  overrides: Record<string, (input: any) => unknown> = {},
+  overrides: Record<
+    string,
+    (input: any, requestOptions?: { readonly signal?: AbortSignal }) => unknown
+  > = {},
   options: {
     readonly serverUrl?: string;
     readonly external?: boolean;
@@ -126,12 +146,19 @@ const harnessWith = (
     ) => Effect.Effect<void>;
     readonly onCatalogChanged?: Effect.Effect<void>;
     readonly readUsageLimit?: Effect.Effect<RuntimeUsageLimit | undefined>;
+    readonly promptSuggestions?: {
+      readonly shouldSuggest: (modelSlug: string | undefined) => Effect.Effect<boolean>;
+    };
+    readonly omitSessionGenerate?: boolean;
   } = {},
 ) =>
   Effect.gen(function* () {
     const calls: Array<Call> = [];
     const signals = yield* PubSub.unbounded<OpenCodeServerSignal>();
     const client = fakeClient(calls, overrides);
+    if (options.omitSessionGenerate) {
+      delete (client.session as unknown as Record<string, unknown>).generate;
+    }
     const active = {
       generation: 1,
       server: {
@@ -166,10 +193,15 @@ const harnessWith = (
       ...(options.onSessionCommands ? { onSessionCommands: options.onSessionCommands } : {}),
       ...(options.onCatalogChanged ? { onCatalogChanged: options.onCatalogChanged } : {}),
       ...(options.readUsageLimit ? { readUsageLimit: options.readUsageLimit } : {}),
+      ...(options.promptSuggestions ? { promptSuggestions: options.promptSuggestions } : {}),
     });
     const events = yield* Queue.unbounded<ProviderRuntimeEvent>();
+    const allEvents: Array<ProviderRuntimeEvent> = [];
     yield* adapter.streamEvents.pipe(
-      Stream.runForEach((event) => Queue.offer(events, event)),
+      Stream.runForEach((event) => {
+        allEvents.push(event);
+        return Queue.offer(events, event);
+      }),
       Effect.forkScoped,
     );
     // Let the adapter's signal loop subscribe before anything is published.
@@ -194,7 +226,7 @@ const harnessWith = (
 
     const threadId = ThreadId.make("thread-1");
     const cwd = realpathSync(mkdtempSync(join(tmpdir(), "opencode-adapter-")));
-    return { adapter, calls, signals, events, send, next, drain, threadId, cwd };
+    return { adapter, calls, signals, events, allEvents, send, next, drain, threadId, cwd };
   });
 const harness = harnessWith();
 
@@ -1833,6 +1865,270 @@ describe("OpenCodeAdapter", () => {
           .pipe(Effect.result);
         expect(moved._tag).toBe("Failure");
         expect(calls.some((call) => call.method === "session.move")).toBe(false);
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.live(
+    "generates prompt suggestions via session.generate after user turns and aborts stale calls",
+    () =>
+      Effect.gen(function* () {
+        let shouldSuggest = true;
+        let blockGenerate = false;
+        let lastAbortSignal: AbortSignal | undefined;
+        let generateStarted = yield* Deferred.make<void>();
+        let releaseBlockedGenerate = yield* Deferred.make<void>();
+        const emptyUsage = {
+          tokens: { input: 100, output: 6, reasoning: 0, cache: { read: 90, write: 0 } },
+          cost: 0.0001,
+        };
+
+        const { adapter, calls, send, next, allEvents, threadId, cwd } = yield* harnessWith(
+          {
+            "session.generate": async (_input, requestOptions) => {
+              lastAbortSignal = requestOptions?.signal;
+              if (blockGenerate) {
+                await Effect.runPromise(Deferred.succeed(generateStarted, undefined));
+                await Effect.runPromise(Deferred.await(releaseBlockedGenerate));
+                return { text: "Stale suggestion that must drop", ...emptyUsage };
+              }
+              return { text: '  "Run the test suite."  ', ...emptyUsage };
+            },
+          },
+          {
+            promptSuggestions: {
+              shouldSuggest: () => Effect.sync(() => shouldSuggest),
+            },
+          },
+        );
+
+        yield* adapter.startSession({
+          threadId,
+          cwd,
+          runtimeMode: "full-access",
+        });
+
+        // 1. User-facing turn completes -> calls session.generate and emits sanitized suggestion.
+        const firstTurn = yield* adapter.sendTurn({
+          threadId,
+          input: "Fix the sidebar layout",
+          suggestNextMessage: true,
+        });
+        yield* send("session.execution.started", { sessionID: ROOT });
+        yield* send("session.inbox.delivered", { sessionID: ROOT, inboxID: firstTurn.turnId });
+        yield* send("session.execution.succeeded", { sessionID: ROOT });
+
+        const suggestionEvent = yield* next(
+          (event) =>
+            event.type === "turn.prompt-suggestion.updated" && event.turnId === firstTurn.turnId,
+        );
+        expect(suggestionEvent.type).toBe("turn.prompt-suggestion.updated");
+        if (suggestionEvent.type === "turn.prompt-suggestion.updated") {
+          expect(suggestionEvent.payload.suggestion).toBe("Run the test suite.");
+        }
+        const generateCalls = calls.filter((call) => call.method === "session.generate");
+        expect(generateCalls).toHaveLength(1);
+        expect(generateCalls[0]?.input).toEqual({
+          sessionID: ROOT,
+          prompt: OPENCODE_SUGGESTION_PROMPT,
+        });
+
+        // 2. Non-user turn (suggestNextMessage omitted) -> zero extra session.generate calls.
+        const secondTurn = yield* adapter.sendTurn({
+          threadId,
+          input: "Automated check",
+        });
+        yield* send("session.execution.started", { sessionID: ROOT });
+        yield* send("session.inbox.delivered", { sessionID: ROOT, inboxID: secondTurn.turnId });
+        yield* send("session.execution.succeeded", { sessionID: ROOT });
+        yield* next(
+          (event) => event.type === "turn.completed" && event.turnId === secondTurn.turnId,
+        );
+        yield* Effect.sleep(Duration.millis(20));
+        expect(calls.filter((call) => call.method === "session.generate")).toHaveLength(1);
+
+        // 3. Failed turn -> zero extra session.generate calls.
+        const failedTurn = yield* adapter.sendTurn({
+          threadId,
+          input: "Failing turn",
+          suggestNextMessage: true,
+        });
+        yield* send("session.execution.started", { sessionID: ROOT });
+        yield* send("session.inbox.delivered", { sessionID: ROOT, inboxID: failedTurn.turnId });
+        yield* send("session.execution.failed", {
+          sessionID: ROOT,
+          error: { type: "provider", message: "boom" },
+        });
+        yield* next(
+          (event) => event.type === "turn.completed" && event.turnId === failedTurn.turnId,
+        );
+        yield* Effect.sleep(Duration.millis(20));
+        expect(calls.filter((call) => call.method === "session.generate")).toHaveLength(1);
+
+        // 4. Setting disabled -> zero extra session.generate calls.
+        shouldSuggest = false;
+        const disabledTurn = yield* adapter.sendTurn({
+          threadId,
+          input: "While disabled",
+          suggestNextMessage: true,
+        });
+        yield* send("session.execution.started", { sessionID: ROOT });
+        yield* send("session.inbox.delivered", { sessionID: ROOT, inboxID: disabledTurn.turnId });
+        yield* send("session.execution.succeeded", { sessionID: ROOT });
+        yield* next(
+          (event) => event.type === "turn.completed" && event.turnId === disabledTurn.turnId,
+        );
+        yield* Effect.sleep(Duration.millis(20));
+        expect(calls.filter((call) => call.method === "session.generate")).toHaveLength(1);
+        shouldSuggest = true;
+
+        // 5. Starting a new turn aborts an in-flight session.generate and drops its stale result.
+        blockGenerate = true;
+        const thirdTurn = yield* adapter.sendTurn({
+          threadId,
+          input: "Check lint",
+          suggestNextMessage: true,
+        });
+        yield* send("session.execution.started", { sessionID: ROOT });
+        yield* send("session.inbox.delivered", { sessionID: ROOT, inboxID: thirdTurn.turnId });
+        yield* send("session.execution.succeeded", { sessionID: ROOT });
+        yield* Deferred.await(generateStarted).pipe(Effect.timeout("5 seconds"));
+        const abortedSignal = lastAbortSignal;
+        blockGenerate = false;
+
+        const fourthTurn = yield* adapter.sendTurn({
+          threadId,
+          input: "Ship it",
+          suggestNextMessage: true,
+        });
+        expect(abortedSignal?.aborted).toBe(true);
+        yield* Deferred.succeed(releaseBlockedGenerate, undefined);
+        yield* send("session.execution.started", { sessionID: ROOT });
+        yield* send("session.inbox.delivered", { sessionID: ROOT, inboxID: fourthTurn.turnId });
+        yield* send("session.execution.succeeded", { sessionID: ROOT });
+
+        const fourthSuggestion = yield* next(
+          (event) =>
+            event.type === "turn.prompt-suggestion.updated" && event.turnId === fourthTurn.turnId,
+        );
+        expect(fourthSuggestion.type).toBe("turn.prompt-suggestion.updated");
+        yield* Effect.sleep(Duration.millis(25));
+        expect(
+          allEvents.some(
+            (event) =>
+              event.type === "turn.prompt-suggestion.updated" && event.turnId === thirdTurn.turnId,
+          ),
+        ).toBe(false);
+
+        // 6. A late interrupt for an older turn keeps the active suggestion alive,
+        // while a turn-specific interrupt for the owning completed turn aborts it.
+        generateStarted = yield* Deferred.make<void>();
+        releaseBlockedGenerate = yield* Deferred.make<void>();
+        blockGenerate = true;
+        const fifthTurn = yield* adapter.sendTurn({
+          threadId,
+          input: "Verify docs",
+          suggestNextMessage: true,
+        });
+        yield* send("session.execution.started", { sessionID: ROOT });
+        yield* send("session.inbox.delivered", { sessionID: ROOT, inboxID: fifthTurn.turnId });
+        yield* send("session.execution.succeeded", { sessionID: ROOT });
+        yield* Deferred.await(generateStarted).pipe(Effect.timeout("5 seconds"));
+        const fifthSignal = lastAbortSignal;
+        blockGenerate = false;
+
+        yield* adapter.interruptTurn(threadId, firstTurn.turnId);
+        expect(fifthSignal?.aborted).toBe(false);
+
+        yield* adapter.interruptTurn(threadId, fifthTurn.turnId);
+        expect(fifthSignal?.aborted).toBe(true);
+        yield* Deferred.succeed(releaseBlockedGenerate, undefined);
+        yield* Effect.sleep(Duration.millis(25));
+        expect(
+          allEvents.some(
+            (event) =>
+              event.type === "turn.prompt-suggestion.updated" && event.turnId === fifthTurn.turnId,
+          ),
+        ).toBe(false);
+
+        yield* adapter.stopSession(threadId);
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.live(
+    "skips session.generate when the session suppresses prompt suggestions or the client lacks generate",
+    () =>
+      Effect.gen(function* () {
+        // Suppressed session (promptSuggestions: false) must never call session.generate
+        // even when a message qualifies for suggestNextMessage: true.
+        const suppressed = yield* harnessWith(
+          {
+            "session.generate": () => ({
+              text: "Should never run",
+              tokens: { input: 10, output: 3, reasoning: 0, cache: { read: 0, write: 0 } },
+              cost: 0,
+            }),
+          },
+          {
+            promptSuggestions: { shouldSuggest: () => Effect.succeed(true) },
+          },
+        );
+        yield* suppressed.adapter.startSession({
+          threadId: suppressed.threadId,
+          cwd: suppressed.cwd,
+          runtimeMode: "full-access",
+          promptSuggestions: false,
+        });
+        const suppressedTurn = yield* suppressed.adapter.sendTurn({
+          threadId: suppressed.threadId,
+          input: "Person message on child thread",
+          suggestNextMessage: true,
+        });
+        yield* suppressed.send("session.execution.started", { sessionID: ROOT });
+        yield* suppressed.send("session.inbox.delivered", {
+          sessionID: ROOT,
+          inboxID: suppressedTurn.turnId,
+        });
+        yield* suppressed.send("session.execution.succeeded", {
+          sessionID: ROOT,
+        });
+        yield* suppressed.next(
+          (event) => event.type === "turn.completed" && event.turnId === suppressedTurn.turnId,
+        );
+        yield* Effect.sleep(Duration.millis(25));
+        expect(suppressed.calls.filter((call) => call.method === "session.generate")).toHaveLength(
+          0,
+        );
+        yield* suppressed.adapter.stopSession(suppressed.threadId);
+
+        // Older OpenCode client without session.generate completes cleanly without throwing.
+        const legacy = yield* harnessWith(
+          {},
+          {
+            promptSuggestions: { shouldSuggest: () => Effect.succeed(true) },
+            omitSessionGenerate: true,
+          },
+        );
+        yield* legacy.adapter.startSession({
+          threadId: legacy.threadId,
+          cwd: legacy.cwd,
+          runtimeMode: "full-access",
+        });
+        const legacyTurn = yield* legacy.adapter.sendTurn({
+          threadId: legacy.threadId,
+          input: "Hello",
+          suggestNextMessage: true,
+        });
+        yield* legacy.send("session.execution.started", { sessionID: ROOT });
+        yield* legacy.send("session.inbox.delivered", {
+          sessionID: ROOT,
+          inboxID: legacyTurn.turnId,
+        });
+        yield* legacy.send("session.execution.succeeded", { sessionID: ROOT });
+        const completed = yield* legacy.next(
+          (event) => event.type === "turn.completed" && event.turnId === legacyTurn.turnId,
+        );
+        expect(completed.type).toBe("turn.completed");
+        yield* legacy.adapter.stopSession(legacy.threadId);
       }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 });

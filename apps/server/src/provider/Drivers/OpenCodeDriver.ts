@@ -38,9 +38,14 @@ import { usageResetTimeMs } from "@threadlines/shared/usageLimits";
 
 import { ServerConfig } from "../../config.ts";
 import { expandHomePath } from "../../pathExpansion.ts";
+import { ServerSettingsService } from "../../serverSettings.ts";
 import { makeOpenCodeTextGeneration } from "../../textGeneration/OpenCodeTextGeneration.ts";
 import { ProviderDriverError } from "../Errors.ts";
 import { makeOpenCodeAdapter } from "../Layers/OpenCodeAdapter.ts";
+import {
+  isOpenCodeSuggestionUsageNearLimit,
+  OPENCODE_SUGGESTION_USAGE_CEILING_PERCENT,
+} from "../Layers/OpenCodePromptSuggestions.ts";
 import {
   checkOpenCodeProviderStatus,
   makePendingOpenCodeProvider,
@@ -116,7 +121,8 @@ export type OpenCodeDriverEnv =
   | HttpClient.HttpClient
   | Path.Path
   | ProviderEventLoggers
-  | ServerConfig;
+  | ServerConfig
+  | ServerSettingsService;
 
 const withInstanceIdentity =
   (input: {
@@ -145,6 +151,7 @@ export const OpenCodeDriver: ProviderDriver<OpenCodeSettings, OpenCodeDriverEnv>
   create: ({ instanceId, displayName, accentColor, environment, enabled, config }) =>
     Effect.gen(function* () {
       const serverConfig = yield* ServerConfig;
+      const serverSettings = yield* ServerSettingsService;
       const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       const fileSystem = yield* FileSystem.FileSystem;
       const httpClient = yield* HttpClient.HttpClient;
@@ -335,6 +342,30 @@ export const OpenCodeDriver: ProviderDriver<OpenCodeSettings, OpenCodeDriverEnv>
           }).pipe(Effect.ignoreCause({ log: true })),
         onCatalogChanged: scheduleCatalogRefresh,
         readUsageLimit,
+        // Read before each suggestion, so the switch and the account's usage
+        // count from the next one. Unreadable settings make none.
+        promptSuggestions: {
+          shouldSuggest: (modelSlug) =>
+            Effect.gen(function* () {
+              const on = yield* serverSettings.readStored.pipe(
+                Effect.map((current) => current.opencodeSuggestions),
+                Effect.orElseSucceed(() => false),
+              );
+              if (!on) return false;
+              const current = liveSnapshot ? yield* liveSnapshot.getSnapshot : undefined;
+              const modelName =
+                modelSlug === undefined
+                  ? undefined
+                  : (current?.models.find((candidate) => candidate.slug === modelSlug)?.name ??
+                    modelSlug);
+              return !isOpenCodeSuggestionUsageNearLimit(
+                current?.accountUsage,
+                modelName,
+                yield* Clock.currentTimeMillis,
+                OPENCODE_SUGGESTION_USAGE_CEILING_PERCENT,
+              );
+            }),
+        },
         ...(eventLoggers.native ? { nativeEventLogger: eventLoggers.native } : {}),
       });
       const textGeneration = yield* makeOpenCodeTextGeneration(manager);

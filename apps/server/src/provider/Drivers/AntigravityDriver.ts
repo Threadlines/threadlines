@@ -303,6 +303,10 @@ export const AntigravityDriver: ProviderDriver<AntigravitySettings, AntigravityD
                 );
               });
             return {
+              nativeEnabled: serverSettings.readStored.pipe(
+                Effect.map((current) => current.antigravitySuggestions),
+                Effect.orElseSucceed(() => false),
+              ),
               shouldSuggest: () =>
                 Effect.gen(function* () {
                   const current = yield* getSnapshot;

@@ -1421,6 +1421,14 @@ export const ServerSettings = Schema.Struct({
    */
   antigravitySuggestions: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   /**
+   * After a turn a person started, OpenCode suggests their next message: one
+   * extra tool-free completion (`session.generate`) over the thread's cached
+   * context without mutating conversation history. Paused once an OpenCode
+   * usage limit or budget is reached (100% used). Read before each suggestion,
+   * and the composer hides OpenCode suggestions while it is off. Never chosen: on.
+   */
+  opencodeSuggestions: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+  /**
    * "Continue at reset" for every thread a Claude or Codex usage limit stops,
    * when the limit names its reset time: the thread continues by itself once
    * it resets. Only messages the user typed (and the continue messages that
@@ -1684,6 +1692,7 @@ export const ServerSettingsPatch = Schema.Struct({
   claudeSuggestions: Schema.optionalKey(Schema.Boolean),
   codexSuggestions: Schema.optionalKey(Schema.Boolean),
   antigravitySuggestions: Schema.optionalKey(Schema.Boolean),
+  opencodeSuggestions: Schema.optionalKey(Schema.Boolean),
   continueAfterUsageLimits: Schema.optionalKey(Schema.Boolean),
   continueAfterRestart: Schema.optionalKey(Schema.Boolean),
   enableCommandRequests: Schema.optionalKey(Schema.Boolean),
