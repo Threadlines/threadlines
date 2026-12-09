@@ -140,6 +140,10 @@ export type UpdaterRequestFailureKind = "server" | "network" | "other";
 
 export function classifyUpdaterRequestFailure(cause: unknown): UpdaterRequestFailureKind {
   const message = cause instanceof Error ? cause.message : String(cause);
+  const code =
+    typeof cause === "object" && cause !== null && "code" in cause && typeof cause.code === "string"
+      ? cause.code
+      : "";
   // A check's failed request is an HttpError carrying `statusCode`; a
   // download's says "status 504", and an error that wraps an HttpError
   // keeps its "HttpError: 504" line.
@@ -152,8 +156,8 @@ export function classifyUpdaterRequestFailure(cause: unknown): UpdaterRequestFai
   }
   // Named one by one: other `net::ERR_` errors, like a certificate this
   // computer doesn't trust, stay the same however often it tries.
-  return /net::ERR_(?:INTERNET_DISCONNECTED|NETWORK_CHANGED|NETWORK_IO_SUSPENDED|CONNECTION_\w+|TIMED_OUT|NAME_NOT_RESOLVED|ADDRESS_UNREACHABLE|EMPTY_RESPONSE)\b|ETIMEDOUT|ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|ENETUNREACH|socket hang up/iu.test(
-    message,
+  return /net::ERR_(?:INTERNET_DISCONNECTED|NETWORK_CHANGED|NETWORK_IO_SUSPENDED|CONNECTION_\w+|TIMED_OUT|NAME_NOT_RESOLVED|ADDRESS_UNREACHABLE|EMPTY_RESPONSE)\b|ETIMEDOUT|ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|ENETUNREACH|socket hang up|\brequest timed out\b/iu.test(
+    `${code} ${message}`,
   )
     ? "network"
     : "other";
