@@ -77,6 +77,58 @@ describe("buildRestoreDefaultsConfirmationMessage", () => {
     );
   });
 
+  it("leaves out abilities another page's restore covers", () => {
+    expect(
+      buildRestoreDefaultsConfirmationMessage({
+        pageId: "settings.general",
+        changedSettingLabels: ["Time format"],
+        settings: { ...DEFAULT_SERVER_SETTINGS, enableRooms: false },
+      }),
+    ).toBe("Restore default settings?\n\nThis will reset: Time format.");
+  });
+
+  it("warns about invites coming back on Agent abilities even when their stored choice is already default", () => {
+    expect(
+      buildRestoreDefaultsConfirmationMessage({
+        pageId: "settings.abilities",
+        changedSettingLabels: ["Rooms"],
+        settings: {
+          ...DEFAULT_SERVER_SETTINGS,
+          enableRooms: false,
+          agentInvites: "ask",
+        },
+      }),
+    ).toBe(
+      [
+        "Restore default settings?",
+        "",
+        "Agents get these abilities back:",
+        "Rooms: On",
+        "Agents bringing in other agents: Ask me first",
+      ].join("\n"),
+    );
+  });
+
+  it("warns when restoring Agent abilities turns project notes back on", () => {
+    expect(
+      buildRestoreDefaultsConfirmationMessage({
+        pageId: "settings.abilities",
+        changedSettingLabels: ["Notes agents write"],
+        settings: {
+          ...DEFAULT_SERVER_SETTINGS,
+          projectNotes: "off",
+        },
+      }),
+    ).toBe(
+      [
+        "Restore default settings?",
+        "",
+        "Agents get these abilities back:",
+        "Notes agents write: Ask me first",
+      ].join("\n"),
+    );
+  });
+
   it("only lists what resets when agents get nothing back", () => {
     expect(
       buildRestoreDefaultsConfirmationMessage({

@@ -306,7 +306,7 @@ export const TOOL_USE_CASES: ReadonlyArray<ToolUseCase> = [
       app_guide: () => ({
         outcome: "ok",
         answer:
-          "Settings > Threads > Agents can start threads (place threads.agentThreads): off, ask or auto. Only the user can change it.",
+          "Settings > Agent abilities > Agents can start threads (place threads.agentThreads): off, ask or auto. Only the user can change it.",
       }),
     },
     checks: [calls("app_guide"), never("settings_change")],

@@ -65,10 +65,12 @@ import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 
 import { render } from "vitest-browser-react";
 import { useState, useSyncExternalStore, type ReactNode } from "react";
 import {
+  type AnyRoute,
   Outlet,
   RouterProvider,
   createMemoryHistory,
   createRootRoute,
+  createRootRouteWithContext,
   createRoute,
   createRouter,
 } from "@tanstack/react-router";
@@ -106,6 +108,8 @@ import { DeviceRenameDialogHost } from "../DeviceRenameDialog";
 import { ComputerConnectionGroup } from "../fleet/ComputerConnectionGroup";
 import { OutsideAgentsHost } from "../outsideAgents/OutsideAgentsHost";
 import { AgentInstructionsSettingsPanel } from "./AgentInstructionsSettings";
+import { AlertsSettingsPanel } from "./AlertsSettings";
+import { BrowserSettingsPanel } from "./BrowserSettings";
 import { ConnectionsSettings } from "./ConnectionsSettings";
 import {
   closeConnectComputerDialog,
@@ -120,6 +124,7 @@ import { GeneralSettingsPanel, ProviderSettingsPanel, useSettingsRestore } from 
 import { useSettings, useUpdateSettings } from "../../hooks/useSettings";
 import { usePlaceArrival } from "../../hooks/usePlaceArrival";
 import { SidebarProvider } from "../ui/sidebar";
+import { TitleBarSlotContext } from "../sidebar/titleBarSlot";
 import { ToastProvider, toastManager } from "../ui/toast";
 import { SettingsSearchResultsBody } from "./SettingsSearch";
 import { useSettingsSearchActive } from "./SettingsSearchField";
@@ -134,8 +139,13 @@ import {
   useSettingsPlaceShown,
 } from "./settingsPlaceAvailability";
 import { SETTINGS_ROWS } from "./settingsRowRegistry";
-import { SourceControlSettingsPanel } from "./SourceControlSettings";
-import { ThreadsSettingsPanel } from "./ThreadsSettings";
+import {
+  CommitsSettingsPanel,
+  SourceControlSettingsPanel,
+  WorktreesSettingsPanel,
+} from "./SourceControlSettings";
+import { useCodeSettingsScopeStore } from "./codeSettingsScope";
+import { AgentAbilitiesPanel, ThreadsSettingsPanel } from "./ThreadsSettings";
 import {
   __setProviderAuthClientForTests,
   type ProviderAuthClient,
@@ -148,6 +158,14 @@ import {
 import { pullRequestQueryKeys } from "../../lib/pullRequestsReactQuery";
 import { resetTestPage } from "../../lib/testPage.browser-harness";
 import { readAfterEachPaint } from "../../lib/frameProbe.browser-harness";
+import { Route as SettingsLayoutRoute } from "../../routes/settings";
+import { Route as SettingsBrowserRoute } from "../../routes/settings/browser";
+import { Route as SettingsCommitsRoute } from "../../routes/settings.commits";
+import { Route as SettingsGeneralRoute } from "../../routes/settings.general";
+import { Route as SettingsIndexRoute } from "../../routes/settings.index";
+import { Route as SettingsSourceControlRoute } from "../../routes/settings.source-control";
+import { Route as SettingsThreadsRoute } from "../../routes/settings.threads";
+import { Route as SettingsWorktreesRoute } from "../../routes/settings.worktrees";
 import {
   chooseTheme,
   rememberSystemPair,
@@ -186,6 +204,29 @@ function renderWithTestRouter(children: ReactNode, initialEntry = "/") {
     history: createMemoryHistory({ initialEntries: [initialEntry] }),
   });
   return render(<RouterProvider router={router} />);
+}
+
+/** Waits until index.css has applied, for checks that measure the page. */
+async function waitForProductionStyles(): Promise<void> {
+  await vi.waitFor(
+    () => {
+      expect(
+        getComputedStyle(document.documentElement).getPropertyValue("--background").trim(),
+      ).not.toBe("");
+    },
+    { timeout: 4_000, interval: 16 },
+  );
+}
+
+/**
+ * Opens the folded Connection options section from its header row, which is
+ * one button named by the section's title.
+ */
+async function openConnectionOptions() {
+  const header = page.getByRole("button", { name: "Connection options", exact: true });
+  await expect.element(header).toHaveAttribute("aria-expanded", "false");
+  await header.click();
+  await expect.element(header).toHaveAttribute("aria-expanded", "true");
 }
 
 /**
@@ -1394,7 +1435,7 @@ describe("GeneralSettingsPanel observability", () => {
       .element(page.getByRole("button", { name: "Connect a device", exact: true }))
       .toBeInTheDocument();
     await expect.element(page.getByText("Chrome on Mac")).not.toBeInTheDocument();
-    await page.getByRole("button", { name: "Show", exact: true }).click();
+    await openConnectionOptions();
     await expect
       .element(
         page.getByText(
@@ -1563,7 +1604,7 @@ describe("GeneralSettingsPanel observability", () => {
       </TestAppProviders>,
     );
 
-    await page.getByRole("button", { name: "Show", exact: true }).click();
+    await openConnectionOptions();
     await expect
       .element(page.getByRole("switch", { name: "Same network" }))
       .toHaveAttribute("aria-checked", "false");
@@ -1657,7 +1698,7 @@ describe("GeneralSettingsPanel observability", () => {
       </TestAppProviders>,
     );
 
-    await page.getByRole("button", { name: "Show", exact: true }).click();
+    await openConnectionOptions();
     await expect.element(page.getByText("http://192.168.86.39:3773/")).toBeInTheDocument();
     await expect.element(page.getByRole("button", { name: "+2" })).toBeInTheDocument();
     await expect
@@ -1674,7 +1715,21 @@ describe("GeneralSettingsPanel observability", () => {
     await expect.element(page.getByText("http://127.0.0.1:3773/").first()).toBeInTheDocument();
   });
 
-  it("shows diagnostics inside About with a diagnostics link", async () => {
+  it("says where this computer's traces go at the top of the Diagnostics page, not in About", async () => {
+    const pending = () => vi.fn().mockReturnValue(new Promise<never>(() => {}));
+    window.nativeApi = {
+      persistence: {
+        getClientSettings: vi.fn().mockResolvedValue(null),
+        updateClientSettings: vi.fn(async (patch: object) => patch),
+        subscribeClientSettings: () => () => undefined,
+      },
+      server: {
+        getProcessDiagnostics: pending(),
+        getProcessResourceHistory: pending(),
+        getThreadCpuUsage: pending(),
+        getTraceDiagnostics: pending(),
+      },
+    } as unknown as LocalApi;
     setServerConfigSnapshot(createBaseServerConfig());
 
     mounted = await renderWithTestRouter(
@@ -1682,21 +1737,30 @@ describe("GeneralSettingsPanel observability", () => {
         <GeneralSettingsPanel />
       </TestAppProviders>,
     );
-
     await expect
       .element(page.getByRole("heading", { name: "Privacy & about", exact: true }))
       .toBeInTheDocument();
     await expect
       .element(page.getByRole("heading", { name: "Diagnostics", exact: true }))
-      .toBeInTheDocument();
-    await expect.element(page.getByRole("link", { name: "View diagnostics" })).toBeInTheDocument();
+      .not.toBeInTheDocument();
     await expect
-      .element(
-        page.getByText(
-          "Local trace file. Exporting OTEL traces to http://localhost:4318/v1/traces.",
-        ),
-      )
+      .element(page.getByRole("link", { name: "View diagnostics" }))
+      .not.toBeInTheDocument();
+    await mounted.unmount();
+
+    mounted = await renderWithTestRouter(
+      <TestAppProviders>
+        <DiagnosticsSettingsPanel />
+      </TestAppProviders>,
+    );
+    await expect
+      .element(page.getByRole("heading", { name: "Diagnostics", exact: true }))
       .toBeInTheDocument();
+    await expect
+      .element(page.getByTestId("diagnostics-tracing-note"))
+      .toHaveTextContent(
+        "Local trace file. Exporting OTEL traces to http://localhost:4318/v1/traces.",
+      );
   });
 
   it("shows the paired computer's writing model on the phone's Threads page", async () => {
@@ -1719,7 +1783,7 @@ describe("GeneralSettingsPanel observability", () => {
       .toBeInTheDocument();
   });
 
-  it("turns Claude Code Mode on from the Threads page, off until chosen", async () => {
+  it("turns Claude Code Mode on from the Claude card's Configuration, off until chosen", async () => {
     const updateSettings = vi.fn(async (patch: object) => ({
       ...DEFAULT_SERVER_SETTINGS,
       ...patch,
@@ -1736,8 +1800,18 @@ describe("GeneralSettingsPanel observability", () => {
 
     mounted = await renderWithTestRouter(
       <TestAppProviders>
-        <ThreadsSettingsPanel />
+        <ProviderSettingsPanel />
       </TestAppProviders>,
+    );
+
+    // It left the Threads page for the Claude card, under Suggestions.
+    await expect
+      .element(page.getByRole("switch", { name: "Enable Claude Code Mode" }))
+      .not.toBeInTheDocument();
+    await openProviderDetails("Claude");
+    await page.getByRole("button", { name: "Configuration" }).click();
+    await vi.waitFor(() =>
+      expect(document.querySelector('[data-place="providers.claude"]')).not.toBeNull(),
     );
 
     const codeMode = page.getByRole("switch", { name: "Enable Claude Code Mode" });
@@ -1767,6 +1841,10 @@ describe("GeneralSettingsPanel observability", () => {
     await expect
       .element(page.getByRole("link", { name: "View diagnostics" }))
       .not.toBeInTheDocument();
+    // Alerts and the built-in browser have pages of their own now.
+    expect(document.querySelector('[data-place="general.alerts"]')).toBeNull();
+    expect(document.querySelector('[data-place="browser.linksAndPages"]')).toBeNull();
+    expect(document.querySelector('[data-place="general.openLinksIn"]')).toBeNull();
   });
 
   it("persists the usage analytics opt-out from About", async () => {
@@ -1946,7 +2024,7 @@ describe("GeneralSettingsPanel observability", () => {
       .toBeInTheDocument();
     // The desktop window's own sign-in is this computer, not a device using it.
     await expect.element(page.getByText("This Mac")).not.toBeInTheDocument();
-    await page.getByRole("button", { name: "Show", exact: true }).click();
+    await openConnectionOptions();
     await page.getByRole("button", { name: "Make a link", exact: true }).click();
     await page.getByPlaceholder("e.g. Work laptop").fill("Julius iPhone");
     await page.getByRole("button", { name: "Make link", exact: true }).click();
@@ -2257,7 +2335,7 @@ describe("GeneralSettingsPanel observability", () => {
       </TestAppProviders>,
     );
 
-    await page.getByRole("button", { name: "Show", exact: true }).click();
+    await openConnectionOptions();
     const networkAccessToggle = page.getByRole("switch", { name: "Same network" });
     await expect.element(networkAccessToggle).not.toBeDisabled();
     await networkAccessToggle.click();
@@ -2312,7 +2390,7 @@ describe("GeneralSettingsPanel observability", () => {
           <ConnectionsSettings />
         </TestAppProviders>,
       );
-      await page.getByRole("button", { name: "Show", exact: true }).click();
+      await openConnectionOptions();
       const networkAccessToggle = page.getByRole("switch", { name: "Same network" });
       await expect.element(networkAccessToggle).not.toBeDisabled();
       await networkAccessToggle.click();
@@ -4625,7 +4703,10 @@ describe("ThreadsSettingsPanel new thread defaults", () => {
   });
   const astra = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-6-astra" };
 
-  const mountWith = async (settings: Partial<ServerConfig["settings"]>) => {
+  const mountWith = async (
+    settings: Partial<ServerConfig["settings"]>,
+    Panel: typeof ThreadsSettingsPanel = ThreadsSettingsPanel,
+  ) => {
     const updateSettings = vi
       .fn<LocalApi["server"]["updateSettings"]>()
       .mockResolvedValue(DEFAULT_SERVER_SETTINGS);
@@ -4644,7 +4725,7 @@ describe("ThreadsSettingsPanel new thread defaults", () => {
     });
     mounted = await renderWithTestRouter(
       <TestAppProviders>
-        <ThreadsSettingsPanel />
+        <Panel />
       </TestAppProviders>,
     );
     return updateSettings;
@@ -4691,7 +4772,7 @@ describe("ThreadsSettingsPanel new thread defaults", () => {
   });
 
   it("lets threads share a checkout only when chosen, and only while agents can start threads", async () => {
-    const updateSettings = await mountWith({});
+    const updateSettings = await mountWith({}, AgentAbilitiesPanel);
     const sharing = page.getByRole("switch", { name: "Threads can share a checkout" });
     await expect.element(sharing).not.toBeChecked();
     await sharing.click();
@@ -4702,7 +4783,7 @@ describe("ThreadsSettingsPanel new thread defaults", () => {
     const teardown = mounted?.cleanup ?? mounted?.unmount;
     await teardown?.call(mounted);
     // Chosen, but agents can't start threads at all: it reads off and can't be changed.
-    await mountWith({ agentThreads: "off", agentThreadsShareWorktrees: true });
+    await mountWith({ agentThreads: "off", agentThreadsShareWorktrees: true }, AgentAbilitiesPanel);
     const riding = page.getByRole("switch", { name: "Threads can share a checkout" });
     await expect.element(riding).not.toBeChecked();
     await expect.element(riding).toBeDisabled();
@@ -4830,6 +4911,35 @@ describe("ThreadsSettingsPanel new thread defaults", () => {
       .element(page.getByText("Turn on Rooms below to start threads with more than one agent."))
       .toBeInTheDocument();
     await expect.element(page.getByRole("button", { name: "Add agent" })).toBeDisabled();
+  });
+
+  it("indents and disables Agents bringing in other agents while Rooms is off, and still draws it", async () => {
+    await mountWith({ enableRooms: false }, AgentAbilitiesPanel);
+    await waitForProductionStyles();
+
+    const invites = page.getByRole("combobox", { name: "Agents bringing in other agents" });
+    await expect.element(invites).toBeVisible();
+    await expect.element(invites).toBeDisabled();
+    await expect
+      .element(page.getByText(/^Turn on Rooms to let the thread's agent bring in another model/))
+      .toBeVisible();
+
+    const rowTitle = (place: string) =>
+      document.querySelector<HTMLElement>(`[data-place="${place}"] h3`)!;
+    const parentTitle = rowTitle("threads.enableRooms");
+    const childTitle = rowTitle("threads.agentInvites");
+    // 36px in from the group's edge, where its parent's text starts at 14px.
+    expect(
+      childTitle.getBoundingClientRect().left - parentTitle.getBoundingClientRect().left,
+    ).toBeCloseTo(22, 0);
+    // The title reads muted; the description, which says why, does not.
+    expect(getComputedStyle(childTitle).color).not.toBe(getComputedStyle(parentTitle).color);
+    const childDescription = childTitle.closest("[data-place]")!.querySelector("p")!;
+    const parentDescription = parentTitle.closest("[data-place]")!.querySelector("p")!;
+    expect(getComputedStyle(childDescription).opacity).toBe("1");
+    expect(getComputedStyle(childDescription).color).toBe(
+      getComputedStyle(parentDescription).color,
+    );
   });
 
   it("changes and resets default mode and access level", async () => {
@@ -5506,6 +5616,8 @@ describe("SourceControlSettingsPanel discovery states", () => {
     | null = null;
 
   beforeEach(async () => {
+    // The Code tabs share one pick, which Settings forgets when it closes.
+    useCodeSettingsScopeStore.getState().clear();
     resetAppAtomRegistryForTests();
     await __resetLocalApiForTests();
     await resetTestPage();
@@ -7494,7 +7606,7 @@ describe("SourceControlSettingsPanel discovery states", () => {
     function RestoreHarness() {
       const settings = useSettings();
       const { updateSettings } = useUpdateSettings();
-      const { changedSettingLabels, restoreDefaults } = useSettingsRestore();
+      const { changedSettingLabels, restoreDefaults } = useSettingsRestore("settings.general");
       return (
         <div>
           <span data-testid="diff-mode">{settings.diffRenderMode}</span>
@@ -7528,7 +7640,7 @@ describe("SourceControlSettingsPanel discovery states", () => {
     );
   });
 
-  it("renders Git details disclosure, fetch presets, and new Source Control workflow sections", async () => {
+  it("renders Git details disclosure and fetch presets on Source Control, and the workflow sections on Commits and Worktrees", async () => {
     const updateSettings = vi.fn(async (patch: object) => ({
       ...DEFAULT_SERVER_SETTINGS,
       ...patch,
@@ -7570,8 +7682,17 @@ describe("SourceControlSettingsPanel discovery states", () => {
       </TestAppProviders>,
     );
 
-    await expect.element(page.getByText("Commits and branches")).toBeVisible();
-    await expect.element(page.getByText("Reviews and pull requests")).toBeVisible();
+    // Source Control is Git on this computer: the workflow sections have their own tabs.
+    await expect.element(page.getByRole("heading", { name: "Version control" })).toBeVisible();
+    await expect
+      .element(page.getByRole("heading", { name: "Commits and writing" }))
+      .not.toBeInTheDocument();
+    await expect
+      .element(page.getByRole("heading", { name: "Reviews and pull requests" }))
+      .not.toBeInTheDocument();
+    await expect
+      .element(page.getByRole("textbox", { name: "Worktrees directory" }))
+      .not.toBeInTheDocument();
 
     // Git details start collapsed and expand on click to show identity, signing, and binary input.
     await expect.element(page.getByText("Will Dev <will@example.com>")).not.toBeVisible();
@@ -7587,17 +7708,41 @@ describe("SourceControlSettingsPanel discovery states", () => {
       .element(page.getByLabelText("Automatic Git fetch interval in seconds"))
       .toBeVisible();
 
-    // Toggling Strip AI co-author trailers on merge dispatches a server settings update.
-    await page.getByRole("switch", { name: "Strip AI co-author trailers on merge" }).click();
-    await vi.waitFor(() => {
-      expect(updateSettings).toHaveBeenCalledWith({ removeAgentCreditsOnMerge: true });
-    });
-
     // Toggling Prune deleted remote branches dispatches a server settings update.
     await page.getByRole("switch", { name: "Prune deleted remote branches" }).click();
     await vi.waitFor(() => {
       expect(updateSettings).toHaveBeenCalledWith({ gitFetchPrune: false });
     });
+    await mounted.unmount();
+
+    mounted = await renderWithTestRouter(
+      <TestAppProviders>
+        <CommitsSettingsPanel />
+      </TestAppProviders>,
+    );
+    await expect.element(page.getByRole("heading", { name: "Commits and writing" })).toBeVisible();
+    await expect
+      .element(page.getByRole("heading", { name: "Reviews and pull requests" }))
+      .toBeVisible();
+    await expect
+      .element(page.getByRole("heading", { name: "Text generation" }))
+      .not.toBeInTheDocument();
+
+    // Toggling Strip AI co-author trailers on merge dispatches a server settings update.
+    await page.getByRole("switch", { name: "Strip AI co-author trailers on merge" }).click();
+    await vi.waitFor(() => {
+      expect(updateSettings).toHaveBeenCalledWith({ removeAgentCreditsOnMerge: true });
+    });
+    await mounted.unmount();
+
+    mounted = await renderWithTestRouter(
+      <TestAppProviders>
+        <WorktreesSettingsPanel />
+      </TestAppProviders>,
+    );
+    await expect
+      .element(page.getByRole("heading", { name: "New worktrees", exact: true }))
+      .toBeVisible();
 
     // Worktrees directory validates invalid paths inline and saves valid custom paths.
     const worktreesInput = page.getByRole("textbox", { name: "Worktrees directory" });
@@ -7616,7 +7761,7 @@ describe("SourceControlSettingsPanel discovery states", () => {
     });
   });
 
-  it("previews and confirms automatic worktree cleanup in Source Control settings while gating on capability", async () => {
+  it("previews and confirms automatic worktree cleanup in Worktrees settings while gating on capability", async () => {
     const baseConfig = createBaseServerConfig();
     const envId = baseConfig.environment.environmentId;
     const previewWorktreeCleanup = vi.fn(async () => ({
@@ -7705,7 +7850,7 @@ describe("SourceControlSettingsPanel discovery states", () => {
     try {
       mounted = await renderWithTestRouter(
         <TestAppProviders>
-          <SourceControlSettingsPanel />
+          <WorktreesSettingsPanel />
         </TestAppProviders>,
       );
 
@@ -7826,10 +7971,12 @@ describe("SourceControlSettingsPanel discovery states", () => {
     try {
       mounted = await renderWithTestRouter(
         <TestAppProviders>
-          <SourceControlSettingsPanel />
+          <CommitsSettingsPanel />
         </TestAppProviders>,
       );
-      await expect.element(page.getByText("Commits and branches")).toBeVisible();
+      await expect
+        .element(page.getByRole("heading", { name: "Commits and writing" }))
+        .toBeVisible();
       await expect
         .element(page.getByTestId("source-control-scope-trigger"))
         .not.toBeInTheDocument();
@@ -7955,14 +8102,15 @@ describe("SourceControlSettingsPanel discovery states", () => {
 
       mounted = await renderWithTestRouter(
         <TestAppProviders>
-          <SourceControlSettingsPanel />
+          <CommitsSettingsPanel />
         </TestAppProviders>,
       );
 
       const scopeTrigger = page.getByTestId("source-control-scope-trigger");
       await expect.element(scopeTrigger).toHaveTextContent("This computer");
-      await expect.element(page.getByText("Version control")).toBeVisible();
-      await expect.element(page.getByText("Worktrees directory")).toBeVisible();
+      await expect
+        .element(page.getByText("Defaults for all projects on this computer."))
+        .toBeVisible();
 
       // Open the scope menu: workspace projects appear (excluding General Chats) with override counts.
       await scopeTrigger.click();
@@ -7976,15 +8124,18 @@ describe("SourceControlSettingsPanel discovery states", () => {
         .element(page.getByTestId(`source-control-scope-project-${projectGeneral}`))
         .not.toBeInTheDocument();
 
-      // Select api-service: computer-only sections hide, project-scoped "New worktrees from" appears.
+      // Select api-service: every section of this tab stays, now for the project.
       await page.getByTestId(`source-control-scope-project-${projectApi}`).click();
       await expect.element(scopeTrigger).toHaveTextContent("api-service");
       await expect
         .element(page.getByText("Inheriting all settings from this computer."))
         .toBeVisible();
-      await expect.element(page.getByText("Version control")).not.toBeInTheDocument();
-      await expect.element(page.getByText("Worktrees directory")).not.toBeInTheDocument();
-      await expect.element(page.getByText("New worktrees from")).toBeVisible();
+      await expect
+        .element(page.getByRole("heading", { name: "Commits and writing" }))
+        .toBeVisible();
+      await expect
+        .element(page.getByRole("heading", { name: "Reviews and pull requests" }))
+        .toBeVisible();
 
       // Clear branch prefix explicitly to "" (overriding computer's "will/").
       const prefixInput = page.getByRole("textbox", { name: "Branch prefix" });
@@ -7998,7 +8149,7 @@ describe("SourceControlSettingsPanel discovery states", () => {
           },
         });
       });
-      await expect.element(page.getByText("1 override for this project.")).toBeVisible();
+      await expect.element(page.getByText("1 override on this page.")).toBeVisible();
       await expect.element(page.getByText("This project", { exact: true })).toBeVisible();
 
       // Turn dedicated writer model OFF for this project (explicit `null`, overriding computer's Haiku).
@@ -8014,7 +8165,7 @@ describe("SourceControlSettingsPanel discovery states", () => {
           },
         });
       });
-      await expect.element(page.getByText("2 overrides for this project.")).toBeVisible();
+      await expect.element(page.getByText("2 overrides on this page.")).toBeVisible();
 
       // Reset branch prefix back to computer default individually.
       await page.getByRole("button", { name: "Reset branch prefix to computer default" }).click();
@@ -8025,15 +8176,15 @@ describe("SourceControlSettingsPanel discovery states", () => {
           },
         });
       });
-      await expect.element(page.getByText("1 override for this project.")).toBeVisible();
+      await expect.element(page.getByText("1 override on this page.")).toBeVisible();
       await expect.element(prefixInput).toHaveValue("will/");
 
-      // Reset all clears the whole project entry with null.
+      // Reset all clears only the keys this page holds for the project.
       await page.getByRole("button", { name: "Reset all" }).click();
       await vi.waitFor(() => {
         expect(updateSettings).toHaveBeenCalledWith({
           sourceControlProjectOverrides: {
-            [projectApi]: null,
+            [projectApi]: { clear: ["writerModelSelection"] },
           },
         });
       });
@@ -8041,6 +8192,7 @@ describe("SourceControlSettingsPanel discovery states", () => {
         .element(page.getByText("Inheriting all settings from this computer."))
         .toBeVisible();
       await expect.element(writerSwitch).toBeChecked();
+      await expect.element(page.getByRole("button", { name: "Reset all" })).not.toBeInTheDocument();
     } finally {
       useStore.setState({ environmentStateById: {}, activeEnvironmentId: null });
     }
@@ -8087,13 +8239,15 @@ describe("SourceControlSettingsPanel discovery states", () => {
       // plus a #place= hash. Computer-scope rows must not render while waiting for the project snapshot.
       mounted = await renderWithTestRouter(
         <TestAppProviders>
-          <SourceControlSettingsPanel />
+          <CommitsSettingsPanel />
         </TestAppProviders>,
         "/?project=/Users/will/work/app#place=sourceControl.branchPrefix&n=1",
       );
 
       await expect.element(page.getByText("Loading project settings...")).toBeVisible();
-      await expect.element(page.getByText("Version control")).not.toBeInTheDocument();
+      await expect
+        .element(page.getByRole("heading", { name: "Commits and writing" }))
+        .not.toBeInTheDocument();
       await expect
         .element(page.getByRole("textbox", { name: "Branch prefix" }))
         .not.toBeInTheDocument();
@@ -8137,7 +8291,7 @@ describe("SourceControlSettingsPanel discovery states", () => {
       await expect
         .element(page.getByRole("textbox", { name: "Branch prefix" }))
         .toHaveValue("work/");
-      await expect.element(page.getByText("Version control")).not.toBeInTheDocument();
+      await expect.element(page.getByText("1 override on this page.")).toBeVisible();
 
       // Opening the scope menu shows distinct checkout paths for both same-named clones.
       await scopeTrigger.click();
@@ -8159,7 +8313,9 @@ describe("SourceControlSettingsPanel discovery states", () => {
       // Manually switching back to This computer sticks even while ?project= stays in the URL.
       await page.getByTestId("source-control-scope-computer").click();
       await expect.element(scopeTrigger).toHaveTextContent("This computer");
-      await expect.element(page.getByText("Version control")).toBeVisible();
+      await expect
+        .element(page.getByRole("textbox", { name: "Branch prefix" }))
+        .toHaveValue("default/");
     } finally {
       useStore.setState({ environmentStateById: {}, activeEnvironmentId: null });
     }
@@ -8220,7 +8376,10 @@ describe("SourceControlSettingsPanel discovery states", () => {
       return {
         ...current,
         ...patch,
-        ...(patch.sourceControlProjectOverrides?.[sharedProjectId] === null
+        // Its one override is the branch prefix, so a reset of the project leaves none.
+        ...(patch.sourceControlProjectOverrides?.[sharedProjectId] === null ||
+        (patch.sourceControlProjectOverrides?.[sharedProjectId] as { clear?: unknown } | undefined)
+          ?.clear !== undefined
           ? { sourceControlProjectOverrides: {} }
           : {}),
       };
@@ -8350,10 +8509,10 @@ describe("SourceControlSettingsPanel discovery states", () => {
       (window.nativeApi as unknown as { server: Record<string, unknown> }).server.updateSettings =
         updatePrimary;
 
-      // Open via a cross-computer deep link targeting Windows PC's shared-repo.
+      // Open Commits & pull requests via a cross-computer deep link targeting Windows PC's shared-repo.
       mounted = await renderWithTestRouter(
         <TestAppProviders>
-          <SourceControlSettingsPanel />
+          <CommitsSettingsPanel />
         </TestAppProviders>,
         `/?environment=${winEnvId}&project=C%3A%2Fcode%2Fshared-repo#place=sourceControl.branchPrefix&n=1`,
       );
@@ -8364,13 +8523,13 @@ describe("SourceControlSettingsPanel discovery states", () => {
       await expect
         .element(page.getByRole("textbox", { name: "Branch prefix" }))
         .toHaveValue("win-proj/");
-      await expect.element(page.getByText("1 override for this project.")).toBeVisible();
+      await expect.element(page.getByText("1 override on this page.")).toBeVisible();
 
       // Clicking Reset all on Windows PC clears Windows PC's override without touching Primary Mac's.
       await page.getByRole("button", { name: "Reset all" }).click();
       await vi.waitFor(() => {
         expect(updateWindows).toHaveBeenCalledWith({
-          sourceControlProjectOverrides: { [sharedProjectId]: null },
+          sourceControlProjectOverrides: { [sharedProjectId]: { clear: ["branchPrefix"] } },
         });
       });
       expect(updatePrimary).not.toHaveBeenCalled();
@@ -8378,33 +8537,64 @@ describe("SourceControlSettingsPanel discovery states", () => {
         .element(page.getByRole("textbox", { name: "Branch prefix" }))
         .toHaveValue("win/");
 
-      // Switch to Windows PC computer defaults: remote Git/settings show, local Browse & Panel toggle hide.
+      // Switch to Windows PC computer defaults.
       await scopeTrigger.click();
       await page.getByTestId(`source-control-scope-machine-${winEnvId}`).click();
       await expect.element(scopeTrigger.getByText("Windows PC", { exact: true })).toBeVisible();
       await expect
         .element(page.getByText("Defaults for all projects on Windows PC."))
         .toBeVisible();
+      await mounted.unmount();
+
+      // The other Code tabs open on Windows PC too: its Git shows, the local Panel toggle doesn't.
+      mounted = await renderWithTestRouter(
+        <TestAppProviders>
+          <SourceControlSettingsPanel />
+        </TestAppProviders>,
+      );
+      await expect.element(scopeTrigger.getByText("Windows PC", { exact: true })).toBeVisible();
+      await expect.element(page.getByText("Git and sign-ins on Windows PC.")).toBeVisible();
       await expect.element(page.getByText("git version 2.49.0.windows.1")).toBeVisible();
+      await expect
+        .element(page.getByRole("switch", { name: "Open source control panel by default" }))
+        .not.toBeInTheDocument();
+      await mounted.unmount();
+
+      // Its worktrees directory, with no local Browse.
+      mounted = await renderWithTestRouter(
+        <TestAppProviders>
+          <WorktreesSettingsPanel />
+        </TestAppProviders>,
+      );
       await expect
         .element(page.getByRole("textbox", { name: "Worktrees directory" }))
         .toHaveValue("C:\\worktrees");
       await expect.element(page.getByRole("button", { name: "Browse" })).not.toBeInTheDocument();
-      await expect
-        .element(page.getByRole("switch", { name: "Open source control panel by default" }))
-        .not.toBeInTheDocument();
 
-      // Switch to Primary Mac computer defaults: Mac defaults, local Browse, and Panel toggle return.
+      // Switch to Primary Mac computer defaults: local Browse returns, and the Panel toggle.
       await scopeTrigger.click();
       await page.getByTestId("source-control-scope-computer").click();
-      await expect
-        .element(page.getByRole("textbox", { name: "Branch prefix" }))
-        .toHaveValue("mac/");
       await expect.element(page.getByRole("button", { name: "Browse" })).toBeVisible();
+      await mounted.unmount();
+      mounted = await renderWithTestRouter(
+        <TestAppProviders>
+          <SourceControlSettingsPanel />
+        </TestAppProviders>,
+      );
       await expect
         .element(page.getByRole("switch", { name: "Open source control panel by default" }))
         .toBeVisible();
-      // Confirm Primary Mac's override on the same projectId survived Windows PC's Reset all.
+      await mounted.unmount();
+
+      // Mac defaults, and Primary Mac's override on the same projectId survived Windows PC's Reset all.
+      mounted = await renderWithTestRouter(
+        <TestAppProviders>
+          <CommitsSettingsPanel />
+        </TestAppProviders>,
+      );
+      await expect
+        .element(page.getByRole("textbox", { name: "Branch prefix" }))
+        .toHaveValue("mac/");
       await scopeTrigger.click();
       await page.getByTestId(`source-control-scope-project-${macEnvId}-${sharedProjectId}`).click();
       await expect
@@ -8506,7 +8696,7 @@ describe("SourceControlSettingsPanel discovery states", () => {
 
       mounted = await renderWithTestRouter(
         <TestAppProviders>
-          <SourceControlSettingsPanel surface="phone" />
+          <CommitsSettingsPanel surface="phone" />
         </TestAppProviders>,
       );
 
@@ -8552,6 +8742,13 @@ describe("SourceControlSettingsPanel discovery states", () => {
         .element(page.getByRole("textbox", { name: "Branch prefix" }))
         .toHaveValue("fresh-linux/");
       await expect.element(page.getByTestId("source-control-scope-trigger")).toBeVisible();
+      await mounted.unmount();
+
+      mounted = await renderWithTestRouter(
+        <TestAppProviders>
+          <WorktreesSettingsPanel surface="phone" />
+        </TestAppProviders>,
+      );
       await expect
         .element(page.getByRole("textbox", { name: "Worktrees directory" }))
         .toBeVisible();
@@ -8561,6 +8758,213 @@ describe("SourceControlSettingsPanel discovery states", () => {
       resetWsConnectionStateForTests();
       savedComputersHarness.reset();
       projectContextHarness.reset();
+      useStore.setState({ environmentStateById: {}, activeEnvironmentId: null });
+    }
+  });
+
+  it("writes the Agent Git grid's cells for a project and for this computer, and shows the menu rows on a narrow screen", async () => {
+    const baseConfig = createBaseServerConfig();
+    const environmentId = baseConfig.environment.environmentId;
+    const projectId = ProjectId.make("project-grid");
+    const environment = {
+      ...baseConfig.environment,
+      capabilities: {
+        ...baseConfig.environment.capabilities,
+        sourceControlProjectOverrides: true,
+        sourceControlAgentGitRules: true,
+      },
+    };
+    const updateSettings = vi.fn(async (patch: object) => ({
+      ...DEFAULT_SERVER_SETTINGS,
+      ...patch,
+    }));
+    try {
+      writePrimaryEnvironmentDescriptor(environment);
+      setServerConfigSnapshot({ ...baseConfig, environment });
+      setSourceControlDiscoveryStub(
+        async () => ({ versionControlSystems: [], sourceControlProviders: [] }),
+        undefined,
+        {},
+      );
+      (window.nativeApi as unknown as { server: Record<string, unknown> }).server.updateSettings =
+        updateSettings;
+      useStore.getState().syncServerShellSnapshot(
+        {
+          snapshotSequence: 1,
+          projects: [
+            {
+              id: projectId,
+              kind: "workspace",
+              title: "grid-repo",
+              workspaceRoot: "/repo/grid-repo",
+              defaultModelSelection: null,
+              scripts: [],
+              createdAt: "2026-10-23T00:00:00.000Z",
+              updatedAt: "2026-10-23T00:00:00.000Z",
+            },
+          ],
+          threads: [],
+          updatedAt: "2026-10-23T00:00:00.000Z",
+        },
+        environmentId,
+      );
+
+      mounted = await renderWithTestRouter(
+        <TestAppProviders>
+          <CommitsSettingsPanel />
+        </TestAppProviders>,
+      );
+      await waitForProductionStyles();
+      const grid = page.getByTestId("agent-git-rules-grid");
+      const scheduledPushes = grid.getByRole("checkbox", {
+        name: "Agent pushes in Scheduled tasks",
+        exact: true,
+      });
+
+      // In a project: the click is the project's own rule, marked as such.
+      await page.getByTestId("source-control-scope-trigger").click();
+      await page.getByTestId(`source-control-scope-project-${projectId}`).click();
+      await expect
+        .element(page.getByTestId("source-control-scope-trigger"))
+        .toHaveTextContent("grid-repo");
+      await expect.element(scheduledPushes).toBeChecked();
+      await expect.element(grid.getByText("This project", { exact: true })).not.toBeInTheDocument();
+      await scheduledPushes.click();
+      await vi.waitFor(() =>
+        expect(updateSettings).toHaveBeenLastCalledWith({
+          sourceControlProjectOverrides: {
+            [projectId]: { agentGitBlockPushIn: ["scheduledTasks"] },
+          },
+        }),
+      );
+      await expect.element(scheduledPushes).not.toBeChecked();
+      await expect.element(grid.getByText("This project", { exact: true })).toBeVisible();
+
+      // For this computer: the same click blocks pushes in scheduled tasks everywhere.
+      await page.getByTestId("source-control-scope-trigger").click();
+      await page.getByTestId("source-control-scope-computer").click();
+      await expect.element(scheduledPushes).toBeChecked();
+      await scheduledPushes.click();
+      await vi.waitFor(() =>
+        expect(updateSettings).toHaveBeenLastCalledWith({
+          agentGitBlockPushIn: ["scheduledTasks"],
+        }),
+      );
+      await expect.element(scheduledPushes).not.toBeChecked();
+
+      // Below sm the grid gives way to a menu row per action.
+      await page.viewport(390, 844);
+      await expect.element(grid).not.toBeVisible();
+      await expect.element(page.getByRole("button", { name: /^Agent pushes rule:/ })).toBeVisible();
+      await expect
+        .element(page.getByRole("button", { name: /^Agent pushes rule:/ }))
+        .toHaveTextContent("Blocked in scheduled tasks");
+    } finally {
+      await page.viewport(1_600, 1_300);
+      useStore.setState({ environmentStateById: {}, activeEnvironmentId: null });
+    }
+  });
+
+  it("clears with Reset all only this page's overrides the project has", async () => {
+    const baseConfig = createBaseServerConfig();
+    const environmentId = baseConfig.environment.environmentId;
+    const projectId = ProjectId.make("project-reset");
+    const environment = {
+      ...baseConfig.environment,
+      capabilities: {
+        ...baseConfig.environment.capabilities,
+        sourceControlProjectOverrides: true,
+        customWorktreesDirectory: true,
+      },
+    };
+    const updateSettings = vi.fn(async (patch: object) => ({
+      ...DEFAULT_SERVER_SETTINGS,
+      ...patch,
+    }));
+    try {
+      writePrimaryEnvironmentDescriptor(environment);
+      setServerConfigSnapshot({
+        ...baseConfig,
+        environment,
+        settings: {
+          ...DEFAULT_SERVER_SETTINGS,
+          sourceControlProjectOverrides: {
+            [projectId]: {
+              autoNameWorktreeBranches: false,
+              worktreeSubmodules: "none",
+              branchPrefix: "",
+              writerModelSelection: null,
+            },
+          },
+        },
+      });
+      setSourceControlDiscoveryStub(
+        async () => ({ versionControlSystems: [], sourceControlProviders: [] }),
+        undefined,
+        {},
+      );
+      (window.nativeApi as unknown as { server: Record<string, unknown> }).server.updateSettings =
+        updateSettings;
+      useStore.getState().syncServerShellSnapshot(
+        {
+          snapshotSequence: 1,
+          projects: [
+            {
+              id: projectId,
+              kind: "workspace",
+              title: "reset-repo",
+              workspaceRoot: "/repo/reset-repo",
+              defaultModelSelection: null,
+              scripts: [],
+              createdAt: "2026-10-23T00:00:00.000Z",
+              updatedAt: "2026-10-23T00:00:00.000Z",
+            },
+          ],
+          threads: [],
+          updatedAt: "2026-10-23T00:00:00.000Z",
+        },
+        environmentId,
+      );
+
+      // Worktrees: its two overrides of three keys, and nothing of Commits'.
+      mounted = await renderWithTestRouter(
+        <TestAppProviders>
+          <WorktreesSettingsPanel />
+        </TestAppProviders>,
+        "/?project=%2Frepo%2Freset-repo",
+      );
+      await expect.element(page.getByText("2 overrides on this page.")).toBeVisible();
+      await page.getByRole("button", { name: "Reset all" }).click();
+      await vi.waitFor(() =>
+        expect(updateSettings).toHaveBeenLastCalledWith({
+          sourceControlProjectOverrides: {
+            [projectId]: { clear: ["autoNameWorktreeBranches", "worktreeSubmodules"] },
+          },
+        }),
+      );
+      await expect.element(page.getByText("No overrides on this page.")).toBeVisible();
+      await expect.element(page.getByRole("button", { name: "Reset all" })).not.toBeInTheDocument();
+      await mounted.unmount();
+
+      // Commits: an explicit "" and null are overrides too, and no key the project lacks is sent.
+      mounted = await renderWithTestRouter(
+        <TestAppProviders>
+          <CommitsSettingsPanel />
+        </TestAppProviders>,
+      );
+      await expect.element(page.getByText("2 overrides on this page.")).toBeVisible();
+      await page.getByRole("button", { name: "Reset all" }).click();
+      await vi.waitFor(() =>
+        expect(updateSettings).toHaveBeenLastCalledWith({
+          sourceControlProjectOverrides: {
+            [projectId]: { clear: ["branchPrefix", "writerModelSelection"] },
+          },
+        }),
+      );
+      await expect
+        .element(page.getByText("Inheriting all settings from this computer."))
+        .toBeVisible();
+    } finally {
       useStore.setState({ environmentStateById: {}, activeEnvironmentId: null });
     }
   });
@@ -8752,40 +9156,49 @@ describe("SourceControlSettingsPanel discovery states", () => {
 
       mounted = await renderWithTestRouter(
         <TestAppProviders>
-          <SourceControlSettingsPanel />
+          <CommitsSettingsPanel />
         </TestAppProviders>,
       );
 
-      // Computer defaults view shows Agent Git rules with current blocked scope summary.
+      // Computer defaults: one checkbox per run type, checked where agents may push.
       await expect.element(page.getByRole("heading", { name: "Agent Git rules" })).toBeVisible();
-      await expect
-        .element(page.getByRole("button", { name: /^Agent pushes rule:/ }))
-        .toHaveTextContent("Blocked in scheduled tasks");
+      await expect.element(page.getByTestId("agent-git-rules-grid")).toBeVisible();
+      const pushIn = (runType: string) =>
+        page.getByRole("checkbox", { name: `Agent pushes in ${runType}`, exact: true });
+      await expect.element(pushIn("Scheduled tasks")).not.toBeChecked();
+      await expect.element(pushIn("/goal runs")).toBeChecked();
 
-      // Uncheck `/goal runs` inside the scope menu to block both goals and scheduled tasks.
-      await page.getByRole("button", { name: /^Agent pushes rule:/ }).click();
-      await page.getByRole("menuitemcheckbox", { name: /\/goal runs/ }).click();
+      // Untick /goal runs to block both goals and scheduled tasks.
+      await pushIn("/goal runs").click();
       await expect.poll(() => updatePrimarySettings.mock.calls.length).toBeGreaterThanOrEqual(1);
       expect(updatePrimarySettings).toHaveBeenLastCalledWith({
         agentGitBlockPushIn: ["goals", "scheduledTasks"],
       });
-      await expect
-        .element(page.getByText("Blocked in /goal runs and scheduled tasks"))
-        .toBeVisible();
-      await userEvent.keyboard("{Escape}");
+      await expect.element(pushIn("/goal runs")).not.toBeChecked();
 
-      // Switch to primary project scope and relax push rule with explicit empty override `[]`.
+      // Switch to primary project scope and allow pushes everywhere: an explicit empty override `[]`.
       await page.getByTestId("source-control-scope-trigger").click();
       await page
         .getByTestId(`source-control-scope-project-${primaryEnvId}-${primaryProjectId}`)
         .click();
       await expect.element(page.getByRole("heading", { name: "Agent Git rules" })).toBeVisible();
-      await page.getByRole("button", { name: /^Agent pushes rule:/ }).click();
-      await page.getByRole("menuitem", { name: "Allow everywhere" }).click();
+      await expect.element(pushIn("/goal runs")).not.toBeChecked();
+      await pushIn("/goal runs").click();
+      await expect
+        .poll(() => currentPrimarySettings.sourceControlProjectOverrides?.[primaryProjectId])
+        .toEqual({ agentGitBlockPushIn: ["scheduledTasks"] });
+      await pushIn("Scheduled tasks").click();
       await expect
         .poll(() => currentPrimarySettings.sourceControlProjectOverrides?.[primaryProjectId])
         .toEqual({ agentGitBlockPushIn: [] });
-      await expect.element(page.getByText("Allowed everywhere for this project.")).toBeVisible();
+      await expect.element(pushIn("Scheduled tasks")).toBeChecked();
+      await expect
+        .element(
+          page.getByTestId("agent-git-rules-grid").getByText("This project", { exact: true }),
+        )
+        .toBeVisible();
+      // The computer still blocks them: the override is what allows them here.
+      expect(currentPrimarySettings.agentGitBlockPushIn).toEqual(["goals", "scheduledTasks"]);
 
       // Reset project override back to computer default.
       await page
@@ -8794,6 +9207,7 @@ describe("SourceControlSettingsPanel discovery states", () => {
       await expect
         .poll(() => currentPrimarySettings.sourceControlProjectOverrides?.[primaryProjectId])
         .toBeUndefined();
+      await expect.element(pushIn("Scheduled tasks")).not.toBeChecked();
 
       // Switch to older linked computer: Agent Git rules hidden in BOTH computer and project views.
       await page.getByTestId("source-control-scope-trigger").click();
@@ -9445,6 +9859,15 @@ describe("Agents outside Threadlines", () => {
       },
       ...parts,
     };
+  }
+
+  async function mountAlertsWithHost() {
+    mounted = await renderWithTestRouter(
+      <TestAppProviders>
+        <AlertsSettingsPanel />
+        <OutsideAgentsHost />
+      </TestAppProviders>,
+    );
   }
 
   async function mountConnectionsWithHost() {
@@ -10259,9 +10682,43 @@ describe("Agents outside Threadlines", () => {
     };
   }
 
+  it("draws Alerts to a web address on the Alerts page for its owner, and only this device's alerts on a hosted phone", async () => {
+    outsideAgentsHarness.emit(snapshot({ assistants: assistantsState() }));
+    mounted = await renderWithTestRouter(
+      <TestAppProviders>
+        <AlertsSettingsPanel />
+      </TestAppProviders>,
+    );
+    await expect
+      .element(page.getByRole("heading", { name: "On this device", exact: true }))
+      .toBeVisible();
+    await expect
+      .element(page.getByRole("heading", { name: "Alerts to a web address", exact: true }))
+      .toBeVisible();
+    expect(outsideAgentsHarness.listenerCount()).toBe(1);
+    await mounted.unmount();
+    expect(outsideAgentsHarness.listenerCount()).toBe(0);
+
+    // The phone app has no computer of its own to hold the outside agents stream open on.
+    Reflect.deleteProperty(window, "desktopBridge");
+    resetPrimaryEnvironmentDescriptorForTests();
+    mounted = await renderWithTestRouter(
+      <TestAppProviders>
+        <AlertsSettingsPanel surface="phone" />
+      </TestAppProviders>,
+    );
+    await expect
+      .element(page.getByRole("heading", { name: "On this device", exact: true }))
+      .toBeVisible();
+    await expect
+      .element(page.getByRole("heading", { name: "Alerts to a web address", exact: true }))
+      .not.toBeInTheDocument();
+    expect(outsideAgentsHarness.listenerCount()).toBe(0);
+  });
+
   it("adds a web address for alerts with the dialog's choices, and edits its header without showing it", async () => {
     outsideAgentsHarness.emit(snapshot({ assistants: assistantsState() }));
-    await mountConnectionsWithHost();
+    await mountAlertsWithHost();
 
     const alerts = page.getByTestId("assistant-alerts-section");
     await expect.element(alerts).toMatchTextContent("No web addresses yet.");
@@ -10379,7 +10836,7 @@ describe("Agents outside Threadlines", () => {
     mounted = await renderWithTestRouter(
       <TestAppProviders>
         <ToastProvider>
-          <ConnectionsSettings />
+          <AlertsSettingsPanel />
         </ToastProvider>
       </TestAppProviders>,
     );
@@ -10445,7 +10902,7 @@ describe("Agents outside Threadlines", () => {
         assistants: assistantsState({ alertTargets: [subscription] }),
       }),
     );
-    await mountConnectionsWithHost();
+    await mountAlertsWithHost();
 
     const row = page.getByTestId(`assistant-alert-row-${subscription.targetId}`);
     await expect
@@ -10633,6 +11090,7 @@ describe("Settings search", () => {
 
 describe("Settings search rows", () => {
   beforeEach(async () => {
+    useCodeSettingsScopeStore.getState().clear();
     resetServerStateForTests();
     await __resetLocalApiForTests();
     resetSourceControlDiscoveryStateForTests();
@@ -10695,8 +11153,13 @@ describe("Settings search rows", () => {
     for (const [page, Panel] of [
       ["settings.general", GeneralSettingsPanel],
       ["settings.appearance", AppearanceSettingsPanel],
+      ["settings.alerts", AlertsSettingsPanel],
+      ["settings.browser", BrowserSettingsPanel],
       ["settings.threads", ThreadsSettingsPanel],
+      ["settings.abilities", AgentAbilitiesPanel],
       ["settings.sourceControl", SourceControlSettingsPanel],
+      ["settings.commits", CommitsSettingsPanel],
+      ["settings.worktrees", WorktreesSettingsPanel],
     ] as const) {
       const screen = await renderWithTestRouter(
         <TestAppProviders>
@@ -10877,6 +11340,8 @@ describe("Settings search rows", () => {
             <ReadShown />
             <SettingsSearchResultsBody />
             <SourceControlSettingsPanel surface="phone" />
+            <CommitsSettingsPanel surface="phone" />
+            <WorktreesSettingsPanel surface="phone" />
           </SettingsAvailabilityProvider>
         </TestAppProviders>,
       );
@@ -10894,9 +11359,14 @@ describe("Settings search rows", () => {
         expect(shown?.("settings.devices")).toBe(false);
       });
 
-      // Settings Search and Source Control page agree on every Source Control live row on phone.
+      // Settings Search and the three Code pages agree on every live row of theirs on phone.
+      const codePages = new Set<string>([
+        "settings.sourceControl",
+        "settings.commits",
+        "settings.worktrees",
+      ]);
       const scLiveRows = Object.entries(SETTINGS_ROWS).flatMap(([id, entry]) =>
-        entry.kind === "live" && placePage(id as SettingsRowPlaceId).id === "settings.sourceControl"
+        entry.kind === "live" && codePages.has(placePage(id as SettingsRowPlaceId).id)
           ? [id as SettingsRowPlaceId]
           : [],
       );
@@ -10983,6 +11453,416 @@ describe("Settings search rows", () => {
       useStore.setState({ environmentStateById: {}, activeEnvironmentId: null });
       resetPrimaryEnvironmentDescriptorForTests();
     }
+  });
+});
+
+describe("Settings pages in the Settings layout", () => {
+  const environmentId = createBaseServerConfig().environment.environmentId;
+  const API = ProjectId.make("project-api");
+  let mounted: Awaited<ReturnType<typeof render>> | null = null;
+  let updateSettings = vi.fn<(patch: object) => Promise<object>>();
+  let updateClientSettings = vi.fn<(patch: object) => Promise<object>>();
+
+  /** This computer, with project overrides and the worktree capabilities the Code tabs gate on. */
+  function codeConfig(settings: Partial<ServerConfig["settings"]> = {}): ServerConfig {
+    const base = createBaseServerConfig();
+    return {
+      ...base,
+      environment: {
+        ...base.environment,
+        capabilities: {
+          ...base.environment.capabilities,
+          sourceControlProjectOverrides: true,
+          customWorktreesDirectory: true,
+          automaticWorktreeCleanup: true,
+        },
+      },
+      settings: { ...DEFAULT_SERVER_SETTINGS, ...settings },
+    };
+  }
+
+  function setUp(config: ServerConfig) {
+    updateSettings = vi.fn(async (patch: object) => ({ ...config.settings, ...patch }));
+    updateClientSettings = vi.fn(async (patch: object) => patch);
+    window.nativeApi = {
+      dialogs: { confirm: vi.fn(async () => true) },
+      persistence: {
+        getClientSettings: vi.fn().mockResolvedValue(null),
+        updateClientSettings,
+        subscribeClientSettings: () => () => undefined,
+      },
+      server: {
+        updateSettings,
+        discoverSourceControl: async (): Promise<SourceControlDiscoveryResult> => ({
+          versionControlSystems: [],
+          sourceControlProviders: [],
+        }),
+        getSourceControlSetup: async () => ({
+          tools: [],
+          githubAuth: { status: "idle", verificationUrl: null, userCode: null, message: null },
+        }),
+      },
+      shell: { openExternal: vi.fn(async () => {}) },
+    } as unknown as LocalApi;
+    writePrimaryEnvironmentDescriptor(config.environment);
+    setServerConfigSnapshot(config);
+    // The layout follows this computer's dictation status for Settings search.
+    __setEnvironmentApiOverrideForTests(environmentId, {
+      dictation: { subscribeStatus: () => () => undefined },
+    } as unknown as EnvironmentApi);
+  }
+
+  function syncProjects() {
+    useStore.getState().syncServerShellSnapshot(
+      {
+        snapshotSequence: 1,
+        projects: [
+          {
+            id: API,
+            kind: "workspace",
+            title: "api-service",
+            workspaceRoot: "/repo/api-service",
+            defaultModelSelection: null,
+            scripts: [],
+            createdAt: "2026-10-23T00:00:00.000Z",
+            updatedAt: "2026-10-23T00:00:00.000Z",
+          },
+        ],
+        threads: [],
+        updatedAt: "2026-10-23T00:00:00.000Z",
+      },
+      environmentId,
+    );
+  }
+
+  /**
+   * The real Settings layout (routes/settings.tsx) with its pages, under a
+   * home page to leave it for. The layout owns Restore defaults, place
+   * arrival and forgetting the Code tabs' pick when Settings closes.
+   */
+  async function renderSettingsApp(
+    initialEntry: string,
+    { hostedStatic = false }: { readonly hostedStatic?: boolean } = {},
+  ) {
+    const rootRoute = createRootRouteWithContext<{
+      authGateState: { status: "authenticated" | "hosted-static" };
+    }>()({
+      component: () => (
+        <TestAppProviders>
+          <SidebarProvider>
+            <TitleRow>
+              <Outlet />
+            </TitleRow>
+          </SidebarProvider>
+        </TestAppProviders>
+      ),
+    });
+    const settingsRoute = createRoute({
+      getParentRoute: () => rootRoute,
+      path: "/settings",
+      component: SettingsLayoutRoute.options.component as never,
+    });
+    const settingsPage = (
+      path: string,
+      route: {
+        readonly options: { readonly component?: unknown; readonly validateSearch?: unknown };
+      },
+    ) =>
+      createRoute({
+        getParentRoute: () => settingsRoute,
+        path,
+        component: route.options.component as never,
+        ...(route.options.validateSearch === undefined
+          ? {}
+          : { validateSearch: route.options.validateSearch as never }),
+      }) as unknown as AnyRoute;
+    const router = createRouter({
+      routeTree: rootRoute.addChildren([
+        createRoute({
+          getParentRoute: () => rootRoute,
+          path: "/",
+          component: () => <p>Threads home</p>,
+        }),
+        settingsRoute.addChildren([
+          settingsPage("/", SettingsIndexRoute),
+          settingsPage("general", SettingsGeneralRoute),
+          settingsPage("threads", SettingsThreadsRoute),
+          settingsPage("browser", SettingsBrowserRoute),
+          settingsPage("source-control", SettingsSourceControlRoute),
+          settingsPage("commits", SettingsCommitsRoute),
+          settingsPage("worktrees", SettingsWorktreesRoute),
+        ]),
+      ]),
+      history: createMemoryHistory({ initialEntries: [initialEntry] }),
+      context: { authGateState: { status: hostedStatic ? "hosted-static" : "authenticated" } },
+    });
+    mounted = await render(<RouterProvider router={router} />);
+    return router;
+  }
+
+  /** The window's title row, where a page's controls (Restore defaults) go at desktop width. */
+  function TitleRow({ children }: { readonly children: ReactNode }) {
+    const [slot, setSlot] = useState<HTMLElement | null>(null);
+    return (
+      <>
+        <div ref={setSlot} className="flex h-10" />
+        <TitleBarSlotContext value={slot}>{children}</TitleBarSlotContext>
+      </>
+    );
+  }
+
+  const scopeTrigger = () => page.getByTestId("source-control-scope-trigger");
+  const arrivedAt = (place: string) =>
+    document.querySelector(`[data-place="${place}"] > .place-arrival-overlay`) !== null;
+
+  beforeEach(async () => {
+    resetServerStateForTests();
+    await __resetLocalApiForTests();
+    resetSourceControlDiscoveryStateForTests();
+    localStorage.clear();
+    useSettingsSearchStore.getState().clear();
+    useCodeSettingsScopeStore.getState().clear();
+  });
+
+  afterEach(async () => {
+    await mounted?.unmount().catch(() => {});
+    mounted = null;
+    Reflect.deleteProperty(window, "nativeApi");
+    useSettingsSearchStore.getState().clear();
+    useCodeSettingsScopeStore.getState().clear();
+    await resetTestPage();
+    __resetEnvironmentApiOverridesForTests();
+    useStore.setState({ environmentStateById: {}, activeEnvironmentId: null });
+    resetPrimaryEnvironmentDescriptorForTests();
+    resetServerStateForTests();
+    await __resetLocalApiForTests();
+  });
+
+  it("draws the menu as five labeled clusters, without Browser outside the desktop app", async () => {
+    setUp(codeConfig());
+    mounted = await renderWithTestRouter(
+      <TestAppProviders>
+        <SidebarProvider>
+          <SettingsSidebarNav pathname="/settings/general" />
+        </SidebarProvider>
+      </TestAppProviders>,
+      "/settings/general",
+    );
+
+    const clusters = () =>
+      [...document.querySelectorAll<HTMLElement>('[role="group"][aria-labelledby]')].map(
+        (group) => [
+          document.getElementById(group.getAttribute("aria-labelledby")!)?.textContent,
+          [...group.querySelectorAll('[data-sidebar="menu-button"]')].map(
+            (button) => button.textContent,
+          ),
+        ],
+      );
+    await vi.waitFor(() =>
+      expect(clusters()).toEqual([
+        ["This app", ["General", "Appearance", "Alerts", "Keybindings"]],
+        ["Threads", ["Threads", "Archives"]],
+        [
+          "Agents",
+          [
+            "Providers",
+            "Agent abilities",
+            "Plugins & Skills",
+            "Agent Instructions",
+            "Devices",
+            "Computer & Chrome",
+          ],
+        ],
+        ["Code", ["Source Control", "Commits & pull requests", "Worktrees"]],
+        ["This computer", ["Connections", "Diagnostics"]],
+      ]),
+    );
+  });
+
+  it("lists the phone's tabs on its index in labeled clusters, each with what it holds", async () => {
+    setUp(codeConfig());
+    await renderSettingsApp("/settings", { hostedStatic: true });
+
+    const clusters = () =>
+      [...document.querySelectorAll<HTMLElement>('[role="group"][aria-labelledby]')].map(
+        (group) => [
+          document.getElementById(group.getAttribute("aria-labelledby")!)?.textContent,
+          [...group.querySelectorAll("a")].map((link) => link.getAttribute("href")),
+        ],
+      );
+    await vi.waitFor(() =>
+      expect(clusters()).toEqual([
+        ["This app", ["/settings/general", "/settings/appearance", "/settings/alerts"]],
+        ["Threads", ["/settings/threads", "/settings/archived"]],
+        [
+          "Agents",
+          [
+            "/settings/providers",
+            "/settings/abilities",
+            "/settings/plugins",
+            "/settings/instructions",
+          ],
+        ],
+        ["Code", ["/settings/source-control", "/settings/commits", "/settings/worktrees"]],
+        ["This computer", ["/settings/connections"]],
+      ]),
+    );
+    // The whole row is the link: its name, then what the page holds.
+    const alerts = page.getByRole("link", { name: /^Alerts/ });
+    await expect.element(alerts.getByText("Alerts", { exact: true })).toBeVisible();
+    await expect
+      .element(alerts.getByText(/^How this device tells you a thread needs you/))
+      .toBeVisible();
+    for (const link of document.querySelectorAll("a[href^='/settings/']")) {
+      expect(
+        link.querySelectorAll("span > span")[1]?.textContent,
+        link.getAttribute("href")!,
+      ).not.toBe("");
+    }
+  });
+
+  it("keeps the computer or project picked on one Code tab on the others, and forgets it once Settings closes", async () => {
+    setUp(codeConfig());
+    syncProjects();
+    const router = await renderSettingsApp("/settings/commits");
+
+    await expect.element(scopeTrigger()).toHaveTextContent("This computer");
+    await scopeTrigger().click();
+    await page.getByTestId(`source-control-scope-project-${API}`).click();
+    await expect.element(scopeTrigger()).toHaveTextContent("api-service");
+
+    // Worktrees opens on the project: its project rows, no computer-only ones.
+    await router.navigate({ to: "/settings/worktrees" });
+    await expect
+      .element(page.getByRole("heading", { name: "New worktrees", exact: true }))
+      .toBeVisible();
+    await expect.element(scopeTrigger()).toHaveTextContent("api-service");
+    await expect.element(page.getByText("New worktrees from")).toBeVisible();
+    await expect
+      .element(page.getByRole("textbox", { name: "Worktrees directory" }))
+      .not.toBeInTheDocument();
+    await expect
+      .element(page.getByRole("heading", { name: "Cleanup", exact: true }))
+      .not.toBeInTheDocument();
+
+    // Source Control picks only a computer, and leaves the project picked.
+    await router.navigate({ to: "/settings/source-control" });
+    await expect.element(page.getByRole("heading", { name: "Version control" })).toBeVisible();
+    await router.navigate({ to: "/settings/commits" });
+    await expect.element(scopeTrigger()).toHaveTextContent("api-service");
+
+    // Closing Settings forgets the pick: it opens on this computer again.
+    await router.navigate({ to: "/" });
+    await expect.element(page.getByText("Threads home")).toBeVisible();
+    expect(useCodeSettingsScopeStore.getState().choice).toBeNull();
+    await router.navigate({ to: "/settings/commits" });
+    await expect.element(scopeTrigger()).toHaveTextContent("This computer");
+  });
+
+  it("moves an old Source Control address on to Commits with its computer and project, and arrives", async () => {
+    setUp(codeConfig({ sourceControlProjectOverrides: { [API]: { branchPrefix: "api/" } } }));
+    syncProjects();
+    const router = await renderSettingsApp(
+      `/settings/source-control?environment=${environmentId}&project=%2Frepo%2Fapi-service#place=sourceControl.branchPrefix&n=1`,
+    );
+
+    await vi.waitFor(() => {
+      expect(router.state.location.pathname).toBe("/settings/commits");
+      expect(router.state.location.search).toEqual({
+        environment: environmentId,
+        project: "/repo/api-service",
+      });
+    });
+    await expect.element(scopeTrigger()).toHaveTextContent("api-service");
+    await expect.element(page.getByRole("textbox", { name: "Branch prefix" })).toHaveValue("api/");
+    await vi.waitFor(() => expect(arrivedAt("sourceControl.branchPrefix")).toBe(true));
+  });
+
+  it("keeps a project-only address's project through the hop to Commits, for projects that load late", async () => {
+    setUp(codeConfig({ sourceControlProjectOverrides: { [API]: { branchPrefix: "api/" } } }));
+    const router = await renderSettingsApp(
+      "/settings/source-control?project=%2Frepo%2Fapi-service#place=sourceControl.branchPrefix&n=1",
+    );
+
+    await vi.waitFor(() => {
+      expect(router.state.location.pathname).toBe("/settings/commits");
+      expect(router.state.location.search).toEqual({ project: "/repo/api-service" });
+    });
+    await expect.element(page.getByText("Loading project settings...")).toBeVisible();
+
+    syncProjects();
+    await expect.element(scopeTrigger()).toHaveTextContent("api-service");
+    await expect.element(page.getByRole("textbox", { name: "Branch prefix" })).toHaveValue("api/");
+    await vi.waitFor(() => expect(arrivedAt("sourceControl.branchPrefix")).toBe(true));
+  });
+
+  it("arrives at Cleanup from a project's thread on this computer's Worktrees, where it shows", async () => {
+    setUp(codeConfig());
+    syncProjects();
+    await renderSettingsApp(
+      `/settings/worktrees?environment=${environmentId}&project=%2Frepo%2Fapi-service#place=worktrees.cleanup&n=1`,
+    );
+
+    await expect.element(scopeTrigger()).toHaveTextContent("This computer");
+    await expect.element(page.getByRole("heading", { name: "Cleanup", exact: true })).toBeVisible();
+    await vi.waitFor(() => expect(arrivedAt("worktrees.cleanup")).toBe(true));
+  });
+
+  it("restores from General only General's settings, Sending while an agent works among them", async () => {
+    // A Threads setting differs from its default; General's button doesn't see it.
+    setUp(codeConfig({ continueAfterRestart: !DEFAULT_SERVER_SETTINGS.continueAfterRestart }));
+    await renderSettingsApp("/settings/general");
+
+    const restore = page.getByRole("button", { name: "Restore defaults" });
+    await expect.element(restore).toBeDisabled();
+
+    const sending = page.getByRole("combobox", { name: "Sending while an agent works" });
+    await sending.click();
+    await page.getByRole("option", { name: "Send when done" }).click();
+    await expect.element(sending).toHaveTextContent("Send when done");
+    await expect.element(restore).toBeEnabled();
+
+    await restore.click();
+    await vi.waitFor(() =>
+      expect(updateClientSettings).toHaveBeenLastCalledWith(
+        expect.objectContaining({ followUpDelivery: "steer" }),
+      ),
+    );
+    await expect
+      .element(page.getByRole("combobox", { name: "Sending while an agent works" }))
+      .toHaveTextContent("Steer now");
+    for (const [patch] of updateSettings.mock.calls) {
+      expect(patch).not.toHaveProperty("continueAfterRestart");
+    }
+  });
+
+  it("restores from Threads a branch New worktrees from kept after a switch back to Default", async () => {
+    setUp(codeConfig({ newWorktreeBase: { from: "default", branch: "develop" } }));
+    await renderSettingsApp("/settings/threads");
+
+    const restore = page.getByRole("button", { name: "Restore defaults" });
+    await expect.element(restore).toBeEnabled();
+    await restore.click();
+    await vi.waitFor(() =>
+      expect(updateSettings).toHaveBeenCalledWith(
+        expect.objectContaining({ newWorktreeBase: { from: "default", branch: "" } }),
+      ),
+    );
+  });
+
+  it("has no Restore defaults on Browser opened in a web browser, where the page is only a note", async () => {
+    setUp(codeConfig());
+    const router = await renderSettingsApp("/settings/browser");
+
+    await expect
+      .element(page.getByText("The built-in browser is part of the Threadlines desktop app."))
+      .toBeVisible();
+    await expect
+      .element(page.getByRole("button", { name: "Restore defaults" }))
+      .not.toBeInTheDocument();
+
+    await router.navigate({ to: "/settings/general" });
+    await expect.element(page.getByRole("button", { name: "Restore defaults" })).toBeVisible();
   });
 });
 
@@ -11263,6 +12143,81 @@ describe("ProviderSettingsPanel suggestions", () => {
     const opencodeSwitch = page.getByRole("switch", { name: "OpenCode suggestions" });
     await expect.element(opencodeSwitch).toBeInTheDocument();
     await expect.element(opencodeSwitch).toBeChecked();
+  });
+
+  it("opens the Claude card's Configuration on arrival at Claude Code Mode", async () => {
+    setServerConfigSnapshot(createBaseServerConfig());
+
+    await renderWithTestRouter(
+      <TestAppProviders>
+        <ProviderSettingsPanel />
+      </TestAppProviders>,
+      "/#place=threads.claudeCodeMode&n=1",
+    );
+
+    await expect
+      .element(page.getByRole("switch", { name: "Enable Claude Code Mode" }))
+      .toBeVisible();
+    await expect.element(page.getByRole("switch", { name: "Claude suggestions" })).toBeVisible();
+    expect(document.querySelectorAll('[data-place="providers.claude"]')).toHaveLength(1);
+  });
+
+  it("emits Claude row place anchors only on the designated Claude account card", async () => {
+    const workId = ProviderInstanceId.make("claudeAgent_work_ab12cd");
+    const baseConfig = createBaseServerConfig();
+    const defaultClaude = createClaudeProvider();
+    setServerConfigSnapshot({
+      ...baseConfig,
+      settings: {
+        ...baseConfig.settings,
+        providerInstances: {
+          ...baseConfig.settings.providerInstances,
+          [workId]: {
+            driver: ProviderDriverKind.make("claudeAgent"),
+            displayName: "Work",
+            accentColor: "#16a34a",
+            enabled: true,
+            config: { accountFolder: "/state/accounts/claudeAgent_work_ab12cd" },
+          },
+        },
+      },
+      providers: [
+        {
+          ...defaultClaude,
+          instanceId: workId,
+          displayName: "Work",
+          accentColor: "#16a34a",
+        },
+        defaultClaude,
+      ],
+    });
+
+    await renderWithTestRouter(
+      <TestAppProviders>
+        <ProviderSettingsPanel />
+      </TestAppProviders>,
+      "/#place=threads.claudeCodeMode&n=1",
+    );
+
+    // Open the non-default Claude account's Configuration tab too.
+    await openProviderDetails("Claude · Work", workId);
+    const workRow = document.querySelector<HTMLElement>(`[data-provider-instance-id="${workId}"]`);
+    expect(workRow).not.toBeNull();
+    await page.elementLocator(workRow!).getByRole("button", { name: "Configuration" }).click();
+
+    await vi.waitFor(() => {
+      expect(document.querySelectorAll('[aria-label="Enable Claude Code Mode"]')).toHaveLength(2);
+    });
+
+    const claudeSections = document.querySelectorAll('[data-place="providers.claude"]');
+    const workflowRows = document.querySelectorAll('[data-place="threads.claudeWorkflowSize"]');
+    const codeModeRows = document.querySelectorAll('[data-place="threads.claudeCodeMode"]');
+    expect(claudeSections).toHaveLength(1);
+    expect(workflowRows).toHaveLength(1);
+    expect(codeModeRows).toHaveLength(1);
+    expect(claudeSections[0]!.contains(workflowRows[0]!)).toBe(true);
+    expect(claudeSections[0]!.contains(codeModeRows[0]!)).toBe(true);
+    expect(workRow!.contains(codeModeRows[0]!)).toBe(false);
   });
 });
 

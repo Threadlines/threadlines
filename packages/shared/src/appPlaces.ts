@@ -497,6 +497,24 @@ const PAGES = [
     scope: "device",
   },
   {
+    id: "settings.alerts",
+    kind: "page",
+    title: "Alerts",
+    about:
+      "How this device tells you a thread needs you, finished or failed, and the web addresses that hear about it too.",
+    route: { to: "/settings/alerts" },
+    keywords: ["notifications", "push", "sound", "webhook"],
+  },
+  {
+    id: "settings.browser",
+    kind: "page",
+    title: "Browser",
+    about: "Where links open, the size browser pages open at, and which sites agents can visit.",
+    route: { to: "/settings/browser" },
+    keywords: ["links", "web", "sites", "cookies"],
+    appliesWhen: "desktop",
+  },
+  {
     id: "settings.threads",
     kind: "page",
     title: "Threads",
@@ -520,6 +538,14 @@ const PAGES = [
     value: { kind: "state", state: "providers" },
   },
   {
+    id: "settings.abilities",
+    kind: "page",
+    title: "Agent abilities",
+    about: "What agents may start, show and ask for inside your threads.",
+    route: { to: "/settings/abilities" },
+    keywords: ["permissions", "allow", "rooms", "notes"],
+  },
+  {
     id: "settings.plugins",
     kind: "page",
     title: "Plugins & Skills",
@@ -541,10 +567,28 @@ const PAGES = [
     id: "settings.sourceControl",
     kind: "page",
     title: "Source Control",
-    about: "How Threadlines works with Git and the sites that host your code.",
+    about: "Git on this computer, and the accounts for the sites that host your code.",
     route: { to: "/settings/source-control" },
     target: "thread",
     keywords: ["git", "github", "pull request"],
+  },
+  {
+    id: "settings.commits",
+    kind: "page",
+    title: "Commits & pull requests",
+    about: "How commits and pull requests are made and written, and what agents may do with Git.",
+    route: { to: "/settings/commits" },
+    target: "thread",
+    keywords: ["git", "commit", "pr", "pull request", "review"],
+  },
+  {
+    id: "settings.worktrees",
+    kind: "page",
+    title: "Worktrees",
+    about: "Where worktrees live, how their branches are named, and when unused ones are removed.",
+    route: { to: "/settings/worktrees" },
+    target: "thread",
+    keywords: ["worktree", "checkout", "cleanup"],
   },
   {
     id: "settings.connections",
@@ -594,6 +638,7 @@ const PAGES = [
     title: "Diagnostics",
     about: "CPU by thread, slow requests, live processes and recent failures on this computer.",
     route: { to: "/settings/diagnostics" },
+    keywords: ["logs", "traces", "otel"],
   },
   {
     id: "fleet",
@@ -687,9 +732,9 @@ const SECTIONS = [
   {
     id: "general.alerts",
     kind: "section",
-    parent: "settings.general",
-    title: "Alerts",
-    about: "How this device tells you a thread needs you, finished or failed.",
+    parent: "settings.alerts",
+    title: "On this device",
+    about: "The sound and the alerts this device gives when a thread needs you, finishes or fails.",
     scope: "device",
     keywords: ["notifications", "push", "sound"],
   },
@@ -722,16 +767,30 @@ const SECTIONS = [
     kind: "section",
     parent: "settings.general",
     title: "This computer",
-    about:
-      "Keeping this computer awake, where new projects start, which browser opens links, the size its pages open at, and which sites agents can visit.",
+    about: "Keeping this computer awake, running in the background, and where new projects start.",
   },
   {
     id: "general.about",
     kind: "section",
     parent: "settings.general",
     title: "Privacy & about",
-    about: "The app's version and update track, usage analytics, and diagnostics.",
+    about: "The app's version and update track, usage analytics, and reporting a problem.",
     keywords: ["version", "update", "nightly", "stable"],
+  },
+  // Browser
+  {
+    id: "browser.linksAndPages",
+    kind: "section",
+    parent: "settings.browser",
+    title: "Links and pages",
+    about: "Where links open, the size new tabs open at, and the address bar's search engine.",
+  },
+  {
+    id: "browser.sitesAndSignIns",
+    kind: "section",
+    parent: "settings.browser",
+    title: "Sites and sign-ins",
+    about: "Which sites agents may open, how sign-ins are kept, and clearing them.",
   },
   // Appearance
   {
@@ -760,16 +819,39 @@ const SECTIONS = [
     kind: "section",
     parent: "settings.threads",
     title: "New threads",
+    about: "The agent and room new threads start with, and where they start.",
+  },
+  {
+    id: "threads.keepingGoing",
+    kind: "section",
+    parent: "settings.threads",
+    title: "Keeping going",
     about:
-      "The agent and room new threads start with, where they start, and what agents in them may do.",
+      "What picks work back up after a usage limit or a restart, and warming agents up as you type.",
+  },
+  // Agent abilities
+  {
+    id: "abilities.agents",
+    kind: "section",
+    parent: "settings.abilities",
+    title: "What agents may do",
+    about: "What a thread's agent may start, show and ask for.",
   },
   {
     id: "threads.rooms",
     kind: "section",
-    parent: "settings.threads",
+    parent: "settings.abilities",
     title: "Rooms",
     about: "Threads with more than one agent, and whether agents may bring in others.",
   },
+  {
+    id: "abilities.projectNotes",
+    kind: "section",
+    parent: "settings.abilities",
+    title: "Project notes",
+    about: "Whether agents may leave notes for later threads in a project.",
+  },
+  // Threads
   {
     id: "threads.titlesAndWriting",
     kind: "section",
@@ -817,6 +899,13 @@ const SECTIONS = [
     about:
       "Suggested next messages in the composer after a reply, in each enabled agent's Configuration tab.",
     keywords: ["autocomplete", "prompt suggestions", "tab"],
+  },
+  {
+    id: "providers.claude",
+    kind: "section",
+    parent: "settings.providers",
+    title: "Claude",
+    about: "Claude-only settings, in Claude's Configuration tab.",
   },
   {
     id: "providers.community",
@@ -914,7 +1003,7 @@ const SECTIONS = [
   {
     id: "instructions.notesMode",
     kind: "row",
-    parent: "instructions.notes",
+    parent: "abilities.projectNotes",
     title: "Notes agents write",
     about:
       "Whether agents may write project notes: Off, Ask me first (each note is a suggestion you keep or discard), or Keep without asking. One setting for every project on this computer.",
@@ -952,9 +1041,10 @@ const SECTIONS = [
   {
     id: "sourceControl.commitsAndBranches",
     kind: "section",
-    parent: "settings.sourceControl",
-    title: "Commits and branches",
-    about: "Default commit button, default-branch pushes, branch naming, and worktree submodules.",
+    parent: "settings.commits",
+    title: "Commits and writing",
+    about:
+      "The default commit button, default-branch pushes, branch naming, and how commit and pull request text is written.",
   },
   {
     id: "sourceControl.providers",
@@ -987,15 +1077,15 @@ const SECTIONS = [
   {
     id: "sourceControl.reviewsAndPullRequests",
     kind: "section",
-    parent: "settings.sourceControl",
+    parent: "settings.commits",
     title: "Reviews and pull requests",
-    about: "Default code reviewer, pull request auto-fix defaults, and GitHub merge trailers.",
+    about: "Default code reviewer, pull request auto-fix, templates, and GitHub merge trailers.",
     keywords: ["code review", "pull request", "auto-fix", "co-author"],
   },
   {
     id: "sourceControl.agentGitRules",
     kind: "section",
-    parent: "settings.sourceControl",
+    parent: "settings.commits",
     title: "Agent Git rules",
     about:
       "Limit commits, pushes, force-pushes, pull requests, and AI co-author trailers for agents by run type.",
@@ -1011,12 +1101,21 @@ const SECTIONS = [
       "child threads",
     ],
   },
+  // Worktrees
   {
-    id: "sourceControl.textGeneration",
+    id: "worktrees.newWorktrees",
     kind: "section",
-    parent: "settings.sourceControl",
-    title: "Text generation",
-    about: "How commit messages and pull requests are written, and by which model.",
+    parent: "settings.worktrees",
+    title: "New worktrees",
+    about:
+      "Where new worktrees are created, how their branches are named, and whether submodules come along.",
+  },
+  {
+    id: "worktrees.cleanup",
+    kind: "section",
+    parent: "settings.worktrees",
+    title: "Cleanup",
+    about: "Removing unused worktrees automatically, and deleting their merged branches.",
   },
   // Connections
   {
@@ -1085,11 +1184,10 @@ const SECTIONS = [
   {
     id: "connections.assistantAlerts",
     kind: "section",
-    parent: "settings.connections",
+    parent: "settings.alerts",
     title: "Alerts to a web address",
     about:
       "Web addresses (a Grok routine's webhook, say) this computer sends a signed alert to when a thread needs you, finishes or fails, each with the kinds and projects it gets; Finished can be only the turns you ask an agent to alert about. An alert carries only the kind, the project, the computer and a link, never a thread's title or what its agents wrote.",
-    route: { to: "/settings/connections", search: { section: "assistants" } },
     keywords: ["webhook", "grok routine", "routine", "notify", "signed", "authorization"],
     // It sends word of threads off this computer, to any address it's given.
     widensAgents: true,
@@ -1559,7 +1657,7 @@ const ROWS = [
   {
     id: "general.openLinksIn",
     kind: "row",
-    parent: "general.thisComputer",
+    parent: "browser.linksAndPages",
     title: "Open links in",
     about: "Where chat and terminal links open. Right-click a link for the other choice.",
     keywords: ["browser", "built-in browser", "external browser"],
@@ -1576,7 +1674,7 @@ const ROWS = [
   {
     id: "general.browserPageSize",
     kind: "row",
-    parent: "general.thisComputer",
+    parent: "browser.linksAndPages",
     title: "Browser page size",
     about:
       "The size new tabs in the browser panel open at. Responsive fills the panel; a set size shrinks to fit it.",
@@ -1606,7 +1704,7 @@ const ROWS = [
   {
     id: "general.browserSearchEngine",
     kind: "row",
-    parent: "general.thisComputer",
+    parent: "browser.linksAndPages",
     title: "Browser search engine",
     about: "Where the browser's address bar searches when you type words instead of an address.",
     keywords: ["address bar", "google", "duckduckgo", "bing", "brave", "kagi"],
@@ -1623,7 +1721,7 @@ const ROWS = [
   {
     id: "general.sitesAgentsCanVisit",
     kind: "row",
-    parent: "general.thisComputer",
+    parent: "browser.sitesAndSignIns",
     title: "Sites agents can visit",
     about: "Which sites agents may open in the browser panel without asking first.",
     keywords: ["browser", "allowed sites", "domains"],
@@ -1634,7 +1732,7 @@ const ROWS = [
   {
     id: "general.browserSignIns",
     kind: "row",
-    parent: "general.thisComputer",
+    parent: "browser.sitesAndSignIns",
     title: "Browser sign-ins",
     about:
       "Shared: sign in to a site once for every project and its agents. Per project: each keeps its own sign-ins and site data.",
@@ -1646,7 +1744,7 @@ const ROWS = [
   {
     id: "general.clearBrowserData",
     kind: "row",
-    parent: "general.thisComputer",
+    parent: "browser.sitesAndSignIns",
     title: "Clear all browser data",
     about: "Signs you out of every site in the built-in browser, in every project.",
     keywords: ["cookies", "sign out"],
@@ -1682,14 +1780,6 @@ const ROWS = [
       "Anonymous usage counts that show us installs and reliability. Never prompts, code, file paths, repository names, terminal output, or secrets.",
     keywords: ["telemetry", "privacy", "tracking"],
     value: onOff((settings) => settings.usageAnalyticsEnabled),
-  },
-  {
-    id: "general.diagnostics",
-    kind: "row",
-    parent: "general.about",
-    title: "Diagnostics",
-    about: "Where this computer's traces go, with a link to the Diagnostics page.",
-    keywords: ["logs", "traces", "otel"],
   },
   {
     id: "general.reportProblem",
@@ -1809,7 +1899,7 @@ const ROWS = [
   {
     id: "threads.agentThreads",
     kind: "row",
-    parent: "threads.newThreads",
+    parent: "abilities.agents",
     title: "Agents can start threads",
     about:
       "Whether a thread's agent may start threads of its own and change scheduled tasks: Off, Ask me first, or Automatic.",
@@ -1824,7 +1914,7 @@ const ROWS = [
   {
     id: "threads.agentThreadsShareWorktrees",
     kind: "row",
-    parent: "threads.newThreads",
+    parent: "abilities.agents",
     title: "Threads can share a checkout",
     about:
       "An agent can put a thread it starts or messages in another thread's checkout instead of a new worktree, so both work on the same files.",
@@ -1835,7 +1925,7 @@ const ROWS = [
   {
     id: "threads.agentPages",
     kind: "row",
-    parent: "threads.newThreads",
+    parent: "abilities.agents",
     title: "Agent pages",
     about:
       "Agents can show a chart, diagram, mockup or document as a page in their reply. Pages already shown stay when this is off.",
@@ -1846,7 +1936,7 @@ const ROWS = [
   {
     id: "threads.claudeArtifacts",
     kind: "row",
-    parent: "threads.newThreads",
+    parent: "abilities.agents",
     title: "Claude artifacts",
     about: "Claude can publish a page to claude.ai for a link you can share. Needs agent pages.",
     keywords: ["share", "publish"],
@@ -1856,10 +1946,10 @@ const ROWS = [
   {
     id: "threads.claudeCodeMode",
     kind: "row",
-    parent: "threads.newThreads",
+    parent: "providers.claude",
     title: "Claude Code Mode",
     about:
-      "Experimental. Claude writes a short script that runs several tools in one step, which uses less context. Applies to new Claude chats.",
+      "In Claude's Configuration tab. Experimental. Claude writes a short script that runs several tools in one step, which uses less context. Applies to new Claude chats.",
     keywords: ["code mode", "repl", "scripts", "experimental", "claude"],
     value: onOff((settings) => settings.enableClaudeCodeMode === true),
     widensAgents: true,
@@ -1867,9 +1957,9 @@ const ROWS = [
   {
     id: "threads.claudeWorkflowSize",
     kind: "row",
-    parent: "threads.newThreads",
+    parent: "providers.claude",
     title: "Claude workflow size",
-    about: "How many agents Claude aims for in a workflow.",
+    about: "In Claude's Configuration tab. How many agents Claude aims for in a workflow.",
     widensAgents: true,
   },
   {
@@ -1915,7 +2005,7 @@ const ROWS = [
   {
     id: "threads.continueAfterUsageLimits",
     kind: "row",
-    parent: "threads.newThreads",
+    parent: "threads.keepingGoing",
     title: "Continue after usage limits",
     about:
       "When a Claude or Codex usage limit stops a thread, it continues on its own once the limit resets, including threads an agent started, which answer it after. Each limit's notice above the composer also has a Continue at reset switch.",
@@ -1926,7 +2016,7 @@ const ROWS = [
   {
     id: "threads.continueAfterRestart",
     kind: "row",
-    parent: "threads.newThreads",
+    parent: "threads.keepingGoing",
     title: "Continue after a restart",
     about:
       "When Threadlines quits, updates or crashes while an agent works on something you asked for, the agent picks it back up when Threadlines starts again.",
@@ -1937,7 +2027,7 @@ const ROWS = [
   {
     id: "threads.commandRequests",
     kind: "row",
-    parent: "threads.newThreads",
+    parent: "abilities.agents",
     title: "Command requests",
     about:
       "Agents can ask you to run a command they can't run themselves, as a card you run from the chat. Cards already shown stay when this is off.",
@@ -1948,7 +2038,7 @@ const ROWS = [
   {
     id: "threads.startWhileTyping",
     kind: "row",
-    parent: "threads.newThreads",
+    parent: "threads.keepingGoing",
     title: "Start agents while you type",
     about:
       "Stopped agents warm up in the background as you type, so your message gets a faster first reply.",
@@ -1988,7 +2078,8 @@ const ROWS = [
     kind: "row",
     parent: "threads.titlesAndWriting",
     title: "Writing model",
-    about: "Writes thread titles. Also commit and PR text, unless Source Control picks its own.",
+    about:
+      "Writes thread titles. Also commit and PR text, unless Commits & pull requests picks its own.",
     keywords: ["title model", "text generation"],
     ...editableServerModel("textGenerationModelSelection", { role: "writing" }),
   },
@@ -2218,7 +2309,7 @@ const ROWS = [
   {
     id: "sourceControl.autoNameWorktreeBranches",
     kind: "row",
-    parent: "sourceControl.commitsAndBranches",
+    parent: "worktrees.newWorktrees",
     title: "Auto-name worktree branches",
     about:
       "Rename a new worktree's temporary branch automatically based on your first message in the thread.",
@@ -2228,7 +2319,7 @@ const ROWS = [
   {
     id: "sourceControl.worktreeSubmodules",
     kind: "row",
-    parent: "sourceControl.commitsAndBranches",
+    parent: "worktrees.newWorktrees",
     title: "Worktree submodules",
     about: "Initialize Git submodules automatically when creating a new worktree.",
     keywords: ["submodules", "worktree", "gitmodules", "recursive"],
@@ -2241,7 +2332,7 @@ const ROWS = [
   {
     id: "sourceControl.worktreesDirectory",
     kind: "row",
-    parent: "sourceControl.commitsAndBranches",
+    parent: "worktrees.newWorktrees",
     title: "Worktrees directory",
     about:
       "Folder where Threadlines creates new worktrees. Leave blank to use the default ~/.threadlines/worktrees folder.",
@@ -2251,7 +2342,7 @@ const ROWS = [
   {
     id: "sourceControl.autoCleanupWorktrees",
     kind: "row",
-    parent: "sourceControl.commitsAndBranches",
+    parent: "worktrees.cleanup",
     title: "Clean up unused worktrees",
     about:
       "Automatically remove unused Threadlines worktrees that have no uncommitted or ignored files and whose branch is already merged.",
@@ -2265,7 +2356,7 @@ const ROWS = [
   {
     id: "sourceControl.autoCleanupWorktreesDeleteBranch",
     kind: "row",
-    parent: "sourceControl.commitsAndBranches",
+    parent: "worktrees.cleanup",
     title: "Delete merged branches during cleanup",
     about:
       "Also delete the local branch when automatic worktree cleanup removes a merged worktree.",
@@ -2457,7 +2548,7 @@ const ROWS = [
   {
     id: "sourceControl.writingStyle",
     kind: "row",
-    parent: "sourceControl.textGeneration",
+    parent: "sourceControl.commitsAndBranches",
     title: "Source control writing style",
     about:
       "How commit messages and pull requests are written: in the repository's style, as Conventional Commits, or by your own instructions.",
@@ -2487,7 +2578,7 @@ const ROWS = [
   {
     id: "sourceControl.followPrTemplates",
     kind: "row",
-    parent: "sourceControl.textGeneration",
+    parent: "sourceControl.reviewsAndPullRequests",
     title: "Follow PR templates",
     about:
       "Structures PR descriptions using the repository's pull request template when one is available.",
@@ -2504,7 +2595,7 @@ const ROWS = [
   {
     id: "sourceControl.writerModel",
     kind: "row",
-    parent: "sourceControl.textGeneration",
+    parent: "sourceControl.commitsAndBranches",
     title: "Source control writer model",
     about:
       "Optional model override for commit messages, PR titles and descriptions, and branch names. Off uses the writing model from Settings › Threads.",
@@ -2712,6 +2803,10 @@ const MOVED_PLACES: ReadonlyMap<string, PlaceId> = new Map([
   // November 2026: provider suggestion toggles moved from Threads to Providers.
   ["threads.claudeSuggestions", "providers.claudeSuggestions"],
   ["threads.codexSuggestions", "providers.codexSuggestions"],
+  // December 2026: Settings rework. Diagnostics joined the menu, and Source
+  // Control's writing settings joined Commits and writing.
+  ["general.diagnostics", "settings.diagnostics"],
+  ["sourceControl.textGeneration", "sourceControl.commitsAndBranches"],
 ]);
 
 /** The place an id names now, following moves; null for an id this build doesn't know. */
@@ -2746,7 +2841,7 @@ const isSettingsPage = (page: AppPlaceSpec) => page.route?.to.startsWith("/setti
 
 /**
  * Where a place is, as the user reads it on screen:
- * "Settings › Threads › New threads › Agents can start threads", "Fleet › Works with other computers".
+ * "Settings › Agent abilities › What agents may do › Agents can start threads", "Fleet › Works with other computers".
  */
 export function placePathLabel(id: PlaceId): string {
   const chain = placeChain(id);

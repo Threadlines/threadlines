@@ -77,7 +77,7 @@ export interface SettingsSearchResults {
   readonly countByPage: ReadonlyMap<SettingsPagePlaceId, number>;
 }
 
-/** The Settings pages in the menu (Diagnostics, opened from General, is not one). */
+/** The Settings pages in the menu. */
 const MENU_PAGES: ReadonlyMap<string, SettingsPagePlaceId> = new Map(
   SETTINGS_NAV_ITEMS.map((item) => [item.place, item.place]),
 );

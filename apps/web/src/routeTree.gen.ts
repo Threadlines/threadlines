@@ -23,8 +23,12 @@ import { Route as ChatScheduledRouteImport } from './routes/_chat.scheduled'
 import { Route as ChatTerminalsRouteImport } from './routes/_chat.terminals'
 import { Route as ChatUsageRouteImport } from './routes/_chat.usage'
 import { Route as SettingsIndexRouteImport } from './routes/settings.index'
+import { Route as SettingsAbilitiesRouteImport } from './routes/settings.abilities'
+import { Route as SettingsAlertsRouteImport } from './routes/settings.alerts'
 import { Route as SettingsAppearanceRouteImport } from './routes/settings.appearance'
 import { Route as SettingsArchivedRouteImport } from './routes/settings.archived'
+import { Route as SettingsBrowserRouteImport } from './routes/settings/browser'
+import { Route as SettingsCommitsRouteImport } from './routes/settings.commits'
 import { Route as SettingsComputerRouteImport } from './routes/settings.computer'
 import { Route as SettingsConnectionsRouteImport } from './routes/settings.connections'
 import { Route as SettingsDevicesRouteImport } from './routes/settings.devices'
@@ -36,6 +40,7 @@ import { Route as SettingsPluginsRouteImport } from './routes/settings.plugins'
 import { Route as SettingsProvidersRouteImport } from './routes/settings.providers'
 import { Route as SettingsSourceControlRouteImport } from './routes/settings.source-control'
 import { Route as SettingsThreadsRouteImport } from './routes/settings.threads'
+import { Route as SettingsWorktreesRouteImport } from './routes/settings.worktrees'
 import { Route as ChatEnvironmentIdThreadIdRouteImport } from './routes/_chat.$environmentId.$threadId'
 import { Route as ChatDraftDraftIdRouteImport } from './routes/_chat.draft.$draftId'
 import { Route as ChatFleetIndexRouteImport } from './routes/_chat.fleet.index'
@@ -112,6 +117,16 @@ const SettingsIndexRoute = SettingsIndexRouteImport.update({
   path: '/',
   getParentRoute: () => SettingsRoute,
 } as any)
+const SettingsAbilitiesRoute = SettingsAbilitiesRouteImport.update({
+  id: '/abilities',
+  path: '/abilities',
+  getParentRoute: () => SettingsRoute,
+} as any)
+const SettingsAlertsRoute = SettingsAlertsRouteImport.update({
+  id: '/alerts',
+  path: '/alerts',
+  getParentRoute: () => SettingsRoute,
+} as any)
 const SettingsAppearanceRoute = SettingsAppearanceRouteImport.update({
   id: '/appearance',
   path: '/appearance',
@@ -120,6 +135,16 @@ const SettingsAppearanceRoute = SettingsAppearanceRouteImport.update({
 const SettingsArchivedRoute = SettingsArchivedRouteImport.update({
   id: '/archived',
   path: '/archived',
+  getParentRoute: () => SettingsRoute,
+} as any)
+const SettingsBrowserRoute = SettingsBrowserRouteImport.update({
+  id: '/browser',
+  path: '/browser',
+  getParentRoute: () => SettingsRoute,
+} as any)
+const SettingsCommitsRoute = SettingsCommitsRouteImport.update({
+  id: '/commits',
+  path: '/commits',
   getParentRoute: () => SettingsRoute,
 } as any)
 const SettingsComputerRoute = SettingsComputerRouteImport.update({
@@ -177,6 +202,11 @@ const SettingsThreadsRoute = SettingsThreadsRouteImport.update({
   path: '/threads',
   getParentRoute: () => SettingsRoute,
 } as any)
+const SettingsWorktreesRoute = SettingsWorktreesRouteImport.update({
+  id: '/worktrees',
+  path: '/worktrees',
+  getParentRoute: () => SettingsRoute,
+} as any)
 const ChatEnvironmentIdThreadIdRoute =
   ChatEnvironmentIdThreadIdRouteImport.update({
     id: '/$environmentId/$threadId',
@@ -223,8 +253,12 @@ export interface FileRoutesByFullPath {
   '/scheduled': typeof ChatScheduledRoute
   '/terminals': typeof ChatTerminalsRoute
   '/usage': typeof ChatUsageRoute
+  '/settings/abilities': typeof SettingsAbilitiesRoute
+  '/settings/alerts': typeof SettingsAlertsRoute
   '/settings/appearance': typeof SettingsAppearanceRoute
   '/settings/archived': typeof SettingsArchivedRoute
+  '/settings/browser': typeof SettingsBrowserRoute
+  '/settings/commits': typeof SettingsCommitsRoute
   '/settings/computer': typeof SettingsComputerRoute
   '/settings/connections': typeof SettingsConnectionsRoute
   '/settings/devices': typeof SettingsDevicesRoute
@@ -236,6 +270,7 @@ export interface FileRoutesByFullPath {
   '/settings/providers': typeof SettingsProvidersRoute
   '/settings/source-control': typeof SettingsSourceControlRoute
   '/settings/threads': typeof SettingsThreadsRoute
+  '/settings/worktrees': typeof SettingsWorktreesRoute
   '/settings/': typeof SettingsIndexRoute
   '/$environmentId/$threadId': typeof ChatEnvironmentIdThreadIdRoute
   '/draft/$draftId': typeof ChatDraftDraftIdRoute
@@ -254,8 +289,12 @@ export interface FileRoutesByTo {
   '/scheduled': typeof ChatScheduledRoute
   '/terminals': typeof ChatTerminalsRoute
   '/usage': typeof ChatUsageRoute
+  '/settings/abilities': typeof SettingsAbilitiesRoute
+  '/settings/alerts': typeof SettingsAlertsRoute
   '/settings/appearance': typeof SettingsAppearanceRoute
   '/settings/archived': typeof SettingsArchivedRoute
+  '/settings/browser': typeof SettingsBrowserRoute
+  '/settings/commits': typeof SettingsCommitsRoute
   '/settings/computer': typeof SettingsComputerRoute
   '/settings/connections': typeof SettingsConnectionsRoute
   '/settings/devices': typeof SettingsDevicesRoute
@@ -267,6 +306,7 @@ export interface FileRoutesByTo {
   '/settings/providers': typeof SettingsProvidersRoute
   '/settings/source-control': typeof SettingsSourceControlRoute
   '/settings/threads': typeof SettingsThreadsRoute
+  '/settings/worktrees': typeof SettingsWorktreesRoute
   '/': typeof ChatIndexRoute
   '/settings': typeof SettingsIndexRoute
   '/$environmentId/$threadId': typeof ChatEnvironmentIdThreadIdRoute
@@ -290,8 +330,12 @@ export interface FileRoutesById {
   '/_chat/scheduled': typeof ChatScheduledRoute
   '/_chat/terminals': typeof ChatTerminalsRoute
   '/_chat/usage': typeof ChatUsageRoute
+  '/settings/abilities': typeof SettingsAbilitiesRoute
+  '/settings/alerts': typeof SettingsAlertsRoute
   '/settings/appearance': typeof SettingsAppearanceRoute
   '/settings/archived': typeof SettingsArchivedRoute
+  '/settings/browser': typeof SettingsBrowserRoute
+  '/settings/commits': typeof SettingsCommitsRoute
   '/settings/computer': typeof SettingsComputerRoute
   '/settings/connections': typeof SettingsConnectionsRoute
   '/settings/devices': typeof SettingsDevicesRoute
@@ -303,6 +347,7 @@ export interface FileRoutesById {
   '/settings/providers': typeof SettingsProvidersRoute
   '/settings/source-control': typeof SettingsSourceControlRoute
   '/settings/threads': typeof SettingsThreadsRoute
+  '/settings/worktrees': typeof SettingsWorktreesRoute
   '/_chat/': typeof ChatIndexRoute
   '/settings/': typeof SettingsIndexRoute
   '/_chat/$environmentId/$threadId': typeof ChatEnvironmentIdThreadIdRoute
@@ -327,8 +372,12 @@ export interface FileRouteTypes {
     | '/scheduled'
     | '/terminals'
     | '/usage'
+    | '/settings/abilities'
+    | '/settings/alerts'
     | '/settings/appearance'
     | '/settings/archived'
+    | '/settings/browser'
+    | '/settings/commits'
     | '/settings/computer'
     | '/settings/connections'
     | '/settings/devices'
@@ -340,6 +389,7 @@ export interface FileRouteTypes {
     | '/settings/providers'
     | '/settings/source-control'
     | '/settings/threads'
+    | '/settings/worktrees'
     | '/settings/'
     | '/$environmentId/$threadId'
     | '/draft/$draftId'
@@ -358,8 +408,12 @@ export interface FileRouteTypes {
     | '/scheduled'
     | '/terminals'
     | '/usage'
+    | '/settings/abilities'
+    | '/settings/alerts'
     | '/settings/appearance'
     | '/settings/archived'
+    | '/settings/browser'
+    | '/settings/commits'
     | '/settings/computer'
     | '/settings/connections'
     | '/settings/devices'
@@ -371,6 +425,7 @@ export interface FileRouteTypes {
     | '/settings/providers'
     | '/settings/source-control'
     | '/settings/threads'
+    | '/settings/worktrees'
     | '/'
     | '/settings'
     | '/$environmentId/$threadId'
@@ -393,8 +448,12 @@ export interface FileRouteTypes {
     | '/_chat/scheduled'
     | '/_chat/terminals'
     | '/_chat/usage'
+    | '/settings/abilities'
+    | '/settings/alerts'
     | '/settings/appearance'
     | '/settings/archived'
+    | '/settings/browser'
+    | '/settings/commits'
     | '/settings/computer'
     | '/settings/connections'
     | '/settings/devices'
@@ -406,6 +465,7 @@ export interface FileRouteTypes {
     | '/settings/providers'
     | '/settings/source-control'
     | '/settings/threads'
+    | '/settings/worktrees'
     | '/_chat/'
     | '/settings/'
     | '/_chat/$environmentId/$threadId'
@@ -524,6 +584,20 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof SettingsIndexRouteImport
       parentRoute: typeof SettingsRoute
     }
+    '/settings/abilities': {
+      id: '/settings/abilities'
+      path: '/abilities'
+      fullPath: '/settings/abilities'
+      preLoaderRoute: typeof SettingsAbilitiesRouteImport
+      parentRoute: typeof SettingsRoute
+    }
+    '/settings/alerts': {
+      id: '/settings/alerts'
+      path: '/alerts'
+      fullPath: '/settings/alerts'
+      preLoaderRoute: typeof SettingsAlertsRouteImport
+      parentRoute: typeof SettingsRoute
+    }
     '/settings/appearance': {
       id: '/settings/appearance'
       path: '/appearance'
@@ -536,6 +610,20 @@ declare module '@tanstack/react-router' {
       path: '/archived'
       fullPath: '/settings/archived'
       preLoaderRoute: typeof SettingsArchivedRouteImport
+      parentRoute: typeof SettingsRoute
+    }
+    '/settings/browser': {
+      id: '/settings/browser'
+      path: '/browser'
+      fullPath: '/settings/browser'
+      preLoaderRoute: typeof SettingsBrowserRouteImport
+      parentRoute: typeof SettingsRoute
+    }
+    '/settings/commits': {
+      id: '/settings/commits'
+      path: '/commits'
+      fullPath: '/settings/commits'
+      preLoaderRoute: typeof SettingsCommitsRouteImport
       parentRoute: typeof SettingsRoute
     }
     '/settings/computer': {
@@ -613,6 +701,13 @@ declare module '@tanstack/react-router' {
       path: '/threads'
       fullPath: '/settings/threads'
       preLoaderRoute: typeof SettingsThreadsRouteImport
+      parentRoute: typeof SettingsRoute
+    }
+    '/settings/worktrees': {
+      id: '/settings/worktrees'
+      path: '/worktrees'
+      fullPath: '/settings/worktrees'
+      preLoaderRoute: typeof SettingsWorktreesRouteImport
       parentRoute: typeof SettingsRoute
     }
     '/_chat/$environmentId/$threadId': {
@@ -708,8 +803,12 @@ const ChatRouteChildren: ChatRouteChildren = {
 const ChatRouteWithChildren = ChatRoute._addFileChildren(ChatRouteChildren)
 
 interface SettingsRouteChildren {
+  SettingsAbilitiesRoute: typeof SettingsAbilitiesRoute
+  SettingsAlertsRoute: typeof SettingsAlertsRoute
   SettingsAppearanceRoute: typeof SettingsAppearanceRoute
   SettingsArchivedRoute: typeof SettingsArchivedRoute
+  SettingsBrowserRoute: typeof SettingsBrowserRoute
+  SettingsCommitsRoute: typeof SettingsCommitsRoute
   SettingsComputerRoute: typeof SettingsComputerRoute
   SettingsConnectionsRoute: typeof SettingsConnectionsRoute
   SettingsDevicesRoute: typeof SettingsDevicesRoute
@@ -721,12 +820,17 @@ interface SettingsRouteChildren {
   SettingsProvidersRoute: typeof SettingsProvidersRoute
   SettingsSourceControlRoute: typeof SettingsSourceControlRoute
   SettingsThreadsRoute: typeof SettingsThreadsRoute
+  SettingsWorktreesRoute: typeof SettingsWorktreesRoute
   SettingsIndexRoute: typeof SettingsIndexRoute
 }
 
 const SettingsRouteChildren: SettingsRouteChildren = {
+  SettingsAbilitiesRoute: SettingsAbilitiesRoute,
+  SettingsAlertsRoute: SettingsAlertsRoute,
   SettingsAppearanceRoute: SettingsAppearanceRoute,
   SettingsArchivedRoute: SettingsArchivedRoute,
+  SettingsBrowserRoute: SettingsBrowserRoute,
+  SettingsCommitsRoute: SettingsCommitsRoute,
   SettingsComputerRoute: SettingsComputerRoute,
   SettingsConnectionsRoute: SettingsConnectionsRoute,
   SettingsDevicesRoute: SettingsDevicesRoute,
@@ -738,6 +842,7 @@ const SettingsRouteChildren: SettingsRouteChildren = {
   SettingsProvidersRoute: SettingsProvidersRoute,
   SettingsSourceControlRoute: SettingsSourceControlRoute,
   SettingsThreadsRoute: SettingsThreadsRoute,
+  SettingsWorktreesRoute: SettingsWorktreesRoute,
   SettingsIndexRoute: SettingsIndexRoute,
 }
 

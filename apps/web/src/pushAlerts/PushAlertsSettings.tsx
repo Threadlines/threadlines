@@ -1,5 +1,5 @@
 /**
- * Settings › General › Alerts: how this device tells the user about threads.
+ * Settings › Alerts › On this device: how this device tells the user about threads.
  * Play a sound works on every device (components/AlertSoundRuntime.tsx). The
  * rest are this device's phone alerts (pushAlerts.ts), shown where it can get
  * them: one switch turns them on, three choose which ones, one keeps them
@@ -7,10 +7,15 @@
  * sends them, with a test alert to prove it.
  */
 import type { EnvironmentId, PushAlertKinds } from "@threadlines/contracts";
+import { DEFAULT_UNIFIED_SETTINGS } from "@threadlines/contracts/settings";
 import { placeById, type SettingsPlaceId } from "@threadlines/shared/appPlaces";
 import { useMemo, useState } from "react";
 
-import { SettingsRow, SettingsSection } from "../components/settings/settingsLayout";
+import {
+  SettingResetButton,
+  SettingsRow,
+  SettingsSection,
+} from "../components/settings/settingsLayout";
 import { Button } from "../components/ui/button";
 import { Switch } from "../components/ui/switch";
 import { useSettings, useUpdateSettings } from "../hooks/useSettings";
@@ -123,8 +128,8 @@ export function PushAlertsSettingsSection() {
     <SettingsSection place="general.alerts">
       <AlertSoundRow />
       {pushShown ? <AlertsOnThisDeviceRow /> : null}
-      {on ? KIND_ROWS.map((row) => <AlertKindRow key={row.kind} kind={row.kind} />) : null}
-      {on ? <AlertsQuietAtComputerRow /> : null}
+      {on ? KIND_ROWS.map((row) => <AlertKindRow key={row.kind} kind={row.kind} nested />) : null}
+      {on ? <AlertsQuietAtComputerRow nested /> : null}
       {on
         ? computers.map((record) => (
             <ComputerRow
@@ -145,6 +150,14 @@ export function AlertSoundRow() {
   return (
     <SettingsRow
       place="general.alertSound"
+      resetAction={
+        on !== DEFAULT_UNIFIED_SETTINGS.alertSound ? (
+          <SettingResetButton
+            label="play a sound"
+            onClick={() => updateSettings({ alertSound: DEFAULT_UNIFIED_SETTINGS.alertSound })}
+          />
+        ) : null
+      }
       control={
         <Switch
           checked={on}
@@ -201,12 +214,13 @@ export function AlertsOnThisDeviceRow() {
 }
 
 /** Keeps this device quiet while someone uses Threadlines on a computer, shown while alerts are on. */
-export function AlertsQuietAtComputerRow() {
+export function AlertsQuietAtComputerRow({ nested = false }: { readonly nested?: boolean }) {
   const on = usePushAlertsStore((state) => state.quietAtComputer);
   const busy = usePushAlertsStore((state) => state.busy);
   return (
     <SettingsRow
       place="general.alertsQuietAtComputer"
+      nested={nested}
       control={
         <Switch
           checked={on}
@@ -222,13 +236,21 @@ export function AlertsQuietAtComputerRow() {
 }
 
 /** One kind of alert (needs you, finished, failed), shown while alerts are on. */
-export function AlertKindRow({ kind }: { readonly kind: keyof PushAlertKinds }) {
+export function AlertKindRow({
+  kind,
+  nested = false,
+}: {
+  readonly kind: keyof PushAlertKinds;
+  /** Drawn under the switch for alerts on this device, which it depends on. */
+  readonly nested?: boolean;
+}) {
   const enabled = usePushAlertsStore((state) => state.kinds[kind]);
   const busy = usePushAlertsStore((state) => state.busy);
   const place = KIND_ROWS.find((row) => row.kind === kind)!.place;
   return (
     <SettingsRow
       place={place}
+      nested={nested}
       control={
         <Switch
           checked={enabled}

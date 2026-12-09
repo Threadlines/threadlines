@@ -7,16 +7,22 @@
 import type { ComponentType } from "react";
 import { placeById } from "@threadlines/shared/appPlaces";
 import {
+  ActivityIcon,
   ArchiveIcon,
+  BellIcon,
   BotIcon,
   FileTextIcon,
+  GitForkIcon,
+  GitPullRequestIcon,
+  GlobeIcon,
   KeyboardIcon,
+  Link2Icon,
   MessagesSquareIcon,
   MousePointerClickIcon,
   PaletteIcon,
   PlugIcon,
   Settings2Icon,
-  SmartphoneIcon,
+  ShieldCheckIcon,
   TabletSmartphoneIcon,
 } from "lucide-react";
 
@@ -28,6 +34,8 @@ import {
 } from "./settingsPaths";
 import type { SettingsPagePlaceId } from "./settingsPlaceAvailability";
 
+export type SettingsNavClusterId = "app" | "threads" | "agents" | "code" | "computer";
+
 export interface SettingsNavItem {
   /** The page's place (`@threadlines/shared/appPlaces`). */
   readonly place: SettingsPagePlaceId;
@@ -35,17 +43,26 @@ export interface SettingsNavItem {
   readonly label: string;
   readonly to: SettingsSectionPath;
   readonly icon: ComponentType<{ className?: string }>;
-  /**
-   * Which cluster of the menu it sits in: you and your threads, what agents
-   * can use, then this computer's tools. A thin line separates clusters.
-   */
-  readonly group: "threads" | "agents" | "computer";
+  /** Which labeled cluster of the menu it sits in (SETTINGS_NAV_CLUSTERS). */
+  readonly group: SettingsNavClusterId;
   /**
    * One line under the page title (and under the label in the phone index):
    * the page place's `about`.
    */
   readonly description: string;
 }
+
+/** The menu's clusters in order, each with the label drawn above it. */
+export const SETTINGS_NAV_CLUSTERS: ReadonlyArray<{
+  readonly id: SettingsNavClusterId;
+  readonly label: string;
+}> = [
+  { id: "app", label: "This app" },
+  { id: "threads", label: "Threads" },
+  { id: "agents", label: "Agents" },
+  { id: "code", label: "Code" },
+  { id: "computer", label: "This computer" },
+];
 
 /** A menu entry for a page place: its label and description are the catalog's. */
 function settingsNavItem(
@@ -60,12 +77,19 @@ export const SETTINGS_NAV_ITEMS: ReadonlyArray<SettingsNavItem> = [
   settingsNavItem("settings.general", {
     to: "/settings/general",
     icon: Settings2Icon,
-    group: "threads",
+    group: "app",
   }),
   settingsNavItem("settings.appearance", {
     to: "/settings/appearance",
     icon: PaletteIcon,
-    group: "threads",
+    group: "app",
+  }),
+  settingsNavItem("settings.alerts", { to: "/settings/alerts", icon: BellIcon, group: "app" }),
+  settingsNavItem("settings.browser", { to: "/settings/browser", icon: GlobeIcon, group: "app" }),
+  settingsNavItem("settings.keybindings", {
+    to: "/settings/keybindings",
+    icon: KeyboardIcon,
+    group: "app",
   }),
   settingsNavItem("settings.threads", {
     to: "/settings/threads",
@@ -82,50 +106,73 @@ export const SETTINGS_NAV_ITEMS: ReadonlyArray<SettingsNavItem> = [
     icon: BotIcon,
     group: "agents",
   }),
-  // The route stays /settings/plugins: links, panel memory, and the tab search param all key off it.
-  settingsNavItem("settings.plugins", {
-    to: "/settings/plugins",
-    icon: PlugIcon,
+  settingsNavItem("settings.abilities", {
+    to: "/settings/abilities",
+    icon: ShieldCheckIcon,
     group: "agents",
   }),
+  // The route stays /settings/plugins: links, panel memory, and the tab search param all key off it.
+  settingsNavItem("settings.plugins", { to: "/settings/plugins", icon: PlugIcon, group: "agents" }),
   settingsNavItem("settings.instructions", {
     to: "/settings/instructions",
     icon: FileTextIcon,
     group: "agents",
   }),
-  settingsNavItem("settings.sourceControl", {
-    to: "/settings/source-control",
-    icon: SourceControlIcon,
-    group: "computer",
-  }),
-  settingsNavItem("settings.connections", {
-    to: CONNECTIONS_SETTINGS_SECTION_PATH,
-    icon: SmartphoneIcon,
-    group: "computer",
-  }),
   settingsNavItem("settings.devices", {
     to: "/settings/devices",
     icon: TabletSmartphoneIcon,
-    group: "computer",
+    group: "agents",
   }),
   settingsNavItem("settings.computer", {
     to: "/settings/computer",
     icon: MousePointerClickIcon,
+    group: "agents",
+  }),
+  settingsNavItem("settings.sourceControl", {
+    to: "/settings/source-control",
+    icon: SourceControlIcon,
+    group: "code",
+  }),
+  settingsNavItem("settings.commits", {
+    to: "/settings/commits",
+    icon: GitPullRequestIcon,
+    group: "code",
+  }),
+  settingsNavItem("settings.worktrees", {
+    to: "/settings/worktrees",
+    icon: GitForkIcon,
+    group: "code",
+  }),
+  settingsNavItem("settings.connections", {
+    to: CONNECTIONS_SETTINGS_SECTION_PATH,
+    icon: Link2Icon,
     group: "computer",
   }),
-  settingsNavItem("settings.keybindings", {
-    to: "/settings/keybindings",
-    icon: KeyboardIcon,
+  settingsNavItem("settings.diagnostics", {
+    to: "/settings/diagnostics",
+    icon: ActivityIcon,
     group: "computer",
   }),
 ];
 
-/** Whether a menu item opens a new cluster, so a line goes above it. */
-export function startsSettingsNavGroup(
+export interface SettingsNavCluster {
+  readonly id: SettingsNavClusterId;
+  readonly label: string;
+  readonly items: ReadonlyArray<SettingsNavItem>;
+}
+
+/** The label above a cluster of the menu (and the phone index): chrome, so it can't be selected. */
+export const SETTINGS_NAV_CLUSTER_LABEL_CLASS =
+  "text-[11.5px] leading-4 font-medium text-muted-foreground select-none";
+
+/** Groups menu items into their labeled clusters, in menu order, leaving out empty ones. */
+export function groupSettingsNavItems(
   items: ReadonlyArray<SettingsNavItem>,
-  index: number,
-): boolean {
-  return index > 0 && items[index - 1]?.group !== items[index]?.group;
+): ReadonlyArray<SettingsNavCluster> {
+  return SETTINGS_NAV_CLUSTERS.flatMap((cluster) => {
+    const clusterItems = items.filter((item) => item.group === cluster.id);
+    return clusterItems.length > 0 ? [{ ...cluster, items: clusterItems }] : [];
+  });
 }
 
 export const HOSTED_STATIC_SETTINGS_NAV_ITEMS = SETTINGS_NAV_ITEMS.filter((item) =>

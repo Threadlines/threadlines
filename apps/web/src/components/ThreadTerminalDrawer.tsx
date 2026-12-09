@@ -939,7 +939,7 @@ export function TerminalViewport({
         );
       });
 
-    // Same choice as a chat link (Settings › General › Open links in). Threads
+    // Same choice as a chat link (Settings › Browser › Open links in). Threads
     // without a panel (general chat, plain web) always go to the external
     // browser; the right-click menu offers the other place.
     const openWebLink = (url: string) => {

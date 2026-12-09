@@ -1,9 +1,9 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  groupSettingsNavItems,
   HOSTED_STATIC_SETTINGS_NAV_ITEMS,
   SETTINGS_NAV_ITEMS,
-  startsSettingsNavGroup,
 } from "./settingsNavigation";
 import {
   DEFAULT_SETTINGS_SECTION_PATH,
@@ -17,24 +17,28 @@ import {
 } from "./settingsPaths";
 
 describe("SETTINGS_NAV_ITEMS", () => {
-  it("shows settings sections in their intended order, in three clusters", () => {
+  it("shows settings sections in their intended order, in five labeled clusters", () => {
     expect(
-      SETTINGS_NAV_ITEMS.map((item, index) =>
-        startsSettingsNavGroup(SETTINGS_NAV_ITEMS, index) ? `| ${item.label}` : item.label,
-      ),
+      groupSettingsNavItems(SETTINGS_NAV_ITEMS).map((cluster) => [
+        cluster.label,
+        cluster.items.map((item) => item.label),
+      ]),
     ).toEqual([
-      "General",
-      "Appearance",
-      "Threads",
-      "Archives",
-      "| Providers",
-      "Plugins & Skills",
-      "Agent Instructions",
-      "| Source Control",
-      "Connections",
-      "Devices",
-      "Computer & Chrome",
-      "Keybindings",
+      ["This app", ["General", "Appearance", "Alerts", "Browser", "Keybindings"]],
+      ["Threads", ["Threads", "Archives"]],
+      [
+        "Agents",
+        [
+          "Providers",
+          "Agent abilities",
+          "Plugins & Skills",
+          "Agent Instructions",
+          "Devices",
+          "Computer & Chrome",
+        ],
+      ],
+      ["Code", ["Source Control", "Commits & pull requests", "Worktrees"]],
+      ["This computer", ["Connections", "Diagnostics"]],
     ]);
   });
 
@@ -46,12 +50,16 @@ describe("SETTINGS_NAV_ITEMS", () => {
     expect(HOSTED_STATIC_SETTINGS_NAV_ITEMS.map((item) => item.to)).toEqual([
       "/settings/general",
       "/settings/appearance",
+      "/settings/alerts",
       "/settings/threads",
       "/settings/archived",
       "/settings/providers",
+      "/settings/abilities",
       "/settings/plugins",
       "/settings/instructions",
       "/settings/source-control",
+      "/settings/commits",
+      "/settings/worktrees",
       "/settings/connections",
     ]);
     expect(HOSTED_STATIC_SETTINGS_NAV_ITEMS.map((item) => item.to)).toEqual([
@@ -81,7 +89,7 @@ describe("settings entry navigation", () => {
     resetRememberedSettingsSectionForTest();
 
     rememberVisibleSettingsSection("/settings/providers");
-    rememberVisibleSettingsSection("/settings/diagnostics");
+    rememberVisibleSettingsSection("/settings/not-a-tab");
 
     expect(resolveSettingsEntryPath()).toBe("/settings/providers");
   });

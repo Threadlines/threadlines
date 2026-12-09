@@ -57,6 +57,8 @@ import {
   SettingsSection,
 } from "./settingsLayout";
 import { NewWorktreeBranchPicker } from "./NewWorktreeBranchPicker";
+import { ProjectNotesModeRow } from "./ProjectNotesSection";
+import { SettingsSurfaceContext, ShownPlace } from "./settingsPlaceAvailability";
 import {
   ModelSelectionControl,
   TextGenerationModelControl,
@@ -69,9 +71,11 @@ const PAIRED_COMPUTER_NOTE = "Applies to your paired computer.";
 
 /**
  * Settings › Threads: how a new thread starts (its agent, the agents beside
- * it, where it works, whether its agent can start threads of its own), Rooms, the model that writes titles, and what happens
- * when a thread is done, and where General Chats sit in the sidebar. The phone shows the same page; the computer's
- * settings there are the paired computer's.
+ * it, where it works), what keeps work going, the model that writes titles,
+ * what happens when a thread is done, and where General Chats sit in the
+ * sidebar. What agents may do inside threads is on Agent abilities. The phone
+ * shows the same page; the computer's settings there are the paired
+ * computer's.
  */
 export function ThreadsSettingsPanel({ surface = "full" }: { surface?: "full" | "phone" }) {
   const computerNote = surface === "phone" ? PAIRED_COMPUTER_NOTE : undefined;
@@ -85,21 +89,12 @@ export function ThreadsSettingsPanel({ surface = "full" }: { surface?: "full" | 
         <NewThreadAccessRow />
         <DefaultThreadEnvModeRow />
         <NewWorktreeBaseRow />
-        <AgentThreadsRow />
-        <AgentThreadsShareWorktreesRow />
-        <AgentPagesRow />
-        <ClaudeArtifactsRow />
-        <ClaudeWorkflowSizeRow />
-        <ClaudeCodeModeRow />
-        <ContinueAfterUsageLimitsRow />
-        <ContinueAfterRestartRow />
-        <CommandRequestsRow />
-        <StartAgentsWhileTypingRow />
       </SettingsSection>
 
-      <SettingsSection place="threads.rooms" description={computerNote}>
-        <RoomsRow />
-        <AgentInvitesRow />
+      <SettingsSection place="threads.keepingGoing" description={computerNote}>
+        <ContinueAfterUsageLimitsRow />
+        <ContinueAfterRestartRow />
+        <StartAgentsWhileTypingRow />
       </SettingsSection>
 
       <SettingsSection place="threads.titlesAndWriting" description={computerNote}>
@@ -119,6 +114,40 @@ export function ThreadsSettingsPanel({ surface = "full" }: { surface?: "full" | 
         <GeneralChatsPlacementRow />
       </SettingsSection>
     </SettingsPageContainer>
+  );
+}
+
+/**
+ * Settings › Agent abilities: what a thread's agent may start, show and ask
+ * for, Rooms, and whether agents may write project notes. All of it is the
+ * computer's; on a phone, the paired computer's.
+ */
+export function AgentAbilitiesPanel({ surface = "full" }: { surface?: "full" | "phone" }) {
+  const computerNote = surface === "phone" ? PAIRED_COMPUTER_NOTE : undefined;
+  return (
+    <SettingsSurfaceContext.Provider value={surface}>
+      <SettingsPageContainer>
+        <SettingsPageHeader section="/settings/abilities" />
+        <SettingsSection place="abilities.agents" description={computerNote}>
+          <AgentThreadsRow />
+          <AgentThreadsShareWorktreesRow nested />
+          <AgentPagesRow />
+          <ClaudeArtifactsRow nested />
+          <CommandRequestsRow />
+        </SettingsSection>
+
+        <SettingsSection place="threads.rooms" description={computerNote}>
+          <RoomsRow />
+          <AgentInvitesRow nested />
+        </SettingsSection>
+
+        <ShownPlace place="abilities.projectNotes">
+          <SettingsSection place="abilities.projectNotes" description={computerNote}>
+            <ProjectNotesModeRow />
+          </SettingsSection>
+        </ShownPlace>
+      </SettingsPageContainer>
+    </SettingsSurfaceContext.Provider>
   );
 }
 
@@ -696,7 +725,7 @@ export function StartAgentsWhileTypingRow() {
  * Claude's own publishing, beside agent pages: off unless chosen, because it
  * uploads the page. It rides on agent pages, so it is off while they are.
  */
-export function ClaudeArtifactsRow() {
+export function ClaudeArtifactsRow({ nested = false }: { readonly nested?: boolean }) {
   const settings = useSettings();
   const { updateSettings } = useUpdateSettings();
   const pagesOn = settings.enableAgentPages !== false;
@@ -704,6 +733,8 @@ export function ClaudeArtifactsRow() {
   return (
     <SettingsRow
       place="threads.claudeArtifacts"
+      nested={nested}
+      inactive={!pagesOn}
       description={
         pagesOn
           ? "Claude can also publish a page to claude.ai for a link you can share, which uploads it to Anthropic."
@@ -757,12 +788,17 @@ function isClaudeWorkflowSize(value: unknown): value is ClaudeWorkflowSize {
  * server, read before each message, so running threads follow it from their
  * next message.
  */
-export function ClaudeWorkflowSizeRow() {
+export function ClaudeWorkflowSizeRow({
+  includePlaceAnchor = true,
+}: {
+  readonly includePlaceAnchor?: boolean;
+} = {}) {
   const size = useSettings((settings) => settings.claudeWorkflowSize);
   const { updateSettings } = useUpdateSettings();
   return (
     <SettingsRow
       place="threads.claudeWorkflowSize"
+      includePlaceAnchor={includePlaceAnchor}
       description={CLAUDE_WORKFLOW_SIZE_NOTES[size]}
       resetAction={
         size !== "default" ? (
@@ -804,12 +840,17 @@ export function ClaudeWorkflowSizeRow() {
  * Code reopens a Code Mode conversation only in Code Mode, so a change never
  * restarts or switches a chat already under way.
  */
-export function ClaudeCodeModeRow() {
+export function ClaudeCodeModeRow({
+  includePlaceAnchor = true,
+}: {
+  readonly includePlaceAnchor?: boolean;
+} = {}) {
   const on = useSettings((settings) => settings.enableClaudeCodeMode === true);
   const { updateSettings } = useUpdateSettings();
   return (
     <SettingsRow
       place="threads.claudeCodeMode"
+      includePlaceAnchor={includePlaceAnchor}
       description="Experimental. Claude runs several tools from one short script, which uses less context. New Claude chats only, and auto mode checks the script rather than each tool call."
       resetAction={
         on ? (
@@ -897,13 +938,15 @@ export function ContinueAfterRestartRow() {
  * (docs/design/rooms-agent-invites.md). A setting of this computer's server:
  * the agents ask through it.
  */
-export function AgentInvitesRow() {
+export function AgentInvitesRow({ nested = false }: { readonly nested?: boolean }) {
   const mode = useSettings((settings) => agentInvitesChoice(settings));
   const roomsOn = useSettings((settings) => roomsEnabledFor(settings));
   const { updateSettings } = useUpdateSettings();
   return (
     <SettingsRow
       place="threads.agentInvites"
+      nested={nested}
+      inactive={!roomsOn}
       description={
         !roomsOn
           ? "Turn on Rooms to let the thread's agent bring in another model to review its work."
@@ -1000,13 +1043,15 @@ export function AgentThreadsRow() {
  * "Workspaces"). Off unless chosen: two threads then share one set of files.
  * It rides on agents starting threads, so it is off while that is.
  */
-export function AgentThreadsShareWorktreesRow() {
+export function AgentThreadsShareWorktreesRow({ nested = false }: { readonly nested?: boolean }) {
   const threadsOn = useSettings((settings) => agentThreadsMode(settings) !== "off");
   const sharing = useSettings((settings) => agentThreadsShareWorktrees(settings));
   const { updateSettings } = useUpdateSettings();
   return (
     <SettingsRow
       place="threads.agentThreadsShareWorktrees"
+      nested={nested}
+      inactive={!threadsOn}
       description={
         !threadsOn
           ? "Turn on Agents can start threads to use this."

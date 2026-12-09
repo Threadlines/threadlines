@@ -1,5 +1,5 @@
 import type { AppPlace } from "@threadlines/shared/appPlaces";
-import { placeById } from "@threadlines/shared/appPlaces";
+import { placeById, placeRoute } from "@threadlines/shared/appPlaces";
 import {
   createContext,
   type ReactNode,
@@ -30,6 +30,7 @@ import {
 } from "./desktopBackgroundOptions";
 import { isRemotelyReachable } from "./connections/serverReach";
 import { deriveMaintainedProviderRows, isProviderRowEnabled } from "./providerEnablement";
+import { isHostedStaticSettingsSectionPath } from "./settingsPaths";
 import { selectSettingsSearchActive, useSettingsSearchStore } from "./settingsSearchStore";
 
 /**
@@ -139,7 +140,6 @@ const SHOWN_WHEN: Partial<Record<SettingsPlaceSearchId, (signals: PlaceSignals) 
   "general.keepAwakeForScheduledTasks": (s) => !s.phone && s.keepAwakeForTasks,
   "general.runInBackground": (s) => !s.phone && s.runInBackground,
   "general.clearBrowserData": (s) => !s.phone,
-  "general.diagnostics": (s) => !s.phone,
   "general.phoneSettings": (s) => s.phone,
   "settings.keybindings": (s) => !s.phone,
   "connections.thisComputer": (s) => !s.phone,
@@ -160,13 +160,17 @@ const SHOWN_WHEN: Partial<Record<SettingsPlaceSearchId, (signals: PlaceSignals) 
   "connections.tailscale": (s) => !s.phone && s.owner,
   "connections.oneTimeLink": (s) => !s.phone && s.owner && s.remotelyReachable,
   "instructions.notesMode": (s) => s.projectContext,
+  "abilities.projectNotes": (s) => s.projectContext,
+  "worktrees.cleanup": (s) => s.automaticWorktreeCleanup,
   // The phone app has no Devices page; a server without devices draws only a note there.
   "settings.devices": (s) => !s.phone && s.devices,
   "devices.simulators": (s) => !s.phone && s.devices,
   "devices.enable": (s) => !s.phone && s.devices,
   "devices.agentAccess": (s) => !s.phone && s.devices,
   "devices.tools": (s) => !s.phone && s.devices,
-  // A paired phone may change these too, so the page shows there; only Macs have it.
+  // Only a Mac whose server offers computer control has this page. The phone
+  // app has no Computer & Chrome page, so the phone rule in placeShown keeps
+  // it out of phone search.
   "settings.computer": (s) => s.computerControl,
   "computer.mac": (s) => s.computerControl,
   "computer.enableMac": (s) => s.computerControl,
@@ -182,6 +186,10 @@ const SHOWN_WHEN: Partial<Record<SettingsPlaceSearchId, (signals: PlaceSignals) 
   "providers.codexSuggestions": (s) => s.codexEnabled,
   "providers.antigravitySuggestions": (s) => s.antigravityEnabled,
   "providers.opencodeSuggestions": (s) => s.opencodeEnabled,
+  // Providers › Claude: settings in the Claude card, shown while Claude is on.
+  "providers.claude": (s) => s.claudeEnabled,
+  "threads.claudeWorkflowSize": (s) => s.claudeEnabled,
+  "threads.claudeCodeMode": (s) => s.claudeEnabled,
 };
 
 /**
@@ -189,7 +197,7 @@ const SHOWN_WHEN: Partial<Record<SettingsPlaceSearchId, (signals: PlaceSignals) 
  * answer from what is known without asking: rows that depend on live facts
  * still check those themselves.
  */
-const STATIC_SIGNALS: PlaceSignals = {
+export const STATIC_SIGNALS: PlaceSignals = {
   phone: false,
   desktopApp: isElectron,
   keepAwakeForTasks: true,
@@ -381,9 +389,13 @@ function usePlaceSignals(phone: boolean, host: SettingsSearchHost): PlaceSignals
 }
 
 /** Whether a place is on screen under these facts. */
-function placeShown(signals: PlaceSignals, id: SettingsPlaceSearchId): boolean {
+export function placeShown(signals: PlaceSignals, id: SettingsPlaceSearchId): boolean {
   const place = placeById(id);
   if ("appliesWhen" in place && place.appliesWhen === "desktop" && !signals.desktopApp) {
+    return false;
+  }
+  // The phone app opens only its own pages; anything else would land on General.
+  if (signals.phone && !isHostedStaticSettingsSectionPath(placeRoute(id).to)) {
     return false;
   }
   return SHOWN_WHEN[id]?.(signals) ?? true;

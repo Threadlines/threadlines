@@ -1,6 +1,6 @@
 import { createFileRoute } from "@tanstack/react-router";
 
-import { placeScopeSearch } from "../appPlaceScope";
+import { codeSettingsScopeSearch } from "../appPlaceScope";
 import { SourceControlSettingsPanel } from "../components/settings/SourceControlSettings";
 
 function SettingsSourceControlRoute() {
@@ -13,10 +13,6 @@ function SettingsSourceControlRoute() {
 }
 
 export const Route = createFileRoute("/settings/source-control")({
-  validateSearch: (search: Record<string, unknown>) => {
-    const base = placeScopeSearch(search);
-    const project = search["project"];
-    return typeof project === "string" && project.length > 0 ? { ...base, project } : base;
-  },
+  validateSearch: (search: Record<string, unknown>) => codeSettingsScopeSearch(search),
   component: SettingsSourceControlRoute,
 });

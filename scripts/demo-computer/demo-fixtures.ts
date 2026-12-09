@@ -27,7 +27,7 @@
  *   demo-fixtures.ts monitor-key
  *       Creates an assistant key at Work for the daily check (doorCheck.ts)
  *       and prints only the key, so it can go straight into a password store.
- *       Each run makes another key; remove old ones in Settings › Assistants.
+ *       Each run makes another key; remove old ones in Settings › Connections › Assistants.
  *
  * A reset never touches what makes the computer itself: its settings, its
  * secrets folder (signing keys, relay identity), its environment id, and the

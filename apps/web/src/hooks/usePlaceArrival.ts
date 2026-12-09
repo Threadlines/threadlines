@@ -1,10 +1,10 @@
 import { EnvironmentId } from "@threadlines/contracts";
-import { type PlaceId, placeRoute } from "@threadlines/shared/appPlaces";
+import { type PlaceId, placePage, placeRoute } from "@threadlines/shared/appPlaces";
 import { useLocation, useNavigate, useSearch } from "@tanstack/react-router";
 import { useEffect, useRef } from "react";
 
 import { placeIdFromArrivalHash } from "../appPlaceLinks";
-import { placeScopeFromSearch } from "../appPlaceScope";
+import { codeSettingsScopeSearch, placeScopeFromSearch } from "../appPlaceScope";
 
 /** How long a page may take to draw the place before the arrival gives up. */
 const PLACE_ARRIVAL_WAIT_MS = 3_000;
@@ -121,11 +121,16 @@ export function arriveAtPlace(placeId: PlaceId): () => void {
  *
  * An address saved before a setting moved to another settings page (General's
  * themes went to Appearance) opens the page it was on; it moves on to the
- * setting's page now, and arrives there.
+ * setting's page now, and arrives there. A page that shows a thread's
+ * computer and project keeps the ones the address named, each on its own.
  */
 export function usePlaceArrival(): void {
   const hash = useLocation({ select: (location) => location.hash });
   const pathname = useLocation({ select: (location) => location.pathname });
+  const scopeSearch = useLocation({
+    select: (location) =>
+      JSON.stringify(codeSettingsScopeSearch(location.search as Record<string, unknown>)),
+  });
   const navigate = useNavigate();
   useEffect(() => {
     const placeId = placeIdFromArrivalHash(hash);
@@ -136,16 +141,21 @@ export function usePlaceArrival(): void {
       route.to.startsWith("/settings/") &&
       pathname.startsWith("/settings/")
     ) {
+      const keptScope =
+        placePage(placeId).target === "thread"
+          ? (JSON.parse(scopeSearch) as Record<string, string>)
+          : {};
+      const search = { ...keptScope, ...route.search };
       void navigate({
         to: route.to,
-        ...(route.search !== undefined ? { search: route.search } : {}),
+        ...(Object.keys(search).length > 0 ? { search } : {}),
         hash,
         replace: true,
       });
       return undefined;
     }
     return arriveAtPlace(placeId);
-  }, [hash, navigate, pathname]);
+  }, [hash, navigate, pathname, scopeSearch]);
 }
 
 /**

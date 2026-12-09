@@ -1,6 +1,6 @@
 /**
- * Mounted once at the root. While Play a sound is on (Settings › General ›
- * Alerts), plays a short sound when a thread on any connected computer
+ * Mounted once at the root. While Play a sound is on (Settings › Alerts ›
+ * On this device), plays a short sound when a thread on any connected computer
  * finishes, fails or starts needing the user. Which change calls for which
  * sound, and when it is due, is lib/alertSound.ts; making it, and keeping
  * other tabs quiet, is lib/alertSoundPlayer.ts. The threads are the inbox's,

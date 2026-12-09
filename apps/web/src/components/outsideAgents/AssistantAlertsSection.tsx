@@ -1,5 +1,5 @@
 /**
- * Settings › Connections › Assistants › Alerts to a web address
+ * Settings › Alerts › Alerts to a web address
  * (docs/design/assistants.md, steps 4 and 5): the web addresses this computer
  * sends signed alerts to when a thread needs the user, finishes or fails,
  * such as a Grok routine's webhook, in the server's order. One row each: its
@@ -9,8 +9,8 @@
  * secret, turns off or on, opens Edit and removes it (after asking); Add a
  * web address opens the same dialog empty. A subscription an assistant made
  * through MCP Events also says who added it and when it must be renewed by,
- * and only removes. AssistantsSection shows it under the same owner-only
- * gate, from the same stream.
+ * and only removes. AlertsSettings.tsx shows it under the owner-only gate
+ * Connections uses for Assistants, from the same stream.
  */
 import type {
   AssistantAlertTarget,

@@ -17,10 +17,17 @@ import {
 } from "../components/settings/SettingsSearchField";
 import {
   SettingsAvailabilityProvider,
+  useSettingsPlaceShown,
   useSettingsStoreSearchHost,
 } from "../components/settings/settingsPlaceAvailability";
+import { SETTINGS_RESTORE_PAGE_IDS } from "../components/settings/settingsRestoreRegistry";
 import { useSettingsSearchStore } from "../components/settings/settingsSearchStore";
-import { settingsSectionLabelForPath } from "../components/settings/settingsNavigation";
+import { useCodeSettingsScopeStore } from "../components/settings/codeSettingsScope";
+import {
+  type SettingsNavItem,
+  settingsNavItemForPath,
+  settingsSectionLabelForPath,
+} from "../components/settings/settingsNavigation";
 import {
   isVisibleSettingsSectionPath,
   rememberVisibleSettingsSection,
@@ -49,8 +56,14 @@ function isEditableElementTarget(target: EventTarget | null) {
 const isSettingsSearchField = (target: EventTarget | null) =>
   target instanceof HTMLElement && target.hasAttribute(SETTINGS_SEARCH_FIELD_ATTRIBUTE);
 
-function RestoreDefaultsButton({ onRestored }: { onRestored: () => void }) {
-  const { changedSettingLabels, restoreDefaults } = useSettingsRestore(onRestored);
+function RestoreDefaultsButton({
+  pageId,
+  onRestored,
+}: {
+  pageId: SettingsNavItem["place"];
+  onRestored: () => void;
+}) {
+  const { changedSettingLabels, restoreDefaults } = useSettingsRestore(pageId, onRestored);
 
   return (
     <Button
@@ -66,6 +79,27 @@ function RestoreDefaultsButton({ onRestored }: { onRestored: () => void }) {
   );
 }
 
+/**
+ * Restore defaults for the open page, when it has settings to restore and is
+ * shown here. Mounted under SettingsAvailabilityProvider, which knows the
+ * latter: Browser opened in a web browser shows only a note, with nothing to
+ * restore.
+ */
+function PageRestoreDefaults({
+  pathname,
+  onRestored,
+}: {
+  pathname: string;
+  onRestored: () => void;
+}) {
+  const shown = useSettingsPlaceShown();
+  const pageId = settingsNavItemForPath(pathname)?.place;
+  if (pageId === undefined || !SETTINGS_RESTORE_PAGE_IDS.has(pageId) || !shown(pageId)) {
+    return null;
+  }
+  return <RestoreDefaultsButton key={pageId} pageId={pageId} onRestored={onRestored} />;
+}
+
 function SettingsContentLayout() {
   const location = useLocation();
   const { authGateState } = Route.useRouteContext();
@@ -73,13 +107,9 @@ function SettingsContentLayout() {
   const navigateBackWithinApp = useNavigateBackWithinApp();
   const [restoreSignal, setRestoreSignal] = useState(0);
   const isHostedStatic = authGateState.status === "hosted-static";
-  // One restore for every setting on these three pages (and Source Control's
-  // writing settings, which it has always covered).
-  const showRestoreDefaults =
-    (location.pathname === "/settings/general" ||
-      location.pathname === "/settings/appearance" ||
-      location.pathname === "/settings/threads") &&
-    !isHostedStatic;
+  // Each page with settings to restore has its own button
+  // (settingsRestoreRegistry.ts). The phone app has none.
+  const showRestoreDefaults = !isHostedStatic;
   const isSettingsIndex = location.pathname === "/settings" || location.pathname === "/settings/";
   // On mobile the header titles the current section and offers ← back to the
   // full-page section index; desktop always titles the page "Settings" (the
@@ -98,8 +128,15 @@ function SettingsContentLayout() {
   useEffect(() => {
     rememberVisibleSettingsSection(location.pathname);
   }, [location.pathname]);
-  // A search doesn't outlive Settings: opened again, it starts clean.
-  useEffect(() => () => useSettingsSearchStore.getState().clear(), []);
+  // A search doesn't outlive Settings: opened again, it starts clean. Nor
+  // does the computer or project picked on the Code tabs.
+  useEffect(
+    () => () => {
+      useSettingsSearchStore.getState().clear();
+      useCodeSettingsScopeStore.getState().clear();
+    },
+    [],
+  );
   // Nor its page: any way to another one (a link inside a result, a place
   // link) ends it, so the results never cover where the user went.
   const searchedOnPath = useRef(location.pathname);
@@ -195,7 +232,7 @@ function SettingsContentLayout() {
                 ) : null}
                 <div className="ms-auto flex items-center gap-2">
                   {showRestoreDefaults && !searching ? (
-                    <RestoreDefaultsButton onRestored={handleRestored} />
+                    <PageRestoreDefaults pathname={location.pathname} onRestored={handleRestored} />
                   ) : null}
                   <Button
                     size="icon-xs"
@@ -214,7 +251,7 @@ function SettingsContentLayout() {
           <PageTitlebar label="Settings" mobile="none">
             {showRestoreDefaults && !searching ? (
               <div className="ms-auto flex items-center gap-2">
-                <RestoreDefaultsButton onRestored={handleRestored} />
+                <PageRestoreDefaults pathname={location.pathname} onRestored={handleRestored} />
               </div>
             ) : null}
           </PageTitlebar>

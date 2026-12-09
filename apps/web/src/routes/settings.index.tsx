@@ -1,4 +1,5 @@
 import { ChevronRightIcon } from "lucide-react";
+import { type ReactNode, useId } from "react";
 import { Link, createFileRoute } from "@tanstack/react-router";
 
 import {
@@ -7,11 +8,10 @@ import {
   SettingsPageContainer,
 } from "../components/settings/settingsLayout";
 import {
-  HOSTED_STATIC_SETTINGS_NAV_ITEMS,
-  SETTINGS_NAV_ITEMS,
-  type SettingsNavItem,
-  startsSettingsNavGroup,
+  groupSettingsNavItems,
+  SETTINGS_NAV_CLUSTER_LABEL_CLASS,
 } from "../components/settings/settingsNavigation";
+import { useShownSettingsNavItems } from "../components/settings/useShownSettingsNavItems";
 import { SettingsSearchResultsBody } from "../components/settings/SettingsSearch";
 import {
   SettingsSearchField,
@@ -30,18 +30,10 @@ import { cn } from "../lib/utils";
 function SettingsIndexRoute() {
   const { authGateState } = Route.useRouteContext();
   const searching = useSettingsSearchActive();
-  const navItems =
-    authGateState.status === "hosted-static"
-      ? HOSTED_STATIC_SETTINGS_NAV_ITEMS
-      : SETTINGS_NAV_ITEMS;
-
-  // One group per cluster of the menu (you and your threads, what agents can
-  // use, this computer's tools), the way the desktop rail draws lines.
-  const clusters: SettingsNavItem[][] = [];
-  navItems.forEach((item, index) => {
-    if (index === 0 || startsSettingsNavGroup(navItems, index)) clusters.push([]);
-    clusters.at(-1)?.push(item);
-  });
+  // One labeled group per cluster of the menu, as the desktop menu draws them.
+  const clusters = groupSettingsNavItems(
+    useShownSettingsNavItems(authGateState.status === "hosted-static"),
+  );
 
   return (
     <SettingsPageContainer>
@@ -50,8 +42,8 @@ function SettingsIndexRoute() {
         <SettingsSearchResultsBody />
       ) : (
         clusters.map((cluster) => (
-          <SettingsGroup key={cluster[0]?.to}>
-            {cluster.map((item) => {
+          <IndexCluster key={cluster.id} label={cluster.label}>
+            {cluster.items.map((item) => {
               const Icon = item.icon;
               return (
                 <Link
@@ -64,17 +56,41 @@ function SettingsIndexRoute() {
                   )}
                 >
                   <Icon className="size-4 shrink-0 text-muted-foreground" />
-                  <span className="min-w-0 flex-1 truncate text-[13.5px] font-medium text-foreground">
-                    {item.label}
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate text-[13.5px] leading-[19px] font-medium text-foreground">
+                      {item.label}
+                    </span>
+                    <span className="line-clamp-2 text-[12px] leading-[17px] text-muted-foreground">
+                      {item.description}
+                    </span>
                   </span>
                   <ChevronRightIcon className="size-4 shrink-0 text-muted-foreground" />
                 </Link>
               );
             })}
-          </SettingsGroup>
+          </IndexCluster>
         ))
       )}
     </SettingsPageContainer>
+  );
+}
+
+/** One cluster of the index: its label, then its pages in one group. */
+function IndexCluster({
+  label,
+  children,
+}: {
+  readonly label: string;
+  readonly children: ReactNode;
+}) {
+  const labelId = useId();
+  return (
+    <div role="group" aria-labelledby={labelId} className="flex flex-col gap-1.5">
+      <div id={labelId} className={cn(SETTINGS_NAV_CLUSTER_LABEL_CLASS, "px-1")}>
+        {label}
+      </div>
+      <SettingsGroup>{children}</SettingsGroup>
+    </div>
   );
 }
 
