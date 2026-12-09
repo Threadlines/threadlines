@@ -53,6 +53,31 @@ export interface CursorSdkTokenUsage {
   readonly reasoningTokens?: number;
 }
 
+export interface CursorSdkUsageCost {
+  readonly rawCostCents: number;
+  readonly chargedCents: number;
+}
+
+export interface CursorSdkRunUsage {
+  readonly runId: string;
+  readonly usage: CursorSdkTokenUsage;
+  readonly cost?: CursorSdkUsageCost;
+}
+
+export interface CursorSdkAgentUsage {
+  readonly usage: CursorSdkTokenUsage;
+  readonly cost?: CursorSdkUsageCost;
+  readonly runs: ReadonlyArray<CursorSdkRunUsage>;
+  /** Local store's `usageRef` for the requested `runId`, when present. */
+  readonly runUsageRef?: string;
+}
+
+export interface CursorSdkRateLimit {
+  readonly limit?: number;
+  readonly remaining?: number;
+  readonly reset?: number;
+}
+
 export interface CursorSdkMcpServerConfig {
   readonly type: "http";
   readonly url: string;
@@ -142,6 +167,12 @@ export interface CursorSdkAgentCloseParams {
   readonly deleteFromStore?: boolean;
 }
 
+export interface CursorSdkAgentUsageParams {
+  readonly sessionKey: string;
+  readonly agentId: string;
+  readonly runId?: string;
+}
+
 export interface CursorSdkTextGenParams {
   readonly prompt: string;
   readonly model: CursorSdkModelSelection;
@@ -212,6 +243,10 @@ export interface CursorSdkRequestMap {
     readonly params: CursorSdkAgentCloseParams;
     readonly result: { readonly closed: boolean };
   };
+  readonly "agent.usage": {
+    readonly params: CursorSdkAgentUsageParams;
+    readonly result: CursorSdkAgentUsage;
+  };
   readonly "textgen.run": {
     readonly params: CursorSdkTextGenParams;
     readonly result: { readonly text: string };
@@ -231,6 +266,8 @@ export interface CursorSdkWireError {
   readonly status?: number;
   readonly isRetryable?: boolean;
   readonly requestId?: string;
+  readonly retryAfterMs?: number;
+  readonly rateLimit?: CursorSdkRateLimit;
 }
 
 export type CursorSdkWorkerEvent =
@@ -265,6 +302,7 @@ export type CursorSdkWorkerEvent =
       readonly runId: string;
       readonly status: "finished" | "error" | "cancelled";
       readonly result?: string;
+      readonly modelId?: string;
       readonly error?: CursorSdkWireError;
       readonly usage?: CursorSdkTokenUsage;
       readonly durationMs?: number;

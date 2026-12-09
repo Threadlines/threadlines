@@ -227,10 +227,20 @@ export const ServerProviderUsageCredits = Schema.Struct({
   hasCredits: Schema.Boolean,
   unlimited: Schema.Boolean,
   balance: Schema.optional(TrimmedNonEmptyString),
+  /** Amount already used from the credit balance (for example fx AI Gateway credits). */
+  used: Schema.optional(TrimmedNonEmptyString),
+  /** Separate promotional or recurring token-pass credit balance (for example Vercel Token Pass). */
+  tokenPassBalance: Schema.optional(TrimmedNonEmptyString),
+  /** Unix epoch seconds when the token pass resets. */
+  tokenPassResetsAt: Schema.optional(NonNegativeInt),
+  /** When this credits reading was last observed. */
+  checkedAt: Schema.optional(IsoDateTime),
 });
 export type ServerProviderUsageCredits = typeof ServerProviderUsageCredits.Type;
 
 export const ServerProviderSpendControlLimit = Schema.Struct({
+  /** Display label for this budget/cap (defaults to "Monthly" when omitted). */
+  label: Schema.optional(TrimmedNonEmptyString),
   limit: TrimmedNonEmptyString,
   used: TrimmedNonEmptyString,
   remainingPercent: NonNegativeInt,

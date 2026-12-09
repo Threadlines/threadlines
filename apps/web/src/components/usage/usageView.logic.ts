@@ -1011,6 +1011,7 @@ export interface UsagePlanLimitRow {
 const USAGE_PROVIDER_BY_DRIVER: ReadonlyMap<ProviderDriverKind, UsageProviderKind> = new Map([
   [ProviderDriverKind.make("claudeAgent"), "claude"],
   [ProviderDriverKind.make("codex"), "codex"],
+  [ProviderDriverKind.make("cursor"), "grok"],
   [ProviderDriverKind.make("grok"), "grok"],
   [ProviderDriverKind.make("pi"), "pi"],
   [ProviderDriverKind.make("muse"), "muse"],
@@ -1034,17 +1035,28 @@ export function buildUsagePlanLimitRows(
     if (!provider.enabled) return [];
     const presentation = deriveProviderAccountUsagePresentationForProvider(provider, nowMs);
     if (!presentation) return [];
-    const meters: UsagePlanLimitMeter[] = presentation.windows.map((window) => ({
-      key: window.key,
-      label: window.label,
-      detail: window.detail,
-      usedPercent: window.usedPercent,
-      warning: window.warning,
-      reachedLimit: window.reachedLimit,
-      ...(window.elapsedPercent !== undefined && window.paceDetail !== undefined
-        ? { elapsedPercent: window.elapsedPercent, paceDetail: window.paceDetail }
-        : {}),
-    }));
+    const meters: UsagePlanLimitMeter[] = [
+      ...(presentation.balances ?? []).map((balance) => ({
+        key: balance.key,
+        label: balance.label,
+        detail: balance.detail,
+        usedPercent: 0,
+        warning: false,
+        reachedLimit: false,
+        unlimited: true,
+      })),
+      ...presentation.windows.map((window) => ({
+        key: window.key,
+        label: window.label,
+        detail: window.detail,
+        usedPercent: window.usedPercent,
+        warning: window.warning,
+        reachedLimit: window.reachedLimit,
+        ...(window.elapsedPercent !== undefined && window.paceDetail !== undefined
+          ? { elapsedPercent: window.elapsedPercent, paceDetail: window.paceDetail }
+          : {}),
+      })),
+    ];
     if (presentation.spendControl) {
       meters.push({
         key: "spend-control",

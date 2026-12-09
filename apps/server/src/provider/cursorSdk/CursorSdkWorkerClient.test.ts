@@ -52,6 +52,17 @@ export class AgentNotFoundError extends Error {
   }
 }
 
+export class RateLimitError extends Error {
+  constructor(message, opts = {}) {
+    super(message);
+    this.name = "RateLimitError";
+    this.status = 429;
+    this.code = opts.code ?? "PRO_USER_USAGE_LIMIT";
+    this.retryAfterMs = opts.retryAfterMs;
+    this.rateLimit = opts.rateLimit;
+  }
+}
+
 export class FileCredentialStore {
   constructor(filePath) {
     this.filePath = filePath;
@@ -106,6 +117,17 @@ export const Cursor = {
 
 export const Agent = {
   disposeLocalStores: async () => {},
+  getUsage: async (agentId) => ({
+    usage: { inputTokens: 120, outputTokens: 30, totalTokens: 150 },
+    cost: { rawCostCents: 12, chargedCents: 10 },
+    runs: [
+      {
+        runId: "usage-ref-static-" + agentId,
+        usage: { inputTokens: 120, outputTokens: 30, totalTokens: 150 },
+        cost: { rawCostCents: 12, chargedCents: 10 },
+      },
+    ],
+  }),
 };
 
 export async function createAgentPlatform({ localStore }) {
@@ -146,6 +168,17 @@ function makeAgentHandle(agentId, localStore, opts) {
     agentId,
     close: () => {},
     [Symbol.asyncDispose]: async () => {},
+    getUsage: async () => ({
+      usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+      cost: { rawCostCents: 5, chargedCents: 4 },
+      runs: [
+        {
+          runId: "usage-ref-" + agentId + "-1",
+          usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+          cost: { rawCostCents: 5, chargedCents: 4 },
+        },
+      ],
+    }),
     summarize: async () => {
       const runId = "run-summary-" + (++runCounter);
       return {
@@ -175,6 +208,38 @@ function makeAgentHandle(agentId, localStore, opts) {
           cancel: async () => {},
         };
       }
+      if (text === "DIRECT_RATE_LIMIT") {
+        throw new RateLimitError("Usage limit reached for this billing cycle.", {
+          code: "PRO_USER_USAGE_LIMIT",
+          retryAfterMs: 45_000,
+          rateLimit: { limit: 100, remaining: 0, reset: 1_900_000_000 },
+        });
+      }
+      if (text === "STREAM_RATE_LIMIT") {
+        const runId = "run-rate-limit-" + (++runCounter);
+        return {
+          id: runId,
+          requestId: "req-" + runId,
+          async *stream() {
+            throw new RateLimitError("You have hit your Cursor usage limit.", {
+              code: "PRO_USER_USAGE_LIMIT",
+              retryAfterMs: 90_000,
+              rateLimit: { limit: 500, remaining: 0, reset: 1_900_000_600 },
+            });
+          },
+          wait: async () => ({
+            id: runId,
+            status: "error",
+            model: { id: "grok-code-fast-1" },
+            error: {
+              message: "You have hit your Cursor usage limit.",
+              code: "RATE_LIMITED",
+              rateLimit: { remaining: 0 },
+            },
+          }),
+          cancel: async () => {},
+        };
+      }
       const runId = "run-" + (++runCounter);
       turnNumber += 1;
       const agentDoc = await localStore.agents.get({ agentId });
@@ -191,6 +256,7 @@ function makeAgentHandle(agentId, localStore, opts) {
           agentId,
           turnNumber,
           status: "finished",
+          usageRef: "usage-ref-" + agentId + "-" + turnNumber,
           startCheckpointRef,
           latestCheckpointRef: nextCheckpoint,
           createdAt: Date.now(),
@@ -225,6 +291,7 @@ function makeAgentHandle(agentId, localStore, opts) {
         wait: async () => ({
           id: runId,
           status: "finished",
+          model: { id: "grok-code-fast-1" },
           result: reply,
           usage: { inputTokens: 10, outputTokens: 5 },
         }),
@@ -490,6 +557,137 @@ describe("CursorSdkWorkerClient (real Node worker + per-agent store)", () => {
         clientB.request("auth.status", { fetchIdentity: true }),
       );
       expect(statusB.authenticated).toBe(false);
+    } finally {
+      await Effect.runPromise(Scope.close(scope, Exit.void));
+    }
+  });
+
+  it("preserves RateLimitError metadata across RPC and stream failures and resolves agent.usage before and after close", async () => {
+    const tmp = await makeTempDir("cursor-worker-usage-");
+    const sdkEntry = NodePath.join(tmp, "fake-sdk.mjs");
+    await NodeFS.writeFile(sdkEntry, FAKE_SDK_MODULE, "utf8");
+
+    const scope = await Effect.runPromise(Scope.make());
+    try {
+      const client = await Effect.runPromise(
+        makeCursorSdkWorkerClient({
+          stateDir: tmp,
+          instanceId: "cursor",
+          isDefaultInstance: true,
+          apiEndpoint: "",
+          environment: {},
+          instanceEnvApiKey: "test-key",
+          runtime: makeStubRuntime(sdkEntry),
+        }).pipe(Effect.provideService(Scope.Scope, scope)),
+      );
+
+      const received: Array<CursorSdkWorkerEvent> = [];
+      const sub = await Effect.runPromise(
+        client.subscribeEvents.pipe(Effect.provideService(Scope.Scope, scope)),
+      );
+      await Effect.runPromise(
+        Stream.fromSubscription(sub).pipe(
+          Stream.runForEach((ev) => Effect.sync(() => void received.push(ev))),
+          Effect.forkIn(scope),
+        ),
+      );
+
+      const { agentId } = await Effect.runPromise(
+        client.request("agent.create", {
+          sessionKey: "thread-usage",
+          cwd: tmp,
+          model: { id: "default" },
+          mode: "agent",
+          autoReview: true,
+          sandboxEnabled: true,
+        }),
+      );
+
+      const okRun = await Effect.runPromise(
+        client.request("agent.send", { sessionKey: "thread-usage", text: "normal turn" }),
+      );
+      await Effect.runPromise(Effect.sleep(Duration.millis(80)));
+      const okCompleted = received.find(
+        (ev): ev is Extract<CursorSdkWorkerEvent, { type: "run.completed" }> =>
+          ev.type === "run.completed" && ev.runId === okRun.runId,
+      );
+      expect(okCompleted?.modelId).toBe("grok-code-fast-1");
+
+      // Active session uses agent.getUsage() and returns local runs.json usageRef
+      const liveUsage = await Effect.runPromise(
+        client.request("agent.usage", {
+          sessionKey: "thread-usage",
+          agentId,
+          runId: okRun.runId,
+        }),
+      );
+      expect(liveUsage.cost).toEqual({ rawCostCents: 5, chargedCents: 4 });
+      expect(liveUsage.runUsageRef).toBe(`usage-ref-${agentId}-1`);
+      expect(liveUsage.runs[0]?.runId).toBe(`usage-ref-${agentId}-1`);
+
+      // Stream RateLimitError metadata survives a plain RunError from run.wait()
+      const limitedRun = await Effect.runPromise(
+        client.request("agent.send", { sessionKey: "thread-usage", text: "STREAM_RATE_LIMIT" }),
+      );
+      await Effect.runPromise(Effect.sleep(Duration.millis(80)));
+      const limitedCompleted = received.find(
+        (ev): ev is Extract<CursorSdkWorkerEvent, { type: "run.completed" }> =>
+          ev.type === "run.completed" && ev.runId === limitedRun.runId,
+      );
+      expect(limitedCompleted?.status).toBe("error");
+      expect(limitedCompleted?.modelId).toBe("grok-code-fast-1");
+      expect(limitedCompleted?.error).toMatchObject({
+        name: "RateLimitError",
+        status: 429,
+        code: "PRO_USER_USAGE_LIMIT",
+        retryAfterMs: 90_000,
+        rateLimit: { limit: 500, remaining: 0, reset: 1_900_000_600 },
+      });
+
+      // Direct RPC RateLimitError preserves retryAfterMs and rateLimit on CursorSdkWorkerError
+      const directExit = await Effect.runPromiseExit(
+        client.request("agent.send", { sessionKey: "thread-usage", text: "DIRECT_RATE_LIMIT" }),
+      );
+      expect(Exit.isFailure(directExit)).toBe(true);
+      if (Exit.isFailure(directExit)) {
+        const failure = directExit.cause.reasons.find((r) => r._tag === "Fail");
+        expect(failure && "error" in failure ? failure.error : undefined).toMatchObject({
+          status: 429,
+          code: "PRO_USER_USAGE_LIMIT",
+          retryAfterMs: 45_000,
+          rateLimit: { limit: 100, remaining: 0, reset: 1_900_000_000 },
+        });
+      }
+
+      // textgen.run preserves RateLimitError metadata when run.wait() returns error
+      const textGenRateLimitExit = await Effect.runPromiseExit(
+        client.request("textgen.run", { prompt: "STREAM_RATE_LIMIT", model: { id: "default" } }),
+      );
+      expect(Exit.isFailure(textGenRateLimitExit)).toBe(true);
+      if (Exit.isFailure(textGenRateLimitExit)) {
+        const failure = textGenRateLimitExit.cause.reasons.find((r) => r._tag === "Fail");
+        expect(failure && "error" in failure ? failure.error : undefined).toMatchObject({
+          status: 429,
+          code: "PRO_USER_USAGE_LIMIT",
+          retryAfterMs: 90_000,
+          rateLimit: { limit: 500, remaining: 0, reset: 1_900_000_600 },
+        });
+      }
+
+      // After closing the session, agent.usage falls back to static Agent.getUsage(agentId)
+      await Effect.runPromise(
+        client.request("agent.close", { sessionKey: "thread-usage", deleteFromStore: false }),
+      );
+      const closedUsage = await Effect.runPromise(
+        client.request("agent.usage", {
+          sessionKey: "thread-usage",
+          agentId,
+          runId: okRun.runId,
+        }),
+      );
+      expect(closedUsage.cost).toEqual({ rawCostCents: 12, chargedCents: 10 });
+      expect(closedUsage.runUsageRef).toBe(`usage-ref-${agentId}-1`);
+      expect(closedUsage.runs[0]?.runId).toBe(`usage-ref-static-${agentId}`);
     } finally {
       await Effect.runPromise(Scope.close(scope, Exit.void));
     }

@@ -21,10 +21,11 @@ import * as FileSystem from "effect/FileSystem";
 
 import { totalTokens, type UsageRecord } from "./usageTranscripts.ts";
 
-/** The providers whose usage comes from the ledger rather than their own files. */
+/** The providers whose usage is written to Threadlines' own turn ledger. */
 export const USAGE_LEDGER_PROVIDERS = [
   "fx",
   "antigravity",
+  "grok",
 ] as const satisfies readonly UsageProviderKind[];
 export type UsageLedgerProvider = (typeof USAGE_LEDGER_PROVIDERS)[number];
 

@@ -1,3 +1,4 @@
+// @effect-diagnostics nodeBuiltinImport:off - hashes API key env vars for in-memory billing cache identity
 /**
  * FxAcpSupport — the fx (`fx acp`, https://fx.sh) descriptor for the generic
  * ACP driver.
@@ -16,7 +17,16 @@
  *
  * @module provider/acp/FxAcpSupport
  */
-import { FxSettings, ProviderDriverKind, type ServerProviderAuth } from "@threadlines/contracts";
+import { createHash } from "node:crypto";
+
+import {
+  FxSettings,
+  ProviderDriverKind,
+  type ServerProviderAccountUsage,
+  type ServerProviderAuth,
+  type ServerProviderSpendControlLimit,
+  type ServerProviderUsageCredits,
+} from "@threadlines/contracts";
 import { hideWindowsConsole } from "@threadlines/shared/childProcess";
 import {
   describeWslLaunchFailure,
@@ -68,6 +78,7 @@ const decodeFxSettings = Schema.decodeSync(FxSettings);
 export const FX_DRIVER_KIND = ProviderDriverKind.make("fx");
 // Generous: on Windows each probe may cold-boot the WSL VM first (~6s+).
 const FX_PROBE_TIMEOUT_MS = 30_000;
+const FX_USAGE_PROBE_TIMEOUT_MS = 15_000;
 const FX_MODEL_DISCOVERY_TIMEOUT_MS = 45_000;
 const FX_INSTALL_LINE = "curl -fsSL https://fx.sh/setup.sh | bash";
 const FX_SHELL_INSTALL: ProviderMaintenanceCommandDefinition = {
@@ -222,6 +233,7 @@ export interface FxStatusResult {
   readonly auth: ServerProviderAuth;
   readonly defaultModel: string | undefined;
   readonly message: string | undefined;
+  readonly team?: string | undefined;
 }
 
 /**
@@ -247,6 +259,7 @@ export function parseFxStatusOutput(
   const status = decoded.value;
   const authSource = status.auth?.trim() ?? "";
   const defaultModel = status.model?.trim() || undefined;
+  const team = status.team?.trim() || undefined;
   if (!authSource || authSource === "missing") {
     // fx's own `auth_help` names terminal commands and an env var that, on
     // Windows, only work inside WSL. Point at Threadlines' sign-in instead.
@@ -262,17 +275,444 @@ export function parseFxStatusOutput(
     auth: {
       status: "authenticated",
       type: authSource,
-      label: fxAuthLabel(authSource, status.team?.trim() || undefined),
+      label: fxAuthLabel(authSource, team),
     },
     defaultModel,
     message: undefined,
+    ...(team ? { team } : {}),
   };
+}
+
+const FxNumberOrString = Schema.Union([Schema.Number, Schema.String]);
+
+const FxCreditsJson = Schema.Struct({
+  kind: Schema.Literal("credits"),
+  error: Schema.optional(Schema.NullOr(Schema.String)),
+  balance: Schema.optional(Schema.NullOr(FxNumberOrString)),
+  used: Schema.optional(Schema.NullOr(FxNumberOrString)),
+  plan: Schema.optional(Schema.NullOr(Schema.String)),
+  token_pass: Schema.optional(
+    Schema.NullOr(
+      Schema.Struct({
+        remaining: Schema.optional(Schema.NullOr(FxNumberOrString)),
+        resets_at: Schema.optional(Schema.NullOr(FxNumberOrString)),
+      }),
+    ),
+  ),
+});
+const decodeFxCreditsJson = Schema.decodeUnknownExit(Schema.fromJsonString(FxCreditsJson));
+
+const FxUsageJson = Schema.Struct({
+  kind: Schema.Literal("usage"),
+  source: Schema.optional(Schema.NullOr(Schema.String)),
+  period: Schema.optional(Schema.NullOr(Schema.String)),
+  status: Schema.optional(Schema.NullOr(Schema.String)),
+  fetched_at_ms: Schema.optional(Schema.NullOr(Schema.Number)),
+  budget: Schema.optional(
+    Schema.NullOr(
+      Schema.Struct({
+        limit: Schema.optional(Schema.NullOr(FxNumberOrString)),
+        spent: Schema.optional(Schema.NullOr(FxNumberOrString)),
+        period: Schema.optional(Schema.NullOr(Schema.String)),
+      }),
+    ),
+  ),
+  totals: Schema.optional(
+    Schema.NullOr(
+      Schema.Struct({
+        spend: Schema.optional(Schema.NullOr(FxNumberOrString)),
+        total_tokens: Schema.optional(Schema.NullOr(Schema.Number)),
+        request_count: Schema.optional(Schema.NullOr(Schema.Number)),
+      }),
+    ),
+  ),
+});
+const decodeFxUsageJson = Schema.decodeUnknownExit(Schema.fromJsonString(FxUsageJson));
+
+export interface FxCreditsReading {
+  readonly balance?: number | undefined;
+  readonly used?: number | undefined;
+  readonly plan?: string | undefined;
+  readonly tokenPassRemaining?: number | undefined;
+  readonly tokenPassResetsAt?: number | undefined;
+}
+
+export interface FxUsageBudgetReading {
+  readonly limit: number;
+  readonly spent: number;
+  readonly period?: string | undefined;
+}
+
+export interface FxUsageReading {
+  readonly budget?: FxUsageBudgetReading | undefined;
+  readonly monthlySpend?: number | undefined;
+}
+
+export type FxCreditsProbeOutcome =
+  | { readonly ok: true; readonly reading: FxCreditsReading | undefined }
+  | { readonly ok: false };
+
+export type FxUsageProbeOutcome =
+  | { readonly ok: true; readonly reading: FxUsageReading | undefined }
+  | { readonly ok: false };
+
+const FX_USD_FORMATTER = new Intl.NumberFormat("en-US", {
+  style: "currency",
+  currency: "USD",
+  minimumFractionDigits: 2,
+  maximumFractionDigits: 2,
+});
+
+function parseFiniteNumericValue(value: string | number | null | undefined): number | undefined {
+  if (value === null || value === undefined) return undefined;
+  const parsed = typeof value === "number" ? value : Number(value.trim());
+  return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+function parseFxResetEpochSeconds(value: string | number | null | undefined): number | undefined {
+  if (value === null || value === undefined) return undefined;
+  if (typeof value === "number") {
+    if (!Number.isFinite(value) || value <= 0) return undefined;
+    return value >= 10_000_000_000 ? Math.round(value / 1000) : Math.round(value);
+  }
+  const trimmed = value.trim();
+  if (!trimmed) return undefined;
+  if (/^\d+(?:\.\d+)?$/u.test(trimmed)) {
+    const num = Number(trimmed);
+    if (!Number.isFinite(num) || num <= 0) return undefined;
+    return num >= 10_000_000_000 ? Math.round(num / 1000) : Math.round(num);
+  }
+  const parsedMs = Date.parse(trimmed);
+  if (!Number.isFinite(parsedMs) || parsedMs <= 0) return undefined;
+  return Math.round(parsedMs / 1000);
+}
+
+export function formatFxUsd(amount: number): string {
+  if (!Number.isFinite(amount)) return "$0.00";
+  if (amount < 0) return `-${formatFxUsd(-amount)}`;
+  if (amount > 0 && amount < 0.005) return "<$0.01";
+  return FX_USD_FORMATTER.format(amount);
+}
+
+function findFirstJsonLine(stdout: string): string | undefined {
+  return stdout
+    .split("\n")
+    .map((entry) => entry.trim())
+    .find((entry) => entry.startsWith("{"));
+}
+
+/** Parses `fx credits --json` into an authoritative success or transient failure outcome. */
+export function parseFxCreditsOutput(result: CommandResult): FxCreditsProbeOutcome {
+  if (result.code !== 0) return { ok: false };
+  const line = findFirstJsonLine(result.stdout);
+  if (!line) return { ok: false };
+  const decoded = decodeFxCreditsJson(line);
+  if (decoded._tag !== "Success") return { ok: false };
+  const payload = decoded.value;
+  if (payload.error && payload.error.trim().length > 0) return { ok: false };
+
+  const balance = parseFiniteNumericValue(payload.balance);
+  const rawUsed = parseFiniteNumericValue(payload.used);
+  const used = rawUsed !== undefined && rawUsed >= 0 ? rawUsed : undefined;
+  const plan = payload.plan?.trim() || undefined;
+  const tokenPassRemaining = parseFiniteNumericValue(payload.token_pass?.remaining);
+  const tokenPassResetsAt = parseFxResetEpochSeconds(payload.token_pass?.resets_at);
+
+  if (balance === undefined && tokenPassRemaining === undefined) {
+    return { ok: true, reading: undefined };
+  }
+  return {
+    ok: true,
+    reading: {
+      ...(balance !== undefined ? { balance } : {}),
+      ...(used !== undefined ? { used } : {}),
+      ...(plan !== undefined ? { plan } : {}),
+      ...(tokenPassRemaining !== undefined ? { tokenPassRemaining } : {}),
+      ...(tokenPassResetsAt !== undefined ? { tokenPassResetsAt } : {}),
+    },
+  };
+}
+
+/** Parses `fx usage --period month --json` for AI Gateway spend and budget caps. */
+export function parseFxUsageOutput(result: CommandResult): FxUsageProbeOutcome {
+  if (result.code !== 0) return { ok: false };
+  const line = findFirstJsonLine(result.stdout);
+  if (!line) return { ok: false };
+  const decoded = decodeFxUsageJson(line);
+  if (decoded._tag !== "Success") return { ok: false };
+  const payload = decoded.value;
+  if (payload.source !== "ai_gateway" || payload.status !== "ready") {
+    return { ok: false };
+  }
+
+  const budgetLimit = parseFiniteNumericValue(payload.budget?.limit);
+  const budgetSpent = parseFiniteNumericValue(payload.budget?.spent);
+  const budgetPeriod = payload.budget?.period?.trim() || undefined;
+  const budget: FxUsageBudgetReading | undefined =
+    budgetLimit !== undefined && budgetLimit > 0 && budgetSpent !== undefined && budgetSpent >= 0
+      ? {
+          limit: budgetLimit,
+          spent: budgetSpent,
+          ...(budgetPeriod ? { period: budgetPeriod } : {}),
+        }
+      : undefined;
+
+  const rawSpend = parseFiniteNumericValue(payload.totals?.spend);
+  const monthlySpend = rawSpend !== undefined && rawSpend >= 0 ? rawSpend : undefined;
+
+  if (!budget && (monthlySpend === undefined || monthlySpend <= 0)) {
+    return { ok: true, reading: undefined };
+  }
+  return {
+    ok: true,
+    reading: {
+      ...(budget ? { budget } : {}),
+      ...(monthlySpend !== undefined && monthlySpend > 0 ? { monthlySpend } : {}),
+    },
+  };
+}
+
+function fxBudgetLabel(period: string | undefined): string {
+  switch (period?.toLowerCase()) {
+    case "daily":
+    case "day":
+      return "Daily budget";
+    case "weekly":
+    case "week":
+      return "Weekly budget";
+    default:
+      return "Monthly";
+  }
+}
+
+function wholeUsedPercent(ratioPercent: number, limited: boolean): number {
+  if (limited || ratioPercent >= 100) return 100;
+  return Math.min(99, Math.max(0, Math.round(ratioPercent)));
+}
+
+export interface FxCachedComponent<T> {
+  readonly reading: T;
+  readonly checkedAt: string;
+}
+
+/**
+ * Builds Threadlines' account usage snapshot for fx AI Gateway using
+ * `grok-billing` with an explicit `limitName` so older clients never reject
+ * the closed wire `source` enum.
+ */
+export function buildFxAccountUsage(input: {
+  readonly team?: string | undefined;
+  readonly credits?: FxCachedComponent<FxCreditsReading> | undefined;
+  readonly usage?: FxCachedComponent<FxUsageReading> | undefined;
+  readonly checkedAt: string;
+}): ServerProviderAccountUsage | undefined {
+  const creditsEntry = input.credits;
+  const usageEntry = input.usage;
+
+  let credits: ServerProviderUsageCredits | undefined;
+  if (creditsEntry) {
+    const reading = creditsEntry.reading;
+    const hasPositiveBalance =
+      (reading.balance !== undefined && reading.balance > 0) ||
+      (reading.tokenPassRemaining !== undefined && reading.tokenPassRemaining > 0);
+    if (reading.balance !== undefined || reading.tokenPassRemaining !== undefined) {
+      credits = {
+        hasCredits: hasPositiveBalance,
+        unlimited: false,
+        ...(reading.balance !== undefined ? { balance: formatFxUsd(reading.balance) } : {}),
+        ...(reading.used !== undefined ? { used: formatFxUsd(reading.used) } : {}),
+        ...(reading.tokenPassRemaining !== undefined
+          ? { tokenPassBalance: formatFxUsd(reading.tokenPassRemaining) }
+          : {}),
+        ...(reading.tokenPassResetsAt !== undefined
+          ? { tokenPassResetsAt: reading.tokenPassResetsAt }
+          : {}),
+        checkedAt: creditsEntry.checkedAt,
+      };
+    }
+  }
+
+  let individualLimit: ServerProviderSpendControlLimit | undefined;
+  let extraUsage: ServerProviderSpendControlLimit | undefined;
+  let rateLimitReachedType: string | undefined;
+  if (usageEntry) {
+    const reading = usageEntry.reading;
+    if (reading.budget) {
+      const { limit, spent, period } = reading.budget;
+      const reached = spent >= limit;
+      const usedPercent = wholeUsedPercent((spent / limit) * 100, reached);
+      const label = fxBudgetLabel(period);
+      individualLimit = {
+        ...(label !== "Monthly" ? { label } : {}),
+        limit: formatFxUsd(limit),
+        used: formatFxUsd(spent),
+        remainingPercent: Math.max(0, 100 - usedPercent),
+        ...(reached ? { reached: true } : {}),
+        checkedAt: usageEntry.checkedAt,
+      };
+      if (reached) rateLimitReachedType = "budget";
+      // When the active budget cap is daily or weekly, keep month-to-date spend
+      // visible alongside it instead of dropping the monthly total.
+      if (period !== "monthly" && reading.monthlySpend !== undefined && reading.monthlySpend > 0) {
+        extraUsage = {
+          label: "Monthly",
+          limit: "unlimited",
+          used: formatFxUsd(reading.monthlySpend),
+          remainingPercent: 100,
+          unlimited: true,
+          checkedAt: usageEntry.checkedAt,
+        };
+      }
+    } else if (reading.monthlySpend !== undefined && reading.monthlySpend > 0) {
+      individualLimit = {
+        limit: "unlimited",
+        used: formatFxUsd(reading.monthlySpend),
+        remainingPercent: 100,
+        unlimited: true,
+        checkedAt: usageEntry.checkedAt,
+      };
+    }
+  }
+
+  if (!credits && !individualLimit && !extraUsage) return undefined;
+
+  const componentTimestamps = [
+    ...(credits && creditsEntry ? [creditsEntry.checkedAt] : []),
+    ...((individualLimit || extraUsage) && usageEntry ? [usageEntry.checkedAt] : []),
+  ].sort();
+  const effectiveCheckedAt = componentTimestamps.at(-1) ?? input.checkedAt;
+  const limitName = input.team ? `AI Gateway · ${input.team}` : "AI Gateway";
+  const planType = creditsEntry?.reading.plan;
+  return {
+    source: "grok-billing",
+    checkedAt: effectiveCheckedAt,
+    primaryLimitId: "fx-gateway",
+    limits: [
+      {
+        limitId: "fx-gateway",
+        limitName,
+        ...(planType ? { planType } : {}),
+        ...(rateLimitReachedType ? { rateLimitReachedType } : {}),
+        ...(credits ? { credits } : {}),
+        ...(individualLimit ? { individualLimit } : {}),
+        ...(extraUsage ? { extraUsage } : {}),
+      },
+    ],
+  };
+}
+
+interface FxCachedBillingEntry {
+  readonly credits?: FxCachedComponent<FxCreditsReading> | undefined;
+  readonly usage?: FxCachedComponent<FxUsageReading> | undefined;
+}
+
+const MAX_FX_BILLING_CACHE_ENTRIES = 32;
+const fxBillingCache = new Map<string, FxCachedBillingEntry>();
+
+export function clearFxBillingCacheForTests(): void {
+  fxBillingCache.clear();
+}
+
+function isFxGatewayAuthSource(authSource: string): boolean {
+  return authSource.length > 0 && !/chatgpt|codex|grok|xai/iu.test(authSource);
+}
+
+/**
+ * Establishes a verifiable billing identity for caching fx credits/usage across
+ * transient partial failures. Returns `undefined` when the credential source
+ * cannot prove the same team/key is still active (for example an opaque stored
+ * API key with no `team` reported by `fx status --json`), so stale billing from
+ * another team is never carried forward.
+ */
+export function fxBillingIdentityKey(input: {
+  readonly binaryPath: string;
+  readonly authSource: string;
+  readonly team: string | undefined;
+  readonly environment: NodeJS.ProcessEnv;
+}): string | undefined {
+  if (!isFxGatewayAuthSource(input.authSource)) return undefined;
+  const normalizedSource = input.authSource.trim();
+  const upperSource = normalizedSource.toUpperCase();
+  const namedEnvVars = FX_CREDENTIAL_ENV.filter((name) => upperSource.includes(name));
+  const isGenericEnvSource =
+    namedEnvVars.length === 0 && /\benv(?:ironment)?\b/iu.test(normalizedSource);
+  const activeEnvValues =
+    namedEnvVars.length > 0
+      ? namedEnvVars.map((name) => `${name}=${input.environment[name]?.trim() ?? ""}`)
+      : isGenericEnvSource
+        ? FX_CREDENTIAL_ENV.map((name) => `${name}=${input.environment[name]?.trim() ?? ""}`)
+        : [];
+  const hasVerifiedEnvCredential =
+    namedEnvVars.length > 0
+      ? namedEnvVars.every((name) => (input.environment[name]?.trim() ?? "").length > 0)
+      : isGenericEnvSource &&
+        FX_CREDENTIAL_ENV.some((name) => (input.environment[name]?.trim() ?? "").length > 0);
+  if (!input.team && !hasVerifiedEnvCredential) {
+    return undefined;
+  }
+  return createHash("sha256")
+    .update(
+      JSON.stringify([
+        input.binaryPath,
+        normalizedSource,
+        input.team ?? "",
+        ...(hasVerifiedEnvCredential ? activeEnvValues : []),
+      ]),
+    )
+    .digest("hex");
+}
+
+/**
+ * Merges independently fetched `fx credits` and `fx usage` outcomes with any
+ * cached entry for the same verified billing identity:
+ * - A successful response updates or clears that component (including an
+ *   authoritative empty result like `budget: null` with zero spend).
+ * - A failed response preserves only that failed component with its original
+ *   `checkedAt` timestamp so the other component stays fresh.
+ */
+export function mergeFxBillingReadings(input: {
+  readonly identityKey: string | undefined;
+  readonly creditsOutcome: FxCreditsProbeOutcome;
+  readonly usageOutcome: FxUsageProbeOutcome;
+  readonly checkedAt: string;
+}): FxCachedBillingEntry {
+  const previous = input.identityKey ? fxBillingCache.get(input.identityKey) : undefined;
+  const credits: FxCachedComponent<FxCreditsReading> | undefined = input.creditsOutcome.ok
+    ? input.creditsOutcome.reading
+      ? { reading: input.creditsOutcome.reading, checkedAt: input.checkedAt }
+      : undefined
+    : previous?.credits;
+  const usage: FxCachedComponent<FxUsageReading> | undefined = input.usageOutcome.ok
+    ? input.usageOutcome.reading
+      ? { reading: input.usageOutcome.reading, checkedAt: input.checkedAt }
+      : undefined
+    : previous?.usage;
+  const next: FxCachedBillingEntry = {
+    ...(credits ? { credits } : {}),
+    ...(usage ? { usage } : {}),
+  };
+  if (input.identityKey) {
+    if (!credits && !usage) {
+      fxBillingCache.delete(input.identityKey);
+    } else {
+      if (
+        fxBillingCache.size >= MAX_FX_BILLING_CACHE_ENTRIES &&
+        !fxBillingCache.has(input.identityKey)
+      ) {
+        const oldestKey = fxBillingCache.keys().next().value;
+        if (oldestKey !== undefined) fxBillingCache.delete(oldestKey);
+      }
+      fxBillingCache.set(input.identityKey, next);
+    }
+  }
+  return next;
 }
 
 const runFxCommand = (
   settings: FxSettings,
   args: ReadonlyArray<string>,
   environment: NodeJS.ProcessEnv,
+  timeoutMs: number = FX_PROBE_TIMEOUT_MS,
 ) => {
   const command = buildFxCommand(settings, args);
   return spawnAndCollect(
@@ -283,7 +723,7 @@ const runFxCommand = (
       // Through WSL the shell is `bash -lc` inside the distro; no cmd.exe layer.
       hideWindowsConsole({ env: fxEnvironment(environment), shell: false }),
     ),
-  ).pipe(Effect.timeoutOption(FX_PROBE_TIMEOUT_MS), Effect.result);
+  ).pipe(Effect.timeoutOption(timeoutMs), Effect.result);
 };
 
 /** Inside WSL a missing binary surfaces as bash's exit 127, not ENOENT. */
@@ -386,11 +826,57 @@ export const probeFx = Effect.fn("probeFx")(function* (
     };
   }
 
+  let accountUsage: ServerProviderAccountUsage | undefined;
+  const authSource = parsedStatus.auth.type ?? "";
+  if (parsedStatus.auth.status === "authenticated" && isFxGatewayAuthSource(authSource)) {
+    const checkedAt = DateTime.formatIso(yield* DateTime.now);
+    const usageTimeoutMs = runsWsl ? FX_PROBE_TIMEOUT_MS : FX_USAGE_PROBE_TIMEOUT_MS;
+    const [creditsProbe, usageProbe] = yield* Effect.all(
+      [
+        runFxCommand(settings, ["credits", "--json"], environment, usageTimeoutMs),
+        runFxCommand(
+          settings,
+          ["usage", "--period", "month", "--json"],
+          environment,
+          usageTimeoutMs,
+        ),
+      ],
+      { concurrency: "unbounded" },
+    );
+    const creditsOutcome: FxCreditsProbeOutcome =
+      Result.isSuccess(creditsProbe) && Option.isSome(creditsProbe.success)
+        ? parseFxCreditsOutput(creditsProbe.success.value)
+        : { ok: false };
+    const usageOutcome: FxUsageProbeOutcome =
+      Result.isSuccess(usageProbe) && Option.isSome(usageProbe.success)
+        ? parseFxUsageOutput(usageProbe.success.value)
+        : { ok: false };
+    const identityKey = fxBillingIdentityKey({
+      binaryPath: settings.binaryPath || "fx",
+      authSource,
+      team: parsedStatus.team,
+      environment,
+    });
+    const merged = mergeFxBillingReadings({
+      identityKey,
+      creditsOutcome,
+      usageOutcome,
+      checkedAt,
+    });
+    accountUsage = buildFxAccountUsage({
+      team: parsedStatus.team,
+      credits: merged.credits,
+      usage: merged.usage,
+      checkedAt,
+    });
+  }
+
   return {
     installed: true,
     version,
     status: parsedStatus.auth.status === "unauthenticated" ? "error" : "ready",
     auth: parsedStatus.auth,
+    ...(accountUsage ? { accountUsage } : {}),
     ...(parsedStatus.message ? { message: parsedStatus.message } : {}),
   };
 });

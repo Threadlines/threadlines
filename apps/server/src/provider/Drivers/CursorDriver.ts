@@ -27,6 +27,7 @@ import * as Stream from "effect/Stream";
 import { HttpClient } from "effect/http";
 
 import { ServerConfig } from "../../config.ts";
+import { appendUsageLedgerEntry, type UsageLedgerEntry } from "../../usage/usageLedger.ts";
 import { makeCursorSdkTextGeneration } from "../../textGeneration/CursorSdkTextGeneration.ts";
 import { makeCursorSdkAuthFlows } from "../cursorSdk/CursorSdkAuth.ts";
 import { mapCursorSdkModelsToServerModels } from "../cursorSdk/CursorSdkModels.ts";
@@ -124,6 +125,7 @@ export const CursorDriver: ProviderDriver<CursorSettings, CursorDriverEnv> = {
   create: ({ instanceId, displayName, accentColor, environment, enabled, config }) =>
     Effect.gen(function* () {
       const serverConfig = yield* ServerConfig;
+      const fileSystem = yield* FileSystem.FileSystem;
       const httpClient = yield* HttpClient.HttpClient;
       const eventLoggers = yield* ProviderEventLoggers;
 
@@ -196,11 +198,25 @@ export const CursorDriver: ProviderDriver<CursorSettings, CursorDriverEnv> = {
         ...(managedAction("Reinstall") ? { repair: managedAction("Reinstall")! } : {}),
       };
 
+      const recordTurnUsage = (entry: UsageLedgerEntry) =>
+        appendUsageLedgerEntry({
+          stateDir: serverConfig.stateDir,
+          provider: "grok",
+          entry,
+        }).pipe(
+          Effect.provideService(FileSystem.FileSystem, fileSystem),
+          // A lost usage line must never fail the turn it describes.
+          Effect.catchCause((cause) =>
+            Effect.logWarning("Could not record a Grok Build turn's usage", { instanceId, cause }),
+          ),
+        );
+
       const adapter = yield* makeCursorSdkAdapter({
         instanceId,
         settings,
         worker,
         catalog: () => liveCatalog,
+        recordTurnUsage,
         ...(eventLoggers.native ? { nativeEventLogger: eventLoggers.native } : {}),
       });
 

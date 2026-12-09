@@ -83,6 +83,133 @@ export type MuseDriverEnv =
   | ProviderEventLoggers
   | ServerConfig;
 
+function museAccountIdentityKey(auth: ServerProvider["auth"]): string | undefined {
+  if (auth.status !== "authenticated" || auth.type !== "metaAccount") return undefined;
+  const email = auth.email?.trim().toLowerCase();
+  if (!email) return undefined;
+  return `metaAccount:${email}`;
+}
+
+function museUsageTimestampMs(accountUsage: ServerProvider["accountUsage"]): number {
+  if (!accountUsage) return 0;
+  let latest = Date.parse(accountUsage.checkedAt);
+  if (!Number.isFinite(latest)) latest = 0;
+  for (const limit of accountUsage.limits) {
+    for (const window of [limit.primary, limit.secondary]) {
+      const ms = window?.checkedAt ? Date.parse(window.checkedAt) : Number.NaN;
+      if (Number.isFinite(ms) && ms > latest) latest = ms;
+    }
+  }
+  return latest;
+}
+
+function withPreservedMusePlanType(
+  winner: NonNullable<ServerProvider["accountUsage"]>,
+  fallback: ServerProvider["accountUsage"],
+): NonNullable<ServerProvider["accountUsage"]> {
+  const fallbackPlan = fallback?.limits[0]?.planType;
+  if (!fallbackPlan || winner.limits[0]?.planType) return winner;
+  const [first, ...rest] = winner.limits;
+  if (!first) return winner;
+  return {
+    ...winner,
+    limits: [{ ...first, planType: fallbackPlan }, ...rest],
+  };
+}
+
+function clearNoUsageYetNotice(auth: ServerProvider["auth"]): ServerProvider["auth"] {
+  const usageCap = auth.capabilities?.usage;
+  if (!usageCap || usageCap.reason !== undefined) return auth;
+  const { usage: _dropped, ...otherCaps } = auth.capabilities ?? {};
+  const hasOtherCaps = Object.keys(otherCaps).length > 0;
+  const { capabilities: _prevCaps, ...restAuth } = auth;
+  return hasOtherCaps ? { ...restAuth, capabilities: otherCaps } : restAuth;
+}
+
+/**
+ * Reconciles live `usage/changed` updates and probe results for Muse Code:
+ * - Never carries subscription usage across sign-out or Meta account changes.
+ * - Drops stale subscription usage when `usage/refresh` confirms
+ *   `subscriptionActive: false` (pay-as-you-go).
+ * - Preserves an in-flight `usage/changed` update that landed while a probe ran,
+ *   a previous reading across transient refresh failures (`unreachable` /
+ *   `rate_limited`), or a previous reading on older Muse builds that only speak
+ *   `usage/read`.
+ * - Preserves `planType` (`tierName`) when a live `usage/changed` omits it.
+ */
+export function reconcileMuseSnapshotAccountUsage(
+  previous: ServerProvider,
+  next: ServerProvider,
+  options?: {
+    readonly subscriptionActive?: boolean | undefined;
+    readonly authoritativeRefresh?: boolean | undefined;
+    readonly probeStartedAtMs?: number | undefined;
+  },
+): ServerProvider {
+  const prevKey = museAccountIdentityKey(previous.auth);
+  const nextKey = museAccountIdentityKey(next.auth);
+  if (!prevKey || prevKey !== nextKey) {
+    return next;
+  }
+  if (options?.subscriptionActive === false) {
+    return next;
+  }
+
+  const preserveTierLabel = (auth: ServerProvider["auth"]): ServerProvider["auth"] => {
+    const prevLabel = previous.auth.label?.trim();
+    if (
+      prevLabel &&
+      prevLabel !== "Meta account" &&
+      (!auth.label || auth.label === "Meta account")
+    ) {
+      return { ...auth, label: prevLabel };
+    }
+    return auth;
+  };
+
+  const prevUsage = previous.accountUsage;
+  const nextUsage = next.accountUsage;
+  if (!prevUsage) {
+    return { ...next, auth: preserveTierLabel(next.auth) };
+  }
+
+  const prevMs = museUsageTimestampMs(prevUsage);
+  const nextBoundaryMs =
+    options?.probeStartedAtMs !== undefined && Number.isFinite(options.probeStartedAtMs)
+      ? options.probeStartedAtMs
+      : Date.parse(next.checkedAt);
+
+  if (!nextUsage) {
+    const nextReason = next.auth.capabilities?.usage?.reason;
+    const isTransientFailure = nextReason === "unreachable" || nextReason === "rate_limited";
+    const isNewerLiveUpdate = Number.isFinite(nextBoundaryMs) && prevMs > nextBoundaryMs;
+    const isAuthoritativeEmptyRefresh =
+      options?.authoritativeRefresh === true && options?.subscriptionActive === true;
+    if (isTransientFailure || isNewerLiveUpdate || !isAuthoritativeEmptyRefresh) {
+      return {
+        ...next,
+        auth: preserveTierLabel(isNewerLiveUpdate ? clearNoUsageYetNotice(next.auth) : next.auth),
+        accountUsage: prevUsage,
+      };
+    }
+    return { ...next, auth: preserveTierLabel(next.auth) };
+  }
+
+  const nextMs = museUsageTimestampMs(nextUsage);
+  if (prevMs > nextMs) {
+    return {
+      ...next,
+      auth: preserveTierLabel(next.auth),
+      accountUsage: withPreservedMusePlanType(prevUsage, nextUsage),
+    };
+  }
+  return {
+    ...next,
+    auth: preserveTierLabel(next.auth),
+    accountUsage: withPreservedMusePlanType(nextUsage, prevUsage),
+  };
+}
+
 const withInstanceIdentity =
   (input: {
     readonly instanceId: ProviderInstance["instanceId"];
@@ -161,6 +288,14 @@ export const MuseDriver: ProviderDriver<MuseSettings, MuseDriverEnv> = {
       // What the last live host reported, for the adapter.
       let sandboxAvailable: boolean | undefined;
       let liveModels: ReadonlyArray<ServerProviderModel> = [];
+      let lastKnownTierName: string | undefined;
+      let lastSubscriptionActive: boolean | undefined;
+      let lastUsageObservedAtMs: number | undefined;
+      let lastAccountKey: string | undefined;
+      let lastFullCheckSnapshot: ServerProvider | undefined;
+      let lastFullCheckAuthoritativeRefresh = false;
+      let lastFullCheckSubscriptionActive: boolean | undefined;
+      let lastFullCheckStartedAtMs: number | undefined;
       const readContributorMode = readMuseDataSharing(processEnv).pipe(
         Effect.map((state) => (state.error ? undefined : state.enabled)),
         Effect.provideService(FileSystem.FileSystem, fileSystem),
@@ -178,21 +313,72 @@ export const MuseDriver: ProviderDriver<MuseSettings, MuseDriverEnv> = {
       // The adapter reports subscription usage and sign-in changes into the
       // snapshot, which is built after it.
       let snapshotShape: ServerProviderShape | undefined;
-      const patchUsage = (usage: MuseSubscriptionUsage) =>
+      const patchUsage = (
+        usage: MuseSubscriptionUsage,
+        context?: { readonly accountEmail?: string | undefined },
+      ) =>
         Effect.gen(function* () {
-          const checkedAt = DateTime.formatIso(yield* DateTime.now);
-          const accountUsage = museAccountUsage(usage, checkedAt);
-          if (!accountUsage || !snapshotShape) return;
-          if (cachedProbe) {
-            cachedProbe = {
-              ...cachedProbe,
-              snapshot: { ...cachedProbe.snapshot, accountUsage },
-              checkedAtMs: yield* Clock.currentTimeMillis,
-              mayHaveSubscriptionUsage: true,
-              earliestResetMs: earliestUsageResetMs(accountUsage),
-            };
+          const eventAccountEmail = context?.accountEmail?.trim().toLowerCase();
+          const eventAccountKey = eventAccountEmail
+            ? `metaAccount:${eventAccountEmail}`
+            : undefined;
+          // Drop late events from a host bound to a different (or unverified) account
+          // once the provider snapshot has a verified Meta account identity.
+          if (lastAccountKey !== undefined && eventAccountKey !== lastAccountKey) {
+            return;
           }
-          yield* snapshotShape.patchSnapshot((current) => ({ ...current, accountUsage }));
+          if (
+            typeof usage.observedAtMs === "number" &&
+            Number.isFinite(usage.observedAtMs) &&
+            lastUsageObservedAtMs !== undefined &&
+            usage.observedAtMs < lastUsageObservedAtMs
+          ) {
+            return;
+          }
+          const checkedAt = DateTime.formatIso(yield* DateTime.now);
+          const tierName = usage.tierName?.trim() || lastKnownTierName;
+          const accountUsage = museAccountUsage(usage, checkedAt, { tierName });
+          if (!accountUsage || !snapshotShape) return;
+          let applied = false;
+          yield* snapshotShape.patchSnapshot((current) => {
+            if (current.auth.status !== "authenticated" || current.auth.type !== "metaAccount") {
+              return null;
+            }
+            const currentKey = museAccountIdentityKey(current.auth);
+            if (currentKey !== undefined && eventAccountKey !== currentKey) {
+              return null;
+            }
+            applied = true;
+            return {
+              ...current,
+              auth: clearNoUsageYetNotice(current.auth),
+              accountUsage,
+            };
+          });
+          if (!applied) return;
+          if (typeof usage.observedAtMs === "number" && Number.isFinite(usage.observedAtMs)) {
+            lastUsageObservedAtMs = usage.observedAtMs;
+          }
+          if (usage.tierName?.trim()) {
+            lastKnownTierName = usage.tierName.trim();
+          }
+          lastSubscriptionActive = true;
+          if (cachedProbe) {
+            const cachedKey = museAccountIdentityKey(cachedProbe.snapshot.auth);
+            if (cachedKey === undefined || cachedKey === eventAccountKey) {
+              cachedProbe = {
+                ...cachedProbe,
+                snapshot: {
+                  ...cachedProbe.snapshot,
+                  auth: clearNoUsageYetNotice(cachedProbe.snapshot.auth),
+                  accountUsage,
+                },
+                checkedAtMs: yield* Clock.currentTimeMillis,
+                mayHaveSubscriptionUsage: true,
+                earliestResetMs: earliestUsageResetMs(accountUsage),
+              };
+            }
+          }
         });
 
       const adapter = yield* makeMuseAdapter({
@@ -278,7 +464,11 @@ export const MuseDriver: ProviderDriver<MuseSettings, MuseDriverEnv> = {
 
       const runFullCheck = Effect.gen(function* () {
         const signature = yield* probeSignature;
-        const nowMs = yield* Clock.currentTimeMillis;
+        const probeStartedAtMs = yield* Clock.currentTimeMillis;
+        let probeTierName: string | undefined;
+        let probeSubscriptionActive: boolean | undefined;
+        let probeAuthoritativeRefresh = false;
+        let probeUsageObservedAtMs: number | undefined;
         const draft = yield* checkMuseProviderStatus({
           settings,
           binaryPath: currentBinary(),
@@ -289,10 +479,48 @@ export const MuseDriver: ProviderDriver<MuseSettings, MuseDriverEnv> = {
             Effect.sync(() => {
               sandboxAvailable = facts.sandboxAvailable;
               liveModels = facts.models;
+              probeTierName = facts.tierName;
+              probeSubscriptionActive = facts.subscriptionActive;
+              probeAuthoritativeRefresh = facts.authoritativeRefresh === true;
+              probeUsageObservedAtMs = facts.usageObservedAtMs;
             }),
         });
+        const nowMs = yield* Clock.currentTimeMillis;
         const dataSharing = yield* dataSharingSnapshot;
         const checked = stampIdentity({ ...draft, ...(settings.enabled ? { dataSharing } : {}) });
+        lastFullCheckSnapshot = checked;
+        lastFullCheckAuthoritativeRefresh = probeAuthoritativeRefresh;
+        lastFullCheckSubscriptionActive = probeSubscriptionActive;
+        lastFullCheckStartedAtMs = probeStartedAtMs;
+        const nextAccountKey = museAccountIdentityKey(checked.auth);
+        if (!nextAccountKey || nextAccountKey !== lastAccountKey) {
+          lastAccountKey = nextAccountKey;
+          lastKnownTierName = probeTierName;
+          lastSubscriptionActive = probeSubscriptionActive;
+          lastUsageObservedAtMs =
+            probeUsageObservedAtMs ??
+            (probeAuthoritativeRefresh && !checked.accountUsage ? probeStartedAtMs : undefined);
+        } else {
+          if (probeTierName) lastKnownTierName = probeTierName;
+          if (probeSubscriptionActive !== undefined) {
+            lastSubscriptionActive = probeSubscriptionActive;
+          }
+          if (
+            probeUsageObservedAtMs !== undefined &&
+            (lastUsageObservedAtMs === undefined || probeUsageObservedAtMs > lastUsageObservedAtMs)
+          ) {
+            lastUsageObservedAtMs = probeUsageObservedAtMs;
+          } else if (
+            probeAuthoritativeRefresh &&
+            !checked.accountUsage &&
+            (lastUsageObservedAtMs === undefined || probeStartedAtMs > lastUsageObservedAtMs)
+          ) {
+            // An authoritative empty refresh (or subscriptionActive: false) clears
+            // earlier usage; advance the high-water mark to the probe start time so
+            // delayed pre-reset `usage/changed` notifications cannot resurrect it.
+            lastUsageObservedAtMs = probeStartedAtMs;
+          }
+        }
         // Cache stable missing, ready, and API-key billing-refusal snapshots.
         // Leave `unauthenticated` uncached so an external macOS Keychain login
         // (which leaves local config/data dirs unchanged) is detected on the
@@ -309,7 +537,9 @@ export const MuseDriver: ProviderDriver<MuseSettings, MuseDriverEnv> = {
                 checkedAtMs: nowMs,
                 mayHaveSubscriptionUsage:
                   checked.accountUsage !== undefined ||
-                  (checked.auth.status === "authenticated" && checked.auth.type !== "apiKey"),
+                  (checked.auth.status === "authenticated" &&
+                    checked.auth.type !== "apiKey" &&
+                    lastSubscriptionActive !== false),
                 earliestResetMs: earliestUsageResetMs(checked.accountUsage),
               }
             : undefined;
@@ -353,6 +583,26 @@ export const MuseDriver: ProviderDriver<MuseSettings, MuseDriverEnv> = {
           makePendingMuseProvider(current, processEnv).pipe(Effect.map(stampIdentity)),
         checkProvider: runFullCheck,
         scheduledCheckProvider: scheduledCheck,
+        reconcileSnapshot: (previous, next) => {
+          const isThisFullCheck = next === lastFullCheckSnapshot;
+          const reconciled = reconcileMuseSnapshotAccountUsage(previous, next, {
+            subscriptionActive: isThisFullCheck
+              ? lastFullCheckSubscriptionActive
+              : lastSubscriptionActive,
+            authoritativeRefresh: isThisFullCheck && lastFullCheckAuthoritativeRefresh,
+            ...(isThisFullCheck ? { probeStartedAtMs: lastFullCheckStartedAtMs } : {}),
+          });
+          if (cachedProbe && cachedProbe.snapshot === next && reconciled !== next) {
+            cachedProbe = {
+              ...cachedProbe,
+              snapshot: reconciled,
+              earliestResetMs: earliestUsageResetMs(reconciled.accountUsage),
+              mayHaveSubscriptionUsage:
+                reconciled.accountUsage !== undefined || cachedProbe.mayHaveSubscriptionUsage,
+            };
+          }
+          return reconciled;
+        },
         // Muse is not on npm: its newest release comes from Meta's channel manifest.
         enrichSnapshot: ({ snapshot: current, updateSnapshot }) =>
           Effect.gen(function* () {

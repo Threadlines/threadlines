@@ -1052,12 +1052,52 @@ function ProviderUsageMeter(props: {
   readonly onOpenSignIn: () => void;
 }) {
   const lines = compactUsageMeters(props.usage);
+  const balances = props.usage.balances ?? [];
+  const unlimitedSpend = props.usage.spendControl?.unlimited
+    ? props.usage.spendControl
+    : props.usage.extraUsage?.unlimited
+      ? props.usage.extraUsage
+      : undefined;
   const resetCount = props.usage.resetCredits?.availableCount ?? 0;
   const bankedCount = props.usage.resetCredits?.bankedCount ?? 0;
   const canReset = props.onResetAccountUsage !== undefined && (resetCount > 0 || bankedCount > 0);
-  // A notice with no meters to hang it on is said on the row itself.
-  const unavailable = lines.length === 0 ? props.usage.notice : undefined;
-  if (lines.length === 0 && !canReset && !unavailable) return null;
+  // A notice with no meters, balances, or uncapped spend to hang it on is said on the row itself.
+  const unavailable =
+    lines.length === 0 && balances.length === 0 && !unlimitedSpend ? props.usage.notice : undefined;
+  if (lines.length === 0 && balances.length === 0 && !unlimitedSpend && !canReset && !unavailable) {
+    return null;
+  }
+
+  const balanceTooltipRows = [
+    ...balances.map((balance) => ({
+      key: balance.key,
+      label: balance.label,
+      detail: balance.detail,
+    })),
+    ...(props.usage.spendControl?.unlimited
+      ? [
+          {
+            key: "spend-control",
+            label: props.usage.spendControl.label,
+            detail: props.usage.spendControl.detail,
+          },
+        ]
+      : []),
+    ...(props.usage.extraUsage?.unlimited
+      ? [
+          {
+            key: "extra-usage",
+            label: props.usage.extraUsage.label,
+            detail: props.usage.extraUsage.detail,
+          },
+        ]
+      : []),
+  ];
+  const compactTextSummary =
+    balances[0]?.shortLabel ??
+    (unlimitedSpend
+      ? `${unlimitedSpend.label} · ${unlimitedSpend.detail.split(" - ")[0] ?? unlimitedSpend.detail}`
+      : undefined);
 
   return (
     <span className="flex min-w-0 items-center gap-2.5 text-[11.5px] text-muted-foreground">
@@ -1087,6 +1127,12 @@ function ProviderUsageMeter(props: {
           side="top"
           tooltip={
             <span className="grid grid-cols-[auto_auto] gap-x-3 gap-y-0.5 text-left">
+              {balanceTooltipRows.map((row) => (
+                <Fragment key={row.key}>
+                  <span className="font-medium">{row.label}</span>
+                  <span className="text-muted-foreground">{row.detail}</span>
+                </Fragment>
+              ))}
               {lines.map((line) => (
                 <Fragment key={line.key}>
                   <span className="font-medium">{line.label}</span>
@@ -1123,6 +1169,33 @@ function ProviderUsageMeter(props: {
             })}
           </button>
         </TooltipWrapper>
+      ) : compactTextSummary ? (
+        <TooltipWrapper
+          side="top"
+          tooltip={
+            <span className="grid grid-cols-[auto_auto] gap-x-3 gap-y-0.5 text-left">
+              {balanceTooltipRows.map((row) => (
+                <Fragment key={row.key}>
+                  <span className="font-medium">{row.label}</span>
+                  <span className="text-muted-foreground">{row.detail}</span>
+                </Fragment>
+              ))}
+            </span>
+          }
+        >
+          <Button
+            type="button"
+            size="xs"
+            variant="ghost"
+            className="h-6 px-1.5 font-mono text-[11.5px] font-normal text-foreground tabular-nums hover:bg-foreground/[0.04]"
+            onClick={props.onOpenUsage}
+            aria-label={`${props.usage.label}: ${balanceTooltipRows
+              .map((row) => `${row.label} ${row.detail}`)
+              .join(", ")}. Show usage details`}
+          >
+            {compactTextSummary}
+          </Button>
+        </TooltipWrapper>
       ) : unavailable ? (
         <Button
           type="button"
@@ -1135,7 +1208,9 @@ function ProviderUsageMeter(props: {
           onClick={unavailable.signIn ? props.onOpenSignIn : props.onOpenUsage}
           aria-label={`${props.displayName} usage. ${unavailable.text}`}
         >
-          {unavailable.signIn ? "Usage signed out" : "Usage unavailable"}
+          {unavailable.signIn
+            ? "Usage signed out"
+            : (unavailable.shortLabel ?? "Usage unavailable")}
         </Button>
       ) : null}
     </span>

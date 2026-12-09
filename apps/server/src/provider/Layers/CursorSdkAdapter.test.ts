@@ -39,7 +39,13 @@ import {
   CursorSdkWorkerError,
   type CursorSdkWorkerClientShape,
 } from "../cursorSdk/CursorSdkWorkerClient.ts";
-import { makeCursorSdkAdapter } from "./CursorSdkAdapter.ts";
+import type { UsageLedgerEntry } from "../../usage/usageLedger.ts";
+import {
+  cursorSdkUsageLimitFromError,
+  extractTurnCostUsdFromAgentUsage,
+  isCursorSdkPlanUsageLimitError,
+  makeCursorSdkAdapter,
+} from "./CursorSdkAdapter.ts";
 
 const decodeCursorSettings = Schema.decodeSync(CursorSettings);
 const tempDirs: Array<string> = [];
@@ -679,6 +685,553 @@ describe("CursorSdkAdapter, Auth, and TextGeneration", () => {
           expect(title.title).toBe("Fix cursor worker");
         }),
       ),
+    );
+  });
+
+  it("distinguishes plan usage limit exhaustion from ordinary 429 RPM throttles", () => {
+    const nowMs = Date.parse("2026-12-09T12:00:00.000Z");
+    const resetSec = Math.floor(Date.parse("2026-12-09T15:00:00.000Z") / 1000);
+
+    // Ordinary RPM throttle: retry metadata preserved, but never arms Continue at reset.
+    expect(
+      isCursorSdkPlanUsageLimitError({
+        name: "RateLimitError",
+        message: "Too many requests",
+        code: "RATE_LIMITED",
+        status: 429,
+        retryAfterMs: 30_000,
+        rateLimit: { limit: 60, remaining: 0, reset: resetSec },
+      }),
+    ).toBe(false);
+    expect(
+      cursorSdkUsageLimitFromError(
+        {
+          name: "RateLimitError",
+          message: "Usage limit of 60 requests per minute exceeded",
+          code: "API_KEY_RATE_LIMIT",
+          status: 429,
+          retryAfterMs: 15_000,
+        },
+        nowMs,
+      ),
+    ).toBeUndefined();
+    expect(
+      cursorSdkUsageLimitFromError(
+        {
+          name: "RateLimitError",
+          message: "Usage limit of 60 requests per minute exceeded",
+          status: 429,
+          retryAfterMs: 15_000,
+        },
+        nowMs,
+      ),
+    ).toBeUndefined();
+
+    // Plan usage exhaustion with X-RateLimit-Reset -> arms usageLimit with reset timestamp.
+    expect(
+      cursorSdkUsageLimitFromError(
+        {
+          name: "RateLimitError",
+          message: "You have reached your Pro usage limit",
+          code: "PRO_USER_USAGE_LIMIT",
+          status: 429,
+          retryAfterMs: 60_000,
+          rateLimit: { limit: 500, remaining: 0, reset: resetSec },
+        },
+        nowMs,
+      ),
+    ).toEqual({ resetsAt: "2026-12-09T15:00:00.000Z" });
+
+    // Falls back to retryAfterMs when rateLimit.reset is missing or already past.
+    expect(
+      cursorSdkUsageLimitFromError(
+        {
+          name: "RateLimitError",
+          message: "Monthly usage limit exceeded",
+          status: 429,
+          retryAfterMs: 120_000,
+        },
+        nowMs,
+      ),
+    ).toEqual({ resetsAt: "2026-12-09T12:02:00.000Z" });
+  });
+
+  it("extracts single-turn cost from agent.getUsage() strictly without misattributing multi-turn deltas", () => {
+    const usage = {
+      inputTokens: 1_000,
+      outputTokens: 200,
+      cacheReadTokens: 400,
+      cacheWriteTokens: 0,
+      totalTokens: 1_200,
+    };
+
+    // Exact runUsageRef match works even when baseline is invalid (e.g. resumed session)
+    // and prefers chargedCents when non-zero over rawCostCents.
+    expect(
+      extractTurnCostUsdFromAgentUsage({
+        agentUsage: {
+          usage,
+          runUsageRef: "u-2",
+          runs: [
+            { runId: "u-1", usage, cost: { rawCostCents: 12, chargedCents: 0 } },
+            { runId: "u-2", usage, cost: { rawCostCents: 35, chargedCents: 10 } },
+          ],
+        },
+        seenUsageRunIds: new Set(),
+        baselineValid: false,
+      }),
+    ).toEqual({
+      costUsd: 0.1,
+      usage,
+      matched: true,
+      nextSeenRunIds: ["u-1", "u-2"],
+    });
+
+    // Plan-included turn (chargedCents: 0, rawCostCents: 12) uses rawCostCents; explicit 0/0 preserves 0.
+    expect(
+      extractTurnCostUsdFromAgentUsage({
+        agentUsage: {
+          usage,
+          runUsageRef: "u-1",
+          runs: [{ runId: "u-1", usage, cost: { rawCostCents: 12, chargedCents: 0 } }],
+        },
+        seenUsageRunIds: new Set(),
+        baselineValid: false,
+      }),
+    ).toEqual({
+      costUsd: 0.12,
+      usage,
+      matched: true,
+      nextSeenRunIds: ["u-1"],
+    });
+    expect(
+      extractTurnCostUsdFromAgentUsage({
+        agentUsage: {
+          usage,
+          runUsageRef: "u-0",
+          runs: [{ runId: "u-0", usage, cost: { rawCostCents: 0, chargedCents: 0 } }],
+        },
+        seenUsageRunIds: new Set(),
+        baselineValid: false,
+      }),
+    ).toEqual({
+      costUsd: 0,
+      usage,
+      matched: true,
+      nextSeenRunIds: ["u-0"],
+    });
+
+    // Without runUsageRef, exact 1 new run on valid baseline matches.
+    expect(
+      extractTurnCostUsdFromAgentUsage({
+        agentUsage: {
+          usage,
+          runs: [
+            { runId: "u-1", usage, cost: { rawCostCents: 12, chargedCents: 0 } },
+            { runId: "u-2", usage, cost: { rawCostCents: 0, chargedCents: 5 } },
+          ],
+        },
+        seenUsageRunIds: new Set(["u-1"]),
+        baselineValid: true,
+      }),
+    ).toEqual({
+      costUsd: 0.05,
+      usage,
+      matched: true,
+      nextSeenRunIds: ["u-1", "u-2"],
+    });
+
+    // Multiple unseen runs without runUsageRef (e.g. after prior timeout) return null instead of misattributing.
+    expect(
+      extractTurnCostUsdFromAgentUsage({
+        agentUsage: {
+          usage,
+          runs: [
+            { runId: "u-1", usage, cost: { rawCostCents: 12, chargedCents: 0 } },
+            { runId: "u-2", usage, cost: { rawCostCents: 35, chargedCents: 0 } },
+          ],
+        },
+        seenUsageRunIds: new Set(),
+        baselineValid: true,
+      }),
+    ).toEqual({
+      costUsd: null,
+      matched: false,
+      nextSeenRunIds: ["u-1", "u-2"],
+    });
+  });
+
+  it("records completed, multi-call failed, mid-turn stopped, and worker-exited turns into usage ledger and attaches usageLimit only on plan limits", async () => {
+    const repoDir = await makeTempDir("cursor-adapter-usage-");
+    const instanceId = ProviderInstanceId.make("cursor");
+    const layer = ServerConfig.layerTest(repoDir, { prefix: "cursor-adapter-usage-state-" }).pipe(
+      Layer.provideMerge(NodeServices.layer),
+    );
+    const ledgerEntries: Array<UsageLedgerEntry> = [];
+
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          let runSeq = 0;
+          const worker = yield* makeFakeWorker({
+            pid: 55555,
+            onRequest: (method, params, emit) => {
+              switch (method) {
+                case "agent.create":
+                  return Effect.succeed({ agentId: "sdk-agent-usage" } as never);
+                case "agent.send": {
+                  const p = params as { sessionKey: string; text: string };
+                  const runId = `run-${++runSeq}`;
+                  if (p.text.includes("normal-turn")) {
+                    setTimeout(() => {
+                      emit({
+                        type: "run.completed",
+                        sessionKey: p.sessionKey,
+                        runId,
+                        status: "finished",
+                        result: "Done",
+                        modelId: "grok-4.7-build",
+                        usage: {
+                          inputTokens: 1_000,
+                          outputTokens: 200,
+                          cacheReadTokens: 300,
+                          cacheWriteTokens: 100,
+                          reasoningTokens: 50,
+                          totalTokens: 1_200,
+                        },
+                      });
+                    }, 5);
+                  } else if (p.text.includes("multicall-plan-limit")) {
+                    setTimeout(() => {
+                      emit({
+                        type: "run.delta",
+                        sessionKey: p.sessionKey,
+                        runId,
+                        update: {
+                          type: "model-call-completed",
+                          usage: {
+                            inputTokens: 400,
+                            outputTokens: 60,
+                            cacheReadTokens: 100,
+                            cacheWriteTokens: 0,
+                          },
+                        },
+                      });
+                      emit({
+                        type: "run.delta",
+                        sessionKey: p.sessionKey,
+                        runId,
+                        update: {
+                          type: "model-call-completed",
+                          usage: {
+                            inputTokens: 500,
+                            outputTokens: 40,
+                            cacheReadTokens: 200,
+                            cacheWriteTokens: 0,
+                          },
+                        },
+                      });
+                      emit({
+                        type: "run.completed",
+                        sessionKey: p.sessionKey,
+                        runId,
+                        status: "error",
+                        error: {
+                          name: "RateLimitError",
+                          message: "Pro plan usage limit reached",
+                          code: "PRO_USER_USAGE_LIMIT",
+                          status: 429,
+                          rateLimit: {
+                            limit: 100,
+                            remaining: 0,
+                            reset: Math.floor(Date.now() / 1000) + 3600,
+                          },
+                        },
+                      });
+                    }, 5);
+                  } else if (p.text.includes("stop-mid-turn")) {
+                    setTimeout(() => {
+                      emit({
+                        type: "run.delta",
+                        sessionKey: p.sessionKey,
+                        runId,
+                        update: {
+                          type: "model-call-completed",
+                          usage: {
+                            inputTokens: 300,
+                            outputTokens: 50,
+                            cacheReadTokens: 50,
+                            cacheWriteTokens: 0,
+                          },
+                        },
+                      });
+                    }, 5);
+                  }
+                  return Effect.succeed({ runId } as never);
+                }
+                case "agent.usage": {
+                  const p = params as { runId?: string };
+                  if (p.runId === "run-1") {
+                    return Effect.succeed({
+                      usage: {
+                        inputTokens: 1_000,
+                        outputTokens: 200,
+                        cacheReadTokens: 300,
+                        cacheWriteTokens: 100,
+                        totalTokens: 1_200,
+                      },
+                      runUsageRef: "usage-uuid-1",
+                      runs: [
+                        {
+                          runId: "usage-uuid-1",
+                          usage: {
+                            inputTokens: 1_000,
+                            outputTokens: 200,
+                            cacheReadTokens: 300,
+                            cacheWriteTokens: 100,
+                            totalTokens: 1_200,
+                          },
+                          cost: { rawCostCents: 42.5, chargedCents: 0 },
+                        },
+                      ],
+                    } as never);
+                  }
+                  return Effect.fail(new CursorSdkWorkerError({ method, message: "timeout" }));
+                }
+                case "agent.close":
+                  return Effect.succeed({ closed: true } as never);
+                default:
+                  return Effect.succeed({} as never);
+              }
+            },
+          });
+
+          const adapter = yield* makeCursorSdkAdapter({
+            instanceId,
+            settings: decodeCursorSettings({ enabled: true }),
+            worker: worker.client,
+            catalog: () => CATALOG,
+            recordTurnUsage: (entry) => Effect.sync(() => void ledgerEntries.push(entry)),
+          });
+
+          const collected: Array<ProviderRuntimeEvent> = [];
+          yield* adapter.streamEvents.pipe(
+            Stream.runForEach((ev) => Effect.sync(() => void collected.push(ev))),
+            Effect.forkScoped,
+          );
+          yield* Effect.sleep(Duration.millis(10));
+
+          const threadId = ThreadId.make("thread-cursor-usage");
+          yield* adapter.startSession({
+            provider: ProviderDriverKind.make("cursor"),
+            threadId,
+            cwd: repoDir,
+            runtimeMode: "full-access",
+            modelSelection: { instanceId, model: "default" },
+          });
+
+          // 1. Completed turn gets resolved model + server rawCostCents ($0.425).
+          yield* adapter.sendTurn({ threadId, input: "normal-turn" });
+          yield* Effect.sleep(Duration.millis(40));
+
+          // 2. Multi-call failed turn sums both model calls and attaches usageLimit on plan exhaustion.
+          yield* adapter.sendTurn({ threadId, input: "multicall-plan-limit" });
+          yield* Effect.sleep(Duration.millis(40));
+
+          // 3. Mid-turn session stop records observed usage before completing interrupted turn.
+          yield* adapter.sendTurn({ threadId, input: "stop-mid-turn" });
+          yield* Effect.sleep(Duration.millis(25));
+          yield* adapter.stopSession(threadId);
+          yield* Effect.sleep(Duration.millis(25));
+
+          expect(ledgerEntries).toHaveLength(3);
+          expect(ledgerEntries[0]).toMatchObject({
+            sessionId: "sdk-agent-usage",
+            turnId: "run-1",
+            model: "grok-4.7-build",
+            totals: {
+              uncachedInputTokens: 600,
+              cachedInputTokens: 300,
+              cacheCreationTokens: 100,
+              outputTokens: 200,
+              reasoningTokens: 50,
+            },
+            costUsd: 0.425,
+          });
+          expect(ledgerEntries[1]).toMatchObject({
+            sessionId: "sdk-agent-usage",
+            turnId: "run-2",
+            totals: {
+              uncachedInputTokens: 600,
+              cachedInputTokens: 300,
+              cacheCreationTokens: 0,
+              outputTokens: 100,
+              reasoningTokens: 0,
+            },
+            costUsd: null,
+          });
+          expect(ledgerEntries[2]).toMatchObject({
+            sessionId: "sdk-agent-usage",
+            turnId: "run-3",
+            totals: {
+              uncachedInputTokens: 250,
+              cachedInputTokens: 50,
+              cacheCreationTokens: 0,
+              outputTokens: 50,
+              reasoningTokens: 0,
+            },
+            costUsd: null,
+          });
+
+          const failedTurn = collected.find(
+            (ev): ev is Extract<ProviderRuntimeEvent, { readonly type: "turn.completed" }> =>
+              ev.type === "turn.completed" && ev.payload.state === "failed",
+          );
+          expect(failedTurn?.payload.failureCategory).toBe("rate_limit");
+          expect(failedTurn?.payload.usageLimit?.resetsAt).toBeDefined();
+
+          // 4. A turn with missing local counters recovers server usage/cost when matched,
+          // and if billing lagged (empty runs), invalidates baseline so a later turn without
+          // runUsageRef cannot inherit the earlier turn's delayed server charge.
+          const threadId2 = ThreadId.make("thread-cursor-baseline-invalidation");
+          let turnCounter2 = 0;
+          let usageCalls2 = 0;
+          const worker2 = yield* makeFakeWorker({
+            onRequest: (method, params, emit) => {
+              switch (method) {
+                case "agent.create":
+                  return Effect.succeed({ agentId: "sdk-agent-baseline" } as never);
+                case "agent.send": {
+                  const p = params as { sessionKey: string; text: string };
+                  const runId = `run-b-${++turnCounter2}`;
+                  if (p.text.includes("no-local-usage-exact")) {
+                    setTimeout(() => {
+                      emit({
+                        type: "run.completed",
+                        sessionKey: p.sessionKey,
+                        runId,
+                        status: "finished",
+                        result: "Server-only counters",
+                      });
+                    }, 5);
+                  } else if (p.text.includes("no-local-usage-lagged")) {
+                    setTimeout(() => {
+                      emit({
+                        type: "run.completed",
+                        sessionKey: p.sessionKey,
+                        runId,
+                        status: "finished",
+                        result: "Lagged server billing",
+                      });
+                    }, 5);
+                  } else {
+                    setTimeout(() => {
+                      emit({
+                        type: "run.completed",
+                        sessionKey: p.sessionKey,
+                        runId,
+                        status: "finished",
+                        modelId: "grok-4.7-build",
+                        usage: {
+                          inputTokens: 100,
+                          outputTokens: 20,
+                          cacheReadTokens: 0,
+                          cacheWriteTokens: 0,
+                          totalTokens: 120,
+                        },
+                        result: "Has local counters",
+                      });
+                    }, 5);
+                  }
+                  return Effect.succeed({ runId } as never);
+                }
+                case "agent.usage": {
+                  usageCalls2 += 1;
+                  if (usageCalls2 === 1) {
+                    return Effect.succeed({
+                      usage: { inputTokens: 50, outputTokens: 10, totalTokens: 60 },
+                      runUsageRef: "srv-exact-1",
+                      runs: [
+                        {
+                          runId: "srv-exact-1",
+                          usage: { inputTokens: 50, outputTokens: 10, totalTokens: 60 },
+                          cost: { rawCostCents: 25, chargedCents: 15 },
+                        },
+                      ],
+                    } as never);
+                  }
+                  if (usageCalls2 === 2) {
+                    // Billing lagged for turn 2: no new run posted yet.
+                    return Effect.succeed({
+                      usage: { inputTokens: 50, outputTokens: 10, totalTokens: 60 },
+                      runs: [
+                        {
+                          runId: "srv-exact-1",
+                          usage: { inputTokens: 50, outputTokens: 10, totalTokens: 60 },
+                          cost: { rawCostCents: 25, chargedCents: 15 },
+                        },
+                      ],
+                    } as never);
+                  }
+                  // By turn 3 (without runUsageRef), turn 2's delayed server charge appeared.
+                  return Effect.succeed({
+                    usage: { inputTokens: 150, outputTokens: 30, totalTokens: 180 },
+                    runs: [
+                      {
+                        runId: "srv-exact-1",
+                        usage: { inputTokens: 50, outputTokens: 10, totalTokens: 60 },
+                        cost: { rawCostCents: 25, chargedCents: 15 },
+                      },
+                      {
+                        runId: "srv-from-turn-2",
+                        usage: { inputTokens: 50, outputTokens: 10, totalTokens: 60 },
+                        cost: { rawCostCents: 99, chargedCents: 99 },
+                      },
+                    ],
+                  } as never);
+                }
+                case "agent.close":
+                  return Effect.succeed({ closed: true } as never);
+                default:
+                  return Effect.succeed({} as never);
+              }
+            },
+          });
+          const ledger2: Array<UsageLedgerEntry> = [];
+          const adapter2 = yield* makeCursorSdkAdapter({
+            instanceId,
+            settings: decodeCursorSettings({ enabled: true }),
+            worker: worker2.client,
+            catalog: () => CATALOG,
+            recordTurnUsage: (entry) => Effect.sync(() => void ledger2.push(entry)),
+          });
+          yield* adapter2.startSession({
+            provider: ProviderDriverKind.make("cursor"),
+            threadId: threadId2,
+            cwd: repoDir,
+            runtimeMode: "full-access",
+            modelSelection: { instanceId, model: "default" },
+          });
+          yield* adapter2.sendTurn({ threadId: threadId2, input: "no-local-usage-exact" });
+          yield* Effect.sleep(Duration.millis(30));
+          yield* adapter2.sendTurn({ threadId: threadId2, input: "no-local-usage-lagged" });
+          yield* Effect.sleep(Duration.millis(30));
+          yield* adapter2.sendTurn({ threadId: threadId2, input: "with-local-usage" });
+          yield* Effect.sleep(Duration.millis(30));
+          expect(ledger2).toHaveLength(2);
+          // Turn 1 recovered tokens + chargedCents ($0.15) from exact runUsageRef despite missing local counters.
+          expect(ledger2[0]).toMatchObject({
+            turnId: "run-b-1",
+            costUsd: 0.15,
+            totals: { uncachedInputTokens: 50, outputTokens: 10 },
+          });
+          // Turn 3 does NOT steal turn 2's delayed $0.99 server charge.
+          expect(ledger2[1]).toMatchObject({
+            turnId: "run-b-3",
+            costUsd: null,
+          });
+        }),
+      ).pipe(Effect.provide(layer)),
     );
   });
 });

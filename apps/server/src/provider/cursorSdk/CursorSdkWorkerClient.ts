@@ -29,6 +29,7 @@ import * as Stream from "effect/Stream";
 import { cursorSdkCompileCacheDir, cursorSdkInstancePaths } from "./CursorSdkPaths.ts";
 import type {
   CursorSdkMethod,
+  CursorSdkRateLimit,
   CursorSdkRequestMap,
   CursorSdkWireError,
   CursorSdkWorkerEvent,
@@ -48,6 +49,8 @@ export class CursorSdkWorkerError extends Data.TaggedError("CursorSdkWorkerError
   readonly status?: number;
   readonly isRetryable?: boolean;
   readonly requestId?: string;
+  readonly retryAfterMs?: number;
+  readonly rateLimit?: CursorSdkRateLimit;
   readonly errorName?: string;
   readonly cause?: unknown;
 }> {}
@@ -114,6 +117,8 @@ const wireErrorToWorkerError = (method: string, error: CursorSdkWireError): Curs
     ...(error.status !== undefined ? { status: error.status } : {}),
     ...(error.isRetryable !== undefined ? { isRetryable: error.isRetryable } : {}),
     ...(error.requestId !== undefined ? { requestId: error.requestId } : {}),
+    ...(error.retryAfterMs !== undefined ? { retryAfterMs: error.retryAfterMs } : {}),
+    ...(error.rateLimit !== undefined ? { rateLimit: error.rateLimit } : {}),
   });
 
 export const makeCursorSdkWorkerClient = Effect.fn("makeCursorSdkWorkerClient")(function* (

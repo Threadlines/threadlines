@@ -1745,4 +1745,102 @@ describe("unlimited spend controls, spendControlReached, and Claude extraUsage",
     expect(presentation?.windows[0]?.detail).not.toContain("blocked");
     expect(headlineUsageMeter(presentation!)?.label).toBe("5h");
   });
+
+  it("presents fx AI Gateway credits, Token Pass, custom-labeled budgets, and omits empty Codex credits", () => {
+    const fxPresentation = deriveProviderAccountUsagePresentation(
+      {
+        source: "grok-billing",
+        checkedAt: new Date(nowMs).toISOString(),
+        primaryLimitId: "fx-gateway",
+        limits: [
+          {
+            limitId: "fx-gateway",
+            limitName: "AI Gateway · my-team",
+            credits: {
+              hasCredits: true,
+              unlimited: false,
+              balance: "$4.99",
+              used: "$0.34",
+              tokenPassBalance: "$25.00",
+              tokenPassResetsAt: inOneDaySec,
+              checkedAt: new Date(nowMs).toISOString(),
+            },
+            individualLimit: {
+              label: "Weekly budget",
+              limit: "$50.00",
+              used: "$12.50",
+              remainingPercent: 75,
+              checkedAt: new Date(nowMs).toISOString(),
+            },
+          },
+        ],
+      },
+      nowMs,
+    );
+
+    expect(fxPresentation?.label).toBe("AI Gateway · my-team");
+    expect(fxPresentation?.balances).toEqual([
+      {
+        key: "credits",
+        label: "Credits",
+        shortLabel: "$4.99 left",
+        detail: "$4.99 left · $0.34 used",
+      },
+      {
+        key: "token-pass",
+        label: "Token Pass",
+        shortLabel: "$25.00 left",
+        detail: "$25.00 left · resets in 1d",
+      },
+    ]);
+    expect(fxPresentation?.spendControl?.label).toBe("Weekly budget");
+    expect(isProviderUsageNearLimit(fxPresentation)).toBe(false);
+
+    // Codex empty credits ({ hasCredits: false, unlimited: false }) stay omitted.
+    const codexEmptyCredits = deriveProviderAccountUsagePresentation(
+      {
+        source: "codex-rate-limits",
+        checkedAt: new Date(nowMs).toISOString(),
+        primaryLimitId: "codex",
+        limits: [
+          {
+            limitId: "codex",
+            credits: { hasCredits: false, unlimited: false },
+            primary: { usedPercent: 20, remainingPercent: 80, windowDurationMins: 300 },
+          },
+        ],
+      },
+      nowMs,
+    );
+    expect(codexEmptyCredits?.balances).toBeUndefined();
+
+    // Muse zero-usage-yet notice uses a calm "No usage yet" compact label.
+    const museNoUsage = deriveProviderAccountUsagePresentationForProvider(
+      {
+        driver: ProviderDriverKind.make("muse"),
+        auth: {
+          status: "authenticated",
+          type: "metaAccount",
+          label: "Muse Code Everyday Usage",
+          capabilities: {
+            usage: {
+              status: "unavailable",
+              detail: "No usage recorded yet in this window.",
+            },
+          },
+        },
+      },
+      nowMs,
+    );
+    expect(museNoUsage).toEqual({
+      label: "Muse Code usage",
+      windows: [],
+      reachedLimit: false,
+      notice: {
+        signIn: false,
+        text: "No usage recorded yet in this window.",
+        shortLabel: "No usage yet",
+      },
+    });
+  });
 });

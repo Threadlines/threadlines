@@ -1,7 +1,9 @@
 import {
+  ProviderDriverKind,
   ProviderInstanceId,
   USAGE_CONTRACT_VERSION,
   type EnvironmentId,
+  type ServerProvider,
   type UsageBreakdownWindow,
   type UsageBucket,
   type UsageDay,
@@ -17,6 +19,7 @@ import {
   buildHourWindowView,
   buildUsageBarChart,
   buildUsageLimitHabitLines,
+  buildUsagePlanLimitRows,
   buildUsageStats,
   visibleUsageModels,
 } from "./usageView.logic";
@@ -326,6 +329,94 @@ describe("buildUsageLimitHabitLines", () => {
     expect(line?.recommendations.map((item) => item.title)).toEqual([
       "Run reviewer on a smaller model",
       "Trim council prompts",
+    ]);
+  });
+});
+
+describe("buildUsagePlanLimitRows", () => {
+  it("maps cursor driver to grok usage color and includes fx credit balances without progress bars", () => {
+    const nowMs = Date.parse("2026-12-09T12:00:00.000Z");
+    const makeProvider = (
+      driver: ServerProvider["driver"],
+      accountUsage: ServerProvider["accountUsage"],
+    ): ServerProvider => ({
+      instanceId: ProviderInstanceId.make(driver),
+      driver,
+      enabled: true,
+      installed: true,
+      version: "1.0.0",
+      status: "ready",
+      auth: { status: "authenticated" },
+      checkedAt: new Date(nowMs).toISOString(),
+      models: [],
+      slashCommands: [],
+      skills: [],
+      slashSkills: false,
+      ...(accountUsage ? { accountUsage } : {}),
+    });
+
+    const rows = buildUsagePlanLimitRows(
+      [
+        makeProvider(ProviderDriverKind.make("cursor"), {
+          source: "grok-billing",
+          checkedAt: new Date(nowMs).toISOString(),
+          limits: [
+            {
+              limitId: "cursor",
+              primary: { usedPercent: 10, remainingPercent: 90, windowDurationMins: 300 },
+            },
+          ],
+        }),
+        makeProvider(ProviderDriverKind.make("fx"), {
+          source: "grok-billing",
+          checkedAt: new Date(nowMs).toISOString(),
+          primaryLimitId: "fx-gateway",
+          limits: [
+            {
+              limitId: "fx-gateway",
+              limitName: "AI Gateway",
+              credits: {
+                hasCredits: true,
+                unlimited: false,
+                balance: "$4.99",
+                used: "$0.34",
+                checkedAt: new Date(nowMs).toISOString(),
+              },
+              individualLimit: {
+                limit: "unlimited",
+                used: "$0.01",
+                remainingPercent: 100,
+                unlimited: true,
+                checkedAt: new Date(nowMs).toISOString(),
+              },
+            },
+          ],
+        }),
+      ],
+      nowMs,
+    );
+
+    expect(rows[0]?.provider).toBe("grok");
+    expect(rows[1]?.provider).toBe("fx");
+    expect(rows[1]?.meters).toEqual([
+      {
+        key: "credits",
+        label: "Credits",
+        detail: "$4.99 left · $0.34 used",
+        usedPercent: 0,
+        warning: false,
+        reachedLimit: false,
+        unlimited: true,
+      },
+      {
+        key: "spend-control",
+        label: "Monthly",
+        detail: "$0.01 used - no cap",
+        usedPercent: 0,
+        warning: false,
+        reachedLimit: false,
+        unlimited: true,
+      },
     ]);
   });
 });
