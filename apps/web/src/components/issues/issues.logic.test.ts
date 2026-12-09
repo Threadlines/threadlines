@@ -7,6 +7,7 @@ import {
   formatIssueDisplayKey,
   formatIssueSelection,
   issueFilterChips,
+  issueHostName,
   mergeIssueListResults,
   parseIssueSelection,
   parseIssuesSearch,
@@ -205,5 +206,29 @@ describe("issues.logic", () => {
     expect(formatIssueDisplayKey({ provider: "github", container: "acme/app", number: 7 })).toBe(
       "#7",
     );
+  });
+
+  it("round-trips Gitea/Forgejo URL selections with custom ports and resolves host open labels", () => {
+    const envId = EnvironmentId.make("env-gitea");
+    const selection = {
+      environmentId: envId,
+      provider: "gitea" as const,
+      host: "git.corp.internal:8443",
+      container: "team/app",
+      number: 19,
+    };
+    const encoded = formatIssueSelection(selection);
+    expect(parseIssueSelection(encoded)).toEqual(selection);
+
+    const parsedSearch = parseIssuesSearch({ provider: "gitea", host: "git.corp.internal:8443" });
+    expect(parsedSearch.provider).toBe("gitea");
+    expect(parsedSearch.host).toBe("git.corp.internal:8443");
+
+    const chips = issueFilterChips({ ...EMPTY_ISSUE_FILTERS, provider: "gitea" });
+    expect(chips.map((c) => c.label)).toEqual(["Gitea / Forgejo"]);
+
+    expect(issueHostName("gitea", "codeberg.org")).toBe("Codeberg");
+    expect(issueHostName("gitea", "forgejo.internal")).toBe("Forgejo");
+    expect(issueHostName("gitea", "git.corp.internal:8443")).toBe("git.corp.internal:8443");
   });
 });

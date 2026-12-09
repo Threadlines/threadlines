@@ -4,13 +4,13 @@ Threadlines connects to Git hosting providers from the machine running the Threa
 
 ## Supported hosts
 
-| Host                                                                        | Browse, clone, publish | PR / MR preview & templates    | PR review & diffs                              | PR linking & auto-fix      | Auth method                                |
-| --------------------------------------------------------------------------- | ---------------------- | ------------------------------ | ---------------------------------------------- | -------------------------- | ------------------------------------------ |
-| **GitHub** (`github.com` and GitHub Enterprise Server)                      | Yes                    | Yes                            | Full review, inline diffs, synced viewed files | Yes                        | `gh` CLI (in-app browser or token, or CLI) |
-| **GitLab** (`gitlab.com` and self-hosted GitLab)                            | Yes                    | Yes                            | Full review, inline diffs, local viewed files  | Yes                        | `glab` CLI (in-app token or CLI)           |
-| **Bitbucket Cloud** (`bitbucket.org`)                                       | Yes                    | Preview & Draft (no templates) | Full review, inline diffs, local viewed files  | Yes (manual merge only)    | In-app credentials or server env vars      |
-| **Azure DevOps** (`dev.azure.com`, `visualstudio.com`, `ssh.dev.azure.com`) | Yes                    | Yes                            | Full review, inline diffs, local viewed files  | Yes (native auto-complete) | `az` CLI (in-app browser or PAT, or CLI)   |
-| **Gitea, Forgejo, and Codeberg** (`codeberg.org` and self-hosted HTTPS)     | Yes                    | Yes                            | Full review, inline diffs, local viewed files  | Yes (manual merge only)    | In-app personal access tokens or env vars  |
+| Host                                                                        | Browse, clone, publish | PR / MR preview & templates    | PR review & diffs                              | PR linking & auto-fix      | Issues                    | Auth method                                |
+| --------------------------------------------------------------------------- | ---------------------- | ------------------------------ | ---------------------------------------------- | -------------------------- | ------------------------- | ------------------------------------------ |
+| **GitHub** (`github.com` and GitHub Enterprise Server)                      | Yes                    | Yes                            | Full review, inline diffs, synced viewed files | Yes                        | Yes                       | `gh` CLI (in-app browser or token, or CLI) |
+| **GitLab** (`gitlab.com` and self-hosted GitLab)                            | Yes                    | Yes                            | Full review, inline diffs, local viewed files  | Yes                        | Yes                       | `glab` CLI (in-app token or CLI)           |
+| **Bitbucket Cloud** (`bitbucket.org`)                                       | Yes                    | Preview & Draft (no templates) | Full review, inline diffs, local viewed files  | Yes (manual merge only)    | No (retired by Bitbucket) | In-app credentials or server env vars      |
+| **Azure DevOps** (`dev.azure.com`, `visualstudio.com`, `ssh.dev.azure.com`) | Yes                    | Yes                            | Full review, inline diffs, local viewed files  | Yes (native auto-complete) | Yes (Azure Boards)        | `az` CLI (in-app browser or PAT, or CLI)   |
+| **Gitea, Forgejo, and Codeberg** (`codeberg.org` and self-hosted HTTPS)     | Yes                    | Yes                            | Full review, inline diffs, local viewed files  | Yes (manual merge only)    | Yes                       | In-app personal access tokens or env vars  |
 
 PR identities include provider, canonical hostname (including non-default ports for Gitea and Forgejo), repository, and number, so identically named repositories on different hosts stay separate.
 
@@ -108,6 +108,8 @@ export THREADLINES_GITEA_TOKEN="your-personal-access-token"
 Environment-managed hosts appear with an `Environment` badge and do not show **Sign out**, while additional saved hosts can still be added or removed in Settings.
 
 Gitea, Forgejo, and Codeberg support PR browsing, inline diffs, inline review comments, verdicts, conversation comment editing, emoji reactions, reviewer requests, branch updates, merging with head-commit guards, automatic PR linking, and failing-check and review-comment auto-fix. Inline thread replies, thread resolution, draft toggling, and server-side auto-merge are omitted because Gitea REST API v1 does not expose safe, consistent endpoints for them across instances.
+
+Gitea, Forgejo, and Codeberg also support the **Issues** page across maintained repositories, authored and assigned views, search, filters, unread workspace dots, issue creation and editing, comments, comment editing, emoji reactions, repository and organization labels, assignees, close and reopen, and starting threads (with automatic repository cloning when not yet local). Close reasons (`completed` vs `not-planned`) are omitted because Gitea REST API v1 does not distinguish close reasons.
 
 ## Jujutsu (`jj`) local repositories
 

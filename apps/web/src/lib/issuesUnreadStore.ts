@@ -114,6 +114,7 @@ function parseWorkspaceIssueContainerKey(key: string): {
     "gitlab",
     "azure-devops",
     "bitbucket",
+    "gitea",
     "jira",
     "unknown",
   ];
@@ -123,7 +124,7 @@ function parseWorkspaceIssueContainerKey(key: string): {
     if (idx <= 0) continue;
     const environmentId = key.slice(0, idx) as EnvironmentId;
     const rest = key.slice(idx + marker.length);
-    const hostSep = rest.indexOf(":");
+    const hostSep = rest.lastIndexOf(":");
     if (hostSep <= 0) continue;
     const host = rest.slice(0, hostSep);
     const container = rest.slice(hostSep + 1);

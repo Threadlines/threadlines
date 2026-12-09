@@ -530,7 +530,7 @@ function itemSummary({
         return (
           <span>
             Sign in with a personal access token for Codeberg, Gitea, or Forgejo to browse
-            repositories and create pull requests.
+            repositories, pull requests, and issues.
           </span>
         );
       }

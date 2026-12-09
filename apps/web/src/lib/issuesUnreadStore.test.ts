@@ -627,4 +627,72 @@ describe("issuesUnreadStore", () => {
       });
     expect(afterAck.size).toBe(0);
   });
+
+  it("preserves Gitea/Forgejo custom-port hosts across unread watermarks and server seen-sync upserts", () => {
+    const synced = new Set<EnvironmentId>([ENV_ID]);
+    const giteaKey = workspaceIssueContainerKey(ENV_ID, {
+      provider: "gitea",
+      host: "git.corp.internal:8443",
+      container: "team/app",
+    });
+
+    // Hydrate from server with an empty initial snapshot for authEpoch 0.
+    useIssuesUnreadStore.getState().applyServerSnapshot(ENV_ID, {
+      version: 1,
+      authEpoch: 0,
+      watermarks: [],
+    });
+
+    const extracted = extractWorkspaceIssueActivity(
+      ENV_ID,
+      makeListResult({
+        hosts: [
+          {
+            provider: "gitea",
+            host: "git.corp.internal:8443",
+            account: "alice",
+            status: "ready",
+            detail: null,
+          },
+        ],
+        containers: [
+          {
+            provider: "gitea",
+            host: "git.corp.internal:8443",
+            container: "team/app",
+            label: "team/app",
+            openIssueCount: 1,
+            viewerWriteAccess: "allowed",
+            repositories: [],
+            inWorkspace: true,
+          },
+        ],
+        entries: [
+          {
+            ...makeIssueEntry("team/app", 7, "2026-12-08T15:00:00Z", true),
+            provider: "gitea",
+            host: "git.corp.internal:8443",
+            url: "https://git.corp.internal:8443/team/app/issues/7",
+          },
+        ],
+      }),
+    );
+    expect(extracted.activityByKey.has(giteaKey)).toBe(true);
+
+    const updates = useIssuesUnreadStore
+      .getState()
+      .observeWorkspaceActivity(extracted.activityByKey, {
+        markAllSeen: true,
+        syncedEnvironments: synced,
+      });
+    expect(updates.get(ENV_ID)?.upserts).toEqual([
+      {
+        provider: "gitea",
+        host: "git.corp.internal:8443",
+        container: "team/app",
+        at: "2026-12-08T15:00:00Z",
+        numbers: [7],
+      },
+    ]);
+  });
 });

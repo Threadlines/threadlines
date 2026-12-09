@@ -173,6 +173,7 @@ export interface IssueEnvironment {
   readonly label: string;
   readonly supportsSeenSync?: boolean;
   readonly supportsJira?: boolean;
+  readonly supportsGitea?: boolean;
 }
 
 export function useIssueEnvironments(): readonly IssueEnvironment[] {
@@ -181,6 +182,7 @@ export function useIssueEnvironments(): readonly IssueEnvironment[] {
   const primarySupported = primaryDescriptor?.capabilities.issues === true;
   const primarySeenSync = primaryDescriptor?.capabilities.issuesSeenSync === true;
   const primaryJira = primaryDescriptor?.capabilities.issuesJira === true;
+  const primaryGitea = primaryDescriptor?.capabilities.issuesGitea === true;
   const primaryLabel = primaryDescriptor?.label ?? null;
   const savedEnvironmentsById = useSavedEnvironmentRegistryStore((state) => state.byId);
   const savedEnvironmentRuntimeById = useSavedEnvironmentRuntimeStore((state) => state.byId);
@@ -197,6 +199,7 @@ export function useIssueEnvironments(): readonly IssueEnvironment[] {
             }),
             supportsSeenSync: primarySeenSync,
             supportsJira: primaryJira,
+            supportsGitea: primaryGitea,
           }
         : null;
     const others: IssueEnvironment[] = [];
@@ -220,12 +223,14 @@ export function useIssueEnvironments(): readonly IssueEnvironment[] {
         }),
         supportsSeenSync: descriptor.capabilities.issuesSeenSync === true,
         supportsJira: descriptor.capabilities.issuesJira === true,
+        supportsGitea: descriptor.capabilities.issuesGitea === true,
       });
     }
 
     return orderPullRequestEnvironments({ primary, others });
   }, [
     primaryEnvironmentId,
+    primaryGitea,
     primaryJira,
     primaryLabel,
     primarySeenSync,
@@ -262,22 +267,21 @@ export function issueListFirstPageQueryOptions(input: {
   });
 }
 
-function isIssueSupportedProvider(provider: string | null | undefined): boolean {
-  const kind = toChangeRequestProviderKind(provider ?? undefined);
-  return kind === "github" || kind === "gitlab" || kind === "azure-devops";
-}
-
-function selectIssueEligibleWorkspaceEnvIds(state: AppState): EnvironmentId[] {
-  const ids: EnvironmentId[] = [];
-  const seen = new Set<EnvironmentId>();
+function selectIssueEligibleWorkspaceEnvTokens(state: AppState): string[] {
+  const tokens: string[] = [];
+  const seen = new Set<string>();
   for (const project of selectWorkspaceProjectsAcrossEnvironments(state)) {
-    if (seen.has(project.environmentId)) continue;
-    if (isIssueSupportedProvider(project.repositoryIdentity?.provider)) {
-      seen.add(project.environmentId);
-      ids.push(project.environmentId);
+    const kind = toChangeRequestProviderKind(project.repositoryIdentity?.provider);
+    if (kind !== "github" && kind !== "gitlab" && kind !== "azure-devops" && kind !== "gitea") {
+      continue;
     }
+    const bucket = kind === "gitea" ? "gitea" : "core";
+    const token = `${bucket}|${project.environmentId}`;
+    if (seen.has(token)) continue;
+    seen.add(token);
+    tokens.push(token);
   }
-  return ids;
+  return tokens;
 }
 
 /**
@@ -332,19 +336,24 @@ export function syncWorkspaceIssueActivity(
 
 /**
  * Polls open issues on local workspace repositories (only for environments that
- * actually have an eligible GitHub, GitLab, or Azure DevOps workspace repo) and
- * reports whether any workspace repo has newer activity than the user last saw.
+ * actually have an eligible GitHub, GitLab, Azure DevOps, or supported Gitea /
+ * Forgejo workspace repo) and reports whether any workspace repo has newer
+ * activity than the user last saw.
  */
 export function useWorkspaceIssuesUnread(options: { readonly viewingIssues: boolean }): boolean {
   const queryClient = useQueryClient();
   const environments = useIssueEnvironments();
-  const eligibleWorkspaceEnvIds = useStore(useShallow(selectIssueEligibleWorkspaceEnvIds));
+  const eligibleWorkspaceEnvTokens = useStore(useShallow(selectIssueEligibleWorkspaceEnvTokens));
 
   const polledEnvironments = useMemo(() => {
-    if (eligibleWorkspaceEnvIds.length === 0) return [];
-    const eligibleSet = new Set(eligibleWorkspaceEnvIds);
-    return environments.filter((env) => eligibleSet.has(env.environmentId));
-  }, [eligibleWorkspaceEnvIds, environments]);
+    if (eligibleWorkspaceEnvTokens.length === 0) return [];
+    const tokenSet = new Set(eligibleWorkspaceEnvTokens);
+    return environments.filter(
+      (env) =>
+        tokenSet.has(`core|${env.environmentId}`) ||
+        (env.supportsGitea === true && tokenSet.has(`gitea|${env.environmentId}`)),
+    );
+  }, [eligibleWorkspaceEnvTokens, environments]);
 
   const syncedEnvironments = useMemo(() => {
     const set = new Set<EnvironmentId>();

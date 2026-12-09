@@ -517,7 +517,7 @@ function GiteaHostAuthForm({
             size="sm"
             className="font-mono text-xs"
             value={token}
-            placeholder="Token with repository and user scopes"
+            placeholder="Token with repository, issue, and user scopes"
             spellCheck={false}
             autoComplete="off"
             disabled={submitting}

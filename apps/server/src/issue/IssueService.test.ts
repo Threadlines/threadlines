@@ -447,4 +447,129 @@ describe("IssueService", () => {
         }).pipe(Effect.provide(testLayer));
       }),
   );
+
+  it.effect(
+    "indexes Gitea workspace repositories, routes requests to the Gitea provider, and preserves Gitea watermarks on prune",
+    () =>
+      Effect.gen(function* () {
+        const giteaProject = makeProject({
+          id: "proj-gitea",
+          title: "Forgejo App",
+          provider: "gitea",
+          host: "git.corp.internal:8443",
+          repository: "team/app",
+        });
+        const giteaProvider = makeMockProvider({
+          kind: "gitea",
+          discoverAccounts: () =>
+            Effect.succeed([
+              {
+                provider: "gitea",
+                host: "git.corp.internal:8443",
+                account: "alice",
+                status: "ready",
+                detail: null,
+              },
+            ]),
+          discoverMaintainedContainers: () =>
+            Effect.succeed([
+              {
+                provider: "gitea",
+                host: "git.corp.internal:8443",
+                container: "team/app",
+                label: "team/app",
+                openIssueCount: 1,
+                viewerWriteAccess: "allowed",
+                repositories: [
+                  {
+                    repository: "team/app",
+                    httpsUrl: "https://git.corp.internal:8443/team/app.git",
+                    sshUrl: null,
+                  },
+                ],
+              },
+            ]),
+          listIssues: () =>
+            Effect.succeed({
+              items: [
+                {
+                  provider: "gitea",
+                  host: "git.corp.internal:8443",
+                  container: "team/app",
+                  number: 7,
+                  title: "Support custom port",
+                  url: "https://git.corp.internal:8443/team/app/issues/7",
+                  state: "open",
+                  stateReason: null,
+                  author: { login: "alice", avatarUrl: null, isBot: false },
+                  assignees: [],
+                  labels: [],
+                  commentCount: 0,
+                  createdAt: "2026-12-08T10:00:00Z",
+                  updatedAt: "2026-12-08T12:00:00Z",
+                  closedAt: null,
+                  viewerIsAuthor: true,
+                  viewerIsAssigned: false,
+                  viewerWriteAccess: "allowed",
+                  repositories: [
+                    {
+                      repository: "team/app",
+                      httpsUrl: "https://git.corp.internal:8443/team/app.git",
+                      sshUrl: null,
+                    },
+                  ],
+                },
+              ],
+              nextCursor: null,
+            }),
+        });
+
+        const testLayer = makeServiceLayer({
+          projects: [giteaProject],
+          providers: [giteaProvider],
+        });
+
+        yield* Effect.gen(function* () {
+          const service = yield* IssueService.IssueService;
+          const listed = yield* service.list({
+            scope: "maintained",
+            state: "open",
+            provider: "gitea",
+          });
+          expect(listed.entries).toHaveLength(1);
+          expect(listed.entries[0]?.host).toBe("git.corp.internal:8443");
+          expect(listed.entries[0]?.inWorkspace).toBe(true);
+
+          const afterPrune = yield* service.updateSeen({
+            authEpoch: 0,
+            upserts: [
+              {
+                provider: "gitea",
+                host: "git.corp.internal:8443",
+                container: "team/app",
+                at: "2026-12-08T12:00:00Z",
+                numbers: [7],
+              },
+              {
+                provider: "gitea",
+                host: "codeberg.org",
+                container: "team/removed",
+                at: "2026-12-08T12:00:00Z",
+                numbers: [1],
+              },
+            ],
+            pruneRemovedWorkspaceRepos: true,
+          });
+          expect(afterPrune.watermarks).toEqual([
+            {
+              provider: "gitea",
+              host: "git.corp.internal:8443",
+              container: "team/app",
+              at: "2026-12-08T12:00:00Z",
+              numbers: [7],
+            },
+          ]);
+        }).pipe(Effect.provide(testLayer));
+      }),
+  );
 });

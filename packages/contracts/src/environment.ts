@@ -391,8 +391,9 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
    */
   devices: Schema.optionalKey(Schema.Boolean),
   /**
-   * The Issues page and `issues.*` RPCs across GitHub, GitLab, Azure DevOps, and Jira Cloud.
-   * Older servers omit it; clients hide the Issues rail button and palette entry for them.
+   * The Issues page and `issues.*` RPCs across GitHub, GitLab, Azure DevOps,
+   * Gitea/Forgejo/Codeberg, and Jira Cloud. Older servers omit it; clients hide
+   * the Issues rail button and palette entry for them.
    */
   issues: Schema.optionalKey(Schema.Boolean),
   /**
@@ -406,6 +407,11 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
    * `issues.jiraSaveCredentials`, `issues.jiraClearCredentials`). Older servers omit it.
    */
   issuesJira: Schema.optionalKey(Schema.Boolean),
+  /**
+   * The server supports Gitea, Forgejo, and Codeberg issues through `issues.*` RPCs.
+   * Older servers omit it; clients skip polling Gitea-only workspaces for them.
+   */
+  issuesGitea: Schema.optionalKey(Schema.Boolean),
   /**
    * The server implements the Jujutsu (`jj`) VCS driver, repository detection,
    * checkpoints, workspaces, and optional `vcsKind`/`jj` status metadata.

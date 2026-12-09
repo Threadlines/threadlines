@@ -571,10 +571,13 @@ The ↓ count is only as fresh as the last fetch, and {place:sourceControl.fetch
       "jira",
       "jira cloud",
       "azure boards",
+      "gitea",
+      "forgejo",
+      "codeberg",
       "unread dot",
       "ticket",
     ],
-    body: `{place:issues}, beside Pull Requests in the left bar, lists issues and work items across your connected GitHub, GitLab, Azure DevOps Boards, and Jira Cloud accounts. Bitbucket Cloud retired its native issue tracker in August 2026 and shows as unsupported.
+    body: `{place:issues}, beside Pull Requests in the left bar, lists issues and work items across your connected GitHub, GitLab, Azure DevOps Boards, Gitea, Forgejo, Codeberg, and Jira Cloud accounts. Bitbucket Cloud retired its native issue tracker in August 2026 and shows as unsupported.
 
 Switch between Maintained (every repository or project you can write to, including ones not cloned locally), Opened by me, and Assigned to me, or toggle Open and Closed. Search runs on the host, and you can filter by host, repository or project, labels, assignee, author, or local workspace repositories only. Clicking a row opens it in the split detail view with tabs across the top, comments, reactions where supported, title and body editing, close or reopen, label and assignee pickers, and New issue. Start thread opens a thread with the issue context, cloning the repository first or letting you pick a local workspace project when the issue has no Git repository (such as Jira Cloud).
 

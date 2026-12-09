@@ -241,7 +241,19 @@ export const APP_COMMANDS = {
   "navigate.issues": {
     title: "Open issues",
     group: "goTo",
-    keywords: ["issues", "bugs", "tickets", "work items", "github", "gitlab", "azure"],
+    keywords: [
+      "issues",
+      "bugs",
+      "tickets",
+      "work items",
+      "github",
+      "gitlab",
+      "azure",
+      "gitea",
+      "forgejo",
+      "codeberg",
+      "jira",
+    ],
   },
   "thread.pullRequest": {
     title: "Open pull request",
