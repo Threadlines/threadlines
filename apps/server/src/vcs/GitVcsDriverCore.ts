@@ -5557,6 +5557,66 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       Effect.catch(() => Effect.succeed(null)),
     );
 
+  /**
+   * Strict cleanliness verification proving zero modified, staged, untracked,
+   * submodule, or gitignored files and zero `--assume-unchanged` /
+   * `--skip-worktree` flags. Fails closed (`false`) on any inspection error.
+   */
+  const checkWorktreeCleanIncludingIgnored = (worktreePath: string): Effect.Effect<boolean> =>
+    Effect.all(
+      [
+        executeGit(
+          "GitVcsDriver.isWorktreeCleanIncludingIgnored.status",
+          worktreePath,
+          [
+            "--no-optional-locks",
+            "-c",
+            "diff.ignoreSubmodules=none",
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "-uall",
+            "--ignored=matching",
+          ],
+          { timeoutMs: 10_000, allowNonZeroExit: true, env: { LC_ALL: "C" } },
+        ).pipe(Effect.catch(() => Effect.succeed(null))),
+        executeGit(
+          "GitVcsDriver.isWorktreeCleanIncludingIgnored.lsFiles",
+          worktreePath,
+          ["--no-optional-locks", "ls-files", "-v", "-z"],
+          { timeoutMs: 10_000, allowNonZeroExit: true, env: { LC_ALL: "C" } },
+        ).pipe(Effect.catch(() => Effect.succeed(null))),
+      ],
+      { concurrency: "unbounded" },
+    ).pipe(
+      Effect.map(([statusRes, lsFilesRes]) => {
+        if (
+          statusRes === null ||
+          statusRes.exitCode !== 0 ||
+          statusRes.stdoutTruncated ||
+          statusRes.stdout.length > 0
+        ) {
+          return false;
+        }
+        if (lsFilesRes === null || lsFilesRes.exitCode !== 0 || lsFilesRes.stdoutTruncated) {
+          return false;
+        }
+        for (const item of lsFilesRes.stdout.split("\0")) {
+          if (item.length === 0) continue;
+          // Only plain tracked entries (`H `) are untouched. Lowercase `h` is
+          // `--assume-unchanged` and `S`/`s` is `--skip-worktree`.
+          if (!item.startsWith("H ")) {
+            return false;
+          }
+        }
+        return true;
+      }),
+    );
+
+  const isWorktreeCleanIncludingIgnored: NonNullable<
+    GitVcsDriver.GitVcsDriverShape["isWorktreeCleanIncludingIgnored"]
+  > = (input) => checkWorktreeCleanIncludingIgnored(input.path);
+
   const branchShippingCache = new Map<string, BranchShipping>();
   const rememberBranchShipping = (key: string, shipping: BranchShipping): BranchShipping => {
     if (branchShippingCache.size >= BRANCH_SHIPPING_CACHE_CAPACITY) {
@@ -6109,6 +6169,10 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           // containment rule stays as a legacy fallback for older unmarked worktrees.
           const adminEntry = findWorktreeAdminEntry(adminEntries, registration.path, realPath);
           const hasOriginMarker = adminEntry?.origin !== null && adminEntry?.origin !== undefined;
+          const createdAt =
+            adminEntry?.origin?.createdAt && adminEntry.origin.createdAt.length > 0
+              ? adminEntry.origin.createdAt
+              : null;
           const relativeToLegacyManaged = path.relative(legacyManagedRoot, realPath);
           const inLegacyManagedRoot =
             relativeToLegacyManaged.length > 0 &&
@@ -6151,6 +6215,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
               lastCommitAt: null,
               baseBranchName: null,
               prunable: registration.prunable,
+              createdAt,
             } satisfies VcsWorktreeStatus;
           }
           if (input.statuses === false) {
@@ -6171,6 +6236,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
               lastCommitAt: null,
               baseBranchName: null,
               prunable: registration.prunable,
+              createdAt,
             } satisfies VcsWorktreeStatus;
           }
           // A registration git would prune has lost its `.git` link, so
@@ -6210,6 +6276,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             lastCommitAt,
             baseBranchName: shipping.baseBranchName,
             prunable: registration.prunable,
+            createdAt,
           } satisfies VcsWorktreeStatus;
         }),
       { concurrency: WORKTREE_STATUS_CONCURRENCY },
@@ -8357,6 +8424,53 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           );
         }
 
+        if (input.requireCleanIncludingIgnored === true) {
+          if (
+            target.registration !== "registered" ||
+            target.isMainCheckout ||
+            target.lockReason !== null ||
+            target.branch === null
+          ) {
+            return yield* createGitCommandError(
+              "GitVcsDriver.removeWorktree.requireClean",
+              input.cwd,
+              ["worktree", "remove", target.resolvedPath],
+              "Worktree is not an unlocked registered named-branch checkout.",
+            );
+          }
+          const [cleanAll, shipping] = yield* Effect.all(
+            [
+              checkWorktreeCleanIncludingIgnored(target.resolvedPath),
+              readBranchShipping(input.cwd, target.branch, createShippingBaseCache()),
+            ],
+            { concurrency: "unbounded" },
+          );
+          if (!cleanAll) {
+            return yield* createGitCommandError(
+              "GitVcsDriver.removeWorktree.requireClean",
+              input.cwd,
+              ["worktree", "remove", target.resolvedPath],
+              "Worktree has uncommitted, untracked, submodule, or ignored files.",
+            );
+          }
+          const shipped =
+            !shipping.unrelatedHistory &&
+            shipping.count !== null &&
+            (shipping.count === 0 || shipping.mergedByContent);
+          if (!shipped) {
+            return yield* createGitCommandError(
+              "GitVcsDriver.removeWorktree.requireClean",
+              input.cwd,
+              ["worktree", "remove", target.resolvedPath],
+              "Worktree branch has commits that are not merged into the default branch.",
+            );
+          }
+        }
+
+        if (input.beforeRemove !== undefined) {
+          yield* input.beforeRemove();
+        }
+
         // Pre-authorize optional local branch deletion against the exact branch
         // name the caller requested and its verified shipped tip SHA.
         let verifiedBranchToDelete: {
@@ -8519,6 +8633,15 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
                   // fall through to capture a recovery snapshot before force-removing.
                 }
               }
+            }
+
+            if (!removed && input.requireCleanIncludingIgnored === true) {
+              return yield* createGitCommandError(
+                "GitVcsDriver.removeWorktree.requireClean",
+                input.cwd,
+                ["worktree", "remove", target.resolvedPath],
+                "Worktree changed during verification and was skipped.",
+              );
             }
 
             if (!removed) {
@@ -9875,6 +9998,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       withListRefsInvalidation(input.cwd, fetchRemoteTrackingBranch(input)),
     setBranchUpstream: (input) => withListRefsInvalidation(input.cwd, setBranchUpstream(input)),
     removeWorktree: (input) => withListRefsInvalidation(input.cwd, removeWorktree(input)),
+    isWorktreeCleanIncludingIgnored,
     listWorktreeSnapshots,
     restoreWorktreeSnapshot: (input) =>
       withListRefsInvalidation(input.cwd, restoreWorktreeSnapshot(input)),

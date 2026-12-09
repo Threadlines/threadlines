@@ -84,6 +84,7 @@ import {
 import {
   GitVcsDriver,
   type GitListWorktreeStatusesInput,
+  type GitRemoveWorktreeInput,
   type GitVcsDriverShape,
   type GitWorktreeBaseCommitRef,
   type GitWorktreeBaseRef,
@@ -206,7 +207,12 @@ export interface GitWorkflowServiceShape {
     readonly cwd: string;
     readonly branch: string;
   }) => Effect.Effect<void>;
-  readonly removeWorktree: (input: VcsRemoveWorktreeInput) => Effect.Effect<void, GitCommandError>;
+  readonly removeWorktree: (input: GitRemoveWorktreeInput) => Effect.Effect<void, GitCommandError>;
+  /** See GitVcsDriverShape.isWorktreeCleanIncludingIgnored. Fails closed (`false`). */
+  readonly isWorktreeCleanIncludingIgnored?: (input: {
+    readonly cwd: string;
+    readonly path: string;
+  }) => Effect.Effect<boolean>;
   readonly listWorktreeSnapshots: (
     input: VcsListWorktreeSnapshotsInput,
   ) => Effect.Effect<VcsListWorktreeSnapshotsResult, GitCommandError>;
@@ -667,6 +673,18 @@ export const make = Effect.fn("makeGitWorkflowService")(function* () {
     removeWorktree: (input) =>
       ensureGitCommand("GitWorkflowService.removeWorktree", input.cwd).pipe(
         Effect.flatMap((driver) => driver.removeWorktree(input)),
+      ),
+    isWorktreeCleanIncludingIgnored: (input) =>
+      detectGitRepositoryForCommand(
+        "GitWorkflowService.isWorktreeCleanIncludingIgnored",
+        input.cwd,
+      ).pipe(
+        Effect.flatMap((driver) =>
+          driver?.isWorktreeCleanIncludingIgnored !== undefined
+            ? driver.isWorktreeCleanIncludingIgnored(input)
+            : Effect.succeed(false),
+        ),
+        Effect.catch(() => Effect.succeed(false)),
       ),
     listWorktreeSnapshots: (input) =>
       detectGitRepositoryForCommand("GitWorkflowService.listWorktreeSnapshots", input.cwd).pipe(

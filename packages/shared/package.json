@@ -586,6 +586,10 @@
     "./markdownBlocks": {
       "types": "./src/markdownBlocks.ts",
       "import": "./src/markdownBlocks.ts"
+    },
+    "./worktreeAutoCleanup": {
+      "types": "./src/worktreeAutoCleanup.ts",
+      "import": "./src/worktreeAutoCleanup.ts"
     }
   },
   "scripts": {

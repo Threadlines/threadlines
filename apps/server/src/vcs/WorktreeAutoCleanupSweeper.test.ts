@@ -1,0 +1,724 @@
+// @effect-diagnostics nodeBuiltinImport:off
+import { execFileSync } from "node:child_process";
+import * as NodeFs from "node:fs/promises";
+import * as NodeOs from "node:os";
+import * as NodePath from "node:path";
+
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import {
+  DEFAULT_SERVER_SETTINGS,
+  type AutoCleanupUnusedWorktreesDays,
+  type OrchestrationProjectShell,
+  type OrchestrationThreadShell,
+  ProjectId,
+  ProviderInstanceId,
+  ThreadId,
+  type ServerSettings,
+} from "@threadlines/contracts";
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Layer from "effect/Layer";
+import * as ManagedRuntime from "effect/ManagedRuntime";
+import * as Option from "effect/Option";
+import * as Stream from "effect/Stream";
+import { afterEach, describe, expect, it } from "vite-plus/test";
+
+import { ServerConfig } from "../config.ts";
+import { GitWorkflowService, type GitWorkflowServiceShape } from "../git/GitWorkflowService.ts";
+import { LinkMoveRepository, type LinkMoveRepositoryShape } from "../links/LinkMoveRepository.ts";
+import {
+  ProjectionSnapshotQuery,
+  type ProjectionSnapshotQueryShape,
+} from "../orchestration/Services/ProjectionSnapshotQuery.ts";
+import type { StrictProcessCwdsResult } from "../preview/processCwd.ts";
+import { ServerSettingsService, type ServerSettingsShape } from "../serverSettings.ts";
+import { TerminalManager, type TerminalManagerShape } from "../terminal/Services/Manager.ts";
+import * as GitVcsDriver from "./GitVcsDriver.ts";
+import { StandbyWorktreePool, type StandbyWorktreePoolShape } from "./StandbyWorktreePool.ts";
+import {
+  WorktreeAutoCleanupSweeper,
+  makeWorktreeAutoCleanupSweeperLive,
+} from "./WorktreeAutoCleanupSweeper.ts";
+import { resolveLinkedWorktreeAdminDir, WORKTREE_ORIGIN_FILENAME } from "./worktreeRoots.ts";
+
+const PROJECT_ID = ProjectId.make("project-auto-cleanup");
+const MODEL_SELECTION = {
+  instanceId: ProviderInstanceId.make("codex"),
+  model: "gpt-5-codex",
+} as const;
+const OLD_ISO = new Date(Date.now() - 14 * 24 * 60 * 60 * 1_000).toISOString();
+const OLD_DATE = new Date(Date.now() - 14 * 24 * 60 * 60 * 1_000);
+
+const tempRoots: string[] = [];
+
+afterEach(async () => {
+  while (tempRoots.length > 0) {
+    const dir = tempRoots.pop()!;
+    await NodeFs.rm(dir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+function git(cwd: string, args: ReadonlyArray<string>, env?: NodeJS.ProcessEnv): string {
+  return execFileSync("git", args, {
+    cwd,
+    encoding: "utf8",
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: "Test",
+      GIT_AUTHOR_EMAIL: "test@example.com",
+      GIT_COMMITTER_NAME: "Test",
+      GIT_COMMITTER_EMAIL: "test@example.com",
+      ...env,
+    },
+  }).trim();
+}
+
+async function createRepoFixture(): Promise<{
+  readonly baseDir: string;
+  readonly repoRoot: string;
+}> {
+  const baseDir = await NodeFs.mkdtemp(NodePath.join(NodeOs.tmpdir(), "tl-auto-cleanup-"));
+  tempRoots.push(baseDir);
+  const repoRoot = NodePath.join(baseDir, "repo");
+  await NodeFs.mkdir(repoRoot, { recursive: true });
+  git(repoRoot, ["init", "-b", "main"]);
+  await NodeFs.writeFile(NodePath.join(repoRoot, ".gitignore"), ".env\n", "utf8");
+  await NodeFs.writeFile(NodePath.join(repoRoot, "README.md"), "hello\n", "utf8");
+  git(repoRoot, ["add", "."]);
+  git(repoRoot, ["commit", "-m", "initial"], {
+    GIT_AUTHOR_DATE: OLD_ISO,
+    GIT_COMMITTER_DATE: OLD_ISO,
+  });
+  return { baseDir, repoRoot };
+}
+
+async function ageWorktree(worktreePath: string, iso: string, date: Date): Promise<void> {
+  const adminDir = await resolveLinkedWorktreeAdminDir(worktreePath);
+  if (adminDir !== null) {
+    const markerPath = NodePath.join(adminDir, WORKTREE_ORIGIN_FILENAME);
+    try {
+      const raw = await NodeFs.readFile(markerPath, "utf8");
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      parsed.createdAt = iso;
+      await NodeFs.writeFile(markerPath, `${JSON.stringify(parsed, null, 2)}\n`, "utf8");
+    } catch {
+      // Unmarked worktree
+    }
+    for (const target of [
+      adminDir,
+      NodePath.join(adminDir, "HEAD"),
+      NodePath.join(adminDir, "index"),
+    ]) {
+      await NodeFs.utimes(target, date, date).catch(() => undefined);
+    }
+  }
+  await NodeFs.utimes(worktreePath, date, date).catch(() => undefined);
+}
+
+function makeProject(
+  workspaceRoot: string,
+  overrides: Partial<OrchestrationProjectShell> = {},
+): OrchestrationProjectShell {
+  return {
+    id: PROJECT_ID,
+    kind: "workspace",
+    title: "Demo Repo",
+    workspaceRoot,
+    defaultModelSelection: MODEL_SELECTION,
+    scripts: [],
+    createdAt: OLD_ISO,
+    updatedAt: OLD_ISO,
+    leadThreadId: null,
+    ...overrides,
+  };
+}
+
+function makeThread(
+  id: string,
+  overrides: Partial<OrchestrationThreadShell> = {},
+): OrchestrationThreadShell {
+  return {
+    id: ThreadId.make(id),
+    projectId: PROJECT_ID,
+    title: id,
+    modelSelection: MODEL_SELECTION,
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    branch: null,
+    worktreePath: null,
+    effectiveCwd: null,
+    goal: null,
+    latestTurn: null,
+    createdAt: OLD_ISO,
+    updatedAt: OLD_ISO,
+    archivedAt: null,
+    pinnedAt: null,
+    pullRequestAutoFix: false,
+    pullRequestAutoMerge: null,
+    linkedPullRequests: [],
+    participants: [],
+    doneOverride: null,
+    lastSeenAt: null,
+    session: null,
+    latestUserMessageAt: OLD_ISO,
+    hasPendingApprovals: false,
+    parentThreadId: null,
+    parentTurnId: null,
+    attachedToParent: false,
+    handedBackAt: null,
+    handedBackTurnId: null,
+    awaitedChildThreadCount: 0,
+    pendingChildApproval: false,
+    pendingSettingsChange: false,
+    pendingSecretRequest: false,
+    hasPendingUserInput: false,
+    hasActionableProposedPlan: false,
+    cumulativeDiffStat: null,
+    diffStatBaselineTurnCount: 0,
+    ...overrides,
+  };
+}
+
+function makeHarness(input: {
+  readonly baseDir: string;
+  readonly projects: ReadonlyArray<OrchestrationProjectShell>;
+  readonly liveThreads?: ReadonlyArray<OrchestrationThreadShell>;
+  readonly archivedThreads?: ReadonlyArray<OrchestrationThreadShell>;
+  readonly days?: AutoCleanupUnusedWorktreesDays;
+  readonly deleteBranch?: boolean;
+  readonly activeTerminals?: ReadonlyArray<{
+    readonly threadId: string;
+    readonly terminalId: string;
+    readonly cwd: string;
+    readonly worktreePath: string | null;
+    readonly status: "starting" | "running";
+    readonly pid: number | null;
+  }>;
+  readonly standbyPaths?: ReadonlySet<string>;
+  readonly openLinkMoveWorktreePaths?: ReadonlyArray<string>;
+  readonly readProcessCwds?: (pids: ReadonlyArray<number>) => Promise<StrictProcessCwdsResult>;
+  readonly expandProcessTrees?: (
+    rootPids: ReadonlyArray<number>,
+    timeoutMs: number,
+  ) => Promise<number[] | null>;
+}) {
+  const settings: ServerSettings = {
+    ...DEFAULT_SERVER_SETTINGS,
+    autoCleanupUnusedWorktreesDays: input.days ?? 7,
+    autoCleanupUnusedWorktreesDeleteBranch: input.deleteBranch ?? false,
+  };
+
+  const serverConfigLayer = ServerConfig.layerTest(input.baseDir, {
+    prefix: "tl-auto-cleanup-cfg-",
+  });
+
+  const serverSettingsLayer = Layer.succeed(ServerSettingsService, {
+    start: Effect.void,
+    ready: Effect.void,
+    getSettings: Effect.succeed(settings),
+    readStored: Effect.succeed(settings),
+    updateSettings: () => Effect.succeed(settings),
+    updateSettingsWith: () => Effect.succeed(settings),
+    updateSettingsChecked: () => Effect.succeed(settings),
+    streamChanges: Stream.empty,
+    subscribeChanges: Effect.die("unused"),
+  } as unknown as ServerSettingsShape);
+
+  const projectionLayer = Layer.succeed(ProjectionSnapshotQuery, {
+    getShellSnapshot: () =>
+      Effect.succeed({
+        snapshotSequence: 1,
+        projects: input.projects,
+        threads: input.liveThreads ?? [],
+      }),
+    getArchivedShellSnapshot: () =>
+      Effect.succeed({
+        snapshotSequence: 1,
+        projects: input.projects,
+        threads: input.archivedThreads ?? [],
+      }),
+  } as unknown as ProjectionSnapshotQueryShape);
+
+  const gitDriverLayer = GitVcsDriver.layer.pipe(
+    Layer.provideMerge(serverConfigLayer),
+    Layer.provideMerge(serverSettingsLayer),
+    Layer.provideMerge(NodeServices.layer),
+  );
+
+  const gitWorkflowLayer = Layer.effect(
+    GitWorkflowService,
+    Effect.gen(function* () {
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+      return {
+        listWorktreeStatuses: driver.listWorktreeStatuses,
+        removeWorktree: driver.removeWorktree,
+        branchExists: driver.branchExists,
+        createWorktree: driver.createWorktree,
+        isWorktreeCleanIncludingIgnored: driver.isWorktreeCleanIncludingIgnored,
+      } as unknown as GitWorkflowServiceShape;
+    }),
+  ).pipe(Layer.provideMerge(gitDriverLayer));
+
+  const terminalLayer = Layer.succeed(TerminalManager, {
+    listShells: Effect.succeed([]),
+    listActiveSessions: Effect.succeed(input.activeTerminals ?? []),
+  } as unknown as TerminalManagerShape);
+
+  const standbyLayer = Layer.succeed(StandbyWorktreePool, {
+    activeStandbyPaths: () => Effect.succeed(input.standbyPaths ?? new Set<string>()),
+  } as unknown as StandbyWorktreePoolShape);
+
+  const linkMoveLayer = Layer.succeed(LinkMoveRepository, {
+    listOpen: Effect.succeed(
+      (input.openLinkMoveWorktreePaths ?? []).map((worktreePath) => ({
+        worktreePath,
+        repoRoot: null,
+      })),
+    ),
+    listCleanupOwed: Effect.succeed([]),
+  } as unknown as LinkMoveRepositoryShape);
+
+  const sweeperLayer = makeWorktreeAutoCleanupSweeperLive({
+    readProcessCwds:
+      input.readProcessCwds ?? (async () => ({ complete: true, cwds: new Map<number, string>() })),
+    expandProcessTrees: input.expandProcessTrees ?? (async (rootPids) => [...rootPids]),
+  }).pipe(
+    Layer.provideMerge(serverSettingsLayer),
+    Layer.provideMerge(projectionLayer),
+    Layer.provideMerge(gitWorkflowLayer),
+    Layer.provideMerge(terminalLayer),
+    Layer.provideMerge(standbyLayer),
+    Layer.provideMerge(linkMoveLayer),
+  );
+
+  return ManagedRuntime.make(sweeperLayer);
+}
+
+describe("WorktreeAutoCleanupSweeper", () => {
+  it("does nothing during scheduled sweep when automatic cleanup is off", async () => {
+    const { baseDir, repoRoot } = await createRepoFixture();
+    const runtime = makeHarness({
+      baseDir,
+      projects: [makeProject(repoRoot)],
+      days: 0,
+    });
+    try {
+      const { worktreePath, result } = await runtime.runPromise(
+        Effect.gen(function* () {
+          const workflow = yield* GitWorkflowService;
+          const created = yield* workflow.createWorktree({
+            cwd: repoRoot,
+            refName: "main",
+            newRefName: "feat/off-test",
+            path: null,
+          });
+          yield* Effect.promise(() => ageWorktree(created.worktree.path, OLD_ISO, OLD_DATE));
+          const sweeper = yield* WorktreeAutoCleanupSweeper;
+          const sweepResult = yield* sweeper.sweepNow();
+          return { worktreePath: created.worktree.path, result: sweepResult };
+        }),
+      );
+      expect(result.removedCount).toBe(0);
+      await expect(NodeFs.stat(worktreePath)).resolves.toBeDefined();
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it("removes old safe unused worktrees and optionally deletes shipped local branches", async () => {
+    const { baseDir, repoRoot } = await createRepoFixture();
+    const runtime = makeHarness({
+      baseDir,
+      projects: [makeProject(repoRoot)],
+      days: 7,
+      deleteBranch: true,
+    });
+    try {
+      const { preview, runResult, wtPath, branchExistsAfter } = await runtime.runPromise(
+        Effect.gen(function* () {
+          const workflow = yield* GitWorkflowService;
+          const created = yield* workflow.createWorktree({
+            cwd: repoRoot,
+            refName: "main",
+            newRefName: "feat/safe-shipped",
+            path: null,
+          });
+          yield* Effect.promise(() => ageWorktree(created.worktree.path, OLD_ISO, OLD_DATE));
+          const sweeper = yield* WorktreeAutoCleanupSweeper;
+          const previewResult = yield* sweeper.previewCleanup({});
+          const cleanupResult = yield* sweeper.runCleanup({
+            paths: previewResult.candidates.map((candidate) => candidate.path),
+          });
+          const existsAfter = yield* workflow.branchExists({
+            cwd: repoRoot,
+            branchName: "feat/safe-shipped",
+          });
+          return {
+            preview: previewResult,
+            runResult: cleanupResult,
+            wtPath: created.worktree.path,
+            branchExistsAfter: existsAfter,
+          };
+        }),
+      );
+      expect(preview.candidates).toHaveLength(1);
+      expect(preview.candidates[0]?.refName).toBe("feat/safe-shipped");
+      expect(preview.candidates[0]?.willDeleteBranch).toBe(true);
+      expect(runResult.removedCount).toBe(1);
+      expect(runResult.deletedBranchCount).toBe(1);
+      expect(runResult.failed).toEqual([]);
+      expect(branchExistsAfter).toBe(false);
+      await expect(NodeFs.stat(wtPath)).rejects.toThrow();
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it("skips worktrees with gitignored files, uncommitted changes, unmerged commits, locks, external origin, or recent activity", async () => {
+    const { baseDir, repoRoot } = await createRepoFixture();
+    const runtime = makeHarness({
+      baseDir,
+      projects: [makeProject(repoRoot)],
+      days: 7,
+    });
+    try {
+      const { preview, paths } = await runtime.runPromise(
+        Effect.gen(function* () {
+          const workflow = yield* GitWorkflowService;
+          // 1. Clean safe worktree
+          const safe = yield* workflow.createWorktree({
+            cwd: repoRoot,
+            refName: "main",
+            newRefName: "feat/safe-only",
+            path: null,
+          });
+          // 2. Ignored `.env` file (clean to normal `git status`, must be skipped!)
+          const withEnv = yield* workflow.createWorktree({
+            cwd: repoRoot,
+            refName: "main",
+            newRefName: "feat/has-env",
+            path: null,
+          });
+          yield* Effect.promise(() =>
+            NodeFs.writeFile(NodePath.join(withEnv.worktree.path, ".env"), "SECRET=1\n", "utf8"),
+          );
+          // 3. Unmerged commit
+          const unmerged = yield* workflow.createWorktree({
+            cwd: repoRoot,
+            refName: "main",
+            newRefName: "feat/unmerged",
+            path: null,
+          });
+          yield* Effect.promise(() =>
+            NodeFs.writeFile(NodePath.join(unmerged.worktree.path, "note.txt"), "wip\n", "utf8"),
+          );
+          git(unmerged.worktree.path, ["add", "note.txt"]);
+          git(unmerged.worktree.path, ["commit", "-m", "unshipped"], {
+            GIT_AUTHOR_DATE: OLD_ISO,
+            GIT_COMMITTER_DATE: OLD_ISO,
+          });
+          // 4. Locked worktree
+          const locked = yield* workflow.createWorktree({
+            cwd: repoRoot,
+            refName: "main",
+            newRefName: "feat/locked",
+            path: null,
+          });
+          git(repoRoot, ["worktree", "lock", locked.worktree.path, "--reason", "keep"]);
+          // 5. Recent worktree (not aged — created now, even though commit is old)
+          const recent = yield* workflow.createWorktree({
+            cwd: repoRoot,
+            refName: "main",
+            newRefName: "feat/recent",
+            path: null,
+          });
+          // 6. Unmanaged external worktree created outside Threadlines
+          const externalPath = NodePath.join(baseDir, "external-wt");
+          git(repoRoot, ["worktree", "add", "-b", "feat/external", externalPath, "main"]);
+
+          for (const target of [
+            safe.worktree.path,
+            withEnv.worktree.path,
+            unmerged.worktree.path,
+            locked.worktree.path,
+            externalPath,
+          ]) {
+            yield* Effect.promise(() => ageWorktree(target, OLD_ISO, OLD_DATE));
+          }
+
+          const sweeper = yield* WorktreeAutoCleanupSweeper;
+          const previewResult = yield* sweeper.previewCleanup({});
+          return {
+            preview: previewResult,
+            paths: {
+              safe: safe.worktree.path,
+              withEnv: withEnv.worktree.path,
+              unmerged: unmerged.worktree.path,
+              locked: locked.worktree.path,
+              recent: recent.worktree.path,
+              external: externalPath,
+            },
+          };
+        }),
+      );
+
+      expect(preview.candidates.map((candidate) => candidate.path)).toEqual([paths.safe]);
+      expect(preview.keptUnusedCount).toBeGreaterThanOrEqual(4);
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it("blocks worktrees owned by archived threads, nested projects, terminals (including cd), drafts, and link moves", async () => {
+    const { baseDir, repoRoot } = await createRepoFixture();
+    // Create 5 aged safe worktrees first using a bootstrap runtime, then inspect with ownership blockers.
+    const bootstrap = makeHarness({ baseDir, projects: [makeProject(repoRoot)], days: 7 });
+    const createdPaths: Record<string, string> = {};
+    try {
+      await bootstrap.runPromise(
+        Effect.gen(function* () {
+          const workflow = yield* GitWorkflowService;
+          for (const key of ["archived", "nestedProject", "terminalCd", "draft", "linkMove"]) {
+            const created = yield* workflow.createWorktree({
+              cwd: repoRoot,
+              refName: "main",
+              newRefName: `feat/owner-${key}`,
+              path: null,
+            });
+            createdPaths[key] = created.worktree.path;
+            if (key === "nestedProject") {
+              yield* Effect.promise(() =>
+                NodeFs.mkdir(NodePath.join(created.worktree.path, "packages", "web"), {
+                  recursive: true,
+                }),
+              );
+            }
+            yield* Effect.promise(() => ageWorktree(created.worktree.path, OLD_ISO, OLD_DATE));
+          }
+        }),
+      );
+    } finally {
+      await bootstrap.dispose();
+    }
+
+    const nestedProjectDir = NodePath.join(createdPaths.nestedProject!, "packages", "web");
+    const runtime = makeHarness({
+      baseDir,
+      projects: [
+        makeProject(repoRoot),
+        makeProject(nestedProjectDir, {
+          id: ProjectId.make("project-nested"),
+          title: "Nested Web",
+        }),
+      ],
+      archivedThreads: [
+        makeThread("thread-archived", {
+          archivedAt: OLD_ISO,
+          worktreePath: createdPaths.archived!,
+        }),
+      ],
+      activeTerminals: [
+        {
+          threadId: "thread-shell",
+          terminalId: "term-1",
+          cwd: repoRoot,
+          worktreePath: null,
+          status: "running",
+          pid: 42424,
+        },
+      ],
+      readProcessCwds: async () => ({
+        complete: true,
+        cwds: new Map([[42424, createdPaths.terminalCd!]]),
+      }),
+      openLinkMoveWorktreePaths: [createdPaths.linkMove!],
+      days: 7,
+    });
+    try {
+      const preview = await runtime.runPromise(
+        Effect.gen(function* () {
+          const sweeper = yield* WorktreeAutoCleanupSweeper;
+          return yield* sweeper.previewCleanup({
+            excludePaths: [createdPaths.draft!],
+          });
+        }),
+      );
+      expect(preview.candidates).toEqual([]);
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it("fails closed when live terminal process CWDs cannot be completely verified", async () => {
+    const { baseDir, repoRoot } = await createRepoFixture();
+    const runtime = makeHarness({
+      baseDir,
+      projects: [makeProject(repoRoot)],
+      activeTerminals: [
+        {
+          threadId: "thread-shell",
+          terminalId: "term-1",
+          cwd: repoRoot,
+          worktreePath: null,
+          status: "running",
+          pid: 99999,
+        },
+      ],
+      readProcessCwds: async () => ({
+        complete: false,
+        cwds: new Map(),
+      }),
+      days: 7,
+    });
+    try {
+      const exit = await runtime.runPromiseExit(
+        Effect.gen(function* () {
+          const sweeper = yield* WorktreeAutoCleanupSweeper;
+          return yield* sweeper.previewCleanup({});
+        }),
+      );
+      expect(Exit.isFailure(exit)).toBe(true);
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it("honors the preview path allowlist and reports stale preview paths as skipped", async () => {
+    const { baseDir, repoRoot } = await createRepoFixture();
+    const runtime = makeHarness({
+      baseDir,
+      projects: [makeProject(repoRoot)],
+      days: 7,
+    });
+    try {
+      const { firstPath, secondPath, result } = await runtime.runPromise(
+        Effect.gen(function* () {
+          const workflow = yield* GitWorkflowService;
+          const first = yield* workflow.createWorktree({
+            cwd: repoRoot,
+            refName: "main",
+            newRefName: "feat/allow-first",
+            path: null,
+          });
+          const second = yield* workflow.createWorktree({
+            cwd: repoRoot,
+            refName: "main",
+            newRefName: "feat/allow-second",
+            path: null,
+          });
+          yield* Effect.promise(() => ageWorktree(first.worktree.path, OLD_ISO, OLD_DATE));
+          yield* Effect.promise(() => ageWorktree(second.worktree.path, OLD_ISO, OLD_DATE));
+          const sweeper = yield* WorktreeAutoCleanupSweeper;
+          // Dirty `first` after preview and only pass `first` (not `second`) in paths.
+          yield* Effect.promise(() =>
+            NodeFs.writeFile(NodePath.join(first.worktree.path, ".env"), "NEW=1\n", "utf8"),
+          );
+          const cleanupResult = yield* sweeper.runCleanup({
+            paths: [first.worktree.path],
+          });
+          return {
+            firstPath: first.worktree.path,
+            secondPath: second.worktree.path,
+            result: cleanupResult,
+          };
+        }),
+      );
+      expect(result.removedCount).toBe(0);
+      expect(result.failed).toEqual([]);
+      expect(result.skipped).toHaveLength(1);
+      expect(result.skipped[0]?.path).toBe(firstPath);
+      // Both folders remain intact: `first` became dirty, `second` was not in `paths`.
+      await expect(NodeFs.stat(firstPath)).resolves.toBeDefined();
+      await expect(NodeFs.stat(secondPath)).resolves.toBeDefined();
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it("blocks worktrees used by a terminal descendant child process and fails closed if tree expansion fails", async () => {
+    const { baseDir, repoRoot } = await createRepoFixture();
+    const bootstrap = makeHarness({ baseDir, projects: [makeProject(repoRoot)], days: 7 });
+    let candidatePath = "";
+    try {
+      await bootstrap.runPromise(
+        Effect.gen(function* () {
+          const workflow = yield* GitWorkflowService;
+          const created = yield* workflow.createWorktree({
+            cwd: repoRoot,
+            refName: "main",
+            newRefName: "feat/child-proc",
+            path: null,
+          });
+          candidatePath = created.worktree.path;
+          yield* Effect.promise(() => ageWorktree(candidatePath, OLD_ISO, OLD_DATE));
+        }),
+      );
+    } finally {
+      await bootstrap.dispose();
+    }
+
+    // Parent shell stays in repoRoot (pid 5000), child worker (pid 5001) runs in candidatePath.
+    const runtimeWithChild = makeHarness({
+      baseDir,
+      projects: [makeProject(repoRoot)],
+      activeTerminals: [
+        {
+          threadId: "thread-shell",
+          terminalId: "term-1",
+          cwd: repoRoot,
+          worktreePath: null,
+          status: "running",
+          pid: 5000,
+        },
+      ],
+      expandProcessTrees: async (roots) => [...roots, 5001],
+      readProcessCwds: async () => ({
+        complete: true,
+        cwds: new Map([
+          [5000, repoRoot],
+          [5001, candidatePath],
+        ]),
+      }),
+      days: 7,
+    });
+    try {
+      const preview = await runtimeWithChild.runPromise(
+        Effect.gen(function* () {
+          const sweeper = yield* WorktreeAutoCleanupSweeper;
+          return yield* sweeper.previewCleanup({});
+        }),
+      );
+      expect(preview.candidates).toEqual([]);
+    } finally {
+      await runtimeWithChild.dispose();
+    }
+
+    const runtimeFailedTree = makeHarness({
+      baseDir,
+      projects: [makeProject(repoRoot)],
+      activeTerminals: [
+        {
+          threadId: "thread-shell",
+          terminalId: "term-1",
+          cwd: repoRoot,
+          worktreePath: null,
+          status: "running",
+          pid: 5000,
+        },
+      ],
+      expandProcessTrees: async () => null,
+      days: 7,
+    });
+    try {
+      const exit = await runtimeFailedTree.runPromiseExit(
+        Effect.gen(function* () {
+          const sweeper = yield* WorktreeAutoCleanupSweeper;
+          return yield* sweeper.previewCleanup({});
+        }),
+      );
+      expect(Exit.isFailure(exit)).toBe(true);
+    } finally {
+      await runtimeFailedTree.dispose();
+    }
+  });
+});

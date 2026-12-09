@@ -184,6 +184,21 @@ export interface GitWorktreeBaseCommitRef extends GitWorktreeBaseRef {
   readonly commitSha: string | null;
 }
 
+export interface GitRemoveWorktreeInput extends VcsRemoveWorktreeInput {
+  /**
+   * Optional server-internal verification hook run inside the repository
+   * mutation permit right before removal so automatic cleanup cannot race with
+   * concurrent worktree attachment or mutations.
+   */
+  readonly beforeRemove?: () => Effect.Effect<void, GitCommandError>;
+  /**
+   * When true, refuse removal unless a strict re-check inside the repository
+   * mutation permit confirms a clean working tree (including untracked,
+   * submodule, and gitignored files), clean index flags, and a shipped branch.
+   */
+  readonly requireCleanIncludingIgnored?: boolean;
+}
+
 export interface GitListWorktreeStatusesInput extends VcsListWorktreesInput {
   /** Canonical real paths to omit (e.g. active standby checkouts owned by this server). */
   readonly excludeRealPaths?: ReadonlySet<string>;
@@ -528,7 +543,16 @@ export interface GitVcsDriverShape {
   readonly setBranchUpstream: (
     input: GitSetBranchUpstreamInput,
   ) => Effect.Effect<void, GitCommandError>;
-  readonly removeWorktree: (input: VcsRemoveWorktreeInput) => Effect.Effect<void, GitCommandError>;
+  readonly removeWorktree: (input: GitRemoveWorktreeInput) => Effect.Effect<void, GitCommandError>;
+  /**
+   * Strict cleanliness check proving zero modified, staged, untracked,
+   * submodule, or gitignored files and zero hidden index flags. Fails closed
+   * (`false`) on any inspection error.
+   */
+  readonly isWorktreeCleanIncludingIgnored?: (input: {
+    readonly cwd: string;
+    readonly path: string;
+  }) => Effect.Effect<boolean>;
   readonly listWorktreeSnapshots: (
     input: VcsListWorktreeSnapshotsInput,
   ) => Effect.Effect<VcsListWorktreeSnapshotsResult, GitCommandError>;

@@ -284,6 +284,21 @@ export interface TerminalManagerShape {
     ReadonlyArray<{ readonly threadId: string; readonly pid: number }>
   >;
 
+  /**
+   * Every starting or running terminal session's checkout metadata and PID,
+   * read from memory so worktree cleanup can refuse deleting active folders.
+   */
+  readonly listActiveSessions?: Effect.Effect<
+    ReadonlyArray<{
+      readonly threadId: string;
+      readonly terminalId: string;
+      readonly cwd: string;
+      readonly worktreePath: string | null;
+      readonly status: TerminalSessionStatus;
+      readonly pid: number | null;
+    }>
+  >;
+
   /** Subscribe to run updates. Returns an unsubscribe function. */
   readonly subscribeCommandRuns: (
     listener: (update: TerminalCommandRunUpdate) => Effect.Effect<void>,

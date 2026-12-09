@@ -176,6 +176,8 @@ export function createEnvironmentApi(rpcClient: WsRpcClient): EnvironmentApi {
       createWorktree: rpcClient.vcs.createWorktree,
       listWorktrees: rpcClient.vcs.listWorktrees,
       removeWorktree: rpcClient.vcs.removeWorktree,
+      previewWorktreeCleanup: rpcClient.vcs.previewWorktreeCleanup,
+      runWorktreeCleanup: rpcClient.vcs.runWorktreeCleanup,
       listWorktreeSnapshots: rpcClient.vcs.listWorktreeSnapshots,
       restoreWorktreeSnapshot: rpcClient.vcs.restoreWorktreeSnapshot,
       deleteWorktreeSnapshot: rpcClient.vcs.deleteWorktreeSnapshot,

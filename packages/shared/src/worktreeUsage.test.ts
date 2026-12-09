@@ -80,4 +80,16 @@ describe("findWorktreeBlockingThreads", () => {
     });
     expect(blocking.length).toBe(1);
   });
+
+  it("blocks a nested project or thread checkout inside the worktree without matching sibling prefixes", () => {
+    const blocking = findWorktreeBlockingThreads({
+      worktreePath: WORKTREE,
+      threads: [
+        thread({ id: "nested", worktreePath: `${WORKTREE}/packages/app` }),
+        thread({ id: "sibling", worktreePath: `${WORKTREE}-2` }),
+        thread({ id: "parent", worktreePath: "/repo" }),
+      ],
+    });
+    expect(blocking.map((entry) => entry.threadId)).toEqual(["nested"]);
+  });
 });

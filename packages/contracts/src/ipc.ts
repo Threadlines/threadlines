@@ -56,6 +56,10 @@ import type {
   VcsPullInput,
   VcsPullResult,
   VcsRemoveWorktreeInput,
+  VcsPreviewWorktreeCleanupInput,
+  VcsPreviewWorktreeCleanupResult,
+  VcsRunWorktreeCleanupInput,
+  VcsRunWorktreeCleanupResult,
   VcsListWorktreeSnapshotsInput,
   VcsListWorktreeSnapshotsResult,
   VcsRestoreWorktreeSnapshotInput,
@@ -2722,6 +2726,10 @@ export interface EnvironmentApi {
     createWorktree: (input: VcsCreateWorktreeInput) => Promise<VcsCreateWorktreeResult>;
     listWorktrees: (input: VcsListWorktreesInput) => Promise<VcsListWorktreesResult>;
     removeWorktree: (input: VcsRemoveWorktreeInput) => Promise<void>;
+    previewWorktreeCleanup: (
+      input: VcsPreviewWorktreeCleanupInput,
+    ) => Promise<VcsPreviewWorktreeCleanupResult>;
+    runWorktreeCleanup: (input: VcsRunWorktreeCleanupInput) => Promise<VcsRunWorktreeCleanupResult>;
     listWorktreeSnapshots: (
       input: VcsListWorktreeSnapshotsInput,
     ) => Promise<VcsListWorktreeSnapshotsResult>;

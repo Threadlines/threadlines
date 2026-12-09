@@ -323,6 +323,7 @@ describe("FleetSourceControlGroup", () => {
         sourceControlDefaultCommitAction: "commit",
         sourceControlDefaultBranchPushPolicy: "feature_branch",
         sourceControlBranchPrefix: "win/",
+        autoCleanupUnusedWorktreesDays: 7,
         sourceControlProjectOverrides: {
           [projectA]: { branchPrefix: "svc/" },
         },
@@ -350,7 +351,7 @@ describe("FleetSourceControlGroup", () => {
     await expect
       .element(
         page.getByText(
-          'Commit only · Default branch: Always create a feature branch · Prefix "win/" · 1 project with overrides',
+          'Commit only · Default branch: Always create a feature branch · Prefix "win/" · Clean up worktrees after 7 days · 1 project with overrides',
         ),
       )
       .toBeVisible();

@@ -209,6 +209,7 @@ import { VcsProvisioningService } from "./vcs/VcsProvisioningService.ts";
 import { GitAuthRemediationService } from "./git/GitAuthRemediationService.ts";
 import { GitWorkflowService } from "./git/GitWorkflowService.ts";
 import { StandbyWorktreePool } from "./vcs/StandbyWorktreePool.ts";
+import { WorktreeAutoCleanupSweeper } from "./vcs/WorktreeAutoCleanupSweeper.ts";
 import { RepositoryIdentityResolver } from "./project/Services/RepositoryIdentityResolver.ts";
 import { PushAlerts } from "./pushAlerts/PushAlerts.ts";
 import { AssistantAlerts } from "./assistants/AssistantAlerts.ts";
@@ -1716,6 +1717,7 @@ const makeCoreRpcLayer = (
       const externalLauncher = yield* ExternalLauncher.ExternalLauncher;
       const gitWorkflow = yield* GitWorkflowService;
       const standbyWorktreePool = yield* Effect.serviceOption(StandbyWorktreePool);
+      const worktreeAutoCleanupSweeper = yield* Effect.serviceOption(WorktreeAutoCleanupSweeper);
       const gitAuthRemediation = yield* GitAuthRemediationService;
       const pullRequests = yield* PullRequestService;
       const vcsProvisioning = yield* VcsProvisioningService;
@@ -3972,6 +3974,40 @@ const makeCoreRpcLayer = (
                 }),
               ),
             ),
+            { "rpc.aggregate": "vcs" },
+          ),
+        [WS_METHODS.vcsPreviewWorktreeCleanup]: (input) =>
+          observeRpcEffect(
+            WS_METHODS.vcsPreviewWorktreeCleanup,
+            Option.match(worktreeAutoCleanupSweeper, {
+              onNone: () =>
+                Effect.fail(
+                  new GitCommandError({
+                    operation: WS_METHODS.vcsPreviewWorktreeCleanup,
+                    command: "worktree cleanup",
+                    cwd: ".",
+                    detail: "Automatic worktree cleanup is not available on this server.",
+                  }),
+                ),
+              onSome: (sweeper) => sweeper.previewCleanup(input),
+            }),
+            { "rpc.aggregate": "vcs" },
+          ),
+        [WS_METHODS.vcsRunWorktreeCleanup]: (input) =>
+          observeRpcEffect(
+            WS_METHODS.vcsRunWorktreeCleanup,
+            Option.match(worktreeAutoCleanupSweeper, {
+              onNone: () =>
+                Effect.fail(
+                  new GitCommandError({
+                    operation: WS_METHODS.vcsRunWorktreeCleanup,
+                    command: "worktree cleanup",
+                    cwd: ".",
+                    detail: "Automatic worktree cleanup is not available on this server.",
+                  }),
+                ),
+              onSome: (sweeper) => sweeper.runCleanup(input),
+            }),
             { "rpc.aggregate": "vcs" },
           ),
         [WS_METHODS.vcsListWorktreeSnapshots]: (input) =>

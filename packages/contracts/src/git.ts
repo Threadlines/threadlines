@@ -185,6 +185,11 @@ export const VcsWorktreeStatus = Schema.Struct({
    * was deleted out of band or lost its `.git` link).
    */
   prunable: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  /**
+   * When Threadlines created this managed worktree (from its origin marker
+   * or Jujutsu workspace record); null or omitted when unknown.
+   */
+  createdAt: Schema.optionalKey(Schema.NullOr(Schema.String)),
 });
 export type VcsWorktreeStatus = typeof VcsWorktreeStatus.Type;
 const GitResolvedPullRequest = Schema.Struct({
@@ -684,6 +689,79 @@ export const VcsDeleteWorktreeSnapshotInput = Schema.Struct({
   refName: TrimmedNonEmptyStringSchema,
 });
 export type VcsDeleteWorktreeSnapshotInput = typeof VcsDeleteWorktreeSnapshotInput.Type;
+
+export const VcsPreviewWorktreeCleanupInput = Schema.Struct({
+  /** Minimum inactivity age in days (defaults to configured setting or 7 days when Off). */
+  olderThanDays: Schema.optionalKey(PositiveInt),
+  /** Whether to evaluate local branch deletion (defaults to configured setting). */
+  deleteBranch: Schema.optionalKey(Schema.Boolean),
+  /**
+   * Client-side checkout paths that must be treated as in use even before a
+   * server thread exists (for example, unsent composer drafts).
+   */
+  excludePaths: Schema.optionalKey(Schema.Array(TrimmedNonEmptyStringSchema)),
+});
+export type VcsPreviewWorktreeCleanupInput = typeof VcsPreviewWorktreeCleanupInput.Type;
+
+export const VcsWorktreeCleanupCandidate = Schema.Struct({
+  projectId: ProjectId,
+  projectTitle: TrimmedNonEmptyStringSchema,
+  projectWorkspaceRoot: TrimmedNonEmptyStringSchema,
+  path: TrimmedNonEmptyStringSchema,
+  refName: TrimmedNonEmptyStringSchema,
+  baseBranchName: Schema.NullOr(TrimmedNonEmptyStringSchema),
+  /** Latest activity timestamp (ISO string) used for the inactivity threshold. */
+  lastActivityAt: TrimmedNonEmptyStringSchema,
+  /** Whether this candidate's shipped local branch will also be deleted. */
+  willDeleteBranch: Schema.Boolean,
+});
+export type VcsWorktreeCleanupCandidate = typeof VcsWorktreeCleanupCandidate.Type;
+
+export const VcsPreviewWorktreeCleanupResult = Schema.Struct({
+  olderThanDays: PositiveInt,
+  deleteBranch: Schema.Boolean,
+  scannedProjectCount: NonNegativeInt,
+  skippedProjectCount: NonNegativeInt,
+  /** Unused managed worktrees left untouched for manual cleanup. */
+  keptUnusedCount: NonNegativeInt,
+  candidates: Schema.Array(VcsWorktreeCleanupCandidate),
+});
+export type VcsPreviewWorktreeCleanupResult = typeof VcsPreviewWorktreeCleanupResult.Type;
+
+export const VcsRunWorktreeCleanupInput = Schema.Struct({
+  olderThanDays: Schema.optionalKey(PositiveInt),
+  deleteBranch: Schema.optionalKey(Schema.Boolean),
+  /**
+   * Optional allowlist of exact worktree paths (for example, from a preview).
+   * The server still re-verifies every safety invariant before removing each path.
+   */
+  paths: Schema.optionalKey(Schema.Array(TrimmedNonEmptyStringSchema)),
+  /** Client-side checkout paths to exclude (for example, unsent composer drafts). */
+  excludePaths: Schema.optionalKey(Schema.Array(TrimmedNonEmptyStringSchema)),
+});
+export type VcsRunWorktreeCleanupInput = typeof VcsRunWorktreeCleanupInput.Type;
+
+export const VcsWorktreeCleanupSkippedItem = Schema.Struct({
+  projectTitle: TrimmedNonEmptyStringSchema,
+  path: TrimmedNonEmptyStringSchema,
+  reason: TrimmedNonEmptyStringSchema,
+});
+export type VcsWorktreeCleanupSkippedItem = typeof VcsWorktreeCleanupSkippedItem.Type;
+
+export const VcsWorktreeCleanupFailedItem = Schema.Struct({
+  projectTitle: TrimmedNonEmptyStringSchema,
+  path: TrimmedNonEmptyStringSchema,
+  reason: TrimmedNonEmptyStringSchema,
+});
+export type VcsWorktreeCleanupFailedItem = typeof VcsWorktreeCleanupFailedItem.Type;
+
+export const VcsRunWorktreeCleanupResult = Schema.Struct({
+  removedCount: NonNegativeInt,
+  deletedBranchCount: NonNegativeInt,
+  skipped: Schema.Array(VcsWorktreeCleanupSkippedItem),
+  failed: Schema.Array(VcsWorktreeCleanupFailedItem),
+});
+export type VcsRunWorktreeCleanupResult = typeof VcsRunWorktreeCleanupResult.Type;
 
 export const VcsHandoffDirection = Schema.Literals(["local-to-worktree", "worktree-to-local"]);
 export type VcsHandoffDirection = typeof VcsHandoffDirection.Type;

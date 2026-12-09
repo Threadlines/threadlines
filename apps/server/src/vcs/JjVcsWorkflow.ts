@@ -59,6 +59,7 @@ import {
   forgetRecordedJjWorkspaceSync,
   isPathStrictlyWithin,
   type JjWorkspaceLayout,
+  readJjFolderIdentitySync,
   readJjWorkspaceActiveBookmarkSync,
   readRecordedJjWorkspacesSync,
   recordJjWorkspacePathSync,
@@ -530,37 +531,158 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
     },
   );
 
+  const readWorkingTreeStatusStrict = Effect.fn("JjVcsWorkflow.readWorkingTreeStatusStrict")(
+    function* (
+      workspaceRoot: string,
+    ): Effect.fn.Return<VcsStatusResult["workingTree"], GitCommandError> {
+      const diffResult = yield* runJj(
+        "JjVcsWorkflow.readWorkingTreeStatusStrict",
+        workspaceRoot,
+        ["diff", "--git"],
+        {
+          allowNonZeroExit: true,
+          timeoutMs: 15_000,
+          maxOutputBytes: 4 * 1024 * 1024,
+        },
+      );
+      if (diffResult.exitCode === 0 && !diffResult.stdoutTruncated) {
+        return parseJjGitDiffToWorkingTree(diffResult.stdout);
+      }
+      const summaryResult = yield* runJj(
+        "JjVcsWorkflow.readWorkingTreeStatusStrictSummary",
+        workspaceRoot,
+        ["diff", "--summary"],
+        {
+          allowNonZeroExit: true,
+          timeoutMs: 15_000,
+          maxOutputBytes: 2 * 1024 * 1024,
+        },
+      );
+      if (summaryResult.exitCode === 0 && !summaryResult.stdoutTruncated) {
+        return parseJjDiffSummaryToWorkingTree(summaryResult.stdout);
+      }
+      return yield* new GitCommandError({
+        operation: "JjVcsWorkflow.readWorkingTreeStatusStrict",
+        command: "jj diff --summary",
+        cwd: workspaceRoot,
+        detail:
+          summaryResult.stderr.trim() ||
+          (summaryResult.stdoutTruncated
+            ? "Jujutsu diff summary output exceeded buffer limit."
+            : "Failed to inspect Jujutsu working copy changes."),
+      });
+    },
+  );
+
   const readWorkingTreeStatus = Effect.fn("JjVcsWorkflow.readWorkingTreeStatus")(function* (
     workspaceRoot: string,
   ): Effect.fn.Return<VcsStatusResult["workingTree"], GitCommandError> {
-    const diffResult = yield* runJj(
-      "JjVcsWorkflow.readWorkingTreeStatus",
-      workspaceRoot,
-      ["diff", "--git"],
-      {
-        allowNonZeroExit: true,
-        timeoutMs: 15_000,
-        maxOutputBytes: 4 * 1024 * 1024,
-      },
+    return yield* readWorkingTreeStatusStrict(workspaceRoot).pipe(
+      Effect.catch(() => Effect.succeed({ files: [], insertions: 0, deletions: 0 })),
     );
-    if (diffResult.exitCode === 0 && !diffResult.stdoutTruncated) {
-      return parseJjGitDiffToWorkingTree(diffResult.stdout);
-    }
-    const summaryResult = yield* runJj(
-      "JjVcsWorkflow.readWorkingTreeStatusSummary",
-      workspaceRoot,
-      ["diff", "--summary"],
-      {
-        allowNonZeroExit: true,
-        timeoutMs: 15_000,
-        maxOutputBytes: 2 * 1024 * 1024,
-      },
-    );
-    if (summaryResult.exitCode === 0) {
-      return parseJjDiffSummaryToWorkingTree(summaryResult.stdout);
-    }
-    return { files: [], insertions: 0, deletions: 0 };
   });
+
+  /**
+   * Strict cleanliness check proving zero Jujutsu working-copy diffs, zero
+   * conflicts, zero untracked files, and zero gitignored files on disk
+   * (excluding `.jj` and `.git`). Fails closed (`false`) on any error.
+   */
+  const checkWorktreeCleanIncludingIgnored = Effect.fn(
+    "JjVcsWorkflow.checkWorktreeCleanIncludingIgnored",
+  )(function* (worktreePath: string): Effect.fn.Return<boolean> {
+    const targetLayout = yield* resolveJjWorkspaceLayout(worktreePath);
+    if (targetLayout === null || targetLayout.realBackingGitDir === null) {
+      return false;
+    }
+    const [strictTree, wcSnapshot] = yield* Effect.all([
+      readWorkingTreeStatusStrict(targetLayout.realWorkspaceRoot).pipe(
+        Effect.catch(() => Effect.succeed(null)),
+      ),
+      readCommitSnapshot(targetLayout.realWorkspaceRoot, "@", true).pipe(
+        Effect.catch(() => Effect.succeed(null)),
+      ),
+    ]);
+    if (
+      strictTree === null ||
+      strictTree.files.length > 0 ||
+      wcSnapshot === null ||
+      wcSnapshot.hasConflict ||
+      !isValidCommitSha(wcSnapshot.commitId)
+    ) {
+      return false;
+    }
+    const tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "threadlines-jj-clean-"));
+    const tempIndexPath = NodePath.join(tempDir, "index");
+    return yield* Effect.gen(function* () {
+      const readTree = yield* runBackingGit(
+        "JjVcsWorkflow.checkWorktreeCleanIncludingIgnored.readTree",
+        targetLayout,
+        ["read-tree", wcSnapshot.commitId],
+        {
+          allowNonZeroExit: true,
+          timeoutMs: 10_000,
+          env: { GIT_INDEX_FILE: tempIndexPath },
+        },
+      ).pipe(Effect.catch(() => Effect.succeed(null)));
+      if (readTree === null || readTree.exitCode !== 0) {
+        return false;
+      }
+      const [ignored, untracked] = yield* Effect.all(
+        [
+          runBackingGit(
+            "JjVcsWorkflow.checkWorktreeCleanIncludingIgnored.ignored",
+            targetLayout,
+            ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"],
+            {
+              allowNonZeroExit: true,
+              timeoutMs: 10_000,
+              includeWorkTree: true,
+              env: { GIT_INDEX_FILE: tempIndexPath },
+            },
+          ).pipe(Effect.catch(() => Effect.succeed(null))),
+          runBackingGit(
+            "JjVcsWorkflow.checkWorktreeCleanIncludingIgnored.untracked",
+            targetLayout,
+            ["ls-files", "--others", "--exclude-standard", "--directory", "-z"],
+            {
+              allowNonZeroExit: true,
+              timeoutMs: 10_000,
+              includeWorkTree: true,
+              env: { GIT_INDEX_FILE: tempIndexPath },
+            },
+          ).pipe(Effect.catch(() => Effect.succeed(null))),
+        ],
+        { concurrency: "unbounded" },
+      );
+      if (
+        ignored === null ||
+        ignored.exitCode !== 0 ||
+        ignored.stdoutTruncated ||
+        untracked === null ||
+        untracked.exitCode !== 0 ||
+        untracked.stdoutTruncated
+      ) {
+        return false;
+      }
+      const hasLeftover = (stdout: string) =>
+        stdout.split("\0").some((entry) => entry.length > 0 && !isProtectedMetadataPath(entry));
+      return !hasLeftover(ignored.stdout) && !hasLeftover(untracked.stdout);
+    }).pipe(
+      Effect.ensuring(
+        Effect.sync(() => {
+          try {
+            NodeFS.rmSync(tempDir, { recursive: true, force: true });
+          } catch {
+            // ignore temp cleanup failure
+          }
+        }),
+      ),
+    );
+  });
+
+  const isWorktreeCleanIncludingIgnored: NonNullable<
+    GitVcsDriverShape["isWorktreeCleanIncludingIgnored"]
+  > = (input) => checkWorktreeCleanIncludingIgnored(input.path);
 
   const readConfigSnapshotInternal = Effect.fn("JjVcsWorkflow.readConfigSnapshot")(function* (
     cwd: string,
@@ -2195,12 +2317,16 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
   )(function* (input): Effect.fn.Return<VcsListWorktreesResult, GitCommandError> {
     const layout = yield* resolveJjWorkspaceLayout(input.cwd);
     if (!layout) return { worktrees: [] };
-    const [workspaces, managedBaseDir, remotes, bookmarks] = yield* Effect.all([
+    const [workspaces, remotes, bookmarks] = yield* Effect.all([
       listWorkspacesInternal(layout.realWorkspaceRoot, layout),
-      resolveManagedWorktreesBaseDir(layout),
       listRemotesInternal(layout.realWorkspaceRoot),
       listBookmarksInternal(layout.realWorkspaceRoot, true),
     ]);
+    const legacyDefaultWorktreesDir = Option.match(serverConfig, {
+      onNone: () => NodePath.join(NodeOS.homedir(), ".threadlines", "worktrees"),
+      onSome: (cfg) => cfg.worktreesDir,
+    });
+    const recorded = readRecordedJjWorkspacesSync(layout.realJjRepoDir);
     const primaryRemote =
       remotes.find((r) => r.name === "origin")?.name ?? remotes[0]?.name ?? null;
     const defaultBookmarkName = yield* resolveDefaultBookmarkName(
@@ -2213,7 +2339,27 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
     for (const ws of workspaces) {
       if (!ws.path) continue;
       if (input.excludeRealPaths?.has(ws.path)) continue;
-      const managed = !ws.isMain && isPathStrictlyWithin(managedBaseDir, ws.path);
+      // Match Git semantics: custom directories rely on explicit Threadlines
+      // provenance records (`threadlines-workspaces.json`) matched by exact
+      // workspace name, canonical path, and live folder identity (when saved)
+      // so a forgotten workspace recreated externally at the same name or path
+      // can never inherit stale Threadlines provenance.
+      const candidateRecorded = recorded.workspaces[ws.name];
+      const liveFolderIdentity = ws.missing ? null : readJjFolderIdentitySync(ws.path);
+      const recordedEntry =
+        candidateRecorded !== undefined &&
+        areFilesystemPathsEqual(candidateRecorded.path, ws.path) &&
+        (candidateRecorded.folderIdentity === undefined ||
+          (liveFolderIdentity !== null && liveFolderIdentity === candidateRecorded.folderIdentity))
+          ? candidateRecorded
+          : undefined;
+      const managed =
+        !ws.isMain &&
+        (recordedEntry !== undefined || isPathStrictlyWithin(legacyDefaultWorktreesDir, ws.path));
+      const createdAt =
+        recordedEntry?.createdAt && recordedEntry.createdAt.length > 0
+          ? recordedEntry.createdAt
+          : null;
       if (input.scope === "elsewhere" && (ws.isMain || managed)) {
         continue;
       }
@@ -2243,39 +2389,48 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
           lastCommitAt: null,
           baseBranchName: defaultBookmarkName,
           prunable: ws.missing,
+          createdAt,
         });
         continue;
       }
 
-      const [wsLocal, wsWc] = yield* Effect.all([
+      const [wsLocal, strictTree, wsWc] = yield* Effect.all([
         statusDetailsLocal(ws.path).pipe(Effect.catch(() => Effect.succeed(null))),
+        readWorkingTreeStatusStrict(ws.path).pipe(Effect.catch(() => Effect.succeed(null))),
         readCommitSnapshot(ws.path, "@", true).pipe(Effect.catch(() => Effect.succeed(null))),
       ]);
       const refName = wsLocal?.branch ?? ws.localBookmarks[0] ?? null;
       const unmergedCommitCount =
-        refName !== null && defaultBookmarkName !== null && refName !== defaultBookmarkName
-          ? yield* countRevset(ws.path, `trunk()..(${jjLocalBookmarkRevset(refName)})`).pipe(
-              Effect.catch(() => Effect.succeed(null)),
-            )
-          : refName !== null && refName === defaultBookmarkName
-            ? 0
-            : null;
+        refName !== null && defaultBookmarkName !== null
+          ? yield* countRevsetStrict(
+              "JjVcsWorkflow.listWorktreeStatuses.unmerged",
+              ws.path,
+              `trunk()..(${jjLocalBookmarkRevset(refName)})`,
+            ).pipe(Effect.catch(() => Effect.succeed(null)))
+          : null;
+      const dirtyUnknown = wsLocal === null || strictTree === null || wsWc === null;
+      const dirty =
+        dirtyUnknown ||
+        wsLocal.hasWorkingTreeChanges ||
+        strictTree.files.length > 0 ||
+        wsWc.hasConflict;
       results.push({
         path: ws.path,
         refName,
         isRoot: ws.isMain,
-        dirty: wsLocal ? wsLocal.hasWorkingTreeChanges : true,
-        dirtyUnknown: wsLocal === null,
+        dirty,
+        dirtyUnknown,
         unmergedCommitCount,
         unrelatedHistory: false,
         mergedByContent: false,
         missing: false,
         lockReason: null,
         managed,
-        changedFileCount: wsLocal ? wsLocal.workingTree.files.length : null,
+        changedFileCount: strictTree !== null ? strictTree.files.length : null,
         lastCommitAt: wsWc?.committedAt ?? null,
         baseBranchName: defaultBookmarkName,
         prunable: false,
+        createdAt,
       });
     }
 
@@ -2499,9 +2654,27 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
       targetLayout,
     );
 
+    // Run ownership re-check BEFORE the final cleanliness & ancestry checks so
+    // any file edit made while verifying threads/terminals is caught right
+    // before `jj workspace forget` and recursive directory removal.
+    if (input.beforeRemove !== undefined) {
+      yield* input.beforeRemove();
+    }
+
     // Inspect target workspace live from `targetLayout.realWorkspaceRoot` BEFORE forgetting.
-    const targetLocal = yield* statusDetailsLocal(targetLayout.realWorkspaceRoot);
-    if (targetLocal.hasWorkingTreeChanges && input.force !== true) {
+    // Use strict diff & commit inspection so diff failures or conflicts never
+    // appear clean before recursive deletion.
+    const [targetLocal, strictTree, wcSnapshot] = yield* Effect.all([
+      statusDetailsLocal(targetLayout.realWorkspaceRoot),
+      readWorkingTreeStatusStrict(targetLayout.realWorkspaceRoot),
+      readCommitSnapshot(targetLayout.realWorkspaceRoot, "@", true),
+    ]);
+    const hasWorkingTreeChanges =
+      targetLocal.hasWorkingTreeChanges ||
+      strictTree.files.length > 0 ||
+      wcSnapshot === null ||
+      wcSnapshot.hasConflict;
+    if (hasWorkingTreeChanges && input.force !== true) {
       return yield* new GitCommandError({
         operation,
         command: `jj workspace forget ${targetWorkspaceName}`,
@@ -2510,10 +2683,42 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
       });
     }
 
-    if (
-      input.saveSnapshot !== false &&
-      (targetLocal.hasWorkingTreeChanges || targetLocal.branch === null)
-    ) {
+    if (input.requireCleanIncludingIgnored === true) {
+      if (targetLocal.branch === null || hasWorkingTreeChanges) {
+        return yield* new GitCommandError({
+          operation,
+          command: `jj workspace forget ${targetWorkspaceName}`,
+          cwd: input.cwd,
+          detail: "Workspace is dirty or has no active bookmark.",
+        });
+      }
+      const cleanAll = yield* checkWorktreeCleanIncludingIgnored(targetLayout.realWorkspaceRoot);
+      if (!cleanAll) {
+        return yield* new GitCommandError({
+          operation,
+          command: `jj workspace forget ${targetWorkspaceName}`,
+          cwd: input.cwd,
+          detail: "Workspace has uncommitted, untracked, or ignored files.",
+        });
+      }
+      // Always verify ancestry against `trunk()`, even when the local bookmark
+      // shares the default branch name (for example, local `main` ahead of `main@origin`).
+      const unmerged = yield* countRevsetStrict(
+        `${operation}.verifyShipped`,
+        targetLayout.realWorkspaceRoot,
+        `trunk()..(${jjLocalBookmarkRevset(targetLocal.branch)})`,
+      );
+      if (unmerged !== 0) {
+        return yield* new GitCommandError({
+          operation,
+          command: `jj workspace forget ${targetWorkspaceName}`,
+          cwd: input.cwd,
+          detail: "Workspace bookmark has commits that are not on trunk.",
+        });
+      }
+    }
+
+    if (input.saveSnapshot !== false && (hasWorkingTreeChanges || targetLocal.branch === null)) {
       // Fail closed if recovery snapshot capture fails: never forget and delete
       // a dirty workspace when the caller asked to save a recovery snapshot.
       const snapshotRef = yield* captureWorktreeRecoverySnapshot(
@@ -2521,7 +2726,7 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
         targetLayout,
         targetLocal.branch,
         targetLocal.headSha,
-        targetLocal.workingTree.files.length,
+        strictTree.files.length,
       );
       if (snapshotRef === null) {
         return yield* new GitCommandError({
@@ -2995,6 +3200,7 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
       }
     }),
     removeWorktree,
+    isWorktreeCleanIncludingIgnored,
     listWorktreeSnapshots,
     restoreWorktreeSnapshot,
     deleteWorktreeSnapshot,

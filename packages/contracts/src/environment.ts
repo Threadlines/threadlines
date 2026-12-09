@@ -280,6 +280,13 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
    */
   worktreeHandoff: Schema.optionalKey(Schema.Boolean),
   /**
+   * The server supports opt-in automatic cleanup of safe unused worktrees
+   * (`autoCleanupUnusedWorktreesDays`, `autoCleanupUnusedWorktreesDeleteBranch`,
+   * `vcs.previewWorktreeCleanup`, and `vcs.runWorktreeCleanup`). Older servers
+   * omit it; clients hide automatic worktree cleanup controls for them.
+   */
+  automaticWorktreeCleanup: Schema.optionalKey(Schema.Boolean),
+  /**
    * The server scopes pull request identity, caching, and actions by canonical
    * hostname (accepting optional `host` on pull request references and
    * lookups). Older servers omit it; clients omit `host` on inputs to them.

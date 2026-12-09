@@ -32,10 +32,24 @@ export interface WorktreeBlockingThread {
   readonly hasLiveSession: boolean;
 }
 
-const samePath = (left: string | null | undefined, right: string): boolean =>
-  typeof left === "string" &&
-  left.length > 0 &&
-  normalizeWorkspacePath(left) === normalizeWorkspacePath(right);
+/**
+ * Whether `candidate` equals `root` or sits inside `root`. Deleting `root`
+ * would remove `candidate`, so any owner at or inside `root` must block.
+ */
+export function isWorkspacePathAtOrInside(
+  candidate: string | null | undefined,
+  root: string,
+): boolean {
+  if (typeof candidate !== "string" || candidate.length === 0) {
+    return false;
+  }
+  const inner = normalizeWorkspacePath(candidate);
+  const outer = normalizeWorkspacePath(root);
+  if (outer.length === 0) {
+    return false;
+  }
+  return inner === outer || inner.startsWith(`${outer}/`);
+}
 
 /**
  * A session counts as live unless it has been stopped. `error` and
@@ -48,9 +62,9 @@ const hasLiveSessionIn = (thread: WorktreeUsageThread, worktreePath: string): bo
     return false;
   }
   return (
-    samePath(session.checkoutCwd, worktreePath) ||
-    samePath(thread.effectiveCwd, worktreePath) ||
-    samePath(thread.worktreePath, worktreePath)
+    isWorkspacePathAtOrInside(session.checkoutCwd, worktreePath) ||
+    isWorkspacePathAtOrInside(thread.effectiveCwd, worktreePath) ||
+    isWorkspacePathAtOrInside(thread.worktreePath, worktreePath)
   );
 };
 
@@ -66,7 +80,7 @@ export function findWorktreeBlockingThreads(input: {
   const blocking: WorktreeBlockingThread[] = [];
   for (const thread of input.threads) {
     const live = hasLiveSessionIn(thread, input.worktreePath);
-    const bound = samePath(thread.worktreePath, input.worktreePath);
+    const bound = isWorkspacePathAtOrInside(thread.worktreePath, input.worktreePath);
     if (!live && !bound) {
       continue;
     }
