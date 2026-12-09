@@ -149,8 +149,24 @@ process.on("unhandledRejection", (reason) => {
   writeStderr("[cursor-sdk-worker] unhandled rejection: " + (reason?.stack ?? String(reason)) + "\\n");
 });
 
+const serializeRateLimit = (raw) => {
+  if (!raw || typeof raw !== "object") return undefined;
+  const out = {};
+  if (typeof raw.limit === "number" && Number.isSafeInteger(raw.limit) && raw.limit >= 0) {
+    out.limit = raw.limit;
+  }
+  if (typeof raw.remaining === "number" && Number.isSafeInteger(raw.remaining) && raw.remaining >= 0) {
+    out.remaining = raw.remaining;
+  }
+  if (typeof raw.reset === "number" && Number.isSafeInteger(raw.reset) && raw.reset >= 0) {
+    out.reset = raw.reset;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+};
+
 const serializeError = (err) => {
   if (err && typeof err === "object") {
+    const rateLimit = serializeRateLimit(err.rateLimit);
     return {
       name: typeof err.name === "string" ? err.name : "Error",
       message: typeof err.message === "string" ? err.message : String(err),
@@ -158,9 +174,75 @@ const serializeError = (err) => {
       ...(typeof err.status === "number" ? { status: err.status } : {}),
       ...(typeof err.isRetryable === "boolean" ? { isRetryable: err.isRetryable } : {}),
       ...(typeof err.requestId === "string" ? { requestId: err.requestId } : {}),
+      ...(typeof err.retryAfterMs === "number" && Number.isFinite(err.retryAfterMs) && err.retryAfterMs >= 0
+        ? { retryAfterMs: err.retryAfterMs }
+        : {}),
+      ...(rateLimit ? { rateLimit } : {}),
     };
   }
   return { name: "Error", message: String(err) };
+};
+
+const COARSE_ERROR_CODES = new Set([
+  "unknown",
+  "rate_limit",
+  "rate_limited",
+  "network",
+  "internal",
+  "error",
+  "auth",
+]);
+
+const isEmptyOrUnknownCode = (code) => {
+  if (typeof code !== "string") return true;
+  const trimmed = code.trim().toLowerCase();
+  return trimmed.length === 0 || trimmed === "unknown";
+};
+
+const isCoarseErrorCode = (code) => {
+  if (typeof code !== "string") return true;
+  const trimmed = code.trim().toLowerCase();
+  return trimmed.length === 0 || COARSE_ERROR_CODES.has(trimmed);
+};
+
+const mergeSerializedErrors = (resultError, streamError) => {
+  if (!resultError && !streamError) return undefined;
+  if (!resultError) return serializeError(streamError);
+  if (!streamError) return serializeError(resultError);
+  const fromStream = serializeError(streamError);
+  const fromResult = serializeError(resultError);
+  const preferredCode =
+    !isCoarseErrorCode(fromResult.code)
+      ? fromResult.code
+      : !isCoarseErrorCode(fromStream.code)
+        ? fromStream.code
+        : !isEmptyOrUnknownCode(fromResult.code)
+          ? fromResult.code
+          : fromStream.code !== undefined
+            ? fromStream.code
+            : fromResult.code;
+  const mergedRateLimit =
+    fromStream.rateLimit || fromResult.rateLimit
+      ? {
+          ...(fromStream.rateLimit ?? {}),
+          ...(fromResult.rateLimit ?? {}),
+        }
+      : undefined;
+  return {
+    ...fromStream,
+    ...fromResult,
+    name:
+      fromResult.name !== "Error" && fromResult.name !== "RunError"
+        ? fromResult.name
+        : fromStream.name,
+    message: fromResult.message || fromStream.message,
+    ...(preferredCode !== undefined ? { code: preferredCode } : {}),
+    ...(fromResult.status !== undefined ? { status: fromResult.status } : fromStream.status !== undefined ? { status: fromStream.status } : {}),
+    ...(fromResult.isRetryable !== undefined ? { isRetryable: fromResult.isRetryable } : fromStream.isRetryable !== undefined ? { isRetryable: fromStream.isRetryable } : {}),
+    ...(fromResult.requestId !== undefined ? { requestId: fromResult.requestId } : fromStream.requestId !== undefined ? { requestId: fromStream.requestId } : {}),
+    ...(fromResult.retryAfterMs !== undefined ? { retryAfterMs: fromResult.retryAfterMs } : fromStream.retryAfterMs !== undefined ? { retryAfterMs: fromStream.retryAfterMs } : {}),
+    ...(mergedRateLimit ? { rateLimit: mergedRateLimit } : {}),
+  };
 };
 
 const readUseHttp1FromCliConfig = async () => {
@@ -639,6 +721,9 @@ const attachRunLifecycle = (sessionKey, sessionState, run, pendingDeltas) => {
   pendingDeltas.length = 0;
 
   // Pump stream messages (usage, summary, status, task) without blocking agent.send return.
+  // Capture any rich SDK error thrown by run.stream() (e.g. RateLimitError with retryAfterMs/rateLimit)
+  // so it is not lost if run.wait() returns a plain RunError.
+  let streamError = null;
   const streamTask = (async () => {
     try {
       for await (const msg of run.stream()) {
@@ -646,8 +731,8 @@ const attachRunLifecycle = (sessionKey, sessionState, run, pendingDeltas) => {
           emitEvent({ type: "run.sdk_message", sessionKey, runId, message: msg });
         }
       }
-    } catch {
-      // Terminal error is reported consistently by run.wait().
+    } catch (err) {
+      streamError = err;
     }
   })();
 
@@ -655,13 +740,24 @@ const attachRunLifecycle = (sessionKey, sessionState, run, pendingDeltas) => {
     try {
       const result = await run.wait();
       await streamTask;
+      const mergedError =
+        result.status === "error"
+          ? mergeSerializedErrors(result.error, streamError)
+          : result.error
+            ? serializeError(result.error)
+            : undefined;
+      const modelId =
+        typeof result.model?.id === "string" && result.model.id.trim().length > 0
+          ? result.model.id.trim()
+          : undefined;
       emitEvent({
         type: "run.completed",
         sessionKey,
         runId,
         status: result.status,
         ...(typeof result.result === "string" ? { result: result.result } : {}),
-        ...(result.error ? { error: serializeError(result.error) } : {}),
+        ...(modelId ? { modelId } : {}),
+        ...(mergedError ? { error: mergedError } : {}),
         ...(result.usage ? { usage: result.usage } : {}),
         ...(typeof result.durationMs === "number" ? { durationMs: result.durationMs } : {}),
       });
@@ -672,7 +768,7 @@ const attachRunLifecycle = (sessionKey, sessionState, run, pendingDeltas) => {
         sessionKey,
         runId,
         status: "error",
-        error: serializeError(err),
+        error: mergeSerializedErrors(err, streamError),
       });
     } finally {
       if (sessionState.activeRun === run) {
@@ -1063,6 +1159,38 @@ const handleRequest = async (id, method, params, onAfterResponse) => {
       return { closed: true };
     }
 
+    case "agent.usage": {
+      const agentId = typeof params?.agentId === "string" ? params.agentId : "";
+      if (!agentId) {
+        throw new sdk.ConfigurationError("agentId is required for agent.usage.");
+      }
+      const runDoc =
+        typeof params?.runId === "string" && params.runId.length > 0
+          ? await wrappedStore.runs.get({ agentId, runId: params.runId }).catch(() => null)
+          : null;
+      const runUsageRef =
+        typeof runDoc?.usageRef === "string" && runDoc.usageRef.trim().length > 0
+          ? runDoc.usageRef.trim()
+          : undefined;
+      const state = sessions.get(params.sessionKey);
+      let usageResult;
+      if (state && state.agentId === agentId && typeof state.agent.getUsage === "function") {
+        usageResult = await state.agent.getUsage();
+      } else {
+        const apiKey = await requireApiKey();
+        usageResult = await sdk.Agent.getUsage(agentId, {
+          apiKey,
+          ...(teamId !== undefined ? { teamId } : {}),
+        });
+      }
+      return {
+        usage: usageResult.usage,
+        ...(usageResult.cost ? { cost: usageResult.cost } : {}),
+        runs: Array.isArray(usageResult.runs) ? usageResult.runs : [],
+        ...(runUsageRef ? { runUsageRef } : {}),
+      };
+    }
+
     case "textgen.run": {
       const apiKey = await requireApiKey();
       const ephemeralPlatform = await getEphemeralPlatform();
@@ -1087,9 +1215,28 @@ const handleRequest = async (id, method, params, onAfterResponse) => {
             }
           },
         });
+        let streamError = null;
+        const streamTask =
+          typeof run.stream === "function"
+            ? (async () => {
+                try {
+                  for await (const _msg of run.stream()) {
+                    // Drain stream to capture rich SDK errors (e.g. RateLimitError).
+                  }
+                } catch (err) {
+                  streamError = err;
+                }
+              })()
+            : Promise.resolve();
         const result = await run.wait();
+        await streamTask;
         if (result.status !== "finished") {
-          throw new Error(result.error?.message || "Text generation ended with status " + result.status);
+          const merged = mergeSerializedErrors(result.error, streamError);
+          const err = new Error(
+            merged?.message || "Text generation ended with status " + result.status,
+          );
+          if (merged) Object.assign(err, merged);
+          throw err;
         }
         return { text: (typeof result.result === "string" && result.result.length > 0 ? result.result : collected) };
       } finally {

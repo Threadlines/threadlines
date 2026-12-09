@@ -556,6 +556,7 @@ export function ProviderUsageDashboard(props: {
   const hasLimits =
     showLimits &&
     (props.usage.windows.length > 0 ||
+      (props.usage.balances?.length ?? 0) > 0 ||
       props.usage.spendControl !== undefined ||
       props.usage.extraUsage !== undefined ||
       props.usage.resetCredits !== undefined ||
@@ -625,6 +626,14 @@ export function ProviderUsageDashboard(props: {
             ) : null}
           </div>
           <div className="grid gap-3 empty:hidden sm:grid-cols-2">
+            {(props.usage.balances ?? []).map((balance) => (
+              <div key={balance.key} className="space-y-1.5 sm:col-span-2">
+                <div className="flex min-w-0 flex-wrap items-baseline justify-between gap-x-4 gap-y-1 text-xs">
+                  <span className="font-medium text-foreground">{balance.label}</span>
+                  <span className="text-muted-foreground tabular-nums">{balance.detail}</span>
+                </div>
+              </div>
+            ))}
             {props.usage.spendControl ? (
               <div className="space-y-1.5 sm:col-span-2">
                 <div className="flex min-w-0 flex-wrap items-baseline justify-between gap-x-4 gap-y-1 text-xs">

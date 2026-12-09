@@ -55,6 +55,7 @@ import {
   resolveClaudeHomePath,
   resolveClaudeMainConfigDir,
 } from "../provider/Drivers/ClaudeHome.ts";
+import { cursorSdkSessionsRoot } from "../provider/cursorSdk/CursorSdkPaths.ts";
 import { resolveCodexHomeLayout } from "../provider/Drivers/CodexHomeLayout.ts";
 import { deriveProviderInstanceConfigMap } from "../provider/Layers/ProviderInstanceRegistryHydration.ts";
 import { museHostEnvironment } from "../provider/muse/MuseLaunch.ts";
@@ -86,9 +87,11 @@ import {
   type ScanCache,
 } from "./usageScanCache.ts";
 import {
+  listCursorSdkRunFiles,
   listTranscriptFiles,
   readDirectoryVolumeId,
   readTranscriptRecords,
+  type UsageFileFormat,
 } from "./usageTranscriptReader.ts";
 import type { UsageRecord } from "./usageTranscripts.ts";
 
@@ -126,6 +129,8 @@ type UsageScanSource =
       readonly dir: string;
       /** Only files with this name (Grok keeps usage in `updates.jsonl` beside other logs). */
       readonly fileName?: string;
+      /** How files in `dir` are parsed (defaults to the provider's native transcript parser). */
+      readonly format?: UsageFileFormat;
     }
   | {
       readonly kind: "database";
@@ -430,21 +435,43 @@ export const make = Effect.gen(function* () {
       )).flat(),
     );
 
-    // The turn usage Threadlines records for agents that keep none on disk.
+    // The turn usage Threadlines records for agents that keep none on disk (plus Grok Build).
     const ledgerFolders = yield* Effect.filter(USAGE_LEDGER_PROVIDERS, (provider) =>
       fileSystem
         .exists(usageLedgerDir(config.stateDir, provider))
         .pipe(Effect.catchCause(() => Effect.succeed(false))),
     );
+    const hasGrokLedger = ledgerFolders.includes("grok");
+    const otherLedgerFolders = ledgerFolders.filter((provider) => provider !== "grok");
 
-    const files = (provider: UsageProviderKind, dir: string, fileName?: string): UsageScanSource =>
-      fileName === undefined
-        ? { kind: "files", provider, dir }
-        : { kind: "files", provider, dir, fileName };
+    // Pre-ledger Grok Build (`@cursor/sdk`) runs stored under `<stateDir>/provider-sessions/cursor`.
+    const cursorSessionsDir = cursorSdkSessionsRoot(config.stateDir);
+    const cursorSessionsUsed = yield* fileSystem
+      .exists(cursorSessionsDir)
+      .pipe(Effect.catchCause(() => Effect.succeed(false)));
+
+    const files = (
+      provider: UsageProviderKind,
+      dir: string,
+      fileName?: string,
+      format?: UsageFileFormat,
+    ): UsageScanSource => ({
+      kind: "files",
+      provider,
+      dir,
+      ...(fileName !== undefined ? { fileName } : {}),
+      ...(format !== undefined ? { format } : {}),
+    });
     return [
       files("claude", claudeDir),
       files("codex", path.join(codexLayout.sharedHomePath, "sessions")),
-      ...(grokUsed ? [files("grok", grokSessions, "updates.jsonl")] : []),
+      // Scan the Grok ledger before `@cursor/sdk` runs.json so ledger entries with
+      // server-reported cost win per-run deduplication while historical pre-ledger runs remain counted.
+      ...(hasGrokLedger
+        ? [files("grok", usageLedgerDir(config.stateDir, "grok"), undefined, "ledger")]
+        : []),
+      ...(cursorSessionsUsed ? [files("grok", cursorSessionsDir, "runs.json", "cursorRuns")] : []),
+      ...(grokUsed ? [files("grok", grokSessions, "updates.jsonl", "transcript")] : []),
       ...(piUsed ? [files("pi", piSessions)] : []),
       ...museFolders.map((dir) => files("muse", dir)),
       ...openCodeDatabases.map((databasePath): UsageScanSource => ({
@@ -453,8 +480,8 @@ export const make = Effect.gen(function* () {
         path: databasePath,
         read: (sinceMs) => readOpenCodeUsage(databasePath, sinceMs),
       })),
-      ...ledgerFolders.map((provider) =>
-        files(provider, usageLedgerDir(config.stateDir, provider)),
+      ...otherLedgerFolders.map((provider) =>
+        files(provider, usageLedgerDir(config.stateDir, provider), undefined, "ledger"),
       ),
     ];
   });
@@ -531,6 +558,7 @@ export const make = Effect.gen(function* () {
     size: number,
     mtimeMs: number,
     provider: UsageProviderKind,
+    format?: UsageFileFormat,
   ): Effect.Effect<readonly UsageRecord[]> =>
     Effect.gen(function* () {
       const cached = fileCache.get(filePath);
@@ -546,7 +574,7 @@ export const make = Effect.gen(function* () {
       }
 
       const parsed = yield* Effect.promise(() =>
-        readTranscriptRecords(filePath, provider, mtimeMs),
+        readTranscriptRecords(filePath, provider, mtimeMs, format),
       );
       // A read failure is not an empty transcript: caching it under this
       // (size, mtime) would silently drop the file's usage until it changes.
@@ -616,6 +644,10 @@ export const make = Effect.gen(function* () {
     const sources: UsageSource[] = [];
     const livePaths = new Set<string>();
     const walkedRoots: string[] = [];
+    // Deduplicate contributing `@cursor/sdk` agent IDs across the Grok ledger
+    // and historical `runs.json` so resuming a pre-upgrade agent does not count
+    // the same conversation as two sessions when the client sums source counts.
+    const seenCursorAgentSessions = new Set<string>();
 
     for (const source of scanSources) {
       const { provider } = source;
@@ -662,22 +694,33 @@ export const make = Effect.gen(function* () {
       }
 
       walkedRoots.push(dir);
+      const fileFormat = source.kind === "files" ? source.format : undefined;
       const files = yield* Effect.promise(() =>
-        listTranscriptFiles(
-          dir,
-          windowStartMs,
-          source.kind === "files" ? source.fileName : undefined,
-        ),
+        fileFormat === "cursorRuns"
+          ? listCursorSdkRunFiles(dir, windowStartMs)
+          : listTranscriptFiles(
+              dir,
+              windowStartMs,
+              source.kind === "files" ? source.fileName : undefined,
+            ),
       );
       let scannedFiles = 0;
       let skippedFiles = 0;
       // Distinct per directory. Buckets carry per-cell session counts, but a
       // session spans days and models, so clients total this figure instead.
       const sessionIds = new Set<string>();
+      const dedupeCursorSession =
+        provider === "grok" && (fileFormat === "ledger" || fileFormat === "cursorRuns");
 
       for (const file of files) {
         livePaths.add(file.path);
-        const records = yield* readFileRecords(file.path, file.size, file.mtimeMs, provider);
+        const records = yield* readFileRecords(
+          file.path,
+          file.size,
+          file.mtimeMs,
+          provider,
+          fileFormat,
+        );
         if (records.length === 0) {
           skippedFiles += 1;
           continue;
@@ -687,7 +730,14 @@ export const make = Effect.gen(function* () {
           // Only sessions that contributed in-window count: the mtime slack
           // admits boundary files whose records fall outside the range.
           if (aggregator.add(record, sourceIndex) && record.sessionId.length > 0) {
-            sessionIds.add(record.sessionId);
+            if (dedupeCursorSession) {
+              if (!seenCursorAgentSessions.has(record.sessionId)) {
+                seenCursorAgentSessions.add(record.sessionId);
+                sessionIds.add(record.sessionId);
+              }
+            } else {
+              sessionIds.add(record.sessionId);
+            }
           }
         }
       }

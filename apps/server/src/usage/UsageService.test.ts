@@ -478,4 +478,146 @@ describe("UsageService.readSummary", () => {
       yield* Effect.promise(() => NodeFSP.rm(fixture.root, { recursive: true, force: true }));
     }),
   );
+
+  it.live(
+    "combines Grok Build ledger, historical @cursor/sdk runs.json, and legacy ~/.grok without double-counting runs or sessions",
+    () =>
+      Effect.gen(function* () {
+        const fixture = yield* makeFixture();
+        const atPreUpgrade = Date.parse("2026-08-07T10:00:00.000Z");
+        const atPostUpgrade = Date.parse("2026-08-07T12:00:00.000Z");
+
+        // Pre-upgrade agent `agent-resumed` has run-1 (pre-ledger) AND run-2 (also written to ledger).
+        const runsDir = NodePath.join(
+          fixture.config.stateDir,
+          "provider-sessions",
+          "cursor",
+          "cursor",
+          "agent-resumed",
+        );
+        yield* Effect.promise(async () => {
+          await NodeFSP.mkdir(runsDir, { recursive: true });
+          await NodeFSP.writeFile(
+            NodePath.join(runsDir, "runs.json"),
+            JSON.stringify([
+              {
+                runId: "run-1",
+                agentId: "agent-resumed",
+                turnNumber: 1,
+                status: "finished",
+                model: { id: "grok-4.7-build" },
+                usage: {
+                  inputTokens: 1_000,
+                  outputTokens: 100,
+                  cacheReadTokens: 200,
+                  cacheWriteTokens: 0,
+                  totalTokens: 1_100,
+                },
+                createdAt: atPreUpgrade,
+                updatedAt: atPreUpgrade,
+                endedAt: atPreUpgrade,
+              },
+              {
+                runId: "run-2",
+                agentId: "agent-resumed",
+                turnNumber: 2,
+                status: "finished",
+                model: { id: "grok-4.7-build" },
+                usage: {
+                  inputTokens: 2_000,
+                  outputTokens: 200,
+                  cacheReadTokens: 500,
+                  cacheWriteTokens: 0,
+                  totalTokens: 2_200,
+                },
+                createdAt: atPostUpgrade,
+                updatedAt: atPostUpgrade,
+                endedAt: atPostUpgrade,
+              },
+            ]),
+          );
+          // Legacy ~/.grok transcript sits alongside and remains counted.
+          const legacyDir = NodePath.join(fixture.root, "grok-home", "sessions", "proj", "leg-1");
+          await NodeFSP.mkdir(legacyDir, { recursive: true });
+          await NodeFSP.writeFile(
+            NodePath.join(legacyDir, "updates.jsonl"),
+            `${JSON.stringify({
+              timestamp: atPreUpgrade,
+              params: {
+                sessionId: "legacy-session",
+                update: {
+                  sessionUpdate: "turn_completed",
+                  prompt_id: "p-1",
+                  usage: {
+                    inputTokens: 500,
+                    outputTokens: 50,
+                    cachedReadTokens: 0,
+                    cacheCreationTokens: 0,
+                    reasoningTokens: 0,
+                    costUsdTicks: 1_000_000_000, // $0.10
+                    modelUsage: {
+                      "grok-4.7-build": {
+                        inputTokens: 500,
+                        outputTokens: 50,
+                        cachedReadTokens: 0,
+                        cacheCreationTokens: 0,
+                        reasoningTokens: 0,
+                        costUsdTicks: 1_000_000_000,
+                      },
+                    },
+                  },
+                },
+              },
+            })}\n`,
+          );
+        });
+
+        // Ledger records run-2 with server-reported cost ($0.45) — must win over runs.json's unpriced row.
+        yield* appendUsageLedgerEntry({
+          stateDir: fixture.config.stateDir,
+          provider: "grok",
+          entry: {
+            atMs: atPostUpgrade,
+            sessionId: "agent-resumed",
+            turnId: "run-2",
+            model: "grok-4.7-build",
+            totals: {
+              uncachedInputTokens: 1_500,
+              cachedInputTokens: 500,
+              cacheCreationTokens: 0,
+              outputTokens: 200,
+              reasoningTokens: 0,
+            },
+            costUsd: 0.45,
+          },
+        }).pipe(Effect.provide(NodeServices.layer));
+
+        const summary = yield* Effect.provide(
+          Effect.flatMap(UsageService, (usage) =>
+            usage.readSummary({
+              sinceDay: UsageDay.make("2026-08-07"),
+              untilDay: UsageDay.make("2026-08-07"),
+              timeZone: "UTC",
+              providers: UsageProviderKind.literals,
+            }),
+          ),
+          fixture.layer,
+        );
+
+        const grokBuckets = summary.buckets.filter((bucket) => bucket.provider === "grok");
+        const totalOutput = grokBuckets.reduce((sum, b) => sum + b.totals.outputTokens, 0);
+        const totalCost = grokBuckets.reduce((sum, b) => sum + b.costUsd, 0);
+        const grokSources = summary.sources.filter((s) => s.fingerprint.provider === "grok");
+        const totalSessions = grokSources.reduce((sum, s) => sum + s.distinctSessions, 0);
+
+        // run-1 (100) + run-2 (200, deduped!) + legacy (50) = 350 output tokens.
+        expect(totalOutput).toBe(350);
+        // Ledger $0.45 + legacy $0.10 = $0.55 (run-1 is unpriced against minimal test rate table).
+        expect(totalCost).toBeCloseTo(0.55, 6);
+        // agent-resumed counted once across ledger + runs.json, plus legacy-session = 2 total.
+        expect(totalSessions).toBe(2);
+
+        yield* Effect.promise(() => NodeFSP.rm(fixture.root, { recursive: true, force: true }));
+      }),
+  );
 });

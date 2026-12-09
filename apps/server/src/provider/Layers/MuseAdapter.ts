@@ -230,7 +230,10 @@ export interface MuseAdapterOptions {
   /** The provider's current model list, for effort validation. */
   readonly models: () => ReadonlyArray<ServerProviderModel>;
   /** Subscription usage a host reported (`usage/changed`). */
-  readonly onSubscriptionUsage: (usage: typeof MuseSubscriptionUsage.Type) => Effect.Effect<void>;
+  readonly onSubscriptionUsage: (
+    usage: typeof MuseSubscriptionUsage.Type,
+    context?: { readonly accountEmail?: string | undefined },
+  ) => Effect.Effect<void>;
   /** A host saw the account change (`account/changed`). */
   readonly onAccountChanged: Effect.Effect<void>;
   readonly nativeEventLogger?: EventNdjsonLogger | undefined;
@@ -261,6 +264,8 @@ interface HostState {
   readonly profile: MuseHostProfile;
   readonly contributorMode: boolean | undefined;
   readonly plan: boolean;
+  /** Lowercased Meta account email this host authenticated as, if verified. */
+  accountEmail: string | undefined;
   /** Closed on purpose: its exit is not a failure. */
   closing: boolean;
 }
@@ -467,7 +472,10 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
     /** Each host it started, until proven gone (confirmThreadStopped). */
     const processes = yield* makeAgentProcessLedger();
     /** Pooled standby Muse host (`muse serve` + `initialize` + `account/read`, before `session/start`). */
-    const standbyHosts = yield* makeStandbyRegistry<{ readonly host: MuseHost }>({ maxEntries: 1 });
+    const standbyHosts = yield* makeStandbyRegistry<{
+      readonly host: MuseHost;
+      readonly accountEmail: string | undefined;
+    }>({ maxEntries: 1 });
     let poolWarmedByThreadId: ThreadId | undefined;
     const isRelativeMuseBinaryPath = (binaryPath: string): boolean => {
       const trimmed = binaryPath.trim();
@@ -1693,12 +1701,25 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
         switch (method) {
           case "usage/changed": {
             const usage = decodeSubscriptionUsage(params);
-            if (Option.isSome(usage)) yield* options.onSubscriptionUsage(usage.value);
+            if (Option.isSome(usage)) {
+              yield* options.onSubscriptionUsage(usage.value, {
+                accountEmail: ctx.host?.accountEmail,
+              });
+            }
             return;
           }
-          case "account/changed":
+          case "account/changed": {
+            const currentHost = ctx.host;
+            if (currentHost) {
+              currentHost.accountEmail = undefined;
+              const updatedAccount = yield* readHostAccount(currentHost.host);
+              if (ctx.host === currentHost) {
+                currentHost.accountEmail = accountEmailFromState(updatedAccount);
+              }
+            }
             yield* options.onAccountChanged;
             return;
+          }
           case "session/listChanged":
           case "account/loginCompleted":
             return;
@@ -2013,28 +2034,43 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
         ...(ctx.managedWorktree ? [MANAGED_WORKTREE_INSTRUCTION] : []),
       ].join("\n\n");
 
-    /** Refuses an API-key credential unless the instance allows per-use billing. */
+    const accountEmailFromState = (
+      account: typeof MuseAccountState.Type | undefined,
+    ): string | undefined => {
+      if (account?.state !== "accountLogin") return undefined;
+      const trimmed = account.label?.trim();
+      return trimmed && /^[^\s@]+@[^\s@]+$/u.test(trimmed) ? trimmed.toLowerCase() : undefined;
+    };
+
+    const readHostAccount = (
+      host: MuseHost,
+    ): Effect.Effect<typeof MuseAccountState.Type | undefined> =>
+      host.initialize.experimentalApi
+        ? host.request("account/read", {}).pipe(
+            Effect.map((raw) => Option.getOrUndefined(decodeAccountState(raw))),
+            Effect.orElseSucceed(() => undefined),
+          )
+        : Effect.succeed(undefined);
+
+    /** Refuses an API-key credential unless the instance allows per-use billing, and returns the verified Meta account email if signed in. */
     const checkBilling = (host: MuseHost) =>
       Effect.gen(function* () {
-        if (options.settings.allowApiKeyBilling) return;
-        const accountState = host.initialize.experimentalApi
-          ? yield* host.request("account/read", {}).pipe(
-              Effect.map((raw) => Option.getOrUndefined(decodeAccountState(raw))?.state),
-              Effect.orElseSucceed(() => undefined),
-            )
-          : undefined;
-        const refusal = museBillingRefusal({
-          allowApiKeyBilling: options.settings.allowApiKeyBilling,
-          accountState,
-          instanceEnvironment: options.instanceEnvironment,
-        });
-        if (refusal) {
-          return yield* new ProviderAdapterValidationError({
-            provider: PROVIDER,
-            operation: "startSession",
-            issue: describeMuseBillingRefusal(refusal),
+        const account = yield* readHostAccount(host);
+        if (!options.settings.allowApiKeyBilling) {
+          const refusal = museBillingRefusal({
+            allowApiKeyBilling: options.settings.allowApiKeyBilling,
+            accountState: account?.state,
+            instanceEnvironment: options.instanceEnvironment,
           });
+          if (refusal) {
+            return yield* new ProviderAdapterValidationError({
+              provider: PROVIDER,
+              operation: "startSession",
+              issue: describeMuseBillingRefusal(refusal),
+            });
+          }
         }
+        return accountEmailFromState(account);
       });
 
     /**
@@ -2168,9 +2204,7 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
               exited: Effect.asVoid(host.exited),
             });
           }
-          if (!adopted) {
-            yield* checkBilling(host);
-          }
+          const hostAccountEmail = adopted ? adopted.value.accountEmail : yield* checkBilling(host);
           const config = mcpConfig(ctx, host.initialize.grantedCapabilities);
           const permission = profile.permissionProfile
             ? { permissionProfile: profile.permissionProfile }
@@ -2296,6 +2330,7 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
             profile,
             contributorMode,
             plan: input.plan,
+            accountEmail: hostAccountEmail,
             closing: false,
           };
           installedState = state;
@@ -3295,8 +3330,8 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
               Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
               Effect.provideService(Scope.Scope, standbyScope),
             );
-            yield* checkBilling(host);
-            return { host };
+            const accountEmail = yield* checkBilling(host);
+            return { host, accountEmail };
           }),
         );
       }).pipe(Effect.ignoreCause({ log: false }));

@@ -382,6 +382,7 @@ export const MuseReadOutputResult = Schema.Struct({
 export const MuseSubscriptionUsage = Schema.Struct({
   observedAtMs: Schema.optional(Schema.Number),
   tier: Schema.optional(Schema.String),
+  tierName: Schema.optional(Schema.String),
   window: Schema.optional(
     Schema.Struct({
       usedPercent: Schema.Number,
@@ -394,6 +395,14 @@ export const MuseSubscriptionUsage = Schema.Struct({
   ),
 });
 export type MuseSubscriptionUsage = typeof MuseSubscriptionUsage.Type;
+
+/** Experimental `usage/refresh` result (Muse 1.4.28+). */
+export const MuseUsageRefreshResult = Schema.Struct({
+  usage: Schema.optional(MuseSubscriptionUsage),
+  tierName: Schema.optional(Schema.String),
+  subscriptionActive: Schema.optional(Schema.Boolean),
+});
+export type MuseUsageRefreshResult = typeof MuseUsageRefreshResult.Type;
 
 /** Experimental `account/read` / `account/changed`. */
 export const MuseAccountState = Schema.Struct({

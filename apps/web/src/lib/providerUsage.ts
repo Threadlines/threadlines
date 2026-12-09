@@ -5,6 +5,7 @@ import type {
   ServerProviderRateLimitResetCredit,
   ServerProviderScopedUsageWindow,
   ServerProviderSpendControlLimit,
+  ServerProviderUsageCredits,
   ServerProviderUsageLimit,
   ServerProviderUsageWindow,
 } from "@threadlines/contracts";
@@ -59,6 +60,15 @@ export interface ProviderAccountUsageSpendControlPresentation {
   readonly reachedLimit: boolean;
   readonly warning: boolean;
   readonly unlimited?: boolean;
+}
+
+export interface ProviderAccountUsageBalancePresentation {
+  readonly key: string;
+  readonly label: string;
+  /** Compact readout for dense rows (Settings), e.g. "$4.99 left". */
+  readonly shortLabel: string;
+  /** Full readout for cards, popovers, and the Usage page, e.g. "$4.99 left · $0.34 used". */
+  readonly detail: string;
 }
 
 export interface ProviderAccountUsageResetCreditsPresentation {
@@ -200,11 +210,14 @@ export function providerExternalResetsLink(
 export interface ProviderAccountUsageNotice {
   readonly text: string;
   readonly signIn: boolean;
+  /** Compact label for dense rows when omitted defaults to "Usage signed out" / "Usage unavailable". */
+  readonly shortLabel?: string;
 }
 
 export interface ProviderAccountUsagePresentation {
   readonly label: string;
   readonly notice?: ProviderAccountUsageNotice;
+  readonly balances?: ReadonlyArray<ProviderAccountUsageBalancePresentation>;
   readonly spendControl?: ProviderAccountUsageSpendControlPresentation;
   readonly extraUsage?: ProviderAccountUsageSpendControlPresentation;
   readonly resetCredits?: ProviderAccountUsageResetCreditsPresentation;
@@ -688,6 +701,60 @@ function formatSpendControlPresentation(
   };
 }
 
+function formatCreditsBalancesPresentation(
+  credits: ServerProviderUsageCredits | undefined,
+  nowMs: number,
+): ReadonlyArray<ProviderAccountUsageBalancePresentation> {
+  if (!credits) return [];
+  const readingAgeDetail = formatReadingAgeDetail(credits.checkedAt, nowMs);
+  const balances: Array<ProviderAccountUsageBalancePresentation> = [];
+
+  if (credits.hasCredits && credits.unlimited) {
+    const detailParts = [
+      "Unlimited",
+      credits.used ? `${credits.used} used` : null,
+      readingAgeDetail,
+    ].filter((part): part is string => Boolean(part));
+    balances.push({
+      key: "credits",
+      label: "Credits",
+      shortLabel: "Unlimited",
+      detail: detailParts.join(" · "),
+    });
+  } else if (
+    credits.balance !== undefined &&
+    (credits.hasCredits || credits.used !== undefined || credits.balance.startsWith("$"))
+  ) {
+    const detailParts = [
+      `${credits.balance} left`,
+      credits.used ? `${credits.used} used` : null,
+      readingAgeDetail,
+    ].filter((part): part is string => Boolean(part));
+    balances.push({
+      key: "credits",
+      label: "Credits",
+      shortLabel: `${credits.balance} left`,
+      detail: detailParts.join(" · "),
+    });
+  }
+
+  if (credits.tokenPassBalance !== undefined) {
+    const detailParts = [
+      `${credits.tokenPassBalance} left`,
+      formatResetDetail(credits.tokenPassResetsAt, nowMs),
+      readingAgeDetail,
+    ].filter((part): part is string => Boolean(part));
+    balances.push({
+      key: "token-pass",
+      label: "Token Pass",
+      shortLabel: `${credits.tokenPassBalance} left`,
+      detail: detailParts.join(" · "),
+    });
+  }
+
+  return balances;
+}
+
 function formatResetCreditsPresentation(
   usage: ServerProviderAccountUsage,
   nowMs: number,
@@ -901,6 +968,7 @@ export function deriveProviderAccountUsagePresentation(
         ]
       : []),
   ];
+  const spendControlLabel = limit.individualLimit?.label ?? "Monthly";
   const clearedSpendControl = isSpendControlClearedByNewerFalse(limit);
   const spendControlReachedLimit = limit.individualLimit
     ? hasReachedSpendControlLimit(limit.individualLimit, limit)
@@ -909,7 +977,7 @@ export function deriveProviderAccountUsagePresentation(
     ...windowInputs
       .filter((input) => hasReachedUsageWindow(input.window))
       .map((input) => input.label),
-    ...(spendControlReachedLimit ? ["Monthly"] : []),
+    ...(spendControlReachedLimit ? [spendControlLabel] : []),
   ];
   const useProviderLevelLimitFallback =
     (reachedLimit || limit.spendControlReached === true) && reachedLimitLabels.length === 0;
@@ -929,18 +997,19 @@ export function deriveProviderAccountUsagePresentation(
       formatScopedUsageWindowPresentation(scopedWindow, index, nowMs),
     ),
   ];
+  const balances = formatCreditsBalancesPresentation(limit.credits, nowMs);
   const spendControl = limit.individualLimit
     ? formatSpendControlPresentation(
         limit.individualLimit,
         useProviderLevelLimitFallback || spendControlReachedLimit,
         spendControlReachedLimit ? [] : reachedLimitLabels,
         nowMs,
-        "Monthly",
+        spendControlLabel,
         clearedSpendControl,
       )
     : limit.spendControlReached === true
       ? {
-          label: "Monthly",
+          label: spendControlLabel,
           detail: "limit reached",
           usedPercent: 100,
           remainingPercent: 0,
@@ -954,16 +1023,24 @@ export function deriveProviderAccountUsagePresentation(
         limit.extraUsage.reached === true,
         [],
         nowMs,
-        "Extra usage",
+        limit.extraUsage.label ?? "Extra usage",
       )
     : undefined;
-  if (windows.length === 0 && !spendControl && !extraUsage && !resetCredits && !tokenUsage) {
+  if (
+    windows.length === 0 &&
+    balances.length === 0 &&
+    !spendControl &&
+    !extraUsage &&
+    !resetCredits &&
+    !tokenUsage
+  ) {
     return null;
   }
   const externalResets = providerExternalResetsLink(usage);
 
   return {
     label: limit.limitName ?? PROVIDER_USAGE_SOURCE_LABELS[usage.source],
+    ...(balances.length > 0 ? { balances } : {}),
     ...(spendControl ? { spendControl } : {}),
     ...(extraUsage ? { extraUsage } : {}),
     ...(resetCredits ? { resetCredits } : {}),
@@ -984,9 +1061,14 @@ function hasStaleUsageReading(
 ): boolean {
   const limit = usage ? selectProviderUsageLimit(usage) : null;
   if (!limit) return false;
-  return [limit.primary, limit.secondary, limit.extraUsage, ...(limit.scoped ?? [])].some(
-    (window) => window !== undefined && isUsageReadingStale(window.checkedAt, nowMs),
-  );
+  return [
+    limit.primary,
+    limit.secondary,
+    limit.individualLimit,
+    limit.extraUsage,
+    limit.credits,
+    ...(limit.scoped ?? []),
+  ].some((window) => window !== undefined && isUsageReadingStale(window.checkedAt, nowMs));
 }
 
 /**
@@ -1050,7 +1132,13 @@ function deriveReportedUsageNotice(
   const usage = provider.auth.capabilities?.usage;
   if (usage?.status !== "unavailable" || usage.detail === undefined) return undefined;
   if (usage.reason === "unreachable" && hasNumbers && !hasStaleReading) return undefined;
-  return { signIn: false, text: usage.detail };
+  const shortLabel =
+    provider.driver === "muse" && usage.reason === undefined ? "No usage yet" : undefined;
+  return {
+    signIn: false,
+    text: usage.detail,
+    ...(shortLabel ? { shortLabel } : {}),
+  };
 }
 
 /** What a usage surface is titled when the provider has a notice and no reading. */
@@ -1058,6 +1146,10 @@ function providerUsageLabel(provider: ProviderAccountUsagePresentationProvider):
   switch (provider.driver) {
     case "claudeAgent":
       return PROVIDER_USAGE_SOURCE_LABELS["claude-oauth-usage"];
+    case "muse":
+      return PROVIDER_USAGE_SOURCE_LABELS["muse-subscription-usage"];
+    case "fx":
+      return "AI Gateway";
     case "antigravity":
       return "Antigravity usage";
     default:
@@ -1083,6 +1175,7 @@ export function deriveProviderAccountUsagePresentationForProvider(
   const hasNumbers =
     presentation !== null &&
     (presentation.windows.length > 0 ||
+      (presentation.balances?.length ?? 0) > 0 ||
       presentation.spendControl !== undefined ||
       presentation.extraUsage !== undefined);
   const hasStaleReading = hasStaleUsageReading(provider.accountUsage, nowMs);

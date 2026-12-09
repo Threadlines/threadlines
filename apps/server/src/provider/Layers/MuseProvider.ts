@@ -40,13 +40,14 @@ import {
   MINIMUM_MUSE_VERSION,
   parseMuseVersion,
 } from "../muse/MuseBinary.ts";
-import { startMuseHost } from "../muse/MuseHost.ts";
+import { startMuseHost, type MuseHost, type MuseHostError } from "../muse/MuseHost.ts";
 import { museBillingRefusal, museHostProfile } from "../muse/MuseLaunch.ts";
 import {
   MuseAccountState,
   type MuseModelCatalogEntry,
   MuseModelList,
   MuseSubscriptionUsage,
+  MuseUsageRefreshResult,
 } from "../muse/MuseProtocol.ts";
 import { MANAGED_GOAL_CAPABILITIES_WITH_BUDGET } from "../ManagedThreadGoals.ts";
 import {
@@ -164,14 +165,35 @@ export function museCatalogModels(
   });
 }
 
+function nonEmptyTrimmed(value: string | undefined): string | undefined {
+  const trimmed = value?.trim();
+  return trimmed && trimmed.length > 0 ? trimmed : undefined;
+}
+
 /** The plan's 5-hour window and weekly block as Threadlines usage limits. */
 export function museAccountUsage(
   usage: typeof MuseSubscriptionUsage.Type,
   checkedAt: string,
+  options?: { readonly tierName?: string | undefined },
 ): ServerProviderAccountUsage | undefined {
   const window = usage.window;
   const weekly = usage.weekly;
   if (!window && !weekly) return undefined;
+  const checkedAtMs = Date.parse(checkedAt);
+  const effectiveObservedIso =
+    typeof usage.observedAtMs === "number" &&
+    Number.isFinite(usage.observedAtMs) &&
+    usage.observedAtMs > 0
+      ? new Date(
+          Number.isFinite(checkedAtMs)
+            ? Math.min(usage.observedAtMs, checkedAtMs)
+            : usage.observedAtMs,
+        ).toISOString()
+      : checkedAt;
+  const planType =
+    nonEmptyTrimmed(options?.tierName) ??
+    nonEmptyTrimmed(usage.tierName) ??
+    (usage.tier && !/^\d+$/u.test(usage.tier.trim()) ? usage.tier.trim() : undefined);
   const toWindow = (input: {
     readonly usedPercent: number;
     readonly resetsAtMs?: number | undefined;
@@ -185,19 +207,18 @@ export function museAccountUsage(
       ...(input.windowDurationMins
         ? { windowDurationMins: Math.round(input.windowDurationMins) }
         : {}),
-      checkedAt,
+      checkedAt: effectiveObservedIso,
     };
   };
   return {
     source: "muse-subscription-usage",
-    checkedAt,
+    checkedAt: effectiveObservedIso,
     primaryLimitId: "muse",
     limits: [
       {
         limitId: "muse",
         limitName: "Muse Code",
-        // Muse 1.4.9 sends an internal number as the tier, not a plan name.
-        ...(usage.tier && !/^\d+$/u.test(usage.tier) ? { planType: usage.tier } : {}),
+        ...(planType ? { planType } : {}),
         ...(window ? { primary: toWindow(window) } : {}),
         ...(weekly ? { secondary: toWindow({ ...weekly, windowDurationMins: 7 * 24 * 60 }) } : {}),
       },
@@ -205,18 +226,43 @@ export function museAccountUsage(
   };
 }
 
+export type MuseAuthUsageCapability = NonNullable<
+  NonNullable<ServerProviderAuth["capabilities"]>["usage"]
+>;
+
 /**
  * What Settings shows for Muse's sign-in. Muse names a Meta account by its
  * email: that goes in `email`, which Settings hides until clicked as it does
- * every agent's, and the label says what kind of account it is.
+ * every agent's, and the label says what kind of account (or plan tier) it is.
  */
-export function museAuth(account: typeof MuseAccountState.Type | undefined): ServerProviderAuth {
+export function museAuth(
+  account: typeof MuseAccountState.Type | undefined,
+  options?: {
+    readonly tierName?: string | undefined;
+    readonly usageCapability?: MuseAuthUsageCapability | undefined;
+  },
+): ServerProviderAuth {
+  const tierName = nonEmptyTrimmed(options?.tierName);
+  const capabilities = options?.usageCapability
+    ? { capabilities: { usage: options.usageCapability } }
+    : {};
   switch (account?.state) {
     case "accountLogin": {
       const name = account.label?.trim();
       return name && /^[^\s@]+@[^\s@]+$/u.test(name)
-        ? { status: "authenticated", type: "metaAccount", label: "Meta account", email: name }
-        : { status: "authenticated", type: "metaAccount", label: name || "Meta account" };
+        ? {
+            status: "authenticated",
+            type: "metaAccount",
+            label: tierName ?? "Meta account",
+            email: name,
+            ...capabilities,
+          }
+        : {
+            status: "authenticated",
+            type: "metaAccount",
+            label: tierName ?? (name || "Meta account"),
+            ...capabilities,
+          };
     }
     case "apiKey":
     case "envKey":
@@ -282,6 +328,10 @@ export interface MuseProbeFacts {
   /** The host reported it can enforce the shell sandbox. */
   readonly sandboxAvailable: boolean | undefined;
   readonly models: ReadonlyArray<ServerProviderModel>;
+  readonly tierName?: string | undefined;
+  readonly subscriptionActive?: boolean | undefined;
+  readonly authoritativeRefresh?: boolean | undefined;
+  readonly usageObservedAtMs?: number | undefined;
 }
 
 const decodeModelList = Schema.decodeUnknownOption(MuseModelList);
@@ -289,6 +339,106 @@ const decodeAccount = Schema.decodeUnknownOption(MuseAccountState);
 const decodeUsage = Schema.decodeUnknownOption(
   Schema.Struct({ usage: Schema.optional(MuseSubscriptionUsage) }),
 );
+const decodeUsageRefresh = Schema.decodeUnknownOption(MuseUsageRefreshResult);
+
+export interface MuseHostUsageReadResult {
+  readonly usage?: typeof MuseSubscriptionUsage.Type | undefined;
+  readonly tierName?: string | undefined;
+  readonly subscriptionActive?: boolean | undefined;
+  readonly authoritativeRefresh?: boolean | undefined;
+  readonly refreshErrorKind?: "rate_limited" | "transient" | undefined;
+}
+
+function classifyMuseUsageRefreshError(
+  error: MuseHostError,
+): "rate_limited" | "transient" | undefined {
+  if (error.kind === "usageRefreshRateLimited" || error.code === -32080) {
+    return "rate_limited";
+  }
+  if (error.kind === "usageRefreshFailed" || error.code === -32082) {
+    return "transient";
+  }
+  return undefined;
+}
+
+/**
+ * Fetches subscription usage from a Muse host. On experimental hosts signed in
+ * with a Meta account (Muse 1.4.28+), prefers `usage/refresh` so Threadlines
+ * gets live allowance data, `tierName`, and `subscriptionActive` without running
+ * a model turn; gracefully falls back to `usage/read` on older hosts, rate
+ * limits (`-32080`), or transient mint errors (`-32082`).
+ */
+export const readMuseHostSubscriptionUsage = (
+  host: Pick<MuseHost, "initialize" | "request">,
+  account: typeof MuseAccountState.Type | undefined,
+): Effect.Effect<MuseHostUsageReadResult> =>
+  Effect.gen(function* () {
+    const readCached = () =>
+      host.request("usage/read", {}).pipe(
+        Effect.map((raw) => Option.getOrUndefined(decodeUsage(raw))?.usage),
+        Effect.orElseSucceed(() => undefined),
+      );
+
+    if (host.initialize.experimentalApi && account?.state === "accountLogin") {
+      const refreshed = yield* host
+        .request("usage/refresh", {}, { timeout: Duration.seconds(10) })
+        .pipe(Effect.result);
+      if (refreshed._tag === "Success") {
+        const decoded = Option.getOrUndefined(decodeUsageRefresh(refreshed.success));
+        if (decoded) {
+          return {
+            authoritativeRefresh: true,
+            ...(decoded.usage ? { usage: decoded.usage } : {}),
+            ...(nonEmptyTrimmed(decoded.tierName)
+              ? { tierName: nonEmptyTrimmed(decoded.tierName) }
+              : {}),
+            ...(decoded.subscriptionActive !== undefined
+              ? { subscriptionActive: decoded.subscriptionActive }
+              : {}),
+          };
+        }
+      } else {
+        const refreshErrorKind = classifyMuseUsageRefreshError(refreshed.failure);
+        const cachedUsage = yield* readCached();
+        return {
+          ...(cachedUsage ? { usage: cachedUsage } : {}),
+          ...(refreshErrorKind ? { refreshErrorKind } : {}),
+        };
+      }
+    }
+
+    const cachedUsage = yield* readCached();
+    return cachedUsage ? { usage: cachedUsage } : {};
+  });
+
+export function museAuthUsageCapability(input: {
+  readonly accountUsage: ServerProviderAccountUsage | undefined;
+  readonly subscriptionActive: boolean | undefined;
+  readonly refreshErrorKind: "rate_limited" | "transient" | undefined;
+}): MuseAuthUsageCapability | undefined {
+  if (input.accountUsage !== undefined) return undefined;
+  if (input.subscriptionActive === true) {
+    return {
+      status: "unavailable",
+      detail: "No usage recorded yet in this window.",
+    };
+  }
+  if (input.refreshErrorKind === "rate_limited") {
+    return {
+      status: "unavailable",
+      reason: "rate_limited",
+      detail: "Muse Code is limiting usage checks. Trying again soon.",
+    };
+  }
+  if (input.refreshErrorKind === "transient") {
+    return {
+      status: "unavailable",
+      reason: "unreachable",
+      detail: "Couldn't check Muse Code usage just now. Trying again soon.",
+    };
+  }
+  return undefined;
+}
 
 export const checkMuseProviderStatus = (input: {
   readonly settings: MuseSettings;
@@ -304,15 +454,18 @@ export const checkMuseProviderStatus = (input: {
   Effect.gen(function* () {
     const { settings } = input;
     if (!settings.enabled) return yield* makePendingMuseProvider(settings, input.environment);
-    const checkedAt = DateTime.formatIso(yield* DateTime.now);
     const failed = (
       probe: Omit<ProviderProbeResult, "auth" | "status"> & { readonly message: string },
     ) =>
-      snapshot({
-        settings,
-        checkedAt,
-        probe: { ...probe, status: "error", auth: { status: "unknown" } },
-      });
+      DateTime.now.pipe(
+        Effect.map((now) =>
+          snapshot({
+            settings,
+            checkedAt: DateTime.formatIso(now),
+            probe: { ...probe, status: "error", auth: { status: "unknown" } },
+          }),
+        ),
+      );
 
     const plan = planCliSpawn(input.binaryPath, ["--version"], input.environment);
     const versionResult = yield* spawnAndCollect(
@@ -325,7 +478,7 @@ export const checkMuseProviderStatus = (input: {
     ).pipe(Effect.timeoutOption(Duration.millis(DEFAULT_TIMEOUT_MS * 3)), Effect.result);
     if (versionResult._tag === "Failure") {
       const missing = isCommandMissingCause(versionResult.failure);
-      return failed({
+      return yield* failed({
         installed: !missing,
         version: null,
         message: missing
@@ -334,7 +487,7 @@ export const checkMuseProviderStatus = (input: {
       });
     }
     if (Option.isNone(versionResult.success)) {
-      return failed({
+      return yield* failed({
         installed: true,
         version: null,
         message: "Muse Code did not answer `muse --version` in time.",
@@ -346,7 +499,7 @@ export const checkMuseProviderStatus = (input: {
       // The exit code decides: a crash's stack trace can end in a line that
       // reads like a version (`Node.js v22.23.4`).
       const startFailure = cliStartFailureFrom(output);
-      return failed({
+      return yield* failed({
         installed: true,
         version: startFailure ? null : version,
         ...(startFailure ? { runnable: false as const } : {}),
@@ -356,7 +509,7 @@ export const checkMuseProviderStatus = (input: {
       });
     }
     if (!isSupportedMuseVersion(version)) {
-      return failed({
+      return yield* failed({
         installed: true,
         version,
         message: `Muse Code ${version} is too old. Update to ${MINIMUM_MUSE_VERSION} or newer.`,
@@ -379,7 +532,7 @@ export const checkMuseProviderStatus = (input: {
           experimentalApi: true,
           startupTimeout: Duration.seconds(12),
         });
-        const [models, account, usage] = yield* Effect.all(
+        const [models, account] = yield* Effect.all(
           [
             host.request("model/list", {}).pipe(
               Effect.map((raw) => Option.getOrUndefined(decodeModelList(raw))),
@@ -391,13 +544,10 @@ export const checkMuseProviderStatus = (input: {
                   Effect.orElseSucceed(() => undefined),
                 )
               : Effect.succeed(undefined),
-            host.request("usage/read", {}).pipe(
-              Effect.map((raw) => Option.getOrUndefined(decodeUsage(raw))?.usage),
-              Effect.orElseSucceed(() => undefined),
-            ),
           ],
           { concurrency: "unbounded" },
         );
+        const usageResult = yield* readMuseHostSubscriptionUsage(host, account);
         return {
           sandboxAvailable:
             host.initialize.sandboxAvailability === undefined
@@ -405,21 +555,45 @@ export const checkMuseProviderStatus = (input: {
               : host.initialize.sandboxAvailability === "available",
           models,
           account,
-          usage,
+          usageResult,
         };
       }),
     ).pipe(Effect.result);
     if (facts._tag === "Failure") {
-      return failed({ installed: true, version, message: facts.failure.detail });
+      return yield* failed({ installed: true, version, message: facts.failure.detail });
     }
+    // Capture checkedAt after the host probe completes so usage observed during
+    // the probe is never clamped backward to the probe start time.
+    const checkedAt = DateTime.formatIso(yield* DateTime.now);
     const catalog = museCatalogModels(facts.success.models?.models ?? []);
+    const { usageResult } = facts.success;
+    const tierName = usageResult.tierName ?? nonEmptyTrimmed(usageResult.usage?.tierName);
     if (input.onFacts) {
-      yield* input.onFacts({ sandboxAvailable: facts.success.sandboxAvailable, models: catalog });
+      yield* input.onFacts({
+        sandboxAvailable: facts.success.sandboxAvailable,
+        models: catalog,
+        ...(tierName ? { tierName } : {}),
+        ...(usageResult.subscriptionActive !== undefined
+          ? { subscriptionActive: usageResult.subscriptionActive }
+          : {}),
+        ...(usageResult.authoritativeRefresh === true ? { authoritativeRefresh: true } : {}),
+        ...(usageResult.usage?.observedAtMs !== undefined
+          ? { usageObservedAtMs: usageResult.usage.observedAtMs }
+          : {}),
+      });
     }
-    const auth = museAuth(facts.success.account);
-    const accountUsage = facts.success.usage
-      ? museAccountUsage(facts.success.usage, checkedAt)
+    const accountUsage = usageResult.usage
+      ? museAccountUsage(usageResult.usage, checkedAt, { tierName })
       : undefined;
+    const usageCapability = museAuthUsageCapability({
+      accountUsage,
+      subscriptionActive: usageResult.subscriptionActive,
+      refreshErrorKind: usageResult.refreshErrorKind,
+    });
+    const auth = museAuth(facts.success.account, {
+      ...(tierName ? { tierName } : {}),
+      ...(usageCapability ? { usageCapability } : {}),
+    });
     // The same gate chats use: a sign-in it cannot read stops Muse too.
     const refusal = museBillingRefusal({
       allowApiKeyBilling: settings.allowApiKeyBilling,

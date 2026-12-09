@@ -222,6 +222,7 @@ export function ContextWindowMeter(props: {
   const accountUsage =
     props.accountUsage &&
     (props.accountUsage.windows.length > 0 ||
+      (props.accountUsage.balances?.length ?? 0) > 0 ||
       props.accountUsage.notice ||
       props.accountUsage.spendControl ||
       props.accountUsage.extraUsage ||
@@ -681,6 +682,18 @@ export function ContextWindowMeter(props: {
                   </button>
                 </div>
               ) : null}
+              {(accountUsage.balances ?? []).map((balance) => (
+                <AccountUsageBar
+                  key={balance.key}
+                  usageLabel={accountUsage.label}
+                  rowLabel={balance.label}
+                  detail={balance.detail}
+                  usedPercent={0}
+                  warning={false}
+                  unlimited={true}
+                  onOpen={openUsage}
+                />
+              ))}
               {accountUsage.spendControl ? (
                 <AccountUsageBar
                   usageLabel={accountUsage.label}

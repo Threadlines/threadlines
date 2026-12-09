@@ -25,12 +25,15 @@ import {
   mightCarryUsage,
   parseClaudeLine,
   parseCodexLine,
+  parseCursorSdkRunsDocument,
   parseGrokLine,
   parseMuseLine,
   parsePiLine,
   piSessionIdFromFileName,
   type UsageRecord,
 } from "./usageTranscripts.ts";
+
+export type UsageFileFormat = "transcript" | "ledger" | "cursorRuns";
 
 export interface TranscriptFile {
   readonly path: string;
@@ -118,6 +121,58 @@ export async function listTranscriptFiles(
 }
 
 /**
+ * Lists `@cursor/sdk` per-agent `runs.json` files under
+ * `<stateDir>/provider-sessions/cursor/<instanceId>/<agentId>/runs.json` last
+ * modified at or after `sinceMs`. Walks only those two fixed levels so
+ * per-agent checkpoint `blobs/` directories are never traversed.
+ */
+export async function listCursorSdkRunFiles(
+  root: string,
+  sinceMs: number,
+): Promise<readonly TranscriptFile[]> {
+  let instanceDirs;
+  try {
+    instanceDirs = await NodeFSP.readdir(root, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+
+  const candidateFiles: string[] = [];
+  await runWithConcurrency(
+    instanceDirs.filter((entry) => entry.isDirectory() && !entry.name.startsWith(".")),
+    STAT_CONCURRENCY,
+    async (instanceEntry) => {
+      const instanceDir = NodePath.join(root, instanceEntry.name);
+      let agentDirs;
+      try {
+        agentDirs = await NodeFSP.readdir(instanceDir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const agentEntry of agentDirs) {
+        if (!agentEntry.isDirectory() || agentEntry.name.startsWith(".")) continue;
+        candidateFiles.push(NodePath.join(instanceDir, agentEntry.name, "runs.json"));
+      }
+    },
+  );
+
+  const found: TranscriptFile[] = [];
+  await runWithConcurrency(candidateFiles, STAT_CONCURRENCY, async (runsFile) => {
+    try {
+      const stats = await NodeFSP.stat(runsFile);
+      if (stats.isFile() && stats.mtimeMs >= sinceMs) {
+        found.push({ path: runsFile, size: stats.size, mtimeMs: stats.mtimeMs, ino: stats.ino });
+      }
+    } catch {
+      // Missing runs.json (unused agent) or removed mid-walk.
+    }
+  });
+
+  found.sort((left, right) => left.path.localeCompare(right.path));
+  return found;
+}
+
+/**
  * Filesystem identity of a directory, as `device:inode`.
  *
  * Used to tell "two servers reading the same transcript directory" apart from
@@ -152,11 +207,22 @@ export async function readTranscriptRecords(
   filePath: string,
   provider: UsageProviderKind,
   mtimeMs: number,
+  format?: UsageFileFormat,
 ): Promise<readonly UsageRecord[] | null> {
+  if (format === "cursorRuns") {
+    try {
+      const raw = await NodeFSP.readFile(filePath, "utf8");
+      return parseCursorSdkRunsDocument(raw);
+    } catch {
+      return null;
+    }
+  }
+
   const records: UsageRecord[] = [];
   const codexState = initialCodexScanState();
   const museState = initialMuseScanState();
   const piSessionId = provider === "pi" ? piSessionIdFromFileName(NodePath.basename(filePath)) : "";
+  const readAsLedger = format === "ledger";
 
   try {
     const lines = NodeReadline.createInterface({
@@ -165,6 +231,14 @@ export async function readTranscriptRecords(
     });
 
     for await (const line of lines) {
+      if (readAsLedger) {
+        if (isUsageLedgerProvider(provider)) {
+          const record = parseUsageLedgerLine(line, provider);
+          if (record !== null) records.push(record);
+        }
+        continue;
+      }
+
       if (provider === "codex") {
         if (
           !mightCarryUsage(line, provider) &&

@@ -697,3 +697,95 @@ export function parseMuseLine(
     dedupeKey: id,
   };
 }
+
+/* -------------------------------------------------------------------------- */
+/* Grok Build (@cursor/sdk local agent store)                                 */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Converts a `@cursor/sdk` `TokenUsage` snapshot into Threadlines' disjoint
+ * token buckets. `@cursor/sdk` defines `totalTokens = inputTokens + outputTokens`
+ * (inclusive of cached input) and `reasoningTokens` as a subset of `outputTokens`.
+ */
+export function cursorSdkTokenUsageToTotals(raw: {
+  readonly inputTokens?: unknown;
+  readonly outputTokens?: unknown;
+  readonly cacheReadTokens?: unknown;
+  readonly cacheWriteTokens?: unknown;
+  readonly reasoningTokens?: unknown;
+}): UsageTokenTotals {
+  const inputTokens = int(raw.inputTokens);
+  const cachedInputTokens = int(raw.cacheReadTokens);
+  const cacheCreationTokens = int(raw.cacheWriteTokens);
+  const outputTokens = int(raw.outputTokens);
+  return {
+    uncachedInputTokens: Math.max(0, inputTokens - cachedInputTokens - cacheCreationTokens),
+    cachedInputTokens,
+    cacheCreationTokens,
+    outputTokens,
+    reasoningTokens: Math.min(outputTokens, int(raw.reasoningTokens)),
+  };
+}
+
+/**
+ * Parses a `@cursor/sdk` per-agent `runs.json` array (`LocalAgentRunDocument[]`)
+ * stored under `<stateDir>/provider-sessions/cursor/<instanceId>/<agentId>/runs.json`.
+ *
+ * Uses the same `${agentId}:${runId}` `dedupeKey` as `usageLedger` so runs
+ * already recorded in `usage-ledger/grok` (with server-reported cost) take
+ * precedence while historical pre-ledger runs remain counted.
+ */
+export function parseCursorSdkRunsDocument(raw: string): readonly UsageRecord[] {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(parsed)) return [];
+
+  const records: UsageRecord[] = [];
+  for (const item of parsed) {
+    if (typeof item !== "object" || item === null) continue;
+    const run = item as Record<string, unknown>;
+    const usage = run["usage"];
+    if (typeof usage !== "object" || usage === null) continue;
+    const totals = cursorSdkTokenUsageToTotals(usage as Record<string, unknown>);
+    if (totalTokens(totals) === 0) continue;
+
+    const endedAt = run["endedAt"];
+    const updatedAt = run["updatedAt"];
+    const createdAt = run["createdAt"];
+    const timestampMs =
+      typeof endedAt === "number" && Number.isFinite(endedAt) && endedAt > 0
+        ? endedAt
+        : typeof updatedAt === "number" && Number.isFinite(updatedAt) && updatedAt > 0
+          ? updatedAt
+          : typeof createdAt === "number" && Number.isFinite(createdAt) && createdAt > 0
+            ? createdAt
+            : null;
+    if (timestampMs === null) continue;
+
+    const agentId = typeof run["agentId"] === "string" ? run["agentId"].trim() : "";
+    const runId = typeof run["runId"] === "string" ? run["runId"].trim() : "";
+    const modelObj = run["model"];
+    const modelId =
+      typeof modelObj === "object" && modelObj !== null
+        ? (modelObj as Record<string, unknown>)["id"]
+        : undefined;
+    const model =
+      typeof modelId === "string" && modelId.trim().length > 0 ? modelId.trim() : "default";
+
+    records.push({
+      provider: "grok",
+      timestampMs,
+      model,
+      sessionId: agentId,
+      totals,
+      cacheCreation1hTokens: 0,
+      reportedCostUsd: null,
+      dedupeKey: agentId && runId ? `${agentId}:${runId}` : null,
+    });
+  }
+  return records;
+}
