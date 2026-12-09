@@ -231,6 +231,7 @@ interface CreateManagerOptions {
     ports: ReadonlyArray<number>,
   ) => Effect.Effect<ReadonlyArray<ListeningPortRow>, Error>;
   freshProcessRowsReader?: () => Effect.Effect<ReadonlyArray<ProcessRow>, Error>;
+  processCwdsReader?: (pids: ReadonlyArray<number>) => Effect.Effect<ReadonlyMap<number, string>>;
 }
 
 // Fake pids must never reach the real process table — the default control
@@ -289,6 +290,7 @@ const createManager = (
         // Fake pids must never reach the real port or process tables either.
         listeningPortReader: options.listeningPortReader ?? (() => Effect.succeed([])),
         freshProcessRowsReader: options.freshProcessRowsReader ?? (() => Effect.succeed([])),
+        processCwdsReader: options.processCwdsReader ?? (() => Effect.succeed(new Map())),
         serverPid: 100,
         ...(options.maxRetainedInactiveSessions !== undefined
           ? { maxRetainedInactiveSessions: options.maxRetainedInactiveSessions }
@@ -2782,6 +2784,538 @@ it.layer(NodeServices.layer, { excludeTestServices: true })("TerminalManager", (
       );
       expect(chosen).toBe("terminal-new");
     }),
+  );
+
+  it.effect(
+    "puts commands directly into an idle open terminal even after earlier commands or prompt helpers",
+    () =>
+      Effect.gen(function* () {
+        const foregroundPids = new Set<number>();
+        const { manager, ptyAdapter } = yield* createManager(50, {
+          platform: "darwin",
+          shellResolver: () => "/bin/zsh",
+          subprocessChecker: () => Effect.succeed(false),
+          subprocessPollIntervalMs: 5_000,
+          processTree: {
+            ...noopProcessTree,
+            // Prompt helper daemon on the same TTY should not stop live insert reuse.
+            listTerminalProcesses: () => [4321],
+          },
+          freshProcessRowsReader: () =>
+            Effect.sync(() =>
+              [...foregroundPids].map((pid) => ({
+                ...processRow(pid, 1, "/bin/zsh"),
+                status: "Ss+",
+              })),
+            ),
+        });
+        const updates = yield* collectRunUpdates(manager);
+        yield* manager.open(openInput());
+        const shell = ptyAdapter.processes[0]!;
+        foregroundPids.add(shell.pid);
+        yield* showPrompt(manager, shell);
+
+        // User runs a fast command in Terminal 1; polling is still armed after it ends.
+        yield* manager.write({
+          threadId: "thread-1",
+          terminalId: DEFAULT_TERMINAL_ID,
+          data: "ls\r",
+        });
+        shell.emitData("ls\u001b[?2004l\r\nold-file.txt\r\n% \u001b[?2004h");
+        yield* waitFor(
+          Effect.map(manager.open(openInput()), (snapshot) =>
+            snapshot.history.includes("old-file.txt"),
+          ),
+        );
+
+        const first = yield* manager.startCommandRun(
+          commandRunInput({
+            runId: "run-1",
+            mode: "insert",
+            command: "git push -u origin feat",
+            terminalId: "terminal-2",
+            reuseTerminalIds: [DEFAULT_TERMINAL_ID],
+          }),
+        );
+        expect(first).toBe(DEFAULT_TERMINAL_ID);
+        expect(ptyAdapter.spawnInputs).toHaveLength(1);
+        expect(shell.killed).toBe(false);
+        expect(shell.writes.at(-1)).toBe("\u001b[200~git push -u origin feat\u001b[201~");
+        yield* waitFor(
+          Ref.get(updates).pipe(
+            Effect.map((list) => list.some((u) => u.runId === "run-1" && u.type === "waiting")),
+          ),
+        );
+
+        // User submits the inserted command; only output from the insert on goes back.
+        yield* manager.write({ threadId: "thread-1", terminalId: DEFAULT_TERMINAL_ID, data: "\r" });
+        shell.emitData("git push -u origin feat\u001b[?2004l\r\npushed ok\r\n% \u001b[?2004h");
+        yield* runFinished(updates, "run-1");
+        const finished = (yield* Ref.get(updates)).find(
+          (u) => u.runId === "run-1" && u.type === "finished",
+        );
+        expect(finished).toMatchObject({
+          type: "finished",
+          exitCode: null,
+          output: expect.stringContaining("pushed ok"),
+        });
+        if (finished?.type === "finished") {
+          expect(finished.output).not.toContain("old-file.txt");
+        }
+
+        // A second Put in terminal immediately reuses Terminal 1 again.
+        const second = yield* manager.startCommandRun(
+          commandRunInput({
+            runId: "run-2",
+            mode: "insert",
+            command: "gh pr create",
+            terminalId: "terminal-3",
+            reuseTerminalIds: [DEFAULT_TERMINAL_ID],
+          }),
+        );
+        expect(second).toBe(DEFAULT_TERMINAL_ID);
+        expect(ptyAdapter.spawnInputs).toHaveLength(1);
+        expect(shell.writes.at(-1)).toBe("\u001b[200~gh pr create\u001b[201~");
+      }),
+  );
+
+  it.effect(
+    "skips busy, REPL, draft, wrong-folder, and waiting tabs for Put in terminal and picks the first idle one",
+    () =>
+      Effect.gen(function* () {
+        let replPid = 0;
+        let idlePid = 0;
+        const { manager, ptyAdapter, baseDir } = yield* createManager(50, {
+          platform: "darwin",
+          shellResolver: () => "/bin/zsh",
+          subprocessChecker: () => Effect.succeed(false),
+          subprocessPollIntervalMs: 5_000,
+          freshProcessRowsReader: () =>
+            Effect.sync(() => [
+              // REPL child holds foreground, so shell lacks '+'.
+              { ...processRow(replPid, 1, "/bin/zsh"), status: "Ss" },
+              { ...processRow(idlePid, 1, "/bin/zsh"), status: "Ss+" },
+            ]),
+        });
+
+        // 1. Active builtin (lineEditorActive === false).
+        yield* manager.open(openInput({ terminalId: "active" }));
+        const activePty = ptyAdapter.processes[0]!;
+        yield* showPrompt(manager, activePty, openInput({ terminalId: "active" }));
+        yield* manager.write({ threadId: "thread-1", terminalId: "active", data: "read x\r" });
+        activePty.emitData("read x\u001b[?2004l\r\n");
+        yield* waitFor(
+          Effect.map(manager.open(openInput({ terminalId: "active" })), (snap) =>
+            snap.history.includes("read x"),
+          ),
+        );
+
+        // 2. Foreground REPL that turned bracketed paste on.
+        yield* manager.open(openInput({ terminalId: "repl" }));
+        const replPty = ptyAdapter.processes[1]!;
+        replPid = replPty.pid;
+        yield* showPrompt(manager, replPty, openInput({ terminalId: "repl" }));
+        replPty.emitData(">>> \u001b[?2004h");
+        yield* waitFor(
+          Effect.map(manager.open(openInput({ terminalId: "repl" })), (snap) =>
+            snap.history.includes(">>> "),
+          ),
+        );
+
+        // 3. Idle at prompt with partial draft typed.
+        yield* manager.open(openInput({ terminalId: "draft" }));
+        const draftPty = ptyAdapter.processes[2]!;
+        yield* showPrompt(manager, draftPty, openInput({ terminalId: "draft" }));
+        yield* manager.write({ threadId: "thread-1", terminalId: "draft", data: "git com" });
+
+        // 4. Idle at prompt in another folder (typed in, so not restartable either).
+        yield* manager.open(openInput({ terminalId: "other-cwd", cwd: baseDir }));
+        const otherCwdPty = ptyAdapter.processes[3]!;
+        yield* showPrompt(
+          manager,
+          otherCwdPty,
+          openInput({ terminalId: "other-cwd", cwd: baseDir }),
+        );
+        yield* manager.write({ threadId: "thread-1", terminalId: "other-cwd", data: "pwd\r" });
+        otherCwdPty.emitData("pwd\u001b[?2004l\r\n/tmp\r\n% \u001b[?2004h");
+        yield* waitFor(
+          Effect.map(manager.open(openInput({ terminalId: "other-cwd", cwd: baseDir })), (snap) =>
+            snap.history.includes("/tmp"),
+          ),
+        );
+
+        // 5. Idle used tab in the right folder.
+        yield* manager.open(openInput({ terminalId: "idle-used" }));
+        const idlePty = ptyAdapter.processes[4]!;
+        idlePid = idlePty.pid;
+        yield* showPrompt(manager, idlePty, openInput({ terminalId: "idle-used" }));
+        yield* manager.write({ threadId: "thread-1", terminalId: "idle-used", data: "ls\r" });
+        idlePty.emitData("ls\u001b[?2004l\r\nok\r\n% \u001b[?2004h");
+        yield* waitFor(
+          Effect.map(manager.open(openInput({ terminalId: "idle-used" })), (snap) =>
+            snap.history.includes("ok"),
+          ),
+        );
+
+        const candidates = ["active", "repl", "draft", "other-cwd", "idle-used"];
+        const chosen = yield* manager.startCommandRun(
+          commandRunInput({
+            runId: "run-1",
+            mode: "insert",
+            command: "git status",
+            terminalId: "terminal-new",
+            reuseTerminalIds: candidates,
+          }),
+        );
+        expect(chosen).toBe("idle-used");
+        expect(idlePty.writes.at(-1)).toBe("\u001b[200~git status\u001b[201~");
+        expect(replPty.killed).toBe(false);
+        expect(ptyAdapter.spawnInputs).toHaveLength(5);
+
+        // Now idle-used has a waiting insert, so a second insert opens a new tab.
+        const second = yield* manager.startCommandRun(
+          commandRunInput({
+            runId: "run-2",
+            mode: "insert",
+            command: "git diff",
+            terminalId: "terminal-new",
+            reuseTerminalIds: candidates,
+          }),
+        );
+        expect(second).toBe("terminal-new");
+        expect(ptyAdapter.spawnInputs).toHaveLength(6);
+      }),
+  );
+
+  it.effect("aborts a live Put in terminal if someone starts typing while it is recorded", () =>
+    Effect.gen(function* () {
+      const { manager, ptyAdapter } = yield* createManager(50, {
+        platform: "darwin",
+        shellResolver: () => "/bin/zsh",
+      });
+      yield* manager.open(openInput());
+      const shell = ptyAdapter.processes[0]!;
+      yield* showPrompt(manager, shell);
+
+      const exit = yield* Effect.exit(
+        manager.startCommandRun(
+          commandRunInput({
+            mode: "insert",
+            command: "git push",
+            reuseTerminalIds: [DEFAULT_TERMINAL_ID],
+          }),
+          (terminalId) => manager.write({ threadId: "thread-1", terminalId, data: "g" }),
+        ),
+      );
+      expect(Exit.isFailure(exit)).toBe(true);
+      expect(shell.writes).toEqual(["g"]);
+      expect(shell.killed).toBe(false);
+    }),
+  );
+
+  it.effect(
+    "reuses an idle Windows PowerShell tab for single-line Put in terminal, and opens a fresh one for multi-line",
+    () =>
+      Effect.gen(function* () {
+        const { manager, ptyAdapter } = yield* createManager(50, {
+          platform: "win32",
+          shellResolver: () => "pwsh.exe",
+          processTree: { ...noopProcessTree, listTerminalProcesses: () => null },
+        });
+        const updates = yield* collectRunUpdates(manager);
+        yield* manager.open(openInput());
+        const pty = ptyAdapter.processes[0]!;
+        pty.emitData("\u001b]633;D\u0007PS C:\\repo> ");
+        yield* waitFor(
+          Effect.map(manager.open(openInput()), (snap) => snap.history.includes("PS C:\\repo> ")),
+        );
+        yield* manager.write({
+          threadId: "thread-1",
+          terminalId: DEFAULT_TERMINAL_ID,
+          data: "git status\r",
+        });
+        pty.emitData("git status\r\nclean\r\n\u001b]633;D\u0007PS C:\\repo> ");
+        yield* waitFor(
+          Effect.map(manager.open(openInput()), (snap) => snap.history.includes("clean")),
+        );
+
+        const single = yield* manager.startCommandRun(
+          commandRunInput({
+            runId: "run-1",
+            mode: "insert",
+            dialect: "powershell",
+            command: "gh auth login",
+            terminalId: "terminal-2",
+            reuseTerminalIds: [DEFAULT_TERMINAL_ID],
+          }),
+        );
+        expect(single).toBe(DEFAULT_TERMINAL_ID);
+        expect(ptyAdapter.spawnInputs).toHaveLength(1);
+        expect(pty.writes.at(-1)).toBe("gh auth login");
+
+        // Submit and finish the single-line insert.
+        yield* manager.write({
+          threadId: "thread-1",
+          terminalId: DEFAULT_TERMINAL_ID,
+          data: "\r",
+        });
+        pty.emitData("gh auth login\r\nLogged in\r\n\u001b]633;D\u0007PS C:\\repo> ");
+        yield* runFinished(updates, "run-1");
+
+        // Multi-line PowerShell needs the PSReadLine hook on a fresh shell.
+        const multi = yield* manager.startCommandRun(
+          commandRunInput({
+            runId: "run-2",
+            mode: "insert",
+            dialect: "powershell",
+            command: "cd C:\\repo\ngit push",
+            terminalId: "terminal-multi",
+            reuseTerminalIds: [DEFAULT_TERMINAL_ID],
+          }),
+        );
+        expect(multi).toBe("terminal-multi");
+        expect(ptyAdapter.spawnInputs).toHaveLength(2);
+        expect(ptyAdapter.spawnInputs[1]?.args?.[3]).toContain("Set-PSReadLineKeyHandler");
+      }),
+  );
+
+  it.effect(
+    "reuses a still-booting tab and a clean restored tab for Put in terminal, without touching an interrupted one",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const logsDir = path.join(
+          yield* fileSystem.makeTempDirectoryScoped({ prefix: "threadlines-terminal-" }),
+          "terminals",
+        );
+
+        // 1. Fresh booting tab (prompt has not arrived yet) is reused without respawning.
+        const firstScope = yield* Scope.make("sequential");
+        const first = yield* createManager(50, {
+          logsDir,
+          platform: "darwin",
+          shellResolver: () => "/bin/zsh",
+        }).pipe(Scope.provide(firstScope));
+        yield* first.manager.open(openInput());
+        const bootingPty = first.ptyAdapter.processes[0]!;
+        const bootedChoice = yield* first.manager.startCommandRun(
+          commandRunInput({
+            runId: "run-boot",
+            mode: "insert",
+            command: "git status",
+            terminalId: "terminal-2",
+            reuseTerminalIds: [DEFAULT_TERMINAL_ID],
+          }),
+        );
+        expect(bootedChoice).toBe(DEFAULT_TERMINAL_ID);
+        expect(first.ptyAdapter.spawnInputs).toHaveLength(1);
+        bootingPty.emitData("% \u001b[?2004h");
+        yield* waitFor(Effect.sync(() => bootingPty.writes.length === 1));
+        expect(bootingPty.writes).toEqual(["\u001b[200~git status\u001b[201~"]);
+        // Clear it so Terminal 1 has saved history and no running command on restart.
+        yield* first.manager.write({
+          threadId: "thread-1",
+          terminalId: DEFAULT_TERMINAL_ID,
+          data: "\u0003",
+        });
+
+        // Also open a second tab with an active command so restart marks it interrupted.
+        yield* first.manager.open(openInput({ terminalId: "interrupted" }));
+        const interruptedPty = first.ptyAdapter.processes[1]!;
+        yield* showPrompt(first.manager, interruptedPty, openInput({ terminalId: "interrupted" }));
+        yield* first.manager.write({
+          threadId: "thread-1",
+          terminalId: "interrupted",
+          data: "npm run dev\r",
+        });
+        yield* first.manager.open(openInput({ terminalId: "interrupted" }));
+        yield* Scope.close(firstScope, Exit.void);
+
+        // 2. After restart, restored idle Terminal 1 is reused with its history kept above.
+        const secondScope = yield* Scope.make("sequential");
+        const second = yield* createManager(50, {
+          logsDir,
+          platform: "darwin",
+          shellResolver: () => "/bin/zsh",
+        }).pipe(Scope.provide(secondScope));
+        const restoredChoice = yield* second.manager.startCommandRun(
+          commandRunInput({
+            runId: "run-restored",
+            mode: "insert",
+            command: "git diff",
+            terminalId: "terminal-new",
+            reuseTerminalIds: [DEFAULT_TERMINAL_ID],
+          }),
+        );
+        expect(restoredChoice).toBe(DEFAULT_TERMINAL_ID);
+        const snap = yield* second.manager.open(openInput());
+        expect(snap.history).toContain("% \u001b[?2004h\r\n");
+
+        // Tab with an interrupted command is skipped if listed alone.
+        const catalogFile = path.join(
+          logsDir,
+          `terminal_${Base64Url.encode("thread-1")}.tabs.json`,
+        );
+        const rawCatalog = yield* fileSystem.readFileString(catalogFile);
+        const parsed = JSON.parse(rawCatalog) as {
+          version: 1;
+          threadId: string;
+          tabs: Array<{ terminalId: string; interruptedCommand?: string | null }>;
+        };
+        const interruptedTab = parsed.tabs.find((t) => t.terminalId === "interrupted");
+        if (interruptedTab) interruptedTab.interruptedCommand = "npm run dev";
+        yield* fileSystem.writeFileString(catalogFile, JSON.stringify(parsed));
+
+        const thirdScope = yield* Scope.make("sequential");
+        const third = yield* createManager(50, {
+          logsDir,
+          platform: "darwin",
+          shellResolver: () => "/bin/zsh",
+        }).pipe(Scope.provide(thirdScope));
+        const skippedInterrupted = yield* third.manager.startCommandRun(
+          commandRunInput({
+            runId: "run-skip-interrupted",
+            mode: "insert",
+            command: "git log",
+            terminalId: "terminal-fresh",
+            reuseTerminalIds: ["interrupted"],
+          }),
+        );
+        expect(skippedInterrupted).toBe("terminal-fresh");
+
+        // Reopening that interrupted tab in the drawer still keeps its recovery banner intact.
+        yield* third.manager.open(openInput({ terminalId: "interrupted", attach: true }));
+        const liveInterruptedPty = third.ptyAdapter.processes.at(-1)!;
+        yield* showPrompt(
+          third.manager,
+          liveInterruptedPty,
+          openInput({ terminalId: "interrupted", attach: true }),
+        );
+        const skippedLiveInterrupted = yield* third.manager.startCommandRun(
+          commandRunInput({
+            runId: "run-skip-live-interrupted",
+            mode: "insert",
+            command: "git status",
+            terminalId: "terminal-fresh-2",
+            reuseTerminalIds: ["interrupted"],
+          }),
+        );
+        expect(skippedLiveInterrupted).toBe("terminal-fresh-2");
+        yield* Scope.close(secondScope, Exit.void);
+        yield* Scope.close(thirdScope, Exit.void);
+      }),
+  );
+
+  it.effect(
+    "skips a tab whose shell cd'd away, a used sh tab without prompt signals, and aborts if typed before a booting prompt",
+    () =>
+      Effect.gen(function* () {
+        let movedPid = 0;
+        let movedCwd = "";
+        let shPid = 0;
+        const { manager, ptyAdapter, baseDir } = yield* createManager(50, {
+          platform: "darwin",
+          shellResolver: () => "/bin/zsh",
+          subprocessChecker: () => Effect.succeed(false),
+          subprocessPollIntervalMs: 20,
+          freshProcessRowsReader: () =>
+            Effect.sync(() => [
+              { ...processRow(movedPid, 1, "/bin/zsh"), status: "Ss+" },
+              { ...processRow(shPid, 1, "/bin/sh"), status: "Ss+" },
+            ]),
+          processCwdsReader: () => Effect.sync(() => new Map([[movedPid, movedCwd]])),
+        });
+        movedCwd = baseDir;
+        const updates = yield* collectRunUpdates(manager);
+
+        // 1. Terminal 1 started in thread cwd, then user ran `cd` to another folder.
+        yield* manager.open(openInput({ terminalId: "moved" }));
+        const movedPty = ptyAdapter.processes[0]!;
+        movedPid = movedPty.pid;
+        yield* showPrompt(manager, movedPty, openInput({ terminalId: "moved" }));
+        yield* manager.write({
+          threadId: "thread-1",
+          terminalId: "moved",
+          data: `cd ${baseDir}\r`,
+        });
+        movedPty.emitData(`cd ${baseDir}\u001b[?2004l\r\n% \u001b[?2004h`);
+        yield* waitFor(
+          Effect.map(manager.open(openInput({ terminalId: "moved" })), (snap) =>
+            snap.history.includes(baseDir),
+          ),
+        );
+        const movedChoice = yield* manager.startCommandRun(
+          commandRunInput({
+            runId: "run-moved",
+            mode: "insert",
+            command: "git status",
+            terminalId: "terminal-2",
+            reuseTerminalIds: ["moved"],
+          }),
+        );
+        expect(movedChoice).toBe("terminal-2");
+
+        // 2. Typing into a booting tab after Put in terminal picked it aborts before writing.
+        yield* manager.open(openInput({ terminalId: "booting" }));
+        const bootingPty = ptyAdapter.processes.at(-1)!;
+        const bootChoice = yield* manager.startCommandRun(
+          commandRunInput({
+            runId: "run-boot-race",
+            mode: "insert",
+            command: "git diff",
+            terminalId: "terminal-3",
+            reuseTerminalIds: ["booting"],
+          }),
+        );
+        expect(bootChoice).toBe("booting");
+        yield* manager.write({ threadId: "thread-1", terminalId: "booting", data: "g" });
+        bootingPty.emitData("% \u001b[?2004h");
+        yield* waitFor(
+          Ref.get(updates).pipe(
+            Effect.map((list) =>
+              list.some((u) => u.runId === "run-boot-race" && u.type === "failed"),
+            ),
+          ),
+        );
+        expect(bootingPty.writes).toEqual(["g"]);
+
+        // 3. A shell without prompt signals (`/bin/sh`) that ran a command (e.g. `read`) is never reused.
+        const shManager = yield* createManager(50, {
+          platform: "linux",
+          shellResolver: () => "/bin/sh",
+          subprocessChecker: () => Effect.succeed(false),
+          subprocessPollIntervalMs: 20,
+          freshProcessRowsReader: () =>
+            Effect.sync(() => [{ ...processRow(shPid, 1, "/bin/sh"), status: "Ss+" }]),
+        });
+        yield* shManager.manager.open(openInput({ terminalId: "sh-tab" }));
+        const shPty = shManager.ptyAdapter.processes[0]!;
+        shPid = shPty.pid;
+        shPty.emitData("$ ");
+        yield* waitFor(
+          Effect.map(shManager.manager.open(openInput({ terminalId: "sh-tab" })), (snap) =>
+            snap.history.includes("$ "),
+          ),
+        );
+        yield* shManager.manager.write({
+          threadId: "thread-1",
+          terminalId: "sh-tab",
+          data: "read answer\r",
+        });
+        // Wait for idle polls to disarm even though `read` is still waiting inside `sh`.
+        yield* Effect.sleep("120 millis");
+        const shChoice = yield* shManager.manager.startCommandRun(
+          commandRunInput({
+            runId: "run-sh",
+            mode: "insert",
+            command: "git push",
+            terminalId: "terminal-sh-new",
+            reuseTerminalIds: ["sh-tab"],
+          }),
+        );
+        expect(shChoice).toBe("terminal-sh-new");
+      }),
   );
   it.effect("never takes what is typed into a running program as the tab's command", () =>
     Effect.gen(function* () {

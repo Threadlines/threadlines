@@ -55,6 +55,7 @@ import {
   terminalRestartsTotal,
   terminalSessionsTotal,
 } from "../../observability/Metrics.ts";
+import { readProcessCwds } from "../../preview/processCwd.ts";
 import {
   TerminalCommandRunError,
   TerminalCwdError,
@@ -242,6 +243,12 @@ interface TerminalSessionState {
    * is accepted). Null until the shell has sent either.
    */
   lineEditorActive: boolean | null;
+  /**
+   * The `commandGeneration` whose prompt turned `lineEditorActive` on.
+   * Distinguishes a shell already back at its prompt from one that just
+   * received Enter and has not turned its line editor off yet.
+   */
+  lineEditorPromptGeneration: number;
   /** Visible characters ever appended to history; `history` is the end of that stream. */
   historyAppendedTotal: number;
   /** Basename of the shell spawned last, e.g. `zsh`. */
@@ -308,6 +315,14 @@ interface ActiveCommandRun {
   outputStarted: boolean;
   /** VT key sequence that triggers an armed PowerShell PSReadLine `insert` hook. */
   powershellInsertTrigger: string | null;
+  /**
+   * Prompt invariants checked right before writing an `insert` to the PTY so
+   * typing that arrives while a shell boots or before write cannot be clobbered.
+   */
+  readonly insertGuard: {
+    readonly commandGeneration: number;
+    readonly untyped: boolean;
+  } | null;
 }
 
 /**
@@ -1442,6 +1457,7 @@ function createSessionState(input: {
     terminalCommandInputState: createTerminalCommandInputState(),
     runtimeEnv: normalizedRuntimeEnv(input.env),
     lineEditorActive: null,
+    lineEditorPromptGeneration: -1,
     historyAppendedTotal: input.history.length,
     shellName: null,
     commandRun: null,
@@ -1483,6 +1499,89 @@ function isTabUnclaimed(
     !session.scriptPending &&
     !session.commandRanInShell
   );
+}
+
+/** Whether no partial draft or untracked edits sit on the shell's prompt line. */
+function hasCleanPromptLine(session: TerminalSessionState): boolean {
+  const line = session.terminalCommandInputState;
+  return (
+    line.draft.length === 0 &&
+    line.inexact !== true &&
+    line.pasting !== true &&
+    !session.lineOffPrompt
+  );
+}
+
+type LiveInsertCandidateState =
+  | "none"
+  | "booting"
+  | "ready"
+  | "ready-if-foreground"
+  | "ready-needs-foreground";
+
+/**
+ * Whether a live shell can take a `Put in terminal` (`insert`) command at its
+ * own prompt without restarting its process.
+ */
+function liveInsertState(
+  session: TerminalSessionState,
+  input: Pick<TerminalCommandRunInput, "command" | "cwd">,
+  runtimeEnv: Record<string, string> | null,
+  needsInsertWrapper: boolean,
+): LiveInsertCandidateState {
+  if (
+    needsInsertWrapper ||
+    session.status !== "running" ||
+    session.process === null ||
+    session.pid === null ||
+    session.commandRun !== null ||
+    session.followedInsert !== null ||
+    session.scriptPending ||
+    session.hasRunningSubprocess ||
+    session.cwd !== input.cwd ||
+    !Equal.equals(session.runtimeEnv, runtimeEnv) ||
+    !hasCleanPromptLine(session)
+  ) {
+    return "none";
+  }
+
+  const multilineOrTab = input.command.includes("\n") || input.command.includes("\t");
+
+  if (session.commandCompletionMarkersEnabled) {
+    if (multilineOrTab || session.commandPendingPublished) return "none";
+    if (session.startupPromptMarkerSeen) return "ready";
+    return !session.typedIn && session.commandGeneration === 0 && !session.subprocessPollingArmed
+      ? "booting"
+      : "none";
+  }
+
+  if (session.lineEditorActive === false) return "none";
+
+  if (session.lineEditorActive === true) {
+    if (!session.subprocessPollingArmed && !session.commandPendingPublished) {
+      return "ready-if-foreground";
+    }
+    return session.lineEditorPromptGeneration === session.commandGeneration
+      ? "ready-needs-foreground"
+      : "none";
+  }
+
+  // `lineEditorActive === null`: shell has not signaled a bracketed-paste prompt.
+  // Without prompt signals we cannot tell an idle prompt from a running shell
+  // builtin (e.g. `read`), so only an untouched shell can accept a live insert.
+  if (
+    session.typedIn ||
+    session.commandGeneration !== 0 ||
+    session.subprocessPollingArmed ||
+    session.commandPendingPublished
+  ) {
+    return "none";
+  }
+  if (PROMPT_SIGNALING_SHELLS.has(session.shellName ?? "")) {
+    return "booting";
+  }
+  if (multilineOrTab) return "none";
+  return session.history.length > 0 ? "ready-if-foreground" : "booting";
 }
 
 // Built from the escape and bell characters so the pattern itself holds no
@@ -1560,6 +1659,8 @@ interface TerminalManagerOptions {
   freshProcessRowsReader?: (
     platform: NodeJS.Platform,
   ) => Effect.Effect<ReadonlyArray<ProcessRow>, Error>;
+  /** Current OS working directories by PID (see readProcessCwds); injectable for tests. */
+  processCwdsReader?: (pids: ReadonlyArray<number>) => Effect.Effect<ReadonlyMap<number, string>>;
   /** This server's pid: a port it holds is named as Threadlines. */
   serverPid?: number;
   subprocessPollIntervalMs?: number;
@@ -1765,6 +1866,9 @@ export const makeTerminalManagerWithOptions = Effect.fn("makeTerminalManagerWith
         readProcessRows(targetPlatform).pipe(
           Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, childProcessSpawner),
         ));
+    const processCwdsReader =
+      options.processCwdsReader ??
+      ((pids: ReadonlyArray<number>) => Effect.promise(() => readProcessCwds(pids)));
     const serverPid = options.serverPid ?? process.pid;
     const subprocessPollIntervalMs =
       options.subprocessPollIntervalMs ?? DEFAULT_SUBPROCESS_POLL_INTERVAL_MS;
@@ -2825,7 +2929,7 @@ export const makeTerminalManagerWithOptions = Effect.fn("makeTerminalManagerWith
       runId: string,
       pid: number,
     ) {
-      const outcome = yield* Effect.sync((): "written" | "refused" | "skipped" => {
+      const outcome = yield* Effect.sync((): "written" | "refused" | "busy" | "skipped" => {
         const run = session.commandRun;
         const process = session.process;
         if (
@@ -2838,6 +2942,15 @@ export const makeTerminalManagerWithOptions = Effect.fn("makeTerminalManagerWith
           session.status !== "running"
         ) {
           return "skipped";
+        }
+        if (
+          !hasCleanPromptLine(session) ||
+          (run.insertGuard !== null &&
+            (session.commandGeneration !== run.insertGuard.commandGeneration ||
+              (run.insertGuard.untyped && session.typedIn)))
+        ) {
+          session.commandRun = null;
+          return "busy";
         }
         let writeData: string;
         let trackedData: string;
@@ -2876,7 +2989,10 @@ export const makeTerminalManagerWithOptions = Effect.fn("makeTerminalManagerWith
               type: "failed",
               runId,
               at,
-              error: "This terminal can't take a pasted command with more than one line.",
+              error:
+                outcome === "busy"
+                  ? "Someone started typing in that terminal tab, so the command didn't go in."
+                  : "This terminal can't take a pasted command with more than one line.",
             },
       );
     });
@@ -2998,6 +3114,9 @@ export const makeTerminalManagerWithOptions = Effect.fn("makeTerminalManagerWith
             }
             for (const signal of sanitized.lineEditorSignals) {
               session.lineEditorActive = signal;
+              if (signal) {
+                session.lineEditorPromptGeneration = nextEvent.commandGeneration;
+              }
             }
             // An entered insert's shell switching its line editor in output
             // printed after that Enter (a line typed ahead since counts too).
@@ -3184,6 +3303,8 @@ export const makeTerminalManagerWithOptions = Effect.fn("makeTerminalManagerWith
           cleanupProcessHandles(session);
           session.process = null;
           session.pid = null;
+          session.lineEditorActive = null;
+          session.lineEditorPromptGeneration = -1;
           session.hasRunningSubprocess = false;
           session.runningSubprocessCommand = null;
           session.runningSubprocessStartedAt = null;
@@ -3347,6 +3468,7 @@ export const makeTerminalManagerWithOptions = Effect.fn("makeTerminalManagerWith
       yield* modifyManagerState((state) => {
         session.commandRun = null;
         session.lineEditorActive = null;
+        session.lineEditorPromptGeneration = -1;
         cleanupProcessHandles(session);
         session.process = null;
         session.pid = null;
@@ -3494,6 +3616,7 @@ export const makeTerminalManagerWithOptions = Effect.fn("makeTerminalManagerWith
       yield* modifyManagerState((state) => {
         session.status = "starting";
         session.lineEditorActive = null;
+        session.lineEditorPromptGeneration = -1;
         session.typedIn = false;
         session.scriptPending = false;
         session.commandRanInShell = false;
@@ -3633,6 +3756,8 @@ export const makeTerminalManagerWithOptions = Effect.fn("makeTerminalManagerWith
           session.status = "error";
           session.pid = null;
           session.process = null;
+          session.lineEditorActive = null;
+          session.lineEditorPromptGeneration = -1;
           session.unsubscribeData = null;
           session.unsubscribeExit = null;
           session.hasRunningSubprocess = false;
@@ -4121,6 +4246,178 @@ export const makeTerminalManagerWithOptions = Effect.fn("makeTerminalManagerWith
       return null;
     });
 
+    type ChosenInsertTab =
+      | {
+          readonly kind: "live-insert";
+          readonly terminalId: string;
+          readonly session: TerminalSessionState & { pid: number };
+          readonly state: Exclude<LiveInsertCandidateState, "none">;
+          readonly pid: number;
+          readonly commandGeneration: number;
+        }
+      | {
+          readonly kind: "restart";
+          readonly terminalId: string;
+          readonly session: TerminalSessionState;
+        }
+      | {
+          readonly kind: "spawn";
+          readonly terminalId: string;
+          readonly history: string;
+        };
+
+    /**
+     * Picks the first candidate tab for `Put in terminal` (`insert`). Prefers
+     * typing directly onto an existing idle shell's prompt without restarting it
+     * (even if the user ran earlier commands there), then falls back to an
+     * unclaimed tab or a clean tab whose shell has not started yet. Call with
+     * the thread's lock held.
+     */
+    const chooseInsertTab = Effect.fn("terminal.chooseInsertTab")(function* (
+      threadId: string,
+      candidates: ReadonlyArray<string>,
+      input: TerminalCommandRunInput,
+      runtimeEnv: Record<string, string> | null,
+      needsInsertWrapper: boolean,
+    ): Effect.fn.Return<ChosenInsertTab | null> {
+      const uniqueCandidates = [...new Set(candidates)];
+      if (uniqueCandidates.length === 0) return null;
+      yield* ensureCatalogs;
+
+      let freshRows: ReadonlyArray<ProcessRow> | null | undefined;
+      const checkShellInForeground = (pid: number): Effect.Effect<boolean | null> =>
+        Effect.gen(function* () {
+          if (platform === "win32") return null;
+          if (freshRows === undefined) {
+            freshRows = yield* freshProcessRowsReader(platform).pipe(
+              Effect.withTracerEnabled(false),
+              Effect.catch((reason) =>
+                Effect.logWarning("failed to check the terminal's foreground job", {
+                  pid,
+                  reason,
+                }).pipe(Effect.as(null)),
+              ),
+            );
+          }
+          if (freshRows === null) return null;
+          const row = freshRows.find((entry) => entry.pid === pid);
+          return row === undefined ? null : row.status.includes("+");
+        });
+
+      let canonicalInputCwd: string | undefined;
+      const resolveCanonicalPath = (dir: string) =>
+        fileSystem.realPath(dir).pipe(Effect.orElseSucceed(() => path.resolve(dir)));
+      const matchesLiveCwd = (session: TerminalSessionState, pid: number) =>
+        Effect.gen(function* () {
+          if (!session.typedIn || platform === "win32") return true;
+          const cwds = yield* processCwdsReader([pid]);
+          const liveCwd = cwds.get(pid);
+          if (liveCwd === undefined) return true;
+          if (canonicalInputCwd === undefined) {
+            canonicalInputCwd = yield* resolveCanonicalPath(input.cwd);
+          }
+          return (yield* resolveCanonicalPath(liveCwd)) === canonicalInputCwd;
+        });
+
+      for (const terminalId of uniqueCandidates) {
+        // Leave tabs showing an interrupted-command recovery banner intact.
+        if (hasInterruptedCommand(threadId, terminalId)) continue;
+        const existing = yield* getSession(threadId, terminalId);
+        if (Option.isSome(existing)) {
+          const session = existing.value;
+          const state = liveInsertState(session, input, runtimeEnv, needsInsertWrapper);
+          if ((state === "ready" || state === "booting") && session.pid !== null) {
+            const candidatePid = session.pid;
+            const candidateGeneration = session.commandGeneration;
+            const cwdOk = yield* matchesLiveCwd(session, candidatePid);
+            const afterCwd = liveInsertState(session, input, runtimeEnv, needsInsertWrapper);
+            if (
+              cwdOk &&
+              session.pid === candidatePid &&
+              session.commandGeneration === candidateGeneration &&
+              (afterCwd === "ready" || afterCwd === "booting")
+            ) {
+              return {
+                kind: "live-insert",
+                terminalId,
+                session: session as TerminalSessionState & { pid: number },
+                state: afterCwd,
+                pid: candidatePid,
+                commandGeneration: candidateGeneration,
+              };
+            }
+          }
+          if (
+            (state === "ready-if-foreground" || state === "ready-needs-foreground") &&
+            session.pid !== null
+          ) {
+            const candidatePid = session.pid;
+            const candidateGeneration = session.commandGeneration;
+            const inFront = yield* checkShellInForeground(candidatePid);
+            const afterFg = liveInsertState(session, input, runtimeEnv, needsInsertWrapper);
+            const fgOk =
+              afterFg === "ready-needs-foreground"
+                ? inFront === true
+                : afterFg === "ready-if-foreground"
+                  ? inFront !== false
+                  : false;
+            if (
+              fgOk &&
+              session.pid === candidatePid &&
+              session.commandGeneration === candidateGeneration &&
+              (yield* matchesLiveCwd(session, candidatePid))
+            ) {
+              const afterCheck = liveInsertState(session, input, runtimeEnv, needsInsertWrapper);
+              const stillFgOk =
+                afterCheck === "ready-needs-foreground"
+                  ? inFront === true
+                  : afterCheck === "ready-if-foreground"
+                    ? inFront !== false
+                    : false;
+              if (
+                stillFgOk &&
+                session.pid === candidatePid &&
+                session.commandGeneration === candidateGeneration &&
+                (afterCheck === "ready-if-foreground" || afterCheck === "ready-needs-foreground")
+              ) {
+                return {
+                  kind: "live-insert",
+                  terminalId,
+                  session: session as TerminalSessionState & { pid: number },
+                  state: afterCheck,
+                  pid: candidatePid,
+                  commandGeneration: candidateGeneration,
+                };
+              }
+            }
+          }
+          const canFallbackRestart =
+            needsInsertWrapper ||
+            session.cwd !== input.cwd ||
+            !Equal.equals(session.runtimeEnv, runtimeEnv);
+          if (canFallbackRestart && (yield* takeIfFree(session, () => true, false))) {
+            return { kind: "restart", terminalId, session };
+          }
+          continue;
+        }
+        const sessionKey = toSessionKey(threadId, terminalId);
+        if (endedTabs.has(sessionKey)) continue;
+        const listed = catalogTabs(threadId).find((tab) => tab.terminalId === terminalId);
+        if (listed?.cwd != null && listed.cwd !== input.cwd) continue;
+        yield* flushPersist(threadId, terminalId);
+        const history = yield* readHistory(threadId, terminalId).pipe(
+          Effect.orElseSucceed(() => null),
+        );
+        if (history === "") {
+          return { kind: "spawn", terminalId, history: "" };
+        }
+        if (history !== null && listed !== undefined) {
+          return { kind: "spawn", terminalId, history };
+        }
+      }
+      return null;
+    });
+
     /** `open` for one tab, with the thread's lock held. */
     /** Whether a folder is there to start a shell in. */
     const isUsableCwd = (cwd: string) =>
@@ -4387,7 +4684,11 @@ export const makeTerminalManagerWithOptions = Effect.fn("makeTerminalManagerWith
         // A line begun away from the prompt and finished at it would show
         // only its end.
         const lineOffPrompt = session.lineOffPrompt || (!atPrompt && !replyOnly);
-        session.lineOffPrompt = result.didSubmit ? false : lineOffPrompt;
+        session.lineOffPrompt =
+          result.didSubmit ||
+          (atPrompt && !replyOnly && input.data.includes("\u0003") && !result.state.pasting)
+            ? false
+            : lineOffPrompt;
         const submittedCommand = atPrompt && !lineOffPrompt ? result.submittedCommand : null;
         const submittedLine = submittedCommand !== null ? result.submittedLine : null;
         // Input (Ctrl+C included) may end or start a command: look again soon.
@@ -4700,7 +5001,39 @@ export const makeTerminalManagerWithOptions = Effect.fn("makeTerminalManagerWith
       withThreadLock(
         input.threadId,
         Effect.gen(function* () {
-          const chosen = yield* chooseFreeTab(input.threadId, input.reuseTerminalIds ?? []);
+          const runtimeEnv = normalizedRuntimeEnv(input.env);
+          const insertCandidates =
+            input.mode === "insert"
+              ? planCommandInsertCandidates(
+                  resolveShellCandidates(shellResolver, platform, baseEnv),
+                  input,
+                  platform,
+                )
+              : undefined;
+          const needsInsertWrapper = insertCandidates !== undefined;
+
+          const chosen: ChosenInsertTab | null =
+            input.mode === "insert"
+              ? yield* chooseInsertTab(
+                  input.threadId,
+                  input.reuseTerminalIds ?? [],
+                  input,
+                  runtimeEnv,
+                  needsInsertWrapper,
+                )
+              : yield* chooseFreeTab(input.threadId, input.reuseTerminalIds ?? []).pipe(
+                  Effect.map((picked): ChosenInsertTab | null =>
+                    picked === null
+                      ? null
+                      : picked.session !== null
+                        ? {
+                            kind: "restart",
+                            terminalId: picked.terminalId,
+                            session: picked.session,
+                          }
+                        : { kind: "spawn", terminalId: picked.terminalId, history: "" },
+                  ),
+                );
           const terminalId = chosen?.terminalId ?? input.terminalId;
           if (chosen === null && Option.isSome(yield* getSession(input.threadId, terminalId))) {
             return yield* new TerminalCommandRunError({
@@ -4708,13 +5041,86 @@ export const makeTerminalManagerWithOptions = Effect.fn("makeTerminalManagerWith
             });
           }
           if (onTabChosen !== undefined) yield* onTabChosen(terminalId);
-          // A suggested command takes the tab: what a restart stopped there
-          // is no longer the thing to run in it.
-          if (hasInterruptedCommand(input.threadId, terminalId)) {
-            yield* syncCatalogCommands(input.threadId, terminalId, { forgetInterrupted: true });
-          }
 
           yield* assertValidCwd(input.cwd);
+          if (chosen?.kind === "live-insert") {
+            const session = chosen.session;
+            const startedAt = yield* nowIso;
+            // Validate synchronously with no async yield between this check and
+            // arming/writing to the PTY, so concurrent `write` calls cannot race.
+            const currentState = liveInsertState(session, input, runtimeEnv, needsInsertWrapper);
+            const stillValid =
+              session.pid === chosen.pid &&
+              session.commandGeneration === chosen.commandGeneration &&
+              currentState !== "none" &&
+              (chosen.state !== "booting" || !session.typedIn);
+            if (!stillValid) {
+              return yield* new TerminalCommandRunError({
+                message:
+                  session.status !== "running" || session.pid !== chosen.pid
+                    ? "That terminal closed before the command could go in."
+                    : "Someone started typing in that terminal tab, so the command didn't go in.",
+              });
+            }
+            const pid = session.pid;
+            // If an earlier fast command already returned to the prompt before
+            // idle polling finished, settle that stale pending state now so
+            // delayed idle polls cannot clear the inserted draft.
+            const hadCommandPending = currentState !== "booting" && session.commandPendingPublished;
+            if (
+              currentState !== "booting" &&
+              (session.subprocessPollingArmed || hadCommandPending)
+            ) {
+              session.subprocessPollingArmed = false;
+              session.consecutiveSubprocessIdlePolls = 0;
+              session.commandPendingPublished = false;
+              session.submittedCommand = null;
+              session.submittedLine = null;
+            }
+            session.commandRun = {
+              runId: input.runId,
+              mode: "insert",
+              command: input.command,
+              pid,
+              phase: "starting",
+              startedAt,
+              output: "",
+              outputClipped: false,
+              outputStarted: false,
+              powershellInsertTrigger: null,
+              insertGuard: {
+                commandGeneration: chosen.commandGeneration,
+                untyped: currentState === "booting",
+              },
+            };
+            if (currentState === "booting") {
+              yield* (
+                PROMPT_SIGNALING_SHELLS.has(session.shellName ?? "")
+                  ? Effect.sleep(COMMAND_INSERT_READY_TIMEOUT_MS).pipe(
+                      Effect.andThen(abandonStuckInsert(session, input.runId, pid)),
+                    )
+                  : Effect.sleep(COMMAND_INSERT_READY_FALLBACK_MS).pipe(
+                      Effect.andThen(insertCommand(session, input.runId, pid)),
+                    )
+              ).pipe(Effect.forkIn(workerScope));
+            } else {
+              yield* insertCommand(session, input.runId, pid);
+              if (hadCommandPending) {
+                yield* publishEvent({
+                  type: "activity",
+                  threadId: session.threadId,
+                  terminalId,
+                  createdAt: yield* nowIso,
+                  hasRunningSubprocess: false,
+                  command: null,
+                  startedAt: null,
+                  commandPending: false,
+                });
+              }
+            }
+            return terminalId;
+          }
+
           let runCandidates: ShellCandidate[] | undefined;
           if (input.mode === "run") {
             const plan = planCommandRunCandidates(
@@ -4727,17 +5133,13 @@ export const makeTerminalManagerWithOptions = Effect.fn("makeTerminalManagerWith
             }
             runCandidates = plan.candidates;
           } else {
-            runCandidates = planCommandInsertCandidates(
-              resolveShellCandidates(shellResolver, platform, baseEnv),
-              input,
-              platform,
-            );
+            runCandidates = insertCandidates;
           }
 
           const cols = input.cols ?? DEFAULT_OPEN_COLS;
           const rows = input.rows ?? DEFAULT_OPEN_ROWS;
           let session: TerminalSessionState;
-          const taken = chosen?.session ?? null;
+          const taken = chosen?.kind === "restart" ? chosen.session : null;
           if (taken !== null) {
             // Keys can reach a tab without this lock: typed in while the run
             // was being recorded, it is the user's now. (No second look at the
@@ -4749,6 +5151,11 @@ export const makeTerminalManagerWithOptions = Effect.fn("makeTerminalManagerWith
                   "Someone started typing in that terminal tab, so the command didn't go in.",
               });
             }
+            // A suggested command takes the tab: what a restart stopped there
+            // is no longer the thing to run in it.
+            if (hasInterruptedCommand(input.threadId, terminalId)) {
+              yield* syncCatalogCommands(input.threadId, terminalId, { forgetInterrupted: true });
+            }
             // The idle shell goes first: stopping it later would also end this run.
             yield* stopProcess(taken);
             // What the tab showed stays above; the command starts on a line of its own.
@@ -4757,15 +5164,23 @@ export const makeTerminalManagerWithOptions = Effect.fn("makeTerminalManagerWith
               taken.historyAppendedTotal += 2;
               yield* queuePersist(input.threadId, terminalId, taken.history);
             }
-            taken.runtimeEnv = normalizedRuntimeEnv(input.env);
+            taken.runtimeEnv = runtimeEnv;
             session = taken;
           } else {
+            if (hasInterruptedCommand(input.threadId, terminalId)) {
+              yield* syncCatalogCommands(input.threadId, terminalId, { forgetInterrupted: true });
+            }
+            const restoredHistory = chosen?.kind === "spawn" ? chosen.history : "";
+            const initialHistory =
+              restoredHistory.length > 0 && !restoredHistory.endsWith("\n")
+                ? `${restoredHistory}\r\n`
+                : restoredHistory;
             const created = createSessionState({
               threadId: input.threadId,
               terminalId,
               cwd: input.cwd,
               worktreePath: input.worktreePath ?? null,
-              history: "",
+              history: initialHistory,
               createdAt: yield* nowIso,
               cols,
               rows,
@@ -4780,6 +5195,9 @@ export const makeTerminalManagerWithOptions = Effect.fn("makeTerminalManagerWith
             });
             yield* evictInactiveSessionsIfNeeded();
             yield* addCatalogTab(input.threadId, terminalId, input.cwd);
+            if (initialHistory !== restoredHistory) {
+              yield* queuePersist(input.threadId, terminalId, initialHistory);
+            }
             session = created;
           }
           session.commandRun = {
@@ -4793,6 +5211,7 @@ export const makeTerminalManagerWithOptions = Effect.fn("makeTerminalManagerWith
             outputClipped: false,
             outputStarted: false,
             powershellInsertTrigger: null,
+            insertGuard: input.mode === "insert" ? { commandGeneration: 0, untyped: true } : null,
           };
 
           yield* startSession(
