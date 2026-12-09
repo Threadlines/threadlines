@@ -27,6 +27,7 @@ import { readEnvironmentApi } from "../../environmentApi";
 import { usePrimaryEnvironmentId } from "../../environments/primary";
 import { useSavedEnvironmentRuntimeStore } from "../../environments/runtime";
 import { useLocalStorage } from "../../hooks/useLocalStorage";
+import { useWindowDragMenu } from "../../hooks/useWindowDragPress";
 import { resolveShortcutCommand, shortcutLabelForCommand } from "../../keybindings";
 import { isTerminalFocused } from "../../lib/terminalFocus";
 import { cn, randomUUID } from "../../lib/utils";
@@ -262,16 +263,18 @@ function TerminalsProjectPicker({
   readonly onSelect: (project: Project) => void;
   readonly onSelectComputer: (environmentId: EnvironmentId) => void;
 }) {
+  const dragMenu = useWindowDragMenu();
   const several = computers.length > 1;
   const selectedKey = project === null ? null : projectKeyOf(project);
   const name = project?.name ?? "its tabs' folders";
   return (
     <div className="flex min-w-0 items-center gap-1 text-[13px]">
       <span className="shrink-0 text-muted-foreground">New tabs in</span>
-      <Menu>
+      <Menu open={dragMenu.open} onOpenChange={dragMenu.onOpenChange}>
         <MenuTrigger
           render={
             <button
+              {...(dragMenu.triggerProps ?? {})}
               type="button"
               aria-label={`Project for new terminals: ${name}${several ? ` on ${computer.label}` : ""}`}
               className="inline-flex min-w-0 max-w-72 items-center gap-1.5 rounded-md px-1.5 py-0.5 text-foreground outline-none transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring data-popup-open:bg-accent"

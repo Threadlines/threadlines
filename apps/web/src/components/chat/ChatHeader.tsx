@@ -10,7 +10,7 @@ import {
   type ScopedThreadRef,
 } from "@threadlines/contracts";
 import type { OrchestrationWorkflowRun } from "@threadlines/contracts";
-import { memo } from "react";
+import { memo, useCallback, useRef, useState } from "react";
 import {
   CornerDownRightIcon,
   FolderInputIcon,
@@ -42,6 +42,7 @@ import { useComputerLabel } from "../sidebar/linkedComputers";
 import { useTitleBarHeaderRef } from "../sidebar/titleBarSlot";
 import { outsideOriginDescription } from "../../environments/outsideAgents/outsideAgents.logic";
 import { OutsideOriginMark } from "../outsideAgents/AssistantMark";
+import { useWindowDragPress } from "../../hooks/useWindowDragPress";
 import { LeadChatCard } from "./LeadChatHints";
 
 export interface ForkHeaderContext {
@@ -207,6 +208,8 @@ function StartedByChip({
   parent: ParentThreadHeaderContext;
   onOpen: ((parent: ScopedThreadRef) => void) | undefined;
 }) {
+  const interactive = parent.canOpen && onOpen !== undefined;
+  const dragPress = useWindowDragPress({ enabled: interactive });
   const computerLabel = useComputerLabel();
   const parentComputerLabel =
     parent.parentComputer === null
@@ -228,7 +231,7 @@ function StartedByChip({
       ) : null}
     </span>
   );
-  if (!parent.canOpen || onOpen === undefined) {
+  if (!interactive) {
     return (
       <span
         data-testid="chat-header-started-by"
@@ -244,6 +247,7 @@ function StartedByChip({
   }
   return (
     <button
+      {...(dragPress ?? {})}
       type="button"
       data-testid="chat-header-started-by"
       className={cn(
@@ -256,6 +260,109 @@ function StartedByChip({
     >
       {content}
     </button>
+  );
+}
+
+function ForkedFromChip({
+  forkContext,
+  onOpen,
+}: {
+  readonly forkContext: ForkHeaderContext;
+  readonly onOpen: (threadId: ThreadId) => void;
+}) {
+  const dragPress = useWindowDragPress();
+  return (
+    <button
+      {...(dragPress ?? {})}
+      type="button"
+      className="translate-y-px inline-flex h-6 min-w-0 shrink-0 items-center rounded-md px-1.5 text-[11px] leading-none text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+      onClick={() => onOpen(forkContext.sourceThreadId)}
+      aria-label={`Open source thread: ${forkContext.sourceThreadTitle}`}
+      title={`Forked from ${forkContext.sourceThreadTitle}`}
+    >
+      <span className="inline-flex min-w-0 items-center gap-1">
+        <GitForkIcon aria-hidden="true" className="size-3 shrink-0" />
+        <span className="hidden sm:inline">Forked from</span>
+        <span className="max-w-28 truncate text-foreground/80 sm:max-w-40">
+          {forkContext.sourceThreadTitle}
+        </span>
+      </span>
+    </button>
+  );
+}
+
+function LeadChatChip({ threadRef }: { readonly threadRef: ScopedThreadRef }) {
+  const [open, setOpen] = useState(false);
+  const draggingRef = useRef(false);
+  const dragPress = useWindowDragPress({
+    onDragStart: () => {
+      draggingRef.current = true;
+      setOpen(false);
+    },
+    onDragEnd: () => {
+      draggingRef.current = false;
+    },
+  });
+  const handleOpenChange = useCallback((next: boolean) => {
+    if (next && draggingRef.current) return;
+    setOpen(next);
+  }, []);
+  return (
+    <LeadChatCard
+      threadRef={threadRef}
+      open={open}
+      onOpenChange={handleOpenChange}
+      renderTrigger={(showCard) => (
+        <button
+          {...(dragPress ?? {})}
+          type="button"
+          data-testid="lead-chat-chip"
+          className={STARTED_BY_CHIP_CLASS}
+          onClick={showCard}
+        >
+          <span className="inline-flex min-w-0 items-center gap-1">
+            <CrownIcon aria-hidden="true" className="size-3 shrink-0" />
+            Lead chat
+          </span>
+        </button>
+      )}
+    />
+  );
+}
+
+function ContinueInProjectButton({
+  state,
+  onContinueInProject,
+}: {
+  readonly state: ReturnType<typeof resolveContinueInProjectHeaderState>;
+  readonly onContinueInProject: (event: React.MouseEvent<HTMLButtonElement>) => void;
+}) {
+  const dragPress = useWindowDragPress();
+  return (
+    <Tooltip>
+      <TooltipTrigger
+        render={
+          <button
+            {...(dragPress ?? {})}
+            type="button"
+            aria-label="Continue in project"
+            aria-disabled={state.disabled || undefined}
+            data-disabled={state.disabled ? "true" : undefined}
+            className={cn(
+              "inline-flex h-6 shrink-0 items-center gap-1.5 rounded-md px-2 text-[11px] transition-colors",
+              state.disabled
+                ? "cursor-default text-muted-foreground/70 opacity-70"
+                : "cursor-pointer text-foreground/85 hover:bg-accent hover:text-foreground",
+            )}
+            onClick={state.disabled ? undefined : onContinueInProject}
+          >
+            <FolderInputIcon className="size-3.5" />
+            <span className="max-sm:hidden">Continue in project</span>
+          </button>
+        }
+      />
+      <TooltipPopup side="bottom">{state.tooltip}</TooltipPopup>
+    </Tooltip>
   );
 }
 
@@ -410,42 +517,13 @@ export const ChatHeader = memo(function ChatHeader({
           </h2>
         )}
         {forkContext ? (
-          <button
-            type="button"
-            className="translate-y-px inline-flex h-6 min-w-0 shrink-0 items-center rounded-md px-1.5 text-[11px] leading-none text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-            onClick={() => onOpenForkSourceThread(forkContext.sourceThreadId)}
-            aria-label={`Open source thread: ${forkContext.sourceThreadTitle}`}
-            title={`Forked from ${forkContext.sourceThreadTitle}`}
-          >
-            <span className="inline-flex min-w-0 items-center gap-1">
-              <GitForkIcon aria-hidden="true" className="size-3 shrink-0" />
-              <span className="hidden sm:inline">Forked from</span>
-              <span className="max-w-28 truncate text-foreground/80 sm:max-w-40">
-                {forkContext.sourceThreadTitle}
-              </span>
-            </span>
-          </button>
+          <ForkedFromChip forkContext={forkContext} onOpen={onOpenForkSourceThread} />
         ) : null}
         {parentContext ? (
           <StartedByChip parent={parentContext} onOpen={onOpenParentThread} />
         ) : null}
         {isLeadChat && activeThreadRef !== null ? (
-          <LeadChatCard
-            threadRef={activeThreadRef}
-            renderTrigger={(showCard) => (
-              <button
-                type="button"
-                data-testid="lead-chat-chip"
-                className={STARTED_BY_CHIP_CLASS}
-                onClick={showCard}
-              >
-                <span className="inline-flex min-w-0 items-center gap-1">
-                  <CrownIcon aria-hidden="true" className="size-3 shrink-0" />
-                  Lead chat
-                </span>
-              </button>
-            )}
-          />
+          <LeadChatChip threadRef={activeThreadRef} />
         ) : null}
         {outsideOrigin ? <OutsideOriginLabel origin={outsideOrigin} /> : null}
         {activeProjectName && !isGitRepo && sourceControlAvailable && (
@@ -482,29 +560,10 @@ export const ChatHeader = memo(function ChatHeader({
           />
         )}
         {onContinueInProject ? (
-          <Tooltip>
-            <TooltipTrigger
-              render={
-                <button
-                  type="button"
-                  aria-label="Continue in project"
-                  aria-disabled={continueInProjectState.disabled || undefined}
-                  data-disabled={continueInProjectState.disabled ? "true" : undefined}
-                  className={cn(
-                    "inline-flex h-6 shrink-0 items-center gap-1.5 rounded-md px-2 text-[11px] transition-colors",
-                    continueInProjectState.disabled
-                      ? "cursor-default text-muted-foreground/70 opacity-70"
-                      : "cursor-pointer text-foreground/85 hover:bg-accent hover:text-foreground",
-                  )}
-                  onClick={continueInProjectState.disabled ? undefined : onContinueInProject}
-                >
-                  <FolderInputIcon className="size-3.5" />
-                  <span className="max-sm:hidden">Continue in project</span>
-                </button>
-              }
-            />
-            <TooltipPopup side="bottom">{continueInProjectState.tooltip}</TooltipPopup>
-          </Tooltip>
+          <ContinueInProjectButton
+            state={continueInProjectState}
+            onContinueInProject={onContinueInProject}
+          />
         ) : null}
         {fileBrowserAvailable ? (
           <Tooltip>

@@ -1,3 +1,4 @@
+import { mergeProps } from "@base-ui/react/merge-props";
 import type { ContextMenuItem, EnvironmentId, ScopedThreadRef } from "@threadlines/contracts";
 import { useIsMutating } from "@tanstack/react-query";
 import {
@@ -9,6 +10,7 @@ import {
 } from "react";
 
 import { useTouchHoldMenu } from "../../hooks/useTouchHoldMenu";
+import { useWindowDragPress } from "../../hooks/useWindowDragPress";
 import { checkoutChangingGitMutationFilters } from "../../lib/gitReactQuery";
 import { useGitStatus } from "../../lib/gitStatusState";
 import { isMacPlatform } from "../../lib/utils";
@@ -219,6 +221,8 @@ export function HeaderSourceChanges({
     open: openMenu,
     onContextMenu: handleContextMenu,
   });
+  const hasCount = workingTreeChanges !== null || remoteBehindCount !== null;
+  const dragPress = useWindowDragPress({ enabled: hasCount });
 
   const dialogs = (
     <GitPullDialogs
@@ -226,9 +230,13 @@ export function HeaderSourceChanges({
       stashRecoveryAction={{ label: "Open Source tab", run: onOpenSourceTab }}
     />
   );
-  if (workingTreeChanges === null && remoteBehindCount === null) {
+  if (!hasCount) {
     return dialogs;
   }
+  const interactionProps = mergeProps<"button">(
+    remoteBehindCount !== null ? touchHold : undefined,
+    dragPress ?? undefined,
+  );
   return (
     <>
       {/* Hidden on a narrow header, where the room goes to the title; the
@@ -245,8 +253,9 @@ export function HeaderSourceChanges({
               aria-label={formatSourceChangesLabel({ workingTreeChanges, remoteBehindCount })}
               data-header-source-changes="true"
               // Only a branch with something to pull has a menu; elsewhere a
-              // right-click is left alone.
-              {...(remoteBehindCount !== null ? touchHold : {})}
+              // right-click is left alone. Merge with dragPress so neither
+              // handler set overwrites the other's pointer or click-capture hooks.
+              {...interactionProps}
             />
           }
         >
