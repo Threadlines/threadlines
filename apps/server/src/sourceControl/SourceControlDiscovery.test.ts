@@ -256,7 +256,10 @@ it.effect("reports implemented tools separately from locally available executabl
         implemented: item.implemented,
         status: item.status,
       })),
-      [{ kind: "git", implemented: true, status: "available" }],
+      [
+        { kind: "git", implemented: true, status: "available" },
+        { kind: "jj", implemented: true, status: "missing" },
+      ],
     );
     assert.deepStrictEqual(
       result.sourceControlProviders.map((item) => ({
@@ -533,7 +536,10 @@ it.effect("skips unavailable discovery commands before spawning probes", () => {
         kind: item.kind,
         status: item.status,
       })),
-      [{ kind: "git", status: "missing" }],
+      [
+        { kind: "git", status: "missing" },
+        { kind: "jj", status: "missing" },
+      ],
     );
     assert.deepStrictEqual(
       result.sourceControlProviders
@@ -607,6 +613,7 @@ it.effect("offers allowlisted Homebrew installs for missing macOS tools", () => 
       ),
       [
         ["git", "install"],
+        ["jj", "install"],
         ["github-cli", "install"],
         ["gitlab-cli", "install"],
         ["azure-cli", "install"],
@@ -798,7 +805,7 @@ it.effect("preserves timeout diagnostics when the azure-devops extension check t
 it.effect(
   "uses configured gitBinaryPath, exposes global gitDetails, and suppresses system Git update actions",
   () => {
-    const customGit = "/opt/custom/bin/git";
+    const customGit = "C:\\Program Files\\CustomGit\\bin\\git.exe";
     const invokedCommands: Array<{ readonly command: string; readonly args: readonly string[] }> =
       [];
     const processMock = {
@@ -942,3 +949,88 @@ it.effect("rejects relative gitBinaryPath values in discovery without spawning t
     assert.strictEqual(invokedCommands.includes("./tools/git"), false);
   }).pipe(Effect.provide(testLayer));
 });
+
+it.effect(
+  "uses configured jjBinaryPath, suppresses system install actions, and rejects wrong-OS jjBinaryPath on POSIX",
+  () => {
+    const customJj = "/opt/custom/bin/jj";
+    const invokedCommands: Array<string> = [];
+    const processMock = {
+      run: (input: VcsProcess.VcsProcessInput) => {
+        invokedCommands.push(input.command);
+        if (input.command === customJj && input.args[0] === "--version") {
+          return Effect.succeed(processOutput("jj 0.28.0\n"));
+        }
+        return Effect.fail(
+          new VcsProcessSpawnError({
+            operation: input.operation,
+            command: input.command,
+            cwd: input.cwd,
+            cause: new Error(`${input.command} not found`),
+          }),
+        );
+      },
+    } satisfies Partial<VcsProcess.VcsProcessShape>;
+
+    const makeDiscoveryLayer = (jjBinaryPath: string, commandAvailable: (cmd: string) => boolean) =>
+      Layer.effect(
+        SourceControlDiscovery.SourceControlDiscovery,
+        SourceControlDiscovery.make({
+          commandAvailable,
+          platform: "darwin",
+          latestVersionResolver: noLatestToolVersion,
+        }),
+      ).pipe(
+        Layer.provide(
+          ServerConfig.layerTest(process.cwd(), { prefix: "t3-source-control-custom-jj-" }),
+        ),
+        Layer.provide(ServerSettingsService.layerTest({ jjBinaryPath })),
+        Layer.provide(Layer.mock(VcsProcess.VcsProcess)(processMock)),
+        Layer.provide(
+          sourceControlProviderRegistryTestLayer({
+            process: processMock,
+            commandAvailable: () => false,
+            bitbucket: {
+              probeAuth: Effect.succeed({
+                status: "unauthenticated",
+                account: Option.none(),
+                host: Option.none(),
+                detail: Option.none(),
+              }),
+            },
+          }),
+        ),
+        Layer.provideMerge(NodeServices.layer),
+      );
+
+    return Effect.gen(function* () {
+      const validResult = yield* Effect.gen(function* () {
+        const discovery = yield* SourceControlDiscovery.SourceControlDiscovery;
+        return yield* discovery.discover;
+      }).pipe(
+        Effect.provide(
+          makeDiscoveryLayer(customJj, (command) => command === customJj || command === "brew"),
+        ),
+      );
+      const jjItem = validResult.versionControlSystems.find((item) => item.kind === "jj");
+      assert.ok(jjItem);
+      assert.strictEqual(jjItem.status, "available");
+      assert.strictEqual(jjItem.executable, customJj);
+      assert.strictEqual(Option.getOrNull(jjItem.version), "jj 0.28.0");
+      assert.strictEqual(
+        jjItem.versionAdvisory?.actions.some((action) => action.kind === "runUpdate") ?? false,
+        false,
+      );
+
+      // A Windows drive path must be rejected on macOS/Linux before spawning.
+      const wrongOsResult = yield* Effect.gen(function* () {
+        const discovery = yield* SourceControlDiscovery.SourceControlDiscovery;
+        return yield* discovery.discover;
+      }).pipe(Effect.provide(makeDiscoveryLayer("C:/tools/jj.exe", () => true)));
+      const wrongOsJj = wrongOsResult.versionControlSystems.find((item) => item.kind === "jj");
+      assert.ok(wrongOsJj);
+      assert.strictEqual(wrongOsJj.status, "missing");
+      assert.strictEqual(invokedCommands.includes("C:/tools/jj.exe"), false);
+    });
+  },
+);

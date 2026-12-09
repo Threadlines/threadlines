@@ -1242,6 +1242,94 @@ describe("ChatView (full app): add project", () => {
     }
   });
 
+  it("offers Git and Jujutsu in New project when vcsJujutsu is supported and jj is installed", async () => {
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot: createSnapshotForTargetUser({
+        targetMessageId: "msg-user-new-project-jj" as MessageId,
+        targetText: "new project jj",
+      }),
+      configureFixture: (nextFixture) => withPrimaryCapabilities(nextFixture, { vcsJujutsu: true }),
+      resolveRpc: (body) => {
+        if (body._tag === WS_METHODS.serverDiscoverSourceControl) {
+          return {
+            versionControlSystems: [
+              {
+                kind: "git",
+                label: "Git",
+                executable: "git",
+                implemented: true,
+                status: "available",
+                version: Option.some("git version 2.50.0"),
+                installHint: "Install Git.",
+                detail: Option.none(),
+              },
+              {
+                kind: "jj",
+                label: "Jujutsu",
+                executable: "jj",
+                implemented: true,
+                status: "available",
+                version: Option.some("jj 0.28.0"),
+                installHint: "Install Jujutsu.",
+                detail: Option.none(),
+              },
+            ],
+            sourceControlProviders: [],
+          };
+        }
+        if (body._tag === WS_METHODS.filesystemBrowse) {
+          return {
+            parentPath: "/repo",
+            entries: [],
+          };
+        }
+        if (body._tag === ORCHESTRATION_WS_METHODS.dispatchCommand) {
+          return {
+            sequence: fixture.snapshot.snapshotSequence + 1,
+          };
+        }
+        return undefined;
+      },
+    });
+
+    try {
+      await waitForServerConfigToApply();
+      await page.getByTestId("sidebar-add-project-trigger").click();
+      await clickCommandPaletteAction("New project");
+
+      const form = page.getByTestId("add-project-new-form");
+      await expect.element(form).toBeInTheDocument();
+      await form.getByLabelText("Project name").fill("jj-fresh-app");
+
+      await expect.element(form.getByText("Initialize repository")).toBeVisible();
+      await form.getByRole("button", { name: "Jujutsu" }).click();
+      await form.getByRole("button", { name: "Create project" }).click();
+
+      await vi.waitFor(
+        () => {
+          expect(
+            wsRequests.find(
+              (request) =>
+                request._tag === ORCHESTRATION_WS_METHODS.dispatchCommand &&
+                request.type === "project.create",
+            ),
+          ).toMatchObject({
+            type: "project.create",
+            title: "jj-fresh-app",
+            workspaceRoot: "/repo/jj-fresh-app",
+            createWorkspaceRootIfMissing: true,
+            initializeGit: true,
+            vcsKind: "jj",
+          });
+        },
+        { timeout: 8_000, interval: 16 },
+      );
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
   it("offers creating a bare folder name in Local folder browse instead of dead-ending", async () => {
     const mounted = await mountChatView({
       viewport: DEFAULT_VIEWPORT,

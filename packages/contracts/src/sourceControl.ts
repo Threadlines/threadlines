@@ -186,6 +186,7 @@ export const SourceControlToolUpdateTarget = Schema.Literals([
   "git",
   "gitlab-cli",
   "azure-cli",
+  "jj",
 ]);
 export type SourceControlToolUpdateTarget = typeof SourceControlToolUpdateTarget.Type;
 

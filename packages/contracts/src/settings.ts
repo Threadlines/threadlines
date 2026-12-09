@@ -1152,6 +1152,8 @@ export const ServerSettings = Schema.Struct({
   ),
   /** Optional custom `git` executable path. Empty uses `git` from PATH. */
   gitBinaryPath: TrimmedString.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
+  /** Optional custom `jj` executable path. Empty uses `jj` from PATH. */
+  jjBinaryPath: TrimmedString.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
   /** Whether remote ref fetches prune deleted remote-tracking branches. */
   gitFetchPrune: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   /** Preferred remote protocol when cloning or publishing repositories. */
@@ -1556,6 +1558,7 @@ export const ServerSettingsPatch = Schema.Struct({
   usageAnalyticsEnabled: Schema.optionalKey(Schema.Boolean),
   automaticGitFetchInterval: Schema.optionalKey(Schema.DurationFromMillis),
   gitBinaryPath: Schema.optionalKey(TrimmedString),
+  jjBinaryPath: Schema.optionalKey(TrimmedString),
   gitFetchPrune: Schema.optionalKey(Schema.Boolean),
   sourceControlRemoteProtocol: Schema.optionalKey(SourceControlCloneProtocol),
   sourceControlDefaultCommitAction: Schema.optionalKey(SourceControlDefaultCommitAction),

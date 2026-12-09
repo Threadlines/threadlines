@@ -121,27 +121,82 @@ export function normalizeBranchPrefix(raw: string | null | undefined): string {
   return trimMatchingCharacters(joined, isOuterSeparator);
 }
 
-/**
- * Validate an optional custom `gitBinaryPath` setting. Returns `null` when
- * blank, bare `"git"`, or an absolute path; returns a user-facing error message
- * for relative paths so a checked-out repository can never supply the server's
- * Git executable.
- */
-export function validateCustomGitBinaryPath(raw: string | null | undefined): string | null {
-  const trimmed = raw?.trim() ?? "";
-  if (trimmed.length === 0 || trimmed === "git") {
+export type CustomBinaryPathPlatform = "posix" | "windows" | "any";
+
+function validateCustomVcsBinaryPath(input: {
+  readonly raw: string | null | undefined;
+  readonly defaultCommand: "git" | "jj";
+  readonly label: "Git" | "Jujutsu";
+  readonly examplePosix: string;
+  readonly exampleWindows: string;
+  readonly platform: CustomBinaryPathPlatform;
+}): string | null {
+  const trimmed = input.raw?.trim() ?? "";
+  if (trimmed.length === 0 || trimmed === input.defaultCommand) {
     return null;
   }
   if (trimmed.includes("\0")) {
-    return "Git binary path contains invalid characters.";
+    return `${input.label} binary path contains invalid characters.`;
   }
   const isPosixAbsolute = trimmed.startsWith("/");
   const isWindowsDriveAbsolute = /^[a-zA-Z]:[\\/]/u.test(trimmed);
-  const isWindowsUncAbsolute = /^\\\\[^\\]+\\[^\\]+/u.test(trimmed);
+  const isWindowsUncAbsolute = /^(?:\\\\|\/\/)[^\\/]+[\\/][^\\/]+/u.test(trimmed);
+  if (input.platform === "posix") {
+    if (isPosixAbsolute) {
+      return null;
+    }
+    return `${input.label} binary path must be an absolute path (for example ${input.examplePosix}), or leave blank to use ${input.defaultCommand} from PATH.`;
+  }
+  if (input.platform === "windows") {
+    if (isWindowsDriveAbsolute || isWindowsUncAbsolute) {
+      return null;
+    }
+    return `${input.label} binary path must be an absolute Windows path (for example ${input.exampleWindows}), or leave blank to use ${input.defaultCommand} from PATH.`;
+  }
   if (isPosixAbsolute || isWindowsDriveAbsolute || isWindowsUncAbsolute) {
     return null;
   }
-  return "Git binary path must be an absolute path (for example /opt/homebrew/bin/git), or leave blank to use git from PATH.";
+  return `${input.label} binary path must be an absolute path (for example ${input.examplePosix}), or leave blank to use ${input.defaultCommand} from PATH.`;
+}
+
+/**
+ * Validate an optional custom `gitBinaryPath` setting. Returns `null` when
+ * blank, bare `"git"`, or an absolute path for `platform`; returns a
+ * user-facing error message for relative or wrong-OS paths so a checked-out
+ * repository can never supply the server's Git executable.
+ */
+export function validateCustomGitBinaryPath(
+  raw: string | null | undefined,
+  platform: CustomBinaryPathPlatform = "any",
+): string | null {
+  return validateCustomVcsBinaryPath({
+    raw,
+    defaultCommand: "git",
+    label: "Git",
+    examplePosix: "/opt/homebrew/bin/git",
+    exampleWindows: "C:\\Program Files\\Git\\cmd\\git.exe",
+    platform,
+  });
+}
+
+/**
+ * Validate an optional custom `jjBinaryPath` setting. Returns `null` when
+ * blank, bare `"jj"`, or an absolute path for `platform`; returns a
+ * user-facing error message for relative or wrong-OS paths so a checked-out
+ * repository can never supply the server's Jujutsu executable.
+ */
+export function validateCustomJjBinaryPath(
+  raw: string | null | undefined,
+  platform: CustomBinaryPathPlatform = "any",
+): string | null {
+  return validateCustomVcsBinaryPath({
+    raw,
+    defaultCommand: "jj",
+    label: "Jujutsu",
+    examplePosix: "/opt/homebrew/bin/jj",
+    exampleWindows: "C:\\Users\\you\\AppData\\Local\\Programs\\jj\\jj.exe",
+    platform,
+  });
 }
 
 export type WorktreesDirectoryPlatform = "posix" | "windows" | "any";

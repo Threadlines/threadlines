@@ -32,6 +32,8 @@ import {
 import { ServerConfig } from "../config.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import * as JjVcsWorkflow from "../vcs/JjVcsWorkflow.ts";
+import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
 import * as SourceControlProviderRegistry from "./SourceControlProviderRegistry.ts";
 const isSourceControlRepositoryError = Schema.is(SourceControlRepositoryError);
 
@@ -136,6 +138,8 @@ export const make = Effect.fn("makeSourceControlRepositoryService")(function* ()
   const config = yield* ServerConfig;
   const fileSystem = yield* FileSystem.FileSystem;
   const git = yield* GitVcsDriver.GitVcsDriver;
+  const jjWorkflow = yield* Effect.serviceOption(JjVcsWorkflow.JjVcsWorkflow);
+  const vcsRegistry = yield* Effect.serviceOption(VcsDriverRegistry.VcsDriverRegistry);
   const path = yield* Path.Path;
   const providers = yield* SourceControlProviderRegistry.SourceControlProviderRegistry;
   const serverSettings = yield* Effect.serviceOption(ServerSettingsService);
@@ -588,6 +592,158 @@ export const make = Effect.fn("makeSourceControlRepositoryService")(function* ()
             })
           : input.repository.trim();
       const provider = yield* providers.get(providerKind);
+      // Propagate VCS detection failures instead of silently falling back to Git
+      // (VcsDriverRegistry already handles the narrow default-ENOENT colocated fallback).
+      const detectedVcs = Option.isSome(vcsRegistry)
+        ? yield* vcsRegistry.value.detect({ cwd: input.cwd })
+        : null;
+      const useJjWorkflow = detectedVcs?.kind === "jj" && Option.isSome(jjWorkflow);
+
+      if (useJjWorkflow && detectedVcs !== null) {
+        const jj = jjWorkflow.value;
+        // Propagate local inspection errors BEFORE creating a remote so a transient
+        // timeout never creates an empty remote or misreports a populated repo.
+        const [localDetails, localBranches] = yield* Effect.all([
+          jj.statusDetails(input.cwd),
+          jj.listLocalBranchNames(input.cwd),
+        ]);
+        const isNonRootSha = (sha: string | null | undefined): sha is string =>
+          typeof sha === "string" && sha.length > 0 && !/^0+$/u.test(sha);
+        type JjPublishTarget =
+          | {
+              readonly kind: "bookmark";
+              readonly name: string;
+              readonly isDefault: boolean;
+              readonly commitSha: string;
+            }
+          | { readonly kind: "completed_parent"; readonly revision: string }
+          | null;
+        let publishTarget: JjPublishTarget = null;
+        if (localDetails.branch && isNonRootSha(localDetails.headSha)) {
+          publishTarget = {
+            kind: "bookmark",
+            name: localDetails.branch,
+            isDefault: localDetails.isDefaultBranch,
+            commitSha: localDetails.headSha,
+          };
+        } else {
+          const resolveHeadCommit = detectedVcs.driver.checkpoints?.resolveHeadCommit;
+          if (!resolveHeadCommit) {
+            return yield* repositoryError({
+              operation: "publishRepository",
+              provider: providerKind,
+              detail: "Could not inspect the Jujutsu repository's completed revision.",
+            });
+          }
+          const completedParentSha = yield* resolveHeadCommit(input.cwd);
+          if (isNonRootSha(completedParentSha)) {
+            publishTarget = {
+              kind: "completed_parent",
+              revision: completedParentSha,
+            };
+          }
+        }
+
+        const urls = yield* provider.createRepository({
+          cwd: input.cwd,
+          ...(authorizedHost !== undefined ? { host: authorizedHost } : {}),
+          repository: validatedRepository,
+          visibility: input.visibility,
+          ...(input.description ? { description: input.description.trim() } : {}),
+          ...(input.team ? { team: input.team.trim() } : {}),
+        });
+        const effectiveProtocol = yield* resolveEffectiveProtocol({
+          provider: providerKind,
+          ...(authorizedHost !== undefined ? { host: authorizedHost } : {}),
+          requestedProtocol: input.protocol,
+        });
+        const remoteUrl = selectRemoteUrl(urls, effectiveProtocol);
+        const remoteName = yield* jj.ensureRemote({
+          cwd: input.cwd,
+          preferredName: input.remoteName?.trim() || "origin",
+          url: remoteUrl,
+        });
+        const providerDefaultBranch =
+          urls.defaultBranch ??
+          (yield* provider
+            .getDefaultBranch({
+              cwd: input.cwd,
+              context: {
+                provider: {
+                  kind: providerKind,
+                  name: providerKind,
+                  baseUrl: repositoryBaseUrl(urls.url),
+                },
+                remoteName,
+                remoteUrl,
+              },
+            })
+            .pipe(Effect.catch(() => Effect.succeed(null)))) ??
+          "main";
+
+        if (publishTarget === null) {
+          return {
+            repository: toRepositoryInfo(providerKind, urls),
+            remoteName,
+            remoteUrl,
+            branch: localDetails.branch ?? providerDefaultBranch,
+            status: "remote_added" as const,
+          };
+        }
+
+        let publishBranch: string;
+        let expectedCommitSha: string;
+        if (publishTarget.kind === "bookmark") {
+          publishBranch = publishTarget.name;
+          expectedCommitSha = publishTarget.commitSha;
+          if (
+            publishTarget.isDefault &&
+            publishBranch !== providerDefaultBranch &&
+            !localBranches.includes(providerDefaultBranch)
+          ) {
+            const renamed = yield* jj.renameBranch({
+              cwd: input.cwd,
+              oldBranch: publishBranch,
+              newBranch: providerDefaultBranch,
+            });
+            publishBranch = renamed.branch;
+          }
+        } else {
+          publishBranch = providerDefaultBranch;
+          expectedCommitSha = publishTarget.revision;
+          if (localBranches.includes(publishBranch)) {
+            return {
+              repository: toRepositoryInfo(providerKind, urls),
+              remoteName,
+              remoteUrl,
+              branch: publishBranch,
+              status: "remote_added" as const,
+            };
+          }
+          yield* jj.createBookmarkAtRevision({
+            cwd: input.cwd,
+            refName: publishBranch,
+            revision: publishTarget.revision,
+            setActive: true,
+          });
+        }
+
+        const pushResult = yield* jj.pushBookmark({
+          cwd: input.cwd,
+          bookmark: publishBranch,
+          remoteName,
+          expectedCommitSha,
+        });
+        return {
+          repository: toRepositoryInfo(providerKind, urls),
+          remoteName,
+          remoteUrl,
+          branch: pushResult.branch,
+          ...(pushResult.upstreamBranch ? { upstreamBranch: pushResult.upstreamBranch } : {}),
+          status: "pushed" as const,
+        };
+      }
+
       const localDetails = yield* git
         .statusDetails(input.cwd)
         .pipe(Effect.catch(() => Effect.succeed(null)));

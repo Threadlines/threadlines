@@ -1051,13 +1051,14 @@ export default function DiffPanel({ mode = "inline", onClose, embedded = false }
         diffMode === "workingTree"
           ? gitStatusQuery.data?.workingTree.files.find((file) => file.path === filePath)
           : undefined;
+      const isJj = gitStatusQuery.data?.vcsKind === "jj";
       const canMutate =
         diffMode === "workingTree" && activeEnvironmentId !== null && activeCwd !== undefined;
       const gitItems: ContextMenuItem<DiffFileContextAction>[] = [
-        ...(canMutate && statusFile?.worktreeStatus
+        ...(canMutate && !isJj && statusFile?.worktreeStatus
           ? [{ id: "stage" as const, label: "Stage changes", disabled: isFileMutationRunning }]
           : []),
-        ...(canMutate && statusFile?.indexStatus
+        ...(canMutate && !isJj && statusFile?.indexStatus
           ? [{ id: "unstage" as const, label: "Unstage changes", disabled: isFileMutationRunning }]
           : []),
         ...(canMutate && statusFile?.worktreeStatus
@@ -1783,7 +1784,9 @@ export default function DiffPanel({ mode = "inline", onClose, embedded = false }
             <AlertDialogTitle>Discard changes?</AlertDialogTitle>
             <AlertDialogDescription>
               {pendingDiscardDiffFile
-                ? `Discard unstaged changes to ${pendingDiscardDiffFile.filePath}. Staged changes will be preserved.${pendingDiscardDiffFile.isUntracked ? " Untracked files will be deleted." : ""} This cannot be undone.`
+                ? gitStatusQuery.data?.vcsKind === "jj"
+                  ? `Discard working-copy changes to ${pendingDiscardDiffFile.filePath}.${pendingDiscardDiffFile.isUntracked ? " New files will be deleted." : ""} This cannot be undone.`
+                  : `Discard unstaged changes to ${pendingDiscardDiffFile.filePath}. Staged changes will be preserved.${pendingDiscardDiffFile.isUntracked ? " Untracked files will be deleted." : ""} This cannot be undone.`
                 : "Discard selected working tree changes. This cannot be undone."}
             </AlertDialogDescription>
           </AlertDialogHeader>

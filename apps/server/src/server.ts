@@ -595,6 +595,8 @@ const GitAuthRemediationLayerLive = GitAuthRemediationService.layer.pipe(
 
 const SourceControlRepositoryServiceLayerLive = SourceControlRepositoryService.layer.pipe(
   Layer.provideMerge(GitVcsDriver.layer),
+  Layer.provideMerge(JjVcsWorkflowLayerLive),
+  Layer.provideMerge(VcsDriverRegistryLayerLive),
   Layer.provideMerge(SourceControlProviderRegistryLayerLive),
 );
 

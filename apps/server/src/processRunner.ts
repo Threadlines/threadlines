@@ -8,7 +8,9 @@ import * as PlatformError from "effect/PlatformError";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import { ChildProcessSpawner } from "effect/process";
+import type { ServerSettingsError } from "@threadlines/contracts";
 import { hideWindowsConsole, makeCommandWithShell } from "@threadlines/shared/childProcess";
+import { validateCustomJjBinaryPath } from "@threadlines/shared/git";
 import { ServerSettingsService } from "./serverSettings.ts";
 import { type GitLaunch, resolveGitLaunch, spawnGitWithFallback } from "./vcs/gitLaunch.ts";
 import {
@@ -230,10 +232,15 @@ function finalizeRunProcess<R>(
   );
 }
 
+export class InvalidJjBinaryPathError extends Data.TaggedError("InvalidJjBinaryPathError")<{
+  readonly message: string;
+}> {}
+
 const runProcessCore = Effect.fn("processRunner.runProcessCore")(function* (
   spawner: ChildProcessSpawner.ChildProcessSpawner["Service"],
   input: ProcessRunInput,
-  readGitBinaryPath: Effect.Effect<string>,
+  readGitBinaryPath: Effect.Effect<string, ServerSettingsError>,
+  readJjBinaryPath: Effect.Effect<string, ServerSettingsError>,
 ): Effect.fn.Return<ProcessRunOutput, ProcessRunError, Scope.Scope> {
   const maxOutputBytes = input.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
   const outputMode = input.outputMode ?? "error";
@@ -262,19 +269,35 @@ const runProcessCore = Effect.fn("processRunner.runProcessCore")(function* (
       ),
     );
   };
-  // Git started directly (not through a shell) follows the same launch rules
-  // (including any custom gitBinaryPath setting) as the git driver itself.
+  // Git and Jujutsu started directly (not through a shell) honor their custom
+  // binary path settings and reject invalid relative/wrong-OS paths before spawn.
   const gitEnv = { ...process.env, ...input.env };
-  const gitBinaryPath = input.command === "git" && !input.shell ? yield* readGitBinaryPath : "";
-  const child = yield* (
-    input.command === "git" && !input.shell
-      ? spawnGitWithFallback(
-          yield* resolveGitLaunch(input.args, gitEnv, gitBinaryPath),
-          gitEnv,
-          spawn,
-        )
-      : spawn(null)
-  ).pipe(
+  const child = yield* Effect.gen(function* () {
+    if (input.command === "git" && !input.shell) {
+      const gitBinaryPath = yield* readGitBinaryPath;
+      const launch = yield* resolveGitLaunch(input.args, gitEnv, gitBinaryPath);
+      return yield* spawnGitWithFallback(launch, gitEnv, spawn);
+    }
+    if (input.command === "jj" && !input.shell) {
+      const jjBinaryPath = yield* readJjBinaryPath;
+      const explicitJj = jjBinaryPath.trim();
+      if (explicitJj.length > 0 && explicitJj !== "jj") {
+        const invalidReason = validateCustomJjBinaryPath(
+          explicitJj,
+          process.platform === "win32" ? "windows" : "posix",
+        );
+        if (invalidReason !== null) {
+          return yield* Effect.fail(new InvalidJjBinaryPathError({ message: invalidReason }));
+        }
+        return yield* spawn({
+          command: explicitJj,
+          explicit: true,
+          env: {},
+        });
+      }
+    }
+    return yield* spawn(null);
+  }).pipe(
     Effect.mapError(
       (cause) =>
         new ProcessSpawnError({
@@ -356,17 +379,24 @@ const runProcessCore = Effect.fn("processRunner.runProcessCore")(function* (
 export const make = Effect.fn("makeProcessRunner")(function* () {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const serverSettings = yield* Effect.serviceOption(ServerSettingsService);
-  const readGitBinaryPath: Effect.Effect<string> = Option.match(serverSettings, {
-    onNone: () => Effect.succeed(""),
-    onSome: (service) =>
-      service.readStored.pipe(
-        Effect.map((settings) => settings.gitBinaryPath),
-        Effect.catch(() => Effect.succeed("")),
-      ),
-  });
+  const readGitBinaryPath: Effect.Effect<string, ServerSettingsError> = Option.match(
+    serverSettings,
+    {
+      onNone: () => Effect.succeed(""),
+      onSome: (service) =>
+        service.readStored.pipe(Effect.map((settings) => settings.gitBinaryPath)),
+    },
+  );
+  const readJjBinaryPath: Effect.Effect<string, ServerSettingsError> = Option.match(
+    serverSettings,
+    {
+      onNone: () => Effect.succeed(""),
+      onSome: (service) => service.readStored.pipe(Effect.map((settings) => settings.jjBinaryPath)),
+    },
+  );
 
   const run: ProcessRunnerShape["run"] = (input) =>
-    finalizeRunProcess(runProcessCore(spawner, input, readGitBinaryPath), input);
+    finalizeRunProcess(runProcessCore(spawner, input, readGitBinaryPath, readJjBinaryPath), input);
 
   return ProcessRunner.of({
     run,

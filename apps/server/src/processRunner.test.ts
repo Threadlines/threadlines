@@ -11,13 +11,16 @@ import { TestClock } from "effect/testing";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import {
+  InvalidJjBinaryPathError,
   isWindowsCommandNotFound,
   ProcessOutputLimitError,
   ProcessRunner,
+  ProcessSpawnError,
   ProcessTimeoutError,
   layer as ProcessRunnerLive,
   type ProcessRunInput,
 } from "./processRunner.ts";
+import { ServerSettingsService } from "./serverSettings.ts";
 import { GitInstallProbe, type GitInstallProbeShape } from "./vcs/gitLaunch.ts";
 
 type ChildProcessCommand = {
@@ -372,6 +375,54 @@ describe("runProcess", () => {
         stderrTruncated: false,
       });
     }),
+  );
+
+  it.effect(
+    "uses configured jjBinaryPath directly and rejects invalid relative or wrong-OS paths",
+    () => {
+      const validCustomJj =
+        process.platform === "win32" ? "C:\\tools\\jj.exe" : "/opt/custom/bin/jj";
+      const invalidCustomJj =
+        process.platform === "win32" ? "/opt/custom/bin/jj" : "C:/tools/jj.exe";
+      const spawned: string[] = [];
+      const spawner = ChildProcessSpawner.make((command) => {
+        const { command: executable } = asChildProcessCommand(command);
+        spawned.push(executable);
+        return Effect.succeed(makeHandle({ stdout: "jj 0.28.0\n" }));
+      });
+      const runWithJjPath = (jjBinaryPath: string) =>
+        Effect.gen(function* () {
+          const runner = yield* ProcessRunner;
+          return yield* runner.run({ command: "jj", args: ["--version"] });
+        }).pipe(
+          Effect.provide(
+            ProcessRunnerLive.pipe(
+              Layer.provide(Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner)),
+              Layer.provide(ServerSettingsService.layerTest({ jjBinaryPath })),
+            ),
+          ),
+        );
+
+      return Effect.gen(function* () {
+        const ok = yield* runWithJjPath(validCustomJj);
+        expect(ok.stdout).toBe("jj 0.28.0\n");
+        expect(spawned).toEqual([validCustomJj]);
+
+        const wrongOsErr = yield* runWithJjPath(invalidCustomJj).pipe(Effect.flip);
+        expect(wrongOsErr).toBeInstanceOf(ProcessSpawnError);
+        if (wrongOsErr instanceof ProcessSpawnError) {
+          expect(wrongOsErr.cause).toBeInstanceOf(InvalidJjBinaryPathError);
+        }
+        expect(spawned).toEqual([validCustomJj]);
+
+        const relativeErr = yield* runWithJjPath("./tools/jj").pipe(Effect.flip);
+        expect(relativeErr).toBeInstanceOf(ProcessSpawnError);
+        if (relativeErr instanceof ProcessSpawnError) {
+          expect(relativeErr.cause).toBeInstanceOf(InvalidJjBinaryPathError);
+        }
+        expect(spawned).toEqual([validCustomJj]);
+      });
+    },
   );
 });
 

@@ -115,7 +115,12 @@ export function buildWorkingTreeStatusDigest(status: VcsStatusResult | null): st
       ].join(":"),
     )
     .toSorted();
-  return [status.refName ?? "", ...fileParts].join("\n");
+  return [
+    status.vcsKind ?? "git",
+    status.refName ?? "",
+    status.jj?.changeId ?? "",
+    ...fileParts,
+  ].join("\n");
 }
 
 const HUNK_HEADER_PATTERN = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;

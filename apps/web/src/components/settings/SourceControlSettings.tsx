@@ -41,7 +41,9 @@ import {
   buildWorkBranchName,
   normalizeBranchPrefix,
   validateCustomGitBinaryPath,
+  validateCustomJjBinaryPath,
   validateWorktreesDirectory,
+  type CustomBinaryPathPlatform,
   type WorktreesDirectoryPlatform,
 } from "@threadlines/shared/git";
 import { createModelSelection } from "@threadlines/shared/model";
@@ -178,6 +180,7 @@ import {
   GitLabIcon,
   type Icon,
 } from "../Icons";
+import { JujutsuIcon } from "../ToolIcons";
 import { RedactedSensitiveText } from "./RedactedSensitiveText";
 import {
   SETTINGS_GROUP_ROW_CLASS,
@@ -221,6 +224,7 @@ const SOURCE_CONTROL_PROVIDER_ICONS: Partial<Record<SourceControlProviderKind, I
 
 const VCS_ICONS: Partial<Record<VcsDriverKind, Icon>> = {
   git: GitIcon,
+  jj: JujutsuIcon,
 };
 
 const SOURCE_CONTROL_SKELETON_ROWS = ["primary", "secondary"] as const;
@@ -490,6 +494,10 @@ function itemSummary({
     );
   }
 
+  if (!isProviderDiscoveryItem(item) && item.kind === "jj") {
+    return <span>Ready for local repositories, bookmarks, and workspaces.</span>;
+  }
+
   return <span>Ready for local repositories and worktrees.</span>;
 }
 
@@ -740,9 +748,9 @@ function DiscoveryItemRow({
                   environmentId={environmentId}
                   label={item.label}
                 />
-              ) : item.kind === "git" || item.kind === "github" ? (
+              ) : item.kind === "git" || item.kind === "jj" || item.kind === "github" ? (
                 <SourceControlToolProgress
-                  target={item.kind === "git" ? "git" : "github-cli"}
+                  target={item.kind === "git" ? "git" : item.kind === "jj" ? "jj" : "github-cli"}
                   environmentId={environmentId}
                 />
               ) : null}
@@ -1031,16 +1039,23 @@ export function FetchIntervalRow() {
 }
 
 export function GitBinaryPathRow() {
-  const { settings, environmentId, isConfigReady, updateSettingsAndPersist } =
+  const { settings, descriptor, environmentId, isConfigReady, updateSettingsAndPersist } =
     useScopedSourceControlServerSettings();
   const gitBinaryPath = settings.gitBinaryPath;
   const [validationError, setValidationError] = useState<string | null>(null);
   const [isSaving, setIsSaving] = useState(false);
 
+  const binaryPlatform: CustomBinaryPathPlatform =
+    descriptor?.platform.os === "windows"
+      ? "windows"
+      : descriptor?.platform.os === "darwin" || descriptor?.platform.os === "linux"
+        ? "posix"
+        : "any";
+
   const commitPath = (next: string) => {
     if (!isConfigReady) return;
     const trimmed = next.trim();
-    const invalidReason = validateCustomGitBinaryPath(trimmed);
+    const invalidReason = validateCustomGitBinaryPath(trimmed, binaryPlatform);
     if (invalidReason !== null) {
       setValidationError(invalidReason);
       return;
@@ -1175,6 +1190,135 @@ function GitDetailsDisclosure({
   );
 }
 
+export function JjBinaryPathRow() {
+  const { settings, descriptor, environmentId, isConfigReady, updateSettingsAndPersist } =
+    useScopedSourceControlServerSettings();
+  const jjBinaryPath = settings.jjBinaryPath;
+  const [validationError, setValidationError] = useState<string | null>(null);
+  const [isSaving, setIsSaving] = useState(false);
+
+  const binaryPlatform: CustomBinaryPathPlatform =
+    descriptor?.platform.os === "windows"
+      ? "windows"
+      : descriptor?.platform.os === "darwin" || descriptor?.platform.os === "linux"
+        ? "posix"
+        : "any";
+
+  const commitPath = (next: string) => {
+    if (!isConfigReady) return;
+    const trimmed = next.trim();
+    const invalidReason = validateCustomJjBinaryPath(trimmed, binaryPlatform);
+    if (invalidReason !== null) {
+      setValidationError(invalidReason);
+      return;
+    }
+    setValidationError(null);
+    if (trimmed === jjBinaryPath) return;
+    setIsSaving(true);
+    void updateSettingsAndPersist({ jjBinaryPath: trimmed }, { optimistic: false })
+      .then(() => {
+        setValidationError(null);
+        return refreshSourceControlDiscovery({ environmentId, force: true });
+      })
+      .catch((error: unknown) => {
+        setValidationError(
+          error instanceof Error ? error.message : "Could not save Jujutsu binary path.",
+        );
+      })
+      .finally(() => {
+        setIsSaving(false);
+      });
+  };
+
+  return (
+    <SettingsRow
+      place="sourceControl.jjBinaryPath"
+      status={
+        validationError ? (
+          <span className="text-destructive-foreground">{validationError}</span>
+        ) : null
+      }
+      resetAction={
+        isConfigReady && jjBinaryPath.length > 0 ? (
+          <SettingResetButton label="Jujutsu binary path" onClick={() => commitPath("")} />
+        ) : null
+      }
+      control={
+        <DraftInput
+          key={environmentId ?? "primary"}
+          size="sm"
+          className="w-full font-mono text-xs sm:w-56"
+          value={jjBinaryPath}
+          placeholder="jj"
+          spellCheck={false}
+          aria-label="Jujutsu binary path"
+          disabled={!isConfigReady || isSaving}
+          onCommit={commitPath}
+        />
+      }
+    />
+  );
+}
+
+function JjDetailsDisclosure({ jjItem }: { readonly jjItem: VcsDiscoveryItem | undefined }) {
+  const { settings, descriptor, isPrimaryBackend } = useScopedSourceControlServerSettings();
+  const jjBinaryPath = settings.jjBinaryPath;
+  const hash = useLocation({ select: (location) => location.hash });
+  const arrivedAtBinaryPath = placeIdFromArrivalHash(hash) === "sourceControl.jjBinaryPath";
+  const [userExpanded, setUserExpanded] = useState<{
+    readonly hash: string;
+    readonly open: boolean;
+  } | null>(null);
+
+  const open =
+    userExpanded !== null && (!arrivedAtBinaryPath || userExpanded.hash === hash)
+      ? userExpanded.open
+      : jjBinaryPath.length > 0 || arrivedAtBinaryPath;
+
+  const summaryHint =
+    jjBinaryPath.length > 0
+      ? jjBinaryPath
+      : jjItem?.executable && jjItem.executable !== "jj"
+        ? jjItem.executable
+        : null;
+
+  const content = (
+    <>
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={() => setUserExpanded({ hash, open: !open })}
+        className={cn(
+          SETTINGS_GROUP_ROW_CLASS,
+          "flex w-full items-center justify-between gap-3 px-3.5 py-2.5 text-left transition-colors hover:bg-muted/40 focus-ring",
+        )}
+      >
+        <span className="flex min-w-0 items-center gap-2 text-[13px] font-medium text-foreground">
+          <ChevronRightIcon
+            className={cn(
+              "size-3.5 shrink-0 text-muted-foreground transition-transform",
+              open && "rotate-90",
+            )}
+            aria-hidden
+          />
+          <span className="shrink-0">Jujutsu details</span>
+          {summaryHint ? (
+            <span className="truncate font-normal text-muted-foreground">{summaryHint}</span>
+          ) : null}
+        </span>
+      </button>
+      <div hidden={!open} className={SETTINGS_GROUP_ROW_CLASS}>
+        <JjBinaryPathRow />
+      </div>
+    </>
+  );
+
+  if (isPrimaryBackend) {
+    return <ShownPlace place="sourceControl.jjBinaryPath">{content}</ShownPlace>;
+  }
+  return descriptor?.capabilities.vcsJujutsu === true ? content : null;
+}
+
 export function FetchPruneRow() {
   const { settings, isConfigReady, updateSettings } = useScopedSourceControlServerSettings();
   const gitFetchPrune = settings.gitFetchPrune;
@@ -1264,6 +1408,7 @@ const DEVICE_ONLY_SOURCE_CONTROL_PLACES = new Set<string>([
 const COMPUTER_ONLY_SOURCE_CONTROL_PLACES = new Set<string>([
   "sourceControl.versionControl",
   "sourceControl.gitBinaryPath",
+  "sourceControl.jjBinaryPath",
   "sourceControl.fetchInterval",
   "sourceControl.fetchPrune",
   "sourceControl.remoteProtocol",
@@ -3358,6 +3503,7 @@ function SourceControlConnectedBody({
   );
 
   const gitDiscoveryItem = implementedVcs.find((item) => item.kind === "git");
+  const jjDiscoveryItem = implementedVcs.find((item) => item.kind === "jj");
   const scopeSectionKey = `${environmentId ?? "primary"}:${selectedProject?.id ?? "computer"}`;
 
   if (selectedProject !== null) {
@@ -3387,6 +3533,7 @@ function SourceControlConnectedBody({
           >
             <DiscoverySkeletonRow />
             <GitDetailsDisclosure gitDetails={undefined} />
+            <JjDetailsDisclosure jjItem={undefined} />
             <FetchIntervalRow />
             <FetchPruneRow />
             <RemoteProtocolRow />
@@ -3415,6 +3562,9 @@ function SourceControlConnectedBody({
               </Fragment>
             ))}
             <GitDetailsDisclosure gitDetails={gitDiscoveryItem?.gitDetails} />
+            {jjDiscoveryItem !== undefined || result.versionControlSystems.length === 0 ? (
+              <JjDetailsDisclosure jjItem={jjDiscoveryItem} />
+            ) : null}
             <FetchIntervalRow />
             <FetchPruneRow />
             <RemoteProtocolRow />
@@ -3481,6 +3631,7 @@ function SourceControlConnectedBody({
         <>
           <SettingsSection place="sourceControl.versionControl" description={computerNote}>
             <GitDetailsDisclosure gitDetails={undefined} />
+            <JjDetailsDisclosure jjItem={undefined} />
             <FetchIntervalRow />
             <FetchPruneRow />
             <RemoteProtocolRow />

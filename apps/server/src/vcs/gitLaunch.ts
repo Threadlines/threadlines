@@ -390,7 +390,10 @@ export const resolveGitLaunch = Effect.fnUntraced(function* (
 ) {
   const explicitBinary = gitBinaryPath?.trim() ?? "";
   if (explicitBinary.length > 0 && explicitBinary !== "git") {
-    const invalidReason = validateCustomGitBinaryPath(explicitBinary);
+    const invalidReason = validateCustomGitBinaryPath(
+      explicitBinary,
+      process.platform === "win32" ? "windows" : "posix",
+    );
     return {
       command: explicitBinary,
       explicit: true,

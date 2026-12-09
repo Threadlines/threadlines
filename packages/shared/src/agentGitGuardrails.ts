@@ -798,6 +798,245 @@ function inspectTeaCommand(command: ExtractedShellCommand): {
   return { isPullRequest: false, hasAiTrailer: false };
 }
 
+const JJ_GLOBAL_VALUE_OPTIONS = new Set([
+  "-R",
+  "--repository",
+  "--at-operation",
+  "--at-op",
+  "--config",
+  "--config-file",
+  "--config-toml",
+  "--color",
+  "--when",
+]);
+
+const JJ_COMMIT_SUBCOMMANDS = new Set([
+  "commit",
+  "ci",
+  "describe",
+  "desc",
+  "new",
+  "squash",
+  "split",
+]);
+
+const JJ_MESSAGE_SUBCOMMANDS = new Set([
+  "commit",
+  "ci",
+  "describe",
+  "desc",
+  "new",
+  "squash",
+  "split",
+  "metaedit",
+]);
+
+const JJ_MESSAGE_SKIP_VALUE_OPTIONS = new Set([
+  ...JJ_GLOBAL_VALUE_OPTIONS,
+  "-r",
+  "--revision",
+  "--revisions",
+  "-f",
+  "--from",
+  "-t",
+  "--into",
+  "--to",
+  "-d",
+  "--destination",
+  "-A",
+  "--insert-after",
+  "-B",
+  "--insert-before",
+  "-o",
+  "--onto",
+  "--author",
+  "--author-timestamp",
+  "--tool",
+]);
+
+const JJ_PUSH_SKIP_VALUE_OPTIONS = new Set([
+  ...JJ_GLOBAL_VALUE_OPTIONS,
+  "-b",
+  "--bookmark",
+  "-c",
+  "--change",
+  "-r",
+  "--revisions",
+  "--remote",
+]);
+
+function parseJjSubcommand(
+  args: ReadonlyArray<string>,
+): { readonly sub: string; readonly rest: ReadonlyArray<string> } | null {
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index]!;
+    if (arg === "--") {
+      return null;
+    }
+    if (arg === "-h" || arg === "--help") {
+      return null;
+    }
+    if (JJ_GLOBAL_VALUE_OPTIONS.has(arg)) {
+      index += 1;
+      continue;
+    }
+    if (arg.startsWith("-")) {
+      continue;
+    }
+    return { sub: arg.toLowerCase(), rest: args.slice(index + 1) };
+  }
+  return null;
+}
+
+function hasJjHelpFlag(args: ReadonlyArray<string>, valueOptions: ReadonlySet<string>): boolean {
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index]!;
+    if (arg === "--") {
+      return false;
+    }
+    if (arg === "-h" || arg === "--help") {
+      return true;
+    }
+    if (valueOptions.has(arg)) {
+      index += 1;
+      continue;
+    }
+  }
+  return false;
+}
+
+function inspectJjMessagePayloads(
+  rest: ReadonlyArray<string>,
+  command: ExtractedShellCommand,
+): boolean {
+  const messagePayloads: string[] = [];
+  for (let index = 0; index < rest.length; index += 1) {
+    const arg = rest[index]!;
+    if (arg === "--") {
+      break;
+    }
+    if (arg === "-m" || arg === "--message") {
+      const value = rest[index + 1];
+      if (value !== undefined) {
+        messagePayloads.push(value);
+      }
+      index += 1;
+      continue;
+    }
+    if (arg.startsWith("--message=")) {
+      messagePayloads.push(arg.slice("--message=".length));
+      continue;
+    }
+    if (arg.startsWith("-m") && arg.length > 2) {
+      messagePayloads.push(arg.slice(2));
+      continue;
+    }
+    if (JJ_MESSAGE_SKIP_VALUE_OPTIONS.has(arg)) {
+      index += 1;
+      continue;
+    }
+    if (arg.startsWith("-") && !arg.startsWith("--") && arg.length > 1) {
+      const mIndex = arg.indexOf("m", 1);
+      if (mIndex !== -1) {
+        const attached = arg.slice(mIndex + 1);
+        if (attached.length > 0) {
+          messagePayloads.push(attached);
+        } else {
+          const next = rest[index + 1];
+          if (next !== undefined) {
+            messagePayloads.push(next);
+          }
+          index += 1;
+        }
+      }
+    }
+  }
+
+  const allPayloads = [
+    ...messagePayloads,
+    ...command.heredocs.map((entry) => entry.body),
+    ...command.hereStrings,
+    ...command.pipedInputs,
+    ...command.substitutionHeredocs,
+  ];
+  return allPayloads.some((payload) => hasAiAttributionTrailer(payload));
+}
+
+function hasJjDryRunFlag(rest: ReadonlyArray<string>, valueOptions: ReadonlySet<string>): boolean {
+  for (let index = 0; index < rest.length; index += 1) {
+    const arg = rest[index]!;
+    if (arg === "--") {
+      return false;
+    }
+    if (arg === "--dry-run") {
+      return true;
+    }
+    if (valueOptions.has(arg)) {
+      index += 1;
+      continue;
+    }
+  }
+  return false;
+}
+
+function inspectJjCommand(command: ExtractedShellCommand): {
+  readonly isCommit: boolean;
+  readonly isPush: boolean;
+  readonly isForcePush: boolean;
+  readonly hasAiTrailer: boolean;
+} {
+  const parsed = parseJjSubcommand(command.args);
+  if (parsed === null) {
+    return { isCommit: false, isPush: false, isForcePush: false, hasAiTrailer: false };
+  }
+
+  if (parsed.sub === "git") {
+    const nested = parseJjSubcommand(parsed.rest);
+    if (nested?.sub !== "push") {
+      return { isCommit: false, isPush: false, isForcePush: false, hasAiTrailer: false };
+    }
+    if (hasJjHelpFlag(nested.rest, JJ_PUSH_SKIP_VALUE_OPTIONS)) {
+      return { isCommit: false, isPush: false, isForcePush: false, hasAiTrailer: false };
+    }
+    if (hasJjDryRunFlag(nested.rest, JJ_PUSH_SKIP_VALUE_OPTIONS)) {
+      return { isCommit: false, isPush: false, isForcePush: false, hasAiTrailer: false };
+    }
+    // Every non-dry-run `jj git push` can overwrite a rewritten remote bookmark
+    // when the remote still matches the last fetch, so enforce both push and
+    // force-push policies on it.
+    return { isCommit: false, isPush: true, isForcePush: true, hasAiTrailer: false };
+  }
+
+  if (parsed.sub === "gerrit") {
+    const nested = parseJjSubcommand(parsed.rest);
+    if (nested?.sub !== "upload") {
+      return { isCommit: false, isPush: false, isForcePush: false, hasAiTrailer: false };
+    }
+    if (hasJjHelpFlag(nested.rest, JJ_PUSH_SKIP_VALUE_OPTIONS)) {
+      return { isCommit: false, isPush: false, isForcePush: false, hasAiTrailer: false };
+    }
+    if (hasJjDryRunFlag(nested.rest, JJ_PUSH_SKIP_VALUE_OPTIONS)) {
+      return { isCommit: false, isPush: false, isForcePush: false, hasAiTrailer: false };
+    }
+    return { isCommit: false, isPush: true, isForcePush: false, hasAiTrailer: false };
+  }
+
+  if (JJ_MESSAGE_SUBCOMMANDS.has(parsed.sub)) {
+    const valueOpts = new Set([...JJ_MESSAGE_SKIP_VALUE_OPTIONS, "-m", "--message"]);
+    if (hasJjHelpFlag(parsed.rest, valueOpts)) {
+      return { isCommit: false, isPush: false, isForcePush: false, hasAiTrailer: false };
+    }
+    return {
+      isCommit: JJ_COMMIT_SUBCOMMANDS.has(parsed.sub),
+      isPush: false,
+      isForcePush: false,
+      hasAiTrailer: inspectJjMessagePayloads(parsed.rest, command),
+    };
+  }
+
+  return { isCommit: false, isPush: false, isForcePush: false, hasAiTrailer: false };
+}
+
 /** Inspects a shell command string for guarded Git and pull/merge request actions. */
 export function inspectAgentGitCommand(
   commandText: string,
@@ -823,6 +1062,14 @@ export function inspectAgentGitCommand(
         if (result.isPush) push = true;
         if (result.isForcePush) forcePush = true;
       }
+      continue;
+    }
+    if (command.name === "jj") {
+      const result = inspectJjCommand(command);
+      if (result.isCommit) commits = true;
+      if (result.isPush) push = true;
+      if (result.isForcePush) forcePush = true;
+      if (result.hasAiTrailer) aiTrailers = true;
       continue;
     }
     if (command.name === "gh") {
@@ -953,7 +1200,7 @@ export function evaluateAgentGitInspection(
         allowed: false,
         rule: "forcePush",
         matchingScopes: matched,
-        reason: `Blocked by Agent Git rules: force-pushing is disabled for ${formatScopeClause(matched)}. Leave the remote branch as is and report what is ready.`,
+        reason: `Blocked by Agent Git rules: force-pushing or rewriting remote refs (including jj git push) is disabled for ${formatScopeClause(matched)}. Leave the remote branch or bookmark as is and report what is ready.`,
       };
     }
   }
@@ -964,7 +1211,7 @@ export function evaluateAgentGitInspection(
         allowed: false,
         rule: "push",
         matchingScopes: matched,
-        reason: `Blocked by Agent Git rules: pushing with git push is disabled for ${formatScopeClause(matched)}. Leave commits local and let the user push.`,
+        reason: `Blocked by Agent Git rules: pushing (git push, jj git push, jj gerrit upload) is disabled for ${formatScopeClause(matched)}. Leave commits local and let the user push.`,
       };
     }
   }
@@ -975,7 +1222,7 @@ export function evaluateAgentGitInspection(
         allowed: false,
         rule: "commits",
         matchingScopes: matched,
-        reason: `Blocked by Agent Git rules: creating commits with git commit is disabled for ${formatScopeClause(matched)}. Leave changes uncommitted in the working tree for the user.`,
+        reason: `Blocked by Agent Git rules: creating or reshaping commits (git commit, jj commit, jj describe, jj new, jj squash, jj split) is disabled for ${formatScopeClause(matched)}. Leave changes uncommitted in the working tree for the user.`,
       };
     }
   }
@@ -1018,13 +1265,17 @@ export function formatAgentGitRulesInstruction(policy: AgentGitTurnPolicy): stri
     matchingBlockedScopes(policy.activeScopes, policy.rules.blockPullRequestsIn).length > 0;
 
   if (blockCommits) {
-    lines.push("- Do not run `git commit`; leave your edits uncommitted for the user.");
+    lines.push(
+      "- Do not run `git commit` or Jujutsu commit commands (`jj commit`, `jj describe`, `jj new`, `jj squash`, `jj split`); leave your edits uncommitted for the user.",
+    );
   }
   if (blockPush) {
-    lines.push("- Do not run `git push`; leave commits local for the user to push.");
+    lines.push(
+      "- Do not run `git push`, `jj git push`, or `jj gerrit upload`; leave commits local for the user to push.",
+    );
   } else if (blockForcePush) {
     lines.push(
-      "- Do not force-push or rewrite remote refs (`git push --force`, `--force-with-lease`, `--mirror`, or `+ref`).",
+      "- Do not force-push or rewrite remote refs (`git push --force`, `--force-with-lease`, `--mirror`, `+ref`, or `jj git push`).",
     );
   }
   if (blockPullRequests) {
