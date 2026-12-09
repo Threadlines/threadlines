@@ -883,4 +883,77 @@ describe("StandbyWorktreePool", () => {
       assert.isNull(lease2);
     }).pipe(Effect.provide(NodeServices.layer)),
   );
+
+  it.effect(
+    "skips standby creation and claiming for colocated Jujutsu repos unless .threadlines/vcs.json pins git",
+    () =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness();
+        const repoDir = yield* makeTmpDir("standby-colocated-jj-");
+        const { branch, headSha } = yield* initRepoWithCommit(harness.driver, repoDir);
+
+        // Warm a standby before the repo becomes colocated with Jujutsu.
+        const lease = yield* harness.pool.ensureStandby({
+          repoRoot: repoDir,
+          baseBranch: branch,
+          baseCommitSha: headSha,
+        });
+        assert.isNotNull(lease);
+
+        // Once `.jj/repo` exists, claim refuses to hand out a plain Git worktree.
+        yield* Effect.promise(async () => {
+          await NodeFs.mkdir(NodePath.join(repoDir, ".jj", "repo", "store"), { recursive: true });
+          await NodeFs.writeFile(
+            NodePath.join(repoDir, ".jj", "repo", "store", "git_target"),
+            "../../../.git\n",
+            "utf8",
+          );
+        });
+        const refusedClaim = yield* harness.pool.claim({
+          repoRoot: repoDir,
+          baseBranch: branch,
+          expectedBaseCommitSha: headSha,
+          newBranch: "threadlines/colocated-jj",
+          claimantThreadId: ThreadId.make("thread-jj"),
+        });
+        assert.isNull(refusedClaim);
+
+        // Fresh ensureStandby also skips colocated Jujutsu repos.
+        const repoDir2 = yield* makeTmpDir("standby-colocated-jj-2-");
+        const { branch: branch2, headSha: headSha2 } = yield* initRepoWithCommit(
+          harness.driver,
+          repoDir2,
+        );
+        yield* Effect.promise(async () => {
+          await NodeFs.mkdir(NodePath.join(repoDir2, ".jj", "repo", "store"), { recursive: true });
+          await NodeFs.writeFile(
+            NodePath.join(repoDir2, ".jj", "repo", "store", "git_target"),
+            "../../../.git\n",
+            "utf8",
+          );
+        });
+        const skippedLease = yield* harness.pool.ensureStandby({
+          repoRoot: repoDir2,
+          baseBranch: branch2,
+          baseCommitSha: headSha2,
+        });
+        assert.isNull(skippedLease);
+
+        // Explicitly pinning `.threadlines/vcs.json` to `"git"` re-enables Git standbys.
+        yield* Effect.promise(async () => {
+          await NodeFs.mkdir(NodePath.join(repoDir2, ".threadlines"), { recursive: true });
+          await NodeFs.writeFile(
+            NodePath.join(repoDir2, ".threadlines", "vcs.json"),
+            JSON.stringify({ vcs: { kind: "git" } }),
+            "utf8",
+          );
+        });
+        const allowedLease = yield* harness.pool.ensureStandby({
+          repoRoot: repoDir2,
+          baseBranch: branch2,
+          baseCommitSha: headSha2,
+        });
+        assert.isNotNull(allowedLease);
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
 });

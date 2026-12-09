@@ -130,11 +130,10 @@ function isValidGitDirSync(candidate: string): boolean {
  * directory and/or a `.git` file or directory. Never spawns a subprocess.
  */
 export function findNearestVcsMarkerSync(cwd: string): NearestVcsMarker | null {
-  const trimmed = cwd.trim();
-  if (trimmed.length === 0) {
+  if (cwd.trim().length === 0) {
     return null;
   }
-  let current = NodePath.resolve(trimmed);
+  let current = NodePath.resolve(cwd);
   const startStat = safeStatSync(current);
   if (startStat === null) {
     return null;
@@ -184,11 +183,10 @@ export function findNearestVcsMarkerSync(cwd: string): NearestVcsMarker | null {
  * (`store/git_target -> git`).
  */
 export function resolveJjWorkspaceLayoutSync(cwd: string): JjWorkspaceLayout | null {
-  const trimmed = cwd.trim();
-  if (trimmed.length === 0) {
+  if (cwd.trim().length === 0) {
     return null;
   }
-  let current = NodePath.resolve(trimmed);
+  let current = NodePath.resolve(cwd);
   const startStat = safeStatSync(current);
   if (startStat === null) {
     return null;
@@ -303,12 +301,93 @@ export const findNearestVcsMarker = (cwd: string): Effect.Effect<NearestVcsMarke
 export const resolveJjWorkspaceLayout = (cwd: string): Effect.Effect<JjWorkspaceLayout | null> =>
   Effect.sync(() => resolveJjWorkspaceLayoutSync(cwd));
 
+export interface JjAncestryInspection {
+  /** Nearest `.jj` entry whose workspace layout could not be validated (e.g. broken `.jj/repo` pointer). */
+  readonly brokenDotJjPath: string | null;
+  /** All valid enclosing Jujutsu workspaces from nearest to outermost. */
+  readonly layouts: ReadonlyArray<JjWorkspaceLayout>;
+}
+
+/**
+ * Walks every ancestor from `cwd` to the filesystem root, inspecting every
+ * `.jj` entry (via `lstatSync` so broken symlinks, regular files, and stale
+ * `.jj/repo` pointers are surfaced instead of skipped).
+ */
+export function inspectJjAncestrySync(cwd: string): JjAncestryInspection {
+  if (cwd.trim().length === 0) {
+    return { brokenDotJjPath: null, layouts: [] };
+  }
+  let current = NodePath.resolve(cwd);
+  const startStat = safeStatSync(current);
+  if (startStat === null) {
+    return { brokenDotJjPath: null, layouts: [] };
+  }
+  if (!startStat.isDirectory()) {
+    current = NodePath.dirname(current);
+  }
+
+  const layouts: JjWorkspaceLayout[] = [];
+  const seenRoots = new Set<string>();
+
+  while (true) {
+    const candidateDotJj = NodePath.join(current, ".jj");
+    let dotJjLstat: NodeFS.Stats | null = null;
+    try {
+      dotJjLstat = NodeFS.lstatSync(candidateDotJj);
+    } catch {
+      dotJjLstat = null;
+    }
+    if (dotJjLstat !== null) {
+      if (dotJjLstat.isSymbolicLink() || !dotJjLstat.isDirectory()) {
+        return { brokenDotJjPath: candidateDotJj, layouts };
+      }
+      const resolved = resolveJjWorkspaceLayoutSync(current);
+      if (
+        resolved === null ||
+        !areFilesystemPathsEqual(resolved.realWorkspaceRoot, safeRealPathSync(current))
+      ) {
+        return { brokenDotJjPath: candidateDotJj, layouts };
+      }
+      if (!seenRoots.has(resolved.realWorkspaceRoot)) {
+        seenRoots.add(resolved.realWorkspaceRoot);
+        layouts.push(resolved);
+      }
+    }
+    const parent = NodePath.dirname(current);
+    if (parent === current) {
+      break;
+    }
+    current = parent;
+  }
+
+  return { brokenDotJjPath: null, layouts };
+}
+
 /**
  * Returns the backing Git directory when `cwd` is directly a Jujutsu workspace
  * root (or inside one) with a valid Git backend store, else null.
  */
 export function resolveJjBackingGitDirSync(cwd: string): string | null {
   return resolveJjWorkspaceLayoutSync(cwd)?.realBackingGitDir ?? null;
+}
+
+/**
+ * Returns `{ GIT_DIR: layout.realBackingGitDir }` for pure `.jj` and secondary
+ * `jj` workspaces where no `.git` entry exists in the nearest repository root,
+ * so external CLIs (`gh`, `glab`, `az`, `git`) can resolve remotes without
+ * failing with "not a git repository". Returns `{}` for Git, nested Git, and
+ * colocated repositories.
+ */
+export function jjBackingGitEnvSync(cwd: string): NodeJS.ProcessEnv {
+  const marker = findNearestVcsMarkerSync(cwd);
+  if (marker === null || !marker.hasJj || marker.hasGit) {
+    return {};
+  }
+  const layout = resolveJjWorkspaceLayoutSync(marker.rootDir);
+  if (layout === null || layout.colocated || layout.realBackingGitDir === null) {
+    return {};
+  }
+  return { GIT_DIR: layout.realBackingGitDir };
 }
 
 /**
@@ -372,6 +451,9 @@ export function refusalReasonForRemovingJjWorkspaceSync(
   const targetLayout = resolveJjWorkspaceLayoutSync(targetPath);
   if (targetLayout === null) {
     return `Path "${targetPath}" is not a valid Jujutsu workspace.`;
+  }
+  if (!areFilesystemPathsEqual(targetLayout.realWorkspaceRoot, safeRealPathSync(targetPath))) {
+    return `Path "${targetPath}" is inside another Jujutsu workspace rather than a workspace root.`;
   }
   if (!areFilesystemPathsEqual(targetLayout.realJjRepoDir, currentLayout.realJjRepoDir)) {
     return `Workspace "${targetPath}" does not belong to the same Jujutsu repository.`;
@@ -555,6 +637,60 @@ export function writeJjWorkspaceActiveBookmarkSync(
     delete activeBookmarks[workspaceName];
   } else {
     activeBookmarks[workspaceName] = bookmark.trim();
+  }
+  writeJsonAtomicSync(filePath, { activeBookmarks } satisfies RecordedJjWorkspaceStateFile);
+}
+
+/**
+ * Updates or removes every stored workspace active-bookmark hint matching
+ * `oldBookmark` across all workspaces of the repository (used when a bookmark
+ * is deleted or renamed).
+ */
+export function updateJjWorkspaceActiveBookmarkHintsSync(
+  jjRepoDir: string,
+  oldBookmark: string,
+  newBookmark: string | null,
+): void {
+  const filePath = NodePath.join(jjRepoDir, THREADLINES_JJ_WORKSPACE_STATE_FILE);
+  const raw = safeReadTextSync(filePath);
+  if (!raw) {
+    return;
+  }
+  const activeBookmarks: Record<string, string> = {};
+  let changed = false;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (
+      typeof parsed !== "object" ||
+      parsed === null ||
+      !("activeBookmarks" in parsed) ||
+      typeof (parsed as { activeBookmarks?: unknown }).activeBookmarks !== "object" ||
+      (parsed as { activeBookmarks?: unknown }).activeBookmarks === null
+    ) {
+      return;
+    }
+    const replacement = newBookmark?.trim() ?? "";
+    for (const [key, val] of Object.entries(
+      (parsed as { activeBookmarks: Record<string, unknown> }).activeBookmarks,
+    )) {
+      if (typeof val !== "string" || val.trim().length === 0) {
+        continue;
+      }
+      const trimmed = val.trim();
+      if (trimmed === oldBookmark) {
+        changed = true;
+        if (replacement.length > 0) {
+          activeBookmarks[key] = replacement;
+        }
+      } else {
+        activeBookmarks[key] = trimmed;
+      }
+    }
+  } catch {
+    return;
+  }
+  if (!changed) {
+    return;
   }
   writeJsonAtomicSync(filePath, { activeBookmarks } satisfies RecordedJjWorkspaceStateFile);
 }

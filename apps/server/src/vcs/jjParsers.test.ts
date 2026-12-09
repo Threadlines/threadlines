@@ -7,6 +7,7 @@ import {
   JJ_ROOT_COMMIT_ID,
   JJ_SUBLIST_SEP,
   escapeJjStringLiteral,
+  jjLiteralFilePattern,
   jjLocalBookmarkRevset,
   jjRemoteBookmarkRevset,
   normalizeJjTimestamp,
@@ -16,10 +17,12 @@ import {
   parseJjDiffSummaryToWorkingTree,
   parseJjGitDiffToWorkingTree,
   parseJjRemoteList,
+  parseJjResolveList,
   parseJjWorkspaceList,
   parseJjWorkspaceListPlain,
   selectActiveJjBookmark,
   toJjRevset,
+  toVcsCommitGraphCommit,
 } from "./jjParsers.ts";
 
 describe("jjParsers", () => {
@@ -38,6 +41,15 @@ describe("jjParsers", () => {
     expect(toJjRevset("feat-with-dash", ["origin"])).toBe('"feat-with-dash"');
     expect(toJjRevset("a".repeat(40), ["origin"])).toBe("a".repeat(40));
     expect(toJjRevset("trunk()", ["origin"])).toBe("trunk()");
+    expect(toJjRevset("refs/remotes/origin/feat/login", ["origin"])).toBe(
+      'remote_bookmarks(exact:"feat/login", exact:"origin")',
+    );
+    expect(toJjRevset("refs/remotes/team/upstream/main", ["origin", "team/upstream"])).toBe(
+      'remote_bookmarks(exact:"main", exact:"team/upstream")',
+    );
+    expect(toJjRevset("refs/heads/feat/login", ["origin"])).toBe('bookmarks(exact:"feat/login")');
+    expect(toJjRevset("refs/tags/v1.0.0", ["origin"])).toBe('tags(exact:"v1.0.0")');
+    expect(jjLiteralFilePattern("./src/~foo:bar (1).ts")).toBe('root-file:"src/~foo:bar (1).ts"');
 
     expect(normalizeRefNameForJj("refs/remotes/origin/feat/a", ["origin"])).toEqual({
       kind: "remote",
@@ -245,6 +257,56 @@ describe("jjParsers", () => {
       ["modified", "src/b.ts", undefined],
       ["deleted", "src/c.ts", undefined],
       ["renamed", "src/new.ts", "src/old.ts"],
+    ]);
+
+    const trickyDiff = [
+      "diff --git a/dir b/file.ts b/dir b/file.ts",
+      "--- a/dir b/file.ts",
+      "+++ b/dir b/file.ts",
+      "@@ -1,2 +1,2 @@",
+      "--- old yaml separator",
+      "+++ new heading",
+    ].join("\n");
+    const trickyTree = parseJjGitDiffToWorkingTree(trickyDiff);
+    expect(trickyTree.files).toHaveLength(1);
+    expect(trickyTree.files[0]).toMatchObject({
+      path: "dir b/file.ts",
+      insertions: 1,
+      deletions: 1,
+    });
+
+    expect(
+      parseJjResolveList(
+        "src/app.ts    2-sided conflict\ndir with spaces/file.md    3-sided conflict including 1 deletion\n",
+      ),
+    ).toEqual(["src/app.ts", "dir with spaces/file.md"]);
+
+    const graphCommit = toVcsCommitGraphCommit(
+      parseJjCommitSnapshots(
+        [
+          "c".repeat(40),
+          "z".repeat(32),
+          "b".repeat(40),
+          "0",
+          "",
+          "main",
+          `origin/main${JJ_LIST_SEP}gitlab/main`,
+          "v2.0.0",
+          "Will",
+          "2026-09-01 10:00:00.000 +00:00",
+          "0",
+          "0",
+          "0",
+          "0",
+          "Release v2",
+        ].join(JJ_FIELD_SEP) + JJ_RECORD_SEP,
+      )[0]!,
+    );
+    expect(graphCommit.refs).toEqual([
+      "main",
+      "refs/remotes/origin/main",
+      "refs/remotes/gitlab/main",
+      "refs/tags/v2.0.0",
     ]);
   });
 

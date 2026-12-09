@@ -31,6 +31,7 @@ import {
   sanitizeBranchFragment,
 } from "@threadlines/shared/git";
 import { areFilesystemPathsEqual } from "@threadlines/shared/path";
+import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -65,6 +66,7 @@ import {
   recordJjWorkspacePathSync,
   refusalReasonForRemovingJjWorkspaceSync,
   resolveJjWorkspaceLayout,
+  updateJjWorkspaceActiveBookmarkHintsSync,
   writeJjWorkspaceActiveBookmarkSync,
 } from "./jjLayout.ts";
 import {
@@ -73,17 +75,20 @@ import {
   JJ_ROOT_COMMIT_ID,
   JJ_WORKSPACE_LIST_TEMPLATE_UNIVERSAL,
   JJ_WORKSPACE_LIST_TEMPLATE_WITH_ROOT,
+  jjLiteralFilePattern,
   normalizeRefNameForJj,
   parseJjBookmarkList,
   parseJjCommitSnapshots,
   parseJjDiffSummaryToWorkingTree,
   parseJjGitDiffToWorkingTree,
   parseJjRemoteList,
+  parseJjResolveList,
   parseJjWorkspaceList,
   parseJjWorkspaceListPlain,
   selectActiveJjBookmark,
   splitDescriptionSubjectAndBody,
   toJjRevset,
+  toVcsCommitGraphCommit,
   jjLocalBookmarkRevset,
   jjRemoteBookmarkRevset,
   type ParsedJjBookmarkEntry,
@@ -91,6 +96,7 @@ import {
   type ParsedJjRemote,
 } from "./jjParsers.ts";
 import * as VcsProcess from "./VcsProcess.ts";
+import { copyWorktreeIncludeFiles } from "./worktreeInclude.ts";
 import { resolveActiveWorktreesDir } from "./worktreeRoots.ts";
 import {
   buildWorktreeSnapshotCommitMessage,
@@ -177,6 +183,7 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const serverConfig = yield* Effect.serviceOption(ServerConfig);
   const serverSettings = yield* Effect.serviceOption(ServerSettingsService);
+  const lastRemoteFetchMsByRepo = new Map<string, number>();
 
   const runJj = (
     operation: string,
@@ -414,6 +421,26 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
       return null;
     },
   );
+
+  /**
+   * Resolves the base revset used to measure ahead-of-default / unmerged work.
+   * Uses `trunk()` when it points at a real commit; falls back to the local
+   * default bookmark in local-only repositories without a remote where `trunk()`
+   * resolves to `root()`.
+   */
+  const resolveDefaultBaseRevset = Effect.fn("JjVcsWorkflow.resolveDefaultBaseRevset")(function* (
+    cwd: string,
+    defaultBookmarkName: string | null,
+  ): Effect.fn.Return<string, GitCommandError> {
+    const trunkSnapshot = yield* readCommitSnapshot(cwd, "trunk()", true);
+    if (trunkSnapshot && trunkSnapshot.commitId !== JJ_ROOT_COMMIT_ID) {
+      return "trunk()";
+    }
+    if (defaultBookmarkName !== null) {
+      return jjLocalBookmarkRevset(defaultBookmarkName);
+    }
+    return "trunk()";
+  });
 
   const listWorkspacesInternal = Effect.fn("JjVcsWorkflow.listWorkspacesInternal")(function* (
     cwd: string,
@@ -738,6 +765,10 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
       bookmarks,
       primaryRemote,
     );
+    const defaultBaseRev = yield* resolveDefaultBaseRevset(
+      layout.realWorkspaceRoot,
+      defaultBookmarkName,
+    );
     const bookmarksOnWorkingCopy = wcSnapshot?.localBookmarks ?? [];
     // Only inspect parent bookmarks when `@` has a single non-root parent.
     const bookmarksOnParent =
@@ -763,9 +794,29 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
     const activeBookmarkSha = activeLocalEntry?.commitId ?? null;
     const wcCommitSha =
       wcSnapshot && wcSnapshot.commitId !== JJ_ROOT_COMMIT_ID ? wcSnapshot.commitId : null;
+    // A brand-new empty jj repo with no commits yet has no committed HEAD SHA.
+    const isFreshEmptyRoot =
+      wcSnapshot !== null && wcSnapshot.isEmpty && wcSnapshot.parents.length === 0;
+    // When no bookmark is active and `@` is an empty anonymous child of a single
+    // real parent, report `@-`'s SHA so `createRef` placing the first bookmark
+    // on `@-` preserves `headSha`.
+    const emptySingleParentSha =
+      wcSnapshot !== null &&
+      wcSnapshot.isEmpty &&
+      wcSnapshot.parents.length === 1 &&
+      wcSnapshot.parents[0] !== undefined &&
+      wcSnapshot.parents[0] !== JJ_ROOT_COMMIT_ID
+        ? wcSnapshot.parents[0]
+        : null;
     // PR status and upstream comparison must track the pushable bookmark tip,
     // not `@`, so uncommitted edits in `@` don't falsely move `headSha`.
-    const headSha = activeBookmarkSha ?? wcCommitSha;
+    const headSha =
+      activeBookmarkSha ?? (isFreshEmptyRoot ? null : (emptySingleParentSha ?? wcCommitSha));
+    const parentHasConflict =
+      wcSnapshot !== null &&
+      wcSnapshot.parents.length === 1 &&
+      selected.position === "parent" &&
+      wcSnapshot.parentConflicts[0] === true;
 
     const trackedRemoteEntry =
       selected.bookmark !== null
@@ -794,7 +845,7 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
           shortChangeId: wcSnapshot.changeId.slice(0, 8),
           description: wcSnapshot.description,
           isEmpty: wcSnapshot.isEmpty,
-          hasConflicts: wcSnapshot.hasConflict,
+          hasConflicts: wcSnapshot.hasConflict || parentHasConflict,
           workspaceName,
           colocated: layout.colocated,
           bookmarksOnWorkingCopy: [...bookmarksOnWorkingCopy],
@@ -835,11 +886,54 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
       } satisfies GitLocalStatusDetails;
     }
 
-    const [active, workingTree, configSnapshot] = yield* Effect.all([
+    const [active, baseWorkingTree, configSnapshot] = yield* Effect.all([
       inspectActiveState(cwd, layout, false),
       readWorkingTreeStatus(layout.realWorkspaceRoot),
       readConfigSnapshotInternal(layout.realWorkspaceRoot),
     ]);
+
+    let workingTree = baseWorkingTree;
+    if (active.wcSnapshot?.hasConflict === true) {
+      const resolveList = yield* runJj(
+        "JjVcsWorkflow.statusDetailsLocal.resolveList",
+        layout.realWorkspaceRoot,
+        ["resolve", "--list"],
+        { allowNonZeroExit: true, timeoutMs: 10_000, maxOutputBytes: 256 * 1024 },
+      );
+      if (resolveList.exitCode === 0) {
+        const conflictedPaths = parseJjResolveList(resolveList.stdout);
+        if (conflictedPaths.length > 0) {
+          const conflictedSet = new Set(conflictedPaths);
+          const seen = new Set<string>();
+          const mergedFiles = baseWorkingTree.files.map((file) => {
+            if (conflictedSet.has(file.path)) {
+              seen.add(file.path);
+              return { ...file, worktreeStatus: "unmerged" as const };
+            }
+            return file;
+          });
+          for (const conflictedPath of conflictedPaths) {
+            if (seen.has(conflictedPath)) continue;
+            seen.add(conflictedPath);
+            mergedFiles.push({
+              path: conflictedPath,
+              indexStatus: null,
+              worktreeStatus: "unmerged",
+              insertions: 0,
+              deletions: 0,
+              stagedInsertions: 0,
+              stagedDeletions: 0,
+              unstagedInsertions: 0,
+              unstagedDeletions: 0,
+            });
+          }
+          workingTree = {
+            ...baseWorkingTree,
+            files: mergedFiles,
+          };
+        }
+      }
+    }
 
     const upstreamRef =
       active.trackedRemoteEntry?.remote && active.activeBookmark
@@ -882,16 +976,25 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
       } satisfies GitRemoteStatusDetails;
     }
 
-    if (options?.forceRefresh === true) {
+    const nowMs = Date.now();
+    const lastFetchMs = lastRemoteFetchMsByRepo.get(layout.realJjRepoDir);
+    const shouldFetch =
+      options?.forceRefresh === true ||
+      (options?.upstreamMaxAgeMs !== undefined &&
+        (lastFetchMs === undefined || nowMs - lastFetchMs >= options.upstreamMaxAgeMs));
+    if (shouldFetch) {
       const remotes = yield* listRemotesInternal(layout.realWorkspaceRoot);
       const primary = remotes.find((r) => r.name === "origin")?.name ?? remotes[0]?.name ?? null;
       if (primary !== null) {
-        yield* runJj(
+        const fetched = yield* runJj(
           "JjVcsWorkflow.statusDetailsRemote.fetch",
           layout.realWorkspaceRoot,
           ["git", "fetch", "--remote", primary],
           { allowNonZeroExit: true, timeoutMs: 20_000, maxOutputBytes: 256 * 1024 },
-        ).pipe(Effect.ignore);
+        ).pipe(Effect.catch(() => Effect.succeed(null)));
+        if (fetched !== null && fetched.exitCode === 0) {
+          lastRemoteFetchMsByRepo.set(layout.realJjRepoDir, Date.now());
+        }
       }
     }
 
@@ -925,9 +1028,13 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
         ]);
       }
       if (!isDefaultBranch) {
+        const defaultBaseRev = yield* resolveDefaultBaseRevset(
+          layout.realWorkspaceRoot,
+          active.defaultBookmarkName,
+        );
         aheadOfDefaultCount = yield* countRevset(
           layout.realWorkspaceRoot,
-          `trunk()..(${localRev})`,
+          `${defaultBaseRev}..(${localRev})`,
         );
       }
     }
@@ -1012,7 +1119,8 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
     filePaths?: readonly string[],
   ): Effect.fn.Return<GitPreparedCommitContext | null, GitCommandError> {
     const layout = yield* requireLayout("JjVcsWorkflow.prepareCommitContext", cwd);
-    const pathArgs = filePaths && filePaths.length > 0 ? ["--", ...filePaths] : [];
+    const pathArgs =
+      filePaths && filePaths.length > 0 ? ["--", ...filePaths.map(jjLiteralFilePattern)] : [];
     const [summaryResult, patchResult] = yield* Effect.all([
       runJj(
         "JjVcsWorkflow.prepareCommitContext.summary",
@@ -1071,7 +1179,9 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
 
       const message = formatCommitMessage(subject, body);
       const scopedPaths =
-        options?.filePaths && options.filePaths.length > 0 ? ["--", ...options.filePaths] : [];
+        options?.filePaths && options.filePaths.length > 0
+          ? ["--", ...options.filePaths.map(jjLiteralFilePattern)]
+          : [];
       const commitResult = yield* runJj(
         operation,
         layout.realWorkspaceRoot,
@@ -1104,12 +1214,13 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
       }
 
       // Advance the explicitly active bookmark (whether feature or default) so
-      // the bookmark stays at the newly committed tip.
+      // the bookmark stays at the newly committed tip. `-B` is required for
+      // partial commits when the bookmark was on `@` and must move back to `@-`.
       if (before.activeBookmark !== null) {
         yield* runJj(
           `${operation}.advanceBookmark`,
           layout.realWorkspaceRoot,
-          ["bookmark", "set", before.activeBookmark, "-r", "@-"],
+          ["bookmark", "set", "-B", before.activeBookmark, "-r", "@-"],
           { allowNonZeroExit: false, timeoutMs: 10_000 },
         );
         writeJjWorkspaceActiveBookmarkSync(
@@ -1486,6 +1597,16 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
       const worktreePathByBookmark = new Map<string, string>();
       for (const ws of workspaces) {
         if (!ws.path || ws.missing) continue;
+        const activeHint = readJjWorkspaceActiveBookmarkSync(layout.realJjRepoDir, ws.name);
+        const selected = selectActiveJjBookmark({
+          bookmarksOnWorkingCopy: ws.localBookmarks,
+          bookmarksOnParent: ws.parentLocalBookmarks,
+          recordedActiveBookmark: activeHint,
+          defaultBookmarkName: active.defaultBookmarkName,
+        });
+        if (selected.bookmark !== null && !worktreePathByBookmark.has(selected.bookmark)) {
+          worktreePathByBookmark.set(selected.bookmark, ws.path);
+        }
         for (const bm of ws.localBookmarks) {
           if (!worktreePathByBookmark.has(bm)) {
             worktreePathByBookmark.set(bm, ws.path);
@@ -1515,6 +1636,13 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
           });
         }
       }
+
+      allRefs.sort((left, right) => {
+        if (left.current !== right.current) return left.current ? -1 : 1;
+        if (left.isDefault !== right.isDefault) return left.isDefault ? -1 : 1;
+        if (left.isRemote !== right.isRemote) return left.isRemote ? 1 : -1;
+        return left.name.localeCompare(right.name);
+      });
 
       const query = input.query?.trim().toLowerCase() ?? "";
       const filtered =
@@ -1564,7 +1692,8 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
         1,
         Math.min(input.limit ?? COMMIT_GRAPH_DEFAULT_LIMIT, COMMIT_GRAPH_MAX_LIMIT),
       );
-      const revset = "(@ | ancestors(@, 40) | trunk() | bookmarks() | remote_bookmarks()) ~ root()";
+      const ancestorDepth = Math.max(40, requestedLimit * 2);
+      const revset = `(@ | ancestors(@, ${ancestorDepth}) | trunk() | bookmarks() | remote_bookmarks()) ~ root()`;
 
       const result = yield* runJj(
         "JjVcsWorkflow.commitGraph",
@@ -1583,32 +1712,16 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
         { allowNonZeroExit: true, timeoutMs: 15_000, maxOutputBytes: 4 * 1024 * 1024 },
       );
       if (result.exitCode !== 0) {
-        return { commits: [], truncated: false };
+        return yield* new GitCommandError({
+          operation: "JjVcsWorkflow.commitGraph",
+          command: `jj log --no-graph -r ${revset}`,
+          cwd: input.cwd,
+          detail: result.stderr.trim() || "jj log failed while reading commit graph.",
+        });
       }
       const snapshots = parseJjCommitSnapshots(result.stdout);
       const truncated = snapshots.length > requestedLimit || result.stdoutTruncated;
-      const commits = snapshots.slice(0, requestedLimit).map((snapshot) => {
-        const { subject } = splitDescriptionSubjectAndBody(snapshot.description);
-        return {
-          sha: snapshot.commitId,
-          shortSha: snapshot.commitId.slice(0, 8),
-          parents: [...snapshot.parents],
-          refs: [
-            ...snapshot.localBookmarks,
-            ...snapshot.remoteBookmarks,
-            ...snapshot.tags.map((tag) => `tag: ${tag}`),
-          ],
-          subject,
-          authorName: snapshot.authorName,
-          committedAt: snapshot.committedAt,
-          changeId: snapshot.changeId,
-          shortChangeId: snapshot.changeId.slice(0, 8),
-          isWorkingCopy: snapshot.isWorkingCopy,
-          isImmutable: snapshot.isImmutable,
-          isEmpty: snapshot.isEmpty,
-          hasConflict: snapshot.hasConflict,
-        };
-      });
+      const commits = snapshots.slice(0, requestedLimit).map(toVcsCommitGraphCommit);
       return { commits, truncated };
     },
   );
@@ -1651,7 +1764,9 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
       "diff",
       "--git",
       ...(input.ignoreWhitespace ? ["--ignore-all-space"] : []),
-      ...(input.filePaths && input.filePaths.length > 0 ? ["--", ...input.filePaths] : []),
+      ...(input.filePaths && input.filePaths.length > 0
+        ? ["--", ...input.filePaths.map(jjLiteralFilePattern)]
+        : []),
     ];
     const result = yield* runJj("JjVcsWorkflow.workingTreeDiff", layout.realWorkspaceRoot, args, {
       allowNonZeroExit: true,
@@ -1678,10 +1793,29 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
     if (safePaths.length === 0) {
       return { discardedPaths: [] };
     }
+    const workingTree = yield* readWorkingTreeStatus(layout.realWorkspaceRoot);
+    const originalPathByNewPath = new Map<string, string>();
+    for (const file of workingTree.files) {
+      if (
+        file.worktreeStatus === "renamed" &&
+        file.originalPath &&
+        !isProtectedMetadataPath(file.originalPath)
+      ) {
+        originalPathByNewPath.set(file.path, file.originalPath);
+      }
+    }
+    const restorePaths = new Set<string>();
+    for (const filePath of safePaths) {
+      restorePaths.add(filePath);
+      const originalPath = originalPathByNewPath.get(filePath);
+      if (originalPath) {
+        restorePaths.add(originalPath);
+      }
+    }
     const result = yield* runJj(
       operation,
       layout.realWorkspaceRoot,
-      ["restore", "--", ...safePaths],
+      ["restore", "--", ...[...restorePaths].map(jjLiteralFilePattern)],
       { allowNonZeroExit: true, timeoutMs: 20_000 },
     );
     if (result.exitCode !== 0) {
@@ -1730,6 +1864,152 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
       activeBefore.trackedRemoteEntry?.remote ?? activeAfter.trackedRemoteEntry?.remote ?? null;
     const refName = targetBookmark ?? activeAfter.defaultBookmarkName ?? activeAfter.workspaceName;
     const upstreamRef = targetBookmark && targetRemote ? `${targetRemote}/${targetBookmark}` : null;
+
+    if (input.historyReconciliation !== undefined) {
+      const reconciliation = input.historyReconciliation;
+      const refreshedLocalEntry =
+        targetBookmark !== null
+          ? (activeAfter.bookmarks.find(
+              (b) => b.remote === null && b.present && b.name === targetBookmark,
+            ) ?? null)
+          : null;
+      const refreshedRemoteEntry =
+        targetBookmark !== null && targetRemote !== null
+          ? (activeAfter.bookmarks.find(
+              (b) => b.remote === targetRemote && b.present && b.name === targetBookmark,
+            ) ?? null)
+          : null;
+      const localSha = refreshedLocalEntry?.commitId ?? activeAfter.activeBookmarkSha;
+      const upstreamSha =
+        refreshedRemoteEntry?.commitId ?? activeAfter.trackedRemoteEntry?.commitId ?? null;
+      const strictWorkingTree = yield* readWorkingTreeStatusStrict(layout.realWorkspaceRoot);
+      const preResetMismatch =
+        targetBookmark !== reconciliation.refName
+          ? `Current bookmark changed from '${reconciliation.refName}' to '${targetBookmark ?? "none"}'.`
+          : upstreamRef !== reconciliation.upstreamRef
+            ? `Upstream changed from '${reconciliation.upstreamRef}' to '${upstreamRef ?? "none"}'.`
+            : localSha !== reconciliation.expectedLocalSha
+              ? `Local bookmark commit changed from '${reconciliation.expectedLocalSha}' to '${localSha ?? "none"}'.`
+              : upstreamSha !== reconciliation.expectedUpstreamSha
+                ? `Upstream bookmark commit changed from '${reconciliation.expectedUpstreamSha}' to '${upstreamSha ?? "none"}'.`
+                : strictWorkingTree.files.length > 0 || activeAfter.wcSnapshot?.hasConflict === true
+                  ? "The working copy has uncommitted changes or unresolved conflicts. Commit, resolve, or discard them before reconciling rewritten history."
+                  : null;
+      if (
+        preResetMismatch ||
+        !targetBookmark ||
+        !targetRemote ||
+        !upstreamRef ||
+        !isValidCommitSha(localSha) ||
+        !isValidCommitSha(upstreamSha)
+      ) {
+        return yield* new GitCommandError({
+          operation: `${operation}.revalidateBeforeReset`,
+          command: `jj git fetch --remote ${primaryRemote}`,
+          cwd: input.cwd,
+          detail: `${preResetMismatch ?? "Repository bookmark state changed before reconciliation."} Review the updated repository state and confirm again.`,
+        });
+      }
+
+      const localRev = jjLocalBookmarkRevset(targetBookmark);
+      const remoteRev = jjRemoteBookmarkRevset(targetBookmark, targetRemote);
+      const [ahead, behind, commonAncestors] = yield* Effect.all([
+        countRevsetStrict(
+          `${operation}.ahead`,
+          layout.realWorkspaceRoot,
+          `(${remoteRev})..(${localRev})`,
+        ),
+        countRevsetStrict(
+          `${operation}.behind`,
+          layout.realWorkspaceRoot,
+          `(${localRev})..(${remoteRev})`,
+        ),
+        countRevsetStrict(
+          `${operation}.commonAncestors`,
+          layout.realWorkspaceRoot,
+          `(::(${localRev}) & ::(${remoteRev})) ~ root()`,
+        ),
+      ]);
+      if (ahead === 0 || behind === 0 || commonAncestors > 0) {
+        return yield* new GitCommandError({
+          operation: `${operation}.revalidateBeforeReset`,
+          command: `jj git fetch --remote ${primaryRemote}`,
+          cwd: input.cwd,
+          detail:
+            "The local and upstream bookmarks no longer have unrelated histories. Review the updated repository state and pull again.",
+        });
+      }
+
+      const existingLocalNames = new Set(
+        activeAfter.bookmarks.filter((b) => b.remote === null && b.present).map((b) => b.name),
+      );
+      const baseBackupName = `backup/${targetBookmark}-${localSha.slice(0, 8)}`;
+      const recoveryBookmark = existingLocalNames.has(baseBackupName)
+        ? `${baseBackupName}-${randomUUID().slice(0, 6)}`
+        : baseBackupName;
+      const backupResult = yield* runJj(
+        `${operation}.createRecoveryBookmark`,
+        layout.realWorkspaceRoot,
+        ["bookmark", "create", recoveryBookmark, "-r", localSha],
+        { allowNonZeroExit: true, timeoutMs: 15_000 },
+      );
+      if (backupResult.exitCode !== 0) {
+        return yield* new GitCommandError({
+          operation: `${operation}.createRecoveryBookmark`,
+          command: `jj bookmark create ${recoveryBookmark} -r ${localSha}`,
+          cwd: input.cwd,
+          detail:
+            backupResult.stderr.trim() ||
+            `Failed to create backup bookmark '${recoveryBookmark}' before updating '${targetBookmark}'.`,
+        });
+      }
+
+      const resetResult = yield* runJj(
+        `${operation}.reconcileBookmark`,
+        layout.realWorkspaceRoot,
+        ["bookmark", "set", "-B", targetBookmark, "-r", remoteRev],
+        { allowNonZeroExit: true, timeoutMs: 15_000 },
+      );
+      if (resetResult.exitCode !== 0) {
+        return yield* new GitCommandError({
+          operation: `${operation}.reconcileBookmark`,
+          command: `jj bookmark set -B ${targetBookmark} -r ${remoteRev}`,
+          cwd: input.cwd,
+          detail:
+            resetResult.stderr.trim() ||
+            `Backed up local commits to '${recoveryBookmark}', but failed to point '${targetBookmark}' at '${upstreamRef}'.`,
+        });
+      }
+
+      const moveWcResult = yield* runJj(
+        `${operation}.reconcileWorkingCopy`,
+        layout.realWorkspaceRoot,
+        ["new", remoteRev],
+        { allowNonZeroExit: true, timeoutMs: 15_000 },
+      );
+      if (moveWcResult.exitCode !== 0) {
+        return yield* new GitCommandError({
+          operation: `${operation}.reconcileWorkingCopy`,
+          command: `jj new ${remoteRev}`,
+          cwd: input.cwd,
+          detail:
+            moveWcResult.stderr.trim() ||
+            `Pointed '${targetBookmark}' at '${upstreamRef}', but failed to move the working copy.`,
+        });
+      }
+
+      writeJjWorkspaceActiveBookmarkSync(
+        layout.realJjRepoDir,
+        activeBefore.workspaceName,
+        targetBookmark,
+      );
+      return {
+        status: "reconciled",
+        refName,
+        upstreamRef,
+        recoveryRef: recoveryBookmark,
+      };
+    }
 
     if (targetBookmark && targetRemote) {
       const localRev = jjLocalBookmarkRevset(targetBookmark);
@@ -1836,6 +2116,19 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
         const localSha = refreshedLocalEntry?.commitId ?? activeAfter.activeBookmarkSha;
         const upstreamSha =
           refreshedRemoteEntry?.commitId ?? activeAfter.trackedRemoteEntry?.commitId;
+        const commonAncestors = yield* countRevsetStrict(
+          `${operation}.commonAncestors`,
+          layout.realWorkspaceRoot,
+          `(::(${localRev}) & ::(${remoteRev})) ~ root()`,
+        );
+        if (commonAncestors > 0) {
+          return yield* new GitCommandError({
+            operation,
+            command: `jj git fetch --remote ${primaryRemote}`,
+            cwd: input.cwd,
+            detail: `Cannot fast-forward bookmark '${targetBookmark}' because local and '${upstreamRef}' have diverged (${ahead} ahead, ${behind} behind). Rebase or merge '${upstreamRef}' first.`,
+          });
+        }
         if (isValidCommitSha(localSha) && isValidCommitSha(upstreamSha) && upstreamRef) {
           return {
             status: "requires_history_reconciliation",
@@ -1861,17 +2154,18 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
     function* (input): Effect.fn.Return<VcsCreateRefResult, GitCommandError> {
       const operation = "JjVcsWorkflow.createRef";
       const layout = yield* requireLayout(operation, input.cwd);
-      const [workspaceName, wc] = yield* Effect.all([
-        resolveCurrentWorkspaceName(layout.realWorkspaceRoot, layout),
-        readCommitSnapshot(layout.realWorkspaceRoot, "@", false),
-      ]);
-      // When `@` is an empty anonymous child of a single parent (the normal jj
-      // state after `jj new` or `jj commit`), place the new bookmark on `@-` so
-      // it starts at the exact parent commit with 0 commits ahead of trunk.
+      const active = yield* inspectActiveState(input.cwd, layout, false);
+      const wc = active.wcSnapshot;
+      // Match the pre-action head identity so switching to the new bookmark
+      // never unexpectedly shifts `headSha` mid-stacked-action (e.g. `featureBranch`).
       const targetRev =
-        wc && wc.isEmpty && wc.parents.length === 1 && wc.parents[0] !== JJ_ROOT_COMMIT_ID
-          ? "@-"
-          : "@";
+        active.activeBookmarkPosition === "working-copy"
+          ? "@"
+          : active.activeBookmarkPosition === "parent"
+            ? "@-"
+            : wc && wc.isEmpty && wc.parents.length === 1 && wc.parents[0] !== JJ_ROOT_COMMIT_ID
+              ? "@-"
+              : "@";
       const result = yield* runJj(
         operation,
         layout.realWorkspaceRoot,
@@ -1887,7 +2181,11 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
         });
       }
       if (input.switchRef === true) {
-        writeJjWorkspaceActiveBookmarkSync(layout.realJjRepoDir, workspaceName, input.refName);
+        writeJjWorkspaceActiveBookmarkSync(
+          layout.realJjRepoDir,
+          active.workspaceName,
+          input.refName,
+        );
       }
       return { refName: input.refName };
     },
@@ -2050,11 +2348,23 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
     }
 
     if (options?.skipMergeCheck !== true) {
+      const remotes = yield* listRemotesInternal(layout.realWorkspaceRoot);
+      const primaryRemote =
+        remotes.find((r) => r.name === "origin")?.name ?? remotes[0]?.name ?? null;
+      const defaultBookmarkName = yield* resolveDefaultBookmarkName(
+        layout.realWorkspaceRoot,
+        bookmarks,
+        primaryRemote,
+      );
+      const defaultBaseRev = yield* resolveDefaultBaseRevset(
+        layout.realWorkspaceRoot,
+        defaultBookmarkName,
+      );
       const localRev = jjLocalBookmarkRevset(branchName);
       const unmerged = yield* countRevsetStrict(
         `${operation}.verifyMerged`,
         layout.realWorkspaceRoot,
-        `(${localRev}) ~ ::(trunk() | remote_bookmarks())`,
+        `(${localRev}) ~ ::(${defaultBaseRev} | remote_bookmarks())`,
       );
       if (unmerged > 0) {
         return yield* new GitCommandError({
@@ -2120,13 +2430,8 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
     function* (input): Effect.fn.Return<VcsDeleteBranchResult, GitCommandError> {
       const operation = "JjVcsWorkflow.deleteBranch";
       const layout = yield* requireLayout(operation, input.cwd);
-      const workspaceName = yield* resolveCurrentWorkspaceName(layout.realWorkspaceRoot, layout);
       yield* safeDeleteLocalBookmark(operation, input.cwd, layout, input.branchName);
-      if (
-        readJjWorkspaceActiveBookmarkSync(layout.realJjRepoDir, workspaceName) === input.branchName
-      ) {
-        writeJjWorkspaceActiveBookmarkSync(layout.realJjRepoDir, workspaceName, null);
-      }
+      updateJjWorkspaceActiveBookmarkHintsSync(layout.realJjRepoDir, input.branchName, null);
       return { branchName: input.branchName };
     },
   );
@@ -2166,7 +2471,27 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
     function* (input): Effect.fn.Return<VcsMergeRefResult, GitCommandError> {
       const operation = "JjVcsWorkflow.mergeRef";
       const layout = yield* requireLayout(operation, input.cwd);
-      const active = yield* inspectActiveState(input.cwd, layout, false);
+      const [active, workingTree] = yield* Effect.all([
+        inspectActiveState(input.cwd, layout, false),
+        readWorkingTreeStatusStrict(layout.realWorkspaceRoot),
+      ]);
+      if (active.wcSnapshot?.hasConflict === true) {
+        return yield* new GitCommandError({
+          operation,
+          command: `jj new @ ${input.refName}`,
+          cwd: input.cwd,
+          detail: "Resolve conflicts in the working copy before merging another bookmark.",
+        });
+      }
+      if (workingTree.files.length > 0) {
+        return yield* new GitCommandError({
+          operation,
+          command: `jj new @ ${input.refName}`,
+          cwd: input.cwd,
+          detail:
+            "Commit or discard uncommitted working-copy changes before merging into this workspace.",
+        });
+      }
       const remoteNames = active.remotes.map((r) => r.name);
       const sourceRev = toJjRevset(input.refName, remoteNames);
 
@@ -2191,8 +2516,27 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
         });
       }
 
-      // Advance the active destination bookmark to the completed merge commit so
-      // the destination branch actually reflects the merge.
+      const mergedSnapshot = yield* readCommitSnapshot(layout.realWorkspaceRoot, "@", true);
+      if (mergedSnapshot === null) {
+        return yield* new GitCommandError({
+          operation: `${operation}.verifyMerged`,
+          command: "jj log -r @",
+          cwd: input.cwd,
+          detail: `Merged ${input.refName}, but could not verify whether the merge commit has conflicts before updating ${active.activeBookmark ?? "the bookmark"}.`,
+        });
+      }
+      if (mergedSnapshot.hasConflict === true) {
+        return yield* new GitCommandError({
+          operation: `${operation}.conflict`,
+          command: `jj new ${baseRev} ${sourceRev}`,
+          cwd: input.cwd,
+          detail: `Merged ${input.refName} with conflicts in the working copy. Resolve the conflicts before updating ${active.activeBookmark ?? "the bookmark"}.`,
+        });
+      }
+
+      // Advance the active destination bookmark to the clean merge commit and
+      // open a fresh empty working copy on top of it so subsequent edits do not
+      // mutate the merge commit.
       if (active.activeBookmark !== null) {
         const advanceResult = yield* runJj(
           `${operation}.advanceDestinationBookmark`,
@@ -2210,6 +2554,22 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
               `Merged ${input.refName}, but failed to advance bookmark ${active.activeBookmark}.`,
           });
         }
+        const newWcResult = yield* runJj(
+          `${operation}.newWorkingCopy`,
+          layout.realWorkspaceRoot,
+          ["new"],
+          { allowNonZeroExit: true, timeoutMs: 15_000 },
+        );
+        if (newWcResult.exitCode !== 0) {
+          return yield* new GitCommandError({
+            operation: `${operation}.newWorkingCopy`,
+            command: "jj new",
+            cwd: input.cwd,
+            detail:
+              newWcResult.stderr.trim() ||
+              `Merged ${input.refName} and advanced ${active.activeBookmark}, but failed to open a new working copy.`,
+          });
+        }
         writeJjWorkspaceActiveBookmarkSync(
           layout.realJjRepoDir,
           active.workspaceName,
@@ -2225,7 +2585,6 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
     function* (input) {
       const operation = "JjVcsWorkflow.renameBranch";
       const layout = yield* requireLayout(operation, input.cwd);
-      const workspaceName = yield* resolveCurrentWorkspaceName(layout.realWorkspaceRoot, layout);
       const result = yield* runJj(
         operation,
         layout.realWorkspaceRoot,
@@ -2240,11 +2599,11 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
           detail: result.stderr.trim() || "jj bookmark rename failed.",
         });
       }
-      if (
-        readJjWorkspaceActiveBookmarkSync(layout.realJjRepoDir, workspaceName) === input.oldBranch
-      ) {
-        writeJjWorkspaceActiveBookmarkSync(layout.realJjRepoDir, workspaceName, input.newBranch);
-      }
+      updateJjWorkspaceActiveBookmarkHintsSync(
+        layout.realJjRepoDir,
+        input.oldBranch,
+        input.newBranch,
+      );
       return { branch: input.newBranch };
     },
   );
@@ -2265,6 +2624,10 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
       layout.realWorkspaceRoot,
       bookmarks,
       primaryRemote,
+    );
+    const defaultBaseRev = yield* resolveDefaultBaseRevset(
+      layout.realWorkspaceRoot,
+      defaultBookmarkName,
     );
     return workspaces.flatMap((ws) => {
       if (!ws.path || ws.missing) return [];
@@ -2333,6 +2696,10 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
       layout.realWorkspaceRoot,
       bookmarks,
       primaryRemote,
+    );
+    const defaultBaseRev = yield* resolveDefaultBaseRevset(
+      layout.realWorkspaceRoot,
+      defaultBookmarkName,
     );
 
     const results: VcsWorktreeStatus[] = [];
@@ -2405,7 +2772,7 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
           ? yield* countRevsetStrict(
               "JjVcsWorkflow.listWorktreeStatuses.unmerged",
               ws.path,
-              `trunk()..(${jjLocalBookmarkRevset(refName)})`,
+              `${defaultBaseRev}..(${jjLocalBookmarkRevset(refName)})`,
             ).pipe(Effect.catch(() => Effect.succeed(null)))
           : null;
       const dirtyUnknown = wsLocal === null || strictTree === null || wsWc === null;
@@ -2482,30 +2849,83 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
 
     const refName = input.newRefName?.trim() || input.refName;
     if (input.newRefName?.trim()) {
+      const requestedNewBookmark = input.newRefName.trim();
       // Place the new bookmark on `@-` (the exact base revision) rather than
       // the empty working-copy commit `@`, so `trunk()..bookmark` starts at 0.
+      // Never fall back to `bookmark set` on failure: colliding with an existing
+      // bookmark must fail and roll back this workspace instead of moving it.
       const bmResult = yield* runJj(
         `${operation}.createBookmark`,
         targetPath,
-        ["bookmark", "create", input.newRefName.trim(), "-r", "@-"],
+        ["bookmark", "create", requestedNewBookmark, "-r", "@-"],
         { allowNonZeroExit: true, timeoutMs: 15_000 },
       );
       if (bmResult.exitCode !== 0) {
-        // If bookmark already exists, point it at `@-`.
         yield* runJj(
-          `${operation}.setBookmark`,
-          targetPath,
-          ["bookmark", "set", input.newRefName.trim(), "-r", "@-"],
+          `${operation}.rollbackWorkspace`,
+          layout.realWorkspaceRoot,
+          ["workspace", "forget", wsName],
           { allowNonZeroExit: true, timeoutMs: 15_000 },
-        );
+        ).pipe(Effect.ignore);
+        forgetRecordedJjWorkspaceSync(layout.realJjRepoDir, wsName);
+        yield* fileSystem.remove(targetPath, { recursive: true, force: true }).pipe(Effect.ignore);
+        return yield* new GitCommandError({
+          operation: `${operation}.createBookmark`,
+          command: `jj bookmark create ${requestedNewBookmark} -r @-`,
+          cwd: input.cwd,
+          detail:
+            bmResult.stderr.trim() ||
+            `Could not create bookmark '${requestedNewBookmark}' for the new workspace.`,
+        });
       }
-      writeJjWorkspaceActiveBookmarkSync(layout.realJjRepoDir, wsName, input.newRefName.trim());
+      writeJjWorkspaceActiveBookmarkSync(layout.realJjRepoDir, wsName, requestedNewBookmark);
     } else {
       const normalized = normalizeRefNameForJj(input.refName, remoteNames);
       writeJjWorkspaceActiveBookmarkSync(
         layout.realJjRepoDir,
         wsName,
         normalized.kind === "local" ? normalized.name : null,
+      );
+    }
+
+    if (input.copyWorktreeInclude !== false && layout.realBackingGitDir !== null) {
+      const backingGitDir = layout.realBackingGitDir;
+      yield* copyWorktreeIncludeFiles({
+        sourceRoot: layout.realWorkspaceRoot,
+        worktreePath: targetPath,
+        runGit: (copyOp, copyCwd, gitArgs, copyOptions) =>
+          vcsProcess
+            .run({
+              operation: copyOp,
+              command: "git",
+              args: ["-c", "core.bare=false", "-c", "core.fsmonitor=false", ...gitArgs],
+              cwd: copyCwd,
+              env: {
+                LC_ALL: "C",
+                LANGUAGE: "C",
+                GIT_DIR: backingGitDir,
+                GIT_WORK_TREE: copyCwd,
+              },
+              allowNonZeroExit: copyOptions?.allowNonZeroExit ?? true,
+              ...(copyOptions?.stdin !== undefined ? { stdin: copyOptions.stdin } : {}),
+              timeoutMs: 15_000,
+            })
+            .pipe(
+              Effect.map((result) => ({
+                exitCode: Number(result.exitCode),
+                stdout: result.stdout,
+                stderr: result.stderr,
+              })),
+              Effect.catch(() => Effect.succeed({ exitCode: 128, stdout: "", stderr: "" })),
+            ),
+      }).pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("jj.worktree.include.copy-failed", {
+            sourceRoot: layout.realWorkspaceRoot,
+            worktreePath: targetPath,
+            cause: Cause.pretty(cause),
+          }),
+        ),
       );
     }
 
@@ -2636,6 +3056,91 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
     const operation = "JjVcsWorkflow.removeWorktree";
     const layout = yield* requireLayout(operation, input.cwd);
 
+    // Strictly absent recorded secondary workspace: allow metadata-only forget
+    // (never touching the filesystem) when lstat confirms ENOENT, the recorded
+    // entry uniquely identifies a repository-owned non-main workspace, and it is
+    // not the current workspace or any ancestor of the shared repo/git store.
+    const resolvedTargetPath = NodePath.resolve(input.path);
+    const targetLstatErrorCode = yield* Effect.sync(() => {
+      try {
+        NodeFS.lstatSync(resolvedTargetPath);
+        return null;
+      } catch (error) {
+        return (error as NodeJS.ErrnoException | undefined)?.code ?? "UNKNOWN";
+      }
+    });
+    if (targetLstatErrorCode === "ENOENT" && input.requireCleanIncludingIgnored !== true) {
+      let canonicalMissingPath = resolvedTargetPath;
+      try {
+        canonicalMissingPath = NodePath.join(
+          NodeFS.realpathSync.native(NodePath.dirname(resolvedTargetPath)),
+          NodePath.basename(resolvedTargetPath),
+        );
+      } catch {
+        // Parent may also be absent; keep resolvedTargetPath.
+      }
+      const recorded = readRecordedJjWorkspacesSync(layout.realJjRepoDir);
+      const recordedMatches = Object.entries(recorded.workspaces).filter(([, entry]) => {
+        const entryResolved = NodePath.resolve(entry.path);
+        return (
+          areFilesystemPathsEqual(entryResolved, resolvedTargetPath) ||
+          areFilesystemPathsEqual(entryResolved, canonicalMissingPath)
+        );
+      });
+      if (recordedMatches.length === 1) {
+        const [matchedName, matchedEntry] = recordedMatches[0]!;
+        const matchedPath = NodePath.resolve(matchedEntry.path);
+        const protectsSharedStore =
+          matchedName === "default" ||
+          (layout.mainWorkspaceRoot !== null &&
+            (areFilesystemPathsEqual(matchedPath, layout.mainWorkspaceRoot) ||
+              isPathStrictlyWithin(matchedPath, layout.mainWorkspaceRoot))) ||
+          areFilesystemPathsEqual(matchedPath, layout.realJjRepoDir) ||
+          isPathStrictlyWithin(matchedPath, layout.realJjRepoDir) ||
+          (layout.realBackingGitDir !== null &&
+            (areFilesystemPathsEqual(matchedPath, layout.realBackingGitDir) ||
+              isPathStrictlyWithin(matchedPath, layout.realBackingGitDir)));
+        if (!protectsSharedStore) {
+          const workspaces = yield* listWorkspacesInternal(layout.realWorkspaceRoot, layout);
+          const listedEntry = workspaces.find((ws) => ws.name === matchedName) ?? null;
+          const listedPathMatches =
+            listedEntry?.path !== null &&
+            listedEntry?.path !== undefined &&
+            (areFilesystemPathsEqual(NodePath.resolve(listedEntry.path), resolvedTargetPath) ||
+              areFilesystemPathsEqual(NodePath.resolve(listedEntry.path), canonicalMissingPath));
+          if (
+            listedEntry !== null &&
+            listedEntry.missing &&
+            listedPathMatches &&
+            !listedEntry.isMain &&
+            !listedEntry.isCurrent
+          ) {
+            if (input.beforeRemove !== undefined) {
+              yield* input.beforeRemove();
+            }
+            const hostCwd = layout.mainWorkspaceRoot ?? layout.realWorkspaceRoot;
+            const forgetMissing = yield* runJj(
+              `${operation}.forgetMissing`,
+              hostCwd,
+              ["workspace", "forget", matchedName],
+              { allowNonZeroExit: true, timeoutMs: 15_000 },
+            );
+            if (forgetMissing.exitCode !== 0) {
+              return yield* new GitCommandError({
+                operation,
+                command: `jj workspace forget ${matchedName}`,
+                cwd: input.cwd,
+                detail: forgetMissing.stderr.trim() || "jj workspace forget failed.",
+              });
+            }
+            forgetRecordedJjWorkspaceSync(layout.realJjRepoDir, matchedName);
+            writeJjWorkspaceActiveBookmarkSync(layout.realJjRepoDir, matchedName, null);
+            return;
+          }
+        }
+      }
+    }
+
     // Unconditionally block deleting the main workspace or any directory
     // containing `.jj/repo` or the shared backing Git store, even with `force`.
     const refusal = refusalReasonForRemovingJjWorkspaceSync(layout, input.path);
@@ -2701,12 +3206,27 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
           detail: "Workspace has uncommitted, untracked, or ignored files.",
         });
       }
-      // Always verify ancestry against `trunk()`, even when the local bookmark
-      // shares the default branch name (for example, local `main` ahead of `main@origin`).
+      // Verify ancestry against `trunk()` when available, or the local default
+      // bookmark in local-only repositories where `trunk()` resolves to `root()`.
+      const [remotes, bookmarks] = yield* Effect.all([
+        listRemotesInternal(targetLayout.realWorkspaceRoot),
+        listBookmarksInternal(targetLayout.realWorkspaceRoot, true),
+      ]);
+      const primaryRemote =
+        remotes.find((r) => r.name === "origin")?.name ?? remotes[0]?.name ?? null;
+      const defaultBookmarkName = yield* resolveDefaultBookmarkName(
+        targetLayout.realWorkspaceRoot,
+        bookmarks,
+        primaryRemote,
+      );
+      const defaultBaseRev = yield* resolveDefaultBaseRevset(
+        targetLayout.realWorkspaceRoot,
+        defaultBookmarkName,
+      );
       const unmerged = yield* countRevsetStrict(
         `${operation}.verifyShipped`,
         targetLayout.realWorkspaceRoot,
-        `trunk()..(${jjLocalBookmarkRevset(targetLocal.branch)})`,
+        `${defaultBaseRev}..(${jjLocalBookmarkRevset(targetLocal.branch)})`,
       );
       if (unmerged !== 0) {
         return yield* new GitCommandError({
@@ -2788,7 +3308,18 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
           hostCwd,
           layout,
           deleteBranchName,
-        ).pipe(Effect.ignore);
+        ).pipe(
+          Effect.tap(() =>
+            Effect.sync(() => {
+              updateJjWorkspaceActiveBookmarkHintsSync(
+                layout.realJjRepoDir,
+                deleteBranchName,
+                null,
+              );
+            }),
+          ),
+          Effect.ignore,
+        );
       }
     }
   });

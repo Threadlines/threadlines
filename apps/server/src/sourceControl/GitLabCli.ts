@@ -12,6 +12,7 @@ import {
   type SourceControlRepositoryVisibility,
 } from "@threadlines/contracts";
 
+import { jjBackingGitEnvSync } from "../vcs/jjLayout.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as GitLabMergeRequests from "./gitLabMergeRequests.ts";
 import type * as SourceControlProvider from "./SourceControlProvider.ts";
@@ -67,6 +68,8 @@ export interface GitLabCliShape {
 
   readonly listMergeRequests: (input: {
     readonly cwd: string;
+    readonly host?: string;
+    readonly repository?: string;
     readonly headSelector: string;
     readonly source?: SourceControlProvider.SourceControlRefSelector;
     readonly state: "open" | "closed" | "merged" | "all";
@@ -99,6 +102,8 @@ export interface GitLabCliShape {
 
   readonly createMergeRequest: (input: {
     readonly cwd: string;
+    readonly host?: string;
+    readonly targetProject?: string;
     readonly baseBranch: string;
     readonly headSelector: string;
     readonly source?: SourceControlProvider.SourceControlRefSelector;
@@ -110,6 +115,8 @@ export interface GitLabCliShape {
 
   readonly getDefaultBranch: (input: {
     readonly cwd: string;
+    readonly host?: string;
+    readonly repository?: string;
   }) => Effect.Effect<string | null, GitLabCliError>;
 
   readonly checkoutMergeRequest: (input: {
@@ -205,6 +212,10 @@ const RawGitLabNamespaceSchema = Schema.Struct({
   id: Schema.Number,
 });
 
+const RawGitLabProjectIdSchema = Schema.Struct({
+  id: Schema.Number,
+});
+
 function normalizeRepositoryCloneUrls(
   raw: Schema.Schema.Type<typeof RawGitLabRepositoryCloneUrlsSchema>,
 ): GitLabRepositoryCloneUrls {
@@ -231,7 +242,8 @@ function decodeGitLabJson<S extends Schema.Top>(
     | "getRepositoryCloneUrls"
     | "listRepositories"
     | "getDefaultBranch"
-    | "createRepository",
+    | "createRepository"
+    | "createMergeRequest",
   invalidDetail: string,
 ): Effect.Effect<S["Type"], GitLabCliError, S["DecodingServices"]> {
   return Schema.decodeEffect(Schema.fromJsonString(schema))(raw).pipe(
@@ -275,7 +287,8 @@ function sourceRefName(input: {
 function sourceProjectIdentifier(
   source: SourceControlProvider.SourceControlRefSelector | undefined,
 ): string | null {
-  return source?.repository ?? source?.owner ?? null;
+  const repo = source?.repository?.trim();
+  return repo && repo.includes("/") ? repo : null;
 }
 
 function toSummaryWithOptionalUpdatedAt(
@@ -303,28 +316,40 @@ function parseRepositoryPath(repository: string): {
 export const make = Effect.fn("makeGitLabCli")(function* () {
   const process = yield* VcsProcess.VcsProcess;
 
-  const execute: GitLabCliShape["execute"] = (input) =>
-    process
+  const execute: GitLabCliShape["execute"] = (input) => {
+    const jjEnv = jjBackingGitEnvSync(input.cwd);
+    const hasJjEnv = Object.keys(jjEnv).length > 0;
+    return process
       .run({
         operation: "GitLabCli.execute",
         command: "glab",
         args: input.args,
         cwd: input.cwd,
+        ...(hasJjEnv ? { env: jjEnv } : {}),
         ...(input.stdin === undefined ? {} : { stdin: input.stdin }),
         ...(input.allowNonZeroExit === true ? { allowNonZeroExit: true } : {}),
         ...(input.maxOutputBytes === undefined ? {} : { maxOutputBytes: input.maxOutputBytes }),
         timeoutMs: input.timeoutMs ?? DEFAULT_TIMEOUT_MS,
       })
       .pipe(Effect.mapError((error) => normalizeGitLabCliError("execute", error)));
+  };
 
   return GitLabCli.of({
     execute,
-    listMergeRequests: (input) =>
-      execute({
+    listMergeRequests: (input) => {
+      const normalizedHost = input.host?.trim().toLowerCase();
+      const repository = input.repository?.trim();
+      const repoArg = repository
+        ? normalizedHost && normalizedHost !== "gitlab.com"
+          ? `${normalizedHost}/${repository}`
+          : repository
+        : null;
+      return execute({
         cwd: input.cwd,
         args: [
           "mr",
           "list",
+          ...(repoArg ? ["--repo", repoArg] : []),
           "--source-branch",
           sourceRefName(input),
           ...stateArgs(input.state),
@@ -354,7 +379,8 @@ export const make = Effect.fn("makeGitLabCli")(function* () {
                 }),
               ),
         ),
-      ),
+      );
+    },
     getMergeRequest: (input) =>
       execute({
         cwd: input.cwd,
@@ -504,33 +530,75 @@ export const make = Effect.fn("makeGitLabCli")(function* () {
         Effect.map(normalizeCreatedRepositoryCloneUrls),
       );
     },
-    createMergeRequest: (input) => {
-      const sourceProject = sourceProjectIdentifier(input.source);
-      const hasDraftPrefix = /^(?:draft:|\[draft\]|\(draft\))/iu.test(input.title.trim());
-      const title = input.draft && !hasDraftPrefix ? `Draft: ${input.title}` : input.title;
+    createMergeRequest: (input) =>
+      Effect.gen(function* () {
+        const normalizedHost = input.host?.trim().toLowerCase();
+        const hostArgs = normalizedHost ? ["--hostname", normalizedHost] : [];
+        const sourceProject = sourceProjectIdentifier(input.source)?.trim() || null;
+        const targetProject =
+          input.target?.repository?.trim() || input.targetProject?.trim() || null;
+        const isForkMergeRequest =
+          sourceProject !== null &&
+          targetProject !== null &&
+          sourceProject.toLowerCase() !== targetProject.toLowerCase();
+        const hasDraftPrefix = /^(?:draft:|\[draft\]|\(draft\))/iu.test(input.title.trim());
+        const title = input.draft && !hasDraftPrefix ? `Draft: ${input.title}` : input.title;
+
+        // GitLab REST API v4 creates fork MRs by POSTing to the SOURCE project
+        // with `target_project_id` set to the numeric ID of the target project.
+        let targetProjectId: number | null = null;
+        if (isForkMergeRequest) {
+          const targetProjectRes = yield* execute({
+            cwd: input.cwd,
+            args: ["api", ...hostArgs, `projects/${encodeURIComponent(targetProject)}`],
+          });
+          const decodedTarget = yield* decodeGitLabJson(
+            targetProjectRes.stdout.trim(),
+            RawGitLabProjectIdSchema,
+            "createMergeRequest",
+            "GitLab CLI returned invalid target project JSON.",
+          );
+          targetProjectId = decodedTarget.id;
+        }
+
+        const endpointProject = isForkMergeRequest
+          ? encodeURIComponent(sourceProject)
+          : targetProject !== null
+            ? encodeURIComponent(targetProject)
+            : sourceProject !== null
+              ? encodeURIComponent(sourceProject)
+              : ":fullpath";
+
+        yield* execute({
+          cwd: input.cwd,
+          args: [
+            "api",
+            ...hostArgs,
+            "--method",
+            "POST",
+            `projects/${endpointProject}/merge_requests`,
+            "--raw-field",
+            `source_branch=${sourceRefName(input)}`,
+            "--raw-field",
+            `target_branch=${input.target?.refName ?? input.baseBranch}`,
+            ...(targetProjectId !== null
+              ? ["--raw-field", `target_project_id=${targetProjectId}`]
+              : []),
+            "--raw-field",
+            `title=${title}`,
+            "--field",
+            `description=@${input.bodyFile}`,
+          ],
+        });
+      }),
+    getDefaultBranch: (input) => {
+      const normalizedHost = input.host?.trim().toLowerCase();
+      const hostArgs = normalizedHost ? ["--hostname", normalizedHost] : [];
+      const repository = input.repository?.trim();
+      const projectSegment = repository ? encodeURIComponent(repository) : ":fullpath";
       return execute({
         cwd: input.cwd,
-        args: [
-          "api",
-          "--method",
-          "POST",
-          "projects/:fullpath/merge_requests",
-          "--raw-field",
-          `source_branch=${sourceRefName(input)}`,
-          "--raw-field",
-          `target_branch=${input.target?.refName ?? input.baseBranch}`,
-          ...(sourceProject ? ["--raw-field", `source_project_id=${sourceProject}`] : []),
-          "--raw-field",
-          `title=${title}`,
-          "--field",
-          `description=@${input.bodyFile}`,
-        ],
-      }).pipe(Effect.asVoid);
-    },
-    getDefaultBranch: (input) =>
-      execute({
-        cwd: input.cwd,
-        args: ["api", "projects/:fullpath"],
+        args: ["api", ...hostArgs, `projects/${projectSegment}`],
       }).pipe(
         Effect.map((result) => result.stdout.trim()),
         Effect.flatMap((raw) =>
@@ -542,7 +610,8 @@ export const make = Effect.fn("makeGitLabCli")(function* () {
           ),
         ),
         Effect.map((value) => value.default_branch ?? null),
-      ),
+      );
+    },
     checkoutMergeRequest: (input) =>
       execute({
         cwd: input.cwd,

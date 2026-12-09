@@ -33,6 +33,7 @@ import {
   JJ_ROOT_COMMIT_ID,
   JJ_WORKSPACE_LIST_TEMPLATE_UNIVERSAL,
   JJ_WORKSPACE_LIST_TEMPLATE_WITH_ROOT,
+  jjLiteralFilePattern,
   parseJjCommitSnapshots,
   parseJjRemoteList,
   parseJjWorkspaceList,
@@ -1226,7 +1227,15 @@ export const makeVcsDriverShape = Effect.fn("makeJjVcsDriverShape")(function* ()
                 vcsProcess,
                 operation,
                 toplevel,
-                ["restore", "--from", metadata.jjCommitId, "--to", "@", "--", ...chunk],
+                [
+                  "restore",
+                  "--from",
+                  metadata.jjCommitId,
+                  "--to",
+                  "@",
+                  "--",
+                  ...chunk.map(jjLiteralFilePattern),
+                ],
                 { timeoutMs: 30_000 },
               );
             }

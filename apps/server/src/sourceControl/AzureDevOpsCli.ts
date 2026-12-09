@@ -20,6 +20,7 @@ import { parseGitRemoteEndpoint } from "@threadlines/shared/git";
 import { buildAzureDevOpsOrganizationUrl } from "@threadlines/shared/sourceControl";
 
 import { ServerSecretStore } from "../auth/Services/ServerSecretStore.ts";
+import { jjBackingGitEnvSync } from "../vcs/jjLayout.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as AzureDevOpsAuth from "./AzureDevOpsAuth.ts";
 import * as AzureDevOpsPullRequests from "./azureDevOpsPullRequests.ts";
@@ -621,18 +622,22 @@ export const make = Effect.fn("makeAzureDevOpsCli")(function* () {
     );
   };
 
-  const execute: AzureDevOpsCliShape["execute"] = (input) =>
-    process
+  const execute: AzureDevOpsCliShape["execute"] = (input) => {
+    const jjEnv = jjBackingGitEnvSync(input.cwd);
+    const hasJjEnv = Object.keys(jjEnv).length > 0;
+    return process
       .run({
         operation: "AzureDevOpsCli.execute",
         command: "az",
         args: input.args,
         cwd: input.cwd,
+        ...(hasJjEnv ? { env: jjEnv } : {}),
         timeoutMs: input.timeoutMs ?? DEFAULT_TIMEOUT_MS,
         ...(input.stdin === undefined ? {} : { stdin: input.stdin }),
         ...(input.maxOutputBytes === undefined ? {} : { maxOutputBytes: input.maxOutputBytes }),
       })
       .pipe(Effect.mapError((error) => normalizeAzureDevOpsCliError("execute", error)));
+  };
 
   const executeJson = (input: Parameters<AzureDevOpsCliShape["execute"]>[0]) =>
     execute({
@@ -948,12 +953,15 @@ export const make = Effect.fn("makeAzureDevOpsCli")(function* () {
         return `https://${explicitHost}`;
       }
 
+      const jjEnv = jjBackingGitEnvSync(input.cwd);
+      const hasJjEnv = Object.keys(jjEnv).length > 0;
       const originResult = yield* Effect.result(
         process.run({
           operation: "AzureDevOpsCli.getCheckoutOrganization",
           command: "git",
           args: ["remote", "get-url", "origin"],
           cwd: input.cwd,
+          ...(hasJjEnv ? { env: jjEnv } : {}),
           timeoutMs: 5_000,
         }),
       );
@@ -975,6 +983,7 @@ export const make = Effect.fn("makeAzureDevOpsCli")(function* () {
           command: "git",
           args: ["remote", "-v"],
           cwd: input.cwd,
+          ...(hasJjEnv ? { env: jjEnv } : {}),
           timeoutMs: 5_000,
         }),
       );

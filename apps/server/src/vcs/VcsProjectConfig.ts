@@ -1,3 +1,7 @@
+// @effect-diagnostics nodeBuiltinImport:off
+import * as NodeFs from "node:fs";
+import * as NodePath from "node:path";
+
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -55,6 +59,29 @@ function parseConfig(raw: string): ProjectVcsConfigFile | null {
   } catch {
     return null;
   }
+}
+
+/**
+ * Synchronous `.threadlines/vcs.json` (or legacy `.t3code/vcs.json`) reader
+ * scoped strictly to `repoRoot` itself (never walking up to unrelated ancestor
+ * directories).
+ */
+export function readRepoRootConfiguredVcsKindSync(repoRoot: string): VcsDriverKindType | "auto" {
+  const root = NodePath.resolve(repoRoot);
+  for (const directoryName of PROJECT_VCS_CONFIG_DIR_NAMES) {
+    const candidate = NodePath.join(root, directoryName, "vcs.json");
+    try {
+      if (!NodeFs.existsSync(candidate)) {
+        continue;
+      }
+      const raw = NodeFs.readFileSync(candidate, "utf8");
+      const parsed = parseConfig(raw);
+      return parsed === null ? "auto" : configuredKind(parsed);
+    } catch {
+      return "auto";
+    }
+  }
+  return "auto";
 }
 
 export const make = Effect.fn("makeVcsProjectConfig")(function* () {

@@ -27,6 +27,8 @@ import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 
 import { restrictWindowsFolderToCurrentUser } from "./ownerOnlyFolder.ts";
+import { inspectJjAncestrySync, type JjWorkspaceLayout } from "../vcs/jjLayout.ts";
+import { jjLiteralFilePattern } from "../vcs/jjParsers.ts";
 
 /** Runs git in a folder: its exit code and output, or null when git couldn't run. */
 export type RunGit = (
@@ -37,6 +39,9 @@ export type RunGit = (
   readonly stdout: string;
   readonly stderr: string;
 } | null>;
+
+/** Runs jj in a folder: its exit code and output, or null when jj couldn't run. */
+export type RunJj = RunGit;
 
 /** A destination that can't take the key, said for the agent or the card. */
 export class SecretDestinationError extends Data.TaggedError("SecretDestinationError")<{
@@ -50,7 +55,7 @@ const fail = (detail: string) => Effect.fail(new SecretDestinationError({ detail
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const COMMANDS_FILE_NAME = "value";
-/** Under git's own folder: where an env save's temp file goes in a repository. */
+/** Under git's or jj's own folder: where an env save's temp file goes in a repository. */
 const GIT_TEMP_DIR = "threadlines-secret-saves";
 
 /** The folder name for a thread's keys: a hash, since a thread id can be any text. */
@@ -122,6 +127,7 @@ const readEnvText = (target: string, path: string) =>
 export interface SecretDestinationsOptions {
   readonly agentSecretsDir: string;
   readonly runGit: RunGit;
+  readonly runJj?: RunJj;
   readonly platform?: NodeJS.Platform;
 }
 
@@ -216,6 +222,131 @@ export function makeSecretDestinations(options: SecretDestinationsOptions) {
       return true;
     });
 
+  /**
+   * Checks every enclosing Jujutsu workspace (for both `folder` and `parent`),
+   * independently of Git discovery. Refuses broken `.jj` entries, non-Git
+   * backends, files not ignored by Git/Jujutsu ignore rules, files tracked in
+   * `@`'s exact commit tree, or any unreadable `jj` response.
+   */
+  const checkJjWorkspaces = (
+    folder: string,
+    parent: string,
+    target: string,
+    path: string,
+  ): Effect.Effect<JjWorkspaceLayout | null, SecretDestinationError> =>
+    Effect.gen(function* () {
+      const parentInspection = inspectJjAncestrySync(parent);
+      if (parentInspection.brokenDotJjPath !== null) {
+        return yield* fail(
+          `Jujutsu couldn't check whether ${path} is in a workspace, so nothing was saved.`,
+        );
+      }
+      const folderInspection = inspectJjAncestrySync(folder);
+      if (folderInspection.brokenDotJjPath !== null) {
+        return yield* fail(
+          `Jujutsu couldn't check whether ${path} is in a workspace, so nothing was saved.`,
+        );
+      }
+
+      const layouts: JjWorkspaceLayout[] = [];
+      const seenRoots = new Set<string>();
+      for (const layout of [...parentInspection.layouts, ...folderInspection.layouts]) {
+        if (!seenRoots.has(layout.realWorkspaceRoot)) {
+          seenRoots.add(layout.realWorkspaceRoot);
+          layouts.push(layout);
+        }
+      }
+      if (layouts.length === 0) {
+        return null;
+      }
+
+      for (const layout of layouts) {
+        if (layout.realBackingGitDir === null) {
+          return yield* fail(
+            `${path} is inside a Jujutsu workspace without a readable Git backend, so nothing was saved.`,
+          );
+        }
+        const rawRel = NodePath.relative(layout.realWorkspaceRoot, target);
+        const relFromWorkspace = platform === "win32" ? rawRel.replaceAll("\\", "/") : rawRel;
+        if (
+          relFromWorkspace.length === 0 ||
+          relFromWorkspace.startsWith("..") ||
+          NodePath.isAbsolute(relFromWorkspace)
+        ) {
+          return yield* fail(
+            `Jujutsu couldn't verify ${path} inside this workspace, so nothing was saved.`,
+          );
+        }
+
+        const ignored = yield* options.runGit(layout.realWorkspaceRoot, [
+          "-c",
+          "core.bare=false",
+          "--git-dir",
+          layout.realBackingGitDir,
+          "--work-tree",
+          layout.realWorkspaceRoot,
+          "check-ignore",
+          "-q",
+          "--",
+          relFromWorkspace,
+        ]);
+        if (ignored === null) {
+          return yield* fail("Git didn't answer on this computer.");
+        }
+        if (ignored.code !== 0) {
+          return yield* fail(
+            `${path} isn't ignored in this Jujutsu workspace. Add it to .gitignore, then ask again.`,
+          );
+        }
+
+        if (options.runJj === undefined) {
+          return yield* fail(
+            `Jujutsu couldn't check whether ${path} is tracked in this workspace, so nothing was saved.`,
+          );
+        }
+        const trackedInJj = yield* options.runJj(layout.realWorkspaceRoot, [
+          "--ignore-working-copy",
+          "--no-pager",
+          "--color=never",
+          "file",
+          "list",
+          "-r",
+          "@",
+          "--",
+          jjLiteralFilePattern(relFromWorkspace),
+        ]);
+        if (trackedInJj === null || trackedInJj.code !== 0) {
+          return yield* fail(
+            `Jujutsu couldn't check whether ${path} is tracked in this workspace, so nothing was saved.`,
+          );
+        }
+        if (trackedInJj.stdout.trim().length > 0) {
+          return yield* fail(
+            `${path} is tracked in Jujutsu here, so a key in it would be committed. Untrack it and use an ignored file like .env.local.`,
+          );
+        }
+      }
+
+      return parentInspection.layouts[0] ?? layouts[0] ?? null;
+    });
+
+  /** Checks both Git and Jujutsu repository boundaries before accepting or saving a key. */
+  const checkRepositoryDestination = (
+    folder: string,
+    parent: string,
+    base: string,
+    target: string,
+    path: string,
+  ): Effect.Effect<
+    { readonly inGitRepo: boolean; readonly nearestJjLayout: JjWorkspaceLayout | null },
+    SecretDestinationError
+  > =>
+    Effect.gen(function* () {
+      const inGitRepo = yield* checkGit(folder, parent, base, path);
+      const nearestJjLayout = yield* checkJjWorkspaces(folder, parent, target, path);
+      return { inGitRepo, nearestJjLayout };
+    });
+
   /** Checks an env request when the agent asks, and binds it to the real folders. */
   const checkEnvFile = (input: {
     readonly threadFolder: string;
@@ -224,7 +355,13 @@ export function makeSecretDestinations(options: SecretDestinationsOptions) {
   }): Effect.Effect<CheckedEnvFile, SecretDestinationError> =>
     Effect.gen(function* () {
       const resolved = yield* resolveEnv(input.threadFolder, input.path);
-      yield* checkGit(resolved.folder, resolved.parent, resolved.base, input.path);
+      yield* checkRepositoryDestination(
+        resolved.folder,
+        resolved.parent,
+        resolved.base,
+        resolved.target,
+        input.path,
+      );
       const text = yield* readEnvText(resolved.target, input.path);
       const scan = scanEnvFile(text, input.name, input.path);
       if (!scan.ok) return yield* fail(scan.detail);
@@ -232,26 +369,46 @@ export function makeSecretDestinations(options: SecretDestinationsOptions) {
     });
 
   /**
-   * Where a save of this request writes its temp file. In a repository it is
-   * inside git's own folder, which no `git add` (a checkpoint's included)
-   * ever picks up, whatever `.gitignore` says; outside one, beside the file.
-   * Either way on the file's own volume, so the rename stays atomic.
+   * Where a save of this request writes its temp file. In a Git repository it is
+   * inside git's own folder (which neither Git checkpoints nor Jujutsu snapshot);
+   * in a pure or secondary Jujutsu workspace it lives under `<workspace>/.jj/`,
+   * which Jujutsu never snapshots and stays on the workspace volume for atomic
+   * rename; outside any repository it sits beside the file.
    */
-  const envTempPath = (request: OrchestrationSecretRequest, inRepo: boolean) =>
+  const envTempPath = (
+    request: OrchestrationSecretRequest,
+    destination: {
+      readonly inGitRepo: boolean;
+      readonly nearestJjLayout: JjWorkspaceLayout | null;
+    },
+  ) =>
     Effect.gen(function* () {
       if (request.use.kind !== "env_file" || request.parent === undefined) return null;
       const parent = request.parent;
       const base = request.use.path.split(/[\\/]/).findLast((segment) => segment.length > 0);
       if (base === undefined) return null;
-      if (!inRepo) return NodePath.join(parent, `.${base}.${request.requestId}.tmp`);
-      const gitPath = yield* options.runGit(parent, ["rev-parse", "--git-path", GIT_TEMP_DIR]);
-      if (gitPath === null || gitPath.code !== 0 || gitPath.stdout.trim().length === 0) {
-        return null;
+      if (destination.inGitRepo) {
+        const gitPath = yield* options.runGit(parent, ["rev-parse", "--git-path", GIT_TEMP_DIR]);
+        if (gitPath === null || gitPath.code !== 0 || gitPath.stdout.trim().length === 0) {
+          return null;
+        }
+        return NodePath.join(
+          NodePath.resolve(parent, gitPath.stdout.trim()),
+          `${request.requestId}.tmp`,
+        );
       }
-      return NodePath.join(
-        NodePath.resolve(parent, gitPath.stdout.trim()),
-        `${request.requestId}.tmp`,
-      );
+      if (destination.nearestJjLayout !== null) {
+        if (!isPlainFolder(yield* lstatOrNull(destination.nearestJjLayout.dotJjDir))) {
+          return null;
+        }
+        return NodePath.join(
+          destination.nearestJjLayout.realWorkspaceRoot,
+          ".jj",
+          GIT_TEMP_DIR,
+          `${request.requestId}.tmp`,
+        );
+      }
+      return NodePath.join(parent, `.${base}.${request.requestId}.tmp`);
     });
 
   const sameFile = (
@@ -342,8 +499,14 @@ export function makeSecretDestinations(options: SecretDestinationsOptions) {
         folder: request.folder,
         parent: request.parent,
       });
-      const inRepo = yield* checkGit(resolved.folder, resolved.parent, resolved.base, path);
-      const tempPath = yield* envTempPath(request, inRepo);
+      const destination = yield* checkRepositoryDestination(
+        resolved.folder,
+        resolved.parent,
+        resolved.base,
+        resolved.target,
+        path,
+      );
+      const tempPath = yield* envTempPath(request, destination);
       if (tempPath === null) return yield* fail(`${path} couldn't be written.`);
       yield* tryPromise(() =>
         NodeFs.mkdir(NodePath.dirname(tempPath), { recursive: true, mode: 0o700 }),
@@ -372,8 +535,20 @@ export function makeSecretDestinations(options: SecretDestinationsOptions) {
   /** Removes a save's leftover temp file, wherever it was written (startup recovery). */
   const removeEnvTemp = (request: OrchestrationSecretRequest) =>
     Effect.gen(function* () {
-      for (const inRepo of [false, true]) {
-        const tempPath = yield* envTempPath(request, inRepo);
+      const nearestJjLayout =
+        request.parent !== undefined
+          ? (inspectJjAncestrySync(request.parent).layouts[0] ?? null)
+          : null;
+      const candidates: ReadonlyArray<{
+        readonly inGitRepo: boolean;
+        readonly nearestJjLayout: JjWorkspaceLayout | null;
+      }> = [
+        { inGitRepo: false, nearestJjLayout: null },
+        { inGitRepo: true, nearestJjLayout: null },
+        ...(nearestJjLayout !== null ? [{ inGitRepo: false, nearestJjLayout }] : []),
+      ];
+      for (const destination of candidates) {
+        const tempPath = yield* envTempPath(request, destination);
         if (tempPath !== null) {
           yield* tryPromise(() => NodeFs.rm(tempPath, { force: true })).pipe(Effect.ignore);
         }

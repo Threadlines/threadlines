@@ -30,7 +30,13 @@ const FORBIDDEN_WORKTREE_INCLUDE_BASENAMES: ReadonlySet<string> = new Set([
 ]);
 
 function isForbiddenWorktreeIncludeFile(relativePath: string): boolean {
-  const basename = relativePath.split("/").at(-1)?.toLowerCase() ?? "";
+  const segments = relativePath.replaceAll("\\", "/").split("/");
+  if (
+    segments.some((segment) => segment.toLowerCase() === ".git" || segment.toLowerCase() === ".jj")
+  ) {
+    return true;
+  }
+  const basename = segments.at(-1)?.toLowerCase() ?? "";
   return FORBIDDEN_WORKTREE_INCLUDE_BASENAMES.has(basename);
 }
 

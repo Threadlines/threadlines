@@ -100,6 +100,30 @@ export const GITEA_PR_TEMPLATE_DIRECTORIES: ReadonlyArray<string> = [
   "docs/pull_request_template",
 ];
 
+/** Official Bitbucket Cloud pull request template path. */
+export const BITBUCKET_PR_TEMPLATE_PATHS: ReadonlyArray<string> = [
+  ".bitbucket/pull_request_template.md",
+];
+
+/** Additional Bitbucket template file locations offered as explicit Threadlines choices. */
+export const BITBUCKET_PR_TEMPLATE_EXTRA_PATHS: ReadonlyArray<string> = [
+  ".bitbucket/PULL_REQUEST_TEMPLATE.md",
+  "pull_request_template.md",
+  "PULL_REQUEST_TEMPLATE.md",
+  "docs/pull_request_template.md",
+  "docs/PULL_REQUEST_TEMPLATE.md",
+];
+
+/** Bitbucket directories offered as explicit Threadlines template choices. */
+export const BITBUCKET_PR_TEMPLATE_DIRECTORIES: ReadonlyArray<string> = [
+  ".bitbucket/pull_request_template",
+  ".bitbucket/PULL_REQUEST_TEMPLATE",
+  "pull_request_template",
+  "PULL_REQUEST_TEMPLATE",
+  "docs/pull_request_template",
+  "docs/PULL_REQUEST_TEMPLATE",
+];
+
 /** Cap on the tree listing. A repository that needs more than this to list a
  *  handful of known paths is not one we want to keep parsing. */
 const TREE_LISTING_MAX_OUTPUT_BYTES = 100_000;
@@ -122,8 +146,10 @@ interface TemplateBlob {
 
 interface ProviderTemplateRules {
   readonly defaultPaths: ReadonlyArray<string>;
+  readonly extraPaths?: ReadonlyArray<string>;
   readonly directories: ReadonlyArray<string>;
   readonly directoryDefaultFilename?: string;
+  readonly allowImplicitSingleDefault?: boolean;
 }
 
 function templateRulesForProvider(
@@ -152,6 +178,12 @@ function templateRulesForProvider(
         directories: GITEA_PR_TEMPLATE_DIRECTORIES,
       };
     case "bitbucket":
+      return {
+        defaultPaths: BITBUCKET_PR_TEMPLATE_PATHS,
+        extraPaths: BITBUCKET_PR_TEMPLATE_EXTRA_PATHS,
+        directories: BITBUCKET_PR_TEMPLATE_DIRECTORIES,
+        allowImplicitSingleDefault: false,
+      };
     case "unknown":
       return null;
   }
@@ -212,7 +244,7 @@ const readPrTemplates = Effect.fn("readPrTemplates")(function* (input: DetectPrT
     return [] as ReadonlyArray<GitPrTemplateOption>;
   }
 
-  const searchPaths = [...rules.defaultPaths, ...rules.directories];
+  const searchPaths = [...rules.defaultPaths, ...(rules.extraPaths ?? []), ...rules.directories];
   if (searchPaths.length === 0) {
     return [] as ReadonlyArray<GitPrTemplateOption>;
   }
@@ -272,6 +304,21 @@ const readPrTemplates = Effect.fn("readPrTemplates")(function* (input: DetectPrT
     });
   }
 
+  for (const templatePath of rules.extraPaths ?? []) {
+    if (collected.length >= MAX_PR_TEMPLATES) break;
+    const blob = blobsByPath.get(templatePath);
+    if (!blob || seenPaths.has(blob.path)) continue;
+    const content = yield* readTemplate(blob.objectId);
+    if (content === null) continue;
+    seenPaths.add(blob.path);
+    collected.push({
+      path: blob.path,
+      name: templateDisplayName(blob.path, false),
+      content,
+      isDefault: false,
+    });
+  }
+
   for (const directory of rules.directories) {
     if (collected.length >= MAX_PR_TEMPLATES) break;
     const candidates = blobs
@@ -322,14 +369,20 @@ export const listPrTemplates = (
 
 /**
  * Pick the single implicit default template from a template list, or `null`
- * when no explicit default exists and multiple variants force a choice.
+ * when no explicit default exists and multiple variants force a choice (or the
+ * provider only auto-applies explicit default paths, such as Bitbucket Cloud).
  */
 export function selectDefaultPrTemplate(
   templates: ReadonlyArray<GitPrTemplateOption>,
+  providerKind?: SourceControlProviderKind | "unknown",
 ): GitPrTemplateOption | null {
   const explicitDefault = templates.find((template) => template.isDefault);
   if (explicitDefault) {
     return explicitDefault;
+  }
+  const rules = templateRulesForProvider(providerKind);
+  if (rules?.allowImplicitSingleDefault === false) {
+    return null;
   }
   return templates.length === 1 ? (templates[0] ?? null) : null;
 }
@@ -343,5 +396,7 @@ export const detectPrTemplate = (
   input: DetectPrTemplateInput,
 ): Effect.Effect<string | null, never> =>
   listPrTemplates(input).pipe(
-    Effect.map((templates) => selectDefaultPrTemplate(templates)?.content ?? null),
+    Effect.map(
+      (templates) => selectDefaultPrTemplate(templates, input.providerKind)?.content ?? null,
+    ),
   );

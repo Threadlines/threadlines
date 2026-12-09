@@ -719,6 +719,40 @@ describe("Jujutsu source control logic", () => {
       }),
     ).toBe("Resolve conflicts first.");
 
+    // Conflicts disable commit, commit_push, push, and create_pr before early returns
+    // ("No working tree changes." / "Commit changes first.").
+    for (const action of ["commit", "commit_push", "push", "create_pr"] as const) {
+      expect(
+        sourceControlActionDisabledReason({
+          status: {
+            ...baseJj,
+            hasWorkingTreeChanges: false,
+            jj: { ...baseJj.jj!, hasConflicts: true },
+          },
+          action,
+          isBusy: false,
+        }),
+      ).toBe("Resolve conflicts first.");
+      expect(
+        sourceControlActionDisabledReason({
+          status: {
+            ...baseJj,
+            hasWorkingTreeChanges: true,
+            jj: { ...baseJj.jj!, hasConflicts: true },
+          },
+          action,
+          isBusy: false,
+        }),
+      ).toBe("Resolve conflicts first.");
+    }
+
+    // Legacy `tag: ` refs and `refs/tags/` both classify as tag, and `refs/remotes/<custom>/...`
+    // classifies as remote rather than local branch.
+    expect(normalizeCommitGraphRefName("tag: v1.2.3")).toBe("v1.2.3");
+    expect(getCommitGraphRefKind("tag: release-2026", "main")).toBe("tag");
+    expect(getCommitGraphRefKind("refs/tags/release-2026", "main")).toBe("tag");
+    expect(getCommitGraphRefKind("refs/remotes/gitlab/feat-x", "main")).toBe("remote");
+
     expect(
       sourceControlActionDisabledReason({
         status: { ...baseJj, aheadCount: 1, behindCount: 1 },

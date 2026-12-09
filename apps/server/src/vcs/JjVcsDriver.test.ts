@@ -371,7 +371,7 @@ describe("JjVcsDriver", () => {
           args.includes(wcCommitId) &&
           args.includes("--to") &&
           args.includes("@") &&
-          args.includes("app.ts"),
+          args.includes('root-file:"app.ts"'),
       ),
     ).toBe(true);
 

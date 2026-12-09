@@ -232,9 +232,11 @@ export const make = Effect.fn("makeGitLabSourceControlProvider")(function* () {
     kind: "gitlab",
     listChangeRequests: (input) => {
       const source = SourceControlProvider.sourceControlRefFromInput(input);
+      const remote = remoteFromContext(input.context);
       return gitlab
         .listMergeRequests({
           cwd: input.cwd,
+          ...(remote !== undefined ? { host: remote.host, repository: remote.projectPath } : {}),
           headSelector: input.headSelector,
           ...(source ? { source } : {}),
           state: input.state,
@@ -330,9 +332,11 @@ export const make = Effect.fn("makeGitLabSourceControlProvider")(function* () {
       ),
     createChangeRequest: (input) => {
       const source = SourceControlProvider.sourceControlRefFromInput(input);
+      const remote = remoteFromContext(input.context);
       return gitlab
         .createMergeRequest({
           cwd: input.cwd,
+          ...(remote !== undefined ? { host: remote.host, targetProject: remote.projectPath } : {}),
           baseBranch: input.baseRefName,
           headSelector: input.headSelector,
           ...(source ? { source } : {}),
@@ -364,10 +368,15 @@ export const make = Effect.fn("makeGitLabSourceControlProvider")(function* () {
       gitlab
         .createRepository(input)
         .pipe(Effect.mapError((error) => providerError("createRepository", error))),
-    getDefaultBranch: (input) =>
-      gitlab
-        .getDefaultBranch(input)
-        .pipe(Effect.mapError((error) => providerError("getDefaultBranch", error))),
+    getDefaultBranch: (input) => {
+      const remote = remoteFromContext(input.context);
+      return gitlab
+        .getDefaultBranch({
+          cwd: input.cwd,
+          ...(remote !== undefined ? { host: remote.host, repository: remote.projectPath } : {}),
+        })
+        .pipe(Effect.mapError((error) => providerError("getDefaultBranch", error)));
+    },
     checkoutChangeRequest: (input) =>
       gitlab
         .checkoutMergeRequest(input)

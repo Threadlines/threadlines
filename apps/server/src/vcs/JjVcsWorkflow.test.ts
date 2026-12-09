@@ -12,7 +12,11 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import * as ProcessRunner from "../processRunner.ts";
 import * as JjVcsWorkflow from "./JjVcsWorkflow.ts";
-import { writeJjWorkspaceActiveBookmarkSync } from "./jjLayout.ts";
+import {
+  readJjWorkspaceActiveBookmarkSync,
+  recordJjWorkspacePathSync,
+  writeJjWorkspaceActiveBookmarkSync,
+} from "./jjLayout.ts";
 import { JJ_FIELD_SEP, JJ_LIST_SEP, JJ_RECORD_SEP, JJ_SUBLIST_SEP } from "./jjParsers.ts";
 import * as VcsProcess from "./VcsProcess.ts";
 
@@ -69,10 +73,13 @@ function makeCommitRecord(opts: {
   commitId: string;
   changeId?: string;
   parents?: string[];
+  parentConflicts?: boolean[];
   parentLocalBookmarks?: string[][];
   localBookmarks?: string[];
   remoteBookmarks?: string[];
+  tags?: string[];
   isEmpty?: boolean;
+  hasConflict?: boolean;
   description?: string;
 }): string {
   return (
@@ -80,15 +87,17 @@ function makeCommitRecord(opts: {
       opts.commitId,
       opts.changeId ?? "k".repeat(32),
       (opts.parents ?? []).join(" "),
-      (opts.parents ?? []).map(() => "0").join(" "),
+      (opts.parentConflicts ?? (opts.parents ?? []).map(() => false))
+        .map((c) => (c ? "1" : "0"))
+        .join(" "),
       (opts.parentLocalBookmarks ?? []).map((list) => list.join(JJ_LIST_SEP)).join(JJ_SUBLIST_SEP),
       (opts.localBookmarks ?? []).join(JJ_LIST_SEP),
       (opts.remoteBookmarks ?? []).join(JJ_LIST_SEP),
-      "",
+      (opts.tags ?? []).join(JJ_LIST_SEP),
       "Will",
       "2026-09-01 10:00:00.000 +00:00",
       opts.isEmpty ? "1" : "0",
-      "0",
+      opts.hasConflict ? "1" : "0",
       "0",
       "1",
       opts.description ?? "",
@@ -551,5 +560,408 @@ describe("JjVcsWorkflow", () => {
           c[4] === 'bookmarks(exact:"main")',
       ),
     ).toBe(true);
+  });
+
+  it("handles empty repos, conflicted files and parent conflicts, escaped partial commit -B, and rename discard", async () => {
+    const { root } = createPureJjFixture();
+    const jjCalls: string[][] = [];
+    let mode: "empty-fresh" | "conflicted" | "parent-conflicted" | "renamed" = "empty-fresh";
+
+    const layer = makeWorkflowLayer((input) => {
+      const sub = input.args.filter((a) => !a.startsWith("--color") && !a.startsWith("--no-pager"));
+      jjCalls.push(sub);
+      if (sub[0] === "workspace" && sub[1] === "list") {
+        return okOut(["default", root, "1", "a".repeat(40), ""].join(JJ_FIELD_SEP) + JJ_RECORD_SEP);
+      }
+      if (sub[0] === "bookmark" && sub[1] === "list") {
+        if (mode === "empty-fresh") return okOut("");
+        return okOut(
+          [["feat/x", "", "1", "0", "0", "b".repeat(40), "0"].join(JJ_FIELD_SEP)].join(
+            JJ_RECORD_SEP,
+          ) + JJ_RECORD_SEP,
+        );
+      }
+      if (sub[0] === "log") {
+        const rev = sub[sub.indexOf("-r") + 1] ?? "";
+        if (rev === "@-") {
+          return okOut(makeCommitRecord({ commitId: "c".repeat(40) }));
+        }
+        if (rev === "@") {
+          if (mode === "empty-fresh") {
+            return okOut(
+              makeCommitRecord({ commitId: "a".repeat(40), parents: [], isEmpty: true }),
+            );
+          }
+          if (mode === "conflicted") {
+            return okOut(
+              makeCommitRecord({
+                commitId: "a".repeat(40),
+                parents: ["b".repeat(40)],
+                parentLocalBookmarks: [["feat/x"]],
+                hasConflict: true,
+              }),
+            );
+          }
+          if (mode === "parent-conflicted") {
+            return okOut(
+              makeCommitRecord({
+                commitId: "a".repeat(40),
+                parents: ["b".repeat(40)],
+                parentConflicts: [true],
+                parentLocalBookmarks: [["feat/x"]],
+                isEmpty: true,
+                hasConflict: false,
+              }),
+            );
+          }
+          return okOut(
+            makeCommitRecord({
+              commitId: "a".repeat(40),
+              parents: ["b".repeat(40)],
+              parentLocalBookmarks: [["feat/x"]],
+              isEmpty: false,
+            }),
+          );
+        }
+        return okOut("");
+      }
+      if (sub[0] === "resolve" && sub[1] === "--list") {
+        return okOut(
+          "src/conflict.ts    2-sided conflict\nsrc/empty-merge.ts    2-sided conflict\n",
+        );
+      }
+      if (sub[0] === "diff" && sub[1] === "--git") {
+        if (mode === "conflicted") {
+          return okOut("diff --git a/src/conflict.ts b/src/conflict.ts\n@@ -1 +1 @@\n-a\n+b\n");
+        }
+        if (mode === "renamed") {
+          return okOut(
+            "diff --git a/src/old name.ts b/src/~new:name.ts\nrename from src/old name.ts\nrename to src/~new:name.ts\n",
+          );
+        }
+        return okOut("");
+      }
+      return okOut("");
+    });
+
+    const workflow = await Effect.runPromise(
+      Effect.gen(function* () {
+        return yield* JjVcsWorkflow.JjVcsWorkflow;
+      }).pipe(Effect.provide(layer)),
+    );
+
+    // 1. Fresh empty repo reports headSha: null.
+    const emptyStatus = await Effect.runPromise(workflow.statusDetailsLocal(root));
+    expect(emptyStatus.headSha).toBeNull();
+
+    // 2. Conflicted working copy marks existing diff files AND merge-only files as `unmerged`.
+    mode = "conflicted";
+    const conflictedStatus = await Effect.runPromise(workflow.statusDetailsLocal(root));
+    expect(conflictedStatus.jj?.hasConflicts).toBe(true);
+    expect(conflictedStatus.workingTree.files.map((f) => [f.path, f.worktreeStatus])).toEqual([
+      ["src/conflict.ts", "unmerged"],
+      ["src/empty-merge.ts", "unmerged"],
+    ]);
+
+    // 3. Conflicted parent bookmark keeps `hasConflicts: true` so Push stays blocked.
+    mode = "parent-conflicted";
+    const parentConflictedStatus = await Effect.runPromise(workflow.statusDetailsLocal(root));
+    expect(parentConflictedStatus.jj?.hasConflicts).toBe(true);
+
+    // 4. Scoped commit escapes paths with root-file:"..." and passes `-B` to advance bookmark.
+    mode = "renamed";
+    jjCalls.length = 0;
+    await Effect.runPromise(
+      workflow.commit(root, "Partial commit", "", { filePaths: ["src/~new:name.ts"] }),
+    );
+    expect(jjCalls).toContainEqual([
+      "commit",
+      "-m",
+      "Partial commit",
+      "--",
+      'root-file:"src/~new:name.ts"',
+    ]);
+    expect(jjCalls).toContainEqual(["bookmark", "set", "-B", "feat/x", "-r", "@-"]);
+
+    // 5. Discarding a renamed file restores BOTH the new path and its originalPath.
+    jjCalls.length = 0;
+    await Effect.runPromise(
+      workflow.discardChanges({ cwd: root, filePaths: ["src/~new:name.ts"] }),
+    );
+    expect(jjCalls).toContainEqual([
+      "restore",
+      "--",
+      'root-file:"src/~new:name.ts"',
+      'root-file:"src/old name.ts"',
+    ]);
+  });
+
+  it("refuses ordinary divergence reconciliation, reconciles unrelated histories with backup bookmark, and guards mergeRef and createRef", async () => {
+    const { root } = createPureJjFixture();
+    const localSha = "1".repeat(40);
+    const upstreamSha = "2".repeat(40);
+    const wcSha = "3".repeat(40);
+    let hasCommonAncestor = true;
+    let workingTreeDirty = false;
+    let mergeCreatesConflict = false;
+    let bookmarkOnWc = false;
+    const jjCalls: string[][] = [];
+
+    const layer = makeWorkflowLayer((input) => {
+      const sub = input.args.filter((a) => !a.startsWith("--color") && !a.startsWith("--no-pager"));
+      jjCalls.push(sub);
+      if (sub[0] === "git" && sub[1] === "remote" && sub[2] === "list") {
+        return okOut("origin https://github.com/acme/app.git\n");
+      }
+      if (sub[0] === "workspace" && sub[1] === "list") {
+        return okOut(["default", root, "1", wcSha, ""].join(JJ_FIELD_SEP) + JJ_RECORD_SEP);
+      }
+      if (sub[0] === "bookmark" && sub[1] === "list") {
+        return okOut(
+          [
+            [
+              "feat/div",
+              "",
+              "1",
+              "0",
+              "0",
+              bookmarkOnWc ? wcSha : localSha,
+              bookmarkOnWc ? "1" : "0",
+            ].join(JJ_FIELD_SEP),
+            ["feat/div", "origin", "1", "0", "1", upstreamSha, "0"].join(JJ_FIELD_SEP),
+          ].join(JJ_RECORD_SEP) + JJ_RECORD_SEP,
+        );
+      }
+      if (sub[0] === "diff" && sub[1] === "--git") {
+        return okOut(workingTreeDirty ? "diff --git a/a.ts b/a.ts\n@@ -1 +1 @@\n-old\n+new\n" : "");
+      }
+      if (sub[0] === "log") {
+        const rev = sub[sub.indexOf("-r") + 1] ?? "";
+        if (rev === "@") {
+          return okOut(
+            makeCommitRecord({
+              commitId: wcSha,
+              parents: [localSha],
+              localBookmarks: bookmarkOnWc ? ["feat/div"] : [],
+              parentLocalBookmarks: bookmarkOnWc ? [[]] : [["feat/div"]],
+              isEmpty: !workingTreeDirty,
+              hasConflict: mergeCreatesConflict && jjCalls.some((c) => c[0] === "new"),
+            }),
+          );
+        }
+        if (rev.includes("& ::(")) {
+          return okOut(hasCommonAncestor ? "1\n" : "");
+        }
+        if (rev.includes("..(")) {
+          return okOut("1\n");
+        }
+        return okOut("");
+      }
+      return okOut("");
+    });
+
+    const workflow = await Effect.runPromise(
+      Effect.gen(function* () {
+        return yield* JjVcsWorkflow.JjVcsWorkflow;
+      }).pipe(Effect.provide(layer)),
+    );
+
+    // 1. Ordinary divergence fails cleanly instead of returning requires_history_reconciliation.
+    const ordinaryDiv = await Effect.runPromiseExit(workflow.pullCurrentBranch({ cwd: root }));
+    expect(Exit.isFailure(ordinaryDiv)).toBe(true);
+
+    // 2. Unrelated history returns requires_history_reconciliation first, then reconciles safely.
+    hasCommonAncestor = false;
+    const prompt = await Effect.runPromise(workflow.pullCurrentBranch({ cwd: root }));
+    expect(prompt.status).toBe("requires_history_reconciliation");
+
+    // Dirty working copy refuses reconciliation.
+    workingTreeDirty = true;
+    const dirtyReconcile = await Effect.runPromiseExit(
+      workflow.pullCurrentBranch({
+        cwd: root,
+        historyReconciliation: {
+          refName: "feat/div",
+          upstreamRef: "origin/feat/div",
+          expectedLocalSha: localSha,
+          expectedUpstreamSha: upstreamSha,
+        },
+      }),
+    );
+    expect(Exit.isFailure(dirtyReconcile)).toBe(true);
+
+    // Clean working copy creates backup bookmark, moves bookmark with -B, and runs `jj new`.
+    workingTreeDirty = false;
+    jjCalls.length = 0;
+    const reconciled = await Effect.runPromise(
+      workflow.pullCurrentBranch({
+        cwd: root,
+        historyReconciliation: {
+          refName: "feat/div",
+          upstreamRef: "origin/feat/div",
+          expectedLocalSha: localSha,
+          expectedUpstreamSha: upstreamSha,
+        },
+      }),
+    );
+    expect(reconciled).toMatchObject({
+      status: "reconciled",
+      refName: "feat/div",
+      upstreamRef: "origin/feat/div",
+      recoveryRef: `backup/feat/div-${localSha.slice(0, 8)}`,
+    });
+    expect(jjCalls).toContainEqual([
+      "bookmark",
+      "create",
+      `backup/feat/div-${localSha.slice(0, 8)}`,
+      "-r",
+      localSha,
+    ]);
+    expect(jjCalls).toContainEqual([
+      "bookmark",
+      "set",
+      "-B",
+      "feat/div",
+      "-r",
+      'remote_bookmarks(exact:"feat/div", exact:"origin")',
+    ]);
+
+    // 3. mergeRef refuses dirty @ and refuses advancing bookmark on conflicted merge.
+    workingTreeDirty = true;
+    const dirtyMerge = await Effect.runPromiseExit(
+      workflow.mergeRef({ cwd: root, refName: "origin/main" }),
+    );
+    expect(Exit.isFailure(dirtyMerge)).toBe(true);
+
+    workingTreeDirty = false;
+    mergeCreatesConflict = true;
+    jjCalls.length = 0;
+    const conflictMerge = await Effect.runPromiseExit(
+      workflow.mergeRef({ cwd: root, refName: "origin/main" }),
+    );
+    expect(Exit.isFailure(conflictMerge)).toBe(true);
+    expect(jjCalls.some((c) => c[0] === "bookmark" && c[1] === "set")).toBe(false);
+
+    // 4. createRef preserves headSha for both bookmark-on-parent (dirty @) and bookmark-on-@.
+    mergeCreatesConflict = false;
+    workingTreeDirty = true;
+    bookmarkOnWc = false;
+    jjCalls.length = 0;
+    await Effect.runPromise(
+      workflow.createRef({ cwd: root, refName: "feat/stacked-parent", switchRef: true }),
+    );
+    expect(jjCalls).toContainEqual(["bookmark", "create", "feat/stacked-parent", "-r", "@-"]);
+
+    bookmarkOnWc = true;
+    jjCalls.length = 0;
+    await Effect.runPromise(
+      workflow.createRef({ cwd: root, refName: "feat/stacked-wc", switchRef: true }),
+    );
+    expect(jjCalls).toContainEqual(["bookmark", "create", "feat/stacked-wc", "-r", "@"]);
+  });
+
+  it("rolls back createWorktree on bookmark collision, copies .worktreeinclude, forgets missing recorded workspaces, and updates hints across workspaces", async () => {
+    const { root, jjRepoDir } = createPureJjFixture();
+    const missingWsPath = NodePath.join(makeTempDir("jj-missing-parent-"), "gone-ws");
+    recordJjWorkspacePathSync(jjRepoDir, "ws-gone", missingWsPath);
+    writeJjWorkspaceActiveBookmarkSync(jjRepoDir, "ws-other", "feat/old");
+    writeJjWorkspaceActiveBookmarkSync(jjRepoDir, "default", "feat/old");
+    NodeFS.writeFileSync(NodePath.join(root, ".gitignore"), ".env.local\n", "utf8");
+    NodeFS.writeFileSync(NodePath.join(root, ".worktreeinclude"), ".env.local\n", "utf8");
+    NodeFS.writeFileSync(NodePath.join(root, ".env.local"), "SECRET=1\n", "utf8");
+
+    const jjCalls: string[][] = [];
+    let failBookmarkCreate = true;
+
+    const layer = makeWorkflowLayer((input) => {
+      const sub = input.args.filter((a) => !a.startsWith("--color") && !a.startsWith("--no-pager"));
+      jjCalls.push(sub);
+      if (sub[0] === "workspace" && sub[1] === "add") {
+        const target = sub[2]!;
+        NodeFS.mkdirSync(NodePath.join(target, ".jj", "working_copy"), { recursive: true });
+        NodeFS.writeFileSync(
+          NodePath.join(target, ".jj", "repo"),
+          NodePath.relative(NodePath.join(target, ".jj"), jjRepoDir),
+          "utf8",
+        );
+        NodeFS.writeFileSync(NodePath.join(target, ".gitignore"), ".env.local\n", "utf8");
+        return okOut("");
+      }
+      if (sub[0] === "bookmark" && sub[1] === "create") {
+        return failBookmarkCreate ? errOut("Bookmark already exists") : okOut("");
+      }
+      if (sub[0] === "workspace" && sub[1] === "list") {
+        return okOut(
+          [
+            ["default", root, "1", "a".repeat(40), "", "main"].join(JJ_FIELD_SEP),
+            ["ws-gone", missingWsPath, "0", "b".repeat(40), "", "feat/old"].join(JJ_FIELD_SEP),
+          ].join(JJ_RECORD_SEP) + JJ_RECORD_SEP,
+        );
+      }
+      if (sub[0] === "bookmark" && sub[1] === "list") {
+        return okOut(
+          [
+            ["main", "", "1", "0", "0", "a".repeat(40), "0"].join(JJ_FIELD_SEP),
+            ["feat/old", "", "1", "0", "0", "b".repeat(40), "0"].join(JJ_FIELD_SEP),
+          ].join(JJ_RECORD_SEP) + JJ_RECORD_SEP,
+        );
+      }
+      return okOut("");
+    });
+
+    const workflow = await Effect.runPromise(
+      Effect.gen(function* () {
+        return yield* JjVcsWorkflow.JjVcsWorkflow;
+      }).pipe(Effect.provide(layer)),
+    );
+
+    // 1. Bookmark collision rolls back the created workspace and never runs `bookmark set`.
+    const collidePath = NodePath.join(makeTempDir("jj-collide-"), "ws-collide");
+    const collideExit = await Effect.runPromiseExit(
+      workflow.createWorktree({
+        cwd: root,
+        refName: "main",
+        newRefName: "existing-bm",
+        path: collidePath,
+      }),
+    );
+    expect(Exit.isFailure(collideExit)).toBe(true);
+    expect(NodeFS.existsSync(collidePath)).toBe(false);
+    expect(jjCalls.some((c) => c[0] === "bookmark" && c[1] === "set")).toBe(false);
+    expect(jjCalls.some((c) => c[0] === "workspace" && c[1] === "forget")).toBe(true);
+
+    // 2. Successful createWorktree copies .worktreeinclude gitignored files.
+    failBookmarkCreate = false;
+    const okPath = NodePath.join(makeTempDir("jj-ok-"), "ws-ok");
+    await Effect.runPromise(
+      workflow.createWorktree({
+        cwd: root,
+        refName: "main",
+        newRefName: "feat/new",
+        path: okPath,
+      }),
+    );
+    expect(NodeFS.readFileSync(NodePath.join(okPath, ".env.local"), "utf8")).toBe("SECRET=1\n");
+
+    // 3. removeWorktree forgets a strictly absent recorded secondary workspace without error.
+    jjCalls.length = 0;
+    await Effect.runPromise(workflow.removeWorktree({ cwd: root, path: missingWsPath }));
+    expect(jjCalls).toContainEqual(["workspace", "forget", "ws-gone"]);
+
+    // 4. renameBranch updates hints across ALL workspaces (including ws-other).
+    await Effect.runPromise(
+      workflow.renameBranch({ cwd: root, oldBranch: "feat/old", newBranch: "feat/renamed" }),
+    );
+    expect(readJjWorkspaceActiveBookmarkSync(jjRepoDir, "ws-other")).toBe("feat/renamed");
+    expect(readJjWorkspaceActiveBookmarkSync(jjRepoDir, "default")).toBe("feat/renamed");
+
+    // 5. removeWorktree refuses a subdirectory inside another secondary workspace (never walks up).
+    const nestedSubdir = NodePath.join(okPath, "packages", "sub");
+    NodeFS.mkdirSync(nestedSubdir, { recursive: true });
+    const nestedExit = await Effect.runPromiseExit(
+      workflow.removeWorktree({ cwd: root, path: nestedSubdir, force: true }),
+    );
+    expect(Exit.isFailure(nestedExit)).toBe(true);
+    expect(NodeFS.existsSync(okPath)).toBe(true);
   });
 });

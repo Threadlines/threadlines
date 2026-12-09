@@ -5594,4 +5594,112 @@ describe("SourceControlPanel commit graph", () => {
       await mounted.cleanup();
     }
   });
+
+  it("shows Jujutsu conflict banner, disables mutations, and warns before discarding added or renamed files", async () => {
+    const jjConflictedStatus: VcsStatusResult = makeStatus({
+      vcsKind: "jj",
+      jj: {
+        changeId: "qpvuntsmwlqtqxzk",
+        shortChangeId: "qpvuntsm",
+        description: "Merge main into feat/jj",
+        isEmpty: false,
+        hasConflicts: true,
+        workspaceName: "default",
+        colocated: true,
+        bookmarksOnWorkingCopy: [],
+        bookmarksOnParent: ["feat/jj"],
+      },
+      refName: "feat/jj",
+      hasUpstream: true,
+      aheadCount: 1,
+      behindCount: 0,
+      hasWorkingTreeChanges: true,
+      workingTree: {
+        files: [
+          {
+            path: "src/auth.ts",
+            indexStatus: null,
+            worktreeStatus: "unmerged",
+            insertions: 6,
+            deletions: 2,
+            stagedInsertions: 0,
+            stagedDeletions: 0,
+          },
+          {
+            path: "src/new-helper.ts",
+            indexStatus: null,
+            worktreeStatus: "added",
+            insertions: 18,
+            deletions: 0,
+            stagedInsertions: 0,
+            stagedDeletions: 0,
+          },
+          {
+            path: "src/renamed.ts",
+            originalPath: "src/old.ts",
+            indexStatus: null,
+            worktreeStatus: "renamed",
+            insertions: 1,
+            deletions: 1,
+            stagedInsertions: 0,
+            stagedDeletions: 0,
+          },
+        ],
+        insertions: 25,
+        deletions: 3,
+      },
+    });
+    const mounted = await renderPanel({
+      status: jjConflictedStatus,
+      environmentApi: makeEnvironmentApi({
+        vcs: {
+          commitGraph: vi.fn(async () => ({
+            truncated: false,
+            commits: [
+              {
+                sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                shortSha: "bbbbbbb",
+                subject: "Merge main into feat/jj",
+                authorName: "Will",
+                committedAt: new Date(Date.now() - 60_000).toISOString(),
+                parents: ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+                refs: ["refs/remotes/gitlab/feat/jj", "refs/tags/v1.2.0"],
+                changeId: "qpvuntsmwlqtqxzk",
+                shortChangeId: "qpvuntsm",
+                isWorkingCopy: true,
+                isImmutable: false,
+                isEmpty: false,
+                hasConflict: true,
+              },
+            ],
+          })),
+        },
+      }),
+    });
+    try {
+      await expect
+        .element(page.getByRole("button", { name: "Open diff for src/auth.ts" }))
+        .toBeVisible();
+      const warningBanner = document.querySelector<HTMLElement>(
+        '[data-jj-conflict-warning="true"]',
+      );
+      expect(warningBanner?.textContent).toContain("1 file has unresolved conflicts");
+      await expect
+        .element(page.getByRole("button", { name: "Generate, commit & push" }))
+        .toBeDisabled();
+
+      // Discarding an added or renamed file on jj shows the "New files will be deleted." warning.
+      await page.getByRole("button", { name: "Open diff for src/new-helper.ts" }).hover();
+      await page.getByRole("button", { name: "Discard changes to src/new-helper.ts" }).click();
+      await expect.element(page.getByText(/New files will be deleted\./)).toBeVisible();
+      await userEvent.keyboard("{Escape}");
+
+      await page.getByRole("button", { name: "Open diff for src/renamed.ts" }).hover();
+      await page.getByRole("button", { name: "Discard changes to src/renamed.ts" }).click();
+      await expect.element(page.getByText(/New files will be deleted\./)).toBeVisible();
+      await userEvent.keyboard("{Escape}");
+    } finally {
+      await mounted.cleanup();
+    }
+  });
 });
