@@ -176,6 +176,7 @@ interface AddProjectCreateFlow {
   readonly name: string;
   readonly location: string;
   readonly initializeGit: boolean;
+  readonly vcsKind: "git" | "jj";
   readonly pickingLocation: boolean;
 }
 
@@ -685,6 +686,49 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
     isProviderRepositorySelectionStep && addProjectCloneFlow
       ? addProjectCloneFlow.environmentId
       : null;
+  const createFlowEnvironmentId =
+    addProjectCreateFlow && !addProjectCreateFlow.pickingLocation
+      ? addProjectCreateFlow.environmentId
+      : null;
+  const createFlowSupportsJujutsu = useConnectedComputerCapability(
+    createFlowEnvironmentId,
+    "vcsJujutsu",
+  );
+  const [createFlowJjAvailable, setCreateFlowJjAvailable] = useState(false);
+
+  useEffect(() => {
+    if (!createFlowEnvironmentId || !createFlowSupportsJujutsu) {
+      setCreateFlowJjAvailable(false);
+      return;
+    }
+    const isJjInstalled = (
+      discovery: ReturnType<typeof getSourceControlDiscoverySnapshot>["data"],
+    ) =>
+      discovery?.versionControlSystems.some(
+        (item) => item.kind === "jj" && item.implemented && item.status === "available",
+      ) === true;
+
+    const cached = getSourceControlDiscoverySnapshot({
+      environmentId: createFlowEnvironmentId,
+    }).data;
+    if (cached !== null) {
+      setCreateFlowJjAvailable(isJjInstalled(cached));
+      return;
+    }
+    setCreateFlowJjAvailable(false);
+    let cancelled = false;
+    void refreshSourceControlDiscovery({ environmentId: createFlowEnvironmentId }).then(
+      (discovery) => {
+        if (!cancelled) {
+          setCreateFlowJjAvailable(isJjInstalled(discovery));
+        }
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [createFlowEnvironmentId, createFlowSupportsJujutsu]);
+
   const supportsMultiHostBrowse = useConnectedComputerCapability(
     repositorySelectionEnvironmentId,
     "sourceControlMultiHostBrowse",
@@ -854,6 +898,7 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
         name: "",
         location,
         initializeGit: true,
+        vcsKind: "git",
         pickingLocation: false,
       });
       setViewStack((previousViews) => [
@@ -1240,6 +1285,7 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
       rawCwd: string,
       options?: {
         readonly initializeGit?: boolean;
+        readonly vcsKind?: "git" | "jj";
         readonly title?: string;
         readonly onInlineError?: (message: string) => void;
       },
@@ -1300,7 +1346,12 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
           title,
           workspaceRoot: cwd,
           createWorkspaceRootIfMissing: true,
-          ...(options?.initializeGit ? { initializeGit: true } : {}),
+          ...(options?.initializeGit
+            ? {
+                initializeGit: true,
+                ...(options.vcsKind === "jj" ? { vcsKind: "jj" as const } : {}),
+              }
+            : {}),
           // Keep newly added projects on the provider's live default until
           // the user explicitly chooses a project/thread model.
           defaultModelSelection: null,
@@ -1314,21 +1365,26 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
         // to the project's real identity. If it does not arrive in time the
         // draft is adopted (re-keyed) on the next new-thread call instead.
         const createdProject = await waitForProjectInStore(createdProjectRef);
-        // Verify and refresh Git status when initialization was requested:
-        // handles older Fleet servers that ignore `initializeGit` and surfaces
-        // a clear warning if Git is missing or `git init` failed.
+        // Verify and refresh VCS status when initialization was requested:
+        // handles older Fleet servers that ignore `initializeGit` / `vcsKind`
+        // and surfaces a clear warning if init failed.
         if (options?.initializeGit && createdProject) {
+          const requestedVcsKind = options.vcsKind ?? "git";
+          const vcsLabel = requestedVcsKind === "jj" ? "Jujutsu" : "Git";
           const status = await api.vcs
             .refreshLocalStatus({ cwd: createdProject.cwd })
             .catch(() => null);
           if (status?.isRepo === false) {
             try {
-              await api.vcs.init({ cwd: createdProject.cwd });
+              await api.vcs.init({
+                cwd: createdProject.cwd,
+                ...(requestedVcsKind === "jj" ? { kind: "jj" } : {}),
+              });
             } catch (gitInitError) {
               toastManager.add(
                 stackedThreadToast({
                   type: "warning",
-                  title: `Created ${title}, but couldn't initialize Git`,
+                  title: `Created ${title}, but couldn't initialize ${vcsLabel}`,
                   description: errorMessage(gitInitError),
                 }),
               );
@@ -2133,6 +2189,7 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
           addProjectCreateFlow.initializeGit &&
           newProjectExistingFolderEntry === null &&
           newProjectAlreadyAddedProject === null,
+        ...(createFlowJjAvailable ? { vcsKind: addProjectCreateFlow.vcsKind } : {}),
         onInlineError: (message) => {
           setNewProjectSubmitError(message);
         },
@@ -2142,6 +2199,7 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
     }
   }, [
     addProjectCreateFlow,
+    createFlowJjAvailable,
     handleAddProject,
     isCreatingNewProject,
     newProjectAlreadyAddedProject,
@@ -2282,6 +2340,8 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
           location={addProjectCreateFlow.location}
           locationPlaceholder={defaultHomeBrowsePath(browseEnvironmentPlatform)}
           initializeGit={addProjectCreateFlow.initializeGit}
+          vcsKind={addProjectCreateFlow.vcsKind}
+          canUseJujutsu={createFlowJjAvailable}
           previewPath={newProjectPreviewPath}
           validationError={newProjectValidationError}
           submitError={newProjectSubmitError}
@@ -2307,6 +2367,11 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
           onInitializeGitChange={(nextValue) => {
             setAddProjectCreateFlow((previous) =>
               previous ? { ...previous, initializeGit: nextValue } : null,
+            );
+          }}
+          onVcsKindChange={(nextKind) => {
+            setAddProjectCreateFlow((previous) =>
+              previous ? { ...previous, vcsKind: nextKind } : null,
             );
           }}
           onBrowseLocation={handleBrowseNewProjectLocation}

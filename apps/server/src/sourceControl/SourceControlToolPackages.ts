@@ -30,6 +30,7 @@ const TOOL_LABELS = {
   git: "Git",
   "github-cli": "GitHub CLI",
   "gitlab-cli": "GitLab CLI",
+  jj: "Jujutsu",
 } as const satisfies Record<SourceControlToolUpdateTarget, string>;
 
 const HOMEBREW_FORMULAE = {
@@ -37,6 +38,7 @@ const HOMEBREW_FORMULAE = {
   git: "git",
   "github-cli": "gh",
   "gitlab-cli": "glab",
+  jj: "jj",
 } as const satisfies Record<SourceControlToolUpdateTarget, string>;
 
 const WINGET_PACKAGE_IDS = {
@@ -44,6 +46,7 @@ const WINGET_PACKAGE_IDS = {
   git: "Git.Git",
   "github-cli": "GitHub.cli",
   "gitlab-cli": "GLab.GLab",
+  jj: "jj-vcs.jj",
 } as const satisfies Record<SourceControlToolUpdateTarget, string>;
 
 export const TOOL_RELEASE_URLS = {
@@ -51,6 +54,7 @@ export const TOOL_RELEASE_URLS = {
   git: "https://git-scm.com/downloads",
   "github-cli": "https://cli.github.com/",
   "gitlab-cli": "https://gitlab.com/gitlab-org/cli#installation",
+  jj: "https://docs.jj-vcs.dev/latest/install-and-setup/",
 } as const satisfies Record<SourceControlToolUpdateTarget, string>;
 
 export function sourceControlToolLabel(target: SourceControlToolUpdateTarget): string {

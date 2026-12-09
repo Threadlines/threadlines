@@ -132,17 +132,19 @@ export const normalizeDispatchCommand = (command: ClientOrchestrationCommand) =>
         command.workspaceRoot,
         command.createWorkspaceRootIfMissing,
       );
-      // Only initialize Git when this request actually created the fresh leaf
-      // folder; best-effort so a missing git binary never blocks project setup.
+      // Only initialize VCS when this request actually created the fresh leaf
+      // folder; best-effort so a missing binary never blocks project setup.
       if (command.initializeGit === true && ensured.created) {
         const vcsProvisioning = yield* Effect.serviceOption(VcsProvisioningService);
         if (Option.isSome(vcsProvisioning)) {
+          const requestedVcsKind = command.vcsKind ?? "git";
           yield* vcsProvisioning.value
-            .initRepository({ cwd: ensured.workspaceRoot, kind: "git" })
+            .initRepository({ cwd: ensured.workspaceRoot, kind: requestedVcsKind })
             .pipe(
               Effect.catch((error) =>
-                Effect.logWarning("project.create git init failed", {
+                Effect.logWarning("project.create vcs init failed", {
                   workspaceRoot: ensured.workspaceRoot,
+                  vcsKind: requestedVcsKind,
                   error,
                 }),
               ),

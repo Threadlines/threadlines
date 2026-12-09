@@ -89,6 +89,8 @@ export interface PlaceSignals {
   readonly customWorktreesDirectory: boolean;
   /** This computer's server supports scoped Agent Git rules. */
   readonly sourceControlAgentGitRules: boolean;
+  /** This computer's server supports Jujutsu (jj) VCS repositories and settings. */
+  readonly vcsJujutsu: boolean;
   /** This computer's server has devices (capability `devices`). */
   readonly devices: boolean;
   /** At least one Claude Code instance is turned on. */
@@ -115,6 +117,7 @@ const SHOWN_WHEN: Partial<Record<SettingsPlaceSearchId, (signals: PlaceSignals) 
   "general.agentsPanel": (s) => !s.phone,
   "sourceControl.panel": (s) => !s.phone,
   "sourceControl.openPanelByDefault": (s) => !s.phone,
+  "sourceControl.jjBinaryPath": (s) => s.vcsJujutsu,
   "sourceControl.worktreesDirectory": (s) => s.customWorktreesDirectory,
   "sourceControl.agentGitRules": (s) => s.sourceControlAgentGitRules,
   "sourceControl.agentGitCommits": (s) => s.sourceControlAgentGitRules,
@@ -182,6 +185,7 @@ const STATIC_SIGNALS: PlaceSignals = {
   projectContext: true,
   customWorktreesDirectory: true,
   sourceControlAgentGitRules: true,
+  vcsJujutsu: true,
   devices: true,
   claudeEnabled: true,
   codexEnabled: true,
@@ -283,6 +287,7 @@ function usePlaceSignals(phone: boolean, host: SettingsSearchHost): PlaceSignals
   const projectContext = capabilities?.projectContext === true;
   const customWorktreesDirectory = capabilities?.customWorktreesDirectory === true;
   const sourceControlAgentGitRules = capabilities?.sourceControlAgentGitRules === true;
+  const vcsJujutsu = capabilities?.vcsJujutsu === true;
   const devices = capabilities?.devices === true;
   const alertsSupport = pushAlertsSupport();
   const alertsShown = alertsSupport !== "unsupported" && alertComputers > 0;
@@ -308,6 +313,7 @@ function usePlaceSignals(phone: boolean, host: SettingsSearchHost): PlaceSignals
       projectContext,
       customWorktreesDirectory,
       sourceControlAgentGitRules,
+      vcsJujutsu,
       devices,
       claudeEnabled,
       codexEnabled,
@@ -333,6 +339,7 @@ function usePlaceSignals(phone: boolean, host: SettingsSearchHost): PlaceSignals
       projectContext,
       role,
       sourceControlAgentGitRules,
+      vcsJujutsu,
     ],
   );
 }

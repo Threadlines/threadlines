@@ -105,7 +105,24 @@ const COMMIT_GRAPH_DEFAULT_LIMIT = 80;
 const COMMIT_GRAPH_MAX_LIMIT = 500;
 const REFS_DEFAULT_LIMIT = 200;
 
-export class JjVcsWorkflow extends Context.Service<JjVcsWorkflow, GitVcsDriverShape>()(
+export interface JjVcsWorkflowShape extends GitVcsDriverShape {
+  /** Create a local bookmark on a specific revision (never implicitly targeting dirty `@`). */
+  readonly createBookmarkAtRevision: (input: {
+    readonly cwd: string;
+    readonly refName: string;
+    readonly revision: string;
+    readonly setActive?: boolean;
+  }) => Effect.Effect<VcsCreateRefResult, GitCommandError>;
+  /** Push a specific named bookmark after verifying its commit SHA matches `expectedCommitSha`. */
+  readonly pushBookmark: (input: {
+    readonly cwd: string;
+    readonly bookmark: string;
+    readonly remoteName: string;
+    readonly expectedCommitSha: string;
+  }) => Effect.Effect<GitPushResult, GitCommandError>;
+}
+
+export class JjVcsWorkflow extends Context.Service<JjVcsWorkflow, JjVcsWorkflowShape>()(
   "threadlines/vcs/JjVcsWorkflow",
 ) {}
 
@@ -1144,12 +1161,22 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
         });
       }
       // Refresh live remote bookmark before pushing and verify the confirmed remote SHA.
-      yield* runJj(
+      const verifyFetch = yield* runJj(
         `${operation}.verifyLeaseFetch`,
         layout.realWorkspaceRoot,
         ["git", "fetch", "--remote", remoteName, "--branch", branch],
         { allowNonZeroExit: true, timeoutMs: 20_000 },
       );
+      if (verifyFetch.exitCode !== 0) {
+        return yield* new GitCommandError({
+          operation,
+          command: `jj git fetch --remote ${remoteName} --branch ${branch}`,
+          cwd,
+          detail:
+            verifyFetch.stderr.trim() ||
+            `Could not verify remote bookmark ${remoteName}/${branch} before force-pushing.`,
+        });
+      }
       const liveBookmarks = yield* listBookmarksInternal(layout.realWorkspaceRoot, true);
       const liveRemote = liveBookmarks.find(
         (b) => b.remote === remoteName && b.present && b.name === branch,
@@ -1741,6 +1768,132 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
         writeJjWorkspaceActiveBookmarkSync(layout.realJjRepoDir, workspaceName, input.refName);
       }
       return { refName: input.refName };
+    },
+  );
+
+  const createBookmarkAtRevision: JjVcsWorkflowShape["createBookmarkAtRevision"] = Effect.fn(
+    "JjVcsWorkflow.createBookmarkAtRevision",
+  )(function* (input): Effect.fn.Return<VcsCreateRefResult, GitCommandError> {
+    const operation = "JjVcsWorkflow.createBookmarkAtRevision";
+    const layout = yield* requireLayout(operation, input.cwd);
+    const workspaceName = yield* resolveCurrentWorkspaceName(layout.realWorkspaceRoot, layout);
+    const result = yield* runJj(
+      operation,
+      layout.realWorkspaceRoot,
+      ["bookmark", "create", input.refName, "-r", input.revision],
+      { allowNonZeroExit: true, timeoutMs: 15_000 },
+    );
+    if (result.exitCode !== 0) {
+      return yield* new GitCommandError({
+        operation,
+        command: `jj bookmark create ${input.refName} -r ${input.revision}`,
+        cwd: input.cwd,
+        detail: result.stderr.trim() || "jj bookmark create failed.",
+      });
+    }
+    if (input.setActive === true) {
+      writeJjWorkspaceActiveBookmarkSync(layout.realJjRepoDir, workspaceName, input.refName);
+    }
+    return { refName: input.refName };
+  });
+
+  const pushBookmark: JjVcsWorkflowShape["pushBookmark"] = Effect.fn("JjVcsWorkflow.pushBookmark")(
+    function* (input): Effect.fn.Return<GitPushResult, GitCommandError> {
+      const operation = "JjVcsWorkflow.pushBookmark";
+      const layout = yield* requireLayout(operation, input.cwd);
+      const bookmarks = yield* listBookmarksInternal(layout.realWorkspaceRoot, true);
+      const localEntry =
+        bookmarks.find((b) => b.remote === null && b.present && b.name === input.bookmark) ?? null;
+      if (!localEntry?.commitId) {
+        return yield* new GitCommandError({
+          operation,
+          command: `jj git push --remote ${input.remoteName} --bookmark ${input.bookmark}`,
+          cwd: input.cwd,
+          detail: `Bookmark "${input.bookmark}" does not point to a valid commit.`,
+        });
+      }
+      if (localEntry.commitId.toLowerCase() !== input.expectedCommitSha.toLowerCase()) {
+        return yield* new GitCommandError({
+          operation,
+          command: `jj git push --remote ${input.remoteName} --bookmark ${input.bookmark}`,
+          cwd: input.cwd,
+          detail: `Bookmark "${input.bookmark}" moved while publishing; refusing to push an unexpected revision.`,
+        });
+      }
+      const remoteEntry =
+        bookmarks.find(
+          (b) => b.remote === input.remoteName && b.present && b.name === input.bookmark,
+        ) ?? null;
+      if (remoteEntry?.commitId) {
+        if (remoteEntry.commitId.toLowerCase() === localEntry.commitId.toLowerCase()) {
+          return {
+            status: "skipped_up_to_date",
+            branch: input.bookmark,
+            upstreamBranch: `${input.remoteName}/${input.bookmark}`,
+            setUpstream: false,
+          };
+        }
+        const localRev = jjLocalBookmarkRevset(input.bookmark);
+        const remoteRev = jjRemoteBookmarkRevset(input.bookmark, input.remoteName);
+        const behindCount = yield* countRevsetStrict(
+          `${operation}.verifyFastForward`,
+          layout.realWorkspaceRoot,
+          `(${localRev})..(${remoteRev})`,
+        );
+        if (behindCount > 0) {
+          return yield* new GitCommandError({
+            operation,
+            command: `jj git push --remote ${input.remoteName} --bookmark ${input.bookmark}`,
+            cwd: input.cwd,
+            detail: `Push rejected: ${input.remoteName}/${input.bookmark} is not an ancestor of local bookmark ${input.bookmark} (non-fast-forward).`,
+          });
+        }
+      }
+      const pushArgs = ["git", "push", "--remote", input.remoteName, "--bookmark", input.bookmark];
+      let pushRes = yield* runJj(operation, layout.realWorkspaceRoot, pushArgs, {
+        allowNonZeroExit: true,
+        timeoutMs: 60_000,
+      });
+      if (
+        pushRes.exitCode !== 0 &&
+        /Refusing to create new remote bookmark/iu.test(pushRes.stderr)
+      ) {
+        const trackModern = yield* runJj(
+          `${operation}.trackBookmark`,
+          layout.realWorkspaceRoot,
+          ["bookmark", "track", input.bookmark, `--remote=${input.remoteName}`],
+          { allowNonZeroExit: true, timeoutMs: 15_000 },
+        );
+        if (trackModern.exitCode === 0) {
+          pushRes = yield* runJj(`${operation}.retryPush`, layout.realWorkspaceRoot, pushArgs, {
+            allowNonZeroExit: true,
+            timeoutMs: 60_000,
+          });
+        } else {
+          pushRes = yield* runJj(
+            `${operation}.legacyAllowNew`,
+            layout.realWorkspaceRoot,
+            [...pushArgs, "--allow-new"],
+            { allowNonZeroExit: true, timeoutMs: 60_000 },
+          );
+        }
+      }
+      if (pushRes.exitCode !== 0) {
+        return yield* new GitCommandError({
+          operation,
+          command: `jj ${pushArgs.join(" ")}`,
+          cwd: input.cwd,
+          detail: pushRes.stderr.trim() || pushRes.stdout.trim() || "jj git push failed.",
+        });
+      }
+      const combined = `${pushRes.stdout}\n${pushRes.stderr}`;
+      const nothingChanged = /Nothing changed/iu.test(combined);
+      return {
+        status: nothingChanged ? "skipped_up_to_date" : "pushed",
+        branch: input.bookmark,
+        upstreamBranch: `${input.remoteName}/${input.bookmark}`,
+        setUpstream: !remoteEntry,
+      };
     },
   );
 
@@ -2853,6 +3006,8 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
       ),
     renameBranch,
     createRef,
+    createBookmarkAtRevision,
+    pushBookmark,
     createTag,
     deleteBranch,
     switchRef,

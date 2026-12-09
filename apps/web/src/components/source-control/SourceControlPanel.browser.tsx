@@ -5407,4 +5407,191 @@ describe("SourceControlPanel commit graph", () => {
       await mounted.cleanup();
     }
   });
+
+  it("adapts controls, pull flow, commit graph, and branch switching for Jujutsu repositories", async () => {
+    writePrimaryEnvironmentDescriptor({
+      environmentId: ENVIRONMENT_ID,
+      label: "Local",
+      platform: { os: "darwin", arch: "arm64" },
+      serverVersion: "0.9.0",
+      capabilities: {
+        repositoryIdentity: true,
+        vcsJujutsu: true,
+        gitCommitNoVerify: true,
+        worktreeHandoff: true,
+      },
+    });
+    const listStashes = vi.fn(async () => ({ stashes: [] }));
+    const switchRef = vi.fn(
+      async (input: { readonly refName: string }): Promise<VcsSwitchRefResult> => ({
+        refName: input.refName,
+      }),
+    );
+    const jjStatus: VcsStatusResult = makeStatus({
+      vcsKind: "jj",
+      jj: {
+        changeId: "qpvuntsmwlqtqxzk",
+        shortChangeId: "qpvuntsm",
+        description: "WIP jj change",
+        isEmpty: false,
+        hasConflicts: false,
+        workspaceName: "default",
+        colocated: true,
+        bookmarksOnWorkingCopy: [],
+        bookmarksOnParent: ["feat/jj"],
+      },
+      refName: "feat/jj",
+      hasUpstream: true,
+      aheadCount: 0,
+      behindCount: 2,
+      hasWorkingTreeChanges: true,
+      workingTree: {
+        files: [
+          {
+            path: "src/app.ts",
+            indexStatus: null,
+            worktreeStatus: "modified",
+            insertions: 5,
+            deletions: 1,
+            stagedInsertions: 0,
+            stagedDeletions: 0,
+          },
+        ],
+        insertions: 5,
+        deletions: 1,
+      },
+    });
+    const jjGraph: VcsCommitGraphResult = {
+      truncated: false,
+      commits: [
+        {
+          sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          shortSha: "bbbbbbb",
+          subject: "WIP jj change",
+          authorName: "Will",
+          committedAt: new Date(Date.now() - 60_000).toISOString(),
+          parents: ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+          refs: [],
+          changeId: "qpvuntsmwlqtqxzk",
+          shortChangeId: "qpvuntsm",
+          isWorkingCopy: true,
+          isImmutable: false,
+          isEmpty: false,
+          hasConflict: false,
+        },
+        {
+          sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          shortSha: "aaaaaaa",
+          subject: "Conflicted base commit",
+          authorName: "Will",
+          committedAt: new Date(Date.now() - 3600_000).toISOString(),
+          parents: [],
+          refs: ["feat/jj", "main"],
+          changeId: "mzvwutvlkqwtqrkk",
+          shortChangeId: "mzvwutvl",
+          isWorkingCopy: false,
+          isImmutable: true,
+          isEmpty: false,
+          hasConflict: true,
+        },
+      ],
+    };
+
+    const mounted = await renderPanel({
+      status: jjStatus,
+      environmentApi: makeEnvironmentApi({
+        vcs: {
+          commitGraph: vi.fn(async () => jjGraph),
+          listStashes,
+          switchRef,
+          listRefs: vi.fn(async () => ({
+            refs: [
+              { name: "feat/jj", current: true, isDefault: false, worktreePath: null },
+              { name: "main", current: false, isDefault: true, worktreePath: null },
+            ],
+            isRepo: true,
+            hasPrimaryRemote: true,
+            nextCursor: null,
+            totalCount: 2,
+          })),
+        },
+      }),
+    });
+
+    try {
+      // Header chip shows bookmark + short change id with jj marker.
+      const headerChip = document.querySelector('[data-source-control-vcs="jj"]');
+      expect(headerChip).not.toBeNull();
+      expect(headerChip?.textContent).toContain("feat/jj");
+      expect(headerChip?.textContent).toContain("qpvuntsm");
+
+      // Staging controls and Staged Changes section are hidden on jj.
+      await expect.element(page.getByText("Staged Changes")).not.toBeInTheDocument();
+      await expect
+        .element(page.getByRole("button", { name: "Stage all changes" }))
+        .not.toBeInTheDocument();
+      await expect
+        .element(page.getByRole("button", { name: "Stage changes to src/app.ts" }))
+        .not.toBeInTheDocument();
+      expect(listStashes).not.toHaveBeenCalled();
+
+      // Pull button is plain "Pull" (not "Stash & pull") even when dirty and behind.
+      await expect.element(page.getByRole("button", { name: "Pull", exact: true })).toBeVisible();
+      await expect
+        .element(page.getByRole("button", { name: "Stash & pull" }))
+        .not.toBeInTheDocument();
+
+      // Actions menu omits "Commit without hooks", "Stash changes...", and "View stashes".
+      await page.getByRole("button", { name: "Source control actions" }).click();
+      await expect.element(page.getByRole("menuitem", { name: "Commit changes" })).toBeVisible();
+      await expect
+        .element(page.getByRole("menuitem", { name: "Commit without hooks" }))
+        .not.toBeInTheDocument();
+      await expect
+        .element(page.getByRole("menuitem", { name: "Stash changes..." }))
+        .not.toBeInTheDocument();
+      await expect
+        .element(page.getByRole("menuitem", { name: /^View stashes/ }))
+        .not.toBeInTheDocument();
+      await userEvent.keyboard("{Escape}");
+
+      // Commit graph renders change IDs, working-copy @ marker, and conflict indicator.
+      await expect
+        .element(page.getByRole("button", { name: /Change qpvuntsm \(@\): WIP jj change/ }))
+        .toBeVisible();
+      await expect
+        .element(
+          page.getByRole("button", {
+            name: /Change mzvwutvl \(conflict\): Conflicted base commit/,
+          }),
+        )
+        .toBeVisible();
+
+      // Bookmark menu hides Worktree Handoff and allows dirty switch with a change-id toast.
+      await page.getByRole("button", { name: "Bookmark: feat/jj" }).click();
+      await expect
+        .element(page.getByRole("menuitem", { name: "Create bookmark..." }))
+        .toBeVisible();
+      await expect
+        .element(page.getByRole("menuitem", { name: "Move to new worktree..." }))
+        .not.toBeInTheDocument();
+      await page.getByRole("menuitem", { name: "Switch to" }).click();
+      await page.getByRole("menuitem", { name: "main" }).click();
+      await vi.waitFor(() => {
+        expect(switchRef).toHaveBeenCalledWith(expect.objectContaining({ refName: "main" }));
+      });
+      await vi.waitFor(() => {
+        expect(gitActionMock.toastAdd).toHaveBeenCalledWith(
+          expect.objectContaining({
+            title: "Switched to main",
+            description: "Your previous edits remain on change qpvuntsm.",
+          }),
+        );
+      });
+    } finally {
+      writePrimaryEnvironmentDescriptor(null);
+      resetServerStateForTests();
+      await mounted.cleanup();
+    }
+  });
 });

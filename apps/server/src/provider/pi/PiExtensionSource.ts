@@ -349,7 +349,7 @@ export default async function threadlines(pi: ExtensionAPI) {
   // Fast local prefilter so read-only commands (git status, git diff, gh pr view)
   // never depend on the loopback guard endpoint.
   const GIT_GUARD_CANDIDATE =
-    /\\bgit\\b[\\s\\S]*\\b(?:commit|push)\\b|\\bgh\\b[\\s\\S]*\\b(?:create|merge|edit|api)\\b|\\bglab\\b[\\s\\S]*\\b(?:create|merge|update|api)\\b|\\baz\\b[\\s\\S]*\\b(?:create|update)\\b/i;
+    /\\bgit\\b[\\s\\S]*\\b(?:commit|push)\\b|\\bjj\\b[\\s\\S]*\\b(?:commit|ci|describe|desc|new|squash|split|metaedit|push|upload)\\b|\\bgh\\b[\\s\\S]*\\b(?:create|merge|edit|api)\\b|\\bglab\\b[\\s\\S]*\\b(?:create|merge|update|api)\\b|\\baz\\b[\\s\\S]*\\b(?:create|update)\\b|\\btea\\b[\\s\\S]*\\b(?:create|merge|edit)\\b/i;
 
   async function checkAgentGitGuard(
     command: string,

@@ -39,7 +39,7 @@ import type {
  * where every extra line competes with the user's actual task.
  */
 export const MANAGED_WORKTREE_INSTRUCTION =
-  "Your working directory is a git worktree that Threadlines created and manages; never remove or prune it, including as post-merge cleanup. " +
+  "Your working directory is a git worktree or Jujutsu workspace that Threadlines created and manages; never remove, prune, or forget it, including as post-merge cleanup. " +
   "It is a fresh checkout of tracked files only: dependencies, build output, and ignored local files from the main checkout are not present, so install what your task needs before building or testing.";
 
 const ROLE_LABEL: Record<string, string> = {

@@ -4,16 +4,23 @@ import { ArrowLeftIcon, FolderIcon } from "lucide-react";
 import { useId, type FormEvent } from "react";
 
 import { editorLabel } from "../../editorLabels";
+import { GitIcon } from "../Icons";
+import { JujutsuIcon } from "../ToolIcons";
 import { Button } from "../ui/button";
 import { CommandTitle } from "../ui/command";
 import { Input } from "../ui/input";
+import { SegmentedControl, SegmentedControlItem } from "../ui/segmented-control";
 import { Switch } from "../ui/switch";
+
+export type NewProjectVcsKind = "git" | "jj";
 
 interface NewProjectStepProps {
   readonly name: string;
   readonly location: string;
   readonly locationPlaceholder: string;
   readonly initializeGit: boolean;
+  readonly vcsKind?: NewProjectVcsKind;
+  readonly canUseJujutsu?: boolean;
   readonly previewPath: string | null;
   readonly validationError: string | null;
   readonly submitError: string | null;
@@ -27,6 +34,7 @@ interface NewProjectStepProps {
   readonly onNameChange: (nextName: string) => void;
   readonly onLocationChange: (nextLocation: string) => void;
   readonly onInitializeGitChange: (nextValue: boolean) => void;
+  readonly onVcsKindChange?: (nextKind: NewProjectVcsKind) => void;
   readonly onBrowseLocation: () => void;
   readonly onPickLocationFromFileManager: () => void;
   readonly onBack: () => void;
@@ -183,24 +191,49 @@ export function NewProjectStep(props: NewProjectStepProps) {
         </div>
 
         {!hasExistingFolder ? (
-          <div className="surface-group flex items-center justify-between gap-3 px-3.5 py-2.5">
-            <label
-              htmlFor={gitSwitchId}
-              className="flex min-w-0 flex-1 cursor-pointer select-none flex-col gap-0.5"
-            >
-              <span className="text-[13px] font-medium leading-4.5 text-foreground">
-                Initialize Git repository
-              </span>
-              <span className="text-[12px] leading-4.5 text-muted-foreground">
-                Enables turn diffs, checkpoints, and publishing.
-              </span>
-            </label>
-            <Switch
-              id={gitSwitchId}
-              checked={props.initializeGit}
-              disabled={props.isSubmitting}
-              onCheckedChange={(checked) => props.onInitializeGitChange(checked === true)}
-            />
+          <div className="surface-group flex flex-col gap-2.5 px-3.5 py-2.5">
+            <div className="flex items-center justify-between gap-3">
+              <label
+                htmlFor={gitSwitchId}
+                className="flex min-w-0 flex-1 cursor-pointer select-none flex-col gap-0.5"
+              >
+                <span className="text-[13px] font-medium leading-4.5 text-foreground">
+                  {props.canUseJujutsu ? "Initialize repository" : "Initialize Git repository"}
+                </span>
+                <span className="text-[12px] leading-4.5 text-muted-foreground">
+                  Enables turn diffs, checkpoints, and publishing.
+                </span>
+              </label>
+              <Switch
+                id={gitSwitchId}
+                checked={props.initializeGit}
+                disabled={props.isSubmitting}
+                onCheckedChange={(checked) => props.onInitializeGitChange(checked === true)}
+              />
+            </div>
+            {props.canUseJujutsu && props.initializeGit && props.onVcsKindChange ? (
+              <div className="flex items-center justify-between gap-3 border-t border-border/50 pt-2">
+                <span className="select-none text-[12px] text-muted-foreground">
+                  Version control
+                </span>
+                <SegmentedControl<NewProjectVcsKind>
+                  aria-label="Version control system"
+                  size="sm"
+                  value={props.vcsKind ?? "git"}
+                  disabled={props.isSubmitting}
+                  onValueChange={props.onVcsKindChange}
+                >
+                  <SegmentedControlItem value="git">
+                    <GitIcon className="size-3" aria-hidden />
+                    <span>Git</span>
+                  </SegmentedControlItem>
+                  <SegmentedControlItem value="jj">
+                    <JujutsuIcon className="size-3" aria-hidden />
+                    <span>Jujutsu</span>
+                  </SegmentedControlItem>
+                </SegmentedControl>
+              </div>
+            ) : null}
           </div>
         ) : null}
       </div>

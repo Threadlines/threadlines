@@ -3787,6 +3787,7 @@ export const ProjectCreateCommand = Schema.Struct({
   workspaceRoot: TrimmedNonEmptyString,
   createWorkspaceRootIfMissing: Schema.optional(Schema.Boolean),
   initializeGit: Schema.optional(Schema.Boolean),
+  vcsKind: Schema.optional(Schema.Literals(["git", "jj"])),
   defaultModelSelection: Schema.optional(Schema.NullOr(ModelSelection)),
   createdAt: IsoDateTime,
 });

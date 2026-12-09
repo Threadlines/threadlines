@@ -12,6 +12,7 @@ import {
   type SourceControlPublishRepositoryInput,
   type ThreadBootstrapCreateThread,
   type ThreadId,
+  type VcsDriverKind,
   type VcsPullHistoryReconciliation,
 } from "@threadlines/contracts";
 import {
@@ -527,10 +528,13 @@ export function gitInitMutationOptions(input: {
 }) {
   return mutationOptions({
     mutationKey: gitMutationKeys.init(input.environmentId, input.cwd),
-    mutationFn: async () => {
-      if (!input.cwd || !input.environmentId) throw new Error("Git init is unavailable.");
+    mutationFn: async (kind?: VcsDriverKind) => {
+      if (!input.cwd || !input.environmentId) throw new Error("VCS init is unavailable.");
       const api = ensureEnvironmentApi(input.environmentId);
-      return api.vcs.init({ cwd: input.cwd });
+      return api.vcs.init({
+        cwd: input.cwd,
+        ...(kind !== undefined ? { kind } : {}),
+      });
     },
     onSettled: async () => {
       await invalidateGitBranchQueries(input.queryClient, input.environmentId, input.cwd);

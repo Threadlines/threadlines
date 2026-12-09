@@ -1,5 +1,6 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -13,11 +14,15 @@ import {
   type SourceControlCloneProtocol,
   type SourceControlProviderError,
   SourceControlRepositoryError,
+  VcsProcessSpawnError,
 } from "@threadlines/contracts";
 
 import { ServerConfig } from "../config.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import * as JjVcsWorkflow from "../vcs/JjVcsWorkflow.ts";
+import type * as VcsDriver from "../vcs/VcsDriver.ts";
+import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
 import type * as SourceControlProvider from "./SourceControlProvider.ts";
 import * as SourceControlProviderRegistry from "./SourceControlProviderRegistry.ts";
 import * as SourceControlRepositoryService from "./SourceControlRepositoryService.ts";
@@ -893,4 +898,277 @@ it.effect(
         host: "codeberg.org",
       });
     }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "publishes Jujutsu repositories cleanly without pushing dirty empty @ or clobbering bookmarks",
+  () =>
+    Effect.gen(function* () {
+      const makeJjPublishLayer = (options: {
+        readonly branch: string | null;
+        readonly headSha: string | null;
+        readonly completedParentSha: string | null;
+        readonly localBranches?: ReadonlyArray<string>;
+        readonly onCreateBookmark?: (input: {
+          readonly refName: string;
+          readonly revision: string;
+        }) => void;
+        readonly onPush?: (input: {
+          readonly bookmark: string;
+          readonly remoteName: string;
+          readonly expectedCommitSha: string;
+        }) => void;
+        readonly detectError?: GitCommandError;
+        readonly resolveHeadError?: GitCommandError;
+        readonly onCreateRepository?: () => void;
+      }) => {
+        const fakeDriver = {
+          capabilities: { kind: "jj" as const },
+          checkpoints: {
+            resolveHeadCommit: () =>
+              options.resolveHeadError
+                ? Effect.fail(options.resolveHeadError)
+                : Effect.succeed(options.completedParentSha),
+          },
+        } as unknown as VcsDriver.VcsDriverShape;
+        return SourceControlRepositoryService.layer.pipe(
+          Layer.provide(
+            Layer.mock(VcsDriverRegistry.VcsDriverRegistry)({
+              detect: () =>
+                options.detectError
+                  ? Effect.fail(
+                      new VcsProcessSpawnError({
+                        operation: "detect",
+                        command: "/custom/jj",
+                        cwd: "/jj-repo",
+                        cause: options.detectError,
+                      }),
+                    )
+                  : Effect.succeed({
+                      kind: "jj" as const,
+                      repository: {
+                        kind: "jj" as const,
+                        rootPath: "/jj-repo",
+                        metadataPath: "/jj-repo/.jj/repo",
+                        freshness: {
+                          source: "live-local" as const,
+                          observedAt: DateTime.makeUnsafe(0),
+                          expiresAt: Option.none(),
+                        },
+                      },
+                      driver: fakeDriver,
+                    }),
+            }),
+          ),
+          Layer.provide(
+            Layer.mock(JjVcsWorkflow.JjVcsWorkflow)({
+              statusDetails: () =>
+                Effect.succeed({
+                  isRepo: true,
+                  branch: options.branch,
+                  headSha: options.headSha,
+                  upstreamRef: null,
+                  hasUpstream: false,
+                  hasWorkingTreeChanges: true,
+                  workingTree: { files: [], insertions: 0, deletions: 0 },
+                  hasOriginRemote: false,
+                  isDefaultBranch: false,
+                  aheadCount: 0,
+                  behindCount: 0,
+                  aheadOfDefaultCount: 0,
+                }),
+              listLocalBranchNames: () => Effect.succeed([...(options.localBranches ?? [])]),
+              ensureRemote: () => Effect.succeed("origin"),
+              createBookmarkAtRevision: (input) =>
+                Effect.sync(() => {
+                  options.onCreateBookmark?.({
+                    refName: input.refName,
+                    revision: input.revision,
+                  });
+                  return { refName: input.refName };
+                }),
+              pushBookmark: (input) =>
+                Effect.sync(() => {
+                  options.onPush?.({
+                    bookmark: input.bookmark,
+                    remoteName: input.remoteName,
+                    expectedCommitSha: input.expectedCommitSha,
+                  });
+                  return {
+                    status: "pushed" as const,
+                    branch: input.bookmark,
+                    upstreamBranch: `${input.remoteName}/${input.bookmark}`,
+                    setUpstream: true,
+                  };
+                }),
+            }),
+          ),
+          Layer.provide(
+            Layer.mock(SourceControlProviderRegistry.SourceControlProviderRegistry)({
+              get: () =>
+                Effect.succeed(
+                  makeProvider({
+                    createRepository: () => {
+                      options.onCreateRepository?.();
+                      return Effect.succeed({ ...CLONE_URLS, defaultBranch: "main" });
+                    },
+                  }),
+                ),
+              discover: Effect.succeed([
+                {
+                  kind: "github" as const,
+                  label: "GitHub",
+                  executable: "gh",
+                  status: "available" as const,
+                  version: Option.some("2.98.0"),
+                  installHint: "",
+                  detail: Option.none(),
+                  auth: {
+                    status: "authenticated" as const,
+                    account: Option.some("octocat"),
+                    host: Option.some("github.com"),
+                    detail: Option.none(),
+                  },
+                },
+              ]),
+            }),
+          ),
+          Layer.provide(Layer.mock(GitVcsDriver.GitVcsDriver)({})),
+          Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-jj-publish-" })),
+          Layer.provide(ServerSettingsService.layerTest({})),
+          Layer.provideMerge(NodeServices.layer),
+        );
+      };
+
+      // 1. Fresh unbookmarked jj repo with dirty @ and root @- returns remote_added without bookmarking @ or pushing.
+      let createdOnFresh = false;
+      let pushedOnFresh = false;
+      const freshResult = yield* Effect.gen(function* () {
+        const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
+        return yield* service.publishRepository({
+          cwd: "/jj-repo",
+          provider: "github",
+          repository: "octocat/t3code",
+          visibility: "private",
+          remoteName: "origin",
+          protocol: "https",
+        });
+      }).pipe(
+        Effect.provide(
+          makeJjPublishLayer({
+            branch: null,
+            headSha: "1111111111111111111111111111111111111111", // @ commit sha
+            completedParentSha: null, // @- is root
+            onCreateBookmark: () => {
+              createdOnFresh = true;
+            },
+            onPush: () => {
+              pushedOnFresh = true;
+            },
+          }),
+        ),
+      );
+      assert.strictEqual(freshResult.status, "remote_added");
+      assert.strictEqual(createdOnFresh, false);
+      assert.strictEqual(pushedOnFresh, false);
+
+      // 2. Unbookmarked jj repo with completed parent @- bookmarks @- (not @) and pushes exact commit SHA.
+      const createdBookmarks: Array<{ refName: string; revision: string }> = [];
+      const pushes: Array<{ bookmark: string; remoteName: string; expectedCommitSha: string }> = [];
+      const parentSha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+      const completedResult = yield* Effect.gen(function* () {
+        const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
+        return yield* service.publishRepository({
+          cwd: "/jj-repo",
+          provider: "github",
+          repository: "octocat/t3code",
+          visibility: "private",
+          remoteName: "origin",
+          protocol: "https",
+        });
+      }).pipe(
+        Effect.provide(
+          makeJjPublishLayer({
+            branch: null,
+            headSha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            completedParentSha: parentSha,
+            onCreateBookmark: (entry) => createdBookmarks.push(entry),
+            onPush: (entry) => pushes.push(entry),
+          }),
+        ),
+      );
+      assert.strictEqual(completedResult.status, "pushed");
+      assert.deepStrictEqual(createdBookmarks, [{ refName: "main", revision: parentSha }]);
+      assert.deepStrictEqual(pushes, [
+        { bookmark: "main", remoteName: "origin", expectedCommitSha: parentSha },
+      ]);
+
+      // 3. VCS detection failure does NOT fall back to Git or create a remote.
+      let remoteCreatedOnDetectError = false;
+      const detectFailure = yield* Effect.gen(function* () {
+        const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
+        return yield* service.publishRepository({
+          cwd: "/jj-repo",
+          provider: "github",
+          repository: "octocat/t3code",
+          visibility: "private",
+          remoteName: "origin",
+          protocol: "https",
+        });
+      }).pipe(
+        Effect.provide(
+          makeJjPublishLayer({
+            branch: null,
+            headSha: null,
+            completedParentSha: null,
+            detectError: new GitCommandError({
+              operation: "detect",
+              command: "/custom/jj",
+              cwd: "/jj-repo",
+              detail: "spawn failed",
+            }),
+            onCreateRepository: () => {
+              remoteCreatedOnDetectError = true;
+            },
+          }),
+        ),
+        Effect.result,
+      );
+      assert.strictEqual(detectFailure._tag, "Failure");
+      assert.strictEqual(remoteCreatedOnDetectError, false);
+
+      // 4. Failed revision lookup propagates BEFORE creating a remote instead of returning remote_added.
+      let remoteCreatedOnLookupError = false;
+      const lookupFailure = yield* Effect.gen(function* () {
+        const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
+        return yield* service.publishRepository({
+          cwd: "/jj-repo",
+          provider: "github",
+          repository: "octocat/t3code",
+          visibility: "private",
+          remoteName: "origin",
+          protocol: "https",
+        });
+      }).pipe(
+        Effect.provide(
+          makeJjPublishLayer({
+            branch: null,
+            headSha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            completedParentSha: null,
+            resolveHeadError: new GitCommandError({
+              operation: "resolveHeadCommit",
+              command: "jj log",
+              cwd: "/jj-repo",
+              detail: "timed out",
+            }),
+            onCreateRepository: () => {
+              remoteCreatedOnLookupError = true;
+            },
+          }),
+        ),
+        Effect.result,
+      );
+      assert.strictEqual(lookupFailure._tag, "Failure");
+      assert.strictEqual(remoteCreatedOnLookupError, false);
+    }),
 );

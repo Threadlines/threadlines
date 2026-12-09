@@ -2068,6 +2068,15 @@ const ROWS = [
     widensAgents: true,
   },
   {
+    id: "sourceControl.jjBinaryPath",
+    kind: "row",
+    parent: "sourceControl.versionControl",
+    title: "Jujutsu binary path",
+    about: "Optional path to a custom jj executable. Leave blank to use jj from PATH.",
+    keywords: ["jj", "jujutsu", "binary", "executable", "path"],
+    widensAgents: true,
+  },
+  {
     id: "sourceControl.fetchInterval",
     kind: "row",
     parent: "sourceControl.versionControl",
@@ -2245,8 +2254,17 @@ const ROWS = [
     parent: "sourceControl.agentGitRules",
     title: "Agent commits",
     about:
-      "Choose which run types allow agents to create commits with git commit. Does not affect your own Source tab buttons.",
-    keywords: ["commit", "guardrails", "block", "child threads", "goal", "scheduled"],
+      "Choose which run types allow agents to create or reshape commits with git commit or Jujutsu (jj) commit commands. Does not affect your own Source tab buttons.",
+    keywords: [
+      "commit",
+      "jj",
+      "jujutsu",
+      "guardrails",
+      "block",
+      "child threads",
+      "goal",
+      "scheduled",
+    ],
     value: {
       kind: "summary",
       read: (settings) => formatAgentGitBlockedScopesDescription(settings.agentGitBlockCommitsIn),
@@ -2259,8 +2277,17 @@ const ROWS = [
     parent: "sourceControl.agentGitRules",
     title: "Agent pushes",
     about:
-      "Choose which run types allow agents to push branches with git push. Does not affect your own Source tab buttons.",
-    keywords: ["push", "guardrails", "block", "child threads", "goal", "scheduled"],
+      "Choose which run types allow agents to push with git push, jj git push, or jj gerrit upload. Does not affect your own Source tab buttons.",
+    keywords: [
+      "push",
+      "jj",
+      "jujutsu",
+      "guardrails",
+      "block",
+      "child threads",
+      "goal",
+      "scheduled",
+    ],
     value: {
       kind: "summary",
       read: (settings) => formatAgentGitBlockedScopesDescription(settings.agentGitBlockPushIn),
@@ -2273,12 +2300,13 @@ const ROWS = [
     parent: "sourceControl.agentGitRules",
     title: "Agent pull requests",
     about:
-      "Choose which run types allow agents to create or merge pull requests and GitLab merge requests via gh, glab, or az.",
+      "Choose which run types allow agents to create or merge pull requests and GitLab merge requests via gh, glab, az, or tea.",
     keywords: [
       "pull request",
       "merge request",
       "gh pr create",
       "glab mr create",
+      "tea pr create",
       "guardrails",
       "block",
     ],
@@ -2295,10 +2323,11 @@ const ROWS = [
     parent: "sourceControl.agentGitRules",
     title: "Agent force-pushes",
     about:
-      "Choose which run types allow agents to force-push or rewrite remote refs with --force, --force-with-lease, --mirror, or +ref.",
+      "Choose which run types allow agents to force-push or rewrite remote refs (git push --force, --force-with-lease, --mirror, +ref, or jj git push).",
     keywords: [
       "force push",
       "force-with-lease",
+      "jj git push",
       "rewrite",
       "guardrails",
       "block",

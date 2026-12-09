@@ -1,6 +1,6 @@
 # Source control providers
 
-Threadlines connects to Git hosting providers from the machine running the Threadlines server. You can browse and clone repositories, publish local repositories, open and review pull requests, and manage host credentials, per-project settings, and agent Git rules from **Settings > Source Control** or a connected computer's **Fleet** page.
+Threadlines connects to Git hosting providers from the machine running the Threadlines server, and works with both Git and Jujutsu (`jj`) local repositories. You can browse and clone repositories, publish local repositories, open and review pull requests, and manage host credentials, per-project settings, and agent Git rules from **Settings > Source Control** or a connected computer's **Fleet** page.
 
 ## Supported hosts
 
@@ -109,6 +109,17 @@ Environment-managed hosts appear with an `Environment` badge and do not show **S
 
 Gitea, Forgejo, and Codeberg support PR browsing, inline diffs, inline review comments, verdicts, conversation comment editing, emoji reactions, reviewer requests, branch updates, merging with head-commit guards, automatic PR linking, and failing-check and review-comment auto-fix. Inline thread replies, thread resolution, draft toggling, and server-side auto-merge are omitted because Gitea REST API v1 does not expose safe, consistent endpoints for them across instances.
 
+## Jujutsu (`jj`) local repositories
+
+Threadlines supports Jujutsu (`jj` v0.22+) for pure `.jj` repositories, secondary `jj` workspaces, and colocated `.jj` + `.git` repositories backed by a Git store.
+
+- **Automatic detection and override.** Pure `.jj` repositories, secondary `.jj` workspaces, and colocated `.jj` + `.git` repositories route to Jujutsu automatically when `jj` is installed. If `jj` is missing from `PATH` on a colocated checkout (and no custom **Jujutsu binary path** is configured), Threadlines falls back to Git. To pin a repository to Git or Jujutsu explicitly, create `.threadlines/vcs.json` at the repository root with `{ "vcs": { "kind": "git" } }` or `{ "vcs": { "kind": "jj" } }`.
+- **Tool status and installation.** **Settings > Source Control > Version control** shows Jujutsu status, version, one-click install via Homebrew (`brew install jj`) or WinGet (`winget install jj-vcs.jj`), and an optional **Jujutsu binary path** override.
+- **New projects.** When `jj` is installed on the server, **Add Project > New project** and the empty-folder Source tab let you initialize a new colocated Jujutsu repository alongside Git.
+- **Working-copy model.** Jujutsu automatically tracks working-copy edits with no staging area or stash list. The Source tab and Diff panel hide stage, unstage, stash, commit-hook bypass, Git tag creation, and worktree handoff actions on Jujutsu repositories, display change IDs and working-copy (`@`), empty, immutable, and conflict indicators in the graph, and use bookmarks and workspaces in place of branches and worktrees.
+- **Push and delete safety.** Ordinary pushes verify fast-forward ancestry before running `jj git push`, force-with-lease verifies the live remote bookmark SHA, and local bookmark deletion untracks tracked remote bookmarks before deleting locally so remote bookmarks are not deleted.
+- **Checkpoints.** Turn checkpoints and reverts write to isolated temporary index files inside the backing Git store without modifying `.git/index` or `.git/HEAD`, and preserve unresolved Jujutsu conflicts via `jj restore --from`.
+
 ## Day-to-day workflows
 
 - **Add or publish projects.** Open the command palette (`Cmd/Ctrl + K`) and run **Add Project** to browse repositories on any connected host, clone by slug or URL, or paste any Git URL. For a local Git repository without a remote, use **Publish Repository** to create the hosted repository, add `origin`, and push.
@@ -122,7 +133,7 @@ Gitea, Forgejo, and Codeberg support PR browsing, inline diffs, inline review co
 
 ## Agent Git rules
 
-**Settings > Source Control > Agent Git rules** restricts what agents can run for commits, pushes, pull requests, force-pushes, and AI co-author trailers. You can set computer defaults and per-project overrides. **Agent commits**, **Agent pushes**, **Agent pull requests**, and **Agent force-pushes** can each be blocked per run scope:
+**Settings > Source Control > Agent Git rules** restricts what agents can run for commits, pushes, pull requests, force-pushes, and AI co-author trailers across both Git (`git`) and Jujutsu (`jj`) commands (`jj commit`, `jj ci`, `jj describe`, `jj new`, `jj squash`, `jj split`, `jj metaedit`, `jj git push`, and `jj gerrit upload`). Because `jj git push` can overwrite a rewritten remote bookmark without a `--force` flag, blocking either **Agent pushes** or **Agent force-pushes** blocks non-dry-run `jj git push`. You can set computer defaults and per-project overrides. **Agent commits**, **Agent pushes**, **Agent pull requests**, and **Agent force-pushes** can each be blocked per run scope:
 
 - **Interactive chats** (normal threads you chat in)
 - **Child threads** (spawned agent threads)
@@ -142,7 +153,7 @@ Enforcement boundaries depend on the agent runtime:
 
 ## Requirements and troubleshooting
 
-- **Git is required.** Threadlines uses `git` on the server machine for all local repository and worktree operations. Set a custom executable path under **Git binary path** in **Settings > Source Control** if `git` is not on the server's `PATH`.
+- **Git is required (Jujutsu is optional).** Threadlines uses `git` on the server machine for local Git repositories and as the backing store for Jujutsu checkpoints. Set a custom absolute executable path under **Git binary path** or **Jujutsu binary path** in **Settings > Source Control** if `git` or `jj` is not on the server's `PATH`.
 - **Server-side authentication.** Credentials live on each computer running the Threadlines server, not in the browser or phone app.
 - **Provider shows "Not authenticated".** Sign in from **Settings > Source Control** (or run `gh auth login`, `glab auth login`, or `az login` on the server) and rescan in Settings.
 - **Bitbucket or Gitea/Forgejo shows environment-managed credentials.** Update or unset `THREADLINES_BITBUCKET_ACCESS_TOKEN` (or `THREADLINES_BITBUCKET_EMAIL` and `THREADLINES_BITBUCKET_API_TOKEN`) or `THREADLINES_GITEA_HOST` and `THREADLINES_GITEA_TOKEN` on the server and restart Threadlines if you want to manage that host in Settings instead.
@@ -154,3 +165,4 @@ Provider CLI documentation:
 - [GitHub CLI](https://cli.github.com/)
 - [GitLab CLI](https://gitlab.com/gitlab-org/cli)
 - [Azure CLI](https://learn.microsoft.com/en-us/cli/azure/)
+- [Jujutsu (`jj`)](https://docs.jj-vcs.dev/latest/install-and-setup/)

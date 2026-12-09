@@ -32,6 +32,7 @@ import {
   resolveNewWorktreeBaseBranch,
   sanitizeBranchFragment,
   validateCustomGitBinaryPath,
+  validateCustomJjBinaryPath,
   validateWorktreesDirectory,
   WORKTREE_BRANCH_PREFIX,
   worktreeFolderNameForBranch,
@@ -764,7 +765,7 @@ describe("normalizeBranchPrefix and resolveAutoFeatureBranchName", () => {
     expect(resolveAutoFeatureBranchName(["team"], "add-login", "team/")).toBe("team-add-login");
   });
 
-  it("validates custom gitBinaryPath values as blank, bare git, or absolute paths only", () => {
+  it("validates custom gitBinaryPath and jjBinaryPath values per platform", () => {
     expect(validateCustomGitBinaryPath("")).toBeNull();
     expect(validateCustomGitBinaryPath("git")).toBeNull();
     expect(validateCustomGitBinaryPath("/opt/homebrew/bin/git")).toBeNull();
@@ -773,6 +774,22 @@ describe("normalizeBranchPrefix and resolveAutoFeatureBranchName", () => {
     expect(validateCustomGitBinaryPath("../git")).not.toBeNull();
     expect(validateCustomGitBinaryPath("git-wrapper")).not.toBeNull();
     expect(validateCustomGitBinaryPath("C:git.exe")).not.toBeNull();
+
+    // Host-OS enforcement rejects Windows drive paths on POSIX and POSIX paths on Windows.
+    expect(validateCustomGitBinaryPath("C:/tools/git", "posix")).not.toBeNull();
+    expect(validateCustomGitBinaryPath("\\\\server\\share\\git.exe", "posix")).not.toBeNull();
+    expect(validateCustomGitBinaryPath("/opt/homebrew/bin/git", "windows")).not.toBeNull();
+
+    expect(validateCustomJjBinaryPath("")).toBeNull();
+    expect(validateCustomJjBinaryPath("jj")).toBeNull();
+    expect(validateCustomJjBinaryPath("/opt/homebrew/bin/jj", "posix")).toBeNull();
+    expect(validateCustomJjBinaryPath("C:\\tools\\jj.exe", "windows")).toBeNull();
+    expect(validateCustomJjBinaryPath("\\\\server\\share\\jj.exe", "windows")).toBeNull();
+    expect(validateCustomJjBinaryPath("//server/share/jj.exe", "windows")).toBeNull();
+    expect(validateCustomJjBinaryPath("C:/tools/jj", "posix")).not.toBeNull();
+    expect(validateCustomJjBinaryPath("/usr/local/bin/jj", "windows")).not.toBeNull();
+    expect(validateCustomJjBinaryPath("./tools/jj", "posix")).not.toBeNull();
+    expect(validateCustomJjBinaryPath("/opt/bin/jj\0bad", "posix")).not.toBeNull();
   });
 
   it("validates custom worktreesDirectory paths per target platform", () => {

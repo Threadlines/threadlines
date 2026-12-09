@@ -27,7 +27,11 @@ import {
   sourceControlToolLabel,
   sourceControlToolPackageRecipe,
 } from "./SourceControlToolPackages.ts";
-import { parseGitHubCliVersion, parseGitVersion } from "./SourceControlToolVersionAdvisory.ts";
+import {
+  parseGitHubCliVersion,
+  parseGitVersion,
+  parseJjVersion,
+} from "./SourceControlToolVersionAdvisory.ts";
 import { isWinGetInstallCancelled, isWinGetUpdateNotApplicable } from "./SourceControlWinGet.ts";
 
 const isSourceControlToolUpdateError = Schema.is(SourceControlToolUpdateError);
@@ -128,8 +132,8 @@ export function currentSourceControlToolVersion(
   target: SourceControlToolUpdateTarget,
 ): string | null {
   const item =
-    target === "git"
-      ? discovery.versionControlSystems.find((candidate) => candidate.kind === "git")
+    target === "git" || target === "jj"
+      ? discovery.versionControlSystems.find((candidate) => candidate.kind === target)
       : discovery.sourceControlProviders.find((candidate) => {
           switch (target) {
             case "github-cli":
@@ -145,9 +149,11 @@ export function currentSourceControlToolVersion(
   const detectedVersion = rawVersion
     ? target === "git"
       ? parseGitVersion(rawVersion)
-      : target === "github-cli"
-        ? parseGitHubCliVersion(rawVersion)
-        : rawVersion
+      : target === "jj"
+        ? parseJjVersion(rawVersion)
+        : target === "github-cli"
+          ? parseGitHubCliVersion(rawVersion)
+          : rawVersion
     : null;
   return detectedVersion ?? item.versionAdvisory?.currentVersion ?? null;
 }
@@ -158,8 +164,8 @@ export function hasVerifiedSourceControlToolUpdateAction(
   operation: NonNullable<SourceControlToolUpdateInput["operation"]> = "update",
 ): boolean {
   const item =
-    target === "git"
-      ? discovery.versionControlSystems.find((candidate) => candidate.kind === "git")
+    target === "git" || target === "jj"
+      ? discovery.versionControlSystems.find((candidate) => candidate.kind === target)
       : discovery.sourceControlProviders.find((candidate) => {
           switch (target) {
             case "github-cli":

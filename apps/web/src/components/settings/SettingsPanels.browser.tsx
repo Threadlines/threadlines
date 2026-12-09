@@ -6887,7 +6887,10 @@ describe("SourceControlSettingsPanel discovery states", () => {
     await expect.element(page.getByText("GitLab", { exact: true })).toBeVisible();
     await expect.element(page.getByText("Azure DevOps", { exact: true })).toBeVisible();
     await expect.element(page.getByText("Setup required", { exact: true })).toBeVisible();
-    await expect.element(page.getByText("Jujutsu")).not.toBeInTheDocument();
+    await expect.element(page.getByText("Jujutsu", { exact: true })).not.toBeInTheDocument();
+    await expect
+      .element(page.getByText("Jujutsu details", { exact: true }))
+      .not.toBeInTheDocument();
     const otherProviders = page.getByRole("button", { name: /Other providers/ });
     await expect.element(otherProviders).toBeVisible();
 
@@ -6897,6 +6900,113 @@ describe("SourceControlSettingsPanel discovery states", () => {
         page.getByText("Set THREADLINES_BITBUCKET_EMAIL and THREADLINES_BITBUCKET_API_TOKEN."),
       )
       .toBeVisible();
+  });
+
+  it("renders implemented Jujutsu row, binary path validation, and saves jjBinaryPath", async () => {
+    const primaryEnvId = EnvironmentId.make("env-sc-jj-settings");
+    const updateCalls: Array<Record<string, unknown>> = [];
+    const discoveryResult: SourceControlDiscoveryResult = {
+      versionControlSystems: [
+        {
+          kind: "git",
+          label: "Git",
+          executable: "git",
+          implemented: true,
+          status: "available",
+          version: Option.some("git version 2.50.0"),
+          installHint: "Install Git.",
+          detail: Option.none(),
+        },
+        {
+          kind: "jj",
+          label: "Jujutsu",
+          executable: "jj",
+          implemented: true,
+          status: "available",
+          version: Option.some("jj 0.28.0"),
+          installHint: "Install Jujutsu.",
+          detail: Option.none(),
+        },
+      ],
+      sourceControlProviders: [],
+    };
+    onTestFinished(() => {
+      projectContextHarness.reset();
+      resetPrimaryEnvironmentDescriptorForTests();
+      resetServerStateForTests();
+    });
+    resetSourceControlDiscoveryStateForTests();
+    setSourceControlDiscoveryStub(async () => discoveryResult);
+    const baseServer = window.nativeApi!.server;
+    const updateSettings = vi.fn(async (patch: Record<string, unknown>) => {
+      updateCalls.push(patch);
+      return {
+        ...DEFAULT_SERVER_SETTINGS,
+        ...patch,
+      };
+    });
+    window.nativeApi!.server = {
+      ...baseServer,
+      updateSettings,
+    };
+    projectContextHarness.connections.set(primaryEnvId, {
+      client: {
+        server: {
+          discoverSourceControl: vi.fn(async () => discoveryResult),
+          getSourceControlSetup: vi.fn(async () => ({
+            tools: [],
+            githubAuth: { status: "idle", verificationUrl: null, userCode: null, message: null },
+          })),
+          updateSettings,
+        },
+      },
+    });
+    const baseConfig = createBaseServerConfig();
+    setServerConfigSnapshot({
+      ...baseConfig,
+      environment: {
+        ...baseConfig.environment,
+        environmentId: primaryEnvId,
+        platform: { os: "darwin", arch: "arm64" },
+        capabilities: { ...baseConfig.environment.capabilities, vcsJujutsu: true },
+      },
+    });
+    writePrimaryEnvironmentDescriptor({
+      environmentId: primaryEnvId,
+      label: "Local",
+      platform: { os: "darwin", arch: "arm64" },
+      serverVersion: "0.1.0",
+      capabilities: { repositoryIdentity: true, vcsJujutsu: true },
+    });
+
+    mounted = await renderWithTestRouter(
+      <TestAppProviders>
+        <SourceControlSettingsPanel />
+      </TestAppProviders>,
+    );
+
+    await expect.element(page.getByText("Jujutsu", { exact: true })).toBeVisible();
+    await expect.element(page.getByText("jj 0.28.0", { exact: true })).toBeVisible();
+    await expect
+      .element(page.getByText("Ready for local repositories, bookmarks, and workspaces."))
+      .toBeVisible();
+
+    await page.getByRole("button", { name: /Jujutsu details/ }).click();
+    const input = page.getByLabelText("Jujutsu binary path");
+    await expect.element(input).toBeVisible();
+
+    // Rejects wrong-OS path on macOS without saving.
+    await input.fill("C:/tools/jj.exe");
+    await userEvent.keyboard("{Enter}");
+    await expect.element(page.getByText(/must be an absolute path/i)).toBeVisible();
+    expect(updateCalls).toHaveLength(0);
+
+    // Accepts POSIX absolute path and persists jjBinaryPath.
+    await input.fill("/opt/homebrew/bin/jj");
+    await userEvent.keyboard("{Enter}");
+    await vi.waitFor(() => {
+      expect(updateCalls).toContainEqual({ jjBinaryPath: "/opt/homebrew/bin/jj" });
+    });
   });
 
   it("queries the primary computer even when another environment is selected in the sidebar", async () => {

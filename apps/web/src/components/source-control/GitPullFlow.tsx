@@ -174,6 +174,7 @@ export function useGitPull(input: {
       if (repositorySafetyReason !== null) {
         return;
       }
+      const isJj = status?.vcsKind === "jj";
       const requestTarget: GitPullTarget = { environmentId, cwd };
       const promise = pullMutation.mutateAsync(options);
       void toastManager.promise<Awaited<ReturnType<typeof pullMutation.mutateAsync>>>(promise, {
@@ -183,7 +184,9 @@ export function useGitPull(input: {
             : options?.stashLocalChanges
               ? "Stashing, pulling, and restoring..."
               : kind === "resolve_divergence"
-                ? "Checking branch history..."
+                ? isJj
+                  ? "Checking bookmark history..."
+                  : "Checking branch history..."
                 : "Pulling...",
           data: threadToastData,
         },
@@ -211,7 +214,7 @@ export function useGitPull(input: {
                     data: threadToastData,
                   }
                 : {
-                    title: "Branch history needs review",
+                    title: isJj ? "Bookmark history needs review" : "Branch history needs review",
                     description: `Review ${result.refName} against ${result.upstreamRef} before updating.`,
                     data: threadToastData,
                   };
@@ -340,6 +343,7 @@ export function useGitPull(input: {
       pullMutation,
       queryClient,
       repositorySafetyReason,
+      status?.vcsKind,
       threadToastData,
     ],
   );

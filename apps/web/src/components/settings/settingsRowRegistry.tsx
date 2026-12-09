@@ -57,6 +57,7 @@ import {
   FetchPruneRow,
   FollowPrTemplatesRow,
   GitBinaryPathRow,
+  JjBinaryPathRow,
   OpenPanelByDefaultRow,
   PullRequestAutoFixDefaultRow,
   PullRequestAutoFixMaxRoundsRow,
@@ -203,6 +204,7 @@ export const SETTINGS_ROWS = {
   // Source Control
   "sourceControl.openPanelByDefault": live(OpenPanelByDefaultRow),
   "sourceControl.gitBinaryPath": live(GitBinaryPathRow),
+  "sourceControl.jjBinaryPath": live(JjBinaryPathRow),
   "sourceControl.fetchInterval": live(FetchIntervalRow),
   "sourceControl.fetchPrune": live(FetchPruneRow),
   "sourceControl.remoteProtocol": live(RemoteProtocolRow),

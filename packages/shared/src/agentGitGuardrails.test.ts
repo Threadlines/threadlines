@@ -459,5 +459,118 @@ EOF
         ),
       ).toBe(true);
     });
+
+    it("detects Jujutsu commit, describe, new, squash, split, metaedit, push, and gerrit upload commands", () => {
+      for (const cmd of [
+        'jj commit -m "ship"',
+        'jj -R /tmp/repo ci -m "ship"',
+        'jj describe -m "wip"',
+        "jj desc -r @-",
+        'jj new -m "next"',
+        "jj squash",
+        "jj split",
+      ]) {
+        expect(inspectAgentGitCommand(cmd, "posix")).toMatchObject({
+          commits: true,
+          push: false,
+          forcePush: false,
+        });
+      }
+
+      // Every non-dry-run `jj git push` is both a push and force-capable.
+      expect(inspectAgentGitCommand("jj git push --bookmark feat", "posix")).toMatchObject({
+        commits: false,
+        push: true,
+        forcePush: true,
+      });
+      expect(
+        inspectAgentGitCommand("jj --config user.name=Bot git push --remote origin", "posix"),
+      ).toMatchObject({
+        push: true,
+        forcePush: true,
+      });
+      expect(
+        inspectAgentGitCommand("jj git push --dry-run --bookmark feat", "posix"),
+      ).toMatchObject({
+        push: false,
+        forcePush: false,
+      });
+
+      // Gerrit upload counts as push unless --dry-run.
+      expect(inspectAgentGitCommand("jj gerrit upload -r @-", "posix")).toMatchObject({
+        push: true,
+        forcePush: false,
+      });
+      expect(inspectAgentGitCommand("jj gerrit upload --dry-run -r @-", "posix")).toMatchObject({
+        push: false,
+        forcePush: false,
+      });
+
+      // Read-only and help invocations are allowed.
+      for (const safeCmd of [
+        "jj status",
+        "jj diff",
+        "jj log -r @",
+        "jj commit --help",
+        "jj commit --editor --help",
+        "jj git push --help",
+      ]) {
+        expect(inspectAgentGitCommand(safeCmd, "posix")).toEqual({
+          commits: false,
+          push: false,
+          forcePush: false,
+          pullRequests: false,
+          aiTrailers: false,
+        });
+      }
+
+      // AI trailer inspection across jj commit/describe/metaedit (including after boolean --editor) and piped stdin.
+      expect(
+        inspectAgentGitCommand(
+          'jj commit --editor -m "fix\n\nCo-Authored-By: Claude <noreply@anthropic.com>"',
+          "posix",
+        ),
+      ).toMatchObject({
+        commits: true,
+        aiTrailers: true,
+      });
+      expect(
+        inspectAgentGitCommand(
+          'jj metaedit -m "fix\n\nCo-Authored-By: Claude <noreply@anthropic.com>"',
+          "posix",
+        ),
+      ).toMatchObject({
+        commits: false,
+        aiTrailers: true,
+      });
+      expect(
+        inspectAgentGitCommand(
+          "printf '%s\\n' 'feat' '' 'Generated with Claude Code' | jj describe --stdin",
+          "posix",
+        ),
+      ).toMatchObject({
+        commits: true,
+        aiTrailers: true,
+      });
+
+      // Force-push-only policy blocks plain `jj git push`.
+      const forceOnlyPolicy: AgentGitTurnPolicy = {
+        activeScopes: ["chats"],
+        rules: {
+          blockCommitsIn: [],
+          blockPushIn: [],
+          blockPullRequestsIn: [],
+          blockForcePushIn: ["chats"],
+          blockAiTrailers: false,
+        },
+      };
+      expect(
+        evaluateAgentGitCommand("jj git push --bookmark feat", forceOnlyPolicy, "posix"),
+      ).toMatchObject({
+        allowed: false,
+        rule: "forcePush",
+      });
+      expect(formatAgentGitRulesInstruction(forceOnlyPolicy)).toContain("jj git push");
+    });
   });
 });
