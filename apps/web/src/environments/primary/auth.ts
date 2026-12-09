@@ -63,6 +63,24 @@ let bootstrapPromise: Promise<ServerAuthGateState> | null = null;
 let resolvedAuthenticatedGateState: ServerAuthGateState | null = null;
 const AUTH_SESSION_ESTABLISH_TIMEOUT_MS = 2_000;
 const AUTH_SESSION_ESTABLISH_STEP_MS = 100;
+const DESKTOP_BOOTSTRAP_SUBJECT = "desktop-bootstrap";
+
+function needsDesktopBootstrapExchange(
+  session: AuthSessionState,
+  bootstrapCredential: string | null,
+): boolean {
+  if (!bootstrapCredential) {
+    return false;
+  }
+  if (!session.authenticated) {
+    return true;
+  }
+  // In local dev (`dev:desktop`), GET /api/auth/session can succeed via the
+  // uncookied loopback dev shortcut (`loopback-browser-dev`). Still exchange
+  // the desktop bootstrap credential so this Electron window receives a real
+  // `desktop-bootstrap` session cookie that the server trusts for Computer & Chrome.
+  return session.subject !== undefined && session.subject !== DESKTOP_BOOTSTRAP_SUBJECT;
+}
 
 export function peekPairingTokenFromUrl(): string | null {
   return getPairingTokenFromUrl(new URL(window.location.href));
@@ -195,12 +213,19 @@ async function exchangeBootstrapCredential(credential: string): Promise<AuthBoot
   });
 }
 
-async function waitForAuthenticatedSessionAfterBootstrap(): Promise<AuthSessionState> {
+async function waitForAuthenticatedSessionAfterBootstrap(
+  requireDesktopSubject = false,
+): Promise<AuthSessionState> {
   const startedAt = Date.now();
 
   while (true) {
     const session = await fetchSessionState();
-    if (session.authenticated) {
+    if (
+      session.authenticated &&
+      (!requireDesktopSubject ||
+        session.subject === undefined ||
+        session.subject === DESKTOP_BOOTSTRAP_SUBJECT)
+    ) {
       return session;
     }
 
@@ -256,7 +281,10 @@ function isTransientBootstrapError(error: unknown): boolean {
 async function bootstrapServerAuth(): Promise<ServerAuthGateState> {
   const bootstrapCredential = getDesktopBootstrapCredential();
   const currentSession = await fetchSessionState();
-  if (currentSession.authenticated) {
+  if (
+    currentSession.authenticated &&
+    !needsDesktopBootstrapExchange(currentSession, bootstrapCredential)
+  ) {
     return { status: "authenticated" };
   }
 
@@ -269,7 +297,7 @@ async function bootstrapServerAuth(): Promise<ServerAuthGateState> {
 
   try {
     await exchangeBootstrapCredential(bootstrapCredential);
-    await waitForAuthenticatedSessionAfterBootstrap();
+    await waitForAuthenticatedSessionAfterBootstrap(true);
     return { status: "authenticated" };
   } catch (error) {
     return {
@@ -298,7 +326,11 @@ export async function ensureDesktopSession(): Promise<DesktopSessionOutcome> {
   }
 
   try {
-    if ((await fetchSessionState()).authenticated) {
+    const currentSession = await fetchSessionState();
+    if (
+      currentSession.authenticated &&
+      !needsDesktopBootstrapExchange(currentSession, credential)
+    ) {
       return "active";
     }
     await exchangeBootstrapCredential(credential);
@@ -309,7 +341,7 @@ export async function ensureDesktopSession(): Promise<DesktopSessionOutcome> {
   // The exchange is what replaces the session. Seeing it take effect only
   // smooths the reconnect that follows, so a slow or failed answer here must
   // not report a renewed session as one that was not.
-  await waitForAuthenticatedSessionAfterBootstrap().catch(() => undefined);
+  await waitForAuthenticatedSessionAfterBootstrap(true).catch(() => undefined);
   return "renewed";
 }
 

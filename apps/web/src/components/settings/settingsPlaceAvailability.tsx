@@ -93,6 +93,8 @@ export interface PlaceSignals {
   readonly vcsJujutsu: boolean;
   /** This computer's server has devices (capability `devices`). */
   readonly devices: boolean;
+  /** This computer is a Mac whose server offers Mac app and Chrome control (capability `computerControl`). */
+  readonly computerControl: boolean;
   /** At least one Claude Code instance is turned on. */
   readonly claudeEnabled: boolean;
   /** At least one Codex instance is turned on. */
@@ -158,6 +160,15 @@ const SHOWN_WHEN: Partial<Record<SettingsPlaceSearchId, (signals: PlaceSignals) 
   "devices.enable": (s) => !s.phone && s.devices,
   "devices.agentAccess": (s) => !s.phone && s.devices,
   "devices.tools": (s) => !s.phone && s.devices,
+  // A paired phone may change these too, so the page shows there; only Macs have it.
+  "settings.computer": (s) => s.computerControl,
+  "computer.mac": (s) => s.computerControl,
+  "computer.enableMac": (s) => s.computerControl,
+  "computer.chrome": (s) => s.computerControl,
+  "computer.enableChrome": (s) => s.computerControl,
+  "computer.apps": (s) => s.computerControl,
+  "computer.alwaysAllowed": (s) => s.computerControl,
+  "computer.blocked": (s) => s.computerControl,
   // Providers › Suggestions: only providers the user currently has turned on.
   "providers.suggestions": (s) => s.claudeEnabled || s.codexEnabled || s.antigravityEnabled,
   "providers.claudeSuggestions": (s) => s.claudeEnabled,
@@ -187,6 +198,7 @@ const STATIC_SIGNALS: PlaceSignals = {
   sourceControlAgentGitRules: true,
   vcsJujutsu: true,
   devices: true,
+  computerControl: true,
   claudeEnabled: true,
   codexEnabled: true,
   antigravityEnabled: true,
@@ -281,14 +293,18 @@ function usePlaceSignals(phone: boolean, host: SettingsSearchHost): PlaceSignals
     }
     return runtime.descriptor ?? runtime.serverConfig.environment ?? null;
   });
-  const capabilities = (phone ? (primaryDescriptor ?? activeSavedDescriptor) : primaryDescriptor)
-    ?.capabilities;
+  const effectiveDescriptor = phone
+    ? (primaryDescriptor ?? activeSavedDescriptor)
+    : primaryDescriptor;
+  const capabilities = effectiveDescriptor?.capabilities;
   const outsideAgents = capabilities?.outsideAgents === true;
   const projectContext = capabilities?.projectContext === true;
   const customWorktreesDirectory = capabilities?.customWorktreesDirectory === true;
   const sourceControlAgentGitRules = capabilities?.sourceControlAgentGitRules === true;
   const vcsJujutsu = capabilities?.vcsJujutsu === true;
   const devices = capabilities?.devices === true;
+  const computerControl =
+    capabilities?.computerControl === true && effectiveDescriptor?.platform.os === "darwin";
   const alertsSupport = pushAlertsSupport();
   const alertsShown = alertsSupport !== "unsupported" && alertComputers > 0;
   const canSetBackground = background !== null && canSetDesktopBackgroundOptions();
@@ -315,6 +331,7 @@ function usePlaceSignals(phone: boolean, host: SettingsSearchHost): PlaceSignals
       sourceControlAgentGitRules,
       vcsJujutsu,
       devices,
+      computerControl,
       claudeEnabled,
       codexEnabled,
       antigravityEnabled,
@@ -330,6 +347,7 @@ function usePlaceSignals(phone: boolean, host: SettingsSearchHost): PlaceSignals
       canSetBackground,
       claudeEnabled,
       codexEnabled,
+      computerControl,
       customWorktreesDirectory,
       desktopReach,
       devices,

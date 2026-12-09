@@ -14,9 +14,11 @@ import {
 } from "@threadlines/shared/desktopIdentity";
 
 import {
+  checkMacHelperArchitectures,
   checkMacMinimumSystemVersion,
   createStagePackageJson,
   createBuildConfig,
+  MAC_COMPUTER_USE_HELPER_RESOURCE_PATH,
   resolveGitHubPublishConfig,
   resolveDesktopRuntimeDependencies,
   resolveBuildOptions,
@@ -399,9 +401,12 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
       assert.equal(macConfig.gatekeeperAssess, false);
       assert.equal(macConfig.notarize, undefined);
       assert.equal(macConfig.extraResources, undefined);
-      // Dictation records from the microphone, so every Mac build declares why.
+      // Dictation records from the microphone and computer use captures approved
+      // app windows, so every Mac build declares both usage descriptions.
       assert.deepStrictEqual(macConfig.extendInfo, {
         NSMicrophoneUsageDescription: "Threadlines uses the microphone for dictation.",
+        NSScreenCaptureUsageDescription:
+          "Threadlines captures windows of apps you approve for agent computer use.",
       });
     }),
   );
@@ -436,9 +441,102 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
       assert.deepStrictEqual(macConfig.extendInfo, {
         CFBundleIconName: "AppIcon",
         NSMicrophoneUsageDescription: "Threadlines uses the microphone for dictation.",
+        NSScreenCaptureUsageDescription:
+          "Threadlines captures windows of apps you approve for agent computer use.",
       });
     }).pipe(Effect.scoped),
   );
+
+  it.effect("ships the staged macOS computer-use helper outside app.asar", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const stageResourcesDir = yield* fs.makeTempDirectoryScoped({
+        prefix: "threadlines-mac-helper-stage-",
+      });
+      yield* fs.makeDirectory(`${stageResourcesDir}/bin`, { recursive: true });
+      yield* fs.writeFileString(
+        `${stageResourcesDir}/${MAC_COMPUTER_USE_HELPER_RESOURCE_PATH}`,
+        "bin",
+      );
+
+      const normalizePath = (value: unknown) => String(value).replaceAll("\\", "/");
+      const helperOnlyConfig = yield* createBuildConfig(
+        "mac",
+        "dmg",
+        "0.0.19",
+        false,
+        false,
+        undefined,
+        stageResourcesDir,
+      );
+      const helperOnlyResources = (helperOnlyConfig.mac as Record<string, unknown>)
+        .extraResources as Array<Record<string, unknown>>;
+      assert.equal(helperOnlyResources.length, 1);
+      assert.equal(
+        normalizePath(helperOnlyResources[0]?.from),
+        `${stageResourcesDir.replaceAll("\\", "/")}/${MAC_COMPUTER_USE_HELPER_RESOURCE_PATH}`,
+      );
+      assert.equal(helperOnlyResources[0]?.to, MAC_COMPUTER_USE_HELPER_RESOURCE_PATH);
+
+      // Coexists cleanly with Assets.car when both are staged.
+      yield* fs.writeFileString(`${stageResourcesDir}/Assets.car`, "car");
+      const combinedConfig = yield* createBuildConfig(
+        "mac",
+        "dmg",
+        "0.0.19",
+        true,
+        false,
+        undefined,
+        stageResourcesDir,
+      );
+      const combinedResources = (combinedConfig.mac as Record<string, unknown>)
+        .extraResources as Array<Record<string, unknown>>;
+      assert.deepStrictEqual(
+        combinedResources.map((entry) => entry.to),
+        ["Assets.car", MAC_COMPUTER_USE_HELPER_RESOURCE_PATH],
+      );
+
+      // Non-macOS targets never include the macOS Swift helper.
+      const linuxConfig = yield* createBuildConfig(
+        "linux",
+        "AppImage",
+        "0.0.19",
+        false,
+        false,
+        undefined,
+        stageResourcesDir,
+      );
+      assert.equal(linuxConfig.extraResources, undefined);
+      const winConfig = yield* createBuildConfig(
+        "win",
+        "nsis",
+        "0.0.19",
+        false,
+        false,
+        undefined,
+        stageResourcesDir,
+      );
+      assert.deepStrictEqual(winConfig.extraResources, [
+        {
+          from: "apps/desktop/resources/icon.ico",
+          to: "icon.ico",
+        },
+      ]);
+    }).pipe(Effect.scoped),
+  );
+
+  it("checks bundled macOS helper architectures against the target arch", () => {
+    assert.isNull(checkMacHelperArchitectures("x86_64 arm64\n", "arm64"));
+    assert.isNull(checkMacHelperArchitectures("x86_64 arm64", "x64"));
+    assert.isNull(checkMacHelperArchitectures("x86_64 arm64", "universal"));
+    assert.isNull(checkMacHelperArchitectures("arm64", "arm64"));
+    assert.isNull(checkMacHelperArchitectures("x86_64", "x64"));
+    assert.include(checkMacHelperArchitectures("arm64", "x64") ?? "", "x86_64");
+    assert.include(checkMacHelperArchitectures("arm64", "universal") ?? "", "x86_64");
+    assert.include(checkMacHelperArchitectures("x86_64", "arm64") ?? "", "arm64");
+    assert.include(checkMacHelperArchitectures("x86_64", "universal") ?? "", "arm64");
+    assert.include(checkMacHelperArchitectures("", "universal") ?? "", "none");
+  });
 
   it.effect("enables hardened runtime and notarization for signed macOS artifacts", () =>
     Effect.gen(function* () {
@@ -567,6 +665,28 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
         THREADLINES_APP_VERSION: "0.0.21-nightly.20260622.128",
         VITE_APP_VERSION: "0.0.21-nightly.20260622.128",
       },
+    );
+
+    assert.deepStrictEqual(
+      createDesktopArtifactBuildEnv("0.0.21", { PATH: "/bin" }, { platform: "mac" }),
+      {
+        PATH: "/bin",
+        APP_VERSION: "0.0.21",
+        THREADLINES_APP_VERSION: "0.0.21",
+        VITE_APP_VERSION: "0.0.21",
+        THREADLINES_UNIVERSAL_MAC_HELPER: "1",
+      },
+    );
+
+    assert.equal(
+      createDesktopArtifactBuildEnv("0.0.21", { PATH: "/bin" }, { platform: "linux" })
+        .THREADLINES_UNIVERSAL_MAC_HELPER,
+      undefined,
+    );
+    assert.equal(
+      createDesktopArtifactBuildEnv("0.0.21", { PATH: "/bin" }, { platform: "win" })
+        .THREADLINES_UNIVERSAL_MAC_HELPER,
+      undefined,
     );
   });
 

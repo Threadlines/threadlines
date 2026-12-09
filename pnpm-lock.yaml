@@ -150,6 +150,9 @@ importers:
       electron-updater:
         specifier: ^6.8.11
         version: 6.8.11
+      tldts:
+        specifier: 7.4.8
+        version: 7.4.8
     devDependencies:
       '@effect/vitest':
         specifier: 4.1.2

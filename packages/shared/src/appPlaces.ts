@@ -563,6 +563,23 @@ const PAGES = [
     keywords: ["simulator", "emulator", "iOS", "Android", "Xcode", "device tab", "agent-device"],
   },
   {
+    id: "settings.computer",
+    kind: "page",
+    title: "Computer & Chrome",
+    about:
+      "Whether agents can control Mac apps and a tab in your real Chrome, the macOS permissions that needs, and which apps they may use.",
+    route: { to: "/settings/computer" },
+    keywords: [
+      "computer use",
+      "mac apps",
+      "chrome",
+      "accessibility",
+      "screen recording",
+      "remote debugging",
+      "automation",
+    ],
+  },
+  {
     id: "settings.keybindings",
     kind: "page",
     title: "Keybindings",
@@ -1110,6 +1127,33 @@ const SECTIONS = [
     about:
       "The device hub and agent-device that Threadlines installs for devices: each one's version, and Update when a newer one is needed.",
     keywords: ["expo-device-hub", "agent-device", "version", "update", "install"],
+  },
+  // Computer & Chrome
+  {
+    id: "computer.mac",
+    kind: "section",
+    parent: "settings.computer",
+    title: "Mac apps",
+    about:
+      "Whether agents can see and control Mac apps you approve, and the two macOS permissions that takes.",
+    keywords: ["accessibility", "screen recording", "permissions", "computer use"],
+  },
+  {
+    id: "computer.chrome",
+    kind: "section",
+    parent: "settings.computer",
+    title: "Real Chrome",
+    about:
+      "Whether agents can use one tab you pick in Chrome, Brave or Edge, through the browser's own remote debugging switch.",
+    keywords: ["chrome", "brave", "edge", "remote debugging", "tab", "browser"],
+  },
+  {
+    id: "computer.apps",
+    kind: "section",
+    parent: "settings.computer",
+    title: "App permissions",
+    about: "Apps agents may use without asking, and apps they may never use.",
+    keywords: ["always allow", "blocked apps", "allow list", "block list"],
   },
   // Fleet: a computer's page (/fleet/<computer>)
   {
@@ -2544,6 +2588,49 @@ const ROWS = [
     keywords: ["device_open", "agent-device", "simulator", "emulator", "agent tools"],
     value: onOff((settings) => settings.agentDeviceAccess),
     widensAgents: true,
+  },
+  // Computer & Chrome › Mac apps
+  {
+    id: "computer.enableMac",
+    kind: "row",
+    parent: "computer.mac",
+    title: "Control Mac apps",
+    about:
+      "Agents can ask to see and control a Mac app. Each app needs your OK the first time, and new sessions get the tools.",
+    keywords: ["computer use", "computer_click", "mac", "apps", "turn on"],
+    value: onOff((settings) => settings.enableComputerUse),
+    widensAgents: true,
+  },
+  // Computer & Chrome › Real Chrome
+  {
+    id: "computer.enableChrome",
+    kind: "row",
+    parent: "computer.chrome",
+    title: "Control real Chrome",
+    about:
+      "Agents can ask to use one tab in your everyday browser. You pick the tab, and they can't see the others.",
+    keywords: ["chrome_connect", "chrome", "brave", "edge", "tab", "turn on"],
+    value: onOff((settings) => settings.enableChromeControl),
+    widensAgents: true,
+  },
+  // Computer & Chrome › App permissions
+  {
+    id: "computer.alwaysAllowed",
+    kind: "row",
+    parent: "computer.apps",
+    title: "Always allowed",
+    about:
+      "Agents use these apps without asking. Choose Always allow on an app's request to add one.",
+    keywords: ["always allow", "allow list", "approved apps", "bundle id"],
+    widensAgents: true,
+  },
+  {
+    id: "computer.blocked",
+    kind: "row",
+    parent: "computer.apps",
+    title: "Blocked",
+    about: "Agents can never use these apps.",
+    keywords: ["block list", "deny", "blocked apps", "bundle id"],
   },
   // Fleet › This app
   {

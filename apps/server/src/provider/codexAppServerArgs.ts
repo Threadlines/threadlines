@@ -83,6 +83,8 @@ export const CODEX_BROWSER_TOOL_TIMEOUT_SEC = 360;
  * a simulator or emulator (up to 3 min boot timeout).
  */
 export const CODEX_DEVICE_TOOL_TIMEOUT_SEC = 300;
+/** Computer/Chrome tools can wait up to 120s for a user approval card or Chrome consent prompt. */
+export const CODEX_COMPUTER_TOOL_TIMEOUT_SEC = 180;
 
 /** An MCP server over streamable HTTP, its credential from the environment. */
 const httpMcpServerArgs = (serverName: string, url: string): ReadonlyArray<string> => [
@@ -137,6 +139,7 @@ export function codexAppServerArgs(servers?: {
   readonly pages?: { readonly url: string; readonly serverName: string };
   readonly commands?: { readonly url: string; readonly serverName: string };
   readonly device?: { readonly url: string; readonly serverName: string };
+  readonly computer?: { readonly url: string; readonly serverName: string };
 }): ReadonlyArray<string> {
   return [
     ...CODEX_APP_SERVER_ARGS,
@@ -151,6 +154,18 @@ export function codexAppServerArgs(servers?: {
     ...(servers?.pages !== undefined ? codexPagesServerArgs(servers.pages) : []),
     ...(servers?.commands !== undefined ? codexPagesServerArgs(servers.commands) : []),
     ...(servers?.device !== undefined ? codexDeviceServerArgs(servers.device) : []),
+    ...(servers?.computer !== undefined ? codexComputerServerArgs(servers.computer) : []),
+  ];
+}
+
+function codexComputerServerArgs(computer: {
+  readonly url: string;
+  readonly serverName: string;
+}): ReadonlyArray<string> {
+  return [
+    ...codexPagesServerArgs(computer),
+    "-c",
+    `mcp_servers.${computer.serverName}.tool_timeout_sec=${CODEX_COMPUTER_TOOL_TIMEOUT_SEC}`,
   ];
 }
 

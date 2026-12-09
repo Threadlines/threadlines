@@ -84,6 +84,7 @@ import { ServerConfig } from "../../config.ts";
 import {
   BROWSER_MCP_SERVER_NAME,
   mcpCommandsEndpointUrl,
+  mcpComputerEndpointUrl,
   mcpDeviceEndpointUrl,
   mcpEndpointUrl,
   mcpPagesEndpointUrl,
@@ -93,7 +94,9 @@ import {
   buildCommandRequestInstructions,
   COMMANDS_MCP_SERVER_NAME,
 } from "../../mcp/commandTools.ts";
+import { COMPUTER_MCP_SERVER_NAME } from "../../mcp/computerTools.ts";
 import { DEVICE_MCP_SERVER_NAME } from "../../mcp/deviceTools.ts";
+import { buildComputerInstructions } from "../computerInstructions.ts";
 import { buildDeviceInstructions } from "../deviceInstructions.ts";
 import { mcpSessionRegistry } from "../../mcp/McpSessionRegistry.ts";
 import { buildAgentPageInstructions, PAGES_MCP_SERVER_NAME } from "../../mcp/pageTools.ts";
@@ -319,6 +322,7 @@ interface SessionContext {
   readonly agentPageAssetsDir: string | undefined;
   readonly commandRequests: boolean;
   readonly deviceTools: boolean;
+  readonly computerTools: boolean;
   readonly managedWorktree: boolean;
   readonly mcpToken: string;
   museSessionId: string;
@@ -1986,6 +1990,9 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
           ...(ctx.deviceTools
             ? { [DEVICE_MCP_SERVER_NAME]: server(mcpDeviceEndpointUrl(serverConfig.port)) }
             : {}),
+          ...(ctx.computerTools
+            ? { [COMPUTER_MCP_SERVER_NAME]: server(mcpComputerEndpointUrl(serverConfig.port)) }
+            : {}),
         },
       };
     };
@@ -1999,6 +2006,7 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
         // Muse's own names for outside tools are not ours to guess; the bare name is unambiguous.
         ...(ctx.commandRequests ? [buildCommandRequestInstructions({ toolPrefix: "" })] : []),
         ...(ctx.deviceTools ? [buildDeviceInstructions("")] : []),
+        ...(ctx.computerTools ? [buildComputerInstructions("")] : []),
         ...(ctx.scheduleTools ? [buildScheduleInstructions({ toolPrefix: "" })] : []),
         ...(ctx.roomEndpoint ? [buildGuideInstructions({ toolPrefix: "" })] : []),
         FILE_LINK_INSTRUCTIONS,
@@ -2496,6 +2504,7 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
           const roomGrant = roomEndpointGrant(input, undefined);
           const commandRequests = input.commandRequests === true;
           const deviceTools = input.deviceTools === true;
+          const computerTools = input.computerTools === true;
           const [agentPageAssetsDir, managedWorktree] = yield* Effect.all(
             [
               input.agentPages === true
@@ -2517,6 +2526,7 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
             pages: agentPageAssetsDir !== undefined,
             commands: commandRequests,
             device: deviceTools,
+            computer: computerTools,
             scheduledRun: input.scheduledRunTools === true,
             guideOnly: roomGrant.guideOnly,
           });
@@ -2550,6 +2560,7 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
             agentPageAssetsDir,
             commandRequests,
             deviceTools,
+            computerTools,
             managedWorktree,
             mcpToken: credential.token,
             museSessionId: "",

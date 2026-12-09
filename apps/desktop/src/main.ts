@@ -50,6 +50,7 @@ import * as DesktopClientSettings from "./settings/DesktopClientSettings.ts";
 import * as DesktopVersionHistory from "./app/DesktopVersionHistory.ts";
 import * as DesktopSavedEnvironments from "./settings/DesktopSavedEnvironments.ts";
 import * as DesktopScreenCapture from "./screenCapture/DesktopScreenCapture.ts";
+import * as DesktopControlServer from "./computerUse/DesktopControlServer.ts";
 import * as PreviewAutomation from "./preview/PreviewAutomation.ts";
 import * as PreviewAuthPrompts from "./preview/PreviewAuthPrompts.ts";
 import * as PreviewPermissionPrompts from "./preview/PreviewPermissionPrompts.ts";
@@ -394,6 +395,10 @@ const desktopBackendLayer = DesktopBackendManager.layer.pipe(
   Layer.provideMerge(DesktopCrashReport.layer),
   Layer.provideMerge(DesktopAppIdentity.layer),
   Layer.provideMerge(DesktopBackendConfiguration.layer),
+  // Local loopback computer-use and real-Chrome bridge sits beneath backend
+  // configuration and lifecycle so every backend launch receives its token
+  // and every backend exit revokes active desktop grants.
+  Layer.provideMerge(DesktopControlServer.layer),
   // Startup installs the shell environment and the backend configuration
   // reads whether that worked: both must see this one instance.
   Layer.provideMerge(DesktopShellEnvironment.layer),

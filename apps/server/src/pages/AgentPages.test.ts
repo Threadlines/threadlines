@@ -55,6 +55,7 @@ const caller = (overrides: Partial<McpInvocationScope> = {}): McpInvocationScope
   pages: true,
   commands: false,
   device: false,
+  computer: false,
   roomTools: new Set(),
   ...overrides,
 });

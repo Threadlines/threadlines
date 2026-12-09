@@ -14,6 +14,7 @@ import {
 import { ThemeSystemPairRow } from "../theme/ui/ThemeSystemPairRow";
 import { KeepAwakeForScheduledTasksRow, RunInBackgroundRow } from "./DesktopBackgroundRows";
 import { AgentDeviceAccessRow, UseDevicesRow } from "./DevicesSettings";
+import { ControlMacAppsRow, ControlRealChromeRow } from "./ComputerSettings";
 import { DownloadedModelsRow, HoldToRecordRow, SpeechModelRow } from "./DictationSettings";
 import type { SettingsRowPlaceId } from "./settingsPlaceAvailability";
 import { ProjectNotesModeRow } from "./ProjectNotesSection";
@@ -239,6 +240,11 @@ export const SETTINGS_ROWS = {
   // Devices
   "devices.enable": live(UseDevicesRow),
   "devices.agentAccess": live(AgentDeviceAccessRow),
+  // Computer & Chrome
+  "computer.enableMac": live(ControlMacAppsRow),
+  "computer.enableChrome": live(ControlRealChromeRow),
+  "computer.alwaysAllowed": LINK,
+  "computer.blocked": LINK,
   // Providers › Suggestions
   "providers.claudeSuggestions": live(ClaudeSuggestionsRow),
   "providers.codexSuggestions": live(CodexSuggestionsRow),

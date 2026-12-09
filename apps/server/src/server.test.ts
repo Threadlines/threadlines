@@ -190,6 +190,7 @@ import * as PreviewTunnel from "./preview/PreviewTunnel.ts";
 import { AgentPages } from "./pages/AgentPages.ts";
 import { McpApps } from "./mcpApps/McpApps.ts";
 import { CommandRuns } from "./commandRuns/CommandRuns.ts";
+import { ComputerControlService } from "./computerUse/ComputerControlService.ts";
 import { DeviceChannels } from "./device/DeviceChannels.ts";
 import { DeviceService } from "./device/DeviceService.ts";
 import { AgentSettingsChanges } from "./settingsChanges/AgentSettingsChanges.ts";
@@ -811,6 +812,8 @@ const buildAppUnderTest = (options?: {
           // Devices are tested on their own (device/*.test.ts); the routes only need them built.
           Layer.mock(DeviceService)({}),
           Layer.mock(DeviceChannels)({ releaseConnection: () => Effect.void }),
+          // Computer and Chrome control are tested on their own (McpComputerServer.test.ts).
+          Layer.mock(ComputerControlService)({}),
           // The watched keys' registry, empty: the routes' doors read it.
           SecretScrubberLive,
           Layer.mock(CommandRuns)({

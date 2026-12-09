@@ -4,6 +4,7 @@ import * as Fiber from "effect/Fiber";
 import {
   BROWSER_MCP_SERVER_NAME,
   mcpCommandsEndpointUrl,
+  mcpComputerEndpointUrl,
   mcpDeviceEndpointUrl,
   mcpEndpointUrl,
   mcpPagesEndpointUrl,
@@ -13,7 +14,9 @@ import {
   buildCommandRequestInstructions,
   COMMANDS_MCP_SERVER_NAME,
 } from "../../mcp/commandTools.ts";
+import { COMPUTER_MCP_SERVER_NAME } from "../../mcp/computerTools.ts";
 import { DEVICE_MCP_SERVER_NAME } from "../../mcp/deviceTools.ts";
+import { buildComputerInstructions } from "../computerInstructions.ts";
 import { buildDeviceInstructions } from "../deviceInstructions.ts";
 import {
   buildAgentPageInstructions,
@@ -274,6 +277,8 @@ export interface CodexSessionRuntimeOptions {
   readonly commandRequests?: boolean;
   /** Attach the device tools (ProviderSessionStartInput.deviceTools). Never for a side runtime. */
   readonly deviceTools?: boolean;
+  /** Attach native Mac computer-use and real Chrome tools. Never for a side runtime. */
+  readonly computerTools?: boolean;
   /**
    * The project's brief (ProviderSessionStartInput.projectInstructions). The
    * provider thread keeps it as its developer instructions, set at every
@@ -791,6 +796,8 @@ function buildCodexCollaborationMode(input: {
   readonly commandRequests?: boolean;
   /** The session has the device tools. */
   readonly deviceTools?: boolean;
+  /** The session has the computer-use and real Chrome tools. */
+  readonly computerTools?: boolean;
   /** The thread's own runtime has the room tools, schedule tools among them. */
   readonly scheduleTools?: boolean;
   /** The thread's own runtime has the room endpoint, so the app guide. */
@@ -828,6 +835,7 @@ function buildCodexCollaborationMode(input: {
                 : []),
               ...(input.commandRequests ? [buildCommandRequestInstructions({})] : []),
               ...(input.deviceTools ? [buildDeviceInstructions()] : []),
+              ...(input.computerTools ? [buildComputerInstructions()] : []),
               ...(input.scheduleTools
                 ? [buildScheduleInstructions({ toolPrefix: `mcp__${ROOM_MCP_SERVER_NAME}__` })]
                 : []),
@@ -861,6 +869,8 @@ export function buildTurnStartParams(input: {
   readonly commandRequests?: boolean;
   /** The session has the device tools. */
   readonly deviceTools?: boolean;
+  /** The session has the computer-use and real Chrome tools. */
+  readonly computerTools?: boolean;
   /** The thread's own runtime has the room tools, schedule tools among them. */
   readonly scheduleTools?: boolean;
   /** The thread's own runtime has the room endpoint, so the app guide. */
@@ -898,6 +908,7 @@ export function buildTurnStartParams(input: {
       : {}),
     ...(input.commandRequests && !input.lockdown ? { commandRequests: true } : {}),
     ...(input.deviceTools && !input.lockdown ? { deviceTools: true } : {}),
+    ...(input.computerTools && !input.lockdown ? { computerTools: true } : {}),
     ...(input.scheduleTools && !input.lockdown ? { scheduleTools: true } : {}),
     ...(input.guide && !input.lockdown ? { guide: true } : {}),
     ...(input.lockdown ? { lockdown: true } : {}),
@@ -2181,6 +2192,7 @@ const makeCodexSessionRuntimeIn = (
     const agentPages = options.agentPages === true && lockdown === undefined;
     const commandRequests = options.commandRequests === true && lockdown === undefined;
     const deviceTools = options.deviceTools === true && lockdown === undefined;
+    const computerTools = options.computerTools === true && lockdown === undefined;
     const credential =
       lockdown === undefined || roomGrant.attach
         ? yield* mcpSessionRegistry.credentialFor({
@@ -2190,6 +2202,7 @@ const makeCodexSessionRuntimeIn = (
             pages: agentPages,
             commands: commandRequests,
             device: deviceTools,
+            computer: computerTools,
             ...(lockdown !== undefined ? { sideKind: lockdown.kind } : {}),
             scheduledRun: options.scheduledRunTools === true,
             guideOnly: roomGrant.guideOnly,
@@ -2251,6 +2264,14 @@ const makeCodexSessionRuntimeIn = (
                   device: {
                     url: mcpDeviceEndpointUrl(options.serverPort),
                     serverName: DEVICE_MCP_SERVER_NAME,
+                  },
+                }
+              : {}),
+            ...(computerTools
+              ? {
+                  computer: {
+                    url: mcpComputerEndpointUrl(options.serverPort),
+                    serverName: COMPUTER_MCP_SERVER_NAME,
                   },
                 }
               : {}),
@@ -3315,6 +3336,7 @@ const makeCodexSessionRuntimeIn = (
             ...(agentPageAssetsDir !== undefined ? { agentPageAssetsDir } : {}),
             ...(commandRequests ? { commandRequests: true } : {}),
             ...(deviceTools ? { deviceTools: true } : {}),
+            ...(computerTools ? { computerTools: true } : {}),
             ...(roomTools && options.scheduleTools === true && lockdown === undefined
               ? { scheduleTools: true }
               : {}),

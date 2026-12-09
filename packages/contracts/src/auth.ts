@@ -286,6 +286,7 @@ export const AuthSessionState = Schema.Struct({
   authenticated: Schema.Boolean,
   auth: ServerAuthDescriptor,
   role: Schema.optionalKey(AuthClientRole),
+  subject: Schema.optionalKey(TrimmedNonEmptyString),
   sessionMethod: Schema.optionalKey(ServerAuthSessionMethod),
   expiresAt: Schema.optionalKey(AuthIsoDateTime),
 });

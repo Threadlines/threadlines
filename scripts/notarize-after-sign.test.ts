@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -38,6 +38,15 @@ const notarizeAfterSign = require("../apps/desktop/resources/notarize-after-sign
         stdout?: string;
         stderr?: string;
       };
+    },
+  ): void;
+  verifyBundledMacHelper(
+    appPath: string,
+    options?: {
+      verifySignature?: (helperPath: string) => void;
+      inspectSignature?: (helperPath: string, arch: string) => string;
+      readArchs?: (binaryPath: string) => string[];
+      resolveAppExecutable?: (appPath: string) => string;
     },
   ): void;
 };
@@ -255,6 +264,114 @@ it("starts an app signed with restricted entitlements before notarizing it", () 
       launch: launch(0, null),
     });
     expect(launched).toEqual([appPath, appPath]);
+  } finally {
+    rmSync(join(appPath, ".."), { recursive: true, force: true });
+  }
+});
+
+it("verifies the bundled macOS computer-use helper before notarizing", () => {
+  const appPath = join(
+    mkdtempSync(join(tmpdir(), "threadlines-notary-helper-")),
+    "Threadlines.app",
+  );
+  const helperPath = join(appPath, "Contents", "Resources", "bin", "threadlines-computer-use");
+  const appExecutable = join(appPath, "Contents", "MacOS", "Threadlines");
+  const validSignature = [
+    `Executable=${helperPath}`,
+    "CodeDirectory v=20500 size=637 flags=0x10000(runtime) hashes=9+7 location=embedded",
+    "Authority=Developer ID Application: Example Corp (TEAMID1234)",
+    "Timestamp=Dec 8, 2026 at 10:00:00 AM",
+  ].join("\n");
+
+  try {
+    mkdirSync(join(appPath, "Contents"), { recursive: true });
+    expect(() =>
+      notarizeAfterSign.verifyBundledMacHelper(appPath, {
+        verifySignature: () => {},
+        inspectSignature: () => validSignature,
+        readArchs: () => ["x86_64", "arm64"],
+        resolveAppExecutable: () => appExecutable,
+      }),
+    ).toThrow(/missing the bundled macOS computer-use helper/u);
+
+    mkdirSync(join(appPath, "Contents", "Resources", "bin"), { recursive: true });
+    writeFileSync(helperPath, "binary");
+    chmodSync(helperPath, 0o644);
+    expect(() =>
+      notarizeAfterSign.verifyBundledMacHelper(appPath, {
+        verifySignature: () => {},
+        inspectSignature: () => validSignature,
+        readArchs: () => ["x86_64", "arm64"],
+        resolveAppExecutable: () => appExecutable,
+      }),
+    ).toThrow(/is not executable/u);
+
+    chmodSync(helperPath, 0o755);
+    expect(() =>
+      notarizeAfterSign.verifyBundledMacHelper(appPath, {
+        verifySignature: () => {},
+        inspectSignature: (_path, arch) =>
+          arch === "x86_64"
+            ? "CodeDirectory v=20400 size=231 flags=0x0(none)\nTimestamp=Dec 8, 2026 at 10:00:00 AM"
+            : validSignature,
+        readArchs: () => ["x86_64", "arm64"],
+        resolveAppExecutable: () => appExecutable,
+      }),
+    ).toThrow(/slice 'x86_64'.*Hardened Runtime/u);
+
+    expect(() =>
+      notarizeAfterSign.verifyBundledMacHelper(appPath, {
+        verifySignature: () => {},
+        inspectSignature: (_path, arch) =>
+          arch === "x86_64"
+            ? "CodeDirectory v=20500 size=637 flags=0x10000(runtime)\nSigned Time=Dec 8, 2026"
+            : validSignature,
+        readArchs: () => ["x86_64", "arm64"],
+        resolveAppExecutable: () => appExecutable,
+      }),
+    ).toThrow(/slice 'x86_64'.*secure timestamp/u);
+
+    expect(() =>
+      notarizeAfterSign.verifyBundledMacHelper(appPath, {
+        verifySignature: () => {},
+        inspectSignature: () => validSignature,
+        readArchs: (target) => (target === appExecutable ? ["x86_64"] : ["arm64"]),
+        resolveAppExecutable: () => appExecutable,
+      }),
+    ).toThrow(/missing architecture\(s\) \[x86_64\]/u);
+
+    expect(() =>
+      notarizeAfterSign.verifyBundledMacHelper(appPath, {
+        verifySignature: () => {},
+        inspectSignature: () => validSignature,
+        readArchs: (target) => (target === appExecutable ? [] : ["x86_64", "arm64"]),
+        resolveAppExecutable: () => appExecutable,
+      }),
+    ).toThrow(/Could not determine Mach-O architectures/u);
+
+    // Passes when every universal slice passes verification, Hardened Runtime, and Timestamp.
+    const inspectedArchs: string[] = [];
+    let verifiedCount = 0;
+    notarizeAfterSign.verifyBundledMacHelper(appPath, {
+      verifySignature: () => {
+        verifiedCount += 1;
+      },
+      inspectSignature: (_path, arch) => {
+        inspectedArchs.push(arch);
+        return validSignature;
+      },
+      readArchs: (target) => (target === appExecutable ? ["arm64"] : ["x86_64", "arm64"]),
+      resolveAppExecutable: () => appExecutable,
+    });
+    expect(verifiedCount).toBe(1);
+    expect(inspectedArchs).toEqual(["x86_64", "arm64"]);
+
+    notarizeAfterSign.verifyBundledMacHelper(appPath, {
+      verifySignature: () => {},
+      inspectSignature: () => validSignature,
+      readArchs: () => ["x86_64", "arm64"],
+      resolveAppExecutable: () => appExecutable,
+    });
   } finally {
     rmSync(join(appPath, ".."), { recursive: true, force: true });
   }

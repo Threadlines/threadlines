@@ -163,6 +163,7 @@ import { ServerConfig } from "../../config.ts";
 import {
   BROWSER_MCP_SERVER_NAME,
   mcpCommandsEndpointUrl,
+  mcpComputerEndpointUrl,
   mcpDeviceEndpointUrl,
   mcpEndpointUrl,
   mcpPagesEndpointUrl,
@@ -174,6 +175,8 @@ import {
   COMMANDS_MCP_SERVER_NAME,
 } from "../../mcp/commandTools.ts";
 import { CLAUDE_DEVICE_TOOL_IDS, DEVICE_MCP_SERVER_NAME } from "../../mcp/deviceTools.ts";
+import { CLAUDE_COMPUTER_TOOL_IDS, COMPUTER_MCP_SERVER_NAME } from "../../mcp/computerTools.ts";
+import { buildComputerInstructions } from "../computerInstructions.ts";
 import { buildDeviceInstructions } from "../deviceInstructions.ts";
 import { mcpSessionRegistry } from "../../mcp/McpSessionRegistry.ts";
 import { outsideWorkLookup } from "../outsideWorkLookup.ts";
@@ -1134,6 +1137,8 @@ export function buildClaudeSystemPromptAppend(input: {
   readonly commandRequests: boolean;
   /** The device tools (ProviderSessionStartInput.deviceTools). */
   readonly deviceTools: boolean;
+  /** Native Mac computer-use and real Chrome tools (ProviderSessionStartInput.computerTools). */
+  readonly computerTools?: boolean;
   /** The room endpoint's tools this session may call, when it is attached. */
   readonly room:
     | { readonly tools: ReadonlyArray<RoomToolName>; readonly schedules: boolean }
@@ -1158,6 +1163,7 @@ export function buildClaudeSystemPromptAppend(input: {
     ...(input.artifacts ? [CLAUDE_ARTIFACT_INSTRUCTIONS] : []),
     ...(input.commandRequests ? [buildCommandRequestInstructions({})] : []),
     ...(input.deviceTools ? [buildDeviceInstructions()] : []),
+    ...(input.computerTools ? [buildComputerInstructions()] : []),
     ...(input.room?.schedules === true
       ? [buildScheduleInstructions({ toolPrefix: roomPrefix, claude: true })]
       : []),
@@ -3148,6 +3154,7 @@ const THREADLINES_INTERNAL_MCP_SERVER_NAMES: ReadonlySet<string> = new Set([
   PAGES_MCP_SERVER_NAME,
   COMMANDS_MCP_SERVER_NAME,
   DEVICE_MCP_SERVER_NAME,
+  COMPUTER_MCP_SERVER_NAME,
 ]);
 
 /** Names of external MCP servers currently needing auth or in a failed state. */
@@ -10471,6 +10478,8 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       const commandRequests = input.commandRequests === true && !lockdown;
       // The device tools: simulators and emulators on this computer.
       const deviceTools = input.deviceTools === true && !lockdown;
+      // Native Mac computer-use and real Chrome control tools.
+      const computerTools = input.computerTools === true && !lockdown;
       const credential =
         !lockdown || roomGrant.attach
           ? yield* mcpSessionRegistry.credentialFor({
@@ -10480,6 +10489,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               pages: agentPages,
               commands: commandRequests,
               device: deviceTools,
+              computer: computerTools,
               sideKind,
               scheduledRun: input.scheduledRunTools === true,
               guideOnly: roomGrant.guideOnly,
@@ -10559,6 +10569,16 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                 },
               }
             : {}),
+          ...(credential !== undefined && computerTools
+            ? {
+                [COMPUTER_MCP_SERVER_NAME]: {
+                  type: "http" as const,
+                  url: mcpComputerEndpointUrl(serverConfig.port),
+                  headers: { Authorization: `Bearer ${credential.token}` },
+                  alwaysLoad: true,
+                },
+              }
+            : {}),
         },
         mcpServersDelivery,
         ...(apiModelId ? { model: apiModelId } : {}),
@@ -10572,6 +10592,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               artifacts,
               commandRequests: credential !== undefined && commandRequests,
               deviceTools: credential !== undefined && deviceTools,
+              computerTools: credential !== undefined && computerTools,
               room:
                 roomServer !== undefined
                   ? {
@@ -10616,6 +10637,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           // The user turned on "Agents can use devices"; driving one goes
           // through the agent-device command, which asks like any command.
           ...(credential !== undefined && deviceTools ? CLAUDE_DEVICE_TOOL_IDS : []),
+          // Threadlines enforces its own trusted per-app and Chrome tab-picker
+          // approval cards inside ComputerControlService.
+          ...(credential !== undefined && computerTools ? CLAUDE_COMPUTER_TOOL_IDS : []),
         ],
         ...(effectiveEffort
           ? {

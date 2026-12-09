@@ -88,12 +88,14 @@ import { ServerConfig } from "../../config.ts";
 import {
   mcpEndpointUrl,
   mcpCommandsEndpointUrl,
+  mcpComputerEndpointUrl,
   mcpDeviceEndpointUrl,
   mcpPagesEndpointUrl,
   mcpRoomEndpointUrl,
 } from "../../mcp/McpHttpServer.ts";
 import { buildAgentPageInstructions } from "../../mcp/pageTools.ts";
 import { buildCommandRequestInstructions } from "../../mcp/commandTools.ts";
+import { buildComputerInstructions } from "../computerInstructions.ts";
 import { agentGitGuardLookup } from "../agentGitGuardLookup.ts";
 import { buildDeviceInstructions } from "../deviceInstructions.ts";
 import { buildGuideInstructions } from "../../mcp/guideTools.ts";
@@ -140,6 +142,7 @@ import {
   openCodeBrowserServerName,
   openCodeRoomServerName,
   openCodeCommandsServerName,
+  openCodeComputerServerName,
   openCodeDeviceServerName,
   openCodePagesServerName,
   openCodeSessionGrantRules,
@@ -338,6 +341,8 @@ interface SessionContext {
   readonly commandRequests: boolean;
   /** The session has the device tools. */
   readonly deviceTools: boolean;
+  /** The session has native Mac computer-use and real Chrome tools. */
+  readonly computerTools: boolean;
   /** The project's brief (ProviderSessionStartInput.projectInstructions), last in the instructions entry. */
   readonly projectInstructions: string | undefined;
   readonly runtimeMode: RuntimeMode;
@@ -1045,6 +1050,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
           agentPages: ctx.localToolServers && ctx.agentPageAssetsDir !== undefined,
           commandRequests: ctx.localToolServers && ctx.commandRequests,
           deviceTools: ctx.localToolServers && ctx.deviceTools,
+          computerTools: ctx.localToolServers && ctx.computerTools,
         });
       });
 
@@ -3290,6 +3296,14 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
                 },
               ]
             : []),
+          ...(ctx.computerTools
+            ? [
+                {
+                  name: openCodeComputerServerName(ctx.toolKey),
+                  url: mcpComputerEndpointUrl(serverConfig.port),
+                },
+              ]
+            : []),
         ];
         yield* Effect.forEach(
           servers,
@@ -3385,6 +3399,9 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
                 : []),
               ...(ctx.deviceTools
                 ? [buildDeviceInstructions(`${openCodeDeviceServerName(ctx.toolKey)}_`)]
+                : []),
+              ...(ctx.computerTools
+                ? [buildComputerInstructions(`${openCodeComputerServerName(ctx.toolKey)}_`)]
                 : []),
               ...(ctx.scheduleTools
                 ? [
@@ -3744,6 +3761,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
             agentPageAssetsDir,
             commandRequests: input.commandRequests === true,
             deviceTools: input.deviceTools === true,
+            computerTools: input.computerTools === true,
             projectInstructions: input.projectInstructions,
             runtimeMode: input.runtimeMode,
             agent: initialAgent,
@@ -3821,6 +3839,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
               pages: agentPageAssetsDir !== undefined,
               commands: input.commandRequests === true,
               device: input.deviceTools === true,
+              computer: input.computerTools === true,
               scheduledRun: input.scheduledRunTools === true,
               guideOnly: roomGrant.guideOnly,
               // OpenCode registers tool servers per folder: every session in

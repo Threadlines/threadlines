@@ -56,6 +56,8 @@ export interface McpInvocationScope {
   readonly commands: boolean;
   /** May use the device tools at `/mcp/device` (McpDeviceServer). */
   readonly device: boolean;
+  /** May use native Mac computer-use and real Chrome tools at `/mcp/computer` (McpComputerServer). */
+  readonly computer: boolean;
   /** Room tools this credential may call at `/mcp/room`. Empty: none. */
   readonly roomTools: ReadonlySet<RoomToolName>;
   /**
@@ -90,6 +92,8 @@ export interface McpCredentialRequest {
   readonly commands?: boolean | undefined;
   /** The device tools. Never granted to a side runtime, whatever is asked. */
   readonly device?: boolean | undefined;
+  /** Native Mac computer-use and real Chrome tools. Never granted to a side runtime, whatever is asked. */
+  readonly computer?: boolean | undefined;
   /**
    * A side runtime's kind. A side key without one is treated as a review,
    * the narrowest.
@@ -134,6 +138,10 @@ export interface McpSessionRegistryShape {
    * working. Another runtime of the same key keeps its own.
    */
   readonly revoke: (sessionKey: ThreadId, generation: number) => Effect.Effect<void>;
+  /** True while at least one live credential belongs to `(sessionKey, generation)`. */
+  readonly isLive: (sessionKey: ThreadId, generation: number) => Effect.Effect<boolean>;
+  /** Subscribe to session revocations so desktop grants can be revoked immediately. */
+  readonly onRevoke: (listener: (sessionKey: ThreadId, generation: number) => void) => () => void;
   /**
    * Updates whether `loadedOnDemand` tools on `/mcp/room` and `/mcp/pages`
    * collapse behind `tool_help` / `tool_call` for one live credential.
@@ -179,6 +187,7 @@ export interface McpSessionRegistryShape {
  */
 export const makeMcpSessionRegistry = (): McpSessionRegistryShape => {
   const byToken = new Map<string, { scope: McpInvocationScope; readonly lockedDown: boolean }>();
+  const revokeListeners = new Set<(sessionKey: ThreadId, generation: number) => void>();
   const listedRoomScopeBySession = new Map<
     ThreadId,
     { readonly generation: number; readonly scope: McpListedRoomScope }
@@ -214,6 +223,7 @@ export const makeMcpSessionRegistry = (): McpSessionRegistryShape => {
             pages: request.pages === true && !lockedDown,
             commands: request.commands === true && !lockedDown,
             device: request.device === true && !lockedDown,
+            computer: request.computer === true && !lockedDown,
             roomTools: new Set(
               request.room
                 ? roomToolsFor(sideKind, {
@@ -266,7 +276,29 @@ export const makeMcpSessionRegistry = (): McpSessionRegistryShape => {
         if (recorded !== undefined && recorded.generation === generation) {
           listedRoomScopeBySession.delete(sessionKey);
         }
+        for (const listener of revokeListeners) {
+          try {
+            listener(sessionKey, generation);
+          } catch {
+            // Never let one revoke listener block credential teardown.
+          }
+        }
       }),
+    isLive: (sessionKey, generation) =>
+      Effect.sync(() => {
+        for (const entry of byToken.values()) {
+          if (entry.scope.sessionKey === sessionKey && entry.scope.generation === generation) {
+            return true;
+          }
+        }
+        return false;
+      }),
+    onRevoke: (listener) => {
+      revokeListeners.add(listener);
+      return () => {
+        revokeListeners.delete(listener);
+      };
+    },
     setCompactDeferredTools: (sessionKey, generation, enabled) =>
       Effect.sync(() => {
         const nextEnabled = enabled === true;

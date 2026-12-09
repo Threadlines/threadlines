@@ -58,6 +58,7 @@ import {
   canMoveWindow,
   showContextMenu,
 } from "./methods/window.ts";
+import { openComputerPrivacySettings, relaunchApp } from "./methods/computerUse.ts";
 import {
   previewAttach,
   previewClick,
@@ -209,6 +210,8 @@ export const installDesktopIpcHandlers = Effect.gen(function* () {
   yield* ipc.handle(setMenuActionsListening);
   yield* ipc.handle(showContextMenu);
   yield* ipc.handle(openExternal);
+  yield* ipc.handle(openComputerPrivacySettings);
+  yield* ipc.handle(relaunchApp);
 
   yield* ipc.handle(getUpdateState);
   yield* ipc.handle(setUpdateChannel);

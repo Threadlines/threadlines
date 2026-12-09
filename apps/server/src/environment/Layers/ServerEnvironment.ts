@@ -137,6 +137,7 @@ export const makeServerEnvironment = Effect.fn("makeServerEnvironment")(function
       childStartSelection: true,
       projectContext: true,
       devices: true,
+      computerControl: true,
       deviceNames: true,
       draftGoalSetup: true,
       pullRequestSwitchesByNumber: true,

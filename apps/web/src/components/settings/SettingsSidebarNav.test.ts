@@ -33,6 +33,7 @@ describe("SETTINGS_NAV_ITEMS", () => {
       "| Source Control",
       "Connections",
       "Devices",
+      "Computer & Chrome",
       "Keybindings",
     ]);
   });

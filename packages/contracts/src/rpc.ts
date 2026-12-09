@@ -228,6 +228,23 @@ import {
   PreviewTunnelWriteSchema,
 } from "./previewTunnel.ts";
 import {
+  ComputerControlError,
+  ComputerControlStatus,
+  ComputerDisconnectChromeInput,
+  ComputerDisconnectChromeResult,
+  ComputerGetStateInput,
+  ComputerPauseGrantInput,
+  ComputerRefreshApprovalTabsInput,
+  ComputerRefreshApprovalTabsResult,
+  ComputerRespondApprovalInput,
+  ComputerRespondApprovalResult,
+  ComputerStopAllInput,
+  ComputerStopAllResult,
+  ComputerStopGrantInput,
+  ComputerUpdateAppListInput,
+  ComputerUpdateAppListResult,
+} from "./computerUse.ts";
+import {
   DeviceActionInput,
   DeviceChannelCredit,
   DeviceChannelError,
@@ -900,6 +917,15 @@ export const WS_METHODS = {
   deviceChannelOpen: "device.channelOpen",
   deviceChannelSend: "device.channelSend",
   deviceChannelCredit: "device.channelCredit",
+  computerGetState: "computer.getState",
+  subscribeComputerState: "subscribeComputerState",
+  computerRespondApproval: "computer.respondApproval",
+  computerRefreshApprovalTabs: "computer.refreshApprovalTabs",
+  computerPauseGrant: "computer.pauseGrant",
+  computerStopGrant: "computer.stopGrant",
+  computerStopAll: "computer.stopAll",
+  computerUpdateAppList: "computer.updateAppList",
+  computerDisconnectChrome: "computer.disconnectChrome",
   subscribeVcsStatus: "subscribeVcsStatus",
   subscribeTerminalEvents: "subscribeTerminalEvents",
   subscribeServerConfig: "subscribeServerConfig",
@@ -3698,6 +3724,73 @@ export const WsDeviceRpcGroup = RpcGroup.make(
   WsDeviceChannelCreditRpc,
 );
 
+/** Native macOS computer-use and zero-extension real Chrome status, approvals, and stop controls. */
+export const WsComputerGetStateRpc = Rpc.make(WS_METHODS.computerGetState, {
+  payload: ComputerGetStateInput,
+  success: ComputerControlStatus,
+  error: ComputerControlError,
+});
+
+export const WsSubscribeComputerStateRpc = Rpc.make(WS_METHODS.subscribeComputerState, {
+  payload: Schema.Struct({}),
+  success: ComputerControlStatus,
+  stream: true,
+});
+
+export const WsComputerRespondApprovalRpc = Rpc.make(WS_METHODS.computerRespondApproval, {
+  payload: ComputerRespondApprovalInput,
+  success: ComputerRespondApprovalResult,
+  error: ComputerControlError,
+});
+
+export const WsComputerRefreshApprovalTabsRpc = Rpc.make(WS_METHODS.computerRefreshApprovalTabs, {
+  payload: ComputerRefreshApprovalTabsInput,
+  success: ComputerRefreshApprovalTabsResult,
+  error: ComputerControlError,
+});
+
+export const WsComputerPauseGrantRpc = Rpc.make(WS_METHODS.computerPauseGrant, {
+  payload: ComputerPauseGrantInput,
+  success: Schema.Struct({ grantId: Schema.String, paused: Schema.Boolean }),
+  error: ComputerControlError,
+});
+
+export const WsComputerStopGrantRpc = Rpc.make(WS_METHODS.computerStopGrant, {
+  payload: ComputerStopGrantInput,
+  success: Schema.Struct({ revoked: Schema.Boolean }),
+  error: ComputerControlError,
+});
+
+export const WsComputerStopAllRpc = Rpc.make(WS_METHODS.computerStopAll, {
+  payload: ComputerStopAllInput,
+  success: ComputerStopAllResult,
+  error: ComputerControlError,
+});
+
+export const WsComputerUpdateAppListRpc = Rpc.make(WS_METHODS.computerUpdateAppList, {
+  payload: ComputerUpdateAppListInput,
+  success: ComputerUpdateAppListResult,
+  error: ComputerControlError,
+});
+
+export const WsComputerDisconnectChromeRpc = Rpc.make(WS_METHODS.computerDisconnectChrome, {
+  payload: ComputerDisconnectChromeInput,
+  success: ComputerDisconnectChromeResult,
+  error: ComputerControlError,
+});
+
+export const WsComputerRpcGroup = RpcGroup.make(
+  WsComputerGetStateRpc,
+  WsSubscribeComputerStateRpc,
+  WsComputerRespondApprovalRpc,
+  WsComputerRefreshApprovalTabsRpc,
+  WsComputerPauseGrantRpc,
+  WsComputerStopGrantRpc,
+  WsComputerStopAllRpc,
+  WsComputerUpdateAppListRpc,
+  WsComputerDisconnectChromeRpc,
+);
+
 /**
  * Provider extensions (plugins, skills, MCP connections, marketplaces). A group
  * of its own, merged into WsRpcGroup, so WsCoreRpcGroup stays well below
@@ -3801,6 +3894,7 @@ export const WsRpcGroup = WsCoreRpcGroup.merge(
   WsMovesRpcGroup,
   WsThemeVsCodeRpcGroup,
   WsDeviceRpcGroup,
+  WsComputerRpcGroup,
   WsLinkedThreadsRpcGroup,
   WsSwarmRpcGroup,
   WsPullRequestsRpcGroup,

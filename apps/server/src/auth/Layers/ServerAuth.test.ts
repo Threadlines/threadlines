@@ -37,13 +37,14 @@ type ServerAuthRequest = Parameters<ServerAuthShape["authenticateHttpRequest"]>[
 
 const makeAuthRequest = (input?: {
   readonly sessionToken?: string;
+  readonly cookieName?: string;
   readonly headers?: Record<string, string>;
   readonly remoteAddress?: string | null;
 }): ServerAuthRequest =>
   ({
     cookies: input?.sessionToken
       ? {
-          threadlines_session: input.sessionToken,
+          [input.cookieName ?? "threadlines_session"]: input.sessionToken,
         }
       : {},
     headers: input?.headers ?? {},
@@ -238,8 +239,28 @@ it.layer(NodeServices.layer)("ServerAuthLive", (it) => {
 
       expect(sessionState.authenticated).toBe(true);
       expect(sessionState.auth.policy).toBe("desktop-managed-local");
+      expect(sessionState.subject).toBe("loopback-browser-dev");
       expect(session.role).toBe("owner");
       expect(session.subject).toBe("loopback-browser-dev");
+
+      // Exchanging the desktop bootstrap token upgrades the session to desktop-bootstrap.
+      const exchanged = yield* serverAuth.exchangeBootstrapCredential("desktop-bootstrap-token", {
+        deviceType: "desktop",
+        os: "macOS",
+        browser: "Electron",
+      });
+      const authedRequest = makeAuthRequest({
+        sessionToken: exchanged.sessionToken,
+        cookieName: sessionState.auth.sessionCookieName,
+        headers: {
+          host: "127.0.0.1:13773",
+          origin: "http://127.0.0.1:5733",
+        },
+        remoteAddress: "127.0.0.1",
+      });
+      const desktopState = yield* serverAuth.getSessionState(authedRequest);
+      expect(desktopState.authenticated).toBe(true);
+      expect(desktopState.subject).toBe("desktop-bootstrap");
     }).pipe(
       Effect.provide(
         makeServerAuthLayer({

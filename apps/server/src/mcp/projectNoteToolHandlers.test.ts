@@ -105,6 +105,7 @@ const caller = (thread: OrchestrationThread, side?: "ask"): McpInvocationScope =
   pages: true,
   commands: false,
   device: false,
+  computer: false,
   roomTools: new Set(roomToolsFor(side)),
   ...(side !== undefined ? { side: { sideTurnId: SideTurnId.make("side-1"), kind: side } } : {}),
 });

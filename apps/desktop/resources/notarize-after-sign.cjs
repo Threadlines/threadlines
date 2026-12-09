@@ -371,11 +371,128 @@ function verifyRestrictedEntitlements(appPath, options = {}) {
   console.log(`[threadlines-notary] ${appPath} starts with its restricted entitlements.`);
 }
 
+const BUNDLED_MAC_HELPER_REL_PATH = path.join(
+  "Contents",
+  "Resources",
+  "bin",
+  "threadlines-computer-use",
+);
+const HARDENED_RUNTIME_FLAG = /^CodeDirectory\b.*\bflags=0x[0-9a-f]+\([^)]*\bruntime\b/mu;
+const SECURE_TIMESTAMP_LINE = /^Timestamp=/mu;
+
+function verifyHelperCodeSignature(helperPath) {
+  const verify = spawnSync("codesign", ["--verify", "--strict", "--verbose=2", helperPath], {
+    encoding: "utf8",
+  });
+  if (verify.error) throw verify.error;
+  if (verify.status !== 0) {
+    const out = `${verify.stdout || ""}${verify.stderr || ""}`.trim();
+    throw new Error(
+      `Bundled macOS computer-use helper failed codesign verification (${helperPath}).${out ? `\n\n${out}` : ""}`,
+    );
+  }
+}
+
+function inspectHelperSliceSignature(helperPath, arch) {
+  const details = spawnSync("codesign", ["-dvv", "-a", arch, helperPath], { encoding: "utf8" });
+  if (details.error) throw details.error;
+  const output = `${details.stdout || ""}${details.stderr || ""}`.trim();
+  if (details.status !== 0) {
+    throw new Error(
+      `Could not read signature details for bundled macOS computer-use helper slice '${arch}' (${helperPath}).${output ? `\n\n${output}` : ""}`,
+    );
+  }
+  return output;
+}
+
+function readMachOArchs(binaryPath) {
+  return execFileSync("lipo", ["-archs", binaryPath], { encoding: "utf8" })
+    .trim()
+    .split(/\s+/u)
+    .filter((entry) => entry.length > 0);
+}
+
+function readAppExecutablePath(appPath) {
+  const executable = execFileSync(
+    "plutil",
+    [
+      "-extract",
+      "CFBundleExecutable",
+      "raw",
+      "-o",
+      "-",
+      path.join(appPath, "Contents", "Info.plist"),
+    ],
+    { encoding: "utf8" },
+  ).trim();
+  return path.join(appPath, "Contents", "MacOS", executable);
+}
+
+/**
+ * Verifies that `Contents/Resources/bin/threadlines-computer-use` is present,
+ * executable, covers every architecture of the app binary, passes strict
+ * verification across all slices, and carries Hardened Runtime and a secure
+ * timestamp on every Mach-O slice before notarization.
+ */
+function verifyBundledMacHelper(appPath, options = {}) {
+  const {
+    verifySignature = verifyHelperCodeSignature,
+    inspectSignature = inspectHelperSliceSignature,
+    readArchs = readMachOArchs,
+    resolveAppExecutable = readAppExecutablePath,
+  } = options;
+  const helperPath = path.join(appPath, BUNDLED_MAC_HELPER_REL_PATH);
+  if (!fs.existsSync(helperPath)) {
+    throw new Error(
+      `${appPath} is missing the bundled macOS computer-use helper at ${BUNDLED_MAC_HELPER_REL_PATH}.`,
+    );
+  }
+  try {
+    fs.accessSync(helperPath, fs.constants.X_OK);
+  } catch (error) {
+    throw new Error(`Bundled macOS computer-use helper at ${helperPath} is not executable.`, {
+      cause: error,
+    });
+  }
+
+  const appArchs = readArchs(resolveAppExecutable(appPath));
+  if (appArchs.length === 0) {
+    throw new Error(`Could not determine Mach-O architectures for ${appPath}.`);
+  }
+  const helperArchList = [...new Set(readArchs(helperPath))];
+  const helperArchs = new Set(helperArchList);
+  const missingArchs = appArchs.filter((arch) => !helperArchs.has(arch));
+  if (missingArchs.length > 0) {
+    throw new Error(
+      `Bundled macOS computer-use helper at ${helperPath} is missing architecture(s) [${missingArchs.join(", ")}] required by ${appPath} (helper has: ${helperArchList.join(", ") || "none"}).`,
+    );
+  }
+
+  verifySignature(helperPath);
+  for (const arch of helperArchList) {
+    const signatureOutput = inspectSignature(helperPath, arch);
+    if (!HARDENED_RUNTIME_FLAG.test(signatureOutput)) {
+      throw new Error(
+        `Bundled macOS computer-use helper slice '${arch}' at ${helperPath} is not signed with Hardened Runtime (required for Apple notarization).\n\n${signatureOutput}`,
+      );
+    }
+    if (!SECURE_TIMESTAMP_LINE.test(signatureOutput)) {
+      throw new Error(
+        `Bundled macOS computer-use helper slice '${arch}' at ${helperPath} is missing a secure timestamp (required for Apple notarization).\n\n${signatureOutput}`,
+      );
+    }
+  }
+  console.log(
+    `[threadlines-notary] Verified signed macOS computer-use helper (${helperArchList.join(" ")}) in ${appPath}.`,
+  );
+}
+
 module.exports = async function notarizeAfterSign(context) {
   if (process.platform !== "darwin") return;
 
   const appPath = findAppPath(context.appOutDir);
   verifyRestrictedEntitlements(appPath);
+  verifyBundledMacHelper(appPath);
   console.log(`[threadlines-notary] Preparing ${appPath} for notarization.`);
 
   const { tempDir, zipPath } = createNotarizationZip(appPath);
@@ -396,3 +513,4 @@ module.exports.runStaplerWithRetries = runStaplerWithRetries;
 module.exports.validateStapledTicket = validateStapledTicket;
 module.exports.isStaplerNetworkFailure = isStaplerNetworkFailure;
 module.exports.verifyRestrictedEntitlements = verifyRestrictedEntitlements;
+module.exports.verifyBundledMacHelper = verifyBundledMacHelper;

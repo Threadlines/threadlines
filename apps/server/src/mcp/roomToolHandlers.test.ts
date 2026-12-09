@@ -103,6 +103,7 @@ const mainCaller = (
   pages: true,
   commands: false,
   device: false,
+  computer: false,
   roomTools: new Set(tools),
 });
 

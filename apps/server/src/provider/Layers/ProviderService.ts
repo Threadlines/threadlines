@@ -279,6 +279,7 @@ interface PersistedStartTools {
   readonly artifacts: boolean;
   readonly commandRequests: boolean;
   readonly deviceTools: boolean;
+  readonly computerTools: boolean;
   readonly promptSuggestions: boolean;
 }
 
@@ -318,6 +319,7 @@ function toRuntimePayloadFromSession(
           artifacts: extra.startedWith.artifacts,
           commandRequests: extra.startedWith.commandRequests,
           deviceTools: extra.startedWith.deviceTools,
+          computerTools: extra.startedWith.computerTools,
           promptSuggestions: extra.startedWith.promptSuggestions,
         }
       : {}),
@@ -1433,6 +1435,9 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
             ...(readPersistedStartToolFlag(input.binding.runtimePayload, "deviceTools")
               ? { deviceTools: true }
               : {}),
+            ...(readPersistedStartToolFlag(input.binding.runtimePayload, "computerTools")
+              ? { computerTools: true }
+              : {}),
             ...(readPersistedStartFlagDisabled(input.binding.runtimePayload, "promptSuggestions")
               ? { promptSuggestions: false }
               : {}),
@@ -1867,6 +1872,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
             artifacts: input.artifacts === true,
             commandRequests: input.commandRequests === true,
             deviceTools: input.deviceTools === true,
+            computerTools: input.computerTools === true,
             promptSuggestions: input.promptSuggestions !== false,
           },
         });

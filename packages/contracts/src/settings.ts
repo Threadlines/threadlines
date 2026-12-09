@@ -1339,6 +1339,26 @@ export const ServerSettings = Schema.Struct({
    */
   agentDeviceAccess: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   /**
+   * Native macOS computer use: lets agents inspect and drive approved Mac apps
+   * through the local Threadlines desktop helper (docs/design/native-computer-use-and-chrome.md).
+   * Turning it off revokes active Mac app grants immediately. Default off.
+   */
+  enableComputerUse: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  /**
+   * Zero-extension real Chrome control via chrome://inspect/#remote-debugging
+   * and unified browser policy across native computer use. Turning it off
+   * revokes active Chrome tab grants and browser app grants immediately. Default off.
+   */
+  enableChromeControl: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  /** Non-browser, non-hard-blocked macOS bundle IDs always approved for agent control. */
+  computerAlwaysAllowedApps: Schema.Array(TrimmedNonEmptyString).pipe(
+    Schema.withDecodingDefault(Effect.succeed([])),
+  ),
+  /** Additional macOS bundle IDs explicitly blocked from agent control by the user. */
+  computerBlockedApps: Schema.Array(TrimmedNonEmptyString).pipe(
+    Schema.withDecodingDefault(Effect.succeed([])),
+  ),
+  /**
    * How many agents Claude aims for when it writes a workflow, for every
    * Claude account. Read when a Claude session starts and before each turn,
    * so a change applies from the next message without a restart.
@@ -1632,6 +1652,10 @@ export const ServerSettingsPatch = Schema.Struct({
   enableClaudeArtifacts: Schema.optionalKey(Schema.Boolean),
   enableDevices: Schema.optionalKey(Schema.Boolean),
   agentDeviceAccess: Schema.optionalKey(Schema.Boolean),
+  enableComputerUse: Schema.optionalKey(Schema.Boolean),
+  enableChromeControl: Schema.optionalKey(Schema.Boolean),
+  computerAlwaysAllowedApps: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString)),
+  computerBlockedApps: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString)),
   claudeWorkflowSize: Schema.optionalKey(ClaudeWorkflowSize),
   enableClaudeCodeMode: Schema.optionalKey(Schema.Boolean),
   claudeSuggestions: Schema.optionalKey(Schema.Boolean),

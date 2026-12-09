@@ -12,6 +12,7 @@ import {
   FileTextIcon,
   KeyboardIcon,
   MessagesSquareIcon,
+  MousePointerClickIcon,
   PaletteIcon,
   PlugIcon,
   Settings2Icon,
@@ -105,6 +106,11 @@ export const SETTINGS_NAV_ITEMS: ReadonlyArray<SettingsNavItem> = [
   settingsNavItem("settings.devices", {
     to: "/settings/devices",
     icon: TabletSmartphoneIcon,
+    group: "computer",
+  }),
+  settingsNavItem("settings.computer", {
+    to: "/settings/computer",
+    icon: MousePointerClickIcon,
     group: "computer",
   }),
   settingsNavItem("settings.keybindings", {

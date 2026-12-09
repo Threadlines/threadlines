@@ -1,0 +1,1182 @@
+/**
+ * Strictly loopback-bound desktop control bridge (`127.0.0.1:<ephemeralPort>`)
+ * owned by `apps/desktop` (Electron main process) and passed exclusively to the
+ * local `apps/server` process spawned via `DesktopBackendBootstrap`.
+ *
+ * Keeps macOS TCC attribution on `Threadlines.app`, serves computer-use and
+ * real Chrome calls even when the Threadlines window is closed or driven from
+ * a phone, and prevents Fleet host migration across linked computers.
+ */
+import crypto from "node:crypto";
+import http from "node:http";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import type * as Scope from "effect/Scope";
+import { powerMonitor } from "electron";
+
+import * as DesktopConfig from "../app/DesktopConfig.ts";
+import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
+import * as DesktopServerExposure from "../backend/DesktopServerExposure.ts";
+import * as ElectronGlobalShortcut from "../electron/ElectronGlobalShortcut.ts";
+import { type ChromeBrowserId } from "../liveChrome/chromeDiscovery.ts";
+import {
+  DesktopLiveChrome,
+  type DesktopLiveChromeOptions,
+} from "../liveChrome/DesktopLiveChrome.ts";
+import { buildExcludedThreadlinesOrigins } from "../liveChrome/urlSanitizer.ts";
+import * as DesktopWindow from "../window/DesktopWindow.ts";
+import {
+  ComputerGrantRegistry,
+  type ComputerCallerIdentity,
+  type ComputerControlFeatureFlags,
+  type ComputerGrantKind,
+  type ComputerOpOutcome,
+} from "./computerUsePolicy.ts";
+import {
+  DesktopOverlayCoordinator,
+  type OverlayHostHooks,
+  type OverlayUpdatePayload,
+} from "./DesktopOverlayCoordinator.ts";
+import { MacosComputerUseHelper, type MacosHelperOptions } from "./MacosComputerUseHelper.ts";
+
+const MAX_BODY_BYTES = 4 * 1024 * 1024;
+const LEASE_SWEEP_INTERVAL_MS = 5_000;
+const ADVERTISED_ORIGINS_CACHE_TTL_MS = 15_000;
+const VALID_CHROME_BROWSER_IDS = new Set<string>([
+  "chrome",
+  "chrome-beta",
+  "chrome-canary",
+  "brave",
+  "edge",
+  "custom",
+]);
+
+export interface DesktopControlEndpointInfo {
+  readonly url: string;
+  readonly token: string;
+  readonly port: number;
+}
+
+export interface DesktopControlRuntimeOptions {
+  readonly token?: string | undefined;
+  readonly initialFlags?: ComputerControlFeatureFlags | undefined;
+  readonly leaseMs?: number | undefined;
+  readonly helperOptions?: Omit<MacosHelperOptions, "hasActiveGrants" | "onPillEvent"> | undefined;
+  readonly overlayHooks?: OverlayHostHooks | undefined;
+  readonly liveChromeOptions?:
+    | (Omit<DesktopLiveChromeOptions, "registry" | "overlay" | "excludedOrigins"> & {
+        readonly excludedOrigins?: ReadonlySet<string> | undefined;
+      })
+    | undefined;
+}
+
+/** What agents control right now, for the menu bar Stop item. */
+export interface ActiveComputerControl {
+  readonly apps: number;
+  readonly browserTabs: number;
+}
+
+export const NO_ACTIVE_COMPUTER_CONTROL: ActiveComputerControl = { apps: 0, browserTabs: 0 };
+
+export type ActiveComputerControlListener = (control: ActiveComputerControl) => void;
+
+function timingSafeBearerMatch(headerValue: string | undefined, expectedToken: string): boolean {
+  if (!headerValue || !headerValue.startsWith("Bearer ")) return false;
+  const provided = Buffer.from(headerValue.slice("Bearer ".length).trim(), "utf8");
+  const expected = Buffer.from(expectedToken, "utf8");
+  if (provided.byteLength !== expected.byteLength) return false;
+  return crypto.timingSafeEqual(provided, expected);
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function parseCallerIdentity(raw: unknown): ComputerCallerIdentity | null {
+  if (!isPlainObject(raw)) return null;
+  if (
+    typeof raw.desktopLaunchId !== "string" ||
+    raw.desktopLaunchId.trim() === "" ||
+    typeof raw.sessionKey !== "string" ||
+    raw.sessionKey.trim() === "" ||
+    typeof raw.sessionGeneration !== "number" ||
+    !Number.isInteger(raw.sessionGeneration) ||
+    typeof raw.threadId !== "string" ||
+    raw.threadId.trim() === "" ||
+    (raw.participantId !== null && typeof raw.participantId !== "string") ||
+    typeof raw.agentId !== "string" ||
+    raw.agentId.trim() === ""
+  ) {
+    return null;
+  }
+  return {
+    desktopLaunchId: raw.desktopLaunchId,
+    sessionKey: raw.sessionKey,
+    sessionGeneration: raw.sessionGeneration,
+    threadId: raw.threadId,
+    participantId: raw.participantId,
+    agentId: raw.agentId,
+  };
+}
+
+/**
+ * Runtime object owning the loopback HTTP server, grant registry, Swift helper,
+ * and overlay coordinator. Usable directly in unit/integration tests and
+ * wrapped as an Effect service (`DesktopControlServer`) inside `apps/desktop`.
+ */
+export class DesktopControlRuntime {
+  readonly token: string;
+  readonly registry: ComputerGrantRegistry;
+  readonly helper: MacosComputerUseHelper;
+  readonly overlay: DesktopOverlayCoordinator;
+  readonly liveChrome: DesktopLiveChrome;
+
+  private readonly server: http.Server;
+  private readonly activeControlListeners = new Set<ActiveComputerControlListener>();
+  private activeControl: ActiveComputerControl = NO_ACTIVE_COMPUTER_CONTROL;
+  private activeControlPublishQueued = false;
+  private port = 0;
+  private sweepTimer: ReturnType<typeof setInterval> | null = null;
+  private closed = false;
+
+  constructor(options: DesktopControlRuntimeOptions = {}) {
+    this.token = options.token ?? crypto.randomBytes(24).toString("hex");
+    let coordinator: DesktopOverlayCoordinator | null = null;
+    let liveChrome: DesktopLiveChrome | null = null;
+
+    this.registry = new ComputerGrantRegistry({
+      ...(options.initialFlags !== undefined ? { initialFlags: options.initialFlags } : {}),
+      ...(options.leaseMs !== undefined ? { leaseMs: options.leaseMs } : {}),
+      callbacks: {
+        onActiveGrantsChanged(activeCount) {
+          coordinator?.onActiveGrantsChanged(activeCount);
+        },
+        onGrantRevoked(grant) {
+          if (grant.kind === "chrome_tab") {
+            void liveChrome?.handleGrantRevoked(grant.grantId);
+          }
+          coordinator?.onGrantRevoked(grant.grantId);
+        },
+        onGrantPausedChanged(grant) {
+          if (grant.kind === "chrome_tab") {
+            liveChrome?.handleGrantPausedChanged(grant);
+          }
+          if (grant.status === "active") {
+            void coordinator?.showGrantOnPill(
+              grant,
+              "Resumed",
+              grant.kind === "chrome_tab" ? "Background tab" : "Background",
+            );
+          }
+        },
+        onAbortInFlightNeeded() {
+          void helper.abortInFlight();
+        },
+      },
+    });
+
+    const helper = new MacosComputerUseHelper({
+      ...options.helperOptions,
+      hasActiveGrants: () => this.registry.listActiveGrants().length > 0,
+      onPillEvent: (event) => {
+        coordinator?.handlePillEvent(event);
+      },
+    });
+    this.helper = helper;
+
+    const overlayHooks = options.overlayHooks;
+    coordinator = new DesktopOverlayCoordinator({
+      registry: this.registry,
+      helper: this.helper,
+      hooks: {
+        ...overlayHooks,
+        onActiveGrantCountChanged: (activeCount) => {
+          overlayHooks?.onActiveGrantCountChanged?.(activeCount);
+          this.queueActiveControlPublish();
+        },
+        onTransportTeardown: async (reason) => {
+          await overlayHooks?.onTransportTeardown?.(reason);
+          await liveChrome?.closeAll(reason);
+        },
+      },
+    });
+    this.overlay = coordinator;
+
+    const baseExcluded = options.liveChromeOptions?.excludedOrigins ?? new Set<string>();
+    const externalResolver = options.liveChromeOptions?.resolveExcludedOrigins;
+    liveChrome = new DesktopLiveChrome({
+      ...options.liveChromeOptions,
+      registry: this.registry,
+      overlay: this.overlay,
+      excludedOrigins: baseExcluded,
+      resolveExcludedOrigins: async () => {
+        const merged = new Set<string>(baseExcluded);
+        if (this.port > 0) {
+          for (const origin of buildExcludedThreadlinesOrigins({ localServerPorts: [this.port] })) {
+            merged.add(origin);
+          }
+        }
+        if (externalResolver !== undefined) {
+          const extra = await externalResolver();
+          for (const origin of extra) {
+            merged.add(origin);
+          }
+        }
+        return merged;
+      },
+    });
+    this.liveChrome = liveChrome;
+
+    this.server = http.createServer((req, res) => {
+      void this.handleHttpRequest(req, res);
+    });
+  }
+
+  async start(): Promise<DesktopControlEndpointInfo> {
+    await new Promise<void>((resolve, reject) => {
+      const onError = (err: Error) => {
+        this.server.off("listening", onListening);
+        reject(err);
+      };
+      const onListening = () => {
+        this.server.off("error", onError);
+        const addr = this.server.address();
+        if (addr === null || typeof addr === "string") {
+          reject(new Error("DesktopControlServer bound an unexpected address."));
+          return;
+        }
+        this.port = addr.port;
+        resolve();
+      };
+      this.server.once("error", onError);
+      this.server.once("listening", onListening);
+      // Strictly loopback: never expose on non-loopback interfaces.
+      this.server.listen(0, "127.0.0.1");
+    });
+
+    this.sweepTimer = setInterval(() => {
+      this.registry.sweepExpiredLeases();
+    }, LEASE_SWEEP_INTERVAL_MS);
+    this.sweepTimer.unref?.();
+
+    return this.endpointInfo();
+  }
+
+  /** The current active control, as last published to listeners. */
+  currentActiveControl(): ActiveComputerControl {
+    return this.activeControl;
+  }
+
+  /**
+   * Calls the listener now and whenever the number of controlled apps or
+   * browser tabs changes. Returns the unsubscribe.
+   */
+  subscribeActiveControl(listener: ActiveComputerControlListener): () => void {
+    this.activeControlListeners.add(listener);
+    listener(this.activeControl);
+    return () => {
+      this.activeControlListeners.delete(listener);
+    };
+  }
+
+  /**
+   * The registry reports a change from inside its own revoke and sweep calls,
+   * so the breakdown is read once those return, and a burst of changes (Stop
+   * all revoking several grants) reaches listeners once.
+   */
+  private queueActiveControlPublish(): void {
+    if (this.activeControlPublishQueued) return;
+    this.activeControlPublishQueued = true;
+    queueMicrotask(() => {
+      this.activeControlPublishQueued = false;
+      let apps = 0;
+      let browserTabs = 0;
+      for (const grant of this.registry.listActiveGrants()) {
+        if (grant.kind === "chrome_tab") browserTabs += 1;
+        else apps += 1;
+      }
+      if (apps === this.activeControl.apps && browserTabs === this.activeControl.browserTabs) {
+        return;
+      }
+      this.activeControl = { apps, browserTabs };
+      for (const listener of this.activeControlListeners) {
+        listener(this.activeControl);
+      }
+    });
+  }
+
+  endpointInfo(): DesktopControlEndpointInfo {
+    return {
+      url: `http://127.0.0.1:${this.port}`,
+      token: this.token,
+      port: this.port,
+    };
+  }
+
+  /** Called by DesktopBackendManager whenever the spawned local backend exits or restarts. */
+  async onBackendExited(): Promise<void> {
+    await this.overlay.stopAll("BACKEND_EXITED");
+    await this.liveChrome.closeAll();
+  }
+
+  async close(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+    if (this.sweepTimer !== null) {
+      clearInterval(this.sweepTimer);
+      this.sweepTimer = null;
+    }
+    await this.liveChrome.closeAll();
+    await this.overlay.dispose();
+    this.server.closeAllConnections();
+    await new Promise<void>((resolve) => this.server.close(() => resolve()));
+  }
+
+  private async handleHttpRequest(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+  ): Promise<void> {
+    if (!timingSafeBearerMatch(req.headers.authorization, this.token)) {
+      this.sendJson(res, 401, {
+        ok: false,
+        error: {
+          code: "UNAUTHORIZED",
+          message: "Desktop control bearer token required.",
+          retryable: false,
+        },
+      });
+      return;
+    }
+
+    const url = req.url?.split("?")[0] ?? "/";
+
+    if (req.method === "GET" && url === "/v1/grants") {
+      this.sendJson(res, 200, {
+        ok: true,
+        result: {
+          flags: this.registry.getFeatureFlags(),
+          grants: this.registry.listActiveGrants(),
+        },
+      });
+      return;
+    }
+
+    if (req.method !== "POST") {
+      this.sendJson(res, 405, {
+        ok: false,
+        error: { code: "METHOD_NOT_ALLOWED", message: "Use POST.", retryable: false },
+      });
+      return;
+    }
+
+    let body: Record<string, unknown>;
+    try {
+      body = await this.readJsonBody(req);
+    } catch (err) {
+      this.sendJson(res, 400, {
+        ok: false,
+        error: {
+          code: "INVALID_REQUEST",
+          message: err instanceof Error ? err.message : "Malformed JSON body.",
+          retryable: false,
+        },
+      });
+      return;
+    }
+
+    const requestAbort = new AbortController();
+    const onClose = () => {
+      if (!res.writableEnded) {
+        requestAbort.abort();
+      }
+    };
+    res.once("close", onClose);
+    try {
+      const outcome = await this.dispatchPost(url, body, requestAbort.signal);
+      if (!res.writableEnded) {
+        this.sendJson(res, outcome.ok ? 200 : 400, outcome);
+      }
+    } finally {
+      res.off("close", onClose);
+    }
+  }
+
+  private async dispatchPost(
+    route: string,
+    body: Record<string, unknown>,
+    requestSignal: AbortSignal,
+  ): Promise<ComputerOpOutcome> {
+    if (route === "/v1/probe") {
+      return this.helper.call("probe", undefined, 10_000);
+    }
+
+    if (route === "/v1/settings/sync") {
+      const current = this.registry.getFeatureFlags();
+      const enableComputerUse =
+        typeof body.enableComputerUse === "boolean"
+          ? body.enableComputerUse
+          : current.enableComputerUse;
+      const enableChromeControl =
+        typeof body.enableChromeControl === "boolean"
+          ? body.enableChromeControl
+          : current.enableChromeControl;
+      this.registry.setFeatureFlags({ enableComputerUse, enableChromeControl });
+      // Ensure idle or pending Chrome CDP sockets close immediately when Chrome control flips off.
+      if (!enableChromeControl) {
+        await this.liveChrome.closeAll("CHROME_CONTROL_DISABLED");
+      }
+      return { ok: true, result: this.registry.getFeatureFlags() };
+    }
+
+    if (route === "/v1/grants/register") {
+      const caller = parseCallerIdentity(body.caller);
+      const kind =
+        body.kind === "app" || body.kind === "chrome_tab" ? (body.kind as ComputerGrantKind) : null;
+      if (caller === null || kind === null) {
+        return {
+          ok: false,
+          error: {
+            code: "INVALID_REQUEST",
+            message: "register requires valid caller identity and grant kind.",
+            retryable: false,
+          },
+        };
+      }
+      const res = this.registry.registerGrant({
+        kind,
+        caller,
+        agentLabel:
+          typeof body.agentLabel === "string" && body.agentLabel.trim()
+            ? body.agentLabel.trim()
+            : "Agent",
+        targetLabel:
+          typeof body.targetLabel === "string" && body.targetLabel.trim()
+            ? body.targetLabel.trim()
+            : "App",
+        bundleId: typeof body.bundleId === "string" ? body.bundleId : undefined,
+        chromeTargetId: typeof body.chromeTargetId === "string" ? body.chromeTargetId : undefined,
+        approvedOrigin: typeof body.approvedOrigin === "string" ? body.approvedOrigin : undefined,
+        allowWholeWindowBrowser: body.allowWholeWindowBrowser === true,
+        leaseMs: typeof body.leaseMs === "number" ? body.leaseMs : undefined,
+      });
+      if (!res.ok) return res;
+      void this.overlay.showGrantOnPill(res.grant);
+      return { ok: true, result: res.grant };
+    }
+
+    if (route === "/v1/grants/renew") {
+      const caller = parseCallerIdentity(body.caller);
+      if (caller === null || typeof body.grantId !== "string") {
+        return {
+          ok: false,
+          error: {
+            code: "INVALID_REQUEST",
+            message: "renew requires grantId and caller.",
+            retryable: false,
+          },
+        };
+      }
+      const res = this.registry.renewLease(
+        body.grantId,
+        caller,
+        typeof body.leaseMs === "number" ? body.leaseMs : undefined,
+      );
+      return res.ok ? { ok: true, result: { expiresAtMs: res.expiresAtMs } } : res;
+    }
+
+    if (route === "/v1/grants/revoke") {
+      if (typeof body.grantId !== "string") {
+        return {
+          ok: false,
+          error: { code: "INVALID_REQUEST", message: "revoke requires grantId.", retryable: false },
+        };
+      }
+      const revoked = this.registry.revokeGrant(
+        body.grantId,
+        typeof body.reason === "string" ? body.reason : "REVOKED",
+      );
+      return { ok: true, result: { revoked } };
+    }
+
+    if (route === "/v1/grants/revoke-session") {
+      if (typeof body.sessionKey !== "string" || typeof body.sessionGeneration !== "number") {
+        return {
+          ok: false,
+          error: {
+            code: "INVALID_REQUEST",
+            message: "revoke-session requires sessionKey and sessionGeneration.",
+            retryable: false,
+          },
+        };
+      }
+      const revokedCount = this.registry.revokeSession(
+        body.sessionKey,
+        body.sessionGeneration,
+        typeof body.reason === "string" ? body.reason : "SESSION_STOPPED",
+      );
+      return { ok: true, result: { revokedCount } };
+    }
+
+    if (route === "/v1/grants/stop-all") {
+      const revokedCount = await this.overlay.stopAll(
+        typeof body.reason === "string" ? body.reason : "USER_STOPPED",
+      );
+      return { ok: true, result: { revokedCount } };
+    }
+
+    if (route === "/v1/grants/pause") {
+      if (typeof body.grantId !== "string" || typeof body.paused !== "boolean") {
+        return {
+          ok: false,
+          error: {
+            code: "INVALID_REQUEST",
+            message: "pause requires grantId and boolean paused.",
+            retryable: false,
+          },
+        };
+      }
+      const updated = this.registry.setPaused(body.grantId, body.paused);
+      if (!updated) {
+        return {
+          ok: false,
+          error: {
+            code: "GRANT_NOT_FOUND",
+            message: "No active grant matches grantId.",
+            retryable: false,
+          },
+        };
+      }
+      return { ok: true, result: { grantId: body.grantId, paused: body.paused } };
+    }
+
+    if (route === "/v1/chrome/probe") {
+      return {
+        ok: true,
+        result: {
+          browsers: this.liveChrome.probeBrowsers(),
+          connectedBrowsers: this.liveChrome.connectedBrowsers(),
+        },
+      };
+    }
+
+    if (route === "/v1/chrome/disconnect") {
+      const browserId =
+        typeof body.browserId === "string" && VALID_CHROME_BROWSER_IDS.has(body.browserId)
+          ? (body.browserId as ChromeBrowserId)
+          : undefined;
+      if (body.browserId !== undefined && browserId === undefined) {
+        return {
+          ok: false,
+          error: { code: "INVALID_REQUEST", message: "Invalid browserId.", retryable: false },
+        };
+      }
+      const disconnectedCount = await this.liveChrome.disconnectBrowser({
+        browserId,
+        idleOnly: body.idleOnly === true,
+        reason: typeof body.reason === "string" ? body.reason : "USER_DISCONNECTED",
+      });
+      return {
+        ok: true,
+        result: {
+          disconnectedCount,
+          connectedBrowsers: this.liveChrome.connectedBrowsers(),
+        },
+      };
+    }
+
+    if (route === "/v1/chrome/tabs") {
+      const browserId =
+        typeof body.browserId === "string" && VALID_CHROME_BROWSER_IDS.has(body.browserId)
+          ? (body.browserId as ChromeBrowserId)
+          : undefined;
+      if (body.browserId !== undefined && browserId === undefined) {
+        return {
+          ok: false,
+          error: { code: "INVALID_REQUEST", message: "Invalid browserId.", retryable: false },
+        };
+      }
+      const listed = await this.liveChrome.listEligibleTabs({
+        browserId,
+        connectedOnly: body.connectedOnly === true,
+        signal: requestSignal,
+      });
+      if (!listed.ok) return listed;
+      return {
+        ok: true,
+        result: {
+          ...listed.result,
+          connectedBrowsers: this.liveChrome.connectedBrowsers(),
+        },
+      };
+    }
+
+    if (route === "/v1/chrome/attach") {
+      const caller = parseCallerIdentity(body.caller);
+      const browserId =
+        typeof body.browserId === "string" && VALID_CHROME_BROWSER_IDS.has(body.browserId)
+          ? (body.browserId as ChromeBrowserId)
+          : null;
+      const targetId = typeof body.targetId === "string" ? body.targetId.trim() : "";
+      const expectedOrigin =
+        typeof body.expectedOrigin === "string" ? body.expectedOrigin.trim() : "";
+      if (
+        caller === null ||
+        browserId === null ||
+        targetId.length === 0 ||
+        expectedOrigin.length === 0
+      ) {
+        return {
+          ok: false,
+          error: {
+            code: "INVALID_REQUEST",
+            message:
+              "chrome/attach requires caller, valid browserId, targetId, and expectedOrigin.",
+            retryable: false,
+          },
+        };
+      }
+      const attached = await this.liveChrome.attachApprovedTab({
+        browserId,
+        targetId,
+        expectedOrigin,
+        caller,
+        agentLabel:
+          typeof body.agentLabel === "string" && body.agentLabel.trim()
+            ? body.agentLabel.trim()
+            : "Agent",
+        leaseMs: typeof body.leaseMs === "number" ? body.leaseMs : undefined,
+        signal: requestSignal,
+      });
+      if (!attached.ok) return attached;
+      return {
+        ok: true,
+        result: {
+          ...attached.result,
+          connectedBrowsers: this.liveChrome.connectedBrowsers(),
+        },
+      };
+    }
+
+    if (route === "/v1/chrome/prepare-open") {
+      const url = typeof body.url === "string" ? body.url.trim() : "";
+      if (url.length === 0) {
+        return {
+          ok: false,
+          error: {
+            code: "INVALID_REQUEST",
+            message: "chrome/prepare-open requires a url.",
+            retryable: false,
+          },
+        };
+      }
+      const browserId =
+        typeof body.browserId === "string" && VALID_CHROME_BROWSER_IDS.has(body.browserId)
+          ? (body.browserId as ChromeBrowserId)
+          : undefined;
+      if (body.browserId !== undefined && browserId === undefined) {
+        return {
+          ok: false,
+          error: { code: "INVALID_REQUEST", message: "Invalid browserId.", retryable: false },
+        };
+      }
+      const blockedBrowserIds = Array.isArray(body.blockedBrowserIds)
+        ? body.blockedBrowserIds.filter(
+            (id): id is ChromeBrowserId =>
+              typeof id === "string" && VALID_CHROME_BROWSER_IDS.has(id),
+          )
+        : undefined;
+      const prepared = await this.liveChrome.prepareOpenTab({
+        url,
+        browserId,
+        blockedBrowserIds,
+        connect: body.connect === true,
+        signal: requestSignal,
+      });
+      if (!prepared.ok) return prepared;
+      return {
+        ok: true,
+        result: {
+          ...prepared.result,
+          connectedBrowsers: this.liveChrome.connectedBrowsers(),
+        },
+      };
+    }
+
+    if (route === "/v1/chrome/open-tab") {
+      const caller = parseCallerIdentity(body.caller);
+      const browserId =
+        typeof body.browserId === "string" && VALID_CHROME_BROWSER_IDS.has(body.browserId)
+          ? (body.browserId as ChromeBrowserId)
+          : null;
+      const url = typeof body.url === "string" ? body.url.trim() : "";
+      const expectedOrigin =
+        typeof body.expectedOrigin === "string" ? body.expectedOrigin.trim() : "";
+      if (
+        caller === null ||
+        browserId === null ||
+        url.length === 0 ||
+        expectedOrigin.length === 0
+      ) {
+        return {
+          ok: false,
+          error: {
+            code: "INVALID_REQUEST",
+            message: "chrome/open-tab requires caller, valid browserId, url, and expectedOrigin.",
+            retryable: false,
+          },
+        };
+      }
+      const opened = await this.liveChrome.openApprovedTab({
+        browserId,
+        url,
+        expectedOrigin,
+        caller,
+        agentLabel:
+          typeof body.agentLabel === "string" && body.agentLabel.trim()
+            ? body.agentLabel.trim()
+            : "Agent",
+        leaseMs: typeof body.leaseMs === "number" ? body.leaseMs : undefined,
+        signal: requestSignal,
+      });
+      if (!opened.ok) return opened;
+      return {
+        ok: true,
+        result: {
+          ...opened.result,
+          connectedBrowsers: this.liveChrome.connectedBrowsers(),
+        },
+      };
+    }
+
+    if (route === "/v1/chrome/op") {
+      const caller = parseCallerIdentity(body.caller);
+      const grantId = typeof body.grantId === "string" ? body.grantId : "";
+      if (caller === null || grantId === "" || body.op === undefined) {
+        return {
+          ok: false,
+          error: {
+            code: "INVALID_REQUEST",
+            message: "chrome/op requires grantId, caller, and op.",
+            retryable: false,
+          },
+        };
+      }
+      const opOutcome = await this.liveChrome.invokeTabOperation({ grantId, caller, op: body.op });
+      if (
+        opOutcome.ok &&
+        isPlainObject(body.op) &&
+        body.op.op === "release" &&
+        isPlainObject(opOutcome.result)
+      ) {
+        return {
+          ok: true,
+          result: {
+            ...opOutcome.result,
+            connectedBrowsers: this.liveChrome.connectedBrowsers(),
+          },
+        };
+      }
+      return opOutcome;
+    }
+
+    if (route === "/v1/overlay/update") {
+      if (
+        typeof body.agentLabel !== "string" ||
+        typeof body.targetLabel !== "string" ||
+        typeof body.modeLabel !== "string"
+      ) {
+        return {
+          ok: false,
+          error: {
+            code: "INVALID_REQUEST",
+            message: "overlay/update requires agentLabel, targetLabel, and modeLabel.",
+            retryable: false,
+          },
+        };
+      }
+      await this.overlay.updateOverlay(body as unknown as OverlayUpdatePayload);
+      return { ok: true, result: {} };
+    }
+
+    if (route === "/v1/overlay/thread-idle") {
+      const threadId = typeof body.threadId === "string" ? body.threadId.trim() : "";
+      if (threadId.length === 0) {
+        return {
+          ok: false,
+          error: {
+            code: "INVALID_REQUEST",
+            message: "overlay/thread-idle requires threadId.",
+            retryable: false,
+          },
+        };
+      }
+      await Promise.all([
+        this.overlay.hideOverlayForIdleThread(threadId),
+        this.liveChrome.clearTabHighlightsForThread(threadId),
+      ]);
+      return { ok: true, result: { hidden: true } };
+    }
+
+    if (route === "/v1/computer/apps") {
+      if (!this.registry.getFeatureFlags().enableComputerUse) {
+        return {
+          ok: false,
+          error: {
+            code: "COMPUTER_USE_DISABLED",
+            message: "Mac app control is turned off in Settings -> Computer & Chrome.",
+            retryable: false,
+          },
+        };
+      }
+      const caller = parseCallerIdentity(body.caller);
+      if (caller === null) {
+        return {
+          ok: false,
+          error: {
+            code: "INVALID_REQUEST",
+            message: "computer/apps requires caller.",
+            retryable: false,
+          },
+        };
+      }
+      const approvedBundleIds = [...this.registry.approvedBundleIdsForCaller(caller)];
+      return this.helper.call("apps", {
+        approvedBundleIds,
+        ...(typeof body.includeHidden === "boolean" ? { includeHidden: body.includeHidden } : {}),
+      });
+    }
+
+    if (route === "/v1/computer/snapshot" || route === "/v1/computer/screenshot") {
+      const caller = parseCallerIdentity(body.caller);
+      const grantId = typeof body.grantId === "string" ? body.grantId : "";
+      const params = isPlainObject(body.params) ? body.params : null;
+      if (caller === null || grantId === "" || params === null) {
+        return {
+          ok: false,
+          error: {
+            code: "INVALID_REQUEST",
+            message: "Requires grantId, caller, and params.",
+            retryable: false,
+          },
+        };
+      }
+      const expectedBundleId = typeof params.bundleId === "string" ? params.bundleId : undefined;
+      const auth = this.registry.authorizeCall({
+        grantId,
+        caller,
+        expectedKind: "app",
+        expectedBundleId,
+      });
+      if (!auth.ok) return auth;
+      const method = route.endsWith("snapshot") ? "snapshot" : "screenshot";
+      return this.helper.call(method, {
+        ...params,
+        // Always bind the helper call to the grant's approved bundleId so Swift verifies live PID identity.
+        bundleId: auth.grant.bundleId,
+      });
+    }
+
+    if (route === "/v1/computer/action") {
+      const caller = parseCallerIdentity(body.caller);
+      const grantId = typeof body.grantId === "string" ? body.grantId : "";
+      const action = typeof body.action === "string" ? body.action : "";
+      const params = isPlainObject(body.params) ? body.params : null;
+      const allowedActions = new Set(["click", "type", "press", "drag", "scroll", "app"]);
+      if (caller === null || grantId === "" || !allowedActions.has(action) || params === null) {
+        return {
+          ok: false,
+          error: {
+            code: "INVALID_REQUEST",
+            message: "computer/action requires grantId, caller, valid action, and params.",
+            retryable: false,
+          },
+        };
+      }
+      const expectedBundleId = typeof params.bundleId === "string" ? params.bundleId : undefined;
+      const hasNonEmptyRef = typeof params.ref === "string" && params.ref.trim().length > 0;
+      const tryBackgroundFirst =
+        (action === "click" && hasNonEmptyRef && params.doubleClick !== true) ||
+        (action === "type" && hasNonEmptyRef);
+      const isForeground =
+        action === "press" ||
+        action === "drag" ||
+        action === "scroll" ||
+        (action === "click" && !tryBackgroundFirst) ||
+        (action === "type" && !tryBackgroundFirst) ||
+        (action === "app" && (params.action === "focus" || params.action === "launch"));
+      const targetWindowId =
+        typeof params.windowId === "number" && Number.isInteger(params.windowId)
+          ? params.windowId
+          : undefined;
+
+      return this.registry.runSerializedMutation({
+        grantId,
+        caller,
+        expectedKind: "app",
+        expectedBundleId,
+        isForeground,
+        execute: async (grant) => {
+          const actionLabel =
+            typeof params.actionLabel === "string" ? params.actionLabel : `Running ${action}`;
+          const boundParams = {
+            ...params,
+            bundleId: grant.bundleId,
+            agentLabel: grant.agentLabel,
+          };
+
+          if (tryBackgroundFirst) {
+            void this.overlay.showGrantOnPill(grant, actionLabel, "Background", targetWindowId);
+            const bgRes = await this.helper.call(action, {
+              ...boundParams,
+              allowForegroundFallback: false,
+            });
+            if (
+              bgRes.ok ||
+              (bgRes.error.code !== "NEEDS_FOREGROUND" &&
+                bgRes.error.code !== "NEEDS_FOREGROUND_SUBMIT_ONLY")
+            ) {
+              return bgRes;
+            }
+            const submitOnly = bgRes.error.code === "NEEDS_FOREGROUND_SUBMIT_ONLY";
+            // Escalate safely through the single desktop-wide foreground input lock.
+            const acquired = await this.registry.foregroundMutex.acquire(grant.grantId);
+            if (!acquired) {
+              const current = this.registry.getGrant(grant.grantId);
+              return {
+                ok: false,
+                error: {
+                  code: current?.status === "paused" ? "GRANT_PAUSED" : "GRANT_REVOKED",
+                  message: "Action cancelled while waiting for foreground input.",
+                  retryable: false,
+                },
+              };
+            }
+            try {
+              const postLockAuth = this.registry.authorizeCall({
+                grantId: grant.grantId,
+                caller,
+                expectedKind: "app",
+                expectedBundleId,
+              });
+              if (!postLockAuth.ok) return postLockAuth;
+              void this.overlay.showGrantOnPill(grant, actionLabel, "Foreground", targetWindowId);
+              if (submitOnly) {
+                // Text was already inserted via AX; dispatch Return ONLY so text is never duplicated.
+                return await this.helper.call("press", {
+                  pid: params.pid,
+                  windowId: params.windowId,
+                  bundleId: grant.bundleId,
+                  key: "Enter",
+                  modifiers: [],
+                  agentLabel: grant.agentLabel,
+                  actionLabel,
+                });
+              }
+              return await this.helper.call(action, {
+                ...boundParams,
+                allowForegroundFallback: true,
+              });
+            } finally {
+              this.registry.foregroundMutex.release(grant.grantId);
+            }
+          }
+
+          const modeLabel = isForeground ? "Foreground" : "Background";
+          void this.overlay.showGrantOnPill(grant, actionLabel, modeLabel, targetWindowId);
+          return this.helper.call(action, {
+            ...boundParams,
+            ...(action === "click" || action === "type" ? { allowForegroundFallback: true } : {}),
+          });
+        },
+      });
+    }
+
+    return {
+      ok: false,
+      error: { code: "NOT_FOUND", message: `Unknown route '${route}'.`, retryable: false },
+    };
+  }
+
+  private readJsonBody(req: http.IncomingMessage): Promise<Record<string, unknown>> {
+    return new Promise((resolve, reject) => {
+      const chunks: Buffer[] = [];
+      let total = 0;
+      req.on("data", (chunk: Buffer) => {
+        total += chunk.byteLength;
+        if (total > MAX_BODY_BYTES) {
+          req.destroy();
+          reject(new Error("Request body exceeds limit."));
+          return;
+        }
+        chunks.push(chunk);
+      });
+      req.on("end", () => {
+        const raw = Buffer.concat(chunks).toString("utf8").trim();
+        if (raw.length === 0) {
+          resolve({});
+          return;
+        }
+        try {
+          const parsed: unknown = JSON.parse(raw);
+          if (!isPlainObject(parsed)) {
+            reject(new Error("Request body must be a JSON object."));
+            return;
+          }
+          resolve(parsed);
+        } catch {
+          reject(new Error("Request body is not valid JSON."));
+        }
+      });
+      req.on("error", reject);
+    });
+  }
+
+  private sendJson(res: http.ServerResponse, status: number, payload: unknown): void {
+    const body = JSON.stringify(payload);
+    res.writeHead(status, {
+      "content-type": "application/json; charset=utf-8",
+      "cache-control": "no-store",
+    });
+    res.end(body);
+  }
+}
+
+export interface DesktopControlServerShape {
+  readonly endpoint: Effect.Effect<DesktopControlEndpointInfo>;
+  readonly onBackendExited: Effect.Effect<void>;
+  readonly stopAll: (reason: string) => Effect.Effect<number>;
+  /**
+   * Calls the listener with the current apps and browser tabs under agent
+   * control, then on every change, until the scope closes.
+   */
+  readonly subscribeActiveControl: (
+    listener: ActiveComputerControlListener,
+  ) => Effect.Effect<void, never, Scope.Scope>;
+}
+
+export class DesktopControlServer extends Context.Service<
+  DesktopControlServer,
+  DesktopControlServerShape
+>()("threadlines/desktop/ControlServer") {}
+
+export const layer = Layer.effect(
+  DesktopControlServer,
+  Effect.gen(function* () {
+    const config = yield* DesktopConfig.DesktopConfig;
+    const environment = yield* DesktopEnvironment.DesktopEnvironment;
+    const globalShortcut = yield* ElectronGlobalShortcut.ElectronGlobalShortcut;
+    const desktopWindow = yield* Effect.serviceOption(DesktopWindow.DesktopWindow);
+    const serverExposure = yield* Effect.serviceOption(DesktopServerExposure.DesktopServerExposure);
+
+    const staticExtraOrigins: string[] = [...config.desktopHttpsEndpointUrls];
+    if (Option.isSome(config.devServerUrl)) {
+      staticExtraOrigins.push(config.devServerUrl.value.origin);
+    }
+    const staticPorts: number[] = [];
+    if (Option.isSome(config.configuredBackendPort)) {
+      staticPorts.push(config.configuredBackendPort.value);
+    }
+    const staticExcludedOrigins = buildExcludedThreadlinesOrigins({
+      localServerPorts: staticPorts,
+      extraOrigins: staticExtraOrigins,
+    });
+
+    let cachedAdvertisedOrigins: string[] = [];
+    let cachedAdvertisedExpiresAt = 0;
+
+    const runtime = new DesktopControlRuntime({
+      helperOptions: {
+        resourcesPath: environment.resourcesPath,
+        desktopRootDir: environment.appRoot,
+        ownerPid: process.pid,
+      },
+      liveChromeOptions: {
+        excludedOrigins: staticExcludedOrigins,
+        resolveExcludedOrigins: async () => {
+          if (Option.isNone(serverExposure)) {
+            return staticExcludedOrigins;
+          }
+          const localPorts: number[] = [...staticPorts];
+          const extraOrigins: string[] = [...staticExtraOrigins];
+          try {
+            const [backendCfg, exposureState] = await Promise.all([
+              Effect.runPromise(serverExposure.value.backendConfig),
+              Effect.runPromise(serverExposure.value.getState),
+            ]);
+            if (backendCfg.port > 0) localPorts.push(backendCfg.port);
+            if (backendCfg.tailscaleServeEnabled && backendCfg.tailscaleServePort > 0) {
+              localPorts.push(backendCfg.tailscaleServePort);
+            }
+            if (exposureState.endpointUrl) {
+              extraOrigins.push(exposureState.endpointUrl);
+            }
+            const now = Date.now();
+            if (now >= cachedAdvertisedExpiresAt) {
+              cachedAdvertisedExpiresAt = now + ADVERTISED_ORIGINS_CACHE_TTL_MS;
+              const endpoints = await Effect.runPromise(
+                serverExposure.value.getAdvertisedEndpoints.pipe(Effect.orElseSucceed(() => [])),
+              );
+              cachedAdvertisedOrigins = endpoints
+                .map((ep) => ep.httpBaseUrl)
+                .filter((u): u is string => typeof u === "string" && u.length > 0);
+            }
+            extraOrigins.push(...cachedAdvertisedOrigins);
+          } catch {
+            // Keep static excluded origins on transient lookup failure.
+          }
+          return buildExcludedThreadlinesOrigins({
+            localServerPorts: localPorts,
+            extraOrigins,
+          });
+        },
+      },
+      overlayHooks: {
+        registerGlobalShortcut(accelerator, onTrigger) {
+          void Effect.runPromise(globalShortcut.register(accelerator, onTrigger));
+        },
+        unregisterGlobalShortcut(accelerator) {
+          void Effect.runPromise(globalShortcut.unregister(accelerator));
+        },
+        subscribePowerSuspend(onSuspend) {
+          const handler = () => onSuspend();
+          powerMonitor.on("suspend", handler);
+          powerMonitor.on("lock-screen", handler);
+          return () => {
+            powerMonitor.off("suspend", handler);
+            powerMonitor.off("lock-screen", handler);
+          };
+        },
+        onFocusThread(threadId) {
+          if (Option.isSome(desktopWindow)) {
+            const action =
+              threadId.trim().length > 0
+                ? desktopWindow.value.dispatchMenuAction(DesktopWindow.OPEN_THREAD_MENU_ACTION, {
+                    threadId: threadId.trim(),
+                  })
+                : desktopWindow.value.revealOrCreateMain;
+            void Effect.runPromise(action.pipe(Effect.ignore));
+          }
+        },
+      },
+    });
+
+    yield* Effect.acquireRelease(
+      Effect.promise(() => runtime.start()),
+      () => Effect.promise(() => runtime.close()).pipe(Effect.ignore),
+    );
+
+    return DesktopControlServer.of({
+      endpoint: Effect.sync(() => runtime.endpointInfo()),
+      onBackendExited: Effect.promise(() => runtime.onBackendExited()).pipe(Effect.ignore),
+      stopAll: (reason) =>
+        Effect.promise(() => runtime.overlay.stopAll(reason)).pipe(Effect.orElseSucceed(() => 0)),
+      subscribeActiveControl: (listener) =>
+        Effect.acquireRelease(
+          Effect.sync(() => runtime.subscribeActiveControl(listener)),
+          (unsubscribe) => Effect.sync(unsubscribe),
+        ).pipe(Effect.asVoid),
+    });
+  }),
+);

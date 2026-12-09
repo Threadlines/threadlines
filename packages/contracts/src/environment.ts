@@ -391,6 +391,13 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
    */
   devices: Schema.optionalKey(Schema.Boolean),
   /**
+   * Agent control of Mac apps and real Chrome tabs (`computer.*`,
+   * docs/design/native-computer-use-and-chrome.md). Older servers omit it;
+   * clients then hide Settings › Computer & Chrome, the approval cards and the
+   * live control row.
+   */
+  computerControl: Schema.optionalKey(Schema.Boolean),
+  /**
    * The Issues page and `issues.*` RPCs across GitHub, GitLab, Azure DevOps,
    * Gitea/Forgejo/Codeberg, and Jira Cloud. Older servers omit it; clients hide
    * the Issues rail button and palette entry for them.

@@ -520,6 +520,135 @@ const DEVICE_TOOL_WORDING: Readonly<Record<string, NamedToolWording>> = {
   },
 };
 
+const COMPUTER_TOOL_WORDING: Readonly<Record<string, NamedToolWording>> = {
+  computer_apps: {
+    past: "Checked open Mac apps",
+    live: "Checking open Mac apps",
+    routine: true,
+    icon: "list",
+  },
+  computer_snapshot: {
+    past: "Read a Mac app window",
+    live: "Reading a Mac app window",
+    routine: true,
+    icon: "read",
+  },
+  computer_screenshot: {
+    past: "Took a Mac window screenshot",
+    live: "Taking a Mac window screenshot",
+    routine: true,
+    icon: "image",
+  },
+  computer_click: {
+    past: "Clicked in a Mac app",
+    live: "Clicking in a Mac app",
+    routine: false,
+    icon: "tool",
+  },
+  computer_type: {
+    past: "Typed in a Mac app",
+    live: "Typing in a Mac app",
+    routine: false,
+    icon: "tool",
+  },
+  computer_press: {
+    past: "Pressed a key in a Mac app",
+    live: "Pressing a key in a Mac app",
+    routine: false,
+    icon: "tool",
+  },
+  computer_drag: {
+    past: "Dragged in a Mac app",
+    live: "Dragging in a Mac app",
+    routine: false,
+    icon: "tool",
+  },
+  computer_scroll: {
+    past: "Scrolled a Mac app window",
+    live: "Scrolling a Mac app window",
+    routine: true,
+    icon: "tool",
+  },
+  computer_app: {
+    past: "Controlled a Mac app",
+    live: "Controlling a Mac app",
+    routine: false,
+    icon: "tool",
+  },
+  chrome_connect: {
+    past: "Connected to a Chrome tab",
+    live: "Connecting to a Chrome tab",
+    routine: false,
+    icon: "web",
+  },
+  chrome_open_tab: {
+    past: "Opened a Chrome tab",
+    live: "Opening a Chrome tab",
+    routine: false,
+    icon: "web",
+  },
+  chrome_navigate: {
+    past: "Navigated a Chrome tab",
+    live: "Navigating a Chrome tab",
+    routine: false,
+    icon: "web",
+  },
+  chrome_status: {
+    past: "Checked a Chrome tab",
+    live: "Checking a Chrome tab",
+    routine: true,
+    icon: "web",
+  },
+  chrome_snapshot: {
+    past: "Read a Chrome tab",
+    live: "Reading a Chrome tab",
+    routine: true,
+    icon: "web",
+  },
+  chrome_screenshot: {
+    past: "Took a Chrome tab screenshot",
+    live: "Taking a Chrome tab screenshot",
+    routine: true,
+    icon: "image",
+  },
+  chrome_click: {
+    past: "Clicked in Chrome",
+    live: "Clicking in Chrome",
+    routine: false,
+    icon: "web",
+  },
+  chrome_type: {
+    past: "Typed in Chrome",
+    live: "Typing in Chrome",
+    routine: false,
+    icon: "web",
+  },
+  chrome_press: {
+    past: "Pressed a key in Chrome",
+    live: "Pressing a key in Chrome",
+    routine: false,
+    icon: "web",
+  },
+  chrome_scroll: {
+    past: "Scrolled in Chrome",
+    live: "Scrolling in Chrome",
+    routine: true,
+    icon: "web",
+  },
+  chrome_select: {
+    past: "Selected an option in Chrome",
+    live: "Selecting an option in Chrome",
+    routine: false,
+    icon: "web",
+  },
+  chrome_release: {
+    past: "Released a Chrome tab",
+    live: "Releasing a Chrome tab",
+    routine: false,
+    icon: "web",
+  },
+};
+
 interface ResolvedMcpCall {
   readonly server: string;
   readonly tool: string;
@@ -899,6 +1028,19 @@ function mcpDraft(rawCall: ResolvedMcpCall, options: StepWordingOptions = {}): S
         icon: device.icon,
         label: device.past,
         liveLabel: device.live,
+        detail: { call: callText },
+      };
+    }
+  }
+  if (call.server === "threadlines_computer") {
+    const computer = COMPUTER_TOOL_WORDING[tool];
+    if (computer) {
+      return {
+        routine: computer.routine,
+        ...(computer.routine ? { tallies: [{ tally: computer.tally ?? "tool" }] } : {}),
+        icon: computer.icon,
+        label: computer.past,
+        liveLabel: computer.live,
         detail: { call: callText },
       };
     }

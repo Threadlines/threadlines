@@ -1,0 +1,1348 @@
+import "../../index.css";
+
+import {
+  type ComputerApprovalRequest,
+  type ComputerControlStatus,
+  DEFAULT_SERVER_SETTINGS,
+  type EnvironmentApi,
+  EnvironmentId,
+  type LocalApi,
+  type ServerConfig,
+  ThreadId,
+} from "@threadlines/contracts";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  createMemoryHistory,
+  createRootRoute,
+  createRouter,
+  RouterProvider,
+} from "@tanstack/react-router";
+import { type ReactNode, useState } from "react";
+import { page, userEvent } from "vite-plus/test/browser";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import { render } from "vitest-browser-react";
+
+import {
+  __resetEnvironmentApiOverridesForTests,
+  __setEnvironmentApiOverrideForTests,
+} from "../../environmentApi";
+import { writePrimaryEnvironmentDescriptor } from "../../environments/primary/context";
+import { resetTestPage } from "../../lib/testPage.browser-harness";
+import { __resetLocalApiForTests } from "../../localApi";
+import { AppAtomRegistryProvider, resetAppAtomRegistryForTests } from "../../rpc/atomRegistry";
+import {
+  applySettingsUpdated,
+  resetServerStateForTests,
+  setServerConfigSnapshot,
+} from "../../rpc/serverState";
+import { ComputerSettingsPanel } from "../settings/ComputerSettings";
+import { ToastProvider } from "../ui/toast";
+import { ComputerApprovalCard } from "./ComputerApprovalCard";
+import { ComputerLiveControlRows, grantTargetText } from "./ComputerLiveControlRows";
+import { resetComputerStateForTests, selectThreadComputerControl } from "./computerState";
+
+const MAC = EnvironmentId.make("environment-computer-control");
+const THREAD = ThreadId.make("thread-computer-control");
+const OTHER_THREAD = ThreadId.make("thread-computer-other");
+
+const BASE_STATUS: ComputerControlStatus = {
+  desktopBridgeAvailable: true,
+  enableComputerUse: true,
+  enableChromeControl: true,
+  accessibility: "not_granted",
+  screenRecording: "relaunch_required",
+  chromeBrowsers: [
+    { id: "chrome", label: "Google Chrome", status: "toggle_off" },
+    { id: "brave", label: "Brave", status: "ready", port: 9222 },
+    { id: "edge", label: "Microsoft Edge", status: "not_installed" },
+  ],
+  activeGrants: [],
+  pendingApprovals: [],
+  trustedClient: true,
+};
+
+const computerApi = {
+  getState: vi.fn(async () => status),
+  respondApproval: vi.fn(async (input: { requestId: string; decision: string }) => input),
+  refreshApprovalTabs: vi.fn(async (input: { requestId: string; allowReconnect?: boolean }) => ({
+    requestId: input.requestId,
+    tabs: [],
+  })),
+  pauseGrant: vi.fn(async (input: { grantId: string; paused: boolean }) => input),
+  stopGrant: vi.fn(async () => ({ revoked: true })),
+  stopAll: vi.fn(async () => ({ revokedCount: 2 })),
+  disconnectChrome: vi.fn(async () => ({ disconnectedCount: 1, connectedChromeBrowsers: [] })),
+  updateAppList: vi.fn(
+    async (input: {
+      list: "always_allowed" | "blocked";
+      operation: "add" | "remove";
+      bundleId: string;
+    }): Promise<{ computerAlwaysAllowedApps: string[]; computerBlockedApps: string[] }> => ({
+      computerAlwaysAllowedApps:
+        input.list === "always_allowed" && input.operation === "remove" ? [] : [],
+      computerBlockedApps:
+        input.list === "blocked" && input.operation === "add" ? [input.bundleId] : [],
+    }),
+  ),
+};
+const updateServerSettings = vi.fn().mockResolvedValue(DEFAULT_SERVER_SETTINGS);
+
+let status: ComputerControlStatus = BASE_STATUS;
+
+function serverConfig(settings: Partial<typeof DEFAULT_SERVER_SETTINGS>): ServerConfig {
+  return {
+    environment: {
+      environmentId: MAC,
+      label: "Mac",
+      platform: { os: "darwin", arch: "arm64" },
+      serverVersion: "0.0.0-test",
+      capabilities: { repositoryIdentity: true, computerControl: true },
+    },
+    auth: {
+      policy: "loopback-browser",
+      bootstrapMethods: ["one-time-token"],
+      sessionMethods: ["browser-session-cookie", "bearer-session-token"],
+      sessionCookieName: "threadlines_session",
+    },
+    cwd: "/repo",
+    keybindingsConfigPath: "/repo/.threadlines/keybindings.json",
+    keybindings: [],
+    issues: [],
+    providers: [],
+    availableEditors: [],
+    observability: {
+      logsDirectoryPath: "/repo/.threadlines/logs",
+      localTracingEnabled: false,
+      otlpTracesEnabled: false,
+      otlpMetricsEnabled: false,
+    },
+    settings: { ...DEFAULT_SERVER_SETTINGS, ...settings },
+  } as ServerConfig;
+}
+
+async function mountInRouter(children: ReactNode) {
+  const rootRoute = createRootRoute({
+    component: () => (
+      <QueryClientProvider client={new QueryClient()}>
+        <AppAtomRegistryProvider>
+          <ToastProvider>{children}</ToastProvider>
+        </AppAtomRegistryProvider>
+      </QueryClientProvider>
+    ),
+  });
+  const router = createRouter({
+    routeTree: rootRoute,
+    history: createMemoryHistory({ initialEntries: ["/"] }),
+  });
+  const screen = await render(<RouterProvider router={router} />);
+  // The router draws its first route a moment after render returns.
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  return screen;
+}
+
+describe("Computer & Chrome", () => {
+  beforeEach(async () => {
+    resetServerStateForTests();
+    resetAppAtomRegistryForTests();
+    resetComputerStateForTests();
+    status = BASE_STATUS;
+    for (const fn of Object.values(computerApi)) fn.mockClear();
+    updateServerSettings.mockClear();
+    window.nativeApi = {
+      persistence: {
+        getClientSettings: vi.fn().mockResolvedValue(null),
+        updateClientSettings: vi.fn(async (patch: object) => patch),
+        subscribeClientSettings: () => () => undefined,
+      },
+      server: { updateSettings: updateServerSettings },
+    } as unknown as LocalApi;
+    await __resetLocalApiForTests();
+    writePrimaryEnvironmentDescriptor({
+      environmentId: MAC,
+      label: "Mac",
+      platform: { os: "darwin", arch: "arm64" },
+      serverVersion: "0.0.0-test",
+      capabilities: { repositoryIdentity: true, computerControl: true },
+    });
+    __setEnvironmentApiOverrideForTests(MAC, {
+      computer: {
+        ...computerApi,
+        subscribeState: (listener: (next: ComputerControlStatus) => void) => {
+          listener(status);
+          return () => undefined;
+        },
+      },
+    } as unknown as EnvironmentApi);
+  });
+
+  afterEach(async () => {
+    __resetEnvironmentApiOverridesForTests();
+    resetComputerStateForTests();
+    writePrimaryEnvironmentDescriptor(null);
+    Reflect.deleteProperty(window, "nativeApi");
+    await __resetLocalApiForTests();
+    resetServerStateForTests();
+    await resetTestPage();
+  });
+
+  describe("Settings page", () => {
+    it("shows permission and browser readiness, and saves toggles and app lists", async () => {
+      setServerConfigSnapshot(
+        serverConfig({
+          enableComputerUse: true,
+          enableChromeControl: true,
+          computerAlwaysAllowedApps: ["com.figma.Desktop"],
+          computerBlockedApps: [],
+        }),
+      );
+      const screen = await mountInRouter(<ComputerSettingsPanel />);
+
+      const accessibility = page.getByText("Accessibility", { exact: true });
+      await expect.element(accessibility, { timeout: 5_000 }).toBeVisible();
+      const accessibilityRow = document.querySelector('[data-computer-permission="accessibility"]');
+      expect(accessibilityRow?.getAttribute("data-status")).toBe("not_granted");
+      expect(accessibilityRow?.textContent).toContain("Not granted");
+      const screenRow = document.querySelector('[data-computer-permission="screen_recording"]');
+      expect(screenRow?.textContent).toContain("Relaunch required");
+      expect(screenRow?.textContent).toContain("after Threadlines restarts");
+
+      const chromeRow = document.querySelector('[data-chrome-browser="chrome"]');
+      expect(chromeRow?.textContent).toContain("Turn on in browser");
+      expect(chromeRow?.textContent).toContain("chrome://inspect/#remote-debugging");
+      await expect.element(page.getByRole("button", { name: "Copy address" })).toBeVisible();
+      const braveRow = document.querySelector('[data-chrome-browser="brave"]');
+      expect(braveRow?.textContent).toContain("Ready");
+      await expect
+        .element(page.getByTestId("chrome-not-installed"))
+        .toHaveTextContent("Not installed: Microsoft Edge");
+
+      await page.getByRole("switch", { name: "Control Mac apps" }).click();
+      await vi.waitFor(() =>
+        expect(updateServerSettings).toHaveBeenCalledWith({ enableComputerUse: false }),
+      );
+
+      await page.getByRole("button", { name: "Remove com.figma.Desktop" }).click();
+      await vi.waitFor(() =>
+        expect(computerApi.updateAppList).toHaveBeenCalledWith({
+          list: "always_allowed",
+          operation: "remove",
+          bundleId: "com.figma.Desktop",
+        }),
+      );
+
+      await page.getByRole("textbox", { name: "Bundle ID to block" }).fill("not a bundle");
+      await page.getByRole("button", { name: "Block" }).click();
+      await expect
+        .element(page.getByText("Enter a bundle ID, like com.example.App."))
+        .toBeVisible();
+
+      await page.getByRole("textbox", { name: "Bundle ID to block" }).fill("com.example.Mail");
+      await page.getByRole("button", { name: "Block" }).click();
+      await vi.waitFor(() =>
+        expect(computerApi.updateAppList).toHaveBeenCalledWith({
+          list: "blocked",
+          operation: "add",
+          bundleId: "com.example.Mail",
+        }),
+      );
+      await expect
+        .element(page.getByText(/Password managers, Keychain Access, System Settings/))
+        .toBeVisible();
+      await screen.unmount();
+    });
+
+    it("tells a browser tab on the Mac it can't change anything, and disables the controls", async () => {
+      status = { ...BASE_STATUS, trustedClient: false };
+      setServerConfigSnapshot(serverConfig({ enableComputerUse: true, enableChromeControl: true }));
+      const screen = await mountInRouter(<ComputerSettingsPanel />);
+
+      await vi.waitFor(
+        () =>
+          expect(page.getByTestId("computer-settings-untrusted").element().textContent).toMatch(
+            /^You can't change these from a browser tab\./,
+          ),
+        { timeout: 5_000 },
+      );
+      await expect.element(page.getByRole("switch", { name: "Control Mac apps" })).toBeDisabled();
+      await expect
+        .element(page.getByRole("switch", { name: "Control real Chrome" }))
+        .toBeDisabled();
+      await expect
+        .element(page.getByRole("textbox", { name: "Bundle ID to block" }))
+        .toBeDisabled();
+      await screen.unmount();
+    });
+
+    it("refreshes permissions and Chrome readiness automatically when the window regains focus", async () => {
+      status = {
+        ...BASE_STATUS,
+        accessibility: "not_granted",
+        screenRecording: "not_granted",
+        chromeBrowsers: [{ id: "chrome", label: "Google Chrome", status: "toggle_off" }],
+      };
+      setServerConfigSnapshot(serverConfig({ enableComputerUse: true, enableChromeControl: true }));
+      const screen = await mountInRouter(<ComputerSettingsPanel />);
+
+      await expect
+        .element(page.getByText("Accessibility", { exact: true }), { timeout: 5_000 })
+        .toBeVisible();
+      expect(
+        document
+          .querySelector('[data-computer-permission="accessibility"]')
+          ?.getAttribute("data-status"),
+      ).toBe("not_granted");
+      expect(
+        document.querySelector('[data-chrome-browser="chrome"]')?.getAttribute("data-status"),
+      ).toBe("toggle_off");
+
+      // Simulate granting permissions in System Settings and turning on remote debugging in Chrome,
+      // then returning focus to Threadlines without switching tabs or clicking Check again.
+      status = {
+        ...BASE_STATUS,
+        accessibility: "ready",
+        screenRecording: "ready",
+        chromeBrowsers: [{ id: "chrome", label: "Google Chrome", status: "ready", port: 9222 }],
+      };
+      window.dispatchEvent(new Event("focus"));
+
+      await vi.waitFor(() => {
+        expect(
+          document
+            .querySelector('[data-computer-permission="accessibility"]')
+            ?.getAttribute("data-status"),
+        ).toBe("ready");
+        expect(
+          document.querySelector('[data-chrome-browser="chrome"]')?.getAttribute("data-status"),
+        ).toBe("ready");
+      });
+      const chromeRow = document.querySelector('[data-chrome-browser="chrome"]');
+      expect(chromeRow?.textContent).toContain("without naming Threadlines");
+      await screen.unmount();
+    });
+  });
+
+  describe("Chrome connection", () => {
+    it("marks a connected browser and disconnects it from its row", async () => {
+      status = { ...BASE_STATUS, connectedChromeBrowsers: [{ id: "brave", label: "Brave" }] };
+      setServerConfigSnapshot(serverConfig({ enableComputerUse: true, enableChromeControl: true }));
+      const screen = await mountInRouter(<ComputerSettingsPanel />);
+
+      await vi.waitFor(() =>
+        expect(
+          document.querySelector('[data-chrome-browser="brave"]')?.getAttribute("data-status"),
+        ).toBe("connected"),
+      );
+      const row = document.querySelector('[data-chrome-browser="brave"]')!;
+      expect(row.textContent).toContain("Connected");
+      expect(row.textContent).toMatch(/15 minutes/u);
+      // Browsers without a connection keep their readiness.
+      expect(
+        document.querySelector('[data-chrome-browser="chrome"]')?.getAttribute("data-status"),
+      ).toBe("toggle_off");
+
+      await page.getByRole("button", { name: "Disconnect" }).click();
+      await vi.waitFor(() =>
+        expect(computerApi.disconnectChrome).toHaveBeenCalledWith({
+          browserId: "brave",
+          reason: "USER_DISCONNECTED",
+        }),
+      );
+      await screen.unmount();
+    });
+  });
+
+  describe("settings writes", () => {
+    it("puts a switch back when the computer refuses the change", async () => {
+      setServerConfigSnapshot(serverConfig({ enableComputerUse: true, enableChromeControl: true }));
+      updateServerSettings.mockRejectedValueOnce(
+        new Error("Settings can only change from the app."),
+      );
+      const screen = await mountInRouter(<ComputerSettingsPanel />);
+      const toggle = page.getByRole("switch", { name: "Control Mac apps" });
+      await expect.element(toggle, { timeout: 5_000 }).toBeEnabled();
+      await toggle.click();
+      await expect.element(page.getByText("Settings can only change from the app.")).toBeVisible();
+      await expect.element(toggle).toHaveAttribute("aria-checked", "true");
+      await screen.unmount();
+    });
+
+    it("keeps the controls off until the computer says this client may change them", async () => {
+      setServerConfigSnapshot(serverConfig({ enableComputerUse: true }));
+      __setEnvironmentApiOverrideForTests(MAC, {
+        computer: {
+          ...computerApi,
+          subscribeState: () => () => undefined,
+          getState: () => new Promise(() => undefined),
+        },
+      } as unknown as EnvironmentApi);
+      const screen = await mountInRouter(<ComputerSettingsPanel />);
+      await expect
+        .element(page.getByRole("switch", { name: "Control Mac apps" }), { timeout: 5_000 })
+        .toBeDisabled();
+      expect(document.querySelector('[data-testid="computer-settings-untrusted"]')).toBeNull();
+      await screen.unmount();
+    });
+
+    it("does not roll back a newer streamed list change when a delayed RPC resolves, and puts row errors on the row", async () => {
+      let resolveDelayed!: (value: {
+        computerAlwaysAllowedApps: string[];
+        computerBlockedApps: string[];
+      }) => void;
+      computerApi.updateAppList.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveDelayed = resolve;
+          }),
+      );
+      setServerConfigSnapshot(
+        serverConfig({
+          enableComputerUse: true,
+          computerAlwaysAllowedApps: ["com.figma.Desktop"],
+          computerBlockedApps: ["com.example.Mail"],
+        }),
+      );
+      const screen = await mountInRouter(<ComputerSettingsPanel />);
+
+      const removeFigma = page.getByRole("button", { name: "Remove com.figma.Desktop" });
+      await expect.element(removeFigma, { timeout: 5_000 }).toBeEnabled();
+      await removeFigma.click();
+
+      // Simulate a newer phone mutation arriving over the settings stream before the RPC returns.
+      applySettingsUpdated({
+        ...DEFAULT_SERVER_SETTINGS,
+        enableComputerUse: true,
+        computerAlwaysAllowedApps: [],
+        computerBlockedApps: ["com.example.Mail", "com.example.PhoneBlocked"],
+      });
+      await expect.element(page.getByText("com.example.PhoneBlocked")).toBeVisible();
+
+      // Now resolve the delayed RPC with the older pre-phone list: must NOT clobber PhoneBlocked.
+      resolveDelayed({
+        computerAlwaysAllowedApps: [],
+        computerBlockedApps: ["com.example.Mail"],
+      });
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      await expect.element(page.getByText("com.example.PhoneBlocked")).toBeVisible();
+
+      // A failed removal shows directly on that specific bundle row, even if a draft validation error is showing.
+      await page.getByRole("textbox", { name: "Bundle ID to block" }).fill("bad");
+      await page.getByRole("button", { name: "Block", exact: true }).click();
+      await expect
+        .element(page.getByText("Enter a bundle ID, like com.example.App."))
+        .toBeVisible();
+
+      computerApi.updateAppList.mockRejectedValueOnce(new Error("Could not remove blocked app."));
+      await page.getByRole("button", { name: "Remove com.example.Mail" }).click();
+      await vi.waitFor(() => {
+        const mailRow = document.querySelector('[data-bundle-id="com.example.Mail"]');
+        expect(mailRow?.textContent).toContain("Could not remove blocked app.");
+      });
+      await screen.unmount();
+    });
+  });
+
+  describe("approval cards", () => {
+    it("offers every answer for an ordinary app, and sends the one picked", async () => {
+      const screen = await mountInRouter(
+        <ComputerApprovalCard
+          environmentId={MAC}
+          position={1}
+          count={2}
+          request={{
+            kind: "app",
+            requestId: "req-figma",
+            threadId: THREAD,
+            participantId: null,
+            agentLabel: "Claude",
+            bundleId: "com.figma.Desktop",
+            appName: "Figma",
+            isBrowser: false,
+            allowWholeWindowBrowser: false,
+            reason: "Export the hero frame",
+            createdAt: "2026-12-08T08:00:00.000Z",
+          }}
+        />,
+      );
+      await expect
+        .element(page.getByTestId("computer-approval-heading"))
+        .toHaveTextContent("Claude wants to control Figma");
+      await expect.element(page.getByText("Why: Export the hero frame")).toBeVisible();
+      await expect.element(page.getByText("1/2")).toBeVisible();
+      for (const name of ["Deny", "Always allow", "Allow for this thread", "Allow once"]) {
+        await expect.element(page.getByRole("button", { name, exact: true })).toBeVisible();
+      }
+      await page.getByRole("button", { name: "Allow for this thread" }).click();
+      await vi.waitFor(() =>
+        expect(computerApi.respondApproval).toHaveBeenCalledWith({
+          requestId: "req-figma",
+          decision: "allow_thread",
+        }),
+      );
+      await screen.unmount();
+    });
+
+    it("leaves out Always allow for a browser, and warns that it is the whole window", async () => {
+      const screen = await mountInRouter(
+        <ComputerApprovalCard
+          environmentId={MAC}
+          position={1}
+          count={1}
+          request={{
+            kind: "app",
+            requestId: "req-safari",
+            threadId: THREAD,
+            participantId: null,
+            agentLabel: "Codex",
+            bundleId: "com.apple.Safari",
+            appName: "Safari",
+            isBrowser: true,
+            allowWholeWindowBrowser: true,
+            createdAt: "2026-12-08T08:00:00.000Z",
+          }}
+        />,
+      );
+      await vi.waitFor(
+        () =>
+          expect(
+            page.getByTestId("computer-approval-browser-warning").element().textContent,
+          ).toMatch(/all of Safari: every window and tab/),
+        { timeout: 5_000 },
+      );
+      await expect.element(page.getByRole("button", { name: "Allow once" })).toBeVisible();
+      expect(document.body.textContent).not.toContain("Always allow");
+      await page.getByRole("button", { name: "Deny" }).click();
+      await vi.waitFor(() =>
+        expect(computerApi.respondApproval).toHaveBeenCalledWith({
+          requestId: "req-safari",
+          decision: "deny",
+        }),
+      );
+      await screen.unmount();
+    });
+
+    it("picks one Chrome tab, the first by default, and shares the one chosen", async () => {
+      const screen = await mountInRouter(
+        <ComputerApprovalCard
+          environmentId={MAC}
+          position={1}
+          count={1}
+          request={{
+            kind: "chrome_tab",
+            requestId: "req-tab",
+            threadId: THREAD,
+            participantId: null,
+            agentLabel: "Claude",
+            reason: "Check the dashboard",
+            createdAt: "2026-12-08T08:00:00.000Z",
+            tabs: [
+              {
+                browserId: "chrome",
+                browserLabel: "Google Chrome",
+                targetId: "target-a",
+                title: "Orders · Admin",
+                origin: "https://admin.example.com",
+                sanitizedUrl: "https://admin.example.com/orders",
+              },
+              {
+                browserId: "chrome",
+                browserLabel: "Google Chrome",
+                targetId: "target-b",
+                title: "Inbox",
+                origin: "https://mail.example.com",
+                sanitizedUrl: "https://mail.example.com/",
+              },
+            ],
+          }}
+        />,
+      );
+      await expect
+        .element(page.getByTestId("computer-approval-heading"))
+        .toHaveTextContent("Claude wants to use a tab in Google Chrome");
+      const radios = page.getByRole("radio");
+      // Nothing says which tab is in front, so with two the user picks one.
+      await expect.element(radios.first()).not.toBeChecked();
+      await expect.element(page.getByRole("button", { name: "Share once" })).toBeDisabled();
+      await page.getByText("Inbox").click();
+      await expect.element(radios.nth(1)).toBeChecked();
+      await expect
+        .element(page.getByText(/loses it if the tab leaves mail\.example\.com/))
+        .toBeVisible();
+      await page.getByRole("button", { name: "Share once" }).click();
+      await vi.waitFor(() =>
+        expect(computerApi.respondApproval).toHaveBeenCalledWith({
+          requestId: "req-tab",
+          decision: "allow_once",
+          browserId: "chrome",
+          targetId: "target-b",
+          expectedOrigin: "https://mail.example.com",
+        }),
+      );
+      await screen.unmount();
+    });
+
+    it("filters a long tab list and shares only a tab the filter shows", async () => {
+      const sites = [
+        ["Orders · Admin", "https://admin.example.com"],
+        ["Inbox (3) - Mail", "https://mail.example.com"],
+        ["Pull requests", "https://github.com"],
+        ["Q4 planning - Google Docs", "https://docs.google.com"],
+        ["Calendar", "https://calendar.google.com"],
+        ["Deployments", "https://vercel.com"],
+        ["My issues", "https://linear.app"],
+        ["Payments", "https://dashboard.stripe.com"],
+      ] as const;
+      const screen = await mountInRouter(
+        <ComputerApprovalCard
+          environmentId={MAC}
+          position={1}
+          count={1}
+          request={{
+            kind: "chrome_tab",
+            requestId: "req-many",
+            threadId: THREAD,
+            participantId: null,
+            agentLabel: "Claude",
+            createdAt: "2026-12-08T08:00:00.000Z",
+            tabs: sites.map(([title, origin], index) => ({
+              browserId: "chrome",
+              browserLabel: "Google Chrome",
+              targetId: `target-${index}`,
+              title,
+              origin,
+              sanitizedUrl: `${origin}/`,
+            })),
+          }}
+        />,
+      );
+      const filter = page.getByLabelText("Filter tabs");
+      const tabCount = page.getByTestId("computer-tab-count");
+      const shareOnce = page.getByRole("button", { name: "Share once" });
+      await expect.element(tabCount).toHaveTextContent("8 tabs");
+      expect(page.getByRole("radio").elements()).toHaveLength(8);
+
+      // Pick one, then filter it away: it can't be shared until it shows again.
+      await page.getByText("Pull requests").click();
+      await expect.element(shareOnce).toBeEnabled();
+      await filter.fill("google");
+      await expect.element(tabCount).toHaveTextContent("2 of 8");
+      expect(page.getByRole("radio").elements()).toHaveLength(2);
+      await expect.element(shareOnce).toBeDisabled();
+
+      // Arrow down moves from the filter into the list; Enter picks a lone match.
+      await userEvent.keyboard("{ArrowDown}");
+      expect(document.activeElement?.textContent).toContain("Q4 planning - Google Docs");
+      await filter.fill("calendar");
+      await filter.click();
+      await userEvent.keyboard("{Enter}");
+      await expect.element(page.getByRole("radio").first()).toBeChecked();
+
+      await filter.fill("nothing like this");
+      await expect.element(page.getByText('No tab matches "nothing like this".')).toBeVisible();
+      await expect.element(shareOnce).toBeDisabled();
+      await page.getByRole("button", { name: "Clear" }).click();
+      await expect.element(tabCount).toHaveTextContent("8 tabs");
+
+      await shareOnce.click();
+      await vi.waitFor(() =>
+        expect(computerApi.respondApproval).toHaveBeenCalledWith({
+          requestId: "req-many",
+          decision: "allow_once",
+          browserId: "chrome",
+          targetId: "target-4",
+          expectedOrigin: "https://calendar.google.com",
+        }),
+      );
+      await screen.unmount();
+
+      // Two browsers sharing an identical targetId must never silently swap selection when filtered.
+      const collisionScreen = await mountInRouter(
+        <ComputerApprovalCard
+          environmentId={MAC}
+          position={1}
+          count={1}
+          request={{
+            kind: "chrome_tab",
+            requestId: "req-collision",
+            threadId: THREAD,
+            participantId: null,
+            agentLabel: "Claude",
+            createdAt: "2026-12-08T08:00:00.000Z",
+            tabs: [
+              {
+                browserId: "chrome",
+                browserLabel: "Google Chrome",
+                targetId: "same-id",
+                title: "Chrome Docs",
+                origin: "https://docs.example.com",
+                sanitizedUrl: "https://docs.example.com/",
+              },
+              {
+                browserId: "brave",
+                browserLabel: "Brave",
+                targetId: "same-id",
+                title: "Brave Banking",
+                origin: "https://bank.example.com",
+                sanitizedUrl: "https://bank.example.com/",
+              },
+              ...sites.slice(0, 4).map(([title, origin], index) => ({
+                browserId: "chrome" as const,
+                browserLabel: "Google Chrome",
+                targetId: `extra-${index}`,
+                title,
+                origin,
+                sanitizedUrl: `${origin}/`,
+              })),
+            ],
+          }}
+        />,
+      );
+      await page.getByText("Chrome Docs").click();
+      const collisionShare = page.getByRole("button", { name: "Share once" });
+      await expect.element(collisionShare).toBeEnabled();
+      await page.getByLabelText("Filter tabs").fill("Brave Banking");
+      await expect.element(collisionShare).toBeDisabled();
+      await collisionScreen.unmount();
+    });
+
+    it("groups tabs by browser when several browsers have them, and skips the filter for a few", async () => {
+      const screen = await mountInRouter(
+        <ComputerApprovalCard
+          environmentId={MAC}
+          position={1}
+          count={1}
+          request={{
+            kind: "chrome_tab",
+            requestId: "req-browsers",
+            threadId: THREAD,
+            participantId: null,
+            agentLabel: "Claude",
+            createdAt: "2026-12-08T08:00:00.000Z",
+            tabs: [
+              {
+                browserId: "chrome",
+                browserLabel: "Google Chrome",
+                targetId: "target-chrome",
+                title: "Orders · Admin",
+                origin: "https://admin.example.com",
+                sanitizedUrl: "https://admin.example.com/orders",
+              },
+              {
+                browserId: "brave",
+                browserLabel: "Brave",
+                targetId: "target-brave",
+                title: "Orders · Admin",
+                origin: "https://admin.example.com",
+                sanitizedUrl: "https://admin.example.com/orders",
+              },
+            ],
+          }}
+        />,
+      );
+      await expect
+        .element(page.getByTestId("computer-approval-heading"))
+        .toHaveTextContent("Claude wants to use a browser tab");
+      const list = page.getByTestId("computer-tab-list");
+      await vi.waitFor(() =>
+        expect(list.element().textContent).toMatch(/Google Chrome.*Orders · Admin.*Brave.*Orders/u),
+      );
+      expect(page.getByLabelText("Filter tabs").elements()).toHaveLength(0);
+      await page.getByRole("radio").nth(1).click();
+      await page.getByRole("button", { name: "Share for this thread" }).click();
+      await vi.waitFor(() =>
+        expect(computerApi.respondApproval).toHaveBeenCalledWith({
+          requestId: "req-browsers",
+          decision: "allow_thread",
+          browserId: "brave",
+          targetId: "target-brave",
+          expectedOrigin: "https://admin.example.com",
+        }),
+      );
+      await screen.unmount();
+    });
+
+    it("asks for the tab list again when the user comes back, without reconnecting", async () => {
+      const screen = await mountInRouter(
+        <ComputerApprovalCard
+          environmentId={MAC}
+          position={1}
+          count={1}
+          request={{
+            kind: "chrome_tab",
+            requestId: "req-focus",
+            threadId: THREAD,
+            participantId: null,
+            agentLabel: "Claude",
+            createdAt: "2026-12-08T08:00:00.000Z",
+            tabs: [],
+          }}
+        />,
+      );
+      await expect.element(page.getByText(/then click Refresh/u)).toBeVisible();
+      computerApi.refreshApprovalTabs.mockClear();
+      window.dispatchEvent(new Event("focus"));
+      document.dispatchEvent(new Event("visibilitychange"));
+      await vi.waitFor(() =>
+        expect(computerApi.refreshApprovalTabs).toHaveBeenCalledWith({ requestId: "req-focus" }),
+      );
+      // Focus and visibility arrive together on the way back: one request, not two.
+      expect(computerApi.refreshApprovalTabs).toHaveBeenCalledTimes(1);
+      // A quiet refresh that fails shows nothing.
+      computerApi.refreshApprovalTabs.mockRejectedValueOnce(new Error("Chrome quit"));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      window.dispatchEvent(new Event("focus"));
+      await vi.waitFor(() => expect(computerApi.refreshApprovalTabs).toHaveBeenCalledTimes(2));
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(page.getByRole("alert").elements()).toHaveLength(0);
+      await screen.unmount();
+    });
+
+    it("refreshes on Refresh, may reconnect, and shows why it failed", async () => {
+      const screen = await mountInRouter(
+        <ComputerApprovalCard
+          environmentId={MAC}
+          position={1}
+          count={1}
+          request={{
+            kind: "chrome_tab",
+            requestId: "req-refresh",
+            threadId: THREAD,
+            participantId: null,
+            agentLabel: "Claude",
+            createdAt: "2026-12-08T08:00:00.000Z",
+            tabs: [],
+          }}
+        />,
+      );
+      const refresh = page.getByRole("button", { name: "Refresh" });
+      computerApi.refreshApprovalTabs.mockRejectedValueOnce(new Error("Chrome isn't running."));
+      await refresh.click();
+      await expect.element(page.getByRole("alert")).toHaveTextContent("Chrome isn't running.");
+      expect(computerApi.refreshApprovalTabs).toHaveBeenLastCalledWith({
+        requestId: "req-refresh",
+        allowReconnect: true,
+      });
+      await refresh.click();
+      await vi.waitFor(() => expect(page.getByRole("alert").elements()).toHaveLength(0));
+      await screen.unmount();
+    });
+
+    it("drops a pick when a refresh shows the tab on another site", async () => {
+      const orders = {
+        browserId: "chrome",
+        browserLabel: "Google Chrome",
+        targetId: "target-a",
+        title: "Orders · Admin",
+        origin: "https://admin.example.com",
+        sanitizedUrl: "https://admin.example.com/orders",
+      } as const;
+      const inbox = {
+        ...orders,
+        targetId: "target-b",
+        title: "Inbox",
+        origin: "https://mail.example.com",
+        sanitizedUrl: "https://mail.example.com/",
+      } as const;
+      const first: ComputerApprovalRequest = {
+        kind: "chrome_tab",
+        requestId: "req-moved",
+        threadId: THREAD,
+        participantId: null,
+        agentLabel: "Claude",
+        createdAt: "2026-12-08T08:00:00.000Z",
+        tabs: [orders, inbox],
+      };
+      let showRequest: (next: ComputerApprovalRequest) => void = () => undefined;
+      function LiveCard() {
+        const [request, setRequest] = useState(first);
+        showRequest = setRequest;
+        return (
+          <ComputerApprovalCard environmentId={MAC} position={1} count={1} request={request} />
+        );
+      }
+      const screen = await mountInRouter(<LiveCard />);
+      const shareOnce = page.getByRole("button", { name: "Share once" });
+      await page.getByText("Orders · Admin").click();
+      await expect.element(shareOnce).toBeEnabled();
+
+      // Same tab, same site, new title: the pick stays.
+      showRequest({ ...first, tabs: [{ ...orders, title: "Refunds · Admin" }, inbox] });
+      await expect.element(page.getByText("Refunds · Admin")).toBeVisible();
+      await expect.element(shareOnce).toBeEnabled();
+
+      // The tab went to another site: nothing is picked until the user picks again.
+      showRequest({
+        ...first,
+        tabs: [
+          {
+            ...orders,
+            title: "Sign in",
+            origin: "https://login.example.com",
+            sanitizedUrl: "https://login.example.com/",
+          },
+          inbox,
+        ],
+      });
+      await expect.element(page.getByText("Sign in")).toBeVisible();
+      await expect.element(shareOnce).toBeDisabled();
+      for (const radio of page.getByRole("radio").elements()) {
+        expect(radio.getAttribute("aria-checked")).toBe("false");
+      }
+      // Even if the tab returns to the original site, the cleared pick must not silently come back.
+      showRequest({ ...first, tabs: [orders, inbox] });
+      await expect.element(page.getByText("Orders · Admin")).toBeVisible();
+      await expect.element(shareOnce).toBeDisabled();
+      showRequest({
+        ...first,
+        tabs: [
+          {
+            ...orders,
+            title: "Sign in",
+            origin: "https://login.example.com",
+            sanitizedUrl: "https://login.example.com/",
+          },
+          inbox,
+        ],
+      });
+      await page.getByText("Sign in").click();
+      await shareOnce.click();
+      await vi.waitFor(() =>
+        expect(computerApi.respondApproval).toHaveBeenCalledWith({
+          requestId: "req-moved",
+          decision: "allow_once",
+          browserId: "chrome",
+          targetId: "target-a",
+          expectedOrigin: "https://login.example.com",
+        }),
+      );
+      await screen.unmount();
+    });
+
+    it("shows the site an agent wants to open in a new tab, and opens it on the user's answer", async () => {
+      const request: ComputerApprovalRequest = {
+        kind: "chrome_open_tab",
+        requestId: "req-open",
+        threadId: THREAD,
+        participantId: null,
+        agentLabel: "Claude",
+        reason: "Read the refund policy",
+        createdAt: "2026-12-08T08:00:00.000Z",
+        phase: "confirming",
+        browserId: "brave",
+        browserLabel: "Brave",
+        url: "https://dashboard.stripe.com/payments?status=refunded",
+        origin: "https://dashboard.stripe.com",
+        displayUrl: "https://dashboard.stripe.com/payments?status=refunded",
+      };
+      const screen = await mountInRouter(
+        <ComputerApprovalCard environmentId={MAC} position={1} count={1} request={request} />,
+      );
+      await expect
+        .element(page.getByTestId("computer-approval-heading"))
+        .toHaveTextContent("Claude wants to open a tab in Brave");
+      const address = page.getByTestId("computer-open-tab-address");
+      await vi.waitFor(() =>
+        expect(address.element().textContent).toBe("dashboard.stripe.com/payments?status=refunded"),
+      );
+      await expect
+        .element(page.getByText(/loses it if the tab leaves dashboard\.stripe\.com/u))
+        .toBeVisible();
+      expect(page.getByRole("button", { name: "Always allow" }).elements()).toHaveLength(0);
+      await page.getByRole("button", { name: "Open for this thread" }).click();
+      await vi.waitFor(() =>
+        expect(computerApi.respondApproval).toHaveBeenCalledWith({
+          requestId: "req-open",
+          decision: "allow_thread",
+          browserId: "brave",
+          expectedOrigin: "https://dashboard.stripe.com",
+        }),
+      );
+      await screen.unmount();
+    });
+
+    it("asks for Allow in the browser before an open-tab request, and Cancel denies it", async () => {
+      const screen = await mountInRouter(
+        <ComputerApprovalCard
+          environmentId={MAC}
+          position={1}
+          count={1}
+          request={{
+            kind: "chrome_open_tab",
+            requestId: "req-open-connect",
+            threadId: THREAD,
+            participantId: null,
+            agentLabel: "Claude",
+            createdAt: "2026-12-08T08:00:00.000Z",
+            phase: "connecting",
+            connectingBrowserLabel: "Google Chrome",
+            browserId: "chrome",
+            browserLabel: "Google Chrome",
+            url: "http://localhost:8080/",
+            origin: "http://localhost:8080",
+            displayUrl: "http://localhost:8080",
+          }}
+        />,
+      );
+      const card = page.getByTestId("computer-approval-card");
+      await expect.element(card).toHaveAttribute("data-phase", "connecting");
+      await expect.element(card).toHaveAttribute("data-kind", "chrome_open_tab");
+      // A site that isn't https keeps its scheme, so it never reads like the https one.
+      await expect
+        .element(page.getByTestId("computer-approval-heading"))
+        .toHaveTextContent("Claude wants to open http://localhost:8080 in Google Chrome");
+      await vi.waitFor(() =>
+        expect(card.element().textContent).toMatch(
+          /Click Allow in Google Chrome\..*confirm the page here next/u,
+        ),
+      );
+      await page.getByRole("button", { name: "Cancel" }).click();
+      await vi.waitFor(() =>
+        expect(computerApi.respondApproval).toHaveBeenCalledWith({
+          requestId: "req-open-connect",
+          decision: "deny",
+        }),
+      );
+      await screen.unmount();
+    });
+
+    it("asks whether the agent may follow its tab to another site, and sends Follow or Stop", async () => {
+      const redirect: ComputerApprovalRequest = {
+        kind: "chrome_redirect",
+        requestId: "req-redirect",
+        threadId: THREAD,
+        participantId: null,
+        agentLabel: "Claude",
+        browserId: "chrome",
+        browserLabel: "Google Chrome",
+        fromOrigin: "https://stripe.com",
+        toOrigin: "https://docs.stripe.com",
+        toDisplayUrl: "https://docs.stripe.com/get-started",
+        createdAt: "2026-12-09T08:00:00.000Z",
+      };
+      const screen = await mountInRouter(
+        <ComputerApprovalCard environmentId={MAC} position={1} count={1} request={redirect} />,
+      );
+      await expect
+        .element(page.getByTestId("computer-approval-heading"))
+        .toHaveTextContent("Claude's tab in Chrome went to another site");
+      await expect.element(page.getByText("stripe.com sent the tab to:")).toBeVisible();
+      await vi.waitFor(() =>
+        expect(page.getByTestId("computer-redirect-destination").element().textContent).toBe(
+          "docs.stripe.com/get-started",
+        ),
+      );
+      for (const name of ["Always allow", "Open once", "Share once"]) {
+        expect(page.getByRole("button", { name }).elements()).toHaveLength(0);
+      }
+      await page.getByRole("button", { name: "Follow" }).click();
+      await vi.waitFor(() =>
+        expect(computerApi.respondApproval).toHaveBeenCalledWith({
+          requestId: "req-redirect",
+          decision: "allow_thread",
+          browserId: "chrome",
+          expectedOrigin: "https://docs.stripe.com",
+        }),
+      );
+      await screen.unmount();
+    });
+
+    it("keeps the scheme of a site that isn't https on a redirect, and Stop denies it", async () => {
+      const screen = await mountInRouter(
+        <ComputerApprovalCard
+          environmentId={MAC}
+          position={1}
+          count={1}
+          request={{
+            kind: "chrome_redirect",
+            requestId: "req-redirect-http",
+            threadId: THREAD,
+            participantId: null,
+            agentLabel: "Claude",
+            browserId: "brave",
+            browserLabel: "Brave",
+            fromOrigin: "https://app.example.com",
+            toOrigin: "http://localhost:8080",
+            toDisplayUrl: "http://localhost:8080/",
+            createdAt: "2026-12-09T08:00:00.000Z",
+          }}
+        />,
+      );
+      await expect
+        .element(page.getByTestId("computer-approval-heading"))
+        .toHaveTextContent("Claude's tab in Brave went to another site");
+      // A bare "/" adds nothing, so only the site shows.
+      await vi.waitFor(() =>
+        expect(page.getByTestId("computer-redirect-destination").element().textContent).toBe(
+          "http://localhost:8080",
+        ),
+      );
+      await page.getByRole("button", { name: "Stop" }).click();
+      await vi.waitFor(() =>
+        expect(computerApi.respondApproval).toHaveBeenCalledWith({
+          requestId: "req-redirect-http",
+          decision: "deny",
+        }),
+      );
+      await screen.unmount();
+    });
+
+    it("asks the user to click Allow in the browser while connecting, then shows the tabs", async () => {
+      const connecting: ComputerApprovalRequest = {
+        kind: "chrome_tab",
+        requestId: "req-connect",
+        threadId: THREAD,
+        participantId: null,
+        agentLabel: "Claude",
+        createdAt: "2026-12-08T08:00:00.000Z",
+        phase: "connecting",
+        connectingBrowserLabel: "Brave",
+        tabs: [],
+      };
+      let showRequest: (next: ComputerApprovalRequest) => void = () => undefined;
+      function LiveCard() {
+        const [request, setRequest] = useState(connecting);
+        showRequest = setRequest;
+        return (
+          <ComputerApprovalCard environmentId={MAC} position={1} count={1} request={request} />
+        );
+      }
+      const screen = await mountInRouter(<LiveCard />);
+      const card = page.getByTestId("computer-approval-card");
+      await expect.element(card).toHaveAttribute("data-phase", "connecting");
+      await expect
+        .element(page.getByTestId("computer-approval-heading"))
+        .toHaveTextContent("Claude wants to use a tab in Brave");
+      await vi.waitFor(() =>
+        expect(card.element().textContent).toMatch(/Click Allow in Brave\..*doesn't name it/u),
+      );
+      expect(page.getByRole("radio").elements()).toHaveLength(0);
+
+      showRequest({
+        ...connecting,
+        phase: "selecting",
+        tabs: [
+          {
+            browserId: "brave",
+            browserLabel: "Brave",
+            targetId: "target-only",
+            title: "Orders · Admin",
+            origin: "https://admin.example.com",
+            sanitizedUrl: "https://admin.example.com/orders",
+          },
+        ],
+      });
+      await expect.element(page.getByRole("radio").first()).toBeChecked();
+      expect(card.element().getAttribute("data-phase")).toBeNull();
+      await expect.element(page.getByRole("button", { name: "Share once" })).toBeEnabled();
+      expect(page.getByRole("button", { name: "Cancel" }).elements()).toHaveLength(0);
+      await screen.unmount();
+    });
+
+    it("cancels a connecting request with a deny", async () => {
+      const screen = await mountInRouter(
+        <ComputerApprovalCard
+          environmentId={MAC}
+          position={1}
+          count={1}
+          request={{
+            kind: "chrome_tab",
+            requestId: "req-connect-cancel",
+            threadId: THREAD,
+            participantId: null,
+            agentLabel: "Claude",
+            createdAt: "2026-12-08T08:00:00.000Z",
+            phase: "connecting",
+            tabs: [],
+          }}
+        />,
+      );
+      // Without a label from the computer, the card says Chrome.
+      await expect
+        .element(page.getByTestId("computer-approval-heading"))
+        .toHaveTextContent("Claude wants to use a tab in Chrome");
+      await page.getByRole("button", { name: "Cancel" }).click();
+      await vi.waitFor(() =>
+        expect(computerApi.respondApproval).toHaveBeenCalledWith({
+          requestId: "req-connect-cancel",
+          decision: "deny",
+        }),
+      );
+      await screen.unmount();
+    });
+  });
+
+  describe("live control rows", () => {
+    it("names the browser a tab is in, and keeps Chrome short", () => {
+      const tab = {
+        grantId: "g",
+        kind: "chrome_tab",
+        threadId: THREAD,
+        participantId: null,
+        agentLabel: "Claude",
+        targetLabel: "Payments",
+        approvedOrigin: "https://dashboard.stripe.com",
+        status: "active",
+        expiresAtMs: 0,
+      } as const;
+      expect(grantTargetText(tab)).toBe("dashboard.stripe.com in Chrome");
+      expect(grantTargetText({ ...tab, chromeBrowserLabel: "Google Chrome" })).toBe(
+        "dashboard.stripe.com in Chrome",
+      );
+      expect(grantTargetText({ ...tab, chromeBrowserLabel: "Brave" })).toBe(
+        "dashboard.stripe.com in Brave",
+      );
+    });
+
+    it("shows what agents control here and elsewhere, with Pause, Resume, Stop and Stop all", async () => {
+      const control = selectThreadComputerControl(
+        {
+          ...BASE_STATUS,
+          activeGrants: [
+            {
+              grantId: "grant-figma",
+              kind: "app",
+              threadId: THREAD,
+              participantId: null,
+              agentLabel: "Claude",
+              targetLabel: "Figma",
+              bundleId: "com.figma.Desktop",
+              status: "active",
+              lastMode: "background",
+              lastAction: "Clicking Export",
+              expiresAtMs: Date.now() + 15_000,
+            },
+            {
+              grantId: "grant-tab",
+              kind: "chrome_tab",
+              threadId: THREAD,
+              participantId: null,
+              agentLabel: "Claude",
+              targetLabel: "Orders",
+              approvedOrigin: "https://admin.example.com",
+              chromeTargetId: "target-a",
+              status: "paused",
+              expiresAtMs: Date.now() + 15_000,
+            },
+            {
+              grantId: "grant-other",
+              kind: "app",
+              threadId: OTHER_THREAD,
+              participantId: null,
+              agentLabel: "Codex",
+              targetLabel: "Notes",
+              status: "active",
+              expiresAtMs: Date.now() + 15_000,
+            },
+          ],
+          pendingApprovals: [
+            {
+              kind: "app",
+              requestId: "req-elsewhere",
+              threadId: OTHER_THREAD,
+              participantId: null,
+              agentLabel: "Codex",
+              bundleId: "com.apple.Notes",
+              appName: "Notes",
+              isBrowser: false,
+              allowWholeWindowBrowser: false,
+              createdAt: "2026-12-08T08:00:00.000Z",
+            },
+          ],
+        },
+        THREAD,
+      );
+      const screen = await mountInRouter(
+        <ComputerLiveControlRows environmentId={MAC} control={control} />,
+      );
+
+      const figma = page.getByText("Claude controls Figma");
+      await expect.element(figma, { timeout: 5_000 }).toBeVisible();
+      await expect.element(page.getByText("Background", { exact: true })).toBeVisible();
+      await expect
+        .element(page.getByTestId("computer-live-control-action"))
+        .toHaveTextContent("· Clicking Export");
+      await expect
+        .element(page.getByText("Claude controls admin.example.com in Chrome"))
+        .toBeVisible();
+      await vi.waitFor(
+        () =>
+          expect(page.getByTestId("computer-live-control-elsewhere").element().textContent).toMatch(
+            /^Agents in other threads control 1 app or tab/,
+          ),
+        { timeout: 5_000 },
+      );
+      await vi.waitFor(
+        () =>
+          expect(page.getByTestId("computer-live-control-waiting").element().textContent).toMatch(
+            /^An agent in another thread is waiting for your OK/,
+          ),
+        { timeout: 5_000 },
+      );
+
+      await page.getByRole("button", { name: "Pause" }).click();
+      await vi.waitFor(() =>
+        expect(computerApi.pauseGrant).toHaveBeenCalledWith({
+          grantId: "grant-figma",
+          paused: true,
+        }),
+      );
+      await page.getByRole("button", { name: "Resume" }).click();
+      await vi.waitFor(() =>
+        expect(computerApi.pauseGrant).toHaveBeenCalledWith({
+          grantId: "grant-tab",
+          paused: false,
+        }),
+      );
+      await page.getByRole("button", { name: "Stop", exact: true }).first().click();
+      await vi.waitFor(() =>
+        expect(computerApi.stopGrant).toHaveBeenCalledWith({
+          grantId: "grant-figma",
+          reason: "USER_STOP",
+        }),
+      );
+      await page.getByRole("button", { name: "Stop all" }).click();
+      await vi.waitFor(() => expect(computerApi.stopAll).toHaveBeenCalledTimes(1));
+      await screen.unmount();
+    });
+
+    it("hides Resume where the client can't resume, and draws nothing with no control", async () => {
+      const paused = selectThreadComputerControl(
+        {
+          ...BASE_STATUS,
+          trustedClient: false,
+          activeGrants: [
+            {
+              grantId: "grant-paused",
+              kind: "app",
+              threadId: THREAD,
+              participantId: null,
+              agentLabel: "Claude",
+              targetLabel: "Figma",
+              status: "paused",
+              expiresAtMs: Date.now() + 15_000,
+            },
+          ],
+        },
+        THREAD,
+      );
+      const screen = await mountInRouter(
+        <>
+          <ComputerLiveControlRows environmentId={MAC} control={paused} />
+          <div data-testid="empty-rows">
+            <ComputerLiveControlRows
+              environmentId={MAC}
+              control={selectThreadComputerControl(BASE_STATUS, THREAD)}
+            />
+          </div>
+        </>,
+      );
+      await expect
+        .element(page.getByText("Claude controls Figma"), { timeout: 5_000 })
+        .toBeVisible();
+      await expect.element(page.getByText("Paused")).toBeVisible();
+      expect(document.body.textContent).not.toContain("Resume");
+      await expect.element(page.getByRole("button", { name: "Stop", exact: true })).toBeVisible();
+      expect(document.querySelector('[data-testid="empty-rows"]')?.childElementCount).toBe(0);
+      await screen.unmount();
+    });
+  });
+});

@@ -110,6 +110,7 @@ const makeElectronShellLayer = (openedExternalUrl: Deferred.Deferred<string>) =>
         : Effect.succeed(false),
     openPath: () => Effect.die("unexpected openPath"),
     openScreenClip: () => Effect.die("unexpected openScreenClip"),
+    openMacosPrivacySettings: () => Effect.die("unexpected openMacosPrivacySettings"),
     copyText: () => Effect.die("unexpected copyText"),
   } satisfies ElectronShell.ElectronShellShape);
 

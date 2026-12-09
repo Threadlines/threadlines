@@ -27,6 +27,13 @@ export const DesktopBackendBootstrap = Schema.Struct({
    * inherits them. The server then skips its own blocking probe at startup.
    */
   shellEnvironmentPrepared: Schema.optional(Schema.Boolean),
+  /**
+   * Loopback URL (`http://127.0.0.1:<port>`) and per-launch bearer secret for
+   * this desktop instance's local computer-use and real-Chrome control bridge.
+   * Passed exclusively to the local backend spawned by this desktop app.
+   */
+  desktopControlUrl: Schema.optional(TrimmedNonEmptyString),
+  desktopControlToken: Schema.optional(TrimmedNonEmptyString),
 });
 
 export type DesktopBackendBootstrap = typeof DesktopBackendBootstrap.Type;

@@ -53,6 +53,7 @@ const mainCaller = (): McpInvocationScope => ({
   pages: true,
   commands: false,
   device: false,
+  computer: false,
   roomTools: new Set(roomToolsFor(undefined)),
 });
 

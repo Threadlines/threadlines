@@ -406,6 +406,8 @@ export const resolveServerConfig = (
     );
     const desktopBootstrapToken = bootstrap?.desktopBootstrapToken;
     const desktopLaunchId = bootstrap?.desktopLaunchId;
+    const desktopControlUrl = bootstrap?.desktopControlUrl;
+    const desktopControlToken = bootstrap?.desktopControlToken;
     const shellEnvironmentPrepared = bootstrap?.shellEnvironmentPrepared === true;
     const autoBootstrapProjectFromCwd = Option.getOrElse(
       resolveOptionPrecedence(
@@ -497,6 +499,8 @@ export const resolveServerConfig = (
       startupPresentation,
       desktopBootstrapToken,
       desktopLaunchId,
+      desktopControlUrl,
+      desktopControlToken,
       shellEnvironmentPrepared,
       autoBootstrapProjectFromCwd,
       logWebSocketEvents,

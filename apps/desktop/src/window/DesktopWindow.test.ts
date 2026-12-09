@@ -212,6 +212,7 @@ const electronShellLayer = Layer.succeed(ElectronShell.ElectronShell, {
   openExternal: () => Effect.succeed(true),
   openPath: () => Effect.succeed(true),
   openScreenClip: () => Effect.succeed(true),
+  openMacosPrivacySettings: () => Effect.succeed(true),
   copyText: () => Effect.void,
 } satisfies ElectronShell.ElectronShellShape);
 
@@ -1711,6 +1712,7 @@ describe("DesktopWindow", () => {
           openExternal: () => Effect.succeed(true),
           openPath: () => Effect.succeed(true),
           openScreenClip,
+          openMacosPrivacySettings: () => Effect.succeed(true),
           copyText: () => Effect.void,
         },
       });
@@ -1762,6 +1764,7 @@ describe("DesktopWindow", () => {
           openExternal: () => Effect.succeed(true),
           openPath: () => Effect.succeed(true),
           openScreenClip,
+          openMacosPrivacySettings: () => Effect.succeed(true),
           copyText: () => Effect.void,
         },
       });
@@ -1803,6 +1806,7 @@ describe("DesktopWindow", () => {
           openExternal: () => Effect.succeed(true),
           openPath: () => Effect.succeed(true),
           openScreenClip,
+          openMacosPrivacySettings: () => Effect.succeed(true),
           copyText: () => Effect.void,
         },
       });
@@ -1924,6 +1928,7 @@ describe("DesktopWindow", () => {
           openExternal: () => Effect.succeed(true),
           openPath: () => Effect.succeed(true),
           openScreenClip,
+          openMacosPrivacySettings: () => Effect.succeed(true),
           copyText: () => Effect.void,
         },
       });

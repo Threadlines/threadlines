@@ -28,6 +28,7 @@ import {
 } from "@threadlines/contracts";
 
 import * as DesktopBackendConfiguration from "./DesktopBackendConfiguration.ts";
+import * as DesktopControlServer from "../computerUse/DesktopControlServer.ts";
 import * as DesktopCrashReport from "../app/DesktopCrashReport.ts";
 import * as DesktopObservability from "../app/DesktopObservability.ts";
 import * as DesktopState from "../app/DesktopState.ts";
@@ -456,6 +457,7 @@ const makeDesktopBackendManager = Effect.fn("makeDesktopBackendManager")(functio
   const backendOutputLog = yield* DesktopObservability.DesktopBackendOutputLog;
   const desktopState = yield* DesktopState.DesktopState;
   const desktopWindow = yield* DesktopWindow.DesktopWindow;
+  const desktopControl = yield* Effect.serviceOption(DesktopControlServer.DesktopControlServer);
   const startupFailurePrompt = yield* DesktopStartupFailurePrompt.DesktopStartupFailurePrompt;
   const startupStatusWindow = yield* DesktopStartupStatusWindow.DesktopStartupStatusWindow;
   const databaseRecovery = yield* DesktopDatabaseRecovery.DesktopDatabaseRecovery;
@@ -777,6 +779,9 @@ const makeDesktopBackendManager = Effect.fn("makeDesktopBackendManager")(functio
                   });
                 }
                 yield* Ref.set(desktopState.backendReady, false);
+                if (Option.isSome(desktopControl)) {
+                  yield* desktopControl.value.onBackendExited;
+                }
               }
 
               if (!isCurrentRun || !nextState.desiredRunning) {
@@ -1293,6 +1298,9 @@ const makeDesktopBackendManager = Effect.fn("makeDesktopBackendManager")(functio
       onSome: (fiber) => Fiber.interrupt(fiber).pipe(Effect.asVoid),
     });
     yield* startupStatusWindow.close;
+    if (Option.isSome(desktopControl)) {
+      yield* desktopControl.value.onBackendExited;
+    }
     yield* Option.match(active, {
       onNone: () => Effect.void,
       onSome: (run) => closeRun(run, options),

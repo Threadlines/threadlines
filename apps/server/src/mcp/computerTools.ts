@@ -1,0 +1,404 @@
+/**
+ * Native macOS computer-use and zero-extension real Chrome MCP tools
+ * (`docs/design/native-computer-use-and-chrome.md`), served at `/mcp/computer`
+ * by `McpComputerServer`.
+ *
+ * Kept small and orthogonal to `threadlines_browser` (built-in dev preview panel)
+ * and `threadlines_device` (mobile simulators).
+ */
+import {
+  ChromeClickToolInput,
+  ChromeConnectToolInput,
+  ChromeNavigateToolInput,
+  ChromeOpenTabToolInput,
+  ChromePressToolInput,
+  ChromeReleaseToolInput,
+  ChromeScreenshotToolInput,
+  ChromeScrollToolInput,
+  ChromeSelectToolInput,
+  ChromeSnapshotToolInput,
+  ChromeStatusToolInput,
+  ChromeTypeToolInput,
+  ComputerAppsToolInput,
+  ComputerAppToolInput,
+  ComputerClickToolInput,
+  ComputerDragToolInput,
+  ComputerPressToolInput,
+  ComputerScreenshotToolInput,
+  ComputerScrollToolInput,
+  ComputerSnapshotToolInput,
+  ComputerTypeToolInput,
+} from "@threadlines/contracts";
+import * as Schema from "effect/Schema";
+import { Tool } from "effect/ai";
+
+import { loadedOnDemand, loadedUpFront } from "./toolLoading.ts";
+
+export const COMPUTER_MCP_SERVER_NAME = "threadlines_computer";
+
+export const COMPUTER_APPS_TOOL_NAME = "computer_apps";
+export const COMPUTER_SNAPSHOT_TOOL_NAME = "computer_snapshot";
+export const COMPUTER_SCREENSHOT_TOOL_NAME = "computer_screenshot";
+export const COMPUTER_CLICK_TOOL_NAME = "computer_click";
+export const COMPUTER_TYPE_TOOL_NAME = "computer_type";
+export const COMPUTER_PRESS_TOOL_NAME = "computer_press";
+export const COMPUTER_DRAG_TOOL_NAME = "computer_drag";
+export const COMPUTER_SCROLL_TOOL_NAME = "computer_scroll";
+export const COMPUTER_APP_TOOL_NAME = "computer_app";
+
+export const CHROME_CONNECT_TOOL_NAME = "chrome_connect";
+export const CHROME_OPEN_TAB_TOOL_NAME = "chrome_open_tab";
+export const CHROME_NAVIGATE_TOOL_NAME = "chrome_navigate";
+export const CHROME_STATUS_TOOL_NAME = "chrome_status";
+export const CHROME_SNAPSHOT_TOOL_NAME = "chrome_snapshot";
+export const CHROME_SCREENSHOT_TOOL_NAME = "chrome_screenshot";
+export const CHROME_CLICK_TOOL_NAME = "chrome_click";
+export const CHROME_TYPE_TOOL_NAME = "chrome_type";
+export const CHROME_PRESS_TOOL_NAME = "chrome_press";
+export const CHROME_SCROLL_TOOL_NAME = "chrome_scroll";
+export const CHROME_SELECT_TOOL_NAME = "chrome_select";
+export const CHROME_RELEASE_TOOL_NAME = "chrome_release";
+
+export const COMPUTER_TOOL_NAMES = [
+  COMPUTER_APPS_TOOL_NAME,
+  COMPUTER_SNAPSHOT_TOOL_NAME,
+  COMPUTER_SCREENSHOT_TOOL_NAME,
+  COMPUTER_CLICK_TOOL_NAME,
+  COMPUTER_TYPE_TOOL_NAME,
+  COMPUTER_PRESS_TOOL_NAME,
+  COMPUTER_DRAG_TOOL_NAME,
+  COMPUTER_SCROLL_TOOL_NAME,
+  COMPUTER_APP_TOOL_NAME,
+  CHROME_CONNECT_TOOL_NAME,
+  CHROME_OPEN_TAB_TOOL_NAME,
+  CHROME_NAVIGATE_TOOL_NAME,
+  CHROME_STATUS_TOOL_NAME,
+  CHROME_SNAPSHOT_TOOL_NAME,
+  CHROME_SCREENSHOT_TOOL_NAME,
+  CHROME_CLICK_TOOL_NAME,
+  CHROME_TYPE_TOOL_NAME,
+  CHROME_PRESS_TOOL_NAME,
+  CHROME_SCROLL_TOOL_NAME,
+  CHROME_SELECT_TOOL_NAME,
+  CHROME_RELEASE_TOOL_NAME,
+] as const;
+
+export const CLAUDE_COMPUTER_TOOL_IDS = COMPUTER_TOOL_NAMES.map(
+  (name) => `mcp__${COMPUTER_MCP_SERVER_NAME}__${name}`,
+);
+
+const GenericResult = Schema.Record(Schema.String, Schema.Unknown);
+
+export const ComputerAppsTool = loadedUpFront(
+  Tool.make(COMPUTER_APPS_TOOL_NAME, {
+    description:
+      "List running macOS apps (appName, bundleId, pid, windowCount, approved). Window titles, windowIds, and bounds are returned only for apps approved in this thread.",
+    parameters: ComputerAppsToolInput,
+    success: GenericResult,
+  })
+    .annotate(Tool.Title, "List Mac apps")
+    .annotate(Tool.Readonly, true)
+    .annotate(Tool.Destructive, false)
+    .annotate(Tool.Idempotent, true)
+    .annotate(Tool.OpenWorld, false),
+);
+
+export const ComputerSnapshotTool = loadedUpFront(
+  Tool.make(COMPUTER_SNAPSHOT_TOOL_NAME, {
+    description:
+      "Read an approved macOS window's Accessibility tree with [ref=eN] and snapshotId. Pass ocr=true for canvas or PDF apps using Apple Vision OCR.",
+    parameters: ComputerSnapshotToolInput,
+    success: GenericResult,
+  })
+    .annotate(Tool.Title, "Snapshot Mac window")
+    .annotate(Tool.Readonly, true)
+    .annotate(Tool.Destructive, false)
+    .annotate(Tool.Idempotent, true)
+    .annotate(Tool.OpenWorld, true),
+);
+
+export const ComputerScreenshotTool = loadedOnDemand(
+  Tool.make(COMPUTER_SCREENSHOT_TOOL_NAME, {
+    description:
+      "Capture one approved macOS window (or a logical-point crop inside it) via ScreenCaptureKit, excluding overlapping windows and scaled 1:1 to logical screen points.",
+    parameters: ComputerScreenshotToolInput,
+    success: GenericResult,
+  })
+    .annotate(Tool.Title, "Screenshot Mac window")
+    .annotate(Tool.Readonly, true)
+    .annotate(Tool.Destructive, false)
+    .annotate(Tool.Idempotent, true)
+    .annotate(Tool.OpenWorld, true),
+);
+
+export const ComputerClickTool = loadedOnDemand(
+  Tool.make(COMPUTER_CLICK_TOOL_NAME, {
+    description:
+      "Click, double-click, or right-click an approved Mac window by ref + snapshotId (prefers non-blocking background AXPress) or window-relative {x, y}.",
+    parameters: ComputerClickToolInput,
+    success: GenericResult,
+  })
+    .annotate(Tool.Title, "Click in Mac app")
+    .annotate(Tool.Readonly, false)
+    .annotate(Tool.Destructive, true)
+    .annotate(Tool.Idempotent, false)
+    .annotate(Tool.OpenWorld, true),
+);
+
+export const ComputerTypeTool = loadedOnDemand(
+  Tool.make(COMPUTER_TYPE_TOOL_NAME, {
+    description:
+      "Type text into an approved Mac window ref + snapshotId or focused field. clear=false inserts at the caret without wiping drafts; clear=true replaces the field.",
+    parameters: ComputerTypeToolInput,
+    success: GenericResult,
+  })
+    .annotate(Tool.Title, "Type in Mac app")
+    .annotate(Tool.Readonly, false)
+    .annotate(Tool.Destructive, true)
+    .annotate(Tool.Idempotent, false)
+    .annotate(Tool.OpenWorld, true),
+);
+
+export const ComputerPressTool = loadedOnDemand(
+  Tool.make(COMPUTER_PRESS_TOOL_NAME, {
+    description:
+      "Press a key or keyboard shortcut (such as Enter, Escape, Tab, or Meta+k) inside an approved Mac window after verifying frontmost focus.",
+    parameters: ComputerPressToolInput,
+    success: GenericResult,
+  })
+    .annotate(Tool.Title, "Press key in Mac app")
+    .annotate(Tool.Readonly, false)
+    .annotate(Tool.Destructive, true)
+    .annotate(Tool.Idempotent, false)
+    .annotate(Tool.OpenWorld, true),
+);
+
+export const ComputerDragTool = loadedOnDemand(
+  Tool.make(COMPUTER_DRAG_TOOL_NAME, {
+    description: "Drag between two window-relative logical points inside an approved Mac window.",
+    parameters: ComputerDragToolInput,
+    success: GenericResult,
+  })
+    .annotate(Tool.Title, "Drag in Mac app")
+    .annotate(Tool.Readonly, false)
+    .annotate(Tool.Destructive, true)
+    .annotate(Tool.Idempotent, false)
+    .annotate(Tool.OpenWorld, true),
+);
+
+export const ComputerScrollTool = loadedOnDemand(
+  Tool.make(COMPUTER_SCROLL_TOOL_NAME, {
+    description: "Scroll inside an approved Mac window.",
+    parameters: ComputerScrollToolInput,
+    success: GenericResult,
+  })
+    .annotate(Tool.Title, "Scroll Mac window")
+    .annotate(Tool.Readonly, false)
+    .annotate(Tool.Destructive, false)
+    .annotate(Tool.Idempotent, false)
+    .annotate(Tool.OpenWorld, true),
+);
+
+export const ComputerAppTool = loadedOnDemand(
+  Tool.make(COMPUTER_APP_TOOL_NAME, {
+    description:
+      "Launch an approved Mac app, focus/move/resize one of its windows, or invoke a native menu bar item (such as ['File', 'Export...']).",
+    parameters: ComputerAppToolInput,
+    success: GenericResult,
+  })
+    .annotate(Tool.Title, "Control Mac app window or menu")
+    .annotate(Tool.Readonly, false)
+    .annotate(Tool.Destructive, true)
+    .annotate(Tool.Idempotent, false)
+    .annotate(Tool.OpenWorld, true),
+);
+
+export const ChromeConnectTool = loadedUpFront(
+  Tool.make(CHROME_CONNECT_TOOL_NAME, {
+    description:
+      "Ask the user to pick and share one already-open tab from their real Chrome browser. Use chrome_open_tab instead when you want to open a specific URL in a new background tab. Returns a single-tab grantId once approved.",
+    parameters: ChromeConnectToolInput,
+    success: GenericResult,
+  })
+    .annotate(Tool.Title, "Connect to real Chrome tab")
+    .annotate(Tool.Readonly, false)
+    .annotate(Tool.Destructive, false)
+    .annotate(Tool.Idempotent, false)
+    .annotate(Tool.OpenWorld, true),
+);
+
+export const ChromeOpenTabTool = loadedUpFront(
+  Tool.make(CHROME_OPEN_TAB_TOOL_NAME, {
+    description:
+      "Ask the user to approve opening a specific http or https URL in a new background tab in their real Chrome browser without bringing Chrome to the front. Use this when the page is not already open or when you need a different origin than an existing grant. Returns a single-tab grantId locked to that URL's origin once approved.",
+    parameters: ChromeOpenTabToolInput,
+    success: GenericResult,
+  })
+    .annotate(Tool.Title, "Open URL in real Chrome tab")
+    .annotate(Tool.Readonly, false)
+    .annotate(Tool.Destructive, false)
+    .annotate(Tool.Idempotent, false)
+    .annotate(Tool.OpenWorld, true),
+);
+
+export const ChromeNavigateTool = loadedOnDemand(
+  Tool.make(CHROME_NAVIGATE_TOOL_NAME, {
+    description:
+      "Navigate an approved real Chrome tab to another URL on the exact same origin (scheme, host, and port) without asking for approval again. Advances documentGeneration; call chrome_snapshot before acting on the new page. Rejected for other origins (use chrome_open_tab instead).",
+    parameters: ChromeNavigateToolInput,
+    success: GenericResult,
+  })
+    .annotate(Tool.Title, "Navigate real Chrome tab")
+    .annotate(Tool.Readonly, false)
+    .annotate(Tool.Destructive, true)
+    .annotate(Tool.Idempotent, false)
+    .annotate(Tool.OpenWorld, true),
+);
+
+export const ChromeStatusTool = loadedOnDemand(
+  Tool.make(CHROME_STATUS_TOOL_NAME, {
+    description:
+      "Inspect the status, sanitized URL, documentGeneration, and pause state (such as SSO_POPUP_OPENED) of an approved real Chrome tab grant.",
+    parameters: ChromeStatusToolInput,
+    success: GenericResult,
+  })
+    .annotate(Tool.Title, "Check real Chrome tab status")
+    .annotate(Tool.Readonly, true)
+    .annotate(Tool.Destructive, false)
+    .annotate(Tool.Idempotent, true)
+    .annotate(Tool.OpenWorld, false),
+);
+
+export const ChromeSnapshotTool = loadedUpFront(
+  Tool.make(CHROME_SNAPSHOT_TOOL_NAME, {
+    description:
+      "Read the aria snapshot ([ref=eN]), documentGeneration, approved-origin console errors, and query-stripped failed requests of an approved real Chrome tab.",
+    parameters: ChromeSnapshotToolInput,
+    success: GenericResult,
+  })
+    .annotate(Tool.Title, "Snapshot real Chrome tab")
+    .annotate(Tool.Readonly, true)
+    .annotate(Tool.Destructive, false)
+    .annotate(Tool.Idempotent, true)
+    .annotate(Tool.OpenWorld, true),
+);
+
+export const ChromeScreenshotTool = loadedOnDemand(
+  Tool.make(CHROME_SCREENSHOT_TOOL_NAME, {
+    description:
+      "Capture the viewport of an approved real Chrome tab as an image. Blocked automatically if cross-origin or sandboxed iframes are present.",
+    parameters: ChromeScreenshotToolInput,
+    success: GenericResult,
+  })
+    .annotate(Tool.Title, "Screenshot real Chrome tab")
+    .annotate(Tool.Readonly, true)
+    .annotate(Tool.Destructive, false)
+    .annotate(Tool.Idempotent, true)
+    .annotate(Tool.OpenWorld, true),
+);
+
+export const ChromeClickTool = loadedOnDemand(
+  Tool.make(CHROME_CLICK_TOOL_NAME, {
+    description:
+      "Click an element ref (from chrome_snapshot) in an approved real Chrome tab without stealing focus. Requires expectedGeneration.",
+    parameters: ChromeClickToolInput,
+    success: GenericResult,
+  })
+    .annotate(Tool.Title, "Click in real Chrome tab")
+    .annotate(Tool.Readonly, false)
+    .annotate(Tool.Destructive, true)
+    .annotate(Tool.Idempotent, false)
+    .annotate(Tool.OpenWorld, true),
+);
+
+export const ChromeTypeTool = loadedOnDemand(
+  Tool.make(CHROME_TYPE_TOOL_NAME, {
+    description:
+      "Type text into an element ref in an approved real Chrome tab without stealing focus. Requires expectedGeneration.",
+    parameters: ChromeTypeToolInput,
+    success: GenericResult,
+  })
+    .annotate(Tool.Title, "Type in real Chrome tab")
+    .annotate(Tool.Readonly, false)
+    .annotate(Tool.Destructive, true)
+    .annotate(Tool.Idempotent, false)
+    .annotate(Tool.OpenWorld, true),
+);
+
+export const ChromePressTool = loadedOnDemand(
+  Tool.make(CHROME_PRESS_TOOL_NAME, {
+    description: "Press a key or shortcut inside an approved real Chrome tab.",
+    parameters: ChromePressToolInput,
+    success: GenericResult,
+  })
+    .annotate(Tool.Title, "Press key in real Chrome tab")
+    .annotate(Tool.Readonly, false)
+    .annotate(Tool.Destructive, true)
+    .annotate(Tool.Idempotent, false)
+    .annotate(Tool.OpenWorld, true),
+);
+
+export const ChromeScrollTool = loadedOnDemand(
+  Tool.make(CHROME_SCROLL_TOOL_NAME, {
+    description: "Scroll an approved real Chrome tab.",
+    parameters: ChromeScrollToolInput,
+    success: GenericResult,
+  })
+    .annotate(Tool.Title, "Scroll real Chrome tab")
+    .annotate(Tool.Readonly, false)
+    .annotate(Tool.Destructive, false)
+    .annotate(Tool.Idempotent, false)
+    .annotate(Tool.OpenWorld, true),
+);
+
+export const ChromeSelectTool = loadedOnDemand(
+  Tool.make(CHROME_SELECT_TOOL_NAME, {
+    description:
+      "Select option values on a visible <select> ref in an approved real Chrome tab. Requires expectedGeneration.",
+    parameters: ChromeSelectToolInput,
+    success: GenericResult,
+  })
+    .annotate(Tool.Title, "Select option in real Chrome tab")
+    .annotate(Tool.Readonly, false)
+    .annotate(Tool.Destructive, true)
+    .annotate(Tool.Idempotent, false)
+    .annotate(Tool.OpenWorld, true),
+);
+
+export const ChromeReleaseTool = loadedOnDemand(
+  Tool.make(CHROME_RELEASE_TOOL_NAME, {
+    description:
+      "Release Threadlines' control of a shared real Chrome tab and detach cleanly without closing the tab.",
+    parameters: ChromeReleaseToolInput,
+    success: GenericResult,
+  })
+    .annotate(Tool.Title, "Release real Chrome tab")
+    .annotate(Tool.Readonly, false)
+    .annotate(Tool.Destructive, false)
+    .annotate(Tool.Idempotent, true)
+    .annotate(Tool.OpenWorld, false),
+);
+
+export const COMPUTER_TOOLS = [
+  ComputerAppsTool,
+  ComputerSnapshotTool,
+  ComputerScreenshotTool,
+  ComputerClickTool,
+  ComputerTypeTool,
+  ComputerPressTool,
+  ComputerDragTool,
+  ComputerScrollTool,
+  ComputerAppTool,
+  ChromeConnectTool,
+  ChromeOpenTabTool,
+  ChromeNavigateTool,
+  ChromeStatusTool,
+  ChromeSnapshotTool,
+  ChromeScreenshotTool,
+  ChromeClickTool,
+  ChromeTypeTool,
+  ChromePressTool,
+  ChromeScrollTool,
+  ChromeSelectTool,
+  ChromeReleaseTool,
+];

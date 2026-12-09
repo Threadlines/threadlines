@@ -38,6 +38,7 @@ import type {
 import type * as EffectAcpSchema from "effect-acp/schema";
 
 import { COMMANDS_MCP_SERVER_NAME } from "../../mcp/commandTools.ts";
+import { COMPUTER_MCP_SERVER_NAME } from "../../mcp/computerTools.ts";
 import { DEVICE_MCP_SERVER_NAME } from "../../mcp/deviceTools.ts";
 import { BROWSER_MCP_SERVER_NAME } from "../../mcp/McpHttpServer.ts";
 import { PAGES_MCP_SERVER_NAME } from "../../mcp/pageTools.ts";
@@ -2361,6 +2362,7 @@ const RESERVED_THREADLINES_MCP_SERVER_NAMES = new Set<string>([
   PAGES_MCP_SERVER_NAME.toLowerCase(),
   COMMANDS_MCP_SERVER_NAME.toLowerCase(),
   DEVICE_MCP_SERVER_NAME.toLowerCase(),
+  COMPUTER_MCP_SERVER_NAME.toLowerCase(),
 ]);
 
 /**

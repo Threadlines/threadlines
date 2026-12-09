@@ -476,6 +476,9 @@ contextBridge.exposeInMainWorld("desktopBridge", {
       ...(position === undefined ? {} : { position }),
     }),
   openExternal: (url: string) => ipcRenderer.invoke(IpcChannels.OPEN_EXTERNAL_CHANNEL, url),
+  openComputerPrivacySettings: (pane) =>
+    ipcRenderer.invoke(IpcChannels.OPEN_COMPUTER_PRIVACY_SETTINGS_CHANNEL, pane),
+  relaunchApp: () => ipcRenderer.invoke(IpcChannels.RELAUNCH_APP_CHANNEL),
   onMenuAction: (listener) => {
     const wrappedListener = (
       _event: Electron.IpcRendererEvent,

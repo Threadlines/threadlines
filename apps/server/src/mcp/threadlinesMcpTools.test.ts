@@ -8,6 +8,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import { BrowserScreenshotToolkit, BrowserStandardToolkit } from "./browserTools.ts";
 import { ASK_USER_TO_RUN_TOOL_NAME, AskUserToRunTool } from "./commandTools.ts";
+import { COMPUTER_TOOLS } from "./computerTools.ts";
 import {
   DEFERRED_DISPATCH_TOOL_NAMES,
   DeferredToolCallTool,
@@ -63,6 +64,10 @@ describe("THREADLINES_MCP_TOOL_INVENTORY", () => {
     expect([...THREADLINES_MCP_TOOL_INVENTORY.threadlines_device].toSorted()).toEqual(
       DEVICE_TOOLS.map((tool) => tool.name).toSorted(),
     );
+
+    expect([...THREADLINES_MCP_TOOL_INVENTORY.threadlines_computer].toSorted()).toEqual(
+      COMPUTER_TOOLS.map((tool) => tool.name).toSorted(),
+    );
   });
 
   it("annotates every up-front tool with antigravity/alwaysLoad and every on-demand tool with anthropic/alwaysLoad: false", () => {
@@ -77,6 +82,7 @@ describe("THREADLINES_MCP_TOOL_INVENTORY", () => {
       FindVsCodeThemeTool,
       AskUserToRunTool,
       ...DEVICE_TOOLS,
+      ...COMPUTER_TOOLS,
       DeferredToolHelpTool,
       DeferredToolCallTool,
     ];

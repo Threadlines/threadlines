@@ -413,6 +413,7 @@ export function createMockEnvironmentApi(input: {
     previewAutomation: input.previewAutomation ?? ({} as EnvironmentApi["previewAutomation"]),
     previewLoopback: {} as EnvironmentApi["previewLoopback"],
     device: {} as EnvironmentApi["device"],
+    computer: {} as EnvironmentApi["computer"],
     filesystem: {
       browse: input.browse,
     },

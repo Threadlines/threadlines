@@ -292,6 +292,22 @@ import type {
   DeviceUpdateToolInput,
 } from "./device.ts";
 import type {
+  ComputerControlStatus,
+  ComputerDisconnectChromeInput,
+  ComputerDisconnectChromeResult,
+  ComputerRefreshApprovalTabsInput,
+  ComputerRefreshApprovalTabsResult,
+  ComputerGetStateInput,
+  ComputerPauseGrantInput,
+  ComputerRespondApprovalInput,
+  ComputerRespondApprovalResult,
+  ComputerStopAllInput,
+  ComputerStopAllResult,
+  ComputerStopGrantInput,
+  ComputerUpdateAppListInput,
+  ComputerUpdateAppListResult,
+} from "./computerUse.ts";
+import type {
   PreviewLocalServer,
   PreviewTunnelCredit,
   PreviewTunnelEvent,
@@ -615,6 +631,14 @@ export const DesktopTaskbarThreadSummarySchema = Schema.Struct({
   state: DesktopTaskbarThreadStateSchema,
   waitingOn: Schema.optionalKey(Schema.String),
 });
+
+/** The macOS privacy panes Settings › Computer & Chrome links to. */
+export const DesktopComputerPrivacyPaneSchema = Schema.Literals([
+  "accessibility",
+  "screen_recording",
+  "files_and_folders",
+]);
+export type DesktopComputerPrivacyPane = typeof DesktopComputerPrivacyPaneSchema.Type;
 
 export interface DesktopTaskbarStatusInput {
   /**
@@ -2116,6 +2140,18 @@ export interface DesktopBridge {
     position?: { x: number; y: number },
   ) => Promise<T | null>;
   openExternal: (url: string) => Promise<boolean>;
+  /**
+   * Opens one macOS System Settings privacy pane for agent computer control
+   * (docs/design/native-computer-use-and-chrome.md): Accessibility, Screen
+   * Recording, or Files & Folders (Chrome's folder). Fixed panes only, never a
+   * URL from the page. Absent on older desktop builds and outside macOS.
+   */
+  openComputerPrivacySettings?: (pane: DesktopComputerPrivacyPane) => Promise<void>;
+  /**
+   * Quits and reopens the app, for macOS permissions (Screen Recording) that
+   * only take effect after a restart. Absent on older desktop builds.
+   */
+  relaunchApp?: () => Promise<void>;
   setTaskbarStatus?: (input: DesktopTaskbarStatusInput) => Promise<void>;
   /**
    * Whether the app window has focus, as the window itself knows it; null
@@ -2396,6 +2432,32 @@ export interface EnvironmentApi {
     claim: (claim: PreviewAutomationClaim) => Promise<void>;
     /** Only for servers that advertise `browserLoopbackTunnel`. */
     active: (activity: PreviewAutomationActivity) => Promise<void>;
+  };
+  /**
+   * Agent control of Mac apps and real Chrome tabs on the environment's
+   * machine (docs/design/native-computer-use-and-chrome.md). Only for servers
+   * that advertise `computerControl`. Answering approvals, resuming and
+   * settings changes fail unless the connection is a trusted client.
+   */
+  computer: {
+    getState: (input: ComputerGetStateInput) => Promise<ComputerControlStatus>;
+    /** The state now and after every change, followed again after a reconnect. */
+    subscribeState: (listener: (state: ComputerControlStatus) => void) => () => void;
+    respondApproval: (
+      input: ComputerRespondApprovalInput,
+    ) => Promise<ComputerRespondApprovalResult>;
+    refreshApprovalTabs: (
+      input: ComputerRefreshApprovalTabsInput,
+    ) => Promise<ComputerRefreshApprovalTabsResult>;
+    pauseGrant: (
+      input: ComputerPauseGrantInput,
+    ) => Promise<{ readonly grantId: string; readonly paused: boolean }>;
+    stopGrant: (input: ComputerStopGrantInput) => Promise<{ readonly revoked: boolean }>;
+    stopAll: (input: ComputerStopAllInput) => Promise<ComputerStopAllResult>;
+    updateAppList: (input: ComputerUpdateAppListInput) => Promise<ComputerUpdateAppListResult>;
+    disconnectChrome: (
+      input: ComputerDisconnectChromeInput,
+    ) => Promise<ComputerDisconnectChromeResult>;
   };
   /**
    * Simulators and emulators on the environment's machine

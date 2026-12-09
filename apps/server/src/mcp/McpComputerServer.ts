@@ -1,0 +1,516 @@
+/**
+ * Native macOS computer-use and zero-extension real Chrome MCP endpoint:
+ * `threadlines_computer` at `/mcp/computer`
+ * (`docs/design/native-computer-use-and-chrome.md`).
+ *
+ * Mirrors `McpDeviceServer.ts`:
+ * - Requires a thread-scoped bearer token carrying `scope.computer === true`
+ *   (never issued to side runtimes).
+ * - Checks `outsideLimit` on every request and rejects limited sessions with
+ *   `outsideComputerDetail`.
+ * - Hand-registered so `computer_screenshot` and `chrome_screenshot` return
+ *   native MCP `image` content blocks instead of unreadable base64 strings.
+ */
+import {
+  ChromeClickToolInput,
+  ChromeConnectToolInput,
+  ChromeNavigateToolInput,
+  ChromeOpenTabToolInput,
+  ChromePressToolInput,
+  ChromeReleaseToolInput,
+  ChromeScreenshotToolInput,
+  ChromeScrollToolInput,
+  ChromeSelectToolInput,
+  ChromeSnapshotToolInput,
+  ChromeStatusToolInput,
+  ChromeTypeToolInput,
+  ComputerAppsToolInput,
+  ComputerAppToolInput,
+  ComputerClickToolInput,
+  ComputerControlError,
+  ComputerDragToolInput,
+  ComputerPressToolInput,
+  ComputerScreenshotToolInput,
+  ComputerScrollToolInput,
+  ComputerSnapshotToolInput,
+  ComputerTypeToolInput,
+} from "@threadlines/contracts";
+import * as Cause from "effect/Cause";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+import type * as Types from "effect/Types";
+import { McpProtocol, McpSchema, McpServer, Tool } from "effect/ai";
+import { HttpRouter, HttpServerRequest, type HttpServerResponse } from "effect/http";
+
+import { ComputerControlService } from "../computerUse/ComputerControlService.ts";
+import { makeDailyAnalyticsCounter } from "../telemetry/DailyCounter.ts";
+import {
+  CHROME_CLICK_TOOL_NAME,
+  CHROME_CONNECT_TOOL_NAME,
+  CHROME_NAVIGATE_TOOL_NAME,
+  CHROME_OPEN_TAB_TOOL_NAME,
+  CHROME_PRESS_TOOL_NAME,
+  CHROME_RELEASE_TOOL_NAME,
+  CHROME_SCREENSHOT_TOOL_NAME,
+  CHROME_SCROLL_TOOL_NAME,
+  CHROME_SELECT_TOOL_NAME,
+  CHROME_SNAPSHOT_TOOL_NAME,
+  CHROME_STATUS_TOOL_NAME,
+  CHROME_TYPE_TOOL_NAME,
+  COMPUTER_APPS_TOOL_NAME,
+  COMPUTER_APP_TOOL_NAME,
+  COMPUTER_CLICK_TOOL_NAME,
+  COMPUTER_DRAG_TOOL_NAME,
+  COMPUTER_PRESS_TOOL_NAME,
+  COMPUTER_SCREENSHOT_TOOL_NAME,
+  COMPUTER_SCROLL_TOOL_NAME,
+  COMPUTER_SNAPSHOT_TOOL_NAME,
+  COMPUTER_TOOLS,
+  COMPUTER_TYPE_TOOL_NAME,
+} from "./computerTools.ts";
+import {
+  MCP_COMPUTER_ROUTE_PATH,
+  normalizeMcpHttpResponse,
+  readBearerToken,
+  unauthorizedMcpResponse,
+} from "./McpHttpServer.ts";
+import { type McpInvocationScope, mcpSessionRegistry } from "./McpSessionRegistry.ts";
+import { makeOutsideToolLimits, outsideComputerDetail } from "./outsideToolLimit.ts";
+import { toolMeta } from "./toolLoading.ts";
+
+/** Caller scope for one `/mcp/computer` request, with fresh `outsideLimit`. */
+export class McpComputerInvocation extends Context.Service<
+  McpComputerInvocation,
+  McpInvocationScope
+>()("@threadlines/server/mcp/McpComputerInvocation") {}
+
+const authenticate = Effect.gen(function* () {
+  const limits = yield* makeOutsideToolLimits;
+  return Effect.fn("McpComputerServer.authenticate")(function* (
+    handler: Effect.Effect<
+      HttpServerResponse.HttpServerResponse,
+      Types.unhandled,
+      McpComputerInvocation
+    >,
+  ) {
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    const scope = yield* mcpSessionRegistry.resolve(readBearerToken(request));
+    if (scope === null || !scope.computer) {
+      return unauthorizedMcpResponse;
+    }
+    // Read on every request: outside work can arrive in a session that started without it.
+    const outsideLimit = yield* limits.forScope(scope);
+    return yield* handler.pipe(
+      Effect.provideService(McpComputerInvocation, {
+        ...scope,
+        ...(outsideLimit !== null ? { outsideLimit } : {}),
+      }),
+      Effect.map(normalizeMcpHttpResponse),
+    );
+  });
+});
+
+const AuthenticationLive = HttpRouter.middleware<{
+  provides: McpComputerInvocation;
+}>()(authenticate).layer;
+
+const describe = (tool: Tool.Any) =>
+  new McpSchema.Tool({
+    name: tool.name,
+    description: Tool.getDescription(tool),
+    inputSchema: Tool.getJsonSchema(tool),
+    annotations: {
+      ...Context.getOption(tool.annotations, Tool.Title).pipe(
+        Option.map((title) => ({ title })),
+        Option.getOrUndefined,
+      ),
+      readOnlyHint: Context.get(tool.annotations, Tool.Readonly),
+      destructiveHint: Context.get(tool.annotations, Tool.Destructive),
+      idempotentHint: Context.get(tool.annotations, Tool.Idempotent),
+      openWorldHint: Context.get(tool.annotations, Tool.OpenWorld),
+    },
+    _meta: toolMeta(tool),
+  });
+
+const textResult = (text: string, isError: boolean, structured?: Record<string, unknown>) =>
+  new McpSchema.CallToolResult({
+    isError,
+    ...(structured !== undefined ? { structuredContent: structured } : {}),
+    content: [{ type: "text", text }],
+  });
+
+const isComputerControlError = Schema.is(ComputerControlError);
+
+const failureResult = <E>(cause: Cause.Cause<E>) => {
+  if (Cause.hasInterrupts(cause) || cause.reasons.some(Cause.isDieReason)) {
+    return Effect.failCause(cause).pipe(Effect.orDie);
+  }
+  const error = cause.reasons.find(Cause.isFailReason)?.error;
+  if (isComputerControlError(error)) {
+    return Effect.succeed(
+      textResult(error.detail, true, {
+        code: error.code,
+        detail: error.detail,
+        ...(error.retryable !== undefined ? { retryable: error.retryable } : {}),
+        ...(error.inspectBeforeRetry !== undefined
+          ? { inspectBeforeRetry: error.inspectBeforeRetry }
+          : {}),
+      }),
+    );
+  }
+  const message =
+    typeof error === "object" && error !== null && "message" in error
+      ? String(error.message)
+      : "The computer control tool failed.";
+  return Effect.succeed(textResult(message, true));
+};
+
+const imageResult = (input: {
+  readonly label: string;
+  readonly mimeType: string;
+  readonly base64: string;
+  readonly width: number;
+  readonly height: number;
+  readonly logicalWidth: number;
+  readonly logicalHeight: number;
+  readonly scale: number;
+  readonly extra?: Record<string, unknown> | undefined;
+}) => {
+  const data = new Uint8Array(Buffer.from(input.base64, "base64"));
+  const mimeType = input.mimeType === "image/jpeg" ? "image/jpeg" : "image/png";
+  return new McpSchema.CallToolResult({
+    isError: false,
+    structuredContent: {
+      mimeType,
+      width: input.width,
+      height: input.height,
+      logicalWidth: input.logicalWidth,
+      logicalHeight: input.logicalHeight,
+      scale: input.scale,
+      ...input.extra,
+    },
+    content: [
+      {
+        type: "text",
+        text: `${input.label} (${input.width}x${input.height} px, logical ${input.logicalWidth}x${input.logicalHeight}, scale ${input.scale}).`,
+      },
+      { type: "image", data, mimeType },
+    ],
+  });
+};
+
+const checkCallerAccess = (
+  caller: McpInvocationScope,
+): Effect.Effect<void, ComputerControlError> => {
+  if (!caller.computer || caller.side !== undefined) {
+    return Effect.fail(
+      new ComputerControlError({
+        code: "NOT_ALLOWED",
+        detail: "This agent session is not permitted to use computer or Chrome control tools.",
+        retryable: false,
+      }),
+    );
+  }
+  if (caller.outsideLimit !== undefined) {
+    return Effect.fail(
+      new ComputerControlError({
+        code: "OUTSIDE_WORK_LIMITED",
+        detail: outsideComputerDetail(caller.outsideLimit),
+        retryable: false,
+      }),
+    );
+  }
+  return Effect.void;
+};
+
+const registerComputerTools = Effect.fn("McpComputerServer.registerComputerTools")(function* () {
+  const server = yield* McpServer.McpServer;
+  const computer = yield* ComputerControlService;
+
+  const callerOf = (fiber: { readonly context: Context.Context<never> }) =>
+    Context.getUnsafe(
+      fiber.context as Context.Context<McpComputerInvocation>,
+      McpComputerInvocation,
+    );
+
+  const badArguments = (error: unknown) =>
+    textResult(
+      `The arguments do not fit the tool's schema: ${error instanceof Error ? error.message : String(error)}`,
+      true,
+    );
+
+  const jsonHandler = <A>(
+    schema: Schema.Top & { readonly Type: A },
+    run: (
+      caller: McpInvocationScope,
+      input: A,
+    ) => Effect.Effect<Record<string, unknown>, ComputerControlError>,
+  ) => {
+    const decode = Schema.decodeUnknownEffect(schema as Schema.Decoder<A, never>);
+    return (caller: McpInvocationScope, payload: unknown) =>
+      checkCallerAccess(caller).pipe(
+        Effect.andThen(
+          decode(payload ?? {}).pipe(
+            Effect.matchEffect({
+              onFailure: (err) => Effect.succeed(badArguments(err)),
+              onSuccess: (input) =>
+                run(caller, input).pipe(
+                  Effect.map((result) =>
+                    textResult(JSON.stringify(result, null, 2), false, result),
+                  ),
+                  Effect.catchCause(failureResult),
+                ),
+            }),
+          ),
+        ),
+        Effect.catchCause(failureResult),
+      );
+  };
+
+  const decodeComputerScreenshot = Schema.decodeUnknownEffect(ComputerScreenshotToolInput);
+  const decodeChromeScreenshot = Schema.decodeUnknownEffect(ChromeScreenshotToolInput);
+
+  const handlers: Record<
+    string,
+    (caller: McpInvocationScope, payload: unknown) => Effect.Effect<McpSchema.CallToolResult>
+  > = {
+    [COMPUTER_APPS_TOOL_NAME]: jsonHandler(ComputerAppsToolInput, (caller, input) =>
+      computer.listApps(caller, input),
+    ),
+    [COMPUTER_SNAPSHOT_TOOL_NAME]: jsonHandler(ComputerSnapshotToolInput, (caller, input) =>
+      computer.snapshotWindow(caller, input),
+    ),
+    [COMPUTER_SCREENSHOT_TOOL_NAME]: (caller, payload) =>
+      checkCallerAccess(caller).pipe(
+        Effect.andThen(
+          decodeComputerScreenshot(payload ?? {}).pipe(
+            Effect.matchEffect({
+              onFailure: (err) => Effect.succeed(badArguments(err)),
+              onSuccess: (input) =>
+                computer.screenshotWindow(caller, input).pipe(
+                  Effect.map((shot) =>
+                    imageResult({
+                      label: `Window screenshot of ${input.bundleId} (window ${input.windowId})`,
+                      ...shot,
+                    }),
+                  ),
+                  Effect.catchCause(failureResult),
+                ),
+            }),
+          ),
+        ),
+        Effect.catchCause(failureResult),
+      ),
+    [COMPUTER_CLICK_TOOL_NAME]: jsonHandler(ComputerClickToolInput, (caller, input) => {
+      const { bundleId, reason, ...params } = input;
+      return computer.runComputerAction(caller, "click", { bundleId, reason, params });
+    }),
+    [COMPUTER_TYPE_TOOL_NAME]: jsonHandler(ComputerTypeToolInput, (caller, input) => {
+      const { bundleId, reason, ...params } = input;
+      return computer.runComputerAction(caller, "type", { bundleId, reason, params });
+    }),
+    [COMPUTER_PRESS_TOOL_NAME]: jsonHandler(ComputerPressToolInput, (caller, input) => {
+      const { bundleId, reason, ...params } = input;
+      return computer.runComputerAction(caller, "press", { bundleId, reason, params });
+    }),
+    [COMPUTER_DRAG_TOOL_NAME]: jsonHandler(ComputerDragToolInput, (caller, input) => {
+      const { bundleId, reason, from, to, ...rest } = input;
+      return computer.runComputerAction(caller, "drag", {
+        bundleId,
+        reason,
+        params: {
+          ...rest,
+          fromPoint: from,
+          toPoint: to,
+        },
+      });
+    }),
+    [COMPUTER_SCROLL_TOOL_NAME]: jsonHandler(ComputerScrollToolInput, (caller, input) => {
+      const { bundleId, reason, ...params } = input;
+      return computer.runComputerAction(caller, "scroll", { bundleId, reason, params });
+    }),
+    [COMPUTER_APP_TOOL_NAME]: jsonHandler(ComputerAppToolInput, (caller, input) => {
+      const { bundleId, reason, x, y, width, height, ...rest } = input;
+      const hasBounds =
+        x !== undefined || y !== undefined || width !== undefined || height !== undefined;
+      return computer.runComputerAction(caller, "app", {
+        bundleId,
+        reason,
+        params: {
+          ...rest,
+          ...(hasBounds
+            ? {
+                bounds: {
+                  ...(x !== undefined ? { x } : {}),
+                  ...(y !== undefined ? { y } : {}),
+                  ...(width !== undefined ? { width } : {}),
+                  ...(height !== undefined ? { height } : {}),
+                },
+              }
+            : {}),
+        },
+      });
+    }),
+
+    // Real Chrome tab tools
+    [CHROME_CONNECT_TOOL_NAME]: jsonHandler(ChromeConnectToolInput, (caller, input) =>
+      computer.connectChromeTab(caller, input),
+    ),
+    [CHROME_OPEN_TAB_TOOL_NAME]: jsonHandler(ChromeOpenTabToolInput, (caller, input) =>
+      computer.openChromeTab(caller, input),
+    ),
+    [CHROME_NAVIGATE_TOOL_NAME]: jsonHandler(ChromeNavigateToolInput, (caller, input) =>
+      computer.invokeChromeOp(caller, input.grantId, {
+        op: "navigate",
+        url: input.url,
+      }),
+    ),
+    [CHROME_STATUS_TOOL_NAME]: jsonHandler(ChromeStatusToolInput, (caller, input) =>
+      computer.invokeChromeOp(caller, input.grantId, { op: "status" }),
+    ),
+    [CHROME_SNAPSHOT_TOOL_NAME]: jsonHandler(ChromeSnapshotToolInput, (caller, input) =>
+      computer.invokeChromeOp(caller, input.grantId, {
+        op: "snapshot",
+        ...(input.maxChars !== undefined ? { maxChars: input.maxChars } : {}),
+        ...(input.selector !== undefined ? { selector: input.selector } : {}),
+        ...(input.ref !== undefined ? { ref: input.ref } : {}),
+      }),
+    ),
+    [CHROME_SCREENSHOT_TOOL_NAME]: (caller, payload) =>
+      checkCallerAccess(caller).pipe(
+        Effect.andThen(
+          decodeChromeScreenshot(payload ?? {}).pipe(
+            Effect.matchEffect({
+              onFailure: (err) => Effect.succeed(badArguments(err)),
+              onSuccess: (input) =>
+                computer.invokeChromeOp(caller, input.grantId, { op: "screenshot" }).pipe(
+                  Effect.map((shot) =>
+                    imageResult({
+                      label: `Real Chrome tab screenshot (${input.grantId})`,
+                      mimeType: typeof shot.mimeType === "string" ? shot.mimeType : "image/png",
+                      base64: typeof shot.base64 === "string" ? shot.base64 : "",
+                      width: typeof shot.width === "number" ? shot.width : 1,
+                      height: typeof shot.height === "number" ? shot.height : 1,
+                      logicalWidth: typeof shot.logicalWidth === "number" ? shot.logicalWidth : 1,
+                      logicalHeight:
+                        typeof shot.logicalHeight === "number" ? shot.logicalHeight : 1,
+                      scale: typeof shot.scale === "number" ? shot.scale : 1,
+                      extra: {
+                        ...(typeof shot.documentGeneration === "number"
+                          ? { documentGeneration: shot.documentGeneration }
+                          : {}),
+                        ...(typeof shot.grantId === "string" ? { grantId: shot.grantId } : {}),
+                        ...(typeof shot.origin === "string" ? { origin: shot.origin } : {}),
+                      },
+                    }),
+                  ),
+                  Effect.catchCause(failureResult),
+                ),
+            }),
+          ),
+        ),
+        Effect.catchCause(failureResult),
+      ),
+    [CHROME_CLICK_TOOL_NAME]: jsonHandler(ChromeClickToolInput, (caller, input) =>
+      computer.invokeChromeOp(caller, input.grantId, {
+        op: "click",
+        ref: input.ref,
+        expectedGeneration: input.expectedGeneration,
+        ...(input.doubleClick !== undefined ? { doubleClick: input.doubleClick } : {}),
+      }),
+    ),
+    [CHROME_TYPE_TOOL_NAME]: jsonHandler(ChromeTypeToolInput, (caller, input) =>
+      computer.invokeChromeOp(caller, input.grantId, {
+        op: "type",
+        ref: input.ref,
+        text: input.text,
+        expectedGeneration: input.expectedGeneration,
+        ...(input.clear !== undefined ? { clear: input.clear } : {}),
+        ...(input.submit !== undefined ? { submit: input.submit } : {}),
+      }),
+    ),
+    [CHROME_PRESS_TOOL_NAME]: jsonHandler(ChromePressToolInput, (caller, input) =>
+      computer.invokeChromeOp(caller, input.grantId, {
+        op: "press",
+        key: input.key,
+        ...(input.modifiers !== undefined ? { modifiers: input.modifiers } : {}),
+        ...(input.expectedGeneration !== undefined
+          ? { expectedGeneration: input.expectedGeneration }
+          : {}),
+      }),
+    ),
+    [CHROME_SCROLL_TOOL_NAME]: jsonHandler(ChromeScrollToolInput, (caller, input) =>
+      computer.invokeChromeOp(caller, input.grantId, {
+        op: "scroll",
+        ...(input.deltaX !== undefined ? { deltaX: input.deltaX } : {}),
+        ...(input.deltaY !== undefined ? { deltaY: input.deltaY } : {}),
+        ...(input.expectedGeneration !== undefined
+          ? { expectedGeneration: input.expectedGeneration }
+          : {}),
+      }),
+    ),
+    [CHROME_SELECT_TOOL_NAME]: jsonHandler(ChromeSelectToolInput, (caller, input) =>
+      computer.invokeChromeOp(caller, input.grantId, {
+        op: "select",
+        ref: input.ref,
+        values: input.values,
+        expectedGeneration: input.expectedGeneration,
+      }),
+    ),
+    [CHROME_RELEASE_TOOL_NAME]: jsonHandler(ChromeReleaseToolInput, (caller, input) =>
+      computer.invokeChromeOp(caller, input.grantId, {
+        op: "release",
+        ...(input.reason !== undefined ? { reason: input.reason } : {}),
+      }),
+    ),
+  };
+
+  const toolCallCounter = yield* makeDailyAnalyticsCounter<{
+    readonly tool: string;
+    readonly outcome: "ok" | "error";
+  }>({
+    event: "computer.tool_calls",
+    keyOf: ({ tool, outcome }) => `${tool}\u0000${outcome}`,
+  });
+
+  for (const tool of COMPUTER_TOOLS) {
+    const handle = handlers[tool.name]!;
+    yield* server.addTool({
+      tool: describe(tool),
+      annotations: tool.annotations,
+      handle: (payload) =>
+        Effect.withFiber((fiber) =>
+          handle(callerOf(fiber), payload).pipe(
+            Effect.tap((result) =>
+              Effect.sync(() => {
+                toolCallCounter.increment({
+                  tool: tool.name,
+                  outcome: result.isError === true ? "error" : "ok",
+                });
+              }),
+            ),
+          ),
+        ),
+    });
+  }
+});
+
+export const COMPUTER_MCP_SERVER_INSTRUCTIONS =
+  "Control approved macOS apps (computer_*) and user-shared real Chrome tabs (chrome_*) on this Mac. Prefer threadlines_browser for localhost/dev previews, chrome_* for signed-in real Chrome tabs, and computer_* for native Mac apps.";
+
+export const layer = Layer.fresh(
+  Layer.effectDiscard(registerComputerTools()).pipe(
+    Layer.provideMerge(
+      McpServer.layerHttp({
+        name: "threadlines-computer",
+        version: "1",
+        path: MCP_COMPUTER_ROUTE_PATH,
+        instructions: COMPUTER_MCP_SERVER_INSTRUCTIONS,
+        protocols: [McpProtocol.v2025_06_18],
+      }).pipe(Layer.provide(AuthenticationLive)),
+    ),
+  ),
+);
