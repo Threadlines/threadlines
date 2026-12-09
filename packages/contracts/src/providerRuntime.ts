@@ -754,6 +754,11 @@ const RequestOpenedPayload = Schema.Struct({
   description: Schema.optional(TrimmedNonEmptyStringSchema),
   /** The file or folder that made the agent ask, when one did. */
   blockedPath: Schema.optional(TrimmedNonEmptyStringSchema),
+  /**
+   * Extra hosts a sandboxed command asked to reach for this run alone
+   * (Claude Code's `allowed_domains` on `Bash`, `PowerShell`, or `Monitor`).
+   */
+  allowedDomains: Schema.optional(Schema.Array(TrimmedNonEmptyStringSchema)),
   /** The agent asks that this one not be approved by habit: Approve is not the highlighted answer. */
   defaultToNo: Schema.optional(Schema.Boolean),
   args: Schema.optional(Schema.Unknown),

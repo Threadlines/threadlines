@@ -43,6 +43,28 @@ const APPROVAL_DETAIL_LIMIT = 600;
 // What the agent says about an approval can spell out what approving grants
 // (folders, hosts): kept nearly whole so nothing in it is cut from view.
 const APPROVAL_NOTE_LIMIT = 4000;
+// Every valid DNS host or IP:port fits well under 300 chars; keep every
+// distinct host in the list so approving never hides a destination behind a cap.
+const APPROVAL_ALLOWED_DOMAIN_CHAR_LIMIT = 300;
+
+function projectApprovalAllowedDomains(
+  allowedDomains: ReadonlyArray<string> | undefined,
+): ReadonlyArray<string> | undefined {
+  if (!Array.isArray(allowedDomains) || allowedDomains.length === 0) {
+    return undefined;
+  }
+  const seen = new Set<string>();
+  const normalized: Array<string> = [];
+  for (const entry of allowedDomains) {
+    const trimmed = entry.trim();
+    if (trimmed.length === 0 || seen.has(trimmed)) {
+      continue;
+    }
+    seen.add(trimmed);
+    normalized.push(truncateDetail(trimmed, APPROVAL_ALLOWED_DOMAIN_CHAR_LIMIT));
+  }
+  return normalized.length > 0 ? normalized : undefined;
+}
 
 // Claude approvals carry the SDK tool name in `args.toolName`; Codex approvals
 // don't name a tool, so this returns undefined for them.
@@ -724,6 +746,7 @@ export function projectRuntimeEventToActivities(
       const requestKind = approvalRequestKindFromRequestType(event.payload.requestType);
       const toolName = approvalToolName(event.payload.args);
       const workflowPreview = workflowApprovalPreview(event.payload.args);
+      const allowedDomains = projectApprovalAllowedDomains(event.payload.allowedDomains);
       return [
         baseActivity(event, {
           id: event.eventId,
@@ -772,6 +795,7 @@ export function projectRuntimeEventToActivities(
             ...(event.payload.blockedPath
               ? { blockedPath: truncateDetail(event.payload.blockedPath, APPROVAL_NOTE_LIMIT) }
               : {}),
+            ...(allowedDomains ? { allowedDomains } : {}),
             ...(event.payload.defaultToNo === true ? { defaultToNo: true } : {}),
           },
         }),

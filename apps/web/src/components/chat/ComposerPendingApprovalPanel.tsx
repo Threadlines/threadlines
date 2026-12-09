@@ -42,6 +42,28 @@ function approvalHeading(approval: PendingApproval): string {
 }
 
 /**
+ * Extra hosts a sandboxed command asked to reach for this run alone. Shown
+ * beside the command itself, outside `ApprovalNotes`, so a long command or
+ * agent explanation cannot push requested destinations out of view.
+ */
+function ApprovalAllowedDomains({ domains }: { domains: ReadonlyArray<string> | undefined }) {
+  if (!domains || domains.length === 0) return null;
+  return (
+    <div
+      className="max-h-24 overflow-y-auto text-[13px] text-muted-foreground"
+      data-pending-approval-allowed-domains="true"
+    >
+      <p className="break-words">
+        Requested network hosts for this command:{" "}
+        <span className="wrap-anywhere font-mono text-[12.5px] text-foreground">
+          {domains.join(", ")}
+        </span>
+      </p>
+    </div>
+  );
+}
+
+/**
  * What the agent said about the request: why it asks, what approving allows,
  * and the path that made it ask (unless that path is exactly what is shown
  * above). The agent's words never stand in for what is being approved.
@@ -183,6 +205,7 @@ export const ComposerPendingApprovalPanel = memo(function ComposerPendingApprova
             </p>
           )
         ) : null}
+        <ApprovalAllowedDomains domains={approval.allowedDomains} />
         <ApprovalNotes approval={approval} />
         {approval.environmentId ? (
           <p className="truncate text-xs text-muted-foreground">

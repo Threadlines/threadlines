@@ -4,6 +4,7 @@ import {
   ProviderInstanceId,
   type ProviderRuntimeEvent,
   RuntimeItemId,
+  RuntimeRequestId,
   RuntimeTaskId,
   ThreadId,
   TurnId,
@@ -752,5 +753,37 @@ describe("ProviderActivityProjection", () => {
         },
       },
     });
+  });
+
+  it("projects all distinct command allowedDomains separately from truncated command detail", () => {
+    const longCommand = `./run-checks ${"a".repeat(800)}`;
+    const hosts = Array.from({ length: 103 }, (_, index) => `host-${index}.example.com`);
+    const [activity] = projectRuntimeEventToActivities({
+      type: "request.opened",
+      eventId: EventId.make("evt-request-allowed-domains"),
+      provider: ProviderDriverKind.make("claudeAgent"),
+      threadId: ThreadId.make("thread-1"),
+      turnId: TurnId.make("turn-1"),
+      requestId: RuntimeRequestId.make("req-domains-1"),
+      createdAt: "2026-12-08T20:00:00.000Z",
+      payload: {
+        requestType: "command_execution_approval",
+        detail: longCommand,
+        allowedDomains: [" host-0.example.com ", ...hosts],
+        args: {
+          toolName: "Bash",
+          input: { command: longCommand, allowed_domains: hosts },
+        },
+      },
+    } satisfies ProviderRuntimeEvent);
+
+    const payload = activity?.payload as {
+      detail?: string;
+      allowedDomains?: string[];
+    };
+    expect(payload.detail?.length).toBeLessThanOrEqual(600);
+    expect(payload.allowedDomains).toHaveLength(103);
+    expect(payload.allowedDomains?.[0]).toBe("host-0.example.com");
+    expect(payload.allowedDomains?.[102]).toBe("host-102.example.com");
   });
 });

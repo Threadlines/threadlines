@@ -81,6 +81,7 @@ import {
 } from "../claudeLongRunningTool.ts";
 import {
   claudeAutoModeUncheckedNotice,
+  claudeCommandAllowedDomains,
   claudeStartFailureCategory,
   lockDownClaudeQueryOptions,
   makeClaudeAdapter,
@@ -14524,6 +14525,174 @@ describe("Claude Code 2.1.336 and 2.1.337 changes", () => {
           assert.equal(permissionResult.behavior, "allow");
           assert.notProperty(permissionResult, "updatedPermissions");
           assert.equal(permissionResult.decisionClassification, "user_temporary");
+        }).pipe(
+          Effect.provideService(Random.Random, makeDeterministicRandomService()),
+          Effect.provide(harness.layer),
+        );
+      },
+    );
+  });
+
+  describe("command allowed_domains on approvals", () => {
+    it("extracts trimmed, deduplicated allowed_domains only for Bash, PowerShell, and command Monitor calls", () => {
+      assert.deepEqual(
+        claudeCommandAllowedDomains("Bash", {
+          command: "./run-checks",
+          allowed_domains: [
+            " registry.npmjs.org ",
+            "*.pythonhosted.org",
+            "registry.npmjs.org",
+            "",
+            "   ",
+            42,
+            "[2001:db8::1]:443",
+          ],
+        }),
+        ["registry.npmjs.org", "*.pythonhosted.org", "[2001:db8::1]:443"],
+      );
+      assert.deepEqual(
+        claudeCommandAllowedDomains("PowerShell", {
+          command: "Invoke-WebRequest https://example.com",
+          allowed_domains: ["example.com"],
+        }),
+        ["example.com"],
+      );
+      assert.deepEqual(
+        claudeCommandAllowedDomains("Monitor", {
+          command: "./watch-deploy.sh",
+          description: "Watch deploy",
+          allowed_domains: ["api.example.com"],
+        }),
+        ["api.example.com"],
+      );
+      // WebSocket monitors do not use command sandbox allowed_domains.
+      assert.isUndefined(
+        claudeCommandAllowedDomains("Monitor", {
+          ws: { url: "wss://example.com/events" },
+          description: "Watch events",
+          allowed_domains: ["api.example.com"],
+        }),
+      );
+      // WebSearch uses allowed_domains as a search filter, not sandbox egress.
+      assert.isUndefined(
+        claudeCommandAllowedDomains("WebSearch", {
+          query: "effect schema",
+          allowed_domains: ["effect.website"],
+        }),
+      );
+      assert.isUndefined(
+        claudeCommandAllowedDomains("mcp__custom__fetch", {
+          allowed_domains: ["example.com"],
+        }),
+      );
+      assert.isUndefined(claudeCommandAllowedDomains("Bash", { command: "ls" }));
+      assert.isUndefined(
+        claudeCommandAllowedDomains("Bash", { command: "ls", allowed_domains: [" ", ""] }),
+      );
+    });
+
+    it.effect(
+      "passes Bash and Monitor allowed_domains onto request.opened while keeping WebSearch unfiltered",
+      () => {
+        const harness = makeHarness();
+        return Effect.gen(function* () {
+          const adapter = yield* ClaudeAdapter;
+          const session = yield* adapter.startSession({
+            threadId: THREAD_ID,
+            provider: ProviderDriverKind.make("claudeAgent"),
+            runtimeMode: "approval-required",
+          });
+          const canUseTool = harness.getLastCreateQueryInput()?.options.canUseTool;
+          assert.equal(typeof canUseTool, "function");
+          if (!canUseTool) {
+            return;
+          }
+
+          const bashPromise = canUseTool(
+            "Bash",
+            {
+              command: "./run-checks",
+              allowed_domains: ["registry.npmjs.org", "uploads.example.com"],
+            },
+            {
+              signal: new AbortController().signal,
+              toolUseID: "tool-bash-domains",
+              requestId: "req-bash-domains",
+            },
+          );
+          const bashOpened = yield* Stream.runHead(
+            adapter.streamEvents.pipe(Stream.filter((event) => event.type === "request.opened")),
+          );
+          assert.equal(bashOpened._tag, "Some");
+          if (bashOpened._tag !== "Some" || bashOpened.value.type !== "request.opened") {
+            return;
+          }
+          assert.equal(bashOpened.value.payload.detail, "./run-checks");
+          assert.deepEqual(bashOpened.value.payload.allowedDomains, [
+            "registry.npmjs.org",
+            "uploads.example.com",
+          ]);
+          yield* adapter.respondToRequest(
+            session.threadId,
+            ApprovalRequestId.make(bashOpened.value.requestId!),
+            "accept",
+          );
+          yield* Effect.promise(() => bashPromise);
+
+          const monitorPromise = canUseTool(
+            "Monitor",
+            {
+              command: "./watch-build.sh",
+              description: "Watch build",
+              allowed_domains: ["*.pythonhosted.org"],
+            },
+            {
+              signal: new AbortController().signal,
+              toolUseID: "tool-monitor-domains",
+              requestId: "req-monitor-domains",
+            },
+          );
+          const monitorOpened = yield* Stream.runHead(
+            adapter.streamEvents.pipe(Stream.filter((event) => event.type === "request.opened")),
+          );
+          assert.equal(monitorOpened._tag, "Some");
+          if (monitorOpened._tag !== "Some" || monitorOpened.value.type !== "request.opened") {
+            return;
+          }
+          assert.deepEqual(monitorOpened.value.payload.allowedDomains, ["*.pythonhosted.org"]);
+          yield* adapter.respondToRequest(
+            session.threadId,
+            ApprovalRequestId.make(monitorOpened.value.requestId!),
+            "accept",
+          );
+          yield* Effect.promise(() => monitorPromise);
+
+          const webSearchPromise = canUseTool(
+            "WebSearch",
+            {
+              query: "vitest browser",
+              allowed_domains: ["vitest.dev"],
+            },
+            {
+              signal: new AbortController().signal,
+              toolUseID: "tool-websearch-domains",
+              requestId: "req-websearch-domains",
+            },
+          );
+          const webSearchOpened = yield* Stream.runHead(
+            adapter.streamEvents.pipe(Stream.filter((event) => event.type === "request.opened")),
+          );
+          assert.equal(webSearchOpened._tag, "Some");
+          if (webSearchOpened._tag !== "Some" || webSearchOpened.value.type !== "request.opened") {
+            return;
+          }
+          assert.isUndefined(webSearchOpened.value.payload.allowedDomains);
+          yield* adapter.respondToRequest(
+            session.threadId,
+            ApprovalRequestId.make(webSearchOpened.value.requestId!),
+            "decline",
+          );
+          yield* Effect.promise(() => webSearchPromise);
         }).pipe(
           Effect.provideService(Random.Random, makeDeterministicRandomService()),
           Effect.provide(harness.layer),

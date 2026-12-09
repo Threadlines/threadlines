@@ -3219,6 +3219,44 @@ const CLAUDE_PROPOSE_GOAL_TOOL_NAME = "ProposeGoal";
 const CLAUDE_SELF_SCHEDULING_TOOL_MATCHER = `CronCreate|ScheduleWakeup|${CLAUDE_PROPOSE_GOAL_TOOL_NAME}`;
 /** Claude's shell execution tools checked against live Agent Git rules. */
 const CLAUDE_AGENT_GIT_SHELL_TOOL_MATCHER = "Bash|PowerShell";
+const CLAUDE_COMMAND_ALLOWED_DOMAINS_TOOLS = new Set(["bash", "powershell", "monitor"]);
+
+/**
+ * Extra outbound hosts a sandboxed command asked to reach for this run alone
+ * (Claude Code 2.1.340+ `allowed_domains` on `Bash`, `PowerShell`, or
+ * `Monitor`). Ignores tools like `WebSearch` where `allowed_domains` filters
+ * search results instead of opening sandbox network access.
+ */
+export function claudeCommandAllowedDomains(
+  toolName: string,
+  toolInput: Record<string, unknown>,
+): ReadonlyArray<string> | undefined {
+  const normalizedTool = toolName.trim().toLowerCase();
+  if (!CLAUDE_COMMAND_ALLOWED_DOMAINS_TOOLS.has(normalizedTool)) {
+    return undefined;
+  }
+  if (
+    normalizedTool === "monitor" &&
+    nonEmptyString(toolInput.command ?? toolInput.cmd) === undefined
+  ) {
+    return undefined;
+  }
+  const raw = toolInput.allowed_domains;
+  if (!Array.isArray(raw)) {
+    return undefined;
+  }
+  const seen = new Set<string>();
+  const domains: Array<string> = [];
+  for (const entry of raw) {
+    const trimmed = nonEmptyString(entry);
+    if (trimmed === undefined || seen.has(trimmed)) {
+      continue;
+    }
+    seen.add(trimmed);
+    domains.push(trimmed);
+  }
+  return domains.length > 0 ? domains : undefined;
+}
 const CLAUDE_OUTSIDE_WORK_SCHEDULE_REASON =
   "An outside agent's work ran in this session, so you can't set check-backs or goals here until it starts fresh. The outside agent can check back itself.";
 /** Unanswered goal commands remembered past their wait. */
@@ -10158,6 +10196,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             : undefined);
         const description = nonEmptyTrimmed(callbackOptions.description);
         const blockedPath = nonEmptyTrimmed(callbackOptions.blockedPath);
+        const allowedDomains = claudeCommandAllowedDomains(toolName, toolInput);
 
         const requestedStamp = yield* makeEventStamp();
         yield* offerRuntimeEvent({
@@ -10178,6 +10217,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             ...(reason ? { reason } : {}),
             ...(description ? { description } : {}),
             ...(blockedPath ? { blockedPath } : {}),
+            ...(allowedDomains ? { allowedDomains: [...allowedDomains] } : {}),
             ...(callbackOptions.defaultToNo === true ? { defaultToNo: true } : {}),
             args: {
               toolName,
