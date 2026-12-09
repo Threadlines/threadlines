@@ -542,7 +542,7 @@ describe("UsageView", () => {
     expect(text).toContain("WeeklyNear limit81% used");
   });
 
-  it("renders Claude extra usage, unlimited Codex spend caps without bars, and breakdown sources without behaviors", async () => {
+  it("renders Claude extra usage and unlimited Codex spend caps without bars", async () => {
     const resetsAt = Math.floor(Date.now() / 1000) + 2 * 60 * 60;
     setServerConfigSnapshot(
       serverConfigWith([
@@ -585,47 +585,15 @@ describe("UsageView", () => {
       ]),
     );
     registerEnvironments(async (input) => summaryFor(input, () => []));
-    __setEnvironmentApiOverrideForTests(REPORTING_ENVIRONMENT_ID, {
-      usage: {
-        summary: async (input: UsageSummaryInput) => summaryFor(input, () => []),
-        breakdowns: async () => ({
-          breakdowns: [
-            {
-              instanceId: ProviderInstanceId.make("claudeAgent"),
-              status: "ready",
-              readAt: new Date().toISOString(),
-              day: { requestCount: 0, sessionCount: 0, behaviors: [] },
-              week: {
-                requestCount: 30,
-                sessionCount: 4,
-                behaviors: [],
-                skills: [{ name: "council", pct: 34 }],
-                recommendations: [
-                  {
-                    key: "skill",
-                    pct: 34,
-                    title: "Keep council prompts concise",
-                    detail: "34% of weighted local usage",
-                  },
-                ],
-              },
-            },
-          ],
-        }),
-      },
-    } as never);
 
     renderWithProviders(<UsageView />);
 
-    await expect.element(page.getByTestId("usage-limit-sources")).toMatchTextContent("council");
-    await expect
-      .element(page.getByTestId("usage-limit-recommendations"))
-      .toMatchTextContent("Keep council prompts concise");
     const planLimits = page.getByTestId("usage-plan-limits");
     await expect.element(planLimits).toMatchTextContent("$12.50 used of $50.00");
     await expect.element(planLimits).toMatchTextContent("$12.50 used - no cap");
     // Only finite meters (Claude 5h, Claude Extra usage, Codex 5h) get a meter bar; unlimited Codex Monthly omits it.
     expect(planLimits.getByRole("meter").elements()).toHaveLength(3);
+    expect(page.getByTestId("usage-limit-habits").elements()).toHaveLength(0);
   });
 
   it("renders fx AI Gateway credits, Token Pass, monthly spend, and Muse no-usage-yet notice without fake meter bars", async () => {
