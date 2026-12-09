@@ -77,23 +77,36 @@ const decoder = new TextDecoder();
  * Claude's `mcp login` needs a terminal, so the action spawns through the PTY adapter. This stub
  * records what was launched and reports whatever exit code the test wants.
  */
+const OPERATION_SETTLE_TIMEOUT_MS = 5_000;
+const OPERATION_POLL_INTERVAL_MS = 15;
+const OPERATION_FAST_YIELDS = 10;
+
+const waitOperationTick = (attempt: number) =>
+  attempt < OPERATION_FAST_YIELDS
+    ? Effect.yieldNow
+    : Effect.promise(
+        () => new Promise<void>((resolve) => setTimeout(resolve, OPERATION_POLL_INTERVAL_MS)),
+      );
+
 /** Waits for a still-running operation to reach the message a step is expected to publish. */
 const awaitOperationMessage = Effect.fn(function* (operationId: string, pattern: RegExp) {
-  for (let attempt = 0; attempt < 50; attempt += 1) {
+  const deadline = Date.now() + OPERATION_SETTLE_TIMEOUT_MS;
+  for (let attempt = 0; ; attempt += 1) {
     const status = yield* getProviderExtensionOperationStatus({ operationId });
     if (pattern.test(status.message ?? "")) return status;
-    yield* Effect.yieldNow;
+    if (Date.now() >= deadline) return status;
+    yield* waitOperationTick(attempt);
   }
-  return yield* getProviderExtensionOperationStatus({ operationId });
 });
 
 const settleOperation = Effect.fn(function* (operationId: string) {
-  for (let attempt = 0; attempt < 50; attempt += 1) {
+  const deadline = Date.now() + OPERATION_SETTLE_TIMEOUT_MS;
+  for (let attempt = 0; ; attempt += 1) {
     const status = yield* getProviderExtensionOperationStatus({ operationId });
     if (status.status !== "running") return status;
-    yield* Effect.yieldNow;
+    if (Date.now() >= deadline) return status;
+    yield* waitOperationTick(attempt);
   }
-  return yield* getProviderExtensionOperationStatus({ operationId });
 });
 
 function makeStubPtyLayer(options?: {
@@ -4909,21 +4922,11 @@ Per-component (rounded)
         assert.equal(autoStatus.status, "running");
         assert.isUndefined(autoStatus.authorizationUrl);
 
-        const waitForSettled = (operationId: string) =>
-          Effect.gen(function* () {
-            for (let attempt = 0; attempt < 40; attempt += 1) {
-              const status = yield* getProviderExtensionOperationStatus({ operationId });
-              if (status.status !== "running") return status;
-              yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 25)));
-            }
-            return yield* getProviderExtensionOperationStatus({ operationId });
-          });
-
         // Complete the auto-opened flow so the child exits cleanly.
         const autoTokenDir = path.join(authDir, "mcp-remote-v1");
         yield* fs.makeDirectory(autoTokenDir, { recursive: true });
         yield* fs.writeFileString(autoTokenPath, JSON.stringify({ access_token: "auto-token" }));
-        const autoDone = yield* waitForSettled(autoRun.operationId);
+        const autoDone = yield* settleOperation(autoRun.operationId);
         assert.equal(autoDone.status, "completed");
 
         const fallbackRun = yield* startProviderExtensionMcpOAuth({
@@ -4946,7 +4949,7 @@ Per-component (rounded)
           fallbackTokenPath,
           JSON.stringify({ access_token: "fallback-token" }),
         );
-        const fallbackDone = yield* waitForSettled(fallbackRun.operationId);
+        const fallbackDone = yield* settleOperation(fallbackRun.operationId);
         assert.equal(fallbackDone.status, "completed");
       }).pipe(
         Effect.provide(
