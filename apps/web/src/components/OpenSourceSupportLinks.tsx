@@ -13,6 +13,7 @@ import {
   STAR_BUTTON_LABEL,
   starRepositoryWithFeedback,
 } from "../lib/githubStarActions";
+import { cn } from "../lib/utils";
 import { GitHubIcon } from "./Icons";
 import { openReportProblemDialog } from "./ReportProblemDialog";
 import { riseDelay } from "./ThreadlinesFigure";
@@ -20,13 +21,18 @@ import { TooltipWrapper } from "./ui/tooltip";
 
 interface OpenSourceSupportLinksProps {
   delay?: string;
+  /** Overrides the row's placement (margin, alignment, wrapping). */
+  className?: string;
 }
 
 const LINK_CLASS_NAME =
   "inline-flex min-h-11 sm:min-h-8 items-center gap-1.5 rounded-md px-1.5 py-1.5 text-xs text-muted-foreground transition-colors hover:text-foreground focus-ring disabled:opacity-60";
 
 /** Quiet repository links, and the way to report a problem, on the app's everyday empty states. */
-export function OpenSourceSupportLinks({ delay = "0.34s" }: OpenSourceSupportLinksProps) {
+export function OpenSourceSupportLinks({
+  delay = "0.34s",
+  className,
+}: OpenSourceSupportLinksProps) {
   const { starred, sponsoring, isOwner, login, environmentId } = useGitHubStarSurfaceState();
   const [starring, setStarring] = useState(false);
 
@@ -46,7 +52,10 @@ export function OpenSourceSupportLinks({ delay = "0.34s" }: OpenSourceSupportLin
 
   return (
     <div
-      className="no-thread-rise mt-10 flex flex-wrap items-center justify-center gap-x-4 gap-y-1"
+      className={cn(
+        "no-thread-rise mt-10 flex flex-wrap items-center justify-center gap-x-4 gap-y-1",
+        className,
+      )}
       style={riseDelay(delay)}
     >
       {starred ? (

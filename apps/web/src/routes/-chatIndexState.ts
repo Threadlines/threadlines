@@ -112,3 +112,22 @@ export function deriveHostedStaticThreadRouteState(input: {
     ? { kind: "loading", label: saved.label || null }
     : { kind: "link-not-paired", pairedElsewhere: input.savedEnvironments.length > 0 };
 }
+
+/** What `/` shows once the workspace is ready. */
+export type ChatIndexLanding = "redirecting" | "first-run" | "home";
+
+/**
+ * The launch visit redirects into work, and shows nothing while that redirect
+ * is on its way. Only while it is: a launch that ended without redirecting
+ * (no project to open then) is settled, so a project that arrives later shows
+ * Home instead of leaving the panel blank. Without projects `/` is the first
+ * run, launch or not.
+ */
+export function resolveChatIndexLanding(input: {
+  readonly isLaunchVisit: boolean;
+  readonly launchSettled: boolean;
+  readonly hasProjects: boolean;
+}): ChatIndexLanding {
+  if (!input.hasProjects) return "first-run";
+  return input.isLaunchVisit && !input.launchSettled ? "redirecting" : "home";
+}

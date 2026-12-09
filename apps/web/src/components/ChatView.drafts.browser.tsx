@@ -400,7 +400,7 @@ describe("ChatView (full app): new threads and drafts", () => {
         capabilities: { ...descriptor!.capabilities, worktreePickup: true },
       });
 
-      // A project added earlier only gets the count, folded beside "recent".
+      // A project added earlier only gets the count, folded in the top row.
       const fold = page.getByTestId("worktree-pickup-fold");
       await expect.element(fold).toHaveTextContent("2 worktrees");
       await fold.click();

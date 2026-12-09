@@ -7,6 +7,7 @@ import {
   deriveChatIndexState,
   deriveHostedStaticIndexState,
   deriveHostedStaticThreadRouteState,
+  resolveChatIndexLanding,
 } from "./-chatIndexState";
 
 const environmentId = EnvironmentId.make("environment-1");
@@ -188,5 +189,27 @@ describe("deriveHostedStaticThreadRouteState", () => {
         savedEnvironments: [savedEnvironment()],
       }),
     ).toEqual({ kind: "loading", label: "Will's Mac" });
+  });
+});
+
+describe("resolveChatIndexLanding", () => {
+  it("shows nothing only while the launch redirect is on its way", () => {
+    expect(
+      resolveChatIndexLanding({ isLaunchVisit: true, launchSettled: false, hasProjects: true }),
+    ).toBe("redirecting");
+    expect(
+      resolveChatIndexLanding({ isLaunchVisit: false, launchSettled: false, hasProjects: true }),
+    ).toBe("home");
+  });
+
+  it("shows Home when a project arrives after a launch that had none", () => {
+    // The launch found no project, so it redirected nowhere and settled. The
+    // project the user then adds must not leave the panel blank.
+    expect(
+      resolveChatIndexLanding({ isLaunchVisit: true, launchSettled: false, hasProjects: false }),
+    ).toBe("first-run");
+    expect(
+      resolveChatIndexLanding({ isLaunchVisit: true, launchSettled: true, hasProjects: true }),
+    ).toBe("home");
   });
 });

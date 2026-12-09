@@ -1,4 +1,5 @@
 import { usePullRequestRecords } from "../environments/pullRequests/pullRequestRecordsStore";
+import { useDraftScreenNoticeStore } from "../components/chat/draftSurface";
 import { scopedThreadKey, scopeProjectRef, scopeThreadRef } from "@threadlines/client-runtime";
 import {
   activeAgentDeviceStatus,
@@ -1218,6 +1219,11 @@ function ChatThreadRouteView() {
     }
 
     if (!routeThreadExists && environmentHasAnyThreads) {
+      // Home says why it opened instead of the thread the link named.
+      useDraftScreenNoticeStore.getState().show({
+        text: "That thread is no longer available.",
+        target: { kind: "home" },
+      });
       void navigate({ to: "/", replace: true });
     }
   }, [bootstrapComplete, environmentHasAnyThreads, navigate, routeThreadExists, threadRef]);

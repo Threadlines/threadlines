@@ -357,14 +357,10 @@ import {
   type TimelineProposedPlanState,
   type TimelineTurnAgentsState,
 } from "./chat/MessagesTimeline";
-import {
-  DraftEmptyState,
-  DraftRecentThreads,
-  type DraftWorktreePickup,
-} from "./chat/DraftEmptyState";
+import { DraftEmptyState, type DraftWorktreePickup } from "./chat/DraftEmptyState";
+import { useHomeDraftSurface } from "./chat/draftSurface";
 import { addWorktreeThreads } from "../worktreePickup";
 import { ExistingWorktreeThreadEmptyState } from "./chat/WorktreePickup";
-import { useDraftHeroCapable, useDraftHeroComposerSlide } from "./chat/useDraftHero";
 import { ProviderModelPicker } from "./chat/ProviderModelPicker";
 import {
   ChatHeader,
@@ -413,7 +409,7 @@ const LazyBrowserSplitHandle = lazy(() =>
     default: module.BrowserSplitHandle,
   })),
 );
-import { NoActiveThreadState } from "./NoActiveThreadState";
+import { NoActiveThreadBody } from "./NoActiveThreadState";
 import { resolveEffectiveEnvMode, resolveEnvironmentOptionLabel } from "./BranchToolbar.logic";
 import {
   shouldShowProviderStatusNotice,
@@ -1232,6 +1228,8 @@ export default function ChatView(props: ChatViewProps) {
   );
   const setStoreThreadError = useStore((store) => store.setError);
   const queryClient = useQueryClient();
+  // Set when this chat view is Home's composer (HomeDraftView).
+  const homeSurface = useHomeDraftSurface();
   const activeThreadSeenAt = useUiStateStore((store) =>
     routeKind === "server"
       ? selectThreadSeenAt(store, routeThreadKey, serverThread?.lastSeenAt)
@@ -1714,20 +1712,6 @@ export default function ChatView(props: ChatViewProps) {
     [composerRef],
   );
 
-  // The new-thread hero: the composer in the middle of the column, sliding to
-  // the bottom on the first send. Held as elements rather than refs so the
-  // hooks start measuring when the column mounts, not only when props change.
-  const [chatColumnElement, setChatColumnElement] = useState<HTMLDivElement | null>(null);
-  const [inputBarElement, setInputBarElement] = useState<HTMLDivElement | null>(null);
-  const draftHeroCapable = useDraftHeroCapable(chatColumnElement, isLocalDraftThread);
-  useDraftHeroComposerSlide({
-    column: chatColumnElement,
-    inputBar: inputBarElement,
-    threadKey: `${environmentId}:${threadId}`,
-    isLocalDraft: isLocalDraftThread,
-    heroCapable: draftHeroCapable,
-  });
-
   // The project's worktrees made outside Threadlines, offered under the
   // composer (docs/design/worktree-pickup.md): a row points this draft at
   // one, and the list makes threads with the composer's model and access.
@@ -1802,13 +1786,11 @@ export default function ChatView(props: ChatViewProps) {
           currentProjectRef={scopeProjectRef(draftThread.environmentId, draftThread.projectId)}
           currentProjectName={activeProject?.name ?? null}
           isGeneralChat={isGeneralChatThread}
-          layout={draftHeroCapable ? "hero" : "stacked"}
           worktreePickup={worktreePickup}
         />
       ) : undefined,
     [
       activeProject?.name,
-      draftHeroCapable,
       draftThread?.environmentId,
       draftThread?.projectId,
       isGeneralChatThread,
@@ -3717,6 +3699,8 @@ export default function ChatView(props: ChatViewProps) {
    * route reads back on the next render.
    */
   const hasActiveThread = activeThread !== undefined;
+  // On Home a panel opens on the draft's own route, as a step Back undoes.
+  const replaceOnPanelNavigation = homeSurface === null;
   const navigateToRightPanelTab = useCallback(
     (tab: RightPanelTab | null, diffTarget?: RightPanelDiffTarget | null) => {
       if (!hasActiveThread) {
@@ -3728,7 +3712,7 @@ export default function ChatView(props: ChatViewProps) {
         void navigate({
           to: "/draft/$draftId",
           params: buildDraftThreadRouteParams(draftId),
-          replace: true,
+          replace: replaceOnPanelNavigation,
           search: nextSearch,
         });
         return;
@@ -3743,7 +3727,15 @@ export default function ChatView(props: ChatViewProps) {
         search: nextSearch,
       });
     },
-    [draftId, environmentId, hasActiveThread, navigate, routeKind, threadId],
+    [
+      draftId,
+      environmentId,
+      hasActiveThread,
+      navigate,
+      replaceOnPanelNavigation,
+      routeKind,
+      threadId,
+    ],
   );
 
   const openRightPanelTab = useCallback(
@@ -9966,11 +9958,22 @@ export default function ChatView(props: ChatViewProps) {
     <ChatHeader
       activeThreadEnvironmentId={activeThread.environmentId}
       activeThreadTitle={
-        isGeneralChatThread && isLocalDraftThread ? "New chat" : activeThread.title
+        homeSurface !== null
+          ? "Home"
+          : isGeneralChatThread && isLocalDraftThread
+            ? "New chat"
+            : activeThread.title
       }
       // "General Chats" is the backing project, not a place the user chose
-      // to be. Chats present as their own mode, so the crumb says so.
-      activeProjectName={isGeneralChatThread ? "General chats" : activeProject?.name}
+      // to be. Chats present as their own mode, so the crumb says so. Home
+      // spans every project, so it names none.
+      activeProjectName={
+        homeSurface !== null
+          ? undefined
+          : isGeneralChatThread
+            ? "General chats"
+            : activeProject?.name
+      }
       isGitRepo={isGitRepo}
       openInCwd={isGeneralChatThread ? null : gitCwd}
       projectCwd={isGeneralChatThread ? null : (activeProject?.cwd ?? null)}
@@ -10133,9 +10136,10 @@ export default function ChatView(props: ChatViewProps) {
     setPendingElementReveal(null);
   }, []);
 
-  // Empty state: no active thread
+  // Empty state: no active thread. The body alone: this view already sits in
+  // its route's SidebarInset.
   if (!activeThread) {
-    return <NoActiveThreadState />;
+    return <NoActiveThreadBody />;
   }
 
   return (
@@ -10206,23 +10210,21 @@ export default function ChatView(props: ChatViewProps) {
       {/* Main content area. The browser splits the centre beside the chat; the
           bottom edge belongs to the terminal. Expanding hides the chat. */}
       <div className="flex min-h-0 min-w-0 flex-1">
-        {/* Chat column. On a pristine draft with room for it (the `draft-hero`
-            variant, see useDraftHero) the timeline shrinks to the question, the
-            composer rises to the middle and the column scrolls as one. */}
+        {/* Chat column. Relative so a draft's live line (DraftLiveLine) can
+            draw across the timeline and down to the composer. */}
         {/* The expanded browser covers the chat; what it shows stops polling. */}
         <SurfaceShownContext value={!(browserOpen && browserFullWidth)}>
           <div
-            ref={setChatColumnElement}
             data-chat-column=""
             data-find-region="chat"
             className={cn(
-              "flex min-h-0 min-w-0 flex-col draft-hero:overflow-y-auto draft-hero:overscroll-y-contain",
+              "relative flex min-h-0 min-w-0 flex-col",
               browserOpen && browserFullWidth && "hidden",
             )}
             style={browserOpen ? { flex: `${splitChatFraction} 1 0%` } : { flex: "1 1 0%" }}
           >
             {/* Messages Wrapper */}
-            <div className="relative flex min-h-0 flex-1 flex-col draft-hero:mt-auto draft-hero:flex-none">
+            <div className="relative flex min-h-0 flex-1 flex-col">
               <HeaderEdgeFade at="top" />
               {/* Messages — LegendList handles virtualization and scrolling internally */}
               <CommandRunActionsContext value={commandRunActions}>
@@ -10329,7 +10331,6 @@ export default function ChatView(props: ChatViewProps) {
 
             {/* Input bar */}
             <div
-              ref={setInputBarElement}
               className={cn(
                 "page-gutters [--side-gutter:--spacing(3)] sm:[--side-gutter:--spacing(5)]",
                 isGitRepo
@@ -10337,7 +10338,7 @@ export default function ChatView(props: ChatViewProps) {
                   : "pb-[calc(var(--safe-area-bottom)+0.75rem)] sm:pb-[calc(var(--safe-area-bottom)+1rem)]",
               )}
             >
-              <div className="relative isolate mx-auto w-full draft-hero:max-w-[45rem]">
+              <div className="relative isolate mx-auto w-full">
                 <div className="relative z-10">
                   <ChatComposer
                     composerRef={composerRef}
@@ -10537,21 +10538,6 @@ export default function ChatView(props: ChatViewProps) {
                 />
               )}
             </div>
-
-            {/* Under the hero's composer: where the user left off. Mounted for
-                any roomy draft and shown by the marker, so it appears and leaves
-                in the same frame as the hero itself. */}
-            {isLocalDraftThread && draftHeroCapable ? (
-              <div className="hidden w-full flex-col items-center px-4 pb-8 draft-hero:mb-auto draft-hero:flex">
-                <div className="flex w-full max-w-[45rem] flex-col items-center">
-                  <DraftRecentThreads
-                    foldKey={threadId}
-                    isGeneralChat={isGeneralChatThread}
-                    worktreePickup={worktreePickup}
-                  />
-                </div>
-              </div>
-            ) : null}
 
             {pullRequestDialogState ? (
               <Suspense fallback={<SuspenseEscapeTrap onClose={closePullRequestDialog} />}>

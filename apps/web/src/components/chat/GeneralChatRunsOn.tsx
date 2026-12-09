@@ -34,7 +34,7 @@ export const GeneralChatRunsOn = memo(function GeneralChatRunsOn({
   if (isDraft && !isMobile) {
     return (
       <div
-        className="mx-auto w-full max-w-4xl px-3 pb-3 pt-2 text-xs leading-5 text-muted-foreground select-none sm:px-3.5 draft-hero:max-w-[45rem]"
+        className="mx-auto w-full max-w-4xl px-3 pb-3 pt-1.5 text-xs leading-5 text-muted-foreground select-none sm:px-3.5"
         data-testid="general-chat-runs-on"
       >
         Runs on{" "}
@@ -52,7 +52,7 @@ export const GeneralChatRunsOn = memo(function GeneralChatRunsOn({
 
   return (
     <div
-      className="mx-auto flex w-full max-w-4xl items-center gap-2 px-2.5 pb-3 pt-1 select-none sm:px-3 draft-hero:max-w-[45rem]"
+      className="mx-auto flex w-full max-w-4xl items-center gap-2 px-2.5 pb-3 pt-1 select-none sm:px-3"
       data-testid="general-chat-runs-on"
     >
       <BranchToolbarEnvironmentSelector

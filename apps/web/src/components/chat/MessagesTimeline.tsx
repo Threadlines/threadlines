@@ -2489,8 +2489,8 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       return (
         // In the new-thread hero the chat column scrolls as one, so this stops
         // filling and scrolling on its own and takes the height of its content.
-        <div className="h-full overflow-x-hidden overflow-y-auto overscroll-y-contain draft-hero:h-auto draft-hero:overflow-visible">
-          <div className="page-gutters flex min-h-full flex-col items-center justify-center py-8 [--side-gutter:--spacing(4)] draft-hero:min-h-0 draft-hero:pb-5">
+        <div className="h-full overflow-x-hidden overflow-y-auto overscroll-y-contain">
+          <div className="page-gutters flex min-h-full flex-col items-center justify-center py-8 [--side-gutter:--spacing(4)] has-[[data-draft-stacked]]:pt-4 has-[[data-draft-stacked]]:pb-3 has-[[data-draft-stacked]]:[--side-gutter:--spacing(3)] sm:has-[[data-draft-stacked]]:[--side-gutter:--spacing(5)]">
             {emptyState}
           </div>
         </div>

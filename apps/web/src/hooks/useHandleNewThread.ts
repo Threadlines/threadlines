@@ -86,6 +86,9 @@ function useNewThreadState() {
          *  to the server (the checkout dialog starts the worktree's setup script
          *  under it). Always mints a fresh draft, since a reused one has its own. */
         threadId?: ThreadId;
+        /** False sets the draft up without opening its route, for a surface
+         *  that shows the draft itself (Home's composer). */
+        navigate?: boolean;
       },
     ): Promise<void> => {
       const {
@@ -216,8 +219,9 @@ function useNewThreadState() {
             projectRef.environmentId,
           );
           if (
-            currentRouteTarget?.kind !== "draft" ||
-            currentRouteTarget.draftId !== emptyStoredDraftThread.draftId
+            options?.navigate !== false &&
+            (currentRouteTarget?.kind !== "draft" ||
+              currentRouteTarget.draftId !== emptyStoredDraftThread.draftId)
           ) {
             await router.navigate({
               to: "/draft/$draftId",
@@ -277,12 +281,14 @@ function useNewThreadState() {
         focusComposer(draftId);
         const defaultsApplied = applyNewThreadDefaultsToDraft(draftId, projectRef.environmentId);
 
-        await router.navigate({
-          to: "/draft/$draftId",
-          params: { draftId },
-          search: preserveRightPanelSearchParamsForDraftNavigation,
-          replace: options?.replace ?? false,
-        });
+        if (options?.navigate !== false) {
+          await router.navigate({
+            to: "/draft/$draftId",
+            params: { draftId },
+            search: preserveRightPanelSearchParamsForDraftNavigation,
+            replace: options?.replace ?? false,
+          });
+        }
         await defaultsApplied;
       })();
     },
