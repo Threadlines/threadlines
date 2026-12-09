@@ -274,7 +274,7 @@ import {
   DictationTranscribeInput,
   DictationTranscribeResult,
 } from "./dictation.ts";
-import { UsageBreakdownsResult, UsageReadError, UsageSummary, UsageSummaryInput } from "./usage.ts";
+import { UsageReadError, UsageSummary, UsageSummaryInput } from "./usage.ts";
 import {
   McpAppCallToolInput,
   McpAppError,
@@ -891,7 +891,6 @@ export const WS_METHODS = {
 
   // Usage reporting methods
   usageSummary: "usage.summary",
-  usageBreakdowns: "usage.breakdowns",
 
   // Source control methods
   sourceControlLookupRepository: "sourceControl.lookupRepository",
@@ -1663,11 +1662,6 @@ export const WsUsageSummaryRpc = Rpc.make(WS_METHODS.usageSummary, {
   payload: UsageSummaryInput,
   success: UsageSummary,
   error: UsageReadError,
-});
-
-export const WsUsageBreakdownsRpc = Rpc.make(WS_METHODS.usageBreakdowns, {
-  payload: Schema.Struct({}),
-  success: UsageBreakdownsResult,
 });
 
 export const WsProjectsSearchEntriesRpc = Rpc.make(WS_METHODS.projectsSearchEntries, {
@@ -3475,7 +3469,6 @@ export const WsCoreRpcGroup = RpcGroup.make(
   WsServerGetProviderInstructionFilesRpc,
   WsServerWriteProviderInstructionFileRpc,
   WsUsageSummaryRpc,
-  WsUsageBreakdownsRpc,
   WsSourceControlLookupRepositoryRpc,
   WsSourceControlListRepositoriesRpc,
   WsSourceControlCloneRepositoryRpc,

@@ -13,7 +13,6 @@ import {
   type ServerProviderModel,
   type ServerProviderSignInEnds,
   type ServerProviderSlashCommand,
-  type UsageBreakdownWindow,
 } from "@threadlines/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
@@ -40,12 +39,10 @@ import {
   type ModelInfo as ClaudeModelInfo,
   type Query as ClaudeQuery,
   query as claudeQuery,
-  type SDKControlGetUsageResponse,
   type SettingSource as ClaudeSettingSource,
   type SlashCommand as ClaudeSlashCommand,
   type SDKUserMessage,
 } from "@anthropic-ai/claude-agent-sdk";
-import type { ProviderUsageBreakdownReading } from "../ProviderDriver.ts";
 
 import {
   buildBooleanOptionDescriptor,
@@ -1566,9 +1563,9 @@ const PLAN_USAGE_SESSION_MARGIN_MS = 1_000;
 
 /**
  * Claude Code's own answer about the plan's usage, read with its own sign-in.
- * `skipBehaviors` leaves out the slow scan of local transcripts that only the
- * Usage page needs. Undefined when there is no answer in time, or the CLI
- * does not know the request. Never rejects.
+ * `skipBehaviors` leaves out the slow scan of local transcripts since only the
+ * plan limits are needed. Undefined when there is no answer in time, or the
+ * CLI does not know the request. Never rejects.
  */
 async function askClaudePlanUsage(
   q: ClaudeQuery,
@@ -1733,97 +1730,6 @@ export const readClaudeNormalSignInUsage = (
     if (reply?.signedOut) return claudeUsageUnavailable("signed_out");
     return claudeUsageCheckFromGetUsage(reply?.answer, DateTime.formatIso(yield* DateTime.now));
   });
-
-// Claude reads every transcript of the last week for its usage report: 1.6 s
-// on a busy week here, so a big history gets plenty of room.
-const USAGE_BREAKDOWN_TIMEOUT_MS = 90_000;
-
-export type ClaudeUsageBehaviorsWindow = NonNullable<
-  SDKControlGetUsageResponse["behaviors"]
->["day"];
-
-export function usageBreakdownWindow(window: ClaudeUsageBehaviorsWindow): UsageBreakdownWindow {
-  const count = (value: number) => (Number.isSafeInteger(value) && value > 0 ? value : 0);
-  const clampPct = (value: number) => Math.min(100, Math.max(0, value));
-  const mapSources = (
-    items: ReadonlyArray<{ readonly name: string; readonly pct: number }> | undefined,
-  ) => {
-    const mapped = (items ?? []).flatMap((item) => {
-      const name = typeof item.name === "string" ? item.name.trim() : "";
-      return name.length > 0 && Number.isFinite(item.pct)
-        ? [{ name, pct: clampPct(item.pct) }]
-        : [];
-    });
-    return mapped.length > 0 ? mapped : undefined;
-  };
-  const agents = mapSources(window.agents);
-  const skills = mapSources(window.skills);
-  const plugins = mapSources(window.plugins);
-  const mcpServers = mapSources(window.mcp_servers);
-  const recommendations = (window.recommendations ?? []).flatMap((item) => {
-    const key = typeof item.key === "string" ? item.key.trim() : "";
-    const title = typeof item.title === "string" ? item.title.trim() : "";
-    const detail = typeof item.detail === "string" ? item.detail.trim() : "";
-    return key.length > 0 && title.length > 0 && Number.isFinite(item.pct)
-      ? [{ key, pct: clampPct(item.pct), title, ...(detail.length > 0 ? { detail } : {}) }]
-      : [];
-  });
-  return {
-    requestCount: count(window.request_count),
-    sessionCount: count(window.session_count),
-    behaviors: (window.behaviors ?? []).flatMap((behavior) => {
-      const key = typeof behavior.key === "string" ? behavior.key.trim() : "";
-      return key.length > 0 && Number.isFinite(behavior.pct)
-        ? [{ key, pct: clampPct(behavior.pct), count: count(behavior.count) }]
-        : [];
-    }),
-    ...(agents ? { agents } : {}),
-    ...(skills ? { skills } : {}),
-    ...(plugins ? { plugins } : {}),
-    ...(mcpServers ? { mcpServers } : {}),
-    ...(recommendations.length > 0 ? { recommendations } : {}),
-  };
-}
-
-/**
- * What used the instance's Claude limits over the last day and week, as
- * Claude's `/usage` reports it from the transcripts in its config folder.
- * Loads no settings, so no hook of the user's runs for it. Unavailable when
- * Claude doesn't report one (no subscription, a CLI without the report, a
- * failed scan) or the read fails.
- */
-export const readClaudeUsageBreakdown = (
-  claudeSettings: ClaudeSettings,
-  environment: NodeJS.ProcessEnv = process.env,
-  options?: { readonly readStoredSignIn?: Effect.Effect<ClaudeStoredSignIn> },
-): Effect.Effect<ProviderUsageBreakdownReading, never, Path.Path> =>
-  withQuietClaudeSession(
-    claudeSettings,
-    environment,
-    {
-      readStoredSignIn: options?.readStoredSignIn,
-      settingSources: [],
-      timeoutMs: USAGE_BREAKDOWN_TIMEOUT_MS,
-    },
-    async (q) => {
-      await q.initializationResult();
-      if (typeof q.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET !== "function") {
-        return null;
-      }
-      return (await q.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET()).behaviors;
-    },
-  ).pipe(
-    Effect.flatMap((behaviors): Effect.Effect<ProviderUsageBreakdownReading> =>
-      behaviors?.day && behaviors.week
-        ? Effect.map(DateTime.now, (now) => ({
-            status: "ready",
-            readAt: DateTime.formatIso(now),
-            day: usageBreakdownWindow(behaviors.day),
-            week: usageBreakdownWindow(behaviors.week),
-          }))
-        : Effect.succeed({ status: "unavailable" }),
-    ),
-  );
 
 const runClaudeCommand = Effect.fn("runClaudeCommand")(function* (
   claudeSettings: ClaudeSettings,

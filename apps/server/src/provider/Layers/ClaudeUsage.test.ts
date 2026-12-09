@@ -30,7 +30,6 @@ import {
   preferNewerClaudeUsageReadings,
   readClaudeStoredSignIn,
 } from "./ClaudeUsage.ts";
-import { usageBreakdownWindow } from "./ClaudeProvider.ts";
 
 const encoder = new TextEncoder();
 
@@ -1407,48 +1406,6 @@ describe("Claude extra_usage, surface object scope, and overage events", () => {
       resetsAt: 1_783_600_000,
       reached: true,
       checkedAt: "2026-07-09T00:05:00.000Z",
-    });
-  });
-
-  it("maps Claude usage breakdown attribution sources and recommendations", () => {
-    expect(
-      usageBreakdownWindow({
-        request_count: 18,
-        session_count: 4,
-        behaviors: [{ key: "long_context", pct: 64, count: 11 }],
-        agents: [
-          { name: "reviewer", pct: 32 },
-          { name: "  ", pct: 10 },
-        ],
-        skills: [{ name: "council", pct: 18 }],
-        plugins: [{ name: "supabase", pct: 9 }],
-        mcp_servers: [{ name: "threadlines_browser", pct: 15 }],
-        recommendations: [
-          {
-            key: "long_context",
-            pct: 64,
-            title: "Compact long sessions",
-            detail: "Start fresh or run /compact",
-          },
-          { key: "empty", pct: 5, title: "   " },
-        ],
-      }),
-    ).toEqual({
-      requestCount: 18,
-      sessionCount: 4,
-      behaviors: [{ key: "long_context", pct: 64, count: 11 }],
-      agents: [{ name: "reviewer", pct: 32 }],
-      skills: [{ name: "council", pct: 18 }],
-      plugins: [{ name: "supabase", pct: 9 }],
-      mcpServers: [{ name: "threadlines_browser", pct: 15 }],
-      recommendations: [
-        {
-          key: "long_context",
-          pct: 64,
-          title: "Compact long sessions",
-          detail: "Start fresh or run /compact",
-        },
-      ],
     });
   });
 });
