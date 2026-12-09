@@ -51,11 +51,13 @@ const sampledProjectionSpanNames = new Set([
  * lines live only in these records, so one carrying any is always kept.
  */
 const sampledProviderMessageSpanNames = new Set([
+  "emitPartialFileChangeProgress",
   "ensureAssistantTextBlock",
   "ensureThinkingBlock",
   "ensureThreadId",
   "handleSdkMessage",
   "handleStreamEvent",
+  "handleSubagentForwardedMessage",
   "handleSystemMessage",
   "logNativeSdkMessage",
   "updateResumeCursor",

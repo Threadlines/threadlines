@@ -60,6 +60,7 @@ import * as Random from "effect/Random";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
+import * as Tracer from "effect/Tracer";
 
 import { attachmentRelativePath, createAttachmentId } from "../../attachmentStore.ts";
 import { ServerConfig } from "../../config.ts";
@@ -4801,6 +4802,321 @@ describe("ClaudeAdapterLive", () => {
       Effect.provide(harness.layer),
     );
   });
+
+  it.effect(
+    "throttles partial file-change rechecks after unchanged estimates and large pre-path buffers without opening spans",
+    () => {
+      const harness = makeHarness();
+      const openedSpanNames: string[] = [];
+      const spyTracer = Tracer.make({
+        span: (options) => {
+          openedSpanNames.push(options.name);
+          return new Tracer.NativeSpan(options);
+        },
+      });
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        const events: ProviderRuntimeEvent[] = [];
+        const fenceWaiters = new Map<string, Deferred.Deferred<void>>();
+
+        const collectorFiber = yield* adapter.streamEvents.pipe(
+          Stream.runForEach((event) =>
+            Effect.gen(function* () {
+              events.push(event);
+              if (event.type === "tool.progress" && event.payload.toolUseId !== undefined) {
+                const waiter = fenceWaiters.get(event.payload.toolUseId);
+                if (waiter) {
+                  fenceWaiters.delete(event.payload.toolUseId);
+                  yield* Deferred.succeed(waiter, undefined);
+                }
+              }
+            }),
+          ),
+          Effect.forkChild,
+        );
+
+        const waitForFence = (id: string) =>
+          Effect.gen(function* () {
+            const waiter = yield* Deferred.make<void>();
+            fenceWaiters.set(id, waiter);
+            harness.query.emit({
+              type: "tool_progress",
+              session_id: "sdk-session-throttle",
+              uuid: `fence-${id}`,
+              tool_use_id: id,
+              tool_name: "Fence",
+              elapsed_time_seconds: 0,
+            } as unknown as SDKMessage);
+            yield* Deferred.await(waiter);
+          });
+
+        const session = yield* adapter.startSession({
+          threadId: THREAD_ID,
+          provider: ProviderDriverKind.make("claudeAgent"),
+          runtimeMode: "full-access",
+          cwd: "/repo",
+        });
+
+        yield* adapter.sendTurn({
+          threadId: session.threadId,
+          input: "hello",
+          attachments: [],
+        });
+
+        const emitDelta = (index: number, uuid: string, partialJson: string) => {
+          harness.query.emit({
+            type: "stream_event",
+            session_id: "sdk-session-throttle",
+            uuid,
+            parent_tool_use_id: null,
+            event: {
+              type: "content_block_delta",
+              index,
+              delta: {
+                type: "input_json_delta",
+                partial_json: partialJson,
+              },
+            },
+          } as unknown as SDKMessage);
+        };
+
+        // Tool 1: leading file_path split across small chunks emits as soon as the path closes.
+        harness.query.emit({
+          type: "stream_event",
+          session_id: "sdk-session-throttle",
+          uuid: "start-1",
+          parent_tool_use_id: null,
+          event: {
+            type: "content_block_start",
+            index: 1,
+            content_block: {
+              type: "tool_use",
+              id: "tool-write-1",
+              name: "Write",
+              input: {},
+            },
+          },
+        } as unknown as SDKMessage);
+        emitDelta(1, "d1-a", '{"file_path":"/repo/');
+        emitDelta(1, "d1-b", 'src/live.ts","content":"line1');
+        yield* waitForFence("after-first-emit");
+
+        const estimateUpdatesFor = (itemId: string) =>
+          events.filter(
+            (event) =>
+              event.type === "item.updated" &&
+              String(event.itemId) === itemId &&
+              Array.isArray((event.payload.data as { changes?: unknown } | undefined)?.changes),
+          );
+
+        assert.equal(estimateUpdatesFor("tool-write-1").length, 1);
+
+        // At 500 ms the line count is still 1 (unchanged). Checking must advance
+        // the throttle timestamp so a newline 100 ms later stays throttled.
+        yield* TestClock.adjust("500 millis");
+        emitDelta(1, "d1-same-line", "-still-line1");
+        yield* waitForFence("after-unchanged-check");
+        assert.equal(estimateUpdatesFor("tool-write-1").length, 1);
+
+        yield* TestClock.adjust("100 millis");
+        emitDelta(1, "d1-throttled-after-unchanged", "\\nline2\\nline3");
+        yield* waitForFence("after-throttled-delta");
+        assert.equal(estimateUpdatesFor("tool-write-1").length, 1);
+
+        // Once 500 ms have elapsed since the unchanged check, the next delta emits.
+        yield* TestClock.adjust("400 millis");
+        emitDelta(1, "d1-next-emit", "\\nline4");
+        yield* waitForFence("after-second-emit");
+        const tool1Updates = estimateUpdatesFor("tool-write-1");
+        assert.equal(tool1Updates.length, 2);
+        const latestTool1 = tool1Updates[1];
+        if (latestTool1?.type === "item.updated") {
+          assert.deepEqual((latestTool1.payload.data as { changes?: unknown }).changes, [
+            { path: "/repo/src/live.ts", kind: "update", additions: 4, deletions: 0 },
+          ]);
+        }
+
+        // Tool 2: large content (> 1 KiB) streams before file_path, so null checks
+        // are throttled on the same 500 ms cadence instead of rescanning every delta.
+        harness.query.emit({
+          type: "stream_event",
+          session_id: "sdk-session-throttle",
+          uuid: "start-2",
+          parent_tool_use_id: null,
+          event: {
+            type: "content_block_start",
+            index: 2,
+            content_block: {
+              type: "tool_use",
+              id: "tool-write-2",
+              name: "Write",
+              input: {},
+            },
+          },
+        } as unknown as SDKMessage);
+        emitDelta(2, "d2-big-content", `{"content":"${"x".repeat(1_500)}`);
+        yield* waitForFence("after-pre-path-null");
+        assert.equal(estimateUpdatesFor("tool-write-2").length, 0);
+
+        // 100 ms later the path arrives, still within the 500 ms null-check throttle.
+        yield* TestClock.adjust("100 millis");
+        emitDelta(2, "d2-late-path", '","file_path":"/repo/src/late.ts"');
+        yield* waitForFence("after-late-path-throttled");
+        assert.equal(estimateUpdatesFor("tool-write-2").length, 0);
+
+        // 400 ms later (500 ms since the null check), the estimate emits.
+        yield* TestClock.adjust("400 millis");
+        emitDelta(2, "d2-late-path-emit", " ");
+        yield* waitForFence("after-late-path-emit");
+        assert.equal(estimateUpdatesFor("tool-write-2").length, 1);
+
+        harness.query.emit({
+          type: "result",
+          subtype: "success",
+          is_error: false,
+          errors: [],
+          session_id: "sdk-session-throttle",
+          uuid: "result-throttle",
+        } as unknown as SDKMessage);
+        yield* waitForFence("after-result");
+        yield* Fiber.interrupt(collectorFiber);
+
+        assert.include(openedSpanNames, "handleResultMessage");
+        assert.notInclude(openedSpanNames, "emitPartialFileChangeProgress");
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(
+          harness.layer.pipe(Layer.provideMerge(Layer.succeed(Tracer.Tracer, spyTracer))),
+        ),
+      );
+    },
+  );
+
+  it.effect(
+    "skips tracing spans for dropped subagent stream events and thinking_tokens ticks",
+    () => {
+      const harness = makeHarness();
+      const openedSpanNames: string[] = [];
+      const spyTracer = Tracer.make({
+        span: (options) => {
+          openedSpanNames.push(options.name);
+          return new Tracer.NativeSpan(options);
+        },
+      });
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+
+        const runtimeEventsFiber = yield* adapter.streamEvents.pipe(
+          Stream.takeUntil((event) => event.type === "turn.completed"),
+          Stream.runCollect,
+          Effect.forkChild,
+        );
+
+        const session = yield* adapter.startSession({
+          threadId: THREAD_ID,
+          provider: ProviderDriverKind.make("claudeAgent"),
+          runtimeMode: "full-access",
+          cwd: "/repo",
+        });
+
+        yield* adapter.sendTurn({
+          threadId: session.threadId,
+          input: "hello",
+          attachments: [],
+        });
+
+        harness.query.emit({
+          type: "system",
+          subtype: "init",
+          session_id: "sdk-session-span-filter",
+          uuid: "sys-init",
+          tools: [],
+        } as unknown as SDKMessage);
+
+        harness.query.emit({
+          type: "stream_event",
+          session_id: "sdk-session-span-filter",
+          uuid: "task-start",
+          parent_tool_use_id: null,
+          event: {
+            type: "content_block_start",
+            index: 0,
+            content_block: {
+              type: "tool_use",
+              id: "tool-task-span-filter",
+              name: "Agent",
+              input: { description: "helper" },
+            },
+          },
+        } as unknown as SDKMessage);
+
+        for (let index = 0; index < 25; index += 1) {
+          harness.query.emit({
+            type: "stream_event",
+            session_id: "sdk-session-span-filter",
+            uuid: `subagent-stream-${index}`,
+            parent_tool_use_id: "tool-task-span-filter",
+            event: {
+              type: "content_block_delta",
+              index: 0,
+              delta: { type: "text_delta", text: "chunk" },
+            },
+          } as unknown as SDKMessage);
+          harness.query.emit({
+            type: "system",
+            subtype: "thinking_tokens",
+            session_id: "sdk-session-span-filter",
+            uuid: `thinking-tick-${index}`,
+            thinking_tokens: (index + 1) * 10,
+          } as unknown as SDKMessage);
+        }
+
+        harness.query.emit({
+          type: "user",
+          session_id: "sdk-session-span-filter",
+          uuid: "subagent-user-1",
+          parent_tool_use_id: "tool-task-span-filter",
+          message: {
+            content: [{ type: "tool_result", tool_use_id: "inner-1", content: "ok" }],
+          },
+        } as unknown as SDKMessage);
+
+        harness.query.emit({
+          type: "assistant",
+          session_id: "sdk-session-span-filter",
+          uuid: "subagent-assistant-1",
+          parent_tool_use_id: "tool-task-span-filter",
+          message: {
+            id: "subagent-msg-1",
+            content: [{ type: "text", text: "Working on it." }],
+          },
+        } as unknown as SDKMessage);
+
+        harness.query.emit({
+          type: "result",
+          subtype: "success",
+          is_error: false,
+          errors: [],
+          session_id: "sdk-session-span-filter",
+          uuid: "result-span-filter",
+        } as unknown as SDKMessage);
+
+        yield* Fiber.join(runtimeEventsFiber);
+
+        assert.equal(
+          openedSpanNames.filter((name) => name === "handleSubagentForwardedMessage").length,
+          1,
+        );
+        assert.equal(openedSpanNames.filter((name) => name === "handleSystemMessage").length, 1);
+        assert.equal(openedSpanNames.filter((name) => name === "handleResultMessage").length, 1);
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(
+          harness.layer.pipe(Layer.provideMerge(Layer.succeed(Tracer.Tracer, spyTracer))),
+        ),
+      );
+    },
+  );
 
   it.effect("summarizes Edit calls with workspace paths and per-file diff stats", () => {
     const harness = makeHarness();
