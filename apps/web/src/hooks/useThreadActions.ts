@@ -1,10 +1,14 @@
-import { parseScopedThreadKey, scopeProjectRef, scopeThreadRef } from "@threadlines/client-runtime";
+import {
+  parseScopedThreadKey,
+  scopedProjectKey,
+  scopeProjectRef,
+  scopeThreadRef,
+} from "@threadlines/client-runtime";
 import { type ScopedThreadRef, ThreadId } from "@threadlines/contracts";
 import { useQueryClient } from "@tanstack/react-query";
 import { useRouter } from "@tanstack/react-router";
 import { useCallback, useRef } from "react";
 
-import { getFallbackThreadIdAfterDelete } from "../components/Sidebar.logic";
 import { useComposerDraftStore } from "../composerDraftStore";
 import { useNewThreadHandler } from "./useHandleNewThread";
 import { readEnvironmentApi } from "../environmentApi";
@@ -24,7 +28,7 @@ import {
   useStore,
 } from "../store";
 import { useTerminalStateStore } from "../terminalStateStore";
-import { buildThreadRouteParams, resolveThreadRouteRef } from "../threadRoutes";
+import { resolveThreadRouteRef } from "../threadRoutes";
 import {
   describeWorktreeRemovalError,
   formatWorktreePathForDisplay,
@@ -32,6 +36,7 @@ import {
 } from "../worktreeCleanup";
 import { failureNotice, toastManager } from "../components/ui/toast";
 import { confirmThreadDeleteWithChildren } from "../components/ThreadDeleteDialog";
+import { useDraftScreenNoticeStore } from "../components/chat/draftSurface";
 import type { Thread } from "../types";
 import { useSettings } from "./useSettings";
 
@@ -376,22 +381,13 @@ export function useThreadActions() {
       // Its family goes with it when asked: the threads the dialog listed. The
       // server winds each one down and may keep one that left the family
       // since, so a child open here is left to its removal (the thread route
-      // goes home when it arrives). Only the fallback avoids the listed ones.
+      // goes home when it arrives).
       await windDownThreadBeforeDelete(api, threadRef.environmentId, thread);
 
-      const deletedThreadIds = new Set<ThreadId>([
-        ...(deletedIds ?? []),
-        ...(opts.alsoDelete ?? []),
-      ]);
       const currentRouteThreadRef = getCurrentRouteThreadRef();
-      const shouldNavigateToFallback =
+      const deletesOpenThread =
         currentRouteThreadRef?.environmentId === threadRef.environmentId &&
         currentRouteThreadRef.threadId === threadRef.threadId;
-      const fallbackThreadId = getFallbackThreadIdAfterDelete({
-        threads,
-        deletedThreadId: threadRef.threadId,
-        deletedThreadIds,
-      });
       await api.orchestration.dispatchCommand({
         type: "thread.delete",
         commandId: newCommandId(),
@@ -406,23 +402,20 @@ export function useThreadActions() {
       }
       forgetDeletedThread(threadRef.environmentId, thread);
 
-      if (shouldNavigateToFallback) {
-        if (fallbackThreadId) {
-          const fallbackThread = selectThreadByRef(
-            useStore.getState(),
-            scopeThreadRef(threadRef.environmentId, fallbackThreadId),
-          );
-          if (fallbackThread) {
-            await router.navigate({
-              to: "/$environmentId/$threadId",
-              params: buildThreadRouteParams(
-                scopeThreadRef(fallbackThread.environmentId, fallbackThread.id),
-              ),
-              replace: true,
-            });
-          } else {
-            await router.navigate({ to: "/", replace: true });
-          }
+      if (deletesOpenThread) {
+        // The open thread is gone: land on its project's new-thread map, with
+        // one line saying why the screen changed. Another thread would be a
+        // guess at what the user wanted next.
+        const projectRef = scopeProjectRef(threadRef.environmentId, thread.projectId);
+        if (threadProject) {
+          useDraftScreenNoticeStore.getState().show({
+            text:
+              threadProject.kind === "general-chat"
+                ? `“${thread.title}” was deleted.`
+                : `“${thread.title}” was deleted. You are in ${threadProject.name}, its project.`,
+            target: { kind: "project", projectKey: scopedProjectKey(projectRef) },
+          });
+          await handleNewThreadRef.current(projectRef, { replace: true, focusComposer: false });
         } else {
           await router.navigate({ to: "/", replace: true });
         }

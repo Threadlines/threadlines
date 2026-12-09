@@ -1,7 +1,24 @@
-import { scopedProjectKey, scopeProjectRef } from "@threadlines/client-runtime";
+import {
+  parseScopedProjectKey,
+  scopedProjectKey,
+  scopedThreadKey,
+  scopeProjectRef,
+} from "@threadlines/client-runtime";
 import type { ScopedProjectRef } from "@threadlines/contracts";
-import { CloudIcon, MessagesSquareIcon, MonitorIcon } from "lucide-react";
-import { useEffect, useMemo, useRef } from "react";
+import { useNavigate } from "@tanstack/react-router";
+import {
+  ArrowLeftIcon,
+  ChevronDownIcon,
+  CloudIcon,
+  CrownIcon,
+  InfoIcon,
+  MessagesSquareIcon,
+  MonitorIcon,
+  XIcon,
+} from "lucide-react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { create } from "zustand";
+import { useShallow } from "zustand/react/shallow";
 
 import { usePrimaryEnvironmentId } from "../../environments/primary";
 import { useSavedEnvironmentRegistryStore } from "../../environments/runtime";
@@ -10,14 +27,20 @@ import { useSidebarProjectSnapshots } from "../../hooks/useSidebarProjectSnapsho
 import { useWorktreePickup } from "../../hooks/useWorktreePickup";
 import { startNewGeneralChatThread } from "../../lib/chatThreadActions";
 import { resolveGeneralChatsProjectRef } from "../../lib/generalChats";
+import { useGitStatus } from "../../lib/gitStatusState";
 import {
   orderSnapshotsByProjectRefs,
   type SidebarProjectSnapshot,
 } from "../../sidebarProjectGrouping";
-import { selectGeneralChatsProjectAcrossEnvironments, useStore } from "../../store";
+import {
+  selectGeneralChatsProjectAcrossEnvironments,
+  selectProjectByRef,
+  selectProjectsAcrossEnvironments,
+  useStore,
+} from "../../store";
+import { projectLeadRef } from "../../leadChat";
 import { cn } from "../../lib/utils";
 import { ProjectFavicon } from "../ProjectFavicon";
-import { RecentThreadsList } from "../RecentThreadsList";
 import { useWorktreePickupStore } from "../../worktreePickup";
 import {
   type WorktreePickupActions,
@@ -26,9 +49,16 @@ import {
 } from "./WorktreePickup";
 import { OpenSourceSupportLinks } from "../OpenSourceSupportLinks";
 import { riseDelay, ThreadlinesFigure } from "../ThreadlinesFigure";
-import { ProjectThreadMap } from "./ProjectThreadMap";
-import { useDraftHeroColumnMark } from "./useDraftHero";
+import { ProjectThreadMap, THREAD_MAP_GUTTER_X, useOpenThreadKey } from "./ProjectThreadMap";
+import { WorkspaceMap } from "./WorkspaceMap";
+import { DraftLiveLine } from "./DraftLiveLine";
+import {
+  useDraftScreenNoticeLifetime,
+  useDraftScreenNoticeStore,
+  useHomeDraftSurface,
+} from "./draftSurface";
 import { TooltipWrapper } from "../ui/tooltip";
+import { Button } from "../ui/button";
 import {
   MENU_PICK_ITEM_CLASS_NAME,
   MENU_PICK_ITEM_SELECTED_CLASS_NAME,
@@ -38,14 +68,6 @@ import {
 import { ProjectPickerMenu } from "../ProjectPickerMenu";
 import { InlinePickerTrigger } from "../ui/inline-picker";
 
-/**
- * How the new-thread screen is arranged. `hero` is the roomy layout: only the
- * drawing and the question sit above the composer, and {@link DraftRecentThreads}
- * is rendered beneath it by the chat view. `stacked` keeps everything in one
- * column above a bottom composer, for phones and panes too small for the hero.
- */
-export type DraftEmptyStateLayout = "hero" | "stacked";
-
 /** The worktree pickup a draft's screen offers; null for a general chat. */
 export type DraftWorktreePickup = WorktreePickupActions;
 
@@ -53,90 +75,34 @@ interface DraftEmptyStateProps {
   currentProjectRef: ScopedProjectRef | null;
   currentProjectName: string | null;
   isGeneralChat: boolean;
-  layout: DraftEmptyStateLayout;
   worktreePickup: DraftWorktreePickup | null;
 }
+
+/** The narrow layout's text indent, clear of the gutter line (see THREAD_MAP_GUTTER_X). */
+const NARROW_INDENT_CLASS = "@max-[32.5rem]:ps-5";
 
 /**
- * What follows the question: the project's worktrees to pick up, where the
- * user left off, and the repository links. `foldKey` is for the hero layout,
- * whose popups open over this list.
+ * The new-thread screen: the map is the page. The composer is the chat view's
+ * own, docked where a thread's composer sits, so sending changes nothing about
+ * it: the map leaves and the thread starts above it.
+ *
+ * Two zoom levels share it. The project zoom (a draft's route) maps one
+ * project, or general chats. Home maps every project, one line each, with the
+ * composer aimed at one of them (DraftSurfaceContext).
+ *
+ * Top to bottom: the way between the zooms, a notice when the user did not
+ * choose to be here, a cushion, the map, the repository links, a cushion, and
+ * the question that sits on the composer. On a phone the top cushion grows,
+ * so the rows and links sit low, in reach of a thumb.
  */
-export function DraftRecentThreads({
-  isGeneralChat,
-  foldKey,
-  worktreePickup,
-}: {
-  isGeneralChat: boolean;
-  foldKey?: string;
-  worktreePickup: DraftWorktreePickup | null;
-}) {
-  const pickup = useWorktreePickup({
-    projectRef: worktreePickup?.projectRef ?? null,
-    projectCwd: worktreePickup?.projectCwd ?? null,
-  });
-  const { projectKey, candidates, loaded } = pickup;
-  const offer = useWorktreePickupStore((state) => state.offer);
-  const closeOffer = useWorktreePickupStore((state) => state.closeOffer);
-  const hide = useWorktreePickupStore((state) => state.hide);
-  // An offer with nothing in it is over: a repository added without worktrees
-  // must not lay the list out months later, when it gets its first.
-  const offerIsEmpty = pickup.offered && loaded && candidates.length === 0;
-  useEffect(() => {
-    if (offerIsEmpty && projectKey !== null) {
-      closeOffer(projectKey);
-    }
-  }, [closeOffer, offerIsEmpty, projectKey]);
-
-  const hasWorktrees = worktreePickup !== null && projectKey !== null && candidates.length > 0;
-  const showsOffer = hasWorktrees && pickup.offered;
-  return (
-    <>
-      {showsOffer ? (
-        <WorktreePickupOffer
-          actions={worktreePickup}
-          className="no-thread-rise mt-8 w-full [--no-thread-delay:0.26s]"
-          onClose={() => closeOffer(projectKey)}
-        />
-      ) : null}
-      <RecentThreadsList
-        className={
-          showsOffer
-            ? "no-thread-rise mt-6 w-full [--no-thread-delay:0.26s]"
-            : "no-thread-rise mt-10 w-full [--no-thread-delay:0.26s]"
-        }
-        {...(foldKey !== undefined ? { foldKey } : {})}
-        limit={5}
-        scope={isGeneralChat ? "chats" : "projects"}
-        sideFold={
-          hasWorktrees && !showsOffer && !pickup.hidden
-            ? {
-                label: `${candidates.length} ${candidates.length === 1 ? "worktree" : "worktrees"}`,
-                testId: "worktree-pickup-fold",
-                panel: (
-                  <WorktreePickupRows
-                    actions={worktreePickup}
-                    onHide={() => hide(projectKey)}
-                    onOffer={() => offer(projectKey)}
-                  />
-                ),
-              }
-            : undefined
-        }
-        testId="draft-empty-recent-thread"
-      />
-      <OpenSourceSupportLinks />
-    </>
-  );
-}
-
 export function DraftEmptyState({
   currentProjectRef,
   currentProjectName,
   isGeneralChat,
-  layout,
   worktreePickup,
 }: DraftEmptyStateProps) {
+  const home = useHomeDraftSurface();
+  const navigate = useNavigate();
   const { handleNewThread, orderedProjects } = useHandleNewThread();
   const activeEnvironmentId = useStore((state) => state.activeEnvironmentId);
   const primaryEnvironmentId = usePrimaryEnvironmentId();
@@ -154,7 +120,7 @@ export function DraftEmptyState({
   );
   const currentProjectKey = currentProjectRef ? scopedProjectKey(currentProjectRef) : null;
   const targetName = isGeneralChat ? "general chat" : (currentProjectName ?? "this project");
-  // Show the selected project's icon in the heading so the active project is
+  // Show the selected project's icon in the question so the active project is
   // recognizable at a glance, not just by reading the name.
   const currentProject = useMemo(
     () =>
@@ -185,6 +151,8 @@ export function DraftEmptyState({
       }),
     [orderedProjects, projectSnapshots],
   );
+  // One project has nowhere to zoom out to.
+  const showAllProjects = home === null && menuSnapshots.length > 1;
 
   // The map draws one logical project, every checkout of it: the same grouping
   // the menu above and the sidebar use. A project the sidebar does not know
@@ -201,40 +169,169 @@ export function DraftEmptyState({
           )?.memberProjectRefs ?? null),
     [currentProjectKey, isGeneralChat, projectSnapshots],
   );
+  // Every linked computer has its own General Chats project; a chat on any of
+  // them is a general chat.
+  const generalChatProjectRefs = useStore(
+    useShallow((state) =>
+      selectProjectsAcrossEnvironments(state)
+        .filter((project) => project.kind === "general-chat")
+        .map((project) => scopedProjectKey(scopeProjectRef(project.environmentId, project.id))),
+    ),
+  );
+  const chatMapRefs = useMemo(
+    () =>
+      generalChatProjectRefs.flatMap((key) => {
+        const ref = parseScopedProjectKey(key);
+        return ref === null ? [] : [ref];
+      }),
+    [generalChatProjectRefs],
+  );
 
   const rootRef = useRef<HTMLDivElement>(null);
-  useDraftHeroColumnMark(rootRef, layout === "hero");
+
+  const notice = useDraftScreenNoticeStore((state) => state.notice);
+  const dismissNotice = useDraftScreenNoticeStore((state) => state.dismiss);
+  const shownNotice =
+    notice === null
+      ? null
+      : notice.target.kind === "home"
+        ? home !== null
+          ? notice
+          : null
+        : home === null &&
+            (notice.target.projectKey === currentProjectKey ||
+              (mapProjectRefs ?? []).some(
+                (memberRef) =>
+                  notice.target.kind === "project" &&
+                  scopedProjectKey(memberRef) === notice.target.projectKey,
+              ))
+          ? notice
+          : null;
+  useDraftScreenNoticeLifetime(shownNotice?.id ?? null);
+
+  const pickProject = (projectRef: ScopedProjectRef) => {
+    if (home) {
+      home.onPickProject(projectRef);
+      return;
+    }
+    void handleNewThread(projectRef);
+  };
+
+  const map =
+    home !== null ? (
+      <WorkspaceMap targetProjectKey={currentProjectKey} />
+    ) : isGeneralChat ? (
+      <ProjectThreadMap isGeneralChat mainLabel="general chats" memberProjectRefs={chatMapRefs} />
+    ) : mapProjectRefs && currentProject ? (
+      <ProjectMainLineMap memberProjectRefs={mapProjectRefs} project={currentProject} />
+    ) : (
+      <ThreadlinesFigure />
+    );
 
   return (
     <div
       ref={rootRef}
-      className="flex w-full min-w-0 max-w-xl flex-col items-center"
-      // The chat view's hero layout keys off this marker: it is in the page
-      // exactly while the timeline is showing this state in the roomy layout,
-      // and it marks its column for the `draft-hero` variant.
-      // Stacked has its own, so a theme's art shows around this screen's text
-      // on a phone too (backdropZones.ts).
-      {...(layout === "hero" ? { "data-draft-hero": "" } : { "data-draft-stacked": "" })}
+      className="@container relative mx-auto flex w-full max-w-4xl flex-1 flex-col self-stretch"
+      // Marks the new-thread screen for the theme backdrop (backdropZones.ts):
+      // nothing to read yet, so the art shows around this screen's text.
+      data-draft-stacked=""
+      data-draft-surface={home !== null ? "home" : isGeneralChat ? "chat" : "project"}
     >
-      {/* Chats have no branches to draw, so they keep the plain figure. */}
-      {mapProjectRefs ? (
-        <ProjectThreadMap memberProjectRefs={mapProjectRefs} />
-      ) : (
-        <ThreadlinesFigure />
-      )}
-
+      <DraftLiveLine screenRef={rootRef} />
+      <div
+        className={cn(
+          "no-thread-rise flex min-h-8 items-center gap-3 select-none",
+          NARROW_INDENT_CLASS,
+        )}
+        style={riseDelay("0s")}
+      >
+        {home !== null ? (
+          <p className="flex items-baseline gap-2 text-sm">
+            <span className="font-medium text-foreground">All projects</span>
+            <span className="text-muted-foreground">the past 7 days</span>
+          </p>
+        ) : showAllProjects ? (
+          <Button
+            className="-ms-2.5 text-muted-foreground hover:text-foreground"
+            data-testid="draft-all-projects"
+            onClick={() => void navigate({ to: "/" })}
+            size="sm"
+            variant="ghost"
+          >
+            <ArrowLeftIcon />
+            All projects
+          </Button>
+        ) : null}
+        {home === null && !isGeneralChat && currentProjectRef ? (
+          <DraftTopRowLinks
+            projectRefs={mapProjectRefs ?? [currentProjectRef]}
+            worktreePickup={worktreePickup}
+          />
+        ) : null}
+      </div>
+      {shownNotice ? (
+        <div
+          className={cn(
+            "mt-2 flex items-start gap-2 text-sm text-muted-foreground",
+            NARROW_INDENT_CLASS,
+          )}
+          data-testid="draft-screen-notice"
+          role="status"
+        >
+          <InfoIcon aria-hidden="true" className="mt-0.5 size-4 shrink-0" />
+          <span className="min-w-0">{shownNotice.text}</span>
+          <button
+            aria-label="Dismiss"
+            className="-mt-0.5 inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:text-foreground focus-ring"
+            onClick={() => dismissNotice(shownNotice.id)}
+            type="button"
+          >
+            <XIcon className="size-3.5" />
+          </button>
+        </div>
+      ) : null}
+      {/* The top cushion: grows most on a phone, so what follows sits low. */}
+      <div aria-hidden="true" className="min-h-6 flex-1 @max-[32.5rem]:flex-[3]" />
+      {home === null && !isGeneralChat ? (
+        <WorktreePickupSlot worktreePickup={worktreePickup} />
+      ) : null}
+      {map}
+      {/* Where the gutter line starts when nothing above draws one (Home's rows on a phone). */}
+      {home !== null ? (
+        <span
+          aria-hidden="true"
+          // Offset so the line starts below the rows' counts, not through them.
+          className="relative top-7 hidden size-0 @max-[32.5rem]:block"
+          data-draft-map-gutter=""
+          style={{ marginLeft: THREAD_MAP_GUTTER_X }}
+        />
+      ) : null}
+      <OpenSourceSupportLinks
+        className={cn(
+          "mt-8 justify-center @max-[32.5rem]:mt-6 @max-[32.5rem]:flex-nowrap @max-[32.5rem]:justify-start @max-[32.5rem]:gap-x-1 @max-[32.5rem]:[&_:is(a,button)]:px-1 @max-[32.5rem]:[&_:is(a,button)]:whitespace-nowrap",
+          NARROW_INDENT_CLASS,
+        )}
+        delay="0.5s"
+      />
+      <div
+        aria-hidden="true"
+        className="min-h-6 flex-1 @max-[32.5rem]:min-h-5 @max-[32.5rem]:flex-none"
+      />
       <h2
-        className="no-thread-rise max-w-full text-center text-xl tracking-tight text-foreground"
+        className={cn(
+          "no-thread-rise max-w-full text-xl tracking-tight text-foreground",
+          NARROW_INDENT_CLASS,
+        )}
         style={riseDelay("0.16s")}
       >
         What's next in{" "}
         <ProjectPickerMenu
-          align="center"
-          label="Switch project"
+          align="start"
+          label={home !== null ? "Aim at a project" : "Switch project"}
           trigger={
             <InlinePickerTrigger>
               {isGeneralChat ? (
-                <MessagesSquareIcon className="size-3.5 shrink-0 text-muted-foreground/70" />
+                <MessagesSquareIcon className="size-3.5 shrink-0 text-muted-foreground" />
               ) : currentProject ? (
                 <ProjectFavicon
                   cwd={currentProject.cwd}
@@ -257,7 +354,7 @@ export function DraftEmptyState({
                     void startNewGeneralChatThread(handleNewThread, generalChatsRef);
                   }}
                 >
-                  <MessagesSquareIcon className="size-3.5 shrink-0 text-muted-foreground/70" />
+                  <MessagesSquareIcon className="size-3.5 shrink-0 text-muted-foreground" />
                   <span className="flex-1">General chat</span>
                 </MenuItem>
               </MenuGroup>
@@ -280,16 +377,162 @@ export function DraftEmptyState({
           onPick={(row) => {
             const snapshot = menuSnapshots.find((candidate) => candidate.projectKey === row.key);
             if (snapshot) {
-              void handleNewThread(scopeProjectRef(snapshot.environmentId, snapshot.id));
+              pickProject(scopeProjectRef(snapshot.environmentId, snapshot.id));
             }
           }}
         />
         ?
       </h2>
+    </div>
+  );
+}
 
-      {layout === "stacked" ? (
-        <DraftRecentThreads isGeneralChat={isGeneralChat} worktreePickup={worktreePickup} />
+/**
+ * The project map, with its main line named for the branch the checkout is on
+ * when that is the repository's default; otherwise just "main line".
+ */
+function ProjectMainLineMap({
+  memberProjectRefs,
+  project,
+}: {
+  memberProjectRefs: readonly ScopedProjectRef[];
+  project: { readonly environmentId: ScopedProjectRef["environmentId"]; readonly cwd: string };
+}) {
+  const status = useGitStatus({ environmentId: project.environmentId, cwd: project.cwd });
+  const mainLabel =
+    status.data?.isDefaultRef === true && status.data.refName ? status.data.refName : "main line";
+  return <ProjectThreadMap mainLabel={mainLabel} memberProjectRefs={memberProjectRefs} />;
+}
+
+/**
+ * The top row's right side on a project: its lead chat, when it has one, and
+ * the fold for worktrees made outside Threadlines once their offer is closed.
+ */
+function DraftTopRowLinks({
+  projectRefs,
+  worktreePickup,
+}: {
+  projectRefs: readonly ScopedProjectRef[];
+  worktreePickup: DraftWorktreePickup | null;
+}) {
+  const openThreadKey = useOpenThreadKey();
+  const leadThreadKey = useStore((state) => {
+    for (const projectRef of projectRefs) {
+      const project = selectProjectByRef(state, projectRef);
+      const leadRef = project === undefined ? null : projectLeadRef(state, project);
+      if (leadRef !== null) return scopedThreadKey(leadRef);
+    }
+    return null;
+  });
+  const fold = useWorktreePickupFold(worktreePickup);
+  const linkClassName =
+    "inline-flex min-h-8 cursor-pointer items-center gap-1.5 rounded-md px-1.5 text-xs text-muted-foreground transition-colors select-none hover:text-foreground focus-ring";
+  return (
+    <div className="ms-auto flex items-center gap-2">
+      {fold.available ? (
+        <button
+          aria-expanded={fold.open}
+          className={linkClassName}
+          data-testid="worktree-pickup-fold"
+          onClick={fold.toggle}
+          type="button"
+        >
+          {fold.label}
+          <ChevronDownIcon aria-hidden="true" className={cn("size-3", fold.open && "rotate-180")} />
+        </button>
       ) : null}
+      {leadThreadKey !== null ? (
+        <button
+          className={linkClassName}
+          data-testid="project-thread-map-lead"
+          onClick={() => openThreadKey(leadThreadKey)}
+          type="button"
+        >
+          <CrownIcon aria-hidden="true" className="size-3" />
+          Lead chat
+        </button>
+      ) : null}
+    </div>
+  );
+}
+
+/** Which project's worktree list is unfolded, shared by the fold and its panel. */
+const useWorktreeFoldStore = create<{
+  readonly openByProject: Readonly<Record<string, boolean>>;
+  readonly toggle: (projectKey: string) => void;
+}>((set) => ({
+  openByProject: {},
+  toggle: (projectKey) =>
+    set((state) => ({
+      openByProject: { ...state.openByProject, [projectKey]: !state.openByProject[projectKey] },
+    })),
+}));
+
+function useWorktreePickupFold(worktreePickup: DraftWorktreePickup | null) {
+  const pickup = useWorktreePickup({
+    projectRef: worktreePickup?.projectRef ?? null,
+    projectCwd: worktreePickup?.projectCwd ?? null,
+  });
+  const { projectKey, candidates } = pickup;
+  const unfolded = useWorktreeFoldStore(
+    (state) => projectKey !== null && state.openByProject[projectKey] === true,
+  );
+  const toggleProject = useWorktreeFoldStore((state) => state.toggle);
+  const hasWorktrees = worktreePickup !== null && projectKey !== null && candidates.length > 0;
+  const available = hasWorktrees && !pickup.offered && !pickup.hidden;
+  return {
+    pickup,
+    available,
+    open: available && unfolded,
+    label: `${candidates.length} ${candidates.length === 1 ? "worktree" : "worktrees"}`,
+    toggle: () => {
+      if (projectKey !== null) toggleProject(projectKey);
+    },
+  };
+}
+
+/**
+ * The project's worktrees to pick up, above the map: the offer while it
+ * stands, then the rows while the top row's fold is open.
+ */
+function WorktreePickupSlot({ worktreePickup }: { worktreePickup: DraftWorktreePickup | null }) {
+  const fold = useWorktreePickupFold(worktreePickup);
+  const { pickup } = fold;
+  const { projectKey, candidates, loaded } = pickup;
+  const offer = useWorktreePickupStore((state) => state.offer);
+  const closeOffer = useWorktreePickupStore((state) => state.closeOffer);
+  const hide = useWorktreePickupStore((state) => state.hide);
+  const panelId = useId();
+  // An offer with nothing in it is over: a repository added without worktrees
+  // must not lay the list out months later, when it gets its first.
+  const offerIsEmpty = pickup.offered && loaded && candidates.length === 0;
+  useEffect(() => {
+    if (offerIsEmpty && projectKey !== null) {
+      closeOffer(projectKey);
+    }
+  }, [closeOffer, offerIsEmpty, projectKey]);
+
+  if (worktreePickup === null || projectKey === null || candidates.length === 0) return null;
+  if (pickup.offered) {
+    return (
+      <WorktreePickupOffer
+        actions={worktreePickup}
+        className="no-thread-rise mb-8 w-full [--no-thread-delay:0.2s]"
+        onClose={() => closeOffer(projectKey)}
+      />
+    );
+  }
+  if (!fold.open) return null;
+  return (
+    <div className="mb-8 w-full" id={panelId}>
+      <WorktreePickupRows
+        actions={worktreePickup}
+        onHide={() => {
+          hide(projectKey);
+          fold.toggle();
+        }}
+        onOffer={() => offer(projectKey)}
+      />
     </div>
   );
 }
@@ -321,8 +564,8 @@ function ProjectPlaceGlyphs({ snapshot }: { snapshot: SidebarProjectSnapshot }) 
       }
     >
       <span className="inline-flex shrink-0 items-center gap-0.5">
-        {hasLocal ? <MonitorIcon className="size-3 text-muted-foreground/50" /> : null}
-        {hasRemote ? <CloudIcon className="size-3 text-muted-foreground/50" /> : null}
+        {hasLocal ? <MonitorIcon className="size-3 text-muted-foreground opacity-60" /> : null}
+        {hasRemote ? <CloudIcon className="size-3 text-muted-foreground opacity-60" /> : null}
         {remoteCount > 1 ? (
           <span className="font-mono text-[10px] leading-none text-muted-foreground">
             {remoteCount}

@@ -2718,12 +2718,12 @@ describe("ChatView (full app): sidebar", () => {
     }
   });
 
-  it("puts a new thread's composer in the middle of the pane until its first turn starts", async () => {
+  it("docks a new thread's composer at the bottom, under its map, and keeps it still through the first turn", async () => {
     const mounted = await mountChatView({
       viewport: DEFAULT_VIEWPORT,
       snapshot: createSnapshotForTargetUser({
-        targetMessageId: "msg-user-draft-hero-test" as MessageId,
-        targetText: "draft hero test",
+        targetMessageId: "msg-user-draft-map-test" as MessageId,
+        targetText: "draft map test",
       }),
     });
 
@@ -2740,76 +2740,45 @@ describe("ChatView (full app): sidebar", () => {
       const newThreadId = draftThreadIdFor(draftIdFromPath(newThreadPath));
       const editor = await waitForComposerEditor();
 
-      // The question sits above the composer and the recent threads below
-      // it, with the pane's bottom edge well clear of both.
+      // The map and the question sit above the composer, which is docked at
+      // the bottom of the pane where a thread's composer sits.
       const column = await waitForElement(
-        () => document.querySelector<HTMLElement>("[data-chat-column]:has([data-draft-hero])"),
-        "Unable to find the chat column in its hero layout.",
+        () => document.querySelector<HTMLElement>("[data-chat-column]:has([data-draft-stacked])"),
+        "Unable to find the chat column showing the new-thread map.",
       );
+      let dockedBottom = 0;
       await vi.waitFor(
         () => {
-          const question = column.querySelector<HTMLElement>("[data-draft-hero]");
-          const recent = column.querySelector<HTMLElement>(
-            '[data-testid="draft-empty-recent-thread"]',
-          );
+          const map = column.querySelector<HTMLElement>('[data-testid="project-thread-map"]');
+          const question = column.querySelector<HTMLElement>("[data-draft-stacked] h2");
+          expect(map).not.toBeNull();
           expect(question).not.toBeNull();
-          expect(recent).not.toBeNull();
           const composer = editor.getBoundingClientRect();
+          expect(map!.getBoundingClientRect().bottom).toBeLessThanOrEqual(composer.top);
           expect(question!.getBoundingClientRect().bottom).toBeLessThanOrEqual(composer.top);
-          expect(recent!.getBoundingClientRect().top).toBeGreaterThanOrEqual(composer.bottom);
-          expect(column.getBoundingClientRect().bottom - composer.bottom).toBeGreaterThan(250);
+          expect(column.getBoundingClientRect().bottom - composer.bottom).toBeLessThan(200);
+          dockedBottom = composer.bottom;
         },
         { timeout: 8_000, interval: 16 },
       );
 
-      // The recent threads start folded into one line, so a popup opened over
-      // them has nothing to fall through to. Folded rows keep their room, so
-      // unfolding moves nothing. (Measured on the rows, not the composer: the
-      // hero centres the whole column, and anything else still settling in it
-      // nudges the composer by a pixel or two.)
-      const recentRow = column.querySelector<HTMLElement>(
-        '[data-testid="draft-empty-recent-thread"]',
-      )!;
-      const foldLine = column.querySelector<HTMLButtonElement>(
-        '[data-testid="draft-empty-recent-thread-fold"]',
-      )!;
-      const foldedRowsHeight = recentRow.parentElement!.getBoundingClientRect().height;
-      expect(recentRow.checkVisibility({ visibilityProperty: true })).toBe(false);
-      expect(foldedRowsHeight).toBeGreaterThan(0);
-      foldLine.click();
-      await vi.waitFor(() => {
-        expect(recentRow.checkVisibility({ visibilityProperty: true })).toBe(true);
-      });
-      expect(recentRow.parentElement!.getBoundingClientRect().height).toBe(foldedRowsHeight);
-      foldLine.click();
-      await vi.waitFor(() => {
-        expect(recentRow.checkVisibility({ visibilityProperty: true })).toBe(false);
-      });
-
-      // The first turn starting ends the hero. The composer drops to the
-      // bottom of the pane, and it is the same editor: the layout changed
-      // around it without remounting it, so what was typed and focused stays.
+      // The first turn starting ends the map. The composer stays where it was,
+      // and it is the same editor: nothing around it remounted it, so what was
+      // typed and focused stays.
       await materializePromotedDraftThreadViaDomainEvent(newThreadId);
       await setPromotedServerThreadRunningViaDomainEvent(newThreadId);
       await vi.waitFor(
         () => {
-          expect(document.querySelector("[data-draft-hero]")).toBeNull();
-          expect(
-            document
-              .querySelector<HTMLElement>('[data-testid="draft-empty-recent-thread"]')
-              ?.checkVisibility() ?? false,
-          ).toBe(false);
+          expect(document.querySelector("[data-draft-stacked]")).toBeNull();
           expect(document.querySelector('[contenteditable="true"]')).toBe(editor);
-          expect(
-            column.getBoundingClientRect().bottom - editor.getBoundingClientRect().bottom,
-          ).toBeLessThan(200);
+          expect(Math.abs(editor.getBoundingClientRect().bottom - dockedBottom)).toBeLessThan(2);
         },
         { timeout: 8_000, interval: 16 },
       );
 
       // Real turn activity promotes the draft: the route swaps to the server
       // thread's own chat view. Its composer is a new one, and it has to land
-      // at the bottom of the pane too, with no hero left behind.
+      // at the bottom of the pane too, with no map left behind.
       await addPromotedServerUserMessageViaDomainEvent(newThreadId);
       await startPromotedServerTurnViaDomainEvent(newThreadId);
       await waitForURL(
@@ -2823,7 +2792,7 @@ describe("ChatView (full app): sidebar", () => {
           const promotedEditor = document.querySelector<HTMLElement>('[contenteditable="true"]');
           expect(promotedColumn).not.toBeNull();
           expect(promotedEditor).not.toBeNull();
-          expect(document.querySelector("[data-draft-hero]")).toBeNull();
+          expect(document.querySelector("[data-draft-stacked]")).toBeNull();
           expect(
             promotedColumn!.getBoundingClientRect().bottom -
               promotedEditor!.getBoundingClientRect().bottom,
@@ -2831,6 +2800,45 @@ describe("ChatView (full app): sidebar", () => {
         },
         { timeout: 8_000, interval: 16 },
       );
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+  it("carries what was typed on Home into the project it zooms into", async () => {
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot: createSnapshotForTargetUser({
+        targetMessageId: "msg-user-home-zoom-test" as MessageId,
+        targetText: "home zoom test",
+      }),
+    });
+
+    try {
+      await mounted.router.navigate({ to: "/" });
+      const row = await waitForElement(
+        () =>
+          document.querySelector<HTMLElement>('[data-testid="workspace-map-project"][data-target]'),
+        "Home should list the project its composer is aimed at.",
+      );
+      const editor = await waitForComposerEditor();
+      editor.focus();
+      await userEvent.keyboard("half a thought");
+      await vi.waitFor(() => expect(editor.textContent).toContain("half a thought"));
+
+      row.click();
+      const draftPath = await waitForURL(
+        mounted.router,
+        (path) => UUID_ROUTE_RE.test(path),
+        "Clicking a project on Home should open its draft.",
+      );
+      // The project's own draft opens, the one Home was writing into, so the
+      // text comes along instead of being left behind in a second draft.
+      await vi.waitFor(() => {
+        expect(document.querySelector('[data-draft-surface="project"]')).not.toBeNull();
+        const zoomed = document.querySelector<HTMLElement>('[contenteditable="true"]');
+        expect(zoomed?.textContent).toContain("half a thought");
+      });
+      expect(draftPath.startsWith("/draft/")).toBe(true);
     } finally {
       await mounted.cleanup();
     }

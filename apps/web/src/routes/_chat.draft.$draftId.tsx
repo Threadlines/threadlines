@@ -4,7 +4,6 @@ import { useQueryClient } from "@tanstack/react-query";
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
 import { Suspense, lazy, useCallback, useEffect, useMemo } from "react";
 import ChatView from "../components/ChatView";
-import { threadHasPromotableServerActivity } from "../components/ChatView.logic";
 import { ChatRightPanelInlineSidebar } from "../components/ChatRightPanelInlineSidebar";
 import { useComposerDraftStore, DraftId } from "../composerDraftStore";
 import { parseDiffRouteSearch } from "../diffRouteSearch";
@@ -42,17 +41,11 @@ import {
 import { SidebarInset } from "../components/ui/sidebar";
 import { RightPanelSheet } from "../components/RightPanelSheet";
 import type { SourceControlProjectTarget } from "../components/source-control/SourceControlPanel";
-import {
-  createProjectSelectorByRef,
-  createThreadSelectorAcrossEnvironments,
-} from "../storeSelectors";
+import { createProjectSelectorByRef } from "../storeSelectors";
+import { useDraftCanonicalThreadRef } from "../hooks/useDraftCanonicalThreadRef";
 import { useStore } from "../store";
 import { setActiveFileViewerContext, useFileViewerStore } from "../fileViewerStore";
-import {
-  buildDraftThreadRouteParams,
-  buildThreadRouteParams,
-  resolveDraftCanonicalThreadRef,
-} from "../threadRoutes";
+import { buildDraftThreadRouteParams, buildThreadRouteParams } from "../threadRoutes";
 import { usePanelTabCommands } from "../commands/panelTabCommands";
 
 const FileViewerOverlay = lazy(() => import("../components/file-viewer/FileViewerOverlay"));
@@ -88,26 +81,11 @@ function DraftChatThreadRouteView() {
   const draftId = DraftId.make(rawDraftId);
   const draftSession = useComposerDraftStore((store) => store.getDraftSession(draftId));
   const setDraftThreadContext = useComposerDraftStore((store) => store.setDraftThreadContext);
-  const serverThread = useStore(
-    useMemo(
-      () => createThreadSelectorAcrossEnvironments(draftSession?.threadId ?? null),
-      [draftSession?.threadId],
-    ),
-  );
   const serverThreadRef = useMemo(
     () => (draftSession ? scopeThreadRef(draftSession.environmentId, draftSession.threadId) : null),
     [draftSession],
   );
-  const serverThreadHasTurnActivity = threadHasPromotableServerActivity(serverThread);
-  const canonicalThreadRef = useMemo(
-    () =>
-      resolveDraftCanonicalThreadRef({
-        draftPromotedTo: draftSession?.promotedTo,
-        serverThreadRef: serverThreadRef && serverThread ? serverThreadRef : null,
-        serverThreadHasTurnActivity,
-      }),
-    [draftSession?.promotedTo, serverThread, serverThreadHasTurnActivity, serverThreadRef],
-  );
+  const canonicalThreadRef = useDraftCanonicalThreadRef(draftSession);
   const panelStateKey = draftRightPanelStateKey(draftId);
   const draftProjectRef = draftSession
     ? scopeProjectRef(draftSession.environmentId, draftSession.projectId)

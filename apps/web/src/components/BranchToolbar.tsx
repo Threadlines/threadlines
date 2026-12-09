@@ -399,7 +399,7 @@ export const BranchToolbar = memo(function BranchToolbar({
   if (preparingWorktreeFrom) {
     return (
       <div
-        className="mx-auto w-full max-w-4xl px-3 pb-3 pt-2 text-xs leading-5 sm:px-3.5 draft-hero:max-w-[45rem]"
+        className="mx-auto w-full max-w-4xl px-3 pb-3 pt-1.5 text-xs leading-5 sm:px-3.5"
         role="status"
         data-testid="branch-toolbar-preparing"
       >
@@ -419,7 +419,7 @@ export const BranchToolbar = memo(function BranchToolbar({
       // Running text, not a flex row: the words and pickers wrap like a
       // sentence and read as one to a screen reader or a copy.
       <div
-        className="mx-auto w-full max-w-4xl px-3 pb-3 pt-2 text-xs leading-5 text-muted-foreground sm:px-3.5 draft-hero:max-w-[45rem]"
+        className="mx-auto w-full max-w-4xl px-3 pb-3 pt-1.5 text-xs leading-5 text-muted-foreground sm:px-3.5"
         data-testid="branch-toolbar-sentence"
       >
         Runs{" "}
@@ -470,7 +470,7 @@ export const BranchToolbar = memo(function BranchToolbar({
   }
 
   return (
-    <div className="mx-auto flex w-full max-w-4xl items-center gap-2 px-2.5 pb-3 pt-1 sm:px-3 draft-hero:max-w-[45rem]">
+    <div className="mx-auto flex w-full max-w-4xl items-center gap-2 px-2.5 pb-3 pt-1 sm:px-3">
       {isMobile ? (
         <MobileRunContextSelector
           envLocked={envLocked}

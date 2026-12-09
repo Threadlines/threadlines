@@ -10,6 +10,7 @@ import {
   HostedStaticOnboardingState,
   WorkspaceLoadingState,
 } from "../components/ConnectionStatusStates";
+import { HomeDraftView } from "../components/HomeDraftView";
 import { NoActiveThreadState } from "../components/NoActiveThreadState";
 import { useComposerDraftStore, type DraftId } from "../composerDraftStore";
 import {
@@ -30,7 +31,7 @@ import {
 import { buildDraftThreadRouteParams, buildThreadRouteParams } from "../threadRoutes";
 import { useHandleNewThread } from "../hooks/useHandleNewThread";
 import { useFirstRunSetupGate, useSetupEnvironmentId } from "../components/setup/firstRunGateState";
-import { deriveChatIndexState } from "./-chatIndexState";
+import { deriveChatIndexState, resolveChatIndexLanding } from "./-chatIndexState";
 
 function ChatIndexRouteView() {
   const { authGateState } = Route.useRouteContext();
@@ -76,7 +77,8 @@ function ChatIndexRouteView() {
  * The launch visit redirects into work: the last thread or draft this
  * environment had open when it still exists, else a fresh draft in the default
  * project (the long-standing cold-start behaviour). Every visit after that is
- * a navigation the user chose, and renders the home surface instead. The
+ * a navigation the user chose, and renders Home instead (the first run when
+ * there is no project yet). The
  * restore record is checked against live state rather than trusted, so a
  * thread deleted elsewhere never strands the shell on a dead route.
  */
@@ -90,6 +92,9 @@ function DefaultProjectDraftRedirect() {
   // the bootstrap welcome payload, which never touches this route -- is a
   // deliberate trip home and must never redirect.
   const [isLaunchVisit] = useState(() => !isLaunchVisitConsumed());
+  // Set when the launch visit ended without redirecting anywhere: from then on
+  // this mount is Home, even though it began as the launch.
+  const [launchSettled, setLaunchSettled] = useState(false);
 
   const openLastVisitedOrDefaultDraft = useEffectEvent(() => {
     if (!isLaunchVisit || isLaunchVisitConsumed()) {
@@ -137,16 +142,31 @@ function DefaultProjectDraftRedirect() {
     if (defaultProjectRef) {
       // The app opened this draft, not the user: it leaves the keyboard alone.
       void handleNewThread(defaultProjectRef, { replace: true, focusComposer: false });
+      return;
     }
+    setLaunchSettled(true);
   });
 
   useEffect(() => {
     openLastVisitedOrDefaultDraft();
   }, [activeEnvironmentId, defaultProjectKey]);
 
-  // The launch visit renders nothing while its redirect resolves (unless there
-  // is no project to redirect into); a deliberate visit IS the home surface.
-  return isLaunchVisit && defaultProjectRef !== null ? null : <NoActiveThreadState />;
+  // The launch visit renders nothing while its redirect resolves; a deliberate
+  // visit, or a launch that had nowhere to go, is Home.
+  switch (
+    resolveChatIndexLanding({
+      isLaunchVisit,
+      launchSettled,
+      hasProjects: defaultProjectRef !== null,
+    })
+  ) {
+    case "redirecting":
+      return null;
+    case "first-run":
+      return <NoActiveThreadState />;
+    case "home":
+      return <HomeDraftView />;
+  }
 }
 
 export const Route = createFileRoute("/_chat/")({

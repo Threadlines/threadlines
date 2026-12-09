@@ -141,15 +141,6 @@ function surfaceBox(
 type Skipped = Element | ReadonlyArray<Element> | null;
 
 /**
- * The tight box around the text an element shows: every visible text node's
- * own box, so a wide wrapper with a short line in it frosts only the line.
- * Leaves out text inside `skip`. Null when it shows no text.
- */
-function textBox(element: Element | null, bounds: Box, skip?: Skipped): Box | null {
-  return union(textBoxes(element, bounds, skip));
-}
-
-/**
  * The boxes of the text an element shows, one per line of text. With
  * `fading`, text at zero opacity counts too: text that fades in is there a
  * moment later.
@@ -299,9 +290,8 @@ export function measureBackdropZones(
   const composerBox = visibleBox(composerForm, panel);
   // The composer's outline and the panels it opens above itself, each a hard patch of its own.
   const composerSurfaces = [...(composerForm?.querySelectorAll("[data-glass-surface]") ?? [])];
-  const hero = column?.querySelector("[data-draft-hero]") ?? null;
-  // The new-thread screen with its composer at the bottom: a phone, or a pane
-  // too small for the hero. Nothing to read yet, so the art shows here too:
+  // The new-thread screen (its composer docked at the bottom). Nothing to read
+  // yet, so the art shows here too:
   // the column's text gets soft patches instead of the reading column. Every
   // text the column holds counts (the question, the recent threads, the
   // links, a notice, the line under the composer), so none ever sits on raw
@@ -313,7 +303,7 @@ export function measureBackdropZones(
   // to a long one; lines grouped into fewer, taller blocks when there are too
   // many for the frame's zones; and with too many even then (null), the
   // reading column as in a thread.
-  const stackedDraft = hero ? null : (column?.querySelector("[data-draft-stacked]") ?? null);
+  const stackedDraft = column?.querySelector("[data-draft-stacked]") ?? null;
   const draftCovered = composerSurfaces.length > 0 ? composerSurfaces : composerForm;
   const draftLines =
     stackedDraft && column && columnBox
@@ -330,53 +320,7 @@ export function measureBackdropZones(
           (blocks) => blocks.length <= STACKED_DRAFT_MAX_PATCHES,
         ) ?? null);
 
-  if (column && columnBox && hero) {
-    // The new-thread screen: a frosted patch behind the heading, the
-    // composer and the line under it (the input bar holds both); the art
-    // shows at full strength around it.
-    // Text boxes, not the wrappers: the input bar spans the whole column, and
-    // frosting all of it would hide the art the new-thread screen is for.
-    const heading = textBox(hero, columnBox);
-    let inputBar: Element | null = composerForm;
-    while (inputBar && inputBar.parentElement !== column) inputBar = inputBar.parentElement;
-    const underComposer = textBox(inputBar, columnBox, composerForm);
-    const core = union(
-      [heading, composerBox, underComposer].filter((box): box is Box => box !== null),
-    );
-    if (core) {
-      // A soft rectangle: it fades evenly from the text's edge outward. An
-      // ellipse snug enough to leave the art room would cut the core's corners.
-      const rect = clip(grow(core, 96, 64), columnBox);
-      if (rect) {
-        zones.push({
-          id: "hero",
-          edge: "soft",
-          shape: "rect",
-          rect: toRect(rect),
-          core: toRect(core),
-          tint: floors.column,
-          tintColor: color("background"),
-        });
-      }
-    }
-    // Under it: the recent threads and the footer links, each frosted around
-    // its own text only.
-    const below = inputBar?.nextElementSibling ?? null;
-    textBlocks(textBoxes(below, columnBox), 48).forEach((words, index) => {
-      const rect = clip(grow(words, 36, 18), columnBox);
-      if (rect) {
-        zones.push({
-          id: `hero-below-${index}`,
-          edge: "soft",
-          shape: "rect",
-          rect: toRect(rect),
-          core: toRect(words),
-          tint: floors.column,
-          tintColor: color("background"),
-        });
-      }
-    });
-  } else if (column && columnBox && draftBlocks) {
+  if (column && columnBox && draftBlocks) {
     draftBlocks.forEach((words, index) => {
       const core = clip(grow(words, 0, HOME_RISE_PX), columnBox);
       const rect = clip(grow(words, 36, 18), columnBox);

@@ -5,8 +5,14 @@ import {
   deriveThreadMapMerges,
   formatThreadMapCaption,
   layoutThreadMap,
-  THREAD_MAP_MAX_LANES,
+  THREAD_MAP_EXPANDED_LANES,
+  THREAD_MAP_MAX_STATUS_LANES,
+  THREAD_MAP_MIN_DRAWN_WIDTH,
+  THREAD_MAP_MIN_LANES,
+  threadMapStatusWord,
+  type ThreadMapLaneGroup,
   type ThreadMapThreadInput,
+  weekLinePosition,
 } from "./ProjectThreadMap.logic";
 
 const HOUR_MS = 60 * 60 * 1_000;
@@ -30,18 +36,29 @@ function thread(
 }
 
 describe("deriveThreadMapLanes", () => {
-  it("leaves threads the sidebar shows no status for off the map", () => {
-    const { lanes, counts } = deriveThreadMapLanes([
-      thread("idle", null),
+  it("fills a quiet map with recent threads, newest activity first, and counts the rest", () => {
+    const { lanes, counts, moreCount } = deriveThreadMapLanes([
+      thread("old-idle", null, { activityAt: ago(5 * DAY_MS) }),
+      thread("idle", null, { activityAt: ago(2 * HOUR_MS) }),
+      thread("older-idle", null, { activityAt: ago(3 * DAY_MS) }),
       thread("running", "Working"),
     ]);
 
-    expect(lanes.map((lane) => lane.key)).toEqual(["running"]);
+    expect(lanes).toHaveLength(THREAD_MAP_MIN_LANES);
+    expect(new Set(lanes.map((lane) => lane.key))).toEqual(
+      new Set(["running", "idle", "older-idle"]),
+    );
+    expect(lanes.find((lane) => lane.key === "idle")).toMatchObject({
+      group: "recent",
+      tone: null,
+      statusLabel: null,
+    });
     expect(counts).toEqual({ needsYou: 0, working: 1, finished: 0 });
+    expect(moreCount).toBe(1);
   });
 
   it("gives blocked threads a lane before running and finished ones, and counts them all", () => {
-    const { lanes, counts } = deriveThreadMapLanes([
+    const { lanes, counts, moreCount } = deriveThreadMapLanes([
       thread("done-1", "Completed"),
       thread("work-1", "Working"),
       thread("work-2", "Waiting"),
@@ -49,15 +66,30 @@ describe("deriveThreadMapLanes", () => {
       thread("failed", "Failed"),
       thread("approval", "Pending Approval"),
       thread("plan", "Plan Ready"),
+      thread("idle", null),
     ]);
 
-    expect(lanes).toHaveLength(THREAD_MAP_MAX_LANES);
+    expect(lanes).toHaveLength(THREAD_MAP_MAX_STATUS_LANES);
     expect(new Set(lanes.map((lane) => lane.key))).toEqual(
       new Set(["failed", "approval", "plan", "work-1"]),
     );
     expect(lanes.find((lane) => lane.key === "failed")?.tone).toBe("red");
-    // The caption still owns up to the threads that did not get a lane.
+    // The counts still own up to the threads that did not get a lane.
     expect(counts).toEqual({ needsYou: 3, working: 3, finished: 1 });
+    expect(moreCount).toBe(4);
+  });
+
+  it("takes up to the expanded limit of either kind when asked for the rest", () => {
+    const threads = Array.from({ length: 14 }, (_, index) =>
+      thread(`t-${index}`, index < 2 ? "Working" : null, {
+        activityAt: ago((index + 1) * HOUR_MS),
+      }),
+    );
+    const { lanes, moreCount } = deriveThreadMapLanes(threads, { expanded: true });
+
+    expect(lanes).toHaveLength(THREAD_MAP_EXPANDED_LANES);
+    expect(lanes.filter((lane) => lane.group === "working")).toHaveLength(2);
+    expect(moreCount).toBe(4);
   });
 
   it("orders lanes newest first, the order the layout stacks them from the main line", () => {
@@ -68,6 +100,17 @@ describe("deriveThreadMapLanes", () => {
     ]);
 
     expect(lanes.map((lane) => lane.key)).toEqual(["new", "mid", "old"]);
+  });
+});
+
+describe("threadMapStatusWord", () => {
+  it("speaks the sidebar's words, and has none for a recent thread", () => {
+    expect(threadMapStatusWord({ statusLabel: "Pending Approval", group: "needsYou" })).toBe(
+      "approval",
+    );
+    expect(threadMapStatusWord({ statusLabel: "Starting", group: "working" })).toBe("working");
+    expect(threadMapStatusWord({ statusLabel: "Completed", group: "finished" })).toBe("finished");
+    expect(threadMapStatusWord({ statusLabel: null, group: "recent" })).toBeNull();
   });
 });
 
@@ -89,6 +132,7 @@ describe("deriveThreadMapMerges", () => {
         merge("b", ago(2 * DAY_MS)),
         merge("c", ago(HOUR_MS)),
         merge("d", ago(3 * DAY_MS)),
+        merge("e", ago(4 * DAY_MS)),
         merge("stale", ago(9 * DAY_MS)),
         merge("undated", undefined),
       ],
@@ -96,8 +140,9 @@ describe("deriveThreadMapMerges", () => {
       listLimit: 30,
     });
 
-    expect(result.loops.map((entry) => entry.key)).toEqual(["d", "b", "c"]);
-    expect(result.count).toBe(4);
+    expect(result.loops.map((entry) => entry.key)).toEqual(["e", "d", "b", "c"]);
+    expect(result.inWindow.map((entry) => entry.key)).toEqual(["a", "e", "d", "b", "c"]);
+    expect(result.count).toBe(5);
     expect(result.countIsFloor).toBe(false);
   });
 
@@ -140,80 +185,112 @@ describe("formatThreadMapCaption", () => {
         merged: { count: 30, countIsFloor: true },
       }).map((part) => part.text),
     ).toEqual(["Nothing running", "30+ merged this week"]);
-  });
-
-  it("invites the first thread on a project that has none, and still counts its merges", () => {
-    expect(
-      formatThreadMapCaption({ hasAnyThread: false, counts: none, merged: null }).map(
-        (part) => part.text,
-      ),
-    ).toEqual(["Your first thread starts here"]);
     expect(
       formatThreadMapCaption({
         hasAnyThread: false,
         counts: none,
         merged: { count: 2, countIsFloor: false },
+        mergedSuffix: "",
       }).map((part) => part.text),
-    ).toEqual(["Your first thread starts here", "2 merged this week"]);
+    ).toEqual(["No threads yet", "2 merged"]);
+  });
+});
+
+describe("weekLinePosition", () => {
+  it("places a moment on the week, clamping the week's ends", () => {
+    expect(weekLinePosition(ago(0), NOW_MS)).toBe(1);
+    expect(weekLinePosition(ago(3.5 * DAY_MS), NOW_MS)).toBeCloseTo(0.5);
+    expect(weekLinePosition(ago(30 * DAY_MS), NOW_MS)).toBe(0);
+    expect(weekLinePosition(new Date(NOW_MS + HOUR_MS).toISOString(), NOW_MS)).toBe(1);
   });
 });
 
 describe("layoutThreadMap", () => {
-  const lanes = (groups: readonly ("needsYou" | "working" | "finished")[]) =>
+  const lanes = (groups: readonly ThreadMapLaneGroup[]) =>
     groups.map((group, index) => ({ key: `lane-${index}`, group }));
 
-  it("never lets two branches cross", () => {
-    const layout = layoutThreadMap({
-      lanes: lanes(["working", "working", "needsYou", "finished"]),
-      loops: [{ key: "a" }, { key: "b" }, { key: "c" }],
-    });
+  it("never lets two branches cross, at four lanes or ten", () => {
+    for (const groups of [
+      ["working", "working", "needsYou", "finished"] as const,
+      Array.from({ length: 10 }, () => "recent" as const),
+    ]) {
+      const layout = layoutThreadMap({
+        width: 700,
+        lanes: lanes(groups),
+        loops: [{ key: "a" }, { key: "b" }, { key: "c" }],
+        hasMore: false,
+      });
 
-    // Each older branch has landed on its lane before the next newer one
-    // leaves the main line, and each sits on a lower lane than the last.
-    for (let index = 1; index < layout.lanes.length; index += 1) {
-      const newer = layout.lanes[index - 1]!;
-      const older = layout.lanes[index]!;
-      expect(older.runStartX).toBeLessThanOrEqual(newer.startX);
-      expect(older.y).toBeGreaterThan(newer.y);
+      // Each older branch has landed on its lane before the next newer one
+      // leaves the main line, and each sits on a lower lane than the last.
+      for (let index = 1; index < layout.lanes.length; index += 1) {
+        const newer = layout.lanes[index - 1]!;
+        const older = layout.lanes[index]!;
+        expect(older.runStartX).toBeLessThanOrEqual(newer.startX);
+        expect(older.y).toBeGreaterThan(newer.y);
+      }
+      expect(layout.lanes.every((lane) => lane.startX > 0)).toBe(true);
+      // Every label has room to say something before its tip.
+      expect(layout.lanes.every((lane) => lane.label.maxWidth >= 160)).toBe(true);
     }
-    expect(layout.lanes.every((lane) => lane.startX > 0)).toBe(true);
   });
 
   it("keeps loops in order, clear of each other, with the newest nearest now", () => {
     const layout = layoutThreadMap({
+      width: 700,
       lanes: [],
       loops: [{ key: "oldest" }, { key: "middle" }, { key: "newest" }],
+      hasMore: false,
     });
 
     expect(layout.loops.map((loop) => loop.key)).toEqual(["oldest", "middle", "newest"]);
     for (let index = 1; index < layout.loops.length; index += 1) {
       const left = layout.loops[index - 1]!;
       const right = layout.loops[index]!;
-      expect(right.hit.x).toBeGreaterThan(left.dot.x);
+      expect(right.label.centerX - left.label.centerX).toBeGreaterThanOrEqual(132);
     }
     expect(layout.loops.at(-1)!.dot.x).toBeLessThan(layout.end.x);
   });
 
-  it("draws the next thread's branch only while there is no real one", () => {
-    const quiet = layoutThreadMap({ lanes: [], loops: [{ key: "a" }] });
-    const busy = layoutThreadMap({ lanes: lanes(["working"]), loops: [{ key: "a" }] });
+  it("drops the oldest loops a narrow column has no room for", () => {
+    const four = [{ key: "a" }, { key: "b" }, { key: "c" }, { key: "d" }];
+    const wide = layoutThreadMap({ width: 760, lanes: [], loops: four, hasMore: false });
+    const narrow = layoutThreadMap({
+      width: THREAD_MAP_MIN_DRAWN_WIDTH,
+      lanes: [],
+      loops: four,
+      hasMore: false,
+    });
 
-    // One branch off the bottom of the main line, ending short of now.
-    expect(quiet.nextThread).not.toBeNull();
-    expect(quiet.nextThread!.tip.y).toBeGreaterThan(quiet.mainY);
-    expect(quiet.nextThread!.tip.x).toBeLessThan(quiet.end.x);
-    expect(quiet.height).toBeGreaterThan(quiet.nextThread!.tip.y);
-    expect(busy.nextThread).toBeNull();
+    expect(wide.loops.map((loop) => loop.key)).toEqual(["a", "b", "c", "d"]);
+    expect(narrow.loops.length).toBeLessThan(4);
+    expect(narrow.loops.at(-1)!.key).toBe("d");
+    expect(narrow.loops.every((loop) => loop.label.centerX - 66 >= 0)).toBe(true);
   });
 
-  it("stops a finished thread's branch short of now and takes only the room it needs", () => {
-    const withWork = layoutThreadMap({ lanes: lanes(["working", "finished"]), loops: [] });
-    const bare = layoutThreadMap({ lanes: [], loops: [] });
+  it("stops a quiet thread's branch short of a running one, and holds room for the fold", () => {
+    const layout = layoutThreadMap({
+      width: 700,
+      lanes: lanes(["working", "finished"]),
+      loops: [],
+      hasMore: false,
+    });
+    const withFold = layoutThreadMap({
+      width: 700,
+      lanes: lanes(["working", "finished"]),
+      loops: [],
+      hasMore: true,
+    });
+    const bare = layoutThreadMap({ width: 700, lanes: [], loops: [], hasMore: false });
 
-    expect(withWork.lanes[0]!.tip.x).toBe(withWork.end.x);
-    expect(withWork.lanes[1]!.tip.x).toBeLessThan(withWork.end.x);
+    expect(layout.lanes[1]!.tip.x).toBeLessThan(layout.lanes[0]!.tip.x);
+    expect(layout.lanes[0]!.tip.x).toBeLessThan(layout.end.x);
+    expect(withFold.more).not.toBeNull();
+    expect(withFold.height).toBeGreaterThan(layout.height);
     // Nothing to draw above or below the main line: no space held for it.
-    expect(bare.height).toBeLessThan(withWork.height);
-    expect(bare.mainY).toBeLessThan(layoutThreadMap({ lanes: [], loops: [{ key: "a" }] }).mainY);
+    expect(bare.height).toBeLessThan(layout.height);
+    expect(bare.mainY).toBeLessThan(
+      layoutThreadMap({ width: 700, lanes: [], loops: [{ key: "a" }], hasMore: false }).mainY,
+    );
   });
 });
