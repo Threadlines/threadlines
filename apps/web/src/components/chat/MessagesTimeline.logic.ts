@@ -808,7 +808,7 @@ export function deriveMessagesTimelineRows(input: {
       id: "working-indicator-row",
       createdAt: input.activeTurnStartedAt,
       ...anchor,
-      commands: resolveLiveCommands(visibleTimelineEntries, input.roomAgentNames),
+      commands: resolveLiveCommands(rows, input.roomAgentNames),
       ...tracker,
     });
   } else if (liveAgentCount > 0) {
@@ -1946,19 +1946,22 @@ function resolveLiveThought(visibleTimelineEntries: ReadonlyArray<TimelineEntry>
 }
 
 /** All foreground commands still running in the exchange in view, oldest first.
- *  Keeping every parallel running command lets silence tracking catch a hung
- *  command even while a sibling command keeps printing output. */
+ *  Reads from settled rows (just like `resolveLiveAnchor`) so commands already
+ *  superseded by later thinking or an assistant reply never count as running. */
 function resolveLiveCommands(
-  visibleTimelineEntries: ReadonlyArray<TimelineEntry>,
+  rows: ReadonlyArray<MessagesTimelineRow>,
   roomAgentNames: RoomAgentNames | null | undefined,
 ): ReadonlyArray<LiveCommandOutput> {
+  const lastUserIndex = rows.findLastIndex(
+    (row) => row.kind === "message" && startsExchange(row.message),
+  );
   const running: LiveCommandOutput[] = [];
-  for (let index = visibleTimelineEntries.length - 1; index >= 0; index -= 1) {
-    const timelineEntry = visibleTimelineEntries[index]!;
-    if (timelineEntry.kind === "message" && startsExchange(timelineEntry.message)) break;
-    if (timelineEntry.kind !== "work") continue;
-    const { entry } = timelineEntry;
-    if (entry.itemType === "command_execution" && entry.executionState === "running") {
+  for (const row of rows.slice(lastUserIndex + 1)) {
+    if (row.kind !== "work") continue;
+    for (const entry of row.groupedEntries) {
+      if (entry.itemType !== "command_execution" || entry.executionState !== "running") {
+        continue;
+      }
       const step = activityStepFromWorkLogEntry(entry, { roomAgentNames });
       running.push({
         id: entry.id,
@@ -1970,7 +1973,6 @@ function resolveLiveCommands(
       });
     }
   }
-  running.reverse();
   return running;
 }
 

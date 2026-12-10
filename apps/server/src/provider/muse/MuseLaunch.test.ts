@@ -56,18 +56,34 @@ describe("museHostProfile", () => {
 describe("museHostEnvironment", () => {
   it("drops an inherited API key, keeps one the instance sets, and stops auto-updates", () => {
     const inherited = museHostEnvironment(undefined, { PATH: "/bin", meta_api_key: "inherited" });
-    expect(inherited).toEqual({ PATH: "/bin", MUSE_NO_AUTO_UPDATE: "1" });
+    expect(inherited).toEqual({
+      PATH: "/bin",
+      GIT_TERMINAL_PROMPT: "0",
+      GIT_EDITOR: ":",
+      GIT_SEQUENCE_EDITOR: ":",
+      MUSE_NO_AUTO_UPDATE: "1",
+    });
     const explicit = museHostEnvironment(
-      [{ name: "META_API_KEY", value: "chosen", sensitive: true }],
+      [
+        { name: "META_API_KEY", value: "chosen", sensitive: true },
+        { name: "GIT_EDITOR", value: "true", sensitive: false },
+      ],
       { META_API_KEY: "inherited" },
     );
     expect(explicit.META_API_KEY).toBe("chosen");
+    expect(explicit.GIT_EDITOR).toBe("true");
   });
 
   it("keeps an inherited API key out when the shared environment is refreshed", () => {
     const shared = museHostEnvironment(undefined, { PATH: "/bin", OLD: "gone" });
     refreshMuseHostEnvironment(shared, undefined, { PATH: "/usr/bin", META_API_KEY: "inherited" });
-    expect(shared).toEqual({ PATH: "/usr/bin", MUSE_NO_AUTO_UPDATE: "1" });
+    expect(shared).toEqual({
+      PATH: "/usr/bin",
+      GIT_TERMINAL_PROMPT: "0",
+      GIT_EDITOR: ":",
+      GIT_SEQUENCE_EDITOR: ":",
+      MUSE_NO_AUTO_UPDATE: "1",
+    });
   });
 });
 
