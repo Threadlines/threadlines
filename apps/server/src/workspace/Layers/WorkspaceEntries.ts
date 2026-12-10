@@ -45,8 +45,18 @@ export { expandHomePath as expandHomePathForBrowse };
 
 const WORKSPACE_CACHE_TTL_MS = 60_000;
 const WORKSPACE_CACHE_MAX_KEYS = 16;
+const WORKSPACE_SEEN_VCS_MAX_KEYS = 64;
 const WORKSPACE_INDEX_MAX_ENTRIES = 25_000;
 const WORKSPACE_SCAN_READDIR_CONCURRENCY = 32;
+
+function toWorkspaceCacheKey(cwd: string): string {
+  const normalized = NodePath.normalize(cwd);
+  const trimmed =
+    normalized.length > 1 && !/^[A-Za-z]:\\?$/u.test(normalized)
+      ? normalized.replace(/[\\/]+$/u, "")
+      : normalized;
+  return process.platform === "win32" ? trimmed.toLowerCase() : trimmed;
+}
 const IGNORED_DIRECTORY_NAMES = new Set([
   ".git",
   ".jj",
@@ -142,12 +152,17 @@ async function normalizeWindowsHomeBrowseEntries(
     entryIndexesByName.set(entry.name.toLowerCase(), index);
   });
 
-  for (const folderName of WINDOWS_KNOWN_HOME_FOLDER_NAMES) {
-    if (!folderName.toLowerCase().startsWith(lowerPrefix)) {
-      continue;
-    }
+  const matchingFolderNames = WINDOWS_KNOWN_HOME_FOLDER_NAMES.filter((folderName) =>
+    folderName.toLowerCase().startsWith(lowerPrefix),
+  );
+  const resolvedFolders = await Promise.all(
+    matchingFolderNames.map(async (folderName) => ({
+      folderName,
+      knownHomeFolderPath: await resolveWindowsKnownHomeFolder(folderName, path, options),
+    })),
+  );
 
-    const knownHomeFolderPath = await resolveWindowsKnownHomeFolder(folderName, path, options);
+  for (const { folderName, knownHomeFolderPath } of resolvedFolders) {
     if (!knownHomeFolderPath) {
       continue;
     }
@@ -320,6 +335,18 @@ export const makeWorkspaceEntries = Effect.gen(function* () {
   const path = yield* Path.Path;
   const vcsRegistry = yield* VcsDriverRegistry;
   const workspacePaths = yield* WorkspacePaths;
+  const seenVcsIndexKeys = new Set<string>();
+  const cwdByCacheKey = new Map<string, string>();
+
+  const rememberSeenVcsKey = (cacheKey: string): void => {
+    if (seenVcsIndexKeys.has(cacheKey)) {
+      seenVcsIndexKeys.delete(cacheKey);
+    } else if (seenVcsIndexKeys.size >= WORKSPACE_SEEN_VCS_MAX_KEYS) {
+      const oldest = seenVcsIndexKeys.values().next().value;
+      if (oldest !== undefined) seenVcsIndexKeys.delete(oldest);
+    }
+    seenVcsIndexKeys.add(cacheKey);
+  };
 
   const isInsideVcsWorkTree = (cwd: string): Effect.Effect<boolean> =>
     vcsRegistry.detect({ cwd }).pipe(
@@ -350,21 +377,42 @@ export const makeWorkspaceEntries = Effect.gen(function* () {
         return null;
       }
 
-      const [listedFiles, ignoredTracked] = yield* Effect.all(
-        [
-          vcs.driver.listWorkspaceFiles(cwd).pipe(Effect.catch(() => Effect.succeed(null))),
-          vcs.driver.listIgnoredTrackedPaths
-            ? vcs.driver
-                .listIgnoredTrackedPaths(cwd)
-                .pipe(Effect.catch(() => Effect.succeed<ReadonlyArray<string> | null>(null)))
-            : Effect.succeed<ReadonlyArray<string> | null>(null),
-        ],
-        { concurrency: 2 },
-      );
+      const cacheKey = toWorkspaceCacheKey(cwd);
+      const readIgnoredTracked = () =>
+        vcs.driver.listIgnoredTrackedPaths
+          ? vcs.driver
+              .listIgnoredTrackedPaths(cwd)
+              .pipe(Effect.catch(() => Effect.succeed<ReadonlyArray<string> | null>(null)))
+          : Effect.succeed<ReadonlyArray<string> | null>(null);
+
+      // On a warm refresh, list workspace files first so GitVcsDriver records
+      // the live `.gitignore` list before `listIgnoredTrackedPaths` validates
+      // its stat cache (~0.5 ms vs ~300 ms on large Windows repos). On the
+      // cold first scan, overlap both calls so we never add serial latency.
+      let listedFiles: {
+        readonly paths: ReadonlyArray<string>;
+        readonly truncated: boolean;
+      } | null;
+      let ignoredTracked: ReadonlyArray<string> | null;
+      if (seenVcsIndexKeys.has(cacheKey)) {
+        listedFiles = yield* vcs.driver
+          .listWorkspaceFiles(cwd)
+          .pipe(Effect.catch(() => Effect.succeed(null)));
+        ignoredTracked = listedFiles ? yield* readIgnoredTracked() : null;
+      } else {
+        [listedFiles, ignoredTracked] = yield* Effect.all(
+          [
+            vcs.driver.listWorkspaceFiles(cwd).pipe(Effect.catch(() => Effect.succeed(null))),
+            readIgnoredTracked(),
+          ],
+          { concurrency: 2 },
+        );
+      }
 
       if (!listedFiles) {
         return null;
       }
+      rememberSeenVcsKey(cacheKey);
 
       const rawPaths =
         ignoredTracked !== null && ignoredTracked.length > 0
@@ -553,13 +601,19 @@ export const makeWorkspaceEntries = Effect.gen(function* () {
   });
 
   const workspaceIndexCache = yield* Cache.makeWith<string, WorkspaceIndex, WorkspaceEntriesError>(
-    buildWorkspaceIndex,
+    (cacheKey) => buildWorkspaceIndex(cwdByCacheKey.get(cacheKey) ?? cacheKey),
     {
       capacity: WORKSPACE_CACHE_MAX_KEYS,
       timeToLive: (exit) =>
         Exit.isSuccess(exit) ? Duration.millis(WORKSPACE_CACHE_TTL_MS) : Duration.zero,
     },
   );
+
+  const getWorkspaceIndex = (normalizedCwd: string) => {
+    const cacheKey = toWorkspaceCacheKey(normalizedCwd);
+    cwdByCacheKey.set(cacheKey, normalizedCwd);
+    return Cache.get(workspaceIndexCache, cacheKey);
+  };
 
   const normalizeWorkspaceRoot = Effect.fn("WorkspaceEntries.normalizeWorkspaceRoot")(function* (
     cwd: string,
@@ -582,9 +636,11 @@ export const makeWorkspaceEntries = Effect.gen(function* () {
       const normalizedCwd = yield* normalizeWorkspaceRoot(cwd).pipe(
         Effect.catch(() => Effect.succeed(cwd)),
       );
-      yield* Cache.invalidate(workspaceIndexCache, cwd);
-      if (normalizedCwd !== cwd) {
-        yield* Cache.invalidate(workspaceIndexCache, normalizedCwd);
+      const rawKey = toWorkspaceCacheKey(cwd);
+      const normalizedKey = toWorkspaceCacheKey(normalizedCwd);
+      yield* Cache.invalidate(workspaceIndexCache, rawKey);
+      if (normalizedKey !== rawKey) {
+        yield* Cache.invalidate(workspaceIndexCache, normalizedKey);
       }
     },
   );
@@ -735,7 +791,7 @@ export const makeWorkspaceEntries = Effect.gen(function* () {
       return { entries: [], truncated: false, match: "path-ending" as const };
     }
     const atQuery = yield* fileAtPath(cwd, query);
-    const index = yield* Cache.get(workspaceIndexCache, cwd);
+    const index = yield* getWorkspaceIndex(cwd);
     const wanted = query.toLowerCase();
     const ending = `/${wanted}`;
     const endingFiles: SearchableWorkspaceEntry[] = [];
@@ -774,7 +830,7 @@ export const makeWorkspaceEntries = Effect.gen(function* () {
       if (input.match === "path-ending") {
         return yield* searchPathEnding(normalizedCwd, input);
       }
-      return yield* Cache.get(workspaceIndexCache, normalizedCwd).pipe(
+      return yield* getWorkspaceIndex(normalizedCwd).pipe(
         Effect.map((index) => {
           const normalizedQuery = normalizeSearchQuery(input.query, {
             trimLeadingPattern: /^[@./]+/,
@@ -808,7 +864,7 @@ export const makeWorkspaceEntries = Effect.gen(function* () {
 
   const list: WorkspaceEntriesShape["list"] = Effect.fn("WorkspaceEntries.list")(function* (input) {
     const normalizedCwd = yield* normalizeWorkspaceRoot(input.cwd);
-    return yield* Cache.get(workspaceIndexCache, normalizedCwd).pipe(
+    return yield* getWorkspaceIndex(normalizedCwd).pipe(
       Effect.map((index) => ({
         entries: index.entries.map((entry): ProjectEntry => ({
           path: entry.path,

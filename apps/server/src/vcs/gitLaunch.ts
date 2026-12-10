@@ -117,6 +117,14 @@ const LS_FILES_INDEX_OPTIONS = new Set([
   "--full-name",
   "--error-unmatch",
 ]);
+const LS_FILES_WORKTREE_OPTIONS = new Set([
+  ...LS_FILES_INDEX_OPTIONS,
+  "-o",
+  "--others",
+  "-i",
+  "--ignored",
+  "--exclude-standard",
+]);
 const CHECK_IGNORE_OPTIONS = new Set(["-z", "--stdin", "--no-index", "-v", "--non-matching"]);
 const LS_TREE_OPTIONS = new Set([
   "-r",
@@ -257,9 +265,13 @@ function isSafeCatFileBatchOption(option: string): boolean {
 export function isPlainGitRead(args: ReadonlyArray<string>): boolean {
   let index = 0;
   let noLazyFetch = false;
+  let fsmonitorDisabled = false;
   while (index < args.length) {
     const arg = args[index] ?? "";
     if (GLOBAL_OPTIONS_WITH_VALUE.has(arg)) {
+      if (arg === "-c" && (args[index + 1] ?? "").toLowerCase() === "core.fsmonitor=false") {
+        fsmonitorDisabled = true;
+      }
       index += 2;
       continue;
     }
@@ -339,11 +351,16 @@ export function isPlainGitRead(args: ReadonlyArray<string>): boolean {
       );
     case "ls-files":
       // Pure index reads (`-s`/`-v`/`-c`) never scan the working tree, invoke
-      // fsmonitor, or trigger promisor fetches.
+      // fsmonitor, or trigger promisor fetches. Worktree/ignore scans
+      // (`--others`/`--ignored`/`--exclude-standard`) are also safe direct
+      // reads once both `--no-lazy-fetch` and `-c core.fsmonitor=false` are set.
       return (
         options.length > 0 &&
-        options.every((option) => LS_FILES_INDEX_OPTIONS.has(option)) &&
-        positionals.length === 0
+        positionals.length === 0 &&
+        (options.every((option) => LS_FILES_INDEX_OPTIONS.has(option)) ||
+          (noLazyFetch &&
+            fsmonitorDisabled &&
+            options.every((option) => LS_FILES_WORKTREE_OPTIONS.has(option))))
       );
     case "check-ignore":
       return options.every((option) => CHECK_IGNORE_OPTIONS.has(option));

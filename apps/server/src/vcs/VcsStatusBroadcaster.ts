@@ -38,6 +38,19 @@ const VCS_STATUS_REFRESH_UNCHANGED_MAX_DELAY = Duration.minutes(10);
 // COMMIT_EDITMSG, ref update, reflog append) into one refresh.
 const GIT_DIR_WATCH_DEBOUNCE = Duration.millis(300);
 const GIT_DIR_RESOLVE_RETRY_INTERVAL = Duration.seconds(30);
+const GIT_DIR_WATCH_RETRY_INITIAL_DELAY = Duration.millis(500);
+const GIT_DIR_WATCH_RETRY_MAX_DELAY = Duration.seconds(15);
+// Native OS subtree watching is supported without per-directory descriptors on
+// Windows (ReadDirectoryChangesW) and macOS (FSEvents), letting us watch
+// slash-nested refs (`refs/heads/feat/*`, `refs/remotes/*/*`) reliably.
+const SUPPORTS_RECURSIVE_DIR_WATCH = process.platform === "win32" || process.platform === "darwin";
+const CRITICAL_WATCH_ROOT_KINDS: ReadonlySet<GitDirWatchRootKind> = new Set([
+  "gitDir",
+  "jjWorkingCopy",
+]);
+
+const cwdCacheKey = (cwd: string): string =>
+  process.platform === "win32" ? cwd.toLowerCase() : cwd;
 // Matches GitManager's local status cache TTL: subscribe bursts still coalesce
 // to at most one `git status` per second per cwd, while a freshly opened
 // thread converges after a single status run instead of waiting out a longer
@@ -278,6 +291,7 @@ function fingerprintStatusPart(status: unknown): string {
 const normalizeCwd = (cwd: string) =>
   Effect.gen(function* () {
     const fs = yield* Effect.service(FileSystem.FileSystem);
+    const path = yield* Effect.service(Path.Path);
     const resolved = yield* fs.realPath(cwd).pipe(Effect.orElseSucceed(() => null));
     if (resolved !== null) {
       return resolved;
@@ -287,13 +301,13 @@ const normalizeCwd = (cwd: string) =>
     while (true) {
       const cut = Math.max(prefix.lastIndexOf("/"), prefix.lastIndexOf("\\"));
       if (cut <= 0) {
-        return cwd;
+        return path.normalize(cwd);
       }
       suffix = prefix.slice(cut) + suffix;
       prefix = prefix.slice(0, cut);
       const resolvedPrefix = yield* fs.realPath(prefix).pipe(Effect.orElseSucceed(() => null));
       if (resolvedPrefix !== null) {
-        return resolvedPrefix + suffix;
+        return path.normalize(resolvedPrefix + suffix);
       }
     }
   });
@@ -325,11 +339,13 @@ export const layer = Layer.effect(
     const getCachedStatus = Effect.fn("VcsStatusBroadcaster.getCachedStatus")(function* (
       cwd: string,
     ) {
-      return yield* Ref.get(cacheRef).pipe(Effect.map((cache) => cache.get(cwd) ?? null));
+      const key = cwdCacheKey(cwd);
+      return yield* Ref.get(cacheRef).pipe(Effect.map((cache) => cache.get(key) ?? null));
     });
 
     const updateCachedLocalStatus = Effect.fn("VcsStatusBroadcaster.updateCachedLocalStatus")(
       function* (cwd: string, local: VcsStatusLocalResult, options?: { publish?: boolean }) {
+        const key = cwdCacheKey(cwd);
         const updatedAtMs = yield* Clock.currentTimeMillis;
         const nextLocal = {
           fingerprint: fingerprintStatusPart(local),
@@ -337,9 +353,9 @@ export const layer = Layer.effect(
           value: local,
         } satisfies CachedValue<VcsStatusLocalResult>;
         const shouldPublish = yield* Ref.modify(cacheRef, (cache) => {
-          const previous = cache.get(cwd) ?? { local: null, remote: null };
+          const previous = cache.get(key) ?? { local: null, remote: null };
           const nextCache = new Map(cache);
-          nextCache.set(cwd, {
+          nextCache.set(key, {
             ...previous,
             local: nextLocal,
           });
@@ -371,6 +387,7 @@ export const layer = Layer.effect(
         remote: VcsStatusRemoteResult | null,
         options?: { publish?: boolean },
       ) {
+        const key = cwdCacheKey(cwd);
         const updatedAtMs = yield* Clock.currentTimeMillis;
         const nextRemote = {
           fingerprint: fingerprintStatusPart(remote),
@@ -378,9 +395,9 @@ export const layer = Layer.effect(
           value: remote,
         } satisfies CachedValue<VcsStatusRemoteResult | null>;
         const shouldPublish = yield* Ref.modify(cacheRef, (cache) => {
-          const previous = cache.get(cwd) ?? { local: null, remote: null };
+          const previous = cache.get(key) ?? { local: null, remote: null };
           const nextCache = new Map(cache);
-          nextCache.set(cwd, {
+          nextCache.set(key, {
             ...previous,
             remote: nextRemote,
           });
@@ -440,7 +457,11 @@ export const layer = Layer.effect(
       },
     );
 
-    const withFileSystem = Effect.provideService(FileSystem.FileSystem, fs);
+    const withFileSystem = <A, E>(effect: Effect.Effect<A, E, FileSystem.FileSystem | Path.Path>) =>
+      effect.pipe(
+        Effect.provideService(FileSystem.FileSystem, fs),
+        Effect.provideService(Path.Path, path),
+      );
 
     const getStatus: VcsStatusBroadcasterShape["getStatus"] = Effect.fn(
       "VcsStatusBroadcaster.getStatus",
@@ -552,14 +573,21 @@ export const layer = Layer.effect(
             ? path.resolve(gitDir, trimmedCommonDirPointer)
             : gitDir;
           // In the main checkout the common dir is its own git dir, so the
-          // `gitDir` and `logs` entries claim it and its reflogs.
+          // `gitDir` and `logs` entries claim it and its reflogs. On Windows
+          // and macOS, watching `refs/heads` and `refs/remotes` recursively
+          // catches slash-nested branches and every remote with no extra handles.
           candidates.push(
             { path: gitDir, kind: "gitDir" },
             { path: path.join(gitDir, "logs"), kind: "logs" },
             { path: commonDir, kind: "commonRoot" },
             { path: path.join(commonDir, "logs"), kind: "commonLogs" },
             { path: path.join(commonDir, "refs", "heads"), kind: "sharedRefs" },
-            { path: path.join(commonDir, "refs", "remotes", "origin"), kind: "sharedRefs" },
+            {
+              path: SUPPORTS_RECURSIVE_DIR_WATCH
+                ? path.join(commonDir, "refs", "remotes")
+                : path.join(commonDir, "refs", "remotes", "origin"),
+              kind: "sharedRefs",
+            },
           );
         }
         for (const jjRoot of resolveJjWatchRootsSync(cwd)) {
@@ -585,6 +613,69 @@ export const layer = Layer.effect(
       },
     );
 
+    const watchGitDirRoot = (root: GitDirWatchRoot): Stream.Stream<GitDirChange, never> => {
+      const watchOptions =
+        SUPPORTS_RECURSIVE_DIR_WATCH && root.kind === "sharedRefs"
+          ? { recursive: true }
+          : undefined;
+      const attemptWatch = (attempt: number): Stream.Stream<GitDirChange, never> => {
+        let sawHealthyEvent = false;
+        return fs.watch(root.path, watchOptions).pipe(
+          Stream.tap(() =>
+            Effect.sync(() => {
+              sawHealthyEvent = true;
+            }),
+          ),
+          Stream.map((event) => classifyGitDirEvent(root.kind, path.basename(event.path))),
+          Stream.filter((change): change is GitDirChange => change !== null),
+          // On Windows, ReadDirectoryChangesW can error with EPERM or overflow
+          // its 64 KB buffer during large bursts (pnpm install, git gc, fetch
+          // --prune). Instead of permanently dropping this watcher, emit a
+          // synthetic `"full"` resync and re-attach with bounded backoff once
+          // the directory is present.
+          Stream.catch((error) =>
+            Stream.unwrap(
+              Effect.gen(function* () {
+                const exists = yield* directoryExists(root.path);
+                if (!exists && CRITICAL_WATCH_ROOT_KINDS.has(root.kind)) {
+                  return Stream.make("full" as const);
+                }
+                const nextAttempt = sawHealthyEvent ? 1 : attempt + 1;
+                const delayMs = Math.min(
+                  Duration.toMillis(GIT_DIR_WATCH_RETRY_MAX_DELAY),
+                  Duration.toMillis(GIT_DIR_WATCH_RETRY_INITIAL_DELAY) *
+                    Math.pow(2, Math.max(0, nextAttempt - 1)),
+                );
+                yield* Effect.logDebug("VCS dir watcher errored; resyncing and re-attaching", {
+                  path: root.path,
+                  kind: root.kind,
+                  attempt: nextAttempt,
+                  retryDelayMs: delayMs,
+                  detail: String(error),
+                });
+                return Stream.concat(
+                  Stream.make("full" as const),
+                  Stream.unwrap(
+                    Effect.gen(function* () {
+                      yield* Effect.sleep(Duration.millis(delayMs));
+                      while (!(yield* directoryExists(root.path))) {
+                        if (CRITICAL_WATCH_ROOT_KINDS.has(root.kind)) {
+                          return Stream.empty;
+                        }
+                        yield* Effect.sleep(GIT_DIR_WATCH_RETRY_MAX_DELAY);
+                      }
+                      return attemptWatch(nextAttempt);
+                    }),
+                  ),
+                );
+              }),
+            ),
+          ),
+        );
+      };
+      return attemptWatch(0);
+    };
+
     // Keeps working-tree-affecting git activity (commits, stages, branch
     // switches, merges) flowing to subscribers without polling: watch the git
     // metadata directories and refresh on change. Loops so a cwd that is not
@@ -601,16 +692,7 @@ export const layer = Layer.effect(
             // a HEAD move must not shrink the refresh to local-only.
             const pendingChange = yield* Ref.make<GitDirChange | null>(null);
             const changes = roots
-              .map((root) =>
-                fs.watch(root.path).pipe(
-                  Stream.map((event) => classifyGitDirEvent(root.kind, path.basename(event.path))),
-                  Stream.filter((change): change is GitDirChange => change !== null),
-                  // On Windows, a transient EPERM on one optional subdirectory
-                  // (e.g., refs/remotes/origin deleted during prune) should not
-                  // tear down the healthy watchers on gitDir/logs/commonRoot.
-                  Stream.catch(() => Stream.empty),
-                ),
-              )
+              .map((root) => watchGitDirRoot(root))
               .reduce((merged, stream) => Stream.merge(merged, stream))
               .pipe(
                 Stream.tap((change) =>
@@ -801,11 +883,12 @@ export const layer = Layer.effect(
       cwd: string,
       automaticRemoteRefreshInterval: Effect.Effect<Duration.Duration, never>,
     ) {
+      const key = cwdCacheKey(cwd);
       yield* SynchronizedRef.modifyEffect(monitorsRef, (activeMonitors) => {
-        const existing = activeMonitors.get(cwd);
+        const existing = activeMonitors.get(key);
         if (existing) {
           const nextMonitors = new Map(activeMonitors);
-          nextMonitors.set(cwd, {
+          nextMonitors.set(key, {
             ...existing,
             subscriberCount: existing.subscriberCount + 1,
           });
@@ -816,7 +899,7 @@ export const layer = Layer.effect(
           Effect.forkIn(broadcasterScope),
           Effect.map((fiber) => {
             const nextMonitors = new Map(activeMonitors);
-            nextMonitors.set(cwd, {
+            nextMonitors.set(key, {
               fiber,
               subscriberCount: 1,
             });
@@ -829,15 +912,16 @@ export const layer = Layer.effect(
     const releaseCwdMonitor = Effect.fn("VcsStatusBroadcaster.releaseCwdMonitor")(function* (
       cwd: string,
     ) {
+      const key = cwdCacheKey(cwd);
       const monitorToInterrupt = yield* SynchronizedRef.modify(monitorsRef, (activeMonitors) => {
-        const existing = activeMonitors.get(cwd);
+        const existing = activeMonitors.get(key);
         if (!existing) {
           return [null, activeMonitors] as const;
         }
 
         if (existing.subscriberCount > 1) {
           const nextMonitors = new Map(activeMonitors);
-          nextMonitors.set(cwd, {
+          nextMonitors.set(key, {
             ...existing,
             subscriberCount: existing.subscriberCount - 1,
           });
@@ -845,7 +929,7 @@ export const layer = Layer.effect(
         }
 
         const nextMonitors = new Map(activeMonitors);
-        nextMonitors.delete(cwd);
+        nextMonitors.delete(key);
         return [existing.fiber, nextMonitors] as const;
       });
 
@@ -899,6 +983,7 @@ export const layer = Layer.effect(
 
           const release = releaseCwdMonitor(cwd).pipe(Effect.ignore, Effect.asVoid);
 
+          const cwdKey = cwdCacheKey(cwd);
           return Stream.concat(
             Stream.make({
               _tag: "snapshot" as const,
@@ -906,7 +991,7 @@ export const layer = Layer.effect(
               remote: initialRemote,
             }),
             Stream.fromSubscription(subscription).pipe(
-              Stream.filter((event) => event.cwd === cwd),
+              Stream.filter((event) => cwdCacheKey(event.cwd) === cwdKey),
               Stream.map((event) => event.event),
             ),
           ).pipe(Stream.ensuring(release));

@@ -19,8 +19,12 @@ import { performance } from "node:perf_hooks";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { CheckpointRef } from "@threadlines/contracts";
+import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Stream from "effect/Stream";
 import {
   listDescendantProcessIdsAsync,
   listProcessTreesAsync,
@@ -34,10 +38,15 @@ import * as ProcessDiagnostics from "../src/diagnostics/ProcessDiagnostics.ts";
 import { currentDeviceToolPorts } from "../src/preview/deviceToolPorts.ts";
 import { readListeningPorts } from "../src/preview/parseListeningPorts.ts";
 import * as ProcessRunner from "../src/processRunner.ts";
+import {
+  setAntigravitySkillDisabled,
+  shareAntigravityUserConfigNow,
+} from "../src/provider/antigravity/AntigravityUserConfig.ts";
 import { ProjectFaviconResolverLive } from "../src/project/Layers/ProjectFaviconResolver.ts";
 import { RepositoryIdentityResolverLive } from "../src/project/Layers/RepositoryIdentityResolver.ts";
 import { ProjectFaviconResolver } from "../src/project/Services/ProjectFaviconResolver.ts";
 import { RepositoryIdentityResolver } from "../src/project/Services/RepositoryIdentityResolver.ts";
+import * as GitWorkflowService from "../src/git/GitWorkflowService.ts";
 import { disposeGitBatchReaders } from "../src/vcs/gitBatchReader.ts";
 import { GitInstallProbe, probeGitInstall } from "../src/vcs/gitLaunch.ts";
 import * as GitVcsDriver from "../src/vcs/GitVcsDriver.ts";
@@ -45,6 +54,10 @@ import { makeScratchIndexes, SCRATCH_INDEX_CACHE_PREFIX } from "../src/vcs/scrat
 import * as VcsDriverRegistry from "../src/vcs/VcsDriverRegistry.ts";
 import * as VcsProcess from "../src/vcs/VcsProcess.ts";
 import * as VcsProjectConfig from "../src/vcs/VcsProjectConfig.ts";
+import * as VcsStatusBroadcaster from "../src/vcs/VcsStatusBroadcaster.ts";
+import { WorkspaceEntriesLive } from "../src/workspace/Layers/WorkspaceEntries.ts";
+import { WorkspacePathsLive } from "../src/workspace/Layers/WorkspacePaths.ts";
+import { WorkspaceEntries } from "../src/workspace/Services/WorkspaceEntries.ts";
 
 interface BenchResult {
   readonly id: string;
@@ -651,6 +664,94 @@ async function main() {
       );
     }
 
+    // 21. WorkspaceEntries re-index on live monorepo after invalidation
+    const workspaceLayer = WorkspaceEntriesLive.pipe(
+      Layer.provide(WorkspacePathsLive),
+      Layer.provide(fullVcsLayer),
+      Layer.provide(baseRuntimeLayer),
+    );
+    const workspaceEntries = await Effect.runPromise(
+      Effect.gen(function* () {
+        return yield* WorkspaceEntries;
+      }).pipe(Effect.provide(workspaceLayer)),
+    );
+    const liveMonorepoCwd = process.cwd();
+    results.push(
+      await bench(
+        "workspace_index_monorepo_refresh",
+        "WorkspaceEntries.list (monorepo refresh)",
+        3,
+        async () => {
+          await Effect.runPromise(
+            workspaceEntries
+              .invalidate(liveMonorepoCwd)
+              .pipe(Effect.andThen(workspaceEntries.list({ cwd: liveMonorepoCwd }))),
+          );
+        },
+        { warmup: 1 },
+      ),
+    );
+
+    // 22. WorkspaceEntries.browse Windows home directory (known folders)
+    results.push(
+      await bench(
+        "workspace_browse_home",
+        'WorkspaceEntries.browse("~\\") (home dir)',
+        5,
+        async () => {
+          await Effect.runPromise(workspaceEntries.browse({ partialPath: "~\\" }));
+        },
+        { warmup: 1 },
+      ),
+    );
+
+    // 23. Git ls-files workspace scan pair (tracked+others + ignored-tracked via gitLaunch)
+    const gitWorkspaceScanCommands: ReadonlyArray<ReadonlyArray<string>> = [
+      [
+        "--no-lazy-fetch",
+        "-c",
+        "core.fsmonitor=false",
+        "ls-files",
+        "--cached",
+        "--others",
+        "--exclude-standard",
+        "-z",
+      ],
+      [
+        "--no-lazy-fetch",
+        "-c",
+        "core.fsmonitor=false",
+        "ls-files",
+        "--cached",
+        "--ignored",
+        "--exclude-standard",
+        "-z",
+      ],
+    ];
+    results.push(
+      await bench(
+        "git_ls_files_workspace_pair",
+        "Git ls-files workspace scan (2 cmds, 400-file repo)",
+        5,
+        async () => {
+          await Effect.runPromise(
+            Effect.gen(function* () {
+              const runner = yield* ProcessRunner.ProcessRunner;
+              for (const args of gitWorkspaceScanCommands) {
+                yield* runner.run({
+                  command: "git",
+                  args,
+                  cwd: repoCrlf,
+                  env: { GIT_OPTIONAL_LOCKS: "0" },
+                });
+              }
+            }).pipe(Effect.provide(baseRuntimeLayer)),
+          );
+        },
+        { warmup: 1, unitLabel: "2 cmds" },
+      ),
+    );
+
     // === Reliability checks ===
 
     // Check 1: IPv6-only loopback server detected by readListeningPorts()
@@ -859,6 +960,172 @@ async function main() {
           // Already exited.
         }
       }
+    }
+
+    // Check 6: AntigravityUserConfig Windows directory junctions + split-skill toggle + drive-case match
+    try {
+      const agyRoot = path.join(tempRoot, "agy-junction-check");
+      const userHome = path.join(agyRoot, "home");
+      const profileDir = path.join(agyRoot, "profile");
+      fs.mkdirSync(path.join(userHome, ".gemini", "config", "skills", "alpha"), {
+        recursive: true,
+      });
+      fs.mkdirSync(path.join(userHome, ".gemini", "config", "skills", "beta"), {
+        recursive: true,
+      });
+      fs.writeFileSync(
+        path.join(userHome, ".gemini", "config", "skills", "alpha", "SKILL.md"),
+        "---\nname: alpha\n---\n",
+      );
+      fs.writeFileSync(
+        path.join(userHome, ".gemini", "config", "skills", "beta", "SKILL.md"),
+        "---\nname: beta\n---\n",
+      );
+      fs.writeFileSync(path.join(userHome, ".gemini", "GEMINI.md"), "rule\n");
+      const flippedHome = /^[A-Z]:/u.test(userHome)
+        ? `${userHome[0]!.toLowerCase()}${userHome.slice(1)}`
+        : userHome;
+      const p1 = await shareAntigravityUserConfigNow({
+        profileDir,
+        userHome: flippedHome,
+        platform: "win32",
+      });
+      // Re-run with canonical drive-letter casing after initial junction used lowercase drive.
+      const p2 = await setAntigravitySkillDisabled({
+        profileDir,
+        userHome,
+        platform: "win32",
+        sharedDir: "config/skills",
+        entryName: "beta",
+        disabled: true,
+      });
+      const alphaSplitExists = fs.existsSync(
+        path.join(profileDir, "config", "skills", "alpha", "SKILL.md"),
+      );
+      const betaHidden = !fs.existsSync(path.join(profileDir, "config", "skills", "beta"));
+      const p3 = await setAntigravitySkillDisabled({
+        profileDir,
+        userHome,
+        platform: "win32",
+        sharedDir: "config/skills",
+        entryName: "beta",
+        disabled: false,
+      });
+      const collapsedIsLink = fs
+        .lstatSync(path.join(profileDir, "config", "skills"))
+        .isSymbolicLink();
+      const ok =
+        p1.length === 0 &&
+        p2.length === 0 &&
+        p3.length === 0 &&
+        alphaSplitExists &&
+        betaHidden &&
+        collapsedIsLink;
+      checks.push({
+        id: "windows_antigravity_junction_split",
+        label: "AntigravityUserConfig junctions + split-skill + drive-case match",
+        pass: ok,
+        detail: ok
+          ? "junction share, drive-case split disable, and collapse succeeded"
+          : `p1=${JSON.stringify(p1)} p2=${JSON.stringify(p2)} p3=${JSON.stringify(p3)} alpha=${alphaSplitExists} betaHidden=${betaHidden} collapsed=${collapsedIsLink}`,
+      });
+    } catch (error) {
+      checks.push({
+        id: "windows_antigravity_junction_split",
+        label: "AntigravityUserConfig junctions + split-skill + drive-case match",
+        pass: false,
+        detail: `failed: ${error instanceof Error ? error.message : String(error)}`,
+      });
+    }
+
+    // Check 7: VcsStatusBroadcaster detects deeply nested refs/heads/team/feat/* updates on Windows
+    try {
+      const watchRepo = path.join(tempRoot, "vcs-watch-nested");
+      const nestedDir = path.join(watchRepo, ".git", "refs", "heads", "team", "feat");
+      fs.mkdirSync(nestedDir, { recursive: true });
+      fs.writeFileSync(path.join(watchRepo, ".git", "HEAD"), "ref: refs/heads/team/feat/nested\n");
+      fs.writeFileSync(path.join(nestedDir, "nested"), `${"0".repeat(40)}\n`);
+      let localStatusCalls = 0;
+      const watchLayer = VcsStatusBroadcaster.layer.pipe(
+        Layer.provideMerge(NodeServices.layer),
+        Layer.provide(
+          Layer.mock(GitWorkflowService.GitWorkflowService)({
+            localStatus: () =>
+              Effect.sync(() => {
+                localStatusCalls += 1;
+                return {
+                  isRepo: true,
+                  hasPrimaryRemote: false,
+                  isDefaultRef: false,
+                  refName: `feat/nested-${localStatusCalls}`,
+                  hasWorkingTreeChanges: false,
+                  workingTree: { files: [], insertions: 0, deletions: 0 },
+                };
+              }),
+            remoteStatus: () =>
+              Effect.succeed({
+                hasUpstream: false,
+                aheadCount: 0,
+                behindCount: 0,
+                pr: null,
+              }),
+            invalidateLocalStatus: () => Effect.void,
+            invalidateRemoteStatus: () => Effect.void,
+          }),
+        ),
+      );
+      const detected = await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const broadcaster = yield* VcsStatusBroadcaster.VcsStatusBroadcaster;
+            const snapshotReady = yield* Deferred.make<void>();
+            const updatedReady = yield* Deferred.make<void>();
+            yield* Stream.runForEach(
+              broadcaster.streamStatus(
+                { cwd: watchRepo },
+                { automaticRemoteRefreshInterval: Effect.succeed(Duration.zero) },
+              ),
+              (event) => {
+                if (event._tag === "snapshot") {
+                  return Deferred.succeed(snapshotReady, undefined).pipe(Effect.ignore);
+                }
+                if (event._tag === "localUpdated") {
+                  return Deferred.succeed(updatedReady, undefined).pipe(Effect.ignore);
+                }
+                return Effect.void;
+              },
+            ).pipe(Effect.forkScoped);
+            yield* Deferred.await(snapshotReady);
+            yield* Effect.sleep(Duration.millis(250));
+            for (let attempt = 1; attempt <= 6; attempt += 1) {
+              if (Option.isSome(yield* Deferred.poll(updatedReady))) {
+                return true;
+              }
+              fs.writeFileSync(
+                path.join(nestedDir, "nested"),
+                `${String(attempt).padStart(40, "0")}\n`,
+              );
+              yield* Effect.sleep(Duration.millis(450));
+            }
+            return Option.isSome(yield* Deferred.poll(updatedReady));
+          }),
+        ).pipe(Effect.provide(watchLayer)),
+      );
+      checks.push({
+        id: "windows_vcs_watcher_nested_ref",
+        label: "VcsStatusBroadcaster detects slash-nested refs/heads/feat/* update",
+        pass: detected,
+        detail: detected
+          ? `detected nested branch ref update (refreshes=${localStatusCalls})`
+          : "MISSED nested branch ref update under .git/refs/heads/feat/",
+      });
+    } catch (error) {
+      checks.push({
+        id: "windows_vcs_watcher_nested_ref",
+        label: "VcsStatusBroadcaster detects slash-nested refs/heads/feat/* update",
+        pass: false,
+        detail: `failed: ${error instanceof Error ? error.message : String(error)}`,
+      });
     }
 
     const cpus = os.cpus();

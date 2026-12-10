@@ -362,3 +362,67 @@ it.live(
     );
   },
 );
+
+it.live(
+  "GitVcsDriver.listIgnoredTrackedPaths caches across unchanged index/gitignore and invalidates on new .gitignore",
+  () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const realProcess = yield* VcsProcess.VcsProcess;
+      const cwd = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-ignored-cache-" });
+      const runReal = (args: ReadonlyArray<string>) =>
+        realProcess.run({
+          operation: "GitVcsDriver.test.setup",
+          command: "git",
+          args: ["-C", cwd, ...args],
+          cwd,
+          spawnCwd: process.cwd(),
+        });
+      yield* runReal(["init"]);
+      yield* runReal(["config", "user.email", "test@test.com"]);
+      yield* runReal(["config", "user.name", "Test"]);
+      yield* fileSystem.makeDirectory(path.join(cwd, "nested"), { recursive: true });
+      yield* fileSystem.writeFileString(path.join(cwd, ".gitignore"), "secret.txt\n");
+      yield* fileSystem.writeFileString(path.join(cwd, "secret.txt"), "s\n");
+      yield* fileSystem.writeFileString(path.join(cwd, "nested", "kept.txt"), "k\n");
+      yield* runReal(["add", "-f", ".gitignore", "secret.txt", "nested/kept.txt"]);
+
+      // Age git metadata + .gitignore past the 2-second racy stat window.
+      const past = new Date(Date.now() - 10_000);
+      for (const rel of [".git/index", ".git/config", ".git/info/exclude", ".gitignore"]) {
+        yield* fileSystem.utimes(path.join(cwd, rel), past, past).pipe(Effect.ignore);
+      }
+
+      let ignoredSpawnCount = 0;
+      const countingProcess = Layer.succeed(VcsProcess.VcsProcess, {
+        run: (input) =>
+          Effect.suspend(() => {
+            if (input.operation === "GitVcsDriver.listIgnoredTrackedPaths") {
+              ignoredSpawnCount += 1;
+            }
+            return realProcess.run(input);
+          }),
+      });
+
+      const driver = yield* GitVcsDriver.makeVcsDriverShape().pipe(Effect.provide(countingProcess));
+      // First pass populates gitignore paths + ignored-tracked cache.
+      yield* driver.listWorkspaceFiles(cwd);
+      const first = yield* driver.listIgnoredTrackedPaths!(cwd);
+      assert.deepStrictEqual(first, ["secret.txt"]);
+      assert.strictEqual(ignoredSpawnCount, 1);
+
+      // Second pass without index/.gitignore changes hits the stat cache (no extra git spawn).
+      yield* driver.listWorkspaceFiles(cwd);
+      const second = yield* driver.listIgnoredTrackedPaths!(cwd);
+      assert.deepStrictEqual(second, ["secret.txt"]);
+      assert.strictEqual(ignoredSpawnCount, 1);
+
+      // Adding a new untracked nested .gitignore invalidates the cache immediately.
+      yield* fileSystem.writeFileString(path.join(cwd, "nested", ".gitignore"), "kept.txt\n");
+      yield* driver.listWorkspaceFiles(cwd);
+      const third = yield* driver.listIgnoredTrackedPaths!(cwd);
+      assert.deepStrictEqual([...third].toSorted(), ["nested/kept.txt", "secret.txt"]);
+      assert.strictEqual(ignoredSpawnCount, 2);
+    }).pipe(Effect.provide(VcsProcess.layer.pipe(Layer.provideMerge(NodeServices.layer)))),
+);

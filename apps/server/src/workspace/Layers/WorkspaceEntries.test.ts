@@ -564,5 +564,26 @@ it.layer(TestLayer)("WorkspaceEntriesLive", (it) => {
         expect(error.detail).toBe("Relative filesystem browse paths require a current project.");
       }),
     );
+
+    it.effect("invalidates cached workspace index regardless of Windows drive-letter casing", () =>
+      Effect.gen(function* () {
+        const workspaceEntries = yield* WorkspaceEntries;
+        const cwd = yield* makeTempDir({ prefix: "threadlines-workspace-case-invalidate-" });
+        yield* writeTextFile(cwd, "a.txt", "first");
+
+        const initial = yield* workspaceEntries.list({ cwd });
+        expect(initial.entries.map((entry) => entry.path)).toEqual(["a.txt"]);
+
+        yield* writeTextFile(cwd, "b.txt", "second");
+        const flippedCwd =
+          process.platform === "win32" && /^[A-Za-z]:/u.test(cwd)
+            ? `${cwd[0] === cwd[0]!.toUpperCase() ? cwd[0]!.toLowerCase() : cwd[0]!.toUpperCase()}${cwd.slice(1).replaceAll("\\", "/")}`
+            : cwd;
+        yield* workspaceEntries.invalidate(flippedCwd);
+
+        const refreshed = yield* workspaceEntries.list({ cwd });
+        expect(refreshed.entries.map((entry) => entry.path)).toEqual(["a.txt", "b.txt"]);
+      }),
+    );
   });
 });
