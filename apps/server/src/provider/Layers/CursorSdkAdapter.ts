@@ -1307,37 +1307,57 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
       // Clean up unused speculative early agents from the local JSONL store so
       // abandoned drafts leave zero session files on disk. Keep `ctx` in
       // `sessions` while `agent.close` cancels the run so final usage frames
-      // emitted during cancellation still land on `activeRun`.
+      // emitted during cancellation still land on `activeRun`. Run finalization
+      // and `Scope.close` in `ensuring` so interrupting `agent.close` can never
+      // leak the session's worker lease or MCP credential.
       const deleteFromStore = !ctx.hasCompletedAnySend && ctx.turns.length === 0;
-      yield* options.worker
-        .request(
-          "agent.close",
-          { sessionKey: String(ctx.threadId), deleteFromStore },
-          { timeout: CONTROL_TIMEOUT },
-        )
-        .pipe(Effect.ignore);
-
-      ctx.closing = false;
-      sessions.delete(ctx.threadId);
-
-      if (activeRun && ctx.activeRun === activeRun) {
-        ctx.activeRun = undefined;
-        yield* finalizeRunUsage(ctx, activeRun, { fetchServerCost: false });
-        yield* closeAssistantItems(ctx, activeRun, false);
-        yield* emit({
-          type: "turn.completed",
-          ...(yield* eventBase(ctx, activeRun.turnId)),
-          payload: { state: "interrupted" },
-        });
-        yield* Deferred.succeed(activeRun.done, undefined);
-      }
-
-      yield* emit({
-        type: "session.exited",
-        ...(yield* eventBase(ctx, undefined)),
-        payload: reason ? { exitKind: "error", reason } : { exitKind: "graceful" },
+      const closeInWorker = Effect.gen(function* () {
+        if (yield* options.worker.isRunning) {
+          yield* options.worker
+            .request(
+              "agent.close",
+              { sessionKey: String(ctx.threadId), deleteFromStore },
+              { timeout: CONTROL_TIMEOUT },
+            )
+            .pipe(Effect.ignore);
+        } else if (deleteFromStore) {
+          const agentDir = NodePath.join(
+            instancePaths.sessionsDir,
+            encodeURIComponent(ctx.agentId),
+          );
+          yield* Effect.tryPromise(() =>
+            NodeFS.rm(agentDir, { recursive: true, force: true }),
+          ).pipe(Effect.ignore);
+        }
       });
-      yield* Scope.close(ctx.scope, Exit.void).pipe(Effect.ignore);
+
+      yield* closeInWorker.pipe(
+        Effect.ensuring(
+          Effect.gen(function* () {
+            ctx.closing = false;
+            sessions.delete(ctx.threadId);
+
+            if (activeRun && ctx.activeRun === activeRun) {
+              ctx.activeRun = undefined;
+              yield* finalizeRunUsage(ctx, activeRun, { fetchServerCost: false });
+              yield* closeAssistantItems(ctx, activeRun, false);
+              yield* emit({
+                type: "turn.completed",
+                ...(yield* eventBase(ctx, activeRun.turnId)),
+                payload: { state: "interrupted" },
+              });
+              yield* Deferred.succeed(activeRun.done, undefined);
+            }
+
+            yield* emit({
+              type: "session.exited",
+              ...(yield* eventBase(ctx, undefined)),
+              payload: reason ? { exitKind: "error", reason } : { exitKind: "graceful" },
+            });
+            yield* Scope.close(ctx.scope, Exit.void).pipe(Effect.ignore);
+          }),
+        ),
+      );
     });
 
   yield* Scope.addFinalizer(
@@ -1550,6 +1570,9 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
       const usageFetchLock = yield* Semaphore.make(1);
 
       return yield* Effect.gen(function* () {
+        // Hold a worker lease for the entire session so the shared worker
+        // never idles out between turns or while a run is streaming.
+        yield* options.worker.lease.pipe(Effect.provideService(Scope.Scope, scope));
         const roomTools = input.roomTools === true;
         const roomGrant = roomEndpointGrant(input, undefined);
         const commandRequests = input.commandRequests === true;
@@ -1760,7 +1783,7 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
         });
 
         return session;
-      }).pipe(Effect.tapError(() => Scope.close(scope, Exit.void).pipe(Effect.ignore)));
+      }).pipe(Effect.onError(() => Scope.close(scope, Exit.void).pipe(Effect.ignore)));
     });
 
   const sendTurn: ProviderAdapterShape<ProviderAdapterError>["sendTurn"] = (input) =>

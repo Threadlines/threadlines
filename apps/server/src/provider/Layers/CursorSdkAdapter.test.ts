@@ -40,6 +40,7 @@ import {
   type CursorSdkWorkerClientShape,
 } from "../cursorSdk/CursorSdkWorkerClient.ts";
 import type { UsageLedgerEntry } from "../../usage/usageLedger.ts";
+import { isCursorScheduledProbeDue } from "../Drivers/CursorDriver.ts";
 import {
   cursorSdkUsageLimitFromError,
   extractTurnCostUsdFromAgentUsage,
@@ -84,6 +85,7 @@ function makeFakeWorker(handlers: {
     const calls: Array<RecordedWorkerCall> = [];
     let reqCounter = 0;
     let currentPid = handlers.pid;
+    let leaseCount = 0;
     const emit = (event: CursorSdkWorkerEvent) => {
       PubSub.publishUnsafe(pubsub, event);
     };
@@ -100,6 +102,16 @@ function makeFakeWorker(handlers: {
           new CursorSdkWorkerError({ method, message: `Unhandled mock method ${method}` }),
         );
       },
+      lease: Effect.acquireRelease(
+        Effect.sync(() => {
+          leaseCount += 1;
+        }),
+        () =>
+          Effect.sync(() => {
+            leaseCount = Math.max(0, leaseCount - 1);
+          }),
+      ),
+      withProbe: (use) => Effect.scoped(use),
       isRunning: Effect.sync(() => currentPid !== undefined),
       pid: Effect.sync(() => currentPid),
       restart: Effect.sync(() => {
@@ -116,6 +128,7 @@ function makeFakeWorker(handlers: {
       client,
       calls,
       emit,
+      activeLeases: () => leaseCount,
       setPid: (pid: number | undefined) => {
         currentPid = pid;
       },
@@ -320,12 +333,14 @@ describe("CursorSdkAdapter, Auth, and TextGeneration", () => {
           expect(yield* adapter.listProcesses!()).toEqual([{ kind: "shared", pid: 43210 }]);
 
           // 2. warmUpStandby triggers workspace.prewarm and releaseCwdCache triggers workspace.release
+          expect(worker.activeLeases()).toBe(0);
           yield* adapter.warmUpStandby!({
             threadId: ThreadId.make("pool:proj-1"),
             cwd: repoDir,
             runtimeMode: "auto",
           });
           expect(worker.calls.some((c) => c.method === "workspace.prewarm")).toBe(true);
+          expect(worker.activeLeases()).toBe(0);
           yield* adapter.releaseCwdCache!(repoDir);
           expect(worker.calls.some((c) => c.method === "workspace.release")).toBe(true);
 
@@ -351,12 +366,14 @@ describe("CursorSdkAdapter, Auth, and TextGeneration", () => {
             runtimeMode: "auto",
             resumeCursor: legacyCursor,
           });
+          expect(worker.activeLeases()).toBe(1);
           expect(fallbackSession.resumeFailed).toBe(true);
           expect(worker.calls.some((c) => c.method === "agent.resume")).toBe(false);
           const parsedFallback = parseCursorSdkResumeCursor(fallbackSession.resumeCursor);
           expect(parsedFallback?.kind).toBe("cursor-sdk");
-          // Stopping unused session cleans it from store (deleteFromStore: true)
+          // Stopping unused session cleans it from store (deleteFromStore: true) and releases worker lease
           yield* adapter.stopSession(ThreadId.make("legacy-fallback"));
+          expect(worker.activeLeases()).toBe(0);
           const closeUnused = worker.calls.findLast((c) => c.method === "agent.close");
           expect(closeUnused?.params).toMatchObject({ deleteFromStore: true });
 
@@ -423,8 +440,10 @@ describe("CursorSdkAdapter, Auth, and TextGeneration", () => {
           expect(rolledBack.conversationRolledBack).toBe(true);
           expect(worker.calls.some((c) => c.method === "agent.rewind")).toBe(true);
 
-          // Stopping a used session keeps it on disk (deleteFromStore: false)
+          // Stopping a used session keeps it on disk (deleteFromStore: false) and releases worker lease
+          expect(worker.activeLeases()).toBe(1);
           yield* adapter.stopSession(threadId);
+          expect(worker.activeLeases()).toBe(0);
           const closeUsed = worker.calls.findLast((c) => c.method === "agent.close");
           expect(closeUsed?.params).toMatchObject({ deleteFromStore: false });
 
@@ -1233,5 +1252,181 @@ describe("CursorSdkAdapter, Auth, and TextGeneration", () => {
         }),
       ).pipe(Effect.provide(layer)),
     );
+  });
+
+  it("releases worker lease on failed startSession and avoids respawning a stopped worker on stopSession", async () => {
+    const repoDir = await makeTempDir("cursor-adapter-lease-");
+    const instanceId = ProviderInstanceId.make("cursor");
+    const layer = ServerConfig.layerTest(repoDir, { prefix: "cursor-adapter-lease-state-" }).pipe(
+      Layer.provideMerge(NodeServices.layer),
+    );
+
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          let failCreate = true;
+          const worker = yield* makeFakeWorker({
+            pid: 51234,
+            onRequest: (method) => {
+              if (method === "agent.create") {
+                return failCreate
+                  ? Effect.fail(new CursorSdkWorkerError({ method, message: "boom" }))
+                  : Effect.succeed({ agentId: "sdk-agent-lease" } as never);
+              }
+              return Effect.succeed({ ok: true } as never);
+            },
+          });
+          const adapter = yield* makeCursorSdkAdapter({
+            instanceId,
+            settings: decodeCursorSettings({ enabled: true }),
+            worker: worker.client,
+            catalog: () => CATALOG,
+          });
+
+          const failedExit = yield* Effect.exit(
+            adapter.startSession({
+              threadId: ThreadId.make("thread-fail"),
+              cwd: repoDir,
+              runtimeMode: "auto",
+            }),
+          );
+          expect(Exit.isFailure(failedExit)).toBe(true);
+          expect(worker.activeLeases()).toBe(0);
+
+          failCreate = false;
+          const okThread = ThreadId.make("thread-ok");
+          yield* adapter.startSession({
+            threadId: okThread,
+            cwd: repoDir,
+            runtimeMode: "auto",
+          });
+          expect(worker.activeLeases()).toBe(1);
+
+          // Simulate a stopped worker before stopSession: must not send agent.close and must release lease.
+          worker.setPid(undefined);
+          yield* adapter.stopSession(okThread);
+          expect(worker.activeLeases()).toBe(0);
+          expect(worker.calls.some((call) => call.method === "agent.close")).toBe(false);
+        }),
+      ).pipe(Effect.provide(layer)),
+    );
+  });
+
+  it("releases worker lease even if stopSession is interrupted while agent.close is in flight", async () => {
+    const repoDir = await makeTempDir("cursor-adapter-interrupt-stop-");
+    const instanceId = ProviderInstanceId.make("cursor");
+    const layer = ServerConfig.layerTest(repoDir, {
+      prefix: "cursor-adapter-interrupt-stop-state-",
+    }).pipe(Layer.provideMerge(NodeServices.layer));
+
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const worker = yield* makeFakeWorker({
+            pid: 51235,
+            onRequest: (method) => {
+              if (method === "agent.create") {
+                return Effect.succeed({ agentId: "sdk-agent-interrupt" } as never);
+              }
+              if (method === "agent.close") {
+                return Effect.sleep(Duration.seconds(10)).pipe(
+                  Effect.as({ closed: true } as never),
+                );
+              }
+              return Effect.succeed({ ok: true } as never);
+            },
+          });
+          const adapter = yield* makeCursorSdkAdapter({
+            instanceId,
+            settings: decodeCursorSettings({ enabled: true }),
+            worker: worker.client,
+            catalog: () => CATALOG,
+          });
+
+          const threadId = ThreadId.make("thread-interrupt-stop");
+          yield* adapter.startSession({
+            threadId,
+            cwd: repoDir,
+            runtimeMode: "auto",
+          });
+          expect(worker.activeLeases()).toBe(1);
+
+          const stopFiber = yield* Effect.forkScoped(adapter.stopSession(threadId));
+          yield* Effect.sleep(Duration.millis(20));
+          yield* Fiber.interrupt(stopFiber);
+
+          // Lease and session must both be cleaned up despite interrupting agent.close.
+          expect(worker.activeLeases()).toBe(0);
+          expect(yield* adapter.hasSession(threadId)).toBe(false);
+        }),
+      ).pipe(Effect.provide(layer)),
+    );
+  });
+
+  it("isCursorScheduledProbeDue re-checks past key expiry and backs off persistent failures to 30m", () => {
+    const t0 = 1_700_000_000_000;
+    const fiveMin = 5 * 60 * 1000;
+    const thirtyMin = 30 * 60 * 1000;
+
+    // A key that expired before or during the check must trigger a re-check immediately.
+    expect(
+      isCursorScheduledProbeDue(
+        {
+          checkedAtMs: t0,
+          expiresAtMs: t0 - 1_000,
+          isFailure: false,
+          consecutiveFailures: 0,
+        },
+        t0 + fiveMin,
+      ),
+    ).toBe(true);
+
+    // Valid future expiry stays cached until expiry arrives.
+    expect(
+      isCursorScheduledProbeDue(
+        {
+          checkedAtMs: t0,
+          expiresAtMs: t0 + thirtyMin,
+          isFailure: false,
+          consecutiveFailures: 0,
+        },
+        t0 + fiveMin,
+      ),
+    ).toBe(false);
+
+    // First failure retries after 5 minutes; repeated failures back off to 30 minutes.
+    expect(
+      isCursorScheduledProbeDue(
+        {
+          checkedAtMs: t0,
+          expiresAtMs: undefined,
+          isFailure: true,
+          consecutiveFailures: 1,
+        },
+        t0 + fiveMin,
+      ),
+    ).toBe(true);
+    expect(
+      isCursorScheduledProbeDue(
+        {
+          checkedAtMs: t0,
+          expiresAtMs: undefined,
+          isFailure: true,
+          consecutiveFailures: 2,
+        },
+        t0 + fiveMin,
+      ),
+    ).toBe(false);
+    expect(
+      isCursorScheduledProbeDue(
+        {
+          checkedAtMs: t0,
+          expiresAtMs: undefined,
+          isFailure: true,
+          consecutiveFailures: 2,
+        },
+        t0 + thirtyMin,
+      ),
+    ).toBe(true);
   });
 });

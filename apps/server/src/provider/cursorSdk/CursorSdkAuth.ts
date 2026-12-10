@@ -66,7 +66,7 @@ export function makeCursorSdkAuthFlows(input: {
         return Effect.gen(function* () {
           yield* report(`Signing out of ${input.label}…`);
           yield* input.worker
-            .request("auth.logout", {}, { timeout: SIGN_OUT_TIMEOUT })
+            .request("auth.logout", {}, { timeout: SIGN_OUT_TIMEOUT, keepWarm: false })
             .pipe(
               Effect.mapError((err) =>
                 failure(err.message || `Could not sign out of ${input.label}.`),
