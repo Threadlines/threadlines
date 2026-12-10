@@ -3700,34 +3700,47 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                     ctx.cwdRoots,
                   );
                 // Enforce active Agent Git rules before full-access or session
-                // grants auto-approve a command. If command text is missing or
-                // truncated while rules restrict this turn, ask the user instead
-                // of blindly auto-approving an uninspectable command.
-                let uninspectableRestrictedCommand = false;
-                const isCommandPermission =
-                  permissionRequest.kind === "execute" ||
-                  permissionRequest.kind === "command" ||
-                  permissionRequest.toolCall?.itemType === "command_execution";
-                if (isCommandPermission) {
-                  const rawCommand = permissionRequest.toolCall?.command?.trim();
-                  const commandTruncated =
-                    rawCommand !== undefined &&
-                    (rawCommand.includes("\n\n[Command truncated]") ||
-                      rawCommand.includes("[Earlier output truncated]\n\n"));
-                  if (rawCommand && !commandTruncated) {
-                    const verdict = yield* agentGitGuardLookup.checkCommand({
-                      sessionKey: input.threadId,
-                      command: rawCommand,
-                    });
-                    if (!verdict.allowed) {
-                      return selected(acpPermissionOptionId("decline", offered));
+                // grants auto-approve a command, and re-check if a pending card
+                // is revised. Normalized MCP tool calls (such as Antigravity's
+                // `call_mcp_tool` wrapper, which arrives with `kind: "execute"`
+                // and no shell command) are not shell commands and must not fail
+                // closed as uninspectable.
+                const evaluateAgentGitCommandPermission = (request: AcpPermissionRequest) =>
+                  Effect.gen(function* () {
+                    const isNormalizedMcpToolCall =
+                      request.toolCall?.itemType === "mcp_tool_call" &&
+                      request.toolCall.command === undefined;
+                    const isCommandPermission =
+                      !isNormalizedMcpToolCall &&
+                      (request.kind === "execute" ||
+                        request.kind === "command" ||
+                        request.toolCall?.kind === "execute" ||
+                        request.toolCall?.kind === "command" ||
+                        request.toolCall?.itemType === "command_execution" ||
+                        request.toolCall?.command !== undefined);
+                    if (!isCommandPermission) {
+                      return "not-command" as const;
                     }
-                  } else {
-                    uninspectableRestrictedCommand = yield* agentGitGuardLookup.hasAnyRestriction(
-                      input.threadId,
-                    );
-                  }
+                    const rawCommand = request.toolCall?.command?.trim();
+                    const commandTruncated =
+                      rawCommand !== undefined &&
+                      (rawCommand.includes("\n\n[Command truncated]") ||
+                        rawCommand.includes("[Earlier output truncated]\n\n"));
+                    if (rawCommand && !commandTruncated) {
+                      const verdict = yield* agentGitGuardLookup.checkCommand({
+                        sessionKey: input.threadId,
+                        command: rawCommand,
+                      });
+                      return verdict.allowed ? ("allowed" as const) : ("declined" as const);
+                    }
+                    const restricted = yield* agentGitGuardLookup.hasAnyRestriction(input.threadId);
+                    return restricted ? ("uninspectable" as const) : ("allowed" as const);
+                  });
+                const initialGitGuard = yield* evaluateAgentGitCommandPermission(permissionRequest);
+                if (initialGitGuard === "declined") {
+                  return selected(acpPermissionOptionId("decline", offered));
                 }
+                const uninspectableRestrictedCommand = initialGitGuard === "uninspectable";
                 // Full access answers each request once: an "always" option
                 // would leave a standing rule behind in the agent's own store.
                 // A request with no "once" to give goes to the user instead.
@@ -3763,24 +3776,43 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                 const cardMetadataSource = () =>
                   card.updatedFromToolCall ? ("update" as const) : ("request" as const);
                 const grantIfCovered =
-                  clientSessionApprovalEligible &&
-                  !uninspectableRestrictedCommand &&
-                  ctx !== undefined
-                    ? () => {
-                        const currentMetadata = permissionMetadataFor(
-                          card.permissionRequest.toolCall,
-                          cardMetadataSource(),
-                        );
-                        return clientSessionApprovalEligibleFor(currentMetadata) &&
-                          ctx.activeInteractionMode !== "plan" &&
-                          isAcpSessionApprovalGranted(
-                            card.permissionRequest,
-                            ctx.sessionApprovalGrants,
-                            ctx.cwdRoots,
-                          )
-                          ? Deferred.succeed(decision, "accept").pipe(Effect.asVoid)
-                          : Effect.void;
-                      }
+                  clientSessionApprovalEligible && ctx !== undefined
+                    ? () =>
+                        Effect.gen(function* () {
+                          const expectedRequestId = card.requestId;
+                          const expectedRequest = card.permissionRequest;
+                          const currentMetadata = permissionMetadataFor(
+                            expectedRequest.toolCall,
+                            cardMetadataSource(),
+                          );
+                          if (
+                            !clientSessionApprovalEligibleFor(currentMetadata) ||
+                            ctx.activeInteractionMode === "plan" ||
+                            !isAcpSessionApprovalGranted(
+                              expectedRequest,
+                              ctx.sessionApprovalGrants,
+                              ctx.cwdRoots,
+                            )
+                          ) {
+                            return;
+                          }
+                          const currentGitGuard =
+                            yield* evaluateAgentGitCommandPermission(expectedRequest);
+                          if (
+                            card.requestId !== expectedRequestId ||
+                            card.permissionRequest !== expectedRequest
+                          ) {
+                            return;
+                          }
+                          if (currentGitGuard === "declined") {
+                            yield* Deferred.succeed(decision, "decline");
+                            return;
+                          }
+                          if (currentGitGuard === "uninspectable") {
+                            return;
+                          }
+                          yield* Deferred.succeed(decision, "accept");
+                        })
                     : undefined;
                 pendingApprovals.set(card.requestId, {
                   decision,
@@ -3874,22 +3906,61 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                 const openApproval = {
                   reask: (latest: AcpToolCallState) =>
                     Effect.gen(function* () {
+                      if (yield* Deferred.isDone(decision)) return;
                       const next = reaskedPermissionRequest(params, card.permissionRequest, latest);
                       if (next === undefined) return;
-                      // Latch any newly escalated safety flags immediately before yielding.
-                      permissionMetadataFor(next.toolCall, "update");
-                      if (!(yield* Deferred.isDone(shown))) {
-                        // Not on screen yet: it shows as it now is.
-                        card.permissionRequest = next;
-                        card.updatedFromToolCall = true;
+                      // Latch escalated safety flags and invalidate any visible
+                      // card before yielding to async Git policy checks so a
+                      // click on the superseded card cannot authorize `next`.
+                      const nextMetadata = permissionMetadataFor(next.toolCall, "update");
+                      const wasShown = yield* Deferred.isDone(shown);
+                      const withdrawn = card.requestId;
+                      const withdrawnPermissionRequest = card.permissionRequest;
+                      if (wasShown) {
+                        pendingApprovals.delete(withdrawn);
+                      }
+                      card.permissionRequest = next;
+                      card.updatedFromToolCall = true;
+                      const nextGitGuard = yield* evaluateAgentGitCommandPermission(next);
+                      if (yield* Deferred.isDone(decision)) return;
+                      if (nextGitGuard === "declined") {
+                        yield* Deferred.succeed(decision, "decline");
+                        return;
+                      }
+                      const nextPreapprovedMcpCall =
+                        ownSession &&
+                        next.toolCall !== undefined &&
+                        next.toolCall.itemType === "mcp_tool_call" &&
+                        typeof next.toolCall.data.server === "string" &&
+                        ctx.preapprovedMcpServers.has(next.toolCall.data.server);
+                      const nextPlanFileWrite =
+                        next.toolCall !== undefined &&
+                        descriptor.planMode?.isPlanFile(
+                          next.toolCall,
+                          ownSession ? ctx.acpSessionId : undefined,
+                          "approval",
+                        ) === true;
+                      const nextSessionGranted =
+                        clientSessionApprovalEligibleFor(nextMetadata) &&
+                        isAcpSessionApprovalGranted(next, ctx.sessionApprovalGrants, ctx.cwdRoots);
+                      if (
+                        !receivedBeforeFirstTurn &&
+                        nextGitGuard !== "uninspectable" &&
+                        (input.runtimeMode === "full-access" ||
+                          (!latchedSuppressImplicitAutoApproval &&
+                            (nextPlanFileWrite || nextPreapprovedMcpCall)) ||
+                          nextSessionGranted) &&
+                        acpPermissionOptionId("accept", offeredFor(nextMetadata)) !== undefined
+                      ) {
+                        yield* Deferred.succeed(decision, "accept");
+                        return;
+                      }
+                      if (!wasShown) {
+                        // Not on screen before we updated `card.permissionRequest`:
+                        // `openCard` renders `next` directly.
                         return;
                       }
                       const turnId = yield* Deferred.await(shown);
-                      const withdrawn = card.requestId;
-                      const withdrawnPermissionRequest = card.permissionRequest;
-                      pendingApprovals.delete(withdrawn);
-                      card.updatedFromToolCall = true;
-                      card.permissionRequest = next;
                       yield* offerRuntimeEvent(
                         makeAcpRequestResolvedEvent({
                           stamp: yield* makeEventStamp(),
@@ -3929,7 +4000,15 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                 );
                 const resolvedOffered = offeredFor(resolvedMetadata);
                 const suppressSession = resolvedMetadata?.suppressSessionApproval === true;
+                const resolvedGitGuard = yield* evaluateAgentGitCommandPermission(
+                  card.permissionRequest,
+                );
+                const blockedByAgentGit =
+                  resolvedGitGuard === "declined" &&
+                  (resolved === "accept" || resolved === "acceptForSession");
                 if (
+                  !blockedByAgentGit &&
+                  resolvedGitGuard !== "uninspectable" &&
                   resolved === "acceptForSession" &&
                   clientSessionApprovalEligibleFor(resolvedMetadata) &&
                   ctx.activeInteractionMode !== "plan"
@@ -3944,8 +4023,11 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                     }
                   }
                 }
-                const effectiveDecision: ProviderApprovalDecision =
-                  suppressSession && resolved === "acceptForSession" ? "accept" : resolved;
+                const effectiveDecision: ProviderApprovalDecision = blockedByAgentGit
+                  ? "decline"
+                  : suppressSession && resolved === "acceptForSession"
+                    ? "accept"
+                    : resolved;
                 const selectedOptionId =
                   effectiveDecision === "cancel" ||
                   (suppressSession && offered.length > 0 && resolvedOffered.length === 0)
@@ -3976,7 +4058,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                     turnId,
                     requestId: RuntimeRequestId.make(card.requestId),
                     permissionRequest: card.permissionRequest,
-                    decision: resolved,
+                    decision: blockedByAgentGit ? "decline" : resolved,
                   }),
                 );
                 return effectiveDecision === "cancel"
