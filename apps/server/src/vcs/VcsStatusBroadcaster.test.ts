@@ -10,6 +10,8 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
+import * as Queue from "effect/Queue";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
@@ -924,4 +926,192 @@ describe("VcsStatusBroadcaster", () => {
       assert.isTrue(Option.isSome(yield* Deferred.poll(remoteInterrupted)));
     }).pipe(Effect.provide(testLayer));
   });
+
+  it.live("resyncs and re-attaches after a transient watcher error (overflow / EPERM)", () => {
+    const state = {
+      currentLocalStatus: baseLocalStatus,
+      currentRemoteStatus: baseRemoteStatus,
+      localStatusCalls: 0,
+      remoteStatusCalls: 0,
+      localInvalidationCalls: 0,
+      remoteInvalidationCalls: 0,
+    };
+
+    return Effect.gen(function* () {
+      const realFs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const repoDir = yield* realFs.makeTempDirectoryScoped({
+        prefix: "t3-vcs-status-watch-recover-",
+      });
+      const gitDir = path.join(repoDir, ".git");
+      yield* realFs.makeDirectory(gitDir);
+      yield* realFs.writeFileString(path.join(gitDir, "HEAD"), "ref: refs/heads/main\n");
+
+      const secondWatchEvents = yield* Queue.unbounded<FileSystem.WatchEvent>();
+      const secondWatchAttached = yield* Deferred.make<void>();
+      let gitDirWatchAttempts = 0;
+
+      const flakyFs = FileSystem.makeNoop({
+        ...realFs,
+        watch: (targetPath, options) => {
+          if (targetPath.toLowerCase() === gitDir.toLowerCase()) {
+            gitDirWatchAttempts += 1;
+            if (gitDirWatchAttempts === 1) {
+              return Stream.fail(
+                PlatformError.systemError({
+                  _tag: "PermissionDenied",
+                  module: "FileSystem",
+                  method: "watch",
+                  pathOrDescriptor: targetPath,
+                  description: "Simulated Windows ReadDirectoryChangesW EPERM / buffer overflow",
+                }),
+              );
+            }
+            return Stream.unwrap(
+              Deferred.succeed(secondWatchAttached, undefined).pipe(
+                Effect.ignore,
+                Effect.as(Stream.fromQueue(secondWatchEvents)),
+              ),
+            );
+          }
+          return realFs.watch(targetPath, options);
+        },
+      });
+
+      const testLayer = VcsStatusBroadcaster.layer.pipe(
+        Layer.provide(Layer.succeed(FileSystem.FileSystem, flakyFs)),
+        Layer.provideMerge(NodeServices.layer),
+        Layer.provide(
+          Layer.mock(GitWorkflowService.GitWorkflowService)({
+            localStatus: () =>
+              Effect.sync(() => {
+                state.localStatusCalls += 1;
+                return state.currentLocalStatus;
+              }),
+            remoteStatus: () =>
+              Effect.sync(() => {
+                state.remoteStatusCalls += 1;
+                return state.currentRemoteStatus;
+              }),
+            invalidateLocalStatus: () =>
+              Effect.sync(() => {
+                state.localInvalidationCalls += 1;
+              }),
+            invalidateRemoteStatus: () =>
+              Effect.sync(() => {
+                state.remoteInvalidationCalls += 1;
+              }),
+          }),
+        ),
+      );
+
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const broadcaster = yield* VcsStatusBroadcaster.VcsStatusBroadcaster;
+          const snapshotReady = yield* Deferred.make<void>();
+          yield* Stream.runForEach(
+            broadcaster.streamStatus(
+              { cwd: repoDir },
+              { automaticRemoteRefreshInterval: Effect.succeed(Duration.zero) },
+            ),
+            (event) =>
+              event._tag === "snapshot"
+                ? Deferred.succeed(snapshotReady, undefined).pipe(Effect.ignore)
+                : Effect.void,
+          ).pipe(Effect.forkScoped);
+
+          yield* Deferred.await(snapshotReady);
+          // Watcher error triggers a synthetic full resync and re-attaches.
+          yield* Deferred.await(secondWatchAttached);
+          const deadline = Date.now() + 5_000;
+          while (
+            (state.localStatusCalls < 2 || state.remoteStatusCalls < 1) &&
+            Date.now() < deadline
+          ) {
+            yield* Effect.sleep(Duration.millis(50));
+          }
+          assert.isAtLeast(state.localStatusCalls, 2);
+          assert.isAtLeast(state.remoteStatusCalls, 1);
+
+          // Events delivered on the re-attached watcher continue to refresh status.
+          const callsAfterResync = state.localStatusCalls;
+          yield* Queue.offer(secondWatchEvents, { _tag: "Update", path: "index" });
+          const deadline2 = Date.now() + 5_000;
+          while (state.localStatusCalls === callsAfterResync && Date.now() < deadline2) {
+            yield* Effect.sleep(Duration.millis(50));
+          }
+          assert.isAbove(state.localStatusCalls, callsAfterResync);
+        }),
+      ).pipe(Effect.provide(testLayer));
+    }).pipe(Effect.provide(NodeServices.layer));
+  });
+
+  it.live(
+    "detects updates inside deeply nested refs/heads subdirectories on Windows and macOS",
+    () => {
+      if (process.platform !== "win32" && process.platform !== "darwin") {
+        return Effect.void;
+      }
+      const state = {
+        currentLocalStatus: baseLocalStatus,
+        currentRemoteStatus: baseRemoteStatus,
+        localStatusCalls: 0,
+        remoteStatusCalls: 0,
+        localInvalidationCalls: 0,
+        remoteInvalidationCalls: 0,
+      };
+
+      return Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const repoDir = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-vcs-status-nested-ref-",
+        });
+        const nestedDir = path.join(repoDir, ".git", "refs", "heads", "team", "feat");
+        yield* fileSystem.makeDirectory(nestedDir, { recursive: true });
+        yield* fileSystem.writeFileString(
+          path.join(repoDir, ".git", "HEAD"),
+          "ref: refs/heads/team/feat/nested\n",
+        );
+        yield* fileSystem.writeFileString(path.join(nestedDir, "nested"), `${"0".repeat(40)}\n`);
+
+        const broadcaster = yield* VcsStatusBroadcaster.VcsStatusBroadcaster;
+        const snapshotReady = yield* Deferred.make<void>();
+        const localUpdated = yield* Deferred.make<void>();
+        yield* Stream.runForEach(
+          broadcaster.streamStatus(
+            { cwd: repoDir },
+            { automaticRemoteRefreshInterval: Effect.succeed(Duration.zero) },
+          ),
+          (event) => {
+            if (event._tag === "snapshot") {
+              return Deferred.succeed(snapshotReady, undefined).pipe(Effect.ignore);
+            }
+            if (event._tag === "localUpdated") {
+              return Deferred.succeed(localUpdated, undefined).pipe(Effect.ignore);
+            }
+            return Effect.void;
+          },
+        ).pipe(Effect.forkScoped);
+
+        yield* Deferred.await(snapshotReady);
+        state.currentLocalStatus = {
+          ...baseLocalStatus,
+          refName: "team/feat/nested-updated",
+        };
+
+        let attempt = 0;
+        const deadline = Date.now() + 8_000;
+        while (Option.isNone(yield* Deferred.poll(localUpdated)) && Date.now() < deadline) {
+          attempt += 1;
+          yield* fileSystem.writeFileString(
+            path.join(nestedDir, "nested"),
+            `${String(attempt).padStart(40, "0")}\n`,
+          );
+          yield* Effect.sleep(Duration.millis(400));
+        }
+        assert.isTrue(Option.isSome(yield* Deferred.poll(localUpdated)));
+      }).pipe(Effect.provide(makeTestLayer(state)));
+    },
+  );
 });

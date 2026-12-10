@@ -1,3 +1,4 @@
+import * as nodeOs from "node:os";
 import * as nodePath from "node:path";
 
 import { writeFileStringAtomically } from "../atomicWrite.ts";
@@ -891,6 +892,34 @@ const gitCommand = (
 
 const WINDOWS_NO_LAZY_FETCH: ReadonlyArray<string> =
   process.platform === "win32" ? ["--no-lazy-fetch"] : [];
+const MAX_IGNORED_TRACKED_CACHE = 16;
+const MAX_LATEST_GITIGNORE_CACHE = 32;
+const IGNORED_TRACKED_RACY_WINDOW_MS = 2_000;
+const GIT_CUSTOM_EXCLUDES_PATTERN = /\bexcludesfile\b|\[include(?:If)?\b/iu;
+
+const normalizeDirCacheKey = (dir: string): string => {
+  const slashes = dir.replaceAll("\\", "/");
+  const trimmed =
+    slashes.length > 1 && !/^[A-Za-z]:\/$/u.test(slashes) ? slashes.replace(/\/+$/u, "") : slashes;
+  return /^[A-Za-z]:\//u.test(trimmed)
+    ? `${trimmed[0]!.toLowerCase()}${trimmed.slice(1)}`
+    : trimmed;
+};
+
+const hasGitConfigOrIndexEnvOverrides = (): boolean =>
+  Boolean(
+    process.env.GIT_INDEX_FILE ||
+    process.env.GIT_CONFIG_GLOBAL ||
+    process.env.GIT_CONFIG_SYSTEM ||
+    process.env.GIT_CONFIG_PARAMETERS ||
+    process.env.GIT_CONFIG_COUNT ||
+    process.env.GIT_CONFIG_NOSYSTEM,
+  );
+
+interface CachedIgnoredTrackedEntry {
+  readonly fingerprint: string;
+  readonly paths: ReadonlyArray<string>;
+}
 
 export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
@@ -899,6 +928,115 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
   const serverSettings = yield* Effect.serviceOption(ServerSettingsService);
   const scratchIndexes = yield* makeScratchIndexes;
   const fastRefs = yield* makeGitFastRefs;
+  const latestGitignorePathsByDir = new Map<string, ReadonlyArray<string>>();
+  const ignoredTrackedCache = new Map<string, CachedIgnoredTrackedEntry>();
+
+  const rememberLatestGitignores = (
+    gitDirKey: string,
+    gitignorePaths: ReadonlyArray<string> | null,
+  ): void => {
+    if (gitignorePaths === null) {
+      latestGitignorePathsByDir.delete(gitDirKey);
+      return;
+    }
+    if (latestGitignorePathsByDir.has(gitDirKey)) {
+      latestGitignorePathsByDir.delete(gitDirKey);
+    } else if (latestGitignorePathsByDir.size >= MAX_LATEST_GITIGNORE_CACHE) {
+      const oldest = latestGitignorePathsByDir.keys().next().value;
+      if (oldest !== undefined) latestGitignorePathsByDir.delete(oldest);
+    }
+    latestGitignorePathsByDir.set(gitDirKey, gitignorePaths);
+  };
+
+  const rememberIgnoredTracked = (gitDirKey: string, entry: CachedIgnoredTrackedEntry): void => {
+    if (ignoredTrackedCache.has(gitDirKey)) {
+      ignoredTrackedCache.delete(gitDirKey);
+    } else if (ignoredTrackedCache.size >= MAX_IGNORED_TRACKED_CACHE) {
+      const oldest = ignoredTrackedCache.keys().next().value;
+      if (oldest !== undefined) ignoredTrackedCache.delete(oldest);
+    }
+    ignoredTrackedCache.set(gitDirKey, entry);
+  };
+
+  const statFingerprintToken = (
+    filePath: string,
+    required: boolean,
+    nowMs: number,
+  ): Effect.Effect<{ readonly token: string; readonly racy: boolean } | null> =>
+    fileSystem.stat(filePath).pipe(
+      Effect.map((info) => {
+        const mtimeMs = Option.map(info.mtime, (date) => date.getTime()).pipe(
+          Option.getOrElse(() => 0),
+        );
+        const ino = Option.getOrUndefined(info.ino);
+        return {
+          token: `p:${mtimeMs}:${info.size}:${ino ?? ""}`,
+          racy: nowMs - mtimeMs <= IGNORED_TRACKED_RACY_WINDOW_MS,
+        };
+      }),
+      Effect.catch((error) =>
+        Effect.succeed(
+          !required && error.reason._tag === "NotFound" ? { token: "m", racy: false } : null,
+        ),
+      ),
+    );
+
+  const computeIgnoredTrackedFingerprint = (
+    dirs: { readonly toplevel: string; readonly gitDir: string; readonly gitCommonDir: string },
+    gitignorePaths: ReadonlyArray<string>,
+  ) =>
+    Effect.gen(function* () {
+      const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+      const homeDir = nodeOs.homedir();
+      const xdgConfigHome =
+        process.env.XDG_CONFIG_HOME && process.env.XDG_CONFIG_HOME.trim().length > 0
+          ? process.env.XDG_CONFIG_HOME
+          : path.join(homeDir, ".config");
+      const targets: ReadonlyArray<{ readonly filePath: string; readonly required: boolean }> = [
+        { filePath: path.join(dirs.gitDir, "index"), required: true },
+        { filePath: path.join(dirs.gitCommonDir, "info", "exclude"), required: false },
+        { filePath: path.join(dirs.gitCommonDir, "config"), required: false },
+        { filePath: path.join(dirs.gitDir, "config.worktree"), required: false },
+        { filePath: path.join(homeDir, ".gitconfig"), required: false },
+        { filePath: path.join(xdgConfigHome, "git", "config"), required: false },
+        { filePath: path.join(xdgConfigHome, "git", "ignore"), required: false },
+        ...gitignorePaths.map((rel) => ({
+          filePath: path.join(dirs.toplevel, ...rel.split("/")),
+          required: true,
+        })),
+      ];
+      const stats = yield* Effect.forEach(
+        targets,
+        (target) => statFingerprintToken(target.filePath, target.required, nowMs),
+        { concurrency: "unbounded" },
+      );
+      if (stats.some((entry) => entry === null)) {
+        return null;
+      }
+      const tokens = stats.map((entry) => entry!.token);
+      const anyRacy = stats.some((entry) => entry!.racy);
+      return {
+        fingerprint: `${gitignorePaths.join("\0")}\x1f${tokens.join("|")}`,
+        anyRacy,
+        configPaths: [
+          path.join(dirs.gitCommonDir, "config"),
+          path.join(dirs.gitDir, "config.worktree"),
+          path.join(homeDir, ".gitconfig"),
+          path.join(xdgConfigHome, "git", "config"),
+        ] as const,
+      };
+    });
+
+  const hasCustomExcludesDirective = (configPaths: ReadonlyArray<string>): Effect.Effect<boolean> =>
+    Effect.forEach(
+      configPaths,
+      (configPath) =>
+        fileSystem.readFileString(configPath).pipe(
+          Effect.map((text) => GIT_CUSTOM_EXCLUDES_PATTERN.test(text)),
+          Effect.catch((error) => Effect.succeed(error.reason._tag !== "NotFound")),
+        ),
+      { concurrency: "unbounded" },
+    ).pipe(Effect.map((flags) => flags.some(Boolean)));
 
   const canUseBatchReader: Effect.Effect<boolean> = Option.match(serverSettings, {
     onNone: () => Effect.succeed(true),
@@ -981,6 +1119,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
       "GitVcsDriver.listWorkspaceFiles",
       cwd,
       [
+        ...WINDOWS_NO_LAZY_FETCH,
         ...WORKSPACE_GIT_HARDENED_CONFIG_ARGS,
         "ls-files",
         "--cached",
@@ -999,8 +1138,21 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
         result.exitCode === 0
           ? Effect.gen(function* () {
               const freshness = yield* nowFreshness();
+              const paths = splitNullSeparatedPaths(result.stdout, result.stdoutTruncated);
+              const dirs = yield* fastRefs.resolveGitDirsFast(cwd);
+              if (dirs !== null) {
+                const dirKey = normalizeDirCacheKey(dirs.gitDir);
+                if (result.stdoutTruncated) {
+                  rememberLatestGitignores(dirKey, null);
+                } else {
+                  const gitignorePaths = paths
+                    .filter((entry) => entry === ".gitignore" || entry.endsWith("/.gitignore"))
+                    .toSorted();
+                  rememberLatestGitignores(dirKey, gitignorePaths);
+                }
+              }
               return {
-                paths: splitNullSeparatedPaths(result.stdout, result.stdoutTruncated),
+                paths,
                 truncated: result.stdoutTruncated,
                 freshness,
               };
@@ -1020,41 +1172,73 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
   const listIgnoredTrackedPaths: NonNullable<
     VcsDriver.VcsDriverShape["listIgnoredTrackedPaths"]
   > = (cwd) =>
-    gitCommand(
-      vcsProcess,
-      "GitVcsDriver.listIgnoredTrackedPaths",
-      cwd,
-      [
-        ...WORKSPACE_GIT_HARDENED_CONFIG_ARGS,
-        "ls-files",
-        "--cached",
-        "--ignored",
-        "--exclude-standard",
-        "-z",
-      ],
-      {
-        allowNonZeroExit: true,
-        timeoutMs: 20_000,
-        maxOutputBytes: WORKSPACE_FILES_MAX_OUTPUT_BYTES,
-        appendTruncationMarker: true,
-      },
-    ).pipe(
-      Effect.flatMap((result) =>
-        result.exitCode === 0 && !result.stdoutTruncated
-          ? Effect.succeed(splitNullSeparatedPaths(result.stdout, false))
-          : Effect.fail(
-              new VcsProcessExitError({
-                operation: "GitVcsDriver.listIgnoredTrackedPaths",
-                command: "git ls-files --cached --ignored",
-                cwd,
-                exitCode: result.exitCode,
-                detail: result.stdoutTruncated
-                  ? "git ls-files --cached --ignored output truncated"
-                  : result.stderr.trim() || "git ls-files --cached --ignored failed",
-              }),
-            ),
-      ),
-    );
+    Effect.gen(function* () {
+      const dirs = hasGitConfigOrIndexEnvOverrides()
+        ? null
+        : yield* fastRefs.resolveGitDirsFast(cwd);
+      const dirKey = dirs !== null ? normalizeDirCacheKey(dirs.gitDir) : null;
+      if (dirs !== null && dirKey !== null) {
+        const cached = ignoredTrackedCache.get(dirKey);
+        const knownGitignores = latestGitignorePathsByDir.get(dirKey);
+        if (cached !== undefined && knownGitignores !== undefined) {
+          const check = yield* computeIgnoredTrackedFingerprint(dirs, knownGitignores);
+          if (check !== null && !check.anyRacy && check.fingerprint === cached.fingerprint) {
+            return cached.paths;
+          }
+        }
+      }
+
+      const result = yield* gitCommand(
+        vcsProcess,
+        "GitVcsDriver.listIgnoredTrackedPaths",
+        cwd,
+        [
+          ...WINDOWS_NO_LAZY_FETCH,
+          ...WORKSPACE_GIT_HARDENED_CONFIG_ARGS,
+          "ls-files",
+          "--cached",
+          "--ignored",
+          "--exclude-standard",
+          "-z",
+        ],
+        {
+          allowNonZeroExit: true,
+          timeoutMs: 20_000,
+          maxOutputBytes: WORKSPACE_FILES_MAX_OUTPUT_BYTES,
+          appendTruncationMarker: true,
+        },
+      );
+
+      if (result.exitCode !== 0 || result.stdoutTruncated) {
+        return yield* new VcsProcessExitError({
+          operation: "GitVcsDriver.listIgnoredTrackedPaths",
+          command: "git ls-files --cached --ignored",
+          cwd,
+          exitCode: result.exitCode,
+          detail: result.stdoutTruncated
+            ? "git ls-files --cached --ignored output truncated"
+            : result.stderr.trim() || "git ls-files --cached --ignored failed",
+        });
+      }
+
+      const ignoredPaths = splitNullSeparatedPaths(result.stdout, false);
+      if (dirs !== null && dirKey !== null) {
+        const latestGitignores = latestGitignorePathsByDir.get(dirKey);
+        const ignoresAGitignore = ignoredPaths.some(
+          (entry) => entry === ".gitignore" || entry.endsWith("/.gitignore"),
+        );
+        if (latestGitignores !== undefined && !ignoresAGitignore) {
+          const snapshot = yield* computeIgnoredTrackedFingerprint(dirs, latestGitignores);
+          if (snapshot !== null && !(yield* hasCustomExcludesDirective(snapshot.configPaths))) {
+            rememberIgnoredTracked(dirKey, {
+              fingerprint: snapshot.fingerprint,
+              paths: ignoredPaths,
+            });
+          }
+        }
+      }
+      return ignoredPaths;
+    });
 
   const listRemotes: VcsDriver.VcsDriverShape["listRemotes"] = Effect.fn("listRemotes")(
     function* (cwd) {

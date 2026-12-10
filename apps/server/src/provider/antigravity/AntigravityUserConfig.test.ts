@@ -212,6 +212,82 @@ describe("shareAntigravityUserConfigNow on Windows", () => {
 
     expect(await NodeFS.readFile(inProfile(setup.profileDir, "AGENTS.md"), "utf8")).toBe("agent's");
   });
+
+  it("splits and collapses Windows skill junctions cleanly, matching drive-letter case insensitively", async () => {
+    const setup = await makeSetup();
+    await setup.write("config/skills/alpha/SKILL.md", "---\nname: alpha\n---\n");
+    await setup.write("config/skills/beta/SKILL.md", "---\nname: beta\n---\n");
+
+    const flippedHome =
+      process.platform === "win32" && /^[A-Za-z]:/u.test(setup.userHome)
+        ? `${setup.userHome[0] === setup.userHome[0]!.toUpperCase() ? setup.userHome[0]!.toLowerCase() : setup.userHome[0]!.toUpperCase()}${setup.userHome.slice(1)}`
+        : setup.userHome;
+
+    expect(
+      await shareAntigravityUserConfigNow({
+        ...setup,
+        userHome: flippedHome,
+        platform: "win32",
+      }),
+    ).toEqual([]);
+    expect(
+      (await NodeFS.lstat(inProfile(setup.profileDir, "config/skills"))).isSymbolicLink(),
+    ).toBe(true);
+
+    // Disable one skill using canonical drive-letter casing: replaces junction with split folder.
+    const disableProblems = await setAntigravitySkillDisabled({
+      ...setup,
+      platform: "win32",
+      sharedDir: "config/skills",
+      entryName: "beta",
+      disabled: true,
+    });
+    expect(disableProblems).toEqual([]);
+    expect(await exists(inProfile(setup.profileDir, "config/skills/beta"))).toBe(false);
+    expect(
+      await NodeFS.readFile(inProfile(setup.profileDir, "config/skills/alpha/SKILL.md"), "utf8"),
+    ).toContain("name: alpha");
+
+    // Re-enable using flipped casing again: collapses cleanly back to a single junction.
+    const enableProblems = await setAntigravitySkillDisabled({
+      ...setup,
+      userHome: flippedHome,
+      platform: "win32",
+      sharedDir: "config/skills",
+      entryName: "beta",
+      disabled: false,
+    });
+    expect(enableProblems).toEqual([]);
+    expect(
+      (await NodeFS.lstat(inProfile(setup.profileDir, "config/skills"))).isSymbolicLink(),
+    ).toBe(true);
+
+    // Removing the source folder cleans up Threadlines' junction.
+    await NodeFS.rm(path.join(setup.gemini, "config/skills"), { recursive: true });
+    expect(await shareAntigravityUserConfigNow({ ...setup, platform: "win32" })).toEqual([]);
+    expect(await exists(inProfile(setup.profileDir, "config/skills"))).toBe(false);
+  });
+
+  it("never writes through a profile config folder that is a junction to ~/.gemini/config", async () => {
+    const setup = await makeSetup();
+    const realConfig = path.join(setup.gemini, "config");
+    await NodeFS.mkdir(path.join(realConfig, "skills"), { recursive: true });
+    await setup.write("config/GEMINI.md", "the user's own");
+    await NodeFS.symlink(
+      realConfig,
+      inProfile(setup.profileDir, "config"),
+      process.platform === "win32" ? "junction" : "dir",
+    );
+
+    const problems = await shareAntigravityUserConfigNow({ ...setup, platform: "win32" });
+    expect((await NodeFS.lstat(path.join(realConfig, "skills"))).isDirectory()).toBe(true);
+    expect(await NodeFS.readFile(path.join(realConfig, "GEMINI.md"), "utf8")).toBe(
+      "the user's own",
+    );
+    expect(problems.map((problem) => path.relative(setup.profileDir, problem.path))).toEqual(
+      expect.arrayContaining([path.join("config", "skills"), path.join("config", "GEMINI.md")]),
+    );
+  });
 });
 
 describe("shareAntigravityUserConfigNow keeps to the profile and the allowlist", () => {

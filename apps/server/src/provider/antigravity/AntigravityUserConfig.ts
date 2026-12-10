@@ -189,6 +189,34 @@ async function readRecord(profileDir: string): Promise<SharedConfigRecord> {
   }
 }
 
+const WINDOWS_TRANSIENT_FS_ERROR_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
+const WINDOWS_TRANSIENT_RETRY_DELAYS_MS = [15, 30, 60, 120] as const;
+
+async function retryOnWindowsTransientError<T>(
+  operation: () => Promise<T>,
+  platform: NodeJS.Platform = process.platform,
+): Promise<T> {
+  if (platform !== "win32") {
+    return operation();
+  }
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await operation();
+    } catch (error) {
+      const code = codeOf(error);
+      const delayMs = WINDOWS_TRANSIENT_RETRY_DELAYS_MS[attempt];
+      if (
+        delayMs === undefined ||
+        code === undefined ||
+        !WINDOWS_TRANSIENT_FS_ERROR_CODES.has(code)
+      ) {
+        throw error;
+      }
+      await new Promise((done) => setTimeout(done, delayMs));
+    }
+  }
+}
+
 async function writeRecord(profileDir: string, record: SharedConfigRecord): Promise<void> {
   const payload = JSON.stringify(record);
   if (Buffer.byteLength(payload, "utf8") > MAX_RECORD_BYTES) {
@@ -197,7 +225,12 @@ async function writeRecord(profileDir: string, record: SharedConfigRecord): Prom
   const target = antigravitySharedConfigRecordPath(profileDir);
   const temp = `${target}.${randomBytes(4).toString("hex")}.tmp`;
   await fs.writeFile(temp, payload, { mode: 0o600, flag: "wx" });
-  await fs.rename(temp, target);
+  try {
+    await retryOnWindowsTransientError(() => fs.rename(temp, target));
+  } catch (error) {
+    await fs.rm(temp, { force: true }).catch(() => undefined);
+    throw error;
+  }
 }
 
 /** Reads per-shared-dir disabled skill folder names stored beside an Antigravity profile. */
@@ -245,8 +278,14 @@ export const antigravityUserGeminiDir = (userHome: string) => join(userHome, ".g
 
 type EntryKind = "dir" | "file";
 
-const isInside = (root: string, path: string) => {
-  const rel = relative(root, path);
+const normalizeComparePath = (value: string, platform: NodeJS.Platform): string =>
+  platform === "win32" ? resolve(value).toLowerCase() : resolve(value);
+
+const samePath = (left: string, right: string, platform: NodeJS.Platform): boolean =>
+  normalizeComparePath(left, platform) === normalizeComparePath(right, platform);
+
+const isInside = (root: string, path: string, platform: NodeJS.Platform) => {
+  const rel = relative(normalizeComparePath(root, platform), normalizeComparePath(path, platform));
   return rel === "" || (!isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${sep}`));
 };
 
@@ -259,6 +298,7 @@ interface SourceRules {
   readonly realGemini: string | undefined;
   /** Folders a source may never lead into: Threadlines' data and the profile. */
   readonly forbidden: ReadonlyArray<string>;
+  readonly platform: NodeJS.Platform;
 }
 
 /**
@@ -274,11 +314,11 @@ async function sourceAllowed(source: string, kind: EntryKind, rules: SourceRules
   const stat = await fs.stat(real).catch(() => undefined);
   if (kind === "dir" ? !stat?.isDirectory() : !stat?.isFile()) return false;
   if (KEEP_OUT_NAMES.has(basename(real).toLowerCase())) return false;
-  if (rules.forbidden.some((root) => isInside(root, real))) return false;
+  if (rules.forbidden.some((root) => isInside(root, real, rules.platform))) return false;
   const { realGemini } = rules;
-  if (realGemini !== undefined && isInside(realGemini, real)) {
+  if (realGemini !== undefined && isInside(realGemini, real, rules.platform)) {
     return [...ANTIGRAVITY_SHARED_DIRS, ...ANTIGRAVITY_SHARED_FILES].some((rel) =>
-      isInside(join(realGemini, ...rel.split("/")), real),
+      isInside(join(realGemini, ...rel.split("/")), real, rules.platform),
     );
   }
   return true;
@@ -295,6 +335,7 @@ async function realParentInProfile(input: {
   readonly realProfile: string;
   readonly rel: string;
   readonly create: boolean;
+  readonly platform: NodeJS.Platform;
 }): Promise<boolean> {
   const parts = input.rel.split("/").slice(0, -1);
   let dir = input.profileDir;
@@ -311,7 +352,10 @@ async function realParentInProfile(input: {
     }
     if (!stat.isDirectory()) return false;
   }
-  return (await realpathOf(dir)) === join(input.realProfile, ...parts);
+  const realDir = await realpathOf(dir);
+  return (
+    realDir !== undefined && samePath(realDir, join(input.realProfile, ...parts), input.platform)
+  );
 }
 
 /** Where an existing link points, as an absolute path; Windows' `\\?\` prefix dropped. */
@@ -322,21 +366,43 @@ const linkTarget = async (link: string) => {
 
 const asidePath = (path: string) => `${path}.threadlines-${randomBytes(4).toString("hex")}`;
 
+async function unlinkOrRemoveJunction(target: string, platform: NodeJS.Platform): Promise<void> {
+  try {
+    await retryOnWindowsTransientError(() => fs.unlink(target), platform);
+  } catch (error) {
+    const code = codeOf(error);
+    if (platform === "win32" && (code === "EPERM" || code === "EISDIR")) {
+      await retryOnWindowsTransientError(() => fs.rmdir(target), platform);
+      return;
+    }
+    throw error;
+  }
+}
+
 /**
  * Puts back something moved aside that turned out not to be Threadlines',
  * without replacing whatever took its place meanwhile. If its name is taken
  * it stays under the aside name, and that is reported.
  */
-async function putBack(aside: string, path: string): Promise<void> {
+async function putBack(aside: string, path: string, platform: NodeJS.Platform): Promise<void> {
   const stat = await fs.lstat(aside);
   if (stat.isSymbolicLink()) {
-    await fs.symlink(await fs.readlink(aside), path);
-    await fs.unlink(aside);
+    const rawTarget = await fs.readlink(aside);
+    const resolvedTarget = resolve(dirname(aside), rawTarget.replace(/^\\\\\?\\/u, ""));
+    const targetStat = await fs.stat(resolvedTarget).catch(() => undefined);
+    const useJunction =
+      platform === "win32" && (targetStat === undefined || targetStat.isDirectory());
+    await fs.symlink(
+      useJunction ? resolvedTarget : rawTarget,
+      path,
+      useJunction ? "junction" : undefined,
+    );
+    await unlinkOrRemoveJunction(aside, platform);
   } else if (stat.isDirectory()) {
-    await fs.rename(aside, path);
+    await retryOnWindowsTransientError(() => fs.rename(aside, path), platform);
   } else {
     await fs.link(aside, path);
-    await fs.unlink(aside);
+    await retryOnWindowsTransientError(() => fs.unlink(aside), platform);
   }
 }
 
@@ -348,19 +414,20 @@ async function putBack(aside: string, path: string): Promise<void> {
 async function removeIfOurs(
   path: string,
   isOurs: (aside: string) => Promise<boolean>,
+  platform: NodeJS.Platform,
 ): Promise<boolean> {
   const aside = asidePath(path);
   try {
-    await fs.rename(path, aside);
+    await retryOnWindowsTransientError(() => fs.rename(path, aside), platform);
   } catch (error) {
     if (codeOf(error) === "ENOENT") return true;
     throw error;
   }
   if (await isOurs(aside)) {
-    await fs.unlink(aside);
+    await unlinkOrRemoveJunction(aside, platform);
     return true;
   }
-  await putBack(aside, path).catch((error: unknown) => {
+  await putBack(aside, path, platform).catch((error: unknown) => {
     throw new Error(`Left ${aside} beside ${path}: ${String(error)}`, { cause: error });
   });
   return false;
@@ -382,21 +449,28 @@ interface EntryContext {
 
 /** Links one shared folder or file; updates the record with what is Threadlines'. */
 async function shareByLink(entry: EntryContext): Promise<void> {
-  const { path, source, record, rel } = entry;
+  const { path, source, record, rel, platform } = entry;
   const recorded = record.links[rel];
   const stat = await fs.lstat(path).catch(() => undefined);
   if (stat?.isSymbolicLink()) {
     const current = await linkTarget(path);
-    if (current === source && entry.allowed) return;
+    if (samePath(current, source, platform) && entry.allowed) return;
     // A link Threadlines didn't make is used as it is, and never removed.
-    if (recorded === undefined || current !== recorded) {
+    if (recorded === undefined || !samePath(current, recorded, platform)) {
       delete record.links[rel];
       return;
     }
-    const removed = await removeIfOurs(path, async (aside) => {
-      const asideStat = await fs.lstat(aside).catch(() => undefined);
-      return asideStat?.isSymbolicLink() === true && (await linkTarget(aside)) === recorded;
-    });
+    const removed = await removeIfOurs(
+      path,
+      async (aside) => {
+        const asideStat = await fs.lstat(aside).catch(() => undefined);
+        return (
+          asideStat?.isSymbolicLink() === true &&
+          samePath(await linkTarget(aside), recorded, platform)
+        );
+      },
+      platform,
+    );
     if (!removed) {
       delete record.links[rel];
       return;
@@ -427,7 +501,12 @@ async function shareByLink(entry: EntryContext): Promise<void> {
     // Fails on an existing entry instead of replacing it.
     await fs.symlink(source, path, type);
   } catch (error) {
-    if (codeOf(error) === "EEXIST" && (await linkTarget(path).catch(() => undefined)) === source) {
+    const existingTarget = await linkTarget(path).catch(() => undefined);
+    if (
+      codeOf(error) === "EEXIST" &&
+      existingTarget !== undefined &&
+      samePath(existingTarget, source, platform)
+    ) {
       return;
     }
     delete record.links[rel];
@@ -463,7 +542,7 @@ async function shareByCopy(entry: EntryContext): Promise<void> {
     ? await readRegularFile(entry.source, { maxBytes: MAX_COPY_BYTES, followLink: true })
     : undefined;
   if (source === undefined) {
-    if (stat) await removeIfOurs(path, isOurs);
+    if (stat) await removeIfOurs(path, isOurs, entry.platform);
     delete record.copies[rel];
     return;
   }
@@ -478,7 +557,7 @@ async function shareByCopy(entry: EntryContext): Promise<void> {
   const temp = asidePath(path);
   await fs.writeFile(temp, source, { mode: 0o600, flag: "wx" });
   try {
-    if (stat && !(await removeIfOurs(path, isOurs))) {
+    if (stat && !(await removeIfOurs(path, isOurs, entry.platform))) {
       delete record.copies[rel];
       return;
     }
@@ -580,6 +659,7 @@ async function reconcileSplitSkillChildren(input: {
         profileDir: input.profileDir,
         realProfile: input.realProfile,
         rel: childRel,
+        platform: input.platform,
       };
       try {
         if (!(await realParentInProfile({ ...childParent, create: false }))) {
@@ -616,6 +696,7 @@ async function reconcileSplitSkillChildren(input: {
       profileDir: input.profileDir,
       realProfile: input.realProfile,
       rel: staleRel,
+      platform: input.platform,
     };
     try {
       if (!(await realParentInProfile({ ...childParent, create: false }))) continue;
@@ -645,6 +726,7 @@ async function tryCollapseSplitSkillDir(input: {
   readonly rel: AntigravitySkillDir;
   readonly path: string;
   readonly record: SharedConfigRecord;
+  readonly platform: NodeJS.Platform;
 }): Promise<boolean> {
   const prefix = childLinkPrefix(input.rel);
   const stat = await fs.lstat(input.path).catch(() => undefined);
@@ -677,15 +759,22 @@ async function tryCollapseSplitSkillDir(input: {
     const childStat = await fs.lstat(childPath).catch(() => undefined);
     if (!childStat?.isSymbolicLink()) return false;
     const current = await linkTarget(childPath).catch(() => undefined);
-    if (current !== recorded) return false;
+    if (current === undefined || !samePath(current, recorded, input.platform)) return false;
     ownedChildren.push({ rel: childRel, path: childPath, target: recorded });
   }
 
   for (const child of ownedChildren) {
-    const removed = await removeIfOurs(child.path, async (aside) => {
-      const asideStat = await fs.lstat(aside).catch(() => undefined);
-      return asideStat?.isSymbolicLink() === true && (await linkTarget(aside)) === child.target;
-    });
+    const removed = await removeIfOurs(
+      child.path,
+      async (aside) => {
+        const asideStat = await fs.lstat(aside).catch(() => undefined);
+        return (
+          asideStat?.isSymbolicLink() === true &&
+          samePath(await linkTarget(aside), child.target, input.platform)
+        );
+      },
+      input.platform,
+    );
     if (!removed) return false;
     delete input.record.links[child.rel];
   }
@@ -723,6 +812,7 @@ async function shareSkillDir(input: {
         rel,
         path: entry.path,
         record: entry.record,
+        platform: entry.platform,
       });
       if (!collapsed) {
         // An agent-owned entry lives inside the split folder: keep split mode and ensure every
@@ -764,7 +854,12 @@ async function shareSkillDir(input: {
       problems: input.problems,
     });
     if (isSplit) {
-      await tryCollapseSplitSkillDir({ rel, path: entry.path, record: entry.record });
+      await tryCollapseSplitSkillDir({
+        rel,
+        path: entry.path,
+        record: entry.record,
+        platform: entry.platform,
+      });
     } else {
       await shareByLink(entry);
     }
@@ -784,17 +879,28 @@ async function shareSkillDir(input: {
   if (stat?.isSymbolicLink()) {
     const recorded = entry.record.links[rel];
     const current = await linkTarget(entry.path).catch(() => undefined);
-    if (recorded === undefined || current !== recorded) {
+    if (
+      recorded === undefined ||
+      current === undefined ||
+      !samePath(current, recorded, entry.platform)
+    ) {
       input.problems.push({
         path: entry.path,
         error: "A foreign symlink occupies this skills folder; left alone.",
       });
       return;
     }
-    const removed = await removeIfOurs(entry.path, async (aside) => {
-      const asideStat = await fs.lstat(aside).catch(() => undefined);
-      return asideStat?.isSymbolicLink() === true && (await linkTarget(aside)) === recorded;
-    });
+    const removed = await removeIfOurs(
+      entry.path,
+      async (aside) => {
+        const asideStat = await fs.lstat(aside).catch(() => undefined);
+        return (
+          asideStat?.isSymbolicLink() === true &&
+          samePath(await linkTarget(aside), recorded, entry.platform)
+        );
+      },
+      entry.platform,
+    );
     if (!removed) {
       input.problems.push({
         path: entry.path,
@@ -850,6 +956,7 @@ async function shareOnce(
   const rules: SourceRules = {
     realGemini,
     forbidden: [realProfile, ...(threadlinesDir ? [threadlinesDir] : [])],
+    platform: input.platform,
   };
   const disabledSkills: Record<string, Array<string>> = {};
   for (const [rel, entries] of Object.entries(before.disabledSkills ?? {})) {
@@ -886,7 +993,12 @@ async function shareOnce(
   for (const { rel, kind } of entries) {
     const path = join(input.profileDir, ...rel.split("/"));
     const source = join(userGemini, ...rel.split("/"));
-    const parent = { profileDir: input.profileDir, realProfile, rel };
+    const parent = {
+      profileDir: input.profileDir,
+      realProfile,
+      rel,
+      platform: input.platform,
+    };
     try {
       // Probe parent containment and source safety in parallel right before
       // mutating this entry so each entry checks live filesystem state.
@@ -943,7 +1055,7 @@ function enqueueProfileShare(
   profileDir: string,
   task: () => Promise<ReadonlyArray<{ readonly path: string; readonly error: string }>>,
 ): Promise<ReadonlyArray<{ readonly path: string; readonly error: string }>> {
-  const key = resolve(profileDir);
+  const key = normalizeComparePath(profileDir, process.platform);
   const previous = running.get(key) ?? Promise.resolve();
   const waited = Promise.race([
     previous.catch(() => undefined),
