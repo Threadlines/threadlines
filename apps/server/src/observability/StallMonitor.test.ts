@@ -178,5 +178,11 @@ describe("parseTopProcesses", () => {
     ]);
     // A process can name itself with a relative path.
     expect(parseTopProcesses(" 91.0 ./private/tool\n")).toEqual(["tool 91.0%"]);
+    // Windows PowerShell CPU delta probe emits CRLF lines with InvariantCulture decimals.
+    expect(parseTopProcesses("51.4 rustc\r\n14.7 MsMpEng\r\n7.3 explorer\r\n")).toEqual([
+      "rustc 51.4%",
+      "MsMpEng 14.7%",
+      "explorer 7.3%",
+    ]);
   });
 });

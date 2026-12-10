@@ -195,3 +195,49 @@ it.live("queries waiting for the connection all get through", () =>
     }
   }).pipe(Effect.provide(SqliteClient.layerMemory())),
 );
+
+it.effect(
+  "invokes onWrite for mutating queries including INSERT RETURNING and preserves SafeIntegers across cached prepared statements",
+  () => {
+    let writeCount = 0;
+    return Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`CREATE TABLE counters(id INTEGER PRIMARY KEY, big INTEGER NOT NULL)`;
+      const writesAfterCreate = writeCount;
+      assert.isAtLeast(writesAfterCreate, 1);
+
+      const inserted = yield* sql<{ readonly id: number }>`
+        INSERT INTO counters(big) VALUES (${9_007_199_254_740_991}) RETURNING id
+      `;
+      assert.equal(inserted[0]?.id, 1);
+      assert.equal(writeCount, writesAfterCreate + 1);
+
+      // Plain SELECTs must not trigger onWrite and must honor SafeIntegers toggles on the same cached statement.
+      const normalRows = yield* sql<{ readonly big: unknown }>`
+        SELECT big FROM counters WHERE id = ${1}
+      `;
+      assert.equal(typeof normalRows[0]?.big, "number");
+      assert.equal(writeCount, writesAfterCreate + 1);
+
+      const safeRows = yield* sql<{ readonly big: unknown }>`
+        SELECT big FROM counters WHERE id = ${1}
+      `.pipe(Effect.provideService(SqlClient.SafeIntegers, true));
+      assert.equal(typeof safeRows[0]?.big, "bigint");
+      assert.equal(safeRows[0]?.big, 9_007_199_254_740_991n);
+
+      const backToNormal = yield* sql<{ readonly big: unknown }>`
+        SELECT big FROM counters WHERE id = ${1}
+      `;
+      assert.equal(typeof backToNormal[0]?.big, "number");
+      assert.equal(writeCount, writesAfterCreate + 1);
+    }).pipe(
+      Effect.provide(
+        SqliteClient.layerMemory({
+          onWrite: () => {
+            writeCount += 1;
+          },
+        }),
+      ),
+    );
+  },
+);
