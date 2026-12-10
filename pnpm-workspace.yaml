@@ -62,6 +62,8 @@ overrides:
   "@xmldom/xmldom@0.8": 0.8.15
   brace-expansion: 5.0.12
   cross-spawn@7: 7.1.2
+  # Move svgo and css-select off vulnerable css-what 7 (CVE-2026-141399, CVE-2026-141400, CVE-2026-141401; fixed in 8.1.0).
+  css-what@7: ^8.1.0
   effect: "catalog:"
   fast-uri: 3.1.9
   # Keep glob 14 on a release that fixes CVE-2026-144291 / GHSA-c6wh-w8c3-cv3g (fixed in 14.0.6).
