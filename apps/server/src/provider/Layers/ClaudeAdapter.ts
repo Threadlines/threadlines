@@ -232,7 +232,11 @@ import {
   makeClaudeMcpAppState,
   type ClaudeMcpAppState,
 } from "../Drivers/ClaudeMcpApps.ts";
-import { claudeSdkExecutable, makeClaudeEnvironment } from "../Drivers/ClaudeHome.ts";
+import {
+  claudeSdkExecutable,
+  makeClaudeEnvironment,
+  resolveClaudeForegroundBashMaxTimeoutMs,
+} from "../Drivers/ClaudeHome.ts";
 import { mcpElicitationPrompt, mcpElicitationResponse } from "../mcpElicitation.ts";
 import {
   ensureClaudeSessionTranscript,
@@ -794,6 +798,14 @@ interface ClaudeSessionContext {
    *  `task_started` names the tool that launched it but not what it runs, so
    *  the command has to be remembered from the tool call itself. Bounded FIFO. */
   readonly bashCommandsByToolUseId: Map<string, string>;
+  /** Foreground Bash/PowerShell calls (`run_in_background !== true`) tracked by
+   *  tool_use_id with their runtime budget (`limitMs`). The countdown starts
+   *  when `task_started` arrives (after any approval wait) so permission waits
+   *  never eat into command runtime, and stops a hung or auto-backgrounded
+   *  foreground task instead of letting it inherit the 24-day ceiling. */
+  readonly foregroundBashToolUseIds: Map<string, { readonly limitMs: number }>;
+  /** Active deadline fibers for foreground-originated `local_bash` tasks, keyed by task_id. */
+  readonly foregroundBashDeadlineFibers: Map<string, Fiber.Fiber<void, never>>;
   /** Background `codex exec` runs promoted to subagent rows, keyed by task id. */
   readonly codexExecRuns: Map<string, CodexExecRun>;
   /** Rollout files already attributed to a run in this session, so two
@@ -4844,6 +4856,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const serverConfig = yield* ServerConfig;
+  const foregroundBashMaxTimeoutMs = resolveClaudeForegroundBashMaxTimeoutMs(options?.environment);
   const claudeEnvironment = yield* makeClaudeEnvironment(claudeSettings, options?.environment).pipe(
     Effect.provideService(Path.Path, path),
   );
@@ -6350,6 +6363,83 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     });
   });
 
+  const clearForegroundBashDeadline = Effect.fn("clearForegroundBashDeadline")(function* (
+    context: ClaudeSessionContext,
+    taskId: string,
+    toolUseId?: string,
+  ) {
+    const fiber = context.foregroundBashDeadlineFibers.get(taskId);
+    if (fiber !== undefined) {
+      context.foregroundBashDeadlineFibers.delete(taskId);
+      yield* Fiber.interrupt(fiber);
+    }
+    if (toolUseId !== undefined) {
+      context.foregroundBashToolUseIds.delete(toolUseId);
+    }
+  });
+
+  const scheduleForegroundBashDeadline = Effect.fn("scheduleForegroundBashDeadline")(function* (
+    context: ClaudeSessionContext,
+    taskId: string,
+    toolUseId: string,
+  ) {
+    if (
+      context.stopped ||
+      context.unawaitedBackgroundTaskIds.has(taskId) ||
+      context.foregroundBashDeadlineFibers.has(taskId)
+    ) {
+      return;
+    }
+    const record = context.foregroundBashToolUseIds.get(toolUseId);
+    if (record === undefined) {
+      return;
+    }
+    const fiber = yield* Effect.sleep(Duration.millis(record.limitMs)).pipe(
+      Effect.andThen(
+        Effect.gen(function* () {
+          context.foregroundBashDeadlineFibers.delete(taskId);
+          if (context.stopped || context.unawaitedBackgroundTaskIds.has(taskId)) {
+            context.foregroundBashToolUseIds.delete(toolUseId);
+            return;
+          }
+          const snapshot = context.tasks.get(taskId);
+          if (
+            snapshot !== undefined &&
+            completedTaskStatusFromClaudeStatus(snapshot.status) !== undefined
+          ) {
+            context.foregroundBashToolUseIds.delete(toolUseId);
+            return;
+          }
+          const stopTask = context.query.stopTask;
+          if (stopTask === undefined) {
+            context.foregroundBashToolUseIds.delete(toolUseId);
+            return;
+          }
+          const stopped = yield* Effect.tryPromise(() => stopTask.call(context.query, taskId)).pipe(
+            Effect.as(true),
+            Effect.orElseSucceed(() => false),
+          );
+          const minutes = Math.max(1, Math.round(foregroundBashMaxTimeoutMs / 60_000));
+          if (stopped) {
+            context.foregroundBashToolUseIds.delete(toolUseId);
+            yield* emitRuntimeWarning(
+              context,
+              `Stopped foreground shell command after exceeding the ${minutes}-minute foreground timeout. Use run_in_background: true for long-running processes.`,
+            );
+          } else {
+            yield* emitRuntimeWarning(
+              context,
+              `Foreground shell command exceeded the ${minutes}-minute foreground timeout, and stopping it failed. Cancel the turn or stop it from running tasks.`,
+            );
+          }
+        }),
+      ),
+      Effect.ignore,
+      Effect.forkIn(adapterScope),
+    );
+    context.foregroundBashDeadlineFibers.set(taskId, fiber);
+  });
+
   const emitTaskStartedOnce = Effect.fn("emitTaskStartedOnce")(function* (
     context: ClaudeSessionContext,
     task: {
@@ -6458,6 +6548,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     if (completedTaskStatusFromClaudeStatus(previous?.status) !== undefined) {
       return false;
     }
+    yield* clearForegroundBashDeadline(context, task.taskId, task.toolUseId ?? previous?.toolUseId);
 
     context.tasks.set(task.taskId, {
       ...previous,
@@ -8166,6 +8257,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     if (!isClaudeCommandTaskType(task.taskType) || context.codexExecRuns.has(taskId)) {
       return { kind: "not-a-command" } satisfies MarkLongRunningOutcome;
     }
+    yield* clearForegroundBashDeadline(context, taskId, context.tasks.get(taskId)?.toolUseId);
     if (!context.unawaitedBackgroundTaskIds.has(taskId)) {
       context.unawaitedBackgroundTaskIds.add(taskId);
       yield* publishBackgroundTasks(context);
@@ -8440,6 +8532,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             ...(isBackgrounded !== undefined ? { isBackgrounded } : {}),
           });
         }
+        if (taskType === "local_bash" && toolUseId !== undefined) {
+          yield* scheduleForegroundBashDeadline(context, message.task_id, toolUseId);
+        }
         if (taskType === "local_workflow") {
           const workflowName = nonEmptyString(
             (message as typeof message & { readonly workflow_name?: unknown }).workflow_name,
@@ -8577,6 +8672,13 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         // backgrounding it): the roster row should say so from now on. A
         // shell command the harness moved to the background reports the same
         // flag and has no row to update.
+        if (
+          patch.is_backgrounded === true &&
+          previous?.taskType === "local_bash" &&
+          previous.toolUseId !== undefined
+        ) {
+          yield* scheduleForegroundBashDeadline(context, message.task_id, previous.toolUseId);
+        }
         if (
           patch.is_backgrounded === true &&
           previous?.toolUseId &&
@@ -9271,6 +9373,11 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     if (context.stopped) return;
 
     context.stopped = true;
+    for (const fiber of context.foregroundBashDeadlineFibers.values()) {
+      yield* Fiber.interrupt(fiber);
+    }
+    context.foregroundBashDeadlineFibers.clear();
+    context.foregroundBashToolUseIds.clear();
     // First, so nothing this runtime left running can use its tools again.
     if (context.mcpCredentialGeneration !== undefined) {
       yield* mcpSessionRegistry.revoke(context.session.threadId, context.mcpCredentialGeneration);
@@ -9892,6 +9999,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           const record = hookInput as {
             readonly tool_name?: unknown;
             readonly tool_input?: unknown;
+            readonly tool_use_id?: unknown;
           };
           const toolInput =
             record.tool_input &&
@@ -9903,6 +10011,15 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           if (command === undefined || command.trim().length === 0) {
             return Promise.resolve({});
           }
+          const isBackground = toolInput?.run_in_background === true;
+          const requestedTimeout =
+            typeof toolInput?.timeout === "number" && Number.isFinite(toolInput.timeout)
+              ? toolInput.timeout
+              : undefined;
+          const toolUseId =
+            typeof record.tool_use_id === "string" && record.tool_use_id.length > 0
+              ? record.tool_use_id
+              : undefined;
           const dialect = record.tool_name === "PowerShell" ? "powershell" : "posix";
           return runPromise(
             Effect.gen(function* () {
@@ -9925,6 +10042,31 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                 });
                 if (!deviceVerdict.allowed) {
                   return deviceVerdict.reason;
+                }
+              }
+              if (
+                !isBackground &&
+                requestedTimeout !== undefined &&
+                requestedTimeout > foregroundBashMaxTimeoutMs
+              ) {
+                return `Foreground shell timeout (${Math.round(requestedTimeout)}ms) exceeds the ${Math.max(1, Math.round(foregroundBashMaxTimeoutMs / 60_000))}-minute foreground limit (${foregroundBashMaxTimeoutMs}ms). Pass timeout <= ${foregroundBashMaxTimeoutMs} or set run_in_background: true for long-running commands.`;
+              }
+              if (!isBackground && toolUseId !== undefined) {
+                const context = yield* Ref.get(contextRef);
+                if (context && !context.stopped) {
+                  if (context.foregroundBashToolUseIds.size >= 128) {
+                    const oldest = context.foregroundBashToolUseIds.keys().next().value;
+                    if (oldest !== undefined) {
+                      context.foregroundBashToolUseIds.delete(oldest);
+                    }
+                  }
+                  const effectiveLimitMs =
+                    requestedTimeout !== undefined && requestedTimeout > 0
+                      ? Math.min(requestedTimeout, foregroundBashMaxTimeoutMs)
+                      : foregroundBashMaxTimeoutMs;
+                  context.foregroundBashToolUseIds.set(toolUseId, {
+                    limitMs: effectiveLimitMs,
+                  });
                 }
               }
               return undefined;
@@ -10980,6 +11122,8 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         mcpApps: makeClaudeMcpAppState(),
         pendingTurnTrigger: undefined,
         bashCommandsByToolUseId: new Map(),
+        foregroundBashToolUseIds: new Map(),
+        foregroundBashDeadlineFibers: new Map(),
         codexExecRuns: new Map(),
         claimedCodexExecRolloutPaths: new Set(),
         startedTaskIds: new Set(),

@@ -12,7 +12,13 @@ import {
 } from "./shellCommandSafety.ts";
 import { stripAiCoAuthorTrailers } from "./sourceControl.ts";
 
-export type AgentGitActionKind = "commits" | "push" | "pullRequests" | "forcePush" | "aiTrailers";
+export type AgentGitActionKind =
+  | "commits"
+  | "push"
+  | "pullRequests"
+  | "forcePush"
+  | "aiTrailers"
+  | "stdinCommit";
 
 export interface AgentGitRulesConfig {
   readonly blockCommitsIn: ReadonlyArray<AgentGitScope>;
@@ -353,6 +359,11 @@ function parseGitSubcommand(
 }
 
 const GIT_COMMIT_SHORT_VALUE_FLAGS = new Set(["m", "F", "C", "c", "t", "U"]);
+const STDIN_MESSAGE_FILE_TARGETS = new Set(["-", "/dev/stdin", "/dev/fd/0", "/proc/self/fd/0"]);
+
+function isStdinMessageFileTarget(value: string | undefined): boolean {
+  return value !== undefined && STDIN_MESSAGE_FILE_TARGETS.has(value.trim());
+}
 
 function normalizeGitTrailerValue(value: string): string {
   return value.replace(/^(\s*co-authored-by)\s*=/i, "$1: ");
@@ -361,8 +372,13 @@ function normalizeGitTrailerValue(value: string): string {
 function inspectGitCommit(
   rest: ReadonlyArray<string>,
   command: ExtractedShellCommand,
-): { readonly isCommit: boolean; readonly hasAiTrailer: boolean } {
+): {
+  readonly isCommit: boolean;
+  readonly hasAiTrailer: boolean;
+  readonly brokenStdinCommit: boolean;
+} {
   let dryRun = false;
+  let readsMessageFromStdin = false;
   const messagePayloads: string[] = [];
 
   for (let index = 0; index < rest.length; index += 1) {
@@ -370,16 +386,28 @@ function inspectGitCommit(
     if (arg === "--") {
       break;
     }
+    if (arg === "-h" || arg === "--help") {
+      return { isCommit: false, hasAiTrailer: false, brokenStdinCommit: false };
+    }
     if (GIT_COMMIT_VALUE_OPTIONS.has(arg)) {
       const value = rest[index + 1];
       if (value !== undefined && GIT_COMMIT_MESSAGE_VALUE_OPTIONS.has(arg)) {
         messagePayloads.push(arg === "--trailer" ? normalizeGitTrailerValue(value) : value);
+      }
+      if ((arg === "-F" || arg === "--file") && isStdinMessageFileTarget(value)) {
+        readsMessageFromStdin = true;
       }
       index += 1;
       continue;
     }
     if (arg.startsWith("--message=")) {
       messagePayloads.push(arg.slice("--message=".length));
+      continue;
+    }
+    if (arg.startsWith("--file=")) {
+      if (isStdinMessageFileTarget(arg.slice("--file=".length))) {
+        readsMessageFromStdin = true;
+      }
       continue;
     }
     if (arg.startsWith("--trailer=")) {
@@ -389,6 +417,9 @@ function inspectGitCommit(
     if (arg.startsWith("-") && !arg.startsWith("--") && arg.length > 1) {
       for (let charIndex = 1; charIndex < arg.length; charIndex += 1) {
         const ch = arg[charIndex]!;
+        if (ch === "h") {
+          return { isCommit: false, hasAiTrailer: false, brokenStdinCommit: false };
+        }
         if (!GIT_COMMIT_SHORT_VALUE_FLAGS.has(ch)) {
           continue;
         }
@@ -396,11 +427,15 @@ function inspectGitCommit(
         if (attached.length > 0) {
           if (ch === "m") {
             messagePayloads.push(attached);
+          } else if (ch === "F" && isStdinMessageFileTarget(attached)) {
+            readsMessageFromStdin = true;
           }
         } else {
           const next = rest[index + 1];
           if (next !== undefined && ch === "m") {
             messagePayloads.push(next);
+          } else if (ch === "F" && isStdinMessageFileTarget(next)) {
+            readsMessageFromStdin = true;
           }
           index += 1;
         }
@@ -418,8 +453,10 @@ function inspectGitCommit(
     }
   }
 
+  const brokenStdinCommit = readsMessageFromStdin && command.stdinSupplied !== true;
+
   if (dryRun) {
-    return { isCommit: false, hasAiTrailer: false };
+    return { isCommit: false, hasAiTrailer: false, brokenStdinCommit };
   }
 
   const allPayloads = [
@@ -432,6 +469,7 @@ function inspectGitCommit(
   return {
     isCommit: true,
     hasAiTrailer: allPayloads.some((payload) => hasAiAttributionTrailer(payload)),
+    brokenStdinCommit,
   };
 }
 
@@ -1176,6 +1214,36 @@ function formatScopeClause(scopes: ReadonlyArray<AgentGitScope>): string {
   return joinNaturalList(scopes.map((scope) => AGENT_GIT_SCOPE_SHORT_LABELS[scope]));
 }
 
+export const BROKEN_GIT_COMMIT_STDIN_REASON =
+  "Blocked: git commit is configured to read the commit message from stdin (-F - / --file=- / /dev/stdin), but nothing feeds stdin, so it would hang waiting for input. Pass -m \"...\", a message file path with -F <path>, or feed stdin with a pipe or heredoc (for example git commit -F - <<'EOF').";
+
+/**
+ * Unconditional shell-hang guard that rejects `git commit` invocations reading
+ * from stdin (`-F -`, `--file=-`, `/dev/stdin`, `/dev/fd/0`, `/proc/self/fd/0`)
+ * when no pipe, heredoc, here-string, or real file/fd redirect supplies stdin.
+ */
+export function evaluateUnconditionalAgentGitCommand(
+  commandText: string,
+  dialect: ShellDialect,
+): AgentGitGuardVerdict {
+  const commands = extractShellCommands(commandText, dialect);
+  for (const command of commands) {
+    if (command.name !== "git") continue;
+    const parsed = parseGitSubcommand(command.args);
+    if (parsed?.sub !== "commit") continue;
+    const result = inspectGitCommit(parsed.rest, command);
+    if (result.brokenStdinCommit) {
+      return {
+        allowed: false,
+        rule: "stdinCommit",
+        matchingScopes: [],
+        reason: BROKEN_GIT_COMMIT_STDIN_REASON,
+      };
+    }
+  }
+  return { allowed: true };
+}
+
 /**
  * Evaluates a shell command against the resolved Agent Git rules policy for
  * the current turn. Checks the most specific / destructive rule first.
@@ -1186,7 +1254,11 @@ export function evaluateAgentGitCommand(
   dialect: ShellDialect,
 ): AgentGitGuardVerdict {
   const inspection = inspectAgentGitCommand(commandText, dialect);
-  return evaluateAgentGitInspection(inspection, policy);
+  const policyVerdict = evaluateAgentGitInspection(inspection, policy);
+  if (!policyVerdict.allowed) {
+    return policyVerdict;
+  }
+  return evaluateUnconditionalAgentGitCommand(commandText, dialect);
 }
 
 export function evaluateAgentGitInspection(

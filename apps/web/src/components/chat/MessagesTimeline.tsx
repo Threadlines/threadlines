@@ -147,7 +147,7 @@ import {
   threadlinesRoomToolOf,
   type ActivityStep,
 } from "./activitySteps";
-import { useLiveCommandOutputLine } from "./backgroundRunOutput";
+import { useLiveCommandsStatus } from "./backgroundRunOutput";
 import {
   describeThreadStartCall,
   parseThreadStartResult,
@@ -345,6 +345,8 @@ interface TimelineRowSharedState {
   onContinueInNewThread?: (messageId: MessageId) => void;
   /** Stops a side answer; absent where side answers cannot be asked. */
   onStopSideAnswer?: ((sideTurnId: SideTurnId) => void) | undefined;
+  /** Interrupts the active turn; used by the foreground shell stall nudge. */
+  onInterrupt?: (() => void) | undefined;
   /** Cancels an agent's check-backs (ChatView.cancelCheckBack). */
   onCancelCheckBack?: ((checkBack: OrchestrationCheckBack) => void) | undefined;
   /** Keeps or discards a suggested note; rejects with what went wrong. */
@@ -907,6 +909,8 @@ interface MessagesTimelineProps {
   /** Side answers, placed among the working turn's rows; see sideAnswers.ts. */
   sideAnswers?: ReadonlyArray<SideAnswerView>;
   onStopSideAnswer?: (sideTurnId: SideTurnId) => void;
+  /** Interrupts the active turn (wired to the foreground shell stall nudge). */
+  onInterrupt?: () => void;
   turnDiffSummaryByAssistantMessageId: Map<MessageId, TurnDiffSummary>;
   routeThreadKey: string;
   onOpenTurnDiff: (turnId: TurnId, filePath?: string) => void;
@@ -1030,6 +1034,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
   timelineEntries,
   sideAnswers = EMPTY_SIDE_ANSWERS,
   onStopSideAnswer: onStopSideAnswerProp,
+  onInterrupt: onInterruptProp,
   turnDiffSummaryByAssistantMessageId: turnDiffSummaryByAssistantMessageIdProp,
   routeThreadKey,
   onOpenTurnDiff: onOpenTurnDiffProp,
@@ -1079,6 +1084,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     onResolveNoteSuggestion,
     onPutMcpAppMessage,
     onStopSideAnswer,
+    onInterrupt,
     onOpenTurnDiff,
     onRevertUserMessage,
     onContinueInNewThread,
@@ -1095,6 +1101,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     onResolveNoteSuggestion: onResolveNoteSuggestionProp,
     onPutMcpAppMessage: onPutMcpAppMessageProp,
     onStopSideAnswer: onStopSideAnswerProp,
+    onInterrupt: onInterruptProp,
     onOpenTurnDiff: onOpenTurnDiffProp,
     onRevertUserMessage: onRevertUserMessageProp,
     onContinueInNewThread: onContinueInNewThreadProp,
@@ -2387,6 +2394,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       onRevertUserMessage,
       ...(onContinueInNewThread ? { onContinueInNewThread } : {}),
       ...(onStopSideAnswer ? { onStopSideAnswer } : {}),
+      ...(onInterrupt ? { onInterrupt } : {}),
       onToggleSideAnswer,
       onRevealMessage,
       ...(onRevealPickedElement ? { onRevealPickedElement } : {}),
@@ -2434,6 +2442,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       onRevertUserMessage,
       onContinueInNewThread,
       onStopSideAnswer,
+      onInterrupt,
       onToggleSideAnswer,
       onRevealMessage,
       onRevealPickedElement,
@@ -4664,13 +4673,9 @@ function McpAppTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "mcp-app
  *  the state the turn is in ("Thinking", "Waiting for approval"). While the
  *  agent thinks out loud, its newest thought sits under the word. */
 function WorkingTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "working" }> }) {
-  const { onOpenAgentsPanel, activeThreadEnvironmentId, activeThreadId } = use(TimelineRowCtx);
+  const { onOpenAgentsPanel, activeThreadEnvironmentId, activeThreadId, onInterrupt } =
+    use(TimelineRowCtx);
   const turnAgents = use(TimelineTurnAgentsCtx);
-  const commandOutputLine = useLiveCommandOutputLine(
-    activeThreadEnvironmentId,
-    activeThreadId,
-    row.command,
-  );
   const { isWorking } = use(TimelineRowActivityCtx);
   const liveSubagents = turnAgents?.subagents ?? [];
   const takenAgents = useTurnAgents(row.trackerTurnIds, row.trackerAgentSpawnIds);
@@ -4690,6 +4695,19 @@ function WorkingTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "workin
   const liveAgentCount = liveSubagents.filter((item) => isActiveSubagentStatus(item.status)).length;
   const dotsState = workingDotsStateForLabel(row.label, liveAgentCount);
   const waitingOnUser = isWaitingOnUserState(dotsState);
+  const { outputLine: commandOutputLine, stalled: stalledCommand } = useLiveCommandsStatus(
+    activeThreadEnvironmentId,
+    activeThreadId,
+    row.commands,
+    { active: isWorking && !waitingOnUser },
+  );
+  const stalledHadOutput =
+    stalledCommand !== null &&
+    (Boolean(stalledCommand.command.streamedOutput?.trim()) ||
+      stalledCommand.silentSinceMs > Date.parse(stalledCommand.command.startedAt));
+  const stalledNamed =
+    stalledCommand !== null &&
+    (stalledCommand.hasSiblings || row.label !== stalledCommand.command.label);
 
   return (
     // The three dots are the anchor's whole "alive" signal. They sit in the
@@ -4765,6 +4783,43 @@ function WorkingTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "workin
             data-turn-working-output="true"
           >
             {commandOutputLine}
+          </p>
+        ) : null}
+        {stalledCommand ? (
+          <p
+            ref={detailEntranceRef}
+            className="flex min-w-0 items-center gap-1.5 pl-[19px] text-[11px] leading-4 text-warning-foreground"
+            data-turn-working-stall="true"
+          >
+            {stalledNamed ? (
+              <>
+                <span className="min-w-0 truncate" title={stalledCommand.command.label}>
+                  {stalledCommand.command.label}
+                </span>
+                <span className="shrink-0 text-muted-foreground/35 select-none">·</span>
+              </>
+            ) : null}
+            <span className="shrink-0">
+              {stalledNamed ? "no" : "No"}
+              {stalledHadOutput ? " new" : ""} output for{" "}
+              <span className="tabular-nums">{stalledCommand.silentMinutes}m</span>
+            </span>
+            <span className="shrink-0 text-muted-foreground/35 select-none">·</span>
+            <span className="min-w-0 truncate">may be waiting for input</span>
+            {onInterrupt ? (
+              <>
+                <span className="shrink-0 text-muted-foreground/35 select-none">·</span>
+                <TooltipWrapper tooltip="Stops the agent's whole turn, not just this command.">
+                  <button
+                    type="button"
+                    className="-mx-1 shrink-0 rounded px-1 text-muted-foreground transition-colors duration-150 select-none hover:bg-muted hover:text-foreground focus-ring"
+                    onClick={() => onInterrupt()}
+                  >
+                    Cancel turn
+                  </button>
+                </TooltipWrapper>
+              </>
+            ) : null}
           </p>
         ) : null}
         {/* Each live agent keeps its own row, so concurrent updates change the

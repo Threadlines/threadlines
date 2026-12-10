@@ -15,7 +15,10 @@ import { realpathSync } from "node:fs";
 
 import type { ProviderInstanceEnvironment, RuntimeMode } from "@threadlines/contracts";
 
-import { mergeProviderInstanceEnvironment } from "../ProviderInstanceEnvironment.ts";
+import {
+  mergeProviderInstanceEnvironment,
+  withNonInteractiveAgentGitEnv,
+} from "../ProviderInstanceEnvironment.ts";
 
 /** Muse's built-in permission profiles (`session/start` / `session/resume`). */
 export type MusePermissionProfile = ":ask-me" | ":auto-review" | ":read-only" | ":unrestricted";
@@ -155,7 +158,7 @@ export function museHostEnvironment(
     if (name.toUpperCase() !== MUSE_API_KEY_ENV) base[name] = value;
   }
   return {
-    ...mergeProviderInstanceEnvironment(instanceEnvironment, base),
+    ...mergeProviderInstanceEnvironment(instanceEnvironment, withNonInteractiveAgentGitEnv(base)),
     MUSE_NO_AUTO_UPDATE: "1",
   };
 }

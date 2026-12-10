@@ -155,7 +155,7 @@ describe("deriveMessagesTimelineRows", () => {
     ).toEqual(["main-read"]);
   });
 
-  it("hands the working row the newest command still running", () => {
+  it("hands the working row all foreground commands still running, oldest first", () => {
     const workEntry = (id: string, overrides: Partial<WorkLogEntry> = {}) => ({
       id,
       kind: "work" as const,
@@ -174,8 +174,15 @@ describe("deriveMessagesTimelineRows", () => {
       executionState: "running",
       toolCallId: "toolu_1",
       outputPreview: "PASS src/a.test.ts\n",
+      outputUpdatedAt: "2026-01-01T00:00:05Z",
     });
-    const workingCommand = (timelineEntries: ReturnType<typeof workEntry>[]) => {
+    const siblingCommand = workEntry("build-run", {
+      itemType: "command_execution",
+      executionState: "running",
+      toolCallId: "toolu_3",
+      createdAt: "2026-01-01T00:00:10Z",
+    });
+    const workingCommands = (timelineEntries: ReturnType<typeof workEntry>[]) => {
       const rows = deriveMessagesTimelineRows({
         timelineEntries,
         isWorking: true,
@@ -185,22 +192,46 @@ describe("deriveMessagesTimelineRows", () => {
         revertTurnCountByUserMessageId: new Map(),
       });
       const working = rows.find((row) => row.kind === "working");
-      return working?.kind === "working" ? working.command : undefined;
+      return working?.kind === "working" ? working.commands : undefined;
     };
 
-    expect(workingCommand([workEntry("main-read"), command])).toEqual({
-      toolCallId: "toolu_1",
-      streamedOutput: "PASS src/a.test.ts\n",
-    });
-    // A quicker command started alongside it ending doesn't hide it.
+    expect(workingCommands([workEntry("main-read"), command])).toEqual([
+      {
+        id: "test-run",
+        toolCallId: "toolu_1",
+        label: "Running a command",
+        startedAt: "2026-01-01T00:00:00Z",
+        streamedOutput: "PASS src/a.test.ts\n",
+        outputUpdatedAt: "2026-01-01T00:00:05Z",
+      },
+    ]);
+    // A quicker command started alongside it ending doesn't hide it, and a still-running sibling stays tracked too.
     expect(
-      workingCommand([
+      workingCommands([
         command,
         workEntry("lint", { itemType: "command_execution", toolCallId: "toolu_2" }),
+        siblingCommand,
       ]),
-    ).toEqual({ toolCallId: "toolu_1", streamedOutput: "PASS src/a.test.ts\n" });
+    ).toEqual([
+      {
+        id: "test-run",
+        toolCallId: "toolu_1",
+        label: "Running a command",
+        startedAt: "2026-01-01T00:00:00Z",
+        streamedOutput: "PASS src/a.test.ts\n",
+        outputUpdatedAt: "2026-01-01T00:00:05Z",
+      },
+      {
+        id: "build-run",
+        toolCallId: "toolu_3",
+        label: "Running a command",
+        startedAt: "2026-01-01T00:00:10Z",
+        streamedOutput: null,
+        outputUpdatedAt: null,
+      },
+    ]);
     // Once it has ended there is no command to show.
-    expect(workingCommand([workEntry("test-run", { itemType: "command_execution" })])).toBe(null);
+    expect(workingCommands([workEntry("test-run", { itemType: "command_execution" })])).toEqual([]);
   });
 
   it("keeps one work group when live agent commentary interleaves with the turn's steps", () => {
@@ -288,7 +319,7 @@ describe("deriveMessagesTimelineRows", () => {
         createdAt: "2026-01-01T00:00:00Z",
         label: "Connecting",
         thought: null,
-        command: null,
+        commands: [],
         trackerTurnIds: [],
         trackerAgentSpawnIds: [],
       },
@@ -322,7 +353,7 @@ describe("deriveMessagesTimelineRows", () => {
         createdAt: null,
         label: "Agent working",
         thought: null,
-        command: null,
+        commands: [],
         trackerTurnIds: [],
         trackerAgentSpawnIds: [],
       },
@@ -357,7 +388,7 @@ describe("deriveMessagesTimelineRows", () => {
         createdAt: null,
         label: "Waiting",
         thought: null,
-        command: null,
+        commands: [],
         trackerTurnIds: [],
         trackerAgentSpawnIds: [],
       },

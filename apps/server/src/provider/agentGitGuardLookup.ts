@@ -13,6 +13,7 @@
  */
 import type { ProviderTurnOrigin, ThreadId } from "@threadlines/contracts";
 import {
+  evaluateUnconditionalAgentGitCommand,
   hasAnyDetectedAgentGitAction,
   hasAnyRestrictionForPolicy,
   inspectAgentGitCommand,
@@ -164,25 +165,33 @@ export const agentGitGuardLookup = {
 
   /**
    * Synchronously inspects `command` first so ordinary non-Git and read-only
-   * commands return immediately with zero I/O, then evaluates active rules.
+   * commands return immediately with zero I/O, then evaluates active rules and
+   * unconditional hang guards (such as stdin-blocked `git commit -F -`).
    */
   checkCommand: (input: {
     readonly sessionKey: ThreadId;
     readonly command: string;
     readonly dialect?: ShellDialect;
   }): Effect.Effect<AgentGitGuardVerdict> => {
-    if (current === undefined) {
-      return Effect.succeed({ allowed: true });
-    }
     const dialect = input.dialect ?? defaultShellDialectForPlatform();
+    const unconditionalVerdict = evaluateUnconditionalAgentGitCommand(input.command, dialect);
+    if (current === undefined) {
+      return Effect.succeed(unconditionalVerdict);
+    }
     const inspection = inspectAgentGitCommand(input.command, dialect);
     if (!hasAnyDetectedAgentGitAction(inspection)) {
-      return Effect.succeed({ allowed: true });
+      return Effect.succeed(unconditionalVerdict);
     }
-    return current.checkInspection({
-      sessionKey: input.sessionKey,
-      inspection,
-    });
+    return current
+      .checkInspection({
+        sessionKey: input.sessionKey,
+        inspection,
+      })
+      .pipe(
+        Effect.map((policyVerdict) =>
+          policyVerdict.allowed ? unconditionalVerdict : policyVerdict,
+        ),
+      );
   },
 
   resolvePolicy: (sessionKey: ThreadId): Effect.Effect<AgentGitTurnPolicy | null> =>

@@ -3,7 +3,9 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   areAgentGitBlockedScopesEqual,
+  BROKEN_GIT_COMMIT_STDIN_REASON,
   evaluateAgentGitCommand,
+  evaluateUnconditionalAgentGitCommand,
   formatAgentGitBlockedScopesDescription,
   formatAgentGitBlockedScopesTriggerLabel,
   formatAgentGitRulesInstruction,
@@ -571,6 +573,104 @@ EOF
         rule: "forcePush",
       });
       expect(formatAgentGitRulesInstruction(forceOnlyPolicy)).toContain("jj git push");
+    });
+  });
+
+  describe("broken stdin-reading git commit guard", () => {
+    it("blocks git commit reading from stdin when nothing feeds stdin", () => {
+      const blockedCommands = [
+        "git commit -q -F - < /dev/stdin",
+        "git commit -F -",
+        "git commit -F-",
+        "git commit -qF -",
+        "git commit -qF-",
+        "git commit --file=-",
+        "git commit --file -",
+        "git commit -F /dev/stdin",
+        "git commit --file=/dev/stdin",
+        "git commit -F /dev/fd/0",
+        "git commit -F /proc/self/fd/0",
+        "git commit -F - < /dev/fd/0",
+        "git commit -F - 3<msg.txt",
+        "git commit -F - <&3 3<msg.txt",
+        "sh -c 'git commit -F -'",
+        "(exec < msg.txt); git commit -F -",
+        "git commit --dry-run -F -",
+      ];
+      for (const command of blockedCommands) {
+        expect(evaluateUnconditionalAgentGitCommand(command, "posix"), command).toEqual({
+          allowed: false,
+          rule: "stdinCommit",
+          matchingScopes: [],
+          reason: BROKEN_GIT_COMMIT_STDIN_REASON,
+        });
+      }
+    });
+
+    it("allows git commit when stdin is fed or a real file / -m is used", () => {
+      const allowedCommands = [
+        'git commit -m "feat: add guard"',
+        "git commit -F /tmp/commit-msg.txt",
+        "git commit --file=/tmp/commit-msg.txt",
+        "git commit --help -F -",
+        "git commit -h -F -",
+        "git commit -F - <<'EOF'\nfeat: add guard\nEOF",
+        "git commit -F - <<-EOF\n\tfeat: add guard\nEOF",
+        'git commit -F - <<< "feat: add guard"',
+        'printf "feat: add guard\\n" | git commit -F -',
+        'printf "feat: add guard\\n" |\ngit commit -F -',
+        "printf 'feat: add guard\\n' | sh -c 'git commit -F -'",
+        "printf 'feat: add guard\\n' | (cd sub && git commit -F -)",
+        "{ git commit -F -; } < msg.txt",
+        "{ git commit -F -; } <<'EOF'\nfeat: add guard\nEOF",
+        'git commit -F - < <(printf "feat: add guard")',
+        "git commit -F - < msg.txt",
+        "git commit -F - 0< msg.txt",
+        "git commit -F - 3< msg.txt <&3",
+        "exec 3< msg.txt; git commit -F - <&3",
+        "git commit -F - <&-",
+      ];
+      for (const command of allowedCommands) {
+        expect(evaluateUnconditionalAgentGitCommand(command, "posix"), command).toEqual({
+          allowed: true,
+        });
+      }
+    });
+
+    it("keeps scope commit blocks ahead of the stdinCommit hint when commits are disabled", () => {
+      const commitsBlockedPolicy: AgentGitTurnPolicy = {
+        activeScopes: ["childThreads"],
+        rules: {
+          blockCommitsIn: ["childThreads"],
+          blockPushIn: [],
+          blockPullRequestsIn: [],
+          blockForcePushIn: [],
+          blockAiTrailers: false,
+        },
+      };
+      expect(
+        evaluateAgentGitCommand("git commit -q -F - < /dev/stdin", commitsBlockedPolicy, "posix"),
+      ).toMatchObject({
+        allowed: false,
+        rule: "commits",
+      });
+
+      const permissivePolicy: AgentGitTurnPolicy = {
+        activeScopes: ["chats"],
+        rules: {
+          blockCommitsIn: [],
+          blockPushIn: [],
+          blockPullRequestsIn: [],
+          blockForcePushIn: [],
+          blockAiTrailers: false,
+        },
+      };
+      expect(
+        evaluateAgentGitCommand("git commit -q -F - < /dev/stdin", permissivePolicy, "posix"),
+      ).toMatchObject({
+        allowed: false,
+        rule: "stdinCommit",
+      });
     });
   });
 });

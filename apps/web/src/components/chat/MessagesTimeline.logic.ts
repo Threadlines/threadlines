@@ -298,9 +298,9 @@ export type MessagesTimelineRow = TimelineRowPlacement &
         label: string;
         /** What the agent is thinking right now, in its own summary's words. */
         thought: string | null;
-        /** The command the agent is running right now, whose newest printed
-         *  line the row shows. */
-        command: LiveCommandOutput | null;
+        /** Foreground commands currently running in the active exchange, in start
+         *  order: used for live output preview and per-command silence tracking. */
+        commands: ReadonlyArray<LiveCommandOutput>;
         /** Trackers this row took over from turns whose agents still work
          *  (takeLiveAgentTrackers); empty when none do. */
         trackerTurnIds: TurnId[];
@@ -808,7 +808,7 @@ export function deriveMessagesTimelineRows(input: {
       id: "working-indicator-row",
       createdAt: input.activeTurnStartedAt,
       ...anchor,
-      command: resolveLiveCommand(visibleTimelineEntries),
+      commands: resolveLiveCommands(visibleTimelineEntries, input.roomAgentNames),
       ...tracker,
     });
   } else if (liveAgentCount > 0) {
@@ -831,7 +831,7 @@ export function deriveMessagesTimelineRows(input: {
           ? "Agent working"
           : "Agents working",
       thought: null,
-      command: null,
+      commands: [],
       ...tracker,
     });
   } else if (input.isWaitingOnBackgroundTasks) {
@@ -848,7 +848,7 @@ export function deriveMessagesTimelineRows(input: {
       createdAt: null,
       label: soleWorkflow ?? (waitingOn ? `Waiting on ${waitingOn}` : "Waiting"),
       thought: null,
-      command: null,
+      commands: [],
       ...tracker,
     });
   }
@@ -1945,21 +1945,33 @@ function resolveLiveThought(visibleTimelineEntries: ReadonlyArray<TimelineEntry>
   return newest?.kind === "work" ? liveThoughtText(newest.entry) : null;
 }
 
-/** The newest command still running in the exchange in view. A command the
- *  agent started alongside others keeps running after a quicker one ends. */
-function resolveLiveCommand(
+/** All foreground commands still running in the exchange in view, oldest first.
+ *  Keeping every parallel running command lets silence tracking catch a hung
+ *  command even while a sibling command keeps printing output. */
+function resolveLiveCommands(
   visibleTimelineEntries: ReadonlyArray<TimelineEntry>,
-): LiveCommandOutput | null {
+  roomAgentNames: RoomAgentNames | null | undefined,
+): ReadonlyArray<LiveCommandOutput> {
+  const running: LiveCommandOutput[] = [];
   for (let index = visibleTimelineEntries.length - 1; index >= 0; index -= 1) {
     const timelineEntry = visibleTimelineEntries[index]!;
-    if (timelineEntry.kind === "message" && startsExchange(timelineEntry.message)) return null;
+    if (timelineEntry.kind === "message" && startsExchange(timelineEntry.message)) break;
     if (timelineEntry.kind !== "work") continue;
     const { entry } = timelineEntry;
     if (entry.itemType === "command_execution" && entry.executionState === "running") {
-      return { toolCallId: entry.toolCallId ?? null, streamedOutput: entry.outputPreview ?? null };
+      const step = activityStepFromWorkLogEntry(entry, { roomAgentNames });
+      running.push({
+        id: entry.id,
+        toolCallId: entry.toolCallId ?? null,
+        label: step?.liveLabel ?? entry.command ?? entry.label,
+        startedAt: entry.createdAt,
+        streamedOutput: entry.outputPreview ?? null,
+        outputUpdatedAt: entry.outputUpdatedAt ?? null,
+      });
     }
   }
-  return null;
+  running.reverse();
+  return running;
 }
 
 /**
@@ -2359,8 +2371,18 @@ function isRowUnchanged(a: MessagesTimelineRow, b: MessagesTimelineRow): boolean
         a.createdAt === bw.createdAt &&
         a.label === bw.label &&
         a.thought === bw.thought &&
-        a.command?.toolCallId === bw.command?.toolCallId &&
-        a.command?.streamedOutput === bw.command?.streamedOutput &&
+        a.commands.length === bw.commands.length &&
+        a.commands.every((cmd, idx) => {
+          const other = bw.commands[idx]!;
+          return (
+            cmd.id === other.id &&
+            cmd.toolCallId === other.toolCallId &&
+            cmd.label === other.label &&
+            cmd.startedAt === other.startedAt &&
+            cmd.streamedOutput === other.streamedOutput &&
+            cmd.outputUpdatedAt === other.outputUpdatedAt
+          );
+        }) &&
         sameIds(a.trackerTurnIds, bw.trackerTurnIds) &&
         sameIds(a.trackerAgentSpawnIds, bw.trackerAgentSpawnIds)
       );
@@ -2775,7 +2797,7 @@ function estimateRowContentHeight(
       return 10 + (hasAuthorLine ? AUTHOR_LINE_PX : 0) + STEP_LINE_PX * lines;
     }
     case "working":
-      return row.thought || row.command ? 46 : 30;
+      return row.thought || row.commands.length > 0 ? 46 : 30;
     case "check-back":
       return 46;
     case "note-suggestion":

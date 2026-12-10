@@ -149,6 +149,9 @@ const ACTIVITY_STREAM_EMIT_LINE_THRESHOLDS = {
   command_output: 8,
   file_change_output: 8,
 } as const satisfies Record<ActivityStreamDeltaKind, number>;
+/** Emit any new command output at least every 30s so low-volume heartbeat lines
+ *  still refresh the UI's last-output timestamp and avoid false stall nudges. */
+const ACTIVITY_STREAM_COMMAND_OUTPUT_HEARTBEAT_MS = 30_000;
 const MAX_BUFFERED_ASSISTANT_CHARS = 24_000;
 const MAX_BUFFERED_SUBAGENT_RESULT_CHARS = 120_000;
 const MAX_BUFFERED_ACTIVITY_STREAM_CHARS = 4_000;
@@ -186,6 +189,7 @@ interface EmittedActivityStreamCursor {
   readonly byteCount: number;
   readonly lineCount: number;
   readonly truncated: boolean;
+  readonly emittedAtMs: number;
 }
 
 type TurnStartRequestedDomainEvent = Extract<
@@ -862,6 +866,7 @@ function shouldEmitActivityStreamSnapshot(input: {
   readonly streamKind: ActivityStreamDeltaKind;
   readonly lastEmitted: EmittedActivityStreamCursor | undefined;
   readonly next: BufferedActivityStream;
+  readonly nowMs: number;
 }): boolean {
   if (!input.lastEmitted) {
     return input.next.byteCount > 0 || input.next.lineCount > 0 || input.next.truncated;
@@ -872,17 +877,28 @@ function shouldEmitActivityStreamSnapshot(input: {
 
   const byteDelta = input.next.byteCount - input.lastEmitted.byteCount;
   const lineDelta = input.next.lineCount - input.lastEmitted.lineCount;
+  if (
+    input.streamKind === "command_output" &&
+    (byteDelta > 0 || lineDelta > 0) &&
+    input.nowMs - input.lastEmitted.emittedAtMs >= ACTIVITY_STREAM_COMMAND_OUTPUT_HEARTBEAT_MS
+  ) {
+    return true;
+  }
   return (
     byteDelta >= ACTIVITY_STREAM_EMIT_BYTE_THRESHOLDS[input.streamKind] ||
     lineDelta >= ACTIVITY_STREAM_EMIT_LINE_THRESHOLDS[input.streamKind]
   );
 }
 
-function emittedActivityStreamCursor(stream: BufferedActivityStream): EmittedActivityStreamCursor {
+function emittedActivityStreamCursor(
+  stream: BufferedActivityStream,
+  emittedAtMs: number,
+): EmittedActivityStreamCursor {
   return {
     byteCount: stream.byteCount,
     lineCount: stream.lineCount,
     truncated: stream.truncated,
+    emittedAtMs,
   };
 }
 
@@ -1131,6 +1147,7 @@ const make = Effect.gen(function* () {
         byteCount: 0,
         lineCount: 0,
         truncated: false,
+        emittedAtMs: 0,
       }),
   });
 
@@ -2196,12 +2213,15 @@ const make = Effect.gen(function* () {
       const lastEmitted = yield* Cache.getOption(emittedActivityStreamCursorByKey, streamKey).pipe(
         Effect.map(Option.getOrUndefined),
       );
+      const eventTimeMs = Date.parse(event.createdAt);
+      const nowMs = Number.isFinite(eventTimeMs) ? eventTimeMs : Date.now();
       if (
         !(release && held.out.length > 0) &&
         !shouldEmitActivityStreamSnapshot({
           streamKind,
           lastEmitted,
           next,
+          nowMs,
         })
       ) {
         return undefined;
@@ -2210,7 +2230,7 @@ const make = Effect.gen(function* () {
       yield* Cache.set(
         emittedActivityStreamCursorByKey,
         streamKey,
-        emittedActivityStreamCursor(next),
+        emittedActivityStreamCursor(next, nowMs),
       );
       return {
         activityId: activityStreamId(event),

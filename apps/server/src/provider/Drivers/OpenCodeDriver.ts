@@ -79,6 +79,7 @@ import {
   mergeProviderInstanceEnvironment,
   refreshProviderInstanceEnvironment,
   setEnvVar,
+  withNonInteractiveAgentGitEnv,
 } from "../ProviderInstanceEnvironment.ts";
 import {
   createProviderVersionAdvisory,
@@ -189,6 +190,13 @@ export const OpenCodeDriver: ProviderDriver<OpenCodeSettings, OpenCodeDriverEnv>
         ...mergeProviderInstanceEnvironment(environment),
       };
       applyAccountEnvironment(processEnv);
+      // Separate environment for the managed OpenCode server so agent shells get
+      // non-interactive git defaults (with per-instance overrides winning) while
+      // interactive `terminalCommand` sign-in keeps the user's normal shell env.
+      const serverEnv: NodeJS.ProcessEnv = {
+        ...mergeProviderInstanceEnvironment(environment, withNonInteractiveAgentGitEnv()),
+      };
+      applyAccountEnvironment(serverEnv);
       const continuationIdentity = defaultProviderContinuationIdentity({
         driverKind: DRIVER_KIND,
         instanceId,
@@ -252,7 +260,7 @@ export const OpenCodeDriver: ProviderDriver<OpenCodeSettings, OpenCodeDriverEnv>
       const serverUrl = settings.serverUrl.trim();
       const manager = yield* makeOpenCodeServerManager({
         binaryPath: currentBinary,
-        environment: processEnv,
+        environment: serverEnv,
         ...(serverUrl
           ? {
               externalServer: {
@@ -545,6 +553,12 @@ export const OpenCodeDriver: ProviderDriver<OpenCodeSettings, OpenCodeDriverEnv>
         getSettings: Effect.gen(function* () {
           refreshProviderInstanceEnvironment(environment, processEnv);
           applyAccountEnvironment(processEnv);
+          refreshProviderInstanceEnvironment(
+            environment,
+            serverEnv,
+            withNonInteractiveAgentGitEnv(),
+          );
+          applyAccountEnvironment(serverEnv);
           maintenance = yield* resolveMaintenance;
           return settings;
         }),

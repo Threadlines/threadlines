@@ -12016,8 +12016,156 @@ describe("ClaudeAdapterLive", () => {
               commit: "",
               pr: "",
             });
+
+            // Unconditional hang guard rejects stdin-blocked git commit even when commits are allowed.
+            const stdinCommitDenied = (yield* Effect.promise(() =>
+              bashEntry!.hooks[0]!(
+                {
+                  tool_name: "Bash",
+                  tool_input: { command: "git commit -q -F - < /dev/stdin" },
+                } as never,
+                undefined,
+                { signal: new AbortController().signal },
+              ),
+            )) as {
+              hookSpecificOutput?: {
+                permissionDecision?: string;
+                permissionDecisionReason?: string;
+              };
+            };
+            assert.equal(stdinCommitDenied.hookSpecificOutput?.permissionDecision, "deny");
+            assert.include(
+              stdinCommitDenied.hookSpecificOutput?.permissionDecisionReason ?? "",
+              "Pass -m",
+            );
+
+            // Foreground Bash calls exceeding the 10-minute foreground ceiling are denied,
+            // while run_in_background: true keeps the 24-day ceiling for dev servers.
+            const hugeForegroundTimeout = (yield* Effect.promise(() =>
+              bashEntry!.hooks[0]!(
+                {
+                  tool_name: "Bash",
+                  tool_input: { command: "sleep 3600", timeout: 3_600_000 },
+                } as never,
+                undefined,
+                { signal: new AbortController().signal },
+              ),
+            )) as {
+              hookSpecificOutput?: {
+                permissionDecision?: string;
+                permissionDecisionReason?: string;
+              };
+            };
+            assert.equal(hugeForegroundTimeout.hookSpecificOutput?.permissionDecision, "deny");
+            assert.include(
+              hugeForegroundTimeout.hookSpecificOutput?.permissionDecisionReason ?? "",
+              "run_in_background: true",
+            );
+
+            const backgroundDevServer = (yield* Effect.promise(() =>
+              bashEntry!.hooks[0]!(
+                {
+                  tool_name: "Bash",
+                  tool_input: {
+                    command: "pnpm dev",
+                    run_in_background: true,
+                    timeout: 2_147_483_647,
+                  },
+                } as never,
+                undefined,
+                { signal: new AbortController().signal },
+              ),
+            )) as { hookSpecificOutput?: { permissionDecision?: string } };
+            assert.equal(backgroundDevServer.hookSpecificOutput, undefined);
           }),
         );
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
+      );
+    },
+  );
+
+  it.live(
+    "stops foreground-originated local_bash tasks past the foreground deadline while leaving explicit background dev servers running",
+    () => {
+      const harness = makeHarness({
+        environment: {
+          ...missingClaudeConfigEnvironment(),
+          BASH_MAX_TIMEOUT_MS: "60",
+        },
+      });
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        yield* adapter.startSession({
+          threadId: RESUME_THREAD_ID,
+          provider: ProviderDriverKind.make("claudeAgent"),
+          runtimeMode: "full-access",
+        });
+        const options = harness.getLastCreateQueryInput()!.options;
+        const bashEntry = options.hooks?.PreToolUse?.find(
+          (candidate) => candidate.matcher === "Bash|PowerShell",
+        );
+        assert.isDefined(bashEntry);
+
+        // 1. Foreground Bash call allowed by PreToolUse -> tracked with foreground deadline.
+        yield* Effect.promise(() =>
+          bashEntry!.hooks[0]!(
+            {
+              tool_name: "Bash",
+              tool_use_id: "toolu_fg_1",
+              tool_input: { command: "sleep 600" },
+            } as never,
+            undefined,
+            { signal: new AbortController().signal },
+          ),
+        );
+
+        // 2. Explicit background dev server allowed by PreToolUse -> NOT tracked as foreground.
+        yield* Effect.promise(() =>
+          bashEntry!.hooks[0]!(
+            {
+              tool_name: "Bash",
+              tool_use_id: "toolu_bg_dev",
+              tool_input: { command: "pnpm dev", run_in_background: true },
+            } as never,
+            undefined,
+            { signal: new AbortController().signal },
+          ),
+        );
+
+        // Simulate waiting on user approval longer than the 60ms timeout before execution starts:
+        // the foreground timer must start at task_started, not at PreToolUse.
+        yield* Effect.sleep("90 millis");
+
+        // Emit task_started for both local_bash tasks (with foreground one auto-backgrounded).
+        harness.query.emit({
+          type: "system",
+          subtype: "task_started",
+          task_id: "task-fg-hung",
+          tool_use_id: "toolu_fg_1",
+          task_type: "local_bash",
+          is_backgrounded: true,
+          description: "sleep 600",
+        } as never);
+        harness.query.emit({
+          type: "system",
+          subtype: "task_started",
+          task_id: "task-bg-dev",
+          tool_use_id: "toolu_bg_dev",
+          task_type: "local_bash",
+          is_backgrounded: true,
+          description: "pnpm dev",
+        } as never);
+
+        // Immediately after task_started, the newly approved command must still be running.
+        yield* Effect.sleep("15 millis");
+        assert.deepEqual(harness.query.stopTaskCalls, []);
+
+        // Once the 60ms runtime budget expires after task_started, only the foreground task is stopped.
+        yield* Effect.sleep("120 millis");
+
+        assert.deepEqual(harness.query.stopTaskCalls, ["task-fg-hung"]);
       }).pipe(
         Effect.provideService(Random.Random, makeDeterministicRandomService()),
         Effect.provide(harness.layer),

@@ -14,11 +14,13 @@ import {
 } from "../ProviderInstanceEnvironment.ts";
 
 import {
+  CLAUDE_FOREGROUND_BASH_MAX_TIMEOUT_MS,
   claudeInstanceBaseEnvironment,
   claudeLocalSettingsFiles,
   makeClaudeCapabilitiesCacheKey,
   makeClaudeContinuationGroupKey,
   makeClaudeEnvironment,
+  resolveClaudeForegroundBashMaxTimeoutMs,
   resolveClaudeHomePath,
 } from "./ClaudeHome.ts";
 
@@ -97,6 +99,16 @@ it.layer(NodeServices.layer)("ClaudeHome", (it) => {
           { BASH_DEFAULT_BACKGROUND_TIMEOUT_MS: "3600000" },
         );
         expect(ownDefault.BASH_DEFAULT_BACKGROUND_TIMEOUT_MS).toBe("3600000");
+
+        expect(resolveClaudeForegroundBashMaxTimeoutMs({})).toBe(
+          CLAUDE_FOREGROUND_BASH_MAX_TIMEOUT_MS,
+        );
+        expect(resolveClaudeForegroundBashMaxTimeoutMs({ BASH_MAX_TIMEOUT_MS: "900000" })).toBe(
+          900_000,
+        );
+        expect(resolveClaudeForegroundBashMaxTimeoutMs({ BASH_MAX_TIMEOUT_MS: "invalid" })).toBe(
+          CLAUDE_FOREGROUND_BASH_MAX_TIMEOUT_MS,
+        );
       }),
     );
 

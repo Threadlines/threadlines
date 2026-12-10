@@ -68,6 +68,11 @@ export const PI_TURN_COMMAND = "threadlines-turn";
 export const PI_PLAN_MODE_REASON =
   "Plan mode: Threadlines lets Pi read and search only. Describe the change instead of making it.";
 
+/** Default foreground timeout (in seconds) applied to Pi `bash` / `powershell`
+ *  tool calls when the model omits `timeout` (Pi's built-in tool otherwise has
+ *  no default timeout and can hang indefinitely on silent/stdin-blocked commands). */
+export const PI_DEFAULT_BASH_TIMEOUT_SECONDS = 600;
+
 /** Prepended to the system prompt while plan mode is on. */
 export const PI_PLAN_MODE_INSTRUCTION =
   "Threadlines is in plan mode. Read and search as much as you need, but do not change files, run commands that change anything, or call tools that write. Finish with a concrete plan the user can approve.";
@@ -84,6 +89,7 @@ const MODE_COMMAND = ${JSON.stringify(PI_MODE_COMMAND)};
 const TURN_COMMAND = ${JSON.stringify(PI_TURN_COMMAND)};
 const TURN_MARKER = ${JSON.stringify(PI_TURN_MARKER_TYPE)};
 const PLAN_REASON = ${JSON.stringify(PI_PLAN_MODE_REASON)};
+const DEFAULT_BASH_TIMEOUT_SECONDS = ${PI_DEFAULT_BASH_TIMEOUT_SECONDS};
 const PLAN_INSTRUCTION = ${JSON.stringify(PI_PLAN_MODE_INSTRUCTION)};
 const ALWAYS_LOAD_META_KEY = ${JSON.stringify(CLAUDE_ALWAYS_LOAD_META_KEY)};
 const PROTOCOL = "2025-06-18";
@@ -452,6 +458,13 @@ export default async function threadlines(pi: ExtensionAPI) {
         const verdict = await checkAgentGitGuard(command, dialect, ctx.signal);
         if (!verdict.allowed) {
           return { block: true, reason: verdict.reason };
+        }
+      }
+      if (event.input && typeof event.input === "object") {
+        const inputRecord = event.input as Record<string, unknown>;
+        const timeout = inputRecord.timeout;
+        if (typeof timeout !== "number" || !Number.isFinite(timeout) || timeout <= 0) {
+          inputRecord.timeout = DEFAULT_BASH_TIMEOUT_SECONDS;
         }
       }
     }

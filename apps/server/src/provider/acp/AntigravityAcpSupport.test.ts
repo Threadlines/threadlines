@@ -900,7 +900,24 @@ describe("Antigravity audit improvements", () => {
     expect(env.GH_PAGER).toBe("cat");
     expect(env.GIT_PAGER).toBe("cat");
     expect(env.GIT_TERMINAL_PROMPT).toBe("0");
+    expect(env.GIT_EDITOR).toBe(":");
+    expect(env.GIT_SEQUENCE_EDITOR).toBe(":");
     expect(env.SSL_CERT_FILE).toBe("/nix/ca-bundle.crt");
+
+    const customEnv = antigravityEnvironment({
+      base: {
+        PATH: "/usr/bin",
+        GIT_TERMINAL_PROMPT: "1",
+        GIT_EDITOR: "true",
+        GIT_SEQUENCE_EDITOR: "true",
+      },
+      profileDir: "/tmp/profile",
+      tempDir: "/tmp/run",
+      platform: "darwin",
+    });
+    expect(customEnv.GIT_TERMINAL_PROMPT).toBe("1");
+    expect(customEnv.GIT_EDITOR).toBe("true");
+    expect(customEnv.GIT_SEQUENCE_EDITOR).toBe("true");
   });
 
   it("removes ephemeral session artifacts inside the profile without following symlinks", async () => {

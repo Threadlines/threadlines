@@ -6,6 +6,7 @@ import {
   readEnvVar,
   refreshProviderInstanceEnvironment,
   setEnvVar,
+  withNonInteractiveAgentGitEnv,
 } from "./ProviderInstanceEnvironment.ts";
 
 describe("mergeProviderInstanceEnvironment", () => {
@@ -56,5 +57,31 @@ describe("mergeProviderInstanceEnvironment", () => {
     const posixEnv: NodeJS.ProcessEnv = { anthropic_api_key: "keep", ANTHROPIC_API_KEY: "drop" };
     deleteEnvVars(posixEnv, ["ANTHROPIC_API_KEY"], "darwin");
     expect(posixEnv).toEqual({ anthropic_api_key: "keep" });
+  });
+
+  it("applies non-interactive git defaults over inherited shell values while respecting instance overrides", () => {
+    const inherited: NodeJS.ProcessEnv = {
+      PATH: "/bin",
+      GIT_EDITOR: "code --wait",
+      GIT_SEQUENCE_EDITOR: "vim",
+      GIT_TERMINAL_PROMPT: "1",
+    };
+    const defaulted = withNonInteractiveAgentGitEnv(inherited, "darwin");
+    expect(defaulted).toMatchObject({
+      PATH: "/bin",
+      GIT_TERMINAL_PROMPT: "0",
+      GIT_EDITOR: ":",
+      GIT_SEQUENCE_EDITOR: ":",
+    });
+    // Does not mutate the original inherited env.
+    expect(inherited.GIT_EDITOR).toBe("code --wait");
+
+    const overridden = mergeProviderInstanceEnvironment(
+      [{ name: "GIT_EDITOR", value: "true", sensitive: false }],
+      defaulted,
+    );
+    expect(overridden.GIT_EDITOR).toBe("true");
+    expect(overridden.GIT_TERMINAL_PROMPT).toBe("0");
+    expect(overridden.GIT_SEQUENCE_EDITOR).toBe(":");
   });
 });

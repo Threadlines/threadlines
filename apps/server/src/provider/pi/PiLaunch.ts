@@ -16,7 +16,10 @@ import * as Data from "effect/Data";
 import type * as Effect from "effect/Effect";
 import type * as Scope from "effect/Scope";
 
-import { mergeProviderInstanceEnvironment } from "../ProviderInstanceEnvironment.ts";
+import {
+  mergeProviderInstanceEnvironment,
+  withNonInteractiveAgentGitEnv,
+} from "../ProviderInstanceEnvironment.ts";
 
 /** How to run Pi: the program and the arguments before Pi's own. */
 export interface PiLauncher {
@@ -377,7 +380,10 @@ export function piProcessEnvironment(input: {
     if (!name.startsWith(PI_EXTENSION_ENV_PREFIX)) base[name] = value;
   }
   const env: NodeJS.ProcessEnv = {
-    ...mergeProviderInstanceEnvironment(input.instanceEnvironment, base),
+    ...mergeProviderInstanceEnvironment(
+      input.instanceEnvironment,
+      input.extension ? withNonInteractiveAgentGitEnv(base) : base,
+    ),
     // Threadlines offers updates itself; Pi's own check is a network call per start.
     PI_SKIP_VERSION_CHECK: "1",
   };
