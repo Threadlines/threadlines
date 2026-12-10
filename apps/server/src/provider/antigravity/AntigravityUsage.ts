@@ -53,6 +53,7 @@ import type {
   ServerProviderScopedUsageWindow,
 } from "@threadlines/contracts";
 import { hideWindowsConsole } from "@threadlines/shared/childProcess";
+import { deleteEnvVars, setEnvVar } from "../ProviderInstanceEnvironment.ts";
 import { usageLimitForModel } from "@threadlines/shared/usageLimits";
 import * as Clock from "effect/Clock";
 import * as Data from "effect/Data";
@@ -1205,11 +1206,10 @@ export function makeAntigravityCliUsageRunner(
           runnerInput.baseEnvironment,
         ),
       });
-      env.HOME = fakeHome;
+      setEnvVar(env, "HOME", fakeHome, platform);
       if (platform === "win32") {
-        env.USERPROFILE = fakeHome;
-        delete env.HOMEDRIVE;
-        delete env.HOMEPATH;
+        setEnvVar(env, "USERPROFILE", fakeHome, platform);
+        deleteEnvVars(env, ["HOMEDRIVE", "HOMEPATH"], platform);
       }
 
       const plan = planCliSpawn(executable, ["usage", "--json"], env);

@@ -13,6 +13,7 @@ import * as Schema from "effect/Schema";
 import { HttpClient } from "effect/http";
 import { ChildProcessSpawner } from "effect/process";
 
+import { canMakeSymlinks } from "../../testUtils/symlinks.ts";
 import { checkAcpProviderStatus } from "../acp/AcpProvider.ts";
 import { makeAntigravityDescriptor } from "../acp/AntigravityAcpSupport.ts";
 import { antigravityInstancePaths } from "./AntigravityProfile.ts";
@@ -73,104 +74,107 @@ async function profileEntries(profileDir: string): Promise<Array<string>> {
   return found.toSorted();
 }
 
-describe("shareAntigravityUserConfigNow on macOS and Linux", () => {
-  it("links the rules and skills that exist, and nothing else from ~/.gemini", async () => {
-    const setup = await makeSetup();
-    for (const rel of ANTIGRAVITY_SHARED_FILES) await setup.write(rel, `rule ${rel}`);
-    for (const rel of ANTIGRAVITY_SHARED_DIRS) await setup.write(`${rel}/one/SKILL.md`, "x");
-    // Never shared: sign-in, hooks, MCP, plugins, settings.
-    for (const rel of [
-      "antigravity-cli/antigravity-oauth-token",
-      "config/hooks.json",
-      "config/mcp_config.json",
-      "config/plugins/p/plugin.json",
-      "config/config.json",
-      "antigravity-cli/settings.json",
-    ]) {
-      await setup.write(rel, "secret");
-    }
+describe.skipIf(process.platform === "win32")(
+  "shareAntigravityUserConfigNow on macOS and Linux",
+  () => {
+    it("links the rules and skills that exist, and nothing else from ~/.gemini", async () => {
+      const setup = await makeSetup();
+      for (const rel of ANTIGRAVITY_SHARED_FILES) await setup.write(rel, `rule ${rel}`);
+      for (const rel of ANTIGRAVITY_SHARED_DIRS) await setup.write(`${rel}/one/SKILL.md`, "x");
+      // Never shared: sign-in, hooks, MCP, plugins, settings.
+      for (const rel of [
+        "antigravity-cli/antigravity-oauth-token",
+        "config/hooks.json",
+        "config/mcp_config.json",
+        "config/plugins/p/plugin.json",
+        "config/config.json",
+        "antigravity-cli/settings.json",
+      ]) {
+        await setup.write(rel, "secret");
+      }
 
-    const problems = await shareAntigravityUserConfigNow({ ...setup, platform: "darwin" });
+      const problems = await shareAntigravityUserConfigNow({ ...setup, platform: "darwin" });
 
-    expect(problems).toEqual([]);
-    for (const rel of [...ANTIGRAVITY_SHARED_FILES, ...ANTIGRAVITY_SHARED_DIRS]) {
-      expect(await linkOf(inProfile(setup.profileDir, rel))).toBe(path.join(setup.gemini, rel));
-    }
-    expect(await profileEntries(setup.profileDir)).toEqual(
-      [
-        "antigravity-cli",
-        "config",
-        ...ANTIGRAVITY_SHARED_FILES,
-        ...ANTIGRAVITY_SHARED_DIRS,
-      ].toSorted(),
-    );
-  });
+      expect(problems).toEqual([]);
+      for (const rel of [...ANTIGRAVITY_SHARED_FILES, ...ANTIGRAVITY_SHARED_DIRS]) {
+        expect(await linkOf(inProfile(setup.profileDir, rel))).toBe(path.join(setup.gemini, rel));
+      }
+      expect(await profileEntries(setup.profileDir)).toEqual(
+        [
+          "antigravity-cli",
+          "config",
+          ...ANTIGRAVITY_SHARED_FILES,
+          ...ANTIGRAVITY_SHARED_DIRS,
+        ].toSorted(),
+      );
+    });
 
-  it("does nothing without ~/.gemini, and picks up a source that appears later", async () => {
-    const setup = await makeSetup();
-    expect(await shareAntigravityUserConfigNow({ ...setup, platform: "linux" })).toEqual([]);
-    expect(await profileEntries(setup.profileDir)).toEqual([]);
+    it("does nothing without ~/.gemini, and picks up a source that appears later", async () => {
+      const setup = await makeSetup();
+      expect(await shareAntigravityUserConfigNow({ ...setup, platform: "linux" })).toEqual([]);
+      expect(await profileEntries(setup.profileDir)).toEqual([]);
 
-    // The agent creates an empty skills folder of its own meanwhile.
-    await NodeFS.mkdir(inProfile(setup.profileDir, "config/skills"), { recursive: true });
-    await setup.write("GEMINI.md", "rule");
-    await setup.write("config/skills/review/SKILL.md", "x");
-    await shareAntigravityUserConfigNow({ ...setup, platform: "linux" });
+      // The agent creates an empty skills folder of its own meanwhile.
+      await NodeFS.mkdir(inProfile(setup.profileDir, "config/skills"), { recursive: true });
+      await setup.write("GEMINI.md", "rule");
+      await setup.write("config/skills/review/SKILL.md", "x");
+      await shareAntigravityUserConfigNow({ ...setup, platform: "linux" });
 
-    expect(await linkOf(inProfile(setup.profileDir, "GEMINI.md"))).toBe(
-      path.join(setup.gemini, "GEMINI.md"),
-    );
-    expect(await linkOf(inProfile(setup.profileDir, "config/skills"))).toBe(
-      path.join(setup.gemini, "config/skills"),
-    );
-  });
+      expect(await linkOf(inProfile(setup.profileDir, "GEMINI.md"))).toBe(
+        path.join(setup.gemini, "GEMINI.md"),
+      );
+      expect(await linkOf(inProfile(setup.profileDir, "config/skills"))).toBe(
+        path.join(setup.gemini, "config/skills"),
+      );
+    });
 
-  it("removes its own link once the source is gone, so the agent can make the folder", async () => {
-    const setup = await makeSetup();
-    await setup.write("antigravity-cli/skills/a/SKILL.md", "x");
-    await shareAntigravityUserConfigNow({ ...setup, platform: "linux" });
-    await NodeFS.rm(path.join(setup.gemini, "antigravity-cli"), { recursive: true });
+    it("removes its own link once the source is gone, so the agent can make the folder", async () => {
+      const setup = await makeSetup();
+      await setup.write("antigravity-cli/skills/a/SKILL.md", "x");
+      await shareAntigravityUserConfigNow({ ...setup, platform: "linux" });
+      await NodeFS.rm(path.join(setup.gemini, "antigravity-cli"), { recursive: true });
 
-    await shareAntigravityUserConfigNow({ ...setup, platform: "linux" });
+      await shareAntigravityUserConfigNow({ ...setup, platform: "linux" });
 
-    expect(await exists(inProfile(setup.profileDir, "antigravity-cli/skills"))).toBe(false);
-  });
+      expect(await exists(inProfile(setup.profileDir, "antigravity-cli/skills"))).toBe(false);
+    });
 
-  it("replaces a link it made for an old home, and leaves what it didn't make", async () => {
-    const setup = await makeSetup();
-    const oldHome = path.join(setup.root, "old-home");
-    await NodeFS.mkdir(path.join(oldHome, ".gemini"), { recursive: true });
-    await NodeFS.writeFile(path.join(oldHome, ".gemini", "AGENTS.md"), "old");
-    await shareAntigravityUserConfigNow({ ...setup, userHome: oldHome, platform: "linux" });
-    expect(await linkOf(inProfile(setup.profileDir, "AGENTS.md"))).toBe(
-      path.join(oldHome, ".gemini", "AGENTS.md"),
-    );
+    it("replaces a link it made for an old home, and leaves what it didn't make", async () => {
+      const setup = await makeSetup();
+      const oldHome = path.join(setup.root, "old-home");
+      await NodeFS.mkdir(path.join(oldHome, ".gemini"), { recursive: true });
+      await NodeFS.writeFile(path.join(oldHome, ".gemini", "AGENTS.md"), "old");
+      await shareAntigravityUserConfigNow({ ...setup, userHome: oldHome, platform: "linux" });
+      expect(await linkOf(inProfile(setup.profileDir, "AGENTS.md"))).toBe(
+        path.join(oldHome, ".gemini", "AGENTS.md"),
+      );
 
-    await setup.write("AGENTS.md", "new");
-    await setup.write("GEMINI.md", "rule");
-    await setup.write("config/rules/always.md", "rule");
-    await setup.write("config/skills/a/SKILL.md", "x");
-    // Not Threadlines': a link someone else made, a file the agent wrote,
-    // and a skills folder with the agent's own skill in it.
-    const elsewhere = path.join(setup.root, "elsewhere.md");
-    await NodeFS.writeFile(elsewhere, "theirs");
-    await NodeFS.symlink(elsewhere, inProfile(setup.profileDir, "GEMINI.md"));
-    await NodeFS.mkdir(inProfile(setup.profileDir, "config"), { recursive: true });
-    await NodeFS.writeFile(inProfile(setup.profileDir, "config/rules"), "agent's file");
-    await NodeFS.mkdir(inProfile(setup.profileDir, "config/skills/own"), { recursive: true });
+      await setup.write("AGENTS.md", "new");
+      await setup.write("GEMINI.md", "rule");
+      await setup.write("config/rules/always.md", "rule");
+      await setup.write("config/skills/a/SKILL.md", "x");
+      // Not Threadlines': a link someone else made, a file the agent wrote,
+      // and a skills folder with the agent's own skill in it.
+      const elsewhere = path.join(setup.root, "elsewhere.md");
+      await NodeFS.writeFile(elsewhere, "theirs");
+      await NodeFS.symlink(elsewhere, inProfile(setup.profileDir, "GEMINI.md"));
+      await NodeFS.mkdir(inProfile(setup.profileDir, "config"), { recursive: true });
+      await NodeFS.writeFile(inProfile(setup.profileDir, "config/rules"), "agent's file");
+      await NodeFS.mkdir(inProfile(setup.profileDir, "config/skills/own"), { recursive: true });
 
-    await shareAntigravityUserConfigNow({ ...setup, platform: "linux" });
+      await shareAntigravityUserConfigNow({ ...setup, platform: "linux" });
 
-    expect(await linkOf(inProfile(setup.profileDir, "AGENTS.md"))).toBe(
-      path.join(setup.gemini, "AGENTS.md"),
-    );
-    expect(await linkOf(inProfile(setup.profileDir, "GEMINI.md"))).toBe(elsewhere);
-    expect(await NodeFS.readFile(inProfile(setup.profileDir, "config/rules"), "utf8")).toBe(
-      "agent's file",
-    );
-    expect(await exists(inProfile(setup.profileDir, "config/skills/own"))).toBe(true);
-  });
-});
+      expect(await linkOf(inProfile(setup.profileDir, "AGENTS.md"))).toBe(
+        path.join(setup.gemini, "AGENTS.md"),
+      );
+      expect(await linkOf(inProfile(setup.profileDir, "GEMINI.md"))).toBe(elsewhere);
+      expect(await NodeFS.readFile(inProfile(setup.profileDir, "config/rules"), "utf8")).toBe(
+        "agent's file",
+      );
+      expect(await exists(inProfile(setup.profileDir, "config/skills/own"))).toBe(true);
+    });
+  },
+);
 
 describe("shareAntigravityUserConfigNow on Windows", () => {
   it("copies rule files, refreshes them, and never overwrites one the agent changed", async () => {
@@ -291,60 +295,93 @@ describe("shareAntigravityUserConfigNow on Windows", () => {
 });
 
 describe("shareAntigravityUserConfigNow keeps to the profile and the allowlist", () => {
-  it("never writes through a profile folder that links to the user's real config", async () => {
+  it.skipIf(process.platform === "win32")(
+    "never writes through a profile folder that links to the user's real config",
+    async () => {
+      const setup = await makeSetup();
+      // The agent (or anyone) made the profile's config a link to the real one.
+      const realConfig = path.join(setup.gemini, "config");
+      await NodeFS.mkdir(path.join(realConfig, "skills"), { recursive: true });
+      await setup.write("config/GEMINI.md", "the user's own");
+      await NodeFS.symlink(realConfig, inProfile(setup.profileDir, "config"));
+
+      const problems = await shareAntigravityUserConfigNow({ ...setup, platform: "linux" });
+
+      // The real, empty skills folder is still a real folder, not a link to itself.
+      const skills = await NodeFS.lstat(path.join(realConfig, "skills"));
+      expect(skills.isDirectory()).toBe(true);
+      expect(await NodeFS.readFile(path.join(realConfig, "GEMINI.md"), "utf8")).toBe(
+        "the user's own",
+      );
+      expect(problems.map((problem) => path.relative(setup.profileDir, problem.path))).toEqual(
+        expect.arrayContaining([path.join("config", "skills"), path.join("config", "GEMINI.md")]),
+      );
+    },
+  );
+
+  it.skipIf(!canMakeSymlinks)(
+    "brings in linked sources from elsewhere, but never a keep-out file or Threadlines data",
+    async () => {
+      const setup = await makeSetup();
+      const dotfiles = path.join(setup.root, "dotfiles");
+      const threadlinesDir = path.join(setup.root, "threadlines");
+      await NodeFS.mkdir(path.join(threadlinesDir, "secrets"), { recursive: true });
+      await NodeFS.mkdir(dotfiles, { recursive: true });
+      await NodeFS.writeFile(path.join(dotfiles, "AGENTS.md"), "from dotfiles");
+      await NodeFS.writeFile(path.join(dotfiles, "mcp_config.json"), "{}");
+      const token = await setup.write("antigravity-cli/antigravity-oauth-token", "TOKEN");
+      await NodeFS.mkdir(path.join(setup.gemini, "config"), { recursive: true });
+      const link = (target: string, rel: string) =>
+        NodeFS.symlink(target, path.join(setup.gemini, ...rel.split("/")));
+      await link(path.join(dotfiles, "AGENTS.md"), "AGENTS.md");
+      await link(token, "GEMINI.md");
+      await link(path.join(dotfiles, "mcp_config.json"), "config/rules.json");
+      await link(path.join(threadlinesDir, "secrets"), "config/rules");
+      await link(path.join(setup.gemini, "AGENTS.md"), "config/AGENTS.md");
+      // Elsewhere in ~/.gemini, under any name: the CLI's own settings.
+      await link(await setup.write("antigravity-cli/settings.json", "{}"), "config/skills.json");
+
+      for (const platform of ["linux", "win32"] as const) {
+        const profileDir = path.join(setup.root, `profile-${platform}`);
+        await shareAntigravityUserConfigNow({ ...setup, profileDir, platform, threadlinesDir });
+        const read = (rel: string) =>
+          NodeFS.readFile(inProfile(profileDir, rel), "utf8").catch(() => undefined);
+        expect(await read("AGENTS.md")).toBe("from dotfiles");
+        // A shared entry linked to another shared entry is fine.
+        expect(await read("config/AGENTS.md")).toBe("from dotfiles");
+        expect(await exists(inProfile(profileDir, "GEMINI.md"))).toBe(false);
+        expect(await exists(inProfile(profileDir, "config/rules.json"))).toBe(false);
+        expect(await exists(inProfile(profileDir, "config/rules"))).toBe(false);
+        expect(await exists(inProfile(profileDir, "config/skills.json"))).toBe(false);
+      }
+    },
+  );
+
+  it("brings in junctioned dotfiles folders on Windows, but never links into Threadlines data", async () => {
     const setup = await makeSetup();
-    // The agent (or anyone) made the profile's config a link to the real one.
-    const realConfig = path.join(setup.gemini, "config");
-    await NodeFS.mkdir(path.join(realConfig, "skills"), { recursive: true });
-    await setup.write("config/GEMINI.md", "the user's own");
-    await NodeFS.symlink(realConfig, inProfile(setup.profileDir, "config"));
-
-    const problems = await shareAntigravityUserConfigNow({ ...setup, platform: "linux" });
-
-    // The real, empty skills folder is still a real folder, not a link to itself.
-    const skills = await NodeFS.lstat(path.join(realConfig, "skills"));
-    expect(skills.isDirectory()).toBe(true);
-    expect(await NodeFS.readFile(path.join(realConfig, "GEMINI.md"), "utf8")).toBe(
-      "the user's own",
-    );
-    expect(problems.map((problem) => path.relative(setup.profileDir, problem.path))).toEqual(
-      expect.arrayContaining([path.join("config", "skills"), path.join("config", "GEMINI.md")]),
-    );
-  });
-
-  it("brings in linked sources from elsewhere, but never a keep-out file or Threadlines data", async () => {
-    const setup = await makeSetup();
-    const dotfiles = path.join(setup.root, "dotfiles");
+    const dotfilesSkills = path.join(setup.root, "dotfiles", "skills");
     const threadlinesDir = path.join(setup.root, "threadlines");
+    await NodeFS.mkdir(path.join(dotfilesSkills, "my-skill"), { recursive: true });
+    await NodeFS.writeFile(path.join(dotfilesSkills, "my-skill", "SKILL.md"), "# Skill");
     await NodeFS.mkdir(path.join(threadlinesDir, "secrets"), { recursive: true });
-    await NodeFS.mkdir(dotfiles, { recursive: true });
-    await NodeFS.writeFile(path.join(dotfiles, "AGENTS.md"), "from dotfiles");
-    await NodeFS.writeFile(path.join(dotfiles, "mcp_config.json"), "{}");
-    const token = await setup.write("antigravity-cli/antigravity-oauth-token", "TOKEN");
     await NodeFS.mkdir(path.join(setup.gemini, "config"), { recursive: true });
-    const link = (target: string, rel: string) =>
-      NodeFS.symlink(target, path.join(setup.gemini, ...rel.split("/")));
-    await link(path.join(dotfiles, "AGENTS.md"), "AGENTS.md");
-    await link(token, "GEMINI.md");
-    await link(path.join(dotfiles, "mcp_config.json"), "config/rules.json");
-    await link(path.join(threadlinesDir, "secrets"), "config/rules");
-    await link(path.join(setup.gemini, "AGENTS.md"), "config/AGENTS.md");
-    // Elsewhere in ~/.gemini, under any name: the CLI's own settings.
-    await link(await setup.write("antigravity-cli/settings.json", "{}"), "config/skills.json");
+    const dirLinkType = process.platform === "win32" ? "junction" : "dir";
+    await NodeFS.symlink(dotfilesSkills, path.join(setup.gemini, "config", "skills"), dirLinkType);
+    await NodeFS.symlink(
+      path.join(threadlinesDir, "secrets"),
+      path.join(setup.gemini, "config", "rules"),
+      dirLinkType,
+    );
 
-    for (const platform of ["linux", "win32"] as const) {
-      const profileDir = path.join(setup.root, `profile-${platform}`);
-      await shareAntigravityUserConfigNow({ ...setup, profileDir, platform, threadlinesDir });
-      const read = (rel: string) =>
-        NodeFS.readFile(inProfile(profileDir, rel), "utf8").catch(() => undefined);
-      expect(await read("AGENTS.md")).toBe("from dotfiles");
-      // A shared entry linked to another shared entry is fine.
-      expect(await read("config/AGENTS.md")).toBe("from dotfiles");
-      expect(await exists(inProfile(profileDir, "GEMINI.md"))).toBe(false);
-      expect(await exists(inProfile(profileDir, "config/rules.json"))).toBe(false);
-      expect(await exists(inProfile(profileDir, "config/rules"))).toBe(false);
-      expect(await exists(inProfile(profileDir, "config/skills.json"))).toBe(false);
-    }
+    await shareAntigravityUserConfigNow({
+      ...setup,
+      platform: "win32",
+      threadlinesDir,
+    });
+    expect(
+      await NodeFS.readFile(inProfile(setup.profileDir, "config/skills/my-skill/SKILL.md"), "utf8"),
+    ).toBe("# Skill");
+    expect(await exists(inProfile(setup.profileDir, "config/rules"))).toBe(false);
   });
 
   it.skipIf(process.platform === "win32")(
@@ -368,21 +405,43 @@ describe("shareAntigravityUserConfigNow keeps to the profile and the allowlist",
 });
 
 describe("shareAntigravityUserConfigNow only removes what it made", () => {
-  it("uses a matching link it didn't make, and leaves it when the source goes", async () => {
+  it.skipIf(process.platform === "win32")(
+    "uses a matching link it didn't make, and leaves it when the source goes",
+    async () => {
+      const setup = await makeSetup();
+      const source = await setup.write("GEMINI.md", "rule");
+      const skills = path.join(setup.gemini, "config", "skills");
+      await NodeFS.mkdir(path.join(setup.profileDir, "config"), { recursive: true });
+      // Someone else's links, one of them already dangling.
+      await NodeFS.symlink(source, inProfile(setup.profileDir, "GEMINI.md"));
+      await NodeFS.symlink(skills, inProfile(setup.profileDir, "config/skills"));
+
+      await shareAntigravityUserConfigNow({ ...setup, platform: "linux" });
+      expect(await linkOf(inProfile(setup.profileDir, "config/skills"))).toBe(skills);
+      await NodeFS.rm(source);
+      await shareAntigravityUserConfigNow({ ...setup, platform: "linux" });
+
+      expect(await linkOf(inProfile(setup.profileDir, "GEMINI.md"))).toBe(source);
+      expect(await linkOf(inProfile(setup.profileDir, "config/skills"))).toBe(skills);
+    },
+  );
+
+  it("uses a matching directory junction it didn't make on Windows, and leaves it when the source goes", async () => {
     const setup = await makeSetup();
-    const source = await setup.write("GEMINI.md", "rule");
     const skills = path.join(setup.gemini, "config", "skills");
+    await NodeFS.mkdir(skills, { recursive: true });
     await NodeFS.mkdir(path.join(setup.profileDir, "config"), { recursive: true });
-    // Someone else's links, one of them already dangling.
-    await NodeFS.symlink(source, inProfile(setup.profileDir, "GEMINI.md"));
-    await NodeFS.symlink(skills, inProfile(setup.profileDir, "config/skills"));
+    await NodeFS.symlink(
+      skills,
+      inProfile(setup.profileDir, "config/skills"),
+      process.platform === "win32" ? "junction" : "dir",
+    );
 
-    await shareAntigravityUserConfigNow({ ...setup, platform: "linux" });
+    await shareAntigravityUserConfigNow({ ...setup, platform: "win32" });
     expect(await linkOf(inProfile(setup.profileDir, "config/skills"))).toBe(skills);
-    await NodeFS.rm(source);
-    await shareAntigravityUserConfigNow({ ...setup, platform: "linux" });
+    await NodeFS.rm(skills, { recursive: true });
+    await shareAntigravityUserConfigNow({ ...setup, platform: "win32" });
 
-    expect(await linkOf(inProfile(setup.profileDir, "GEMINI.md"))).toBe(source);
     expect(await linkOf(inProfile(setup.profileDir, "config/skills"))).toBe(skills);
   });
 
@@ -516,14 +575,14 @@ describe("an Antigravity instance and the user's own setup", () => {
     await setup.write("config/skills/alpha/SKILL.md", "---\nname: alpha\n---\n");
     await setup.write("config/skills/beta/SKILL.md", "---\nname: beta\n---\n");
 
-    await shareAntigravityUserConfigNow({ ...setup, platform: "linux" });
+    await shareAntigravityUserConfigNow({ ...setup, platform: process.platform });
     expect(await linkOf(inProfile(setup.profileDir, "config/skills"))).toBe(
       path.join(setup.gemini, "config/skills"),
     );
 
     const disableProblems = await setAntigravitySkillDisabled({
       ...setup,
-      platform: "linux",
+      platform: process.platform,
       sharedDir: "config/skills",
       entryName: "beta",
       disabled: true,
@@ -542,7 +601,7 @@ describe("an Antigravity instance and the user's own setup", () => {
     // Re-enabling restores the whole-directory symlink when no agent-owned folder is inside.
     const enableProblems = await setAntigravitySkillDisabled({
       ...setup,
-      platform: "linux",
+      platform: process.platform,
       sharedDir: "config/skills",
       entryName: "beta",
       disabled: false,
@@ -555,7 +614,7 @@ describe("an Antigravity instance and the user's own setup", () => {
     // If the agent created its own skill while split, re-enabling must keep enabled links intact.
     await setAntigravitySkillDisabled({
       ...setup,
-      platform: "linux",
+      platform: process.platform,
       sharedDir: "config/skills",
       entryName: "beta",
       disabled: true,
@@ -567,7 +626,7 @@ describe("an Antigravity instance and the user's own setup", () => {
     );
     await setAntigravitySkillDisabled({
       ...setup,
-      platform: "linux",
+      platform: process.platform,
       sharedDir: "config/skills",
       entryName: "beta",
       disabled: false,

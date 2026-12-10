@@ -39,6 +39,11 @@ export const isProcessRunning = (pid: number) => realProcessProbe.exists(pid);
 export const startTestAgentProcess: Effect.Effect<TestAgentProcess, never, Scope.Scope> =
   Effect.acquireRelease(
     Effect.promise(async () => {
+      if (process.platform === "win32") {
+        throw new Error(
+          "startTestAgentProcess uses POSIX negative-PID process-group signals and cannot run on win32.",
+        );
+      }
       const leader = spawn(process.execPath, ["-e", LEADER], {
         detached: true,
         stdio: ["ignore", "pipe", "ignore"],

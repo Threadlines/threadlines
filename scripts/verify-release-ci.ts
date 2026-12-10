@@ -40,6 +40,7 @@ export const DEFAULT_REQUIRED_CHECKS = [
   "Server Test (2/4)",
   "Server Test (3/4)",
   "Server Test (4/4)",
+  "Windows Test",
   "Browser Test (1/2)",
   "Browser Test (2/2)",
   "Release Smoke",

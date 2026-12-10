@@ -177,7 +177,7 @@ function parseWorktreeRegistrations(stdout: string): ReadonlyArray<ParsedWorktre
     const branchLine = lines.find((line) => line.startsWith("branch refs/heads/"));
     const lockLine = lines.find((line) => line === "locked" || line.startsWith("locked "));
     registrations.push({
-      path: header.slice("worktree ".length),
+      path: NodePath.normalize(header.slice("worktree ".length)),
       branch: branchLine?.slice("branch refs/heads/".length) ?? null,
       lockReason: lockLine === undefined ? null : lockLine.slice("locked".length).trim(),
       prunable: lines.some((line) => line === "prunable" || line.startsWith("prunable ")),

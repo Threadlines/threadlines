@@ -14,6 +14,20 @@ import {
 } from "./AntigravitySkills.ts";
 import { shareAntigravityUserConfigNow } from "./AntigravityUserConfig.ts";
 
+const symlinkDir = (target: string, dest: string) =>
+  NodeFS.symlink(target, dest, process.platform === "win32" ? "junction" : "dir");
+
+/** Writes many empty files in bounded batches so Windows does not hit its 8192-FD EMFILE cap. */
+async function writeEmptyFiles(dir: string, names: ReadonlyArray<string>, batchSize = 256) {
+  for (let offset = 0; offset < names.length; offset += batchSize) {
+    await Promise.all(
+      names
+        .slice(offset, offset + batchSize)
+        .map((name) => NodeFS.writeFile(path.join(dir, name), "")),
+    );
+  }
+}
+
 /** Lists as a status check does: the profile is prepared first, then read through. */
 async function listAntigravitySkillsNow(workspace: {
   readonly cwd: string;
@@ -21,7 +35,7 @@ async function listAntigravitySkillsNow(workspace: {
   readonly profileDir: string;
   readonly includeHomeAgentsSkills?: boolean;
 }) {
-  await shareAntigravityUserConfigNow({ ...workspace, platform: "linux" });
+  await shareAntigravityUserConfigNow({ ...workspace, platform: process.platform });
   return listInProfile(workspace);
 }
 
@@ -149,7 +163,7 @@ describe("listAntigravitySkillsNow", () => {
     await writeSkill(sharedSource, "linked-home-skill", "From dotfiles.");
     const linkDir = path.join(w.userHome, ".agents", "skills", "my-skill");
     await NodeFS.mkdir(path.dirname(linkDir), { recursive: true });
-    await NodeFS.symlink(sharedSource, linkDir);
+    await symlinkDir(sharedSource, linkDir);
 
     const { skills } = await listAntigravitySkillsNow(w);
     expect(skills).toEqual([
@@ -226,7 +240,7 @@ describe("listAntigravitySkillsNow", () => {
     await writeSkill(path.join(w.cwd, "local", "here"), "here");
     const outside = path.join(w.root, "outside");
     await writeSkill(path.join(outside, "escape"), "escape");
-    await NodeFS.symlink(outside, path.join(w.repo, "linked-out"));
+    await symlinkDir(outside, path.join(w.repo, "linked-out"));
 
     await writeJson(path.join(w.cwd, ".agents", "skills.json"), {
       entries: null,
@@ -284,10 +298,9 @@ describe("listAntigravitySkillsNow", () => {
 
     const crowded = path.join(w.cwd, ".agents", "skills");
     await NodeFS.mkdir(crowded, { recursive: true });
-    await Promise.all(
-      Array.from({ length: 10_001 }, (_, index) =>
-        NodeFS.writeFile(path.join(crowded, `f${index}`), ""),
-      ),
+    await writeEmptyFiles(
+      crowded,
+      Array.from({ length: 10_001 }, (_, index) => `f${index}`),
     );
     listing = await listAntigravitySkillsNow(w);
     expect(listing.truncated).toBe(true);
@@ -310,7 +323,7 @@ describe("listAntigravitySkillsNow", () => {
     const plugins = path.join(w.profileDir, "config", "plugins");
     await NodeFS.mkdir(plugins, { recursive: true });
     const off = Array.from({ length: 10_001 }, (_, index) => `p${index}`);
-    await Promise.all(off.map((name) => NodeFS.writeFile(path.join(plugins, name), "")));
+    await writeEmptyFiles(plugins, off);
     await writeJson(path.join(w.profileDir, "config", "config.json"), {
       plugins: Object.fromEntries(off.map((name) => [name, { enabled: false }])),
     });
@@ -320,17 +333,16 @@ describe("listAntigravitySkillsNow", () => {
   it("stops at its deadline, and the lister then answers with the last complete list", async () => {
     const w = await makeWorkspace();
     await writeSkill(path.join(w.gemini, "config", "skills", "review"), "review");
-    await shareAntigravityUserConfigNow({ ...w, platform: "linux" });
+    await shareAntigravityUserConfigNow({ ...w, platform: process.platform });
     expect(await listInProfile(w, { timeLimitMs: -1 })).toEqual({ skills: [], truncated: true });
 
     const list = makeAntigravitySkillsLister();
     expect(names(await Effect.runPromise(list(w)))).toEqual(["review"]);
     const crowded = path.join(w.cwd, ".agents", "skills");
     await NodeFS.mkdir(crowded, { recursive: true });
-    await Promise.all(
-      Array.from({ length: 10_001 }, (_, index) =>
-        NodeFS.writeFile(path.join(crowded, `f${index}`), ""),
-      ),
+    await writeEmptyFiles(
+      crowded,
+      Array.from({ length: 10_001 }, (_, index) => `f${index}`),
     );
     await writeSkill(path.join(w.gemini, "config", "skills", "later"), "later");
     // Cut short now: the last complete list stands in.
@@ -343,25 +355,21 @@ describe("listAntigravitySkillsNow", () => {
     await writeSkill(path.join(outside, "escape"), "escape");
     await writeSkill(path.join(outside, "whole-root", "inner"), "inner");
     await writeSkill(path.join(w.cwd, ".agents", "skills", "inside"), "inside");
-    await NodeFS.symlink(
-      path.join(outside, "escape"),
-      path.join(w.cwd, ".agents", "skills", "escape"),
-    );
+    await symlinkDir(path.join(outside, "escape"), path.join(w.cwd, ".agents", "skills", "escape"));
     await NodeFS.mkdir(path.join(w.cwd, ".gemini"), { recursive: true });
-    await NodeFS.symlink(path.join(outside, "whole-root"), path.join(w.cwd, ".gemini", "skills"));
+    await symlinkDir(path.join(outside, "whole-root"), path.join(w.cwd, ".gemini", "skills"));
     // A manifest folder inside the project with a linked child.
     const listed = path.join(w.repo, "listed");
     await writeSkill(path.join(listed, "fine"), "fine");
-    await NodeFS.symlink(path.join(outside, "escape"), path.join(listed, "linked"));
+    await symlinkDir(path.join(outside, "escape"), path.join(listed, "linked"));
     // Reading this one through the link would spend the whole budget.
     const crowd = path.join(outside, "crowd");
     await NodeFS.mkdir(crowd);
-    await Promise.all(
-      Array.from({ length: 10_001 }, (_, index) =>
-        NodeFS.writeFile(path.join(crowd, `f${index}`), ""),
-      ),
+    await writeEmptyFiles(
+      crowd,
+      Array.from({ length: 10_001 }, (_, index) => `f${index}`),
     );
-    await NodeFS.symlink(crowd, path.join(listed, "crowd"));
+    await symlinkDir(crowd, path.join(listed, "crowd"));
     await writeJson(path.join(w.repo, ".agents", "skills.json"), { entries: [{ path: "listed" }] });
 
     const listing = await listAntigravitySkillsNow(w);

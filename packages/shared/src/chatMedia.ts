@@ -433,6 +433,28 @@ export function extractMessagePictures(text: string): MessagePicture[] {
   return [...found.values()];
 }
 
+const WINDOWS_PATH_TERMINATOR_PATTERN = /[\s"'`<>|*?]/u;
+const WINDOWS_PATH_ROOT_IN_TOKEN_PATTERN = /(?:^|[^A-Za-z0-9._\-/\\:@])(?:[A-Za-z]:\\|\\\\)/u;
+const WINDOWS_DRIVE_SUFFIX_PATTERN = /(?:^|[^A-Za-z0-9._\-/\\:@])[A-Za-z]:$/u;
+
+function nextWindowsPathState(current: boolean, previousProse: string, chunk: string): boolean {
+  let lastTerminator = -1;
+  for (let index = chunk.length - 1; index >= 0; index -= 1) {
+    if (WINDOWS_PATH_TERMINATOR_PATTERN.test(chunk[index] ?? "")) {
+      lastTerminator = index;
+      break;
+    }
+  }
+  if (lastTerminator !== -1) {
+    return WINDOWS_PATH_ROOT_IN_TOKEN_PATTERN.test(chunk.slice(lastTerminator + 1));
+  }
+  if (current) {
+    return true;
+  }
+  const boundaryContext = `${previousProse.slice(-3)}${chunk}`;
+  return WINDOWS_PATH_ROOT_IN_TOKEN_PATTERN.test(boundaryContext);
+}
+
 function extractBlockPictures(block: string): MessagePicture[] {
   if (block.trim().length === 0) return [];
   const events = parseBlock(block);
@@ -468,18 +490,38 @@ function extractBlockPictures(block: string): MessagePicture[] {
   let codeText: string[] | null = null;
   let definitionDepth = 0;
   let prose = "";
+  let proseInWindowsPath = false;
+  const appendProse = (chunk: string) => {
+    proseInWindowsPath = nextWindowsPathState(proseInWindowsPath, prose, chunk);
+    prose += chunk;
+  };
   const flushProse = () => {
     if (prose.length > 0) {
       for (const match of findBareImagePaths(prose))
         pictures.push({ kind: "path", path: match.text });
       prose = "";
     }
+    proseInWindowsPath = false;
   };
 
   for (const [phase, token, context] of events) {
     const type = token.type;
-    // An escaped character is part of the text it sits in (`my\_shot.png`).
-    if (type === "characterEscape" || type === "escapeMarker") continue;
+    // An escaped character is part of the text it sits in (`my\_shot.png`),
+    // except inside a bare Windows path (`C:\Users\me\.threadlines\shot.png`)
+    // where `\` before punctuation (`.`, `_`, `-`) is a path separator.
+    if (type === "characterEscape") continue;
+    if (type === "escapeMarker") {
+      if (
+        phase === "enter" &&
+        definitionDepth === 0 &&
+        resources.length === 0 &&
+        codeText === null &&
+        (proseInWindowsPath || WINDOWS_DRIVE_SUFFIX_PATTERN.test(prose.slice(-3)))
+      ) {
+        appendProse(context.sliceSerialize(token));
+      }
+      continue;
+    }
     // A definition shows nothing where it is written.
     if (type === "definition") {
       definitionDepth += phase === "enter" ? 1 : -1;
@@ -488,11 +530,11 @@ function extractBlockPictures(block: string): MessagePicture[] {
     if (definitionDepth > 0) continue;
     if (phase === "enter") {
       if (type === "data" || type === "characterEscapeValue") {
-        if (resources.length === 0 && codeText === null) prose += context.sliceSerialize(token);
+        if (resources.length === 0 && codeText === null) appendProse(context.sliceSerialize(token));
         continue;
       }
       if (type === "lineEnding" && resources.length === 0 && codeText === null) {
-        prose += " ";
+        appendProse(" ");
         continue;
       }
       flushProse();

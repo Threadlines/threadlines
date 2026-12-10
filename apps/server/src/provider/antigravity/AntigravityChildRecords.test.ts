@@ -1,12 +1,13 @@
 // @effect-diagnostics nodeBuiltinImport:off
 import * as os from "node:os";
 import * as path from "node:path";
-import { mkdir, mkdtemp, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rename, rm, rmdir, symlink, writeFile } from "node:fs/promises";
 
 import { it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import { describe, expect } from "vite-plus/test";
 
+import { canMakeSymlinks } from "../../testUtils/symlinks.ts";
 import {
   type AntigravityChildrenReading,
   antigravityChildLaunches,
@@ -23,6 +24,9 @@ import {
 import { ANTIGRAVITY_TOOL_TEXT_LIMIT } from "./AntigravityToolCalls.ts";
 
 const PARENT = "7d40e54d-5977-4239-940b-246cdd81a12b";
+const symlinkDir = (target: string, dest: string) =>
+  symlink(target, dest, process.platform === "win32" ? "junction" : "dir");
+const removeDirLink = (dest: string) => (process.platform === "win32" ? rmdir(dest) : rm(dest));
 
 /** A profile with the CLI's records as agy 1.5.12+ writes them (shapes from T3 Code's fixtures). */
 async function makeProfile() {
@@ -218,7 +222,7 @@ describe("readAntigravityChildren", () => {
           await mkdir(path.join(records.brain, "child-a", ".system_generated"), {
             recursive: true,
           });
-          await symlink(
+          await symlinkDir(
             elsewhere,
             path.join(records.brain, "child-a", ".system_generated", "logs"),
           );
@@ -231,7 +235,7 @@ describe("readAntigravityChildren", () => {
           await rm(path.join(records.brain, PARENT, ".system_generated", "subagents"), {
             recursive: true,
           });
-          await symlink(
+          await symlinkDir(
             elsewhere,
             path.join(records.brain, PARENT, ".system_generated", "subagents"),
           );
@@ -392,7 +396,7 @@ describe("readAntigravityChildren", () => {
               if (swapped) return;
               swapped = true;
               await rename(messagesDir, `${messagesDir}.moved`);
-              await symlink(`${messagesDir}.moved`, messagesDir);
+              await symlinkDir(`${messagesDir}.moved`, messagesDir);
             },
           });
           expect(ancestorSwapped.available && ancestorSwapped.unreadable).toBe(1);
@@ -400,7 +404,7 @@ describe("readAntigravityChildren", () => {
 
           // Restore the directory, warm the cache again, then swap the leaf file for a symlink.
           yield* Effect.promise(async () => {
-            await rm(messagesDir);
+            await removeDirLink(messagesDir);
             await rename(`${messagesDir}.moved`, messagesDir);
             await waitPastRacyWindow();
           });
@@ -410,18 +414,20 @@ describe("readAntigravityChildren", () => {
               "call_a",
             )?.report,
           ).toBe("Other text");
-          yield* Effect.promise(async () => {
-            const externalFile = path.join(elsewhere, "spoof.json");
-            await writeFile(
-              externalFile,
-              JSON.stringify({ sender: "child-a", content: "Spoofed" }),
-            );
-            await rm(reportPath);
-            await symlink(externalFile, reportPath);
-          });
-          const third = yield* readAntigravityChildren(records.profile, PARENT, cacheOptions);
-          expect(third.available && third.unreadable).toBe(1);
-          expect(antigravityChildOf(third, "call_a")?.state).toBe("working");
+          if (canMakeSymlinks) {
+            yield* Effect.promise(async () => {
+              const externalFile = path.join(elsewhere, "spoof.json");
+              await writeFile(
+                externalFile,
+                JSON.stringify({ sender: "child-a", content: "Spoofed" }),
+              );
+              await rm(reportPath);
+              await symlink(externalFile, reportPath);
+            });
+            const third = yield* readAntigravityChildren(records.profile, PARENT, cacheOptions);
+            expect(third.available && third.unreadable).toBe(1);
+            expect(antigravityChildOf(third, "call_a")?.state).toBe("working");
+          }
           yield* Effect.promise(() => rm(elsewhere, { recursive: true, force: true }));
         }),
       ),
@@ -494,7 +500,7 @@ describe("readAntigravityChildren, refused folders", () => {
           await records.child("child-a", "call_a");
           const inbox = path.join(records.brain, "child-a", ".system_generated", "messages");
           await rm(inbox, { recursive: true });
-          await symlink(elsewhere, inbox);
+          await symlinkDir(elsewhere, inbox);
         });
         const reading = yield* readAntigravityChildren(records.profile, PARENT);
         // The child is still running, tied to no launch, and the reading says it's incomplete.
@@ -502,7 +508,7 @@ describe("readAntigravityChildren, refused folders", () => {
         expect(reading.available && reading.unreadable).toBe(1);
         // A parent inbox that is a link makes the whole reading unavailable.
         yield* Effect.promise(() =>
-          symlink(elsewhere, path.join(records.brain, PARENT, ".system_generated", "messages")),
+          symlinkDir(elsewhere, path.join(records.brain, PARENT, ".system_generated", "messages")),
         );
         expect(yield* readAntigravityChildren(records.profile, PARENT)).toEqual({
           available: false,
@@ -535,23 +541,26 @@ describe("openAntigravityProfileFile", () => {
         const swapped = yield* Effect.promise(() =>
           openAntigravityProfileFile(records.profile, segments, async () => {
             await rename(logs, `${logs}.moved`);
-            await symlink(path.join(elsewhere, "logs"), logs);
+            await symlinkDir(path.join(elsewhere, "logs"), logs);
           }),
         );
         expect(swapped).toBe("refused");
         // Put back, the same file opens, and is told apart once swapped again.
         const opened = yield* Effect.promise(async () => {
-          await rm(logs);
+          await removeDirLink(logs);
           await rename(`${logs}.moved`, logs);
           return openAntigravityProfileFile(records.profile, segments);
         });
         if (typeof opened === "string") throw new Error(`expected a file, got ${opened}`);
         expect(yield* Effect.promise(() => opened.stillHeld())).toBe(true);
-        yield* Effect.promise(async () => {
-          await rename(logs, `${logs}.moved`);
-          await symlink(path.join(elsewhere, "logs"), logs);
-        });
-        expect(yield* Effect.promise(() => opened.stillHeld())).toBe(false);
+        // Windows NTFS natively refuses renaming an ancestor directory of an open file handle.
+        if (process.platform !== "win32") {
+          yield* Effect.promise(async () => {
+            await rename(logs, `${logs}.moved`);
+            await symlinkDir(path.join(elsewhere, "logs"), logs);
+          });
+          expect(yield* Effect.promise(() => opened.stillHeld())).toBe(false);
+        }
         yield* Effect.promise(async () => {
           await opened.handle.close();
           await rm(elsewhere, { recursive: true, force: true });

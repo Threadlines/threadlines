@@ -199,3 +199,117 @@ jobs:
       - name: Dump app log on failure
         if: failure()
         run: cat "$RUNNER_TEMP/app.log" 2>/dev/null || true
+
+  windows-build:
+    name: Windows build smoke
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Vite+ and install dependencies
+        uses: ./.github/actions/setup-vp
+        with:
+          cache-mode: read
+
+      - name: Build Windows portable zip
+        shell: bash
+        run: vp run dist:desktop:artifact --platform win --target zip --arch x64 --build-version 0.2.2-smoke.0
+
+      - name: Boot Windows build and verify backend serves
+        timeout-minutes: 5
+        shell: pwsh
+        env:
+          THREADLINES_TELEMETRY_ENABLED: "false"
+        run: |
+          $ErrorActionPreference = "Stop"
+          $zip = Get-ChildItem release -Filter "*-win-x64.zip" | Select-Object -First 1
+          if (-not $zip) {
+            throw "No Windows portable zip artifact was produced."
+          }
+
+          $appDir = Join-Path $env:RUNNER_TEMP "threadlines-win-app"
+          if (Test-Path $appDir) { Remove-Item -LiteralPath $appDir -Recurse -Force }
+          Expand-Archive -LiteralPath $zip.FullName -DestinationPath $appDir -Force
+
+          $exe = Join-Path $appDir "Threadlines.exe"
+          if (-not (Test-Path $exe)) {
+            throw "Expected Threadlines.exe inside extracted portable zip at $appDir."
+          }
+
+          $conptyNode = Get-ChildItem -Path (Join-Path $appDir "resources\app.asar.unpacked") -Filter "conpty.node" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $conptyNode) {
+            throw "Expected unpacked node-pty conpty.node binary inside resources/app.asar.unpacked."
+          }
+
+          $env:THREADLINES_HOME = Join-Path $env:RUNNER_TEMP "threadlines-home"
+          $stdoutLog = Join-Path $env:RUNNER_TEMP "win-app-stdout.log"
+          $stderrLog = Join-Path $env:RUNNER_TEMP "win-app-stderr.log"
+          $proc = Start-Process -FilePath $exe -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog -PassThru
+
+          try {
+            function Test-LoopbackUrl([string]$TargetUrl) {
+              try {
+                $resp = Invoke-WebRequest -Uri $TargetUrl -UseBasicParsing -TimeoutSec 2
+                return $resp.StatusCode -ge 200 -and $resp.StatusCode -lt 400
+              } catch {
+                return $false
+              }
+            }
+
+            $url = ""
+            for ($attempt = 0; $attempt -lt 45; $attempt++) {
+              if (Test-LoopbackUrl "http://127.0.0.1:3773/") {
+                $url = "http://127.0.0.1:3773/"
+                break
+              }
+              if ($proc.HasExited) {
+                Write-Error "App process exited early with code $($proc.ExitCode)."
+                break
+              }
+              Start-Sleep -Seconds 2
+            }
+
+            if (-not $url) {
+              $ports = Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue |
+                Where-Object { $_.LocalAddress -in @("127.0.0.1", "0.0.0.0", "::1", "::") } |
+                ForEach-Object {
+                  $owner = Get-Process -Id $_.OwningProcess -ErrorAction SilentlyContinue
+                  if ($owner -and $owner.ProcessName -match "Threadlines|node|electron") {
+                    $_.LocalPort
+                  }
+                } | Sort-Object -Unique
+              foreach ($port in $ports) {
+                if (Test-LoopbackUrl "http://127.0.0.1:$port/") {
+                  $url = "http://127.0.0.1:$port/"
+                  break
+                }
+              }
+            }
+
+            if (-not $url) {
+              throw "Windows desktop backend never became reachable."
+            }
+
+            Write-Host "Windows backend serving at $url"
+            $body = (Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec 5).Content
+            Write-Host $body.Substring(0, [Math]::Min(400, $body.Length))
+          } finally {
+            if ($proc -and -not $proc.HasExited) {
+              & "$env:SystemRoot\System32\taskkill.exe" /PID $proc.Id /T /F 2>$null | Out-Null
+              $proc.WaitForExit(10000) | Out-Null
+            }
+          }
+
+      - name: Dump app logs on failure
+        if: failure()
+        shell: pwsh
+        run: |
+          foreach ($log in @("win-app-stdout.log", "win-app-stderr.log")) {
+            $path = Join-Path $env:RUNNER_TEMP $log
+            if (Test-Path $path) {
+              Write-Host "=== $log ==="
+              Get-Content -LiteralPath $path -Tail 200
+            }
+          }

@@ -8,6 +8,7 @@ import {
   readFile,
   realpath,
   rm,
+  rmdir,
   symlink,
   writeFile,
 } from "node:fs/promises";
@@ -3273,7 +3274,9 @@ it.effect(
       const symlinkThreadId = ThreadId.make("acp-symlink-cwd-thread");
       const realAssetsDir = yield* ensurePageAssetsDir(symlinkThreadId);
       const symlinkCwd = path.join(tempDir, "assets-link");
-      yield* Effect.promise(() => symlink(realAssetsDir, symlinkCwd, "dir"));
+      yield* Effect.promise(() =>
+        symlink(realAssetsDir, symlinkCwd, process.platform === "win32" ? "junction" : "dir"),
+      );
       yield* runOneTurn(supportedAdapter, symlinkThreadId, {
         cwd: symlinkCwd,
         agentPages: true,
@@ -4913,7 +4916,7 @@ it.effect(
       yield* Effect.promise(async () => {
         await mkdir(worktreeDir, { recursive: true });
         await mkdir(mainDir, { recursive: true });
-        await symlink(worktreeDir, worktreeLink);
+        await symlink(worktreeDir, worktreeLink, process.platform === "win32" ? "junction" : "dir");
       });
       const canonicalWorktreeDir = yield* Effect.promise(() => realpath(worktreeDir));
       const canonicalMainDir = yield* Effect.promise(() => realpath(mainDir));
@@ -5038,8 +5041,12 @@ rl.on("line", (line) => {
 
       // 3. Repointing the symlink to main triggers a fresh session even when requesting the same link path.
       yield* Effect.promise(async () => {
-        await rm(worktreeLink);
-        await symlink(mainDir, worktreeLink);
+        if (process.platform === "win32") {
+          await rmdir(worktreeLink);
+        } else {
+          await rm(worktreeLink);
+        }
+        await symlink(mainDir, worktreeLink, process.platform === "win32" ? "junction" : "dir");
       });
       const retargetedRequiredExit = yield* adapter
         .startSession({

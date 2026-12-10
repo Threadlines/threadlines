@@ -6,6 +6,7 @@ import * as Effect from "effect/Effect";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 
 import { ANTIGRAVITY_APP_DATA_DIR } from "./AntigravityRelease.ts";
+import { canMakeSymlinks } from "../../testUtils/symlinks.ts";
 import { scrubSwarmSnapshot } from "../../secrets/readBackScrubbing.ts";
 import { makeSecretScrubber } from "../../secrets/SecretScrubber.ts";
 import {
@@ -500,22 +501,44 @@ describe("AntigravitySwarmBoard", () => {
   it("rejects path traversal ids and symlinked swarm files", async () => {
     const { profileDir, brain } = await makeProfile();
     const parentId = "coord-1";
-    const outsideFile = NodePath.join(profileDir, "outside.json");
+    const outsideDir = NodePath.join(profileDir, "outside-swarm");
+    const outsideFile = NodePath.join(outsideDir, "members.json");
+    await NodeFSP.mkdir(outsideDir, { recursive: true });
     await NodeFSP.writeFile(outsideFile, JSON.stringify({ title: "Outside", members: {} }), "utf8");
-    await NodeFSP.mkdir(brain(parentId, ".system_generated", "swarm"), { recursive: true });
-    await NodeFSP.symlink(
-      outsideFile,
-      brain(parentId, ".system_generated", "swarm", "members.json"),
-    );
 
-    const symlinkResult = await Effect.runPromise(
+    // Directory link/junction escaping the profile must be refused on every OS.
+    const linkedParentId = "coord-linked-dir";
+    await NodeFSP.mkdir(brain(linkedParentId, ".system_generated"), { recursive: true });
+    await NodeFSP.symlink(
+      outsideDir,
+      brain(linkedParentId, ".system_generated", "swarm"),
+      process.platform === "win32" ? "junction" : "dir",
+    );
+    const linkedDirResult = await Effect.runPromise(
       readAntigravitySwarmState(profileDir, {
-        sessionId: parentId,
-        swarmId: "thread-1::coord-1",
+        sessionId: linkedParentId,
+        swarmId: `thread-1::${linkedParentId}`,
         sessionLive: true,
       }),
     );
-    expect(symlinkResult).toBeUndefined();
+    expect(linkedDirResult).toBeUndefined();
+
+    if (canMakeSymlinks) {
+      await NodeFSP.mkdir(brain(parentId, ".system_generated", "swarm"), { recursive: true });
+      await NodeFSP.symlink(
+        outsideFile,
+        brain(parentId, ".system_generated", "swarm", "members.json"),
+      );
+
+      const symlinkResult = await Effect.runPromise(
+        readAntigravitySwarmState(profileDir, {
+          sessionId: parentId,
+          swarmId: "thread-1::coord-1",
+          sessionLive: true,
+        }),
+      );
+      expect(symlinkResult).toBeUndefined();
+    }
 
     const traversalResult = await Effect.runPromise(
       readAntigravitySwarmState(profileDir, {

@@ -43,6 +43,7 @@ const notarizeAfterSign = require("../apps/desktop/resources/notarize-after-sign
   verifyBundledMacHelper(
     appPath: string,
     options?: {
+      checkExecutable?: (helperPath: string) => void;
       verifySignature?: (helperPath: string) => void;
       inspectSignature?: (helperPath: string, arch: string) => string;
       readArchs?: (binaryPath: string) => string[];
@@ -296,17 +297,32 @@ it("verifies the bundled macOS computer-use helper before notarizing", () => {
 
     mkdirSync(join(appPath, "Contents", "Resources", "bin"), { recursive: true });
     writeFileSync(helperPath, "binary");
-    chmodSync(helperPath, 0o644);
-    expect(() =>
-      notarizeAfterSign.verifyBundledMacHelper(appPath, {
-        verifySignature: () => {},
-        inspectSignature: () => validSignature,
-        readArchs: () => ["x86_64", "arm64"],
-        resolveAppExecutable: () => appExecutable,
-      }),
-    ).toThrow(/is not executable/u);
-
-    chmodSync(helperPath, 0o755);
+    if (process.platform === "win32") {
+      // Windows NTFS has no POSIX execute bit (`fs.constants.X_OK` checks existence only),
+      // so verify the non-executable error branch via the checkExecutable hook.
+      expect(() =>
+        notarizeAfterSign.verifyBundledMacHelper(appPath, {
+          checkExecutable: () => {
+            throw Object.assign(new Error("EACCES"), { code: "EACCES" });
+          },
+          verifySignature: () => {},
+          inspectSignature: () => validSignature,
+          readArchs: () => ["x86_64", "arm64"],
+          resolveAppExecutable: () => appExecutable,
+        }),
+      ).toThrow(/is not executable/u);
+    } else {
+      chmodSync(helperPath, 0o644);
+      expect(() =>
+        notarizeAfterSign.verifyBundledMacHelper(appPath, {
+          verifySignature: () => {},
+          inspectSignature: () => validSignature,
+          readArchs: () => ["x86_64", "arm64"],
+          resolveAppExecutable: () => appExecutable,
+        }),
+      ).toThrow(/is not executable/u);
+      chmodSync(helperPath, 0o755);
+    }
     expect(() =>
       notarizeAfterSign.verifyBundledMacHelper(appPath, {
         verifySignature: () => {},

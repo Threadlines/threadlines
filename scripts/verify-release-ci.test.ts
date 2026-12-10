@@ -1,9 +1,10 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 import { assert, it } from "@effect/vitest";
 
 import { evaluateRequiredChecks } from "./verify-release-ci.ts";
+import { WINDOWS_SERVER_TEST_FILES } from "./windows-ci-tests.ts";
 
 const CHECK = "Format, Lint, Typecheck, Test, Build";
 
@@ -192,6 +193,38 @@ it("keeps deployment, service-worker, Linux runner pin, and CLAUDE.md shim invar
   };
   assert.equal(wrangler.observability?.logs?.invocation_logs, false);
   assert.equal(wrangler.workers_dev, true);
+
+  // Windows CI guardrails must stay active in ci.yml (gated by quality_gate),
+  // desktop-smoke.yml must include a Windows build smoke job, and every curated
+  // Windows server regression test path must exist on disk.
+  const ciWorkflow = repoFile(".github/workflows/ci.yml");
+  assert.match(ciWorkflow, /^\s{2}windows_test:\s*$/m, "ci.yml must define a windows_test job");
+  assert.match(
+    ciWorkflow,
+    /windows_test:[\s\S]*?runs-on:\s*windows-latest/,
+    "ci.yml windows_test job must run on windows-latest",
+  );
+  assert.match(
+    ciWorkflow,
+    /quality_gate:[\s\S]*?needs:\s*\[[^\]]*\bwindows_test\b[^\]]*\]/,
+    "ci.yml quality_gate must require windows_test",
+  );
+  const desktopSmokeWorkflow = repoFile(".github/workflows/desktop-smoke.yml");
+  assert.match(
+    desktopSmokeWorkflow,
+    /windows-build:[\s\S]*?runs-on:\s*windows-latest/,
+    "desktop-smoke.yml must define a windows-build smoke job on windows-latest",
+  );
+  assert.isAbove(WINDOWS_SERVER_TEST_FILES.length, 0);
+  for (const relativeTestPath of WINDOWS_SERVER_TEST_FILES) {
+    const absoluteTestPath = fileURLToPath(
+      new URL(`../apps/server/${relativeTestPath}`, import.meta.url),
+    );
+    assert.isTrue(
+      existsSync(absoluteTestPath),
+      `Windows CI server test file missing: apps/server/${relativeTestPath}`,
+    );
+  }
 
   // Claude Code loader shim stays pointed at AGENTS.md, and kept agent docs stay within byte budgets.
   assert.equal(repoFile("CLAUDE.md").trim(), "@AGENTS.md");

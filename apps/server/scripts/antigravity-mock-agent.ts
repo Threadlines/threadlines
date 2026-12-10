@@ -892,6 +892,10 @@ const program = Effect.gen(function* () {
             ],
           });
         if (promptsSeen === 1) {
+          const secondGhView =
+            process.platform === "win32"
+              ? "gh pr view 101 --json state"
+              : "gh pr view 102 --json body";
           yield* ask(
             {
               toolCallId: "call_gh_view_1",
@@ -902,13 +906,13 @@ const program = Effect.gen(function* () {
             },
             { title: "Network access", message: "Runs outside the terminal sandbox." },
           );
-          // Covered by the `gh pr view` session grant.
+          // Covered by the `gh pr view` session grant (exact match on Windows; prefix on POSIX).
           yield* ask({
             toolCallId: "call_gh_view_2",
-            title: "gh pr view 102 --json body",
+            title: secondGhView,
             kind: "execute",
             status: "pending",
-            rawInput: { CommandLine: "gh pr view 102 --json body" },
+            rawInput: { CommandLine: secondGhView },
           });
           // Mutating sibling: must still ask.
           yield* ask({
@@ -958,12 +962,16 @@ const program = Effect.gen(function* () {
           return { stopReason: "end_turn" as const };
         }
         // Second turn (sent in plan mode): prior `gh pr view` grant must not auto-approve.
+        const planGhView =
+          process.platform === "win32"
+            ? "gh pr view 101 --json state"
+            : "gh pr view 103 --json state";
         yield* ask({
           toolCallId: "call_gh_view_plan",
-          title: "gh pr view 103 --json state",
+          title: planGhView,
           kind: "execute",
           status: "pending",
-          rawInput: { CommandLine: "gh pr view 103 --json state" },
+          rawInput: { CommandLine: planGhView },
         });
         yield* say(sessionId, "Plan turn done.");
         yield* modelCallEnds(sessionId);
@@ -1005,6 +1013,14 @@ const program = Effect.gen(function* () {
             status: "completed",
           });
 
+          const secondAutoReviewCmd =
+            process.platform === "win32"
+              ? "gh pr view 201 --json state"
+              : "gh pr view 202 --json body";
+          const hookAutoReviewCmd =
+            process.platform === "win32"
+              ? "gh pr view 201 --json state"
+              : "gh pr view 203 --json state";
           // 2. Ordinary default_grant escalation: offers acceptForSession; user grants session scope.
           yield* ask(
             {
@@ -1020,10 +1036,10 @@ const program = Effect.gen(function* () {
           yield* ask(
             {
               toolCallId: "call_gh_view_2",
-              title: "gh pr view 202 --json body",
+              title: secondAutoReviewCmd,
               kind: "execute",
               status: "pending",
-              rawInput: { CommandLine: "gh pr view 202 --json body" },
+              rawInput: { CommandLine: secondAutoReviewCmd },
             },
             { decision: "escalated", mode: "auto", trigger: { type: "default_grant" } },
           );
@@ -1031,10 +1047,10 @@ const program = Effect.gen(function* () {
           yield* ask(
             {
               toolCallId: "call_gh_view_hook",
-              title: "gh pr view 203 --json state",
+              title: hookAutoReviewCmd,
               kind: "execute",
               status: "pending",
-              rawInput: { CommandLine: "gh pr view 203 --json state" },
+              rawInput: { CommandLine: hookAutoReviewCmd },
             },
             {
               decision: "escalated",

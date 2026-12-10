@@ -76,15 +76,33 @@ describe("threadlines/no-faded-muted-foreground", () => {
 });
 
 describe("threadlines/no-raw-shell-spawn", () => {
-  const rule = createOxlintRuleHarness("threadlines/no-raw-shell-spawn", {
+  const providerRule = createOxlintRuleHarness("threadlines/no-raw-shell-spawn", {
     filename: "apps/server/src/provider/codex/Example.ts",
   });
-  const allowed = createOxlintRuleHarness("threadlines/no-raw-shell-spawn", {
+  const serverRule = createOxlintRuleHarness("threadlines/no-raw-shell-spawn", {
+    filename: "apps/server/src/vcs/Example.ts",
+  });
+  const desktopRule = createOxlintRuleHarness("threadlines/no-raw-shell-spawn", {
+    filename: "apps/desktop/src/backend/Example.ts",
+  });
+  const allowedRegistry = createOxlintRuleHarness("threadlines/no-raw-shell-spawn", {
     filename: "apps/server/src/provider/acpRegistry/AcpRegistryLaunch.ts",
   });
-  rule.valid("allows shell: false", `export const opts = { shell: false };`);
-  rule.invalid("forbids shell: true in providers", `export const opts = { shell: true };`);
-  allowed.valid("allows AcpRegistryLaunch.ts", `export const opts = { shell: true };`);
+  const allowedCliSpawn = createOxlintRuleHarness("threadlines/no-raw-shell-spawn", {
+    filename: "apps/server/src/cliSpawn.ts",
+  });
+  providerRule.valid("allows shell: false", `export const opts = { shell: false };`);
+  providerRule.invalid("forbids shell: true in providers", `export const opts = { shell: true };`);
+  serverRule.invalid(
+    "forbids shell: true in server runtime",
+    `export const opts = { shell: true };`,
+  );
+  desktopRule.invalid(
+    "forbids shell: true in desktop runtime",
+    `export const opts = { shell: true };`,
+  );
+  allowedRegistry.valid("allows AcpRegistryLaunch.ts", `export const opts = { shell: true };`);
+  allowedCliSpawn.valid("allows cliSpawn.ts", `export const opts = { shell: true };`);
 });
 
 describe("threadlines/no-restricted-provider-imports", () => {

@@ -4,6 +4,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import { assertSuccess } from "@effect/vitest/utils";
 import { randomUUIDv4 } from "@threadlines/shared/uuid";
+import { withUsualCommandLookup } from "@threadlines/shared/windowsCommandLookup";
 import * as Effect from "effect/Effect";
 import * as Base64 from "effect/encoding/Base64";
 import * as Fiber from "effect/Fiber";
@@ -901,7 +902,7 @@ it.layer(NodeServices.layer)("launchEditorProcess", (it) => {
           stdin: "ignore",
           stdout: "ignore",
           stderr: "ignore",
-          ...(isWin32 ? { env: process.env, extendEnv: false } : {}),
+          ...(isWin32 ? { env: withUsualCommandLookup(process.env), extendEnv: false } : {}),
         }),
       );
       assert.equal(didUnref, true);
@@ -1012,7 +1013,9 @@ it.layer(NodeServices.layer)("launchEditorProcess", (it) => {
         stdin: "ignore",
         stdout: "ignore",
         stderr: "ignore",
-        ...(process.platform === "win32" ? { env: process.env, extendEnv: false } : {}),
+        ...(process.platform === "win32"
+          ? { env: withUsualCommandLookup(process.env), extendEnv: false }
+          : {}),
       });
     }),
   );

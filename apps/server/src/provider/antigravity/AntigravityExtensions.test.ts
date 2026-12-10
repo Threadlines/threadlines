@@ -1,4 +1,3 @@
-import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -6,6 +5,9 @@ import { join } from "node:path";
 
 import { assert, describe, it } from "@effect/vitest";
 import { ProviderInstanceId } from "@threadlines/contracts";
+
+import { canMakeSymlinks } from "../../testUtils/symlinks.ts";
+import { makeZip } from "../testUtils/archiveFixtures.ts";
 
 import {
   ANTIGRAVITY_EAGER_TOKEN_LIMIT,
@@ -482,20 +484,24 @@ describe("AntigravityExtensions", () => {
       );
       await fs.writeFile(join(srcDir, "rules", "AGENTS.md"), "# Rule\n");
 
-      const zipPath = join(root, "demo-kit.zip");
-      execFileSync("python3", [
-        "-c",
-        `import os, sys, zipfile
-src, dst = sys.argv[1], sys.argv[2]
-with zipfile.ZipFile(dst, "w") as zf:
-  for r, _, files in os.walk(src):
-    for f in files:
-      full = os.path.join(r, f)
-      zf.write(full, os.path.relpath(full, src))`,
-        srcDir,
-        zipPath,
+      const zipBytes = makeZip([
+        {
+          name: "plugin.json",
+          data: await fs.readFile(join(srcDir, "plugin.json")),
+        },
+        {
+          name: "skills/hello-skill/SKILL.md",
+          data: await fs.readFile(join(srcDir, "skills", "hello-skill", "SKILL.md")),
+        },
+        {
+          name: "mcp_config.json",
+          data: await fs.readFile(join(srcDir, "mcp_config.json")),
+        },
+        {
+          name: "rules/AGENTS.md",
+          data: await fs.readFile(join(srcDir, "rules", "AGENTS.md")),
+        },
       ]);
-      const zipBytes = await fs.readFile(zipPath);
       const zipSha256 = createHash("sha256").update(zipBytes).digest("hex");
       const archiveUrl = "https://www.gstatic.com/antigravity/plugins/demo-kit/demo-kit.zip";
 
@@ -638,6 +644,7 @@ with zipfile.ZipFile(dst, "w") as zf:
       await fs.symlink(
         join(profileB, "config", "plugins"),
         antigravityProfilePluginsDir(profileDir),
+        process.platform === "win32" ? "junction" : "dir",
       );
       let uninstallErr: unknown;
       try {
@@ -651,7 +658,11 @@ with zipfile.ZipFile(dst, "w") as zf:
         .then(() => true)
         .catch(() => false);
       assert.isTrue(victimStillExists);
-      await fs.unlink(antigravityProfilePluginsDir(profileDir));
+      if (process.platform === "win32") {
+        await fs.rmdir(antigravityProfilePluginsDir(profileDir));
+      } else {
+        await fs.unlink(antigravityProfilePluginsDir(profileDir));
+      }
 
       // 2. Copied MCP entry pointing MCP_REMOTE_CONFIG_DIR at profileB must NOT touch profileB tokens.
       const url = "https://mcp.posthog.com/mcp";
@@ -813,13 +824,22 @@ with zipfile.ZipFile(dst, "w") as zf:
       await fs.writeFile(join(outsideDir, "plugin.json"), JSON.stringify({ name: "leaked" }));
 
       const projectDir = join(root, "repo");
-      await fs.mkdir(join(projectDir, ".agents", "plugins", "escape-manifest"), {
-        recursive: true,
-      });
-      await fs.symlink(
-        join(outsideDir, "plugin.json"),
-        join(projectDir, ".agents", "plugins", "escape-manifest", "plugin.json"),
-      );
+      await fs.mkdir(join(projectDir, ".agents", "plugins"), { recursive: true });
+      if (canMakeSymlinks) {
+        await fs.mkdir(join(projectDir, ".agents", "plugins", "escape-manifest"), {
+          recursive: true,
+        });
+        await fs.symlink(
+          join(outsideDir, "plugin.json"),
+          join(projectDir, ".agents", "plugins", "escape-manifest", "plugin.json"),
+        );
+      } else {
+        await fs.symlink(
+          outsideDir,
+          join(projectDir, ".agents", "plugins", "escape-manifest"),
+          "junction",
+        );
+      }
       await fs.mkdir(join(projectDir, ".agents", "plugins", "escape-agents"), { recursive: true });
       await fs.writeFile(
         join(projectDir, ".agents", "plugins", "escape-agents", "plugin.json"),
@@ -828,6 +848,7 @@ with zipfile.ZipFile(dst, "w") as zf:
       await fs.symlink(
         outsideDir,
         join(projectDir, ".agents", "plugins", "escape-agents", "agents"),
+        process.platform === "win32" ? "junction" : "dir",
       );
       await fs.writeFile(
         join(projectDir, ".agents", "mcp_config.json"),
@@ -1143,10 +1164,21 @@ with zipfile.ZipFile(dst, "w") as zf:
       );
       // Symlinked workflow outside projectBoundary must be ignored.
       await fs.writeFile(join(outsideDir, "escape.md"), "---\nname: escape\n---\n");
-      await fs.symlink(
-        join(outsideDir, "escape.md"),
-        join(projectDir, ".agents", "workflows", "escape.md"),
+      await fs.writeFile(
+        join(outsideDir, "workflow.json"),
+        JSON.stringify({ name: "escape-dir", description: "Outside workflow" }),
       );
+      await fs.symlink(
+        outsideDir,
+        join(projectDir, ".agents", "workflows", "escape-dir"),
+        process.platform === "win32" ? "junction" : "dir",
+      );
+      if (canMakeSymlinks) {
+        await fs.symlink(
+          join(outsideDir, "escape.md"),
+          join(projectDir, ".agents", "workflows", "escape.md"),
+        );
+      }
 
       // Configure two MCP servers: one lazy-by-default with 25 large schemas and 1 eager + 2 disabled tools,
       // and one whose tool cache has a corrupt JSON file (partial/truncated).

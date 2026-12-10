@@ -8,7 +8,7 @@ import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Logger from "effect/Logger";
 import * as TestClock from "effect/testing/TestClock";
-import { vi } from "vite-plus/test";
+import { afterEach, vi } from "vite-plus/test";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Layer from "effect/Layer";
 
@@ -67,6 +67,10 @@ function waitUntil(predicate: () => boolean, timeoutMs = 2_000): Effect.Effect<v
 }
 
 describe("EventNdjsonLogger", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
   it.effect("removes old provider log files without touching unrelated files", () =>
     Effect.gen(function* () {
       const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "t3-provider-log-cleanup-"));
@@ -429,7 +433,7 @@ describe("EventNdjsonLogger", () => {
         await Reflect.apply(realAppendFile, fs.promises, args);
       });
 
-      try {
+      const program = Effect.gen(function* () {
         yield* TestClock.setTime(0);
         logger = yield* makeEventNdjsonLogger(basePath, {
           stream: "canonical",
@@ -459,15 +463,24 @@ describe("EventNdjsonLogger", () => {
 
         failWritesAfterFirst = false;
         yield* TestClock.adjust("1 millis");
-        yield* waitUntil(() => appendAttempts >= 4);
+        // Attempt 1 = evt-1, attempt 2 = evt-2 (failed), attempts 3..5 = evt-2, evt-3, evt-4.
+        yield* waitUntil(() => appendAttempts >= 5);
         yield* TestClock.adjust("1 second");
         yield* waitUntil(() => {
           const entries = fs
             .readdirSync(tempDir)
             .filter((entry) => entry === "_global.log" || entry.startsWith("_global.log."));
-          return entries.some((entry) =>
-            fs.readFileSync(path.join(tempDir, entry), "utf8").includes("evt-4"),
-          );
+          return entries.some((entry) => {
+            try {
+              return fs.readFileSync(path.join(tempDir, entry), "utf8").includes("evt-4");
+            } catch (error) {
+              const code = (error as NodeJS.ErrnoException).code;
+              if (code === "ENOENT" || code === "EBUSY" || code === "EPERM") {
+                return false;
+              }
+              throw error;
+            }
+          });
         });
         const payloadIds = fs
           .readdirSync(tempDir)
@@ -481,13 +494,19 @@ describe("EventNdjsonLogger", () => {
           )
           .toSorted();
         assert.deepEqual(payloadIds, ["evt-1", "evt-2", "evt-3", "evt-4"]);
-      } finally {
-        if (logger) {
-          yield* logger.close();
-        }
-        appendSpy.mockRestore();
-        fs.rmSync(tempDir, { recursive: true, force: true });
-      }
+      });
+
+      yield* program.pipe(
+        Effect.ensuring(
+          Effect.gen(function* () {
+            if (logger) {
+              yield* logger.close();
+            }
+            appendSpy.mockRestore();
+            fs.rmSync(tempDir, { recursive: true, force: true });
+          }),
+        ),
+      );
     }),
   );
 
@@ -507,7 +526,7 @@ describe("EventNdjsonLogger", () => {
         await Reflect.apply(realAppendFile, fs.promises, args);
       });
 
-      try {
+      const program = Effect.gen(function* () {
         yield* TestClock.setTime(0);
         logger = yield* makeEventNdjsonLogger(basePath, {
           stream: "canonical",
@@ -546,13 +565,19 @@ describe("EventNdjsonLogger", () => {
         assert.equal(persistedBytes <= 500, true);
         assert.equal(persistedRecords > 0, true);
         assert.equal(persistedRecords < 20, true);
-      } finally {
-        if (logger) {
-          yield* logger.close();
-        }
-        appendSpy.mockRestore();
-        fs.rmSync(tempDir, { recursive: true, force: true });
-      }
+      });
+
+      yield* program.pipe(
+        Effect.ensuring(
+          Effect.gen(function* () {
+            if (logger) {
+              yield* logger.close();
+            }
+            appendSpy.mockRestore();
+            fs.rmSync(tempDir, { recursive: true, force: true });
+          }),
+        ),
+      );
     }),
   );
 

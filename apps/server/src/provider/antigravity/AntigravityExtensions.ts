@@ -16,7 +16,7 @@
  *
  * @module provider/antigravity/AntigravityExtensions
  */
-import { spawn, type ChildProcess } from "node:child_process";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import * as fs from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -35,6 +35,7 @@ import type {
   ProviderExtensionPluginDetail,
   ProviderExtensionSkill,
 } from "@threadlines/contracts";
+import { resolveWindowsSystemExecutable } from "@threadlines/shared/shell";
 import type * as EffectAcpSchema from "effect-acp/schema";
 
 import { COMMANDS_MCP_SERVER_NAME } from "../../mcp/commandTools.ts";
@@ -1976,8 +1977,9 @@ async function removeImportManifestEntry(profileDir: string, pluginName: string)
 }
 
 /**
- * Terminates a detached child process and its POSIX process group cleanly, escalating from
- * SIGTERM to SIGKILL if needed, and waits until the child has exited (capped at 3s).
+ * Terminates a detached child process and its process group/tree cleanly, escalating from
+ * SIGTERM to SIGKILL if needed on POSIX or invoking `taskkill /PID <pid> /T /F` on Windows,
+ * and waits until the child has exited (capped at 3s).
  */
 export function terminateAntigravityChildProcessGroup(child: ChildProcess): Promise<void> {
   if (child.exitCode !== null || child.signalCode !== null) {
@@ -1985,7 +1987,18 @@ export function terminateAntigravityChildProcessGroup(child: ChildProcess): Prom
   }
   const pid = child.pid;
   const sendSignal = (signal: NodeJS.Signals) => {
-    if (process.platform !== "win32" && typeof pid === "number" && pid > 0) {
+    if (process.platform === "win32" && typeof pid === "number" && pid > 0) {
+      try {
+        execFile(
+          resolveWindowsSystemExecutable("taskkill.exe"),
+          ["/PID", String(pid), "/T", "/F"],
+          { timeout: 3_000, windowsHide: true },
+          () => {},
+        );
+      } catch {
+        // Fall through to direct child.kill below.
+      }
+    } else if (process.platform !== "win32" && typeof pid === "number" && pid > 0) {
       try {
         process.kill(-pid, signal);
         return;
@@ -2273,7 +2286,19 @@ export async function uninstallAntigravityPlugin(input: {
       throw new Error(`Refusing to uninstall plugin outside profile plugins folder: ${target}`);
     }
     if (targetLstat.isSymbolicLink()) {
-      await fs.unlink(target);
+      try {
+        await fs.unlink(target);
+      } catch (error) {
+        const code =
+          typeof error === "object" && error !== null && "code" in error
+            ? (error as { readonly code?: unknown }).code
+            : undefined;
+        if (process.platform === "win32" && (code === "EPERM" || code === "EISDIR")) {
+          await fs.rmdir(target);
+        } else {
+          throw error;
+        }
+      }
     } else {
       await fs.rm(target, { recursive: true, force: true });
     }

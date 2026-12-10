@@ -944,7 +944,7 @@ it.effect("rejects relative gitBinaryPath values in discovery without spawning t
     assert.strictEqual(gitItem.status, "missing");
     assert.match(
       Option.getOrElse(gitItem.detail, () => ""),
-      /absolute path/iu,
+      /absolute(?:\s+Windows)?\s+path/iu,
     );
     assert.strictEqual(invokedCommands.includes("./tools/git"), false);
   }).pipe(Effect.provide(testLayer));
