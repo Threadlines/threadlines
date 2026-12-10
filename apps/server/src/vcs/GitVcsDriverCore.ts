@@ -94,6 +94,8 @@ import {
 const isGitCommandError = Schema.is(GitCommandError);
 
 const DEFAULT_TIMEOUT_MS = 30_000;
+const WINDOWS_NO_LAZY_FETCH: ReadonlyArray<string> =
+  process.platform === "win32" ? ["--no-lazy-fetch"] : [];
 const DEFAULT_MAX_OUTPUT_BYTES = 1_000_000;
 const OUTPUT_TRUNCATED_MARKER = "\n\n[truncated]";
 const PREPARED_COMMIT_PATCH_MAX_OUTPUT_BYTES = 12_000;
@@ -1601,6 +1603,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       "GitVcsDriver.isBranchNameTaken",
       cwd,
       [
+        ...WINDOWS_NO_LAZY_FETCH,
         "for-each-ref",
         "--count=1",
         "--format=%(refname)",
@@ -1624,10 +1627,15 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     const parentRefs = namespaces.flatMap((namespace) =>
       parents.map((parent) => `${namespace}/${parent}`),
     );
-    return executeGit("GitVcsDriver.isParentBranchNameTaken", cwd, ["cat-file", "--batch-check"], {
-      stdin: `${parentRefs.join("\n")}\n`,
-      timeoutMs: 5_000,
-    }).pipe(
+    return executeGit(
+      "GitVcsDriver.isParentBranchNameTaken",
+      cwd,
+      [...WINDOWS_NO_LAZY_FETCH, "cat-file", "--batch-check"],
+      {
+        stdin: `${parentRefs.join("\n")}\n`,
+        timeoutMs: 5_000,
+      },
+    ).pipe(
       Effect.map((result) =>
         result.stdout
           .split("\n")
@@ -3897,13 +3905,25 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       executeGit(
         "GitVcsDriver.evaluateForcePushTarget.isLocalAncestorOfRemote",
         input.cwd,
-        ["merge-base", "--is-ancestor", input.details.headSha, probe.remoteHeadSha],
+        [
+          ...WINDOWS_NO_LAZY_FETCH,
+          "merge-base",
+          "--is-ancestor",
+          input.details.headSha,
+          probe.remoteHeadSha,
+        ],
         { allowNonZeroExit: true, timeoutMs: 5_000 },
       ).pipe(Effect.catch(() => Effect.succeed({ exitCode: 128, stdout: "", stderr: "" }))),
       executeGit(
         "GitVcsDriver.evaluateForcePushTarget.isRemoteAncestorOfLocal",
         input.cwd,
-        ["merge-base", "--is-ancestor", probe.remoteHeadSha, input.details.headSha],
+        [
+          ...WINDOWS_NO_LAZY_FETCH,
+          "merge-base",
+          "--is-ancestor",
+          probe.remoteHeadSha,
+          input.details.headSha,
+        ],
         { allowNonZeroExit: true, timeoutMs: 5_000 },
       ).pipe(Effect.catch(() => Effect.succeed({ exitCode: 128, stdout: "", stderr: "" }))),
     ]);
@@ -4540,6 +4560,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         "GitVcsDriver.listStashRecoveryRefs",
         cwd,
         [
+          ...WINDOWS_NO_LAZY_FETCH,
           "for-each-ref",
           "--format=%(objectname)%09%(refname)",
           THREADLINES_STASH_RECOVERY_REF_PREFIX,
@@ -4822,7 +4843,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     localSha: string,
     upstreamSha: string,
   ) {
-    const args = ["merge-base", localSha, upstreamSha] as const;
+    const args = [...WINDOWS_NO_LAZY_FETCH, "merge-base", localSha, upstreamSha] as const;
     const result = yield* executeGit("GitVcsDriver.pullCurrentBranch.mergeBase", cwd, args, {
       allowNonZeroExit: true,
       timeoutMs: 10_000,
@@ -4846,7 +4867,13 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     localSha: string,
     upstreamSha: string,
   ) {
-    const args = ["merge-base", "--is-ancestor", localSha, upstreamSha] as const;
+    const args = [
+      ...WINDOWS_NO_LAZY_FETCH,
+      "merge-base",
+      "--is-ancestor",
+      localSha,
+      upstreamSha,
+    ] as const;
     const result = yield* executeGit("GitVcsDriver.pullCurrentBranch.fastForwardCheck", cwd, args, {
       allowNonZeroExit: true,
       timeoutMs: 10_000,
@@ -5489,7 +5516,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       const result = yield* executeGit(
         "GitVcsDriver.branchExists",
         input.cwd,
-        ["for-each-ref", "--format=%(refname)%09%(symref)", expectedRef],
+        [...WINDOWS_NO_LAZY_FETCH, "for-each-ref", "--format=%(refname)%09%(symref)", expectedRef],
         {
           allowNonZeroExit: true,
           timeoutMs: 5_000,
@@ -5818,7 +5845,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         const behind = yield* executeGit(
           "GitVcsDriver.listWorktreeStatuses.baseFreshness",
           cwd,
-          ["merge-base", "--is-ancestor", baseRef, remoteRef],
+          [...WINDOWS_NO_LAZY_FETCH, "merge-base", "--is-ancestor", baseRef, remoteRef],
           { timeoutMs: 5_000, allowNonZeroExit: true },
         );
         if (behind.exitCode === 0) {
@@ -6093,7 +6120,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       const mergeBase = yield* executeGit(
         "GitVcsDriver.listWorktreeStatuses.mergeBase",
         cwd,
-        ["merge-base", base, tip],
+        [...WINDOWS_NO_LAZY_FETCH, "merge-base", base, tip],
         { timeoutMs: 10_000, allowNonZeroExit: true },
       );
       // Exit 1 is git's specific "no merge base"; anything higher is a broken
@@ -6357,6 +6384,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           metadataCwd,
           [
             ...gitDirArgs,
+            ...WINDOWS_NO_LAZY_FETCH,
             "for-each-ref",
             "--format=%(refname)%09%(committerdate:unix)%09%(symref)",
             "refs/heads",
@@ -7263,7 +7291,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     const localIsBehind = yield* executeGit(
       "GitVcsDriver.resolveFreshWorktreeBase.isAncestor",
       input.cwd,
-      ["merge-base", "--is-ancestor", input.branch, upstreamRef],
+      [...WINDOWS_NO_LAZY_FETCH, "merge-base", "--is-ancestor", input.branch, upstreamRef],
       { allowNonZeroExit: true },
     ).pipe(Effect.map((result) => result.exitCode === 0));
     return localIsBehind
@@ -7683,6 +7711,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       "GitVcsDriver.listWorktreeSnapshots",
       cwd,
       [
+        ...WINDOWS_NO_LAZY_FETCH,
         "for-each-ref",
         "--sort=-committerdate",
         "--format=%(refname)%00%(objectname)%00%(tree)%00%(committerdate:iso-strict)%00%(contents)%1e",
@@ -7743,6 +7772,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       operation,
       cwd,
       [
+        ...WINDOWS_NO_LAZY_FETCH,
         "for-each-ref",
         "--format=%(refname)%00%(objectname)%00%(tree)%00%(committerdate:iso-strict)%00%(contents)%1e",
         trimmedRef,
@@ -8905,7 +8935,12 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         ? yield* executeGit(
             "GitVcsDriver.switchRef.localTrackingBranch",
             input.cwd,
-            ["for-each-ref", "--format=%(refname:short)\t%(upstream:short)", "refs/heads"],
+            [
+              ...WINDOWS_NO_LAZY_FETCH,
+              "for-each-ref",
+              "--format=%(refname:short)\t%(upstream:short)",
+              "refs/heads",
+            ],
             {
               timeoutMs: 5_000,
               allowNonZeroExit: true,
@@ -9026,7 +9061,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       const targetExists = yield* executeGit(
         `${operation}.verifyTarget`,
         input.cwd,
-        ["cat-file", "-e", `${targetSha}^{commit}`],
+        [...WINDOWS_NO_LAZY_FETCH, "cat-file", "-e", `${targetSha}^{commit}`],
         {
           allowNonZeroExit: true,
           timeoutMs: 5_000,

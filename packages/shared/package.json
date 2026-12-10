@@ -598,6 +598,10 @@
     "./deviceAccessibility": {
       "types": "./src/deviceAccessibility.ts",
       "import": "./src/deviceAccessibility.ts"
+    },
+    "./windowsPowerShellWorker": {
+      "types": "./src/windowsPowerShellWorker.ts",
+      "import": "./src/windowsPowerShellWorker.ts"
     }
   },
   "scripts": {

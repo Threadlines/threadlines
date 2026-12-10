@@ -129,6 +129,31 @@ const LS_TREE_OPTIONS = new Set([
   "--long",
 ]);
 const CAT_FILE_SAFE_OPTIONS = new Set(["-t", "-s", "-e"]);
+const CAT_FILE_SAFE_TYPES = new Set(["commit", "blob", "tree"]);
+const CAT_FILE_BATCH_SAFE_ATOMS = new Set([
+  "objectname",
+  "objecttype",
+  "objectsize",
+  "objectsize:disk",
+  "deltabase",
+  "rest",
+]);
+const FOR_EACH_REF_SAFE_ATOMS = new Set([
+  "refname",
+  "refname:short",
+  "objectname",
+  "objecttype",
+  "*objecttype",
+  "objectsize",
+  "symref",
+  "upstream",
+  "upstream:short",
+  "committerdate:unix",
+  "committerdate:iso-strict",
+  "tree",
+  "contents",
+]);
+const FOR_EACH_REF_SAFE_SORTS = new Set(["refname", "-refname", "committerdate", "-committerdate"]);
 const DIFF_TREE_SAFE_OPTIONS = new Set([
   "--no-commit-id",
   "--name-only",
@@ -156,6 +181,71 @@ function isCommitRevision(arg: string, allowTreePeel = false): boolean {
     arg.slice(peel) === "^{commit}" ||
     (allowTreePeel && arg.slice(peel) === "^{tree}")
   );
+}
+
+/**
+ * Validates that a git `--format=` / `--batch-check=` template uses only
+ * allowlisted `%(atom)` placeholders, `%%` escapes, and `%XX` hex byte escapes
+ * (never signature checks, describe, trailers, or locale-sensitive dates).
+ */
+function hasOnlySafeFormatAtoms(format: string, allowedAtoms: ReadonlySet<string>): boolean {
+  let index = 0;
+  while (index < format.length) {
+    const pct = format.indexOf("%", index);
+    if (pct === -1) {
+      return true;
+    }
+    const next = format[pct + 1];
+    if (next === "%") {
+      index = pct + 2;
+      continue;
+    }
+    if (next === "(") {
+      const close = format.indexOf(")", pct + 2);
+      if (close === -1) {
+        return false;
+      }
+      const atom = format.slice(pct + 2, close);
+      if (!allowedAtoms.has(atom)) {
+        return false;
+      }
+      index = close + 1;
+      continue;
+    }
+    if (
+      next !== undefined &&
+      pct + 2 < format.length &&
+      /^[0-9a-fA-F]{2}$/u.test(format.slice(pct + 1, pct + 3))
+    ) {
+      index = pct + 3;
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+function isSafeForEachRefOption(option: string): boolean {
+  if (option.startsWith("--format=")) {
+    return hasOnlySafeFormatAtoms(option.slice("--format=".length), FOR_EACH_REF_SAFE_ATOMS);
+  }
+  if (option.startsWith("--count=")) {
+    return /^--count=[1-9]\d*$/u.test(option);
+  }
+  if (option.startsWith("--sort=")) {
+    return FOR_EACH_REF_SAFE_SORTS.has(option.slice("--sort=".length));
+  }
+  return false;
+}
+
+function isSafeCatFileBatchOption(option: string): boolean {
+  if (option === "--batch" || option === "--batch-check") {
+    return true;
+  }
+  if (option.startsWith("--batch-check=")) {
+    return hasOnlySafeFormatAtoms(option.slice("--batch-check=".length), CAT_FILE_BATCH_SAFE_ATOMS);
+  }
+  return false;
 }
 
 /**
@@ -264,13 +354,41 @@ export function isPlainGitRead(args: ReadonlyArray<string>): boolean {
         isCommitRevision(positionals[0] ?? "", true) &&
         options.every((option) => LS_TREE_OPTIONS.has(option))
       );
-    case "cat-file":
-      return (
-        noLazyFetch &&
+    case "cat-file": {
+      if (!noLazyFetch) {
+        return false;
+      }
+      if (
         options.length === 1 &&
         options.every((option) => CAT_FILE_SAFE_OPTIONS.has(option)) &&
         positionals.length === 1 &&
         isCommitRevision(positionals[0] ?? "", true)
+      ) {
+        return true;
+      }
+      if (
+        options.length === 0 &&
+        positionals.length === 2 &&
+        CAT_FILE_SAFE_TYPES.has(positionals[0] ?? "") &&
+        isCommitRevision(positionals[1] ?? "", true)
+      ) {
+        return true;
+      }
+      if (
+        options.length === 1 &&
+        positionals.length === 0 &&
+        isSafeCatFileBatchOption(options[0] ?? "")
+      ) {
+        return true;
+      }
+      return false;
+    }
+    case "for-each-ref":
+      return (
+        noLazyFetch &&
+        positionals.length > 0 &&
+        positionals.every((ref) => ref.startsWith("refs/") && !/\s/.test(ref)) &&
+        options.every((option) => isSafeForEachRefOption(option))
       );
     case "merge-base":
       return (

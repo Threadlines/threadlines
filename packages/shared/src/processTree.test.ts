@@ -3,12 +3,21 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { afterAll, describe, expect, it } from "vite-plus/test";
 
 import {
+  descendantsFromSnapshot,
   isProcessAlive,
   listDescendantProcessIds,
+  listDescendantProcessIdsAsync,
+  listProcessTreesAsync,
   listTerminalProcessIds,
   signalProcessSilently,
   terminalProcessIdsFromTable,
 } from "./processTree.ts";
+import {
+  parseWindowsProcessSnapshotTable,
+  readWindowsProcessNameFast,
+  runWindowsPowerShellQuery,
+  teardownWindowsPowerShellWorker,
+} from "./windowsPowerShellWorker.ts";
 
 const spawned: ChildProcess[] = [];
 
@@ -122,5 +131,75 @@ describe.skipIf(process.platform === "win32")("listTerminalProcessIds", () => {
     if (root.pid === undefined) return;
     const descendants = await waitForDescendants(root.pid, 2);
     expect(listTerminalProcessIds(root.pid)).toEqual(expect.arrayContaining(descendants));
+  });
+});
+
+describe("Windows process snapshot parsing and cycle-safe tree walking", () => {
+  it("parses Toolhelp32 tab-separated rows and tolerates self-parenting/cycles", () => {
+    const rows = parseWindowsProcessSnapshotTable(
+      [
+        "0\t0\t[System Process]",
+        "4\t0\tSystem",
+        "100\t4\tnode.exe",
+        "200\t100\tcmd.exe",
+        "300\t200\tvite.exe",
+        "400\t500\tcycle-a.exe",
+        "500\t400\tcycle-b.exe",
+        "bad-line",
+      ].join("\r\n"),
+    );
+    expect(rows).toHaveLength(7);
+    expect(rows[2]).toEqual({ pid: 100, ppid: 4, exe: "node.exe" });
+    expect(descendantsFromSnapshot(rows, 100)).toEqual([200, 300]);
+    expect(descendantsFromSnapshot(rows, 400)).toEqual([500]);
+  });
+});
+
+describe.runIf(process.platform === "win32")("Windows async process tree queries", () => {
+  it("finds transitive child and grandchild PIDs on Windows", async () => {
+    const childScript = [
+      'const { spawn } = require("node:child_process");',
+      'const gc = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore", windowsHide: true });',
+      'process.stdout.write(String(gc.pid) + "\\n");',
+      "setInterval(() => {}, 1000);",
+    ].join(" ");
+    const parent = spawn(process.execPath, ["-e", childScript], {
+      stdio: ["ignore", "pipe", "ignore"],
+      windowsHide: true,
+    });
+    const parentPid = parent.pid!;
+    let grandchildPid: number | undefined;
+    try {
+      grandchildPid = await new Promise<number>((resolve, reject) => {
+        const timer = setTimeout(
+          () => reject(new Error("timed out waiting for grandchild")),
+          5_000,
+        );
+        parent.stdout!.once("data", (chunk: Buffer) => {
+          clearTimeout(timer);
+          resolve(Number(chunk.toString("utf8").trim()));
+        });
+      });
+
+      const descendants = await listDescendantProcessIdsAsync(parentPid, 5_000);
+      const tree = await listProcessTreesAsync([parentPid], 5_000);
+
+      expect(descendants).toContain(grandchildPid);
+      expect(tree).toContain(parentPid);
+      expect(tree).toContain(grandchildPid);
+
+      // Verify Toolhelp32 P/Invoke compiled cleanly (not silently falling back to WMI).
+      const procName = await readWindowsProcessNameFast(process.pid, 5_000);
+      expect(procName?.toLowerCase()).toBe("node.exe");
+      const directToolhelp = await runWindowsPowerShellQuery(
+        `[TlProcSnap]::ReadName(${process.pid})`,
+        5_000,
+      );
+      expect(directToolhelp?.trim().toLowerCase()).toBe("node.exe");
+    } finally {
+      if (grandchildPid !== undefined) signalProcessSilently(grandchildPid, "SIGKILL");
+      signalProcessSilently(parentPid, "SIGKILL");
+      teardownWindowsPowerShellWorker();
+    }
   });
 });

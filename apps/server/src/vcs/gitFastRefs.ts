@@ -683,9 +683,138 @@ export const makeGitFastRefs = Effect.gen(function* () {
       return normalizedRefReal === `${normalizedCommon}/refs/heads/${targetBranch}`;
     });
 
+  const resolveRefOidsFast = (
+    dirs: FastGitDirs,
+    revisions: ReadonlyArray<string>,
+  ): Effect.Effect<ReadonlyArray<string | null | undefined>> =>
+    Effect.gen(function* () {
+      if (revisions.length === 0) {
+        return [];
+      }
+      if (dirs.hasLooseReplaceRefs) {
+        return revisions.map(() => undefined);
+      }
+
+      type LooseOutcome =
+        | { readonly kind: "oid"; readonly oid: string }
+        | { readonly kind: "need-packed"; readonly refName: string }
+        | { readonly kind: "unknown" };
+
+      // Read loose refs BEFORE reading `packed-refs` so a concurrent
+      // `git pack-refs` (which writes packed-refs before unlinking loose refs)
+      // cannot cause a false miss.
+      const looseOutcomes = yield* Effect.forEach(
+        revisions,
+        (revision): Effect.Effect<LooseOutcome> =>
+          Effect.gen(function* () {
+            if (HEX_OID_PATTERN.test(revision)) {
+              return { kind: "oid", oid: revision };
+            }
+            if (revision === "HEAD") {
+              const headRaw = yield* fileSystem
+                .readFileString(path.join(dirs.gitDir, "HEAD"))
+                .pipe(Effect.orElseSucceed(() => null));
+              if (headRaw === null) {
+                return { kind: "unknown" };
+              }
+              const trimmed = headRaw.trim();
+              if (HEX_OID_PATTERN.test(trimmed)) {
+                return { kind: "oid", oid: trimmed };
+              }
+              if (!trimmed.startsWith("ref:")) {
+                return { kind: "unknown" };
+              }
+              const refName = trimmed.slice(4).trim();
+              if (
+                !refName.startsWith("refs/heads/") ||
+                refName.includes("..") ||
+                refName.includes("\\") ||
+                refName.endsWith(".invalid")
+              ) {
+                return { kind: "unknown" };
+              }
+              const loose = yield* fileSystem
+                .readFileString(path.join(dirs.gitCommonDir, refName))
+                .pipe(
+                  Effect.map((text) => ({ kind: "present" as const, text: text.trim() })),
+                  Effect.catch((error) =>
+                    Effect.succeed(
+                      error.reason._tag === "NotFound"
+                        ? ({ kind: "missing" } as const)
+                        : ({ kind: "error" } as const),
+                    ),
+                  ),
+                );
+              if (loose.kind === "present") {
+                return HEX_OID_PATTERN.test(loose.text)
+                  ? { kind: "oid", oid: loose.text }
+                  : { kind: "unknown" };
+              }
+              return loose.kind === "missing"
+                ? { kind: "need-packed", refName }
+                : { kind: "unknown" };
+            }
+            if (SAFE_CHECKPOINT_REF_PATTERN.test(revision) && !revision.includes("..")) {
+              const loose = yield* fileSystem
+                .readFileString(path.join(dirs.gitCommonDir, revision))
+                .pipe(
+                  Effect.map((text) => ({ kind: "present" as const, text: text.trim() })),
+                  Effect.catch((error) =>
+                    Effect.succeed(
+                      error.reason._tag === "NotFound"
+                        ? ({ kind: "missing" } as const)
+                        : ({ kind: "error" } as const),
+                    ),
+                  ),
+                );
+              if (loose.kind === "present") {
+                return HEX_OID_PATTERN.test(loose.text)
+                  ? { kind: "oid", oid: loose.text }
+                  : { kind: "unknown" };
+              }
+              return loose.kind === "missing"
+                ? { kind: "need-packed", refName: revision }
+                : { kind: "unknown" };
+            }
+            return { kind: "unknown" };
+          }),
+        { concurrency: "unbounded" },
+      );
+
+      const packed = yield* readPackedRefs(dirs.gitCommonDir);
+      if (packed === null || packed.hasReplaceRefs) {
+        return revisions.map(() => undefined);
+      }
+
+      return looseOutcomes.map((outcome): string | null | undefined => {
+        if (outcome.kind === "oid") {
+          return outcome.oid;
+        }
+        if (outcome.kind === "unknown") {
+          return undefined;
+        }
+        const entry = packed.entries.get(outcome.refName);
+        if (entry === undefined) {
+          return null;
+        }
+        if (entry.peeled || !HEX_OID_PATTERN.test(entry.oid)) {
+          return undefined;
+        }
+        return entry.oid;
+      });
+    });
+
+  const resolveRefOidFast = (
+    dirs: FastGitDirs,
+    revision: string,
+  ): Effect.Effect<string | null | undefined> =>
+    resolveRefOidsFast(dirs, [revision]).pipe(Effect.map((results) => results[0]));
+
   return {
     resolveGitDirsFast,
     resolveHeadCommitFast,
+    resolveRefOidFast,
+    resolveRefOidsFast,
     hasCheckpointRefsFast,
     hasNoLegacyT3CheckpointsFast,
     rememberKnownCommit,

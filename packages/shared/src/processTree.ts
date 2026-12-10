@@ -1,6 +1,11 @@
 // @effect-diagnostics nodeBuiltinImport:off
 import { execFile, execFileSync } from "node:child_process";
 
+import {
+  readWindowsProcessSnapshot,
+  type WindowsProcessSnapshotEntry,
+} from "./windowsPowerShellWorker.ts";
+
 /**
  * Live descendant pids of a process (children, grandchildren, …) from a
  * single `ps` snapshot. Capture BEFORE signaling the root: once it dies,
@@ -23,15 +28,20 @@ export function listDescendantProcessIds(rootPid: number): number[] {
 }
 
 /**
- * listDescendantProcessIds without blocking the event loop: `ps` runs as a
- * child process, given at most `timeoutMs`. Null when the table couldn't be
- * read (it timed out or failed); empty on Windows, which has no `ps`.
+ * listDescendantProcessIds without blocking the event loop: `ps` on POSIX, or
+ * `CreateToolhelp32Snapshot` via the shared idle-exiting PowerShell worker on
+ * Windows, given at most `timeoutMs`. Null when the table couldn't be read.
  */
 export function listDescendantProcessIdsAsync(
   rootPid: number,
   timeoutMs: number,
 ): Promise<number[] | null> {
-  if (process.platform === "win32") return Promise.resolve([]);
+  if (!Number.isInteger(rootPid) || rootPid <= 0) return Promise.resolve([]);
+  if (process.platform === "win32") {
+    return readWindowsProcessSnapshot(timeoutMs).then((rows) =>
+      rows === null ? null : descendantsFromSnapshot(rows, rootPid),
+    );
+  }
   return readParentTableAsync(timeoutMs).then((table) =>
     table === null ? null : descendantsFromTable(table, rootPid),
   );
@@ -39,16 +49,25 @@ export function listDescendantProcessIdsAsync(
 
 /**
  * Every process in the trees rooted at `rootPids`: the roots themselves and
- * all their descendants, from one `ps` snapshot. Roots that have already
- * exited are still listed. Null when the table couldn't be read; empty on
- * Windows, which has no `ps`.
+ * all their descendants, from one snapshot (`ps` on POSIX,
+ * `CreateToolhelp32Snapshot` on Windows). Roots that have already exited are
+ * still listed. Null when the table couldn't be read.
  */
 export function listProcessTreesAsync(
   rootPids: ReadonlyArray<number>,
   timeoutMs: number,
 ): Promise<number[] | null> {
-  if (process.platform === "win32") return Promise.resolve([]);
   if (rootPids.length === 0) return Promise.resolve([]);
+  if (process.platform === "win32") {
+    return readWindowsProcessSnapshot(timeoutMs).then((rows) => {
+      if (rows === null) return null;
+      const members = new Set(rootPids);
+      for (const root of rootPids) {
+        for (const pid of descendantsFromSnapshot(rows, root)) members.add(pid);
+      }
+      return [...members];
+    });
+  }
   return readParentTableAsync(timeoutMs).then((table) => {
     if (table === null) return null;
     const members = new Set(rootPids);
@@ -73,33 +92,46 @@ function readParentTableAsync(timeoutMs: number): Promise<string | null> {
   });
 }
 
-/** The descendants of `rootPid` in a `ps -eo pid=,ppid=` table. */
-export function descendantsFromTable(table: string, rootPid: number): number[] {
+/** The descendants of `rootPid` from `(pid, ppid)` snapshot rows, cycle-safe. */
+export function descendantsFromSnapshot(
+  rows: ReadonlyArray<Pick<WindowsProcessSnapshotEntry, "pid" | "ppid">>,
+  rootPid: number,
+): number[] {
   const childrenByParent = new Map<number, number[]>();
-  for (const line of table.split("\n")) {
-    const match = /^\s*(\d+)\s+(\d+)\s*$/.exec(line);
-    if (!match) continue;
-    const pid = Number(match[1]);
-    const parent = Number(match[2]);
-    const siblings = childrenByParent.get(parent);
+  for (const row of rows) {
+    // Ignore self-parenting entries such as Windows System Idle Process (0 -> 0).
+    if (row.pid === row.ppid) continue;
+    const siblings = childrenByParent.get(row.ppid);
     if (siblings) {
-      siblings.push(pid);
+      siblings.push(row.pid);
     } else {
-      childrenByParent.set(parent, [pid]);
+      childrenByParent.set(row.ppid, [row.pid]);
     }
   }
 
   const descendants: number[] = [];
+  const visited = new Set<number>([rootPid]);
   const queue: number[] = [rootPid];
-  // Array iterators observe entries appended mid-iteration, so this walks
-  // the whole tree breadth-first.
   for (const parent of queue) {
     for (const child of childrenByParent.get(parent) ?? []) {
+      if (visited.has(child)) continue;
+      visited.add(child);
       descendants.push(child);
       queue.push(child);
     }
   }
   return descendants;
+}
+
+/** The descendants of `rootPid` in a `ps -eo pid=,ppid=` table. */
+export function descendantsFromTable(table: string, rootPid: number): number[] {
+  const rows: Array<{ pid: number; ppid: number }> = [];
+  for (const line of table.split("\n")) {
+    const match = /^\s*(\d+)\s+(\d+)\s*$/.exec(line);
+    if (!match) continue;
+    rows.push({ pid: Number(match[1]), ppid: Number(match[2]) });
+  }
+  return descendantsFromSnapshot(rows, rootPid);
 }
 
 /** `ps` prints these for a process with no controlling terminal. */
