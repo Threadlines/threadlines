@@ -666,4 +666,43 @@ describe("PreviewTabFrame attach and initial load", () => {
       screen.unmount();
     }
   });
+
+  it("backs the webview element with white instead of the dark app background", async () => {
+    window.desktopBridge = {
+      previewAttach: vi.fn(async () => ({
+        url: "about:blank",
+        title: "",
+        loading: false,
+        controlEpoch: 0,
+      })),
+      previewDetach: vi.fn(async () => {}),
+    } as unknown as NonNullable<typeof window.desktopBridge>;
+
+    const tab = {
+      ...makeBrowserTab(),
+      url: "https://pagespeed.web.dev/",
+    };
+    const screen = await render(
+      <PreviewTabFrame
+        tab={tab}
+        threadRef={THREAD}
+        partition={PARTITION}
+        scope={PARTITION}
+        isActive={true}
+        mode="visible"
+        viewport={tab.viewport}
+        zoomFactor={1}
+        colorScheme="dark"
+      />,
+    );
+    try {
+      const webview = document.querySelector<HTMLElement>(
+        `[data-testid="browser-frame-${tab.id}"] webview`,
+      )!;
+      expect(webview.classList.contains("bg-white")).toBe(true);
+      expect(webview.classList.contains("bg-background")).toBe(false);
+    } finally {
+      screen.unmount();
+    }
+  });
 });

@@ -527,8 +527,10 @@ export function PreviewTabFrame({
           }}
           {...(mode === "visible" ? { "data-testid": "browser-panel-webview" } : {})}
           // `flex` is deliberate: Electron's webview uses its own display value
-          // to size the guest, and replacing it breaks painting.
-          className={cn("absolute flex bg-background", !layout.fills && "ring-1 ring-border")}
+          // to size the guest, and replacing it breaks painting. `bg-white`
+          // backs unpainted page areas while the CDP default-background
+          // override is detached (for example, while DevTools is open).
+          className={cn("absolute flex bg-white", !layout.fills && "ring-1 ring-border")}
           style={{
             left: `${layout.x}px`,
             top: `${layout.y}px`,

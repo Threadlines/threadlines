@@ -1,0 +1,178 @@
+import { EventEmitter } from "node:events";
+import { assert, describe, it } from "@effect/vitest";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import type * as Electron from "electron";
+import { afterEach, beforeEach, vi } from "vite-plus/test";
+
+const { fakeWebContentsById, powerMonitorEmitter } = vi.hoisted(() => ({
+  fakeWebContentsById: new Map<number, Electron.WebContents>(),
+  powerMonitorEmitter: {
+    listeners: new Map<string, Array<() => void>>(),
+    on(event: string, listener: () => void) {
+      const list = this.listeners.get(event) ?? [];
+      list.push(listener);
+      this.listeners.set(event, list);
+    },
+    getSystemIdleState: () => "active" as const,
+  },
+}));
+
+vi.mock("electron", () => {
+  const appListeners = new Map<string, Array<(...args: unknown[]) => void>>();
+  return {
+    app: {
+      userAgentFallback:
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Threadlines/0.9.1 Chrome/156.0.8078.75 Electron/45.2.3 Safari/537.36",
+      whenReady: () => Promise.resolve(),
+      on: (event: string, listener: (...args: unknown[]) => void) => {
+        const list = appListeners.get(event) ?? [];
+        list.push(listener);
+        appListeners.set(event, list);
+      },
+      off: (event: string, listener: (...args: unknown[]) => void) => {
+        const list = appListeners.get(event);
+        if (list !== undefined) {
+          appListeners.set(
+            event,
+            list.filter((entry) => entry !== listener),
+          );
+        }
+      },
+    },
+    BrowserWindow: {
+      getAllWindows: () => [],
+    },
+    nativeImage: {
+      createFromBuffer: vi.fn(),
+    },
+    powerMonitor: powerMonitorEmitter,
+    session: {
+      fromPartition: vi.fn(),
+    },
+    webContents: {
+      fromId: (id: number) => fakeWebContentsById.get(id),
+      getAllWebContents: () => [...fakeWebContentsById.values()],
+    },
+  };
+});
+
+import * as PreviewAutomation from "./PreviewAutomation.ts";
+import * as PreviewScopes from "./PreviewScopes.ts";
+
+interface FakeGuest {
+  readonly contents: Electron.WebContents;
+  readonly commands: Array<{
+    readonly method: string;
+    readonly params: Record<string, unknown> | undefined;
+  }>;
+  readonly simulateDetach: () => void;
+}
+
+function makeFakeGuest(id: number, url = "about:blank"): FakeGuest {
+  const commands: Array<{
+    readonly method: string;
+    readonly params: Record<string, unknown> | undefined;
+  }> = [];
+  let debuggerAttached = false;
+  const debuggerEmitter = Object.assign(new EventEmitter(), {
+    isAttached: () => debuggerAttached,
+    attach: vi.fn(() => {
+      debuggerAttached = true;
+    }),
+    detach: vi.fn(() => {
+      if (!debuggerAttached) return;
+      debuggerAttached = false;
+      debuggerEmitter.emit("detach", {}, "target closed");
+    }),
+    sendCommand: vi.fn(async (method: string, params?: Record<string, unknown>) => {
+      commands.push({ method, params });
+      if (method === "Page.addScriptToEvaluateOnNewDocument") {
+        return { identifier: "script-1" };
+      }
+      return {};
+    }),
+  });
+
+  const contents = Object.assign(new EventEmitter(), {
+    id,
+    debugger: debuggerEmitter,
+    session: {
+      storagePath: null,
+    },
+    isDestroyed: () => false,
+    getType: () => "webview",
+    getURL: () => url,
+    getTitle: () => "",
+    isLoading: () => false,
+    setUserAgent: vi.fn(),
+    setBackgroundThrottling: vi.fn(),
+  }) as unknown as Electron.WebContents;
+
+  return {
+    contents,
+    commands,
+    simulateDetach: () => {
+      debuggerAttached = false;
+      debuggerEmitter.emit("detach", {}, "replaced_with_devtools");
+    },
+  };
+}
+
+const testLayer = PreviewAutomation.layer.pipe(
+  Layer.provide(
+    Layer.sync(PreviewScopes.PreviewScopes, () => PreviewScopes.makePreviewScopeRegistry()),
+  ),
+);
+
+describe("PreviewAutomation", () => {
+  const originalGetSystemVersion = Reflect.get(process, "getSystemVersion") as
+    | (() => string)
+    | undefined;
+
+  beforeEach(() => {
+    fakeWebContentsById.clear();
+    if (originalGetSystemVersion === undefined) {
+      Reflect.set(process, "getSystemVersion", () => "10.0.26100");
+    }
+  });
+
+  afterEach(() => {
+    if (originalGetSystemVersion === undefined) {
+      Reflect.deleteProperty(process, "getSystemVersion");
+    }
+  });
+
+  it.effect("sets an opaque white default background on attach and restores it after detach", () =>
+    Effect.gen(function* () {
+      const guest = makeFakeGuest(101);
+      fakeWebContentsById.set(101, guest.contents);
+
+      const automation = yield* PreviewAutomation.PreviewAutomation;
+      yield* automation.attachAhead(101);
+
+      const backgroundCommands = () =>
+        guest.commands.filter(
+          (cmd) => cmd.method === "Emulation.setDefaultBackgroundColorOverride",
+        );
+
+      assert.deepStrictEqual(backgroundCommands(), [
+        {
+          method: "Emulation.setDefaultBackgroundColorOverride",
+          params: { color: { r: 255, g: 255, b: 255, a: 1 } },
+        },
+      ]);
+
+      // Opening DevTools detaches our debugger and clears CDP overrides; the
+      // next attach must restore the opaque white canvas.
+      guest.simulateDetach();
+      yield* automation.attach(101);
+
+      assert.strictEqual(backgroundCommands().length, 2);
+      assert.deepStrictEqual(backgroundCommands()[1], {
+        method: "Emulation.setDefaultBackgroundColorOverride",
+        params: { color: { r: 255, g: 255, b: 255, a: 1 } },
+      });
+    }).pipe(Effect.provide(testLayer)),
+  );
+});
