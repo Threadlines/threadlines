@@ -196,6 +196,15 @@ describe("resolvePathLinkTarget", () => {
       resolvePathLinkTarget("C:/Users/julius/project/src/main.ts:12", "C:\\Users\\julius\\project"),
     ).toBe("C:/Users/julius/project/src/main.ts:12");
   });
+
+  it("matches and resolves Windows relative backslash and tilde paths", () => {
+    const line = "error in apps\\web\\src\\main.tsx:42:5 and .\\src\\app.ts and ~\\notes.md";
+    const matches = extractTerminalLinks(line).map((m) => m.text);
+    expect(matches).toEqual(["apps\\web\\src\\main.tsx:42:5", ".\\src\\app.ts", "~\\notes.md"]);
+    expect(resolvePathLinkTarget("~\\notes.md", "C:/Users/julius/project")).toBe(
+      "C:\\Users\\julius\\notes.md",
+    );
+  });
 });
 
 describe("isTerminalLinkActivation", () => {

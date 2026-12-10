@@ -138,6 +138,10 @@ function createWorker(): Worker | null {
     });
     worker.addEventListener("error", (event) => {
       console.warn("Syntax highlighting worker failed; showing plain code.", event.message);
+      if (workerHolder?.worker === worker) {
+        workerHolder = null;
+      }
+      worker.terminate();
       settleAllPending(null);
     });
     worker.addEventListener("messageerror", () => {

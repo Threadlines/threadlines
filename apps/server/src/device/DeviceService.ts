@@ -1152,7 +1152,7 @@ export const makeWithOptions = (options?: DeviceServiceOptions) =>
         "-e",
         `const { spawnSync } = require("node:child_process");
 const result = spawnSync(process.env.SERVE_EMU_FFMPEG?.trim() || "ffmpeg", ["-hide_banner", "-encoders"], {
-  stdio: "inherit", timeout: 10000, killSignal: "SIGKILL",
+  stdio: "inherit", timeout: 10000, killSignal: "SIGKILL", windowsHide: true,
 });
 process.exitCode = result.error ? 1 : (result.status ?? 1);`,
       ]);

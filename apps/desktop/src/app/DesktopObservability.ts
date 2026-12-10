@@ -74,7 +74,8 @@ export class DesktopBackendOutputLog extends Context.Service<
 >()("threadlines/desktop/BackendOutputLog") {}
 
 const textEncoder = new TextEncoder();
-const textDecoder = new TextDecoder();
+const stdoutTextDecoder = new TextDecoder();
+const stderrTextDecoder = new TextDecoder();
 
 export type DesktopLogAnnotations = Record<string, unknown>;
 
@@ -436,7 +437,10 @@ const backendOutputLogLayer = Layer.effect(
                   component: "desktop-backend-child",
                   runId,
                   stream: streamName,
-                  text: textDecoder.decode(chunk),
+                  text: (streamName === "stderr" ? stderrTextDecoder : stdoutTextDecoder).decode(
+                    chunk,
+                    { stream: true },
+                  ),
                 },
               });
             },

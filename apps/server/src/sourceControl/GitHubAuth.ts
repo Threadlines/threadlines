@@ -169,7 +169,11 @@ export const make = Effect.fn("makeGitHubAuth")(function* (options: GitHubAuthOp
         }),
       ),
     );
-    yield* Effect.addFinalizer(() => child.kill().pipe(Effect.ignore));
+    yield* Effect.addFinalizer(() =>
+      child
+        .kill({ forceKillAfter: "5 seconds" })
+        .pipe(Effect.timeoutOption("7 seconds"), Effect.ignore),
+    );
 
     let stdout = "";
     let stderr = "";

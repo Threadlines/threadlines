@@ -1,0 +1,706 @@
+/**
+ * Windows performance and reliability benchmark suite for Threadlines.
+ *
+ * Benchmarks real Windows hot paths (NTFS syscalls, command lookup, CLI spawn
+ * planning, startup PATH resolution, Git for Windows launch & plumbings,
+ * cold scratch-index staging under core.autocrlf=true, VCS driver detection,
+ * atomic file writes, preview device-tool port scanning, favicon/repo-identity
+ * lookups) plus key Windows reliability checks.
+ *
+ * Usage:
+ *   node apps/server/scripts/bench-windows.ts [--json out.json] [--compare baseline.json]
+ */
+import { execFileSync } from "node:child_process";
+import * as fs from "node:fs";
+import * as net from "node:net";
+import * as os from "node:os";
+import * as path from "node:path";
+import { performance } from "node:perf_hooks";
+
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import {
+  makeCommandPathResolver,
+  readEnvironmentFromWindowsShell,
+  resolveCommandPath,
+} from "@threadlines/shared/shell";
+
+import { writeFileStringAtomically } from "../src/atomicWrite.ts";
+import { planCliSpawn } from "../src/cliSpawn.ts";
+import { currentDeviceToolPorts } from "../src/preview/deviceToolPorts.ts";
+import { readListeningPorts } from "../src/preview/parseListeningPorts.ts";
+import * as ProcessRunner from "../src/processRunner.ts";
+import { ProjectFaviconResolverLive } from "../src/project/Layers/ProjectFaviconResolver.ts";
+import { RepositoryIdentityResolverLive } from "../src/project/Layers/RepositoryIdentityResolver.ts";
+import { ProjectFaviconResolver } from "../src/project/Services/ProjectFaviconResolver.ts";
+import { RepositoryIdentityResolver } from "../src/project/Services/RepositoryIdentityResolver.ts";
+import { GitInstallProbe, probeGitInstall } from "../src/vcs/gitLaunch.ts";
+import * as GitVcsDriver from "../src/vcs/GitVcsDriver.ts";
+import { makeScratchIndexes, SCRATCH_INDEX_CACHE_PREFIX } from "../src/vcs/scratchIndex.ts";
+import * as VcsDriverRegistry from "../src/vcs/VcsDriverRegistry.ts";
+import * as VcsProcess from "../src/vcs/VcsProcess.ts";
+import * as VcsProjectConfig from "../src/vcs/VcsProjectConfig.ts";
+
+interface BenchResult {
+  readonly id: string;
+  readonly label: string;
+  readonly iterations: number;
+  readonly totalMs: number;
+  readonly medianMs: number;
+  readonly minMs: number;
+  readonly maxMs: number;
+  readonly unitLabel?: string;
+}
+
+interface ReliabilityCheck {
+  readonly id: string;
+  readonly label: string;
+  readonly pass: boolean;
+  readonly detail: string;
+}
+
+interface BenchReport {
+  readonly timestamp: string;
+  readonly platform: string;
+  readonly arch: string;
+  readonly nodeVersion: string;
+  readonly cpuModel: string;
+  readonly cpuCount: number;
+  readonly benchmarks: ReadonlyArray<BenchResult>;
+  readonly checks: ReadonlyArray<ReliabilityCheck>;
+}
+
+function median(values: ReadonlyArray<number>): number {
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 0
+    ? ((sorted[mid - 1] ?? 0) + (sorted[mid] ?? 0)) / 2
+    : (sorted[mid] ?? 0);
+}
+
+async function bench(
+  id: string,
+  label: string,
+  iterations: number,
+  fn: (iteration: number) => Promise<void> | void,
+  options?: { readonly warmup?: number; readonly unitLabel?: string },
+): Promise<BenchResult> {
+  const warmup = options?.warmup ?? 0;
+  for (let i = 0; i < warmup; i += 1) {
+    await fn(-1 - i);
+  }
+  const samples: number[] = [];
+  const totalStart = performance.now();
+  for (let i = 0; i < iterations; i += 1) {
+    const start = performance.now();
+    await fn(i);
+    samples.push(performance.now() - start);
+  }
+  const totalMs = performance.now() - totalStart;
+  return {
+    id,
+    label,
+    iterations,
+    totalMs,
+    medianMs: median(samples),
+    minMs: Math.min(...samples),
+    maxMs: Math.max(...samples),
+    ...(options?.unitLabel ? { unitLabel: options.unitLabel } : {}),
+  };
+}
+
+function createTempRepo(rootDir: string, fileCount: number, autocrlf: boolean): string {
+  const repoDir = path.join(rootDir, `repo-${autocrlf ? "crlf" : "lf"}-${fileCount}`);
+  fs.mkdirSync(repoDir, { recursive: true });
+  const git = (args: ReadonlyArray<string>) =>
+    execFileSync("git", args, {
+      cwd: repoDir,
+      encoding: "utf8",
+      windowsHide: true,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+  git(["init", "-q", "-b", "main"]);
+  git(["config", "user.name", "Bench User"]);
+  git(["config", "user.email", "bench@example.com"]);
+  git(["config", "core.autocrlf", autocrlf ? "true" : "false"]);
+
+  const dirCount = 20;
+  for (let d = 0; d < dirCount; d += 1) {
+    fs.mkdirSync(path.join(repoDir, "src", `mod-${d}`), { recursive: true });
+  }
+  for (let i = 0; i < fileCount; i += 1) {
+    const file = path.join(repoDir, "src", `mod-${i % dirCount}`, `file-${i}.ts`);
+    fs.writeFileSync(
+      file,
+      `export const item_${i} = {\n  id: ${i},\n  name: "item-${i}",\n  value: ${i * 17},\n};\n`,
+      "utf8",
+    );
+  }
+  git(["add", "-A"]);
+  git(["commit", "-q", "-m", "initial commit"]);
+  return repoDir;
+}
+
+function parseCliFlags(argv: ReadonlyArray<string>): {
+  readonly jsonOut: string | null;
+  readonly compareWith: string | null;
+} {
+  let jsonOut: string | null = null;
+  let compareWith: string | null = null;
+  for (let i = 0; i < argv.length; i += 1) {
+    if (argv[i] === "--json" && argv[i + 1]) {
+      jsonOut = argv[i + 1]!;
+      i += 1;
+    } else if (argv[i] === "--compare" && argv[i + 1]) {
+      compareWith = argv[i + 1]!;
+      i += 1;
+    }
+  }
+  return { jsonOut, compareWith };
+}
+
+async function main() {
+  const { jsonOut, compareWith } = parseCliFlags(process.argv.slice(2));
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "threadlines-win-bench-"));
+  const results: BenchResult[] = [];
+  const checks: ReliabilityCheck[] = [];
+
+  try {
+    // Prepare real fixture repos on NTFS
+    const repoCrlf = createTempRepo(tempRoot, 400, true);
+    const repoHead = execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: repoCrlf,
+      encoding: "utf8",
+      windowsHide: true,
+    }).trim();
+    const repoTree = execFileSync("git", ["rev-parse", "HEAD^{tree}"], {
+      cwd: repoCrlf,
+      encoding: "utf8",
+      windowsHide: true,
+    }).trim();
+    const emptyProjectDir = path.join(tempRoot, "no-favicon-project", "deep", "nested", "dir");
+    fs.mkdirSync(emptyProjectDir, { recursive: true });
+    const atomicDir = path.join(tempRoot, "atomic");
+    fs.mkdirSync(atomicDir, { recursive: true });
+
+    // 1. Command lookup — cold missing CLI (each iter uses distinct name to force miss scan)
+    results.push(
+      await bench("cmd_lookup_missing_cold", "resolveCommandPath (cold missing CLI)", 10, (i) => {
+        resolveCommandPath(`__tl_bench_missing_cold_${i}__`);
+      }),
+    );
+
+    // 2. Command lookup — repeated missing CLI (same name, tests negative cache)
+    results.push(
+      await bench(
+        "cmd_lookup_missing_repeat",
+        "resolveCommandPath (repeated missing CLI, 10x)",
+        5,
+        () => {
+          for (let j = 0; j < 10; j += 1) {
+            resolveCommandPath("__tl_bench_missing_repeat__");
+          }
+        },
+        { warmup: 1, unitLabel: "10 calls" },
+      ),
+    );
+
+    // 3. Command lookup — repeated cache hit (late PATH binary, tests earlierDirs stat storm)
+    const lateCmd = resolveCommandPath("pnpm") ? "pnpm" : "git";
+    results.push(
+      await bench(
+        "cmd_lookup_hit_repeat",
+        `resolveCommandPath("${lateCmd}", 50x hit)`,
+        5,
+        () => {
+          for (let j = 0; j < 50; j += 1) {
+            resolveCommandPath(lateCmd);
+          }
+        },
+        { warmup: 1, unitLabel: "50 calls" },
+      ),
+    );
+
+    // 4. planCliSpawn — repeated hit & repeated miss
+    results.push(
+      await bench(
+        "plan_cli_spawn_hit",
+        'planCliSpawn("git", 50x hit)',
+        5,
+        () => {
+          for (let j = 0; j < 50; j += 1) {
+            planCliSpawn("git", ["status"]);
+          }
+        },
+        { warmup: 1, unitLabel: "50 calls" },
+      ),
+    );
+    results.push(
+      await bench(
+        "plan_cli_spawn_missing",
+        "planCliSpawn (repeated missing CLI, 10x)",
+        5,
+        () => {
+          for (let j = 0; j < 10; j += 1) {
+            planCliSpawn("__tl_bench_missing_spawn__", ["--version"]);
+          }
+        },
+        { warmup: 1, unitLabel: "10 calls" },
+      ),
+    );
+
+    // 5. Standalone Windows startup PATH read (sync)
+    results.push(
+      await bench("win_shell_env_sync", 'readEnvironmentFromWindowsShell(["PATH"])', 3, () => {
+        readEnvironmentFromWindowsShell(["PATH"]);
+      }),
+    );
+
+    // 6. Git install probe (cold)
+    const defaultProbe = Effect.runSync(Effect.map(GitInstallProbe, (probe) => probe));
+    results.push(
+      await bench("git_install_probe", "probeGitInstall (cold PATH + exec-path)", 3, async () => {
+        await probeGitInstall(process.env, defaultProbe);
+      }),
+    );
+
+    // 7. Git read-only plumbings batch via resolveGitLaunch + ProcessRunner
+    const processRunnerLayer = ProcessRunner.layer.pipe(Layer.provide(NodeServices.layer));
+    const baseRuntimeLayer = Layer.mergeAll(
+      NodeServices.layer,
+      processRunnerLayer,
+      VcsProcess.layer.pipe(Layer.provide(NodeServices.layer)),
+      VcsProjectConfig.layer.pipe(Layer.provide(NodeServices.layer)),
+    );
+    const gitPlumbingCommands: ReadonlyArray<ReadonlyArray<string>> = [
+      ["--no-lazy-fetch", "rev-parse", "HEAD^{tree}"],
+      ["rev-parse", "--abbrev-ref", "HEAD"],
+      ["--no-lazy-fetch", "ls-tree", "-r", "-z", "--full-tree", repoTree],
+      ["--no-lazy-fetch", "cat-file", "-t", repoHead],
+      ["--no-lazy-fetch", "merge-base", repoHead, repoHead],
+      ["worktree", "list", "--porcelain"],
+      ["ls-files", "-s", "-z"],
+      [
+        "--no-lazy-fetch",
+        "diff-tree",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-commit-id",
+        "--name-only",
+        "-r",
+        repoHead,
+      ],
+    ];
+    results.push(
+      await bench(
+        "git_read_plumbings_batch",
+        "Git read plumbings (8 cmds via ProcessRunner/gitLaunch)",
+        5,
+        async () => {
+          await Effect.runPromise(
+            Effect.gen(function* () {
+              const runner = yield* ProcessRunner.ProcessRunner;
+              for (const args of gitPlumbingCommands) {
+                yield* runner.run({
+                  command: "git",
+                  args,
+                  cwd: repoCrlf,
+                  env: { GIT_OPTIONAL_LOCKS: "0" },
+                });
+              }
+            }).pipe(Effect.provide(baseRuntimeLayer)),
+          );
+        },
+        { warmup: 1, unitLabel: "8 cmds" },
+      ),
+    );
+
+    // 8. Cold scratchIndex on 400-file Windows repo with core.autocrlf=true
+    const gitDir = path.join(repoCrlf, ".git");
+    const runGitForScratch = (
+      args: ReadonlyArray<string>,
+      env: NodeJS.ProcessEnv,
+      options?: { readonly maxOutputBytes?: number },
+    ) =>
+      Effect.gen(function* () {
+        const runner = yield* ProcessRunner.ProcessRunner;
+        return yield* runner.run({
+          command: "git",
+          args,
+          cwd: repoCrlf,
+          env: { ...env, GIT_OPTIONAL_LOCKS: "0" },
+          ...(options?.maxOutputBytes !== undefined
+            ? { maxOutputBytes: options.maxOutputBytes }
+            : {}),
+        });
+      }).pipe(Effect.provide(baseRuntimeLayer));
+
+    results.push(
+      await bench(
+        "scratch_index_cold_crlf",
+        "scratchIndex cold stage (400 files, autocrlf=true)",
+        3,
+        async () => {
+          // Clear cached scratch index files and in-memory tree cache between iterations
+          for (const entry of fs.readdirSync(gitDir)) {
+            if (entry.startsWith(SCRATCH_INDEX_CACHE_PREFIX)) {
+              fs.rmSync(path.join(gitDir, entry), { force: true });
+            }
+          }
+          const scratchIndexes = Effect.runSync(
+            makeScratchIndexes.pipe(Effect.provide(NodeServices.layer)),
+          );
+          await Effect.runPromise(
+            scratchIndexes
+              .withScratchIndex({
+                cwd: repoCrlf,
+                purpose: "checkpoint",
+                tree: repoHead,
+                treeIsHead: true,
+                stageCheckout: true,
+                precomputedDirs: {
+                  toplevel: repoCrlf,
+                  gitDir,
+                  gitCommonDir: gitDir,
+                  showPrefix: "",
+                  treeId: repoTree,
+                },
+                git: runGitForScratch,
+                onCleanTree: () => Effect.succeed(repoTree),
+                use: (indexEnv) =>
+                  runGitForScratch(["write-tree"], indexEnv).pipe(
+                    Effect.map((r) => r.stdout.trim()),
+                  ),
+              })
+              .pipe(Effect.provide(baseRuntimeLayer)),
+          );
+        },
+      ),
+    );
+
+    // 9. VcsDriverRegistry.detect repeated (50x on Git repo)
+    const fullVcsLayer = VcsDriverRegistry.layer.pipe(Layer.provide(baseRuntimeLayer));
+    const registry = await Effect.runPromise(
+      Effect.gen(function* () {
+        return yield* VcsDriverRegistry.VcsDriverRegistry;
+      }).pipe(Effect.provide(fullVcsLayer)),
+    );
+    results.push(
+      await bench(
+        "vcs_driver_detect_50x",
+        "VcsDriverRegistry.detect (50x cached Git repo)",
+        5,
+        async () => {
+          await Effect.runPromise(
+            Effect.gen(function* () {
+              for (let j = 0; j < 50; j += 1) {
+                yield* registry.detect({ cwd: repoCrlf });
+              }
+            }),
+          );
+        },
+        { warmup: 1, unitLabel: "50 calls" },
+      ),
+    );
+
+    // 10. Atomic file write (50 sequential writes on NTFS)
+    const atomicFile = path.join(atomicDir, "settings.json");
+    const samplePayload = JSON.stringify({ theme: "dark", updated: Date.now(), items: [1, 2, 3] });
+    results.push(
+      await bench(
+        "atomic_write_50x",
+        "writeFileStringAtomically (50 NTFS writes)",
+        5,
+        async () => {
+          await Effect.runPromise(
+            Effect.gen(function* () {
+              for (let j = 0; j < 50; j += 1) {
+                yield* writeFileStringAtomically({
+                  filePath: atomicFile,
+                  contents: `${samplePayload}\n// ${j}`,
+                });
+              }
+            }).pipe(Effect.provide(NodeServices.layer)),
+          );
+        },
+        { warmup: 1, unitLabel: "50 writes" },
+      ),
+    );
+
+    // 11. Preview device-tool port scan (Windows PowerShell+WMI vs fast lookup)
+    results.push(
+      await bench(
+        "preview_device_tool_ports",
+        "currentDeviceToolPorts() (preview port check)",
+        3,
+        async () => {
+          await currentDeviceToolPorts();
+        },
+      ),
+    );
+
+    // 12. Listening ports scan
+    results.push(
+      await bench(
+        "listening_ports_scan",
+        "readListeningPorts() (local server discovery)",
+        3,
+        async () => {
+          await readListeningPorts();
+        },
+      ),
+    );
+
+    // 13. ProjectFaviconResolver miss (40 NTFS probes)
+    const faviconResolver = await Effect.runPromise(
+      Effect.gen(function* () {
+        return yield* ProjectFaviconResolver;
+      }).pipe(Effect.provide(ProjectFaviconResolverLive.pipe(Layer.provide(NodeServices.layer)))),
+    );
+    results.push(
+      await bench(
+        "favicon_resolver_miss",
+        "ProjectFaviconResolver (cold miss dir)",
+        5,
+        async (i) => {
+          const dir = path.join(tempRoot, `no-favicon-${i}`);
+          fs.mkdirSync(dir, { recursive: true });
+          await Effect.runPromise(faviconResolver.resolvePath(dir));
+        },
+      ),
+    );
+
+    // 14. RepositoryIdentityResolver repeated hits on nested non-git dir
+    const repoIdentityResolver = await Effect.runPromise(
+      Effect.gen(function* () {
+        return yield* RepositoryIdentityResolver;
+      }).pipe(Effect.provide(RepositoryIdentityResolverLive.pipe(Layer.provide(baseRuntimeLayer)))),
+    );
+    await Effect.runPromise(repoIdentityResolver.resolve(emptyProjectDir));
+    results.push(
+      await bench(
+        "repo_identity_hits_50x",
+        "RepositoryIdentityResolver.resolve (50x hit)",
+        5,
+        async () => {
+          await Effect.runPromise(
+            Effect.gen(function* () {
+              for (let j = 0; j < 50; j += 1) {
+                yield* repoIdentityResolver.resolve(emptyProjectDir);
+              }
+            }),
+          );
+        },
+        { warmup: 1, unitLabel: "50 calls" },
+      ),
+    );
+
+    // === Reliability checks ===
+
+    // Check 1: IPv6-only loopback server detected by readListeningPorts()
+    const ipv6Server = net.createServer();
+    await new Promise<void>((resolve, reject) => {
+      ipv6Server.once("error", reject);
+      ipv6Server.listen(0, "::1", () => resolve());
+    });
+    const ipv6Addr = ipv6Server.address();
+    const ipv6Port = typeof ipv6Addr === "object" && ipv6Addr ? ipv6Addr.port : 0;
+    try {
+      const ports = await readListeningPorts();
+      const found = ports?.some((p) => p.port === ipv6Port) ?? false;
+      checks.push({
+        id: "ipv6_listening_port_detection",
+        label: "readListeningPorts detects IPv6 [::1] listener",
+        pass: found,
+        detail: found
+          ? `detected [::1]:${ipv6Port}`
+          : `MISSED [::1]:${ipv6Port} (found ${ports?.length ?? 0} ports)`,
+      });
+    } finally {
+      await new Promise<void>((resolve) => ipv6Server.close(() => resolve()));
+    }
+
+    // Check 2: Selective checkpoint line-region revert on Windows CRLF file
+    try {
+      const crlfRevertRepo = createTempRepo(tempRoot, 5, true);
+      const targetFile = path.join(crlfRevertRepo, "src", "mod-0", "file-0.ts");
+      const git = (args: ReadonlyArray<string>) =>
+        execFileSync("git", args, {
+          cwd: crlfRevertRepo,
+          encoding: "utf8",
+          windowsHide: true,
+        }).trim();
+      // Force checkout so working copy has CRLF under core.autocrlf=true
+      fs.rmSync(targetFile);
+      git(["checkout", "--", "src/mod-0/file-0.ts"]);
+      const beforeCommit = git(["rev-parse", "HEAD"]);
+      const originalDisk = fs.readFileSync(targetFile, "utf8");
+      const editedDisk = originalDisk.replace("item-0", "item-0-edited");
+      fs.writeFileSync(targetFile, editedDisk, "utf8");
+      git(["add", "src/mod-0/file-0.ts"]);
+      git(["commit", "-q", "-m", "edit file-0"]);
+      const afterCommit = git(["rev-parse", "HEAD"]);
+      const gitDriver = await Effect.runPromise(
+        GitVcsDriver.makeVcsDriverShape().pipe(Effect.provide(baseRuntimeLayer)),
+      );
+      if (!gitDriver.checkpoints) {
+        throw new Error("GitVcsDriver checkpoints capability unavailable");
+      }
+      const reverted = await Effect.runPromise(
+        gitDriver.checkpoints.restoreCheckpointFileEdits({
+          cwd: crlfRevertRepo,
+          path: "src/mod-0/file-0.ts",
+          steps: [{ fromCommit: afterCommit, toCommit: beforeCommit }],
+        }),
+      );
+      const afterDisk = fs.readFileSync(targetFile, "utf8");
+      const restoredCleanly = reverted && afterDisk === originalDisk;
+      checks.push({
+        id: "crlf_selective_checkpoint_revert",
+        label: "restoreCheckpointFileEdits works on Windows CRLF file",
+        pass: restoredCleanly,
+        detail: restoredCleanly
+          ? "reverted cleanly preserving CRLF"
+          : `reverted=${reverted}, matchesOriginal=${afterDisk === originalDisk}`,
+      });
+    } catch (error) {
+      checks.push({
+        id: "crlf_selective_checkpoint_revert",
+        label: "restoreCheckpointFileEdits works on Windows CRLF file",
+        pass: false,
+        detail: `threw: ${error instanceof Error ? error.message : String(error)}`,
+      });
+    }
+
+    // Check 3: pnpm-style .cmd shim unwrapped directly to node.exe (no cmd.exe shell)
+    const pnpmShimDir = path.join(tempRoot, "pnpm-shims");
+    const pnpmScript = path.join(pnpmShimDir, "global", "5", "node_modules", "demo", "cli.js");
+    fs.mkdirSync(path.dirname(pnpmScript), { recursive: true });
+    fs.writeFileSync(pnpmScript, "console.log('ok');\n", "utf8");
+    const pnpmShim = path.join(pnpmShimDir, "demo-pnpm.cmd");
+    fs.writeFileSync(
+      pnpmShim,
+      [
+        "@ECHO off",
+        "SETLOCAL",
+        "CALL :find_dp0",
+        'IF EXIST "%dp0%\\node.exe" (',
+        '  SET "_prog=%dp0%\\node.exe"',
+        ") ELSE (",
+        '  SET "_prog=node"',
+        "  SET PATHEXT=%PATHEXT:;.JS;=;%",
+        ")",
+        'endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\\global\\5\\node_modules\\demo\\cli.js" %*',
+        ":find_dp0",
+        "SET dp0=%~dp0",
+        "EXIT /b",
+      ].join("\r\n") + "\r\n",
+      "utf8",
+    );
+    const pnpmPlan = planCliSpawn("demo-pnpm", ["--help"], {
+      ...process.env,
+      PATH: `${pnpmShimDir};${process.env.PATH ?? ""}`,
+    });
+    const pnpmDirect =
+      pnpmPlan.options.shell !== true && pnpmPlan.command.toLowerCase().endsWith("node.exe");
+    checks.push({
+      id: "pnpm_cmd_shim_direct_node",
+      label: "planCliSpawn unwraps pnpm .cmd shim directly to node.exe",
+      pass: pnpmDirect,
+      detail: pnpmDirect
+        ? `direct node (${pnpmPlan.command})`
+        : `fell back to shell=${String(pnpmPlan.options.shell)} cmd=${pnpmPlan.command}`,
+    });
+
+    // Check 4: ProcessRunner executes .cmd CLI (like Azure CLI az.cmd) without ENOENT
+    const azShim = path.join(pnpmShimDir, "fake-az.cmd");
+    fs.writeFileSync(azShim, "@echo off\r\necho az-ok %1\r\n", "utf8");
+    try {
+      const azRes = await Effect.runPromise(
+        Effect.gen(function* () {
+          const runner = yield* ProcessRunner.ProcessRunner;
+          return yield* runner.run({
+            command: "fake-az",
+            args: ["version"],
+            cwd: tempRoot,
+            env: { ...process.env, PATH: `${pnpmShimDir};${process.env.PATH ?? ""}` },
+          });
+        }).pipe(Effect.provide(baseRuntimeLayer)),
+      );
+      const azPass = azRes.code === 0 && azRes.stdout.includes("az-ok");
+      checks.push({
+        id: "process_runner_cmd_shim",
+        label: "ProcessRunner runs Windows .cmd CLI (like az.cmd)",
+        pass: azPass,
+        detail: azPass ? `exit 0: ${azRes.stdout.trim()}` : `exit ${azRes.code}`,
+      });
+    } catch (error) {
+      checks.push({
+        id: "process_runner_cmd_shim",
+        label: "ProcessRunner runs Windows .cmd CLI (like az.cmd)",
+        pass: false,
+        detail: `failed: ${error instanceof Error ? error.message : String(error)}`,
+      });
+    }
+
+    const cpus = os.cpus();
+    const report: BenchReport = {
+      timestamp: new Date().toISOString(),
+      platform: process.platform,
+      arch: process.arch,
+      nodeVersion: process.version,
+      cpuModel: cpus[0]?.model ?? "unknown",
+      cpuCount: cpus.length,
+      benchmarks: results,
+      checks,
+    };
+
+    if (jsonOut) {
+      fs.mkdirSync(path.dirname(path.resolve(jsonOut)), { recursive: true });
+      fs.writeFileSync(jsonOut, `${JSON.stringify(report, null, 2)}\n`, "utf8");
+    }
+
+    let baselineMap: Map<string, BenchResult> | null = null;
+    if (compareWith && fs.existsSync(compareWith)) {
+      const baseline = JSON.parse(fs.readFileSync(compareWith, "utf8")) as BenchReport;
+      baselineMap = new Map(baseline.benchmarks.map((b) => [b.id, b]));
+    }
+
+    console.log(
+      `\nThreadlines Windows Benchmark — ${report.platform}/${report.arch}, Node ${report.nodeVersion}, ${report.cpuModel} (${report.cpuCount} threads)\n`,
+    );
+    console.log(
+      baselineMap
+        ? `${"Benchmark".padEnd(50)} ${"Before".padStart(10)} ${"After".padStart(10)} ${"Speedup".padStart(10)}`
+        : `${"Benchmark".padEnd(50)} ${"Median".padStart(10)} ${"Min".padStart(10)} ${"Max".padStart(10)}`,
+    );
+    console.log("-".repeat(84));
+    for (const r of results) {
+      const before = baselineMap?.get(r.id);
+      if (before) {
+        const ratio = r.medianMs > 0 ? before.medianMs / r.medianMs : Number.POSITIVE_INFINITY;
+        const speedup =
+          ratio >= 1 ? `${ratio.toFixed(2)}x faster` : `${(1 / ratio).toFixed(2)}x slower`;
+        console.log(
+          `${r.label.padEnd(50)} ${`${before.medianMs.toFixed(1)}ms`.padStart(10)} ${`${r.medianMs.toFixed(1)}ms`.padStart(10)} ${speedup.padStart(14)}`,
+        );
+      } else {
+        console.log(
+          `${r.label.padEnd(50)} ${`${r.medianMs.toFixed(1)}ms`.padStart(10)} ${`${r.minMs.toFixed(1)}ms`.padStart(10)} ${`${r.maxMs.toFixed(1)}ms`.padStart(10)}`,
+        );
+      }
+    }
+
+    console.log("\nWindows Reliability Checks:");
+    console.log("-".repeat(84));
+    for (const check of checks) {
+      console.log(`[${check.pass ? "PASS" : "FAIL"}] ${check.label} — ${check.detail}`);
+    }
+    console.log("");
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+}
+
+void main();
