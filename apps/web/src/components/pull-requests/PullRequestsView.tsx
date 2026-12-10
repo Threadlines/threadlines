@@ -60,6 +60,7 @@ import {
   PullRequestReleaseDivider,
   PullRequestReleaseNote,
   PullRequestReleaseSummary,
+  PullRequestReleaseTag,
 } from "./PullRequestReleaseMarkers";
 import { PullRequestTabStrip, pullRequestTabButtonId } from "./PullRequestTabStrip";
 import { glassPage } from "../../theme/glassPage";
@@ -112,13 +113,13 @@ import {
 } from "./pullRequests.logic";
 import {
   buildPullRequestReleaseSections,
-  describeEmptyPullRequestReleaseBucket,
+  describeEmptyPullRequestReleaseSummaryBucket,
   effectivePullRequestReleaseFilter,
   isPullRequestReleaseTimelineSort,
-  pullRequestReleaseBuckets,
   pullRequestReleaseProjectEntries,
-  pullRequestReleaseWord,
+  pullRequestReleaseSummaryBuckets,
   resolveActivePullRequestReleaseTrack,
+  resolvePullRequestReleaseSummaryScope,
 } from "./pullRequestsReleases.logic";
 import { RelativeTimeLabel } from "../RelativeTimeLabel";
 
@@ -260,10 +261,11 @@ export function PullRequestsView({
     return keys.size;
   }, [projects]);
 
-  // The Merged tab of one tagged project reads against its release tags: a
-  // summary to narrow by and tag dividers through the list. Anywhere else the
-  // release bucket in the filters is ignored, since nothing on screen would
-  // say why rows were missing.
+  // The Merged tab shows the clickable release summary whenever at least one
+  // project in scope publishes semver tags (single project or All projects),
+  // and adds horizontal tag dividers when narrowed to one tagged project.
+  // Anywhere the summary does not offer a bucket, filters.release is ignored
+  // so no link can hide rows without a control on screen to clear it.
   const releaseTrack = useMemo(
     () =>
       resolveActivePullRequestReleaseTrack({
@@ -275,13 +277,25 @@ export function PullRequestsView({
       }),
     [filters, snapshot.entries, snapshot.releaseTracks, state, workspaceRepositoryCount],
   );
+  const releaseSummary = useMemo(
+    () =>
+      resolvePullRequestReleaseSummaryScope({
+        state,
+        filters,
+        entries: snapshot.entries,
+        tracks: snapshot.releaseTracks,
+        projects,
+        workspaceRepositoryCount,
+      }),
+    [filters, projects, snapshot.entries, snapshot.releaseTracks, state, workspaceRepositoryCount],
+  );
   const releaseProjectEntries = useMemo(
     () => (releaseTrack ? pullRequestReleaseProjectEntries(snapshot.entries, releaseTrack) : []),
     [releaseTrack, snapshot.entries],
   );
   const releaseBuckets = useMemo(
-    () => (releaseTrack ? pullRequestReleaseBuckets(releaseTrack, releaseProjectEntries) : null),
-    [releaseProjectEntries, releaseTrack],
+    () => (releaseSummary ? pullRequestReleaseSummaryBuckets(releaseSummary) : null),
+    [releaseSummary],
   );
   const releaseFilter = effectivePullRequestReleaseFilter(filters, releaseBuckets);
   const showsReleaseTimeline = releaseTrack !== null && isPullRequestReleaseTimelineSort(sort);
@@ -707,16 +721,15 @@ export function PullRequestsView({
       const narrowedBeyondProject =
         query.trim().length > 0 ||
         pullRequestFilterChips(filters).some((chip) => chip.id !== "project");
-      if (releaseFilter !== undefined && releaseTrack) {
+      if (releaseFilter !== undefined && releaseSummary) {
         return (
           <PullRequestsEmpty
             description={
               narrowedBeyondProject
                 ? "No pull requests match."
-                : describeEmptyPullRequestReleaseBucket({
+                : describeEmptyPullRequestReleaseSummaryBucket({
                     release: releaseFilter,
-                    track: releaseTrack,
-                    projectEntries: releaseProjectEntries,
+                    scope: releaseSummary,
                   })
             }
             action={
@@ -907,10 +920,9 @@ export function PullRequestsView({
                   {...(projectLabel === undefined ? {} : { projectLabel })}
                   onFiltersChange={handleFiltersChange}
                 />
-                {releaseTrack && releaseBuckets && !snapshot.isPending ? (
+                {releaseSummary && releaseBuckets && !snapshot.isPending ? (
                   <PullRequestReleaseSummary
                     buckets={releaseBuckets}
-                    defaultBranch={releaseTrack.defaultBranch}
                     active={releaseFilter}
                     onToggle={(release) =>
                       onFiltersChange(
@@ -1239,7 +1251,6 @@ function PullRequestRow({
       : entry.repository;
   const visibleLabels = entry.labels.slice(0, 2);
   const hiddenLabelCount = entry.labels.length - visibleLabels.length;
-  const releaseWord = release ? pullRequestReleaseWord(release) : null;
   // A fixed, ordered set of optional slots, so the absent ones simply drop out
   // and the separators still land between what is left. A slot either keeps
   // its width whole or gives it up, and the one that gives it up truncates its
@@ -1249,28 +1260,23 @@ function PullRequestRow({
     key: string;
     fit: "whole" | "truncate";
     className?: string;
+    /** Skip the middot before this slot when its own fill separates it cleanly. */
+    omitLeadingSeparator?: boolean;
     /** Dropped, separator and all, when the list is narrower than `lg` (32rem): a
      *  phone, or the column beside an open pull request. */
     hideOnPhone?: boolean;
     content: ReactNode;
   }[] = [
     { key: "number", fit: "whole", className: "font-mono", content: `#${entry.number}` },
-    // Where a merged row shipped, as a mono word like the number beside it:
-    // the tag it went out in, or that it has not gone out yet.
-    ...(releaseWord === null
+    // Where a merged row shipped, as a tinted mono tag right after the number.
+    ...(release === null
       ? []
       : [
           {
             key: "release",
             fit: "whole" as const,
-            className: "font-mono",
-            content: (
-              <TooltipWrapper tooltip={releaseWord.description}>
-                <span className="pointer-events-auto" data-testid="pull-request-row-release">
-                  {releaseWord.word}
-                </span>
-              </TooltipWrapper>
-            ),
+            omitLeadingSeparator: true,
+            content: <PullRequestReleaseTag release={release} />,
           },
         ]),
     ...(namesRepository
@@ -1465,7 +1471,9 @@ function PullRequestRow({
                     item.hideOnPhone && "@max-lg:hidden",
                   )}
                 >
-                  {index > 0 ? <span className={META_SEPARATOR_CLASS}>·</span> : null}
+                  {index > 0 && !item.omitLeadingSeparator ? (
+                    <span className={META_SEPARATOR_CLASS}>·</span>
+                  ) : null}
                   <span className={cn("flex min-w-0 items-center gap-1.5", item.className)}>
                     {item.content}
                   </span>

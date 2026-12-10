@@ -168,9 +168,8 @@ export interface PullRequestFilters {
   /** One project, spelled {@link pullRequestProjectKey}; empty for all of them. */
   readonly project: string;
   /**
-   * One release bucket on the Merged tab. Only read while a single tagged
-   * project's release summary is on screen, since that is the only control
-   * that sets or clears it.
+   * One release bucket on the Merged tab. Only read while the release summary
+   * offers that bucket, since that is the only control that sets or clears it.
    */
   readonly release?: PullRequestReleaseChannel;
 }
@@ -574,7 +573,7 @@ export function projectRepositoryHost(project: Project): string | null {
 }
 
 /** The project's remote as {@link repositoryScopeKey} spells it, or null when it has none we can read. */
-function projectRepositoryScope(project: Project): string | null {
+export function projectRepositoryScope(project: Project): string | null {
   const provider = projectProviderKind(project);
   const repository = projectRepository(project);
   const host = projectRepositoryHost(project);
@@ -684,6 +683,22 @@ export function mergePullRequestListResults(input: {
       const seated = entries.get(key);
       if (seated === undefined || (seated.origin === "authored" && entry.origin !== "authored")) {
         entries.set(key, scoped);
+      } else if (
+        seated.origin !== "authored" &&
+        entry.origin !== "authored" &&
+        seated.release === undefined &&
+        entry.release !== undefined
+      ) {
+        // Keep the first environment's seat so local checkouts stay primary,
+        // while adopting release placement from another environment that had
+        // semver tags for the same repository.
+        entries.set(key, {
+          ...seated,
+          release: entry.release,
+          ...(seated.mergeCommitSha === undefined && entry.mergeCommitSha !== undefined
+            ? { mergeCommitSha: entry.mergeCommitSha }
+            : {}),
+        });
       }
     }
     for (const track of result.data.projectReleases ?? []) {
@@ -1817,8 +1832,8 @@ export function narrowPullRequests(
   filters: PullRequestFilters,
   options?: {
     /**
-     * Whether the release bucket applies. It does only while a single tagged
-     * project's summary is on screen: otherwise nothing visible would say why
+     * Whether the release bucket applies. It does only while the release
+     * summary offers it on screen: otherwise nothing visible would say why
      * rows were missing, or offer a way to bring them back.
      */
     readonly applyRelease?: boolean;

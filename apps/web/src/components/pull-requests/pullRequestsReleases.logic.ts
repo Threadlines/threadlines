@@ -5,8 +5,11 @@ import {
   type PullRequestReleaseChannel,
 } from "@threadlines/contracts";
 
+import type { Project } from "../../types";
 import {
+  projectRepositoryScope,
   pullRequestProjectKey,
+  pullRequestRepositoryScope,
   type PullRequestEntry,
   type PullRequestFilters,
   type PullRequestReleaseTrack,
@@ -62,17 +65,200 @@ export function pullRequestReleaseProjectEntries(
   );
 }
 
+/** One tagged project backing the release summary, with its display name when known. */
+export interface PullRequestReleaseSummaryTrack {
+  readonly track: PullRequestReleaseTrack;
+  readonly projectLabel?: string;
+  /** Canonical host + repository scope when known, used to match rows across environments. */
+  readonly repositoryScope?: string;
+}
+
+/**
+ * Which tagged project(s) the release summary strip represents on the Merged
+ * tab. Single covers a filtered project, a single-repo workspace, or an All
+ * projects view where only one workspace repo publishes release tags.
+ * Aggregate covers an All projects view with two or more tagged repos.
+ */
+export type PullRequestReleaseSummaryScope =
+  | {
+      readonly mode: "single";
+      readonly track: PullRequestReleaseTrack;
+      /** Present when a single tagged repo is summarized inside an All projects view. */
+      readonly projectLabel?: string;
+      readonly entries: readonly PullRequestEntry[];
+    }
+  | {
+      readonly mode: "aggregate";
+      readonly tracks: readonly PullRequestReleaseSummaryTrack[];
+      readonly entries: readonly PullRequestEntry[];
+    };
+
+function workspaceEntriesForTrack(
+  entries: readonly PullRequestEntry[],
+  track: PullRequestReleaseTrack,
+  repositoryScope?: string,
+): readonly PullRequestEntry[] {
+  const key = pullRequestProjectKey(track);
+  return entries.filter(
+    (entry) =>
+      entry.origin !== "authored" &&
+      (pullRequestProjectKey(entry) === key ||
+        (repositoryScope !== undefined && pullRequestRepositoryScope(entry) === repositoryScope)),
+  );
+}
+
+/**
+ * Resolves the release summary strip for the Merged tab. Unlike
+ * {@link resolveActivePullRequestReleaseTrack}, this still resolves in an All
+ * projects view whenever at least one workspace project has release tags,
+ * deduplicating shared repositories across Fleet environments.
+ */
+export function resolvePullRequestReleaseSummaryScope(input: {
+  readonly state: PullRequestListState;
+  readonly filters: PullRequestFilters;
+  /** Every row the listing returned, before search or filters. */
+  readonly entries: readonly PullRequestEntry[];
+  readonly tracks: readonly PullRequestReleaseTrack[];
+  readonly projects?: readonly Project[];
+  /** Distinct remote repositories across workspace PR projects. */
+  readonly workspaceRepositoryCount?: number;
+}): PullRequestReleaseSummaryScope | null {
+  if (input.state !== "merged" || input.tracks.length === 0) return null;
+
+  const chosen = input.filters.project.trim();
+  if (chosen.length > 0) {
+    const track = input.tracks.find((candidate) => pullRequestProjectKey(candidate) === chosen);
+    if (!track) return null;
+    return {
+      mode: "single",
+      track,
+      entries: pullRequestReleaseProjectEntries(input.entries, track),
+    };
+  }
+
+  const activeTrack = resolveActivePullRequestReleaseTrack(input);
+  if (activeTrack !== null) {
+    return {
+      mode: "single",
+      track: activeTrack,
+      entries: pullRequestReleaseProjectEntries(input.entries, activeTrack),
+    };
+  }
+
+  const repoScopeByProjectKey = new Map<string, string>();
+  const projectLabelByKey = new Map<string, string>();
+  for (const project of input.projects ?? []) {
+    const key = `${project.environmentId}:${project.id}`;
+    const scope = projectRepositoryScope(project);
+    if (scope !== null) repoScopeByProjectKey.set(key, scope);
+    const trimmedName = project.name.trim();
+    if (trimmedName.length > 0) projectLabelByKey.set(key, trimmedName);
+  }
+  const projectKeysWithEntries = new Set<string>();
+  const workspaceRepoScopesInEntries = new Set<string>();
+  for (const entry of input.entries) {
+    if (entry.origin === "authored") continue;
+    const key = pullRequestProjectKey(entry);
+    const scope = pullRequestRepositoryScope(entry);
+    projectKeysWithEntries.add(key);
+    workspaceRepoScopesInEntries.add(scope);
+    if (!repoScopeByProjectKey.has(key)) {
+      repoScopeByProjectKey.set(key, scope);
+    }
+    const trimmedTitle = entry.projectTitle.trim();
+    if (!projectLabelByKey.has(key) && trimmedTitle.length > 0) {
+      projectLabelByKey.set(key, trimmedTitle);
+    }
+  }
+
+  // Deduplicate tracks pointing at the same repository across environments,
+  // preferring whichever checkout seated the merged rows so commit counts and
+  // PR counts always agree.
+  const tracksByScope = new Map<string, PullRequestReleaseTrack[]>();
+  for (const track of input.tracks) {
+    const key = pullRequestProjectKey(track);
+    const scope = repoScopeByProjectKey.get(key) ?? key;
+    const group = tracksByScope.get(scope);
+    if (group) group.push(track);
+    else tracksByScope.set(scope, [track]);
+  }
+
+  const deduped: PullRequestReleaseSummaryTrack[] = [];
+  for (const group of tracksByScope.values()) {
+    const chosenTrack =
+      group.find((candidate) => projectKeysWithEntries.has(pullRequestProjectKey(candidate))) ??
+      group[0];
+    if (!chosenTrack) continue;
+    const key = pullRequestProjectKey(chosenTrack);
+    const repositoryScope = repoScopeByProjectKey.get(key);
+    const projectLabel = projectLabelByKey.get(key);
+    deduped.push({
+      track: chosenTrack,
+      ...(projectLabel === undefined ? {} : { projectLabel }),
+      ...(repositoryScope === undefined ? {} : { repositoryScope }),
+    });
+  }
+
+  if (deduped.length === 0) return null;
+  if (deduped.length === 1) {
+    const only = deduped[0]!;
+    const hasMultipleRepositories =
+      (input.workspaceRepositoryCount ?? 0) > 1 || workspaceRepoScopesInEntries.size > 1;
+    const projectLabel = hasMultipleRepositories ? only.projectLabel : undefined;
+    return {
+      mode: "single",
+      track: only.track,
+      ...(projectLabel === undefined ? {} : { projectLabel }),
+      entries: workspaceEntriesForTrack(input.entries, only.track, only.repositoryScope),
+    };
+  }
+
+  const trackKeys = new Set(deduped.map((item) => pullRequestProjectKey(item.track)));
+  const trackScopes = new Set(
+    deduped.flatMap((item) => (item.repositoryScope === undefined ? [] : [item.repositoryScope])),
+  );
+  const summaryEntries = input.entries.filter(
+    (entry) =>
+      entry.origin !== "authored" &&
+      (trackKeys.has(pullRequestProjectKey(entry)) ||
+        trackScopes.has(pullRequestRepositoryScope(entry))),
+  );
+  return {
+    mode: "aggregate",
+    tracks: deduped,
+    entries: summaryEntries,
+  };
+}
+
+/** One line in a summary cell's tooltip breakdown. */
+export interface PullRequestReleaseBucketDetail {
+  readonly key: string;
+  readonly label?: string;
+  readonly text: string;
+  /** Optional trailing note (for example, per-project PR count alongside a tag). */
+  readonly trailing?: string;
+  readonly mono?: boolean;
+}
+
 /** One cell of the release summary above the merged list. */
 export interface PullRequestReleaseBucket {
   readonly channel: PullRequestReleaseChannel;
   readonly label: string;
   /** Merged pull requests in the loaded listing that sit in this bucket. */
   readonly count: number;
-  /** Unreleased only: first-parent commits on the default branch past the newest tag. */
+  /** Unreleased only: first-parent commits on the default branch(es) past the newest tag. */
   readonly commitCount?: number;
-  /** The tag the bucket is measured against: the newest prerelease, or the latest stable. */
+  /** Unreleased only: default branch name for a single-project bucket. */
+  readonly defaultBranch?: string;
+  /** Project name when one tagged project is shown inside an All projects view. */
+  readonly projectLabel?: string;
+  /** Number of tagged projects aggregated into this bucket when more than one contributes. */
+  readonly projectCount?: number;
+  /** The tag the bucket is measured against, when a single track backs this bucket. */
   readonly tag?: string;
   readonly taggedAt?: string;
+  /** Optional tooltip lines breaking down the project(s) behind this bucket. */
+  readonly tooltipLines?: readonly PullRequestReleaseBucketDetail[];
   /** Unreleased work piling up past what a release would usually carry. */
   readonly warn: boolean;
 }
@@ -94,6 +280,7 @@ const RELEASE_BUCKET_LABELS: Readonly<Record<PullRequestReleaseChannel, string>>
 export function pullRequestReleaseBuckets(
   track: PullRequestReleaseTrack,
   projectEntries: readonly PullRequestEntry[],
+  options?: { readonly projectLabel?: string },
 ): readonly PullRequestReleaseBucket[] {
   const counts: Record<PullRequestReleaseChannel, number> = {
     unreleased: 0,
@@ -103,12 +290,25 @@ export function pullRequestReleaseBuckets(
   for (const entry of projectEntries) {
     if (entry.release) counts[entry.release.channel] += 1;
   }
+  const projectLabel = options?.projectLabel;
+  const trackKey = pullRequestProjectKey(track);
+  const unreleasedText =
+    track.unreleasedCommitCount <= 0
+      ? `Nothing new on ${track.defaultBranch}`
+      : `${plural(track.unreleasedCommitCount, "commit")} on ${track.defaultBranch}`;
   const buckets: PullRequestReleaseBucket[] = [
     {
       channel: "unreleased",
       label: RELEASE_BUCKET_LABELS.unreleased,
       count: counts.unreleased,
       commitCount: track.unreleasedCommitCount,
+      defaultBranch: track.defaultBranch,
+      ...(projectLabel === undefined
+        ? {}
+        : {
+            projectLabel,
+            tooltipLines: [{ key: trackKey, label: projectLabel, text: unreleasedText }],
+          }),
       warn: counts.unreleased >= PULL_REQUEST_UNRELEASED_WARN_COUNT,
     },
   ];
@@ -120,6 +320,14 @@ export function pullRequestReleaseBuckets(
       count: counts.prerelease,
       tag: newestPrerelease.tag,
       taggedAt: newestPrerelease.taggedAt,
+      ...(projectLabel === undefined
+        ? {}
+        : {
+            projectLabel,
+            tooltipLines: [
+              { key: trackKey, label: projectLabel, text: newestPrerelease.tag, mono: true },
+            ],
+          }),
       warn: false,
     });
   }
@@ -130,9 +338,162 @@ export function pullRequestReleaseBuckets(
       count: counts.stable,
       tag: track.latestStable.tag,
       taggedAt: track.latestStable.taggedAt,
+      ...(projectLabel === undefined
+        ? {}
+        : {
+            projectLabel,
+            tooltipLines: [
+              { key: trackKey, label: projectLabel, text: track.latestStable.tag, mono: true },
+            ],
+          }),
       warn: false,
     });
   }
+  return buckets;
+}
+
+/**
+ * Summary buckets for either a single tagged project or an aggregate All
+ * projects summary across several tagged repositories.
+ */
+export function pullRequestReleaseSummaryBuckets(
+  scope: PullRequestReleaseSummaryScope,
+): readonly PullRequestReleaseBucket[] {
+  if (scope.mode === "single") {
+    return pullRequestReleaseBuckets(
+      scope.track,
+      scope.entries,
+      scope.projectLabel === undefined ? undefined : { projectLabel: scope.projectLabel },
+    );
+  }
+
+  const counts: Record<PullRequestReleaseChannel, number> = {
+    unreleased: 0,
+    prerelease: 0,
+    stable: 0,
+  };
+  for (const entry of scope.entries) {
+    if (entry.release) counts[entry.release.channel] += 1;
+  }
+
+  let totalUnreleasedCommits = 0;
+  const unreleasedLines: PullRequestReleaseBucketDetail[] = [];
+  for (const item of scope.tracks) {
+    totalUnreleasedCommits += item.track.unreleasedCommitCount;
+    const trackEntries = workspaceEntriesForTrack(scope.entries, item.track, item.repositoryScope);
+    const unreleasedPrs = trackEntries.filter(
+      (entry) => entry.release?.channel === "unreleased",
+    ).length;
+    const commitsText = plural(item.track.unreleasedCommitCount, "commit");
+    unreleasedLines.push({
+      key: pullRequestProjectKey(item.track),
+      ...(item.projectLabel === undefined ? {} : { label: item.projectLabel }),
+      text: `${plural(unreleasedPrs, "PR")} · ${commitsText}`,
+    });
+  }
+
+  const buckets: PullRequestReleaseBucket[] = [
+    {
+      channel: "unreleased",
+      label: RELEASE_BUCKET_LABELS.unreleased,
+      count: counts.unreleased,
+      commitCount: totalUnreleasedCommits,
+      projectCount: scope.tracks.length,
+      tooltipLines: unreleasedLines,
+      warn: counts.unreleased >= PULL_REQUEST_UNRELEASED_WARN_COUNT,
+    },
+  ];
+
+  const prereleaseTracks = scope.tracks.filter((item) => item.track.prereleases[0] !== undefined);
+  if (prereleaseTracks.length === 1) {
+    const only = prereleaseTracks[0]!;
+    const newest = only.track.prereleases[0]!;
+    buckets.push({
+      channel: "prerelease",
+      label: RELEASE_BUCKET_LABELS.prerelease,
+      count: counts.prerelease,
+      tag: newest.tag,
+      taggedAt: newest.taggedAt,
+      ...(only.projectLabel === undefined ? {} : { projectLabel: only.projectLabel }),
+      tooltipLines: [
+        {
+          key: pullRequestProjectKey(only.track),
+          ...(only.projectLabel === undefined ? {} : { label: only.projectLabel }),
+          text: newest.tag,
+          mono: true,
+        },
+      ],
+      warn: false,
+    });
+  } else if (prereleaseTracks.length > 1) {
+    buckets.push({
+      channel: "prerelease",
+      label: RELEASE_BUCKET_LABELS.prerelease,
+      count: counts.prerelease,
+      projectCount: prereleaseTracks.length,
+      tooltipLines: prereleaseTracks.map((item) => {
+        const trackPrereleaseCount = workspaceEntriesForTrack(
+          scope.entries,
+          item.track,
+          item.repositoryScope,
+        ).filter((entry) => entry.release?.channel === "prerelease").length;
+        return {
+          key: pullRequestProjectKey(item.track),
+          ...(item.projectLabel === undefined ? {} : { label: item.projectLabel }),
+          text: item.track.prereleases[0]!.tag,
+          trailing: plural(trackPrereleaseCount, "PR"),
+          mono: true,
+        };
+      }),
+      warn: false,
+    });
+  }
+
+  const stableTracks = scope.tracks.filter((item) => item.track.latestStable !== undefined);
+  if (stableTracks.length === 1) {
+    const only = stableTracks[0]!;
+    const stable = only.track.latestStable!;
+    buckets.push({
+      channel: "stable",
+      label: RELEASE_BUCKET_LABELS.stable,
+      count: counts.stable,
+      tag: stable.tag,
+      taggedAt: stable.taggedAt,
+      ...(only.projectLabel === undefined ? {} : { projectLabel: only.projectLabel }),
+      tooltipLines: [
+        {
+          key: pullRequestProjectKey(only.track),
+          ...(only.projectLabel === undefined ? {} : { label: only.projectLabel }),
+          text: stable.tag,
+          mono: true,
+        },
+      ],
+      warn: false,
+    });
+  } else if (stableTracks.length > 1) {
+    buckets.push({
+      channel: "stable",
+      label: RELEASE_BUCKET_LABELS.stable,
+      count: counts.stable,
+      projectCount: stableTracks.length,
+      tooltipLines: stableTracks.map((item) => {
+        const trackStableCount = workspaceEntriesForTrack(
+          scope.entries,
+          item.track,
+          item.repositoryScope,
+        ).filter((entry) => entry.release?.channel === "stable").length;
+        return {
+          key: pullRequestProjectKey(item.track),
+          ...(item.projectLabel === undefined ? {} : { label: item.projectLabel }),
+          text: item.track.latestStable!.tag,
+          trailing: plural(trackStableCount, "PR"),
+          mono: true,
+        };
+      }),
+      warn: false,
+    });
+  }
+
   return buckets;
 }
 
@@ -440,6 +801,66 @@ export function describeEmptyPullRequestReleaseBucket(input: {
       ? `the ${PULL_REQUEST_SETTLED_LIST_LIMIT} most recent merged pull requests`
       : "every merged pull request listed";
   return `${stable.tag} is older than ${reach}. ${plural(stable.commitIndex, "commit")} landed on ${track.defaultBranch} since.`;
+}
+
+/**
+ * What an empty bucket says in place of the list for either a single tagged
+ * project or an aggregate All projects summary.
+ */
+export function describeEmptyPullRequestReleaseSummaryBucket(input: {
+  readonly release: PullRequestReleaseChannel;
+  readonly scope: PullRequestReleaseSummaryScope;
+}): string {
+  const { scope } = input;
+  if (scope.mode === "single") {
+    if (
+      input.release === "unreleased" &&
+      scope.projectLabel !== undefined &&
+      !scope.entries.some((entry) => entry.release?.channel === "unreleased") &&
+      scope.track.unreleasedCommitCount <= 0
+    ) {
+      return `Everything merged on ${scope.track.defaultBranch} in ${scope.projectLabel} is in a release.`;
+    }
+    return describeEmptyPullRequestReleaseBucket({
+      release: input.release,
+      track: scope.track,
+      projectEntries: scope.entries,
+    });
+  }
+  if (scope.entries.some((entry) => entry.release?.channel === input.release)) {
+    return "No pull requests match.";
+  }
+  if (input.release === "unreleased") {
+    const tracksWithCommits = scope.tracks.filter((item) => item.track.unreleasedCommitCount > 0);
+    const totalCommits = tracksWithCommits.reduce(
+      (sum, item) => sum + item.track.unreleasedCommitCount,
+      0,
+    );
+    if (totalCommits <= 0) {
+      return "Everything merged on default branches in tagged projects is in a release.";
+    }
+    if (tracksWithCommits.length === 1) {
+      const only = tracksWithCommits[0]!;
+      const where = only.projectLabel
+        ? `on ${only.track.defaultBranch} in ${only.projectLabel}`
+        : `on ${only.track.defaultBranch}`;
+      return `No unreleased pull requests. ${plural(totalCommits, "commit")} landed ${where} since the last tag.`;
+    }
+    return `No unreleased pull requests. ${plural(totalCommits, "commit")} landed across ${plural(tracksWithCommits.length, "project")} since the last tag.`;
+  }
+  if (input.release === "prerelease") {
+    return "No merged pull requests are waiting in a prerelease.";
+  }
+  const stableTracks = scope.tracks.filter((item) => item.track.latestStable !== undefined);
+  if (stableTracks.length === 1) {
+    const only = stableTracks[0]!;
+    return describeEmptyPullRequestReleaseBucket({
+      release: "stable",
+      track: only.track,
+      projectEntries: workspaceEntriesForTrack(scope.entries, only.track, only.repositoryScope),
+    });
+  }
+  return "No recent merged pull requests are in a latest stable release.";
 }
 
 const SEMVER_PRERELEASE = /^v?\d+\.\d+\.\d+-([^+]+)/u;
