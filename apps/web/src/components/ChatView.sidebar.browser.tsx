@@ -104,6 +104,41 @@ vi.mock("../lib/gitStatusState", () => ({
   resetGitStatusStateForTests: () => undefined,
 }));
 
+function withActiveProjects(
+  snapshot: ReturnType<typeof createSnapshotForTargetUser>,
+  titles: readonly string[],
+): ReturnType<typeof createSnapshotForTargetUser> {
+  const projectTemplate = snapshot.projects[0]!;
+  const threadTemplate = snapshot.threads[0]!;
+  const extraProjects = titles.map((title, index) => ({
+    ...projectTemplate,
+    id: `project-active-${index + 1}` as typeof projectTemplate.id,
+    title,
+    workspaceRoot: `/repo/active/${title}`,
+  }));
+  const extraThreads = extraProjects.map((project, index) => ({
+    ...threadTemplate,
+    id: `thread-active-${index + 1}` as typeof threadTemplate.id,
+    projectId: project.id,
+    title: `Active thread ${index + 1}`,
+    messages: threadTemplate.messages.map((message, messageIndex) => ({
+      ...message,
+      id: `msg-active-${index + 1}-${messageIndex}` as typeof message.id,
+    })),
+    session: threadTemplate.session
+      ? {
+          ...threadTemplate.session,
+          threadId: `thread-active-${index + 1}` as typeof threadTemplate.id,
+        }
+      : null,
+  }));
+  return {
+    ...snapshot,
+    projects: [...snapshot.projects, ...extraProjects],
+    threads: [...snapshot.threads, ...extraThreads],
+  };
+}
+
 function withQuietProjects(
   snapshot: ReturnType<typeof createSnapshotForTargetUser>,
   titles: readonly string[],
@@ -2977,6 +3012,92 @@ describe("ChatView (full app): sidebar", () => {
           '[data-testid="workspace-map-quiet-grid"] [data-testid="workspace-map-quiet-project"]',
         ),
       ).toHaveLength(2);
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("keeps Home's project lines and quiet projects clear of the live line down to the composer", async () => {
+    const snapshot = withQuietProjects(
+      withActiveProjects(
+        createSnapshotForTargetUser({
+          targetMessageId: "msg-user-home-live-line-clearance" as MessageId,
+          targetText: "home live line clearance",
+        }),
+        ["Alpha", "Beta"],
+      ),
+      ["Ops Tools", "Old Site", "Scratch"],
+    );
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot,
+    });
+
+    try {
+      await mounted.router.navigate({ to: "/" });
+      const toggle = await waitForElement(
+        () =>
+          document.querySelector<HTMLButtonElement>('[data-testid="workspace-map-quiet-toggle"]'),
+        "Home should render quiet projects toggle.",
+      );
+      toggle.click();
+      await waitForElement(
+        () => document.querySelector<HTMLElement>('[data-testid="workspace-map-quiet-grid"]'),
+        "Quiet grid should open.",
+      );
+      await vi.waitFor(() => {
+        const liveSvg = document.querySelector<SVGSVGElement>('[data-draft-live-line="drawn"]');
+        const nowAnchor = document.querySelector<HTMLElement>("[data-draft-map-now]");
+        const rows = [
+          ...document.querySelectorAll<HTMLElement>('[data-testid="workspace-map-project"]'),
+        ];
+        const quietGrid = document.querySelector<HTMLElement>(
+          '[data-testid="workspace-map-quiet-grid"]',
+        );
+        expect(liveSvg).not.toBeNull();
+        expect(nowAnchor).not.toBeNull();
+        expect(rows.length).toBeGreaterThanOrEqual(3);
+        expect(quietGrid).not.toBeNull();
+
+        const svgLeft = liveSvg!.getBoundingClientRect().left;
+        const liveNode = liveSvg!.querySelector<SVGCircleElement>("circle");
+        expect(liveNode).not.toBeNull();
+        const liveLineX = svgLeft + Number(liveNode!.getAttribute("cx"));
+        const nowX = nowAnchor!.getBoundingClientRect().left;
+
+        // The live line bends rightward from the target project's now dot into
+        // its own right-hand channel, leaving every row and quiet project clear.
+        expect(liveLineX - nowX).toBeGreaterThan(24);
+        for (const row of rows) {
+          expect(row.getBoundingClientRect().right).toBeLessThan(liveLineX - 16);
+        }
+        expect(quietGrid!.getBoundingClientRect().right).toBeLessThan(liveLineX - 16);
+      });
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("drops the right-hand live-line channel on Home at narrow widths", async () => {
+    const mounted = await mountChatView({
+      viewport: { ...DEFAULT_VIEWPORT, name: "phone", width: 390, height: 844 },
+      snapshot: withActiveProjects(
+        createSnapshotForTargetUser({
+          targetMessageId: "msg-user-home-narrow-padding" as MessageId,
+          targetText: "home narrow padding",
+        }),
+        ["Alpha"],
+      ),
+    });
+
+    try {
+      await mounted.router.navigate({ to: "/" });
+      const map = await waitForElement(
+        () =>
+          document.querySelector<HTMLElement>('[data-testid="workspace-map"][data-layout="rows"]'),
+        "Home should switch to rows layout on narrow viewports.",
+      );
+      expect(getComputedStyle(map).paddingRight).toBe("0px");
     } finally {
       await mounted.cleanup();
     }

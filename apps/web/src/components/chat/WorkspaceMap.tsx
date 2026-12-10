@@ -234,7 +234,7 @@ function WeekLine({ row, isTarget }: { row: WorkspaceRow; isTarget: boolean }) {
     <span className="relative block h-5 w-full">
       <span
         aria-hidden="true"
-        className="absolute inset-x-0 top-1/2 h-px -translate-y-1/2 bg-linear-to-r from-transparent from-0% via-muted-foreground/45 via-12% to-muted-foreground/45"
+        className="absolute right-[3px] left-0 top-1/2 h-px -translate-y-1/2 bg-linear-to-r from-transparent from-0% via-muted-foreground/45 via-12% to-muted-foreground/45"
       />
       {row.dots
         .toSorted((left, right) => Number(right.kind === "recent") - Number(left.kind === "recent"))
@@ -274,8 +274,7 @@ function Caption({ row, withUrgent }: { row: WorkspaceRow; withUrgent: boolean }
         ))}
       </span>
       {urgent && urgent.tone !== null ? (
-        // Clear of the live line, which leaves this row's end for the composer.
-        <span className="ms-auto inline-flex min-w-0 max-w-[45%] items-center gap-1.5 pe-5">
+        <span className="ms-auto inline-flex min-w-0 max-w-[45%] items-center gap-1.5">
           <span
             aria-hidden="true"
             className={cn(
@@ -354,7 +353,14 @@ export function WorkspaceMap({ targetProjectKey }: { targetProjectKey: string | 
 
   return (
     <div
-      className="flex w-full flex-col gap-1"
+      className={cn(
+        "flex w-full flex-col gap-1",
+        // Leave a right-hand channel for the live line down to the composer
+        // (44px padding + 8px row px-2 + 3px dot radius = 55px, matching
+        // ProjectThreadMap's 56px now inset) so rows, lines, and quiet
+        // projects stay clear of it.
+        wide && "pe-11",
+      )}
       data-layout={wide ? "drawn" : "rows"}
       data-testid="workspace-map"
       ref={setElement}
