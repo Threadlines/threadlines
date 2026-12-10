@@ -1194,12 +1194,14 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
           ...(options?.maxOutputBytes === undefined
             ? {}
             : { maxOutputBytes: options.maxOutputBytes }),
+          ...(options?.outputMode === undefined ? {} : { outputMode: options.outputMode }),
         }),
       ),
       Effect.map((result) => ({
         stdout: result.stdout,
         stderr: result.stderr,
         code: result.timedOut ? 124 : Number(result.code ?? 127),
+        ...(result.stdoutTruncated ? { stdoutTruncated: true } : {}),
       })),
       Effect.catch((cause) => Effect.succeed({ stdout: "", stderr: String(cause), code: 127 })),
     );

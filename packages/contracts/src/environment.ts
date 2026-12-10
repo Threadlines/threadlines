@@ -431,6 +431,11 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
    * checkpoints, workspaces, and optional `vcsKind`/`jj` status metadata.
    */
   vcsJujutsu: Schema.optionalKey(Schema.Boolean),
+  /**
+   * The server supports reading device logs via `device.logs` (Android logcat
+   * and iOS simulator unified log). Older servers with `devices` omit it.
+   */
+  deviceLogs: Schema.optionalKey(Schema.Boolean),
 });
 export type ExecutionEnvironmentCapabilities = typeof ExecutionEnvironmentCapabilities.Type;
 

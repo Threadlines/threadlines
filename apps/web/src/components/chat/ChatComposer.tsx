@@ -816,6 +816,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const addComposerDraftAttachment = useComposerDraftStore((store) => store.addAttachment);
   const addComposerDraftAttachments = useComposerDraftStore((store) => store.addAttachments);
   const removeComposerDraftAttachment = useComposerDraftStore((store) => store.removeAttachment);
+  const removeComposerDraftDrawingContext = useComposerDraftStore(
+    (store) => store.removeDrawingContext,
+  );
   const addComposerDraftTerminalContext = useComposerDraftStore(
     (store) => store.addTerminalContext,
   );
@@ -1709,6 +1712,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     const failedIds = new Set(composerDraft.failedHydrationAttachmentIds);
     return composerDraft.persistedAttachments.filter((attachment) => failedIds.has(attachment.id));
   }, [composerDraft.failedHydrationAttachmentIds, composerDraft.persistedAttachments]);
+  const failedHydrationDrawings = useMemo(() => {
+    if (composerDraft.failedHydrationDrawingContextIds.length === 0) return [];
+    const failedIds = new Set(composerDraft.failedHydrationDrawingContextIds);
+    return composerDraft.persistedDrawingContexts.filter((drawing) => failedIds.has(drawing.id));
+  }, [composerDraft.failedHydrationDrawingContextIds, composerDraft.persistedDrawingContexts]);
 
   const isComposerApprovalState = activePendingApproval !== null;
   const hasBlockingQuestion = pendingUserInputs.some((input) => input.isBlocking !== false);
@@ -2631,6 +2639,16 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       saveComposerDraftAttachments(composerDraftTarget, { attachments: composerAttachments }),
     );
   }, [composerDraftTarget, composerAttachments, hasPersistedComposerAttachments]);
+
+  const hasPersistedComposerDrawings = composerDraft.persistedDrawingContexts.length > 0;
+  useEffect(() => {
+    if (composerDrawingContexts.length === 0 && !hasPersistedComposerDrawings) {
+      return;
+    }
+    void import("../../composerDraftAttachmentSave").then(({ saveComposerDraftDrawings }) =>
+      saveComposerDraftDrawings(composerDraftTarget, { drawings: composerDrawingContexts }),
+    );
+  }, [composerDraftTarget, composerDrawingContexts, hasPersistedComposerDrawings]);
 
   // ------------------------------------------------------------------
   // Callbacks: prompt change
@@ -3679,6 +3697,21 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       },
       addDrawingContext: (context: DrawingContext) => {
         if (!activeThread) return;
+        if (!selectedModelSupportsImages) {
+          toastManager.add({
+            type: "error",
+            title: "Selected model doesn't accept images",
+          });
+          return;
+        }
+        const draftNow = useComposerDraftStore.getState().getComposerDraft(composerDraftTarget);
+        if (composerDraftAttachmentCount(draftNow) >= PROVIDER_SEND_TURN_MAX_ATTACHMENTS) {
+          toastManager.add({
+            type: "error",
+            title: `You can attach up to ${PROVIDER_SEND_TURN_MAX_ATTACHMENTS} items per message.`,
+          });
+          return;
+        }
         commitDrawingContexts([
           ...drawingContextsRef.current,
           {
@@ -4125,7 +4158,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
 
                 {!isComposerCollapsedMobile &&
                   !hasBlockingQuestion &&
-                  (composerAttachments.length > 0 || failedHydrationAttachments.length > 0) && (
+                  (composerAttachments.length > 0 ||
+                    failedHydrationAttachments.length > 0 ||
+                    failedHydrationDrawings.length > 0) && (
                     <div className="mb-3 flex flex-wrap gap-2">
                       {composerAttachments.map((attachment) => (
                         <div
@@ -4275,6 +4310,53 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                           </Button>
                         </div>
                       ))}
+                      {failedHydrationDrawings.map((drawing) => {
+                        const label = drawing.note?.trim() || "Marked-up screenshot";
+                        return (
+                          <div
+                            key={drawing.id}
+                            className="relative h-16 w-16 overflow-hidden rounded-lg border border-border/80 bg-muted/40"
+                            title={label}
+                          >
+                            <div className="flex h-full w-full flex-col items-center justify-center gap-1 px-1 text-center">
+                              <FileIcon className="size-5 text-muted-foreground" />
+                              <span className="w-full truncate text-[9px] leading-tight text-muted-foreground/80">
+                                {label}
+                              </span>
+                            </div>
+                            <Tooltip>
+                              <TooltipTrigger
+                                render={
+                                  <span
+                                    role="img"
+                                    aria-label="Draft drawing failed to load"
+                                    className="absolute left-1 top-1 inline-flex items-center justify-center rounded bg-background/85 p-0.5 text-amber-600"
+                                  >
+                                    <CircleAlertIcon className="size-3" />
+                                  </span>
+                                }
+                              />
+                              <TooltipPopup
+                                side="top"
+                                className="max-w-64 whitespace-normal leading-tight"
+                              >
+                                Could not load drawing from browser storage. Reload or remove it.
+                              </TooltipPopup>
+                            </Tooltip>
+                            <Button
+                              variant="ghost"
+                              size="icon-xs"
+                              className="absolute right-1 top-1 bg-background/80 hover:bg-background/90"
+                              onClick={() =>
+                                removeComposerDraftDrawingContext(composerDraftTarget, drawing.id)
+                              }
+                              aria-label={`Remove ${label}`}
+                            >
+                              <XIcon />
+                            </Button>
+                          </div>
+                        );
+                      })}
                     </div>
                   )}
 

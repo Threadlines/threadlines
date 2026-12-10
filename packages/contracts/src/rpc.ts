@@ -256,6 +256,8 @@ import {
   DeviceDetailInput,
   DeviceError,
   DeviceListInput,
+  DeviceLogsInput,
+  DeviceLogsResult,
   DeviceOpenInput,
   DeviceServiceState,
   DeviceSession,
@@ -918,6 +920,7 @@ export const WS_METHODS = {
   deviceShutdown: "device.shutdown",
   deviceDetail: "device.detail",
   deviceAction: "device.action",
+  deviceLogs: "device.logs",
   subscribeDeviceState: "subscribeDeviceState",
   deviceChannelOpen: "device.channelOpen",
   deviceChannelSend: "device.channelSend",
@@ -3687,6 +3690,13 @@ export const WsDeviceActionRpc = Rpc.make(WS_METHODS.deviceAction, {
   error: DeviceError,
 });
 
+/** Recent device logs (Android logcat or iOS simulator unified log), filtered and bounded. */
+export const WsDeviceLogsRpc = Rpc.make(WS_METHODS.deviceLogs, {
+  payload: DeviceLogsInput,
+  success: DeviceLogsResult,
+  error: DeviceError,
+});
+
 /** The device state now and after every change. */
 export const WsSubscribeDeviceStateRpc = Rpc.make(WS_METHODS.subscribeDeviceState, {
   payload: Schema.Struct({}),
@@ -3731,6 +3741,7 @@ export const WsDeviceRpcGroup = RpcGroup.make(
   WsDeviceShutdownRpc,
   WsDeviceDetailRpc,
   WsDeviceActionRpc,
+  WsDeviceLogsRpc,
   WsSubscribeDeviceStateRpc,
   WsDeviceChannelOpenRpc,
   WsDeviceChannelSendRpc,

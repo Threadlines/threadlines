@@ -333,6 +333,94 @@ export type DeviceActionType = DeviceActionInput["type"];
 export const DeviceDetailInput = Schema.Struct(DeviceTarget);
 export type DeviceDetailInput = typeof DeviceDetailInput.Type;
 
+export const DeviceLogLevel = Schema.Literals(["debug", "info", "warn", "error"]);
+export type DeviceLogLevel = typeof DeviceLogLevel.Type;
+
+export const DeviceLogEntry = Schema.Struct({
+  timestamp: Schema.String,
+  level: DeviceLogLevel,
+  tag: Schema.optionalKey(Schema.String),
+  pid: Schema.optionalKey(Schema.Int),
+  process: Schema.optionalKey(Schema.String),
+  message: Schema.String,
+});
+export type DeviceLogEntry = typeof DeviceLogEntry.Type;
+
+export const DeviceLogsSource = Schema.Literals(["logcat", "simctl"]);
+export type DeviceLogsSource = typeof DeviceLogsSource.Type;
+
+export const DeviceLogsInput = Schema.Struct({
+  ...DeviceTarget,
+  /** Minimum severity to include. Omit for all levels. */
+  level: Schema.optionalKey(DeviceLogLevel),
+  /** Package name (Android) or bundle/process identifier (iOS) to filter by. */
+  appId: Schema.optionalKey(TrimmedNonEmptyString),
+  /** Filter to the currently foregrounded app only (never falls back to device-wide logs). */
+  foregroundOnly: Schema.optionalKey(Schema.Boolean),
+  /** Case-insensitive substring matched against tag, process, and message. */
+  search: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(256))),
+  /** Maximum number of recent entries to return (default 150, max 500). */
+  limit: Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 500 }))),
+  /** Lookback window in seconds (default 120, max 3600). */
+  sinceSeconds: Schema.optionalKey(
+    Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 3600 })),
+  ),
+});
+export type DeviceLogsInput = typeof DeviceLogsInput.Type;
+
+export const DeviceLogsResult = Schema.Struct({
+  deviceId: DeviceId,
+  platform: DevicePlatform,
+  foregroundApp: Schema.NullOr(DeviceForegroundApp),
+  entries: Schema.Array(DeviceLogEntry),
+  truncated: Schema.Boolean,
+  source: DeviceLogsSource,
+  /** Explains an empty filtered result (e.g. no foreground app detected or app not running). */
+  filterNote: Schema.optionalKey(Schema.String),
+  readAt: Schema.String,
+});
+export type DeviceLogsResult = typeof DeviceLogsResult.Type;
+
+export const DeviceAxBoundsSchema = Schema.Struct({
+  x: Schema.Number,
+  y: Schema.Number,
+  width: Schema.Number,
+  height: Schema.Number,
+});
+
+export const DeviceAxNodeSchema = Schema.Struct({
+  id: Schema.String,
+  depth: Schema.Int,
+  label: Schema.String,
+  role: Schema.String,
+  x: Schema.Number,
+  y: Schema.Number,
+  width: Schema.Number,
+  height: Schema.Number,
+  bounds: Schema.optionalKey(DeviceAxBoundsSchema),
+  resourceId: Schema.optionalKey(Schema.String),
+  text: Schema.optionalKey(Schema.String),
+  contentDescription: Schema.optionalKey(Schema.String),
+  className: Schema.optionalKey(Schema.String),
+  clickable: Schema.optionalKey(Schema.Boolean),
+  enabled: Schema.optionalKey(Schema.Boolean),
+  focused: Schema.optionalKey(Schema.Boolean),
+  scrollable: Schema.optionalKey(Schema.Boolean),
+  checked: Schema.optionalKey(Schema.Boolean),
+});
+
+export const DeviceAccessibilityResult = Schema.Struct({
+  deviceId: DeviceId,
+  platform: DevicePlatform,
+  screenWidth: Schema.Number,
+  screenHeight: Schema.Number,
+  nodes: Schema.Array(DeviceAxNodeSchema),
+  totalCount: Schema.Int,
+  truncated: Schema.Boolean,
+  readAt: Schema.String,
+});
+export type DeviceAccessibilityResult = typeof DeviceAccessibilityResult.Type;
+
 // ── Errors ─────────────────────────────────────────────────────────────
 
 /** Devices are off, or the hub could not be installed or started. */
@@ -621,6 +709,160 @@ export const DeviceToolCloseInput = Schema.Struct({
   ),
 });
 export type DeviceToolCloseInput = typeof DeviceToolCloseInput.Type;
+
+export const DeviceToolInfoResult = Schema.Struct({
+  device: DeviceSummary,
+  settings: DeviceSettings,
+  foregroundApp: Schema.NullOr(DeviceForegroundApp),
+  readAt: Schema.String,
+});
+export type DeviceToolInfoResult = typeof DeviceToolInfoResult.Type;
+
+export const DeviceToolElementsInput = Schema.Struct({
+  deviceId: Schema.optionalKey(
+    DeviceId.annotate({ description: "Device id (default: last opened here)." }),
+  ),
+  search: Schema.optionalKey(
+    Schema.String.check(Schema.isMaxLength(256)).annotate({
+      description: "Case-insensitive filter over label, role, resourceId, and text.",
+    }),
+  ),
+  limit: Schema.optionalKey(
+    Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 500 })).annotate({
+      description: "Max elements to return (default 200, max 500).",
+    }),
+  ),
+});
+export type DeviceToolElementsInput = typeof DeviceToolElementsInput.Type;
+
+export const DeviceToolElementsResult = Schema.Struct({
+  device: DeviceSummary,
+  foregroundApp: Schema.NullOr(DeviceForegroundApp),
+  screenWidth: Schema.Number,
+  screenHeight: Schema.Number,
+  nodes: Schema.Array(DeviceAxNodeSchema),
+  totalCount: Schema.Int,
+  truncated: Schema.Boolean,
+  readAt: Schema.String,
+});
+export type DeviceToolElementsResult = typeof DeviceToolElementsResult.Type;
+
+export const DeviceToolLogsInput = Schema.Struct({
+  deviceId: Schema.optionalKey(
+    DeviceId.annotate({ description: "Device id (default: last opened here)." }),
+  ),
+  level: Schema.optionalKey(
+    DeviceLogLevel.annotate({ description: "Minimum severity: debug, info, warn, or error." }),
+  ),
+  appId: Schema.optionalKey(
+    TrimmedNonEmptyString.annotate({
+      description: "Package name (Android) or bundle/process id (iOS).",
+    }),
+  ),
+  foregroundOnly: Schema.optionalKey(
+    Schema.Boolean.annotate({
+      description: "Filter strictly to the foreground app (never falls back to device-wide logs).",
+    }),
+  ),
+  search: Schema.optionalKey(
+    Schema.String.check(Schema.isMaxLength(256)).annotate({
+      description: "Case-insensitive substring match.",
+    }),
+  ),
+  limit: Schema.optionalKey(
+    Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 500 })).annotate({
+      description: "Max entries to return (default 150, max 500).",
+    }),
+  ),
+  sinceSeconds: Schema.optionalKey(
+    Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 3600 })).annotate({
+      description: "Lookback window in seconds (default 120).",
+    }),
+  ),
+});
+export type DeviceToolLogsInput = typeof DeviceToolLogsInput.Type;
+
+export const DeviceToolLogsResult = Schema.Struct({
+  device: DeviceSummary,
+  foregroundApp: Schema.NullOr(DeviceForegroundApp),
+  entries: Schema.Array(DeviceLogEntry),
+  truncated: Schema.Boolean,
+  source: DeviceLogsSource,
+  filterNote: Schema.optionalKey(Schema.String),
+  readAt: Schema.String,
+});
+export type DeviceToolLogsResult = typeof DeviceToolLogsResult.Type;
+
+export const DeviceToolActionType = Schema.Literals([
+  "setAppearance",
+  "setTextSize",
+  "setToggle",
+  "setLiquidGlass",
+  "setColorFilter",
+  "setOrientation",
+  "setLocation",
+  "clearLocation",
+  "setPermission",
+  "openUrl",
+  "launchApp",
+  "terminateApp",
+  "shake",
+  "sendPush",
+]);
+export type DeviceToolActionType = typeof DeviceToolActionType.Type;
+
+/** Flat MCP input for `device_action` (avoids deep `anyOf` unions stripped by some providers). */
+export const DeviceToolActionInput = Schema.Struct({
+  deviceId: Schema.optionalKey(
+    DeviceId.annotate({ description: "Device id (default: last opened here)." }),
+  ),
+  type: DeviceToolActionType.annotate({ description: "Action to perform on the device." }),
+  value: Schema.optionalKey(
+    Schema.String.annotate({
+      description: "Value for appearance, textSize, liquidGlass, colorFilter, or orientation.",
+    }),
+  ),
+  setting: Schema.optionalKey(
+    Schema.Literals([
+      "reduceMotion",
+      "increaseContrast",
+      "reduceTransparency",
+      "showBorders",
+      "voiceOver",
+      "networkEnabled",
+    ]).annotate({ description: "Toggle name for setToggle." }),
+  ),
+  enabled: Schema.optionalKey(
+    Schema.Boolean.annotate({ description: "Boolean state for setToggle." }),
+  ),
+  latitude: Schema.optionalKey(
+    Schema.Finite.annotate({ description: "Latitude for setLocation." }),
+  ),
+  longitude: Schema.optionalKey(
+    Schema.Finite.annotate({ description: "Longitude for setLocation." }),
+  ),
+  appId: Schema.optionalKey(
+    TrimmedNonEmptyString.annotate({
+      description:
+        "Bundle ID or package name for launchApp, terminateApp, setPermission, sendPush.",
+    }),
+  ),
+  permission: Schema.optionalKey(
+    DevicePermission.annotate({ description: "Permission for setPermission." }),
+  ),
+  decision: Schema.optionalKey(
+    Schema.Literals(["grant", "revoke", "reset"]).annotate({
+      description: "Decision for setPermission.",
+    }),
+  ),
+  url: Schema.optionalKey(
+    TrimmedNonEmptyString.annotate({ description: "URL or deep link for openUrl." }),
+  ),
+  payload: Schema.optionalKey(
+    Schema.String.annotate({ description: "Alert text or JSON APNs payload for sendPush." }),
+  ),
+});
+export type DeviceToolActionInput = typeof DeviceToolActionInput.Type;
 
 export class DeviceToolUnavailableError extends Schema.TaggedError<DeviceToolUnavailableError>()(
   "DeviceToolUnavailableError",

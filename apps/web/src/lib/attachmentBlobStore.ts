@@ -12,6 +12,10 @@ export function draftAttachmentBlobKey(attachmentId: string): string {
   return `draft:${attachmentId}`;
 }
 
+export function drawingAttachmentBlobKey(drawingId: string): string {
+  return `drawing:${drawingId}`;
+}
+
 export function stashAttachmentBlobKey(entryId: string, attachmentId: string): string {
   return `stash:${entryId}:${attachmentId}`;
 }

@@ -80,6 +80,7 @@ export const COMPOSER_DRAFT_STORAGE_KEY = "threadlines:composer-drafts:v1";
 export const LEGACY_COMPOSER_DRAFT_STORAGE_KEYS = ["t3code:composer-drafts:v1"] as const;
 
 const draftAttachmentBlobKey = (attachmentId: string): string => `draft:${attachmentId}`;
+const drawingAttachmentBlobKey = (drawingId: string): string => `drawing:${drawingId}`;
 
 function deleteAttachmentBlobs(keys: ReadonlyArray<string>): void {
   if (keys.length === 0) return;
@@ -135,7 +136,8 @@ function persistedDraftHasUserContent(
       (draft.terminalContexts?.length ?? 0) > 0 ||
       (draft.transcriptHighlightContexts?.length ?? 0) > 0 ||
       (draft.fileSelectionContexts?.length ?? 0) > 0 ||
-      (draft.pickedElementContexts?.length ?? 0) > 0)
+      (draft.pickedElementContexts?.length ?? 0) > 0 ||
+      (draft.drawingContexts?.length ?? 0) > 0)
   );
 }
 
@@ -348,10 +350,7 @@ export const PersistedTranscriptHighlightContextDraft = Schema.Struct({
 type PersistedTranscriptHighlightContextDraft =
   typeof PersistedTranscriptHighlightContextDraft.Type;
 
-export const PersistedPickedElementContextDraft = Schema.Struct({
-  id: Schema.String,
-  threadId: ThreadId,
-  createdAt: Schema.String,
+export const PersistedPickedElementContextFields = {
   note: Schema.NullOr(Schema.String),
   styleChanges: Schema.Array(
     Schema.Struct({ property: Schema.String, from: Schema.String, to: Schema.String }),
@@ -389,8 +388,25 @@ export const PersistedPickedElementContextDraft = Schema.Struct({
       }),
     ),
   ),
+};
+
+export const PersistedPickedElementContextDraft = Schema.Struct({
+  id: Schema.String,
+  threadId: ThreadId,
+  createdAt: Schema.String,
+  ...PersistedPickedElementContextFields,
 });
 type PersistedPickedElementContextDraft = typeof PersistedPickedElementContextDraft.Type;
+
+export const PersistedDrawingContextDraft = Schema.Struct({
+  id: Schema.String,
+  threadId: ThreadId,
+  createdAt: Schema.String,
+  note: Schema.NullOr(Schema.String),
+  url: Schema.String,
+  elements: Schema.Array(Schema.Struct(PersistedPickedElementContextFields)),
+});
+export type PersistedDrawingContextDraft = typeof PersistedDrawingContextDraft.Type;
 
 export const PersistedFileSelectionContextDraft = Schema.Struct({
   id: Schema.String,
@@ -413,6 +429,7 @@ const PersistedComposerThreadDraftState = Schema.Struct({
   ),
   fileSelectionContexts: Schema.optionalKey(Schema.Array(PersistedFileSelectionContextDraft)),
   pickedElementContexts: Schema.optionalKey(Schema.Array(PersistedPickedElementContextDraft)),
+  drawingContexts: Schema.optionalKey(Schema.Array(PersistedDrawingContextDraft)),
   // Keyed by `ProviderInstanceId` (open branded slug) so custom provider
   // instances (e.g. `codex_personal`) round-trip alongside the built-in
   // `codex` / `claudeAgent` / ... entries. Every prior `ProviderDriverKind`
@@ -573,6 +590,12 @@ export interface ComposerThreadDraftState {
   fileSelectionContexts: FileSelectionContextDraft[];
   pickedElementContexts: PickedElementContextDraft[];
   drawingContexts: DrawingContextDraft[];
+  persistedDrawingContexts: PersistedDrawingContextDraft[];
+  nonPersistedDrawingContextIds: string[];
+  /** Transient ids of IndexedDB-backed drawings loading after a reload. Never persisted. */
+  hydratingDrawingContextIds: string[];
+  /** Transient ids of IndexedDB-backed drawings whose read hit a storage error. Never persisted. */
+  failedHydrationDrawingContextIds: string[];
   /**
    * Per-instance model selection. Keyed by `ProviderInstanceId` (open
    * branded slug) so a default `codex` instance and a user-authored
@@ -610,25 +633,29 @@ export interface ComposerThreadDraftState {
  */
 export function composerDraftAttachmentCount(
   draft:
-    | Pick<
+    | (Pick<
         ComposerThreadDraftState,
         "attachments" | "hydratingAttachmentIds" | "failedHydrationAttachmentIds"
-      >
+      > &
+        Partial<
+          Pick<
+            ComposerThreadDraftState,
+            "drawingContexts" | "hydratingDrawingContextIds" | "failedHydrationDrawingContextIds"
+          >
+        >)
     | null
     | undefined,
 ): number {
   if (!draft) return 0;
-  if (
-    draft.hydratingAttachmentIds.length === 0 &&
-    draft.failedHydrationAttachmentIds.length === 0
-  ) {
-    return draft.attachments.length;
-  }
-  const ids = new Set<string>();
-  for (const attachment of draft.attachments) ids.add(attachment.id);
-  for (const id of draft.hydratingAttachmentIds) ids.add(id);
-  for (const id of draft.failedHydrationAttachmentIds) ids.add(id);
-  return ids.size;
+  const attachmentIds = new Set<string>();
+  for (const attachment of draft.attachments) attachmentIds.add(attachment.id);
+  for (const id of draft.hydratingAttachmentIds) attachmentIds.add(id);
+  for (const id of draft.failedHydrationAttachmentIds) attachmentIds.add(id);
+  const drawingIds = new Set<string>();
+  for (const drawing of draft.drawingContexts ?? []) drawingIds.add(drawing.id);
+  for (const id of draft.hydratingDrawingContextIds ?? []) drawingIds.add(id);
+  for (const id of draft.failedHydrationDrawingContextIds ?? []) drawingIds.add(id);
+  return attachmentIds.size + drawingIds.size;
 }
 
 export function composerDraftHasUserContent(
@@ -647,7 +674,8 @@ export function composerDraftHasUserContent(
     draft.transcriptHighlightContexts.length > 0 ||
     draft.fileSelectionContexts.length > 0 ||
     draft.pickedElementContexts.length > 0 ||
-    draft.drawingContexts.length > 0
+    draft.drawingContexts.length > 0 ||
+    draft.persistedDrawingContexts.length > 0
   );
 }
 
@@ -935,6 +963,13 @@ interface ComposerDraftStoreState {
     threadRef: ComposerThreadTarget,
     attachments: PersistedComposerAttachment[],
   ) => Promise<void>;
+  removeDrawingContext: (threadRef: ComposerThreadTarget, drawingId: string) => void;
+  clearPersistedDrawingContexts: (threadRef: ComposerThreadTarget) => void;
+  /** Resolves once the write was checked and the draft says which drawings were saved. */
+  syncPersistedDrawingContexts: (
+    threadRef: ComposerThreadTarget,
+    drawings: PersistedDrawingContextDraft[],
+  ) => Promise<void>;
   clearComposerContent: (threadRef: ComposerThreadTarget) => void;
   /**
    * Clears what a stash took: prompt, attachments and the four persisted chip
@@ -1016,10 +1051,12 @@ const EMPTY_TERMINAL_CONTEXTS: TerminalContextDraft[] = [];
 const EMPTY_TRANSCRIPT_HIGHLIGHT_CONTEXTS: TranscriptHighlightContextDraft[] = [];
 const EMPTY_PICKED_ELEMENT_CONTEXTS: PickedElementContextDraft[] = [];
 const EMPTY_DRAWING_CONTEXTS: DrawingContextDraft[] = [];
+const EMPTY_PERSISTED_DRAWING_CONTEXTS: PersistedDrawingContextDraft[] = [];
 const EMPTY_FILE_SELECTION_CONTEXTS: FileSelectionContextDraft[] = [];
 Object.freeze(EMPTY_ATTACHMENTS);
 Object.freeze(EMPTY_IDS);
 Object.freeze(EMPTY_PERSISTED_ATTACHMENTS);
+Object.freeze(EMPTY_PERSISTED_DRAWING_CONTEXTS);
 Object.freeze(EMPTY_TRANSCRIPT_HIGHLIGHT_CONTEXTS);
 Object.freeze(EMPTY_FILE_SELECTION_CONTEXTS);
 const EMPTY_MODEL_SELECTION_BY_PROVIDER: Partial<Record<ProviderDriverKind, ModelSelection>> =
@@ -1041,6 +1078,10 @@ const EMPTY_THREAD_DRAFT = Object.freeze<ComposerThreadDraftState>({
   fileSelectionContexts: EMPTY_FILE_SELECTION_CONTEXTS,
   pickedElementContexts: EMPTY_PICKED_ELEMENT_CONTEXTS,
   drawingContexts: EMPTY_DRAWING_CONTEXTS,
+  persistedDrawingContexts: EMPTY_PERSISTED_DRAWING_CONTEXTS,
+  nonPersistedDrawingContextIds: EMPTY_IDS,
+  hydratingDrawingContextIds: EMPTY_IDS,
+  failedHydrationDrawingContextIds: EMPTY_IDS,
   modelSelectionByProvider: EMPTY_MODEL_SELECTION_BY_PROVIDER,
   activeProvider: null,
   runtimeMode: null,
@@ -1060,6 +1101,10 @@ function createEmptyThreadDraft(): ComposerThreadDraftState {
     fileSelectionContexts: [],
     pickedElementContexts: [],
     drawingContexts: [],
+    persistedDrawingContexts: [],
+    nonPersistedDrawingContextIds: [],
+    hydratingDrawingContextIds: [],
+    failedHydrationDrawingContextIds: [],
     modelSelectionByProvider: {},
     activeProvider: null,
     runtimeMode: null,
@@ -1278,6 +1323,9 @@ function shouldRemoveDraft(draft: ComposerThreadDraftState): boolean {
     draft.fileSelectionContexts.length === 0 &&
     draft.pickedElementContexts.length === 0 &&
     draft.drawingContexts.length === 0 &&
+    draft.persistedDrawingContexts.length === 0 &&
+    draft.hydratingDrawingContextIds.length === 0 &&
+    draft.failedHydrationDrawingContextIds.length === 0 &&
     Object.keys(draft.modelSelectionByProvider).length === 0 &&
     draft.activeProvider === null &&
     draft.runtimeMode === null &&
@@ -1644,12 +1692,85 @@ export function collectDraftAttachmentBlobKeys(
   draft: ComposerThreadDraftState | undefined,
 ): string[] {
   if (!draft) return [];
-  const ids = new Set<string>();
-  for (const attachment of draft.attachments) ids.add(attachment.id);
-  for (const attachment of draft.persistedAttachments) ids.add(attachment.id);
-  for (const id of draft.hydratingAttachmentIds) ids.add(id);
-  for (const id of draft.failedHydrationAttachmentIds) ids.add(id);
-  return Array.from(ids, draftAttachmentBlobKey);
+  const attachmentIds = new Set<string>();
+  for (const attachment of draft.attachments) attachmentIds.add(attachment.id);
+  for (const attachment of draft.persistedAttachments) attachmentIds.add(attachment.id);
+  for (const id of draft.hydratingAttachmentIds) attachmentIds.add(id);
+  for (const id of draft.failedHydrationAttachmentIds) attachmentIds.add(id);
+  const drawingIds = new Set<string>();
+  for (const drawing of draft.drawingContexts) drawingIds.add(drawing.id);
+  for (const drawing of draft.persistedDrawingContexts) drawingIds.add(drawing.id);
+  for (const id of draft.hydratingDrawingContextIds) drawingIds.add(id);
+  for (const id of draft.failedHydrationDrawingContextIds) drawingIds.add(id);
+  return [
+    ...Array.from(attachmentIds, draftAttachmentBlobKey),
+    ...Array.from(drawingIds, drawingAttachmentBlobKey),
+  ];
+}
+
+const decodePersistedDrawingContextDraft = Schema.decodeUnknownOption(PersistedDrawingContextDraft);
+const decodePersistedPickedElementContextDraft = Schema.decodeUnknownOption(
+  PersistedPickedElementContextDraft,
+);
+const decodePersistedFileSelectionContextDraft = Schema.decodeUnknownOption(
+  PersistedFileSelectionContextDraft,
+);
+
+type PersistedPickedElementFields = PersistedDrawingContextDraft["elements"][number];
+
+function clonePersistedPickedElementFields<
+  T extends Pick<PersistedPickedElementFields, "styleChanges" | "computedStyles" | "containerPath">,
+>(el: T): DeepMutable<T> {
+  const { computedStyles, containerPath, styleChanges, ...rest } = el;
+  return {
+    ...rest,
+    styleChanges: styleChanges.map((change) => ({ ...change })),
+    ...(computedStyles === undefined
+      ? {}
+      : { computedStyles: computedStyles.map((entry) => ({ ...entry })) }),
+    ...(containerPath === undefined
+      ? {}
+      : { containerPath: containerPath.map((step) => ({ ...step })) }),
+  } as DeepMutable<T>;
+}
+
+function clonePersistedDrawingContextDraft(
+  context: PersistedDrawingContextDraft,
+): DeepMutable<PersistedDrawingContextDraft> {
+  return {
+    id: context.id,
+    threadId: context.threadId,
+    createdAt: context.createdAt,
+    note: context.note,
+    url: context.url,
+    elements: context.elements.map(clonePersistedPickedElementFields),
+  };
+}
+
+function normalizePersistedDrawingContextDraft(
+  value: unknown,
+): DeepMutable<PersistedDrawingContextDraft> | null {
+  const decoded = decodePersistedDrawingContextDraft(value);
+  return Option.isSome(decoded) && decoded.value.id.length > 0
+    ? clonePersistedDrawingContextDraft(decoded.value)
+    : null;
+}
+
+function normalizePersistedPickedElementContextDraft(
+  value: unknown,
+): DeepMutable<PersistedPickedElementContextDraft> | null {
+  const decoded = decodePersistedPickedElementContextDraft(value);
+  if (Option.isNone(decoded) || decoded.value.id.length === 0) return null;
+  const cloned = clonePersistedPickedElementFields(decoded.value);
+  const normalized = normalizePickedElementContextDraft(cloned);
+  return normalized ? clonePersistedPickedElementFields(normalized) : null;
+}
+
+function normalizePersistedFileSelectionContextDraft(
+  value: unknown,
+): DeepMutable<PersistedFileSelectionContextDraft> | null {
+  const decoded = decodePersistedFileSelectionContextDraft(value);
+  return Option.isSome(decoded) && decoded.value.id.length > 0 ? { ...decoded.value } : null;
 }
 
 function normalizePersistedAttachment(value: unknown): PersistedComposerAttachment | null {
@@ -2353,6 +2474,24 @@ function normalizePersistedDraftsByThreadId(
           return normalized ? [normalized] : [];
         })
       : [];
+    const drawingContexts = Array.isArray(draftCandidate.drawingContexts)
+      ? draftCandidate.drawingContexts.flatMap((entry) => {
+          const normalized = normalizePersistedDrawingContextDraft(entry);
+          return normalized ? [normalized] : [];
+        })
+      : [];
+    const pickedElementContexts = Array.isArray(draftCandidate.pickedElementContexts)
+      ? draftCandidate.pickedElementContexts.flatMap((entry) => {
+          const normalized = normalizePersistedPickedElementContextDraft(entry);
+          return normalized ? [normalized] : [];
+        })
+      : [];
+    const fileSelectionContexts = Array.isArray(draftCandidate.fileSelectionContexts)
+      ? draftCandidate.fileSelectionContexts.flatMap((entry) => {
+          const normalized = normalizePersistedFileSelectionContextDraft(entry);
+          return normalized ? [normalized] : [];
+        })
+      : [];
     const runtimeMode = isRuntimeMode(draftCandidate.runtimeMode)
       ? draftCandidate.runtimeMode
       : null;
@@ -2414,6 +2553,9 @@ function normalizePersistedDraftsByThreadId(
       attachments.length === 0 &&
       terminalContexts.length === 0 &&
       transcriptHighlightContexts.length === 0 &&
+      drawingContexts.length === 0 &&
+      pickedElementContexts.length === 0 &&
+      fileSelectionContexts.length === 0 &&
       !hasModelData &&
       !runtimeMode &&
       !interactionMode
@@ -2437,6 +2579,9 @@ function normalizePersistedDraftsByThreadId(
       attachments,
       ...(terminalContexts.length > 0 ? { terminalContexts } : {}),
       ...(transcriptHighlightContexts.length > 0 ? { transcriptHighlightContexts } : {}),
+      ...(drawingContexts.length > 0 ? { drawingContexts } : {}),
+      ...(pickedElementContexts.length > 0 ? { pickedElementContexts } : {}),
+      ...(fileSelectionContexts.length > 0 ? { fileSelectionContexts } : {}),
       ...(hasModelData
         ? {
             modelSelectionByProvider: compactModelSelectionByProvider(modelSelectionByProvider),
@@ -2542,6 +2687,7 @@ function partializeComposerDraftStoreState(
     if (
       draft.prompt.length === 0 &&
       draft.persistedAttachments.length === 0 &&
+      draft.persistedDrawingContexts.length === 0 &&
       draft.terminalContexts.length === 0 &&
       draft.transcriptHighlightContexts.length === 0 &&
       draft.fileSelectionContexts.length === 0 &&
@@ -2595,6 +2741,11 @@ function partializeComposerDraftStoreState(
                   : { containerPath: containerPath.map((step) => ({ ...step })) }),
               };
             }),
+          }
+        : {}),
+      ...(draft.persistedDrawingContexts.length > 0
+        ? {
+            drawingContexts: draft.persistedDrawingContexts.map(clonePersistedDrawingContextDraft),
           }
         : {}),
       ...(draft.fileSelectionContexts.length > 0
@@ -2747,6 +2898,82 @@ function readPersistedAttachmentIdsFromStorage(threadKey: string): string[] {
   } catch {
     return [];
   }
+}
+
+function readPersistedDrawingIdsFromStorage(threadKey: string): string[] {
+  if (threadKey.length === 0) return [];
+  try {
+    const current = getLocalStorageItem(COMPOSER_DRAFT_STORAGE_KEY, Schema.Unknown);
+    if (!current || typeof current !== "object") return [];
+    const { version, state } = current as { version?: unknown; state?: unknown };
+    if (version !== COMPOSER_DRAFT_STORAGE_VERSION || !state || typeof state !== "object") {
+      return [];
+    }
+    const drafts = (state as { draftsByThreadKey?: Record<string, { drawingContexts?: unknown }> })
+      .draftsByThreadKey;
+    const list = drafts && typeof drafts === "object" ? drafts[threadKey]?.drawingContexts : null;
+    return Array.isArray(list)
+      ? list.flatMap((entry) => {
+          const normalized = normalizePersistedDrawingContextDraft(entry);
+          return normalized ? [normalized.id] : [];
+        })
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+function verifyPersistedDrawingContexts(
+  threadKey: string,
+  drawings: PersistedDrawingContextDraft[],
+  set: (
+    partial:
+      | ComposerDraftStoreState
+      | Partial<ComposerDraftStoreState>
+      | ((
+          state: ComposerDraftStoreState,
+        ) => ComposerDraftStoreState | Partial<ComposerDraftStoreState>),
+    replace?: false,
+  ) => void,
+): void {
+  try {
+    composerDebouncedStorage.flush();
+  } catch {
+    // Keep previously saved metadata on write failure; new drawings mark unsaved.
+  }
+  let persistedIdSet = new Set<string>();
+  try {
+    persistedIdSet = new Set(readPersistedDrawingIdsFromStorage(threadKey));
+  } catch {
+    persistedIdSet = new Set();
+  }
+  set((state) => {
+    const current = state.draftsByThreadKey[threadKey];
+    if (!current) return state;
+    const activeIdSet = new Set<string>([
+      ...current.drawingContexts.map((drawing) => drawing.id),
+      ...current.hydratingDrawingContextIds,
+      ...current.failedHydrationDrawingContextIds,
+    ]);
+    const persistedDrawingContexts = drawings.filter(
+      (drawing) => activeIdSet.has(drawing.id) && persistedIdSet.has(drawing.id),
+    );
+    const nonPersistedDrawingContextIds = current.drawingContexts
+      .map((drawing) => drawing.id)
+      .filter((drawingId) => !persistedIdSet.has(drawingId));
+    const nextDraft: ComposerThreadDraftState = {
+      ...current,
+      persistedDrawingContexts,
+      nonPersistedDrawingContextIds,
+    };
+    const nextDraftsByThreadKey = { ...state.draftsByThreadKey };
+    if (shouldRemoveDraft(nextDraft)) {
+      delete nextDraftsByThreadKey[threadKey];
+    } else {
+      nextDraftsByThreadKey[threadKey] = nextDraft;
+    }
+    return { draftsByThreadKey: nextDraftsByThreadKey };
+  });
 }
 
 function verifyPersistedAttachments(
@@ -2923,12 +3150,18 @@ function toHydratedThreadDraft(
     .filter((attachment) => typeof attachment.dataUrl !== "string")
     .map((attachment) => attachment.id);
 
+  const persistedDrawingContexts = [...(persistedDraft.drawingContexts ?? [])];
+  const hydratingDrawingContextIds = persistedDrawingContexts.map((drawing) => drawing.id);
+
   return {
     prompt: persistedDraft.prompt,
     attachments: hydrateAttachmentsFromPersisted(legacyAttachments),
-    // Never restored, because never stored: a drawing is mostly its image, and
-    // one without a picture would be a chip that shows nothing.
+    // Populated asynchronously from IndexedDB (`drawing:<id>`) by `runHydrateDraftAttachments`.
     drawingContexts: [],
+    persistedDrawingContexts,
+    nonPersistedDrawingContextIds: [],
+    hydratingDrawingContextIds,
+    failedHydrationDrawingContextIds: [],
     nonPersistedAttachmentIds: [],
     persistedAttachments: [...persistedDraft.attachments],
     hydratingAttachmentIds: blobBackedIds,
@@ -3073,7 +3306,15 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
               current.pickedElementContexts,
               snapshot?.pickedElementContextIds,
             ),
-            ...(options.includeDrawingContexts ? { drawingContexts: [] } : {}),
+            ...(options.includeDrawingContexts
+              ? {
+                  drawingContexts: [],
+                  persistedDrawingContexts: [],
+                  nonPersistedDrawingContextIds: [],
+                  hydratingDrawingContextIds: [],
+                  failedHydrationDrawingContextIds: [],
+                }
+              : {}),
           };
           const nextDraftsByThreadKey = { ...state.draftsByThreadKey };
           if (shouldRemoveDraft(nextDraft)) {
@@ -3774,11 +4015,33 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
             return;
           }
           const normalizedContexts = contexts.map((context) => ({ ...context, threadId }));
+          const keptIds = new Set(normalizedContexts.map((context) => context.id));
+          let removedBlobKeys: string[] = [];
           set((state) => {
             const existing = state.draftsByThreadKey[threadKey] ?? createEmptyThreadDraft();
+            const preservedHydrationIds = new Set<string>([
+              ...existing.hydratingDrawingContextIds,
+              ...existing.failedHydrationDrawingContextIds,
+            ]);
+            const droppedIds = new Set<string>();
+            for (const drawing of existing.drawingContexts) {
+              if (!keptIds.has(drawing.id)) droppedIds.add(drawing.id);
+            }
+            for (const drawing of existing.persistedDrawingContexts) {
+              if (!keptIds.has(drawing.id) && !preservedHydrationIds.has(drawing.id)) {
+                droppedIds.add(drawing.id);
+              }
+            }
+            removedBlobKeys = Array.from(droppedIds, drawingAttachmentBlobKey);
             const nextDraft: ComposerThreadDraftState = {
               ...existing,
               drawingContexts: normalizedContexts,
+              persistedDrawingContexts: existing.persistedDrawingContexts.filter(
+                (drawing) => keptIds.has(drawing.id) || preservedHydrationIds.has(drawing.id),
+              ),
+              nonPersistedDrawingContextIds: existing.nonPersistedDrawingContextIds.filter((id) =>
+                keptIds.has(id),
+              ),
             };
             const nextDraftsByThreadKey = { ...state.draftsByThreadKey };
             if (shouldRemoveDraft(nextDraft)) {
@@ -3788,6 +4051,9 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
             }
             return { draftsByThreadKey: nextDraftsByThreadKey };
           });
+          if (removedBlobKeys.length > 0) {
+            deleteAttachmentBlobs(removedBlobKeys);
+          }
         },
         setTranscriptHighlightContexts: (threadRef, contexts) => {
           const threadKey = resolveComposerDraftKey(get(), threadRef);
@@ -4609,6 +4875,108 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
             verifyPersistedAttachments(threadKey, attachments, set);
           });
         },
+        removeDrawingContext: (threadRef, drawingId) => {
+          const threadKey = resolveComposerDraftKey(get(), threadRef) ?? "";
+          if (threadKey.length === 0) return;
+          void deleteAttachmentBlobs([drawingAttachmentBlobKey(drawingId)]);
+          set((state) => {
+            const current = state.draftsByThreadKey[threadKey];
+            if (!current) return state;
+            const nextDraft: ComposerThreadDraftState = {
+              ...current,
+              drawingContexts: current.drawingContexts.filter(
+                (drawing) => drawing.id !== drawingId,
+              ),
+              persistedDrawingContexts: current.persistedDrawingContexts.filter(
+                (drawing) => drawing.id !== drawingId,
+              ),
+              nonPersistedDrawingContextIds: current.nonPersistedDrawingContextIds.filter(
+                (id) => id !== drawingId,
+              ),
+              hydratingDrawingContextIds: current.hydratingDrawingContextIds.filter(
+                (id) => id !== drawingId,
+              ),
+              failedHydrationDrawingContextIds: current.failedHydrationDrawingContextIds.filter(
+                (id) => id !== drawingId,
+              ),
+            };
+            const nextDraftsByThreadKey = { ...state.draftsByThreadKey };
+            if (shouldRemoveDraft(nextDraft)) {
+              delete nextDraftsByThreadKey[threadKey];
+            } else {
+              nextDraftsByThreadKey[threadKey] = nextDraft;
+            }
+            return { draftsByThreadKey: nextDraftsByThreadKey };
+          });
+        },
+        clearPersistedDrawingContexts: (threadRef) => {
+          const threadKey = resolveComposerDraftKey(get(), threadRef) ?? "";
+          if (threadKey.length === 0) return;
+          const deletedBlobKeys: string[] = [];
+          set((state) => {
+            const current = state.draftsByThreadKey[threadKey];
+            if (!current) return state;
+            const preservedIdSet = new Set<string>([
+              ...current.hydratingDrawingContextIds,
+              ...current.failedHydrationDrawingContextIds,
+            ]);
+            const keptPersisted = current.persistedDrawingContexts.filter((drawing) =>
+              preservedIdSet.has(drawing.id),
+            );
+            for (const drawing of current.persistedDrawingContexts) {
+              if (!preservedIdSet.has(drawing.id)) {
+                deletedBlobKeys.push(drawingAttachmentBlobKey(drawing.id));
+              }
+            }
+            if (
+              keptPersisted.length === current.persistedDrawingContexts.length &&
+              current.nonPersistedDrawingContextIds.length === 0
+            ) {
+              return state;
+            }
+            const nextDraft: ComposerThreadDraftState = {
+              ...current,
+              persistedDrawingContexts: keptPersisted,
+              nonPersistedDrawingContextIds: [],
+            };
+            const nextDraftsByThreadKey = { ...state.draftsByThreadKey };
+            if (shouldRemoveDraft(nextDraft)) {
+              delete nextDraftsByThreadKey[threadKey];
+            } else {
+              nextDraftsByThreadKey[threadKey] = nextDraft;
+            }
+            return { draftsByThreadKey: nextDraftsByThreadKey };
+          });
+          if (deletedBlobKeys.length > 0) {
+            deleteAttachmentBlobs(deletedBlobKeys);
+          }
+        },
+        syncPersistedDrawingContexts: (threadRef, drawings) => {
+          const threadKey = resolveComposerDraftKey(get(), threadRef);
+          if (!threadKey) return Promise.resolve();
+          const drawingIdSet = new Set(drawings.map((drawing) => drawing.id));
+          set((state) => {
+            const current = state.draftsByThreadKey[threadKey];
+            if (!current) return state;
+            const nextDraft: ComposerThreadDraftState = {
+              ...current,
+              persistedDrawingContexts: drawings,
+              nonPersistedDrawingContextIds: current.nonPersistedDrawingContextIds.filter(
+                (id) => !drawingIdSet.has(id),
+              ),
+            };
+            const nextDraftsByThreadKey = { ...state.draftsByThreadKey };
+            if (shouldRemoveDraft(nextDraft)) {
+              delete nextDraftsByThreadKey[threadKey];
+            } else {
+              nextDraftsByThreadKey[threadKey] = nextDraft;
+            }
+            return { draftsByThreadKey: nextDraftsByThreadKey };
+          });
+          return Promise.resolve().then(() => {
+            verifyPersistedDrawingContexts(threadKey, drawings, set);
+          });
+        },
         clearComposerContent: (threadRef) => {
           clearDraftContent(threadRef, { includeDrawingContexts: true });
         },
@@ -4706,7 +5074,10 @@ async function hydrateDraftAttachmentsByKey(
   if (!initialDraft) return;
   const hasWork =
     initialDraft.hydratingAttachmentIds.length > 0 ||
-    (options?.retryFailed === true && initialDraft.failedHydrationAttachmentIds.length > 0);
+    initialDraft.hydratingDrawingContextIds.length > 0 ||
+    (options?.retryFailed === true &&
+      (initialDraft.failedHydrationAttachmentIds.length > 0 ||
+        initialDraft.failedHydrationDrawingContextIds.length > 0));
   if (!hasWork) return;
 
   const promise = import("./lib/attachmentBlobMaintenance")
@@ -4740,7 +5111,10 @@ function scheduleComposerDraftPostRehydrate(): Promise<void> {
   const run = async () => {
     const drafts = composerDraftStore.getState().draftsByThreadKey;
     const threadKeys = Object.entries(drafts)
-      .filter(([, draft]) => draft.hydratingAttachmentIds.length > 0)
+      .filter(
+        ([, draft]) =>
+          draft.hydratingAttachmentIds.length > 0 || draft.hydratingDrawingContextIds.length > 0,
+      )
       .map(([threadKey]) => threadKey);
     const hasLegacy = Object.values(drafts).some((draft) =>
       draft.persistedAttachments.some((attachment) => typeof attachment.dataUrl === "string"),

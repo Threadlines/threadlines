@@ -1,10 +1,14 @@
-// @effect-diagnostics globalTimers:off - The download link's object URL is released on a plain timer.
 import type { DeviceSummary, EnvironmentId, ScopedThreadRef } from "@threadlines/contracts";
-import { captureDeviceScreenshot } from "@threadlines/client-runtime/device";
 import {
   CameraIcon,
+  CheckIcon,
   ChevronLeftIcon,
+  DownloadIcon,
   EllipsisIcon,
+  ListTreeIcon,
+  PencilIcon,
+  PinIcon,
+  ScrollTextIcon,
   HomeIcon,
   KeyboardIcon,
   MousePointerClickIcon,
@@ -24,15 +28,17 @@ import { useMediaQuery } from "~/hooks/useMediaQuery";
 import { cn } from "~/lib/utils";
 import { Button } from "../ui/button";
 import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuTrigger } from "../ui/menu";
+import { BrowserVisualDiffBar, BrowserVisualDiffOverlay } from "../browser/BrowserVisualDiff";
+import { formatDeviceEventLogForAttachment } from "./deviceComposerHandoff";
+import { DeviceLogsPanel } from "./DeviceLogsPanel";
+import { DeviceMarkupOverlay } from "./DeviceMarkupOverlay";
 import { DeviceRecordButton, DeviceRecordingStatus } from "./DeviceRecordingBar";
-import { deviceErrorText } from "./deviceState";
 import { DeviceStreamView } from "./DeviceStreamView";
 import { DeviceToolsPanel } from "./DeviceToolsPanel";
 import { useDeviceControls } from "./useDeviceControls";
+import { useDeviceEvidence } from "./useDeviceEvidence";
 import { useDeviceRecording } from "./useDeviceRecording";
 import { useDeviceStream } from "./useDeviceStream";
-
-const DOWNLOAD_URL_LIFETIME_MS = 60_000;
 
 /**
  * One open device: a toolbar of its hardware buttons and actions, the live
@@ -51,6 +57,7 @@ export function DeviceWorkspace(props: {
   readonly threadKey: string;
   /** Floats the device over the chat; absent where floating is not offered (the phone layout). */
   readonly onFloat?: () => void;
+  readonly onComposerHandoff?: (() => void) | undefined;
 }) {
   const { device, environmentId, visible } = props;
   const ios = device.platform === "ios";
@@ -60,17 +67,19 @@ export function DeviceWorkspace(props: {
     deviceId: device.id,
     active: visible,
   });
-  const [toolsOpen, setToolsOpen] = useState(false);
+  // The Tools and Logs drawers share the side of the screen; one shows at a time.
+  const [drawer, setDrawer] = useState<"tools" | "logs" | null>(null);
+  const toolsOpen = drawer === "tools";
   // The accessibility overlay, and its inspect mode where a tap reads a label instead of touching.
   const [axOverlay, setAxOverlay] = useState(false);
   const [axInspect, setAxInspect] = useState(false);
   // Read while on screen, not only with Tools open: rotating Android goes through it too.
-  // iOS `/foreground` only polls while Tools is open (avoids constant 2s background traffic).
+  // iOS `/foreground` only polls while a drawer is open (avoids constant 2s background traffic).
   const controls = useDeviceControls({
     environmentId,
     device,
     visible,
-    pollForeground: toolsOpen,
+    pollForeground: drawer !== null,
   });
   const recording = useDeviceRecording({
     threadKey: props.threadKey,
@@ -89,10 +98,19 @@ export function DeviceWorkspace(props: {
       return done;
     },
   };
-  const [screenshotPending, setScreenshotPending] = useState(false);
-  const [notice, setNotice] = useState<string | null>(null);
-  // A capture always finishes, even if the panel hides meanwhile; the user asked for it.
-  const capturing = useRef(false);
+  const evidence = useDeviceEvidence({
+    environmentId,
+    device,
+    transport: stream.transport,
+    threadKey: props.threadKey,
+    threadRef: props.threadRef,
+    foregroundApp: controls.foregroundApp,
+    screenSize: state.screen ? { width: state.screen.width, height: state.screen.height } : null,
+    onComposerHandoff: props.onComposerHandoff,
+  });
+  const streaming = state.status === "streaming";
+  const busy = evidence.busy !== null;
+  const notice = evidence.error;
   const composing = useRef(false);
 
   const inputReady = state.input.connected;
@@ -102,29 +120,13 @@ export function DeviceWorkspace(props: {
   const keyboardField = useRef<HTMLTextAreaElement>(null);
   const press = (button: "home" | "back" | "recents" | "appSwitcher") =>
     stream.client.pressButton(button);
-  const saveScreenshot = () => {
-    if (capturing.current) return;
-    capturing.current = true;
-    setScreenshotPending(true);
-    setNotice(null);
-    captureDeviceScreenshot(stream.transport, { platform: device.platform, deviceId: device.id })
-      .then((image) => {
-        const url = URL.createObjectURL(image);
-        const link = document.createElement("a");
-        link.href = url;
-        link.download = `${device.name.replace(/[^a-z0-9-]/gi, "-")}-${Date.now()}.png`;
-        document.body.append(link);
-        link.click();
-        link.remove();
-        // The browser reads the blob after the click returns.
-        window.setTimeout(() => URL.revokeObjectURL(url), DOWNLOAD_URL_LIFETIME_MS);
-      })
-      .catch((cause: unknown) => setNotice(deviceErrorText(cause)))
-      .finally(() => {
-        capturing.current = false;
-        setScreenshotPending(false);
-      });
-  };
+  const toggleDrawer = (next: "tools" | "logs") =>
+    setDrawer((open) => (open === next ? null : next));
+  const drawerClassName = cn(
+    // Beside the screen when the panel is wide, floating over it when not.
+    "absolute inset-y-0 right-0 z-20 w-full max-w-72 border-l border-border elevate-overlay",
+    "@[560px]:static @[560px]:w-72 @[560px]:shrink-0 @[560px]:shadow-none",
+  );
 
   return (
     <div className="@container flex min-h-0 min-w-0 flex-1 flex-col" data-testid="device-workspace">
@@ -200,13 +202,34 @@ export function DeviceWorkspace(props: {
           </ToolbarButton>
         ) : null}
         <ToolbarButton
-          label={screenshotPending ? "Saving screenshot…" : "Save screenshot"}
-          disabled={state.status !== "streaming" || screenshotPending}
-          onClick={saveScreenshot}
+          label={
+            evidence.busy === "screenshot"
+              ? "Attaching screenshot…"
+              : evidence.confirmed === "screenshot"
+                ? "Screenshot attached"
+                : "Attach screenshot to chat"
+          }
+          disabled={!streaming || busy}
+          onClick={evidence.attachScreenshot}
         >
-          <CameraIcon />
+          {evidence.confirmed === "screenshot" ? (
+            <CheckIcon
+              className="text-primary-readable"
+              data-testid="device-screenshot-confirmed"
+            />
+          ) : (
+            <CameraIcon />
+          )}
         </ToolbarButton>
-        <DeviceRecordButton recording={recording} disabled={state.status !== "streaming"} />
+        <ToolbarButton
+          label={evidence.markup ? "Close markup" : "Mark up screenshot"}
+          pressed={evidence.markup !== null}
+          disabled={!streaming || (busy && evidence.markup === null)}
+          onClick={evidence.markup ? evidence.closeMarkup : evidence.openMarkup}
+        >
+          <PencilIcon />
+        </ToolbarButton>
+        <DeviceRecordButton recording={recording} disabled={!streaming} />
         {props.onFloat ? (
           <ToolbarButton label="Float over the chat" onClick={props.onFloat}>
             <PictureInPicture2Icon />
@@ -215,7 +238,7 @@ export function DeviceWorkspace(props: {
         <ToolbarButton
           label={axOverlay ? "Hide accessibility frames" : "Show accessibility frames"}
           pressed={axOverlay}
-          disabled={state.status !== "streaming"}
+          disabled={!streaming}
           onClick={() => {
             setAxOverlay((on) => !on);
             setAxInspect(false);
@@ -233,19 +256,39 @@ export function DeviceWorkspace(props: {
           </ToolbarButton>
         ) : null}
         <ToolbarButton
-          label="Tools"
-          pressed={toolsOpen}
-          onClick={() => setToolsOpen((open) => !open)}
+          label="Device logs"
+          pressed={drawer === "logs"}
+          onClick={() => toggleDrawer("logs")}
         >
+          <ScrollTextIcon />
+        </ToolbarButton>
+        <ToolbarButton label="Tools" pressed={toolsOpen} onClick={() => toggleDrawer("tools")}>
           <SlidersHorizontalIcon />
         </ToolbarButton>
         <Menu>
           <MenuTrigger
             render={<Button size="icon-xs" variant="ghost" aria-label="More" tooltip="More" />}
           >
-            <EllipsisIcon />
+            {evidence.confirmed === "menu" ? (
+              <CheckIcon className="text-primary-readable" data-testid="device-menu-confirmed" />
+            ) : (
+              <EllipsisIcon />
+            )}
           </MenuTrigger>
           <MenuPopup align="end">
+            <MenuItem disabled={!streaming || busy} onClick={evidence.attachHierarchy}>
+              <ListTreeIcon />
+              Attach screen hierarchy
+            </MenuItem>
+            <MenuItem disabled={!streaming || busy} onClick={evidence.pinBefore}>
+              <PinIcon />
+              {evidence.pinned ? "Replace before capture" : "Pin before capture"}
+            </MenuItem>
+            <MenuItem disabled={!streaming || busy} onClick={evidence.saveScreenshot}>
+              <DownloadIcon />
+              Save screenshot
+            </MenuItem>
+            <MenuSeparator />
             <MenuItem onClick={props.onClose}>
               <XIcon />
               Close device
@@ -259,6 +302,17 @@ export function DeviceWorkspace(props: {
         </Menu>
       </div>
       <DeviceRecordingStatus recording={recording} />
+      {evidence.pinned ? (
+        <BrowserVisualDiffBar
+          subject="screen"
+          pinned={evidence.pinned}
+          comparing={evidence.comparison !== null}
+          onCompare={evidence.compare}
+          onAttachPair={() => evidence.attachPair()}
+          onRepin={evidence.pinBefore}
+          onClear={evidence.clearBefore}
+        />
+      ) : null}
       {notice || (controls.error && !toolsOpen) ? (
         <p
           role="alert"
@@ -320,13 +374,13 @@ export function DeviceWorkspace(props: {
       <div
         className="relative flex min-h-0 flex-1"
         onKeyDown={(event) => {
-          if (toolsOpen && event.key === "Escape") {
+          if (drawer !== null && event.key === "Escape") {
             event.stopPropagation();
-            setToolsOpen(false);
+            setDrawer(null);
           }
         }}
       >
-        <div className="flex min-h-0 min-w-0 flex-1 p-2">
+        <div className="relative flex min-h-0 min-w-0 flex-1 p-2">
           <DeviceStreamView
             platform={device.platform}
             deviceName={device.name}
@@ -338,20 +392,51 @@ export function DeviceWorkspace(props: {
             physical={device.physical}
             axOverlay={axOverlay}
             axInspect={axInspect}
+            onAttachElement={evidence.attachElement}
+            onAttachTree={evidence.attachHierarchy}
           />
+          {evidence.markup ? (
+            <DeviceMarkupOverlay
+              frame={evidence.markup}
+              deviceName={device.name}
+              onCancel={evidence.closeMarkup}
+              onAttach={evidence.attachMarkup}
+            />
+          ) : null}
+          {evidence.comparison ? (
+            <BrowserVisualDiffOverlay
+              comparison={evidence.comparison}
+              onRefreshAfter={evidence.compare}
+              onAttachPair={() => evidence.attachPair()}
+              onClose={evidence.closeComparison}
+            />
+          ) : null}
         </div>
-        {toolsOpen ? (
+        {drawer === "tools" ? (
           <DeviceToolsPanel
             device={device}
             controls={recordedControls}
             // The event log reads only while the tab is on screen.
             {...(visible ? { transport: stream.transport } : {})}
-            onClose={() => setToolsOpen(false)}
-            className={cn(
-              // Beside the screen when the panel is wide, floating over it when not.
-              "absolute inset-y-0 right-0 z-20 w-full max-w-72 border-l border-border elevate-overlay",
-              "@[560px]:static @[560px]:w-72 @[560px]:shrink-0 @[560px]:shadow-none",
-            )}
+            onAttachEventLog={async (entries) =>
+              (
+                await evidence.attachText(
+                  formatDeviceEventLogForAttachment(entries, device),
+                  "the event log",
+                )
+              ).status === "attached"
+            }
+            onClose={() => setDrawer(null)}
+            className={drawerClassName}
+          />
+        ) : drawer === "logs" ? (
+          <DeviceLogsPanel
+            environmentId={environmentId}
+            device={device}
+            supported={evidence.logsSupported}
+            attachText={evidence.attachText}
+            onClose={() => setDrawer(null)}
+            className={drawerClassName}
           />
         ) : null}
       </div>

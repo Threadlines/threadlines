@@ -594,6 +594,10 @@
     "./worktreeAutoCleanup": {
       "types": "./src/worktreeAutoCleanup.ts",
       "import": "./src/worktreeAutoCleanup.ts"
+    },
+    "./deviceAccessibility": {
+      "types": "./src/deviceAccessibility.ts",
+      "import": "./src/deviceAccessibility.ts"
     }
   },
   "scripts": {

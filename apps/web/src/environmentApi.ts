@@ -60,6 +60,7 @@ export function createEnvironmentApi(rpcClient: WsRpcClient): EnvironmentApi {
       shutdown: rpcClient.device.shutdown,
       detail: rpcClient.device.detail,
       action: rpcClient.device.action,
+      logs: rpcClient.device.logs,
       subscribeState: (listener) => rpcClient.device.subscribeState(listener),
       channel: {
         open: (input, listener, onClosed) =>

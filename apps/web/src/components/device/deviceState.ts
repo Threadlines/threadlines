@@ -12,6 +12,8 @@ import type {
   DeviceActionInput,
   DeviceCloseInput,
   DeviceDetail,
+  DeviceLogsInput,
+  DeviceLogsResult,
   DeviceOpenInput,
   DevicePlatform,
   DeviceServiceState,
@@ -46,6 +48,25 @@ import {
   selectDeviceChip,
   useThreadDeviceViews,
 } from "./deviceViewStore";
+
+/** Whether a computer's server supports `device.logs` (Android logcat + iOS unified logs). */
+export function environmentSupportsDeviceLogs(environmentId: EnvironmentId): boolean {
+  return readEnvironmentDescriptor(environmentId)?.capabilities.deviceLogs === true;
+}
+
+/** `environmentSupportsDeviceLogs`, again whenever a computer's descriptor changes. */
+export function useDeviceLogsSupported(environmentId: EnvironmentId | null): boolean {
+  const primaryDescriptor = usePrimaryEnvironmentDescriptor();
+  const linked = useSavedEnvironmentRuntimeStore((state) =>
+    environmentId === null
+      ? undefined
+      : state.byId[environmentId]?.descriptor?.capabilities.deviceLogs,
+  );
+  if (environmentId === null) return false;
+  return primaryDescriptor?.environmentId === environmentId
+    ? primaryDescriptor.capabilities.deviceLogs === true
+    : linked === true;
+}
 
 /** Whether a computer's server has devices (capability `devices`), as it last said. */
 export function environmentSupportsDevices(environmentId: EnvironmentId): boolean {
@@ -572,6 +593,18 @@ export function runDeviceAction(
   input: DeviceActionInput,
 ): Promise<DeviceDetail> {
   return deviceApi(environmentId).action(input);
+}
+
+export function readDeviceLogs(
+  environmentId: EnvironmentId,
+  input: DeviceLogsInput,
+): Promise<DeviceLogsResult> {
+  if (!environmentSupportsDeviceLogs(environmentId)) {
+    return Promise.reject(
+      new Error("Reading device logs requires a newer Threadlines server on this computer."),
+    );
+  }
+  return deviceApi(environmentId).logs(input);
 }
 
 /** "Use devices" and "Agents can use devices" on that computer, through its settings. */

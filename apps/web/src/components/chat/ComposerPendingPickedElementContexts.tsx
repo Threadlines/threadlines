@@ -60,6 +60,7 @@ export function ComposerPendingPickedElementContexts({
           return null;
         }
         if (cluster.length === 1) {
+          const canReveal = onReveal !== undefined && !first.url.startsWith("device://");
           return (
             <PickedElementContextChip
               key={first.id}
@@ -67,7 +68,7 @@ export function ComposerPendingPickedElementContexts({
               context={first}
               onRemove={() => onRemove(first.id)}
               onUpdateNote={(note) => onUpdateNote(first.id, note)}
-              onReveal={onReveal === undefined ? undefined : () => onReveal(first)}
+              onReveal={canReveal ? () => onReveal(first) : undefined}
             />
           );
         }
@@ -93,11 +94,12 @@ export function ComposerPendingPickedElementContexts({
               }
             }}
             onRevealMember={
-              onReveal === undefined
+              onReveal === undefined ||
+              cluster.every((member) => member.url.startsWith("device://"))
                 ? undefined
                 : (index) => {
                     const member = cluster[index];
-                    if (member !== undefined) {
+                    if (member !== undefined && !member.url.startsWith("device://")) {
                       onReveal(member);
                     }
                   }

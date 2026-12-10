@@ -999,6 +999,8 @@ const makeDeviceRpcLayer = (viewerId: string) =>
           observeRpcEffect(WS_METHODS.deviceDetail, devices.detail(input), aggregate),
         [WS_METHODS.deviceAction]: (input) =>
           observeRpcEffect(WS_METHODS.deviceAction, devices.action(input), aggregate),
+        [WS_METHODS.deviceLogs]: (input) =>
+          observeRpcEffect(WS_METHODS.deviceLogs, devices.logs(input), aggregate),
         [WS_METHODS.subscribeDeviceState]: (_input) =>
           observeRpcStream(WS_METHODS.subscribeDeviceState, devices.stream, aggregate),
         [WS_METHODS.deviceChannelOpen]: (input) =>

@@ -6,6 +6,7 @@
  */
 import type {
   DeviceBootError,
+  DeviceForegroundApp,
   DeviceHostUnavailableError,
   DeviceOperationError,
   DevicePlatform,
@@ -13,6 +14,7 @@ import type {
   DeviceSummary,
   DeviceToolVersions,
 } from "@threadlines/contracts";
+import type { DeviceAxTreeSnapshot } from "@threadlines/shared/deviceAccessibility";
 import * as Context from "effect/Context";
 import type * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -76,6 +78,13 @@ export interface DeviceOperations {
     options?: { readonly timeoutMs?: number },
   ) => Effect.Effect<void, DeviceOperationError>;
   readonly screenshot: (device: DeviceSummary) => Effect.Effect<Uint8Array, DeviceOperationError>;
+  /** Full accessibility tree snapshot from the running hub (iOS serve-sim `/ax` or Android serve-emu `/accessibility`). */
+  readonly accessibility?: (
+    device: DeviceSummary,
+    options?: { readonly limit?: number },
+  ) => Effect.Effect<DeviceAxTreeSnapshot, DeviceOperationError>;
+  /** Best-effort foreground app lookup through the hub (iOS serve-sim `/foreground`). */
+  readonly foregroundApp?: (device: DeviceSummary) => Effect.Effect<DeviceForegroundApp | null>;
 }
 
 /**
@@ -100,6 +109,8 @@ export interface DeviceRunResult {
   readonly stderr: string;
   /** 124 on timeout, 127 when it could not start. */
   readonly code: number;
+  /** True when `outputMode: "truncate"` capped stdout at `maxOutputBytes`. */
+  readonly stdoutTruncated?: boolean;
 }
 
 export interface DeviceHostReady {
@@ -115,6 +126,7 @@ export interface DeviceHostReady {
       readonly timeoutMs?: number;
       readonly stdin?: string;
       readonly maxOutputBytes?: number;
+      readonly outputMode?: "error" | "truncate";
     },
   ) => Effect.Effect<DeviceRunResult>;
   /** serve-sim's helper binaries, for the Tools drawer. Null where the install lacks one. */

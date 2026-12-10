@@ -518,6 +518,30 @@ const DEVICE_TOOL_WORDING: Readonly<Record<string, NamedToolWording>> = {
     routine: false,
     icon: "tool",
   },
+  device_info: {
+    past: "Checked device status",
+    live: "Checking device status",
+    routine: true,
+    icon: "read",
+  },
+  device_elements: {
+    past: "Inspected device screen",
+    live: "Inspecting device screen",
+    routine: true,
+    icon: "read",
+  },
+  device_logs: {
+    past: "Read device logs",
+    live: "Reading device logs",
+    routine: true,
+    icon: "read",
+  },
+  device_action: {
+    past: "Changed a device setting",
+    live: "Changing a device setting",
+    routine: false,
+    icon: "tool",
+  },
 };
 
 const COMPUTER_TOOL_WORDING: Readonly<Record<string, NamedToolWording>> = {

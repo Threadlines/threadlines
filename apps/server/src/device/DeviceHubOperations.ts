@@ -5,10 +5,12 @@
  */
 import {
   DeviceBootError,
+  type DeviceForegroundApp,
   DeviceOperationError,
   type DevicePlatform,
   type DeviceSummary,
 } from "@threadlines/contracts";
+import { parseAndroidAxTree, parseIosAxTree } from "@threadlines/shared/deviceAccessibility";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import type * as FileSystem from "effect/FileSystem";
@@ -22,6 +24,9 @@ type HostDevice = DeviceSummary;
 
 const BOOT_TIMEOUT = Duration.minutes(3);
 const SCREENSHOT_TIMEOUT = Duration.seconds(20);
+const ACCESSIBILITY_TIMEOUT = Duration.seconds(15);
+const FOREGROUND_TIMEOUT = Duration.seconds(5);
+const isDeviceOperationError = Schema.is(DeviceOperationError);
 // Let the hub's 30 s simctl timeout report its cause first.
 const LIST_TIMEOUT_SECONDS = 40;
 // expo-device-hub 0.19.1 reports a failed simulator listing only as text; its error ids are hashes.
@@ -694,5 +699,109 @@ export const makeDeviceHubOperations = (options: DeviceHubOperationsOptions): De
         Effect.withSpan("DeviceHubOperations.screenshot"),
       );
 
-  return { list, boot, attach, shutdown, screenshot };
+  const accessibility: NonNullable<DeviceOperations["accessibility"]> = (device, opts) => {
+    const encoded = encodeURIComponent(device.id);
+    const url =
+      device.platform === "ios"
+        ? `${origin}${vendorPrefix("ios")}/helper/${encoded}/ax`
+        : `${origin}${vendorPrefix("android")}/api/accessibility?device=${encoded}`;
+    return httpClient.execute(HttpClientRequest.get(url)).pipe(
+      Effect.flatMap((response) =>
+        response.json.pipe(
+          Effect.orElseSucceed(() => null),
+          Effect.flatMap((payload) => {
+            const hubError =
+              typeof payload === "object" &&
+              payload !== null &&
+              "error" in payload &&
+              typeof (payload as { error?: unknown }).error === "string"
+                ? (payload as { error: string }).error
+                : undefined;
+            if (response.status < 200 || response.status >= 300) {
+              return Effect.fail(
+                new DeviceOperationError({
+                  operation: "accessibility",
+                  reason: "hub_rejected",
+                  detail: boundDiagnostics(
+                    hubError ??
+                      `The accessibility endpoint answered with status ${response.status}.`,
+                  ),
+                }),
+              );
+            }
+            if (device.platform === "ios") {
+              if (!Array.isArray(payload)) {
+                return Effect.fail(
+                  new DeviceOperationError({
+                    operation: "accessibility",
+                    reason: "hub_rejected",
+                    detail: boundDiagnostics(hubError ?? "Unexpected iOS accessibility reply."),
+                  }),
+                );
+              }
+              return Effect.succeed(parseIosAxTree(payload, opts));
+            }
+            if (
+              typeof payload !== "object" ||
+              payload === null ||
+              !("nodes" in payload) ||
+              !Array.isArray((payload as { nodes?: unknown }).nodes)
+            ) {
+              return Effect.fail(
+                new DeviceOperationError({
+                  operation: "accessibility",
+                  reason: "hub_rejected",
+                  detail: boundDiagnostics(hubError ?? "Unexpected Android accessibility reply."),
+                }),
+              );
+            }
+            return Effect.succeed(
+              parseAndroidAxTree((payload as { nodes: ReadonlyArray<unknown> }).nodes, opts),
+            );
+          }),
+        ),
+      ),
+      Effect.scoped,
+      Effect.timeout(ACCESSIBILITY_TIMEOUT),
+      Effect.mapError((cause) =>
+        isDeviceOperationError(cause)
+          ? cause
+          : new DeviceOperationError({
+              operation: "accessibility",
+              reason: "request_failed",
+              detail: briefCause(cause),
+            }),
+      ),
+      Effect.withSpan("DeviceHubOperations.accessibility"),
+    );
+  };
+
+  const foregroundApp: NonNullable<DeviceOperations["foregroundApp"]> = (device) => {
+    if (device.platform !== "ios") return Effect.succeed(null);
+    return httpClient
+      .execute(
+        HttpClientRequest.get(
+          `${origin}${vendorPrefix("ios")}/helper/${encodeURIComponent(device.id)}/foreground`,
+        ),
+      )
+      .pipe(
+        Effect.flatMap(HttpClientResponse.filterStatusOk),
+        Effect.flatMap((response) => response.json),
+        Effect.map((payload): DeviceForegroundApp | null => {
+          if (typeof payload !== "object" || payload === null || !("bundleId" in payload)) {
+            return null;
+          }
+          const bundleId = (payload as { readonly bundleId: unknown }).bundleId;
+          return typeof bundleId === "string" && bundleId.trim().length > 0
+            ? { id: bundleId.trim() }
+            : null;
+        }),
+        Effect.scoped,
+        Effect.timeout(FOREGROUND_TIMEOUT),
+        Effect.orElseSucceed((): DeviceForegroundApp | null => null),
+        Effect.withSpan("DeviceHubOperations.foregroundApp"),
+      );
+  };
+
+  return { list, boot, attach, shutdown, screenshot, accessibility, foregroundApp };
 };

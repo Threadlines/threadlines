@@ -56,6 +56,7 @@ export function DevicePanel(props: {
   readonly threadId: ThreadId;
   readonly threadKey: string;
   readonly visible: boolean;
+  readonly onComposerHandoff?: (() => void) | undefined;
 }) {
   const { environmentId, threadId, threadKey, visible } = props;
   const supported = useDevicesSupported(environmentId);
@@ -287,6 +288,7 @@ export function DevicePanel(props: {
             onBack={() => selectThreadDevice(threadKey, null)}
             onClose={() => close(activeDevice.id, false)}
             onPowerOff={() => close(activeDevice.id, true)}
+            onComposerHandoff={props.onComposerHandoff}
             {...(phoneLayout ? {} : { onFloat: () => floatDevice(threadKey, activeDevice.id) })}
           />
         )}

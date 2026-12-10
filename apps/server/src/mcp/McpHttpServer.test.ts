@@ -1420,6 +1420,9 @@ describe("MCP endpoints", () => {
           for (const name of ["device_list", "device_open", "device_screenshot", "device_close"]) {
             expect(deviceListed.metaByTool[name]).toEqual({ "antigravity/alwaysLoad": true });
           }
+          for (const name of ["device_info", "device_elements", "device_logs", "device_action"]) {
+            expect(deviceListed.metaByTool[name]).toEqual({ "anthropic/alwaysLoad": false });
+          }
 
           yield* mcpSessionRegistry.revoke(THREAD, credential.generation);
           yield* mcpSessionRegistry.revoke(THREAD, sideByKind.generation);
