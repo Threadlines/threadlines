@@ -80,6 +80,7 @@ export const makeProjectSetupSource = Effect.gen(function* () {
       .run({
         command: "git",
         args: ["-C", cwd, ...args],
+        env: { GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0" },
         timeout: "10 seconds",
         maxOutputBytes: 4 * 1024 * 1024,
         outputMode: "truncate",
@@ -183,21 +184,31 @@ export const makeProjectSetupSource = Effect.gen(function* () {
   const listCandidates = (root: string) =>
     Effect.gen(function* () {
       const { entries, cut } = yield* ignoredEntries(root);
-      const scanned = entries.slice(0, MAX_SCANNED_ENTRIES);
-      const files: ProjectSetupFileCandidate[] = [];
-      for (const path of scanned) {
-        if (receivedPathRefusal(path) !== null) continue;
-        const stat = yield* Effect.promise(() =>
-          NodeFs.lstat(NodePath.join(root, ...path.split("/"))).catch(() => null),
-        );
-        if (stat === null || !stat.isFile()) continue;
-        files.push({
-          path,
-          size: stat.size,
-          suggested: isSuggestedSetupFile(path),
-          tooLarge: stat.size > PROJECT_SETUP_MAX_FILE_BYTES,
-        });
-      }
+      const scanned = entries
+        .slice(0, MAX_SCANNED_ENTRIES)
+        .filter((filePath) => receivedPathRefusal(filePath) === null);
+      const statResults = yield* Effect.forEach(
+        scanned,
+        (filePath) =>
+          Effect.promise(() =>
+            NodeFs.lstat(NodePath.join(root, ...filePath.split("/"))).catch(() => null),
+          ).pipe(
+            Effect.map((stat) =>
+              stat !== null && stat.isFile()
+                ? ({
+                    path: filePath,
+                    size: stat.size,
+                    suggested: isSuggestedSetupFile(filePath),
+                    tooLarge: stat.size > PROJECT_SETUP_MAX_FILE_BYTES,
+                  } satisfies ProjectSetupFileCandidate)
+                : null,
+            ),
+          ),
+        { concurrency: 32 },
+      );
+      const files = statResults.filter(
+        (entry): entry is ProjectSetupFileCandidate => entry !== null,
+      );
       files.sort(
         (left, right) =>
           Number(right.suggested) - Number(left.suggested) || left.path.localeCompare(right.path),
@@ -211,11 +222,21 @@ export const makeProjectSetupSource = Effect.gen(function* () {
   const source: ProjectSetupSourceShape["source"] = (projectId) =>
     Effect.gen(function* () {
       const { project, place, root } = yield* where(projectId);
-      const head = yield* git(root, ["rev-parse", "--verify", "--quiet", "HEAD"]);
+      const [head, remoteList, counted, candidates, brief] = yield* Effect.all(
+        [
+          git(root, ["rev-parse", "--verify", "--quiet", "HEAD"]),
+          git(root, ["remote", "-v"]),
+          git(root, ["count-objects", "-v"]),
+          listCandidates(root),
+          Option.isSome(projectContext)
+            ? projectContext.value.briefText(project.id)
+            : Effect.succeed(""),
+        ],
+        { concurrency: "unbounded" },
+      );
       if (head.code !== 0) {
         return yield* failure("It has no commits yet, so there's nothing to clone.");
       }
-      const remoteList = yield* git(root, ["remote", "-v"]);
       const fetchUrls = parseRemoteFetchUrls(remoteList.stdout);
       const primary = pickPrimaryRemote(fetchUrls);
       if (primary === null) {
@@ -235,15 +256,10 @@ export const makeProjectSetupSource = Effect.gen(function* () {
         );
       // About what a clone downloads: this copy's packed objects, in KiB. Loose
       // objects stay out: they are mostly local work the remote doesn't have.
-      const counted = yield* git(root, ["count-objects", "-v"]);
       const sizeBytes = Number(/^size-pack: (\d+)$/m.exec(counted.stdout)?.[1] ?? 0) * 1024;
       const home = NodeOs.homedir();
       const fromHome = NodePath.relative(home, root);
-      const { files, truncated } = yield* listCandidates(root);
-      // The brief goes along, so threads on the new computer get it too.
-      const brief = Option.isSome(projectContext)
-        ? yield* projectContext.value.briefText(project.id)
-        : "";
+      const { files, truncated } = candidates;
       return {
         projectId: project.id,
         title: project.title,
@@ -274,7 +290,12 @@ export const makeProjectSetupSource = Effect.gen(function* () {
       try: async (): Promise<ProjectSetupFile> => {
         const absolute = NodePath.join(root, ...path.split("/"));
         const real = await NodeFs.realpath(absolute);
-        if (!real.startsWith(realRoot + NodePath.sep)) throw new Error("outside");
+        const rootPrefix = realRoot.endsWith(NodePath.sep) ? realRoot : realRoot + NodePath.sep;
+        const isWithin =
+          process.platform === "win32"
+            ? real.toLowerCase().startsWith(rootPrefix.toLowerCase())
+            : real.startsWith(rootPrefix);
+        if (!isWithin) throw new Error("outside");
         const checked = await NodeFs.stat(real);
         const handle = await NodeFs.open(
           absolute,
@@ -307,7 +328,13 @@ export const makeProjectSetupSource = Effect.gen(function* () {
         const real = yield* Effect.promise(() =>
           NodeFs.realpath(NodePath.join(root, ...path.split("/"))).catch(() => null),
         );
-        if (real === null || !real.startsWith(realRoot + NodePath.sep)) {
+        const rootPrefix = realRoot.endsWith(NodePath.sep) ? realRoot : realRoot + NodePath.sep;
+        const isWithin =
+          real !== null &&
+          (process.platform === "win32"
+            ? real.toLowerCase().startsWith(rootPrefix.toLowerCase())
+            : real.startsWith(rootPrefix));
+        if (!isWithin) {
           return yield* failure(`${path} isn't inside the project.`);
         }
       }

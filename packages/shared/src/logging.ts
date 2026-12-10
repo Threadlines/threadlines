@@ -181,15 +181,32 @@ export class RotatingFileSink {
     }
   }
 
+  private async renameWithWindowsRetryAsync(source: string, target: string): Promise<void> {
+    const maxAttempts = process.platform === "win32" ? 8 : 1;
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        await fsp.rename(source, target);
+        return;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException | null)?.code;
+        const retryable = code === "EPERM" || code === "EACCES" || code === "EBUSY";
+        if (!retryable || attempt >= maxAttempts) {
+          throw error;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 40));
+      }
+    }
+  }
+
   private async rotateAsync(): Promise<void> {
     try {
-      await fsp.rm(this.withSuffix(this.maxFiles), { force: true });
+      await fsp.rm(this.withSuffix(this.maxFiles), { force: true, maxRetries: 6, retryDelay: 30 });
 
       for (let index = this.maxFiles - 1; index >= 1; index -= 1) {
         const source = this.withSuffix(index);
         const target = this.withSuffix(index + 1);
         try {
-          await fsp.rename(source, target);
+          await this.renameWithWindowsRetryAsync(source, target);
         } catch (error) {
           if (!isFileNotFoundError(error)) {
             throw error;
@@ -198,7 +215,7 @@ export class RotatingFileSink {
       }
 
       try {
-        await fsp.rename(this.filePath, this.withSuffix(1));
+        await this.renameWithWindowsRetryAsync(this.filePath, this.withSuffix(1));
       } catch (error) {
         if (!isFileNotFoundError(error)) {
           throw error;

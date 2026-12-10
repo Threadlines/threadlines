@@ -17,7 +17,9 @@ describe("path helpers", () => {
 
   it("detects UNC paths", () => {
     expect(isUncPath("\\\\server\\share\\repo")).toBe(true);
+    expect(isUncPath("//server/share/repo")).toBe(true);
     expect(isUncPath("C:\\repo")).toBe(false);
+    expect(areFilesystemPathsEqual("//server/share/Repo/", "\\\\SERVER\\share\\repo")).toBe(true);
   });
 
   it("detects windows absolute paths", () => {

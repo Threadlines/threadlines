@@ -30,7 +30,30 @@ export type ConfinedReadResult =
   | { readonly refused: ConfinedReadRefusal; readonly size?: number };
 
 function inside(root: string, candidate: string): boolean {
-  return candidate === root || candidate.startsWith(root + NodePath.sep);
+  if (candidate === root) return true;
+  const prefix = root.endsWith(NodePath.sep) ? root : root + NodePath.sep;
+  if (process.platform === "win32") {
+    return candidate.toLowerCase().startsWith(prefix.toLowerCase());
+  }
+  return candidate.startsWith(prefix);
+}
+
+const WINDOWS_TRANSIENT_FS_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
+
+async function renameWithWindowsRetryAsync(oldPath: string, newPath: string): Promise<void> {
+  const maxAttempts = process.platform === "win32" ? 10 : 1;
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      await NodeFs.rename(oldPath, newPath);
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      if (attempt >= maxAttempts || !code || !WINDOWS_TRANSIENT_FS_CODES.has(code)) {
+        throw error;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+  }
 }
 
 function sameFile(left: Stats, right: Stats): boolean {
@@ -128,7 +151,7 @@ export async function writeConfinedFile(input: {
   }
   try {
     if (input.overwrite) {
-      await NodeFs.rename(temp, target);
+      await renameWithWindowsRetryAsync(temp, target);
     } else {
       // link() fails on an existing entry instead of replacing it.
       try {
@@ -140,6 +163,6 @@ export async function writeConfinedFile(input: {
     }
     return "written";
   } finally {
-    await NodeFs.rm(temp, { force: true });
+    await NodeFs.rm(temp, { force: true, maxRetries: 6, retryDelay: 30 }).catch(() => undefined);
   }
 }

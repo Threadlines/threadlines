@@ -11,6 +11,7 @@ import { ChildProcessSpawner } from "effect/process";
 import type { ServerSettingsError } from "@threadlines/contracts";
 import { hideWindowsConsole, makeCommandWithShell } from "@threadlines/shared/childProcess";
 import { validateCustomJjBinaryPath } from "@threadlines/shared/git";
+import { planCliSpawn } from "./cliSpawn.ts";
 import { ServerSettingsService } from "./serverSettings.ts";
 import { type GitLaunch, resolveGitLaunch, spawnGitWithFallback } from "./vcs/gitLaunch.ts";
 import {
@@ -251,10 +252,19 @@ const runProcessCore = Effect.fn("processRunner.runProcessCore")(function* (
       launch !== null && Object.keys(launch.env).length > 0
         ? { ...input.env, ...launch.env }
         : input.env;
+    const rawCommand = launch?.command ?? input.command;
+    // On Windows, plan non-shell commands through planCliSpawn when not already
+    // launched via gitLaunch's direct binary so batch shims (e.g. Azure CLI
+    // `az.cmd`, npm/pnpm `.cmd` shims) unwrap cleanly to `node.exe` or run with
+    // explicit cmd.exe quoting instead of failing with ENOENT.
+    const planned =
+      process.platform === "win32" && input.shell === undefined && launch === null
+        ? planCliSpawn(rawCommand, input.args, { ...process.env, ...env })
+        : null;
     return spawner.spawn(
       makeCommandWithShell(
-        launch?.command ?? input.command,
-        input.args,
+        planned?.command ?? rawCommand,
+        planned?.args ?? input.args,
         hideWindowsConsole({
           ...((input.spawnCwd ?? input.cwd) ? { cwd: input.spawnCwd ?? input.cwd } : {}),
           ...(env !== undefined
@@ -263,7 +273,11 @@ const runProcessCore = Effect.fn("processRunner.runProcessCore")(function* (
                 extendEnv: true,
               }
             : {}),
-          ...(input.shell !== undefined ? { shell: input.shell } : {}),
+          ...(input.shell !== undefined
+            ? { shell: input.shell }
+            : planned?.options.shell
+              ? { shell: true }
+              : {}),
           ...(launch?.detached ? { detached: true, windowsHide: launch.windowsHide } : {}),
         }),
       ),

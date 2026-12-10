@@ -652,6 +652,61 @@ it.layer(TestLayer)("CheckpointStoreLive", (it) => {
       }),
     );
 
+    it.effect(
+      "preserves CRLF line endings when selectively reverting under core.autocrlf=true",
+      () =>
+        Effect.gen(function* () {
+          const fileSystem = yield* FileSystem.FileSystem;
+          const tmp = yield* makeTmpDir();
+          yield* initRepoWithCommit(tmp);
+          yield* git(tmp, ["config", "core.autocrlf", "true"]);
+          const checkpointStore = yield* CheckpointStore;
+          const threadId = ThreadId.make("thread-crlf-revert");
+          const targetCheckpointRef = checkpointRefForThreadTurn(threadId, 1);
+          const latestCheckpointRef = checkpointRefForThreadTurn(threadId, 2);
+
+          const crlfLines = (first: string, last: string) =>
+            [first, "line2", "line3", "line4", "line5", "line6", "line7", "line8", "line9", last]
+              .join("\r\n")
+              .concat("\r\n");
+
+          const filePath = path.join(tmp, "crlf-lines.txt");
+          yield* writeTextFile(filePath, crlfLines("line1", "line10"));
+          yield* checkpointStore.captureCheckpoint({
+            cwd: tmp,
+            checkpointRef: targetCheckpointRef,
+          });
+
+          yield* writeTextFile(filePath, crlfLines("line1-thread", "line10"));
+          yield* checkpointStore.captureCheckpoint({
+            cwd: tmp,
+            checkpointRef: latestCheckpointRef,
+          });
+
+          // Another actor edits a disjoint line while keeping Windows CRLF endings.
+          yield* writeTextFile(filePath, crlfLines("line1-thread", "line10-other"));
+
+          const targetCommit = yield* checkpointStore.resolveCheckpointCommit({
+            cwd: tmp,
+            checkpointRef: targetCheckpointRef,
+          });
+          const latestCommit = yield* checkpointStore.resolveCheckpointCommit({
+            cwd: tmp,
+            checkpointRef: latestCheckpointRef,
+          });
+
+          const applied = yield* checkpointStore.restoreCheckpointFileEdits({
+            cwd: tmp,
+            path: "crlf-lines.txt",
+            steps: [{ fromCommit: latestCommit ?? "", toCommit: targetCommit ?? "" }],
+          });
+          expect(applied).toBe(true);
+          expect(yield* fileSystem.readFileString(filePath)).toBe(
+            crlfLines("line1", "line10-other"),
+          );
+        }),
+    );
+
     it.effect("hunk-reverts an EOF append when another session appended right after it", () =>
       Effect.gen(function* () {
         const fileSystem = yield* FileSystem.FileSystem;

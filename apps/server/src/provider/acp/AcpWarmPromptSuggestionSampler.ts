@@ -31,7 +31,6 @@ import * as EffectAcpClient from "effect-acp/client";
 import * as EffectAcpErrors from "effect-acp/errors";
 import type * as EffectAcpSchema from "effect-acp/schema";
 
-import { planCliSpawn } from "../../cliSpawn.ts";
 import { selectSuggestionEffort } from "../promptSuggestions.ts";
 import { THREADLINES_ACP_CLIENT_INFO } from "./acpClientInfo.ts";
 import type { AcpProviderDescriptor, AcpProviderSettings } from "./AcpProviderDescriptor.ts";
@@ -44,6 +43,7 @@ import {
   applyAcpModelSelection,
   defaultResolveAcpModelId,
 } from "./AcpProviderRuntime.ts";
+import { resolveAcpSpawnPlan } from "./AcpSessionRuntime.ts";
 import {
   type AcpSessionModeState,
   extractModelConfigId,
@@ -347,10 +347,7 @@ export function makeWarmAcpPromptSuggestionSampler<Settings extends AcpProviderS
                   ? spawn.env
                   : { ...process.env, ...spawn.env }
                 : undefined;
-              const plan =
-                spawn.shell === false
-                  ? { command: spawn.command, args: spawn.args, options: {} }
-                  : planCliSpawn(spawn.command, spawn.args, spawnEnv ?? process.env);
+              const plan = resolveAcpSpawnPlan(spawn, spawnEnv ?? process.env);
               const child = yield* commandSpawner
                 .spawn(
                   makeCommandWithShell(

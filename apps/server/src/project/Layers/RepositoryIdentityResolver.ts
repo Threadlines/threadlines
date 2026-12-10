@@ -12,7 +12,10 @@ import {
   detectSourceControlProviderFromGitRemoteUrl,
   normalizeGitRemoteUrl,
 } from "@threadlines/shared/git";
-import { areFilesystemPathsEqual } from "@threadlines/shared/path";
+import {
+  areFilesystemPathsEqual,
+  normalizeFilesystemPathForComparison,
+} from "@threadlines/shared/path";
 import {
   canonicalHostFromUrl,
   canonicalSourceControlHost,
@@ -262,11 +265,27 @@ interface RepositoryIdentityResolverOptions {
  * `HEAD`, which marks a bare repository). While each is still as recorded, git
  * would give the same answer, so the answer is reused without starting git.
  */
+interface DirectoryCheckEntry {
+  readonly path: string;
+  /**
+   * Recorded directory mtimeMs when it was safely outside the racy-clean
+   * window (`recordedAtMs - mtimeMs > RACY_DIR_MTIME_WINDOW_MS`), so a single
+   * `stat(dir)` proves no `.git`, `.jj`, or `HEAD` was added since recording.
+   */
+  readonly stableMtimeMs: number | null;
+}
+
+const RACY_DIR_MTIME_WINDOW_MS = 2_000;
+const NON_INTERACTIVE_READ_GIT_ENV: NodeJS.ProcessEnv = {
+  GIT_OPTIONAL_LOCKS: "0",
+  GIT_TERMINAL_PROMPT: "0",
+};
+
 interface RepositoryRootCheck {
   /** The folder with symlinks resolved, as it was when VCS root was resolved. */
   readonly realCwd: string;
   /** The folder and its parents, up to the top level, that held no repository. */
-  readonly withoutGit: ReadonlyArray<string>;
+  readonly withoutGit: ReadonlyArray<DirectoryCheckEntry>;
   /** The top level, whose `.git` or `.jj` must still exist; null outside a repository. */
   readonly withGit: string | null;
   /** Which marker existed at `withGit` when recorded. */
@@ -292,6 +311,22 @@ const makeRepositoryRootChecks = Effect.fn("makeRepositoryRootChecks")(function*
   const hasEntry = (directory: string, name: ".git" | ".jj" | "HEAD") =>
     fileSystem.exists(path.join(directory, name)).pipe(Effect.orElseSucceed(() => null));
 
+  const readDirMtimeMs = (directory: string) =>
+    fileSystem.stat(directory).pipe(
+      Effect.map((info) => (info.mtime._tag === "Some" ? info.mtime.value.getTime() : null)),
+      Effect.orElseSucceed(() => null),
+    );
+
+  const directoryHasNoMarker = (directory: string) =>
+    Effect.all(
+      [
+        hasEntry(directory, ".git").pipe(Effect.map((exists) => exists === false)),
+        hasEntry(directory, ".jj").pipe(Effect.map((exists) => exists === false)),
+        hasEntry(directory, "HEAD").pipe(Effect.map((exists) => exists === false)),
+      ],
+      { concurrency: "unbounded" },
+    ).pipe(Effect.map((results) => results.every(Boolean)));
+
   /** Whether the entries recorded in `check` are all as they were. */
   const stillHolds = Effect.fn("RepositoryRootCheck.stillHolds")(function* (
     cwd: string,
@@ -303,12 +338,21 @@ const makeRepositoryRootChecks = Effect.fn("makeRepositoryRootChecks")(function*
         Effect.map((realCwd) => realCwd === check.realCwd),
       ),
     ];
-    for (const directory of check.withoutGit) {
-      checks.push(
-        hasEntry(directory, ".git").pipe(Effect.map((exists) => exists === false)),
-        hasEntry(directory, ".jj").pipe(Effect.map((exists) => exists === false)),
-        hasEntry(directory, "HEAD").pipe(Effect.map((exists) => exists === false)),
-      );
+    for (const entry of check.withoutGit) {
+      if (entry.stableMtimeMs !== null) {
+        // 1 stat syscall instead of 3 exists syscalls for unmodified ancestors.
+        checks.push(
+          readDirMtimeMs(entry.path).pipe(
+            Effect.flatMap((mtimeMs) =>
+              mtimeMs !== null && mtimeMs === entry.stableMtimeMs
+                ? Effect.succeed(true)
+                : directoryHasNoMarker(entry.path),
+            ),
+          ),
+        );
+      } else {
+        checks.push(directoryHasNoMarker(entry.path));
+      }
     }
     if (check.withGit !== null && check.marker !== null) {
       checks.push(
@@ -335,7 +379,7 @@ const makeRepositoryRootChecks = Effect.fn("makeRepositoryRootChecks")(function*
     }
     // Git prints `/` on Windows, `C:/repo` and `//server/share/repo`.
     const topLevelHere = topLevel?.replaceAll("/", path.sep) ?? null;
-    const withoutGit: Array<string> = [];
+    const withoutGitDirs: Array<string> = [];
     let withGit: string | null = null;
     let directory = realCwd;
     while (true) {
@@ -343,7 +387,7 @@ const makeRepositoryRootChecks = Effect.fn("makeRepositoryRootChecks")(function*
         withGit = directory;
         break;
       }
-      withoutGit.push(directory);
+      withoutGitDirs.push(directory);
       const parent = path.dirname(directory);
       if (parent === directory) {
         if (topLevelHere !== null) {
@@ -353,8 +397,43 @@ const makeRepositoryRootChecks = Effect.fn("makeRepositoryRootChecks")(function*
       }
       directory = parent;
     }
-    const check: RepositoryRootCheck = { realCwd, withoutGit, withGit, marker };
-    return (yield* stillHolds(cwd, check)) ? check : null;
+    const recordedAtMs = Date.now();
+    const [markerStates, withGitOk] = yield* Effect.all(
+      [
+        Effect.forEach(
+          withoutGitDirs,
+          (dir) =>
+            Effect.all([directoryHasNoMarker(dir), readDirMtimeMs(dir)], {
+              concurrency: "unbounded",
+            }).pipe(
+              Effect.map(([clean, mtimeMs]) => ({
+                clean,
+                entry: {
+                  path: dir,
+                  stableMtimeMs:
+                    mtimeMs !== null && recordedAtMs - mtimeMs > RACY_DIR_MTIME_WINDOW_MS
+                      ? mtimeMs
+                      : null,
+                } satisfies DirectoryCheckEntry,
+              })),
+            ),
+          { concurrency: "unbounded" },
+        ),
+        withGit !== null && marker !== null
+          ? hasEntry(withGit, marker).pipe(Effect.map((exists) => exists === true))
+          : Effect.succeed(true),
+      ],
+      { concurrency: "unbounded" },
+    );
+    if (!withGitOk || !markerStates.every((state) => state.clean)) {
+      return null;
+    }
+    return {
+      realCwd,
+      withoutGit: markerStates.map((state) => state.entry),
+      withGit,
+      marker,
+    } satisfies RepositoryRootCheck;
   });
 
   return { record, stillHolds };
@@ -383,6 +462,7 @@ const resolveRepositoryRoot = Effect.fn("resolveRepositoryIdentityCacheKey")(fun
     .run({
       command: "git",
       args: ["-C", cwd, "rev-parse", "--show-toplevel"],
+      env: NON_INTERACTIVE_READ_GIT_ENV,
       timeoutBehavior: "timedOutResult",
     })
     .pipe(Effect.option);
@@ -428,6 +508,7 @@ const resolveRepositoryIdentityFromCacheKey = Effect.fn("resolveRepositoryIdenti
         .run({
           command: "git",
           args: ["-C", cacheKey, "remote", "-v"],
+          env: NON_INTERACTIVE_READ_GIT_ENV,
           timeoutBehavior: "timedOutResult",
         })
         .pipe(Effect.option);
@@ -443,6 +524,7 @@ const resolveRepositoryIdentityFromCacheKey = Effect.fn("resolveRepositoryIdenti
           .run({
             command: "git",
             args: ["--git-dir", jjLayout.realBackingGitDir, "remote", "-v"],
+            env: NON_INTERACTIVE_READ_GIT_ENV,
             timeoutBehavior: "timedOutResult",
           })
           .pipe(Effect.option);
@@ -568,21 +650,27 @@ export const makeRepositoryIdentityResolver = Effect.fn("makeRepositoryIdentityR
     const resolveRoot = Effect.fn("RepositoryIdentityResolver.resolveRoot")(function* (
       cwd: string,
     ) {
-      const remembered = yield* Cache.get(repositoryRootCache, cwd);
+      const normalizedKey =
+        process.platform === "win32" ? normalizeFilesystemPathForComparison(cwd) : cwd;
+      const remembered = yield* Cache.get(repositoryRootCache, normalizedKey);
       if (remembered.check === null || (yield* checks.stillHolds(cwd, remembered.check))) {
         return remembered.root;
       }
       // Drops only the entry just checked, so callers that found the same
       // stale entry together share the one git run that replaces it.
-      yield* Cache.invalidateWhen(repositoryRootCache, cwd, (current) => current === remembered);
-      return (yield* Cache.get(repositoryRootCache, cwd)).root;
+      yield* Cache.invalidateWhen(
+        repositoryRootCache,
+        normalizedKey,
+        (current) => current === remembered,
+      );
+      return (yield* Cache.get(repositoryRootCache, normalizedKey)).root;
     });
 
     const resolve: RepositoryIdentityResolverShape["resolve"] = Effect.fn(
       "RepositoryIdentityResolver.resolve",
     )(function* (cwd) {
-      const cacheKey = yield* resolveRoot(cwd);
-      return yield* Cache.get(repositoryIdentityCache, cacheKey);
+      const root = yield* resolveRoot(cwd);
+      return yield* Cache.get(repositoryIdentityCache, root);
     });
 
     const invalidateAuthCache = Cache.invalidateAll(authHostInventoryCache).pipe(

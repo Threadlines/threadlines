@@ -160,8 +160,10 @@ export function isProcessAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
     return true;
-  } catch {
-    return false;
+  } catch (error) {
+    // EPERM means the process exists, though we lack permission to signal it
+    // (common on Windows for elevated/system processes).
+    return (error as NodeJS.ErrnoException | null)?.code === "EPERM";
   }
 }
 

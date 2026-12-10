@@ -9,6 +9,9 @@
  */
 import { execFile } from "node:child_process";
 
+import { resolveWindowsSystemExecutable } from "@threadlines/shared/shell";
+import { runWindowsPowerShellQuery } from "./windowsPowerShellWorker.ts";
+
 const LSOF_TIMEOUT_MS = 5_000;
 
 export interface ListeningPort {
@@ -112,10 +115,38 @@ export function parseListenerPortNumbers(lsofOutput: string): number[] {
   return [...ports].sort((a, b) => a - b);
 }
 
+const NON_LISTENING_TCP_STATES = new Set([
+  "BOUND",
+  "CLOSED",
+  "CLOSE_WAIT",
+  "CLOSING",
+  "ESTABLISHED",
+  "FIN_WAIT_1",
+  "FIN_WAIT_2",
+  "LAST_ACK",
+  "SYN_RECEIVED",
+  "SYN_SENT",
+  "TIME_WAIT",
+]);
+
 /**
- * Parses `netstat -ano -p TCP` output on Windows into reachable loopback
- * listeners, one per port, sorted by port. Prefers IPv4 when a port listens on
- * both address families.
+ * Locale-independent check for a listening TCP row in Windows `netstat -ano`
+ * output. `netstat` localizes the State column (`ABHÖREN`, `ESCUCHANDO`, ...),
+ * so matching only `"LISTENING"` misses every listener on non-English Windows.
+ * Listening TCP sockets always have an unbound wildcard Foreign Address
+ * (`0.0.0.0:0`, `[::]:0`, or `*:*`).
+ */
+export function isWindowsNetstatListeningRow(foreignAddress: string, state: string): boolean {
+  const upperState = state.toUpperCase();
+  if (upperState === "LISTENING") return true;
+  if (NON_LISTENING_TCP_STATES.has(upperState)) return false;
+  return foreignAddress === "0.0.0.0:0" || foreignAddress === "[::]:0" || foreignAddress === "*:*";
+}
+
+/**
+ * Parses `netstat -ano` output on Windows into reachable loopback listeners,
+ * covering both IPv4 and IPv6 (`[::1]`, `[::]`), one per port, sorted by port.
+ * Prefers IPv4 when a port listens on both address families.
  */
 export function parseWindowsNetstatPorts(
   output: string,
@@ -128,9 +159,16 @@ export function parseWindowsNetstatPorts(
     const parts = trimmed.split(/\s+/);
     if (parts.length < 5) continue;
     const localAddress = parts[1] ?? "";
-    const state = (parts[3] ?? "").toUpperCase();
+    const foreignAddress = parts[2] ?? "";
+    const state = parts[3] ?? "";
     const pid = Number.parseInt(parts[4] ?? "", 10);
-    if (state !== "LISTENING" || !Number.isInteger(pid) || pid <= 0) continue;
+    if (
+      !isWindowsNetstatListeningRow(foreignAddress, state) ||
+      !Number.isInteger(pid) ||
+      pid <= 0
+    ) {
+      continue;
+    }
     const port = listenerPort(localAddress);
     const probeHost = port === null ? null : loopbackProbeHost(localAddress);
     if (port === null || probeHost === null) continue;
@@ -149,8 +187,8 @@ export function parseWindowsNetstatPorts(
 }
 
 /**
- * Every LISTENING TCP port in Windows `netstat -ano -p TCP` output, optionally
- * restricted to a set of PIDs.
+ * Every listening TCP port (IPv4 and IPv6) in Windows `netstat -ano` output,
+ * optionally restricted to a set of PIDs.
  */
 export function parseWindowsNetstatPortNumbers(
   output: string,
@@ -163,9 +201,16 @@ export function parseWindowsNetstatPortNumbers(
     const parts = trimmed.split(/\s+/);
     if (parts.length < 5) continue;
     const localAddress = parts[1] ?? "";
-    const state = (parts[3] ?? "").toUpperCase();
+    const foreignAddress = parts[2] ?? "";
+    const state = parts[3] ?? "";
     const pid = Number.parseInt(parts[4] ?? "", 10);
-    if (state !== "LISTENING" || !Number.isInteger(pid) || pid <= 0) continue;
+    if (
+      !isWindowsNetstatListeningRow(foreignAddress, state) ||
+      !Number.isInteger(pid) ||
+      pid <= 0
+    ) {
+      continue;
+    }
     if (pids !== undefined && !pids.has(pid)) continue;
     const port = listenerPort(localAddress);
     if (port !== null) ports.add(port);
@@ -173,13 +218,16 @@ export function parseWindowsNetstatPortNumbers(
   return [...ports].sort((a, b) => a - b);
 }
 
-/** Runs `netstat -ano -p TCP` on Windows, hiding any console window. */
+/**
+ * Runs `netstat.exe -ano` on Windows (omitting `-p TCP`, which excludes TCPv6
+ * `[::1]` / `[::]` listeners on Windows), hiding any console window.
+ */
 export function readWindowsListeningSockets(): Promise<string | null> {
   if (process.platform !== "win32") return Promise.resolve("");
   return new Promise((resolve) => {
     execFile(
-      "netstat",
-      ["-ano", "-p", "TCP"],
+      resolveWindowsSystemExecutable("netstat.exe"),
+      ["-ano"],
       { encoding: "utf8", timeout: LSOF_TIMEOUT_MS, maxBuffer: 4_000_000, windowsHide: true },
       (error, stdout) => {
         if (error !== null) {
@@ -211,11 +259,33 @@ export function parseWindowsTasklistCsv(output: string): Map<number, string> {
   return names;
 }
 
-function readWindowsProcessNames(): Promise<Map<number, string>> {
-  if (process.platform !== "win32") return Promise.resolve(new Map());
+function parseWindowsDotNetProcessList(output: string): Map<number, string> {
+  const names = new Map<number, string>();
+  for (const rawLine of output.split(/\r?\n/)) {
+    const sep = rawLine.indexOf("\t");
+    if (sep <= 0) continue;
+    const pid = Number.parseInt(rawLine.slice(0, sep), 10);
+    const name = rawLine.slice(sep + 1).trim();
+    if (Number.isInteger(pid) && pid > 0 && name.length > 0) {
+      names.set(pid, name);
+    }
+  }
+  return names;
+}
+
+async function readWindowsProcessNames(): Promise<Map<number, string>> {
+  if (process.platform !== "win32") return new Map();
+  // Use the shared idle-exiting PowerShell worker (~40 ms vs ~360 ms for tasklist.exe).
+  const fastOutput = await runWindowsPowerShellQuery(
+    '[System.Diagnostics.Process]::GetProcesses() | ForEach-Object { $_.Id.ToString() + "`t" + $_.ProcessName }',
+    LSOF_TIMEOUT_MS,
+  );
+  if (fastOutput !== null) {
+    return parseWindowsDotNetProcessList(fastOutput);
+  }
   return new Promise((resolve) => {
     execFile(
-      "tasklist",
+      resolveWindowsSystemExecutable("tasklist.exe"),
       ["/FO", "CSV", "/NH"],
       { encoding: "utf8", timeout: LSOF_TIMEOUT_MS, maxBuffer: 4_000_000, windowsHide: true },
       (error, stdout) => {

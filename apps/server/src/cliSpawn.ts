@@ -54,58 +54,108 @@ const NPM_NODE_SHIM = new RegExp(
     "EXIT /b",
     ":start",
     "SETLOCAL",
-    "CALL :find_dp0",
-    "",
+    "CALL :find_dp0\\n?",
     'IF EXIST "%dp0%\\\\node\\.exe" \\(',
     '  SET "_prog=%dp0%\\\\node\\.exe"',
     "\\) ELSE \\(",
     '  SET "_prog=node"',
-    "(?:  SET PATHEXT=%PATHEXT:;\\.JS;=;%\\n)?\\)",
-    "",
+    "(?:  SET PATHEXT=%PATHEXT:;\\.JS;=;%\\n)?\\)\\n?",
     "endLocal & goto #_undefined_# 2>NUL \\|\\| title %COMSPEC% & " +
       '(?:set PATHEXT=%PATHEXT:;\\.JS;=;% & )?"%_prog%" (?<flags>[^"%]*?) ?"%dp0%\\\\(?<script>[^"%]+)" %\\*$',
   ].join("\\n"),
   "u",
 );
 
+/**
+ * The launcher pnpm (`@pnpm/cmd-shim`) writes for a Node CLI: identical in
+ * behavior to `NPM_NODE_SHIM` except `:find_dp0` is placed at the bottom
+ * without `GOTO start` / `:start`.
+ */
+const PNPM_NODE_SHIM = new RegExp(
+  [
+    "^@ECHO off",
+    "SETLOCAL",
+    "CALL :find_dp0\\n?",
+    'IF EXIST "%dp0%\\\\node\\.exe" \\(',
+    '  SET "_prog=%dp0%\\\\node\\.exe"',
+    "\\) ELSE \\(",
+    '  SET "_prog=node"',
+    "(?:  SET PATHEXT=%PATHEXT:;\\.JS;=;%\\n)?\\)\\n?",
+    "endLocal & goto #_undefined_# 2>NUL \\|\\| title %COMSPEC% & " +
+      '(?:set PATHEXT=%PATHEXT:;\\.JS;=;% & )?"%_prog%" (?<flags>[^"%]*?) ?"%dp0%\\\\(?<script>[^"%]+)" %\\*\\n?',
+    ":find_dp0",
+    "SET dp0=%~dp0",
+    "EXIT /b$",
+  ].join("\\n"),
+  "u",
+);
+
+/**
+ * The launcher npm/pnpm writes for a native executable (`.exe` / `.com`)
+ * shipped inside `node_modules`, such as `bun.cmd` or `esbuild.cmd`.
+ */
+const NATIVE_EXE_SHIM = new RegExp(
+  [
+    "^@ECHO off",
+    "(?:GOTO start\\n:find_dp0\\nSET dp0=%~dp0\\nEXIT /b\\n:start\\n)?SETLOCAL",
+    "CALL :find_dp0",
+    '"%dp0%\\\\(?<exe>[^"%]+\\.(?:exe|com))" +%\\*(?:\\n:find_dp0\\nSET dp0=%~dp0\\nEXIT /b)?$',
+  ].join("\\n"),
+  "iu",
+);
+
 /** Node flags that npm copies from a script's `#!` line, such as `--no-warnings`. */
 const PLAIN_NODE_FLAG = /^-[A-Za-z0-9_\-=.,:]+$/u;
 
-interface NodeScriptLaunch {
-  readonly node: string;
+interface DirectShimLaunch {
+  readonly executable: string;
   readonly args: ReadonlyArray<string>;
+  readonly scriptPath: string | null;
 }
 
 /**
- * What an npm launcher would run, so the server can start it directly: the
- * launcher's own `node` lookup would otherwise search the project folder. Null
- * for anything that isn't exactly npm's launcher of a script that exists.
+ * What an npm/pnpm launcher would run, so the server can start it directly: the
+ * launcher's own `node` lookup would otherwise search the project folder, and
+ * spawning `cmd.exe` adds 50-300 ms plus quoting/length limits. Null for
+ * anything that isn't an exact pure launcher of an existing target.
  */
-function readNpmNodeShim(
+function readDirectShimLaunch(
   shimPath: string,
   resolveCommand: (command: string) => string | null,
   fileSystem: CliSpawnFileSystem,
-): NodeScriptLaunch | null {
+): DirectShimLaunch | null {
   let text: string | null;
   try {
     text = fileSystem.readSmallTextFile(shimPath);
   } catch {
     return null;
   }
-  const match = text?.replace(/\r\n/gu, "\n").replace(/\n$/u, "").match(NPM_NODE_SHIM);
+  const normalized = text?.replace(/\r\n/gu, "\n").replace(/\n$/u, "");
+  if (!normalized) return null;
+
+  const shimDir = WindowsPath.dirname(shimPath);
+
+  const nativeMatch = normalized.match(NATIVE_EXE_SHIM);
+  const nativeExeRel = nativeMatch?.groups?.exe;
+  if (nativeExeRel) {
+    const exePath = WindowsPath.join(shimDir, nativeExeRel);
+    if (!isFile(fileSystem, exePath)) return null;
+    return { executable: exePath, args: [], scriptPath: null };
+  }
+
+  const match = normalized.match(NPM_NODE_SHIM) ?? normalized.match(PNPM_NODE_SHIM);
   const script = match?.groups?.script;
   if (!match || !script) return null;
   const flags = (match.groups?.flags ?? "").split(" ").filter((flag) => flag.length > 0);
   if (!flags.every((flag) => PLAIN_NODE_FLAG.test(flag))) return null;
 
-  const shimDir = WindowsPath.dirname(shimPath);
   const scriptPath = WindowsPath.join(shimDir, script);
   const besideShim = WindowsPath.join(shimDir, "node.exe");
   const node = isFile(fileSystem, besideShim) ? besideShim : resolveCommand("node");
   if (!isFile(fileSystem, scriptPath) || node === null) return null;
   // A `node.cmd` from a version manager needs cmd.exe again; leave those to the launcher.
   if (!WINDOWS_NATIVE_EXTENSIONS.has(WindowsPath.extname(node).toLowerCase())) return null;
-  return { node, args: [...flags, scriptPath] };
+  return { executable: node, args: [...flags, scriptPath], scriptPath };
 }
 
 function isFile(fileSystem: CommandFileSystem, filePath: string): boolean {
@@ -177,15 +227,23 @@ export interface CliSpawnPlan {
  * it names a batch file, else without a shell.
  */
 interface CachedCliTarget {
-  readonly resolved: string;
-  readonly resolvedStatKey: string;
-  readonly nodeScript: NodeScriptLaunch | null;
-  readonly nodeStatKey: string | null;
+  readonly resolved: string | null;
+  readonly resolvedStatKey: string | null;
+  readonly directShim: DirectShimLaunch | null;
+  readonly executableStatKey: string | null;
   readonly scriptStatKey: string | null;
+  readonly cachedAtMs: number;
+  validatedAtMs: number;
 }
 
 const CLI_SPAWN_CACHE_MAX_ENTRIES = 128;
+const CLI_SPAWN_NEGATIVE_CACHE_TTL_MS = 3_000;
+const CLI_SPAWN_STAT_REVALIDATE_INTERVAL_MS = 1_500;
 const cliSpawnCache = new Map<string, CachedCliTarget>();
+
+export function clearCliSpawnCache(): void {
+  cliSpawnCache.clear();
+}
 
 function readFileStatKey(filePath: string): string | null {
   try {
@@ -206,16 +264,28 @@ function readEnvCaseInsensitive(env: NodeJS.ProcessEnv, name: string): string {
   return "";
 }
 
+function isKnownWindowsExecutableExtension(extension: string, env: NodeJS.ProcessEnv): boolean {
+  if (extension.length === 0) return false;
+  const lower = extension.toLowerCase();
+  if (WINDOWS_NATIVE_EXTENSIONS.has(lower) || WINDOWS_BATCH_EXTENSIONS.has(lower)) {
+    return true;
+  }
+  const pathExt = readEnvCaseInsensitive(env, "PATHEXT");
+  if (pathExt.length === 0) return false;
+  const upper = extension.toUpperCase();
+  return pathExt.split(";").some((entry) => entry.trim().toUpperCase() === upper);
+}
+
 function planFromResolvedTarget(
   target: string,
-  nodeScript: NodeScriptLaunch | null,
+  directShim: DirectShimLaunch | null,
   args: ReadonlyArray<string>,
 ): CliSpawnPlan {
   if (!WINDOWS_BATCH_EXTENSIONS.has(WindowsPath.extname(target).toLowerCase())) {
     return { command: target, args, options: {} };
   }
-  if (nodeScript !== null) {
-    return { command: nodeScript.node, args: [...nodeScript.args, ...args], options: {} };
+  if (directShim !== null) {
+    return { command: directShim.executable, args: [...directShim.args, ...args], options: {} };
   }
   const commandLine = [quoteWindowsShellArg(target), ...args.map(quoteWindowsShellArg)].join(" ");
   return { command: commandLine, args: [], options: { shell: true } };
@@ -232,22 +302,34 @@ export function planCliSpawn(
 
   const useHostCache = options.fileSystem === undefined && process.platform === "win32";
   const cacheKey = useHostCache
-    ? `${command}\0${readEnvCaseInsensitive(env, "PATH")}\0${readEnvCaseInsensitive(env, "PATHEXT")}`
+    ? `${command.toLowerCase()}\0${readEnvCaseInsensitive(env, "PATH")}\0${readEnvCaseInsensitive(env, "PATHEXT")}`
     : null;
+  const nowMs = useHostCache ? Date.now() : 0;
   if (cacheKey !== null) {
     const cached = cliSpawnCache.get(cacheKey);
     if (cached !== undefined) {
-      const currentTargetKey = readFileStatKey(cached.resolved);
-      const nodeOk =
-        cached.nodeScript === null ||
-        (cached.nodeStatKey !== null &&
-          cached.scriptStatKey !== null &&
-          readFileStatKey(cached.nodeScript.node) === cached.nodeStatKey &&
-          readFileStatKey(cached.nodeScript.args.at(-1) ?? "") === cached.scriptStatKey);
-      if (currentTargetKey !== null && currentTargetKey === cached.resolvedStatKey && nodeOk) {
-        return planFromResolvedTarget(cached.resolved, cached.nodeScript, args);
+      if (cached.resolved === null) {
+        if (nowMs - cached.cachedAtMs < CLI_SPAWN_NEGATIVE_CACHE_TTL_MS) {
+          return planFromResolvedTarget(command, null, args);
+        }
+        cliSpawnCache.delete(cacheKey);
+      } else if (nowMs - cached.validatedAtMs < CLI_SPAWN_STAT_REVALIDATE_INTERVAL_MS) {
+        return planFromResolvedTarget(cached.resolved, cached.directShim, args);
+      } else {
+        const currentTargetKey = readFileStatKey(cached.resolved);
+        const directOk =
+          cached.directShim === null ||
+          (cached.executableStatKey !== null &&
+            readFileStatKey(cached.directShim.executable) === cached.executableStatKey &&
+            (cached.directShim.scriptPath === null ||
+              (cached.scriptStatKey !== null &&
+                readFileStatKey(cached.directShim.scriptPath) === cached.scriptStatKey)));
+        if (currentTargetKey !== null && currentTargetKey === cached.resolvedStatKey && directOk) {
+          cached.validatedAtMs = nowMs;
+          return planFromResolvedTarget(cached.resolved, cached.directShim, args);
+        }
+        cliSpawnCache.delete(cacheKey);
       }
-      cliSpawnCache.delete(cacheKey);
     }
   }
 
@@ -258,44 +340,62 @@ export function planCliSpawn(
           targetCommand,
         )
       : resolveCommandPath(targetCommand, { platform, env: pathEnv });
-  // A command named with its extension means exactly that file, whatever PATHEXT lists.
+  // A command named with an executable extension means exactly that file,
+  // whatever PATHEXT lists; leave dots in extensionless binary names (e.g.
+  // `claude-2.1`) alone so PATHEXT probing still applies.
   const extension = WindowsPath.extname(command);
-  const resolved = extension
+  const resolved = isKnownWindowsExecutableExtension(extension, env)
     ? resolveSingle(command, { ...env, PATHEXT: extension })
     : resolveSingle(command, env);
   const target = resolved ?? command;
+  if (resolved === null) {
+    if (cacheKey !== null) {
+      if (cliSpawnCache.size >= CLI_SPAWN_CACHE_MAX_ENTRIES) cliSpawnCache.clear();
+      cliSpawnCache.set(cacheKey, {
+        resolved: null,
+        resolvedStatKey: null,
+        directShim: null,
+        executableStatKey: null,
+        scriptStatKey: null,
+        cachedAtMs: nowMs,
+        validatedAtMs: nowMs,
+      });
+    }
+    return planFromResolvedTarget(target, null, args);
+  }
   if (!WINDOWS_BATCH_EXTENSIONS.has(WindowsPath.extname(target).toLowerCase())) {
-    if (cacheKey !== null && resolved !== null) {
+    if (cacheKey !== null) {
       const resolvedStatKey = readFileStatKey(resolved);
       if (resolvedStatKey !== null) {
         if (cliSpawnCache.size >= CLI_SPAWN_CACHE_MAX_ENTRIES) cliSpawnCache.clear();
         cliSpawnCache.set(cacheKey, {
           resolved,
           resolvedStatKey,
-          nodeScript: null,
-          nodeStatKey: null,
+          directShim: null,
+          executableStatKey: null,
           scriptStatKey: null,
+          cachedAtMs: nowMs,
+          validatedAtMs: nowMs,
         });
       }
     }
     return { command: target, args, options: {} };
   }
-  const nodeScript =
-    resolved === null
-      ? null
-      : readNpmNodeShim(resolved, (cmd) => resolveSingle(cmd, env), fileSystem);
-  if (cacheKey !== null && resolved !== null) {
+  const directShim = readDirectShimLaunch(resolved, (cmd) => resolveSingle(cmd, env), fileSystem);
+  if (cacheKey !== null) {
     const resolvedStatKey = readFileStatKey(resolved);
     if (resolvedStatKey !== null) {
       if (cliSpawnCache.size >= CLI_SPAWN_CACHE_MAX_ENTRIES) cliSpawnCache.clear();
       cliSpawnCache.set(cacheKey, {
         resolved,
         resolvedStatKey,
-        nodeScript,
-        nodeStatKey: nodeScript ? readFileStatKey(nodeScript.node) : null,
-        scriptStatKey: nodeScript ? readFileStatKey(nodeScript.args.at(-1) ?? "") : null,
+        directShim,
+        executableStatKey: directShim ? readFileStatKey(directShim.executable) : null,
+        scriptStatKey: directShim?.scriptPath ? readFileStatKey(directShim.scriptPath) : null,
+        cachedAtMs: nowMs,
+        validatedAtMs: nowMs,
       });
     }
   }
-  return planFromResolvedTarget(target, nodeScript, args);
+  return planFromResolvedTarget(target, directShim, args);
 }

@@ -1236,7 +1236,10 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
 
       const startedProcesses: Array<ReadonlyArray<string>> = [];
       const { manager } = yield* makeManager({ startedProcesses });
-      const gitProcesses = () => startedProcesses.filter(([executable]) => executable === "git");
+      const gitProcesses = () =>
+        startedProcesses.filter(
+          ([executable]) => executable === "git" || /[\\/]git(?:\.exe)?$/iu.test(executable ?? ""),
+        );
       // The first remote read may fetch the upstream; measure the reads after it.
       yield* manager.remoteStatus({ cwd: repoDir });
 

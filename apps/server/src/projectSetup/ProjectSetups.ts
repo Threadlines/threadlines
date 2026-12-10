@@ -48,6 +48,7 @@ import { ServerEnvironment } from "../environment/Services/ServerEnvironment.ts"
 import { receivedPathRefusal, writeReceivedFile } from "../fs/receivedFiles.ts";
 import { OrchestrationEngineService } from "../orchestration/Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
+import { areFilesystemPathsEqual } from "@threadlines/shared/path";
 import { expandHomePath } from "../pathExpansion.ts";
 import { ProcessRunner } from "../processRunner.ts";
 import { ProjectContext } from "../projectContext/ProjectContext.ts";
@@ -408,7 +409,16 @@ export const makeProjectSetups = Effect.gen(function* () {
       const child = yield* spawner.spawn(
         ChildProcess.make(
           "git",
-          ["clone", "--progress", "--origin", "origin", "--", url, copy],
+          [
+            ...(process.platform === "win32" ? ["-c", "core.longpaths=true"] : []),
+            "clone",
+            "--progress",
+            "--origin",
+            "origin",
+            "--",
+            url,
+            copy,
+          ],
           hideWindowsConsole({
             cwd: staging,
             env,
@@ -617,7 +627,24 @@ export const makeProjectSetups = Effect.gen(function* () {
       try: async () => {
         const existing = await NodeFs.lstat(row.destinationPath).catch(() => null);
         // An empty folder there is replaced; anything else stops the move (a race since Start).
-        if (existing !== null) await NodeFs.rmdir(row.destinationPath);
+        // Retry briefly on Windows where Explorer/Defender may transiently hold the folder handle.
+        if (existing !== null) {
+          for (let attempt = 0; ; attempt += 1) {
+            try {
+              await NodeFs.rmdir(row.destinationPath);
+              break;
+            } catch (error) {
+              const code = (error as NodeJS.ErrnoException | null)?.code;
+              const retryable =
+                process.platform === "win32" &&
+                (code === "EPERM" || code === "EACCES" || code === "EBUSY");
+              if (!retryable || attempt >= 10) {
+                throw error;
+              }
+              await new Promise((resolve) => setTimeout(resolve, 50));
+            }
+          }
+        }
         const sourcePath = copyPathOf(row.stagingPath!);
         // On Windows, Defender or Search Indexer can briefly hold a handle on
         // a freshly cloned directory right after git exits, causing transient
@@ -670,7 +697,13 @@ export const makeProjectSetups = Effect.gen(function* () {
           yield* setStage(row, "submodules");
           const submodules = yield* git(
             staging,
-            ["submodule", "update", "--init", "--recursive"],
+            [
+              ...(process.platform === "win32" ? ["-c", "core.longpaths=true"] : []),
+              "submodule",
+              "update",
+              "--init",
+              "--recursive",
+            ],
             "10 minutes",
           );
           if (!submodules.ok) yield* addWarning(row, "Its submodules couldn't be fetched.");
@@ -795,7 +828,7 @@ export const makeProjectSetups = Effect.gen(function* () {
           const busy = rows.find(
             (other) =>
               !FINISHED.has(other.stage) &&
-              (other.destinationPath === destination ||
+              (areFilesystemPathsEqual(other.destinationPath, destination) ||
                 other.request.repositoryKey === input.repositoryKey),
           );
           if (busy !== undefined) {

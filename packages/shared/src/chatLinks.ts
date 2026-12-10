@@ -82,9 +82,9 @@ export function inferHomeFromCwd(cwd: string): string | undefined {
     return `/home/${posixHome[1]}`;
   }
 
-  const windowsUser = cwd.match(/^([A-Za-z]:\\Users\\[^\\]+)/);
+  const windowsUser = cwd.match(/^([A-Za-z]:[\\/]Users[\\/][^\\/]+)/);
   if (windowsUser?.[1]) {
-    return windowsUser[1];
+    return windowsUser[1].replaceAll("/", "\\");
   }
 
   return undefined;
@@ -123,7 +123,7 @@ export function resolvePathLinkTarget(rawPath: string, cwd: string): string {
   const { path, line, column } = splitPathAndPosition(rawPath);
 
   let resolvedPath = path;
-  if (path.startsWith("~/")) {
+  if (path.startsWith("~/") || path.startsWith("~\\")) {
     const home = inferHomeFromCwd(cwd);
     if (home) {
       const separator: "/" | "\\" = isWindowsPathStyle(home) ? "\\" : "/";
@@ -141,8 +141,8 @@ export function resolvePathLinkTarget(rawPath: string, cwd: string): string {
 const WINDOWS_DRIVE_PATH_PATTERN = /^[A-Za-z]:[\\/]/;
 const WINDOWS_UNC_PATH_PATTERN = /^\\\\/;
 const EXTERNAL_SCHEME_PATTERN = /^([A-Za-z][A-Za-z0-9+.-]*):(.*)$/;
-const RELATIVE_PATH_PREFIX_PATTERN = /^(~\/|\.{1,2}\/)/;
-const RELATIVE_FILE_PATH_PATTERN = /^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)+(?::\d+){0,2}$/;
+const RELATIVE_PATH_PREFIX_PATTERN = /^(~[\\/]|\.{1,2}[\\/])/;
+const RELATIVE_FILE_PATH_PATTERN = /^[A-Za-z0-9._-]+(?:[\\/][A-Za-z0-9._-]+)+(?::\d+){0,2}$/;
 const RELATIVE_FILE_NAME_PATTERN = /^[A-Za-z0-9._-]+\.[A-Za-z0-9_-]+(?::\d+){0,2}$/;
 const POSITION_SUFFIX_PATTERN = /:\d+(?::\d+)?$/;
 const POSITION_ONLY_PATTERN = /^\d+(?::\d+)?$/;
@@ -508,7 +508,7 @@ export function resolveMarkdownFileLinkTarget(
  * (`v0.1.0` and package names like `effect/Schema` deliberately do not match.)
  */
 const CHAT_FILE_REFERENCE_PATTERN =
-  /^(?<path>[\w.@~-]+(?:\/[\w.@~-]+)*\.[A-Za-z][A-Za-z0-9]{0,7})(?::(?<line>\d+)(?::\d+)?)?$/;
+  /^(?<path>[\w.@~-]+(?:[\\/][\w.@~-]+)*\.[A-Za-z][A-Za-z0-9]{0,7})(?::(?<line>\d+)(?::\d+)?)?$/;
 
 /** Bare dotted identifiers (`telemetry.step`, `tool.started`) are common in
  * technical prose and look exactly like extensionless file names to a regex.
@@ -593,7 +593,7 @@ export function parseChatFileReference(
   }
   const path = match.groups.path;
   const extension = path.slice(path.lastIndexOf(".") + 1).toLowerCase();
-  if (!path.includes("/") && !CHAT_BARE_FILE_EXTENSIONS.has(extension)) {
+  if (!path.includes("/") && !path.includes("\\") && !CHAT_BARE_FILE_EXTENSIONS.has(extension)) {
     return null;
   }
   const line = match.groups.line ? Number.parseInt(match.groups.line, 10) : undefined;

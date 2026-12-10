@@ -1,4 +1,5 @@
 import { hideWindowsConsole } from "@threadlines/shared/childProcess";
+import { resolveWindowsSystemExecutable } from "@threadlines/shared/shell";
 import { makeDrainableWorker } from "@threadlines/shared/DrainableWorker";
 import * as Cause from "effect/Cause";
 import * as Duration from "effect/Duration";
@@ -108,9 +109,14 @@ const WINDOWS_POWER_REQUEST_SCRIPT = [
 
 export const makeWindowsSleepAssertionHolder = makeChildProcessSleepAssertionHolder(
   ChildProcess.make(
-    "powershell.exe",
-    ["-NoProfile", "-NonInteractive", "-Command", WINDOWS_POWER_REQUEST_SCRIPT],
-    hideWindowsConsole({}),
+    resolveWindowsSystemExecutable("WindowsPowerShell\\v1.0\\powershell.exe"),
+    ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", WINDOWS_POWER_REQUEST_SCRIPT],
+    hideWindowsConsole({
+      stdin: "ignore",
+      stdout: "ignore",
+      stderr: "ignore",
+      forceKillAfter: "2 seconds",
+    }),
   ),
 );
 

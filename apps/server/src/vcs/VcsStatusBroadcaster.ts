@@ -114,8 +114,13 @@ const classifyGitDirEvent = (kind: GitDirWatchRootKind, fileName: string): GitDi
   switch (kind) {
     case "gitDir":
       // FETCH_HEAD is rewritten by our own staleness-gated background fetches,
-      // and scratch indexes are our own checkpoint and preview bookkeeping.
-      if (fileName === "FETCH_HEAD" || isScratchIndexFileName(fileName)) {
+      // and scratch indexes / origin / snapshot metadata are our own bookkeeping.
+      if (
+        fileName === "FETCH_HEAD" ||
+        fileName === "threadlines-origin.json" ||
+        fileName === "threadlines-snapshots-meta.json" ||
+        isScratchIndexFileName(fileName)
+      ) {
         return null;
       }
       return INDEX_ENTRY_PATTERN.test(fileName) ? "local" : "full";
@@ -441,10 +446,10 @@ export const layer = Layer.effect(
       "VcsStatusBroadcaster.getStatus",
     )(function* (input) {
       const cwd = yield* withFileSystem(normalizeCwd(input.cwd));
-      const [local, remote] = yield* Effect.all([
-        getOrLoadLocalStatus(cwd),
-        getOrLoadRemoteStatus(cwd),
-      ]);
+      const [local, remote] = yield* Effect.all(
+        [getOrLoadLocalStatus(cwd), getOrLoadRemoteStatus(cwd)],
+        { concurrency: "unbounded" },
+      );
       return mergeGitStatusParts(local, remote);
     });
 
@@ -482,10 +487,10 @@ export const layer = Layer.effect(
       "VcsStatusBroadcaster.refreshStatus",
     )(function* (rawCwd) {
       const cwd = yield* withFileSystem(normalizeCwd(rawCwd));
-      const [local, remote] = yield* Effect.all([
-        refreshLocalStatus(cwd),
-        refreshRemoteStatus(cwd, { forceRefresh: true }),
-      ]);
+      const [local, remote] = yield* Effect.all(
+        [refreshLocalStatus(cwd), refreshRemoteStatus(cwd, { forceRefresh: true })],
+        { concurrency: "unbounded" },
+      );
       return mergeGitStatusParts(local, remote.value);
     });
 
@@ -566,10 +571,12 @@ export const layer = Layer.effect(
         const seen = new Set<string>();
         const roots: GitDirWatchRoot[] = [];
         for (const candidate of candidates) {
-          if (seen.has(candidate.path)) {
+          const dedupeKey =
+            process.platform === "win32" ? candidate.path.toLowerCase() : candidate.path;
+          if (seen.has(dedupeKey)) {
             continue;
           }
-          seen.add(candidate.path);
+          seen.add(dedupeKey);
           if (yield* directoryExists(candidate.path)) {
             roots.push(candidate);
           }
@@ -598,6 +605,10 @@ export const layer = Layer.effect(
                 fs.watch(root.path).pipe(
                   Stream.map((event) => classifyGitDirEvent(root.kind, path.basename(event.path))),
                   Stream.filter((change): change is GitDirChange => change !== null),
+                  // On Windows, a transient EPERM on one optional subdirectory
+                  // (e.g., refs/remotes/origin deleted during prune) should not
+                  // tear down the healthy watchers on gitDir/logs/commonRoot.
+                  Stream.catch(() => Stream.empty),
                 ),
               )
               .reduce((merged, stream) => Stream.merge(merged, stream))

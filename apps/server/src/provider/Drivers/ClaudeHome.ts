@@ -5,7 +5,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
-import { resolveCommandOutsideWorkingFolder } from "@threadlines/shared/shell";
+import { resolveCommandOutsideWorkingFolder, resolveCommandPath } from "@threadlines/shared/shell";
 
 import { expandHomePath } from "../../pathExpansion.ts";
 import { resolveLinkedWorktreeMainCheckout } from "../../vcs/CheckoutPresence.ts";
@@ -19,7 +19,11 @@ import { deleteEnvVars, readEnvVar, setEnvVar } from "../ProviderInstanceEnviron
  * when only such an entry could hold it.
  */
 export function claudeSdkExecutable(binaryPath: string, environment: NodeJS.ProcessEnv): string {
-  const executable = resolveCommandOutsideWorkingFolder(binaryPath, environment);
+  const executable =
+    resolveCommandOutsideWorkingFolder(binaryPath, environment) ??
+    (process.platform === "win32"
+      ? resolveCommandPath(binaryPath, { platform: "win32", env: environment })
+      : null);
   if (executable === null) {
     throw new Error(
       `${binaryPath} was found only through a relative PATH entry, which means the project folder.`,

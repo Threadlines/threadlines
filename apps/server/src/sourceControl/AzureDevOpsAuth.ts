@@ -482,7 +482,11 @@ export const make = Effect.fn("makeAzureDevOpsAuth")(function* (
         }),
       ),
     );
-    yield* Effect.addFinalizer(() => child.kill().pipe(Effect.ignore));
+    yield* Effect.addFinalizer(() =>
+      child
+        .kill({ forceKillAfter: "5 seconds" })
+        .pipe(Effect.timeoutOption("7 seconds"), Effect.ignore),
+    );
 
     let stdout = "";
     let stderr = "";
@@ -655,7 +659,11 @@ export const make = Effect.fn("makeAzureDevOpsAuth")(function* (
           }),
         ),
       );
-      yield* Effect.addFinalizer(() => child.kill().pipe(Effect.ignore));
+      yield* Effect.addFinalizer(() =>
+        child
+          .kill({ forceKillAfter: "5 seconds" })
+          .pipe(Effect.timeoutOption("7 seconds"), Effect.ignore),
+      );
 
       const watch = <E>(stream: Stream.Stream<Uint8Array, E>) =>
         Stream.runForEach(Stream.decodeText(stream), inspectOutput);

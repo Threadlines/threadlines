@@ -21,6 +21,7 @@ import {
   VcsRepositoryDetectionError,
   VcsUnsupportedOperationError,
 } from "@threadlines/contracts";
+import { writeFileStringAtomically } from "../atomicWrite.ts";
 import { mergeRegionEditsIntoCurrent, parseUnifiedDiffRegions } from "./LineRegionMerge.ts";
 import {
   isPathStrictlyWithin,
@@ -44,7 +45,9 @@ import * as VcsProcess from "./VcsProcess.ts";
 
 const WORKSPACE_FILES_MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
 const GIT_CHECK_IGNORE_MAX_STDIN_BYTES = 256 * 1024;
-const GIT_PATH_ARGS_MAX_BYTES = 256 * 1024;
+// Windows caps CreateProcessW command lines at 32,767 characters; stay well
+// under that ceiling (accounting for `root-file:"..."` wrapper overhead).
+const GIT_PATH_ARGS_MAX_BYTES = process.platform === "win32" ? 16 * 1024 : 256 * 1024;
 const CHECKPOINT_DIFF_MAX_OUTPUT_BYTES = 10_000_000;
 const CHECKPOINT_DIFF_PATHSPEC_MAX_BYTES = 16 * 1024;
 const CHECKPOINT_ENTRIES_MAX_OUTPUT_BYTES = 16_000_000;
@@ -357,6 +360,8 @@ export const makeVcsDriverShape = Effect.fn("makeJjVcsDriverShape")(function* ()
     const gitEnv: NodeJS.ProcessEnv = {
       LC_ALL: "C",
       LANGUAGE: "C",
+      GIT_OPTIONAL_LOCKS: "0",
+      GIT_TERMINAL_PROMPT: "0",
       ...options?.env,
       GIT_DIR: layout.realBackingGitDir,
       ...(options?.includeWorkTree === true ? { GIT_WORK_TREE: layout.realWorkspaceRoot } : {}),
@@ -784,15 +789,19 @@ export const makeVcsDriverShape = Effect.fn("makeJjVcsDriverShape")(function* ()
             },
           );
           if (jjTracked.exitCode === 0 && !jjTracked.stdoutTruncated) {
-            const existingTracked = jjTracked.stdout
+            const candidateTracked = jjTracked.stdout
               .split(/\r?\n/u)
               .map((line) => line.replaceAll("\\", "/"))
-              .filter(
-                (line) =>
-                  line.length > 0 &&
-                  !isProtectedMetadataPath(line) &&
-                  NodeFS.existsSync(NodePath.join(layout.realWorkspaceRoot, line)),
-              );
+              .filter((line) => line.length > 0 && !isProtectedMetadataPath(line));
+            const existingFlags = yield* Effect.forEach(
+              candidateTracked,
+              (line) =>
+                fileSystem
+                  .exists(NodePath.join(layout.realWorkspaceRoot, line))
+                  .pipe(Effect.orElseSucceed(() => false)),
+              { concurrency: 32 },
+            );
+            const existingTracked = candidateTracked.filter((_, index) => existingFlags[index]);
             for (const chunk of chunkPathsByByteBudget(existingTracked, GIT_PATH_ARGS_MAX_BYTES)) {
               yield* backingGitCommand(
                 operation,
@@ -1335,8 +1344,10 @@ export const makeVcsDriverShape = Effect.fn("makeJjVcsDriverShape")(function* ()
         } catch {
           return false;
         }
-        const endsWithNewline = content.endsWith("\n");
-        let currentLines = content.split("\n");
+        const useCrlf = content.includes("\r\n");
+        const normalizedContent = useCrlf ? content.replaceAll("\r\n", "\n") : content;
+        const endsWithNewline = normalizedContent.endsWith("\n");
+        let currentLines = normalizedContent.split("\n");
         if (endsWithNewline) {
           currentLines.pop();
         }
@@ -1421,9 +1432,12 @@ export const makeVcsDriverShape = Effect.fn("makeJjVcsDriverShape")(function* ()
           return true;
         }
 
+        const eol = useCrlf ? "\r\n" : "\n";
         const nextContent =
-          currentLines.length === 0 ? "" : currentLines.join("\n") + (endsWithNewline ? "\n" : "");
-        yield* fileSystem.writeFileString(absolutePath, nextContent).pipe(
+          currentLines.length === 0 ? "" : currentLines.join(eol) + (endsWithNewline ? eol : "");
+        yield* writeFileStringAtomically({ filePath: absolutePath, contents: nextContent }).pipe(
+          Effect.provideService(FileSystem.FileSystem, fileSystem),
+          Effect.provideService(Path.Path, path),
           Effect.mapError(
             (error) =>
               new VcsProcessExitError({

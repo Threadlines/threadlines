@@ -307,10 +307,8 @@ const installWindowsEnvironment = Effect.fn("desktop.shellEnvironment.installWin
       : config.env;
 
     // Skip the expensive full-$PROFILE PowerShell launch whenever Node is
-    // already resolvable and fnm isn't installed to manage it via profile.
-    const needsProfileProbe =
-      !commandAvailable("node", { platform: "win32", env: baselineEnv }) ||
-      commandAvailable("fnm", { platform: "win32", env: baselineEnv });
+    // already resolvable (matching `resolveWindowsEnvironment` in shared/shell).
+    const needsProfileProbe = !commandAvailable("node", { platform: "win32", env: baselineEnv });
 
     const profile: EnvironmentPatch = needsProfileProbe
       ? yield* readWindowsEnvironment(

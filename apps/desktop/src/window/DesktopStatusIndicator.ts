@@ -709,7 +709,10 @@ const make = Effect.gen(function* () {
         : input.status === "completed"
           ? normalizeCompletedThreadCount(input)
           : 0;
-    const taskbarKey = `${input.status}\0${count}\0${description}`;
+    // Exclude changing description text from the taskbar COM diff key: the
+    // overlay icon and progress state only depend on status + count, so
+    // skipping redundant COM calls to explorer.exe avoids unnecessary UI stalls.
+    const taskbarKey = `${input.status}\0${count}`;
     const shouldFlash = input.status === "completed" && workJustFinished && !window.isFocused();
     if (!shouldFlash && windowsAppliedTaskbarKey.get(window) === taskbarKey) {
       return;

@@ -17,6 +17,7 @@ import {
   type VcsStatusResult,
 } from "@threadlines/contracts";
 import { applyGitStatusStreamEvent } from "@threadlines/shared/git";
+import { normalizeFilesystemPathForComparison } from "@threadlines/shared/path";
 import * as Cause from "effect/Cause";
 import { Atom } from "effect/reactivity";
 import { useEffect, useMemo } from "react";
@@ -211,7 +212,7 @@ function getGitStatusTargetKey(target: GitStatusTarget): string | null {
     return null;
   }
 
-  return `${target.environmentId}:${target.cwd}`;
+  return `${target.environmentId}:${normalizeFilesystemPathForComparison(target.cwd)}`;
 }
 
 function readResolvedGitStatusClient(target: GitStatusTarget): ResolvedGitStatusClient | null {

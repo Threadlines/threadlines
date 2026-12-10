@@ -10,6 +10,7 @@ function readGitOutput(args: ReadonlyArray<string>, cwd?: string): string | unde
     const output = execFileSync("git", args, {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
+      windowsHide: true,
       ...(cwd ? { cwd } : {}),
     }).trim();
     return output.length > 0 ? output : undefined;

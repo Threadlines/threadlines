@@ -582,25 +582,36 @@ const makeKeybindings = Effect.gen(function* () {
 
     const revalidateAndEmitSafely = revalidateAndEmit.pipe(Effect.ignoreCause({ log: true }));
 
+    const samePath = (left: string, right: string): boolean =>
+      process.platform === "win32" ? left.toLowerCase() === right.toLowerCase() : left === right;
+
     // Debounce watch events so the file is fully written before we read it.
     // Editors emit multiple events per save (truncate, write, rename) and
     // `fs.watch` can fire before the content has been flushed to disk.
-    const debouncedKeybindingsEvents = fs.watch(keybindingsConfigDir).pipe(
-      Stream.filter((event) => {
-        return (
-          event.path === keybindingsConfigFile ||
-          event.path === keybindingsConfigPath ||
-          path.resolve(keybindingsConfigDir, event.path) === keybindingsConfigPathResolved
+    const watchLoop = Effect.gen(function* () {
+      while (true) {
+        const debouncedKeybindingsEvents = fs.watch(keybindingsConfigDir).pipe(
+          Stream.filter((event) => {
+            return (
+              samePath(event.path, keybindingsConfigFile) ||
+              samePath(event.path, keybindingsConfigPath) ||
+              samePath(
+                path.resolve(keybindingsConfigDir, event.path),
+                keybindingsConfigPathResolved,
+              )
+            );
+          }),
+          Stream.debounce(Duration.millis(100)),
         );
-      }),
-      Stream.debounce(Duration.millis(100)),
-    );
+        yield* Stream.runForEach(debouncedKeybindingsEvents, () => revalidateAndEmitSafely).pipe(
+          Effect.ignoreCause({ log: true }),
+        );
+        // Transient Windows EPERM on stateDir restarts the watcher cleanly.
+        yield* Effect.sleep(Duration.seconds(1));
+      }
+    });
 
-    yield* Stream.runForEach(debouncedKeybindingsEvents, () => revalidateAndEmitSafely).pipe(
-      Effect.ignoreCause({ log: true }),
-      Effect.forkIn(watcherScope),
-      Effect.asVoid,
-    );
+    yield* watchLoop.pipe(Effect.forkIn(watcherScope), Effect.asVoid);
   });
 
   const start = Effect.gen(function* () {

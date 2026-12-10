@@ -13,6 +13,38 @@ import { withUsualCommandLookup } from "@threadlines/shared/windowsCommandLookup
  * the batch launcher it runs. Null when the command would only be found in
  * the working folder (resolveCommandOutsideWorkingFolder).
  */
+type ChildEnvMap = NonNullable<ChildProcess.CommandOptions["env"]>;
+type ChildEnvValue = ChildEnvMap[string];
+
+function mergeProcessEnv(
+  base: NodeJS.ProcessEnv,
+  overrides: ChildProcess.CommandOptions["env"],
+  platform: NodeJS.Platform,
+): Record<string, ChildEnvValue> {
+  if (!overrides) return { ...base };
+  if (platform !== "win32") return { ...base, ...overrides };
+  const merged: Record<string, ChildEnvValue> = { ...base };
+  const existingKeysByUpper = new Map<string, string>();
+  for (const key of Object.keys(merged)) {
+    existingKeysByUpper.set(key.toUpperCase(), key);
+  }
+  for (const [key, value] of Object.entries(overrides)) {
+    const upper = key.toUpperCase();
+    const existingKey = existingKeysByUpper.get(upper);
+    if (existingKey !== undefined && existingKey !== key) {
+      delete merged[existingKey];
+    }
+    if (value === undefined) {
+      delete merged[key];
+      existingKeysByUpper.delete(upper);
+    } else {
+      merged[key] = value;
+      existingKeysByUpper.set(upper, key);
+    }
+  }
+  return merged;
+}
+
 export function withChildEnvironment(
   command: ChildProcess.Command,
   platform: NodeJS.Platform = process.platform,
@@ -27,18 +59,23 @@ export function withChildEnvironment(
   }
   const options = command.options;
   if (options.shell) return command;
-  const env = options.extendEnv ? { ...process.env, ...options.env } : (options.env ?? process.env);
+  const env = options.extendEnv
+    ? mergeProcessEnv(process.env, options.env, platform)
+    : (options.env ?? process.env);
   const childEnv = withUsualCommandLookup(env);
-  // A variable given as a secret (Redacted) is never one the lookup reads.
-  const lookupEnv = Object.fromEntries(
-    Object.entries(childEnv).filter((entry): entry is [string, string | undefined] => {
-      const value = entry[1];
-      return value === undefined || typeof value === "string";
-    }),
-  );
-  const program = resolveCommandOutsideWorkingFolder(command.command, lookupEnv, platform);
-  if (program === null) return null;
-  if (childEnv === env && program === command.command) return command;
+  let program: string | null = command.command;
+  if (platform === "win32" && !command.command.includes("\\") && !command.command.includes("/")) {
+    // A variable given as a secret (Redacted) is never one the lookup reads.
+    const lookupEnv = Object.fromEntries(
+      Object.entries(childEnv).filter((entry): entry is [string, string | undefined] => {
+        const value = entry[1];
+        return value === undefined || typeof value === "string";
+      }),
+    );
+    program = resolveCommandOutsideWorkingFolder(command.command, lookupEnv, platform);
+    if (program === null) return null;
+  }
+  if (childEnv === env && !options.extendEnv && program === command.command) return command;
   return ChildProcess.make(program, command.args, { ...options, env: childEnv, extendEnv: false });
 }
 

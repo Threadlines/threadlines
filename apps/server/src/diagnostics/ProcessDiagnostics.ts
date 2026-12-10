@@ -17,6 +17,8 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { hideWindowsConsole } from "@threadlines/shared/childProcess";
+import { resolveWindowsSystemExecutable } from "@threadlines/shared/shell";
+import { isWindowsNetstatListeningRow } from "../preview/parseListeningPorts.ts";
 import { normalizeTerminalActivityCommand } from "@threadlines/shared/terminalCommandTracker";
 
 import { collectUint8StreamText } from "../stream/collectUint8StreamText.ts";
@@ -351,9 +353,12 @@ export function parseWindowsNetstatListeningPortRows(
     const parts = line.trim().split(/\s+/);
     if (parts.length < 5 || parts[0]?.toUpperCase() !== "TCP") continue;
     const localAddress = parts[1];
-    const state = parts[3];
+    const foreignAddress = parts[2] ?? "";
+    const state = parts[3] ?? "";
     const pidText = parts[4];
-    if (!localAddress || state?.toUpperCase() !== "LISTENING" || !pidText) continue;
+    if (!localAddress || !isWindowsNetstatListeningRow(foreignAddress, state) || !pidText) {
+      continue;
+    }
     const portMatch = /:(\d+)$/.exec(localAddress);
     const port = portMatch?.[1] ? parsePositiveInt(portMatch[1]) : null;
     const pid = parsePositiveInt(pidText);
@@ -729,8 +734,9 @@ function readWindowsListeningPortRows(
   const safePorts = uniquePositivePorts(ports);
   if (safePorts.length === 0 && options?.all !== true) return Effect.succeed([]);
   const readPowerShellRows = runProcess({
-    command: "powershell.exe",
+    command: resolveWindowsSystemExecutable("WindowsPowerShell\\v1.0\\powershell.exe"),
     args: [
+      "-NoLogo",
       "-NoProfile",
       "-NonInteractive",
       "-Command",
@@ -761,8 +767,9 @@ function readWindowsNetstatListeningPortRows(
   const safePorts = uniquePositivePorts(ports);
   if (safePorts.length === 0 && options?.all !== true) return Effect.succeed([]);
   return runProcess({
-    command: "netstat.exe",
-    args: ["-ano", "-p", "tcp"],
+    command: resolveWindowsSystemExecutable("netstat.exe"),
+    // Omit `-p tcp` on Windows because it excludes IPv6 (`[::1]`/`[::]`) TCP listeners.
+    args: ["-ano"],
     errorMessage: "Failed to query local listening ports with netstat.",
   }).pipe(
     Effect.flatMap((result) =>

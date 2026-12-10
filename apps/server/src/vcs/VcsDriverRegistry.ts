@@ -8,6 +8,7 @@ import * as Option from "effect/Option";
 
 import type { VcsDriverKind, VcsError, VcsRepositoryIdentity } from "@threadlines/contracts";
 import { VcsUnsupportedOperationError } from "@threadlines/contracts";
+import { normalizeFilesystemPathForComparison } from "@threadlines/shared/path";
 import { ServerSettingsService } from "../serverSettings.ts";
 import * as GitVcsDriver from "./GitVcsDriver.ts";
 import * as JjVcsDriver from "./JjVcsDriver.ts";
@@ -52,7 +53,9 @@ function detectionCacheKey(input: {
   readonly cwd: string;
   readonly requestedKind: VcsDriverKind | "auto";
 }): string {
-  return `${input.requestedKind}\0${input.cwd}`;
+  const normalizedCwd =
+    process.platform === "win32" ? normalizeFilesystemPathForComparison(input.cwd) : input.cwd;
+  return `${input.requestedKind}\0${normalizedCwd}`;
 }
 
 function parseDetectionCacheKey(key: string): {
@@ -158,7 +161,15 @@ export const make = Effect.fn("makeVcsDriverRegistry")(function* () {
     readonly cwd: string;
     readonly requestedKind: VcsDriverKind | "auto";
   }) {
-    const requestedKind = input.requestedKind;
+    // Resolve project-level vcs.json inside the cached lookup so repeated
+    // detect/resolve calls on the same cwd avoid walking parent directories on
+    // NTFS on every VCS operation.
+    const requestedKind =
+      input.requestedKind !== "auto"
+        ? input.requestedKind
+        : hasMultipleDrivers
+          ? yield* projectConfig.resolveKind(input)
+          : "git";
 
     if (requestedKind !== "auto" && requestedKind !== "unknown") {
       const driver = yield* get(requestedKind);
@@ -201,14 +212,7 @@ export const make = Effect.fn("makeVcsDriverRegistry")(function* () {
 
   const detect: VcsDriverRegistryShape["detect"] = Effect.fn("VcsDriverRegistry.detect")(
     function* (input) {
-      // Skip walking parent directories for vcs.json while Git is the only
-      // registered VCS driver; explicit requestedKind values still route normally.
-      const requestedKind =
-        input.requestedKind !== undefined && input.requestedKind !== "auto"
-          ? input.requestedKind
-          : hasMultipleDrivers
-            ? yield* projectConfig.resolveKind(input)
-            : "git";
+      const requestedKind = input.requestedKind ?? "auto";
       return yield* Cache.get(detectionCache, detectionCacheKey({ cwd: input.cwd, requestedKind }));
     },
   );

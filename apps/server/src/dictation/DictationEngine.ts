@@ -137,6 +137,7 @@ const makeDictationEngine = Effect.gen(function* () {
           env,
           serialization: "advanced",
           stdio: ["ignore", "pipe", "pipe", "ipc"],
+          windowsHide: true,
         });
         stderrTail = "";
         // Both pipes must be drained or a chatty native library blocks on a

@@ -90,12 +90,25 @@ export function defaultChromiumCandidates(
   }
 
   if (platform === "win32") {
-    const localAppData = process.env.LOCALAPPDATA ?? path.join(homeDir, "AppData", "Local");
+    const localAppData =
+      homeDir !== os.homedir()
+        ? path.join(homeDir, "AppData", "Local")
+        : (process.env.LOCALAPPDATA ?? path.join(homeDir, "AppData", "Local"));
     return [
       {
         id: "chrome",
         label: "Google Chrome",
         userDataDir: path.join(localAppData, "Google", "Chrome", "User Data"),
+      },
+      {
+        id: "chrome-beta",
+        label: "Google Chrome Beta",
+        userDataDir: path.join(localAppData, "Google", "Chrome Beta", "User Data"),
+      },
+      {
+        id: "chrome-canary",
+        label: "Google Chrome Canary",
+        userDataDir: path.join(localAppData, "Google", "Chrome SxS", "User Data"),
       },
       {
         id: "brave",
@@ -191,13 +204,16 @@ export function discoverChromiumDebugEndpoints(
       };
     } catch (err) {
       if (isErrnoCode(err, ["EPERM", "EACCES"])) {
+        const effectivePlatform = options.platform ?? process.platform;
         return {
           id: candidate.id,
           label: candidate.label,
           status: "permission_denied",
           activePortPath,
           detail:
-            "macOS blocked access to Chrome's folder. Allow Threadlines in System Settings > Privacy & Security > Files & Folders.",
+            effectivePlatform === "darwin"
+              ? "macOS blocked access to Chrome's folder. Allow Threadlines in System Settings > Privacy & Security > Files & Folders."
+              : `Access to ${candidate.label}'s profile folder was denied. Check file permissions or antivirus exclusions.`,
         };
       }
       if (isErrnoCode(err, ["ENOENT"])) {

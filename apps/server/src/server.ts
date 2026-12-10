@@ -1191,5 +1191,33 @@ export const makeServerLayer = Layer.unwrap(
   }),
 );
 
+/**
+ * On Windows, `child.kill("SIGTERM")` terminates a child immediately via
+ * `TerminateProcess`, bypassing every Effect scope finalizer (pausing active
+ * goals, saving terminal tabs & killing child trees, SQLite `PRAGMA optimize;`
+ * + WAL close, removing `server-runtime.json`). When Desktop launches the
+ * server on Windows with `THREADLINES_SHUTDOWN_ON_STDIN_EOF=1`, closing the
+ * parent's stdin pipe (either on clean stop or if Desktop crashes) resolves
+ * this effect so `Effect.scoped` runs all finalizers cleanly before exit.
+ */
+const waitForWindowsParentShutdown: Effect.Effect<void> = Effect.callback<void>((resume) => {
+  const onEnd = () => resume(Effect.void);
+  process.stdin.once("end", onEnd);
+  process.stdin.once("close", onEnd);
+  process.stdin.resume();
+  return Effect.sync(() => {
+    process.stdin.off("end", onEnd);
+    process.stdin.off("close", onEnd);
+  });
+});
+
 // Important: Only `ServerConfig` should be provided by the CLI layer!!! Don't let other requirements leak into the launch layer.
-export const runServer = Layer.launch(makeServerLayer);
+export const runServer = Effect.scoped(
+  Layer.build(makeServerLayer).pipe(
+    Effect.andThen(
+      process.platform === "win32" && process.env.THREADLINES_SHUTDOWN_ON_STDIN_EOF === "1"
+        ? waitForWindowsParentShutdown
+        : Effect.never,
+    ),
+  ),
+);

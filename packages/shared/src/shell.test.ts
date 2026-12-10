@@ -380,6 +380,25 @@ describe("resolveCommandPath", () => {
     }
   });
 
+  it("skips fallback access check when stat fails with ENOENT on Windows", () => {
+    let canAccessCalls = 0;
+    const resolved = resolveCommandPath("missing-tool", {
+      platform: "win32",
+      env: { PATH: "C:\\Tools", PATHEXT: ".EXE;.CMD" },
+      fileSystem: {
+        isFile: () => {
+          throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+        },
+        canAccess: () => {
+          canAccessCalls += 1;
+          return false;
+        },
+      },
+    });
+    expect(resolved).toBeNull();
+    expect(canAccessCalls).toBe(0);
+  });
+
   it("recognizes a launchable Windows App Execution Alias when stat is denied", () => {
     expect(
       resolveCommandPath("winget", {

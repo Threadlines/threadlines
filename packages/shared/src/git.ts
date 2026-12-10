@@ -766,14 +766,14 @@ export function classifyGitCommitHookFailure(message: string): "pre-commit" | "c
   if (
     /\bhusky\s*-\s*commit-msg\s+(?:script|hook)\s+failed\b/u.test(lower) ||
     /(?<![a-z0-9-])commit-msg\s+hook\s+(?:failed|exited|rejected)\b/u.test(lower) ||
-    /\.git\/hooks\/commit-msg\b/u.test(lower)
+    /\.git[\\/]hooks[\\/]commit-msg\b/u.test(lower)
   ) {
     return "commit-msg";
   }
   if (
     /\bhusky\s*-\s*pre-commit\s+(?:script|hook)\s+failed\b/u.test(lower) ||
     /(?<![a-z0-9-])pre-commit\s+hook\s+(?:failed|exited|rejected)\b/u.test(lower) ||
-    /\.git\/hooks\/pre-commit\b/u.test(lower) ||
+    /\.git[\\/]hooks[\\/]pre-commit\b/u.test(lower) ||
     /\blefthook\b[\s\S]*(?<![a-z0-9-])pre-commit\b/u.test(lower)
   ) {
     return "pre-commit";
