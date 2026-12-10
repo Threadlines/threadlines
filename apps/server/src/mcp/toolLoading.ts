@@ -61,6 +61,8 @@ export const isLoadedUpFront = (tool: Tool.Any): boolean =>
 export function buildOnDemandToolInstructions(input: {
   /** `mcp__<server>__` for the browser tools, when the session has them. */
   readonly browserPrefix?: string | undefined;
+  /** `mcp__<server>__` for the computer/Chrome tools, when the session has them. */
+  readonly computerPrefix?: string | undefined;
   /** `mcp__<server>__` for the room endpoint's tools, when it is attached. */
   readonly roomPrefix?: string | undefined;
   /** The room endpoint's tools this session may call. */
@@ -90,6 +92,11 @@ export function buildOnDemandToolInstructions(input: {
     ...(input.browserPrefix !== undefined
       ? [
           `- The rest of the browser panel (\`${input.browserPrefix}*\`): tabs, scrolling, key presses, hover, drag, waiting for the page, viewport size, light and dark, page status and running JavaScript.`,
+        ]
+      : []),
+    ...(input.computerPrefix !== undefined
+      ? [
+          `- The rest of real Chrome and native Mac control (\`${input.computerPrefix}*\`): clicking, typing, key presses, scrolling, dragging, selecting, screenshots, same-origin navigation, app window actions, and releasing a Chrome tab.`,
         ]
       : []),
     ...(threads.length > 0

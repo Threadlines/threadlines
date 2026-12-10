@@ -350,6 +350,8 @@ export default async function threadlines(pi: ExtensionAPI) {
   // never depend on the loopback guard endpoint.
   const GIT_GUARD_CANDIDATE =
     /\\bgit\\b[\\s\\S]*\\b(?:commit|push)\\b|\\bjj\\b[\\s\\S]*\\b(?:commit|ci|describe|desc|new|squash|split|metaedit|push|upload)\\b|\\bgh\\b[\\s\\S]*\\b(?:create|merge|edit|api)\\b|\\bglab\\b[\\s\\S]*\\b(?:create|merge|update|api)\\b|\\baz\\b[\\s\\S]*\\b(?:create|update)\\b|\\btea\\b[\\s\\S]*\\b(?:create|merge|edit)\\b/i;
+  const DEVICE_GUARD_CANDIDATE = /(?:emulator|qemu-system-|simulator|iphonesimulator)/i;
+  const hasDeviceTools = servers.some((server) => server.name === "threadlines_device");
 
   async function checkAgentGitGuard(
     command: string,
@@ -360,14 +362,18 @@ export default async function threadlines(pi: ExtensionAPI) {
       .replace(/\\\\\\r?\\n/g, "")
       .replace(/\\\\(.)/g, "$1")
       .replace(/['"]/g, "");
-    if (!gitGuardUrl || !GIT_GUARD_CANDIDATE.test(normalized)) {
+    const isGitCandidate = GIT_GUARD_CANDIDATE.test(normalized);
+    const isDeviceCandidate = hasDeviceTools && DEVICE_GUARD_CANDIDATE.test(normalized);
+    if (!gitGuardUrl || (!isGitCandidate && !isDeviceCandidate)) {
       return { allowed: true };
     }
     if (!token) {
-      return {
-        allowed: false,
-        reason: "Blocked by Agent Git rules: Threadlines could not authenticate with the local guard.",
-      };
+      return isGitCandidate
+        ? {
+            allowed: false,
+            reason: "Blocked by Agent Git rules: Threadlines could not authenticate with the local guard.",
+          }
+        : { allowed: true };
     }
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 5_000);
@@ -387,10 +393,12 @@ export default async function threadlines(pi: ExtensionAPI) {
         signal: controller.signal,
       });
       if (!response.ok) {
-        return {
-          allowed: false,
-          reason: "Blocked by Agent Git rules: Threadlines could not verify this command.",
-        };
+        return isGitCandidate
+          ? {
+              allowed: false,
+              reason: "Blocked by Agent Git rules: Threadlines could not verify this command.",
+            }
+          : { allowed: true };
       }
       const data = (await response.json()) as { allowed?: unknown; reason?: unknown };
       if (data?.allowed === true) {
@@ -404,10 +412,12 @@ export default async function threadlines(pi: ExtensionAPI) {
             : "Blocked by Agent Git rules.",
       };
     } catch {
-      return {
-        allowed: false,
-        reason: "Blocked by Agent Git rules: Threadlines could not reach the local guard.",
-      };
+      return isGitCandidate
+        ? {
+            allowed: false,
+            reason: "Blocked by Agent Git rules: Threadlines could not reach the local guard.",
+          }
+        : { allowed: true };
     } finally {
       clearTimeout(timer);
       signal?.removeEventListener("abort", onAbort);

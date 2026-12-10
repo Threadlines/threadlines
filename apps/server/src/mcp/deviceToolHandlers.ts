@@ -49,6 +49,7 @@ export function agentDeviceQuickStart(device: DeviceSummary, command: string): s
     `  ${run("snapshot -i")}  # accessibility tree with @eN refs`,
     `  ${run("press @e3 --settle")}`,
     `  ${run('fill @e5 "text" --settle')}`,
+    `  ${run('wait text "Done" 15000')}  # or wait stable; prefer over shell sleep`,
     `  ${run("alert accept")}`,
     `  ${run("settings appearance dark")}  # also text-size, permission grant <name>`,
     `  ${run("screenshot /tmp/shot.png")}  # ${device.platform === "ios" ? "iOS saves 1x points; add --pixel-density <n> (3 on most iPhones) for device resolution, " : ""}or call device_screenshot to look`,
@@ -161,6 +162,14 @@ export const deviceList = (
     } satisfies DeviceToolListResult;
   }).pipe(Effect.mapError(toolError));
 
+export function windowedEmulatorWarning(device: DeviceSummary): string {
+  const reopenHint =
+    device.name !== device.id
+      ? `call device_open with deviceId "${device.name}"`
+      : "call device_list and then device_open on its AVD id";
+  return `${device.name} (${device.id}) is already running with a separate Android Emulator desktop window (started outside Threadlines). To switch it to headless in the Device tab only, ask the user before shutting down the emulator (device_close with shutdown: true powers off the emulator and ends any other Threadlines sessions using it), then call device_close with deviceId "${device.id}" and shutdown: true, and ${reopenHint}.`;
+}
+
 export const deviceOpen = (caller: McpInvocationScope, input: DeviceToolOpenInput) =>
   Effect.gen(function* () {
     yield* requireAccess(caller);
@@ -177,6 +186,9 @@ export const deviceOpen = (caller: McpInvocationScope, input: DeviceToolOpenInpu
       device: opened.device,
       agentDevice: { command: opened.command, session: opened.agentSession },
       quickStart: agentDeviceQuickStart(opened.device, opened.command),
+      ...(opened.windowedEmulator === true
+        ? { warning: windowedEmulatorWarning(opened.device) }
+        : {}),
     } satisfies DeviceToolOpenResult;
   }).pipe(Effect.mapError(toolError));
 

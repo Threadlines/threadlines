@@ -101,6 +101,8 @@ export interface DeviceAgentOpened {
   /** Absolute path of the `agent-device` launcher for this thread and device. */
   readonly command: string;
   readonly agentSession: string;
+  /** True when an attached Android emulator is running with an external desktop window. */
+  readonly windowedEmulator?: boolean | undefined;
 }
 
 /** How long a Threadlines-booted virtual device stays up after viewers and turns stop. */
@@ -1852,7 +1854,22 @@ process.exitCode = result.error ? 1 : (result.status ?? 1);`,
               "The device was closed or agent access was turned off while it was opening. Call device_open again only if you still need it.",
           });
         }
-        return { device, session, command: command.value, agentSession };
+        const windowedEmulator =
+          device.platform === "android" &&
+          !device.physical &&
+          !session.bootedByThreadlines &&
+          host.isAndroidEmulatorWindowed !== undefined
+            ? yield* host
+                .isAndroidEmulatorWindowed({ id: device.id, name: device.name })
+                .pipe(Effect.orElseSucceed(() => false))
+            : false;
+        return {
+          device,
+          session,
+          command: command.value,
+          agentSession,
+          ...(windowedEmulator ? { windowedEmulator: true } : {}),
+        };
       }).pipe(Effect.withSpan("DeviceService.agentOpen"));
 
     const sessionsForThread: DeviceServiceShape["sessionsForThread"] = (threadId) =>

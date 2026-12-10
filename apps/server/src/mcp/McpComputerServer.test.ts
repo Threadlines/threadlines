@@ -32,6 +32,7 @@ import {
 } from "../computerUse/trustedApprovalClient.ts";
 import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
+import { AnalyticsService } from "../telemetry/Services/AnalyticsService.ts";
 import * as McpComputerServer from "./McpComputerServer.ts";
 import { MCP_COMPUTER_ROUTE_PATH } from "./McpHttpServer.ts";
 import { mcpSessionRegistry } from "./McpSessionRegistry.ts";
@@ -462,6 +463,10 @@ const withComputerTestHarness = async <A>(
     readonly settings?: Parameters<typeof ServerSettingsService.layerTest>[0];
     readonly serviceOptions?: MakeComputerControlServiceOptions;
     readonly bridgeOverrides?: Readonly<Record<string, FakeBridgeRouteOverride>>;
+    readonly onAnalyticsEvent?: (
+      event: string,
+      properties: Readonly<Record<string, unknown>> | undefined,
+    ) => void;
   },
   run: (ctx: {
     readonly mcpUrl: string;
@@ -520,10 +525,26 @@ const withComputerTestHarness = async <A>(
             makeComputerControlService(options.serviceOptions),
           ).pipe(Layer.provide(Layer.mergeAll(configLayer, settingsLayer)));
 
+          const analyticsLayer =
+            options.onAnalyticsEvent !== undefined
+              ? Layer.succeed(AnalyticsService, {
+                  record: (event, properties) =>
+                    Effect.sync(() => {
+                      options.onAnalyticsEvent?.(event, properties);
+                    }),
+                  flush: Effect.void,
+                  consent: {
+                    isEnabledSync: () => true,
+                    onDisabled: () => () => {},
+                  },
+                })
+              : Layer.empty;
+
           const appLayer = Layer.mergeAll(
             settingsLayer,
             projectionLayer,
             computerLayer,
+            analyticsLayer,
             NodeHttpServer.layer(() => NodeHttp.createServer(), { port: 0 }),
           );
           return yield* Effect.gen(function* () {
@@ -1077,6 +1098,10 @@ describe("McpComputerServer & ComputerControlService", () => {
           const grantId = String(connected.structuredContent?.grantId ?? "");
           expect(grantId).toMatch(/^cgrant_/);
           expect(connected.structuredContent?.targetId).toBe("tab-1");
+          expect(String(connected.structuredContent?.quickStart ?? "")).toContain(
+            "expectedGeneration",
+          );
+          expect(String(connected.structuredContent?.quickStart ?? "")).toContain("chrome_release");
           expect(connected.content[0]?.text).not.toContain("billing.example.com");
 
           // Agent B in the SAME room cannot use Agent A's grantId.
@@ -1274,6 +1299,9 @@ describe("McpComputerServer & ComputerControlService", () => {
             includeHidden: true,
           });
           expect(appsRes.isError).toBe(false);
+          expect(String(appsRes.structuredContent?.quickStart ?? "")).toContain(
+            "USER_TOOK_CONTROL",
+          );
           expect(
             bridge.calls.find((c) => c.route === "/v1/computer/apps")?.body.includeHidden,
           ).toBe(true);
@@ -2444,6 +2472,7 @@ describe("McpComputerServer & ComputerControlService", () => {
           const threadGrantId = String(opened.structuredContent?.grantId ?? "");
           expect(threadGrantId).toBe("cgrant_open_1");
           expect(opened.structuredContent?.documentGeneration).toBe(2);
+          expect(String(opened.structuredContent?.quickStart ?? "")).toContain("same origin only");
 
           const activeState = await Effect.runPromise(
             service.getState(DESKTOP_CLIENT, { refresh: false }),
@@ -3470,5 +3499,50 @@ describe("McpComputerServer & ComputerControlService", () => {
         }
       },
     );
+  });
+
+  it("counts computer tool schema validation errors separately from ok and runtime errors", async () => {
+    const recorded: Array<{
+      readonly event: string;
+      readonly properties: Readonly<Record<string, unknown>> | undefined;
+    }> = [];
+    await withComputerTestHarness(
+      {
+        settings: { enableComputerUse: true, enableChromeControl: true },
+        onAnalyticsEvent: (event, properties) => {
+          recorded.push({ event, properties });
+        },
+      },
+      async ({ mcpUrl }) => {
+        const cred = await Effect.runPromise(
+          mcpSessionRegistry.credentialFor({
+            sessionKey: THREAD,
+            browser: true,
+            room: false,
+            computer: true,
+          }),
+        );
+        try {
+          const ok = await callMcpTool(mcpUrl, cred.token, "computer_apps", {});
+          expect(ok.isError).toBe(false);
+
+          const bad = await callMcpTool(mcpUrl, cred.token, "computer_snapshot", {
+            bundleId: "com.apple.TextEdit",
+          });
+          expect(bad.isError).toBe(true);
+        } finally {
+          await Effect.runPromise(mcpSessionRegistry.revoke(THREAD, cred.generation));
+        }
+      },
+    );
+
+    expect(recorded).toContainEqual({
+      event: "computer.tool_calls",
+      properties: { tool: "computer_apps", outcome: "ok", count: 1 },
+    });
+    expect(recorded).toContainEqual({
+      event: "computer.tool_calls",
+      properties: { tool: "computer_snapshot", outcome: "validation_error", count: 1 },
+    });
   });
 });

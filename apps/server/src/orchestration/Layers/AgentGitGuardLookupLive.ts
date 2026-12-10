@@ -4,6 +4,7 @@
  * `OutsideWorkLookupLive`).
  */
 import type { OrchestrationThread, ThreadId, ThreadParticipantId } from "@threadlines/contracts";
+import type { AgentDeviceShellLaunchKind } from "@threadlines/shared/agentDeviceGuardrails";
 import {
   evaluateAgentGitInspection,
   hasAnyRestrictionForPolicy,
@@ -20,8 +21,13 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 
+import {
+  agentDeviceGuardLookup,
+  type AgentDeviceGuardProvider,
+} from "../../provider/agentDeviceGuardLookup.ts";
 import { agentGitGuardLookup } from "../../provider/agentGitGuardLookup.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
+import { makeDailyAnalyticsCounter } from "../../telemetry/DailyCounter.ts";
 import { ProjectionSnapshotQuery } from "../Services/ProjectionSnapshotQuery.ts";
 import { continuesPersonTurn } from "../turnOrigin.ts";
 
@@ -140,6 +146,25 @@ export const AgentGitGuardLookupLive = Layer.effectDiscard(
       pullRequests: true,
       aiTrailers: true,
     };
+
+    const deviceShellRedirectCounter = yield* makeDailyAnalyticsCounter<{
+      readonly kind: AgentDeviceShellLaunchKind;
+      readonly provider: AgentDeviceGuardProvider;
+    }>({
+      event: "device.shell_redirects",
+      keyOf: ({ kind, provider }) => `${kind}\u0000${provider}`,
+    });
+
+    yield* agentDeviceGuardLookup.provide({
+      areDeviceToolsEnabled: () =>
+        settingsService.getSettings.pipe(
+          Effect.map((settings) => settings.enableDevices && settings.agentDeviceAccess),
+          Effect.orElseSucceed(() => false),
+        ),
+      onRedirect: (event) => {
+        deviceShellRedirectCounter.increment(event);
+      },
+    });
 
     yield* agentGitGuardLookup.provide({
       resolvePolicy: (sessionKey) =>

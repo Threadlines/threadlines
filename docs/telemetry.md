@@ -71,8 +71,11 @@ Threadlines sends product and reliability events such as:
 - device simulator sessions when opened or when opening fails: platform (`ios`
   or `android`), whether a person or agent opened it, whether Threadlines
   booted it, whether it is a physical device, error kind on failure, and
-  duration in milliseconds; plus once a day, how many agent device tool calls
-  succeeded or failed, by tool;
+  duration in milliseconds; plus once a day, how many agent device and computer
+  tool calls succeeded, failed, or hit schema validation errors (by tool), and
+  how many times the device shell guard redirected a windowed emulator or
+  Simulator.app launch (by launch kind and provider, never command text or
+  paths);
 - secret requests when settled (outcome and destination kind, never key names,
   paths, or values); plus once a day, how many watched-key redactions the
   secret scrubber performed in agent output (counted per distinct watched key

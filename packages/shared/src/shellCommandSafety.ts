@@ -1608,6 +1608,7 @@ function checkCommand(
 /** Strips assignments and wrappers; says whether one of them was `sudo`-like. */
 function unwrapCommand(words: ReadonlyArray<string>): {
   name: string | null;
+  rawName: string | null;
   args: string[];
   admin: boolean;
   inline: string | null;
@@ -1617,6 +1618,7 @@ function unwrapCommand(words: ReadonlyArray<string>): {
   // A wrapper with nothing after it is the command itself: `env` alone prints
   // the environment.
   let lastWrapper: string | null = null;
+  let lastWrapperRaw: string | null = null;
   while (index < words.length) {
     const word = words[index]!;
     if (isAssignment(word)) {
@@ -1637,6 +1639,7 @@ function unwrapCommand(words: ReadonlyArray<string>): {
     if (ADMIN_WRAPPERS.has(name) || PASS_THROUGH_WRAPPERS.has(name)) {
       if (ADMIN_WRAPPERS.has(name)) admin = true;
       lastWrapper = name;
+      lastWrapperRaw = word;
       index += 1;
       while (index < words.length) {
         const option = words[index]!;
@@ -1677,9 +1680,9 @@ function unwrapCommand(words: ReadonlyArray<string>): {
       const flagIndex = args.indexOf("-c");
       if (flagIndex >= 0) inline = args[flagIndex + 1] ?? null;
     }
-    return { name, args, admin, inline };
+    return { name, rawName: word, args, admin, inline };
   }
-  return { name: lastWrapper, args: [], admin, inline: null };
+  return { name: lastWrapper, rawName: lastWrapperRaw, args: [], admin, inline: null };
 }
 
 function textMentionsFetcher(text: string, dialect: ShellDialect): boolean {
@@ -1788,6 +1791,7 @@ function analyze(text: string, dialect: ShellDialect, find: Finder, depth: numbe
 
 export interface ExtractedShellCommand {
   readonly name: string;
+  readonly rawName: string;
   readonly args: ReadonlyArray<string>;
   readonly heredocs: ReadonlyArray<ShellHeredoc>;
   readonly hereStrings: ReadonlyArray<string>;
@@ -1835,7 +1839,7 @@ function collectExtractedShellCommands(
   >();
 
   for (const command of lexed.commands) {
-    const { name, args, inline } = unwrapCommand(command.words);
+    const { name, rawName, args, inline } = unwrapCommand(command.words);
     const hereStrings = command.redirects
       .filter((redirect) => redirect.op === "<<<")
       .map((redirect) => redirect.target);
@@ -1866,6 +1870,7 @@ function collectExtractedShellCommands(
       }
       out.push({
         name,
+        rawName: rawName ?? name,
         args,
         heredocs: command.heredocs,
         hereStrings,

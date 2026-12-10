@@ -25,6 +25,8 @@ import {
   agentGitGuardRouteLayer,
 } from "../../provider/agentGitGuardRoute.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
+import { AnalyticsService } from "../../telemetry/Services/AnalyticsService.ts";
+import { outsideWorkLookup } from "../../provider/outsideWorkLookup.ts";
 import { ProjectionSnapshotQuery } from "../Services/ProjectionSnapshotQuery.ts";
 import { AgentGitGuardLookupLive } from "./AgentGitGuardLookupLive.ts";
 
@@ -554,5 +556,120 @@ describe("AgentGitGuardLookupLive", () => {
         }
       }).pipe(Effect.provide(layer)),
     );
+  });
+
+  it("enforces device shell redirects on POST /internal/agent-git-guard only when device tools are enabled", async () => {
+    let settings: ServerSettings = {
+      ...DEFAULT_SERVER_SETTINGS,
+      enableDevices: true,
+      agentDeviceAccess: true,
+    };
+    const recorded: Array<{
+      readonly event: string;
+      readonly properties: Readonly<Record<string, unknown>> | undefined;
+    }> = [];
+    const layer = Layer.mergeAll(
+      makeTestLayer({
+        getSettings: () => settings,
+        shells: new Map([[THREAD_A, makeShell({ id: THREAD_A })]]),
+      }).pipe(
+        Layer.provide(
+          Layer.succeed(AnalyticsService, {
+            record: (event, properties) =>
+              Effect.sync(() => {
+                recorded.push({ event, properties });
+              }),
+            flush: Effect.void,
+            consent: {
+              isEnabledSync: () => true,
+              onDisabled: () => () => {},
+            },
+          }),
+        ),
+      ),
+    );
+
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          let markedSession: ThreadId | null = null;
+          yield* outsideWorkLookup.provide((sessionKey) =>
+            Effect.succeed(markedSession === sessionKey),
+          );
+
+          const withDevice = yield* mcpSessionRegistry.credentialFor({
+            sessionKey: THREAD_A,
+            browser: false,
+            room: false,
+            device: true,
+            toolDirectory: "/tmp/shared-opencode-dir",
+          });
+          const siblingInSharedDir = yield* mcpSessionRegistry.credentialFor({
+            sessionKey: THREAD_B,
+            browser: false,
+            room: false,
+            device: false,
+            toolDirectory: "/tmp/shared-opencode-dir",
+          });
+          const { handler, dispose } = HttpRouter.toWebHandler(agentGitGuardRouteLayer);
+          const endpoint = agentGitGuardEndpointUrl(3773);
+          const post = (token: string, command: string) =>
+            Effect.promise(() =>
+              handler(
+                new Request(endpoint, {
+                  method: "POST",
+                  headers: {
+                    "content-type": "application/json",
+                    authorization: `Bearer ${token}`,
+                  },
+                  body: JSON.stringify({ command, dialect: "posix" }),
+                }),
+              ),
+            ).pipe(Effect.flatMap((res) => Effect.promise(() => res.json())));
+
+          try {
+            expect(yield* post(withDevice.token, "emulator -avd Pixel_9")).toMatchObject({
+              allowed: false,
+              rule: "android-emulator-windowed",
+            });
+            expect(yield* post(withDevice.token, "emulator -avd Pixel_9 -no-window")).toEqual({
+              allowed: true,
+            });
+            expect(yield* post(withDevice.token, "open -a Simulator")).toMatchObject({
+              allowed: false,
+              rule: "ios-simulator-app",
+            });
+            expect(yield* post(siblingInSharedDir.token, "emulator -avd Pixel_9")).toEqual({
+              allowed: true,
+            });
+
+            // A sibling outside-work mark in the same shared toolDirectory disables the redirect.
+            markedSession = THREAD_B;
+            expect(yield* post(withDevice.token, "emulator -avd Pixel_9")).toEqual({
+              allowed: true,
+            });
+            markedSession = null;
+
+            settings = { ...settings, agentDeviceAccess: false };
+            expect(yield* post(withDevice.token, "emulator -avd Pixel_9")).toEqual({
+              allowed: true,
+            });
+          } finally {
+            yield* Effect.promise(() => dispose());
+            yield* mcpSessionRegistry.revoke(THREAD_A, withDevice.generation);
+            yield* mcpSessionRegistry.revoke(THREAD_B, siblingInSharedDir.generation);
+          }
+        }).pipe(Effect.provide(layer)),
+      ),
+    );
+
+    expect(recorded).toContainEqual({
+      event: "device.shell_redirects",
+      properties: { kind: "android-emulator-windowed", provider: "pi", count: 1 },
+    });
+    expect(recorded).toContainEqual({
+      event: "device.shell_redirects",
+      properties: { kind: "ios-simulator-app", provider: "pi", count: 1 },
+    });
   });
 });

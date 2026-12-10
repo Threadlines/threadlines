@@ -32,6 +32,7 @@ import { AgentSecretRequests } from "../secrets/AgentSecretRequests.ts";
 import { GitVcsDriver } from "../vcs/GitVcsDriver.ts";
 import * as McpCommandsServer from "./McpCommandsServer.ts";
 import * as McpDeviceServer from "./McpDeviceServer.ts";
+import { AnalyticsService } from "../telemetry/Services/AnalyticsService.ts";
 import * as McpHttpServer from "./McpHttpServer.ts";
 import { normalizeMcpHttpResponse } from "./McpHttpServer.ts";
 import * as McpRoomServer from "./McpRoomServer.ts";
@@ -1717,6 +1718,102 @@ describe("MCP endpoints", () => {
 
     expect(statuses).toEqual({ ok: 202, wrongToken: 401, badBody: 400 });
     expect(reported).toEqual([{ token: "valid-device-token", command: "press", phase: "start" }]);
+  });
+
+  it("prepends windowed-emulator warnings to device_open text and counts schema validation errors separately", async () => {
+    const recorded: Array<{
+      readonly event: string;
+      readonly properties: Readonly<Record<string, unknown>> | undefined;
+    }> = [];
+    const results = await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const base = yield* serve(
+            McpDeviceServer.layer.pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  RoomServerStubs,
+                  Layer.succeed(AnalyticsService, {
+                    record: (event, properties) =>
+                      Effect.sync(() => {
+                        recorded.push({ event, properties });
+                      }),
+                    flush: Effect.void,
+                    consent: {
+                      isEnabledSync: () => true,
+                      onDisabled: () => () => {},
+                    },
+                  }),
+                  Layer.mock(DeviceService)({
+                    state: Effect.succeed({ enabled: true, agentAccessEnabled: true } as never),
+                    list: () =>
+                      Effect.succeed({
+                        hostStatus: "ready",
+                        devices: [
+                          {
+                            id: "emulator-5554",
+                            platform: "android",
+                            name: "fat-play-pixel10",
+                            version: "Android 17.0",
+                            booted: true,
+                            physical: false,
+                          },
+                        ],
+                      } as never),
+                    agentOpen: () =>
+                      Effect.succeed({
+                        device: {
+                          id: "emulator-5554",
+                          platform: "android",
+                          name: "fat-play-pixel10",
+                          version: "Android 17.0",
+                          booted: true,
+                          physical: false,
+                        },
+                        session: {} as never,
+                        command: "/state/device/bin/agent-device",
+                        agentSession: "tl-session",
+                        windowedEmulator: true,
+                      } as never),
+                  }),
+                ),
+              ),
+            ),
+          );
+          const credential = yield* mcpSessionRegistry.credentialFor({
+            sessionKey: THREAD,
+            browser: false,
+            room: false,
+            device: true,
+          });
+          try {
+            const url = `${base}/mcp/device`;
+            const opened = yield* Effect.promise(() =>
+              callTool(url, credential.token, "device_open", { deviceId: "emulator-5554" }),
+            );
+            const invalid = yield* Effect.promise(() =>
+              callTool(url, credential.token, "device_open", { platform: "blackberry" }),
+            );
+            return { opened, invalid };
+          } finally {
+            yield* mcpSessionRegistry.revoke(THREAD, credential.generation);
+          }
+        }),
+      ).pipe(onLoopback),
+    );
+
+    expect(results.opened.isError).toBe(false);
+    expect(results.opened.content[0]?.text).toContain("Warning: fat-play-pixel10 (emulator-5554)");
+    expect(results.opened.content[0]?.text).toContain('wait text "Done" 15000');
+    expect(results.invalid.isError).toBe(true);
+    expect(recorded).toContainEqual({
+      event: "device.tool_calls",
+      properties: { tool: "device_open", outcome: "ok", count: 1 },
+    });
+    expect(recorded).toContainEqual({
+      event: "device.tool_calls",
+      properties: { tool: "device_open", outcome: "validation_error", count: 1 },
+    });
   });
 });
 

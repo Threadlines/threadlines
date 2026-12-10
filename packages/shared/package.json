@@ -83,6 +83,10 @@
       "types": "./src/agentGitGuardrails.ts",
       "import": "./src/agentGitGuardrails.ts"
     },
+    "./agentDeviceGuardrails": {
+      "types": "./src/agentDeviceGuardrails.ts",
+      "import": "./src/agentDeviceGuardrails.ts"
+    },
     "./themeGlassLevel": {
       "types": "./src/themes/glassLevel.ts",
       "import": "./src/themes/glassLevel.ts"

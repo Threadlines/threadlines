@@ -16,6 +16,7 @@ import {
   deviceInfo,
   deviceList,
   deviceLogs,
+  deviceOpen,
   pickDevice,
   resolveDeviceToolAction,
 } from "./deviceToolHandlers.ts";
@@ -261,5 +262,84 @@ describe("resolveDeviceToolAction", () => {
       }).pipe(Effect.flip);
       expect(err.message).toContain("Invalid arguments for setLocation");
     }),
+  );
+});
+
+describe("deviceOpen", () => {
+  const caller = (threadId: ThreadId): McpInvocationScope => ({
+    threadId,
+    sessionKey: threadId,
+    participantId: null,
+    generation: 1,
+    agentId: "agent",
+    browser: true,
+    pages: true,
+    commands: true,
+    device: true,
+    computer: false,
+    roomTools: new Set(),
+  });
+
+  it.effect(
+    "includes wait guidance in quickStart and warns when attached to a windowed emulator",
+    () =>
+      Effect.gen(function* () {
+        const emu = device("emulator-5554", { name: "fat-play-pixel10", booted: true });
+        const opened = yield* deviceOpen(caller(ThreadId.make("thread-windowed")), {
+          deviceId: emu.id,
+        });
+        expect(opened.quickStart).toContain('wait text "Done" 15000');
+        expect(opened.warning).toContain("separate Android Emulator desktop window");
+        expect(opened.warning).toContain("ends any other Threadlines sessions using it");
+        expect(opened.warning).toContain('deviceId "emulator-5554"');
+        expect(opened.warning).toContain('deviceId "fat-play-pixel10"');
+      }).pipe(
+        Effect.provide(
+          Layer.mock(DeviceService)({
+            state: Effect.succeed({ enabled: true, agentAccessEnabled: true } as never),
+            list: () =>
+              Effect.succeed({
+                hostStatus: "ready",
+                devices: [device("emulator-5554", { name: "fat-play-pixel10", booted: true })],
+              } as never),
+            agentOpen: () =>
+              Effect.succeed({
+                device: device("emulator-5554", { name: "fat-play-pixel10", booted: true }),
+                session: {} as never,
+                command: "/state/device/bin/agent-device",
+                agentSession: "tl-session",
+                windowedEmulator: true,
+              }),
+          }),
+        ),
+      ),
+  );
+
+  it.effect("omits warning when the opened emulator is headless", () =>
+    Effect.gen(function* () {
+      const emu = device("emulator-5554", { name: "fat-play-pixel10", booted: true });
+      const opened = yield* deviceOpen(caller(ThreadId.make("thread-headless")), {
+        deviceId: emu.id,
+      });
+      expect(opened.warning).toBeUndefined();
+    }).pipe(
+      Effect.provide(
+        Layer.mock(DeviceService)({
+          state: Effect.succeed({ enabled: true, agentAccessEnabled: true } as never),
+          list: () =>
+            Effect.succeed({
+              hostStatus: "ready",
+              devices: [device("emulator-5554", { name: "fat-play-pixel10", booted: true })],
+            } as never),
+          agentOpen: () =>
+            Effect.succeed({
+              device: device("emulator-5554", { name: "fat-play-pixel10", booted: true }),
+              session: {} as never,
+              command: "/state/device/bin/agent-device",
+              agentSession: "tl-session",
+            }),
+        }),
+      ),
+    ),
   );
 });
