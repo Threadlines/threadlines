@@ -99,17 +99,59 @@ const OPENCODE_SCHEDULED_USAGE_REFRESH_MS = 30 * 60 * 1000;
 const CATALOG_REFRESH_DEBOUNCE = Duration.millis(250);
 const USAGE_LIMIT_READ_TIMEOUT_MS = 5_000;
 
-function earliestUsageResetMs(accountUsage: ServerProvider["accountUsage"]): number | undefined {
+export function isOpenCodeUsageRefreshDue(
+  cached:
+    | {
+        readonly checkedAtMs: number;
+        readonly earliestResetMs: number | undefined;
+        readonly hasAccountUsage: boolean;
+        readonly usageLimitsFailed: boolean;
+        readonly consecutiveUsageLimitFailures: number;
+      }
+    | undefined,
+  nowMs: number,
+): boolean {
+  if (cached === undefined) return false;
+  // Retry a transient `usage.limits` failure once on the next 5-minute tick.
+  // If no account usage was ever observed, stop waking an unused server after
+  // two consecutive failures (manual Refresh, disk change, or a chat session
+  // still retries). Accounts with active Go/Zen meters fall back to the
+  // 30-minute cadence.
+  const usageLimitsRetryDue =
+    cached.usageLimitsFailed &&
+    (cached.consecutiveUsageLimitFailures <= 1 ||
+      (cached.hasAccountUsage &&
+        nowMs - cached.checkedAtMs >= OPENCODE_SCHEDULED_USAGE_REFRESH_MS));
+  return (
+    usageLimitsRetryDue ||
+    (cached.hasAccountUsage &&
+      (nowMs - cached.checkedAtMs >= OPENCODE_SCHEDULED_USAGE_REFRESH_MS ||
+        (cached.earliestResetMs !== undefined && nowMs >= cached.earliestResetMs)))
+  );
+}
+
+export function earliestUsageResetMs(
+  accountUsage: ServerProvider["accountUsage"],
+  nowMs: number,
+): number | undefined {
   let earliest: number | undefined;
   for (const limit of accountUsage?.limits ?? []) {
     for (const window of [limit.primary, limit.secondary, ...(limit.scoped ?? [])]) {
       const resetMs = usageResetTimeMs(window?.resetsAt);
-      if (resetMs !== undefined && (earliest === undefined || resetMs < earliest)) {
+      if (
+        resetMs !== undefined &&
+        resetMs > nowMs &&
+        (earliest === undefined || resetMs < earliest)
+      ) {
         earliest = resetMs;
       }
     }
     const spendResetMs = usageResetTimeMs(limit.individualLimit?.resetsAt);
-    if (spendResetMs !== undefined && (earliest === undefined || spendResetMs < earliest)) {
+    if (
+      spendResetMs !== undefined &&
+      spendResetMs > nowMs &&
+      (earliest === undefined || spendResetMs < earliest)
+    ) {
       earliest = spendResetMs;
     }
   }
@@ -274,15 +316,25 @@ export const OpenCodeDriver: ProviderDriver<OpenCodeSettings, OpenCodeDriverEnv>
       // Set once the snapshot exists; sessions and live SSE callbacks run after that.
       let liveSnapshot: ServerProviderShape | undefined;
       let catalogRefreshPending = false;
+      let fullCheckInFlight = 0;
       const scheduleCatalogRefresh = Effect.suspend(() => {
-        cachedProbe = undefined;
-        if (catalogRefreshPending) return Effect.void;
+        // Ignore initial `provider.updated` / `model.updated` bursts triggered by
+        // our own `runFullCheck` loading the directory.
+        if (fullCheckInFlight > 0 || catalogRefreshPending) return Effect.void;
         catalogRefreshPending = true;
         return Effect.sleep(CATALOG_REFRESH_DEBOUNCE).pipe(
           Effect.andThen(
-            Effect.suspend(() => {
+            Effect.gen(function* () {
               catalogRefreshPending = false;
-              return liveSnapshot ? liveSnapshot.refresh.pipe(Effect.ignore) : Effect.void;
+              if (fullCheckInFlight > 0) return;
+              // Never wake a stopped server (or one that already closed after a
+              // probe-only status check) in response to a trailing SSE event.
+              const running = yield* manager.running;
+              if (!running) return;
+              cachedProbe = undefined;
+              if (liveSnapshot) {
+                yield* liveSnapshot.refresh.pipe(Effect.ignore);
+              }
             }),
           ),
           Effect.onInterrupt(() =>
@@ -313,13 +365,15 @@ export const OpenCodeDriver: ProviderDriver<OpenCodeSettings, OpenCodeDriverEnv>
             Effect.orElseSucceed(() => undefined),
           );
           if (fresh) {
+            consecutiveUsageLimitFailures = 0;
             if (cachedProbe) {
               cachedProbe = {
                 ...cachedProbe,
                 snapshot: { ...cachedProbe.snapshot, accountUsage: fresh },
                 checkedAtMs: nowMs,
-                earliestResetMs: earliestUsageResetMs(fresh),
+                earliestResetMs: earliestUsageResetMs(fresh, nowMs),
                 usageLimitsFailed: false,
+                consecutiveUsageLimitFailures: 0,
               };
             }
             if (liveSnapshot) {
@@ -390,8 +444,10 @@ export const OpenCodeDriver: ProviderDriver<OpenCodeSettings, OpenCodeDriverEnv>
             readonly checkedAtMs: number;
             readonly earliestResetMs: number | undefined;
             readonly usageLimitsFailed: boolean;
+            readonly consecutiveUsageLimitFailures: number;
           }
         | undefined;
+      let consecutiveUsageLimitFailures = 0;
       let lastKnownAccountUsage: ServerProvider["accountUsage"];
       const statSig = (targetPath: string) =>
         fileSystem.stat(targetPath).pipe(
@@ -461,9 +517,7 @@ export const OpenCodeDriver: ProviderDriver<OpenCodeSettings, OpenCodeDriverEnv>
       });
 
       const runFullCheck = Effect.gen(function* () {
-        const [signature, nowMs] = yield* Effect.all([probeSignature, Clock.currentTimeMillis], {
-          concurrency: "unbounded",
-        });
+        fullCheckInFlight += 1;
         let usageLimitsFailed = false;
         const draft = yield* checkOpenCodeProviderStatus({
           settings: { ...settings, binaryPath: currentBinary() },
@@ -475,13 +529,22 @@ export const OpenCodeDriver: ProviderDriver<OpenCodeSettings, OpenCodeDriverEnv>
             usageLimitsFailed = true;
           },
         });
+        // Read the disk signature AFTER the check (and after any probe-only
+        // server exited and checkpointed SQLite WAL) so our own probe does not
+        // invalidate the cache on the next 5-minute tick.
+        const [signature, nowMs] = yield* Effect.all([probeSignature, Clock.currentTimeMillis], {
+          concurrency: "unbounded",
+        });
         // Preserve the last known account usage across a transient `usage.limits`
         // error instead of wiping active Go/Zen meters from the UI.
         const effectiveDraft =
           usageLimitsFailed && draft.accountUsage === undefined && lastKnownAccountUsage
             ? { ...draft, accountUsage: lastKnownAccountUsage }
             : draft;
-        if (!usageLimitsFailed) {
+        if (usageLimitsFailed) {
+          consecutiveUsageLimitFailures += 1;
+        } else {
+          consecutiveUsageLimitFailures = 0;
           lastKnownAccountUsage = effectiveDraft.accountUsage;
         }
         const current = stampIdentity(effectiveDraft);
@@ -502,12 +565,20 @@ export const OpenCodeDriver: ProviderDriver<OpenCodeSettings, OpenCodeDriverEnv>
                 signature,
                 snapshot: current,
                 checkedAtMs: nowMs,
-                earliestResetMs: earliestUsageResetMs(current.accountUsage),
+                earliestResetMs: earliestUsageResetMs(current.accountUsage, nowMs),
                 usageLimitsFailed,
+                consecutiveUsageLimitFailures,
               }
             : undefined;
         return current;
-      }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
+      }).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            fullCheckInFlight = Math.max(0, fullCheckInFlight - 1);
+          }),
+        ),
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+      );
 
       const scheduledCheck = Effect.gen(function* () {
         if (!settings.enabled) {
@@ -519,13 +590,18 @@ export const OpenCodeDriver: ProviderDriver<OpenCodeSettings, OpenCodeDriverEnv>
         const [signature, nowMs] = yield* Effect.all([probeSignature, Clock.currentTimeMillis], {
           concurrency: "unbounded",
         });
-        const usageRefreshDue =
-          cachedProbe !== undefined &&
-          (cachedProbe.usageLimitsFailed ||
-            (cachedProbe.snapshot.accountUsage !== undefined &&
-              (nowMs - cachedProbe.checkedAtMs >= OPENCODE_SCHEDULED_USAGE_REFRESH_MS ||
-                (cachedProbe.earliestResetMs !== undefined &&
-                  nowMs >= cachedProbe.earliestResetMs))));
+        const usageRefreshDue = isOpenCodeUsageRefreshDue(
+          cachedProbe
+            ? {
+                checkedAtMs: cachedProbe.checkedAtMs,
+                earliestResetMs: cachedProbe.earliestResetMs,
+                hasAccountUsage: cachedProbe.snapshot.accountUsage !== undefined,
+                usageLimitsFailed: cachedProbe.usageLimitsFailed,
+                consecutiveUsageLimitFailures: cachedProbe.consecutiveUsageLimitFailures,
+              }
+            : undefined,
+          nowMs,
+        );
         if (cachedProbe && cachedProbe.signature === signature && !usageRefreshDue) {
           const running = yield* manager.running;
           if (

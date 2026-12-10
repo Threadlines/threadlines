@@ -803,6 +803,7 @@ const scheduleLocalRuntimePreload = () => {
 const handleRequest = async (id, method, params, onAfterResponse) => {
   switch (method) {
     case "ping":
+      setImmediate(() => scheduleLocalRuntimePreload());
       return { ok: true, sdkVersion: bootConfig.sdkVersion };
 
     case "auth.status": {

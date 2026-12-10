@@ -15,11 +15,13 @@ import { type ChildProcess, type SpawnOptions, spawn } from "node:child_process"
 import * as NodeReadline from "node:readline";
 
 import { hideWindowsConsole } from "@threadlines/shared/childProcess";
+import * as Clock from "effect/Clock";
 import * as Data from "effect/Data";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
 import * as Scope from "effect/Scope";
@@ -59,6 +61,12 @@ export interface CursorSdkWorkerRequestOptions {
   readonly timeout?: Duration.Input;
   /** Called with the wire request id immediately after dispatch (used to cancel logins). */
   readonly onRequestId?: (requestId: string) => void;
+  /**
+   * Defaults to `true` (marks the worker as used for work and refreshes its
+   * idle timeout). Pass `false` for background status checks so they never
+   * keep an unused worker running or extend an active cooldown.
+   */
+  readonly keepWarm?: boolean;
 }
 
 export interface CursorSdkWorkerClientShape {
@@ -67,6 +75,17 @@ export interface CursorSdkWorkerClientShape {
     params: CursorSdkRequestMap[M]["params"],
     options?: CursorSdkWorkerRequestOptions,
   ) => Effect.Effect<CursorSdkRequestMap[M]["result"], CursorSdkWorkerError>;
+  /** Keeps the worker from idling out until the caller's scope closes. */
+  readonly lease: Effect.Effect<void, never, Scope.Scope>;
+  /**
+   * Runs a background status check without keeping an unused worker alive
+   * afterwards. If nothing besides probes touched the worker, it stops as
+   * soon as the check finishes; if it was already warm for work, its existing
+   * idle deadline is preserved.
+   */
+  readonly withProbe: <A, E, R>(
+    use: Effect.Effect<A, E, R>,
+  ) => Effect.Effect<A, E, Exclude<R, Scope.Scope>>;
   /** True when a worker child process is currently alive. */
   readonly isRunning: Effect.Effect<boolean>;
   /** OS pid of the running worker child process, or `undefined` when stopped. */
@@ -92,11 +111,14 @@ export interface MakeCursorSdkWorkerClientOptions {
   readonly environment: NodeJS.ProcessEnv;
   readonly instanceEnvApiKey?: string;
   readonly runtime: CursorSdkManagedRuntime | undefined;
+  /** How long a warmed worker stays alive after its last session or work request. */
+  readonly idleTtl?: Duration.Input;
   /** Test seam: override worker script materialization. */
   readonly materializeWorker?: (stateDir: string) => Promise<string>;
 }
 
 const DEFAULT_REQUEST_TIMEOUT = Duration.seconds(60);
+const DEFAULT_IDLE_TTL = Duration.minutes(10);
 const SHUTDOWN_WAIT_MS = 2_000;
 const MAX_STDERR_TAIL_LINES = 25;
 
@@ -105,6 +127,8 @@ interface ActiveWorkerProcess {
   readonly leaseScope: Scope.Closeable;
   readonly pending: Map<string, Deferred.Deferred<unknown, CursorSdkWorkerError>>;
   readonly stderrTail: Array<string>;
+  usedForWork: boolean;
+  idleDeadlineMs: number | undefined;
   closed: boolean;
 }
 
@@ -128,11 +152,30 @@ export const makeCursorSdkWorkerClient = Effect.fn("makeCursorSdkWorkerClient")(
     PubSub.unbounded<CursorSdkWorkerEvent>(),
     PubSub.shutdown,
   );
+  // Lock order is strictly `bootLock` -> `leaseLock`. Lease acquire/release
+  // only touches `leaseLock` (in microseconds) and never acquires `bootLock`
+  // while holding `leaseLock`.
   const bootLock = yield* Semaphore.make(1);
+  const leaseLock = yield* Semaphore.make(1);
   const parentScope = yield* Scope.Scope;
+  const idleTtlMs = Math.max(
+    0,
+    Duration.toMillis(Duration.fromInputUnsafe(options.idleTtl ?? DEFAULT_IDLE_TTL)),
+  );
 
   let activeWorker: ActiveWorkerProcess | null = null;
+  let activeLeases = 0;
+  let workLeases = 0;
+  let idleFiber: Fiber.Fiber<void> | undefined;
+  let idleToken = 0;
   let requestCounter = 0;
+
+  const cancelIdleStop = Effect.suspend(() => {
+    idleToken += 1;
+    const previous = idleFiber;
+    idleFiber = undefined;
+    return previous ? Fiber.interrupt(previous) : Effect.void;
+  });
 
   const failPendingAndClose = (worker: ActiveWorkerProcess, reason: string) => {
     if (worker.closed) return;
@@ -179,7 +222,12 @@ export const makeCursorSdkWorkerClient = Effect.fn("makeCursorSdkWorkerClient")(
           resume(Effect.void);
           return;
         }
+        const onExit = () => {
+          clearTimeout(timer);
+          resume(Effect.void);
+        };
         const timer = setTimeout(() => {
+          worker.child.off("exit", onExit);
           try {
             worker.child.kill("SIGTERM");
           } catch {
@@ -187,9 +235,11 @@ export const makeCursorSdkWorkerClient = Effect.fn("makeCursorSdkWorkerClient")(
           }
           resume(Effect.void);
         }, SHUTDOWN_WAIT_MS);
-        worker.child.once("exit", () => {
+        timer.unref?.();
+        worker.child.once("exit", onExit);
+        return Effect.sync(() => {
           clearTimeout(timer);
-          resume(Effect.void);
+          worker.child.off("exit", onExit);
         });
       });
 
@@ -210,9 +260,119 @@ export const makeCursorSdkWorkerClient = Effect.fn("makeCursorSdkWorkerClient")(
       yield* Scope.close(worker.leaseScope, Exit.void).pipe(Effect.ignore);
     });
 
+  const stopIfIdle = (
+    target: ActiveWorkerProcess,
+    options: { readonly requireUnused: boolean; readonly expectedIdleToken?: number },
+  ): Effect.Effect<void> =>
+    bootLock.withPermit(
+      Effect.gen(function* () {
+        const shouldStop = yield* leaseLock.withPermit(
+          Effect.gen(function* () {
+            if (activeLeases > 0 || activeWorker !== target || target.closed) {
+              return false;
+            }
+            if (options.requireUnused && target.usedForWork) {
+              return false;
+            }
+            if (
+              options.expectedIdleToken !== undefined &&
+              idleToken !== options.expectedIdleToken
+            ) {
+              return false;
+            }
+            if (options.expectedIdleToken !== undefined) {
+              idleFiber = undefined;
+            } else {
+              yield* cancelIdleStop;
+            }
+            activeWorker = null;
+            return true;
+          }),
+        );
+        if (shouldStop) {
+          yield* stopWorker(target);
+        }
+      }),
+    );
+
+  const scheduleIdleStopLocked = (target: ActiveWorkerProcess, delayMs: number) =>
+    Effect.gen(function* () {
+      const previous = idleFiber;
+      const token = ++idleToken;
+      const nextFiber = yield* Effect.sleep(Duration.millis(delayMs)).pipe(
+        Effect.andThen(stopIfIdle(target, { requireUnused: false, expectedIdleToken: token })),
+        Effect.forkIn(parentScope),
+      );
+      idleFiber = nextFiber;
+      if (previous) yield* Fiber.interrupt(previous);
+    });
+
+  const acquireLease = (keepWarm: boolean): Effect.Effect<void> =>
+    leaseLock.withPermit(
+      Effect.gen(function* () {
+        activeLeases += 1;
+        if (keepWarm) {
+          workLeases += 1;
+          if (activeWorker && !activeWorker.closed) {
+            activeWorker.usedForWork = true;
+            activeWorker.idleDeadlineMs = undefined;
+          }
+        }
+        yield* cancelIdleStop;
+      }),
+    );
+
+  const releaseLease = (keepWarm: boolean): Effect.Effect<void> =>
+    Effect.gen(function* () {
+      const stopNow = yield* leaseLock.withPermit(
+        Effect.gen(function* () {
+          activeLeases = Math.max(0, activeLeases - 1);
+          if (keepWarm) {
+            workLeases = Math.max(0, workLeases - 1);
+            // Anchor the idle deadline when the last real work lease releases
+            // so an overlapping background probe cannot extend cooldown.
+            if (workLeases === 0 && activeWorker && !activeWorker.closed) {
+              activeWorker.idleDeadlineMs = (yield* Clock.currentTimeMillis) + idleTtlMs;
+            }
+          }
+          if (activeLeases > 0 || !activeWorker || activeWorker.closed) {
+            return null;
+          }
+          const target = activeWorker;
+          if (!target.usedForWork) {
+            return { target, requireUnused: true } as const;
+          }
+          const nowMs = yield* Clock.currentTimeMillis;
+          let delayMs: number;
+          if (target.idleDeadlineMs === undefined) {
+            target.idleDeadlineMs = nowMs + idleTtlMs;
+            delayMs = idleTtlMs;
+          } else {
+            delayMs = Math.max(0, target.idleDeadlineMs - nowMs);
+          }
+          if (delayMs === 0) {
+            return { target, requireUnused: false } as const;
+          }
+          yield* scheduleIdleStopLocked(target, delayMs);
+          return null;
+        }),
+      );
+      if (stopNow !== null) {
+        yield* stopIfIdle(stopNow.target, { requireUnused: stopNow.requireUnused });
+      }
+    });
+
+  const makeLease = (keepWarm: boolean): Effect.Effect<void, never, Scope.Scope> =>
+    Effect.acquireRelease(acquireLease(keepWarm), () => releaseLease(keepWarm));
+
   yield* Scope.addFinalizer(
     parentScope,
-    Effect.suspend(() => (activeWorker ? stopWorker(activeWorker) : Effect.void)),
+    Effect.gen(function* () {
+      yield* cancelIdleStop;
+      if (activeWorker) {
+        yield* stopWorker(activeWorker);
+      }
+    }),
   );
 
   const ensureWorker: Effect.Effect<ActiveWorkerProcess, CursorSdkWorkerError> =
@@ -302,6 +462,8 @@ export const makeCursorSdkWorkerClient = Effect.fn("makeCursorSdkWorkerClient")(
           leaseScope,
           pending: new Map(),
           stderrTail: [],
+          usedForWork: false,
+          idleDeadlineMs: undefined,
           closed: false,
         };
 
@@ -358,80 +520,115 @@ export const makeCursorSdkWorkerClient = Effect.fn("makeCursorSdkWorkerClient")(
           failPendingAndClose(worker, reason);
         });
 
-        activeWorker = worker;
+        yield* leaseLock.withPermit(
+          Effect.gen(function* () {
+            worker.usedForWork = workLeases > 0 || activeLeases === 0;
+            activeWorker = worker;
+            if (activeLeases === 0 && idleTtlMs > 0) {
+              const nowMs = yield* Clock.currentTimeMillis;
+              worker.idleDeadlineMs = nowMs + idleTtlMs;
+              yield* scheduleIdleStopLocked(worker, idleTtlMs);
+            }
+          }),
+        );
         return worker;
       }),
     );
 
   const request: CursorSdkWorkerClientShape["request"] = (method, params, requestOptions) =>
-    Effect.gen(function* () {
-      const worker = yield* ensureWorker;
-      const id = `req_${++requestCounter}`;
-      const deferred = yield* Deferred.make<unknown, CursorSdkWorkerError>();
-      worker.pending.set(id, deferred);
+    Effect.scoped(
+      makeLease(requestOptions?.keepWarm !== false).pipe(
+        Effect.andThen(
+          Effect.gen(function* () {
+            const worker = yield* ensureWorker;
+            const id = `req_${++requestCounter}`;
+            const deferred = yield* Deferred.make<unknown, CursorSdkWorkerError>();
+            worker.pending.set(id, deferred);
 
-      const writeResult = yield* Effect.try({
-        try: () => {
-          if (!worker.child.stdin || worker.child.stdin.destroyed || worker.closed) {
-            throw new Error("Cursor SDK worker stdin is closed.");
-          }
-          worker.child.stdin.write(`${JSON.stringify({ id, method, params })}\n`);
-        },
-        catch: (cause) =>
-          new CursorSdkWorkerError({
-            method,
-            message: cause instanceof Error ? cause.message : String(cause),
-            code: "write_failed",
-            isRetryable: true,
-            cause,
-          }),
-      }).pipe(Effect.result);
-
-      if (writeResult._tag === "Failure") {
-        worker.pending.delete(id);
-        return yield* writeResult.failure;
-      }
-
-      requestOptions?.onRequestId?.(id);
-
-      const timeout = requestOptions?.timeout ?? DEFAULT_REQUEST_TIMEOUT;
-      const response = yield* Deferred.await(deferred).pipe(
-        Effect.timeoutOption(timeout),
-        Effect.onInterrupt(() =>
-          Effect.sync(() => {
-            worker.pending.delete(id);
-          }),
-        ),
-        Effect.flatMap(
-          Option.match({
-            onNone: () => {
-              worker.pending.delete(id);
-              return Effect.fail(
+            const writeResult = yield* Effect.try({
+              try: () => {
+                if (!worker.child.stdin || worker.child.stdin.destroyed || worker.closed) {
+                  throw new Error("Cursor SDK worker stdin is closed.");
+                }
+                worker.child.stdin.write(`${JSON.stringify({ id, method, params })}\n`);
+              },
+              catch: (cause) =>
                 new CursorSdkWorkerError({
                   method,
-                  message: `Cursor SDK request '${method}' timed out.`,
-                  code: "timeout",
+                  message: cause instanceof Error ? cause.message : String(cause),
+                  code: "write_failed",
                   isRetryable: true,
+                  cause,
                 }),
-              );
-            },
-            onSome: Effect.succeed,
+            }).pipe(Effect.result);
+
+            if (writeResult._tag === "Failure") {
+              worker.pending.delete(id);
+              return yield* writeResult.failure;
+            }
+
+            requestOptions?.onRequestId?.(id);
+
+            const timeout = requestOptions?.timeout ?? DEFAULT_REQUEST_TIMEOUT;
+            const response = yield* Deferred.await(deferred).pipe(
+              Effect.timeoutOption(timeout),
+              Effect.onInterrupt(() =>
+                Effect.sync(() => {
+                  worker.pending.delete(id);
+                }),
+              ),
+              Effect.flatMap(
+                Option.match({
+                  onNone: () => {
+                    worker.pending.delete(id);
+                    return Effect.fail(
+                      new CursorSdkWorkerError({
+                        method,
+                        message: `Cursor SDK request '${method}' timed out.`,
+                        code: "timeout",
+                        isRetryable: true,
+                      }),
+                    );
+                  },
+                  onSome: Effect.succeed,
+                }),
+              ),
+              Effect.mapError((error) =>
+                error.method === "rpc" ? new CursorSdkWorkerError({ ...error, method }) : error,
+              ),
+            );
+
+            return response as CursorSdkRequestMap[typeof method]["result"];
           }),
         ),
-        Effect.mapError((error) =>
-          error.method === "rpc" ? new CursorSdkWorkerError({ ...error, method }) : error,
-        ),
-      );
+      ),
+    );
 
-      return response as CursorSdkRequestMap[typeof method]["result"];
-    });
+  const lease = makeLease(true);
+
+  const withProbe: CursorSdkWorkerClientShape["withProbe"] = (use) =>
+    Effect.scoped(makeLease(false).pipe(Effect.andThen(use)));
 
   const restart: Effect.Effect<void> = bootLock.withPermit(
-    Effect.suspend(() => (activeWorker ? stopWorker(activeWorker) : Effect.void)),
+    Effect.gen(function* () {
+      const target = yield* leaseLock.withPermit(
+        Effect.gen(function* () {
+          yield* cancelIdleStop;
+          const current = activeWorker;
+          activeWorker = null;
+          return current;
+        }),
+      );
+      if (target) {
+        yield* stopWorker(target);
+      }
+    }),
   );
 
   return {
     request,
+    lease,
+    withProbe,
     isRunning: Effect.sync(() => activeWorker !== null && !activeWorker.closed),
     pid: Effect.sync(() =>
       activeWorker !== null && !activeWorker.closed ? activeWorker.child.pid : undefined,

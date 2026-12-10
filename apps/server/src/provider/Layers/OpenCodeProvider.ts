@@ -694,16 +694,18 @@ export const checkOpenCodeProviderStatus = (input: {
 
     const installedVersion = version;
     const catalog = yield* input.manager
-      .withServer((active) =>
-        Effect.gen(function* () {
-          version = version ?? active.server.version;
-          // The binary was updated under a running server: restart it once
-          // nothing is using it, so new sessions get the new version.
-          if (installedVersion && installedVersion !== active.server.version) {
-            yield* input.manager.retire;
-          }
-          return yield* loadOpenCodeCatalog(active.server.client, input.cwd, checkedAt);
-        }),
+      .withServer(
+        (active) =>
+          Effect.gen(function* () {
+            version = version ?? active.server.version;
+            // The binary was updated under a running server: restart it once
+            // nothing is using it, so new sessions get the new version.
+            if (installedVersion && installedVersion !== active.server.version) {
+              yield* input.manager.retire;
+            }
+            return yield* loadOpenCodeCatalog(active.server.client, input.cwd, checkedAt);
+          }),
+        { keepWarm: false },
       )
       .pipe(Effect.result);
     if (catalog._tag === "Failure") {

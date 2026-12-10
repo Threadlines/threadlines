@@ -15,6 +15,7 @@
  * @module provider/opencode/OpenCodeServerManager
  */
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -75,9 +76,15 @@ export interface OpenCodeServerManagerShape {
    * nothing is using the current one, so new work runs the new version.
    */
   readonly retire: Effect.Effect<void>;
-  /** `lease` + `server`, for one-shot work. */
+  /**
+   * `lease` + `server`, for one-shot work. Pass `{ keepWarm: false }` for
+   * background status checks so an unused server stops right after the check
+   * instead of staying up for `idleTtl`, and an already-warm server keeps its
+   * existing idle deadline instead of resetting it.
+   */
   readonly withServer: <A, E, R>(
     use: (active: OpenCodeActiveServer) => Effect.Effect<A, E, R>,
+    options?: { readonly keepWarm?: boolean },
   ) => Effect.Effect<A, E | OpenCodeError, Exclude<R, Scope.Scope>>;
   /** Every signal from every generation, for as long as the manager lives. */
   readonly signals: Stream.Stream<OpenCodeServerSignal>;
@@ -100,6 +107,17 @@ interface Generation {
   readonly streamOpened: Deferred.Deferred<void>;
   /** Superseded by an update; ends when its last lease is released. */
   retired: boolean;
+  /**
+   * True once a session lease or keep-warm call has used this generation. A
+   * local generation started only for `{ keepWarm: false }` status checks
+   * stops as soon as its last lease releases instead of idling for `idleTtl`.
+   */
+  usedForWork: boolean;
+  /**
+   * Epoch ms when the current idle countdown expires. Preserved across
+   * `{ keepWarm: false }` probes so background checks never extend it.
+   */
+  idleDeadlineMs: number | undefined;
 }
 
 /**
@@ -126,7 +144,9 @@ export const makeOpenCodeServerManager = (
     const leaseLock = yield* Semaphore.make(1);
     const currentRef = yield* Ref.make<Generation | undefined>(undefined);
     const leasesRef = yield* Ref.make(0);
+    const workLeasesRef = yield* Ref.make(0);
     const idleFiberRef = yield* Ref.make<Fiber.Fiber<void> | undefined>(undefined);
+    const idleTokenRef = yield* Ref.make(0);
     let nextGeneration = 1;
 
     const publish = (signal: OpenCodeServerSignal) =>
@@ -235,24 +255,31 @@ export const makeOpenCodeServerManager = (
         }
       });
 
-    const scheduleIdleStop = Effect.gen(function* () {
-      const fiber = yield* Effect.sleep(idleTtl).pipe(
-        Effect.andThen(
-          leaseLock.withPermit(
-            Effect.gen(function* () {
-              if ((yield* Ref.get(leasesRef)) > 0) return;
-              const current = yield* Ref.get(currentRef);
-              if (current) yield* endGeneration(current, false, "Stopped after being idle.");
-            }),
+    const scheduleIdleStop = (target: Generation, delay: Duration.Duration) =>
+      Effect.gen(function* () {
+        const token = yield* Ref.updateAndGet(idleTokenRef, (value) => value + 1);
+        const fiber = yield* Effect.sleep(delay).pipe(
+          Effect.andThen(
+            leaseLock.withPermit(
+              Effect.gen(function* () {
+                if ((yield* Ref.get(leasesRef)) > 0) return;
+                if ((yield* Ref.get(idleTokenRef)) !== token) return;
+                const current = yield* Ref.get(currentRef);
+                if (current === target) {
+                  yield* Ref.set(idleFiberRef, undefined);
+                  yield* endGeneration(current, false, "Stopped after being idle.");
+                }
+              }),
+            ),
           ),
-        ),
-        Effect.forkIn(managerScope),
-      );
-      const previous = yield* Ref.getAndSet(idleFiberRef, fiber);
-      if (previous) yield* Fiber.interrupt(previous);
-    });
+          Effect.forkIn(managerScope),
+        );
+        const previous = yield* Ref.getAndSet(idleFiberRef, fiber);
+        if (previous) yield* Fiber.interrupt(previous);
+      });
 
-    const cancelIdleStop = Ref.getAndSet(idleFiberRef, undefined).pipe(
+    const cancelIdleStop = Ref.update(idleTokenRef, (value) => value + 1).pipe(
+      Effect.andThen(Ref.getAndSet(idleFiberRef, undefined)),
       Effect.flatMap((fiber) => (fiber ? Fiber.interrupt(fiber) : Effect.void)),
     );
 
@@ -291,8 +318,24 @@ export const makeOpenCodeServerManager = (
           scope,
           streamOpened,
           retired: false,
+          usedForWork: false,
+          idleDeadlineMs: undefined,
         };
-        yield* Ref.set(currentRef, generation);
+        yield* leaseLock.withPermit(
+          Effect.gen(function* () {
+            const totalLeases = yield* Ref.get(leasesRef);
+            const workLeases = yield* Ref.get(workLeasesRef);
+            // A bare `server` call (totalLeases === 0) or any keep-warm lease
+            // marks the generation as used for work so it stays warm for `idleTtl`.
+            generation.usedForWork = workLeases > 0 || totalLeases === 0;
+            yield* Ref.set(currentRef, generation);
+            if (totalLeases === 0) {
+              const nowMs = yield* Clock.currentTimeMillis;
+              generation.idleDeadlineMs = nowMs + Duration.toMillis(idleTtl);
+              yield* scheduleIdleStop(generation, idleTtl);
+            }
+          }),
+        );
         yield* pump(generation).pipe(Effect.forkIn(scope));
         // Ending a generation closes its scope, which interrupts the fibers in
         // it; the watcher hands the ending to the manager scope so it never
@@ -305,8 +348,6 @@ export const makeOpenCodeServerManager = (
           ),
           Effect.forkIn(scope),
         );
-        // Started without a lease (a bare `server` call): it still idles out.
-        if ((yield* Ref.get(leasesRef)) === 0) yield* scheduleIdleStop;
         return generation.active;
       }),
     );
@@ -322,27 +363,65 @@ export const makeOpenCodeServerManager = (
       );
     });
 
-    const lease: OpenCodeServerManagerShape["lease"] = Effect.acquireRelease(
-      leaseLock.withPermit(
-        Ref.update(leasesRef, (count) => count + 1).pipe(Effect.andThen(cancelIdleStop)),
-      ),
-      () =>
+    const makeLease = (keepWarm: boolean): Effect.Effect<void, never, Scope.Scope> =>
+      Effect.acquireRelease(
         leaseLock.withPermit(
-          Ref.updateAndGet(leasesRef, (count) => Math.max(0, count - 1)).pipe(
-            Effect.flatMap((count) =>
-              count > 0
-                ? Effect.void
-                : Ref.get(currentRef).pipe(
-                    Effect.flatMap((current) =>
-                      current?.retired
-                        ? endGeneration(current, false, "Restarted to run the updated OpenCode.")
-                        : scheduleIdleStop,
-                    ),
-                  ),
-            ),
-          ),
+          Effect.gen(function* () {
+            yield* Ref.update(leasesRef, (count) => count + 1);
+            if (keepWarm) {
+              yield* Ref.update(workLeasesRef, (count) => count + 1);
+              const current = yield* Ref.get(currentRef);
+              if (current) {
+                current.usedForWork = true;
+                current.idleDeadlineMs = undefined;
+              }
+            }
+            yield* cancelIdleStop;
+          }),
         ),
-    );
+        () =>
+          leaseLock.withPermit(
+            Effect.gen(function* () {
+              const count = yield* Ref.updateAndGet(leasesRef, (value) => Math.max(0, value - 1));
+              const current = yield* Ref.get(currentRef);
+              if (keepWarm) {
+                const remainingWork = yield* Ref.updateAndGet(workLeasesRef, (value) =>
+                  Math.max(0, value - 1),
+                );
+                // Anchor the idle deadline when the last real work lease ends
+                // so an overlapping background probe cannot extend cooldown.
+                if (remainingWork === 0 && current) {
+                  current.idleDeadlineMs =
+                    (yield* Clock.currentTimeMillis) + Duration.toMillis(idleTtl);
+                }
+              }
+              if (count > 0) return;
+              if (!current) return;
+              if (current.retired) {
+                yield* endGeneration(current, false, "Restarted to run the updated OpenCode.");
+                return;
+              }
+              if (!current.active.server.external && !current.usedForWork) {
+                yield* endGeneration(current, false, "Stopped after status check.");
+                return;
+              }
+              const nowMs = yield* Clock.currentTimeMillis;
+              if (current.idleDeadlineMs === undefined) {
+                current.idleDeadlineMs = nowMs + Duration.toMillis(idleTtl);
+                yield* scheduleIdleStop(current, idleTtl);
+                return;
+              }
+              const remainingMs = Math.max(0, current.idleDeadlineMs - nowMs);
+              if (remainingMs === 0) {
+                yield* endGeneration(current, false, "Stopped after being idle.");
+              } else {
+                yield* scheduleIdleStop(current, Duration.millis(remainingMs));
+              }
+            }),
+          ),
+      );
+
+    const lease: OpenCodeServerManagerShape["lease"] = makeLease(true);
 
     const retire: OpenCodeServerManagerShape["retire"] = leaseLock.withPermit(
       Effect.gen(function* () {
@@ -350,13 +429,19 @@ export const makeOpenCodeServerManager = (
         if (!current || current.active.server.external) return;
         current.retired = true;
         if ((yield* Ref.get(leasesRef)) === 0) {
+          yield* cancelIdleStop;
           yield* endGeneration(current, false, "Restarted to run the updated OpenCode.");
         }
       }),
     );
 
-    const withServer: OpenCodeServerManagerShape["withServer"] = (use) =>
-      Effect.scoped(lease.pipe(Effect.andThen(server), Effect.flatMap(use)));
+    const withServer: OpenCodeServerManagerShape["withServer"] = (use, withServerOptions) =>
+      Effect.scoped(
+        makeLease(withServerOptions?.keepWarm !== false).pipe(
+          Effect.andThen(server),
+          Effect.flatMap(use),
+        ),
+      );
 
     yield* Effect.addFinalizer(() =>
       Effect.gen(function* () {

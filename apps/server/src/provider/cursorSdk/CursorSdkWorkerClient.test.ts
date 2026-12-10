@@ -692,4 +692,252 @@ describe("CursorSdkWorkerClient (real Node worker + per-agent store)", () => {
       await Effect.runPromise(Scope.close(scope, Exit.void));
     }
   });
+
+  it("stops a probe-only worker right after withProbe and seamlessly respawns for real work", async () => {
+    const tmp = await makeTempDir("cursor-worker-probe-");
+    const sdkEntry = NodePath.join(tmp, "fake-sdk.mjs");
+    await NodeFS.writeFile(sdkEntry, FAKE_SDK_MODULE, "utf8");
+
+    const scope = await Effect.runPromise(Scope.make());
+    try {
+      const client = await Effect.runPromise(
+        makeCursorSdkWorkerClient({
+          stateDir: tmp,
+          instanceId: "cursor",
+          isDefaultInstance: true,
+          apiEndpoint: "",
+          environment: {},
+          instanceEnvApiKey: "test-key",
+          runtime: makeStubRuntime(sdkEntry),
+          idleTtl: Duration.seconds(30),
+        }).pipe(Effect.provideService(Scope.Scope, scope)),
+      );
+
+      const received: Array<CursorSdkWorkerEvent> = [];
+      const sub = await Effect.runPromise(
+        client.subscribeEvents.pipe(Effect.provideService(Scope.Scope, scope)),
+      );
+      await Effect.runPromise(
+        Stream.fromSubscription(sub).pipe(
+          Stream.runForEach((ev) => Effect.sync(() => void received.push(ev))),
+          Effect.forkIn(scope),
+        ),
+      );
+
+      let pidDuringProbe: number | undefined;
+      const probeResult = await Effect.runPromise(
+        client.withProbe(
+          Effect.gen(function* () {
+            const auth = yield* client.request(
+              "auth.status",
+              { fetchIdentity: true },
+              { keepWarm: false },
+            );
+            const pidAfterAuth = yield* client.pid;
+            const models = yield* client.request("models.list", {}, { keepWarm: false });
+            const pidAfterModels = yield* client.pid;
+            expect(pidAfterAuth).toBeDefined();
+            expect(pidAfterModels).toBe(pidAfterAuth);
+            pidDuringProbe = pidAfterAuth;
+            return { auth, models };
+          }),
+        ),
+      );
+      expect(probeResult.auth.authenticated).toBe(true);
+      expect(probeResult.models.models.length).toBeGreaterThan(0);
+      expect(pidDuringProbe).toBeDefined();
+
+      // Worker shut down immediately after probe finished, with no error exit event.
+      expect(await Effect.runPromise(client.isRunning)).toBe(false);
+      expect(await Effect.runPromise(client.pid)).toBeUndefined();
+      expect(received.some((ev) => ev.type === "worker.exited")).toBe(false);
+
+      // Subsequent warm-up / session request respawns cleanly and stays warm.
+      const prewarm = await Effect.runPromise(
+        client.request("workspace.prewarm", {
+          cwd: tmp,
+          autoReview: true,
+          sandboxEnabled: true,
+        }),
+      );
+      expect(prewarm.warmed).toBe(true);
+      expect(await Effect.runPromise(client.isRunning)).toBe(true);
+      expect(await Effect.runPromise(client.pid)).not.toBe(pidDuringProbe);
+    } finally {
+      await Effect.runPromise(Scope.close(scope, Exit.void));
+    }
+  });
+
+  it("idles out a warmed worker after idleTtl, respects active leases, preserves deadline across probes, and resumes cleanly", async () => {
+    const tmp = await makeTempDir("cursor-worker-idle-");
+    const sdkEntry = NodePath.join(tmp, "fake-sdk.mjs");
+    await NodeFS.writeFile(sdkEntry, FAKE_SDK_MODULE, "utf8");
+
+    const scope = await Effect.runPromise(Scope.make());
+    try {
+      const client = await Effect.runPromise(
+        makeCursorSdkWorkerClient({
+          stateDir: tmp,
+          instanceId: "cursor",
+          isDefaultInstance: true,
+          apiEndpoint: "",
+          environment: {},
+          instanceEnvApiKey: "test-key",
+          runtime: makeStubRuntime(sdkEntry),
+          idleTtl: Duration.millis(220),
+        }).pipe(Effect.provideService(Scope.Scope, scope)),
+      );
+
+      const received: Array<CursorSdkWorkerEvent> = [];
+      const sub = await Effect.runPromise(
+        client.subscribeEvents.pipe(Effect.provideService(Scope.Scope, scope)),
+      );
+      await Effect.runPromise(
+        Stream.fromSubscription(sub).pipe(
+          Stream.runForEach((ev) => Effect.sync(() => void received.push(ev))),
+          Effect.forkIn(scope),
+        ),
+      );
+
+      // 1. Active lease holds the worker alive past idleTtl.
+      const sessionScope = await Effect.runPromise(Scope.make());
+      await Effect.runPromise(client.lease.pipe(Effect.provideService(Scope.Scope, sessionScope)));
+      const { agentId } = await Effect.runPromise(
+        client.request("agent.create", {
+          sessionKey: "thread-idle",
+          cwd: tmp,
+          model: { id: "default" },
+          mode: "agent",
+          autoReview: true,
+          sandboxEnabled: true,
+        }),
+      );
+      const leasedPid = await Effect.runPromise(client.pid);
+      await Effect.runPromise(Effect.sleep(Duration.millis(320)));
+      expect(await Effect.runPromise(client.isRunning)).toBe(true);
+      expect(await Effect.runPromise(client.pid)).toBe(leasedPid);
+
+      // 2. Closing the session lease starts the idle countdown; a probe mid-cooldown
+      // must NOT extend the deadline.
+      await Effect.runPromise(
+        client.request("agent.close", { sessionKey: "thread-idle", deleteFromStore: false }),
+      );
+      await Effect.runPromise(Scope.close(sessionScope, Exit.void));
+      expect(await Effect.runPromise(client.isRunning)).toBe(true);
+
+      await Effect.runPromise(Effect.sleep(Duration.millis(110)));
+      await Effect.runPromise(
+        client.withProbe(client.request("auth.status", {}, { keepWarm: false })),
+      );
+      expect(await Effect.runPromise(client.pid)).toBe(leasedPid);
+
+      // Wait for the remaining ~110ms + grace (still well under a fresh 220ms reset).
+      await Effect.runPromise(Effect.sleep(Duration.millis(180)));
+      expect(await Effect.runPromise(client.isRunning)).toBe(false);
+      expect(await Effect.runPromise(client.pid)).toBeUndefined();
+      expect(received.some((ev) => ev.type === "worker.exited")).toBe(false);
+
+      // 3. Returning to the thread later transparently respawns and resumes from disk.
+      const resumed = await Effect.runPromise(
+        client.request("agent.resume", {
+          sessionKey: "thread-idle",
+          agentId,
+          cwd: tmp,
+          model: { id: "default" },
+          mode: "agent",
+          autoReview: true,
+          sandboxEnabled: true,
+        }),
+      );
+      expect(resumed).toEqual({ resumed: true, agentId });
+      expect(await Effect.runPromise(client.isRunning)).toBe(true);
+      expect(await Effect.runPromise(client.pid)).not.toBe(leasedPid);
+    } finally {
+      await Effect.runPromise(Scope.close(scope, Exit.void));
+    }
+  });
+
+  it("promotes a probe-started worker to warm if a keep-warm request arrives during the probe", async () => {
+    const tmp = await makeTempDir("cursor-worker-promote-");
+    const sdkEntry = NodePath.join(tmp, "fake-sdk.mjs");
+    await NodeFS.writeFile(sdkEntry, FAKE_SDK_MODULE, "utf8");
+
+    const scope = await Effect.runPromise(Scope.make());
+    try {
+      const client = await Effect.runPromise(
+        makeCursorSdkWorkerClient({
+          stateDir: tmp,
+          instanceId: "cursor",
+          isDefaultInstance: true,
+          apiEndpoint: "",
+          environment: {},
+          instanceEnvApiKey: "test-key",
+          runtime: makeStubRuntime(sdkEntry),
+          idleTtl: Duration.millis(220),
+        }).pipe(Effect.provideService(Scope.Scope, scope)),
+      );
+
+      await Effect.runPromise(
+        client.withProbe(
+          Effect.gen(function* () {
+            yield* client.request("auth.status", {}, { keepWarm: false });
+            // Simulate user focusing composer (warmUpStandby) while boot probe is running.
+            yield* client.request("ping", {});
+          }),
+        ),
+      );
+
+      // Must stay warm after withProbe finishes, then idle out after idleTtl.
+      expect(await Effect.runPromise(client.isRunning)).toBe(true);
+      await Effect.runPromise(Effect.sleep(Duration.millis(320)));
+      expect(await Effect.runPromise(client.isRunning)).toBe(false);
+    } finally {
+      await Effect.runPromise(Scope.close(scope, Exit.void));
+    }
+  });
+
+  it("anchors idle cooldown when the last work lease releases even if a background probe overlaps", async () => {
+    const tmp = await makeTempDir("cursor-worker-overlap-");
+    const sdkEntry = NodePath.join(tmp, "fake-sdk.mjs");
+    await NodeFS.writeFile(sdkEntry, FAKE_SDK_MODULE, "utf8");
+
+    const scope = await Effect.runPromise(Scope.make());
+    try {
+      const client = await Effect.runPromise(
+        makeCursorSdkWorkerClient({
+          stateDir: tmp,
+          instanceId: "cursor",
+          isDefaultInstance: true,
+          apiEndpoint: "",
+          environment: {},
+          instanceEnvApiKey: "test-key",
+          runtime: makeStubRuntime(sdkEntry),
+          idleTtl: Duration.millis(180),
+        }).pipe(Effect.provideService(Scope.Scope, scope)),
+      );
+
+      // Boot worker under a real session lease, then start an overlapping probe.
+      const sessionScope = await Effect.runPromise(Scope.make());
+      await Effect.runPromise(client.lease.pipe(Effect.provideService(Scope.Scope, sessionScope)));
+      await Effect.runPromise(client.request("ping", {}));
+
+      // Overlap a probe that outlives the session lease by more than idleTtl.
+      await Effect.runPromise(
+        client.withProbe(
+          Effect.gen(function* () {
+            yield* Scope.close(sessionScope, Exit.void);
+            yield* Effect.sleep(Duration.millis(220));
+            // Still alive while the probe itself is in flight.
+            expect(yield* client.isRunning).toBe(true);
+          }),
+        ),
+      );
+
+      // Because idleTtl already elapsed while the probe was running, the worker
+      // shuts down immediately when the probe finishes instead of starting a new 180ms timer.
+      expect(await Effect.runPromise(client.isRunning)).toBe(false);
+    } finally {
+      await Effect.runPromise(Scope.close(scope, Exit.void));
+    }
+  });
 });

@@ -17,10 +17,12 @@ import {
   type ServerProviderAuth,
   type ServerProviderModel,
 } from "@threadlines/contracts";
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
@@ -31,7 +33,7 @@ import { appendUsageLedgerEntry, type UsageLedgerEntry } from "../../usage/usage
 import { makeCursorSdkTextGeneration } from "../../textGeneration/CursorSdkTextGeneration.ts";
 import { makeCursorSdkAuthFlows } from "../cursorSdk/CursorSdkAuth.ts";
 import { mapCursorSdkModelsToServerModels } from "../cursorSdk/CursorSdkModels.ts";
-import { cursorSdkToolsDir } from "../cursorSdk/CursorSdkPaths.ts";
+import { cursorSdkInstancePaths, cursorSdkToolsDir } from "../cursorSdk/CursorSdkPaths.ts";
 import type { CursorSdkModelListItem } from "../cursorSdk/CursorSdkProtocol.ts";
 import {
   CURSOR_SDK_PACKAGE_NAME,
@@ -71,7 +73,27 @@ export const CURSOR_DRIVER_KIND = ProviderDriverKind.make("cursor");
 
 const decodeCursorSettings = Schema.decodeSync(CursorSettings);
 const SNAPSHOT_REFRESH_INTERVAL = Duration.minutes(5);
+const CURSOR_FAILED_PROBE_RETRY_MS = 30 * 60 * 1000;
 const PROBE_TIMEOUT = Duration.seconds(20);
+
+export function isCursorScheduledProbeDue(
+  cached:
+    | {
+        readonly checkedAtMs: number;
+        readonly expiresAtMs: number | undefined;
+        readonly isFailure: boolean;
+        readonly consecutiveFailures: number;
+      }
+    | undefined,
+  nowMs: number,
+): boolean {
+  if (cached === undefined) return true;
+  if (cached.expiresAtMs !== undefined && nowMs >= cached.expiresAtMs) return true;
+  if (!cached.isFailure) return false;
+  return (
+    cached.consecutiveFailures <= 1 || nowMs - cached.checkedAtMs >= CURSOR_FAILED_PROBE_RETRY_MS
+  );
+}
 
 export type CursorDriverEnv =
   | FileSystem.FileSystem
@@ -172,6 +194,44 @@ export const CursorDriver: ProviderDriver<CursorSettings, CursorDriverEnv> = {
 
       let liveCatalog: ReadonlyArray<CursorSdkModelListItem> = [];
       let liveServerModels: ReadonlyArray<ServerProviderModel> = [];
+      // Scheduled ticks reuse the last check while the installed SDK version
+      // and instance auth file are unchanged (and any stored key has not
+      // reached its expiry) so idle Grok Build workers stay shut down. Failed
+      // checks retry once at 5 minutes, then back off to 30 minutes while
+      // offline or persistently failing.
+      let cachedProbe:
+        | {
+            readonly signature: string;
+            readonly snapshot: ServerProvider;
+            readonly checkedAtMs: number;
+            readonly expiresAtMs: number | undefined;
+            readonly isFailure: boolean;
+            readonly consecutiveFailures: number;
+          }
+        | undefined;
+      let consecutiveProbeFailures = 0;
+      const authFilePath = cursorSdkInstancePaths(
+        serverConfig.stateDir,
+        String(instanceId),
+      ).authFile;
+      const statSig = (targetPath: string) =>
+        fileSystem.stat(targetPath).pipe(
+          Effect.map((info) => {
+            const mtimeMs = Option.match(info.mtime, {
+              onNone: () => "",
+              onSome: (date) => String(date.getTime()),
+            });
+            return `${targetPath}\u0000${Number(info.size)}\u0000${mtimeMs}`;
+          }),
+          Effect.orElseSucceed(() => `missing:${targetPath}`),
+        );
+      const probeSignature = Effect.gen(function* () {
+        const [installedVersion, authSig] = yield* Effect.all(
+          [runtime ? runtime.installed : Effect.succeed(undefined), statSig(authFilePath)],
+          { concurrency: "unbounded" },
+        );
+        return `${installedVersion ?? ""}\u0001${authSig}`;
+      });
 
       const managedAction = (
         verb: "Install" | "Update" | "Reinstall",
@@ -191,6 +251,8 @@ export const CursorDriver: ProviderDriver<CursorSettings, CursorDriverEnv> = {
                 const installedVersion = yield* runtime
                   .install(targetVersion)
                   .pipe(Effect.mapError((error) => ({ message: error.message })));
+                cachedProbe = undefined;
+                consecutiveProbeFailures = 0;
                 // Restart any live worker so it acquires the newly activated version.
                 yield* worker.restart;
                 return { output: `Grok Build SDK ${installedVersion} is installed.` };
@@ -334,7 +396,7 @@ export const CursorDriver: ProviderDriver<CursorSettings, CursorDriverEnv> = {
             ...NO_MAINTENANCE,
             install: managedAction("Install"),
           };
-          return stampIdentity(
+          const result = stampIdentity(
             buildServerProvider({
               presentation: PRESENTATION,
               enabled: true,
@@ -350,6 +412,19 @@ export const CursorDriver: ProviderDriver<CursorSettings, CursorDriverEnv> = {
               },
             }),
           );
+          consecutiveProbeFailures = 0;
+          const [signature, nowMs] = yield* Effect.all([probeSignature, Clock.currentTimeMillis], {
+            concurrency: "unbounded",
+          });
+          cachedProbe = {
+            signature,
+            snapshot: result,
+            checkedAtMs: nowMs,
+            expiresAtMs: undefined,
+            isFailure: false,
+            consecutiveFailures: 0,
+          };
+          return result;
         }
 
         maintenance = {
@@ -358,107 +433,174 @@ export const CursorDriver: ProviderDriver<CursorSettings, CursorDriverEnv> = {
           ...(managedAction("Reinstall") ? { repair: managedAction("Reinstall")! } : {}),
         };
 
-        const authResult = yield* worker
-          .request("auth.status", { fetchIdentity: true }, { timeout: PROBE_TIMEOUT })
-          .pipe(Effect.result);
+        const probeOutcome = yield* worker.withProbe(
+          Effect.gen(function* () {
+            const authResult = yield* worker
+              .request(
+                "auth.status",
+                { fetchIdentity: true },
+                { timeout: PROBE_TIMEOUT, keepWarm: false },
+              )
+              .pipe(Effect.result);
 
-        if (authResult._tag === "Failure") {
-          return stampIdentity(
-            buildServerProvider({
-              presentation: PRESENTATION,
-              enabled: true,
-              checkedAt,
-              models: liveServerModels,
-              skills: [],
-              probe: {
-                installed: true,
-                version: installedVersion,
-                status: "error",
-                runnable: false,
-                auth: { status: "unknown" },
-                message: authResult.failure.message,
-              },
-            }),
-          );
-        }
+            if (authResult._tag === "Failure") {
+              return {
+                cacheable: false as const,
+                expiresAtMs: undefined,
+                snapshot: stampIdentity(
+                  buildServerProvider({
+                    presentation: PRESENTATION,
+                    enabled: true,
+                    checkedAt,
+                    models: liveServerModels,
+                    skills: [],
+                    probe: {
+                      installed: true,
+                      version: installedVersion,
+                      status: "error",
+                      runnable: false,
+                      auth: { status: "unknown" },
+                      message: authResult.failure.message,
+                    },
+                  }),
+                ),
+              };
+            }
 
-        const authStatus = authResult.success;
-        if (!authStatus.authenticated) {
-          liveCatalog = [];
-          liveServerModels = [];
-          return stampIdentity(
-            buildServerProvider({
-              presentation: PRESENTATION,
-              enabled: true,
-              checkedAt,
-              models: [],
-              skills: [],
-              probe: {
-                installed: true,
-                version: installedVersion,
-                status: "error",
-                auth: { status: "unauthenticated" },
-                message: "Not signed in. Click Sign in to connect your account.",
-              },
-            }),
-          );
-        }
+            const authStatus = authResult.success;
+            if (!authStatus.authenticated) {
+              liveCatalog = [];
+              liveServerModels = [];
+              return {
+                cacheable: true as const,
+                expiresAtMs: undefined,
+                snapshot: stampIdentity(
+                  buildServerProvider({
+                    presentation: PRESENTATION,
+                    enabled: true,
+                    checkedAt,
+                    models: [],
+                    skills: [],
+                    probe: {
+                      installed: true,
+                      version: installedVersion,
+                      status: "error",
+                      auth: { status: "unauthenticated" },
+                      message: "Not signed in. Click Sign in to connect your account.",
+                    },
+                  }),
+                ),
+              };
+            }
 
-        const modelsResult = yield* worker
-          .request("models.list", {}, { timeout: PROBE_TIMEOUT })
-          .pipe(Effect.result);
+            const modelsResult = yield* worker
+              .request("models.list", {}, { timeout: PROBE_TIMEOUT, keepWarm: false })
+              .pipe(Effect.result);
 
-        if (modelsResult._tag === "Success") {
-          liveCatalog = modelsResult.success.models;
-          liveServerModels = mapCursorSdkModelsToServerModels(liveCatalog);
-        }
+            if (modelsResult._tag === "Success") {
+              liveCatalog = modelsResult.success.models;
+              liveServerModels = mapCursorSdkModelsToServerModels(liveCatalog);
+            }
 
-        const auth: ServerProviderAuth = {
-          status: "authenticated",
-          ...(authStatus.source === "instanceEnv" || authStatus.source === "processEnv"
-            ? { type: "apiKey" as const, label: "API key" }
-            : {
-                type: "oauth" as const,
-                ...(authStatus.email ? { label: authStatus.email } : {}),
-              }),
-        };
+            const auth: ServerProviderAuth = {
+              status: "authenticated",
+              ...(authStatus.source === "instanceEnv" || authStatus.source === "processEnv"
+                ? { type: "apiKey" as const, label: "API key" }
+                : {
+                    type: "oauth" as const,
+                    ...(authStatus.email ? { label: authStatus.email } : {}),
+                  }),
+            };
 
-        const customModels: ReadonlyArray<ServerProviderModel> = settings.customModels
-          .map((raw) => raw.trim())
-          .filter(
-            (slug) =>
-              slug.length > 0 && !liveServerModels.some((existing) => existing.slug === slug),
-          )
-          .map((slug) => ({
-            slug,
-            name: slug,
-            isCustom: true,
-            capabilities: { inputModalities: ["text", "image"] as const },
-          }));
+            const customModels: ReadonlyArray<ServerProviderModel> = settings.customModels
+              .map((raw) => raw.trim())
+              .filter(
+                (slug) =>
+                  slug.length > 0 && !liveServerModels.some((existing) => existing.slug === slug),
+              )
+              .map((slug) => ({
+                slug,
+                name: slug,
+                isCustom: true,
+                capabilities: { inputModalities: ["text", "image"] as const },
+              }));
 
-        return stampIdentity(
-          buildServerProvider({
-            presentation: PRESENTATION,
-            enabled: true,
-            checkedAt,
-            models: [...liveServerModels, ...customModels],
-            skills: [],
-            probe: {
-              installed: true,
-              version: installedVersion,
-              status:
-                modelsResult._tag === "Success" || liveServerModels.length > 0
-                  ? "ready"
-                  : "warning",
-              auth,
-              ...(modelsResult._tag === "Failure"
-                ? {
-                    message: `Signed in, but could not refresh models: ${modelsResult.failure.message}`,
-                  }
-                : {}),
-            },
+            const ready = modelsResult._tag === "Success";
+            return {
+              cacheable: ready,
+              expiresAtMs: authStatus.apiKeyExpiresAtMs,
+              snapshot: stampIdentity(
+                buildServerProvider({
+                  presentation: PRESENTATION,
+                  enabled: true,
+                  checkedAt,
+                  models: [...liveServerModels, ...customModels],
+                  skills: [],
+                  probe: {
+                    installed: true,
+                    version: installedVersion,
+                    status: ready || liveServerModels.length > 0 ? "ready" : "warning",
+                    auth,
+                    ...(modelsResult._tag === "Failure"
+                      ? {
+                          message: `Signed in, but could not refresh models: ${modelsResult.failure.message}`,
+                        }
+                      : {}),
+                  },
+                }),
+              ),
+            };
           }),
         );
+
+        const [signature, nowMs] = yield* Effect.all([probeSignature, Clock.currentTimeMillis], {
+          concurrency: "unbounded",
+        });
+        if (probeOutcome.cacheable) {
+          consecutiveProbeFailures = 0;
+          cachedProbe = {
+            signature,
+            snapshot: probeOutcome.snapshot,
+            checkedAtMs: nowMs,
+            // Preserve `apiKeyExpiresAtMs` verbatim (even if already past
+            // `nowMs`) so a key that expired during the check is re-checked on
+            // the next tick instead of staying cached as authenticated.
+            expiresAtMs: probeOutcome.expiresAtMs,
+            isFailure: false,
+            consecutiveFailures: 0,
+          };
+        } else {
+          consecutiveProbeFailures += 1;
+          cachedProbe = {
+            signature,
+            snapshot: probeOutcome.snapshot,
+            checkedAtMs: nowMs,
+            expiresAtMs: probeOutcome.expiresAtMs,
+            isFailure: true,
+            consecutiveFailures: consecutiveProbeFailures,
+          };
+        }
+        return probeOutcome.snapshot;
+      });
+
+      const scheduledCheck = Effect.gen(function* () {
+        if (!settings.enabled) {
+          return yield* checkProvider;
+        }
+        const [signature, nowMs] = yield* Effect.all([probeSignature, Clock.currentTimeMillis], {
+          concurrency: "unbounded",
+        });
+        if (
+          cachedProbe &&
+          cachedProbe.signature === signature &&
+          !isCursorScheduledProbeDue(cachedProbe, nowMs)
+        ) {
+          return {
+            ...cachedProbe.snapshot,
+            checkedAt: yield* nowIso,
+          };
+        }
+        return yield* checkProvider;
       });
 
       const snapshot = yield* makeManagedServerProvider({
@@ -468,6 +610,7 @@ export const CursorDriver: ProviderDriver<CursorSettings, CursorDriverEnv> = {
         haveSettingsChanged: () => false,
         initialSnapshot,
         checkProvider,
+        scheduledCheckProvider: scheduledCheck,
         refreshInterval: SNAPSHOT_REFRESH_INTERVAL,
         shouldScheduleRefresh: (current) => current.enabled,
         enrichSnapshot: ({ snapshot: currentSnapshot, updateSnapshot }) =>
@@ -502,7 +645,10 @@ export const CursorDriver: ProviderDriver<CursorSettings, CursorDriverEnv> = {
         settings,
         environment,
         worker,
-        onAuthChanged: snapshot.refresh.pipe(Effect.asVoid, Effect.ignore),
+        onAuthChanged: Effect.sync(() => {
+          cachedProbe = undefined;
+          consecutiveProbeFailures = 0;
+        }).pipe(Effect.andThen(snapshot.refresh.pipe(Effect.asVoid, Effect.ignore))),
       });
 
       return {
