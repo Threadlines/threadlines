@@ -1,5 +1,7 @@
 import * as nodePath from "node:path";
 
+import { writeFileStringAtomically } from "../atomicWrite.ts";
+
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
@@ -591,7 +593,9 @@ export class GitVcsDriver extends Context.Service<GitVcsDriver, GitVcsDriverShap
 
 const WORKSPACE_FILES_MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
 const GIT_CHECK_IGNORE_MAX_STDIN_BYTES = 256 * 1024;
-const GIT_PATH_ARGS_MAX_BYTES = 256 * 1024;
+// Windows caps CreateProcessW command lines at 32,767 characters; stay well
+// under that ceiling (accounting for `:(literal)` wrapper overhead).
+const GIT_PATH_ARGS_MAX_BYTES = process.platform === "win32" ? 16 * 1024 : 256 * 1024;
 const CHECKPOINT_DIFF_MAX_OUTPUT_BYTES = 10_000_000;
 // Enough HEAD moves to cover any one turn; a window with more is not trusted.
 const CHECKPOINT_REFLOG_MAX_ENTRIES = 1_000;
@@ -1225,7 +1229,18 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
     execute({
       operation: "GitVcsDriver.checkpoints.listChangedPaths",
       cwd,
-      args: ["diff-tree", "-r", "-z", "--no-renames", "--name-only", fromRevision, toRevision],
+      args: [
+        ...(process.platform === "win32" ? ["--no-lazy-fetch"] : []),
+        "diff-tree",
+        "--no-ext-diff",
+        "--no-textconv",
+        "-r",
+        "-z",
+        "--no-renames",
+        "--name-only",
+        fromRevision,
+        toRevision,
+      ],
       maxOutputBytes: CHECKPOINT_ENTRIES_MAX_OUTPUT_BYTES,
     }).pipe(
       Effect.map((result) =>
@@ -1477,7 +1492,13 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
     execute({
       operation: "GitVcsDriver.checkpoints.resolveHeadCommitAndTree",
       cwd,
-      args: ["rev-parse", "--quiet", "HEAD^{commit}", "HEAD^{tree}"],
+      args: [
+        ...(process.platform === "win32" ? ["--no-lazy-fetch"] : []),
+        "rev-parse",
+        "--quiet",
+        "HEAD^{commit}",
+        "HEAD^{tree}",
+      ],
       allowNonZeroExit: true,
     }).pipe(
       Effect.map((result) => {
@@ -1585,6 +1606,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
         operation: "GitVcsDriver.checkpoints.resolveHeadAndCheckoutDirs",
         cwd,
         args: [
+          ...(process.platform === "win32" ? ["--no-lazy-fetch"] : []),
           "rev-parse",
           "--path-format=absolute",
           "--show-toplevel",
@@ -2037,7 +2059,17 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
         const result = yield* execute({
           operation,
           cwd: input.cwd,
-          args: ["diff-tree", "-r", "-z", "--no-renames", input.fromCommit, input.toCommit],
+          args: [
+            ...(process.platform === "win32" ? ["--no-lazy-fetch"] : []),
+            "diff-tree",
+            "--no-ext-diff",
+            "--no-textconv",
+            "-r",
+            "-z",
+            "--no-renames",
+            input.fromCommit,
+            input.toCommit,
+          ],
           maxOutputBytes: CHECKPOINT_ENTRIES_MAX_OUTPUT_BYTES,
         });
         if (result.stdoutTruncated) {
@@ -2224,12 +2256,17 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
         } catch {
           return false;
         }
+        // Preserve Windows CRLF line endings when Git's blobs are LF
+        // (`core.autocrlf=true` / `.gitattributes text=auto`) without mangling
+        // repos where CRLF is stored verbatim in Git (`core.autocrlf=false`).
+        const diskIsPureCrlf = content.includes("\r\n") && !/(?:^|[^\r])\n/u.test(content);
         const endsWithNewline = content.endsWith("\n");
 
         let currentLines = content.split("\n");
         if (endsWithNewline) {
           currentLines.pop();
         }
+        let normalizedCrlfToLf = false;
         let appliedStepCount = 0;
 
         for (const step of input.steps) {
@@ -2249,6 +2286,20 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
           if (editRegions.length === 0) {
             // The snapshots are identical for this path; nothing to undo.
             continue;
+          }
+
+          if (diskIsPureCrlf && !normalizedCrlfToLf) {
+            const blobUsesCrlf = editRegions.some(
+              (region) =>
+                region.baseLines.some((line) => line.endsWith("\r")) ||
+                region.newLines.some((line) => line.endsWith("\r")),
+            );
+            if (!blobUsesCrlf) {
+              currentLines = currentLines.map((line) =>
+                line.endsWith("\r") ? line.slice(0, -1) : line,
+              );
+              normalizedCrlfToLf = true;
+            }
           }
 
           // Drift is diffed blob-to-blob: comparing the snapshot commit
@@ -2316,9 +2367,12 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
           return true;
         }
 
+        const eol = normalizedCrlfToLf ? "\r\n" : "\n";
         const nextContent =
-          currentLines.length === 0 ? "" : currentLines.join("\n") + (endsWithNewline ? "\n" : "");
-        yield* fileSystem.writeFileString(absolutePath, nextContent).pipe(
+          currentLines.length === 0 ? "" : currentLines.join(eol) + (endsWithNewline ? eol : "");
+        yield* writeFileStringAtomically({ filePath: absolutePath, contents: nextContent }).pipe(
+          Effect.provideService(FileSystem.FileSystem, fileSystem),
+          Effect.provideService(Path.Path, path),
           Effect.mapError(
             (error) =>
               new VcsProcessExitError({

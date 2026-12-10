@@ -315,14 +315,8 @@ const statusTouchesGitattributes = (stdout: string): boolean => {
  * every entry in `git ls-files -v -z` is a plain `H` (no `assume-unchanged` or
  * `skip-worktree` flags).
  */
-const gitIndexSeedConfigAndFlagsEligible = (
-  settings: ReadonlyArray<ConfigEntry>,
-  verboseStdout: string | null,
-  expectedCount: number,
-): boolean => {
-  if (verboseStdout === null) {
-    return false;
-  }
+/** Config-only half of `gitIndexSeedConfigAndFlagsEligible` (checked before copying `.git/index` on Windows). */
+const gitIndexSeedConfigEligible = (settings: ReadonlyArray<ConfigEntry>): boolean => {
   const autoCrlf = lastValue(settings, "core.autocrlf")?.[1]?.trim().toLowerCase();
   if (autoCrlf === "true" || autoCrlf === "input") {
     return false;
@@ -346,6 +340,17 @@ const gitIndexSeedConfigAndFlagsEligible = (
   }
   const untrackedCache = lastValue(settings, "core.untrackedcache")?.[1]?.trim().toLowerCase();
   if (untrackedCache === "true" || untrackedCache === "keep") {
+    return false;
+  }
+  return true;
+};
+
+const gitIndexSeedConfigAndFlagsEligible = (
+  settings: ReadonlyArray<ConfigEntry>,
+  verboseStdout: string | null,
+  expectedCount: number,
+): boolean => {
+  if (verboseStdout === null || !gitIndexSeedConfigEligible(settings)) {
     return false;
   }
   const verboseEntries = splitNul(verboseStdout);
@@ -700,10 +705,14 @@ export const makeScratchIndexes = Effect.gen(function* () {
       readonly env: NodeJS.ProcessEnv;
       readonly gitCommonDir: string;
       readonly tree: string | null;
+      readonly reuseTreeIndexPath?: string;
+      readonly onReuseTreeIndexReady?: () => void;
     },
     listingEnv: NodeJS.ProcessEnv,
   ) => {
-    const listingIndex = path.join(input.gitCommonDir, scratchIndexFileName("preview"));
+    const ownsIndex = input.reuseTreeIndexPath === undefined;
+    const listingIndex =
+      input.reuseTreeIndexPath ?? path.join(input.gitCommonDir, scratchIndexFileName("preview"));
     const list = input.git(
       ["ls-files", "-z", "--full-name", "--others", "--exclude-standard", "--", ":/"],
       { ...listingEnv, GIT_INDEX_FILE: listingIndex },
@@ -712,9 +721,18 @@ export const makeScratchIndexes = Effect.gen(function* () {
     if (input.tree === null) {
       return list;
     }
-    return input
+    const readTree = input
       .git(["read-tree", input.tree], { ...input.env, GIT_INDEX_FILE: listingIndex })
-      .pipe(Effect.andThen(list), Effect.ensuring(removeIndexFiles(listingIndex)));
+      .pipe(
+        Effect.tap(() =>
+          Effect.sync(() => {
+            input.onReuseTreeIndexReady?.();
+          }),
+        ),
+      );
+    return ownsIndex
+      ? readTree.pipe(Effect.andThen(list), Effect.ensuring(removeIndexFiles(listingIndex)))
+      : readTree.pipe(Effect.andThen(list));
   };
 
   const readRuleSources = <GitError>(input: {
@@ -725,6 +743,8 @@ export const makeScratchIndexes = Effect.gen(function* () {
     readonly gitCommonDir: string;
     readonly tree: string | null;
     readonly treeId: string | null;
+    readonly reuseTreeIndexPath?: string;
+    readonly onReuseTreeIndexReady?: () => void;
     readonly preloadedConfigListing?: {
       readonly stdout: string;
       readonly stdoutTruncated?: boolean;
@@ -734,9 +754,11 @@ export const makeScratchIndexes = Effect.gen(function* () {
     readonly preloadedUntrackedFiles?: ReadonlyArray<string>;
   }) =>
     Effect.gen(function* () {
+      let preloadedSettings: ReadonlyArray<ConfigEntry> | undefined;
       if (input.preloadedConfigListing !== undefined) {
         const preloadedConfig = yield* completeOutput(input.preloadedConfigListing);
-        if (cacheUnsafe(parseConfigList(preloadedConfig), input.env)) {
+        preloadedSettings = parseConfigList(preloadedConfig);
+        if (cacheUnsafe(preloadedSettings, input.env)) {
           return null;
         }
       }
@@ -754,6 +776,12 @@ export const makeScratchIndexes = Effect.gen(function* () {
         );
       const cachedVersion = gitVersionCache.get(binKey);
       const cachedSystemVar = gitSystemAttrCache.get(sysKey);
+      const preloadedGlobalKey =
+        preloadedSettings !== undefined
+          ? globalAttrCacheKey(input.env, lastValue(preloadedSettings, "core.attributesfile")?.[1])
+          : undefined;
+      const preloadedCachedGlobalVar =
+        preloadedGlobalKey !== undefined ? gitGlobalAttrCache.get(preloadedGlobalKey) : undefined;
       const treeCacheKey =
         input.treeId !== null
           ? `${normalizeCacheDirKey(input.gitCommonDir)}\0${input.treeId}`
@@ -761,71 +789,97 @@ export const makeScratchIndexes = Effect.gen(function* () {
       const cachedTree =
         treeCacheKey !== undefined ? getCachedTreeEntries(treeCacheKey) : undefined;
       const cachedTreeEntries = input.preloadedTreeEntries ?? cachedTree?.entries;
-      const [versionText, systemVar, configListing, treeEntries, fileListing] = yield* Effect.all(
-        [
-          cachedVersion !== undefined
-            ? Effect.succeed(cachedVersion)
-            : input.git(["version"], input.env).pipe(
-                Effect.flatMap(completeOutput),
-                Effect.map((stdout) => stdout.trim()),
-                Effect.tap((value) =>
-                  Effect.sync(() => {
-                    gitVersionCache.set(binKey, value);
-                  }),
+      const [versionText, systemVar, preloadedGlobalVar, configListing, treeEntries, fileListing] =
+        yield* Effect.all(
+          [
+            cachedVersion !== undefined
+              ? Effect.succeed(cachedVersion)
+              : input.git(["version"], input.env).pipe(
+                  Effect.flatMap(completeOutput),
+                  Effect.map((stdout) => stdout.trim()),
+                  Effect.tap((value) =>
+                    Effect.sync(() => {
+                      gitVersionCache.set(binKey, value);
+                    }),
+                  ),
                 ),
-              ),
-          cachedSystemVar !== undefined
-            ? Effect.succeed(cachedSystemVar)
-            : gitVar("GIT_ATTR_SYSTEM").pipe(
-                Effect.tap((value) =>
-                  Effect.sync(() => {
-                    gitSystemAttrCache.set(sysKey, value);
-                  }),
+            cachedSystemVar !== undefined
+              ? Effect.succeed(cachedSystemVar)
+              : gitVar("GIT_ATTR_SYSTEM").pipe(
+                  Effect.tap((value) =>
+                    Effect.sync(() => {
+                      gitSystemAttrCache.set(sysKey, value);
+                    }),
+                  ),
                 ),
-              ),
-          input.preloadedConfigListing !== undefined
-            ? Effect.succeed(input.preloadedConfigListing)
-            : input.git(["config", "-z", "--list"], input.env),
-          input.tree === null
-            ? Effect.succeed<ReadonlyArray<IndexEntry>>([])
-            : cachedTreeEntries !== undefined
-              ? Effect.succeed(cachedTreeEntries)
-              : input
-                  .git(["ls-tree", "-r", "-z", "--full-tree", input.tree], input.env, {
-                    maxOutputBytes: LISTING_MAX_OUTPUT_BYTES,
-                  })
-                  .pipe(
-                    Effect.flatMap(completeOutput),
-                    Effect.map((stdout) => parseEntries(stdout, 2)),
-                    Effect.tap((entries) =>
-                      treeCacheKey !== undefined
-                        ? Effect.sync(() => {
-                            setCachedTreeEntries(treeCacheKey, entries);
-                          })
-                        : Effect.void,
+            preloadedGlobalKey === undefined
+              ? Effect.succeed<string | undefined>(undefined)
+              : preloadedCachedGlobalVar !== undefined
+                ? Effect.succeed<string | undefined>(preloadedCachedGlobalVar)
+                : gitVar("GIT_ATTR_GLOBAL").pipe(
+                    Effect.tap((value) =>
+                      Effect.sync(() => {
+                        gitGlobalAttrCache.set(preloadedGlobalKey, value);
+                      }),
                     ),
                   ),
-          input.preloadedUntrackedFiles !== undefined
-            ? Effect.succeed(null)
-            : listUntracked(input, listingEnv),
-        ],
-        { concurrency: "unbounded" },
-      );
+            input.preloadedConfigListing !== undefined
+              ? Effect.succeed(input.preloadedConfigListing)
+              : input.git(["config", "-z", "--list"], input.env),
+            input.tree === null
+              ? Effect.succeed<ReadonlyArray<IndexEntry>>([])
+              : cachedTreeEntries !== undefined
+                ? Effect.succeed(cachedTreeEntries)
+                : input
+                    .git(
+                      [
+                        ...(process.platform === "win32" ? ["--no-lazy-fetch"] : []),
+                        "ls-tree",
+                        "-r",
+                        "-z",
+                        "--full-tree",
+                        input.tree,
+                      ],
+                      input.env,
+                      {
+                        maxOutputBytes: LISTING_MAX_OUTPUT_BYTES,
+                      },
+                    )
+                    .pipe(
+                      Effect.flatMap(completeOutput),
+                      Effect.map((stdout) => parseEntries(stdout, 2)),
+                      Effect.tap((entries) =>
+                        treeCacheKey !== undefined
+                          ? Effect.sync(() => {
+                              setCachedTreeEntries(treeCacheKey, entries);
+                            })
+                          : Effect.void,
+                      ),
+                    ),
+            input.preloadedUntrackedFiles !== undefined
+              ? Effect.succeed(null)
+              : listUntracked(input, listingEnv),
+          ],
+          { concurrency: "unbounded" },
+        );
 
-      const initialSettings = parseConfigList(yield* completeOutput(configListing));
+      const initialSettings =
+        preloadedSettings ?? parseConfigList(yield* completeOutput(configListing));
       const configuredGlobalAttr = lastValue(initialSettings, "core.attributesfile")?.[1];
       const globalKey = globalAttrCacheKey(input.env, configuredGlobalAttr);
       const cachedGlobalVar = gitGlobalAttrCache.get(globalKey);
       const globalVar =
-        cachedGlobalVar !== undefined
-          ? cachedGlobalVar
-          : yield* gitVar("GIT_ATTR_GLOBAL").pipe(
-              Effect.tap((value) =>
-                Effect.sync(() => {
-                  gitGlobalAttrCache.set(globalKey, value);
-                }),
-              ),
-            );
+        preloadedGlobalVar !== undefined
+          ? preloadedGlobalVar
+          : cachedGlobalVar !== undefined
+            ? cachedGlobalVar
+            : yield* gitVar("GIT_ATTR_GLOBAL").pipe(
+                Effect.tap((value) =>
+                  Effect.sync(() => {
+                    gitGlobalAttrCache.set(globalKey, value);
+                  }),
+                ),
+              );
       // `ls-files --others` names a nested repository by its folder, `sub/`.
       const untrackedFiles =
         input.preloadedUntrackedFiles !== undefined
@@ -1268,7 +1322,57 @@ export const makeScratchIndexes = Effect.gen(function* () {
                 { concurrency: 2 },
               ).pipe(Effect.map(([rootAttr, infoAttr]) => rootAttr || infoAttr))
             : false;
-          const seededFromGitIndex = canTryGitIndexSeed && !hasKnownAttributesFile;
+          let seededFromGitIndex = canTryGitIndexSeed && !hasKnownAttributesFile;
+          // Git for Windows defaults to `core.autocrlf=true`, which makes cold
+          // `.git/index` seeding ineligible. Check `config -z --list` (and
+          // preload `ls-tree`, which both paths reuse) BEFORE copying
+          // `.git/index` and spawning `ls-files -s`/`-v` on Windows.
+          if (seededFromGitIndex && process.platform === "win32") {
+            const treeCacheKey = `${normalizeCacheDirKey(gitCommonDir)}\0${treeId}`;
+            const cachedTree = getCachedTreeEntries(treeCacheKey);
+            const precheck = yield* recoverNonTimeout(
+              Effect.all(
+                {
+                  configListing: input.git(["config", "-z", "--list"], baseEnv),
+                  treeData:
+                    cachedTree !== undefined
+                      ? Effect.succeed(cachedTree)
+                      : input
+                          .git(
+                            ["--no-lazy-fetch", "ls-tree", "-r", "-z", "--full-tree", input.tree!],
+                            baseEnv,
+                            { maxOutputBytes: LISTING_MAX_OUTPUT_BYTES },
+                          )
+                          .pipe(
+                            Effect.flatMap(completeOutput),
+                            Effect.map((stdout) => parseEntries(stdout, 2)),
+                            Effect.map((entries) => setCachedTreeEntries(treeCacheKey, entries)),
+                          ),
+                },
+                { concurrency: "unbounded" },
+              ),
+              null,
+            );
+            if (precheck === null) {
+              seededFromGitIndex = false;
+            } else {
+              preloadedConfigListing = precheck.configListing;
+              preloadedTreeEntries = precheck.treeData.entries;
+              preloadedTreeFolders = precheck.treeData.folders;
+              const initialSettings = parseConfigList(precheck.configListing.stdout);
+              if (
+                precheck.configListing.stdoutTruncated === true ||
+                cacheUnsafe(initialSettings, baseEnv) ||
+                !gitIndexSeedConfigEligible(initialSettings) ||
+                precheck.treeData.entries.some(
+                  (entry) =>
+                    entry.path === ".gitattributes" || entry.path.endsWith("/.gitattributes"),
+                )
+              ) {
+                seededFromGitIndex = false;
+              }
+            }
+          }
           if (candidateName !== undefined || seededFromGitIndex) {
             const fast = allocateIndex();
             const preparedSeed =
@@ -1328,9 +1432,20 @@ export const makeScratchIndexes = Effect.gen(function* () {
                 cachedTree !== undefined
                   ? Effect.succeed(cachedTree)
                   : input
-                      .git(["ls-tree", "-r", "-z", "--full-tree", input.tree!], baseEnv, {
-                        maxOutputBytes: LISTING_MAX_OUTPUT_BYTES,
-                      })
+                      .git(
+                        [
+                          ...(process.platform === "win32" ? ["--no-lazy-fetch"] : []),
+                          "ls-tree",
+                          "-r",
+                          "-z",
+                          "--full-tree",
+                          input.tree!,
+                        ],
+                        baseEnv,
+                        {
+                          maxOutputBytes: LISTING_MAX_OUTPUT_BYTES,
+                        },
+                      )
                       .pipe(
                         Effect.flatMap(completeOutput),
                         Effect.map((stdout) => parseEntries(stdout, 2)),
@@ -1342,12 +1457,16 @@ export const makeScratchIndexes = Effect.gen(function* () {
               // `git status`: skipping `status` when the index does not match
               // HEAD avoids scanning the whole working tree only to discard
               // the result and fall through to `stageOverCache`.
+              const loadConfigListing = () =>
+                preloadedConfigListing !== undefined
+                  ? Effect.succeed(preloadedConfigListing)
+                  : input.git(["config", "-z", "--list"], baseEnv);
               const wave1 = seededFromGitIndex
                 ? yield* recoverNonTimeout(
                     Effect.gen(function* () {
                       const preflight = yield* Effect.all(
                         {
-                          configListing: input.git(["config", "-z", "--list"], baseEnv),
+                          configListing: loadConfigListing(),
                           treeData: loadTreeData(),
                           cachedEntries: listingWith(fast.env, ["ls-files", "-s", "-z"]).pipe(
                             Effect.map(parseStageZeroIndexEntries),
@@ -1664,6 +1783,15 @@ export const makeScratchIndexes = Effect.gen(function* () {
           }
         }
 
+        const allocateListingTreeIndex = () => {
+          const nextIndexPath = path.join(gitCommonDir, scratchIndexFileName("preview"));
+          allocatedIndexPaths.push(nextIndexPath);
+          const nextEnv: NodeJS.ProcessEnv = { ...baseEnv, GIT_INDEX_FILE: nextIndexPath };
+          return { indexPath: nextIndexPath, env: nextEnv } as const;
+        };
+        const prebuiltTreeIndex = input.tree !== null ? allocateListingTreeIndex() : undefined;
+        let prebuiltTreeIndexReady = false;
+        let prebuiltTreeIndexConsumed = false;
         const ruleSourcesResult = yield* readRuleSources({
           ...rulesInput,
           cwd: input.cwd,
@@ -1671,6 +1799,14 @@ export const makeScratchIndexes = Effect.gen(function* () {
           gitCommonDir,
           tree: input.tree,
           treeId,
+          ...(prebuiltTreeIndex !== undefined
+            ? {
+                reuseTreeIndexPath: prebuiltTreeIndex.indexPath,
+                onReuseTreeIndexReady: () => {
+                  prebuiltTreeIndexReady = true;
+                },
+              }
+            : {}),
           ...(preloadedConfigListing !== undefined ? { preloadedConfigListing } : {}),
           ...(preloadedTreeEntries !== undefined ? { preloadedTreeEntries } : {}),
           ...(preloadedTreeFolders !== undefined ? { preloadedTreeFolders } : {}),
@@ -1977,11 +2113,24 @@ export const makeScratchIndexes = Effect.gen(function* () {
             } else {
               yield* consumePreloadedLinkedCache();
             }
-            // Allocate a fresh scratch path for every cold build so a surviving
-            // `.lock` or Windows sharing lock from an earlier attempt cannot interfere.
-            const cold = allocateIndex();
-            if (input.tree !== null) {
-              yield* input.git(["read-tree", input.tree], cold.env);
+            // Reuse the read-tree index built during `listUntracked` on the
+            // first cold build (skipping a duplicate `git read-tree`); allocate
+            // a fresh scratch path on any retry so a surviving `.lock` or
+            // Windows sharing lock from an earlier attempt cannot interfere.
+            let cold: { readonly indexPath: string; readonly env: NodeJS.ProcessEnv };
+            if (
+              input.tree !== null &&
+              prebuiltTreeIndex !== undefined &&
+              prebuiltTreeIndexReady &&
+              !prebuiltTreeIndexConsumed
+            ) {
+              prebuiltTreeIndexConsumed = true;
+              cold = prebuiltTreeIndex;
+            } else {
+              cold = allocateIndex();
+              if (input.tree !== null) {
+                yield* input.git(["read-tree", input.tree], cold.env);
+              }
             }
             if (input.stageCheckout === true) {
               yield* stageWith(cold.env);

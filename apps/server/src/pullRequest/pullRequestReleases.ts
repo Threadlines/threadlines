@@ -23,12 +23,15 @@ const FIRST_PARENT_WALK_LIMIT = 500;
 const GIT_MAX_BUFFER_BYTES = 8 * 1024 * 1024;
 const DEFAULT_BASE_BRANCH_CANDIDATES = ["main", "master"] as const;
 
-const BACKGROUND_GIT_ENV: NodeJS.ProcessEnv = {
-  ...process.env,
-  GCM_INTERACTIVE: "Never",
-  GIT_TERMINAL_PROMPT: "0",
-  SSH_ASKPASS_REQUIRE: "never",
-};
+function buildBackgroundGitEnv(): NodeJS.ProcessEnv {
+  return {
+    ...process.env,
+    GCM_INTERACTIVE: "Never",
+    GIT_OPTIONAL_LOCKS: "0",
+    GIT_TERMINAL_PROMPT: "0",
+    SSH_ASKPASS_REQUIRE: "never",
+  };
+}
 
 const SEMVER_TAG_PATTERN =
   /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/u;
@@ -220,7 +223,7 @@ function runGit(
       args,
       {
         cwd,
-        env: BACKGROUND_GIT_ENV,
+        env: buildBackgroundGitEnv(),
         timeout: options?.timeoutMs ?? LOCAL_COMMAND_TIMEOUT_MS,
         maxBuffer: GIT_MAX_BUFFER_BYTES,
         windowsHide: true,

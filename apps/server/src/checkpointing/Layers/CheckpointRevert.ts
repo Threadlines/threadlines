@@ -316,47 +316,64 @@ const make = Effect.gen(function* () {
       return contested;
     }
 
+    const turnCounts: number[] = [];
     for (
       let turnCount = input.targetTurnCount + 1;
       turnCount <= input.currentTurnCount;
       turnCount += 1
     ) {
-      const checkpoint = input.checkpoints.find((entry) => entry.checkpointTurnCount === turnCount);
-      let preTurnCommit = yield* checkpointStore.resolveCheckpointCommit({
-        cwd: input.cwd,
-        checkpointRef: checkpointPreTurnRefForThreadTurnCount(input.threadId, turnCount),
-      });
-      if (!preTurnCommit && checkpoint) {
-        preTurnCommit = yield* checkpointStore.resolveCheckpointCommit({
-          cwd: input.cwd,
-          checkpointRef: checkpointPreTurnRefForThreadTurn(input.threadId, checkpoint.turnId),
-        });
-      }
-      if (!preTurnCommit) {
-        continue;
-      }
+      turnCounts.push(turnCount);
+    }
 
-      const previousCheckpointRef =
-        turnCount === input.targetTurnCount + 1
-          ? input.targetCheckpointRef
-          : (input.checkpoints.find((entry) => entry.checkpointTurnCount === turnCount - 1)
-              ?.checkpointRef ?? checkpointRefForThreadTurn(input.threadId, turnCount - 1));
-      const previousCommit = yield* checkpointStore.resolveCheckpointCommit({
-        cwd: input.cwd,
-        checkpointRef: previousCheckpointRef,
-        fallbackToHead: turnCount - 1 === 0,
-      });
-      if (!previousCommit || previousCommit === preTurnCommit) {
-        continue;
-      }
+    const perTurnPaths = yield* Effect.forEach(
+      turnCounts,
+      (turnCount) =>
+        Effect.gen(function* () {
+          const checkpoint = input.checkpoints.find(
+            (entry) => entry.checkpointTurnCount === turnCount,
+          );
+          const previousCheckpointRef =
+            turnCount === input.targetTurnCount + 1
+              ? input.targetCheckpointRef
+              : (input.checkpoints.find((entry) => entry.checkpointTurnCount === turnCount - 1)
+                  ?.checkpointRef ?? checkpointRefForThreadTurn(input.threadId, turnCount - 1));
+          let [preTurnCommit, previousCommit] = yield* Effect.all(
+            [
+              checkpointStore.resolveCheckpointCommit({
+                cwd: input.cwd,
+                checkpointRef: checkpointPreTurnRefForThreadTurnCount(input.threadId, turnCount),
+              }),
+              checkpointStore.resolveCheckpointCommit({
+                cwd: input.cwd,
+                checkpointRef: previousCheckpointRef,
+                fallbackToHead: turnCount - 1 === 0,
+              }),
+            ],
+            { concurrency: "unbounded" },
+          );
+          if (!preTurnCommit && checkpoint) {
+            preTurnCommit = yield* checkpointStore.resolveCheckpointCommit({
+              cwd: input.cwd,
+              checkpointRef: checkpointPreTurnRefForThreadTurn(input.threadId, checkpoint.turnId),
+            });
+          }
+          if (!preTurnCommit || !previousCommit || previousCommit === preTurnCommit) {
+            return [] as ReadonlyArray<string>;
+          }
 
-      const gapEntries = yield* checkpointStore.diffCheckpointEntries({
-        cwd: input.cwd,
-        fromCommit: previousCommit,
-        toCommit: preTurnCommit,
-      });
-      for (const entry of gapEntries) {
-        contested.add(normalizeCheckpointFilePath(entry.path));
+          const gapEntries = yield* checkpointStore.diffCheckpointEntries({
+            cwd: input.cwd,
+            fromCommit: previousCommit,
+            toCommit: preTurnCommit,
+          });
+          return gapEntries.map((entry) => normalizeCheckpointFilePath(entry.path));
+        }),
+      { concurrency: 8 },
+    );
+
+    for (const paths of perTurnPaths) {
+      for (const filePath of paths) {
+        contested.add(filePath);
       }
     }
 

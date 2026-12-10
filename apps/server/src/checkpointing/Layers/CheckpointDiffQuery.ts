@@ -63,13 +63,16 @@ export function pathAtRangeStart(
   path: string,
 ): string | null {
   const normalize = (value: string) => value.replaceAll("\\", "/");
+  const compareKey = (value: string) =>
+    process.platform === "win32" ? normalize(value).toLowerCase() : normalize(value);
   let name = normalize(path);
   let touched = false;
   const newestFirst = checkpointsInRange.toSorted(
     (left, right) => right.checkpointTurnCount - left.checkpointTurnCount,
   );
   for (const checkpoint of newestFirst) {
-    const entry = checkpoint.files.find((file) => normalize(file.path) === name);
+    const targetKey = compareKey(name);
+    const entry = checkpoint.files.find((file) => compareKey(file.path) === targetKey);
     if (!entry) {
       continue;
     }

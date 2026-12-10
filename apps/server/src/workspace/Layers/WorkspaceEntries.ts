@@ -694,7 +694,16 @@ export const makeWorkspaceEntries = Effect.gen(function* () {
           return (await fsPromises.stat(absolutePath)).isFile();
         } catch (error) {
           const code = (error as NodeJS.ErrnoException | undefined)?.code;
-          if (code === "ENOENT" || code === "ENOTDIR") return false;
+          if (
+            code === "ENOENT" ||
+            code === "ENOTDIR" ||
+            // On Windows, queries containing `:`, `*`, `?`, or reserved names
+            // (`CON`, `NUL`) cause `fs.stat` to fail with EINVAL/EPERM.
+            (process.platform === "win32" &&
+              (code === "EINVAL" || code === "EPERM" || code === "EACCES"))
+          ) {
+            return false;
+          }
           throw error;
         }
       },
@@ -730,8 +739,20 @@ export const makeWorkspaceEntries = Effect.gen(function* () {
     const wanted = query.toLowerCase();
     const ending = `/${wanted}`;
     const endingFiles: SearchableWorkspaceEntry[] = [];
+    const atQueryNormalized =
+      atQuery === null
+        ? null
+        : process.platform === "win32"
+          ? atQuery.normalizedPath
+          : atQuery.path;
     for (const entry of index.entries) {
-      if (entry.kind !== "file" || entry.path === atQuery?.path) continue;
+      if (entry.kind !== "file") continue;
+      if (
+        atQueryNormalized !== null &&
+        (process.platform === "win32" ? entry.normalizedPath : entry.path) === atQueryNormalized
+      ) {
+        continue;
+      }
       if (entry.normalizedPath === wanted || entry.normalizedPath.endsWith(ending)) {
         endingFiles.push(entry);
       }

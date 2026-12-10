@@ -7,7 +7,7 @@ import * as Context from "effect/Context";
 import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import { validateCustomGitBinaryPath } from "@threadlines/shared/git";
-import { makeCommandPathResolver } from "@threadlines/shared/shell";
+import { resolveCommandPath } from "@threadlines/shared/shell";
 
 export class InvalidGitBinaryPathError extends Data.TaggedError("InvalidGitBinaryPathError")<{
   readonly message: string;
@@ -106,24 +106,67 @@ const REV_PARSE_OPTIONS = new Set([
 const GIT_VAR_READ_NAMES = new Set(["GIT_ATTR_GLOBAL", "GIT_ATTR_SYSTEM"]);
 const REV_LIST_OPTIONS = new Set(["--count", "--left-right"]);
 const SHOW_REF_OPTIONS = new Set(["--verify", "--quiet", "-q"]);
+const WORKTREE_LIST_OPTIONS = new Set(["--porcelain", "-z"]);
+const LS_FILES_INDEX_OPTIONS = new Set([
+  "-s",
+  "--stage",
+  "-v",
+  "-z",
+  "-c",
+  "--cached",
+  "--full-name",
+  "--error-unmatch",
+]);
+const CHECK_IGNORE_OPTIONS = new Set(["-z", "--stdin", "--no-index", "-v", "--non-matching"]);
+const LS_TREE_OPTIONS = new Set([
+  "-r",
+  "-z",
+  "--full-tree",
+  "--name-only",
+  "-d",
+  "-t",
+  "-l",
+  "--long",
+]);
+const CAT_FILE_SAFE_OPTIONS = new Set(["-t", "-s", "-e"]);
+const DIFF_TREE_SAFE_OPTIONS = new Set([
+  "--no-commit-id",
+  "--name-only",
+  "--name-status",
+  "--numstat",
+  "--raw",
+  "-r",
+  "-z",
+  "--root",
+  "--no-renames",
+  "-M",
+  "--no-ext-diff",
+  "--no-textconv",
+]);
+const MERGE_BASE_OPTIONS = new Set(["--is-ancestor", "--all", "--octopus", "--fork-point"]);
 
 /** A revision that names a commit or ref: no `:path`, no tree or blob peeling. */
-function isCommitRevision(arg: string): boolean {
+function isCommitRevision(arg: string, allowTreePeel = false): boolean {
   if (arg.length === 0 || arg.includes(":") || /\s/.test(arg)) {
     return false;
   }
   const peel = arg.indexOf("^{");
-  return peel === -1 || arg.slice(peel) === "^{commit}";
+  return (
+    peel === -1 ||
+    arg.slice(peel) === "^{commit}" ||
+    (allowTreePeel && arg.slice(peel) === "^{tree}")
+  );
 }
 
 /**
- * True for the git commands that only read refs, config or commits and start
- * no other program: no hook, fsmonitor, filter, pager, signature check,
+ * True for the git commands that only read refs, config, index, or commits and
+ * start no other program: no hook, fsmonitor, filter, pager, signature check,
  * credential helper or fetch. Only these may skip the launcher and the
  * console.
  */
 export function isPlainGitRead(args: ReadonlyArray<string>): boolean {
   let index = 0;
+  let noLazyFetch = false;
   while (index < args.length) {
     const arg = args[index] ?? "";
     if (GLOBAL_OPTIONS_WITH_VALUE.has(arg)) {
@@ -132,6 +175,9 @@ export function isPlainGitRead(args: ReadonlyArray<string>): boolean {
     }
     if (!arg.startsWith("-")) {
       break;
+    }
+    if (arg === "--no-lazy-fetch") {
+      noLazyFetch = true;
     }
     if (
       !QUIET_GLOBAL_FLAGS.has(arg) &&
@@ -152,7 +198,7 @@ export function isPlainGitRead(args: ReadonlyArray<string>): boolean {
     case "rev-parse":
       return (
         options.every((option) => REV_PARSE_OPTIONS.has(option)) &&
-        positionals.every(isCommitRevision)
+        positionals.every((arg) => isCommitRevision(arg, noLazyFetch))
       );
     case "rev-list": {
       const [range] = positionals;
@@ -173,7 +219,7 @@ export function isPlainGitRead(args: ReadonlyArray<string>): boolean {
     case "symbolic-ref":
       return (
         positionals.length === 1 &&
-        positionals.every(isCommitRevision) &&
+        positionals.every((arg) => isCommitRevision(arg)) &&
         options.every((option) => SYMBOLIC_REF_OPTIONS.has(option))
       );
     case "config": {
@@ -194,6 +240,54 @@ export function isPlainGitRead(args: ReadonlyArray<string>): boolean {
         positionals[0] === "get-url" &&
         positionals.length === 2 &&
         options.every((option) => option === "--push" || option === "--all")
+      );
+    case "worktree":
+      return (
+        positionals.length === 1 &&
+        positionals[0] === "list" &&
+        options.every((option) => WORKTREE_LIST_OPTIONS.has(option))
+      );
+    case "ls-files":
+      // Pure index reads (`-s`/`-v`/`-c`) never scan the working tree, invoke
+      // fsmonitor, or trigger promisor fetches.
+      return (
+        options.length > 0 &&
+        options.every((option) => LS_FILES_INDEX_OPTIONS.has(option)) &&
+        positionals.length === 0
+      );
+    case "check-ignore":
+      return options.every((option) => CHECK_IGNORE_OPTIONS.has(option));
+    case "ls-tree":
+      return (
+        noLazyFetch &&
+        positionals.length === 1 &&
+        isCommitRevision(positionals[0] ?? "", true) &&
+        options.every((option) => LS_TREE_OPTIONS.has(option))
+      );
+    case "cat-file":
+      return (
+        noLazyFetch &&
+        options.length === 1 &&
+        options.every((option) => CAT_FILE_SAFE_OPTIONS.has(option)) &&
+        positionals.length === 1 &&
+        isCommitRevision(positionals[0] ?? "", true)
+      );
+    case "merge-base":
+      return (
+        noLazyFetch &&
+        positionals.length >= 2 &&
+        positionals.every((arg) => isCommitRevision(arg)) &&
+        options.every((option) => MERGE_BASE_OPTIONS.has(option))
+      );
+    case "diff-tree":
+      return (
+        noLazyFetch &&
+        options.includes("--no-ext-diff") &&
+        options.includes("--no-textconv") &&
+        options.every((option) => DIFF_TREE_SAFE_OPTIONS.has(option)) &&
+        positionals.length >= 1 &&
+        positionals.length <= 2 &&
+        positionals.every((arg) => isCommitRevision(arg, true))
       );
     case "version":
       return options.length === 0 && positionals.length === 0;
@@ -234,7 +328,7 @@ export interface GitInstallProbeShape {
 
 const defaultProbe: GitInstallProbeShape = {
   platform: process.platform,
-  findOnPath: (env) => makeCommandPathResolver({ platform: "win32", env })("git"),
+  findOnPath: (env) => resolveCommandPath("git", { platform: "win32", env }),
   isFile: (path) => {
     try {
       return statSync(path).isFile();

@@ -1056,7 +1056,7 @@ export const makeStandbyWorktreePool = (options?: StandbyWorktreePoolOptions) =>
           cwd: repoRoot,
           args: ["-c", "core.longpaths=true", "worktree", "remove", worktreePath],
           allowNonZeroExit: true,
-          timeoutMs: WORKTREE_ADD_TIMEOUT_MS,
+          timeoutMs: process.platform === "win32" ? 5 * 60_000 : WORKTREE_ADD_TIMEOUT_MS,
           env: { LC_ALL: "C" },
         })
         .pipe(

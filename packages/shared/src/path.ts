@@ -3,7 +3,8 @@ export function isWindowsDrivePath(value: string): boolean {
 }
 
 export function isUncPath(value: string): boolean {
-  return value.startsWith("\\\\");
+  // Match both Windows `\\server\share` and Git-for-Windows forward-slash `//server/share` UNC paths.
+  return value.startsWith("\\\\") || /^\/\/[^/]+\/[^/]+/u.test(value);
 }
 
 export function isWindowsAbsolutePath(value: string): boolean {

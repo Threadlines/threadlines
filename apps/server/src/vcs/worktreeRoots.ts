@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off
+import { randomUUID } from "node:crypto";
 import * as NodeFs from "node:fs/promises";
 import { homedir } from "node:os";
 import * as NodePath from "node:path";
@@ -374,12 +375,27 @@ async function writeLocalSnapshotMetaAtomically(
   map: Record<string, LocalWorktreeSnapshotMeta>,
 ): Promise<void> {
   const targetPath = NodePath.join(gitCommonDir, LOCAL_SNAPSHOT_META_FILENAME);
-  const tempPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
+  const tempPath = `${targetPath}.${process.pid}.${randomUUID()}.tmp`;
   try {
     await NodeFs.writeFile(tempPath, `${JSON.stringify(map, null, 2)}\n`, "utf8");
-    await NodeFs.rename(tempPath, targetPath);
+    const maxAttempts = process.platform === "win32" ? 10 : 1;
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        await NodeFs.rename(tempPath, targetPath);
+        return;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException | null)?.code;
+        const retryable = code === "EPERM" || code === "EACCES" || code === "EBUSY";
+        if (!retryable || attempt >= maxAttempts) {
+          throw error;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+    }
   } catch {
-    await NodeFs.rm(tempPath, { force: true }).catch(() => undefined);
+    await NodeFs.rm(tempPath, { force: true, maxRetries: 6, retryDelay: 30 }).catch(
+      () => undefined,
+    );
   }
 }
 

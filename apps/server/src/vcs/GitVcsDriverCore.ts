@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import * as NodeOS from "node:os";
 
 import * as Cache from "effect/Cache";
 import * as Clock from "effect/Clock";
@@ -45,7 +46,12 @@ import {
   stripGitRemoteCredentials,
   worktreeFolderNameForBranch,
 } from "@threadlines/shared/git";
-import { areFilesystemPathsEqual } from "@threadlines/shared/path";
+import {
+  areFilesystemPathsEqual,
+  isFilesystemPathWithin,
+  normalizeFilesystemPathForComparison,
+} from "@threadlines/shared/path";
+import { removeWithWindowsRetry } from "../atomicWrite.ts";
 import { compactTraceAttributes } from "@threadlines/shared/observability";
 import { decodeJsonResult } from "@threadlines/shared/schemaJson";
 import { resolveEffectiveSourceControlSettings } from "@threadlines/shared/serverSettings";
@@ -1015,10 +1021,20 @@ const createTrace2Monitor = Effect.fn("createTrace2Monitor")(function* (
 
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const traceFilePath = yield* fs.makeTempFileScoped({
-    prefix: `threadlines-git-trace2-${process.pid}-`,
-    suffix: ".json",
-  });
+  // Avoid `makeTempFileScoped`, whose finalizer uses `Effect.orDie(rm)` with no
+  // Windows retry — a transient Defender or lingering git-hook handle on the
+  // trace file after `git commit` succeeded would otherwise crash the fiber.
+  const traceFilePath = yield* Effect.acquireRelease(
+    Effect.gen(function* () {
+      const filePath = path.join(
+        NodeOS.tmpdir(),
+        `threadlines-git-trace2-${process.pid}-${randomUUID()}.json`,
+      );
+      yield* fs.writeFileString(filePath, "");
+      return filePath;
+    }),
+    (filePath) => removeWithWindowsRetry(fs, filePath, { force: true }).pipe(Effect.ignore),
+  );
   const hookStartByChildKey = new Map<string, { hookName: string; startedAtMs: number }>();
   const traceTailState = yield* Ref.make<TraceTailState>({
     processedChars: 0,
@@ -1487,10 +1503,14 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     gitCommonDir: string,
   ): Effect.Effect<Semaphore.Semaphore> =>
     Effect.sync(() => {
-      const existing = gitMutationSemaphores.get(gitCommonDir);
+      const key =
+        process.platform === "win32"
+          ? normalizeFilesystemPathForComparison(gitCommonDir)
+          : gitCommonDir;
+      const existing = gitMutationSemaphores.get(key);
       if (existing) return existing;
       const semaphore = Semaphore.makeUnsafe(1);
-      gitMutationSemaphores.set(gitCommonDir, semaphore);
+      gitMutationSemaphores.set(key, semaphore);
       return semaphore;
     });
 
@@ -6578,16 +6598,15 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       const normalizedCwd = path.normalize(repositoryContext.resolvedCwd);
       const currentWorktreePath = snapshot.localBranches
         .flatMap((ref) => (ref.worktreePath === null ? [] : [ref.worktreePath]))
-        .filter(
-          (worktreePath) =>
-            normalizedCwd === worktreePath ||
-            normalizedCwd.startsWith(`${worktreePath}${path.sep}`),
-        )
+        .filter((worktreePath) => isFilesystemPathWithin(normalizedCwd, worktreePath))
         .toSorted((left, right) => right.length - left.length)[0];
       const localBranches = snapshot.localBranches
         .map((ref) => ({
           ...ref,
-          current: currentWorktreePath !== undefined && ref.worktreePath === currentWorktreePath,
+          current:
+            currentWorktreePath !== undefined &&
+            ref.worktreePath !== null &&
+            areFilesystemPathsEqual(ref.worktreePath, currentWorktreePath),
         }))
         .toSorted((left, right) => {
           const leftPriority = left.current ? 0 : left.isDefault ? 1 : 2;
@@ -6813,9 +6832,21 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     // `--no-track`: a thread's branch may start from a remote-tracking ref
     // (see resolveFreshWorktreeBase) and must not inherit it as upstream, or a
     // later push would target the base branch itself.
+    // `-c core.longpaths=true`: worktrees sit under `.threadlines/worktrees/...`,
+    // which easily crosses Windows' legacy 260-char MAX_PATH on deep repos.
     const args = input.newRefName
-      ? ["worktree", "add", "--no-track", "-b", input.newRefName, worktreePath, input.refName]
-      : ["worktree", "add", "--no-guess", worktreePath, input.refName];
+      ? [
+          "-c",
+          "core.longpaths=true",
+          "worktree",
+          "add",
+          "--no-track",
+          "-b",
+          input.newRefName,
+          worktreePath,
+          input.refName,
+        ]
+      : ["-c", "core.longpaths=true", "worktree", "add", "--no-guess", worktreePath, input.refName];
 
     // Untranslated messages: the errors matched here and in
     // undoFailedWorktreeAdd, and the `initializing` lock reason git leaves on an

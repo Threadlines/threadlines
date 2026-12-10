@@ -17,6 +17,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
+import { renameWithWindowsRetry, removeWithWindowsRetry } from "../atomicWrite.ts";
 
 export const FILE_ORIGINAL_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 /** How old a leftover from a cut-short write must be before pruning removes it. */
@@ -89,12 +90,15 @@ export const makeFileOriginals = Effect.fn("makeFileOriginals")(function* (direc
    * Flushes the folder's entries, so a rename in it survives a power cut.
    * Best effort: Windows can't open a folder, and flushes renames itself.
    */
-  const syncDirectory = Effect.scoped(
-    Effect.gen(function* () {
-      const handle = yield* fileSystem.open(directory, { flag: "r" });
-      yield* handle.sync;
-    }),
-  ).pipe(Effect.ignore);
+  const syncDirectory =
+    process.platform === "win32"
+      ? Effect.void
+      : Effect.scoped(
+          Effect.gen(function* () {
+            const handle = yield* fileSystem.open(directory, { flag: "r" });
+            yield* handle.sync;
+          }),
+        ).pipe(Effect.ignore);
 
   /**
    * Writes `bytes` to `target` so that a crash leaves either nothing or the
@@ -112,10 +116,16 @@ export const makeFileOriginals = Effect.fn("makeFileOriginals")(function* (direc
         yield* file.writeAll(bytes);
         yield* file.sync;
       }),
-    ).pipe(Effect.onError(() => fileSystem.remove(temp, { force: true }).pipe(Effect.ignore)));
-    yield* fileSystem
-      .rename(temp, target)
-      .pipe(Effect.onError(() => fileSystem.remove(temp, { force: true }).pipe(Effect.ignore)));
+    ).pipe(
+      Effect.onError(() =>
+        removeWithWindowsRetry(fileSystem, temp, { force: true }).pipe(Effect.ignore),
+      ),
+    );
+    yield* renameWithWindowsRetry(fileSystem, temp, target).pipe(
+      Effect.onError(() =>
+        removeWithWindowsRetry(fileSystem, temp, { force: true }).pipe(Effect.ignore),
+      ),
+    );
     yield* syncDirectory;
   });
 

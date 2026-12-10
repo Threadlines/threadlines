@@ -56,6 +56,24 @@ describe("isPlainGitRead", () => {
       ["version"],
       ["var", "GIT_ATTR_GLOBAL"],
       ["var", "GIT_ATTR_SYSTEM"],
+      ["worktree", "list", "--porcelain"],
+      ["ls-files", "-s", "-z"],
+      ["ls-files", "-v", "-z"],
+      ["check-ignore", "--stdin", "-z"],
+      ["--no-lazy-fetch", "rev-parse", "HEAD^{tree}"],
+      ["--no-lazy-fetch", "ls-tree", "-r", "-z", "--full-tree", "HEAD"],
+      ["--no-lazy-fetch", "cat-file", "-t", "HEAD"],
+      ["--no-lazy-fetch", "merge-base", "HEAD", "main"],
+      [
+        "--no-lazy-fetch",
+        "diff-tree",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-commit-id",
+        "--name-only",
+        "-r",
+        "HEAD",
+      ],
     ]) {
       expect(isPlainGitRead(args), args.join(" ")).toBe(true);
     }
@@ -188,9 +206,11 @@ describe("probeGitInstall", () => {
 describe("custom gitBinaryPath launch", () => {
   it.effect("uses explicit custom gitBinaryPath directly without falling back to PATH git", () =>
     Effect.gen(function* () {
-      const launch = yield* resolveGitLaunch(["rev-parse", "HEAD"], {}, "/opt/custom/bin/git");
+      const customGitPath =
+        process.platform === "win32" ? "C:\\Custom\\Git\\cmd\\git.exe" : "/opt/custom/bin/git";
+      const launch = yield* resolveGitLaunch(["rev-parse", "HEAD"], {}, customGitPath);
       expect(launch).toEqual({
-        command: "/opt/custom/bin/git",
+        command: customGitPath,
         explicit: true,
         env: {},
       });
@@ -202,14 +222,14 @@ describe("custom gitBinaryPath launch", () => {
       }).pipe(Effect.flip);
 
       expect(error).toBe("spawn-failed");
-      expect(attempted).toEqual(["/opt/custom/bin/git"]);
+      expect(attempted).toEqual([customGitPath]);
     }),
   );
 
   it.effect("rejects relative custom gitBinaryPath values before spawning anything", () =>
     Effect.gen(function* () {
       const launch = yield* resolveGitLaunch(["status"], {}, "./tools/git");
-      expect(launch.invalidReason).toMatch(/absolute path/iu);
+      expect(launch.invalidReason).toMatch(/absolute (?:Windows )?path/iu);
 
       const attempted: string[] = [];
       const error = yield* spawnGitWithFallback(launch, {}, (candidate) => {

@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import * as NodeOS from "node:os";
+import { renameWithWindowsRetry, removeWithWindowsRetry } from "../atomicWrite.ts";
 
 import * as Arr from "effect/Array";
 import * as Cache from "effect/Cache";
@@ -1175,7 +1177,7 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
 
-  const tempDir = process.env.TMPDIR ?? process.env.TEMP ?? process.env.TMP ?? "/tmp";
+  const tempDir = NodeOS.tmpdir();
   const canonicalizeExistingPath = (value: string) =>
     fileSystem.realPath(value).pipe(Effect.catch(() => Effect.succeed(value)));
   const normalizeStatusCacheKey = canonicalizeExistingPath;
@@ -1222,23 +1224,24 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
     readonly existed: boolean;
   }) {
     if (snapshot.existed) {
-      yield* fileSystem
-        .copyFile(snapshot.backupPath, snapshot.indexPath)
-        .pipe(
-          Effect.mapError((cause) =>
-            gitManagerError("restoreGitIndexSnapshot", "Failed to restore the Git index.", cause),
-          ),
-        );
+      const stagedRestore = `${snapshot.indexPath}.restore-${process.pid}-${randomUUID()}.tmp`;
+      yield* fileSystem.copyFile(snapshot.backupPath, stagedRestore).pipe(
+        Effect.andThen(renameWithWindowsRetry(fileSystem, stagedRestore, snapshot.indexPath)),
+        Effect.onError(() =>
+          removeWithWindowsRetry(fileSystem, stagedRestore, { force: true }).pipe(Effect.ignore),
+        ),
+        Effect.mapError((cause) =>
+          gitManagerError("restoreGitIndexSnapshot", "Failed to restore the Git index.", cause),
+        ),
+      );
       return;
     }
 
-    yield* fileSystem
-      .remove(snapshot.indexPath, { force: true })
-      .pipe(
-        Effect.mapError((cause) =>
-          gitManagerError("restoreGitIndexSnapshot", "Failed to remove the Git index.", cause),
-        ),
-      );
+    yield* removeWithWindowsRetry(fileSystem, snapshot.indexPath, { force: true }).pipe(
+      Effect.mapError((cause) =>
+        gitManagerError("restoreGitIndexSnapshot", "Failed to remove the Git index.", cause),
+      ),
+    );
   });
 
   const cleanupGitIndexSnapshot = (snapshot: { readonly backupPath: string }) =>
@@ -3086,7 +3089,9 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
     },
   );
   const status: GitManagerShape["status"] = Effect.fn("status")(function* (input) {
-    const [local, remote] = yield* Effect.all([localStatus(input), remoteStatus(input)]);
+    const [local, remote] = yield* Effect.all([localStatus(input), remoteStatus(input)], {
+      concurrency: "unbounded",
+    });
     return mergeGitStatusParts(local, remote);
   });
   const invalidateLocalStatus: GitManagerShape["invalidateLocalStatus"] = Effect.fn(
