@@ -67,30 +67,26 @@ export const WINDOWS_SERVER_TEST_FILES = [
   "src/workspace/Layers/WorkspacePaths.test.ts",
 ] as const;
 
-function resolveVpCommand(): string {
-  const localVp = resolve(
-    repoRoot,
-    "node_modules/.bin",
-    process.platform === "win32" ? "vp.cmd" : "vp",
-  );
-  return existsSync(localVp) ? localVp : "vp";
+function resolveVpInvocation(): {
+  readonly command: string;
+  readonly prefixArgs: ReadonlyArray<string>;
+} {
+  const localVpEntry = resolve(repoRoot, "node_modules/vite-plus/bin/vp");
+  if (existsSync(localVpEntry)) {
+    return { command: process.execPath, prefixArgs: [localVpEntry] };
+  }
+  return { command: "vp", prefixArgs: [] };
 }
 
 function runStep(label: string, args: ReadonlyArray<string>, cwd: string): void {
   const startedAt = performance.now();
-  const vpCommand = resolveVpCommand();
+  const { command, prefixArgs } = resolveVpInvocation();
   console.log(`\n==> [windows-ci] ${label}`);
 
-  const result =
-    process.platform === "win32" && vpCommand.toLowerCase().endsWith(".cmd")
-      ? spawnSync(process.env.ComSpec ?? "cmd.exe", ["/d", "/c", vpCommand, ...args], {
-          cwd,
-          stdio: "inherit",
-        })
-      : spawnSync(vpCommand, args, {
-          cwd,
-          stdio: "inherit",
-        });
+  const result = spawnSync(command, [...prefixArgs, ...args], {
+    cwd,
+    stdio: "inherit",
+  });
 
   const elapsedSeconds = ((performance.now() - startedAt) / 1000).toFixed(1);
   if (result.error) {
