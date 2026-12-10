@@ -1,18 +1,60 @@
-import type { PullRequestReleaseChannel } from "@threadlines/contracts";
+import type { PullRequestEntryRelease, PullRequestReleaseChannel } from "@threadlines/contracts";
 
 import { cn } from "../../lib/utils";
 import { RelativeTimeLabel } from "../RelativeTimeLabel";
 import { TooltipWrapper } from "../ui/tooltip";
 import {
+  pullRequestReleaseWord,
   shortPrereleaseTag,
   type PullRequestReleaseBucket,
   type PullRequestReleaseHeading,
 } from "./pullRequestsReleases.logic";
 
+const RELEASE_TAG_TONE: Readonly<Record<PullRequestReleaseChannel, string>> = {
+  unreleased: "bg-warning/10 text-warning-foreground dark:bg-warning/16",
+  prerelease: "bg-info/10 text-info-foreground dark:bg-info/16",
+  stable: "bg-muted text-foreground/85",
+};
+
+function bucketAriaLabel(bucket: PullRequestReleaseBucket): string {
+  const countLabel = `${bucket.count} pull request${bucket.count === 1 ? "" : "s"}`;
+  const parts = [`${bucket.label}: ${countLabel}`];
+  if (bucket.tag) {
+    parts.push(bucket.tag);
+  } else if (bucket.projectCount !== undefined && bucket.projectCount > 1) {
+    parts.push(`across ${bucket.projectCount} projects`);
+  }
+  if (bucket.projectLabel) {
+    parts.push(bucket.projectLabel);
+  }
+  return parts.join(", ");
+}
+
+function bucketTooltip(bucket: PullRequestReleaseBucket) {
+  if (bucket.tooltipLines && bucket.tooltipLines.length > 0) {
+    return (
+      <div className="flex max-w-xs flex-col gap-0.5">
+        {bucket.tooltipLines.map((line) => (
+          <div key={line.key} className="flex min-w-0 items-baseline gap-1.5">
+            {line.label ? (
+              <span className="max-w-32 shrink-0 truncate text-muted-foreground">{line.label}</span>
+            ) : null}
+            <span className={cn("min-w-0 truncate", line.mono && "font-mono")}>{line.text}</span>
+            {line.trailing ? (
+              <span className="shrink-0 text-muted-foreground">· {line.trailing}</span>
+            ) : null}
+          </div>
+        ))}
+      </div>
+    );
+  }
+  return bucket.tag ? <span className="font-mono">{bucket.tag}</span> : null;
+}
+
 /**
- * Where the project's merged work stands against its release tags, one cell
- * per bucket. Read-only about releases: a cell only narrows the list below to
- * its rows, and pressing it again shows them all.
+ * Where merged work stands against release tags, one cell per bucket.
+ * Read-only about releases: a cell only narrows the list below to its rows,
+ * and pressing it again shows them all.
  */
 export function PullRequestReleaseSummary({
   buckets,
@@ -21,13 +63,10 @@ export function PullRequestReleaseSummary({
   onToggle,
 }: {
   readonly buckets: readonly PullRequestReleaseBucket[];
-  readonly defaultBranch: string;
+  readonly defaultBranch?: string;
   readonly active: PullRequestReleaseChannel | undefined;
   readonly onToggle: (channel: PullRequestReleaseChannel | undefined) => void;
 }) {
-  // A narrow column (a phone, or beside an open pull request) keeps the count
-  // and drops the branch name it can already see in every divider.
-  const onBranch = <span className="@max-lg:hidden"> on {defaultBranch}</span>;
   return (
     <div
       role="group"
@@ -40,15 +79,25 @@ export function PullRequestReleaseSummary({
     >
       {buckets.map((bucket) => {
         const pressed = active === bucket.channel;
-        const countLabel = `${bucket.count} pull request${bucket.count === 1 ? "" : "s"}`;
-        // The tag is cut short in a narrow column, so the cell names it whole.
-        const tooltip = bucket.tag ? <span className="font-mono">{bucket.tag}</span> : null;
+        // The tag is cut short in a narrow column, and aggregate cells summarize
+        // several projects, so the tooltip names each project and full tag.
+        const tooltip = bucketTooltip(bucket);
+        const branch = bucket.defaultBranch ?? defaultBranch;
+        const unreleasedWideSuffix =
+          bucket.projectCount !== undefined && bucket.projectCount > 1 ? (
+            <span className="@max-lg:hidden"> across {bucket.projectCount} projects</span>
+          ) : branch || bucket.projectLabel ? (
+            <span className="@max-lg:hidden">
+              {branch ? ` on ${branch}` : ""}
+              {bucket.projectLabel ? ` · ${bucket.projectLabel}` : ""}
+            </span>
+          ) : null;
         const cell = (
           <button
             key={bucket.channel}
             type="button"
             aria-pressed={pressed}
-            aria-label={`${bucket.label}: ${countLabel}${bucket.tag ? `, ${bucket.tag}` : ""}`}
+            aria-label={bucketAriaLabel(bucket)}
             data-testid={`pull-requests-release-bucket-${bucket.channel}`}
             className={cn(
               "flex min-w-0 cursor-pointer flex-col items-start gap-0.5 rounded-md px-3 py-2 text-left transition-colors focus-ring",
@@ -69,22 +118,20 @@ export function PullRequestReleaseSummary({
               {bucket.channel === "unreleased" ? (
                 <span className="truncate">
                   {bucket.commitCount === undefined || bucket.commitCount === 0 ? (
-                    <>Nothing new{onBranch}</>
+                    <>Nothing new{unreleasedWideSuffix}</>
                   ) : (
                     <>
                       {bucket.commitCount} commit{bucket.commitCount === 1 ? "" : "s"}
-                      {onBranch}
+                      {unreleasedWideSuffix}
                     </>
                   )}
                 </span>
-              ) : (
+              ) : bucket.tag ? (
                 <>
                   {/* The divider below spells the whole tag; here the part that
                       changes from one prerelease to the next is what fits. */}
                   <span className="min-w-0 truncate font-mono">
-                    {bucket.channel === "prerelease" && bucket.tag
-                      ? shortPrereleaseTag(bucket.tag)
-                      : bucket.tag}
+                    {bucket.channel === "prerelease" ? shortPrereleaseTag(bucket.tag) : bucket.tag}
                   </span>
                   {bucket.taggedAt ? (
                     <span className="shrink-0 @max-lg:hidden">
@@ -92,7 +139,9 @@ export function PullRequestReleaseSummary({
                     </span>
                   ) : null}
                 </>
-              )}
+              ) : bucket.projectCount !== undefined ? (
+                <span className="truncate">{bucket.projectCount} projects</span>
+              ) : null}
             </span>
           </button>
         );
@@ -105,6 +154,29 @@ export function PullRequestReleaseSummary({
         );
       })}
     </div>
+  );
+}
+
+/**
+ * Where a merged row shipped, as a compact tinted mono tag in its meta line.
+ * Shown when the list does not group rows under tag dividers (All projects, or
+ * non-chronological sorts).
+ */
+export function PullRequestReleaseTag({ release }: { readonly release: PullRequestEntryRelease }) {
+  const { word, description } = pullRequestReleaseWord(release);
+  return (
+    <TooltipWrapper tooltip={description}>
+      <span
+        className={cn(
+          "pointer-events-auto inline-flex max-w-44 items-center truncate rounded-sm px-1.5 py-0.5 font-mono text-[11px] leading-3 tracking-[-0.01em]",
+          RELEASE_TAG_TONE[release.channel],
+        )}
+        data-testid="pull-request-row-release"
+        data-release-channel={release.channel}
+      >
+        {word}
+      </span>
+    </TooltipWrapper>
   );
 }
 

@@ -1009,7 +1009,7 @@ describe("PullRequestsView", () => {
       await rendered.cleanup();
     });
 
-    it("labels tagged rows in one word across several projects and ignores a stale bucket", async () => {
+    it("shows the release summary and distinct row tags across several projects when one is tagged", async () => {
       const otherProject = ProjectId.make("project-docs");
       const rendered = await renderPage(
         {
@@ -1026,16 +1026,16 @@ describe("PullRequestsView", () => {
           errors: [],
           projectReleases: [makeReleaseTrack()],
         },
-        // A bucket in a link with no summary to clear it hides nothing.
-        {
-          start: { state: "merged", filters: { ...EMPTY_PULL_REQUEST_FILTERS, release: "stable" } },
-        },
+        { start: { state: "merged" } },
       );
 
       await vi.waitFor(() => {
         expect(page.getByTestId("pull-requests-row").elements()).toHaveLength(9);
       });
-      expect(page.getByTestId("pull-requests-release-summary").elements()).toHaveLength(0);
+      await expect.element(page.getByTestId("pull-requests-release-summary")).toBeVisible();
+      expect(bucket("unreleased").element().textContent).toContain(
+        "3 commits on main · Threadlines",
+      );
       expect(page.getByTestId("pull-requests-release-divider").elements()).toHaveLength(0);
       expect(rowReleaseWords()).toEqual({
         "#1240": "unreleased",
@@ -1049,13 +1049,114 @@ describe("PullRequestsView", () => {
         "#77": null,
       });
 
+      // Clicking a release bucket narrows All projects to matching tagged rows.
+      await userEvent.click(bucket("prerelease"));
+      await expect.element(bucket("prerelease")).toHaveAttribute("aria-pressed", "true");
+      await vi.waitFor(() => {
+        expect(Object.keys(rowReleaseWords()).toSorted()).toEqual(["#1231", "#1235"]);
+      });
+
+      // Pressing again restores all rows, including untagged projects.
+      await userEvent.click(bucket("prerelease"));
+      await vi.waitFor(() => {
+        expect(page.getByTestId("pull-requests-row").elements()).toHaveLength(9);
+      });
+
       await rendered.cleanup();
     });
 
-    it("leaves an untagged repository's merged list as it was", async () => {
+    it("aggregates the summary strip across multiple tagged projects in All projects", async () => {
+      const cliProject = ProjectId.make("project-cli");
+      const docsProject = ProjectId.make("project-docs");
+      const rendered = await renderPage(
+        {
+          viewer: "ada",
+          entries: [
+            ...makeReleaseEntries(),
+            makeMergedEntry(
+              214,
+              "Stream headless JSON events",
+              { channel: "unreleased", commitIndex: 0 },
+              {
+                projectId: cliProject,
+                projectTitle: "CLI",
+                repository: "threadlines/cli",
+                url: "https://github.com/threadlines/cli/pull/214",
+              },
+            ),
+            makeMergedEntry(
+              212,
+              "Retry transient reconnect errors",
+              { channel: "unreleased", commitIndex: 1 },
+              {
+                projectId: cliProject,
+                projectTitle: "CLI",
+                repository: "threadlines/cli",
+                url: "https://github.com/threadlines/cli/pull/212",
+              },
+            ),
+            makeMergedEntry(
+              205,
+              "Honor NO_COLOR in subcommands",
+              { channel: "stable", tag: "v1.4.0", commitIndex: 4 },
+              {
+                projectId: cliProject,
+                projectTitle: "CLI",
+                repository: "threadlines/cli",
+                url: "https://github.com/threadlines/cli/pull/205",
+              },
+            ),
+            makeMergedEntry(77, "Fix a typo in the docs", undefined, {
+              projectId: docsProject,
+              projectTitle: "Docs",
+              repository: "threadlines/docs",
+              url: "https://github.com/threadlines/docs/pull/77",
+            }),
+          ],
+          errors: [],
+          projectReleases: [
+            makeReleaseTrack(),
+            makeReleaseTrack({
+              projectId: cliProject,
+              unreleasedCommitCount: 2,
+              prereleases: [],
+              latestStable: {
+                tag: "v1.4.0",
+                sha: SHA("e"),
+                taggedAt: "2026-08-25T12:00:00.000Z",
+                commitIndex: 4,
+              },
+            }),
+          ],
+        },
+        { start: { state: "merged" } },
+      );
+
+      await vi.waitFor(() => {
+        expect(page.getByTestId("pull-requests-row").elements()).toHaveLength(12);
+      });
+      await expect
+        .element(bucket("unreleased"))
+        .toHaveAttribute("aria-label", "Unreleased: 5 pull requests, across 2 projects");
+      expect(bucket("unreleased").element().textContent).toContain("5 commits across 2 projects");
+      const unreleasedCount = bucket("unreleased").element().querySelector("span:nth-child(2)");
+      expect(unreleasedCount?.className).toContain("text-warning-foreground");
+      expect(bucket("stable").element().textContent).toContain("2 projects");
+
+      await userEvent.click(bucket("stable"));
+      await vi.waitFor(() => {
+        expect(Object.keys(rowReleaseWords()).toSorted()).toEqual(["#1226", "#1228", "#205"]);
+      });
+
+      await rendered.cleanup();
+    });
+
+    it("leaves an untagged repository's merged list as it was and ignores a stale bucket", async () => {
       const rendered = await renderPage(
         { viewer: "ada", entries: makeReleaseEntries(), errors: [] },
-        { start: { state: "merged" } },
+        {
+          start: { state: "merged", filters: { ...EMPTY_PULL_REQUEST_FILTERS, release: "stable" } },
+        },
       );
 
       await vi.waitFor(() => {

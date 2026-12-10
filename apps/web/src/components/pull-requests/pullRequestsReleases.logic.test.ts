@@ -8,17 +8,22 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   EMPTY_PULL_REQUEST_FILTERS,
+  mergePullRequestListResults,
+  narrowPullRequests,
   type PullRequestEntry,
   type PullRequestReleaseTrack,
 } from "./pullRequests.logic";
 import {
   buildPullRequestReleaseSections,
   describeEmptyPullRequestReleaseBucket,
+  describeEmptyPullRequestReleaseSummaryBucket,
   effectivePullRequestReleaseFilter,
   isPullRequestReleaseTimelineSort,
   pullRequestReleaseBuckets,
+  pullRequestReleaseSummaryBuckets,
   pullRequestReleaseWord,
   resolveActivePullRequestReleaseTrack,
+  resolvePullRequestReleaseSummaryScope,
   shortPrereleaseTag,
 } from "./pullRequestsReleases.logic";
 
@@ -425,5 +430,441 @@ describe("release words", () => {
     expect(isPullRequestReleaseTimelineSort("oldest")).toBe(false);
     expect(isPullRequestReleaseTimelineSort("largest")).toBe(false);
     expect(isPullRequestReleaseTimelineSort("smallest")).toBe(false);
+  });
+});
+
+describe("All projects release summary", () => {
+  const CLI_PROJECT_ID = ProjectId.make("project-cli");
+  const REMOTE_ENV_ID = EnvironmentId.make("environment-remote");
+
+  function cliTrack(overrides: Partial<PullRequestReleaseTrack> = {}): PullRequestReleaseTrack {
+    return track({
+      projectId: CLI_PROJECT_ID,
+      unreleasedCommitCount: 2,
+      prereleaseCommitCount: 1,
+      latestStable: {
+        tag: "v1.4.0",
+        sha: "e".repeat(40),
+        taggedAt: "2026-08-25T12:00:00.000Z",
+        commitIndex: 4,
+      },
+      prereleases: [
+        {
+          tag: "v1.5.0-rc.2",
+          sha: "f".repeat(40),
+          taggedAt: "2026-08-31T10:00:00.000Z",
+          commitIndex: 2,
+          commitCount: 2,
+        },
+      ],
+      ...overrides,
+    });
+  }
+
+  function cliRow(
+    number: number,
+    release: PullRequestEntryRelease | undefined,
+    overrides: Partial<PullRequestListEntry> = {},
+  ): PullRequestEntry {
+    return row(number, release, {
+      projectId: CLI_PROJECT_ID,
+      projectTitle: "CLI",
+      repository: "threadlines/cli",
+      url: `https://github.com/threadlines/cli/pull/${number}`,
+      ...overrides,
+    });
+  }
+
+  it("summarizes a single tagged repo inside an All projects view with its project name", () => {
+    const docsRow = row(77, undefined, {
+      projectId: OTHER_PROJECT_ID,
+      projectTitle: "Docs",
+      repository: "threadlines/docs",
+      url: "https://github.com/threadlines/docs/pull/77",
+    });
+    const scope = resolvePullRequestReleaseSummaryScope({
+      state: "merged",
+      filters: EMPTY_PULL_REQUEST_FILTERS,
+      entries: [...ROWS, docsRow],
+      tracks: [track()],
+      workspaceRepositoryCount: 2,
+    });
+    expect(scope?.mode).toBe("single");
+    if (scope?.mode !== "single") return;
+    expect(scope.projectLabel).toBe("Threadlines");
+    // Untagged repo rows stay out of the single tagged track's entry count.
+    expect(scope.entries).toHaveLength(ROWS.length);
+
+    const buckets = pullRequestReleaseSummaryBuckets(scope);
+    expect(buckets.map((bucket) => [bucket.channel, bucket.count, bucket.projectLabel])).toEqual([
+      ["unreleased", 3, "Threadlines"],
+      ["prerelease", 2, "Threadlines"],
+      ["stable", 2, "Threadlines"],
+    ]);
+    expect(buckets[0]?.tooltipLines).toEqual([
+      { key: PROJECT_KEY, label: "Threadlines", text: "3 commits on main" },
+    ]);
+    expect(buckets[1]?.tooltipLines).toEqual([
+      { key: PROJECT_KEY, label: "Threadlines", text: NIGHTLY_NEW, mono: true },
+    ]);
+  });
+
+  it("aggregates counts and tooltips across multiple tagged repos in All projects", () => {
+    const entries = [
+      ...ROWS,
+      cliRow(214, { channel: "unreleased", commitIndex: 0 }),
+      cliRow(212, { channel: "unreleased", commitIndex: 1 }),
+      cliRow(209, { channel: "prerelease", tag: "v1.5.0-rc.2", commitIndex: 2 }),
+      cliRow(205, { channel: "stable", tag: "v1.4.0", commitIndex: 4 }),
+      row(77, undefined, {
+        projectId: OTHER_PROJECT_ID,
+        projectTitle: "Docs",
+        repository: "threadlines/docs",
+      }),
+    ];
+    const scope = resolvePullRequestReleaseSummaryScope({
+      state: "merged",
+      filters: EMPTY_PULL_REQUEST_FILTERS,
+      entries,
+      tracks: [track(), cliTrack()],
+      workspaceRepositoryCount: 3,
+    });
+    expect(scope?.mode).toBe("aggregate");
+    if (scope?.mode !== "aggregate") return;
+
+    const buckets = pullRequestReleaseSummaryBuckets(scope);
+    expect(
+      buckets.map((bucket) => ({
+        channel: bucket.channel,
+        count: bucket.count,
+        commitCount: bucket.commitCount,
+        projectCount: bucket.projectCount,
+        warn: bucket.warn,
+      })),
+    ).toEqual([
+      { channel: "unreleased", count: 5, commitCount: 5, projectCount: 2, warn: true },
+      { channel: "prerelease", count: 3, commitCount: undefined, projectCount: 2, warn: false },
+      { channel: "stable", count: 3, commitCount: undefined, projectCount: 2, warn: false },
+    ]);
+    expect(buckets[1]?.tooltipLines).toEqual([
+      {
+        key: PROJECT_KEY,
+        label: "Threadlines",
+        text: NIGHTLY_NEW,
+        trailing: "2 PRs",
+        mono: true,
+      },
+      {
+        key: `${ENVIRONMENT_ID}:${CLI_PROJECT_ID}`,
+        label: "CLI",
+        text: "v1.5.0-rc.2",
+        trailing: "1 PR",
+        mono: true,
+      },
+    ]);
+    expect(buckets[2]?.tooltipLines).toEqual([
+      {
+        key: PROJECT_KEY,
+        label: "Threadlines",
+        text: "v0.13.2",
+        trailing: "2 PRs",
+        mono: true,
+      },
+      {
+        key: `${ENVIRONMENT_ID}:${CLI_PROJECT_ID}`,
+        label: "CLI",
+        text: "v1.4.0",
+        trailing: "1 PR",
+        mono: true,
+      },
+    ]);
+  });
+
+  it("keeps the exact prerelease tag when only one of several tagged repos publishes prereleases", () => {
+    const scope = resolvePullRequestReleaseSummaryScope({
+      state: "merged",
+      filters: EMPTY_PULL_REQUEST_FILTERS,
+      entries: [...ROWS, cliRow(205, { channel: "stable", tag: "v1.4.0", commitIndex: 4 })],
+      tracks: [track(), cliTrack({ prereleases: [] })],
+      workspaceRepositoryCount: 2,
+    });
+    expect(scope?.mode).toBe("aggregate");
+    if (scope?.mode !== "aggregate") return;
+
+    const buckets = pullRequestReleaseSummaryBuckets(scope);
+    const prerelease = buckets.find((bucket) => bucket.channel === "prerelease");
+    const stable = buckets.find((bucket) => bucket.channel === "stable");
+    expect(prerelease?.tag).toBe(NIGHTLY_NEW);
+    expect(prerelease?.projectLabel).toBe("Threadlines");
+    expect(prerelease?.projectCount).toBeUndefined();
+    expect(stable?.tag).toBeUndefined();
+    expect(stable?.projectCount).toBe(2);
+  });
+
+  it("deduplicates shared repositories across Fleet environments without double-counting commits", () => {
+    const remoteProject = ProjectId.make("project-threadlines-remote");
+    const scope = resolvePullRequestReleaseSummaryScope({
+      state: "merged",
+      filters: EMPTY_PULL_REQUEST_FILTERS,
+      entries: ROWS,
+      tracks: [
+        track({ unreleasedCommitCount: 3 }),
+        track({ environmentId: REMOTE_ENV_ID, projectId: remoteProject, unreleasedCommitCount: 3 }),
+      ],
+      projects: [
+        {
+          id: PROJECT_ID,
+          environmentId: ENVIRONMENT_ID,
+          kind: "workspace",
+          name: "Threadlines",
+          cwd: "/local/threadlines",
+          repositoryIdentity: {
+            canonicalKey: "github.com/threadlines/threadlines",
+            locator: {
+              source: "git-remote",
+              remoteName: "origin",
+              remoteUrl: "https://github.com/threadlines/threadlines.git",
+            },
+            displayName: "threadlines/threadlines",
+            provider: "github",
+            owner: "threadlines",
+            name: "threadlines",
+          },
+        } as never,
+        {
+          id: remoteProject,
+          environmentId: REMOTE_ENV_ID,
+          kind: "workspace",
+          name: "Threadlines",
+          cwd: "/remote/threadlines",
+          repositoryIdentity: {
+            canonicalKey: "github.com/threadlines/threadlines",
+            locator: {
+              source: "git-remote",
+              remoteName: "origin",
+              remoteUrl: "https://github.com/threadlines/threadlines.git",
+            },
+            displayName: "threadlines/threadlines",
+            provider: "github",
+            owner: "threadlines",
+            name: "threadlines",
+          },
+        } as never,
+      ],
+      workspaceRepositoryCount: 1,
+    });
+    expect(scope?.mode).toBe("single");
+    if (scope?.mode !== "single") return;
+    expect(scope.projectLabel).toBeUndefined();
+    expect(pullRequestReleaseSummaryBuckets(scope)[0]?.commitCount).toBe(3);
+  });
+
+  it("stays null when filtered to an untagged project or off the Merged tab", () => {
+    const untaggedFilter = {
+      ...EMPTY_PULL_REQUEST_FILTERS,
+      project: `${ENVIRONMENT_ID}:${OTHER_PROJECT_ID}`,
+    };
+    expect(
+      resolvePullRequestReleaseSummaryScope({
+        state: "merged",
+        filters: untaggedFilter,
+        entries: ROWS,
+        tracks: [track()],
+      }),
+    ).toBeNull();
+    expect(
+      resolvePullRequestReleaseSummaryScope({
+        state: "open",
+        filters: EMPTY_PULL_REQUEST_FILTERS,
+        entries: ROWS,
+        tracks: [track()],
+      }),
+    ).toBeNull();
+  });
+
+  it("adopts release metadata from a secondary Fleet environment when the local checkout lacks tags", () => {
+    const remoteProject = ProjectId.make("project-threadlines-remote");
+    const merged = mergePullRequestListResults({
+      state: "merged",
+      results: [
+        {
+          environmentId: ENVIRONMENT_ID,
+          environmentLabel: "This device",
+          data: {
+            viewer: "ada",
+            entries: [
+              row(1228, undefined),
+              row(77, undefined, {
+                projectId: OTHER_PROJECT_ID,
+                projectTitle: "Docs",
+                repository: "threadlines/docs",
+                url: "https://github.com/threadlines/docs/pull/77",
+              }),
+            ],
+            errors: [],
+          },
+        },
+        {
+          environmentId: REMOTE_ENV_ID,
+          environmentLabel: "Build box",
+          data: {
+            viewer: "ada",
+            entries: [
+              row(
+                1228,
+                { channel: "stable", tag: "v1.0.0", commitIndex: 2 },
+                { projectId: remoteProject, mergeCommitSha: "b".repeat(40) },
+              ),
+            ],
+            errors: [],
+            projectReleases: [
+              track({
+                projectId: remoteProject,
+                unreleasedCommitCount: 0,
+                prereleases: [],
+                latestStable: {
+                  tag: "v1.0.0",
+                  sha: "b".repeat(40),
+                  taggedAt: "2026-08-28T12:00:00.000Z",
+                  commitIndex: 2,
+                },
+              }),
+            ],
+          },
+        },
+      ],
+    });
+
+    // Local seat stays primary while adopting the remote release placement.
+    const seated = merged.entries.find((entry) => entry.number === 1228);
+    expect(seated?.environmentId).toBe(ENVIRONMENT_ID);
+    expect(seated?.release).toEqual({ channel: "stable", tag: "v1.0.0", commitIndex: 2 });
+
+    const scope = resolvePullRequestReleaseSummaryScope({
+      state: "merged",
+      filters: EMPTY_PULL_REQUEST_FILTERS,
+      entries: merged.entries,
+      tracks: merged.releaseTracks,
+      projects: [
+        {
+          id: PROJECT_ID,
+          environmentId: ENVIRONMENT_ID,
+          kind: "workspace",
+          name: "Threadlines",
+          cwd: "/local/threadlines",
+          repositoryIdentity: {
+            canonicalKey: "github.com/threadlines/threadlines",
+            locator: {
+              source: "git-remote",
+              remoteName: "origin",
+              remoteUrl: "https://github.com/threadlines/threadlines.git",
+            },
+            displayName: "threadlines/threadlines",
+            provider: "github",
+            owner: "threadlines",
+            name: "threadlines",
+          },
+        } as never,
+        {
+          id: remoteProject,
+          environmentId: REMOTE_ENV_ID,
+          kind: "workspace",
+          name: "Threadlines",
+          cwd: "/remote/threadlines",
+          repositoryIdentity: {
+            canonicalKey: "github.com/threadlines/threadlines",
+            locator: {
+              source: "git-remote",
+              remoteName: "origin",
+              remoteUrl: "https://github.com/threadlines/threadlines.git",
+            },
+            displayName: "threadlines/threadlines",
+            provider: "github",
+            owner: "threadlines",
+            name: "threadlines",
+          },
+        } as never,
+      ],
+      workspaceRepositoryCount: 2,
+    });
+    expect(scope?.mode).toBe("single");
+    if (!scope) return;
+    const stableBucket = pullRequestReleaseSummaryBuckets(scope).find(
+      (bucket) => bucket.channel === "stable",
+    );
+    expect(stableBucket?.count).toBe(1);
+    const narrowed = narrowPullRequests(
+      merged.entries,
+      { ...EMPTY_PULL_REQUEST_FILTERS, release: "stable" },
+      { applyRelease: true },
+    );
+    expect(narrowed.map((entry) => entry.number)).toEqual([1228]);
+  });
+
+  it("explains empty aggregate buckets cleanly", () => {
+    const scope = resolvePullRequestReleaseSummaryScope({
+      state: "merged",
+      filters: EMPTY_PULL_REQUEST_FILTERS,
+      entries: [
+        row(1235, { channel: "prerelease", tag: NIGHTLY_NEW, commitIndex: 3 }),
+        cliRow(209, { channel: "prerelease", tag: "v1.5.0-rc.2", commitIndex: 2 }),
+      ],
+      tracks: [track({ unreleasedCommitCount: 2 }), cliTrack({ unreleasedCommitCount: 1 })],
+      workspaceRepositoryCount: 2,
+    });
+    expect(scope?.mode).toBe("aggregate");
+    if (!scope) return;
+
+    expect(describeEmptyPullRequestReleaseSummaryBucket({ release: "unreleased", scope })).toBe(
+      "No unreleased pull requests. 3 commits landed across 2 projects since the last tag.",
+    );
+    expect(describeEmptyPullRequestReleaseSummaryBucket({ release: "stable", scope })).toBe(
+      "No recent merged pull requests are in a latest stable release.",
+    );
+    expect(describeEmptyPullRequestReleaseSummaryBucket({ release: "prerelease", scope })).toBe(
+      "No pull requests match.",
+    );
+
+    const singleCommitProjectScope = resolvePullRequestReleaseSummaryScope({
+      state: "merged",
+      filters: EMPTY_PULL_REQUEST_FILTERS,
+      entries: [
+        row(1235, { channel: "prerelease", tag: NIGHTLY_NEW, commitIndex: 3 }),
+        cliRow(209, { channel: "prerelease", tag: "v1.5.0-rc.2", commitIndex: 2 }),
+      ],
+      tracks: [track({ unreleasedCommitCount: 2 }), cliTrack({ unreleasedCommitCount: 0 })],
+      workspaceRepositoryCount: 2,
+    });
+    expect(singleCommitProjectScope?.mode).toBe("aggregate");
+    if (singleCommitProjectScope) {
+      expect(
+        describeEmptyPullRequestReleaseSummaryBucket({
+          release: "unreleased",
+          scope: singleCommitProjectScope,
+        }),
+      ).toBe(
+        "No unreleased pull requests. 2 commits landed on main in Threadlines since the last tag.",
+      );
+    }
+
+    const allReleasedScope = resolvePullRequestReleaseSummaryScope({
+      state: "merged",
+      filters: EMPTY_PULL_REQUEST_FILTERS,
+      entries: [
+        row(1235, { channel: "prerelease", tag: NIGHTLY_NEW, commitIndex: 3 }),
+        cliRow(209, { channel: "prerelease", tag: "v1.5.0-rc.2", commitIndex: 2 }),
+      ],
+      tracks: [track({ unreleasedCommitCount: 0 }), cliTrack({ unreleasedCommitCount: 0 })],
+      workspaceRepositoryCount: 3,
+    });
+    expect(allReleasedScope?.mode).toBe("aggregate");
+    if (allReleasedScope) {
+      expect(
+        describeEmptyPullRequestReleaseSummaryBucket({
+          release: "unreleased",
+          scope: allReleasedScope,
+        }),
+      ).toBe("Everything merged on default branches in tagged projects is in a release.");
+    }
   });
 });
