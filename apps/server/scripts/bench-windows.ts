@@ -10,7 +10,7 @@
  * Usage:
  *   node apps/server/scripts/bench-windows.ts [--json out.json] [--compare baseline.json]
  */
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as net from "node:net";
 import * as os from "node:os";
@@ -18,16 +18,19 @@ import * as path from "node:path";
 import { performance } from "node:perf_hooks";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import { CheckpointRef } from "@threadlines/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import {
-  makeCommandPathResolver,
-  readEnvironmentFromWindowsShell,
-  resolveCommandPath,
-} from "@threadlines/shared/shell";
+  listDescendantProcessIdsAsync,
+  listProcessTreesAsync,
+} from "@threadlines/shared/processTree";
+import { readEnvironmentFromWindowsShell, resolveCommandPath } from "@threadlines/shared/shell";
+import { teardownWindowsPowerShellWorker } from "@threadlines/shared/windowsPowerShellWorker";
 
 import { writeFileStringAtomically } from "../src/atomicWrite.ts";
 import { planCliSpawn } from "../src/cliSpawn.ts";
+import * as ProcessDiagnostics from "../src/diagnostics/ProcessDiagnostics.ts";
 import { currentDeviceToolPorts } from "../src/preview/deviceToolPorts.ts";
 import { readListeningPorts } from "../src/preview/parseListeningPorts.ts";
 import * as ProcessRunner from "../src/processRunner.ts";
@@ -35,6 +38,7 @@ import { ProjectFaviconResolverLive } from "../src/project/Layers/ProjectFavicon
 import { RepositoryIdentityResolverLive } from "../src/project/Layers/RepositoryIdentityResolver.ts";
 import { ProjectFaviconResolver } from "../src/project/Services/ProjectFaviconResolver.ts";
 import { RepositoryIdentityResolver } from "../src/project/Services/RepositoryIdentityResolver.ts";
+import { disposeGitBatchReaders } from "../src/vcs/gitBatchReader.ts";
 import { GitInstallProbe, probeGitInstall } from "../src/vcs/gitLaunch.ts";
 import * as GitVcsDriver from "../src/vcs/GitVcsDriver.ts";
 import { makeScratchIndexes, SCRATCH_INDEX_CACHE_PREFIX } from "../src/vcs/scratchIndex.ts";
@@ -496,6 +500,157 @@ async function main() {
       ),
     );
 
+    // 15. Windows ProcessDiagnostics tree query (readProcessRows)
+    results.push(
+      await bench(
+        "process_diagnostics_tree",
+        "ProcessDiagnostics.readProcessRows (tree query)",
+        3,
+        async () => {
+          await Effect.runPromise(
+            ProcessDiagnostics.readProcessRows("win32").pipe(Effect.provide(NodeServices.layer)),
+          );
+        },
+        { warmup: 1 },
+      ),
+    );
+
+    // 16. Windows ProcessDiagnostics single-PID name lookup
+    results.push(
+      await bench(
+        "process_diagnostics_name",
+        "ProcessDiagnostics.readWindowsProcessName(pid)",
+        3,
+        async () => {
+          await Effect.runPromise(
+            ProcessDiagnostics.readWindowsProcessName(process.pid).pipe(
+              Effect.provide(NodeServices.layer),
+            ),
+          );
+        },
+        { warmup: 1 },
+      ),
+    );
+
+    // 17. Windows process tree expansion (listProcessTreesAsync)
+    results.push(
+      await bench(
+        "process_tree_async",
+        "listProcessTreesAsync([process.pid])",
+        5,
+        async () => {
+          await listProcessTreesAsync([process.pid], 2_000);
+        },
+        { warmup: 1 },
+      ),
+    );
+
+    // 18. Git for-each-ref + cat-file batch via ProcessRunner/gitLaunch (6 cmds)
+    const gitRefReadCommands: ReadonlyArray<ReadonlyArray<string>> = [
+      [
+        "--no-lazy-fetch",
+        "for-each-ref",
+        "--format=%(refname)%09%(committerdate:unix)%09%(symref)",
+        "refs/heads",
+        "refs/remotes",
+      ],
+      ["--no-lazy-fetch", "for-each-ref", "--format=%(refname) %(objectname)", "refs/heads"],
+      ["--no-lazy-fetch", "for-each-ref", "--count=1", "--format=%(refname)", "refs/heads/main"],
+      ["--no-lazy-fetch", "cat-file", "commit", `${repoHead}^{commit}`],
+      ["--no-lazy-fetch", "cat-file", "--batch-check=%(objectname) %(objecttype) %(objectsize)"],
+      [
+        "--no-lazy-fetch",
+        "for-each-ref",
+        "--format=%(refname:short)\t%(upstream:short)",
+        "refs/heads",
+      ],
+    ];
+    results.push(
+      await bench(
+        "git_for_each_ref_cat_file_6x",
+        "Git for-each-ref + cat-file (6 cmds via gitLaunch)",
+        5,
+        async () => {
+          await Effect.runPromise(
+            Effect.gen(function* () {
+              const runner = yield* ProcessRunner.ProcessRunner;
+              for (const args of gitRefReadCommands) {
+                yield* runner.run({
+                  command: "git",
+                  args,
+                  cwd: repoCrlf,
+                  env: { GIT_OPTIONAL_LOCKS: "0" },
+                  ...(args.includes("--batch-check=%(objectname) %(objecttype) %(objectsize)")
+                    ? { stdin: `${repoHead}:src/mod-0/file-0.ts\n` }
+                    : {}),
+                });
+              }
+            }).pipe(Effect.provide(baseRuntimeLayer)),
+          );
+        },
+        { warmup: 1, unitLabel: "6 cmds" },
+      ),
+    );
+
+    // 19. GitVcsDriver.checkpoints.checkpointCheckouts (10 refs)
+    const benchGitDriver = await Effect.runPromise(
+      GitVcsDriver.makeVcsDriverShape().pipe(Effect.provide(baseRuntimeLayer)),
+    );
+    const checkpointRefs10: CheckpointRef[] = [];
+    for (let k = 0; k < 10; k += 1) {
+      const ref = CheckpointRef.make(`refs/threadlines/checkpoints/bench-thread/turn/${k}`);
+      checkpointRefs10.push(ref);
+      execFileSync("git", ["update-ref", ref, repoHead], {
+        cwd: repoCrlf,
+        windowsHide: true,
+      });
+    }
+    if (benchGitDriver.checkpoints) {
+      const driverCheckpoints = benchGitDriver.checkpoints;
+      results.push(
+        await bench(
+          "git_checkpoint_checkouts_10x",
+          "GitVcsDriver.checkpointCheckouts (10 refs)",
+          5,
+          async () => {
+            await Effect.runPromise(
+              driverCheckpoints.checkpointCheckouts({
+                cwd: repoCrlf,
+                checkpointRefs: checkpointRefs10,
+              }),
+            );
+          },
+          { warmup: 1, unitLabel: "10 refs" },
+        ),
+      );
+
+      // 20. GitVcsDriver.checkpoints.readRevisionFile (10 files)
+      const samplePaths10 = Array.from({ length: 10 }, (_, idx) => `src/mod-${idx}/file-${idx}.ts`);
+      results.push(
+        await bench(
+          "git_read_revision_file_10x",
+          "GitVcsDriver.readRevisionFile (10 files)",
+          5,
+          async () => {
+            await Effect.runPromise(
+              Effect.forEach(
+                samplePaths10,
+                (relPath) =>
+                  driverCheckpoints.readRevisionFile({
+                    cwd: repoCrlf,
+                    revision: "HEAD",
+                    path: relPath,
+                    maxBytes: 1024 * 1024,
+                  }),
+                { discard: true },
+              ),
+            );
+          },
+          { warmup: 1, unitLabel: "10 files" },
+        ),
+      );
+    }
+
     // === Reliability checks ===
 
     // Check 1: IPv6-only loopback server detected by readListeningPorts()
@@ -644,6 +799,68 @@ async function main() {
       });
     }
 
+    // Check 5: listProcessTreesAsync / listDescendantProcessIdsAsync find Windows child + grandchild PIDs
+    let parentProc: ReturnType<typeof spawn> | null = null;
+    let grandchildPid: number | null = null;
+    try {
+      const childScript = `
+        const { spawn } = require("node:child_process");
+        const gc = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore", windowsHide: true });
+        process.stdout.write(String(gc.pid) + "\\n");
+        setInterval(() => {}, 1000);
+      `;
+      parentProc = spawn(process.execPath, ["-e", childScript], {
+        stdio: ["ignore", "pipe", "ignore"],
+        windowsHide: true,
+      });
+      const parentPid = parentProc.pid!;
+      grandchildPid = await new Promise<number>((resolve, reject) => {
+        const timer = setTimeout(
+          () => reject(new Error("timed out waiting for grandchild pid")),
+          5_000,
+        );
+        parentProc!.stdout!.once("data", (chunk: Buffer) => {
+          clearTimeout(timer);
+          resolve(Number(chunk.toString("utf8").trim()));
+        });
+      });
+      const descendants = await listDescendantProcessIdsAsync(parentPid, 3_000);
+      const tree = await listProcessTreesAsync([parentPid], 3_000);
+      const foundDescendant = Boolean(descendants?.includes(grandchildPid));
+      const foundTree = Boolean(tree?.includes(parentPid) && tree?.includes(grandchildPid));
+      checks.push({
+        id: "windows_process_tree_descendants",
+        label: "listProcessTreesAsync finds Windows child + grandchild PIDs",
+        pass: foundDescendant && foundTree,
+        detail:
+          foundDescendant && foundTree
+            ? `found parent=${parentPid}, grandchild=${grandchildPid}`
+            : `descendants=${JSON.stringify(descendants)}, tree=${JSON.stringify(tree)} (expected ${grandchildPid})`,
+      });
+    } catch (error) {
+      checks.push({
+        id: "windows_process_tree_descendants",
+        label: "listProcessTreesAsync finds Windows child + grandchild PIDs",
+        pass: false,
+        detail: `failed: ${error instanceof Error ? error.message : String(error)}`,
+      });
+    } finally {
+      if (grandchildPid) {
+        try {
+          process.kill(grandchildPid, "SIGKILL");
+        } catch {
+          // Already exited.
+        }
+      }
+      if (parentProc?.pid) {
+        try {
+          process.kill(parentProc.pid, "SIGKILL");
+        } catch {
+          // Already exited.
+        }
+      }
+    }
+
     const cpus = os.cpus();
     const report: BenchReport = {
       timestamp: new Date().toISOString(),
@@ -699,6 +916,8 @@ async function main() {
     }
     console.log("");
   } finally {
+    disposeGitBatchReaders();
+    teardownWindowsPowerShellWorker();
     fs.rmSync(tempRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 }

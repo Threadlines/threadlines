@@ -72,7 +72,9 @@ import {
   type VcsStatusInput,
   type VcsStatusResult,
 } from "@threadlines/contracts";
+import { ServerSettingsService } from "../serverSettings.ts";
 import { CHECKPOINT_REFS_PREFIX, LEGACY_CHECKPOINT_REFS_PREFIX } from "./checkpointRefs.ts";
+import { batchCheckGitObjects, batchReadGitObjects } from "./gitBatchReader.ts";
 import type { GitConfigSnapshot } from "./gitConfigSnapshot.ts";
 import { makeGitFastRefs } from "./gitFastRefs.ts";
 import * as GitVcsDriverCore from "./GitVcsDriverCore.ts";
@@ -887,12 +889,28 @@ const gitCommand = (
     ...(options?.stdoutEncoding !== undefined ? { stdoutEncoding: options.stdoutEncoding } : {}),
   });
 
+const WINDOWS_NO_LAZY_FETCH: ReadonlyArray<string> =
+  process.platform === "win32" ? ["--no-lazy-fetch"] : [];
+
 export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const vcsProcess = yield* VcsProcess.VcsProcess;
+  const serverSettings = yield* Effect.serviceOption(ServerSettingsService);
   const scratchIndexes = yield* makeScratchIndexes;
   const fastRefs = yield* makeGitFastRefs;
+
+  const canUseBatchReader: Effect.Effect<boolean> = Option.match(serverSettings, {
+    onNone: () => Effect.succeed(true),
+    onSome: (service) =>
+      service.readStored.pipe(
+        Effect.map((settings) => {
+          const configured = settings.gitBinaryPath.trim();
+          return configured.length === 0 || configured === "git";
+        }),
+        Effect.orElseSucceed(() => false),
+      ),
+  });
   const capabilities = {
     kind: "git" as const,
     supportsWorktrees: true,
@@ -1194,34 +1212,61 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
   // can't say (a folder that is gone, a git too old for `--path-format`):
   // the snapshot then records nothing, as older ones do.
   const resolveCheckoutId = (cwd: string) =>
-    execute({
-      operation: "GitVcsDriver.checkpoints.resolveCheckoutId",
-      cwd,
-      args: ["rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"],
-      allowNonZeroExit: true,
-    }).pipe(
-      Effect.map((result) => {
-        const [gitDir, commonDir] = result.exitCode === 0 ? result.stdout.split(/\r?\n/u) : [];
-        if (!gitDir || !commonDir) {
-          return null;
-        }
-        const place = nodePath.relative(commonDir, gitDir).replaceAll("\\", "/");
-        return place.length === 0 ? "." : place;
-      }),
-    );
+    Effect.gen(function* () {
+      const fastDirs = yield* fastRefs.resolveGitDirsFast(cwd);
+      if (fastDirs !== null) {
+        return fastDirs.checkoutId;
+      }
+      const result = yield* execute({
+        operation: "GitVcsDriver.checkpoints.resolveCheckoutId",
+        cwd,
+        args: ["rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"],
+        allowNonZeroExit: true,
+      });
+      const [gitDir, commonDir] = result.exitCode === 0 ? result.stdout.split(/\r?\n/u) : [];
+      if (!gitDir || !commonDir) {
+        return null;
+      }
+      const place = nodePath.relative(commonDir, gitDir).replaceAll("\\", "/");
+      return place.length === 0 ? "." : place;
+    });
 
   const readCheckpointMetadata = (cwd: string, checkpointRef: string) =>
-    execute({
-      operation: "GitVcsDriver.checkpoints.readCheckpointMetadata",
-      cwd,
-      args: ["cat-file", "commit", `${checkpointRef}^{commit}`],
-      allowNonZeroExit: true,
-      maxOutputBytes: 64 * 1024,
-    }).pipe(
-      Effect.map((result) =>
-        result.exitCode === 0 ? parseCheckpointCommitMetadata(result.stdout) : null,
-      ),
-    );
+    Effect.gen(function* () {
+      const fastDirs = yield* fastRefs.resolveGitDirsFast(cwd);
+      if (fastDirs !== null && (yield* canUseBatchReader)) {
+        const oid = yield* fastRefs.resolveRefOidFast(fastDirs, checkpointRef);
+        if (oid === null) {
+          return null;
+        }
+        if (typeof oid === "string") {
+          const batch = yield* Effect.promise(() =>
+            batchReadGitObjects({
+              gitCommonDir: fastDirs.gitCommonDir,
+              specs: [`${oid}^{commit}`],
+              maxBytesPerObject: 64 * 1024,
+            }),
+          );
+          const entry = batch?.[0];
+          if (entry !== undefined) {
+            if (entry.kind === "found" && entry.type === "commit") {
+              return parseCheckpointCommitMetadata(entry.body.toString("utf8"));
+            }
+            if (entry.kind === "missing") {
+              return null;
+            }
+          }
+        }
+      }
+      const result = yield* execute({
+        operation: "GitVcsDriver.checkpoints.readCheckpointMetadata",
+        cwd,
+        args: [...WINDOWS_NO_LAZY_FETCH, "cat-file", "commit", `${checkpointRef}^{commit}`],
+        allowNonZeroExit: true,
+        maxOutputBytes: 64 * 1024,
+      });
+      return result.exitCode === 0 ? parseCheckpointCommitMetadata(result.stdout) : null;
+    });
 
   // Paths whose content differs between two tree-ish revisions, renames split
   // into their two sides.
@@ -1419,7 +1464,12 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
     const legacyListing = yield* execute({
       operation,
       cwd,
-      args: ["for-each-ref", "--format=%(refname) %(objectname)", LEGACY_CHECKPOINT_REFS_PREFIX],
+      args: [
+        ...WINDOWS_NO_LAZY_FETCH,
+        "for-each-ref",
+        "--format=%(refname) %(objectname)",
+        LEGACY_CHECKPOINT_REFS_PREFIX,
+      ],
       allowNonZeroExit: true,
       maxOutputBytes: CHECKPOINT_MIGRATION_MAX_OUTPUT_BYTES,
     });
@@ -1439,7 +1489,12 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
     const currentListing = yield* execute({
       operation,
       cwd,
-      args: ["for-each-ref", "--format=%(refname)", CHECKPOINT_REFS_PREFIX],
+      args: [
+        ...WINDOWS_NO_LAZY_FETCH,
+        "for-each-ref",
+        "--format=%(refname)",
+        CHECKPOINT_REFS_PREFIX,
+      ],
       maxOutputBytes: CHECKPOINT_MIGRATION_MAX_OUTPUT_BYTES,
     });
     const currentRefs = new Set(parseRefListing(currentListing.stdout));
@@ -1959,6 +2014,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
         operation: "GitVcsDriver.checkpoints.hasCheckpointRefs",
         cwd: input.cwd,
         args: [
+          ...WINDOWS_NO_LAZY_FETCH,
           "for-each-ref",
           "--format=%(refname) %(objecttype) %(*objecttype) %(objectname)",
           ...uniqueRefs,
@@ -2023,16 +2079,91 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
     checkpointCheckouts: Effect.fn("GitVcsDriver.checkpoints.checkpointCheckouts")(
       function* (input) {
         yield* ensureLegacyCheckpointRefsMigrated(input.cwd);
+        if (input.checkpointRefs.length === 0) {
+          return [];
+        }
+        const classify = (
+          here: string | null,
+          metadata: CheckpointCommitMetadata | null,
+        ): "here" | "elsewhere" | "unknown" =>
+          here === null || metadata === null || metadata.checkout === null
+            ? "unknown"
+            : metadata.checkout === here
+              ? "here"
+              : "elsewhere";
+
+        const fastDirs = yield* fastRefs.resolveGitDirsFast(input.cwd);
+        if (fastDirs !== null && (yield* canUseBatchReader)) {
+          const here = fastDirs.checkoutId;
+          const resolvedOids = yield* fastRefs.resolveRefOidsFast(fastDirs, input.checkpointRefs);
+          const batchIndices: number[] = [];
+          const batchSpecs: string[] = [];
+          for (let i = 0; i < resolvedOids.length; i += 1) {
+            const oid = resolvedOids[i];
+            if (typeof oid === "string") {
+              batchIndices.push(i);
+              batchSpecs.push(`${oid}^{commit}`);
+            }
+          }
+          const batchEntries =
+            batchSpecs.length === 0
+              ? []
+              : yield* Effect.promise(() =>
+                  batchReadGitObjects({
+                    gitCommonDir: fastDirs.gitCommonDir,
+                    specs: batchSpecs,
+                    maxBytesPerObject: 64 * 1024,
+                  }),
+                );
+          if (batchEntries !== null) {
+            const out = Array.from<"here" | "elsewhere" | "unknown" | undefined>({
+              length: input.checkpointRefs.length,
+            });
+            for (let i = 0; i < resolvedOids.length; i += 1) {
+              if (resolvedOids[i] === null) {
+                out[i] = "unknown";
+              }
+            }
+            for (let j = 0; j < batchIndices.length; j += 1) {
+              const idx = batchIndices[j]!;
+              const entry = batchEntries[j];
+              if (entry?.kind === "found" && entry.type === "commit") {
+                out[idx] = classify(
+                  here,
+                  parseCheckpointCommitMetadata(entry.body.toString("utf8")),
+                );
+              } else if (entry?.kind === "missing") {
+                out[idx] = "unknown";
+              }
+            }
+            const unresolved = out
+              .map((value, idx) => (value === undefined ? idx : -1))
+              .filter((idx) => idx !== -1);
+            if (unresolved.length === 0) {
+              return out as Array<"here" | "elsewhere" | "unknown">;
+            }
+            const fallbackValues = yield* Effect.forEach(
+              unresolved,
+              (idx) =>
+                Effect.map(
+                  readCheckpointMetadata(input.cwd, input.checkpointRefs[idx]!),
+                  (metadata) => classify(here, metadata),
+                ),
+              { concurrency: 4 },
+            );
+            unresolved.forEach((idx, pos) => {
+              out[idx] = fallbackValues[pos]!;
+            });
+            return out as Array<"here" | "elsewhere" | "unknown">;
+          }
+        }
+
         const here = yield* resolveCheckoutId(input.cwd);
         return yield* Effect.forEach(
           input.checkpointRefs,
           (checkpointRef) =>
             Effect.map(readCheckpointMetadata(input.cwd, checkpointRef), (metadata) =>
-              here === null || metadata === null || metadata.checkout === null
-                ? ("unknown" as const)
-                : metadata.checkout === here
-                  ? ("here" as const)
-                  : ("elsewhere" as const),
+              classify(here, metadata),
             ),
           { concurrency: 4 },
         );
@@ -2611,10 +2742,53 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
       if (input.revision !== "HEAD") {
         yield* ensureLegacyCheckpointRefsMigrated(input.cwd);
       }
+      const fastDirs = yield* fastRefs.resolveGitDirsFast(input.cwd);
+      if (fastDirs !== null && (yield* canUseBatchReader)) {
+        const oid = yield* fastRefs.resolveRefOidFast(fastDirs, input.revision);
+        if (oid === null) {
+          return { kind: "missing" as const };
+        }
+        if (typeof oid === "string") {
+          const checked = yield* Effect.promise(() =>
+            batchCheckGitObjects({
+              gitCommonDir: fastDirs.gitCommonDir,
+              specs: [`${oid}:${path}`],
+            }),
+          );
+          if (checked !== null) {
+            const entry = checked[0];
+            if (entry?.kind !== "found" || entry.type !== "blob") {
+              return { kind: "missing" as const };
+            }
+            if (entry.size > input.maxBytes) {
+              return { kind: "too-large" as const, size: entry.size };
+            }
+            const read = yield* Effect.promise(() =>
+              batchReadGitObjects({
+                gitCommonDir: fastDirs.gitCommonDir,
+                specs: [entry.oid],
+                maxBytesPerObject: input.maxBytes,
+              }),
+            );
+            const blobEntry = read?.[0];
+            if (blobEntry?.kind === "found") {
+              return {
+                kind: "file" as const,
+                base64: blobEntry.body.toString("base64"),
+                size: entry.size,
+              };
+            }
+          }
+        }
+      }
       const check = yield* execute({
         operation,
         cwd: input.cwd,
-        args: ["cat-file", "--batch-check=%(objectname) %(objecttype) %(objectsize)"],
+        args: [
+          ...WINDOWS_NO_LAZY_FETCH,
+          "cat-file",
+          "--batch-check=%(objectname) %(objecttype) %(objectsize)",
+        ],
         stdin: `${input.revision}:${path}\n`,
         allowNonZeroExit: true,
         maxOutputBytes: 4_096,
@@ -2627,10 +2801,16 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
       if (size > input.maxBytes) {
         return { kind: "too-large" as const, size };
       }
-      const blob = yield* gitCommand(vcsProcess, operation, input.cwd, ["cat-file", "blob", oid], {
-        maxOutputBytes: input.maxBytes,
-        stdoutEncoding: "base64",
-      });
+      const blob = yield* gitCommand(
+        vcsProcess,
+        operation,
+        input.cwd,
+        [...WINDOWS_NO_LAZY_FETCH, "cat-file", "blob", oid],
+        {
+          maxOutputBytes: input.maxBytes,
+          stdoutEncoding: "base64",
+        },
+      );
       return { kind: "file" as const, base64: blob.stdout, size };
     }),
   };

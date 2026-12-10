@@ -81,3 +81,71 @@ describe.skipIf(process.platform === "win32")("agent process ledger", () => {
     ),
   );
 });
+
+describe("agent process ledger (Windows probe)", () => {
+  it.live("tree-kills surviving Windows descendants noted during beforeStop", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const alive = new Set([1001, 2002, 3003]);
+        const treeKilled: number[] = [];
+        const signaled: Array<[number, NodeJS.Signals]> = [];
+        const ledger = yield* makeAgentProcessLedger({
+          exitWait: "200 millis",
+          settleWait: "200 millis",
+          probe: {
+            platform: "win32",
+            exists: (pid) => alive.has(pid),
+            signal: (pid, sig) => {
+              signaled.push([pid, sig]);
+              alive.delete(pid);
+            },
+            descendants: (pid) => Effect.succeed(pid === 1001 ? [2002, 3003] : []),
+            killTree: (pid) =>
+              Effect.sync(() => {
+                treeKilled.push(pid);
+                alive.delete(pid);
+                if (pid === 2002) alive.delete(3003);
+              }),
+          },
+        });
+        const exited = yield* Deferred.make<void>();
+        yield* ledger.track(THREAD, { pid: 1001, exited: Deferred.await(exited) });
+        yield* ledger.beforeStop(THREAD);
+        alive.delete(1001);
+        yield* Deferred.succeed(exited, undefined);
+
+        expect(yield* ledger.confirm(THREAD)).toEqual({ confirmed: true });
+        expect(treeKilled).toContain(2002);
+        // Never sends POSIX negative-PID process group signals on Windows.
+        expect(signaled.every(([pid]) => pid > 0)).toBe(true);
+      }),
+    ),
+  );
+
+  it.live("reports unreadable Windows process snapshot rather than confirming", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const ledger = yield* makeAgentProcessLedger({
+          settleWait: "50 millis",
+          probe: {
+            platform: "win32",
+            exists: () => false,
+            signal: () => {},
+            descendants: () => Effect.succeed(null),
+            killTree: () => Effect.void,
+          },
+        });
+        const exited = yield* Deferred.make<void>();
+        yield* ledger.track(THREAD, { pid: 424242, exited: Deferred.await(exited) });
+        yield* ledger.beforeStop(THREAD);
+        yield* Deferred.succeed(exited, undefined);
+        yield* Effect.sleep("20 millis");
+
+        expect(yield* ledger.confirm(THREAD)).toEqual({
+          confirmed: false,
+          reason: "the process list couldn't be read when it stopped",
+        });
+      }),
+    ),
+  );
+});

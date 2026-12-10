@@ -10,14 +10,14 @@
  *
  * On POSIX each tracked process leads its own process group (Effect's
  * spawner detaches by default, and the Claude driver spawns its CLI that
- * way), so the group is checked as a whole. Windows has no process groups
- * and no cheap process table: there the proof is that the agent's process
- * exited after its whole tree was killed (`taskkill /T`), which can miss a
- * process that left the tree.
+ * way), so the group is checked as a whole. Windows has no process groups:
+ * there `beforeStop` snapshots live descendants from the Toolhelp32 process
+ * table, and teardown kills any surviving descendant trees with `taskkill /T /F`.
  */
 import { execFile } from "node:child_process";
 
 import { listDescendantProcessIdsAsync } from "@threadlines/shared/processTree";
+import { resolveWindowsSystemExecutable } from "@threadlines/shared/shell";
 import { parseSessionKey } from "@threadlines/shared/threadParticipants";
 import type { ThreadId } from "@threadlines/contracts";
 import * as Duration from "effect/Duration";
@@ -83,7 +83,7 @@ export const realProcessProbe: ProcessProbe = {
       () =>
         new Promise<void>((resolve) => {
           execFile(
-            "taskkill",
+            resolveWindowsSystemExecutable("taskkill.exe"),
             ["/pid", String(pid), "/T", "/F"],
             { timeout: PROCESS_TABLE_TIMEOUT_MS, windowsHide: true },
             () => resolve(),
@@ -244,9 +244,16 @@ export const makeAgentProcessLedger = (
         if (groupAlive(entry)) probe.signal(-entry.pid, "SIGKILL");
         if (trusted) {
           for (const pid of notedAlive(entry)) {
-            probe.signal(pid, "SIGKILL");
-            // A shell that made a group of its own leads it.
-            if (posix) probe.signal(-pid, "SIGKILL");
+            if (posix) {
+              probe.signal(pid, "SIGKILL");
+              // A shell that made a group of its own leads it.
+              probe.signal(-pid, "SIGKILL");
+            } else {
+              // On Windows, a detached child may have spawned grandchildren of
+              // its own; kill its whole tree rather than only the single PID.
+              yield* probe.killTree(pid);
+              probe.signal(pid, "SIGKILL");
+            }
           }
         }
         const deadline = Date.now() + Duration.toMillis(settleWait);

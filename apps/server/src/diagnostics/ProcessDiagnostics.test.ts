@@ -234,10 +234,12 @@ describe("ProcessDiagnostics", () => {
       );
       const processSnapshotLayer = ProcessDiagnostics.processSnapshotLayer.pipe(
         Layer.provide(spawnerLayer),
+        Layer.provide(ProcessDiagnostics.useChildProcessSpawnerForWindowsLayer),
       );
       const layer = ProcessDiagnostics.layer.pipe(
         Layer.provide(processSnapshotLayer),
         Layer.provide(spawnerLayer),
+        Layer.provide(ProcessDiagnostics.useChildProcessSpawnerForWindowsLayer),
       );
 
       const diagnostics = yield* Effect.service(ProcessDiagnostics.ProcessDiagnostics).pipe(
@@ -849,10 +851,12 @@ describe("ProcessDiagnostics", () => {
       );
       const processSnapshotLayer = ProcessDiagnostics.processSnapshotLayer.pipe(
         Layer.provide(spawnerLayer),
+        Layer.provide(ProcessDiagnostics.useChildProcessSpawnerForWindowsLayer),
       );
       const layer = ProcessDiagnostics.layer.pipe(
         Layer.provide(processSnapshotLayer),
         Layer.provide(spawnerLayer),
+        Layer.provide(ProcessDiagnostics.useChildProcessSpawnerForWindowsLayer),
       );
 
       const result = yield* Effect.service(ProcessDiagnostics.ProcessDiagnostics).pipe(

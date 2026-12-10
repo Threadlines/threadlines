@@ -15,6 +15,7 @@ import { StringDecoder } from "node:string_decoder";
 
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import { resolveWindowsSystemExecutable } from "@threadlines/shared/shell";
 import { withUsualCommandLookup } from "@threadlines/shared/windowsCommandLookup";
 
 const NPM_PACKAGE_NAME = /^(?:@[a-z0-9~][a-z0-9._~-]*\/)?[a-z0-9~][a-z0-9._~-]*$/u;
@@ -260,10 +261,14 @@ function stopTree(child: ChildProcess): void {
   const pid = child.pid;
   if (pid === undefined) return;
   if (process.platform === "win32") {
-    const killer = spawn("taskkill", ["/pid", String(pid), "/T", "/F"], {
-      stdio: "ignore",
-      windowsHide: true,
-    });
+    const killer = spawn(
+      resolveWindowsSystemExecutable("taskkill.exe"),
+      ["/pid", String(pid), "/T", "/F"],
+      {
+        stdio: "ignore",
+        windowsHide: true,
+      },
+    );
     killer.once("error", () => child.kill());
     killer.once("exit", (code) => {
       if (code !== 0) child.kill();

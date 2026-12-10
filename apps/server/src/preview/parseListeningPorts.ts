@@ -10,7 +10,7 @@
 import { execFile } from "node:child_process";
 
 import { resolveWindowsSystemExecutable } from "@threadlines/shared/shell";
-import { runWindowsPowerShellQuery } from "./windowsPowerShellWorker.ts";
+import { readWindowsProcessSnapshot } from "./windowsPowerShellWorker.ts";
 
 const LSOF_TIMEOUT_MS = 5_000;
 
@@ -259,29 +259,19 @@ export function parseWindowsTasklistCsv(output: string): Map<number, string> {
   return names;
 }
 
-function parseWindowsDotNetProcessList(output: string): Map<number, string> {
-  const names = new Map<number, string>();
-  for (const rawLine of output.split(/\r?\n/)) {
-    const sep = rawLine.indexOf("\t");
-    if (sep <= 0) continue;
-    const pid = Number.parseInt(rawLine.slice(0, sep), 10);
-    const name = rawLine.slice(sep + 1).trim();
-    if (Number.isInteger(pid) && pid > 0 && name.length > 0) {
-      names.set(pid, name);
-    }
-  }
-  return names;
-}
-
 async function readWindowsProcessNames(): Promise<Map<number, string>> {
   if (process.platform !== "win32") return new Map();
-  // Use the shared idle-exiting PowerShell worker (~40 ms vs ~360 ms for tasklist.exe).
-  const fastOutput = await runWindowsPowerShellQuery(
-    '[System.Diagnostics.Process]::GetProcesses() | ForEach-Object { $_.Id.ToString() + "`t" + $_.ProcessName }',
-    LSOF_TIMEOUT_MS,
-  );
-  if (fastOutput !== null) {
-    return parseWindowsDotNetProcessList(fastOutput);
+  // Use the shared Toolhelp32 snapshot via the idle-exiting PowerShell worker
+  // (~25-30 ms vs ~360 ms for tasklist.exe; works for all PIDs without throwing).
+  const snapshot = await readWindowsProcessSnapshot(LSOF_TIMEOUT_MS);
+  if (snapshot !== null) {
+    const names = new Map<number, string>();
+    for (const entry of snapshot) {
+      if (entry.pid > 0 && entry.exe.length > 0) {
+        names.set(entry.pid, entry.exe.replace(/\.exe$/i, ""));
+      }
+    }
+    return names;
   }
   return new Promise((resolve) => {
     execFile(
