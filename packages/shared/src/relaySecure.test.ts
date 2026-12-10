@@ -238,10 +238,10 @@ describe("SecureStream", () => {
 
   it("stops on a dropped, replayed, or altered message", async () => {
     for (const tamper of ["drop", "replay", "flip", "empty-part"] as const) {
-      const { sender, receiver, toHost, received, errors, flush } = await connectedStreams();
+      const { sender, receiver, toHost, received, errors, until } = await connectedStreams();
       sender.sendText("one");
       sender.sendText("two");
-      await flush();
+      await until(() => toHost.length >= 2);
       const [one, two] = toHost as [Uint8Array, Uint8Array];
       const frames =
         tamper === "drop"
@@ -253,7 +253,7 @@ describe("SecureStream", () => {
               : // Padding the buffer with empty parts is refused before anything grows.
                 [new Uint8Array([SECURE_FRAME_DATA_PART]), one, two];
       for (const frame of frames) receiver.receiveFrame(frame);
-      await flush();
+      await until(() => errors.length > 0);
       expect(errors.length, tamper).toBe(1);
       expect(received.length, tamper).toBeLessThanOrEqual(1);
       expect(received.includes("two"), tamper).toBe(false);
@@ -280,9 +280,14 @@ describe("SecureStream", () => {
       onRecord: () => undefined,
       onError: () => undefined,
     });
+    const waitUntil = async (done: () => boolean, timeoutMs = 5_000) => {
+      for (let waited = 0; !done() && waited < timeoutMs; waited += 10) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+    };
     const large = "x".repeat(SECURE_PART_BYTES * 2 + 10);
     sender.sendText(large);
-    await new Promise((resolve) => setTimeout(resolve, 40));
+    await waitUntil(() => drainCalls >= 2);
     expect(drainCalls).toBe(2);
     expect(toHost.length).toBe(1);
     drainGate.release?.();
@@ -689,9 +694,14 @@ describe("SecureChannel close code preservation", () => {
       let fakeNow = realNow();
       Date.now = () => fakeNow;
       try {
+        const waitUntil = async (done: () => boolean, timeoutMs = 5_000) => {
+          for (let waited = 0; !done() && waited < timeoutMs; waited += 10) {
+            await new Promise((resolve) => setTimeout(resolve, 10));
+          }
+        };
         fakeNow += 120_000;
         (channel as unknown as { checkLiveness: () => void }).checkLiveness();
-        await new Promise((resolve) => setTimeout(resolve, 40));
+        await waitUntil(() => keepaliveCount >= 1);
         expect(closedCodes).toEqual([]);
         expect(keepaliveCount).toBe(1);
 
