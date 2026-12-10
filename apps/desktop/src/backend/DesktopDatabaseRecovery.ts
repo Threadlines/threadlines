@@ -21,6 +21,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 
 import * as DesktopCrashReport from "../app/DesktopCrashReport.ts";
@@ -159,11 +160,64 @@ const RECOVERY_REASON_TEXT: Record<DesktopDatabaseRecoveryReason, string> = {
     "Threadlines set aside a database made by another app (most likely a copy of T3 Code's), which it refused to upgrade.",
 };
 
+const WINDOWS_TRANSIENT_FS_ERROR_CODES = new Set(["EBUSY", "EPERM", "EACCES"]);
+const WINDOWS_TRANSIENT_RETRY_DELAYS_MS = [15, 30, 60, 120, 240] as const;
+
+function isWindowsTransientPlatformError(error: unknown): boolean {
+  if (!PlatformError.isPlatformError(error)) {
+    return false;
+  }
+  const reason = error.reason;
+  if (reason._tag === "Busy" || reason._tag === "PermissionDenied") {
+    return true;
+  }
+  const cause = "cause" in reason ? reason.cause : undefined;
+  if (typeof cause === "object" && cause !== null && "code" in cause) {
+    const code = (cause as { readonly code?: unknown }).code;
+    return typeof code === "string" && WINDOWS_TRANSIENT_FS_ERROR_CODES.has(code);
+  }
+  return false;
+}
+
+function sleepRealMillis(ms: number): Effect.Effect<void> {
+  return Effect.callback<void>((resume) => {
+    const timer = setTimeout(() => resume(Effect.void), ms);
+    return Effect.sync(() => clearTimeout(timer));
+  });
+}
+
+/**
+ * Retries transient NTFS lock errors (`EBUSY`/`EPERM`/`EACCES`) on Windows
+ * when the backend process just exited or antivirus briefly inspects database
+ * files during recovery. No-op on POSIX platforms.
+ */
+function retryOnWindowsTransientFsError<A, E, R>(
+  makeEffect: () => Effect.Effect<A, E, R>,
+  platform: NodeJS.Platform = process.platform,
+): Effect.Effect<A, E, R> {
+  if (platform !== "win32") {
+    return Effect.suspend(makeEffect);
+  }
+  const attempt = (index: number): Effect.Effect<A, E, R> =>
+    Effect.suspend(makeEffect).pipe(
+      Effect.catch((error) => {
+        const delayMs = WINDOWS_TRANSIENT_RETRY_DELAYS_MS[index];
+        if (delayMs === undefined || !isWindowsTransientPlatformError(error)) {
+          return Effect.fail(error);
+        }
+        return sleepRealMillis(delayMs).pipe(Effect.andThen(attempt(index + 1)));
+      }),
+    );
+  return attempt(0);
+}
+
 const syncFile = (fileSystem: FileSystem.FileSystem, filePath: string) =>
   // Windows requires a writable handle for FlushFileBuffers/fsync.
-  fileSystem.open(filePath, { flag: "r+" }).pipe(
-    Effect.flatMap((file) => file.sync),
-    Effect.scoped,
+  retryOnWindowsTransientFsError(() =>
+    fileSystem.open(filePath, { flag: "r+" }).pipe(
+      Effect.flatMap((file) => file.sync),
+      Effect.scoped,
+    ),
   );
 
 function validatePendingRecoveryMarker(
@@ -235,11 +289,13 @@ export const completePendingDesktopDatabaseRecovery = Effect.fn(
     }
 
     for (const file of marker.files) {
-      yield* fileSystem.remove(path.join(input.stateDir, file.name), { force: true });
+      yield* retryOnWindowsTransientFsError(() =>
+        fileSystem.remove(path.join(input.stateDir, file.name), { force: true }),
+      );
     }
     // Removing the marker commits the recovery. If this removal is
     // interrupted, the operation is safe and idempotent on the next launch.
-    yield* fileSystem.remove(pendingPath);
+    yield* retryOnWindowsTransientFsError(() => fileSystem.remove(pendingPath));
 
     return Option.some({
       reason: marker.reason ?? "corrupt",
@@ -323,7 +379,7 @@ export const recoverDesktopDatabase = Effect.fn("desktop.databaseRecovery.recove
       for (const file of existingFiles) {
         const source = path.join(input.stateDir, file.name);
         const target = path.join(partialBackupDir, file.name);
-        yield* fileSystem.copyFile(source, target);
+        yield* retryOnWindowsTransientFsError(() => fileSystem.copyFile(source, target));
         yield* syncFile(fileSystem, target);
         const [sourceStat, targetStat] = yield* Effect.all([
           fileSystem.stat(source),
@@ -349,7 +405,7 @@ export const recoverDesktopDatabase = Effect.fn("desktop.databaseRecovery.recove
         )}\n`,
       );
       yield* syncFile(fileSystem, path.join(partialBackupDir, "recovery.json"));
-      yield* fileSystem.rename(partialBackupDir, backupDir);
+      yield* retryOnWindowsTransientFsError(() => fileSystem.rename(partialBackupDir, backupDir));
 
       const marker: PendingRecoveryMarker = {
         version: 1,
@@ -362,7 +418,7 @@ export const recoverDesktopDatabase = Effect.fn("desktop.databaseRecovery.recove
       yield* syncFile(fileSystem, pendingTempPath);
       // The marker becomes visible atomically only after the complete backup is
       // in its final directory. From this point, startup always resumes cleanup.
-      yield* fileSystem.rename(pendingTempPath, pendingPath);
+      yield* retryOnWindowsTransientFsError(() => fileSystem.rename(pendingTempPath, pendingPath));
 
       return yield* completePendingDesktopDatabaseRecovery({ stateDir: input.stateDir });
     });

@@ -10,6 +10,11 @@ import * as Fiber from "effect/Fiber";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import {
+  DEFAULT_SQLITE_ANALYSIS_LIMIT,
+  DEFAULT_SQLITE_MMAP_BYTES,
+  resolveDefaultSqliteMmapBytes,
+} from "./Layers/Sqlite.ts";
+import {
   DEFAULT_SQLITE_CACHE_SIZE_KIB,
   WHOLE_TABLE_MIGRATION_IDS,
   migrationEntries,
@@ -223,6 +228,64 @@ describe("migration runner concurrency and guards", () => {
     assert.equal(resolveMigrationCacheSizeKiB(512 * 1024 ** 2), DEFAULT_SQLITE_CACHE_SIZE_KIB);
     assert.equal(resolveMigrationMmapBytes(10 * 1024 ** 3, 16 * 1024 ** 3), 2 * 1024 * 1024 * 1024);
     assert.equal(resolveMigrationMmapBytes(3 * 1024 ** 3, 4 * 1024 ** 3), 1024 * 1024 * 1024);
+  });
+
+  it("resolves steady-state SQLite mmap_size safely across platforms and path types", () => {
+    assert.equal(DEFAULT_SQLITE_ANALYSIS_LIMIT, 400);
+    assert.equal(
+      resolveDefaultSqliteMmapBytes({
+        filename: "C:\\Users\\demo\\.threadlines\\state.sqlite",
+        totalMemoryBytes: 16 * 1024 ** 3,
+        arch: "x64",
+        platform: "win32",
+      }),
+      DEFAULT_SQLITE_MMAP_BYTES,
+    );
+    // Low-RAM machine scales down proportionally.
+    assert.equal(
+      resolveDefaultSqliteMmapBytes({
+        filename: "/tmp/state.sqlite",
+        totalMemoryBytes: 2 * 1024 ** 3,
+        arch: "arm64",
+        platform: "darwin",
+      }),
+      128 * 1024 * 1024,
+    );
+    // Skip memory-mapping for :memory:, readonly, 32-bit, or Windows UNC network shares.
+    assert.equal(
+      resolveDefaultSqliteMmapBytes({
+        filename: ":memory:",
+        totalMemoryBytes: 16 * 1024 ** 3,
+        arch: "x64",
+      }),
+      0,
+    );
+    assert.equal(
+      resolveDefaultSqliteMmapBytes({
+        filename: "/tmp/state.sqlite",
+        readonly: true,
+        totalMemoryBytes: 16 * 1024 ** 3,
+        arch: "x64",
+      }),
+      0,
+    );
+    assert.equal(
+      resolveDefaultSqliteMmapBytes({
+        filename: "/tmp/state.sqlite",
+        totalMemoryBytes: 16 * 1024 ** 3,
+        arch: "ia32",
+      }),
+      0,
+    );
+    assert.equal(
+      resolveDefaultSqliteMmapBytes({
+        filename: "\\\\fileserver\\share\\state.sqlite",
+        totalMemoryBytes: 16 * 1024 ** 3,
+        arch: "x64",
+        platform: "win32",
+      }),
+      0,
+    );
   });
 
   it("lists every heavy large-table migration in WHOLE_TABLE_MIGRATION_IDS", () => {

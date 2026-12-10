@@ -85,6 +85,32 @@ let idleTimer: ReturnType<typeof setTimeout> | null = null;
 let requestSequence = 0;
 let queueTail: Promise<unknown> = Promise.resolve();
 
+let exitHookRegistered = false;
+
+type RefableStream = {
+  ref?: () => void;
+  unref?: () => void;
+};
+
+/**
+ * Unref/ref both the child process AND its stdio pipe handles so an idle
+ * worker never keeps a short-lived Node/CLI/test process alive for 30 seconds
+ * while still keeping the event loop alive during an active request.
+ */
+function setWorkerReferenced(proc: PowerShellWorkerProcess, referenced: boolean): void {
+  const stdin = proc.stdin as unknown as RefableStream;
+  const stdout = proc.stdout as unknown as RefableStream;
+  if (referenced) {
+    proc.ref();
+    stdin.ref?.();
+    stdout.ref?.();
+  } else {
+    proc.unref();
+    stdin.unref?.();
+    stdout.unref?.();
+  }
+}
+
 function clearIdleTimer(): void {
   if (idleTimer !== null) {
     clearTimeout(idleTimer);
@@ -105,6 +131,10 @@ function scheduleIdleShutdown(): void {
 
 export function teardownWindowsPowerShellWorker(): void {
   clearIdleTimer();
+  if (exitHookRegistered) {
+    exitHookRegistered = false;
+    process.off("exit", teardownWindowsPowerShellWorker);
+  }
   const proc = workerProcess;
   workerProcess = null;
   toolhelpState = "unloaded";
@@ -143,7 +173,11 @@ function ensureWorker(): PowerShellWorkerProcess | null {
         windowsHide: true,
       },
     );
-    proc.unref();
+    setWorkerReferenced(proc, false);
+    if (!exitHookRegistered) {
+      exitHookRegistered = true;
+      process.once("exit", teardownWindowsPowerShellWorker);
+    }
     proc.stdout.setEncoding("utf8");
     proc.stdout.on("data", (chunk: string) => {
       if (workerProcess !== proc) return;
@@ -160,6 +194,7 @@ function ensureWorker(): PowerShellWorkerProcess | null {
       stdoutBuffer = stdoutBuffer.slice(markerIndex + current.marker.length);
       activeRequest = null;
       clearTimeout(current.timer);
+      setWorkerReferenced(proc, false);
       scheduleIdleShutdown();
       current.resolve(output);
     });
@@ -201,6 +236,7 @@ function runCommandInternal(script: string, timeoutMs: number): Promise<string |
     timer.unref();
 
     activeRequest = { marker, resolve, timer };
+    setWorkerReferenced(proc, true);
     const singleLineScript = script.replace(/\r?\n+/g, "; ").trim();
     const payload = `try { ${singleLineScript} } catch {} ; [Console]::Out.WriteLine('${marker}')\r\n`;
     try {

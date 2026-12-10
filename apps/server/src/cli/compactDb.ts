@@ -211,6 +211,8 @@ export const compactDatabase = (input: CompactDatabaseInput) =>
 
         // Convert mode-0 databases to incremental auto-vacuum (mode 2) and
         // rewrite the database cleanly so freed pages return to the OS.
+        // Release memory-mapped views first so Windows NTFS handles VACUUM cleanly.
+        yield* sql.unsafe("PRAGMA mmap_size = 0;").pipe(Effect.ignore);
         yield* sql`PRAGMA auto_vacuum = INCREMENTAL;`;
         yield* sql`VACUUM;`;
         yield* sql`PRAGMA wal_checkpoint(TRUNCATE);`;

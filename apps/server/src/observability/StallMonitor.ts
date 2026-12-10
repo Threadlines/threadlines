@@ -48,6 +48,7 @@ import os from "node:os";
 import { performance } from "node:perf_hooks";
 
 import type { ServerStall, ServerStallCause } from "@threadlines/contracts";
+import { runWindowsPowerShellQuery } from "@threadlines/shared/windowsPowerShellWorker";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -210,13 +211,49 @@ export function parseTopProcesses(output: string, limit = TOP_PROCESS_COUNT): st
 }
 
 /**
- * The busiest programs right now, or none on Windows or when `ps` can't
- * start, fails, or is slow. Gives up after the timeout even when the child
- * won't exit, and kills it on the way out.
+ * Samples process CPU deltas over 200 ms on Windows inside the warm PowerShell
+ * worker (~260 ms total). Emits `<pct> <name>` lines with program names only
+ * (never command-line arguments) so `parseTopProcesses` parses them directly.
+ */
+const WINDOWS_TOP_PROCESSES_SCRIPT = [
+  "$a = @{};",
+  "foreach ($p in [System.Diagnostics.Process]::GetProcesses()) {",
+  "  try { if ($p.Id -gt 4 -and $p.Id -ne $PID) { $a[$p.Id] = @($p.ProcessName, $p.TotalProcessorTime.TotalMilliseconds) } } catch {} finally { try { $p.Dispose() } catch {} }",
+  "};",
+  "$sw = [System.Diagnostics.Stopwatch]::StartNew();",
+  "Start-Sleep -Milliseconds 200;",
+  "$elapsed = [Math]::Max(1.0, $sw.Elapsed.TotalMilliseconds);",
+  "$out = New-Object System.Collections.Generic.List[object];",
+  "foreach ($p in [System.Diagnostics.Process]::GetProcesses()) {",
+  "  try {",
+  "    if ($a.ContainsKey($p.Id)) {",
+  "      $prev = $a[$p.Id];",
+  "      $delta = $p.TotalProcessorTime.TotalMilliseconds - $prev[1];",
+  "      if ($delta -gt 0) {",
+  "        $pct = ($delta / $elapsed) * 100.0;",
+  "        $out.Add([pscustomobject]@{ Pct = $pct; Name = $prev[0] })",
+  "      }",
+  "    }",
+  "  } catch {} finally { try { $p.Dispose() } catch {} }",
+  "};",
+  "$out | Sort-Object Pct -Descending | Select-Object -First 5 | ForEach-Object { [string]::Format([System.Globalization.CultureInfo]::InvariantCulture, '{0:F1} {1}', $_.Pct, $_.Name) }",
+].join(" ");
+
+/**
+ * The busiest programs right now, or none when the probe can't start, fails,
+ * or is slow. On POSIX uses `ps`; on Windows samples CPU deltas in the warm
+ * PowerShell worker (names only, never arguments).
  */
 const readTopProcesses: Effect.Effect<ReadonlyArray<string>> =
   process.platform === "win32"
-    ? Effect.succeed([])
+    ? Effect.tryPromise(() =>
+        runWindowsPowerShellQuery(WINDOWS_TOP_PROCESSES_SCRIPT, TOP_PROCESS_TIMEOUT_MS),
+      ).pipe(
+        Effect.map((stdout) => (stdout ? parseTopProcesses(stdout) : [])),
+        Effect.timeoutOption(Duration.millis(TOP_PROCESS_TIMEOUT_MS + 500)),
+        Effect.map(Option.getOrElse((): ReadonlyArray<string> => [])),
+        Effect.orElseSucceed((): ReadonlyArray<string> => []),
+      )
     : Effect.callback<ReadonlyArray<string>>((resume) => {
         try {
           const child = execFile(

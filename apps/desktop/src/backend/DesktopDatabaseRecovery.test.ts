@@ -358,4 +358,60 @@ describe("DesktopDatabaseRecovery", () => {
       assert.isFalse(yield* fileSystem.exists(pendingPath));
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
+
+  it.effect(
+    "retries transient Windows NTFS locks during database removal and completes recovery",
+    () =>
+      Effect.gen(function* () {
+        if (process.platform !== "win32") {
+          return;
+        }
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const stateDir = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "threadlines-database-recovery-transient-",
+        });
+        const databasePath = path.join(stateDir, "state.sqlite");
+        const backupDir = path.join(stateDir, "recovery", recoveryDirectoryName);
+        yield* fileSystem.makeDirectory(backupDir, { recursive: true });
+        yield* fileSystem.writeFileString(databasePath, "database");
+        yield* fileSystem.writeFileString(path.join(backupDir, "state.sqlite"), "database");
+        const pendingPath = path.join(
+          stateDir,
+          DesktopDatabaseRecovery.DATABASE_RECOVERY_PENDING_FILE_NAME,
+        );
+        yield* fileSystem.writeFileString(
+          pendingPath,
+          pendingRecoveryDocument([{ name: "state.sqlite", size: "8" }]),
+        );
+
+        let removeAttempts = 0;
+        const flakyFileSystem = FileSystem.make({
+          ...fileSystem,
+          remove: (filePath, options) => {
+            if (filePath === databasePath && removeAttempts < 2) {
+              removeAttempts += 1;
+              return Effect.fail(
+                PlatformError.systemError({
+                  _tag: "Busy",
+                  module: "FileSystem",
+                  method: "remove",
+                  pathOrDescriptor: filePath,
+                  description: "EBUSY: resource busy or locked",
+                }),
+              );
+            }
+            return fileSystem.remove(filePath, options);
+          },
+        });
+
+        const recovered = yield* DesktopDatabaseRecovery.completePendingDesktopDatabaseRecovery({
+          stateDir,
+        }).pipe(Effect.provideService(FileSystem.FileSystem, flakyFileSystem));
+        assert.equal(removeAttempts, 2);
+        assert.isTrue(Option.isSome(recovered));
+        assert.isFalse(yield* fileSystem.exists(databasePath));
+        assert.isFalse(yield* fileSystem.exists(pendingPath));
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
 });

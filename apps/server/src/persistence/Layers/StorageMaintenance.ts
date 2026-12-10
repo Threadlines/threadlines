@@ -212,31 +212,32 @@ const makeStorageMaintenance = Effect.gen(function* () {
       let deletedMedia = 0;
       for (let offset = 0; offset < ids.length; offset += DELETE_BATCH_SIZE) {
         const batch = ids.slice(offset, offset + DELETE_BATCH_SIZE);
+        const mediaSourceIds = batch
+          .filter((entry) => entry.deleteMedia)
+          .map((entry) => entry.activityId);
+        const activityIds = batch.map((entry) => entry.activityId);
         const counts = yield* sql.withTransaction(
           Effect.gen(function* () {
-            let batchActivities = 0;
             let batchMedia = 0;
-            for (const entry of batch) {
-              if (entry.deleteMedia) {
-                yield* sql`
-                  DELETE FROM projection_thread_media
-                  WHERE source_kind = 'activity'
-                    AND source_id = ${entry.activityId}
-                `;
-                const mediaChanges = yield* sql<{ readonly changes: number }>`
-                  SELECT changes() AS changes
-                `;
-                batchMedia += mediaChanges[0]?.changes ?? 0;
-              }
+            if (mediaSourceIds.length > 0) {
               yield* sql`
-                DELETE FROM projection_thread_activities
-                WHERE activity_id = ${entry.activityId}
+                DELETE FROM projection_thread_media
+                WHERE source_kind = 'activity'
+                  AND ${sql.in("source_id", mediaSourceIds)}
               `;
-              const activityChanges = yield* sql<{ readonly changes: number }>`
+              const mediaChanges = yield* sql<{ readonly changes: number }>`
                 SELECT changes() AS changes
               `;
-              batchActivities += activityChanges[0]?.changes ?? 0;
+              batchMedia = mediaChanges[0]?.changes ?? 0;
             }
+            yield* sql`
+              DELETE FROM projection_thread_activities
+              WHERE ${sql.in("activity_id", activityIds)}
+            `;
+            const activityChanges = yield* sql<{ readonly changes: number }>`
+              SELECT changes() AS changes
+            `;
+            const batchActivities = activityChanges[0]?.changes ?? 0;
             return { batchActivities, batchMedia };
           }),
         );
@@ -413,24 +414,38 @@ const makeStorageMaintenance = Effect.gen(function* () {
       return deletedEvents;
     });
 
-  const readActivityMediaKeys = (activityId: string) =>
-    sql<{
-      readonly mediaKind: string;
-      readonly origin: string;
-      readonly refJson: string;
-    }>`
-      SELECT
-        media_kind AS "mediaKind",
-        origin,
-        ref_json AS "refJson"
-      FROM projection_thread_media
-      WHERE source_kind = 'activity'
-        AND source_id = ${activityId}
-    `.pipe(
-      Effect.map((rows) =>
-        rows.map((row) => `${row.mediaKind}\u0000${row.origin}\u0000${row.refJson}`),
-      ),
-    );
+  const readActivityMediaKeysBatch = (activityIds: ReadonlyArray<string>) =>
+    activityIds.length === 0
+      ? Effect.succeed(new Map<string, Array<string>>())
+      : sql<{
+          readonly sourceId: string;
+          readonly mediaKind: string;
+          readonly origin: string;
+          readonly refJson: string;
+        }>`
+          SELECT
+            source_id AS "sourceId",
+            media_kind AS "mediaKind",
+            origin,
+            ref_json AS "refJson"
+          FROM projection_thread_media
+          WHERE source_kind = 'activity'
+            AND ${sql.in("source_id", activityIds)}
+        `.pipe(
+          Effect.map((rows) => {
+            const byActivityId = new Map<string, Array<string>>();
+            for (const row of rows) {
+              const key = `${row.mediaKind}\u0000${row.origin}\u0000${row.refJson}`;
+              const existing = byActivityId.get(row.sourceId);
+              if (existing) {
+                existing.push(key);
+              } else {
+                byActivityId.set(row.sourceId, [key]);
+              }
+            }
+            return byActivityId;
+          }),
+        );
 
   /**
    * Prunes superseded rows from `projection_thread_activities` on settled
@@ -464,6 +479,7 @@ const makeStorageMaintenance = Effect.gen(function* () {
 
       let deletedProjectedActivities = 0;
       let deletedProjectedMedia = 0;
+      let threadsCheckedSinceYield = 0;
       const nowIso = DateTime.formatIso(DateTime.makeUnsafe(yield* Clock.currentTimeMillis));
 
       for (const thread of threads) {
@@ -476,6 +492,11 @@ const makeStorageMaintenance = Effect.gen(function* () {
           WHERE thread_id = ${thread.threadId}
             AND event_sequence <= ${minAppliedSequence}
         `;
+        threadsCheckedSinceYield += 1;
+        if (threadsCheckedSinceYield >= DELETE_BATCH_SIZE) {
+          threadsCheckedSinceYield = 0;
+          yield* Effect.yieldNow;
+        }
         const maxSeq = maxSeqRows[0]?.maxSeq ?? null;
         if (hasCursor && (maxSeq === null || maxSeq <= cursor)) {
           continue;
@@ -708,20 +729,28 @@ const makeStorageMaintenance = Effect.gen(function* () {
             for (const cwIds of contextWindowByParticipant.values()) {
               if (cwIds.length <= 1) continue;
               const resolvableIds: string[] = [];
-              for (let index = 0; index < cwIds.length; index += 1) {
-                const activityId = cwIds[index]!;
-                const payloadRows = yield* sql<{ readonly payloadJson: string }>`
-                  SELECT payload_json AS "payloadJson"
+              for (let offset = 0; offset < cwIds.length; offset += DELETE_BATCH_SIZE) {
+                const chunkIds = cwIds.slice(offset, offset + DELETE_BATCH_SIZE);
+                const payloadRows = yield* sql<{
+                  readonly activityId: string;
+                  readonly payloadJson: string;
+                }>`
+                  SELECT
+                    activity_id AS "activityId",
+                    payload_json AS "payloadJson"
                   FROM projection_thread_activities
-                  WHERE activity_id = ${activityId}
+                  WHERE ${sql.in("activity_id", chunkIds)}
                 `;
-                const payloadJson = payloadRows[0]?.payloadJson;
-                if (payloadJson !== undefined && isResolvableContextWindowPayload(payloadJson)) {
-                  resolvableIds.push(activityId);
+                const payloadById = new Map(
+                  payloadRows.map((row) => [row.activityId, row.payloadJson] as const),
+                );
+                for (const activityId of chunkIds) {
+                  const payloadJson = payloadById.get(activityId);
+                  if (payloadJson !== undefined && isResolvableContextWindowPayload(payloadJson)) {
+                    resolvableIds.push(activityId);
+                  }
                 }
-                if ((index + 1) % DELETE_BATCH_SIZE === 0) {
-                  yield* Effect.yieldNow;
-                }
+                yield* Effect.yieldNow;
               }
               // Keep the newest resolvable reading and every malformed reading.
               for (let index = 0; index < resolvableIds.length - 1; index += 1) {
@@ -744,43 +773,71 @@ const makeStorageMaintenance = Effect.gen(function* () {
                 lastCompleted: { readonly activityId: string; readonly orderIndex: number } | null;
               }
             >();
-            let toolRowsInspected = 0;
+            const toolEntries: Array<{
+              readonly activityId: string;
+              readonly kind: string;
+              readonly orderIndex: number;
+            }> = [];
             for (let index = 0; index < bucket.length; index += 1) {
               const row = bucket[index]!;
               if (
-                row.kind !== "tool.started" &&
-                row.kind !== "tool.updated" &&
-                row.kind !== "tool.completed"
+                row.kind === "tool.started" ||
+                row.kind === "tool.updated" ||
+                row.kind === "tool.completed"
               ) {
-                continue;
-              }
-              const callRows = yield* sql<{ readonly toolCallId: string | null }>`
-                SELECT json_extract(payload_json, '$.toolCallId') AS "toolCallId"
-                FROM projection_thread_activities
-                WHERE activity_id = ${row.activityId}
-              `;
-              toolRowsInspected += 1;
-              if (toolRowsInspected % DELETE_BATCH_SIZE === 0) {
-                yield* Effect.yieldNow;
-              }
-              const toolCallId = callRows[0]?.toolCallId;
-              if (typeof toolCallId !== "string" || toolCallId.length === 0) {
-                continue;
-              }
-              let group = toolGroups.get(toolCallId);
-              if (!group) {
-                group = { hasStarted: false, updates: [], lastCompleted: null };
-                toolGroups.set(toolCallId, group);
-              }
-              if (row.kind === "tool.started") {
-                group.hasStarted = true;
-              } else if (row.kind === "tool.updated") {
-                group.updates.push({ activityId: row.activityId, orderIndex: index });
-              } else if (row.kind === "tool.completed") {
-                group.lastCompleted = { activityId: row.activityId, orderIndex: index };
+                toolEntries.push({ activityId: row.activityId, kind: row.kind, orderIndex: index });
               }
             }
+            for (let offset = 0; offset < toolEntries.length; offset += DELETE_BATCH_SIZE) {
+              const chunk = toolEntries.slice(offset, offset + DELETE_BATCH_SIZE);
+              const callRows = yield* sql<{
+                readonly activityId: string;
+                readonly toolCallId: string | null;
+              }>`
+                SELECT
+                  activity_id AS "activityId",
+                  json_extract(payload_json, '$.toolCallId') AS "toolCallId"
+                FROM projection_thread_activities
+                WHERE ${sql.in(
+                  "activity_id",
+                  chunk.map((entry) => entry.activityId),
+                )}
+              `;
+              const callIdByActivity = new Map(
+                callRows.map((row) => [row.activityId, row.toolCallId] as const),
+              );
+              for (const entry of chunk) {
+                const toolCallId = callIdByActivity.get(entry.activityId);
+                if (typeof toolCallId !== "string" || toolCallId.length === 0) {
+                  continue;
+                }
+                let group = toolGroups.get(toolCallId);
+                if (!group) {
+                  group = { hasStarted: false, updates: [], lastCompleted: null };
+                  toolGroups.set(toolCallId, group);
+                }
+                if (entry.kind === "tool.started") {
+                  group.hasStarted = true;
+                } else if (entry.kind === "tool.updated") {
+                  group.updates.push({
+                    activityId: entry.activityId,
+                    orderIndex: entry.orderIndex,
+                  });
+                } else if (entry.kind === "tool.completed") {
+                  group.lastCompleted = {
+                    activityId: entry.activityId,
+                    orderIndex: entry.orderIndex,
+                  };
+                }
+              }
+              yield* Effect.yieldNow;
+            }
 
+            const eligibleGroups: Array<{
+              readonly completedId: string;
+              readonly candidateIds: ReadonlyArray<string>;
+            }> = [];
+            const neededPayloadIds: string[] = [];
             for (const group of toolGroups.values()) {
               if (group.lastCompleted === null || group.updates.length === 0) {
                 continue;
@@ -794,50 +851,107 @@ const makeStorageMaintenance = Effect.gen(function* () {
               if (candidates.length === 0) {
                 continue;
               }
+              const candidateIds = candidates.map((entry) => entry.activityId);
+              eligibleGroups.push({
+                completedId: group.lastCompleted.activityId,
+                candidateIds,
+              });
+              neededPayloadIds.push(group.lastCompleted.activityId, ...candidateIds);
+            }
 
-              const completedRows = yield* sql<{ readonly payloadJson: string }>`
-                SELECT payload_json AS "payloadJson"
-                FROM projection_thread_activities
-                WHERE activity_id = ${group.lastCompleted.activityId}
-              `;
-              const completedJson = completedRows[0]?.payloadJson;
-              if (completedJson === undefined) {
-                continue;
+            if (eligibleGroups.length > 0) {
+              const payloadById = new Map<string, string>();
+              for (let offset = 0; offset < neededPayloadIds.length; offset += DELETE_BATCH_SIZE) {
+                const chunkIds = neededPayloadIds.slice(offset, offset + DELETE_BATCH_SIZE);
+                const payloadRows = yield* sql<{
+                  readonly activityId: string;
+                  readonly payloadJson: string;
+                }>`
+                  SELECT
+                    activity_id AS "activityId",
+                    payload_json AS "payloadJson"
+                  FROM projection_thread_activities
+                  WHERE ${sql.in("activity_id", chunkIds)}
+                `;
+                for (const row of payloadRows) {
+                  payloadById.set(row.activityId, row.payloadJson);
+                }
+                yield* Effect.yieldNow;
               }
 
-              let completedMediaKeys: ReadonlySet<string> | null = null;
-              for (const candidate of candidates) {
-                const candidateRows = yield* sql<{ readonly payloadJson: string }>`
-                  SELECT payload_json AS "payloadJson"
-                  FROM projection_thread_activities
-                  WHERE activity_id = ${candidate.activityId}
-                `;
-                const candidateJson = candidateRows[0]?.payloadJson;
-                if (
-                  candidateJson === undefined ||
-                  !isSupersededToolUpdatePayload(candidateJson, completedJson)
-                ) {
+              const matchedPairs: Array<{
+                readonly candidateId: string;
+                readonly completedId: string;
+              }> = [];
+              for (const group of eligibleGroups) {
+                const completedJson = payloadById.get(group.completedId);
+                if (completedJson === undefined) {
                   continue;
                 }
+                for (const candidateId of group.candidateIds) {
+                  const candidateJson = payloadById.get(candidateId);
+                  if (
+                    candidateJson !== undefined &&
+                    isSupersededToolUpdatePayload(candidateJson, completedJson)
+                  ) {
+                    matchedPairs.push({ candidateId, completedId: group.completedId });
+                  }
+                }
+              }
 
-                const candidateMediaKeys = yield* readActivityMediaKeys(candidate.activityId);
-                if (candidateMediaKeys.length > 0) {
-                  completedMediaKeys ??= new Set(
-                    yield* readActivityMediaKeys(group.lastCompleted.activityId),
+              if (matchedPairs.length > 0) {
+                const candidateMediaById = new Map<string, Array<string>>();
+                const completedIdsNeedingMedia = new Set<string>();
+                for (let offset = 0; offset < matchedPairs.length; offset += DELETE_BATCH_SIZE) {
+                  const chunk = matchedPairs.slice(offset, offset + DELETE_BATCH_SIZE);
+                  const chunkMedia = yield* readActivityMediaKeysBatch(
+                    chunk.map((entry) => entry.candidateId),
                   );
-                  const allCovered = candidateMediaKeys.every((key) =>
-                    completedMediaKeys!.has(key),
-                  );
-                  if (!allCovered) {
-                    continue;
+                  for (const entry of chunk) {
+                    const keys = chunkMedia.get(entry.candidateId);
+                    if (keys && keys.length > 0) {
+                      candidateMediaById.set(entry.candidateId, keys);
+                      completedIdsNeedingMedia.add(entry.completedId);
+                    }
+                  }
+                  yield* Effect.yieldNow;
+                }
+
+                const completedMediaById = new Map<string, ReadonlySet<string>>();
+                if (completedIdsNeedingMedia.size > 0) {
+                  const completedIdList = [...completedIdsNeedingMedia];
+                  for (
+                    let offset = 0;
+                    offset < completedIdList.length;
+                    offset += DELETE_BATCH_SIZE
+                  ) {
+                    const chunkIds = completedIdList.slice(offset, offset + DELETE_BATCH_SIZE);
+                    const chunkMedia = yield* readActivityMediaKeysBatch(chunkIds);
+                    for (const completedId of chunkIds) {
+                      completedMediaById.set(
+                        completedId,
+                        new Set(chunkMedia.get(completedId) ?? []),
+                      );
+                    }
+                    yield* Effect.yieldNow;
                   }
                 }
 
-                toDelete.push({
-                  activityId: candidate.activityId,
-                  deleteMedia: candidateMediaKeys.length > 0,
-                });
-                yield* Effect.yieldNow;
+                for (const entry of matchedPairs) {
+                  const candidateMediaKeys = candidateMediaById.get(entry.candidateId);
+                  if (candidateMediaKeys && candidateMediaKeys.length > 0) {
+                    const completedMediaKeys = completedMediaById.get(entry.completedId);
+                    const allCovered =
+                      completedMediaKeys !== undefined &&
+                      candidateMediaKeys.every((key) => completedMediaKeys.has(key));
+                    if (!allCovered) {
+                      continue;
+                    }
+                    toDelete.push({ activityId: entry.candidateId, deleteMedia: true });
+                  } else {
+                    toDelete.push({ activityId: entry.candidateId, deleteMedia: false });
+                  }
+                }
               }
             }
           }
@@ -1004,10 +1118,6 @@ const makeStorageMaintenance = Effect.gen(function* () {
 
     const reclaimedPages = yield* reclaimFreePages;
 
-    // No explicit WAL checkpoint: batches this small keep the WAL near
-    // SQLite's 1,000-page autocheckpoint, and `journal_size_limit` (Sqlite.ts)
-    // trims a WAL that a long reader let grow. A TRUNCATE checkpoint here was
-    // one more synchronous call, and one that waits out busy readers.
     const anythingDeleted =
       deletedReceipts +
         deletedThreadEvents +
@@ -1017,6 +1127,12 @@ const makeStorageMaintenance = Effect.gen(function* () {
         deletedProjectedMedia +
         reclaimedPages >
       0;
+
+    // Non-blocking PASSIVE checkpoint drains WAL frames generated by pruning
+    // without waiting on concurrent readers (unlike TRUNCATE).
+    if (anythingDeleted) {
+      yield* sql.unsafe("PRAGMA wal_checkpoint(PASSIVE);").pipe(Effect.ignore);
+    }
 
     const pageStats = yield* readPageStats;
     const report: StorageMaintenanceReport = {

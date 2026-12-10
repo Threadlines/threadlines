@@ -6,11 +6,9 @@
  */
 import { DatabaseSync, type StatementSync } from "node:sqlite";
 
-import * as Cache from "effect/Cache";
 import * as Config from "effect/Config";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
-import * as Exit from "effect/Exit";
 import { identity } from "effect/Function";
 import * as Layer from "effect/Layer";
 import * as Scope from "effect/Scope";
@@ -44,6 +42,7 @@ export interface SqliteClientConfig {
   readonly allowExtension?: boolean | undefined;
   readonly prepareCacheSize?: number | undefined;
   readonly prepareCacheTTL?: Duration.Input | undefined;
+  readonly onWrite?: (() => void) | undefined;
   readonly spanAttributes?: Record<string, unknown> | undefined;
   readonly transformResultNames?: ((str: string) => string) | undefined;
   readonly transformQueryNames?: ((str: string) => string) | undefined;
@@ -76,6 +75,17 @@ const checkNodeSqliteCompat = () => {
   return Effect.void;
 };
 
+const WRITE_STATEMENT_PATTERN =
+  /^\s*(?:(?:WITH\b[\s\S]*?)?(?:INSERT|UPDATE|DELETE|REPLACE)|CREATE|DROP|ALTER|VACUUM|REINDEX)\b/i;
+
+interface PreparedStatementEntry {
+  readonly statement: StatementSync;
+  readonly hasRows: boolean;
+  readonly isWrite: boolean;
+  readBigInts: boolean;
+  readonly expiresAt: number;
+}
+
 const makeWithDatabase = Effect.fn("makeWithDatabase")(function* (
   options: SqliteClientConfig,
   openDatabase: () => DatabaseSync,
@@ -95,92 +105,210 @@ const makeWithDatabase = Effect.fn("makeWithDatabase")(function* (
       Effect.sync(() => db.close()),
     );
 
-    const statementReaderCache = new WeakMap<StatementSync, boolean>();
-    const hasRows = (statement: StatementSync): boolean => {
-      const cached = statementReaderCache.get(statement);
-      if (cached !== undefined) {
-        return cached;
+    const prepareCacheCapacity = options.prepareCacheSize ?? 1024;
+    const prepareCacheTtlMs = Duration.toMillis(options.prepareCacheTTL ?? Duration.minutes(10));
+    const prepareCacheEnabled = prepareCacheCapacity > 0 && prepareCacheTtlMs > 0;
+    const prepareCache = new Map<string, PreparedStatementEntry>();
+    let lastPreparedSql: string | undefined;
+    let lastPreparedEntry: PreparedStatementEntry | undefined;
+    const onWrite = options.onWrite;
+
+    const notifyWrite = () => {
+      if (onWrite === undefined) return;
+      try {
+        onWrite();
+      } catch {
+        // Never allow passive write notifications to disrupt SQL execution.
       }
-      const value = statement.columns().length > 0;
-      statementReaderCache.set(statement, value);
-      return value;
     };
 
-    const prepare = (sql: string) =>
-      Effect.try({
-        try: () => timeDatabaseCall(() => db.prepare(sql)),
-        catch: (cause) =>
-          new SqlError({
-            reason: classifySqliteError(cause, {
-              message: "Failed to prepare statement",
-              operation: "prepare",
-            }),
-          }),
-      });
+    const prepareEntrySync = (sql: string, expiresAt: number): PreparedStatementEntry => {
+      const statement = timeDatabaseCall(() => db.prepare(sql));
+      return {
+        statement,
+        hasRows: statement.columns().length > 0,
+        isWrite: onWrite !== undefined && WRITE_STATEMENT_PATTERN.test(sql),
+        readBigInts: false,
+        expiresAt,
+      };
+    };
 
-    const prepareCacheTTL = options.prepareCacheTTL ?? Duration.minutes(10);
-    const prepareCache = yield* Cache.makeWith(prepare, {
-      capacity: options.prepareCacheSize ?? 1024,
-      timeToLive: (exit) => (Exit.isSuccess(exit) ? prepareCacheTTL : Duration.zero),
-    });
-
-    const runStatement = (statement: StatementSync, params: ReadonlyArray<unknown>, raw: boolean) =>
-      Effect.withFiber<ReadonlyArray<any>, SqlError>((fiber) => {
-        statement.setReadBigInts(Boolean(Context.get(fiber.context, Client.SafeIntegers)));
-        try {
-          if (hasRows(statement)) {
-            return Effect.succeed(timeDatabaseCall(() => statement.all(...(params as any))));
+    // Synchronous LRU Map backed by the single-connection semaphore avoids
+    // Effect.Cache fiber/deferred allocations on every prepared query hit.
+    const getPreparedEntrySync = (sql: string): PreparedStatementEntry => {
+      if (!prepareCacheEnabled) {
+        return prepareEntrySync(sql, 0);
+      }
+      const now = Date.now();
+      if (
+        sql === lastPreparedSql &&
+        lastPreparedEntry !== undefined &&
+        lastPreparedEntry.expiresAt > now
+      ) {
+        return lastPreparedEntry;
+      }
+      const cached = prepareCache.get(sql);
+      if (cached !== undefined) {
+        if (cached.expiresAt > now) {
+          if (prepareCache.size >= prepareCacheCapacity / 2) {
+            prepareCache.delete(sql);
+            prepareCache.set(sql, cached);
           }
-          const result = timeDatabaseCall(() => statement.run(...(params as any)));
-          return Effect.succeed(raw ? (result as unknown as ReadonlyArray<any>) : []);
-        } catch (cause) {
-          return Effect.fail(
-            new SqlError({
-              reason: classifySqliteError(cause, {
-                message: "Failed to execute statement",
-                operation: "execute",
-              }),
-            }),
-          );
+          lastPreparedSql = sql;
+          lastPreparedEntry = cached;
+          return cached;
         }
-      });
+        prepareCache.delete(sql);
+      }
+      const entry = prepareEntrySync(sql, now + prepareCacheTtlMs);
+      if (prepareCache.size >= prepareCacheCapacity) {
+        const oldestKey = prepareCache.keys().next().value;
+        if (oldestKey !== undefined) {
+          prepareCache.delete(oldestKey);
+        }
+      }
+      prepareCache.set(sql, entry);
+      lastPreparedSql = sql;
+      lastPreparedEntry = entry;
+      return entry;
+    };
 
-    const run = (sql: string, params: ReadonlyArray<unknown>, raw = false) =>
-      Effect.flatMap(Cache.get(prepareCache, sql), (s) => runStatement(s, params, raw));
-
-    const runValuesStatement = (statement: StatementSync, params: ReadonlyArray<unknown>) =>
-      Effect.try({
-        try: () => {
-          if (hasRows(statement)) {
-            statement.setReturnArrays(true);
-            // Safe to cast to array after we've setReturnArrays(true)
-            return timeDatabaseCall(() =>
-              statement.all(...(params as any)),
-            ) as unknown as ReadonlyArray<ReadonlyArray<unknown>>;
-          }
-          timeDatabaseCall(() => statement.run(...(params as any)));
-          return [];
-        },
-        catch: (cause) =>
+    const executeEntry = (
+      entry: PreparedStatementEntry,
+      params: ReadonlyArray<unknown>,
+      raw: boolean,
+      wantBigInts: boolean,
+    ): Effect.Effect<ReadonlyArray<any>, SqlError> => {
+      if (entry.readBigInts !== wantBigInts) {
+        entry.statement.setReadBigInts(wantBigInts);
+        entry.readBigInts = wantBigInts;
+      }
+      try {
+        if (entry.hasRows) {
+          const rows = timeDatabaseCall(() => entry.statement.all(...(params as any)));
+          if (entry.isWrite) notifyWrite();
+          return Effect.succeed(rows);
+        }
+        const result = timeDatabaseCall(() => entry.statement.run(...(params as any)));
+        if (entry.isWrite) notifyWrite();
+        return Effect.succeed(raw ? (result as unknown as ReadonlyArray<any>) : []);
+      } catch (cause) {
+        return Effect.fail(
           new SqlError({
             reason: classifySqliteError(cause, {
               message: "Failed to execute statement",
               operation: "execute",
             }),
           }),
+        );
+      }
+    };
+
+    const executeValuesEntry = (
+      entry: PreparedStatementEntry,
+      params: ReadonlyArray<unknown>,
+      wantBigInts: boolean,
+    ): Effect.Effect<ReadonlyArray<ReadonlyArray<unknown>>, SqlError> => {
+      if (entry.readBigInts !== wantBigInts) {
+        entry.statement.setReadBigInts(wantBigInts);
+        entry.readBigInts = wantBigInts;
+      }
+      try {
+        if (entry.hasRows) {
+          entry.statement.setReturnArrays(true);
+          try {
+            // Safe to cast to array after we've setReturnArrays(true)
+            const rows = timeDatabaseCall(() =>
+              entry.statement.all(...(params as any)),
+            ) as unknown as ReadonlyArray<ReadonlyArray<unknown>>;
+            if (entry.isWrite) notifyWrite();
+            return Effect.succeed(rows);
+          } finally {
+            entry.statement.setReturnArrays(false);
+          }
+        }
+        timeDatabaseCall(() => entry.statement.run(...(params as any)));
+        if (entry.isWrite) notifyWrite();
+        return Effect.succeed([]);
+      } catch (cause) {
+        return Effect.fail(
+          new SqlError({
+            reason: classifySqliteError(cause, {
+              message: "Failed to execute statement",
+              operation: "execute",
+            }),
+          }),
+        );
+      }
+    };
+
+    const run = (sql: string, params: ReadonlyArray<unknown>, raw = false) =>
+      Effect.withFiber<ReadonlyArray<any>, SqlError>((fiber) => {
+        let entry: PreparedStatementEntry;
+        try {
+          entry = getPreparedEntrySync(sql);
+        } catch (cause) {
+          return Effect.fail(
+            new SqlError({
+              reason: classifySqliteError(cause, {
+                message: "Failed to prepare statement",
+                operation: "prepare",
+              }),
+            }),
+          );
+        }
+        return executeEntry(
+          entry,
+          params,
+          raw,
+          Boolean(Context.get(fiber.context, Client.SafeIntegers)),
+        );
       });
 
-    const runValues = (sql: string, params: ReadonlyArray<unknown>) =>
-      Effect.acquireUseRelease(
-        Cache.get(prepareCache, sql),
-        (statement) => runValuesStatement(statement, params),
-        (statement) =>
-          Effect.sync(() => {
-            if (hasRows(statement)) {
-              statement.setReturnArrays(false);
-            }
-          }),
-      );
+    const runUnprepared = (sql: string, params: ReadonlyArray<unknown>) =>
+      Effect.withFiber<ReadonlyArray<any>, SqlError>((fiber) => {
+        let entry: PreparedStatementEntry;
+        try {
+          entry = prepareEntrySync(sql, 0);
+        } catch (cause) {
+          return Effect.fail(
+            new SqlError({
+              reason: classifySqliteError(cause, {
+                message: "Failed to prepare statement",
+                operation: "prepare",
+              }),
+            }),
+          );
+        }
+        return executeEntry(
+          entry,
+          params,
+          false,
+          Boolean(Context.get(fiber.context, Client.SafeIntegers)),
+        );
+      });
+
+    const runValues = (sql: string, params: ReadonlyArray<unknown>, useCache: boolean) =>
+      Effect.withFiber<ReadonlyArray<ReadonlyArray<unknown>>, SqlError>((fiber) => {
+        let entry: PreparedStatementEntry;
+        try {
+          entry = useCache ? getPreparedEntrySync(sql) : prepareEntrySync(sql, 0);
+        } catch (cause) {
+          return Effect.fail(
+            new SqlError({
+              reason: classifySqliteError(cause, {
+                message: "Failed to prepare statement",
+                operation: "prepare",
+              }),
+            }),
+          );
+        }
+        return executeValuesEntry(
+          entry,
+          params,
+          Boolean(Context.get(fiber.context, Client.SafeIntegers)),
+        );
+      });
 
     interface SqliteConnection extends Connection {
       readonly isTransaction: () => boolean;
@@ -195,17 +323,13 @@ const makeWithDatabase = Effect.fn("makeWithDatabase")(function* (
         return run(sql, params, true);
       },
       executeValues(sql, params) {
-        return runValues(sql, params);
+        return runValues(sql, params, true);
       },
       executeValuesUnprepared(sql, params) {
-        return Effect.flatMap(prepare(sql), (statement) =>
-          runValuesStatement(statement, params ?? []),
-        );
+        return runValues(sql, params ?? [], false);
       },
       executeUnprepared(sql, params, rowTransform) {
-        const effect = Effect.flatMap(prepare(sql), (statement) =>
-          runStatement(statement, params ?? [], false),
-        );
+        const effect = runUnprepared(sql, params ?? []);
         return rowTransform ? Effect.map(effect, rowTransform) : effect;
       },
       executeStream(_sql, _params) {

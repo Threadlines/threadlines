@@ -18,7 +18,11 @@ import {
   isSupersededToolUpdatePayload,
   StorageMaintenanceLive,
 } from "./StorageMaintenance.ts";
-import { makeSqlitePersistenceLive, SqlitePersistenceMemory } from "./Sqlite.ts";
+import {
+  DEFAULT_SQLITE_ANALYSIS_LIMIT,
+  makeSqlitePersistenceLive,
+  SqlitePersistenceMemory,
+} from "./Sqlite.ts";
 
 const layer = it.layer(StorageMaintenanceLive.pipe(Layer.provideMerge(SqlitePersistenceMemory)));
 
@@ -898,5 +902,38 @@ it.layer(NodeServices.layer)("Sqlite incremental auto_vacuum on disk", (it) => {
         yield* Effect.promise(() => NodeFs.rm(tmpDir, { recursive: true, force: true }));
       }
     }),
+  );
+
+  it.effect(
+    "sets analysis_limit and steady-state mmap_size on disk and releases file locks cleanly on close",
+    () =>
+      Effect.gen(function* () {
+        const tmpDir = yield* Effect.promise(() =>
+          NodeFs.mkdtemp(NodePath.join(NodeOs.tmpdir(), "threadlines-sqlite-pragmas-")),
+        );
+        try {
+          const dbPath = NodePath.join(tmpDir, "state.sqlite");
+          const pragmas = yield* Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            const [analysisRow] = yield* sql<{ readonly analysis_limit: number }>`
+              PRAGMA analysis_limit
+            `;
+            const [mmapRow] = yield* sql<{ readonly mmap_size: number }>`PRAGMA mmap_size`;
+            return {
+              analysisLimit: analysisRow?.analysis_limit ?? 0,
+              mmapSize: mmapRow?.mmap_size ?? 0,
+            };
+          }).pipe(Effect.provide(makeSqlitePersistenceLive(dbPath)));
+
+          assert.equal(pragmas.analysisLimit, DEFAULT_SQLITE_ANALYSIS_LIMIT);
+          if (process.arch === "x64" || process.arch === "arm64") {
+            assert.isAbove(pragmas.mmapSize, 0);
+          }
+          // Immediate unlink verifies mmap views and handles were released cleanly on scope close.
+          yield* Effect.promise(() => NodeFs.unlink(dbPath));
+        } finally {
+          yield* Effect.promise(() => NodeFs.rm(tmpDir, { recursive: true, force: true }));
+        }
+      }),
   );
 });

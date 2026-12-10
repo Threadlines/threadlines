@@ -19,12 +19,15 @@ import { performance } from "node:perf_hooks";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { CheckpointRef } from "@threadlines/contracts";
+import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as References from "effect/References";
 import * as Stream from "effect/Stream";
+import * as SqlClient from "effect/sql/SqlClient";
 import {
   listDescendantProcessIdsAsync,
   listProcessTreesAsync,
@@ -47,6 +50,9 @@ import { RepositoryIdentityResolverLive } from "../src/project/Layers/Repository
 import { ProjectFaviconResolver } from "../src/project/Services/ProjectFaviconResolver.ts";
 import { RepositoryIdentityResolver } from "../src/project/Services/RepositoryIdentityResolver.ts";
 import * as GitWorkflowService from "../src/git/GitWorkflowService.ts";
+import { makeSqlitePersistenceLive } from "../src/persistence/Layers/Sqlite.ts";
+import { StorageMaintenanceLive } from "../src/persistence/Layers/StorageMaintenance.ts";
+import { StorageMaintenance } from "../src/persistence/Services/StorageMaintenance.ts";
 import { disposeGitBatchReaders } from "../src/vcs/gitBatchReader.ts";
 import { GitInstallProbe, probeGitInstall } from "../src/vcs/gitLaunch.ts";
 import * as GitVcsDriver from "../src/vcs/GitVcsDriver.ts";
@@ -752,6 +758,231 @@ async function main() {
       ),
     );
 
+    // 24 & 25. SQLite prepared SELECT throughput + working-set reads on a reopened 40 MiB DB
+    const quietSqliteRuntimeLayer = Layer.merge(
+      NodeServices.layer,
+      Layer.succeed(References.MinimumLogLevel, "Error"),
+    );
+    const sqliteBenchDbPath = path.join(tempRoot, "sqlite-bench.sqlite");
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`
+            CREATE TABLE IF NOT EXISTS bench_kv (
+              id TEXT PRIMARY KEY,
+              thread_id TEXT NOT NULL,
+              seq INTEGER NOT NULL,
+              payload TEXT NOT NULL
+            )
+          `;
+          yield* sql`CREATE INDEX IF NOT EXISTS idx_bench_kv_thread ON bench_kv(thread_id, seq)`;
+          const pad = "x".repeat(1800);
+          yield* sql.withTransaction(
+            Effect.gen(function* () {
+              for (let i = 0; i < 20_000; i += 1) {
+                yield* sql`
+                  INSERT INTO bench_kv (id, thread_id, seq, payload)
+                  VALUES (${`kv-${i}`}, ${`t-${i % 100}`}, ${i}, ${pad})
+                `;
+              }
+            }),
+          );
+          yield* sql`PRAGMA wal_checkpoint(TRUNCATE);`;
+        }).pipe(
+          Effect.provide(
+            makeSqlitePersistenceLive(sqliteBenchDbPath).pipe(
+              Layer.provide(quietSqliteRuntimeLayer),
+            ),
+          ),
+        ),
+      ),
+    );
+    // Re-open the existing 40 MiB database (matching real server startup on an existing install).
+    const sqliteBenchLayer = makeSqlitePersistenceLive(sqliteBenchDbPath).pipe(
+      Layer.provide(quietSqliteRuntimeLayer),
+    );
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          results.push(
+            yield* Effect.promise(() =>
+              bench(
+                "sqlite_prepared_select_5000x",
+                "NodeSqliteClient prepared SELECT (5,000x)",
+                3,
+                async () => {
+                  await Effect.runPromise(
+                    Effect.gen(function* () {
+                      for (let i = 0; i < 5_000; i += 1) {
+                        yield* sql`SELECT id, seq FROM bench_kv WHERE id = ${`kv-${i % 1000}`}`;
+                      }
+                    }),
+                  );
+                },
+                { warmup: 1, unitLabel: "5,000 queries" },
+              ),
+            ),
+          );
+
+          // 25. Working-set reads exceeding SQLite page cache (40 MiB DB vs 2 MiB cache -> tests mmap vs ReadFile)
+          yield* sql`PRAGMA cache_size = -2048;`;
+          results.push(
+            yield* Effect.promise(() =>
+              bench(
+                "sqlite_working_set_reads",
+                "SQLite working-set reads (> cache, 200 thread scans)",
+                3,
+                async () => {
+                  await Effect.runPromise(
+                    Effect.gen(function* () {
+                      for (let pass = 0; pass < 2; pass += 1) {
+                        for (let t = 0; t < 100; t += 1) {
+                          yield* sql`
+                            SELECT id, payload FROM bench_kv
+                            WHERE thread_id = ${`t-${t}`}
+                            ORDER BY seq ASC
+                          `;
+                        }
+                      }
+                    }),
+                  );
+                },
+                { warmup: 1, unitLabel: "200 scans" },
+              ),
+            ),
+          );
+        }).pipe(Effect.provide(sqliteBenchLayer)),
+      ),
+    );
+
+    // 26. StorageMaintenance superseded activity pruning (1,200 activities across 30 threads)
+    const maintTemplatePath = path.join(tempRoot, "maint-template.sqlite");
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const nowIso = "2026-07-03T00:00:00.000Z";
+          yield* sql.withTransaction(
+            Effect.gen(function* () {
+              yield* sql`
+                INSERT INTO projection_state (projector, last_applied_sequence, updated_at)
+                VALUES ('bench-projector', 100000, ${nowIso})
+                ON CONFLICT (projector) DO UPDATE SET last_applied_sequence = excluded.last_applied_sequence
+              `;
+              yield* sql`
+                INSERT INTO projection_projects (
+                  project_id, title, workspace_root, default_model_selection_json,
+                  scripts_json, created_at, updated_at
+                ) VALUES ('proj-bench', 'Bench', 'C:\\bench', NULL, '[]', ${nowIso}, ${nowIso})
+              `;
+              let seq = 1;
+              for (let t = 0; t < 30; t += 1) {
+                const threadId = `thread-maint-${t}`;
+                const turnId = `turn-maint-${t}`;
+                yield* sql`
+                  INSERT INTO projection_threads (
+                    thread_id, project_id, title, model_selection_json,
+                    runtime_mode, interaction_mode, branch, worktree_path,
+                    latest_turn_id, created_at, updated_at, deleted_at
+                  ) VALUES (
+                    ${threadId}, 'proj-bench', ${threadId}, '{}',
+                    'full-access', 'default', NULL, NULL,
+                    ${turnId}, ${nowIso}, ${nowIso}, NULL
+                  )
+                `;
+                for (let tc = 0; tc < 10; tc += 1) {
+                  const callId = `tc-${t}-${tc}`;
+                  const payload = JSON.stringify({
+                    toolCallId: callId,
+                    itemType: "command_execution",
+                    command: `echo ${tc}`,
+                  });
+                  yield* sql`
+                    INSERT INTO projection_thread_activities (
+                      activity_id, event_sequence, thread_id, turn_id,
+                      tone, kind, summary, payload_json, sequence, created_at
+                    ) VALUES (
+                      ${`act-s-${t}-${tc}`}, ${seq++}, ${threadId}, ${turnId},
+                      'info', 'tool.started', 'start', ${payload}, ${seq}, ${nowIso}
+                    )
+                  `;
+                  for (let u = 0; u < 2; u += 1) {
+                    yield* sql`
+                      INSERT INTO projection_thread_activities (
+                        activity_id, event_sequence, thread_id, turn_id,
+                        tone, kind, summary, payload_json, sequence, created_at
+                      ) VALUES (
+                        ${`act-u-${t}-${tc}-${u}`}, ${seq++}, ${threadId}, ${turnId},
+                        'info', 'tool.updated', 'update', ${payload}, ${seq}, ${nowIso}
+                      )
+                    `;
+                  }
+                  yield* sql`
+                    INSERT INTO projection_thread_activities (
+                      activity_id, event_sequence, thread_id, turn_id,
+                      tone, kind, summary, payload_json, sequence, created_at
+                    ) VALUES (
+                      ${`act-c-${t}-${tc}`}, ${seq++}, ${threadId}, ${turnId},
+                      'info', 'tool.completed', 'done', ${payload}, ${seq}, ${nowIso}
+                    )
+                  `;
+                }
+              }
+            }),
+          );
+          yield* sql`PRAGMA wal_checkpoint(TRUNCATE);`;
+        }).pipe(
+          Effect.provide(
+            makeSqlitePersistenceLive(maintTemplatePath).pipe(
+              Layer.provide(quietSqliteRuntimeLayer),
+            ),
+          ),
+        ),
+      ),
+    );
+    const maintRuns = 3;
+    const maintCopies = Array.from({ length: maintRuns + 1 }, (_, idx) => {
+      const copyPath = path.join(tempRoot, `maint-run-${idx}.sqlite`);
+      fs.copyFileSync(maintTemplatePath, copyPath);
+      return copyPath;
+    });
+    // Measure pure `StorageMaintenance.runOnce` with each copy opened outside the timer.
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const services: Array<typeof StorageMaintenance.Service> = [];
+          for (const copyPath of maintCopies) {
+            const maintLayer = StorageMaintenanceLive.pipe(
+              Layer.provideMerge(makeSqlitePersistenceLive(copyPath)),
+              Layer.provide(quietSqliteRuntimeLayer),
+            );
+            const built = yield* Layer.build(maintLayer);
+            services.push(Context.get(built, StorageMaintenance));
+          }
+          let maintRunIdx = 0;
+          results.push(
+            yield* Effect.promise(() =>
+              bench(
+                "sqlite_storage_maintenance_prune",
+                "StorageMaintenance.runOnce (1,200 superseded rows)",
+                maintRuns,
+                async () => {
+                  await Effect.runPromise(
+                    services[maintRunIdx++]!.runOnce.pipe(
+                      Effect.provideService(References.MinimumLogLevel, "Error"),
+                    ),
+                  );
+                },
+                { warmup: 1 },
+              ),
+            ),
+          );
+        }),
+      ),
+    );
+
     // === Reliability checks ===
 
     // Check 1: IPv6-only loopback server detected by readListeningPorts()
@@ -1123,6 +1354,104 @@ async function main() {
       checks.push({
         id: "windows_vcs_watcher_nested_ref",
         label: "VcsStatusBroadcaster detects slash-nested refs/heads/feat/* update",
+        pass: false,
+        detail: `failed: ${error instanceof Error ? error.message : String(error)}`,
+      });
+    }
+
+    // Check 8: SQLite configures analysis_limit, steady-state mmap_size on 64-bit Windows, and unmaps cleanly on close
+    try {
+      const pragmaDbPath = path.join(tempRoot, "pragma-check.sqlite");
+      const pragmaLayer = makeSqlitePersistenceLive(pragmaDbPath).pipe(
+        Layer.provide(quietSqliteRuntimeLayer),
+      );
+      const pragmas = await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            const [mmapRow] = yield* sql<{ readonly mmap_size: number }>`PRAGMA mmap_size`;
+            const [limitRow] = yield* sql<{ readonly analysis_limit: number }>`
+              PRAGMA analysis_limit
+            `;
+            return {
+              mmapSize: mmapRow?.mmap_size ?? 0,
+              analysisLimit: limitRow?.analysis_limit ?? 0,
+            };
+          }).pipe(Effect.provide(pragmaLayer)),
+        ),
+      );
+      // Verify file handle & mapped view are completely released on close so Windows unlink succeeds immediately.
+      fs.unlinkSync(pragmaDbPath);
+      const ok = pragmas.mmapSize > 0 && pragmas.analysisLimit > 0;
+      checks.push({
+        id: "windows_sqlite_pragmas_and_unmap",
+        label: "SQLite sets steady-state mmap_size + analysis_limit and unmaps cleanly",
+        pass: ok,
+        detail: `mmap_size=${Math.round(pragmas.mmapSize / (1024 * 1024))}MiB, analysis_limit=${pragmas.analysisLimit}, unlink=ok`,
+      });
+    } catch (error) {
+      checks.push({
+        id: "windows_sqlite_pragmas_and_unmap",
+        label: "SQLite sets steady-state mmap_size + analysis_limit and unmaps cleanly",
+        pass: false,
+        detail: `failed: ${error instanceof Error ? error.message : String(error)}`,
+      });
+    }
+
+    // Check 9: windowsPowerShellWorker does not block short-lived Windows Node exit for 30s
+    try {
+      const workerModuleUrl = new URL(
+        "../../../packages/shared/src/windowsPowerShellWorker.ts",
+        import.meta.url,
+      ).href;
+      const tStart = performance.now();
+      const exitInfo = await new Promise<{
+        readonly code: number | null;
+        readonly timedOut: boolean;
+      }>((resolve) => {
+        const child = spawn(
+          process.execPath,
+          [
+            "--input-type=module",
+            "-e",
+            `import { runWindowsPowerShellQuery } from ${JSON.stringify(workerModuleUrl)}; const out = await runWindowsPowerShellQuery("Write-Output 'ping'", 4000); if (!out || !out.includes("ping")) process.exit(2);`,
+          ],
+          { stdio: "ignore", windowsHide: true },
+        );
+        let settled = false;
+        const timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          try {
+            child.kill();
+          } catch {
+            // ignore
+          }
+          resolve({ code: null, timedOut: true });
+        }, 5_000);
+        child.once("exit", (code) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve({ code, timedOut: false });
+        });
+      });
+      const elapsedMs = Math.round(performance.now() - tStart);
+      const ok = !exitInfo.timedOut && exitInfo.code === 0;
+      checks.push({
+        id: "windows_ps_worker_clean_exit",
+        label: "windowsPowerShellWorker allows clean Node exit without 30s hang",
+        pass: ok,
+        detail: ok
+          ? `exited cleanly in ${elapsedMs}ms`
+          : exitInfo.timedOut
+            ? `HUNG >5000ms waiting on idle PowerShell worker stdio pipes`
+            : `exited with code ${String(exitInfo.code)} in ${elapsedMs}ms`,
+      });
+    } catch (error) {
+      checks.push({
+        id: "windows_ps_worker_clean_exit",
+        label: "windowsPowerShellWorker allows clean Node exit without 30s hang",
         pass: false,
         detail: `failed: ${error instanceof Error ? error.message : String(error)}`,
       });

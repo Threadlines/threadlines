@@ -450,6 +450,7 @@ export const runMigrations = Effect.fn("runMigrations")(function* ({
   let preparedHeavy = false;
   let appliedCacheBoost = false;
   let appliedMmap = false;
+  let previousMmapBytes = 0;
   const executedMigrations: Array<readonly [id: number, name: string]> = [];
 
   const prepareForHeavyMigration = Effect.gen(function* () {
@@ -470,7 +471,11 @@ export const runMigrations = Effect.fn("runMigrations")(function* ({
         readAheadResult.fileBytes,
         readAheadResult.totalMemoryBytes,
       );
-      if (mmapBytes > 0) {
+      const currentMmapRows = yield* sql<{ readonly mmap_size: number }>`PRAGMA mmap_size`.pipe(
+        Effect.orElseSucceed(() => [] as ReadonlyArray<{ readonly mmap_size: number }>),
+      );
+      previousMmapBytes = Math.max(0, Number(currentMmapRows[0]?.mmap_size ?? 0));
+      if (mmapBytes > previousMmapBytes) {
         yield* sql.unsafe(`PRAGMA mmap_size = ${mmapBytes};`);
         appliedMmap = true;
         yield* Effect.log(
@@ -487,7 +492,7 @@ export const runMigrations = Effect.fn("runMigrations")(function* ({
         .pipe(Effect.ignore);
     }
     if (appliedMmap) {
-      yield* sql.unsafe("PRAGMA mmap_size = 0;").pipe(Effect.ignore);
+      yield* sql.unsafe(`PRAGMA mmap_size = ${previousMmapBytes};`).pipe(Effect.ignore);
     }
   });
 
