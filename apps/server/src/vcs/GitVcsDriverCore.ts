@@ -6832,12 +6832,13 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     // `--no-track`: a thread's branch may start from a remote-tracking ref
     // (see resolveFreshWorktreeBase) and must not inherit it as upstream, or a
     // later push would target the base branch itself.
-    // `-c core.longpaths=true`: worktrees sit under `.threadlines/worktrees/...`,
-    // which easily crosses Windows' legacy 260-char MAX_PATH on deep repos.
+    // `-c core.longpaths=true` (Windows only): worktrees sit under
+    // `.threadlines/worktrees/...`, which easily crosses Windows' legacy
+    // 260-char MAX_PATH on deep repos.
+    const longPathsArgs = process.platform === "win32" ? ["-c", "core.longpaths=true"] : [];
     const args = input.newRefName
       ? [
-          "-c",
-          "core.longpaths=true",
+          ...longPathsArgs,
           "worktree",
           "add",
           "--no-track",
@@ -6846,7 +6847,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           worktreePath,
           input.refName,
         ]
-      : ["-c", "core.longpaths=true", "worktree", "add", "--no-guess", worktreePath, input.refName];
+      : [...longPathsArgs, "worktree", "add", "--no-guess", worktreePath, input.refName];
 
     // Untranslated messages: the errors matched here and in
     // undoFailedWorktreeAdd, and the `initializing` lock reason git leaves on an

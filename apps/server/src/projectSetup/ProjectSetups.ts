@@ -410,8 +410,7 @@ export const makeProjectSetups = Effect.gen(function* () {
         ChildProcess.make(
           "git",
           [
-            "-c",
-            "core.longpaths=true",
+            ...(process.platform === "win32" ? ["-c", "core.longpaths=true"] : []),
             "clone",
             "--progress",
             "--origin",
@@ -698,7 +697,13 @@ export const makeProjectSetups = Effect.gen(function* () {
           yield* setStage(row, "submodules");
           const submodules = yield* git(
             staging,
-            ["-c", "core.longpaths=true", "submodule", "update", "--init", "--recursive"],
+            [
+              ...(process.platform === "win32" ? ["-c", "core.longpaths=true"] : []),
+              "submodule",
+              "update",
+              "--init",
+              "--recursive",
+            ],
             "10 minutes",
           );
           if (!submodules.ok) yield* addWarning(row, "Its submodules couldn't be fetched.");
