@@ -138,10 +138,19 @@ describe("openCodeDatabaseLocation", () => {
       openCodeDatabaseLocation({
         accountFolder: "~/opencode-work",
         environment: {},
-        platform: "darwin",
       }),
     ).toEqual({
       file: NodePath.join(NodeOS.homedir(), "opencode-work", "opencode.db"),
+    });
+
+    expect(
+      openCodeDatabaseLocation({
+        accountFolder: "/Users/alice/opencode-work",
+        environment: {},
+        platform: "darwin",
+      }),
+    ).toEqual({
+      file: "/Users/alice/opencode-work/opencode.db",
     });
 
     expect(

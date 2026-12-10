@@ -1282,9 +1282,9 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
             pagesAttached &&
             pageAssets !== undefined &&
             sessionPageAssetsDir !== undefined &&
-            pageAssets !== setup.cwd &&
-            pageAssets !== setup.realCwd &&
-            sessionPageAssetsDir !== setup.sessionCwd
+            !areFilesystemPathsEqual(pageAssets, setup.cwd) &&
+            !areFilesystemPathsEqual(pageAssets, setup.realCwd) &&
+            !areFilesystemPathsEqual(sessionPageAssetsDir, setup.sessionCwd)
               ? [sessionPageAssetsDir]
               : undefined;
           const attachedEagerMcpServerNames =

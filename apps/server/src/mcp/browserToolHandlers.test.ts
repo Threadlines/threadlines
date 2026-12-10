@@ -3,6 +3,7 @@ import * as NodeOs from "node:os";
 import * as NodePath from "node:path";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 
+import { canMakeSymlinks } from "../testUtils/symlinks.ts";
 import { validateUploadFiles } from "./browserToolHandlers.ts";
 
 describe("validateUploadFiles", () => {
@@ -49,10 +50,18 @@ describe("validateUploadFiles", () => {
     const outside = await makeTempDir("tl-upload-out-");
     const secretFile = NodePath.join(outside, "secret.txt");
     const subDir = NodePath.join(workspace, "subdir");
+    const escapingDirLink = NodePath.join(workspace, "escape-dir");
     const escapingLink = NodePath.join(workspace, "escape.txt");
     await NodeFs.writeFile(secretFile, "top-secret");
     await NodeFs.mkdir(subDir);
-    await NodeFs.symlink(secretFile, escapingLink);
+    await NodeFs.symlink(
+      outside,
+      escapingDirLink,
+      process.platform === "win32" ? "junction" : "dir",
+    );
+    if (canMakeSymlinks) {
+      await NodeFs.symlink(secretFile, escapingLink);
+    }
 
     const outsideRes = await validateUploadFiles({
       files: [secretFile],
@@ -68,12 +77,21 @@ describe("validateUploadFiles", () => {
     });
     expect(traversalRes.ok).toBe(false);
 
-    const symlinkRes = await validateUploadFiles({
-      files: [escapingLink],
+    const dirLinkRes = await validateUploadFiles({
+      files: [NodePath.join(escapingDirLink, "secret.txt")],
       primaryCwd: workspace,
       allowedRoots: [workspace],
     });
-    expect(symlinkRes.ok).toBe(false);
+    expect(dirLinkRes.ok).toBe(false);
+
+    if (canMakeSymlinks) {
+      const symlinkRes = await validateUploadFiles({
+        files: [escapingLink],
+        primaryCwd: workspace,
+        allowedRoots: [workspace],
+      });
+      expect(symlinkRes.ok).toBe(false);
+    }
 
     const dirRes = await validateUploadFiles({
       files: [subDir],

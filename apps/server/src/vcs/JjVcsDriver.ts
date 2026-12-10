@@ -369,7 +369,7 @@ export const makeVcsDriverShape = Effect.fn("makeJjVcsDriverShape")(function* ()
     return vcsProcess.run({
       operation,
       command: "git",
-      args: ["-c", "core.fsmonitor=false", ...args],
+      args: ["-c", "core.fsmonitor=false", "-c", "core.autocrlf=false", ...args],
       cwd: layout.realWorkspaceRoot,
       env: gitEnv,
       ...(options?.stdin !== undefined ? { stdin: options.stdin } : {}),
@@ -1174,7 +1174,7 @@ export const makeVcsDriverShape = Effect.fn("makeJjVcsDriverShape")(function* ()
         const result = yield* backingGitCommand(
           operation,
           layout,
-          ["hash-object", "--stdin-paths"],
+          ["hash-object", "--no-filters", "--stdin-paths"],
           {
             stdin: `${chunk.join("\n")}\n`,
             maxOutputBytes: WORKSPACE_FILES_MAX_OUTPUT_BYTES,

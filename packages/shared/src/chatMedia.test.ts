@@ -79,6 +79,17 @@ describe("extractMessagePictures", () => {
       { kind: "path", path: "/tmp/my_shot.png" },
     ]);
   });
+
+  it("preserves backslashes before punctuation segments in bare Windows paths", () => {
+    expect(
+      extractMessagePictures(
+        String.raw`See C:\Users\me\.threadlines\worktrees\_run\shot.png and C:\.cache\img.webp`,
+      ),
+    ).toEqual([
+      { kind: "path", path: String.raw`C:\Users\me\.threadlines\worktrees\_run\shot.png` },
+      { kind: "path", path: String.raw`C:\.cache\img.webp` },
+    ]);
+  });
 });
 
 describe("on long runs of one character", () => {

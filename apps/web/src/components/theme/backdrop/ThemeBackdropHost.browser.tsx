@@ -408,7 +408,8 @@ describe("ThemeBackdropHost", () => {
       },
     });`;
 
-    const host = mountHost({ mode: "canvas", script: dprArt, maxFps: 20 });
+    // Lower maxFps keeps software WebGL2 on busy CI runners well clear of the missed-frame watchdog.
+    const host = mountHost({ mode: "canvas", script: dprArt, maxFps: 4 });
     await host.statusOf("running");
     expect(listenersByQuery.has("(resolution: 1.5dppx)")).toBe(true);
 
@@ -425,10 +426,16 @@ describe("ThemeBackdropHost", () => {
       const expected = expectedDprByte(dpr);
       await vi.waitFor(
         async () => {
+          const failed = host.statuses.find((status) => status.kind === "failed");
+          if (failed) {
+            throw new Error(
+              `Backdrop failed (${failed.reason}${failed.detail ? `: ${failed.detail}` : ""})`,
+            );
+          }
           const [r] = await readStillPixel(await host.ref.current!.captureStill(8, 8));
           expect(Math.abs(r - expected)).toBeLessThanOrEqual(4);
         },
-        { timeout: 6_000, interval: 80 },
+        { timeout: 8_000, interval: 250 },
       );
     };
 

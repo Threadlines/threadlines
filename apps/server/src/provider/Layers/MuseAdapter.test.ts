@@ -45,6 +45,7 @@ import {
   type MuseNotification,
   type MuseServerRequest,
 } from "../muse/MuseHost.ts";
+import { museWorkspaceRoot } from "../muse/MuseLaunch.ts";
 import { makeMuseAdapter } from "./MuseAdapter.ts";
 
 const INSTANCE_ID = ProviderInstanceId.make("muse");
@@ -1169,7 +1170,13 @@ describe("MuseAdapter", () => {
     "pools standby hosts across threads and worktrees, tracks only the adopting thread in process ledger, and keeps relative binary paths per-cwd",
     () =>
       Effect.gen(function* () {
-        const agent = yield* startTestAgentProcess;
+        const stopped = yield* Deferred.make<void>();
+        const agent: TestAgentProcess = {
+          pid: 42_001,
+          shellPid: 42_002,
+          exited: Deferred.await(stopped),
+          stop: Deferred.succeed(stopped, undefined).pipe(Effect.asVoid),
+        };
         const { hosts, adapter } = yield* setup({ agent });
         const repoA = workspace();
         const repoB = workspace();
@@ -1196,7 +1203,7 @@ describe("MuseAdapter", () => {
         expect(hosts).toHaveLength(1);
         expect(hosts[0]!.calls.some((call) => call.method === "session/start")).toBe(true);
         const startCall = hosts[0]!.calls.find((call) => call.method === "session/start");
-        expect(startCall?.params.workspaceRoot).toBe(repoB);
+        expect(startCall?.params.workspaceRoot).toBe(museWorkspaceRoot(repoB));
         // Only the adopting thread owns the process ledger entry.
         expect(
           (yield* adapter.listProcesses!()).map((owner) =>

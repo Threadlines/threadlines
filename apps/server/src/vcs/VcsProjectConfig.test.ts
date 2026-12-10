@@ -99,7 +99,7 @@ describe("VcsProjectConfig", () => {
           readFileString: () => Effect.succeed('{"vcs":{"kind":"git"}}'),
         }),
       ),
-      Layer.provide(NodeServices.layer),
+      Layer.provide(Path.layer),
     ),
   )("answers once the nearest config is known", (it) => {
     it.effect("doesn't wait on a stalled check further up", () =>

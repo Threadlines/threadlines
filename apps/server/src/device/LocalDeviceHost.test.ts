@@ -2,7 +2,9 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
 
 import {
   agentDeviceDaemonEnv,
@@ -183,38 +185,80 @@ describe("findAndroidSdk", () => {
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
-  it.live(
+  it.effect(
     "finds an executable java on PATH while skipping the macOS /usr/bin stub and non-executable files",
-    () =>
-      Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const path = yield* Path.Path;
-        const base = yield* fs.makeTempDirectoryScoped({ prefix: "tl-android-path-jdk-" });
-        const sdkRoot = path.join(base, "sdk");
-        yield* fs.makeDirectory(path.join(sdkRoot, "platform-tools"), { recursive: true });
-        yield* fs.writeFileString(path.join(sdkRoot, "platform-tools", "adb"), "");
+    () => {
+      const base = "/tmp/tl-android-path-jdk";
+      const sdkRoot = `${base}/sdk`;
+      const staleJdk = `${base}/stale-jdk`;
+      const jdkHome = `${base}/custom-jdk`;
+      const files = new Map<string, number>([
+        [`${sdkRoot}/platform-tools/adb`, 0o755],
+        [`${staleJdk}/bin/java`, 0o644],
+        [`${jdkHome}/bin/java`, 0o755],
+      ]);
+      const mockFs = FileSystem.layerNoop({
+        exists: (file) => Effect.succeed(files.has(file)),
+        stat: (file) => {
+          const mode = files.get(file);
+          if (mode === undefined) {
+            return Effect.fail(
+              PlatformError.systemError({
+                _tag: "NotFound",
+                module: "FileSystem",
+                method: "stat",
+                pathOrDescriptor: file,
+              }),
+            );
+          }
+          return Effect.succeed({ type: "File", mode } as FileSystem.File.Info);
+        },
+        realPath: (file) => Effect.succeed(file),
+        readDirectory: () => Effect.succeed([]),
+      });
+      const testLayer = Layer.merge(mockFs, Path.layer);
 
-        const staleJdk = path.join(base, "stale-jdk");
-        yield* fs.makeDirectory(path.join(staleJdk, "bin"), { recursive: true });
-        yield* fs.writeFileString(path.join(staleJdk, "bin", "java"), "");
-        yield* fs.chmod(path.join(staleJdk, "bin", "java"), 0o644);
-
-        const jdkHome = path.join(base, "custom-jdk");
-        yield* fs.makeDirectory(path.join(jdkHome, "bin"), { recursive: true });
-        yield* fs.writeFileString(path.join(jdkHome, "bin", "java"), "");
-        yield* fs.chmod(path.join(jdkHome, "bin", "java"), 0o755);
-
+      return Effect.gen(function* () {
         const sdk = yield* findAndroidSdk(
           {
             ANDROID_HOME: sdkRoot,
             HOME: base,
-            PATH: `/usr/bin:${path.join(staleJdk, "bin")}:${path.join(jdkHome, "bin")}`,
+            PATH: `/usr/bin:${staleJdk}/bin:${jdkHome}/bin`,
           },
           "darwin",
           { systemJvmDirs: [], defaultHomebrewPrefixes: [] },
         );
         expect(sdk.javaHome).toBe(jdkHome);
-      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+      }).pipe(Effect.provide(testLayer));
+    },
+  );
+
+  it.live("finds java.exe on Windows PATH using semicolon separators", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const base = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "tl-android-win-jdk-" }),
+      );
+      const sdkRoot = path.join(base, "sdk");
+      yield* fs.makeDirectory(path.join(sdkRoot, "platform-tools"), { recursive: true });
+      yield* fs.writeFileString(path.join(sdkRoot, "platform-tools", "adb.exe"), "");
+
+      const jdkHome = path.join(base, "win-jdk");
+      yield* fs.makeDirectory(path.join(jdkHome, "bin"), { recursive: true });
+      yield* fs.writeFileString(path.join(jdkHome, "bin", "java.exe"), "");
+
+      const sdk = yield* findAndroidSdk(
+        {
+          ANDROID_HOME: sdkRoot,
+          USERPROFILE: base,
+          PATH: `${path.join(base, "missing")};${path.join(jdkHome, "bin")}`,
+        },
+        "win32",
+        { systemJvmDirs: [], defaultHomebrewPrefixes: [] },
+      );
+      expect(sdk.javaHome).toBe(jdkHome);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 });
 

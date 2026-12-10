@@ -1292,7 +1292,8 @@ describe("Antigravity plan limits", () => {
       const root = yield* makeProfile;
       const profileDir = join(root, "profile");
       const tempRoot = join(root, "tmp");
-      const fakeBin = join(root, "fake-agy.mjs");
+      const fakeScript = join(root, "fake-agy.mjs");
+      const fakeBin = process.platform === "win32" ? join(root, "fake-agy.cmd") : fakeScript;
       yield* writeToken(profileDir, {
         accessToken: "ya29.initial",
         expiry: "2026-10-09T11:00:00Z",
@@ -1308,7 +1309,7 @@ describe("Antigravity plan limits", () => {
           expiry: "2099-01-01T00:00:00Z",
         });
         await fs.writeFile(
-          fakeBin,
+          fakeScript,
           `#!/usr/bin/env node
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -1325,6 +1326,9 @@ process.stdout.write(${JSON.stringify(JSON.stringify(CLI_USAGE_PAYLOAD))});
 `,
           { mode: 0o755 },
         );
+        if (process.platform === "win32") {
+          await fs.writeFile(fakeBin, `@echo off\r\n"${process.execPath}" "${fakeScript}" %*\r\n`);
+        }
       });
 
       const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;

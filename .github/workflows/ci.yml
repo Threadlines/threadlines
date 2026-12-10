@@ -86,11 +86,15 @@ jobs:
           node scripts/ci-precheck.mjs
 
   warm_cache:
-    name: Warm main dependency cache
+    name: Warm main dependency cache (${{ matrix.os }})
     needs: [precheck]
     if: ${{ github.event_name == 'push' && needs.precheck.result == 'success' && needs.precheck.outputs.skip_push_ci == 'true' && needs.precheck.outputs.warm_cache == 'true' }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -260,6 +264,41 @@ jobs:
           retention-days: 14
           if-no-files-found: error
 
+  # Native Windows regression guardrail: runs all Node/desktop/shared/scripts
+  # unit tests plus the curated Windows-critical server suite on windows-latest
+  # so NTFS, cmd.exe/PowerShell, junction, CRLF, and Windows desktop regressions
+  # fail on PRs rather than after release.
+  # scripts/verify-release-ci.ts requires this job by name.
+  windows_test:
+    name: Windows Test
+    needs: [precheck]
+    if: ${{ !cancelled() && !(github.event_name == 'push' && needs.precheck.result == 'success' && needs.precheck.outputs.skip_push_ci == 'true') }}
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - name: Reuse passing pull_request CI verdict
+        if: ${{ github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true' }}
+        shell: bash
+        env:
+          REUSED_RUN_URL: ${{ needs.precheck.outputs.reused_run_url }}
+        run: printf 'Reused passing pull_request CI run %s\n' "$REUSED_RUN_URL"
+
+      - name: Checkout
+        if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Vite+ and install dependencies
+        if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
+        uses: ./.github/actions/setup-vp
+        with:
+          cache-mode: ${{ github.ref == 'refs/heads/main' && 'write' || 'read' }}
+          skip-electron-download: "true"
+
+      - name: Run Windows guardrail suites
+        if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
+        shell: bash
+        run: node scripts/windows-ci-tests.ts
+
   # Branch protection requires this check by name, so it keeps the name of the
   # single job that used to do all of this work. It passes only when every job
   # it needs passed, so jobs can split or reshard without a ruleset change: add
@@ -270,7 +309,7 @@ jobs:
   quality_gate:
     name: Format, Lint, Typecheck, Test, Build
     if: ${{ always() && !(github.event_name == 'push' && needs.precheck.result == 'success' && needs.precheck.outputs.skip_push_ci == 'true') }}
-    needs: [precheck, quality, unit_test, server_test]
+    needs: [precheck, quality, unit_test, server_test, windows_test]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

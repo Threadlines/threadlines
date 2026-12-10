@@ -12,6 +12,7 @@ import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import { ChildProcessSpawner } from "effect/process";
+import * as NodeFs from "node:fs/promises";
 import { homedir } from "node:os";
 import { PtyAdapter } from "./../terminal/Services/PTY.ts";
 import { canMakeSymlinks } from "../testUtils/symlinks.ts";
@@ -4557,7 +4558,13 @@ Per-component (rounded)
 
         const homeAgentsDir = path.join(home, ".agents", "skills");
         yield* fs.makeDirectory(homeAgentsDir, { recursive: true });
-        yield* fs.symlink(dotfilesSkill, path.join(homeAgentsDir, "shared-skill"));
+        yield* Effect.promise(() =>
+          NodeFs.symlink(
+            dotfilesSkill,
+            path.join(homeAgentsDir, "shared-skill"),
+            process.platform === "win32" ? "junction" : "dir",
+          ),
+        );
 
         const settings = makeSettings({
           providers: {
@@ -4629,7 +4636,13 @@ Per-component (rounded)
           "---\nname: own-skill\ndescription: Own Gemini skill\n---\n# Own\n",
         );
         yield* fs.makeDirectory(path.join(linkedHome, ".agents"), { recursive: true });
-        yield* fs.symlink(geminiSkills, path.join(linkedHome, ".agents", "skills"));
+        yield* Effect.promise(() =>
+          NodeFs.symlink(
+            geminiSkills,
+            path.join(linkedHome, ".agents", "skills"),
+            process.platform === "win32" ? "junction" : "dir",
+          ),
+        );
         const linkedStateDir = path.join(root, "linked-state");
         const { antigravityInstancePaths } = yield* Effect.promise(
           () => import("./antigravity/AntigravityProfile.ts"),
@@ -4642,7 +4655,7 @@ Per-component (rounded)
           shareAntigravityUserConfigNow({
             userHome: linkedHome,
             profileDir: linkedProfileDir,
-            platform: "linux",
+            platform: process.platform,
           }),
         );
         const linkedSettings = makeSettings({
@@ -4704,7 +4717,9 @@ Per-component (rounded)
         const tokenPath = path.join(authDir, `${urlHash}_tokens.json`);
         const lockPath = path.join(authDir, `${urlHash}_lock.json`);
         const attemptMarker = path.join(root, "attempt-count.txt");
-        const fakeMcpRemote = path.join(root, "mcp-remote");
+        const isWin32 = process.platform === "win32";
+        const fakeMcpRemoteScript = path.join(root, isWin32 ? "mcp-remote.cjs" : "mcp-remote");
+        const fakeMcpRemote = isWin32 ? path.join(root, "mcp-remote.cmd") : fakeMcpRemoteScript;
 
         yield* fs.makeDirectory(authDir, { recursive: true });
         yield* fs.makeDirectory(path.dirname(antigravityProfileMcpConfigPath(profileDir)), {
@@ -4712,7 +4727,7 @@ Per-component (rounded)
         });
         yield* fs.writeFileString(tokenPath, JSON.stringify({ access_token: "original-token" }));
         yield* fs.writeFileString(
-          fakeMcpRemote,
+          fakeMcpRemoteScript,
           [
             `#!${process.execPath}`,
             'const fs = require("node:fs");',
@@ -4730,7 +4745,14 @@ Per-component (rounded)
             "}",
           ].join("\n"),
         );
-        yield* fs.chmod(fakeMcpRemote, 0o755);
+        if (isWin32) {
+          yield* fs.writeFileString(
+            fakeMcpRemote,
+            `@echo off\r\n"${process.execPath}" "${fakeMcpRemoteScript}" %*\r\n`,
+          );
+        } else {
+          yield* fs.chmod(fakeMcpRemote, 0o755);
+        }
 
         yield* fs.writeFileString(
           antigravityProfileMcpConfigPath(profileDir),
@@ -4826,8 +4848,23 @@ Per-component (rounded)
         const authDir = antigravityProfileMcpRemoteAuthDir(profileDir);
         const autoUrl = "https://mcp.auto-open.example/mcp";
         const fallbackUrl = "https://mcp.fallback-open.example/mcp";
-        const fakeAutoOpen = path.join(root, "auto", "mcp-remote");
-        const fakeFallbackOpen = path.join(root, "fallback", "mcp-remote");
+        const isWin32 = process.platform === "win32";
+        const fakeAutoOpenScript = path.join(
+          root,
+          "auto",
+          isWin32 ? "mcp-remote.cjs" : "mcp-remote",
+        );
+        const fakeAutoOpen = isWin32
+          ? path.join(root, "auto", "mcp-remote.cmd")
+          : fakeAutoOpenScript;
+        const fakeFallbackOpenScript = path.join(
+          root,
+          "fallback",
+          isWin32 ? "mcp-remote.cjs" : "mcp-remote",
+        );
+        const fakeFallbackOpen = isWin32
+          ? path.join(root, "fallback", "mcp-remote.cmd")
+          : fakeFallbackOpenScript;
 
         yield* fs.makeDirectory(authDir, { recursive: true });
         yield* fs.makeDirectory(path.dirname(fakeAutoOpen), { recursive: true });
@@ -4846,7 +4883,7 @@ Per-component (rounded)
           `${mcpRemoteServerUrlHash(fallbackUrl)}_tokens.json`,
         );
         yield* fs.writeFileString(
-          fakeAutoOpen,
+          fakeAutoOpenScript,
           [
             `#!${process.execPath}`,
             'const fs = require("node:fs");',
@@ -4856,10 +4893,17 @@ Per-component (rounded)
             "setInterval(() => { if (fs.existsSync(tokenPath)) process.exit(0); }, 20);",
           ].join("\n"),
         );
-        yield* fs.chmod(fakeAutoOpen, 0o755);
+        if (isWin32) {
+          yield* fs.writeFileString(
+            fakeAutoOpen,
+            `@echo off\r\n"${process.execPath}" "${fakeAutoOpenScript}" %*\r\n`,
+          );
+        } else {
+          yield* fs.chmod(fakeAutoOpen, 0o755);
+        }
 
         yield* fs.writeFileString(
-          fakeFallbackOpen,
+          fakeFallbackOpenScript,
           [
             `#!${process.execPath}`,
             'const fs = require("node:fs");',
@@ -4869,7 +4913,14 @@ Per-component (rounded)
             "setInterval(() => { if (fs.existsSync(tokenPath)) process.exit(0); }, 20);",
           ].join("\n"),
         );
-        yield* fs.chmod(fakeFallbackOpen, 0o755);
+        if (isWin32) {
+          yield* fs.writeFileString(
+            fakeFallbackOpen,
+            `@echo off\r\n"${process.execPath}" "${fakeFallbackOpenScript}" %*\r\n`,
+          );
+        } else {
+          yield* fs.chmod(fakeFallbackOpen, 0o755);
+        }
 
         yield* fs.writeFileString(
           antigravityProfileMcpConfigPath(profileDir),

@@ -1,13 +1,14 @@
 // @effect-diagnostics nodeBuiltinImport:off
 import * as os from "node:os";
 import * as path from "node:path";
-import { mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 
 import type { ChatAttachment } from "@threadlines/contracts";
 import { it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import { describe, expect } from "vite-plus/test";
 
+import { canMakeSymlinks } from "../../testUtils/symlinks.ts";
 import { antigravityAttachmentDelivery } from "../antigravity/AntigravityAttachments.ts";
 import {
   type AcpAttachmentBudget,
@@ -33,7 +34,7 @@ const withDir = <A, E>(use: (dir: string) => Effect.Effect<A, E>) =>
   );
 
 describe("acpAttachmentContent", () => {
-  it.live("refuses a staged file replaced by a link", () =>
+  it.live.skipIf(!canMakeSymlinks)("refuses a staged file replaced by a link", () =>
     withDir((dir) =>
       Effect.gen(function* () {
         const target = path.join(dir, "secret.png");
@@ -100,6 +101,28 @@ describe("acpAttachmentContent", () => {
           }),
         );
         expect(videoLinked._tag).toBe("AcpAttachmentReadError");
+      }),
+    ),
+  );
+
+  it.live("refuses a staged attachment path replaced by a directory link", () =>
+    withDir((dir) =>
+      Effect.gen(function* () {
+        const outsideDir = path.join(dir, "outside");
+        const staged = path.join(dir, "img-1.png");
+        yield* Effect.promise(async () => {
+          await mkdir(outsideDir, { recursive: true });
+          await symlink(outsideDir, staged, process.platform === "win32" ? "junction" : "dir");
+        });
+        const error = yield* Effect.flip(
+          acpAttachmentContent({
+            attachment: image(6),
+            path: staged,
+            delivery: "inline",
+            budget: { inlineBytes: 0 },
+          }),
+        );
+        expect(error._tag).toBe("AcpAttachmentReadError");
       }),
     ),
   );

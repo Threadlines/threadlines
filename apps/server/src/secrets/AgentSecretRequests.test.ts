@@ -43,7 +43,10 @@ let home: string;
 let project: string;
 
 beforeEach(() => {
-  home = NodeFs.realpathSync(NodeFs.mkdtempSync(NodePath.join(NodeOs.tmpdir(), "secret-answers-")));
+  // realpathSync.native resolves Windows 8.3 short paths (e.g. RUNNER~1) to match fs.promises.realpath.
+  home = NodeFs.realpathSync.native(
+    NodeFs.mkdtempSync(NodePath.join(NodeOs.tmpdir(), "secret-answers-")),
+  );
   project = NodePath.join(home, "project");
   NodeFs.mkdirSync(project);
   spawnSync("git", ["-C", project, "init", "-q"]);
@@ -98,6 +101,7 @@ function run<A>(
     readonly archivedAfterReads?: number;
     readonly archived?: boolean;
     readonly recoverySeesNothing?: boolean;
+    readonly removeCommandsFileFails?: boolean;
     readonly threadReadFails?: boolean;
     readonly watched?: Array<readonly [string, string]>;
   },
@@ -179,7 +183,19 @@ function run<A>(
             : [{ threadId: THREAD, secretRequests: state }],
         ),
       },
-      makeSecretDestinations({ agentSecretsDir: NodePath.join(home, "agent-secrets"), runGit }),
+      (() => {
+        const real = makeSecretDestinations({
+          agentSecretsDir: NodePath.join(home, "agent-secrets"),
+          runGit,
+        });
+        if (options?.removeCommandsFileFails !== true) {
+          return real;
+        }
+        return {
+          ...real,
+          removeCommandsFile: () => Effect.succeed(false),
+        };
+      })(),
       {
         watch: (name, value) => {
           options?.watched?.push([name, value]);
@@ -354,17 +370,25 @@ describe("answering an agent's request for a key", () => {
   });
 
   it("Remove now that can't remove the file says so, and the key stays live", async () => {
-    const { result } = await run([waiting(COMMANDS)], (service, state) =>
-      Effect.gen(function* () {
-        yield* service.respond(save("claim-a", "value"));
-        const threadFolder = NodePath.dirname(NodePath.dirname(commandsFile()));
-        NodeFs.chmodSync(threadFolder, 0o500);
-        const removed = yield* service
-          .remove({ threadId: THREAD, requestId: REQUEST })
-          .pipe(Effect.result);
-        NodeFs.chmodSync(threadFolder, 0o700);
-        return { removed, request: state()[0] };
-      }),
+    const isWindows = process.platform === "win32";
+    const { result } = await run(
+      [waiting(COMMANDS)],
+      (service, state) =>
+        Effect.gen(function* () {
+          yield* service.respond(save("claim-a", "value"));
+          const threadFolder = NodePath.dirname(NodePath.dirname(commandsFile()));
+          if (!isWindows) {
+            NodeFs.chmodSync(threadFolder, 0o500);
+          }
+          const removed = yield* service
+            .remove({ threadId: THREAD, requestId: REQUEST })
+            .pipe(Effect.result);
+          if (!isWindows) {
+            NodeFs.chmodSync(threadFolder, 0o700);
+          }
+          return { removed, request: state()[0] };
+        }),
+      { removeCommandsFileFails: isWindows },
     );
     expect(result.removed._tag).toBe("Failure");
     expect(result.request?.removedAt).toBeUndefined();

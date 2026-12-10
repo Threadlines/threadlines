@@ -894,7 +894,10 @@ interface WorktreeRegistration {
  * ones whose folder was deleted by hand. The cleanup list needs those too:
  * they are exactly the leftovers nothing else in the app can reach.
  */
-function parseWorktreeRegistrations(stdout: string): ReadonlyArray<WorktreeRegistration> {
+function parseWorktreeRegistrations(
+  stdout: string,
+  normalizePath: (value: string) => string,
+): ReadonlyArray<WorktreeRegistration> {
   const registrations: WorktreeRegistration[] = [];
   // Entries are separated by a blank line; CRLF output would hide that.
   for (const block of stdout.replaceAll("\r\n", "\n").split("\n\n")) {
@@ -906,7 +909,7 @@ function parseWorktreeRegistrations(stdout: string): ReadonlyArray<WorktreeRegis
     const branchLine = lines.find((line) => line.startsWith("branch refs/heads/"));
     const lockLine = lines.find((line) => line === "locked" || line.startsWith("locked "));
     registrations.push({
-      path: header.slice("worktree ".length),
+      path: normalizePath(header.slice("worktree ".length)),
       branch: branchLine?.slice("branch refs/heads/".length) ?? null,
       lockReason: lockLine === undefined ? null : lockLine.slice("locked".length).trim(),
       prunable: lines.some((line) => line === "prunable" || line.startsWith("prunable ")),
@@ -5447,7 +5450,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     if (result.exitCode !== 0) {
       return [] as ReadonlyArray<GitVcsDriver.GitWorktreeEntry>;
     }
-    const registrations = parseWorktreeRegistrations(result.stdout);
+    const registrations = parseWorktreeRegistrations(result.stdout, path.normalize);
     const present = yield* Effect.forEach(
       registrations,
       (registration) =>
@@ -6187,7 +6190,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     if (listing === null || listing.exitCode !== 0) {
       return { worktrees: [] };
     }
-    const registrations = parseWorktreeRegistrations(listing.stdout);
+    const registrations = parseWorktreeRegistrations(listing.stdout, path.normalize);
     if (registrations.length === 0) {
       return { worktrees: [] };
     }
@@ -6773,7 +6776,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         ["worktree", "list", "--porcelain"],
         { timeoutMs: 5_000 },
       );
-      const onBranch = parseWorktreeRegistrations(listing.stdout).find(
+      const onBranch = parseWorktreeRegistrations(listing.stdout, path.normalize).find(
         (entry) => entry.branch === branch,
       );
       if (onBranch !== undefined) {
@@ -8120,7 +8123,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         lockReason: null as string | null,
       };
     }
-    const registrations = parseWorktreeRegistrations(listing.stdout);
+    const registrations = parseWorktreeRegistrations(listing.stdout, path.normalize);
     const mainPath = registrations[0]?.path ?? null;
 
     let matched = registrations.find(
@@ -8819,7 +8822,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           const stillCheckedOut =
             remainingListing === null ||
             remainingListing.exitCode !== 0 ||
-            parseWorktreeRegistrations(remainingListing.stdout).some(
+            parseWorktreeRegistrations(remainingListing.stdout, path.normalize).some(
               (entry) => entry.branch === branchName,
             );
           if (!stillCheckedOut) {
@@ -8875,7 +8878,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       path.basename(worktreePath),
     );
     const targets = new Set([normalize(worktreePath), normalize(resolvedTarget)]);
-    for (const registration of parseWorktreeRegistrations(result.stdout)) {
+    for (const registration of parseWorktreeRegistrations(result.stdout, path.normalize)) {
       if (!targets.has(normalize(registration.path))) {
         continue;
       }
@@ -9299,7 +9302,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             ["worktree", "list", "--porcelain"],
             { timeoutMs: 10_000 },
           );
-          const registrations = parseWorktreeRegistrations(rawListing.stdout);
+          const registrations = parseWorktreeRegistrations(rawListing.stdout, path.normalize);
           const explicitPath = input.path?.trim() || null;
           const desiredPathForPruneCheck =
             explicitPath !== null
@@ -9339,9 +9342,10 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
               ["worktree", "list", "--porcelain"],
               { timeoutMs: 10_000 },
             );
-            liveRegistrations = parseWorktreeRegistrations(liveListing.stdout).filter(
-              (entry) => !entry.prunable,
-            );
+            liveRegistrations = parseWorktreeRegistrations(
+              liveListing.stdout,
+              path.normalize,
+            ).filter((entry) => !entry.prunable);
           }
           const existingBranches = yield* listLocalBranchNames(repoRoot);
           const checkedOutBranches = new Set(

@@ -52,7 +52,10 @@ function createPureJjFixture(): {
     GIT_COMMITTER_NAME: "Test",
     GIT_COMMITTER_EMAIL: "test@example.com",
   };
-  execFileSync("git", ["add", "--all", "--", "app.ts"], { cwd: root, env });
+  execFileSync("git", ["-c", "core.autocrlf=false", "add", "--all", "--", "app.ts"], {
+    cwd: root,
+    env,
+  });
   const treeSha = execFileSync("git", ["write-tree"], { cwd: root, env, encoding: "utf8" }).trim();
   const parentCommitSha = execFileSync("git", ["commit-tree", treeSha, "-m", "Initial"], {
     cwd: root,

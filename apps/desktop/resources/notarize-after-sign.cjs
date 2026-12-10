@@ -436,6 +436,7 @@ function readAppExecutablePath(appPath) {
  */
 function verifyBundledMacHelper(appPath, options = {}) {
   const {
+    checkExecutable = (target) => fs.accessSync(target, fs.constants.X_OK),
     verifySignature = verifyHelperCodeSignature,
     inspectSignature = inspectHelperSliceSignature,
     readArchs = readMachOArchs,
@@ -448,7 +449,7 @@ function verifyBundledMacHelper(appPath, options = {}) {
     );
   }
   try {
-    fs.accessSync(helperPath, fs.constants.X_OK);
+    checkExecutable(helperPath);
   } catch (error) {
     throw new Error(`Bundled macOS computer-use helper at ${helperPath} is not executable.`, {
       cause: error,

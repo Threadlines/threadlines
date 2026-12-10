@@ -154,6 +154,8 @@ const initRepoWithCommit = (
     yield* driver.initRepo({ cwd });
     yield* git(cwd, ["config", "user.email", "test@test.com"]);
     yield* git(cwd, ["config", "user.name", "Test"]);
+    // Keep LF verbatim in test fixtures regardless of host core.autocrlf defaults (e.g. Git for Windows).
+    yield* git(cwd, ["config", "core.autocrlf", "false"]);
     yield* writeTextFile(cwd, "README.md", "# test\n");
     yield* git(cwd, ["add", "."]);
     yield* git(cwd, ["commit", "-m", "initial commit"]);
@@ -333,14 +335,10 @@ it.layer(TestLayer)("GitVcsDriver core integration", (it) => {
           worktrees.map((worktree) => worktree.lockReason),
           [undefined, undefined, "initializing"],
         );
-        // Git reports checkouts by their real path, which on macOS resolves
-        // the temp directory's symlink. On Windows git writes it with forward
-        // slashes, and the listing passes it on as git wrote it.
+        // Git reports checkouts by their real path (resolving macOS temp symlinks),
+        // normalized to this system's native path form.
         const liveRealPath = yield* fileSystem.realPath(livePath);
-        assert.equal(
-          worktrees[1]?.path,
-          process.platform === "win32" ? liveRealPath.replaceAll("\\", "/") : liveRealPath,
-        );
+        assert.equal(worktrees[1]?.path, liveRealPath);
         assert.isUndefined(worktrees.find((worktree) => worktree.branch === "deleted-branch"));
 
         // The same enumeration backs listRefs' branch-to-checkout mapping,
@@ -3437,8 +3435,6 @@ it.effect(
       const fileSystem = yield* FileSystem.FileSystem;
       const repoDir = yield* makeTmpDir("git-vcs-snapshot-repo-");
       const { initialBranch } = yield* initRepoWithCommit(repoDir);
-      // Keep LF verbatim on restore regardless of host core.autocrlf defaults (e.g. Git for Windows).
-      yield* git(repoDir, ["config", "core.autocrlf", "false"]);
       yield* writeTextFile(repoDir, ".gitignore", ".env\n");
       yield* writeTextFile(repoDir, ".worktreeinclude", ".env\n");
       yield* writeTextFile(repoDir, "tracked.txt", "version-A\n");
@@ -3610,6 +3606,7 @@ it.effect(
       // 2. Unborn worktree snapshot & restore (--orphan)
       const unbornRepo = yield* makeTmpDir("git-vcs-unborn-snap-");
       yield* git(unbornRepo, ["init"]);
+      yield* git(unbornRepo, ["config", "core.autocrlf", "false"]);
       const orphanPath = pathService.join(yield* makeTmpDir("git-vcs-unborn-wt-"), "orphan-wt");
       yield* git(unbornRepo, ["worktree", "add", "--orphan", "-b", "draft-init", orphanPath]);
       yield* writeTextFile(orphanPath, "draft.txt", "before first commit\n");

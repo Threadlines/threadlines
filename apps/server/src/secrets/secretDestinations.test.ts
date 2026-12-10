@@ -64,7 +64,10 @@ const envRequest = (bound: {
 });
 
 beforeEach(() => {
-  home = NodeFs.realpathSync(NodeFs.mkdtempSync(NodePath.join(NodeOs.tmpdir(), "secret-dest-")));
+  // realpathSync.native resolves Windows 8.3 short paths (e.g. RUNNER~1) to match fs.promises.realpath.
+  home = NodeFs.realpathSync.native(
+    NodeFs.mkdtempSync(NodePath.join(NodeOs.tmpdir(), "secret-dest-")),
+  );
   project = NodePath.join(home, "project");
   NodeFs.mkdirSync(project);
   git("init", "-q");
@@ -354,19 +357,36 @@ describe("env files in a repository", () => {
       "Jujutsu couldn't check",
     );
 
-    // 5. Workspace directory name ending in a space is still detected (not trimmed away).
-    const trailingSpaceJj = NodePath.join(home, "jj-space ");
-    createPureJjWorkspace(trailingSpaceJj);
-    const spaceUnignored = await run(
+    // 5. Workspace directory name with leading/trailing space is still detected (not trimmed away).
+    // Win32 APIs and Git for Windows strip trailing spaces from directory names, so use a leading
+    // space cross-platform and additionally test a trailing space on POSIX.
+    const leadingSpaceJj = NodePath.join(home, " jj-space");
+    createPureJjWorkspace(leadingSpaceJj);
+    const leadingSpaceUnignored = await run(
       jjDestinations(fakeRunJj).checkEnvFile({
-        threadFolder: trailingSpaceJj,
+        threadFolder: leadingSpaceJj,
         path: ".env",
         name: "KEY",
       }),
     );
-    expect(spaceUnignored._tag === "Failure" && spaceUnignored.failure.detail).toContain(
-      ".gitignore",
-    );
+    expect(
+      leadingSpaceUnignored._tag === "Failure" && leadingSpaceUnignored.failure.detail,
+    ).toContain(".gitignore");
+
+    if (posix) {
+      const trailingSpaceJj = NodePath.join(home, "jj-space ");
+      createPureJjWorkspace(trailingSpaceJj);
+      const spaceUnignored = await run(
+        jjDestinations(fakeRunJj).checkEnvFile({
+          threadFolder: trailingSpaceJj,
+          path: ".env",
+          name: "KEY",
+        }),
+      );
+      expect(spaceUnignored._tag === "Failure" && spaceUnignored.failure.detail).toContain(
+        ".gitignore",
+      );
+    }
 
     // 6. Symlinked `.jj` entry is refused at request time.
     if (posix) {

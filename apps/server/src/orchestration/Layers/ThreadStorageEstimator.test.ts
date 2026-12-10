@@ -31,6 +31,7 @@ import {
   legacySafeThreadId,
   toSafeThreadId,
 } from "../../terminal/Layers/Manager.ts";
+import { canMakeSymlinks } from "../../testUtils/symlinks.ts";
 import { ThreadDeletionReactor } from "../Services/ThreadDeletionReactor.ts";
 import { ThreadStorageEstimator } from "../Services/ThreadStorageEstimator.ts";
 import { ThreadStorageEstimatorLive } from "./ThreadStorageEstimator.ts";
@@ -233,7 +234,9 @@ it.effect(
               NodePath.join(serverConfig.attachmentsDir, `${attOther}.png`),
               "o".repeat(9_999),
             );
-            await NodeFs.symlink(externalTarget, attSymlinkPath);
+            if (canMakeSymlinks) {
+              await NodeFs.symlink(externalTarget, attSymlinkPath);
+            }
           });
 
           // 2. Terminal history (.log, multi-tab _*.log, legacy .log, .tabs.json)
@@ -426,11 +429,18 @@ it.effect(
             NodePath.join(repoRoot, "big.bin"),
             NodePath.join(wtOrphan, "hardlink-to-external.bin"),
           );
-          // Symlink to external file must not be followed.
+          // Symlink/junction to external targets must not be followed.
           await NodeFs.symlink(
-            NodePath.join(repoRoot, "big.bin"),
-            NodePath.join(wtOrphan, "link-to-repo.bin"),
+            repoRoot,
+            NodePath.join(wtOrphan, "link-to-repo-dir"),
+            process.platform === "win32" ? "junction" : "dir",
           );
+          if (canMakeSymlinks) {
+            await NodeFs.symlink(
+              NodePath.join(repoRoot, "big.bin"),
+              NodePath.join(wtOrphan, "link-to-repo.bin"),
+            );
+          }
           await NodeFs.writeFile(NodePath.join(wtLocked, "locked.txt"), "l".repeat(4_096));
           await NodeFs.writeFile(NodePath.join(wtBorrowedBatch, "b.txt"), "b".repeat(1_024));
         });

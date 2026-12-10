@@ -290,7 +290,7 @@ describe("AcpSessionApprovals", () => {
       const insideNewFile = join(workspace, "src", "nested", "new.ts");
       const escapeLink = join(workspace, "escape");
       writeFileSync(insideFile, "a");
-      symlinkSync(outside, escapeLink);
+      symlinkSync(outside, escapeLink, process.platform === "win32" ? "junction" : "dir");
 
       const grants = new Set<string>();
       const wsKey = acpSessionApprovalGrantKey(fileRequest("edit", [insideFile]), [workspace]);
