@@ -2864,6 +2864,14 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
           yield* sendCommand(contents, "Emulation.setFocusEmulationEnabled", {
             enabled: runsInFull(lifecycleState),
           }).pipe(Effect.ignore);
+          // Electron gives <webview> guests a transparent base canvas, so pages
+          // that omit a root background let Threadlines's dark panel show
+          // through and produce transparent pixels in capturePage() screenshots.
+          // Setting an opaque white default matches Chrome, and Blink still
+          // paints #121212 when a page opts into color-scheme: dark.
+          yield* sendCommand(contents, "Emulation.setDefaultBackgroundColorOverride", {
+            color: { r: 255, g: 255, b: 255, a: 1 },
+          }).pipe(Effect.ignore);
 
           committed = true;
           return buildStatus(webContentsId, contents);
