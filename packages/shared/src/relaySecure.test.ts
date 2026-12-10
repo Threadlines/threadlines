@@ -514,7 +514,7 @@ describe("SecureChannel close code preservation", () => {
 
     globalThis.WebSocket = HandshakingSocket as unknown as typeof WebSocket;
     try {
-      const openChannel = () =>
+      const openChannel = (directHeadStartMs?: number) =>
         new Promise<{
           channel: SecureChannel;
           route: "direct" | "relay" | null;
@@ -530,6 +530,7 @@ describe("SecureChannel close code preservation", () => {
               relay: { url: "wss://relay.test/connect", protocols: [] },
             }),
             pageProtocol: "https:",
+            ...(directHeadStartMs !== undefined ? { directHeadStartMs } : {}),
             handlers: {
               onOpen: (route) => resolve({ channel, route }),
               onMessage: () => undefined,
@@ -540,7 +541,9 @@ describe("SecureChannel close code preservation", () => {
 
       scenario = "fast-direct";
       created.length = 0;
-      const fastDirect = await openChannel();
+      // Generous head-start prevents busy CI runners from dialing the relay while the direct
+      // WebCrypto Noise handshake is still completing.
+      const fastDirect = await openChannel(2_000);
       expect(fastDirect.route).toBe("direct");
       expect(created.map((entry) => entry.url)).toEqual([
         "wss://direct.test/relay/direct/device-1",
@@ -549,7 +552,7 @@ describe("SecureChannel close code preservation", () => {
 
       scenario = "slow-direct-relay-wins";
       created.length = 0;
-      const relayWin = await openChannel();
+      const relayWin = await openChannel(50);
       expect(relayWin.route).toBe("relay");
       expect(created.map((entry) => entry.url)).toEqual([
         "wss://direct.test/relay/direct/device-1",

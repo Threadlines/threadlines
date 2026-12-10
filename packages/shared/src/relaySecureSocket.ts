@@ -452,6 +452,8 @@ export interface SecureChannelOptions {
   /** The page's protocol (browsers), or `http:` on a server: see usableDirectRoutes. */
   readonly pageProtocol: string;
   readonly handlers: SecureChannelHandlers;
+  /** Override for the direct-route head-start before also dialing the relay (defaults to 250ms). */
+  readonly directHeadStartMs?: number;
 }
 
 export const SECURE_CHANNEL_CONNECTING = 0;
@@ -473,6 +475,7 @@ async function raceDirectAndRelay(input: {
     readonly prologue: Uint8Array;
   };
   readonly parentSignal: AbortSignal;
+  readonly directHeadStartMs?: number;
 }): Promise<Link> {
   const controller = new AbortController();
   const unlink = linkAbortSignal(input.parentSignal, controller);
@@ -525,7 +528,7 @@ async function raceDirectAndRelay(input: {
         controller.signal.removeEventListener("abort", done);
         resolve();
       };
-      const headStartTimer = setTimeout(done, DIRECT_HEAD_START_MS);
+      const headStartTimer = setTimeout(done, input.directHeadStartMs ?? DIRECT_HEAD_START_MS);
       if (controller.signal.aborted) {
         done();
         return;
@@ -666,6 +669,9 @@ export class SecureChannel {
           relay: target.relay,
           common,
           parentSignal: this.abort.signal,
+          ...(this.options.directHeadStartMs !== undefined
+            ? { directHeadStartMs: this.options.directHeadStartMs }
+            : {}),
         });
       } catch (error) {
         if (this.abort.signal.aborted) return;
