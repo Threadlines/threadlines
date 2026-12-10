@@ -589,6 +589,8 @@ export const DeviceToolOpenResult = Schema.Struct({
     session: Schema.String,
   }),
   quickStart: Schema.String,
+  /** Present when the attached device needs attention (for example, an external windowed emulator). */
+  warning: Schema.optionalKey(Schema.String),
 });
 export type DeviceToolOpenResult = typeof DeviceToolOpenResult.Type;
 

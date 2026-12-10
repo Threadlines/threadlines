@@ -180,6 +180,7 @@ import { buildComputerInstructions } from "../computerInstructions.ts";
 import { buildDeviceInstructions } from "../deviceInstructions.ts";
 import { mcpSessionRegistry } from "../../mcp/McpSessionRegistry.ts";
 import { outsideWorkLookup } from "../outsideWorkLookup.ts";
+import { agentDeviceGuardLookup } from "../agentDeviceGuardLookup.ts";
 import { agentGitGuardLookup } from "../agentGitGuardLookup.ts";
 import { ROOM_TOOL_CALL_TIMEOUT } from "../../mcp/roomToolTimeouts.ts";
 import { buildGuideInstructions } from "../../mcp/guideTools.ts";
@@ -1180,6 +1181,9 @@ export function buildClaudeSystemPromptAppend(input: {
       : [
           buildOnDemandToolInstructions({
             browserPrefix: `mcp__${BROWSER_MCP_SERVER_NAME}__`,
+            ...(input.computerTools
+              ? { computerPrefix: `mcp__${COMPUTER_MCP_SERVER_NAME}__` }
+              : {}),
             ...(input.room !== undefined
               ? {
                   roomPrefix,
@@ -9882,40 +9886,61 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             : {},
         );
 
-      const agentGitCommandGuard: HookCallback = (hookInput) => {
-        const record = hookInput as {
-          readonly tool_name?: unknown;
-          readonly tool_input?: unknown;
-        };
-        const toolInput =
-          record.tool_input &&
-          typeof record.tool_input === "object" &&
-          !Array.isArray(record.tool_input)
-            ? (record.tool_input as Record<string, unknown>)
-            : undefined;
-        const command = typeof toolInput?.command === "string" ? toolInput.command : undefined;
-        if (command === undefined || command.trim().length === 0) {
-          return Promise.resolve({});
-        }
-        const dialect = record.tool_name === "PowerShell" ? "powershell" : "posix";
-        return runPromise(
-          agentGitGuardLookup.checkCommand({
-            sessionKey: input.threadId,
-            command,
-            dialect,
-          }),
-        ).then((verdict) =>
-          verdict.allowed
-            ? {}
-            : {
-                hookSpecificOutput: {
-                  hookEventName: "PreToolUse" as const,
-                  permissionDecision: "deny" as const,
-                  permissionDecisionReason: verdict.reason,
+      const makeShellCommandGuard =
+        (deviceToolsAttached: boolean): HookCallback =>
+        (hookInput) => {
+          const record = hookInput as {
+            readonly tool_name?: unknown;
+            readonly tool_input?: unknown;
+          };
+          const toolInput =
+            record.tool_input &&
+            typeof record.tool_input === "object" &&
+            !Array.isArray(record.tool_input)
+              ? (record.tool_input as Record<string, unknown>)
+              : undefined;
+          const command = typeof toolInput?.command === "string" ? toolInput.command : undefined;
+          if (command === undefined || command.trim().length === 0) {
+            return Promise.resolve({});
+          }
+          const dialect = record.tool_name === "PowerShell" ? "powershell" : "posix";
+          return runPromise(
+            Effect.gen(function* () {
+              const gitVerdict = yield* agentGitGuardLookup.checkCommand({
+                sessionKey: input.threadId,
+                command,
+                dialect,
+              });
+              if (!gitVerdict.allowed) {
+                return gitVerdict.reason;
+              }
+              if (deviceToolsAttached) {
+                const deviceVerdict = yield* agentDeviceGuardLookup.checkCommand({
+                  sessionKey: input.threadId,
+                  command,
+                  dialect,
+                  deviceToolsAttached: true,
+                  deviceOpenToolName: `mcp__${DEVICE_MCP_SERVER_NAME}__device_open`,
+                  provider: "claude",
+                });
+                if (!deviceVerdict.allowed) {
+                  return deviceVerdict.reason;
+                }
+              }
+              return undefined;
+            }),
+          ).then((reason) =>
+            reason === undefined
+              ? {}
+              : {
+                  hookSpecificOutput: {
+                    hookEventName: "PreToolUse" as const,
+                    permissionDecision: "deny" as const,
+                    permissionDecisionReason: reason,
+                  },
                 },
-              },
-        );
-      };
+          );
+        };
 
       // A session that started with artifacts on keeps the tool for its
       // whole life; this is what makes turning the setting off take effect
@@ -10775,7 +10800,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             },
             {
               matcher: CLAUDE_AGENT_GIT_SHELL_TOOL_MATCHER,
-              hooks: [agentGitCommandGuard],
+              hooks: [makeShellCommandGuard(credential !== undefined && deviceTools)],
               ...guardFailure,
             },
             ...(artifacts

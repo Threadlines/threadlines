@@ -226,9 +226,16 @@ const checkCallerAccess = (
   return Effect.void;
 };
 
+export const CHROME_TAB_QUICK_START =
+  "Drive only this approved tab using its grantId with chrome_snapshot (pass refs and the latest snapshot's documentGeneration as expectedGeneration to actions), chrome_screenshot, chrome_navigate (same origin only; use chrome_open_tab for another origin), chrome_status, chrome_click, chrome_type, chrome_press, chrome_scroll, and chrome_select. Call chrome_release before ending your turn when finished unless the user asks you to keep watching the tab.";
+
+export const COMPUTER_APPS_QUICK_START =
+  "Inspect an approved window with computer_snapshot (pass ocr: true for canvas or PDF apps) or computer_screenshot, then act with computer_click, computer_type, computer_press, computer_drag, computer_scroll, and computer_app. Prefer element refs from snapshots so actions run in the background without moving the user's cursor. If a call returns USER_TOOK_CONTROL or OUTCOME_UNKNOWN, stop and inspect before retrying.";
+
 const registerComputerTools = Effect.fn("McpComputerServer.registerComputerTools")(function* () {
   const server = yield* McpServer.McpServer;
   const computer = yield* ComputerControlService;
+  const validationErrors = new WeakSet<McpSchema.CallToolResult>();
 
   const callerOf = (fiber: { readonly context: Context.Context<never> }) =>
     Context.getUnsafe(
@@ -236,11 +243,14 @@ const registerComputerTools = Effect.fn("McpComputerServer.registerComputerTools
       McpComputerInvocation,
     );
 
-  const badArguments = (error: unknown) =>
-    textResult(
+  const badArguments = (error: unknown) => {
+    const result = textResult(
       `The arguments do not fit the tool's schema: ${error instanceof Error ? error.message : String(error)}`,
       true,
     );
+    validationErrors.add(result);
+    return result;
+  };
 
   const jsonHandler = <A>(
     schema: Schema.Top & { readonly Type: A },
@@ -278,7 +288,12 @@ const registerComputerTools = Effect.fn("McpComputerServer.registerComputerTools
     (caller: McpInvocationScope, payload: unknown) => Effect.Effect<McpSchema.CallToolResult>
   > = {
     [COMPUTER_APPS_TOOL_NAME]: jsonHandler(ComputerAppsToolInput, (caller, input) =>
-      computer.listApps(caller, input),
+      computer.listApps(caller, input).pipe(
+        Effect.map((result) => ({
+          ...result,
+          quickStart: COMPUTER_APPS_QUICK_START,
+        })),
+      ),
     ),
     [COMPUTER_SNAPSHOT_TOOL_NAME]: jsonHandler(ComputerSnapshotToolInput, (caller, input) =>
       computer.snapshotWindow(caller, input),
@@ -357,10 +372,20 @@ const registerComputerTools = Effect.fn("McpComputerServer.registerComputerTools
 
     // Real Chrome tab tools
     [CHROME_CONNECT_TOOL_NAME]: jsonHandler(ChromeConnectToolInput, (caller, input) =>
-      computer.connectChromeTab(caller, input),
+      computer.connectChromeTab(caller, input).pipe(
+        Effect.map((result) => ({
+          ...result,
+          quickStart: CHROME_TAB_QUICK_START,
+        })),
+      ),
     ),
     [CHROME_OPEN_TAB_TOOL_NAME]: jsonHandler(ChromeOpenTabToolInput, (caller, input) =>
-      computer.openChromeTab(caller, input),
+      computer.openChromeTab(caller, input).pipe(
+        Effect.map((result) => ({
+          ...result,
+          quickStart: CHROME_TAB_QUICK_START,
+        })),
+      ),
     ),
     [CHROME_NAVIGATE_TOOL_NAME]: jsonHandler(ChromeNavigateToolInput, (caller, input) =>
       computer.invokeChromeOp(caller, input.grantId, {
@@ -470,7 +495,7 @@ const registerComputerTools = Effect.fn("McpComputerServer.registerComputerTools
 
   const toolCallCounter = yield* makeDailyAnalyticsCounter<{
     readonly tool: string;
-    readonly outcome: "ok" | "error";
+    readonly outcome: "ok" | "error" | "validation_error";
   }>({
     event: "computer.tool_calls",
     keyOf: ({ tool, outcome }) => `${tool}\u0000${outcome}`,
@@ -488,7 +513,11 @@ const registerComputerTools = Effect.fn("McpComputerServer.registerComputerTools
               Effect.sync(() => {
                 toolCallCounter.increment({
                   tool: tool.name,
-                  outcome: result.isError === true ? "error" : "ok",
+                  outcome: validationErrors.has(result)
+                    ? "validation_error"
+                    : result.isError === true
+                      ? "error"
+                      : "ok",
                 });
               }),
             ),

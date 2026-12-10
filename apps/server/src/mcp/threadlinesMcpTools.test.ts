@@ -28,10 +28,12 @@ import {
 } from "./themeTools.ts";
 import {
   ANTIGRAVITY_ALWAYS_LOAD_META_KEY,
+  buildOnDemandToolInstructions,
   CLAUDE_ALWAYS_LOAD_META_KEY,
   isLoadedUpFront,
   toolMeta,
 } from "./toolLoading.ts";
+import { buildComputerInstructions } from "../provider/computerInstructions.ts";
 
 describe("THREADLINES_MCP_TOOL_INVENTORY", () => {
   it("matches every tool registered on Threadlines' own MCP servers", () => {
@@ -103,5 +105,28 @@ describe("THREADLINES_MCP_TOOL_INVENTORY", () => {
         expect(meta?.[ANTIGRAVITY_ALWAYS_LOAD_META_KEY]).toBeUndefined();
       }
     }
+  });
+
+  it("advertises on-demand computer tools in ToolSearch hints and keeps static computer instructions compact", () => {
+    const withComputer = buildOnDemandToolInstructions({
+      browserPrefix: "mcp__threadlines_browser__",
+      computerPrefix: "mcp__threadlines_computer__",
+    });
+    expect(withComputer).toContain("mcp__threadlines_computer__*");
+    expect(withComputer).toContain("releasing a Chrome tab");
+
+    const withoutComputer = buildOnDemandToolInstructions({
+      browserPrefix: "mcp__threadlines_browser__",
+    });
+    expect(withoutComputer).not.toContain("threadlines_computer");
+
+    const staticComputer = buildComputerInstructions("mcp__threadlines_computer__");
+    expect(staticComputer).toContain("mcp__threadlines_computer__chrome_connect");
+    expect(staticComputer).toContain("mcp__threadlines_computer__chrome_open_tab");
+    expect(staticComputer).toContain("mcp__threadlines_computer__computer_apps");
+    expect(staticComputer).toContain("mcp__threadlines_computer__computer_snapshot");
+    // Deferred action tools belong in entry-tool quickStart responses, not the static prompt.
+    expect(staticComputer).not.toContain("chrome_click");
+    expect(staticComputer).not.toContain("computer_drag");
   });
 });

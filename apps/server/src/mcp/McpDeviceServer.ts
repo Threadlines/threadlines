@@ -154,17 +154,21 @@ const registerDeviceTools = Effect.fn("McpDeviceServer.registerDeviceTools")(fun
   const decodeOpen = Schema.decodeUnknownEffect(DeviceToolOpenInput);
   const decodeTarget = Schema.decodeUnknownEffect(DeviceToolTargetInput);
   const decodeClose = Schema.decodeUnknownEffect(DeviceToolCloseInput);
+  const validationErrors = new WeakSet<McpSchema.CallToolResult>();
 
   // The caller comes off the request's own fiber: a hand-registered handler
   // does not run under the router middleware that provides it.
   const callerOf = (fiber: { readonly context: Context.Context<never> }) =>
     Context.getUnsafe(fiber.context as Context.Context<McpDeviceInvocation>, McpDeviceInvocation);
 
-  const badArguments = (error: unknown) =>
-    textResult(
+  const badArguments = (error: unknown) => {
+    const result = textResult(
       `The arguments do not fit the tool's schema: ${error instanceof Error ? error.message : String(error)}`,
       true,
     );
+    validationErrors.add(result);
+    return result;
+  };
 
   const handlers: Record<
     string,
@@ -192,7 +196,15 @@ const registerDeviceTools = Effect.fn("McpDeviceServer.registerDeviceTools")(fun
           onFailure: (error) => Effect.succeed(badArguments(error)),
           onSuccess: (input) =>
             deviceOpen(caller, input).pipe(
-              Effect.map((result) => textResult(result.quickStart, false, { ...result })),
+              Effect.map((result) =>
+                textResult(
+                  result.warning
+                    ? `Warning: ${result.warning}\n\n${result.quickStart}`
+                    : result.quickStart,
+                  false,
+                  { ...result },
+                ),
+              ),
               Effect.catchCause(failureResult),
             ),
         }),
@@ -223,7 +235,7 @@ const registerDeviceTools = Effect.fn("McpDeviceServer.registerDeviceTools")(fun
 
   const toolCallCounter = yield* makeDailyAnalyticsCounter<{
     readonly tool: string;
-    readonly outcome: "ok" | "error";
+    readonly outcome: "ok" | "error" | "validation_error";
   }>({
     event: "device.tool_calls",
     keyOf: ({ tool, outcome }) => `${tool}\u0000${outcome}`,
@@ -242,7 +254,11 @@ const registerDeviceTools = Effect.fn("McpDeviceServer.registerDeviceTools")(fun
               Effect.sync(() => {
                 toolCallCounter.increment({
                   tool: tool.name,
-                  outcome: result.isError === true ? "error" : "ok",
+                  outcome: validationErrors.has(result)
+                    ? "validation_error"
+                    : result.isError === true
+                      ? "error"
+                      : "ok",
                 });
               }),
             ),

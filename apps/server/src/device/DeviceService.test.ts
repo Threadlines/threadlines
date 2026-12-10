@@ -1138,6 +1138,114 @@ describe("DeviceService boot and agent activity", () => {
         ).pipe(Effect.provide(layer));
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
+
+  it.effect(
+    "flags windowedEmulator on agentOpen only when attaching to an externally booted Android emulator",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const base = yield* fs.makeTempDirectoryScoped({ prefix: "tl-device-windowed-" });
+        let androidBooted = true;
+        let windowedCheckCount = 0;
+        const androidDevice: DeviceSummary = {
+          id: "emulator-5554",
+          platform: "android",
+          name: "fat-play-pixel10",
+          version: "Android 17.0",
+          booted: true,
+          physical: false,
+        };
+        const ready: DeviceHost.DeviceHostReady = {
+          nodePath: process.execPath,
+          hub: { origin: "http://127.0.0.1:1", token: "token" },
+          devices: {
+            list: Effect.sync(() => ({
+              devices: [{ ...androidDevice, booted: androidBooted }],
+              detail: undefined,
+              incompletePlatforms: [],
+            })),
+            boot: () =>
+              Effect.sync(() => {
+                androidBooted = true;
+                return { id: "emulator-5554", initiatedByThreadlines: true };
+              }),
+            attach: () => Effect.void,
+            shutdown: () =>
+              Effect.sync(() => {
+                androidBooted = false;
+              }),
+            screenshot: () => Effect.succeed(samplePng()),
+          },
+          run: () => Effect.succeed({ stdout: " V..... libx264\n", stderr: "", code: 0 }),
+          helpers: { serveSimAxSettings: null, serveSimCli: null },
+        };
+        const hostLayer = Layer.mock(DeviceHost.DeviceHost)({
+          summary: Effect.succeed({
+            platforms: [{ platform: "android", available: true }],
+            hubInstalled: true,
+            agentDeviceInstalled: true,
+            tools: undefined,
+            toolInspectionError: undefined,
+          }),
+          platformAvailability: (platform) => Effect.succeed({ platform, available: true }),
+          ensureReady: () => Effect.succeed(ready),
+          ensureAgentReady: () =>
+            Effect.succeed({
+              ...ready,
+              agentDevice: {
+                baseUrl: "http://127.0.0.1:41235",
+                token: "agent-token",
+                entryPath: "/tmp/agent-device.mjs",
+              },
+            }),
+          current: Effect.succeed(ready),
+          releaseAgentSession: () => Effect.succeed(true),
+          inspectBootInstance: () =>
+            Effect.sync(() =>
+              androidBooted
+                ? ({ status: "booted", instance: "android:boot-1" } as const)
+                : ({ status: "off" } as const),
+            ),
+          isAndroidEmulatorWindowed: () =>
+            Effect.sync(() => {
+              windowedCheckCount += 1;
+              return true;
+            }),
+          shutdownOwnedDevice: () => Effect.succeed("shut_down" as const),
+          stopAgent: () => Effect.succeed(true),
+          stop: () => Effect.void,
+        });
+        const layer = Layer.mergeAll(
+          hostLayer,
+          agentSettingsLayer,
+          ServerConfig.layerTest(process.cwd(), base),
+        );
+
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const service = yield* DeviceService.make;
+            // Externally booted Android emulator: reports windowedEmulator = true.
+            const external = yield* service.agentOpen({
+              threadId,
+              deviceId: "emulator-5554",
+              platform: "android",
+            });
+            expect(external.windowedEmulator).toBe(true);
+            expect(windowedCheckCount).toBe(1);
+
+            // Close and shut down, then boot through Threadlines: skips external window check.
+            yield* service.close({ threadId, deviceId: "emulator-5554", shutdown: true });
+            const threadlinesBooted = yield* service.agentOpen({
+              threadId,
+              deviceId: "emulator-5554",
+              platform: "android",
+            });
+            expect(threadlinesBooted.windowedEmulator).toBeUndefined();
+            expect(windowedCheckCount).toBe(1);
+          }),
+        ).pipe(Effect.provide(layer));
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
 });
 
 describe("extractPng", () => {
