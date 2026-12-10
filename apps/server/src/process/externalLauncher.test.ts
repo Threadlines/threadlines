@@ -695,47 +695,51 @@ it.layer(NodeServices.layer)("resolveEditorLaunch", (it) => {
     }),
   );
 
-  it.effect("asks the Linux file manager to select a file, opening its folder otherwise", () =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-file-manager-test-" });
-      const binDir = path.join(dir, "bin");
-      const filePath = path.join(dir, "a,b.html");
-      yield* fs.makeDirectory(binDir);
-      yield* fs.writeFileString(filePath, "<!doctype html>");
-      yield* fs.writeFileString(path.join(binDir, "dbus-send"), "#!/bin/sh\nexit 0\n");
-      yield* fs.chmod(path.join(binDir, "dbus-send"), 0o755);
+  // Windows temp directories include a drive-letter colon (C:\...), which cannot be placed in a
+  // POSIX `:`-delimited PATH when tests run from another drive (e.g. D: on GitHub Actions).
+  it.effect.skipIf(process.platform === "win32")(
+    "asks the Linux file manager to select a file, opening its folder otherwise",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-file-manager-test-" });
+        const binDir = path.join(dir, "bin");
+        const filePath = path.join(dir, "a,b.html");
+        yield* fs.makeDirectory(binDir);
+        yield* fs.writeFileString(filePath, "<!doctype html>");
+        yield* fs.writeFileString(path.join(binDir, "dbus-send"), "#!/bin/sh\nexit 0\n");
+        yield* fs.chmod(path.join(binDir, "dbus-send"), 0o755);
 
-      const launch = yield* resolveEditorLaunch(
-        { cwd: `${filePath}:3`, editor: "file-manager" },
-        "linux",
-        { PATH: binDir },
-      );
-      assert.deepEqual(launch, {
-        command: "dbus-send",
-        args: [
-          "--session",
-          "--print-reply",
-          "--reply-timeout=20000",
-          "--dest=org.freedesktop.FileManager1",
-          "--type=method_call",
-          "/org/freedesktop/FileManager1",
-          "org.freedesktop.FileManager1.ShowItems",
-          `array:string:${pathToFileURL(dir).href}/a%2Cb.html`,
-          "string:",
-        ],
-        fallback: { command: "xdg-open", args: [dir] },
-      });
+        const launch = yield* resolveEditorLaunch(
+          { cwd: `${filePath}:3`, editor: "file-manager" },
+          "linux",
+          { PATH: binDir },
+        );
+        assert.deepEqual(launch, {
+          command: "dbus-send",
+          args: [
+            "--session",
+            "--print-reply",
+            "--reply-timeout=20000",
+            "--dest=org.freedesktop.FileManager1",
+            "--type=method_call",
+            "/org/freedesktop/FileManager1",
+            "org.freedesktop.FileManager1.ShowItems",
+            `array:string:${pathToFileURL(dir).href}/a%2Cb.html`,
+            "string:",
+          ],
+          fallback: { command: "xdg-open", args: [dir] },
+        });
 
-      // Folders still open directly.
-      assert.deepEqual(
-        yield* resolveEditorLaunch({ cwd: dir, editor: "file-manager" }, "linux", {
-          PATH: binDir,
-        }),
-        { command: "xdg-open", args: [dir] },
-      );
-    }),
+        // Folders still open directly.
+        assert.deepEqual(
+          yield* resolveEditorLaunch({ cwd: dir, editor: "file-manager" }, "linux", {
+            PATH: binDir,
+          }),
+          { command: "xdg-open", args: [dir] },
+        );
+      }),
   );
 
   it.effect("opens the nearest existing directory for missing file-manager targets", () =>

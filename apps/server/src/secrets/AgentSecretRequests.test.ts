@@ -43,7 +43,10 @@ let home: string;
 let project: string;
 
 beforeEach(() => {
-  home = NodeFs.realpathSync(NodeFs.mkdtempSync(NodePath.join(NodeOs.tmpdir(), "secret-answers-")));
+  // realpathSync.native resolves Windows 8.3 short paths (e.g. RUNNER~1) to match fs.promises.realpath.
+  home = NodeFs.realpathSync.native(
+    NodeFs.mkdtempSync(NodePath.join(NodeOs.tmpdir(), "secret-answers-")),
+  );
   project = NodePath.join(home, "project");
   NodeFs.mkdirSync(project);
   spawnSync("git", ["-C", project, "init", "-q"]);

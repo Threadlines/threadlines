@@ -237,7 +237,9 @@ describe("findAndroidSdk", () => {
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const base = yield* fs.makeTempDirectoryScoped({ prefix: "tl-android-win-jdk-" });
+      const base = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "tl-android-win-jdk-" }),
+      );
       const sdkRoot = path.join(base, "sdk");
       yield* fs.makeDirectory(path.join(sdkRoot, "platform-tools"), { recursive: true });
       yield* fs.writeFileString(path.join(sdkRoot, "platform-tools", "adb.exe"), "");

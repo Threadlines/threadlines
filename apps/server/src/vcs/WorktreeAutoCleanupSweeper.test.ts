@@ -73,11 +73,15 @@ function git(cwd: string, args: ReadonlyArray<string>, env?: NodeJS.ProcessEnv):
   }).trim();
 }
 
+let harnessCounter = 0;
+
 async function createRepoFixture(): Promise<{
   readonly baseDir: string;
   readonly repoRoot: string;
 }> {
-  const baseDir = await NodeFs.mkdtemp(NodePath.join(NodeOs.tmpdir(), "tl-auto-cleanup-"));
+  const baseDir = await NodeFs.realpath(
+    await NodeFs.mkdtemp(NodePath.join(NodeOs.tmpdir(), "tl-auto-cleanup-")),
+  );
   tempRoots.push(baseDir);
   const repoRoot = NodePath.join(baseDir, "repo");
   await NodeFs.mkdir(repoRoot, { recursive: true });
@@ -208,9 +212,10 @@ function makeHarness(input: {
     autoCleanupUnusedWorktreesDeleteBranch: input.deleteBranch ?? false,
   };
 
-  const serverConfigLayer = ServerConfig.layerTest(input.baseDir, {
-    prefix: "tl-auto-cleanup-cfg-",
-  });
+  const serverConfigLayer = ServerConfig.layerTest(
+    input.baseDir,
+    NodePath.join(input.baseDir, `cfg-${++harnessCounter}`),
+  );
 
   const serverSettingsLayer = Layer.succeed(ServerSettingsService, {
     start: Effect.void,

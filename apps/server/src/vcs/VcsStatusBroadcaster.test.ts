@@ -940,9 +940,11 @@ describe("VcsStatusBroadcaster", () => {
     return Effect.gen(function* () {
       const realFs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const repoDir = yield* realFs.makeTempDirectoryScoped({
-        prefix: "t3-vcs-status-watch-recover-",
-      });
+      const repoDir = yield* realFs.realPath(
+        yield* realFs.makeTempDirectoryScoped({
+          prefix: "t3-vcs-status-watch-recover-",
+        }),
+      );
       const gitDir = path.join(repoDir, ".git");
       yield* realFs.makeDirectory(gitDir);
       yield* realFs.writeFileString(path.join(gitDir, "HEAD"), "ref: refs/heads/main\n");

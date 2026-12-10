@@ -64,7 +64,10 @@ const envRequest = (bound: {
 });
 
 beforeEach(() => {
-  home = NodeFs.realpathSync(NodeFs.mkdtempSync(NodePath.join(NodeOs.tmpdir(), "secret-dest-")));
+  // realpathSync.native resolves Windows 8.3 short paths (e.g. RUNNER~1) to match fs.promises.realpath.
+  home = NodeFs.realpathSync.native(
+    NodeFs.mkdtempSync(NodePath.join(NodeOs.tmpdir(), "secret-dest-")),
+  );
   project = NodePath.join(home, "project");
   NodeFs.mkdirSync(project);
   git("init", "-q");
