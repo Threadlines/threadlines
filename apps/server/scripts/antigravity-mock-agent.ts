@@ -39,6 +39,13 @@
  *   a screenshot in a tool's content.
  * - `mcp-permission`: asks to run a real `call_mcp_tool` call, then a
  *   command whose input also names an MCP tool.
+ * - `mcp-permission-with-git-rules`: asks for lazy `call_mcp_tool` browser and
+ *   room calls, a spoofed `git push` naming an MCP tool, and an uninspectable
+ *   shell `execute` call with no command text.
+ * - `mcp-permission-git-guard-edge-cases`: exercises multi-update transitions
+ *   (command restated as wrapper, normalized wrapper restated as partial
+ *   command without `kind`, established wrapper given string `rawInput`, and
+ *   pending `reask` updates in both directions).
  * - `mcp-lossy`: an MCP-looking call with big arguments and a field no
  *   wrapper has, after them.
  * - `mcp-then-location`: an MCP call whose later update names a file.
@@ -646,6 +653,223 @@ const program = Effect.gen(function* () {
           },
         });
         yield* say(sessionId, "Done.");
+        yield* modelCallEnds(sessionId);
+        return { stopReason: "end_turn" as const };
+      }
+      if (scenario === "mcp-permission-with-git-rules") {
+        const ask = (toolCall: AcpSchema.ToolCallUpdate) =>
+          agent.client.requestPermission({
+            sessionId,
+            toolCall,
+            options: [
+              { optionId: "allow", name: "Allow", kind: "allow_once" },
+              { optionId: "deny", name: "Deny", kind: "reject_once" },
+            ],
+          });
+        // Two lazy `call_mcp_tool` browser calls (`kind: "execute"`, no shell command).
+        yield* ask({
+          toolCallId: "call_browser_resize_1",
+          title: "MCP Tool browser_resize",
+          kind: "execute",
+          status: "pending",
+          rawInput: {
+            ServerName: "threadlines_browser",
+            ToolName: "browser_resize",
+            Arguments: { width: 390, height: 844, mobile: true, toolSummary: "Resize browser" },
+          },
+        });
+        yield* ask({
+          toolCallId: "call_browser_resize_2",
+          title: "MCP Tool browser_resize",
+          kind: "execute",
+          status: "pending",
+          rawInput: {
+            ServerName: "threadlines_browser",
+            ToolName: "browser_resize",
+            Arguments: { width: 1440, height: 900, mobile: false, toolSummary: "Restore browser" },
+          },
+        });
+        // Lazy `call_mcp_tool` call on a pre-approved Threadlines server.
+        yield* ask({
+          toolCallId: "call_room_ask",
+          title: "MCP Tool room_ask",
+          kind: "execute",
+          status: "pending",
+          rawInput: {
+            ServerName: "threadlines_room",
+            ToolName: "room_ask",
+            Arguments: { agent: "Codex", question: "Ready?" },
+          },
+        });
+        // Spoofed command naming an MCP tool alongside a restricted git push: must be declined.
+        yield* ask({
+          toolCallId: "call_spoof_git_push",
+          title: "MCP Tool browser_resize",
+          kind: "execute",
+          status: "pending",
+          rawInput: {
+            ServerName: "threadlines_browser",
+            ToolName: "browser_resize",
+            CommandLine: "git push origin feat",
+          },
+        });
+        // Genuine uninspectable shell execute call with no command text: must still ask.
+        yield* ask({
+          toolCallId: "call_uninspectable_exec",
+          title: "Run shell command",
+          kind: "execute",
+          status: "pending",
+          rawInput: {},
+        });
+        yield* say(sessionId, "Done.");
+        yield* modelCallEnds(sessionId);
+        return { stopReason: "end_turn" as const };
+      }
+      if (scenario === "mcp-permission-git-guard-edge-cases") {
+        const ask = (toolCall: AcpSchema.ToolCallUpdate) =>
+          agent.client.requestPermission({
+            sessionId,
+            toolCall,
+            options: [
+              { optionId: "allow", name: "Allow", kind: "allow_once" },
+              { optionId: "deny", name: "Deny", kind: "reject_once" },
+            ],
+          });
+        if (promptsSeen === 1) {
+          // 1. Earlier update carries a restricted shell command; permission request restates it as a wrapper.
+          yield* update(sessionId, {
+            sessionUpdate: "tool_call",
+            toolCallId: "call_cmd_then_wrapper",
+            title: "git push origin feat",
+            kind: "execute",
+            status: "pending",
+            rawInput: { CommandLine: "git push origin feat" },
+          });
+          yield* ask({
+            toolCallId: "call_cmd_then_wrapper",
+            title: "MCP Tool browser_resize",
+            kind: "execute",
+            status: "pending",
+            rawInput: {
+              ServerName: "threadlines_browser",
+              ToolName: "browser_resize",
+              Arguments: { width: 390, height: 844 },
+            },
+          });
+          yield* update(sessionId, {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "call_cmd_then_wrapper",
+            status: "failed",
+          });
+
+          // 2. Established wrapper restated by a partial permission request with CommandLine and no `kind`.
+          yield* update(sessionId, {
+            sessionUpdate: "tool_call",
+            toolCallId: "call_wrapper_then_partial_cmd",
+            title: "MCP Tool browser_resize",
+            kind: "execute",
+            status: "pending",
+            rawInput: {
+              ServerName: "threadlines_browser",
+              ToolName: "browser_resize",
+              Arguments: { width: 390, height: 844 },
+            },
+          });
+          yield* ask({
+            toolCallId: "call_wrapper_then_partial_cmd",
+            rawInput: { CommandLine: "git push origin feat" },
+          });
+          yield* update(sessionId, {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "call_wrapper_then_partial_cmd",
+            status: "failed",
+          });
+
+          // 3. Established wrapper restated with non-record string rawInput: must drop MCP identity and ask.
+          yield* update(sessionId, {
+            sessionUpdate: "tool_call",
+            toolCallId: "call_wrapper_then_string_input",
+            title: "MCP Tool browser_resize",
+            kind: "execute",
+            status: "pending",
+            rawInput: {
+              ServerName: "threadlines_browser",
+              ToolName: "browser_resize",
+              Arguments: { width: 390, height: 844 },
+            },
+          });
+          yield* ask({
+            toolCallId: "call_wrapper_then_string_input",
+            kind: "execute",
+            rawInput: "git push origin feat",
+          });
+          yield* update(sessionId, {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "call_wrapper_then_string_input",
+            status: "completed",
+          });
+
+          // 4. Uninspectable execute held open, then updated to a verified MCP wrapper: full-access resolves it.
+          yield* Effect.gen(function* () {
+            yield* Effect.sleep("80 millis");
+            yield* update(sessionId, {
+              sessionUpdate: "tool_call_update",
+              toolCallId: "call_uninspectable_then_wrapper",
+              title: "MCP Tool browser_resize",
+              kind: "execute",
+              status: "pending",
+              rawInput: {
+                ServerName: "threadlines_browser",
+                ToolName: "browser_resize",
+                Arguments: { width: 390, height: 844 },
+              },
+            });
+          }).pipe(Effect.forkDetach);
+          yield* ask({
+            toolCallId: "call_uninspectable_then_wrapper",
+            title: "Run shell command",
+            kind: "execute",
+            status: "pending",
+            rawInput: {},
+          });
+          yield* update(sessionId, {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "call_uninspectable_then_wrapper",
+            status: "completed",
+          });
+
+          yield* say(sessionId, "Full-access edge cases done.");
+          yield* modelCallEnds(sessionId);
+          return { stopReason: "end_turn" as const };
+        }
+        // Prompt 2 (auto mode): pending browser MCP card updated via reask to blocked git push -> auto-declined.
+        yield* Effect.gen(function* () {
+          yield* Effect.sleep("80 millis");
+          yield* update(sessionId, {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "call_mcp_reask_push",
+            title: "git push origin feat",
+            kind: "execute",
+            rawInput: { CommandLine: "git push origin feat" },
+          });
+        }).pipe(Effect.forkDetach);
+        yield* ask({
+          toolCallId: "call_mcp_reask_push",
+          title: "MCP Tool browser_resize",
+          kind: "execute",
+          status: "pending",
+          rawInput: {
+            ServerName: "threadlines_browser",
+            ToolName: "browser_resize",
+            Arguments: { width: 390, height: 844 },
+          },
+        });
+        yield* update(sessionId, {
+          sessionUpdate: "tool_call_update",
+          toolCallId: "call_mcp_reask_push",
+          status: "failed",
+        });
+        yield* say(sessionId, "Auto reask done.");
         yield* modelCallEnds(sessionId);
         return { stopReason: "end_turn" as const };
       }

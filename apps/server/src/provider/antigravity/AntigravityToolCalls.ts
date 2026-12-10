@@ -454,6 +454,29 @@ function hasUnexpectedCommandField(rawInput: unknown, allowsLowercaseCommand: bo
   );
 }
 
+/**
+ * Whether merged `toolCall` state carries a shell command retained from an
+ * earlier update (even when a newer update replaces `rawInput`). For
+ * `ask_user_to_run`, a command that matches the current update's lowercase
+ * `rawInput.command` is legitimate.
+ */
+function hasRetainedCommandEvidence(
+  toolCall: AcpToolCallState,
+  update: AntigravityToolCallUpdate,
+  allowsLowercaseCommand: boolean,
+): boolean {
+  const mergedCommand =
+    toolCall.command ??
+    (typeof toolCall.data.command === "string" ? toolCall.data.command : undefined);
+  if (mergedCommand === undefined) return false;
+  if (!allowsLowercaseCommand) return true;
+  const currentCommand =
+    isRecord(update.rawInput) && typeof update.rawInput.command === "string"
+      ? update.rawInput.command.trim()
+      : undefined;
+  return currentCommand === undefined || currentCommand !== mergedCommand;
+}
+
 /** A sign that the call runs a command or changes a file: never an MCP wrapper then. */
 function commandOrEditEvidence(update: AntigravityToolCallUpdate): boolean {
   if (editOrTerminalEvidence(update)) return true;
@@ -670,6 +693,7 @@ function normalizeAntigravityToolCallShape(
       const conflictingDirect =
         mergedEditOrTerminalEvidence(toolCall) ||
         editOrTerminalEvidence(update) ||
+        hasRetainedCommandEvidence(toolCall, update, allowsLowercaseCommand) ||
         (update.kind !== undefined && update.kind !== null && update.kind !== "other") ||
         (update.title !== undefined &&
           update.title !== null &&
@@ -685,11 +709,13 @@ function normalizeAntigravityToolCallShape(
     const conflictingWrapper =
       mergedEditOrTerminalEvidence(toolCall) ||
       commandOrEditEvidence(update) ||
+      hasRetainedCommandEvidence(toolCall, update, false) ||
       hasUnexpectedCommandField(toolCall.data.rawInput, false) ||
       (update.kind !== undefined && update.kind !== null && update.kind !== "execute") ||
       (update.title !== undefined &&
         update.title !== null &&
         update.title !== `MCP Tool ${shown.tool}`) ||
+      (update.rawInput !== undefined && update.rawInput !== null && !isRecord(update.rawInput)) ||
       (restated !== undefined && !isWrapperInput(restated, shown));
     return conflictingWrapper
       ? withoutMcpTool(toolCall, update)
@@ -708,7 +734,8 @@ function normalizeAntigravityToolCallShape(
 
   const named = antigravityProxiedMcpTool(update);
   if (named !== undefined) {
-    return hasUnexpectedCommandField(toolCall.data.rawInput, false)
+    return hasRetainedCommandEvidence(toolCall, update, false) ||
+      hasUnexpectedCommandField(toolCall.data.rawInput, false)
       ? toolCall
       : asMcpToolCall(toolCall, named, "wrapper");
   }
@@ -716,7 +743,9 @@ function normalizeAntigravityToolCallShape(
   if (direct !== undefined) {
     const allowsLowercaseCommand =
       direct.server === COMMANDS_MCP_SERVER_NAME && direct.tool === ASK_USER_TO_RUN_TOOL_NAME;
-    return hasUnexpectedCommandField(toolCall.data.rawInput, allowsLowercaseCommand)
+    return toolCall.data.item !== undefined ||
+      hasRetainedCommandEvidence(toolCall, update, allowsLowercaseCommand) ||
+      hasUnexpectedCommandField(toolCall.data.rawInput, allowsLowercaseCommand)
       ? toolCall
       : asMcpToolCall(toolCall, direct, "direct");
   }

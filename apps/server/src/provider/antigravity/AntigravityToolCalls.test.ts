@@ -159,7 +159,10 @@ describe("Antigravity call_mcp_tool", () => {
       }),
     ).toBe(spoof);
 
-    const shown = normalizeAntigravityToolCall(state({ rawInput: wrapper.rawInput }), wrapper);
+    const shown = normalizeAntigravityToolCall(
+      makeToolCallState({ toolCallId: "call", ...wrapper })!,
+      wrapper,
+    );
     expect(shown).toMatchObject({
       itemType: "mcp_tool_call",
       detail: 'MCP tool github · list_issues {"repo":"x/y"}',
@@ -176,6 +179,43 @@ describe("Antigravity call_mcp_tool", () => {
     expect(conflicted.kind).toBe("execute");
     expect(conflicted.data).not.toHaveProperty("server");
     expect(normalizeAntigravityToolCall(shown, { kind: "edit" }).itemType).toBeUndefined();
+
+    // Non-record replacement input (string or array) on an established wrapper drops MCP identity.
+    for (const invalidInput of ["git push", ["git", "push"]] as const) {
+      const mergedInvalid = mergeToolCallState(
+        shown,
+        makeToolCallState({ toolCallId: "call", kind: "execute", rawInput: invalidInput })!,
+      );
+      const revertedInvalid = normalizeAntigravityToolCall(mergedInvalid, {
+        kind: "execute",
+        rawInput: invalidInput,
+      });
+      expect(revertedInvalid.itemType).toBeUndefined();
+      expect(revertedInvalid.kind).toBe("execute");
+      expect(revertedInvalid.data).not.toHaveProperty("server");
+    }
+
+    // A call that already carried a shell command must not be erased by a later wrapper-shaped update.
+    const earlierCommand = makeToolCallState({
+      toolCallId: "call_cmd",
+      title: "git push origin feat",
+      kind: "execute",
+      status: "in_progress",
+      rawInput: { CommandLine: "git push origin feat" },
+    })!;
+    const mergedWithWrapper = mergeToolCallState(
+      earlierCommand,
+      makeToolCallState({
+        toolCallId: "call_cmd",
+        title: wrapper.title,
+        kind: "execute",
+        rawInput: wrapper.rawInput,
+      })!,
+    );
+    const stayedCommand = normalizeAntigravityToolCall(mergedWithWrapper, wrapper);
+    expect(stayedCommand.itemType).toBeUndefined();
+    expect(stayedCommand.command).toBe("git push origin feat");
+    expect(stayedCommand.data).not.toHaveProperty("server");
   });
 });
 

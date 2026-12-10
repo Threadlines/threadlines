@@ -29,6 +29,7 @@ import { describe, expect } from "vite-plus/test";
 import { resolveAttachmentPath } from "../../attachmentStore.ts";
 import { ServerConfig } from "../../config.ts";
 import type { UsageLedgerEntry } from "../../usage/usageLedger.ts";
+import { agentGitGuardLookup } from "../agentGitGuardLookup.ts";
 import { type AcpTurnMachineSeam, makeAcpAdapter } from "../acp/AcpAdapter.ts";
 import type { AcpToolCallState } from "../acp/AcpRuntimeModel.ts";
 import { makeAntigravityDescriptor } from "../acp/AntigravityAcpSupport.ts";
@@ -2105,6 +2106,186 @@ describe("Antigravity tool rows and attachments", () => {
           { outcome: { outcome: "selected", optionId: "allow" } },
           { outcome: { outcome: "selected", optionId: "allow" } },
         ]);
+      }).pipe(Effect.scoped, Effect.provide(testServices)),
+  );
+
+  it.live(
+    "does not treat lazy call_mcp_tool calls as uninspectable shell commands when Agent Git rules are active",
+    () =>
+      Effect.gen(function* () {
+        yield* agentGitGuardLookup.provide({
+          resolvePolicy: () =>
+            Effect.succeed({
+              activeScopes: ["chats"],
+              rules: {
+                blockCommitsIn: [],
+                blockPushIn: ["chats"],
+                blockPullRequestsIn: [],
+                blockForcePushIn: [],
+                blockAiTrailers: true,
+              },
+            }),
+          checkInspection: ({ inspection }) =>
+            Effect.succeed(
+              inspection.push
+                ? {
+                    allowed: false as const,
+                    rule: "push" as const,
+                    matchingScopes: ["chats"] as const,
+                    reason: "Blocked by Agent Git rules: pushing is disabled.",
+                  }
+                : { allowed: true as const },
+            ),
+        });
+
+        // 1. Full access: lazy browser and room MCP calls auto-approve; spoofed git push is declined;
+        //    genuine uninspectable execute still asks.
+        const fullAccess = yield* startAgy(
+          "mcp-permission-with-git-rules",
+          undefined,
+          "full-access",
+          undefined,
+          undefined,
+          { roomTools: true },
+        );
+        yield* fullAccess.adapter.sendTurn({
+          threadId: fullAccess.threadId,
+          input: "go",
+          attachments: [],
+        });
+        yield* fullAccess.waitFor((events) => opened(events).length === 1);
+        const fullAccessCard = opened(fullAccess.events)[0]!;
+        expect(fullAccessCard.payload).toMatchObject({
+          requestType: "exec_command_approval",
+          detail: "Ran command",
+        });
+        yield* fullAccess.adapter.respondToRequest(
+          fullAccess.threadId,
+          ApprovalRequestId.make(String(fullAccessCard.requestId)),
+          "accept",
+        );
+        yield* fullAccess.waitFor((events) => completedTurns(events).length === 1);
+        expect(opened(fullAccess.events)).toHaveLength(1);
+        expect(answers(yield* fullAccess.frames())).toEqual([
+          { outcome: { outcome: "selected", optionId: "allow" } },
+          { outcome: { outcome: "selected", optionId: "allow" } },
+          { outcome: { outcome: "selected", optionId: "allow" } },
+          { outcome: { outcome: "selected", optionId: "deny" } },
+          { outcome: { outcome: "selected", optionId: "allow" } },
+        ]);
+
+        // 2. Auto mode: "Always allow this session" covers repeat lazy browser calls, pre-approved
+        //    lazy room calls still auto-approve, spoofed git push is declined, and uninspectable
+        //    execute still asks.
+        const autoMode = yield* startAgy(
+          "mcp-permission-with-git-rules",
+          undefined,
+          "auto",
+          undefined,
+          undefined,
+          { roomTools: true },
+        );
+        yield* autoMode.adapter.sendTurn({
+          threadId: autoMode.threadId,
+          input: "go",
+          attachments: [],
+        });
+        yield* autoMode.waitFor((events) => opened(events).length === 1);
+        const browserResizeCard = opened(autoMode.events)[0]!;
+        expect(browserResizeCard.payload).toMatchObject({
+          requestType: "exec_command_approval",
+        });
+        expect(browserResizeCard.payload.detail).toContain(
+          "MCP tool threadlines_browser · browser_resize",
+        );
+        yield* autoMode.adapter.respondToRequest(
+          autoMode.threadId,
+          ApprovalRequestId.make(String(browserResizeCard.requestId)),
+          "acceptForSession",
+        );
+        yield* autoMode.waitFor((events) => opened(events).length === 2);
+        const uninspectableCard = opened(autoMode.events)[1]!;
+        expect(uninspectableCard.payload).toMatchObject({
+          requestType: "exec_command_approval",
+          detail: "Ran command",
+        });
+        yield* autoMode.adapter.respondToRequest(
+          autoMode.threadId,
+          ApprovalRequestId.make(String(uninspectableCard.requestId)),
+          "accept",
+        );
+        yield* autoMode.waitFor((events) => completedTurns(events).length === 1);
+        expect(opened(autoMode.events)).toHaveLength(2);
+        expect(answers(yield* autoMode.frames())).toEqual([
+          { outcome: { outcome: "selected", optionId: "allow" } },
+          { outcome: { outcome: "selected", optionId: "allow" } },
+          { outcome: { outcome: "selected", optionId: "allow" } },
+          { outcome: { outcome: "selected", optionId: "deny" } },
+          { outcome: { outcome: "selected", optionId: "allow" } },
+        ]);
+
+        // 3. Multi-update edge cases in full-access:
+        //    - Prior shell command restated as wrapper -> declined (never erased)
+        //    - Established wrapper restated with partial CommandLine and no kind -> declined
+        //    - Established wrapper restated with string rawInput -> held as uninspectable card
+        //    - Uninspectable execute updated to verified MCP wrapper -> auto-approved on reask
+        const edgeFullAccess = yield* startAgy(
+          "mcp-permission-git-guard-edge-cases",
+          undefined,
+          "full-access",
+        );
+        yield* edgeFullAccess.adapter.sendTurn({
+          threadId: edgeFullAccess.threadId,
+          input: "go",
+          attachments: [],
+        });
+        yield* edgeFullAccess.waitFor((events) => opened(events).length === 1);
+        const invalidStringInputCard = opened(edgeFullAccess.events)[0]!;
+        expect(invalidStringInputCard.payload.requestType).toBe("exec_command_approval");
+        expect(invalidStringInputCard.payload.detail ?? "").not.toContain("MCP tool");
+        yield* edgeFullAccess.adapter.respondToRequest(
+          edgeFullAccess.threadId,
+          ApprovalRequestId.make(String(invalidStringInputCard.requestId)),
+          "accept",
+        );
+        yield* edgeFullAccess.waitFor((events) => completedTurns(events).length === 1);
+        expect(answers(yield* edgeFullAccess.frames())).toEqual([
+          { outcome: { outcome: "selected", optionId: "deny" } },
+          { outcome: { outcome: "selected", optionId: "deny" } },
+          { outcome: { outcome: "selected", optionId: "allow" } },
+          { outcome: { outcome: "selected", optionId: "allow" } },
+        ]);
+
+        // 4. Reask in auto mode: pending browser MCP card updated to a blocked git push auto-declines.
+        const edgeAuto = yield* startAgy("mcp-permission-git-guard-edge-cases", undefined, "auto");
+        // Run prompt 1 to advance mock to prompt 2 (auto mode still declines calls 1 & 2, asks 3 & 4).
+        yield* edgeAuto.adapter.sendTurn({
+          threadId: edgeAuto.threadId,
+          input: "prompt 1",
+          attachments: [],
+        });
+        yield* edgeAuto.waitFor((events) => opened(events).length === 1);
+        yield* edgeAuto.adapter.respondToRequest(
+          edgeAuto.threadId,
+          ApprovalRequestId.make(String(opened(edgeAuto.events)[0]!.requestId)),
+          "accept",
+        );
+        yield* edgeAuto.waitFor((events) => opened(events).length === 3);
+        yield* edgeAuto.adapter.respondToRequest(
+          edgeAuto.threadId,
+          ApprovalRequestId.make(String(opened(edgeAuto.events)[2]!.requestId)),
+          "accept",
+        );
+        yield* edgeAuto.waitFor((events) => completedTurns(events).length === 1);
+
+        yield* edgeAuto.adapter.sendTurn({
+          threadId: edgeAuto.threadId,
+          input: "prompt 2",
+          attachments: [],
+        });
+        yield* edgeAuto.waitFor((events) => completedTurns(events).length === 2);
+        const prompt2Answers = answers(yield* edgeAuto.frames()).slice(-1);
+        expect(prompt2Answers).toEqual([{ outcome: { outcome: "selected", optionId: "deny" } }]);
       }).pipe(Effect.scoped, Effect.provide(testServices)),
   );
 
