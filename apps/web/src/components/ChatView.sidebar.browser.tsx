@@ -104,6 +104,48 @@ vi.mock("../lib/gitStatusState", () => ({
   resetGitStatusStateForTests: () => undefined,
 }));
 
+function withQuietProjects(
+  snapshot: ReturnType<typeof createSnapshotForTargetUser>,
+  titles: readonly string[],
+): ReturnType<typeof createSnapshotForTargetUser> {
+  const template = snapshot.projects[0]!;
+  return {
+    ...snapshot,
+    projects: [
+      ...snapshot.projects,
+      ...titles.map((title, index) => ({
+        ...template,
+        id: `project-quiet-${index + 1}` as typeof template.id,
+        title,
+        workspaceRoot: `/repo/quiet/${title}`,
+      })),
+    ],
+  };
+}
+
+/** Moves every timestamp on the snapshot's threads a month back. */
+function agedAMonth(
+  snapshot: ReturnType<typeof createSnapshotForTargetUser>,
+): ReturnType<typeof createSnapshotForTargetUser> {
+  const shift = (iso: string) => new Date(Date.parse(iso) - 30 * 24 * 60 * 60 * 1000).toISOString();
+  return {
+    ...snapshot,
+    threads: snapshot.threads.map((thread) => ({
+      ...thread,
+      createdAt: shift(thread.createdAt),
+      updatedAt: shift(thread.updatedAt),
+      messages: thread.messages.map((message) => ({
+        ...message,
+        createdAt: shift(message.createdAt),
+        updatedAt: shift(message.updatedAt),
+      })),
+      session: thread.session
+        ? { ...thread.session, updatedAt: shift(thread.session.updatedAt) }
+        : null,
+    })),
+  };
+}
+
 describe("ChatView (full app): sidebar", () => {
   registerChatViewSuiteHooks();
 
@@ -2839,6 +2881,102 @@ describe("ChatView (full app): sidebar", () => {
         expect(zoomed?.textContent).toContain("half a thought");
       });
       expect(draftPath.startsWith("/draft/")).toBe(true);
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+  it("folds Home's quiet projects under one toggle that opens a grid, and a quiet project opens its own map", async () => {
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot: withQuietProjects(
+        createSnapshotForTargetUser({
+          targetMessageId: "msg-user-quiet-fold-test" as MessageId,
+          targetText: "quiet fold test",
+        }),
+        ["Ops Tools", "Old Site", "Scratch"],
+      ),
+    });
+
+    try {
+      await mounted.router.navigate({ to: "/" });
+      const toggle = await waitForElement(
+        () =>
+          document.querySelector<HTMLButtonElement>('[data-testid="workspace-map-quiet-toggle"]'),
+        "Home should fold its quiet projects under one toggle.",
+      );
+      // The project with this week's thread keeps its line, and so does the one
+      // the composer is aimed at; every other project is in the fold, closed.
+      const lineCount = document.querySelectorAll('[data-testid="workspace-map-project"]').length;
+      const quietCount = 4 - lineCount;
+      expect(lineCount).toBeGreaterThanOrEqual(1);
+      expect(
+        document.querySelector('[data-testid="workspace-map-project"][data-target]'),
+      ).not.toBeNull();
+      expect(toggle.textContent).toContain(`${quietCount} quiet project`);
+      expect(toggle.getAttribute("aria-expanded")).toBe("false");
+      expect(document.querySelector('[data-testid="workspace-map-quiet-grid"]')).toBeNull();
+
+      toggle.click();
+      const quietButtons = await vi.waitFor(() => {
+        const buttons = [
+          ...document.querySelectorAll<HTMLButtonElement>(
+            '[data-testid="workspace-map-quiet-grid"] [data-testid="workspace-map-quiet-project"]',
+          ),
+        ];
+        expect(buttons).toHaveLength(quietCount);
+        return buttons;
+      });
+      expect(toggle.getAttribute("aria-expanded")).toBe("true");
+
+      const opened = quietButtons[0]!;
+      const openedName = opened.textContent?.trim() ?? "";
+      opened.click();
+      const draftPath = await waitForURL(
+        mounted.router,
+        (path) => UUID_ROUTE_RE.test(path),
+        "A quiet project should open its own new-thread map.",
+      );
+      await vi.waitFor(() => {
+        expect(document.querySelector('[data-draft-surface="project"]')).not.toBeNull();
+        expect(document.querySelector("[data-draft-stacked] h2")?.textContent).toContain(
+          openedName,
+        );
+      });
+      expect(draftPath.startsWith("/draft/")).toBe(true);
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("opens the quiet fold on Home when no project moved this week", async () => {
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot: withQuietProjects(
+        agedAMonth(
+          createSnapshotForTargetUser({
+            targetMessageId: "msg-user-all-quiet-test" as MessageId,
+            targetText: "all quiet test",
+          }),
+        ),
+        ["Ops Tools", "Old Site"],
+      ),
+    });
+
+    try {
+      await mounted.router.navigate({ to: "/" });
+      const toggle = await waitForElement(
+        () =>
+          document.querySelector<HTMLButtonElement>('[data-testid="workspace-map-quiet-toggle"]'),
+        "Home should still offer its quiet projects.",
+      );
+      // Only the aimed-at project keeps a line; the rest show at once.
+      expect(document.querySelectorAll('[data-testid="workspace-map-project"]')).toHaveLength(1);
+      expect(toggle.getAttribute("aria-expanded")).toBe("true");
+      expect(
+        document.querySelectorAll(
+          '[data-testid="workspace-map-quiet-grid"] [data-testid="workspace-map-quiet-project"]',
+        ),
+      ).toHaveLength(2);
     } finally {
       await mounted.cleanup();
     }
