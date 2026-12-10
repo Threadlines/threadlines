@@ -361,7 +361,7 @@ const adb = (run: Runner, serial: string, args: ReadonlyArray<string>, operation
   run("adb", ["-s", serial, ...args]).pipe(Effect.flatMap(ok(operation)));
 
 // adb shell joins arguments without escaping before the device's shell parses them.
-const androidShellWord = (value: string) =>
+export const androidShellWord = (value: string) =>
   /^[\w@%+=:,./-]+$/.test(value) ? value : `'${value.replaceAll("'", "'\\''")}'`;
 
 const runAndroid = Effect.fn("DeviceActions.runAndroid")(function* (
@@ -563,6 +563,19 @@ const isColorFilter = (value: unknown): value is DeviceSettings["colorFilter"] &
   value === "green-red" ||
   value === "blue-yellow";
 
+const ANDROID_FOCUS_PATTERN = /m(?:CurrentFocus|FocusedApp)=\w+\{[^ ]+ u\d+ ([^/ ]+)\//;
+
+/** Reads the currently focused Android package name from `dumpsys window`, or null. */
+export const readAndroidForegroundApp = Effect.fn("DeviceActions.readAndroidForegroundApp")(
+  function* (run: Runner, serial: string): Effect.fn.Return<DeviceForegroundApp | null> {
+    const focus = yield* quiet(
+      adb(run, serial, ["shell", "dumpsys", "window"], "dumpsys").pipe(Effect.map((s) => s.trim())),
+    );
+    const focused = focus?.match(ANDROID_FOCUS_PATTERN);
+    return focused ? { id: focused[1]! } : null;
+  },
+);
+
 const readAndroid = Effect.fn("DeviceActions.readAndroid")(function* (run: Runner, serial: string) {
   const shell = (args: ReadonlyArray<string>) =>
     quiet(
@@ -580,7 +593,7 @@ const readAndroid = Effect.fn("DeviceActions.readAndroid")(function* (run: Runne
     { concurrency: 5 },
   );
   const scale = fontScale && fontScale !== "null" ? Number(fontScale) : Number.NaN;
-  const focused = focus?.match(/m(?:CurrentFocus|FocusedApp)=\w+\{[^ ]+ u\d+ ([^/ ]+)\//);
+  const focused = focus?.match(ANDROID_FOCUS_PATTERN);
   const settings: DeviceSettings = {
     ...(night?.includes("yes")
       ? { appearance: "dark" }

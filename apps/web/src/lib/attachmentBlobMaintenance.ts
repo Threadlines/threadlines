@@ -12,11 +12,14 @@ import {
   type ComposerAttachment,
   type ComposerThreadDraftState,
   type PersistedComposerAttachment,
+  type PersistedDrawingContextDraft,
 } from "../composerDraftStore";
+import type { DrawingContextDraft } from "./drawingContext";
 import type { PromptStashEntry } from "../promptStashStore";
 import {
   deleteAttachmentBlobs,
   draftAttachmentBlobKey,
+  drawingAttachmentBlobKey,
   putAttachmentBlob,
   readAttachmentBlob,
   stashAttachmentBlobKey,
@@ -114,6 +117,54 @@ function patchStoredDraftAttachmentsInStorage(
   }
 }
 
+function blobToDataUrl(blob: Blob): Promise<string | null> {
+  return new Promise((resolve) => {
+    const reader = new FileReader();
+    reader.addEventListener("load", () => {
+      resolve(typeof reader.result === "string" ? reader.result : null);
+    });
+    reader.addEventListener("error", () => resolve(null));
+    reader.readAsDataURL(blob);
+  });
+}
+
+function patchStoredDraftDrawingsInStorage(
+  ctx: DraftHydrationContext,
+  transform: (
+    threadKey: string,
+    drawings: ReadonlyArray<PersistedDrawingContextDraft>,
+  ) => PersistedDrawingContextDraft[] | null,
+): boolean {
+  try {
+    const raw = ctx.getRawStorageItem(ctx.storageKey);
+    if (typeof raw !== "string") return false;
+    const parsed = JSON.parse(raw) as {
+      state?: { draftsByThreadKey?: Record<string, { drawingContexts?: unknown }> };
+      version?: number;
+    };
+    const draftsByThreadKey = parsed?.state?.draftsByThreadKey;
+    if (!draftsByThreadKey || typeof draftsByThreadKey !== "object") return false;
+    let changed = false;
+    for (const [key, entry] of Object.entries(draftsByThreadKey)) {
+      if (!entry || typeof entry !== "object" || !Array.isArray(entry.drawingContexts)) continue;
+      const next = transform(key, entry.drawingContexts as PersistedDrawingContextDraft[]);
+      if (next !== null) {
+        if (next.length > 0) {
+          entry.drawingContexts = next;
+        } else {
+          delete entry.drawingContexts;
+        }
+        changed = true;
+      }
+    }
+    if (!changed) return true;
+    ctx.setRawStorageItem(ctx.storageKey, JSON.stringify(parsed));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function runHydrateDraftAttachments(
   ctx: DraftHydrationContext,
   threadKey: string,
@@ -125,7 +176,11 @@ export async function runHydrateDraftAttachments(
     ...initialDraft.hydratingAttachmentIds,
     ...(options?.retryFailed ? initialDraft.failedHydrationAttachmentIds : []),
   ];
-  if (idsToLoad.length === 0) return;
+  const drawingIdsToLoad = [
+    ...initialDraft.hydratingDrawingContextIds,
+    ...(options?.retryFailed ? initialDraft.failedHydrationDrawingContextIds : []),
+  ];
+  if (idsToLoad.length === 0 && drawingIdsToLoad.length === 0) return;
 
   const uniqueIds = [...new Set(idsToLoad)];
   const metaById = new Map(
@@ -137,8 +192,17 @@ export async function runHydrateDraftAttachments(
   const errorIds = new Set<string>();
   const processedIds = new Set<string>(uniqueIds);
 
-  await Promise.all(
-    uniqueIds.map(async (id) => {
+  const uniqueDrawingIds = [...new Set(drawingIdsToLoad)];
+  const drawingMetaById = new Map(
+    initialDraft.persistedDrawingContexts.map((drawing) => [drawing.id, drawing]),
+  );
+  const loadedDrawingsById = new Map<string, DrawingContextDraft>();
+  const notFoundDrawingIds = new Set<string>();
+  const errorDrawingIds = new Set<string>();
+  const processedDrawingIds = new Set<string>(uniqueDrawingIds);
+
+  await Promise.all([
+    ...uniqueIds.map(async (id) => {
       const meta = metaById.get(id);
       if (!meta) return;
       const result = await readAttachmentBlob(draftAttachmentBlobKey(id));
@@ -162,9 +226,46 @@ export async function runHydrateDraftAttachments(
       }
       errorIds.add(id);
     }),
-  );
+    ...uniqueDrawingIds.map(async (id) => {
+      const meta = drawingMetaById.get(id);
+      if (!meta) return;
+      const result = await readAttachmentBlob(drawingAttachmentBlobKey(id));
+      if (result.status === "ok") {
+        const imageDataUrl = await blobToDataUrl(result.blob);
+        if (imageDataUrl) {
+          loadedDrawingsById.set(id, {
+            id: meta.id,
+            threadId: meta.threadId,
+            createdAt: meta.createdAt,
+            note: meta.note,
+            url: meta.url,
+            imageDataUrl,
+            elements: meta.elements.map((el) => ({
+              ...el,
+              styleChanges: el.styleChanges.map((change) => ({ ...change })),
+              ...(el.computedStyles === undefined
+                ? {}
+                : { computedStyles: el.computedStyles.map((entry) => ({ ...entry })) }),
+              ...(el.containerPath === undefined
+                ? {}
+                : { containerPath: el.containerPath.map((step) => ({ ...step })) }),
+            })),
+          });
+          return;
+        }
+        errorDrawingIds.add(id);
+        return;
+      }
+      if (result.status === "not-found") {
+        notFoundDrawingIds.add(id);
+        return;
+      }
+      errorDrawingIds.add(id);
+    }),
+  ]);
 
   const confirmedMissingIds = new Set<string>();
+  const confirmedMissingDrawingIds = new Set<string>();
   ctx.updateDraftsInternally((draftsByThreadKey) => {
     const current = draftsByThreadKey[threadKey];
     if (!current) {
@@ -215,6 +316,47 @@ export async function runHydrateDraftAttachments(
       }
     }
 
+    const expectedDrawingIds = new Set<string>([
+      ...current.hydratingDrawingContextIds,
+      ...(options?.retryFailed ? current.failedHydrationDrawingContextIds : []),
+    ]);
+    const existingDrawingIds = new Set(current.drawingContexts.map((drawing) => drawing.id));
+    for (const id of loadedDrawingsById.keys()) {
+      if (!expectedDrawingIds.has(id) || existingDrawingIds.has(id)) {
+        loadedDrawingsById.delete(id);
+      }
+    }
+    for (const id of notFoundDrawingIds) {
+      if (expectedDrawingIds.has(id) && !existingDrawingIds.has(id)) {
+        confirmedMissingDrawingIds.add(id);
+      }
+    }
+    const confirmedErrorDrawingIds = new Set<string>();
+    for (const id of errorDrawingIds) {
+      if (expectedDrawingIds.has(id) && !existingDrawingIds.has(id)) {
+        confirmedErrorDrawingIds.add(id);
+      }
+    }
+
+    const drawingsById = new Map<string, DrawingContextDraft>();
+    for (const drawing of current.drawingContexts) drawingsById.set(drawing.id, drawing);
+    for (const [id, drawing] of loadedDrawingsById) drawingsById.set(id, drawing);
+    const orderedDrawings: DrawingContextDraft[] = [];
+    const placedDrawings = new Set<string>();
+    for (const persisted of current.persistedDrawingContexts) {
+      const item = drawingsById.get(persisted.id);
+      if (item && !placedDrawings.has(item.id)) {
+        orderedDrawings.push(item);
+        placedDrawings.add(item.id);
+      }
+    }
+    for (const drawing of current.drawingContexts) {
+      if (!placedDrawings.has(drawing.id)) {
+        orderedDrawings.push(drawing);
+        placedDrawings.add(drawing.id);
+      }
+    }
+
     const nextHydratingIds = current.hydratingAttachmentIds.filter((id) => !processedIds.has(id));
     const nextFailedIds = [
       ...new Set([
@@ -229,12 +371,32 @@ export async function runHydrateDraftAttachments(
           )
         : current.persistedAttachments;
 
+    const nextHydratingDrawingIds = current.hydratingDrawingContextIds.filter(
+      (id) => !processedDrawingIds.has(id),
+    );
+    const nextFailedDrawingIds = [
+      ...new Set([
+        ...current.failedHydrationDrawingContextIds.filter((id) => !processedDrawingIds.has(id)),
+        ...confirmedErrorDrawingIds,
+      ]),
+    ];
+    const nextPersistedDrawings =
+      confirmedMissingDrawingIds.size > 0
+        ? current.persistedDrawingContexts.filter(
+            (drawing) => !confirmedMissingDrawingIds.has(drawing.id),
+          )
+        : current.persistedDrawingContexts;
+
     const nextDraft: ComposerThreadDraftState = {
       ...current,
       attachments: orderedAttachments,
       persistedAttachments: nextPersistedAttachments,
       hydratingAttachmentIds: nextHydratingIds,
       failedHydrationAttachmentIds: nextFailedIds,
+      drawingContexts: orderedDrawings,
+      persistedDrawingContexts: nextPersistedDrawings,
+      hydratingDrawingContextIds: nextHydratingDrawingIds,
+      failedHydrationDrawingContextIds: nextFailedDrawingIds,
     };
     const nextDraftsByThreadKey = { ...draftsByThreadKey };
     if (ctx.shouldRemoveDraft(nextDraft)) {
@@ -250,6 +412,13 @@ export async function runHydrateDraftAttachments(
       if (storedThreadKey !== threadKey) return null;
       const filtered = attachments.filter((attachment) => !confirmedMissingIds.has(attachment.id));
       return filtered.length === attachments.length ? null : filtered;
+    });
+  }
+  if (confirmedMissingDrawingIds.size > 0) {
+    patchStoredDraftDrawingsInStorage(ctx, (storedThreadKey, drawings) => {
+      if (storedThreadKey !== threadKey) return null;
+      const filtered = drawings.filter((drawing) => !confirmedMissingDrawingIds.has(drawing.id));
+      return filtered.length === drawings.length ? null : filtered;
     });
   }
 }
@@ -482,11 +651,21 @@ function collectLiveComposerDraftBlobKeys(): ReadonlySet<string> | null {
     for (const draft of Object.values(draftsByThreadKey as Record<string, unknown>)) {
       if (!draft || typeof draft !== "object") continue;
       const attachments = (draft as { attachments?: unknown }).attachments;
-      if (!Array.isArray(attachments)) continue;
-      for (const entry of attachments) {
-        const id = entry && typeof entry === "object" ? (entry as { id?: unknown }).id : null;
-        if (typeof id === "string" && id.length > 0) {
-          keys.add(draftAttachmentBlobKey(id));
+      if (Array.isArray(attachments)) {
+        for (const entry of attachments) {
+          const id = entry && typeof entry === "object" ? (entry as { id?: unknown }).id : null;
+          if (typeof id === "string" && id.length > 0) {
+            keys.add(draftAttachmentBlobKey(id));
+          }
+        }
+      }
+      const drawings = (draft as { drawingContexts?: unknown }).drawingContexts;
+      if (Array.isArray(drawings)) {
+        for (const entry of drawings) {
+          const id = entry && typeof entry === "object" ? (entry as { id?: unknown }).id : null;
+          if (typeof id === "string" && id.length > 0) {
+            keys.add(drawingAttachmentBlobKey(id));
+          }
         }
       }
     }

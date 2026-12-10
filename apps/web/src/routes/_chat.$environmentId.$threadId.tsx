@@ -1329,6 +1329,7 @@ function ChatThreadRouteView() {
               threadId={threadRef.threadId}
               threadKey={currentThreadKey}
               visible={deviceOpen}
+              onComposerHandoff={() => setComposerFocusRequest((request) => request + 1)}
             />
           </Suspense>
         </div>
@@ -1432,6 +1433,7 @@ function ChatThreadRouteView() {
           threadId={threadRef.threadId}
           threadKey={currentThreadKey}
           onOpenInPanel={openFloatingDeviceInPanel}
+          onComposerHandoff={() => setComposerFocusRequest((request) => request + 1)}
         />
       </Suspense>
     ) : null;

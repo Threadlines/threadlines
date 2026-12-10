@@ -24,6 +24,7 @@ import {
   type UserInputChatReply,
   type UserInputUnanswered,
   USER_INPUT_CHAT_REPLY_MAX_CHARS,
+  PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
   ProviderInstanceId,
   type ServerProvider,
   type ResolvedKeybindingsConfig,
@@ -6015,7 +6016,9 @@ export default function ChatView(props: ChatViewProps) {
     const needsPreSendHydration =
       hasPendingStashRestore(sendTargetKey) ||
       (preSendDraft?.hydratingAttachmentIds.length ?? 0) > 0 ||
-      (preSendDraft?.failedHydrationAttachmentIds.length ?? 0) > 0;
+      (preSendDraft?.failedHydrationAttachmentIds.length ?? 0) > 0 ||
+      (preSendDraft?.hydratingDrawingContextIds.length ?? 0) > 0 ||
+      (preSendDraft?.failedHydrationDrawingContextIds.length ?? 0) > 0;
     if (needsPreSendHydration) {
       // Hold the send guard across the wait so a rapid second Enter press
       // cannot start a duplicate send while IndexedDB blobs finish loading.
@@ -6032,7 +6035,11 @@ export default function ChatView(props: ChatViewProps) {
     }
 
     const hydratedDraft = useComposerDraftStore.getState().getComposerDraft(composerDraftTarget);
-    if (hydratedDraft && hydratedDraft.failedHydrationAttachmentIds.length > 0) {
+    if (
+      hydratedDraft &&
+      (hydratedDraft.failedHydrationAttachmentIds.length > 0 ||
+        hydratedDraft.failedHydrationDrawingContextIds.length > 0)
+    ) {
       toastManager.add(
         stackedThreadToast({
           type: "error",
@@ -6063,18 +6070,33 @@ export default function ChatView(props: ChatViewProps) {
     const composerPickedElementContexts = needsPreSendHydration
       ? (hydratedDraft?.pickedElementContexts ?? sendCtx.pickedElementContexts)
       : sendCtx.pickedElementContexts;
-    const composerDrawingContexts = sendCtx.drawingContexts;
+    const composerDrawingContexts = needsPreSendHydration
+      ? (hydratedDraft?.drawingContexts ?? sendCtx.drawingContexts)
+      : sendCtx.drawingContexts;
     const ctxSelectedModel = sendCtx.selectedModel;
     const ctxSelectedModelSelection = sendCtx.selectedModelSelection;
     const composerSkillReferences = sendCtx.skillReferences;
     if (
-      composerAttachments.some((attachment) => attachment.type === "image") &&
+      (composerAttachments.some((attachment) => attachment.type === "image") ||
+        composerDrawingContexts.length > 0) &&
       !sendCtx.selectedModelSupportsImages
     ) {
       toastManager.add(
         stackedThreadToast({
           type: "error",
           title: "Selected model doesn't accept images",
+        }),
+      );
+      return;
+    }
+    if (
+      composerAttachments.length + composerDrawingContexts.length >
+      PROVIDER_SEND_TURN_MAX_ATTACHMENTS
+    ) {
+      toastManager.add(
+        stackedThreadToast({
+          type: "error",
+          title: `You can attach up to ${PROVIDER_SEND_TURN_MAX_ATTACHMENTS} items per message.`,
         }),
       );
       return;
@@ -6615,13 +6637,20 @@ export default function ChatView(props: ChatViewProps) {
     // it lives behind the chip -- but it still has to reach the model as an
     // image, because the marks are the half of the message a sentence cannot
     // carry.
-    const drawingAttachments = composerDrawingContextsSnapshot.map((context, index) => ({
-      type: "image" as const,
-      name: `drawing-${index + 1}.png`,
-      mimeType: "image/png",
-      sizeBytes: Math.round((context.imageDataUrl.length * 3) / 4),
-      dataUrl: context.imageDataUrl,
-    }));
+    const drawingAttachments = composerDrawingContextsSnapshot.map((context, index) => {
+      const comma = context.imageDataUrl.indexOf(",");
+      const header = comma >= 0 ? context.imageDataUrl.slice(0, comma) : "";
+      const payload = comma >= 0 ? context.imageDataUrl.slice(comma + 1) : context.imageDataUrl;
+      const mimeType = /^data:(image\/jpeg);base64$/i.test(header) ? "image/jpeg" : "image/png";
+      const padding = payload.endsWith("==") ? 2 : payload.endsWith("=") ? 1 : 0;
+      return {
+        type: "image" as const,
+        name: `drawing-${index + 1}.${mimeType === "image/jpeg" ? "jpg" : "png"}`,
+        mimeType,
+        sizeBytes: Math.max(0, Math.floor((payload.length * 3) / 4) - padding),
+        dataUrl: context.imageDataUrl,
+      };
+    });
     const turnAttachmentsPromise = Promise.all(
       composerAttachmentsSnapshot.map(async (attachment) => ({
         type: attachment.type,

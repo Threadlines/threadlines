@@ -30,21 +30,40 @@ import {
 import { isLoopbackAddress, requestRemoteAddress } from "../auth/utils.ts";
 import { DeviceService } from "../device/DeviceService.ts";
 import { makeDailyAnalyticsCounter } from "../telemetry/DailyCounter.ts";
-import { deviceClose, deviceList, deviceOpen, deviceScreenshot } from "./deviceToolHandlers.ts";
+import {
+  deviceAction,
+  deviceClose,
+  deviceElements,
+  deviceInfo,
+  deviceList,
+  deviceLogs,
+  deviceOpen,
+  deviceScreenshot,
+} from "./deviceToolHandlers.ts";
 import { makeOutsideToolLimits } from "./outsideToolLimit.ts";
 import {
+  DEVICE_ACTION_TOOL_NAME,
   DEVICE_CLOSE_TOOL_NAME,
+  DEVICE_ELEMENTS_TOOL_NAME,
+  DEVICE_INFO_TOOL_NAME,
   DEVICE_LIST_TOOL_NAME,
+  DEVICE_LOGS_TOOL_NAME,
   DEVICE_OPEN_TOOL_NAME,
   DEVICE_SCREENSHOT_TOOL_NAME,
   DEVICE_TOOLS,
   DeviceToolListInput,
 } from "./deviceTools.ts";
 import {
+  DeviceToolActionInput,
   DeviceToolCloseInput,
+  DeviceToolElementsInput,
+  type DeviceToolElementsResult,
+  type DeviceToolLogsResult,
+  DeviceToolLogsInput,
   DeviceToolOpenInput,
   DeviceToolTargetInput,
 } from "@threadlines/contracts";
+import { formatDeviceAxTreeText } from "@threadlines/shared/deviceAccessibility";
 import {
   MCP_DEVICE_ACTIVITY_ROUTE_PATH,
   MCP_DEVICE_ROUTE_PATH,
@@ -147,6 +166,43 @@ const screenshotResult = (shot: {
     ],
   });
 
+const formatElementsText = (result: DeviceToolElementsResult): string =>
+  formatDeviceAxTreeText(
+    {
+      screenWidth: result.screenWidth,
+      screenHeight: result.screenHeight,
+      nodes: result.nodes,
+      totalCount: result.totalCount,
+      truncated: result.truncated,
+    },
+    {
+      deviceName: result.device.name,
+      platform: result.device.platform,
+      version: result.device.version,
+      appId: result.foregroundApp?.id ?? null,
+    },
+  );
+
+const formatLogsText = (result: DeviceToolLogsResult): string => {
+  const headerParts = [
+    `${result.device.name} (${result.device.version})`,
+    `source=${result.source}`,
+    result.foregroundApp ? `foreground=${result.foregroundApp.id}` : null,
+    `${result.entries.length} entries${result.truncated ? " (truncated)" : ""}`,
+  ].filter(Boolean);
+  const lines = [headerParts.join(" · ")];
+  if (result.filterNote) lines.push(result.filterNote);
+  if (result.entries.length > 0) lines.push("");
+  for (const entry of result.entries) {
+    const scope = [entry.process, entry.tag].filter(Boolean).join("/");
+    const pid = entry.pid !== undefined ? `[${entry.pid}]` : "";
+    lines.push(
+      `${entry.timestamp} ${entry.level.toUpperCase().padEnd(5)} ${scope}${pid}: ${entry.message}`,
+    );
+  }
+  return lines.join("\n");
+};
+
 const registerDeviceTools = Effect.fn("McpDeviceServer.registerDeviceTools")(function* () {
   const server = yield* McpServer.McpServer;
   const devices = yield* DeviceService;
@@ -154,6 +210,9 @@ const registerDeviceTools = Effect.fn("McpDeviceServer.registerDeviceTools")(fun
   const decodeOpen = Schema.decodeUnknownEffect(DeviceToolOpenInput);
   const decodeTarget = Schema.decodeUnknownEffect(DeviceToolTargetInput);
   const decodeClose = Schema.decodeUnknownEffect(DeviceToolCloseInput);
+  const decodeElements = Schema.decodeUnknownEffect(DeviceToolElementsInput);
+  const decodeLogs = Schema.decodeUnknownEffect(DeviceToolLogsInput);
+  const decodeAction = Schema.decodeUnknownEffect(DeviceToolActionInput);
 
   // The caller comes off the request's own fiber: a hand-registered handler
   // does not run under the router middleware that provides it.
@@ -219,6 +278,54 @@ const registerDeviceTools = Effect.fn("McpDeviceServer.registerDeviceTools")(fun
             ),
         }),
       ),
+    [DEVICE_INFO_TOOL_NAME]: (caller, payload) =>
+      decodeTarget(payload ?? {}).pipe(
+        Effect.matchEffect({
+          onFailure: (error) => Effect.succeed(badArguments(error)),
+          onSuccess: (input) =>
+            deviceInfo(caller, input).pipe(
+              Effect.map((result) =>
+                textResult(JSON.stringify(result, null, 2), false, { ...result }),
+              ),
+              Effect.catchCause(failureResult),
+            ),
+        }),
+      ),
+    [DEVICE_ELEMENTS_TOOL_NAME]: (caller, payload) =>
+      decodeElements(payload ?? {}).pipe(
+        Effect.matchEffect({
+          onFailure: (error) => Effect.succeed(badArguments(error)),
+          onSuccess: (input) =>
+            deviceElements(caller, input).pipe(
+              Effect.map((result) => textResult(formatElementsText(result), false, { ...result })),
+              Effect.catchCause(failureResult),
+            ),
+        }),
+      ),
+    [DEVICE_LOGS_TOOL_NAME]: (caller, payload) =>
+      decodeLogs(payload ?? {}).pipe(
+        Effect.matchEffect({
+          onFailure: (error) => Effect.succeed(badArguments(error)),
+          onSuccess: (input) =>
+            deviceLogs(caller, input).pipe(
+              Effect.map((result) => textResult(formatLogsText(result), false, { ...result })),
+              Effect.catchCause(failureResult),
+            ),
+        }),
+      ),
+    [DEVICE_ACTION_TOOL_NAME]: (caller, payload) =>
+      decodeAction(payload ?? {}).pipe(
+        Effect.matchEffect({
+          onFailure: (error) => Effect.succeed(badArguments(error)),
+          onSuccess: (input) =>
+            deviceAction(caller, input).pipe(
+              Effect.map((result) =>
+                textResult(JSON.stringify(result, null, 2), false, { ...result }),
+              ),
+              Effect.catchCause(failureResult),
+            ),
+        }),
+      ),
   };
 
   const toolCallCounter = yield* makeDailyAnalyticsCounter<{
@@ -253,7 +360,7 @@ const registerDeviceTools = Effect.fn("McpDeviceServer.registerDeviceTools")(fun
 });
 
 export const DEVICE_MCP_SERVER_INSTRUCTIONS =
-  "Manage iOS Simulators and Android Emulators in Threadlines' Device tab (list, open, screenshot, close).";
+  "Manage and inspect iOS Simulators and Android Emulators in Threadlines' Device tab (list, open, screenshot, info, elements, logs, actions, close).";
 
 const MAX_ACTIVITY_BODY_BYTES = 4096;
 

@@ -19,15 +19,11 @@ function clockTime(timestamp: string): string {
 }
 
 /**
- * An iOS Simulator's recent events from serve-sim, newest first. Follows the
+ * An iOS Simulator's recent events from serve-sim, oldest first. Follows the
  * log while mounted (the Tools drawer is open) and cancels the read when it
- * unmounts. Mount it keyed by device.
+ * unmounts. Mount the caller keyed by device.
  */
-export function DeviceEventLog(props: {
-  readonly transport: DeviceHubTransport;
-  readonly deviceId: string;
-}) {
-  const { transport, deviceId } = props;
+export function useDeviceEventLog(transport: DeviceHubTransport, deviceId: string) {
   const [entries, setEntries] = useState<ReadonlyArray<DeviceEventLogEntry> | null>(null);
   const [failed, setFailed] = useState(false);
   useEffect(
@@ -41,7 +37,15 @@ export function DeviceEventLog(props: {
       ),
     [deviceId, transport],
   );
+  return { entries, failed };
+}
 
+/** The events read by `useDeviceEventLog`, newest first. */
+export function DeviceEventLog(props: {
+  readonly entries: ReadonlyArray<DeviceEventLogEntry> | null;
+  readonly failed: boolean;
+}) {
+  const { entries, failed } = props;
   if (entries === null) {
     return (
       <p className="text-xs text-muted-foreground">

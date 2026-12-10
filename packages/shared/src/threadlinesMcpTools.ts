@@ -75,7 +75,16 @@ export const THREADLINES_MCP_TOOL_INVENTORY = {
     "tool_call",
   ],
   threadlines_commands: ["ask_user_to_run"],
-  threadlines_device: ["device_list", "device_open", "device_screenshot", "device_close"],
+  threadlines_device: [
+    "device_list",
+    "device_open",
+    "device_screenshot",
+    "device_close",
+    "device_info",
+    "device_elements",
+    "device_logs",
+    "device_action",
+  ],
   threadlines_computer: [
     "computer_apps",
     "computer_snapshot",

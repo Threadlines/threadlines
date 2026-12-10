@@ -110,6 +110,28 @@ describe("extractTrailingDrawingContexts", () => {
     });
   });
 
+  it("uses device wording and parses round-trip for device:// drawings", () => {
+    const prompt = appendDrawingContextsToPrompt("align this button", [
+      drawing({
+        url: "device://android/emulator-5554/com.example.app",
+        note: "shift right",
+        elements: [element("Button", "Sign in", "android:com.example.app:id/sign_in")],
+      }),
+    ]);
+
+    expect(prompt).toContain("screenshot of this device with the user's drawing on top");
+    expect(extractTrailingDrawingContexts(prompt)).toEqual({
+      promptText: "align this button",
+      contexts: [
+        {
+          note: "shift right",
+          url: "device://android/emulator-5554/com.example.app",
+          circled: ['Button "Sign in" (android:com.example.app:id/sign_in)'],
+        },
+      ],
+    });
+  });
+
   it("leaves a prompt without blocks untouched", () => {
     expect(extractTrailingDrawingContexts("plain question")).toEqual({
       promptText: "plain question",

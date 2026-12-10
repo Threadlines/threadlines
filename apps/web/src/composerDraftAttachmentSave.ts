@@ -9,13 +9,16 @@ import {
   type ComposerThreadTarget,
   ensureDraftAttachmentsHydrated,
   type PersistedComposerAttachment,
+  type PersistedDrawingContextDraft,
   useComposerDraftStore,
 } from "./composerDraftStore";
 import {
   deleteAttachmentBlobs,
   draftAttachmentBlobKey,
+  drawingAttachmentBlobKey,
   putAttachmentBlob,
 } from "./lib/attachmentBlobStore";
+import type { DrawingContextDraft } from "./lib/drawingContext";
 
 /**
  * Writes the draft's attachments to IndexedDB and syncs their metadata to
@@ -242,4 +245,213 @@ function cleanupUnreferencedWrittenBlobs(
   if (droppedKeys.length > 0) {
     void deleteAttachmentBlobs(droppedKeys);
   }
+}
+
+const inFlightDrawingsByTarget = new Map<
+  string,
+  { readonly signature: string; readonly promise: Promise<"saved" | "stale"> }
+>();
+
+function drawingListSignature(drawings: ReadonlyArray<DrawingContextDraft>): string {
+  return drawings
+    .map((drawing) => `${drawing.id}\u0001${drawing.note ?? ""}\u0001${drawing.elements.length}`)
+    .join("\u0000");
+}
+
+function dataUrlToBlob(dataUrl: string): Blob | null {
+  const comma = dataUrl.indexOf(",");
+  if (comma < 0) return null;
+  const header = dataUrl.slice(0, comma);
+  const payload = dataUrl.slice(comma + 1);
+  if (!payload) return null;
+  const mimeMatch = /^data:([^;,]+);base64$/i.exec(header);
+  if (!mimeMatch) return null;
+  try {
+    const binary = atob(payload);
+    const bytes = new Uint8Array(binary.length);
+    for (let index = 0; index < binary.length; index += 1) {
+      bytes[index] = binary.charCodeAt(index);
+    }
+    const mimeType = mimeMatch[1];
+    return new Blob([bytes], mimeType ? { type: mimeType } : undefined);
+  } catch {
+    return null;
+  }
+}
+
+function toPersistedDrawing(context: DrawingContextDraft): PersistedDrawingContextDraft {
+  return {
+    id: context.id,
+    threadId: context.threadId,
+    createdAt: context.createdAt,
+    note: context.note,
+    url: context.url,
+    elements: context.elements.map((element) => ({
+      ...element,
+      styleChanges: element.styleChanges.map((change) => ({ ...change })),
+      ...(element.computedStyles === undefined
+        ? {}
+        : { computedStyles: element.computedStyles.map((entry) => ({ ...entry })) }),
+      ...(element.containerPath === undefined
+        ? {}
+        : { containerPath: element.containerPath.map((step) => ({ ...step })) }),
+    })),
+  };
+}
+
+function persistedDrawingsEqual(
+  left: ReadonlyArray<PersistedDrawingContextDraft>,
+  right: ReadonlyArray<PersistedDrawingContextDraft>,
+): boolean {
+  if (left.length !== right.length) return false;
+  for (let index = 0; index < left.length; index += 1) {
+    const a = left[index]!;
+    const b = right[index]!;
+    if (
+      a.id !== b.id ||
+      a.note !== b.note ||
+      a.url !== b.url ||
+      a.elements.length !== b.elements.length
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function cleanupUnreferencedWrittenDrawingBlobs(
+  target: ComposerThreadTarget,
+  newlyWrittenBlobIds: ReadonlyArray<string>,
+): void {
+  if (newlyWrittenBlobIds.length === 0) return;
+  const now = useComposerDraftStore.getState().getComposerDraft(target);
+  const liveIds = new Set<string>([
+    ...(now?.drawingContexts.map((drawing) => drawing.id) ?? []),
+    ...(now?.persistedDrawingContexts.map((drawing) => drawing.id) ?? []),
+  ]);
+  const droppedKeys = newlyWrittenBlobIds
+    .filter((id) => !liveIds.has(id))
+    .map(drawingAttachmentBlobKey);
+  if (droppedKeys.length > 0) {
+    void deleteAttachmentBlobs(droppedKeys);
+  }
+}
+
+/**
+ * Writes a draft's drawing PNGs to IndexedDB (`drawing:<id>`) and syncs their
+ * lightweight metadata to localStorage so drawings survive reload.
+ */
+export async function saveComposerDraftDrawings(
+  target: ComposerThreadTarget,
+  options: { readonly drawings?: ReadonlyArray<DrawingContextDraft> } = {},
+): Promise<"saved" | "stale"> {
+  const preCheckDraft = useComposerDraftStore.getState().getComposerDraft(target);
+  if (preCheckDraft && preCheckDraft.hydratingDrawingContextIds.length > 0) {
+    await ensureDraftAttachmentsHydrated(target);
+  }
+
+  const key = targetKey(target);
+  const store = useComposerDraftStore.getState();
+  const draft = store.getComposerDraft(target);
+  const currentDrawings = draft?.drawingContexts ?? [];
+  if (
+    options.drawings !== undefined &&
+    drawingListSignature(options.drawings) !== drawingListSignature(currentDrawings)
+  ) {
+    return "stale";
+  }
+  if (draft && draft.hydratingDrawingContextIds.length > 0) {
+    return "stale";
+  }
+
+  if (!draft || currentDrawings.length === 0) {
+    inFlightDrawingsByTarget.delete(key);
+    store.clearPersistedDrawingContexts(target);
+    return "saved";
+  }
+
+  const signature = drawingListSignature(currentDrawings);
+  const existing = inFlightDrawingsByTarget.get(key);
+  if (existing && existing.signature === signature) {
+    return existing.promise;
+  }
+
+  const entry: { readonly signature: string; promise: Promise<"saved" | "stale"> } = {
+    signature,
+    promise: Promise.resolve("stale"),
+  };
+
+  const run = async (): Promise<"saved" | "stale"> => {
+    const unsaved = new Set(draft.nonPersistedDrawingContextIds);
+    const savedIds = new Set(
+      draft.persistedDrawingContexts
+        .filter((drawing) => !unsaved.has(drawing.id))
+        .map((drawing) => drawing.id),
+    );
+    const failedHydrationIds = new Set(draft.failedHydrationDrawingContextIds);
+    const staged: PersistedDrawingContextDraft[] = [];
+    const newlyWrittenBlobIds: string[] = [];
+
+    for (const persisted of draft.persistedDrawingContexts) {
+      if (failedHydrationIds.has(persisted.id)) {
+        staged.push(persisted);
+      }
+    }
+
+    for (const drawing of currentDrawings) {
+      if (savedIds.has(drawing.id)) {
+        staged.push(toPersistedDrawing(drawing));
+        continue;
+      }
+      const blob = dataUrlToBlob(drawing.imageDataUrl);
+      if (!blob) continue;
+      const written = await putAttachmentBlob(drawingAttachmentBlobKey(drawing.id), blob);
+      if (written) {
+        newlyWrittenBlobIds.push(drawing.id);
+        staged.push(toPersistedDrawing(drawing));
+      }
+    }
+
+    if (inFlightDrawingsByTarget.get(key) !== entry) {
+      cleanupUnreferencedWrittenDrawingBlobs(target, newlyWrittenBlobIds);
+      return "stale";
+    }
+    const now = useComposerDraftStore.getState().getComposerDraft(target);
+    if (!now || drawingListSignature(now.drawingContexts) !== signature) {
+      cleanupUnreferencedWrittenDrawingBlobs(target, newlyWrittenBlobIds);
+      return "stale";
+    }
+
+    const stagedIdSet = new Set(staged.map((drawing) => drawing.id));
+    const expectedUnsavedIds = now.drawingContexts
+      .map((drawing) => drawing.id)
+      .filter((id) => !stagedIdSet.has(id));
+    if (
+      newlyWrittenBlobIds.length === 0 &&
+      persistedDrawingsEqual(now.persistedDrawingContexts, staged) &&
+      stringListsEqual(now.nonPersistedDrawingContextIds, expectedUnsavedIds)
+    ) {
+      return "saved";
+    }
+
+    await useComposerDraftStore.getState().syncPersistedDrawingContexts(target, staged);
+
+    if (newlyWrittenBlobIds.length > 0) {
+      const after = useComposerDraftStore.getState().getComposerDraft(target);
+      const afterUnsaved = new Set(after?.nonPersistedDrawingContextIds ?? []);
+      const orphanedKeys = newlyWrittenBlobIds
+        .filter((id) => afterUnsaved.has(id))
+        .map(drawingAttachmentBlobKey);
+      if (orphanedKeys.length > 0) {
+        void deleteAttachmentBlobs(orphanedKeys);
+      }
+    }
+    return "saved";
+  };
+
+  inFlightDrawingsByTarget.set(key, entry);
+  entry.promise = run().finally(() => {
+    if (inFlightDrawingsByTarget.get(key) === entry) inFlightDrawingsByTarget.delete(key);
+  });
+  return entry.promise;
 }

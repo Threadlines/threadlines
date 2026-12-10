@@ -29,6 +29,8 @@ import {
   type DeviceError,
   DeviceHostUnavailableError,
   type DeviceId,
+  type DeviceLogsInput,
+  type DeviceLogsResult,
   DeviceNotFoundError,
   DeviceOperationError,
   type DeviceOpenInput,
@@ -38,8 +40,12 @@ import {
   DeviceSession,
   type DeviceShutdownInput,
   type DeviceSummary,
+  type DeviceToolElementsResult,
+  type DeviceToolInfoResult,
+  type DeviceToolLogsResult,
   type ThreadId,
 } from "@threadlines/contracts";
+import { filterDeviceAxSnapshot } from "@threadlines/shared/deviceAccessibility";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -75,7 +81,8 @@ import {
   agentDeviceSession,
   writeAgentDeviceConfig,
 } from "./AgentDeviceTarget.ts";
-import { readDeviceDetail, runDeviceAction } from "./DeviceActions.ts";
+import { readAndroidForegroundApp, readDeviceDetail, runDeviceAction } from "./DeviceActions.ts";
+import { readDeviceLogs } from "./DeviceLogs.ts";
 import * as DeviceHost from "./DeviceHost.ts";
 import { deviceStateDir } from "./DeviceToolchain.ts";
 import * as LocalDeviceHost from "./LocalDeviceHost.ts";
@@ -192,12 +199,37 @@ export interface DeviceServiceShape {
   readonly shutdown: (input: DeviceShutdownInput) => Effect.Effect<void, DeviceError>;
   readonly detail: (input: DeviceDetailInput) => Effect.Effect<DeviceDetail, DeviceError>;
   readonly action: (input: DeviceActionInput) => Effect.Effect<DeviceDetail, DeviceError>;
+  readonly logs: (input: DeviceLogsInput) => Effect.Effect<DeviceLogsResult, DeviceError>;
   readonly screenshot: (deviceId: DeviceId) => Effect.Effect<DeviceScreenshot, DeviceError>;
   /** Takes a screenshot on behalf of an agent, publishing live agent activity for the thread. */
   readonly agentScreenshot: (
     threadId: ThreadId,
     deviceId: DeviceId,
   ) => Effect.Effect<DeviceScreenshot, DeviceError>;
+  /** Reads device status/settings on behalf of an agent, publishing live agent activity. */
+  readonly agentInfo: (
+    threadId: ThreadId,
+    deviceId: DeviceId,
+  ) => Effect.Effect<DeviceToolInfoResult, DeviceError>;
+  /** Reads the live accessibility tree on behalf of an agent, publishing live agent activity. */
+  readonly agentElements: (
+    threadId: ThreadId,
+    input: {
+      readonly deviceId: DeviceId;
+      readonly search?: string | undefined;
+      readonly limit?: number | undefined;
+    },
+  ) => Effect.Effect<DeviceToolElementsResult, DeviceError>;
+  /** Reads filtered device logs on behalf of an agent, publishing live agent activity. */
+  readonly agentLogs: (
+    threadId: ThreadId,
+    input: DeviceLogsInput,
+  ) => Effect.Effect<DeviceToolLogsResult, DeviceError>;
+  /** Runs a typed device control action on behalf of an agent, publishing live agent activity. */
+  readonly agentAction: (
+    threadId: ThreadId,
+    input: DeviceActionInput,
+  ) => Effect.Effect<DeviceToolInfoResult, DeviceError>;
   /**
    * Accepts a loopback activity heartbeat from a bound `agent-device` launcher.
    * Returns false when the token is unknown or agent device access is off.
@@ -1536,24 +1568,40 @@ process.exitCode = result.error ? 1 : (result.status ?? 1);`,
       return { ready, device };
     });
 
+    const readDetailFor = Effect.fn("DeviceService.readDetailFor")(function* (
+      ready: DeviceHost.DeviceHostReady,
+      device: DeviceSummary,
+    ) {
+      const read = yield* readDeviceDetail(ready, device.platform, device.id);
+      const foregroundApp =
+        read.foregroundApp ??
+        (ready.devices.foregroundApp ? yield* ready.devices.foregroundApp(device) : null);
+      return {
+        deviceId: device.id,
+        settings: read.settings,
+        foregroundApp,
+        readAt: DateTime.formatIso(yield* DateTime.now),
+      } satisfies DeviceDetail;
+    });
+
     const detail: DeviceServiceShape["detail"] = (input) =>
       Effect.gen(function* () {
         const { ready, device } = yield* resolveDevice(input.deviceId);
-        const read = yield* readDeviceDetail(ready, device.platform, device.id);
-        return {
-          deviceId: device.id,
-          settings: read.settings,
-          foregroundApp: read.foregroundApp,
-          readAt: DateTime.formatIso(yield* DateTime.now),
-        };
+        return yield* readDetailFor(ready, device);
       }).pipe(Effect.withSpan("DeviceService.detail"));
 
     const action: DeviceServiceShape["action"] = (input) =>
       Effect.gen(function* () {
         const { ready, device } = yield* resolveDevice(input.deviceId);
         yield* runDeviceAction(ready, device.platform, input);
-        return yield* detail({ deviceId: device.id });
+        return yield* readDetailFor(ready, device);
       }).pipe(Effect.withSpan("DeviceService.action"));
+
+    const logs: DeviceServiceShape["logs"] = (input) =>
+      Effect.gen(function* () {
+        const { ready, device } = yield* resolveDevice(input.deviceId);
+        return yield* readDeviceLogs(ready, device, input);
+      }).pipe(Effect.withSpan("DeviceService.logs"));
 
     const screenshot: DeviceServiceShape["screenshot"] = (deviceId) =>
       Effect.gen(function* () {
@@ -1572,6 +1620,130 @@ process.exitCode = result.error ? 1 : (result.status ?? 1);`,
 
     const agentScreenshot: DeviceServiceShape["agentScreenshot"] = (threadId, deviceId) =>
       withAgentActivity(threadId, deviceId, "taking screenshot", screenshot(deviceId));
+
+    const agentInfo: DeviceServiceShape["agentInfo"] = (threadId, deviceId) =>
+      withAgentActivity(
+        threadId,
+        deviceId,
+        "checking device",
+        Effect.gen(function* () {
+          const { ready, device } = yield* resolveDevice(deviceId);
+          const read = yield* readDetailFor(ready, device);
+          return {
+            device,
+            settings: read.settings,
+            foregroundApp: read.foregroundApp,
+            readAt: read.readAt,
+          } satisfies DeviceToolInfoResult;
+        }).pipe(Effect.withSpan("DeviceService.agentInfo")),
+      );
+
+    const agentElements: DeviceServiceShape["agentElements"] = (threadId, input) =>
+      withAgentActivity(
+        threadId,
+        input.deviceId,
+        "reading screen",
+        Effect.gen(function* () {
+          const { ready, device } = yield* resolveDevice(input.deviceId);
+          if (!ready.devices.accessibility) {
+            return yield* new DeviceOperationError({
+              operation: "accessibility",
+              reason: "hub_rejected",
+              detail: "Accessibility tree lookup is not supported by this device host.",
+            });
+          }
+          const [rawSnapshot, foregroundApp] = yield* Effect.all(
+            [
+              ready.devices.accessibility(
+                device,
+                input.search?.trim() ? { limit: 10_000 } : undefined,
+              ),
+              device.platform === "ios"
+                ? ready.devices.foregroundApp
+                  ? ready.devices.foregroundApp(device)
+                  : Effect.succeed(null)
+                : readAndroidForegroundApp(ready.run, device.id),
+            ],
+            { concurrency: 2 },
+          );
+          const filtered = filterDeviceAxSnapshot(rawSnapshot, {
+            search: input.search,
+            limit: input.limit ?? 200,
+          });
+          return {
+            device,
+            foregroundApp,
+            screenWidth: filtered.screenWidth,
+            screenHeight: filtered.screenHeight,
+            nodes: [...filtered.nodes],
+            totalCount: filtered.totalCount,
+            truncated: filtered.truncated,
+            readAt: DateTime.formatIso(yield* DateTime.now),
+          } satisfies DeviceToolElementsResult;
+        }).pipe(Effect.withSpan("DeviceService.agentElements")),
+      );
+
+    const agentLogs: DeviceServiceShape["agentLogs"] = (threadId, input) =>
+      withAgentActivity(
+        threadId,
+        input.deviceId,
+        "reading logs",
+        Effect.gen(function* () {
+          const { ready, device } = yield* resolveDevice(input.deviceId);
+          const result = yield* readDeviceLogs(ready, device, input);
+          return {
+            device,
+            foregroundApp: result.foregroundApp,
+            entries: [...result.entries],
+            truncated: result.truncated,
+            source: result.source,
+            ...(result.filterNote !== undefined ? { filterNote: result.filterNote } : {}),
+            readAt: result.readAt,
+          } satisfies DeviceToolLogsResult;
+        }).pipe(Effect.withSpan("DeviceService.agentLogs")),
+      );
+
+    const actionActivityLabel = (type: DeviceActionInput["type"]): string => {
+      switch (type) {
+        case "launchApp":
+          return "opening app";
+        case "terminateApp":
+          return "closing app";
+        case "openUrl":
+          return "opening URL";
+        case "setOrientation":
+          return "rotating device";
+        case "setLocation":
+        case "clearLocation":
+          return "changing location";
+        case "setPermission":
+          return "changing permission";
+        case "shake":
+          return "shaking device";
+        case "sendPush":
+          return "sending push";
+        default:
+          return "changing settings";
+      }
+    };
+
+    const agentAction: DeviceServiceShape["agentAction"] = (threadId, input) =>
+      withAgentActivity(
+        threadId,
+        input.deviceId,
+        actionActivityLabel(input.type),
+        Effect.gen(function* () {
+          const { ready, device } = yield* resolveDevice(input.deviceId);
+          yield* runDeviceAction(ready, device.platform, input);
+          const read = yield* readDetailFor(ready, device);
+          return {
+            device,
+            settings: read.settings,
+            foregroundApp: read.foregroundApp,
+            readAt: read.readAt,
+          } satisfies DeviceToolInfoResult;
+        }).pipe(Effect.withSpan("DeviceService.agentAction")),
+      );
 
     const reportAgentActivity: DeviceServiceShape["reportAgentActivity"] = (token, report) =>
       Effect.gen(function* () {
@@ -2131,8 +2303,13 @@ process.exitCode = result.error ? 1 : (result.status ?? 1);`,
       shutdown,
       detail,
       action,
+      logs,
       screenshot,
       agentScreenshot,
+      agentInfo,
+      agentElements,
+      agentLogs,
+      agentAction,
       reportAgentActivity,
       bindActivityPort,
       agentOpen,

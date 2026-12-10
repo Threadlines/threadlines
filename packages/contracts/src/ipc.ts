@@ -289,6 +289,8 @@ import type {
   DeviceDetail,
   DeviceDetailInput,
   DeviceListInput,
+  DeviceLogsInput,
+  DeviceLogsResult,
   DeviceOpenInput,
   DeviceServiceState,
   DeviceSession,
@@ -2475,6 +2477,7 @@ export interface EnvironmentApi {
     shutdown: (input: DeviceShutdownInput) => Promise<void>;
     detail: (input: DeviceDetailInput) => Promise<DeviceDetail>;
     action: (input: DeviceActionInput) => Promise<DeviceDetail>;
+    logs: (input: DeviceLogsInput) => Promise<DeviceLogsResult>;
     /** The state now and after every change, followed again after a reconnect. */
     subscribeState: (listener: (state: DeviceServiceState) => void) => () => void;
     /**

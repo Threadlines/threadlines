@@ -6076,7 +6076,7 @@ const UserMessagePickedElementChip = memo(function UserMessagePickedElementChip(
   const threadId = ctx.activeThreadId;
   const { id, createdAt, context } = props.entry;
   const onReveal =
-    revealPickedElement === undefined || threadId === null
+    revealPickedElement === undefined || threadId === null || context.url.startsWith("device://")
       ? undefined
       : () => revealPickedElement({ ...context, id, threadId, createdAt });
   return <PickedElementContextChip context={context} chipId={id} onReveal={onReveal} />;
@@ -6095,11 +6095,13 @@ const UserMessagePickedElementGroupChip = memo(function UserMessagePickedElement
     return null;
   }
   const onRevealMember =
-    revealPickedElement === undefined || threadId === null
+    revealPickedElement === undefined ||
+    threadId === null ||
+    props.entries.every((entry) => entry.context.url.startsWith("device://"))
       ? undefined
       : (index: number) => {
           const entry = props.entries[index];
-          if (entry === undefined) {
+          if (entry === undefined || entry.context.url.startsWith("device://")) {
             return;
           }
           revealPickedElement({

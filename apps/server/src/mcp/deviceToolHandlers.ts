@@ -3,20 +3,29 @@
  * Ported from T3 Code's device toolkit handlers, with one host per server.
  */
 import {
+  type DeviceActionInput,
   type DeviceError,
   type DeviceId,
   type DevicePlatform,
   type DeviceServiceState,
   type DeviceSummary,
+  type DeviceToolActionInput,
   type DeviceToolCloseInput,
+  type DeviceToolElementsInput,
+  type DeviceToolElementsResult,
+  type DeviceToolInfoResult,
   type DeviceToolListResult,
+  type DeviceToolLogsInput,
+  type DeviceToolLogsResult,
   type DeviceToolOpenInput,
   type DeviceToolOpenResult,
   type DeviceToolTargetInput,
   DeviceToolUnavailableError,
+  DeviceActionInput as DeviceActionInputSchema,
   type ThreadId,
 } from "@threadlines/contracts";
 import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 
 import { DeviceService, type DeviceScreenshot } from "../device/DeviceService.ts";
 import type { McpInvocationScope } from "./McpSessionRegistry.ts";
@@ -34,7 +43,7 @@ export function agentDeviceQuickStart(device: DeviceSummary, command: string): s
     `Drive it with ${executable}. It is bound to this device and session, so it needs no --platform, --udid, --serial, --config or --session flags. Use this exact path; login shells may reset PATH.`,
     // Screenshots and input need the session `open` starts, and an iOS snapshot also needs its app.
     // device_open does not run open itself: on iOS that can start a minutes-long XCTest runner build.
-    "Every app launch, deep link, tap, text entry, alert, setting, screenshot and recording on this device goes through it. Run open <bundle-or-package-id> (apps lists them) before snapshots, CLI screenshots or input; it starts the session they need. Use device_screenshot just to look.",
+    "Every app launch, deep link, tap, text entry, alert, setting, screenshot and recording on this device goes through it. Run open <bundle-or-package-id> (apps lists them) before snapshots, CLI screenshots or input; it starts the session they need. You can also call device_screenshot, device_info, device_elements, device_logs, and device_action directly without starting an agent-device session.",
     `  ${run("open <bundle-or-package-id> --relaunch")}  # restarts the app; Expo dev clients connect to their Metro, --metro-port <port> picks it`,
     `  ${run("open <bundle-or-package-id> <deep-link-url>")}`,
     `  ${run("snapshot -i")}  # accessibility tree with @eN refs`,
@@ -46,7 +55,7 @@ export function agentDeviceQuickStart(device: DeviceSummary, command: string): s
     `  ${run("record start --scope device /tmp/run.mp4")}  # then record stop`,
     `  ${run("install <app> <path-to-.app-or-.apk>")}`,
     `Prefer snapshot refs over coordinates. Run ${executable} help <command> for flags and ${executable} help workflow for guides.`,
-    "Do not use simctl, idb, adb or ssh for those actions. They stay fine for builds, installs, code sync, Metro, port forwards, logs, test runners and what this command cannot do; come back to it for every UI action and screenshot so the user can watch.",
+    "Do not use simctl, idb, adb or ssh for those actions. They stay fine for builds, installs, code sync, Metro, port forwards, test runners and what these tools cannot do; come back to the bound tools for every UI action, inspection, and screenshot so the user can watch.",
     "Each device_open returns its own command; opening another device does not retarget this one.",
     "The command is removed when the device closes or the thread is put away. If it is missing, call device_open again.",
     device.platform === "ios"
@@ -171,7 +180,7 @@ export const deviceOpen = (caller: McpInvocationScope, input: DeviceToolOpenInpu
     } satisfies DeviceToolOpenResult;
   }).pipe(Effect.mapError(toolError));
 
-/** The session a screenshot or close means: the one named, else the last one this thread opened. */
+/** The session a target tool means: the one named, else the last one this thread opened. */
 const sessionFor = (threadId: ThreadId, deviceId: DeviceId | undefined) =>
   Effect.gen(function* () {
     const sessions = yield* (yield* DeviceService).sessionsForThread(threadId);
@@ -211,4 +220,142 @@ export const deviceClose = (caller: McpInvocationScope, input: DeviceToolCloseIn
       ...(input.shutdown === undefined ? {} : { shutdown: input.shutdown }),
     });
     return {};
+  }).pipe(Effect.mapError(toolError));
+
+export const deviceInfo = (
+  caller: McpInvocationScope,
+  input: DeviceToolTargetInput,
+): Effect.Effect<DeviceToolInfoResult, DeviceError | DeviceToolUnavailableError, DeviceService> =>
+  Effect.gen(function* () {
+    yield* requireAccess(caller);
+    const session = yield* sessionFor(caller.threadId, input.deviceId);
+    return yield* (yield* DeviceService).agentInfo(caller.threadId, session.deviceId);
+  }).pipe(Effect.mapError(toolError));
+
+export const deviceElements = (
+  caller: McpInvocationScope,
+  input: DeviceToolElementsInput,
+): Effect.Effect<
+  DeviceToolElementsResult,
+  DeviceError | DeviceToolUnavailableError,
+  DeviceService
+> =>
+  Effect.gen(function* () {
+    yield* requireAccess(caller);
+    const session = yield* sessionFor(caller.threadId, input.deviceId);
+    return yield* (yield* DeviceService).agentElements(caller.threadId, {
+      deviceId: session.deviceId,
+      ...(input.search !== undefined ? { search: input.search } : {}),
+      ...(input.limit !== undefined ? { limit: input.limit } : {}),
+    });
+  }).pipe(Effect.mapError(toolError));
+
+export const deviceLogs = (
+  caller: McpInvocationScope,
+  input: DeviceToolLogsInput,
+): Effect.Effect<DeviceToolLogsResult, DeviceError | DeviceToolUnavailableError, DeviceService> =>
+  Effect.gen(function* () {
+    yield* requireAccess(caller);
+    const session = yield* sessionFor(caller.threadId, input.deviceId);
+    return yield* (yield* DeviceService).agentLogs(caller.threadId, {
+      deviceId: session.deviceId,
+      ...(input.level !== undefined ? { level: input.level } : {}),
+      ...(input.appId !== undefined ? { appId: input.appId } : {}),
+      ...(input.foregroundOnly !== undefined ? { foregroundOnly: input.foregroundOnly } : {}),
+      ...(input.search !== undefined ? { search: input.search } : {}),
+      ...(input.limit !== undefined ? { limit: input.limit } : {}),
+      ...(input.sinceSeconds !== undefined ? { sinceSeconds: input.sinceSeconds } : {}),
+    });
+  }).pipe(Effect.mapError(toolError));
+
+const decodeDeviceAction = Schema.decodeUnknownEffect(DeviceActionInputSchema);
+
+function parsePushPayload(raw: string): string | Record<string, unknown> {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      // Plain text alert fallback.
+    }
+  }
+  return raw;
+}
+
+/** Translates flat MCP `device_action` arguments into a validated `DeviceActionInput` bound to `deviceId`. */
+export const resolveDeviceToolAction = (
+  deviceId: DeviceId,
+  input: DeviceToolActionInput,
+): Effect.Effect<DeviceActionInput, DeviceToolUnavailableError> => {
+  let candidate: Record<string, unknown>;
+  switch (input.type) {
+    case "setAppearance":
+    case "setTextSize":
+    case "setLiquidGlass":
+    case "setColorFilter":
+    case "setOrientation":
+      candidate = { deviceId, type: input.type, value: input.value };
+      break;
+    case "setToggle":
+      candidate = { deviceId, type: input.type, setting: input.setting, value: input.enabled };
+      break;
+    case "setLocation":
+      candidate = {
+        deviceId,
+        type: input.type,
+        latitude: input.latitude,
+        longitude: input.longitude,
+      };
+      break;
+    case "clearLocation":
+    case "shake":
+      candidate = { deviceId, type: input.type };
+      break;
+    case "setPermission":
+      candidate = {
+        deviceId,
+        type: input.type,
+        appId: input.appId,
+        permission: input.permission,
+        decision: input.decision,
+      };
+      break;
+    case "openUrl":
+      candidate = { deviceId, type: input.type, url: input.url };
+      break;
+    case "launchApp":
+    case "terminateApp":
+      candidate = { deviceId, type: input.type, appId: input.appId };
+      break;
+    case "sendPush":
+      candidate = {
+        deviceId,
+        type: input.type,
+        appId: input.appId,
+        payload: input.payload !== undefined ? parsePushPayload(input.payload) : undefined,
+      };
+      break;
+  }
+  return decodeDeviceAction(candidate).pipe(
+    Effect.mapError(
+      (error) =>
+        new DeviceToolUnavailableError({
+          reason: `Invalid arguments for ${input.type}: ${error.message}`,
+        }),
+    ),
+  );
+};
+
+export const deviceAction = (
+  caller: McpInvocationScope,
+  input: DeviceToolActionInput,
+): Effect.Effect<DeviceToolInfoResult, DeviceError | DeviceToolUnavailableError, DeviceService> =>
+  Effect.gen(function* () {
+    yield* requireAccess(caller);
+    const session = yield* sessionFor(caller.threadId, input.deviceId);
+    const actionInput = yield* resolveDeviceToolAction(session.deviceId, input);
+    return yield* (yield* DeviceService).agentAction(caller.threadId, actionInput);
   }).pipe(Effect.mapError(toolError));

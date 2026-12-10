@@ -5,9 +5,9 @@ import type {
   DeviceSummary,
   DeviceTextSize,
 } from "@threadlines/contracts";
-import type { DeviceHubTransport } from "@threadlines/client-runtime/device";
-import { XIcon } from "lucide-react";
-import { type ReactNode, useState } from "react";
+import type { DeviceEventLogEntry, DeviceHubTransport } from "@threadlines/client-runtime/device";
+import { CheckIcon, PaperclipIcon, XIcon } from "lucide-react";
+import { type ReactNode, useEffect, useState } from "react";
 
 import { cn } from "~/lib/utils";
 import { Button } from "../ui/button";
@@ -16,7 +16,8 @@ import { SegmentedControl, SegmentedControlItem } from "../ui/segmented-control"
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Spinner } from "../ui/spinner";
 import { Switch } from "../ui/switch";
-import { DeviceEventLog } from "./DeviceEventLog";
+import { DeviceEventLog, useDeviceEventLog } from "./DeviceEventLog";
+import { DEVICE_ATTACH_CONFIRM_MS } from "./useDeviceEvidence";
 import type { DeviceControls } from "./useDeviceControls";
 
 const TEXT_SIZES: ReadonlyArray<{ value: DeviceTextSize; label: string }> = [
@@ -85,6 +86,8 @@ export function DeviceToolsPanel(props: {
   readonly className?: string;
   /** The device's hub transport, for the iOS event log. */
   readonly transport?: DeviceHubTransport;
+  /** Sends the iOS event log to the chat; true when it got there. */
+  readonly onAttachEventLog?: (entries: ReadonlyArray<DeviceEventLogEntry>) => Promise<boolean>;
 }) {
   const { device, controls } = props;
   const { detail, pending, error, foregroundApp, disabled, act } = controls;
@@ -318,21 +321,76 @@ export function DeviceToolsPanel(props: {
         ) : null}
 
         {ios && props.transport ? (
-          <Section title="Event log">
-            <DeviceEventLog key={device.id} transport={props.transport} deviceId={device.id} />
-          </Section>
+          <EventLogSection
+            key={device.id}
+            transport={props.transport}
+            deviceId={device.id}
+            onAttach={props.onAttachEventLog}
+          />
         ) : null}
       </div>
     </div>
   );
 }
 
-function Section(props: { readonly title: string; readonly children: ReactNode }) {
+function Section(props: {
+  readonly title: string;
+  readonly action?: ReactNode;
+  readonly children: ReactNode;
+}) {
   return (
     <section className="flex flex-col gap-2 px-3 pt-3">
-      <h3 className="text-xs font-medium text-muted-foreground">{props.title}</h3>
+      {props.action ? (
+        <div className="-my-1 flex min-h-6 items-center justify-between gap-2">
+          <h3 className="text-xs font-medium text-muted-foreground">{props.title}</h3>
+          {props.action}
+        </div>
+      ) : (
+        <h3 className="text-xs font-medium text-muted-foreground">{props.title}</h3>
+      )}
       {props.children}
     </section>
+  );
+}
+
+/** The iOS event log, with one click to send what it shows to the chat. */
+function EventLogSection(props: {
+  readonly transport: DeviceHubTransport;
+  readonly deviceId: string;
+  readonly onAttach:
+    | ((entries: ReadonlyArray<DeviceEventLogEntry>) => Promise<boolean>)
+    | undefined;
+}) {
+  const { entries, failed } = useDeviceEventLog(props.transport, props.deviceId);
+  const [attached, setAttached] = useState(false);
+  useEffect(() => {
+    if (!attached) return;
+    const timer = setTimeout(() => setAttached(false), DEVICE_ATTACH_CONFIRM_MS);
+    return () => clearTimeout(timer);
+  }, [attached]);
+  const onAttach = props.onAttach;
+  return (
+    <Section
+      title="Event log"
+      action={
+        onAttach ? (
+          <Button
+            size="xs"
+            variant="ghost"
+            className="-mr-1.5"
+            disabled={!entries || entries.length === 0}
+            onClick={() => {
+              if (entries) void onAttach(entries).then(setAttached);
+            }}
+          >
+            {attached ? <CheckIcon className="text-primary-readable" /> : <PaperclipIcon />}
+            {attached ? "Attached" : "Attach"}
+          </Button>
+        ) : undefined
+      }
+    >
+      <DeviceEventLog entries={entries} failed={failed} />
+    </Section>
   );
 }
 

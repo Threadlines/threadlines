@@ -560,6 +560,7 @@ export interface WsRpcClient {
     readonly shutdown: RpcUnaryMethod<typeof WS_METHODS.deviceShutdown>;
     readonly detail: RpcUnaryMethod<typeof WS_METHODS.deviceDetail>;
     readonly action: RpcUnaryMethod<typeof WS_METHODS.deviceAction>;
+    readonly logs: RpcUnaryMethod<typeof WS_METHODS.deviceLogs>;
     readonly subscribeState: RpcStreamMethod<typeof WS_METHODS.subscribeDeviceState>;
     readonly channelOpen: RpcInputStreamMethod<typeof WS_METHODS.deviceChannelOpen>;
     readonly channelSend: RpcUnaryMethod<typeof WS_METHODS.deviceChannelSend>;
@@ -1605,6 +1606,7 @@ export function createWsRpcClient(transport: WsTransport): WsRpcClient {
       shutdown: (input) => transport.request((client) => client[WS_METHODS.deviceShutdown](input)),
       detail: (input) => transport.request((client) => client[WS_METHODS.deviceDetail](input)),
       action: (input) => transport.request((client) => client[WS_METHODS.deviceAction](input)),
+      logs: (input) => transport.request((client) => client[WS_METHODS.deviceLogs](input)),
       subscribeState: (listener, options) =>
         transport.subscribe((client) => client[WS_METHODS.subscribeDeviceState]({}), listener, {
           ...options,

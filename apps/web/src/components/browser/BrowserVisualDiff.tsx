@@ -168,7 +168,10 @@ export function BrowserVisualDiffBar({
   onAttachPair,
   onRepin,
   onClear,
+  subject = "page",
 }: {
+  /** What a re-pin captures, named in its tooltip ("page", "screen"). */
+  readonly subject?: string;
   readonly pinned: PinnedBeforeCapture;
   readonly comparing: boolean;
   readonly onCompare: () => void;
@@ -232,7 +235,7 @@ export function BrowserVisualDiffBar({
         >
           <RefreshCwIcon className="size-3" />
         </TooltipTrigger>
-        <TooltipPopup side="bottom">Re-pin current page as Before</TooltipPopup>
+        <TooltipPopup side="bottom">Re-pin current {subject} as Before</TooltipPopup>
       </Tooltip>
       <button
         type="button"
@@ -306,7 +309,7 @@ export function BrowserVisualDiffOverlay({
       data-testid="browser-visual-diff-overlay"
       className="@container/visual-diff pointer-events-auto absolute inset-0 z-20 flex flex-col bg-background text-foreground"
     >
-      <div className="flex h-9 shrink-0 items-center gap-1.5 border-b border-border bg-card px-2.5 text-xs select-none">
+      <div className="flex min-h-9 shrink-0 flex-wrap items-center gap-1.5 border-b border-border bg-card px-2.5 py-1 text-xs select-none">
         <div className="inline-flex rounded-sm border border-border bg-background p-0.5">
           <button
             type="button"

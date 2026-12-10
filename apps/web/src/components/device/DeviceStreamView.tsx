@@ -14,8 +14,11 @@ import {
   useState,
 } from "react";
 
+import { CheckIcon, PaperclipIcon, XIcon } from "lucide-react";
+
 import { cn } from "~/lib/utils";
 import { Button } from "../ui/button";
+import { Input } from "../ui/input";
 import { DeviceBodyView } from "./DeviceBody";
 import { DeviceLoadingView } from "./DeviceLoadingView";
 import { DeviceDuoControls, DeviceFoldControls } from "./DeviceSideControls";
@@ -37,6 +40,7 @@ import {
 import { deviceShape } from "./deviceShapes";
 import { useAndroidFold } from "./useAndroidFold";
 import { useDeviceAccessibility } from "./useDeviceAccessibility";
+import { DEVICE_ATTACH_CONFIRM_MS } from "./useDeviceEvidence";
 import type { DeviceStream, DeviceStreamState } from "./useDeviceStream";
 
 /** The plain frame's bezel, in px, for a device without a known outline. */
@@ -188,6 +192,10 @@ export function DeviceStreamView(props: {
   readonly axOverlay?: boolean;
   /** With the overlay: a tap shows the element's label instead of reaching the device. */
   readonly axInspect?: boolean;
+  /** Inspect mode: attaches the tapped element to the chat; true when it got there. */
+  readonly onAttachElement?: (element: DeviceAxElement, note: string) => boolean;
+  /** Inspect mode: attaches the whole screen hierarchy. */
+  readonly onAttachTree?: () => void;
 }) {
   const { stream, state, platform } = props;
   const { client } = stream;
@@ -278,6 +286,15 @@ export function DeviceStreamView(props: {
   if (prevAxShown !== axShown) {
     setPrevAxShown(axShown);
     if (!axShown && axFocus !== null) setAxFocus(null);
+  }
+  // Inspect mode lights the element under the pointer; a tap locks it for the card.
+  const [axHoverId, setAxHoverId] = useState<string | null>(null);
+  const inspecting = axShown && props.axInspect === true;
+  const [prevInspecting, setPrevInspecting] = useState(inspecting);
+  if (prevInspecting !== inspecting) {
+    setPrevInspecting(inspecting);
+    if (axHoverId !== null) setAxHoverId(null);
+    if (!inspecting && axFocus?.tapped) setAxFocus(null);
   }
   const heldKeys = useRef(new Map<string, KeyboardEvent>());
   const [screenFocused, setScreenFocused] = useState(false);
@@ -700,6 +717,10 @@ export function DeviceStreamView(props: {
       const element = axElementUnder(event);
       setAxFocus(element ? { element, tapped: false } : null);
     }
+    if (inspecting) {
+      const id = axElementUnder(event)?.id ?? null;
+      setAxHoverId((current) => (current === id ? current : id));
+    }
     if (pointer?.id !== event.pointerId) return;
     if (
       !pointer.dragging &&
@@ -763,10 +784,13 @@ export function DeviceStreamView(props: {
   const loadingRect = drawing.kind === "duo" ? drawing.fit.box : drawing.screenRect;
   const ax = axShown && drawing.screenRect ? drawing.screenRect : null;
   // A tapped label belongs to inspect mode; the element is looked up again in each fresh read.
+  // A tapped one stays as tapped when a fresh read misses it, so the card under the user holds.
   const label =
     axShown && axFocus && (!axFocus.tapped || props.axInspect)
-      ? (accessibility.elements.find((element) => element.id === axFocus.element.id) ?? null)
+      ? (accessibility.elements.find((element) => element.id === axFocus.element.id) ??
+        (axFocus.tapped ? axFocus.element : null))
       : null;
+  const inspected = inspecting && axFocus?.tapped ? label : null;
 
   const loading = !streaming ? (
     <div className="absolute z-10 overflow-hidden rounded-md" style={rectStyle(loadingRect)}>
@@ -821,6 +845,13 @@ export function DeviceStreamView(props: {
         }}
         onKeyDown={(event) => {
           if (event.target !== event.currentTarget) return;
+          // Escape lets go of the inspected element before anything reaches the device.
+          if (inspected && event.key === "Escape" && !event.shiftKey) {
+            event.preventDefault();
+            event.stopPropagation();
+            setAxFocus(null);
+            return;
+          }
           // Shift+Escape releases keyboard focus from the device screen (no keyboard trap).
           if (event.shiftKey && event.key === "Escape") {
             event.preventDefault();
@@ -981,9 +1012,10 @@ export function DeviceStreamView(props: {
           style={rectStyle(layerRect)}
           onPointerDown={begin}
           onPointerMove={move}
-          onPointerLeave={() =>
-            setAxFocus((current) => (current?.tapped && props.axInspect ? current : null))
-          }
+          onPointerLeave={() => {
+            setAxFocus((current) => (current?.tapped && props.axInspect ? current : null));
+            setAxHoverId(null);
+          }}
           onPointerUp={end}
           onPointerCancel={end}
           onLostPointerCapture={end}
@@ -1011,7 +1043,9 @@ export function DeviceStreamView(props: {
                   key={element.id}
                   className={cn(
                     "absolute border",
-                    label === element ? "border-info bg-info/20" : "border-info/70 bg-info/8",
+                    label?.id === element.id || axHoverId === element.id
+                      ? "border-info bg-info/20"
+                      : "border-info/70 bg-info/8",
                   )}
                   style={{
                     left: `${element.x * 100}%`,
@@ -1024,7 +1058,19 @@ export function DeviceStreamView(props: {
             </div>
           ) : null}
         </div>
-        {ax && label ? <AxLabel element={label} screen={ax} host={host} /> : null}
+        {ax && inspected ? (
+          <AxInspectCard
+            key={inspected.id}
+            element={inspected}
+            screen={ax}
+            host={host}
+            onAttach={props.onAttachElement}
+            onAttachTree={props.onAttachTree}
+            onDismiss={() => setAxFocus(null)}
+          />
+        ) : ax && label ? (
+          <AxLabel element={label} screen={ax} host={host} />
+        ) : null}
         {loading}
         {streaming && !state.input.connected ? (
           <p
@@ -1083,6 +1129,129 @@ function AxLabel(props: {
       <span className={element.label ? undefined : "text-muted-foreground"}>{text}</span>
       {element.role ? (
         <span className="ml-1.5 font-mono text-[10.5px] text-muted-foreground">{element.role}</span>
+      ) : null}
+    </div>
+  );
+}
+
+/** Room the inspect card takes, for placing it beside the element. */
+const INSPECT_CARD_WIDTH = 256;
+const INSPECT_CARD_HEIGHT = 132;
+
+/**
+ * The tapped element in inspect mode: what it is, a note, and attach. Sits
+ * beside the element's frame, inside the screen's panel.
+ */
+function AxInspectCard(props: {
+  readonly element: DeviceAxElement;
+  readonly screen: Rect;
+  readonly host: { readonly width: number; readonly height: number };
+  readonly onAttach: ((element: DeviceAxElement, note: string) => boolean) | undefined;
+  readonly onAttachTree: (() => void) | undefined;
+  readonly onDismiss: () => void;
+}) {
+  const { element, screen, host } = props;
+  const [note, setNote] = useState("");
+  const [attached, setAttached] = useState(false);
+  useEffect(() => {
+    if (!attached) return;
+    const timer = setTimeout(() => setAttached(false), DEVICE_ATTACH_CONFIRM_MS);
+    return () => clearTimeout(timer);
+  }, [attached]);
+
+  const top = screen.y + element.y * screen.height;
+  const bottom = top + element.height * screen.height;
+  const left = screen.x + element.x * screen.width;
+  const width = Math.max(160, Math.min(INSPECT_CARD_WIDTH, host.width - 8));
+  const below = host.height - bottom >= INSPECT_CARD_HEIGHT + 8;
+  const above = top >= INSPECT_CARD_HEIGHT + 8;
+  const y = below
+    ? bottom + 4
+    : above
+      ? top - INSPECT_CARD_HEIGHT - 4
+      : Math.max(4, host.height - INSPECT_CARD_HEIGHT - 4);
+  const x = Math.max(4, Math.min(left, host.width - width - 4));
+  const size = element.bounds
+    ? `${Math.round(element.bounds.width)}×${Math.round(element.bounds.height)}`
+    : null;
+  const detail = [element.role || null, size].filter(Boolean).join(" · ");
+
+  const attach = () => {
+    if (!props.onAttach) return;
+    if (props.onAttach(element, note)) {
+      setAttached(true);
+      setNote("");
+    }
+  };
+
+  return (
+    <div
+      role="dialog"
+      aria-label="Inspected element"
+      data-testid="device-ax-inspect"
+      className="absolute z-30 flex flex-col gap-1.5 rounded-lg bg-popover p-2 text-xs text-popover-foreground elevate-popover"
+      style={{ left: x, top: y, width }}
+    >
+      <div className="flex min-w-0 items-start gap-1">
+        <div className="min-w-0 flex-1 select-none">
+          <p
+            className={cn(
+              "truncate text-[13px] font-medium",
+              element.label ? undefined : "text-muted-foreground",
+            )}
+          >
+            {element.label || "No label"}
+          </p>
+          {detail ? (
+            <p className="truncate font-mono text-[10.5px] text-muted-foreground">{detail}</p>
+          ) : null}
+          {element.resourceId ? (
+            <p className="truncate font-mono text-[10.5px] text-muted-foreground">
+              {element.resourceId}
+            </p>
+          ) : null}
+        </div>
+        <Button
+          size="icon-xs"
+          variant="ghost"
+          aria-label="Close inspected element"
+          className="-mt-0.5 -mr-0.5"
+          onClick={props.onDismiss}
+        >
+          <XIcon />
+        </Button>
+      </div>
+      {props.onAttach ? (
+        <>
+          <Input
+            size="sm"
+            aria-label="Note about this element"
+            placeholder="Add a note (optional)"
+            value={note}
+            onChange={(event) => setNote(event.currentTarget.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+                event.preventDefault();
+                attach();
+              } else if (event.key === "Escape") {
+                event.preventDefault();
+                event.stopPropagation();
+                props.onDismiss();
+              }
+            }}
+          />
+          <div className="flex items-center justify-end gap-1">
+            {props.onAttachTree ? (
+              <Button size="xs" variant="ghost" onClick={props.onAttachTree}>
+                Attach UI tree
+              </Button>
+            ) : null}
+            <Button size="xs" onClick={attach}>
+              {attached ? <CheckIcon /> : <PaperclipIcon />}
+              {attached ? "Attached" : "Attach to chat"}
+            </Button>
+          </div>
+        </>
       ) : null}
     </div>
   );
