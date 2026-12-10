@@ -18,6 +18,7 @@
 import * as OS from "node:os";
 
 import type { DevicePlatform, DevicePlatformAvailability } from "@threadlines/contracts";
+import { ANDROID_EMULATOR_VALUE_FLAGS } from "@threadlines/shared/agentDeviceGuardrails";
 import { isCommandAvailable } from "@threadlines/shared/shell";
 import * as NetService from "@threadlines/shared/Net";
 import * as Clock from "effect/Clock";
@@ -140,6 +141,116 @@ export const parseAndroidBootInstance = (stdout: string): string | null => {
   const trimmed = stdout.trim();
   if (!/^[A-Za-z0-9-]{8,128}$/.test(trimmed)) return null;
   return `android:${trimmed}`;
+};
+
+/**
+ * Checks `ps -axo command=` output for a running Android `qemu-system-*`
+ * process matching `device` that was launched with a desktop window (not the
+ * `-headless` binary and without `-no-window` / `-qt-hide-window`).
+ */
+export const parseAndroidEmulatorWindowed = (
+  psOutput: string,
+  device: { readonly id: string; readonly name: string },
+): boolean => {
+  const expectedPort = /^emulator-(\d+)$/i.exec(device.id.trim())?.[1];
+  const trimmedName = device.name.trim();
+  const expectedAvd = trimmedName.length > 0 && trimmedName !== device.id ? trimmedName : undefined;
+  if (expectedPort === undefined && expectedAvd === undefined) return false;
+
+  let avdFallbackWindowed: boolean | undefined;
+
+  for (const rawLine of psOutput.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (line.length === 0) continue;
+    const flagStart = line.search(/\s+(?=-|@)/);
+    if (flagStart <= 0) continue;
+
+    const execPath = line.slice(0, flagStart).trim();
+    // Reject shell wrappers or tools like `grep /path/qemu-system-... -avd x`.
+    if (/\s\//.test(execPath) || (!execPath.startsWith("/") && /\s/.test(execPath))) continue;
+    const basename = (execPath.split("/").pop() ?? execPath).toLowerCase();
+    if (!/^qemu-system-[a-z0-9_-]+$/.test(basename)) continue;
+    const isHeadlessBinary = basename.endsWith("-headless");
+
+    const tokens = line
+      .slice(flagStart)
+      .trim()
+      .split(/\s+/)
+      .filter((token) => token.length > 0);
+    let hasHeadlessFlag = isHeadlessBinary;
+    let procAvd: string | undefined;
+    let procPort: string | undefined;
+
+    for (let index = 0; index < tokens.length; index += 1) {
+      const token = tokens[index]!;
+      const lower = token.toLowerCase();
+      if (lower === "-qemu" || lower === "--qemu") break;
+      if (lower === "-no-window" || lower === "--no-window" || lower === "-qt-hide-window") {
+        hasHeadlessFlag = true;
+        continue;
+      }
+      if (lower === "-avd" || lower === "--avd") {
+        const next = tokens[index + 1];
+        if (next !== undefined && !next.startsWith("-")) {
+          procAvd = next;
+          index += 1;
+        }
+        continue;
+      }
+      const avdEq = /^--?avd=(.+)$/i.exec(token);
+      if (avdEq?.[1]) {
+        procAvd = avdEq[1];
+        continue;
+      }
+      if (lower === "-port" || lower === "--port") {
+        const next = tokens[index + 1];
+        if (next !== undefined && /^\d+$/.test(next)) {
+          procPort = next;
+          index += 1;
+        }
+        continue;
+      }
+      const portEq = /^--?port=(\d+)$/i.exec(token);
+      if (portEq?.[1]) {
+        procPort = portEq[1];
+        continue;
+      }
+      if (lower === "-ports" || lower === "--ports") {
+        const next = tokens[index + 1];
+        const portsMatch = next ? /^(\d+),/.exec(next) : null;
+        if (portsMatch?.[1]) {
+          procPort = portsMatch[1];
+          index += 1;
+        }
+        continue;
+      }
+      const portsEq = /^--?ports=(\d+),/i.exec(token);
+      if (portsEq?.[1]) {
+        procPort = portsEq[1];
+        continue;
+      }
+      if (ANDROID_EMULATOR_VALUE_FLAGS.has(lower)) {
+        index += 1;
+        continue;
+      }
+      if (token.startsWith("@") && token.length > 1 && procAvd === undefined) {
+        procAvd = token.slice(1);
+      }
+    }
+
+    if (procPort !== undefined && expectedPort !== undefined) {
+      if (procPort !== expectedPort) continue;
+      if (procAvd !== undefined && expectedAvd !== undefined && procAvd !== expectedAvd) continue;
+      return !hasHeadlessFlag;
+    }
+    if (procPort === undefined && procAvd !== undefined && expectedAvd !== undefined) {
+      if (procAvd === expectedAvd) {
+        avdFallbackWindowed = !hasHeadlessFlag;
+      }
+    }
+  }
+
+  return avdFallbackWindowed ?? false;
 };
 
 /**
@@ -1234,6 +1345,26 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
       return { status: "unknown" } as const;
     });
 
+  const isAndroidEmulatorWindowed: NonNullable<
+    DeviceHost.DeviceHost["Service"]["isAndroidEmulatorWindowed"]
+  > = (device) =>
+    Effect.gen(function* () {
+      if (hostPlatform === "win32") return false;
+      const result = yield* runner
+        .run({
+          command: "ps",
+          args: ["-axo", "command="],
+          timeout: Duration.seconds(3),
+          timeoutBehavior: "timedOutResult",
+          maxOutputBytes: 16 * 1024 * 1024,
+        })
+        .pipe(Effect.option);
+      if (Option.isNone(result) || result.value.timedOut || result.value.code !== 0) {
+        return false;
+      }
+      return parseAndroidEmulatorWindowed(result.value.stdout, device);
+    });
+
   const shutdownOwnedDevice: DeviceHost.DeviceHost["Service"]["shutdownOwnedDevice"] = (
     device,
     options,
@@ -1342,6 +1473,7 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
     releaseAgentSession,
     stopAgent,
     inspectBootInstance,
+    isAndroidEmulatorWindowed,
     shutdownOwnedDevice,
     stop,
   });

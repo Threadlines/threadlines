@@ -70,6 +70,7 @@ import { canMakeSymlinks } from "../../testUtils/symlinks.ts";
 import { ProviderAdapterValidationError } from "../Errors.ts";
 import { mcpSessionRegistry } from "../../mcp/McpSessionRegistry.ts";
 import { outsideWorkLookup } from "../outsideWorkLookup.ts";
+import { agentDeviceGuardLookup } from "../agentDeviceGuardLookup.ts";
 import { agentGitGuardLookup } from "../agentGitGuardLookup.ts";
 import { ROOM_REQUEST_DEADLINE } from "../../mcp/roomToolTimeouts.ts";
 import { ROOM_TOOL_NAMES } from "../../mcp/roomToolAccess.ts";
@@ -12015,6 +12016,113 @@ describe("ClaudeAdapterLive", () => {
               commit: "",
               pr: "",
             });
+          }),
+        );
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
+      );
+    },
+  );
+
+  it.effect(
+    "redirects windowed Android emulator and Simulator.app Bash launches only while device tools are active",
+    () => {
+      const harness = makeHarness();
+      return Effect.gen(function* () {
+        let liveDevicesEnabled = true;
+        let outsideMarked = false;
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            yield* agentDeviceGuardLookup.provide(() => Effect.succeed(liveDevicesEnabled));
+            yield* outsideWorkLookup.provide(() => Effect.succeed(outsideMarked));
+
+            const adapter = yield* ClaudeAdapter;
+            yield* adapter.startSession({
+              threadId: RESUME_THREAD_ID,
+              provider: ProviderDriverKind.make("claudeAgent"),
+              runtimeMode: "full-access",
+              deviceTools: true,
+            });
+            const bashHook = harness
+              .getLastCreateQueryInput()!
+              .options.hooks?.PreToolUse?.find(
+                (candidate) => candidate.matcher === "Bash|PowerShell",
+              )?.hooks[0];
+            assert.isDefined(bashHook);
+
+            const runHook = (command: string, toolName: "Bash" | "PowerShell" = "Bash") =>
+              Effect.promise(() =>
+                bashHook!({ tool_name: toolName, tool_input: { command } } as never, undefined, {
+                  signal: new AbortController().signal,
+                }),
+              ) as Effect.Effect<{
+                hookSpecificOutput?: {
+                  permissionDecision?: string;
+                  permissionDecisionReason?: string;
+                };
+              }>;
+
+            const blockedEmu = yield* runHook(
+              "~/Library/Android/sdk/emulator/emulator -avd fat-play-pixel10 -no-boot-anim",
+            );
+            assert.equal(blockedEmu.hookSpecificOutput?.permissionDecision, "deny");
+            assert.include(
+              blockedEmu.hookSpecificOutput?.permissionDecisionReason ?? "",
+              "mcp__threadlines_device__device_open",
+            );
+
+            const blockedSim = yield* runHook("open -a Simulator");
+            assert.equal(blockedSim.hookSpecificOutput?.permissionDecision, "deny");
+            assert.include(
+              blockedSim.hookSpecificOutput?.permissionDecisionReason ?? "",
+              "Simulator.app",
+            );
+
+            // Headless emulator launch and read-only queries stay allowed.
+            assert.equal(
+              (yield* runHook(
+                "~/Library/Android/sdk/emulator/emulator -avd fat-play-pixel10 -no-window",
+              )).hookSpecificOutput,
+              undefined,
+            );
+            assert.equal((yield* runHook("emulator -list-avds")).hookSpecificOutput, undefined);
+
+            // Turning devices off live or entering outside-work limits stops blocking.
+            liveDevicesEnabled = false;
+            assert.equal(
+              (yield* runHook("emulator -avd fat-play-pixel10")).hookSpecificOutput,
+              undefined,
+            );
+            liveDevicesEnabled = true;
+            outsideMarked = true;
+            assert.equal((yield* runHook("open -a Simulator")).hookSpecificOutput, undefined);
+            outsideMarked = false;
+
+            // A session without deviceTools never blocks shell emulator launches.
+            yield* adapter.startSession({
+              threadId: ThreadId.make("thread-no-device-tools"),
+              provider: ProviderDriverKind.make("claudeAgent"),
+              runtimeMode: "full-access",
+              deviceTools: false,
+            });
+            const noDeviceHook = harness
+              .getLastCreateQueryInput()!
+              .options.hooks?.PreToolUse?.find(
+                (candidate) => candidate.matcher === "Bash|PowerShell",
+              )?.hooks[0];
+            assert.isDefined(noDeviceHook);
+            const allowedWithoutDevices = (yield* Effect.promise(() =>
+              noDeviceHook!(
+                {
+                  tool_name: "Bash",
+                  tool_input: { command: "emulator -avd fat-play-pixel10" },
+                } as never,
+                undefined,
+                { signal: new AbortController().signal },
+              ),
+            )) as { hookSpecificOutput?: unknown };
+            assert.equal(allowedWithoutDevices.hookSpecificOutput, undefined);
           }),
         );
       }).pipe(

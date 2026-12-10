@@ -9,8 +9,10 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 
+import { DEVICE_MCP_SERVER_NAME } from "../mcp/deviceTools.ts";
 import { readBearerToken, unauthorizedMcpResponse } from "../mcp/McpHttpServer.ts";
 import { mcpSessionRegistry } from "../mcp/McpSessionRegistry.ts";
+import { agentDeviceGuardLookup } from "./agentDeviceGuardLookup.ts";
 import { agentGitGuardLookup, defaultShellDialectForPlatform } from "./agentGitGuardLookup.ts";
 
 export const AGENT_GIT_GUARD_ROUTE_PATH = "/internal/agent-git-guard";
@@ -46,20 +48,47 @@ export const agentGitGuardRouteLayer = HttpRouter.add(
       );
     }
 
+    const dialect = decoded.value.dialect ?? defaultShellDialectForPlatform();
     const verdict = yield* agentGitGuardLookup.checkCommand({
       sessionKey: scope.sessionKey,
       command: decoded.value.command,
-      dialect: decoded.value.dialect ?? defaultShellDialectForPlatform(),
+      dialect,
     });
+    if (!verdict.allowed) {
+      return HttpServerResponse.jsonUnsafe(
+        {
+          allowed: false,
+          rule: verdict.rule,
+          reason: verdict.reason,
+        },
+        { headers: { "cache-control": "no-store" } },
+      );
+    }
+
+    if (scope.device && scope.outsideLimit === undefined) {
+      const deviceVerdict = yield* agentDeviceGuardLookup.checkCommand({
+        sessionKey: scope.sessionKey,
+        command: decoded.value.command,
+        dialect,
+        deviceToolsAttached: true,
+        deviceOpenToolName: `mcp__${DEVICE_MCP_SERVER_NAME}__device_open`,
+        provider: "pi",
+        toolDirectory: scope.toolDirectory,
+      });
+      if (!deviceVerdict.allowed) {
+        return HttpServerResponse.jsonUnsafe(
+          {
+            allowed: false,
+            rule: deviceVerdict.kind,
+            reason: deviceVerdict.reason,
+          },
+          { headers: { "cache-control": "no-store" } },
+        );
+      }
+    }
 
     return HttpServerResponse.jsonUnsafe(
-      verdict.allowed
-        ? { allowed: true }
-        : {
-            allowed: false,
-            rule: verdict.rule,
-            reason: verdict.reason,
-          },
+      { allowed: true },
       { headers: { "cache-control": "no-store" } },
     );
   }),

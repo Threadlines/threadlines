@@ -101,6 +101,7 @@ import {
 import { buildAgentPageInstructions } from "../../mcp/pageTools.ts";
 import { buildCommandRequestInstructions } from "../../mcp/commandTools.ts";
 import { buildComputerInstructions } from "../computerInstructions.ts";
+import { agentDeviceGuardLookup } from "../agentDeviceGuardLookup.ts";
 import { agentGitGuardLookup } from "../agentGitGuardLookup.ts";
 import { buildDeviceInstructions } from "../deviceInstructions.ts";
 import { buildGuideInstructions } from "../../mcp/guideTools.ts";
@@ -1493,16 +1494,43 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
         if (permission.action === "shell") {
           const command = permission.resources.join("\n").trim();
           if (command.length > 0) {
-            const verdict = yield* agentGitGuardLookup.checkCommand({
+            const gitVerdict = yield* agentGitGuardLookup.checkCommand({
               sessionKey: ctx.threadId,
               command,
             });
-            if (!verdict.allowed) {
+            const deviceVerdict =
+              gitVerdict.allowed && ctx.localToolServers && ctx.deviceTools
+                ? yield* agentDeviceGuardLookup.checkCommand({
+                    sessionKey: ctx.threadId,
+                    command,
+                    deviceToolsAttached: true,
+                    deviceOpenToolName: `${openCodeDeviceServerName(ctx.toolKey)}_device_open`,
+                    provider: "opencode",
+                    recordRedirect: false,
+                    toolDirectory: ctx.directory,
+                  })
+                : undefined;
+            const rejectReason = !gitVerdict.allowed
+              ? gitVerdict.reason
+              : deviceVerdict && !deviceVerdict.allowed
+                ? deviceVerdict.reason
+                : undefined;
+            if (rejectReason !== undefined) {
               ctx.inFlightAutoApprovals.set(permission.id, permission.sessionID);
-              yield* replyPermission(ctx, permission, "reject", verdict.reason).pipe(
+              yield* replyPermission(ctx, permission, "reject", rejectReason).pipe(
                 Effect.retry({ times: 2 }),
+                Effect.tap(() =>
+                  Effect.sync(() => {
+                    if (deviceVerdict && !deviceVerdict.allowed) {
+                      agentDeviceGuardLookup.recordRedirect({
+                        kind: deviceVerdict.kind,
+                        provider: "opencode",
+                      });
+                    }
+                  }),
+                ),
                 Effect.catch((error) =>
-                  Effect.logWarning("OpenCode Agent Git rule reject failed", { error }),
+                  Effect.logWarning("OpenCode shell guard reject failed", { error }),
                 ),
                 Effect.ensuring(
                   Effect.sync(() => {

@@ -189,6 +189,15 @@ export class DeviceHost extends Context.Service<
       readonly platform: DevicePlatform;
     }) => Effect.Effect<BootInstanceInspection>;
     /**
+     * Returns true when a running Android emulator appears to have a desktop
+     * window (launched outside Threadlines without `-no-window`). Optional so
+     * test mocks can omit it; returns false when uncertain.
+     */
+    readonly isAndroidEmulatorWindowed?: (device: {
+      readonly id: string;
+      readonly name: string;
+    }) => Effect.Effect<boolean>;
+    /**
      * Shuts down a virtual device only if its live boot instance still matches
      * `bootInstance`. Uses the running hub when available, otherwise falls back
      * to `simctl shutdown` / `adb emu kill` directly without starting the hub.

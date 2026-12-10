@@ -9,6 +9,7 @@ import {
   findAndroidSdk,
   hubArguments,
   parseAndroidBootInstance,
+  parseAndroidEmulatorWindowed,
   parseHubStartupLine,
   parseIosBootInstance,
   platformReason,
@@ -244,5 +245,80 @@ describe("boot instance parsers", () => {
     );
     expect(parseAndroidBootInstance("")).toBeNull();
     expect(parseAndroidBootInstance("error: device offline")).toBeNull();
+  });
+
+  it("detects externally launched windowed Android emulators without false positives", () => {
+    const windowedPs = [
+      "/bin/zsh -c eval '/Users/will/Library/Android/sdk/emulator/emulator -avd fat-play-pixel10'",
+      "/Users/will/Library/Android/sdk/emulator/qemu/darwin-aarch64/qemu-system-aarch64 -avd fat-play-pixel10 -no-snapshot-save -no-boot-anim",
+    ].join("\n");
+    expect(
+      parseAndroidEmulatorWindowed(windowedPs, { id: "emulator-5554", name: "fat-play-pixel10" }),
+    ).toBe(true);
+    expect(
+      parseAndroidEmulatorWindowed(windowedPs, { id: "emulator-5556", name: "other-avd" }),
+    ).toBe(false);
+
+    // Headless binary and explicit -no-window / -qt-hide-window flags are not windowed.
+    expect(
+      parseAndroidEmulatorWindowed(
+        "/Users/will/Library/Android/sdk/emulator/qemu/darwin-aarch64/qemu-system-aarch64-headless -avd fat-play-pixel10 -no-window -port 5554",
+        { id: "emulator-5554", name: "fat-play-pixel10" },
+      ),
+    ).toBe(false);
+    expect(
+      parseAndroidEmulatorWindowed(
+        "/Users/will/Library/Android/sdk/emulator/qemu/darwin-aarch64/qemu-system-aarch64 -avd fat-play-pixel10 -no-window",
+        { id: "emulator-5554", name: "fat-play-pixel10" },
+      ),
+    ).toBe(false);
+    expect(
+      parseAndroidEmulatorWindowed(
+        "/Users/will/Library/Android/sdk/emulator/qemu/darwin-aarch64/qemu-system-aarch64 -avd fat-play-pixel10 -qt-hide-window",
+        { id: "emulator-5554", name: "fat-play-pixel10" },
+      ),
+    ).toBe(false);
+
+    // Paths with spaces and @avd syntax (including after boolean flags like -verbose) match,
+    // while flag values like `-http-proxy @name` and grep/shell wrappers do not.
+    expect(
+      parseAndroidEmulatorWindowed(
+        "/Users/Will Smith/Library/Android/sdk/emulator/qemu/darwin-aarch64/qemu-system-aarch64 @fat-play-pixel10",
+        { id: "emulator-5554", name: "fat-play-pixel10" },
+      ),
+    ).toBe(true);
+    expect(
+      parseAndroidEmulatorWindowed(
+        "/sdk/emulator/qemu/darwin-aarch64/qemu-system-aarch64 -verbose @fat-play-pixel10",
+        { id: "emulator-5554", name: "fat-play-pixel10" },
+      ),
+    ).toBe(true);
+    expect(
+      parseAndroidEmulatorWindowed(
+        "/sdk/emulator/qemu/darwin-aarch64/qemu-system-aarch64 -http-proxy @fat-play-pixel10",
+        { id: "emulator-5554", name: "fat-play-pixel10" },
+      ),
+    ).toBe(false);
+    expect(
+      parseAndroidEmulatorWindowed(
+        [
+          "grep /Users/will/qemu-system-aarch64 -avd fat-play-pixel10",
+          "/usr/bin/grep /Users/will/qemu-system-aarch64 -avd fat-play-pixel10",
+        ].join("\n"),
+        { id: "emulator-5554", name: "fat-play-pixel10" },
+      ),
+    ).toBe(false);
+
+    // Exact port match beats a port-less AVD process on another port.
+    const mixedPorts = [
+      "/sdk/emulator/qemu/darwin-aarch64/qemu-system-aarch64 -avd fat-play-pixel10",
+      "/sdk/emulator/qemu/darwin-aarch64/qemu-system-aarch64-headless -avd fat-play-pixel10 -no-window -port 5556",
+    ].join("\n");
+    expect(
+      parseAndroidEmulatorWindowed(mixedPorts, { id: "emulator-5556", name: "fat-play-pixel10" }),
+    ).toBe(false);
+    expect(
+      parseAndroidEmulatorWindowed(mixedPorts, { id: "emulator-5554", name: "fat-play-pixel10" }),
+    ).toBe(true);
   });
 });
