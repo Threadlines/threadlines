@@ -81,12 +81,14 @@ export function DraftLiveLine({ screenRef }: { screenRef: RefObject<HTMLElement 
       attributeFilter: ["style"],
     });
     column.addEventListener("scroll", schedule, { capture: true, passive: true });
+    screen.addEventListener("animationend", schedule);
     window.addEventListener("resize", schedule);
     return () => {
       cancelAnimationFrame(frame);
       resizes.disconnect();
       mutations.disconnect();
       column.removeEventListener("scroll", schedule, { capture: true });
+      screen.removeEventListener("animationend", schedule);
       window.removeEventListener("resize", schedule);
     };
   }, [column, screenRef]);
@@ -146,11 +148,16 @@ function LiveLineDrawing({ geometry }: { geometry: LiveLineGeometry }) {
         {geometry.kind === "drawn"
           ? (() => {
               const { from, to } = geometry;
-              // Round the corner out of the main line, then straight down. When the
-              // composer's edge is not right of now (Home's rows end there), the
-              // line simply drops.
+              // Round the corner out of the main line into the right-hand lane,
+              // then straight down to the composer's edge. Fall back to a
+              // direct drop if the anchor is not left of that edge.
+              const dx = to.x - from.x;
+              const dy = to.y - from.y;
               const bendY = Math.min(to.y, from.y + 40);
-              const turns = to.x - from.x > 12;
+              const turns = dx > 12;
+              const turnCtrlX = from.x + Math.min(24, dx * 0.65);
+              const turnCtrlY = from.y + Math.min(10, dy * 0.25);
+              const dropCtrlY = from.y + Math.min(20, dy * 0.5);
               return (
                 <>
                   <defs>
@@ -169,8 +176,8 @@ function LiveLineDrawing({ geometry }: { geometry: LiveLineGeometry }) {
                     className="no-thread-line"
                     d={
                       turns
-                        ? `M ${from.x} ${from.y} C ${from.x + 24} ${from.y} ${to.x} ${from.y + 10} ${to.x} ${bendY} L ${to.x} ${to.y}`
-                        : `M ${from.x} ${from.y} C ${from.x} ${from.y + 20} ${to.x} ${from.y + 20} ${to.x} ${bendY} L ${to.x} ${to.y}`
+                        ? `M ${from.x} ${from.y} C ${turnCtrlX} ${from.y} ${to.x} ${turnCtrlY} ${to.x} ${bendY} L ${to.x} ${to.y}`
+                        : `M ${from.x} ${from.y} C ${from.x} ${dropCtrlY} ${to.x} ${dropCtrlY} ${to.x} ${bendY} L ${to.x} ${to.y}`
                     }
                     pathLength={1}
                     stroke={`url(#${gradientId})`}
