@@ -1,4 +1,5 @@
 import type { BackdropConditions, ThemeBackdrop } from "@threadlines/contracts";
+import { BACKDROP_MAX_CANVAS_PIXELS } from "@threadlines/contracts/themeBackdropWorker";
 import { color, colorBox, minimumGlassTint } from "@threadlines/shared/themeColor";
 import { glassTextColors } from "@threadlines/shared/themeContrast";
 import { deriveThemeTokens } from "@threadlines/shared/themeTokens";
@@ -359,5 +360,98 @@ describe("ThemeBackdropHost", () => {
       },
       { timeout: 6_000, interval: 80 },
     );
+  });
+
+  it("re-subscribes devicePixelRatio media queries across multiple mixed-DPI monitor transitions", async () => {
+    const listenersByQuery = new Map<string, Set<EventListener>>();
+    const originalMatchMedia = window.matchMedia.bind(window);
+    const originalDprDescriptor = Object.getOwnPropertyDescriptor(window, "devicePixelRatio");
+    let currentDpr = 1.5;
+
+    Object.defineProperty(window, "devicePixelRatio", {
+      configurable: true,
+      get: () => currentDpr,
+    });
+    const matchMediaSpy = vi.spyOn(window, "matchMedia").mockImplementation((query: string) => {
+      if (!query.includes("dppx")) return originalMatchMedia(query);
+      const listeners = listenersByQuery.get(query) ?? new Set<EventListener>();
+      listenersByQuery.set(query, listeners);
+      return {
+        matches: true,
+        media: query,
+        onchange: null,
+        addEventListener: (_type: string, listener: EventListener) => {
+          listeners.add(listener);
+        },
+        removeEventListener: (_type: string, listener: EventListener) => {
+          listeners.delete(listener);
+        },
+        addListener: () => {},
+        removeListener: () => {},
+        dispatchEvent: () => true,
+      } as unknown as MediaQueryList;
+    });
+    cleanup.push(() => {
+      matchMediaSpy.mockRestore();
+      if (originalDprDescriptor) {
+        Object.defineProperty(window, "devicePixelRatio", originalDprDescriptor);
+      }
+    });
+
+    const dprArt = `threadlines.backdrop({
+      mode: "canvas", context: "2d",
+      draw(ctx, info) {
+        // Encode the effective canvas DPR scale (in hundredths) into the red channel.
+        const dprByte = Math.min(255, Math.round((info.scale || 1) * 100));
+        ctx.fillStyle = "rgb(" + dprByte + ", 0, 0)";
+        ctx.fillRect(0, 0, info.width, info.height);
+      },
+    });`;
+
+    const host = mountHost({ mode: "canvas", script: dprArt, maxFps: 20 });
+    await host.statusOf("running");
+    expect(listenersByQuery.has("(resolution: 1.5dppx)")).toBe(true);
+
+    const expectedDprByte = (dpr: number) => {
+      const effectiveScale = Math.min(
+        2,
+        dpr,
+        Math.sqrt(BACKDROP_MAX_CANVAS_PIXELS / (window.innerWidth * window.innerHeight)),
+      );
+      return Math.min(255, Math.round(effectiveScale * 100));
+    };
+
+    const expectRenderedDpr = async (dpr: number) => {
+      const expected = expectedDprByte(dpr);
+      await vi.waitFor(
+        async () => {
+          const [r] = await readStillPixel(await host.ref.current!.captureStill(8, 8));
+          expect(Math.abs(r - expected)).toBeLessThanOrEqual(4);
+        },
+        { timeout: 6_000, interval: 80 },
+      );
+    };
+
+    const triggerDprChange = (previousDpr: number, nextDpr: number) => {
+      currentDpr = nextDpr;
+      const query = `(resolution: ${previousDpr}dppx)`;
+      const listeners = [...(listenersByQuery.get(query) ?? [])];
+      expect(listeners.length).toBeGreaterThan(0);
+      for (const listener of listeners) {
+        listener(new Event("change"));
+      }
+    };
+
+    await expectRenderedDpr(1.5);
+
+    // First transition: 150% -> 100% monitor.
+    triggerDprChange(1.5, 1);
+    expect(listenersByQuery.has("(resolution: 1dppx)")).toBe(true);
+    await expectRenderedDpr(1);
+
+    // Second transition: 100% -> 125% monitor (previously dropped by one-shot matchMedia).
+    triggerDprChange(1, 1.25);
+    expect(listenersByQuery.has("(resolution: 1.25dppx)")).toBe(true);
+    await expectRenderedDpr(1.25);
   });
 });

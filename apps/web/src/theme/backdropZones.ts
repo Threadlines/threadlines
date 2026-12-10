@@ -471,11 +471,46 @@ export function measureBackdropZones(
   };
 }
 
+function sameBackdropZone(first: BackdropZone, second: BackdropZone): boolean {
+  if (first === second) return true;
+  if (
+    first.id !== second.id ||
+    first.edge !== second.edge ||
+    first.shape !== second.shape ||
+    first.tint !== second.tint ||
+    first.tintColor !== second.tintColor ||
+    first.rect.x !== second.rect.x ||
+    first.rect.y !== second.rect.y ||
+    first.rect.w !== second.rect.w ||
+    first.rect.h !== second.rect.h ||
+    first.core.x !== second.core.x ||
+    first.core.y !== second.core.y ||
+    first.core.w !== second.core.w ||
+    first.core.h !== second.core.h
+  ) {
+    return false;
+  }
+  const firstRadii = first.radii;
+  const secondRadii = second.radii;
+  if (firstRadii === secondRadii) return true;
+  if (!firstRadii || !secondRadii) return false;
+  return (
+    firstRadii[0] === secondRadii[0] &&
+    firstRadii[1] === secondRadii[1] &&
+    firstRadii[2] === secondRadii[2] &&
+    firstRadii[3] === secondRadii[3]
+  );
+}
+
 /** Whether two zone lists would draw the same. */
 export function sameBackdropZones(
   first: ReadonlyArray<BackdropZone>,
   second: ReadonlyArray<BackdropZone>,
 ): boolean {
+  if (first === second) return true;
   if (first.length !== second.length) return false;
-  return first.every((zone, index) => JSON.stringify(zone) === JSON.stringify(second[index]));
+  for (let index = 0; index < first.length; index += 1) {
+    if (!sameBackdropZone(first[index]!, second[index]!)) return false;
+  }
+  return true;
 }

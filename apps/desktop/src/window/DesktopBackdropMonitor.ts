@@ -61,6 +61,15 @@ export function stepWatchdog(
 
 const frameKey = (frame: Electron.WebFrameMain) => frame.frameToken;
 
+// Cache logical processor count once: calling `os.cpus()` every 2s invokes
+// Win32 NtQuerySystemInformation and allocates an array of CPU info objects.
+const LOGICAL_CPU_COUNT = Math.max(
+  1,
+  typeof NodeOS.availableParallelism === "function"
+    ? NodeOS.availableParallelism()
+    : NodeOS.cpus().length,
+);
+
 /**
  * The backdrop frame's CPU (percent of a core) in the main window, or null
  * when there is no backdrop frame or another frame shares its process.
@@ -81,7 +90,7 @@ function sampleBackdropCpu(window: Electron.BrowserWindow): number | null {
   const metric = Electron.app.getAppMetrics().find((entry) => entry.pid === pid);
   // Electron divides by the processor count (a busy loop measured 7% on 14
   // cores); the budget is per core.
-  return metric ? metric.cpu.percentCPUUsage * Math.max(1, NodeOS.cpus().length) : null;
+  return metric ? metric.cpu.percentCPUUsage * LOGICAL_CPU_COUNT : null;
 }
 
 function readPowerState(speedLimited: boolean): DesktopPowerState {
@@ -120,10 +129,12 @@ export const layer = Layer.effect(
     const runFork = Effect.runForkWith(context);
     let speedLimited = false;
     let listening = false;
+    let systemPaused = false;
     let active = false;
     let watchdog: ReturnType<typeof setInterval> | null = null;
     let watchedWindow: Electron.BrowserWindow | null = null;
     let cleanupWindowListeners: (() => void) | null = null;
+    let cleanupPowerListeners: (() => void) | null = null;
     let watchdogState: WatchdogState = { overSince: null };
 
     const broadcastPower = () => {
@@ -134,26 +145,65 @@ export const layer = Layer.effect(
       );
     };
 
-    // powerMonitor works only once the app is ready; the app asks long after.
-    const listen = () => {
-      if (listening) return;
-      listening = true;
-      const monitor = Electron.powerMonitor;
-      monitor.on("on-battery", broadcastPower);
-      monitor.on("on-ac", broadcastPower);
-      monitor.on("thermal-state-change", broadcastPower);
-      monitor.on("speed-limit-change", (details) => {
-        speedLimited = details.limit < 100;
-        broadcastPower();
-      });
-    };
-
     const pauseWatchdogTimer = () => {
       if (watchdog !== null) {
         clearInterval(watchdog);
         watchdog = null;
       }
       watchdogState = { overSince: null };
+    };
+
+    const ensureWatchdogTimer = (window: Electron.BrowserWindow) => {
+      if (!active || systemPaused || watchdog !== null) return;
+      if (window.isDestroyed() || window.isMinimized() || !window.isVisible()) return;
+      watchdog = setInterval(() => sample(window), WATCHDOG_SAMPLE_MS);
+    };
+
+    // powerMonitor works only once the app is ready; the app asks long after.
+    const listen = () => {
+      if (listening) return;
+      listening = true;
+      const monitor = Electron.powerMonitor;
+      const onSpeedLimitChange = (details: { readonly limit: number }) => {
+        speedLimited = details.limit < 100;
+        broadcastPower();
+      };
+      const onSystemPause = () => {
+        systemPaused = true;
+        pauseWatchdogTimer();
+      };
+      const onSystemResume = () => {
+        systemPaused = false;
+        broadcastPower();
+        if (watchedWindow !== null) {
+          ensureWatchdogTimer(watchedWindow);
+        }
+      };
+      const onScreenUnlock = () => {
+        systemPaused = false;
+        if (watchedWindow !== null) {
+          ensureWatchdogTimer(watchedWindow);
+        }
+      };
+      monitor.on("on-battery", broadcastPower);
+      monitor.on("on-ac", broadcastPower);
+      monitor.on("thermal-state-change", broadcastPower);
+      monitor.on("speed-limit-change", onSpeedLimitChange);
+      monitor.on("suspend", onSystemPause);
+      monitor.on("resume", onSystemResume);
+      monitor.on("lock-screen", onSystemPause);
+      monitor.on("unlock-screen", onScreenUnlock);
+      cleanupPowerListeners = () => {
+        listening = false;
+        monitor.removeListener("on-battery", broadcastPower);
+        monitor.removeListener("on-ac", broadcastPower);
+        monitor.removeListener("thermal-state-change", broadcastPower);
+        monitor.removeListener("speed-limit-change", onSpeedLimitChange);
+        monitor.removeListener("suspend", onSystemPause);
+        monitor.removeListener("resume", onSystemResume);
+        monitor.removeListener("lock-screen", onSystemPause);
+        monitor.removeListener("unlock-screen", onScreenUnlock);
+      };
     };
 
     const stopWatchdog = () => {
@@ -169,7 +219,7 @@ export const layer = Layer.effect(
         stopWatchdog();
         return;
       }
-      if (window.isMinimized() || !window.isVisible()) {
+      if (systemPaused || window.isMinimized() || !window.isVisible()) {
         pauseWatchdogTimer();
         return;
       }
@@ -187,12 +237,6 @@ export const layer = Layer.effect(
       if (step.tooHeavy) {
         runFork(electronWindow.sendAll(IpcChannels.BACKDROP_TOO_HEAVY_CHANNEL).pipe(Effect.ignore));
       }
-    };
-
-    const ensureWatchdogTimer = (window: Electron.BrowserWindow) => {
-      if (!active || watchdog !== null) return;
-      if (window.isDestroyed() || window.isMinimized() || !window.isVisible()) return;
-      watchdog = setInterval(() => sample(window), WATCHDOG_SAMPLE_MS);
     };
 
     const watchWindow = (window: Electron.BrowserWindow) => {
@@ -222,7 +266,13 @@ export const layer = Layer.effect(
       ensureWatchdogTimer(window);
     };
 
-    yield* Effect.addFinalizer(() => Effect.sync(stopWatchdog));
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        stopWatchdog();
+        cleanupPowerListeners?.();
+        cleanupPowerListeners = null;
+      }),
+    );
 
     return DesktopBackdropMonitor.of({
       powerState: Effect.sync(() => {

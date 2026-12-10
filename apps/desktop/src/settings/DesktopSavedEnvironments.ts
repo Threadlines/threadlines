@@ -7,7 +7,6 @@ import {
 import { fromLenientJson } from "@threadlines/shared/schemaJson";
 import * as Context from "effect/Context";
 import * as Data from "effect/Data";
-import { randomUUIDv4 } from "@threadlines/shared/uuid";
 import * as Effect from "effect/Effect";
 import * as Base64 from "effect/encoding/Base64";
 import * as EncodingError from "effect/encoding/EncodingError";
@@ -20,6 +19,7 @@ import * as Schema from "effect/Schema";
 import * as Ref from "effect/Ref";
 
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
+import { writeFileStringAtomically } from "../app/desktopAtomicWrite.ts";
 import * as ElectronSafeStorage from "../electron/ElectronSafeStorage.ts";
 
 type PersistedSavedEnvironmentDesktopSsh = NonNullable<
@@ -200,13 +200,13 @@ const writeRegistryDocument = Effect.fn("desktop.savedEnvironments.writeRegistry
     readonly registryPath: string;
     readonly document: SavedEnvironmentRegistryDocument;
   }): Effect.fn.Return<void, PlatformError.PlatformError | Schema.SchemaError> {
-    const directory = input.path.dirname(input.registryPath);
-    const suffix = (yield* randomUUIDv4).replace(/-/g, "");
-    const tempPath = `${input.registryPath}.${process.pid}.${suffix}.tmp`;
     const encoded = yield* encodeSavedEnvironmentRegistryDocumentJson(input.document);
-    yield* input.fileSystem.makeDirectory(directory, { recursive: true });
-    yield* input.fileSystem.writeFileString(tempPath, `${encoded}\n`);
-    yield* input.fileSystem.rename(tempPath, input.registryPath);
+    yield* writeFileStringAtomically({
+      fileSystem: input.fileSystem,
+      path: input.path,
+      filePath: input.registryPath,
+      contents: `${encoded}\n`,
+    });
   },
 );
 

@@ -1,6 +1,5 @@
 import { advanceVersionHistory, VersionHistoryRecord } from "@threadlines/shared/releaseNotes";
 import { fromLenientJson } from "@threadlines/shared/schemaJson";
-import { randomUUIDv4 } from "@threadlines/shared/uuid";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -12,6 +11,7 @@ import * as Schema from "effect/Schema";
 
 import * as DesktopDataMigration from "./DesktopDataMigration.ts";
 import * as DesktopEnvironment from "./DesktopEnvironment.ts";
+import { writeFileStringAtomically } from "./desktopAtomicWrite.ts";
 import * as DesktopObservability from "./DesktopObservability.ts";
 
 /**
@@ -78,14 +78,12 @@ export const layer = Layer.effect(
 
     if (next.record !== record) {
       yield* Effect.gen(function* () {
-        const suffix = (yield* randomUUIDv4).replace(/-/g, "");
-        const tempPath = `${recordPath}.${process.pid}.${suffix}.tmp`;
-        yield* fileSystem.makeDirectory(environment.stateDir, { recursive: true });
-        yield* fileSystem.writeFileString(
-          tempPath,
-          `${yield* encodeVersionHistoryJson(next.record)}\n`,
-        );
-        yield* fileSystem.rename(tempPath, recordPath);
+        yield* writeFileStringAtomically({
+          fileSystem,
+          path,
+          filePath: recordPath,
+          contents: `${yield* encodeVersionHistoryJson(next.record)}\n`,
+        });
       }).pipe(
         // Without the record the next launch looks like a first run: the
         // nightly list starts at its own build and no notice repeats.

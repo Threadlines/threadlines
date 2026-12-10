@@ -24,6 +24,7 @@ import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
+import { writeFileStringAtomically } from "../app/desktopAtomicWrite.ts";
 import * as ElectronTheme from "../electron/ElectronTheme.ts";
 
 export const THEME_APPEARANCE_FILE_NAME = "theme-appearance.json";
@@ -99,8 +100,12 @@ export const layer = Layer.effect(
           if (JSON.stringify(previous) === JSON.stringify(next)) return;
           yield* Effect.gen(function* () {
             const encoded = yield* encodePersistedColors(next);
-            yield* fileSystem.makeDirectory(path.dirname(filePath), { recursive: true });
-            yield* fileSystem.writeFileString(filePath, `${encoded}\n`);
+            yield* writeFileStringAtomically({
+              fileSystem,
+              path,
+              filePath,
+              contents: `${encoded}\n`,
+            });
           }).pipe(
             Effect.catchCause((cause) =>
               Effect.logWarning("failed to keep the theme's window colors", cause),

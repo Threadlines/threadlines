@@ -41,6 +41,7 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 
+import { sameBackdropZones } from "../../../theme/backdropZones";
 import { LAYOUT_DIVIDER_SELECTOR } from "../../../theme/layoutBusy";
 import { measureStillTint } from "./backdropStillTint";
 
@@ -239,14 +240,18 @@ const BackdropSession = forwardRef<ThemeBackdropHostHandle, ThemeBackdropHostPro
               throttled: progress === "drawing" ? false : progress.throttled,
             };
     // Reported when it changes, by value.
-    const statusKey = JSON.stringify(status);
     const onStatus = useRef(props.onStatus);
+    const lastStatus = useRef<ThemeBackdropStatus | null>(null);
     useEffect(() => {
       onStatus.current = props.onStatus;
     });
     useEffect(() => {
-      onStatus.current?.(JSON.parse(statusKey) as ThemeBackdropStatus);
-    }, [statusKey]);
+      if (lastStatus.current !== null && sameBackdropStatus(lastStatus.current, status)) {
+        return;
+      }
+      lastStatus.current = status;
+      onStatus.current?.(status);
+    });
 
     useImperativeHandle(
       ref,
@@ -333,6 +338,7 @@ function BackdropFrame(props: BackdropFrameProps) {
     lastFrame: 0,
     lastProgressAt: 0,
     pulse: props.pulse,
+    lastSentZones: null as ReadonlyArray<BackdropZone> | null,
     stills: new Map<string, { resolve: (url: string) => void; reject: (error: Error) => void }>(),
   });
 
@@ -362,6 +368,7 @@ function BackdropFrame(props: BackdropFrameProps) {
       ...(current.backdrop.still ? { still: current.backdrop.still } : {}),
     });
     post(viewportMessage());
+    state.lastSentZones = current.zones;
     post({ type: "zones", zones: current.zones });
     post({ type: "activity", activity: current.activity });
     post({ type: "conditions", conditions: current.conditions });
@@ -453,42 +460,66 @@ function BackdropFrame(props: BackdropFrameProps) {
     return () => onApi(null);
   }, [onApi, post]);
 
-  // The window's size and pixel ratio.
+  // The window's size and pixel ratio. Re-subscribe matchMedia after every
+  // DPR transition so dragging across mixed-DPI Windows monitors (100% ->
+  // 125% -> 150%) keeps reporting subsequent scale changes.
   useEffect(() => {
+    let disposed = false;
+    let stopDprWatch: (() => void) | null = null;
     const send = () => {
       if (session.current.started) post(viewportMessage());
     };
+    const watchDpr = () => {
+      stopDprWatch?.();
+      stopDprWatch = null;
+      if (disposed) return;
+      const ratio = window.matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`);
+      const onChange = () => {
+        send();
+        watchDpr();
+      };
+      ratio.addEventListener("change", onChange, { once: true });
+      stopDprWatch = () => ratio.removeEventListener("change", onChange);
+    };
     window.addEventListener("resize", send);
-    const ratio = window.matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`);
-    ratio.addEventListener("change", send);
+    watchDpr();
     return () => {
+      disposed = true;
       window.removeEventListener("resize", send);
-      ratio.removeEventListener("change", send);
+      stopDprWatch?.();
     };
   }, [post]);
 
   // Layout, activity, conditions and pulses as they change (by value: callers
   // may pass equal objects on every render).
-  const zonesKey = JSON.stringify(props.zones);
-  const activityKey = JSON.stringify(props.activity);
-  const conditionsKey = JSON.stringify(props.conditions);
-  const { pulse } = props;
-  useEffect(() => {
-    if (!session.current.started) return;
-    post({ type: "zones", zones: JSON.parse(zonesKey) as BackdropZone[] });
-  }, [zonesKey, post]);
-  useEffect(() => {
-    if (!session.current.started) return;
-    post({ type: "activity", activity: JSON.parse(activityKey) as BackdropActivity });
-  }, [activityKey, post]);
+  const { zones } = props;
   useEffect(() => {
     const state = session.current;
     if (!state.started) return;
-    post({ type: "conditions", conditions: JSON.parse(conditionsKey) as BackdropConditions });
+    if (state.lastSentZones !== null && sameBackdropZones(state.lastSentZones, zones)) return;
+    state.lastSentZones = zones;
+    post({ type: "zones", zones });
+  }, [zones, post]);
+
+  const { working, waiting } = props.activity;
+  useEffect(() => {
+    if (!session.current.started) return;
+    post({ type: "activity", activity: { working, waiting } });
+  }, [working, waiting, post]);
+
+  const { motion, visible, busy, idle, focused, power, thermal, slowdown } = props.conditions;
+  useEffect(() => {
+    const state = session.current;
+    if (!state.started) return;
+    post({
+      type: "conditions",
+      conditions: { motion, visible, busy, idle, focused, power, thermal, slowdown },
+    });
     // Coming back to drawing gets a fresh grace period before the watchdog judges it.
     state.lastProgressAt = performance.now();
     state.lastHeartbeatAt = performance.now();
-  }, [conditionsKey, post]);
+  }, [motion, visible, busy, idle, focused, power, thermal, slowdown, post]);
+  const { pulse } = props;
   // The Glass slider moving, or new theme colors: new text bounds and clarity, same frame.
   const textsKey = JSON.stringify(textsFor(props.tokens, props.textRatio));
   const clarity = props.clarity ?? 0;
@@ -681,3 +712,31 @@ const viewportMessage = (): BackdropHostMessage => ({
   height: window.innerHeight,
   dpr: window.devicePixelRatio || 1,
 });
+
+function sameBackdropStatus(first: ThemeBackdropStatus, second: ThemeBackdropStatus): boolean {
+  if (first.kind !== second.kind) return false;
+  switch (first.kind) {
+    case "running":
+      return (
+        second.kind === "running" &&
+        first.fps === second.fps &&
+        first.msPerSecond === second.msPerSecond &&
+        first.energy === second.energy &&
+        first.throttled === second.throttled
+      );
+    case "still":
+      return (
+        second.kind === "still" &&
+        first.reason === second.reason &&
+        first.minimumTint === second.minimumTint &&
+        first.framed === second.framed
+      );
+    case "failed":
+      return (
+        second.kind === "failed" &&
+        first.reason === second.reason &&
+        first.detail === second.detail &&
+        first.minimumTint === second.minimumTint
+      );
+  }
+}

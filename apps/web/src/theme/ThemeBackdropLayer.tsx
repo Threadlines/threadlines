@@ -118,7 +118,14 @@ export function ThemeBackdropLayer(props: {
     phone,
   });
 
-  const liveArtActive = conditions.motion === "live" && conditions.visible;
+  // Match the backdrop frame's own mayRun() gate so the main-process 2s CPU
+  // watchdog stops waking up when the user is idle or thermally throttled.
+  const liveArtActive =
+    conditions.motion === "live" &&
+    conditions.visible &&
+    !conditions.idle &&
+    conditions.thermal !== "serious" &&
+    conditions.thermal !== "critical";
   useEffect(() => {
     const bridge = window.desktopBridge;
     if (!bridge?.setBackdropActive) return;

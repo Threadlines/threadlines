@@ -8,7 +8,6 @@ import { mergeClientSettingsPatch } from "@threadlines/shared/githubStarState";
 import { fromLenientJson } from "@threadlines/shared/schemaJson";
 import * as Context from "effect/Context";
 import * as Data from "effect/Data";
-import { randomUUIDv4 } from "@threadlines/shared/uuid";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -20,6 +19,7 @@ import * as Ref from "effect/Ref";
 import * as Semaphore from "effect/Semaphore";
 
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
+import { writeFileStringAtomically } from "../app/desktopAtomicWrite.ts";
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
 import * as IpcChannels from "../ipc/channels.ts";
 
@@ -111,13 +111,13 @@ const writeClientSettings = Effect.fnUntraced(function* (input: {
   readonly settingsPath: string;
   readonly settings: ClientSettings;
 }): Effect.fn.Return<void, PlatformError.PlatformError | Schema.SchemaError> {
-  const directory = input.path.dirname(input.settingsPath);
-  const suffix = (yield* randomUUIDv4).replace(/-/g, "");
-  const tempPath = `${input.settingsPath}.${process.pid}.${suffix}.tmp`;
   const encoded = yield* encodeClientSettingsJson(input.settings);
-  yield* input.fileSystem.makeDirectory(directory, { recursive: true });
-  yield* input.fileSystem.writeFileString(tempPath, `${encoded}\n`);
-  yield* input.fileSystem.rename(tempPath, input.settingsPath);
+  yield* writeFileStringAtomically({
+    fileSystem: input.fileSystem,
+    path: input.path,
+    filePath: input.settingsPath,
+    contents: `${encoded}\n`,
+  });
 });
 
 export const layer = Layer.effect(

@@ -43,12 +43,23 @@ const MACOS_MEDIA_ACCESS_STATUSES = new Set<string>([
   "unknown",
 ]);
 
+interface ClipboardPngSignature {
+  readonly byteLength: number;
+  readonly hash: string;
+}
+
+interface ClipboardPngRaw {
+  readonly bytes: Buffer;
+  readonly hash: string;
+}
+
 interface ClipboardPngSnapshot {
   readonly png: Buffer;
-  readonly hash: string;
   readonly width: number;
   readonly height: number;
 }
+
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
 export interface DesktopScreenCaptureOptions {
   readonly windowsClipboardTimeout?: Duration.Duration;
@@ -77,13 +88,37 @@ function hashPng(png: Buffer): string {
   return createHash("sha256").update(png).digest("hex");
 }
 
-function nativeImageToClipboardSnapshot(image: Electron.NativeImage): ClipboardPngSnapshot | null {
-  if (image.isEmpty()) {
+function hasPngSignature(bytes: Buffer): boolean {
+  return (
+    bytes.byteLength >= PNG_SIGNATURE.byteLength &&
+    bytes.subarray(0, PNG_SIGNATURE.byteLength).equals(PNG_SIGNATURE)
+  );
+}
+
+function sameClipboardPngSignature(
+  signature: ClipboardPngSignature | null,
+  raw: ClipboardPngRaw,
+): boolean {
+  return (
+    signature !== null &&
+    signature.byteLength === raw.bytes.byteLength &&
+    signature.hash === raw.hash
+  );
+}
+
+/**
+ * Decodes and validates clipboard PNG bytes once a new image arrives.
+ * Preserves already-valid PNG bytes directly instead of zlib-re-encoding via
+ * `image.toPNG()`, falling back to `image.toPNG()` only if a clipboard source
+ * placed non-PNG image bytes under the `image/png` MIME type.
+ */
+function decodeClipboardPngSnapshot(rawBytes: Buffer): ClipboardPngSnapshot | null {
+  if (rawBytes.byteLength === 0) {
     return null;
   }
 
-  const png = image.toPNG();
-  if (png.byteLength === 0) {
+  const image = nativeImage.createFromBuffer(rawBytes);
+  if (image.isEmpty()) {
     return null;
   }
 
@@ -92,25 +127,40 @@ function nativeImageToClipboardSnapshot(image: Electron.NativeImage): ClipboardP
     return null;
   }
 
+  const png = hasPngSignature(rawBytes) ? rawBytes : image.toPNG();
+  if (png.byteLength === 0) {
+    return null;
+  }
+
   return {
     png,
-    hash: hashPng(png),
     width: size.width,
     height: size.height,
   };
 }
 
-/** The image on the clipboard as a PNG, or null when there is none. */
-const readClipboardPngSnapshot: Effect.Effect<ClipboardPngSnapshot | null> = Effect.tryPromise(
-  async () => {
-    for (const item of await clipboard.read()) {
-      if (!item.types.includes("image/png")) continue;
-      const png = await (await item.getType("image/png")).arrayBuffer();
-      return nativeImageToClipboardSnapshot(nativeImage.createFromBuffer(Buffer.from(png)));
-    }
+/**
+ * Reads raw `image/png` clipboard bytes and hashes them without decoding or
+ * re-encoding the image, so Windows Snipping Tool polling skips `nativeImage`
+ * decode + zlib DEFLATE work on every unchanged tick.
+ */
+const readClipboardPngRaw: Effect.Effect<ClipboardPngRaw | null> = Effect.tryPromise(async () => {
+  if (typeof clipboard.has === "function" && !(await clipboard.has(SCREENSHOT_MIME_TYPE))) {
     return null;
-  },
-).pipe(Effect.orElseSucceed(() => null));
+  }
+  for (const item of await clipboard.read()) {
+    if (!item.types.includes(SCREENSHOT_MIME_TYPE)) continue;
+    const bytes = Buffer.from(await (await item.getType(SCREENSHOT_MIME_TYPE)).arrayBuffer());
+    if (bytes.byteLength === 0) {
+      return null;
+    }
+    return {
+      bytes,
+      hash: hashPng(bytes),
+    };
+  }
+  return null;
+}).pipe(Effect.orElseSucceed(() => null));
 
 function capturedScreenshotFromPng(input: {
   readonly png: Buffer;
@@ -240,7 +290,7 @@ const macosPermissionFailed = Effect.fn("desktop.screenCapture.macosPermissionFa
 
 const pollWindowsClipboardForCapture = Effect.fn("desktop.screenCapture.pollWindowsClipboard")(
   function* (
-    previousHash: string | null,
+    previousSignature: ClipboardPngSignature | null,
     options: Required<
       Pick<DesktopScreenCaptureOptions, "windowsClipboardPollInterval" | "windowsClipboardTimeout">
     >,
@@ -248,20 +298,29 @@ const pollWindowsClipboardForCapture = Effect.fn("desktop.screenCapture.pollWind
     const startedAt = yield* currentEpochMillis;
     const timeoutMs = Duration.toMillis(options.windowsClipboardTimeout);
     const deadline = startedAt + timeoutMs;
+    let lastInvalidSignature: ClipboardPngSignature | null = null;
 
     while ((yield* currentEpochMillis) <= deadline) {
-      const snapshot = yield* readClipboardPngSnapshot;
-      if (snapshot && snapshot.hash !== previousHash) {
-        const capturedAt = yield* currentIsoTimestamp;
-        return makeCapturedResult(
-          capturedScreenshotFromPng({
-            png: snapshot.png,
-            width: snapshot.width,
-            height: snapshot.height,
-            source: "windows-snipping-tool-clipboard",
-            capturedAt,
-          }),
-        );
+      const raw = yield* readClipboardPngRaw;
+      if (
+        raw !== null &&
+        !sameClipboardPngSignature(previousSignature, raw) &&
+        !sameClipboardPngSignature(lastInvalidSignature, raw)
+      ) {
+        const snapshot = decodeClipboardPngSnapshot(raw.bytes);
+        if (snapshot !== null) {
+          const capturedAt = yield* currentIsoTimestamp;
+          return makeCapturedResult(
+            capturedScreenshotFromPng({
+              png: snapshot.png,
+              width: snapshot.width,
+              height: snapshot.height,
+              source: "windows-snipping-tool-clipboard",
+              capturedAt,
+            }),
+          );
+        }
+        lastInvalidSignature = { byteLength: raw.bytes.byteLength, hash: raw.hash };
       }
 
       yield* Effect.sleep(options.windowsClipboardPollInterval);
@@ -277,13 +336,17 @@ const captureWindowsInteractive = Effect.fn("desktop.screenCapture.windowsIntera
     Pick<DesktopScreenCaptureOptions, "windowsClipboardPollInterval" | "windowsClipboardTimeout">
   >,
 ): Effect.fn.Return<DesktopCaptureScreenshotResult> {
-  const previousSnapshot = yield* readClipboardPngSnapshot;
+  const previousRaw = yield* readClipboardPngRaw;
+  const previousSignature: ClipboardPngSignature | null =
+    previousRaw === null
+      ? null
+      : { byteLength: previousRaw.bytes.byteLength, hash: previousRaw.hash };
   const opened = yield* shell.openScreenClip();
   if (!opened) {
     return failed("Windows screen clipping could not be opened.");
   }
 
-  return yield* pollWindowsClipboardForCapture(previousSnapshot?.hash ?? null, options);
+  return yield* pollWindowsClipboardForCapture(previousSignature, options);
 });
 
 const runMacosScreencapture = Effect.fn("desktop.screenCapture.runMacosScreencapture")(function* (

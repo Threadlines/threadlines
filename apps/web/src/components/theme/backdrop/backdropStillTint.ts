@@ -74,25 +74,36 @@ async function stillColorBox(still: string, tokens: ThemeTokens): Promise<ColorB
   context.drawImage(image, 0, 0, width, height);
   const data = context.getImageData(0, 0, width, height).data;
   const base: Rgba = { ...color(tokens["surface-solid"]), a: 1 };
-  let minR = base.r;
-  let minG = base.g;
-  let minB = base.b;
-  let maxR = base.r;
-  let maxG = base.g;
-  let maxB = base.b;
+  let minR = 255;
+  let minG = 255;
+  let minB = 255;
+  let maxR = 0;
+  let maxG = 0;
+  let maxB = 0;
   for (let at = 0; at < data.length; at += 4) {
-    const r = data[at]! / 255;
-    const g = data[at + 1]! / 255;
-    const b = data[at + 2]! / 255;
+    const r = data[at]!;
+    const g = data[at + 1]!;
+    const b = data[at + 2]!;
     if (r < minR) minR = r;
-    if (g < minG) minG = g;
-    if (b < minB) minB = b;
     if (r > maxR) maxR = r;
+    if (g < minG) minG = g;
     if (g > maxG) maxG = g;
+    if (b < minB) minB = b;
     if (b > maxB) maxB = b;
+    if (minR === 0 && minG === 0 && minB === 0 && maxR === 255 && maxG === 255 && maxB === 255) {
+      break;
+    }
   }
   return colorBox([
-    { r: minR, g: minG, b: minB },
-    { r: maxR, g: maxG, b: maxB },
+    {
+      r: Math.min(base.r, minR / 255),
+      g: Math.min(base.g, minG / 255),
+      b: Math.min(base.b, minB / 255),
+    },
+    {
+      r: Math.max(base.r, maxR / 255),
+      g: Math.max(base.g, maxG / 255),
+      b: Math.max(base.b, maxB / 255),
+    },
   ]);
 }

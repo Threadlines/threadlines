@@ -13,14 +13,17 @@ import * as Stream from "effect/Stream";
 import { ChildProcessSpawner } from "effect/process";
 import { beforeEach, vi } from "vite-plus/test";
 
-const { createFromBufferMock, getMediaAccessStatusMock, readClipboardMock } = vi.hoisted(() => ({
-  createFromBufferMock: vi.fn(),
-  getMediaAccessStatusMock: vi.fn(() => "granted"),
-  readClipboardMock: vi.fn(),
-}));
+const { createFromBufferMock, getMediaAccessStatusMock, hasClipboardMock, readClipboardMock } =
+  vi.hoisted(() => ({
+    createFromBufferMock: vi.fn(),
+    getMediaAccessStatusMock: vi.fn(() => "granted"),
+    hasClipboardMock: vi.fn(async () => true),
+    readClipboardMock: vi.fn(),
+  }));
 
 vi.mock("electron", () => ({
   clipboard: {
+    has: hasClipboardMock,
     read: readClipboardMock,
   },
   nativeImage: {
@@ -153,6 +156,8 @@ describe("DesktopScreenCapture", () => {
     createFromBufferMock.mockReset();
     getMediaAccessStatusMock.mockReset();
     getMediaAccessStatusMock.mockReturnValue("granted");
+    hasClipboardMock.mockReset();
+    hasClipboardMock.mockResolvedValue(true);
     readClipboardMock.mockReset();
     readClipboardMock.mockResolvedValue([]);
   });
@@ -199,6 +204,118 @@ describe("DesktopScreenCapture", () => {
       assert.equal(result.image.height, 480);
       assert.isTrue(result.image.dataUrl.startsWith("data:image/png;base64,"));
     }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  );
+
+  it.live(
+    "skips nativeImage decoding on unchanged Windows clipboard polls and skips toPNG re-encoding for real PNGs",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const baseDir = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "threadlines-capture-windows-fastpath-",
+        });
+        const oldPng = Buffer.concat([PNG_BYTES, Buffer.from("old-payload")]);
+        const newPng = Buffer.concat([PNG_BYTES, Buffer.from("new-payload")]);
+        const toPngSpy = vi.fn(() => {
+          throw new Error(
+            "toPNG should not be called when clipboard already holds valid PNG bytes",
+          );
+        });
+        const clipboardPng = (bytes: Buffer) => [
+          { types: ["image/png"], getType: async () => new Blob([Uint8Array.from(bytes)]) },
+        ];
+        // Baseline + 3 unchanged polls + 1 new screenshot poll.
+        readClipboardMock
+          .mockResolvedValueOnce(clipboardPng(oldPng))
+          .mockResolvedValueOnce(clipboardPng(oldPng))
+          .mockResolvedValueOnce(clipboardPng(oldPng))
+          .mockResolvedValueOnce(clipboardPng(oldPng))
+          .mockResolvedValueOnce(clipboardPng(newPng));
+        createFromBufferMock.mockReturnValue({
+          isEmpty: () => false,
+          toPNG: toPngSpy,
+          getSize: () => ({ width: 1920, height: 1080 }),
+        });
+
+        const result = yield* Effect.gen(function* () {
+          const screenCapture = yield* DesktopScreenCapture.DesktopScreenCapture;
+          return yield* screenCapture.captureScreenshot({ mode: "interactive" });
+        }).pipe(
+          Effect.provide(
+            screenCaptureLayer({
+              platform: "win32",
+              baseDir,
+              captureOptions: {
+                windowsClipboardPollInterval: Duration.millis(1),
+                windowsClipboardTimeout: Duration.seconds(5),
+              },
+            }),
+          ),
+        );
+
+        assert.equal(result.status, "captured");
+        if (result.status !== "captured") return;
+        // Decoded exactly once (the new capture) — never for baseline or unchanged polls.
+        assert.equal(createFromBufferMock.mock.calls.length, 1);
+        assert.equal(toPngSpy.mock.calls.length, 0);
+        assert.equal(result.image.sizeBytes, newPng.byteLength);
+        assert.equal(result.image.dataUrl, `data:image/png;base64,${newPng.toString("base64")}`);
+      }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  );
+
+  it.live(
+    "skips clipboard.read when clipboard.has reports no image/png and avoids re-decoding corrupt bytes",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const baseDir = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "threadlines-capture-windows-has-",
+        });
+        const corruptPng = Buffer.concat([PNG_BYTES, Buffer.from("corrupt")]);
+        const validPng = Buffer.concat([PNG_BYTES, Buffer.from("valid")]);
+        const clipboardPng = (bytes: Buffer) => [
+          { types: ["image/png"], getType: async () => new Blob([Uint8Array.from(bytes)]) },
+        ];
+
+        // Baseline: no image on clipboard. Poll 1: still none. Poll 2 & 3: same corrupt bytes. Poll 4: valid.
+        hasClipboardMock
+          .mockResolvedValueOnce(false)
+          .mockResolvedValueOnce(false)
+          .mockResolvedValueOnce(true)
+          .mockResolvedValueOnce(true)
+          .mockResolvedValueOnce(true);
+        readClipboardMock
+          .mockResolvedValueOnce(clipboardPng(corruptPng))
+          .mockResolvedValueOnce(clipboardPng(corruptPng))
+          .mockResolvedValueOnce(clipboardPng(validPng));
+        createFromBufferMock.mockImplementation((bytes: Buffer) =>
+          bytes.equals(validPng)
+            ? makeNativeImage({ png: validPng, width: 800, height: 600 })
+            : makeNativeImage({ png: Buffer.alloc(0), width: 0, height: 0, empty: true }),
+        );
+
+        const result = yield* Effect.gen(function* () {
+          const screenCapture = yield* DesktopScreenCapture.DesktopScreenCapture;
+          return yield* screenCapture.captureScreenshot({ mode: "interactive" });
+        }).pipe(
+          Effect.provide(
+            screenCaptureLayer({
+              platform: "win32",
+              baseDir,
+              captureOptions: {
+                windowsClipboardPollInterval: Duration.millis(1),
+                windowsClipboardTimeout: Duration.seconds(5),
+              },
+            }),
+          ),
+        );
+
+        assert.equal(result.status, "captured");
+        // clipboard.read skipped for the two has("image/png") === false ticks.
+        assert.equal(readClipboardMock.mock.calls.length, 3);
+        // Corrupt bytes decoded once, skipped on the repeat poll, then valid bytes decoded once.
+        assert.equal(createFromBufferMock.mock.calls.length, 2);
+      }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
   );
 
   it.effect("captures a macOS interactive screenshot from a temporary PNG file", () =>
