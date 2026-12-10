@@ -22,7 +22,6 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as Ref from "effect/Ref";
-import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
@@ -30,6 +29,7 @@ import * as Electron from "electron";
 
 import * as DesktopAssets from "../app/DesktopAssets.ts";
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
+import { writeFileStringAtomically } from "../app/desktopAtomicWrite.ts";
 import * as DesktopObservability from "../app/DesktopObservability.ts";
 import * as DesktopState from "../app/DesktopState.ts";
 import * as ElectronApp from "../electron/ElectronApp.ts";
@@ -491,30 +491,12 @@ function savePersistedMainWindowState(
 ): Effect.Effect<void, PlatformError.PlatformError | Schema.SchemaError> {
   return Effect.gen(function* () {
     const encoded = yield* encodePersistedMainWindowStateJson(state);
-    const dir = path.dirname(filePath);
-    yield* fileSystem.makeDirectory(dir, { recursive: true });
-    const tempId = yield* randomUUIDv4;
-    const tempPath = path.join(dir, `.${path.basename(filePath)}.${tempId}.tmp`);
-    let renamed = false;
-    yield* Effect.ensuring(
-      Effect.gen(function* () {
-        yield* fileSystem.writeFileString(tempPath, `${encoded}\n`);
-        yield* fileSystem.rename(tempPath, filePath).pipe(
-          Effect.retry({
-            times: process.platform === "win32" ? 6 : 0,
-            schedule: Schedule.spaced("30 millis"),
-            while: (error) => {
-              const code = (error.cause as NodeJS.ErrnoException | null)?.code;
-              return code === "EPERM" || code === "EACCES" || code === "EBUSY";
-            },
-          }),
-        );
-        renamed = true;
-      }),
-      Effect.suspend(() =>
-        renamed ? Effect.void : fileSystem.remove(tempPath, { force: true }).pipe(Effect.ignore),
-      ),
-    );
+    yield* writeFileStringAtomically({
+      fileSystem,
+      path,
+      filePath,
+      contents: `${encoded}\n`,
+    });
   });
 }
 

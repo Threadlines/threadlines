@@ -383,6 +383,9 @@ export function backdropFrameRuntime(
     generation: number;
     url: string | null;
     definition: Omit<BackdropArtDefinition, "type" | "generation"> | null;
+    /** Cached parsed codepoints and RGB stops for `definition`, avoiding per-frame allocations. */
+    glyphs: string[] | null;
+    backgroundRgb: Rgb[] | null;
     outstanding: Outstanding | null;
     misses: number;
     /** Whether the prelude said it ran ("booted"): the theme's script runs next. */
@@ -1069,12 +1072,14 @@ void main() {
       dropTarget(gl, gpu.quarterB);
       gpu.quarterA = makeTarget(gl, size.quarterWidth, size.quarterHeight, 1);
       gpu.quarterB = makeTarget(gl, size.quarterWidth, size.quarterHeight, 1);
+      frostStale = true;
     }
     const mapWidth = Math.ceil(size.quarterWidth / 2);
     const mapHeight = Math.ceil(size.quarterHeight / 2);
     if (!gpu.tintMap || gpu.tintMap.width !== mapWidth || gpu.tintMap.height !== mapHeight) {
       dropTarget(gl, gpu.tintMap);
       gpu.tintMap = makeTarget(gl, mapWidth, mapHeight, 1);
+      tintMapStale = true;
     }
   };
 
@@ -1205,6 +1210,8 @@ void main() {
       generation,
       url,
       definition: null,
+      glyphs: null,
+      backgroundRgb: null,
       outstanding: null,
       misses: 0,
       booted: false,
@@ -1405,6 +1412,8 @@ void main() {
           return;
         }
         from.definition = definition;
+        from.glyphs = definition.mode === "grid" ? [...(definition.glyphs ?? " ")] : null;
+        from.backgroundRgb = definition.background ? definition.background.map(hexToRgb) : null;
         lastCanvasContext = definition.mode === "canvas" ? definition.context : undefined;
         win.clearTimeout(from.startTimer);
         send({ type: "capabilities", hover: definition.hover === true });
@@ -1459,7 +1468,7 @@ void main() {
         failWith("bad-output", "A grid frame didn't match the grid's size.");
         return;
       }
-      const glyphs = [...(definition.glyphs ?? " ")];
+      const glyphs = from.glyphs ?? [...(definition.glyphs ?? " ")];
       const cellBackgrounds = new Uint8Array(bg);
       let opaque = (definition.gap ?? 0) === 0;
       for (let at = 3; opaque && at < cellBackgrounds.length; at += 4) {
@@ -1475,7 +1484,7 @@ void main() {
         fg: new Uint8Array(fg),
         bg: cellBackgrounds,
         glyphCount: glyphs.length,
-        background: definition.background ? definition.background.map(hexToRgb) : null,
+        background: from.backgroundRgb,
         angle: definition.backgroundAngle ?? 180,
         gap: definition.gap ?? 0,
         opaque,
@@ -1521,7 +1530,7 @@ void main() {
         data: new Uint8Array(buffer),
         smooth: definition.smooth === true,
         map: pixelMap(definition, width, height),
-        background: definition.background ? definition.background.map(hexToRgb) : null,
+        background: from.backgroundRgb,
         angle: definition.backgroundAngle ?? 180,
       };
       spare = previous && previous.kind === "pixels" ? [previous.data.buffer as ArrayBuffer] : [];
@@ -1870,7 +1879,25 @@ void main() {
     const needsFrost = zones.length > 0 && theme.clarity < 0.999;
     if (needsFrost) blurArt();
     drawZoneMask();
-    if (needsFrost) drawTintMap();
+    if (needsFrost && tintMapStale) drawTintMap();
+    present();
+  };
+
+  /**
+   * Recomposites over the already-drawn art target (and its cached frost when
+   * still fresh), skipping full art redraw + downsample/blur on Glass slider
+   * drags and layout zone updates.
+   */
+  const recomposite = () => {
+    if (!theme || !gl || !gpu || contextLost) return;
+    sizeTargets();
+    if (!artHeld || fadeFrom !== null) {
+      if (!drawArt()) return;
+    }
+    const needsFrost = zones.length > 0 && theme.clarity < 0.999;
+    if (needsFrost && frostStale) blurArt();
+    drawZoneMask();
+    if (needsFrost && tintMapStale) drawTintMap();
     present();
   };
 
@@ -1893,6 +1920,10 @@ void main() {
   let maskStale = true;
   /** The quarter-res frost does not match the current art target yet. */
   let frostStale = true;
+  /** The patch tint map does not match the current frost, zones, or text bounds yet. */
+  let tintMapStale = true;
+  /** Reused uniform buffer for `drawArt()` background stops (avoids per-frame allocation). */
+  const backgroundStopData = new Float32Array(8 * 3);
   /** Cached composite uniforms for `zoneClasses`, rebuilt only when zones change. */
   let zoneUniformCount = 0;
   const zoneUniformClasses = new Float32Array(MAX_ZONE_CLASSES * 4);
@@ -1936,6 +1967,7 @@ void main() {
       eitherData,
       eitherCount: either.length / 2,
     };
+    tintMapStale = true;
   };
 
   const blurKernelFor = (blur: number) => {
@@ -1997,6 +2029,7 @@ void main() {
       zoneUniformChannels[index] = channel;
     }
     maskStale = true;
+    tintMapStale = true;
   };
 
   /**
@@ -2145,16 +2178,17 @@ void main() {
     gl.uniform2fv(gpu.tint.uniform("uEither[0]"), eitherData);
     gl.uniform1i(gpu.tint.uniform("uEitherCount"), eitherCount);
     // Each zone's patches, into its tint color's channel. A patch is
-    // PATCH CSS px a side; the map counts rows from the bottom.
+    // PATCH CSS px a side; the map counts rows from the bottom. Skip rects
+    // completely covered by an earlier zone on the same channel to avoid
+    // redundant 64-tap shader work on overlapping patches.
     const PATCH = QUARTER * 2;
     const dpr = deviceSize().dpr;
     const tintColor = gpu.tint.uniform("uTintColor");
     const tintFloor = gpu.tint.uniform("uFloor");
-    gl.enable(gl.SCISSOR_TEST);
+    const channelRects: Array<Array<readonly [number, number, number, number]>> = [[], [], [], []];
     for (const [index, zone] of zones.entries()) {
       const channel = zoneClasses[zoneClassOf[index] ?? 0]?.channel ?? -1;
-      const tinted = tintChannels[channel];
-      if (!tinted) continue;
+      if (channel < 0 || !tintChannels[channel]) continue;
       const reach = zoneReach(zone, dpr);
       const x0 = Math.max(0, Math.floor(reach.left / PATCH - 0.5));
       const x1 = Math.min(tintMap.width, Math.floor(reach.right / PATCH - 0.5) + 2);
@@ -2164,14 +2198,37 @@ void main() {
         Math.floor((viewport.height - reach.top) / PATCH - 0.5) + 2,
       );
       if (x1 <= x0 || y1 <= y0) continue;
-      gl.scissor(x0, y0, x1 - x0, y1 - y0);
+      const list = channelRects[channel]!;
+      let covered = false;
+      for (let prev = list.length - 1; prev >= 0; prev--) {
+        const other = list[prev]!;
+        if (other[0] <= x0 && other[1] <= y0 && other[2] >= x1 && other[3] >= y1) {
+          covered = true;
+          break;
+        }
+        if (x0 <= other[0] && y0 <= other[1] && x1 >= other[2] && y1 >= other[3]) {
+          list.splice(prev, 1);
+        }
+      }
+      if (!covered) list.push([x0, y0, x1, y1]);
+    }
+    gl.enable(gl.SCISSOR_TEST);
+    for (let channel = 0; channel < tintChannels.length; channel++) {
+      const rects = channelRects[channel]!;
+      if (rects.length === 0) continue;
+      const tinted = tintChannels[channel]!;
       gl.colorMask(channel === 0, channel === 1, channel === 2, channel === 3);
       gl.uniform3f(tintColor, tinted.color.r, tinted.color.g, tinted.color.b);
       gl.uniform1f(tintFloor, tinted.floor);
-      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      for (let i = 0; i < rects.length; i++) {
+        const rect = rects[i]!;
+        gl.scissor(rect[0], rect[1], rect[2] - rect[0], rect[3] - rect[1]);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+      }
     }
     gl.disable(gl.SCISSOR_TEST);
     gl.colorMask(true, true, true, true);
+    tintMapStale = false;
   };
 
   /** Draws the art and any active fade into the art target. False when targets are absent. */
@@ -2207,10 +2264,16 @@ void main() {
       const stops = ground?.background ?? [theme.base];
       const direction = gradientDirection(ground?.angle ?? 180);
       gl.useProgram(gpu.background.program);
-      const stopData = new Float32Array(8 * 3);
-      stops.slice(0, 8).forEach((stop, index) => stopData.set([stop.r, stop.g, stop.b], index * 3));
-      gl.uniform3fv(gpu.background.uniform("uStops[0]"), stopData);
-      gl.uniform1i(gpu.background.uniform("uStopCount"), Math.min(8, stops.length));
+      const stopCount = Math.min(8, stops.length);
+      for (let index = 0; index < stopCount; index++) {
+        const stop = stops[index]!;
+        const base = index * 3;
+        backgroundStopData[base] = stop.r;
+        backgroundStopData[base + 1] = stop.g;
+        backgroundStopData[base + 2] = stop.b;
+      }
+      gl.uniform3fv(gpu.background.uniform("uStops[0]"), backgroundStopData);
+      gl.uniform1i(gpu.background.uniform("uStopCount"), stopCount);
       gl.uniform2f(gpu.background.uniform("uSize"), artTarget.width, artTarget.height);
       gl.uniform2f(gpu.background.uniform("uDir"), direction.x, direction.y);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
@@ -2316,6 +2379,7 @@ void main() {
     gl.uniform2f(gpu.blur.uniform("uDirection"), 0, 1);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     frostStale = false;
+    tintMapStale = true;
   };
 
   /**
@@ -2648,7 +2712,11 @@ void main() {
   const recordCost = (cost: number, own: number) => {
     const at = now();
     costSamples.push({ at, cost, own });
-    costSamples = costSamples.filter((sample) => at - sample.at <= timing.budgetWindowMs);
+    let expired = 0;
+    while (expired < costSamples.length && at - costSamples[expired]!.at > timing.budgetWindowMs) {
+      expired += 1;
+    }
+    if (expired > 0) costSamples.splice(0, expired);
     if (at < budgetStart) return;
     budgetSamples.push({ at, cost });
     if (at - budgetStart < timing.budgetWindowMs || budgetSamples.length < 5 || !theme) return;
@@ -2807,9 +2875,19 @@ void main() {
         // The Glass slider moved, or the theme's colors changed: the art keeps running.
         const texts = readTexts(message.textColors, message.textRatios);
         if (!texts || !theme || !isNum(message.clarity, 0, 1)) return;
+        const prevTexts = theme.texts;
+        let textsChanged = prevTexts.length !== texts.length;
+        for (let i = 0; !textsChanged && i < texts.length; i++) {
+          if (
+            prevTexts[i]!.luminance !== texts[i]!.luminance ||
+            prevTexts[i]!.ratio !== texts[i]!.ratio
+          ) {
+            textsChanged = true;
+          }
+        }
         theme = { ...theme, texts, clarity: message.clarity };
-        updateTextBounds(texts);
-        render();
+        if (textsChanged) updateTextBounds(texts);
+        recomposite();
         return;
       }
       case "zones": {
@@ -2818,7 +2896,7 @@ void main() {
         zones = next;
         classifyZones();
         // Zones update while paused too: recomposite and remeasure the kept frame.
-        render();
+        recomposite();
         return;
       }
       case "activity": {

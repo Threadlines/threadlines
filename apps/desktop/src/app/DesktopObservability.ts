@@ -21,6 +21,7 @@ import { OtlpExporter, OtlpSerialization, OtlpTracer } from "effect/observabilit
 
 import * as DesktopDataMigration from "./DesktopDataMigration.ts";
 import * as DesktopEnvironment from "./DesktopEnvironment.ts";
+import { renameWithWindowsRetry } from "./desktopAtomicWrite.ts";
 
 const DESKTOP_LOG_FILE_MAX_BYTES = 10 * 1024 * 1024;
 const DESKTOP_LOG_FILE_MAX_FILES = 10;
@@ -217,14 +218,14 @@ const makeRotatingLogFileWriter = Effect.fn("makeRotatingLogFileWriter")(functio
       const source = withSuffix(index);
       const sourceExists = yield* fileSystem.exists(source).pipe(Effect.orElseSucceed(() => false));
       if (sourceExists) {
-        yield* fileSystem.rename(source, withSuffix(index + 1));
+        yield* renameWithWindowsRetry(fileSystem, source, withSuffix(index + 1));
       }
     }
     const currentExists = yield* fileSystem
       .exists(input.filePath)
       .pipe(Effect.orElseSucceed(() => false));
     if (currentExists) {
-      yield* fileSystem.rename(input.filePath, withSuffix(1));
+      yield* renameWithWindowsRetry(fileSystem, input.filePath, withSuffix(1));
     }
     yield* Ref.set(currentSize, 0);
   }).pipe(

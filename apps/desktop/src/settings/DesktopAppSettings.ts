@@ -8,7 +8,6 @@ import {
 import { fromLenientJson } from "@threadlines/shared/schemaJson";
 import * as Context from "effect/Context";
 import * as Data from "effect/Data";
-import { randomUUIDv4 } from "@threadlines/shared/uuid";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -19,6 +18,7 @@ import * as Schema from "effect/Schema";
 import * as SynchronizedRef from "effect/SynchronizedRef";
 
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
+import { writeFileStringAtomically } from "../app/desktopAtomicWrite.ts";
 import { resolveDefaultDesktopUpdateChannel } from "../updates/updateChannels.ts";
 
 export interface DesktopSettings {
@@ -255,15 +255,15 @@ const writeSettings = Effect.fn("desktop.settings.writeSettings")(function* (inp
   readonly settings: DesktopSettings;
   readonly defaultSettings: DesktopSettings;
 }): Effect.fn.Return<void, PlatformError.PlatformError | Schema.SchemaError> {
-  const directory = input.path.dirname(input.settingsPath);
-  const suffix = (yield* randomUUIDv4).replace(/-/g, "");
-  const tempPath = `${input.settingsPath}.${process.pid}.${suffix}.tmp`;
   const encoded = yield* encodeDesktopSettingsJson(
     toDesktopSettingsDocument(input.settings, input.defaultSettings),
   );
-  yield* input.fileSystem.makeDirectory(directory, { recursive: true });
-  yield* input.fileSystem.writeFileString(tempPath, `${encoded}\n`);
-  yield* input.fileSystem.rename(tempPath, input.settingsPath);
+  yield* writeFileStringAtomically({
+    fileSystem: input.fileSystem,
+    path: input.path,
+    filePath: input.settingsPath,
+    contents: `${encoded}\n`,
+  });
 });
 
 export const layer = Layer.effect(

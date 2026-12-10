@@ -967,18 +967,6 @@ const make = Effect.gen(function* () {
         );
       };
 
-      yield* electronUpdater.setLogger({
-        info: (message) => {
-          logElectronUpdater(logUpdaterInfo, message);
-        },
-        warn: (message) => {
-          logElectronUpdater(logUpdaterWarning, message);
-        },
-        error: (message) => {
-          logElectronUpdater(logUpdaterError, message);
-        },
-      });
-
       const appUpdateYmlConfig = yield* readAppUpdateYml;
       yield* Ref.set(appUpdateYmlConfigRef, appUpdateYmlConfig);
 
@@ -1013,17 +1001,31 @@ const make = Effect.gen(function* () {
         );
       }
 
+      const enabled = yield* shouldEnableAutoUpdates;
+      yield* setState(createBaseUpdateState(settings.updateChannel, enabled, environment));
+      if (!enabled) {
+        return;
+      }
+
+      // Defer touching electronUpdater (which dynamically imports the entire
+      // electron-updater module tree, ~180 ms cold on Windows NTFS) until we
+      // know auto-updates are actually enabled for this launch.
+      yield* electronUpdater.setLogger({
+        info: (message) => {
+          logElectronUpdater(logUpdaterInfo, message);
+        },
+        warn: (message) => {
+          logElectronUpdater(logUpdaterWarning, message);
+        },
+        error: (message) => {
+          logElectronUpdater(logUpdaterError, message);
+        },
+      });
       if (config.mockUpdates) {
         yield* electronUpdater.setFeedURL({
           provider: "generic",
           url: `http://localhost:${config.mockUpdateServerPort}`,
         } as ElectronUpdater.ElectronUpdaterFeedUrl);
-      }
-
-      const enabled = yield* shouldEnableAutoUpdates;
-      yield* setState(createBaseUpdateState(settings.updateChannel, enabled, environment));
-      if (!enabled) {
-        return;
       }
       yield* Ref.set(updaterConfiguredRef, true);
 
