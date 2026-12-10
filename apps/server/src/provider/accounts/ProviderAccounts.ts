@@ -35,7 +35,9 @@ import {
   providerAccountFolderField,
   supportsProviderAccounts,
 } from "@threadlines/shared/providerAccounts";
+import { hideWindowsConsole, makeCommandWithShell } from "@threadlines/shared/childProcess";
 import { buildProviderSignOutCommand } from "@threadlines/shared/providerAuthCommands";
+import { planCliSpawn } from "../../cliSpawn.ts";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
@@ -448,9 +450,14 @@ export const makeProviderAccounts = Effect.fn("makeProviderAccounts")(function* 
         setEnvVar(env, key, value);
       }
       if (isClaude) deleteEnvVars(env, ["CLAUDE_SECURESTORAGE_CONFIG_DIR"]);
+      const plan = planCliSpawn(command.file, command.args, env);
       const result = yield* spawnAndCollect(
         command.file,
-        ChildProcess.make(command.file, [...command.args], { shell: false, env }),
+        makeCommandWithShell(
+          plan.command,
+          plan.args,
+          hideWindowsConsole({ shell: plan.options.shell ?? false, env }),
+        ),
       ).pipe(
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
         Effect.timeoutOption(SIGN_OUT_TIMEOUT),

@@ -17,9 +17,16 @@ export const WINDOWS_REGISTRY_PATH_KEYS = [
   "HKCU\\Environment",
 ] as const;
 
-export function resolveWindowsRegExecutable(env: NodeJS.ProcessEnv = process.env): string {
+export function resolveWindowsSystemExecutable(
+  relativePath: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
   const systemRoot = env.SystemRoot ?? env.SYSTEMROOT ?? env.windir ?? "C:\\Windows";
-  return `${systemRoot}\\System32\\reg.exe`;
+  return `${systemRoot}\\System32\\${relativePath}`;
+}
+
+export function resolveWindowsRegExecutable(env: NodeJS.ProcessEnv = process.env): string {
+  return resolveWindowsSystemExecutable("reg.exe", env);
 }
 
 /** Extracts the `Path` registry value from `reg.exe query <key> /v Path` output. */
@@ -76,6 +83,33 @@ export async function readWindowsRegistryPathAsync(
 
   const [machinePath, userPath] = await Promise.all(WINDOWS_REGISTRY_PATH_KEYS.map(readKey));
   return mergePathValues(machinePath, userPath, "win32");
+}
+
+/**
+ * Synchronous counterpart of {@link readWindowsRegistryPathAsync}: queries
+ * Machine and User `Path` directly via `reg.exe` (~25-40 ms) instead of
+ * spawning PowerShell (~250-1500 ms).
+ */
+export function readWindowsRegistryPathSync(
+  env: NodeJS.ProcessEnv = process.env,
+  execFile: ExecFileSyncLike = execFileSync as ExecFileSyncLike,
+): string | undefined {
+  const regExe = resolveWindowsRegExecutable(env);
+  const values: Array<string | undefined> = [];
+  for (const key of WINDOWS_REGISTRY_PATH_KEYS) {
+    try {
+      const stdout = execFile(regExe, ["query", key, "/v", "Path"], {
+        encoding: "utf8",
+        timeout: WINDOWS_REG_QUERY_TIMEOUT_MS,
+        windowsHide: true,
+      });
+      const raw = parseWindowsRegistryPathOutput(stdout);
+      values.push(raw ? expandWindowsEnvVars(raw, env) : undefined);
+    } catch {
+      values.push(undefined);
+    }
+  }
+  return mergePathValues(values[0], values[1], "win32");
 }
 
 type ExecFileSyncLike = (
@@ -196,10 +230,14 @@ export function mergePathEntries(
     if (!pathValue) continue;
     for (const entry of pathValue.split(delimiter)) {
       const trimmedEntry = entry.trim();
-      if (!trimmedEntry || seen.has(trimmedEntry)) {
+      if (!trimmedEntry) {
         continue;
       }
-      seen.add(trimmedEntry);
+      const dedupeKey = platform === "win32" ? trimmedEntry.toLowerCase() : trimmedEntry;
+      if (seen.has(dedupeKey)) {
+        continue;
+      }
+      seen.add(dedupeKey);
       merged.push(trimmedEntry);
     }
   }
@@ -327,10 +365,18 @@ export function readEnvironmentFromWindowsShell(
     typeof optionsOrExecFile === "function"
       ? ({} satisfies WindowsEnvironmentProbeOptions)
       : (optionsOrExecFile ?? {});
+  const hasCustomExecFile = typeof optionsOrExecFile === "function" || maybeExecFile !== undefined;
   const execFile: ExecFileSyncLike =
     typeof optionsOrExecFile === "function"
       ? optionsOrExecFile
       : (maybeExecFile ?? (execFileSync as ExecFileSyncLike));
+  if (!hasCustomExecFile && !options.loadProfile && names.length === 1 && names[0] === "PATH") {
+    const regPath = readWindowsRegistryPathSync(process.env, execFile);
+    if (regPath) {
+      const merged = mergePathValues(readEnvPath(process.env), regPath, "win32");
+      return merged ? { PATH: merged } : {};
+    }
+  }
   const args = windowsEnvironmentProbeArgs(names, options);
   for (const candidate of WINDOWS_SHELL_CANDIDATES) {
     const shell = resolveCommandOutsideWorkingFolder(candidate);
@@ -524,8 +570,12 @@ function isExecutableFile(
       return windowsPathExtensions.includes(extension.toUpperCase());
     }
     return fileSystem.canAccess(filePath, constants.X_OK);
-  } catch {
+  } catch (error) {
     if (platform !== "win32") return false;
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    // Missing files are the common case while scanning PATH x PATHEXT on Windows;
+    // skip the fallback accessSync syscall so each miss costs 1 syscall instead of 2.
+    if (code === "ENOENT" || code === "ENOTDIR") return false;
 
     // Windows App Execution Aliases (including winget.exe) are launchable reparse points,
     // but Node's stat call can fail with EACCES. F_OK still reflects whether Windows can
@@ -660,15 +710,24 @@ export function makeCommandPathResolver(
 }
 
 const COMMAND_PATH_CACHE_TTL_MS = 10_000;
-const COMMAND_PATH_CACHE_MAX_ENTRIES = 64;
+const COMMAND_PATH_NEGATIVE_CACHE_TTL_MS = 3_000;
+// On Windows, re-statting 30-60 earlier PATH directories on every cache hit
+// adds noticeable NTFS overhead; trust a validated hit briefly before re-statting.
+const WINDOWS_CACHE_REVALIDATE_INTERVAL_MS = 1_500;
+const COMMAND_PATH_CACHE_MAX_ENTRIES = 128;
 const commandPathCache = new Map<
   string,
   {
-    readonly resolved: string;
+    readonly resolved: string | null;
     readonly cachedAtMs: number;
+    validatedAtMs: number;
     readonly earlierDirs: ReadonlyArray<{ readonly dir: string; readonly mtimeMs: number | null }>;
   }
 >();
+
+export function clearCommandPathCache(): void {
+  commandPathCache.clear();
+}
 
 function readDirMtimeMs(dirPath: string): number | null {
   try {
@@ -687,23 +746,51 @@ export function resolveCommandPath(
     const env = options.env ?? process.env;
     const pathEnv = resolvePathEnvironmentVariable(env) ?? "";
     const pathExt = platform === "win32" ? resolveWindowsPathExtensions(env).join(";") : "";
-    const cacheKey = `${platform}\u0000${pathEnv}\u0000${pathExt}\u0000${command}`;
+    const cacheKey = `${platform}\u0000${pathEnv}\u0000${pathExt}\u0000${platform === "win32" ? command.toLowerCase() : command}`;
     const nowMs = Date.now();
     const cached = commandPathCache.get(cacheKey);
-    if (cached !== undefined && nowMs - cached.cachedAtMs < COMMAND_PATH_CACHE_TTL_MS) {
-      const windowsPathExtensions = platform === "win32" ? resolveWindowsPathExtensions(env) : [];
-      const earlierUnchanged = cached.earlierDirs.every(
-        (entry) => readDirMtimeMs(entry.dir) === entry.mtimeMs,
-      );
-      if (
-        earlierUnchanged &&
-        isExecutableFile(cached.resolved, platform, windowsPathExtensions, defaultCommandFileSystem)
-      ) {
-        return cached.resolved;
+    if (cached !== undefined) {
+      if (cached.resolved === null) {
+        if (nowMs - cached.cachedAtMs < COMMAND_PATH_NEGATIVE_CACHE_TTL_MS) {
+          return null;
+        }
+        commandPathCache.delete(cacheKey);
+      } else if (nowMs - cached.cachedAtMs < COMMAND_PATH_CACHE_TTL_MS) {
+        if (
+          platform === "win32" &&
+          process.platform === "win32" &&
+          nowMs - cached.validatedAtMs < WINDOWS_CACHE_REVALIDATE_INTERVAL_MS
+        ) {
+          return cached.resolved;
+        }
+        const windowsPathExtensions = platform === "win32" ? resolveWindowsPathExtensions(env) : [];
+        const earlierUnchanged = cached.earlierDirs.every(
+          (entry) => readDirMtimeMs(entry.dir) === entry.mtimeMs,
+        );
+        if (
+          earlierUnchanged &&
+          isExecutableFile(
+            cached.resolved,
+            platform,
+            windowsPathExtensions,
+            defaultCommandFileSystem,
+          )
+        ) {
+          cached.validatedAtMs = nowMs;
+          return cached.resolved;
+        }
+        commandPathCache.delete(cacheKey);
+      } else {
+        commandPathCache.delete(cacheKey);
       }
-      commandPathCache.delete(cacheKey);
     }
     const resolved = makeCommandPathResolverInternal(options, true)(command);
+    if (commandPathCache.size >= COMMAND_PATH_CACHE_MAX_ENTRIES) {
+      const oldestKey = commandPathCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        commandPathCache.delete(oldestKey);
+      }
+    }
     if (resolved !== null) {
       const resolvedDir = pathForPlatform(platform).dirname(resolved);
       const normalizedResolvedDir = platform === "win32" ? resolvedDir.toLowerCase() : resolvedDir;
@@ -715,13 +802,19 @@ export function resolveCommandPath(
         dir,
         mtimeMs: readDirMtimeMs(dir),
       }));
-      if (commandPathCache.size >= COMMAND_PATH_CACHE_MAX_ENTRIES) {
-        const oldestKey = commandPathCache.keys().next().value;
-        if (oldestKey !== undefined) {
-          commandPathCache.delete(oldestKey);
-        }
-      }
-      commandPathCache.set(cacheKey, { resolved, cachedAtMs: nowMs, earlierDirs });
+      commandPathCache.set(cacheKey, {
+        resolved,
+        cachedAtMs: nowMs,
+        validatedAtMs: nowMs,
+        earlierDirs,
+      });
+    } else {
+      commandPathCache.set(cacheKey, {
+        resolved: null,
+        cachedAtMs: nowMs,
+        validatedAtMs: nowMs,
+        earlierDirs: [],
+      });
     }
     return resolved;
   }
@@ -847,6 +940,7 @@ export function refreshWindowsPath(
       "win32",
     );
     if (mergedPath) env.PATH = mergedPath;
+    clearCommandPathCache();
   })().finally(() => {
     if (windowsPathRefreshesInFlight.get(env) === refresh) {
       windowsPathRefreshesInFlight.delete(env);

@@ -95,6 +95,24 @@ export interface AcpSpawnInput {
   readonly onSpawned?: (pid: number) => Effect.Effect<void>;
 }
 
+/**
+ * A launch that chose a shell keeps its choice: cmd.exe re-splits quoted
+ * argv (`bash -lc "fx acp"` → `bash -lc fx acp`), so wrappers like wsl.exe
+ * opt out. The rest start like every agent CLI (planCliSpawn).
+ */
+export function resolveAcpSpawnPlan(
+  spawn: Pick<AcpSpawnInput, "command" | "args" | "shell">,
+  env: NodeJS.ProcessEnv,
+) {
+  return spawn.shell === undefined
+    ? planCliSpawn(spawn.command, spawn.args, env)
+    : {
+        command: spawn.command,
+        args: spawn.args,
+        options: spawn.shell ? { shell: true as const } : {},
+      };
+}
+
 export interface AcpSessionSetup {
   readonly meta?: Readonly<Record<string, Schema.Json>>;
   readonly additionalDirectories?: ReadonlyArray<string>;
@@ -644,17 +662,7 @@ const makeAcpSessionRuntime = (
         ? options.spawn.env
         : { ...process.env, ...options.spawn.env }
       : undefined;
-    // A launch that chose a shell keeps its choice: cmd.exe re-splits quoted
-    // argv (`bash -lc "fx acp"` → `bash -lc fx acp`), so wrappers like wsl.exe
-    // opt out. The rest start like every agent CLI (planCliSpawn).
-    const plan =
-      options.spawn.shell === undefined
-        ? planCliSpawn(options.spawn.command, options.spawn.args, spawnEnv ?? process.env)
-        : {
-            command: options.spawn.command,
-            args: options.spawn.args,
-            options: options.spawn.shell ? { shell: true as const } : {},
-          };
+    const plan = resolveAcpSpawnPlan(options.spawn, spawnEnv ?? process.env);
     const child = yield* spawner
       .spawn(
         makeCommandWithShell(

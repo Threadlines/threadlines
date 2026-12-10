@@ -11,7 +11,12 @@ export function refreshProviderInstanceEnvironment(
   target: NodeJS.ProcessEnv,
   baseEnv: NodeJS.ProcessEnv = process.env,
 ): void {
-  Object.assign(target, mergeProviderInstanceEnvironment(environment, baseEnv));
+  const merged = mergeProviderInstanceEnvironment(environment, baseEnv);
+  for (const [key, value] of Object.entries(merged)) {
+    if (value !== undefined) {
+      setEnvVar(target, key, value);
+    }
+  }
 }
 
 export function mergeProviderInstanceEnvironment(

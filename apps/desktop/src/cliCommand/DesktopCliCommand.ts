@@ -26,6 +26,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import { resolveWindowsRegExecutable } from "@threadlines/shared/shell";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
@@ -434,6 +435,38 @@ $key.Close()
 [Environment]::SetEnvironmentVariable('THREADLINES_PATH_CHANGED', $null, 'User')
 `;
 
+/**
+ * Parses `reg.exe query HKCU\Environment /v Path` output into a typed
+ * `WindowsUserPath`, avoiding a ~600 ms PowerShell cold start on Settings open.
+ * Returns `undefined` when the output is unrecognized so the caller can fall
+ * back to PowerShell.
+ */
+function parseRegUserPath(stdout: string): WindowsUserPath | undefined {
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    const match = /^Path[ \t]+(REG_EXPAND_SZ|REG_SZ)[ \t]+/i.exec(trimmed);
+    if (!match) continue;
+    const rawType = match[1]!.toUpperCase();
+    const value = trimmed.slice(match[0].length);
+    return {
+      value,
+      kind: rawType === "REG_EXPAND_SZ" ? "ExpandString" : "String",
+    };
+  }
+  return undefined;
+}
+
+const readUserPathViaPowerShell = (spawner: ChildProcessSpawner.ChildProcessSpawner["Service"]) =>
+  runPowerShell(spawner, READ_USER_PATH).pipe(
+    Effect.flatMap(({ exitCode, stdout, stderr }) =>
+      exitCode === 0
+        ? decodeWindowsUserPath(stdout)
+        : Effect.fail(
+            new CliCommandFailure({ message: stderr.trim() || "Couldn't read your PATH." }),
+          ),
+    ),
+  );
+
 export const makeSystem = (
   spawner: ChildProcessSpawner.ChildProcessSpawner["Service"],
 ): CliCommandSystem => ({
@@ -448,14 +481,24 @@ export const makeSystem = (
         );
       }),
     ),
-  readUserPath: runPowerShell(spawner, READ_USER_PATH).pipe(
-    Effect.flatMap(({ exitCode, stdout, stderr }) =>
-      exitCode === 0
-        ? decodeWindowsUserPath(stdout)
-        : Effect.fail(
-            new CliCommandFailure({ message: stderr.trim() || "Couldn't read your PATH." }),
-          ),
-    ),
+  readUserPath: runProgram(spawner, resolveWindowsRegExecutable(), [
+    "query",
+    "HKCU\\Environment",
+    "/v",
+    "Path",
+  ]).pipe(
+    Effect.flatMap(({ exitCode, stdout, stderr }) => {
+      if (exitCode === 0) {
+        const parsed = parseRegUserPath(stdout);
+        if (parsed !== undefined) {
+          return Effect.succeed(parsed);
+        }
+      } else if (/unable to find the specified registry key or value/i.test(stderr)) {
+        return Effect.succeed(null);
+      }
+      return readUserPathViaPowerShell(spawner);
+    }),
+    Effect.catch(() => readUserPathViaPowerShell(spawner)),
   ),
   writeUserPath: (userPath) =>
     runPowerShell(spawner, WRITE_USER_PATH, {

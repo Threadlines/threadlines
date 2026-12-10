@@ -12,6 +12,7 @@ import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import { ChildProcessSpawner } from "effect/process";
 
+import { planCliSpawn } from "../../cliSpawn.ts";
 import { ServerConfig } from "../../config.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
 import { ProviderAuthSessions } from "../auth/ProviderAuthSessions.ts";
@@ -216,7 +217,10 @@ it.layer(NodeServices.layer)("ProviderAccounts", (it) => {
 
       expect((yield* settings.getSettings).providerInstances[instanceId]).toBeUndefined();
       expect(yield* fileSystem.exists(folder)).toBe(false);
-      expect(spawned.map((entry) => [entry.command, ...entry.args])).toEqual([["codex", "logout"]]);
+      const expectedSignOut = planCliSpawn("codex", ["logout"], process.env);
+      expect(spawned.map((entry) => [entry.command, ...entry.args])).toEqual([
+        [expectedSignOut.command, ...expectedSignOut.args],
+      ]);
       expect(spawned[0]?.env.CODEX_HOME).toBe(folder);
       expect(
         yield* fileSystem.exists(
