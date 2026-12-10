@@ -281,6 +281,7 @@ export function findHiddenCharacters(text: string): string[] {
 interface Redirect {
   readonly op: string;
   readonly target: string;
+  readonly fd?: string;
 }
 
 interface ShellHeredoc {
@@ -297,6 +298,12 @@ interface SimpleCommand {
   readonly pipeline: number;
   /** Its position in that pipeline (0 = first stage). */
   readonly stage: number;
+  /** True when this command sits inside a compound group (`(...)` or `{...}`) fed by a pipe. */
+  readonly groupPipedIn: boolean;
+  /** True when this command runs inside a `(...)` subshell (so `exec` redirects do not escape). */
+  readonly inSubshell: boolean;
+  /** Redirects attached to an enclosing compound group (`{ ...; } < file`). */
+  readonly groupRedirects: Redirect[];
 }
 
 interface LexResult {
@@ -514,8 +521,16 @@ function lexShell(text: string, dialect: ShellDialect): LexResult {
   let inWord = false;
   let wordWasQuoted = false;
   let pendingRedirect: string | null = null;
+  let pendingRedirectFd: string | undefined = undefined;
   let pipeline = 0;
   let stage = 0;
+  let lastEndedWithPipe = false;
+  const groupStack: Array<{
+    readonly kind: "(" | "{";
+    readonly pipedIn: boolean;
+    readonly commandStartIndex: number;
+  }> = [];
+  let lastClosedGroup: { readonly start: number; readonly end: number } | null = null;
   const pendingHeredocs: Array<{
     delimiter: string;
     stripTabs: boolean;
@@ -536,9 +551,15 @@ function lexShell(text: string, dialect: ShellDialect): LexResult {
           target: commandHeredocs,
         });
       }
-      redirects.push({ op: pendingRedirect, target: word });
+      redirects.push({
+        op: pendingRedirect,
+        target: word,
+        ...(pendingRedirectFd !== undefined ? { fd: pendingRedirectFd } : {}),
+      });
       pendingRedirect = null;
+      pendingRedirectFd = undefined;
     } else if (!(words.length === 0 && word === "!")) {
+      lastClosedGroup = null;
       words.push(word);
     }
     word = "";
@@ -547,7 +568,17 @@ function lexShell(text: string, dialect: ShellDialect): LexResult {
   };
   const finishCommand = (next: "pipe" | "list") => {
     finishWord();
-    if (words.length > 0 || redirects.length > 0) {
+    if (words.length === 0 && redirects.length > 0 && lastClosedGroup !== null) {
+      // Redirects immediately following `)` or `}` apply to the closed group.
+      for (let i = lastClosedGroup.start; i < lastClosedGroup.end; i += 1) {
+        commands[i]!.groupRedirects.push(...redirects);
+      }
+      if (commandHeredocs.length > 0) {
+        for (let i = lastClosedGroup.start; i < lastClosedGroup.end; i += 1) {
+          commands[i]!.heredocs.push(...commandHeredocs);
+        }
+      }
+    } else if (words.length > 0 || redirects.length > 0) {
       commands.push({
         words,
         redirects,
@@ -555,6 +586,9 @@ function lexShell(text: string, dialect: ShellDialect): LexResult {
         substitutions: commandSubstitutions,
         pipeline,
         stage,
+        groupPipedIn: groupStack.some((entry) => entry.pipedIn),
+        inSubshell: groupStack.some((entry) => entry.kind === "("),
+        groupRedirects: [],
       });
     }
     words = [];
@@ -562,11 +596,15 @@ function lexShell(text: string, dialect: ShellDialect): LexResult {
     commandHeredocs = [];
     commandSubstitutions = [];
     pendingRedirect = null;
+    pendingRedirectFd = undefined;
+    lastClosedGroup = null;
     if (next === "pipe") {
       stage += 1;
+      lastEndedWithPipe = true;
     } else {
       pipeline += 1;
       stage = 0;
+      lastEndedWithPipe = false;
     }
   };
   /** Lines that start inside a quote, substitution or continuation hold no comments. */
@@ -703,7 +741,18 @@ function lexShell(text: string, dialect: ShellDialect): LexResult {
     }
 
     if (char === "\n") {
-      finishCommand("list");
+      // A newline right after `|` continues the pipeline onto the next line.
+      if (
+        !(
+          lastEndedWithPipe &&
+          !inWord &&
+          words.length === 0 &&
+          redirects.length === 0 &&
+          pendingRedirect === null
+        )
+      ) {
+        finishCommand("list");
+      }
       index += 1;
       // Heredoc bodies follow the line that opened them.
       while (pendingHeredocs.length > 0) {
@@ -748,17 +797,46 @@ function lexShell(text: string, dialect: ShellDialect): LexResult {
       !inWord &&
       (dialect === "powershell" || /^[\s;]?$/.test(text[index + 1] ?? ""))
     ) {
-      finishCommand("list");
+      if (char === "{") {
+        const pipedIn = lastEndedWithPipe || groupStack.some((entry) => entry.pipedIn);
+        finishCommand("list");
+        groupStack.push({ kind: "{", pipedIn, commandStartIndex: commands.length });
+      } else {
+        finishCommand("list");
+        const closed = groupStack.pop();
+        if (closed !== undefined) {
+          lastClosedGroup = { start: closed.commandStartIndex, end: commands.length };
+        }
+      }
       index += 1;
       continue;
     }
     if (char === "}" && dialect === "powershell") {
       finishCommand("list");
+      const closed = groupStack.pop();
+      if (closed !== undefined) {
+        lastClosedGroup = { start: closed.commandStartIndex, end: commands.length };
+      }
       index += 1;
       continue;
     }
 
-    if (char === ";" || char === "(" || char === ")") {
+    if (char === "(" || char === ")") {
+      if (char === "(") {
+        const pipedIn = lastEndedWithPipe || groupStack.some((entry) => entry.pipedIn);
+        finishCommand("list");
+        groupStack.push({ kind: "(", pipedIn, commandStartIndex: commands.length });
+      } else {
+        finishCommand("list");
+        const closed = groupStack.pop();
+        if (closed !== undefined) {
+          lastClosedGroup = { start: closed.commandStartIndex, end: commands.length };
+        }
+      }
+      index += 1;
+      continue;
+    }
+    if (char === ";") {
       finishCommand("list");
       index += 1;
       continue;
@@ -798,11 +876,17 @@ function lexShell(text: string, dialect: ShellDialect): LexResult {
         // `2>&1` duplicates a descriptor; anything else is a file.
         const target = /^[0-9-]+/.exec(text.slice(afterFd + op.length))?.[0];
         if (target !== undefined) {
+          redirects.push({
+            op,
+            target,
+            ...(fdMatch.length > 0 ? { fd: fdMatch } : {}),
+          });
           index = afterFd + op.length + target.length;
           continue;
         }
       }
       pendingRedirect = op;
+      pendingRedirectFd = fdMatch.length > 0 ? fdMatch : undefined;
       index = afterFd + op.length;
       continue;
     }
@@ -1798,9 +1882,76 @@ export interface ExtractedShellCommand {
   readonly pipedInputs: ReadonlyArray<string>;
   readonly substitutions: ReadonlyArray<string>;
   readonly substitutionHeredocs: ReadonlyArray<string>;
+  /** True when a pipe, heredoc, here-string, non-stdin file redirect, or fd
+   *  duplication supplies stdin (fd 0) to this command. */
+  readonly stdinSupplied?: boolean;
 }
 
 const STDIN_EMITTERS: ReadonlySet<string> = new Set(["cat", "echo", "printf"]);
+const SELF_STDIN_PATHS: ReadonlySet<string> = new Set([
+  "/dev/stdin",
+  "/dev/fd/0",
+  "/proc/self/fd/0",
+]);
+
+function isSelfStdinPath(target: string): boolean {
+  return SELF_STDIN_PATHS.has(target.trim());
+}
+
+/**
+ * Evaluates ordered redirects to determine whether fd 0 has input supplied
+ * (rather than reading an empty/unattached inherited stdin).
+ */
+function resolveStdinSupplied(
+  command: SimpleCommand,
+  inheritedStdinSupplied: boolean,
+  scriptOpenInputFds: ReadonlySet<string>,
+): { readonly stdinSupplied: boolean; readonly openedInputFds: ReadonlySet<string> } {
+  let stdinSupplied = inheritedStdinSupplied || command.stage > 0 || command.groupPipedIn;
+  const openInputFds = new Set<string>(scriptOpenInputFds);
+  const allRedirects = [...command.groupRedirects, ...command.redirects];
+
+  for (const redirect of allRedirects) {
+    const targetFd = redirect.fd ?? "0";
+    if (redirect.op === "<<" || redirect.op === "<<-" || redirect.op === "<<<") {
+      if (targetFd === "0") {
+        stdinSupplied = true;
+      } else {
+        openInputFds.add(targetFd);
+      }
+      continue;
+    }
+    if (redirect.op === "<" || redirect.op === "<>") {
+      const realInput = !isSelfStdinPath(redirect.target);
+      if (targetFd === "0") {
+        if (realInput) {
+          stdinSupplied = true;
+        }
+      } else if (realInput || stdinSupplied) {
+        openInputFds.add(targetFd);
+      }
+      continue;
+    }
+    if (redirect.op === "<&") {
+      if (targetFd === "0") {
+        if (redirect.target === "-") {
+          // Closed stdin returns EBADF immediately instead of blocking.
+          stdinSupplied = true;
+        } else if (redirect.target !== "0" && openInputFds.has(redirect.target)) {
+          stdinSupplied = true;
+        }
+      } else if (redirect.target === "-") {
+        openInputFds.delete(targetFd);
+      } else if (redirect.target === "0") {
+        if (stdinSupplied) openInputFds.add(targetFd);
+      } else if (openInputFds.has(redirect.target)) {
+        openInputFds.add(targetFd);
+      }
+    }
+  }
+
+  return { stdinSupplied, openedInputFds: openInputFds };
+}
 
 function collectSubstitutionHeredocs(
   text: string,
@@ -1825,9 +1976,12 @@ function collectExtractedShellCommands(
   dialect: ShellDialect,
   depth: number,
   out: ExtractedShellCommand[],
+  inheritedStdinSupplied = false,
 ): void {
   if (depth > 4) return;
   const lexed = lexShell(text, dialect);
+  const scriptOpenInputFds = new Set<string>();
+  let scriptStdinSupplied = inheritedStdinSupplied;
   const stagesByPipeline = new Map<
     number,
     Array<{
@@ -1840,7 +1994,20 @@ function collectExtractedShellCommands(
 
   for (const command of lexed.commands) {
     const { name, rawName, args, inline } = unwrapCommand(command.words);
-    const hereStrings = command.redirects
+    const { stdinSupplied, openedInputFds } = resolveStdinSupplied(
+      command,
+      scriptStdinSupplied,
+      scriptOpenInputFds,
+    );
+    // Top-level `exec 3<file` or `exec <file` persists the redirected fd for
+    // subsequent commands; inside a `(...)` subshell the redirect ends with the subshell.
+    if (name === "exec" && args.length === 0 && !command.inSubshell) {
+      scriptStdinSupplied = stdinSupplied;
+      for (const fd of openedInputFds) {
+        scriptOpenInputFds.add(fd);
+      }
+    }
+    const hereStrings = [...command.groupRedirects, ...command.redirects]
       .filter((redirect) => redirect.op === "<<<")
       .map((redirect) => redirect.target);
     const stages = stagesByPipeline.get(command.pipeline) ?? [];
@@ -1877,6 +2044,7 @@ function collectExtractedShellCommands(
         pipedInputs,
         substitutions: command.substitutions,
         substitutionHeredocs,
+        stdinSupplied,
       });
 
       if (inline !== null && inline.length > 0) {
@@ -1885,26 +2053,27 @@ function collectExtractedShellCommands(
           POWERSHELLS.has(name) ? "powershell" : dialect,
           depth + 1,
           out,
+          stdinSupplied,
         );
       }
 
       if ((SHELLS.has(name) || POWERSHELLS.has(name)) && inline === null) {
         const innerDialect: ShellDialect = POWERSHELLS.has(name) ? "powershell" : dialect;
         for (const heredoc of command.heredocs) {
-          collectExtractedShellCommands(heredoc.body, innerDialect, depth + 1, out);
+          collectExtractedShellCommands(heredoc.body, innerDialect, depth + 1, out, false);
         }
         for (const hereString of hereStrings) {
-          collectExtractedShellCommands(hereString, innerDialect, depth + 1, out);
+          collectExtractedShellCommands(hereString, innerDialect, depth + 1, out, false);
         }
         for (const piped of pipedInputs) {
-          collectExtractedShellCommands(piped, innerDialect, depth + 1, out);
+          collectExtractedShellCommands(piped, innerDialect, depth + 1, out, false);
         }
       }
     }
   }
 
   for (const inner of lexed.substitutions) {
-    collectExtractedShellCommands(inner, dialect, depth + 1, out);
+    collectExtractedShellCommands(inner, dialect, depth + 1, out, false);
   }
 }
 

@@ -158,6 +158,8 @@ export interface WorkLogEntry {
   /** Tail of the streamed command output, retained for inline failure
    *  context and the expandable output view on command rows. */
   outputPreview?: string;
+  /** ISO timestamp of the latest streamed command output update, when available. */
+  outputUpdatedAt?: string;
   /**
    * What an MCP tool call answered, as text: its structured result when the
    * provider kept one (Codex), else its text content (Codex, Claude's
@@ -3196,12 +3198,32 @@ function toDerivedWorkLogEntry(
     asTrimmedString(payload?.streamKind) === "command_output"
   ) {
     const rawOutput = asTrimmedString(payload?.detail);
+    const byteCount = typeof payload?.byteCount === "number" ? payload.byteCount : 0;
+    if (rawOutput || byteCount > 0) {
+      entry.outputUpdatedAt = activity.createdAt;
+    }
     if (rawOutput) {
       const { output, exitCode } = stripTrailingExitCode(rawOutput);
       const lifted = output ? liftLeadingExitCode(output) : { output: null };
       if (lifted.output) {
         entry.outputPreview = lifted.output;
       }
+      const resolvedExitCode = exitCode ?? lifted.exitCode;
+      if (resolvedExitCode !== undefined) {
+        entry.exitCode = resolvedExitCode;
+      }
+    }
+  } else if (activity.kind === "tool.updated" && itemType === "command_execution") {
+    const itemAggregatedOutput = asTrimmedString(
+      asRecord(asRecord(payload?.data)?.item)?.aggregatedOutput,
+    );
+    if (itemAggregatedOutput) {
+      const { output, exitCode } = stripTrailingExitCode(itemAggregatedOutput);
+      const lifted = output ? liftLeadingExitCode(output) : { output: null };
+      if (lifted.output) {
+        entry.outputPreview = lifted.output;
+      }
+      entry.outputUpdatedAt = activity.createdAt;
       const resolvedExitCode = exitCode ?? lifted.exitCode;
       if (resolvedExitCode !== undefined) {
         entry.exitCode = resolvedExitCode;
@@ -3808,6 +3830,11 @@ function mergeDerivedWorkLogEntries(
   const rawCommand = next.rawCommand ?? previous.rawCommand;
   const description = next.description ?? previous.description;
   const outputPreview = next.outputPreview ?? previous.outputPreview;
+  const outputUpdatedAt =
+    next.outputUpdatedAt ??
+    (next.outputPreview && next.outputPreview !== previous.outputPreview
+      ? next.createdAt
+      : previous.outputUpdatedAt);
   const toolResult = next.toolResult ?? previous.toolResult;
   const exitCode = next.exitCode ?? previous.exitCode;
   const images = mergeWorkLogImages(previous.images, next.images);
@@ -3845,6 +3872,7 @@ function mergeDerivedWorkLogEntries(
     ...(rawCommand ? { rawCommand } : {}),
     ...(description ? { description } : {}),
     ...(outputPreview ? { outputPreview } : {}),
+    ...(outputUpdatedAt ? { outputUpdatedAt } : {}),
     ...(toolResult ? { toolResult } : {}),
     ...(mcpCall ? { mcpCall } : {}),
     ...(exitCode !== undefined ? { exitCode } : {}),

@@ -30,6 +30,31 @@ export function mergeProviderInstanceEnvironment(
 }
 
 /**
+ * Non-interactive git defaults applied to agent provider process environments
+ * before per-instance custom variables are merged. Overrides inherited shell
+ * editor/prompt settings (such as `GIT_EDITOR=vim` or `code --wait`) so agent
+ * git commands never block waiting for interactive input, while letting an
+ * explicit per-instance override win and leaving user terminals untouched.
+ * Git's `editor.c` treats `:` as a built-in no-op on macOS, Linux, and Windows.
+ */
+export const NON_INTERACTIVE_AGENT_GIT_ENV: Readonly<Record<string, string>> = {
+  GIT_TERMINAL_PROMPT: "0",
+  GIT_EDITOR: ":",
+  GIT_SEQUENCE_EDITOR: ":",
+};
+
+export function withNonInteractiveAgentGitEnv(
+  baseEnv: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): NodeJS.ProcessEnv {
+  const next: NodeJS.ProcessEnv = { ...baseEnv };
+  for (const [name, value] of Object.entries(NON_INTERACTIVE_AGENT_GIT_ENV)) {
+    setEnvVar(next, name, value, platform);
+  }
+  return next;
+}
+
+/**
  * Removes environment variable entries matching `names` from a plain object
  * copy of an environment. On Windows, matches case-insensitively because
  * spreading `process.env` produces a case-sensitive JS object whose differently

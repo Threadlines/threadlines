@@ -539,6 +539,172 @@ describe("MessagesTimeline", () => {
     }
   });
 
+  it("shows a quiet stall nudge with Cancel turn when a foreground command has no output for 3m", async () => {
+    const onInterrupt = vi.fn();
+    const fourMinutesAgo = new Date(Date.now() - 4 * 60 * 1_000).toISOString();
+    const screen = await render(
+      <MessagesTimeline
+        {...buildProps()}
+        isWorking
+        activeTurnStartedAt={fourMinutesAgo}
+        onInterrupt={onInterrupt}
+        timelineEntries={[
+          {
+            id: "entry-stalled-command",
+            kind: "work",
+            createdAt: fourMinutesAgo,
+            entry: {
+              id: "work-stalled-command",
+              createdAt: fourMinutesAgo,
+              label: "Ran command",
+              tone: "tool",
+              itemType: "command_execution",
+              command: "git commit -q -F - < /dev/stdin",
+              executionState: "running",
+            },
+          },
+        ]}
+      />,
+    );
+
+    try {
+      const stall = document.querySelector<HTMLElement>("[data-turn-working-stall='true']");
+      expect(stall).not.toBeNull();
+      expect(stall?.textContent).toContain("No output for 4m");
+      expect(stall?.textContent).toContain("may be waiting for input");
+      const cancelButton = page.getByRole("button", { name: "Cancel turn" });
+      await expect.element(cancelButton).toBeVisible();
+      await cancelButton.click();
+      expect(onInterrupt).toHaveBeenCalledTimes(1);
+    } finally {
+      await screen.unmount();
+    }
+  });
+
+  it("says 'No new output' below the last printed line when a command prints and then goes quiet", async () => {
+    const fiveMinutesAgo = new Date(Date.now() - 5 * 60 * 1_000).toISOString();
+    const fourMinutesAgo = new Date(Date.now() - 4 * 60 * 1_000).toISOString();
+    const screen = await render(
+      <MessagesTimeline
+        {...buildProps()}
+        isWorking
+        activeTurnStartedAt={fiveMinutesAgo}
+        onInterrupt={vi.fn()}
+        timelineEntries={[
+          {
+            id: "entry-quiet-after-output",
+            kind: "work",
+            createdAt: fiveMinutesAgo,
+            entry: {
+              id: "work-quiet-after-output",
+              createdAt: fiveMinutesAgo,
+              label: "Ran command",
+              tone: "tool",
+              itemType: "command_execution",
+              command: "npm publish",
+              executionState: "running",
+              outputPreview: "Proceed? [y/N]\n",
+              outputUpdatedAt: fourMinutesAgo,
+            },
+          },
+        ]}
+      />,
+    );
+
+    try {
+      const output = document.querySelector<HTMLElement>("[data-turn-working-output='true']");
+      expect(output?.textContent).toBe("Proceed? [y/N]");
+      const stall = document.querySelector<HTMLElement>("[data-turn-working-stall='true']");
+      expect(stall).not.toBeNull();
+      expect(stall?.textContent).toContain("No new output for 4m");
+      expect(stall?.textContent).toContain("may be waiting for input");
+    } finally {
+      await screen.unmount();
+    }
+  });
+
+  it("surfaces a hung sibling command even when a newer command has recent output, and hides while waiting on approval", async () => {
+    const fiveMinutesAgo = new Date(Date.now() - 5 * 60 * 1_000).toISOString();
+    const tenSecondsAgo = new Date(Date.now() - 10 * 1_000).toISOString();
+    const screen = await render(
+      <MessagesTimeline
+        {...buildProps()}
+        isWorking
+        activeTurnStartedAt={fiveMinutesAgo}
+        onInterrupt={vi.fn()}
+        timelineEntries={[
+          {
+            id: "entry-hung-sibling",
+            kind: "work",
+            createdAt: fiveMinutesAgo,
+            entry: {
+              id: "work-hung-sibling",
+              createdAt: fiveMinutesAgo,
+              label: "git commit",
+              tone: "tool",
+              itemType: "command_execution",
+              command: "git commit -q -F - < /dev/stdin",
+              executionState: "running",
+            },
+          },
+          {
+            id: "entry-active-sibling",
+            kind: "work",
+            createdAt: tenSecondsAgo,
+            entry: {
+              id: "work-active-sibling",
+              createdAt: tenSecondsAgo,
+              label: "Running tests",
+              tone: "tool",
+              itemType: "command_execution",
+              command: "pnpm test",
+              executionState: "running",
+              outputPreview: "PASS src/a.test.ts\n",
+              outputUpdatedAt: tenSecondsAgo,
+            },
+          },
+        ]}
+      />,
+    );
+
+    try {
+      const stall = document.querySelector<HTMLElement>("[data-turn-working-stall='true']");
+      expect(stall).not.toBeNull();
+      expect(stall?.textContent).toContain("no output for 5m");
+      expect(stall?.textContent).toContain("may be waiting for input");
+
+      // While waiting for user approval, the stall nudge is suppressed.
+      await screen.rerender(
+        <MessagesTimeline
+          {...buildProps()}
+          isWorking
+          activeStatusLabel="Waiting for approval"
+          activeTurnStartedAt={fiveMinutesAgo}
+          onInterrupt={vi.fn()}
+          timelineEntries={[
+            {
+              id: "entry-hung-sibling",
+              kind: "work",
+              createdAt: fiveMinutesAgo,
+              entry: {
+                id: "work-hung-sibling",
+                createdAt: fiveMinutesAgo,
+                label: "git commit",
+                tone: "tool",
+                itemType: "command_execution",
+                command: "git commit -q -F - < /dev/stdin",
+                executionState: "running",
+              },
+            },
+          ]}
+        />,
+      );
+      expect(document.querySelector("[data-turn-working-stall='true']")).toBeNull();
+    } finally {
+      await screen.unmount();
+    }
+  });
+
   it("names the step a side answer is on, on its one line, without moving Stop", async () => {
     const astra = ThreadParticipantId.make("7a0b1c2d-3e4f-4a5b-8c6d-7e8f9a0b1c2d");
     const sideTurnId = SideTurnId.make("side-live");

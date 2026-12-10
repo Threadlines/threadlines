@@ -85,6 +85,7 @@ import { readProviderStatusCache, resolveProviderStatusCachePath } from "../prov
 import {
   mergeProviderInstanceEnvironment,
   refreshProviderInstanceEnvironment,
+  withNonInteractiveAgentGitEnv,
 } from "../ProviderInstanceEnvironment.ts";
 import { enrichProviderSnapshotWithVersionAdvisory } from "../providerMaintenance.ts";
 import { throwawayClaudeSpawnViolation } from "../claudeThrowawayIsolation.ts";
@@ -235,10 +236,9 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv> = {
       const eventLoggers = yield* ProviderEventLoggers;
       const serverConfig = yield* ServerConfig;
       const serverSettings = yield* ServerSettingsService;
-      const processEnv = mergeProviderInstanceEnvironment(
-        environment,
-        claudeInstanceBaseEnvironment(config),
-      );
+      const baseEnvironment = () =>
+        withNonInteractiveAgentGitEnv(claudeInstanceBaseEnvironment(config));
+      const processEnv = mergeProviderInstanceEnvironment(environment, baseEnvironment());
       const fallbackContinuationIdentity = defaultProviderContinuationIdentity({
         driverKind: DRIVER_KIND,
         instanceId,
@@ -627,11 +627,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv> = {
         getSettings: Effect.gen(function* () {
           // From the same filtered base the instance started with: an account
           // must not pick the server's ambient credentials back up.
-          refreshProviderInstanceEnvironment(
-            environment,
-            processEnv,
-            claudeInstanceBaseEnvironment(config),
-          );
+          refreshProviderInstanceEnvironment(environment, processEnv, baseEnvironment());
           maintenanceCapabilities = yield* resolveMaintenanceCapabilities;
           return effectiveConfig;
         }),

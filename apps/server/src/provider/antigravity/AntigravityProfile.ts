@@ -13,6 +13,7 @@
  */
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
+import { readEnvVar, setEnvVar } from "../ProviderInstanceEnvironment.ts";
 import * as fs from "node:fs/promises";
 import { join, resolve } from "node:path";
 
@@ -166,10 +167,20 @@ export function antigravityEnvironment(input: {
   env.SSH_CONNECTION = input.base.SSH_CONNECTION?.trim() || SSH_CONNECTION_STAND_IN;
   env.BROWSER = noopBrowser(input.platform, input.base);
   // Keep subcommands run by the agent non-interactive so pagers and git prompts never hang.
+  // Respect an explicit value already placed in `input.base` (for example from a
+  // provider instance's custom environment variables).
   env.PAGER = "cat";
   env.GH_PAGER = "cat";
   env.GIT_PAGER = "cat";
-  env.GIT_TERMINAL_PROMPT = "0";
+  if (readEnvVar(env, "GIT_TERMINAL_PROMPT", input.platform) === undefined) {
+    setEnvVar(env, "GIT_TERMINAL_PROMPT", "0", input.platform);
+  }
+  if (readEnvVar(env, "GIT_EDITOR", input.platform) === undefined) {
+    setEnvVar(env, "GIT_EDITOR", ":", input.platform);
+  }
+  if (readEnvVar(env, "GIT_SEQUENCE_EDITOR", input.platform) === undefined) {
+    setEnvVar(env, "GIT_SEQUENCE_EDITOR", ":", input.platform);
+  }
   if (input.platform === "linux" && !env.SSL_CERT_FILE?.trim() && !env.SSL_CERT_DIR?.trim()) {
     const certFile = resolveLinuxSslCertFile(input.base, input.pathExists ?? existsSync);
     if (certFile) env.SSL_CERT_FILE = certFile;

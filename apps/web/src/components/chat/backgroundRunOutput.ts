@@ -154,41 +154,298 @@ function useOutputFileLine(
 
 /** The command the agent is running right now, as the working row knows it. */
 export interface LiveCommandOutput {
+  /** Stable work-log entry id for per-command tracking across parallel calls. */
+  readonly id: string;
   /** The provider tool call that started it, to ask the live session by. */
   readonly toolCallId: string | null;
+  /** Short human-readable label for the command (shown when parallel commands run). */
+  readonly label: string;
+  /** ISO timestamp when this foreground command started. */
+  readonly startedAt: string;
   /** Output the provider streamed onto the step (Codex), when it did. */
   readonly streamedOutput: string | null;
+  /** ISO timestamp of the latest streamed output chunk, when known. */
+  readonly outputUpdatedAt: string | null;
+}
+
+/** Silence duration after which a running foreground shell command surfaces a
+ *  quiet stall nudge so the user never sits on an unnoticed hang. */
+export const FOREGROUND_COMMAND_STALL_THRESHOLD_MS = 3 * 60 * 1_000;
+
+export interface LiveStalledCommand {
+  readonly command: LiveCommandOutput;
+  readonly silentSinceMs: number;
+  readonly silentMinutes: number;
+  /** True when more than one foreground command is currently running. */
+  readonly hasSiblings: boolean;
+}
+
+export interface LiveCommandsStatus {
+  /** The newest printed line among the running foreground commands. */
+  readonly outputLine: string | null;
+  /** Longest-silent running foreground command past the stall threshold, if any. */
+  readonly stalled: LiveStalledCommand | null;
+}
+
+interface PolledCommandObservation {
+  readonly line: string | null;
+  /** Last observed byte count from `readCommandOutput` (`null` until a `running` response). */
+  readonly totalBytes: number | null;
+  /** Wall-clock time when polled output was last observed changing (or first seen non-empty). */
+  readonly lastOutputAtMs: number | null;
+  /** True once the server answered `unavailable` so we stop polling this call. */
+  readonly stopped: boolean;
+}
+
+export function commandSilentSinceMs(
+  command: Pick<LiveCommandOutput, "startedAt" | "outputUpdatedAt">,
+  polledLastOutputAtMs: number | null,
+): number | null {
+  const startedAtMs = Date.parse(command.startedAt);
+  if (!Number.isFinite(startedAtMs)) {
+    return null;
+  }
+  const streamedAtMs = command.outputUpdatedAt ? Date.parse(command.outputUpdatedAt) : Number.NaN;
+  return Math.max(
+    startedAtMs,
+    Number.isFinite(streamedAtMs) ? streamedAtMs : -Infinity,
+    polledLastOutputAtMs ?? -Infinity,
+  );
 }
 
 /**
- * The newest line the command the agent is running now has printed. Streamed
- * output is read off the step; otherwise the row asks the thread's live
- * session, which answers until the command ends (Claude), or says at once
- * that it can't (a provider that streams, before its first output).
+ * Observes every currently running foreground command in the active exchange:
+ * - Polls `readCommandOutput` (Claude, OpenCode) for both live output preview
+ *   and `totalBytes` progress, stopping per call once the server answers
+ *   `unavailable` (streaming-only providers like Codex/Pi/ACP/Muse/Cursor).
+ * - Tracks silence independently per command so a noisy parallel command or
+ *   reasoning update cannot hide a silently hung sibling.
+ * - Schedules a single deadline timer at `stallThresholdMs` (and once per
+ *   minute after) so unchanged output still transitions into the stall nudge.
+ */
+export function useLiveCommandsStatus(
+  environmentId: EnvironmentId | null,
+  threadId: ThreadId | null,
+  commands: ReadonlyArray<LiveCommandOutput>,
+  options?: {
+    readonly active?: boolean;
+    readonly stallThresholdMs?: number;
+  },
+): LiveCommandsStatus {
+  const active = options?.active ?? true;
+  const stallThresholdMs = options?.stallThresholdMs ?? FOREGROUND_COMMAND_STALL_THRESHOLD_MS;
+  const [polledByKey, setPolledByKey] = useState<ReadonlyMap<string, PolledCommandObservation>>(
+    () => new Map(),
+  );
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  const commandsKey =
+    active && environmentId !== null && threadId !== null && commands.length > 0
+      ? commands.map((command) => `${command.id}\u0000${command.toolCallId ?? ""}`).join("\u0001")
+      : "";
+  const latestCommands = useEffectEvent(() => commands);
+
+  useEffect(() => {
+    if (!active || environmentId === null || threadId === null || commandsKey.length === 0) {
+      return;
+    }
+    const readCommandOutput = readEnvironmentApi(environmentId)?.backgroundRuns?.readCommandOutput;
+    if (!readCommandOutput) {
+      return;
+    }
+
+    let cancelled = false;
+    let timer: number | undefined;
+    const stoppedKeys = new Set<string>();
+
+    const poll = async () => {
+      const current = latestCommands();
+      const pollable = current.filter((command) => {
+        if (!command.toolCallId) return false;
+        const key = `${environmentId}\u0000${threadId}\u0000${command.id}\u0000${command.toolCallId}`;
+        return !stoppedKeys.has(key);
+      });
+      if (pollable.length === 0) {
+        return;
+      }
+      if (document.visibilityState !== "hidden") {
+        const results = await Promise.all(
+          pollable.map(async (command) => {
+            const key = `${environmentId}\u0000${threadId}\u0000${command.id}\u0000${command.toolCallId!}`;
+            const answer = await readCommandOutput({
+              threadId,
+              toolCallId: command.toolCallId!,
+            }).catch(() => null);
+            return { key, answer };
+          }),
+        );
+        if (cancelled) return;
+        const observedAt = Date.now();
+        setPolledByKey((previous) => {
+          let next: Map<string, PolledCommandObservation> | null = null;
+          const activeKeys = new Set(
+            current
+              .filter((command) => command.toolCallId !== null)
+              .map(
+                (command) =>
+                  `${environmentId}\u0000${threadId}\u0000${command.id}\u0000${command.toolCallId!}`,
+              ),
+          );
+          for (const existingKey of previous.keys()) {
+            if (!activeKeys.has(existingKey)) {
+              next ??= new Map(previous);
+              next.delete(existingKey);
+            }
+          }
+          for (const { key, answer } of results) {
+            if (answer === null) continue;
+            const prev = (next ?? previous).get(key);
+            if (answer.status === "unavailable") {
+              stoppedKeys.add(key);
+              if (prev?.stopped === true) continue;
+              next ??= new Map(previous);
+              next.set(key, {
+                line: prev?.line ?? null,
+                totalBytes: prev?.totalBytes ?? null,
+                lastOutputAtMs: prev?.lastOutputAtMs ?? null,
+                stopped: true,
+              });
+              continue;
+            }
+            if (answer.status !== "running") {
+              // Command has not registered output yet; keep its silence anchor at startedAt.
+              continue;
+            }
+            const line = lastPrintedLine(answer.tail);
+            const totalBytes = answer.totalBytes;
+            let nextLastOutputAtMs = prev?.lastOutputAtMs ?? null;
+            if (prev === undefined || prev.totalBytes === null) {
+              // First `running` observation: `totalBytes === 0` confirms zero
+              // output since `startedAt`; positive bytes seed silence from now.
+              if (totalBytes > 0 || line !== null) {
+                nextLastOutputAtMs = observedAt;
+              }
+            } else if (totalBytes > prev.totalBytes || (line !== null && line !== prev.line)) {
+              nextLastOutputAtMs = observedAt;
+            }
+            const nextLine = line ?? prev?.line ?? null;
+            if (
+              prev !== undefined &&
+              prev.line === nextLine &&
+              prev.totalBytes === totalBytes &&
+              prev.lastOutputAtMs === nextLastOutputAtMs &&
+              prev.stopped === false
+            ) {
+              continue;
+            }
+            next ??= new Map(previous);
+            next.set(key, {
+              line: nextLine,
+              totalBytes,
+              lastOutputAtMs: nextLastOutputAtMs,
+              stopped: false,
+            });
+          }
+          return next ?? previous;
+        });
+      }
+      if (!cancelled) {
+        const anyRemaining = latestCommands().some((command) => {
+          if (!command.toolCallId) return false;
+          const key = `${environmentId}\u0000${threadId}\u0000${command.id}\u0000${command.toolCallId}`;
+          return !stoppedKeys.has(key);
+        });
+        if (anyRemaining) {
+          timer = window.setTimeout(() => void poll(), OUTPUT_POLL_MS);
+        }
+      }
+    };
+
+    void poll();
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [active, commandsKey, environmentId, threadId]);
+
+  let outputLine: string | null = null;
+  let earliestSilentSinceMs: number | null = null;
+  let stalled: LiveStalledCommand | null = null;
+
+  for (let index = commands.length - 1; index >= 0; index -= 1) {
+    const command = commands[index]!;
+    const key =
+      environmentId !== null && threadId !== null && command.toolCallId !== null
+        ? `${environmentId}\u0000${threadId}\u0000${command.id}\u0000${command.toolCallId}`
+        : null;
+    const polled = key !== null ? polledByKey.get(key) : undefined;
+    if (outputLine === null) {
+      outputLine = lastPrintedLine(command.streamedOutput) ?? polled?.line ?? null;
+    }
+    if (!active) continue;
+    const silentSince = commandSilentSinceMs(command, polled?.lastOutputAtMs ?? null);
+    if (silentSince === null) continue;
+    if (earliestSilentSinceMs === null || silentSince < earliestSilentSinceMs) {
+      earliestSilentSinceMs = silentSince;
+    }
+    const elapsed = nowMs - silentSince;
+    if (elapsed >= stallThresholdMs && (stalled === null || silentSince < stalled.silentSinceMs)) {
+      stalled = {
+        command,
+        silentSinceMs: silentSince,
+        silentMinutes: Math.max(1, Math.floor(elapsed / 60_000)),
+        hasSiblings: commands.length > 1,
+      };
+    }
+  }
+
+  useEffect(() => {
+    if (!active || earliestSilentSinceMs === null) return;
+    let timer: number | undefined;
+    const schedule = () => {
+      window.clearTimeout(timer);
+      const now = Date.now();
+      const elapsed = now - earliestSilentSinceMs;
+      const delayMs =
+        elapsed < stallThresholdMs
+          ? Math.max(50, stallThresholdMs - elapsed + 50)
+          : Math.max(250, 60_000 - (elapsed % 60_000) + 50);
+      timer = window.setTimeout(() => {
+        setNowMs(Date.now());
+        schedule();
+      }, delayMs);
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        setNowMs(Date.now());
+        schedule();
+      }
+    };
+    schedule();
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [active, earliestSilentSinceMs, stallThresholdMs]);
+
+  return {
+    outputLine,
+    stalled: active ? stalled : null,
+  };
+}
+
+/**
+ * Compatibility wrapper returning just the newest printed line for one command.
  */
 export function useLiveCommandOutputLine(
   environmentId: EnvironmentId | null,
   threadId: ThreadId | null,
   command: LiveCommandOutput | null,
 ): string | null {
-  const streamedLine = lastPrintedLine(command?.streamedOutput);
-  const toolCallId = streamedLine === null ? (command?.toolCallId ?? null) : null;
-  const readCommandOutput = environmentId
-    ? readEnvironmentApi(environmentId)?.backgroundRuns?.readCommandOutput
-    : undefined;
-  const polledLine = usePolledOutputLine(
-    environmentId && threadId && toolCallId
-      ? `${environmentId}\u0000${threadId}\u0000${toolCallId}`
-      : null,
-    readCommandOutput && threadId && toolCallId
-      ? () =>
-          readCommandOutput({ threadId, toolCallId }).then((result): OutputRead => {
-            if (result.status === "unavailable") return "stop";
-            return { text: result.status === "running" ? result.tail : null };
-          })
-      : null,
-  );
-  return streamedLine ?? polledLine;
+  return useLiveCommandsStatus(environmentId, threadId, command ? [command] : [], {
+    active: command !== null,
+  }).outputLine;
 }
 
 export function useBackgroundRunOutputLine(

@@ -10283,6 +10283,7 @@ export default function ChatView(props: ChatViewProps) {
                   timelineEntries={timelineEntries}
                   sideAnswers={sideAnswers}
                   onStopSideAnswer={stopSideAnswer}
+                  onInterrupt={onInterrupt}
                   turnDiffSummaryByAssistantMessageId={turnDiffSummaryByAssistantMessageId}
                   activeThreadEnvironmentId={activeThread.environmentId}
                   activeThreadId={activeThread.id}

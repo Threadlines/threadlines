@@ -50,7 +50,11 @@ import {
   type ProviderDriver,
   type ProviderInstance,
 } from "../ProviderDriver.ts";
-import { mergeProviderInstanceEnvironment, readEnvVar } from "../ProviderInstanceEnvironment.ts";
+import {
+  mergeProviderInstanceEnvironment,
+  readEnvVar,
+  withNonInteractiveAgentGitEnv,
+} from "../ProviderInstanceEnvironment.ts";
 import {
   enrichProviderSnapshotWithVersionAdvisory,
   type ProviderMaintenanceCapabilities,
@@ -142,7 +146,10 @@ export const CursorDriver: ProviderDriver<CursorSettings, CursorDriverEnv> = {
 
       const settings = { ...config, enabled } satisfies CursorSettings;
       const isDefaultInstance = instanceId === defaultInstanceIdForDriver(CURSOR_DRIVER_KIND);
-      const mergedEnvironment = mergeProviderInstanceEnvironment(environment);
+      const mergedEnvironment = mergeProviderInstanceEnvironment(
+        environment,
+        withNonInteractiveAgentGitEnv(),
+      );
       const explicitInstanceEnv = mergeProviderInstanceEnvironment(environment, {});
       const instanceEnvApiKey =
         readEnvVar(explicitInstanceEnv, "GROK_BUILD_API_KEY")?.trim() ||

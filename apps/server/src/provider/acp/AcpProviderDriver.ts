@@ -31,7 +31,10 @@ import {
   type ProviderInstanceAuthFlows,
 } from "../ProviderDriver.ts";
 import { type LaunchGate, makeLaunchGate } from "../managedRuntime/LaunchGate.ts";
-import { mergeProviderInstanceEnvironment } from "../ProviderInstanceEnvironment.ts";
+import {
+  mergeProviderInstanceEnvironment,
+  withNonInteractiveAgentGitEnv,
+} from "../ProviderInstanceEnvironment.ts";
 import { resolveCommandPath } from "@threadlines/shared/shell";
 
 import {
@@ -195,7 +198,10 @@ export function makeAcpProviderDriver<Settings extends AcpProviderSettings, R = 
         const path = yield* Path.Path;
         const httpClient = yield* HttpClient.HttpClient;
         const eventLoggers = yield* ProviderEventLoggers;
-        const processEnv = mergeProviderInstanceEnvironment(environment);
+        const processEnv = mergeProviderInstanceEnvironment(
+          environment,
+          withNonInteractiveAgentGitEnv(),
+        );
         const continuationIdentity = descriptor.continuationKey
           ? {
               driverKind: DRIVER_KIND,

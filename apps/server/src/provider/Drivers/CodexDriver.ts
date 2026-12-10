@@ -76,6 +76,7 @@ import type { ServerProviderDraft } from "../providerSnapshot.ts";
 import {
   mergeProviderInstanceEnvironment,
   refreshProviderInstanceEnvironment,
+  withNonInteractiveAgentGitEnv,
 } from "../ProviderInstanceEnvironment.ts";
 import {
   enrichProviderSnapshotWithVersionAdvisory,
@@ -191,7 +192,8 @@ export const CodexDriver: ProviderDriver<CodexSettings, CodexDriverEnv> = {
       );
       const continuationIdentity = codexContinuationIdentity(homeLayout, shadowHome);
       const sqliteHomePath = codexSqliteHomePath(homeLayout, shadowHome);
-      const baseEnvironment = () => withCodexSqliteHome(process.env, sqliteHomePath);
+      const baseEnvironment = () =>
+        withNonInteractiveAgentGitEnv(withCodexSqliteHome(process.env, sqliteHomePath));
       const processEnv = mergeProviderInstanceEnvironment(environment, baseEnvironment());
       const stampIdentity = withInstanceIdentity({
         instanceId,
