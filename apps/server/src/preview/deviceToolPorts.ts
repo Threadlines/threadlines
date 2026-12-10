@@ -25,6 +25,7 @@ import {
   readListeningSockets,
   readWindowsListeningSockets,
 } from "./parseListeningPorts.ts";
+import { runWindowsPowerShellQuery } from "./windowsPowerShellWorker.ts";
 
 const SCAN_TIMEOUT_MS = 5_000;
 
@@ -127,35 +128,58 @@ export function findWindowsDeviceToolProcessIdsFromJson(json: string): ReadonlyS
   return matched;
 }
 
-function findWindowsDeviceToolProcessIds(): Promise<ReadonlySet<number> | null> {
-  return new Promise((resolve) => {
-    execFile(
-      "powershell.exe",
-      [
-        "-NoProfile",
-        "-NonInteractive",
-        "-Command",
-        "Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,CommandLine | ConvertTo-Json -Compress",
-      ],
-      {
-        encoding: "utf8",
-        timeout: SCAN_TIMEOUT_MS,
-        maxBuffer: 16 * 1024 * 1024,
-        windowsHide: true,
-      },
-      (error, stdout) => {
-        if (error !== null) {
-          resolve(null);
-          return;
-        }
-        try {
-          resolve(findWindowsDeviceToolProcessIdsFromJson(stdout));
-        } catch {
-          resolve(null);
-        }
-      },
-    );
-  });
+// Must be a single line because `powershell.exe -Command -` evaluates stdin line by line.
+const WINDOWS_DEVICE_TOOL_WMI_QUERY = `& { $roots = @(); foreach ($p in ([wmisearcher]"SELECT ProcessId,CommandLine FROM Win32_Process WHERE CommandLine LIKE '%expo-device-hub%' OR CommandLine LIKE '%agent-device%' OR CommandLine LIKE '%serve-sim%' OR CommandLine LIKE '%serve-emu%'").Get()) { if ($null -ne $p.CommandLine) { $roots += [pscustomobject]@{ ProcessId = [int]$p.ProcessId; CommandLine = [string]$p.CommandLine } } }; if ($roots.Count -eq 0) { [Console]::Out.WriteLine('NONE') } else { foreach ($r in $roots) { [Console]::Out.WriteLine("R\`t$($r.ProcessId)\`t$($r.CommandLine)") }; foreach ($p in ([wmisearcher]"SELECT ProcessId,ParentProcessId FROM Win32_Process").Get()) { [Console]::Out.WriteLine("P\`t$($p.ProcessId)\`t$($p.ParentProcessId)") } } }`;
+
+function parseWindowsDeviceToolQueryOutput(output: string): ReadonlySet<number> | null {
+  const trimmed = output.trim();
+  if (trimmed === "NONE") return new Set();
+  const roots: number[] = [];
+  const childrenByParent = new Map<number, number[]>();
+  let sawValidRow = false;
+
+  for (const rawLine of trimmed.split(/\r?\n/)) {
+    if (rawLine.startsWith("R\t")) {
+      sawValidRow = true;
+      const secondTab = rawLine.indexOf("\t", 2);
+      if (secondTab === -1) continue;
+      const pid = Number.parseInt(rawLine.slice(2, secondTab), 10);
+      const commandLine = rawLine.slice(secondTab + 1).replaceAll("\\", "/");
+      if (Number.isInteger(pid) && pid > 0 && DEVICE_TOOL_COMMAND_REGEX.test(commandLine)) {
+        roots.push(pid);
+      }
+    } else if (rawLine.startsWith("P\t")) {
+      sawValidRow = true;
+      const secondTab = rawLine.indexOf("\t", 2);
+      if (secondTab === -1) continue;
+      const pid = Number.parseInt(rawLine.slice(2, secondTab), 10);
+      const ppid = Number.parseInt(rawLine.slice(secondTab + 1), 10);
+      if (!Number.isInteger(pid) || pid <= 0) continue;
+      if (Number.isInteger(ppid) && ppid >= 0) {
+        const siblings = childrenByParent.get(ppid);
+        if (siblings) siblings.push(pid);
+        else childrenByParent.set(ppid, [pid]);
+      }
+    }
+  }
+  if (!sawValidRow) return null;
+
+  const matched = new Set<number>();
+  const queue = [...roots];
+  for (const pid of queue) {
+    if (matched.has(pid)) continue;
+    matched.add(pid);
+    for (const child of childrenByParent.get(pid) ?? []) {
+      if (!matched.has(child)) queue.push(child);
+    }
+  }
+  return matched;
+}
+
+async function findWindowsDeviceToolProcessIds(): Promise<ReadonlySet<number> | null> {
+  const output = await runWindowsPowerShellQuery(WINDOWS_DEVICE_TOOL_WMI_QUERY, SCAN_TIMEOUT_MS);
+  if (output === null) return null;
+  return parseWindowsDeviceToolQueryOutput(output);
 }
 
 /**

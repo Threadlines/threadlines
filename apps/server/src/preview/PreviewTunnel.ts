@@ -36,7 +36,7 @@ import * as Stream from "effect/Stream";
 import * as Net from "node:net";
 
 import { ServerConfig } from "../config.ts";
-import { currentDeviceToolPorts } from "./deviceToolPorts.ts";
+import { currentDeviceToolPorts, getOwnDeviceToolPorts } from "./deviceToolPorts.ts";
 
 /**
  * Well-known non-web local service ports that a browser preview tunnel has no
@@ -333,6 +333,15 @@ const makeTunnels = (options: { readonly ownPort: number }): PreviewTunnelShape 
         else openBySession.set(sessionId, remaining);
       }),
     );
+
+    // Fast-path reject ports owned by this server's own device tools before
+    // paying for a cross-process scan.
+    if (getOwnDeviceToolPorts().has(input.port)) {
+      return yield* new PreviewTunnelError({
+        reason: "notLoopback",
+        detail: "That port belongs to device support and can't be previewed.",
+      });
+    }
 
     // Asked afresh for every connection: a port that served a dev server a
     // moment ago may be the device hub's now.

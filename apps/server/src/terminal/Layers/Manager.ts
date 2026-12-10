@@ -140,17 +140,23 @@ const POSIX_RUN_SHELLS: ReadonlySet<string> = new Set([
 ]);
 // PowerShell cmdlets can run entirely inside the shell process. Mark prompt
 // completion directly, and repair the wrapper if prompt tooling replaces it.
+// Capture each wrapped prompt inside a closure (`GetNewClosure()`) and guard
+// re-entrancy so tools like Python `venv` (`_old_virtual_prompt`) or `conda`
+// that save and invoke the previous `prompt` never trigger infinite mutual
+// recursion (`Call depth overflow`).
 const POWERSHELL_PROMPT_HOOK =
-  "$global:__threadlinesOriginalPrompt = $function:prompt; " +
-  "function global:__threadlinesPromptWrapper { " +
-  "$threadlinesPrompt = & $global:__threadlinesOriginalPrompt; " +
+  "function global:__threadlinesMakePrompt($inner) { " +
+  "{ if ($global:__threadlinesInPrompt) { return & $inner }; " +
+  "$global:__threadlinesInPrompt = $true; try { " +
+  "$threadlinesPrompt = & $inner; " +
   "[Console]::Write(([char]27).ToString() + ']633;D' + ([char]7).ToString()); " +
-  "$threadlinesPrompt }; " +
-  "Set-Item Function:\\global:prompt $function:__threadlinesPromptWrapper; " +
+  "$threadlinesPrompt } finally { $global:__threadlinesInPrompt = $false } }.GetNewClosure() }; " +
+  "$global:__threadlinesPromptWrapper = __threadlinesMakePrompt $function:prompt; " +
+  "Set-Item Function:\\global:prompt $global:__threadlinesPromptWrapper; " +
   "Register-EngineEvent -SourceIdentifier PowerShell.OnIdle -Action { " +
-  "if ($function:prompt.ToString() -ne $function:__threadlinesPromptWrapper.ToString()) { " +
-  "$global:__threadlinesOriginalPrompt = $function:prompt; " +
-  "Set-Item Function:\\global:prompt $function:__threadlinesPromptWrapper; " +
+  "if ($function:prompt -ne $global:__threadlinesPromptWrapper) { " +
+  "$global:__threadlinesPromptWrapper = __threadlinesMakePrompt $function:prompt; " +
+  "Set-Item Function:\\global:prompt $global:__threadlinesPromptWrapper; " +
   "[Console]::Write(([char]27).ToString() + ']633;D' + ([char]7).ToString()) " +
   "} } | Out-Null";
 const nowIso = Effect.map(DateTime.now, DateTime.formatIso);

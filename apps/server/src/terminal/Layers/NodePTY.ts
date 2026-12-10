@@ -1,10 +1,11 @@
+import { execFile } from "node:child_process";
 import { createRequire } from "node:module";
 
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
-import { resolveCommandPath } from "@threadlines/shared/shell";
+import { resolveCommandPath, resolveWindowsSystemExecutable } from "@threadlines/shared/shell";
 import { withUsualCommandLookup } from "@threadlines/shared/windowsCommandLookup";
 import { PtyAdapter } from "../Services/PTY.ts";
 import {
@@ -88,11 +89,37 @@ class NodePtyProcess implements PtyProcess {
   }
 
   resize(cols: number, rows: number): void {
-    this.process.resize(cols, rows);
+    try {
+      this.process.resize(cols, rows);
+    } catch {
+      // On Windows ConPTY, `node-pty` marks `_exitCode` immediately on process
+      // exit but defers emitting `'exit'` by ~1s while flushing buffered output;
+      // resizing during that window throws "Cannot resize a pty that has already
+      // exited". Treat post-exit resizes as a harmless no-op.
+    }
   }
 
   kill(signal?: string): void {
-    this.process.kill(signal);
+    const pid = this.process.pid;
+    if (globalThis.process.platform === "win32" && Number.isInteger(pid) && pid > 0) {
+      // `node-pty`'s Windows `kill()` forks `conpty_console_list_agent` asynchronously
+      // while synchronously closing the pseudoconsole, which races and orphans
+      // child dev servers/watchers (locking ports and NTFS worktrees). Also
+      // `windowsTerminal.kill()` is deferred forever if the PTY never emitted
+      // output yet. Terminate the process tree explicitly via `taskkill /T /F`
+      // alongside `pty.kill()`.
+      execFile(
+        resolveWindowsSystemExecutable("taskkill.exe"),
+        ["/PID", String(pid), "/T", "/F"],
+        { windowsHide: true, timeout: 5_000 },
+        () => undefined,
+      );
+    }
+    try {
+      this.process.kill(signal);
+    } catch {
+      // Already exited or closed.
+    }
   }
 
   onData(callback: (data: string) => void): () => void {
@@ -149,9 +176,25 @@ export const layer = Layer.effect(
         yield* ensureNodePtySpawnHelperExecutableCached;
         // Terminals and sign-in prompts look up commands as they would outside Threadlines.
         const env = withUsualCommandLookup(input.env);
+        // On Windows, `node-pty@1.1.0` creates a ConPTY, spawns a background
+        // `conoutSocketWorker` Worker thread, and opens pipes BEFORE calling
+        // `connect()` — if the shell executable does not exist (e.g. `pwsh.exe`
+        // on machines without PowerShell 7), `connect()` throws without closing
+        // the Worker or ConPTY, leaking both permanently. Pre-verify existence
+        // via `resolveCommandPath` so missing shells fail fast with zero leaks.
+        const resolvedShell =
+          globalThis.process.platform === "win32"
+            ? resolveCommandPath(input.shell, { env, platform: "win32" })
+            : input.shell;
+        if (resolvedShell === null) {
+          return yield* new PtySpawnError({
+            adapter: "node-pty",
+            message: `File not found: ${input.shell}`,
+          });
+        }
         const ptyProcess = yield* Effect.try({
           try: () =>
-            nodePty.spawn(resolveNodePtyShell(input.shell, env), input.args ?? [], {
+            nodePty.spawn(resolvedShell, input.args ?? [], {
               cwd: input.cwd,
               cols: input.cols,
               rows: input.rows,

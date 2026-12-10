@@ -2,6 +2,7 @@ import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Data from "effect/Data";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -16,6 +17,7 @@ import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Scope from "effect/Scope";
+import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import { HttpClient } from "effect/http";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
@@ -155,6 +157,13 @@ interface RunBackendProcessOptions extends DesktopBackendStartConfig {
     streamName: BackendProcessOutputStream,
     chunk: Uint8Array,
   ) => Effect.Effect<void>;
+  /**
+   * Windows graceful shutdown signal: completing this deferred closes the
+   * backend's stdin pipe so `runServer` runs all scope finalizers cleanly
+   * before `TerminateProcess` fallback fires.
+   */
+  readonly gracefulShutdown?: Deferred.Deferred<void>;
+  readonly onGracefulShutdownSupported?: () => Effect.Effect<void>;
 }
 
 function buildStatusUpdateFromSnapshot(
@@ -218,6 +227,8 @@ interface ActiveBackendRun {
   readonly scope: Scope.Closeable;
   readonly fiber: Option.Option<Fiber.Fiber<void, never>>;
   readonly pid: Option.Option<number>;
+  readonly gracefulShutdown: Option.Option<Deferred.Deferred<void>>;
+  readonly gracefulShutdownSupported: boolean;
 }
 
 interface BackendManagerState {
@@ -268,6 +279,8 @@ const withActiveRun =
 const calculateRestartDelay = (attempt: number): Duration.Duration =>
   Duration.min(Duration.times(INITIAL_RESTART_DELAY, 2 ** attempt), MAX_RESTART_DELAY);
 
+const WINDOWS_GRACEFUL_SHUTDOWN_MAX_GRACE = Duration.seconds(4);
+
 const closeRun = (
   run: ActiveBackendRun,
   options?: { readonly timeout?: Duration.Duration },
@@ -276,7 +289,28 @@ const closeRun = (
     onNone: () => Effect.void,
     onSome: (fiber) => Fiber.await(fiber).pipe(Effect.asVoid),
   });
-  const close = Scope.close(run.scope, Exit.void).pipe(Effect.andThen(waitForFiber));
+  const gracefulPhase =
+    process.platform === "win32" &&
+    run.gracefulShutdownSupported &&
+    Option.isSome(run.gracefulShutdown)
+      ? Deferred.succeed(run.gracefulShutdown.value, undefined).pipe(
+          Effect.andThen(
+            waitForFiber.pipe(
+              Effect.timeoutOption(
+                options?.timeout
+                  ? Duration.min(options.timeout, WINDOWS_GRACEFUL_SHUTDOWN_MAX_GRACE)
+                  : WINDOWS_GRACEFUL_SHUTDOWN_MAX_GRACE,
+              ),
+              Effect.asVoid,
+            ),
+          ),
+          Effect.ignore,
+        )
+      : Effect.void;
+  const close = gracefulPhase.pipe(
+    Effect.andThen(Scope.close(run.scope, Exit.void)),
+    Effect.andThen(waitForFiber),
+  );
 
   return (
     options?.timeout ? close.pipe(Effect.timeoutOption(options.timeout), Effect.asVoid) : close
@@ -373,6 +407,11 @@ const runBackendProcess = Effect.fn("runBackendProcess")(function* (
     Effect.mapError((cause) => new BackendProcessBootstrapEncodeError({ cause })),
   );
   const onOutput = options.onOutput ?? (() => Effect.void);
+  const useWindowsGracefulStdin =
+    process.platform === "win32" && options.gracefulShutdown !== undefined;
+  const spawnEnv = useWindowsGracefulStdin
+    ? { ...options.env, THREADLINES_SHUTDOWN_ON_STDIN_EOF: "1" }
+    : options.env;
   const command = ChildProcess.make(
     options.executablePath,
     // --base-dir repeats the bootstrap's home where the server's launcher can
@@ -381,11 +420,20 @@ const runBackendProcess = Effect.fn("runBackendProcess")(function* (
     [options.entryPath, "--bootstrap-fd", "3", "--base-dir", options.bootstrap.threadlinesHome],
     hideWindowsConsole({
       cwd: options.cwd,
-      env: options.env,
+      env: spawnEnv,
       extendEnv: true,
       // In Electron main, process.execPath points to the Electron binary.
       // Run the child in Node mode so this backend process does not become a GUI app instance.
-      stdin: "ignore",
+      // On Windows, keep stdin piped until gracefulShutdown completes so EOF
+      // triggers clean server finalization instead of immediate TerminateProcess.
+      stdin: useWindowsGracefulStdin
+        ? {
+            stream: Stream.fromEffect(Deferred.await(options.gracefulShutdown!)).pipe(
+              Stream.flatMap(() => Stream.empty),
+            ),
+            endOnDone: true,
+          }
+        : "ignore",
       stdout: options.captureOutput ? "pipe" : "inherit",
       stderr: options.captureOutput ? "pipe" : "inherit",
       killSignal: "SIGTERM",
@@ -402,6 +450,10 @@ const runBackendProcess = Effect.fn("runBackendProcess")(function* (
   const handle = yield* spawner
     .spawn(command)
     .pipe(Effect.mapError((cause) => new BackendProcessSpawnError({ cause })));
+
+  if (useWindowsGracefulStdin && handle.stdin !== Sink.drain) {
+    yield* options.onGracefulShutdownSupported?.() ?? Effect.void;
+  }
 
   yield* options.onStarted?.(handle.pid) ?? Effect.void;
   const drainFibers: Array<Fiber.Fiber<void, never>> = [];
@@ -700,6 +752,10 @@ const makeDesktopBackendManager = Effect.fn("makeDesktopBackendManager")(functio
             }),
           ),
         );
+        const gracefulShutdown =
+          process.platform === "win32"
+            ? Option.some(yield* Deferred.make<void>())
+            : Option.none<Deferred.Deferred<void>>();
         const runIdOption = yield* Ref.modify(state, (latest) =>
           latest.intentGeneration === startIntentGeneration && latest.desiredRunning
             ? ([
@@ -711,6 +767,8 @@ const makeDesktopBackendManager = Effect.fn("makeDesktopBackendManager")(functio
                     scope: runScope,
                     fiber: Option.none(),
                     pid: Option.none(),
+                    gracefulShutdown,
+                    gracefulShutdownSupported: false,
                   } satisfies ActiveBackendRun),
                   nextRunId: latest.nextRunId + 1,
                 },
@@ -892,6 +950,16 @@ const makeDesktopBackendManager = Effect.fn("makeDesktopBackendManager")(functio
 
         const program = runBackendProcess({
           ...config,
+          ...(Option.isSome(gracefulShutdown)
+            ? {
+                gracefulShutdown: gracefulShutdown.value,
+                onGracefulShutdownSupported: () =>
+                  updateActiveRun(runId, (run) => ({
+                    ...run,
+                    gracefulShutdownSupported: true,
+                  })),
+              }
+            : {}),
           onStarted: Effect.fn("desktop.backendManager.onStarted")(function* (pid) {
             yield* updateActiveRun(runId, (run) => ({
               ...run,

@@ -86,4 +86,18 @@ describe("parseWindowsNetstatPorts", () => {
   it("filters listening port numbers by PID set for device tool exclusion", () => {
     expect(parseWindowsNetstatPortNumbers(sample, new Set([5678, 9000]))).toEqual([4321, 9000]);
   });
+
+  it("detects IPv4 and IPv6 listeners on non-English Windows locales", () => {
+    const localized = [
+      "  TCP    127.0.0.1:3000         0.0.0.0:0              ABHÖREN         1111",
+      "  TCP    [::1]:4000             [::]:0                 ESCUCHANDO      2222",
+      "  TCP    127.0.0.1:3000         127.0.0.1:50000        HERGESTELLT     1111",
+      "  TCP    127.0.0.1:5000         0.0.0.0:0              BOUND           3333",
+    ].join("\r\n");
+    expect(parseWindowsNetstatPorts(localized)).toEqual([
+      { port: 3000, processName: "", pid: 1111, probeHost: "127.0.0.1" },
+      { port: 4000, processName: "", pid: 2222, probeHost: "::1" },
+    ]);
+    expect(parseWindowsNetstatPortNumbers(localized, new Set([2222]))).toEqual([4000]);
+  });
 });

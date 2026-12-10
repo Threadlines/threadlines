@@ -22,6 +22,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as Ref from "effect/Ref";
+import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
@@ -490,8 +491,30 @@ function savePersistedMainWindowState(
 ): Effect.Effect<void, PlatformError.PlatformError | Schema.SchemaError> {
   return Effect.gen(function* () {
     const encoded = yield* encodePersistedMainWindowStateJson(state);
-    yield* fileSystem.makeDirectory(path.dirname(filePath), { recursive: true });
-    yield* fileSystem.writeFileString(filePath, `${encoded}\n`);
+    const dir = path.dirname(filePath);
+    yield* fileSystem.makeDirectory(dir, { recursive: true });
+    const tempId = yield* randomUUIDv4;
+    const tempPath = path.join(dir, `.${path.basename(filePath)}.${tempId}.tmp`);
+    let renamed = false;
+    yield* Effect.ensuring(
+      Effect.gen(function* () {
+        yield* fileSystem.writeFileString(tempPath, `${encoded}\n`);
+        yield* fileSystem.rename(tempPath, filePath).pipe(
+          Effect.retry({
+            times: process.platform === "win32" ? 6 : 0,
+            schedule: Schedule.spaced("30 millis"),
+            while: (error) => {
+              const code = (error.cause as NodeJS.ErrnoException | null)?.code;
+              return code === "EPERM" || code === "EACCES" || code === "EBUSY";
+            },
+          }),
+        );
+        renamed = true;
+      }),
+      Effect.suspend(() =>
+        renamed ? Effect.void : fileSystem.remove(tempPath, { force: true }).pipe(Effect.ignore),
+      ),
+    );
   });
 }
 
@@ -901,7 +924,8 @@ const make = Effect.gen(function* () {
       } else if (
         !hideToBackground &&
         !closingForQuit &&
-        Effect.runSync(Ref.get(state.localRunningThreadCount)) > 0
+        (Effect.runSync(Ref.get(state.localRunningThreadCount)) > 0 ||
+          Effect.runSync(Ref.get(state.localBusyTerminalCount)) > 0)
       ) {
         event.preventDefault();
         void runPromise(electronApp.quit);
