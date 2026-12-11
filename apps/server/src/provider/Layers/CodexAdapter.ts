@@ -1119,6 +1119,7 @@ function completedItemStatus(item: CodexLifecycleItem): "completed" | "failed" |
 }
 
 function itemDetail(item: CodexLifecycleItem): string | undefined {
+  if (item.type === "webSearch") return trimText(item.query);
   const candidates = [
     "command" in item ? item.command : undefined,
     "title" in item ? item.title : undefined,

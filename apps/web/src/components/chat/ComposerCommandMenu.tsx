@@ -5,7 +5,7 @@ import {
   type ServerProviderSlashCommand,
   type ThreadParticipantId,
 } from "@threadlines/contracts";
-import { BotIcon } from "lucide-react";
+import { BotIcon, PlugIcon } from "lucide-react";
 import { memo, useLayoutEffect, useMemo, useRef } from "react";
 
 import { type ComposerSlashCommand, type ComposerTriggerKind } from "../../composer-logic";
@@ -25,6 +25,7 @@ import { ProviderInstanceIcon } from "./ProviderInstanceIcon";
 import { VscodeEntryIcon } from "./VscodeEntryIcon";
 
 export type ComposerCommandItem =
+  | { id: string; type: "plugin"; path: string; label: string; description: string }
   | {
       id: string;
       type: "path";
@@ -106,9 +107,11 @@ function groupCommandItems(
     // In a room, "@" also picks an agent; agents come first (ChatComposer
     // builds the flat list in the same order, which keyboard moves follow).
     const agentItems = items.filter((item) => item.type === "room-agent");
+    const pluginItems = items.filter((item) => item.type === "plugin");
     const pathItems = items.filter((item) => item.type === "path");
     return [
       ...(agentItems.length > 0 ? [{ id: "agents", label: "Agents", items: agentItems }] : []),
+      ...(pluginItems.length > 0 ? [{ id: "plugins", label: "Plugins", items: pluginItems }] : []),
       ...(pathItems.length > 0
         ? [{ id: "paths", label: "Files & folders", items: pathItems }]
         : []),
@@ -290,6 +293,9 @@ const ComposerCommandMenuItem = memo(function ComposerCommandMenuItem(props: {
           className="size-4"
           iconClassName="size-4"
         />
+      ) : null}
+      {props.item.type === "plugin" ? (
+        <PlugIcon className="size-4 shrink-0 text-muted-foreground" />
       ) : null}
       {props.item.type === "path" ? (
         <VscodeEntryIcon

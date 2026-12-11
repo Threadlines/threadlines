@@ -3645,6 +3645,42 @@ describe("deriveWorkLogEntries", () => {
     expect(entry?.detail).toBeUndefined();
   });
 
+  it("keeps safe, distinct search results and page visits from saved Codex activity", () => {
+    const row = (item: Record<string, unknown>) =>
+      deriveWorkLogEntries([
+        makeActivity({
+          kind: "tool.completed",
+          summary: "Web search",
+          payload: { itemType: "web_search", title: "Web search", data: { item } },
+        }),
+      ])[0];
+    expect(
+      row({
+        type: "webSearch",
+        query: "releases",
+        results: [
+          { title: "Releases", url: "https://example.org" },
+          { url: "https://example.org/" },
+          { url: "javascript:alert(1)" },
+          { url: "https://user:pass@example.org" },
+          { url: "https://[" },
+          null,
+          { truncated: true },
+        ],
+      }),
+    ).toMatchObject({
+      detail: "releases",
+      webLinks: [{ title: "Releases", url: "https://example.org/" }],
+    });
+    for (const type of ["open_page", "openPage", "findInPage", "find_in_page"]) {
+      expect(
+        row({ type: "web_search_call", action: { type, url: "https://example.org/doc" } })
+          ?.webLinks,
+      ).toEqual([{ url: "https://example.org/doc", viewed: true }]);
+    }
+    expect(row({ type: "webSearch", query: "nothing" })?.webLinks).toBeUndefined();
+  });
+
   it("uses grep raw output summaries instead of repeating the generic tool label", () => {
     const activities: OrchestrationThreadActivity[] = [
       makeActivity({

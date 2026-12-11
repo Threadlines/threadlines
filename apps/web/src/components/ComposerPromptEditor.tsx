@@ -1,5 +1,6 @@
 import { PeerDestinationChip, PeerDraftEnvironment } from "./chat/PeerDestination";
 import { parsePeerDestination, type PeerDestination } from "@threadlines/shared/peerDestination";
+import { PlugIcon } from "lucide-react";
 import { LexicalComposer, type InitialConfigType } from "@lexical/react/LexicalComposer";
 import { useLexicalComposerContext } from "@lexical/react/LexicalComposerContext";
 import { ContentEditable } from "@lexical/react/LexicalContentEditable";
@@ -151,6 +152,7 @@ const ComposerTerminalContextActionsContext = createContext<{
  */
 export type ComposerSkillAvailability = {
   knownSkillNames: ReadonlySet<string>;
+  pluginLabels?: ReadonlyMap<string, string>;
   authoritative: boolean;
   /** Tooltip for chips this provider cannot resolve. */
   staleReason: string;
@@ -194,20 +196,32 @@ function ComposerDestination({
 
 function ComposerMentionDecorator(props: { path: string }) {
   const theme = resolvedThemeFromDocument();
+  const availability = use(ComposerSkillAvailabilityContext);
+  const pluginId = props.path.startsWith("plugin://") ? props.path.slice("plugin://".length) : null;
+  const label = pluginId && availability.pluginLabels?.get(pluginId);
+  const stale = pluginId && availability.authoritative && !label;
   const chip = (
     <span
-      className={COMPOSER_INLINE_CHIP_CLASS_NAME}
+      className={
+        stale ? COMPOSER_INLINE_STALE_SKILL_CHIP_CLASS_NAME : COMPOSER_INLINE_CHIP_CLASS_NAME
+      }
       contentEditable={false}
       spellCheck={false}
       data-composer-mention-chip="true"
     >
-      <VscodeEntryIcon
-        pathValue={props.path}
-        kind={inferEntryKindFromPath(props.path)}
-        theme={theme}
-        className={COMPOSER_INLINE_CHIP_ICON_CLASS_NAME}
-      />
-      <span className={COMPOSER_INLINE_CHIP_LABEL_CLASS_NAME}>{basenameOfPath(props.path)}</span>
+      {pluginId ? (
+        <PlugIcon className={COMPOSER_INLINE_CHIP_ICON_CLASS_NAME} />
+      ) : (
+        <VscodeEntryIcon
+          pathValue={props.path}
+          kind={inferEntryKindFromPath(props.path)}
+          theme={theme}
+          className={COMPOSER_INLINE_CHIP_ICON_CLASS_NAME}
+        />
+      )}
+      <span className={COMPOSER_INLINE_CHIP_LABEL_CLASS_NAME}>
+        {pluginId ? label || pluginId.split("@")[0] : basenameOfPath(props.path)}
+      </span>
     </span>
   );
 
@@ -215,7 +229,9 @@ function ComposerMentionDecorator(props: { path: string }) {
     <Tooltip>
       <TooltipTrigger render={chip} />
       <TooltipPopup side="top" className="max-w-120 whitespace-normal leading-tight wrap-anywhere">
-        {props.path}
+        {stale
+          ? "Plugin unavailable. This mention will send as plain text."
+          : (pluginId ?? props.path)}
       </TooltipPopup>
     </Tooltip>
   );

@@ -1,7 +1,10 @@
 import { describe, expect, it } from "vite-plus/test";
 import type { ServerProviderSkill } from "@threadlines/contracts";
 
-import { resolveComposerSkillReferences } from "./providerSkillReferences";
+import {
+  resolveComposerReferences,
+  resolveComposerSkillReferences,
+} from "./providerSkillReferences";
 
 function skill(name: string, enabled = true): ServerProviderSkill {
   return {
@@ -12,6 +15,40 @@ function skill(name: string, enabled = true): ServerProviderSkill {
 }
 
 describe("resolveComposerSkillReferences", () => {
+  it("resolves an exact plugin separately from matching files, names and skills", () => {
+    const plugins = ["one", "two"].map((market) => ({
+      id: "github@" + market,
+      name: "github",
+      enabled: true,
+      installed: true,
+    }));
+    expect(
+      resolveComposerReferences(
+        'Use @github $review @"plugin://github@two"',
+        [skill("review")],
+        plugins,
+      ),
+    ).toEqual({
+      text: "Use @github $review [@github](plugin://github@two)",
+      references: [{ name: "review", path: "/skills/review/SKILL.md" }],
+    });
+    expect(resolveComposerReferences('@"plugin://github@two" ', [], [plugins[0]!])).toEqual({
+      text: "@github ",
+      references: [],
+    });
+  });
+
+  it("preserves a saved plugin chip while Codex discovery is pending but respects a known empty list", () => {
+    const draft = 'Use @"plugin://github@two"';
+    expect(resolveComposerReferences(draft, [], undefined).text).toBe(
+      "Use [@github](plugin://github@two)",
+    );
+    expect(resolveComposerReferences(draft, [], []).text).toBe("Use @github");
+    expect(resolveComposerReferences('@"plugin://bad)@two" ', [], undefined).text).not.toContain(
+      "](",
+    );
+  });
+
   it("resolves selected skill markers to provider-native paths", () => {
     expect(
       resolveComposerSkillReferences("Use $skill-creator to help ", [

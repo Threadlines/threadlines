@@ -675,14 +675,17 @@ function runtimeModeToThreadConfig(input: RuntimeMode): {
   readonly approvalsReviewer?: EffectCodexSchema.V2ThreadStartParams__ApprovalsReviewer;
 } {
   switch (input) {
+    // Both manual modes must override a reviewer selected in config.toml.
     case "approval-required":
       return {
         approvalPolicy: "untrusted",
+        approvalsReviewer: "user",
         sandbox: "read-only",
       };
     case "auto-accept-edits":
       return {
         approvalPolicy: "on-request",
+        approvalsReviewer: "user",
         sandbox: "workspace-write",
       };
     // Codex auto-review: same sandbox/approval surface as auto-accept-edits,
@@ -1122,9 +1125,10 @@ function isCodexRequestTimeoutError(error: unknown): boolean {
 function withCodexRequestTimeout<A, R>(
   operation: string,
   effect: Effect.Effect<A, CodexErrors.CodexAppServerError, R>,
+  timeout = CODEX_APP_SERVER_REQUEST_TIMEOUT,
 ): Effect.Effect<A, CodexErrors.CodexAppServerError, R> {
   return effect.pipe(
-    Effect.timeoutOption(CODEX_APP_SERVER_REQUEST_TIMEOUT),
+    Effect.timeoutOption(timeout),
     Effect.flatMap((result) =>
       Option.isSome(result)
         ? Effect.succeed(result.value)
@@ -1158,6 +1162,12 @@ export const openCodexThread = (input: {
    *  instead of silently continuing without history. */
   readonly onResumeFallback?: (cause: string) => Effect.Effect<void>;
 }): Effect.Effect<CodexThreadOpenResponse, CodexErrors.CodexAppServerError> => {
+  // Codex 0.177 can spend five minutes reading project instructions during
+  // session initialization. Leave room for its own error to arrive.
+  const open = (
+    operation: string,
+    request: Effect.Effect<CodexThreadOpenResponse, CodexErrors.CodexAppServerError>,
+  ) => withCodexRequestTimeout(operation, request, Duration.seconds(310));
   const resumeThreadId = input.resumeThreadId;
   const startParams = buildThreadStartParams({
     cwd: input.cwd,
@@ -1236,18 +1246,15 @@ export const openCodexThread = (input: {
                 ),
               )
           : stableFork();
-      return withCodexRequestTimeout("fork a Codex thread", forkRequest);
+      return open("fork a Codex thread", forkRequest);
     }
-    return withCodexRequestTimeout(
-      "start a Codex thread",
-      input.client.request("thread/start", startParams),
-    );
+    return open("start a Codex thread", input.client.request("thread/start", startParams));
   }
 
   // `threadSource` classifies newly created/forked threads. Resume does not
   // accept that field and retains the source already stored by Codex.
   const { threadSource: _threadSource, ...resumeParams } = startParams;
-  const resume = withCodexRequestTimeout(
+  const resume = open(
     "resume a Codex thread",
     input.client.request("thread/resume", {
       threadId: resumeThreadId,
@@ -1261,13 +1268,13 @@ export const openCodexThread = (input: {
     return resume;
   }
 
-  // A rollout carried from another computer (resumed by path) may be one this
-  // Codex can't read at all, a newer format say: any failure to open it falls
-  // back to a fresh thread, and the reactor gives it the summary instead.
+  // A carried rollout may be unreadable here. A timeout tells us nothing
+  // about readability, and Codex may still be opening the original thread.
   const carried = input.resumePath !== undefined;
   return resume.pipe(
     Effect.catchIf(
-      (error) => carried || isRecoverableThreadResumeError(error),
+      (error) =>
+        !isCodexRequestTimeoutError(error) && (carried || isRecoverableThreadResumeError(error)),
       (error) =>
         Effect.logWarning("codex app-server thread resume fell back to fresh start", {
           threadId: input.threadId,
@@ -1278,10 +1285,7 @@ export const openCodexThread = (input: {
         }).pipe(
           Effect.andThen(input.onResumeFallback?.(error.message) ?? Effect.void),
           Effect.andThen(
-            withCodexRequestTimeout(
-              "start a Codex thread",
-              input.client.request("thread/start", startParams),
-            ),
+            open("start a Codex thread", input.client.request("thread/start", startParams)),
           ),
         ),
     ),

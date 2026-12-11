@@ -1284,7 +1284,8 @@ it.effect(
           Effect.tap(() => Effect.sync(() => (adopted = true))),
           Effect.forkChild,
         );
-        yield* advanceTestClock(10);
+        // A foreground turn can wait for all five minutes of Codex instruction loading.
+        yield* advanceTestClock(300_000);
         assert.equal(adopted, false);
         // Whoever adopts it meanwhile is waiting on that instance's launch.
         assert.equal(yield* provider.earlyStartInFlight(slow), codexInstanceId);
@@ -1316,6 +1317,24 @@ it.effect(
           yield* provider.startEarlySession(again, earlyInput(again, "/tmp/asking")),
           "blocked",
         );
+
+        // Stop while a message waits on a launch. A new message can use
+        // the same key without waiting for the abandoned start.
+        const cancelled = asThreadId("thread-early-cancelled");
+        codex.startSession.mockImplementationOnce(() => Effect.never);
+        assert.equal(
+          yield* provider.startEarlySession(cancelled, earlyInput(cancelled)),
+          "started",
+        );
+        const waiter = yield* provider.adoptEarlySession(cancelled).pipe(Effect.forkChild);
+        yield* advanceTestClock(10);
+        yield* Fiber.interrupt(waiter);
+        assert.equal(yield* provider.earlyStartInFlight(cancelled), undefined);
+        assert.equal(
+          yield* provider.startEarlySession(cancelled, earlyInput(cancelled)),
+          "started",
+        );
+        assert.equal((yield* provider.adoptEarlySession(cancelled))?.threadId, cancelled);
 
         // An ordinary start holds the key while it starts: typing meanwhile
         // starts nothing more.
