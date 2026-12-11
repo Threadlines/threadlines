@@ -12,6 +12,9 @@ import { ASSISTANT_STREAM_FLUSH_INTERVAL_MS } from "@threadlines/shared/threadLi
 import { StrictMode, useCallback, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 
+import "@fontsource-variable/schibsted-grotesk/index.css";
+import "@fontsource-variable/schibsted-grotesk/wght-italic.css";
+import "@fontsource-variable/cascadia-mono/index.css";
 import "../index.css";
 import ChatMarkdown from "../components/ChatMarkdown";
 import { useStreamingTextReveal } from "../hooks/useStreamingTextReveal";
