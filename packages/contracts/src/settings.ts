@@ -1428,6 +1428,14 @@ export const ServerSettings = Schema.Struct({
    * and the composer hides OpenCode suggestions while it is off. Never chosen: on.
    */
   opencodeSuggestions: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+  piSuggestions: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  museSuggestions: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  fxSuggestions: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+  acpRegistrySuggestions: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+  codexMeteredSuggestions: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  opencodeMeteredSuggestions: Schema.Boolean.pipe(
+    Schema.withDecodingDefault(Effect.succeed(false)),
+  ),
   /**
    * "Continue at reset" for every thread a Claude or Codex usage limit stops,
    * when the limit names its reset time: the thread continues by itself once
@@ -1693,6 +1701,12 @@ export const ServerSettingsPatch = Schema.Struct({
   codexSuggestions: Schema.optionalKey(Schema.Boolean),
   antigravitySuggestions: Schema.optionalKey(Schema.Boolean),
   opencodeSuggestions: Schema.optionalKey(Schema.Boolean),
+  piSuggestions: Schema.optionalKey(Schema.Boolean),
+  museSuggestions: Schema.optionalKey(Schema.Boolean),
+  fxSuggestions: Schema.optionalKey(Schema.Boolean),
+  acpRegistrySuggestions: Schema.optionalKey(Schema.Boolean),
+  codexMeteredSuggestions: Schema.optionalKey(Schema.Boolean),
+  opencodeMeteredSuggestions: Schema.optionalKey(Schema.Boolean),
   continueAfterUsageLimits: Schema.optionalKey(Schema.Boolean),
   continueAfterRestart: Schema.optionalKey(Schema.Boolean),
   enableCommandRequests: Schema.optionalKey(Schema.Boolean),

@@ -76,3 +76,16 @@ export function isOpenCodeSuggestionUsageNearLimit(
   }
   return false;
 }
+
+/** Go limits on an account do not cover requests routed to other providers. */
+export function isOpenCodeSuggestionIncluded(
+  slug: string | undefined,
+  promoLabel: string | undefined,
+  usage: ServerProviderAccountUsage | undefined,
+): boolean {
+  if (slug?.startsWith("opencode/") && promoLabel === "Free") return true;
+  return (
+    slug?.startsWith("opencode-go/") === true &&
+    usage?.limits.some((limit) => limit.limitId === "opencode" && limit.planType === "Go") === true
+  );
+}

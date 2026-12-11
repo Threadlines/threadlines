@@ -2021,6 +2021,23 @@ describe("OpenCodeAdapter", () => {
         yield* Effect.sleep(Duration.millis(20));
         expect(calls.filter((call) => call.method === "session.generate")).toHaveLength(1);
 
+        let queued = false;
+        const queuedTurn = yield* adapter.sendTurn({
+          threadId,
+          input: "Check the queue",
+          suggestNextMessage: true,
+          suggestionReady: Effect.sync(() => !queued),
+        });
+        queued = true;
+        yield* send("session.execution.started", { sessionID: ROOT });
+        yield* send("session.inbox.delivered", { sessionID: ROOT, inboxID: queuedTurn.turnId });
+        yield* send("session.execution.succeeded", { sessionID: ROOT });
+        yield* next(
+          (event) => event.type === "turn.completed" && event.turnId === queuedTurn.turnId,
+        );
+        yield* Effect.sleep(Duration.millis(20));
+        expect(calls.filter((call) => call.method === "session.generate")).toHaveLength(1);
+
         // 3. Failed turn -> zero extra session.generate calls.
         const failedTurn = yield* adapter.sendTurn({
           threadId,

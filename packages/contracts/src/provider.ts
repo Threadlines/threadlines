@@ -287,10 +287,8 @@ export const ProviderSessionStartInput = Schema.Struct({
    */
   computerTools: Schema.optional(Schema.Boolean),
   /**
-   * Whether provider-native prompt suggestions may run in this session.
-   * Defaults to true when omitted; set to false for automated or
-   * non-interactive threads (attached children, scheduled runs, outside-agent
-   * threads) where no person is waiting in the composer.
+   * Whether the session supports prompt suggestions. ACP negotiates native
+   * updates at startup. Other providers can decide on each turn.
    */
   promptSuggestions: Schema.optional(Schema.Boolean),
   approvalPolicy: Schema.optional(ProviderApprovalPolicy),
@@ -445,9 +443,8 @@ export const ProviderSendTurnInput = Schema.Struct({
   /** See ProviderTurnClient. */
   clientDevice: Schema.optional(ProviderTurnClient),
   /**
-   * A person sent this from the app and reads the reply: a driver that makes
-   * its own suggestion of their next message (Codex) does so after this turn.
-   * Absent for agents', threads', tasks' and Threadlines' own turns.
+   * A person is waiting for this reply and can use a suggestion afterwards.
+   * Omit for unattended turns, plans and messages with a queued follow-up.
    */
   suggestNextMessage: Schema.optional(Schema.Boolean),
   /** See ProviderTurnResend. */

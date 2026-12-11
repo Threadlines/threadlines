@@ -183,7 +183,10 @@ export interface ProviderServiceShape {
    * Send a provider turn.
    */
   readonly sendTurn: (
-    input: ProviderSendTurnInput,
+    input: ProviderSendTurnInput & {
+      /** Server-only check for messages queued while the provider was answering. */
+      readonly suggestionReady?: Effect.Effect<boolean> | undefined;
+    },
   ) => Effect.Effect<ProviderTurnStartResult, ProviderServiceError>;
 
   /**

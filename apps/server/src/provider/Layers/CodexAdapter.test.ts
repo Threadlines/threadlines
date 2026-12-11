@@ -1509,7 +1509,7 @@ sessionErrorLayer("CodexAdapterLive session errors", (it) => {
       });
       const runtime = suggestionsRuntimeFactory.lastRuntime;
       assert.ok(runtime);
-      const send = (turnId: string, suggestNextMessage: boolean) =>
+      const send = (turnId: string, suggestNextMessage: boolean, ready = true) =>
         Effect.gen(function* () {
           runtime.sendTurnImpl.mockResolvedValueOnce({ threadId, turnId: asTurnId(turnId) });
           yield* adapter.sendTurn({
@@ -1517,7 +1517,9 @@ sessionErrorLayer("CodexAdapterLive session errors", (it) => {
             input: "Next step?",
             modelSelection: createModelSelection(ProviderInstanceId.make("codex"), "gpt-test"),
             attachments: [],
-            ...(suggestNextMessage ? { suggestNextMessage: true } : {}),
+            ...(suggestNextMessage
+              ? { suggestNextMessage: true, suggestionReady: Effect.succeed(ready) }
+              : {}),
           });
         });
       const turnEvent = (method: "turn/started" | "turn/completed", turnId: string) =>
@@ -1565,6 +1567,11 @@ sessionErrorLayer("CodexAdapterLive session errors", (it) => {
       // Another agent's or a task's turn: nobody is about to type.
       yield* send("turn-agent", false);
       yield* turnEvent("turn/completed", "turn-agent");
+      yield* settle;
+      assert.equal(runtime.sampleThreadCalls.length, 1);
+
+      yield* send("turn-queued", true, false);
+      yield* turnEvent("turn/completed", "turn-queued");
       yield* settle;
       assert.equal(runtime.sampleThreadCalls.length, 1);
 

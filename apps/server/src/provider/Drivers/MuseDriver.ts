@@ -17,6 +17,7 @@ import {
   type ServerProvider,
   type ServerProviderModel,
 } from "@threadlines/contracts";
+import { isAccountUsageNearLimit } from "@threadlines/shared/usageLimits";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
@@ -29,6 +30,7 @@ import * as Stream from "effect/Stream";
 import { HttpClient } from "effect/http";
 import { ChildProcessSpawner } from "effect/process";
 
+import { ServerSettingsService } from "../../serverSettings.ts";
 import { ServerConfig } from "../../config.ts";
 import { makeMuseTextGeneration } from "../../textGeneration/MuseTextGeneration.ts";
 import { ProviderDriverError } from "../Errors.ts";
@@ -81,6 +83,7 @@ export type MuseDriverEnv =
   | HttpClient.HttpClient
   | Path.Path
   | ProviderEventLoggers
+  | ServerSettingsService
   | ServerConfig;
 
 function museAccountIdentityKey(auth: ServerProvider["auth"]): string | undefined {
@@ -237,6 +240,7 @@ export const MuseDriver: ProviderDriver<MuseSettings, MuseDriverEnv> = {
   create: ({ instanceId, displayName, accentColor, environment, enabled, config }) =>
     Effect.gen(function* () {
       const serverConfig = yield* ServerConfig;
+      const serverSettings = yield* ServerSettingsService;
       const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       const fileSystem = yield* FileSystem.FileSystem;
       const httpClient = yield* HttpClient.HttpClient;
@@ -382,6 +386,15 @@ export const MuseDriver: ProviderDriver<MuseSettings, MuseDriverEnv> = {
         });
 
       const adapter = yield* makeMuseAdapter({
+        promptSuggestions: Effect.gen(function* () {
+          if (!(yield* serverSettings.readStored).museSuggestions || !snapshotShape) return false;
+          const current = yield* snapshotShape.getSnapshot;
+          return !isAccountUsageNearLimit(
+            current.accountUsage,
+            yield* Clock.currentTimeMillis,
+            100,
+          );
+        }).pipe(Effect.orElseSucceed(() => false)),
         instanceId,
         settings,
         binaryPath: currentBinary,

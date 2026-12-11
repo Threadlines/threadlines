@@ -80,6 +80,7 @@ import {
   ProviderAdapterRequestError,
   ProviderValidationError,
 } from "../Errors.ts";
+import { negotiatesSuggestionsAtStartup } from "../promptSuggestions.ts";
 import type { ProviderAdapterShape } from "../Services/ProviderAdapter.ts";
 import { ThreadSessionAdmission } from "../Services/ThreadSessionAdmission.ts";
 import { ProjectInstructions } from "../Services/ProjectInstructions.ts";
@@ -1442,7 +1443,10 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
             ...(readPersistedStartToolFlag(input.binding.runtimePayload, "computerTools")
               ? { computerTools: true }
               : {}),
-            ...(readPersistedStartFlagDisabled(input.binding.runtimePayload, "promptSuggestions")
+            // Older versions persisted false on all unattended threads. Only
+            // ACP needs that choice before the first turn after recovery.
+            ...(negotiatesSuggestionsAtStartup(adapter.provider) &&
+            readPersistedStartFlagDisabled(input.binding.runtimePayload, "promptSuggestions")
               ? { promptSuggestions: false }
               : {}),
             runtimeMode: input.binding.runtimeMode ?? "full-access",
@@ -2711,11 +2715,12 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
             ? input
             : withMergedContextAttachments(input);
         const turn = yield* routed.adapter
-          .sendTurn(
-            routed.adapter.sendsDeviceNote === true
+          .sendTurn({
+            ...(routed.adapter.sendsDeviceNote === true
               ? normalizedTurnInput
-              : withDeviceNoteInFront(normalizedTurnInput),
-          )
+              : withDeviceNoteInFront(normalizedTurnInput)),
+            ...(rawInput.suggestionReady ? { suggestionReady: rawInput.suggestionReady } : {}),
+          })
           .pipe(
             Effect.onError(() =>
               Effect.sync(() => {

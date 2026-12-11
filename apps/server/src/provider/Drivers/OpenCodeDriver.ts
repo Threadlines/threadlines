@@ -44,6 +44,7 @@ import { makeOpenCodeTextGeneration } from "../../textGeneration/OpenCodeTextGen
 import { ProviderDriverError } from "../Errors.ts";
 import { makeOpenCodeAdapter } from "../Layers/OpenCodeAdapter.ts";
 import {
+  isOpenCodeSuggestionIncluded,
   isOpenCodeSuggestionUsageNearLimit,
   OPENCODE_SUGGESTION_USAGE_CEILING_PERCENT,
 } from "../Layers/OpenCodePromptSuggestions.ts";
@@ -411,17 +412,18 @@ export const OpenCodeDriver: ProviderDriver<OpenCodeSettings, OpenCodeDriverEnv>
         promptSuggestions: {
           shouldSuggest: (modelSlug) =>
             Effect.gen(function* () {
-              const on = yield* serverSettings.readStored.pipe(
-                Effect.map((current) => current.opencodeSuggestions),
-                Effect.orElseSucceed(() => false),
+              const settings = yield* serverSettings.readStored.pipe(
+                Effect.orElseSucceed(() => undefined),
               );
-              if (!on) return false;
+              if (!settings?.opencodeSuggestions) return false;
               const current = liveSnapshot ? yield* liveSnapshot.getSnapshot : undefined;
-              const modelName =
-                modelSlug === undefined
-                  ? undefined
-                  : (current?.models.find((candidate) => candidate.slug === modelSlug)?.name ??
-                    modelSlug);
+              const model = current?.models.find((candidate) => candidate.slug === modelSlug);
+              if (
+                !settings.opencodeMeteredSuggestions &&
+                !isOpenCodeSuggestionIncluded(modelSlug, model?.promoLabel, current?.accountUsage)
+              )
+                return false;
+              const modelName = model?.name ?? modelSlug;
               return !isOpenCodeSuggestionUsageNearLimit(
                 current?.accountUsage,
                 modelName,

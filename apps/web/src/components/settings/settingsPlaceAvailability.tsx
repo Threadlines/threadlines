@@ -29,6 +29,7 @@ import {
   useDesktopBackgroundOptions,
 } from "./desktopBackgroundOptions";
 import { isRemotelyReachable } from "./connections/serverReach";
+import { SUGGESTION_SETTINGS, isSuggestionDriverKind } from "../../lib/promptSuggestions";
 import { deriveMaintainedProviderRows, isProviderRowEnabled } from "./providerEnablement";
 import { isHostedStaticSettingsSectionPath } from "./settingsPaths";
 import { selectSettingsSearchActive, useSettingsSearchStore } from "./settingsSearchStore";
@@ -98,14 +99,7 @@ export interface PlaceSignals {
   readonly devices: boolean;
   /** This computer is a Mac whose server offers Mac app and Chrome control (capability `computerControl`). */
   readonly computerControl: boolean;
-  /** At least one Claude Code instance is turned on. */
-  readonly claudeEnabled: boolean;
-  /** At least one Codex instance is turned on. */
-  readonly codexEnabled: boolean;
-  /** At least one Antigravity instance is turned on. */
-  readonly antigravityEnabled: boolean;
-  /** At least one OpenCode instance is turned on. */
-  readonly opencodeEnabled: boolean;
+  readonly suggestionProviders: ReadonlySet<string>;
 }
 
 /**
@@ -180,16 +174,21 @@ const SHOWN_WHEN: Partial<Record<SettingsPlaceSearchId, (signals: PlaceSignals) 
   "computer.alwaysAllowed": (s) => s.computerControl,
   "computer.blocked": (s) => s.computerControl,
   // Providers › Suggestions: only providers the user currently has turned on.
-  "providers.suggestions": (s) =>
-    s.claudeEnabled || s.codexEnabled || s.antigravityEnabled || s.opencodeEnabled,
-  "providers.claudeSuggestions": (s) => s.claudeEnabled,
-  "providers.codexSuggestions": (s) => s.codexEnabled,
-  "providers.antigravitySuggestions": (s) => s.antigravityEnabled,
-  "providers.opencodeSuggestions": (s) => s.opencodeEnabled,
+  "providers.suggestions": (s) => s.suggestionProviders.size > 0,
+  "providers.claudeSuggestions": (s) => s.suggestionProviders.has("claudeAgent"),
+  "providers.codexSuggestions": (s) => s.suggestionProviders.has("codex"),
+  "providers.antigravitySuggestions": (s) => s.suggestionProviders.has("antigravity"),
+  "providers.piSuggestions": (s) => s.suggestionProviders.has("pi"),
+  "providers.museSuggestions": (s) => s.suggestionProviders.has("muse"),
+  "providers.fxSuggestions": (s) => s.suggestionProviders.has("fx"),
+  "providers.acpRegistrySuggestions": (s) => s.suggestionProviders.has("acpRegistry"),
+  "providers.codexMeteredSuggestions": (s) => s.suggestionProviders.has("codex"),
+  "providers.opencodeMeteredSuggestions": (s) => s.suggestionProviders.has("opencode"),
+  "providers.opencodeSuggestions": (s) => s.suggestionProviders.has("opencode"),
   // Providers › Claude: settings in the Claude card, shown while Claude is on.
-  "providers.claude": (s) => s.claudeEnabled,
-  "threads.claudeWorkflowSize": (s) => s.claudeEnabled,
-  "threads.claudeCodeMode": (s) => s.claudeEnabled,
+  "providers.claude": (s) => s.suggestionProviders.has("claudeAgent"),
+  "threads.claudeWorkflowSize": (s) => s.suggestionProviders.has("claudeAgent"),
+  "threads.claudeCodeMode": (s) => s.suggestionProviders.has("claudeAgent"),
 };
 
 /**
@@ -216,10 +215,7 @@ export const STATIC_SIGNALS: PlaceSignals = {
   vcsJujutsu: true,
   devices: true,
   computerControl: true,
-  claudeEnabled: true,
-  codexEnabled: true,
-  antigravityEnabled: true,
-  opencodeEnabled: true,
+  suggestionProviders: new Set(Object.keys(SUGGESTION_SETTINGS)),
 };
 
 const PlaceSignalsContext = createContext<PlaceSignals | null>(null);
@@ -271,18 +267,11 @@ function useEnabledSuggestionProviders() {
   const providerInstances = useSettings((settings) => settings.providerInstances);
   return useMemo(() => {
     const rows = deriveMaintainedProviderRows({ providers, providerInstances });
-    let claudeEnabled = false;
-    let codexEnabled = false;
-    let antigravityEnabled = false;
-    let opencodeEnabled = false;
+    const enabled = new Set<string>();
     for (const row of rows) {
-      if (!isProviderRowEnabled(row)) continue;
-      if (row.driver === "claudeAgent") claudeEnabled = true;
-      else if (row.driver === "codex") codexEnabled = true;
-      else if (row.driver === "antigravity") antigravityEnabled = true;
-      else if (row.driver === "opencode") opencodeEnabled = true;
+      if (isProviderRowEnabled(row) && isSuggestionDriverKind(row.driver)) enabled.add(row.driver);
     }
-    return { claudeEnabled, codexEnabled, antigravityEnabled, opencodeEnabled };
+    return enabled;
   }, [providerInstances, providers]);
 }
 
@@ -329,8 +318,7 @@ function usePlaceSignals(phone: boolean, host: SettingsSearchHost): PlaceSignals
   const alertsSupport = pushAlertsSupport();
   const alertsShown = alertsSupport !== "unsupported" && alertComputers > 0;
   const canSetBackground = background !== null && canSetDesktopBackgroundOptions();
-  const { claudeEnabled, codexEnabled, antigravityEnabled, opencodeEnabled } =
-    useEnabledSuggestionProviders();
+  const suggestionProviders = useEnabledSuggestionProviders();
   return useMemo(
     () => ({
       phone,
@@ -355,29 +343,23 @@ function usePlaceSignals(phone: boolean, host: SettingsSearchHost): PlaceSignals
       vcsJujutsu,
       devices,
       computerControl,
-      claudeEnabled,
-      codexEnabled,
-      antigravityEnabled,
-      opencodeEnabled,
+      suggestionProviders,
     }),
     [
       alertsEnabled,
       alertsPermission,
       alertsShown,
       alertsSupport,
-      antigravityEnabled,
       authPolicy,
       automaticWorktreeCleanup,
       background,
       canSetBackground,
-      claudeEnabled,
-      codexEnabled,
+      suggestionProviders,
       computerControl,
       customWorktreesDirectory,
       desktopReach,
       devices,
       dictation,
-      opencodeEnabled,
       outsideAgents,
       phone,
       projectContext,
@@ -452,7 +434,8 @@ export function useSettingsPlaceShown(): (id: SettingsPlaceSearchId) => boolean 
   const phone = useSettingsSurface() === "phone";
   const signals = useMemo(() => {
     const base =
-      fromProvider ?? ({ ...STATIC_SIGNALS, ...fallbackProviders } satisfies PlaceSignals);
+      fromProvider ??
+      ({ ...STATIC_SIGNALS, suggestionProviders: fallbackProviders } satisfies PlaceSignals);
     return base.phone === phone ? base : { ...base, phone };
   }, [fallbackProviders, fromProvider, phone]);
   return useCallback((id) => placeShown(signals, id), [signals]);

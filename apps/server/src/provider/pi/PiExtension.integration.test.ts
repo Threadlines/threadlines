@@ -22,6 +22,7 @@ import {
   piModeCommandText,
   piTurnCommandText,
   PI_TURN_COMMAND,
+  PI_SUGGESTION_PREFIX,
 } from "./PiExtensionSource.ts";
 import { type PiAccessLevel, piProcessArgs, piProcessEnvironment } from "./PiLaunch.ts";
 import { decodePi, PiCommands, PiEntries } from "./PiProtocol.ts";
@@ -236,6 +237,36 @@ describe.skipIf(!piCli)("Threadlines extension in a real Pi", () => {
         }),
       ),
     60_000,
+  );
+
+  it.live(
+    "uses the active Pi model without tools or another conversation turn",
+    () =>
+      withPi("full-access", ({ rpc, log, model }) =>
+        Effect.gen(function* () {
+          const turnId = "turn-a";
+          yield* prompt(rpc, piTurnCommandText({ nonce: NONCE, turnId }));
+          yield* prompt(rpc, "check the parser");
+          yield* settled(log, 0);
+          const from = log.mark();
+          yield* prompt(
+            rpc,
+            piTurnCommandText({ nonce: NONCE, turnId, mark: "end", suggest: true }),
+          );
+          const hint = yield* log.waitFor(
+            (record) =>
+              record.type === "extension_ui_request" &&
+              record.method === "notify" &&
+              String(record.message).startsWith(PI_SUGGESTION_PREFIX + turnId + ":"),
+            { from, timeout: "5 seconds" },
+          );
+          expect(hint.message).toContain("check the parser");
+          expect(model.requests).toHaveLength(2);
+          expect(model.requests[1]?.tools ?? []).toHaveLength(0);
+          expect(log.all.slice(from).some((record) => record.type === "agent_start")).toBe(false);
+        }),
+      ),
+    30_000,
   );
 
   it.live(

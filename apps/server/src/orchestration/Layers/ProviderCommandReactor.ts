@@ -151,6 +151,7 @@ import {
 } from "@threadlines/shared/agentGitGuardrails";
 import type { ProviderTurnOrigin } from "@threadlines/contracts";
 import { shouldSuggestNextMessage, continuesPersonTurn, turnMessageOrigin } from "../turnOrigin.ts";
+import { negotiatesSuggestionsAtStartup } from "../../provider/promptSuggestions.ts";
 import { agentGitGuardLookup } from "../../provider/agentGitGuardLookup.ts";
 import { AnalyticsService } from "../../telemetry/Services/AnalyticsService.ts";
 import { providerTurnClientFromSentFrom } from "../../telemetry/AnalyticsProperties.ts";
@@ -1761,9 +1762,9 @@ const make = Effect.gen(function* () {
       ],
       { concurrency: "unbounded" },
     );
-    // Automated/non-interactive threads have no human waiting in the composer,
-    // so provider-native prompt suggestions (Claude) stay off there.
-    const suppressPromptSuggestions =
+    // ACP negotiates native suggestions only at startup. Avoid requesting
+    // them on unattended sessions. Local samplers and Claude gate each turn.
+    const automatedSession =
       isAttachedChild(thread) ||
       (thread.remoteOrigin ?? null) !== null ||
       (thread.scheduledRun ?? null) !== null ||
@@ -2015,7 +2016,9 @@ const make = Effect.gen(function* () {
         ? { deviceTools: true }
         : {}),
       ...(computerToolsWanted ? { computerTools: true } : {}),
-      ...(suppressPromptSuggestions ? { promptSuggestions: false } : {}),
+      ...(automatedSession && negotiatesSuggestionsAtStartup(preferredProvider)
+        ? { promptSuggestions: false }
+        : {}),
       runtimeMode: desiredRuntimeMode,
       interactionMode: desiredInteractionMode,
     });
@@ -5382,15 +5385,33 @@ const make = Effect.gen(function* () {
           origin,
           lane: "main",
           ...(clientDevice !== undefined ? { clientDevice } : {}),
-          // The user reads the reply here: Codex and Antigravity suggest their next message.
-          ...(shouldSuggestNextMessage({
+          // Goals and queued messages already have a next step. Check the
+          // thread again just before making an extra model request.
+          ...((turnRequest.interactionMode ?? thread.interactionMode) !== "plan" &&
+          suggestionThread.goal?.status !== "active" &&
+          !suggestionThread.queuedFollowUps?.some((queued) => queued.messageId !== message.id) &&
+          shouldSuggestNextMessage({
             origin,
             message,
             fromThread: event.payload.fromThread,
             participantId: event.payload.participantId,
             thread: suggestionThread,
           })
-            ? { suggestNextMessage: true }
+            ? {
+                suggestNextMessage: true,
+                suggestionReady: projectionSnapshotQuery
+                  .getThreadShellById(event.payload.threadId)
+                  .pipe(
+                    Effect.map(
+                      (result) =>
+                        Option.isSome(result) &&
+                        !result.value.archivedAt &&
+                        result.value.goal?.status !== "active" &&
+                        !result.value.queuedFollowUps?.length,
+                    ),
+                    Effect.orElseSucceed(() => false),
+                  ),
+              }
             : {}),
           ...(resend !== undefined ? { resend } : {}),
           handoffSteps: {

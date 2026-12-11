@@ -68,6 +68,7 @@ import {
   CODEX_SUGGESTION_USAGE_CEILING_PERCENT,
   codexSuggestionEffort,
   modelReasoningEfforts,
+  isCodexSubscription,
 } from "../Layers/CodexPromptSuggestions.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
 import { makeManagedServerProvider } from "../makeManagedServerProvider.ts";
@@ -333,15 +334,25 @@ export const CodexDriver: ProviderDriver<CodexSettings, CodexDriverEnv> = {
         // count from the next one. Unreadable settings make none.
         promptSuggestions: {
           shouldSuggest: Effect.gen(function* () {
-            const on = yield* serverSettings.readStored.pipe(
-              Effect.map((settings) => settings.codexSuggestions),
-              Effect.orElseSucceed(() => false),
+            const settings = yield* serverSettings.readStored.pipe(
+              Effect.orElseSucceed(() => undefined),
             );
-            if (!on) return false;
+            if (!settings?.codexSuggestions) return false;
             const current = yield* snapshot.getSnapshot;
+            const nowMs = yield* Clock.currentTimeMillis;
+            // A ChatGPT login can still route through a paid gateway. A
+            // failed modelProvider/list read does not prove direct routing.
+            if (
+              !settings.codexMeteredSuggestions &&
+              (!isCodexSubscription(current.auth, current.accountUsage) ||
+                !isCodexModelProviderKnown(modelProviderMemory, nowMs) ||
+                currentCodexModelProvider(modelProviderMemory, nowMs))
+            ) {
+              return false;
+            }
             return !isAccountUsageNearLimit(
               current.accountUsage,
-              yield* Clock.currentTimeMillis,
+              nowMs,
               CODEX_SUGGESTION_USAGE_CEILING_PERCENT,
             );
           }),

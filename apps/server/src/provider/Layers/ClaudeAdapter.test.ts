@@ -1457,6 +1457,7 @@ describe("ClaudeAdapterLive", () => {
       });
 
       yield* adapter.sendTurn({
+        suggestNextMessage: true,
         threadId: session.threadId,
         input: "hello",
         modelSelection: createModelSelection(
@@ -1515,6 +1516,7 @@ describe("ClaudeAdapterLive", () => {
         // that names no model still carries it, and keeps the other options.
         workflowSize = "default";
         yield* adapter.sendTurn({
+          suggestNextMessage: true,
           threadId: session.threadId,
           input: "hello",
           attachments: [],
@@ -1561,17 +1563,52 @@ describe("ClaudeAdapterLive", () => {
         });
 
         claudeSuggestions = false;
-        yield* adapter.sendTurn({ threadId: session.threadId, input: "one", attachments: [] });
+        yield* adapter.sendTurn({
+          threadId: session.threadId,
+          input: "one",
+          suggestNextMessage: true,
+          attachments: [],
+        });
         claudeSuggestions = true;
-        yield* adapter.sendTurn({ threadId: session.threadId, input: "two", attachments: [] });
+        yield* adapter.sendTurn({
+          threadId: session.threadId,
+          input: "two",
+          suggestNextMessage: true,
+          attachments: [],
+        });
         // Unchanged: the env is left alone.
-        yield* adapter.sendTurn({ threadId: session.threadId, input: "three", attachments: [] });
+        yield* adapter.sendTurn({
+          threadId: session.threadId,
+          input: "three",
+          suggestNextMessage: true,
+          attachments: [],
+        });
+        // An unattended turn must not turn off the next human reply.
+        yield* adapter.sendTurn({ threadId: session.threadId, input: "automatic" });
+        yield* adapter.sendTurn({
+          threadId: session.threadId,
+          input: "plan",
+          interactionMode: "plan",
+          suggestNextMessage: true,
+        });
+        yield* adapter.sendTurn({
+          threadId: session.threadId,
+          input: "human",
+          suggestNextMessage: true,
+        });
         // Unreadable settings fall back to Claude's own rule (restore then clear).
         claudeSuggestions = undefined;
-        yield* adapter.sendTurn({ threadId: session.threadId, input: "four", attachments: [] });
+        yield* adapter.sendTurn({
+          threadId: session.threadId,
+          input: "four",
+          suggestNextMessage: true,
+          attachments: [],
+        });
         assert.deepEqual(
           harness.query.applyFlagSettingsCalls.map((call) => call.env),
           [
+            { CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION: "false" },
+            { CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION: "true" },
             { CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION: "false" },
             { CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION: "true" },
             { CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION: "" },
@@ -1720,9 +1757,19 @@ describe("ClaudeAdapterLive", () => {
         // Each change replaces the whole env block, so the switch rides along;
         // clearing the suggestions key leaves only it.
         claudeSuggestions = false;
-        yield* adapter.sendTurn({ threadId: session.threadId, input: "one", attachments: [] });
+        yield* adapter.sendTurn({
+          threadId: session.threadId,
+          input: "one",
+          suggestNextMessage: true,
+          attachments: [],
+        });
         claudeSuggestions = undefined;
-        yield* adapter.sendTurn({ threadId: session.threadId, input: "two", attachments: [] });
+        yield* adapter.sendTurn({
+          threadId: session.threadId,
+          input: "two",
+          suggestNextMessage: true,
+          attachments: [],
+        });
         assert.deepEqual(
           harness.query.applyFlagSettingsCalls.map((call) => call.env),
           [
@@ -3001,6 +3048,7 @@ describe("ClaudeAdapterLive", () => {
       });
       const turn = yield* adapter.sendTurn({
         threadId: session.threadId,
+        suggestNextMessage: true,
         input: "hello",
         attachments: [],
       });
@@ -3257,6 +3305,7 @@ describe("ClaudeAdapterLive", () => {
 
       const turn = yield* adapter.sendTurn({
         threadId: session.threadId,
+        suggestNextMessage: true,
         input: "hello",
         attachments: [],
       });
@@ -3318,6 +3367,7 @@ describe("ClaudeAdapterLive", () => {
       const turn = yield* adapter.sendTurn({
         threadId: session.threadId,
         input: "write it up",
+        suggestNextMessage: true,
         attachments: [],
       });
       harness.query.emit({
@@ -3351,6 +3401,27 @@ describe("ClaudeAdapterLive", () => {
       if (delta?.type === "content.delta") {
         assert.equal(delta.payload.delta, "And the follow-up:");
       }
+
+      const suggestion = yield* Stream.filter(
+        adapter.streamEvents,
+        (event) => event.type === "turn.prompt-suggestion.updated",
+      ).pipe(Stream.take(1), Stream.runCollect, Effect.forkChild);
+      yield* Effect.yieldNow;
+      harness.query.emit({
+        type: "result",
+        subtype: "success",
+        is_error: false,
+        errors: [],
+        session_id: "sdk-session-own-turn",
+        uuid: "result-follow-up",
+      } as unknown as SDKMessage);
+      harness.query.emit({
+        type: "prompt_suggestion",
+        suggestion: "Test the changes",
+        session_id: "sdk-session-own-turn",
+        uuid: "hint-follow-up",
+      } as unknown as SDKMessage);
+      assert.equal(Array.from(yield* Fiber.join(suggestion))[0]?.turnId, ownTurnStarted?.turnId);
     }).pipe(
       Effect.provideService(Random.Random, makeDeterministicRandomService()),
       Effect.provide(harness.layer),
@@ -12649,6 +12720,7 @@ describe("ClaudeAdapterLive", () => {
       });
 
       yield* adapter.sendTurn({
+        suggestNextMessage: true,
         threadId: session.threadId,
         input: "hello",
         modelSelection: createModelSelection(
@@ -12747,12 +12819,14 @@ describe("ClaudeAdapterLive", () => {
       });
 
       yield* adapter.sendTurn({
+        suggestNextMessage: true,
         threadId: session.threadId,
         input: "hello",
         modelSelection,
         attachments: [],
       });
       yield* adapter.sendTurn({
+        suggestNextMessage: true,
         threadId: session.threadId,
         input: "hello again",
         modelSelection,

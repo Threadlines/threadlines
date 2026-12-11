@@ -71,12 +71,7 @@ import {
   WriterModelRow,
   WritingStyleRow,
 } from "./SourceControlSettings";
-import {
-  AntigravitySuggestionsRow,
-  ClaudeSuggestionsRow,
-  CodexSuggestionsRow,
-  OpenCodeSuggestionsRow,
-} from "./ProviderSuggestionsSection";
+import { ProviderSuggestionsRow } from "./ProviderSuggestionsSection";
 import {
   AgentInvitesRow,
   AgentPagesRow,
@@ -249,8 +244,22 @@ export const SETTINGS_ROWS = {
   "computer.alwaysAllowed": LINK,
   "computer.blocked": LINK,
   // Providers › Suggestions
-  "providers.claudeSuggestions": live(ClaudeSuggestionsRow),
-  "providers.codexSuggestions": live(CodexSuggestionsRow),
-  "providers.antigravitySuggestions": live(AntigravitySuggestionsRow),
-  "providers.opencodeSuggestions": live(OpenCodeSuggestionsRow),
+  "providers.claudeSuggestions": live(() => <ProviderSuggestionsRow driverKind="claudeAgent" />),
+  "providers.codexSuggestions": live(() => <ProviderSuggestionsRow driverKind="codex" />),
+  "providers.antigravitySuggestions": live(() => (
+    <ProviderSuggestionsRow driverKind="antigravity" />
+  )),
+  "providers.piSuggestions": live(() => <ProviderSuggestionsRow driverKind="pi" />),
+  "providers.museSuggestions": live(() => <ProviderSuggestionsRow driverKind="muse" />),
+  "providers.fxSuggestions": live(() => <ProviderSuggestionsRow driverKind="fx" />),
+  "providers.acpRegistrySuggestions": live(() => (
+    <ProviderSuggestionsRow driverKind="acpRegistry" />
+  )),
+  "providers.codexMeteredSuggestions": live(() => (
+    <ProviderSuggestionsRow driverKind="codexMetered" />
+  )),
+  "providers.opencodeMeteredSuggestions": live(() => (
+    <ProviderSuggestionsRow driverKind="opencodeMetered" />
+  )),
+  "providers.opencodeSuggestions": live(() => <ProviderSuggestionsRow driverKind="opencode" />),
 } as const satisfies { readonly [Id in SettingsRowPlaceId]: SettingsRowEntry };

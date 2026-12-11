@@ -876,6 +876,8 @@ interface ClaudeSessionContext {
   lastKnownTokenUsage: ThreadTokenUsageSnapshot | undefined;
   lastEmittedTokenUsage: ThreadTokenUsageSnapshot | undefined;
   lastAssistantUuid: string | undefined;
+  // Claude can send more replies on its own before we submit another turn.
+  suggestNextMessage: boolean;
   lastCompletedTurnId: TurnId | undefined;
   lastThreadStartedId: string | undefined;
   /** The CLI's version, from its init message; unknown until the first turn. */
@@ -5747,7 +5749,8 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       items: [...turnState.items],
       ...(context.lastAssistantUuid ? { assistantUuid: context.lastAssistantUuid } : {}),
     });
-    context.lastCompletedTurnId = status === "completed" ? turnState.turnId : undefined;
+    context.lastCompletedTurnId =
+      status === "completed" && context.suggestNextMessage ? turnState.turnId : undefined;
 
     yield* emitClaudeContextUsageSnapshot(context, usageSnapshot, { turnId: turnState.turnId });
 
@@ -5924,6 +5927,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     if (context.turnState) {
       return;
     }
+    context.lastCompletedTurnId = undefined;
     const trigger = context.pendingTurnTrigger;
     context.pendingTurnTrigger = undefined;
     const turnId = TurnId.make(yield* randomUUIDv4);
@@ -7725,9 +7729,12 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       return yield* refuse("Claude is still answering the last goal change.");
     }
     yield* applyTurnSettings(context, {
+      suggestNextMessage: false,
       threadId: input.threadId,
       modelSelection: input.modelSelection,
     });
+    context.suggestNextMessage = false;
+    context.lastCompletedTurnId = undefined;
     const outcome = yield* sendGoalCommand(
       context,
       { kind: "set", args: objective },
@@ -10898,7 +10905,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         ...(newSessionId ? { sessionId: newSessionId } : {}),
         includePartialMessages: true,
         enableFileCheckpointing: true,
-        promptSuggestions: input.promptSuggestions !== false,
+        promptSuggestions: promptSuggestionsSupported,
         persistSession: true,
         // Subagent conversations arrive as messages tagged with
         // parent_tool_use_id; routing keeps them out of the main transcript
@@ -11151,6 +11158,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         lastKnownTokenUsage: undefined,
         lastEmittedTokenUsage: undefined,
         lastAssistantUuid: resumeState?.resumeSessionAt,
+        suggestNextMessage: false,
         lastCompletedTurnId: undefined,
         lastThreadStartedId: undefined,
         cliVersion: undefined,
@@ -11304,6 +11312,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
   const applyTurnSettings = Effect.fn("applyTurnSettings")(function* (
     context: ClaudeSessionContext,
     input: {
+      readonly suggestNextMessage: boolean;
       readonly threadId: ThreadId;
       readonly modelSelection: ModelSelection | undefined;
     },
@@ -11355,7 +11364,10 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     // session. Best-effort: a failed apply must not block the user's turn,
     // and an un-updated snapshot means the next turn retries.
     {
-      const choices = yield* currentSettingsChoices(input.threadId);
+      const settings = yield* currentSettingsChoices(input.threadId);
+      const choices: ClaudeSettingsChoices = input.suggestNextMessage
+        ? settings
+        : { ...settings, promptSuggestions: "off" };
       const desiredFlagSettings =
         modelSelection !== undefined
           ? deriveClaudeFlagSettings(
@@ -11513,7 +11525,10 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       yield* completeTurn(context, "completed");
     }
 
+    const suggestNextMessage =
+      input.suggestNextMessage === true && input.interactionMode !== "plan";
     const modelSelection = yield* applyTurnSettings(context, {
+      suggestNextMessage,
       threadId: input.threadId,
       modelSelection: input.modelSelection,
     });
@@ -11548,6 +11563,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     }
 
     const turnId = TurnId.make(yield* randomUUIDv4);
+    context.suggestNextMessage = suggestNextMessage;
     const turnState: ClaudeTurnState = {
       turnId,
       startedAt: yield* nowIso,

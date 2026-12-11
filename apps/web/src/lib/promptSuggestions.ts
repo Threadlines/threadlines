@@ -6,11 +6,33 @@ import type {
 } from "@threadlines/contracts";
 import type { SessionPhase } from "../types";
 
+export const SUGGESTION_SETTINGS = {
+  claudeAgent: "claudeSuggestions",
+  codex: "codexSuggestions",
+  antigravity: "antigravitySuggestions",
+  opencode: "opencodeSuggestions",
+  pi: "piSuggestions",
+  muse: "museSuggestions",
+  fx: "fxSuggestions",
+  acpRegistry: "acpRegistrySuggestions",
+} as const;
+export type SuggestionDriverKind = keyof typeof SUGGESTION_SETTINGS;
+
+export function isSuggestionDriverKind(
+  driver: string | null | undefined,
+): driver is SuggestionDriverKind {
+  return driver != null && Object.hasOwn(SUGGESTION_SETTINGS, driver);
+}
+
+export function suggestionSettingKey(driver: string | undefined) {
+  return isSuggestionDriverKind(driver) ? SUGGESTION_SETTINGS[driver] : undefined;
+}
+
 /** An agent's guess at the next message, shown in the composer. */
 export interface PromptSuggestion {
   /** The activity that carried it; a new suggestion has a new id. */
   readonly id: string;
-  /** As shown and as filled in: trimmed, first letter capitalized. */
+  /** As shown and as filled in: trimmed, preserving case. */
   readonly text: string;
 }
 
@@ -30,10 +52,6 @@ function asTrimmedString(value: unknown): string | null {
   }
   const trimmed = value.trim();
   return trimmed.length > 0 ? trimmed : null;
-}
-
-function formatPromptSuggestionText(value: string): string {
-  return `${value.charAt(0).toUpperCase()}${value.slice(1)}`;
 }
 
 /** The kind of agent that made a suggestion. */
@@ -67,7 +85,7 @@ export function deriveLatestPromptSuggestion(
     }
     const suggestion = asTrimmedString(payload?.suggestion);
     if (suggestion) {
-      return { id: activity.id, text: formatPromptSuggestionText(suggestion) };
+      return { id: activity.id, text: suggestion };
     }
   }
 

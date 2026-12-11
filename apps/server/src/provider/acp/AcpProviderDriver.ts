@@ -18,6 +18,7 @@ import * as Stream from "effect/Stream";
 import { HttpClient } from "effect/http";
 import { ChildProcessSpawner } from "effect/process";
 
+import { ServerSettingsService } from "../../serverSettings.ts";
 import { ServerConfig } from "../../config.ts";
 import { appendUsageLedgerEntry, type UsageLedgerEntry } from "../../usage/usageLedger.ts";
 import { ProviderDriverError } from "../Errors.ts";
@@ -69,6 +70,7 @@ export type AcpProviderDriverEnv =
   | HttpClient.HttpClient
   | Path.Path
   | ProviderEventLoggers
+  | ServerSettingsService
   | ServerConfig;
 
 /**
@@ -198,6 +200,13 @@ export function makeAcpProviderDriver<Settings extends AcpProviderSettings, R = 
         const path = yield* Path.Path;
         const httpClient = yield* HttpClient.HttpClient;
         const eventLoggers = yield* ProviderEventLoggers;
+        const serverSettings = yield* ServerSettingsService;
+        const nativeKey =
+          DRIVER_KIND === "fx"
+            ? "fxSuggestions"
+            : DRIVER_KIND === "acpRegistry"
+              ? "acpRegistrySuggestions"
+              : undefined;
         const processEnv = mergeProviderInstanceEnvironment(
           environment,
           withNonInteractiveAgentGitEnv(),
@@ -316,6 +325,14 @@ export function makeAcpProviderDriver<Settings extends AcpProviderSettings, R = 
           instanceId,
           ...(launchGate ? { launchGate } : {}),
           ...(recordTurnUsage ? { recordTurnUsage } : {}),
+          ...(nativeKey
+            ? {
+                nativeSuggestionsEnabled: serverSettings.readStored.pipe(
+                  Effect.map((settings) => settings[nativeKey]),
+                  Effect.orElseSucceed(() => false),
+                ),
+              }
+            : {}),
           ...(promptSuggestions ? { promptSuggestions } : {}),
           ...agentCommandHooks,
         });

@@ -168,6 +168,7 @@ const workspace = () => realpathSync(mkdtempSync(join(tmpdir(), "threadlines-mus
 const setup = (
   input: {
     readonly responder?: Responder;
+    readonly suggestions?: boolean;
     readonly allowApiKeyBilling?: boolean;
     readonly binaryPath?: string;
     /** A real process behind each host, for proof it is gone after a stop. */
@@ -178,6 +179,7 @@ const setup = (
     const scripted = scriptedHosts(input.responder, input.agent);
     const binaryPath = input.binaryPath ?? "muse";
     const adapter = yield* makeMuseAdapter({
+      promptSuggestions: Effect.succeed(input.suggestions === true),
       instanceId: INSTANCE_ID,
       settings: {
         enabled: true,
@@ -249,6 +251,106 @@ const shellApproval = (input: {
 });
 
 describe("MuseAdapter", () => {
+  it.effect("uses only a known Muse hint, without sending a second turn", () =>
+    Effect.gen(function* () {
+      let hintId = "test";
+      const { adapter, hosts, start, threadId, nextEvent, events } = yield* setup({
+        suggestions: true,
+        responder: (call) => (call.method === "session/promptHint" ? { hintId } : undefined),
+      });
+      yield* start();
+      const host = hosts[0]!;
+      const turn = yield* adapter.sendTurn({
+        threadId,
+        input: "change it",
+        suggestNextMessage: true,
+      });
+      yield* host.notify("turn/completed", {
+        sessionId: SESSION,
+        turnId: turn.turnId,
+        terminal: "completed",
+      });
+      const hint = yield* nextEvent((event) => event.type === "turn.prompt-suggestion.updated");
+      expect(hint).toMatchObject({
+        turnId: turn.turnId,
+        payload: { suggestion: "Run the relevant tests" },
+      });
+      expect(host.calls.filter((call) => call.method === "turn/start")).toHaveLength(1);
+      expect(host.calls.find((call) => call.method === "session/promptHint")).toMatchObject({
+        kind: "request",
+        params: {
+          sessionId: SESSION,
+          candidates: expect.arrayContaining([{ id: "test", description: expect.any(String) }]),
+        },
+      });
+      hintId = "unexpected text";
+      const unknown = yield* adapter.sendTurn({
+        threadId,
+        input: "next",
+        suggestNextMessage: true,
+      });
+      yield* host.notify("turn/completed", {
+        sessionId: SESSION,
+        turnId: unknown.turnId,
+        terminal: "completed",
+      });
+      yield* nextEvent((e) => e.type === "turn.completed" && e.turnId === unknown.turnId);
+      yield* Effect.yieldNow;
+      expect(
+        (yield* Queue.takeBetween(events, 0, Number.MAX_SAFE_INTEGER)).some(
+          (e) => e.type === "turn.prompt-suggestion.updated",
+        ),
+      ).toBe(false);
+
+      for (const options of [
+        { suggestNextMessage: true, suggestionReady: Effect.succeed(false) },
+        {},
+        { suggestNextMessage: true, interactionMode: "plan" as const },
+      ]) {
+        const skipped = yield* adapter.sendTurn({ threadId, input: "another", ...options });
+        yield* hosts.at(-1)!.notify("turn/completed", {
+          sessionId: SESSION,
+          turnId: skipped.turnId,
+          terminal: "completed",
+        });
+        yield* nextEvent((e) => e.type === "turn.completed" && e.turnId === skipped.turnId);
+        yield* Effect.yieldNow;
+      }
+      expect(
+        hosts.flatMap((h) => h.calls).filter((call) => call.method === "session/promptHint"),
+      ).toHaveLength(2);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("stops asking an older Muse host for unsupported hints", () =>
+    Effect.gen(function* () {
+      const { adapter, hosts, start, threadId, nextEvent } = yield* setup({
+        suggestions: true,
+        responder: (call) =>
+          call.method === "session/promptHint"
+            ? new MuseHostError({
+                operation: call.method,
+                code: -32601,
+                detail: "Method not found",
+              })
+            : undefined,
+      });
+      yield* start();
+      const host = hosts[0]!;
+      for (const input of ["one", "two"]) {
+        const turn = yield* adapter.sendTurn({ threadId, input, suggestNextMessage: true });
+        yield* host.notify("turn/completed", {
+          sessionId: SESSION,
+          turnId: turn.turnId,
+          terminal: "completed",
+        });
+        yield* nextEvent((e) => e.type === "turn.completed" && e.turnId === turn.turnId);
+        yield* Effect.yieldNow;
+      }
+      expect(host.calls.filter((c) => c.method === "session/promptHint")).toHaveLength(1);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
   it.live.skipIf(process.platform === "win32")(
     "proves a stopped host, and what it left in a process group of its own, are gone",
     () =>

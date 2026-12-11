@@ -215,7 +215,38 @@ function museStopCommand(item: {
   return null;
 }
 
+// Muse ranks these descriptions and returns an optional id. Only the
+// matching display text belongs in the composer.
+const MUSE_HINTS = [
+  {
+    id: "test",
+    description: "A code change still needs verification",
+    text: "Run the relevant tests",
+  },
+  {
+    id: "fix",
+    description: "The last reply identified a concrete bug and has not fixed it",
+    text: "Fix the issue",
+  },
+  {
+    id: "review",
+    description: "A completed change is ready for review",
+    text: "Review the changes",
+  },
+  {
+    id: "explain",
+    description: "A diagnosis needs an explanation of its cause",
+    text: "Explain what caused this",
+  },
+  {
+    id: "compare",
+    description: "The reply offers alternatives without a recommendation",
+    text: "Which option do you recommend?",
+  },
+] as const;
+
 export interface MuseAdapterOptions {
+  readonly promptSuggestions?: Effect.Effect<boolean>;
   readonly instanceId: ProviderInstanceId;
   readonly settings: MuseSettings;
   /** The binary, looked up each time (a one-click install lands off PATH). */
@@ -258,6 +289,7 @@ type Terminal =
   | { readonly kind: "interrupted"; readonly reason: string };
 
 interface HostState {
+  promptHintUnsupported?: boolean;
   readonly generation: number;
   readonly host: MuseHost;
   readonly scope: Scope.Closeable;
@@ -271,6 +303,7 @@ interface HostState {
 }
 
 interface ActiveTurn {
+  readonly suggestionReady?: Effect.Effect<boolean> | undefined;
   readonly turnId: TurnId;
   readonly origin: "user" | "provider";
   readonly plan: boolean;
@@ -314,6 +347,8 @@ interface PendingQuestion {
 }
 
 interface SessionContext {
+  readonly suggestionsAllowed: boolean;
+  suggestionTurnId?: TurnId | undefined;
   readonly threadId: ThreadId;
   session: ProviderSession;
   readonly directory: string;
@@ -576,13 +611,16 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
       input: {
         readonly turnId: TurnId;
         readonly origin: ActiveTurn["origin"];
+        readonly suggestionReady?: Effect.Effect<boolean> | undefined;
         readonly plan: boolean;
       },
     ) =>
       Effect.gen(function* () {
+        ctx.suggestionTurnId = undefined;
         const turn: ActiveTurn = {
           turnId: input.turnId,
           origin: input.origin,
+          suggestionReady: input.suggestionReady,
           plan: input.plan,
           done: yield* Deferred.make<void>(),
           stopRequested: false,
@@ -639,6 +677,56 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
           yield* resolveQuestion(ctx, requestId, {});
         }
       });
+
+    const suggestNextMessage = (
+      ctx: SessionContext,
+      turnId: TurnId,
+      ready: Effect.Effect<boolean>,
+    ) =>
+      Effect.gen(function* () {
+        const state = ctx.host;
+        if (
+          !state?.host.initialize.experimentalApi ||
+          state.promptHintUnsupported ||
+          !options.promptSuggestions
+        )
+          return;
+        const current = () =>
+          ctx.host === state &&
+          !state.closing &&
+          !ctx.stopped &&
+          !ctx.activeTurn &&
+          ctx.queued.size === 0 &&
+          ctx.suggestionTurnId === turnId;
+        if (!(yield* options.promptSuggestions) || !(yield* ready) || !current()) return;
+        const result = yield* state.host
+          .request(
+            "session/promptHint",
+            {
+              sessionId: ctx.museSessionId,
+              candidates: MUSE_HINTS.map(({ id, description }) => ({ id, description })),
+            },
+            { timeout: Duration.seconds(15) },
+          )
+          .pipe(
+            Effect.catch((error) => {
+              // Some older hosts support experimental methods but lack promptHint.
+              if (error.code === -32601) state.promptHintUnsupported = true;
+              return Effect.logDebug("Muse returned no prompt hint", {
+                code: error.code,
+                kind: error.kind,
+              }).pipe(Effect.as(undefined));
+            }),
+          );
+        if (!result) return;
+        const suggestion = MUSE_HINTS.find(({ id }) => id === result.hintId)?.text;
+        if (!suggestion || !(yield* options.promptSuggestions) || !current()) return;
+        yield* emit({
+          type: "turn.prompt-suggestion.updated",
+          ...(yield* eventBase(ctx, turnId)),
+          payload: { suggestion },
+        });
+      }).pipe(Effect.withSpan("MuseAdapter.suggestNextMessage"));
 
     const finishTurn = (ctx: SessionContext, turn: ActiveTurn, terminal: Terminal) =>
       Effect.gen(function* () {
@@ -703,6 +791,12 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
                   }
                 : { state: "interrupted", stopReason: terminal.reason },
         });
+        if (terminal.kind === "completed" && turn.suggestionReady) {
+          ctx.suggestionTurnId = turn.turnId;
+          yield* suggestNextMessage(ctx, turn.turnId, turn.suggestionReady).pipe(
+            Effect.forkIn(ctx.scope),
+          );
+        }
         yield* Deferred.succeed(turn.done, undefined);
       });
 
@@ -2607,6 +2701,7 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
             projectBrief: { text: undefined, hash: undefined },
             projectBriefHash: undefined,
             activeTurn: undefined,
+            suggestionsAllowed: input.promptSuggestions !== false,
             queued: new Set(),
             joined: new Map(),
             items: new Map(),
@@ -2873,7 +2968,15 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
             const userText = ctx.pendingSeed
               ? withContextSeedPreamble(ctx.pendingSeed, content.text)
               : content.text;
-            const turn = yield* beginTurn(ctx, { turnId, origin: "user", plan });
+            const turn = yield* beginTurn(ctx, {
+              turnId,
+              origin: "user",
+              plan,
+              suggestionReady:
+                ctx.suggestionsAllowed && input.suggestNextMessage && !plan
+                  ? (input.suggestionReady ?? Effect.succeed(true))
+                  : undefined,
+            });
             const sent = yield* sessionCommand(
               ctx,
               "turn/start",
@@ -2961,6 +3064,8 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
     const interruptTurn: MuseAdapterShape["interruptTurn"] = (threadId, turnId) =>
       Effect.gen(function* () {
         const ctx = yield* requireSession(threadId);
+        if (turnId === undefined || ctx.suggestionTurnId === turnId)
+          ctx.suggestionTurnId = undefined;
         const turn = ctx.activeTurn;
         // A stop that arrives late, for a turn that already ended, must not stop the next one.
         if (turnId !== undefined && turn?.turnId !== turnId) return;
@@ -3126,6 +3231,7 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
             issue: "numTurns must be an integer >= 1.",
           });
         }
+        ctx.suggestionTurnId = undefined;
         ctx.turns.splice(Math.max(0, ctx.turns.length - numTurns));
         return { threadId, turns: ctx.turns.map((turn) => ({ id: turn.id, items: [] })) };
       });

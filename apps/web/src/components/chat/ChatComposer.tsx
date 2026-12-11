@@ -266,7 +266,11 @@ import {
   type PendingUserInput,
 } from "../../session-logic";
 import { deriveLatestContextWindowSnapshot } from "../../lib/contextWindow";
-import { resolvePromptSuggestionView, selectPromptSuggestion } from "../../lib/promptSuggestions";
+import {
+  suggestionSettingKey,
+  resolvePromptSuggestionView,
+  selectPromptSuggestion,
+} from "../../lib/promptSuggestions";
 import {
   deriveProviderAccountUsagePresentationForProvider,
   type ProviderAccountUsagePresentation,
@@ -1958,20 +1962,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const recipientDriverKind = addressedRoomAgent
     ? addressedRoomAgentEntry?.driverKind
     : selectedProvider;
-  // Claude, Codex, Antigravity, and OpenCode suggestions each have a switch in
-  // Settings › Providers on the computer the thread runs on.
-  const claudeSuggestionsOn = useEnvironmentServerSetting(environmentId, "claudeSuggestions");
-  const codexSuggestionsOn = useEnvironmentServerSetting(environmentId, "codexSuggestions");
-  const antigravitySuggestionsOn = useEnvironmentServerSetting(
+  const suggestionKey = suggestionSettingKey(recipientDriverKind);
+  const suggestionsOn = useEnvironmentServerSetting(
     environmentId,
-    "antigravitySuggestions",
+    suggestionKey ?? "codexSuggestions",
   );
-  const opencodeSuggestionsOn = useEnvironmentServerSetting(environmentId, "opencodeSuggestions");
-  const recipientSuggestionsOff =
-    (recipientDriverKind === "claudeAgent" && !claudeSuggestionsOn) ||
-    (recipientDriverKind === "codex" && !codexSuggestionsOn) ||
-    (recipientDriverKind === "antigravity" && !antigravitySuggestionsOn) ||
-    (recipientDriverKind === "opencode" && !opencodeSuggestionsOn);
+  const recipientSuggestionsOff = suggestionKey === undefined || !suggestionsOn;
   const promptSuggestion = useMemo(
     () =>
       selectPromptSuggestion({

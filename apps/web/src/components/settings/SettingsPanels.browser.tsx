@@ -12013,13 +12013,16 @@ describe("ProviderSettingsPanel suggestions", () => {
     await __resetLocalApiForTests();
   });
 
-  it("places suggestion switches in Claude, Codex, Antigravity, and OpenCode Configuration tabs", async () => {
+  it("places suggestion switches in provider Configuration and defaults paid requests off", async () => {
     const updateSettings = vi.fn(async (patch: Record<string, unknown>) => ({
       ...DEFAULT_SERVER_SETTINGS,
       providers: {
         ...DEFAULT_SERVER_SETTINGS.providers,
         antigravity: { ...DEFAULT_SERVER_SETTINGS.providers.antigravity, enabled: true },
         opencode: { ...DEFAULT_SERVER_SETTINGS.providers.opencode, enabled: true },
+        pi: { ...DEFAULT_SERVER_SETTINGS.providers.pi, enabled: true },
+        muse: { ...DEFAULT_SERVER_SETTINGS.providers.muse, enabled: true },
+        fx: { ...DEFAULT_SERVER_SETTINGS.providers.fx, enabled: true },
       },
       ...patch,
     }));
@@ -12043,6 +12046,9 @@ describe("ProviderSettingsPanel suggestions", () => {
           ...baseConfig.settings.providers,
           antigravity: { ...baseConfig.settings.providers.antigravity, enabled: true },
           opencode: { ...baseConfig.settings.providers.opencode, enabled: true },
+          pi: { ...baseConfig.settings.providers.pi, enabled: true },
+          muse: { ...baseConfig.settings.providers.muse, enabled: true },
+          fx: { ...baseConfig.settings.providers.fx, enabled: true },
         },
       },
     });
@@ -12103,10 +12109,31 @@ describe("ProviderSettingsPanel suggestions", () => {
     });
     await expect.element(opencodeSwitch).toBeInTheDocument();
     await expect.element(opencodeSwitch).toBeChecked();
+    const metered = page.getByRole("switch", { name: "Allow metered requests for OpenCode" });
+    await expect.element(metered).not.toBeChecked();
+    await metered.click();
+    await vi.waitFor(() =>
+      expect(updateSettings).toHaveBeenCalledWith({ opencodeMeteredSuggestions: true }),
+    );
     await opencodeSwitch.click();
     await vi.waitFor(() =>
       expect(updateSettings).toHaveBeenCalledWith({ opencodeSuggestions: false }),
     );
+    await page.getByLabelText("Toggle OpenCode details").click();
+    for (const [provider, label, key, on] of [
+      ["Muse Code", "Muse suggestions", "museSuggestions", false],
+      ["Pi", "Pi suggestions", "piSuggestions", false],
+      ["fx", "fx suggestions", "fxSuggestions", true],
+    ] as const) {
+      await openProviderDetails(provider);
+      await page.getByRole("button", { name: "Configuration" }).click();
+      const control = page.getByRole("switch", { name: label });
+      if (on) await expect.element(control).toBeChecked();
+      else await expect.element(control).not.toBeChecked();
+      await control.click();
+      await vi.waitFor(() => expect(updateSettings).toHaveBeenCalledWith({ [key]: !on }));
+      await page.getByLabelText(`Toggle ${provider} details`).click();
+    }
   });
 
   it("auto-opens a provider row to Configuration when arriving via a suggestion place link", async () => {

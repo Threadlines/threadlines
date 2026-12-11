@@ -3,6 +3,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   isOpenCodeSuggestionUsageNearLimit,
+  isOpenCodeSuggestionIncluded,
   OPENCODE_SUGGESTION_PROMPT,
   openCodeSuggestionFromGenerate,
 } from "./OpenCodePromptSuggestions.ts";
@@ -10,6 +11,20 @@ import {
 describe("OpenCodePromptSuggestions", () => {
   it("instructs OpenCode not to invoke tools", () => {
     expect(OPENCODE_SUGGESTION_PROMPT).toContain("Do not use any tools.");
+  });
+
+  it("limits automatic sampling to free Zen models and confirmed Go models", () => {
+    const usage: ServerProviderAccountUsage = {
+      source: "grok-billing",
+      checkedAt: "2026-12-09T11:59:00Z",
+      limits: [{ limitId: "opencode", planType: "Go" }],
+    };
+    expect(isOpenCodeSuggestionIncluded("opencode-go/example", undefined, usage)).toBe(true);
+    expect(isOpenCodeSuggestionIncluded("opencode-go/example", undefined, undefined)).toBe(false);
+    expect(isOpenCodeSuggestionIncluded("opencode/example", "Free", undefined)).toBe(true);
+    expect(isOpenCodeSuggestionIncluded("opencode/example", undefined, usage)).toBe(false);
+    expect(isOpenCodeSuggestionIncluded("anthropic/example", "Free", usage)).toBe(false);
+    expect(isOpenCodeSuggestionIncluded(undefined, undefined, usage)).toBe(false);
   });
 
   it("sanitizes generated prompt suggestions", () => {

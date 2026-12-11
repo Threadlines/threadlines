@@ -1838,12 +1838,12 @@ export function ProviderSettingsPanel({
       : arrivalPlace !== null && CLAUDE_CONFIGURATION_PLACES.has(arrivalPlace)
         ? "claudeAgent"
         : arrivalPlace === SUGGESTIONS_SECTION_PLACE.place
-          ? ((["claudeAgent", "codex", "antigravity"] as const).find((driver) => {
+          ? ([...suggestionAnchorByDriver.keys()].find((driver) => {
               const anchorId = suggestionAnchorByDriver.get(driver);
               const anchorRow = rows.find((row) => row.instanceId === anchorId);
               return anchorRow !== undefined && isProviderRowEnabled(anchorRow);
             }) ??
-            (["claudeAgent", "codex", "antigravity"] as const).find((driver) =>
+            [...suggestionAnchorByDriver.keys()].find((driver) =>
               suggestionAnchorByDriver.has(driver),
             ) ??
             null)

@@ -113,7 +113,7 @@ export function continuesPersonTurn(input: {
 
 /**
  * Whether a completed turn's reply will wait for a person in the composer, so
- * Codex or Antigravity should sample a next-message suggestion.
+ * the provider can suggest the next message.
  *
  * A person's own message always qualifies. On a top-level user thread (not an
  * attached child, remote child, scheduled run, outside-agent thread, or an

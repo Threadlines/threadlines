@@ -40,6 +40,10 @@ const REPLAY_SERVER_SETTINGS = {
   codexSuggestions: false,
   antigravitySuggestions: false,
   opencodeSuggestions: false,
+  piSuggestions: false,
+  museSuggestions: false,
+  fxSuggestions: false,
+  acpRegistrySuggestions: false,
 } as const;
 
 type ProviderMode =

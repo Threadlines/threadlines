@@ -727,8 +727,12 @@ export interface CodexAdapterLiveOptions {
 
 /** A session's suggestions: the turns to suggest after, and the one being made. */
 interface CodexSuggestionState {
+  readonly allowed: boolean;
   /** Turns a person started, with the model each runs on, until they end. */
-  readonly awaiting: Map<TurnId, { readonly model: string | undefined }>;
+  readonly awaiting: Map<
+    TurnId,
+    { readonly model: string | undefined; readonly ready: Effect.Effect<boolean> }
+  >;
   /**
    * The last few turns that ended before `sendTurn` had their id to mark
    * them (a turn quicker than its own start reply), so it still can.
@@ -3821,6 +3825,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
 
         const turnProgress: CodexTurnProgress = { workedTurnIds: new Set() };
         const suggestions: CodexSuggestionState = {
+          allowed: input.promptSuggestions !== false && !input.lockdown,
           awaiting: new Map(),
           endedUnmarked: new Map(),
           making: undefined,
@@ -4261,12 +4266,20 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
       session.pendingContextSeedText = undefined;
     }
     const promptSuggestions = options?.promptSuggestions;
-    if (input.suggestNextMessage === true && promptSuggestions && !session.lockdown) {
+    if (
+      input.suggestNextMessage === true &&
+      input.interactionMode !== "plan" &&
+      promptSuggestions &&
+      session.suggestions.allowed
+    ) {
       // A turn quicker than its own start reply has ended already.
       const ended = session.suggestions.endedUnmarked.get(turn.turnId);
       session.suggestions.endedUnmarked.delete(turn.turnId);
       if (ended === undefined) {
-        session.suggestions.awaiting.set(turn.turnId, { model });
+        session.suggestions.awaiting.set(turn.turnId, {
+          model,
+          ready: input.suggestionReady ?? Effect.succeed(true),
+        });
       } else if (ended.completed) {
         yield* startSuggestion({
           promptSuggestions,
@@ -4276,6 +4289,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           suggestions: session.suggestions,
           turnId: turn.turnId,
           model,
+          ready: input.suggestionReady ?? Effect.succeed(true),
           completedEventId: ended.eventId,
         });
       }
@@ -4938,11 +4952,12 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
     readonly runtime: CodexSessionRuntimeShape;
     readonly turnId: TurnId;
     readonly model: string | undefined;
+    readonly ready: Effect.Effect<boolean>;
     readonly completedEventId: EventId;
   }) =>
     Effect.gen(function* () {
       const { promptSuggestions } = input;
-      if (!(yield* promptSuggestions.shouldSuggest)) return;
+      if (!(yield* promptSuggestions.shouldSuggest) || !(yield* input.ready)) return;
       const effort = yield* promptSuggestions.effortFor(input.model);
       const sample = yield* input.runtime.sampleThread({
         expectedTurnId: input.turnId,
@@ -4985,6 +5000,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
     readonly suggestions: CodexSuggestionState;
     readonly turnId: TurnId;
     readonly model: string | undefined;
+    readonly ready: Effect.Effect<boolean>;
     readonly completedEventId: EventId;
   }) {
     yield* dropSuggestion(input.suggestions);
@@ -5004,7 +5020,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
     readonly runtimeEvents: ReadonlyArray<ProviderRuntimeEvent>;
   }) {
     const promptSuggestions = options?.promptSuggestions;
-    if (!promptSuggestions) return;
+    if (!promptSuggestions || !input.suggestions.allowed) return;
     const { suggestions } = input;
     for (const event of input.runtimeEvents) {
       if (event.type === "turn.started") {
@@ -5032,6 +5048,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
         suggestions,
         turnId: event.turnId,
         model: awaited.model,
+        ready: awaited.ready,
         completedEventId: event.eventId,
       });
     }
