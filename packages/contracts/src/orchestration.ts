@@ -5049,6 +5049,8 @@ const ThreadSessionSetCommand = Schema.Struct({
    * moved on before `sendTurn` acknowledged it).
    */
   keepCurrentSession: Schema.optional(Schema.Literal(true)),
+  /** The provider created a turn without writing the peer prompt, or a retry delivered it. */
+  peerDelivery: Schema.optional(Schema.Literals(["failed", "retried"])),
   createdAt: IsoDateTime,
 });
 

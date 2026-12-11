@@ -180,6 +180,51 @@ export function peerFeedbackForTurn(
   );
 }
 
+/** Update the sender alongside the provider turn binding, even if that turn already ended. */
+export function peerTurnDeliveryEvents(
+  model: OrchestrationReadModel,
+  target: OrchestrationThread,
+  command: Extract<OrchestrationCommand, { type: "thread.session.set" }>,
+  baseFor: ChildEventBase,
+) {
+  const { peerDelivery, turnStartedBy, createdAt } = command;
+  if (!peerDelivery || !turnStartedBy || !("messageId" in turnStartedBy)) return [];
+  const origin = target.messages.find((item) => item.id === turnStartedBy.messageId)?.fromThread;
+  if (!origin?.peer || origin.environmentId !== undefined) return [];
+  if (peerDelivery === "failed") {
+    return peerDeliveryFailure(
+      model,
+      target,
+      { messageId: turnStartedBy.messageId, fromThread: origin },
+      "failed",
+      baseFor,
+      createdAt,
+    );
+  }
+  const sender = model.threads.find(
+    (entry) => entry.id === origin.threadId && entry.deletedAt === null,
+  );
+  const failed = sender?.peerMessages?.feedback?.find(
+    (note) =>
+      note.outcome === "failed" &&
+      note.requestId === origin.requestId &&
+      note.targetThreadId === target.id &&
+      (!origin.peerSender || note.sessionKey === origin.peerSender.sessionKey),
+  );
+  if (!failed) return [];
+  return [
+    {
+      ...baseFor(origin.threadId),
+      type: "thread.peer-message-notes-delivered" as const,
+      payload: {
+        threadId: origin.threadId,
+        through: 0,
+        feedback: { sessionKey: failed.sessionKey, requestIds: [failed.requestId] },
+      },
+    },
+  ];
+}
+
 /** Refused peer wakes use the pass failure event; only newer senders can consume its private feedback. */
 export function peerDeliveryFailure(
   model: OrchestrationReadModel,

@@ -199,6 +199,7 @@ import {
 import {
   decidePeerMessageCommand,
   peerDeliveryFailure,
+  peerTurnDeliveryEvents,
   queuedPeerEligible,
 } from "./peerMessageDecisions.ts";
 import {
@@ -5973,6 +5974,12 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           detail: "Thread session has already moved to another provider or participant.",
         });
       }
+      const peerEvents = peerTurnDeliveryEvents(
+        readModel,
+        thread,
+        command,
+        childEventBase(command, command.createdAt),
+      );
       const turnAlreadyMovedOn =
         command.turnStartedBy !== undefined &&
         "messageId" in command.turnStartedBy &&
@@ -5990,9 +5997,9 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
             thread.latestTurn.state !== "running"));
       if (command.keepCurrentSession === true || turnAlreadyMovedOn) {
         if (thread.session === null) {
-          return [];
+          return peerEvents;
         }
-        return {
+        const binding = {
           ...withEventBase({
             aggregateKind: "thread",
             aggregateId: command.threadId,
@@ -6009,6 +6016,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
             session: thread.session,
           },
         } as const;
+        return peerEvents.length ? [...peerEvents, binding] : binding;
       }
       const project = yield* requireProject({
         readModel,
@@ -6145,6 +6153,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
             )),
         ...providerEntryCorrected,
         ...answeredRequests,
+        ...peerEvents,
       ];
       const sessionSetEvent = {
         ...withEventBase({

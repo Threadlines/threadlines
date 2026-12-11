@@ -1179,12 +1179,14 @@ const make = Effect.gen(function* () {
     /** For an update that marks a turn running: the message it was asked with. */
     readonly turnStartedBy?: TurnStartedBy;
     readonly keepCurrentSession?: true;
+    readonly peerDelivery?: "failed" | "retried";
   }) =>
     orchestrationEngine.dispatch({
       type: "thread.session.set",
       commandId: serverCommandId("provider-session-set"),
       threadId: input.threadId,
       ...(input.turnStartedBy !== undefined ? { turnStartedBy: input.turnStartedBy } : {}),
+      ...(input.peerDelivery && { peerDelivery: input.peerDelivery }),
       ...(input.keepCurrentSession === true ? { keepCurrentSession: true as const } : {}),
       // The stored error reaches the thread and phone alerts: no saved key in it.
       session:
@@ -1358,6 +1360,7 @@ const make = Effect.gen(function* () {
   const markProviderTurnAccepted = Effect.fnUntraced(function* (input: {
     readonly threadId: ThreadId;
     readonly turnId: TurnId;
+    readonly peerDelivery?: "failed" | "retried";
     /** The message the provider took this turn for. */
     readonly messageId: MessageId;
   }) {
@@ -1404,6 +1407,7 @@ const make = Effect.gen(function* () {
             lastError: null,
             updatedAt,
           },
+      ...(input.peerDelivery && { peerDelivery: input.peerDelivery }),
       ...(alreadyMovedOn ? { keepCurrentSession: true as const } : {}),
       createdAt: updatedAt,
       turnStartedBy,
@@ -5438,6 +5442,10 @@ const make = Effect.gen(function* () {
                   threadId: event.payload.threadId,
                   turnId: turn.turnId,
                   messageId: event.payload.messageId,
+                  ...(message.fromThread?.peer &&
+                  (turn.undelivered || event.payload.providerMessageId !== undefined)
+                    ? { peerDelivery: turn.undelivered ? "failed" : "retried" }
+                    : {}),
                 }),
           ),
           Effect.tap(() =>

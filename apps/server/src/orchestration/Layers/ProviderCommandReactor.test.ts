@@ -1378,6 +1378,72 @@ describe("ProviderCommandReactor", () => {
     await waitFor(async () => (await sender()).peerMessages?.feedback?.length === 0);
   });
 
+  it.each([
+    { crossProject: false, errorFirst: false },
+    { crossProject: true, errorFirst: false },
+    { crossProject: true, errorFirst: true },
+  ])(
+    "reports an undelivered peer wake until its retry reaches the agent (cross-project: $crossProject, error first: $errorFirst)",
+    async ({ crossProject, errorFirst }) => {
+      const { harness, send, dispatch, source, target, createdAt } =
+        await createPeerMessagingHarness(false, crossProject);
+      const feedback = async () =>
+        (await harness.readModel()).threads.find((t) => t.id === source)?.peerMessages?.feedback;
+      const respond = (requestId: string, decision: "deny" | "allowOnce") =>
+        dispatch({
+          type: "thread.peer-message.respond",
+          commandId: CommandId.make(`answer-${requestId}`),
+          threadId: source,
+          requestId,
+          decision,
+          ...(crossProject ? { confirmedTargetProjectId: asProjectId("project-1") } : {}),
+          createdAt,
+        });
+      await send("other", "quiet");
+      await respond("other", "deny");
+      const readTarget = async () =>
+        (await harness.readModel()).threads.find((t) => t.id === target)!;
+      const failSession = async () => {
+        const recipient = await readTarget();
+        await dispatch({
+          type: "thread.session.set",
+          threadId: target,
+          commandId: CommandId.make("wake-error"),
+          session: {
+            ...recipient.session!,
+            status: "error",
+            activeTurnId: null,
+            lastError: "Setup failed",
+          },
+          createdAt,
+        });
+      };
+      harness.sendTurn.mockImplementationOnce(() =>
+        Effect.gen(function* () {
+          if (errorFirst) yield* Effect.promise(failSession);
+          return { threadId: target, turnId: asTurnId("failed-wake"), undelivered: true as const };
+        }),
+      );
+      await send("review", "wake");
+      await respond("review", "allowOnce");
+      await waitFor(async () => (await feedback())?.length === 2);
+      expect(await feedback()).toMatchObject([
+        { requestId: "other", outcome: "denied" },
+        { requestId: "review", outcome: "failed" },
+      ]);
+      if (!errorFirst) await failSession();
+      await dispatch({
+        type: "thread.turn.retry",
+        threadId: target,
+        commandId: CommandId.make("retry-wake"),
+        createdAt,
+      });
+      await waitFor(async () => (await readTarget()).session?.status === "running");
+      expect(harness.sendTurn).toHaveBeenCalledTimes(2);
+      expect(await feedback()).toMatchObject([{ requestId: "other", outcome: "denied" }]);
+    },
+  );
+
   it.each([false, true])(
     "delivers a quiet peer note, wakes an idle peer, and queues the next wake (cross-project: %s)",
     async (crossProject) => {
