@@ -649,6 +649,9 @@ describe("VcsStatusBroadcaster", () => {
         path.join(worktreeGitDir, `${SCRATCH_INDEX_CACHE_PREFIX}0123456789abcdef`),
         "",
       );
+      // macOS also reports a change named after the directory itself.
+      const now = new Date();
+      yield* fileSystem.utimes(worktreeGitDir, now, now);
       yield* fileSystem.writeFileString(path.join(worktreeGitDir, "index"), "staged");
       const noiseStartedAtMs = Date.now();
       while (

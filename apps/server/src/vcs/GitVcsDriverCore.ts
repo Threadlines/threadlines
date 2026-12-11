@@ -4,6 +4,7 @@ import * as NodeOS from "node:os";
 import * as Cache from "effect/Cache";
 import * as Clock from "effect/Clock";
 import * as Cause from "effect/Cause";
+import * as Context from "effect/Context";
 import * as Data from "effect/Data";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -225,6 +226,16 @@ interface StatusReads {
   /** The branch `refs/remotes/<remote>/HEAD` points at. */
   readonly defaultBranch: (remoteName: string) => Effect.Effect<string | null, GitCommandError>;
 }
+
+// A full refresh runs local and remote status concurrently. Give just those
+// two reads a common set of lazy git queries, scoped to this run and checkout.
+const pairedStatusReads = Context.Reference<Map<string, StatusReads> | undefined>(
+  "threadlines/PairedStatusReads",
+  { defaultValue: () => undefined },
+);
+
+export const withPairedStatusReads = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+  Effect.suspend(() => Effect.provideService(effect, pairedStatusReads, new Map()));
 
 const NON_REPOSITORY_STATUS_DETAILS = Object.freeze<GitVcsDriver.GitStatusDetails>({
   isRepo: false,
@@ -2146,6 +2157,26 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     } satisfies StatusReads;
   });
 
+  const initialStatusReads = (cwd: string) =>
+    Effect.gen(function* () {
+      const pair = yield* pairedStatusReads;
+      if (!pair) return yield* makeStatusReads(cwd);
+
+      // Constructing the lazy queries does no I/O. Check the map after the
+      // last yield so both fibers always pick the same set.
+      const fresh = yield* makeStatusReads(cwd);
+      const existing = pair.get(cwd);
+      if (
+        existing &&
+        existing.fetchesFinishedBefore === fresh.fetchesFinishedBefore &&
+        fresh.createdAtMs - existing.createdAtMs <= Duration.toMillis(STATUS_READS_FETCH_WAIT_LIMIT)
+      ) {
+        return existing;
+      }
+      pair.set(cwd, fresh);
+      return fresh;
+    });
+
   const resolvePublishBranchName = Effect.fn("resolvePublishBranchName")(function* (
     cwd: string,
     branchName: string,
@@ -2694,7 +2725,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
                 }) as const,
             ),
           );
-    const reads = yield* makeStatusReads(cwd);
+    const reads = yield* options.divergence ? makeStatusReads(cwd) : initialStatusReads(cwd);
     const [workingTreeNumstat, defaultBranch, hasPrimaryRemote, configSnapshot] = yield* Effect.all(
       [
         numstatDetails,
@@ -2983,7 +3014,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     }
     // Reads taken before a fetch are not reused after it: refs moved, and the
     // checkout may have switched branches while it ran.
-    const reads = yield* makeStatusReads(cwd);
+    const reads = yield* initialStatusReads(cwd);
     if (options?.upstreamMaxAgeMs !== undefined) {
       yield* expireUpstreamFetchOlderThan(reads, options.upstreamMaxAgeMs).pipe(
         Effect.catchIf(isMissingGitCwdError, () => Effect.void),
