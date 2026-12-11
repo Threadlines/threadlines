@@ -60,6 +60,7 @@ const setupWith = (withoutEnv: ReadonlyArray<string>) =>
     const environment = testPiEnvironment(home.agentDir);
     for (const name of withoutEnv) delete environment[name];
     const adapter = yield* makePiAdapter({
+      promptSuggestions: Effect.succeed(true),
       instanceId: INSTANCE_ID,
       settings: { enabled: true, binaryPath: "pi", launchArgs: "", customModels: [] },
       launch: Effect.succeed({ command: process.execPath, prefixArgs: [piCli!] }),
@@ -125,6 +126,41 @@ const run = <A, E, R extends Layer.Success<typeof testLayer> | Scope.Scope>(
 ) => Effect.scoped(body).pipe(Effect.provide(testLayer));
 
 describe.skipIf(!piCli)("PiAdapter with a real Pi", () => {
+  it.live(
+    "suggests a next message only after an eligible idle Pi turn",
+    () =>
+      run(
+        Effect.gen(function* () {
+          const { adapter, start, turnEnd, nextEvent, model } = yield* setup;
+          const threadId = ThreadId.make("pi-suggestion");
+          yield* start(threadId);
+          const turn = yield* adapter.sendTurn({
+            threadId,
+            input: "fix this\nREPLY pnpm test",
+            suggestNextMessage: true,
+          });
+          yield* turnEnd(threadId);
+          const event = yield* nextEvent((e) => e.type === "turn.prompt-suggestion.updated");
+          expect(event).toMatchObject({
+            turnId: turn.turnId,
+            payload: { suggestion: "pnpm test" },
+          });
+          expect(model.requests).toHaveLength(2);
+          yield* adapter.sendTurn({
+            threadId,
+            input: "next",
+            suggestNextMessage: true,
+            suggestionReady: Effect.succeed(false),
+          });
+          yield* turnEnd(threadId);
+          yield* adapter.sendTurn({ threadId, input: "last" });
+          yield* turnEnd(threadId);
+          expect(model.requests).toHaveLength(4);
+        }),
+      ),
+    45_000,
+  );
+
   it.live(
     "streams a turn, asks before a command, and remembers where the session lives",
     () =>

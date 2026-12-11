@@ -33,6 +33,12 @@
 import { createHash } from "node:crypto";
 
 import { CLAUDE_ALWAYS_LOAD_META_KEY } from "../../mcp/toolLoading.ts";
+import {
+  PROMPT_SUGGESTION_INSTRUCTIONS,
+  PROMPT_SUGGESTION_MAX_CHARS_PER_MESSAGE,
+  PROMPT_SUGGESTION_MAX_MESSAGES,
+  PROMPT_SUGGESTION_MAX_TOTAL_CHARS,
+} from "../promptSuggestions.ts";
 import { PI_TURN_MARKER_TYPE } from "./PiCursor.ts";
 import { PI_EXTENSION_ENV } from "./PiLaunch.ts";
 
@@ -64,6 +70,7 @@ export const PI_MODE_COMMAND = "threadlines-mode";
  * itself (once running), or that a revert dropped it (see `PiCursor`).
  */
 export const PI_TURN_COMMAND = "threadlines-turn";
+export const PI_SUGGESTION_PREFIX = "threadlines-suggestion:";
 
 export const PI_PLAN_MODE_REASON =
   "Plan mode: Threadlines lets Pi read and search only. Describe the change instead of making it.";
@@ -87,6 +94,10 @@ const APPROVAL_PREFIX = ${JSON.stringify(PI_APPROVAL_TITLE_PREFIX)};
 const OPTIONS = ${JSON.stringify(PI_APPROVAL_OPTIONS)};
 const MODE_COMMAND = ${JSON.stringify(PI_MODE_COMMAND)};
 const TURN_COMMAND = ${JSON.stringify(PI_TURN_COMMAND)};
+const SUGGESTION_PREFIX = ${JSON.stringify(PI_SUGGESTION_PREFIX)};
+const SUGGESTION_INSTRUCTIONS = ${JSON.stringify(PROMPT_SUGGESTION_INSTRUCTIONS)};
+const MAX_MESSAGES = ${PROMPT_SUGGESTION_MAX_MESSAGES};
+const MAX_CHARS = ${PROMPT_SUGGESTION_MAX_TOTAL_CHARS};
 const TURN_MARKER = ${JSON.stringify(PI_TURN_MARKER_TYPE)};
 const PLAN_REASON = ${JSON.stringify(PI_PLAN_MODE_REASON)};
 const DEFAULT_BASH_TIMEOUT_SECONDS = ${PI_DEFAULT_BASH_TIMEOUT_SECONDS};
@@ -290,18 +301,62 @@ export default async function threadlines(pi: ExtensionAPI) {
     },
   });
 
+  // Run outside the agent loop. No tools, session entries or permission dialogs.
+  let prediction: AbortController | undefined;
+  const stopPrediction = () => {
+    prediction?.abort();
+    prediction = undefined;
+  };
+  pi.on("agent_start", stopPrediction);
+  pi.on("session_shutdown", stopPrediction);
+  async function predict(ctx: import("@earendil-works/pi-coding-agent").ExtensionContext, turnId: string) {
+    if (!ctx.model || plan || !ctx.isIdle()) return;
+    const messages: string[] = [];
+    let remaining = MAX_CHARS;
+    const entries = ctx.sessionManager.getBranch();
+    for (let i = entries.length - 1; i >= 0 && messages.length < MAX_MESSAGES && remaining > 0; i--) {
+      const entry = entries[i];
+      if (entry?.type !== "message") continue;
+      const msg = entry.message;
+      if (msg.role !== "user" && msg.role !== "assistant") continue;
+      const text = typeof msg.content === "string" ? msg.content :
+        msg.content.map(part => part.type === "text" ? part.text : "").join("").trim();
+      if (!text) continue;
+      const tail = text.slice(-Math.min(${PROMPT_SUGGESTION_MAX_CHARS_PER_MESSAGE}, remaining));
+      messages.unshift(msg.role + ": " + tail);
+      remaining -= tail.length;
+    }
+    if (!messages.length) return;
+    const controller = prediction = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15000);
+    try {
+      const result = await ctx.modelRegistry.streamSimple(ctx.model, {
+        systemPrompt: SUGGESTION_INSTRUCTIONS,
+        messages: [{role: "user", content: "<conversation>\\n" + messages.join("\\n") + "\\n</conversation>", timestamp: Date.now()}],
+      }, { signal: controller.signal, maxTokens: 128 }).result();
+      if (controller.signal.aborted || result.stopReason !== "stop") return;
+      const text = result.content.map(part => part.type === "text" ? part.text : "").join("").trim();
+      if (text) ctx.ui.notify(SUGGESTION_PREFIX + turnId + ":" + text, "info");
+    } finally {
+      clearTimeout(timer);
+      if (prediction === controller) prediction = undefined;
+    }
+  }
+
   // Marks where a Threadlines turn starts, and where it ended, in Pi's own session tree.
   pi.registerCommand(TURN_COMMAND, {
     description: "Set by Threadlines",
-    handler: async (args) => {
-      const [given, turnId, mark] = args.trim().split(/\\s+/);
+    handler: async (args, ctx) => {
+      const [given, turnId, mark, suggest] = args.trim().split(/\\s+/);
       if (!nonce || given !== nonce || !turnId) return;
+      stopPrediction();
       pi.appendEntry(
         TURN_MARKER,
         mark === "end" || mark === "late" || mark === "reverted"
           ? { turnId, [mark]: true }
           : { turnId },
       );
+      if (mark === "end" && suggest === "suggest") void predict(ctx, turnId).catch(() => {});
     },
   });
 
@@ -686,7 +741,9 @@ export const piTurnCommandText = (input: {
   readonly turnId: string;
   /** Where the turn ended, a turn Pi started itself, or a turn a revert dropped. */
   readonly mark?: PiTurnMark | undefined;
-}) => `/${PI_TURN_COMMAND} ${input.nonce} ${input.turnId}${input.mark ? ` ${input.mark}` : ""}`;
+  readonly suggest?: boolean;
+}) =>
+  `/${PI_TURN_COMMAND} ${input.nonce} ${input.turnId}${input.mark ? ` ${input.mark}` : ""}${input.suggest ? " suggest" : ""}`;
 
 /** The mode command's prompt text, as the adapter sends it. */
 export function piModeCommandText(input: {

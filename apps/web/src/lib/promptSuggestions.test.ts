@@ -48,7 +48,7 @@ describe("promptSuggestions", () => {
           suggestion: "run the test suite.",
         }),
       ])?.text,
-    ).toBe("Run the test suite.");
+    ).toBe("run the test suite.");
   });
 
   it("can scope suggestions to the latest turn", () => {
@@ -120,7 +120,7 @@ describe("promptSuggestions", () => {
           }),
         ],
       }),
-    ).toEqual({ id: "activity-oc", text: "Run the tests" });
+    ).toEqual({ id: "activity-oc", text: "run the tests" });
 
     expect(
       selectPromptSuggestion({
@@ -141,7 +141,7 @@ describe("promptSuggestions", () => {
           }),
         ],
       }),
-    ).toEqual({ id: "activity-acp", text: "Check git diff" });
+    ).toEqual({ id: "activity-acp", text: "check git diff" });
   });
 });
 

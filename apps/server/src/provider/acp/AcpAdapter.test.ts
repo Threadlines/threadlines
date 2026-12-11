@@ -2513,7 +2513,7 @@ it("reads an edit's Windows URL pathnames as the files they name", () => {
   ]);
 });
 
-it.effect(
+it.live(
   "emits prompt suggestions after completed user turns, skips non-user turns, and drops stale suggestions when a new turn starts",
   () =>
     Effect.gen(function* () {
@@ -2911,7 +2911,7 @@ it.live(
         makeMockAgentWrapper({
           T3_ACP_PROMPT_RESPONSE_TEXT: "Updated the API.",
           T3_ACP_EMIT_PROMPT_SUGGESTION_AFTER: "Add API tests",
-          T3_ACP_PROMPT_SUGGESTION_AFTER_DELAY_MS: "40",
+          T3_ACP_PROMPT_SUGGESTION_AFTER_DELAY_MS: "300",
         }),
       );
       const fallbackStarted = yield* Deferred.make<void>();

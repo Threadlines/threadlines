@@ -452,6 +452,8 @@ export interface AcpAdapterOptions<Settings extends AcpProviderSettings> {
   ) => Effect.Effect<void>;
   /** The skills the provider status lists, by name: a typed `/name` runs one. */
   readonly skillNames?: Effect.Effect<ReadonlySet<string>>;
+  /** Native-only providers can turn off ACP updates without a fallback sampler. */
+  readonly nativeSuggestionsEnabled?: Effect.Effect<boolean>;
   /**
    * Optional next-message prompt suggestion sampler (gray composer hint, taken
    * with Tab). Run asynchronously after completed user-originated turns, never
@@ -567,6 +569,7 @@ interface AcpSessionContext {
         readonly turnId: TurnId;
         readonly generation: number;
         readonly model: string | undefined;
+        readonly ready: Effect.Effect<boolean>;
         emittedSuggestion: boolean;
         nativeReceived: boolean;
       }
@@ -742,6 +745,7 @@ interface AcpMachineSession {
       readonly messageId?: string;
       readonly userMessageText?: string;
       readonly suggestNextMessage?: boolean;
+      readonly suggestionReady?: Effect.Effect<boolean> | undefined;
       readonly planMode: AcpPromptPlanMode | undefined;
       readonly reply: Deferred.Deferred<AcpMachineReply>;
     }
@@ -765,6 +769,7 @@ interface AcpMachineSession {
       /** Set when the turn's opening prompt failed before being written to the agent. */
       setupFailed?: Cause.Cause<unknown>;
       readonly suggestNextMessage: boolean;
+      readonly suggestionReady?: Effect.Effect<boolean> | undefined;
       readonly suggestionGeneration: number;
     }
   >;
@@ -1644,7 +1649,9 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
     };
 
     const isNativePromptSuggestionsEnabled =
-      options?.promptSuggestions?.nativeEnabled ?? Effect.succeed(true);
+      options?.nativeSuggestionsEnabled ??
+      options?.promptSuggestions?.nativeEnabled ??
+      Effect.succeed(true);
 
     const pushRecentMessage = (
       ctx: AcpSessionContext,
@@ -1712,11 +1719,14 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
     ) =>
       Effect.gen(function* () {
         yield* cancelFallbackSuggestion(ctx);
-        if (ctx.stopped || !ctx.promptSuggestionsAllowed || ctx.recentMessages.length === 0) return;
+        if (ctx.stopped || ctx.lockdown !== undefined || ctx.recentMessages.length === 0) return;
         const generation = target.generation;
         const messages = [...ctx.recentMessages];
         const fiber = yield* Effect.gen(function* () {
-          if (!(yield* promptSuggestions.shouldSuggest(target.model))) return;
+          // Give asynchronous ACP updates a chance to replace the extra request.
+          if (ctx.promptSuggestionsAllowed) yield* Effect.sleep(Duration.millis(100));
+          if (!(yield* promptSuggestions.shouldSuggest(target.model)) || !(yield* target.ready))
+            return;
           if (
             ctx.stopped ||
             ctx.suggestionGeneration !== generation ||
@@ -1786,13 +1796,15 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
         readonly model: string | undefined;
         readonly completedEventId: EventId;
         readonly suggestNextMessage: boolean;
+        readonly suggestionReady?: Effect.Effect<boolean> | undefined;
         readonly turnSuggestionGeneration: number;
       },
     ) =>
       Effect.gen(function* () {
         if (
           ctx.stopped ||
-          !ctx.promptSuggestionsAllowed ||
+          ctx.lockdown !== undefined ||
+          (!ctx.promptSuggestionsAllowed && options?.promptSuggestions === undefined) ||
           !input.suggestNextMessage ||
           ctx.suggestionGeneration !== input.turnSuggestionGeneration
         ) {
@@ -1805,6 +1817,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
           turnId: input.turnId,
           generation: input.turnSuggestionGeneration,
           model: input.model,
+          ready: input.suggestionReady ?? Effect.succeed(true),
           emittedSuggestion: false,
           nativeReceived: false,
         };
@@ -5360,6 +5373,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
               resolvedModel: caller?.prompt.resolvedModel ?? resolveModelId(ctx.session.model),
               planMode: caller?.planMode,
               suggestNextMessage: caller?.suggestNextMessage === true,
+              suggestionReady: caller?.suggestionReady,
               suggestionGeneration: ctx.suggestionGeneration,
             });
             yield* offerRuntimeEvent({
@@ -5773,6 +5787,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
               model: data?.model,
               completedEventId: stamp.eventId,
               suggestNextMessage: data?.suggestNextMessage === true,
+              suggestionReady: data?.suggestionReady,
               turnSuggestionGeneration: data?.suggestionGeneration ?? -1,
             });
           } else {
@@ -5832,7 +5847,8 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
           },
           ...(input.messageId !== undefined ? { messageId: input.messageId } : {}),
           ...(userMessageText.length > 0 ? { userMessageText } : {}),
-          suggestNextMessage: input.suggestNextMessage === true,
+          suggestNextMessage: input.suggestNextMessage === true && input.interactionMode !== "plan",
+          suggestionReady: input.suggestionReady,
           planMode: prepared.planMode,
           reply,
         });
@@ -6292,7 +6308,9 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                 turnId,
                 model,
                 completedEventId: completedStamp.eventId,
-                suggestNextMessage: input.suggestNextMessage === true,
+                suggestNextMessage:
+                  input.suggestNextMessage === true && input.interactionMode !== "plan",
+                suggestionReady: input.suggestionReady,
                 turnSuggestionGeneration,
               });
             } else {

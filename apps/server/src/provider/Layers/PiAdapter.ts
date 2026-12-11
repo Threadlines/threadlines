@@ -124,6 +124,7 @@ import {
   PI_MODE_COMMAND,
   PI_PLAN_MODE_REASON,
   PI_TURN_COMMAND,
+  PI_SUGGESTION_PREFIX,
   type PiApprovalRequest,
   piExtensionFileName,
   piModeCommandText,
@@ -185,6 +186,7 @@ import {
 } from "../pi/PiToolItems.ts";
 import { buildPreviewPanelInstructions } from "../previewPanelInstructions.ts";
 import { withFailureCategory } from "../providerFailureCategory.ts";
+import { sanitizePromptSuggestion } from "../promptSuggestions.ts";
 import type { PiAdapterShape } from "../Services/PiAdapter.ts";
 import type { EventNdjsonLogger } from "./EventNdjsonLogger.ts";
 
@@ -205,6 +207,7 @@ interface PiModelRef {
 }
 
 export interface PiAdapterOptions {
+  readonly promptSuggestions?: Effect.Effect<boolean>;
   readonly instanceId: ProviderInstanceId;
   readonly settings: PiSettings;
   /** How to run Pi, looked up for each process and held for as long as it runs. */
@@ -258,6 +261,7 @@ interface ProcessState {
 }
 
 interface ActiveTurn {
+  readonly suggestionReady?: Effect.Effect<boolean> | undefined;
   readonly turnId: TurnId;
   readonly origin: "user" | "provider";
   readonly plan: boolean;
@@ -307,6 +311,8 @@ interface PendingDialog {
 }
 
 interface SessionContext {
+  readonly suggestionsAllowed: boolean;
+  suggestionTurnId?: TurnId | undefined;
   readonly threadId: ThreadId;
   session: ProviderSession;
   readonly directory: string;
@@ -570,14 +576,17 @@ export function makePiAdapter(options: PiAdapterOptions) {
       input: {
         readonly turnId: TurnId;
         readonly origin: ActiveTurn["origin"];
+        readonly suggestionReady?: Effect.Effect<boolean> | undefined;
         readonly plan: boolean;
         readonly promptPending: boolean;
       },
     ) =>
       Effect.gen(function* () {
+        ctx.suggestionTurnId = undefined;
         const turn: ActiveTurn = {
           turnId: input.turnId,
           origin: input.origin,
+          suggestionReady: input.suggestionReady,
           plan: input.plan,
           done: yield* Deferred.make<void>(),
           stopRequested: false,
@@ -742,11 +751,20 @@ export function makePiAdapter(options: PiAdapterOptions) {
         // Where the turn ended, before the next turn can start (it waits for
         // `done`): a fork "through this turn" copies exactly up to here. `done`
         // resolves however this ends, or the next send would wait forever.
-        yield* Effect.suspend(() => {
+        yield* Effect.gen(function* () {
           const proc = ctx.proc;
-          return proc && !proc.closing
-            ? markTurn(ctx, proc, turn.turnId, "end").pipe(Effect.asVoid)
-            : Effect.void;
+          if (!proc || proc.closing) return;
+          const suggest =
+            terminal.kind === "completed" &&
+            turn.suggestionReady !== undefined &&
+            options.promptSuggestions !== undefined &&
+            (yield* options.promptSuggestions) &&
+            (yield* turn.suggestionReady) &&
+            !ctx.stopped &&
+            !ctx.activeTurn &&
+            ctx.proc === proc;
+          if (suggest) ctx.suggestionTurnId = turn.turnId;
+          yield* markTurn(ctx, proc, turn.turnId, "end", suggest);
         }).pipe(Effect.ensuring(Deferred.succeed(turn.done, undefined)));
         yield* reportContextUsage(ctx, { requireIdle: true }).pipe(
           Effect.ignore,
@@ -1263,6 +1281,34 @@ export function makePiAdapter(options: PiAdapterOptions) {
           case "extension_ui_request": {
             const dialog = decodePi(PiExtensionUiRequest)(record);
             if (Option.isNone(dialog)) return;
+            const turnId = ctx.suggestionTurnId;
+            if (
+              dialog.value.method === "notify" &&
+              turnId &&
+              dialog.value.message?.startsWith(PI_SUGGESTION_PREFIX + turnId + ":")
+            ) {
+              const suggestion = sanitizePromptSuggestion(
+                dialog.value.message.slice(PI_SUGGESTION_PREFIX.length + turnId.length + 1),
+              );
+              if (
+                suggestion &&
+                options.promptSuggestions &&
+                (yield* options.promptSuggestions) &&
+                ctx.suggestionTurnId === turnId &&
+                !ctx.activeTurn &&
+                !ctx.stopped &&
+                ctx.proc === proc &&
+                !proc.closing
+              ) {
+                ctx.suggestionTurnId = undefined;
+                yield* emit({
+                  type: "turn.prompt-suggestion.updated",
+                  ...(yield* eventBase(ctx, turnId)),
+                  payload: { suggestion },
+                });
+              }
+              return;
+            }
             if (PI_DIALOG_METHODS.has(dialog.value.method)) {
               yield* openDialog(ctx, proc, dialog.value);
             } else if (
@@ -1598,12 +1644,13 @@ export function makePiAdapter(options: PiAdapterOptions) {
       proc: ProcessState,
       turnId: TurnId,
       mark: PiTurnMark | undefined,
+      suggest = false,
     ) =>
       proc.rpc
         .request(
           {
             type: "prompt",
-            message: piTurnCommandText({ nonce: proc.nonce, turnId, mark }),
+            message: piTurnCommandText({ nonce: proc.nonce, turnId, mark, suggest }),
             streamingBehavior: "steer",
           },
           { timeout: STOP_STEP_TIMEOUT },
@@ -1919,6 +1966,7 @@ export function makePiAdapter(options: PiAdapterOptions) {
             contextWindow: undefined,
             pendingSeed: undefined,
             activeTurn: undefined,
+            suggestionsAllowed: input.promptSuggestions !== false,
             lastTurn: undefined,
             pendingTombstones: [],
             message: undefined,
@@ -2332,6 +2380,10 @@ export function makePiAdapter(options: PiAdapterOptions) {
               origin: "user",
               plan,
               promptPending: true,
+              suggestionReady:
+                ctx.suggestionsAllowed && input.suggestNextMessage && !plan
+                  ? (input.suggestionReady ?? Effect.succeed(true))
+                  : undefined,
             });
             yield* sendPrompt(ctx, proc, turn, { text, images: content.images });
             ctx.pendingSeed = undefined;
@@ -2403,6 +2455,8 @@ export function makePiAdapter(options: PiAdapterOptions) {
     const interruptTurn: PiAdapterShape["interruptTurn"] = (threadId, turnId) =>
       Effect.gen(function* () {
         const ctx = yield* requireSession(threadId);
+        if (turnId === undefined || ctx.suggestionTurnId === turnId)
+          ctx.suggestionTurnId = undefined;
         const turn = ctx.activeTurn;
         if (turnId !== undefined && turn?.turnId !== turnId) return;
         if (turn) turn.stopRequested = true;
@@ -2520,6 +2574,7 @@ export function makePiAdapter(options: PiAdapterOptions) {
             issue: "numTurns must be an integer >= 1.",
           });
         }
+        ctx.suggestionTurnId = undefined;
         return yield* ctx.lifecycle.withPermit(
           Effect.gen(function* () {
             yield* ensureTurnsSeeded(ctx);

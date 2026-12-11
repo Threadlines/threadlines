@@ -8,6 +8,7 @@
  *
  * @module provider/Layers/CodexPromptSuggestions
  */
+import type { ServerProviderAuth, ServerProviderAccountUsage } from "@threadlines/contracts";
 import {
   PROMPT_SUGGESTION_INSTRUCTIONS,
   PROMPT_SUGGESTION_USAGE_CEILING_PERCENT,
@@ -16,7 +17,7 @@ import {
   selectSuggestionEffort,
 } from "../promptSuggestions.ts";
 
-/** What the hidden copy is asked (Codex takes at most 4,000 bytes). */
+/** What the hidden copy is asked. */
 export const CODEX_SUGGESTION_PROMPT = PROMPT_SUGGESTION_INSTRUCTIONS;
 
 /** No suggestions once a plan-wide usage window is spent (100% used). */
@@ -25,3 +26,18 @@ export const CODEX_SUGGESTION_USAGE_CEILING_PERCENT = PROMPT_SUGGESTION_USAGE_CE
 export const codexSuggestionFromSample = sanitizePromptSuggestion;
 export const codexSuggestionEffort = selectSuggestionEffort;
 export { modelReasoningEfforts };
+
+// Usage-based workspaces also sign in with ChatGPT. Only assume included
+// usage for a known personal plan, even when the login itself is direct.
+const INCLUDED_CODEX_PLANS = new Set(["free", "go", "plus", "pro", "prolite", "promax"]);
+export function isCodexSubscription(
+  auth: ServerProviderAuth,
+  usage: ServerProviderAccountUsage | undefined,
+): boolean {
+  if (auth.status !== "authenticated" || auth.type !== "chatgpt" || auth.modelProvider || !usage)
+    return false;
+  const primary = usage.primaryLimitId
+    ? usage.limits.find((limit) => limit.limitId === usage.primaryLimitId)
+    : usage.limits[0];
+  return primary?.planType !== undefined && INCLUDED_CODEX_PLANS.has(primary.planType);
+}

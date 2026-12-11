@@ -1978,7 +1978,7 @@ const ROWS = [
     parent: "providers.suggestions",
     title: "Codex suggestions",
     about:
-      "In Codex's Configuration tab. After a reply to your message, Codex suggests what you might send next until a usage limit is reached.",
+      "Use one extra request per reply to suggest your next message on personal ChatGPT plans.",
     keywords: ["autocomplete", "prompt suggestions", "codex"],
     ...editableServerSwitch("codexSuggestions"),
   },
@@ -1998,9 +1998,67 @@ const ROWS = [
     parent: "providers.suggestions",
     title: "OpenCode suggestions",
     about:
-      "In OpenCode's Configuration tab. After a reply to your message, OpenCode suggests what you might send next using the thread's cached context until a usage limit is reached.",
+      "Use one extra request per reply to suggest your next message on OpenCode Go and free Zen models.",
     keywords: ["autocomplete", "prompt suggestions", "opencode"],
     ...editableServerSwitch("opencodeSuggestions"),
+  },
+  {
+    id: "providers.piSuggestions",
+    kind: "row",
+    parent: "providers.suggestions",
+    title: "Pi suggestions",
+    about:
+      "Pi uses the current model for one extra request per reply. Your provider may charge for it.",
+    keywords: ["autocomplete", "prompt suggestions", "pi"],
+    ...editableServerSwitch("piSuggestions"),
+  },
+  {
+    id: "providers.museSuggestions",
+    kind: "row",
+    parent: "providers.suggestions",
+    title: "Muse suggestions",
+    about:
+      "Muse uses an experimental model request to pick a suggested next step. This can count toward your usage.",
+    keywords: ["autocomplete", "prompt suggestions", "muse"],
+    ...editableServerSwitch("museSuggestions"),
+  },
+  {
+    id: "providers.fxSuggestions",
+    kind: "row",
+    parent: "providers.suggestions",
+    title: "fx suggestions",
+    about: "Show suggested next messages from fx. Turn this on before starting a session.",
+    keywords: ["autocomplete", "prompt suggestions", "fx"],
+    ...editableServerSwitch("fxSuggestions"),
+  },
+  {
+    id: "providers.acpRegistrySuggestions",
+    kind: "row",
+    parent: "providers.suggestions",
+    title: "Community agent suggestions",
+    about:
+      "Show suggestions from community agents that support them. Turn this on before starting a session.",
+    keywords: ["autocomplete", "prompt suggestions", "acpRegistry"],
+    ...editableServerSwitch("acpRegistrySuggestions"),
+  },
+  {
+    id: "providers.codexMeteredSuggestions",
+    kind: "row",
+    parent: "providers.suggestions",
+    title: "Allow metered requests for Codex",
+    about:
+      "Allow extra requests on workspaces, API keys, gateways and unrecognized plans. Charges may apply.",
+    keywords: ["autocomplete", "prompt suggestions", "codex"],
+    ...editableServerSwitch("codexMeteredSuggestions"),
+  },
+  {
+    id: "providers.opencodeMeteredSuggestions",
+    kind: "row",
+    parent: "providers.suggestions",
+    title: "Allow metered requests for OpenCode",
+    about: "Allow extra requests on other OpenCode models. Charges may apply.",
+    keywords: ["autocomplete", "prompt suggestions", "opencode"],
+    ...editableServerSwitch("opencodeMeteredSuggestions"),
   },
   {
     id: "threads.continueAfterUsageLimits",

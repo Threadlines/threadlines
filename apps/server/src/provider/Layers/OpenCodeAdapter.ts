@@ -244,6 +244,7 @@ interface ActiveTurn {
   readonly plan: boolean;
   /** True when the turn's reply finishes back to the user and qualifies for a next-message suggestion. */
   readonly suggestNextMessage: boolean;
+  readonly suggestionReady?: Effect.Effect<boolean> | undefined;
   /** The prompt that opened a user turn; also its fork and rollback boundary. */
   readonly promptId: string | undefined;
   /** Prompts and steers of ours OpenCode has not delivered yet. */
@@ -1682,6 +1683,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
       input: {
         readonly turnId: TurnId;
         readonly model: string | undefined;
+        readonly ready: Effect.Effect<boolean>;
         readonly completedEventId: EventId;
       },
     ) =>
@@ -1698,7 +1700,8 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
         const generation = ctx.suggestionGeneration;
         ctx.suggestionTurnId = input.turnId;
         const fiber = yield* Effect.gen(function* () {
-          if (!(yield* promptSuggestions.shouldSuggest(input.model))) return;
+          if (!(yield* promptSuggestions.shouldSuggest(input.model)) || !(yield* input.ready))
+            return;
           if (
             ctx.stopped ||
             ctx.suggestionGeneration !== generation ||
@@ -1716,6 +1719,15 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
             { timeoutMs: OPENCODE_SUGGESTION_TIMEOUT_MS },
           );
           const suggestion = openCodeSuggestionFromGenerate(generated?.text);
+          yield* Effect.annotateCurrentSpan({
+            "opencode.suggestion.kept": suggestion !== undefined,
+            "opencode.suggestion.input_tokens": generated?.tokens?.input ?? -1,
+            "opencode.suggestion.cached_input_tokens": generated?.tokens?.cache?.read ?? -1,
+            "opencode.suggestion.cache_write_tokens": generated?.tokens?.cache?.write ?? -1,
+            "opencode.suggestion.output_tokens": generated?.tokens?.output ?? -1,
+            "opencode.suggestion.reasoning_tokens": generated?.tokens?.reasoning ?? -1,
+            "opencode.suggestion.cost_usd": generated?.cost ?? -1,
+          });
           if (
             suggestion === undefined ||
             ctx.stopped ||
@@ -1921,12 +1933,14 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
         if (
           terminal.kind === "succeeded" &&
           turn.suggestNextMessage &&
+          !turn.plan &&
           ctx.promptSuggestionsSupported &&
           options.promptSuggestions !== undefined
         ) {
           yield* startSuggestion(ctx, options.promptSuggestions, {
             turnId: turn.turnId,
             model: ctx.model ? openCodeModelSlug(ctx.model) : undefined,
+            ready: turn.suggestionReady ?? Effect.succeed(true),
             completedEventId: completedBase.eventId,
           });
         }
@@ -1941,6 +1955,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
         readonly promptId?: string;
         readonly plan?: boolean;
         readonly suggestNextMessage?: boolean;
+        readonly suggestionReady?: Effect.Effect<boolean> | undefined;
       },
     ) =>
       Effect.gen(function* () {
@@ -1951,6 +1966,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
           origin: input.origin,
           plan: input.plan ?? false,
           suggestNextMessage: input.suggestNextMessage === true,
+          suggestionReady: input.suggestionReady,
           promptId: input.promptId,
           undelivered: new Set(input.promptId ? [input.promptId] : []),
           startedAt: Date.now(),
@@ -4497,6 +4513,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
                 origin: "user",
                 plan: ctx.agent === PLAN_AGENT,
                 suggestNextMessage: input.suggestNextMessage === true,
+                suggestionReady: input.suggestionReady,
               });
               const sent = yield* runOpenCode("session.command", (signal) =>
                 ctx.client.session.command(
@@ -4539,6 +4556,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
               promptId,
               plan: ctx.agent === PLAN_AGENT,
               suggestNextMessage: input.suggestNextMessage === true,
+              suggestionReady: input.suggestionReady,
             });
             const text = ctx.pendingSeed
               ? withContextSeedPreamble(ctx.pendingSeed, content.text)

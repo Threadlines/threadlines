@@ -9,10 +9,15 @@
 import type { ServerProviderModel } from "@threadlines/contracts";
 import { findReasoningOptionDescriptor } from "@threadlines/shared/model";
 
-/** What the model is asked to predict for the composer's gray follow-up hint. */
-export const PROMPT_SUGGESTION_INSTRUCTIONS = `Stop being the assistant for a moment. Predict the next message the user will type in this conversation, so it can be offered in their message box.
+/** Only ACP negotiates native suggestion updates at session startup. */
+export function negotiatesSuggestionsAtStartup(driver: string): boolean {
+  return driver === "acpRegistry" || driver === "fx" || driver === "antigravity";
+}
 
-Read what they asked for and how the last reply ended. Suggest what they would most likely send next, in their own words and style: a next step, a yes to an option the reply offered, a request to run, check, or fix something. Never suggest thanks, praise, or comments on the reply, and never speak as the assistant.
+/** What the model is asked to predict for the composer's gray follow-up hint. */
+export const PROMPT_SUGGESTION_INSTRUCTIONS = `Predict one message the user is likely to type next. They will see it as an editable suggestion.
+
+Use their language, capitalization and style. Follow their current intent and how the last reply ended. Name the specific action and object when possible. Do not invent decisions or grant permission for actions they have not requested. Never suggest thanks or praise, speak as the assistant, or use tools.
 
 If there is no clear next message, reply with nothing. Otherwise reply with only the message: one line, at most 12 words, no quotes.`;
 
@@ -34,7 +39,7 @@ const QUOTE_PAIRS: ReadonlyArray<readonly [string, string]> = [
   ["‘", "’"],
   ["`", "`"],
 ];
-const NO_SUGGESTION = /^\(?(?:none|nothing|no suggestion|n\/a)\)?\.?$/iu;
+const NO_SUGGESTION = /^\(?(?:none|nothing|no suggestion|null|n\/a)\)?\.?$/iu;
 
 export const PROMPT_SUGGESTION_MAX_MESSAGES = 8;
 export const PROMPT_SUGGESTION_MAX_CHARS_PER_MESSAGE = 4_000;

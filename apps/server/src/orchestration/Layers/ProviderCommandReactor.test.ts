@@ -8698,12 +8698,53 @@ describe("ProviderCommandReactor", () => {
       });
     });
 
+    it("checks for follow-ups queued while the provider was replying", async () => {
+      const harness = await createHarness();
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.turn.start",
+          commandId: CommandId.make("cmd-suggestion-ready"),
+          threadId,
+          message: {
+            messageId: asMessageId("turn-for-suggestion"),
+            role: "user",
+            text: "fix the tests",
+            attachments: [],
+          },
+          composer: "typed",
+          interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+          runtimeMode: "approval-required",
+          createdAt: "2026-01-01T00:00:00.000Z",
+        }),
+      );
+      await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+      const request = harness.sendTurn.mock.calls[0]![0] as Parameters<
+        ProviderServiceShape["sendTurn"]
+      >[0];
+      expect(request.suggestNextMessage).toBe(true);
+      expect(await Effect.runPromise(request.suggestionReady!)).toBe(true);
+      await setSession(harness, "running", "2026-01-01T00:00:01.000Z");
+      await submit(harness, {
+        messageId: asMessageId("queued-during-turn"),
+        text: "review the changes",
+        delivery: "queue",
+        composer: "typed",
+      });
+      await waitFor(async () => (await readThread(harness))?.queuedFollowUps?.length === 1);
+      expect(await Effect.runPromise(request.suggestionReady!)).toBe(false);
+    });
+
     it("sends a queued message as the next turn once the running turn completes", async () => {
       const harness = await createHarness();
       const first = asMessageId("queued-first");
       const second = asMessageId("queued-second");
       await setSession(harness, "running", "2026-01-01T00:00:01.000Z");
-      await submit(harness, { messageId: first, text: "then write tests", delivery: "queue" });
+      await submit(harness, {
+        messageId: first,
+        text: "then write tests",
+        delivery: "queue",
+        composer: "typed",
+      });
       await submit(harness, { messageId: second, text: "then open a PR", delivery: "queue" });
 
       await waitFor(async () => (await readThread(harness))?.queuedFollowUps?.length === 2);
@@ -8720,6 +8761,7 @@ describe("ProviderCommandReactor", () => {
         input: "then write tests",
         interactionMode: "plan",
       });
+      expect(harness.sendTurn.mock.calls[0]?.[0]).not.toMatchObject({ suggestNextMessage: true });
       const thread = await readThread(harness);
       expect(thread?.interactionMode).toBe("plan");
       expect(thread?.queuedFollowUps?.map((queued) => queued.messageId)).toEqual([second]);
@@ -9738,7 +9780,7 @@ describe("ProviderCommandReactor", () => {
     });
   });
 
-  it("disables provider prompt suggestions when starting an automated attached-child thread", async () => {
+  it("disables suggestions on automated turns without locking out a later human takeover", async () => {
     const harness = await createHarness();
     const now = "2026-01-01T00:00:00.000Z";
     const childId = ThreadId.make("thread-child-auto");
@@ -9782,7 +9824,9 @@ describe("ProviderCommandReactor", () => {
 
     await waitFor(() => harness.startSession.mock.calls.some(([key]) => key === childId));
     const started = harness.startSession.mock.calls.find(([key]) => key === childId)?.[1];
-    expect(started).toMatchObject({ promptSuggestions: false });
+    expect(started).not.toMatchObject({ promptSuggestions: false });
+    await waitFor(() => harness.sendTurn.mock.calls.length > 0);
+    expect(harness.sendTurn.mock.calls[0]?.[0]).not.toMatchObject({ suggestNextMessage: true });
   });
 
   it("never renames the branch of a worktree another thread lent", async () => {

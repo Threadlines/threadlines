@@ -38,6 +38,7 @@ import { HttpClient } from "effect/http";
 import { ChildProcessSpawner } from "effect/process";
 
 import { resolveCommandPath } from "@threadlines/shared/shell";
+import { ServerSettingsService } from "../../serverSettings.ts";
 import { ServerConfig } from "../../config.ts";
 import { makePiTextGeneration } from "../../textGeneration/PiTextGeneration.ts";
 import { ProviderDriverError } from "../Errors.ts";
@@ -87,6 +88,7 @@ export type PiDriverEnv =
   | HttpClient.HttpClient
   | Path.Path
   | ProviderEventLoggers
+  | ServerSettingsService
   | ServerConfig;
 
 const withInstanceIdentity =
@@ -125,6 +127,7 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv> = {
   create: ({ instanceId, displayName, accentColor, environment, enabled, config }) =>
     Effect.gen(function* () {
       const serverConfig = yield* ServerConfig;
+      const serverSettings = yield* ServerSettingsService;
       const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       const fileSystem = yield* FileSystem.FileSystem;
       const httpClient = yield* HttpClient.HttpClient;
@@ -257,6 +260,10 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv> = {
       let defaultModel: PiProbeFacts["defaultModel"];
 
       const adapter = yield* makePiAdapter({
+        promptSuggestions: serverSettings.readStored.pipe(
+          Effect.map((current) => current.piSuggestions),
+          Effect.orElseSucceed(() => false),
+        ),
         instanceId,
         settings,
         launch,
