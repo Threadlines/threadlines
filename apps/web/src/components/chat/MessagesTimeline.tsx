@@ -295,7 +295,7 @@ import {
 } from "../pull-requests/PullRequestHoverCard";
 import { useChatFindStore } from "../../chatFindStore";
 import { detailEntranceRef, rowEntranceRef } from "./timelineEntrance";
-import { providerInstanceShowsBadge } from "../../providerInstances";
+import { type ProviderInstanceEntry, providerInstanceShowsBadge } from "../../providerInstances";
 
 // ---------------------------------------------------------------------------
 // Context — shared state consumed by every row component via Context.
@@ -4994,6 +4994,21 @@ function CheckBackTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "chec
   );
 }
 
+function RoomAgentIcon({ entry, className }: { entry: ProviderInstanceEntry; className?: string }) {
+  return (
+    <ProviderInstanceIcon
+      instanceId={entry.instanceId}
+      driverKind={entry.driverKind}
+      displayName={entry.displayName}
+      accentColor={entry.accentColor}
+      showBadge={providerInstanceShowsBadge(entry)}
+      badgeClassName="right-[-0.3rem] bottom-[-0.2rem] h-2.5 min-w-2.5 px-0 text-[6px] shadow-none"
+      className={cn("size-3.5", className)}
+      iconClassName="size-3.5"
+    />
+  );
+}
+
 /**
  * Where a side answer stands when it is not simply answered: still going
  * (with its own Stop, which leaves the working agent alone), stopping,
@@ -5011,7 +5026,15 @@ function SideStatusTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "sid
   } = use(TimelineRowCtx);
   // The question names its answerer as it was asked.
   const labels = messageAgentLabels(roomAgents, row.question, agentModelLabeler);
-  const name = labels?.get(roomAgentKey(row.participantId))?.name ?? "The agent";
+  const agent = labels?.get(roomAgentKey(row.participantId));
+  const name = agent?.name ?? "The agent";
+  const reviewIcon =
+    row.review && agent?.entry ? (
+      <RoomAgentIcon
+        entry={agent.entry}
+        className={cn("text-foreground", providerInstanceShowsBadge(agent.entry) && "mr-1")}
+      />
+    ) : null;
   // The line under your side question sits under it, at the right: the
   // working agent's line runs on at the left.
   const underYourQuestion = row.question.fromAgent === undefined;
@@ -5029,6 +5052,7 @@ function SideStatusTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "sid
           className="inline-flex max-w-full cursor-pointer items-center gap-1 pl-1 text-xs leading-4 text-muted-foreground/70 transition-colors hover:text-foreground"
           onClick={() => onToggleSideAnswer(row.sideTurnId)}
         >
+          {reviewIcon}
           <span className="min-w-0 truncate">
             {name} {row.review ? "reviewed" : "answered"}
           </span>
@@ -5055,6 +5079,7 @@ function SideStatusTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "sid
           }}
         >
           <ArrowDownIcon aria-hidden className="size-3 shrink-0" />
+          {reviewIcon}
           <span className="min-w-0 truncate">
             {name}&rsquo;s {row.review ? "review" : "answer"} is below
           </span>
@@ -5068,13 +5093,22 @@ function SideStatusTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "sid
     const doing = stopping
       ? "stopping"
       : (row.liveStep ?? (row.review ? "reviewing independently" : "answering"));
-    // Its caller stopped waiting: the answer goes to it as a message.
+    // The caller gets background replies as messages.
     const goesTo =
       !stopping && openAgentRequestByMessageId.get(row.question.id)?.replyAsMessage === true
         ? (labels?.get(roomAgentKey(row.question.fromAgent?.participantId))?.name ?? null)
         : null;
+    const activity = (
+      <>
+        {reviewIcon}
+        <span className="min-w-0 truncate">
+          {name} · {doing}
+          {goesTo !== null ? ` · goes to ${goesTo} when done` : null}
+        </span>
+      </>
+    );
     return (
-      <div className="py-1" data-side-answer-status={row.state}>
+      <div className="@container/side-status py-1" data-side-answer-status={row.state}>
         <div
           className={cn(
             "flex min-w-0 items-center gap-x-1.5 gap-y-0.5 pl-1 text-xs leading-4 text-muted-foreground/70",
@@ -5084,7 +5118,9 @@ function SideStatusTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "sid
             underYourQuestion && "justify-end",
           )}
         >
-          <WorkingAnchorDots state="working" className="relative -top-px -mr-0.5 shrink-0" />
+          {!reviewIcon && (
+            <WorkingAnchorDots state="working" className="relative -top-px -mr-0.5 shrink-0" />
+          )}
           {row.compact ? (
             // The working agent goes on meanwhile: one line, which opens to
             // show the answer being written. It sits at the right, so as the
@@ -5095,10 +5131,7 @@ function SideStatusTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "sid
               className="inline-flex min-w-0 cursor-pointer items-center gap-1 transition-colors hover:text-foreground"
               onClick={() => onToggleSideAnswer(row.sideTurnId)}
             >
-              <span className="min-w-0 truncate">
-                {name} · {doing}
-                {goesTo !== null ? ` · goes to ${goesTo} when done` : null}
-              </span>
+              {activity}
               <span className="shrink-0">
                 · <WorkingTimer createdAt={row.question.createdAt} />
               </span>
@@ -5108,15 +5141,16 @@ function SideStatusTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "sid
               />
             </button>
           ) : (
-            <span className="min-w-0 truncate">
-              {name} · {doing}
-              {goesTo !== null ? ` · goes to ${goesTo} when done` : null}
-            </span>
+            activity
           )}
           {row.review ? (
             <>
               <span className="shrink-0 text-muted-foreground/35">·</span>
-              <RoomReviewTag request={row.question} timestampFormat={timestampFormat} />
+              <RoomReviewTag
+                request={row.question}
+                timestampFormat={timestampFormat}
+                compact={row.compact}
+              />
             </>
           ) : null}
           {!stopping && onStopSideAnswer ? (
@@ -5155,6 +5189,7 @@ function SideStatusTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "sid
       )}
       data-side-answer-status={row.state}
     >
+      {reviewIcon ? <span className="mr-1.5 inline-flex align-middle">{reviewIcon}</span> : null}
       {outcomeNote ??
         (row.state === "failed"
           ? `${name} couldn't answer${row.error ? `: ${row.error}` : "."}`
@@ -6785,20 +6820,7 @@ function AgentAuthorLine({
   return (
     <div className="relative mb-1 flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs">
       {label.entry ? (
-        <ProviderInstanceIcon
-          instanceId={label.entry.instanceId}
-          driverKind={label.entry.driverKind}
-          displayName={label.entry.displayName}
-          accentColor={label.entry.accentColor}
-          // An extra account wears its colored letter, so a reply says which
-          // account wrote it even when two accounts run the same model.
-          showBadge={providerInstanceShowsBadge(label.entry)}
-          badgeClassName="right-[-0.3rem] bottom-[-0.2rem] h-2.5 min-w-2.5 px-0 text-[6px] shadow-none"
-          // Centered on the line, 24px left of the text (the lane's 20px and
-          // the section's 4px), 1px down to center on the name.
-          className="absolute top-px -left-6 size-3.5"
-          iconClassName="size-3.5"
-        />
+        <RoomAgentIcon entry={label.entry} className="absolute top-px -left-6" />
       ) : null}
       <span className="font-medium text-foreground">{label.name}</span>
       {label.reasoning ? (

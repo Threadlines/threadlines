@@ -401,12 +401,22 @@ describe("side exchanges in the timeline", () => {
       thought: null,
       line: "Reading lock.ts",
     });
-    // Answered: the call's own words until it returns, and no line to name.
+    // The completed review links to its reply and no longer has a live step.
     expect(live([userEntry, call("review")], [review({ answeredAt: 8 })])).toEqual({
       label: "Asking GPT-6-Astra for a review",
       thought: null,
-      line: undefined,
+      line: null,
     });
+  });
+
+  it("folds a review into its status and keeps its request available when opened", () => {
+    const review = exchange({ kind: "review", askedBy: { participantId: null } });
+    const rows = derive([userEntry], [review], { working: false });
+    expect(layout(rows)).toEqual(["user-entry", "side-status:side-1 answering compact"]);
+    expect(rows.at(-1)).toMatchObject({ question: review.question });
+    expect(layout(derive([userEntry], [review], { working: false, expanded: true }))).toContain(
+      "question-side-1",
+    );
   });
 
   it("keeps a side question on its one line even once the agent at work stops", () => {

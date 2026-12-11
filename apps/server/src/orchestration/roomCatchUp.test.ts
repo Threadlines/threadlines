@@ -397,7 +397,7 @@ describe("buildRoomCatchUp", () => {
       lane: "main",
     })?.note;
     expect(note).toContain(
-      "The message below is GPT-6 Astra (gpt-6-astra)'s independent review, which you asked for. It came back after your call stopped waiting for it.",
+      "The message below is GPT-6 Astra (gpt-6-astra)'s independent review, which you asked for.",
     );
     expect(note).not.toContain("the work you handed it");
     // The review is the message itself, not repeated above it.

@@ -1,11 +1,18 @@
 import { ProjectId, type OrchestrationProject } from "@threadlines/contracts";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import { ProjectionSnapshotQuery } from "../../orchestration/Services/ProjectionSnapshotQuery.ts";
-import { TerminalManager } from "../../terminal/Services/Manager.ts";
+import { OrchestrationEngineService } from "../../orchestration/Services/OrchestrationEngine.ts";
+import { SecretScrubber, makeSecretScrubber } from "../../secrets/SecretScrubber.ts";
+import {
+  type TerminalCommandRunUpdate,
+  TerminalCommandRunError,
+  TerminalManager,
+} from "../../terminal/Services/Manager.ts";
 import { ProjectSetupScriptRunner } from "../Services/ProjectSetupScriptRunner.ts";
 import { ProjectSetupScriptRunnerLive } from "./ProjectSetupScriptRunner.ts";
 
@@ -59,6 +66,81 @@ const makeProjectionSnapshotQueryLayer = (project: OrchestrationProject) =>
   });
 
 describe("ProjectSetupScriptRunner", () => {
+  it.each([0, 23])("records a fast setup exit %i once and scrubs failures", async (exitCode) => {
+    const project = makeProject([
+      {
+        id: "setup",
+        name: "Setup",
+        command: "vp install",
+        icon: "configure",
+        runOnWorktreeCreate: true,
+      },
+    ]);
+    const activities: Array<{ kind: string; payload: { detail?: string } }> = [];
+    const cleanup = vi.fn();
+    const scrubber = makeSecretScrubber();
+    scrubber.watch("TEST_TOKEN", "sensitive-test-token");
+    let listener: (event: TerminalCommandRunUpdate) => Effect.Effect<void>;
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const finished = yield* Deferred.make<void>();
+        const layer = ProjectSetupScriptRunnerLive.pipe(
+          Layer.provide(makeProjectionSnapshotQueryLayer(project)),
+          Layer.provide(Layer.succeed(SecretScrubber, scrubber)),
+          Layer.provide(
+            Layer.succeed(OrchestrationEngineService, {
+              dispatch: ({ activity }: { activity: (typeof activities)[number] }) =>
+                Effect.gen(function* () {
+                  activities.push(activity);
+                  if (activities.length === 2) yield* Deferred.succeed(finished, undefined);
+                  return { sequence: activities.length };
+                }),
+            } as never),
+          ),
+          Layer.provide(
+            Layer.succeed(TerminalManager, {
+              subscribeCommandRuns: (cb: typeof listener) =>
+                Effect.sync(() => {
+                  listener = cb;
+                  return cleanup;
+                }),
+              startCommandRun: ({ runId }: { runId: string }) =>
+                Effect.gen(function* () {
+                  const event = {
+                    type: "finished" as const,
+                    runId,
+                    exitCode,
+                    at: "2026-01-01T00:00:00Z",
+                    startedAt: null,
+                    output: "x".repeat(1800) + " sensitive-test-token last line",
+                  };
+                  yield* listener({ ...event, runId: "other", exitCode: 99 });
+                  yield* listener(event);
+                  return "default";
+                }),
+            } as never),
+          ),
+        );
+        yield* Effect.gen(function* () {
+          const runner = yield* ProjectSetupScriptRunner;
+          yield* runner.runForThread({
+            threadId: "thread-1",
+            projectId: project.id,
+            worktreePath: "/work",
+          });
+          yield* Deferred.await(finished);
+        }).pipe(Effect.provide(layer));
+      }).pipe(Effect.timeout("2 seconds")),
+    );
+    expect(activities).toMatchObject([
+      { kind: "setup-script.started", payload: { tracked: true } },
+      { kind: exitCode ? "setup-script.failed" : "setup-script.finished", payload: { exitCode } },
+    ]);
+    expect(JSON.stringify(activities)).not.toContain("sensitive-test-token");
+    if (exitCode) expect(activities[1]?.payload.detail).toMatch(/last line$/u);
+    else expect(activities[1]?.payload.detail).toBeUndefined();
+    expect(cleanup).toHaveBeenCalledTimes(1);
+  });
   it("returns no-script when no setup script exists", async () => {
     const open = vi.fn();
     const write = vi.fn();
@@ -67,6 +149,12 @@ describe("ProjectSetupScriptRunner", () => {
       Effect.service(ProjectSetupScriptRunner).pipe(
         Effect.provide(
           ProjectSetupScriptRunnerLive.pipe(
+            Layer.provide(
+              Layer.succeed(OrchestrationEngineService, {
+                dispatch: () => Effect.succeed({ sequence: 1 }),
+              } as never),
+            ),
+            Layer.provide(Layer.succeed(SecretScrubber, makeSecretScrubber())),
             Layer.provideMerge(makeProjectionSnapshotQueryLayer(project)),
             Layer.provideMerge(
               Layer.succeed(TerminalManager, {
@@ -77,7 +165,10 @@ describe("ProjectSetupScriptRunner", () => {
                 restart: () => Effect.die(new Error("unused")),
                 close: () => Effect.void,
                 subscribe: () => Effect.succeed(() => undefined),
-                startCommandRun: () => Effect.die(new Error("unused")),
+                startCommandRun: () =>
+                  Effect.fail(
+                    new TerminalCommandRunError({ message: "Unsupported", unsupportedShell: true }),
+                  ),
                 readCommandRunOutput: () => Effect.succeed(null),
                 listShells: Effect.succeed([]),
                 subscribeCommandRuns: () => Effect.succeed(() => undefined),
@@ -136,6 +227,12 @@ describe("ProjectSetupScriptRunner", () => {
       Effect.service(ProjectSetupScriptRunner).pipe(
         Effect.provide(
           ProjectSetupScriptRunnerLive.pipe(
+            Layer.provide(
+              Layer.succeed(OrchestrationEngineService, {
+                dispatch: () => Effect.succeed({ sequence: 1 }),
+              } as never),
+            ),
+            Layer.provide(Layer.succeed(SecretScrubber, makeSecretScrubber())),
             Layer.provideMerge(makeProjectionSnapshotQueryLayer(project)),
             Layer.provideMerge(
               Layer.succeed(TerminalManager, {
@@ -146,7 +243,10 @@ describe("ProjectSetupScriptRunner", () => {
                 restart: () => Effect.die(new Error("unused")),
                 close: () => Effect.void,
                 subscribe: () => Effect.succeed(() => undefined),
-                startCommandRun: () => Effect.die(new Error("unused")),
+                startCommandRun: () =>
+                  Effect.fail(
+                    new TerminalCommandRunError({ message: "Unsupported", unsupportedShell: true }),
+                  ),
                 readCommandRunOutput: () => Effect.succeed(null),
                 listShells: Effect.succeed([]),
                 subscribeCommandRuns: () => Effect.succeed(() => undefined),
@@ -171,6 +271,7 @@ describe("ProjectSetupScriptRunner", () => {
     );
 
     expect(result).toEqual({
+      recorded: true,
       status: "started",
       scriptId: "setup",
       scriptName: "Setup",

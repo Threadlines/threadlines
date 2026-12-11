@@ -177,6 +177,7 @@ import {
   steerRejectionOf,
 } from "../../provider/Errors.ts";
 import type { ProviderServiceError, SteerRejection } from "../../provider/Errors.ts";
+import { setupContext } from "../../project/setupStatus.ts";
 import { TextGeneration } from "../../textGeneration/TextGeneration.ts";
 import { ProviderRegistry } from "../../provider/Services/ProviderRegistry.ts";
 import { ProviderService } from "../../provider/Services/ProviderService.ts";
@@ -3466,7 +3467,9 @@ const make = Effect.gen(function* () {
       trimmedCarriedAttachmentCount > 0
         ? `(${trimmedCarriedAttachmentCount} earlier attachment${trimmedCarriedAttachmentCount === 1 ? "" : "s"} could not be attached because this message reached the ${PROVIDER_SEND_TURN_MAX_ATTACHMENTS}-attachment limit.)`
         : undefined;
+    const setup = setupContext(thread);
     const oneTimeProviderContextParts = [
+      setup,
       resumeContextText,
       trimmedCarriedAttachmentsNote,
       forkContextText,
@@ -3480,6 +3483,7 @@ const make = Effect.gen(function* () {
       secretContext.text,
     ].filter((part): part is string => part !== undefined && part.length > 0);
     const providerContext = [
+      setup,
       resumeContextText,
       trimmedCarriedAttachmentsNote,
       forkContextText,
@@ -7524,7 +7528,7 @@ const make = Effect.gen(function* () {
         continue;
       }
       // An ask or review answers a call still waiting in that turn; with the
-      // turn over, nobody is waiting. An invite's review, or an answer that
+      // turn over, nobody is waiting. A background review or an answer that
       // outran its call, comes back as a message instead, so it outlives the
       // turn that asked. (Detaching is refused once the turn is over, so this
       // read cannot miss one.)
@@ -8874,7 +8878,10 @@ const make = Effect.gen(function* () {
       .filter((part): part is string => part !== undefined && part.length > 0)
       .join("\n\n");
     const text = isReview
-      ? buildIndependentReviewPrompt(question.text, question.reviewInput, { callerWait })
+      ? buildIndependentReviewPrompt(question.text, question.reviewInput, {
+          callerWait,
+          snapshotOnly: sideSession.snapshotReviewOnly,
+        })
       : note.length > 0
         ? withContextSeedPreamble(note, question.text)
         : question.text;

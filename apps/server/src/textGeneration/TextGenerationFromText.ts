@@ -29,7 +29,11 @@ import {
   sanitizeThreadTitle,
 } from "./TextGenerationUtils.ts";
 
+// Reviews have the same budget as the room's other side turns.
+export const REVIEW_GENERATION_TIMEOUT_MS = 30 * 60 * 1000;
+
 export type TextGenerationOperation =
+  | "review"
   | "generateCommitMessage"
   | "generatePrContent"
   | "generateBranchName"
@@ -50,7 +54,7 @@ export function makeTextGenerationFromText(input: {
   readonly generateText: (
     request: TextGenerationRequest,
   ) => Effect.Effect<string, TextGenerationError>;
-}): TextGenerationShape {
+}): TextGenerationShape & { readonly generateReview: typeof input.generateText } {
   const generateJson = <S extends Schema.Top>(
     request: TextGenerationRequest & { readonly outputSchema: S },
   ) =>
@@ -77,6 +81,7 @@ export function makeTextGenerationFromText(input: {
     });
 
   return {
+    generateReview: input.generateText,
     generateCommitMessage: (request) =>
       Effect.gen(function* () {
         const { prompt, outputSchema } = buildCommitMessagePrompt({

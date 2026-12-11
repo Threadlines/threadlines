@@ -69,6 +69,8 @@ export const ProviderSession = Schema.Struct({
    * resume at its next turn.
    */
   roomTools: Schema.optional(Schema.Boolean),
+  /** The reviewer receives only the request and captured diff. */
+  snapshotReviewOnly: Schema.optional(Schema.Boolean),
   /**
    * Extensions (MCP connections, plugins, or skills) changed after this
    * runtime started, and this driver reloads them by restarting the process

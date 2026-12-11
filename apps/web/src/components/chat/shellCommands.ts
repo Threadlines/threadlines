@@ -1191,9 +1191,26 @@ function tallyForIntent(intent: ShellIntent): ActivityTallyMark | null {
   }
 }
 
+// The payload can contain shell-looking source code. Keep the commands
+// before and after it, including a check that follows the closing marker.
+function withoutHereDocumentBodies(command: string): string {
+  if (!command.includes("<<") || !command.includes("\n")) return command;
+  const kept: string[] = [];
+  let marker: string | undefined;
+  for (const line of command.split(/\r?\n/u)) {
+    if (marker) {
+      if (line.trimStart() === marker) marker = undefined;
+      continue;
+    }
+    kept.push(line);
+    marker = /(?<!<)<<-?\s*['"]?([A-Za-z_]\w*)['"]?\s*$/u.exec(line)?.[1];
+  }
+  return kept.join("\n");
+}
+
 /** What a shell command does, statement by statement. */
 export function analyzeShellCommand(command: string): ShellCommandAnalysis {
-  const statements = splitShellStatements(command);
+  const statements = splitShellStatements(withoutHereDocumentBodies(command));
   const classified = statements
     .map((statement) => ({ statement, intent: classifyStatement(statement) }))
     .filter((item): item is { statement: string; intent: ShellIntent } => item.intent !== null);
@@ -1353,15 +1370,23 @@ export function firstFailureLine(output: string | undefined): string | null {
     /^=+.*\bin\s+[\d.]+s\s*=*$/u.test(line);
   const failLine = lines.find((line) => /^(?:FAIL|×|✗|✕)\s/u.test(line));
   const testName = failLine?.includes(" > ") ? failLine.split(" > ").at(-1)?.trim() : null;
-  const errorLine = lines.find(
+  const candidates = lines.filter(
+    (line) => !/^(?:Progress:|Packages:|[+.-]+$|[{[]|[}\]]|"\w+"\s*:|>\s)/u.test(line),
+  );
+  const errorLine = candidates.find(
     (line) =>
       /\b(?:AssertionError|TypeError|ReferenceError|SyntaxError|Error):\s/u.test(line) ||
       /\berror TS\d+:/u.test(line) ||
-      /^error(?:\[[^\]]+\])?:\s/u.test(line),
+      /^(?:fatal|error)(?:\[[^\]]+\])?:\s/iu.test(line) ||
+      /\b(?:command not found|not found in workspace|no such file or directory|permission denied|unbound variable|not recognized as (?:an?|the)|cannot find module)\b/iu.test(
+        line,
+      ) ||
+      /\b(?:HTTP(?:\/[\d.]+)?|API error|status code)[: ]+[45]\d\d\b/iu.test(line) ||
+      /^(?:ERR_PNPM_|npm (?:ERR!|error)\b|.+: (?:exec: )?\S+: not found$)/iu.test(line),
   );
   const message = errorLine?.replace(/^.*?\b(?:AssertionError|Error):\s*/u, "").trim() ?? null;
   const combined = testName && message ? `${testName}: ${message}` : (message ?? testName ?? null);
-  const fallback = lines.find((line) => !isSummary(line)) ?? null;
+  const fallback = candidates.find((line) => !isSummary(line)) ?? null;
   const chosen = combined ?? fallback;
   return chosen ? truncate(chosen, 160) : null;
 }

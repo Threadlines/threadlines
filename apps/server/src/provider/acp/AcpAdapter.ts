@@ -2408,7 +2408,9 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
           const sideRuntime = lockdown === undefined ? undefined : descriptor.sideRuntime;
           if (
             lockdown !== undefined &&
-            (sideRuntime === undefined || !driverAnswersOnTheSide(descriptor.driverKind))
+            (sideRuntime === undefined ||
+              (!driverAnswersOnTheSide(descriptor.driverKind) &&
+                !(lockdown === "side-review" && descriptor.supportsReview?.(settings))))
           ) {
             return yield* new ProviderAdapterValidationError({
               provider: PROVIDER,
@@ -2986,7 +2988,9 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                       }),
                   ),
                 );
-          const sessionCwd = descriptor.resolveSessionCwd ? descriptor.resolveSessionCwd(cwd) : cwd;
+          const sessionCwd =
+            side?.sessionCwd ??
+            (descriptor.resolveSessionCwd ? descriptor.resolveSessionCwd(cwd) : cwd);
           const sessionPageAssetsDir =
             pageAssets !== undefined
               ? descriptor.resolveSessionCwd
@@ -3034,7 +3038,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                 settings: effectiveSettings,
                 ...(options?.environment ? { environment: options.environment } : {}),
                 childProcessSpawner,
-                cwd,
+                cwd: side?.sessionCwd ?? cwd,
                 ...(standardForkSession !== undefined
                   ? { standardForkSession }
                   : forkSession !== undefined
@@ -4802,7 +4806,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
               },
             });
           }
-          if (descriptor.onSessionConfigOptions) {
+          if (lockdown === undefined && descriptor.onSessionConfigOptions) {
             const onSessionConfigOptions = descriptor.onSessionConfigOptions;
             const reopenedExistingSession =
               (resumeSessionId !== undefined || isFork) && resumeFailure === undefined;
@@ -6021,11 +6025,13 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
           : mergeTurnAttachments(input.attachments, input.contextAttachments);
         const promptParts = yield* promptContent(
           ctx,
-          seededText.length > 0 || planMode
-            ? planMode
-              ? `${planMode.promptPrefix}${seededText}`
-              : seededText
-            : undefined,
+          ctx.lockdown === "side-review" && descriptor.supportsReview
+            ? `${seededText}\n\nThe project is read-only at ${JSON.stringify(ctx.cwdRoots[0])}. Use absolute paths to read source files or room_diff to inspect changes. The current directory is temporary. Shell commands are disabled.`
+            : seededText.length > 0 || planMode
+              ? planMode
+                ? `${planMode.promptPrefix}${seededText}`
+                : seededText
+              : undefined,
           turnAttachments,
           "session/prompt",
         );

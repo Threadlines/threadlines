@@ -584,6 +584,8 @@ export const ServerProviderGoalCapabilities = Schema.Struct({
 export type ServerProviderGoalCapabilities = typeof ServerProviderGoalCapabilities.Type;
 
 export const ServerProvider = Schema.Struct({
+  /** The computer can launch an isolated review for this provider instance. */
+  roomReviewAccess: Schema.optional(Schema.Literals(["checkout", "snapshot"])),
   // Routing key for the configured instance this snapshot represents. This
   // is the only stable identity consumers may use for provider routing.
   instanceId: ProviderInstanceId,

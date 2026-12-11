@@ -169,6 +169,7 @@ describe("McpSessionRegistry", () => {
     );
     expect([...((await Effect.runPromise(registry.resolve(main.token)))?.roomTools ?? [])]).toEqual(
       [
+        "setup_status",
         "app_guide",
         "settings_change",
         "secret_request",
@@ -632,6 +633,7 @@ describe("MCP endpoints", () => {
             "project_note_write",
             "secret_request",
             "settings_change",
+            "setup_status",
           ]);
           for (const listed of [result.browser, result.scheduledRunRoom]) {
             expect("nonObjectInputs" in listed ? listed.nonObjectInputs : ["(not listed)"]).toEqual(

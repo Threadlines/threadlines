@@ -17,7 +17,7 @@ import * as FileSystem from "effect/FileSystem";
 
 import {
   type OpenCodeClient,
-  type OpenCodeError,
+  OpenCodeError,
   openCodeErrorClientReason,
   openCodeErrorStatus,
   openCodeErrorTag,
@@ -27,6 +27,7 @@ import {
 import type { OpenCodeServerManagerShape } from "../provider/opencode/OpenCodeServerManager.ts";
 import {
   makeTextGenerationFromText,
+  REVIEW_GENERATION_TIMEOUT_MS,
   type TextGenerationRequest,
 } from "./TextGenerationFromText.ts";
 
@@ -125,11 +126,21 @@ export const makeOpenCodeTextGeneration = (manager: OpenCodeServerManagerShape) 
         const model = { ...ref, ...(variant ? { variant } : {}) };
         return yield* manager
           .withServer(({ server }) => {
-            const fallback = generateWithThrowawaySession(server.client, {
-              cwd: input.cwd,
-              prompt: input.prompt,
-              model,
-            });
+            // Independent reviews cannot fall back to a session with project configuration.
+            const fallback =
+              input.operation === "review"
+                ? Effect.fail(
+                    new OpenCodeError({
+                      operation: "review",
+                      detail:
+                        "This OpenCode model needs stateless text generation for independent reviews.",
+                    }),
+                  )
+                : generateWithThrowawaySession(server.client, {
+                    cwd: input.cwd,
+                    prompt: input.prompt,
+                    model,
+                  });
             if (typeof server.client.experimental?.generate?.text !== "function") {
               return fallback;
             }
@@ -140,7 +151,12 @@ export const makeOpenCodeTextGeneration = (manager: OpenCodeServerManagerShape) 
                   { prompt: input.prompt, model },
                   { signal },
                 ),
-              { timeoutMs: OPENCODE_TEXT_GENERATION_TIMEOUT_MS },
+              {
+                timeoutMs:
+                  input.operation === "review"
+                    ? REVIEW_GENERATION_TIMEOUT_MS
+                    : OPENCODE_TEXT_GENERATION_TIMEOUT_MS,
+              },
             ).pipe(
               Effect.map((result) => (typeof result?.text === "string" ? result.text : undefined)),
               Effect.catchIf(shouldFallbackToSessionGenerate, () => Effect.succeed(undefined)),

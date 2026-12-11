@@ -791,7 +791,13 @@ const make = Effect.gen(function* () {
       if (!(yield* enabled)) return { outcome: "off" as const, detail: OFF_DETAIL };
       if (scope.side !== undefined) return { outcome: "not_allowed" as const, detail: SIDE_DETAIL };
       if (input.guide === true) {
-        return { outcome: "guide" as const, text: AGENT_PAGE_AUTHORING_GUIDE };
+        const dir = pageAssetsDir(scope.threadId);
+        return {
+          outcome: "guide" as const,
+          text: dir
+            ? `Save local images and page files in ${dir} and reference them by absolute path.\n\n${AGENT_PAGE_AUTHORING_GUIDE}`
+            : AGENT_PAGE_AUTHORING_GUIDE,
+        };
       }
       const source = inlineOrPathOf(input);
       if (source === null) return { outcome: "refused" as const, detail: ONE_PAGE_DETAIL };
@@ -938,7 +944,14 @@ const make = Effect.gen(function* () {
       if (!(yield* enabled)) return { outcome: "off" as const, detail: OFF_DETAIL };
       if (scope.side !== undefined) return { outcome: "not_allowed" as const, detail: SIDE_DETAIL };
       if (input.guide === true) {
-        return { outcome: "previewed" as const, text: THEME_AUTHORING_GUIDE, shots: [] };
+        const dir = pageAssetsDir(scope.threadId);
+        return {
+          outcome: "previewed" as const,
+          text: dir
+            ? `Save local theme files in ${dir}.\n\n${THEME_AUTHORING_GUIDE}`
+            : THEME_AUTHORING_GUIDE,
+          shots: [],
+        };
       }
       const argument = yield* themeArgument(scope, input);
       if ("refused" in argument) return { outcome: "refused" as const, detail: argument.refused };

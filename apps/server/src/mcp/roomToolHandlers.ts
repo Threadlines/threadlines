@@ -58,6 +58,7 @@ import * as Predicate from "effect/Predicate";
 import * as Stream from "effect/Stream";
 
 import {
+  canRunRoomReview,
   inviteBilling,
   inviteProviderName,
   isInvitableProvider,
@@ -318,6 +319,23 @@ export function makeRoomToolHandlers(deps: RoomToolDeps) {
   // Read tools
   // ---------------------------------------------------------------------------
 
+  const reviewAccess = (entry: RoomAgentEntry) =>
+    Effect.gen(function* () {
+      // An existing Codex or Claude session can review while a sign-in
+      // probe is pending or timed out. Starting the runtime checks access.
+      if (yield* canAnswerOnTheSide(entry)) return "checkout" as const;
+      const provider = (yield* deps.providers).find(
+        (p) => p.instanceId === entry.modelSelection.instanceId,
+      );
+      return provider && canRunRoomReview(provider) ? provider.roomReviewAccess : undefined;
+    });
+  const unavailableReview = (entry: RoomAgentEntry) => ({
+    ...refused(
+      `${entry.name} cannot run an isolated review here. Check its sign-in or use room_hand_off for a working turn.`,
+    ),
+    agent: agentLabel(entry),
+  });
+
   const roomAgents = (scope: McpInvocationScope): Effect.Effect<RoomAgentsResult> =>
     Effect.gen(function* () {
       if (!scope.roomTools.has("room_agents")) {
@@ -339,9 +357,10 @@ export function makeRoomToolHandlers(deps: RoomToolDeps) {
         (entry) =>
           Effect.all([
             canAnswerOnTheSide(entry),
+            reviewAccess(entry),
             deps.roomToolsOf(participantSessionKey(scope.threadId, entry.participantId)),
           ]).pipe(
-            Effect.map(([canAnswer, roomTools]) => ({
+            Effect.map(([canAnswer, review, roomTools]) => ({
               key: entry.key,
               participantId: entry.participantId,
               name: entry.name,
@@ -353,6 +372,8 @@ export function makeRoomToolHandlers(deps: RoomToolDeps) {
                     ? ("answering" as const)
                     : ("idle" as const),
               canAnswer,
+              canReview: review !== undefined,
+              ...(review ? { reviewAccess: review } : {}),
               roomTools:
                 roomTools === true
                   ? ("attached" as const)
@@ -536,6 +557,7 @@ export function makeRoomToolHandlers(deps: RoomToolDeps) {
     readonly sideTurnId?: SideTurnId;
     readonly reviewInput?: RoomReviewInput;
     readonly batchId?: RoomAgentBatchId;
+    readonly replyAsMessage?: boolean;
     readonly waitDeadlineAt?: IsoDateTime;
   }) =>
     Effect.gen(function* () {
@@ -555,6 +577,7 @@ export function makeRoomToolHandlers(deps: RoomToolDeps) {
           ...(input.sideTurnId !== undefined ? { sideTurnId: input.sideTurnId } : {}),
           ...(input.reviewInput !== undefined ? { reviewInput: input.reviewInput } : {}),
           ...(input.batchId !== undefined ? { batchId: input.batchId } : {}),
+          ...(input.replyAsMessage ? { replyAsMessage: true } : {}),
           ...(input.waitDeadlineAt !== undefined ? { waitDeadlineAt: input.waitDeadlineAt } : {}),
           createdAt,
         })
@@ -679,6 +702,7 @@ export function makeRoomToolHandlers(deps: RoomToolDeps) {
    * that can just as well come later.
    */
   const runAnswerRequest = (input: {
+    readonly wait?: boolean | undefined;
     readonly scope: McpInvocationScope;
     readonly kind: "ask" | "review";
     readonly arrival: RequestArrival;
@@ -710,14 +734,19 @@ export function makeRoomToolHandlers(deps: RoomToolDeps) {
             detail: refusal.detail,
           } satisfies RoomAnswerResult;
         }
-        if (!(yield* canAnswerOnTheSide(arrival.target))) {
+        if (kind === "review" && !input.batch && !(yield* reviewAccess(arrival.target))) {
+          yield* settleSubmit(false);
+          return unavailableReview(arrival.target);
+        }
+        if (kind === "ask" && !(yield* canAnswerOnTheSide(arrival.target))) {
           yield* settleSubmit(false);
           return {
             ...base,
             outcome: "refused",
-            detail: `${arrival.target.name} cannot answer on the side here; ${sideAnswerDriversInWords()}.`,
+            detail: `${arrival.target.name} cannot answer on the side here. ${sideAnswerDriversInWords()}. Use room_hand_off for a working turn if needed.`,
           } satisfies RoomAnswerResult;
         }
+        const background = kind === "review" && !input.wait;
         const caller = roomAgentEntryFor(arrival.room.entries, scope.participantId);
         const deadline = roomRequestDeadline(
           caller !== undefined
@@ -743,7 +772,7 @@ export function makeRoomToolHandlers(deps: RoomToolDeps) {
         // Listening before the request exists, so its settle cannot slip by,
         // and apart from the call, so an answer that lands just as time runs
         // out is still caught.
-        const events = yield* deps.engine.subscribeDomainEvents;
+        const events = background ? Stream.empty : yield* deps.engine.subscribeDomainEvents;
         const listener = yield* Effect.forkScoped(
           events.pipe(
             Stream.map(settledBy(scope.threadId, requestId, sideTurnId)),
@@ -754,7 +783,7 @@ export function makeRoomToolHandlers(deps: RoomToolDeps) {
         // Accepted, not submitted: the provider has the words by then, so the
         // call's result does not reach the agent ahead of them. Its own
         // subscription, since one subscription hands each event to one reader.
-        const steerEvents = yield* deps.engine.subscribeDomainEvents;
+        const steerEvents = background ? Stream.empty : yield* deps.engine.subscribeDomainEvents;
         const isSteer = isUserSteerInto(arrival.callerTurnId, scope.participantId);
         const steerListener = yield* Effect.forkScoped(
           steerEvents.pipe(
@@ -808,7 +837,7 @@ export function makeRoomToolHandlers(deps: RoomToolDeps) {
             requestId,
             text: input.text,
             sideTurnId,
-            waitDeadlineAt,
+            ...(background ? { replyAsMessage: true } : { waitDeadlineAt }),
             ...(reviewInput !== undefined ? { reviewInput } : {}),
             ...(input.batch !== undefined ? { batchId: input.batch.batchId } : {}),
           }).pipe(
@@ -834,6 +863,13 @@ export function makeRoomToolHandlers(deps: RoomToolDeps) {
         }
         const what = kind === "review" ? "review" : "answer";
         let ending: "timeout" | "abandoned";
+        if (background && submitted) {
+          return {
+            ...ids,
+            outcome: "continuing" as const,
+            detail: `${arrival.target.name} will send the review as a message when ready. You can keep working.`,
+          };
+        }
         if (sent === "sent") {
           // The steer may have come before the call got here: another tool the
           // agent asked for at the same time held this one back until then.
@@ -915,6 +951,7 @@ export function makeRoomToolHandlers(deps: RoomToolDeps) {
     );
 
   const answerRequest = (input: {
+    readonly wait?: boolean | undefined;
     readonly scope: McpInvocationScope;
     readonly kind: "ask" | "review";
     readonly agent: string;
@@ -943,6 +980,7 @@ export function makeRoomToolHandlers(deps: RoomToolDeps) {
         runAnswerRequest({
           scope: input.scope,
           kind: input.kind,
+          wait: input.wait,
           arrival,
           text: input.text.trim(),
           basis: input.basis,
@@ -955,10 +993,11 @@ export function makeRoomToolHandlers(deps: RoomToolDeps) {
    * A review asked of several agents at once. The changes are captured once,
    * so every agent reviews the same thing; each gets its own request and side
    * answer, and they run side by side. The requests share a batch, which
-   * counts once toward the agents' request limit. The call waits for them all
-   * (each on its own clock), and lists each result in `reviews`.
+   * counts once toward the agents' request limit. Each reply goes to the
+   * caller as it finishes unless the caller chose to wait for all of them.
    */
   const reviewBatch = (input: {
+    readonly wait?: boolean | undefined;
     readonly scope: McpInvocationScope;
     readonly agents: ReadonlyArray<string>;
     readonly text: string;
@@ -973,16 +1012,38 @@ export function makeRoomToolHandlers(deps: RoomToolDeps) {
         return refused(`At most ${MAX_LIVE_SIDE_TURNS} agents review at once.`);
       }
       const arrivals: Array<RequestArrival> = [];
-      for (const name of names) {
+      const unavailable = new Map<number, RoomAnswerResult>();
+      const seen = new Set<string>();
+      for (const [index, name] of names.entries()) {
         const arrival = yield* arrive(input.scope, "room_review", name, input.text);
         if ("refused" in arrival) {
-          return refused(`${name}: ${arrival.refused}`);
+          unavailable.set(index, refused(`${name}: ${arrival.refused}`));
+          continue;
         }
-        arrivals.push(arrival);
+        if (seen.has(arrival.target.key)) return refused("Name each agent once.");
+        seen.add(arrival.target.key);
+        const refusal = precheck(input.scope, "review", arrival);
+        if (refusal) {
+          unavailable.set(index, { ...refusal, agent: agentLabel(arrival.target) });
+        } else if (!(yield* reviewAccess(arrival.target))) {
+          unavailable.set(index, unavailableReview(arrival.target));
+        } else {
+          arrivals.push(arrival);
+        }
       }
-      if (new Set(arrivals.map((arrival) => arrival.target.key)).size !== arrivals.length) {
-        return refused("Name each agent once.");
-      }
+      const collect = (reviews: ReadonlyArray<RoomAnswerResult>) => {
+        let i = 0;
+        return summarizeReviews(names.map((_, index) => unavailable.get(index) ?? reviews[i++]!));
+      };
+      if (!arrivals.length) return collect([]);
+      const batchFailure = (failure: RoomAnswerResult) =>
+        unavailable.size === 0
+          ? failure
+          : {
+              ...collect(arrivals.map(({ target }) => ({ ...failure, agent: agentLabel(target) }))),
+              outcome: failure.outcome,
+              detail: failure.detail,
+            };
       const first = arrivals[0]!;
       const text = input.text.trim();
       const basisKey =
@@ -993,7 +1054,7 @@ export function makeRoomToolHandlers(deps: RoomToolDeps) {
         input.scope.threadId,
         first.callerTurnId,
         "review-batch",
-        ...arrivals.map((arrival) => arrival.target.key),
+        ...names,
         text,
         basisKey,
       ].join("\u0000");
@@ -1003,20 +1064,20 @@ export function makeRoomToolHandlers(deps: RoomToolDeps) {
         Effect.gen(function* () {
           const free = MAX_LIVE_SIDE_TURNS - liveSideTurns(first.room.thread).length;
           if (arrivals.length > free) {
-            return {
+            return batchFailure({
               outcome: "busy",
               detail:
                 free <= 0
                   ? `${MAX_LIVE_SIDE_TURNS} agents are already answering on the side. Try again once one finishes.`
                   : `Only ${free} more agent${free === 1 ? "" : "s"} can answer on the side right now. Ask fewer, or try again once one finishes.`,
-            } satisfies RoomAnswerResult;
+            });
           }
           const cwd = yield* checkoutOf(first.room.thread);
           if (cwd === undefined) {
-            return {
+            return batchFailure({
               outcome: "failed",
               detail: "This room has no checkout to review.",
-            } satisfies RoomAnswerResult;
+            });
           }
           // Nobody waiting by the time the changes are captured: nothing is sent.
           const capturedOrDropped = yield* Effect.raceFirst(
@@ -1024,17 +1085,17 @@ export function makeRoomToolHandlers(deps: RoomToolDeps) {
             abandoned.pipe(Effect.as("dropped" as const)),
           );
           if (capturedOrDropped === "dropped") {
-            return {
+            return batchFailure({
               outcome: "stopped",
               detail: "The call was dropped.",
-            } satisfies RoomAnswerResult;
+            });
           }
           const captured = capturedOrDropped;
           if (captured._tag === "Failure") {
-            return {
+            return batchFailure({
               outcome: captured.failure.outcome,
               detail: `The review's basis could not be captured: ${captured.failure.message}`,
-            } satisfies RoomAnswerResult;
+            });
           }
           const batch = {
             batchId: RoomAgentBatchId.make(randomUUID()),
@@ -1062,6 +1123,7 @@ export function makeRoomToolHandlers(deps: RoomToolDeps) {
               runAnswerRequest({
                 scope: input.scope,
                 kind: "review",
+                wait: input.wait && unavailable.size === 0,
                 arrival,
                 text,
                 basis: input.basis,
@@ -1071,7 +1133,7 @@ export function makeRoomToolHandlers(deps: RoomToolDeps) {
               }),
             { concurrency: "unbounded" },
           );
-          return summarizeReviews(reviews);
+          return collect(reviews);
         }),
       );
     });
@@ -1506,6 +1568,7 @@ export function makeRoomToolHandlers(deps: RoomToolDeps) {
       input: {
         readonly agent?: string | undefined;
         readonly agents?: ReadonlyArray<string> | undefined;
+        readonly wait?: boolean | undefined;
         readonly request: string;
         readonly basis?: RoomReviewBasisRequest | undefined;
       },
@@ -1513,11 +1576,18 @@ export function makeRoomToolHandlers(deps: RoomToolDeps) {
       input.agent !== undefined && input.agents !== undefined
         ? Effect.succeed(refused("Name one agent in `agent`, or several in `agents`, not both."))
         : input.agents !== undefined
-          ? reviewBatch({ scope, agents: input.agents, text: input.request, basis: input.basis })
+          ? reviewBatch({
+              scope,
+              wait: input.wait,
+              agents: input.agents,
+              text: input.request,
+              basis: input.basis,
+            })
           : input.agent !== undefined
             ? answerRequest({
                 scope,
                 kind: "review",
+                wait: input.wait,
                 agent: input.agent,
                 text: input.request,
                 basis: input.basis,

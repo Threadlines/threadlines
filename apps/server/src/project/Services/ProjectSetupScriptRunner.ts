@@ -6,7 +6,13 @@ export interface ProjectSetupScriptRunnerResultNoScript {
   readonly status: "no-script";
 }
 
+export interface SetupCompletion {
+  readonly exitCode: number | null;
+  readonly output: string;
+}
+
 export interface ProjectSetupScriptRunnerResultStarted {
+  readonly recorded?: boolean;
   readonly status: "started";
   readonly scriptId: string;
   readonly scriptName: string;

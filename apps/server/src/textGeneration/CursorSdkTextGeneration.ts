@@ -17,6 +17,7 @@ import type { CursorSdkModelListItem } from "../provider/cursorSdk/CursorSdkProt
 import type { CursorSdkWorkerClientShape } from "../provider/cursorSdk/CursorSdkWorkerClient.ts";
 import {
   makeTextGenerationFromText,
+  REVIEW_GENERATION_TIMEOUT_MS,
   type TextGenerationRequest,
 } from "./TextGenerationFromText.ts";
 
@@ -50,7 +51,12 @@ export const makeCursorSdkTextGeneration = (options: CursorSdkTextGenerationOpti
                 prompt: input.prompt,
                 model,
               },
-              { timeout: GENERATION_TIMEOUT },
+              {
+                timeout:
+                  input.operation === "review"
+                    ? Duration.millis(REVIEW_GENERATION_TIMEOUT_MS)
+                    : GENERATION_TIMEOUT,
+              },
             )
             .pipe(
               Effect.mapError(

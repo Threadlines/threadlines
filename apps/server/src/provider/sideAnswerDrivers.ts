@@ -1,10 +1,10 @@
 /**
- * Which drivers can run a room's side answer or review here: a locked-down,
+ * Which drivers can run a room's side answer here: a locked-down,
  * read-only runtime that cannot edit, ask the user, or load the user's or
  * the project's hooks, plugins and MCP servers (docs/design/rooms-slice-2.md).
  *
- * Codex and Claude lock down on every platform. Every other driver is refused:
- * nothing in it guarantees read-only.
+ * Independent reviews can also use a fresh isolated runtime or a captured
+ * diff without tools. Each additional provider advertises that separately.
  */
 export function driverAnswersOnTheSide(
   driver: string | undefined,

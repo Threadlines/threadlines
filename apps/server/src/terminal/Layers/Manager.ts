@@ -5129,13 +5129,17 @@ export const makeTerminalManagerWithOptions = Effect.fn("makeTerminalManagerWith
 
           let runCandidates: ShellCandidate[] | undefined;
           if (input.mode === "run") {
+            const shells = resolveShellCandidates(shellResolver, platform, baseEnv);
             const plan = planCommandRunCandidates(
-              resolveShellCandidates(shellResolver, platform, baseEnv),
+              input.requirePreferredShell ? shells.slice(0, 1) : shells,
               input,
               platform,
             );
             if ("error" in plan) {
-              return yield* new TerminalCommandRunError({ message: plan.error });
+              return yield* new TerminalCommandRunError({
+                message: plan.error,
+                unsupportedShell: true,
+              });
             }
             runCandidates = plan.candidates;
           } else {

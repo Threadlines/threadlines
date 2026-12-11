@@ -95,8 +95,10 @@ export const RoomAgentsResult = Schema.Struct({
       name: Schema.String,
       model: Schema.String,
       status: Schema.Literals(["working", "answering", "idle"]),
-      /** Can answer an ask or a review on the side (see provider/sideAnswerDrivers.ts). */
+      /** Can answer a question from its own conversation on the side. */
       canAnswer: Schema.Boolean,
+      canReview: Schema.Boolean,
+      reviewAccess: Schema.optional(Schema.Literals(["checkout", "snapshot"])),
       /**
        * Whether it can use the room tools itself: `attached`, `unavailable`
        * (its provider cannot reach them from where it runs), or `next_turn`
@@ -222,7 +224,7 @@ export const RoomAgentsTool = loadedUpFront(
   readsRoom(
     Tool.make("room_agents", {
       description:
-        "List agents in this room: key, name, model, status, whether it can answer on the side, and which is you.",
+        "List agents in this room: key, name, model, status, whether it can answer on the side (canAnswer) or independently review (canReview, reviewAccess is checkout or snapshot of the supplied diff only), and which is you.",
       success: RoomAgentsResult,
     }).annotate(Tool.Title, "List the room's agents"),
   ),
@@ -246,7 +248,7 @@ export const RoomReviewTool = loadedOnDemand(
   asksAgent(
     Tool.make("room_review", {
       description:
-        "Request a fresh, independent code review from one agent (`agent`) or 2-3 agents in parallel (`agents`, returning `reviews`). Reviewer sees no room history, only `request` and code; omit your conclusions. `basis` defaults to uncommitted changes or `{ base }` for base..HEAD. Long reviews return `continuing` and arrive later.",
+        "Request a fresh, independent code review from one agent (`agent`) or 2-3 agents in parallel (`agents`, returning `reviews`). Reviewer sees no room history, only `request` and code; omit your conclusions. `basis` defaults to uncommitted changes or `{ base }` for base..HEAD. Returns immediately. Each review arrives as a message when ready. Check reviews for unavailable agents. Set wait to true to wait here instead.",
       parameters: Schema.Struct({
         agent: Schema.optionalKey(AgentName),
         agents: Schema.optionalKey(
@@ -257,6 +259,7 @@ export const RoomReviewTool = loadedOnDemand(
         request: Schema.String.annotate({
           description: "Goal, requirements, and what to check (omit conclusions).",
         }),
+        wait: Schema.optionalKey(Schema.Boolean),
         basis: Schema.optionalKey(RoomReviewBasisParameter),
       }),
       success: RoomAnswerResult,
@@ -350,6 +353,19 @@ export const RoomInviteTool = loadedOnDemand(
 );
 
 export const RoomToolkit = Toolkit.make(
+  loadedOnDemand(
+    readsRoom(
+      Tool.make("setup_status", {
+        description:
+          "Check this worktree's setup script before installing dependencies. Returns the exit code and recent output on failure.",
+        success: Schema.Struct({
+          status: Schema.String,
+          exitCode: Schema.optional(Schema.Number),
+          detail: Schema.optional(Schema.String),
+        }),
+      }).annotate(Tool.Title, "Check worktree setup"),
+    ),
+  ),
   RoomAgentsTool,
   RoomAskTool,
   RoomReviewTool,

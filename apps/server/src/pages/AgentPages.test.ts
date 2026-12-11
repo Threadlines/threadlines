@@ -712,6 +712,7 @@ it.layer(NodeServices.layer)("AgentPages.showTheme", (it) => {
         const guide = yield* pages.preview(caller(), { guide: true });
         assert.strictEqual(guide.outcome, "guide");
         if (guide.outcome !== "guide") return;
+        assert.include(guide.text, pages.assetsDirOf(THREAD)!);
         assert.include(guide.text, "--background");
         assert.include(guide.text, "cdnjs.cloudflare.com");
       }).pipe(
@@ -735,6 +736,7 @@ it.layer(NodeServices.layer)("AgentPages.showTheme", (it) => {
         assert.strictEqual(guide.outcome, "previewed");
         if (guide.outcome !== "previewed") return;
         assert.deepStrictEqual(guide.shots, []);
+        assert.include(guide.text, pages.assetsDirOf(THREAD)!);
         assert.include(guide.text, "threadlines.backdrop");
         assert.include(guide.text, "Art rules:");
       }).pipe(

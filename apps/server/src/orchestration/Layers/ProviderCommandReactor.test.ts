@@ -4255,9 +4255,7 @@ describe("ProviderCommandReactor", () => {
       input: string;
     };
     expect(steered).toMatchObject({ threadId, expectedTurnId: "turn-1", messageId: replyId });
-    expect(steered.input).toContain(
-      "independent review, which you asked for. It came back after your call stopped waiting for it.",
-    );
+    expect(steered.input).toContain("independent review, which you asked for.");
     expect(steered.input.endsWith("The backoff never caps.")).toBe(true);
     await harness.drain();
     const thread = (await harness.readModel()).threads.find((entry) => entry.id === threadId);

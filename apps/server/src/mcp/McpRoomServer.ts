@@ -86,6 +86,7 @@ import { limitReaches, makeOutsideToolLimits, outsideLimitDetail } from "./outsi
 import { makeRoomRequestRegistry } from "./roomRequests.ts";
 import { makeRoomToolHandlers } from "./roomToolHandlers.ts";
 import { AnalyticsService } from "../telemetry/Services/AnalyticsService.ts";
+import { setupStatus } from "../project/setupStatus.ts";
 import { McpRoomInvocation, RoomToolkit } from "./roomTools.ts";
 import { makeGuideToolHandler } from "./guideToolHandlers.ts";
 import { GuideToolkit } from "./guideTools.ts";
@@ -165,6 +166,7 @@ const ROOM_TOOL_REACH = {
   // Only shows a card on the caller's own thread, and the key lands in its
   // own folder or its own private file.
   secret_request: "own",
+  setup_status: "own",
   // Only marks the caller's own turn, but sends word of it off this computer:
   // refused while outside work limits the caller.
   alert_assistants: "changes",
@@ -760,6 +762,15 @@ const RoomToolHandlersLive = RoomEndpointToolkit.toLayer(
         }),
       );
     return {
+      setup_status: () =>
+        own("setup_status", (scope) =>
+          Effect.gen(function* () {
+            if (scope.side !== undefined || !scope.roomTools.has("setup_status"))
+              return { status: "unavailable" };
+            const thread = yield* readThread(scope.threadId);
+            return thread ? (setupStatus(thread) ?? { status: "none" }) : { status: "unavailable" };
+          }),
+        ),
       room_agents: () => own("room_agents", handlers.room_agents),
       room_history: (input) => own("room_history", (scope) => handlers.room_history(scope, input)),
       room_diff: (input) => own("room_diff", (scope) => handlers.room_diff(scope, input)),

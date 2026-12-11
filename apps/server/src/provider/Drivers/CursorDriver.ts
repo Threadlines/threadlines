@@ -9,6 +9,7 @@
  *
  * @module provider/Drivers/CursorDriver
  */
+import { withSnapshotReviews } from "../snapshotReview.ts";
 import {
   CursorSettings,
   defaultInstanceIdForDriver,
@@ -133,6 +134,7 @@ const withInstanceIdentity =
   }) =>
   (snapshot: ServerProviderDraft): ServerProvider => ({
     ...snapshot,
+    roomReviewAccess: "snapshot",
     instanceId: input.instanceId,
     driver: CURSOR_DRIVER_KIND,
     ...(input.displayName ? { displayName: input.displayName } : {}),
@@ -659,7 +661,7 @@ export const CursorDriver: ProviderDriver<CursorSettings, CursorDriverEnv> = {
         ...(accentColor ? { accentColor } : {}),
         enabled,
         snapshot,
-        adapter,
+        adapter: yield* withSnapshotReviews(adapter, instanceId, textGeneration.generateReview),
         textGeneration,
         authFlows,
       } satisfies ProviderInstance;

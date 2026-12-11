@@ -677,6 +677,7 @@ describe("room_review", () => {
       });
       const result = yield* room.handlers.room_review(mainCaller(), {
         agent: REVIEWER,
+        wait: true,
         request: "Check the retry logic.",
       });
 
@@ -713,6 +714,119 @@ const withSol = () =>
   });
 
 describe("room_review of several agents", () => {
+  it.effect("keeps a Claude reviewer eligible while its sign-in probe is pending", () =>
+    Effect.gen(function* () {
+      const room = yield* makeRoom({
+        providers: [
+          {
+            instanceId: CLAUDE,
+            driver: "claudeAgent",
+            installed: false,
+            auth: { status: "unknown" },
+          } as ServerProvider,
+        ],
+      });
+      const result = yield* room.handlers.room_review(mainCaller(), {
+        agent: "Opus 5.5",
+        request: "Check this.",
+      });
+      expect(result.outcome).toBe("continuing");
+      expect(submits(room.dispatched)).toHaveLength(1);
+    }),
+  );
+
+  it.effect("preserves a refusal when the other reviewers cannot fit", () =>
+    Effect.gen(function* () {
+      const room = yield* makeRoom({
+        thread: {
+          ...withSol(),
+          sideTurns: [
+            liveSideTurn("4", CURSOR_AGENT),
+            liveSideTurn("6", ThreadParticipantId.make("1e4f5a6b-7c8d-4e9f-8a1b-2c3d4e5f6a7b")),
+          ],
+        },
+      });
+      const result = yield* room.handlers.room_review(mainCaller(), {
+        agents: ["Sol", "Missing", "Opus 5.5"],
+        request: "Check this.",
+      });
+      expect(result.outcome).toBe("busy");
+      expect(result.reviews?.map((r) => r.outcome)).toEqual(["busy", "refused", "busy"]);
+      expect(room.dispatched).toEqual([]);
+    }),
+  );
+
+  it.effect("reports unsupported reviewers without consuming a slot or waiting on others", () =>
+    Effect.gen(function* () {
+      const room = yield* makeRoom({
+        thread: { ...withSol(), sideTurns: [liveSideTurn("5", SOL)] },
+      });
+      const result = yield* room.handlers.room_review(mainCaller(), {
+        agents: ["Composer", "Opus 5.5", "Missing"],
+        request: "Check the change.",
+        wait: true,
+      });
+      expect(result.reviews?.map((r) => r.outcome)).toEqual(["refused", "continuing", "refused"]);
+      expect(submits(room.dispatched)).toHaveLength(1);
+    }),
+  );
+
+  it.effect("does not count a busy reviewer twice against the room limit", () =>
+    Effect.gen(function* () {
+      const room = yield* makeRoom({
+        thread: {
+          ...withSol(),
+          sideTurns: [liveSideTurn("4", CURSOR_AGENT), liveSideTurn("5", SOL)],
+        },
+      });
+      const result = yield* room.handlers.room_review(mainCaller(), {
+        agents: ["Sol", "Opus 5.5"],
+        request: "Check this change.",
+      });
+      expect(result.reviews?.map((r) => r.outcome)).toEqual(["busy", "continuing"]);
+      expect(submits(room.dispatched)).toHaveLength(1);
+    }),
+  );
+  it.effect("runs a checkout and a snapshot review together without enabling side questions", () =>
+    Effect.gen(function* () {
+      const room = yield* makeRoom({
+        providers: [
+          {
+            instanceId: CURSOR,
+            driver: "cursor",
+            installed: true,
+            enabled: true,
+            status: "ready",
+            auth: { status: "authenticated" },
+            roomReviewAccess: "snapshot",
+          } as ServerProvider,
+        ],
+      });
+      const result = yield* room.handlers.room_review(mainCaller(), {
+        agents: ["Opus 5.5", "Composer"],
+        request: "Check this change.",
+      });
+      expect(result.reviews?.map((r) => r.outcome)).toEqual(["continuing", "continuing"]);
+      expect(submits(room.dispatched)).toHaveLength(2);
+      expect(
+        (yield* room.handlers.room_agents(mainCaller())).agents.find(
+          (agent) => agent.name === "Composer",
+        ),
+      ).toMatchObject({ canAnswer: false, canReview: true, reviewAccess: "snapshot" });
+    }),
+  );
+  it.effect("starts independent reviews without waiting for replies", () =>
+    Effect.gen(function* () {
+      const room = yield* makeRoom({ thread: withSol() });
+      const result = yield* room.handlers.room_review(mainCaller(), {
+        agents: ["Opus 5.5", "Sol"],
+        request: "Review the changes.",
+      });
+      expect(result.reviews?.map((r) => r.outcome)).toEqual(["continuing", "continuing"]);
+      expect(submits(room.dispatched).map((s) => s.replyAsMessage)).toEqual([true, true]);
+    }),
+  );
+
   it.effect("reviews the same capture side by side in one batch, listing every review", () =>
     Effect.gen(function* () {
       const room = yield* makeRoom({
@@ -730,6 +844,7 @@ describe("room_review of several agents", () => {
       });
       const result = yield* room.handlers.room_review(mainCaller(), {
         agents: ["Opus 5.5", "Sol"],
+        wait: true,
         request: "Check the retry logic.",
       });
 
@@ -901,6 +1016,8 @@ describe("room_agents and room_history", () => {
           model: "gpt-6-astra",
           status: "working",
           canAnswer: true,
+          canReview: true,
+          reviewAccess: "checkout",
           roomTools: "attached",
           you: true,
         },
@@ -911,6 +1028,8 @@ describe("room_agents and room_history", () => {
           model: "claude-opus-5-5",
           status: "idle",
           canAnswer: true,
+          canReview: true,
+          reviewAccess: "checkout",
           roomTools: "attached",
           you: false,
         },
@@ -921,6 +1040,7 @@ describe("room_agents and room_history", () => {
           model: "composer-2",
           status: "idle",
           canAnswer: false,
+          canReview: false,
           roomTools: "unavailable",
           you: false,
         },

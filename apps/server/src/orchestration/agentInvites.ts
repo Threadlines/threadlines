@@ -21,8 +21,7 @@ import {
 import { offersSelectedReasoning } from "@threadlines/shared/model";
 
 /**
- * Drivers an agent can invite: only Codex and Claude run the locked-down
- * review runtime an invited reviewer uses.
+ * Drivers that support a locked-down review on every computer.
  */
 export const INVITABLE_DRIVERS: ReadonlySet<string> = new Set(["codex", "claudeAgent"]);
 
@@ -45,8 +44,8 @@ const DRIVER_NAMES: Readonly<Record<string, string>> = {
   claudeAgent: "Claude",
 };
 
-/** A provider an agent may invite from: on, installed, signed in, able to review. */
-export function isInvitableProvider(provider: ServerProvider): boolean {
+/** A configured provider that can review for an agent already in the room. */
+export function canRunRoomReview(provider: ServerProvider): boolean {
   return (
     provider.enabled &&
     provider.installed &&
@@ -54,8 +53,14 @@ export function isInvitableProvider(provider: ServerProvider): boolean {
     provider.status !== "error" &&
     provider.status !== "disabled" &&
     provider.auth.status === "authenticated" &&
-    INVITABLE_DRIVERS.has(provider.driver)
+    (INVITABLE_DRIVERS.has(provider.driver) || provider.roomReviewAccess !== undefined)
   );
+}
+
+// Additional review modes apply only to agents already in the room.
+// Preserve the set of providers an agent can spend quota to invite.
+export function isInvitableProvider(provider: ServerProvider): boolean {
+  return INVITABLE_DRIVERS.has(provider.driver) && canRunRoomReview(provider);
 }
 
 /** The provider's name, as the invite card shows it. */
