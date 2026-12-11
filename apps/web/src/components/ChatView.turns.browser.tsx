@@ -75,7 +75,7 @@ vi.mock("../lib/gitStatusState", () => ({
   resetGitStatusStateForTests: () => undefined,
 }));
 
-/** A Codex model whose reasoning goes Low, Medium (its default), High. */
+/** A Codex model with five regular effort levels and both optional modes. */
 function withEffortModel(nextFixture: TestFixture): void {
   const [codexProvider] = nextFixture.serverConfig.providers;
   if (!codexProvider) return;
@@ -99,8 +99,13 @@ function withEffortModel(nextFixture: TestFixture): void {
                     { id: "low", label: "Low" },
                     { id: "medium", label: "Medium", isDefault: true },
                     { id: "high", label: "High" },
+                    { id: "xhigh", label: "Extra High" },
+                    { id: "max", label: "Max" },
+                    { id: "ultra", label: "Ultra" },
+                    { id: "persistent", label: "Persistent" },
                   ],
                 },
+                { type: "boolean", id: "fastMode", label: "Fast Mode" },
               ],
             }),
           },
@@ -301,9 +306,9 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
 
   // Real phone viewports (touch-size buttons) and desktop composers squeezed
   // by panels beside the chat. The row is the "+" menu and the settings
-  // button on the left, dictation, the context ring and send on the right; it
-  // must stay one row without squeezing the model name down to nothing. 300px
-  // is about the narrowest desktop composer the row supports. One test per
+  // button on the left, dictation and send on the right. Only desktop keeps
+  // the context ring between them. Leave room for the model name down to 300px,
+  // about the narrowest desktop composer the row supports. One test per
   // viewport: the full app only mounts cleanly once per test.
   it.each([
     { name: "phone", viewport: PHONE_VIEWPORT, composerWidth: null },
@@ -354,6 +359,9 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
             ),
           "Unable to find provider model picker.",
         );
+        const meter = page.getByRole("button", { name: /^Context window/ });
+        await expect.element(meter).toBeVisible();
+        expect(rightActions.contains(meter.element())).toBe(viewport === WIDE_FOOTER_VIEWPORT);
 
         await vi.waitFor(
           () => {
@@ -381,6 +389,50 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
       }
     },
   );
+
+  it("keeps usage above Send with separate phone tap areas as the draft grows", async () => {
+    const mounted = await mountChatView({
+      viewport: { ...PHONE_VIEWPORT, width: 320 },
+      snapshot: createSnapshotForTargetUser({
+        targetMessageId: "msg-phone-usage" as MessageId,
+        targetText: "Check the layout.",
+      }),
+    });
+
+    try {
+      await waitForServerConfigToApply();
+      const editor = page.getByTestId("composer-editor");
+      const meter = page.getByRole("button", { name: /^Context window/ });
+      const mic = await waitForButtonByAriaLabel("Dictate");
+      const send = await waitForButtonByAriaLabel("Send message");
+      const checkTargets = () => {
+        const usage = meter.element().getBoundingClientRect();
+        const dictate = mic.getBoundingClientRect();
+        const submit = send.getBoundingClientRect();
+        for (const target of [usage, dictate, submit]) {
+          expect(target.width).toBeGreaterThanOrEqual(44);
+          expect(target.height).toBeGreaterThanOrEqual(44);
+        }
+        expect(usage.left).toBeCloseTo(submit.left, 0);
+        expect(usage.top).toBeLessThanOrEqual(editor.element().getBoundingClientRect().top);
+        expect(usage.left).toBeGreaterThan(editor.element().getBoundingClientRect().right);
+        expect(submit.top - usage.bottom).toBeGreaterThanOrEqual(10);
+        expect(submit.left - dictate.right).toBeGreaterThanOrEqual(12);
+      };
+      await vi.waitFor(checkTargets);
+      const draft = "Check the sidebar on a cold launch. Verify the saved layout on my phone too.";
+      await editor.fill(draft);
+      await waitForComposerText(draft);
+      await expect.element(send).toBeEnabled();
+      await waitForLayout();
+      checkTargets();
+      await meter.click();
+      await expect.element(meter).toHaveAttribute("aria-expanded", "true");
+      await expect.element(editor).toHaveTextContent(draft);
+    } finally {
+      await mounted.cleanup();
+    }
+  });
 
   it("drops the settings button's effort before the model name when the row narrows, and brings it back", async () => {
     const mounted = await mountChatView({
@@ -483,6 +535,49 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
         expect(buttonEffort()).toContain("Medium");
         expect(mediumFocused).toBe(true);
       });
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("keeps Ultra and Persistent out of the meter and lets one replace the other", async () => {
+    const mounted = await mountChatView({
+      viewport: PHONE_VIEWPORT,
+      snapshot: createSnapshotForTargetUser({
+        targetMessageId: "msg-effort" as MessageId,
+        targetText: "Check the changes.",
+      }),
+      configureFixture: withEffortModel,
+    });
+
+    try {
+      await waitForServerConfigToApply();
+      const picker = await waitForElement(findComposerProviderModelPicker, "Missing model picker.");
+      picker.click();
+      const meter = page.getByRole("radiogroup", { name: "Reasoning" });
+      const max = meter.getByRole("radio", { name: "Max" });
+      const ultra = page.getByRole("button", { name: "Ultra", exact: true });
+      const persistent = page.getByRole("button", { name: "Persistent", exact: true });
+      const fast = page.getByRole("switch", { name: "Fast Mode" });
+      await max.click();
+      expect(meter.getByRole("radio").elements()).toHaveLength(5);
+      max
+        .element()
+        .dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+      await expect.element(max).toBeChecked();
+      await fast.click();
+      await ultra.click();
+      await expect.element(ultra).toHaveAttribute("aria-pressed", "true");
+      await expect.element(max).not.toBeChecked();
+      await persistent.click();
+      await expect.element(persistent).toHaveAttribute("aria-pressed", "true");
+      await expect.element(ultra).toHaveAttribute("aria-pressed", "false");
+      await expect.element(fast).toBeChecked();
+      expect(picker.textContent).toContain("Persistent");
+      await meter.getByRole("radio", { name: "High", exact: true }).click();
+      await expect.element(persistent).toHaveAttribute("aria-pressed", "false");
+      await expect.element(fast).toBeChecked();
+      expect(picker.textContent).toContain("High");
     } finally {
       await mounted.cleanup();
     }

@@ -354,7 +354,7 @@ export function ContextWindowMeter(props: {
             ref={triggerRef}
             type="button"
             className={cn(
-              "group/context-meter inline-flex size-6 cursor-pointer items-center justify-center rounded-full text-muted-foreground outline-none ring-1 ring-transparent transition-[background-color,box-shadow,color] duration-200",
+              "group/context-meter inline-flex size-6 cursor-pointer items-center justify-center rounded-full text-muted-foreground outline-none ring-1 ring-transparent transition-[background-color,box-shadow,color] duration-200 phone:max-sm:size-11",
               "hover:bg-muted/45 hover:text-foreground hover:ring-border/70 focus-visible:bg-muted/45 focus-visible:text-foreground focus-ring",
               isMeterActive && "bg-muted/45 text-foreground ring-border/70",
             )}

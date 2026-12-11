@@ -93,14 +93,14 @@ function useFakeDictation(): DictationControl {
   };
 }
 
-function Harness({ disabled = false }: { disabled?: boolean }) {
+function Harness({ disabled = false, mobile = false }: { disabled?: boolean; mobile?: boolean }) {
   const dictation = useFakeDictation();
   return (
     <ComposerDictationControl
       environmentId={ENVIRONMENT_ID}
       disabled={disabled}
       disabledReason={disabled ? "Answer the question first" : null}
-      isMobileViewport={false}
+      isMobileViewport={mobile}
       dictation={dictation}
     />
   );
@@ -203,7 +203,7 @@ describe("ComposerDictationControl", () => {
     await page.viewport(390, 844);
     try {
       installEnvironmentApi(makeStatus("missing"));
-      const mounted = await renderInApp(<Harness />);
+      const mounted = await renderInApp(<Harness mobile />);
 
       await page.getByRole("button", { name: "Dictate" }).click();
       const settings = page.getByRole("link", { name: "Choose a model in Settings" });
