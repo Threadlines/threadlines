@@ -17,6 +17,7 @@
  * and the same per-runtime grant.
  */
 import { PullRequestObservations } from "../pullRequest/PullRequestObservations.ts";
+import { stageOpenCodePeerSend } from "./openCodePeerMessages.ts";
 import {
   agentInvitesMode,
   agentThreadsMode,
@@ -104,7 +105,7 @@ import { AssistantAlerts } from "../assistants/AssistantAlerts.ts";
 import { makeScheduleToolHandlers } from "./scheduleToolHandlers.ts";
 import { ScheduleToolkit } from "./scheduleTools.ts";
 import { makeThreadToolHandlers } from "./threadToolHandlers.ts";
-import { ThreadToolkit } from "./threadTools.ts";
+import { type PeerSendResult, ThreadToolkit } from "./threadTools.ts";
 import { requestService } from "./requestService.ts";
 
 /** Every tool the endpoint serves. */
@@ -146,6 +147,8 @@ const ROOM_TOOL_REACH = {
   thread_list: "project",
   thread_read: "project",
   thread_send: "changes",
+  thread_peer_send: "changes",
+  thread_peer_inbox: "own",
   thread_stop: "changes",
   // Files away threads the caller started, from the user's active list.
   thread_wrap: "changes",
@@ -297,6 +300,11 @@ const makeRoomListingResolver = Effect.gen(function* () {
     const upFront = new Set<string>();
     const deferred = new Set<string>();
     for (const tool of scope.roomTools) {
+      if (
+        (tool === "thread_peer_send" || tool === "thread_peer_inbox") &&
+        (isGeneralChat || (tool === "thread_peer_inbox" && scope.toolDirectory !== undefined))
+      )
+        continue;
       if (soloThread && (MULTI_AGENT_ROOM_TOOL_NAMES as ReadonlyArray<string>).includes(tool)) {
         continue;
       }
@@ -410,6 +418,7 @@ const RoomToolHandlersLive = RoomEndpointToolkit.toLayer(
     const git = yield* GitVcsDriver;
     const settings = yield* ServerSettingsService;
     const secretScrubber = yield* SecretScrubber;
+    const outsideLimits = yield* makeOutsideToolLimits;
     // Linked computers, when this server has them (docs/design/fleet.md).
     const linkClient = yield* Effect.serviceOption(ComputerLinkClient);
     const linkRepo = yield* Effect.serviceOption(ComputerLinkRepository);
@@ -784,6 +793,49 @@ const RoomToolHandlersLive = RoomEndpointToolkit.toLayer(
         ),
       thread_send: (input) =>
         changes("thread_send", input, (scope) => threadHandlers.thread_send(scope, input)),
+      thread_peer_send: (input) =>
+        Effect.flatMap(caller, (scope): Effect.Effect<PeerSendResult> => {
+          if (scope.toolDirectory === undefined) {
+            return changes("thread_peer_send", input, (sender) =>
+              threadHandlers.thread_peer_send(sender, input),
+            );
+          }
+          // OpenCode registers tools per directory. A second, session-addressed SDK
+          // event must confirm the native caller before a card or delivery can occur.
+          if (scope.outsideLimit !== undefined) {
+            return Effect.succeed({
+              outcome: "refused" as const,
+              detail: "Peer messaging is unavailable for this call.",
+            });
+          }
+          const receipt = stageOpenCodePeerSend(scope, input, (turnId) =>
+            Effect.gen(function* () {
+              if (!(yield* mcpSessionRegistry.isLive(scope.sessionKey, scope.generation))) {
+                return { outcome: "refused", detail: "The sending session has ended." };
+              }
+              const limited = yield* outsideLimits.forScope(scope);
+              if (limited !== null)
+                return { outcome: "refused", detail: outsideLimitDetail(limited) };
+              return yield* unlessWatched(input, () =>
+                threadHandlers.thread_peer_send(scope, input, turnId),
+              );
+            }),
+          );
+          return Effect.succeed(
+            receipt === undefined
+              ? {
+                  outcome: "refused" as const,
+                  detail: "This session cannot verify another message request right now.",
+                }
+              : {
+                  outcome: "awaiting_provider" as const,
+                  receipt,
+                  detail: "The host is verifying which session requested this send.",
+                },
+          );
+        }),
+      thread_peer_inbox: (input) =>
+        own("thread_peer_inbox", (scope) => threadHandlers.thread_peer_inbox(scope, input)),
       thread_stop: (input) =>
         changes("thread_stop", input, (scope) => threadHandlers.thread_stop(scope, input)),
       thread_wrap: (input) =>

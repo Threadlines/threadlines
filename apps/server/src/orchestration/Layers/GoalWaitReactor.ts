@@ -39,6 +39,8 @@ const WAIT_EVENT_PREFIXES = [
   "thread.child-deliveries-cancelled",
   "thread.remote-child-updated",
   "thread.settings-change-",
+  "thread.peer-message-proposed",
+  "thread.peer-message-resolved",
   "thread.secret-request-",
   "thread.agent-request",
   "thread.command-request",

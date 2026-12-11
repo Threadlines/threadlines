@@ -29,6 +29,9 @@ import * as Stream from "effect/Stream";
 import { describe, expect } from "vite-plus/test";
 
 import { ServerConfig } from "../../config.ts";
+import { mcpSessionRegistry } from "../../mcp/McpSessionRegistry.ts";
+import { stageOpenCodePeerSend } from "../../mcp/openCodePeerMessages.ts";
+import { openCodeRoomServerName, openCodeThreadToolKey } from "../opencode/OpenCodeRules.ts";
 import type { OpenCodeClient } from "../opencode/OpenCodeClient.ts";
 import { decodeOpenCodeFrame } from "../opencode/OpenCodeEvents.ts";
 import type {
@@ -261,6 +264,72 @@ const testLayer = ServerConfig.layerTest(process.cwd(), { prefix: "opencode-adap
 );
 
 describe("OpenCodeAdapter", () => {
+  it.live(
+    "confirms a staged peer send only from the active root using its own tool, exact arguments, and unused receipt",
+    () =>
+      Effect.gen(function* () {
+        const { adapter, send, next, drain, threadId, cwd } = yield* harness;
+        yield* adapter.startSession({ threadId, cwd, runtimeMode: "full-access", roomTools: true });
+        const [scope] = yield* mcpSessionRegistry.sharingDirectory(cwd);
+        if (!scope) throw new Error("Test runtime has no MCP scope");
+        const turn = yield* adapter.sendTurn({
+          threadId,
+          messageId: MessageId.make("peer"),
+          input: "send a notice",
+        });
+        yield* send("session.execution.started", { sessionID: ROOT });
+        yield* send("session.inbox.delivered", { sessionID: ROOT, inboxID: "msg_tl_peer" });
+        const input = { threadId: "destination", message: "Build passed.", mode: "quiet" as const };
+        const confirmed: string[] = [];
+        const receipt = stageOpenCodePeerSend(scope, input, (turnId) =>
+          Effect.sync(() => {
+            confirmed.push(turnId);
+            return { outcome: "asked_user", detail: "Approval requested." };
+          }),
+        );
+        expect(receipt).toBeTypeOf("string");
+        const content = [
+          { type: "text", text: JSON.stringify({ outcome: "awaiting_provider", receipt }) },
+        ];
+        const tool = `${openCodeRoomServerName(openCodeThreadToolKey(threadId))}_thread_peer_send`;
+        const call = (id: string, name: string, args: typeof input, sessionID = ROOT) =>
+          Effect.gen(function* () {
+            yield* send("session.tool.input.started", {
+              sessionID,
+              assistantMessageID: "assistant",
+              id,
+              name,
+            });
+            yield* send("session.tool.called", { sessionID, id, input: args });
+            yield* send("session.tool.success", { sessionID, id, content });
+            yield* drain;
+          });
+        yield* send("session.created", {
+          sessionID: "ses_child",
+          parentID: ROOT,
+          agent: "general",
+        });
+        yield* call("child-session", tool, input, "ses_child");
+        yield* call("wrong-server", "threadlines_r_deadbeef_thread_peer_send", input);
+        yield* call("wrong-args", tool, { ...input, message: "Different text." });
+        expect(confirmed).toEqual([]);
+        yield* send("session.tool.input.started", {
+          sessionID: ROOT,
+          assistantMessageID: "assistant",
+          id: "real-call",
+          name: tool,
+        });
+        yield* send("session.tool.called", { sessionID: ROOT, id: "real-call", input });
+        yield* send("session.tool.success", { sessionID: ROOT, id: "real-call", content });
+        const result = yield* next((e) => e.type === "item.completed" && e.itemId === "real-call");
+        expect(result.payload).toMatchObject({ status: "completed" });
+        expect(JSON.stringify(result.payload)).toContain("Approval requested.");
+        expect(JSON.stringify(result.payload)).not.toContain(receipt!);
+        expect(confirmed).toEqual([turn.turnId]);
+        yield* call("replay", tool, input);
+        expect(confirmed).toEqual([turn.turnId]);
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
   it.live("keeps a turn open while steered input waits for the next execution", () =>
     Effect.gen(function* () {
       const { adapter, calls, send, next, drain, threadId, cwd } = yield* harness;

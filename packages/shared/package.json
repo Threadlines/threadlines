@@ -507,6 +507,10 @@
       "types": "./src/settingsChangeState.ts",
       "import": "./src/settingsChangeState.ts"
     },
+    "./peerMessageState": {
+      "types": "./src/peerMessageState.ts",
+      "import": "./src/peerMessageState.ts"
+    },
     "./secretRequestState": {
       "types": "./src/secretRequestState.ts",
       "import": "./src/secretRequestState.ts"

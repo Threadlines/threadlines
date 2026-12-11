@@ -31,6 +31,7 @@ import {
   OrchestrationAgentRequestState,
   OrchestrationChildRequestState,
   OrchestrationSecretRequest,
+  PeerMessageState,
   OrchestrationSettingsChangeRequest,
   ThreadId,
   OrchestrationThreadMove,
@@ -66,6 +67,7 @@ const ProjectionThreadDbRow = ProjectionThread.mapFields(
     settingsRequests: Schema.optional(
       Schema.NullOr(Schema.fromJsonString(Schema.Array(OrchestrationSettingsChangeRequest))),
     ),
+    peerMessages: Schema.optional(Schema.NullOr(Schema.fromJsonString(PeerMessageState))),
     secretRequests: Schema.optional(
       Schema.NullOr(Schema.fromJsonString(Schema.Array(OrchestrationSecretRequest))),
     ),
@@ -137,6 +139,7 @@ const makeProjectionThreadRepository = Effect.gen(function* () {
           archived_with_parent_at,
           child_requests,
           settings_requests,
+          peer_messages,
           secret_requests,
           remote_origin_json,
           scheduled_run_json,
@@ -212,6 +215,7 @@ const makeProjectionThreadRepository = Effect.gen(function* () {
               ? JSON.stringify(row.settingsRequests)
               : null
           },
+          ${row.peerMessages ? JSON.stringify(row.peerMessages) : null},
           ${
             row.secretRequests && row.secretRequests.length > 0
               ? JSON.stringify(row.secretRequests)
@@ -283,6 +287,7 @@ const makeProjectionThreadRepository = Effect.gen(function* () {
           archived_with_parent_at = excluded.archived_with_parent_at,
           child_requests = excluded.child_requests,
           settings_requests = excluded.settings_requests,
+          peer_messages = excluded.peer_messages,
           secret_requests = excluded.secret_requests,
           remote_origin_json = excluded.remote_origin_json,
           scheduled_run_json = excluded.scheduled_run_json,
@@ -357,6 +362,7 @@ const makeProjectionThreadRepository = Effect.gen(function* () {
           archived_with_parent_at AS "archivedWithParentAt",
           child_requests AS "childRequests",
           settings_requests AS "settingsRequests",
+          peer_messages AS "peerMessages",
           secret_requests AS "secretRequests",
           remote_origin_json AS "remoteOrigin",
           scheduled_run_json AS "scheduledRun",
@@ -433,6 +439,7 @@ const makeProjectionThreadRepository = Effect.gen(function* () {
           archived_with_parent_at AS "archivedWithParentAt",
           child_requests AS "childRequests",
           settings_requests AS "settingsRequests",
+          peer_messages AS "peerMessages",
           secret_requests AS "secretRequests",
           remote_origin_json AS "remoteOrigin",
           scheduled_run_json AS "scheduledRun",

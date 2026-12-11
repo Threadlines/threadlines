@@ -28,6 +28,7 @@ import type { McpInvocationScope } from "./McpSessionRegistry.ts";
 import { makeRoomRequestRegistry } from "./roomRequests.ts";
 import { roomToolsFor, THREAD_TOOL_NAMES } from "./roomToolAccess.ts";
 import { linkThreadId } from "../links/linkIds.ts";
+import { QUIET_NOTE_WITHHELD } from "../orchestration/peerMessageDecisions.ts";
 import {
   makeThreadToolHandlers,
   type ThreadToolLinks,
@@ -323,6 +324,76 @@ const ofType = <T extends OrchestrationCommand["type"]>(
 const oneThread = { threads: [{ title: "Check the migration", prompt: "Is it safe?" }] };
 
 describe("thread tool access", () => {
+  it.effect(
+    "withholds an existing quiet inbox after its recipient becomes attached, gains an outside limit, or is read by another participant",
+    () =>
+      Effect.gen(function* () {
+        const note = {
+          requestId: "note",
+          senderThreadId: STRANGER,
+          targetThreadId: PARENT,
+          senderTitle: "Source",
+          message: "For the original recipient",
+          mode: "quiet" as const,
+          ceiling: { runtimeMode: "full-access" as const, interactionMode: "default" as const },
+          createdAt: AT,
+        };
+        const caller = makeThread({ peerMessages: { pending: [], receipts: [], inbox: [note] } });
+        const tools = yield* makeTools({ caller });
+        expect((yield* tools.handlers.thread_peer_inbox(mainCaller(), {})).notes).toEqual([
+          {
+            requestId: note.requestId,
+            senderThreadId: note.senderThreadId,
+            senderTitle: note.senderTitle,
+            message: note.message,
+            createdAt: note.createdAt,
+          },
+        ]);
+        for (const scope of [
+          { ...mainCaller(), participantId: ThreadParticipantId.make("guest") },
+          { ...mainCaller(), outsideLimit: { names: [], projectIds: null } },
+        ]) {
+          expect(yield* tools.handlers.thread_peer_inbox(scope, {})).toMatchObject({
+            outcome: "not_allowed",
+            notes: [],
+          });
+        }
+        tools.setCaller({ ...caller, attachedToParent: true, parentThreadId: STRANGER });
+        expect(yield* tools.handlers.thread_peer_inbox(mainCaller(), {})).toMatchObject({
+          outcome: "not_allowed",
+          notes: [],
+        });
+        tools.setCaller({ ...caller, participants: SOL_ROOM.participants });
+        expect(yield* tools.handlers.thread_peer_inbox(mainCaller(), {})).toMatchObject({
+          outcome: "not_allowed",
+          notes: [],
+        });
+        tools.setCaller({
+          ...caller,
+          outsideWork: [{ participantId: null, connections: [], since: AT, version: 1 }],
+        });
+        expect(yield* tools.handlers.thread_peer_inbox(mainCaller(), {})).toMatchObject({
+          outcome: "not_allowed",
+          notes: [],
+        });
+      }),
+  );
+  it.effect("requires a session-scoped connection for peer requests and inbox reads", () =>
+    Effect.gen(function* () {
+      const tools = yield* makeTools({});
+      const folderScope = { ...mainCaller(), toolDirectory: "/shared-checkout" };
+      expect(
+        (yield* tools.handlers.thread_peer_send(folderScope, {
+          threadId: STRANGER,
+          message: "FYI",
+        })).outcome,
+      ).toBe("not_allowed");
+      expect((yield* tools.handlers.thread_peer_inbox(folderScope, {})).outcome).toBe(
+        "not_allowed",
+      );
+      expect(tools.dispatched).toHaveLength(0);
+    }),
+  );
   it("never lists the thread tools for a side runtime", () => {
     for (const kind of ["ask", "review"] as const) {
       expect(roomToolsFor(kind).some((tool) => tool.startsWith("thread_"))).toBe(false);
@@ -632,18 +703,17 @@ describe("thread_send", () => {
 });
 
 describe("thread_send from the project's lead chat", () => {
-  it.effect("passes a message to a thread the user started, one-way", () =>
+  it.effect("requires provider attribution for a lead pass from a folder-scoped connection", () =>
     Effect.gen(function* () {
       const handMade = makeChild({ id: STRANGER, parentThreadId: null, attachedToParent: false });
       const tools = yield* makeTools({ others: [handMade], leadThreadId: PARENT });
-      const result = yield* tools.handlers.thread_send(mainCaller(), {
-        threadId: STRANGER,
-        message: "Fix the flaky test.",
-      });
-      expect(result).toMatchObject({ outcome: "sent", reportsBack: false, threadId: STRANGER });
-      const [passed] = ofType(tools.dispatched, "thread.lead.pass");
-      expect(passed).toMatchObject({ threadId: PARENT, targetThreadId: STRANGER });
-      expect(ofType(tools.dispatched, "thread.child.send")).toHaveLength(0);
+      const result = yield* tools.handlers.thread_send(
+        { ...mainCaller(), toolDirectory: "/shared-checkout" },
+        { threadId: STRANGER, message: "Fix the flaky test." },
+      );
+      expect(result.outcome).toBe("not_allowed");
+      expect(result.detail).toContain("thread_peer_send");
+      expect(tools.dispatched).toHaveLength(0);
     }),
   );
 
@@ -1744,5 +1814,81 @@ describe("thread_move", () => {
           ),
         ]).toEqual(["not_allowed", "not_allowed", "not_allowed", "not_allowed"]);
       }),
+  );
+});
+
+describe("thread_peer_inbox", () => {
+  it.effect("withholds a note sent with less access and marks what it read as delivered", () =>
+    Effect.gen(function* () {
+      const note = (requestId: string, runtimeMode: "auto-accept-edits" | "approval-required") => ({
+        requestId,
+        senderThreadId: STRANGER,
+        targetThreadId: PARENT,
+        senderTitle: "Source",
+        message: `From ${requestId}`,
+        mode: "quiet" as const,
+        ceiling: { runtimeMode, interactionMode: "default" as const },
+        createdAt: AT,
+      });
+      // The recipient runs with auto-accept-edits.
+      const caller = makeThread({
+        peerMessages: {
+          pending: [],
+          receipts: [],
+          inbox: [note("same", "auto-accept-edits"), note("narrower", "approval-required")],
+        },
+      });
+      const tools = yield* makeTools({ caller });
+      const read = yield* tools.handlers.thread_peer_inbox(mainCaller(), {});
+      expect(read.notes.map((entry) => entry.message)).toEqual(["From same", QUIET_NOTE_WITHHELD]);
+      expect(ofType(tools.dispatched, "thread.peer-message.deliver-notes")).toMatchObject([
+        { threadId: PARENT, through: 2 },
+      ]);
+    }),
+  );
+
+  it.effect("withholds a note with no recorded ceiling from an agent outside plan mode", () =>
+    Effect.gen(function* () {
+      const caller = makeThread({
+        peerMessages: {
+          pending: [],
+          receipts: [],
+          inbox: [
+            {
+              requestId: "older",
+              senderThreadId: STRANGER,
+              targetThreadId: PARENT,
+              senderTitle: "Source",
+              message: "From before ceilings",
+              mode: "quiet",
+              createdAt: AT,
+            },
+          ],
+        },
+      });
+      const tools = yield* makeTools({ caller });
+      const read = yield* tools.handlers.thread_peer_inbox(mainCaller(), {});
+      expect(read.notes.map((entry) => entry.message)).toEqual([QUIET_NOTE_WITHHELD]);
+    }),
+  );
+
+  it.effect("doesn't mark notes before a cursor as read when they were never delivered", () =>
+    Effect.gen(function* () {
+      const inbox = ["one", "two", "three"].map((requestId) => ({
+        requestId,
+        senderThreadId: STRANGER,
+        targetThreadId: PARENT,
+        senderTitle: "Source",
+        message: requestId,
+        mode: "quiet" as const,
+        ceiling: { runtimeMode: "auto-accept-edits" as const, interactionMode: "default" as const },
+        createdAt: AT,
+      }));
+      const caller = makeThread({ peerMessages: { pending: [], receipts: [], inbox } });
+      const tools = yield* makeTools({ caller });
+      const read = yield* tools.handlers.thread_peer_inbox(mainCaller(), { after: "two" });
+      expect(read.notes.map((entry) => entry.message)).toEqual(["three"]);
+      expect(ofType(tools.dispatched, "thread.peer-message.deliver-notes")).toHaveLength(0);
+    }),
   );
 });

@@ -31,6 +31,7 @@ const threadCache = new WeakMap<
     childRequests: Thread["childRequests"];
     settingsRequests: Thread["settingsRequests"];
     secretRequests: Thread["secretRequests"];
+    peerMessages: Thread["peerMessages"];
     pages: Thread["pages"];
     workflowRuns: Thread["workflowRuns"];
     subagents: Thread["subagents"];
@@ -131,6 +132,7 @@ export function getThreadFromEnvironmentState(
   const settingsRequests = state.settingsRequestsByThreadId?.[threadId];
   // And the shell's pendingSecretRequest.
   const secretRequests = state.secretRequestsByThreadId?.[threadId];
+  const peerMessages = state.peerMessagesByThreadId?.[threadId];
   const pages = state.pagesByThreadId?.[threadId];
   const workflowRuns = state.workflowRunsByThreadId?.[threadId];
   const subagents = state.subagentsByThreadId?.[threadId];
@@ -150,6 +152,7 @@ export function getThreadFromEnvironmentState(
     cached.childRequests === childRequests &&
     cached.settingsRequests === settingsRequests &&
     cached.secretRequests === secretRequests &&
+    cached.peerMessages === peerMessages &&
     cached.pages === pages &&
     cached.workflowRuns === workflowRuns &&
     cached.subagents === subagents &&
@@ -172,6 +175,7 @@ export function getThreadFromEnvironmentState(
     ...(childRequests !== undefined ? { childRequests } : {}),
     ...(settingsRequests !== undefined ? { settingsRequests } : {}),
     ...(secretRequests !== undefined ? { secretRequests } : {}),
+    ...(peerMessages !== undefined ? { peerMessages } : {}),
     ...(pages !== undefined ? { pages } : {}),
     ...(workflowRuns !== undefined ? { workflowRuns } : {}),
     ...(subagents !== undefined ? { subagents } : {}),
@@ -190,6 +194,7 @@ export function getThreadFromEnvironmentState(
     childRequests,
     settingsRequests,
     secretRequests,
+    peerMessages,
     pages,
     workflowRuns,
     subagents,

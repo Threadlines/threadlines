@@ -22,6 +22,7 @@ import {
   type OrchestrationCommand,
   type OrchestrationEvent,
   ORCHESTRATION_WS_METHODS,
+  PEER_MESSAGE_UNTRUSTED_CLIENT_DETAIL,
   ProjectId,
   DESKTOP_LAUNCH_ID_HEADER,
   ProviderDriverKind,
@@ -3844,6 +3845,65 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       assert.equal(response.status, 400);
       assert.include(body.error, "needs the app's connection");
     }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  );
+
+  it.effect(
+    "accepts peer decisions from the desktop and refuses raw HTTP and local browser approvals",
+    () =>
+      Effect.gen(function* () {
+        const commands: string[] = [];
+        yield* buildAppUnderTest({
+          layers: {
+            orchestrationEngine: {
+              dispatch: (command) =>
+                Effect.sync(() => {
+                  commands.push(command.type);
+                  return { sequence: commands.length };
+                }),
+            },
+          },
+        });
+        const decision = {
+          type: "thread.peer-message.respond" as const,
+          requestId: "test-request",
+          decision: "allowOnce" as const,
+          commandId: CommandId.make("test-answer"),
+          threadId: ThreadId.make("sender"),
+          createdAt: "2026-01-01T00:00:00.000Z",
+        };
+        const ownerCookie = yield* getAuthenticatedSessionCookieHeader();
+        const raw = yield* HttpClient.post("/api/orchestration/dispatch", {
+          headers: { cookie: ownerCookie, "content-type": "application/json" },
+          body: HttpBody.text(JSON.stringify(decision), "application/json"),
+        });
+        assert.equal(raw.status, 403);
+        const pairing = yield* HttpClient.post("/api/auth/pairing-token", {
+          headers: { cookie: ownerCookie },
+        });
+        const { credential } = (yield* pairing.json) as { credential: string };
+        const send = (url: string) =>
+          Effect.scoped(
+            withWsRpcClient(url, (client) =>
+              client[ORCHESTRATION_WS_METHODS.dispatchCommand](decision),
+            ),
+          );
+        const localBrowser = yield* getWsServerUrl("/ws", { credential });
+        const rejected = yield* Effect.result(send(localBrowser));
+        assertTrue(rejected._tag === "Failure");
+        assert.include(rejected.failure.message, PEER_MESSAGE_UNTRUSTED_CLIENT_DETAIL);
+        // Deny clears a request from anywhere.
+        yield* Effect.scoped(
+          withWsRpcClient(localBrowser, (client) =>
+            client[ORCHESTRATION_WS_METHODS.dispatchCommand]({
+              ...decision,
+              decision: "deny",
+              commandId: CommandId.make("test-deny"),
+            }),
+          ),
+        );
+        yield* send(yield* getWsServerUrl("/ws"));
+        assert.deepEqual(commands, [decision.type, decision.type]);
+      }).pipe(Effect.provide(NodeHttpServer.layerTest)),
   );
 
   it.effect("routes websocket rpc projects.writeFile errors", () =>

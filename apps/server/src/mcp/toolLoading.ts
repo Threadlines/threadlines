@@ -79,6 +79,8 @@ export function buildOnDemandToolInstructions(input: {
   const threads = named([
     "thread_start",
     "thread_send",
+    "thread_peer_send",
+    "thread_peer_inbox",
     "thread_read",
     "thread_list",
     "thread_stop",
@@ -101,7 +103,7 @@ export function buildOnDemandToolInstructions(input: {
       : []),
     ...(threads.length > 0
       ? [
-          `- Other threads, to work in parallel: start them, then message, read, list, stop and wrap them up (${threads}).`,
+          `- Work with other threads: start and manage child threads, request a message to an independent thread, or read quiet messages addressed to you (${threads}).`,
         ]
       : []),
     ...(agents.length > 0

@@ -157,6 +157,7 @@ import Migration0129 from "./Migrations/129_PullRequestViewedFiles.ts";
 import Migration0130 from "./Migrations/130_IssuesSeenWatermarks.ts";
 import Migration0131 from "./Migrations/131_StorageMaintenanceCursors.ts";
 import Migration0132 from "./Migrations/132_ProjectionTurnsProviderInitiated.ts";
+import Migration0133 from "./Migrations/133_ProjectionThreadPeerMessages.ts";
 
 /**
  * Migration loader with all migrations defined inline.
@@ -301,6 +302,7 @@ export const migrationEntries = [
   [130, "IssuesSeenWatermarks", Migration0130],
   [131, "StorageMaintenanceCursors", Migration0131],
   [132, "ProjectionTurnsProviderInitiated", Migration0132],
+  [133, "ProjectionThreadPeerMessages", Migration0133],
 ] as const;
 
 /** Highest id in the full registry, so the "n of total" count is the real total. */

@@ -53,6 +53,7 @@ import {
   OrchestrationAgentRequestState,
   OrchestrationChildRequestState,
   OrchestrationSecretRequest,
+  PeerMessageState,
   OrchestrationSettingsChangeRequest,
   OrchestrationAwaitedBackgroundTask,
   OrchestrationSessionStartup,
@@ -328,6 +329,7 @@ const ProjectionThreadDbRowSchema = ProjectionThread.mapFields(
     settingsRequests: Schema.optional(
       Schema.NullOr(Schema.fromJsonString(Schema.Array(OrchestrationSettingsChangeRequest))),
     ),
+    peerMessages: Schema.optional(Schema.NullOr(Schema.fromJsonString(PeerMessageState))),
     secretRequests: Schema.optional(
       Schema.NullOr(Schema.fromJsonString(Schema.Array(OrchestrationSecretRequest))),
     ),
@@ -345,6 +347,9 @@ const ProjectionThreadDbRowSchema = ProjectionThread.mapFields(
     moveRestoreOwed: Schema.optional(Schema.NullOr(Schema.fromJsonString(ThreadMoveRestore))),
     adoptedFromLink: Schema.optional(Schema.NullOr(Schema.fromJsonString(ThreadAdoptedFromLink))),
   }),
+);
+const ProjectionThreadShellDbRowSchema = ProjectionThreadDbRowSchema.mapFields(
+  Struct.assign({ pendingPeerMessage: Schema.Number }),
 );
 const ProjectionThreadActivityDbRowSchema = ProjectionThreadActivity.mapFields(
   Struct.assign({
@@ -623,7 +628,7 @@ function mapSessionRow(
 
 /** A thread row as the sidebar shows it, with its newest turn, session and diff rollup. */
 function mapThreadShellRow(
-  row: Schema.Schema.Type<typeof ProjectionThreadDbRowSchema>,
+  row: Schema.Schema.Type<typeof ProjectionThreadShellDbRowSchema>,
   related: {
     readonly latestTurn: OrchestrationLatestTurn | null;
     readonly session: OrchestrationSession | null;
@@ -666,11 +671,13 @@ function mapThreadShellRow(
     latestUserMessageAt: row.latestUserMessageAt,
     ...shellLineageFields(row),
     pendingSettingsChange: hasPendingSettingsChange(row.settingsRequests ?? []),
+    ...(row.pendingPeerMessage > 0 ? { pendingPeerMessage: true } : {}),
     pendingSecretRequest: hasPendingSecretRequest(row.secretRequests ?? []),
     hasPendingApprovals:
       row.pendingApprovalCount > 0 ||
       hasPendingChildApproval(row.childRequests ?? EMPTY_CHILD_REQUEST_STATE) ||
       hasPendingSettingsChange(row.settingsRequests ?? []) ||
+      row.pendingPeerMessage > 0 ||
       hasPendingSecretRequest(row.secretRequests ?? []),
     hasPendingUserInput: row.pendingUserInputCount > 0 || hasAwaitingInvite(row.agentRequests),
     hasBlockingUserInput: row.blockingUserInputCount > 0,
@@ -1021,6 +1028,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           archived_with_parent_at AS "archivedWithParentAt",
           child_requests AS "childRequests",
           settings_requests AS "settingsRequests",
+          peer_messages AS "peerMessages",
           secret_requests AS "secretRequests",
           remote_origin_json AS "remoteOrigin",
           scheduled_run_json AS "scheduledRun",
@@ -1050,9 +1058,14 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
       `,
   });
 
+  // Shell queries need the approval badge, not the sender's receipts or recipient's inbox.
+  const pendingPeerMessageColumn = sql.literal(
+    `coalesce(json_array_length(peer_messages, '$.pending'), 0) > 0 AS "pendingPeerMessage"`,
+  );
+
   const listActiveThreadRows = SqlSchema.findAll({
     Request: Schema.Void,
-    Result: ProjectionThreadDbRowSchema,
+    Result: ProjectionThreadShellDbRowSchema,
     execute: () =>
       sql`
         SELECT
@@ -1097,6 +1110,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           archived_with_parent_at AS "archivedWithParentAt",
           child_requests AS "childRequests",
           settings_requests AS "settingsRequests",
+          ${pendingPeerMessageColumn},
           secret_requests AS "secretRequests",
           remote_origin_json AS "remoteOrigin",
           scheduled_run_json AS "scheduledRun",
@@ -1130,7 +1144,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
 
   const listArchivedThreadRows = SqlSchema.findAll({
     Request: Schema.Void,
-    Result: ProjectionThreadDbRowSchema,
+    Result: ProjectionThreadShellDbRowSchema,
     execute: () =>
       sql`
         SELECT
@@ -1175,6 +1189,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           archived_with_parent_at AS "archivedWithParentAt",
           child_requests AS "childRequests",
           settings_requests AS "settingsRequests",
+          ${pendingPeerMessageColumn},
           secret_requests AS "secretRequests",
           remote_origin_json AS "remoteOrigin",
           scheduled_run_json AS "scheduledRun",
@@ -2081,6 +2096,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           archived_with_parent_at AS "archivedWithParentAt",
           child_requests AS "childRequests",
           settings_requests AS "settingsRequests",
+          peer_messages AS "peerMessages",
           secret_requests AS "secretRequests",
           remote_origin_json AS "remoteOrigin",
           scheduled_run_json AS "scheduledRun",
@@ -3043,6 +3059,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
                 commandRequests: commandRequestsByThread.get(row.threadId) ?? [],
                 commandRuns: commandRunsByThread.get(row.threadId) ?? [],
                 settingsRequests: row.settingsRequests ?? [],
+                ...(row.peerMessages ? { peerMessages: row.peerMessages } : {}),
                 secretRequests: row.secretRequests ?? [],
                 activities: dropStaleContextWindowActivities(
                   retainThreadActivities(
@@ -3369,6 +3386,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
                   commandRequests: commandRequestsByThread.get(row.threadId) ?? [],
                   commandRuns: commandRunsByThread.get(row.threadId) ?? [],
                   settingsRequests: row.settingsRequests ?? [],
+                  ...(row.peerMessages ? { peerMessages: row.peerMessages } : {}),
                   secretRequests: row.secretRequests ?? [],
                   activities: [],
                   workflowRuns: workflowRunsByThread.get(row.threadId) ?? [],
@@ -3895,7 +3913,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
     );
 
   // The thread row's columns, as every thread query here reads them.
-  const threadRowColumns = sql.literal(`
+  const threadShellRowColumns = sql`
     thread_id AS "threadId",
     project_id AS "projectId",
     title,
@@ -3937,6 +3955,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
     archived_with_parent_at AS "archivedWithParentAt",
     child_requests AS "childRequests",
     settings_requests AS "settingsRequests",
+    ${pendingPeerMessageColumn},
     secret_requests AS "secretRequests",
     remote_origin_json AS "remoteOrigin",
     scheduled_run_json AS "scheduledRun",
@@ -3961,7 +3980,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
     blocking_user_input_count AS "blockingUserInputCount",
     has_actionable_proposed_plan AS "hasActionableProposedPlan",
     deleted_at AS "deletedAt"
-  `);
+  `;
 
   const listThreadShells: ProjectionSnapshotQueryShape["listThreadShells"] = (input) =>
     Effect.gen(function* () {
@@ -3973,9 +3992,9 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
       }
       const threadRows = yield* SqlSchema.findAll({
         Request: Schema.Void,
-        Result: ProjectionThreadDbRowSchema,
+        Result: ProjectionThreadShellDbRowSchema,
         execute: () => sql`
-          SELECT ${threadRowColumns}
+          SELECT ${threadShellRowColumns}
           FROM projection_threads
           WHERE ${sql.and([
             sql`deleted_at IS NULL`,
@@ -4134,10 +4153,19 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
       `,
   });
 
+  const getActiveThreadShellRowById = SqlSchema.findOneOption({
+    Request: ThreadIdLookupInput,
+    Result: ProjectionThreadShellDbRowSchema,
+    execute: ({ threadId }) => sql`
+      SELECT ${threadShellRowColumns} FROM projection_threads
+      WHERE thread_id = ${threadId} AND deleted_at IS NULL AND archived_at IS NULL
+    `,
+  });
+
   const getThreadShellById: ProjectionSnapshotQueryShape["getThreadShellById"] = (threadId) =>
     Effect.gen(function* () {
       const [threadRow, latestTurnRow, sessionRow, diffStatRow] = yield* Effect.all([
-        getActiveThreadRowById({ threadId }).pipe(
+        getActiveThreadShellRowById({ threadId }).pipe(
           Effect.mapError(
             toPersistenceSqlOrDecodeError(
               "ProjectionSnapshotQuery.getThreadShellById:getThread:query",
@@ -4489,6 +4517,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           .slice(-MAX_THREAD_COMMAND_REQUESTS),
         commandRuns: commandRunRows.map((row) => row.json).slice(-MAX_THREAD_COMMAND_RUNS),
         settingsRequests: threadRow.value.settingsRequests ?? [],
+        ...(threadRow.value.peerMessages ? { peerMessages: threadRow.value.peerMessages } : {}),
         secretRequests: threadRow.value.secretRequests ?? [],
         // The whole window, superseded context-window readings included: it is
         // what the live feed holds, and the chat tells that older turns' steps

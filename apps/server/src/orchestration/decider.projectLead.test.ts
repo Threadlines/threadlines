@@ -5,6 +5,8 @@ import {
   DEFAULT_PROVIDER_INTERACTION_MODE,
   LEAD_PASS_NOT_RUN_ACTIVITY_KIND,
   MessageId,
+  PEER_MESSAGE_CHAR_LIMIT,
+  PEER_WAKE_MESSAGE_CHAR_LIMIT,
   type OrchestrationSession,
   EMPTY_AGENT_REQUEST_STATE,
   EMPTY_CHILD_REQUEST_STATE,
@@ -26,6 +28,7 @@ import { describe, expect, it } from "vite-plus/test";
 import { isProjectLeadThread } from "./commandInvariants.ts";
 import { decideOrchestrationCommand } from "./decider.ts";
 import { projectEvent } from "./projector.ts";
+import { peerSenderSession } from "./peerMessageDecisions.ts";
 import { threadMoveRefusals } from "./threadMoveDecisions.ts";
 
 const now = "2026-11-16T10:00:00.000Z";
@@ -684,3 +687,280 @@ const threadIn = (current: OrchestrationReadModel, id: ThreadId) => {
   if (found === undefined) throw new Error(`no thread ${id}`);
   return found;
 };
+
+describe("approved messages between independent sessions", () => {
+  const SOURCE = ThreadId.make("independent-sender");
+  const TURN = TurnId.make("peer-turn");
+  const sourceSession = session(SOURCE, { activeTurnId: TURN, providerThreadId: "native-one" });
+  const initial = () => readModel([thread(SOURCE, { session: sourceSession }), thread(OTHER)]);
+  function request(
+    overrides: Partial<Extract<OrchestrationCommand, { type: "thread.peer-message.request" }>> = {},
+  ) {
+    return {
+      type: "thread.peer-message.request",
+      commandId: CommandId.make("peer-request"),
+      threadId: SOURCE,
+      targetThreadId: OTHER,
+      turnId: TURN,
+      participantId: null,
+      runtimeAgentId: "host-runtime",
+      expectedSessionKey: peerSenderSession(threadIn(initial(), SOURCE), "host-runtime").key,
+      requestId: "peer-request-1",
+      message: "Build passed.",
+      mode: "wake",
+      createdAt: now,
+      ...overrides,
+    } satisfies OrchestrationCommand;
+  }
+  function respond(decision: "allowOnce" | "allowSession" | "deny", requestId = "peer-request-1") {
+    return {
+      type: "thread.peer-message.respond",
+      commandId: CommandId.make("peer-response"),
+      threadId: SOURCE,
+      requestId,
+      decision,
+      createdAt: now,
+    } satisfies OrchestrationCommand;
+  }
+  function change(
+    current: OrchestrationReadModel,
+    id: ThreadId,
+    patch: Partial<OrchestrationThread>,
+  ) {
+    return {
+      ...current,
+      threads: current.threads.map((item) => (item.id === id ? { ...item, ...patch } : item)),
+    };
+  }
+
+  it("holds the exact message for a decision and makes duplicate requests and clicks idempotent", async () => {
+    const pending = await run(initial(), request());
+    expect(pending.events.map((e) => e.type)).toEqual(["thread.peer-message-proposed"]);
+    expect(threadIn(pending.model, OTHER).messages).toHaveLength(0);
+    expect(
+      await refusal(pending.model, {
+        type: "thread.checkpoint.revert",
+        commandId: CommandId.make("rewind-pending"),
+        threadId: SOURCE,
+        turnCount: 0,
+        createdAt: now,
+      }),
+    ).toContain("pending peer message");
+    expect((await run(pending.model, request())).events).toEqual([]);
+    expect(
+      (await run(pending.model, request({ runtimeAgentId: "reconnected-native" }))).events,
+    ).toEqual([]);
+    expect(await refusal(pending.model, request({ mode: "quiet" }))).toContain("different message");
+    const allowed = await run(pending.model, respond("allowOnce"));
+    const target = threadIn(allowed.model, OTHER);
+    expect(target.queuedFollowUps).toHaveLength(1);
+    expect(target.queuedFollowUps![0]?.fromThread).toMatchObject({ peer: true, threadId: SOURCE });
+    // A second click, from this window or another, is refused plainly; the card stays quiet.
+    expect(await refusal(allowed.model, respond("allowOnce"))).toContain("already decided");
+    expect(await refusal(allowed.model, respond("deny"))).toContain("already decided");
+    expect(await refusal(allowed.model, request({ message: "Something else." }))).toContain(
+      "different message",
+    );
+    const next = await run(allowed.model, request({ requestId: "new", mode: "quiet" }));
+    expect(next.events.map((e) => e.type)).toEqual(["thread.peer-message-proposed"]);
+    const ran = await run(allowed.model, sendQueued(target.queuedFollowUps![0]!.messageId));
+    expect(ran.events.some((e) => e.type === "thread.turn-start-requested")).toBe(true);
+    expect(threadIn(ran.model, OTHER).childRequests.passCeiling).toBeDefined();
+  });
+
+  it("asks again once the sender has more access than when the session was approved", async () => {
+    const granted = (await run((await run(initial(), request())).model, respond("allowSession")))
+      .model;
+    const nextTurn = TurnId.make("wider-turn");
+    // The user raises both chats to full access; the sending session stays the same.
+    const wider = change(
+      change(granted, SOURCE, {
+        runtimeMode: "full-access",
+        session: { ...sourceSession, activeTurnId: nextTurn, runtimeMode: "full-access" },
+      }),
+      OTHER,
+      { runtimeMode: "full-access" },
+    );
+    const later = request({ turnId: nextTurn, requestId: "after-widening" });
+    expect((await run(wider, later)).events.map((e) => e.type)).toEqual([
+      "thread.peer-message-proposed",
+    ]);
+    // At the approved access, the session approval still applies.
+    const same = change(granted, SOURCE, {
+      session: { ...sourceSession, activeTurnId: nextTurn },
+    });
+    expect((await run(same, later)).events.map((e) => e.type)).toContain(
+      "thread.peer-message-resolved",
+    );
+  });
+
+  it("keeps an approved wake queued when the sender is stopped before it runs", async () => {
+    const allowed = (await run((await run(initial(), request())).model, respond("allowOnce")))
+      .model;
+    const queuedId = threadIn(allowed, OTHER).queuedFollowUps![0]!.messageId;
+    const stopped = change(allowed, SOURCE, {
+      latestTurn: {
+        turnId: TURN,
+        state: "interrupted",
+        requestedAt: now,
+        startedAt: now,
+        completedAt: now,
+        assistantMessageId: null,
+      },
+    });
+    const ran = await run(stopped, sendQueued(queuedId));
+    expect(ran.events.some((e) => e.type === "thread.turn-start-requested")).toBe(true);
+  });
+
+  it("denies once, remembers a quiet send only for the same provider session, and never wakes for quiet delivery", async () => {
+    const pending = (await run(initial(), request({ mode: "quiet" }))).model;
+    const denied = await run(pending, respond("deny"));
+    expect(threadIn(denied.model, OTHER).peerMessages?.inbox ?? []).toEqual([]);
+    expect((await run(denied.model, request({ mode: "quiet" }))).events).toEqual([]);
+    const granted = await run(pending, respond("allowSession"));
+    expect(granted.events.map((e) => e.type)).toEqual([
+      "thread.peer-message-received",
+      "thread.peer-message-resolved",
+    ]);
+    expect(threadIn(granted.model, OTHER).peerMessages?.inbox).toMatchObject([
+      { message: "Build passed." },
+    ]);
+    const nextTurn = TurnId.make("peer-next-turn");
+    const next = change(granted.model, SOURCE, {
+      session: { ...sourceSession, activeTurnId: nextTurn },
+    });
+    const message = request({
+      turnId: nextTurn,
+      runtimeAgentId: "resumed-runtime",
+      requestId: "next",
+      mode: "quiet",
+    });
+    const delivered = await run(next, message);
+    expect(threadIn(delivered.model, OTHER).peerMessages?.inbox).toHaveLength(2);
+    expect(threadIn(delivered.model, OTHER).session).toBeNull();
+    expect(threadIn(delivered.model, OTHER).messages).toHaveLength(0);
+    for (const sessionChange of [
+      { providerThreadId: "another-native-id" },
+      { providerInstanceId: ProviderInstanceId.make("another-account") },
+    ]) {
+      const fresh = change(next, SOURCE, {
+        session: { ...sourceSession, activeTurnId: nextTurn, ...sessionChange },
+      });
+      expect(await refusal(fresh, message)).toContain("session changed");
+      const expectedSessionKey = peerSenderSession(
+        threadIn(fresh, SOURCE),
+        message.runtimeAgentId,
+      ).key;
+      expect(
+        (await run(fresh, { ...message, expectedSessionKey })).events.map((e) => e.type),
+      ).toEqual(["thread.peer-message-proposed"]);
+    }
+    const second = ThreadId.make("second-sender");
+    const other = {
+      ...next,
+      threads: [
+        ...next.threads,
+        thread(second, { session: { ...sourceSession, threadId: second, activeTurnId: nextTurn } }),
+      ],
+    };
+    const secondKey = peerSenderSession(threadIn(other, second), message.runtimeAgentId).key;
+    expect(
+      (
+        await run(other, { ...message, threadId: second, expectedSessionKey: secondKey })
+      ).events.map((e) => e.type),
+    ).toEqual(["thread.peer-message-proposed"]);
+  });
+
+  it.each([null, SOURCE])(
+    "binds Always Allow to the host runtime when the provider supplies only %s",
+    async (providerThreadId) => {
+      const source = { ...sourceSession, providerThreadId };
+      const start = change(initial(), SOURCE, { session: source });
+      const expectedSessionKey = peerSenderSession(threadIn(start, SOURCE), "host-runtime").key;
+      const pending = (await run(start, request({ expectedSessionKey }))).model;
+      const granted = (await run(pending, respond("allowSession"))).model;
+      const nextTurn = TurnId.make("next-host-turn");
+      const next = change(granted, SOURCE, { session: { ...source, activeTurnId: nextTurn } });
+      const later = request({
+        requestId: "fallback-next",
+        turnId: nextTurn,
+        mode: "quiet",
+        expectedSessionKey,
+      });
+      expect((await run(next, later)).events[0]?.type).toBe("thread.peer-message-received");
+      expect(
+        (
+          await run(next, {
+            ...later,
+            runtimeAgentId: "replacement-runtime",
+            expectedSessionKey: peerSenderSession(threadIn(next, SOURCE), "replacement-runtime")
+              .key,
+          })
+        ).events[0]?.type,
+      ).toBe("thread.peer-message-proposed");
+      expect(
+        await refusal(
+          change(pending, SOURCE, { session: { ...source, activeTurnId: nextTurn } }),
+          respond("allowSession"),
+        ),
+      ).toContain("session changed");
+    },
+  );
+
+  it("rechecks eligibility at the approval click and again when a queued wake could start", async () => {
+    // A wake message takes as much as any message to a thread; a quiet note less.
+    const longest = "a".repeat(PEER_WAKE_MESSAGE_CHAR_LIMIT);
+    expect((await run(initial(), request({ message: longest }))).events[0]?.type).toBe(
+      "thread.peer-message-proposed",
+    );
+    expect(await refusal(initial(), request({ message: longest + "a" }))).toContain("too long");
+    const longestQuiet = "a".repeat(PEER_MESSAGE_CHAR_LIMIT);
+    expect(
+      (await run(initial(), request({ message: longestQuiet, mode: "quiet" }))).events[0]?.type,
+    ).toBe("thread.peer-message-proposed");
+    expect(
+      await refusal(initial(), request({ message: longestQuiet + "a", mode: "quiet" })),
+    ).toContain("too long");
+    const pending = (await run(initial(), request())).model;
+    const higher = change(pending, OTHER, { runtimeMode: "full-access" });
+    expect(await refusal(higher, respond("allowOnce"))).toContain("more access");
+    const bothHigher = change(higher, SOURCE, {
+      runtimeMode: "full-access",
+      session: { ...sourceSession, runtimeMode: "full-access" },
+    });
+    expect(await refusal(bothHigher, respond("allowOnce"))).toContain("requested approval");
+    expect(
+      await refusal(change(pending, OTHER, { archivedAt: now }), respond("allowOnce")),
+    ).toContain("cannot accept");
+    expect(
+      await refusal(
+        change(pending, SOURCE, {
+          session: { ...sourceSession, providerThreadId: "different-session" },
+        }),
+        respond("allowOnce"),
+      ),
+    ).toContain("session changed");
+    const queued = (await run(pending, respond("allowOnce"))).model;
+    const wake = threadIn(queued, OTHER).queuedFollowUps![0]!;
+    const widened = await run(
+      change(queued, OTHER, { runtimeMode: "full-access" }),
+      sendQueued(wake.messageId),
+    );
+    expect(widened.events.some((e) => e.type === "thread.turn-start-requested")).toBe(false);
+    expect(
+      threadIn(widened.model, OTHER).messages.find((m) => m.id === wake.messageId)?.notSent,
+    ).toBe(true);
+    expect(await refusal(initial(), request({ threadId: OTHER }))).toContain(
+      "active sending agent",
+    );
+    expect(await refusal(initial(), request({ targetThreadId: SOURCE }))).toContain(
+      "another thread",
+    );
+    expect(
+      await refusal(
+        change(initial(), OTHER, { projectId: ProjectId.make("different-project") }),
+        request(),
+      ),
+    ).toContain("destination in this project");
+  });
+});

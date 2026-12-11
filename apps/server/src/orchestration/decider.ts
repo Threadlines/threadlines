@@ -196,6 +196,7 @@ import {
   decideSettingsChangeRequest,
   decideSettingsChangeSettle,
 } from "./settingsChangeDecisions.ts";
+import { decidePeerMessageCommand, queuedPeerEligible } from "./peerMessageDecisions.ts";
 import {
   SECRET_REQUEST_CANCELLED,
   type SecretRequestDecision,
@@ -4658,6 +4659,8 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           // persisted transcript message id stable while giving every retry
           // attempt a fresh provider command identity.
           providerMessageId: MessageId.make(crypto.randomUUID()),
+          // A retry of approved peer text still identifies the sending agent at the provider.
+          ...(lastUserMessage.fromThread?.peer ? { fromThread: lastUserMessage.fromThread } : {}),
           ...(retryParticipantId !== null ? { participantId: retryParticipantId } : {}),
           runtimeMode: targetThread.runtimeMode,
           interactionMode: targetThread.interactionMode,
@@ -4813,6 +4816,17 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           createdAt: command.createdAt,
         },
       };
+      if (queued.fromThread?.peer === true) {
+        if (command.steerIntoTurnId !== undefined || command.steeredTurnId !== undefined) {
+          return yield* new OrchestrationCommandInvariantError({
+            commandType: command.type,
+            detail: "A peer message waits for its own turn.",
+          });
+        }
+        if (!queuedPeerEligible(readModel, targetThread.id, queued.fromThread.threadId)) {
+          return [{ ...unqueuedEvent, payload: { ...unqueuedEvent.payload, reason: "cancelled" } }];
+        }
+      }
       // An outside agent's message goes only under its connection's grant as
       // the server read it just now, and only where that would let it send
       // now; otherwise it is taken back, so the queue moves on. It runs with
@@ -5661,6 +5675,12 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         command,
         threadId: command.threadId,
       });
+      if (thread.peerMessages?.pending.length) {
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: "Answer the pending peer message before reverting this thread.",
+        });
+      }
       // Rewinding one agent's conversation cannot take back what the other
       // agents in a room have already read, so rooms have no revert.
       if (isRoomThread(thread)) {
@@ -6970,6 +6990,30 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         },
       };
     }
+
+    case "thread.peer-message.deliver-notes": {
+      const thread = yield* requireThread({ readModel, command, threadId: command.threadId });
+      const state = thread.peerMessages;
+      if (command.through <= (state?.deliveredCount ?? 0)) return [];
+      if (command.through > (state?.inbox.length ?? 0)) {
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: "The quiet message cursor is past the end of the inbox.",
+        });
+      }
+      return {
+        ...childEventBase(command, command.createdAt)(thread.id),
+        type: "thread.peer-message-notes-delivered",
+        payload: { threadId: thread.id, through: command.through },
+      };
+    }
+
+    case "thread.peer-message.request":
+    case "thread.peer-message.respond":
+      return yield* planChildThreadDecision(
+        command.type,
+        decidePeerMessageCommand(readModel, command, childEventBase(command, command.createdAt)),
+      );
 
     // Agents' settings changes (settingsChangeDecisions.ts).
     case "thread.settings-change.request":

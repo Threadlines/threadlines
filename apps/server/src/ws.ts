@@ -28,6 +28,7 @@ import {
   type GitManagerServiceError,
   OrchestrationDispatchCommandError,
   OrchestrationEstimateThreadStorageError,
+  PEER_MESSAGE_UNTRUSTED_CLIENT_DETAIL,
   type OrchestrationEvent,
   type OrchestrationShellStreamEvent,
   type ServerConfigStreamEvent,
@@ -349,6 +350,10 @@ export function isThreadDetailEvent(event: OrchestrationEvent): event is Extract
       | "thread.settings-change-settled"
       | "thread.settings-change-device-reported"
       | "thread.settings-change-notes-delivered"
+      | "thread.peer-message-proposed"
+      | "thread.peer-message-resolved"
+      | "thread.peer-message-received"
+      | "thread.peer-message-notes-delivered"
       | "thread.secret-request-created"
       | "thread.secret-request-claimed"
       | "thread.secret-request-settled"
@@ -397,6 +402,10 @@ export function isThreadDetailEvent(event: OrchestrationEvent): event is Extract
     event.type === "thread.settings-change-settled" ||
     event.type === "thread.settings-change-device-reported" ||
     event.type === "thread.settings-change-notes-delivered" ||
+    event.type === "thread.peer-message-proposed" ||
+    event.type === "thread.peer-message-resolved" ||
+    event.type === "thread.peer-message-received" ||
+    event.type === "thread.peer-message-notes-delivered" ||
     // Keys agents asked for: the card and the saved rows (its shell only
     // carries pendingSecretRequest).
     event.type === "thread.secret-request-created" ||
@@ -2145,6 +2154,16 @@ const makeCoreRpcLayer = (
        */
       const dispatchClientCommand = (command: ClientOrchestrationCommand) =>
         Effect.gen(function* () {
+          // Deny is safe from anywhere, so a request can always be cleared.
+          if (
+            command.type === "thread.peer-message.respond" &&
+            command.decision !== "deny" &&
+            !isTrustedComputerApprovalClient(currentSession)
+          ) {
+            return yield* new OrchestrationDispatchCommandError({
+              message: PEER_MESSAGE_UNTRUSTED_CLIENT_DETAIL,
+            });
+          }
           const dispatched = yield* normalizeDispatchCommand(command);
           const normalizedCommand = writesUserMessage(dispatched)
             ? withMessageSentFrom(dispatched, yield* currentSentFrom)

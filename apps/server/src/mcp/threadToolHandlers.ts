@@ -33,6 +33,7 @@ import {
   type ChildThreadWorkspace,
   CommandId,
   MessageId,
+  peerMessageCharLimit,
   type ModelSelection,
   type OrchestrationProjectShell,
   type OrchestrationThread,
@@ -69,7 +70,6 @@ import {
   olderPeerCeilingRefusal,
   ownChildRefusal,
   remoteChildOf,
-  withinModeCeiling,
 } from "@threadlines/shared/childThreads";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -108,6 +108,14 @@ import {
   THREAD_TITLE_CHAR_LIMIT,
 } from "../threads/threadOperations.ts";
 import type { GitVcsDriverShape } from "../vcs/GitVcsDriver.ts";
+import {
+  canReadQuietPeerMessages,
+  peerMessageStanding,
+  peerSenderSession,
+  QUIET_NOTE_WITHHELD,
+  quietNoteWithinCeiling,
+  quietPeerMessages,
+} from "../orchestration/peerMessageDecisions.ts";
 import { latchCallerTurn } from "./callerTurn.ts";
 import type { McpInvocationScope } from "./McpSessionRegistry.ts";
 import type { RoomRequestRegistry } from "./roomRequests.ts";
@@ -118,6 +126,7 @@ import type {
   ThreadAgentsResult,
   ThreadListResult,
   ThreadMoveResult,
+  PeerSendResult,
   ThreadReadResult,
   ThreadSendResult,
   ThreadStartResult,
@@ -347,6 +356,22 @@ const childHasWork = (child: OrchestrationThread, parent: OrchestrationThread) =
     (request) => request.childThreadId === child.id && request.status !== "awaiting_user",
   );
 
+/** What thread_peer_send reports for a request that already stands. */
+const peerSendStanding = (
+  standing: "asked_user" | "denied" | "delivered",
+  mode: "wake" | "quiet",
+) => ({
+  outcome: standing,
+  detail:
+    standing === "asked_user"
+      ? "An approval card is waiting in this thread. The message has not been delivered."
+      : standing === "denied"
+        ? "The user denied this message."
+        : mode === "quiet"
+          ? "Delivered to the recipient's quiet inbox."
+          : "Accepted into the recipient's turn queue.",
+});
+
 /** Whether a message sent now waits behind other work in the child. */
 const childIsBusy = (child: OrchestrationThread, parent: OrchestrationThread) =>
   child.latestTurn?.state === "running" ||
@@ -478,10 +503,27 @@ export function makeThreadToolHandlers(deps: ThreadToolDeps) {
     | { readonly mode: "ask" | "auto"; readonly thread: OrchestrationThread };
 
   /** Main runtime, setting on, thread still there. */
-  const gate = (scope: McpInvocationScope, tool: RoomToolName): Effect.Effect<Gate> =>
+  const gate = (
+    scope: McpInvocationScope,
+    tool: RoomToolName,
+    verifiedPeerTurn?: TurnId,
+  ): Effect.Effect<Gate> =>
     Effect.gen(function* () {
       if (!scope.roomTools.has(tool) || scope.side !== undefined) {
         return { refusal: { outcome: "not_allowed" as const, detail: SIDE_REFUSAL } };
+      }
+      if (
+        (tool === "thread_peer_inbox" ||
+          (tool === "thread_peer_send" && verifiedPeerTurn === undefined)) &&
+        scope.toolDirectory !== undefined
+      ) {
+        return {
+          refusal: {
+            outcome: "not_allowed" as const,
+            detail:
+              "Peer messaging needs a credential for one session. This provider shares its tool connection across a folder.",
+          },
+        };
       }
       const mode = yield* deps.threadsMode;
       if (mode === "off") {
@@ -512,16 +554,6 @@ export function makeThreadToolHandlers(deps: ThreadToolDeps) {
   const from = (scope: McpInvocationScope): RoomAgentRef => ({
     participantId: scope.participantId,
   });
-
-  /**
-   * Whether the calling thread is its project's lead chat, which gets a larger
-   * budget (docs/design/lead-chat.md). The caller is open and working, so the
-   * pointer alone answers it; the decider checks again.
-   */
-  const isLeadThread = (thread: OrchestrationThread) =>
-    deps
-      .readProject(thread.projectId)
-      .pipe(Effect.map((project) => (project?.leadThreadId ?? null) === thread.id));
 
   /** An attached child may not start, message or stop threads: families are one level deep. */
   const depthRefusal = (thread: OrchestrationThread, scope: McpInvocationScope) => ({
@@ -1815,14 +1847,67 @@ export function makeThreadToolHandlers(deps: ThreadToolDeps) {
       }
       const owned = yield* ownChild(thread, scope, input.threadId);
       if ("refusal" in owned) {
-        // The project's lead chat may pass a message to a thread it did not
-        // start (docs/design/lead-chat.md, "Tools"): one-way, never a move.
         if (
           owned.refusal.outcome === "not_yours" &&
           checkoutReference === undefined &&
-          (yield* isLeadThread(thread))
+          (yield* deps.readProject(thread.projectId))?.leadThreadId === thread.id
         ) {
-          return yield* leadPass(scope, thread, input.threadId, input.message);
+          const targetId = ThreadId.make(input.threadId.trim());
+          const target = yield* deps.readThread(targetId);
+          const refusal = leadPassRefusal(thread, target ?? null, {
+            from: from(scope),
+            callerTurnId: thread.session?.activeTurnId ?? NO_TURN,
+            isLead: true,
+          });
+          if (refusal) {
+            return {
+              outcome: refusal.outcome === "not_allowed" ? "not_yours" : "refused",
+              detail: refusal.detail,
+              threadId: targetId,
+            } satisfies ThreadSendResult;
+          }
+          if (scope.toolDirectory !== undefined) {
+            return {
+              outcome: "not_allowed",
+              detail: "Use thread_peer_send so this provider can verify the sending session.",
+            } satisfies ThreadSendResult;
+          }
+          const pass = yield* threadPeerSend(scope, input);
+          if (pass.outcome !== "delivered") {
+            return {
+              ...pass,
+              outcome: pass.outcome,
+              threadId: targetId,
+              reportsBack: false,
+            } satisfies ThreadSendResult;
+          }
+          // Queued only while it waits behind a running turn there, as before approvals.
+          const { requestId } = pass;
+          const after = requestId === undefined ? undefined : yield* deps.readThreadShell(targetId);
+          const wakeId =
+            requestId === undefined
+              ? undefined
+              : MessageId.make(derivedUuid("peer-wake", scope.threadId, requestId));
+          const queue = after?.queuedFollowUps ?? [];
+          const place = queue.findIndex((followUp) => followUp.messageId === wakeId);
+          // Its own queue entry doesn't count: an idle thread takes it right away.
+          const running =
+            after !== undefined &&
+            (after.latestTurn?.state === "running" ||
+              (after.session !== null &&
+                (after.session.activeTurnId !== null ||
+                  after.session.status === "running" ||
+                  after.session.status === "starting")));
+          const waiting = place >= 0 && (place > 0 || running);
+          return {
+            ...(requestId !== undefined ? { requestId } : {}),
+            outcome: waiting ? "queued" : "sent",
+            detail: waiting
+              ? "Passed on. That thread is busy and takes it after its current turn; nothing comes back to you. Read it later with thread_read if the user asks."
+              : "Passed on. That thread works on it where the user reads it; nothing comes back to you. Read it later with thread_read if the user asks.",
+            threadId: targetId,
+            reportsBack: false,
+          } satisfies ThreadSendResult;
         }
         return owned.refusal satisfies ThreadSendResult;
       }
@@ -1949,108 +2034,148 @@ export function makeThreadToolHandlers(deps: ThreadToolDeps) {
       );
     });
 
-  /**
-   * The lead chat passes `message` to a thread it did not start. Nothing is
-   * owed back: the thread answers where the user reads it. The decider checks
-   * the same rules again (leadPassRefusal) and the access ceiling.
-   */
-  const leadPass = (
+  const threadPeerSend = (
     scope: McpInvocationScope,
-    lead: OrchestrationThread,
-    targetReference: string,
-    message: string,
-  ): Effect.Effect<ThreadSendResult> =>
+    input: {
+      readonly threadId: string;
+      readonly message: string;
+      readonly mode?: "wake" | "quiet" | undefined;
+    },
+    verifiedPeerTurn?: TurnId,
+  ): Effect.Effect<
+    PeerSendResult & { outcome: Exclude<PeerSendResult["outcome"], "awaiting_provider"> }
+  > =>
     Effect.gen(function* () {
-      const targetId = targetReference.trim();
-      const text = message.trim();
-      if (text.length === 0) {
-        return { outcome: "refused", detail: "Say what you want from the thread." };
-      }
-      if (text.length > THREAD_PROMPT_CHAR_LIMIT) {
+      const gated = yield* gate(scope, "thread_peer_send", verifiedPeerTurn);
+      if ("refusal" in gated) return gated.refusal;
+      const latched = yield* latchCallerTurn(deps.readThread, scope);
+      if (
+        !("turnId" in latched) ||
+        (verifiedPeerTurn !== undefined && latched.turnId !== verifiedPeerTurn)
+      )
         return {
-          outcome: "refused",
-          detail: `Keep the message under ${THREAD_PROMPT_CHAR_LIMIT.toLocaleString("en-US")} characters.`,
+          outcome: "not_allowed" as const,
+          detail: "Only the active agent may request a peer message.",
+        };
+      const mode = input.mode ?? "wake";
+      const message = input.message.trim();
+      if (!message)
+        return { outcome: "refused" as const, detail: "Say what you want from the thread." };
+      if (message.length > peerMessageCharLimit(mode))
+        return {
+          outcome: "refused" as const,
+          detail: `Keep the message under ${peerMessageCharLimit(mode).toLocaleString("en-US")} characters.`,
+        };
+      if (!input.threadId.trim())
+        return {
+          outcome: "refused" as const,
+          detail: "Choose a destination from the project thread list.",
+        };
+      const targetThreadId = ThreadId.make(input.threadId.trim());
+      const expectedSessionKey = peerSenderSession(latched.thread, scope.agentId).key;
+      const requestId = derivedUuid(
+        "peer-message",
+        JSON.stringify([
+          scope.threadId,
+          scope.participantId,
+          expectedSessionKey,
+          latched.turnId,
+          targetThreadId,
+          mode,
+          message,
+        ]),
+      );
+      // Asked already in this turn: say where it stands instead of asking again.
+      const known = peerMessageStanding(latched.thread, requestId);
+      if (known !== undefined) return { requestId, ...peerSendStanding(known, mode) };
+      // A fresh command each attempt, so a refusal (the destination was busy
+      // moving, say) doesn't block a retry once the user fixes it.
+      const rejected = yield* dispatch({
+        type: "thread.peer-message.request",
+        commandId: CommandId.make(`server:peer-request:${requestId}:${crypto.randomUUID()}`),
+        threadId: scope.threadId,
+        participantId: scope.participantId,
+        turnId: latched.turnId,
+        targetThreadId,
+        requestId,
+        message,
+        mode,
+        runtimeAgentId: scope.agentId,
+        expectedSessionKey,
+        createdAt: yield* nowIso,
+      });
+      const source = yield* deps.readThread(scope.threadId);
+      const standing = source && peerMessageStanding(source, requestId);
+      // An identical call that got there first leaves this one with nothing new to record.
+      if (rejected !== undefined && standing === undefined) return { requestId, ...rejected };
+      if (standing === undefined)
+        return {
+          requestId,
+          outcome: "failed" as const,
+          detail:
+            "The request was recorded but its current status is unavailable. Check the sending chat before retrying.",
+        };
+      return { requestId, ...peerSendStanding(standing, mode) };
+    });
+
+  const threadPeerInbox = (
+    scope: McpInvocationScope,
+    input: { readonly after?: string | undefined },
+  ) =>
+    Effect.gen(function* () {
+      const gated = yield* gate(scope, "thread_peer_inbox");
+      if ("refusal" in gated) return { ...gated.refusal, notes: [], next: null };
+      if (
+        scope.outsideLimit !== undefined ||
+        !canReadQuietPeerMessages(gated.thread, scope.participantId)
+      ) {
+        return {
+          outcome: "not_allowed" as const,
+          detail: "Quiet messages are for the receiving thread's own independent session.",
+          notes: [],
+          next: null,
         };
       }
-      const callerTurnId = lead.session?.activeTurnId ?? NO_TURN;
-      const key = [
-        scope.threadId,
-        scope.participantId ?? "primary",
-        callerTurnId,
-        "thread_send:pass",
-        targetId,
-        text,
-      ].join("\u0000");
-      const requestId = ChildRequestId.make(derivedUuid(key, "request"));
-      const messageId = MessageId.make(derivedUuid(key, "message"));
-      const passedDetail = {
-        sent: "Passed on. That thread works on it where the user reads it; nothing comes back to you. Read it later with thread_read if the user asks.",
-        queued:
-          "Passed on. That thread is busy and takes it after its current turn; nothing comes back to you. Read it later with thread_read if the user asks.",
-      } as const;
-      return yield* deps.requests.join(key, () =>
-        Effect.gen(function* () {
-          const [caller, target] = yield* Effect.all([
-            deps.readThread(scope.threadId),
-            deps.readThread(ThreadId.make(targetId)),
-          ]);
-          if (caller === undefined) {
-            return { outcome: "refused", detail: GONE } satisfies ThreadSendResult;
-          }
-          // The same pass, already made in this turn: that one stands.
-          if (target?.messages.some((entry) => entry.id === messageId)) {
-            return {
-              outcome: "sent",
-              detail: passedDetail.sent,
-              threadId: targetId,
-              reportsBack: false,
-            } satisfies ThreadSendResult;
-          }
-          const refusal = leadPassRefusal(caller, target ?? null, {
-            from: from(scope),
-            callerTurnId,
-            isLead: yield* isLeadThread(caller),
-          });
-          if (refusal !== null || target === undefined) {
-            return {
-              outcome:
-                refusal?.outcome === "not_allowed" ? ("not_yours" as const) : ("refused" as const),
-              detail: refusal?.detail ?? NOT_FOUND,
-              threadId: targetId,
-            } satisfies ThreadSendResult;
-          }
-          if (!withinModeCeiling(target, caller)) {
-            return {
-              outcome: "refused",
-              detail:
-                "That thread has more access than the lead chat, so it can't take work from it. Tell the user, who can send it there.",
-              threadId: targetId,
-            } satisfies ThreadSendResult;
-          }
-          const outcome = childIsBusy(target, caller) ? ("queued" as const) : ("sent" as const);
-          const rejected = yield* dispatch({
-            type: "thread.lead.pass",
-            commandId: childRequestCommandId(requestId, "pass"),
-            threadId: scope.threadId,
-            from: from(scope),
-            callerTurnId,
-            targetThreadId: target.id,
-            requestId,
-            messageId,
-            text,
-            createdAt: yield* nowIso,
-          });
-          if (rejected !== undefined) {
-            return rejected satisfies ThreadSendResult;
-          }
-          return {
-            outcome,
-            detail: passedDetail[outcome],
-            threadId: target.id,
-            reportsBack: false,
-          } satisfies ThreadSendResult;
-        }),
-      );
+      const all = quietPeerMessages(gated.thread);
+      const index =
+        input.after === undefined ? -1 : all.findIndex((note) => note.requestId === input.after);
+      if (input.after !== undefined && index === -1)
+        return {
+          outcome: "refused" as const,
+          detail: "Unknown inbox cursor.",
+          notes: [],
+          next: null,
+        };
+      const page = all.slice(index + 1, index + 6);
+      const next = index + 1 + page.length < all.length ? (page.at(-1)?.requestId ?? null) : null;
+      const { thread } = gated;
+      const runtime = {
+        runtimeMode: thread.runtimeMode,
+        interactionMode: thread.interactionMode,
+        sessionRuntimeMode: thread.session?.runtimeMode,
+      };
+      const notes = page.map((note) => ({
+        requestId: note.requestId,
+        senderThreadId: note.senderThreadId,
+        senderTitle: note.senderTitle,
+        message: quietNoteWithinCeiling(note, runtime) ? note.message : QUIET_NOTE_WITHHELD,
+        createdAt: note.createdAt,
+      }));
+      // Notes read here are delivered: the next turn doesn't hand them over again.
+      // Only a page that starts within what was already delivered extends it,
+      // so a cursor further on doesn't mark notes before it as read.
+      const delivered = thread.peerMessages?.deliveredCount ?? 0;
+      const through = index + 1 + page.length;
+      if (index + 1 <= delivered && through > delivered) {
+        yield* dispatch({
+          type: "thread.peer-message.deliver-notes",
+          commandId: CommandId.make(`server:peer-inbox:${thread.id}:${through}`),
+          threadId: thread.id,
+          through,
+          createdAt: yield* nowIso,
+        });
+      }
+      return { outcome: "ok" as const, notes, next };
     });
 
   const threadStop = (
@@ -2541,6 +2666,8 @@ export function makeThreadToolHandlers(deps: ThreadToolDeps) {
     thread_list: threadList,
     thread_read: threadRead,
     thread_send: threadSend,
+    thread_peer_send: threadPeerSend,
+    thread_peer_inbox: threadPeerInbox,
     thread_stop: threadStop,
     thread_wrap: threadWrap,
     thread_move: threadMove,

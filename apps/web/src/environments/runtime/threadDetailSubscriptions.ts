@@ -160,6 +160,7 @@ export function shouldWarmThreadShell(thread: OrchestrationThreadShell): boolean
     thread.hasPendingApprovals ||
     thread.pendingChildApproval ||
     thread.pendingSettingsChange ||
+    thread.pendingPeerMessage ||
     thread.pendingSecretRequest ||
     thread.hasPendingUserInput ||
     thread.hasActionableProposedPlan
@@ -188,6 +189,7 @@ function isNonIdleThread(environmentId: EnvironmentId, threadId: ThreadId): bool
       sidebarThread.hasPendingApprovals ||
       sidebarThread.pendingChildApproval === true ||
       sidebarThread.pendingSettingsChange === true ||
+      sidebarThread.pendingPeerMessage === true ||
       sidebarThread.pendingSecretRequest === true ||
       sidebarThread.hasPendingUserInput ||
       sidebarThread.hasActionableProposedPlan

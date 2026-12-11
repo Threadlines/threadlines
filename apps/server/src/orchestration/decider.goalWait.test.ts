@@ -10,6 +10,7 @@ import {
   type OrchestrationReadModel,
   type OrchestrationThread,
   type OrchestrationThreadGoal,
+  type PeerMessageProposal,
   ProjectId,
   ProviderInstanceId,
   ThreadId,
@@ -388,6 +389,63 @@ describe("decider goal wait pause", () => {
     // The card answered: nothing resumes it.
     const confirmed = (await run(taken.model, reported("paused"))).model;
     expect(goalRequest((await run(confirmed, sync(false))).events)).toBeUndefined();
+  });
+
+  it("pauses for the sending thread's approval and resumes after denial", async () => {
+    const proposal: PeerMessageProposal = {
+      requestId: "peer-card",
+      senderThreadId: THREAD,
+      targetThreadId: ThreadId.make("target"),
+      targetTitle: "Release",
+      mode: "quiet",
+      message: "Build complete",
+      turnId: TurnId.make("one"),
+      participantId: null,
+      sessionKey: "source",
+      runtimeAgentId: "agent",
+      canRemember: true,
+      ceiling: {
+        runtimeMode: "approval-required",
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+      },
+      createdAt: now,
+    };
+    const waiting = patchThread(await threadWithActiveGoal(), () => ({
+      peerMessages: { pending: [proposal], inbox: [], receipts: [] },
+    }));
+    const paused = await run(waiting, sync());
+    expect(goalRequest(paused.events)).toMatchObject({ status: "paused" });
+    const confirmed = (await run(paused.model, reported("paused"))).model;
+    const answered = await run(confirmed, {
+      type: "thread.peer-message.respond",
+      commandId: CommandId.make("deny"),
+      threadId: THREAD,
+      requestId: proposal.requestId,
+      decision: "deny",
+      createdAt: at(4),
+    });
+    const resumed = await run(answered.model, sync());
+    expect(goalRequest(resumed.events)).toMatchObject({ status: "active", origin: "automatic" });
+
+    const recipient = patchThread(await threadWithActiveGoal(), () => ({
+      peerMessages: {
+        pending: [],
+        receipts: [],
+        inbox: [
+          {
+            senderThreadId: ThreadId.make("other"),
+            senderTitle: "Release",
+            targetThreadId: THREAD,
+            requestId: "different-note",
+            mode: "quiet",
+            message: "Done",
+            ceiling: { runtimeMode: "full-access", interactionMode: "default" },
+            createdAt: now,
+          },
+        ],
+      },
+    }));
+    expect((await run(recipient, sync())).events).toEqual([]);
   });
 
   it("pauses for a pending secret request card and resumes once settled", async () => {
