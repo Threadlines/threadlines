@@ -1207,11 +1207,10 @@ function holdRelayEnvironment(
     }, RELAY_HOLD_DIRECT_PROBE_MS);
   }
   relayHolds.set(environmentId, hold);
-  void disconnectSavedEnvironment(environmentId)
+  void disconnectSavedEnvironment(environmentId, reason)
     .catch(() => undefined)
     .then(() => {
       if (relayHolds.get(environmentId) !== hold) return;
-      setRuntimeDisconnected(environmentId, reason);
       if (kind === "replaced") {
         useSavedEnvironmentRuntimeStore
           .getState()
@@ -2004,13 +2003,13 @@ function createSavedEnvironmentClient(
 }
 
 /**
- * The config to record for a saved computer: the one its config stream last
- * delivered, when it has, else `fetched`. The stream is ordered and carries
- * every change (a rename comes as a new snapshot), while a fetch that was in
- * flight meanwhile may answer with what it read before the change.
+ * A previous connection's config can still populate the UI, but it cannot
+ * confirm a reconnect. Prefer a current snapshot over an older RPC reply
+ * when the stream delivers an update while the request is in flight.
  */
-function streamedOrFetched(environmentId: EnvironmentId, fetched: ServerConfig): ServerConfig {
-  return useSavedEnvironmentRuntimeStore.getState().byId[environmentId]?.serverConfig ?? fetched;
+function currentSavedConfig(environmentId: EnvironmentId): ServerConfig | null {
+  const runtime = useSavedEnvironmentRuntimeStore.getState().byId[environmentId];
+  return runtime?.serverConfigStale ? null : (runtime?.serverConfig ?? null);
 }
 
 async function refreshSavedEnvironmentMetadata(
@@ -2026,12 +2025,9 @@ async function refreshSavedEnvironmentMetadata(
   }
 
   if (record.relay) {
-    const existingConfig =
-      useSavedEnvironmentRuntimeStore.getState().byId[record.environmentId]?.serverConfig ?? null;
-    const serverConfig = streamedOrFetched(
-      record.environmentId,
-      configHint ?? existingConfig ?? (await client.server.getConfig()),
-    );
+    const fetchedConfig =
+      configHint ?? currentSavedConfig(environmentId) ?? (await client.server.getConfig());
+    const serverConfig = currentSavedConfig(environmentId) ?? fetchedConfig;
     useSavedEnvironmentRuntimeStore.getState().patch(record.environmentId, {
       authState: "authenticated",
       descriptor: serverConfig.environment,
@@ -2070,7 +2066,7 @@ async function refreshSavedEnvironmentMetadata(
           bearerToken,
         }),
   ]);
-  const serverConfig = streamedOrFetched(record.environmentId, fetchedConfig);
+  const serverConfig = currentSavedConfig(environmentId) ?? fetchedConfig;
 
   useSavedEnvironmentRuntimeStore.getState().patch(record.environmentId, {
     authState: sessionState.authenticated ? "authenticated" : "requires-auth",
@@ -2634,7 +2630,10 @@ export function readBackendEnvironmentConnection(): EnvironmentConnection | null
   return activeEnvironmentId ? readEnvironmentConnection(activeEnvironmentId) : null;
 }
 
-export async function disconnectSavedEnvironment(environmentId: EnvironmentId): Promise<void> {
+export async function disconnectSavedEnvironment(
+  environmentId: EnvironmentId,
+  reason?: string,
+): Promise<void> {
   const wasWaiting = unreachableSavedEnvironments.has(environmentId);
   stopWaitingForUnreachableSavedEnvironment(environmentId);
   clearRelayDirectUpgradeProbe(environmentId);
@@ -2647,10 +2646,12 @@ export async function disconnectSavedEnvironment(environmentId: EnvironmentId): 
   }
   const connection = environmentConnections.get(environmentId);
 
+  // Disposing the socket can settle a reconnect before cleanup finishes.
+  // Publish the disconnect first so that attempt sees the right result.
+  setRuntimeDisconnected(environmentId, reason);
   if (connection?.kind === "saved") {
     await removeConnection(environmentId).catch(() => false);
   }
-  setRuntimeDisconnected(environmentId);
   if (wasWaiting) {
     // It no longer connects when it's back, so stop saying it will.
     useSavedEnvironmentRuntimeStore.getState().patch(environmentId, {
@@ -2716,6 +2717,8 @@ export async function reconnectSavedEnvironment(environmentId: EnvironmentId): P
     }
     await connection.reconnect();
   } catch (error) {
+    // A disconnect or relay hold owns the status once it removes this connection.
+    if (environmentConnections.get(environmentId) !== connection) return;
     if (record.desktopSsh) {
       try {
         const issued = await issueDesktopSshBearerSession(

@@ -236,7 +236,10 @@ describe("createEnvironmentConnection", () => {
       environmentId,
     );
 
+    const interrupted = connection.reconnect();
+    await Promise.resolve();
     await connection.dispose();
+    await expect(interrupted).rejects.toThrow("disconnected");
   });
 
   it("skips primary lifecycle/config subscriptions when no handlers are registered", async () => {

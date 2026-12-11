@@ -3,6 +3,7 @@ import "../index.css";
 import { EnvironmentId } from "@threadlines/contracts";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { render } from "vitest-browser-react";
+import { useSavedEnvironmentRuntimeStore } from "../environments/runtime/catalog";
 import { resetTestPage } from "../lib/testPage.browser-harness";
 
 const MAC_MINI = EnvironmentId.make("environment-mac-mini");
@@ -22,7 +23,7 @@ vi.mock("@tanstack/react-router", async (importOriginal) => ({
   useParams: () => undefined,
 }));
 
-import { addComputerNotConnectedNotice } from "./computerConnectionNotices";
+import { addComputerNotConnectedNotice, reconnectComputer } from "./computerConnectionNotices";
 import { ToastProvider, toastManager } from "./ui/toast";
 
 const noticeTitles = () =>
@@ -33,10 +34,12 @@ const reconnectButton = () =>
 describe("addComputerNotConnectedNotice", () => {
   afterEach(async () => {
     toastManager.close();
+    useSavedEnvironmentRuntimeStore.getState().clear(MAC_MINI);
     await resetTestPage();
   });
 
   it("reconnects a linked computer from the notice, and reports in the same place", async () => {
+    useSavedEnvironmentRuntimeStore.getState().patch(MAC_MINI, { connectionState: "connected" });
     runtime.reconnect.mockResolvedValueOnce();
     const mounted = await render(<ToastProvider>{null}</ToastProvider>);
 
@@ -48,10 +51,33 @@ describe("addComputerNotConnectedNotice", () => {
       await vi.waitFor(() => expect(noticeTitles()).toEqual(["Reconnected to Mac mini"]));
       expect(runtime.reconnect).toHaveBeenCalledWith(MAC_MINI);
       expect(reconnectButton()).toBeUndefined();
+
+      useSavedEnvironmentRuntimeStore
+        .getState()
+        .patch(MAC_MINI, { connectionState: "disconnected" });
+      await vi.waitFor(() => expect(noticeTitles()).toEqual([]));
     } finally {
       await mounted.unmount();
     }
   });
+
+  it.each([
+    ["connecting", "Still reconnecting to Mac mini"],
+    ["disconnected", "Couldn't reconnect to Mac mini"],
+  ] as const)(
+    "does not report success when the computer is still %s",
+    async (connectionState, title) => {
+      runtime.reconnect.mockResolvedValueOnce();
+      useSavedEnvironmentRuntimeStore.getState().patch(MAC_MINI, { connectionState });
+      const mounted = await render(<ToastProvider>{null}</ToastProvider>);
+      try {
+        expect(await reconnectComputer(MAC_MINI, "Mac mini")).toBe(false);
+        await vi.waitFor(() => expect(noticeTitles()).toEqual([title]));
+      } finally {
+        await mounted.unmount();
+      }
+    },
+  );
 
   it("turns into the failure, with no stale button, when the reconnect fails", async () => {
     let fail!: (error: Error) => void;

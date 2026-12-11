@@ -195,6 +195,18 @@ const savedRecord = {
   wsBaseUrl: "wss://remote.example.test/",
 };
 
+const relayRecord = {
+  ...savedRecord,
+  wsBaseUrl: "wss://relay.example.test/v2/hosts/host-1/connect",
+  relay: {
+    version: 2 as const,
+    relayOrigin: "https://relay.example.test",
+    hostId: "host-1",
+    deviceId: "device-1",
+    hostPublicKey: "pk-1",
+  },
+};
+
 /** What a request to a computer that is asleep fails with. */
 const UNREACHABLE = new Error("Failed to fetch remote auth endpoint (Failed to fetch).");
 /** What a computer that no longer accepts the saved sign-in answers. */
@@ -763,18 +775,75 @@ describe("saved environment startup", () => {
     stop();
   });
 
-  it("preserves relay v2 terminal and quota holds against follow-up NO_ROUTE, and wakes offline holds when host is online", async () => {
-    const relayRecord = {
-      ...savedRecord,
-      wsBaseUrl: "wss://relay.example.test/v2/hosts/host-1/connect",
-      relay: {
-        version: 2 as const,
-        relayOrigin: "https://relay.example.test",
-        hostId: "host-1",
-        deviceId: "device-1",
-        hostPublicKey: "pk-1",
-      },
+  it("waits for the relay computer to answer even when it has a cached config", async () => {
+    const { environmentId } = relayRecord;
+    mockGetSavedEnvironmentRecord.mockReturnValue(relayRecord);
+    savedEnvironmentRuntimeById[environmentId] = {
+      connectionState: "disconnected",
+      serverConfig: configSnapshot,
     };
+    const client = createClient();
+    let answer!: (config: typeof configSnapshot) => void;
+    client.server.getConfig.mockReturnValueOnce(
+      new Promise((resolve) => {
+        answer = resolve;
+      }),
+    );
+    mockCreateWsRpcClient.mockReturnValueOnce(client);
+    // No snapshot has arrived on the new socket.
+    const create = mockCreateEnvironmentConnection.getMockImplementation()!;
+    mockCreateEnvironmentConnection.mockImplementationOnce((input) =>
+      create({ ...input, onConfigEvent: undefined }),
+    );
+    const { reconnectSavedEnvironment, readEnvironmentConnection } = await import("./service");
+    const reconnect = reconnectSavedEnvironment(environmentId);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(readEnvironmentConnection(environmentId)).toBeNull();
+    expect(client.server.getConfig).toHaveBeenCalledOnce();
+
+    const fresh = { environment: { ...configSnapshot.environment, label: "Windows PC" } };
+    answer(fresh);
+    await reconnect;
+    expect(readEnvironmentConnection(environmentId)).not.toBeNull();
+    expect(savedEnvironmentRuntimeById[environmentId]?.serverConfig).toEqual(fresh);
+  });
+
+  it("reports an offline relay host before the old socket finishes closing", async () => {
+    const { environmentId } = relayRecord;
+    mockGetSavedEnvironmentRecord.mockReturnValue(relayRecord);
+    const { reconnectSavedEnvironment, requireEnvironmentConnection } = await import("./service");
+    await reconnectSavedEnvironment(environmentId);
+    const connection = requireEnvironmentConnection(environmentId);
+    let interrupt!: (error: Error) => void;
+    let finishClosing!: () => void;
+    vi.mocked(connection.reconnect).mockImplementationOnce(
+      () =>
+        new Promise((_, reject) => {
+          interrupt = reject;
+        }),
+    );
+    vi.mocked(connection.dispose).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          interrupt(new Error("Disconnected"));
+          finishClosing = resolve;
+        }),
+    );
+    const attempt = reconnectSavedEnvironment(environmentId);
+    transports
+      .at(-1)!
+      .handlers.onClose?.({ code: 4006, reason: "Host offline." }, { intentional: false });
+    await attempt;
+    expect(savedEnvironmentRuntimeById[environmentId]).toMatchObject({
+      connectionState: "disconnected",
+      lastError: expect.stringContaining("Can't reach"),
+    });
+    finishClosing();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(savedEnvironmentRuntimeById[environmentId]?.waitingToReconnect).toBe(true);
+  });
+
+  it("preserves relay v2 terminal and quota holds against follow-up NO_ROUTE, and wakes offline holds when host is online", async () => {
     mockListSavedEnvironmentRecords.mockReturnValue([relayRecord]);
     mockGetSavedEnvironmentRecord.mockImplementation((environmentId: EnvironmentId) =>
       environmentId === relayRecord.environmentId ? relayRecord : null,

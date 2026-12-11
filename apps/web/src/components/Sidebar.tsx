@@ -157,6 +157,7 @@ import {
   useFrozenOpenDraftRow,
   type SidebarDraftProjectInfo,
 } from "./sidebar/SidebarDrafts";
+import { savedComputerConnection, savedComputerStatusLabels } from "./fleet/fleet.logic";
 import type { EnvironmentScopeOption } from "./sidebar/InboxViewMenu";
 import {
   InboxLiveList,
@@ -282,6 +283,7 @@ interface InboxLiveSection {
   readonly group: {
     readonly key: string;
     readonly label: string;
+    readonly status: string | null;
     readonly icon: React.ReactNode;
     readonly needsYou: number;
     readonly working: number;
@@ -495,6 +497,7 @@ function InboxGroupHeader({
   groupKey,
   label,
   icon,
+  status,
   needsYou,
   working,
   collapsed,
@@ -504,6 +507,7 @@ function InboxGroupHeader({
   groupKey: string;
   label: string;
   icon: React.ReactNode;
+  status: string | null;
   needsYou: number;
   working: number;
   collapsed: boolean;
@@ -538,7 +542,8 @@ function InboxGroupHeader({
         <span className="min-w-0 truncate text-[11px] font-medium text-muted-foreground transition-colors group-hover/inbox-group:text-foreground">
           {label}
         </span>
-        <span className="ms-auto flex shrink-0">
+        <span className="ms-auto flex shrink-0 items-center gap-1.5">
+          {status && <span className="text-[11px] text-muted-foreground">{status}</span>}
           <AttentionCounts needsYou={needsYou} working={working} />
         </span>
         <ChevronDownIcon
@@ -1300,6 +1305,7 @@ export default function Sidebar() {
       const counts = countsByKey.get(group.key) ?? countInboxRowAttention(group.rows);
       let label: string;
       let icon: React.ReactNode;
+      let status = null;
       if (sidebarGrouping === "project") {
         const project = sidebarProjectByKey.get(first.projectKey);
         label = project?.displayName ?? first.projectLabel ?? "Project";
@@ -1316,6 +1322,14 @@ export default function Sidebar() {
           (option) => option.environmentId === first.thread.environmentId,
         );
         label = machine?.label ?? "Computer";
+        const record = savedEnvironmentRegistry[first.thread.environmentId];
+        if (record && !machine?.isPrimary) {
+          const connection = savedComputerConnection(
+            record,
+            savedEnvironmentRuntimeById[record.environmentId],
+          );
+          status = savedComputerStatusLabels[connection];
+        }
         const MachineIcon = machine?.isPrimary ? MonitorIcon : CloudIcon;
         icon = <MachineIcon className="size-3.5 text-muted-foreground" />;
       }
@@ -1324,6 +1338,7 @@ export default function Sidebar() {
           key: group.key,
           label,
           icon,
+          status,
           needsYou: counts.needsYou,
           working: counts.working,
           collapsed,
@@ -1345,6 +1360,8 @@ export default function Sidebar() {
     liveEntries,
     openInboxKey,
     routeThreadKey,
+    savedEnvironmentRegistry,
+    savedEnvironmentRuntimeById,
     sidebarGrouping,
     sidebarProjectByKey,
     visibleLiveEntries,
@@ -2308,6 +2325,7 @@ export default function Sidebar() {
                                 groupKey={section.group.key}
                                 label={section.group.label}
                                 icon={section.group.icon}
+                                status={section.group.status}
                                 needsYou={section.group.needsYou}
                                 working={section.group.working}
                                 collapsed={section.group.collapsed}
