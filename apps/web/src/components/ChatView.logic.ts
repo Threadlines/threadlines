@@ -2295,7 +2295,7 @@ export function settleSetupTerminalReveal(
   if (settled === undefined) return null;
   setupTerminalRevealsByThreadKey.delete(threadKey);
   const payload = settled.payload;
-  return settled.kind === "setup-script.started" &&
+  return settled.kind !== "setup-script.skipped" &&
     typeof payload === "object" &&
     payload !== null &&
     "terminalId" in payload &&

@@ -1353,9 +1353,9 @@ describe("decider rooms", () => {
 
       // One that fails comes back too, so the caller is not left waiting.
       model = readModel({ ...thread, session: working(), queuedFollowUps: [] });
-      const review = request("review");
+      const review = request("review", { replyAsMessage: true });
       model = await apply(model, await decideEvents(review, model));
-      model = await apply(model, await decideEvents(detach(review.requestId), model));
+      expect(threadOf(model).agentRequests.open).toMatchObject([{ replyAsMessage: true }]);
       model = await settle(model, "failed", "it ran for 30 minutes and was stopped.");
       thread = threadOf(model);
       expect(thread.queuedFollowUps).toMatchObject([

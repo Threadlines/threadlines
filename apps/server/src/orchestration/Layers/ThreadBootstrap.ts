@@ -54,6 +54,7 @@ import * as Schema from "effect/Schema";
 import { ServerConfig } from "../../config.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
 import { GitWorkflowService } from "../../git/GitWorkflowService.ts";
+import { setupProcessId } from "../../project/setupStatus.ts";
 import { ProjectSetupScriptRunner } from "../../project/Services/ProjectSetupScriptRunner.ts";
 import { ProviderService } from "../../provider/Services/ProviderService.ts";
 import { GIT_ADDING_LOCK_REASON } from "../../vcs/GitVcsDriver.ts";
@@ -102,6 +103,7 @@ const SETUP_DONE_KINDS: ReadonlySet<string> = new Set([
   "setup-script.started",
   "setup-script.skipped",
   "setup-script.failed",
+  "setup-script.finished",
 ]);
 
 /** An error's own words: a decider's or git's detail, else its message. */
@@ -503,7 +505,7 @@ const make = Effect.gen(function* () {
         tone: "info",
         kind: "setup-script.requested",
         summary: "Starting setup script",
-        payload: { worktreePath },
+        payload: { worktreePath, setupProcessId },
         turnId: null,
         createdAt: yield* nowIso,
       } satisfies OrchestrationThreadActivity;
@@ -576,6 +578,7 @@ const make = Effect.gen(function* () {
           payload: { reason: "no-script" },
         });
       }
+      if (launched.value.recorded) return;
       yield* appendSetupActivity(plan, {
         kind: "setup-script.started",
         summary: "Setup script started",

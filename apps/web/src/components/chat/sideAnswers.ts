@@ -14,8 +14,8 @@
  *   opens to show the answer being written. The finished answer is posted at
  *   the time it was done, below whatever went on meanwhile, linked to its
  *   question; opened to watch it, it stays where it was watched instead.
- * - An agent's own ask or review waits for its answer, so it reads as one
- *   block right after the step that asked.
+ * - An agent's ask stays in one block. Reviews can run in the background
+ *   and use the same fold as the user's side questions.
  */
 import {
   type OrchestrationSideTurn,
@@ -180,8 +180,9 @@ export function planSideExchanges(input: {
 }): SideExchangePlan[] {
   return input.views.map((view) => {
     const askedAtMs = timeOf(view.question.createdAt);
-    // An agent's own ask or review waits for its answer: one block.
-    if (view.askedBy !== null) {
+    // Reviews can finish while the caller works. Keep each review folded
+    // at its request and publish the reply where it arrived.
+    if (view.askedBy !== null && view.kind !== "review") {
       return { view, askedAtMs, publishedAtMs: null, compact: false, expanded: false };
     }
     const expanded = input.expanded.has(view.sideTurnId);
@@ -213,7 +214,7 @@ export function foldedAnsweringSideTurnIds(
   return views
     .filter(
       (view) =>
-        view.askedBy === null &&
+        (view.askedBy === null || view.kind === "review") &&
         view.answer !== null &&
         (view.state === "answering" || view.state === "stopping") &&
         !expanded.has(view.sideTurnId),
@@ -352,8 +353,8 @@ export function sideExchangeRows(
   const question = messageRow(view.question, { padTop: true });
   const liveState = view.state === "stopping" ? "stopping" : "answering";
 
-  // An agent's own ask or review: the block it waits on, its state last.
-  if (view.askedBy !== null) {
+  // A blocking ask stays together.
+  if (!plan.compact) {
     return {
       asked: [
         question,
@@ -368,7 +369,7 @@ export function sideExchangeRows(
     // Folded to its line; opened, the answer is written under it.
     return {
       asked: [
-        question,
+        ...(review && !expanded ? [] : [question]),
         status(lineId, liveState, true),
         ...(expanded ? [...steps(true, false), ...answer(view.steps.length === 0)] : []),
       ],

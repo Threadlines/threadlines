@@ -14,6 +14,7 @@
  *
  * @module provider/Drivers/PiDriver
  */
+import { withSnapshotReviews } from "../snapshotReview.ts";
 import { homedir } from "node:os";
 import * as NodePath from "node:path";
 
@@ -98,6 +99,7 @@ const withInstanceIdentity =
   }) =>
   (snapshot: ServerProviderDraft): ServerProvider => ({
     ...snapshot,
+    roomReviewAccess: "snapshot",
     instanceId: input.instanceId,
     driver: PI_DRIVER_KIND,
     ...(input.displayName ? { displayName: input.displayName } : {}),
@@ -452,7 +454,7 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv> = {
         accentColor,
         enabled,
         snapshot,
-        adapter,
+        adapter: yield* withSnapshotReviews(adapter, instanceId, textGeneration.generateReview),
         textGeneration,
         authFlows: {
           flows: ["login"],

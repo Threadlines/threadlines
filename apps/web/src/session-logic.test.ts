@@ -4086,6 +4086,38 @@ describe("deriveWorkLogEntries", () => {
     expect(JSON.parse(acp!.toolResult!)).toEqual(answer);
   });
 
+  it("keeps final command output and tool errors without a result", () => {
+    const [cmd, tool] = deriveWorkLogEntries([
+      makeActivity({
+        id: "cmd",
+        sequence: 1,
+        kind: "tool.completed",
+        payload: {
+          itemType: "command_execution",
+          title: "Ran command",
+          data: {
+            item: {
+              command: "vp install",
+              aggregatedOutput: "error: Package not found in workspace",
+            },
+          },
+        },
+      }),
+      makeActivity({
+        id: "tool",
+        sequence: 2,
+        kind: "tool.completed",
+        payload: {
+          itemType: "mcp_tool_call",
+          title: "MCP tool call",
+          data: { item: { error: { message: "HTTP 403" } } },
+        },
+      }),
+    ]);
+    expect(cmd?.outputPreview).toBe("error: Package not found in workspace");
+    expect(tool?.toolResult).toBe("HTTP 403");
+  });
+
   it("keeps a long Claude call to one step, without its stored still-running pings", () => {
     const call = {
       itemType: "mcp_tool_call",

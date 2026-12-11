@@ -30,6 +30,10 @@
  *
  * @module provider/acp/AntigravityAcpSupport
  */
+import {
+  makeAntigravityReview,
+  supportsAntigravityReview,
+} from "../antigravity/AntigravityReview.ts";
 import { spawn as spawnChild } from "node:child_process";
 import { existsSync } from "node:fs";
 import * as fs from "node:fs/promises";
@@ -1683,6 +1687,40 @@ export function makeAntigravityDescriptor(
           compareSemverVersions(installed.version, offer.version) < 0
           ? { ...MANUAL_ONLY, update: runtimeAction(runtime, "Update", offer) }
           : MANUAL_ONLY;
+      }),
+    supportsReview: (settings) =>
+      Boolean(runtime) && supportsAntigravityReview(platform, settings.binaryPath, signIn),
+    sideRuntime: ({ settings, cwd, kind }) =>
+      Effect.gen(function* () {
+        if (
+          kind !== "review" ||
+          !runtime ||
+          !supportsAntigravityReview(platform, settings.binaryPath, signIn)
+        ) {
+          return yield* spawnFailure(
+            new Error("Independent reviews need managed Antigravity on a Mac with sandbox-exec."),
+          );
+        }
+        if (gate)
+          yield* holdLaunchGate(gate, () =>
+            spawnFailure(new Error("Antigravity is signing in or out.")),
+          );
+        const leased = yield* runtime.acquire.pipe(Effect.mapError(spawnFailure));
+        if (!runsSessions(leased))
+          return yield* spawnFailure(new Error(updateNeededMessage(leased)));
+        const spawn = yield* makeAntigravityReview({
+          executable: leased.executable,
+          checkout: cwd,
+          profileDir: paths.profileDir,
+          signIn,
+          usage,
+        }).pipe(Effect.mapError(spawnFailure));
+        return {
+          spawn,
+          sessionCwd: spawn.cwd,
+          approvals: "decline" as const,
+          verifyStarted: Effect.void,
+        };
       }),
     spawn: (settings, cwd, environment, launch) =>
       Effect.gen(function* () {

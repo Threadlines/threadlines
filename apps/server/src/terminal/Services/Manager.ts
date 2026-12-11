@@ -84,6 +84,7 @@ export interface TerminalStartInput extends TerminalOpenInput {
 export class TerminalCommandRunError extends Schema.TaggedError<TerminalCommandRunError>()(
   "TerminalCommandRunError",
   {
+    unsupportedShell: Schema.optional(Schema.Boolean),
     message: Schema.String,
   },
 ) {}
@@ -102,6 +103,7 @@ export interface TerminalCommandRunInput {
   readonly runId: string;
   readonly mode: "run" | "insert";
   readonly dialect: "posix" | "powershell";
+  readonly requirePreferredShell?: boolean;
   readonly command: string;
   readonly cwd: string;
   readonly worktreePath?: string | null;

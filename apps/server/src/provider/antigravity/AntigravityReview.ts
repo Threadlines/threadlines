@@ -1,0 +1,121 @@
+import { existsSync } from "node:fs";
+import * as fs from "node:fs/promises";
+import { homedir } from "node:os";
+import { join, sep } from "node:path";
+import * as Effect from "effect/Effect";
+import {
+  makeSideRuntimeHome,
+  removeSideRuntimeHome,
+  SideRuntimeHomeError,
+} from "../sideRuntimeHome.ts";
+import { antigravityEnvironment, antigravityTokenPath } from "./AntigravityProfile.ts";
+import { antigravityLaunchArgs } from "./AntigravityRelease.ts";
+import {
+  antigravityCredentialEnvironment,
+  writeAntigravityProfileSettings,
+  type AntigravitySignInConfig,
+} from "./AntigravitySignInMethod.ts";
+import type { AntigravityUsageReader } from "./AntigravityUsage.ts";
+
+const launcher = "/usr/bin/sandbox-exec";
+export function supportsAntigravityReview(
+  platform: NodeJS.Platform,
+  binaryPath: string,
+  signIn: AntigravitySignInConfig,
+) {
+  return (
+    platform === "darwin" &&
+    !binaryPath.trim() &&
+    existsSync(launcher) &&
+    (signIn.method !== "agent-platform" || Boolean(signIn.key))
+  );
+}
+
+// The CLI starts outside the project. Deny child commands even if the agent
+// would run them without an ACP permission request. Only its own temporary
+// profile is writable. Paths are parameters, never sandbox source.
+const policy = `(version 1)
+(allow default)
+(deny file-write* process-exec appleevent-send)
+(deny file-read* (subpath (param "USER")))
+(allow file-read* (subpath (param "CHECKOUT")) (literal (param "AGENT")))
+(allow file-read* file-write* (subpath (param "TEMP")))
+(allow file-write* (literal "/dev/null"))
+(allow process-exec (literal (param "AGENT")))`;
+
+export function reviewSandboxArgs(input: { agent: string; checkout: string; temp: string }) {
+  return [
+    "-D",
+    "AGENT=" + input.agent,
+    "-D",
+    "CHECKOUT=" + input.checkout,
+    "-D",
+    "USER=" + homedir(),
+    "-D",
+    "TEMP=" + input.temp,
+    "-p",
+    policy,
+    input.agent,
+  ];
+}
+
+export const makeAntigravityReview = (input: {
+  executable: string;
+  checkout: string;
+  profileDir: string;
+  signIn: AntigravitySignInConfig;
+  usage: AntigravityUsageReader | undefined;
+}) =>
+  Effect.gen(function* () {
+    const temp = yield* Effect.acquireRelease(makeSideRuntimeHome("antigravity"), (home) =>
+      removeSideRuntimeHome(home).pipe(Effect.asVoid),
+    );
+    const cwd = join(temp, "review");
+    const profileDir = join(temp, ".gemini");
+    const [checkout, agent] = yield* Effect.tryPromise(async () => {
+      await fs.mkdir(cwd, { mode: 0o700 });
+      return Promise.all([fs.realpath(input.checkout), fs.realpath(input.executable)]);
+    });
+    if (checkout === sep || checkout === homedir() || temp.startsWith(checkout + sep)) {
+      return yield* Effect.fail(
+        new SideRuntimeHomeError(
+          "Choose a project folder separate from the review's temporary home.",
+        ),
+      );
+    }
+    yield* writeAntigravityProfileSettings(profileDir, input.signIn);
+    if (input.signIn.method === "oauth-personal" || input.signIn.method === "oauth-business") {
+      const target = antigravityTokenPath(profileDir);
+      const original = yield* Effect.tryPromise(async () => {
+        const token = await fs.readFile(antigravityTokenPath(input.profileDir), "utf8");
+        await fs.writeFile(target, token, { mode: 0o600 });
+        return token;
+      });
+      const save = input.usage?.saveReviewRenewal;
+      if (save)
+        yield* Effect.addFinalizer(() =>
+          Effect.tryPromise(() => fs.readFile(target, "utf8")).pipe(
+            Effect.flatMap((next) => (next === original ? Effect.void : save(original, next))),
+            Effect.ignore,
+          ),
+        );
+    }
+    return {
+      command: launcher,
+      args: [
+        ...reviewSandboxArgs({ temp, checkout, agent }),
+        ...antigravityLaunchArgs(profileDir),
+        "--include-default-customizations=false",
+      ],
+      env: antigravityEnvironment({
+        base: { HOME: temp, PATH: "/usr/bin:/bin", LANG: "en_US.UTF-8" },
+        profileDir,
+        tempDir: temp,
+        platform: "darwin",
+        credentials: antigravityCredentialEnvironment(input.signIn, {}),
+      }),
+      cwd,
+      inheritEnv: false,
+      shell: false,
+    };
+  });

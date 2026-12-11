@@ -60,6 +60,7 @@ export const PROJECT_NOTE_WRITE_TOOL_NAME = "project_note_write";
 
 /** The app's own tools: every local thread's own runtime gets them, room tools or not. */
 export const APP_TOOL_NAMES = [
+  "setup_status",
   GUIDE_TOOL_NAME,
   SETTINGS_CHANGE_TOOL_NAME,
   SECRET_REQUEST_TOOL_NAME,

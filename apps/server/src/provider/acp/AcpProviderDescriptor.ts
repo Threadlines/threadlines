@@ -641,6 +641,8 @@ export interface AcpSideRuntimeInput<Settings extends AcpProviderSettings> {
 
 /** A locked-down agent process for a room's side answer. */
 export interface AcpSideRuntime {
+  /** Keep project discovery out of an independent review. */
+  readonly sessionCwd?: string;
   /** Replaces the descriptor's `spawn` for this process. */
   readonly spawn: AcpSpawnInput;
   /**
@@ -728,6 +730,7 @@ export interface AcpProviderDescriptor<Settings extends AcpProviderSettings> {
    * adds the rest: only the room's read tools, every approval and question
    * declined, no mode changes, and a fresh start (never a fork).
    */
+  readonly supportsReview?: (settings: Settings) => boolean;
   readonly sideRuntime?: (
     input: AcpSideRuntimeInput<Settings>,
   ) => Effect.Effect<AcpSideRuntime, EffectAcpErrors.AcpError, Scope.Scope>;

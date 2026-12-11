@@ -1,0 +1,40 @@
+import type { OrchestrationThread } from "@threadlines/contracts";
+import { describe, expect, it } from "vite-plus/test";
+import { setupContext, setupProcessId, setupStatus } from "./setupStatus.ts";
+
+const thread = (state: string, payload: Record<string, unknown> = {}, worktreePath = "/checkout") =>
+  ({
+    worktreePath,
+    messages: [],
+    activities: [
+      {
+        kind: "setup-script." + state,
+        createdAt: "2026-01-01T00:00:00Z",
+        payload: { worktreePath: "/checkout", setupProcessId, ...payload },
+      },
+    ],
+  }) as unknown as OrchestrationThread;
+
+describe("worktree setup context", () => {
+  it("warns the first agent while the script starts and exposes the result on demand", () => {
+    expect(setupContext(thread("requested"))).toContain("setup_status");
+    expect(setupStatus(thread("started"))).toEqual({ status: "running" });
+    expect(setupStatus(thread("finished"))).toEqual({ status: "finished", exitCode: 0 });
+    const failed = thread("failed", { exitCode: 2, detail: "installation failed" });
+    expect(setupStatus(failed)).toEqual({
+      status: "failed",
+      exitCode: 2,
+      detail: "installation failed",
+    });
+    expect(setupContext(failed)).toContain("exit code 2");
+    expect(setupContext(failed)).not.toContain("installation failed");
+  });
+  it("ignores a different checkout and never promises a result for an untracked script", () => {
+    expect(setupStatus(thread("started", {}, "/elsewhere"))).toBeUndefined();
+    expect(setupStatus(thread("skipped"))).toBeUndefined();
+    expect(setupStatus(thread("started", { tracked: false }))).toEqual({ status: "unknown" });
+    expect(setupStatus(thread("started", { setupProcessId: "previous" }))).toEqual({
+      status: "unknown",
+    });
+  });
+});

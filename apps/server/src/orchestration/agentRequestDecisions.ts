@@ -217,6 +217,7 @@ export function decideAgentRequestSubmit(
         requestMessageId: command.message.messageId,
         ...(command.sideTurnId !== undefined ? { sideTurnId: command.sideTurnId } : {}),
         ...(command.batchId !== undefined ? { batchId: command.batchId } : {}),
+        ...(command.kind === "review" && command.replyAsMessage ? { replyAsMessage: true } : {}),
         ...(command.waitDeadlineAt !== undefined ? { waitDeadlineAt: command.waitDeadlineAt } : {}),
         createdAt: command.createdAt,
       },
@@ -893,7 +894,7 @@ export function settleAgentRequestForSideTurn(
         ? "failed"
         : "stopped";
   const settled = settledEvent(base, thread, request, mapped, settledAt, error);
-  // Nobody waits on a call for an invite's review, or for an answer that
+  // A background review, an invite's review, or an answer that
   // outran its call: it comes back to the caller as its next message, like a
   // hand-off's reply, unless Stop came since or it left. A failure (a crash
   // included) comes back too, so a caller told to expect an answer is not
@@ -912,7 +913,20 @@ export function settleAgentRequestForSideTurn(
   }
   const text =
     mapped === "answered" ? sideAnswerReplyText(answer?.text) : missingAnswerReplyText(error);
-  return [settled, ...replyEvents(base, thread, request, replyId, text, settledAt)];
+  const pending =
+    request.batchId === undefined
+      ? 0
+      : thread.agentRequests.open.filter(
+          (other) => other.requestId !== request.requestId && other.batchId === request.batchId,
+        ).length;
+  const reply = pending
+    ? text +
+      "\n\n" +
+      (pending === 1
+        ? "One other review is still pending."
+        : pending + " other reviews are still pending.")
+    : text;
+  return [settled, ...replyEvents(base, thread, request, replyId, reply, settledAt)];
 }
 
 /**

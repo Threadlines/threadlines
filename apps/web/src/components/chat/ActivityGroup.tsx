@@ -379,7 +379,10 @@ function SettledStretch({
   const lineItems = useMemo(() => activityLineItems(notable), [notable]);
   const lineCount = (summary !== null ? 1 : 0) + lineItems.length;
   const folds = folded && (lineCount > 1 || (foldLoneLine && lineItems.length > 0));
-  const stretch = useMemo(() => (folds ? summarizeStretch(steps) : null), [folds, steps]);
+  const stretch = useMemo(
+    () => (folds ? summarizeStretch(steps, foldOpen) : null),
+    [folds, steps, foldOpen],
+  );
   // Neither folded nor live (the Agents tab's last run): the newest lines
   // show, and the ones before them read as one folded line above.
   const earlierCount = stretch === null ? Math.max(0, lineItems.length - OPEN_TAIL_LINES) : 0;
@@ -390,9 +393,10 @@ function SettledStretch({
             lineItems
               .slice(0, earlierCount)
               .flatMap((item) => (item.kind === "step" ? [item.step] : item.steps)),
+            earlierOpen,
           )
         : null,
-    [earlierCount, lineItems],
+    [earlierCount, lineItems, earlierOpen],
   );
 
   if (summary === null && lineItems.length === 0) {

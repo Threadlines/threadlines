@@ -59,6 +59,19 @@ describe("OpenCodeTextGeneration", () => {
       };
 
       const textGen = yield* makeOpenCodeTextGeneration(manager);
+      // This older server only supports session generation. An independent
+      // review must stop before creating a session.
+      expect(
+        yield* Effect.isFailure(
+          textGen.generateReview({
+            operation: "review",
+            cwd,
+            modelSelection: { model: "openai/gpt-5" },
+            prompt: "Check the captured change.",
+          }),
+        ),
+      ).toBe(true);
+      expect(calls).toEqual([]);
       const result = yield* textGen.generateThreadTitle({
         cwd,
         message: "Audit our OpenCode integration",

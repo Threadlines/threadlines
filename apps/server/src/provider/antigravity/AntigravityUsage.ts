@@ -1370,6 +1370,8 @@ export class AntigravityBankedResetClaimError extends Data.TaggedError(
 }> {}
 
 export interface AntigravityUsageReader {
+  /** Keep a renewal from an isolated reviewer only while the original account is still current. */
+  readonly saveReviewRenewal?: (original: string, renewed: string) => Effect.Effect<void>;
   /**
    * The last reading for the sign-in on disk, never waiting on Google: it
    * reads only the token file, and starts a read in the background when one
@@ -2169,6 +2171,12 @@ export const makeAntigravityUsageReader = (
     return {
       status,
       refresh: Effect.asVoid(status),
+      saveReviewRenewal: (original: string, renewed: string) => {
+        const token = parseSavedToken(original);
+        return token
+          ? persistRenewedToken(token, renewed, generation).pipe(Effect.asVoid)
+          : Effect.void;
+      },
       reconcile,
       reset: Effect.gen(function* () {
         generation += 1;

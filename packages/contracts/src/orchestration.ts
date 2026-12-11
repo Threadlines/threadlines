@@ -2847,9 +2847,8 @@ export const OrchestrationAgentRequest = Schema.Struct({
   /** A review asked of several agents in one call: its requests share this. */
   batchId: Schema.optional(RoomAgentBatchId),
   /**
-   * An ask or review whose caller stopped waiting for it (the call ran out of
-   * time, or the user wrote to the caller): its answer comes back to the caller
-   * as a reply message, like an invite's review.
+   * A background review, or a call that stopped waiting. Its answer comes
+   * back to the caller as a reply message, like an invite's review.
    */
   replyAsMessage: Schema.optional(Schema.Boolean),
   /**
@@ -5687,6 +5686,8 @@ const ThreadAgentRequestSubmitCommand = Schema.Struct({
   batchId: Schema.optional(RoomAgentBatchId),
   /** Reviews and invites: what the reviewer gets besides the request. */
   reviewInput: Schema.optional(RoomReviewInput),
+  /** Deliver this review as a message even if it finishes during submission. */
+  replyAsMessage: Schema.optional(Schema.Boolean),
   /** Blocking asks and reviews: when the caller's tool-call wait expires. */
   waitDeadlineAt: Schema.optional(IsoDateTime),
   /**

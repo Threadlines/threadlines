@@ -40,6 +40,7 @@ import {
 import { startPiRpc } from "../provider/pi/PiRpc.ts";
 import {
   makeTextGenerationFromText,
+  REVIEW_GENERATION_TIMEOUT_MS,
   type TextGenerationRequest,
 } from "./TextGenerationFromText.ts";
 
@@ -66,6 +67,10 @@ export const makePiTextGeneration = (options: PiTextGenerationOptions) =>
     const generateText = (request: TextGenerationRequest) =>
       Effect.scoped(
         Effect.gen(function* () {
+          const timeout =
+            request.operation === "review"
+              ? Duration.millis(REVIEW_GENERATION_TIMEOUT_MS)
+              : GENERATION_TIMEOUT;
           const failure = (detail: string, cause?: unknown) =>
             new TextGenerationError({
               operation: request.operation,
@@ -91,13 +96,21 @@ export const makePiTextGeneration = (options: PiTextGenerationOptions) =>
             .makeTempFileScoped({ prefix: "threadlines-pi-text-prompt-", suffix: ".md" })
             .pipe(
               Effect.tap((filePath) =>
-                fileSystem.writeFileString(filePath, PI_TEXT_GENERATION_SYSTEM_PROMPT),
+                fileSystem.writeFileString(
+                  filePath,
+                  request.operation === "review"
+                    ? "Review only the supplied request and changes. You have no tools."
+                    : PI_TEXT_GENERATION_SYSTEM_PROMPT,
+                ),
               ),
               Effect.orElseSucceed(() => undefined),
             );
-          const utilityLaunchArgs = resolvePiExtensionLaunchArgs(options.launchArgs, (extPath) =>
-            path.isAbsolute(extPath) ? extPath : path.resolve(realCwd, extPath),
-          );
+          const utilityLaunchArgs =
+            request.operation === "review"
+              ? ["--no-extensions", "--no-skills", "--no-prompt-templates", "--no-context-files"]
+              : resolvePiExtensionLaunchArgs(options.launchArgs, (extPath) =>
+                  path.isAbsolute(extPath) ? extPath : path.resolve(realCwd, extPath),
+                );
           const launcher = yield* options.launch.pipe(
             Effect.mapError((error) => failure(error.message, error)),
           );
@@ -121,6 +134,8 @@ export const makePiTextGeneration = (options: PiTextGenerationOptions) =>
             rpc.request(command).pipe(Effect.mapError((error) => failure(error.detail, error)));
 
           const model = parsePiModelSlug(request.modelSelection.model);
+          if (!model && request.operation === "review")
+            return yield* failure("Choose a specific Pi provider and model for reviews.");
           if (model) {
             yield* ask({ type: "set_model", provider: model.provider, modelId: model.modelId });
           }
@@ -175,15 +190,13 @@ export const makePiTextGeneration = (options: PiTextGenerationOptions) =>
 
           const ack = decodePi(PiPromptAck)(
             yield* rpc
-              .request({ type: "prompt", message: request.prompt }, { timeout: GENERATION_TIMEOUT })
+              .request({ type: "prompt", message: request.prompt }, { timeout })
               .pipe(Effect.mapError((error) => failure(error.detail, error))),
           );
           if (Option.isSome(ack) && ack.value.disposition === "handled") {
             return yield* failure("Pi took the request for a command and did not answer it.");
           }
-          const finished = yield* Deferred.await(settled).pipe(
-            Effect.timeoutOption(GENERATION_TIMEOUT),
-          );
+          const finished = yield* Deferred.await(settled).pipe(Effect.timeoutOption(timeout));
           if (Option.isNone(finished)) return yield* failure("Pi did not answer in time.");
           if (modelError !== undefined) {
             return yield* failure(piTurnFailure(modelError, model?.provider).message);

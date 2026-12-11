@@ -8,6 +8,7 @@
  *
  * @module provider/Drivers/OpenCodeDriver
  */
+import { withSnapshotReviews } from "../snapshotReview.ts";
 import { homedir } from "node:os";
 import * as NodePath from "node:path";
 
@@ -176,6 +177,7 @@ const withInstanceIdentity =
   }) =>
   (snapshot: ServerProviderDraft): ServerProvider => ({
     ...snapshot,
+    roomReviewAccess: "snapshot",
     instanceId: input.instanceId,
     driver: DRIVER_KIND,
     ...(input.displayName ? { displayName: input.displayName } : {}),
@@ -697,7 +699,7 @@ export const OpenCodeDriver: ProviderDriver<OpenCodeSettings, OpenCodeDriverEnv>
         accentColor,
         enabled,
         snapshot,
-        adapter,
+        adapter: yield* withSnapshotReviews(adapter, instanceId, textGeneration.generateReview),
         textGeneration,
         authFlows: {
           flows: ["login"],

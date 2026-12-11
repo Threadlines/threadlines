@@ -7,6 +7,8 @@ import {
   MessageId,
   ProjectId,
   ProjectNoteSuggestionId,
+  ProviderDriverKind,
+  ProviderInstanceId,
   type ProjectNoteSuggestion,
   SideTurnId,
   ThreadId,
@@ -19,6 +21,7 @@ import type { LegendListRef } from "@legendapp/list/react";
 import { page, userEvent } from "vite-plus/test/browser";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vite-plus/test";
 import { render } from "vitest-browser-react";
+import { deriveProviderInstanceEntries } from "../../providerInstances";
 import { useUiStateStore } from "../../uiStateStore";
 import { __resetClientSettingsPersistenceForTests } from "../../hooks/useSettings";
 import { ThreadlinesFigure } from "../ThreadlinesFigure";
@@ -115,6 +118,14 @@ const timelineQueryClient = new QueryClient();
 
 function TimelineQueryProvider({ children }: { children: ReactNode }) {
   return <QueryClientProvider client={timelineQueryClient}>{children}</QueryClientProvider>;
+}
+
+async function waitForProductionStyles() {
+  await vi.waitFor(() => {
+    expect(
+      getComputedStyle(document.documentElement).getPropertyValue("--background").trim(),
+    ).not.toBe("");
+  });
 }
 
 function renderTimeline(ui: ReactElement) {
@@ -707,7 +718,24 @@ describe("MessagesTimeline", () => {
 
   it("names the step a side answer is on, on its one line, without moving Stop", async () => {
     const astra = ThreadParticipantId.make("7a0b1c2d-3e4f-4a5b-8c6d-7e8f9a0b1c2d");
+    await waitForProductionStyles();
     const sideTurnId = SideTurnId.make("side-live");
+    const [entry] = deriveProviderInstanceEntries([
+      {
+        driver: ProviderDriverKind.make("codex"),
+        instanceId: ProviderInstanceId.make("codex-work"),
+        displayName: "Codex · Work",
+        enabled: true,
+        installed: true,
+        status: "ready",
+        auth: { status: "authenticated" },
+        checkedAt: MESSAGE_CREATED_AT,
+        version: null,
+        models: [],
+        slashCommands: [],
+        skills: [],
+      },
+    ]);
     const roomAgents = new Map([
       [
         astra as string,
@@ -718,7 +746,7 @@ describe("MessagesTimeline", () => {
           left: false,
           guest: false,
           reasoning: null,
-          entry: undefined,
+          entry,
         },
       ],
     ]);
@@ -782,6 +810,22 @@ describe("MessagesTimeline", () => {
       expect(stop().getBoundingClientRect().right).toBe(stopAt.right);
       expect(stop().getBoundingClientRect().top).toBe(stopAt.top);
       expect(line().textContent).toMatch(/· \d+[smh]/u);
+
+      const review = {
+        ...reading("lock.ts"),
+        kind: "review" as const,
+        askedBy: { participantId: null },
+      };
+      await screen.rerender(timeline(review));
+      await expect.element(page.getByRole("button", { name: "Review", exact: true })).toBeVisible();
+      const toggle = page.getByRole("button", { name: /GPT-6-Astra · Reading/u }).element();
+      expect(toggle.querySelector("span svg")).not.toBeNull();
+      expect(toggle.textContent).toContain("W");
+      expect(
+        page.getByText("GPT-6-Astra · Reading lock.ts").element().getBoundingClientRect().width,
+      ).toBeGreaterThan(120);
+      await page.getByRole("button", { name: /GPT-6-Astra · Reading/u }).click();
+      await expect.element(page.getByText("Is the lock released on every path?")).toBeVisible();
     } finally {
       await screen.unmount();
     }

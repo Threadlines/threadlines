@@ -664,7 +664,7 @@ export function buildAcpProviderSnapshot<Settings extends AcpProviderSettings>(i
         : (input.descriptor.threadGoals.supportedForProbe?.(input.probe) ?? true)
           ? input.descriptor.threadGoals.capabilities
           : null;
-  return buildServerProvider({
+  const provider = buildServerProvider({
     driver: input.descriptor.driverKind,
     presentation: input.descriptor.presentation,
     enabled: input.settings.enabled,
@@ -691,6 +691,9 @@ export function buildAcpProviderSnapshot<Settings extends AcpProviderSettings>(i
       ...(input.probe.latestVersion ? { latestVersion: input.probe.latestVersion } : {}),
     },
   });
+  return input.descriptor.supportsReview?.(input.settings) && input.descriptor.sideRuntime
+    ? { ...provider, roomReviewAccess: "checkout" }
+    : provider;
 }
 
 export const checkAcpProviderStatus = <Settings extends AcpProviderSettings>(

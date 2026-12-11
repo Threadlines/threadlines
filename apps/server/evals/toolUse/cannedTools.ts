@@ -91,6 +91,7 @@ export function makeCannedRoomHandlers(
       })) as unknown as HandlerOf<K>;
 
   return RoomEndpointToolkit.toLayer({
+    setup_status: answer("setup_status", () => ({ status: "none" })),
     room_agents: answer("room_agents", () => ({
       outcome: "ok",
       agents: [
@@ -101,6 +102,7 @@ export function makeCannedRoomHandlers(
           model: "your model",
           status: "working",
           canAnswer: true,
+          canReview: true,
           roomTools: "attached",
           you: true,
         },
@@ -111,6 +113,7 @@ export function makeCannedRoomHandlers(
           model: "gpt-6.1-sol",
           status: "idle",
           canAnswer: true,
+          canReview: true,
           roomTools: "next_turn",
           you: false,
         },

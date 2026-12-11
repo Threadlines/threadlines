@@ -151,6 +151,7 @@ export interface WorkLogEntry {
   detail?: string;
   command?: string;
   rawCommand?: string;
+  commandCwd?: string;
   /** The plain label the agent wrote for a shell command ("Check both PRs'
    *  branches on GitHub"). Claude writes one for nearly every command; Codex
    *  writes none, and the timeline reads its wording off the command. */
@@ -3185,6 +3186,12 @@ function toDerivedWorkLogEntry(
   }
   if (commandPreview.command) {
     entry.command = commandPreview.command;
+    const data = asRecord(payload?.data);
+    const item = asRecord(data?.item);
+    const cwd = asTrimmedString(
+      item?.cwd ?? data?.cwd ?? payload?.cwd ?? asRecord(data?.input)?.cwd,
+    );
+    if (cwd) entry.commandCwd = cwd;
   }
   if (commandPreview.rawCommand) {
     entry.rawCommand = commandPreview.rawCommand;
@@ -3213,7 +3220,10 @@ function toDerivedWorkLogEntry(
         entry.exitCode = resolvedExitCode;
       }
     }
-  } else if (activity.kind === "tool.updated" && itemType === "command_execution") {
+  } else if (
+    (activity.kind === "tool.updated" || activity.kind === "tool.completed") &&
+    itemType === "command_execution"
+  ) {
     const itemAggregatedOutput = asTrimmedString(
       asRecord(asRecord(payload?.data)?.item)?.aggregatedOutput,
     );
@@ -4344,7 +4354,10 @@ function mcpContentText(content: unknown): string | null {
  */
 function extractMcpToolResultText(payload: Record<string, unknown> | null): string | null {
   const data = asRecord(payload?.data);
-  const result = asRecord(asRecord(data?.item)?.result) ?? asRecord(data?.result);
+  const item = asRecord(data?.item);
+  const error = asTrimmedString(asRecord(item?.error)?.message);
+  if (error) return error;
+  const result = asRecord(item?.result) ?? asRecord(data?.result);
   if (!result) {
     const rawOutput = data?.rawOutput;
     if (rawOutput !== undefined && rawOutput !== null) {

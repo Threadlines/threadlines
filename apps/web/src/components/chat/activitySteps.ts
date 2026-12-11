@@ -113,6 +113,7 @@ export interface ActivityStepDetail {
 }
 
 export interface ActivityStep {
+  readonly retryKey?: string;
   readonly id: string;
   /** Looking around: folds into the group's summary sentence instead of
    *  taking a line of its own. */
@@ -206,7 +207,7 @@ function withOutcome(
   if (!outcome.failed) {
     return { ...draft, detail };
   }
-  const errorText = output?.replace(/<\/?tool_use_error>/gu, "");
+  const errorText = (output && toolFailureText(output))?.replace(/<\/?tool_use_error>/gu, "");
   return {
     ...draft,
     label: failedPhrase(phrase(draft.label, draft.liveLabel ?? draft.label), null),
@@ -470,6 +471,8 @@ function roomToolDraft(tool: string, agent: string | null): StepDraft | null {
     case "scheduled_run_finish":
       return routine(phrase("Finished the scheduled run", "Finishing the scheduled run"), "clock");
     // The app guide: an agent looking up how Threadlines works.
+    case "setup_status":
+      return routine(phrase("Checked worktree setup", "Checking worktree setup"));
     case "app_guide":
       return routine(
         phrase("Looked it up in the Threadlines guide", "Looking it up in the Threadlines guide"),
@@ -870,6 +873,17 @@ function roomToolAgent(
   call: Pick<ResolvedMcpCall, "args" | "structuredArgs">,
   roomAgentNames: ActivityStepOptions["roomAgentNames"],
 ): string | null {
+  const args = isRecord(call.structuredArgs)
+    ? call.structuredArgs
+    : parseJsonObject(call.args ?? "");
+  if (Array.isArray(args?.agents)) {
+    const names = args.agents.slice(0, 3).flatMap((agent) => {
+      if (typeof agent !== "string") return [];
+      const name = roomToolAgent({ structuredArgs: { agent }, args: null }, roomAgentNames);
+      return name ? [name] : [];
+    });
+    return names.length ? joinWords(names) : null;
+  }
   const named = agentArgument(call);
   if (named === null) return null;
   // An id in quotes or before a stray comma is still an id to whoever reads
@@ -1021,6 +1035,18 @@ export function mcpCallLiveLabel(name: string, detail?: string | null): string |
 
 function mcpDraft(rawCall: ResolvedMcpCall, options: StepWordingOptions = {}): StepDraft {
   const call = unwrapCompactMcpCall(rawCall);
+  if (call.server === "codex_apps" && call.tool.startsWith("github.")) {
+    return mcpDraft(
+      {
+        ...call,
+        server: "github",
+        tool: call.tool.slice(7),
+        callText:
+          call.callText ?? `${call.server} · ${call.tool}${call.args ? `: ${call.args}` : ""}`,
+      },
+      options,
+    );
+  }
   const tool = call.tool.toLowerCase();
   const callText =
     call.callText ?? `${call.server} · ${call.tool}${call.args ? `: ${call.args}` : ""}`;
@@ -1670,7 +1696,19 @@ export function activityStepFromWorkLogEntry(
   const draft = entry.blocked
     ? blockedDraft(entry, entryDraft(entry, options, false), entry.blocked)
     : entryDraft(entry, options, failed);
-  return finishStep(entry.id, draft, timing);
+  const step = finishStep(entry.id, draft, timing);
+  const command = entry.rawCommand ?? entry.command;
+  if (
+    step.icon === "command" &&
+    command &&
+    !entry.blocked &&
+    (failed || entry.executionState === "completed") &&
+    !command.endsWith("...") &&
+    !command.endsWith("…")
+  ) {
+    return { ...step, retryKey: JSON.stringify([entry.turnId, entry.commandCwd, command]) };
+  }
+  return step;
 }
 
 /**
@@ -1708,6 +1746,23 @@ function blockedDraft(
     liveLabel: wording.live,
     detail,
   };
+}
+
+function toolFailureText(text: string): string {
+  const result = parseJsonObject(text);
+  if (!result) return text;
+  const error = isRecord(result.error_data)
+    ? result.error_data
+    : isRecord(result.error)
+      ? result.error
+      : result;
+  const message = [error.message, error.detail, result.error, result.detail, result.message].find(
+    (value): value is string => typeof value === "string" && !!value.trim(),
+  );
+  const status = error.status ?? result.status;
+  return message && typeof status !== "object" && /^[45]\d\d$/u.test(String(status))
+    ? `HTTP ${String(status)}: ${message}`
+    : (message ?? text);
 }
 
 function entryDraft(entry: WorkLogEntry, options: ActivityStepOptions, failed: boolean): StepDraft {
@@ -1770,7 +1825,36 @@ function entryDraft(entry: WorkLogEntry, options: ActivityStepOptions, failed: b
     return editDraft(entry, options);
   }
 
-  const outcome = { failed, output: entry.outputPreview };
+  if (entry.toolResult && threadlinesRoomToolOf(entry) === "room_review") {
+    const result = parseJsonObject(entry.toolResult);
+    const reviews = Array.isArray(result?.reviews) ? result.reviews : [result];
+    const unavailable = reviews.filter(
+      (r) =>
+        isRecord(r) &&
+        ["refused", "busy", "failed", "stopped", "timeout"].includes(String(r.outcome)),
+    );
+    if (unavailable.length) {
+      const names = unavailable.flatMap((r) =>
+        isRecord(r.agent) && typeof r.agent.name === "string" ? [truncate(r.agent.name, 40)] : [],
+      );
+      const why = unavailable
+        .map((r) => r.detail)
+        .filter((d): d is string => typeof d === "string")
+        .join("\n");
+      return {
+        routine: false,
+        icon: "warning",
+        tone: "warning",
+        label: names.length ? `${joinWords(names)} couldn't review` : "Review unavailable",
+        note: why ? truncate(why, 160) : null,
+        detail: { output: why },
+      };
+    }
+  }
+  const outcome = {
+    failed,
+    output: failed ? (entry.toolResult ?? entry.outputPreview) : entry.outputPreview,
+  };
 
   if (entry.itemType === "image_view" || (entry.images?.length ?? 0) > 0) {
     const name = entry.detail && looksLikePath(entry.detail) ? pathBasename(entry.detail) : null;
@@ -2290,7 +2374,10 @@ const OTHER_STEP_WORDS: Partial<Record<ActivityIcon, (count: number) => string>>
  * 1 of 12 tests failed"). A rerun check counts once, by its last result.
  * Failures stay red and blocks amber.
  */
-export function summarizeStretch(steps: ReadonlyArray<ActivityStep>): StretchPart[] {
+export function summarizeStretch(
+  steps: ReadonlyArray<ActivityStep>,
+  expanded = false,
+): StretchPart[] {
   const { routine, notable } = partitionActivitySteps(steps);
   const parts: Array<{
     id: string;
@@ -2347,11 +2434,38 @@ export function summarizeStretch(steps: ReadonlyArray<ActivityStep>): StretchPar
     if (step.tone === "fail")
       parts.push({ id: `check:${step.checkKey}`, text: step.label, tone: "fail" });
   }
-  const failures = notable.filter((step) => step.tone === "fail" && step.checkKey === null);
+  // Keep every attempt in the expanded list. Only an identical, completed
+  // command in this stretch can replace a failed attempt in the summary.
+  const reruns = new Map<string, ActivityStep>();
+  let recovered = 0;
+  for (const step of notable) {
+    if (!step.retryKey) continue;
+    if (step.tone !== "fail" && reruns.get(step.retryKey)?.tone === "fail") recovered++;
+    reruns.set(step.retryKey, step);
+  }
+  if (recovered > 0) {
+    parts.push({
+      id: "retries",
+      text: recovered === 1 ? "1 retry succeeded" : `${recovered} retries succeeded`,
+      tone: "neutral",
+    });
+  }
+  const failures = notable.filter(
+    (step) =>
+      step.tone === "fail" &&
+      step.checkKey === null &&
+      (!step.retryKey || reruns.get(step.retryKey) === step),
+  );
   if (failures.length > 0) {
     parts.push({
       id: "failures",
-      text: failures.length === 1 ? failures[0]!.label : `${failures.length} steps failed`,
+      // The expanded list already names the action and shows its error.
+      text:
+        failures.length === 1
+          ? expanded
+            ? "1 step failed"
+            : failures[0]!.label
+          : `${failures.length} steps failed`,
       tone: "fail",
     });
   }

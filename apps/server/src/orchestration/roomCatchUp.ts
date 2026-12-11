@@ -168,7 +168,7 @@ export function agentMessageFrame(
     case "invite":
       return `The message below is ${name}'s independent review, which you asked for. It saw none of this conversation, only your request and the changes.`;
     case "review":
-      return `The message below is ${name}'s independent review, which you asked for. It came back after your call stopped waiting for it. It saw none of this conversation, only your request and the changes.`;
+      return `The message below is ${name}'s independent review, which you asked for. It saw none of this conversation, only your request and the changes.`;
     case "ask":
       return `The message below is ${name}'s answer to what you asked it. It came back after your call stopped waiting for it.`;
     case "hand_off":
@@ -448,7 +448,7 @@ export function buildRoomCatchUp(input: RoomCatchUpInput): RoomCatchUp | undefin
             ? `${nameOf(input.askedBy)} is working in this checkout and is asking you this, on the user's behalf.`
             : `The user is asking you something on the side while ${nameOf(input.workingParticipantId ?? null)} is working in this checkout.`
         } Answer it. You can look through the checkout, but nothing you do can change it, and you cannot ask questions. The files may be mid-edit, so treat what you read as a snapshot, not a finished result.`
-      : "Only one agent works at a time, in the same checkout, so the files already reflect the others' changes.",
+      : "One agent at a time can edit the shared checkout. For independent reviews, check room_agents and call room_review once with up to three available reviewers in agents. They review in parallel while you work. Each reply arrives as a message unless you set wait to true.",
     sideWaitNote,
     currentFrame ?? "",
     joining

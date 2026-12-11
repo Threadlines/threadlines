@@ -9,13 +9,16 @@ import type { RoomReviewInput } from "@threadlines/contracts";
 
 import { formatSideWaitWindow } from "./roomCatchUp.ts";
 
-const PREAMBLE = [
-  "You are doing an independent review for a Threadlines room.",
-  "You were not shown the conversation that led here, on purpose: judge the work on its own.",
-  "You can read the checkout and use room_diff, but you cannot change anything or ask questions.",
-  "Report concrete findings with evidence (file and line). Keep defects apart from preferences.",
-  "Say plainly if you find nothing wrong.",
-].join(" ");
+const preamble = (snapshotOnly: boolean) =>
+  [
+    "You are doing an independent review for a Threadlines room.",
+    "You were not shown the conversation that led here, on purpose: judge the work on its own.",
+    snapshotOnly
+      ? "You only have the request and captured changes. You have no checkout or tools. State any missing evidence."
+      : "You can read the checkout and use room_diff, but you cannot change anything or ask questions.",
+    "Report concrete findings with evidence (file and line). Keep defects apart from preferences.",
+    "Say plainly if you find nothing wrong.",
+  ].join(" ");
 
 export type ReviewCallerWait =
   | { readonly kind: "waiting"; readonly remainingSeconds: number }
@@ -35,7 +38,10 @@ export function describeReviewBasis(input: RoomReviewInput): string {
 export function buildIndependentReviewPrompt(
   request: string,
   input: RoomReviewInput | undefined,
-  options?: { readonly callerWait?: ReviewCallerWait | undefined },
+  options?: {
+    readonly snapshotOnly?: boolean | undefined;
+    readonly callerWait?: ReviewCallerWait | undefined;
+  },
 ): string {
   const waitClause =
     options?.callerWait === undefined
@@ -45,7 +51,13 @@ export function buildIndependentReviewPrompt(
         : " Your review arrives as a message to the asking agent when you finish, and is visible in the room.";
   const basis =
     input === undefined
-      ? "No changes were captured for this review; read the checkout as it is."
+      ? options?.snapshotOnly
+        ? "No changes were captured."
+        : "No changes were captured for this review; read the checkout as it is."
       : `What to review: ${describeReviewBasis(input)}.\n\n${input.diff}`;
-  return [`${PREAMBLE}${waitClause}`, `The request:\n${request}`, basis].join("\n\n");
+  return [
+    `${preamble(options?.snapshotOnly === true)}${waitClause}`,
+    `The request:\n${request}`,
+    basis,
+  ].join("\n\n");
 }

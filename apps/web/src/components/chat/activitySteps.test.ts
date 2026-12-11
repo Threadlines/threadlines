@@ -46,6 +46,60 @@ function command(
 }
 
 describe("shell commands", () => {
+  it("uses the failure instead of progress, JSON or script source", () => {
+    expect(
+      command("cat > build <<'EOF'\nlet logos = []\nEOF\nbash build", {
+        executionState: "failed",
+        outputPreview:
+          '{"body":"Error: wrong error"}\nProgress: resolved 1\nbash: root: unbound variable',
+      }),
+    ).toMatchObject({ label: "Couldn't run a shell script", note: "bash: root: unbound variable" });
+    expect(command("cat > build <<'EOF'\nvp lint\nEOF\nvp run typecheck")?.label).toBe(
+      "Typecheck passed",
+    );
+    expect(
+      command("node build", {
+        executionState: "failed",
+        outputPreview: '{"request":"posted"}\nProgress: resolved 1',
+        exitCode: 1,
+      })?.note,
+    ).toBe("Exit code 1");
+    const result = JSON.stringify({
+      error_data: { status: "403", message: "Resource not accessible by integration" },
+    });
+    expect(
+      activityStepFromWorkLogEntry(
+        entry({
+          itemType: "mcp_tool_call",
+          executionState: "failed",
+          detail: "codex_apps · github.create_pull_request: title=Fix",
+          toolResult: result,
+        }),
+      ),
+    ).toMatchObject({
+      note: "HTTP 403: Resource not accessible by integration",
+      label: "Couldn't create pull request in GitHub",
+    });
+  });
+
+  it("keeps failures until the identical command finishes successfully", () => {
+    const failed = command("node build.mjs", { executionState: "failed" })!;
+    const hasFailure = (next: NonNullable<ReturnType<typeof command>>) =>
+      summarizeStretch([failed, next]).some((part) => part.tone === "fail");
+    expect(summarizeStretch([failed], true)).toMatchObject([
+      { text: "1 step failed", tone: "fail" },
+    ]);
+    expect(summarizeStretch([failed, command("node build.mjs")!])).toContainEqual(
+      expect.objectContaining({ text: "1 retry succeeded", tone: "neutral" }),
+    );
+    expect(hasFailure(command("node build.mjs")!)).toBe(false);
+    expect(hasFailure(command("node build.mjs", { commandCwd: "/other" })!)).toBe(true);
+    expect(hasFailure(command("node build.mjs", { rawCommand: "node build.mjs --dry-run" })!)).toBe(
+      true,
+    );
+    expect(hasFailure(command("node build.mjs --dry-run")!)).toBe(true);
+    expect(hasFailure(command("node build.mjs", { executionState: "running" })!)).toBe(true);
+  });
   it("folds a read-only lookup under the label the agent wrote", () => {
     const step = command(
       "cd /c/repo && gh pr view 292 --json number,headRefName && gh pr view 291 --json number",
@@ -460,6 +514,17 @@ describe("other steps", () => {
         entry({ itemType: "mcp_tool_call", executionState: "running", detail, ...overrides }),
       );
 
+    expect(
+      room("threadlines_room · room_review", {
+        executionState: "completed",
+        toolResult: JSON.stringify({
+          reviews: [
+            { outcome: "continuing", agent: { name: "Fable" } },
+            { outcome: "refused", agent: { name: "Gemini" }, detail: "Sign in first." },
+          ],
+        }),
+      }),
+    ).toMatchObject({ label: "Gemini couldn't review", tone: "warning", note: "Sign in first." });
     // Claude names the call `server · tool: args`.
     expect(room("threadlines_room · room_review: agent=GPT-6-Astra 2")).toMatchObject({
       routine: false,
