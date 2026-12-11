@@ -2107,7 +2107,9 @@ export default function ChatView(props: ChatViewProps) {
         severity:
           activeEnvironmentUnavailableState.connectionState === "error" ? "error" : "warning",
         lead: `${activeEnvironmentUnavailableState.label} is ${isConnecting ? "connecting" : "disconnected"}.`,
-        detail: "Reconnect this environment before sending messages or running actions.",
+        detail: isReconnecting
+          ? "Wait for the connection before sending messages or running actions."
+          : "Reconnect before sending messages or running actions.",
         actions: (
           <Button
             size="xs"

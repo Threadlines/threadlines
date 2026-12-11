@@ -26,6 +26,7 @@ import {
   useSavedEnvironmentRegistryStore,
   useSavedEnvironmentRuntimeStore,
 } from "../environments/runtime";
+import { updateSettings } from "../hooks/useSettings";
 import { useStore } from "../store";
 import { type NormalizedWsRpcRequestBody } from "../../test/wsRpcHarness";
 
@@ -101,6 +102,46 @@ function fleetInboundLink(
 
 describe("ChatView (full app): Fleet and computer links", () => {
   registerChatViewSuiteHooks();
+
+  it("keeps saved chats visible and shows the computer's connection in the inbox", async () => {
+    const environmentId = FLEET_REMOTE_ENVIRONMENT_ID;
+    const remoteThreadId = "thread-offline" as ThreadId;
+    const mounted = await mountChatView({
+      viewport: WIDE_FOOTER_VIEWPORT,
+      snapshot: createSnapshotForTargetUser({
+        targetMessageId: "msg-user-offline" as MessageId,
+        targetText: "offline",
+      }),
+    });
+
+    try {
+      await waitForServerConfigToApply();
+      await saveFleetComputers([
+        { environmentId, label: "Windows PC", os: "windows", state: "disconnected" },
+      ]);
+      injectRemoteEnvironmentThreads(environmentId, [
+        { id: remoteThreadId, title: "Sign the installer" },
+      ]);
+      const row = page.getByTestId(`thread-row-${remoteThreadId}`);
+      await expect.element(row).toBeVisible();
+      await expect.element(row.getByLabelText("Windows PC · Offline")).toBeVisible();
+      updateSettings({ sidebarGrouping: "computer" });
+      const header = page.getByTestId(`inbox-group-computer:${environmentId}`);
+      await expect.element(page.getByTestId(`thread-row-${remoteThreadId}`)).toBeVisible();
+      await expect.element(header).toBeVisible();
+      await expect.element(header).toMatchTextContent("Offline");
+      setSidebarThreadWork(environmentId, remoteThreadId, "needs-you");
+      await expect.element(header).toMatchTextContent("1 needs you");
+      const runtime = useSavedEnvironmentRuntimeStore.getState();
+      runtime.patch(environmentId, { connectionState: "connecting" });
+      await expect.element(header).toMatchTextContent("Reconnecting");
+      runtime.patch(environmentId, { connectionState: "connected" });
+      await expect.element(header).not.toMatchTextContent("Reconnecting");
+      await expect.element(row.getByLabelText("Windows PC", { exact: true })).toBeVisible();
+    } finally {
+      await mounted.cleanup();
+    }
+  });
 
   it("pauses the fleet's traveling dots while the window is in the background", async () => {
     const workingThreadId = "thread-fleet-paused" as ThreadId;

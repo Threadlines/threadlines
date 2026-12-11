@@ -168,6 +168,30 @@ export function savedComputerNeedsNewCode(
   );
 }
 
+export const savedComputerStatusLabels: Record<FleetConnection, string | null> = {
+  connected: null,
+  offline: "Offline",
+  reconnecting: "Reconnecting",
+  "needs-code": "Needs code",
+};
+
+export function savedComputerConnection(
+  record: SavedEnvironmentRecord,
+  runtime: SavedEnvironmentRuntimeState | undefined,
+): FleetConnection {
+  const connectionState = runtime?.connectionState ?? "disconnected";
+  // A relay computer parked in an offline hold still offers Stop trying via
+  // waitingToReconnect, but reads offline on the graph until an active retry runs.
+  const waitingDirect = !record.relay && runtime?.waitingToReconnect === true;
+  return connectionState === "connected"
+    ? "connected"
+    : connectionState === "connecting" || waitingDirect
+      ? "reconnecting"
+      : savedComputerNeedsNewCode(record, runtime)
+        ? "needs-code"
+        : "offline";
+}
+
 /**
  * A computer saved under Settings › Connections, with its live connection.
  * It goes by the name the user gave it there, as everywhere else in the app:
@@ -179,25 +203,13 @@ export function savedComputerInput(
   runtime: SavedEnvironmentRuntimeState | undefined,
   recentStall: ReceivedComputerStall | null = null,
 ): FleetComputerInput {
-  const connectionState = runtime?.connectionState ?? "disconnected";
-  // A relay computer parked in an offline hold still offers Stop trying via
-  // waitingToReconnect, but reads offline on the graph until an active retry runs.
-  const waitingDirect = !record.relay && runtime?.waitingToReconnect === true;
-  const connection: FleetConnection =
-    connectionState === "connected"
-      ? "connected"
-      : connectionState === "connecting" || waitingDirect
-        ? "reconnecting"
-        : savedComputerNeedsNewCode(record, runtime)
-          ? "needs-code"
-          : "offline";
   return {
     id: record.environmentId,
     environmentId: record.environmentId,
     kind: "computer",
     label: record.label.trim() || runtime?.descriptor?.label || "Computer",
     glyph: glyphForPlatform(runtime?.descriptor ?? null),
-    connection,
+    connection: savedComputerConnection(record, runtime),
     route:
       runtime?.route === "direct"
         ? "network"

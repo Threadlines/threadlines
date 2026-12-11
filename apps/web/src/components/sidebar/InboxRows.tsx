@@ -5,6 +5,8 @@ import {
   ChevronRightIcon,
   Clock3Icon,
   CloudIcon,
+  CloudOffIcon,
+  CloudSyncIcon,
   CornerDownRightIcon,
   CrownIcon,
   LinkIcon,
@@ -41,6 +43,7 @@ import { OutsideOriginMark } from "../outsideAgents/AssistantMark";
 import { isThreadSessionStarting } from "../../lib/threadSort";
 import { isSidebarThreadRunning, selectProjectByRef, useStore } from "../../store";
 import { useWatchPullRequestsWhileShown } from "../../lib/pullRequestWatch";
+import { savedComputerConnection, savedComputerStatusLabels } from "../fleet/fleet.logic";
 import { usePrimaryEnvironmentId } from "../../environments/primary";
 import {
   useSavedEnvironmentRegistryStore,
@@ -362,23 +365,30 @@ function useThreadProject(thread: SidebarThreadSummary): { cwd: string; name: st
  */
 export function ThreadEnvironmentBadge(props: { thread: SidebarThreadSummary }) {
   const primaryEnvironmentId = usePrimaryEnvironmentId();
-  const runtimeLabel = useSavedEnvironmentRuntimeStore(
-    (state) => state.byId[props.thread.environmentId]?.descriptor?.label ?? null,
-  );
-  const savedLabel = useSavedEnvironmentRegistryStore(
-    (state) => state.byId[props.thread.environmentId]?.label ?? null,
+  const environmentId = props.thread.environmentId;
+  const record = useSavedEnvironmentRegistryStore((state) => state.byId[environmentId]);
+  const { runtimeLabel, connection } = useSavedEnvironmentRuntimeStore(
+    useShallow((state) => ({
+      runtimeLabel: state.byId[environmentId]?.descriptor?.label,
+      connection: record
+        ? savedComputerConnection(record, state.byId[environmentId])
+        : ("connected" as const),
+    })),
   );
   if (primaryEnvironmentId === null || props.thread.environmentId === primaryEnvironmentId) {
     return null;
   }
 
-  const label = runtimeLabel ?? savedLabel ?? "Remote";
+  const name = runtimeLabel ?? record?.label ?? "Remote";
+  const status = savedComputerStatusLabels[connection];
+  const label = status ? `${name} · ${status}` : name;
+  const Icon = connection === "reconnecting" ? CloudSyncIcon : status ? CloudOffIcon : CloudIcon;
   return (
     <Tooltip>
       <TooltipTrigger
         render={<span aria-label={label} className="inline-flex items-center justify-center" />}
       >
-        <CloudIcon className="block size-3 text-muted-foreground/50" />
+        <Icon className="block size-3 text-muted-foreground/50" />
       </TooltipTrigger>
       <TooltipPopup side="top">{label}</TooltipPopup>
     </Tooltip>

@@ -8,6 +8,7 @@
  */
 import type { EnvironmentId } from "@threadlines/contracts";
 
+import { useSavedEnvironmentRuntimeStore } from "../environments/runtime/catalog";
 import { getSavedEnvironmentRecord, reconnectSavedEnvironment } from "./computerReconnectClient";
 import {
   failureNotice,
@@ -37,21 +38,41 @@ export async function reconnectComputer(
   // Every phase names its own fields: an update keeps any it doesn't name.
   const show = (notice: NoticeAddOptions, inPlace: boolean) => {
     const next = { description: undefined, actionProps: undefined, ...notice };
-    if (inPlace && noticeId) toastManager.update(noticeId, next);
-    else toastManager.add(next);
+    if (!inPlace || !noticeId) return toastManager.add(next);
+    toastManager.update(noticeId, next);
+    return noticeId;
   };
   const outcome = reconnectSavedEnvironment(environmentId).then(
     () => ({ connected: true as const }),
     (error: unknown) => ({ connected: false as const, error }),
   );
   const report = (result: Awaited<typeof outcome>, inPlace: boolean) => {
+    // A cancelled attempt can finish normally. Check the same state as
+    // the composer at the moment we report the result.
+    const runtime = useSavedEnvironmentRuntimeStore.getState().byId[environmentId];
+    if (result.connected && runtime?.connectionState === "connected") {
+      const id = show({ type: "success", title: `Reconnected to ${label}` }, inPlace);
+      // A brief recovery can end while the notice is still on screen.
+      // Subscribe only if the user hasn't already dismissed the notice.
+      toastManager.update(id, () => ({
+        onClose: useSavedEnvironmentRuntimeStore.subscribe(({ byId }) => {
+          if (byId[environmentId]?.connectionState !== "connected") toastManager.close(id);
+        }),
+      }));
+      return true;
+    }
+    if (result.connected && runtime?.connectionState === "connecting") {
+      show({ type: "warning", title: `Still reconnecting to ${label}` }, inPlace);
+      return false;
+    }
     show(
-      result.connected
-        ? { type: "success", title: `Reconnected to ${label}` }
-        : failureNotice({ title: `Couldn't reconnect to ${label}`, error: result.error }),
+      failureNotice({
+        title: `Couldn't reconnect to ${label}`,
+        error: result.connected ? (runtime?.lastError ?? undefined) : result.error,
+      }),
       inPlace,
     );
-    return result.connected;
+    return false;
   };
   if (!noticeId) return report(await outcome, false);
 

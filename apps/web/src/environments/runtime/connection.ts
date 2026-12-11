@@ -175,6 +175,8 @@ export function createEnvironmentConnection(
 
   const cleanup = () => {
     disposed = true;
+    // No more snapshots can arrive to finish a pending reconnect.
+    bootstrapGate.reject(new Error("The computer disconnected before it finished connecting."));
     unsubShell();
     unsubTerminalEvent();
     unsubLifecycle();
