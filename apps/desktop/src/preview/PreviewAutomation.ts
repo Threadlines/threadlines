@@ -241,11 +241,14 @@ const NO_TEXT_FIELD =
 /** The CDP object group holding the field an agent left focused in a frame. */
 const FRAME_FIELD_OBJECT_GROUP = "threadlines-frame-field";
 /**
- * Finds the element holding focus, following open shadow roots and frames
- * the script can reach into, when it is inside a frame: null for one in the
- * top document (pass `true` from the top frame) or for no element at all.
+ * The element holding focus in the document the script runs in, following
+ * open shadow roots and the frames it can reach into. A frame it cannot reach
+ * into (one from another site) is returned as the frame's element, to be
+ * followed through that frame's own session. With `skipOwnDocument`, an
+ * element in the script's own document counts as nothing: focus on the top
+ * page needs no remembering.
  */
-const frameFieldScript = (fromTopFrame: boolean) => `(() => {
+const focusedElementScript = (skipOwnDocument: boolean) => `(() => {
   let element = document.activeElement;
   for (let depth = 0; depth < 16 && element !== null; depth += 1) {
     if (element.shadowRoot && element.shadowRoot.activeElement) {
@@ -259,11 +262,11 @@ const frameFieldScript = (fromTopFrame: boolean) => `(() => {
     } catch {
       inner = null;
     }
-    if (inner === null) break;
+    if (inner === null) return element;
     element = inner.activeElement;
   }
   if (element === null || element === element.ownerDocument.body || element === element.ownerDocument.documentElement) return null;
-  return ${fromTopFrame} && element.ownerDocument === document ? null : element;
+  return ${skipOwnDocument} && element.ownerDocument === document ? null : element;
 })()`;
 /**
  * Run on that field. "kept" when it still has focus in its own document, so
@@ -278,6 +281,17 @@ const REFOCUS_FRAME_FIELD_FUNCTION = `function () {
   this.focus({ preventScroll: true });
   return root.activeElement === this ? "restored" : "gone";
 }`;
+/** The world the focused field is looked for in, in a frame its parent's script cannot reach. */
+const FRAME_FIELD_WORLD_NAME = "threadlines-frame-field";
+/** How long one frame gets to say whether it shows the text `waitFor` waits for. */
+const FRAME_TEXT_TIMEOUT_MS = 1_000;
+/** The world `waitFor` reads a frame's text in. */
+const FRAME_TEXT_WORLD_NAME = "threadlines-frame-text";
+/** A frame in `Page.getFrameTree`, and the frames inside it. */
+interface FrameTreeNode {
+  readonly frame?: { readonly id?: string };
+  readonly childFrames?: ReadonlyArray<FrameTreeNode>;
+}
 /** How long keys wait for focus to go back to the field in a frame. */
 const FRAME_FIELD_FOCUS_WAIT_MS = 250;
 const FRAME_FIELD_FOCUS_LOST =
@@ -1185,8 +1199,9 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
       // On arrival, before anything that waits: the focus is right behind.
       holdUserKeys();
       const arrivedTab = attached.get(webContentsId);
-      // Whether the page held the keyboard before this loan, and who had the
-      // tab; see `returnFocusToFrameField`.
+      // Whether the page held the keyboard before this loan: only then can the
+      // loan have taken focus from a field in a frame. See
+      // `returnFocusToFrameField`.
       const arrivedUnfocused =
         arrivedTab === undefined || arrivedTab.contents.focusedFrame === null;
       const epochAtStart = controlEpoch ?? arrivedTab?.controlEpoch;
@@ -1239,11 +1254,7 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
             const result = yield* keys(send, { contents, refusal });
             // Where these keys left focus (a Tab into a frame, a field the
             // page moved to) is where the next keys start.
-            yield* rememberFrameField(
-              contents,
-              frameFields.get(contents.id)?.sessionId,
-              epochAtStart,
-            );
+            yield* rememberFrameField(contents, epochAtStart);
             return result;
           }),
         ),
@@ -1258,6 +1269,78 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
   const topFrameHasFocus = (contents: WebContents) =>
     contents.focusedFrame !== null &&
     contents.focusedFrame.frameTreeNodeId === contents.mainFrame.frameTreeNodeId;
+
+  /**
+   * Whether the page shows `text`, in its top document or in any of its
+   * frames. Each process the page runs in is asked for its frames, and each
+   * frame is read in a world of our own, so a frame's origin does not keep
+   * it out. All are asked at once, each until `deadline`; one that does not
+   * answer counts as not showing it.
+   */
+  const pageShowsText = (contents: WebContents, text: string, deadline: number) => {
+    const timeout = () =>
+      Duration.millis(Math.max(1, Math.min(FRAME_TEXT_TIMEOUT_MS, deadline - Date.now())));
+    const expression = `Boolean(document.body?.innerText.includes(${JSON.stringify(text)}))`;
+    const shown = (answer: unknown) =>
+      (answer as { result?: { value?: unknown } }).result?.value === true;
+    const frameShows = (sessionId: string | undefined, frameId: string) =>
+      Effect.gen(function* () {
+        const world = (yield* sendCommand(
+          contents,
+          "Page.createIsolatedWorld",
+          { frameId, worldName: FRAME_TEXT_WORLD_NAME, grantUniveralAccess: false },
+          { sessionId, timeout: timeout() },
+        )) as { executionContextId?: number };
+        if (world.executionContextId === undefined) return false;
+        return shown(
+          yield* sendCommand(
+            contents,
+            "Runtime.evaluate",
+            { expression, contextId: world.executionContextId, returnByValue: true },
+            { sessionId, timeout: timeout() },
+          ),
+        );
+      }).pipe(Effect.orElseSucceed(() => false));
+    const processShows = (sessionId: string | undefined) =>
+      Effect.gen(function* () {
+        const tree = (yield* sendCommand(
+          contents,
+          "Page.getFrameTree",
+          {},
+          { sessionId, timeout: timeout() },
+        ).pipe(Effect.orElseSucceed(() => null))) as { frameTree?: FrameTreeNode } | null;
+        const frameIds: string[] = [];
+        const collect = (node: FrameTreeNode | undefined, depth: number) => {
+          if (node?.frame?.id === undefined || depth > MAX_FRAME_DEPTH) return;
+          frameIds.push(node.frame.id);
+          for (const child of node.childFrames ?? []) collect(child, depth + 1);
+        };
+        collect(tree?.frameTree, 0);
+        if (frameIds.length === 0) {
+          // No frame list: at least the document this session runs in.
+          return yield* sendCommand(
+            contents,
+            "Runtime.evaluate",
+            { expression, returnByValue: true },
+            { sessionId, timeout: timeout() },
+          ).pipe(
+            Effect.map(shown),
+            Effect.orElseSucceed(() => false),
+          );
+        }
+        const answers = yield* Effect.forEach(frameIds, (id) => frameShows(sessionId, id), {
+          concurrency: "unbounded",
+        });
+        return answers.includes(true);
+      });
+    const sessions: Array<string | undefined> = [
+      undefined,
+      ...new Set(attached.get(contents.id)?.frameSessions.values() ?? []),
+    ];
+    return Effect.forEach(sessions, processShows, { concurrency: "unbounded" }).pipe(
+      Effect.map((answers) => answers.includes(true)),
+    );
+  };
 
   /** Lets go of the field handle kept for a tab, if there is one. */
   const forgetFrameField = (contents: WebContents) =>
@@ -1345,41 +1428,110 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
     });
 
   /**
+   * The field holding focus inside one of the page's frames, as a handle in
+   * the CDP session that reaches its frame, or null when focus is on the top
+   * page or nowhere. Follows focus down from the top page: into a frame from
+   * another site through its own session, and into a frame from another
+   * origin that shares its parent's process through a world of our own in
+   * that frame. So it does not depend on how the input that put focus there
+   * was routed (a click whose frame routing gave up, or a Tab into a frame).
+   */
+  const findFocusedFrameField = (contents: WebContents) => {
+    // Every session a handle was asked for in, so an interrupted walk lets
+    // go of what it holds.
+    const touched = new Set<string | undefined>();
+    return Effect.gen(function* () {
+      const frameSessions = attached.get(contents.id)?.frameSessions;
+      let sessionId: string | undefined;
+      let contextId: number | undefined;
+      for (let depth = 0; depth < MAX_FRAME_DEPTH; depth += 1) {
+        touched.add(sessionId);
+        const found = (yield* sendCommand(
+          contents,
+          "Runtime.evaluate",
+          {
+            expression: focusedElementScript(depth === 0),
+            objectGroup: FRAME_FIELD_OBJECT_GROUP,
+            ...(contextId === undefined ? {} : { contextId }),
+          },
+          { sessionId },
+        )) as { result?: { objectId?: string } };
+        const objectId = found.result?.objectId;
+        if (objectId === undefined) return null;
+        const described = (yield* sendCommand(
+          contents,
+          "DOM.describeNode",
+          { objectId },
+          { sessionId },
+        ).pipe(Effect.orElseSucceed(() => null))) as {
+          node?: { nodeName?: string; frameId?: string };
+        } | null;
+        const node = described?.node;
+        if (node?.frameId === undefined || !FRAME_OWNER_NODE_NAMES.has(node.nodeName ?? "")) {
+          return { sessionId, objectId };
+        }
+        yield* sendCommand(contents, "Runtime.releaseObject", { objectId }, { sessionId }).pipe(
+          Effect.ignore,
+        );
+        const inner = frameSessions?.get(node.frameId);
+        if (inner !== undefined && inner !== sessionId) {
+          sessionId = inner;
+          contextId = undefined;
+          continue;
+        }
+        // The frame runs in this same process, but its origin keeps the
+        // parent's script out.
+        const world = (yield* sendCommand(
+          contents,
+          "Page.createIsolatedWorld",
+          { frameId: node.frameId, worldName: FRAME_FIELD_WORLD_NAME, grantUniveralAccess: false },
+          { sessionId },
+        ).pipe(Effect.orElseSucceed(() => null))) as { executionContextId?: number } | null;
+        if (world?.executionContextId === undefined) return null;
+        contextId = world.executionContextId;
+      }
+      return null;
+    }).pipe(
+      Effect.onInterrupt(() =>
+        Effect.forEach(
+          touched,
+          (sessionId) =>
+            sendCommand(
+              contents,
+              "Runtime.releaseObjectGroup",
+              { objectGroup: FRAME_FIELD_OBJECT_GROUP },
+              { sessionId },
+            ).pipe(Effect.ignore),
+          { discard: true },
+        ),
+      ),
+    );
+  };
+
+  /**
    * Keeps a handle on the field inside a frame that holds focus after an
    * agent's click or keys, for `returnFocusToFrameField`, replacing the one
-   * before. `sessionId` is the frame session the input went to: a frame from
-   * another site has its own, and frames in the page's process are reached
-   * from the page's. Nothing is kept once the user has taken over the tab
-   * since the input (`controlEpoch`).
+   * before. Nothing is kept once the user has taken over the tab since the
+   * input (`controlEpoch`).
    */
-  const rememberFrameField = (
-    contents: WebContents,
-    sessionId: string | undefined,
-    controlEpoch: number | undefined,
-  ) =>
+  const rememberFrameField = (contents: WebContents, controlEpoch: number | undefined) =>
     Effect.gen(function* () {
       yield* forgetFrameField(contents);
       if (controlEpoch === undefined) return;
       const unchanged = () => attached.get(contents.id)?.controlEpoch === controlEpoch;
       if (!unchanged()) return;
-      const found = (yield* sendCommand(
-        contents,
-        "Runtime.evaluate",
-        {
-          expression: frameFieldScript(sessionId === undefined),
-          objectGroup: FRAME_FIELD_OBJECT_GROUP,
-        },
-        { sessionId },
-      )) as { result?: { objectId?: string } };
-      const objectId = found.result?.objectId;
-      if (objectId === undefined) return;
+      const field = yield* findFocusedFrameField(contents);
+      if (field === null) return;
       if (!unchanged() || frameFields.has(contents.id)) {
-        yield* sendCommand(contents, "Runtime.releaseObject", { objectId }, { sessionId }).pipe(
-          Effect.ignore,
-        );
+        yield* sendCommand(
+          contents,
+          "Runtime.releaseObject",
+          { objectId: field.objectId },
+          { sessionId: field.sessionId },
+        ).pipe(Effect.ignore);
         return;
       }
-      frameFields.set(contents.id, { sessionId, objectId, controlEpoch });
+      frameFields.set(contents.id, { ...field, controlEpoch });
     }).pipe(Effect.ignore);
 
   /** One run of the text-receiver script in the frame that holds the keyboard. */
@@ -5508,7 +5660,7 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
               { sessionId: route.sessionId },
             );
           }
-          yield* rememberFrameField(contents, route.sessionId, epochAtStart);
+          yield* rememberFrameField(contents, epochAtStart);
           return point;
         }),
         { recordTargetSession: true },
@@ -5775,13 +5927,13 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
         }
 
         if (input.text !== undefined) {
-          const textResult = (yield* sendCommand(contents, "Runtime.evaluate", {
-            expression: `Boolean(document.body?.innerText.includes(${JSON.stringify(input.text)}))`,
-            returnByValue: true,
-          }).pipe(Effect.orElseSucceed(() => ({ result: { value: false } })))) as {
-            result?: { value?: unknown };
-          };
-          if (textResult.result?.value !== true) {
+          const left = timeoutMs - (Date.now() - startedAt);
+          const seen = yield* pageShowsText(
+            contents,
+            input.text,
+            Date.now() + Math.min(FRAME_SEARCH_BUDGET_MS, Math.max(0, left)),
+          );
+          if (!seen) {
             unmet.push(`page text ${JSON.stringify(input.text)}`);
           }
         }
