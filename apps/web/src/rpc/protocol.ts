@@ -44,6 +44,8 @@ export interface WsProtocolLifecycleHandlers {
   readonly isCloseIntentional?: () => boolean;
   readonly isActive?: () => boolean;
   readonly onAttempt?: (socketUrl: string) => void;
+  /** The actual retry delay after jitter, in milliseconds. */
+  readonly onRetryScheduled?: (delayMs: number) => void;
   readonly onOpen?: () => void;
   /**
    * First inbound frame on a socket connection. On relay transports the relay
@@ -422,6 +424,7 @@ export function createWsRpcProtocolLayer(
         250,
         Math.round(baseDelayMs * (0.85 + Math.random() * 0.15)),
       );
+      if (lifecycle.isActive()) handlers?.onRetryScheduled?.(jitteredDelayMs);
       return Duration.millis(jitteredDelayMs);
     }),
   );

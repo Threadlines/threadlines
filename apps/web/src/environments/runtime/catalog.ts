@@ -544,6 +544,18 @@ export interface SavedEnvironmentRuntimeState {
    * once it does. Settings offers Stop trying while this is on.
    */
   readonly waitingToReconnect: boolean;
+  /** Wall clock deadline of the scheduled check or socket retry, in milliseconds. */
+  readonly nextRetryAtMs?: number | null;
+  /** What made the relay stop, while the connection is on hold. */
+  readonly relayIssue?:
+    | "host-offline"
+    | "no-route"
+    | "protocol"
+    | "limit"
+    | "busy"
+    | "replaced"
+    | "access-removed"
+    | null;
   /**
    * The user disconnected it (Disconnect or Stop trying) in this run of the
    * app. Nothing reconnects it until they connect it again; the next launch
@@ -579,6 +591,8 @@ const DEFAULT_SAVED_ENVIRONMENT_RUNTIME_STATE: SavedEnvironmentRuntimeState = Ob
   disconnectedAt: null,
   route: null,
   waitingToReconnect: false,
+  nextRetryAtMs: null,
+  relayIssue: null,
   disconnectedByUser: false,
   replacedByAnotherWindow: false,
 });

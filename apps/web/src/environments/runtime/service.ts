@@ -72,6 +72,7 @@ import {
   readSavedEnvironmentBearerToken,
   removeSavedEnvironmentBearerToken,
   type SavedEnvironmentRecord,
+  type SavedEnvironmentRuntimeState,
   toPersistedSavedEnvironmentRecord,
   useSavedEnvironmentRegistryStore,
   useSavedEnvironmentRuntimeStore,
@@ -793,6 +794,8 @@ function setRuntimeConnecting(environmentId: EnvironmentId) {
     connectionState: "connecting",
     serverConfigStale: true,
     replacedByAnotherWindow: false,
+    nextRetryAtMs: null,
+    relayIssue: null,
     lastError: null,
     lastErrorAt: null,
   });
@@ -806,6 +809,8 @@ function setRuntimeConnected(environmentId: EnvironmentId) {
     connectedAt,
     disconnectedAt: null,
     replacedByAnotherWindow: false,
+    nextRetryAtMs: null,
+    relayIssue: null,
     lastError: null,
     lastErrorAt: null,
   });
@@ -876,9 +881,11 @@ function clearRelayHold(environmentId: EnvironmentId): boolean {
   if (hold.timer) clearTimeout(hold.timer);
   if (hold.probe) clearInterval(hold.probe);
   relayHolds.delete(environmentId);
-  if (useSavedEnvironmentRuntimeStore.getState().byId[environmentId]?.waitingToReconnect === true) {
-    useSavedEnvironmentRuntimeStore.getState().patch(environmentId, { waitingToReconnect: false });
-  }
+  useSavedEnvironmentRuntimeStore.getState().patch(environmentId, {
+    waitingToReconnect: false,
+    nextRetryAtMs: null,
+    relayIssue: null,
+  });
   return true;
 }
 
@@ -1012,15 +1019,12 @@ function waitForUnreachableSavedEnvironment(record: SavedEnvironmentRecord, erro
     stopWaitingForUnreachableSavedEnvironment(record.environmentId);
     return;
   }
+  setRuntimeDisconnected(record.environmentId, cantReachComputerMessage(record.label));
   const previous = unreachableSavedEnvironments.get(record.environmentId);
   scheduleUnreachableSavedEnvironmentCheck(
     record.environmentId,
     previous === undefined ? 0 : previous.attempt + 1,
   );
-  setRuntimeDisconnected(record.environmentId, cantReachComputerMessage(record.label));
-  useSavedEnvironmentRuntimeStore
-    .getState()
-    .patch(record.environmentId, { waitingToReconnect: true });
 }
 
 function scheduleUnreachableSavedEnvironmentCheck(
@@ -1036,6 +1040,10 @@ function scheduleUnreachableSavedEnvironmentCheck(
     void checkUnreachableSavedEnvironment(environmentId, entry);
   }, delayMs);
   unreachableSavedEnvironments.set(environmentId, entry);
+  useSavedEnvironmentRuntimeStore.getState().patch(environmentId, {
+    waitingToReconnect: true,
+    nextRetryAtMs: Date.now() + delayMs,
+  });
 }
 
 function stopWaitingForUnreachableSavedEnvironment(environmentId: EnvironmentId): void {
@@ -1043,7 +1051,9 @@ function stopWaitingForUnreachableSavedEnvironment(environmentId: EnvironmentId)
   if (entry === undefined) return;
   if (entry.timer) clearTimeout(entry.timer);
   unreachableSavedEnvironments.delete(environmentId);
-  useSavedEnvironmentRuntimeStore.getState().patch(environmentId, { waitingToReconnect: false });
+  useSavedEnvironmentRuntimeStore
+    .getState()
+    .patch(environmentId, { waitingToReconnect: false, nextRetryAtMs: null });
 }
 
 /**
@@ -1160,7 +1170,7 @@ function probeHeldRelayDirectRoutes(environmentId: EnvironmentId, hold: RelayHol
 
 function holdRelayEnvironment(
   environmentId: EnvironmentId,
-  kind: RelayHoldKind,
+  issue: NonNullable<SavedEnvironmentRuntimeState["relayIssue"]>,
   delayMs: number,
   reason: string,
 ): void {
@@ -1168,7 +1178,12 @@ function holdRelayEnvironment(
   clearRelayDirectUpgradeProbe(environmentId);
   const willRetry = Number.isFinite(delayMs);
   const hold: RelayHoldEntry = {
-    kind,
+    kind:
+      issue === "busy"
+        ? "limit"
+        : issue === "host-offline" || issue === "no-route" || issue === "protocol"
+          ? "offline"
+          : issue,
     until: Date.now() + delayMs,
     timer: null,
     probe: null,
@@ -1207,26 +1222,14 @@ function holdRelayEnvironment(
     }, RELAY_HOLD_DIRECT_PROBE_MS);
   }
   relayHolds.set(environmentId, hold);
-  void disconnectSavedEnvironment(environmentId, reason)
-    .catch(() => undefined)
-    .then(() => {
-      if (relayHolds.get(environmentId) !== hold) return;
-      if (kind === "replaced") {
-        useSavedEnvironmentRuntimeStore
-          .getState()
-          .patch(environmentId, { replacedByAnotherWindow: true, waitingToReconnect: false });
-      } else if (kind === "access-removed") {
-        useSavedEnvironmentRuntimeStore.getState().patch(environmentId, {
-          authState: "requires-auth",
-          role: null,
-          waitingToReconnect: false,
-        });
-      } else if (willRetry) {
-        useSavedEnvironmentRuntimeStore
-          .getState()
-          .patch(environmentId, { waitingToReconnect: true });
-      }
-    });
+  void disconnectSavedEnvironment(environmentId, reason).catch(() => undefined);
+  useSavedEnvironmentRuntimeStore.getState().patch(environmentId, {
+    relayIssue: issue,
+    waitingToReconnect: willRetry,
+    nextRetryAtMs: willRetry ? hold.until : null,
+    replacedByAnotherWindow: issue === "replaced",
+    ...(issue === "access-removed" ? { authState: "requires-auth", role: null } : {}),
+  });
 }
 
 /**
@@ -1262,11 +1265,6 @@ export function markRelayV2AccessRemoved(environmentId: EnvironmentId): void {
     Number.POSITIVE_INFINITY,
     `${label} removed this computer's access. Connect again with a new code.`,
   );
-  useSavedEnvironmentRuntimeStore.getState().patch(environmentId, {
-    authState: "requires-auth",
-    role: null,
-    waitingToReconnect: false,
-  });
 }
 
 /** Maps a relay v2 close code to what the client does next. Returns true if handled. */
@@ -1274,16 +1272,7 @@ function handleRelayV2Close(environmentId: EnvironmentId, code: number): boolean
   const label = getSavedEnvironmentRecord(environmentId)?.label ?? "That computer";
   switch (code) {
     case RELAY_CLOSE_CODE_ACCESS_REMOVED:
-      holdRelayEnvironment(
-        environmentId,
-        "access-removed",
-        Number.POSITIVE_INFINITY,
-        `${label} removed this computer's access. Connect again with a new code.`,
-      );
-      useSavedEnvironmentRuntimeStore.getState().patch(environmentId, {
-        authState: "requires-auth",
-        role: null,
-      });
+      markRelayV2AccessRemoved(environmentId);
       return true;
     case RELAY_CLOSE_CODE_DAILY_LIMIT:
       holdRelayEnvironment(
@@ -1298,7 +1287,7 @@ function handleRelayV2Close(environmentId: EnvironmentId, code: number): boolean
     case RELAY_CLOSE_CODE_RELAY_BUSY:
       holdRelayEnvironment(
         environmentId,
-        "limit",
+        "busy",
         RELAY_LIMIT_RETRY_MS,
         "The relay is busy today. Threadlines will try again later.",
       );
@@ -1320,7 +1309,7 @@ function handleRelayV2Close(environmentId: EnvironmentId, code: number): boolean
       relayOfflineAttempts.set(environmentId, attempt + 1);
       holdRelayEnvironment(
         environmentId,
-        "offline",
+        code === RELAY_CLOSE_CODE_HOST_OFFLINE ? "host-offline" : "no-route",
         RELAY_OFFLINE_RETRY_MS[Math.min(attempt, RELAY_OFFLINE_RETRY_MS.length - 1)]!,
         cantReachComputerMessage(label),
       );
@@ -1333,7 +1322,7 @@ function handleRelayV2Close(environmentId: EnvironmentId, code: number): boolean
       relayOfflineAttempts.set(environmentId, attempt + 1);
       holdRelayEnvironment(
         environmentId,
-        "offline",
+        "protocol",
         RELAY_OFFLINE_RETRY_MS[Math.min(attempt, RELAY_OFFLINE_RETRY_MS.length - 1)]!,
         `The secure connection to ${label} failed. Threadlines will try again shortly.`,
       );
@@ -1346,9 +1335,6 @@ function handleRelayV2Close(environmentId: EnvironmentId, code: number): boolean
         Number.POSITIVE_INFINITY,
         `This computer connected to ${label} from another window.`,
       );
-      useSavedEnvironmentRuntimeStore
-        .getState()
-        .patch(environmentId, { replacedByAnotherWindow: true, waitingToReconnect: false });
       return true;
     default:
       return false;
@@ -1358,6 +1344,7 @@ function handleRelayV2Close(environmentId: EnvironmentId, code: number): boolean
 function setRuntimeError(environmentId: EnvironmentId, error: unknown) {
   useSavedEnvironmentRuntimeStore.getState().patch(environmentId, {
     connectionState: "error",
+    nextRetryAtMs: null,
     ...getRuntimeErrorFields(error),
   });
 }
@@ -1863,6 +1850,15 @@ function createSavedEnvironmentClient(
         onAttempt: () => {
           setRuntimeConnecting(environmentId);
         },
+        onHeartbeatTimeout: () => {
+          setRuntimeDisconnected(environmentId, "The computer stopped responding.");
+        },
+        onRetryScheduled: (delayMs) => {
+          if (isRelayHeld(environmentId) || isDisconnectedByUser(environmentId)) return;
+          useSavedEnvironmentRuntimeStore.getState().patch(environmentId, {
+            nextRetryAtMs: Date.now() + delayMs,
+          });
+        },
         onOpen: () => {
           // A secure connection only opens once the computer itself answered
           // the handshake, so it is connected now.
@@ -1905,6 +1901,7 @@ function createSavedEnvironmentClient(
           const mismatch = resolveServerConfigVersionMismatch(runtime?.serverConfig);
           useSavedEnvironmentRuntimeStore.getState().patch(environmentId, {
             connectionState: "error",
+            nextRetryAtMs: null,
             serverConfigStale: true,
             lastError: appendVersionMismatchHint(message, mismatch),
             lastErrorAt: isoNow(),
@@ -2649,6 +2646,9 @@ export async function disconnectSavedEnvironment(
   // Disposing the socket can settle a reconnect before cleanup finishes.
   // Publish the disconnect first so that attempt sees the right result.
   setRuntimeDisconnected(environmentId, reason);
+  if (useSavedEnvironmentRuntimeStore.getState().byId[environmentId]?.nextRetryAtMs != null) {
+    useSavedEnvironmentRuntimeStore.getState().patch(environmentId, { nextRetryAtMs: null });
+  }
   if (connection?.kind === "saved") {
     await removeConnection(environmentId).catch(() => false);
   }

@@ -23,7 +23,8 @@ import { formatDesktopSshTarget } from "../settings/connections/sshTarget";
 import { SettingsRow, SettingsSection } from "../settings/settingsLayout";
 import { Button } from "../ui/button";
 import { failureNotice, toastManager } from "../ui/toast";
-import { savedComputerNeedsNewCode } from "./fleet.logic";
+import { ComputerRetry } from "./ComputerRetry";
+import { savedComputerNeedsNewCode, savedComputerProblem } from "./fleet.logic";
 
 /** "Connected for 3m", or "Connected just now" in its first seconds. */
 function connectedForLabel(since: string, nowMs: number): string {
@@ -100,6 +101,8 @@ export function ComputerConnectionGroup({
   // A computer that no longer takes this app's sign-in needs a new code, not a retry.
   const needsNewCode = savedComputerNeedsNewCode(record, runtime);
 
+  const problem = pending || isConnecting ? null : savedComputerProblem(record, runtime);
+  const accessRemoved = runtime?.relayIssue === "access-removed";
   const dotClassName = pending
     ? "bg-amber-400"
     : isConnected
@@ -113,7 +116,7 @@ export function ComputerConnectionGroup({
   const title = pending
     ? "Waiting for approval"
     : needsNewCode
-      ? relayLink
+      ? accessRemoved
         ? "Access removed"
         : "Sign-in ended"
       : isConnected
@@ -121,7 +124,7 @@ export function ComputerConnectionGroup({
         : isConnecting
           ? "Connecting"
           : isWaitingToReconnect
-            ? "Not answering"
+            ? "Waiting to retry"
             : "Not connected";
   // How this app reaches it while connected, as the page's header says it.
   const route = !isConnected
@@ -140,20 +143,23 @@ export function ComputerConnectionGroup({
     ? pending.matchNumber
       ? `Waiting for ${displayLabel} to allow this app. Check it shows ${pending.matchNumber}.`
       : `Waiting for ${displayLabel} to allow this app.`
-    : needsNewCode && relayLink
-      ? `${displayLabel} removed this app's access. Connect again with a new code from ${displayLabel}.`
-      : [
-          isConnected
-            ? runtime?.connectedAt
-              ? connectedForLabel(runtime.connectedAt, nowMs)
-              : "Connected now"
-            : lastConnected,
-          route,
-          record.desktopSsh ? `SSH ${formatDesktopSshTarget(record.desktopSsh)}` : null,
-        ]
-          .filter(Boolean)
-          .join(" · ");
-  const lastError = !isConnected && !pending ? (runtime?.lastError ?? null) : null;
+    : [
+        isConnected
+          ? runtime?.connectedAt
+            ? connectedForLabel(runtime.connectedAt, nowMs)
+            : "Connected now"
+          : lastConnected,
+        route,
+        record.desktopSsh ? `SSH ${formatDesktopSshTarget(record.desktopSsh)}` : null,
+      ]
+        .filter(Boolean)
+        .join(" · ");
+  const lastError =
+    !isConnected &&
+    !pending &&
+    (!problem || runtime?.relayIssue === "limit" || problem.retry?.kind === "socket")
+      ? (runtime?.lastError ?? null)
+      : null;
 
   const controls = pending ? (
     <Button
@@ -203,7 +209,9 @@ export function ComputerConnectionGroup({
             : "Stop trying"
           : isConnecting
             ? "Connecting…"
-            : "Reconnect"}
+            : runtime?.replacedByAnotherWindow
+              ? "Reconnect here"
+              : "Reconnect"}
     </Button>
   );
 
@@ -220,7 +228,20 @@ export function ComputerConnectionGroup({
             {title}
           </span>
         }
-        description={description}
+        description={
+          <>
+            {problem && runtime?.relayIssue !== "limit" && (
+              <span className="block wrap-anywhere">{problem.reason}</span>
+            )}
+            {description}
+            {problem?.retry && (
+              <>
+                {" "}
+                · <ComputerRetry {...problem.retry} />
+              </>
+            )}
+          </>
+        }
         status={
           lastError || versionMismatch ? (
             <span className="flex flex-col gap-1">

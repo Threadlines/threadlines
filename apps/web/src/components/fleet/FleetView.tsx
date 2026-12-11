@@ -16,6 +16,7 @@ import {
   describeQuietComputers,
   type FleetComputer,
 } from "./fleet.logic";
+import { ComputerRetry } from "./ComputerRetry";
 import { FleetGraph, FleetGraphLegend } from "./FleetGraph";
 import { useFleetData } from "./FleetLayout";
 import { fleetEntryRoute } from "./fleetLinks.logic";
@@ -128,6 +129,13 @@ export function FleetView() {
               data-testid="fleet-summary"
             >
               {describeFleetSummary(model)}
+              {model.others.map(({ id, problem, connection }) =>
+                problem && connection !== "needs-code" ? (
+                  <span key={id} className="block wrap-anywhere">
+                    {problem.reason} {problem.retry && <ComputerRetry {...problem.retry} />}
+                  </span>
+                ) : null,
+              )}
             </p>
           </header>
 
@@ -150,8 +158,8 @@ export function FleetView() {
                         {computer.label}
                       </p>
                       <p className="text-[12.5px] leading-[18px] text-muted-foreground">
-                        It no longer takes this app&apos;s sign-in. Get a new code from it to
-                        connect again.
+                        {computer.problem?.reason ??
+                          "It no longer takes this app's sign-in. Get a new code from it to connect again."}
                       </p>
                     </div>
                     <Button size="xs" variant="outline" onClick={openConnectComputerDialog}>
