@@ -649,9 +649,12 @@ describe("VcsStatusBroadcaster", () => {
         path.join(worktreeGitDir, `${SCRATCH_INDEX_CACHE_PREFIX}0123456789abcdef`),
         "",
       );
-      // macOS also reports a change named after the directory itself.
-      const now = new Date();
-      yield* fileSystem.utimes(worktreeGitDir, now, now);
+      // On macOS this produces the directory update seen during scratch
+      // writes. On Linux a timestamp change can arrive as a rename instead.
+      if (process.platform === "darwin") {
+        const now = new Date();
+        yield* fileSystem.utimes(worktreeGitDir, now, now);
+      }
       yield* fileSystem.writeFileString(path.join(worktreeGitDir, "index"), "staged");
       const noiseStartedAtMs = Date.now();
       while (
@@ -1038,14 +1041,18 @@ describe("VcsStatusBroadcaster", () => {
           assert.isAtLeast(state.localStatusCalls, 2);
           assert.isAtLeast(state.remoteStatusCalls, 1);
 
-          // Events delivered on the re-attached watcher continue to refresh status.
+          // Replay the macOS event pair on every platform. Only the index
+          // write should refresh status, and only the local half.
           const callsAfterResync = state.localStatusCalls;
+          const remoteCallsAfterResync = state.remoteStatusCalls;
+          yield* Queue.offer(secondWatchEvents, { _tag: "Update", path: ".git" });
           yield* Queue.offer(secondWatchEvents, { _tag: "Update", path: "index" });
           const deadline2 = Date.now() + 5_000;
           while (state.localStatusCalls === callsAfterResync && Date.now() < deadline2) {
             yield* Effect.sleep(Duration.millis(50));
           }
           assert.isAbove(state.localStatusCalls, callsAfterResync);
+          assert.equal(state.remoteStatusCalls, remoteCallsAfterResync);
         }),
       ).pipe(Effect.provide(testLayer));
     }).pipe(Effect.provide(NodeServices.layer));
