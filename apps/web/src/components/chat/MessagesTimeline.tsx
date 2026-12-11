@@ -3644,7 +3644,10 @@ function ThreadMessageTimelineRow({
   const source = useThreadMessageSource(ctx.activeThreadEnvironmentId, ctx.activeThreadId, origin);
   const computerLabel = useComputerLabel();
   const isReport = origin.kind === "report";
-  const author = source.title ?? capitalize(unnamedThreadOrigin(origin));
+  const threadTitle = source.title ?? capitalize(unnamedThreadOrigin(origin));
+  const author = origin.crossProject
+    ? `${origin.crossProject.senderProjectTitle} / ${threadTitle}`
+    : threadTitle;
   const computer = source.computer
     ? computerLabel(source.computer.environmentId, source.computer.lastKnown)
     : "";

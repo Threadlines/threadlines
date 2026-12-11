@@ -28,7 +28,8 @@ import type { McpInvocationScope } from "./McpSessionRegistry.ts";
 import { makeRoomRequestRegistry } from "./roomRequests.ts";
 import { roomToolsFor, THREAD_TOOL_NAMES } from "./roomToolAccess.ts";
 import { linkThreadId } from "../links/linkIds.ts";
-import { QUIET_NOTE_WITHHELD } from "../orchestration/peerMessageDecisions.ts";
+import { peerSenderSession, QUIET_NOTE_WITHHELD } from "../orchestration/peerMessageDecisions.ts";
+import { derivedUuid } from "../orchestration/childRequestIds.ts";
 import { OrchestrationCommandInvariantError } from "../orchestration/Errors.ts";
 import {
   makeThreadToolHandlers,
@@ -1828,7 +1829,130 @@ describe("thread_move", () => {
   );
 });
 
+describe("thread_peer_send", () => {
+  it.effect(
+    "binds the chosen project to the request and keeps existing same-project retry IDs",
+    () =>
+      Effect.gen(function* () {
+        const tools = yield* makeTools({ caller: makeThread({ deletedAt: null }) });
+        const scope = mainCaller();
+        const input = { threadId: STRANGER, message: "Build passed." };
+        const first = yield* tools.handlers.thread_peer_send(scope, input);
+        const session = peerSenderSession(tools.caller(), scope.agentId).key;
+        expect(first.requestId).toBe(
+          derivedUuid(
+            "peer-message",
+            JSON.stringify([PARENT, null, session, TURN, STRANGER, "wake", input.message]),
+          ),
+        );
+        const sendTo = (targetProjectId: string) =>
+          tools.handlers.thread_peer_send(scope, { ...input, targetProjectId });
+        const copiedLocalAddress = yield* sendTo(PROJECT);
+        expect(copiedLocalAddress.requestId).toBe(first.requestId);
+        const second = yield* sendTo("project-2");
+        const retry = yield* sendTo("project-2");
+        const third = yield* sendTo("project-3");
+        expect(new Set([first.requestId, second.requestId, third.requestId]).size).toBe(3);
+        expect(retry.requestId).toBe(second.requestId);
+        expect((yield* sendTo(" ")).outcome).toBe("refused");
+        const requests = ofType(tools.dispatched, "thread.peer-message.request");
+        expect(requests.map((request) => request.targetProjectId)).toEqual([
+          undefined,
+          PROJECT,
+          "project-2",
+          "project-2",
+          "project-3",
+        ]);
+        for (const request of requests) {
+          expect(request).toMatchObject({
+            threadId: PARENT,
+            targetThreadId: STRANGER,
+            turnId: TURN,
+            expectedSessionKey: session,
+          });
+        }
+      }),
+  );
+});
+
 describe("thread_peer_inbox", () => {
+  it.effect("only exposes notes and cursors addressed to this thread in its current project", () =>
+    Effect.gen(function* () {
+      const otherProject = ProjectId.make("other-project");
+      const note = (requestId: string, targetProjectId = PROJECT, targetThreadId = PARENT) => ({
+        requestId,
+        senderThreadId: STRANGER,
+        targetThreadId,
+        senderTitle: `Sender of ${requestId}`,
+        message: `Message ${requestId}`,
+        mode: "quiet" as const,
+        createdAt: AT,
+        ceiling: { runtimeMode: "auto-accept-edits" as const, interactionMode: "default" as const },
+        crossProject: {
+          senderProjectId: ProjectId.make("source-project"),
+          senderProjectTitle: "Sender project",
+          targetProjectId,
+          targetProjectTitle: "Recipient project",
+        },
+      });
+      const inbox = [
+        note("other-project-note", otherProject),
+        ...["1", "2", "3", "4", "5"].map((id) => note(id)),
+        note("other-thread-note", PROJECT, CHILD),
+        note("6"),
+      ];
+      const caller = makeThread({ peerMessages: { pending: [], receipts: [], inbox } });
+      const tools = yield* makeTools({ caller });
+      const first = yield* tools.handlers.thread_peer_inbox(mainCaller(), {});
+      expect(first.notes).toMatchObject(
+        ["1", "2", "3", "4", "5"].map((requestId) => ({ requestId })),
+      );
+      expect(first.notes[0]).toMatchObject({
+        senderTitle: "Sender of 1",
+        senderThreadId: STRANGER,
+        senderProjectTitle: "Sender project",
+        message: "Message 1",
+      });
+      expect(first.next).toEqual(expect.any(String));
+      expect(first.next).not.toBe("5");
+      const last = yield* tools.handlers.thread_peer_inbox(mainCaller(), { after: first.next! });
+      expect(last.notes).toMatchObject([{ requestId: "6" }]);
+      expect(last.next).toBeNull();
+      const unknown = yield* tools.handlers.thread_peer_inbox(mainCaller(), { after: "unknown" });
+      expect(unknown.outcome).toBe("refused");
+      for (const id of ["other-project-note", "other-thread-note"]) {
+        expect(yield* tools.handlers.thread_peer_inbox(mainCaller(), { after: id })).toEqual(
+          unknown,
+        );
+        expect(JSON.stringify([first, last])).not.toContain(id);
+      }
+      expect(ofType(tools.dispatched, "thread.peer-message.deliver-notes")).toMatchObject([
+        { through: 7 },
+      ]);
+      const wider = { ...caller, runtimeMode: "full-access" as const };
+      for (const snapshots of [
+        { caller: wider },
+        { caller, callerAfterRead: wider },
+        { caller: wider, callerAfterRead: caller },
+      ]) {
+        const restricted = yield* makeTools(snapshots);
+        const page = yield* restricted.handlers.thread_peer_inbox(mainCaller(), {});
+        expect(page.notes).toEqual(
+          Array.from({ length: 5 }, () => ({ message: QUIET_NOTE_WITHHELD })),
+        );
+        expect(page.next).toEqual(first.next);
+      }
+      const moving = yield* makeTools({
+        caller,
+        callerAfterRead: { ...caller, projectId: otherProject },
+      });
+      expect(yield* moving.handlers.thread_peer_inbox(mainCaller(), {})).toMatchObject({
+        outcome: "refused",
+        notes: [],
+        next: null,
+      });
+    }),
+  );
   it.effect(
     "returns a page already acknowledged by another reader with the latest access checks",
     () =>

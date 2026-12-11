@@ -646,6 +646,15 @@ export const MessageAccessFields = {
   passBlocked: Schema.optional(Schema.Literal(true)),
 };
 
+/** Project IDs bind the approval. Titles are labels captured for the two participants. */
+export const PeerMessageCrossProject = Schema.Struct({
+  senderProjectId: ProjectId,
+  targetProjectId: ProjectId,
+  senderProjectTitle: Schema.String,
+  targetProjectTitle: Schema.String,
+});
+export type PeerMessageCrossProject = typeof PeerMessageCrossProject.Type;
+
 /**
  * A message that crossed between a thread and one it started: a `request` its
  * parent's agent wrote into the child, or a `report`, the child's answer
@@ -682,6 +691,7 @@ export const ThreadMessageOrigin = Schema.Struct({
   ceiling: Schema.optional(LeadPassCeiling),
   /** A user-approved message from a peer instead of an assignment from a project lead. */
   peer: Schema.optional(Schema.Literal(true)),
+  crossProject: Schema.optional(PeerMessageCrossProject),
   /** Where an unsuccessful peer delivery may leave a status, even after its receipt ages out. */
   peerSender: Schema.optional(
     Schema.Struct({ sessionKey: TrimmedNonEmptyString, runtimeAgentId: TrimmedNonEmptyString }),
@@ -1832,6 +1842,7 @@ export type SettingsChangeClaim = typeof SettingsChangeClaim.Type;
 
 /** The exact request the user reviews on the sending thread. */
 export const PeerMessageProposal = Schema.Struct({
+  crossProject: Schema.optional(PeerMessageCrossProject),
   runtimeAgentId: TrimmedNonEmptyString,
   requestId: TrimmedNonEmptyString,
   senderThreadId: ThreadId,
@@ -1855,12 +1866,15 @@ export const PeerMessageReceipt = Schema.Struct({
   expired: Schema.optional(Schema.Literal(true)),
   /** Saved on an explicit session grant. Older receipts record only the access at proposal time. */
   approvedCeiling: Schema.optional(LeadPassCeiling),
+  /** A grant for this sender session and this exact foreign chat. */
+  destinationGrantCeiling: Schema.optional(LeadPassCeiling),
   createdAt: IsoDateTime,
 });
 export type PeerMessageReceipt = typeof PeerMessageReceipt.Type;
 
 /** Visible in the recipient's inbox without starting a provider turn. */
 export const PeerMessageIncoming = Schema.Struct({
+  crossProject: Schema.optional(PeerMessageCrossProject),
   requestId: TrimmedNonEmptyString,
   senderThreadId: ThreadId,
   senderTitle: Schema.String,
@@ -1894,6 +1908,17 @@ const PeerFeedbackAcknowledgement = Schema.Struct({
 
 export const PeerMessageState = Schema.Struct({
   pending: Schema.Array(PeerMessageProposal),
+  destinationGrants: Schema.optional(
+    Schema.Array(
+      Schema.Struct({
+        sessionKey: TrimmedNonEmptyString,
+        senderProjectId: ProjectId,
+        targetProjectId: ProjectId,
+        targetThreadId: ThreadId,
+        ceiling: LeadPassCeiling,
+      }),
+    ),
+  ),
   receipts: Schema.Array(PeerMessageReceipt),
   grants: Schema.optional(
     Schema.Array(
@@ -4698,6 +4723,7 @@ const ThreadChildRequestRespondCommand = Schema.Struct({
 /** The signed-in app answers the exact proposal already recorded on this sending thread. */
 const ThreadPeerMessageRespondCommand = Schema.Struct({
   type: Schema.Literal("thread.peer-message.respond"),
+  confirmedTargetProjectId: Schema.optional(ProjectId),
   commandId: CommandId,
   threadId: ThreadId,
   requestId: TrimmedNonEmptyString,
@@ -5209,6 +5235,7 @@ export const PEER_MESSAGE_UNTRUSTED_CLIENT_DETAIL =
   "Approve on the host computer’s desktop app or a directly paired phone or tablet in mobile view.";
 const ThreadPeerMessageRequestCommand = Schema.Struct({
   type: Schema.Literal("thread.peer-message.request"),
+  targetProjectId: Schema.optional(ProjectId),
   runtimeAgentId: TrimmedNonEmptyString,
   expectedSessionKey: TrimmedNonEmptyString,
   commandId: CommandId,

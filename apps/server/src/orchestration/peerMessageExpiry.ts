@@ -99,7 +99,6 @@ export function expirePeerMessagesForRemovedThreads(
   alreadyRemoved?: ReadonlySet<ThreadId>,
 ) {
   return model.threads.flatMap((sender) =>
-    sender.projectId !== projectId ||
     !sender.peerMessages?.pending.length ||
     sender.deletedAt !== null ||
     alreadyRemoved?.has(sender.id)
@@ -110,7 +109,9 @@ export function expirePeerMessagesForRemovedThreads(
           at,
           (proposal) =>
             !alreadyRemoved?.has(proposal.targetThreadId) &&
-            (removed.has(sender.id) || removed.has(proposal.targetThreadId)),
+            ((sender.projectId === projectId && removed.has(sender.id)) ||
+              ((proposal.crossProject?.targetProjectId ?? sender.projectId) === projectId &&
+                removed.has(proposal.targetThreadId))),
         ),
   );
 }

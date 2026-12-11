@@ -140,6 +140,11 @@ describe("peer messages between independent local threads", () => {
           };
           const quiet = yield* handlers.thread_peer_send(source, sendQuiet);
           expect(quiet.outcome).toBe("asked_user");
+          const copiedAddress = { ...sendQuiet, targetProjectId: projectId };
+          expect(yield* handlers.thread_peer_send(source, copiedAddress)).toMatchObject({
+            outcome: "asked_user",
+            requestId: quiet.requestId,
+          });
           expect((yield* handlers.thread_peer_inbox(destination, {})).notes).toHaveLength(0);
           const answer = (requestId: string, decision: "allowOnce" | "allowSession" | "deny") =>
             dispatch({
@@ -155,6 +160,10 @@ describe("peer messages between independent local threads", () => {
             { senderThreadId: sender, message: sendQuiet.message },
           ]);
           expect((yield* handlers.thread_peer_send(source, sendQuiet)).outcome).toBe("delivered");
+          expect((yield* handlers.thread_peer_send(source, copiedAddress)).outcome).toBe(
+            "delivered",
+          );
+          expect((yield* readThread(recipient))?.peerMessages?.inbox).toHaveLength(1);
           expect((yield* readThread(recipient))?.queuedFollowUps).toHaveLength(0);
           expect((yield* readThread(recipient))?.messages).toHaveLength(0);
           expect(provider.getStartCount()).toBe(0);

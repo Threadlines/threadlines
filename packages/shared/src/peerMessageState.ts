@@ -39,7 +39,8 @@ export function compactPeerOutcome(state: PeerMessageState | null | undefined, r
 
 function rememberGrant(grants: PeerMessageState["grants"], receipt: PeerMessageReceipt) {
   const ceiling = receipt.approvedCeiling;
-  if (receipt.decision !== "allowSession" || ceiling === undefined) return grants;
+  if (receipt.decision !== "allowSession" || ceiling === undefined || receipt.proposal.crossProject)
+    return grants;
   const { sessionKey } = receipt.proposal;
   // Preserve incomparable grants (e.g. full access in Plan and supervised access in Build).
   if (grants?.some((g) => g.sessionKey === sessionKey && withinModeCeiling(ceiling, g.ceiling)))
@@ -49,6 +50,35 @@ function rememberGrant(grants: PeerMessageState["grants"], receipt: PeerMessageR
       (g) => g.sessionKey !== sessionKey || !withinModeCeiling(g.ceiling, ceiling),
     ),
     { sessionKey, ceiling },
+  ];
+}
+
+function rememberDestinationGrant(
+  grants: PeerMessageState["destinationGrants"],
+  receipt: PeerMessageReceipt,
+) {
+  const { crossProject, targetThreadId, sessionKey } = receipt.proposal;
+  const ceiling = receipt.destinationGrantCeiling;
+  if (
+    !crossProject ||
+    !ceiling ||
+    receipt.decision !== "allowOnce" ||
+    crossProject.senderProjectId === crossProject.targetProjectId
+  )
+    return grants;
+  const { senderProjectId, targetProjectId } = crossProject;
+  const matches = (grant: NonNullable<typeof grants>[number]) =>
+    grant.sessionKey === sessionKey &&
+    grant.targetThreadId === targetThreadId &&
+    grant.senderProjectId === senderProjectId &&
+    grant.targetProjectId === targetProjectId;
+  if (grants?.some((grant) => matches(grant) && withinModeCeiling(ceiling, grant.ceiling)))
+    return grants;
+  return [
+    ...(grants ?? []).filter(
+      (grant) => !matches(grant) || !withinModeCeiling(grant.ceiling, ceiling),
+    ),
+    { sessionKey, targetThreadId, senderProjectId, targetProjectId, ceiling },
   ];
 }
 
@@ -111,10 +141,12 @@ export function applyPeerMessageEvent(
         receipts.slice(0, firstKept),
       );
       const grants = rememberGrant(state.grants, receipt);
+      const destinationGrants = rememberDestinationGrant(state.destinationGrants, receipt);
       const next = {
         ...rest,
         ...(turnDecisions ? { turnDecisions } : {}),
         ...(grants ? { grants } : {}),
+        ...(destinationGrants ? { destinationGrants } : {}),
         pending: state.pending.filter((item) => item.requestId !== requestId),
         receipts: receipts.slice(firstKept),
       };

@@ -4032,6 +4032,21 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       }
       // A lead chat's pass never starts above the access it was passed with.
       const passStartRefusal = passCeilingRefusal(command, targetThread);
+      if (
+        command.fromThread?.peer &&
+        command.fromThread.crossProject &&
+        !queuedPeerEligible(
+          readModel,
+          targetThread.id,
+          command.fromThread.threadId,
+          command.fromThread.crossProject,
+        )
+      ) {
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: "The cross-project message can no longer run in this chat.",
+        });
+      }
       if (passStartRefusal !== null) {
         return yield* new OrchestrationCommandInvariantError({
           commandType: command.type,
@@ -4620,7 +4635,16 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       }
       if (
         lastUserMessage.fromThread?.peer === true &&
-        (lastUserMessage.imported === true || lastUserMessage.fromThread.ceiling === undefined)
+        (lastUserMessage.imported === true ||
+          lastUserMessage.fromThread.ceiling === undefined ||
+          (lastUserMessage.fromThread.crossProject &&
+            !queuedPeerEligible(
+              readModel,
+              targetThread.id,
+              lastUserMessage.fromThread.threadId,
+              lastUserMessage.fromThread.crossProject,
+              "retry",
+            )))
       ) {
         return yield* new OrchestrationCommandInvariantError({
           commandType: command.type,
@@ -4917,7 +4941,14 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
             detail: "A peer message waits for its own turn.",
           });
         }
-        if (!queuedPeerEligible(readModel, targetThread.id, queued.fromThread.threadId)) {
+        if (
+          !queuedPeerEligible(
+            readModel,
+            targetThread.id,
+            queued.fromThread.threadId,
+            queued.fromThread.crossProject,
+          )
+        ) {
           return [
             { ...unqueuedEvent, payload: { ...unqueuedEvent.payload, reason: "cancelled" } },
             ...peerDeliveryFailure(

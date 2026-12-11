@@ -1,6 +1,7 @@
 import { EMPTY_CHILD_REQUEST_STATE, type ScopedThreadRef } from "@threadlines/contracts";
 import { scopedThreadKey, scopeProjectRef, scopeThreadRef } from "@threadlines/client-runtime";
 import { childAttachRefusal } from "@threadlines/shared/childThreads";
+import { isRoomThread } from "@threadlines/shared/threadParticipants";
 import { useCallback, useMemo } from "react";
 
 import { attachedParentKeyOf } from "../components/Sidebar.logic";
@@ -18,6 +19,7 @@ import { failureNotice, toastManager } from "../components/ui/toast";
 import { copyWithNotice } from "../components/ui/copyWithNotice";
 import { readEnvironmentApi } from "../environmentApi";
 import { readThreadMoveOffered } from "../environments/links/threadMoves";
+import { readPrimaryEnvironmentDescriptor } from "../environments/primary";
 import {
   markThreadDoneByKey,
   markThreadUnreadByKey,
@@ -69,6 +71,33 @@ const summariesByKey = (): Map<string, SidebarThreadSummary> =>
         [scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)), thread] as const,
     ),
   );
+
+/** Copies only a local address. The server rechecks both chats when a sender uses it. */
+function messagingAddress(thread: SidebarThreadSummary): string | null {
+  if (thread.environmentId !== readPrimaryEnvironmentDescriptor()?.environmentId) return null;
+  const state = useStore.getState();
+  const project = selectProjectByRef(
+    state,
+    scopeProjectRef(thread.environmentId, thread.projectId),
+  );
+  const detail = selectThreadByRef(state, scopeThreadRef(thread.environmentId, thread.id));
+  if (
+    project?.kind !== "workspace" ||
+    thread.archivedAt !== null ||
+    thread.attachedToParent ||
+    thread.outsideOrigin ||
+    thread.remoteOrigin ||
+    thread.moveStatus ||
+    detail?.movedFrom?.fenced ||
+    detail?.agentRequests?.hold ||
+    detail?.outsideWork?.some(
+      (work) => work.participantId === (thread.session?.participantId ?? null),
+    ) ||
+    isRoomThread({ participants: thread.participants ?? [] })
+  )
+    return null;
+  return JSON.stringify({ targetProjectId: project.id, threadId: thread.id });
+}
 
 /**
  * A thread's menu, the same wherever a thread is offered: a sidebar row
@@ -131,6 +160,7 @@ export function useThreadMenu() {
       putBack,
       stopCount,
       moveOffered: readThreadMoveOffered(thread),
+      messagingAddressOffered: messagingAddress(thread) !== null,
       running: isThreadTurnRunning(full?.session),
       customOrder: target.customOrder ?? null,
       lead: readLeadMenuState(useStore.getState(), thread),
@@ -250,6 +280,11 @@ export function useThreadMenu() {
         case "copy-thread-id":
           void copyWithNotice(thread.id, "thread ID");
           return;
+        case "copy-messaging-address": {
+          const address = messagingAddress(thread);
+          if (address !== null) await copyWithNotice(address, "messaging address");
+          return;
+        }
         case "archive": {
           const api = readLocalApi();
           if (

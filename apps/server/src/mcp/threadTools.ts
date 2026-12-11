@@ -368,9 +368,10 @@ export const ThreadPeerSendTool = loadedOnDemand(
   drivesThreads(
     Tool.make("thread_peer_send", {
       description:
-        "Send a one-way message to an independent thread in this project on this computer. Replies stay there. Wake starts an idle recipient or queues for its next turn. Quiet leaves an FYI in its inbox. An asked_user result means the message awaits a click in the sending chat.",
+        "Message an independent thread on this computer. For another project, use threadId and targetProjectId from its copied messaging address. Wake starts or queues a turn. Quiet leaves an inbox note. Replies stay there. An asked_user result awaits approval in the sending chat.",
       parameters: Schema.Struct({
-        threadId: ThreadIdParameter,
+        threadId: Schema.String,
+        targetProjectId: Schema.optionalKey(Schema.String),
         message: Schema.String,
         mode: Schema.optionalKey(Schema.Literals(["wake", "quiet"])),
       }),
@@ -390,11 +391,12 @@ export const ThreadPeerInboxTool = loadedOnDemand(
         detail: Schema.optional(Schema.String),
         notes: Schema.Array(
           Schema.Struct({
-            requestId: Schema.String,
-            senderThreadId: Schema.String,
-            senderTitle: Schema.String,
+            requestId: Schema.optionalKey(Schema.String),
+            senderThreadId: Schema.optionalKey(Schema.String),
+            senderTitle: Schema.optionalKey(Schema.String),
+            senderProjectTitle: Schema.optionalKey(Schema.String),
             message: Schema.String,
-            createdAt: Schema.String,
+            createdAt: Schema.optionalKey(Schema.String),
           }),
         ),
         next: Schema.NullOr(Schema.String),

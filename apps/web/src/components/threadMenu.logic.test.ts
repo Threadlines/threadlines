@@ -21,6 +21,7 @@ const facts = (overrides: Partial<ThreadMenuFacts> = {}): ThreadMenuFacts => ({
   putBack: null,
   stopCount: 0,
   moveOffered: false,
+  messagingAddressOffered: false,
   running: false,
   ...overrides,
 });
@@ -61,6 +62,9 @@ describe("the thread menu", () => {
   });
 
   it("offers Reopen for a wrapped thread, nothing of the inbox's outside it, and waits on a running one to archive", () => {
+    expect(read(describeThreadMenu(facts({ messagingAddressOffered: true })))).toContain(
+      "Copy messaging address",
+    );
     expect(
       read(describeThreadMenu(facts({ inbox: { isDone: true, canMarkDone: false } }))),
     ).toContain("Reopen");

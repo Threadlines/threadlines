@@ -1,6 +1,7 @@
 import {
   EventId,
   MessageId,
+  ProjectId,
   ThreadId,
   TurnId,
   type LeadPassCeiling,
@@ -49,7 +50,7 @@ const resolved = (
   decision: "allowOnce" | "allowSession" | "remembered",
   approvedCeiling?: LeadPassCeiling,
   activeTurnId: TurnId = item.turnId,
-): PeerMessageEvent => ({
+): Extract<PeerMessageEvent, { type: "thread.peer-message-resolved" }> => ({
   ...envelope,
   type: "thread.peer-message-resolved",
   payload: {
@@ -136,5 +137,63 @@ describe("applyPeerMessageEvent", () => {
       resolved(proposal("high-build"), "allowSession", highBuild),
     );
     expect(state.grants).toEqual([{ sessionKey: "session-a", ceiling: highBuild }]);
+  });
+
+  it("replays destination grants separately from legacy grants, without merging incomparable access", () => {
+    const crossProject = {
+      senderProjectId: ProjectId.make("source"),
+      targetProjectId: ProjectId.make("destination"),
+      senderProjectTitle: "Source",
+      targetProjectTitle: "Destination",
+    };
+    const lowBuild = proposal("grant").ceiling;
+    const highPlan = { runtimeMode: "full-access", interactionMode: "plan" } as const;
+    const highBuild = { runtimeMode: "full-access", interactionMode: "default" } as const;
+    const receive = (
+      id: string,
+      ceiling: LeadPassCeiling,
+      targetThreadId = ThreadId.make("target"),
+    ) => {
+      const item = { ...proposal(id), targetThreadId, crossProject, ceiling };
+      const event = resolved(item, "allowOnce");
+      return {
+        ...event,
+        payload: {
+          ...event.payload,
+          receipt: { ...event.payload.receipt, destinationGrantCeiling: ceiling },
+        },
+      };
+    };
+    const another = ThreadId.make("another");
+    let state = applyPeerMessageEvent(null, receive("1", lowBuild));
+    state = applyPeerMessageEvent(state, receive("2", highPlan));
+    state = applyPeerMessageEvent(state, receive("3", lowBuild, another));
+    expect(state.destinationGrants?.map((grant) => grant.ceiling)).toEqual([
+      lowBuild,
+      highPlan,
+      lowBuild,
+    ]);
+    state = applyPeerMessageEvent(state, receive("4", highBuild));
+    expect(
+      state.destinationGrants?.map(({ targetThreadId, ceiling }) => [targetThreadId, ceiling]),
+    ).toEqual([
+      [another, lowBuild],
+      [ThreadId.make("target"), highBuild],
+    ]);
+    const malformed = resolved({ ...proposal("broad"), crossProject }, "allowSession", highBuild);
+    state = applyPeerMessageEvent(state, malformed);
+    expect(state.grants).toBeUndefined();
+    const saved = state.destinationGrants;
+    for (let index = 0; index <= PEER_MESSAGE_RECEIPTS_KEPT; index++) {
+      state = applyPeerMessageEvent(state, resolved(proposal(`later-${index}`), "allowOnce"));
+    }
+    expect(state.receipts.every((receipt) => !receipt.proposal.crossProject)).toBe(true);
+    expect(state.destinationGrants).toEqual(saved);
+    // Reading an older receipt with no project pair cannot manufacture an external grant.
+    const local = applyPeerMessageEvent(
+      null,
+      resolved(proposal("local"), "allowSession", highBuild),
+    );
+    expect(local.destinationGrants).toBeUndefined();
   });
 });

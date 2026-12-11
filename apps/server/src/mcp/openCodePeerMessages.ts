@@ -10,6 +10,7 @@ import { mcpSessionRegistry, type McpInvocationScope } from "./McpSessionRegistr
 
 type SendInput = {
   readonly threadId: string;
+  readonly targetProjectId?: string | undefined;
   readonly message: string;
   readonly mode?: "wake" | "quiet" | undefined;
 };
@@ -57,8 +58,23 @@ function digest(input: unknown) {
     return undefined;
   const mode = "mode" in input ? input.mode : undefined;
   if (mode !== undefined && mode !== "wake" && mode !== "quiet") return undefined;
+  const targetProjectId = "targetProjectId" in input ? input.targetProjectId : undefined;
+  if (
+    targetProjectId !== undefined &&
+    (typeof targetProjectId !== "string" ||
+      !targetProjectId.trim() ||
+      targetProjectId.length > PEER_MESSAGE_CHAR_LIMIT)
+  )
+    return undefined;
   return createHash("sha256")
-    .update(JSON.stringify([input.threadId, input.message, mode ?? "wake"]))
+    .update(
+      JSON.stringify([
+        input.threadId,
+        input.message,
+        mode ?? "wake",
+        ...(targetProjectId === undefined ? [] : [targetProjectId]),
+      ]),
+    )
     .digest("hex");
 }
 

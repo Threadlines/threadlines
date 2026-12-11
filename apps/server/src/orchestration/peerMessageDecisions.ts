@@ -5,12 +5,14 @@
   peerMessageCharLimit,
   type LeadPassCeiling,
   type OrchestrationCommand,
+  type OrchestrationProject,
   type OrchestrationReadModel,
   type OrchestrationThread,
   type PeerMessageFeedback,
   type PeerMessageIncoming,
   type PeerMessageProposal,
   type PeerMessageReceipt,
+  type ProjectId,
   type ThreadId,
   type ThreadMessageOrigin,
   type ThreadParticipantId,
@@ -49,6 +51,16 @@ export function peerMessageStanding(thread: OrchestrationThread, requestId: stri
 
 export function quietPeerMessages(thread: OrchestrationThread) {
   return thread.peerMessages?.inbox ?? [];
+}
+
+export function quietPeerMessageAddressMatches(
+  note: PeerMessageIncoming,
+  thread: Pick<OrchestrationThread, "id" | "projectId">,
+) {
+  return (
+    note.targetThreadId === thread.id &&
+    (!note.crossProject || note.crossProject.targetProjectId === thread.projectId)
+  );
 }
 
 /** What a quiet note's reader is told in place of a note sent with less access than it runs with. */
@@ -182,7 +194,11 @@ export function peerDeliveryFailure(
   const sender = model.threads.find(
     (entry) =>
       entry.id === origin.threadId &&
-      entry.projectId === target.projectId &&
+      (origin.crossProject
+        ? // A recipient moved while queued still owes the original sender a failure status.
+          // The feedback contains only its original thread ID and never its new project.
+          entry.projectId === origin.crossProject.senderProjectId
+        : entry.projectId === target.projectId) &&
       entry.deletedAt === null,
   );
   if (!sender) return [];
@@ -227,7 +243,14 @@ function senderCeiling(sender: OrchestrationThread) {
   };
 }
 
-function unavailable(thread: OrchestrationThread, mode: PeerMessageProposal["mode"] = "wake") {
+/** A fresh wake waits for a healthy destination. A retry replays its accepted message after error. */
+type WakePurpose = "queued" | "retry";
+
+function unavailable(
+  thread: OrchestrationThread,
+  mode: PeerMessageProposal["mode"] = "wake",
+  purpose: WakePurpose = "queued",
+) {
   return (
     thread.deletedAt !== null ||
     thread.archivedAt !== null ||
@@ -239,42 +262,106 @@ function unavailable(thread: OrchestrationThread, mode: PeerMessageProposal["mod
     thread.outsideOrigin != null ||
     isOutsideMarked(thread, thread.session?.participantId ?? null) ||
     (mode === "wake" &&
-      (thread.latestTurn?.state === "interrupted" || thread.latestTurn?.state === "error"))
+      (thread.latestTurn?.state === "interrupted" ||
+        (thread.latestTurn?.state === "error" && purpose !== "retry")))
   );
 }
+
+// A projection shell is returned for active projects only. Full event-sourced rows include deletion.
+type WorkspaceIdentity = Pick<OrchestrationProject, "id" | "kind"> &
+  Partial<Pick<OrchestrationProject, "deletedAt">>;
+
+function matchesActiveWorkspace(project: WorkspaceIdentity | undefined, projectId: ProjectId) {
+  return project?.id === projectId && project.kind === "workspace" && project.deletedAt == null;
+}
+
+function activeWorkspace(model: OrchestrationReadModel, projectId: ProjectId) {
+  return model.projects.find((project) => matchesActiveWorkspace(project, projectId));
+}
+
+export function crossProjectWakeEligible(
+  scope: NonNullable<PeerMessageProposal["crossProject"]>,
+  sender: Pick<OrchestrationThread, "projectId"> | undefined,
+  target: OrchestrationThread | undefined,
+  senderProject: WorkspaceIdentity | undefined,
+  targetProject: WorkspaceIdentity | undefined,
+  purpose: WakePurpose = "queued",
+) {
+  return (
+    scope.senderProjectId !== scope.targetProjectId &&
+    sender?.projectId === scope.senderProjectId &&
+    target?.projectId === scope.targetProjectId &&
+    matchesActiveWorkspace(senderProject, scope.senderProjectId) &&
+    matchesActiveWorkspace(targetProject, scope.targetProjectId) &&
+    !unavailable(target, "wake", purpose) &&
+    !isRoomThread(target)
+  );
+}
+
+const NO_EXTERNAL_DESTINATION = "No eligible destination in the specified project.";
 
 function eligibility(
   model: OrchestrationReadModel,
   sender: OrchestrationThread,
   targetId: ThreadId,
   mode: PeerMessageProposal["mode"],
+  targetProjectId = sender.projectId,
 ) {
-  const project = model.projects.find((entry) => entry.id === sender.projectId);
-  if (!project || project.kind === "general-chat" || project.deletedAt !== null) {
+  const project = activeWorkspace(model, sender.projectId);
+  if (!project) {
     return { refusal: "Peer messages require an active workspace project." };
   }
+  const external = targetProjectId !== sender.projectId;
+  const destination = external ? activeWorkspace(model, targetProjectId) : project;
   const target = model.threads.find(
-    (entry) => entry.id === targetId && entry.projectId === sender.projectId,
+    (entry) => entry.id === targetId && entry.projectId === targetProjectId,
   );
-  if (!target || target.deletedAt !== null)
-    return { refusal: "No eligible destination in this project." };
-  if (sender.id === target.id) return { refusal: "Choose another thread." };
   if (unavailable(sender) || sender.childRequests.passCeiling !== undefined) {
     return { refusal: "This sender cannot message independent threads in its current state." };
   }
+  if (!destination || !target || target.deletedAt !== null)
+    return {
+      refusal: external ? NO_EXTERNAL_DESTINATION : "No eligible destination in this project.",
+    };
+  if (sender.id === target.id) return { refusal: "Choose another thread." };
   if (unavailable(target, mode) || isRoomThread(target)) {
-    return { refusal: "That thread cannot accept peer messages in its current state." };
+    return {
+      refusal: external
+        ? NO_EXTERNAL_DESTINATION
+        : "That thread cannot accept peer messages in its current state.",
+    };
   }
   if (!withinModeCeiling(target, senderCeiling(sender))) {
-    return { refusal: "The destination has more access than the sender." };
+    return {
+      refusal: external
+        ? NO_EXTERNAL_DESTINATION
+        : "The destination has more access than the sender.",
+    };
   }
-  return { target };
+  const crossProject = external
+    ? {
+        senderProjectId: project.id,
+        senderProjectTitle: project.title,
+        targetProjectId: destination.id,
+        targetProjectTitle: destination.title,
+      }
+    : undefined;
+  return { target, crossProject };
 }
 
-function sameRequest(command: Request, proposal: PeerMessageProposal, sessionKey: string) {
+function sameRequest(
+  command: Request,
+  proposal: PeerMessageProposal,
+  sessionKey: string,
+  senderProjectId: ProjectId,
+) {
   return (
     command.threadId === proposal.senderThreadId &&
     command.targetThreadId === proposal.targetThreadId &&
+    (proposal.crossProject
+      ? command.targetProjectId === proposal.crossProject.targetProjectId &&
+        senderProjectId === proposal.crossProject.senderProjectId
+      : command.targetProjectId === undefined || command.targetProjectId === senderProjectId) &&
     command.message === proposal.message &&
     command.mode === proposal.mode &&
     command.turnId === proposal.turnId &&
@@ -285,7 +372,7 @@ function sameRequest(command: Request, proposal: PeerMessageProposal, sessionKey
 
 /**
  * A peer request waits behind the current turn. When its turn comes up, only
- * the destination is checked again: the user already approved it, and the
+ * the destination and its approved project route are checked again. The
  * sender stopping or erroring since doesn't take that back. The access ceiling
  * is checked separately where the queue drains.
  */
@@ -293,14 +380,28 @@ export function queuedPeerEligible(
   model: OrchestrationReadModel,
   targetId: ThreadId,
   senderId: ThreadId,
+  crossProject?: PeerMessageProposal["crossProject"],
+  purpose: WakePurpose = "queued",
 ) {
   const target = model.threads.find((entry) => entry.id === targetId);
-  if (!target || target.deletedAt !== null) return false;
-  const project = model.projects.find((entry) => entry.id === target.projectId);
-  if (!project || project.kind === "general-chat" || project.deletedAt !== null) return false;
   const sender = model.threads.find((entry) => entry.id === senderId);
-  if (sender !== undefined && sender.projectId !== target.projectId) return false;
-  return !unavailable(target) && !isRoomThread(target);
+  if (crossProject) {
+    return crossProjectWakeEligible(
+      crossProject,
+      sender,
+      target,
+      activeWorkspace(model, crossProject.senderProjectId),
+      activeWorkspace(model, crossProject.targetProjectId),
+      purpose,
+    );
+  }
+  return (
+    target !== undefined &&
+    activeWorkspace(model, target.projectId) !== undefined &&
+    (sender === undefined || sender.projectId === target.projectId) &&
+    !unavailable(target) &&
+    !isRoomThread(target)
+  );
 }
 export function decidePeerMessageCommand(
   model: OrchestrationReadModel,
@@ -322,7 +423,7 @@ export function decidePeerMessageCommand(
     const session = peerSenderSession(sender, command.runtimeAgentId);
     const original = settled?.proposal ?? pending;
     if (original) {
-      return sameRequest(command, original, session.key)
+      return sameRequest(command, original, session.key, sender.projectId)
         ? []
         : { refusal: "This request ID already belongs to a different message." };
     }
@@ -340,7 +441,13 @@ export function decidePeerMessageCommand(
     if (session.key !== command.expectedSessionKey) {
       return { refusal: "The sending session changed before its request was recorded." };
     }
-    const { refusal, target } = eligibility(model, sender, command.targetThreadId, command.mode);
+    const { refusal, target, crossProject } = eligibility(
+      model,
+      sender,
+      command.targetThreadId,
+      command.mode,
+      command.targetProjectId,
+    );
     if (!target) return { refusal };
     if (!command.message.trim() || command.message.length > peerMessageCharLimit(command.mode)) {
       return { refusal: "Message is empty or too long." };
@@ -350,6 +457,7 @@ export function decidePeerMessageCommand(
       senderThreadId: sender.id,
       targetThreadId: target.id,
       targetTitle: target.title,
+      ...(crossProject ? { crossProject } : {}),
       message: command.message,
       mode: command.mode,
       turnId: command.turnId,
@@ -361,7 +469,15 @@ export function decidePeerMessageCommand(
       createdAt,
     };
     // A session approval covers only the access the sender had when the user gave it.
-    const allowed = sender.peerMessages?.grants?.some(
+    const grants = crossProject
+      ? sender.peerMessages?.destinationGrants?.filter(
+          (grant) =>
+            grant.senderProjectId === crossProject.senderProjectId &&
+            grant.targetProjectId === crossProject.targetProjectId &&
+            grant.targetThreadId === target.id,
+        )
+      : sender.peerMessages?.grants;
+    const allowed = grants?.some(
       (grant) =>
         grant.sessionKey === session.key && withinModeCeiling(proposal.ceiling, grant.ceiling),
     );
@@ -387,9 +503,15 @@ export function decidePeerMessageCommand(
       return { refusal: "This message request is unavailable." };
     proposal = pending;
     decision = command.decision;
+    if (
+      decision !== "deny" &&
+      command.confirmedTargetProjectId !== proposal.crossProject?.targetProjectId
+    )
+      return { refusal: "Open the current approval card and confirm the destination project." };
   }
 
   const ceiling = narrowerModeCeiling(proposal.ceiling, senderCeiling(sender));
+  const destinationGrant = decision === "allowSession" && proposal.crossProject !== undefined;
   const receipt = {
     ...baseFor(sender.id),
     type: "thread.peer-message-resolved" as const,
@@ -399,9 +521,13 @@ export function decidePeerMessageCommand(
       receipt: {
         // Before grants were stored separately, readers used the receipt's proposal ceiling.
         proposal: decision === "allowSession" ? { ...proposal, ceiling } : proposal,
-        decision,
+        decision: destinationGrant ? ("allowOnce" as const) : decision,
         createdAt,
-        ...(decision === "allowSession" ? { approvedCeiling: ceiling } : {}),
+        ...(destinationGrant
+          ? { destinationGrantCeiling: ceiling }
+          : decision === "allowSession"
+            ? { approvedCeiling: ceiling }
+            : {}),
       },
     },
   };
@@ -416,7 +542,15 @@ export function decidePeerMessageCommand(
   ) {
     return { refusal: "The sending session changed. Request approval again." };
   }
-  const { refusal, target } = eligibility(model, sender, proposal.targetThreadId, proposal.mode);
+  if (proposal.crossProject && proposal.crossProject.senderProjectId !== sender.projectId)
+    return { refusal: NO_EXTERNAL_DESTINATION };
+  const { refusal, target } = eligibility(
+    model,
+    sender,
+    proposal.targetThreadId,
+    proposal.mode,
+    proposal.crossProject?.targetProjectId,
+  );
   if (!target) return { refusal };
   if (!withinModeCeiling(target, ceiling)) {
     return {
@@ -434,6 +568,7 @@ export function decidePeerMessageCommand(
             requestId,
             senderThreadId: sender.id,
             senderTitle: sender.title,
+            ...(proposal.crossProject ? { crossProject: proposal.crossProject } : {}),
             targetThreadId: target.id,
             mode: "quiet",
             message: proposal.message,
@@ -451,6 +586,7 @@ export function decidePeerMessageCommand(
     requestId: ChildRequestId.make(requestId),
     kind: "request" as const,
     peer: true as const,
+    ...(proposal.crossProject ? { crossProject: proposal.crossProject } : {}),
     peerSender: { sessionKey: proposal.sessionKey, runtimeAgentId: proposal.runtimeAgentId },
     ceiling,
     ...(proposal.participantId !== null ? { passedBy: proposal.participantId } : {}),

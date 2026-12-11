@@ -2682,6 +2682,12 @@ describe("ChatView (full app): agent browser tabs and rooms", () => {
 
   describe("peer messages", () => {
     const targetThreadId = "peer-release-review" as ThreadId;
+    const crossProject = {
+      senderProjectId: "project-build" as ProjectId,
+      senderProjectTitle: "Build tools",
+      targetProjectId: "project-releases" as ProjectId,
+      targetProjectTitle: "Releases",
+    };
     const proposed: PeerMessageProposal = {
       runtimeAgentId: "fixture-agent",
       requestId: "peer-approval",
@@ -2718,7 +2724,43 @@ describe("ChatView (full app): agent browser tabs and rooms", () => {
           rpc["type"] === "thread.peer-message.respond",
       );
 
-    it.each([
+    it.each([false, true])(
+      "copies an independent workspace chat's address (attached: %s)",
+      async (attached) => {
+        const base = snapshot(proposed);
+        const mounted = await mountChatView({
+          viewport: DEFAULT_VIEWPORT,
+          snapshot: {
+            ...base,
+            threads: base.threads.map((thread) => ({
+              ...thread,
+              parentThreadId: attached ? targetThreadId : null,
+              attachedToParent: attached,
+            })),
+          },
+        });
+        const copy = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue(undefined);
+        try {
+          await page.getByTestId(`thread-row-${THREAD_ID}`).click({ button: "right" });
+          await expect.element(page.getByText("Copy thread ID", { exact: true })).toBeVisible();
+          const item = page.getByText("Copy messaging address", { exact: true });
+          if (attached) {
+            expect(item.elements()).toHaveLength(0);
+          } else {
+            await item.click();
+            expect(copy).toHaveBeenCalledExactlyOnceWith(
+              JSON.stringify({ targetProjectId: base.threads[0]!.projectId, threadId: THREAD_ID }),
+            );
+            expect(answers()).toEqual([]);
+          }
+        } finally {
+          copy.mockRestore();
+          await mounted.cleanup();
+        }
+      },
+    );
+
+    const approvalCases = [
       {
         viewport: PHONE_VIEWPORT,
         decision: "allowSession",
@@ -2733,11 +2775,23 @@ describe("ChatView (full app): agent browser tabs and rooms", () => {
         mode: "quiet",
         theme: "light",
       },
-      { viewport: PHONE_VIEWPORT, decision: "deny", label: "Deny", mode: "quiet", theme: "light" },
-    ] as const)(
-      "reviews and records $decision on $viewport.name",
-      async ({ viewport, decision, label, mode, theme }) => {
-        const request = { ...proposed, mode, canRemember: decision !== "deny" };
+      {
+        viewport: PHONE_VIEWPORT,
+        decision: "deny",
+        label: "Deny",
+        mode: "quiet",
+        theme: "light",
+      },
+    ] as const;
+    it.each(approvalCases.flatMap((test) => [false, true].map((cross) => ({ ...test, cross }))))(
+      "reviews and records $decision on $viewport.name (cross-project: $cross)",
+      async ({ viewport, decision, label, mode, theme, cross }) => {
+        const request = {
+          ...proposed,
+          mode,
+          canRemember: decision !== "deny",
+          ...(cross ? { crossProject } : {}),
+        };
         localStorage.setItem("threadlines:theme", theme);
         const mounted = await mountChatView({ viewport, snapshot: snapshot(request) });
         try {
@@ -2752,8 +2806,16 @@ describe("ChatView (full app): agent browser tabs and rooms", () => {
           );
           expect(card.querySelector("blockquote")?.textContent).toBe(request.message);
           expect(card.textContent?.includes("any eligible chat in this project")).toBe(
-            request.canRemember,
+            request.canRemember && !cross,
           );
+          if (cross) {
+            const [from, to] = card.querySelectorAll("dd");
+            expect(from?.textContent).toBe("Build tools / Signing prototype");
+            expect(to?.textContent).toBe("Releases / Release review");
+            expect(card.textContent?.includes("this destination chat only")).toBe(
+              request.canRemember,
+            );
+          }
           const controls = [...card.querySelectorAll("button")];
           expect(
             controls.some((button) => button.textContent === "Always allow for this session"),
@@ -2767,7 +2829,7 @@ describe("ChatView (full app): agent browser tabs and rooms", () => {
             await document.fonts.ready;
             await page.screenshot({
               element: card,
-              path: `chat/preview-output/peer-approval-${viewport.name}.png`,
+              path: `chat/preview-output/peer-approval-${cross ? "cross-project-" : ""}${viewport.name}.png`,
             });
           }
           const button = controls.find((item) => item.textContent === label)!;
@@ -2782,6 +2844,11 @@ describe("ChatView (full app): agent browser tabs and rooms", () => {
               }),
             ]),
           );
+          if (cross && decision !== "deny") {
+            expect(answers()[0]?.["confirmedTargetProjectId"]).toBe(crossProject.targetProjectId);
+          } else {
+            expect(answers()[0]).not.toHaveProperty("confirmedTargetProjectId");
+          }
           rpcHarness.emitStreamValue(ORCHESTRATION_WS_METHODS.subscribeThread, {
             kind: "event",
             event: {
@@ -2797,15 +2864,23 @@ describe("ChatView (full app): agent browser tabs and rooms", () => {
               type: "thread.peer-message-resolved",
               payload: {
                 threadId: THREAD_ID,
-                receipt: { proposal: request, decision, createdAt: NOW_ISO },
+                receipt: {
+                  proposal: request,
+                  decision: cross && decision === "allowSession" ? "allowOnce" : decision,
+                  ...(cross && decision === "allowSession"
+                    ? { destinationGrantCeiling: request.ceiling }
+                    : {}),
+                  createdAt: NOW_ISO,
+                },
               },
             },
           });
           await vi.waitFor(() => expect(card.isConnected).toBe(false));
+          const destination = cross ? "Releases / Release review" : "Release review";
           const receiptText = {
-            allowSession: "Message queued for a turn in Release review. Session approval saved.",
-            allowOnce: "Message added to the quiet inbox for Release review.",
-            deny: "Quiet message to Release review denied.",
+            allowSession: `Message queued for a turn in ${destination}. ${cross ? "Session approval saved for this destination chat." : "Session approval saved."}`,
+            allowOnce: `Message added to the quiet inbox for ${destination}.`,
+            deny: `Quiet message to ${destination} denied.`,
           }[decision];
           await expect
             .element(page.getByRole("status").filter({ hasText: receiptText }))
@@ -2815,6 +2890,56 @@ describe("ChatView (full app): agent browser tabs and rooms", () => {
         }
       },
     );
+
+    it("names the project and chat that sent a wake message on the recipient's timeline", async () => {
+      const base = addThreadToSnapshot(snapshot(proposed), targetThreadId);
+      const project = base.projects[0]!;
+      const mounted = await mountChatView({
+        viewport: PHONE_VIEWPORT,
+        snapshot: {
+          ...base,
+          projects: [
+            ...base.projects,
+            {
+              ...project,
+              id: crossProject.senderProjectId,
+              title: crossProject.senderProjectTitle,
+            },
+          ],
+          threads: base.threads.map((thread) =>
+            thread.id === targetThreadId
+              ? { ...thread, title: "Build sender", projectId: crossProject.senderProjectId }
+              : {
+                  ...thread,
+                  messages: [
+                    ...thread.messages,
+                    {
+                      ...createUserMessage({
+                        id: "cross-project-wake" as MessageId,
+                        text: "The signing check passed.",
+                        offsetSeconds: 300,
+                      }),
+                      fromThread: {
+                        threadId: targetThreadId,
+                        requestId: ChildRequestId.make("wake"),
+                        kind: "request",
+                        peer: true,
+                        crossProject: { ...crossProject, targetProjectId: project.id },
+                      },
+                    },
+                  ],
+                },
+          ),
+        },
+      });
+      try {
+        await expect
+          .element(page.getByText("Build tools / Build sender", { exact: true }))
+          .toBeVisible();
+      } finally {
+        await mounted.cleanup();
+      }
+    });
 
     it("shows the latest sender receipt after reopening the chat", async () => {
       const base = snapshot(proposed);
@@ -2916,49 +3041,58 @@ describe("ChatView (full app): agent browser tabs and rooms", () => {
       }
     });
 
-    it("shows an incoming quiet message while the recipient is idle", async () => {
-      const snapshot = createSnapshotForTargetUser({
-        targetMessageId: "peer-target" as MessageId,
-        targetText: "Check the release notes.",
-      });
-      const mounted = await mountChatView({ viewport: PHONE_VIEWPORT, snapshot });
-      try {
-        await waitForThreadDetailSubscription(THREAD_ID);
-        rpcHarness.emitStreamValue(ORCHESTRATION_WS_METHODS.subscribeThread, {
-          kind: "event",
-          event: {
-            sequence: snapshot.snapshotSequence + 1,
-            eventId: EventId.make("peer-quiet"),
-            aggregateKind: "thread",
-            aggregateId: THREAD_ID,
-            occurredAt: NOW_ISO,
-            commandId: null,
-            causationEventId: null,
-            correlationId: null,
-            metadata: {},
-            type: "thread.peer-message-received",
-            payload: {
-              threadId: THREAD_ID,
-              incoming: {
-                requestId: "quiet-note",
-                senderThreadId: targetThreadId,
-                senderTitle: "Release review",
-                targetThreadId: THREAD_ID,
-                mode: "quiet",
-                message: "The signing check passed.",
-                ceiling: { runtimeMode: "approval-required", interactionMode: "default" },
-                createdAt: NOW_ISO,
+    it.each([false, true])(
+      "shows an incoming quiet message while the recipient is idle (cross-project: %s)",
+      async (cross) => {
+        const snapshot = createSnapshotForTargetUser({
+          targetMessageId: "peer-target" as MessageId,
+          targetText: "Check the release notes.",
+        });
+        const mounted = await mountChatView({ viewport: PHONE_VIEWPORT, snapshot });
+        try {
+          await waitForThreadDetailSubscription(THREAD_ID);
+          rpcHarness.emitStreamValue(ORCHESTRATION_WS_METHODS.subscribeThread, {
+            kind: "event",
+            event: {
+              sequence: snapshot.snapshotSequence + 1,
+              eventId: EventId.make("peer-quiet"),
+              aggregateKind: "thread",
+              aggregateId: THREAD_ID,
+              occurredAt: NOW_ISO,
+              commandId: null,
+              causationEventId: null,
+              correlationId: null,
+              metadata: {},
+              type: "thread.peer-message-received",
+              payload: {
+                threadId: THREAD_ID,
+                incoming: {
+                  requestId: "quiet-note",
+                  senderThreadId: targetThreadId,
+                  senderTitle: "Release review",
+                  targetThreadId: THREAD_ID,
+                  mode: "quiet",
+                  message: "The signing check passed.",
+                  ...(cross ? { crossProject } : {}),
+                  ceiling: { runtimeMode: "approval-required", interactionMode: "default" },
+                  createdAt: NOW_ISO,
+                },
               },
             },
-          },
-        });
-        await page.getByText("Quiet messages (1)").click();
-        await expect.element(page.getByText("The signing check passed.")).toBeVisible();
-        expect(answers()).toEqual([]);
-      } finally {
-        await mounted.cleanup();
-      }
-    });
+          });
+          await page.getByText("Quiet messages (1)").click();
+          await expect.element(page.getByText("The signing check passed.")).toBeVisible();
+          if (cross) {
+            await expect
+              .element(page.getByText("From Build tools / Release review", { exact: false }))
+              .toBeVisible();
+          }
+          expect(answers()).toEqual([]);
+        } finally {
+          await mounted.cleanup();
+        }
+      },
+    );
   });
 
   describe("an agent's settings change", () => {

@@ -23,6 +23,7 @@ export type ThreadMenuAction =
   | "move"
   | "copy-path"
   | "copy-thread-id"
+  | "copy-messaging-address"
   | "archive"
   | "delete";
 
@@ -41,6 +42,7 @@ export interface ThreadMenuFacts {
    */
   readonly stopCount: number;
   readonly moveOffered: boolean;
+  readonly messagingAddressOffered: boolean;
   /** Its agent is mid-turn: archiving waits until it stops. */
   readonly running: boolean;
   /** What it can do about its project's lead chat; null where that isn't offered. */
@@ -183,9 +185,12 @@ export function describeThreadMenu(facts: ThreadMenuFacts): ContextMenuItem<Thre
     items.push(...asGroup([{ id: "move", label: "Move to another computer" }]));
   }
   items.push(
-    ...asGroup([
+    ...asGroup<ThreadMenuAction>([
       { id: "copy-path", label: "Copy path" },
       { id: "copy-thread-id", label: "Copy thread ID" },
+      ...(facts.messagingAddressOffered
+        ? [{ id: "copy-messaging-address" as const, label: "Copy messaging address" }]
+        : []),
     ]),
     ...asGroup([
       { id: "archive", label: "Archive", disabled: facts.running },

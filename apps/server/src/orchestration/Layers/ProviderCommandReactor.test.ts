@@ -1257,7 +1257,7 @@ describe("ProviderCommandReactor", () => {
     expect(steered.input).not.toContain(role);
   });
 
-  async function createPeerMessagingHarness(failRoomToolsAttach = false) {
+  async function createPeerMessagingHarness(failRoomToolsAttach = false, crossProject = false) {
     const harness = await createHarness({ failRoomToolsAttach });
     const createdAt = "2026-01-01T00:00:01.000Z";
     const source = ThreadId.make("peer-source");
@@ -1265,10 +1265,22 @@ describe("ProviderCommandReactor", () => {
     const turn = asTurnId("peer-source-turn");
     const dispatch = (command: OrchestrationCommand) =>
       Effect.runPromise(harness.engine.dispatch(command));
+    const destinationProject = asProjectId("project-1");
+    const sourceProject = crossProject ? asProjectId("build-project") : destinationProject;
+    if (crossProject) {
+      await dispatch({
+        type: "project.create",
+        commandId: CommandId.make("create-build-project"),
+        projectId: sourceProject,
+        title: "Build project",
+        workspaceRoot: "/tmp/build-project",
+        createdAt,
+      });
+    }
     await dispatch({
       type: "thread.create",
       commandId: CommandId.make("create-source"),
-      projectId: asProjectId("project-1"),
+      projectId: sourceProject,
       threadId: source,
       title: "Build session",
       modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5-codex" },
@@ -1304,6 +1316,7 @@ describe("ProviderCommandReactor", () => {
         type: "thread.peer-message.request",
         threadId: source,
         targetThreadId: target,
+        ...(crossProject ? { targetProjectId: destinationProject } : {}),
         commandId: CommandId.make(requestId),
         participantId: null,
         turnId: turn,
@@ -1365,52 +1378,65 @@ describe("ProviderCommandReactor", () => {
     await waitFor(async () => (await sender()).peerMessages?.feedback?.length === 0);
   });
 
-  it("delivers a quiet peer note without a provider call, wakes an idle peer, and queues the next wake behind its turn", async () => {
-    const { harness, send, dispatch, source, target, createdAt } =
-      await createPeerMessagingHarness();
-    await send("quiet notice", "quiet");
-    await dispatch({
-      type: "thread.peer-message.respond",
-      commandId: CommandId.make("allow"),
-      threadId: source,
-      requestId: "quiet notice",
-      decision: "allowSession",
-      createdAt,
-    });
-    await harness.drain();
-    expect(harness.startSession).not.toHaveBeenCalled();
-    expect(harness.sendTurn).not.toHaveBeenCalled();
-    const readTarget = async () =>
-      (await harness.readModel()).threads.find((t) => t.id === target)!;
-    expect((await readTarget()).peerMessages?.inbox).toMatchObject([
-      { message: "quiet notice", senderThreadId: source },
-    ]);
+  it.each([false, true])(
+    "delivers a quiet peer note, wakes an idle peer, and queues the next wake (cross-project: %s)",
+    async (crossProject) => {
+      const { harness, send, dispatch, source, target, createdAt } =
+        await createPeerMessagingHarness(false, crossProject);
+      await send("quiet notice", "quiet");
+      await dispatch({
+        type: "thread.peer-message.respond",
+        commandId: CommandId.make("allow"),
+        threadId: source,
+        requestId: "quiet notice",
+        decision: "allowSession",
+        ...(crossProject ? { confirmedTargetProjectId: asProjectId("project-1") } : {}),
+        createdAt,
+      });
+      await harness.drain();
+      expect(harness.startSession).not.toHaveBeenCalled();
+      expect(harness.sendTurn).not.toHaveBeenCalled();
+      const readTarget = async () =>
+        (await harness.readModel()).threads.find((t) => t.id === target)!;
+      expect((await readTarget()).peerMessages?.inbox).toMatchObject([
+        { message: "quiet notice", senderThreadId: source },
+      ]);
 
-    await send("wake the idle thread", "wake");
-    await waitFor(async () => (await readTarget()).session?.status === "running");
-    expect(harness.sendTurn).toHaveBeenCalledTimes(1);
-    expect(harness.sendTurn.mock.calls[0]?.[0]).toMatchObject({
-      input: expect.stringContaining('peer message came from another session, "Build session"'),
-    });
-    await send("wait for the current turn", "wake");
-    await harness.drain();
-    const busy = await readTarget();
-    expect(busy.queuedFollowUps).toMatchObject([{ text: "wait for the current turn" }]);
-    expect(harness.steerTurn).not.toHaveBeenCalled();
-    expect(harness.sendTurn).toHaveBeenCalledTimes(1);
+      await send("wake the idle thread", "wake");
+      await waitFor(async () => (await readTarget()).session?.status === "running");
+      expect(harness.sendTurn).toHaveBeenCalledTimes(1);
+      expect(harness.sendTurn.mock.calls[0]?.[0]).toMatchObject({
+        input: expect.stringContaining('peer message came from another session, "Build session"'),
+      });
+      if (crossProject) {
+        const first = harness.sendTurn.mock.calls[0]?.[0];
+        expect(first).toMatchObject({
+          input: expect.stringContaining('in project "Build project"'),
+        });
+        expect(first).toMatchObject({
+          input: expect.stringContaining('"project":"Build project","message":"quiet notice"'),
+        });
+      }
+      await send("wait for the current turn", "wake");
+      await harness.drain();
+      const busy = await readTarget();
+      expect(busy.queuedFollowUps).toMatchObject([{ text: "wait for the current turn" }]);
+      expect(harness.steerTurn).not.toHaveBeenCalled();
+      expect(harness.sendTurn).toHaveBeenCalledTimes(1);
 
-    await dispatch({
-      type: "thread.session.set",
-      threadId: target,
-      commandId: CommandId.make("settle-first"),
-      session: { ...busy.session!, status: "ready", activeTurnId: null },
-      createdAt,
-    });
-    await waitFor(() => harness.sendTurn.mock.calls.length === 2);
-    expect(harness.sendTurn.mock.calls[1]?.[0]).toMatchObject({
-      input: expect.stringContaining("wait for the current turn"),
-    });
-  });
+      await dispatch({
+        type: "thread.session.set",
+        threadId: target,
+        commandId: CommandId.make("settle-first"),
+        session: { ...busy.session!, status: "ready", activeTurnId: null },
+        createdAt,
+      });
+      await waitFor(() => harness.sendTurn.mock.calls.length === 2);
+      expect(harness.sendTurn.mock.calls[1]?.[0]).toMatchObject({
+        input: expect.stringContaining("wait for the current turn"),
+      });
+    },
+  );
 
   it("delivers quiet mail only to its recipient's next accepted normal turn without room tools", async () => {
     const { harness, send, dispatch, source, target, createdAt } =

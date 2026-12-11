@@ -53,6 +53,9 @@ export function ComposerPeerMessageApproval({
         threadId: threadRef.threadId,
         requestId: request.requestId,
         decision,
+        ...(request.crossProject && decision !== "deny"
+          ? { confirmedTargetProjectId: request.crossProject.targetProjectId }
+          : {}),
         createdAt: new Date().toISOString(),
       });
       // The saved decision removes this request from the thread.
@@ -64,7 +67,8 @@ export function ComposerPeerMessageApproval({
       const reason = String(error instanceof Error ? error.message : error);
       if (stillPending === false || reason.includes(PEER_MESSAGE_ALREADY_DECIDED)) {
         const saved = state?.receipts.find((item) => item.proposal.requestId === request.requestId);
-        if (!saved || saved.expired || saved.decision !== decision) {
+        const savedDecision = saved?.destinationGrantCeiling ? "allowSession" : saved?.decision;
+        if (!saved || saved.expired || savedDecision !== decision) {
           toastManager.add({
             type: "info",
             title: "This message request was already settled",
@@ -89,9 +93,15 @@ export function ComposerPeerMessageApproval({
       {count > 1 && <p className="text-xs text-muted-foreground">1 of {count} requests</p>}
       <dl className="mt-2 grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-sm">
         <dt className="text-muted-foreground">From</dt>
-        <dd className="min-w-0 wrap-anywhere">{senderTitle}</dd>
+        <dd className="min-w-0 wrap-anywhere">
+          {request.crossProject && <>{request.crossProject.senderProjectTitle} / </>}
+          {senderTitle}
+        </dd>
         <dt className="text-muted-foreground">To</dt>
-        <dd className="min-w-0 wrap-anywhere">{request.targetTitle}</dd>
+        <dd className="min-w-0 wrap-anywhere">
+          {request.crossProject && <>{request.crossProject.targetProjectTitle} / </>}
+          {request.targetTitle}
+        </dd>
         <dt className="text-muted-foreground">Delivery</dt>
         <dd>
           {request.mode === "wake" ? "Wake if idle, queue if busy" : "Quiet · leave in inbox"}
@@ -102,13 +112,22 @@ export function ComposerPeerMessageApproval({
       </blockquote>
       {request.canRemember && (
         <p className="mb-2 text-xs text-muted-foreground">
-          Always allow covers wake and quiet messages to any eligible chat in this project for this
-          sending session, within the access you approve.
+          {request.crossProject
+            ? "Always allow lets this sending session send wake and quiet messages to this destination chat only, within the access you approve. A different chat needs a new approval."
+            : "Always allow covers wake and quiet messages to any eligible chat in this project for this sending session, within the access you approve."}
         </p>
       )}
       <details className="text-xs text-muted-foreground">
-        <summary className="w-fit cursor-pointer">Thread IDs</summary>
+        <summary className="w-fit cursor-pointer">
+          {request.crossProject ? "Project and thread IDs" : "Thread IDs"}
+        </summary>
+        {request.crossProject && (
+          <p className="mt-1 wrap-anywhere">From project {request.crossProject.senderProjectId}</p>
+        )}
         <p className="mt-1 wrap-anywhere">From {threadRef.threadId}</p>
+        {request.crossProject && (
+          <p className="wrap-anywhere">To project {request.crossProject.targetProjectId}</p>
+        )}
         <p className="wrap-anywhere">To {request.targetThreadId}</p>
       </details>
       {allowRefused && (
@@ -158,7 +177,8 @@ export const QuietPeerMessageInbox = memo(function QuietPeerMessageInbox({
         {notes.map((note) => (
           <li key={`${note.senderThreadId}:${note.requestId}`} className="min-w-0 py-2">
             <p className="text-xs text-muted-foreground wrap-anywhere">
-              From {note.senderTitle} ·{" "}
+              From {note.crossProject && <>{note.crossProject.senderProjectTitle} / </>}
+              {note.senderTitle} ·{" "}
               <time dateTime={note.createdAt}>{new Date(note.createdAt).toLocaleString()}</time>
             </p>
             <p className="mt-1 text-sm whitespace-pre-wrap wrap-anywhere">{note.message}</p>
@@ -172,13 +192,18 @@ export const QuietPeerMessageInbox = memo(function QuietPeerMessageInbox({
 function peerReceiptText(receipt: PeerMessageReceipt) {
   const { proposal, decision } = receipt;
   const quiet = proposal.mode === "quiet";
+  const destination = proposal.crossProject
+    ? `${proposal.crossProject.targetProjectTitle} / ${proposal.targetTitle}`
+    : proposal.targetTitle;
   const text = receipt.expired
-    ? `Message request to ${proposal.targetTitle} expired before approval.`
+    ? `Message request to ${destination} expired before approval.`
     : decision === "deny"
-      ? `${quiet ? "Quiet message" : "Wake request"} to ${proposal.targetTitle} denied.`
+      ? `${quiet ? "Quiet message" : "Wake request"} to ${destination} denied.`
       : quiet
-        ? `Message added to the quiet inbox for ${proposal.targetTitle}.`
-        : `Message queued for a turn in ${proposal.targetTitle}.`;
+        ? `Message added to the quiet inbox for ${destination}.`
+        : `Message queued for a turn in ${destination}.`;
+  if (receipt.destinationGrantCeiling)
+    return text + " Session approval saved for this destination chat.";
   if (decision === "allowSession") return text + " Session approval saved.";
   if (decision === "remembered") return text + " Sent using this session’s approval.";
   return text;

@@ -200,6 +200,7 @@ function QueuedFollowUpLine({
   const fromThread = followUp.fromThread;
   const fromOutside = followUp.fromOutside;
   const fromThreadTitle = useThreadTitle(environmentId, fromThread?.threadId);
+  const senderProject = fromThread?.crossProject?.senderProjectTitle;
   const byAgent = isAgentOrigin(followUp);
   const afterMove = followUp.afterMove === true;
   // Words that aren't the user's: removable at most, never edited.
@@ -209,7 +210,7 @@ function QueuedFollowUpLine({
     : fromAgent
       ? ` from ${nameOf(fromAgent.participantId)} for ${nameOf(followUp.participantId)}`
       : fromThread
-        ? ` from ${fromThreadTitle ?? unnamedThreadOrigin(fromThread)}`
+        ? ` from ${senderProject ? `${senderProject} / ` : ""}${fromThreadTitle ?? unnamedThreadOrigin(fromThread)}`
         : fromOutside
           ? ` from ${fromOutside.name}`
           : roomAgents !== null

@@ -4974,6 +4974,8 @@ it.effect(
       const sender = ThreadId.make("peer-sender");
       const target = ThreadId.make("peer-target");
       const projectId = ProjectId.make("project-peer");
+      const foreignProjectId = ProjectId.make("project-peer-foreign");
+      const foreignTarget = ThreadId.make("peer-foreign-target");
       const createdAt = "2026-08-01T00:00:00.000Z";
       const envelope = (id: string, threadId: ThreadId) => ({
         eventId: EventId.make(id),
@@ -5018,6 +5020,17 @@ it.effect(
         approvedCeiling: proposal.ceiling,
         createdAt,
       };
+      const foreignProposal = {
+        ...proposal,
+        requestId: "foreign",
+        targetThreadId: foreignTarget,
+        crossProject: {
+          senderProjectId: projectId,
+          targetProjectId: foreignProjectId,
+          senderProjectTitle: "Messaging",
+          targetProjectTitle: "Design",
+        },
+      };
       const laterReceipts = Array.from({ length: PEER_MESSAGE_RECEIPTS_KEPT }, (_, index) => ({
         proposal: { ...proposal, requestId: `later-${index}` },
         decision: "remembered" as const,
@@ -5051,13 +5064,28 @@ it.effect(
             updatedAt: createdAt,
           },
         });
-        for (const threadId of [sender, target]) {
+        yield* store.append({
+          ...envelope("foreign-project", foreignTarget),
+          aggregateKind: "project",
+          aggregateId: foreignProjectId,
+          type: "project.created",
+          payload: {
+            projectId: foreignProjectId,
+            title: "Design",
+            workspaceRoot: "/tmp/design",
+            defaultModelSelection: null,
+            scripts: [],
+            createdAt,
+            updatedAt: createdAt,
+          },
+        });
+        for (const threadId of [sender, target, foreignTarget]) {
           yield* store.append({
             ...envelope(threadId, threadId),
             type: "thread.created",
             payload: {
               threadId,
-              projectId,
+              projectId: threadId === foreignTarget ? foreignProjectId : projectId,
               title: threadId,
               modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "test" },
               runtimeMode: "approval-required",
@@ -5077,6 +5105,20 @@ it.effect(
           ...envelope("resolved", sender),
           type: "thread.peer-message-resolved",
           payload: { threadId: sender, receipt, activeTurnId: proposal.turnId },
+        });
+        yield* store.append({
+          ...envelope("foreign-resolved", sender),
+          type: "thread.peer-message-resolved",
+          payload: {
+            threadId: sender,
+            activeTurnId: proposal.turnId,
+            receipt: {
+              proposal: foreignProposal,
+              decision: "allowOnce",
+              destinationGrantCeiling: proposal.ceiling,
+              createdAt,
+            },
+          },
         });
         for (const later of laterReceipts) {
           yield* store.append({
@@ -5138,9 +5180,21 @@ it.effect(
             feedback: [peerFeedback],
             receipts: laterReceipts,
             grants: [{ sessionKey: proposal.sessionKey, ceiling: proposal.ceiling }],
+            destinationGrants: [
+              {
+                sessionKey: proposal.sessionKey,
+                targetThreadId: foreignTarget,
+                senderProjectId: projectId,
+                targetProjectId: foreignProjectId,
+                ceiling: proposal.ceiling,
+              },
+            ],
             turnDecisions: {
               turnId: proposal.turnId,
-              outcomes: { [proposal.requestId]: "delivered" },
+              outcomes: {
+                [proposal.requestId]: "delivered",
+                [foreignProposal.requestId]: "delivered",
+              },
             },
             inbox: [],
           });
