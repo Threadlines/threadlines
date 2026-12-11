@@ -937,6 +937,11 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
             return;
           }
           const state = existingRow.value.childRequests ?? EMPTY_CHILD_REQUEST_STATE;
+          if (event.type === "thread.lead-pass-recorded" && event.payload.peerFeedback) {
+            const peerMessages = applyPeerMessageEvent(existingRow.value.peerMessages, event);
+            yield* projectionThreadRepository.upsert({ ...existingRow.value, peerMessages });
+            return;
+          }
           const childRequests =
             event.type === "thread.child-request-submitted"
               ? childRequestStateOn.submitted(state, event.payload.request)

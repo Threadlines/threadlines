@@ -143,7 +143,8 @@ const shellOf = (thread: OrchestrationThread): OrchestrationThreadShell =>
     linkedPullRequests: thread.linkedPullRequests ?? [],
     effectiveCwd: thread.effectiveCwd ?? null,
     hasPendingApprovals:
-      collectOpenPendingRequests(thread.activities, APPROVAL_ACTIVITY_KINDS).length > 0,
+      collectOpenPendingRequests(thread.activities, APPROVAL_ACTIVITY_KINDS).length > 0 ||
+      (thread.peerMessages?.pending.length ?? 0) > 0,
     hasPendingUserInput:
       collectOpenPendingRequests(thread.activities, USER_INPUT_ACTIVITY_KINDS).length > 0,
     hasActionableProposedPlan: hasActionableProposedPlan({
@@ -3901,6 +3902,61 @@ describe("what a thread waits on", () => {
         waitingOn: "plan",
         waiting: [{ kind: "plan", requestId: "plan-1", title: "Move the cache" }],
       });
+    }),
+  );
+
+  it.effect("lists a pending peer message as an approval on the sending thread", () =>
+    Effect.gen(function* () {
+      const asking = makeThread({
+        peerMessages: {
+          pending: [
+            {
+              requestId: "peer-1",
+              senderThreadId: USER_THREAD,
+              targetThreadId: ThreadId.make("recipient"),
+              targetTitle: "Recipient",
+              message: "Private context for the recipient",
+              mode: "quiet",
+              turnId: TurnId.make("turn-1"),
+              participantId: null,
+              sessionKey: "session",
+              runtimeAgentId: "agent",
+              canRemember: true,
+              ceiling: { runtimeMode: "auto", interactionMode: "default" },
+              createdAt: AT,
+            },
+          ],
+          inbox: [],
+          receipts: [],
+        },
+      });
+      const world = yield* makeWorld({ threads: [asking] });
+      const read = yield* world.handlers.thread_read(CALLER, { threadId: USER_THREAD });
+      expect(read.waiting).toEqual([
+        {
+          kind: "approval",
+          asks: "peer-message",
+          requestId: "peer-1",
+          askedAt: AT,
+          summary: "Wants to send a message to another thread",
+        },
+      ]);
+      const inbox = yield* world.handlers.inbox(CALLER, {});
+      expect(inbox.needsYou).toEqual([
+        {
+          kind: "approval",
+          requestId: "peer-1",
+          askedAt: AT,
+          threadId: USER_THREAD,
+          title: "Thread",
+          projectId: APP,
+          project: "app",
+          summary: "Wants to send a message to another thread",
+          link: `https://app.threadlines.dev/env-mac/${USER_THREAD}`,
+        },
+      ]);
+      yield* world.update(makeThread({}));
+      expect((yield* world.handlers.inbox(CALLER, {})).needsYou).toEqual([]);
     }),
   );
 

@@ -68,7 +68,10 @@ export function useRemoteChildren(
  * known: the thread that started this one, one this one started, or one it
  * asked for that was never made.
  */
-export function unnamedThreadOrigin(origin: Pick<ThreadMessageOrigin, "kind" | "neverMade">) {
+export function unnamedThreadOrigin(
+  origin: Pick<ThreadMessageOrigin, "kind" | "neverMade" | "peer">,
+) {
+  if (origin.peer === true) return "another thread";
   return origin.kind === "request"
     ? "the thread that started it"
     : origin.neverMade === true
@@ -113,7 +116,10 @@ export function useThreadMessageSource(
     remoteEnvironmentId !== null && origin.kind === "report" ? threadId : null,
   );
   const remoteOrigin = useStore((state) =>
-    remoteEnvironmentId === null || origin.kind !== "request" || threadId === null
+    remoteEnvironmentId === null ||
+    origin.kind !== "request" ||
+    origin.peer === true ||
+    threadId === null
       ? null
       : (selectEnvironmentState(state, environmentId).threadShellById[threadId]?.remoteOrigin ??
         null),

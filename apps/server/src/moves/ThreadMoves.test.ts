@@ -1,4 +1,5 @@
 import {
+  ChildRequestId,
   EnvironmentId,
   MessageId,
   type ModelSelection,
@@ -370,6 +371,7 @@ describe("what a thread carries, as the dialog says it (Part 3e)", () => {
   const threadWith = (patch: Partial<OrchestrationThread>) =>
     ({
       id: THREAD,
+      messages: [],
       projectId: "project-1",
       modelSelection: codex,
       goal: null,
@@ -408,6 +410,36 @@ describe("what a thread carries, as the dialog says it (Part 3e)", () => {
     described: Option.some(described),
   });
   const place = { canonicalKey: "example.com/repo", subdirectory: "", rootPath: "/repo" };
+
+  it("offers peer-authored history only to a computer that advertises support for it", () => {
+    const thread = threadWith({
+      messages: [
+        {
+          id: MessageId.make("wake"),
+          role: "user",
+          text: "Check this",
+          turnId: null,
+          streaming: false,
+          createdAt: "2026-01-01T00:00:00.000Z",
+          updatedAt: "2026-01-01T00:00:00.000Z",
+          fromThread: {
+            threadId: ThreadId.make("sender"),
+            requestId: ChildRequestId.make("req"),
+            kind: "request",
+            peer: true,
+            ceiling: { runtimeMode: "auto", interactionMode: "default" },
+          },
+        },
+      ],
+    });
+    const context = { thread, place, carry: threadMoveCarry(view, thread) };
+    expect(targetPreviewOf(target(peer({})), context).refusal).toContain(
+      "Update Threadlines on Mac mini",
+    );
+    expect(
+      targetPreviewOf(target(peer({ movePeerMessageHistory: true })), context).refusal,
+    ).toBeUndefined();
+  });
 
   it("a computer that can't take what the thread has going is refused, in words that say why", () => {
     const thread = threadWith({ goal: goal("active") });

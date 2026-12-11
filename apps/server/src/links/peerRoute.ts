@@ -226,6 +226,7 @@ export const makePeerRpcLayer = (input: {
             moveOutsideWork: true,
             moveFamilies: true,
             moveLinkLineage: true,
+            movePeerMessageHistory: true,
             enforcesRequestCeiling: true,
             moveAdoptsChildren: true,
             threadFiling: true,

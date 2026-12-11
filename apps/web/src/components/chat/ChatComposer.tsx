@@ -118,6 +118,8 @@ import {
 import { type ComposerCommandItem, ComposerCommandMenu } from "./ComposerCommandMenu";
 import { useComposerMenuRoom } from "./useComposerMenuRoom";
 import { ComposerPendingApprovalActions } from "./ComposerPendingApprovalActions";
+import { hasPeerDestination, peerDestinationToken } from "@threadlines/shared/peerDestination";
+import { PeerDraftEnvironment } from "./PeerDestination";
 import { ComposerAddMenu } from "./ComposerAddMenu";
 import { useCommandHandlers } from "../../commands/commandHandlers";
 import {
@@ -161,6 +163,8 @@ import {
 } from "./ComposerGoalBar";
 import { ComposerPlanFollowUpBanner } from "./ComposerPlanFollowUpBanner";
 import { NEW_THEME_PROMPT, NewThemeHint } from "../theme/ui/NewThemeHint";
+
+const PeerChatPicker = lazy(() => import("./PeerChatPicker"));
 
 const LazyThemePickerStrip = lazy(() =>
   import("../theme/ui/ThemePickerStrip").then((module) => ({
@@ -2085,6 +2089,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     environmentId,
     "grokAnswersOnTheSide",
   );
+  const includesDestination = hasPeerDestination(prompt);
   const roomDeliveryMode =
     roomAgentLabels !== null
       ? resolveRoomDelivery({
@@ -2098,7 +2103,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
             ),
           recipientDriverKind: roomRecipientDriverKind,
           grokAnswersOnTheSide,
-          waitChosen: roomWaitChosen,
+          waitChosen: roomWaitChosen || includesDestination,
         })
       : "direct";
   const roomDelivery = useMemo<ComposerRoomDelivery | null>(
@@ -2107,13 +2112,17 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         ? null
         : {
             mode: roomDeliveryMode,
-            canAsk: canAnswerOnTheSide(roomRecipientDriverKind, grokAnswersOnTheSide),
+            canAsk:
+              !includesDestination &&
+              canAnswerOnTheSide(roomRecipientDriverKind, grokAnswersOnTheSide),
+            hasDestination: includesDestination,
             recipientName: roomAgentLabels.get(roomAgentKey(roomRecipientId))?.name ?? "this agent",
             holderName:
               roomAgentLabels.get(roomAgentKey(roomHolderId))?.name ?? "the agent at work",
           },
     [
       grokAnswersOnTheSide,
+      includesDestination,
       roomAgentLabels,
       roomDeliveryMode,
       roomHolderId,
@@ -2224,6 +2233,22 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const takeStashEntry = usePromptStashStore((state) => state.takeEntry);
   // The "+" menu, and its Stashed prompts list (opened on its own by the stash
   // shortcut with nothing typed, the way the stash button used to open).
+  const [pickerSender, setPickerSender] = useState<string | null>(null);
+  const agentThreads = useEnvironmentServerSetting(environmentId, "agentThreads");
+  const canPickChat =
+    canReferenceWorkspaceFiles &&
+    agentThreads !== "off" &&
+    activeThread &&
+    !activeThread.attachedToParent &&
+    !activeThread.remoteOrigin &&
+    !activeThread.movedFrom?.fenced &&
+    !activeThread.outsideOrigin &&
+    !activeThread.move &&
+    !activeThread.pendingMove &&
+    !activeThread.archivedAt &&
+    !activeThread.outsideWork?.some(
+      (work) => work.participantId === (activeThread.session?.participantId ?? null),
+    );
   const [isAddMenuOpen, setIsAddMenuOpen] = useState(false);
   const [isStashListOpen, setIsStashListOpen] = useState(false);
   const closeAddMenu = useCallback(() => {
@@ -3058,6 +3083,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         event?.preventDefault();
         return;
       }
+      if (includesDestination && !composerSendState.hasSendableContent) {
+        event?.preventDefault();
+        toastManager.add({ type: "info", title: "Add what you want to send." });
+        return;
+      }
       const hasImageAttachment =
         composerAttachments.some((attachment) => attachment.type === "image") ||
         composerDraft.persistedAttachments.some((attachment) =>
@@ -3085,6 +3115,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     [
       activeThread?.latestTurn,
       hasBlockingQuestion,
+      includesDestination,
       blurMobileComposerAfterSend,
       composerAttachments,
       composerDraft.persistedAttachments,
@@ -3305,6 +3336,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     onAddPhotos: openImageFilePicker,
     onTakePhoto: openCameraPicker,
     onReferenceProjectFile: referenceProjectFile,
+    onPickChat: () => setPickerSender(scopedThreadKey(routeThreadRef)),
   });
 
   const onAttachmentFileInputChange = (event: React.ChangeEvent<HTMLInputElement>) => {
@@ -4028,6 +4060,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                   }
                   threadRef={routeThreadRef}
                   request={pendingPeerMessage}
+                  trustedClient={computerControl?.state.trustedClient}
                   count={peerMessages.pending.length}
                 />
               </div>
@@ -4426,41 +4459,45 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     onFocusCapture={handleComposerEditorFocusCapture}
                     onBlurCapture={handleComposerEditorBlurCapture}
                   >
-                    <ComposerPromptEditor
-                      editorRef={composerEditorRef}
-                      value={prompt}
-                      cursor={composerCursor}
-                      terminalContexts={[]}
-                      skills={composerSkills}
-                      recognizedSlashCommands={recognizedSlashCommands}
-                      highlightWorkflowKeyword={workflowKeywordActive && !workflowKeywordSuppressed}
-                      skillAvailability={composerSkillAvailability}
-                      onRemoveTerminalContext={removeComposerTerminalContextFromDraft}
-                      onChange={onPromptChange}
-                      onCommandKeyDown={onComposerCommandKey}
-                      onPaste={onComposerPaste}
-                      suggestion={promptSuggestionDisplay}
-                      placeholder={
-                        threadLocked
-                          ? threadLocked.reason
-                          : isComposerApprovalState && hasBlockingQuestion
-                            ? "Resolve this approval request to continue"
-                            : approvalRedirectPlaceholder !== null
-                              ? approvalRedirectPlaceholder
-                              : hasBlockingQuestion
-                                ? "Answer the question above, or stop the turn"
-                                : showPlanFollowUpPrompt && activeProposedPlan
-                                  ? "Add feedback to refine the plan, or leave this blank to implement it"
-                                  : environmentUnavailable
-                                    ? `${environmentUnavailable.label} is ${
-                                        environmentUnavailable.connectionState === "connecting"
-                                          ? "connecting"
-                                          : "disconnected"
-                                      }`
-                                    : defaultComposerPlaceholder
-                      }
-                      disabled={isConnecting || hasBlockingQuestion || composerUnavailable}
-                    />
+                    <PeerDraftEnvironment value={environmentId}>
+                      <ComposerPromptEditor
+                        editorRef={composerEditorRef}
+                        value={prompt}
+                        cursor={composerCursor}
+                        terminalContexts={[]}
+                        skills={composerSkills}
+                        recognizedSlashCommands={recognizedSlashCommands}
+                        highlightWorkflowKeyword={
+                          workflowKeywordActive && !workflowKeywordSuppressed
+                        }
+                        skillAvailability={composerSkillAvailability}
+                        onRemoveTerminalContext={removeComposerTerminalContextFromDraft}
+                        onChange={onPromptChange}
+                        onCommandKeyDown={onComposerCommandKey}
+                        onPaste={onComposerPaste}
+                        suggestion={promptSuggestionDisplay}
+                        placeholder={
+                          threadLocked
+                            ? threadLocked.reason
+                            : isComposerApprovalState && hasBlockingQuestion
+                              ? "Resolve this approval request to continue"
+                              : approvalRedirectPlaceholder !== null
+                                ? approvalRedirectPlaceholder
+                                : hasBlockingQuestion
+                                  ? "Answer the question above, or stop the turn"
+                                  : showPlanFollowUpPrompt && activeProposedPlan
+                                    ? "Add feedback to refine the plan, or leave this blank to implement it"
+                                    : environmentUnavailable
+                                      ? `${environmentUnavailable.label} is ${
+                                          environmentUnavailable.connectionState === "connecting"
+                                            ? "connecting"
+                                            : "disconnected"
+                                        }`
+                                      : defaultComposerPlaceholder
+                        }
+                        disabled={isConnecting || hasBlockingQuestion || composerUnavailable}
+                      />
+                    </PeerDraftEnvironment>
                   </div>
                   {showMeterByPrompt && (
                     <div className="-mt-2 -me-1.5 mb-0.5 flex shrink-0">{contextMeter}</div>
@@ -4550,12 +4587,41 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                         onAddPhotos={addMenuHandlers.onAddPhotos}
                         onTakePhoto={addMenuHandlers.onTakePhoto}
                         onReferenceProjectFile={addMenuHandlers.onReferenceProjectFile}
+                        onPickChat={canPickChat ? addMenuHandlers.onPickChat : undefined}
                         stash={stashProps}
                         open={isAddMenuOpen}
                         onOpenChange={setIsAddMenuOpen}
                         stashListOpen={isStashListOpen}
                         onStashListOpenChange={setIsStashListOpen}
                       />
+                      {canPickChat &&
+                        !attachmentsDisabled &&
+                        pickerSender === scopedThreadKey(routeThreadRef) && (
+                          <Suspense fallback={null}>
+                            <PeerChatPicker
+                              sender={routeThreadRef}
+                              projectId={activeThread.projectId}
+                              prompt={prompt}
+                              ceiling={{ runtimeMode, interactionMode }}
+                              onClose={() => {
+                                setPickerSender(null);
+                                focusComposer();
+                              }}
+                              onSelect={(destination) => {
+                                setPickerSender(null);
+                                const text = promptRef.current;
+                                const cursor = expandCollapsedComposerCursor(text, composerCursor);
+                                const space =
+                                  cursor > 0 && !/\s/.test(text[cursor - 1]!) ? " " : "";
+                                applyPromptReplacement(
+                                  cursor,
+                                  cursor,
+                                  space + peerDestinationToken(destination) + " ",
+                                );
+                              }}
+                            />
+                          </Suspense>
+                        )}
                       <ProviderModelPicker
                         compact={isMobileViewport}
                         // In a room the button names who the message goes to,

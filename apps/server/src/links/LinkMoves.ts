@@ -2678,6 +2678,7 @@ const make = Effect.gen(function* () {
         ...(message.fromThread !== undefined && family !== null
           ? { fromThread: family.fromThread(message.fromThread) }
           : {}),
+        ...(message.peerAuthor !== undefined ? { peerAuthor: message.peerAuthor } : {}),
         createdAt: message.createdAt,
       }));
       const device = yield* devices

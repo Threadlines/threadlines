@@ -74,6 +74,7 @@ const ASKS_THE_USER: ReadonlySet<string> = new Set([
   "schedule",
   "settings",
   "secret",
+  "peer-message",
 ]);
 
 const DROP: AlertVerdict = { type: "drop" };
@@ -199,6 +200,12 @@ export const makeAlertChecks = Effect.gen(function* () {
             (request) => request.requestId === alert.subjectId && request.status === "waiting",
           )
             ? send("needs_you", "secret")
+            : DROP;
+        case "peer-message":
+          return thread.peerMessages?.pending.some(
+            (proposal) => proposal.requestId === alert.subjectId,
+          )
+            ? send("needs_you", "peer-message")
             : DROP;
         case "plan": {
           // A plan alert that waits for a retry still needs its plan open, on the latest turn.

@@ -4086,6 +4086,12 @@ function applyEnvironmentOrchestrationEvent(
       );
 
     case "thread.lead-pass-recorded": {
+      if (event.payload.peerFeedback) {
+        return updateThreadState(state, event.payload.threadId, (thread) => ({
+          ...thread,
+          peerMessages: applyPeerMessageEvent(thread.peerMessages, event),
+        }));
+      }
       const next = updateChildRequestState(state, event.payload.threadId, (current) =>
         childRequestStateOn.leadPass(current, event.payload),
       );

@@ -99,6 +99,12 @@ export function messageAuthor(
     return { author: outsideAgentAuthor(message.fromOutside), origin: "user" };
   }
   if (message.fromThread !== undefined) {
+    if (message.fromThread.peer === true && message.fromThread.environmentId !== undefined) {
+      return {
+        author: `Request from thread ${message.fromThread.threadId} on computer ${message.fromThread.environmentId}`,
+        origin: "thread_request",
+      };
+    }
     return message.fromThread.kind === "request"
       ? {
           author: `Request from ${quotedThread(names, message.fromThread.threadId)}`,

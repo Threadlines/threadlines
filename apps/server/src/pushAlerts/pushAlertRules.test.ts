@@ -118,6 +118,25 @@ describe("pushAlertActionsForEvent", () => {
     }
   });
 
+  it("cancels the pending peer approval when a decision is recorded", () => {
+    expect(
+      pushAlertActionsForEvent(
+        event("thread.peer-message-resolved", {
+          threadId: THREAD,
+          receipt: { proposal: { requestId: "peer-1" }, decision: "deny" },
+        }),
+      ),
+    ).toEqual([{ type: "cancel", alertId: "peer-message:peer-1" }]);
+    expect(
+      pushAlertActionsForEvent(
+        event("thread.peer-message-received", {
+          threadId: THREAD,
+          incoming: { requestId: "quiet-1" },
+        }),
+      ),
+    ).toEqual([]);
+  });
+
   it("holds a finished turn, sends a failed one sooner, and never alerts a turn the user stopped", () => {
     const completed = (turnId: string, state: string) =>
       pushAlertActionsForEvent(

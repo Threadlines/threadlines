@@ -480,14 +480,18 @@ export function requestCeilingRefusal(
 export function passCeilingRefusal(
   message: {
     readonly fromThread?:
-      | { readonly ceiling?: Parameters<typeof withinModeCeiling>[1] | undefined }
+      | {
+          readonly ceiling?: Parameters<typeof withinModeCeiling>[1] | undefined;
+          readonly peer?: boolean | undefined;
+        }
       | undefined;
   },
   thread: Parameters<typeof withinModeCeiling>[0],
 ): string | null {
   const ceiling = message.fromThread?.ceiling;
-  return ceiling === undefined || withinModeCeiling(thread, ceiling)
-    ? null
+  if (ceiling === undefined || withinModeCeiling(thread, ceiling)) return null;
+  return message.fromThread?.peer === true
+    ? "Not run: this thread now has more access than the sender was approved to use."
     : "Not run: this thread has more access than the lead chat.";
 }
 

@@ -414,7 +414,22 @@ describe("MCP endpoints", () => {
           yield* Effect.addFinalizer(() =>
             mcpSessionRegistry.revoke(THREAD, credential.generation),
           );
-          const input = { threadId: "peer-target", message: "Test value xyz-rec-123456" };
+          const tooLong = yield* Effect.promise(() =>
+            callTool(`${base}/mcp/room`, credential.token, "thread_peer_send", {
+              threadId: "peer-target",
+              mode: "quiet",
+              message: "x".repeat(16_001),
+            }),
+          );
+          expect(tooLong.structuredContent).toMatchObject({
+            outcome: "refused",
+            detail: expect.stringContaining("16,000"),
+          });
+          const sameProjectInput = {
+            threadId: "peer-target",
+            message: "Test value xyz-rec-123456",
+          };
+          const input = { ...sameProjectInput, targetProjectId: "peer-project" };
           const result = yield* Effect.promise(() =>
             callTool(`${base}/mcp/room`, credential.token, "thread_peer_send", input),
           );
@@ -424,6 +439,17 @@ describe("MCP endpoints", () => {
             receipt: expect.any(String),
           });
           expect(JSON.stringify(result.content)).not.toContain("peer-target");
+          expect(JSON.stringify(result.content)).not.toContain("peer-project");
+          for (const mismatch of [sameProjectInput, { ...input, targetProjectId: "other" }]) {
+            const outcome = yield* confirmOpenCodePeerSend(
+              THREAD,
+              credential.generation,
+              TurnId.make("turn"),
+              mismatch,
+              result.content,
+            );
+            expect(outcome.detail).toContain("could not be verified");
+          }
           // The scrubber changed after the HTTP handler returned; the adapter must recheck it.
           scrubber.watch("EXAMPLE_KEY", "xyz-rec-123456");
           const outcome = yield* confirmOpenCodePeerSend(
@@ -1191,6 +1217,16 @@ describe("MCP endpoints", () => {
           expect(helpOne.isError).toBe(false);
           expect(helpOne.structuredContent.name).toBe("schedule_create");
           expect(helpOne.structuredContent.inputSchema).toBeTruthy();
+          const peerHelp = yield* Effect.promise(() =>
+            callTool(soloUrl, compact.token, "tool_help", { tool: "thread_peer_send" }),
+          );
+          expect(peerHelp.structuredContent).toMatchObject({
+            description: expect.stringContaining("chat chip"),
+            inputSchema: {
+              properties: { targetProjectId: { type: "string" } },
+              required: ["threadId", "message"],
+            },
+          });
 
           // Hidden multi-agent tool and direct up-front tool are both refused by tool_help and tool_call.
           const hiddenHelp = yield* Effect.promise(() =>

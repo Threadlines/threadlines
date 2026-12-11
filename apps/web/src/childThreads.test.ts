@@ -19,12 +19,18 @@ import {
   describeThreadStartCall,
   parseThreadStartResult,
   pendingChildThreads,
+  unnamedThreadOrigin,
   type ThreadStartCall,
 } from "./childThreads";
 import type { ProviderInstanceEntry } from "./providerInstances";
 import type { SidebarThreadSummary } from "./types";
 
 const TURN = TurnId.make("turn-parent");
+
+it("labels a peer with an unknown title independently of the thread's parent", () => {
+  expect(unnamedThreadOrigin({ kind: "request", peer: true })).toBe("another thread");
+  expect(unnamedThreadOrigin({ kind: "request" })).toBe("the thread that started it");
+});
 
 const child = (id: string): SidebarThreadSummary => ({
   id: ThreadId.make(id),

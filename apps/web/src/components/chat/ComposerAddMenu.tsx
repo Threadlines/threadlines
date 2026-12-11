@@ -8,6 +8,7 @@ import {
   CirclePlusIcon,
   FileUpIcon,
   ImageIcon,
+  MessageSquareIcon,
   XIcon,
 } from "lucide-react";
 import { Button } from "../ui/button";
@@ -49,6 +50,7 @@ export interface ComposerAddMenuProps {
   onTakePhoto: () => void;
   /** Types "@" at the caret, which opens the project file search. */
   onReferenceProjectFile: () => void;
+  onPickChat?: (() => void) | undefined;
   stash: ComposerStashProps;
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -179,6 +181,12 @@ export const ComposerAddMenu = memo(function ComposerAddMenu(props: ComposerAddM
               <MenuShortcut>@</MenuShortcut>
             </MenuItem>
           ) : null}
+          {props.onPickChat && (
+            <MenuItem onClick={run(props.onPickChat)}>
+              <MessageSquareIcon aria-hidden="true" />
+              Chat to message…
+            </MenuItem>
+          )}
           <MenuSeparator />
           {canStash ? (
             <MenuItem onClick={run(onStash)}>
@@ -296,6 +304,12 @@ function PhoneAddSheet(
               Project file
             </button>
           ) : null}
+          {props.onPickChat && (
+            <button type="button" className={SHEET_ROW_CLASS} onClick={run(props.onPickChat)}>
+              <MessageSquareIcon aria-hidden="true" />
+              Chat to message…
+            </button>
+          )}
           <div className="mx-3 my-1.5 h-px bg-border" />
           {canStash ? (
             <button type="button" className={SHEET_ROW_CLASS} onClick={run(onStash)}>

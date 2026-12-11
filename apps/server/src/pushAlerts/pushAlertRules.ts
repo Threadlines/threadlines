@@ -22,6 +22,7 @@ export type PushAlertReason =
   | "schedule"
   | "settings"
   | "secret"
+  | "peer-message"
   | "finished"
   | "error"
   | "restart"
@@ -77,6 +78,7 @@ export const sideTurnAlertId = (sideTurnId: string) => `side:${sideTurnId}`;
 export const scheduleRequestAlertId = (requestId: string) => `schedule:${requestId}`;
 export const settingsRequestAlertId = (requestId: string) => `settings:${requestId}`;
 export const secretRequestAlertId = (requestId: string) => `secret:${requestId}`;
+const peerMessageAlertId = (requestId: string) => `peer-message:${requestId}`;
 
 const add = (intent: PushAlertIntent): PushAlertAction => ({ type: "add", intent });
 
@@ -260,6 +262,25 @@ export function pushAlertActionsForEvent(
     case "thread.secret-request-claimed":
     case "thread.secret-request-settled":
       return [{ type: "cancel", alertId: secretRequestAlertId(event.payload.requestId) }];
+    case "thread.peer-message-proposed": {
+      const { threadId, proposal } = event.payload;
+      return [
+        add({
+          occurredAt: event.occurredAt,
+          alertId: peerMessageAlertId(proposal.requestId),
+          threadId,
+          kind: "needs_you",
+          reason: "peer-message",
+          subjectId: proposal.requestId,
+          detail: null,
+          holdMs: 0,
+        }),
+      ];
+    }
+    case "thread.peer-message-resolved":
+      return [
+        { type: "cancel", alertId: peerMessageAlertId(event.payload.receipt.proposal.requestId) },
+      ];
     case "thread.child-request-settled":
       // The child's result went to the parent thread, whose agent carries on
       // with it: the parent's own alert is the one that counts.
@@ -295,6 +316,7 @@ const REASON_TEXT: Record<PushAlertReason, string> = {
   schedule: "Wants to change a scheduled task",
   settings: "Wants to change your settings",
   secret: "Wants a key from you",
+  "peer-message": "Wants to send a message to another thread",
   finished: "Finished",
   error: "Stopped with an error",
   restart: "Stopped when Threadlines restarted",

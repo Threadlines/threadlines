@@ -140,6 +140,8 @@ export interface McpSessionRegistryShape {
   readonly revoke: (sessionKey: ThreadId, generation: number) => Effect.Effect<void>;
   /** True while at least one live credential belongs to `(sessionKey, generation)`. */
   readonly isLive: (sessionKey: ThreadId, generation: number) => Effect.Effect<boolean>;
+  /** Opaque runtime ID for session-scoped delivery. Withhold it during overlapping restarts. */
+  readonly soleAgentId: (sessionKey: ThreadId) => Effect.Effect<string | undefined>;
   /** Subscribe to session revocations so desktop grants can be revoked immediately. */
   readonly onRevoke: (listener: (sessionKey: ThreadId, generation: number) => void) => () => void;
   /**
@@ -292,6 +294,11 @@ export const makeMcpSessionRegistry = (): McpSessionRegistryShape => {
           }
         }
         return false;
+      }),
+    soleAgentId: (sessionKey) =>
+      Effect.sync(() => {
+        const live = [...byToken.values()].filter(({ scope }) => scope.sessionKey === sessionKey);
+        return live.length === 1 ? live[0]!.scope.agentId : undefined;
       }),
     onRevoke: (listener) => {
       revokeListeners.add(listener);
