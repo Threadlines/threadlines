@@ -5,9 +5,11 @@ import type {
   ServerProviderModel,
 } from "@threadlines/contracts";
 import { buildProviderOptionSelectionsFromDescriptors } from "@threadlines/shared/model";
+import { CheckIcon, InfinityIcon, NetworkIcon } from "lucide-react";
 import { memo, type ReactNode } from "react";
 import { cn } from "~/lib/utils";
 import { interactionModeOptions } from "../../interactionModeOptions";
+import { Button } from "../ui/button";
 import { SegmentedControl, SegmentedControlItem } from "../ui/segmented-control";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Switch } from "../ui/switch";
@@ -23,6 +25,7 @@ import {
   getDescriptorStringValue,
   getTraitsSectionVisibility,
   getTraitSwitchControls,
+  isCodexEffortMode,
   replaceDescriptorCurrentValue,
   type ProviderOptions,
   type TraitsPersistence,
@@ -169,6 +172,13 @@ function TraitRows(props: { target: ModelPickerTraitsTarget }) {
     omitOptionIds,
   });
   const switchControls = getTraitSwitchControls(descriptors);
+  const effort = getDescriptorStringValue(reasoningDescriptor);
+  const levels = reasoningDescriptor?.options.filter(
+    (option) => !isCodexEffortMode(provider, option.id),
+  );
+  const modes = reasoningDescriptor?.options.filter((option) =>
+    isCodexEffortMode(provider, option.id),
+  );
   const setValue = (descriptorId: string, value: string | boolean) =>
     updateModelOptions(
       buildProviderOptionSelectionsFromDescriptors(
@@ -178,13 +188,14 @@ function TraitRows(props: { target: ModelPickerTraitsTarget }) {
 
   return (
     <>
-      {reasoningDescriptor ? (
+      {reasoningDescriptor && levels?.length ? (
         <div className="flex min-w-0 items-center gap-2.5">
           <span className={ROW_LABEL_CLASS}>Effort</span>
           <EffortMeter
             label={reasoningDescriptor.label || "Effort"}
-            options={reasoningDescriptor.options}
-            value={getDescriptorStringValue(reasoningDescriptor)}
+            options={levels}
+            value={effort}
+            unmeteredLabel={modes?.find((mode) => mode.id === effort)?.label}
             onChange={(id) => setValue(reasoningDescriptor.id, id)}
           />
         </div>
@@ -196,7 +207,7 @@ function TraitRows(props: { target: ModelPickerTraitsTarget }) {
           onChange={(value) => setValue(descriptor.id, value)}
         />
       ))}
-      {switchControls.length > 0 ? (
+      {switchControls.length > 0 || modes?.length ? (
         <div className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1.5">
           {switchControls.map((control) => {
             const ultracodeOn = control.descriptor.id === "ultracode" && control.checked;
@@ -217,6 +228,28 @@ function TraitRows(props: { target: ModelPickerTraitsTarget }) {
               </label>
             );
           })}
+          {reasoningDescriptor && modes?.length ? (
+            <div className="ms-auto flex items-center gap-1.5">
+              {modes.map((mode) => {
+                const active = effort === mode.id;
+                const Icon = active ? CheckIcon : mode.id === "ultra" ? NetworkIcon : InfinityIcon;
+                return (
+                  <Button
+                    key={mode.id}
+                    variant="outline"
+                    size="xs"
+                    aria-pressed={active}
+                    tooltip={mode.description}
+                    className={cn(active && "text-primary-readable")}
+                    onClick={() => setValue(reasoningDescriptor.id, mode.id)}
+                  >
+                    <Icon aria-hidden="true" />
+                    {mode.label}
+                  </Button>
+                );
+              })}
+            </div>
+          ) : null}
         </div>
       ) : null}
     </>

@@ -98,6 +98,15 @@ export function getDescriptorStringValue(
   return typeof value === "string" ? value : null;
 }
 
+// Codex accepts one reasoning value. These choices replace the metered
+// level, while settings like Claude's Ultracode switch can accompany it.
+export function isCodexEffortMode(
+  provider: ProviderDriverKind,
+  value: string | null,
+): value is "ultra" | "persistent" {
+  return provider === "codex" && (value === "ultra" || value === "persistent");
+}
+
 /**
  * Whether a choice gets the small "default" tag beside its label. A choice
  * that is itself named Default (a provider's own level) already says so.
@@ -379,12 +388,14 @@ export function modelPickerTriggerSummary(
   const reasoningLabel = traits?.reasoningDescriptor
     ? (getProviderOptionCurrentLabel(traits.reasoningDescriptor) ?? null)
     : null;
+  const reasoning = getDescriptorStringValue(traits?.reasoningDescriptor ?? null);
   const summaryLabel =
     plannerLabel && reasoningLabel
       ? `${plannerLabel} · ${reasoningLabel}`
       : (plannerLabel ?? reasoningLabel);
   return {
     effort: summaryLabel,
+    codexEffortMode: target && isCodexEffortMode(target.provider, reasoning) ? reasoning : null,
     ultracode: traits?.ultracodeEnabled ?? false,
     fastMode: traits
       ? getTraitSwitchControls(traits.descriptors).some(

@@ -105,6 +105,7 @@ export const ComposerDictationControl = memo(function ComposerDictationControl(
   );
 
   const isRecording = dictation.status === "recording";
+  const micSize = isMobileViewport ? "icon-xl" : "icon-sm";
   const isTranscribing = dictation.status === "transcribing";
   const platformUnsupported = status?.runtime.supported === false;
   const modelReady = selectedModelReady(status, selectedModel);
@@ -310,7 +311,7 @@ export const ComposerDictationControl = memo(function ComposerDictationControl(
               <Button
                 type="button"
                 variant="ghost"
-                size="icon-sm"
+                size={micSize}
                 className="rounded-full text-muted-foreground/70"
                 aria-label="Dictate"
                 disabled
@@ -335,7 +336,7 @@ export const ComposerDictationControl = memo(function ComposerDictationControl(
                 // The pill needs a text-style size: the icon size pins width
                 // and height together, which is what left the timer spilling
                 // out of a circle.
-                size={isRecording ? "sm" : "icon-sm"}
+                size={isRecording ? "sm" : micSize}
                 aria-label={isRecording ? "Stop recording" : "Dictate"}
                 className={cn(
                   MIC_CLASS_NAME,

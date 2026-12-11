@@ -16,7 +16,7 @@ import {
 import { scopedThreadKey } from "@threadlines/client-runtime";
 import { codexModelRetirementNotice } from "@threadlines/shared/model";
 import type { VariantProps } from "class-variance-authority";
-import { ChevronDownIcon, ZapIcon } from "lucide-react";
+import { ChevronDownIcon, InfinityIcon, NetworkIcon, ZapIcon } from "lucide-react";
 import { Button, buttonVariants } from "../ui/button";
 import { DropdownChevron } from "../ui/select";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
@@ -54,6 +54,7 @@ const ADD_AGENT_REQUEST_LAPSE_MS = 2_000;
  */
 export interface ModelPickerTriggerSummary {
   readonly effort: string | null;
+  readonly codexEffortMode: "ultra" | "persistent" | null;
   readonly ultracode: boolean;
   readonly fastMode: boolean;
   /** The agent the summary describes is working; an active Ultracode glints. */
@@ -508,10 +509,10 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
 /**
  * The settings beside the model name on the composer's button. The effort
  * drops out where the row gets narrow (and on phones), before the name has
- * to truncate.
+ * to truncate. Ultra and Persistent keep an icon when their name drops out.
  */
 function TriggerSummary(props: { summary: ModelPickerTriggerSummary }) {
-  const { effort, ultracode, fastMode } = props.summary;
+  const { effort, codexEffortMode, ultracode, fastMode } = props.summary;
   const effortText =
     ultracode && effort && effort !== "Ultracode" ? `${effort}, Ultracode` : effort;
   return (
@@ -527,6 +528,16 @@ function TriggerSummary(props: { summary: ModelPickerTriggerSummary }) {
           <span className={cn("min-w-0 truncate", ultracode && "ultracode-trait-label")}>
             {effortText}
           </span>
+        </span>
+      ) : null}
+      {codexEffortMode ? (
+        <span className="hidden shrink-0 text-primary-readable max-sm:flex @max-[300px]/composer-left:flex">
+          {codexEffortMode === "ultra" ? (
+            <NetworkIcon aria-hidden="true" className="size-3.5" />
+          ) : (
+            <InfinityIcon aria-hidden="true" className="size-3.5" />
+          )}
+          <span className="sr-only">{effort}</span>
         </span>
       ) : null}
       {fastMode ? (
@@ -582,9 +593,8 @@ function RoomPickerTriggerContent(props: {
             className={cn(
               "relative flex size-4 shrink-0 items-center justify-center",
               index > 0 && "-ms-[5px]",
-              // Each faded icon costs the name 11px; these widths (inside the
-              // row's padding, beside the "+") keep about seven characters of
-              // it: three icons down to a 350px phone, two to 339px, then one.
+              // Each faded icon costs the name 11px. Drop icons as the row
+              // narrows to keep about seven characters of the name.
               index === 1 && "@max-[181px]/composer-left:hidden",
               index === 2 && "@max-[192px]/composer-left:hidden",
               // The fallback chip takes that room on a narrow composer.

@@ -245,7 +245,7 @@ import {
   getProviderInteractionModeToggle,
   providerModelSupportsInputModality,
 } from "../../providerModels";
-import { deriveAccessLevel, type RuntimeModeOption } from "../../runtimeModeOptions";
+import { deriveAccessLevel } from "../../runtimeModeOptions";
 import {
   deriveDisplayProviderInstanceEntries,
   resolveComposerProviderSelection,
@@ -370,32 +370,11 @@ function formatModelDisplayName(modelId: string, options: ReadonlyArray<AppModel
   return option?.shortName ?? option?.name ?? modelId;
 }
 
-const ComposerFooterPrimaryActions = memo(function ComposerFooterPrimaryActions(props: {
-  compact: boolean;
+const ComposerContextMeter = memo(function ComposerContextMeter(props: {
   activeContextWindow: ReturnType<typeof deriveLatestContextWindowSnapshot>;
   providerAccountUsage: ProviderAccountUsagePresentation | null;
   providerUsageInstanceId: ProviderInstanceId | null;
   contextWindowLabel: string | null;
-  isPreparingWorktree: boolean;
-  isRunning: boolean;
-  showPlanFollowUpPrompt: boolean;
-  promptHasText: boolean;
-  isSendBusy: boolean;
-  isConnecting: boolean;
-  isEnvironmentUnavailable: boolean;
-  sendBlockedReason: string | null;
-  hasSendableContent: boolean;
-  preserveComposerFocusOnPointerDown?: boolean;
-  runtimeMode: RuntimeMode;
-  runtimeModeOptions: ReadonlyArray<RuntimeModeOption>;
-  onRuntimeModeChange: (mode: RuntimeMode) => void;
-  followUpDelivery: FollowUpDelivery;
-  onFollowUpDeliveryChange: (delivery: FollowUpDelivery) => void;
-  roomDelivery: ComposerRoomDelivery | null;
-  onRoomDeliveryChange: (delivery: FollowUpDelivery) => void;
-  onStopBackgroundWork: (() => void) | undefined;
-  onInterrupt: () => void;
-  onImplementPlanInNewThread: () => void;
   onResetAccountUsage?: (() => void) | undefined;
   accountUsageResetInFlight?: boolean | undefined;
   onCompactContext?: (() => void) | undefined;
@@ -406,51 +385,26 @@ const ComposerFooterPrimaryActions = memo(function ComposerFooterPrimaryActions(
   const navigate = useNavigate();
   const openUsage = useCallback(() => void navigate({ to: "/usage" }), [navigate]);
   return (
-    <>
-      <ContextWindowMeter
-        usage={props.activeContextWindow}
-        accountUsage={props.providerAccountUsage}
-        accountUsageSignIn={
-          props.providerAccountUsage?.notice?.signIn && props.providerUsageInstanceId ? (
-            <ProviderUsageSignIn
-              instanceId={props.providerUsageInstanceId}
-              className="h-5 shrink-0 px-1.5 text-[10px] sm:h-5 sm:text-[10px]"
-            />
-          ) : undefined
-        }
-        contextWindowLabel={props.contextWindowLabel}
-        onResetAccountUsage={props.onResetAccountUsage}
-        accountUsageResetInFlight={props.accountUsageResetInFlight}
-        onOpenUsage={openUsage}
-        onCompactContext={props.onCompactContext}
-        contextCompactDisabled={props.contextCompactDisabled}
-        contextCompactInFlight={props.contextCompactInFlight}
-        contextCompactDisabledReason={props.contextCompactDisabledReason}
-      />
-      <ComposerPrimaryActions
-        compact={props.compact}
-        isRunning={props.isRunning}
-        showPlanFollowUpPrompt={props.showPlanFollowUpPrompt}
-        promptHasText={props.promptHasText}
-        isSendBusy={props.isSendBusy}
-        isConnecting={props.isConnecting}
-        isEnvironmentUnavailable={props.isEnvironmentUnavailable}
-        sendBlockedReason={props.sendBlockedReason}
-        isPreparingWorktree={props.isPreparingWorktree}
-        hasSendableContent={props.hasSendableContent}
-        preserveComposerFocusOnPointerDown={props.preserveComposerFocusOnPointerDown ?? false}
-        runtimeMode={props.runtimeMode}
-        runtimeModeOptions={props.runtimeModeOptions}
-        onRuntimeModeChange={props.onRuntimeModeChange}
-        followUpDelivery={props.followUpDelivery}
-        onFollowUpDeliveryChange={props.onFollowUpDeliveryChange}
-        roomDelivery={props.roomDelivery}
-        onRoomDeliveryChange={props.onRoomDeliveryChange}
-        onStopBackgroundWork={props.onStopBackgroundWork}
-        onInterrupt={props.onInterrupt}
-        onImplementPlanInNewThread={props.onImplementPlanInNewThread}
-      />
-    </>
+    <ContextWindowMeter
+      usage={props.activeContextWindow}
+      accountUsage={props.providerAccountUsage}
+      accountUsageSignIn={
+        props.providerAccountUsage?.notice?.signIn && props.providerUsageInstanceId ? (
+          <ProviderUsageSignIn
+            instanceId={props.providerUsageInstanceId}
+            className="h-5 shrink-0 px-1.5 text-[10px] sm:h-5 sm:text-[10px]"
+          />
+        ) : undefined
+      }
+      contextWindowLabel={props.contextWindowLabel}
+      onResetAccountUsage={props.onResetAccountUsage}
+      accountUsageResetInFlight={props.accountUsageResetInFlight}
+      onOpenUsage={openUsage}
+      onCompactContext={props.onCompactContext}
+      contextCompactDisabled={props.contextCompactDisabled}
+      contextCompactInFlight={props.contextCompactInFlight}
+      contextCompactDisabledReason={props.contextCompactDisabledReason}
+    />
   );
 });
 
@@ -3806,6 +3760,29 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     ],
   );
 
+  // Keep the same agent's usage and actions in both layouts. On phones
+  // the meter sits beside the prompt, outside the row of send controls.
+  const showMeterByPrompt =
+    isMobileViewport && !isComposerApprovalState && !isComposerCollapsedMobile;
+  const contextMeter = (
+    <ComposerContextMeter
+      activeContextWindow={activeContextWindow}
+      providerAccountUsage={meterProviderAccountUsage}
+      providerUsageInstanceId={
+        // Sign-in runs on this computer. A thread that lives on
+        // another one gets the notice without the offer.
+        environmentId === primaryEnvironmentId ? meterInstanceId : null
+      }
+      contextWindowLabel={meterContextWindowLabel}
+      onResetAccountUsage={canResetMeterProviderUsage ? requestMeterProviderUsageReset : undefined}
+      accountUsageResetInFlight={isConsumingRateLimitResetCredit}
+      onCompactContext={meterShowsSlotHolder ? onCompactContext : undefined}
+      contextCompactDisabled={meterShowsSlotHolder ? contextCompactDisabled : undefined}
+      contextCompactInFlight={meterShowsSlotHolder ? contextCompactInFlight : false}
+      contextCompactDisabledReason={meterShowsSlotHolder ? contextCompactDisabledReason : undefined}
+    />
+  );
+
   // Render
   // ------------------------------------------------------------------
   return (
@@ -4443,46 +4420,51 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     />
                   )}
 
-                <div
-                  className="relative"
-                  onFocusCapture={handleComposerEditorFocusCapture}
-                  onBlurCapture={handleComposerEditorBlurCapture}
-                >
-                  <ComposerPromptEditor
-                    editorRef={composerEditorRef}
-                    value={prompt}
-                    cursor={composerCursor}
-                    terminalContexts={[]}
-                    skills={composerSkills}
-                    recognizedSlashCommands={recognizedSlashCommands}
-                    highlightWorkflowKeyword={workflowKeywordActive && !workflowKeywordSuppressed}
-                    skillAvailability={composerSkillAvailability}
-                    onRemoveTerminalContext={removeComposerTerminalContextFromDraft}
-                    onChange={onPromptChange}
-                    onCommandKeyDown={onComposerCommandKey}
-                    onPaste={onComposerPaste}
-                    suggestion={promptSuggestionDisplay}
-                    placeholder={
-                      threadLocked
-                        ? threadLocked.reason
-                        : isComposerApprovalState && hasBlockingQuestion
-                          ? "Resolve this approval request to continue"
-                          : approvalRedirectPlaceholder !== null
-                            ? approvalRedirectPlaceholder
-                            : hasBlockingQuestion
-                              ? "Answer the question above, or stop the turn"
-                              : showPlanFollowUpPrompt && activeProposedPlan
-                                ? "Add feedback to refine the plan, or leave this blank to implement it"
-                                : environmentUnavailable
-                                  ? `${environmentUnavailable.label} is ${
-                                      environmentUnavailable.connectionState === "connecting"
-                                        ? "connecting"
-                                        : "disconnected"
-                                    }`
-                                  : defaultComposerPlaceholder
-                    }
-                    disabled={isConnecting || hasBlockingQuestion || composerUnavailable}
-                  />
+                <div className={showMeterByPrompt ? "flex items-start gap-1.5" : "contents"}>
+                  <div
+                    className="relative min-w-0 flex-1"
+                    onFocusCapture={handleComposerEditorFocusCapture}
+                    onBlurCapture={handleComposerEditorBlurCapture}
+                  >
+                    <ComposerPromptEditor
+                      editorRef={composerEditorRef}
+                      value={prompt}
+                      cursor={composerCursor}
+                      terminalContexts={[]}
+                      skills={composerSkills}
+                      recognizedSlashCommands={recognizedSlashCommands}
+                      highlightWorkflowKeyword={workflowKeywordActive && !workflowKeywordSuppressed}
+                      skillAvailability={composerSkillAvailability}
+                      onRemoveTerminalContext={removeComposerTerminalContextFromDraft}
+                      onChange={onPromptChange}
+                      onCommandKeyDown={onComposerCommandKey}
+                      onPaste={onComposerPaste}
+                      suggestion={promptSuggestionDisplay}
+                      placeholder={
+                        threadLocked
+                          ? threadLocked.reason
+                          : isComposerApprovalState && hasBlockingQuestion
+                            ? "Resolve this approval request to continue"
+                            : approvalRedirectPlaceholder !== null
+                              ? approvalRedirectPlaceholder
+                              : hasBlockingQuestion
+                                ? "Answer the question above, or stop the turn"
+                                : showPlanFollowUpPrompt && activeProposedPlan
+                                  ? "Add feedback to refine the plan, or leave this blank to implement it"
+                                  : environmentUnavailable
+                                    ? `${environmentUnavailable.label} is ${
+                                        environmentUnavailable.connectionState === "connecting"
+                                          ? "connecting"
+                                          : "disconnected"
+                                      }`
+                                    : defaultComposerPlaceholder
+                      }
+                      disabled={isConnecting || hasBlockingQuestion || composerUnavailable}
+                    />
+                  </div>
+                  {showMeterByPrompt && (
+                    <div className="-mt-2 -me-1.5 mb-0.5 flex shrink-0">{contextMeter}</div>
+                  )}
                 </div>
                 {workflowKeywordActive ? (
                   <ComposerWorkflowKeywordHint
@@ -4511,7 +4493,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
               ) : (
                 <div
                   data-chat-composer-footer="true"
-                  className="flex min-w-0 flex-nowrap items-center justify-between gap-x-1.5 overflow-visible px-2.5 pb-2.5 sm:px-3 sm:pb-3"
+                  className={cn(
+                    "flex min-w-0 flex-nowrap items-center justify-between gap-x-1.5 overflow-visible px-2.5 pb-2.5 sm:px-3 sm:pb-3",
+                    isMobileViewport && "pb-1.5",
+                  )}
                 >
                   <div
                     data-chat-composer-actions="left"
@@ -4652,14 +4637,17 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     </TooltipProvider>
                   </div>
 
-                  {/* Right side: dictation, the context ring, send / stop */}
+                  {/* The desktop meter stays between dictation and Send. */}
                   <div
                     ref={observeComposerFooterReserve}
                     data-chat-composer-actions="right"
                     data-chat-composer-primary-actions-compact={
                       isComposerPrimaryActionsCompact ? "true" : "false"
                     }
-                    className="ml-auto flex shrink-0 flex-nowrap items-center justify-end gap-1.5 sm:gap-2"
+                    className={cn(
+                      "ml-auto flex shrink-0 flex-nowrap items-center justify-end",
+                      isMobileViewport ? "min-h-11 gap-4" : "gap-1.5 sm:gap-2",
+                    )}
                   >
                     <ComposerDictationControl
                       environmentId={environmentId}
@@ -4669,16 +4657,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                       dictation={dictation}
                     />
 
-                    <ComposerFooterPrimaryActions
+                    {!isMobileViewport && contextMeter}
+                    <ComposerPrimaryActions
                       compact={isComposerPrimaryActionsCompact}
-                      activeContextWindow={activeContextWindow}
-                      providerAccountUsage={meterProviderAccountUsage}
-                      providerUsageInstanceId={
-                        // Sign-in runs on this computer. A thread that lives on
-                        // another one gets the notice without the offer.
-                        environmentId === primaryEnvironmentId ? meterInstanceId : null
-                      }
-                      contextWindowLabel={meterContextWindowLabel}
                       isRunning={hasActiveTurn}
                       showPlanFollowUpPrompt={
                         pendingUserInputs.length === 0 && showPlanFollowUpPrompt
@@ -4707,18 +4688,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                       }
                       onInterrupt={handleInterruptPrimaryAction}
                       onImplementPlanInNewThread={handleImplementPlanInNewThreadPrimaryAction}
-                      onResetAccountUsage={
-                        canResetMeterProviderUsage ? requestMeterProviderUsageReset : undefined
-                      }
-                      accountUsageResetInFlight={isConsumingRateLimitResetCredit}
-                      onCompactContext={meterShowsSlotHolder ? onCompactContext : undefined}
-                      contextCompactDisabled={
-                        meterShowsSlotHolder ? contextCompactDisabled : undefined
-                      }
-                      contextCompactInFlight={meterShowsSlotHolder ? contextCompactInFlight : false}
-                      contextCompactDisabledReason={
-                        meterShowsSlotHolder ? contextCompactDisabledReason : undefined
-                      }
                     />
                   </div>
                 </div>
