@@ -1,5 +1,10 @@
 import { createHash, randomBytes } from "node:crypto";
-import { PEER_MESSAGE_CHAR_LIMIT, type ThreadId, type TurnId } from "@threadlines/contracts";
+import {
+  PEER_MESSAGE_CHAR_LIMIT,
+  PEER_WAKE_MESSAGE_CHAR_LIMIT,
+  type ThreadId,
+  type TurnId,
+} from "@threadlines/contracts";
 import * as Effect from "effect/Effect";
 import { mcpSessionRegistry, type McpInvocationScope } from "./McpSessionRegistry.ts";
 
@@ -70,7 +75,7 @@ export function stageOpenCodePeerSend(
     !input.threadId.trim() ||
     input.threadId.length > PEER_MESSAGE_CHAR_LIMIT ||
     !input.message.trim() ||
-    input.message.length > PEER_MESSAGE_CHAR_LIMIT ||
+    input.message.length > PEER_WAKE_MESSAGE_CHAR_LIMIT ||
     staged.size >= 256
   )
     return undefined;

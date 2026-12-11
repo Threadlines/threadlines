@@ -200,7 +200,8 @@ describe("peer messages between independent local threads", () => {
           ]);
           expect(received.session?.providerName).toBe("claudeAgent");
           expect(provider.getStartCount()).toBe(1);
-          expect((yield* handlers.thread_send(source, sendWake)).outcome).toBe("queued");
+          // It already ran there, so it isn't waiting in a queue.
+          expect((yield* handlers.thread_send(source, sendWake)).outcome).toBe("sent");
           expect((yield* handlers.thread_peer_send(source, sendWake)).outcome).toBe("delivered");
           const later = yield* handlers.thread_peer_send(source, {
             ...sendQuiet,

@@ -1857,6 +1857,8 @@ export const PeerMessageIncoming = Schema.Struct({
   targetThreadId: ThreadId,
   message: TrimmedNonEmptyString,
   mode: Schema.Literal("quiet"),
+  /** The most access the sender approved for. A turn above it gets a withheld notice instead. */
+  ceiling: LeadPassCeiling,
   createdAt: IsoDateTime,
 });
 export type PeerMessageIncoming = typeof PeerMessageIncoming.Type;
@@ -5150,6 +5152,14 @@ const ThreadCommandRequestCreateCommand = Schema.Struct({
 
 /** Server only: the peer-message tool has authenticated the source of this proposal. */
 export const PEER_MESSAGE_CHAR_LIMIT = 16_000;
+/** A wake message runs as a normal turn, so it takes as much as a message to a thread (THREAD_PROMPT_CHAR_LIMIT). */
+export const PEER_WAKE_MESSAGE_CHAR_LIMIT = 50_000;
+/** Longest message a peer send may carry: quiet notes share a smaller context budget. */
+export const peerMessageCharLimit = (mode: "wake" | "quiet") =>
+  mode === "quiet" ? PEER_MESSAGE_CHAR_LIMIT : PEER_WAKE_MESSAGE_CHAR_LIMIT;
+/** Why a connection that may not approve peer messages had its Allow refused. Deny works anywhere. */
+export const PEER_MESSAGE_UNTRUSTED_CLIENT_DETAIL =
+  "Allow messages from the Threadlines desktop app or a paired phone or tablet.";
 const ThreadPeerMessageRequestCommand = Schema.Struct({
   type: Schema.Literal("thread.peer-message.request"),
   runtimeAgentId: TrimmedNonEmptyString,
@@ -5160,7 +5170,7 @@ const ThreadPeerMessageRequestCommand = Schema.Struct({
   participantId: Schema.NullOr(ThreadParticipantId),
   targetThreadId: ThreadId,
   requestId: TrimmedNonEmptyString,
-  message: TrimmedNonEmptyString.check(Schema.isMaxLength(PEER_MESSAGE_CHAR_LIMIT)),
+  message: TrimmedNonEmptyString.check(Schema.isMaxLength(PEER_WAKE_MESSAGE_CHAR_LIMIT)),
   mode: Schema.Literals(["wake", "quiet"]),
   createdAt: IsoDateTime,
 });

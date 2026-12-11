@@ -1,14 +1,16 @@
-import type {
-  PeerMessageIncoming,
-  PeerMessageProposal,
-  PeerMessageReceipt,
-  ScopedThreadRef,
+import {
+  PEER_MESSAGE_UNTRUSTED_CLIENT_DETAIL,
+  type PeerMessageIncoming,
+  type PeerMessageProposal,
+  type PeerMessageReceipt,
+  type ScopedThreadRef,
 } from "@threadlines/contracts";
 import { ChevronRightIcon, MailIcon } from "lucide-react";
 import { useRef, useState } from "react";
 
 import { readEnvironmentApi } from "~/environmentApi";
 import { newCommandId } from "~/lib/utils";
+import { selectThreadByRef, useStore } from "~/store";
 import { addComputerNotConnectedNotice } from "../computerConnectionNotices";
 import { Button } from "../ui/button";
 import { failureNotice, toastManager } from "../ui/toast";
@@ -28,6 +30,8 @@ export function ComposerPeerMessageApproval({
 }) {
   const pending = useRef(false);
   const [sending, setSending] = useState(false);
+  // This connection may deny but not allow (a browser on the same computer).
+  const [allowRefused, setAllowRefused] = useState(false);
 
   async function decide(decision: PeerMessageDecision) {
     if (pending.current) return;
@@ -54,6 +58,20 @@ export function ComposerPeerMessageApproval({
     } catch (error) {
       pending.current = false;
       setSending(false);
+      // Answered elsewhere first (another window or device): nothing to report.
+      const stillPending = selectThreadByRef(
+        useStore.getState(),
+        threadRef,
+      )?.peerMessages?.pending.some((item) => item.requestId === request.requestId);
+      if (stillPending === false) return;
+      if (
+        String(error instanceof Error ? error.message : error).includes(
+          PEER_MESSAGE_UNTRUSTED_CLIENT_DETAIL,
+        )
+      ) {
+        setAllowRefused(true);
+        return;
+      }
       toastManager.add(failureNotice({ title: "Couldn't save the message decision", error }));
     }
   }
@@ -79,16 +97,25 @@ export function ComposerPeerMessageApproval({
         <p className="mt-1 wrap-anywhere">From {threadRef.threadId}</p>
         <p className="wrap-anywhere">To {request.targetThreadId}</p>
       </details>
+      {allowRefused && (
+        <p role="status" className="mt-2 text-xs text-muted-foreground">
+          {PEER_MESSAGE_UNTRUSTED_CLIENT_DETAIL} You can deny it here.
+        </p>
+      )}
       <div className="mt-3 flex flex-wrap items-center justify-end gap-2" aria-busy={sending}>
         <Button variant="ghost" disabled={sending} onClick={() => void decide("deny")}>
           Deny
         </Button>
         {request.canRemember && (
-          <Button variant="outline" disabled={sending} onClick={() => void decide("allowSession")}>
+          <Button
+            variant="outline"
+            disabled={sending || allowRefused}
+            onClick={() => void decide("allowSession")}
+          >
             Always allow for this session
           </Button>
         )}
-        <Button disabled={sending} onClick={() => void decide("allowOnce")}>
+        <Button disabled={sending || allowRefused} onClick={() => void decide("allowOnce")}>
           Allow once
         </Button>
       </div>

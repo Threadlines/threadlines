@@ -2881,6 +2881,7 @@ describe("ChatView (full app): agent browser tabs and rooms", () => {
                 targetThreadId: THREAD_ID,
                 mode: "quiet",
                 message: "The signing check passed.",
+                ceiling: { runtimeMode: "approval-required", interactionMode: "default" },
                 createdAt: NOW_ISO,
               },
             },

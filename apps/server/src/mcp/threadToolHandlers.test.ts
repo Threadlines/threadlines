@@ -28,6 +28,7 @@ import type { McpInvocationScope } from "./McpSessionRegistry.ts";
 import { makeRoomRequestRegistry } from "./roomRequests.ts";
 import { roomToolsFor, THREAD_TOOL_NAMES } from "./roomToolAccess.ts";
 import { linkThreadId } from "../links/linkIds.ts";
+import { QUIET_NOTE_WITHHELD } from "../orchestration/peerMessageDecisions.ts";
 import {
   makeThreadToolHandlers,
   type ThreadToolLinks,
@@ -334,11 +335,20 @@ describe("thread tool access", () => {
           senderTitle: "Source",
           message: "For the original recipient",
           mode: "quiet" as const,
+          ceiling: { runtimeMode: "full-access" as const, interactionMode: "default" as const },
           createdAt: AT,
         };
         const caller = makeThread({ peerMessages: { pending: [], receipts: [], inbox: [note] } });
         const tools = yield* makeTools({ caller });
-        expect((yield* tools.handlers.thread_peer_inbox(mainCaller(), {})).notes).toEqual([note]);
+        expect((yield* tools.handlers.thread_peer_inbox(mainCaller(), {})).notes).toEqual([
+          {
+            requestId: note.requestId,
+            senderThreadId: note.senderThreadId,
+            senderTitle: note.senderTitle,
+            message: note.message,
+            createdAt: note.createdAt,
+          },
+        ]);
         for (const scope of [
           { ...mainCaller(), participantId: ThreadParticipantId.make("guest") },
           { ...mainCaller(), outsideLimit: { names: [], projectIds: null } },
@@ -1804,5 +1814,36 @@ describe("thread_move", () => {
           ),
         ]).toEqual(["not_allowed", "not_allowed", "not_allowed", "not_allowed"]);
       }),
+  );
+});
+
+describe("thread_peer_inbox", () => {
+  it.effect("withholds a note sent with less access and marks what it read as delivered", () =>
+    Effect.gen(function* () {
+      const note = (requestId: string, runtimeMode: "auto-accept-edits" | "approval-required") => ({
+        requestId,
+        senderThreadId: STRANGER,
+        targetThreadId: PARENT,
+        senderTitle: "Source",
+        message: `From ${requestId}`,
+        mode: "quiet" as const,
+        ceiling: { runtimeMode, interactionMode: "default" as const },
+        createdAt: AT,
+      });
+      // The recipient runs with auto-accept-edits.
+      const caller = makeThread({
+        peerMessages: {
+          pending: [],
+          receipts: [],
+          inbox: [note("same", "auto-accept-edits"), note("narrower", "approval-required")],
+        },
+      });
+      const tools = yield* makeTools({ caller });
+      const read = yield* tools.handlers.thread_peer_inbox(mainCaller(), {});
+      expect(read.notes.map((entry) => entry.message)).toEqual(["From same", QUIET_NOTE_WITHHELD]);
+      expect(ofType(tools.dispatched, "thread.peer-message.deliver-notes")).toMatchObject([
+        { threadId: PARENT, through: 2 },
+      ]);
+    }),
   );
 });

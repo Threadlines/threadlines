@@ -212,7 +212,11 @@ import { childReportMessageId, isCancelledReport } from "../childThreadDecisions
 import { NO_BACKGROUND_TASKS } from "../sessionBackgroundTasks.ts";
 import { isRestorePaid } from "../threadMoveDecisions.ts";
 import { isLinkFenced } from "../linkFence.ts";
-import { canReadQuietPeerMessages } from "../peerMessageDecisions.ts";
+import {
+  canReadQuietPeerMessages,
+  QUIET_NOTE_WITHHELD,
+  quietNoteWithinCeiling,
+} from "../peerMessageDecisions.ts";
 import { drainsWhileMoveWaits } from "../threadMoveCarry.ts";
 import { SideAnswerStartError } from "../Errors.ts";
 const isProviderAdapterRequestError = Schema.is(ProviderAdapterRequestError);
@@ -2953,14 +2957,33 @@ const make = Effect.gen(function* () {
   // Quiet notes belong to the receiving thread. This only builds context for a turn
   // already starting. JSON quoting keeps the other agents' words and names distinct
   // from the user's message, even if a note contains newlines or quote characters.
-  const quietPeerContext = (thread: OrchestrationThread | undefined, canDeliver: boolean) => {
+  const quietPeerContext = (
+    thread: OrchestrationThread | undefined,
+    canDeliver: boolean,
+    turn: {
+      readonly interactionMode: OrchestrationThread["interactionMode"] | undefined;
+      readonly sessionRuntimeMode: OrchestrationThread["runtimeMode"] | undefined;
+    },
+  ) => {
     if (!thread?.peerMessages || !canDeliver) return { text: undefined, delivered: Effect.void };
+    // The access this turn runs with: a note sent with less is withheld, not dropped.
+    const runtime = {
+      runtimeMode: thread.runtimeMode,
+      interactionMode: turn.interactionMode ?? thread.interactionMode,
+      sessionRuntimeMode: turn.sessionRuntimeMode,
+    };
     const state = thread.peerMessages;
     const start = state.deliveredCount ?? 0;
     const notes: Array<string> = [];
     let characters = 0;
     for (const note of state.inbox.slice(start, start + 4)) {
       if (note.targetThreadId !== thread.id) break;
+      if (!quietNoteWithinCeiling(note, runtime)) {
+        notes.push(
+          JSON.stringify({ from: note.senderTitle.slice(0, 128), message: QUIET_NOTE_WITHHELD }),
+        );
+        continue;
+      }
       if (characters + note.message.length > PEER_MESSAGE_CHAR_LIMIT) break;
       notes.push(JSON.stringify({ from: note.senderTitle.slice(0, 128), message: note.message }));
       characters += note.message.length;
@@ -3377,6 +3400,7 @@ const make = Effect.gen(function* () {
         (input.turnOrigin === "person" ||
           input.turnOrigin === "automatic" ||
           input.fromThread?.peer === true),
+      { interactionMode: input.interactionMode, sessionRuntimeMode: activeSession?.runtimeMode },
     );
     const leadContext = yield* leadChatContext(thread, activeSession?.roomTools);
     const gitRulesContext = yield* agentGitRulesContext(thread, {

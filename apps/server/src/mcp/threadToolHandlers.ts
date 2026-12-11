@@ -33,7 +33,7 @@ import {
   type ChildThreadWorkspace,
   CommandId,
   MessageId,
-  PEER_MESSAGE_CHAR_LIMIT,
+  peerMessageCharLimit,
   type ModelSelection,
   type OrchestrationProjectShell,
   type OrchestrationThread,
@@ -112,6 +112,8 @@ import {
   canReadQuietPeerMessages,
   peerMessageStanding,
   peerSenderSession,
+  QUIET_NOTE_WITHHELD,
+  quietNoteWithinCeiling,
   quietPeerMessages,
 } from "../orchestration/peerMessageDecisions.ts";
 import { latchCallerTurn } from "./callerTurn.ts";
@@ -1855,9 +1857,31 @@ export function makeThreadToolHandlers(deps: ThreadToolDeps) {
             } satisfies ThreadSendResult;
           }
           const pass = yield* threadPeerSend(scope, input);
+          if (pass.outcome !== "delivered") {
+            return {
+              ...pass,
+              outcome: pass.outcome,
+              threadId: targetId,
+              reportsBack: false,
+            } satisfies ThreadSendResult;
+          }
+          // Queued only while it waits behind a running turn there, as before approvals.
+          const { requestId } = pass;
+          const after = requestId === undefined ? undefined : yield* deps.readThread(targetId);
+          const wakeId =
+            requestId === undefined
+              ? undefined
+              : MessageId.make(derivedUuid("peer-wake", scope.threadId, requestId));
+          const waiting =
+            after !== undefined &&
+            (after.queuedFollowUps ?? []).some((followUp) => followUp.messageId === wakeId) &&
+            childIsBusy(after, thread);
           return {
-            ...pass,
-            outcome: pass.outcome === "delivered" ? "queued" : pass.outcome,
+            ...(requestId !== undefined ? { requestId } : {}),
+            outcome: waiting ? "queued" : "sent",
+            detail: waiting
+              ? "Passed on. That thread is busy and takes it after its current turn; nothing comes back to you. Read it later with thread_read if the user asks."
+              : "Passed on. That thread works on it where the user reads it; nothing comes back to you. Read it later with thread_read if the user asks.",
             threadId: targetId,
             reportsBack: false,
           } satisfies ThreadSendResult;
@@ -2012,8 +2036,13 @@ export function makeThreadToolHandlers(deps: ThreadToolDeps) {
         };
       const mode = input.mode ?? "wake";
       const message = input.message.trim();
-      if (!message || message.length > PEER_MESSAGE_CHAR_LIMIT)
-        return { outcome: "refused" as const, detail: "Message is empty or too long." };
+      if (!message)
+        return { outcome: "refused" as const, detail: "Say what you want from the thread." };
+      if (message.length > peerMessageCharLimit(mode))
+        return {
+          outcome: "refused" as const,
+          detail: `Keep the message under ${peerMessageCharLimit(mode).toLocaleString("en-US")} characters.`,
+        };
       if (!input.threadId.trim())
         return {
           outcome: "refused" as const,
@@ -2096,8 +2125,32 @@ export function makeThreadToolHandlers(deps: ThreadToolDeps) {
           notes: [],
           next: null,
         };
-      const notes = all.slice(index + 1, index + 6);
-      const next = index + 1 + notes.length < all.length ? (notes.at(-1)?.requestId ?? null) : null;
+      const page = all.slice(index + 1, index + 6);
+      const next = index + 1 + page.length < all.length ? (page.at(-1)?.requestId ?? null) : null;
+      const { thread } = gated;
+      const runtime = {
+        runtimeMode: thread.runtimeMode,
+        interactionMode: thread.interactionMode,
+        sessionRuntimeMode: thread.session?.runtimeMode,
+      };
+      const notes = page.map((note) => ({
+        requestId: note.requestId,
+        senderThreadId: note.senderThreadId,
+        senderTitle: note.senderTitle,
+        message: quietNoteWithinCeiling(note, runtime) ? note.message : QUIET_NOTE_WITHHELD,
+        createdAt: note.createdAt,
+      }));
+      // Notes read here are delivered: the next turn doesn't hand them over again.
+      const through = index + 1 + page.length;
+      if (through > (thread.peerMessages?.deliveredCount ?? 0)) {
+        yield* dispatch({
+          type: "thread.peer-message.deliver-notes",
+          commandId: CommandId.make(`server:peer-inbox:${thread.id}:${through}`),
+          threadId: thread.id,
+          through,
+          createdAt: yield* nowIso,
+        });
+      }
       return { outcome: "ok" as const, notes, next };
     });
 

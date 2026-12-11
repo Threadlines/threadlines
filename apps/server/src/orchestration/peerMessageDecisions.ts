@@ -1,10 +1,12 @@
 ﻿import {
   ChildRequestId,
   MessageId,
-  PEER_MESSAGE_CHAR_LIMIT,
+  peerMessageCharLimit,
+  type LeadPassCeiling,
   type OrchestrationCommand,
   type OrchestrationReadModel,
   type OrchestrationThread,
+  type PeerMessageIncoming,
   type PeerMessageProposal,
   type PeerMessageReceipt,
   type ThreadId,
@@ -15,7 +17,7 @@ import {
   narrowerModeCeiling,
   withinModeCeiling,
 } from "@threadlines/shared/childThreads";
-import { saferRuntimeMode } from "@threadlines/shared/runtimeMode";
+import { exceedsRuntimeMode, saferRuntimeMode } from "@threadlines/shared/runtimeMode";
 import { isRoomThread, participantSessionKey } from "@threadlines/shared/threadParticipants";
 import { derivedUuid } from "./childRequestIds.ts";
 import type { ChildEventBase, ChildThreadDecision } from "./childThreadDecisions.ts";
@@ -37,6 +39,30 @@ export function peerMessageStanding(thread: OrchestrationThread, requestId: stri
 
 export function quietPeerMessages(thread: OrchestrationThread) {
   return thread.peerMessages?.inbox ?? [];
+}
+
+/** What a quiet note's reader is told in place of a note sent with less access than it runs with. */
+export const QUIET_NOTE_WITHHELD =
+  "Withheld: this thread now runs with more access than the sender had. The user can read it in Quiet messages.";
+
+/**
+ * Whether an agent running at `runtime` may read a quiet note. The note keeps
+ * the ceiling the user approved, so widening the recipient's access later does
+ * not let a lower-access sender's words into a higher-access turn.
+ */
+export function quietNoteWithinCeiling(
+  note: PeerMessageIncoming,
+  runtime: {
+    readonly runtimeMode: LeadPassCeiling["runtimeMode"];
+    readonly interactionMode: LeadPassCeiling["interactionMode"];
+    readonly sessionRuntimeMode?: LeadPassCeiling["runtimeMode"] | undefined;
+  },
+) {
+  return (
+    withinModeCeiling(runtime, note.ceiling) &&
+    (runtime.sessionRuntimeMode === undefined ||
+      !exceedsRuntimeMode(runtime.sessionRuntimeMode, note.ceiling.runtimeMode))
+  );
 }
 
 /** Quiet mail is addressed to an independent thread's own agent. */
@@ -191,7 +217,7 @@ export function decidePeerMessageCommand(
     }
     const { refusal, target } = eligibility(model, sender, command.targetThreadId);
     if (!target) return { refusal };
-    if (!command.message.trim() || command.message.length > PEER_MESSAGE_CHAR_LIMIT) {
+    if (!command.message.trim() || command.message.length > peerMessageCharLimit(command.mode)) {
       return { refusal: "Message is empty or too long." };
     }
     proposal = {
@@ -275,6 +301,7 @@ export function decidePeerMessageCommand(
             targetThreadId: target.id,
             mode: "quiet",
             message: proposal.message,
+            ceiling,
             createdAt,
           },
         },

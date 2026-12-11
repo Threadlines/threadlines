@@ -439,6 +439,7 @@ describe("decider goal wait pause", () => {
             requestId: "different-note",
             mode: "quiet",
             message: "Done",
+            ceiling: { runtimeMode: "full-access", interactionMode: "default" },
             createdAt: now,
           },
         ],

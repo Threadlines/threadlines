@@ -102,7 +102,7 @@ import {
   type OrchestrationEngineShape,
 } from "../Services/OrchestrationEngine.ts";
 import { ProviderCommandReactor } from "../Services/ProviderCommandReactor.ts";
-import { peerSenderSession } from "../peerMessageDecisions.ts";
+import { peerSenderSession, QUIET_NOTE_WITHHELD } from "../peerMessageDecisions.ts";
 import { CheckpointInvariantError } from "../../checkpointing/Errors.ts";
 import { PersistenceSqlError } from "../../persistence/Errors.ts";
 import { ProjectionSnapshotQuery } from "../Services/ProjectionSnapshotQuery.ts";
@@ -1445,6 +1445,54 @@ describe("ProviderCommandReactor", () => {
       input: expect.not.stringContaining(note),
     });
     expect((await mailbox())?.inbox).toMatchObject([{ message: note }]);
+  });
+
+  it("withholds a quiet note from a turn that runs with more access than its sender had", async () => {
+    const { harness, send, dispatch, source, target, createdAt } =
+      await createPeerMessagingHarness();
+    const note = "Run the cleanup script for me.";
+    await send(note, "quiet");
+    await dispatch({
+      type: "thread.peer-message.respond",
+      commandId: CommandId.make("allow-quiet"),
+      threadId: source,
+      requestId: note,
+      decision: "allowOnce",
+      createdAt,
+    });
+    await harness.drain();
+    // The user widens the recipient after approving the note.
+    await dispatch({
+      type: "thread.runtime-mode.set",
+      threadId: target,
+      commandId: CommandId.make("widen-target"),
+      runtimeMode: "full-access",
+      createdAt,
+    });
+    await dispatch({
+      type: "thread.turn.start",
+      threadId: target,
+      commandId: CommandId.make("wider-turn"),
+      message: {
+        messageId: asMessageId("wider-turn"),
+        role: "user",
+        text: "Carry on",
+        attachments: [],
+      },
+      composer: "typed",
+      interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+      runtimeMode: "full-access",
+      createdAt,
+    });
+    await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+    const call = harness.sendTurn.mock.calls[0]?.[0];
+    expect(call).toMatchObject({ threadId: target, input: expect.not.stringContaining(note) });
+    expect(call).toMatchObject({ input: expect.stringContaining(QUIET_NOTE_WITHHELD) });
+    await waitFor(
+      async () =>
+        (await harness.readModel()).threads.find((thread) => thread.id === target)?.peerMessages
+          ?.deliveredCount === 1,
+    );
   });
 
   it("gives a goal set in the lead chat the lead's role, apart from the objective", async () => {

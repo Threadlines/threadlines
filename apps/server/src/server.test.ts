@@ -22,6 +22,7 @@ import {
   type OrchestrationCommand,
   type OrchestrationEvent,
   ORCHESTRATION_WS_METHODS,
+  PEER_MESSAGE_UNTRUSTED_CLIENT_DETAIL,
   ProjectId,
   DESKTOP_LAUNCH_ID_HEADER,
   ProviderDriverKind,
@@ -3886,11 +3887,22 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
               client[ORCHESTRATION_WS_METHODS.dispatchCommand](decision),
             ),
           );
-        const rejected = yield* Effect.result(send(yield* getWsServerUrl("/ws", { credential })));
+        const localBrowser = yield* getWsServerUrl("/ws", { credential });
+        const rejected = yield* Effect.result(send(localBrowser));
         assertTrue(rejected._tag === "Failure");
-        assert.include(rejected.failure.message, "message approvals");
+        assert.include(rejected.failure.message, PEER_MESSAGE_UNTRUSTED_CLIENT_DETAIL);
+        // Deny clears a request from anywhere.
+        yield* Effect.scoped(
+          withWsRpcClient(localBrowser, (client) =>
+            client[ORCHESTRATION_WS_METHODS.dispatchCommand]({
+              ...decision,
+              decision: "deny",
+              commandId: CommandId.make("test-deny"),
+            }),
+          ),
+        );
         yield* send(yield* getWsServerUrl("/ws"));
-        assert.deepEqual(commands, [decision.type]);
+        assert.deepEqual(commands, [decision.type, decision.type]);
       }).pipe(Effect.provide(NodeHttpServer.layerTest)),
   );
 

@@ -6,6 +6,7 @@ import {
   LEAD_PASS_NOT_RUN_ACTIVITY_KIND,
   MessageId,
   PEER_MESSAGE_CHAR_LIMIT,
+  PEER_WAKE_MESSAGE_CHAR_LIMIT,
   type OrchestrationSession,
   EMPTY_AGENT_REQUEST_STATE,
   EMPTY_CHILD_REQUEST_STATE,
@@ -862,11 +863,19 @@ describe("approved messages between independent sessions", () => {
   );
 
   it("rechecks eligibility at the approval click and again when a queued wake could start", async () => {
-    const longest = "a".repeat(PEER_MESSAGE_CHAR_LIMIT);
+    // A wake message takes as much as any message to a thread; a quiet note less.
+    const longest = "a".repeat(PEER_WAKE_MESSAGE_CHAR_LIMIT);
     expect((await run(initial(), request({ message: longest }))).events[0]?.type).toBe(
       "thread.peer-message-proposed",
     );
     expect(await refusal(initial(), request({ message: longest + "a" }))).toContain("too long");
+    const longestQuiet = "a".repeat(PEER_MESSAGE_CHAR_LIMIT);
+    expect(
+      (await run(initial(), request({ message: longestQuiet, mode: "quiet" }))).events[0]?.type,
+    ).toBe("thread.peer-message-proposed");
+    expect(
+      await refusal(initial(), request({ message: longestQuiet + "a", mode: "quiet" })),
+    ).toContain("too long");
     const pending = (await run(initial(), request())).model;
     const higher = change(pending, OTHER, { runtimeMode: "full-access" });
     expect(await refusal(higher, respond("allowOnce"))).toContain("more access");

@@ -28,6 +28,7 @@ import {
   type GitManagerServiceError,
   OrchestrationDispatchCommandError,
   OrchestrationEstimateThreadStorageError,
+  PEER_MESSAGE_UNTRUSTED_CLIENT_DETAIL,
   type OrchestrationEvent,
   type OrchestrationShellStreamEvent,
   type ServerConfigStreamEvent,
@@ -2153,13 +2154,14 @@ const makeCoreRpcLayer = (
        */
       const dispatchClientCommand = (command: ClientOrchestrationCommand) =>
         Effect.gen(function* () {
+          // Deny is safe from anywhere, so a request can always be cleared.
           if (
             command.type === "thread.peer-message.respond" &&
+            command.decision !== "deny" &&
             !isTrustedComputerApprovalClient(currentSession)
           ) {
             return yield* new OrchestrationDispatchCommandError({
-              message:
-                "Answer message approvals in the Threadlines desktop app or on a paired remote device.",
+              message: PEER_MESSAGE_UNTRUSTED_CLIENT_DETAIL,
             });
           }
           const dispatched = yield* normalizeDispatchCommand(command);

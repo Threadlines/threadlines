@@ -5011,6 +5011,7 @@ it.effect(
         requestId: proposal.requestId,
         message: proposal.message,
         mode: "quiet" as const,
+        ceiling: proposal.ceiling,
         createdAt,
       };
 
