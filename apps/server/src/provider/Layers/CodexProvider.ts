@@ -127,7 +127,7 @@ const REASONING_EFFORT_LABELS: Record<CodexSchema.V2ModelListResponse__Reasoning
 
 const DEFAULT_CODEX_SERVICE_TIER_LABEL = "Standard";
 const DEFAULT_CODEX_INPUT_MODALITIES: ReadonlyArray<ModelInputModality> = ["text", "image"];
-const CODEX_FAST_MODE_DESCRIPTION = "1.5x speed. Increased usage.";
+const CODEX_FAST_MODE_DESCRIPTION = "Fast mode increases usage.";
 
 function titleCaseIdentifier(value: string): string {
   const words = value.trim().replace(/[_-]+/g, " ");
@@ -823,7 +823,13 @@ function mapCodexModelCapabilities(
             {
               id: "serviceTier",
               label: "Speed",
-              description: CODEX_FAST_MODE_DESCRIPTION,
+              ...(serviceTierOptions.length === 2
+                ? {
+                    description:
+                      optionalString(model.serviceTiers?.[0]?.description) ??
+                      CODEX_FAST_MODE_DESCRIPTION,
+                  }
+                : {}),
               type: "select" as const,
               options: serviceTierOptions,
               ...(defaultServiceTier ? { currentValue: defaultServiceTier } : {}),
@@ -1007,10 +1013,10 @@ export function parseCodexSkillsListResponse(
   });
 }
 
-const requestAllCodexModels = Effect.fn("requestAllCodexModels")(function* (
+export const requestCodexModelCatalog = Effect.fn("requestCodexModelCatalog")(function* (
   client: CodexClient.CodexAppServerClientShape,
 ) {
-  const models: ServerProviderModel[] = [];
+  const models: CodexSchema.V2ModelListResponse__Model[] = [];
   let cursor: string | null | undefined = undefined;
 
   do {
@@ -1018,7 +1024,7 @@ const requestAllCodexModels = Effect.fn("requestAllCodexModels")(function* (
       "model/list",
       cursor ? { cursor } : {},
     );
-    models.push(...parseCodexModelListResponse(response));
+    models.push(...response.data);
     cursor = response.nextCursor;
   } while (cursor);
 
@@ -1118,7 +1124,9 @@ const probeCodexAppServerProvider = Effect.fn("probeCodexAppServerProvider")(fun
         client.request("skills/list", {
           cwds: [input.cwd],
         }),
-        requestAllCodexModels(client),
+        requestCodexModelCatalog(client).pipe(
+          Effect.map((data) => parseCodexModelListResponse({ data })),
+        ),
         client.request("account/rateLimits/read", null).pipe(Effect.orElseSucceed(() => undefined)),
         client.request("account/usage/read", {}).pipe(Effect.orElseSucceed(() => undefined)),
         accountResponse.account?.type === "chatgpt"

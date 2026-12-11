@@ -1705,7 +1705,46 @@ export interface PullRequestDialogState {
   threadId: ThreadId;
 }
 
-export function readFileAsDataUrl(file: File): Promise<string> {
+// Chromium labels WebM files picked from disk as video even for audio-only recordings.
+async function isAudioOnlyWebm(file: File): Promise<boolean> {
+  const video = document.createElement("video");
+  const url = URL.createObjectURL(file);
+  try {
+    return await new Promise<boolean>((resolve) => {
+      const timer = setTimeout(() => resolve(false), 2000);
+      const finish = (audioOnly: boolean) => {
+        clearTimeout(timer);
+        resolve(audioOnly);
+      };
+      video.addEventListener(
+        "loadedmetadata",
+        () => finish(video.videoWidth === 0 && video.videoHeight === 0),
+        { once: true },
+      );
+      video.addEventListener("error", () => finish(false), { once: true });
+      video.preload = "metadata";
+      video.src = url;
+    });
+  } finally {
+    video.removeAttribute("src");
+    video.load();
+    URL.revokeObjectURL(url);
+  }
+}
+
+export async function readComposerAttachment(attachment: ComposerAttachment) {
+  const { type, file, name, sizeBytes } = attachment;
+  const audioWebm =
+    type === "file" &&
+    /\.webm$/iu.test(name) &&
+    (attachment.mimeType === "video/webm" || attachment.mimeType === "application/octet-stream") &&
+    (await isAudioOnlyWebm(file));
+  const mimeType = audioWebm ? "audio/webm" : attachment.mimeType;
+  const dataUrl = await readFileAsDataUrl(audioWebm ? file.slice(0, file.size, mimeType) : file);
+  return { type, name, mimeType, sizeBytes, dataUrl };
+}
+
+function readFileAsDataUrl(file: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.addEventListener("load", () => {

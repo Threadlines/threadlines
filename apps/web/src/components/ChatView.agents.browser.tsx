@@ -2533,9 +2533,16 @@ describe("ChatView (full app): agent browser tabs and rooms", () => {
         { timeout: 8_000, interval: 16 },
       );
 
-      // Narrower: the idle agent drops before the name gets short; the one at
-      // work stays.
+      // With usage above Send, the third icon still fits at 345px.
       await mounted.setViewport({ ...PHONE_VIEWPORT, width: 345 });
+      await vi.waitFor(() => {
+        expectRowFits();
+        expect(shownIcons()).toEqual(["primary", workingId, agentIds[0]]);
+        expect(nameWidth()).toBeGreaterThan(48);
+      });
+
+      // The idle agent drops before the one at work.
+      await mounted.setViewport({ ...PHONE_VIEWPORT, width: 335 });
       await vi.waitFor(
         () => {
           expectRowFits();
@@ -2545,7 +2552,7 @@ describe("ChatView (full app): agent browser tabs and rooms", () => {
         { timeout: 8_000, interval: 16 },
       );
 
-      await mounted.setViewport({ ...PHONE_VIEWPORT, width: 335 });
+      await mounted.setViewport({ ...PHONE_VIEWPORT, width: 320 });
       await vi.waitFor(
         () => {
           expectRowFits();

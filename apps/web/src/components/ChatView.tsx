@@ -469,7 +469,7 @@ import {
   cloneComposerAttachmentForRetry,
   deriveLockedProvider,
   appendRestoredFollowUpText,
-  readFileAsDataUrl,
+  readComposerAttachment,
   reconcileSteeringHandoffStatuses,
   reconcileMountedTerminalThreadIds,
   resolveSendEnvMode,
@@ -6655,13 +6655,7 @@ export default function ChatView(props: ChatViewProps) {
       };
     });
     const turnAttachmentsPromise = Promise.all(
-      composerAttachmentsSnapshot.map(async (attachment) => ({
-        type: attachment.type,
-        name: attachment.name,
-        mimeType: attachment.mimeType,
-        sizeBytes: attachment.sizeBytes,
-        dataUrl: await readFileAsDataUrl(attachment.file),
-      })),
+      composerAttachmentsSnapshot.map(readComposerAttachment),
     ).then((attachments) => [...attachments, ...drawingAttachments]);
     // The message in the chat shows the composer's attachments, previews and all.
     const toOptimisticAttachment = (attachment: ComposerAttachment): ChatAttachment =>

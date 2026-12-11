@@ -329,6 +329,10 @@ function mapCodexStoredItem(
               return "[image]";
             case "localImage":
               return `[local image: ${content.path}]`;
+            case "audio":
+              return "[audio]";
+            case "localAudio":
+              return `[local audio: ${content.path}]`;
             case "skill":
               return `[$${content.name} skill]`;
             case "mention":
@@ -746,6 +750,15 @@ interface CodexThreadUsageState {
 }
 
 const CODEX_THREAD_USAGE_READ_TIMEOUT = Duration.seconds(5);
+
+// Codex chooses a decoder by extension. WebM and Ogg can also carry video.
+function isCodexAudioFile(attachment: ChatAttachment): boolean {
+  if (attachment.type !== "file" || attachment.kind !== "other") return false;
+  const mime = attachment.mimeType.toLowerCase();
+  return mime.startsWith("audio/")
+    ? /\.(wav|mp3|m4a|webm|ogg)$/iu.test(attachment.name)
+    : mime === "application/octet-stream" && /\.(wav|mp3|m4a)$/iu.test(attachment.name);
+}
 
 interface CodexAdapterSessionContext {
   readonly threadId: ThreadId;
@@ -4098,6 +4111,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
   const resolveAttachment = Effect.fn("resolveAttachment")(function* (
     method: "turn/start" | "turn/steer",
     attachment: ChatAttachment,
+    supportsAudio: boolean,
   ) {
     const attachmentPath = resolveAttachmentPath({
       attachmentsDir: serverConfig.attachmentsDir,
@@ -4111,8 +4125,6 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
       });
     }
     if (attachment.type === "file") {
-      // Codex app-server input has no document type; the agent reads the
-      // staged file from disk instead (see buildFileAttachmentNote).
       const stagedFileExists = yield* fileSystem
         .exists(attachmentPath)
         .pipe(Effect.catch(() => Effect.succeed(false)));
@@ -4122,6 +4134,9 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           method,
           detail: `Attachment file '${attachment.name}' is missing.`,
         });
+      }
+      if (supportsAudio && isCodexAudioFile(attachment)) {
+        return { type: "localAudio" as const, path: attachmentPath };
       }
       return {
         type: "text" as const,
@@ -4143,6 +4158,21 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
       type: "image" as const,
       url: `data:${attachment.mimeType};base64,${Buffer.from(bytes).toString("base64")}`,
     };
+  });
+
+  const resolveAttachments = Effect.fn("resolveAttachments")(function* (
+    session: CodexAdapterSessionContext,
+    method: "turn/start" | "turn/steer",
+    attachments: ReadonlyArray<ChatAttachment>,
+    model?: string,
+  ) {
+    const supportsAudio =
+      attachments.some(isCodexAudioFile) && (yield* session.runtime.supportsAudio(model));
+    return yield* Effect.forEach(
+      attachments,
+      (attachment) => resolveAttachment(method, attachment, supportsAudio),
+      { concurrency: method === "turn/start" ? 4 : 1 },
+    );
   });
 
   // Reload MCP servers in-session when Settings changed them after this
@@ -4170,13 +4200,15 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
     });
 
   const sendTurn: CodexAdapterShape["sendTurn"] = Effect.fn("sendTurn")(function* (input) {
-    const codexAttachments = yield* Effect.forEach(
-      input.attachments ?? [],
-      (attachment) => resolveAttachment("turn/start", attachment),
-      { concurrency: 4 },
-    );
-
     const session = yield* requireSession(input.threadId);
+    const model =
+      input.modelSelection?.instanceId === boundInstanceId ? input.modelSelection.model : undefined;
+    const codexAttachments = yield* resolveAttachments(
+      session,
+      "turn/start",
+      input.attachments ?? [],
+      model,
+    );
     yield* reloadMcpServersIfStale(session);
     // The last turn's suggestion is moot once another message goes.
     yield* dropSuggestion(session.suggestions);
@@ -4198,9 +4230,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
       .sendTurn({
         ...(input.messageId !== undefined ? { clientUserMessageId: input.messageId } : {}),
         ...(seededInput !== undefined ? { input: seededInput } : {}),
-        ...(input.modelSelection?.instanceId === boundInstanceId
-          ? { model: input.modelSelection.model }
-          : {}),
+        ...(model !== undefined ? { model } : {}),
         ...(reasoningEffort
           ? {
               effort: reasoningEffort as EffectCodexSchema.V2TurnStartParams__ReasoningEffort,
@@ -4232,10 +4262,6 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
     }
     const promptSuggestions = options?.promptSuggestions;
     if (input.suggestNextMessage === true && promptSuggestions && !session.lockdown) {
-      const model =
-        input.modelSelection?.instanceId === boundInstanceId
-          ? input.modelSelection.model
-          : undefined;
       // A turn quicker than its own start reply has ended already.
       const ended = session.suggestions.endedUnmarked.get(turn.turnId);
       session.suggestions.endedUnmarked.delete(turn.turnId);
@@ -4260,13 +4286,12 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
   const steerTurn: NonNullable<CodexAdapterShape["steerTurn"]> = Effect.fn("steerTurn")(function* (
     input: ProviderSteerTurnInput,
   ) {
-    const codexAttachments = yield* Effect.forEach(
-      input.attachments ?? [],
-      (attachment) => resolveAttachment("turn/steer", attachment),
-      { concurrency: 1 },
-    );
-
     const session = yield* requireSession(input.threadId);
+    const codexAttachments = yield* resolveAttachments(
+      session,
+      "turn/steer",
+      input.attachments ?? [],
+    );
     // A resend wouldn't carry what is steered in.
     session.turnProgress.workedTurnIds.add(input.expectedTurnId);
     return yield* session.runtime

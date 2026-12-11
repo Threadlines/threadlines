@@ -31,6 +31,7 @@ import { PROJECT_BRIEF_CLEARED_NOTE, projectBriefHash } from "../projectBriefPre
 import {
   buildPermissionsApprovalResponse,
   buildTurnStartParams,
+  buildTurnSteerParams,
   classifyCodexStderrLine,
   codexRequestTimeoutError,
   enrichCollabAgentToolPayload,
@@ -231,6 +232,32 @@ function makeThreadOpenResponse(
 }
 
 describe("buildTurnStartParams", () => {
+  it("preserves native audio on starts and steers and sends Persistent as a Codex effort", () => {
+    const attachments = [{ type: "localAudio", path: "/tmp/clip.wav" }] as const;
+    const threadId = "provider-audio";
+    const start = Effect.runSync(
+      buildTurnStartParams({
+        threadId,
+        runtimeMode: "approval-required",
+        model: "gpt-6.3-astra",
+        effort: "persistent",
+        interactionMode: "default",
+        attachments,
+      }),
+    );
+    assert.deepStrictEqual(start.input, attachments);
+    assert.equal(start.effort, "persistent");
+    assert.equal(start.collaborationMode?.settings.reasoning_effort, "persistent");
+    const steer = Effect.runSync(
+      buildTurnSteerParams({
+        threadId,
+        expectedTurnId: TurnId.make("turn-audio"),
+        attachments,
+      }),
+    );
+    assert.deepStrictEqual(steer.input, attachments);
+  });
+
   it("keeps a side answer read-only with no approvals, whatever the thread's mode", () => {
     const params = Effect.runSync(
       buildTurnStartParams({
@@ -1892,6 +1919,25 @@ describe("Codex room tools", () => {
       const token = typeof tokenValue === "string" ? tokenValue : "";
       return { runtime, args: (spawned?.args ?? []).map(String), token };
     });
+
+  it("looks up audio on later catalog pages and follows the last turn's model for steers", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const { runtime } = yield* spawnRuntime({
+          threadId: ThreadId.make("audio-thread"),
+          serverPort: 0,
+          runtimeMode: "approval-required",
+        });
+        yield* runtime.start();
+        assert.equal(yield* runtime.supportsAudio(), false);
+        assert.equal(yield* runtime.supportsAudio("gpt-6.3-astra"), true);
+        assert.equal(yield* runtime.supportsAudio("custom-model"), false);
+        yield* runtime.sendTurn({ input: "Listen", model: "gpt-6.3-astra" });
+        assert.equal(yield* runtime.supportsAudio(), true);
+        yield* runtime.close;
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer), Effect.timeout("10 seconds")),
+    );
+  });
 
   it("a conversation it couldn't reopen starts fresh and says so, so the thread is given its history", async () => {
     await Effect.runPromise(

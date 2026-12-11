@@ -162,6 +162,8 @@ export const EffortMeter = memo(function EffortMeter(props: {
   options: ReadonlyArray<EffortMeterOption>;
   /** The chosen option's id; null when the agent picks for itself. */
   value: string | null;
+  /** Name to show when a choice outside the meter is active. */
+  unmeteredLabel?: string | undefined;
   onChange: (id: string) => void;
   /** Names the group for assistive tech, e.g. "Effort". */
   label: string;
@@ -236,7 +238,7 @@ export const EffortMeter = memo(function EffortMeter(props: {
   const previewing = hoverIndex >= 0 && hoverIndex !== selectedIndex;
   const shownName = previewing
     ? (options[hoverIndex]?.label ?? "")
-    : (options[selectedIndex]?.label ?? "Default");
+    : (options[selectedIndex]?.label ?? props.unmeteredLabel ?? "Default");
 
   return (
     <div className={cn("flex min-w-0 flex-1 items-center gap-2.5", props.className)}>
@@ -277,7 +279,7 @@ export const EffortMeter = memo(function EffortMeter(props: {
               key={option.id}
               type="button"
               role="radio"
-              aria-checked={index === selectedIndex}
+              aria-checked={!leaving && index === selectedIndex}
               aria-label={marksDefault(option) ? `${option.label}, default` : option.label}
               title={marksDefault(option) ? `${option.label} (default)` : undefined}
               tabIndex={leaving ? -1 : index === (selectedIndex < 0 ? 0 : selectedIndex) ? 0 : -1}

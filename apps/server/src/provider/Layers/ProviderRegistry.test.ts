@@ -938,7 +938,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, ServerSettingsService.layerTest(), T
                 {
                   id: "serviceTier",
                   label: "Speed",
-                  description: "1.5x speed. Increased usage.",
+                  description: "Use priority capacity when available.",
                   type: "select",
                   options: [
                     { id: "default", label: "Standard" },

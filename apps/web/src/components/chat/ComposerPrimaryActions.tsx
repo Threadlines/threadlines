@@ -618,8 +618,10 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
   );
 });
 
+// The transparent edge gives the 36px disk a 44px tap area on phones.
+// Keep its center aligned with Stop when the turn starts.
 const SEND_BUTTON_CLASS_NAME =
-  "flex h-9 w-9 enabled:cursor-pointer items-center justify-center rounded-full bg-primary text-primary-foreground transition-colors duration-150 hover:bg-primary-hover disabled:pointer-events-none disabled:opacity-30 sm:h-8 sm:w-8";
+  "flex h-9 w-9 enabled:cursor-pointer items-center justify-center rounded-full bg-primary text-primary-foreground transition-colors duration-150 hover:bg-primary-hover disabled:pointer-events-none disabled:opacity-30 sm:h-8 sm:w-8 phone:max-sm:-mx-1 phone:max-sm:size-11 phone:max-sm:border-4 phone:max-sm:border-transparent phone:max-sm:bg-clip-padding";
 
 function SendArrowIcon() {
   return (
