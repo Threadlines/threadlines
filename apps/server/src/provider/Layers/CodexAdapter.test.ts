@@ -444,6 +444,9 @@ class FakeCodexRuntime implements CodexSessionRuntimeShape {
   }
 
   getSession = Effect.promise(() => this.startImpl());
+  supportsAudio = vi.fn((model?: string) =>
+    Effect.succeed((model ?? this.options.model) === "gpt-6.3-astra"),
+  );
 
   sendTurn(input: CodexSessionRuntimeSendTurnInput) {
     return Effect.promise(() => this.sendTurnImpl(input));
@@ -1207,6 +1210,88 @@ sessionErrorLayer("CodexAdapterLive session errors", (it) => {
       assert.ok(note?.type === "text" && note.text.includes('"report.pdf"'));
       assert.ok(note?.type === "text" && note.text.includes(attachmentPath));
       assert.ok(note?.type === "text" && note.text.includes("PDF"));
+    }),
+  );
+
+  it.effect("sends supported audio on start and steer and keeps other files as path notes", () =>
+    Effect.gen(function* () {
+      const adapter = yield* CodexAdapter;
+      const { attachmentsDir } = yield* ServerConfig;
+      const threadId = asThreadId("sess-audio");
+      const modelSelection = createModelSelection(
+        ProviderInstanceId.make("codex"),
+        "gpt-6.3-astra",
+      );
+      yield* adapter.startSession({
+        provider: ProviderDriverKind.make("codex"),
+        threadId,
+        runtimeMode: "full-access",
+        modelSelection,
+      });
+      const runtime = sessionRuntimeFactory.lastRuntime;
+      assert.ok(runtime);
+      const attachments = (
+        [
+          ["voice.WAV", "audio/x-wav"],
+          ["music.mp3", "application/octet-stream"],
+          ["recording.m4a", "audio/mp4"],
+          ["sound.webm", "audio/webm"],
+          ["tone.ogg", "audio/ogg"],
+          ["movie.webm", "video/webm"],
+          ["archive.flac", "audio/flac"],
+        ] as const
+      ).map(([name, mimeType], index) => ({
+        type: "file" as const,
+        kind: "other" as const,
+        id: `sess-audio-12345678-1234-1234-1234-123456789ab${index}`,
+        name,
+        mimeType,
+        sizeBytes: 1,
+      }));
+      const paths = attachments.map((file) =>
+        path.join(attachmentsDir, attachmentRelativePath(file)),
+      );
+      fs.mkdirSync(attachmentsDir, { recursive: true });
+      for (const file of paths) {
+        fs.writeFileSync(file, Buffer.of(0));
+        yield* Effect.addFinalizer(() => Effect.sync(() => fs.rmSync(file, { force: true })));
+      }
+      const turn = yield* adapter.sendTurn({
+        threadId,
+        input: "Listen",
+        modelSelection,
+        attachments,
+      });
+      yield* adapter.steerTurn!({
+        threadId,
+        expectedTurnId: turn.turnId,
+        input: "Again",
+        attachments,
+      });
+      for (const call of [
+        runtime.sendTurnImpl.mock.calls[0],
+        runtime.steerTurnImpl.mock.calls[0],
+      ]) {
+        const items = call?.[0].attachments;
+        assert.deepStrictEqual(
+          items?.slice(0, 5),
+          paths.slice(0, 5).map((path) => ({ type: "localAudio", path })),
+        );
+        assert.deepStrictEqual(
+          items?.slice(5).map((item) => item.type),
+          ["text", "text"],
+        );
+      }
+      assert.deepStrictEqual(runtime.supportsAudio.mock.calls, [["gpt-6.3-astra"], [undefined]]);
+
+      yield* adapter.sendTurn({
+        threadId,
+        input: "Open the file",
+        attachments: attachments.slice(0, 1),
+        modelSelection: createModelSelection(ProviderInstanceId.make("codex"), "gpt-6.2-sol"),
+      });
+      const note = runtime.sendTurnImpl.mock.calls[1]?.[0].attachments?.[0];
+      assert.ok(note?.type === "text" && note.text.includes(paths[0]!));
     }),
   );
 

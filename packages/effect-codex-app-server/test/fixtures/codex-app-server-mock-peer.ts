@@ -77,6 +77,27 @@ const handleMethod = (message: Record<string, unknown>) => {
       });
       return;
     }
+    case "model/list": {
+      const second = (message.params as { cursor?: string }).cursor === "page-2";
+      const model = second ? "gpt-6.3-astra" : "gpt-5.6-sol";
+      respond(message.id as number | string, {
+        data: [
+          {
+            id: model,
+            model,
+            displayName: model,
+            description: "Test model",
+            isDefault: !second,
+            hidden: false,
+            inputModalities: second ? ["text", "image", "audio"] : ["text", "image"],
+            defaultReasoningEffort: "medium",
+            supportedReasoningEfforts: [],
+          },
+        ],
+        nextCursor: second ? null : "page-2",
+      });
+      return;
+    }
     case "thread/start": {
       respond(message.id as number | string, {
         approvalPolicy: "never",

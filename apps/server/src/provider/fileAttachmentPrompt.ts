@@ -46,9 +46,7 @@ function readingGuidance(attachment: ChatAttachment): string {
 
 /** An attachment a provider cannot take as input (or one too big to, see
  *  isLargeTextAttachment) reaches it as a staged local path plus this
- *  instruction note, and the agent reads the file with its own tools. Codex
- *  app-server input has only text and images, ACP providers vary, and no
- *  provider takes every file type natively. */
+ *  instruction note, and the agent reads the file with its own tools. */
 export function buildFileAttachmentNote(attachment: ChatAttachment, stagedPath: string): string {
   const header = `Attached ${attachment.type === "image" ? "picture" : "file"} "${attachment.name}" (${attachment.mimeType}, ${formatAttachmentSize(attachment.sizeBytes)}) is staged at: ${stagedPath}`;
   return `[${header}\n${readingGuidance(attachment)}]`;
