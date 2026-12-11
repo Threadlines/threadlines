@@ -86,7 +86,7 @@ import * as CodexErrors from "effect-codex-app-server/errors";
 import * as CodexRpc from "effect-codex-app-server/rpc";
 import * as EffectCodexSchema from "effect-codex-app-server/schema";
 
-import { buildCodexInitializeParams } from "./CodexProvider.ts";
+import { buildCodexInitializeParams, requestCodexModelCatalog } from "./CodexProvider.ts";
 import { mcpElicitationPrompt, mcpElicitationResponse } from "../mcpElicitation.ts";
 import { withoutCodexSqliteHome } from "../Drivers/CodexHomeLayout.ts";
 import { expandHomePath } from "../../pathExpansion.ts";
@@ -322,11 +322,11 @@ const SIDE_ANSWER_THREAD_CONFIG = {
   readonly sandbox: EffectCodexSchema.V2ThreadStartParams__SandboxMode;
 };
 
-/** Attachment input items appended after the prompt text. Codex app-server
- *  has no document input type, so non-image attachments arrive as extra
- *  text items referencing their staged local path. */
+/** Codex reads supported audio files from disk. Other files it cannot
+ *  accept directly arrive as text pointing to the staged path. */
 export type CodexTurnAttachmentInput =
   | { readonly type: "image"; readonly url: string }
+  | { readonly type: "localAudio"; readonly path: string }
   | { readonly type: "text"; readonly text: string };
 
 export interface CodexTurnSkillInput {
@@ -386,6 +386,7 @@ export interface CodexSessionRuntimeShape {
     overrides?: CodexSessionRuntimeStartOverrides,
   ) => Effect.Effect<ProviderSession, CodexSessionRuntimeError>;
   readonly getSession: Effect.Effect<ProviderSession>;
+  readonly supportsAudio: (model?: string) => Effect.Effect<boolean>;
   readonly sendTurn: (
     input: CodexSessionRuntimeSendTurnInput,
   ) => Effect.Effect<ProviderTurnStartResult, CodexSessionRuntimeError>;
@@ -3316,6 +3317,20 @@ const makeCodexSessionRuntimeIn = (
       hasExited: Effect.sync(() => childExited),
       start,
       getSession: Ref.get(sessionRef),
+      // Only consult the active process for audio attachments. Custom models
+      // in the picker can inherit another model's capabilities.
+      supportsAudio: (model) =>
+        Effect.gen(function* () {
+          const slug = normalizeCodexModelSlug(model ?? (yield* Ref.get(sessionRef)).model);
+          if (!slug) return false;
+          const catalog = yield* requestCodexModelCatalog(client);
+          return catalog.some(
+            (entry) => entry.model === slug && entry.inputModalities?.includes("audio"),
+          );
+        }).pipe(
+          Effect.timeout(Duration.seconds(3)),
+          Effect.orElseSucceed(() => false),
+        ),
       sendTurn: (input) =>
         Effect.gen(function* () {
           const providerThreadId = yield* readProviderThreadId;
