@@ -2662,6 +2662,7 @@ const make = Effect.gen(function* () {
     thread: OrchestrationThread,
     participantId: ThreadParticipantId | null,
     fromThread: ThreadMessageOrigin | undefined,
+    verifiedPeerTitle?: string,
   ) {
     const lines: string[] = [];
     if (fromThread !== undefined) {
@@ -2673,10 +2674,11 @@ const make = Effect.gen(function* () {
           ? remoteChildOf(thread.childRequests, fromThread.threadId)
           : undefined;
       const other =
-        fromThread.environmentId === undefined
+        verifiedPeerTitle === undefined && fromThread.environmentId === undefined
           ? yield* resolveThread(fromThread.threadId)
           : undefined;
       const otherTitle =
+        verifiedPeerTitle ??
         other?.title ??
         (remoteOrigin !== null && remoteOrigin.threadId === fromThread.threadId
           ? `${remoteOrigin.threadTitle}" on "${remoteOrigin.environmentLabel}`
@@ -3417,10 +3419,19 @@ const make = Effect.gen(function* () {
     // Child threads: who this message is from, and what this agent's threads
     // did since its last turn without waking it (notes are its alone).
     const origin = input.fromThread;
+    let verifiedPeerTitle: string | undefined;
     if (origin?.peer && origin.crossProject) {
       const scope = origin.crossProject;
       const [sender, recipient, senderProject, targetProject] = yield* Effect.all([
-        resolveThread(origin.threadId),
+        // Archiving the sender preserves an already approved wake. Its current project
+        // and title are sufficient; its message history is unnecessary.
+        projectionSnapshotQuery
+          .listThreadShells({
+            threadIds: [origin.threadId],
+            projectIds: [scope.senderProjectId],
+            includeArchived: true,
+          })
+          .pipe(Effect.map((rows) => rows[0])),
         resolveThread(thread.id),
         resolveProject(scope.senderProjectId),
         resolveProject(scope.targetProjectId),
@@ -3436,8 +3447,14 @@ const make = Effect.gen(function* () {
           detail: "The cross-project message can no longer run in this chat.",
         });
       }
+      verifiedPeerTitle = sender?.archivedAt === null ? sender.title : "another thread";
     }
-    const childContext = yield* childThreadContext(thread, input.participantId, origin);
+    const childContext = yield* childThreadContext(
+      thread,
+      input.participantId,
+      origin,
+      verifiedPeerTitle,
+    );
     // Session preparation can clear or retain an outside-work mark, or change ownership.
     const inboxThread =
       thread.peerMessages &&

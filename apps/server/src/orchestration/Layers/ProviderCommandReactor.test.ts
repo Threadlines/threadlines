@@ -1438,6 +1438,64 @@ describe("ProviderCommandReactor", () => {
     },
   );
 
+  it.each(["thread.archive", "thread.delete"] as const)(
+    "rechecks the sender of a previously approved cross-project wake after %s",
+    async (type) => {
+      const { harness, send, dispatch, source, target, createdAt } =
+        await createPeerMessagingHarness(false, true);
+      await dispatch({
+        type: "thread.turn.start",
+        commandId: CommandId.make("busy-target"),
+        threadId: target,
+        message: {
+          messageId: asMessageId("busy"),
+          role: "user",
+          text: "Start work",
+          attachments: [],
+        },
+        runtimeMode: "approval-required",
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        createdAt,
+      });
+      const readTarget = async () =>
+        (await harness.readModel()).threads.find((entry) => entry.id === target)!;
+      await waitFor(async () => (await readTarget()).session?.status === "running");
+      await send("approved before closing sender", "wake");
+      await dispatch({
+        type: "thread.peer-message.respond",
+        commandId: CommandId.make("approve-cross-project"),
+        threadId: source,
+        requestId: "approved before closing sender",
+        decision: "allowOnce",
+        confirmedTargetProjectId: asProjectId("project-1"),
+        createdAt,
+      });
+      await harness.drain();
+      const busy = await readTarget();
+      expect(busy.queuedFollowUps).toHaveLength(1);
+      expect(harness.sendTurn).toHaveBeenCalledTimes(1);
+      await dispatch({ type, commandId: CommandId.make("close-source"), threadId: source });
+      await dispatch({
+        type: "thread.session.set",
+        threadId: target,
+        commandId: CommandId.make("finish-target-work"),
+        session: { ...busy.session!, status: "ready", activeTurnId: null },
+        createdAt,
+      });
+      await waitFor(async () => (await readTarget()).queuedFollowUps?.length === 0);
+      await harness.drain();
+      if (type === "thread.archive") {
+        expect(harness.sendTurn).toHaveBeenCalledTimes(2);
+        expect(harness.sendTurn.mock.calls[1]?.[0]).toMatchObject({
+          threadId: target,
+          input: expect.stringContaining(`"another thread" in project "Build project" (${source})`),
+        });
+      } else {
+        expect(harness.sendTurn).toHaveBeenCalledTimes(1);
+      }
+    },
+  );
+
   it("delivers quiet mail only to its recipient's next accepted normal turn without room tools", async () => {
     const { harness, send, dispatch, source, target, createdAt } =
       await createPeerMessagingHarness(true);

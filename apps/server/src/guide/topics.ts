@@ -128,6 +128,8 @@ An agent can also request a message to an independent thread on this computer. F
 
 Approve in the sending chat from the host's desktop app or a phone paired directly with this host. Allow once sends this message. For a destination in another project, Always allow for this session covers only that destination chat. A different chat asks again. Within the sender's own project, the session grant covers eligible chats there. Both grants cover wake and quiet messages within the approved access. You can deny the request wherever the card appears. A wake message starts an idle recipient or queues for its next turn. A quiet message stays in the recipient's inbox for its next turn. Replies stay in the recipient's chat.
 
+Quiet notes stay in the recipient's Quiet messages list. If an inbox read is interrupted or you revert the turn that received a note, open that list or ask the recipient to read its inbox again.
+
 A project's lead chat is a thread set up to coordinate the project; see the lead chat topic.`,
   },
   {

@@ -281,7 +281,10 @@ function activeWorkspace(model: OrchestrationReadModel, projectId: ProjectId) {
 
 export function crossProjectWakeEligible(
   scope: NonNullable<PeerMessageProposal["crossProject"]>,
-  sender: Pick<OrchestrationThread, "projectId"> | undefined,
+  sender:
+    | (Pick<OrchestrationThread, "projectId" | "move" | "pendingMove"> &
+        Partial<Pick<OrchestrationThread, "deletedAt">>)
+    | undefined,
   target: OrchestrationThread | undefined,
   senderProject: WorkspaceIdentity | undefined,
   targetProject: WorkspaceIdentity | undefined,
@@ -290,6 +293,9 @@ export function crossProjectWakeEligible(
   return (
     scope.senderProjectId !== scope.targetProjectId &&
     sender?.projectId === scope.senderProjectId &&
+    sender.deletedAt == null &&
+    sender.move == null &&
+    sender.pendingMove == null &&
     target?.projectId === scope.targetProjectId &&
     matchesActiveWorkspace(senderProject, scope.senderProjectId) &&
     matchesActiveWorkspace(targetProject, scope.targetProjectId) &&
@@ -441,17 +447,40 @@ export function decidePeerMessageCommand(
     if (session.key !== command.expectedSessionKey) {
       return { refusal: "The sending session changed before its request was recorded." };
     }
+    // Admission depends only on the sender's recorded grants and the address it supplied.
+    const targetProjectId = command.targetProjectId ?? sender.projectId;
+    const external = targetProjectId !== sender.projectId;
+    const ceiling = senderCeiling(sender);
+    const grants = external
+      ? sender.peerMessages?.destinationGrants?.filter(
+          (grant) =>
+            grant.senderProjectId === sender.projectId &&
+            grant.targetProjectId === targetProjectId &&
+            grant.targetThreadId === command.targetThreadId,
+        )
+      : sender.peerMessages?.grants;
+    const allowed = grants?.some(
+      (grant) => grant.sessionKey === session.key && withinModeCeiling(ceiling, grant.ceiling),
+    );
+    const limitRefusal =
+      !allowed && (sender.peerMessages?.pending.length ?? 0) >= MAX_PENDING_PEER_MESSAGES
+        ? {
+            refusal: `${MAX_PENDING_PEER_MESSAGES} message requests are already waiting on this thread. Wait for a decision before asking again.`,
+          }
+        : undefined;
+    if (external && limitRefusal) return limitRefusal;
     const { refusal, target, crossProject } = eligibility(
       model,
       sender,
       command.targetThreadId,
       command.mode,
-      command.targetProjectId,
+      targetProjectId,
     );
     if (!target) return { refusal };
     if (!command.message.trim() || command.message.length > peerMessageCharLimit(command.mode)) {
       return { refusal: "Message is empty or too long." };
     }
+    if (limitRefusal) return limitRefusal;
     proposal = {
       requestId,
       senderThreadId: sender.id,
@@ -465,28 +494,10 @@ export function decidePeerMessageCommand(
       sessionKey: session.key,
       runtimeAgentId: command.runtimeAgentId,
       canRemember: true,
-      ceiling: senderCeiling(sender),
+      ceiling,
       createdAt,
     };
-    // A session approval covers only the access the sender had when the user gave it.
-    const grants = crossProject
-      ? sender.peerMessages?.destinationGrants?.filter(
-          (grant) =>
-            grant.senderProjectId === crossProject.senderProjectId &&
-            grant.targetProjectId === crossProject.targetProjectId &&
-            grant.targetThreadId === target.id,
-        )
-      : sender.peerMessages?.grants;
-    const allowed = grants?.some(
-      (grant) =>
-        grant.sessionKey === session.key && withinModeCeiling(proposal.ceiling, grant.ceiling),
-    );
     if (!allowed) {
-      if ((sender.peerMessages?.pending.length ?? 0) >= MAX_PENDING_PEER_MESSAGES) {
-        return {
-          refusal: `${MAX_PENDING_PEER_MESSAGES} message requests are already waiting on this thread. Wait for a decision before asking again.`,
-        };
-      }
       return [
         {
           ...baseFor(sender.id),

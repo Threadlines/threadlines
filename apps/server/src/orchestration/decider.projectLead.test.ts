@@ -11,6 +11,7 @@ import {
   type OrchestrationSession,
   EMPTY_AGENT_REQUEST_STATE,
   EMPTY_CHILD_REQUEST_STATE,
+  EnvironmentId,
   type OrchestrationCommand,
   type OrchestrationEvent,
   type OrchestrationReadModel,
@@ -22,6 +23,8 @@ import {
   type ProviderSession,
   ThreadParticipantId,
   ThreadId,
+  ThreadMoveId,
+  ThreadMoveRequestId,
   TurnId,
 } from "@threadlines/contracts";
 import { childStartRefusal, withinModeCeiling } from "@threadlines/shared/childThreads";
@@ -878,6 +881,35 @@ describe("approved messages between independent sessions", () => {
       );
     });
 
+    it("requires space for a new foreign approval before resolving its destination", async () => {
+      const asked = await run(start(), send({ mode: "quiet" }));
+      let current = (await run(asked.model, confirm("allowSession"))).model;
+      const pending = (requestId: string) => send({ targetThreadId: neighbor, requestId });
+      for (let i = 0; i < 5; i++) current = (await run(current, pending(`pending-${i}`))).model;
+      expect((await run(current, pending("pending-0"))).events).toEqual([]);
+      const full = await refusal(current, pending("next"));
+      expect(full).toContain("message requests are already waiting");
+      expect(
+        await refusal(change(current, neighbor, { archivedAt: now }), pending("next")),
+      ).toEqual(full);
+      // Approvals remain bound to the sender's original access, even with the queue full.
+      const wider = change(current, SOURCE, {
+        runtimeMode: "full-access",
+        session: { ...sourceSession, runtimeMode: "full-access" },
+      });
+      expect(await refusal(wider, send({ requestId: "wider" }))).toEqual(full);
+      const remembered = await run(current, send({ requestId: "approved", mode: "quiet" }));
+      expect(remembered.events[0]?.type).toBe("thread.peer-message-received");
+      expect(threadIn(remembered.model, SOURCE).peerMessages?.pending).toHaveLength(5);
+      expect(
+        await refusal(change(current, OTHER, { archivedAt: now }), send({ requestId: "approved" })),
+      ).toContain("No eligible destination");
+      // The established local behavior still reports an ineligible local destination first.
+      expect(await refusal(current, request({ requestId: "local" }))).toContain(
+        "No eligible destination in this project",
+      );
+    });
+
     it("keeps a destination approval at the narrower access in effect when the user clicked", async () => {
       const current = change(start(), OTHER, { interactionMode: "plan" });
       const pending = (await run(current, send())).model;
@@ -1008,8 +1040,30 @@ describe("approved messages between independent sessions", () => {
           project.id === destination ? { ...project, deletedAt: now } : project,
         ),
       };
+      const remote = { environmentId: EnvironmentId.make("remote"), label: "Other computer" };
+      const move = {
+        transferId: ThreadMoveId.make("transfer"),
+        agent: model,
+        target: remote,
+        phase: "importing" as const,
+        cancelRequested: false,
+        startedAt: now,
+        movedAway: { threadId: ThreadId.make("transferred-sender"), movedAt: now },
+      };
       for (const invalid of [
         deleted,
+        change(allowed, SOURCE, { deletedAt: now }),
+        change(allowed, SOURCE, { archivedAt: now, move }),
+        change(allowed, SOURCE, {
+          pendingMove: {
+            requestId: ThreadMoveRequestId.make("request"),
+            target: remote,
+            requestedAt: now,
+            mode: "when-done",
+            stage: "waiting",
+            requestedBy: { kind: "user" },
+          },
+        }),
         change(allowed, SOURCE, { projectId: destination }),
         change(allowed, OTHER, { projectId }),
         change(allowed, OTHER, { archivedAt: now }),
@@ -1020,7 +1074,9 @@ describe("approved messages between independent sessions", () => {
         );
         const sender = threadIn(result.model, SOURCE);
         const outcomes = sender.peerMessages?.feedback?.map((note) => note.outcome) ?? [];
-        expect(outcomes).toEqual(sender.projectId === projectId ? ["cancelled"] : []);
+        expect(outcomes).toEqual(
+          sender.projectId === projectId && sender.deletedAt === null ? ["cancelled"] : [],
+        );
       }
       const cancelled = (
         await run(allowed, {
