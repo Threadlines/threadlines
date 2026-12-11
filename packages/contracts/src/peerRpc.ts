@@ -287,6 +287,8 @@ export const PeerDescriptor = Schema.Struct({
    * ever sent to it.
    */
   moveLinkLineage: Schema.optional(Schema.Boolean),
+  /** Keeps the authorship of past peer wakes and prevents replaying them after a move. */
+  movePeerMessageHistory: Schema.optional(Schema.Boolean),
   /**
    * Holds a parent's access limit on work sent to a thread it started here
    * (PeerSendInput's `ceiling`, docs/design/agent-autonomy-no-limits.md,

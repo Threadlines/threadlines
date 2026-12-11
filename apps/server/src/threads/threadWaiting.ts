@@ -34,6 +34,7 @@ export type ThreadApprovalAsk =
   | "settings"
   | "secret"
   | "start-threads"
+  | "peer-message"
   | "other";
 
 export interface ThreadWaitingQuestion {
@@ -273,6 +274,15 @@ export function threadWaitingItems(
       summary: `Wants a key: ${request.name}`,
       asks: "secret",
       detail: clip(request.reason, WAITING_DETAIL_CHAR_LIMIT),
+    });
+  }
+  for (const proposal of thread.peerMessages?.pending ?? []) {
+    items.push({
+      kind: "approval",
+      requestId: proposal.requestId,
+      askedAt: proposal.createdAt,
+      summary: "Wants to send a message to another thread",
+      asks: "peer-message",
     });
   }
   const batches = new Map<string, { askedAt: string; starts: number; sends: number }>();

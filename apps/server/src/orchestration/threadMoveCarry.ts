@@ -88,6 +88,7 @@ export interface ThreadMoveCarry {
      * back to that computer, as its child there (Part 3f, (h)).
      */
     readonly linkLineage: boolean;
+    readonly peerMessageHistory: boolean;
   };
 }
 
@@ -99,6 +100,7 @@ export const ALL_MOVE_TAKES: ThreadMoveTakes = {
   outsideWork: true,
   families: true,
   linkLineage: true,
+  peerMessageHistory: true,
 };
 
 /**
@@ -275,6 +277,7 @@ export function threadMoveCarry(
     needs: {
       families: family,
       linkLineage: (thread.remoteOrigin ?? null) !== null,
+      peerMessageHistory: thread.messages.some((message) => message.fromThread?.peer === true),
       threadState:
         (goal !== null && goal.status !== "complete") ||
         checkBacks.length > 0 ||
@@ -305,6 +308,9 @@ export function carryNotTaken(
   }
   if (carry.needs.outsideWork && takes?.outsideWork !== true) {
     return "an outside assistant's work limits its agent here";
+  }
+  if (carry.needs.peerMessageHistory && takes?.peerMessageHistory !== true) {
+    return "its history includes a message from another thread's agent";
   }
   if (!carry.needs.threadState || takes?.threadState === true) return null;
   if (carry.goal !== null && carry.goal.status !== "complete") return "it has a goal";

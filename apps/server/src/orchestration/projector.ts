@@ -1097,6 +1097,7 @@ export function projectEvent(
         "payload",
       ).pipe(
         Effect.map((payload) => {
+          if (payload.peerFeedback) return updatePeerMessages(nextBase, { ...event, payload });
           const next = updateChildRequests(nextBase, payload.threadId, (state) =>
             childRequestStateOn.leadPass(state, payload),
           );

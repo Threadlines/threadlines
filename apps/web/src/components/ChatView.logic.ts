@@ -1,3 +1,4 @@
+import { peerDestinationPreview } from "@threadlines/shared/peerDestination";
 import {
   type EnvironmentId,
   type MessageId,
@@ -1909,7 +1910,7 @@ export function deriveComposerSendState(options: {
     // a complete message by itself -- the annotation says where, the note says
     // what -- and demanding words on top of it makes people type "see above".
     hasSendableContent:
-      trimmedPrompt.length > 0 ||
+      peerDestinationPreview(trimmedPrompt, "").trim().length > 0 ||
       options.attachmentCount > 0 ||
       sendableTerminalContexts.length > 0 ||
       sendableTranscriptHighlightContexts.length > 0 ||

@@ -279,7 +279,12 @@ describe("OpenCodeAdapter", () => {
         });
         yield* send("session.execution.started", { sessionID: ROOT });
         yield* send("session.inbox.delivered", { sessionID: ROOT, inboxID: "msg_tl_peer" });
-        const input = { threadId: "destination", message: "Build passed.", mode: "quiet" as const };
+        const input = {
+          threadId: "destination",
+          targetProjectId: "destination-project",
+          message: "Build passed.",
+          mode: "quiet" as const,
+        };
         const confirmed: string[] = [];
         const receipt = stageOpenCodePeerSend(scope, input, (turnId) =>
           Effect.sync(() => {
@@ -312,6 +317,7 @@ describe("OpenCodeAdapter", () => {
         yield* call("child-session", tool, input, "ses_child");
         yield* call("wrong-server", "threadlines_r_deadbeef_thread_peer_send", input);
         yield* call("wrong-args", tool, { ...input, message: "Different text." });
+        yield* call("wrong-project", tool, { ...input, targetProjectId: "different-project" });
         expect(confirmed).toEqual([]);
         yield* send("session.tool.input.started", {
           sessionID: ROOT,

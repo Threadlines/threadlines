@@ -308,6 +308,16 @@ describe("deriveLockedProvider", () => {
 });
 
 describe("deriveComposerSendState", () => {
+  it("waits for instructions when only a chat destination is in the draft", () => {
+    const prompt = "@thread_peer_send(targetProjectId=workspace,threadId=other) ";
+    const state = { prompt, attachmentCount: 0, terminalContexts: [] };
+    expect(deriveComposerSendState(state).hasSendableContent).toBe(false);
+    expect(
+      deriveComposerSendState({ ...state, prompt: "Send the result to " + prompt })
+        .hasSendableContent,
+    ).toBe(true);
+  });
+
   it("treats expired terminal pills as non-sendable content", () => {
     const state = deriveComposerSendState({
       prompt: "\uFFFC",

@@ -243,6 +243,7 @@ import {
   buildInlineTerminalContextText,
   splitUserMessageText,
 } from "./userMessageTerminalContexts";
+import { renderPeerDestinations } from "./PeerDestination";
 import { SkillInlineText } from "./SkillInlineText";
 import {
   finiteScrollMetric,
@@ -3644,7 +3645,10 @@ function ThreadMessageTimelineRow({
   const source = useThreadMessageSource(ctx.activeThreadEnvironmentId, ctx.activeThreadId, origin);
   const computerLabel = useComputerLabel();
   const isReport = origin.kind === "report";
-  const author = source.title ?? capitalize(unnamedThreadOrigin(origin));
+  const threadTitle = source.title ?? capitalize(unnamedThreadOrigin(origin));
+  const author = origin.crossProject
+    ? `${origin.crossProject.senderProjectTitle} / ${threadTitle}`
+    : threadTitle;
   const computer = source.computer
     ? computerLabel(source.computer.environmentId, source.computer.lastKnown)
     : "";
@@ -6403,6 +6407,14 @@ function MessageFoldButton(props: { expanded: boolean; onToggle: () => void }) {
   );
 }
 
+function UserMessageText(props: React.ComponentProps<typeof SkillInlineText>) {
+  if (!props.text.includes("@thread_peer_send(")) return <SkillInlineText {...props} />;
+  const { activeThreadEnvironmentId } = use(TimelineRowCtx);
+  return renderPeerDestinations(props.text, activeThreadEnvironmentId, (text, key) => (
+    <SkillInlineText key={key} {...props} text={text} />
+  ));
+}
+
 const UserMessageBody = memo(function UserMessageBody(props: {
   text: string;
   terminalContexts: ParsedTerminalContextEntry[];
@@ -6439,7 +6451,7 @@ const UserMessageBody = memo(function UserMessageBody(props: {
       piece.kind === "text"
         ? [
             <span key={`user-message-text:${piece.start}`}>
-              <SkillInlineText
+              <UserMessageText
                 text={piece.text}
                 skills={props.skills}
                 searchHighlightQuery={props.searchHighlightQuery}
@@ -6480,7 +6492,7 @@ const UserMessageBody = memo(function UserMessageBody(props: {
       {transcriptHighlightNodes}
       {props.text.length > 0 ? (
         <div className={textClassName}>
-          <SkillInlineText
+          <UserMessageText
             text={props.text}
             skills={props.skills}
             searchHighlightQuery={props.searchHighlightQuery}

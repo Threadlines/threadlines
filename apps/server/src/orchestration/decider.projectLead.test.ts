@@ -1,6 +1,7 @@
 import {
   ChildRequestBatchId,
   ChildRequestId,
+  CheckpointRef,
   CommandId,
   DEFAULT_PROVIDER_INTERACTION_MODE,
   LEAD_PASS_NOT_RUN_ACTIVITY_KIND,
@@ -10,16 +11,23 @@ import {
   type OrchestrationSession,
   EMPTY_AGENT_REQUEST_STATE,
   EMPTY_CHILD_REQUEST_STATE,
+  EnvironmentId,
   type OrchestrationCommand,
   type OrchestrationEvent,
   type OrchestrationReadModel,
   type OrchestrationThread,
+  OutsideAgentConnectionId,
   ProjectId,
+  ProviderDriverKind,
   ProviderInstanceId,
+  type ProviderSession,
+  ThreadParticipantId,
   ThreadId,
+  ThreadMoveId,
+  ThreadMoveRequestId,
   TurnId,
 } from "@threadlines/contracts";
-import { childStartRefusal } from "@threadlines/shared/childThreads";
+import { childStartRefusal, withinModeCeiling } from "@threadlines/shared/childThreads";
 import { LEAD_MOVE_REFUSAL } from "@threadlines/shared/projectLead";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -28,7 +36,12 @@ import { describe, expect, it } from "vite-plus/test";
 import { isProjectLeadThread } from "./commandInvariants.ts";
 import { decideOrchestrationCommand } from "./decider.ts";
 import { projectEvent } from "./projector.ts";
-import { peerSenderSession } from "./peerMessageDecisions.ts";
+import {
+  peerFeedbackForTurn,
+  peerMessageStanding,
+  peerSenderSession,
+  quietPeerMessageAddressMatches,
+} from "./peerMessageDecisions.ts";
 import { threadMoveRefusals } from "./threadMoveDecisions.ts";
 
 const now = "2026-11-16T10:00:00.000Z";
@@ -733,6 +746,353 @@ describe("approved messages between independent sessions", () => {
     };
   }
 
+  describe("messages to another workspace project", () => {
+    const destination = ProjectId.make("destination-project");
+    const third = ProjectId.make("third-project");
+    const neighbor = ThreadId.make("neighbor");
+    const sourceProject = initial().projects[0]!;
+    const start = (): OrchestrationReadModel => {
+      const local = change(initial(), OTHER, { projectId: destination });
+      return {
+        ...local,
+        projects: [
+          ...local.projects,
+          { ...sourceProject, id: destination, title: "Elsewhere" },
+          { ...sourceProject, id: third, title: "Elsewhere" },
+        ],
+        threads: [...local.threads, thread(neighbor, { projectId: destination })],
+      };
+    };
+    const send = (overrides: Parameters<typeof request>[0] = {}) =>
+      request({ targetProjectId: destination, ...overrides });
+    const confirm = (decision: "allowOnce" | "allowSession") => ({
+      ...respond(decision),
+      confirmedTargetProjectId: destination,
+    });
+    const scope = {
+      senderProjectId: projectId,
+      senderProjectTitle: sourceProject.title,
+      targetProjectId: destination,
+      targetProjectTitle: "Elsewhere",
+    };
+
+    it("requires an explicit destination and gives one refusal for unavailable foreign targets", async () => {
+      const current = start();
+      expect(await refusal(current, request())).toContain(
+        "No eligible destination in this project",
+      );
+      const missing = await refusal(current, send({ targetThreadId: ThreadId.make("missing") }));
+      expect(missing).toContain("No eligible destination");
+      for (const inaccessible of [
+        change(current, OTHER, { projectId: third }),
+        change(current, OTHER, { archivedAt: now }),
+        change(current, OTHER, { runtimeMode: "full-access" }),
+        { ...current, projects: current.projects.filter((project) => project.id !== destination) },
+        {
+          ...current,
+          projects: current.projects.map((project) =>
+            project.id === destination ? { ...project, kind: "general-chat" as const } : project,
+          ),
+        },
+      ]) {
+        expect(await refusal(inaccessible, send())).toEqual(missing);
+      }
+      const asked = (await run(current, send())).model;
+      expect(threadIn(asked, SOURCE).peerMessages?.pending[0]?.crossProject).toEqual(scope);
+      expect(await refusal(asked, request())).toContain("different message");
+    });
+
+    it("allows one wake with the displayed project confirmed, and denies even from older cards", async () => {
+      const asked = (await run(start(), send())).model;
+      expect(await refusal(asked, respond("allowOnce"))).toContain(
+        "confirm the destination project",
+      );
+      expect(
+        await refusal(asked, { ...respond("allowSession"), confirmedTargetProjectId: third }),
+      ).toContain("confirm the destination project");
+      const denied = (await run(asked, respond("deny"))).model;
+      expect(threadIn(denied, SOURCE).peerMessages?.destinationGrants).toBeUndefined();
+      expect(threadIn(denied, OTHER).queuedFollowUps ?? []).toEqual([]);
+      const allowed = (await run(asked, confirm("allowOnce"))).model;
+      const queued = threadIn(allowed, OTHER).queuedFollowUps![0]!;
+      expect(queued.fromThread?.crossProject).toEqual(scope);
+      const consumed = await run(allowed, sendQueued(queued.messageId));
+      expect(consumed.events.some((event) => event.type === "thread.turn-start-requested")).toBe(
+        true,
+      );
+      const again = await run(allowed, send({ requestId: "again" }));
+      expect(again.events.map((event) => event.type)).toEqual(["thread.peer-message-proposed"]);
+    });
+
+    it("binds remembered delivery to the session, source project, target project, chat and access", async () => {
+      const asked = (await run(start(), send({ mode: "quiet" }))).model;
+      const allowed = (await run(asked, confirm("allowSession"))).model;
+      const state = threadIn(allowed, SOURCE).peerMessages!;
+      expect(state.grants).toBeUndefined();
+      expect(state.receipts[0]).toMatchObject({
+        decision: "allowOnce",
+        destinationGrantCeiling: state.receipts[0]!.proposal.ceiling,
+      });
+      expect(state.receipts[0]).not.toHaveProperty("approvedCeiling");
+      const note = threadIn(allowed, OTHER).peerMessages!.inbox[0]!;
+      expect(note.crossProject).toEqual(scope);
+      expect(quietPeerMessageAddressMatches(note, threadIn(allowed, OTHER))).toBe(true);
+      expect(quietPeerMessageAddressMatches(note, { id: OTHER, projectId: third })).toBe(false);
+      expect(quietPeerMessageAddressMatches(note, { id: neighbor, projectId: destination })).toBe(
+        false,
+      );
+      const again = send({ requestId: "again", mode: "quiet" });
+      expect((await run(allowed, again)).events[0]?.type).toBe("thread.peer-message-received");
+      const replaced = change(allowed, SOURCE, {
+        session: { ...sourceSession, providerThreadId: "fresh" },
+      });
+      const freshKey = peerSenderSession(threadIn(replaced, SOURCE), again.runtimeAgentId).key;
+      for (const [current, command] of [
+        [allowed, { ...again, targetThreadId: neighbor }],
+        [change(allowed, OTHER, { projectId: third }), { ...again, targetProjectId: third }],
+        [change(allowed, SOURCE, { projectId: third }), again],
+        [
+          change(allowed, SOURCE, {
+            runtimeMode: "full-access",
+            session: { ...sourceSession, runtimeMode: "full-access" },
+          }),
+          again,
+        ],
+        [replaced, { ...again, expectedSessionKey: freshKey }],
+      ] as const) {
+        expect((await run(current, command)).events.map((event) => event.type)).toEqual([
+          "thread.peer-message-proposed",
+        ]);
+      }
+      const local = change(allowed, neighbor, { projectId });
+      expect(
+        (await run(local, request({ requestId: "local", targetThreadId: neighbor }))).events[0]
+          ?.type,
+      ).toBe("thread.peer-message-proposed");
+    });
+
+    it("excludes existing same-project session approvals from cross-project delivery", async () => {
+      const local = change(start(), neighbor, { projectId });
+      const asked = (await run(local, request({ targetThreadId: neighbor }))).model;
+      const allowed = (await run(asked, respond("allowSession"))).model;
+      expect(threadIn(allowed, SOURCE).peerMessages?.grants).toHaveLength(1);
+      expect((await run(allowed, send({ requestId: "external" }))).events[0]?.type).toBe(
+        "thread.peer-message-proposed",
+      );
+    });
+
+    it("requires space for a new foreign approval before resolving its destination", async () => {
+      const asked = await run(start(), send({ mode: "quiet" }));
+      let current = (await run(asked.model, confirm("allowSession"))).model;
+      const pending = (requestId: string) => send({ targetThreadId: neighbor, requestId });
+      for (let i = 0; i < 5; i++) current = (await run(current, pending(`pending-${i}`))).model;
+      expect((await run(current, pending("pending-0"))).events).toEqual([]);
+      const full = await refusal(current, pending("next"));
+      expect(full).toContain("message requests are already waiting");
+      expect(
+        await refusal(change(current, neighbor, { archivedAt: now }), pending("next")),
+      ).toEqual(full);
+      // Approvals remain bound to the sender's original access, even with the queue full.
+      const wider = change(current, SOURCE, {
+        runtimeMode: "full-access",
+        session: { ...sourceSession, runtimeMode: "full-access" },
+      });
+      expect(await refusal(wider, send({ requestId: "wider" }))).toEqual(full);
+      const remembered = await run(current, send({ requestId: "approved", mode: "quiet" }));
+      expect(remembered.events[0]?.type).toBe("thread.peer-message-received");
+      expect(threadIn(remembered.model, SOURCE).peerMessages?.pending).toHaveLength(5);
+      expect(
+        await refusal(change(current, OTHER, { archivedAt: now }), send({ requestId: "approved" })),
+      ).toContain("No eligible destination");
+      // The established local behavior still reports an ineligible local destination first.
+      expect(await refusal(current, request({ requestId: "local" }))).toContain(
+        "No eligible destination in this project",
+      );
+    });
+
+    it("keeps a destination approval at the narrower access in effect when the user clicked", async () => {
+      const current = change(start(), OTHER, { interactionMode: "plan" });
+      const pending = (await run(current, send())).model;
+      const narrowed = change(pending, SOURCE, { interactionMode: "plan" });
+      const granted = (await run(narrowed, confirm("allowSession"))).model;
+      const receipt = threadIn(granted, SOURCE).peerMessages!.receipts[0]!;
+      expect(receipt.destinationGrantCeiling).toMatchObject({ interactionMode: "plan" });
+      expect(receipt.proposal.ceiling).toEqual(receipt.destinationGrantCeiling);
+      const wider = change(granted, SOURCE, { interactionMode: "default" });
+      const again = await run(wider, send({ requestId: "after-plan" }));
+      expect(again.events.map((event) => event.type)).toEqual(["thread.peer-message-proposed"]);
+    });
+
+    it.each(["thread.archive", "thread.delete", "project.delete"] as const)(
+      "expires only the pending external requests affected by %s",
+      async (type) => {
+        const otherProject = change(start(), neighbor, { projectId: third });
+        const first = await run(otherProject, send());
+        const both = await run(
+          first.model,
+          send({ requestId: "unaffected", targetThreadId: neighbor, targetProjectId: third }),
+        );
+        const commandId = CommandId.make("remove");
+        const removed = await run(
+          both.model,
+          type === "project.delete"
+            ? { type, commandId, projectId: destination, force: true }
+            : { type, commandId, threadId: OTHER },
+        );
+        const source = threadIn(removed.model, SOURCE);
+        expect(source.peerMessages?.pending.map((proposal) => proposal.requestId)).toEqual([
+          "unaffected",
+        ]);
+        expect(source.peerMessages?.receipts).toMatchObject([
+          {
+            proposal: { requestId: send().requestId, targetThreadId: OTHER },
+            decision: "deny",
+            expired: true,
+          },
+        ]);
+        expect(await refusal(removed.model, confirm("allowOnce"))).toContain("already decided");
+        const other = await run(removed.model, {
+          ...respond("allowOnce", "unaffected"),
+          confirmedTargetProjectId: third,
+        });
+        expect(threadIn(other.model, neighbor).queuedFollowUps).toHaveLength(1);
+      },
+    );
+
+    it.each(["thread.turn.retry", "thread.turn.resend"] as const)(
+      "preserves %s of accepted local and cross-project messages after a recoverable provider error",
+      async (type) => {
+        for (const external of [false, true]) {
+          const asked = await run(external ? start() : initial(), external ? send() : request());
+          const allowed = await run(
+            asked.model,
+            external ? confirm("allowOnce") : respond("allowOnce"),
+          );
+          const messageId = threadIn(allowed.model, OTHER).queuedFollowUps![0]!.messageId;
+          const started = await run(allowed.model, sendQueued(messageId));
+          const failed = change(started.model, OTHER, {
+            session: session(OTHER, {
+              status: "error",
+              activeTurnId: null,
+              lastError: "Temporary provider error",
+            }),
+            latestTurn: {
+              turnId: TURN,
+              state: "error",
+              requestedAt: now,
+              startedAt: now,
+              completedAt: now,
+              assistantMessageId: null,
+            },
+          });
+          const command = {
+            type,
+            commandId: CommandId.make("try-again"),
+            threadId: OTHER,
+            messageId,
+            createdAt: now,
+          };
+          const retried = await run(failed, command);
+          expect(retried.events).toContainEqual(
+            expect.objectContaining({
+              type: "thread.turn-start-requested",
+              payload: expect.objectContaining({
+                messageId,
+                fromThread: expect.objectContaining({ threadId: SOURCE, peer: true }),
+              }),
+            }),
+          );
+          if (external) {
+            const held = change(failed, OTHER, {
+              agentRequests: { ...threadIn(failed, OTHER).agentRequests, hold: true },
+            });
+            expect(await refusal(held, command)).toContain("cannot run again");
+            const outside = change(failed, OTHER, {
+              outsideOrigin: {
+                connectionId: OutsideAgentConnectionId.make("external"),
+                name: "External",
+              },
+            });
+            expect(await refusal(outside, command)).toContain("cannot run again");
+            expect(await refusal(change(failed, OTHER, { projectId }), command)).toContain(
+              "cannot run again",
+            );
+            expect(
+              await refusal(change(failed, OTHER, { runtimeMode: "full-access" }), command),
+            ).toContain("access");
+          }
+        }
+      },
+    );
+
+    it("rechecks project membership on approval and at queue drain, preserving scoped failure feedback", async () => {
+      const asked = (await run(start(), send())).model;
+      const movedSender = change(asked, SOURCE, { projectId: destination });
+      const movedRecipient = change(asked, OTHER, { projectId });
+      for (const current of [movedSender, movedRecipient]) {
+        expect(await refusal(current, confirm("allowOnce"))).toContain("No eligible destination");
+      }
+      const allowed = (await run(asked, confirm("allowOnce"))).model;
+      const queued = threadIn(allowed, OTHER).queuedFollowUps![0]!;
+      const deleted = {
+        ...allowed,
+        projects: allowed.projects.map((project) =>
+          project.id === destination ? { ...project, deletedAt: now } : project,
+        ),
+      };
+      const remote = { environmentId: EnvironmentId.make("remote"), label: "Other computer" };
+      const move = {
+        transferId: ThreadMoveId.make("transfer"),
+        agent: model,
+        target: remote,
+        phase: "importing" as const,
+        cancelRequested: false,
+        startedAt: now,
+        movedAway: { threadId: ThreadId.make("transferred-sender"), movedAt: now },
+      };
+      for (const invalid of [
+        deleted,
+        change(allowed, SOURCE, { deletedAt: now }),
+        change(allowed, SOURCE, { archivedAt: now, move }),
+        change(allowed, SOURCE, {
+          pendingMove: {
+            requestId: ThreadMoveRequestId.make("request"),
+            target: remote,
+            requestedAt: now,
+            mode: "when-done",
+            stage: "waiting",
+            requestedBy: { kind: "user" },
+          },
+        }),
+        change(allowed, SOURCE, { projectId: destination }),
+        change(allowed, OTHER, { projectId }),
+        change(allowed, OTHER, { archivedAt: now }),
+      ]) {
+        const result = await run(invalid, sendQueued(queued.messageId));
+        expect(result.events.some((event) => event.type === "thread.turn-start-requested")).toBe(
+          false,
+        );
+        const sender = threadIn(result.model, SOURCE);
+        const outcomes = sender.peerMessages?.feedback?.map((note) => note.outcome) ?? [];
+        expect(outcomes).toEqual(
+          sender.projectId === projectId && sender.deletedAt === null ? ["cancelled"] : [],
+        );
+      }
+      const cancelled = (
+        await run(allowed, {
+          type: "thread.follow-up.unqueue",
+          commandId: CommandId.make("cancel"),
+          threadId: OTHER,
+          messageId: queued.messageId,
+          createdAt: now,
+        })
+      ).model;
+      expect(threadIn(cancelled, SOURCE).peerMessages?.feedback).toMatchObject([
+        { outcome: "cancelled", targetThreadId: OTHER },
+      ]);
+    });
+  });
+
   it("holds the exact message for a decision and makes duplicate requests and clicks idempotent", async () => {
     const pending = await run(initial(), request());
     expect(pending.events.map((e) => e.type)).toEqual(["thread.peer-message-proposed"]);
@@ -811,6 +1171,215 @@ describe("approved messages between independent sessions", () => {
     const ran = await run(stopped, sendQueued(queuedId));
     expect(ran.events.some((e) => e.type === "thread.turn-start-requested")).toBe(true);
   });
+
+  it("remembers the access at the click when a pending sender switches to Plan", async () => {
+    const start = change(initial(), OTHER, { interactionMode: "plan" });
+    const pending = (await run(start, request())).model;
+    const lower = change(pending, SOURCE, { interactionMode: "plan" });
+    const approved = (await run(lower, respond("allowSession"))).model;
+    const later = request({ requestId: "later" });
+    expect((await run(approved, later)).events.at(-1)?.type).toBe("thread.peer-message-resolved");
+    const wider = change(approved, SOURCE, { interactionMode: "default" });
+    const receipt = threadIn(approved, SOURCE).peerMessages!.receipts[0]!;
+    expect(receipt.proposal.ceiling).toEqual(receipt.approvedCeiling);
+    // The old server consults only this field when the application is downgraded.
+    expect(withinModeCeiling(threadIn(wider, SOURCE), receipt.proposal.ceiling)).toBe(false);
+    expect((await run(wider, later)).events.map((e) => e.type)).toEqual([
+      "thread.peer-message-proposed",
+    ]);
+  });
+
+  it("asks again for a legacy session receipt that cannot prove the click-time access", async () => {
+    const asked = (await run(initial(), request())).model;
+    const proposal = threadIn(asked, SOURCE).peerMessages!.pending[0]!;
+    const legacy = change(asked, SOURCE, {
+      peerMessages: {
+        pending: [],
+        inbox: [],
+        receipts: [{ proposal, decision: "allowSession", createdAt: now }],
+      },
+    });
+    expect((await run(legacy, request({ requestId: "fresh" }))).events.map((e) => e.type)).toEqual([
+      "thread.peer-message-proposed",
+    ]);
+  });
+
+  it("keeps settled decisions for retries throughout one sending turn", async () => {
+    const first = request();
+    let current = (await run((await run(initial(), first)).model, respond("deny"))).model;
+    const second = request({ requestId: "once" });
+    current = (await run((await run(current, second)).model, respond("allowOnce", "once"))).model;
+    for (let index = 0; index < 12; index++) {
+      const requestId = `more-${index}`;
+      current = (
+        await run((await run(current, request({ requestId }))).model, respond("deny", requestId))
+      ).model;
+    }
+    expect(peerMessageStanding(threadIn(current, SOURCE), first.requestId)).toBe("denied");
+    expect(peerMessageStanding(threadIn(current, SOURCE), second.requestId)).toBe("delivered");
+    expect((await run(current, first)).events).toEqual([]);
+    expect((await run(current, second)).events).toEqual([]);
+    expect(threadIn(current, OTHER).queuedFollowUps).toHaveLength(1);
+  });
+
+  it("limits unanswered cards while still accepting a retry or an answer", async () => {
+    let current = initial();
+    for (let index = 0; index < 5; index++) {
+      current = (await run(current, request({ requestId: `pending-${index}` }))).model;
+    }
+    expect((await run(current, request({ requestId: "pending-0" }))).events).toEqual([]);
+    expect(await refusal(current, request({ requestId: "one-more" }))).toContain("waiting");
+    const answered = (await run(current, respond("deny", "pending-0"))).model;
+    expect((await run(answered, request({ requestId: "one-more" }))).events[0]?.type).toBe(
+      "thread.peer-message-proposed",
+    );
+  });
+
+  it("keeps feedback out of another participant, runtime or conversation in the same account", async () => {
+    const denied = (await run((await run(initial(), request())).model, respond("deny"))).model;
+    const source = threadIn(denied, SOURCE);
+    const runtime: ProviderSession = {
+      threadId: SOURCE,
+      provider: ProviderDriverKind.make("claudeAgent"),
+      providerInstanceId: model.instanceId,
+      providerThreadId: "native-one",
+      status: "ready",
+      runtimeMode: source.runtimeMode,
+      createdAt: now,
+      updatedAt: now,
+    };
+    expect(peerFeedbackForTurn(source, null, runtime, undefined)).toMatchObject([
+      { outcome: "denied" },
+    ]);
+    expect(
+      peerFeedbackForTurn(source, ThreadParticipantId.make("other"), runtime, undefined),
+    ).toEqual([]);
+    expect(
+      peerFeedbackForTurn(
+        source,
+        null,
+        { ...runtime, providerThreadId: "replacement" },
+        "host-runtime",
+      ),
+    ).toEqual([]);
+    const { providerThreadId: _native, ...noNative } = runtime;
+    expect(peerFeedbackForTurn(source, null, noNative, undefined)).toEqual([]);
+    expect(
+      peerFeedbackForTurn(source, null, { ...noNative, roomTools: true }, "replacement"),
+    ).toEqual([]);
+    expect(
+      peerFeedbackForTurn(source, null, { ...noNative, roomTools: true }, "host-runtime"),
+    ).toHaveLength(1);
+  });
+
+  it.each(["direct", "cascade"] as const)(
+    "reports each queued peer wake when its destination is deleted (%s)",
+    async (mode) => {
+      let allowed = (await run((await run(initial(), request())).model, respond("allowSession")))
+        .model;
+      allowed = (await run(allowed, request({ requestId: "second" }))).model;
+      const parent = ThreadId.make("family");
+      if (mode === "cascade") {
+        allowed = change({ ...allowed, threads: [...allowed.threads, thread(parent)] }, OTHER, {
+          parentThreadId: parent,
+          attachedToParent: true,
+        });
+      }
+      const deleted = await run(allowed, {
+        type: "thread.delete",
+        threadId: mode === "direct" ? OTHER : parent,
+        commandId: CommandId.make("delete-target"),
+        ...(mode === "cascade" ? { alsoDelete: [OTHER] } : {}),
+      });
+      expect(threadIn(deleted.model, OTHER).deletedAt).not.toBeNull();
+      const notes = threadIn(deleted.model, SOURCE).peerMessages?.feedback;
+      expect(notes?.map(({ requestId, outcome }) => [requestId, outcome])).toEqual([
+        [request().requestId, "cancelled"],
+        ["second", "cancelled"],
+      ]);
+      expect(
+        deleted.events.filter(
+          (event) => event.type === "thread.lead-pass-recorded" && "peerFeedback" in event.payload,
+        ),
+      ).toHaveLength(2);
+      expect(deleted.events.some((event) => event.type === "thread.turn-start-requested")).toBe(
+        false,
+      );
+    },
+  );
+
+  it.each(["unqueue", "stopped", "ineligible", "ceiling", "failed"] as const)(
+    "keeps a private sender status for a wake the provider never accepted (%s)",
+    async (reason) => {
+      const allowed = (await run((await run(initial(), request())).model, respond("allowOnce")))
+        .model;
+      const queued = threadIn(allowed, OTHER).queuedFollowUps![0]!;
+      const next =
+        reason === "unqueue"
+          ? await run(allowed, {
+              type: "thread.follow-up.unqueue",
+              commandId: CommandId.make("cancel"),
+              threadId: OTHER,
+              messageId: queued.messageId,
+              createdAt: now,
+            })
+          : reason === "ineligible"
+            ? await run(change(allowed, OTHER, { archivedAt: now }), sendQueued(queued.messageId))
+            : await run((await run(allowed, sendQueued(queued.messageId))).model, {
+                type: "thread.message.not-run",
+                commandId: CommandId.make("mark"),
+                threadId: OTHER,
+                messageId: queued.messageId,
+                reason,
+                createdAt: now,
+              });
+      const source = threadIn(next.model, SOURCE);
+      if (reason === "failed")
+        expect(
+          threadIn(next.model, OTHER).messages.find((m) => m.id === queued.messageId)?.notSent,
+        ).toBeUndefined();
+      expect(source.childRequests.pendingNotes).toEqual([]);
+      expect(source.peerMessages?.feedback).toMatchObject([
+        {
+          requestId: request().requestId,
+          sessionKey: request().expectedSessionKey,
+          outcome: reason === "ceiling" || reason === "failed" ? reason : "cancelled",
+        },
+      ]);
+      expect(next.events.some((e) => e.type === "thread.turn-start-requested")).toBe(false);
+    },
+  );
+
+  it.each(["interrupted", "error"] as const)(
+    "can leave a quiet note after a %s turn without waking the recipient",
+    async (state) => {
+      const recipient = change(initial(), OTHER, {
+        latestTurn: {
+          turnId: TURN,
+          state,
+          requestedAt: now,
+          startedAt: now,
+          completedAt: now,
+          assistantMessageId: null,
+        },
+      });
+      const msg = request({ mode: "quiet" });
+      expect(await refusal(recipient, request())).toContain("cannot accept");
+      const answered = await run((await run(recipient, msg)).model, respond("allowOnce"));
+      expect(answered.events.map((e) => e.type)).toEqual([
+        "thread.peer-message-received",
+        "thread.peer-message-resolved",
+      ]);
+      expect(
+        await refusal(
+          change(recipient, OTHER, {
+            agentRequests: { ...threadIn(recipient, OTHER).agentRequests, hold: true },
+          }),
+          msg,
+        ),
+      ).toContain("cannot accept");
+    },
+  );
 
   it("denies once, remembers a quiet send only for the same provider session, and never wakes for quiet delivery", async () => {
     const pending = (await run(initial(), request({ mode: "quiet" }))).model;
@@ -906,6 +1475,187 @@ describe("approved messages between independent sessions", () => {
       ).toContain("session changed");
     },
   );
+
+  describe("pending approval lifecycle", () => {
+    const lifecycle = {
+      commandId: CommandId.make("peer-lifecycle"),
+      threadId: SOURCE,
+      createdAt: now,
+    };
+    const setSession = (patch: Partial<OrchestrationSession>): OrchestrationCommand => ({
+      ...lifecycle,
+      type: "thread.session.set",
+      session: { ...sourceSession, ...patch },
+    });
+
+    it.each([
+      { ...lifecycle, type: "thread.turn.interrupt", turnId: TURN },
+      { ...lifecycle, type: "thread.session.stop" },
+      { ...lifecycle, type: "thread.archive" },
+      {
+        ...lifecycle,
+        type: "thread.turn.complete",
+        turnId: TURN,
+        completedAt: now,
+        state: "error",
+      },
+      setSession({ status: "error", activeTurnId: null, lastError: "provider failed" }),
+      {
+        ...lifecycle,
+        type: "thread.turn.diff.complete",
+        turnId: TURN,
+        checkpointTurnCount: 1,
+        checkpointRef: CheckpointRef.make("refs/test"),
+        status: "missing",
+        files: [],
+        completedAt: now,
+        completesTurn: true,
+      },
+      setSession({ status: "interrupted", activeTurnId: null }),
+      setSession({ status: "stopped", activeTurnId: null }),
+      setSession({ providerThreadId: "new-provider-thread" }),
+      setSession({ providerInstanceId: ProviderInstanceId.make("another-account") }),
+    ] satisfies OrchestrationCommand[])(
+      "expires waiting cards on $type ($session.status)",
+      async (command) => {
+        const asked = await run(initial(), request());
+        const waiting = await run(asked.model, request({ requestId: "second", mode: "quiet" }));
+        const ended = await run(waiting.model, command);
+        expect(threadIn(ended.model, SOURCE).peerMessages?.pending).toEqual([]);
+        expect(threadIn(ended.model, SOURCE).peerMessages?.receipts).toMatchObject([
+          { decision: "deny", expired: true },
+          { decision: "deny", expired: true },
+        ]);
+        expect(peerMessageStanding(threadIn(ended.model, SOURCE), "second")).toBe("expired");
+        expect(await refusal(ended.model, respond("allowSession"))).toContain("already decided");
+        expect(threadIn(ended.model, OTHER).queuedFollowUps ?? []).toEqual([]);
+        expect(threadIn(ended.model, OTHER).peerMessages?.inbox ?? []).toEqual([]);
+        if (command.type === "thread.turn.interrupt" || command.type === "thread.session.stop") {
+          expect(await refusal(ended.model, request({ requestId: "late-tool" }))).not.toBeNull();
+        }
+      },
+    );
+
+    it("keeps a native-session card through a successful turn, a clean idle exit, and the next turn", async () => {
+      const running = await run(initial(), setSession({}));
+      const asked = await run(running.model, request());
+      const finished = await run(asked.model, {
+        ...lifecycle,
+        type: "thread.turn.complete",
+        turnId: TURN,
+        state: "completed",
+        completedAt: now,
+      });
+      const ready = await run(finished.model, setSession({ status: "ready", activeTurnId: null }));
+      const exited = await run(ready.model, setSession({ status: "stopped", activeTurnId: null }));
+      const next = await run(exited.model, setSession({ activeTurnId: TurnId.make("later") }));
+      const delayedFailure = await run(next.model, {
+        ...lifecycle,
+        type: "thread.turn.complete",
+        turnId: TURN,
+        state: "error",
+        completedAt: now,
+      });
+      for (const result of [finished, ready, exited, next, delayedFailure]) {
+        expect(threadIn(result.model, SOURCE).peerMessages?.pending).toHaveLength(1);
+      }
+      expect(
+        threadIn((await run(next.model, respond("allowOnce"))).model, OTHER).queuedFollowUps,
+      ).toHaveLength(1);
+    });
+
+    it("preserves an already-approved delivery and its grant across Stop", async () => {
+      const asked = await run(initial(), request());
+      const allowed = await run(asked.model, respond("allowSession"));
+      const stopped = await run(allowed.model, { ...lifecycle, type: "thread.turn.interrupt" });
+      expect(threadIn(stopped.model, SOURCE).peerMessages).toEqual(
+        threadIn(allowed.model, SOURCE).peerMessages,
+      );
+      expect(threadIn(stopped.model, OTHER).queuedFollowUps).toHaveLength(1);
+    });
+
+    it("expires host-only cards when a different turn takes over", async () => {
+      const fallback = { ...sourceSession, providerThreadId: null };
+      const host = change(initial(), SOURCE, { session: fallback });
+      const asked = await run(
+        host,
+        request({
+          expectedSessionKey: peerSenderSession(threadIn(host, SOURCE), "host-runtime").key,
+        }),
+      );
+      const next = await run(
+        asked.model,
+        setSession({ ...fallback, activeTurnId: TurnId.make("later") }),
+      );
+      expect(threadIn(next.model, SOURCE).peerMessages?.receipts[0]).toMatchObject({
+        decision: "deny",
+        expired: true,
+      });
+    });
+
+    it("a delayed interrupt or failed completion for an older turn leaves the current card alone", async () => {
+      const old = TurnId.make("previous");
+      const asked = await run(initial(), request());
+      const interrupted = await run(asked.model, {
+        ...lifecycle,
+        type: "thread.turn.interrupt",
+        turnId: old,
+      });
+      const ended = await run(interrupted.model, {
+        ...lifecycle,
+        type: "thread.turn.complete",
+        turnId: old,
+        state: "error",
+        completedAt: now,
+      });
+      expect(threadIn(ended.model, SOURCE).peerMessages?.pending).toHaveLength(1);
+    });
+
+    it.each(["thread.archive", "thread.delete"] as const)(
+      "expires only cards addressed to a destination on %s",
+      async (type) => {
+        const base = initial();
+        const asked = await run({ ...base, threads: [...base.threads, thread(CHILD)] }, request());
+        const both = await run(
+          asked.model,
+          request({ requestId: "unaffected", targetThreadId: CHILD }),
+        );
+        const removed = await run(both.model, {
+          type,
+          threadId: OTHER,
+          commandId: lifecycle.commandId,
+        });
+        expect(
+          threadIn(removed.model, SOURCE).peerMessages?.pending.map((card) => card.requestId),
+        ).toEqual(["unaffected"]);
+        expect(threadIn(removed.model, SOURCE).peerMessages?.receipts[0]).toMatchObject({
+          decision: "deny",
+          expired: true,
+        });
+        expect(await refusal(removed.model, respond("allowOnce"))).toContain("already decided");
+      },
+    );
+
+    it("settles cards once when a delete takes a destination and its children together", async () => {
+      const base = initial();
+      const parent = await run({ ...base, threads: [...base.threads, thread(CHILD)] }, request());
+      const both = await run(
+        parent.model,
+        request({ requestId: "addressed-to-child", targetThreadId: CHILD }),
+      );
+      const family = change(both.model, CHILD, { parentThreadId: OTHER, attachedToParent: true });
+      const deleted = await run(family, {
+        type: "thread.delete",
+        threadId: OTHER,
+        commandId: lifecycle.commandId,
+        withChildren: true,
+      });
+      expect(
+        deleted.events.filter((event) => event.type === "thread.peer-message-resolved"),
+      ).toHaveLength(2);
+      expect(threadIn(deleted.model, SOURCE).peerMessages?.pending).toEqual([]);
+    });
+  });
 
   it("rechecks eligibility at the approval click and again when a queued wake could start", async () => {
     // A wake message takes as much as any message to a thread; a quiet note less.

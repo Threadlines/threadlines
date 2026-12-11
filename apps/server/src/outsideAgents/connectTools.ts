@@ -100,6 +100,7 @@ export const OutsideWaitingItem = Schema.Struct({
       "settings",
       "secret",
       "start-threads",
+      "peer-message",
       "other",
     ]),
   ),

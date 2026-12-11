@@ -1,3 +1,4 @@
+import { parsePeerDestination } from "@threadlines/shared/peerDestination";
 import {
   INLINE_TERMINAL_CONTEXT_PLACEHOLDER,
   type TerminalContextDraft,
@@ -21,7 +22,7 @@ export type ComposerPromptSegment =
       context: TerminalContextDraft | null;
     };
 
-const MENTION_TOKEN_REGEX = /(^|\s)@(?:"((?:\\.|[^"\\])*)"|([^\s@"]+))(?=\s)/g;
+const MENTION_TOKEN_REGEX = /(^|\s)@(?:"((?:\\.|[^"\\])*)"|([^\s@"]+))(?=\s|$)/g;
 const SKILL_TOKEN_REGEX = /(^|\s)\$([a-zA-Z][a-zA-Z0-9:_-]*)(?=\s)/g;
 
 function rangeIncludesIndex(start: number, end: number, index: number): boolean {
@@ -67,6 +68,8 @@ function collectMentionTokenMatches(text: string): MentionTokenMatch[] {
     const matchIndex = match.index ?? 0;
     const start = matchIndex + prefix.length;
     const end = start + fullMatch.length - prefix.length;
+    // A complete chat address stays a chip when recall trims the trailing space.
+    if (end === text.length && !parsePeerDestination(text.slice(start, end))) continue;
     if (path.length > 0) {
       matches.push({ type: "mention", value: path, start, end });
     }

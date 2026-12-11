@@ -28,7 +28,9 @@ import type { McpInvocationScope } from "./McpSessionRegistry.ts";
 import { makeRoomRequestRegistry } from "./roomRequests.ts";
 import { roomToolsFor, THREAD_TOOL_NAMES } from "./roomToolAccess.ts";
 import { linkThreadId } from "../links/linkIds.ts";
-import { QUIET_NOTE_WITHHELD } from "../orchestration/peerMessageDecisions.ts";
+import { peerSenderSession, QUIET_NOTE_WITHHELD } from "../orchestration/peerMessageDecisions.ts";
+import { derivedUuid } from "../orchestration/childRequestIds.ts";
+import { OrchestrationCommandInvariantError } from "../orchestration/Errors.ts";
 import {
   makeThreadToolHandlers,
   type ThreadToolLinks,
@@ -206,6 +208,9 @@ const mainCaller = (): McpInvocationScope => ({
  * one repository, and a project of threads.
  */
 const makeTools = (options: {
+  readonly dispatchError?: OrchestrationCommandInvariantError;
+  /** A concurrent operation updates the caller between two snapshots. */
+  readonly callerAfterRead?: OrchestrationThread;
   readonly caller?: OrchestrationThread;
   readonly others?: ReadonlyArray<OrchestrationThread>;
   readonly mode?: AgentThreadsMode;
@@ -228,34 +233,41 @@ const makeTools = (options: {
     const handlers = makeThreadToolHandlers({
       engine: {
         dispatch: (command) =>
-          Effect.sync(() => {
-            dispatched.push(command);
-            if (command.type === "thread.child.start") {
-              const open = command.children.map((child): OrchestrationChildRequest => ({
-                requestId: child.requestId,
-                batchId: command.batchId,
-                kind: "start",
-                from: command.from,
-                callerTurnId: command.callerTurnId,
-                deliveryEpoch: 0,
-                status: command.mode === "ask" ? "awaiting_user" : "starting",
-                childThreadId: child.childThreadId,
-                childMessageId: child.childMessageId,
-                launch: child.launch,
-                createdAt: command.createdAt,
-              }));
-              caller = {
-                ...caller,
-                childRequests: {
-                  ...caller.childRequests,
-                  open: [...caller.childRequests.open, ...open],
-                },
-              };
-            }
-            return { sequence: dispatched.length };
-          }),
+          options.dispatchError
+            ? Effect.fail(options.dispatchError)
+            : Effect.sync(() => {
+                dispatched.push(command);
+                if (command.type === "thread.child.start") {
+                  const open = command.children.map((child): OrchestrationChildRequest => ({
+                    requestId: child.requestId,
+                    batchId: command.batchId,
+                    kind: "start",
+                    from: command.from,
+                    callerTurnId: command.callerTurnId,
+                    deliveryEpoch: 0,
+                    status: command.mode === "ask" ? "awaiting_user" : "starting",
+                    childThreadId: child.childThreadId,
+                    childMessageId: child.childMessageId,
+                    launch: child.launch,
+                    createdAt: command.createdAt,
+                  }));
+                  caller = {
+                    ...caller,
+                    childRequests: {
+                      ...caller.childRequests,
+                      open: [...caller.childRequests.open, ...open],
+                    },
+                  };
+                }
+                return { sequence: dispatched.length };
+              }),
       },
-      readThread: (threadId) => Effect.sync(() => read(threadId)),
+      readThread: (threadId) =>
+        Effect.sync(() => {
+          const result = read(threadId);
+          if (threadId === caller.id && options.callerAfterRead) caller = options.callerAfterRead;
+          return result;
+        }),
       readThreadShell: (threadId) =>
         Effect.sync(() => {
           const thread = read(threadId);
@@ -1817,7 +1829,223 @@ describe("thread_move", () => {
   );
 });
 
+describe("thread_peer_send", () => {
+  it.effect(
+    "binds the chosen project to the request and keeps existing same-project retry IDs",
+    () =>
+      Effect.gen(function* () {
+        const tools = yield* makeTools({ caller: makeThread({ deletedAt: null }) });
+        const scope = mainCaller();
+        const input = { threadId: STRANGER, message: "Build passed." };
+        const first = yield* tools.handlers.thread_peer_send(scope, input);
+        const session = peerSenderSession(tools.caller(), scope.agentId).key;
+        expect(first.requestId).toBe(
+          derivedUuid(
+            "peer-message",
+            JSON.stringify([PARENT, null, session, TURN, STRANGER, "wake", input.message]),
+          ),
+        );
+        const sendTo = (targetProjectId: string) =>
+          tools.handlers.thread_peer_send(scope, { ...input, targetProjectId });
+        const copiedLocalAddress = yield* sendTo(PROJECT);
+        expect(copiedLocalAddress.requestId).toBe(first.requestId);
+        const second = yield* sendTo("project-2");
+        const retry = yield* sendTo("project-2");
+        const third = yield* sendTo("project-3");
+        expect(new Set([first.requestId, second.requestId, third.requestId]).size).toBe(3);
+        expect(retry.requestId).toBe(second.requestId);
+        expect((yield* sendTo(" ")).outcome).toBe("refused");
+        const requests = ofType(tools.dispatched, "thread.peer-message.request");
+        expect(requests.map((request) => request.targetProjectId)).toEqual([
+          undefined,
+          PROJECT,
+          "project-2",
+          "project-2",
+          "project-3",
+        ]);
+        for (const request of requests) {
+          expect(request).toMatchObject({
+            threadId: PARENT,
+            targetThreadId: STRANGER,
+            turnId: TURN,
+            expectedSessionKey: session,
+          });
+        }
+      }),
+  );
+});
+
 describe("thread_peer_inbox", () => {
+  it.effect("only exposes notes and cursors addressed to this thread in its current project", () =>
+    Effect.gen(function* () {
+      const otherProject = ProjectId.make("other-project");
+      const note = (requestId: string, targetProjectId = PROJECT, targetThreadId = PARENT) => ({
+        requestId,
+        senderThreadId: STRANGER,
+        targetThreadId,
+        senderTitle: `Sender of ${requestId}`,
+        message: `Message ${requestId}`,
+        mode: "quiet" as const,
+        createdAt: AT,
+        ceiling: { runtimeMode: "auto-accept-edits" as const, interactionMode: "default" as const },
+        crossProject: {
+          senderProjectId: ProjectId.make("source-project"),
+          senderProjectTitle: "Sender project",
+          targetProjectId,
+          targetProjectTitle: "Recipient project",
+        },
+      });
+      const inbox = [
+        note("other-project-note", otherProject),
+        ...["1", "2", "3", "4", "5"].map((id) => note(id)),
+        note("other-thread-note", PROJECT, CHILD),
+        note("6"),
+      ];
+      const caller = makeThread({ peerMessages: { pending: [], receipts: [], inbox } });
+      const tools = yield* makeTools({ caller });
+      const first = yield* tools.handlers.thread_peer_inbox(mainCaller(), {});
+      expect(first.notes).toMatchObject(
+        ["1", "2", "3", "4", "5"].map((requestId) => ({ requestId })),
+      );
+      expect(first.notes[0]).toMatchObject({
+        senderTitle: "Sender of 1",
+        senderThreadId: STRANGER,
+        senderProjectTitle: "Sender project",
+        message: "Message 1",
+      });
+      expect(first.next).toEqual(expect.any(String));
+      expect(first.next).not.toBe("5");
+      const last = yield* tools.handlers.thread_peer_inbox(mainCaller(), { after: first.next! });
+      expect(last.notes).toMatchObject([{ requestId: "6" }]);
+      expect(last.next).toBeNull();
+      const unknown = yield* tools.handlers.thread_peer_inbox(mainCaller(), { after: "unknown" });
+      expect(unknown.outcome).toBe("refused");
+      for (const id of ["other-project-note", "other-thread-note"]) {
+        expect(yield* tools.handlers.thread_peer_inbox(mainCaller(), { after: id })).toEqual(
+          unknown,
+        );
+        expect(JSON.stringify([first, last])).not.toContain(id);
+      }
+      expect(ofType(tools.dispatched, "thread.peer-message.deliver-notes")).toMatchObject([
+        { through: 7 },
+      ]);
+      const wider = { ...caller, runtimeMode: "full-access" as const };
+      for (const snapshots of [
+        { caller: wider },
+        { caller, callerAfterRead: wider },
+        { caller: wider, callerAfterRead: caller },
+      ]) {
+        const restricted = yield* makeTools(snapshots);
+        const page = yield* restricted.handlers.thread_peer_inbox(mainCaller(), {});
+        expect(page.notes).toEqual(
+          Array.from({ length: 5 }, () => ({ message: QUIET_NOTE_WITHHELD })),
+        );
+        expect(page.next).toEqual(first.next);
+      }
+      const moving = yield* makeTools({
+        caller,
+        callerAfterRead: { ...caller, projectId: otherProject },
+      });
+      expect(yield* moving.handlers.thread_peer_inbox(mainCaller(), {})).toMatchObject({
+        outcome: "refused",
+        notes: [],
+        next: null,
+      });
+    }),
+  );
+  it.effect(
+    "returns a page already acknowledged by another reader with the latest access checks",
+    () =>
+      Effect.gen(function* () {
+        const inbox = Array.from({ length: 6 }, (_, index) => ({
+          requestId: String(index),
+          senderThreadId: STRANGER,
+          targetThreadId: PARENT,
+          senderTitle: "Source",
+          message: `Note ${index}`,
+          mode: "quiet" as const,
+          createdAt: AT,
+          ceiling: {
+            runtimeMode: "auto-accept-edits" as const,
+            interactionMode: "default" as const,
+          },
+        }));
+        const state = { pending: [], receipts: [], inbox };
+        const before = makeThread({ peerMessages: state });
+        const after = makeThread({ peerMessages: { ...state, deliveredCount: inbox.length } });
+        const denied = new OrchestrationCommandInvariantError({
+          commandType: "thread.peer-message.deliver-notes",
+          detail: "Already delivered.",
+        });
+        const read = (
+          caller: OrchestrationThread,
+          callerAfterRead: OrchestrationThread,
+          dispatchError?: OrchestrationCommandInvariantError,
+        ) =>
+          makeTools({ caller, callerAfterRead, ...(dispatchError ? { dispatchError } : {}) }).pipe(
+            Effect.flatMap((tools) => tools.handlers.thread_peer_inbox(mainCaller(), {})),
+          );
+        const raced = yield* read(before, after, denied);
+        expect(raced.outcome).toBe("ok");
+        expect(raced.notes.map((note) => note.message)).toEqual(
+          inbox.slice(0, 5).map((note) => note.message),
+        );
+        expect(raced.next).toBe("4");
+        const wider = { ...after, runtimeMode: "full-access" as const };
+        for (const dispatchError of [denied, undefined]) {
+          const widened = yield* read(before, wider, dispatchError);
+          expect(widened.notes.map((note) => note.message)).toEqual(
+            Array(5).fill(QUIET_NOTE_WITHHELD),
+          );
+          const narrowed = yield* read(
+            { ...before, runtimeMode: wider.runtimeMode },
+            after,
+            dispatchError,
+          );
+          expect(narrowed.notes.map((note) => note.message)).toEqual(
+            Array(5).fill(QUIET_NOTE_WITHHELD),
+          );
+          const archived = yield* read(before, { ...after, archivedAt: AT }, dispatchError);
+          expect(archived).toMatchObject({ outcome: "not_allowed", notes: [], next: null });
+        }
+      }),
+  );
+
+  it.effect("does not acknowledge notes when the read position could not be saved", () =>
+    Effect.gen(function* () {
+      const caller = makeThread({
+        peerMessages: {
+          pending: [],
+          receipts: [],
+          inbox: [
+            {
+              requestId: "unread",
+              senderThreadId: STRANGER,
+              targetThreadId: PARENT,
+              senderTitle: "Source",
+              message: "The review is ready.",
+              mode: "quiet",
+              createdAt: AT,
+            },
+          ],
+        },
+      });
+      const tools = yield* makeTools({
+        caller,
+        dispatchError: new OrchestrationCommandInvariantError({
+          commandType: "thread.peer-message.deliver-notes",
+          detail: "Read position unavailable.",
+        }),
+      });
+      expect(yield* tools.handlers.thread_peer_inbox(mainCaller(), {})).toEqual({
+        outcome: "refused",
+        detail: "Read position unavailable.",
+        notes: [],
+        next: null,
+      });
+    }),
+  );
+
   it.effect("withholds a note sent with less access and marks what it read as delivered", () =>
     Effect.gen(function* () {
       const note = (requestId: string, runtimeMode: "auto-accept-edits" | "approval-required") => ({

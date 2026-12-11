@@ -38,7 +38,7 @@ import {
   type OrchestrationProjectShell,
   type OrchestrationThread,
   type OrchestrationThreadShell,
-  type ProjectId,
+  ProjectId,
   type ProviderInteractionMode,
   ProviderInstanceId,
   type RoomAgentRef,
@@ -114,6 +114,7 @@ import {
   peerSenderSession,
   QUIET_NOTE_WITHHELD,
   quietNoteWithinCeiling,
+  quietPeerMessageAddressMatches,
   quietPeerMessages,
 } from "../orchestration/peerMessageDecisions.ts";
 import { latchCallerTurn } from "./callerTurn.ts";
@@ -358,19 +359,25 @@ const childHasWork = (child: OrchestrationThread, parent: OrchestrationThread) =
 
 /** What thread_peer_send reports for a request that already stands. */
 const peerSendStanding = (
-  standing: "asked_user" | "denied" | "delivered",
+  standing: "asked_user" | "denied" | "delivered" | "expired",
   mode: "wake" | "quiet",
-) => ({
-  outcome: standing,
-  detail:
-    standing === "asked_user"
-      ? "An approval card is waiting in this thread. The message has not been delivered."
-      : standing === "denied"
-        ? "The user denied this message."
-        : mode === "quiet"
-          ? "Delivered to the recipient's quiet inbox."
-          : "Accepted into the recipient's turn queue.",
-});
+) =>
+  standing === "expired"
+    ? {
+        outcome: "refused" as const,
+        detail: "The sending session changed before this request was approved.",
+      }
+    : {
+        outcome: standing,
+        detail:
+          standing === "asked_user"
+            ? "An approval card is waiting in this thread. The message has not been delivered."
+            : standing === "denied"
+              ? "The user denied this message."
+              : mode === "quiet"
+                ? "Delivered to the recipient's quiet inbox."
+                : "Accepted into the recipient's turn queue.",
+      };
 
 /** Whether a message sent now waits behind other work in the child. */
 const childIsBusy = (child: OrchestrationThread, parent: OrchestrationThread) =>
@@ -545,6 +552,17 @@ export function makeThreadToolHandlers(deps: ThreadToolDeps) {
               (thread.remoteOrigin ?? null) !== null
                 ? REMOTE_ORIGIN_REFUSAL
                 : linkFenceRefusal(thread, "thread tools"),
+          },
+        };
+      }
+      if (
+        tool === "thread_peer_inbox" &&
+        (scope.outsideLimit !== undefined || !canReadQuietPeerMessages(thread, scope.participantId))
+      ) {
+        return {
+          refusal: {
+            outcome: "not_allowed" as const,
+            detail: "Quiet messages are for the receiving thread's own independent session.",
           },
         };
       }
@@ -2038,6 +2056,7 @@ export function makeThreadToolHandlers(deps: ThreadToolDeps) {
     scope: McpInvocationScope,
     input: {
       readonly threadId: string;
+      readonly targetProjectId?: string | undefined;
       readonly message: string;
       readonly mode?: "wake" | "quiet" | undefined;
     },
@@ -2066,12 +2085,16 @@ export function makeThreadToolHandlers(deps: ThreadToolDeps) {
           outcome: "refused" as const,
           detail: `Keep the message under ${peerMessageCharLimit(mode).toLocaleString("en-US")} characters.`,
         };
-      if (!input.threadId.trim())
+      if (!input.threadId.trim() || input.targetProjectId?.trim() === "")
         return {
           outcome: "refused" as const,
-          detail: "Choose a destination from the project thread list.",
+          detail: "Choose a thread in this project or ask the user to pick a chat from the + menu.",
         };
       const targetThreadId = ThreadId.make(input.threadId.trim());
+      const targetProjectId =
+        input.targetProjectId === undefined
+          ? undefined
+          : ProjectId.make(input.targetProjectId.trim());
       const expectedSessionKey = peerSenderSession(latched.thread, scope.agentId).key;
       const requestId = derivedUuid(
         "peer-message",
@@ -2083,6 +2106,9 @@ export function makeThreadToolHandlers(deps: ThreadToolDeps) {
           targetThreadId,
           mode,
           message,
+          ...(targetProjectId === undefined || targetProjectId === latched.thread.projectId
+            ? []
+            : [targetProjectId]),
         ]),
       );
       // Asked already in this turn: say where it stands instead of asking again.
@@ -2097,6 +2123,7 @@ export function makeThreadToolHandlers(deps: ThreadToolDeps) {
         participantId: scope.participantId,
         turnId: latched.turnId,
         targetThreadId,
+        ...(targetProjectId === undefined ? {} : { targetProjectId }),
         requestId,
         message,
         mode,
@@ -2123,22 +2150,23 @@ export function makeThreadToolHandlers(deps: ThreadToolDeps) {
     input: { readonly after?: string | undefined },
   ) =>
     Effect.gen(function* () {
-      const gated = yield* gate(scope, "thread_peer_inbox");
+      const readRecipient = gate(scope, "thread_peer_inbox");
+      const gated = yield* readRecipient;
       if ("refusal" in gated) return { ...gated.refusal, notes: [], next: null };
-      if (
-        scope.outsideLimit !== undefined ||
-        !canReadQuietPeerMessages(gated.thread, scope.participantId)
-      ) {
-        return {
-          outcome: "not_allowed" as const,
-          detail: "Quiet messages are for the receiving thread's own independent session.",
-          notes: [],
-          next: null,
-        };
-      }
-      const all = quietPeerMessages(gated.thread);
+      const { thread } = gated;
+      const all = quietPeerMessages(thread);
+      // Cross-project cursors can be returned for a withheld note. Keep its source metadata private.
+      const cursor = (note: (typeof all)[number]) =>
+        note.crossProject
+          ? derivedUuid("peer-inbox-cursor", thread.projectId, thread.id, note.requestId)
+          : note.requestId;
       const index =
-        input.after === undefined ? -1 : all.findIndex((note) => note.requestId === input.after);
+        input.after === undefined
+          ? -1
+          : all.findIndex(
+              (note) =>
+                quietPeerMessageAddressMatches(note, thread) && cursor(note) === input.after,
+            );
       if (input.after !== undefined && index === -1)
         return {
           outcome: "refused" as const,
@@ -2146,35 +2174,65 @@ export function makeThreadToolHandlers(deps: ThreadToolDeps) {
           notes: [],
           next: null,
         };
-      const page = all.slice(index + 1, index + 6);
-      const next = index + 1 + page.length < all.length ? (page.at(-1)?.requestId ?? null) : null;
-      const { thread } = gated;
-      const runtime = {
-        runtimeMode: thread.runtimeMode,
-        interactionMode: thread.interactionMode,
-        sessionRuntimeMode: thread.session?.runtimeMode,
-      };
-      const notes = page.map((note) => ({
-        requestId: note.requestId,
-        senderThreadId: note.senderThreadId,
-        senderTitle: note.senderTitle,
-        message: quietNoteWithinCeiling(note, runtime) ? note.message : QUIET_NOTE_WITHHELD,
-        createdAt: note.createdAt,
-      }));
+      const page: Array<(typeof all)[number]> = [];
+      const start = index + 1;
+      let through = start;
+      for (; through < all.length; through++) {
+        const note = all[through]!;
+        if (!quietPeerMessageAddressMatches(note, thread)) continue;
+        if (page.length === 5) break;
+        page.push(note);
+      }
+      const next = through < all.length ? cursor(page[page.length - 1]!) : null;
+      const readers = [thread];
       // Notes read here are delivered: the next turn doesn't hand them over again.
       // Only a page that starts within what was already delivered extends it,
       // so a cursor further on doesn't mark notes before it as read.
       const delivered = thread.peerMessages?.deliveredCount ?? 0;
-      const through = index + 1 + page.length;
-      if (index + 1 <= delivered && through > delivered) {
-        yield* dispatch({
+      if (start <= delivered && through > delivered) {
+        const rejected = yield* dispatch({
           type: "thread.peer-message.deliver-notes",
           commandId: CommandId.make(`server:peer-inbox:${thread.id}:${through}`),
           threadId: thread.id,
           through,
           createdAt: yield* nowIso,
         });
+        const current = yield* readRecipient;
+        if ("refusal" in current) return { ...current.refusal, notes: [], next: null };
+        if (thread.projectId !== current.thread.projectId)
+          return {
+            outcome: "refused" as const,
+            detail: "The recipient changed projects during this read.",
+            notes: [],
+            next: null,
+          };
+        // The engine can reject a no-op if another reader acknowledged this prefix first.
+        if (rejected && (current.thread.peerMessages?.deliveredCount ?? 0) < through) {
+          return { ...rejected, notes: [], next: null };
+        }
+        readers.push(current.thread);
       }
+      // A permission change during the write must not reveal a note withheld at either read.
+      const notes = page.map((note) => {
+        const readable = readers.every((reader) =>
+          quietNoteWithinCeiling(note, {
+            runtimeMode: reader.runtimeMode,
+            interactionMode: reader.interactionMode,
+            sessionRuntimeMode: reader.session?.runtimeMode,
+          }),
+        );
+        if (!readable && note.crossProject) return { message: QUIET_NOTE_WITHHELD };
+        return {
+          requestId: note.requestId,
+          senderThreadId: note.senderThreadId,
+          senderTitle: note.senderTitle,
+          ...(note.crossProject
+            ? { senderProjectTitle: note.crossProject.senderProjectTitle }
+            : {}),
+          message: readable ? note.message : QUIET_NOTE_WITHHELD,
+          createdAt: note.createdAt,
+        };
+      });
       return { outcome: "ok" as const, notes, next };
     });
 
