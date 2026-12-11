@@ -376,36 +376,37 @@ describe("ChatView (full app): command palette and search", () => {
             : thread,
       ),
     };
-    const openTitle = snapshot.threads.find((thread) => thread.id === THREAD_ID)!.title;
-    const mounted = await mountChatView({ viewport: DEFAULT_VIEWPORT, snapshot });
-
-    const groupsAndRows = () =>
-      Array.from(
-        document.querySelectorAll<HTMLElement>(
-          '[data-testid="command-palette"] [data-slot="command-group-label"], [data-testid="command-palette"] [data-slot="command-item"]',
-        ),
-      ).map((element) =>
-        element.dataset.slot === "command-group-label"
-          ? `# ${element.textContent?.trim()}`
-          : (element.querySelector("span span")?.textContent?.trim() ??
-            element.textContent?.trim() ??
-            ""),
-      );
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot,
+      // Exercise the project monogram, which appears before each thread title.
+      resolveRpc: (body) =>
+        body._tag === WS_METHODS.projectsFavicon ? { favicon: null } : undefined,
+    });
+    const palette = page.getByTestId("command-palette");
+    const options = (group: string) =>
+      palette.getByRole("group", { name: group, exact: true }).getByRole("option");
 
     try {
       await waitForServerConfigToApply();
       await openCommandPaletteFromTrigger();
       await vi.waitFor(() => {
-        const shown = groupsAndRows();
-        expect(shown.filter((entry) => entry.startsWith("# "))).toEqual([
-          "# Recent",
-          "# Suggested",
+        const labels = document.querySelectorAll(
+          '[data-testid="command-palette"] [data-slot="command-group-label"]',
+        );
+        expect(Array.from(labels, (label) => label.textContent?.trim())).toEqual([
+          "Recent",
+          "Suggested",
         ]);
-        // Latest activity first, and not the thread on screen.
-        expect(shown.indexOf("Newer plan")).toBeLessThan(shown.indexOf("Older plan"));
-        expect(shown).not.toContain(openTitle);
+        // Only the two other threads, newest first.
+        expect(options("Recent").elements()).toHaveLength(2);
       });
-      const palette = page.getByTestId("command-palette");
+      await expect
+        .element(options("Recent").first().getByText("Newer plan", { exact: true }))
+        .toBeInTheDocument();
+      await expect
+        .element(options("Recent").last().getByText("Older plan", { exact: true }))
+        .toBeInTheDocument();
       // Before this device has used anything: the first suggestions, as far as each is offered.
       for (const title of ["Toggle terminal", "Toggle panel", "Add project"]) {
         await expect.element(palette.getByText(title, { exact: true })).toBeInTheDocument();
@@ -417,11 +418,9 @@ describe("ChatView (full app): command palette and search", () => {
 
       // Usage has no Search field of its own: open it as its shortcut does.
       useCommandPaletteStore.getState().setOpen(true);
-      await vi.waitFor(() => {
-        const shown = groupsAndRows();
-        const suggested = shown.slice(shown.indexOf("# Suggested") + 1);
-        expect(suggested[0]).toBe("Open usage");
-      });
+      await expect
+        .element(options("Suggested").first().getByText("Open usage", { exact: true }))
+        .toBeInTheDocument();
     } finally {
       await mounted.cleanup();
     }

@@ -355,6 +355,62 @@ const callTool = async (url: string, token: string, name: string, args: object =
 };
 
 describe("MCP endpoints", () => {
+  it("preserves unsent messages, request outcomes and waiting replies in room_history", async () => {
+    const message = (id: string, eventSequence: number) => ({
+      id,
+      eventSequence,
+      role: "user",
+      text: id,
+      createdAt: "2026-09-27T10:00:00.000Z",
+    });
+    const thread = {
+      ...ROOM_THREAD,
+      messages: [
+        { ...message("unsent", 1), notSent: true },
+        {
+          ...message("stopped", 2),
+          requestKind: "hand_off",
+          fromAgent: { participantId: null },
+          participantId: AGENT,
+          requestOutcome: "stopped",
+        },
+        {
+          ...message("pending", 3),
+          requestKind: "hand_off",
+          fromAgent: { participantId: null },
+          participantId: AGENT,
+        },
+        { ...message("reply", 4), requestKind: "reply", fromAgent: { participantId: AGENT } },
+      ],
+      agentRequests: { open: [{ requestMessageId: "pending", status: "pending" }] },
+      queuedFollowUps: [{ messageId: "reply" }],
+    };
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const base = yield* serve(
+            McpRoomServer.layer.pipe(Layer.provide(roomServerStubs(undefined, thread))),
+          );
+          const main = yield* mcpSessionRegistry.credentialFor({
+            sessionKey: THREAD,
+            browser: true,
+            room: true,
+          });
+          yield* Effect.addFinalizer(() => mcpSessionRegistry.revoke(THREAD, main.generation));
+          const result = yield* Effect.promise(() =>
+            callTool(`${base}/mcp/room`, main.token, "room_history"),
+          );
+          expect(result.structuredContent.messages).toMatchObject([
+            { messageId: "unsent", notSent: true },
+            { messageId: "stopped", requestOutcome: "stopped" },
+            { messageId: "pending", requestStatus: "pending" },
+            { messageId: "reply", requestStatus: "queued" },
+          ]);
+        }),
+      ).pipe(onLoopback),
+    );
+  });
+
   it("bounds staged peer receipts and drops them after expiry or runtime revocation", async () => {
     const credential = await Effect.runPromise(
       mcpSessionRegistry.credentialFor({

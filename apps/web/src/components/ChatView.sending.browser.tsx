@@ -8,12 +8,13 @@ import {
   type ThreadId,
   type ServerSettings,
   ThreadParticipantId,
+  TurnId,
   WS_METHODS,
 } from "@threadlines/contracts";
 import { scopedThreadKey, scopeThreadRef } from "@threadlines/client-runtime";
 import { createModelCapabilities, createModelSelection } from "@threadlines/shared/model";
 import * as Effect from "effect/Effect";
-import { page } from "vite-plus/test/browser";
+import { page, userEvent } from "vite-plus/test/browser";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import { useComposerDraftStore, DraftId } from "../composerDraftStore";
@@ -354,7 +355,79 @@ describe("ChatView (full app): first sends and worktree setup", () => {
     }
   });
 
-  it("names a new agent past a guest that reviewed on the same model", async () => {
+  it("asks the room's own agent on the model picked while another agent works", async () => {
+    const worker = ThreadParticipantId.make("7a0b1c2d-3e4f-4a5b-8c6d-7e8f9a0b1c2d");
+    const saved = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.6-sol" };
+    const base = createSnapshotForTargetUser({
+      targetMessageId: MessageId.make("room-side"),
+      targetText: "Earlier message",
+      sessionStatus: "running",
+      sessionActiveTurnId: TurnId.make("work"),
+    });
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      configureFixture: withCodexModels,
+      snapshot: {
+        ...base,
+        threads: base.threads.map((thread) => ({
+          ...thread,
+          modelSelection: saved,
+          session: { ...thread.session!, participantId: worker },
+          participants: [
+            {
+              id: worker,
+              handle: "gpt-5.6-sol 2",
+              modelSelection: saved,
+              joinedAt: NOW_ISO,
+              leftAt: null,
+            },
+          ],
+        })),
+      },
+    });
+    try {
+      useRoomRecipientStore.getState().choose(THREAD_REF, null);
+      const picker = await waitForElement(
+        () => document.querySelector<HTMLButtonElement>('[data-chat-provider-model-picker="true"]'),
+        "Unable to find the model picker.",
+      );
+      picker.click();
+      const astra = await waitForElement(
+        () =>
+          [...document.querySelectorAll<HTMLElement>('.model-picker-list [role="option"]')].find(
+            (option) => option.textContent?.includes("gpt-6-astra"),
+          ) ?? null,
+        "Unable to find gpt-6-astra.",
+      );
+      astra.click();
+      await vi.waitFor(() => expect(picker.textContent).toContain("gpt-6-astra"));
+      await page.getByTestId("composer-editor").fill("Check the diff");
+      await expect.element(page.getByLabelText("Ask gpt-6-astra now")).toBeVisible();
+      await userEvent.keyboard("{Enter}");
+      await vi.waitFor(() => {
+        expect(
+          wsRequests.find((request) => request.type === "thread.side-turn.start"),
+        ).toMatchObject({
+          participantId: null,
+          modelSelection: { instanceId: "codex", model: "gpt-6-astra" },
+        });
+      });
+    } finally {
+      useRoomRecipientStore.getState().choose(THREAD_REF, null);
+      await mounted.cleanup();
+    }
+  });
+
+  it.each([
+    { scenario: "a guest review", handle: "gpt-6-astra", guest: true, expected: "gpt-6-astra 2" },
+    // The first Astra switched models. The other still owns its numbered handle.
+    {
+      scenario: "a model switch",
+      handle: "gpt-6-astra 2",
+      guest: false,
+      expected: "gpt-6-astra 3",
+    },
+  ])("avoids reserved agent names after $scenario", async ({ handle, guest, expected }) => {
     const base = createSnapshotForTargetUser({
       targetMessageId: "msg-user-guest-name" as MessageId,
       targetText: "guest name",
@@ -368,19 +441,21 @@ describe("ChatView (full app): first sends and worktree setup", () => {
           thread.id === THREAD_ID
             ? {
                 ...thread,
-                // Brought in once for a review: never a member, but the
-                // server keeps its name taken.
+                modelSelection: {
+                  instanceId: ProviderInstanceId.make("codex"),
+                  model: "gpt-5.6-sol",
+                },
                 participants: [
                   {
                     id: "7a0b1c2d-3e4f-4a5b-8c6d-7e8f9a0b1c2d" as ThreadParticipantId,
-                    handle: "gpt-6-astra",
+                    handle,
                     modelSelection: {
                       instanceId: ProviderInstanceId.make("codex"),
                       model: "gpt-6-astra",
                     },
                     joinedAt: NOW_ISO,
-                    leftAt: NOW_ISO,
-                    guest: true,
+                    leftAt: guest ? NOW_ISO : null,
+                    guest,
                   },
                 ],
               }
@@ -403,6 +478,9 @@ describe("ChatView (full app): first sends and worktree setup", () => {
         () => document.querySelector<HTMLButtonElement>('[data-room-add-agent="true"]'),
         "Unable to find Add agent.",
       );
+      if (!guest) {
+        expect(document.querySelector("[data-room-agents-bar]")?.textContent).toContain(handle);
+      }
       addAgent.click();
       const astra = await waitForElement(
         () =>
@@ -419,7 +497,7 @@ describe("ChatView (full app): first sends and worktree setup", () => {
               request._tag === ORCHESTRATION_WS_METHODS.dispatchCommand &&
               request.type === "thread.participant.add",
           ) as { participant?: { handle?: string } } | undefined;
-          expect(added?.participant?.handle).toBe("gpt-6-astra 2");
+          expect(added?.participant?.handle).toBe(expected);
         },
         { timeout: 8_000, interval: 16 },
       );
