@@ -6124,6 +6124,52 @@ describe("subagent task stream across a provider restart", () => {
 });
 
 describe("deriveSubagentProgressState", () => {
+  it("keeps parent waits separate from a child's explicit request for input", () => {
+    const wait = (status: string, agentsStates: Record<string, { status: string }>) =>
+      makeActivity({
+        id: `wait-${status}`,
+        kind: "tool.started",
+        createdAt: "2026-02-23T00:00:01.000Z",
+        turnId: "turn-1",
+        payload: {
+          itemType: "collab_agent_tool_call",
+          data: {
+            item: {
+              id: `call-${status}`,
+              type: "collabAgentToolCall",
+              tool: "wait",
+              status,
+              receiverThreadIds: ["working", "question"],
+              agentsStates,
+            },
+          },
+        },
+      });
+    const progress = wait("inProgress", {
+      working: { status: "running" },
+      question: { status: "waiting" },
+    });
+    for (const status of ["inProgress", "completed", "failed", "interrupted"]) {
+      const empty = deriveSubagentProgressState({
+        activities: [wait(status, {})],
+        latestTurnId: TurnId.make("turn-1"),
+        latestTurnSettled: false,
+      });
+      expect(empty?.items ?? []).toEqual([]);
+      const state = deriveSubagentProgressState({
+        activities: [progress, wait(status, {})],
+        latestTurnId: TurnId.make("turn-1"),
+        latestTurnSettled: false,
+      });
+      expect(state?.items).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ id: "working", status: "running" }),
+          expect.objectContaining({ id: "question", status: "waiting" }),
+        ]),
+      );
+    }
+  });
+
   it("tracks spawned agents through pending, running, and completed states", () => {
     const activities: OrchestrationThreadActivity[] = [
       makeActivity({
