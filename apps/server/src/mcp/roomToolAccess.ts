@@ -29,6 +29,8 @@ export const THREAD_TOOL_NAMES = [
   "thread_list",
   "thread_read",
   "thread_send",
+  "thread_peer_send",
+  "thread_peer_inbox",
   "thread_stop",
   "thread_wrap",
   "thread_move",

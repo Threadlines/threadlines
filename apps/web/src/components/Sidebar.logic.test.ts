@@ -3044,6 +3044,9 @@ describe("child thread status and wrap-up", () => {
     const asking = { ...seenParent, pendingChildApproval: true };
     expect(resolveThreadStatusPill({ thread: asking })?.label).toBe("Pending Approval");
     expect(canMarkThreadDone(asking, { now: NOW })).toBe(false);
+    const sending = { ...seenParent, pendingPeerMessage: true };
+    expect(resolveThreadStatusPill({ thread: sending })?.label).toBe("Pending Approval");
+    expect(canMarkThreadDone(sending, { now: NOW })).toBe(false);
     // So does a scheduled task its agent asked to create or change, even
     // through a done its quiet scheduled run set.
     const scheduling = { ...seenParent, pendingScheduleApproval: true };

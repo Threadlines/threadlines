@@ -21,6 +21,8 @@ import {
   TurnId,
   ProviderInstanceId,
   EnvironmentId,
+  DEFAULT_PROVIDER_INTERACTION_MODE,
+  type PeerMessageProposal,
   ThreadMoveBatchId,
   ThreadMoveRequestId,
   type OrchestrationThread,
@@ -4952,4 +4954,171 @@ it.effect("keeps first transcript event order after clock rollback, updates, and
       ),
     ),
   ),
+);
+
+it.effect(
+  "restores peer approval cards, session grants and quiet inboxes after reopening SQLite",
+  () =>
+    Effect.gen(function* () {
+      const { dbPath } = yield* ServerConfig;
+      const makeLayer = () =>
+        Layer.mergeAll(
+          OrchestrationProjectionPipelineLive,
+          OrchestrationProjectionSnapshotQueryLive,
+        ).pipe(
+          Layer.provideMerge(OrchestrationEventStoreLive),
+          Layer.provide(RepositoryIdentityResolverLive),
+          Layer.provideMerge(makeSqlitePersistenceLive(dbPath)),
+        );
+      const sender = ThreadId.make("peer-sender");
+      const target = ThreadId.make("peer-target");
+      const projectId = ProjectId.make("project-peer");
+      const createdAt = "2026-08-01T00:00:00.000Z";
+      const envelope = (id: string, threadId: ThreadId) => ({
+        eventId: EventId.make(id),
+        aggregateKind: "thread" as const,
+        aggregateId: threadId,
+        occurredAt: createdAt,
+        commandId: null,
+        causationEventId: null,
+        correlationId: null,
+        metadata: {},
+      });
+      const proposal: PeerMessageProposal = {
+        requestId: "one",
+        senderThreadId: sender,
+        targetThreadId: target,
+        targetTitle: "Target",
+        mode: "quiet",
+        message: "First note",
+        turnId: TurnId.make("first-turn"),
+        participantId: null,
+        runtimeAgentId: "main",
+        sessionKey: "sender-session",
+        canRemember: true,
+        ceiling: {
+          runtimeMode: "approval-required",
+          interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        },
+        createdAt,
+      };
+      const waiting = { ...proposal, requestId: "two", message: "Another note" };
+      const receipt = { proposal, decision: "allowSession" as const, createdAt };
+      const incoming = {
+        senderThreadId: sender,
+        targetThreadId: target,
+        senderTitle: "Sender",
+        requestId: proposal.requestId,
+        message: proposal.message,
+        mode: "quiet" as const,
+        createdAt,
+      };
+
+      yield* Effect.gen(function* () {
+        const store = yield* OrchestrationEventStore;
+        yield* store.append({
+          ...envelope("project", sender),
+          aggregateKind: "project",
+          aggregateId: projectId,
+          type: "project.created",
+          payload: {
+            projectId,
+            title: "Messaging",
+            workspaceRoot: "/tmp/messaging",
+            defaultModelSelection: null,
+            scripts: [],
+            createdAt,
+            updatedAt: createdAt,
+          },
+        });
+        for (const threadId of [sender, target]) {
+          yield* store.append({
+            ...envelope(threadId, threadId),
+            type: "thread.created",
+            payload: {
+              threadId,
+              projectId,
+              title: threadId,
+              modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "test" },
+              runtimeMode: "approval-required",
+              branch: null,
+              worktreePath: null,
+              createdAt,
+              updatedAt: createdAt,
+            },
+          });
+        }
+        yield* store.append({
+          ...envelope("asked", sender),
+          type: "thread.peer-message-proposed",
+          payload: { threadId: sender, proposal },
+        });
+        yield* store.append({
+          ...envelope("resolved", sender),
+          type: "thread.peer-message-resolved",
+          payload: { threadId: sender, receipt },
+        });
+        yield* store.append({
+          ...envelope("quiet", target),
+          type: "thread.peer-message-received",
+          payload: { threadId: target, incoming },
+        });
+        yield* store.append({
+          ...envelope("peeked", target),
+          type: "thread.peer-message-notes-delivered",
+          payload: { threadId: target, through: 1 },
+        });
+        yield* store.append({
+          ...envelope("another", sender),
+          type: "thread.peer-message-proposed",
+          payload: { threadId: sender, proposal: waiting },
+        });
+        yield* (yield* OrchestrationProjectionPipeline).bootstrap;
+      }).pipe(Effect.provide(makeLayer()));
+
+      yield* Effect.gen(function* () {
+        yield* (yield* OrchestrationProjectionPipeline).bootstrap;
+        const query = yield* ProjectionSnapshotQuery;
+        const store = yield* OrchestrationEventStore;
+        let replay = createEmptyReadModel(createdAt);
+        for (const event of yield* Stream.runCollect(store.readAll())) {
+          replay = yield* projectEvent(replay, event);
+        }
+        const details = [
+          ...Option.toArray(yield* query.getThreadDetailById(sender)),
+          ...Option.toArray(yield* query.getThreadDetailById(target)),
+        ];
+        for (const threads of [
+          replay.threads,
+          (yield* query.getSnapshot()).threads,
+          (yield* query.getCommandReadModel()).threads,
+          details,
+        ]) {
+          assert.deepStrictEqual(threads.find((thread) => thread.id === sender)?.peerMessages, {
+            pending: [waiting],
+            receipts: [receipt],
+            inbox: [],
+          });
+          const recipient = threads.find((thread) => thread.id === target);
+          assert.deepStrictEqual(recipient?.peerMessages, {
+            pending: [],
+            receipts: [],
+            inbox: [incoming],
+            deliveredCount: 1,
+          });
+          assert.deepStrictEqual(recipient?.messages, []);
+          assert.deepStrictEqual(recipient?.queuedFollowUps, []);
+        }
+        const shell = yield* query.getShellSnapshot();
+        assert.isTrue(shell.threads.find((row) => row.id === sender)?.pendingPeerMessage);
+        assert.isFalse(shell.threads.find((row) => row.id === target)?.hasPendingApprovals);
+      }).pipe(Effect.provide(makeLayer()));
+    }).pipe(
+      Effect.provide(
+        Layer.provideMerge(
+          ServerConfig.layerTest(process.cwd(), { prefix: "threadlines-peer-restart-" }),
+          NodeServices.layer,
+        ),
+      ),
+    ),
 );

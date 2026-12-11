@@ -169,6 +169,12 @@ export const ThreadSettingsChangeDeviceReportedPayload =
   ContractsThreadSettingsChangeDeviceReportedPayloadSchema;
 export const ThreadSettingsChangeNotesDeliveredPayload =
   ContractsThreadSettingsChangeNotesDeliveredPayloadSchema;
+export {
+  ThreadPeerMessageProposedPayload,
+  ThreadPeerMessageResolvedPayload,
+  ThreadPeerMessageNotesDeliveredPayload,
+  ThreadPeerMessageReceivedPayload,
+} from "@threadlines/contracts";
 export const ThreadSecretRequestCreatedPayload = ContractsThreadSecretRequestCreatedPayloadSchema;
 export const ThreadSecretRequestClaimedPayload = ContractsThreadSecretRequestClaimedPayloadSchema;
 export const ThreadSecretRequestSettledPayload = ContractsThreadSecretRequestSettledPayloadSchema;

@@ -188,6 +188,15 @@ export function makeCannedRoomHandlers(
       more: false,
     })),
     thread_send: answer("thread_send", (input) => ({ outcome: "sent", threadId: input.threadId })),
+    thread_peer_send: answer("thread_peer_send", () => ({
+      outcome: "asked_user",
+      detail: "Waiting for approval in the sending thread.",
+    })),
+    thread_peer_inbox: answer("thread_peer_inbox", () => ({
+      outcome: "ok",
+      notes: [],
+      next: null,
+    })),
     thread_stop: answer("thread_stop", (input) => ({
       outcome: "stopped",
       threadId: input.threadId,

@@ -63,6 +63,7 @@ import {
   applySecretRequestEvent,
   type SecretRequestEvent,
 } from "@threadlines/shared/secretRequestState";
+import { applyPeerMessageEvent, type PeerMessageEvent } from "@threadlines/shared/peerMessageState";
 import { applyWorkflowRunPatch } from "@threadlines/shared/workflowRuns";
 
 import { toProjectorDecodeError, type OrchestrationProjectorDecodeError } from "./Errors.ts";
@@ -88,6 +89,10 @@ import {
   ThreadSettingsChangeSettledPayload,
   ThreadSettingsChangeDeviceReportedPayload,
   ThreadSettingsChangeNotesDeliveredPayload,
+  ThreadPeerMessageProposedPayload,
+  ThreadPeerMessageResolvedPayload,
+  ThreadPeerMessageNotesDeliveredPayload,
+  ThreadPeerMessageReceivedPayload,
   ThreadSecretRequestCreatedPayload,
   ThreadSecretRequestClaimedPayload,
   ThreadSecretRequestSettledPayload,
@@ -244,6 +249,18 @@ function updateSettingsRequests(
         ...base,
         threads: updateThread(base.threads, event.payload.threadId, { settingsRequests: next }),
       };
+}
+
+function updatePeerMessages(
+  base: OrchestrationReadModel,
+  event: PeerMessageEvent,
+): OrchestrationReadModel {
+  const thread = base.threads.find((item) => item.id === event.payload.threadId);
+  if (!thread) return base;
+  const peerMessages = applyPeerMessageEvent(thread.peerMessages, event);
+  return peerMessages === thread.peerMessages
+    ? base
+    : { ...base, threads: updateThread(base.threads, thread.id, { peerMessages }) };
 }
 
 /** Folds one secret-request event into its thread's requests (shared reducer). */
@@ -2142,6 +2159,38 @@ export function projectEvent(
         event.type,
         "payload",
       ).pipe(Effect.map((payload) => updateSettingsRequests(nextBase, { ...event, payload })));
+
+    case "thread.peer-message-proposed":
+      return decodeForEvent(
+        ThreadPeerMessageProposedPayload,
+        event.payload,
+        event.type,
+        "payload",
+      ).pipe(Effect.map((payload) => updatePeerMessages(nextBase, { ...event, payload })));
+
+    case "thread.peer-message-resolved":
+      return decodeForEvent(
+        ThreadPeerMessageResolvedPayload,
+        event.payload,
+        event.type,
+        "payload",
+      ).pipe(Effect.map((payload) => updatePeerMessages(nextBase, { ...event, payload })));
+
+    case "thread.peer-message-received":
+      return decodeForEvent(
+        ThreadPeerMessageReceivedPayload,
+        event.payload,
+        event.type,
+        "payload",
+      ).pipe(Effect.map((payload) => updatePeerMessages(nextBase, { ...event, payload })));
+
+    case "thread.peer-message-notes-delivered":
+      return decodeForEvent(
+        ThreadPeerMessageNotesDeliveredPayload,
+        event.payload,
+        event.type,
+        "payload",
+      ).pipe(Effect.map((payload) => updatePeerMessages(nextBase, { ...event, payload })));
 
     // Agents' requests for keys. No updatedAt bump: a card is not work on the thread.
     case "thread.secret-request-created":

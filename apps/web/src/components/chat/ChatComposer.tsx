@@ -138,6 +138,11 @@ import { useAgentWarmUp } from "../../hooks/useAgentWarmUp";
 import { getThreadInFlightStatus } from "../../lib/threadSort";
 import { ComposerAgentInvitePanel } from "./ComposerAgentInvitePanel";
 import { ComposerChildThreadsPanel } from "./ComposerChildThreadsPanel";
+import {
+  ComposerPeerMessageApproval,
+  PeerMessageReceiptLine,
+  QuietPeerMessageInbox,
+} from "./ComposerPeerMessages";
 import { ComposerScheduleRequestPanel } from "./ComposerScheduleRequestPanel";
 import { ComposerSettingsChangePanel } from "./ComposerSettingsChangePanel";
 import { ComposerSecretRequestPanel } from "./ComposerSecretRequestPanel";
@@ -1307,6 +1312,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     () => shownSettingsChange(activeThread?.settingsRequests),
     [activeThread?.settingsRequests],
   );
+  const peerMessages = activeThread?.peerMessages;
+  const pendingPeerMessage = peerMessages?.pending[0];
+  const latestPeerReceipt = peerMessages?.receipts.at(-1);
+  const peerSenderAgent = pendingPeerMessage
+    ? roomAgentLabels?.get(roomAgentKey(pendingPeerMessage.participantId))?.name
+    : undefined;
   // Keys the agent asked for (`secret_request`): one card at a time, the
   // oldest first, named for the agent that asked as the room names it.
   const pendingSecretRequest = useMemo(() => {
@@ -3942,6 +3953,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
             scheduleComposerCollapseCheck();
           }}
         >
+          {latestPeerReceipt && <PeerMessageReceiptLine receipt={latestPeerReceipt} />}
+          {peerMessages && (
+            <QuietPeerMessageInbox key={routeThreadRef.threadId} notes={peerMessages.inbox} />
+          )}
           {!isComposerCollapsedMobile &&
             (activePendingApproval ? (
               <div className="rounded-t-[11px] border-b border-border/65 bg-muted/20">
@@ -4023,6 +4038,20 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                   agentName={pendingSecretRequest.agentName}
                   position={pendingSecretRequest.position}
                   count={pendingSecretRequest.count}
+                />
+              </div>
+            ) : pendingPeerMessage && activeThread ? (
+              <div className="rounded-t-[11px] border-b border-border/65 bg-muted/20">
+                <ComposerPeerMessageApproval
+                  key={`${routeThreadRef.environmentId}:${routeThreadRef.threadId}:${pendingPeerMessage.requestId}`}
+                  senderTitle={
+                    peerSenderAgent
+                      ? `${activeThread.title} · ${peerSenderAgent}`
+                      : activeThread.title
+                  }
+                  threadRef={routeThreadRef}
+                  request={pendingPeerMessage}
+                  count={peerMessages.pending.length}
                 />
               </div>
             ) : pendingRemoteStart !== null ? (

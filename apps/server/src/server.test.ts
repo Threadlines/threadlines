@@ -3846,6 +3846,54 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
     }).pipe(Effect.provide(NodeHttpServer.layerTest)),
   );
 
+  it.effect(
+    "accepts peer decisions from the desktop and refuses raw HTTP and local browser approvals",
+    () =>
+      Effect.gen(function* () {
+        const commands: string[] = [];
+        yield* buildAppUnderTest({
+          layers: {
+            orchestrationEngine: {
+              dispatch: (command) =>
+                Effect.sync(() => {
+                  commands.push(command.type);
+                  return { sequence: commands.length };
+                }),
+            },
+          },
+        });
+        const decision = {
+          type: "thread.peer-message.respond" as const,
+          requestId: "test-request",
+          decision: "allowOnce" as const,
+          commandId: CommandId.make("test-answer"),
+          threadId: ThreadId.make("sender"),
+          createdAt: "2026-01-01T00:00:00.000Z",
+        };
+        const ownerCookie = yield* getAuthenticatedSessionCookieHeader();
+        const raw = yield* HttpClient.post("/api/orchestration/dispatch", {
+          headers: { cookie: ownerCookie, "content-type": "application/json" },
+          body: HttpBody.text(JSON.stringify(decision), "application/json"),
+        });
+        assert.equal(raw.status, 403);
+        const pairing = yield* HttpClient.post("/api/auth/pairing-token", {
+          headers: { cookie: ownerCookie },
+        });
+        const { credential } = (yield* pairing.json) as { credential: string };
+        const send = (url: string) =>
+          Effect.scoped(
+            withWsRpcClient(url, (client) =>
+              client[ORCHESTRATION_WS_METHODS.dispatchCommand](decision),
+            ),
+          );
+        const rejected = yield* Effect.result(send(yield* getWsServerUrl("/ws", { credential })));
+        assertTrue(rejected._tag === "Failure");
+        assert.include(rejected.failure.message, "message approvals");
+        yield* send(yield* getWsServerUrl("/ws"));
+        assert.deepEqual(commands, [decision.type]);
+      }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  );
+
   it.effect("routes websocket rpc projects.writeFile errors", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;

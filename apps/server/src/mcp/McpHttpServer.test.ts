@@ -1,5 +1,5 @@
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
-import { SideTurnId, ThreadId, ThreadParticipantId } from "@threadlines/contracts";
+import { SideTurnId, ThreadId, ThreadParticipantId, TurnId } from "@threadlines/contracts";
 import { participantSessionKey, sideSessionKey } from "@threadlines/shared/threadParticipants";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -10,7 +10,7 @@ import { McpProtocol, McpServer, Tool, Toolkit } from "effect/ai";
 import { HttpRouter, HttpServer, HttpServerResponse } from "effect/http";
 import type * as NetAddress from "effect/net/NetAddress";
 import * as NodeHttp from "node:http";
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 
 import { AssistantAlerts, type AssistantAlertsShape } from "../assistants/AssistantAlerts.ts";
 import { CommandRuns } from "../commandRuns/CommandRuns.ts";
@@ -36,6 +36,7 @@ import { AnalyticsService } from "../telemetry/Services/AnalyticsService.ts";
 import * as McpHttpServer from "./McpHttpServer.ts";
 import { normalizeMcpHttpResponse } from "./McpHttpServer.ts";
 import * as McpRoomServer from "./McpRoomServer.ts";
+import { confirmOpenCodePeerSend, stageOpenCodePeerSend } from "./openCodePeerMessages.ts";
 import { makeMcpSessionRegistry, mcpSessionRegistry } from "./McpSessionRegistry.ts";
 import { ROOM_TOOL_NAMES } from "./roomToolAccess.ts";
 import { ConnectToolkit } from "../outsideAgents/connectTools.ts";
@@ -353,6 +354,99 @@ const callTool = async (url: string, token: string, name: string, args: object =
 };
 
 describe("MCP endpoints", () => {
+  it("bounds staged peer receipts and drops them after expiry or runtime revocation", async () => {
+    const credential = await Effect.runPromise(
+      mcpSessionRegistry.credentialFor({
+        sessionKey: THREAD,
+        browser: false,
+        room: true,
+        toolDirectory: "staging-test",
+      }),
+    );
+    const scope = await Effect.runPromise(mcpSessionRegistry.resolve(credential.token));
+    if (!scope) throw new Error("Missing test credential");
+    const input = { threadId: "peer", message: "hello" };
+    const confirm = vi.fn(() => Effect.succeed({ outcome: "asked_user", detail: "asked" }));
+    try {
+      const receipts = Array.from({ length: 8 }, () =>
+        stageOpenCodePeerSend(scope, input, confirm),
+      );
+      expect(new Set(receipts).size).toBe(8);
+      expect(stageOpenCodePeerSend(scope, input, confirm)).toBeUndefined();
+      const finish = (receipt: string | undefined) =>
+        Effect.runPromise(
+          confirmOpenCodePeerSend(THREAD, scope.generation, TurnId.make("turn"), input, [
+            { type: "text", text: JSON.stringify({ outcome: "awaiting_provider", receipt }) },
+          ]),
+        );
+      const afterExpiry = Date.now() + 61_000;
+      const clock = vi.spyOn(Date, "now").mockReturnValue(afterExpiry);
+      try {
+        expect((await finish(receipts[0])).outcome).toBe("refused");
+      } finally {
+        clock.mockRestore();
+      }
+      await Effect.runPromise(mcpSessionRegistry.revoke(THREAD, scope.generation));
+      expect((await finish(receipts[1])).outcome).toBe("refused");
+      expect(confirm).not.toHaveBeenCalled();
+    } finally {
+      await Effect.runPromise(mcpSessionRegistry.revoke(THREAD, scope.generation));
+    }
+  });
+  it("stages a shared OpenCode peer send over HTTP and rechecks the original input after its native confirmation", async () => {
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const scrubber = makeSecretScrubber();
+          const base = yield* serve(
+            McpRoomServer.layer.pipe(
+              Layer.provide(
+                roomServerStubs(undefined, { ...ROOM_THREAD, participants: [] }, scrubber),
+              ),
+            ),
+          );
+          const credential = yield* mcpSessionRegistry.credentialFor({
+            sessionKey: THREAD,
+            browser: true,
+            room: true,
+            toolDirectory: "isolated-open-code-test",
+          });
+          yield* Effect.addFinalizer(() =>
+            mcpSessionRegistry.revoke(THREAD, credential.generation),
+          );
+          const input = { threadId: "peer-target", message: "Test value xyz-rec-123456" };
+          const result = yield* Effect.promise(() =>
+            callTool(`${base}/mcp/room`, credential.token, "thread_peer_send", input),
+          );
+          expect(result.isError).toBe(false);
+          expect(result.structuredContent).toMatchObject({
+            outcome: "awaiting_provider",
+            receipt: expect.any(String),
+          });
+          expect(JSON.stringify(result.content)).not.toContain("peer-target");
+          // The scrubber changed after the HTTP handler returned; the adapter must recheck it.
+          scrubber.watch("EXAMPLE_KEY", "xyz-rec-123456");
+          const outcome = yield* confirmOpenCodePeerSend(
+            THREAD,
+            credential.generation,
+            TurnId.make("turn"),
+            input,
+            result.content,
+          );
+          expect(outcome.outcome).toBe("refused");
+          expect(outcome.detail).toContain("EXAMPLE_KEY");
+          const retry = yield* confirmOpenCodePeerSend(
+            THREAD,
+            credential.generation,
+            TurnId.make("turn"),
+            input,
+            result.content,
+          );
+          expect(retry.detail).toContain("could not be verified");
+        }),
+      ).pipe(onLoopback),
+    );
+  });
   it("limits an agent outside work reached: no changes, guide or browser; its room peers keep theirs", async () => {
     const marked = {
       ...ROOM_THREAD,

@@ -32,6 +32,7 @@ import {
   OrchestrationAgentRequestState,
   OrchestrationChildRequestState,
   OrchestrationSecretRequest,
+  PeerMessageState,
   OrchestrationSettingsChangeRequest,
   OrchestrationThreadMove,
   ThreadPendingMove,
@@ -241,6 +242,7 @@ export const ProjectionThread = Schema.Struct({
    * migration 121 decode; absent, null or empty reads as none.
    */
   secretRequests: Schema.optional(Schema.NullOr(Schema.Array(OrchestrationSecretRequest))),
+  peerMessages: Schema.optional(Schema.NullOr(PeerMessageState)),
   /**
    * The user's explicit inbox filing and its stamp. Optional so rows written
    * before migration 042 decode; absent reads as "never filed". Kept as two

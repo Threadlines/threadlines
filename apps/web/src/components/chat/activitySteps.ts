@@ -436,6 +436,12 @@ function roomToolDraft(tool: string, agent: string | null): StepDraft | null {
       return notable(phrase("Started threads", "Starting threads"));
     case "thread_send":
       return notable(phrase("Sent one of its threads a message", "Sending a thread a message"));
+    case "thread_peer_send":
+      return notable(
+        phrase("Requested a message to another thread", "Requesting a message to another thread"),
+      );
+    case "thread_peer_inbox":
+      return routine(phrase("Read quiet messages", "Reading quiet messages"));
     case "thread_stop":
       return notable(phrase("Stopped one of its threads", "Stopping a thread"));
     case "thread_wrap":

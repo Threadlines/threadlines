@@ -499,6 +499,7 @@ export function composerPullRequestThreadHold(
     | "hasPendingApprovals"
     | "pendingChildApproval"
     | "pendingSettingsChange"
+    | "pendingPeerMessage"
     | "pendingSecretRequest"
     | "hasPendingUserInput"
     | "hasActionableProposedPlan"
@@ -513,6 +514,7 @@ export function composerPullRequestThreadHold(
       thread.hasPendingApprovals ||
       thread.pendingChildApproval === true ||
       thread.pendingSettingsChange === true ||
+      thread.pendingPeerMessage === true ||
       thread.pendingSecretRequest === true,
     hasPendingUserInput: thread.hasPendingUserInput,
     hasActionableProposedPlan: thread.hasActionableProposedPlan,

@@ -711,6 +711,46 @@ projectionSnapshotLayer("ProjectionSnapshotQuery", (it) => {
     }),
   );
 
+  it.effect("reads peer approval badges without decoding private message history", () =>
+    Effect.gen(function* () {
+      const query = yield* ProjectionSnapshotQuery;
+      const sql = yield* SqlClient.SqlClient;
+      const id = ThreadId.make("peer-badge-thread");
+      const at = "2026-10-21T00:00:00.000Z";
+      // The sidebar needs only the pending flag, even if the full receipt or inbox
+      // body has a shape this version's thread-detail schema cannot decode.
+      const history = JSON.stringify({ pending: [{}], receipts: [{}], inbox: [{}] });
+      yield* sql`
+        INSERT INTO projection_threads (
+          thread_id, project_id, title, model_selection_json, created_at, updated_at, peer_messages
+        ) VALUES (
+          ${id}, 'peer-badge-project', 'Peer badge', '{"provider":"codex","model":"gpt-5-codex"}',
+          ${at}, ${at}, ${history}
+        )
+      `;
+      const active = (yield* query.getShellSnapshot()).threads.find((thread) => thread.id === id);
+      assert.isTrue(active?.pendingPeerMessage);
+      assert.isTrue(active?.hasPendingApprovals);
+      const one = yield* query.getThreadShellById(id);
+      assert.isTrue(one._tag === "Some" && one.value.pendingPeerMessage);
+      const list = yield* query.listThreadShells({ threadIds: [id] });
+      assert.isTrue(list[0]?.pendingPeerMessage);
+
+      yield* sql`UPDATE projection_threads SET archived_at = ${at} WHERE thread_id = ${id}`;
+      const archived = (yield* query.getArchivedShellSnapshot()).threads.find((t) => t.id === id);
+      assert.isTrue(archived?.pendingPeerMessage);
+
+      yield* sql`
+        UPDATE projection_threads SET peer_messages = json_remove(peer_messages, '$.pending[0]')
+        WHERE thread_id = ${id}
+      `;
+      const cleared = yield* query.listThreadShells({ threadIds: [id], includeArchived: true });
+      assert.isUndefined(cleared[0]?.pendingPeerMessage);
+      assert.isFalse(cleared[0]?.hasPendingApprovals);
+      yield* sql`DELETE FROM projection_threads WHERE thread_id = ${id}`;
+    }),
+  );
+
   it.effect("gives a parent's shell its children on linked computers, started or not", () =>
     Effect.gen(function* () {
       const snapshotQuery = yield* ProjectionSnapshotQuery;

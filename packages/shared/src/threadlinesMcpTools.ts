@@ -49,6 +49,8 @@ export const THREADLINES_MCP_TOOL_INVENTORY = {
     "thread_list",
     "thread_read",
     "thread_send",
+    "thread_peer_send",
+    "thread_peer_inbox",
     "thread_stop",
     "thread_wrap",
     "thread_move",

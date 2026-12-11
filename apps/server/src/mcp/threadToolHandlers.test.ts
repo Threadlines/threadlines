@@ -323,6 +323,67 @@ const ofType = <T extends OrchestrationCommand["type"]>(
 const oneThread = { threads: [{ title: "Check the migration", prompt: "Is it safe?" }] };
 
 describe("thread tool access", () => {
+  it.effect(
+    "withholds an existing quiet inbox after its recipient becomes attached, gains an outside limit, or is read by another participant",
+    () =>
+      Effect.gen(function* () {
+        const note = {
+          requestId: "note",
+          senderThreadId: STRANGER,
+          targetThreadId: PARENT,
+          senderTitle: "Source",
+          message: "For the original recipient",
+          mode: "quiet" as const,
+          createdAt: AT,
+        };
+        const caller = makeThread({ peerMessages: { pending: [], receipts: [], inbox: [note] } });
+        const tools = yield* makeTools({ caller });
+        expect((yield* tools.handlers.thread_peer_inbox(mainCaller(), {})).notes).toEqual([note]);
+        for (const scope of [
+          { ...mainCaller(), participantId: ThreadParticipantId.make("guest") },
+          { ...mainCaller(), outsideLimit: { names: [], projectIds: null } },
+        ]) {
+          expect(yield* tools.handlers.thread_peer_inbox(scope, {})).toMatchObject({
+            outcome: "not_allowed",
+            notes: [],
+          });
+        }
+        tools.setCaller({ ...caller, attachedToParent: true, parentThreadId: STRANGER });
+        expect(yield* tools.handlers.thread_peer_inbox(mainCaller(), {})).toMatchObject({
+          outcome: "not_allowed",
+          notes: [],
+        });
+        tools.setCaller({ ...caller, participants: SOL_ROOM.participants });
+        expect(yield* tools.handlers.thread_peer_inbox(mainCaller(), {})).toMatchObject({
+          outcome: "not_allowed",
+          notes: [],
+        });
+        tools.setCaller({
+          ...caller,
+          outsideWork: [{ participantId: null, connections: [], since: AT, version: 1 }],
+        });
+        expect(yield* tools.handlers.thread_peer_inbox(mainCaller(), {})).toMatchObject({
+          outcome: "not_allowed",
+          notes: [],
+        });
+      }),
+  );
+  it.effect("requires a session-scoped connection for peer requests and inbox reads", () =>
+    Effect.gen(function* () {
+      const tools = yield* makeTools({});
+      const folderScope = { ...mainCaller(), toolDirectory: "/shared-checkout" };
+      expect(
+        (yield* tools.handlers.thread_peer_send(folderScope, {
+          threadId: STRANGER,
+          message: "FYI",
+        })).outcome,
+      ).toBe("not_allowed");
+      expect((yield* tools.handlers.thread_peer_inbox(folderScope, {})).outcome).toBe(
+        "not_allowed",
+      );
+      expect(tools.dispatched).toHaveLength(0);
+    }),
+  );
   it("never lists the thread tools for a side runtime", () => {
     for (const kind of ["ask", "review"] as const) {
       expect(roomToolsFor(kind).some((tool) => tool.startsWith("thread_"))).toBe(false);
@@ -632,18 +693,17 @@ describe("thread_send", () => {
 });
 
 describe("thread_send from the project's lead chat", () => {
-  it.effect("passes a message to a thread the user started, one-way", () =>
+  it.effect("requires provider attribution for a lead pass from a folder-scoped connection", () =>
     Effect.gen(function* () {
       const handMade = makeChild({ id: STRANGER, parentThreadId: null, attachedToParent: false });
       const tools = yield* makeTools({ others: [handMade], leadThreadId: PARENT });
-      const result = yield* tools.handlers.thread_send(mainCaller(), {
-        threadId: STRANGER,
-        message: "Fix the flaky test.",
-      });
-      expect(result).toMatchObject({ outcome: "sent", reportsBack: false, threadId: STRANGER });
-      const [passed] = ofType(tools.dispatched, "thread.lead.pass");
-      expect(passed).toMatchObject({ threadId: PARENT, targetThreadId: STRANGER });
-      expect(ofType(tools.dispatched, "thread.child.send")).toHaveLength(0);
+      const result = yield* tools.handlers.thread_send(
+        { ...mainCaller(), toolDirectory: "/shared-checkout" },
+        { threadId: STRANGER, message: "Fix the flaky test." },
+      );
+      expect(result.outcome).toBe("not_allowed");
+      expect(result.detail).toContain("thread_peer_send");
+      expect(tools.dispatched).toHaveLength(0);
     }),
   );
 

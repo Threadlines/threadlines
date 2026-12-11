@@ -84,6 +84,12 @@ export const orchestrationDispatchRouteLayer = HttpRouter.add(
           }),
       ),
     );
+    if (command.type === "thread.peer-message.respond") {
+      return HttpServerResponse.jsonUnsafe(
+        { error: "Answer this request on the message approval card." },
+        { status: 403 },
+      );
+    }
     const normalized = yield* normalizeDispatchCommand(command);
     const normalizedCommand = writesUserMessage(normalized)
       ? withMessageSentFrom(

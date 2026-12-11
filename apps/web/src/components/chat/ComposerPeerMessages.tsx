@@ -1,0 +1,146 @@
+import type {
+  PeerMessageIncoming,
+  PeerMessageProposal,
+  PeerMessageReceipt,
+  ScopedThreadRef,
+} from "@threadlines/contracts";
+import { ChevronRightIcon, MailIcon } from "lucide-react";
+import { useRef, useState } from "react";
+
+import { readEnvironmentApi } from "~/environmentApi";
+import { newCommandId } from "~/lib/utils";
+import { addComputerNotConnectedNotice } from "../computerConnectionNotices";
+import { Button } from "../ui/button";
+import { failureNotice, toastManager } from "../ui/toast";
+
+type PeerMessageDecision = "allowOnce" | "allowSession" | "deny";
+
+export function ComposerPeerMessageApproval({
+  threadRef,
+  senderTitle,
+  request,
+  count,
+}: {
+  threadRef: ScopedThreadRef;
+  senderTitle: string;
+  request: PeerMessageProposal;
+  count: number;
+}) {
+  const pending = useRef(false);
+  const [sending, setSending] = useState(false);
+
+  async function decide(decision: PeerMessageDecision) {
+    if (pending.current) return;
+    const api = readEnvironmentApi(threadRef.environmentId);
+    if (!api) {
+      addComputerNotConnectedNotice({
+        environmentId: threadRef.environmentId,
+        fallbackLabel: "This computer",
+      });
+      return;
+    }
+    pending.current = true;
+    setSending(true);
+    try {
+      await api.orchestration.dispatchCommand({
+        type: "thread.peer-message.respond",
+        commandId: newCommandId(),
+        threadId: threadRef.threadId,
+        requestId: request.requestId,
+        decision,
+        createdAt: new Date().toISOString(),
+      });
+      // The saved decision removes this request from the thread.
+    } catch (error) {
+      pending.current = false;
+      setSending(false);
+      toastManager.add(failureNotice({ title: "Couldn't save the message decision", error }));
+    }
+  }
+  return (
+    <section aria-label="Message approval" className="min-w-0 px-4 py-3.5 sm:px-5 sm:py-4">
+      <h3 className="text-sm font-medium">Allow this session to send a message?</h3>
+      {count > 1 && <p className="text-xs text-muted-foreground">1 of {count} requests</p>}
+      <dl className="mt-2 grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-sm">
+        <dt className="text-muted-foreground">From</dt>
+        <dd className="min-w-0 wrap-anywhere">{senderTitle}</dd>
+        <dt className="text-muted-foreground">To</dt>
+        <dd className="min-w-0 wrap-anywhere">{request.targetTitle}</dd>
+        <dt className="text-muted-foreground">Delivery</dt>
+        <dd>
+          {request.mode === "wake" ? "Wake if idle, queue if busy" : "Quiet · leave in inbox"}
+        </dd>
+      </dl>
+      <blockquote className="my-2 max-h-36 overflow-y-auto border-l-2 border-border pl-3 text-sm whitespace-pre-wrap wrap-anywhere">
+        {request.message}
+      </blockquote>
+      <details className="text-xs text-muted-foreground">
+        <summary className="w-fit cursor-pointer">Thread IDs</summary>
+        <p className="mt-1 wrap-anywhere">From {threadRef.threadId}</p>
+        <p className="wrap-anywhere">To {request.targetThreadId}</p>
+      </details>
+      <div className="mt-3 flex flex-wrap items-center justify-end gap-2" aria-busy={sending}>
+        <Button variant="ghost" disabled={sending} onClick={() => void decide("deny")}>
+          Deny
+        </Button>
+        {request.canRemember && (
+          <Button variant="outline" disabled={sending} onClick={() => void decide("allowSession")}>
+            Always allow for this session
+          </Button>
+        )}
+        <Button disabled={sending} onClick={() => void decide("allowOnce")}>
+          Allow once
+        </Button>
+      </div>
+    </section>
+  );
+}
+
+export function QuietPeerMessageInbox({ notes }: { notes: ReadonlyArray<PeerMessageIncoming> }) {
+  if (notes.length === 0) return null;
+  return (
+    <details className="group/peer-inbox min-w-0 border-b border-border/65">
+      <summary className="flex min-h-10 cursor-pointer list-none items-center gap-2 px-4 py-2 text-sm font-medium sm:px-5 [&::-webkit-details-marker]:hidden">
+        <MailIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+        Quiet messages ({notes.length})
+        <ChevronRightIcon
+          className="ml-auto size-4 shrink-0 text-muted-foreground group-open/peer-inbox:rotate-90"
+          aria-hidden="true"
+        />
+      </summary>
+      <ul className="max-h-52 divide-y divide-border/60 overflow-y-auto px-4 sm:px-5">
+        {notes.map((note) => (
+          <li key={`${note.senderThreadId}:${note.requestId}`} className="min-w-0 py-2">
+            <p className="text-xs text-muted-foreground wrap-anywhere">
+              From {note.senderTitle} ·{" "}
+              <time dateTime={note.createdAt}>{new Date(note.createdAt).toLocaleString()}</time>
+            </p>
+            <p className="mt-1 text-sm whitespace-pre-wrap wrap-anywhere">{note.message}</p>
+          </li>
+        ))}
+      </ul>
+    </details>
+  );
+}
+
+/** The receipt records acceptance into the recipient's queue or inbox, before a provider runs. */
+export function PeerMessageReceiptLine({ receipt }: { receipt: PeerMessageReceipt }) {
+  const { proposal, decision } = receipt;
+  const quiet = proposal.mode === "quiet";
+  const text =
+    decision === "deny"
+      ? `${quiet ? "Quiet message" : "Wake request"} to ${proposal.targetTitle} denied.`
+      : quiet
+        ? `Message added to the quiet inbox for ${proposal.targetTitle}.`
+        : `Message queued for a turn in ${proposal.targetTitle}.`;
+  return (
+    <p
+      role="status"
+      className="border-b border-border/65 px-4 py-2 text-xs text-muted-foreground wrap-anywhere sm:px-5"
+    >
+      {text}
+      {decision === "allowSession" && " Session approval saved."}
+      {decision === "remembered" && " Sent using this session’s approval."}
+    </p>
+  );
+}

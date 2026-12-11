@@ -9,6 +9,7 @@ import type {
   OrchestrationCommandRequest,
   OrchestrationCommandRun,
   OrchestrationSecretRequest,
+  PeerMessageState,
   OrchestrationSettingsChangeRequest,
   PullRequestMergeMethod,
   ChatFileAttachmentKind,
@@ -276,6 +277,7 @@ export interface Thread {
    * stream only, so absent until it loads. Never holds a value.
    */
   secretRequests?: ReadonlyArray<OrchestrationSecretRequest>;
+  peerMessages?: PeerMessageState;
   /**
    * Child threads (docs/design/child-threads.md): the thread whose agent
    * started this one, kept after it is separated. Absent or null: none.
@@ -306,6 +308,7 @@ export interface Thread {
   pendingSettingsChange?: boolean;
   /** A key its agent asked for is on its card, or being saved. */
   pendingSecretRequest?: boolean;
+  pendingPeerMessage?: boolean;
   /** See ThreadShell.remoteOrigin. */
   remoteOrigin?: ThreadRemoteOrigin | null;
   /** See ThreadShell.move. */
@@ -437,6 +440,7 @@ export interface ThreadShell {
   pendingSettingsChange?: boolean;
   /** A key its agent asked for is on its card, or being saved. */
   pendingSecretRequest?: boolean;
+  pendingPeerMessage?: boolean;
   /**
    * Started by an agent on a linked computer: which computer and thread.
    * Absent or null: started on this thread's own computer.
@@ -579,6 +583,7 @@ export interface SidebarThreadSummary {
   pendingSettingsChange?: boolean;
   /** See ThreadShell.pendingSecretRequest. */
   pendingSecretRequest?: boolean;
+  pendingPeerMessage?: boolean;
   /** Current status of the thread's long-running goal, if any. */
   goalStatus?: ThreadGoalStatus | null;
   /**

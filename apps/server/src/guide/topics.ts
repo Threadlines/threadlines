@@ -103,6 +103,9 @@ Whether the thread's agent may bring in another model on its own is {place:threa
       "subthread",
       "thread_start",
       "thread_wrap",
+      "thread_peer_send",
+      "thread_peer_inbox",
+      "quiet message",
       "spawn",
       "parallel",
       "delegate",
@@ -120,6 +123,8 @@ A started thread works in a worktree of its own; in a project without git it sha
 A started thread gets at most its parent's access level, or a lower one the agent asks for, and the parent's model unless the agent picks another. On a model already in the room it runs at the reasoning you set for that agent there, unless the agent or you name another level; the approval card shows the level. With computers linked in Fleet, an agent can also start a thread on another computer, if that computer allows it ({place:fleet.worksWith}).
 
 A thread on another computer stays under its parent on both computers and shows how it is doing there, even after its answer came back. Once its answer reached the parent it wraps up and moves to Wrapped like any other, unless someone picked it up again there. Its row has Wrap up (and Reopen in Wrapped), which applies on both computers. Clicking its row or its tab opens it read through the link, even when this app isn't connected to that computer: you see what was asked and what its agent answered, but not its tool steps, and you can't reply there. Connect this app to that computer to work in it.
+
+An agent can also request a message to an independent thread in the same project on this computer. The sending chat shows the recipient, text and delivery mode. Allow once sends this message. Always allow for this session approves later messages from the same sending session. Deny discards the request. A wake message starts an idle recipient or queues for its next turn. A quiet message stays in the recipient's inbox and the agent can read it when it next works.
 
 A project's lead chat is a thread set up to coordinate the project; see the lead chat topic.`,
   },
@@ -141,7 +146,7 @@ A project's lead chat is a thread set up to coordinate the project; see the lead
 
 Any thread can be the lead. The first time a thread in a project with no lead starts threads of its own, a line under its tabs offers to make it the lead; close it and it doesn't come back for that project. Or use "Make this the lead chat" in a thread's menu (right-click its row, or click the title above the chat), or the command palette. The project's menu in the project picker has Open lead chat, or New lead chat, which starts a thread in the project folder and makes it the lead. "Go to lead chat" in the command palette opens it.
 
-The lead can also pass a message to a thread you started by hand in the project. That is one-way: the thread works on it and answers there, not back in the lead, and it can't start threads of its own for it until you write there (and neither can the threads it messages). The lead can't pass work into a room, a thread another thread still owns, or one you stopped. A pass never runs with more access than the lead had.
+Like other independent threads, the lead can ask to message an eligible thread in the project. The sending session's approval applies. The recipient answers in its own chat.
 
 When an agent asks to start several threads, the card has a checkbox per thread, so you can start some and leave the rest; the agent is told which.
 

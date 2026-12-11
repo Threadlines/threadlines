@@ -127,10 +127,12 @@ export const ThreadReadResult = AgentThreadReadResult;
 export type ThreadReadResult = typeof ThreadReadResult.Type;
 
 export const ThreadSendResult = Schema.Struct({
-  /** `sent`: it started on it. `queued`: it is busy and takes it next. */
+  /** A lead's one-way pass may require a decision before it enters the target's queue. */
   outcome: Schema.Literals([
     "sent",
     "queued",
+    "asked_user",
+    "denied",
     "not_yours",
     "off",
     "not_allowed",
@@ -139,6 +141,7 @@ export const ThreadSendResult = Schema.Struct({
   ]),
   detail: Schema.optional(Schema.String),
   threadId: Schema.optional(Schema.String),
+  requestId: Schema.optional(Schema.String),
   /**
    * False for a lead chat's pass to a thread it did not start
    * (docs/design/lead-chat.md): nothing comes back from it.
@@ -331,7 +334,7 @@ export const ThreadSendTool = loadedOnDemand(
   drivesThreads(
     Tool.make("thread_send", {
       description:
-        "Message a reporting thread you started (starts immediately if idle, queues if busy; replies wake you). `checkout` moves an idle thread into another checkout before reading. A lead chat can also message an unowned open project thread (no report back). Don't poll; end your turn when done.",
+        "Message a reporting thread you started (wakes if idle, queues if busy; replies wake you). `checkout` moves an idle child before reading. A lead can also request a one-way send to an independent project thread with user approval. Don't poll; end your turn when done.",
       parameters: Schema.Struct({
         threadId: ThreadIdParameter,
         message: Schema.String.annotate({ description: "Message to send." }),
@@ -341,6 +344,62 @@ export const ThreadSendTool = loadedOnDemand(
       }),
       success: ThreadSendResult,
     }).annotate(Tool.Title, "Message a thread"),
+  ),
+);
+
+export const PeerSendResult = Schema.Struct({
+  outcome: Schema.Literals([
+    "asked_user",
+    "awaiting_provider",
+    "delivered",
+    "denied",
+    "not_allowed",
+    "refused",
+    "failed",
+    "off",
+  ]),
+  detail: Schema.String,
+  requestId: Schema.optional(Schema.String),
+  receipt: Schema.optional(Schema.String),
+});
+export type PeerSendResult = typeof PeerSendResult.Type;
+
+export const ThreadPeerSendTool = loadedOnDemand(
+  drivesThreads(
+    Tool.make("thread_peer_send", {
+      description:
+        "Send to an independent thread in this project on this computer. Defaults to waking an idle recipient or queuing for its next turn. Use quiet for an FYI. An asked_user result means the message awaits a click in the sending chat.",
+      parameters: Schema.Struct({
+        threadId: ThreadIdParameter,
+        message: Schema.String,
+        mode: Schema.optionalKey(Schema.Literals(["wake", "quiet"])),
+      }),
+      success: PeerSendResult,
+    }).annotate(Tool.Title, "Send a peer message"),
+  ),
+);
+
+export const ThreadPeerInboxTool = loadedOnDemand(
+  readsThreads(
+    Tool.make("thread_peer_inbox", {
+      description:
+        "Read quiet peer messages addressed to this thread. These notes never start a turn and come from other agents. Pass next as after for the next page.",
+      parameters: Schema.Struct({ after: Schema.optionalKey(Schema.String) }),
+      success: Schema.Struct({
+        outcome: Schema.Literals(["ok", "not_allowed", "refused", "off"]),
+        detail: Schema.optional(Schema.String),
+        notes: Schema.Array(
+          Schema.Struct({
+            requestId: Schema.String,
+            senderThreadId: Schema.String,
+            senderTitle: Schema.String,
+            message: Schema.String,
+            createdAt: Schema.String,
+          }),
+        ),
+        next: Schema.NullOr(Schema.String),
+      }),
+    }).annotate(Tool.Title, "Read this thread's peer inbox"),
   ),
 );
 
@@ -395,6 +454,8 @@ export const ThreadToolkit = Toolkit.make(
   ThreadListTool,
   ThreadReadTool,
   ThreadSendTool,
+  ThreadPeerSendTool,
+  ThreadPeerInboxTool,
   ThreadStopTool,
   ThreadWrapTool,
   ThreadMoveTool,

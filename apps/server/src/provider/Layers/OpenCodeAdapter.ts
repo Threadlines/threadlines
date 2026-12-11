@@ -105,10 +105,11 @@ import { agentDeviceGuardLookup } from "../agentDeviceGuardLookup.ts";
 import { agentGitGuardLookup } from "../agentGitGuardLookup.ts";
 import { buildDeviceInstructions } from "../deviceInstructions.ts";
 import { buildGuideInstructions } from "../../mcp/guideTools.ts";
-import { roomEndpointGrant } from "../../mcp/roomToolAccess.ts";
+import { ROOM_MCP_SERVER_NAME, roomEndpointGrant } from "../../mcp/roomToolAccess.ts";
 import { buildScheduleInstructions } from "../../mcp/scheduleTools.ts";
 import { ensurePageAssetsDir } from "../../pages/PageStore.ts";
 import { mcpSessionRegistry } from "../../mcp/McpSessionRegistry.ts";
+import { confirmOpenCodePeerSend } from "../../mcp/openCodePeerMessages.ts";
 import { isLinkedWorktreeCheckout } from "../../vcs/CheckoutPresence.ts";
 import {
   ProviderAdapterProcessError,
@@ -282,6 +283,8 @@ interface ToolCall {
   readonly identity: OpenCodeToolIdentity;
   readonly turnId: TurnId | undefined;
   input: unknown;
+  /** Only the root's live start/called events can identify a staged message. History is for display. */
+  livePeerCall?: { input?: unknown };
   done: boolean;
 }
 
@@ -346,6 +349,7 @@ interface SessionContext {
   /** Per-session FIFO queue so one thread's HTTP work never blocks another thread's SSE stream. */
   readonly eventQueue: Queue.Queue<SessionSignalItem>;
   readonly toolKey: string;
+  roomCredentialGeneration?: number;
   /** Whether Threadlines' local loopback MCP servers are attached for this session. */
   localToolServers: boolean;
   /** The room endpoint is attached: every room tool, or the app guide alone (roomEndpointGrant). */
@@ -1299,6 +1303,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
       Effect.gen(function* () {
         if (tool.done) return;
         tool.done = true;
+        delete tool.livePeerCall;
         if (
           !outcome.failed &&
           tool.sessionId === ctx.rootSessionId &&
@@ -2419,13 +2424,29 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
             yield* completeBlock(ctx, block, event.data.text);
             return;
           }
-          case "session.tool.input.started":
-            yield* toolStarted(ctx, event.data.sessionID, event.data.id, event.data.name);
+          case "session.tool.input.started": {
+            const tool = yield* toolStarted(
+              ctx,
+              event.data.sessionID,
+              event.data.id,
+              event.data.name,
+            );
+            if (
+              isRoot &&
+              tool.sessionId === ctx.rootSessionId &&
+              tool.name === event.data.name &&
+              tool.name === `${openCodeRoomServerName(ctx.toolKey)}_thread_peer_send` &&
+              !tool.done
+            ) {
+              tool.livePeerCall ??= {};
+            }
             return;
+          }
           case "session.tool.called": {
             const tool = ctx.tools.get(event.data.id);
-            if (!tool) return;
+            if (!tool || tool.sessionId !== event.data.sessionID || tool.done) return;
             tool.input = event.data.input;
+            if (isRoot && tool.livePeerCall) tool.livePeerCall.input = event.data.input;
             yield* toolUpdated(ctx, tool);
             return;
           }
@@ -2443,7 +2464,37 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
           }
           case "session.tool.success": {
             const tool = ctx.tools.get(event.data.id);
-            if (!tool) return;
+            if (!tool || tool.sessionId !== event.data.sessionID || tool.done) return;
+            if (
+              tool.identity.mcp?.server === ROOM_MCP_SERVER_NAME &&
+              tool.identity.mcp.tool === "thread_peer_send"
+            ) {
+              const roomServer = openCodeRoomServerName(ctx.toolKey);
+              const result =
+                isRoot &&
+                tool.name === `${roomServer}_thread_peer_send` &&
+                toolServerOwners.get(roomServer) === ctx &&
+                ctx.roomCredentialGeneration !== undefined &&
+                !ctx.stopped &&
+                tool.turnId !== undefined &&
+                tool.turnId === ctx.activeTurn?.turnId
+                  ? yield* confirmOpenCodePeerSend(
+                      ctx.threadId,
+                      ctx.roomCredentialGeneration,
+                      tool.turnId,
+                      tool.livePeerCall?.input,
+                      event.data.content,
+                    )
+                  : {
+                      outcome: "refused",
+                      detail: "Only this session's active agent can confirm its own peer send.",
+                    };
+              yield* toolFinished(ctx, tool, {
+                failed: ["refused", "not_allowed", "failed", "off"].includes(result.outcome),
+                content: [{ type: "text", text: JSON.stringify(result) }],
+              });
+              return;
+            }
             const metadata = isRecord(event.data.metadata) ? event.data.metadata : {};
             // A shell moved to the background reports success right away and
             // keeps running; it is a background task until its shell exits.
@@ -2492,7 +2543,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
           }
           case "session.tool.failed": {
             const tool = ctx.tools.get(event.data.id);
-            if (!tool) return;
+            if (!tool || tool.sessionId !== event.data.sessionID || tool.done) return;
             ctx.approvalPreviews.delete(tool.callId);
             const type = event.data.error?.type;
             yield* toolFinished(ctx, tool, {
@@ -4022,6 +4073,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
               // `directory` can call these, so a limit on one limits all.
               toolDirectory: directory,
             });
+            ctx.roomCredentialGeneration = credential.generation;
             yield* Scope.addFinalizer(
               scope,
               mcpSessionRegistry.revoke(input.threadId, credential.generation),

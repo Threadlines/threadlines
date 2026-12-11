@@ -34,7 +34,7 @@ type GoalWaitFacts = Pick<
   OrchestrationThread,
   "childRequests" | "settingsRequests" | "agentRequests" | "commandRequests" | "commandRuns"
 > &
-  Partial<Pick<OrchestrationThread, "secretRequests" | "activities">>;
+  Partial<Pick<OrchestrationThread, "secretRequests" | "activities" | "peerMessages">>;
 
 /**
  * A run whose output goes back to the agent by itself and hasn't yet: still
@@ -93,6 +93,7 @@ export function goalWaitOf(thread: GoalWaitFacts, scheduleAnswerWaiting: boolean
     hasPendingChildApproval(thread.childRequests) ||
     hasPendingSettingsChange(thread.settingsRequests) ||
     hasPendingSecretRequest(thread.secretRequests) ||
+    (thread.peerMessages?.pending.length ?? 0) > 0 ||
     awaitingInvite(thread.agentRequests) !== undefined ||
     hasWaitingCommandCard(thread) ||
     hasWaitingNonBlockingQuestion(thread.activities)
@@ -199,6 +200,7 @@ export function goalWaitPauseLabel(thread: {
   readonly pendingChildApproval?: boolean | undefined;
   readonly pendingSettingsChange?: boolean | undefined;
   readonly pendingSecretRequest?: boolean | undefined;
+  readonly pendingPeerMessage?: boolean | undefined;
   readonly pendingScheduleApproval?: boolean | undefined;
   readonly pendingCommandRequest?: boolean | undefined;
   readonly hasPendingUserInput?: boolean | undefined;
@@ -208,6 +210,7 @@ export function goalWaitPauseLabel(thread: {
     thread.pendingChildApproval === true ||
     thread.pendingSettingsChange === true ||
     thread.pendingSecretRequest === true ||
+    thread.pendingPeerMessage === true ||
     thread.pendingScheduleApproval === true ||
     thread.pendingCommandRequest === true ||
     thread.hasPendingUserInput === true;

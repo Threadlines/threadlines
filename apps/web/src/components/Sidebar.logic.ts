@@ -99,6 +99,7 @@ type ThreadStatusInput = Pick<
   | "pendingChildApproval"
   | "pendingScheduleApproval"
   | "pendingSettingsChange"
+  | "pendingPeerMessage"
   | "pendingSecretRequest"
   | "awaitedChildThreadCount"
   | "checkBacks"
@@ -377,6 +378,7 @@ export function resolveThreadStatusPill(input: {
     thread.pendingChildApproval === true ||
     thread.pendingScheduleApproval === true ||
     thread.pendingSettingsChange === true ||
+    thread.pendingPeerMessage === true ||
     thread.pendingSecretRequest === true
   ) {
     return PENDING_APPROVAL_PILL;
@@ -694,6 +696,7 @@ type InboxLifecycleInput = Pick<
   | "pendingChildApproval"
   | "pendingScheduleApproval"
   | "pendingSettingsChange"
+  | "pendingPeerMessage"
   | "pendingSecretRequest"
   | "awaitedChildThreadCount"
   | "handedBackTurnId"
@@ -1826,6 +1829,7 @@ export function stillGoingInputOfSummary(
     waitsOnUser:
       thread.hasPendingApprovals ||
       thread.pendingSettingsChange === true ||
+      thread.pendingPeerMessage === true ||
       thread.pendingSecretRequest === true ||
       thread.pendingScheduleApproval === true ||
       thread.hasPendingUserInput ||

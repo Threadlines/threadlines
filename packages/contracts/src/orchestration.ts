@@ -680,6 +680,8 @@ export const ThreadMessageOrigin = Schema.Struct({
    * Only a pass carries it.
    */
   ceiling: Schema.optional(LeadPassCeiling),
+  /** A user-approved message from a peer instead of an assignment from a project lead. */
+  peer: Schema.optional(Schema.Literal(true)),
   /** A pass: the lead's agent that passed it (a room's agent), for its notes. Absent: its own. */
   passedBy: Schema.optional(ThreadParticipantId),
   /**
@@ -1821,6 +1823,53 @@ export const SettingsChangeClaim = Schema.Struct({
   deviceLabel: TrimmedNonEmptyString,
 });
 export type SettingsChangeClaim = typeof SettingsChangeClaim.Type;
+
+/** The exact request the user reviews on the sending thread. */
+export const PeerMessageProposal = Schema.Struct({
+  runtimeAgentId: TrimmedNonEmptyString,
+  requestId: TrimmedNonEmptyString,
+  senderThreadId: ThreadId,
+  targetThreadId: ThreadId,
+  targetTitle: Schema.String,
+  message: TrimmedNonEmptyString,
+  mode: Schema.Literals(["wake", "quiet"]),
+  turnId: TurnId,
+  participantId: Schema.NullOr(ThreadParticipantId),
+  sessionKey: TrimmedNonEmptyString,
+  canRemember: Schema.Boolean,
+  ceiling: LeadPassCeiling,
+  createdAt: IsoDateTime,
+});
+export type PeerMessageProposal = typeof PeerMessageProposal.Type;
+
+export const PeerMessageReceipt = Schema.Struct({
+  proposal: PeerMessageProposal,
+  decision: Schema.Literals(["allowOnce", "allowSession", "deny", "remembered"]),
+  createdAt: IsoDateTime,
+});
+export type PeerMessageReceipt = typeof PeerMessageReceipt.Type;
+
+/** Visible in the recipient's inbox without starting a provider turn. */
+export const PeerMessageIncoming = Schema.Struct({
+  requestId: TrimmedNonEmptyString,
+  senderThreadId: ThreadId,
+  senderTitle: Schema.String,
+  targetThreadId: ThreadId,
+  message: TrimmedNonEmptyString,
+  mode: Schema.Literal("quiet"),
+  createdAt: IsoDateTime,
+});
+export type PeerMessageIncoming = typeof PeerMessageIncoming.Type;
+
+export const PeerMessageState = Schema.Struct({
+  pending: Schema.Array(PeerMessageProposal),
+  receipts: Schema.Array(PeerMessageReceipt),
+  inbox: Schema.Array(PeerMessageIncoming),
+  /** Number of entries from the front of the inbox already sent to its agent. */
+  deliveredCount: Schema.optional(NonNegativeInt),
+});
+export type PeerMessageState = typeof PeerMessageState.Type;
+export const EMPTY_PEER_MESSAGE_STATE: PeerMessageState = { pending: [], receipts: [], inbox: [] };
 
 /** An agent's settings change on its thread, from the card to the note it gets back. */
 export const OrchestrationSettingsChangeRequest = Schema.Struct({
@@ -3413,6 +3462,7 @@ export const OrchestrationThread = Schema.Struct({
     Schema.optional,
     Schema.withDecodingDefault(Effect.succeed([])),
   ),
+  peerMessages: Schema.optional(PeerMessageState),
   /** Settings changes its agents asked for: see OrchestrationSettingsChangeRequest. */
   settingsRequests: Schema.Array(OrchestrationSettingsChangeRequest).pipe(
     Schema.optional,
@@ -3609,6 +3659,7 @@ export const OrchestrationThreadShell = Schema.Struct({
   pendingChildApproval: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   /** A settings change its agent asked for is on its card, or being made. */
   pendingSettingsChange: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  pendingPeerMessage: Schema.optional(Schema.Boolean),
   /** A key its agent asked for is on its card, or being saved. */
   pendingSecretRequest: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   /**
@@ -4597,6 +4648,16 @@ const ThreadChildRequestRespondCommand = Schema.Struct({
   createdAt: IsoDateTime,
 });
 
+/** The signed-in app answers the exact proposal already recorded on this sending thread. */
+const ThreadPeerMessageRespondCommand = Schema.Struct({
+  type: Schema.Literal("thread.peer-message.respond"),
+  commandId: CommandId,
+  threadId: ThreadId,
+  requestId: TrimmedNonEmptyString,
+  decision: Schema.Literals(["allowOnce", "allowSession", "deny"]),
+  createdAt: IsoDateTime,
+});
+
 /**
  * Child threads: separate a thread from its parent's family ("Make it its own
  * thread"), or put it back. Anything its parent was still owed from it is
@@ -4818,6 +4879,7 @@ const DispatchableClientOrchestrationCommand = Schema.Union([
   ThreadUserInputRespondCommand,
   ThreadAgentInviteRespondCommand,
   ThreadChildRequestRespondCommand,
+  ThreadPeerMessageRespondCommand,
   ThreadParentAttachmentSetCommand,
   ThreadChildrenStopCommand,
   ThreadCheckpointRevertCommand,
@@ -4872,6 +4934,7 @@ export const ClientOrchestrationCommand = Schema.Union([
   ClientThreadUserInputRespondCommand,
   ThreadAgentInviteRespondCommand,
   ThreadChildRequestRespondCommand,
+  ThreadPeerMessageRespondCommand,
   ThreadParentAttachmentSetCommand,
   ThreadChildrenStopCommand,
   ThreadCheckpointRevertCommand,
@@ -5082,6 +5145,32 @@ const ThreadCommandRequestCreateCommand = Schema.Struct({
   commandId: CommandId,
   threadId: ThreadId,
   request: CommandRequestPublication,
+  createdAt: IsoDateTime,
+});
+
+/** Server only: the peer-message tool has authenticated the source of this proposal. */
+export const PEER_MESSAGE_CHAR_LIMIT = 16_000;
+const ThreadPeerMessageRequestCommand = Schema.Struct({
+  type: Schema.Literal("thread.peer-message.request"),
+  runtimeAgentId: TrimmedNonEmptyString,
+  expectedSessionKey: TrimmedNonEmptyString,
+  commandId: CommandId,
+  threadId: ThreadId,
+  turnId: TurnId,
+  participantId: Schema.NullOr(ThreadParticipantId),
+  targetThreadId: ThreadId,
+  requestId: TrimmedNonEmptyString,
+  message: TrimmedNonEmptyString.check(Schema.isMaxLength(PEER_MESSAGE_CHAR_LIMIT)),
+  mode: Schema.Literals(["wake", "quiet"]),
+  createdAt: IsoDateTime,
+});
+
+/** A turn carrying these quiet messages was accepted by the recipient's provider. */
+const ThreadPeerMessageDeliverNotesCommand = Schema.Struct({
+  type: Schema.Literal("thread.peer-message.deliver-notes"),
+  commandId: CommandId,
+  threadId: ThreadId,
+  through: NonNegativeInt,
   createdAt: IsoDateTime,
 });
 
@@ -6358,6 +6447,8 @@ const InternalOrchestrationCommand = Schema.Union([
   ThreadProposedPlanUpsertCommand,
   ThreadPagePublishCommand,
   ThreadCommandRequestCreateCommand,
+  ThreadPeerMessageRequestCommand,
+  ThreadPeerMessageDeliverNotesCommand,
   ThreadSettingsChangeRequestCommand,
   ThreadSettingsChangeClaimCommand,
   ThreadSettingsChangeSettleCommand,
@@ -6492,6 +6583,10 @@ export const OrchestrationEventType = Schema.Literals([
   "thread.settings-change-settled",
   "thread.settings-change-device-reported",
   "thread.settings-change-notes-delivered",
+  "thread.peer-message-proposed",
+  "thread.peer-message-resolved",
+  "thread.peer-message-received",
+  "thread.peer-message-notes-delivered",
   "thread.secret-request-created",
   "thread.secret-request-claimed",
   "thread.secret-request-settled",
@@ -7493,6 +7588,26 @@ export const ThreadSettingsChangeNotesDeliveredPayload = Schema.Struct({
   deliveredAt: IsoDateTime,
 });
 
+export const ThreadPeerMessageProposedPayload = Schema.Struct({
+  threadId: ThreadId,
+  proposal: PeerMessageProposal,
+});
+
+export const ThreadPeerMessageResolvedPayload = Schema.Struct({
+  threadId: ThreadId,
+  receipt: PeerMessageReceipt,
+});
+
+export const ThreadPeerMessageNotesDeliveredPayload = Schema.Struct({
+  threadId: ThreadId,
+  through: NonNegativeInt,
+});
+
+export const ThreadPeerMessageReceivedPayload = Schema.Struct({
+  threadId: ThreadId,
+  incoming: PeerMessageIncoming,
+});
+
 /** The new request is waiting; the waiting one with the same name and use is replaced. */
 export const ThreadSecretRequestCreatedPayload = Schema.Struct({
   threadId: ThreadId,
@@ -8082,6 +8197,26 @@ export const OrchestrationEvent = Schema.Union([
     ...EventBaseFields,
     type: Schema.Literal("thread.settings-change-notes-delivered"),
     payload: ThreadSettingsChangeNotesDeliveredPayload,
+  }),
+  Schema.Struct({
+    ...EventBaseFields,
+    type: Schema.Literal("thread.peer-message-proposed"),
+    payload: ThreadPeerMessageProposedPayload,
+  }),
+  Schema.Struct({
+    ...EventBaseFields,
+    type: Schema.Literal("thread.peer-message-resolved"),
+    payload: ThreadPeerMessageResolvedPayload,
+  }),
+  Schema.Struct({
+    ...EventBaseFields,
+    type: Schema.Literal("thread.peer-message-notes-delivered"),
+    payload: ThreadPeerMessageNotesDeliveredPayload,
+  }),
+  Schema.Struct({
+    ...EventBaseFields,
+    type: Schema.Literal("thread.peer-message-received"),
+    payload: ThreadPeerMessageReceivedPayload,
   }),
   Schema.Struct({
     ...EventBaseFields,
