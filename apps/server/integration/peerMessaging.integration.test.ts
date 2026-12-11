@@ -115,7 +115,10 @@ describe("peer messages between independent local threads", () => {
           const handlers = makeThreadToolHandlers({
             engine: harness.engine,
             readThread,
-            readThreadShell: () => Effect.die("Unexpected shell lookup"),
+            readThreadShell: (id) =>
+              harness.snapshotQuery
+                .getThreadShellById(id)
+                .pipe(Effect.map(Option.getOrUndefined), Effect.orDie),
             listProjectThreads: () => Effect.die("Unexpected thread listing"),
             readProject: (id) =>
               harness.snapshotQuery

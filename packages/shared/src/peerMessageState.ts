@@ -9,6 +9,26 @@ export type PeerMessageEvent = Extract<
   { type: `thread.peer-message-${string}` }
 >;
 
+/** Settled decisions kept besides session approvals: enough to answer a retry in the same turn. */
+export const PEER_MESSAGE_RECEIPTS_KEPT = 10;
+
+/**
+ * Settled receipts carry the whole message, so only the latest few are kept,
+ * plus the newest session approval for each sending session (what later sends
+ * are checked against). Without a cap a busy sender's state grows without end
+ * and is rewritten on every thread update.
+ */
+function trimReceipts(receipts: PeerMessageState["receipts"]): PeerMessageState["receipts"] {
+  if (receipts.length <= PEER_MESSAGE_RECEIPTS_KEPT) return receipts;
+  const recentFrom = receipts.length - PEER_MESSAGE_RECEIPTS_KEPT;
+  const newestGrant = new Map<string, number>();
+  receipts.forEach((item, index) => {
+    if (item.decision === "allowSession") newestGrant.set(item.proposal.sessionKey, index);
+  });
+  const grants = new Set(newestGrant.values());
+  return receipts.filter((_, index) => index >= recentFrom || grants.has(index));
+}
+
 /** Fold trusted events for engine replay, SQLite snapshots and live clients. */
 export function applyPeerMessageEvent(
   current: PeerMessageState | null | undefined,
@@ -32,7 +52,7 @@ export function applyPeerMessageEvent(
       return {
         ...state,
         pending: state.pending.filter((item) => item.requestId !== requestId),
-        receipts: [...state.receipts, receipt],
+        receipts: trimReceipts([...state.receipts, receipt]),
       };
     }
     case "thread.peer-message-notes-delivered": {

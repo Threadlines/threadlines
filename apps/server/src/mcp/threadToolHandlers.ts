@@ -356,6 +356,22 @@ const childHasWork = (child: OrchestrationThread, parent: OrchestrationThread) =
     (request) => request.childThreadId === child.id && request.status !== "awaiting_user",
   );
 
+/** What thread_peer_send reports for a request that already stands. */
+const peerSendStanding = (
+  standing: "asked_user" | "denied" | "delivered",
+  mode: "wake" | "quiet",
+) => ({
+  outcome: standing,
+  detail:
+    standing === "asked_user"
+      ? "An approval card is waiting in this thread. The message has not been delivered."
+      : standing === "denied"
+        ? "The user denied this message."
+        : mode === "quiet"
+          ? "Delivered to the recipient's quiet inbox."
+          : "Accepted into the recipient's turn queue.",
+});
+
 /** Whether a message sent now waits behind other work in the child. */
 const childIsBusy = (child: OrchestrationThread, parent: OrchestrationThread) =>
   child.latestTurn?.state === "running" ||
@@ -1867,7 +1883,7 @@ export function makeThreadToolHandlers(deps: ThreadToolDeps) {
           }
           // Queued only while it waits behind a running turn there, as before approvals.
           const { requestId } = pass;
-          const after = requestId === undefined ? undefined : yield* deps.readThread(targetId);
+          const after = requestId === undefined ? undefined : yield* deps.readThreadShell(targetId);
           const wakeId =
             requestId === undefined
               ? undefined
@@ -2069,9 +2085,14 @@ export function makeThreadToolHandlers(deps: ThreadToolDeps) {
           message,
         ]),
       );
+      // Asked already in this turn: say where it stands instead of asking again.
+      const known = peerMessageStanding(latched.thread, requestId);
+      if (known !== undefined) return { requestId, ...peerSendStanding(known, mode) };
+      // A fresh command each attempt, so a refusal (the destination was busy
+      // moving, say) doesn't block a retry once the user fixes it.
       const rejected = yield* dispatch({
         type: "thread.peer-message.request",
-        commandId: CommandId.make(`server:peer-request:${requestId}`),
+        commandId: CommandId.make(`server:peer-request:${requestId}:${crypto.randomUUID()}`),
         threadId: scope.threadId,
         participantId: scope.participantId,
         turnId: latched.turnId,
@@ -2083,9 +2104,10 @@ export function makeThreadToolHandlers(deps: ThreadToolDeps) {
         expectedSessionKey,
         createdAt: yield* nowIso,
       });
-      if (rejected !== undefined) return { requestId, ...rejected };
       const source = yield* deps.readThread(scope.threadId);
       const standing = source && peerMessageStanding(source, requestId);
+      // An identical call that got there first leaves this one with nothing new to record.
+      if (rejected !== undefined && standing === undefined) return { requestId, ...rejected };
       if (standing === undefined)
         return {
           requestId,
@@ -2093,15 +2115,7 @@ export function makeThreadToolHandlers(deps: ThreadToolDeps) {
           detail:
             "The request was recorded but its current status is unavailable. Check the sending chat before retrying.",
         };
-      const detail =
-        standing === "asked_user"
-          ? "An approval card is waiting in this thread. The message has not been delivered."
-          : standing === "denied"
-            ? "The user denied this message."
-            : mode === "quiet"
-              ? "Delivered to the recipient's quiet inbox."
-              : "Accepted into the recipient's turn queue.";
-      return { requestId, outcome: standing, detail };
+      return { requestId, ...peerSendStanding(standing, mode) };
     });
 
   const threadPeerInbox = (

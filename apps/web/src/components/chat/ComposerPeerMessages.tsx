@@ -1,4 +1,5 @@
 import {
+  PEER_MESSAGE_ALREADY_DECIDED,
   PEER_MESSAGE_UNTRUSTED_CLIENT_DETAIL,
   type PeerMessageIncoming,
   type PeerMessageProposal,
@@ -6,7 +7,7 @@ import {
   type ScopedThreadRef,
 } from "@threadlines/contracts";
 import { ChevronRightIcon, MailIcon } from "lucide-react";
-import { useRef, useState } from "react";
+import { memo, useRef, useState } from "react";
 
 import { readEnvironmentApi } from "~/environmentApi";
 import { newCommandId } from "~/lib/utils";
@@ -63,12 +64,9 @@ export function ComposerPeerMessageApproval({
         useStore.getState(),
         threadRef,
       )?.peerMessages?.pending.some((item) => item.requestId === request.requestId);
-      if (stillPending === false) return;
-      if (
-        String(error instanceof Error ? error.message : error).includes(
-          PEER_MESSAGE_UNTRUSTED_CLIENT_DETAIL,
-        )
-      ) {
+      const reason = String(error instanceof Error ? error.message : error);
+      if (stillPending === false || reason.includes(PEER_MESSAGE_ALREADY_DECIDED)) return;
+      if (reason.includes(PEER_MESSAGE_UNTRUSTED_CLIENT_DETAIL)) {
         setAllowRefused(true);
         return;
       }
@@ -123,7 +121,12 @@ export function ComposerPeerMessageApproval({
   );
 }
 
-export function QuietPeerMessageInbox({ notes }: { notes: ReadonlyArray<PeerMessageIncoming> }) {
+// Memoized: the composer re-renders on every keystroke, and the notes rarely change.
+export const QuietPeerMessageInbox = memo(function QuietPeerMessageInbox({
+  notes,
+}: {
+  notes: ReadonlyArray<PeerMessageIncoming>;
+}) {
   if (notes.length === 0) return null;
   return (
     <details className="group/peer-inbox min-w-0 border-b border-border/65">
@@ -148,7 +151,7 @@ export function QuietPeerMessageInbox({ notes }: { notes: ReadonlyArray<PeerMess
       </ul>
     </details>
   );
-}
+});
 
 /** The receipt records acceptance into the recipient's queue or inbox, before a provider runs. */
 export function PeerMessageReceiptLine({ receipt }: { receipt: PeerMessageReceipt }) {

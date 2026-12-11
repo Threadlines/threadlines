@@ -755,7 +755,8 @@ describe("approved messages between independent sessions", () => {
     const target = threadIn(allowed.model, OTHER);
     expect(target.queuedFollowUps).toHaveLength(1);
     expect(target.queuedFollowUps![0]?.fromThread).toMatchObject({ peer: true, threadId: SOURCE });
-    expect((await run(allowed.model, respond("allowOnce"))).events).toEqual([]);
+    // A second click, from this window or another, is refused plainly; the card stays quiet.
+    expect(await refusal(allowed.model, respond("allowOnce"))).toContain("already decided");
     expect(await refusal(allowed.model, respond("deny"))).toContain("already decided");
     expect(await refusal(allowed.model, request({ message: "Something else." }))).toContain(
       "different message",
@@ -765,6 +766,50 @@ describe("approved messages between independent sessions", () => {
     const ran = await run(allowed.model, sendQueued(target.queuedFollowUps![0]!.messageId));
     expect(ran.events.some((e) => e.type === "thread.turn-start-requested")).toBe(true);
     expect(threadIn(ran.model, OTHER).childRequests.passCeiling).toBeDefined();
+  });
+
+  it("asks again once the sender has more access than when the session was approved", async () => {
+    const granted = (await run((await run(initial(), request())).model, respond("allowSession")))
+      .model;
+    const nextTurn = TurnId.make("wider-turn");
+    // The user raises both chats to full access; the sending session stays the same.
+    const wider = change(
+      change(granted, SOURCE, {
+        runtimeMode: "full-access",
+        session: { ...sourceSession, activeTurnId: nextTurn, runtimeMode: "full-access" },
+      }),
+      OTHER,
+      { runtimeMode: "full-access" },
+    );
+    const later = request({ turnId: nextTurn, requestId: "after-widening" });
+    expect((await run(wider, later)).events.map((e) => e.type)).toEqual([
+      "thread.peer-message-proposed",
+    ]);
+    // At the approved access, the session approval still applies.
+    const same = change(granted, SOURCE, {
+      session: { ...sourceSession, activeTurnId: nextTurn },
+    });
+    expect((await run(same, later)).events.map((e) => e.type)).toContain(
+      "thread.peer-message-resolved",
+    );
+  });
+
+  it("keeps an approved wake queued when the sender is stopped before it runs", async () => {
+    const allowed = (await run((await run(initial(), request())).model, respond("allowOnce")))
+      .model;
+    const queuedId = threadIn(allowed, OTHER).queuedFollowUps![0]!.messageId;
+    const stopped = change(allowed, SOURCE, {
+      latestTurn: {
+        turnId: TURN,
+        state: "interrupted",
+        requestedAt: now,
+        startedAt: now,
+        completedAt: now,
+        assistantMessageId: null,
+      },
+    });
+    const ran = await run(stopped, sendQueued(queuedId));
+    expect(ran.events.some((e) => e.type === "thread.turn-start-requested")).toBe(true);
   });
 
   it("denies once, remembers a quiet send only for the same provider session, and never wakes for quiet delivery", async () => {

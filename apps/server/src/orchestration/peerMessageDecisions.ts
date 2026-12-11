@@ -1,6 +1,7 @@
 ﻿import {
   ChildRequestId,
   MessageId,
+  PEER_MESSAGE_ALREADY_DECIDED,
   peerMessageCharLimit,
   type LeadPassCeiling,
   type OrchestrationCommand,
@@ -180,16 +181,25 @@ function sameRequest(command: Request, proposal: PeerMessageProposal, sessionKey
   );
 }
 
-/** A peer request waits behind the current turn. Recheck destination eligibility when its turn comes up. */
+/**
+ * A peer request waits behind the current turn. When its turn comes up, only
+ * the destination is checked again: the user already approved it, and the
+ * sender stopping or erroring since doesn't take that back. The access ceiling
+ * is checked separately where the queue drains.
+ */
 export function queuedPeerEligible(
   model: OrchestrationReadModel,
   targetId: ThreadId,
   senderId: ThreadId,
 ) {
+  const target = model.threads.find((entry) => entry.id === targetId);
+  if (!target || target.deletedAt !== null) return false;
+  const project = model.projects.find((entry) => entry.id === target.projectId);
+  if (!project || project.kind === "general-chat" || project.deletedAt !== null) return false;
   const sender = model.threads.find((entry) => entry.id === senderId);
-  return sender !== undefined && eligibility(model, sender, targetId).target !== undefined;
+  if (sender !== undefined && sender.projectId !== target.projectId) return false;
+  return !unavailable(target) && !isRoomThread(target);
 }
-
 export function decidePeerMessageCommand(
   model: OrchestrationReadModel,
   command: Request | Response,
@@ -242,11 +252,13 @@ export function decidePeerMessageCommand(
       ceiling: senderCeiling(sender),
       createdAt,
     };
+    // A session approval covers only the access the sender had when the user gave it.
     const allowed = sender.peerMessages?.receipts.some(
       (item) =>
         item.decision === "allowSession" &&
         item.proposal.sessionKey === session.key &&
-        item.proposal.senderThreadId === sender.id,
+        item.proposal.senderThreadId === sender.id &&
+        withinModeCeiling(proposal.ceiling, item.proposal.ceiling),
     );
     if (!allowed) {
       return [
@@ -259,11 +271,8 @@ export function decidePeerMessageCommand(
     }
     decision = "remembered";
   } else {
-    if (settled) {
-      return settled.decision === command.decision
-        ? []
-        : { refusal: "This request was already decided." };
-    }
+    // Refused rather than an empty no-op, which the engine rejects with a vaguer error.
+    if (settled) return { refusal: PEER_MESSAGE_ALREADY_DECIDED };
     if (!pending || pending.senderThreadId !== sender.id)
       return { refusal: "This message request is unavailable." };
     proposal = pending;

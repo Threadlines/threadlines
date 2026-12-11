@@ -5161,6 +5161,8 @@ export const PEER_WAKE_MESSAGE_CHAR_LIMIT = 50_000;
 /** Longest message a peer send may carry: quiet notes share a smaller context budget. */
 export const peerMessageCharLimit = (mode: "wake" | "quiet") =>
   mode === "quiet" ? PEER_MESSAGE_CHAR_LIMIT : PEER_WAKE_MESSAGE_CHAR_LIMIT;
+/** Why a decision on a peer message was refused: another window or device answered first. */
+export const PEER_MESSAGE_ALREADY_DECIDED = "This request was already decided.";
 /** Why a connection that may not approve peer messages had its Allow refused. Deny works anywhere. */
 export const PEER_MESSAGE_UNTRUSTED_CLIENT_DETAIL =
   "Allow messages from the Threadlines desktop app or a paired phone or tablet.";
