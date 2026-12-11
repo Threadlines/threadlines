@@ -137,7 +137,14 @@ export interface WorkLogMcpCall {
   readonly arguments?: unknown;
 }
 
+export interface WorkLogWebLink {
+  readonly url: string;
+  readonly title?: string;
+  readonly viewed?: boolean;
+}
+
 export interface WorkLogEntry {
+  webLinks?: ReadonlyArray<WorkLogWebLink>;
   id: string;
   /** The app a finished MCP tool call's tool ships: the chat shows it as a
    *  card under the step (docs/mcp-apps.md). */
@@ -3081,6 +3088,45 @@ function collectAgentTaskIndex(
   return { agentTaskIds, agentIdsByToolUseId };
 }
 
+// Codex sends both a raw search call and a typed item. Saved activity can
+// contain either. Only a page action tells us the agent actually opened it.
+function webSearchLinks(payload: Record<string, unknown> | null): WorkLogWebLink[] {
+  const item = asRecord(asRecord(payload?.data)?.item);
+  if (item?.type !== "webSearch" && item?.type !== "web_search_call") return [];
+  const action = asRecord(item.action);
+  const links = new Map<string, WorkLogWebLink>();
+  function add(value: unknown, title?: unknown, viewed = false) {
+    const raw = asTrimmedString(value);
+    if (!raw || !/^https?:\/\//iu.test(raw) || /\s/u.test(raw)) return;
+    let url: URL;
+    try {
+      url = new URL(raw);
+    } catch {
+      return;
+    }
+    if (url.username || url.password || links.has(url.href)) return;
+    const label = asTrimmedString(title);
+    links.set(url.href, {
+      url: url.href,
+      ...(label ? { title: label } : {}),
+      ...(viewed ? { viewed } : {}),
+    });
+  }
+  if (
+    action &&
+    ["openPage", "findInPage", "open_page", "find_in_page"].includes(String(action.type))
+  ) {
+    add(action.url, undefined, true);
+  }
+  if (Array.isArray(item.results)) {
+    for (const result of item.results) {
+      const record = asRecord(result);
+      add(record?.url, record?.title);
+    }
+  }
+  return [...links.values()];
+}
+
 function toDerivedWorkLogEntry(
   activity: OrchestrationThreadActivity,
   agentTaskIndex: AgentTaskIndex,
@@ -3259,6 +3305,15 @@ function toDerivedWorkLogEntry(
   }
   if (itemType) {
     entry.itemType = itemType;
+  }
+  if (itemType === "web_search") {
+    const links = webSearchLinks(payload);
+    if (links.length) entry.webLinks = links;
+    const item = asRecord(asRecord(payload?.data)?.item);
+    if (!entry.detail && item?.type === "webSearch") {
+      const query = asTrimmedString(item.query);
+      if (query) entry.detail = query;
+    }
   }
   const subagentOperation = extractSubagentWorkOperation(payload, itemType);
   if (subagentOperation) {

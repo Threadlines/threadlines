@@ -1,4 +1,5 @@
 import { hasPeerDestination, peerDestinationPreview } from "@threadlines/shared/peerDestination";
+import { visiblePluginMentions } from "~/composerMentionPath";
 import {
   readConnectedComputerCapability,
   useConnectedComputerCapability,
@@ -6078,7 +6079,6 @@ export default function ChatView(props: ChatViewProps) {
       : sendCtx.drawingContexts;
     const ctxSelectedModel = sendCtx.selectedModel;
     const ctxSelectedModelSelection = sendCtx.selectedModelSelection;
-    const composerSkillReferences = sendCtx.skillReferences;
     if (
       (composerAttachments.some((attachment) => attachment.type === "image") ||
         composerDrawingContexts.length > 0) &&
@@ -6106,6 +6106,8 @@ export default function ChatView(props: ChatViewProps) {
     }
     const promptForSend =
       needsPreSendHydration && hydratedDraft ? hydratedDraft.prompt : promptRef.current;
+    const { text: resolvedPrompt, references: composerSkillReferences } =
+      sendCtx.resolveReferences(promptForSend);
     const {
       trimmedPrompt: trimmed,
       sendableTerminalContexts: sendableComposerTerminalContexts,
@@ -6113,7 +6115,7 @@ export default function ChatView(props: ChatViewProps) {
       expiredTerminalContextCount,
       hasSendableContent,
     } = deriveComposerSendState({
-      prompt: promptForSend,
+      prompt: resolvedPrompt,
       attachmentCount: composerAttachments.length,
       terminalContexts: composerTerminalContexts,
       transcriptHighlightContexts: composerTranscriptHighlightContexts,
@@ -6132,7 +6134,8 @@ export default function ChatView(props: ChatViewProps) {
         composerFileSelectionContexts.length > 0 ||
         composerPickedElementContexts.length > 0 ||
         composerDrawingContexts.length > 0;
-      if (hasMoreThanText || trimmed.length > USER_INPUT_CHAT_REPLY_MAX_CHARS) {
+      const replyText = visiblePluginMentions(trimmed);
+      if (hasMoreThanText || replyText.length > USER_INPUT_CHAT_REPLY_MAX_CHARS) {
         toastManager.add(
           stackedThreadToast({
             type: "warning",
@@ -6156,13 +6159,13 @@ export default function ChatView(props: ChatViewProps) {
       // Watched from before it goes: the agent may refuse it before the send
       // returns, and then the reply comes back to the box (sentChatRepliesRef).
       const replyCommandId = newCommandId();
-      sentChatRepliesRef.current.set(replyCommandId, { text: trimmed, failed: false });
+      sentChatRepliesRef.current.set(replyCommandId, { text: promptForSend.trim(), failed: false });
       beginSendInFlight(sendGuardKey);
       let sent = false;
       try {
         sent = await onRespondToUserInput(replyingInChatTo.requestId, response.answers, {
           unanswered: response.unanswered,
-          reply: { text: trimmed },
+          reply: { text: replyText },
           commandId: replyCommandId,
         });
       } finally {
@@ -6606,7 +6609,7 @@ export default function ChatView(props: ChatViewProps) {
     // append visible file selections, then append the structured XML blocks
     // that deriveDisplayedUserMessageState peels from the end in reverse order.
     const materializedPromptForSend = materializeInlineTerminalContextPrompt(
-      promptForSend,
+      resolvedPrompt,
       composerTerminalContextsSnapshot,
     );
     const messageTextWithFileSelections = appendFileSelectionContextsToPrompt(
@@ -6633,7 +6636,7 @@ export default function ChatView(props: ChatViewProps) {
     const outgoingMessageText = formatOutgoingPrompt(messageTextForSend);
     // The user wrote these words; Claude may act on "ultracode" in them.
     const composer = composerForTypedMessage({
-      typedText: promptForSend,
+      typedText: resolvedPrompt,
       sentText: outgoingMessageText,
       plain: workflowKeywordSuppressed,
     });

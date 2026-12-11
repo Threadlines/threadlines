@@ -23,6 +23,7 @@ import {
 } from "@threadlines/shared/threadlinesMcpTools";
 import { isRoomAgentKey, isValidParticipantId } from "@threadlines/shared/threadParticipants";
 
+import type { ScopedThreadRef } from "@threadlines/contracts";
 import type { WorkLogEntry, WorkLogStepBlock } from "../../session-logic";
 import { formatWorkspaceRelativePath } from "../../filePathDisplay";
 import { type RoomAgentNames, roomAgentNameByKey } from "../../rooms";
@@ -103,6 +104,8 @@ export interface ActivityStepFile {
 
 /** The exact call behind a step, shown when the reader opens it. */
 export interface ActivityStepDetail {
+  readonly threadRef?: ScopedThreadRef | null | undefined;
+  readonly webLinks?: WorkLogEntry["webLinks"];
   /** The shell command as it ran. */
   readonly command?: string | undefined;
   /** Any other call, in words: `Read apps/web/src/main.tsx`. */
@@ -143,6 +146,7 @@ export interface ActivityStep {
 // ---------------------------------------------------------------------------
 
 export interface ActivityStepOptions {
+  readonly threadRef?: ScopedThreadRef | null | undefined;
   readonly workspaceRoot?: string | undefined;
   /** Diff stats for an edit, when the caller has a better source than the
    *  entry's own (the turn's checkpoint diff). */
@@ -1786,15 +1790,27 @@ function entryDraft(entry: WorkLogEntry, options: ActivityStepOptions, failed: b
   }
 
   if (entry.itemType === "web_search") {
+    const viewed = entry.webLinks?.find((link) => link.viewed);
     const query = entry.detail ? truncate(entry.detail, 60) : null;
     return withOutcome(
       {
         routine: true,
         tallies: [{ tally: "web" }],
         icon: "web",
-        label: query ? `Searched the web for ${query}` : "Searched the web",
-        liveLabel: query ? `Searching the web for ${query}` : "Searching the web",
-        detail: entry.detail ? { call: entry.detail } : {},
+        label: viewed
+          ? `Opened ${new URL(viewed.url).hostname}`
+          : query
+            ? `Searched the web for ${query}`
+            : "Searched the web",
+        liveLabel: viewed
+          ? `Opening ${new URL(viewed.url).hostname}`
+          : query
+            ? `Searching the web for ${query}`
+            : "Searching the web",
+        detail: {
+          ...(entry.detail && !viewed ? { call: entry.detail } : {}),
+          ...(entry.webLinks ? { webLinks: entry.webLinks, threadRef: options.threadRef } : {}),
+        },
       },
       outcome,
     );

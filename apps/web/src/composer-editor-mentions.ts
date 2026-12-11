@@ -160,7 +160,7 @@ function forEachPromptTextSlice(
   });
 }
 
-function forEachMentionMatch(
+export function forEachMentionMatch(
   prompt: string,
   visitor: (match: MentionTokenMatch, promptOffset: number) => boolean | void,
 ): boolean {

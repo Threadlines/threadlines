@@ -8,6 +8,7 @@ import { isAgentOrigin } from "@threadlines/shared/roomAgentRequests";
 import { CornerDownRightIcon, ListEndIcon, PencilIcon, XIcon } from "lucide-react";
 import { memo } from "react";
 
+import { visiblePluginMentions } from "~/composerMentionPath";
 import { unnamedThreadOrigin, useThreadTitle } from "~/childThreads";
 import { formatParsedDrawingDescriptor } from "~/lib/drawingContext";
 import {
@@ -67,7 +68,7 @@ export function describeQueuedFollowUp(followUp: {
     .split("\n")
     .find((line) => line.trim().length > 0);
   if (firstLine) {
-    return firstLine;
+    return visiblePluginMentions(firstLine);
   }
 
   const parts: string[] = [];

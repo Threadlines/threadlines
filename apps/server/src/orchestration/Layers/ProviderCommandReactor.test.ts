@@ -2097,6 +2097,35 @@ describe("ProviderCommandReactor", () => {
     expect(harness.startSession.mock.calls.length).toBe(1);
   });
 
+  it("stops while waiting for an early Codex launch without recovering a session", async () => {
+    const harness = await createHarness();
+    const threadId = ThreadId.make("thread-1");
+    const finished = Effect.runSync(Deferred.make<void>());
+    harness.earlyStartsInFlight.set(threadId, {
+      instanceId: ProviderInstanceId.make("codex"),
+      finished,
+    });
+    await startTurn(harness, "early-stop");
+    await waitFor(() => harness.earlyAdoptsWaiting.has(threadId));
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.turn.interrupt",
+        commandId: CommandId.make("cmd-early-stop"),
+        threadId,
+        createdAt: "2026-01-01T00:00:01.000Z",
+      }),
+    );
+    await waitFor(
+      async () =>
+        (await projectedSession(harness))?.lastError === "Stopped before the turn started.",
+    );
+    harness.earlyStartsInFlight.delete(threadId);
+    Effect.runSync(Deferred.succeed(finished, undefined));
+    await startTurn(harness, "after-early-stop");
+    await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+    expect(harness.interruptTurn).not.toHaveBeenCalled();
+  });
+
   it("names the agent the message switches to, not the one still starting early", async () => {
     const harness = await createHarness();
     const threadId = ThreadId.make("thread-1");
@@ -4578,6 +4607,8 @@ describe("ProviderCommandReactor", () => {
       threadId,
       createdAt: now,
     });
+    // Stop must cancel the Codex launch while the gate is still closed.
+    await waitFor(() => stoppedTurnStartDone);
     await dispatch({
       type: "thread.follow-up.submit",
       commandId: CommandId.make("cmd-after-stop"),
@@ -4616,6 +4647,7 @@ describe("ProviderCommandReactor", () => {
     await Effect.runPromise(Effect.sleep("200 millis"));
     // The turn that was stopped is never sent, whatever came after.
     expect(stoppedTurnSent()).toBe(false);
+    expect(harness.interruptTurn).not.toHaveBeenCalled();
   });
 
   it("after a restart, answers a hand-off only from its own finished turn, and sends that answer on", async () => {

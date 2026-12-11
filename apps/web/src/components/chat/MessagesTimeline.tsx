@@ -1,3 +1,4 @@
+import { visiblePluginMentions } from "~/composerMentionPath";
 import {
   type EnvironmentId,
   type MessageAgentModel,
@@ -3323,7 +3324,7 @@ function UserMessageTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "me
             imageClassName="max-h-[220px] object-cover"
           />
           <CollapsibleUserMessageBody
-            text={displayedUserMessage.visibleText}
+            text={visiblePluginMentions(displayedUserMessage.visibleText)}
             terminalContexts={terminalContexts}
             transcriptHighlights={transcriptHighlights}
             pickedElements={pickedElements}
@@ -5192,6 +5193,7 @@ const WorkGroupSection = memo(function WorkGroupSection({
 }) {
   const {
     activeThreadEnvironmentId,
+    activeThreadId,
     workspaceRoot,
     roomAgentNames,
     turnDiffSummaryByTurnId,
@@ -5247,6 +5249,10 @@ const WorkGroupSection = memo(function WorkGroupSection({
       groupedEntries.flatMap((entry) => {
         if (threadStartEntries.includes(entry) || scheduleCallEntries.includes(entry)) return [];
         const step = activityStepFromWorkLogEntry(entry, {
+          threadRef:
+            activeThreadEnvironmentId && activeThreadId
+              ? { environmentId: activeThreadEnvironmentId, threadId: activeThreadId }
+              : null,
           workspaceRoot,
           roomAgentNames,
           ...(isFileChangeWorkEntry(entry)
@@ -5257,6 +5263,8 @@ const WorkGroupSection = memo(function WorkGroupSection({
       }),
     [
       groupedEntries,
+      activeThreadId,
+      activeThreadEnvironmentId,
       roomAgentNames,
       scheduleCallEntries,
       threadStartEntries,

@@ -4,6 +4,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import * as TestClock from "effect/testing/TestClock";
+import * as Fiber from "effect/Fiber";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Deferred from "effect/Deferred";
@@ -330,6 +332,7 @@ describe("buildTurnStartParams", () => {
     assert.deepStrictEqual(params, {
       threadId: "provider-thread-1",
       approvalPolicy: "on-request",
+      approvalsReviewer: "user",
       sandboxPolicy: {
         type: "workspaceWrite",
       },
@@ -441,6 +444,7 @@ describe("buildTurnStartParams", () => {
     assert.deepStrictEqual(params, {
       threadId: "provider-thread-1",
       approvalPolicy: "untrusted",
+      approvalsReviewer: "user",
       sandboxPolicy: {
         type: "readOnly",
       },
@@ -1052,6 +1056,61 @@ describe("classifyCodexStderrLine", () => {
 });
 
 describe("openCodexThread", () => {
+  it("allows slow project instructions and pins manual approvals on a resume", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const opened = yield* openCodexThread({
+          client: {
+            request: <M extends "thread/start" | "thread/resume" | "thread/fork">(
+              method: M,
+              params: CodexRpc.ClientRequestParamsByMethod[M],
+            ) => {
+              assert.equal(method, "thread/resume");
+              assert.equal(params.approvalsReviewer, "user");
+              return Effect.sleep("5 minutes").pipe(
+                Effect.as(
+                  makeThreadOpenResponse("resumed") as CodexRpc.ClientRequestResponsesByMethod[M],
+                ),
+              );
+            },
+          },
+          threadId: ThreadId.make("thread-1"),
+          runtimeMode: "auto-accept-edits",
+          cwd: "/tmp/project",
+          requestedModel: undefined,
+          serviceTier: undefined,
+          resumeThreadId: "resumed",
+        }).pipe(Effect.forkChild);
+        yield* TestClock.adjust("5 minutes");
+        assert.equal((yield* Fiber.join(opened)).thread.id, "resumed");
+      }).pipe(Effect.provide(TestClock.layer())),
+    );
+  });
+
+  it("does not discard a carried session when its resume times out", async () => {
+    const calls: string[] = [];
+    const error = codexRequestTimeoutError("resume a Codex thread");
+    const result = await Effect.runPromise(
+      openCodexThread({
+        client: {
+          request: (method) => {
+            calls.push(method);
+            return Effect.fail(error);
+          },
+        },
+        threadId: ThreadId.make("thread-1"),
+        runtimeMode: "approval-required",
+        cwd: "/tmp/project",
+        requestedModel: undefined,
+        serviceTier: undefined,
+        resumeThreadId: "carried",
+        resumePath: "/tmp/session",
+      }).pipe(Effect.result),
+    );
+    assert.equal(result._tag, "Failure");
+    assert.deepStrictEqual(calls, ["thread/resume"]);
+  });
+
   it("falls back to thread/start when resume fails recoverably", async () => {
     const calls: Array<{
       method: "thread/start" | "thread/resume" | "thread/fork";

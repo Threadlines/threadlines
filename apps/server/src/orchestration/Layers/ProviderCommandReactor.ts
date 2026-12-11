@@ -116,6 +116,7 @@ import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Equal from "effect/Equal";
@@ -720,6 +721,18 @@ const make = Effect.gen(function* () {
   const threadModelSelections = new Map<string, ModelSelection>();
   /** When each turn start came off the event bus, for turn latency. */
   const turnStartReceivedAt = new Map<string, string>();
+  // Stop is queued on the same worker as session preparation. Signal the
+  // pending launch directly, before a provider turn has been submitted.
+  const preparingTurns = new Map<
+    ThreadId,
+    {
+      readonly stop: Deferred.Deferred<ProviderIntentEvent>;
+      readonly codexLaunch: Deferred.Deferred<void>;
+    }
+  >();
+  // The worker still receives Stop after the launch is cancelled. Do not
+  // recover a saved session just to interrupt a turn that never started.
+  const cancelledLaunchStops = new WeakSet<ProviderIntentEvent>();
   // Only explicit stops cancel durable message questions. Runtime reaping and
   // reconnects leave them answerable. Keep shutdown notifications covered until
   // a new session starts; no provider can send late notifications after restart.
@@ -1663,6 +1676,12 @@ const make = Effect.gen(function* () {
         createdAt,
       }).pipe(Effect.ignoreCause({ log: true }));
     }
+    const noteCodexLaunch = Effect.gen(function* () {
+      const preparing = preparingTurns.get(threadId);
+      if (preparing && options?.preservePendingTurnStartup) {
+        yield* Deferred.succeed(preparing.codexLaunch, undefined);
+      }
+    });
     // A session started early becomes the thread's here: whoever ensures a
     // session is about to use it. Waits for one still starting, which is
     // this turn's launch when it is the agent the turn asked for; one
@@ -1674,6 +1693,10 @@ const make = Effect.gen(function* () {
         participant?.modelSelection ??
         thread.modelSelection
       ).instanceId;
+      if (earlyInstanceId !== undefined) {
+        const info = yield* providerService.getInstanceInfo(earlyInstanceId).pipe(Effect.option);
+        if (Option.isSome(info) && info.value.driverKind === "codex") yield* noteCodexLaunch;
+      }
       if (earlyInstanceId !== undefined && earlyInstanceId === turnInstanceId) {
         yield* markSessionLaunching({
           threadId,
@@ -2038,6 +2061,7 @@ const make = Effect.gen(function* () {
           launch,
           allowReadyHandoff: startKind === "handoff",
         });
+        if (preferredProvider === "codex") yield* noteCodexLaunch;
         return yield* providerService.startSession(sessionKey, sessionStartInput(input)).pipe(
           Effect.tap(() =>
             noteSessionFence.pipe(
@@ -4943,7 +4967,10 @@ const make = Effect.gen(function* () {
               checkpointStore.publishCheckpointRefs !== undefined &&
               checkpointStore.resolveHeadCommit !== undefined;
 
-            const buildRequestEffect = buildSendTurnRequestForThread({
+            const stop = yield* Deferred.make<ProviderIntentEvent>();
+            const codexLaunch = yield* Deferred.make<void>();
+            const preparation = { stop, codexLaunch };
+            const prepare = buildSendTurnRequestForThread({
               threadId: event.payload.threadId,
               messageId: event.payload.messageId,
               ...(event.payload.providerMessageId !== undefined
@@ -4979,22 +5006,45 @@ const make = Effect.gen(function* () {
               sentByPerson: message.sentFrom !== undefined,
               createdAt: event.payload.createdAt,
               ...(freshThread !== undefined ? { preloadedThread: freshThread } : {}),
+            });
+            // Only an actual Codex launch extends the normal 90 second limit.
+            // A timed-out or stopped launch must finish cleanup before the
+            // worker hands the thread to the next message.
+            const deadline = Effect.gen(function* () {
+              yield* Effect.sleep(TURN_PREPARATION_TIMEOUT);
+              const extended = yield* Deferred.isDone(codexLaunch);
+              if (extended) yield* Effect.sleep("4 minutes");
+              return yield* Effect.fail(
+                new ProviderAdapterRequestError({
+                  provider: providerErrorLabel(undefined),
+                  method: "thread.turn.start",
+                  detail: extended
+                    ? "Starting Codex took more than 330 seconds."
+                    : "Starting the agent took more than 90 seconds.",
+                }),
+              );
+            });
+            const stopped = Deferred.await(codexLaunch).pipe(
+              Effect.andThen(Deferred.await(stop)),
+              Effect.as(Option.none()),
+            );
+            const buildRequestEffect = Effect.suspend(() => {
+              preparingTurns.set(event.payload.threadId, preparation);
+              return Effect.raceFirst(
+                Effect.raceFirst(prepare, deadline).pipe(Effect.map(Option.some)),
+                stopped,
+              );
             }).pipe(
-              // Preparing the session, a restart included, runs in this thread's
-              // worker. A firm bound keeps a stuck start from holding up Stop and the
-              // thread's other events for long.
-              Effect.timeoutOrElse({
-                duration: TURN_PREPARATION_TIMEOUT,
-                orElse: () =>
-                  Effect.fail(
-                    new ProviderAdapterRequestError({
-                      provider: providerErrorLabel(undefined),
-                      method: "thread.turn.start",
-                      detail: "Starting the agent took more than 90 seconds.",
-                    }),
-                  ),
-              }),
-              Effect.map(Option.some),
+              Effect.ensuring(Effect.sync(() => preparingTurns.delete(event.payload.threadId))),
+              Effect.tap((result) =>
+                Option.isNone(result)
+                  ? Deferred.await(stop).pipe(
+                      Effect.tap((request) => Effect.sync(() => cancelledLaunchStops.add(request))),
+                      Effect.andThen(markNotRun("stopped")),
+                      Effect.andThen(dropStart("Stopped before the turn started.")),
+                    )
+                  : Effect.void,
+              ),
               Effect.catchCause((cause) =>
                 reportFailedStart(cause, true).pipe(Effect.as(Option.none())),
               ),
@@ -5721,8 +5771,10 @@ const make = Effect.gen(function* () {
       return;
     }
     queueHeldByStop.add(thread.id);
+    const cancelledLaunch = cancelledLaunchStops.has(event);
     const hasSession = thread.session && thread.session.status !== "stopped";
     if (!hasSession) {
+      if (cancelledLaunch) return;
       return yield* appendProviderFailureActivity({
         threadId: event.payload.threadId,
         kind: "provider.turn.interrupt.failed",
@@ -5757,7 +5809,7 @@ const make = Effect.gen(function* () {
       );
     }
 
-    if (session.status === "interrupted" && session.activeTurnId === null) {
+    if (cancelledLaunch || (session.status === "interrupted" && session.activeTurnId === null)) {
       yield* expireOpenPendingRequestsForInterruptedTurn({
         threadId: event.payload.threadId,
         activities: thread.activities,
@@ -10004,6 +10056,13 @@ const make = Effect.gen(function* () {
       }
       if (event.type === "thread.turn-start-requested") {
         turnStartReceivedAt.set(turnStartKeyForEvent(event), yield* nowIso);
+      }
+      if (
+        event.type === "thread.turn-interrupt-requested" ||
+        event.type === "thread.session-stop-requested"
+      ) {
+        const preparing = preparingTurns.get(event.payload.threadId);
+        if (preparing) yield* Deferred.succeed(preparing.stop, event);
       }
       if (
         event.type === "thread.runtime-mode-set" ||

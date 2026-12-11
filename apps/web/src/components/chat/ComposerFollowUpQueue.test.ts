@@ -9,6 +9,11 @@ import { appendTranscriptHighlightContextsToPrompt } from "../../lib/transcriptH
 import { describeQueuedFollowUp } from "./ComposerFollowUpQueue";
 
 describe("describeQueuedFollowUp", () => {
+  it("shows a queued plugin mention without the marketplace link", () => {
+    expect(describeQueuedFollowUp({ text: "Check [@github](plugin://github@two)" })).toBe(
+      "Check @github",
+    );
+  });
   it("describes attachment-only messages for both empty and legacy stand-in text", () => {
     expect(
       describeQueuedFollowUp({

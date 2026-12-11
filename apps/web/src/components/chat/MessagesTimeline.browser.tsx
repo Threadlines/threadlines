@@ -938,6 +938,42 @@ describe("MessagesTimeline", () => {
     }
   });
 
+  it("shows web search links in expanded activity", async () => {
+    const screen = await renderTimeline(
+      <MessagesTimeline
+        {...buildProps()}
+        timelineEntries={[
+          {
+            id: "entry-search",
+            kind: "work",
+            createdAt: "2026-04-13T12:00:00.000Z",
+            entry: {
+              id: "work-search",
+              createdAt: "2026-04-13T12:00:00.000Z",
+              label: "Web search",
+              tone: "tool",
+              itemType: "web_search",
+              detail: "Codex release notes",
+              executionState: "completed",
+              webLinks: [
+                { url: "https://github.com/openai/codex/releases", title: "Codex releases" },
+                { url: "https://developers.openai.com/codex/changelog", title: "Codex changelog" },
+              ],
+            },
+          },
+        ]}
+      />,
+    );
+    try {
+      await page.getByRole("button", { name: /Searched the web/ }).click();
+      await expect
+        .element(page.getByRole("link", { name: "Codex releases" }))
+        .toHaveAttribute("href", "https://github.com/openai/codex/releases");
+    } finally {
+      await screen.unmount();
+    }
+  });
+
   it("opens a step into its exact command and output, and copies the output", async () => {
     const outputLines = Array.from({ length: 24 }, (_, index) => `line ${index + 1}`);
     const expectedCopiedOutput = outputLines.slice(-20).join("\n");
