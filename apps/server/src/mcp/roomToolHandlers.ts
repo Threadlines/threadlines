@@ -415,6 +415,8 @@ export function makeRoomToolHandlers(deps: RoomToolDeps) {
       }
       const page = roomHistoryPage({
         messages: room.thread.messages,
+        openRequests: room.thread.agentRequests.open,
+        queuedFollowUps: room.thread.queuedFollowUps,
         entries: room.entries,
         threadTitles: yield* titlesOfThreadsIn(room.thread),
         before:

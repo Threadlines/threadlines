@@ -6380,8 +6380,9 @@ export default function ChatView(props: ChatViewProps) {
     const roomsActive = roomSend.active;
     const roomRecipient = roomSend.recipient;
     const roomRecipientId = roomRecipient?.id ?? null;
-    // The added agent's model with any reasoning picked since its last turn.
-    const roomRecipientModelSelection = roomSend.modelSelection;
+    // The thread's own agent uses the composer's pick, which can differ
+    // from its last saved model even while another agent works.
+    const sendModelSelection = roomSend.modelSelection ?? ctxSelectedModelSelection;
     const roomHolderId = activeThread.session?.participantId ?? null;
     const roomDelivery = roomsActive
       ? resolveRoomDelivery({
@@ -6389,9 +6390,7 @@ export default function ChatView(props: ChatViewProps) {
           holderId: roomHolderId,
           holderBusy: canSubmitSteeringFollowUp || waitingOnBackgroundTasks,
           recipientDriverKind: providerInstanceEntries.find(
-            (entry) =>
-              entry.instanceId ===
-              (roomRecipient?.modelSelection ?? activeThread.modelSelection).instanceId,
+            (entry) => entry.instanceId === sendModelSelection.instanceId,
           )?.driverKind,
           grokAnswersOnTheSide,
           // The other way for this message: ask now if it would wait, wait if
@@ -6429,7 +6428,7 @@ export default function ChatView(props: ChatViewProps) {
     // returns the user to exactly what they typed. The ref, not the render
     // value, is what a recheck-then-send has just written to.
     const preflight = deriveProviderSendPreflight({
-      instanceId: roomRecipient?.modelSelection.instanceId ?? ctxSelectedModelSelection.instanceId,
+      instanceId: sendModelSelection.instanceId,
       providers: providerStatusesRef.current,
     });
     if (preflight) {
@@ -6819,7 +6818,7 @@ export default function ChatView(props: ChatViewProps) {
             },
             // Reasoning picked for the agent rides along; it stays picked for
             // the agent's next real turn.
-            ...(roomRecipientModelSelection ? { modelSelection: roomRecipientModelSelection } : {}),
+            modelSelection: sendModelSelection,
             createdAt: messageCreatedAt,
           },
           () => rememberRoomSend(threadRefForSend, false),
@@ -6851,7 +6850,7 @@ export default function ChatView(props: ChatViewProps) {
             // What a queued message runs with, like a normal send would.
             ...(followUpDelivery === "queue"
               ? {
-                  modelSelection: roomRecipientModelSelection ?? ctxSelectedModelSelection,
+                  modelSelection: sendModelSelection,
                   runtimeMode,
                   interactionMode,
                 }
@@ -6924,7 +6923,7 @@ export default function ChatView(props: ChatViewProps) {
             attachments: turnAttachments,
             ...(composerSkillReferences.length > 0 ? { skills: composerSkillReferences } : {}),
           },
-          modelSelection: roomRecipientModelSelection ?? ctxSelectedModelSelection,
+          modelSelection: sendModelSelection,
           ...(roomRecipientId !== null ? { participantId: roomRecipientId } : {}),
           composer,
           titleSeed: title,

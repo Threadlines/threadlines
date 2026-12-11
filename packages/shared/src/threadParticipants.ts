@@ -175,6 +175,13 @@ export function resolveMainParticipantId(
     : null;
 }
 
+/** A number already assigned by nextRoomAgentName, if the model name matches. */
+export function numberedRoomHandle(modelName: string, handle?: string): string | undefined {
+  if (!handle?.toLowerCase().startsWith(`${modelName.toLowerCase()} `)) return undefined;
+  const suffix = handle.slice(modelName.length + 1);
+  return /^[1-9]\d*$/.test(suffix) && suffix !== "1" ? `${modelName} ${suffix}` : undefined;
+}
+
 /**
  * The name for an agent joining a room: its model's name, numbered when an
  * agent with that name is already here ("GPT-6 Astra 2"). The web's room

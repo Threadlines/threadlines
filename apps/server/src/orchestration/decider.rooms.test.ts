@@ -1096,7 +1096,7 @@ describe("decider rooms", () => {
       // It names both agents as they were when it was written.
       const handOffStamps = {
         primary: { modelSelection: threadOf(model).modelSelection, nameIndex: 1 },
-        [astraId]: { modelSelection: astra.modelSelection, nameIndex: 1 },
+        [astraId]: { modelSelection: astra.modelSelection, handle: astra.handle, nameIndex: 1 },
       };
       expect(
         threadOf(model).messages.find((message) => message.id === handOff.message.messageId)
@@ -1168,6 +1168,13 @@ describe("decider rooms", () => {
         },
         createdAt: now,
       };
+      const interrupted = await apply(
+        model,
+        await decideEvents({ ...settle, outcome: "stopped" }, model),
+      );
+      expect(
+        threadOf(interrupted).messages.find((message) => message.id === handOff.message.messageId),
+      ).not.toHaveProperty("notSent");
       model = await apply(model, await decideEvents(settle, model));
       const thread = threadOf(model);
       expect(thread.agentRequests.open).toEqual([]);
@@ -1238,6 +1245,12 @@ describe("decider rooms", () => {
       ]);
       model = await apply(model, stopped);
       expect(threadOf(model).agentRequests).toMatchObject({ hold: true, chainEpoch: 1, open: [] });
+      expect(
+        threadOf(model).messages.find((message) => message.id === handOff.message.messageId),
+      ).toMatchObject({ requestOutcome: "stopped", notSent: true });
+      expect(
+        threadOf(model).messages.find((message) => message.id === ask.message.messageId),
+      ).not.toHaveProperty("notSent");
       // A request from before Stop is refused even once the hold is gone.
       expect(Exit.isFailure(await decide(request("ask"), model))).toBe(true);
 
@@ -1408,6 +1421,20 @@ describe("decider rooms", () => {
       expect(threadOf(model).queuedFollowUps).toMatchObject([{ text: "(No answer came.)" }]);
     });
 
+    it("keeps the original agent's name when an earlier agent switches onto its model", async () => {
+      const originalId = ThreadParticipantId.make("8b1c2d3e-4f5a-4b6c-9d7e-8f9a0b1c2d3e");
+      const model = readModel({
+        participants: [
+          { ...astra, handle: "GPT-6 Astra 2" },
+          { ...astra, id: originalId, handle: "GPT-6 Astra" },
+        ],
+      });
+      const events = await decideEvents(turnStart(originalId), model);
+      expect(events.find((event) => event.type === "thread.message-sent")?.payload).toMatchObject({
+        agentModels: { [originalId]: { handle: "GPT-6 Astra", nameIndex: 1 } },
+      });
+    });
+
     it("stamps each message with the model it was written with, whatever changes after", async () => {
       const high = { ...astra.modelSelection, options: [{ id: "reasoningEffort", value: "high" }] };
       const low = { ...astra.modelSelection, options: [{ id: "reasoningEffort", value: "low" }] };
@@ -1491,6 +1518,76 @@ describe("decider rooms", () => {
       // Asking for the turn records what it is sent with.
       expect(threadOf(await apply(readModel(), asked)).sentModels).toEqual({ [astraId]: low });
     });
+
+    it.each([
+      {
+        change: "model",
+        selection: { instanceId: ProviderInstanceId.make("claudeAgent"), model: "claude-opus-5-5" },
+      },
+      {
+        change: "reasoning",
+        selection: { ...astra.modelSelection, options: [{ id: "reasoningEffort", value: "high" }] },
+      },
+    ])(
+      "honors a $change change while a user message waits for an added agent",
+      async ({ selection }) => {
+        let model = readModel({ session: working() });
+        const message = turnStart(astraId).message;
+        model = await apply(
+          model,
+          await decideEvents(
+            {
+              type: "thread.follow-up.submit",
+              commandId: CommandId.make("queue"),
+              threadId,
+              turnId: callerTurn,
+              message,
+              participantId: astraId,
+              delivery: "queue",
+              modelSelection: astra.modelSelection,
+              createdAt: now,
+            },
+            model,
+          ),
+        );
+        model = await apply(
+          model,
+          await decideEvents(
+            {
+              type: "thread.participant.update",
+              commandId: CommandId.make("change"),
+              threadId,
+              participantId: astraId,
+              ...("options" in selection
+                ? { modelOptions: selection.options }
+                : { modelSelection: selection, handle: "Opus 5.5" }),
+              createdAt: now,
+            },
+            model,
+          ),
+        );
+        model = readModel({ ...threadOf(model), session: session() });
+        const events = await decideEvents(
+          {
+            type: "thread.follow-up.send-queued",
+            commandId: CommandId.make("send"),
+            threadId,
+            messageId: message.messageId,
+            createdAt: now,
+          },
+          model,
+        );
+        expect(
+          events.find((event) => event.type === "thread.turn-start-requested")?.payload,
+        ).toMatchObject({
+          participantId: astraId,
+          modelSelection: selection,
+        });
+        const sent = threadOf(await apply(model, events));
+        expect(sent.participants[0]?.modelSelection).toEqual(selection);
+        expect(sent.messages[0]?.agentModels?.[astraId]?.modelSelection).toEqual(selection);
+      },
+    );
 
     it("changes an added agent's model only when it has nothing in flight", async () => {
       const change = {
@@ -1676,6 +1773,7 @@ describe("decider rooms", () => {
         expect(thread.queuedFollowUps).toEqual([]);
         expect(thread.messages.find((message) => message.requestKind === "reply")).toMatchObject({
           requestOutcome: "cancelled",
+          notSent: true,
         });
       });
 

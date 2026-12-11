@@ -9,7 +9,13 @@
  * cursor is the sequence of the oldest message on the page. Output is
  * bounded per message and per page; attachments are listed, never inlined.
  */
-import type { OrchestrationMessage, ThreadId } from "@threadlines/contracts";
+import type {
+  OrchestrationAgentRequest,
+  OrchestrationAgentRequestStatus,
+  OrchestrationMessage,
+  RoomAgentRequestOutcome,
+  ThreadId,
+} from "@threadlines/contracts";
 
 import { isAttachmentOnlyBootstrapPrompt } from "@threadlines/shared/fileAttachments";
 import { messageAuthor } from "@threadlines/shared/messageAuthor";
@@ -37,6 +43,8 @@ export interface RoomHistoryEntry {
   readonly origin: "user" | "agent";
   /** A room request or reply: ask, review, hand_off or reply. */
   readonly requestKind?: string;
+  readonly requestStatus?: OrchestrationAgentRequestStatus;
+  readonly requestOutcome?: RoomAgentRequestOutcome;
   /** Asked and answered on the side, read-only, outside the working turn. */
   readonly onTheSide?: boolean;
   readonly text: string;
@@ -69,6 +77,7 @@ function labelMessage(
   entries: ReadonlyArray<RoomAgentEntry>,
   questionsBySideTurn: ReadonlyMap<string, OrchestrationMessage>,
   threadTitles: ReadonlyMap<ThreadId, string>,
+  requestStatus: OrchestrationAgentRequestStatus | undefined,
 ): Omit<RoomHistoryEntry, "text" | "clipped"> {
   const onTheSide = message.sideTurnId !== undefined;
   const base = {
@@ -76,6 +85,8 @@ function labelMessage(
     sequence: sequenceOf(message),
     at: message.createdAt,
     ...(message.requestKind !== undefined ? { requestKind: message.requestKind } : {}),
+    ...(requestStatus !== undefined ? { requestStatus } : {}),
+    ...(message.requestOutcome !== undefined ? { requestOutcome: message.requestOutcome } : {}),
     ...(onTheSide ? { onTheSide: true } : {}),
     ...(message.streaming ? { streaming: true } : {}),
     ...(message.notSent === true ? { notSent: true } : {}),
@@ -121,6 +132,10 @@ function labelMessage(
 
 export function roomHistoryPage(input: {
   readonly messages: ReadonlyArray<OrchestrationMessage>;
+  readonly openRequests?: ReadonlyArray<
+    Pick<OrchestrationAgentRequest, "requestMessageId" | "status">
+  >;
+  readonly queuedFollowUps?: ReadonlyArray<{ readonly messageId: string }> | undefined;
   readonly entries: ReadonlyArray<RoomAgentEntry>;
   /** Titles of the threads its cross-thread messages came from, when known. */
   readonly threadTitles?: ReadonlyMap<ThreadId, string> | undefined;
@@ -146,6 +161,14 @@ export function roomHistoryPage(input: {
     }
   }
   const threadTitles = input.threadTitles ?? new Map<ThreadId, string>();
+  // A reply shares its request's id but waits in the queue independently.
+  const statusByMessage = new Map<string, OrchestrationAgentRequestStatus>();
+  for (const request of input.openRequests ?? []) {
+    statusByMessage.set(request.requestMessageId, request.status);
+  }
+  for (const queued of input.queuedFollowUps ?? []) {
+    statusByMessage.set(queued.messageId, "queued");
+  }
   const query = input.query?.trim().toLowerCase() ?? "";
   const visibleTextOf = (message: OrchestrationMessage) => {
     const trimmed = message.text.trim();
@@ -158,7 +181,13 @@ export function roomHistoryPage(input: {
     .map((message) => ({
       message,
       visibleText: visibleTextOf(message),
-      label: labelMessage(message, input.entries, questionsBySideTurn, threadTitles),
+      label: labelMessage(
+        message,
+        input.entries,
+        questionsBySideTurn,
+        threadTitles,
+        statusByMessage.get(message.id),
+      ),
     }))
     .filter(
       ({ visibleText, label }) =>

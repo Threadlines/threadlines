@@ -5049,15 +5049,6 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           ...settledEvents,
         ];
       }
-      // A message an agent queued carries no model: its agent's current one
-      // applies (the thread's own model for the thread's own agent), so a
-      // model change since it was queued is honored.
-      const queuedAgentModel = !agentQueued
-        ? undefined
-        : queued.participantId === undefined || queued.participantId === null
-          ? targetThread.modelSelection
-          : activeParticipants(targetThread).find((entry) => entry.id === queued.participantId)
-              ?.modelSelection;
       const queuedParticipantPresent =
         queued.participantId === undefined ||
         queued.participantId === null ||
@@ -5118,7 +5109,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
             : []),
         ];
       }
-      // The user's queued message runs with the settings it was queued with,
+      // The user's queued message keeps its access and interaction modes,
       // applied the same way a normal send applies them before its turn
       // starts. Agent traffic never changes the thread's settings: it runs
       // with the thread's current ones, so a message queued before the user
@@ -5141,12 +5132,16 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       const fallbackParticipantId = queuedParticipantPresent
         ? (queued.participantId ?? null)
         : resolveMainParticipantId(targetThread);
-      const effectiveModelSelection = queuedParticipantPresent
-        ? (queued.modelSelection ?? queuedAgentModel)
-        : fallbackParticipantId === null
-          ? targetThread.modelSelection
-          : activeParticipants(targetThread).find((entry) => entry.id === fallbackParticipantId)
-              ?.modelSelection;
+      // Starting a turn writes its model back to the participant. Use the
+      // added agent's current pick so a waiting message cannot undo a model
+      // or reasoning change. Scheduled runs keep their task's saved model.
+      const useCurrentModel =
+        !queuedParticipantPresent ||
+        agentQueued ||
+        (fallbackParticipantId !== null && !scheduledQueued);
+      const effectiveModelSelection = useCurrentModel
+        ? currentAgentModel(targetThread, fallbackParticipantId)
+        : queued.modelSelection;
       const turnEvents = yield* decideCommandSequence({
         readModel,
         // A room's hand-off or reply drains while a move waits: its turn too.

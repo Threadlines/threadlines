@@ -2122,11 +2122,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   // until the other finishes. The send path reads the same rule
   // (resolveRoomDelivery).
   const roomHolderId = activeThread?.session?.participantId ?? null;
-  const roomRecipientDriverKind = providerInstanceEntries.find(
-    (entry) =>
-      entry.instanceId ===
-      (addressedRoomAgent?.modelSelection ?? activeThread?.modelSelection)?.instanceId,
-  )?.driverKind;
+  const roomRecipientDriverKind = addressedRoomAgent
+    ? addressedRoomAgentEntry?.driverKind
+    : selectedProviderEntry?.driverKind;
   const grokAnswersOnTheSide = useConnectedComputerCapability(
     environmentId,
     "grokAnswersOnTheSide",

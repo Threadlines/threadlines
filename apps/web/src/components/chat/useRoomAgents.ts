@@ -189,11 +189,21 @@ export function useRoomAgents(input: {
         listed[mainIndex] = previousMain;
       }
     }
-    // Every name an agent ever had here, guests and agents that left
-    // included: the server keeps a guest's name taken.
+    // Keep numbering copies even if the first switched away. Reserve the
+    // server's handles too, including guests and older model display names.
     const taken = labels
       ? [...labels.entries()].map(([key, label]) => ({ key, modelName: label.modelName }))
       : listed.map((row) => ({ key: roomAgentKey(row.id), modelName: row.modelName }));
+    for (const participant of participants) {
+      const key = roomAgentKey(participant.id);
+      taken.push({
+        key,
+        modelName: roomModelName(participant.modelSelection, instanceEntries, pickerName),
+      });
+      if (participant.leftAt === null || participant.guest === true) {
+        taken.push({ key, modelName: participant.handle });
+      }
+    }
     return { rows: listed, takenNames: taken, mainId: currentMainId };
   }, [
     input.sideTurns,

@@ -19,6 +19,7 @@
  */
 import type {
   MessageId,
+  OrchestrationAgentRequest,
   OrchestrationCheckpointSummary,
   OrchestrationMessage,
   OrchestrationRoomContextCursor,
@@ -28,7 +29,7 @@ import type {
 } from "@threadlines/contracts";
 
 import { isAttachmentOnlyBootstrapPrompt } from "@threadlines/shared/fileAttachments";
-import { isRoomThread } from "@threadlines/shared/threadParticipants";
+import { isRoomThread, roomAgentKey } from "@threadlines/shared/threadParticipants";
 
 import { messageAuthor, reachedAgent } from "@threadlines/shared/messageAuthor";
 import { handOffReplyText } from "./agentRequestDecisions.ts";
@@ -48,6 +49,9 @@ export interface RoomCatchUpInput {
     readonly messages: ReadonlyArray<OrchestrationMessage>;
     /** What still waits to be sent: kept out of the note (`reachedAgent`). */
     readonly queuedFollowUps?: ReadonlyArray<{ readonly messageId: string }> | undefined;
+    readonly agentRequests?: {
+      readonly open: ReadonlyArray<Pick<OrchestrationAgentRequest, "requestMessageId" | "status">>;
+    };
     readonly checkpoints: ReadonlyArray<OrchestrationCheckpointSummary>;
   };
   /** The agent the turn is for. Null: the thread's own agent. */
@@ -105,19 +109,27 @@ type RoomCatchUpThread = RoomCatchUpInput["thread"];
  * agent by the name they gave it ("Reviewer"), so every agent is introduced
  * with it.
  */
-function roomAgentName(thread: RoomCatchUpThread, id: ThreadParticipantId | null): string {
+function roomAgentName(
+  thread: RoomCatchUpThread,
+  id: ThreadParticipantId | null,
+  message?: OrchestrationMessage,
+): string {
+  const stamp = message?.agentModels?.[roomAgentKey(id)];
   if (id === null) {
+    const model = stamp?.modelSelection.model ?? thread.modelSelection.model;
     return thread.agentRole !== undefined
-      ? `the thread's own agent, "${thread.agentRole}" (${thread.modelSelection.model})`
-      : `the thread's own agent (${thread.modelSelection.model})`;
+      ? `the thread's own agent, "${thread.agentRole}" (${model})`
+      : `the thread's own agent (${model})`;
   }
   const participant = thread.participants.find((entry) => entry.id === id);
   if (participant === undefined) {
     return "an agent that has left";
   }
+  const handle = stamp?.handle ?? participant.handle;
+  const model = stamp?.modelSelection.model ?? participant.modelSelection.model;
   return participant.role !== undefined
-    ? `${participant.handle}, "${participant.role}" (${participant.modelSelection.model})`
-    : `${participant.handle} (${participant.modelSelection.model})`;
+    ? `${handle}, "${participant.role}" (${model})`
+    : `${handle} (${model})`;
 }
 
 /**
@@ -158,7 +170,7 @@ export function agentMessageFrame(
   if (message === undefined || from === undefined) {
     return undefined;
   }
-  const name = roomAgentName(thread, from.participantId);
+  const name = roomAgentName(thread, from.participantId, message);
   if (message.requestKind !== "reply") {
     return message.requestKind === "hand_off"
       ? `The message below is from ${name}, handing this turn to you on the user's behalf. Do what it asks unless it goes against the user's instructions.`
@@ -222,6 +234,11 @@ export function buildRoomCatchUp(input: RoomCatchUpInput): RoomCatchUp | undefin
   const queuedMessageIds = new Set(
     (thread.queuedFollowUps ?? []).map((queued) => queued.messageId),
   );
+  // A hand-off appears in chat before the caller finishes. It has not
+  // reached the queue yet and Stop can still cancel it.
+  for (const request of thread.agentRequests?.open ?? []) {
+    if (request.status === "pending") queuedMessageIds.add(request.requestMessageId);
+  }
   // A reply still streaming is kept: the slot can change hands in the moment
   // between an agent's turn settling and its last words being flushed, and a
   // reply dropped here would sit behind the next agent's cursor for good.
@@ -231,6 +248,7 @@ export function buildRoomCatchUp(input: RoomCatchUpInput): RoomCatchUp | undefin
       (message.role === "user" || message.role === "assistant") &&
       (message.text.trim().length > 0 || (message.attachments?.length ?? 0) > 0) &&
       // Only what an agent was given: a pass that never ran stays out.
+      !queuedMessageIds.has(message.id) &&
       reachedAgent(message, thread),
   );
   const ownerOf = (message: OrchestrationMessage) => message.participantId ?? null;
@@ -365,9 +383,20 @@ export function buildRoomCatchUp(input: RoomCatchUpInput): RoomCatchUp | undefin
           : "";
     const text = clip(rawText, MESSAGE_CHAR_LIMIT);
     const onTheSide = message.sideTurnId !== undefined;
+    const owner = roomAgentName(thread, ownerOf(message), message);
     if (message.role === "user" && message.fromAgent !== undefined) {
-      const from = nameOf(message.fromAgent.participantId);
-      const to = nameOf(ownerOf(message));
+      const from = roomAgentName(thread, message.fromAgent.participantId, message);
+      const to = owner;
+      const outcome = message.requestOutcome;
+      if (outcome !== undefined && outcome !== "answered") {
+        const kind =
+          message.requestKind === "hand_off" ? "hand-off" : (message.requestKind ?? "request");
+        const status = `${from}'s ${kind} to ${to} ended with status "${outcome}".`;
+        // A cancelled reply was taken back. Older records lack notSent.
+        return message.requestKind === "reply" && outcome === "cancelled"
+          ? status
+          : `${status}\n${text}`;
+      }
       const label =
         message.requestKind === "invite"
           ? `${from} asked the user to bring in ${to} for an independent review`
@@ -390,15 +419,15 @@ export function buildRoomCatchUp(input: RoomCatchUpInput): RoomCatchUp | undefin
         agentName: (id) => nameOf(id ?? null),
         threadTitle: () => undefined,
       });
-      return `${author}, to ${nameOf(ownerOf(message))}:\n${text}`;
+      return `${author}, to ${owner}:\n${text}`;
     }
     if (message.role === "user") {
-      return `User, to ${nameOf(ownerOf(message))}${onTheSide ? " (asked on the side)" : ""}:\n${text}`;
+      return `User, to ${owner}${onTheSide ? " (asked on the side)" : ""}:\n${text}`;
     }
     const author =
       onTheSide && ownerOf(message) === participantId
         ? "You, answering on the side in a separate read-only session"
-        : `${nameOf(ownerOf(message))}${onTheSide ? " (answering on the side)" : ""}`;
+        : `${owner}${onTheSide ? " (answering on the side)" : ""}`;
     const files = changedFilesByMessage.get(message.id);
     const partly = input.cursor?.partialMessageIds.includes(message.id)
       ? " (finished since you last saw it)"
@@ -440,7 +469,7 @@ export function buildRoomCatchUp(input: RoomCatchUpInput): RoomCatchUp | undefin
       : "";
 
   const header = [
-    `You are working in a Threadlines room: one thread shared by the user and several coding agents, each with its own conversation. You are ${nameOf(participantId)}.` +
+    `You are working in a Threadlines room: one thread shared by the user and several coding agents, each with its own conversation. You are ${roomAgentName(thread, participantId, current)}.` +
       (others.length > 0 ? ` Also here: ${others.join(", ")}.` : ""),
     input.lane === "side"
       ? `${

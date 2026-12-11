@@ -534,6 +534,8 @@ export type RoomAgentRef = typeof RoomAgentRef.Type;
 export const MessageAgentModel = Schema.Struct({
   /** Its model, options (reasoning and the like) included. */
   modelSelection: ModelSelection,
+  /** An added agent's handle at the time. Its number survives a model switch. */
+  handle: Schema.optional(TrimmedNonEmptyString),
   /**
    * Its place among the agents then on that model, in the order they joined,
    * the thread's own agent first: 1 goes by the model's name alone, 2 is
@@ -6856,6 +6858,8 @@ export const ThreadAgentRequestSettledPayload = Schema.Struct({
   requestId: RoomAgentRequestId,
   requestMessageId: MessageId,
   outcome: RoomAgentRequestOutcome,
+  /** The hand-off ended before the receiving agent got a turn. */
+  notSent: Schema.optional(Schema.Literal(true)),
   error: Schema.optional(TrimmedNonEmptyString),
   settledAt: IsoDateTime,
 });

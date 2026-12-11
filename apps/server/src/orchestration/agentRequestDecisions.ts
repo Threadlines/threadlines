@@ -113,6 +113,9 @@ const settledEvent = (
     requestId: request.requestId,
     requestMessageId: request.requestMessageId,
     outcome,
+    ...(request.kind === "hand_off" && (request.status === "pending" || request.status === "queued")
+      ? { notSent: true as const }
+      : {}),
     ...(error !== undefined ? { error } : {}),
     settledAt,
   },
