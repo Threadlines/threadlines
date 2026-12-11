@@ -1,10 +1,10 @@
 import type { BackdropConditions, ThemeBackdrop } from "@threadlines/contracts";
-import { BACKDROP_MAX_CANVAS_PIXELS } from "@threadlines/contracts/themeBackdropWorker";
 import { color, colorBox, minimumGlassTint } from "@threadlines/shared/themeColor";
 import { glassTextColors } from "@threadlines/shared/themeContrast";
 import { deriveThemeTokens } from "@threadlines/shared/themeTokens";
 import { createRef } from "react";
-import { afterEach, describe, expect, it, vi } from "vite-plus/test";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vite-plus/test";
+import { page } from "vite-plus/test/browser";
 import { render } from "vitest-browser-react";
 
 import {
@@ -363,6 +363,12 @@ describe("ThemeBackdropHost", () => {
   });
 
   it("re-subscribes devicePixelRatio media queries across multiple mixed-DPI monitor transitions", async () => {
+    // Keep all three scales below the canvas pixel cap and the frames small
+    // enough for software WebGL on a busy runner.
+    const { innerWidth, innerHeight } = window;
+    onTestFinished(() => page.viewport(innerWidth, innerHeight));
+    await page.viewport(400, 320);
+
     const listenersByQuery = new Map<string, Set<EventListener>>();
     const originalMatchMedia = window.matchMedia.bind(window);
     const originalDprDescriptor = Object.getOwnPropertyDescriptor(window, "devicePixelRatio");
@@ -408,22 +414,12 @@ describe("ThemeBackdropHost", () => {
       },
     });`;
 
-    // Lower maxFps keeps software WebGL2 on busy CI runners well clear of the missed-frame watchdog.
     const host = mountHost({ mode: "canvas", script: dprArt, maxFps: 4 });
     await host.statusOf("running");
     expect(listenersByQuery.has("(resolution: 1.5dppx)")).toBe(true);
 
-    const expectedDprByte = (dpr: number) => {
-      const effectiveScale = Math.min(
-        2,
-        dpr,
-        Math.sqrt(BACKDROP_MAX_CANVAS_PIXELS / (window.innerWidth * window.innerHeight)),
-      );
-      return Math.min(255, Math.round(effectiveScale * 100));
-    };
-
     const expectRenderedDpr = async (dpr: number) => {
-      const expected = expectedDprByte(dpr);
+      const expected = Math.round(dpr * 100);
       await vi.waitFor(
         async () => {
           const failed = host.statuses.find((status) => status.kind === "failed");
