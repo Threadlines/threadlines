@@ -224,7 +224,7 @@ export const RoomAgentsTool = loadedUpFront(
   readsRoom(
     Tool.make("room_agents", {
       description:
-        "List agents in this room: key, name, model, status, whether it can answer on the side (canAnswer) or independently review (canReview, reviewAccess is checkout or snapshot of the supplied diff only), and which is you.",
+        "List room agents and who can answer or review. Snapshot reviewers can only inspect the supplied diff.",
       success: RoomAgentsResult,
     }).annotate(Tool.Title, "List the room's agents"),
   ),
