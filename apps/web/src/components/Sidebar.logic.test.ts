@@ -1542,25 +1542,19 @@ describe("sortInboxThreads", () => {
 });
 
 describe("buildProjectScopeOptions", () => {
-  it("orders by recent activity and carries needs-you counts", () => {
+  it("orders by display name like Title A to Z and keeps needs-you counts with each project", () => {
     const options = buildProjectScopeOptions({
       projects: [
-        { key: "a", label: "alpha" },
-        { key: "b", label: "beta" },
+        { key: "a", label: "Studio 10" },
+        { key: "b", label: "studio 2" },
         { key: "c", label: "gamma" },
-        { key: "d", label: "delta" },
+        { key: "d", label: "Alpha" },
       ],
-      lastActivityMsByKey: new Map([
-        ["a", 400],
-        ["b", 300],
-        ["c", 200],
-      ]),
       needsYouCountByKey: new Map([["b", 2]]),
     });
 
-    // "d" has never been touched, so it sorts last rather than dropping out.
-    expect(options.map((option) => option.key)).toEqual(["a", "b", "c", "d"]);
-    expect(options[1]?.needsYouCount).toBe(2);
+    expect(options.map((option) => option.key)).toEqual(["d", "c", "b", "a"]);
+    expect(options[2]?.needsYouCount).toBe(2);
     expect(options[0]?.needsYouCount).toBe(0);
   });
 });

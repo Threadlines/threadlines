@@ -43,10 +43,8 @@ export function buildPhysicalToLogicalProjectKeyMap(input: {
  * Puts logical projects in the order a list of physical projects is already in,
  * keeping each one at the position of its first member.
  *
- * Project pickers order their physical list by activity (or by the user's
- * manual order). Grouping several checkouts into one row must not re-sort that
- * list: the same repo on two machines collapses onto whichever of them was
- * touched most recently, and everything else keeps its place.
+ * This keeps a manually arranged project in place even when another
+ * checkout of the same repository appears on a second computer.
  */
 export function orderSnapshotsByProjectRefs(input: {
   snapshots: ReadonlyArray<SidebarProjectSnapshot>;

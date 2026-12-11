@@ -1358,6 +1358,20 @@ describe("release bucket filter", () => {
   });
 });
 
+describe("pullRequestProjectFacets", () => {
+  it("orders project labels naturally and keeps each count with its project", () => {
+    const facets = pullRequestProjectFacets([
+      entry({ projectTitle: "Studio 10" }),
+      entry({ projectId: OTHER_PROJECT_ID, projectTitle: "studio 2" }),
+      entry({ number: 2, projectTitle: "Studio 10" }),
+    ]);
+    expect(facets).toEqual([
+      { key: `${ENVIRONMENT_ID}:${OTHER_PROJECT_ID}`, label: "studio 2", count: 1 },
+      { key: `${ENVIRONMENT_ID}:${PROJECT_ID}`, label: "Studio 10", count: 2 },
+    ]);
+  });
+});
+
 describe("narrowPullRequests", () => {
   const rows = [
     entry({

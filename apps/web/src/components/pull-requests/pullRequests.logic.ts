@@ -47,6 +47,7 @@ import {
 import { MergeQueueIcon } from "../Icons";
 import type { ElementType } from "react";
 
+import { compareNames } from "../../lib/nameSort";
 import type { Project, SidebarThreadSummary } from "../../types";
 import type { PullRequestRecordLookup } from "../../environments/pullRequests/pullRequestRecordsStore";
 
@@ -2251,7 +2252,7 @@ export function pullRequestProjectFacets(
       byKey.set(key, { key, label: entry.projectTitle, count: 1 });
     }
   }
-  return [...byKey.values()].toSorted((left, right) => left.label.localeCompare(right.label));
+  return [...byKey.values()].toSorted((left, right) => compareNames(left.label, right.label));
 }
 
 /** The field with one of its names lifted out, respelled as a plain list. */

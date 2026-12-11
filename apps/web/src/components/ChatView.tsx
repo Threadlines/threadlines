@@ -353,6 +353,7 @@ import { getComposerProviderState } from "./chat/composerProviderState";
 import { useProjectBriefSupport } from "../projectBrief";
 import { linkedThreadRouteParams } from "../environments/links/linkedThreads";
 import { changeProjectNote, useThreadNoteSuggestions } from "../projectContext";
+import { sortByName } from "../lib/nameSort";
 import {
   MessagesTimeline,
   type NoteSuggestionResolver,
@@ -9118,7 +9119,7 @@ export default function ChatView(props: ChatViewProps) {
       void (async () => {
         const clicked = await api.contextMenu.show(
           [
-            ...candidateProjects.map((project) => ({
+            ...sortByName(candidateProjects).map((project) => ({
               id: String(project.id),
               label: project.name,
             })),

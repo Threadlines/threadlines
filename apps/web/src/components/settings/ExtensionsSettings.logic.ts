@@ -12,6 +12,7 @@ import type {
 
 import { formatTokenCount } from "../../lib/formatTokenCount";
 import type { ThreadSortInput } from "../../lib/threadSort";
+import { compareNames } from "../../lib/nameSort";
 import { sortScopedProjectsByActivity } from "../Sidebar.logic";
 
 export type ExtensionItemKind = "plugin" | "skill" | "mcp" | "app";
@@ -971,6 +972,8 @@ export interface ExtensionScopeGroup {
   readonly isPrimary: boolean;
   /** Key of this machine's own entry, the one that carries no project. */
   readonly machineKey: string;
+  /** Agent Instructions opens on this project regardless of the menu order. */
+  readonly mostRecentProject: ExtensionScopeProjectEntry | null;
   readonly projects: ReadonlyArray<ExtensionScopeProjectEntry>;
 }
 
@@ -982,7 +985,7 @@ export function extensionScopeKey(scope: ExtensionScopeSelection): string {
 }
 
 /**
- * One group per machine, each holding that machine's projects newest-first.
+ * One group per machine, each holding that machine's projects by name.
  * Machines with no projects still get a group: their user-level inventory is
  * exactly what the machine entry is for.
  */
@@ -1000,6 +1003,7 @@ export function deriveExtensionScopeGroups(
   const projectsByEnvironment = new Map<EnvironmentId, ExtensionScopeProjectEntry[]>();
   const seenCwdsByEnvironment = new Map<EnvironmentId, Set<string>>();
 
+  // Keep the most recently active entry for each folder before sorting the menu.
   for (const project of sortScopedProjectsByActivity(projects, threads, "updated_at")) {
     const cwd = project.cwd.trim();
     if (!cwd) continue;
@@ -1029,13 +1033,19 @@ export function deriveExtensionScopeGroups(
     .toSorted((left, right) => left.localeCompare(right))
     .map((environmentId) => ({ environmentId, label: environmentId, isPrimary: false }));
 
-  return [...machines, ...unregisteredMachines].map((machine) => ({
-    environmentId: machine.environmentId,
-    label: machine.label,
-    isPrimary: machine.isPrimary,
-    machineKey: extensionScopeKey({ environmentId: machine.environmentId, cwd: null }),
-    projects: projectsByEnvironment.get(machine.environmentId) ?? [],
-  }));
+  return [...machines, ...unregisteredMachines].map((machine) => {
+    const entries = projectsByEnvironment.get(machine.environmentId) ?? [];
+    return {
+      environmentId: machine.environmentId,
+      label: machine.label,
+      isPrimary: machine.isPrimary,
+      machineKey: extensionScopeKey({ environmentId: machine.environmentId, cwd: null }),
+      mostRecentProject: entries[0] ?? null,
+      projects: entries.toSorted(
+        (left, right) => compareNames(left.label, right.label) || left.key.localeCompare(right.key),
+      ),
+    };
+  });
 }
 
 /**

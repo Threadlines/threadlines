@@ -1,6 +1,5 @@
 // The new-thread project menu: pins, search and drag order run through the
-// real UI store and client settings, with the order applied the way
-// `useHandleNewThread` applies it.
+// real UI store and client settings, with the same automatic order as Home.
 import "../index.css";
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -10,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 import { render } from "vitest-browser-react";
 
 import { updateSettings, useSettings } from "../hooks/useSettings";
+import { sortByName } from "../lib/nameSort";
 import { resetTestPage } from "../lib/testPage.browser-harness";
 import { pinnedProjectsFirst } from "../projectPickerOrder";
 import { useUiStateStore } from "../uiStateStore";
@@ -38,7 +38,7 @@ function Harness(props: { onPick: (key: string) => void; trailing?: boolean }) {
   const ordered =
     sortOrder === "manual"
       ? PROJECTS.toSorted((a, b) => projectOrder.indexOf(a.key) - projectOrder.indexOf(b.key))
-      : PROJECTS;
+      : sortByName(PROJECTS);
   return (
     <ProjectPickerMenu
       align="start"
@@ -122,13 +122,13 @@ describe("ProjectPickerMenu", () => {
       await userEvent.hover(page.getByTestId("project-picker-search"));
       // Neither name says "apis"; their folder does.
       await page.getByTestId("project-picker-search").fill("apis");
-      await expect.poll(shownNames).toEqual(["gateway", "billing"]);
+      await expect.poll(shownNames).toEqual(["billing", "gateway"]);
       // Enter picks the first match once the search has highlighted it.
       await expect
-        .element(page.getByRole("menuitem", { name: "gateway" }))
+        .element(page.getByRole("menuitem", { name: "billing" }))
         .toHaveAttribute("data-highlighted");
       await userEvent.keyboard("{Enter}");
-      await expect.poll(() => onPick.mock.calls).toEqual([[PROJECTS[1]!.key]]);
+      await expect.poll(() => onPick.mock.calls).toEqual([[PROJECTS[2]!.key]]);
     } finally {
       await mounted.unmount();
     }
@@ -147,19 +147,31 @@ describe("ProjectPickerMenu", () => {
       await expect
         .poll(shownNames)
         .toEqual([
-          "web",
+          "billing",
+          "cli",
+          "design",
+          "docs",
           "mobile",
           "gateway",
-          "billing",
-          "docs",
           "infra",
-          "design",
-          "cli",
           "scratch",
+          "web",
         ]);
 
       await page.getByTestId("project-picker-reset-order").click();
-      await expect.poll(shownNames).toEqual(PROJECTS.map((project) => project.name));
+      await expect
+        .poll(shownNames)
+        .toEqual([
+          "billing",
+          "cli",
+          "design",
+          "docs",
+          "gateway",
+          "infra",
+          "mobile",
+          "scratch",
+          "web",
+        ]);
       await expect.element(page.getByTestId("project-picker-reset-order")).not.toBeInTheDocument();
     } finally {
       await mounted.unmount();

@@ -2,6 +2,7 @@ import { ArchiveIcon, SearchIcon, Trash2Icon, XIcon } from "lucide-react";
 import type { EnvironmentId, OrchestrationShellSnapshot, ProjectId } from "@threadlines/contracts";
 import { useMemo, useState } from "react";
 import { cn } from "../../lib/utils";
+import { compareNames } from "../../lib/nameSort";
 import { ProjectFavicon } from "../ProjectFavicon";
 import { Button } from "../ui/button";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
@@ -82,8 +83,10 @@ export function ArchivedThreadsSection({
         count: (entry?.count ?? 0) + 1,
       });
     }
-    return [...countsByKey.values()].toSorted((left, right) =>
-      left.project.name.localeCompare(right.project.name),
+    return [...countsByKey.values()].toSorted(
+      (left, right) =>
+        compareNames(left.project.name, right.project.name) ||
+        left.project.key.localeCompare(right.project.key),
     );
   }, [threads]);
   // Falls back to all projects once the picked project has no archived threads left.

@@ -8123,6 +8123,10 @@ describe("SourceControlSettingsPanel discovery states", () => {
       await expect
         .element(page.getByTestId(`source-control-scope-project-${projectGeneral}`))
         .not.toBeInTheDocument();
+      // api-service sorts first even though web-app was active more recently.
+      expect(document.querySelector('[data-testid^="source-control-scope-project-"]')).toBe(
+        page.getByTestId(`source-control-scope-project-${projectApi}`).element(),
+      );
 
       // Select api-service: every section of this tab stays, now for the project.
       await page.getByTestId(`source-control-scope-project-${projectApi}`).click();

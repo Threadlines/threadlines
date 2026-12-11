@@ -329,11 +329,9 @@ function createThreadContextSelector(
 }
 
 /**
- * Projects in the order the project pickers list them: pinned ones first, then
- * the rest, each part by the user's dragged order or by activity. Sorting by
- * activity reads every thread, but the result changes only when the order
- * does, so a streaming reply bumping its thread's activity does not redraw
- * callers.
+ * Priority for the default new-thread destination: pins first, then manual
+ * order or activity. Alphabetizing the picker must not change where a new
+ * thread starts.
  */
 function useOrderedProjects(): Project[] {
   const projectOrder = useUiStateStore((store) => store.projectOrder);

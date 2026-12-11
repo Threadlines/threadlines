@@ -16,7 +16,6 @@ import type { ComputerLinkPendingRequest, EnvironmentId } from "@threadlines/con
 import { isTerminalFocused } from "../lib/terminalFocus";
 import { cn, isMacPlatform, newCommandId } from "../lib/utils";
 import { SIDEBAR_LIST_FIELD_CLASS } from "./sidebar/sidebarListField";
-import { toSortableTimestamp } from "../lib/threadSort";
 import {
   markThreadDoneByKey,
   reopenThreadByKey,
@@ -847,17 +846,8 @@ export default function Sidebar() {
   );
 
   const scopeOptionsNow = useMemo(() => {
-    const lastActivityMsByKey = new Map<string, number>();
     const needsYouCountByKey = new Map<string, number>();
     for (const entry of machineScopedEntries) {
-      const activityAt =
-        toSortableTimestamp(
-          entry.thread.latestUserMessageAt ?? entry.thread.updatedAt ?? entry.thread.createdAt,
-        ) ?? 0;
-      lastActivityMsByKey.set(
-        entry.projectKey,
-        Math.max(lastActivityMsByKey.get(entry.projectKey) ?? 0, activityAt),
-      );
       if (!entry.isDone && isNeedsUserStatus(entry.status)) {
         needsYouCountByKey.set(
           entry.projectKey,
@@ -879,12 +869,10 @@ export default function Sidebar() {
             ),
         )
         .map((project) => ({ key: project.projectKey, label: project.displayName })),
-      lastActivityMsByKey,
       needsYouCountByKey,
     });
   }, [machineScopedEntries, scopedEnvironmentIdValue, sidebarProjects]);
-  // Kept while the menu would list the same thing: activity times move with
-  // every streamed word, the order and counts rarely do.
+  // Streaming changes the entries much more often than the menu's counts.
   const scopeOptions = useKept(
     scopeOptionsNow,
     (kept, next) =>

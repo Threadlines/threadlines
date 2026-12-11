@@ -50,6 +50,10 @@ import {
   PROJECT_ID,
   SECOND_PROJECT_ID,
   LOCAL_ENVIRONMENT_ID,
+  REMOTE_ENVIRONMENT_ID,
+  injectRemoteEnvironmentProjects,
+  projectRepositoryIdentity,
+  withProjectRepository,
   BrowserHostHarness,
   THREAD_REF,
   THREAD_KEY,
@@ -208,6 +212,68 @@ describe("ChatView (full app): sidebar", () => {
       ),
     };
   }
+
+  it("lists projects A to Z in the sidebar and on Home without changing the draft target", async () => {
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot: withProjectRepository(
+        withQuietProjects(
+          createSnapshotForTargetUser({
+            targetMessageId: "msg-project-order" as MessageId,
+            targetText: "project order",
+          }),
+          ["Studio 10", "studio 2", "Alpha"],
+        ),
+      ),
+    });
+
+    try {
+      await page.getByTestId("inbox-scope-trigger").click();
+      const names = ["Alpha", "Project", "studio 2", "Studio 10"];
+      const options = page.getByRole("menuitemcheckbox");
+      for (const [index, name] of names.entries()) {
+        await expect.element(options.nth(index)).toMatchTextContent(name);
+      }
+      await userEvent.keyboard("{Escape}");
+
+      await mounted.router.navigate({ to: "/" });
+      // "Project" is still the most recently active, even though Alpha sorts first.
+      const target = page.getByRole("heading", { name: /What's next in/ }).getByRole("button");
+      await expect.element(target).toHaveAccessibleName("Project");
+      await target.click();
+      const folders = () =>
+        Array.from(document.querySelectorAll("[data-project-picker-row]"), (row) =>
+          row.getAttribute("title"),
+        );
+      const alpha = "/repo/quiet/Alpha";
+      const project = "/repo/project";
+      const two = "/repo/quiet/studio 2";
+      const ten = "/repo/quiet/Studio 10";
+      await expect.poll(folders).toEqual([alpha, project, two, ten]);
+
+      // A pin on a second checkout brings the single grouped row to the top.
+      injectRemoteEnvironmentProjects(REMOTE_ENVIRONMENT_ID, [
+        {
+          id: PROJECT_ID,
+          name: "Other checkout",
+          cwd: "/remote/project",
+          repositoryIdentity: projectRepositoryIdentity({ rootPath: "/remote/project" }),
+        },
+      ]);
+      useUiStateStore.getState().setProjectPinned(["/remote/project"], true);
+      await expect.poll(folders).toEqual([project, alpha, two, ten]);
+      await userEvent.dragAndDrop(
+        page.getByRole("menuitem", { name: "Studio 10" }),
+        page.getByRole("menuitem", { name: "Alpha" }),
+      );
+      await expect.poll(folders).toEqual([project, ten, alpha, two]);
+      await page.getByTestId("project-picker-reset-order").click();
+      await expect.poll(folders).toEqual([project, alpha, two, ten]);
+    } finally {
+      useUiStateStore.getState().setProjectPinned(["/remote/project"], false);
+      await mounted.cleanup();
+    }
+  });
 
   it("narrows the live list from the scope menu and keeps the project name on its rows", async () => {
     const mounted = await mountChatView({

@@ -14,12 +14,9 @@ import { useComposerDraftStore } from "../../composerDraftStore";
 import { preserveRightPanelSearchParamsForDraftNavigation } from "../../diffRouteSearch";
 import { useHandleNewThread } from "../../hooks/useHandleNewThread";
 import { useRelativeTimeTick } from "../../hooks/useRelativeTimeTick";
-import { useSidebarProjectSnapshots } from "../../hooks/useSidebarProjectSnapshots";
+import { useProjectPickerSnapshots } from "../../hooks/useSidebarProjectSnapshots";
 import { cn } from "../../lib/utils";
-import {
-  orderSnapshotsByProjectRefs,
-  type SidebarProjectSnapshot,
-} from "../../sidebarProjectGrouping";
+import type { SidebarProjectSnapshot } from "../../sidebarProjectGrouping";
 import {
   selectProjectsAcrossEnvironments,
   selectSidebarThreadsAcrossEnvironments,
@@ -84,7 +81,7 @@ const CAPTION_DOT_CLASS: Readonly<Record<Exclude<ThreadMapCountGroup, "none">, s
  */
 function useWorkspaceRows(): readonly WorkspaceRow[] {
   const { orderedProjects } = useHandleNewThread();
-  const snapshots = useSidebarProjectSnapshots();
+  const snapshots = useProjectPickerSnapshots(orderedProjects);
   const threads = useStore(useShallow(selectSidebarThreadsAcrossEnvironments));
   const projects = useStore(useShallow(selectProjectsAcrossEnvironments));
   const statusLabelOf = useThreadStatusLabel();
@@ -93,13 +90,7 @@ function useWorkspaceRows(): readonly WorkspaceRow[] {
   const nowMs = useRelativeTimeTick(WEEK_CLOCK_INTERVAL_MS);
 
   return useMemo(() => {
-    const ordered = orderSnapshotsByProjectRefs({
-      snapshots: snapshots.filter((snapshot) => snapshot.kind !== "general-chat"),
-      orderedProjectRefs: orderedProjects.map((project) =>
-        scopeProjectRef(project.environmentId, project.id),
-      ),
-    });
-    return ordered.map((snapshot): WorkspaceRow => {
+    return snapshots.map((snapshot): WorkspaceRow => {
       const memberKeys = new Set(snapshot.memberProjectRefs.map(scopedProjectKey));
       const inputs = threads.flatMap((thread) => {
         if (thread.archivedAt !== null) return [];
@@ -199,7 +190,6 @@ function useWorkspaceRows(): readonly WorkspaceRow[] {
     merged.entries,
     merged.known,
     nowMs,
-    orderedProjects,
     projects,
     snapshots,
     statusLabelOf,

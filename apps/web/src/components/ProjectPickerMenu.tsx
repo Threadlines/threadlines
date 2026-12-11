@@ -73,16 +73,15 @@ function folderTail(cwd: string): string {
  * projects sit in their own group on top. A long list gets a search line that
  * matches names and folders. Rows drag to reorder within their group, by mouse
  * or pen anywhere on the row, by finger on the grip, or with Alt and the arrow
- * keys; Alt+P pins the highlighted row. The first drag switches the order from
- * activity to the user's own; "Reset to automatic order" switches it back.
- * Pins and order are kept on this device and shared by every project picker
- * that reads `useHandleNewThread().orderedProjects`.
+ * keys; Alt+P pins the highlighted row. The first drag saves a custom order.
+ * "Reset to automatic order" returns to A to Z.
+ * Pins and order are kept on this device and shared with the Home map.
  */
 export function ProjectPickerMenu(props: {
   /** A MenuTrigger. */
   readonly trigger: ReactNode;
   readonly align: "start" | "center" | "end";
-  /** Every project, already in picker order (`useHandleNewThread().orderedProjects`). */
+  /** Every project, already in picker order (`useProjectPickerSnapshots`). */
   readonly rows: readonly ProjectPickerRow[];
   /** Names the list while nothing is pinned. */
   readonly label: string;
