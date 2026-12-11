@@ -1,3 +1,4 @@
+import { peerDestinationPreview } from "@threadlines/shared/peerDestination";
 import { BookmarkIcon, XIcon } from "lucide-react";
 import { memo, useCallback, useEffect, useState } from "react";
 
@@ -67,7 +68,9 @@ function missingAttachmentCount(entry: PromptStashEntry): number {
 export function stashEntrySnippet(entry: PromptStashEntry): string {
   // Inline terminal placeholders are invisible object-replacement characters
   // in the live composer; left in they would render as tofu in the list.
-  const trimmed = stripInlineTerminalContextPlaceholders(entry.prompt).trim().replace(/\s+/g, " ");
+  const trimmed = peerDestinationPreview(stripInlineTerminalContextPlaceholders(entry.prompt))
+    .trim()
+    .replace(/\s+/g, " ");
   if (trimmed.length > 0) {
     return trimmed.length > SNIPPET_MAX_CHARS ? `${trimmed.slice(0, SNIPPET_MAX_CHARS)}…` : trimmed;
   }

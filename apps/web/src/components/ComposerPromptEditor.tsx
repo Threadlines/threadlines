@@ -1,3 +1,5 @@
+import { PeerDestinationChip, PeerDraftEnvironment } from "./chat/PeerDestination";
+import { parsePeerDestination, type PeerDestination } from "@threadlines/shared/peerDestination";
 import { LexicalComposer, type InitialConfigType } from "@lexical/react/LexicalComposer";
 import { useLexicalComposerContext } from "@lexical/react/LexicalComposerContext";
 import { ContentEditable } from "@lexical/react/LexicalContentEditable";
@@ -9,6 +11,7 @@ import { type ServerProviderSkill } from "@threadlines/contracts";
 import { serializeComposerMentionPath } from "~/composerMentionPath";
 import {
   $applyNodeReplacement,
+  $getNodeByKey,
   $createRangeSelection,
   $getSelection,
   $setSelection,
@@ -162,6 +165,33 @@ const EMPTY_SKILL_AVAILABILITY: ComposerSkillAvailability = {
 const ComposerSkillAvailabilityContext =
   createContext<ComposerSkillAvailability>(EMPTY_SKILL_AVAILABILITY);
 
+function ComposerDestination({
+  destination,
+  nodeKey,
+}: {
+  destination: PeerDestination;
+  nodeKey: NodeKey;
+}) {
+  const environmentId = use(PeerDraftEnvironment);
+  const [editor] = useLexicalComposerContext();
+  return (
+    <PeerDestinationChip
+      environmentId={environmentId}
+      destination={destination}
+      onRemove={() => {
+        editor.update(() => {
+          const node = $getNodeByKey(nodeKey);
+          if (node instanceof ComposerMentionNode) {
+            node.selectPrevious();
+            node.remove();
+          }
+        });
+        editor.focus();
+      }}
+    />
+  );
+}
+
 function ComposerMentionDecorator(props: { path: string }) {
   const theme = resolvedThemeFromDocument();
   const chip = (
@@ -240,7 +270,12 @@ class ComposerMentionNode extends DecoratorNode<React.ReactElement> {
   }
 
   override decorate(): React.ReactElement {
-    return <ComposerMentionDecorator path={this.__path} />;
+    const destination = parsePeerDestination(`@${this.__path}`);
+    return destination ? (
+      <ComposerDestination destination={destination} nodeKey={this.__key} />
+    ) : (
+      <ComposerMentionDecorator path={this.__path} />
+    );
   }
 }
 

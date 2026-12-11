@@ -1,3 +1,4 @@
+import { parsePeerDestination } from "@threadlines/shared/peerDestination";
 import { serializeComposerMentionPath } from "./composerMentionPath";
 import { splitPromptIntoComposerSegments } from "./composer-editor-mentions";
 import { INLINE_TERMINAL_CONTEXT_PLACEHOLDER } from "./lib/terminalContext";
@@ -244,7 +245,7 @@ export function detectComposerTrigger(text: string, cursorInput: number): Compos
       rangeEnd: cursor,
     };
   }
-  if (!token.startsWith("@")) {
+  if (!token.startsWith("@") || parsePeerDestination(token)) {
     return null;
   }
 

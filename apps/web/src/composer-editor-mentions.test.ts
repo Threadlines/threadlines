@@ -15,6 +15,18 @@ describe("splitPromptIntoComposerSegments", () => {
     ]);
   });
 
+  it("keeps a recalled chat chip atomic after trimming and leaves the next file mention alone", () => {
+    const address = "thread_peer_send(targetProjectId=workspace,threadId=other)";
+    expect(splitPromptIntoComposerSegments(`Ask @${address}`)).toEqual([
+      { type: "text", text: "Ask " },
+      { type: "mention", path: address },
+    ]);
+    expect(splitPromptIntoComposerSegments(`@${address} @src`)).toEqual([
+      { type: "mention", path: address },
+      { type: "text", text: " @src" },
+    ]);
+  });
+
   it("does not convert an incomplete trailing mention token", () => {
     expect(splitPromptIntoComposerSegments("Inspect @AGENTS.md")).toEqual([
       { type: "text", text: "Inspect @AGENTS.md" },

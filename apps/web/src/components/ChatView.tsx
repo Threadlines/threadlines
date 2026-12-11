@@ -1,3 +1,4 @@
+import { hasPeerDestination, peerDestinationPreview } from "@threadlines/shared/peerDestination";
 import {
   readConnectedComputerCapability,
   useConnectedComputerCapability,
@@ -6118,6 +6119,7 @@ export default function ChatView(props: ChatViewProps) {
       pickedElementContextCount: composerPickedElementContexts.length,
       drawingContextCount: composerDrawingContexts.length,
     });
+    if (!hasSendableContent && hasPeerDestination(promptForSend)) return;
     if (replyingInChatTo !== null) {
       // The message answers the questions instead of going as a message. It
       // reaches the agent inside its answer, so it can only be text.
@@ -6397,6 +6399,7 @@ export default function ChatView(props: ChatViewProps) {
           // The other way for this message: ask now if it would wait, wait if
           // it would ask. An agent that can't answer on the side still waits.
           waitChosen:
+            hasPeerDestination(promptForSend) ||
             isRoomWaitChosen(
               useRoomRecipientStore.getState().waitChosen,
               roomThreadRef,
@@ -6793,7 +6796,7 @@ export default function ChatView(props: ChatViewProps) {
           firstComposerImageName = firstComposerImage.name;
         }
       }
-      let titleSeed = trimmed;
+      let titleSeed = peerDestinationPreview(trimmed);
       if (!titleSeed) {
         if (firstComposerImageName) {
           titleSeed = `Image: ${firstComposerImageName}`;

@@ -1,3 +1,4 @@
+import { renderPeerDestinations } from "./PeerDestination";
 import type {
   ChatAttachment,
   EnvironmentId,
@@ -246,7 +247,7 @@ function QueuedFollowUpLine({
           notUsers ? "text-muted-foreground" : "text-foreground/80",
         )}
       >
-        {describeQueuedFollowUp(followUp)}
+        {renderPeerDestinations(describeQueuedFollowUp(followUp), environmentId, (text) => text)}
       </span>
       {byAgent && !fromOutside ? null : (
         <>

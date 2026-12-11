@@ -1840,6 +1840,12 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
     try {
       await waitForButtonByText("Implement");
 
+      // A recipient alone can't refine the plan or start implementation.
+      useComposerDraftStore
+        .getState()
+        .setPrompt(THREAD_REF, "@thread_peer_send(targetProjectId=project-a,threadId=chat-a) ");
+      expect((await waitForButtonByText("Refine")).disabled).toBe(true);
+
       // When feedback dispatch fails, both text and attachment are restored to the composer.
       failNextTurnStart = true;
       useComposerDraftStore.getState().setPrompt(THREAD_REF, "Adjust step 2 for this mockup");

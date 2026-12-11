@@ -59,6 +59,7 @@ import {
 import { markCheckBacksDormant } from "@threadlines/shared/checkBacks";
 import { renderThreadContextSeed, withContextSeedPreamble } from "@threadlines/shared/contextSeed";
 import { ATTACHMENT_ONLY_PROVIDER_PROMPT } from "@threadlines/shared/fileAttachments";
+import { peerDestinationPreview } from "@threadlines/shared/peerDestination";
 import { type GoalWaitMark, goalWaitOf, turnAboutToStart } from "@threadlines/shared/goalWaitPause";
 import { LEAD_WITHOUT_TOOLS_TEXT, leadRoleText } from "@threadlines/shared/projectLead";
 import {
@@ -4480,7 +4481,7 @@ const make = Effect.gen(function* () {
               projects: project ? [project] : [],
             })) ?? process.cwd();
       const generationInput = {
-        messageText: message.text,
+        messageText: peerDestinationPreview(message.text),
         ...(message.attachments !== undefined ? { attachments: message.attachments } : {}),
         ...(event.payload.titleSeed !== undefined ? { titleSeed: event.payload.titleSeed } : {}),
       };

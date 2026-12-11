@@ -243,6 +243,7 @@ import {
   buildInlineTerminalContextText,
   splitUserMessageText,
 } from "./userMessageTerminalContexts";
+import { renderPeerDestinations } from "./PeerDestination";
 import { SkillInlineText } from "./SkillInlineText";
 import {
   finiteScrollMetric,
@@ -6371,6 +6372,14 @@ function MessageFoldButton(props: { expanded: boolean; onToggle: () => void }) {
   );
 }
 
+function UserMessageText(props: React.ComponentProps<typeof SkillInlineText>) {
+  if (!props.text.includes("@thread_peer_send(")) return <SkillInlineText {...props} />;
+  const { activeThreadEnvironmentId } = use(TimelineRowCtx);
+  return renderPeerDestinations(props.text, activeThreadEnvironmentId, (text, key) => (
+    <SkillInlineText key={key} {...props} text={text} />
+  ));
+}
+
 const UserMessageBody = memo(function UserMessageBody(props: {
   text: string;
   terminalContexts: ParsedTerminalContextEntry[];
@@ -6407,7 +6416,7 @@ const UserMessageBody = memo(function UserMessageBody(props: {
       piece.kind === "text"
         ? [
             <span key={`user-message-text:${piece.start}`}>
-              <SkillInlineText
+              <UserMessageText
                 text={piece.text}
                 skills={props.skills}
                 searchHighlightQuery={props.searchHighlightQuery}
@@ -6448,7 +6457,7 @@ const UserMessageBody = memo(function UserMessageBody(props: {
       {transcriptHighlightNodes}
       {props.text.length > 0 ? (
         <div className={textClassName}>
-          <SkillInlineText
+          <UserMessageText
             text={props.text}
             skills={props.skills}
             searchHighlightQuery={props.searchHighlightQuery}

@@ -1221,7 +1221,7 @@ describe("MCP endpoints", () => {
             callTool(soloUrl, compact.token, "tool_help", { tool: "thread_peer_send" }),
           );
           expect(peerHelp.structuredContent).toMatchObject({
-            description: expect.stringContaining("copied messaging address"),
+            description: expect.stringContaining("chat chip"),
             inputSchema: {
               properties: { targetProjectId: { type: "string" } },
               required: ["threadId", "message"],

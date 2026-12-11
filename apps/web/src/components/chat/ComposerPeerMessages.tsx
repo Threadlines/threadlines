@@ -21,18 +21,21 @@ type PeerMessageDecision = "allowOnce" | "allowSession" | "deny";
 export function ComposerPeerMessageApproval({
   threadRef,
   senderTitle,
+  trustedClient,
   request,
   count,
 }: {
   threadRef: ScopedThreadRef;
   senderTitle: string;
+  trustedClient?: boolean | undefined;
   request: PeerMessageProposal;
   count: number;
 }) {
   const pending = useRef(false);
   const [sending, setSending] = useState(false);
   // This connection may deny but not allow (a browser on the same computer).
-  const [allowRefused, setAllowRefused] = useState(false);
+  const [refused, setAllowRefused] = useState(false);
+  const allowRefused = refused || trustedClient === false;
 
   async function decide(decision: PeerMessageDecision) {
     if (pending.current) return;
@@ -89,7 +92,7 @@ export function ComposerPeerMessageApproval({
   }
   return (
     <section aria-label="Message approval" className="min-w-0 px-4 py-3.5 sm:px-5 sm:py-4">
-      <h3 className="text-sm font-medium">Allow this session to send a message?</h3>
+      <h3 className="text-sm font-medium">Allow this message?</h3>
       {count > 1 && <p className="text-xs text-muted-foreground">1 of {count} requests</p>}
       <dl className="mt-2 grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-sm">
         <dt className="text-muted-foreground">From</dt>
@@ -103,9 +106,7 @@ export function ComposerPeerMessageApproval({
           {request.targetTitle}
         </dd>
         <dt className="text-muted-foreground">Delivery</dt>
-        <dd>
-          {request.mode === "wake" ? "Wake if idle, queue if busy" : "Quiet · leave in inbox"}
-        </dd>
+        <dd>{request.mode === "wake" ? "Wake if idle, queue if busy" : "Leave a quiet note"}</dd>
       </dl>
       <blockquote className="my-2 max-h-36 overflow-y-auto border-l-2 border-border pl-3 text-sm whitespace-pre-wrap wrap-anywhere">
         {request.message}
@@ -113,8 +114,8 @@ export function ComposerPeerMessageApproval({
       {request.canRemember && (
         <p className="mb-2 text-xs text-muted-foreground">
           {request.crossProject
-            ? "Always allow lets this sending session send wake and quiet messages to this destination chat only, within the access you approve. A different chat needs a new approval."
-            : "Always allow covers wake and quiet messages to any eligible chat in this project for this sending session, within the access you approve."}
+            ? "Session approval covers wake and quiet messages to this chat only, at this access level or lower."
+            : "Session approval covers wake and quiet messages to any eligible chat in this project, at this access level or lower."}
         </p>
       )}
       <details className="text-xs text-muted-foreground">
@@ -135,20 +136,29 @@ export function ComposerPeerMessageApproval({
           {PEER_MESSAGE_UNTRUSTED_CLIENT_DETAIL} You can deny it here.
         </p>
       )}
-      <div className="mt-3 flex flex-wrap items-center justify-end gap-2" aria-busy={sending}>
-        <Button variant="ghost" disabled={sending} onClick={() => void decide("deny")}>
+      <div
+        className="mt-3 flex flex-wrap items-center justify-end gap-2 max-sm:grid max-sm:grid-cols-[auto_1fr]"
+        aria-busy={sending}
+      >
+        <Button size="sm" variant="ghost" disabled={sending} onClick={() => void decide("deny")}>
           Deny
         </Button>
         {request.canRemember && (
           <Button
+            size="sm"
             variant="outline"
             disabled={sending || allowRefused}
             onClick={() => void decide("allowSession")}
           >
-            Always allow for this session
+            Allow this session
           </Button>
         )}
-        <Button disabled={sending || allowRefused} onClick={() => void decide("allowOnce")}>
+        <Button
+          size="sm"
+          className={request.canRemember ? "max-sm:col-span-2 max-sm:row-start-1" : undefined}
+          disabled={sending || allowRefused}
+          onClick={() => void decide("allowOnce")}
+        >
           Allow once
         </Button>
       </div>

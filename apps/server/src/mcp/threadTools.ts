@@ -368,7 +368,7 @@ export const ThreadPeerSendTool = loadedOnDemand(
   drivesThreads(
     Tool.make("thread_peer_send", {
       description:
-        "Message an independent thread on this computer. For another project, use threadId and targetProjectId from its copied messaging address. Wake starts or queues a turn. Quiet leaves an inbox note. Replies stay there. An asked_user result awaits approval in the sending chat.",
+        "Message an independent thread on this computer. Use threadId and targetProjectId from the user's chat chip, required across projects. Wake starts or queues a turn. Quiet leaves an inbox note. Replies stay there. An asked_user result awaits approval in the sending chat.",
       parameters: Schema.Struct({
         threadId: Schema.String,
         targetProjectId: Schema.optionalKey(Schema.String),

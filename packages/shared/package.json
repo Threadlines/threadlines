@@ -459,6 +459,10 @@
       "types": "./src/roomAgentRequests.ts",
       "import": "./src/roomAgentRequests.ts"
     },
+    "./peerDestination": {
+      "types": "./src/peerDestination.ts",
+      "import": "./src/peerDestination.ts"
+    },
     "./childThreads": {
       "types": "./src/childThreads.ts",
       "import": "./src/childThreads.ts"

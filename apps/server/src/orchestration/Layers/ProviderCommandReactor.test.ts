@@ -9673,7 +9673,7 @@ describe("ProviderCommandReactor", () => {
     });
   });
 
-  it("generates a thread title on the first turn", async () => {
+  it("generates a thread title on the first turn without exposing a recipient address", async () => {
     const harness = await createHarness();
     const now = "2026-01-01T00:00:00.000Z";
     const seededTitle = "Please investigate reconnect failures after restar...";
@@ -9696,7 +9696,7 @@ describe("ProviderCommandReactor", () => {
         message: {
           messageId: asMessageId("user-message-title"),
           role: "user",
-          text: "Please investigate reconnect failures after restarting the session.",
+          text: "Please investigate reconnect failures after restarting the session. Notify @thread_peer_send(targetProjectId=proj,threadId=chat).",
           attachments: [],
         },
         titleSeed: seededTitle,
@@ -9708,7 +9708,8 @@ describe("ProviderCommandReactor", () => {
 
     await waitFor(() => harness.generateThreadTitle.mock.calls.length === 1);
     expect(harness.generateThreadTitle.mock.calls[0]?.[0]).toMatchObject({
-      message: "Please investigate reconnect failures after restarting the session.",
+      message:
+        "Please investigate reconnect failures after restarting the session. Notify another chat.",
     });
 
     await waitFor(async () => {

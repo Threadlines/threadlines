@@ -2088,8 +2088,7 @@ export function makeThreadToolHandlers(deps: ThreadToolDeps) {
       if (!input.threadId.trim() || input.targetProjectId?.trim() === "")
         return {
           outcome: "refused" as const,
-          detail:
-            "Choose a thread in this project or use the destination's copied messaging address.",
+          detail: "Choose a thread in this project or ask the user to pick a chat from the + menu.",
         };
       const targetThreadId = ThreadId.make(input.threadId.trim());
       const targetProjectId =
