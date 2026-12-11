@@ -6,6 +6,7 @@ import * as path from "node:path";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
+  ChildRequestId,
   EnvironmentId,
   MessageId,
   ProjectId,
@@ -501,6 +502,41 @@ const filesUnder = (root: string): string[] =>
     : [];
 
 describe("LinkMoves", () => {
+  it.live(
+    "moves a peer wake's sender as transcript history without its approval or ceiling",
+    () => {
+      const repos = makeRepos();
+      const dispatched: OrchestrationCommand[] = [];
+      const thread = movingThread();
+      const peerAuthor = {
+        threadId: ThreadId.make("sender"),
+        requestId: ChildRequestId.make("peer-request"),
+      };
+      const wake = {
+        ...thread.messages[0]!,
+        fromThread: {
+          ...peerAuthor,
+          kind: "request" as const,
+          peer: true as const,
+          ceiling: { runtimeMode: "full-access" as const, interactionMode: "default" as const },
+        },
+      };
+      return Effect.gen(function* () {
+        const { manifest, payload } = yield* pack(repos, null, undefined, {
+          thread: { ...thread, messages: [wake] },
+        });
+        assert.deepEqual(manifest.thread.messages[0]?.peerAuthor, peerAuthor);
+        assert.isUndefined(manifest.thread.messages[0]?.fromThread);
+        const state = yield* deliver(manifest, payload);
+        assert.equal(state.status, "committed", state.reason);
+        const command = dispatched.find((entry) => entry.type === "thread.import");
+        assert(command?.type === "thread.import");
+        assert.deepEqual(command.messages[0]?.peerAuthor, peerAuthor);
+        assert.isUndefined(command.messages[0]?.fromThread);
+      }).pipe(Effect.provide(testLayer(repos, dispatched)));
+    },
+  );
+
   it.live("rebuilds the moved checkout in a worktree of its own and imports the thread", () => {
     const repos = makeRepos();
     const dispatched: OrchestrationCommand[] = [];

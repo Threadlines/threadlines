@@ -196,7 +196,17 @@ import {
   decideSettingsChangeRequest,
   decideSettingsChangeSettle,
 } from "./settingsChangeDecisions.ts";
-import { decidePeerMessageCommand, queuedPeerEligible } from "./peerMessageDecisions.ts";
+import {
+  decidePeerMessageCommand,
+  peerDeliveryFailure,
+  queuedPeerEligible,
+} from "./peerMessageDecisions.ts";
+import {
+  expirePeerMessages,
+  expirePeerMessagesForRemovedThreads,
+  expirePeerMessagesOnFailedTurn,
+  expirePeerMessagesOnSessionChange,
+} from "./peerMessageExpiry.ts";
 import {
   SECRET_REQUEST_CANCELLED,
   type SecretRequestDecision,
@@ -521,7 +531,7 @@ function passCeilingCancelEvents(
   createdAt: string,
   from: "queue" | "start" = "queue",
   /** Why, in the lead's note: the access went up (default), or the user stopped it. */
-  stopped = false,
+  reason: "ceiling" | "stopped" = "ceiling",
 ): PlannedOrchestrationEvent[] {
   const origin = queued.fromThread;
   const lead =
@@ -567,30 +577,40 @@ function passCeilingCancelEvents(
         },
       },
     },
-    ...(lead === undefined || lead.deletedAt !== null || origin === undefined
-      ? []
-      : [
-          {
-            ...base(),
-            aggregateId: lead.id,
-            type: "thread.lead-pass-recorded" as const,
-            payload: {
-              threadId: lead.id,
-              kind: "refused" as const,
-              messageId: queued.messageId,
-              targetThreadId: thread.id,
-              note: {
-                requestId: origin.requestId,
-                recipient: { participantId: origin.passedBy ?? null },
-                text: stopped
-                  ? `The message you passed to "${thread.title}" (thread ${thread.id}) did not run: the user stopped that thread before it started. Tell the user, who can send it there.`
-                  : `The message you passed to "${thread.title}" (thread ${thread.id}) did not run: that thread has more access than this lead chat now. Tell the user, who can send it there.`,
+    ...(origin?.peer
+      ? peerDeliveryFailure(
+          readModel,
+          thread,
+          queued,
+          reason === "stopped" ? "cancelled" : reason,
+          (threadId) => ({ ...base(), aggregateId: threadId }),
+          createdAt,
+        )
+      : lead === undefined || lead.deletedAt !== null || origin === undefined
+        ? []
+        : [
+            {
+              ...base(),
+              aggregateId: lead.id,
+              type: "thread.lead-pass-recorded" as const,
+              payload: {
+                threadId: lead.id,
+                kind: "refused" as const,
+                messageId: queued.messageId,
+                targetThreadId: thread.id,
+                note: {
+                  requestId: origin.requestId,
+                  recipient: { participantId: origin.passedBy ?? null },
+                  text:
+                    reason === "stopped"
+                      ? `The message you passed to "${thread.title}" (thread ${thread.id}) did not run: the user stopped that thread before it started. Tell the user, who can send it there.`
+                      : `The message you passed to "${thread.title}" (thread ${thread.id}) did not run: that thread has more access than this lead chat now. Tell the user, who can send it there.`,
+                  createdAt,
+                },
                 createdAt,
               },
-              createdAt,
             },
-          },
-        ]),
+          ]),
   ];
 }
 
@@ -715,6 +735,9 @@ function childStopEvents(
   const baseFor = childEventBase(command, createdAt);
   return [
     ...decideChildDeliveriesStop(readModel, thread, baseFor, createdAt, "stopped"),
+    ...(thread.queuedFollowUps ?? []).flatMap((queued) =>
+      peerDeliveryFailure(readModel, thread, queued, "cancelled", baseFor, createdAt),
+    ),
     ...settleParentRequestsForUnqueued(
       readModel,
       thread,
@@ -2117,6 +2140,16 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           ? undefined
           : new Set(alsoDeleteTargets.map((child) => child.id));
       const familyEvents = [
+        ...(thread.queuedFollowUps ?? []).flatMap((queued) =>
+          peerDeliveryFailure(
+            readModel,
+            thread,
+            queued,
+            "cancelled",
+            childEventBase(command, occurredAt),
+            occurredAt,
+          ),
+        ),
         ...childDeletionEvents(
           readModel,
           thread,
@@ -2159,9 +2192,20 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
             })
           : [];
       const leadEvents = leadClearEvents(readModel, [thread.id], command.commandId, occurredAt);
-      return familyEvents.length === 0 && childDeletes.length === 0 && leadEvents.length === 0
+      const expired = expirePeerMessagesForRemovedThreads(
+        readModel,
+        thread.projectId,
+        new Set([thread.id]),
+        childEventBase(command, occurredAt),
+        occurredAt,
+        new Set(childrenToDelete.map((child) => child.id)),
+      );
+      return familyEvents.length === 0 &&
+        childDeletes.length === 0 &&
+        leadEvents.length === 0 &&
+        expired.length === 0
         ? deletedEvent
-        : [...familyEvents, ...childDeletes, ...leadEvents, deletedEvent];
+        : [...familyEvents, ...childDeletes, ...expired, ...leadEvents, deletedEvent];
     }
 
     case "thread.archive": {
@@ -2186,6 +2230,13 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       // parent stops waiting on it.
       const plan = childArchivePlan(readModel, thread);
       const familyEvents: ReadonlyArray<PlannedOrchestrationEvent> = [
+        ...expirePeerMessagesForRemovedThreads(
+          readModel,
+          thread.projectId,
+          new Set([thread.id, ...plan.archive.map((child) => child.id)]),
+          baseFor,
+          occurredAt,
+        ),
         ...decideChildDeliveriesStop(readModel, thread, baseFor, occurredAt, "archived"),
         ...plan.separate.map((child): PlannedOrchestrationEvent => ({
           ...baseFor(child.id),
@@ -3092,8 +3143,17 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       // A lead chat's pass, refused at its ceiling or stopped: marked, said
       // once, and the lead hears on its next turn. One that failed otherwise
       // can be sent again by the user, so it stays as it is.
-      if (message.fromThread?.ceiling === undefined || command.reason === "failed") {
-        return [];
+      if (message.fromThread?.ceiling === undefined) return [];
+      if (command.reason === "failed") {
+        // A transient start failure leaves the user's Retry available at the original access.
+        return peerDeliveryFailure(
+          readModel,
+          target,
+          { messageId: message.id, fromThread: message.fromThread },
+          "failed",
+          childEventBase(command, command.createdAt),
+          command.createdAt,
+        );
       }
       return passCeilingCancelEvents(
         readModel,
@@ -3101,7 +3161,9 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         { messageId: message.id, fromThread: message.fromThread },
         command.reason === "stopped"
           ? "Not run: this thread was stopped before it started."
-          : "Not run: this thread has more access than the lead chat.",
+          : message.fromThread.peer === true
+            ? "Not run: this thread now has more access than the sender was approved to use."
+            : "Not run: this thread has more access than the lead chat.",
         () =>
           withEventBase({
             aggregateKind: "thread",
@@ -3111,7 +3173,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           }),
         command.createdAt,
         "start",
-        command.reason === "stopped",
+        command.reason,
       );
     }
 
@@ -3773,6 +3835,12 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       ];
       return [
         ...cancelAgentRequestsForLeaving(thread, participant.id, removeBase, command.createdAt),
+        ...expirePeerMessages(
+          thread,
+          childEventBase(command, command.createdAt),
+          command.createdAt,
+          (proposal) => proposal.participantId === participant.id,
+        ),
         // Keys it asked for and nobody answered yet: nobody is left to use them.
         ...cancelWaitingSecretRequests(
           thread,
@@ -4405,6 +4473,13 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         ),
         userMessageEvent,
         ...(titleSeedEvent ? [titleSeedEvent] : []),
+        ...(handsOverSlot
+          ? expirePeerMessages(
+              targetThread,
+              childEventBase(command, command.createdAt),
+              command.createdAt,
+            )
+          : []),
         ...(startingSessionEvent ? [startingSessionEvent] : []),
         turnStartRequestedEvent,
         ...requestRunningEvents,
@@ -4543,15 +4618,26 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           detail: `This message came from ${lastUserMessage.fromOutside.name}, outside Threadlines. Ask it to send it again, or write it yourself.`,
         });
       }
+      if (
+        lastUserMessage.fromThread?.peer === true &&
+        (lastUserMessage.imported === true || lastUserMessage.fromThread.ceiling === undefined)
+      ) {
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: "This peer message cannot run again here. Ask the sender to send a new request.",
+        });
+      }
       // A message that never reached the agent stays out of its history for
       // good (OrchestrationMessage.notSent), so it never runs from here.
       if (lastUserMessage.notSent === true) {
         return yield* new OrchestrationCommandInvariantError({
           commandType: command.type,
           detail:
-            lastUserMessage.fromThread?.ceiling !== undefined
-              ? "This message the lead chat passed on was never sent. Send it yourself to run it."
-              : "This message was never sent. Write it again to send it.",
+            lastUserMessage.fromThread?.peer === true
+              ? "This peer message was never sent. Ask the sender to request it again."
+              : lastUserMessage.fromThread?.ceiling !== undefined
+                ? "This message the lead chat passed on was never sent. Send it yourself to run it."
+                : "This message was never sent. Write it again to send it.",
         });
       }
       // Stopping a thread ends any agent hand-off or child request chain;
@@ -4772,7 +4858,15 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
               command.createdAt,
             )
           : [];
-      return parentSettles.length === 0 ? unqueuedEvent : [unqueuedEvent, ...parentSettles];
+      const peerNotes = peerDeliveryFailure(
+        readModel,
+        targetThread,
+        unqueuing,
+        "cancelled",
+        childEventBase(command, command.createdAt),
+        command.createdAt,
+      );
+      return [unqueuedEvent, ...parentSettles, ...peerNotes];
     }
 
     case "thread.follow-up.send-queued": {
@@ -4824,7 +4918,17 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           });
         }
         if (!queuedPeerEligible(readModel, targetThread.id, queued.fromThread.threadId)) {
-          return [{ ...unqueuedEvent, payload: { ...unqueuedEvent.payload, reason: "cancelled" } }];
+          return [
+            { ...unqueuedEvent, payload: { ...unqueuedEvent.payload, reason: "cancelled" } },
+            ...peerDeliveryFailure(
+              readModel,
+              targetThread,
+              queued,
+              "cancelled",
+              childEventBase(command, command.createdAt),
+              command.createdAt,
+            ),
+          ];
         }
       }
       // An outside agent's message goes only under its connection's grant as
@@ -5390,6 +5494,15 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         interruptEvent,
         ...chainStop,
         ...waitEnd,
+        ...expirePeerMessages(
+          thread,
+          baseFor,
+          command.createdAt,
+          (proposal) =>
+            command.turnId === undefined ||
+            command.turnId === turnBeingStopped(thread) ||
+            command.turnId === proposal.turnId,
+        ),
       ];
       if (descendantsToStop.length === 0) {
         return ownEvents.length > 1 ? ownEvents : interruptEvent;
@@ -5780,6 +5893,11 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           keepHold: command.cause !== undefined,
         }),
         ...childStopEvents(readModel, thread, command, command.createdAt),
+        ...expirePeerMessages(
+          thread,
+          childEventBase(command, command.createdAt),
+          command.createdAt,
+        ),
         ...holdCommandOutputOnStop(thread, base, command.createdAt),
         ...(command.cause !== "cleanup"
           ? endCheckBacksOnStop(thread, base, command.createdAt)
@@ -6061,15 +6179,22 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
               createdAt: command.createdAt,
             })
           : [];
+      const expired = expirePeerMessagesOnSessionChange(
+        thread,
+        sessionSetEvent.payload.session,
+        childEventBase(command, command.createdAt),
+        command.createdAt,
+      );
       if (!selectionSettled && !stoppedCheckoutMove) {
-        return waitEnded.length === 0 && turnStartEvents.length === 0
+        return waitEnded.length === 0 && turnStartEvents.length === 0 && expired.length === 0
           ? sessionSetEvent
-          : [...turnStartEvents, sessionSetEvent, ...waitEnded];
+          : [...turnStartEvents, sessionSetEvent, ...waitEnded, ...expired];
       }
       return [
         ...turnStartEvents,
         sessionSetEvent,
         ...waitEnded,
+        ...expired,
         {
           ...withEventBase({
             aggregateKind: "thread",
@@ -6994,7 +7119,14 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
     case "thread.peer-message.deliver-notes": {
       const thread = yield* requireThread({ readModel, command, threadId: command.threadId });
       const state = thread.peerMessages;
-      if (command.through <= (state?.deliveredCount ?? 0)) return [];
+      const feedback = command.feedback;
+      const hasFeedback =
+        feedback &&
+        state?.feedback?.some(
+          (note) =>
+            note.sessionKey === feedback.sessionKey && feedback.requestIds.includes(note.requestId),
+        );
+      if (command.through <= (state?.deliveredCount ?? 0) && !hasFeedback) return [];
       if (command.through > (state?.inbox.length ?? 0)) {
         return yield* new OrchestrationCommandInvariantError({
           commandType: command.type,
@@ -7004,7 +7136,11 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       return {
         ...childEventBase(command, command.createdAt)(thread.id),
         type: "thread.peer-message-notes-delivered",
-        payload: { threadId: thread.id, through: command.through },
+        payload: {
+          threadId: thread.id,
+          through: command.through,
+          ...(hasFeedback ? { feedback } : {}),
+        },
       };
     }
 
@@ -7414,12 +7550,12 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
     }
 
     case "thread.turn.diff.complete": {
-      yield* requireThread({
+      const thread = yield* requireThread({
         readModel,
         command,
         threadId: command.threadId,
       });
-      return {
+      const completed: PlannedOrchestrationEvent = {
         ...withEventBase({
           aggregateKind: "thread",
           aggregateId: command.threadId,
@@ -7442,17 +7578,25 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           completesTurn: command.completesTurn,
         },
       };
+      if (!command.completesTurn || command.status === "ready") return completed;
+      const expired = expirePeerMessagesOnFailedTurn(
+        thread,
+        command.turnId,
+        childEventBase(command, command.createdAt),
+        command.createdAt,
+      );
+      return expired.length ? [completed, ...expired] : completed;
     }
 
     case "thread.turn.complete": {
       // Whether the turn is still the one running is the projections' call:
       // the command read model's latest turn can trail them.
-      yield* requireThread({
+      const thread = yield* requireThread({
         readModel,
         command,
         threadId: command.threadId,
       });
-      return {
+      const completed: PlannedOrchestrationEvent = {
         ...withEventBase({
           aggregateKind: "thread",
           aggregateId: command.threadId,
@@ -7467,6 +7611,14 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           completedAt: command.completedAt,
         },
       };
+      if (command.state === "completed") return completed;
+      const expired = expirePeerMessagesOnFailedTurn(
+        thread,
+        command.turnId,
+        childEventBase(command, command.createdAt),
+        command.createdAt,
+      );
+      return expired.length ? [completed, ...expired] : completed;
     }
 
     case "thread.turn.diff.summary.update": {

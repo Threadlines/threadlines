@@ -414,6 +414,17 @@ describe("MCP endpoints", () => {
           yield* Effect.addFinalizer(() =>
             mcpSessionRegistry.revoke(THREAD, credential.generation),
           );
+          const tooLong = yield* Effect.promise(() =>
+            callTool(`${base}/mcp/room`, credential.token, "thread_peer_send", {
+              threadId: "peer-target",
+              mode: "quiet",
+              message: "x".repeat(16_001),
+            }),
+          );
+          expect(tooLong.structuredContent).toMatchObject({
+            outcome: "refused",
+            detail: expect.stringContaining("16,000"),
+          });
           const input = { threadId: "peer-target", message: "Test value xyz-rec-123456" };
           const result = yield* Effect.promise(() =>
             callTool(`${base}/mcp/room`, credential.token, "thread_peer_send", input),

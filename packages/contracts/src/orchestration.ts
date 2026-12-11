@@ -682,6 +682,10 @@ export const ThreadMessageOrigin = Schema.Struct({
   ceiling: Schema.optional(LeadPassCeiling),
   /** A user-approved message from a peer instead of an assignment from a project lead. */
   peer: Schema.optional(Schema.Literal(true)),
+  /** Where an unsuccessful peer delivery may leave a status, even after its receipt ages out. */
+  peerSender: Schema.optional(
+    Schema.Struct({ sessionKey: TrimmedNonEmptyString, runtimeAgentId: TrimmedNonEmptyString }),
+  ),
   /** A pass: the lead's agent that passed it (a room's agent), for its notes. Absent: its own. */
   passedBy: Schema.optional(ThreadParticipantId),
   /**
@@ -955,6 +959,8 @@ export const ThreadMoveTakes = Schema.Struct({
    * there, and a thread another computer's agent started, going back home.
    */
   linkLineage: Schema.optional(Schema.Literal(true)),
+  /** Keeps a peer wake's author in moved history without accepting it as a new request. */
+  peerMessageHistory: Schema.optional(Schema.Literal(true)),
   /**
    * A thread that started threads on that computer (docs/design/fleet.md,
    * Part 3f, (g)): those threads become its children there again
@@ -1845,6 +1851,10 @@ export type PeerMessageProposal = typeof PeerMessageProposal.Type;
 export const PeerMessageReceipt = Schema.Struct({
   proposal: PeerMessageProposal,
   decision: Schema.Literals(["allowOnce", "allowSession", "deny", "remembered"]),
+  /** A lifecycle change closed the request. Older clients correctly treat it as denied. */
+  expired: Schema.optional(Schema.Literal(true)),
+  /** Saved on an explicit session grant. Older receipts record only the access at proposal time. */
+  approvedCeiling: Schema.optional(LeadPassCeiling),
   createdAt: IsoDateTime,
 });
 export type PeerMessageReceipt = typeof PeerMessageReceipt.Type;
@@ -1867,10 +1877,41 @@ export const PeerMessageIncoming = Schema.Struct({
 });
 export type PeerMessageIncoming = typeof PeerMessageIncoming.Type;
 
+/** A delivery status for the originating agent. No message body or user-supplied title. */
+export const PeerMessageFeedback = Schema.Struct({
+  requestId: TrimmedNonEmptyString,
+  targetThreadId: ThreadId,
+  participantId: Schema.NullOr(ThreadParticipantId),
+  sessionKey: TrimmedNonEmptyString,
+  runtimeAgentId: TrimmedNonEmptyString,
+  outcome: Schema.Literals(["denied", "expired", "cancelled", "failed", "ceiling"]),
+});
+export type PeerMessageFeedback = typeof PeerMessageFeedback.Type;
+const PeerFeedbackAcknowledgement = Schema.Struct({
+  sessionKey: TrimmedNonEmptyString,
+  requestIds: Schema.Array(TrimmedNonEmptyString),
+});
+
 export const PeerMessageState = Schema.Struct({
   pending: Schema.Array(PeerMessageProposal),
   receipts: Schema.Array(PeerMessageReceipt),
+  grants: Schema.optional(
+    Schema.Array(
+      Schema.Struct({
+        sessionKey: TrimmedNonEmptyString,
+        ceiling: LeadPassCeiling,
+      }),
+    ),
+  ),
+  /** Decisions whose full receipts aged out while their originating turn could still retry. */
+  turnDecisions: Schema.optional(
+    Schema.Struct({
+      turnId: TurnId,
+      outcomes: Schema.Record(Schema.String, Schema.Literals(["delivered", "denied", "expired"])),
+    }),
+  ),
   inbox: Schema.Array(PeerMessageIncoming),
+  feedback: Schema.optional(Schema.Array(PeerMessageFeedback)),
   /** Number of entries from the front of the inbox already sent to its agent. */
   deliveredCount: Schema.optional(NonNegativeInt),
 });
@@ -5163,9 +5204,9 @@ export const peerMessageCharLimit = (mode: "wake" | "quiet") =>
   mode === "quiet" ? PEER_MESSAGE_CHAR_LIMIT : PEER_WAKE_MESSAGE_CHAR_LIMIT;
 /** Why a decision on a peer message was refused: another window or device answered first. */
 export const PEER_MESSAGE_ALREADY_DECIDED = "This request was already decided.";
-/** Why a connection that may not approve peer messages had its Allow refused. Deny works anywhere. */
+/** Why a connected client cannot approve peer messages. */
 export const PEER_MESSAGE_UNTRUSTED_CLIENT_DETAIL =
-  "Allow messages from the Threadlines desktop app or a paired phone or tablet.";
+  "Approve on the host computer’s desktop app or a directly paired phone or tablet in mobile view.";
 const ThreadPeerMessageRequestCommand = Schema.Struct({
   type: Schema.Literal("thread.peer-message.request"),
   runtimeAgentId: TrimmedNonEmptyString,
@@ -5187,6 +5228,7 @@ const ThreadPeerMessageDeliverNotesCommand = Schema.Struct({
   commandId: CommandId,
   threadId: ThreadId,
   through: NonNegativeInt,
+  feedback: Schema.optional(PeerFeedbackAcknowledgement),
   createdAt: IsoDateTime,
 });
 
@@ -6188,6 +6230,15 @@ export const ThreadImportMessage = Schema.Struct({
       kind: Schema.Literals(["request", "report"]),
     }),
   ),
+  /** The author of a past peer wake. The source's approval and execution ceiling stay there. */
+  peerAuthor: Schema.optional(
+    Schema.Struct({
+      threadId: ThreadId,
+      requestId: ChildRequestId,
+      /** On a later move, the computer where the peer originally sent it. */
+      environmentId: Schema.optional(EnvironmentId),
+    }),
+  ),
   createdAt: IsoDateTime,
 });
 export type ThreadImportMessage = typeof ThreadImportMessage.Type;
@@ -7120,6 +7171,8 @@ export const ThreadLeadPassRecordedPayload = Schema.Struct({
   messageId: MessageId,
   targetThreadId: ThreadId,
   note: Schema.optional(ChildRequestNote),
+  /** A peer's refused delivery is private to its sending session. */
+  peerFeedback: Schema.optional(PeerMessageFeedback),
   /** `started`: the pass's ceiling, which now holds the target (`passCeiling`). */
   ceiling: Schema.optional(LeadPassCeiling),
   createdAt: IsoDateTime,
@@ -7612,11 +7665,14 @@ export const ThreadPeerMessageProposedPayload = Schema.Struct({
 export const ThreadPeerMessageResolvedPayload = Schema.Struct({
   threadId: ThreadId,
   receipt: PeerMessageReceipt,
+  /** A card from an earlier turn can be answered while a different turn is running. */
+  activeTurnId: Schema.optional(Schema.NullOr(TurnId)),
 });
 
 export const ThreadPeerMessageNotesDeliveredPayload = Schema.Struct({
   threadId: ThreadId,
   through: NonNegativeInt,
+  feedback: Schema.optional(PeerFeedbackAcknowledgement),
 });
 
 export const ThreadPeerMessageReceivedPayload = Schema.Struct({

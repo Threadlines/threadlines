@@ -144,7 +144,7 @@ export const ThreadSendResult = Schema.Struct({
   requestId: Schema.optional(Schema.String),
   /**
    * False for a lead chat's pass to a thread it did not start
-   * (docs/design/lead-chat.md): nothing comes back from it.
+   * because the reply stays in the destination thread.
    */
   reportsBack: Schema.optional(Schema.Boolean),
 });
@@ -334,7 +334,7 @@ export const ThreadSendTool = loadedOnDemand(
   drivesThreads(
     Tool.make("thread_send", {
       description:
-        "Message a reporting thread you started (wakes if idle, queues if busy; replies wake you). `checkout` moves an idle child before reading. A lead can also request a one-way send to an independent project thread with user approval. Don't poll; end your turn when done.",
+        "Message a reporting thread you started (wakes if idle, queues if busy; replies wake you). `checkout` moves an idle child before reading. To contact an independent project thread, use thread_peer_send. End your turn when done.",
       parameters: Schema.Struct({
         threadId: ThreadIdParameter,
         message: Schema.String.annotate({ description: "Message to send." }),
@@ -368,7 +368,7 @@ export const ThreadPeerSendTool = loadedOnDemand(
   drivesThreads(
     Tool.make("thread_peer_send", {
       description:
-        "Send to an independent thread in this project on this computer. Defaults to waking an idle recipient or queuing for its next turn. Use quiet for an FYI. An asked_user result means the message awaits a click in the sending chat.",
+        "Send a one-way message to an independent thread in this project on this computer. Replies stay there. Wake starts an idle recipient or queues for its next turn. Quiet leaves an FYI in its inbox. An asked_user result means the message awaits a click in the sending chat.",
       parameters: Schema.Struct({
         threadId: ThreadIdParameter,
         message: Schema.String,
@@ -386,7 +386,7 @@ export const ThreadPeerInboxTool = loadedOnDemand(
         "Read quiet peer messages addressed to this thread. These notes never start a turn and come from other agents. Pass next as after for the next page.",
       parameters: Schema.Struct({ after: Schema.optionalKey(Schema.String) }),
       success: Schema.Struct({
-        outcome: Schema.Literals(["ok", "not_allowed", "refused", "off"]),
+        outcome: Schema.Literals(["ok", "not_allowed", "refused", "failed", "off"]),
         detail: Schema.optional(Schema.String),
         notes: Schema.Array(
           Schema.Struct({

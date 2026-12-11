@@ -23,7 +23,7 @@ import {
   agentThreadsMode,
   agentThreadsShareWorktrees,
 } from "@threadlines/shared/serverSettings";
-import type { ModelSelection, ThreadId } from "@threadlines/contracts";
+import { peerMessageCharLimit, type ModelSelection, type ThreadId } from "@threadlines/contracts";
 import { runtimeModeOnAgent } from "@threadlines/shared/runtimeMode";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -806,6 +806,13 @@ const RoomToolHandlersLive = RoomEndpointToolkit.toLayer(
             return Effect.succeed({
               outcome: "refused" as const,
               detail: "Peer messaging is unavailable for this call.",
+            });
+          }
+          const limit = peerMessageCharLimit(input.mode ?? "wake");
+          if (input.message.length > limit) {
+            return Effect.succeed({
+              outcome: "refused",
+              detail: `Use at most ${limit.toLocaleString("en-US")} characters for this message.`,
             });
           }
           const receipt = stageOpenCodePeerSend(scope, input, (turnId) =>

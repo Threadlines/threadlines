@@ -7,11 +7,14 @@
   type OrchestrationCommand,
   type OrchestrationReadModel,
   type OrchestrationThread,
+  type PeerMessageFeedback,
   type PeerMessageIncoming,
   type PeerMessageProposal,
   type PeerMessageReceipt,
   type ThreadId,
+  type ThreadMessageOrigin,
   type ThreadParticipantId,
+  type ProviderSession,
 } from "@threadlines/contracts";
 import {
   isAttachedChild,
@@ -19,6 +22,7 @@ import {
   withinModeCeiling,
 } from "@threadlines/shared/childThreads";
 import { exceedsRuntimeMode, saferRuntimeMode } from "@threadlines/shared/runtimeMode";
+import { compactPeerOutcome, peerReceiptOutcome } from "@threadlines/shared/peerMessageState";
 import { isRoomThread, participantSessionKey } from "@threadlines/shared/threadParticipants";
 import { derivedUuid } from "./childRequestIds.ts";
 import type { ChildEventBase, ChildThreadDecision } from "./childThreadDecisions.ts";
@@ -28,11 +32,16 @@ import { isOutsideMarked } from "./outsideTurns.ts";
 type Request = Extract<OrchestrationCommand, { type: "thread.peer-message.request" }>;
 type Response = Extract<OrchestrationCommand, { type: "thread.peer-message.respond" }>;
 
+/** Limit outstanding user decisions, without limiting settled sends. */
+const MAX_PENDING_PEER_MESSAGES = 5;
+
 export function peerMessageStanding(thread: OrchestrationThread, requestId: string) {
   const receipt = thread.peerMessages?.receipts.find(
     (item) => item.proposal.requestId === requestId,
   );
-  if (receipt) return receipt.decision === "deny" ? "denied" : "delivered";
+  if (receipt) return peerReceiptOutcome(receipt);
+  const saved = compactPeerOutcome(thread.peerMessages, requestId);
+  if (saved !== undefined) return saved;
   if (thread.peerMessages?.pending.some((item) => item.requestId === requestId))
     return "asked_user";
   return undefined;
@@ -116,6 +125,98 @@ export function peerSenderSession(sender: OrchestrationThread, runtimeAgentId: s
   return { key, hasNativeId };
 }
 
+/** A provider account can host many conversations. Match this turn's live runtime or native conversation. */
+export function peerFeedbackForTurn(
+  thread: OrchestrationThread,
+  participantId: ThreadParticipantId | null,
+  runtime: ProviderSession | undefined,
+  liveAgentId: string | undefined,
+) {
+  const session = thread.session;
+  const key = participantSessionKey(thread.id, participantId);
+  if (
+    !runtime ||
+    !session ||
+    runtime.threadId !== key ||
+    (session.participantId ?? null) !== participantId ||
+    session.providerName !== runtime.provider ||
+    session.providerInstanceId !== runtime.providerInstanceId ||
+    thread.outsideOrigin ||
+    isOutsideMarked(thread, participantId) ||
+    isLinkFenced(thread) ||
+    thread.move ||
+    thread.pendingMove ||
+    thread.deletedAt ||
+    thread.archivedAt ||
+    (runtime.providerThreadId &&
+      session.providerThreadId &&
+      runtime.providerThreadId !== session.providerThreadId)
+  )
+    return [];
+  const sameConversation =
+    !runtime.resumeFailed &&
+    runtime.providerThreadId !== undefined &&
+    runtime.providerThreadId !== key &&
+    runtime.providerThreadId !== thread.id &&
+    runtime.providerThreadId === session.providerThreadId;
+  const currentSessionKey = peerSenderSession(thread, liveAgentId ?? "").key;
+  return (thread.peerMessages?.feedback ?? []).filter(
+    (note) =>
+      note.participantId === participantId &&
+      (sameConversation || (runtime.roomTools === true && note.runtimeAgentId === liveAgentId)) &&
+      note.sessionKey === currentSessionKey,
+  );
+}
+
+/** Refused peer wakes use the pass failure event; only newer senders can consume its private feedback. */
+export function peerDeliveryFailure(
+  model: OrchestrationReadModel,
+  target: OrchestrationThread,
+  message: { readonly messageId: MessageId; readonly fromThread?: ThreadMessageOrigin | undefined },
+  outcome: PeerMessageFeedback["outcome"],
+  baseFor: ChildEventBase,
+  createdAt: string,
+) {
+  const origin = message.fromThread;
+  if (!origin?.peer || origin.environmentId !== undefined) return [];
+  const sender = model.threads.find(
+    (entry) =>
+      entry.id === origin.threadId &&
+      entry.projectId === target.projectId &&
+      entry.deletedAt === null,
+  );
+  if (!sender) return [];
+  // Older queue entries can recover their address only while the original receipt is still present.
+  const address =
+    origin.peerSender ??
+    sender.peerMessages?.receipts.find(
+      ({ proposal }) =>
+        proposal.requestId === origin.requestId && proposal.targetThreadId === target.id,
+    )?.proposal;
+  if (!address) return [];
+  return [
+    {
+      ...baseFor(sender.id),
+      type: "thread.lead-pass-recorded" as const,
+      payload: {
+        threadId: sender.id,
+        kind: "refused" as const,
+        messageId: message.messageId,
+        targetThreadId: target.id,
+        createdAt,
+        peerFeedback: {
+          requestId: origin.requestId,
+          targetThreadId: target.id,
+          participantId: origin.passedBy ?? null,
+          sessionKey: address.sessionKey,
+          runtimeAgentId: address.runtimeAgentId,
+          outcome,
+        },
+      },
+    },
+  ];
+}
+
 function senderCeiling(sender: OrchestrationThread) {
   return {
     runtimeMode: saferRuntimeMode(
@@ -126,7 +227,7 @@ function senderCeiling(sender: OrchestrationThread) {
   };
 }
 
-function unavailable(thread: OrchestrationThread) {
+function unavailable(thread: OrchestrationThread, mode: PeerMessageProposal["mode"] = "wake") {
   return (
     thread.deletedAt !== null ||
     thread.archivedAt !== null ||
@@ -137,8 +238,8 @@ function unavailable(thread: OrchestrationThread) {
     thread.pendingMove != null ||
     thread.outsideOrigin != null ||
     isOutsideMarked(thread, thread.session?.participantId ?? null) ||
-    thread.latestTurn?.state === "interrupted" ||
-    thread.latestTurn?.state === "error"
+    (mode === "wake" &&
+      (thread.latestTurn?.state === "interrupted" || thread.latestTurn?.state === "error"))
   );
 }
 
@@ -146,6 +247,7 @@ function eligibility(
   model: OrchestrationReadModel,
   sender: OrchestrationThread,
   targetId: ThreadId,
+  mode: PeerMessageProposal["mode"],
 ) {
   const project = model.projects.find((entry) => entry.id === sender.projectId);
   if (!project || project.kind === "general-chat" || project.deletedAt !== null) {
@@ -160,7 +262,7 @@ function eligibility(
   if (unavailable(sender) || sender.childRequests.passCeiling !== undefined) {
     return { refusal: "This sender cannot message independent threads in its current state." };
   }
-  if (unavailable(target) || isRoomThread(target)) {
+  if (unavailable(target, mode) || isRoomThread(target)) {
     return { refusal: "That thread cannot accept peer messages in its current state." };
   }
   if (!withinModeCeiling(target, senderCeiling(sender))) {
@@ -213,6 +315,7 @@ export function decidePeerMessageCommand(
     (item) => item.proposal.requestId === requestId,
   );
   const pending = sender.peerMessages?.pending.find((item) => item.requestId === requestId);
+  const previouslySettled = compactPeerOutcome(sender.peerMessages, requestId) !== undefined;
   let proposal: PeerMessageProposal;
   let decision: PeerMessageReceipt["decision"];
   if (command.type === "thread.peer-message.request") {
@@ -223,16 +326,21 @@ export function decidePeerMessageCommand(
         ? []
         : { refusal: "This request ID already belongs to a different message." };
     }
+    if (previouslySettled) return [];
     if (
       sender.session?.activeTurnId !== command.turnId ||
-      (sender.session.participantId ?? null) !== command.participantId
+      (sender.session.participantId ?? null) !== command.participantId ||
+      sender.session.stopRequestedTurnId === command.turnId ||
+      sender.session.status === "interrupted" ||
+      sender.session.status === "stopped" ||
+      sender.session.status === "error"
     ) {
       return { refusal: "Only the active sending agent can propose a message." };
     }
     if (session.key !== command.expectedSessionKey) {
       return { refusal: "The sending session changed before its request was recorded." };
     }
-    const { refusal, target } = eligibility(model, sender, command.targetThreadId);
+    const { refusal, target } = eligibility(model, sender, command.targetThreadId, command.mode);
     if (!target) return { refusal };
     if (!command.message.trim() || command.message.length > peerMessageCharLimit(command.mode)) {
       return { refusal: "Message is empty or too long." };
@@ -253,14 +361,16 @@ export function decidePeerMessageCommand(
       createdAt,
     };
     // A session approval covers only the access the sender had when the user gave it.
-    const allowed = sender.peerMessages?.receipts.some(
-      (item) =>
-        item.decision === "allowSession" &&
-        item.proposal.sessionKey === session.key &&
-        item.proposal.senderThreadId === sender.id &&
-        withinModeCeiling(proposal.ceiling, item.proposal.ceiling),
+    const allowed = sender.peerMessages?.grants?.some(
+      (grant) =>
+        grant.sessionKey === session.key && withinModeCeiling(proposal.ceiling, grant.ceiling),
     );
     if (!allowed) {
+      if ((sender.peerMessages?.pending.length ?? 0) >= MAX_PENDING_PEER_MESSAGES) {
+        return {
+          refusal: `${MAX_PENDING_PEER_MESSAGES} message requests are already waiting on this thread. Wait for a decision before asking again.`,
+        };
+      }
       return [
         {
           ...baseFor(sender.id),
@@ -272,17 +382,28 @@ export function decidePeerMessageCommand(
     decision = "remembered";
   } else {
     // Refused rather than an empty no-op, which the engine rejects with a vaguer error.
-    if (settled) return { refusal: PEER_MESSAGE_ALREADY_DECIDED };
+    if (settled || previouslySettled) return { refusal: PEER_MESSAGE_ALREADY_DECIDED };
     if (!pending || pending.senderThreadId !== sender.id)
       return { refusal: "This message request is unavailable." };
     proposal = pending;
     decision = command.decision;
   }
 
+  const ceiling = narrowerModeCeiling(proposal.ceiling, senderCeiling(sender));
   const receipt = {
     ...baseFor(sender.id),
     type: "thread.peer-message-resolved" as const,
-    payload: { threadId: sender.id, receipt: { proposal, decision, createdAt } },
+    payload: {
+      threadId: sender.id,
+      activeTurnId: sender.session?.activeTurnId ?? null,
+      receipt: {
+        // Before grants were stored separately, readers used the receipt's proposal ceiling.
+        proposal: decision === "allowSession" ? { ...proposal, ceiling } : proposal,
+        decision,
+        createdAt,
+        ...(decision === "allowSession" ? { approvedCeiling: ceiling } : {}),
+      },
+    },
   };
   if (decision === "deny") return [receipt];
 
@@ -295,9 +416,8 @@ export function decidePeerMessageCommand(
   ) {
     return { refusal: "The sending session changed. Request approval again." };
   }
-  const { refusal, target } = eligibility(model, sender, proposal.targetThreadId);
+  const { refusal, target } = eligibility(model, sender, proposal.targetThreadId, proposal.mode);
   if (!target) return { refusal };
-  const ceiling = narrowerModeCeiling(proposal.ceiling, senderCeiling(sender));
   if (!withinModeCeiling(target, ceiling)) {
     return {
       refusal: "The destination has more access than the sender had when it requested approval.",
@@ -331,6 +451,7 @@ export function decidePeerMessageCommand(
     requestId: ChildRequestId.make(requestId),
     kind: "request" as const,
     peer: true as const,
+    peerSender: { sessionKey: proposal.sessionKey, runtimeAgentId: proposal.runtimeAgentId },
     ceiling,
     ...(proposal.participantId !== null ? { passedBy: proposal.participantId } : {}),
   };

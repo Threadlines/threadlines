@@ -110,6 +110,7 @@ export type ThreadMoveBlockCode =
   | "child"
   | "has_children"
   | "queued_messages"
+  | "peer_messages"
   | "plan"
   | "goal"
   | "check_back"
@@ -206,6 +207,27 @@ function foreignQueuedWords(entry: OrchestrationQueuedFollowUp): string {
           ? "A message from another thread"
           : "An agent's message";
   return `${whose} is waiting its turn. Move once it has been sent, or remove it.`;
+}
+
+/** Cards and unread notes stay on this computer. Wakes require a receiver that keeps their author. */
+export function peerMessageMoveRefusal(
+  thread: Pick<OrchestrationThread, "peerMessages" | "messages">,
+  takes: ThreadMoveTakes | null | undefined,
+): string | null {
+  const state = thread.peerMessages;
+  if (state && state.inbox.length > (state.deliveredCount ?? 0)) {
+    return "Have this thread's agent read its unread quiet messages before moving it.";
+  }
+  if (state && state.pending.length > 0) {
+    return "Answer this thread's message approval requests before moving it.";
+  }
+  if (
+    takes?.peerMessageHistory !== true &&
+    thread.messages.some((message) => message.fromThread?.peer === true)
+  ) {
+    return "Update Threadlines on the other computer to keep the authors of peer messages in this thread's history.";
+  }
+  return null;
 }
 
 /**
@@ -377,6 +399,8 @@ export function threadMoveRefusals(
     // They would start the next turn the moment this one ends.
     found.push(blocked("queued_messages", "Send or remove your queued messages first."));
   }
+  const peerBlock = peerMessageMoveRefusal(thread, takes);
+  if (peerBlock !== null) found.push(blocked("peer_messages", peerBlock));
   // Only the user's answer clears a plan, and implementing it starts a turn.
   if (carry.planWaiting && !takesState) {
     found.push(blocked("plan", "Implement or dismiss the plan first."));
@@ -918,6 +942,10 @@ export function threadMoveGuardRefusal(
   if ("threadId" in command && command.type !== "thread.import") {
     const thread = find(command.threadId);
     if (thread !== undefined && (thread.move ?? null) !== null) {
+      // A source frozen by an older version can still hold a card. Denial
+      // settles it locally; allowing it would start work after the freeze.
+      if (command.type === "thread.peer-message.respond" && command.decision === "deny")
+        return null;
       if (!FROZEN_THREAD_COMMANDS.has(command.type)) return frozenWords(thread);
     } else if (
       thread !== undefined &&
@@ -1900,8 +1928,20 @@ export function decideThreadImport(
       ...(message.requestKind !== undefined ? { requestKind: message.requestKind } : {}),
       ...(message.requestOutcome !== undefined ? { requestOutcome: message.requestOutcome } : {}),
       ...(message.requestError !== undefined ? { requestError: message.requestError } : {}),
-      // A family's request or answer between threads that moved together.
-      ...(message.fromThread !== undefined ? { fromThread: message.fromThread } : {}),
+      // Peer authors stay on their original computer. Only family ids have been remapped here.
+      ...(message.peerAuthor !== undefined
+        ? {
+            fromThread: {
+              threadId: message.peerAuthor.threadId,
+              requestId: message.peerAuthor.requestId,
+              environmentId: message.peerAuthor.environmentId ?? command.movedFrom.environmentId,
+              kind: "request" as const,
+              peer: true as const,
+            },
+          }
+        : message.fromThread !== undefined
+          ? { fromThread: message.fromThread }
+          : {}),
       createdAt: message.createdAt,
       updatedAt: message.createdAt,
     },

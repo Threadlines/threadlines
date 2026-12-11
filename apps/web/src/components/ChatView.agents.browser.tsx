@@ -8,6 +8,7 @@ import {
   EMPTY_CHILD_REQUEST_STATE,
   EventId,
   ORCHESTRATION_WS_METHODS,
+  PEER_MESSAGE_ALREADY_DECIDED,
   WS_METHODS,
   EnvironmentId,
   type EnvironmentApi,
@@ -58,6 +59,7 @@ import { getClientSettings } from "../hooks/useSettings";
 import {
   __resetEnvironmentApiOverridesForTests,
   __setEnvironmentApiOverrideForTests,
+  readEnvironmentApi,
 } from "../environmentApi";
 
 import {
@@ -2749,6 +2751,9 @@ describe("ChatView (full app): agent browser tabs and rooms", () => {
             mode === "wake" ? "Wake if idle, queue if busy" : "Quiet · leave in inbox",
           );
           expect(card.querySelector("blockquote")?.textContent).toBe(request.message);
+          expect(card.textContent?.includes("any eligible chat in this project")).toBe(
+            request.canRemember,
+          );
           const controls = [...card.querySelectorAll("button")];
           expect(
             controls.some((button) => button.textContent === "Always allow for this session"),
@@ -2846,6 +2851,66 @@ describe("ChatView (full app): agent browser tabs and rooms", () => {
         expect(
           page.getByText("Wake request to Release review denied.", { exact: true }).elements(),
         ).toHaveLength(0);
+      } finally {
+        await mounted.cleanup();
+      }
+    });
+
+    it("tells the user when another decision reached the host before their tap", async () => {
+      const mounted = await mountChatView({
+        viewport: PHONE_VIEWPORT,
+        snapshot: snapshot(proposed),
+      });
+      try {
+        const api = readEnvironmentApi(LOCAL_ENVIRONMENT_ID)!;
+        const dispatchCommand = vi.fn().mockRejectedValue(new Error(PEER_MESSAGE_ALREADY_DECIDED));
+        __setEnvironmentApiOverrideForTests(LOCAL_ENVIRONMENT_ID, {
+          ...api,
+          orchestration: { ...api.orchestration, dispatchCommand },
+        });
+        await page.getByRole("button", { name: "Deny" }).click();
+        await expect
+          .element(page.getByText("This message request was already settled", { exact: true }))
+          .toBeVisible();
+        expect(dispatchCommand).toHaveBeenCalledTimes(1);
+      } finally {
+        __resetEnvironmentApiOverridesForTests();
+        await mounted.cleanup();
+      }
+    });
+
+    it("explains when a pending request expired without a user decision", async () => {
+      const base = snapshot(proposed);
+      const mounted = await mountChatView({
+        viewport: PHONE_VIEWPORT,
+        snapshot: {
+          ...base,
+          threads: base.threads.map((thread) => ({
+            ...thread,
+            peerMessages: {
+              pending: [],
+              inbox: [],
+              receipts: [
+                {
+                  proposal: proposed,
+                  decision: "deny" as const,
+                  expired: true as const,
+                  createdAt: NOW_ISO,
+                },
+              ],
+            },
+          })),
+        },
+      });
+      try {
+        await expect
+          .element(
+            page.getByText("Message request to Release review expired before approval.", {
+              exact: true,
+            }),
+          )
+          .toBeVisible();
+        expect(page.getByRole("button", { name: "Allow once" }).elements()).toHaveLength(0);
       } finally {
         await mounted.cleanup();
       }

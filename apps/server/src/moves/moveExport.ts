@@ -335,7 +335,7 @@ export function exportThreadHistory(
       ...(message.trigger !== undefined ? { trigger: message.trigger } : {}),
       ...(message.notSent === true || queuedIds.has(message.id) ? { notSent: true as const } : {}),
       ...(options.room === true ? roomFieldsOf(message) : {}),
-      ...familyFieldsOf(message, options.familyThreadIds),
+      ...threadAuthorOf(message, options.familyThreadIds),
       createdAt: message.createdAt,
     }));
   const activities = thread.activities
@@ -474,15 +474,23 @@ function extractTrimmedToolOutput(
 }
 
 /**
- * Where a family's message came from (a request or report between members),
- * as the move carries it: only between threads that move together on this
- * computer, never a lead chat's pass or a thread on another computer.
+ * A peer wake keeps its original author as history. Family requests and reports
+ * keep their local relationship only when both threads move together.
  */
-function familyFieldsOf(
+function threadAuthorOf(
   message: OrchestrationThread["messages"][number],
   familyThreadIds: ReadonlySet<string> | undefined,
 ) {
   const origin = message.fromThread;
+  if (origin?.peer === true) {
+    return {
+      peerAuthor: {
+        threadId: origin.threadId,
+        requestId: origin.requestId,
+        ...(origin.environmentId !== undefined ? { environmentId: origin.environmentId } : {}),
+      },
+    };
+  }
   if (
     familyThreadIds === undefined ||
     origin === undefined ||

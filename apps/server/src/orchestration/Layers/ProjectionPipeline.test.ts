@@ -29,6 +29,7 @@ import {
   type OrchestrationWorkflowRunPatch,
 } from "@threadlines/contracts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import { PEER_MESSAGE_RECEIPTS_KEPT } from "@threadlines/shared/peerMessageState";
 import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -5003,7 +5004,25 @@ it.effect(
         createdAt,
       };
       const waiting = { ...proposal, requestId: "two", message: "Another note" };
-      const receipt = { proposal, decision: "allowSession" as const, createdAt };
+      const peerFeedback = {
+        requestId: "late-failure",
+        targetThreadId: target,
+        participantId: null,
+        runtimeAgentId: proposal.runtimeAgentId,
+        sessionKey: proposal.sessionKey,
+        outcome: "failed" as const,
+      };
+      const receipt = {
+        proposal,
+        decision: "allowSession" as const,
+        approvedCeiling: proposal.ceiling,
+        createdAt,
+      };
+      const laterReceipts = Array.from({ length: PEER_MESSAGE_RECEIPTS_KEPT }, (_, index) => ({
+        proposal: { ...proposal, requestId: `later-${index}` },
+        decision: "remembered" as const,
+        createdAt,
+      }));
       const incoming = {
         senderThreadId: sender,
         targetThreadId: target,
@@ -5057,8 +5076,15 @@ it.effect(
         yield* store.append({
           ...envelope("resolved", sender),
           type: "thread.peer-message-resolved",
-          payload: { threadId: sender, receipt },
+          payload: { threadId: sender, receipt, activeTurnId: proposal.turnId },
         });
+        for (const later of laterReceipts) {
+          yield* store.append({
+            ...envelope(later.proposal.requestId, sender),
+            type: "thread.peer-message-resolved",
+            payload: { threadId: sender, receipt: later, activeTurnId: proposal.turnId },
+          });
+        }
         yield* store.append({
           ...envelope("quiet", target),
           type: "thread.peer-message-received",
@@ -5068,6 +5094,18 @@ it.effect(
           ...envelope("peeked", target),
           type: "thread.peer-message-notes-delivered",
           payload: { threadId: target, through: 1 },
+        });
+        yield* store.append({
+          ...envelope("peer-failure", sender),
+          type: "thread.lead-pass-recorded",
+          payload: {
+            threadId: sender,
+            messageId: MessageId.make("peer-wake"),
+            kind: "refused",
+            targetThreadId: target,
+            peerFeedback,
+            createdAt,
+          },
         });
         yield* store.append({
           ...envelope("another", sender),
@@ -5097,7 +5135,13 @@ it.effect(
         ]) {
           assert.deepStrictEqual(threads.find((thread) => thread.id === sender)?.peerMessages, {
             pending: [waiting],
-            receipts: [receipt],
+            feedback: [peerFeedback],
+            receipts: laterReceipts,
+            grants: [{ sessionKey: proposal.sessionKey, ceiling: proposal.ceiling }],
+            turnDecisions: {
+              turnId: proposal.turnId,
+              outcomes: { [proposal.requestId]: "delivered" },
+            },
             inbox: [],
           });
           const recipient = threads.find((thread) => thread.id === target);

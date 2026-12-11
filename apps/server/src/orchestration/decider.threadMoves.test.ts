@@ -35,6 +35,8 @@ import * as Effect from "effect/Effect";
 import { describe, expect, it } from "vite-plus/test";
 
 import { linkMoveCopyThreadId } from "../moves/linkMoveIds.ts";
+import { exportThreadHistory } from "../moves/moveExport.ts";
+import { messageAuthor, transcriptAuthor } from "@threadlines/shared/messageAuthor";
 import { decideOrchestrationCommand } from "./decider.ts";
 import { createEmptyReadModel, projectEvent } from "./projector.ts";
 import { isLinkFenced, turnLiftsMoveFence } from "./linkFence.ts";
@@ -1019,6 +1021,86 @@ describe("a move carries what its thread had going (Part 3e)", () => {
     );
   });
 
+  it("requires unread quiet notes to reach the local agent before moving", async () => {
+    const inbox = [
+      {
+        requestId: "quiet-note",
+        senderThreadId: ThreadId.make("sender"),
+        senderTitle: "Sender",
+        targetThreadId: THREAD,
+        message: "For the next turn",
+        mode: "quiet" as const,
+        createdAt: now,
+      },
+    ];
+    const peerMessages = { inbox, pending: [], receipts: [] };
+    const model = withThread(await seeded(), { peerMessages });
+    expect((await apply(model, startMove())).refusal).toContain("unread quiet messages");
+    expect((await apply(model, queue({ takes: TAKES_ALL }))).refusal).toContain(
+      "unread quiet messages",
+    );
+    const read = withThread(model, { peerMessages: { ...peerMessages, deliveredCount: 1 } });
+    expect((await apply(read, startMove())).refusal).toBeNull();
+  });
+
+  it("requires a destination that understands peer authors before moving their transcript", async () => {
+    const model = await project(await seeded(), "thread.message-sent", {
+      ...sentHere("wake", "Review the change"),
+      threadId: THREAD,
+      fromThread: {
+        threadId: ThreadId.make("another"),
+        requestId: ChildRequestId.make("req"),
+        kind: "request",
+        peer: true,
+        ceiling: { runtimeMode: "auto", interactionMode: "default" },
+      },
+    });
+    expect((await apply(model, queue({ takes: TAKES_ALL }))).refusal).toContain(
+      "Update Threadlines",
+    );
+    expect(
+      (await apply(model, queue({ takes: { ...TAKES_ALL, peerMessageHistory: true } }))).refusal,
+    ).toBeNull();
+  });
+
+  it("keeps pending peer approvals local and lets an already frozen sender deny one", async () => {
+    const proposal = {
+      requestId: "peer-approval",
+      runtimeAgentId: "agent",
+      senderThreadId: THREAD,
+      targetThreadId: ThreadId.make("target"),
+      targetTitle: "Target",
+      turnId: TurnId.make("sending-turn"),
+      participantId: null,
+      sessionKey: "sender-session",
+      canRemember: true,
+      ceiling: { runtimeMode: "auto" as const, interactionMode: "default" as const },
+      message: "A request",
+      mode: "wake" as const,
+      createdAt: now,
+    };
+    const peerMessages = { inbox: [], receipts: [], pending: [proposal] };
+    const base = await seeded();
+    const model = withThread(base, { peerMessages });
+    expect((await apply(model, queue({ takes: TAKES_ALL }))).refusal).toContain("message approval");
+    expect((await apply(model, startMove())).refusal).toContain("message approval");
+    // A source frozen by an older version may still hold an unanswered card.
+    const frozen = withThread((await apply(base, startMove())).model, { peerMessages });
+    const respond = (decision: "allowOnce" | "deny"): OrchestrationCommand => ({
+      type: "thread.peer-message.respond",
+      commandId: nextCommandId(),
+      threadId: THREAD,
+      requestId: proposal.requestId,
+      decision,
+      createdAt: now,
+    });
+    expect((await apply(frozen, respond("allowOnce"))).refusal).toContain("moving");
+    const denied = await apply(frozen, respond("deny"));
+    expect(denied.refusal).toBeNull();
+    expect(threadOf(denied.model).peerMessages?.pending).toEqual([]);
+    expect(threadOf(denied.model).peerMessages?.receipts[0]?.decision).toBe("deny");
+  });
+
   it("a check-back Claude saved to disk is named as such for a computer that can't take it", async () => {
     const model = withThread(await seeded(), { checkBacks: [checkBack("cb-saved", true)] });
     expect((await apply(model, queue())).refusal).toContain(
@@ -1533,6 +1615,50 @@ describe("what a moved thread is trusted with (Part 3e, security changes)", () =
     threadId: ARRIVED,
     messageId: MessageId.make(messageId),
     createdAt: now,
+  });
+
+  it("preserves the original peer across moves and refuses to retry or resend imported peer history", async () => {
+    const messageId = MessageId.make("peer-wake");
+    const peerAuthor = {
+      threadId: ThreadId.make("another"),
+      requestId: ChildRequestId.make("req"),
+    };
+    const model = await withSession(
+      await imported({
+        messages: [
+          {
+            messageId,
+            text: "Check these changes",
+            role: "user",
+            turnId: null,
+            peerAuthor,
+            createdAt: now,
+          },
+        ],
+        queuedFollowUps: [],
+        arrival: undefined,
+      }),
+      "interrupted",
+    );
+    const thread = threadOf(model, ARRIVED);
+    const wake = thread.messages.find((message) => message.id === messageId)!;
+    const originalAuthor = { ...peerAuthor, environmentId: MAC_MINI.environmentId };
+    expect(wake.fromThread).toEqual({ ...originalAuthor, kind: "request", peer: true });
+    expect(transcriptAuthor(wake)).toBe("Agent in another thread (request)");
+    expect(
+      messageAuthor(wake, { agentName: () => "", threadTitle: () => "Unrelated local title" }),
+    ).toEqual({
+      origin: "thread_request",
+      author: `Request from thread ${peerAuthor.threadId} on computer ${MAC_MINI.environmentId}`,
+    });
+    expect(exportThreadHistory(thread).messages[0]?.peerAuthor).toEqual(originalAuthor);
+    const args = { commandId: nextCommandId(), threadId: ARRIVED, createdAt: now };
+    expect((await apply(model, { ...args, type: "thread.turn.retry" })).refusal).toContain(
+      "new request",
+    );
+    expect(
+      (await apply(model, { ...args, type: "thread.turn.resend", messageId })).refusal,
+    ).toContain("new request");
   });
 
   it("an imported pull request switch arrives off, and the user's own turn-on works and ends the offer", async () => {

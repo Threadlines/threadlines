@@ -490,6 +490,42 @@ it.layer(NodeServices.layer)("PushAlerts", (it) => {
     ),
   );
 
+  it.effect(
+    "a pending peer message alerts once and opens the sender without sharing its content",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { harness } = yield* startedWithPhone;
+          const proposal = { requestId: "pending", message: "Private note" };
+          yield* appended(harness, "thread.peer-message-proposed", {
+            threadId: THREAD,
+            proposal: { ...proposal, requestId: "settled" },
+          });
+          yield* settle();
+          assert.strictEqual(harness.sent.length, 0);
+          harness.state.thread = makeThread({
+            peerMessages: { pending: [proposal] as never, receipts: [], inbox: [] },
+          });
+          const event = { threadId: THREAD, proposal };
+          yield* appended(harness, "thread.peer-message-proposed", event);
+          yield* settle();
+          yield* appended(harness, "thread.peer-message-proposed", event);
+          yield* settle();
+          assert.strictEqual(harness.sent.length, 1);
+          const alert = harness.sent[0]!;
+          assert.strictEqual(alert.kind, "needs_you");
+          assert.deepStrictEqual(
+            openAlert(alert.payload, harness.receiver.getPrivateKey(), harness.auth).notification,
+            {
+              title: "Fix the build",
+              body: "Wants to send a message to another thread · Studio Mac",
+              navigate: "https://nightly.app.threadlines.dev/env-mac/thread-1",
+            },
+          );
+        }),
+      ),
+  );
+
   it.effect("alerts for a settings card still waiting, and not for one already answered", () =>
     Effect.scoped(
       Effect.gen(function* () {

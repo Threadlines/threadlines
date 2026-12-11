@@ -80,6 +80,7 @@ import {
   holdsFamily,
   fencedMoveRefusal,
   moveWaitsOf,
+  peerMessageMoveRefusal,
   remoteOriginElsewhereWords,
   threadMoveRefusal,
   threadMoveRefusals,
@@ -297,6 +298,7 @@ export function takesOf(peer: PeerDescriptor): ThreadMoveTakes {
     ...(peer.moveOutsideWork === true ? { outsideWork: true as const } : {}),
     ...(peer.moveFamilies === true ? { families: true as const } : {}),
     ...(peer.moveLinkLineage === true ? { linkLineage: true as const } : {}),
+    ...(peer.movePeerMessageHistory === true ? { peerMessageHistory: true as const } : {}),
     ...(peer.moveAdoptsChildren === true ? { adoptsChildren: true as const } : {}),
   };
 }
@@ -1957,7 +1959,35 @@ const make = Effect.gen(function* () {
         peer["peer.move.status"]({ transferId }),
       );
       let state: PeerMoveState | null = known;
-      if (known.status === "aborted" && known.bytesReceived === 0 && known.reason === undefined) {
+      const unoffered =
+        known.status === "aborted" && known.bytesReceived === 0 && known.reason === undefined;
+      // A previous version could have frozen and packed this thread without checking
+      // its peer messages. Check before offering or resuming any cancellable transfer.
+      if (
+        move.targetTakes?.peerMessageHistory !== true &&
+        (unoffered ||
+          known.status === "receiving" ||
+          known.status === "awaiting_approval" ||
+          known.status === "staged_awaiting_approval")
+      ) {
+        const detail = yield* snapshots
+          .getThreadDetailById(threadId, { includeArchived: true })
+          .pipe(Effect.mapError(() => moveError("This thread couldn't be read.")));
+        if (Option.isNone(detail)) return;
+        const refusal = peerMessageMoveRefusal(detail.value, move.targetTakes);
+        if (refusal !== null) {
+          if (unoffered) {
+            yield* settle(threadId, transferId, known, refusal);
+            return;
+          }
+          if (yield* drop(environmentId, refusal)) return;
+          // Import may have won the race with cancellation. Use the receiver's current state.
+          state = yield* peerCall(threadId, transferId, environmentId, (peer) =>
+            peer["peer.move.status"]({ transferId }),
+          );
+        }
+      }
+      if (unoffered) {
         // Never offered (or the offer never arrived): pack it and offer it.
         if (move.cancelRequested) {
           yield* dispatchStep(threadId, transferId, {

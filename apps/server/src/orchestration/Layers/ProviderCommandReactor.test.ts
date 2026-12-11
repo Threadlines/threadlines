@@ -1317,6 +1317,54 @@ describe("ProviderCommandReactor", () => {
     return { harness, send, dispatch, source, target, createdAt };
   }
 
+  it("carries denied peer feedback on the originating session's next accepted turn", async () => {
+    const { harness, send, dispatch, source, createdAt } = await createPeerMessagingHarness();
+    await send("review-request", "wake");
+    await dispatch({
+      type: "thread.peer-message.respond",
+      commandId: CommandId.make("deny-private"),
+      threadId: source,
+      requestId: "review-request",
+      decision: "deny",
+      createdAt,
+    });
+    await harness.drain();
+    expect(harness.sendTurn).not.toHaveBeenCalled();
+    const sender = async () => (await harness.readModel()).threads.find((t) => t.id === source)!;
+    await dispatch({
+      type: "thread.session.set",
+      threadId: source,
+      commandId: CommandId.make("idle-sender"),
+      session: { ...(await sender()).session!, status: "ready", activeTurnId: null },
+      createdAt,
+    });
+    const start = harness.startSession.getMockImplementation()!;
+    harness.startSession.mockImplementationOnce((key, input) =>
+      start(key, input).pipe(
+        Effect.map((session) => Object.assign(session, { providerThreadId: "native-source" })),
+      ),
+    );
+    await dispatch({
+      type: "thread.turn.start",
+      commandId: CommandId.make("ordinary-turn"),
+      threadId: source,
+      message: {
+        messageId: asMessageId("ordinary"),
+        role: "user",
+        text: "Continue",
+        attachments: [],
+      },
+      interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+      runtimeMode: "approval-required",
+      createdAt,
+    });
+    await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+    expect(harness.sendTurn.mock.calls[0]?.[0]).toMatchObject({
+      input: expect.stringContaining('"outcome":"denied"'),
+    });
+    await waitFor(async () => (await sender()).peerMessages?.feedback?.length === 0);
+  });
+
   it("delivers a quiet peer note without a provider call, wakes an idle peer, and queues the next wake behind its turn", async () => {
     const { harness, send, dispatch, source, target, createdAt } =
       await createPeerMessagingHarness();

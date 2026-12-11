@@ -59,13 +59,23 @@ export function ComposerPeerMessageApproval({
     } catch (error) {
       pending.current = false;
       setSending(false);
-      // Answered elsewhere first (another window or device): nothing to report.
-      const stillPending = selectThreadByRef(
-        useStore.getState(),
-        threadRef,
-      )?.peerMessages?.pending.some((item) => item.requestId === request.requestId);
+      const state = selectThreadByRef(useStore.getState(), threadRef)?.peerMessages;
+      const stillPending = state?.pending.some((item) => item.requestId === request.requestId);
       const reason = String(error instanceof Error ? error.message : error);
-      if (stillPending === false || reason.includes(PEER_MESSAGE_ALREADY_DECIDED)) return;
+      if (stillPending === false || reason.includes(PEER_MESSAGE_ALREADY_DECIDED)) {
+        const saved = state?.receipts.find((item) => item.proposal.requestId === request.requestId);
+        if (!saved || saved.expired || saved.decision !== decision) {
+          toastManager.add({
+            type: "info",
+            title: "This message request was already settled",
+            description: saved
+              ? peerReceiptText(saved)
+              : "Check the receipt in the sending chat for the outcome.",
+            data: { hideCopyButton: true },
+          });
+        }
+        return;
+      }
       if (reason.includes(PEER_MESSAGE_UNTRUSTED_CLIENT_DETAIL)) {
         setAllowRefused(true);
         return;
@@ -90,6 +100,12 @@ export function ComposerPeerMessageApproval({
       <blockquote className="my-2 max-h-36 overflow-y-auto border-l-2 border-border pl-3 text-sm whitespace-pre-wrap wrap-anywhere">
         {request.message}
       </blockquote>
+      {request.canRemember && (
+        <p className="mb-2 text-xs text-muted-foreground">
+          Always allow covers wake and quiet messages to any eligible chat in this project for this
+          sending session, within the access you approve.
+        </p>
+      )}
       <details className="text-xs text-muted-foreground">
         <summary className="w-fit cursor-pointer">Thread IDs</summary>
         <p className="mt-1 wrap-anywhere">From {threadRef.threadId}</p>
@@ -153,24 +169,29 @@ export const QuietPeerMessageInbox = memo(function QuietPeerMessageInbox({
   );
 });
 
-/** The receipt records acceptance into the recipient's queue or inbox, before a provider runs. */
-export function PeerMessageReceiptLine({ receipt }: { receipt: PeerMessageReceipt }) {
+function peerReceiptText(receipt: PeerMessageReceipt) {
   const { proposal, decision } = receipt;
   const quiet = proposal.mode === "quiet";
-  const text =
-    decision === "deny"
+  const text = receipt.expired
+    ? `Message request to ${proposal.targetTitle} expired before approval.`
+    : decision === "deny"
       ? `${quiet ? "Quiet message" : "Wake request"} to ${proposal.targetTitle} denied.`
       : quiet
         ? `Message added to the quiet inbox for ${proposal.targetTitle}.`
         : `Message queued for a turn in ${proposal.targetTitle}.`;
+  if (decision === "allowSession") return text + " Session approval saved.";
+  if (decision === "remembered") return text + " Sent using this session’s approval.";
+  return text;
+}
+
+/** The receipt records acceptance into the recipient's queue or inbox, before a provider runs. */
+export function PeerMessageReceiptLine({ receipt }: { receipt: PeerMessageReceipt }) {
   return (
     <p
       role="status"
       className="border-b border-border/65 px-4 py-2 text-xs text-muted-foreground wrap-anywhere sm:px-5"
     >
-      {text}
-      {decision === "allowSession" && " Session approval saved."}
-      {decision === "remembered" && " Sent using this session’s approval."}
+      {peerReceiptText(receipt)}
     </p>
   );
 }

@@ -30,7 +30,11 @@ import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
 import { FINISHED_HOLD_MS } from "../pushAlerts/pushAlertRules.ts";
 import { AssistantEventRepositoryLive } from "./AssistantEventRepository.ts";
 import { ScheduledTasks } from "../scheduled/ScheduledTasks.ts";
-import { type AssistantEventName, AssistantEvents } from "./AssistantEvents.ts";
+import {
+  type AssistantEventName,
+  assistantEventActionsForEvent,
+  AssistantEvents,
+} from "./AssistantEvents.ts";
 import {
   AssistantAlertRepository,
   AssistantAlertRepositoryLive,
@@ -199,6 +203,30 @@ const recorded = (record: Effect.Success<Harness["boot"]>["record"]) =>
   record.since({ after: 0, limit: 100 }).pipe(Effect.map((page) => page.events));
 
 it.layer(NodeServices.layer)("AssistantEvents", (it) => {
+  it.effect(
+    "marks expired peer approval cards as closed without attributing a decision to the user",
+    () =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness;
+        for (const expired of [false, true]) {
+          const event = yield* appended(harness, "thread.peer-message-resolved", {
+            threadId: THREAD,
+            receipt: {
+              proposal: { requestId: "peer-1" },
+              decision: "deny",
+              ...(expired ? { expired } : {}),
+            },
+          });
+          assert.deepStrictEqual(assistantEventActionsForEvent(event), [
+            {
+              type: "cancel",
+              subjectKey: "peer-message:peer-1",
+              why: expired ? "closed" : "answered",
+            },
+          ]);
+        }
+      }),
+  );
   it.effect(
     "records with no phone at all, for a thread being looked at, and for an event read late",
     () =>
