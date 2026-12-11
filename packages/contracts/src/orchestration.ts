@@ -1857,8 +1857,12 @@ export const PeerMessageIncoming = Schema.Struct({
   targetThreadId: ThreadId,
   message: TrimmedNonEmptyString,
   mode: Schema.Literal("quiet"),
-  /** The most access the sender approved for. A turn above it gets a withheld notice instead. */
-  ceiling: LeadPassCeiling,
+  /**
+   * The most access the sender approved for. A turn above it gets a withheld
+   * notice instead. Absent on notes recorded before ceilings were kept: those
+   * count as the least access there is.
+   */
+  ceiling: Schema.optional(LeadPassCeiling),
   createdAt: IsoDateTime,
 });
 export type PeerMessageIncoming = typeof PeerMessageIncoming.Type;

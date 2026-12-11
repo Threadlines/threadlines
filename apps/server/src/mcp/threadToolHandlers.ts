@@ -1872,10 +1872,17 @@ export function makeThreadToolHandlers(deps: ThreadToolDeps) {
             requestId === undefined
               ? undefined
               : MessageId.make(derivedUuid("peer-wake", scope.threadId, requestId));
-          const waiting =
+          const queue = after?.queuedFollowUps ?? [];
+          const place = queue.findIndex((followUp) => followUp.messageId === wakeId);
+          // Its own queue entry doesn't count: an idle thread takes it right away.
+          const running =
             after !== undefined &&
-            (after.queuedFollowUps ?? []).some((followUp) => followUp.messageId === wakeId) &&
-            childIsBusy(after, thread);
+            (after.latestTurn?.state === "running" ||
+              (after.session !== null &&
+                (after.session.activeTurnId !== null ||
+                  after.session.status === "running" ||
+                  after.session.status === "starting")));
+          const waiting = place >= 0 && (place > 0 || running);
           return {
             ...(requestId !== undefined ? { requestId } : {}),
             outcome: waiting ? "queued" : "sent",
@@ -2141,8 +2148,11 @@ export function makeThreadToolHandlers(deps: ThreadToolDeps) {
         createdAt: note.createdAt,
       }));
       // Notes read here are delivered: the next turn doesn't hand them over again.
+      // Only a page that starts within what was already delivered extends it,
+      // so a cursor further on doesn't mark notes before it as read.
+      const delivered = thread.peerMessages?.deliveredCount ?? 0;
       const through = index + 1 + page.length;
-      if (through > (thread.peerMessages?.deliveredCount ?? 0)) {
+      if (index + 1 <= delivered && through > delivered) {
         yield* dispatch({
           type: "thread.peer-message.deliver-notes",
           commandId: CommandId.make(`server:peer-inbox:${thread.id}:${through}`),

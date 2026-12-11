@@ -45,6 +45,12 @@ export function quietPeerMessages(thread: OrchestrationThread) {
 export const QUIET_NOTE_WITHHELD =
   "Withheld: this thread now runs with more access than the sender had. The user can read it in Quiet messages.";
 
+/** A note with no recorded ceiling holds its reader to the least access there is. */
+const QUIET_NOTE_SAFEST_CEILING: LeadPassCeiling = {
+  runtimeMode: "approval-required",
+  interactionMode: "plan",
+};
+
 /**
  * Whether an agent running at `runtime` may read a quiet note. The note keeps
  * the ceiling the user approved, so widening the recipient's access later does
@@ -58,10 +64,11 @@ export function quietNoteWithinCeiling(
     readonly sessionRuntimeMode?: LeadPassCeiling["runtimeMode"] | undefined;
   },
 ) {
+  const ceiling = note.ceiling ?? QUIET_NOTE_SAFEST_CEILING;
   return (
-    withinModeCeiling(runtime, note.ceiling) &&
+    withinModeCeiling(runtime, ceiling) &&
     (runtime.sessionRuntimeMode === undefined ||
-      !exceedsRuntimeMode(runtime.sessionRuntimeMode, note.ceiling.runtimeMode))
+      !exceedsRuntimeMode(runtime.sessionRuntimeMode, ceiling.runtimeMode))
   );
 }
 

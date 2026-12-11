@@ -1846,4 +1846,49 @@ describe("thread_peer_inbox", () => {
       ]);
     }),
   );
+
+  it.effect("withholds a note with no recorded ceiling from an agent outside plan mode", () =>
+    Effect.gen(function* () {
+      const caller = makeThread({
+        peerMessages: {
+          pending: [],
+          receipts: [],
+          inbox: [
+            {
+              requestId: "older",
+              senderThreadId: STRANGER,
+              targetThreadId: PARENT,
+              senderTitle: "Source",
+              message: "From before ceilings",
+              mode: "quiet",
+              createdAt: AT,
+            },
+          ],
+        },
+      });
+      const tools = yield* makeTools({ caller });
+      const read = yield* tools.handlers.thread_peer_inbox(mainCaller(), {});
+      expect(read.notes.map((entry) => entry.message)).toEqual([QUIET_NOTE_WITHHELD]);
+    }),
+  );
+
+  it.effect("doesn't mark notes before a cursor as read when they were never delivered", () =>
+    Effect.gen(function* () {
+      const inbox = ["one", "two", "three"].map((requestId) => ({
+        requestId,
+        senderThreadId: STRANGER,
+        targetThreadId: PARENT,
+        senderTitle: "Source",
+        message: requestId,
+        mode: "quiet" as const,
+        ceiling: { runtimeMode: "auto-accept-edits" as const, interactionMode: "default" as const },
+        createdAt: AT,
+      }));
+      const caller = makeThread({ peerMessages: { pending: [], receipts: [], inbox } });
+      const tools = yield* makeTools({ caller });
+      const read = yield* tools.handlers.thread_peer_inbox(mainCaller(), { after: "two" });
+      expect(read.notes.map((entry) => entry.message)).toEqual(["three"]);
+      expect(ofType(tools.dispatched, "thread.peer-message.deliver-notes")).toHaveLength(0);
+    }),
+  );
 });

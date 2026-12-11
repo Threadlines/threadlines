@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import {
   PEER_MESSAGE_CHAR_LIMIT,
-  PEER_WAKE_MESSAGE_CHAR_LIMIT,
+  peerMessageCharLimit,
   type ThreadId,
   type TurnId,
 } from "@threadlines/contracts";
@@ -75,7 +75,7 @@ export function stageOpenCodePeerSend(
     !input.threadId.trim() ||
     input.threadId.length > PEER_MESSAGE_CHAR_LIMIT ||
     !input.message.trim() ||
-    input.message.length > PEER_WAKE_MESSAGE_CHAR_LIMIT ||
+    input.message.length > peerMessageCharLimit(input.mode ?? "wake") ||
     staged.size >= 256
   )
     return undefined;
