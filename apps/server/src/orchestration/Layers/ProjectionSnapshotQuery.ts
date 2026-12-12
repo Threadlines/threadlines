@@ -1396,7 +1396,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
         WHERE activity_rank <= ${MAX_THREAD_ACTIVITIES}
           OR kind IN (
             'approval.requested', 'approval.resolved', 'provider.approval.respond.failed',
-            'user-input.requested', 'user-input.resolved', 'provider.user-input.respond.failed'
+            'user-input.requested', 'user-input.resolved', 'provider.user-input.respond.failed', 'agent.requester-question'
           )
           -- The newest plan update and the rest of its turn's keep the task
           -- list alive past the window (see retainThreadActivities).
@@ -2348,7 +2348,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           WHERE thread_id = ${threadId}
             AND kind IN (
               'approval.requested', 'approval.resolved', 'provider.approval.respond.failed',
-              'user-input.requested', 'user-input.resolved', 'provider.user-input.respond.failed'
+              'user-input.requested', 'user-input.resolved', 'provider.user-input.respond.failed', 'agent.requester-question'
             )
           UNION
           SELECT * FROM (

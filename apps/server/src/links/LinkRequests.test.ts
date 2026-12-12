@@ -8,6 +8,7 @@ import {
   ChildRequestId,
   CommandId,
   EnvironmentId,
+  EventId,
   MessageId,
   type OrchestrationEvent,
   type PeerStartInput,
@@ -699,6 +700,9 @@ it.layer(NodeServices.layer)("LinkRequests", (it) => {
           "it is answered once set up",
         );
         const threadId = linkThreadId(DEVICE, "request-1");
+
+        const child = yield* computer.thread(threadId);
+        assert.isTrue(child?.messages[0]?.fromThread?.noReport);
 
         // Asked about on connect: its state now, filing included, after the
         // reports. A thread this link didn't start is never described.
@@ -1871,6 +1875,46 @@ it.layer(NodeServices.layer)("LinkRequests", (it) => {
         after.map((event) => event.type),
         ["synced"],
       );
+    }),
+  );
+
+  it.effect("returns only the question asked for the linked computer's current request", () =>
+    Effect.gen(function* () {
+      const computer = yield* makeComputer();
+      yield* computer.addLink(DEVICE, "allowed");
+      const { service, threadId } = yield* startedChild(computer, "request-1");
+      yield* service.send(link(), {
+        requestId: ChildRequestId.make("send-1"),
+        threadId,
+        text: "Test the patch.",
+      });
+      const child = (yield* computer.thread(threadId))!;
+      const question = (turnId: TurnId, text: string) => ({
+        id: EventId.make("question-" + turnId),
+        turnId,
+        createdAt: AT,
+        tone: "info" as const,
+        kind: "agent.requester-question",
+        summary: "Question for the requesting agent",
+        payload: { questions: [{ id: "part", header: "Question", question: text, options: [] }] },
+      });
+      const answering = TurnId.make("turn-send");
+      yield* service.onTurnEnd({
+        child: {
+          ...child,
+          activities: [
+            question(TurnId.make("older-turn"), "Already answered"),
+            question(answering, "Could you resend part 1?"),
+          ],
+        },
+        end: { turnId: answering, outcome: "completed" },
+        pendingMessageId: linkMessageId(DEVICE, "send-1"),
+        createdAt: AT,
+      });
+      const sent = yield* computer.request("send-1");
+      assert.include(sent.reportText ?? "", "Could you resend part 1?");
+      assert.notInclude(sent.reportText ?? "", "Already answered");
+      assert.notEqual((yield* computer.request("request-1")).status, "answered");
     }),
   );
 

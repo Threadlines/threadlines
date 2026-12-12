@@ -670,6 +670,8 @@ export type PeerMessageCrossProject = typeof PeerMessageCrossProject.Type;
  * wrapping the parent, separating the child) is never sent.
  */
 export const ThreadMessageOrigin = Schema.Struct({
+  /** The sender started this thread without requesting a report. */
+  noReport: Schema.optional(Schema.Literal(true)),
   threadId: ThreadId,
   requestId: ChildRequestId,
   kind: Schema.Literals(["request", "report"]),

@@ -1636,6 +1636,7 @@ projectionSnapshotLayer("ProjectionSnapshotQuery", (it) => {
           payload: { requestId: "question", isBlocking: false },
         },
         { id: "open-approval", kind: "approval.requested", payload: { requestId: "approval" } },
+        { id: "requester", kind: "agent.requester-question", payload: { requestId: "sender" } },
         { id: "closed-question", kind: "user-input.requested", payload: { requestId: "closed" } },
         {
           id: "closed-question-resolved",
@@ -1677,10 +1678,10 @@ projectionSnapshotLayer("ProjectionSnapshotQuery", (it) => {
       assert.equal(retainedDetail._tag, "Some");
       if (retainedDetail._tag === "Some") {
         const activities = retainedDetail.value.activities;
-        assert.equal(activities.length, MAX_THREAD_ACTIVITIES + 4);
+        assert.equal(activities.length, MAX_THREAD_ACTIVITIES + 5);
         assert.deepEqual(
-          activities.slice(0, 4).map((activity) => activity.id),
-          ["plan-turn-start", "plan-latest", "open-question", "open-approval"],
+          activities.slice(0, 5).map((activity) => activity.id),
+          ["plan-turn-start", "plan-latest", "open-question", "open-approval", "requester"],
         );
         assert.equal(
           activities.some((activity) => activity.id === "closed-question"),
