@@ -182,7 +182,6 @@ const CODEX_STDERR_LOG_REGEX =
 const BENIGN_ERROR_LOG_SNIPPETS = [
   "state db missing rollout path for thread",
   "state db record_discrepancy: find_thread_path_by_id_str_in_subdir, falling_back",
-  "codex_models_manager::manager: failed to refresh available models: timeout",
   "mcp-transport-worker: worker quit with fatal: Transport channel closed",
 ];
 const ACTIONABLE_SUPPRESSED_TOOL_FAILURE_STDERR_SNIPPETS = ["failed to connect to websocket"];
@@ -997,6 +996,33 @@ export function buildPermissionsApprovalResponse(
     permissions: payload.permissions,
     scope: decision === "acceptForSession" ? "session" : "turn",
   };
+}
+
+const decodeModelCache = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(
+    Schema.Struct({ models: Schema.Array(Schema.Struct({ slug: Schema.String })) }),
+  ),
+);
+
+export function canIgnoreModelRefreshFailure<E>(
+  line: string,
+  readCache: Effect.Effect<string, E>,
+): Effect.Effect<boolean> {
+  const match = line.match(CODEX_STDERR_LOG_REGEX);
+  if (
+    match?.[2] !== "codex_models_manager::manager" ||
+    !/^failed to refresh available models: (?:timeout\b.*|request timed out|Connection failed: error sending request|stream disconnected before completion: .+)$/.test(
+      match[3] ?? "",
+    ) ||
+    isProviderAuthErrorMessage(line)
+  ) {
+    return Effect.succeed(false);
+  }
+  return readCache.pipe(
+    Effect.flatMap(decodeModelCache),
+    Effect.map(({ models }) => models.some(({ slug }) => slug.trim().length > 0)),
+    Effect.orElseSucceed(() => false),
+  );
 }
 
 export function classifyCodexStderrLine(rawLine: string): { readonly message: string } | null {
@@ -2336,21 +2362,27 @@ const makeCodexSessionRuntimeIn = (
       });
 
     const stderrClassifier = makeCodexStderrLineClassifier();
+    const home = env.CODEX_HOME || expandHomePath("~/.codex");
+    const readModelCache = fileSystem.readFileString(`${home}/models_cache.json`);
     const clientContext = yield* CodexClient.layerChildProcess(child, {
       bufferNotifications: false,
       bufferRequests: false,
-      onStderrLine: (line) => {
-        const classified = stderrClassifier.classify(line);
-        if (!classified) {
-          return Effect.void;
-        }
-        return emitEvent({
-          kind: "notification",
-          threadId: options.threadId,
-          method: "process/stderr",
-          message: classified.message,
-        });
-      },
+      onStderrLine: (line) =>
+        Effect.gen(function* () {
+          const classified = stderrClassifier.classify(line);
+          if (
+            !classified ||
+            (yield* canIgnoreModelRefreshFailure(classified.message, readModelCache))
+          ) {
+            return;
+          }
+          yield* emitEvent({
+            kind: "notification",
+            threadId: options.threadId,
+            method: "process/stderr",
+            message: classified.message,
+          });
+        }),
     }).pipe(Layer.build, Effect.provideService(Scope.Scope, runtimeScope));
     const client = yield* Effect.service(CodexClient.CodexAppServerClient).pipe(
       Effect.provide(clientContext),
