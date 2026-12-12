@@ -58,7 +58,6 @@ import * as Predicate from "effect/Predicate";
 import * as Stream from "effect/Stream";
 
 import {
-  canRunRoomReview,
   inviteBilling,
   inviteProviderName,
   isInvitableProvider,
@@ -67,7 +66,11 @@ import { clipSideAnswer } from "../orchestration/agentRequestDecisions.ts";
 import { matchReasoningLevel } from "../orchestration/childThreadAgents.ts";
 import type { OrchestrationEngineShape } from "../orchestration/Services/OrchestrationEngine.ts";
 import { isQuestionAnswerMessageId } from "../orchestration/userInput.ts";
-import { isAnsweringOnTheSide, liveSideTurns } from "@threadlines/shared/sideTurns";
+import {
+  isAnsweringOnTheSide,
+  liveSideTurns,
+  roomReviewAccess,
+} from "@threadlines/shared/sideTurns";
 import { driverAnswersOnTheSide, sideAnswerDriversInWords } from "../provider/sideAnswerDrivers.ts";
 import type { GitVcsDriverShape } from "../vcs/GitVcsDriver.ts";
 import type { McpInvocationScope } from "./McpSessionRegistry.ts";
@@ -327,7 +330,7 @@ export function makeRoomToolHandlers(deps: RoomToolDeps) {
       const provider = (yield* deps.providers).find(
         (p) => p.instanceId === entry.modelSelection.instanceId,
       );
-      return provider && canRunRoomReview(provider) ? provider.roomReviewAccess : undefined;
+      return roomReviewAccess(provider);
     });
   const unavailableReview = (entry: RoomAgentEntry) => ({
     ...refused(
@@ -416,6 +419,8 @@ export function makeRoomToolHandlers(deps: RoomToolDeps) {
       readonly before?: number | undefined;
       readonly limit?: number | undefined;
       readonly query?: string | undefined;
+      readonly messageId?: string | undefined;
+      readonly offset?: number | undefined;
     },
   ): Effect.Effect<RoomHistoryResult> =>
     Effect.gen(function* () {
@@ -434,6 +439,19 @@ export function makeRoomToolHandlers(deps: RoomToolDeps) {
           before: null,
         } satisfies RoomHistoryResult;
       }
+      if (
+        input.messageId === undefined
+          ? input.offset !== undefined
+          : input.before !== undefined || input.query !== undefined || input.limit !== undefined
+      ) {
+        return {
+          ...refused(
+            "Use messageId with an optional offset, or use before, query and limit to list messages.",
+          ),
+          messages: [],
+          before: null,
+        };
+      }
       const page = roomHistoryPage({
         messages: room.thread.messages,
         openRequests: room.thread.agentRequests.open,
@@ -444,7 +462,16 @@ export function makeRoomToolHandlers(deps: RoomToolDeps) {
           input.before !== undefined && Number.isFinite(input.before) ? input.before : undefined,
         limit: input.limit,
         query: input.query,
+        messageId: input.messageId,
+        offset: input.offset,
       });
+      if (input.messageId !== undefined && page.messages.length === 0) {
+        return {
+          ...refused("No message or text at that offset in this room."),
+          messages: [],
+          before: null,
+        };
+      }
       return { outcome: "ok", ...page } satisfies RoomHistoryResult;
     });
 

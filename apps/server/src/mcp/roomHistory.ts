@@ -49,6 +49,7 @@ export interface RoomHistoryEntry {
   readonly onTheSide?: boolean;
   readonly text: string;
   readonly clipped?: boolean;
+  readonly nextOffset?: number;
   readonly streaming?: boolean;
   /** It never reached the agent (OrchestrationMessage.notSent): shown, never acted on. */
   readonly notSent?: boolean;
@@ -68,8 +69,24 @@ const compareMessages = (left: OrchestrationMessage, right: OrchestrationMessage
   left.createdAt.localeCompare(right.createdAt) ||
   left.id.localeCompare(right.id);
 
-const clip = (text: string, limit: number) =>
-  text.length > limit ? { text: `${text.slice(0, limit)}…`, clipped: true } : { text };
+// Keep a UTF-16 surrogate pair on the same page.
+const boundary = (text: string, index: number) =>
+  index > 0 && /[\uDC00-\uDFFF]/.test(text.charAt(index)) ? index - 1 : index;
+
+function excerpt(text: string, query: string) {
+  if (text.length <= MESSAGE_CHAR_LIMIT) return { text };
+  const match = query ? text.toLowerCase().indexOf(query) : 0;
+  const context = Math.max(0, Math.floor((MESSAGE_CHAR_LIMIT - query.length) / 2));
+  const start = boundary(
+    text,
+    Math.max(0, Math.min(match - context, text.length - MESSAGE_CHAR_LIMIT)),
+  );
+  const end = boundary(text, start + MESSAGE_CHAR_LIMIT);
+  return {
+    text: (start > 0 ? "…" : "") + text.slice(start, end) + (end < text.length ? "…" : ""),
+    clipped: true,
+  };
+}
 
 /** One message, labelled. */
 function labelMessage(
@@ -142,6 +159,8 @@ export function roomHistoryPage(input: {
   readonly before?: number | undefined;
   readonly limit?: number | undefined;
   readonly query?: string | undefined;
+  readonly messageId?: string | undefined;
+  readonly offset?: number | undefined;
 }): RoomHistoryPage {
   const limit = Math.max(
     1,
@@ -174,13 +193,37 @@ export function roomHistoryPage(input: {
     const trimmed = message.text.trim();
     return (message.attachments?.length ?? 0) > 0 && isAttachmentOnlyBootstrapPrompt(trimmed)
       ? ""
-      : trimmed;
+      : message.text;
   };
+  if (input.messageId !== undefined) {
+    const message = sorted.find((entry) => entry.id === input.messageId);
+    if (!message) return { messages: [], before: null };
+    const text = visibleTextOf(message);
+    const start = boundary(text, input.offset ?? 0);
+    if (start > text.length) return { messages: [], before: null };
+    const end = boundary(text, Math.min(text.length, start + PAGE_CHAR_LIMIT));
+    return {
+      messages: [
+        {
+          ...labelMessage(
+            message,
+            input.entries,
+            questionsBySideTurn,
+            threadTitles,
+            statusByMessage.get(message.id),
+          ),
+          text: text.slice(start, end),
+          ...(end < text.length ? { clipped: true, nextOffset: end } : {}),
+        },
+      ],
+      before: null,
+    };
+  }
   const labelled = sorted
     .filter((message) => input.before === undefined || sequenceOf(message) < input.before)
     .map((message) => ({
       message,
-      visibleText: visibleTextOf(message),
+      visibleText: visibleTextOf(message).trim(),
       label: labelMessage(
         message,
         input.entries,
@@ -202,7 +245,7 @@ export function roomHistoryPage(input: {
   let used = 0;
   for (let index = labelled.length - 1; index >= 0 && page.length < limit; index -= 1) {
     const { visibleText, label } = labelled[index]!;
-    const clipped = clip(visibleText, MESSAGE_CHAR_LIMIT);
+    const clipped = excerpt(visibleText, query);
     if (page.length > 0 && used + clipped.text.length > PAGE_CHAR_LIMIT) {
       break;
     }

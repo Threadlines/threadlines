@@ -356,6 +356,7 @@ const callTool = async (url: string, token: string, name: string, args: object =
 
 describe("MCP endpoints", () => {
   it("preserves unsent messages, request outcomes and waiting replies in room_history", async () => {
+    const longText = "  " + "a".repeat(23_997) + "🍐 A rare match" + "b".repeat(500) + "\n";
     const message = (id: string, eventSequence: number) => ({
       id,
       eventSequence,
@@ -366,7 +367,7 @@ describe("MCP endpoints", () => {
     const thread = {
       ...ROOM_THREAD,
       messages: [
-        { ...message("unsent", 1), notSent: true },
+        { ...message("unsent", 1), text: longText, notSent: true },
         {
           ...message("stopped", 2),
           requestKind: "hand_off",
@@ -406,6 +407,22 @@ describe("MCP endpoints", () => {
             { messageId: "pending", requestStatus: "pending" },
             { messageId: "reply", requestStatus: "queued" },
           ]);
+          const history = (args: object) =>
+            Effect.promise(() => callTool(`${base}/mcp/room`, main.token, "room_history", args));
+          const search = yield* history({ query: "RARE MATCH" });
+          expect(search.structuredContent.messages).toMatchObject([
+            { messageId: "unsent", clipped: true, text: expect.stringContaining("A rare match") },
+          ]);
+          const first = yield* history({ messageId: "unsent" });
+          expect(first.structuredContent.messages).toMatchObject([
+            { notSent: true, text: longText.slice(0, 23_999), nextOffset: 23_999 },
+          ]);
+          const last = yield* history({ messageId: "unsent", offset: 23_999 });
+          expect(last.structuredContent.messages).toMatchObject([{ text: longText.slice(23_999) }]);
+          expect((yield* history({ messageId: "unknown" })).structuredContent.outcome).toBe(
+            "refused",
+          );
+          expect((yield* history({ offset: 1 })).structuredContent.outcome).toBe("refused");
         }),
       ).pipe(onLoopback),
     );

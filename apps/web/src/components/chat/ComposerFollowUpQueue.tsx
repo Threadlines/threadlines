@@ -18,7 +18,7 @@ import {
 import { deriveDisplayedUserMessageState } from "~/lib/terminalContext";
 import { formatTranscriptHighlightContextLabel } from "~/lib/transcriptHighlightContext";
 import { cn } from "~/lib/utils";
-import { type RoomAgentLabel, roomAgentKey } from "../../rooms";
+import { type AgentModelLabeler, type RoomAgentLabel, roomAgentKey } from "../../rooms";
 
 /** A steer on its way into the running turn, shown until the turn takes it. */
 export interface ComposerPendingSteer {
@@ -130,6 +130,7 @@ export const ComposerFollowUpQueue = memo(function ComposerFollowUpQueue({
   queued,
   paused,
   roomAgents = null,
+  modelLabeler,
   environmentId = null,
   onEdit,
   onRemove,
@@ -139,6 +140,7 @@ export const ComposerFollowUpQueue = memo(function ComposerFollowUpQueue({
   readonly paused: boolean;
   /** In a room, who each queued message is for. */
   readonly roomAgents?: ReadonlyMap<string, RoomAgentLabel> | null;
+  readonly modelLabeler?: AgentModelLabeler;
   /** The thread's environment, to name another thread that queued a message. */
   readonly environmentId?: EnvironmentId | null;
   readonly onEdit: (followUp: OrchestrationQueuedFollowUp) => void;
@@ -164,6 +166,7 @@ export const ComposerFollowUpQueue = memo(function ComposerFollowUpQueue({
           followUp={followUp}
           paused={paused}
           roomAgents={roomAgents}
+          modelLabeler={modelLabeler}
           environmentId={environmentId}
           onEdit={onEdit}
           onRemove={onRemove}
@@ -185,6 +188,7 @@ function QueuedFollowUpLine({
   followUp,
   paused,
   roomAgents,
+  modelLabeler,
   environmentId,
   onEdit,
   onRemove,
@@ -192,6 +196,7 @@ function QueuedFollowUpLine({
   readonly followUp: OrchestrationQueuedFollowUp;
   readonly paused: boolean;
   readonly roomAgents: ReadonlyMap<string, RoomAgentLabel> | null;
+  readonly modelLabeler: AgentModelLabeler | undefined;
   readonly environmentId: EnvironmentId | null;
   readonly onEdit: (followUp: OrchestrationQueuedFollowUp) => void;
   readonly onRemove: (followUp: OrchestrationQueuedFollowUp) => void;
@@ -207,6 +212,27 @@ function QueuedFollowUpLine({
   const afterMove = followUp.afterMove === true;
   // Words that aren't the user's: removable at most, never edited.
   const notUsers = byAgent || afterMove;
+  // A message to the original agent keeps the model selected at send time.
+  // Other agents use their current model when the message leaves the queue.
+  const destination =
+    roomAgents &&
+    followUp.modelSelection &&
+    modelLabeler &&
+    (followUp.participantId == null || followUp.scheduledTaskId !== undefined)
+      ? modelLabeler(followUp.participantId ?? null, {
+          modelSelection: followUp.modelSelection,
+          nameIndex: 1,
+        })
+      : roomAgents?.get(roomAgentKey(followUp.participantId));
+  const addressedTo = destination
+    ? [
+        destination.role ?? (followUp.participantId == null ? "Original agent" : null),
+        destination.modelName,
+        destination.reasoning,
+      ]
+        .filter(Boolean)
+        .join(" · ")
+    : nameOf(followUp.participantId);
   const queuedBy = afterMove
     ? " from Threadlines"
     : fromAgent
@@ -216,7 +242,7 @@ function QueuedFollowUpLine({
         : fromOutside
           ? ` from ${fromOutside.name}`
           : roomAgents !== null
-            ? ` for ${nameOf(followUp.participantId)}`
+            ? ` for ${addressedTo}`
             : null;
   return (
     <li
@@ -226,17 +252,22 @@ function QueuedFollowUpLine({
     >
       <ListEndIcon className="size-3 shrink-0 text-muted-foreground/70" />
       <span
-        className="min-w-0 max-w-[50%] shrink-0 truncate text-muted-foreground"
+        className={cn(
+          "min-w-0 max-w-[50%] shrink-0 text-muted-foreground",
+          !notUsers && roomAgents ? "wrap-anywhere" : "truncate",
+        )}
         title={
-          paused
-            ? "The last reply stopped, so this waits until the next reply finishes."
-            : fromOutside
-              ? `${fromOutside.name} sent this from outside Threadlines. It sends when the current work finishes; Stop or Remove cancels it.`
-              : afterMove
-                ? "Threadlines wrote this for the agent about the move. It sends when the current work finishes; Remove cancels it."
-                : byAgent
-                  ? "An agent queued this. It sends when the current work finishes; Stop cancels it."
-                  : "Sends when the current work finishes."
+          !notUsers && roomAgents
+            ? `For ${addressedTo}. ${paused ? "Waiting for the next reply to finish." : "Sends when the current work finishes."}`
+            : paused
+              ? "The last reply stopped, so this waits until the next reply finishes."
+              : fromOutside
+                ? `${fromOutside.name} sent this from outside Threadlines. It sends when the current work finishes; Stop or Remove cancels it.`
+                : afterMove
+                  ? "Threadlines wrote this for the agent about the move. It sends when the current work finishes; Remove cancels it."
+                  : byAgent
+                    ? "An agent queued this. It sends when the current work finishes; Stop cancels it."
+                    : "Sends when the current work finishes."
         }
       >
         {paused ? "Paused" : "Queued"}

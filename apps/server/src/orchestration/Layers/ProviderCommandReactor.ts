@@ -1,5 +1,5 @@
 import * as fs from "node:fs";
-import { isAnsweringOnTheSide, liveSideTurn, liveSideTurns } from "@threadlines/shared/sideTurns";
+import { sideAnswerBlocksTurn, liveSideTurn, liveSideTurns } from "@threadlines/shared/sideTurns";
 import * as path from "node:path";
 import { resolveThreadWorkingCwd } from "@threadlines/shared/threadCwd";
 
@@ -3391,6 +3391,7 @@ const make = Effect.gen(function* () {
             : null;
     const roomCatchUp = buildRoomCatchUp({
       thread,
+      hasHistoryTool: activeSession?.roomTools === true,
       participantId: input.participantId,
       messageId: input.messageId,
       cursor: roomCursor,
@@ -6272,6 +6273,7 @@ const make = Effect.gen(function* () {
     const roomCatchUp = isRoomThread(thread)
       ? buildRoomCatchUp({
           thread,
+          hasHistoryTool: activeSession?.roomTools === true,
           participantId: goalHolderId,
           messageId: syntheticMessageId,
           cursor: roomCursor,
@@ -8306,6 +8308,8 @@ const make = Effect.gen(function* () {
   const processFollowUpQueued = Effect.fn("processFollowUpQueued")(function* (
     event: Extract<ProviderIntentEvent, { type: "thread.follow-up-queued" }>,
   ) {
+    // Changing the recipient of a waiting message must not release a paused queue.
+    if (event.payload.redirected === true) return;
     // A moved thread's queue, written by its import: the move's own kick
     // sends its head (docs/design/fleet.md, Part 3e), so nothing goes twice.
     if (event.payload.imported === true) {
@@ -8385,7 +8389,7 @@ const make = Effect.gen(function* () {
     const thread = yield* resolveThread(threadId);
     const queued = thread?.queuedFollowUps?.find((entry) => entry.messageId === messageId);
     const agent = queued?.participantId ?? null;
-    if (queued !== undefined && thread !== undefined && isAnsweringOnTheSide(thread, agent)) {
+    if (queued !== undefined && thread !== undefined && sideAnswerBlocksTurn(thread, agent)) {
       waitingOnSideAnswer.set(threadId, { messageId, participantId: agent });
       return;
     }
@@ -9060,6 +9064,7 @@ const make = Effect.gen(function* () {
       ? undefined
       : buildRoomCatchUp({
           thread: latest,
+          hasHistoryTool: sideSession.roomTools === true,
           participantId: sideTurn.participantId,
           messageId: sideTurn.messageId,
           // The fork continues the agent's conversation, so it has been told what
