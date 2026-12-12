@@ -58,6 +58,7 @@ vi.mock("electron", () => {
 });
 
 import * as PreviewAutomation from "./PreviewAutomation.ts";
+import { createPreviewClip } from "./PreviewClip.ts";
 import * as PreviewScopes from "./PreviewScopes.ts";
 
 interface FakeGuest {
@@ -108,6 +109,7 @@ function makeFakeGuest(id: number, url = "about:blank"): FakeGuest {
     isLoading: () => false,
     setUserAgent: vi.fn(),
     setBackgroundThrottling: vi.fn(),
+    capturePage: vi.fn(async () => ({})),
   }) as unknown as Electron.WebContents;
 
   return {
@@ -141,6 +143,43 @@ describe("PreviewAutomation", () => {
   afterEach(() => {
     if (originalGetSystemVersion === undefined) {
       Reflect.deleteProperty(process, "getSystemVersion");
+    }
+  });
+
+  it("wakes a stalled screencast once and waits for a live frame", async () => {
+    vi.useFakeTimers();
+    const { contents } = makeFakeGuest(102);
+    const clip = createPreviewClip(contents, "clip", () => {});
+    try {
+      for (let i = 0; i < 2; i++) {
+        const pending = clip.next();
+        vi.advanceTimersByTime(1000);
+        assert.equal(await pending, "");
+      }
+      assert.equal(vi.mocked(contents.capturePage).mock.calls.length, 1);
+      const frame = clip.next();
+      clip.paint({ sessionId: 1, data: "live" });
+      assert.equal(await frame, "live");
+    } finally {
+      clip.stop();
+      vi.useRealTimers();
+    }
+  });
+
+  it("leaves a static page alone after the first screencast frame", async () => {
+    vi.useFakeTimers();
+    const { contents } = makeFakeGuest(102);
+    const clip = createPreviewClip(contents, "clip", () => {});
+    try {
+      clip.paint({ sessionId: 1, data: "first" });
+      assert.equal(await clip.next(), "first");
+      const pending = clip.next();
+      vi.advanceTimersByTime(1000);
+      assert.equal(await pending, "");
+      assert.equal(vi.mocked(contents.capturePage).mock.calls.length, 0);
+    } finally {
+      clip.stop();
+      vi.useRealTimers();
     }
   });
 

@@ -80,6 +80,14 @@ const RIVALS: Record<PreviewPanelProvider, PreviewPanelRivals> = {
 /** How Claude and Codex name the browser tools: `mcp__<server>__<tool>`. */
 const MCP_BROWSER_TOOL_PREFIX = "mcp__threadlines_browser__";
 
+export function browserDemoInstructions(toolPrefix = MCP_BROWSER_TOOL_PREFIX): string {
+  return `When you build a browser game or change gameplay, include a short gameplay video in your final reply even if the user didn't ask for one. Do the same for animations or timing changes in a local app. Use screenshots for static UI. For in-chat mockups, use the page tools when available. Never start a local server or open a browser tab to verify an inline mockup.
+
+1. For a clip, open your own local preview with safe demo data using \`${toolPrefix}browser_open_tab\` with \`background: true\`. Record other sites only on explicit request.
+2. Stage the scene, call \`${toolPrefix}browser_recording_start\`, play through the change, then call \`${toolPrefix}browser_recording_stop\` on the same tab. Aim for 5 to 12 seconds. Search for these tools if needed.
+3. Paste the returned Markdown into your final reply so the user can play the clip in chat. If recording fails, explain why and use screenshots.`;
+}
+
 /**
  * `toolPrefix` is what precedes each browser tool's own name for this
  * provider; OpenCode names tools `<server>_<tool>` with a per-thread server.
@@ -89,16 +97,16 @@ export function buildPreviewPanelInstructions(
   toolPrefix: string = MCP_BROWSER_TOOL_PREFIX,
 ): string {
   const rivals = RIVALS[provider];
+  // Codex receives the demo steps as application context on coding turns.
+  const demos = provider === "codex" ? "" : `${browserDemoInstructions(toolPrefix)}\n\n`;
   return `<threadlines_browser>
-This session runs inside Threadlines, a desktop workspace for coding agents. A browser panel sits beside this chat. Use it for any work that involves looking at a web page: opening a local dev server, checking a layout or a style change, reproducing a UI bug, reading console errors, or filling in a form. Prefer it over Chrome, headless browsers, and other browser automation, because the user watches every step in the panel, sees where you click, and can mark up the page and send the marks back to you. A browser you open anywhere else shows them nothing.
+Use the Threadlines browser panel beside this chat to visit sites and test local apps and games. The user can watch, click and mark up pages there. Use it even if Playwright is installed.
 
-The panel is reachable only through the MCP tools \`${toolPrefix}*\` (browser_snapshot, browser_screenshot, browser_navigate, browser_click, browser_type, and the rest). Start with \`${toolPrefix}browser_snapshot\` when a page is open, or \`${toolPrefix}browser_navigate\` if you are opening a new address. You do not need to ask the user to open the panel: your first browser tool call opens it. Use \`${toolPrefix}browser_open_tab\` with \`background: true\` when working alongside the user without changing their visible tab. If a call reports that no browser is connected, no Threadlines desktop app is connected right now; say so before reaching for any other browser.
+${demos}Only the MCP tools \`${toolPrefix}*\` control the panel. Your first call opens it. Start with \`${toolPrefix}browser_snapshot\` for an open page or \`${toolPrefix}browser_navigate\` for a new address. Use a background tab to leave the user's tab alone. If a call reports no browser is connected, tell the user no Threadlines desktop app is connected before trying another browser.
 
 When the user says "our browser", "the browser", "the in-app browser", "the preview", or "the page", they mean that panel. They do not mean Chrome, and they do not mean ${rivals.notThePanel}; those are different surfaces and none of them can see what the user is looking at.
 
 ${rivals.doNotUse} Use those only when the user explicitly asks for Chrome or for a browser outside Threadlines.
-
-For visual changes, show screenshots for static UI. For games, animation or interactions where timing matters, show one short clip of your own local preview with safe demo data. Record other sites only when asked. Stage a background tab, call browser_recording_start, perform the action, then browser_recording_stop on the same tab. Include its markdown in your final reply. If recording is unavailable, use screenshots.
 </threadlines_browser>`;
 }
 

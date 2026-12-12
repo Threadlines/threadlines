@@ -25,6 +25,7 @@ import {
   CODEX_PREVIEW_PANEL_DEVELOPER_INSTRUCTIONS,
 } from "../CodexDeveloperInstructions.ts";
 import { FILE_LINK_INSTRUCTIONS } from "../fileLinkInstructions.ts";
+import { browserDemoInstructions } from "../previewPanelInstructions.ts";
 import { CODEX_BROWSER_TOKEN_ENV_VAR } from "../codexAppServerArgs.ts";
 import { mcpSessionRegistry } from "../../mcp/McpSessionRegistry.ts";
 import { ROOM_REQUEST_DEADLINE } from "../../mcp/roomToolTimeouts.ts";
@@ -267,11 +268,13 @@ describe("buildTurnStartParams", () => {
         threadId: "provider-thread-side",
         runtimeMode: "full-access",
         prompt: "What does this do?",
+        interactionMode: "default",
         lockdown: true,
       }),
     );
     assert.equal(params.approvalPolicy, "never");
     assert.deepStrictEqual(params.sandboxPolicy, { type: "readOnly" });
+    assert.equal(params.additionalContext, undefined);
   });
 
   it("includes plan collaboration mode when requested", () => {
@@ -287,6 +290,11 @@ describe("buildTurnStartParams", () => {
       }),
     );
 
+    assert.ok(
+      !params.collaborationMode?.settings.developer_instructions?.includes(
+        "browser_recording_start",
+      ),
+    );
     assert.deepStrictEqual(params, {
       threadId: "provider-thread-1",
       clientUserMessageId: "message-user-1",
@@ -347,6 +355,9 @@ describe("buildTurnStartParams", () => {
           url: "data:image/png;base64,abc",
         },
       ],
+      additionalContext: {
+        threadlines_browser_demos: { kind: "application", value: browserDemoInstructions() },
+      },
       model: "gpt-5.3-codex",
       collaborationMode: {
         mode: "default",
