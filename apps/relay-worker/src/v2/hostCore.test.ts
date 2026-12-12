@@ -757,6 +757,17 @@ describe("lazy schema, daily row pruning, and edge host gating", () => {
       },
     } as unknown as RelayV2Env;
     const allowedOrigins = new Set(["https://app.threadlines.dev"]);
+    const watchUrl = `https://relay.test/v2/hosts/${hostId}/devices/dev-1/watch-online`;
+    expect((await routeV2(new Request(watchUrl), env, allowedOrigins))?.status).toBe(400);
+    expect(
+      (
+        await routeV2(
+          new Request(watchUrl, { headers: { Upgrade: "websocket" } }),
+          env,
+          allowedOrigins,
+        )
+      )?.status,
+    ).toBe(401);
 
     // Unknown subpath, wrong method, missing Bearer, and missing WS upgrade/token stay at the edge.
     expect(
@@ -818,6 +829,20 @@ describe("lazy schema, daily row pruning, and edge host gating", () => {
     expect(
       (
         await routeV2(
+          new Request(watchUrl, {
+            headers: {
+              Upgrade: "websocket",
+              "Sec-WebSocket-Protocol": "threadlines-relay, threadlines-token.device-secret",
+            },
+          }),
+          env,
+          allowedOrigins,
+        )
+      )?.status,
+    ).toBe(200);
+    expect(
+      (
+        await routeV2(
           new Request(`https://relay.test/v2/hosts/${hostId}/devices/dev-1/status`, {
             headers: { Authorization: "Bearer device-secret" },
           }),
@@ -853,6 +878,7 @@ describe("lazy schema, daily row pruning, and edge host gating", () => {
       )?.status,
     ).toBe(200);
     expect(reached).toEqual([
+      `${hostId}:/v2/hosts/${hostId}/devices/dev-1/watch-online`,
       `${hostId}:/v2/hosts/${hostId}/devices/dev-1/status`,
       `${hostId}:/v2/hosts/${hostId}/control`,
       `${hostId}:/v2/hosts/${hostId}/invites/inv-1/claim`,

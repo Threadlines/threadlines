@@ -16,6 +16,7 @@ import {
   type SavedEnvironmentRecord,
   type SavedEnvironmentRuntimeState,
 } from "../environments/runtime";
+import { savedRetryDelayMs } from "../environments/runtime/savedRetryPolicy";
 import { probeRelayDeviceStatus, type RelayDeviceStatusProbe } from "../relayDevice";
 import {
   assessRelaySessionProbe,
@@ -36,6 +37,7 @@ const RELAY_STATUS_PROBE_INTERVAL_MS = 10_000;
 export type SavedEnvironmentOverlayPhase =
   | "hidden"
   | "disconnected-by-user"
+  | "retries-paused"
   | "replaced"
   | "connecting"
   | "reconnecting"
@@ -61,6 +63,7 @@ export interface SavedEnvironmentOverlayInput {
   readonly awaitingApproval?: boolean;
   /** The user disconnected it, so it stays disconnected until they connect. */
   readonly disconnectedByUser?: boolean;
+  readonly retriesPaused?: boolean;
   /** Another window or tab replaced this device's relay connection (`4001`). */
   readonly replacedByAnotherWindow?: boolean;
 }
@@ -98,6 +101,7 @@ export function deriveSavedEnvironmentOverlayPhase(
   if (input.replacedByAnotherWindow) {
     return "replaced";
   }
+  if (input.retriesPaused) return "retries-paused";
   if (device?.kind === "status" && device.status.limited) {
     return "daily-limit";
   }
@@ -146,6 +150,13 @@ export function describeSavedEnvironmentOverlay(
 ): OverlayCopy {
   const target = input.isRelay ? "your computer" : input.label;
   switch (phase) {
+    case "retries-paused":
+      return {
+        title: "Automatic retries paused",
+        description: `Threadlines couldn't reach ${input.label} for 24 hours. Try again when it's available.`,
+        showSpinner: false,
+        showRetry: true,
+      };
     case "disconnected-by-user":
       return {
         title: `Disconnected from ${input.label}`,
@@ -280,17 +291,26 @@ function ComputerConnectionOverlay({
     shownEnvironmentId === null ? null : (state.byId[shownEnvironmentId] ?? null),
   );
 
-  const connectionState = runtime?.connectionState ?? "disconnected";
-  const isConnected = connectionState === "connected";
-  const hasConnectedThisLoad = runtime?.connectedAt != null || isConnected;
-  const relay = record?.relay ?? null;
+  if (record === null || runtime?.connectionState === "connected") return null;
+  return <OfflineComputerOverlay record={record} runtime={runtime} />;
+}
 
-  const [nowMs, setNowMs] = useState(() => Date.now());
+function OfflineComputerOverlay({
+  record,
+  runtime,
+}: {
+  record: SavedEnvironmentRecord;
+  runtime: SavedEnvironmentRuntimeState | null;
+}) {
+  const shownEnvironmentId = record.environmentId;
+  const connectionState = runtime?.connectionState ?? "disconnected";
+  const hasConnectedThisLoad = runtime?.connectedAt != null;
+  const relay = record.relay ?? null;
+  const [msSinceDisconnect, setMsSinceDisconnect] = useState(0);
   const [online, setOnline] = useState(() => navigator.onLine !== false);
   const [probe, setProbe] = useState<RelaySessionStatusProbe | null>(null);
   const [deviceProbe, setDeviceProbe] = useState<RelayDeviceStatusProbe | null>(null);
   const [isRetrying, setIsRetrying] = useState(false);
-  const notConnectedSinceRef = useRef<number | null>(null);
   const expiredHandledRef = useRef(false);
 
   useEffect(() => {
@@ -303,19 +323,12 @@ function ComputerConnectionOverlay({
     };
   }, []);
 
+  // The grace period needs one update, even on a page left open for days.
   useEffect(() => {
-    if (isConnected || record === null) {
-      notConnectedSinceRef.current = null;
-      setProbe(null);
-      setDeviceProbe(null);
-      return;
-    }
-
-    notConnectedSinceRef.current ??= Date.now();
-    setNowMs(Date.now());
-    const intervalId = window.setInterval(() => setNowMs(Date.now()), 1_000);
-    return () => window.clearInterval(intervalId);
-  }, [isConnected, record === null]);
+    const grace = hasConnectedThisLoad ? OVERLAY_RECONNECT_GRACE_MS : OVERLAY_INITIAL_GRACE_MS;
+    const timer = window.setTimeout(() => setMsSinceDisconnect(grace), grace);
+    return () => window.clearTimeout(timer);
+  }, [hasConnectedThisLoad]);
 
   const relayOrigin = relay?.relayOrigin ?? null;
   const relaySessionId = relay && "sessionId" in relay ? relay.sessionId : null;
@@ -326,15 +339,14 @@ function ComputerConnectionOverlay({
       : null;
   const relayHostId = relayDevice?.hostId ?? null;
   const relayDeviceId = relayDevice?.deviceId ?? null;
+  const retriesPaused = runtime?.retriesPaused === true;
   const terminalProbe =
     (deviceProbe?.kind === "status" && deviceProbe.status.revoked) ||
     deviceProbe?.kind === "unauthorized" ||
     assessRelaySessionProbe(probe) === "link-invalid";
   const shouldProbe =
-    shownEnvironmentId !== null &&
     relayOrigin !== null &&
     (relaySessionId !== null || relayDeviceId !== null) &&
-    !isConnected &&
     runtime?.disconnectedByUser !== true &&
     runtime?.replacedByAnotherWindow !== true &&
     runtime?.authState !== "requires-auth" &&
@@ -342,12 +354,14 @@ function ComputerConnectionOverlay({
     online;
 
   useEffect(() => {
-    if (!shouldProbe || shownEnvironmentId === null || !relayOrigin) {
+    if (!shouldProbe || !relayOrigin) {
       return;
     }
 
     let disposed = false;
     let inFlight = false;
+    let wasOnline = false;
+    let timer: number | undefined;
     const controller = new AbortController();
     const runProbe = async () => {
       if (disposed || inFlight) return;
@@ -370,15 +384,16 @@ function ComputerConnectionOverlay({
           });
           if (disposed) return;
           setDeviceProbe(result);
-          if (
+          const hostOnline =
             result.kind === "status" &&
             result.status.hostOnline &&
             !result.status.revoked &&
             !result.status.limited &&
-            !result.status.relayBusy
-          ) {
+            !result.status.relayBusy;
+          if (hostOnline && !wasOnline) {
             wakeRelayEnvironmentIfHostOnline(shownEnvironmentId);
           }
+          wasOnline = hostOnline;
           return;
         }
         const token = await readSavedEnvironmentBearerToken(shownEnvironmentId).catch(() => null);
@@ -391,52 +406,69 @@ function ComputerConnectionOverlay({
         });
         if (!disposed) {
           setProbe(result);
+          const hostOnline = assessRelaySessionProbe(result) === "desktop-connected";
+          if (hostOnline && !wasOnline) wakeRelayEnvironmentIfHostOnline(shownEnvironmentId);
+          wasOnline = hostOnline;
         }
       } finally {
         inFlight = false;
+        if (!disposed && !retriesPaused) {
+          const start =
+            useSavedEnvironmentRuntimeStore.getState().byId[shownEnvironmentId]?.retryStartedAtMs;
+          const delay = savedRetryDelayMs(
+            start == null ? 0 : Date.now() - start,
+            RELAY_STATUS_PROBE_INTERVAL_MS,
+          );
+          timer = window.setTimeout(() => void runProbe(), delay);
+        }
       }
     };
 
     const handleVisibilityChange = () => {
       if (document.visibilityState === "visible") {
+        window.clearTimeout(timer);
         void runProbe();
       }
     };
 
-    void runProbe();
-    const intervalId = window.setInterval(() => void runProbe(), RELAY_STATUS_PROBE_INTERVAL_MS);
+    if (!retriesPaused) void runProbe();
     document.addEventListener("visibilitychange", handleVisibilityChange);
     return () => {
       disposed = true;
       controller.abort();
-      window.clearInterval(intervalId);
+      window.clearTimeout(timer);
       document.removeEventListener("visibilitychange", handleVisibilityChange);
     };
-  }, [shouldProbe, shownEnvironmentId, relayOrigin, relaySessionId, relayHostId, relayDeviceId]);
+  }, [
+    shouldProbe,
+    shownEnvironmentId,
+    relayOrigin,
+    relaySessionId,
+    relayHostId,
+    relayDeviceId,
+    retriesPaused,
+  ]);
 
-  const phase =
-    record === null
-      ? "hidden"
-      : deriveSavedEnvironmentOverlayPhase({
-          connectionState,
-          authState: runtime?.authState ?? "unknown",
-          online,
-          hasConnectedThisLoad,
-          msSinceDisconnect:
-            notConnectedSinceRef.current === null ? 0 : nowMs - notConnectedSinceRef.current,
-          probe,
-          deviceProbe,
-          awaitingApproval: pendingApproval !== null,
-          disconnectedByUser: runtime?.disconnectedByUser === true,
-          replacedByAnotherWindow: runtime?.replacedByAnotherWindow === true,
-        });
+  const phase = deriveSavedEnvironmentOverlayPhase({
+    connectionState,
+    authState: runtime?.authState ?? "unknown",
+    online,
+    hasConnectedThisLoad,
+    msSinceDisconnect,
+    probe,
+    deviceProbe,
+    awaitingApproval: pendingApproval !== null,
+    disconnectedByUser: runtime?.disconnectedByUser === true,
+    retriesPaused,
+    replacedByAnotherWindow: runtime?.replacedByAnotherWindow === true,
+  });
 
   useEffect(() => {
     if (phase !== "link-expired" && phase !== "access-removed") {
       expiredHandledRef.current = false;
       return;
     }
-    if (expiredHandledRef.current || shownEnvironmentId === null) {
+    if (expiredHandledRef.current) {
       return;
     }
     expiredHandledRef.current = true;
@@ -451,7 +483,7 @@ function ComputerConnectionOverlay({
     }
   }, [phase, shownEnvironmentId, relaySessionId, relayDeviceId, runtime?.authState]);
 
-  if (phase === "hidden" || record === null) {
+  if (phase === "hidden") {
     return null;
   }
 
@@ -462,7 +494,7 @@ function ComputerConnectionOverlay({
   });
 
   const handleRetry = () => {
-    if (shownEnvironmentId === null || isRetrying) {
+    if (isRetrying) {
       return;
     }
     setIsRetrying(true);

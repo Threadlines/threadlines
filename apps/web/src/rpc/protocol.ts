@@ -44,6 +44,8 @@ export interface WsProtocolLifecycleHandlers {
   readonly isCloseIntentional?: () => boolean;
   readonly isActive?: () => boolean;
   readonly onAttempt?: (socketUrl: string) => void;
+  /** A saved computer can slow retries after an extended outage. */
+  readonly getRetryDelayMs?: (normalDelayMs: number) => number;
   /** The actual retry delay after jitter, in milliseconds. */
   readonly onRetryScheduled?: (delayMs: number) => void;
   readonly onOpen?: () => void;
@@ -424,8 +426,10 @@ export function createWsRpcProtocolLayer(
         250,
         Math.round(baseDelayMs * (0.85 + Math.random() * 0.15)),
       );
-      if (lifecycle.isActive()) handlers?.onRetryScheduled?.(jitteredDelayMs);
-      return Duration.millis(jitteredDelayMs);
+      if (!lifecycle.isActive()) return Duration.millis(jitteredDelayMs);
+      const delayMs = handlers?.getRetryDelayMs?.(jitteredDelayMs) ?? jitteredDelayMs;
+      handlers?.onRetryScheduled?.(delayMs);
+      return Duration.millis(delayMs);
     }),
   );
   // A heartbeat timeout should fail only the requests in flight on the silent

@@ -15,6 +15,7 @@ import {
   RELAY_CLOSE_CODE_ACCESS_REMOVED,
   RELAY_CLOSE_CODE_DAILY_LIMIT,
   RELAY_CLOSE_CODE_HOST_OFFLINE,
+  RELAY_ONLINE_WATCH,
   RELAY_CLOSE_CODE_PEER_UNAVAILABLE,
   RELAY_CLOSE_CODE_RELAY_BUSY,
   RELAY_CLOSE_CODE_REPLACED,
@@ -428,6 +429,7 @@ export class RelayHost extends DurableObject<RelayV2Env> {
       }
       if (section === "devices" && id && isAction) {
         if (action === "connect") return await this.handleDeviceConnect(request, id);
+        if (action === "watch-online") return await this.handleOnlineWatch(request, id);
         if (action === "status" && method === "GET")
           return await this.handleDeviceStatus(request, id);
         if (action === "revoke" && method === "POST") return await this.handleRevoke(request, id);
@@ -496,6 +498,9 @@ export class RelayHost extends DurableObject<RelayV2Env> {
     // Cancel any abnormal-drop grace timer and wake queued device connects now
     // that the host has received its snapshot.
     this.clearControlGraceTimer(server);
+    for (const watcher of this.ctx.getWebSockets("watch-online")) {
+      this.notifyOnlineWatch(watcher, RELAY_ONLINE_WATCH.online);
+    }
     return upgradeResponse(client, request);
   }
 
@@ -1285,6 +1290,50 @@ export class RelayHost extends DurableObject<RelayV2Env> {
     } satisfies RelayDeviceStatusResult);
   }
 
+  private notifyOnlineWatch(
+    socket: WebSocket,
+    event: (typeof RELAY_ONLINE_WATCH)[keyof typeof RELAY_ONLINE_WATCH],
+  ): void {
+    if (socket.readyState !== WebSocket.OPEN) return;
+    try {
+      socket.send(event);
+      if (event !== RELAY_ONLINE_WATCH.online) socket.close(1000);
+    } catch {
+      // A dropped listener must not interrupt host registration or revocation.
+    }
+  }
+
+  /** A hibernating socket needs no polling or data pipe. Only one per paired device. */
+  private async handleOnlineWatch(request: Request, deviceId: string): Promise<Response> {
+    if (!isWebSocketUpgrade(request)) return json({ error: "Expected WebSocket upgrade." }, 400);
+    const token = parseRelayTokenProtocol(request.headers.get("Sec-WebSocket-Protocol")).token;
+    if (!token) return json({ error: "Missing relay token." }, 401);
+    const hash = await sha256Base64Url(token);
+    if (this.core.authenticateDevice(deviceId, hash) === null)
+      return json({ error: "Unknown device." }, 401);
+    const now = Date.now();
+    if (!(await this.allowDeviceConnect(deviceId, now))) {
+      return json({ error: "Too many connection attempts." }, 429);
+    }
+    // The device could have been revoked while checking the rate limit.
+    if (this.core.authenticateDevice(deviceId, hash) !== "active")
+      return json({ error: "Unknown device." }, 401);
+    const tag = `watch-online:${deviceId}`;
+    for (const watcher of this.ctx.getWebSockets(tag)) {
+      this.notifyOnlineWatch(watcher, RELAY_ONLINE_WATCH.replaced);
+    }
+    const { client, server } = this.accept(
+      ["watch-online", tag],
+      { role: "watch", connectedAt: now, deviceId },
+      request,
+    );
+    // The host may have returned between the failed connection and this watch.
+    if (this.hasLeasedControlSocket(Date.now())) {
+      this.notifyOnlineWatch(server, RELAY_ONLINE_WATCH.online);
+    }
+    return upgradeResponse(client, request);
+  }
+
   private async handleDeviceConnect(request: Request, deviceId: string): Promise<Response> {
     if (!isWebSocketUpgrade(request)) return json({ error: "Expected WebSocket upgrade." }, 400);
     const state = await this.deviceState(request, deviceId, true);
@@ -1819,6 +1868,9 @@ export class RelayHost extends DurableObject<RelayV2Env> {
           }
           break;
         case "close-device": {
+          for (const watcher of this.ctx.getWebSockets(`watch-online:${effect.deviceId}`)) {
+            this.notifyOnlineWatch(watcher, RELAY_ONLINE_WATCH.revoked);
+          }
           this.reservations.get(effect.deviceId)?.settle("revoked");
           const waiting = this.controlWaiters.get(effect.deviceId);
           if (waiting) {
