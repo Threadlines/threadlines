@@ -1,7 +1,7 @@
 import { resolveWindowsSystemExecutable } from "@threadlines/shared/shell";
 import { execFileSync, type ChildProcess } from "node:child_process";
 import { channel } from "node:diagnostics_channel";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { expect, it } from "vitest";
@@ -15,16 +15,21 @@ it("rejects a file instead of changing its permissions", async () => {
 it.skipIf(process.platform !== "win32")(
   "repairs a stale Windows grant and keeps the original key",
   async () => {
-    const folder = mkdtempSync(join(tmpdir(), "threadlines key test "));
+    const root = mkdtempSync(join(tmpdir(), "threadlines key test "));
+    const folder = join(root, "secrets");
+    mkdirSync(folder);
     const key = join(folder, "key.bin");
     const icacls = resolveWindowsSystemExecutable("icacls.exe");
     try {
       writeFileSync(key, "original");
-      // SYSTEM stands in for another account. The owner can still repair the ACL.
+      const fileId = statSync(key, { bigint: true }).ino;
+      // Elevated runners can still chmod the directory. Verify the stale grant directly.
       execFileSync(icacls, [folder, "/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F"]);
-      expect(() => chmodSync(folder, 0o700)).toThrow();
-      expect(() => readFileSync(key)).toThrow();
+      const snapshot = join(root, "permissions.txt");
+      execFileSync(icacls, [folder, "/save", snapshot, "/q"]);
+      expect(readFileSync(snapshot, "utf16le")).toMatch(/D:P(?:AI)?\(A;OICI;FA;;;SY\)\r\n$/);
       expect(await restrictWindowsFolderToCurrentUser(folder)).toBe(true);
+      expect(statSync(key, { bigint: true }).ino).toBe(fileId);
       expect(readFileSync(key, "utf8")).toBe("original");
       writeFileSync(key, "updated");
       expect(await restrictWindowsFolderToCurrentUser(folder)).toBe(true);
@@ -51,7 +56,7 @@ it.skipIf(process.platform !== "win32")(
       expect(grants.trim().split(/\s+/)).toEqual(["True", "True"]);
     } finally {
       execFileSync(icacls, [folder, "/reset"]);
-      rmSync(folder, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true });
     }
   },
 );
