@@ -67,22 +67,27 @@ export const makeAntigravityReview = (input: {
   usage: AntigravityUsageReader | undefined;
 }) =>
   Effect.gen(function* () {
-    const temp = yield* Effect.acquireRelease(makeSideRuntimeHome("antigravity"), (home) =>
+    const root = yield* Effect.acquireRelease(makeSideRuntimeHome("antigravity"), (home) =>
       removeSideRuntimeHome(home).pipe(Effect.asVoid),
     );
+    const temp = join(root, "home");
     const cwd = join(temp, "review");
     const profileDir = join(temp, ".gemini");
-    const [checkout, agent] = yield* Effect.tryPromise(async () => {
-      await fs.mkdir(cwd, { mode: 0o700 });
-      return Promise.all([fs.realpath(input.checkout), fs.realpath(input.executable)]);
-    });
-    if (checkout === sep || checkout === homedir() || temp.startsWith(checkout + sep)) {
+    const checkout = yield* Effect.tryPromise(() => fs.realpath(input.checkout));
+    if (checkout === sep || checkout === homedir() || root.startsWith(checkout + sep)) {
       return yield* Effect.fail(
         new SideRuntimeHomeError(
           "Choose a project folder separate from the review's temporary home.",
         ),
       );
     }
+    // On macOS the CLI can fail TLS verification when it runs from the
+    // sandboxed user home. Clone it outside the review's writable directory.
+    const agent = join(root, "antigravity");
+    yield* Effect.tryPromise(async () => {
+      await fs.mkdir(cwd, { recursive: true, mode: 0o700 });
+      await fs.copyFile(input.executable, agent, fs.constants.COPYFILE_FICLONE);
+    });
     yield* writeAntigravityProfileSettings(profileDir, input.signIn);
     if (input.signIn.method === "oauth-personal" || input.signIn.method === "oauth-business") {
       const target = antigravityTokenPath(profileDir);
