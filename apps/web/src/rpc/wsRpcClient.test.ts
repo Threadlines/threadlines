@@ -39,6 +39,26 @@ const baseRemoteStatus: VcsStatusRemoteResult = {
 };
 
 describe("wsRpcClient", () => {
+  it("restores workspace order before appending authored rows and requires a complete frame", async () => {
+    const requestStream = vi.fn(async (_connect: unknown, listener: (value: unknown) => void) => {
+      listener({ kind: "project", index: 2, viewer: "ada", entries: [{ number: 2 }] });
+      listener({ kind: "project", index: 0, viewer: "ada", entries: [{ number: 1 }] });
+      listener({
+        kind: "complete",
+        result: { viewer: "ada", entries: [{ number: 3 }], errors: [] },
+      });
+    });
+    const client = createWsRpcClient({ requestStream } as unknown as WsTransport);
+    const preview = vi.fn();
+    const result = await client.pullRequests.streamList({ state: "open" }, preview);
+    expect(preview.mock.calls[0]?.[0].entries).toEqual([{ number: 2 }]);
+    expect(result.entries).toEqual([{ number: 1 }, { number: 2 }, { number: 3 }]);
+    requestStream.mockImplementationOnce(async () => {});
+    await expect(client.pullRequests.streamList({ state: "open" }, preview)).rejects.toThrow(
+      "without a final result",
+    );
+  });
+
   it("reduces vcs status stream events into flat status snapshots", () => {
     const subscribe = vi.fn(<TValue>(_connect: unknown, listener: (value: TValue) => void) => {
       for (const event of [

@@ -118,7 +118,7 @@ const mockGitLabExecute = vi.fn<GitLabCli.GitLabCliShape["execute"]>();
 const mockGetShellSnapshot = vi.fn<() => Effect.Effect<OrchestrationShellSnapshot, never, never>>();
 
 const projectionsLayer = Layer.mock(ProjectionSnapshotQuery)({
-  getShellSnapshot: mockGetShellSnapshot,
+  listProjectShells: () => mockGetShellSnapshot().pipe(Effect.map((snapshot) => snapshot.projects)),
   getProjectShellById: (projectId) =>
     mockGetShellSnapshot().pipe(
       Effect.map((snapshot) =>
@@ -403,6 +403,113 @@ afterEach(() => {
 });
 
 describe("PullRequestService.list", () => {
+  it.effect("shares the first finished repository with late viewers while a slower one loads", () =>
+    Effect.gen(function* () {
+      withProjects(
+        ["slow", "fast"].map((name) =>
+          project({
+            id: name,
+            title: name,
+            provider: "github",
+            repository: "octocat/" + name,
+          }),
+        ),
+      );
+      listAnswers({
+        list: (args) =>
+          oneOpenRow().pipe(
+            Effect.delay(repositoryArg(args) === "octocat/slow" ? "2 seconds" : "100 millis"),
+          ),
+        repository: () =>
+          Effect.succeed(processOutput(repositoryJson({ push: false }))).pipe(
+            Effect.delay("200 millis"),
+          ),
+      });
+      const service = yield* PullRequestService.PullRequestService;
+      const events: string[] = [];
+      const first = yield* service
+        .list({ state: "open" }, (event) => {
+          events.push(event.entries[0]!.repository + "/" + event.entries[0]!.viewerWriteAccess);
+        })
+        .pipe(Effect.forkChild);
+      yield* TestClock.adjust("150 millis");
+      assert.deepStrictEqual(events, []);
+      yield* TestClock.adjust("50 millis");
+      assert.deepStrictEqual(events, ["octocat/fast/denied"]);
+      const second = yield* service
+        .list({ state: "open" }, (event) => events.push("second/" + event.index))
+        .pipe(Effect.forkChild);
+      yield* TestClock.adjust("1 second");
+      assert.deepStrictEqual(events, ["octocat/fast/denied", "second/1"]);
+      yield* TestClock.adjust("1 second");
+      const listing = yield* Fiber.join(first);
+      assert.deepStrictEqual(
+        listing.entries.map((entry) => entry.repository),
+        ["octocat/slow", "octocat/fast"],
+      );
+      assert.deepStrictEqual(yield* Fiber.join(second), listing);
+      assert.deepStrictEqual(events, [
+        "octocat/fast/denied",
+        "second/1",
+        "octocat/slow/denied",
+        "second/0",
+      ]);
+      assert.deepStrictEqual(
+        yield* service.list({ state: "open" }, () => assert.fail("cache hit replayed a project")),
+        listing,
+      );
+      assert.equal(prListCalls().length, 2);
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("keeps progress with its own load when a pending cache entry is evicted", () =>
+    Effect.gen(function* () {
+      onlyGitHubProject();
+      listAnswers({
+        list: oneOpenRow,
+        repository: () => Effect.succeed(processOutput(repositoryJson())),
+        authored: () =>
+          Effect.succeed(processOutput(authoredSearchJson())).pipe(Effect.delay("1 second")),
+      });
+      const service = yield* PullRequestService.PullRequestService;
+      const first = vi.fn();
+      const second = vi.fn();
+      const pending = yield* service.list({ state: "open" }, first).pipe(Effect.forkChild);
+      yield* TestClock.adjust("100 millis");
+      expect(first).toHaveBeenCalledTimes(1);
+      // Fill the cache with other keys while the account search is still running.
+      for (let i = 0; i < 32; i++) {
+        yield* service.list({ state: "open", projectId: ProjectId.make("other-" + i) });
+      }
+      const next = yield* service.list({ state: "open" }, second).pipe(Effect.forkChild);
+      yield* TestClock.adjust("2 seconds");
+      yield* Fiber.join(pending);
+      yield* Fiber.join(next);
+      expect(first).toHaveBeenCalledTimes(1);
+      expect(second).toHaveBeenCalledTimes(1);
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("stops a previous account's list from publishing after sign-out", () =>
+    Effect.gen(function* () {
+      onlyGitHubProject();
+      listAnswers({
+        list: () => oneOpenRow().pipe(Effect.delay("1 second")),
+        repository: () => Effect.succeed(processOutput(repositoryJson())),
+      });
+      const service = yield* PullRequestService.PullRequestService;
+      const onProject = vi.fn();
+      const first = yield* service
+        .list({ state: "open" }, onProject)
+        .pipe(Effect.flip, Effect.forkChild);
+      yield* TestClock.adjust("100 millis");
+      yield* service.invalidateAuthCaches!;
+      yield* TestClock.adjust("1 second");
+      assert.match((yield* Fiber.join(first)).detail, /account changed/);
+      expect(onProject).not.toHaveBeenCalled();
+    }).pipe(Effect.provide(layer)),
+  );
+
   it.effect("lists the projects a host answers for and silently skips the others", () =>
     Effect.gen(function* () {
       withProjects([
@@ -1383,6 +1490,86 @@ describe("PullRequestService.lookup", () => {
       yield* service.lookup({ ...lookupTarget, items });
       assert.deepStrictEqual(lookupRequests()[1], ["fix/issue-542", "never-pushed"]);
     }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect(
+    "reuses a listed number only until its original expiry and still looks up branches",
+    () =>
+      Effect.gen(function* () {
+        onlyGitHubProject();
+        const row = {
+          ...pullRequestRow({ number: 1, author: "hubot" }),
+          id: "PR_1",
+          autoMergeRequest: null,
+        };
+        listAnswers({
+          list: () => Effect.succeed(processOutput(JSON.stringify([row]))),
+          repository: () => Effect.succeed(processOutput(repositoryJson())),
+          authored: () =>
+            Effect.succeed(
+              processOutput(
+                JSON.stringify({
+                  data: {
+                    nodes: [
+                      {
+                        id: "PR_1",
+                        isInMergeQueue: true,
+                        autoMergeRequest: null,
+                      },
+                    ],
+                  },
+                }),
+              ),
+            ),
+        });
+        const service = yield* PullRequestService.PullRequestService;
+        const list = yield* service.list({ state: "open", includeAuthored: false });
+        assert.equal(list.entries[0]?.autoMergeEnabled, true);
+        mockExecute.mockClear();
+        lookupHost([lookupNode({ number: 1, headRefName: "feature/1", state: "OPEN" })]);
+        yield* TestClock.adjust("10 seconds");
+        const result = yield* service.lookup({
+          ...lookupTarget,
+          items: [{ number: 1 }, { branch: "feature/1" }],
+        });
+        assert.equal(result.answers[0]?.pullRequest?.autoMergeEnabled, true);
+        assert.equal(result.answers[0]?.cacheAgeMs, 10_000);
+        assert.equal(result.answers[0]?.observedAt, list.entries[0]?.observedAt);
+        assert.deepStrictEqual(lookupRequests(), [["feature/1"]]);
+        yield* TestClock.adjust("20 seconds");
+        yield* service.lookup({ ...lookupTarget, items: [{ number: 1 }] });
+        assert.deepStrictEqual(lookupRequests(), [["feature/1"], [1]]);
+      }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect(
+    "refreshes staggered open numbers in the next GitHub batch without polling early on their own",
+    () =>
+      Effect.gen(function* () {
+        onlyGitHubProject();
+        const open = lookupNode({ number: 544, headRefName: "topic", state: "OPEN" });
+        lookupHost([
+          open,
+          merged545,
+          lookupNode({ number: 546, headRefName: "new", state: "OPEN" }),
+        ]);
+        const service = yield* PullRequestService.PullRequestService;
+        const read = (...numbers: number[]) =>
+          service.lookup({ ...lookupTarget, items: numbers.map((number) => ({ number })) });
+        yield* read(544, 545);
+        yield* TestClock.adjust("20 seconds");
+        const cached = yield* read(544);
+        assert.equal(cached.answers[0]?.cacheAgeMs, 20_000);
+        const refreshed = yield* read(544, 545, 546);
+        assert.equal(refreshed.answers[0]?.cacheAgeMs ?? 0, 0);
+        assert.deepStrictEqual(lookupRequests(), [
+          [544, 545],
+          [546, 544],
+        ]);
+        yield* TestClock.adjust("20 seconds");
+        yield* read(544, 546);
+        assert.equal(lookupRequests().length, 2);
+      }).pipe(Effect.provide(layer)),
   );
 
   it.effect("splits a request around a number GitHub has no pull request for", () =>
@@ -2760,6 +2947,7 @@ describe("PullRequestService viewed files", () => {
         };
         const projectionsLayer = Layer.succeed(ProjectionSnapshotQuery, {
           getSnapshot: () => Effect.die("unused"),
+          listProjectShells: () => Effect.succeed([projectShell]),
           getShellSnapshot: () =>
             Effect.succeed({
               snapshotSequence: 1,

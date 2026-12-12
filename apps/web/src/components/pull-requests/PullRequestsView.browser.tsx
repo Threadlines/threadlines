@@ -35,6 +35,11 @@ import {
 } from "../../environments/runtime";
 import { AppAtomRegistryProvider, resetAppAtomRegistryForTests } from "../../rpc/atomRegistry";
 import { useStore } from "../../store";
+import {
+  evictPullRequestQueriesForEnvironment,
+  pullRequestListQueryOptions,
+  pullRequestQueryKeys,
+} from "~/lib/pullRequestsReactQuery";
 import { SidebarProvider } from "../ui/sidebar";
 import { PullRequestsView } from "./PullRequestsView";
 import { resetPullRequestTabsForTests } from "./pullRequestTabsStore";
@@ -262,10 +267,12 @@ function makeDetail(overrides: Partial<PullRequestDetail> = {}): PullRequestDeta
 function makeEnvironmentApi(
   result: PullRequestListResult,
   list?: () => Promise<PullRequestListResult>,
+  streamList?: EnvironmentApi["pullRequests"]["streamList"],
 ): EnvironmentApi {
   return {
     pullRequests: {
       list: list ?? vi.fn(async () => result),
+      ...(streamList ? { streamList } : {}),
       detail: vi.fn(async () => makeDetail()),
       activity: vi.fn(async () => ({
         comments: [],
@@ -393,23 +400,45 @@ function SelectablePullRequestsView({ start }: { readonly start?: PageStart }) {
   );
 }
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
 async function renderPage(
   result: PullRequestListResult,
   options?: {
     readonly list?: () => Promise<PullRequestListResult>;
+    readonly streamList?: EnvironmentApi["pullRequests"]["streamList"];
+    readonly startInBackground?: boolean;
     readonly start?: PageStart;
   },
 ) {
-  __setEnvironmentApiOverrideForTests(ENVIRONMENT_ID, makeEnvironmentApi(result, options?.list));
+  __setEnvironmentApiOverrideForTests(
+    ENVIRONMENT_ID,
+    makeEnvironmentApi(result, options?.list, options?.streamList),
+  );
   useSavedEnvironmentRuntimeStore.getState().patch(ENVIRONMENT_ID, {
     connectionState: "connected",
     authState: "authenticated",
-    descriptor: DESCRIPTOR,
+    descriptor: options?.streamList
+      ? { ...DESCRIPTOR, capabilities: { ...DESCRIPTOR.capabilities, pullRequestListStream: true } }
+      : DESCRIPTOR,
   });
 
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
+  if (options?.startInBackground) {
+    void queryClient.prefetchQuery(
+      pullRequestListQueryOptions({ environmentId: ENVIRONMENT_ID, state: "open" }),
+    );
+  }
   const host = document.createElement("div");
   host.style.width = "1000px";
   host.style.height = "900px";
@@ -427,6 +456,7 @@ async function renderPage(
   const screen = await render(<RouterProvider router={router} />, { container: host });
 
   return {
+    queryClient,
     async cleanup() {
       await screen.unmount();
       queryClient.clear();
@@ -449,6 +479,180 @@ describe("PullRequestsView", () => {
     __resetEnvironmentApiOverridesForTests();
     resetSavedEnvironmentRuntimeStoreForTests();
     useStore.setState({ activeEnvironmentId: null, environmentStateById: {} } as never);
+  });
+
+  it("shows finished repositories while the sidebar waits for the whole list", async () => {
+    const first = {
+      viewer: "ada",
+      entries: [makeEntry({ title: "Improve search speed" })],
+      errors: [],
+    };
+    const second = makeEntry({
+      title: "Update the guide",
+      number: 2,
+      repository: "threadlines/docs",
+    });
+    const final = { ...first, entries: [...first.entries, second] };
+    const pending = deferred<PullRequestListResult>();
+    const onProgress = deferred<(partial: PullRequestListResult) => void>();
+    const list = vi.fn(async () => final);
+    const rendered = await renderPage(final, {
+      list,
+      streamList: (_, publish) => {
+        onProgress.resolve(publish);
+        return pending.promise;
+      },
+    });
+    try {
+      const publish = await onProgress.promise;
+      await expect
+        .element(page.getByRole("status", { name: "Loading pull requests" }))
+        .toBeVisible();
+      publish(first);
+      await expect.element(page.getByText("Improve search speed")).toBeVisible();
+      expect(
+        rendered.queryClient.getQueryData(pullRequestQueryKeys.list(ENVIRONMENT_ID, "open")),
+      ).toBeUndefined();
+      await userEvent.fill(page.getByRole("searchbox"), "guide");
+      await expect
+        .element(page.getByRole("status", { name: "Loading pull requests" }))
+        .toBeVisible();
+      pending.resolve(final);
+      await expect.element(page.getByText("Update the guide")).toBeVisible();
+      expect(
+        rendered.queryClient.getQueryData(pullRequestQueryKeys.list(ENVIRONMENT_ID, "open")),
+      ).toEqual(final);
+      expect(list).not.toHaveBeenCalled();
+    } finally {
+      pending.resolve(final);
+      await rendered.cleanup();
+    }
+  });
+
+  it("joins a background read and keeps its first row mounted when the listing completes", async () => {
+    const first = { viewer: "ada", entries: [makeEntry({ title: "Early row" })], errors: [] };
+    const final = {
+      ...first,
+      entries: [...first.entries, makeEntry({ number: 2, title: "Late row" })],
+    };
+    const pending = deferred<PullRequestListResult>();
+    const streamList = vi.fn<NonNullable<EnvironmentApi["pullRequests"]["streamList"]>>(
+      (_, publish) => {
+        publish(first);
+        return pending.promise;
+      },
+    );
+    const rendered = await renderPage(final, { streamList, startInBackground: true });
+    try {
+      const early = page.getByText("Early row");
+      await expect.element(early).toBeVisible();
+      const node = early.element();
+      pending.resolve(final);
+      await expect.element(page.getByText("Late row")).toBeVisible();
+      expect(early.element()).toBe(node);
+      expect(streamList).toHaveBeenCalledTimes(1);
+    } finally {
+      pending.resolve(final);
+      await rendered.cleanup();
+    }
+  });
+
+  it("ignores the previous account's stream after a reset", async () => {
+    const first = { viewer: "ada", entries: [makeEntry({ title: "Private change" })], errors: [] };
+    const current = {
+      viewer: "bea",
+      entries: [makeEntry({ title: "Current change" })],
+      errors: [],
+    };
+    const previous = deferred<PullRequestListResult>();
+    const next = deferred<PullRequestListResult>();
+    const newPublisher = deferred<(partial: PullRequestListResult) => void>();
+    let publishOld: ((partial: PullRequestListResult) => void) | undefined;
+    const rendered = await renderPage(current, {
+      streamList: (_, publish) => {
+        if (publishOld) {
+          newPublisher.resolve(publish);
+          return next.promise;
+        }
+        publishOld = publish;
+        publish(first);
+        return previous.promise;
+      },
+    });
+    try {
+      await expect.element(page.getByText("Private change")).toBeVisible();
+      evictPullRequestQueriesForEnvironment(rendered.queryClient, ENVIRONMENT_ID);
+      await expect
+        .element(page.getByRole("status", { name: "Loading pull requests" }))
+        .toBeVisible();
+      const publishNew = await newPublisher.promise;
+      publishNew(current);
+      await expect.element(page.getByText("Current change")).toBeVisible();
+      publishOld!(first);
+      previous.reject(new Error("The signed-in account changed."));
+      await previous.promise.catch(() => undefined);
+      await expect.element(page.getByText("Current change")).toBeVisible();
+      expect(page.getByText("Private change").elements()).toHaveLength(0);
+      next.resolve(current);
+      await expect.element(page.getByText("Current change")).toBeVisible();
+    } finally {
+      previous.resolve(first);
+      next.resolve(current);
+      await rendered.cleanup();
+    }
+  });
+
+  it("keeps an answered empty list visible while a second computer retries", async () => {
+    const other = EnvironmentId.make("other");
+    const empty = { viewer: "ada", entries: [], errors: [] };
+    const retry = deferred<PullRequestListResult>();
+    const list = vi.fn(() => retry.promise).mockRejectedValueOnce(new Error("Disconnected"));
+    __setEnvironmentApiOverrideForTests(other, makeEnvironmentApi(empty, list));
+    useSavedEnvironmentRuntimeStore.getState().patch(other, {
+      connectionState: "connected",
+      authState: "authenticated",
+      descriptor: { ...DESCRIPTOR, environmentId: other, label: "Other" },
+    });
+    const rendered = await renderPage(empty);
+    try {
+      await expect.element(page.getByText("No open pull requests.")).toBeVisible();
+      const notice = page.getByText("Couldn't reach 1 computer");
+      await expect.element(notice).toBeVisible();
+      const refetch = rendered.queryClient.refetchQueries({
+        queryKey: pullRequestQueryKeys.list(other, "open"),
+      });
+      await expect.element(notice).not.toBeInTheDocument();
+      expect(list).toHaveBeenCalledTimes(2);
+      await expect.element(page.getByText("No open pull requests.")).toBeVisible();
+      retry.resolve(empty);
+      await refetch;
+    } finally {
+      retry.resolve(empty);
+      await rendered.cleanup();
+    }
+  });
+
+  it("removes unfinished rows if the stream fails", async () => {
+    const first = {
+      viewer: "ada",
+      entries: [makeEntry({ title: "Improve search speed" })],
+      errors: [],
+    };
+    const pending = deferred<PullRequestListResult>();
+    const rendered = await renderPage(first, {
+      streamList: (_, publish) => {
+        publish(first);
+        return pending.promise;
+      },
+    });
+    try {
+      await expect.element(page.getByText("Improve search speed")).toBeVisible();
+      pending.reject(new Error("Disconnected"));
+      await expect.element(page.getByText("Couldn't load pull requests")).toBeVisible();
+      expect(page.getByTestId("pull-requests-row").elements()).toHaveLength(0);
+    } finally {
+      await rendered.cleanup();
+    }
   });
 
   it("groups the open list by what needs the viewer", async () => {

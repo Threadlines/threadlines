@@ -3694,6 +3694,22 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
       Effect.map((row) => Option.isSome(row) && row.value.phoneAlertsMuted),
     );
 
+  const listProjectShells: ProjectionSnapshotQueryShape["listProjectShells"] = () =>
+    Effect.gen(function* () {
+      const rows = yield* listProjectRows(undefined).pipe(
+        Effect.mapError(
+          toPersistenceSqlOrDecodeError(
+            "ProjectionSnapshotQuery.listProjectShells:query",
+            "ProjectionSnapshotQuery.listProjectShells:decodeRows",
+          ),
+        ),
+      );
+      const identities = yield* resolveRepositoryIdentitiesForProjects(rows);
+      return rows
+        .filter((row) => row.deletedAt === null)
+        .map((row) => mapProjectShellRow(row, identities.get(row.projectId) ?? null));
+    });
+
   const getProjectShellById: ProjectionSnapshotQueryShape["getProjectShellById"] = (projectId) =>
     getActiveProjectRowById({ projectId }).pipe(
       Effect.mapError(
@@ -4513,6 +4529,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
     getSnapshotSequence,
     getCounts,
     getActiveProjectByWorkspaceRoot,
+    listProjectShells,
     getProjectShellById,
     isProjectPhoneAlertsMuted,
     getFirstActiveThreadIdByProjectId,

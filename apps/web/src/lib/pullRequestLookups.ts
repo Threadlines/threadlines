@@ -1,6 +1,7 @@
 import { useSurfaceAttended } from "~/lib/pageAttention";
 import {
   PULL_REQUEST_LOOKUP_LIMIT,
+  PULL_REQUEST_LOOKUP_SHARED_TTL_MS,
   type EnvironmentId,
   type ProjectId,
   type PullRequestLookupEntry,
@@ -33,6 +34,7 @@ export type PullRequestLookupData =
       readonly pullRequest: PullRequestLookupEntry | null;
       /** When the host gave the answer; the server may have kept it a while. */
       readonly answeredAt: string;
+      readonly cacheAgeMs?: number;
       /** When the read behind it began; absent from older servers. */
       readonly observedAt?: string;
     }
@@ -44,7 +46,7 @@ export type PullRequestLookupData =
  * Open pull requests and branches without one stay this short, since a merge
  * or a new pull request should show soon after it happens.
  */
-const PULL_REQUEST_LOOKUP_STALE_TIME_MS = 30_000;
+const PULL_REQUEST_LOOKUP_STALE_TIME_MS = PULL_REQUEST_LOOKUP_SHARED_TTL_MS;
 
 /** A thread nobody has on screen keeps its answer, so coming back to it shows it at once. */
 const PULL_REQUEST_LOOKUP_GC_TIME_MS = 30 * 60_000;
@@ -89,9 +91,11 @@ function lookupStaleTimeMs(
   if (refetchIntervalMs === false) {
     return Number.POSITIVE_INFINITY;
   }
-  return "number" in item && data?.supported === true && data.pullRequest?.state === "closed"
-    ? refetchIntervalMs
-    : PULL_REQUEST_LOOKUP_STALE_TIME_MS;
+  const lifetime =
+    "number" in item && data?.supported === true && data.pullRequest?.state === "closed"
+      ? refetchIntervalMs
+      : PULL_REQUEST_LOOKUP_STALE_TIME_MS;
+  return Math.max(0, lifetime - (data?.supported ? (data.cacheAgeMs ?? 0) : 0));
 }
 
 interface PendingLookup {
@@ -195,6 +199,7 @@ async function sendPullRequestLookups(
           supported: true,
           pullRequest: answer.pullRequest,
           answeredAt: answer.answeredAt,
+          ...(answer.cacheAgeMs === undefined ? {} : { cacheAgeMs: answer.cacheAgeMs }),
           ...(answer.observedAt === undefined ? {} : { observedAt: answer.observedAt }),
         });
       }

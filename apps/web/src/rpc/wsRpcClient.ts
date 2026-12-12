@@ -9,6 +9,8 @@ import {
   type VcsStatusResult,
   type VcsStatusStreamEvent,
   type LocalApi,
+  type EnvironmentApi,
+  type PullRequestListResult,
   ORCHESTRATION_WS_METHODS,
   type ProviderStartReviewInput,
   type ProviderExternalThreadImportInput,
@@ -257,6 +259,7 @@ export interface WsRpcClient {
    */
   readonly pullRequests: {
     readonly list: RpcUnaryMethod<typeof WS_METHODS.pullRequestsList>;
+    readonly streamList: NonNullable<EnvironmentApi["pullRequests"]["streamList"]>;
     readonly lookup: RpcUnaryMethod<typeof WS_METHODS.pullRequestsLookup>;
     readonly detail: RpcUnaryMethod<typeof WS_METHODS.pullRequestsDetail>;
     readonly activity: RpcUnaryMethod<typeof WS_METHODS.pullRequestsActivity>;
@@ -1107,6 +1110,29 @@ export function createWsRpcClient(transport: WsTransport): WsRpcClient {
     },
     pullRequests: {
       list: (input) => transport.request((client) => client[WS_METHODS.pullRequestsList](input)),
+      streamList: async (input, onProgress) => {
+        const projects: Array<PullRequestListResult["entries"]> = [];
+        let result: PullRequestListResult | undefined;
+        await transport.requestStream(
+          (client) => client[WS_METHODS.pullRequestsStreamList](input),
+          (event) => {
+            if (event.kind === "project") {
+              projects[event.index] = event.entries;
+              onProgress({ viewer: event.viewer, entries: projects.flat(), errors: [] });
+            } else {
+              result =
+                projects.length === 0
+                  ? event.result
+                  : {
+                      ...event.result,
+                      entries: [...projects.flat(), ...event.result.entries],
+                    };
+            }
+          },
+        );
+        if (!result) throw new Error("Pull request stream ended without a final result.");
+        return result;
+      },
       lookup: (input) =>
         transport.request((client) => client[WS_METHODS.pullRequestsLookup](input)),
       subscribeObservations: (listener, options) =>

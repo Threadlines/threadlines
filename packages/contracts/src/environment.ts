@@ -158,6 +158,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
    * then go by each surface's own reads.
    */
   pullRequestObservations: Schema.optionalKey(Schema.Boolean),
+  /** The PR page can show completed repositories during a cold load. */
+  pullRequestListStream: Schema.optionalKey(Schema.Boolean),
   /**
    * The server supports preparing and generating editable pull request drafts
    * (`git.preparePullRequestDraft`, `git.generatePullRequestDraft`) and

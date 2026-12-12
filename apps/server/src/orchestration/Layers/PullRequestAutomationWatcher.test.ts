@@ -426,6 +426,7 @@ function makeSnapshotQuery(input: {
     getCounts: () => Effect.die("unused"),
     getActiveProjectByWorkspaceRoot: () => Effect.succeed(Option.none()),
     isProjectPhoneAlertsMuted: () => Effect.succeed(false),
+    listProjectShells: () => Effect.die("unused"),
     getProjectShellById: (projectId) =>
       Effect.sync(() =>
         Option.fromUndefinedOr(input.projects.find((project) => project.id === projectId)),

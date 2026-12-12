@@ -495,6 +495,7 @@ projectionSnapshotLayer("ProjectionSnapshotQuery", (it) => {
 
       const shellSnapshot = yield* snapshotQuery.getShellSnapshot();
       assert.equal(shellSnapshot.snapshotSequence, 5);
+      assert.deepEqual(yield* snapshotQuery.listProjectShells(), shellSnapshot.projects);
       assert.deepEqual(shellSnapshot.projects, [
         {
           id: asProjectId("project-1"),
@@ -2918,6 +2919,7 @@ projectionSnapshotLayer("ProjectionSnapshotQuery", (it) => {
 
       const shellSnapshot = yield* snapshotQuery.getShellSnapshot();
       assert.equal(shellSnapshot.projects.length, 0);
+      assert.deepEqual(yield* snapshotQuery.listProjectShells(), []);
       assert.equal(shellSnapshot.threads.length, 0);
     }),
   );

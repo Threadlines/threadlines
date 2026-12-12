@@ -44,6 +44,7 @@ const makeProjectionSnapshotQueryLayer = (project: OrchestrationProject) =>
         workspaceRoot === project.workspaceRoot ? Option.some(project) : Option.none(),
       ),
     isProjectPhoneAlertsMuted: () => Effect.succeed(false),
+    listProjectShells: () => Effect.die("unused"),
     getProjectShellById: (projectId) =>
       Effect.succeed(projectId === project.id ? Option.some(project) : Option.none()),
     getFirstActiveThreadIdByProjectId: () => Effect.die("unused"),

@@ -57,12 +57,14 @@ describe("duePullRequestWatches", () => {
         entry("alpha#1", "alpha", 30_000, 31_000),
         // Halfway to due: goes along rather than costing a request of its own later.
         entry("alpha#2", "alpha", 90_000, 50_000),
+        // GitHub can refresh a busy PR in the same request at half pace.
+        entry("alpha#5", "alpha", 30_000, 20_000),
         // Read moments ago: waits.
         entry("alpha#3", "alpha", 90_000, 10_000),
         // Another repository with nothing due yet.
         entry("beta#4", "beta", 90_000, 80_000),
       ]),
-    ).toEqual(["alpha#1", "alpha#2"]);
+    ).toEqual(["alpha#1", "alpha#2", "alpha#5"]);
     // Never read at all is due.
     expect(duePullRequestWatches([entry("beta#5", "beta", 90_000, Infinity)])).toEqual(["beta#5"]);
   });

@@ -203,6 +203,7 @@ export function createEnvironmentApi(rpcClient: WsRpcClient): EnvironmentApi {
     },
     pullRequests: {
       list: rpcClient.pullRequests.list,
+      streamList: rpcClient.pullRequests.streamList,
       lookup: rpcClient.pullRequests.lookup,
       detail: rpcClient.pullRequests.detail,
       activity: rpcClient.pullRequests.activity,

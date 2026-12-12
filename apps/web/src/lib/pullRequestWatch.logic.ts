@@ -2,9 +2,13 @@
  * How fast the sidebar's on-screen pull requests are read (pullRequestWatch.ts):
  * the pace for each, and which of them go in one request.
  */
-import type { PullRequestChecksState, PullRequestState } from "@threadlines/contracts";
+import {
+  PULL_REQUEST_LOOKUP_SHARED_TTL_MS,
+  type PullRequestChecksState,
+  type PullRequestState,
+} from "@threadlines/contracts";
 
-export const PULL_REQUEST_WATCH_BUSY_MS = 30_000;
+export const PULL_REQUEST_WATCH_BUSY_MS = PULL_REQUEST_LOOKUP_SHARED_TTL_MS;
 export const PULL_REQUEST_WATCH_QUIET_MS = 90_000;
 export const PULL_REQUEST_WATCH_CLOSED_MS = 300_000;
 /** A pull request the host changed this recently is still in motion. */

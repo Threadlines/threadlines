@@ -123,6 +123,7 @@ export const makeServerEnvironment = Effect.fn("makeServerEnvironment")(function
       projectSetup: true,
       stallReports: true,
       pullRequestObservations: true,
+      pullRequestListStream: true,
       pullRequestDraftPreview: true,
       multiProviderReview: true,
       gitCommitNoVerify: true,
