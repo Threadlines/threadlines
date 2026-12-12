@@ -322,6 +322,12 @@ export function placeLinkLabel(linkText: string, placeId: PlaceId): string {
   return linkText.trim() || placePathLabel(placeId);
 }
 
+export function browserClipId(source: string) {
+  return source.match(
+    /^\/attachments\/([a-z0-9_-]+-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})\.(mp4|webm)$/i,
+  )?.[1];
+}
+
 /**
  * Where a link or image in a chat document points once the renderer has read
  * it: place links kept as written (the anchor decides what an id is worth),
@@ -330,7 +336,7 @@ export function placeLinkLabel(linkText: string, placeId: PlaceId): string {
  * safety filter, which would drop the place scheme.
  */
 export function chatMarkdownUrlTransform(href: string, cwd: string | undefined): string {
-  if (isPlaceLinkHref(href)) return href;
+  if (browserClipId(href) || isPlaceLinkHref(href)) return href;
 
   const rewrittenFileHref = rewriteMarkdownFileUriHref(href);
   if (rewrittenFileHref) return rewrittenFileHref;
@@ -369,6 +375,7 @@ function scanMarkdownBlockFileLinksUncached(
   let writtenPaths: Set<string> | null = null;
   let bareFileNames: Set<string> | null = null;
   const addWritten = (written: string) => {
+    if (browserClipId(written)) return;
     const meta = resolveMarkdownFileLinkMeta(written, cwd);
     if (meta) {
       writtenPaths ??= new Set();
@@ -599,6 +606,7 @@ export function resolveMarkdownDocumentFileLinks(
   let markdownFileLinkMetaByHrefMap: Map<string, MarkdownFileLinkMeta> | null = null;
   for (const href of extractMarkdownLinkHrefs(text)) {
     const normalizedHref = normalizeMarkdownLinkHrefKey(href);
+    if (browserClipId(normalizedHref)) continue;
     if (markdownFileLinkMetaByHrefMap?.has(normalizedHref)) continue;
     const meta = resolveMarkdownFileLinkMeta(normalizedHref, cwd);
     if (meta) {

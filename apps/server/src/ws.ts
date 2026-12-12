@@ -16,6 +16,7 @@ import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import {
+  BROWSER_CLIP_CHUNK_BYTES,
   DEFAULT_AUTOMATIC_GIT_FETCH_INTERVAL,
   type AuthAccessStreamEvent,
   AuthSessionId,
@@ -98,7 +99,10 @@ import { ProjectMedia } from "./media/ProjectMedia.ts";
 import { CheckpointRevert } from "./checkpointing/Services/CheckpointRevert.ts";
 import { ServerConfig } from "./config.ts";
 import { fileAttachmentMimeTypeForExtension } from "@threadlines/shared/fileAttachments";
-import { IMAGE_MIME_TYPE_BY_EXTENSION } from "./imageMime.ts";
+import {
+  IMAGE_MIME_TYPE_BY_EXTENSION,
+  PLAYABLE_MEDIA_MIME_TYPE_BY_EXTENSION,
+} from "./imageMime.ts";
 import { Keybindings } from "./keybindings.ts";
 import * as ExternalLauncher from "./process/externalLauncher.ts";
 import { normalizeDispatchCommand, toDispatchCommandError } from "./orchestration/Normalizer.ts";
@@ -3419,7 +3423,24 @@ const makeCoreRpcLayer = (
                   message: `Attachment ${input.attachmentId} was not found.`,
                 });
               }
-              const bytes = yield* fileSystem.readFile(filePath).pipe(
+              const offset = input.offset;
+              const { bytes, sizeBytes } = yield* Effect.scoped(
+                Effect.gen(function* () {
+                  if (offset === undefined) {
+                    const bytes = yield* fileSystem.readFile(filePath);
+                    return { bytes, sizeBytes: bytes.byteLength };
+                  }
+                  const file = yield* fileSystem.open(filePath);
+                  const stat = yield* file.stat;
+                  const chunk = yield* file.readAlloc(BROWSER_CLIP_CHUNK_BYTES, {
+                    position: BigInt(offset),
+                  });
+                  return {
+                    bytes: Option.getOrElse(chunk, () => new Uint8Array()),
+                    sizeBytes: Number(stat.size),
+                  };
+                }),
+              ).pipe(
                 Effect.mapError(
                   (cause) =>
                     new ChatAttachmentReadError({
@@ -3432,11 +3453,12 @@ const makeCoreRpcLayer = (
               return {
                 attachmentId: input.attachmentId,
                 mimeType:
+                  PLAYABLE_MEDIA_MIME_TYPE_BY_EXTENSION[extension] ??
                   IMAGE_MIME_TYPE_BY_EXTENSION[extension] ??
                   fileAttachmentMimeTypeForExtension(extension) ??
                   "application/octet-stream",
                 base64: Buffer.from(bytes).toString("base64"),
-                sizeBytes: bytes.byteLength,
+                sizeBytes,
               };
             }),
             { "rpc.aggregate": "workspace" },

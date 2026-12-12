@@ -136,6 +136,7 @@ interface ConnectedEnvironment {
   /** Whether the server supports the `dialog` operation and `dialogs` responses. */
   readonly browserDialogs: boolean;
   /** Whether the server supports extended browser operations and feature negotiation. */
+  readonly browserRecording: boolean;
   readonly browserExtendedAutomation: boolean;
   /** Whether the server supports live remote/phone browser preview. */
   readonly browserRemotePreview: boolean;
@@ -156,6 +157,7 @@ function useConnectedEnvironments(): ReadonlyArray<ConnectedEnvironment> {
         presence: primary.capabilities.browserLoopbackTunnel === true,
         loopbackTunnel: false,
         browserDialogs: primary.capabilities.browserDialogs === true,
+        browserRecording: primary.capabilities.browserRecording === true,
         browserExtendedAutomation: primary.capabilities.browserExtendedAutomation === true,
         browserRemotePreview: primary.capabilities.browserRemotePreview === true,
       });
@@ -171,6 +173,7 @@ function useConnectedEnvironments(): ReadonlyArray<ConnectedEnvironment> {
         presence: tunnels,
         loopbackTunnel: tunnels && runtime.route !== "relay",
         browserDialogs: runtime.descriptor.capabilities.browserDialogs === true,
+        browserRecording: runtime.descriptor.capabilities.browserRecording === true,
         browserExtendedAutomation:
           runtime.descriptor.capabilities.browserExtendedAutomation === true,
         browserRemotePreview: runtime.descriptor.capabilities.browserRemotePreview === true,
@@ -192,6 +195,7 @@ function EnvironmentBrowserHost({
   presence,
   loopbackTunnel,
   browserDialogs,
+  browserRecording,
   browserExtendedAutomation,
   browserRemotePreview,
 }: ConnectedEnvironment) {
@@ -209,6 +213,7 @@ function EnvironmentBrowserHost({
       clientHosts,
       loopbackTunnel,
       browserDialogs,
+      browserRecording,
       browserExtendedAutomation,
       browserRemotePreview,
       resolveTarget: (threadRef, request) => {
@@ -268,6 +273,7 @@ function EnvironmentBrowserHost({
     };
   }, [
     browserDialogs,
+    browserRecording,
     browserExtendedAutomation,
     browserRemotePreview,
     callable,

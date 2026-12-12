@@ -56,6 +56,7 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
    * emulation). Older servers omit this capability so newer clients do not
    * register unknown operation names or feature tags.
    */
+  browserRecording: Schema.optionalKey(Schema.Boolean),
   browserExtendedAutomation: Schema.optionalKey(Schema.Boolean),
   /**
    * The server exposes `previewRemoteStatus` and `previewRemoteCommand` so web

@@ -352,6 +352,7 @@ export const ChatAttachmentListLenient = Schema.Array(Schema.Unknown).pipe(
  * route is unreachable for them; this is their transport for previews.
  */
 export const ChatAttachmentReadInput = Schema.Struct({
+  offset: Schema.optionalKey(NonNegativeInt),
   attachmentId: ChatAttachmentId,
 });
 export type ChatAttachmentReadInput = typeof ChatAttachmentReadInput.Type;

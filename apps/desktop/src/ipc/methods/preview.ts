@@ -44,6 +44,7 @@ import {
   DesktopPreviewPressInputSchema,
   DesktopPreviewRevealInputSchema,
   DesktopPreviewScrollInputSchema,
+  DesktopPreviewClipSchema,
   DesktopPreviewTargetSchema,
   DesktopPreviewWaitForInputSchema,
 } from "@threadlines/contracts";
@@ -635,6 +636,16 @@ export const previewImportCookies = makeIpcMethod({
       failed,
       hosts: [...parsed.hosts],
     };
+  }),
+});
+
+export const previewClip = makeIpcMethod({
+  channel: IpcChannels.PREVIEW_CLIP_CHANNEL,
+  payload: DesktopPreviewClipSchema,
+  result: Schema.String,
+  handler: Effect.fn("desktop.ipc.preview.clip")(function* (input) {
+    const automation = yield* PreviewAutomation.PreviewAutomation;
+    return yield* automation.clip(input);
   }),
 });
 

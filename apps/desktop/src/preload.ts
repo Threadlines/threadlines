@@ -340,6 +340,7 @@ contextBridge.exposeInMainWorld("desktopBridge", {
     ipcRenderer.invoke(IpcChannels.PREVIEW_PERMISSION_PROMPT_RESOLVE_CHANNEL, input),
   previewImportCookies: (input) =>
     ipcRenderer.invoke(IpcChannels.PREVIEW_IMPORT_COOKIES_CHANNEL, input),
+  previewClip: (input) => ipcRenderer.invoke(IpcChannels.PREVIEW_CLIP_CHANNEL, input),
   previewStartFlowRecording: (input) =>
     ipcRenderer.invoke(IpcChannels.PREVIEW_START_FLOW_RECORDING_CHANNEL, input),
   previewStopFlowRecording: (input) =>

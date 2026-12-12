@@ -16,6 +16,7 @@ import {
   useBrowserPanelStore,
   type PreviewWebviewHandle,
 } from "../../browserPanelStore";
+import { useAgentRecordingStore } from "./agentRecordingStore";
 import { BrowserPanel } from "./BrowserPanel";
 import {
   __resetEnvironmentApiOverridesForTests,
@@ -688,6 +689,22 @@ describe("BrowserPanel desktop controls and annotation teardown", () => {
         expect.objectContaining({ name: "after-localhost-5173.png" }),
         scopedThreadKey(THREAD),
       );
+
+      const cancel = vi.fn();
+      const remove = useAgentRecordingStore
+        .getState()
+        .register(scopedThreadKey(THREAD), tab.id, cancel);
+      try {
+        await vi.waitFor(() => expect(document.body.textContent).toContain("Agent recording App"));
+        const discard = Array.from(document.querySelectorAll("button")).find(
+          (button) => button.textContent === "Discard",
+        );
+        discard?.click();
+        expect(cancel).toHaveBeenCalledOnce();
+        expect(stopFlow).not.toHaveBeenCalled();
+      } finally {
+        remove();
+      }
 
       // Start and discard flow recording cleanly.
       document.querySelector<HTMLButtonElement>('[data-testid="browser-overflow"]')!.click();

@@ -14,6 +14,7 @@ import type {
 } from "@threadlines/contracts";
 
 import { ensureEnvironmentApi } from "../../environmentApi";
+import { createAgentClips } from "./agentClips";
 import { holdFocusForAgent, withAgentInputTurn } from "./browserFocusGuard";
 
 /**
@@ -65,6 +66,7 @@ export const PREVIEW_AUTOMATION_HOST_OPERATIONS = [
  */
 export function supportedPreviewAutomationOperations(input: {
   readonly browserDialogs?: boolean | undefined;
+  readonly browserRecording?: boolean | undefined;
   readonly browserExtendedAutomation?: boolean | undefined;
   /** True only when the browser runs on the same computer as the server/workspace. */
   readonly machineLocal?: boolean | undefined;
@@ -72,6 +74,7 @@ export function supportedPreviewAutomationOperations(input: {
     | Partial<
         Pick<
           DesktopBridge,
+          | "previewClip"
           | "previewSetDialogResponse"
           | "previewHistoryInfo"
           | "previewHistoryNavigate"
@@ -83,6 +86,9 @@ export function supportedPreviewAutomationOperations(input: {
     | undefined;
 }): ReadonlyArray<PreviewAutomationOperation> {
   const operations: PreviewAutomationOperation[] = [...PREVIEW_AUTOMATION_HOST_OPERATIONS];
+  if (input.browserRecording && input.bridge?.previewClip) {
+    operations.push("recordingStart", "recordingStop", "recordingRead");
+  }
   if (input.browserDialogs === true && input.bridge?.previewSetDialogResponse !== undefined) {
     operations.push("dialog");
   }
@@ -273,6 +279,7 @@ export interface PreviewAutomationHostTarget {
    * Readies the page for the agent's action -- awake, and painted if it is
    * off screen -- and returns the call that marks the action finished.
    */
+  readonly beginRecording?: ((cancel: () => void) => Promise<() => void>) | undefined;
   readonly beginWork?: (() => Promise<() => void>) | undefined;
   /**
    * Runs `send` with the page holding the keyboard. Chromium delivers a page's
@@ -321,6 +328,9 @@ const ACTIVITY_VERBS: Record<PreviewAutomationOperation, string> = {
   scroll: "scrolled",
   evaluate: "ran script on",
   waitFor: "waited on",
+  recordingStart: "started recording",
+  recordingStop: "stopped recording",
+  recordingRead: "saved a recording of",
   screenshot: "looked at the page",
   resize: "resized",
   setAppearance: "restyled",
@@ -330,6 +340,8 @@ const ACTIVITY_VERBS: Record<PreviewAutomationOperation, string> = {
 };
 
 const CONTROLLED_OPERATIONS: ReadonlySet<PreviewAutomationOperation> = new Set([
+  "recordingStart",
+  "recordingStop",
   "navigate",
   "history",
   "click",
@@ -448,6 +460,7 @@ export function createPreviewAutomationHandler(
   /** Makes a page exist before the target is read; see `prepare` on the hook. */
   prepare?: (request: PreviewAutomationRequest) => Promise<void>,
   options?: {
+    readonly clips?: ReturnType<typeof createAgentClips>;
     readonly reportDialogs?: boolean | undefined;
     readonly allowUpload?: boolean | undefined;
   },
@@ -455,6 +468,7 @@ export function createPreviewAutomationHandler(
   request: PreviewAutomationRequest,
   signal?: AbortSignal,
 ) => Promise<PreviewAutomationResponse | null> {
+  const clips = options?.clips ?? createAgentClips(bridge);
   let sequence = 0;
   const tabTails = new Map<number, Promise<void>>();
   // Keyed by `${agentId}:${guestId}` so two room agents inspecting the same tab
@@ -536,6 +550,13 @@ export function createPreviewAutomationHandler(
     request: PreviewAutomationRequest,
     signal?: AbortSignal,
   ): Promise<PreviewAutomationResponse | null> => {
+    if (request.operation === "recordingRead") {
+      try {
+        return { requestId: request.requestId, result: await clips.read(request) };
+      } catch (cause) {
+        return { requestId: request.requestId, error: describe(cause) };
+      }
+    }
     if (prepare !== undefined) {
       // Never fatal: whatever state preparing leaves behind, the target below
       // describes it, and a target with no page has its own answer.
@@ -580,6 +601,8 @@ export function createPreviewAutomationHandler(
             : null;
         // The last moment to back out before the page is touched.
         throwIfCancelled(signal);
+        if (controlled && target.webContentsId !== null)
+          clips.onAction(request, target.webContentsId);
         const endWork = (await target.beginWork?.()) ?? (() => {});
         // Acting on a page can pull the user's focus into it; the guard puts
         // it back without waiting while it knows the agent is the cause.
@@ -646,6 +669,7 @@ export function createPreviewAutomationHandler(
           before?.controlEpoch,
           before?.url,
           captureDialogs,
+          clips,
           options?.allowUpload !== false,
         )
           .then(
@@ -780,6 +804,7 @@ async function dispatch(
     guestId: number,
     events: ReadonlyArray<DesktopPreviewDialogEvent> | undefined,
   ) => void,
+  clips: ReturnType<typeof createAgentClips>,
   allowUpload: boolean,
 ): Promise<unknown> {
   const input = (request.input ?? {}) as Record<string, never>;
@@ -1073,6 +1098,20 @@ async function dispatch(
       // Wrapped, because an expression that returns an array or a number is a
       // perfectly good answer and used to fail validation *after* running.
       return { result: await call(bridge.previewEvaluate, input) };
+    case "recordingStart":
+    case "recordingStop": {
+      if (webContentsId === null || !target.tabId) throw new Error("Open a tab before recording.");
+      return request.operation === "recordingStart"
+        ? clips.start(
+            request,
+            webContentsId,
+            target.tabId,
+            controlEpoch,
+            signal,
+            target.beginRecording,
+          )
+        : clips.stop(request, webContentsId);
+    }
     case "screenshot": {
       const shotInput = input as { fullPage?: unknown; target?: unknown };
       // Sized for the model: the page's own CSS pixels, small enough to carry.
@@ -1397,6 +1436,7 @@ export function connectEnvironmentBrowserHost(input: {
   /** Whether the server supports the `dialog` operation and `dialogs` responses. */
   readonly browserDialogs?: boolean;
   /** Whether the server supports extended browser operations and feature negotiation. */
+  readonly browserRecording?: boolean;
   readonly browserExtendedAutomation?: boolean;
   /** Whether the server supports live remote/phone browser preview. */
   readonly browserRemotePreview?: boolean;
@@ -1431,12 +1471,14 @@ export function connectEnvironmentBrowserHost(input: {
   // a release every one for its thread.
   const inFlight = new Map<string, { controller: AbortController; threadId: ThreadId | null }>();
 
+  const clips = createAgentClips(bridge);
   const listen = (fallbackThreadId: ThreadId | null) => {
     const handle = createPreviewAutomationHandler(
       bridge,
       (request) => input.resolveTarget(threadRefOf(request, fallbackThreadId), request),
       (request) => input.prepare(threadRefOf(request, fallbackThreadId), request),
       {
+        clips,
         reportDialogs: input.browserDialogs === true,
         allowUpload: input.machineLocal === true,
       },
@@ -1452,6 +1494,7 @@ export function connectEnvironmentBrowserHost(input: {
           for (const entry of inFlight.values()) {
             if (entry.threadId === message.threadId) entry.controller.abort();
           }
+          clips.discard(message.threadId);
           input.onRelease(scopeThreadRef(input.environmentId, message.threadId));
         }
         return;
@@ -1489,11 +1532,13 @@ export function connectEnvironmentBrowserHost(input: {
   const abortAll = () => {
     // The broker has already failed these for the agent; stop the work too.
     for (const entry of inFlight.values()) entry.controller.abort();
+    clips.discard();
     inFlight.clear();
   };
 
   const operations = supportedPreviewAutomationOperations({
     browserDialogs: input.browserDialogs,
+    browserRecording: input.browserRecording,
     browserExtendedAutomation: input.browserExtendedAutomation,
     machineLocal: input.machineLocal,
     bridge,
@@ -1520,7 +1565,12 @@ export function connectEnvironmentBrowserHost(input: {
         machineLocal: input.machineLocal,
       },
       listen(null),
-      { onResubscribe: input.onReconnect },
+      {
+        onResubscribe: () => {
+          abortAll();
+          input.onReconnect();
+        },
+      },
     );
     return {
       hostId,

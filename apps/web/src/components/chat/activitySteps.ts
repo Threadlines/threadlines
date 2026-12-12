@@ -382,6 +382,8 @@ const BROWSER_TOOL_PHRASES: Readonly<Record<string, Phrase>> = {
   browser_open_tab: phrase("Opened a browser tab", "Opening a browser tab"),
   browser_press: phrase("Pressed a key in the page", "Pressing a key in the page"),
   browser_resize: phrase("Resized the page", "Resizing the page"),
+  browser_recording_start: phrase("Started a browser recording", "Starting a browser recording"),
+  browser_recording_stop: phrase("Saved a browser recording", "Saving a browser recording"),
   browser_screenshot: phrase("Took a screenshot", "Taking a screenshot"),
   browser_scroll: phrase("Scrolled the page", "Scrolling the page"),
   browser_select: phrase("Selected a form option", "Selecting a form option"),

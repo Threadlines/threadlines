@@ -27,6 +27,7 @@ import React, {
 import type { Components } from "react-markdown";
 import ReactMarkdown from "react-markdown";
 import { VscodeEntryIcon } from "./chat/VscodeEntryIcon";
+import { BrowserClipPlayer } from "./chat/BrowserClipPlayer";
 import { MarkdownCodeBlock } from "./chat/MarkdownCodeBlock";
 import {
   type InlineMarkdownContext,
@@ -118,6 +119,7 @@ import { parseCodexInlineVisualizations } from "../lib/codexInlineVisualization"
 import {
   buildFileLinkLabel,
   CHAT_MARKDOWN_REMARK_PLUGINS,
+  browserClipId,
   chatMarkdownUrlTransform,
   indexWrittenFilePathsByBasename,
   isFileNameMention,
@@ -736,6 +738,17 @@ function MarkdownImage({ node: _node, src, alt, ...props }: MarkdownRendererProp
   const documentContext = useContext(MarkdownDocumentContext);
   const { cwd, searchHighlightQuery } = documentContext;
   const source = typeof src === "string" ? src : undefined;
+  const clip = source && browserClipId(source);
+  if (clip && documentContext.environmentId) {
+    return (
+      <BrowserClipPlayer
+        key={documentContext.environmentId + source}
+        environmentId={documentContext.environmentId}
+        attachmentId={clip}
+        name={alt || "Browser recording"}
+      />
+    );
+  }
   const fileLinkMeta =
     source && !searchHighlightQuery?.trim() ? resolveMarkdownFileLinkMeta(source, cwd) : null;
   if (!fileLinkMeta || !isImageFilePath(fileLinkMeta.filePath)) {
