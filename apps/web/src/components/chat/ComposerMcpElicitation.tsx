@@ -3,12 +3,11 @@ import {
   mcpElicitationUrl,
   validateMcpElicitationContent,
 } from "@threadlines/shared/mcpElicitation";
-import { CheckIcon, CircleIcon } from "lucide-react";
 import { useId, useState } from "react";
-import { cn } from "~/lib/utils";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import { ensureLocalApi } from "../../localApi";
+import { ComposerChoiceIndicator } from "./ComposerChoiceIndicator";
 
 /** Tool forms use the normal pending-input lifecycle, including reconnect and cancellation. */
 export function ComposerMcpElicitation({
@@ -132,25 +131,10 @@ export function ComposerMcpElicitation({
                               );
                           }}
                         >
-                          <span
-                            aria-hidden="true"
-                            className={cn(
-                              "flex size-4 shrink-0 items-center justify-center border",
-                              field.type === "array"
-                                ? "rounded-[var(--app-radius-badge)]"
-                                : "rounded-full",
-                              selected
-                                ? "border-primary bg-primary text-primary-foreground"
-                                : "border-muted-foreground",
-                            )}
-                          >
-                            {selected &&
-                              (field.type === "array" ? (
-                                <CheckIcon className="size-3.5 opacity-100" strokeWidth={3} />
-                              ) : (
-                                <CircleIcon className="size-2 fill-current opacity-100" />
-                              ))}
-                          </span>
+                          <ComposerChoiceIndicator
+                            multiple={field.type === "array"}
+                            selected={selected}
+                          />
                           <span className="min-w-0 wrap-anywhere">{option.label}</span>
                         </Button>
                       );

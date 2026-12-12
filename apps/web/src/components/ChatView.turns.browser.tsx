@@ -583,6 +583,55 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
     }
   });
 
+  it("dismisses every question on Close without sending single, typed or multiple draft answers", async () => {
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot: createSnapshotWithPendingUserInput({
+        canLeaveUnanswered: true,
+        isBlocking: false,
+        running: true,
+        additionalQuestions: [
+          {
+            id: "extras",
+            header: "Extras",
+            question: "Which extras should the report include?",
+            multiSelect: true,
+            options: [
+              { label: "Photos", description: "Photos" },
+              { label: "Costs", description: "Costs" },
+            ],
+          },
+        ],
+      }),
+    });
+    try {
+      (await waitForButtonContainingText("Tight")).click();
+      (await waitForButtonByText("Next question")).click();
+      await page.getByLabelText("Custom answer").fill("This is still a draft.");
+      (await waitForButtonByText("Next question")).click();
+      (await waitForButtonContainingText("Photos")).click();
+      (await waitForButtonContainingText("Costs")).click();
+      await expect.element(page.getByRole("button", { name: "Submit answers" })).toBeEnabled();
+      await page.getByRole("button", { name: "Close questions" }).click();
+      const responses = () =>
+        wsRequests.filter(
+          (request) =>
+            request._tag === ORCHESTRATION_WS_METHODS.dispatchCommand &&
+            request.type === "thread.user-input.respond",
+        );
+      await vi.waitFor(() => expect(responses()).toHaveLength(1));
+      const [response] = responses();
+      expect(response).toMatchObject({
+        requestId: "req-browser-user-input",
+        unanswered: { scope: "dismissed", risk: "dismissed", extras: "dismissed" },
+      });
+      expect(response).toHaveProperty("answers", {});
+      expect(response).not.toHaveProperty("reply");
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
   it("answers the questions with a chat reply instead of sending it as a message", async () => {
     const promptText = () =>
       useComposerDraftStore.getState().getComposerDraft(THREAD_REF)?.prompt ?? "";

@@ -940,6 +940,33 @@ describe("derivePendingApprovals", () => {
 });
 
 describe("derivePendingUserInputs", () => {
+  it("preserves an optional empty-set answer only on multiselect questions", () => {
+    const question = {
+      id: "extras",
+      header: "Extras",
+      question: "Which extras?",
+      options: [{ label: "Photos", description: "Photos" }],
+      multiSelect: true,
+      noneLabel: "No extras",
+    };
+    const [prompt] = derivePendingUserInputs([
+      makeActivity({
+        id: "choice",
+        kind: "user-input.requested",
+        summary: "Question",
+        tone: "info",
+        createdAt: "2026-09-18T00:00:00Z",
+        payload: {
+          requestId: "choice",
+          questions: [question, { ...question, id: "only", multiSelect: false }],
+          isBlocking: false,
+        },
+      }),
+    ]);
+    expect(prompt?.questions[0]).toEqual(question);
+    expect(prompt?.questions[1]).not.toHaveProperty("noneLabel");
+  });
+
   it("keeps free-text questions and tool forms visible", () => {
     const question = {
       id: "details",

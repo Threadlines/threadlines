@@ -13,6 +13,7 @@ import {
 } from "@threadlines/contracts";
 import {
   collectOpenPendingRequests,
+  PENDING_REQUEST_EXPIRED_REASON,
   PENDING_REQUEST_USER_MESSAGE_REASON,
   USER_INPUT_ACTIVITY_KINDS,
 } from "@threadlines/shared/pendingRequests";
@@ -32,6 +33,29 @@ export const isQuestionAnswerMessageId = (messageId: string) =>
 
 /** Read durable questions so message replies survive a provider process restart. */
 export const readRequestedUserInput = decodeRequestedInput;
+
+/** Check again at dispatch since the calling agent or its open questions can change. */
+export function choiceRequestRefusal(
+  thread: OrchestrationThread,
+  asking: Pick<OrchestrationThreadActivity, "participantId" | "turnId">,
+): string | undefined {
+  const participant = asking.participantId ?? null;
+  if (
+    thread.archivedAt !== null ||
+    thread.move != null ||
+    thread.session?.status !== "running" ||
+    asking.turnId === null ||
+    thread.session.activeTurnId !== asking.turnId ||
+    (thread.session.participantId ?? null) !== participant
+  ) {
+    return "Only the agent working on the current turn can post this question.";
+  }
+  const pending = collectOpenPendingRequests(thread.activities, USER_INPUT_ACTIVITY_KINDS);
+  if (pending.some(({ activity }) => (activity.participantId ?? null) === participant)) {
+    return "A question is already open. Wait for its reply.";
+  }
+  return undefined;
+}
 
 /** What the agent reads for a question left without an answer. */
 const UNANSWERED_TEXT = {
@@ -167,6 +191,17 @@ export function formatUserInputReply(
     if (text.length === 0 || text.length !== values.length) {
       return undefined;
     }
+    // Clicked sets contain only distinct toggles. The separate empty-set
+    // choice and free-form answers travel as strings, never alongside picks.
+    if (Array.isArray(answer) && question.options.length > 0) {
+      const labels = new Set(question.options.map((option) => option.label));
+      if (
+        (!question.multiSelect && text.length > 1) ||
+        new Set(text).size !== text.length ||
+        text.some((label) => !labels.has(label))
+      )
+        return undefined;
+    }
     // Commas can belong to a label. Give each pick its own line and keep
     // continuation lines inside the same item. Preserve typed replies as written.
     const answerText =
@@ -178,22 +213,28 @@ export function formatUserInputReply(
   return replies.length > 0 ? replies.join("\n\n") : undefined;
 }
 
-/**
- * The user wrote to `agentId`: the questions it asked to be answered with a
- * message close, since the user either answered in their own words or moved
- * on, and the agent can ask again. Only those open now, all asked before the
- * message; a question another agent in the room asked stays open, and so does
- * one answered through the provider, which still waits for that answer.
- */
-export function questionsClosedByUserMessage(input: {
-  readonly thread: Pick<OrchestrationThread, "activities">;
-  readonly agentId: ThreadParticipantId | null;
-  readonly messageId: MessageId;
-  readonly createdAt: string;
-}): ReadonlyArray<{
+/** An agent's message questions end on a new user message or the agent leaving the room. */
+export type MessageQuestionClosure =
+  | { readonly agentId: ThreadParticipantId | null; readonly messageId: MessageId }
+  | { readonly agentId: ThreadParticipantId; readonly agentLeft: true };
+
+/** Leave other agents' questions and live provider callbacks alone. */
+export function messageQuestionClosures(
+  input: MessageQuestionClosure & {
+    readonly thread: Pick<OrchestrationThread, "activities">;
+    readonly createdAt: string;
+  },
+): ReadonlyArray<{
   readonly requestId: ApprovalRequestId;
   readonly activity: OrchestrationThreadActivity;
 }> {
+  const closedByMessage = "messageId" in input;
+  const idPrefix = closedByMessage
+    ? `question-closed-by-message:${input.messageId}`
+    : `question-closed-by-removal:${input.agentId}`;
+  const reason = closedByMessage
+    ? PENDING_REQUEST_USER_MESSAGE_REASON
+    : PENDING_REQUEST_EXPIRED_REASON;
   return collectOpenPendingRequests(input.thread.activities, USER_INPUT_ACTIVITY_KINDS)
     .filter(({ activity }) => {
       const question = readRequestedUserInput(activity.payload);
@@ -206,11 +247,13 @@ export function questionsClosedByUserMessage(input: {
     .map(({ requestId, activity }) => ({
       requestId: ApprovalRequestId.make(requestId),
       activity: {
-        id: EventId.make(`question-closed-by-message:${input.messageId}:${requestId}`),
+        id: EventId.make(`${idPrefix}:${requestId}`),
         tone: "info",
         kind: USER_INPUT_ACTIVITY_KINDS.resolved,
-        summary: "Question closed",
-        payload: { requestId, reason: PENDING_REQUEST_USER_MESSAGE_REASON },
+        summary: closedByMessage
+          ? "Question closed"
+          : "Question closed because the agent left the room",
+        payload: { requestId, reason },
         turnId: activity.turnId,
         ...(activity.participantId != null ? { participantId: activity.participantId } : {}),
         createdAt: input.createdAt,

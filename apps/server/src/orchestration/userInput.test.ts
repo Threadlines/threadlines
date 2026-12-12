@@ -24,6 +24,22 @@ const requestedActivity = (payload: Record<string, unknown>): OrchestrationThrea
 });
 
 describe("formatUserInputReply", () => {
+  it("refuses contradictory picks before formatting a grouped Choice reply", () => {
+    const layout = {
+      ...questions[0]!,
+      options: ["Photo", "Map"].map((label) => ({ label, description: label })),
+    };
+    const extras = { ...layout, multiSelect: true, noneLabel: "No extras" };
+    expect(formatUserInputReply([layout], { db: ["Photo", "Map"] })).toBeUndefined();
+    expect(formatUserInputReply([extras], { db: ["Photo", "No extras"] })).toBeUndefined();
+    expect(formatUserInputReply([extras], { db: ["Photo", "Photo"] })).toBeUndefined();
+    expect(formatUserInputReply([extras], { db: ["Unlisted"] })).toBeUndefined();
+    expect(formatUserInputReply([extras], { db: "No extras" })).toBe("Which database?\nNo extras");
+    expect(formatUserInputReply([extras], { db: "My own idea" })).toBe(
+      "Which database?\nMy own idea",
+    );
+  });
+
   it("keeps each selected label distinct even when it contains a comma", () => {
     const list = [
       { id: "items", header: "Items", question: "Which items?", options: [], multiSelect: true },

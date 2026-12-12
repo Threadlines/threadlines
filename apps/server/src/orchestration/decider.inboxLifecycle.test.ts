@@ -1,9 +1,14 @@
 import {
   CommandId,
   DEFAULT_PROVIDER_INTERACTION_MODE,
+  EventId,
   ProjectId,
   ProviderInstanceId,
   ThreadId,
+  ThreadParticipantId,
+  TurnId,
+  type OrchestrationCommand,
+  type OrchestrationThread,
   type OrchestrationReadModel,
   EMPTY_AGENT_REQUEST_STATE,
   EMPTY_CHILD_REQUEST_STATE,
@@ -69,6 +74,62 @@ function makeReadModel(): OrchestrationReadModel {
 }
 
 describe("decider inbox lifecycle", () => {
+  it("rechecks the asking turn and open questions when a tool card reaches the queue", async () => {
+    const model = makeReadModel();
+    const turnId = TurnId.make("turn-choice");
+    const other = ThreadParticipantId.make("participant-other");
+    const activity = {
+      id: EventId.make("current"),
+      kind: "user-input.requested",
+      tone: "info" as const,
+      turnId,
+      summary: "User input requested",
+      createdAt: now,
+      payload: { requestId: "current", responseMode: "message", isBlocking: false, questions: [] },
+    };
+    const command: OrchestrationCommand = {
+      type: "thread.activity.append",
+      commandId: CommandId.make("new-choice"),
+      threadId,
+      requireActiveQuestionTurn: true,
+      activity,
+      createdAt: now,
+    };
+    const session = {
+      threadId,
+      activeTurnId: turnId,
+      status: "running" as const,
+      runtimeMode: "full-access" as const,
+      providerName: "codex",
+      updatedAt: now,
+      lastError: null,
+    };
+    const pending = {
+      ...activity,
+      id: EventId.make("earlier"),
+      payload: { ...activity.payload, requestId: "earlier" },
+    };
+    const post = (changes: Partial<OrchestrationThread>) =>
+      Effect.runPromise(
+        decideOrchestrationCommand({
+          command,
+          readModel: { ...model, threads: [{ ...model.threads[0]!, session, ...changes }] },
+        }),
+      );
+    await expect(post({ activities: [pending] })).rejects.toThrow("already open");
+    await expect(
+      post({ session: { ...session, activeTurnId: TurnId.make("later") } }),
+    ).rejects.toThrow("turn");
+    await expect(post({ session: { ...session, participantId: other } })).rejects.toThrow("turn");
+    await expect(post({ archivedAt: now })).rejects.toThrow("turn");
+    await expect(
+      post({ activities: [{ ...pending, participantId: other }] }),
+    ).resolves.toMatchObject({
+      type: "thread.activity-appended",
+      payload: { activity },
+    });
+  });
+
   it("stores the client's stamp verbatim so the inbox can weigh it against activity", async () => {
     const decided = await Effect.runPromise(
       decideOrchestrationCommand({

@@ -1,0 +1,165 @@
+/** The same decision must work without relying on a provider-specific form callback. */
+import {
+  type OrchestrationCommand,
+  type OrchestrationThread,
+  type OrchestrationThreadActivity,
+  SideTurnId,
+  ThreadId,
+  TurnId,
+} from "@threadlines/contracts";
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
+import { describe, expect, it } from "vite-plus/test";
+
+import { makeChoiceToolHandler } from "./choiceToolHandlers.ts";
+import { ChoiceParameters, choiceQuestions } from "./choiceTools.ts";
+import type { McpInvocationScope } from "./McpSessionRegistry.ts";
+import { roomToolsFor } from "./roomToolAccess.ts";
+
+const threadId = ThreadId.make("choice-test");
+const caller: McpInvocationScope = {
+  threadId,
+  sessionKey: threadId,
+  participantId: null,
+  generation: 1,
+  agentId: "test",
+  browser: false,
+  pages: false,
+  commands: false,
+  device: false,
+  computer: false,
+  roomTools: new Set(roomToolsFor(undefined, { guideOnly: true })),
+};
+const group = {
+  header: "Extras",
+  question: "What should I include?",
+  mode: "many",
+  reason: "Photos make the difference easy to see.",
+  options: [{ label: "Photos", recommended: true }, { label: "Costs" }],
+} as const;
+const input = { groups: [group] } as const;
+
+/** A projection that can lag the caller and replay the same command. */
+function harness(live = true) {
+  const calls: OrchestrationCommand[] = [];
+  const activities: OrchestrationThreadActivity[] = [];
+  const thread = {
+    id: threadId,
+    archivedAt: null,
+    deletedAt: null,
+    activities,
+    session: { status: "running", activeTurnId: TurnId.make("first"), participantId: null },
+  };
+  const ask = makeChoiceToolHandler({
+    engine: { dispatch: (command) => Effect.sync(() => ({ sequence: calls.push(command) })) },
+    readThread: () => Effect.succeed(thread as unknown as OrchestrationThread),
+    isLive: () => Effect.succeed(live),
+  });
+  return {
+    calls,
+    activities,
+    thread,
+    post: (scope = caller, body: ChoiceParameters = input) => Effect.runPromise(ask(scope, body)),
+  };
+}
+
+describe("ask_choice", () => {
+  it("rejects invalid groups together, including conflicting or ambiguous recommendations", () => {
+    const invalid = [
+      { ...group, reason: " " },
+      { ...group, options: [{ label: "Only" }, { label: "Other" }] },
+      { ...group, none: { label: "No extras", recommended: true } },
+      { ...group, none: { label: "  COSTS  " } },
+      { ...group, mode: "one", none: { label: "Neither" } },
+      {
+        ...group,
+        mode: "one",
+        options: group.options.map((option) => ({ ...option, recommended: true })),
+      },
+      { ...group, options: [...group.options, { label: "Other (Recommended)" }] },
+    ] as const;
+    for (const bad of invalid) {
+      expect(typeof choiceQuestions({ groups: [group, { ...bad, question: "Next?" }] })).toBe(
+        "string",
+      );
+    }
+    expect(typeof choiceQuestions({ groups: [group, group] })).toBe("string");
+    const valid = choiceQuestions({
+      groups: [
+        {
+          ...group,
+          options: [{ label: "Photos" }, { label: "Costs" }],
+          none: { label: "No extras", recommended: true },
+        },
+      ],
+    });
+    expect(valid).toMatchObject([{ noneLabel: "No extras (Recommended)" }]);
+  });
+
+  it("refuses empty, oversized or unsupported groups before display", () => {
+    const valid = Schema.is(ChoiceParameters);
+    expect(valid(input)).toBe(true);
+    const decode = Schema.decodeUnknownOption(ChoiceParameters);
+    for (const groups of [
+      [],
+      Array.from({ length: 5 }, () => ({ ...group })),
+      [{ ...group, options: [] }],
+      [{ ...group, mode: "mixed" }],
+      [{ ...group, options: Array.from({ length: 13 }, () => ({ ...group.options[0] })) }],
+    ]) {
+      expect(decode({ groups })._tag).toBe("None");
+    }
+  });
+
+  it("keeps cards off shared-directory, side and expired sessions", async () => {
+    const { post, calls, thread } = harness();
+    expect((await post({ ...caller, toolDirectory: "shared" })).outcome).toBe("not_allowed");
+    expect(
+      (await post({ ...caller, side: { sideTurnId: SideTurnId.make("side"), kind: "ask" } }))
+        .outcome,
+    ).toBe("not_allowed");
+    expect((await post({ ...caller, roomTools: new Set() })).outcome).toBe("not_allowed");
+    expect((await harness(false).post()).outcome).toBe("not_allowed");
+    thread.session.status = "stopped";
+    expect((await post()).outcome).toBe("refused");
+    expect(calls).toEqual([]);
+  });
+
+  it("preserves one card on retries, with no reopening after the user answers", async () => {
+    const { post, calls, activities } = harness();
+    expect((await post()).outcome).toBe("asked_user");
+    await post();
+    expect(calls).toHaveLength(2);
+    const first = calls[0];
+    if (first?.type !== "thread.activity.append") throw new Error("missing request");
+    expect(calls[1]?.commandId).toBe(first.commandId);
+    activities.push(first.activity);
+    expect((await post()).outcome).toBe("asked_user");
+    expect(
+      (await post(caller, { groups: [{ ...group, question: "Something else?" }] })).outcome,
+    ).toBe("refused");
+    activities.push({ ...first.activity, kind: "user-input.resolved" });
+    expect((await post()).outcome).toBe("refused");
+    expect(calls).toHaveLength(2);
+  });
+
+  it("can retry a rejected post once a concurrent question closes on the same turn", async () => {
+    const { post, calls, activities } = harness();
+    await post();
+    const before = calls[0];
+    if (before?.type !== "thread.activity.append") throw new Error("missing post");
+    // The first attempt lost a race at dispatch. Only the winner was recorded.
+    activities.push({
+      ...before.activity,
+      kind: "user-input.resolved",
+      payload: { requestId: "winner" },
+    });
+    await post();
+    const retry = calls[1];
+    if (retry?.type !== "thread.activity.append") throw new Error("missing retry");
+    expect(retry.commandId).not.toBe(before.commandId);
+    expect(retry.activity.payload).toEqual(before.activity.payload);
+    await post();
+    expect(calls[2]?.commandId).toBe(retry.commandId);
+  });
+});

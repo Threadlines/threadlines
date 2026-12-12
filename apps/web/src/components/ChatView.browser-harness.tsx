@@ -34,6 +34,7 @@ import {
   type ServerLifecycleWelcomePayload,
   type ThreadId,
   type TurnId,
+  type UserInputQuestion,
   WS_METHODS,
   ChildRequestId,
   type ComputerLinkInvite,
@@ -2047,6 +2048,8 @@ export function createSnapshotWithPendingUserInput(options?: {
   isBlocking?: boolean;
   running?: boolean;
   signIn?: boolean;
+  /** Extra groups after the standard scope and risk questions. */
+  additionalQuestions?: ReadonlyArray<UserInputQuestion>;
   /** The agent can be told a question went unanswered (Skip, Close, Reply in chat). */
   canLeaveUnanswered?: boolean;
 }): OrchestrationReadModel {
@@ -2147,6 +2150,7 @@ export function createSnapshotWithPendingUserInput(options?: {
                             },
                           ],
                         },
+                        ...(options?.additionalQuestions ?? []),
                       ],
                 },
                 turnId: null,

@@ -90,7 +90,11 @@ export function buildOnDemandToolInstructions(input: {
   ]);
   const agents = named(["room_invite", "room_review", "room_hand_off", "room_available_agents"]);
   const alert = named(["alert_assistants"]);
+  const choice = named(["ask_choice"]);
   const lines = [
+    ...(choice
+      ? [`- Ask a single or multiple choice question while you keep working (${choice}).`]
+      : []),
     ...(input.browserPrefix !== undefined
       ? [
           `- The rest of the browser panel (\`${input.browserPrefix}*\`): tabs, scrolling, key presses, hover, drag, waiting for the page, viewport size, light and dark, page status and running JavaScript.`,

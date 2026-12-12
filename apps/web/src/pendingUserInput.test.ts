@@ -6,6 +6,7 @@ import {
   countAnsweredPendingUserInputQuestions,
   derivePendingUserInputProgress,
   findFirstUnansweredPendingUserInputQuestionIndex,
+  type PendingUserInputDraftAnswer,
   resolvePendingUserInputAnswer,
   setPendingUserInputCustomAnswer,
   SKIPPED_PENDING_USER_INPUT_DRAFT,
@@ -83,6 +84,37 @@ describe("resolvePendingUserInputAnswer", () => {
 });
 
 describe("togglePendingUserInputOptionSelection", () => {
+  it("keeps an explicit empty set separate from extras, skipping and unanswered questions", () => {
+    const question = { ...multiSelectQuestion, noneLabel: "No extras" };
+    const choose = (draft: PendingUserInputDraftAnswer | undefined, label: string) =>
+      togglePendingUserInputOptionSelection(question, draft, label);
+    const extras = choose(choose(undefined, "Server"), "Web");
+    const none = choose(extras, "No extras");
+    expect(buildPendingUserInputResponse([question], {})).toBeNull();
+    expect(buildPendingUserInputResponse([question], { areas: none })).toEqual({
+      answers: { areas: "No extras" },
+      unanswered: {},
+    });
+    expect(derivePendingUserInputProgress([question], { areas: none }, 0)).toMatchObject({
+      selectedOptionLabels: ["No extras"],
+      canAdvance: true,
+    });
+    expect(resolvePendingUserInputAnswer(question, choose(none, "Web"))).toEqual(["Web"]);
+    expect(resolvePendingUserInputAnswer(question, choose(none, "No extras"))).toBeNull();
+    expect(
+      resolvePendingUserInputAnswer(question, setPendingUserInputCustomAnswer(none, "Other")),
+    ).toBe("Other");
+    expect(
+      resolvePendingUserInputAnswer(question, { selectedOptionLabels: ["Web", "No extras"] }),
+    ).toBeNull();
+    expect(
+      buildPendingUserInputResponse([question], { areas: SKIPPED_PENDING_USER_INPUT_DRAFT }),
+    ).toEqual({
+      answers: {},
+      unanswered: { areas: "skipped" },
+    });
+  });
+
   it("toggles options for multi-select questions", () => {
     expect(togglePendingUserInputOptionSelection(multiSelectQuestion, undefined, "Server")).toEqual(
       {

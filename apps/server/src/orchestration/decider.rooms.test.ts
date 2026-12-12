@@ -28,6 +28,7 @@ import { liveSideTurns } from "@threadlines/shared/sideTurns";
 
 import { decideOrchestrationCommand } from "./decider.ts";
 import { createEmptyReadModel, projectEvent } from "./projector.ts";
+import { questionAnswerMessageId } from "./userInput.ts";
 
 const now = "2026-01-01T00:00:00.000Z";
 const threadId = ThreadId.make("thread-room");
@@ -138,6 +139,19 @@ async function decideEvents(
   return Array.isArray(decided)
     ? (decided as ReadonlyArray<Omit<OrchestrationEvent, "sequence">>)
     : [decided as Omit<OrchestrationEvent, "sequence">];
+}
+
+function messageQuestion(requestId: string, participantId?: ThreadParticipantId) {
+  return {
+    id: EventId.make(`activity-${requestId}`),
+    tone: "info" as const,
+    kind: "user-input.requested",
+    summary: "User input requested",
+    payload: { requestId, questions: [], isBlocking: false, responseMode: "message" },
+    turnId: TurnId.make("turn-0"),
+    ...(participantId !== undefined ? { participantId } : {}),
+    createdAt: now,
+  };
 }
 
 describe("decider rooms", () => {
@@ -459,6 +473,63 @@ describe("decider rooms", () => {
     });
   });
 
+  it("closes only the departing agent's open message questions and takes back its queued answers", async () => {
+    const queued = {
+      text: "The clone picker",
+      attachments: [],
+      runtimeMode: "full-access" as const,
+      interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+      createdAt: now,
+    };
+    const answerId = questionAnswerMessageId("astra-answered");
+    const events = await decideEvents(
+      {
+        type: "thread.participant.remove",
+        commandId: CommandId.make("cmd-remove-asker"),
+        threadId,
+        participantId: astraId,
+        createdAt: now,
+      },
+      readModel({
+        activities: [
+          messageQuestion("astra-open", astraId),
+          messageQuestion("own-open"),
+          {
+            ...messageQuestion("astra-blocking", astraId),
+            payload: { requestId: "astra-blocking", questions: [], isBlocking: true },
+          },
+          messageQuestion("astra-answered", astraId),
+          {
+            ...messageQuestion("astra-resolved", astraId),
+            kind: "user-input.resolved",
+            payload: { requestId: "astra-answered" },
+          },
+        ],
+        queuedFollowUps: [
+          { ...queued, participantId: astraId, messageId: answerId },
+          { ...queued, messageId: questionAnswerMessageId("own-answered") },
+          { ...queued, participantId: astraId, messageId: MessageId.make("ordinary-user-prompt") },
+        ],
+      }),
+    );
+    expect(events.filter((event) => event.type === "thread.activity-appended")).toMatchObject([
+      {
+        payload: {
+          activity: {
+            kind: "user-input.resolved",
+            participantId: astraId,
+            turnId: TurnId.make("turn-0"),
+            payload: { requestId: "astra-open", reason: "session-stopped" },
+          },
+        },
+      },
+    ]);
+    expect(events.filter((event) => event.type === "thread.follow-up-unqueued")).toMatchObject([
+      { payload: { messageId: answerId, reason: "cancelled" } },
+    ]);
+    expect(events.at(-1)?.type).toBe("thread.participant-removed");
+  });
+
   it("routes a queued prompt whose recipient left to the current main agent with that agent's model", async () => {
     const opusId = ThreadParticipantId.make("22222222-3333-4444-8555-666666666666");
     const opusSelection = {
@@ -476,6 +547,25 @@ describe("decider rooms", () => {
       interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
       createdAt: now,
     };
+
+    // A late reply may arrive after the recipient left. Never readdress an answer.
+    const answerId = questionAnswerMessageId("astra-late");
+    const lateAnswer = await decideEvents(
+      {
+        type: "thread.follow-up.send-queued",
+        commandId: CommandId.make("cmd-queued-late-answer"),
+        threadId,
+        messageId: answerId,
+        createdAt: now,
+      },
+      readModel({
+        participants: [departedAstra],
+        queuedFollowUps: [{ ...queuedForDeparted, messageId: answerId }],
+      }),
+    );
+    expect(lateAnswer).toMatchObject([
+      { type: "thread.follow-up-unqueued", payload: { messageId: answerId, reason: "cancelled" } },
+    ]);
 
     // When primary is main, fallback runs on primary with the thread's modelSelection.
     const toPrimary = await decideEvents(
@@ -697,19 +787,12 @@ describe("decider rooms", () => {
     });
 
     it("closes the asked agent's questions answered with a message, not another's", async () => {
-      const asked = (requestId: string, participantId?: ThreadParticipantId) => ({
-        id: EventId.make(`activity-${requestId}`),
-        tone: "info" as const,
-        kind: "user-input.requested",
-        summary: "User input requested",
-        payload: { requestId, questions: [], isBlocking: false, responseMode: "message" },
-        turnId: TurnId.make("turn-0"),
-        ...(participantId !== undefined ? { participantId } : {}),
-        createdAt: now,
-      });
       const events = await decideEvents(
         ask(astraId),
-        readModel({ session: working, activities: [asked("astra-q", astraId), asked("own-q")] }),
+        readModel({
+          session: working,
+          activities: [messageQuestion("astra-q", astraId), messageQuestion("own-q")],
+        }),
       );
       expect(
         events.flatMap((event) =>

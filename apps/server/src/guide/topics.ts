@@ -82,6 +82,8 @@ When Threadlines quits, updates or crashes while an agent works on something the
     keywords: ["question", "dialog", "input", "multiple choice", "multiselect", "select all"],
     body: `When a question card says "select one or more", you can pick several answers. Click a selected option again to remove it. Typing your own answer replaces the selected options. Submit answer sends your choice. The sidebar shows "input" while a question is open, even when the agent keeps working. A pending approval takes priority.
 
+Where the chat offers ask_choice, the agent can ask a question and continue working. Use one group in mode "one" for alternatives and a separate "many" group for compatible picks. If zero picks are valid, give that group a separate none option such as "No extras". Choosing it clears the other picks. Mark recommended options and give a short reason. If one answer limits another, ask the first question and wait for the reply before offering the remaining valid choices. The tool only posts the card. A reply arrives as a user message, which can wait for the next turn.
+
 Codex request_user_input_async supports multiple picks in this build. Start a line of the question with "Select all that apply." and give at least two options. Leave that instruction out for mutually exclusive choices. A first option or a recommendation is never an answer on its own.`,
   },
   {

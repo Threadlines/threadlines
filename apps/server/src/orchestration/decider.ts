@@ -171,7 +171,13 @@ import {
   threadMoveGuardRefusal,
 } from "./threadMoveDecisions.ts";
 import { carriedBackgroundTasks } from "./sessionBackgroundTasks.ts";
-import { questionsClosedByUserMessage, unansweredResponseRefusal } from "./userInput.ts";
+import {
+  choiceRequestRefusal,
+  isQuestionAnswerMessageId,
+  messageQuestionClosures,
+  type MessageQuestionClosure,
+  unansweredResponseRefusal,
+} from "./userInput.ts";
 import {
   carriedGoalWaitMark,
   goalWaitOf,
@@ -1134,25 +1140,15 @@ function hasThreadStarted(thread: OrchestrationThread): boolean {
   );
 }
 
-/**
- * The user typed a message to `agentId`: its open questions that take a
- * message for an answer close with it (see questionsClosedByUserMessage).
- */
-function closeQuestionsForUserMessage(
+/** Record the closures together with the message or removal that ends those questions. */
+function closeMessageQuestions(
   thread: OrchestrationThread,
-  input: {
+  input: MessageQuestionClosure & {
     readonly commandId: OrchestrationCommand["commandId"];
-    readonly agentId: ThreadParticipantId | null;
-    readonly messageId: MessageId;
     readonly createdAt: string;
   },
 ): ReadonlyArray<PlannedOrchestrationEvent> {
-  return questionsClosedByUserMessage({
-    thread,
-    agentId: input.agentId,
-    messageId: input.messageId,
-    createdAt: input.createdAt,
-  }).map(({ requestId, activity }) => ({
+  return messageQuestionClosures({ thread, ...input }).map(({ requestId, activity }) => ({
     ...withEventBase({
       aggregateKind: "thread",
       aggregateId: thread.id,
@@ -1188,7 +1184,7 @@ function decideFollowUpSubmit(
     // question asked since: it closed the older ones when the user sent it.
     const closedQuestions =
       command.composer !== undefined && command.requeued !== true
-        ? closeQuestionsForUserMessage(targetThread, {
+        ? closeMessageQuestions(targetThread, {
             commandId: command.commandId,
             agentId: addressedAgentId,
             messageId: command.message.messageId,
@@ -2826,7 +2822,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       return [
         messageSent,
         started,
-        ...closeQuestionsForUserMessage(thread, {
+        ...closeMessageQuestions(thread, {
           commandId: command.commandId,
           agentId: command.participantId,
           messageId: command.message.messageId,
@@ -3797,13 +3793,13 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
             settledAt: command.createdAt,
           },
         })),
-        // A child's answer, and a scheduled task's run, for the leaving agent:
-        // never handed to another (the task's run says its agent left).
+        // Reports, answers and scheduled runs belong to the agent that asked.
         ...(thread.queuedFollowUps ?? [])
           .filter(
             (queued) =>
               ((queued.fromThread?.kind === "report" && queued.fromThread.followUp !== true) ||
-                queued.scheduledTaskId !== undefined) &&
+                queued.scheduledTaskId !== undefined ||
+                isQuestionAnswerMessageId(queued.messageId)) &&
               queued.participantId === participant.id,
           )
           .map((queued): PlannedOrchestrationEvent => ({
@@ -3842,6 +3838,12 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           command.createdAt,
           (proposal) => proposal.participantId === participant.id,
         ),
+        ...closeMessageQuestions(thread, {
+          commandId: command.commandId,
+          agentId: participant.id,
+          agentLeft: true,
+          createdAt: command.createdAt,
+        }),
         // Keys it asked for and nobody answered yet: nobody is left to use them.
         ...cancelWaitingSecretRequests(
           thread,
@@ -4519,7 +4521,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         !(targetThread.queuedFollowUps ?? []).some(
           (queued) => queued.messageId === command.message.messageId,
         )
-          ? closeQuestionsForUserMessage(targetThread, {
+          ? closeMessageQuestions(targetThread, {
               commandId: command.commandId,
               agentId: participantId,
               messageId: command.message.messageId,
@@ -5193,8 +5195,12 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       // while it waited, it is taken back and the run says why, never handed
       // to the thread's own agent.
       const outputRunId = commandRunIdOfOutputMessage(queued.messageId);
-      // The same for a key's answer: it goes to the agent that asked, or nowhere.
-      if (secretRequestIdOfAnswerMessage(queued.messageId) !== null && !queuedParticipantPresent) {
+      // Even a late answer must never fall back to another agent.
+      if (
+        !queuedParticipantPresent &&
+        (secretRequestIdOfAnswerMessage(queued.messageId) !== null ||
+          isQuestionAnswerMessageId(queued.messageId))
+      ) {
         return [{ ...unqueuedEvent, payload: { ...unqueuedEvent.payload, reason: "cancelled" } }];
       }
       if (outputRunId !== null && !queuedParticipantPresent) {
@@ -7789,6 +7795,15 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         command,
         threadId: command.threadId,
       });
+      if (command.requireActiveQuestionTurn) {
+        const refusal = choiceRequestRefusal(thread, command.activity);
+        if (refusal !== undefined) {
+          return yield* new OrchestrationCommandInvariantError({
+            commandType: command.type,
+            detail: refusal,
+          });
+        }
+      }
       if (command.activity.sideTurnId !== undefined) {
         yield* requireSideTurnOpen(thread, {
           type: command.type,

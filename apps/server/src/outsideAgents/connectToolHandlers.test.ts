@@ -574,6 +574,7 @@ describe("connect tools: access", () => {
                   question: "Extras?",
                   options: [{ label: "Fries" }, { label: "Soda" }],
                   multiSelect: true,
+                  noneLabel: "No extras",
                 },
               ],
             }),
@@ -602,6 +603,13 @@ describe("connect tools: access", () => {
         ).toBe("not_yours");
 
         const world = yield* makeWorld({ grant: { access: "work" }, threads: [thread] });
+        const read = yield* world.handlers.thread_read(CALLER, { threadId: USER_THREAD });
+        expect(
+          read.waiting?.find((item) => item.requestId === "q-1")?.questions?.[1],
+        ).toMatchObject({
+          noneLabel: "No extras",
+          options: [{ label: "Fries" }, { label: "Soda" }],
+        });
         const answer = (
           waitingId: string,
           answers: ReadonlyArray<string | ReadonlyArray<string>>,
@@ -616,7 +624,16 @@ describe("connect tools: access", () => {
           "isn't one of the options",
         );
         expect((yield* answer("q-1", [["Red", "Blue"], "Fries"])).detail).toContain("Pick one");
+        expect((yield* answer("q-1", ["Red", ["Fries", "No extras"]])).outcome).toBe("invalid");
         expect(world.dispatched).toHaveLength(0);
+        const empty = yield* makeWorld({ grant: { access: "work" }, threads: [thread] });
+        expect(
+          (yield* empty.handlers.thread_answer(CALLER, {
+            threadId: USER_THREAD,
+            waitingId: "q-1",
+            answers: ["Red", "No extras"],
+          })).outcome,
+        ).toBe("answered");
 
         // Free text where one option is picked, labels where several may be.
         expect((yield* answer("q-1", ["Green, actually", ["Fries", "Soda"]])).outcome).toBe(

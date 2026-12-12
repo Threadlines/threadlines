@@ -44,6 +44,8 @@ export interface ThreadWaitingQuestion {
   readonly question: string;
   readonly options: ReadonlyArray<{ readonly label: string; readonly description: string }>;
   readonly multiSelect: boolean;
+  /** Send this as a single string to choose no items, never in an array with picks. */
+  readonly noneLabel?: string;
 }
 
 export interface ThreadWaitingItem {
@@ -134,6 +136,7 @@ export function outsideQuestionAnswers(
     const asked = text(question.question);
     const id = typeof question.id === "string" ? question.id : undefined;
     const options = Array.isArray(question.options) ? question.options : [];
+    const noneLabel = text(question.noneLabel);
     const labels = options.flatMap((option) => {
       const label = text(record(option).label);
       return label === undefined ? [] : [label];
@@ -143,6 +146,8 @@ export function outsideQuestionAnswers(
       id === undefined ||
       asked.length > QUESTION_CHAR_LIMIT ||
       options.length > OPTIONS_LISTED ||
+      (noneLabel !== undefined &&
+        (noneLabel.length > OPTION_CHAR_LIMIT || labels.includes(noneLabel))) ||
       labels.length !== options.length ||
       labels.some((label) => label.length > OPTION_CHAR_LIMIT)
     ) {
@@ -177,6 +182,7 @@ function questionsOf(payload: Readonly<Record<string, unknown>>) {
     const asked = text(question.question);
     if (asked === undefined) return [];
     const options = Array.isArray(question.options) ? question.options : [];
+    const noneLabel = question.multiSelect === true ? text(question.noneLabel) : undefined;
     return [
       {
         id: typeof question.id === "string" ? question.id : asked,
@@ -194,6 +200,7 @@ function questionsOf(payload: Readonly<Record<string, unknown>>) {
               ];
         }),
         multiSelect: question.multiSelect === true,
+        ...(noneLabel ? { noneLabel: clip(noneLabel, OPTION_CHAR_LIMIT) } : {}),
       },
     ];
   });

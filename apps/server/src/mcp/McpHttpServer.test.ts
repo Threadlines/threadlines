@@ -1,5 +1,11 @@
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
-import { SideTurnId, ThreadId, ThreadParticipantId, TurnId } from "@threadlines/contracts";
+import {
+  type OrchestrationCommand,
+  SideTurnId,
+  ThreadId,
+  ThreadParticipantId,
+  TurnId,
+} from "@threadlines/contracts";
 import { participantSessionKey, sideSessionKey } from "@threadlines/shared/threadParticipants";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -44,6 +50,7 @@ import { BrowserScreenshotToolkit, BrowserStandardToolkit } from "./browserTools
 import { AskUserToRunTool } from "./commandTools.ts";
 import { DEVICE_TOOLS } from "./deviceTools.ts";
 import { GuideToolkit } from "./guideTools.ts";
+import { ChoiceToolkit } from "./choiceTools.ts";
 import { ProjectNoteToolkit } from "./projectNoteTools.ts";
 import { SecretRequestToolkit } from "./secretRequestTools.ts";
 import { SettingsChangeToolkit } from "./settingsChangeTools.ts";
@@ -171,6 +178,7 @@ describe("McpSessionRegistry", () => {
       [
         "setup_status",
         "app_guide",
+        "ask_choice",
         "settings_change",
         "secret_request",
         "alert_assistants",
@@ -217,17 +225,18 @@ const ROOM_THREAD = {
   messages: [],
 };
 
-/** The room server's dependencies: only the thread read is reached here. */
+/** A fixed snapshot for room reads, with optional recording of commands. */
 const roomServerStubs = (
   settings?: Parameters<typeof ServerSettingsService.layerTest>[0],
   thread: object = ROOM_THREAD,
   secretScrubber: SecretScrubberShape = makeSecretScrubber(),
   project: object | null = null,
+  dispatch: (command: OrchestrationCommand) => Effect.Effect<{ sequence: number }> = unused,
 ) =>
   Layer.mergeAll(
     Layer.succeed(OrchestrationEngineService, {
       readEvents: () => Effect.die("not used by this test") as never,
-      dispatch: unused,
+      dispatch,
       getCommandReceipt: unused,
       streamDomainEvents: Effect.die("not used by this test") as never,
       subscribeDomainEvents: unused(),
@@ -334,8 +343,8 @@ const waitFor = async (done: () => boolean) => {
   }
 };
 
-/** Call one tool in a fresh session; its result. */
-const callTool = async (url: string, token: string, name: string, args: object = {}) => {
+/** Return the wire response, including JSON-RPC errors for invalid tool arguments. */
+const callToolRpc = async (url: string, token: string, name: string, args: object = {}) => {
   const opened = await openSession(url, token);
   if (!("session" in opened)) throw new Error(`refused: ${opened.status}`);
   const response = await post(
@@ -345,14 +354,19 @@ const callTool = async (url: string, token: string, name: string, args: object =
     opened.session,
   );
   const body = (await response.json()) as {
+    error?: { code: number; message: string };
     result: {
       isError: boolean;
       structuredContent: Record<string, unknown>;
       content: Array<{ type: string; text?: string; data?: string; mimeType?: string }>;
     };
   };
-  return body.result;
+  return body;
 };
+
+/** Call one tool in a fresh session and read its normal result. */
+const callTool = async (url: string, token: string, name: string, args: object = {}) =>
+  (await callToolRpc(url, token, name, args)).result;
 
 describe("MCP endpoints", () => {
   it("preserves unsent messages, request outcomes and waiting replies in room_history", async () => {
@@ -450,6 +464,137 @@ describe("MCP endpoints", () => {
       await Effect.runPromise(mcpSessionRegistry.revoke(THREAD, scope.generation));
     }
   });
+  it.each([false, true])(
+    "posts grouped choices through the room endpoint (compact %s)",
+    async (compactDeferredTools) => {
+      const turnId = TurnId.make("turn-choice");
+      const sessionKey = participantSessionKey(THREAD, AGENT);
+      const thread = {
+        ...ROOM_THREAD,
+        archivedAt: null,
+        deletedAt: null,
+        activities: [],
+        session: { status: "running", activeTurnId: turnId, participantId: AGENT },
+      };
+      const scrubber = makeSecretScrubber();
+      scrubber.watch("DEMO_KEY", "sample-value-do-not-show");
+      const commands: OrchestrationCommand[] = [];
+      const stubs = roomServerStubs(undefined, thread, scrubber, null, (command) =>
+        Effect.sync(() => ({ sequence: commands.push(command) })),
+      );
+      await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const base = yield* serve(McpRoomServer.layer.pipe(Layer.provide(stubs)));
+            const credential = yield* mcpSessionRegistry.credentialFor({
+              sessionKey,
+              browser: true,
+              room: true,
+              compactDeferredTools,
+            });
+            yield* Effect.addFinalizer(() =>
+              mcpSessionRegistry.revoke(sessionKey, credential.generation),
+            );
+            const ask = (groups: object[]) =>
+              Effect.promise(() =>
+                callTool(
+                  `${base}/mcp/room`,
+                  credential.token,
+                  compactDeferredTools ? "tool_call" : "ask_choice",
+                  compactDeferredTools ? { tool: "ask_choice", arguments: { groups } } : { groups },
+                ),
+              );
+            const layout = {
+              header: "Layout",
+              question: "Which layout?",
+              reason: "Portrait fits the report.",
+              mode: "one",
+              options: [
+                { label: "Landscape" },
+                { label: "Portrait", recommended: true },
+                { label: "Keep current" },
+              ],
+            };
+            const extras = {
+              header: "Extras",
+              question: "Which extras?",
+              reason: "Sources make the figures easy to check.",
+              mode: "many",
+              options: [
+                { label: "Photos" },
+                { label: "Costs" },
+                { label: "Sources", recommended: true },
+              ],
+              none: { label: "No extras" },
+            };
+            // A limit the card cannot enforce must not silently disappear.
+            const unsupported = [{ ...extras, maxSelections: 1 }];
+            if (compactDeferredTools) {
+              expect((yield* ask(unsupported)).isError).toBe(true);
+            } else {
+              const response = yield* Effect.promise(() =>
+                callToolRpc(`${base}/mcp/room`, credential.token, "ask_choice", {
+                  groups: unsupported,
+                }),
+              );
+              expect(response.error?.code).toBe(-32602);
+            }
+            expect(
+              (yield* ask([layout, { ...extras, reason: "sample-value-do-not-show" }]))
+                .structuredContent,
+            ).toMatchObject({ outcome: "refused" });
+            expect(
+              (yield* ask([layout, { ...extras, none: { label: " Costs " } }])).structuredContent,
+            ).toMatchObject({ outcome: "refused" });
+            expect(commands).toHaveLength(0);
+            const posted = yield* ask([layout, extras]);
+            expect(posted.isError).toBe(false);
+            expect(posted.structuredContent).toMatchObject({ outcome: "asked_user" });
+            expect(commands).toHaveLength(1);
+            expect(commands[0]).toMatchObject({
+              type: "thread.activity.append",
+              threadId: THREAD,
+              requireActiveQuestionTurn: true,
+              activity: {
+                turnId,
+                participantId: AGENT,
+                kind: "user-input.requested",
+                payload: {
+                  requestId: expect.any(String),
+                  isBlocking: false,
+                  responseMode: "message",
+                  canLeaveUnanswered: true,
+                  questions: [
+                    {
+                      id: "choice-1",
+                      multiSelect: false,
+                      question: "Portrait fits the report. Which layout?",
+                      options: [
+                        { label: "Portrait (Recommended)" },
+                        { label: "Landscape" },
+                        { label: "Keep current" },
+                      ],
+                    },
+                    {
+                      id: "choice-2",
+                      multiSelect: true,
+                      noneLabel: "No extras",
+                      options: [
+                        { label: "Sources (Recommended)" },
+                        { label: "Photos" },
+                        { label: "Costs" },
+                      ],
+                    },
+                  ],
+                },
+              },
+            });
+          }),
+        ).pipe(onLoopback),
+      );
+    },
+  );
+
   it("stages a shared OpenCode peer send over HTTP and rechecks the original input after its native confirmation", async () => {
     await Effect.runPromise(
       Effect.scoped(
@@ -471,6 +616,10 @@ describe("MCP endpoints", () => {
           yield* Effect.addFinalizer(() =>
             mcpSessionRegistry.revoke(THREAD, credential.generation),
           );
+          const listed = yield* Effect.promise(() =>
+            listTools(`${base}/mcp/room`, credential.token),
+          );
+          expect("tools" in listed && listed.tools).not.toContain("ask_choice");
           const tooLong = yield* Effect.promise(() =>
             callTool(`${base}/mcp/room`, credential.token, "thread_peer_send", {
               threadId: "peer-target",
@@ -711,6 +860,7 @@ describe("MCP endpoints", () => {
           expect("tools" in result.guideOnlyRoom ? result.guideOnlyRoom.tools : []).toEqual([
             "alert_assistants",
             "app_guide",
+            "ask_choice",
             "project_note_read",
             "project_note_write",
             "secret_request",
@@ -1265,6 +1415,7 @@ describe("MCP endpoints", () => {
           ).map((item) => item.name);
           expect(listedDeferredNames).toContain("schedule_create");
           expect(listedDeferredNames).toContain("settings_change");
+          expect(listedDeferredNames).toContain("ask_choice");
           expect(listedDeferredNames).not.toContain("room_review");
           expect(listedDeferredNames).not.toContain("app_guide");
 
@@ -2015,6 +2166,7 @@ describe("tool input schemas", () => {
       ...Object.values(RoomToolkit.tools),
       ...Object.values(ScheduleToolkit.tools),
       ...Object.values(GuideToolkit.tools),
+      ...Object.values(ChoiceToolkit.tools),
       ...Object.values(SettingsChangeToolkit.tools),
       ...Object.values(SecretRequestToolkit.tools),
       ...Object.values(AlertAssistantsToolkit.tools),
@@ -2046,6 +2198,7 @@ describe("tool input schemas", () => {
       ...Object.values(RoomToolkit.tools),
       ...Object.values(ScheduleToolkit.tools),
       ...Object.values(GuideToolkit.tools),
+      ...Object.values(ChoiceToolkit.tools),
       ...Object.values(SettingsChangeToolkit.tools),
       ...Object.values(SecretRequestToolkit.tools),
       ...Object.values(AlertAssistantsToolkit.tools),

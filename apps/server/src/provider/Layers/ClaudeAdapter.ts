@@ -10367,8 +10367,19 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           } satisfies PermissionResult;
         }
 
-        // Return the answers to the SDK in the expected format:
-        // { questions: [...], answers: { questionText: selectedLabel } }
+        // AskUserQuestion expects comma-separated labels keyed by question text.
+        // Keep the picks separate in Threadlines' resolved event and in MCP forms.
+        const sdkAnswers = { ...answers };
+        for (const { id, multiSelect } of questions) {
+          const answer = answers[id];
+          if (
+            multiSelect &&
+            Array.isArray(answer) &&
+            answer.every((item) => typeof item === "string")
+          ) {
+            sdkAnswers[id] = answer.join(", ");
+          }
+        }
         const annotations = claudeUnansweredAnnotations({
           unanswered,
           questionIds: questions.map((question) => question.id),
@@ -10378,7 +10389,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           behavior: "allow",
           updatedInput: {
             questions: toolInput.questions,
-            answers,
+            answers: sdkAnswers,
             ...(annotations !== undefined ? { annotations } : {}),
           },
         } satisfies PermissionResult;
