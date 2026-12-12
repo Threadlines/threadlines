@@ -41,6 +41,7 @@ import { ProviderService } from "../provider/Services/ProviderService.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import {
   ALERT_ASSISTANTS_TOOL_NAME,
+  CHOICE_TOOL_NAME,
   GUIDE_TOOL_NAME,
   INVITE_TOOL_NAMES,
   MULTI_AGENT_ROOM_TOOL_NAMES,
@@ -90,6 +91,8 @@ import { setupStatus } from "../project/setupStatus.ts";
 import { McpRoomInvocation, RoomToolkit } from "./roomTools.ts";
 import { makeGuideToolHandler } from "./guideToolHandlers.ts";
 import { GuideToolkit } from "./guideTools.ts";
+import { makeChoiceToolHandler } from "./choiceToolHandlers.ts";
+import { ChoiceToolkit } from "./choiceTools.ts";
 import { offeredModels } from "../settingsChanges/modelChoices.ts";
 import { makeSettingsChangeToolHandler } from "./settingsChangeToolHandlers.ts";
 import { ThemeLibrary } from "../themes/ThemeLibrary.ts";
@@ -115,6 +118,7 @@ export const RoomEndpointToolkit = Toolkit.merge(
   ThreadToolkit,
   ScheduleToolkit,
   GuideToolkit,
+  ChoiceToolkit,
   SettingsChangeToolkit,
   SecretRequestToolkit,
   AlertAssistantsToolkit,
@@ -160,6 +164,8 @@ const ROOM_TOOL_REACH = {
   schedule_update: "changes",
   // Records that the caller's own scheduled run is done: its own thread only.
   scheduled_run_finish: "own",
+  // An answer goes to the caller's own chat, never another agent's thread.
+  ask_choice: "own",
   // Only shows a card on the caller's own thread, but asks to change app-wide
   // settings: refused while outside work limits the caller.
   settings_change: "changes",
@@ -196,6 +202,7 @@ export function roomInstructionsFor(
 ): string {
   const groups: Array<string> = [];
   if (listed.has(GUIDE_TOOL_NAME)) groups.push("app guide");
+  if (listed.has(CHOICE_TOOL_NAME)) groups.push("single and multiple choice questions");
   if (listed.has(SETTINGS_CHANGE_TOOL_NAME)) groups.push("settings changes");
   if (listed.has(SECRET_REQUEST_TOOL_NAME)) groups.push("secret requests");
   if (listed.has(ALERT_ASSISTANTS_TOOL_NAME)) groups.push("assistant alerts");
@@ -302,6 +309,8 @@ const makeRoomListingResolver = Effect.gen(function* () {
     const upFront = new Set<string>();
     const deferred = new Set<string>();
     for (const tool of scope.roomTools) {
+      // A shared directory does not identify the chat to which a question belongs.
+      if (tool === CHOICE_TOOL_NAME && scope.toolDirectory !== undefined) continue;
       if (
         (tool === "thread_peer_send" || tool === "thread_peer_inbox") &&
         (isGeneralChat || (tool === "thread_peer_inbox" && scope.toolDirectory !== undefined))
@@ -438,6 +447,13 @@ const RoomToolHandlersLive = RoomEndpointToolkit.toLayer(
     const requests = makeRoomRequestRegistry(yield* Effect.scope);
     const readThread = (threadId: ThreadId) =>
       snapshots.getThreadDetailById(threadId).pipe(Effect.map(Option.getOrUndefined), Effect.orDie);
+    const askChoice = makeChoiceToolHandler({
+      readThread,
+      readTurnActivities: (threadId, turnId) =>
+        snapshots.getTurnActivities({ threadId, turnId }).pipe(Effect.orDie),
+      engine,
+      isLive: (scope) => mcpSessionRegistry.isLive(scope.sessionKey, scope.generation),
+    });
     const readThreadShell = (threadId: ThreadId) =>
       snapshots.getThreadShellById(threadId).pipe(Effect.map(Option.getOrUndefined), Effect.orDie);
     const modelNameOf = (selection: ModelSelection) =>
@@ -882,6 +898,8 @@ const RoomToolHandlersLive = RoomEndpointToolkit.toLayer(
             (detail) => ({ outcome: "not_allowed" as const, detail }),
           ),
         ),
+      ask_choice: (input) =>
+        own("ask_choice", (scope) => unlessWatched(input, () => askChoice(scope, input))),
       settings_change: (input) =>
         changes("settings_change", input, (scope) => settingsChange(scope, input)),
       secret_request: (input) =>

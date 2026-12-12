@@ -5,15 +5,10 @@ import {
   derivePendingUserInputProgress,
   type PendingUserInputDraftAnswer,
 } from "../../pendingUserInput";
-import {
-  CheckIcon,
-  ChevronsDownUpIcon,
-  ChevronsUpDownIcon,
-  PencilLineIcon,
-  XIcon,
-} from "lucide-react";
+import { ChevronsDownUpIcon, ChevronsUpDownIcon, PencilLineIcon, XIcon } from "lucide-react";
 import { cn } from "~/lib/utils";
 import { Button } from "../ui/button";
+import { ComposerChoiceIndicator } from "./ComposerChoiceIndicator";
 import { ComposerMcpElicitation } from "./ComposerMcpElicitation";
 import { formatPendingPrimaryActionLabel } from "./ComposerPrimaryActions";
 
@@ -171,9 +166,7 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
       }
       const digit = Number.parseInt(event.key, 10);
       if (Number.isNaN(digit) || digit < 1 || digit > 9) return;
-      const optionIndex = digit - 1;
-      if (optionIndex >= activeQuestion.options.length) return;
-      const option = activeQuestion.options[optionIndex];
+      const option = activeQuestion.options[digit - 1];
       if (!option) return;
       event.preventDefault();
       handleOptionSelection(activeQuestion.id, option.label);
@@ -197,17 +190,17 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
         className="group flex w-full min-w-0 cursor-pointer items-center gap-2 px-4 py-2.5 text-left transition-colors hover:bg-muted/30 sm:px-5"
       >
         {prompt.questions.length > 1 ? (
-          <span className="flex h-5 shrink-0 items-center rounded-md bg-muted/60 px-1.5 text-[10px] font-medium tabular-nums text-muted-foreground/60">
+          <span className="flex h-5 shrink-0 items-center rounded-md bg-muted/60 px-1.5 text-[10px] font-medium tabular-nums text-muted-foreground">
             {questionIndex + 1}/{prompt.questions.length}
           </span>
         ) : null}
-        <span className="shrink-0 text-[11px] font-semibold tracking-widest text-muted-foreground/70 uppercase">
+        <span className="max-w-1/2 truncate text-[11px] font-semibold tracking-widest text-muted-foreground uppercase">
           {activeQuestion.header}
         </span>
         <span className="min-w-0 flex-1 truncate text-sm text-foreground/80">
           {activeQuestion.question}
         </span>
-        <ChevronsUpDownIcon className="size-3.5 shrink-0 text-muted-foreground/70 transition-colors group-hover:text-muted-foreground/80" />
+        <ChevronsUpDownIcon className="size-3.5 shrink-0 text-muted-foreground transition-colors group-hover:text-foreground" />
       </button>
     );
   }
@@ -241,20 +234,18 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
         >
           <div className="flex min-w-0 items-center gap-2">
             {prompt.questions.length > 1 ? (
-              <span className="flex h-5 shrink-0 items-center rounded-md bg-muted/60 px-1.5 text-[10px] font-medium tabular-nums text-muted-foreground/60">
+              <span className="flex h-5 shrink-0 items-center rounded-md bg-muted/60 px-1.5 text-[10px] font-medium tabular-nums text-muted-foreground">
                 {questionIndex + 1}/{prompt.questions.length}
               </span>
             ) : null}
-            <span className="shrink-0 text-[11px] font-semibold tracking-widest text-muted-foreground/70 uppercase">
-              {activeQuestion.header}
-            </span>
-            {activeQuestion.multiSelect ? (
-              <span className="truncate text-[11px] text-muted-foreground/70">
-                · select one or more
+            <div className="flex min-w-0 flex-wrap items-center gap-x-2 text-[11px] text-muted-foreground">
+              <span className="truncate font-semibold tracking-widest uppercase">
+                {activeQuestion.header}
               </span>
-            ) : null}
+              {activeQuestion.multiSelect ? <span>Select one or more</span> : null}
+            </div>
           </div>
-          <span className="flex size-6 shrink-0 items-center justify-center text-muted-foreground/70 transition-colors group-hover/header:text-muted-foreground/80">
+          <span className="flex size-6 shrink-0 items-center justify-center text-muted-foreground transition-colors group-hover/header:text-foreground">
             <ChevronsDownUpIcon className="size-3.5" />
           </span>
         </button>
@@ -277,19 +268,19 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
               title="Close the questions. The agent goes on without answers."
               onClick={leaveUnanswered.onClose}
               disabled={isResponding}
-              className="flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground/70 transition-colors hover:bg-muted/40 hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50"
+              className="flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted/40 hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50"
             >
               <XIcon className="size-3.5" />
             </button>
           </>
         ) : null}
       </div>
-      <p className="mt-1 text-sm text-foreground/90">{activeQuestion.question}</p>
+      <p className="mt-1 text-sm wrap-anywhere text-foreground/90">{activeQuestion.question}</p>
       {/* Blocking questions need no hint: the transcript already says the turn
           is waiting. Async ones do, since answering later is the new behavior. */}
       {prompt.isBlocking === false ? (
         <p
-          className="mt-0.5 text-[11px] leading-4 text-muted-foreground/70"
+          className="mt-0.5 text-[11px] leading-4 text-muted-foreground"
           data-composer-question-nonblocking="true"
         >
           {isAgentRunning
@@ -302,19 +293,15 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
           const isSelected = progress.selectedOptionLabels.includes(option.label);
           const shortcutKey = index < 9 ? index + 1 : null;
           return (
-            <button
+            <Button
               key={`${activeQuestion.id}:${option.label}`}
               type="button"
+              variant="choice"
+              size="sm"
               disabled={isResponding}
               aria-pressed={isSelected}
               onClick={() => handleOptionSelection(activeQuestion.id, option.label)}
-              className={cn(
-                "group flex w-full items-center gap-2.5 rounded-lg border px-2.5 py-1.5 text-left transition-all duration-150",
-                isSelected
-                  ? "border-primary/40 bg-primary/8 text-foreground"
-                  : "border-transparent bg-muted/20 text-foreground/80 hover:bg-muted/40 hover:border-border/40",
-                isResponding && "opacity-50 cursor-not-allowed",
-              )}
+              className="group flex h-auto min-h-8 w-full gap-2.5 px-2.5 py-1.5 text-left whitespace-normal sm:h-auto pointer-coarse:min-h-11"
             >
               {shortcutKey !== null ? (
                 <kbd
@@ -322,24 +309,23 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
                     "flex size-4.5 shrink-0 items-center justify-center rounded text-[10px] font-medium tabular-nums transition-colors duration-150",
                     isSelected
                       ? "bg-primary/20 text-primary-readable"
-                      : "bg-muted/40 text-muted-foreground/70 group-hover:bg-muted/60 group-hover:text-muted-foreground/70",
+                      : "bg-muted/40 text-muted-foreground group-hover:bg-muted/60",
                   )}
                 >
                   {shortcutKey}
                 </kbd>
               ) : null}
-              <div className="min-w-0 flex-1 leading-snug">
+              <div className="min-w-0 flex-1 leading-snug wrap-anywhere">
                 <span className="text-[13px] font-medium">{option.label}</span>
                 {option.description && option.description !== option.label ? (
-                  <span className="ml-2 text-xs text-muted-foreground/70">
-                    {option.description}
-                  </span>
+                  <span className="ml-2 text-xs text-muted-foreground">{option.description}</span>
                 ) : null}
               </div>
-              {isSelected ? (
-                <CheckIcon className="size-3.5 shrink-0 text-primary-readable" />
-              ) : null}
-            </button>
+              <ComposerChoiceIndicator
+                multiple={activeQuestion.multiSelect === true}
+                selected={isSelected}
+              />
+            </Button>
           );
         })}
         {/* The free-text answer is one more row in the list, styled like an
@@ -347,7 +333,7 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
             separate button row. Enter submits; Shift+Enter adds a line. */}
         <div
           className={cn(
-            "flex w-full items-center gap-2.5 rounded-lg border px-2.5 py-1 transition-colors duration-150",
+            "flex w-full flex-wrap items-center gap-2.5 rounded-lg border px-2.5 py-1 transition-colors duration-150",
             progress.usingCustomAnswer
               ? "border-primary/40 bg-primary/8"
               : "border-transparent bg-muted/20 focus-within:border-border/40 focus-within:bg-muted/30",
@@ -358,7 +344,7 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
               "flex size-4.5 shrink-0 items-center justify-center rounded transition-colors duration-150",
               progress.usingCustomAnswer
                 ? "bg-primary/20 text-primary-readable"
-                : "bg-muted/40 text-muted-foreground/70",
+                : "bg-muted/40 text-muted-foreground",
             )}
           >
             <PencilLineIcon className="size-3" />
@@ -377,11 +363,11 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
             }}
             disabled={isResponding}
             rows={1}
-            className="field-sizing-content max-h-32 min-w-0 flex-1 resize-none bg-transparent py-1 text-[13px] leading-snug text-foreground placeholder:text-muted-foreground/60 placeholder:not-italic focus:outline-none disabled:opacity-50"
+            className="field-sizing-content max-h-32 min-w-32 flex-1 resize-none bg-transparent py-1 text-[13px] leading-snug text-foreground placeholder:text-muted-foreground placeholder:not-italic focus:outline-none disabled:opacity-50"
           />
           <div
             data-chat-composer-question-actions="true"
-            className="flex shrink-0 items-center gap-1"
+            className="ml-auto flex flex-wrap items-center justify-end gap-1"
           >
             {questionIndex > 0 ? (
               <Button

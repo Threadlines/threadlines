@@ -1443,20 +1443,33 @@ describe("ChatView (full app): sidebar", () => {
       const toggle = page.getByTestId("inbox-chats-toggle");
       await expect.element(toggle).toHaveAttribute("aria-expanded", "true");
       await expect.element(page.getByTestId(`thread-row-${THREAD_ID}`)).toBeVisible();
-      await expect
-        .element(
-          page
-            .getByTestId("chats-list-row")
-            .filter({ hasText: "Best way to store passkeys" })
-            .getByTestId("chats-list-row-status"),
-        )
-        .toMatchTextContent(/^working/);
+      const liveStatus = page
+        .getByTestId("chats-list-row")
+        .filter({ hasText: "Best way to store passkeys" })
+        .getByTestId("chats-list-row-status");
+      await expect.element(liveStatus).toMatchTextContent(/^working/);
       await expect.element(page.getByTestId("inbox-chats-new-chat")).toBeVisible();
+
+      // The row shows both states. Count the chat once under needs you.
+      setSidebarThreadWork(LOCAL_ENVIRONMENT_ID, workingChatId, "working", {
+        hasPendingUserInput: true,
+        hasBlockingUserInput: false,
+      });
+      await expect.element(liveStatus).toMatchTextContent(/^working.*input$/);
+      await expect
+        .element(threadsButton.getByTestId("rail-needs-you-badge"))
+        .toMatchTextContent("2");
 
       // Folded, the header says what the hidden chats are doing.
       await toggle.click();
       await expect.element(toggle).toHaveAttribute("aria-expanded", "false");
       expect(document.querySelector('[data-testid="chats-list-row"]')).toBeNull();
+      await expect
+        .element(page.getByTestId("inbox-chats-folded"))
+        .toMatchTextContent(/^2 need you$/);
+      setSidebarThreadWork(LOCAL_ENVIRONMENT_ID, workingChatId, "working", {
+        hasPendingUserInput: false,
+      });
       await expect
         .element(page.getByTestId("inbox-chats-folded"))
         .toMatchTextContent(/1 needs you.*1 working/);

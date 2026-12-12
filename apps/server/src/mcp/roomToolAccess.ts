@@ -45,6 +45,9 @@ export const SCHEDULED_RUN_TOOL_NAME = "scheduled_run_finish";
 /** Agents' guide to Threadlines itself (guideTools.ts). */
 export const GUIDE_TOOL_NAME = "app_guide";
 
+/** A nonblocking question for the caller's own chat. */
+export const CHOICE_TOOL_NAME = "ask_choice";
+
 /** Asking to change Threadlines settings, on a card the user answers (settingsChangeTools.ts). */
 export const SETTINGS_CHANGE_TOOL_NAME = "settings_change";
 
@@ -62,6 +65,7 @@ export const PROJECT_NOTE_WRITE_TOOL_NAME = "project_note_write";
 export const APP_TOOL_NAMES = [
   "setup_status",
   GUIDE_TOOL_NAME,
+  CHOICE_TOOL_NAME,
   SETTINGS_CHANGE_TOOL_NAME,
   SECRET_REQUEST_TOOL_NAME,
   ALERT_ASSISTANTS_TOOL_NAME,

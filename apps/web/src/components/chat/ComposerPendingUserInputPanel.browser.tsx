@@ -1,6 +1,9 @@
+import "@fontsource-variable/schibsted-grotesk/index.css";
+import "@fontsource-variable/cascadia-mono/index.css";
 import { ApprovalRequestId } from "@threadlines/contracts";
+import { useState } from "react";
 import { page, userEvent } from "vite-plus/test/browser";
-import { afterEach, describe, expect, it, vi } from "vite-plus/test";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vite-plus/test";
 import { render } from "vitest-browser-react";
 import "../../index.css";
 
@@ -8,6 +11,20 @@ import { ComposerPendingUserInputPanel } from "./ComposerPendingUserInputPanel";
 import { ComposerMcpElicitation } from "./ComposerMcpElicitation";
 import type { PendingUserInput } from "../../session-logic";
 import { resetTestPage } from "../../lib/testPage.browser-harness";
+import {
+  buildPendingUserInputResponse,
+  type PendingUserInputDraftAnswer,
+  setPendingUserInputCustomAnswer,
+  togglePendingUserInputOptionSelection,
+} from "../../pendingUserInput";
+
+async function waitForProductionStyles() {
+  await vi.waitFor(() => {
+    expect(
+      getComputedStyle(document.documentElement).getPropertyValue("--background").trim(),
+    ).not.toBe("");
+  });
+}
 
 function makePendingUserInput(): PendingUserInput {
   return {
@@ -129,9 +146,174 @@ describe("ComposerPendingUserInputPanel", () => {
     await page.getByRole("button", { name: "Decline", exact: true }).click();
     expect(onRespond).toHaveBeenCalledWith("request-1", { action: "decline" });
   });
+
+  it("marks each selected tool option and keeps independent picks when the layout changes", async () => {
+    const onRespond = vi.fn();
+    await render(
+      <ComposerMcpElicitation
+        prompt={{
+          mode: "form",
+          serverName: "Reports",
+          message: "Choose a layout and any extras.",
+          fields: [
+            {
+              name: "layout",
+              title: "Layout",
+              type: "string",
+              required: true,
+              defaultValue: "portrait",
+              options: [
+                { label: "Portrait", value: "portrait" },
+                { label: "Landscape", value: "landscape" },
+                { label: "No preference", value: "undefined" },
+              ],
+            },
+            {
+              name: "extras",
+              title: "Extras",
+              type: "array",
+              required: false,
+              options: [
+                { label: "Photos", value: "photos" },
+                { label: "Costs", value: "costs" },
+              ],
+            },
+          ],
+        }}
+        disabled={false}
+        onRespond={onRespond}
+      />,
+    );
+
+    const option = (name: string) => page.getByRole("button", { name, exact: true });
+    const marked = (name: string, selected: boolean) => {
+      const button = option(name).element();
+      expect(button.getAttribute("aria-pressed")).toBe(String(selected));
+      const mark = button.querySelector('[aria-hidden="true"] svg');
+      if (selected) expect(mark).toBeVisible();
+      else expect(mark).toBeNull();
+    };
+    marked("Portrait", true);
+    marked("Photos", false);
+    await option("Portrait").click();
+    marked("Portrait", false);
+    marked("No preference", false);
+    await option("Portrait").click();
+    await option("Photos").click();
+    await option("Costs").click();
+    await option("Landscape").click();
+    marked("Portrait", false);
+    marked("Landscape", true);
+    marked("Photos", true);
+    marked("Costs", true);
+    await option("Costs").click();
+    marked("Costs", false);
+    await option("Submit").click();
+    expect(onRespond).toHaveBeenCalledExactlyOnceWith({
+      action: "accept",
+      content: { layout: "landscape", extras: ["photos"] },
+    });
+  });
+
   afterEach(async () => {
     await resetTestPage();
   });
+
+  it.each([
+    { theme: "dark", width: 360 },
+    { theme: "light", width: 860 },
+  ])(
+    "replaces checked options with a typed answer on a $theme $width px card",
+    async ({ theme, width }) => {
+      const { innerWidth, innerHeight } = window;
+      const root = document.documentElement;
+      const wasDark = root.classList.contains("dark");
+      onTestFinished(() => {
+        root.classList.toggle("dark", wasDark);
+        return page.viewport(innerWidth, innerHeight);
+      });
+      await page.viewport(width, 900);
+      root.classList.toggle("dark", theme === "dark");
+      const extras = {
+        id: "extras",
+        header: "Extras",
+        question: "Which extras should I include? Photos and costs help compare the quotes.",
+        options: ["Photos (Recommended)", "Costs (Recommended)", "Sources"].map((label) => ({
+          label,
+          description: label,
+        })),
+        multiSelect: true,
+      };
+      const prompt = makePendingUserInput();
+      const questions = [...prompt.questions, extras];
+      const submit = vi.fn();
+      function Card() {
+        const [draft, setDraft] = useState<PendingUserInputDraftAnswer>({});
+        const answers = {
+          "question-1": { selectedOptionLabels: ["Single menu button"] },
+          extras: draft,
+        };
+        return (
+          <ComposerPendingUserInputPanel
+            pendingUserInputs={[
+              { ...prompt, questions, isBlocking: false, canLeaveUnanswered: true },
+            ]}
+            respondingRequestIds={[]}
+            answers={answers}
+            questionIndex={1}
+            isAgentRunning
+            onToggleOption={(_, label) =>
+              setDraft((prev) => togglePendingUserInputOptionSelection(extras, prev, label))
+            }
+            onCustomAnswerChange={(_, value) =>
+              setDraft((prev) => setPendingUserInputCustomAnswer(prev, value))
+            }
+            onAdvance={() => submit(buildPendingUserInputResponse(questions, answers))}
+            onPrevious={vi.fn()}
+            onSkip={vi.fn()}
+            onClose={vi.fn()}
+            onReplyInChat={vi.fn()}
+          />
+        );
+      }
+      const { container } = await render(
+        <div className="mx-3.5">
+          <Card />
+        </div>,
+      );
+      await waitForProductionStyles();
+      await document.fonts.ready;
+      const button = (name: string) => page.getByRole("button", { name });
+      const selected = () => Array.from(container.querySelectorAll('button[aria-pressed="true"]'));
+      await expect.element(button("Submit answers")).toBeDisabled();
+      await button("Photos").click();
+      await userEvent.keyboard("2");
+      expect(selected()).toEqual([button("Photos").element(), button("Costs").element()]);
+      for (const option of selected()) expect(option.querySelector("svg")).toBeVisible();
+      const panel = container.querySelector<HTMLElement>("[data-composer-questions-expanded]")!;
+      expect(panel.scrollWidth).toBeLessThanOrEqual(panel.clientWidth);
+      for (const label of ["Extras", "Select one or more"]) {
+        const text = page.getByText(label, { exact: true }).element();
+        expect(text.scrollWidth).toBeLessThanOrEqual(text.clientWidth);
+      }
+      expect(page.getByLabelText("Custom answer").element().clientWidth).toBeGreaterThan(100);
+      await page.screenshot({
+        element: panel,
+        path: `__screenshots__/choice-${theme}-${width}.png`,
+      });
+      expect(container.querySelectorAll("button[aria-pressed]")).toHaveLength(3);
+      await userEvent.keyboard("4");
+      expect(selected()).toEqual([button("Photos").element(), button("Costs").element()]);
+      await page.getByLabelText("Custom answer").fill("No extras");
+      expect(selected()).toEqual([]);
+      expect(submit).not.toHaveBeenCalled();
+      await button("Submit answers").click();
+      expect(submit).toHaveBeenCalledExactlyOnceWith({
+        answers: { "question-1": "Single menu button", extras: "No extras" },
+        unanswered: {},
+      });
+    },
+  );
 
   it("says when the agent keeps working while a question is open", async () => {
     const screen = await render(

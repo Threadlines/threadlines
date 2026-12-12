@@ -49,6 +49,9 @@ const buttonVariants = cva(
           "border-transparent bg-control text-foreground shadow-(--control-shadow) hover:bg-control-hover [:active,[data-pressed]]:not-disabled:bg-control-pressed [:active,[data-pressed]]:not-disabled:shadow-(--control-shadow-pressed)",
         secondary:
           "border-transparent bg-secondary text-secondary-foreground [:active,[data-pressed]]:bg-secondary/80 [:hover,[data-pressed]]:bg-secondary/90",
+        // A persistent form choice must stay distinct from a hovered alternative.
+        choice:
+          "border-transparent bg-control text-foreground hover:bg-control-hover active:bg-control-pressed aria-pressed:border-primary-readable aria-pressed:bg-primary-readable/15 aria-pressed:hover:bg-primary-readable/22 aria-pressed:active:bg-primary-readable/30",
       },
     },
   },

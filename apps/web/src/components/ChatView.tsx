@@ -8695,19 +8695,19 @@ export default function ChatView(props: ChatViewProps) {
     setActivePendingUserInputQuestionIndex,
   ]);
 
-  // Close the card: answers given so far go, every other question is closed.
+  // Close dismisses the whole card, including drafts on previously visited questions.
   const onCloseActivePendingUserInput = useCallback(() => {
     if (!activePendingUserInput) return;
     const response = buildPendingUserInputResponse(
       activePendingUserInput.questions,
-      activePendingDraftAnswers,
+      EMPTY_PENDING_USER_INPUT_ANSWERS,
       "dismissed",
     );
     if (!response) return;
     void onRespondToUserInput(activePendingUserInput.requestId, response.answers, {
       unanswered: response.unanswered,
     });
-  }, [activePendingDraftAnswers, activePendingUserInput, onRespondToUserInput]);
+  }, [activePendingUserInput, onRespondToUserInput]);
 
   const onReplyInChatToActivePendingUserInput = useCallback(() => {
     if (!activePendingUserInput || activeThreadKey === null) return;

@@ -71,6 +71,8 @@ import {
   formatChildThreadCount,
   formatChildThreadsHighlight,
   inboxStatusWord,
+  isWaitingOnUserStatus,
+  NEEDS_USER_STATUS_TONE,
   remoteChildStatusText,
   THREAD_STATUS_DOT_CLASSES,
   WAITING_STATUS_TONE,
@@ -569,10 +571,12 @@ function RowLiveStatus({
   word,
   clockStartedAt,
   namesAgent = false,
+  hasPendingInput = false,
 }: {
   word: string;
   clockStartedAt: string | null;
   namesAgent?: boolean;
+  hasPendingInput?: boolean | undefined;
 }) {
   const showsWord = !(namesAgent && word === "working" && clockStartedAt !== null);
   return (
@@ -584,6 +588,12 @@ function RowLiveStatus({
           <span className="shrink-0">
             <ThreadElapsedLabel startedAt={clockStartedAt} />
           </span>
+        </>
+      ) : null}
+      {hasPendingInput ? (
+        <>
+          <MetaSeparator />
+          <span className={cn("shrink-0", NEEDS_USER_STATUS_TONE)}>input</span>
         </>
       ) : null}
     </>
@@ -631,7 +641,11 @@ export function ThreadStatusText({
       ) : checkBackAt !== null ? (
         <RowCheckBackStatus at={checkBackAt} />
       ) : isLive ? (
-        <RowLiveStatus word={liveWord} clockStartedAt={liveClockStartedAt} />
+        <RowLiveStatus
+          word={liveWord}
+          clockStartedAt={liveClockStartedAt}
+          hasPendingInput={status?.hasPendingInput}
+        />
       ) : (
         (resting ?? (
           <RelativeTimeLabel
@@ -648,7 +662,7 @@ const CHILD_SUMMARY_HIGHLIGHT_TONES: Record<
   NonNullable<ChildThreadsSummary["highlight"]>["kind"],
   string | undefined
 > = {
-  "needs-you": "text-amber-600 dark:text-amber-300/90",
+  "needs-you": NEEDS_USER_STATUS_TONE,
   failed: "text-red-600 dark:text-red-400/90",
   working: undefined,
 };
@@ -1244,6 +1258,7 @@ export const InboxThreadRow = memo(function InboxThreadRow(props: InboxThreadRow
                           word={liveWord}
                           clockStartedAt={liveClockStartedAt}
                           namesAgent={namesRoomAgent}
+                          hasPendingInput={status?.hasPendingInput}
                         />
                       </>
                     ) : (
@@ -1486,8 +1501,7 @@ export const InboxChildRow = memo(function InboxChildRow(props: InboxChildRowPro
   const wrappedCheckBackAt = isDone
     ? (nextCheckBack(thread.checkBacks)?.scheduledFor ?? null)
     : null;
-  const needsYou =
-    shownStatus?.label === "Pending Approval" || shownStatus?.label === "Awaiting Input";
+  const needsYou = isWaitingOnUserStatus(shownStatus);
 
   const handleRowClick = useCallback(
     (event: React.MouseEvent) => {

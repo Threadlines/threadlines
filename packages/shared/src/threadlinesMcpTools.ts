@@ -62,6 +62,7 @@ export const THREADLINES_MCP_TOOL_INVENTORY = {
     "scheduled_run_finish",
     "app_guide",
     "setup_status",
+    "ask_choice",
     "settings_change",
     "secret_request",
     "alert_assistants",

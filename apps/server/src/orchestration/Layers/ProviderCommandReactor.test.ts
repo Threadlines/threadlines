@@ -8609,16 +8609,44 @@ describe("ProviderCommandReactor", () => {
     expect(freshThread?.session ?? null).toBeNull();
   });
 
+  function choiceCard(turnId: TurnId, createdAt: string) {
+    return {
+      id: EventId.make("ask-choice:layout"),
+      kind: "user-input.requested",
+      tone: "info" as const,
+      summary: "User input requested",
+      turnId,
+      createdAt,
+      payload: {
+        requestId: "layout",
+        responseMode: "message",
+        isBlocking: false,
+        canLeaveUnanswered: true,
+        questions: [
+          {
+            id: "choice-1",
+            header: "Layout",
+            question: "Which layout?",
+            multiSelect: false,
+            options: ["Portrait", "Landscape"].map((label) => ({ label, description: label })),
+          },
+        ],
+      },
+    };
+  }
+
   // An update or quit while the agent works on what the user asked for: the
   // agent picks it back up on start, unless the setting is off or the turn
   // waited on the user (startup expires that question before the continue).
   it.each([
     { settingOn: true, waitingOnApproval: false, continued: true },
+    { settingOn: true, waitingOnApproval: false, continued: true, choice: true },
+    { settingOn: false, waitingOnApproval: false, continued: false, choice: true },
     { settingOn: false, waitingOnApproval: false, continued: false },
     { settingOn: true, waitingOnApproval: true, continued: false },
   ])(
-    "continues a turn the user asked for that a restart cut off (setting on: $settingOn, waiting: $waitingOnApproval)",
-    async ({ settingOn, waitingOnApproval, continued }) => {
+    "continues a turn the user asked for that a restart cut off (setting on: $settingOn, waiting: $waitingOnApproval, choice: $choice)",
+    async ({ settingOn, waitingOnApproval, continued, choice }) => {
       const now = new Date().toISOString();
       const threadId = ThreadId.make("thread-cut-by-restart");
       const turnId = asTurnId("turn-cut-by-restart");
@@ -8699,6 +8727,15 @@ describe("ProviderCommandReactor", () => {
               },
               createdAt: now,
             });
+            if (choice) {
+              yield* engine.dispatch({
+                type: "thread.activity.append",
+                commandId: CommandId.make("cmd-choice-cut"),
+                threadId,
+                activity: choiceCard(turnId, now),
+                createdAt: now,
+              });
+            }
             if (waitingOnApproval) {
               yield* engine.dispatch({
                 type: "thread.activity.append",
@@ -8745,6 +8782,14 @@ describe("ProviderCommandReactor", () => {
         await harness.drain();
         expect(harness.sendTurn).not.toHaveBeenCalled();
         expect((await readThread())?.session?.status).toBe("interrupted");
+      }
+      if (choice) {
+        await harness.drain();
+        expect(
+          (await readThread())?.activities
+            .filter((a) => a.kind.startsWith("user-input."))
+            .map((a) => a.kind),
+        ).toEqual(["user-input.requested"]);
       }
       expect((await readThread())?.subagents).toMatchObject([
         { agentThreadId: "cut-helper", turnId, status: "interrupted" },
@@ -13399,8 +13444,10 @@ describe("ProviderCommandReactor", () => {
     );
   });
 
-  it("queues an answer for the room agent that asked while another agent works", async () => {
-    const harness = await createHarness();
+  it.each(["asker", "other"])("queues the answer for the asker (holder: %s)", async (holder) => {
+    const harness = await createHarness({
+      activeTurnSteering: holder === "asker" ? "unsupported" : "supported",
+    });
     const now = "2026-01-01T00:00:00.000Z";
     const threadId = ThreadId.make("thread-1");
     const astraId = ThreadParticipantId.make("7a0b1c2d-3e4f-4a5b-8c6d-7e8f9a0b1c2d");
@@ -13418,12 +13465,17 @@ describe("ProviderCommandReactor", () => {
       },
       createdAt: now,
     });
-    // The thread's own agent is working when Astra's earlier question is answered.
     await dispatch({
       type: "thread.turn.start",
       commandId: CommandId.make("cmd-holder-turn"),
       threadId,
-      message: { messageId: asMessageId("holder-1"), role: "user", text: "work", attachments: [] },
+      ...(holder === "asker" ? { participantId: astraId } : {}),
+      message: {
+        messageId: asMessageId("holder-1"),
+        role: "user",
+        text: "work",
+        attachments: [],
+      },
       interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
       runtimeMode: "full-access",
       createdAt: now,
@@ -13433,6 +13485,7 @@ describe("ProviderCommandReactor", () => {
       return thread?.session?.status === "running" && thread.session.activeTurnId != null;
     });
     const running = (await harness.readModel()).threads.find((entry) => entry.id === threadId);
+    expect(running?.session?.participantId ?? null).toBe(holder === "asker" ? astraId : null);
     await dispatch({
       type: "thread.activity.append",
       commandId: CommandId.make("cmd-astra-question"),
@@ -13472,6 +13525,9 @@ describe("ProviderCommandReactor", () => {
     expect(thread?.queuedFollowUps?.map((entry) => [entry.messageId, entry.participantId])).toEqual(
       [[`question-answer:${requestId}`, astraId]],
     );
+    expect(
+      thread?.activities.find((entry) => entry.kind === "user-input.resolved")?.participantId,
+    ).toBe(astraId);
   });
 
   it("hands off with a seed when an added room agent switches to an incompatible same-driver instance", async () => {
@@ -13737,12 +13793,14 @@ describe("ProviderCommandReactor", () => {
     const answerText =
       "Are both providers signed in?\nBoth are signed in\n\nWhich page should I check?\nClone picker";
 
-    async function prepareQuestion(status: "running" | "ready" | "stopped" = "running") {
-      const harness = await createHarness();
+    async function setQuestionSession(
+      harness: Awaited<ReturnType<typeof createHarness>>,
+      status: "running" | "ready" | "stopped",
+    ) {
       await Effect.runPromise(
         harness.engine.dispatch({
           type: "thread.session.set",
-          commandId: CommandId.make("cmd-async-question-session"),
+          commandId: CommandId.make(`cmd-async-question-session-${status}`),
           threadId: ThreadId.make("thread-1"),
           session: {
             threadId: ThreadId.make("thread-1"),
@@ -13757,6 +13815,14 @@ describe("ProviderCommandReactor", () => {
           createdAt: now,
         }),
       );
+    }
+
+    async function prepareQuestion(
+      status: "running" | "ready" | "stopped" = "running",
+      activeTurnSteering: "supported" | "unsupported" = "supported",
+    ) {
+      const harness = await createHarness({ activeTurnSteering });
+      await setQuestionSession(harness, status);
       await Effect.runPromise(
         harness.engine.dispatch({
           type: "thread.activity.append",
@@ -13778,7 +13844,16 @@ describe("ProviderCommandReactor", () => {
                   question: "Are both providers signed in?",
                   options: [],
                 },
-                { id: "page", header: "Page", question: "Which page should I check?", options: [] },
+                {
+                  id: "page",
+                  header: "Page",
+                  question: "Which page should I check?",
+                  multiSelect: true,
+                  options: [
+                    { label: "Clone picker", description: "Clone picker" },
+                    { label: "Settings, Advanced", description: "Settings, Advanced" },
+                  ],
+                },
               ],
             },
             turnId: asTurnId("turn-1"),
@@ -13794,7 +13869,10 @@ describe("ProviderCommandReactor", () => {
     async function answerQuestion(
       harness: Awaited<ReturnType<typeof createHarness>>,
       commandId = "cmd-answer-async-question",
-      answers: Record<string, string> = { signed_in: "Both are signed in", page: "Clone picker" },
+      answers: Record<string, string | string[]> = {
+        signed_in: "Both are signed in",
+        page: "Clone picker",
+      },
     ) {
       await Effect.runPromise(
         harness.engine.dispatch({
@@ -13848,6 +13926,18 @@ describe("ProviderCommandReactor", () => {
       ]);
       expect(answeredBy(steered)).toEqual(["Answered by Grok Bot"]);
 
+      // Queuing an outside answer as a local follow-up would lose its origin.
+      const unsupported = await prepareQuestion("running", "unsupported");
+      await answerFromOutside(unsupported);
+      expect(unsupported.steerTurn).not.toHaveBeenCalled();
+      const pending = (await unsupported.readModel()).threads[0];
+      expect(pending?.queuedFollowUps ?? []).toEqual([]);
+      expect(pending?.activities.map((entry) => entry.kind)).toContain(
+        "provider.user-input.respond.failed",
+      );
+      expect(pending?.activities.map((entry) => entry.kind)).not.toContain("user-input.resolved");
+      expect(answeredBy(pending)).toEqual([]);
+
       const ready = await prepareQuestion("ready");
       await answerFromOutside(ready);
       await waitFor(() => ready.sendTurn.mock.calls.length === 1);
@@ -13892,6 +13982,82 @@ describe("ProviderCommandReactor", () => {
           },
         }),
       ]);
+    });
+
+    it.each(["unsupported", "turn-finishing"] as const)(
+      "delivers a local answer once when steering is %s and the original turn ends",
+      async (reason) => {
+        const harness = await prepareQuestion(
+          "running",
+          reason === "unsupported" ? "unsupported" : "supported",
+        );
+        if (reason === "turn-finishing") {
+          harness.steerTurn.mockImplementationOnce(() =>
+            Effect.fail(steerRejectedError("codex", "Codex", "turn-finishing")),
+          );
+        }
+        const answers = {
+          signed_in: "Both are signed in",
+          page: ["Clone picker", "Settings, Advanced"],
+        };
+        const text =
+          "Are both providers signed in?\nBoth are signed in\n\nWhich page should I check?\n- Clone picker\n- Settings, Advanced";
+        await answerQuestion(harness, "cmd-queue-answer", answers);
+        await answerQuestion(harness, "cmd-replay-queued-answer", answers);
+
+        expect(harness.steerTurn).toHaveBeenCalledTimes(reason === "unsupported" ? 0 : 1);
+        expect(harness.sendTurn).not.toHaveBeenCalled();
+        const waiting = (await harness.readModel()).threads[0];
+        expect(waiting?.session).toMatchObject({
+          status: "running",
+          activeTurnId: asTurnId("turn-1"),
+        });
+        const messageId = asMessageId(`question-answer:${requestId}`);
+        expect(waiting?.queuedFollowUps).toMatchObject([
+          {
+            messageId,
+            text,
+            sentFrom: { kind: "phone", os: "iOS" },
+          },
+        ]);
+        expect(
+          waiting?.activities.filter((entry) => entry.kind === "user-input.resolved"),
+        ).toHaveLength(1);
+        await setQuestionSession(harness, "ready");
+        await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+        await harness.drain();
+        expect(harness.sendTurn).toHaveBeenCalledTimes(1);
+        expect(harness.sendTurn.mock.calls[0]?.[0]).toMatchObject({
+          messageId,
+          input: text,
+          deviceNote: expect.stringContaining("from their phone (iOS)"),
+        });
+        const sent = (await harness.readModel()).threads[0];
+        expect(sent?.queuedFollowUps ?? []).toEqual([]);
+        expect(sent?.messages.filter((entry) => entry.id === messageId)).toHaveLength(1);
+      },
+    );
+
+    it("keeps the question open after an ambiguous steer failure without resending", async () => {
+      const harness = await prepareQuestion();
+      harness.steerTurn.mockImplementationOnce(() =>
+        Effect.fail(
+          new ProviderAdapterRequestError({
+            provider: "codex",
+            method: "turn/steer",
+            detail: "Connection lost after sending the answer.",
+          }),
+        ),
+      );
+      await answerQuestion(harness);
+      expect(harness.steerTurn).toHaveBeenCalledTimes(1);
+      expect(harness.sendTurn).not.toHaveBeenCalled();
+      const thread = (await harness.readModel()).threads[0];
+      expect(thread?.queuedFollowUps ?? []).toEqual([]);
+      expect(thread?.activities.map((entry) => entry.kind)).toContain(
+        "provider.user-input.respond.failed",
+      );
+      expect(thread?.activities.map((entry) => entry.kind)).not.toContain("user-input.resolved");
     });
 
     for (const status of ["ready", "stopped"] as const) {
@@ -13969,6 +14135,37 @@ describe("ProviderCommandReactor", () => {
         thread?.activities.filter((activity) => activity.kind === "user-input.resolved"),
       ).toHaveLength(1);
     });
+
+    it.each(["thread.turn.interrupt", "thread.session.stop"] as const)(
+      "keeps an earlier choice card open after %s",
+      async (type) => {
+        const harness = await prepareQuestion();
+        const threadId = ThreadId.make("thread-1");
+        await Effect.runPromise(
+          harness.engine.dispatch({
+            type: "thread.activity.append",
+            commandId: CommandId.make("cmd-post-choice-before-stop"),
+            threadId,
+            activity: choiceCard(asTurnId("previous-turn"), now),
+            createdAt: now,
+          }),
+        );
+        await harness.drain();
+        await Effect.runPromise(
+          harness.engine.dispatch({
+            type,
+            commandId: CommandId.make("cmd-stop-after-choice"),
+            threadId,
+            createdAt: now,
+          }),
+        );
+        await harness.drain();
+        const thread = (await harness.readModel()).threads[0];
+        expect(
+          thread?.activities.filter((a) => a.kind === "user-input.resolved").map((a) => a.payload),
+        ).toEqual([expect.objectContaining({ requestId })]);
+      },
+    );
 
     it("closes open and delayed questions after an explicit Stop", async () => {
       const harness = await prepareQuestion();

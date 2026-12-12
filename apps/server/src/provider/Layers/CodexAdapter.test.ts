@@ -3527,7 +3527,7 @@ lifecycleLayer("CodexAdapterLive lifecycle", (it) => {
       }),
   );
 
-  it.effect("projects async question messages once with choices and free-text questions", () =>
+  it.effect("keeps native async choices single-select regardless of the prompt wording", () =>
     Effect.gen(function* () {
       const { adapter, runtime } = yield* startLifecycleRuntime();
       const eventsFiber = yield* Stream.runCollect(Stream.take(adapter.streamEvents, 2)).pipe(
@@ -3542,6 +3542,10 @@ lifecycleLayer("CodexAdapterLive lifecycle", (it) => {
         questions: [
           { title: "Which providers are signed in?", options: ["Both", "Only one"] },
           { title: "Anything else I should know?" },
+          {
+            title: "Exports are ready.\nSelect all that apply. Which formats do you want?",
+            options: ["PDF (Recommended)", "CSV (Recommended)", "  ", "HTML"],
+          },
         ],
       };
       const base = {
@@ -3584,7 +3588,11 @@ lifecycleLayer("CodexAdapterLive lifecycle", (it) => {
           events[0].payload.questions.map((question) =>
             question.options.map((option) => option.label),
           ),
-          [["Both", "Only one"], []],
+          [["Both", "Only one"], [], ["PDF (Recommended)", "CSV (Recommended)", "HTML"]],
+        );
+        assert.deepEqual(
+          events[0].payload.questions.map((question) => question.multiSelect),
+          [false, false, false],
         );
       }
       assert.equal(events[1]?.type, "content.delta");

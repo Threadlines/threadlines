@@ -100,6 +100,11 @@ import {
 } from "@threadlines/shared/childThreads";
 import { MAX_THREAD_ACTIVITIES, MAX_THREAD_MESSAGES } from "@threadlines/shared/threadLimits";
 import {
+  collectOpenPendingRequests,
+  USER_INPUT_ACTIVITY_KINDS,
+} from "@threadlines/shared/pendingRequests";
+import { compareTranscriptOrder } from "@threadlines/shared/transcriptOrder";
+import {
   MAX_THREAD_COMMAND_REQUESTS,
   MAX_THREAD_COMMAND_RUNS,
 } from "@threadlines/shared/commandRuns";
@@ -117,7 +122,11 @@ import {
 import { ProjectionCheckpoint } from "../../persistence/Services/ProjectionCheckpoints.ts";
 import { ProjectionProject } from "../../persistence/Services/ProjectionProjects.ts";
 import { ProjectionState } from "../../persistence/Services/ProjectionState.ts";
-import { ProjectionThreadActivity } from "../../persistence/Services/ProjectionThreadActivities.ts";
+import { ProjectionThreadActivityRepositoryLive } from "../../persistence/Layers/ProjectionThreadActivities.ts";
+import {
+  ProjectionThreadActivity,
+  ProjectionThreadActivityRepository,
+} from "../../persistence/Services/ProjectionThreadActivities.ts";
 import { ProjectionThreadMessage } from "../../persistence/Services/ProjectionThreadMessages.ts";
 import { MAX_THREAD_AGENT_PAGES } from "@threadlines/shared/agentPages";
 import { ProjectionThreadProposedPlan } from "../../persistence/Services/ProjectionThreadProposedPlans.ts";
@@ -725,19 +734,19 @@ function mapThreadMessageRow(
 }
 
 function mapThreadActivityRow(
-  row: Schema.Schema.Type<typeof ProjectionThreadActivityDbRowSchema>,
+  row: Schema.Schema.Type<typeof ProjectionThreadActivityDbRowSchema> | ProjectionThreadActivity,
 ): OrchestrationThreadActivity {
   return {
     id: row.activityId,
-    ...(row.eventSequence !== null ? { eventSequence: row.eventSequence } : {}),
+    ...(row.eventSequence != null ? { eventSequence: row.eventSequence } : {}),
     tone: row.tone,
     kind: row.kind,
     summary: row.summary,
     payload: row.payload,
     turnId: row.turnId,
-    ...(row.sideTurnId !== null ? { sideTurnId: row.sideTurnId } : {}),
-    ...(row.participantId !== null ? { participantId: row.participantId } : {}),
-    ...(row.sequence !== null ? { sequence: row.sequence } : {}),
+    ...(row.sideTurnId != null ? { sideTurnId: row.sideTurnId } : {}),
+    ...(row.participantId != null ? { participantId: row.participantId } : {}),
+    ...(row.sequence != null ? { sequence: row.sequence } : {}),
     createdAt: row.createdAt,
   };
 }
@@ -900,6 +909,7 @@ function toPersistenceSqlOrDecodeError(sqlOperation: string, decodeOperation: st
 
 const makeProjectionSnapshotQuery = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
+  const activityRepository = yield* ProjectionThreadActivityRepository;
   const repositoryIdentityResolver = yield* RepositoryIdentityResolver;
   const repositoryIdentityResolutionConcurrency = 4;
   const resolveRepositoryIdentitiesForProjects = Effect.fn(
@@ -3009,6 +3019,26 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
         }),
       );
 
+  // Questions can outlive the turn that posted them. Restore what the
+  // decider needs for dismissal and room changes, even on idle threads.
+  const withOpenQuestions = Effect.fn("ProjectionSnapshotQuery.withOpenQuestions")(function* (
+    threadRows: ReadonlyArray<typeof ProjectionThreadDbRowSchema.Type>,
+  ) {
+    const questionsByThread = new Map<ThreadId, OrchestrationThreadActivity[]>();
+    for (const { threadId, pendingUserInputCount, deletedAt } of threadRows) {
+      if (!pendingUserInputCount || deletedAt !== null) continue;
+      // Replay the same indexed prompt rows and order as the shell counts.
+      const prompts = yield* activityRepository.listPromptsByThreadId({ threadId });
+      const activities = prompts.map(mapThreadActivityRow).sort(compareTranscriptOrder);
+      const open = collectOpenPendingRequests(activities, USER_INPUT_ACTIVITY_KINDS);
+      questionsByThread.set(
+        threadId,
+        open.map(({ activity }) => activity),
+      );
+    }
+    return { threadRows, questionsByThread };
+  });
+
   const getCommandReadModel: ProjectionSnapshotQueryShape["getCommandReadModel"] = () =>
     sql
       .withTransaction(
@@ -3028,6 +3058,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
                 "ProjectionSnapshotQuery.getCommandReadModel:listThreads:decodeRows",
               ),
             ),
+            Effect.flatMap(withOpenQuestions),
           ),
           listCappedThreadMessageRows(undefined).pipe(
             Effect.mapError(
@@ -3107,7 +3138,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
         Effect.flatMap(
           ([
             projectRows,
-            threadRows,
+            { threadRows, questionsByThread },
             messageRows,
             proposedPlanRows,
             sessionRows,
@@ -3301,7 +3332,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
                   settingsRequests: row.settingsRequests ?? [],
                   ...(row.peerMessages ? { peerMessages: row.peerMessages } : {}),
                   secretRequests: row.secretRequests ?? [],
-                  activities: [],
+                  activities: questionsByThread.get(row.threadId) ?? [],
                   workflowRuns: workflowRunsByThread.get(row.threadId) ?? [],
                   checkpoints: [],
                   session: sessionByThread.get(row.threadId) ?? null,
@@ -4520,4 +4551,4 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
 export const OrchestrationProjectionSnapshotQueryLive = Layer.effect(
   ProjectionSnapshotQuery,
   makeProjectionSnapshotQuery,
-);
+).pipe(Layer.provide(ProjectionThreadActivityRepositoryLive));

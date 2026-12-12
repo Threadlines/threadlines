@@ -66,6 +66,8 @@ export interface ThreadStatusPill {
   colorClass: string;
   dotClass: string;
   pulse: boolean;
+  /** The agent can keep working while this question is open. */
+  hasPendingInput?: boolean;
   /**
    * "Waiting" on the threads its agent started rather than on its own
    * background work: how many still owe it an answer.
@@ -86,6 +88,8 @@ export const THREAD_STATUS_DOT_CLASSES = {
 
 /** The text tone of statuses that start again by themselves (waiting, checking back), like their cyan dot. */
 export const WAITING_STATUS_TONE = "text-cyan-600 dark:text-cyan-300/90";
+
+export const NEEDS_USER_STATUS_TONE = "text-amber-600 dark:text-amber-300/90";
 
 type ThreadStatusInput = Pick<
   SidebarThreadSummary,
@@ -305,14 +309,14 @@ export function isContextMenuPointerDown(input: {
 
 const PENDING_APPROVAL_PILL: ThreadStatusPill = Object.freeze({
   label: "Pending Approval",
-  colorClass: "text-amber-600 dark:text-amber-300/90",
+  colorClass: NEEDS_USER_STATUS_TONE,
   dotClass: THREAD_STATUS_DOT_CLASSES.amber,
   pulse: false,
 });
 
 const AWAITING_INPUT_PILL: ThreadStatusPill = Object.freeze({
   label: "Awaiting Input",
-  colorClass: "text-amber-600 dark:text-amber-300/90",
+  colorClass: NEEDS_USER_STATUS_TONE,
   dotClass: THREAD_STATUS_DOT_CLASSES.amber,
   pulse: false,
 });
@@ -406,8 +410,7 @@ export function resolveThreadStatusPill(input: {
     return ANSWERING_PILL;
   }
 
-  // The work stopped with a question still open: it waits on the user's
-  // answer (or their next message, which closes it) like a blocking one.
+  // Once work stops, the open question takes the status slot.
   if (thread.hasPendingUserInput) {
     return AWAITING_INPUT_PILL;
   }
@@ -497,20 +500,9 @@ export function resolveThreadStatusPill(input: {
   return null;
 }
 
-/**
- * Statuses where the agent has stopped and cannot continue without the user.
- * Narrower than "busy": a working thread needs nothing, and a ready plan is an
- * invitation rather than a block.
- */
-const NEEDS_USER_STATUSES: ReadonlySet<ThreadStatusPill["label"]> = new Set([
-  "Pending Approval",
-  "Awaiting Input",
-  "Failed",
-]);
-
-/** True when the thread is blocked waiting on the user. */
+/** True when the thread's status calls for the user's attention. */
 export function isNeedsUserStatus(status: ThreadStatusPill | null): boolean {
-  return status !== null && NEEDS_USER_STATUSES.has(status.label);
+  return status?.label === "Failed" || isWaitingOnUserStatus(status);
 }
 
 /**
@@ -525,6 +517,7 @@ export function threadHasNewsForUser(
   seenAt: string | null | undefined,
 ): boolean {
   return (
+    thread.hasPendingUserInput ||
     hasUnseenCompletionSince(thread, seenAt) ||
     hasUnseenSessionFailureSince(thread, seenAt) ||
     isWaitingOnUserStatus(
@@ -533,11 +526,7 @@ export function threadHasNewsForUser(
   );
 }
 
-/**
- * The single word a row spends on status. Only states that stop the agent and
- * hand the thread back earn one; in-flight work reads as "working" with its
- * elapsed time, and everything else rests with a timestamp instead.
- */
+/** Short status labels for the inbox. */
 const INBOX_STATUS_WORDS: Partial<Record<ThreadStatusPill["label"], string>> = {
   "Pending Approval": "approval",
   "Awaiting Input": "input",
@@ -557,9 +546,8 @@ export interface ThreadSeenSources {
 }
 
 /**
- * A thread's status the way every list shows it, and when the user last saw
- * it. A finished turn reads as new until it has been seen, on this device or
- * another, so a list that skipped the visit would call every chat unread.
+ * A thread's activity and when the user last saw it. A finished turn reads
+ * as new until it has been seen on this device or another.
  */
 export function resolveSeenThreadStatus(
   thread: ThreadStatusInput & { readonly lastSeenAt?: string | null | undefined },
@@ -575,6 +563,20 @@ export function resolveSeenThreadStatus(
     thread: { ...thread, ...(lastVisitedAt !== undefined ? { lastVisitedAt } : {}) },
   });
   return { lastVisitedAt, status };
+}
+
+/** Flag an open question without replacing the activity, its clock or the room agent. */
+export function resolveInboxThreadStatus(
+  thread: ThreadStatusInput & { readonly lastSeenAt?: string | null | undefined },
+  threadKey: string,
+  sources: ThreadSeenSources,
+) {
+  const seen = resolveSeenThreadStatus(thread, threadKey, sources);
+  if (!thread.hasPendingUserInput || !seen.status || !IN_FLIGHT.has(seen.status.label)) return seen;
+  return {
+    ...seen,
+    status: { ...seen.status, hasPendingInput: true, dotClass: AWAITING_INPUT_PILL.dotClass },
+  };
 }
 
 export function getProjectSortTimestamp(
@@ -1100,7 +1102,11 @@ export function fileInboxThreads(input: {
 }): FiledInboxThread[] {
   const prepared = input.threads.map((thread) => {
     const threadKey = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
-    const { lastVisitedAt, status } = resolveSeenThreadStatus(thread, threadKey, input.seenSources);
+    const { lastVisitedAt, status } = resolveInboxThreadStatus(
+      thread,
+      threadKey,
+      input.seenSources,
+    );
     const seenAt = resolveThreadSeenAt(
       input.seenSources.seenThreadOverlays[threadKey]?.at,
       thread.lastSeenAt,
@@ -1770,7 +1776,7 @@ const NEEDS_YOU_NOW: ReadonlySet<ThreadStatusPill["label"]> = new Set([
 
 /** An approval or a question waits on the user (a failure, seen or not, is not one). */
 export function isWaitingOnUserStatus(status: ThreadStatusPill | null): boolean {
-  return status !== null && NEEDS_YOU_NOW.has(status.label);
+  return status !== null && (status.hasPendingInput === true || NEEDS_YOU_NOW.has(status.label));
 }
 
 /** A child that is waiting on the user's answer: never folded out of sight. */
@@ -1848,7 +1854,7 @@ export function resolveThreadAttention(
   status: ThreadStatusPill | null,
 ): ThreadAttention | null {
   if (status === null) return null;
-  if (NEEDS_YOU_NOW.has(status.label)) return "needs-you";
+  if (isWaitingOnUserStatus(status)) return "needs-you";
   if (status.label === "Failed") return hasUnseenSessionFailure(thread) ? "needs-you" : null;
   return IN_FLIGHT.has(status.label) ? "working" : null;
 }

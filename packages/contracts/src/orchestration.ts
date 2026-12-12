@@ -5564,6 +5564,8 @@ const ThreadActivityAppendCommand = Schema.Struct({
   type: Schema.Literal("thread.activity.append"),
   commandId: CommandId,
   threadId: ThreadId,
+  /** Tool-posted questions must still belong to the running agent when recorded. */
+  requireActiveQuestionTurn: Schema.optional(Schema.Literal(true)),
   activity: OrchestrationThreadActivity,
   createdAt: IsoDateTime,
 });

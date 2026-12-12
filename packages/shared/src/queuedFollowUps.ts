@@ -1,8 +1,17 @@
-import type { OrchestrationQueuedFollowUp } from "@threadlines/contracts";
+import { MessageId, type OrchestrationQueuedFollowUp } from "@threadlines/contracts";
 
 import { isAgentOrigin } from "./roomAgentRequests.ts";
 import { commandRunIdOfOutputMessage } from "./commandRuns.ts";
 import { secretRequestIdOfAnswerMessage } from "./secretRequests.ts";
+
+const QUESTION_ANSWER_MESSAGE_PREFIX = "question-answer:";
+
+/** The message an answer goes to the agent as. Stable, so a replay finds it already sent. */
+export const questionAnswerMessageId = (requestId: string) =>
+  MessageId.make(`${QUESTION_ANSWER_MESSAGE_PREFIX}${requestId}`);
+
+export const isQuestionAnswerMessageId = (messageId: string) =>
+  messageId.startsWith(QUESTION_ANSWER_MESSAGE_PREFIX);
 
 /** The user's own messages that need a decision when an agent leaves. */
 export function queuedUserMessagesFor(
@@ -13,6 +22,7 @@ export function queuedUserMessagesFor(
     (item) =>
       item.participantId === participantId &&
       !isAgentOrigin(item) &&
+      !isQuestionAnswerMessageId(item.messageId) &&
       commandRunIdOfOutputMessage(item.messageId) === null &&
       secretRequestIdOfAnswerMessage(item.messageId) === null &&
       item.scheduledTaskId === undefined &&

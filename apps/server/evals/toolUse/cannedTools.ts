@@ -224,6 +224,10 @@ export function makeCannedRoomHandlers(
       outcome: "no_match",
       answer: "Nothing in the guide matches that.",
     })),
+    ask_choice: answer("ask_choice", () => ({
+      outcome: "asked_user",
+      detail: "The question is open. The user can reply while you work.",
+    })),
     settings_change: answer("settings_change", () => ({
       outcome: "asked_user",
       detail: "A card asks the user to accept the change.",

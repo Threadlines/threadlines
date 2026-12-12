@@ -13465,7 +13465,7 @@ describe("ClaudeAdapterLive", () => {
     );
   });
 
-  it.effect("routes AskUserQuestion through user-input flow even in full-access mode", () => {
+  it.effect("returns mixed AskUserQuestion choices as SDK strings even in full-access mode", () => {
     const harness = makeHarness();
     return Effect.gen(function* () {
       const adapter = yield* ClaudeAdapter;
@@ -13498,6 +13498,25 @@ describe("ClaudeAdapterLive", () => {
             ],
             multiSelect: false,
           },
+          {
+            question: "Which signals?",
+            header: "Signals",
+            options: [
+              { label: "Logs (Recommended)", description: "View recent entries" },
+              { label: "Metrics", description: "Track usage" },
+              { label: "Traces", description: "Inspect spans" },
+            ],
+            multiSelect: true,
+          },
+          {
+            question: "Which checks?",
+            header: "Checks",
+            options: [
+              { label: "Unit", description: "Unit tests" },
+              { label: "Smoke", description: "Smoke tests" },
+            ],
+            multiSelect: true,
+          },
         ],
       };
 
@@ -13516,18 +13535,41 @@ describe("ClaudeAdapterLive", () => {
       }
       const requestId = requestedEvent.value.requestId;
 
-      yield* adapter.respondToUserInput(session.threadId, ApprovalRequestId.make(requestId!), {
+      assert.deepEqual(
+        requestedEvent.value.payload.questions.map((q) => q.multiSelect),
+        [false, true, true],
+      );
+      const answers = {
         "Deploy to which env?": "Staging",
-      });
+        "Which signals?": ["Metrics", "Logs (Recommended)"],
+        "Which checks?": "Keep today's checks, please.",
+      };
+      yield* adapter.respondToUserInput(
+        session.threadId,
+        ApprovalRequestId.make(requestId!),
+        answers,
+      );
 
-      // Drain the resolved event.
-      yield* Stream.runHead(adapter.streamEvents);
+      // Threadlines keeps the individual picks even though the SDK needs one string.
+      const resolved = yield* Stream.runHead(adapter.streamEvents);
+      if (resolved._tag !== "Some" || resolved.value.type !== "user-input.resolved") {
+        assert.fail("Expected user-input.resolved event");
+        return;
+      }
+      assert.deepEqual(resolved.value.payload.answers["Which signals?"], [
+        "Metrics",
+        "Logs (Recommended)",
+      ]);
 
       const permissionResult = yield* Effect.promise(() => permissionPromise);
       assert.equal((permissionResult as PermissionResult).behavior, "allow");
       const updatedInput = (permissionResult as { updatedInput: Record<string, unknown> })
         .updatedInput;
-      assert.deepEqual(updatedInput.answers, { "Deploy to which env?": "Staging" });
+      assert.deepEqual(updatedInput.answers, {
+        "Deploy to which env?": "Staging",
+        "Which signals?": "Metrics, Logs (Recommended)",
+        "Which checks?": "Keep today's checks, please.",
+      });
     }).pipe(
       Effect.provideService(Random.Random, makeDeterministicRandomService()),
       Effect.provide(harness.layer),
@@ -14613,6 +14655,7 @@ describe("ClaudeAdapterLive MCP elicitation", () => {
         name: { type: "string", title: "Name", minLength: 2 },
         teamSize: { type: "integer", title: "Team size", minimum: 1, maximum: 50 },
         tier: { type: "string", title: "Tier", enum: ["free", "pro"], enumNames: ["Free", "Pro"] },
+        extras: { type: "array", title: "Extras", items: { enum: ["photos", "costs"] } },
       },
       required: ["name"],
     },
@@ -14682,6 +14725,16 @@ describe("ClaudeAdapterLive MCP elicitation", () => {
               { value: "pro", label: "Pro" },
             ],
           },
+          {
+            name: "extras",
+            title: "Extras",
+            type: "array",
+            required: false,
+            options: [
+              { value: "photos", label: "photos" },
+              { value: "costs", label: "costs" },
+            ],
+          },
         ],
       });
 
@@ -14693,11 +14746,11 @@ describe("ClaudeAdapterLive MCP elicitation", () => {
       assert.include(rejected.message, "Name");
       yield* adapter.respondToUserInput(THREAD_ID, requestId, {
         action: "accept",
-        content: { name: "Will", tier: "pro" },
+        content: { name: "Will", tier: "pro", extras: ["photos", "costs"] },
       });
       assert.deepEqual(yield* Effect.promise(() => answered), {
         action: "accept",
-        content: { name: "Will", tier: "pro" },
+        content: { name: "Will", tier: "pro", extras: ["photos", "costs"] },
       });
       yield* nextEvent("user-input.resolved");
     }).pipe(

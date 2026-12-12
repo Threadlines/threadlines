@@ -17,6 +17,7 @@ import { Tool } from "effect/ai";
 import { expect, it } from "vite-plus/test";
 
 import { AlertAssistantsToolkit } from "../mcp/alertAssistantsTools.ts";
+import { ChoiceToolkit } from "../mcp/choiceTools.ts";
 import { ProjectNoteToolkit } from "../mcp/projectNoteTools.ts";
 import { BrowserScreenshotToolkit, BrowserStandardToolkit } from "../mcp/browserTools.ts";
 import { AskUserToRunTool } from "../mcp/commandTools.ts";
@@ -59,6 +60,7 @@ const threadTools: ReadonlyArray<Tool.Any> = [
     ThreadToolkit,
     ScheduleToolkit,
     GuideToolkit,
+    ChoiceToolkit,
     SettingsChangeToolkit,
     SecretRequestToolkit,
     AlertAssistantsToolkit,

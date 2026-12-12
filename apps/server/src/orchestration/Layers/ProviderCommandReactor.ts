@@ -165,6 +165,7 @@ import { isContinueTrigger, latestTurnStartFor } from "../continueTurns.ts";
 import { pauseActiveThreadGoalForStop } from "../threadGoalLifecycle.ts";
 import { canReplaceThreadTitle } from "../threadTitle.ts";
 import {
+  choiceActivityId,
   formatUserInputReply,
   composeUserInputAnswers,
   questionAnswerMessageId,
@@ -1497,6 +1498,7 @@ const make = Effect.gen(function* () {
   const expireOpenPendingRequests = Effect.fnUntraced(function* (input: {
     readonly threadId: ThreadId;
     readonly activities: ReadonlyArray<{
+      readonly id: EventId;
       readonly kind: string;
       readonly payload?: unknown;
       readonly turnId: TurnId | null;
@@ -1513,6 +1515,8 @@ const make = Effect.gen(function* () {
       })),
       ...collectOpenPendingRequests(input.activities, USER_INPUT_ACTIVITY_KINDS)
         .filter((open) => {
+          // Choice cards belong to the asking agent and outlive provider turns.
+          if (open.activity.id === choiceActivityId(open.requestId)) return false;
           const question = readRequestedUserInput(open.activity.payload);
           return (
             input.includeMessageQuestions ||
@@ -1557,6 +1561,7 @@ const make = Effect.gen(function* () {
   const expireOpenPendingRequestsForInterruptedTurn = Effect.fnUntraced(function* (input: {
     readonly threadId: ThreadId;
     readonly activities: ReadonlyArray<{
+      readonly id: EventId;
       readonly kind: string;
       readonly payload?: unknown;
       readonly turnId: TurnId | null;
@@ -5672,6 +5677,12 @@ const make = Effect.gen(function* () {
     yield* prepareAndSend;
   });
 
+  /** Use the provider actually holding the turn, which can be a room agent. */
+  const supportsSteering = (thread: OrchestrationThread) =>
+    providerService
+      .getCapabilities(thread.session?.providerInstanceId ?? thread.modelSelection.instanceId)
+      .pipe(Effect.map((capabilities) => capabilities.activeTurnSteering === "supported"));
+
   const processFollowUpSubmitted = Effect.fn("processFollowUpSubmitted")(function* (
     event: Extract<ProviderIntentEvent, { type: "thread.follow-up-submitted" }>,
   ) {
@@ -5710,13 +5721,10 @@ const make = Effect.gen(function* () {
     if (session?.status !== "running" || session.activeTurnId !== event.payload.turnId) {
       return yield* requeue;
     }
-    const steeringSupported = yield* providerService
-      .getCapabilities(session.providerInstanceId ?? thread.modelSelection.instanceId)
-      .pipe(
-        Effect.map((capabilities) => capabilities.activeTurnSteering === "supported"),
-        // The steer itself reports an unknown instance; let it.
-        Effect.catch(() => Effect.succeed(true)),
-      );
+    // The steer itself reports an unknown instance; let it.
+    const steeringSupported = yield* supportsSteering(thread).pipe(
+      Effect.orElseSucceed(() => true),
+    );
     if (!steeringSupported) {
       return yield* requeue;
     }
@@ -7057,6 +7065,8 @@ const make = Effect.gen(function* () {
       }
       const answers = composed.answers;
       if (Option.isSome(requested) && requested.value.responseMode === "message") {
+        // The agent that asked owns the reply even if another now holds the slot.
+        const answeringAgentId = openQuestion?.activity.participantId ?? null;
         // Closed without a word: the agent asked and moved on, so it waits on
         // nothing. The question just closes.
         const closedOnly =
@@ -7076,9 +7086,7 @@ const make = Effect.gen(function* () {
               summary: "Questions closed",
               payload: { requestId: event.payload.requestId, answers },
               turnId: openQuestion?.activity.turnId ?? null,
-              ...(openQuestion?.activity.participantId != null
-                ? { participantId: openQuestion.activity.participantId }
-                : {}),
+              ...(answeringAgentId !== null ? { participantId: answeringAgentId } : {}),
               createdAt: event.payload.createdAt,
             },
             createdAt: event.payload.createdAt,
@@ -7100,22 +7108,24 @@ const make = Effect.gen(function* () {
         if (!input) return yield* fail("Answer each question before submitting.");
 
         // A stable message id lets a replay finish projection without sending
-        // the same answer twice after it has already reached the transcript.
+        // the same answer twice after it has reached the transcript or queue.
         const messageId = questionAnswerMessageId(event.payload.requestId);
         yield* Effect.gen(function* () {
-          if (!thread.messages.some((message) => message.id === messageId)) {
-            const activeTurnId = thread.session?.activeTurnId;
-            let steered = false;
-            // The agent that asked: in a room, another may hold the thread by
-            // now, and an answer steered into its turn would reach the wrong one.
+          if (
+            !thread.messages.some((message) => message.id === messageId) &&
+            !thread.queuedFollowUps?.some((queued) => queued.messageId === messageId)
+          ) {
+            const activeTurnId =
+              thread.session?.status === "running" ? thread.session.activeTurnId : null;
+            let delivery: "start" | "steered" | "queue" = "start";
             const holderId = sessionSlotParticipantId(thread.session);
-            const answeringAgentId =
-              openQuestion !== undefined ? (openQuestion.activity.participantId ?? null) : holderId;
-            const otherAgentWorking =
-              answeringAgentId !== holderId &&
-              thread.session?.status === "running" &&
-              activeTurnId != null;
-            if (thread.session?.status === "running" && activeTurnId && !otherAgentWorking) {
+            if (
+              activeTurnId &&
+              (answeringAgentId !== holderId ||
+                !(yield* supportsSteering(thread).pipe(Effect.orElseSucceed(() => true))))
+            ) {
+              delivery = "queue";
+            } else if (activeTurnId) {
               const deviceNote = messageSentFromNote({
                 sentFrom: event.payload.sentFrom,
                 previous: previousMessageSentFrom(thread.messages, null, answeringAgentId, {
@@ -7125,7 +7135,7 @@ const make = Effect.gen(function* () {
                 steer: true,
               });
               const answerClientDevice = providerTurnClientFromSentFrom(event.payload.sentFrom);
-              steered = yield* providerService
+              delivery = yield* providerService
                 .steerTurn({
                   threadId: participantSessionKey(thread.id, answeringAgentId),
                   expectedTurnId: activeTurnId,
@@ -7138,14 +7148,17 @@ const make = Effect.gen(function* () {
                   ...(answerClientDevice !== undefined ? { clientDevice: answerClientDevice } : {}),
                 })
                 .pipe(
-                  Effect.as(true),
-                  Effect.catchCause((cause) =>
-                    steerRejectionIn(cause) === "no-active-turn"
-                      ? Effect.succeed(false)
-                      : Effect.failCause(cause),
-                  ),
+                  Effect.as("steered" as const),
+                  Effect.catchCause((cause) => {
+                    // Only an explicit rejection proves the answer wasn't delivered.
+                    const rejection = steerRejectionIn(cause);
+                    if (rejection === undefined) return Effect.failCause(cause);
+                    return Effect.succeed(
+                      rejection === "turn-finishing" ? ("queue" as const) : ("start" as const),
+                    );
+                  }),
                 );
-              if (steered) {
+              if (delivery === "steered") {
                 yield* orchestrationEngine.dispatch({
                   type: "thread.follow-up.accept",
                   commandId: CommandId.make(`question-answer-accepted:${event.payload.requestId}`),
@@ -7166,8 +7179,8 @@ const make = Effect.gen(function* () {
                     : {}),
                   createdAt: event.payload.createdAt,
                 });
-              } else {
-                // Codex may finish between displaying the question and receiving
+              } else if (delivery === "start") {
+                // The provider may finish between displaying the question and receiving
                 // its answer. Only release the exact turn it rejected.
                 const latestThread = yield* resolveThread(thread.id);
                 const latestSession = latestThread?.session;
@@ -7194,9 +7207,14 @@ const make = Effect.gen(function* () {
                 }
               }
             }
-            if (!steered && otherAgentWorking && activeTurnId) {
-              // Another agent is working: the answer waits in the queue for
-              // the one that asked, as any message for it would.
+            if (delivery === "queue" && activeTurnId) {
+              // The local queue would drop an outside answer's origin and limits.
+              if (fromOutside !== undefined) {
+                return yield* fail(
+                  "This turn can't take an outside answer. Try again after it ends.",
+                );
+              }
+              // Keep the turn running. Only the agent that asked gets the follow-up.
               yield* orchestrationEngine.dispatch({
                 type: "thread.follow-up.submit",
                 commandId: CommandId.make(`question-answer-queued:${event.payload.requestId}`),
@@ -7210,7 +7228,7 @@ const make = Effect.gen(function* () {
                   : {}),
                 createdAt: event.payload.createdAt,
               });
-            } else if (!steered) {
+            } else if (delivery === "start") {
               // Persist the answer through the normal turn path. If starting
               // the provider fails, the transcript keeps the reply for Retry.
               // An outside agent's answer is its turn, with its ceiling
@@ -7251,6 +7269,7 @@ const make = Effect.gen(function* () {
               summary: "User input submitted",
               payload: { requestId: event.payload.requestId, answers },
               turnId: openQuestion?.activity.turnId ?? null,
+              ...(answeringAgentId !== null ? { participantId: answeringAgentId } : {}),
               createdAt: event.payload.createdAt,
             },
             createdAt: event.payload.createdAt,
@@ -7917,12 +7936,9 @@ const make = Effect.gen(function* () {
     if (yield* isReportDeliveryCancelled(thread, queued.fromThread)) {
       return;
     }
-    const steeringSupported = yield* providerService
-      .getCapabilities(session.providerInstanceId ?? thread.modelSelection.instanceId)
-      .pipe(
-        Effect.map((capabilities) => capabilities.activeTurnSteering === "supported"),
-        Effect.orElseSucceed(() => false),
-      );
+    const steeringSupported = yield* supportsSteering(thread).pipe(
+      Effect.orElseSucceed(() => false),
+    );
     if (!steeringSupported) {
       return;
     }
@@ -9921,7 +9937,7 @@ const make = Effect.gen(function* () {
         if (reportPutBack) {
           continue;
         }
-        // Read now: startup expires the questions the previous process left.
+        // A choice card lets independent work continue, including after restart.
         const activities = (yield* resolveThread(thread.id))?.activities ?? [];
         turnsCutByRestart.push({
           threadId: thread.id,
@@ -9929,7 +9945,9 @@ const make = Effect.gen(function* () {
           participantId: sessionSlotParticipantId(session),
           waitingOnUser:
             collectOpenPendingRequests(activities, APPROVAL_ACTIVITY_KINDS).length > 0 ||
-            collectOpenPendingRequests(activities, USER_INPUT_ACTIVITY_KINDS).length > 0,
+            collectOpenPendingRequests(activities, USER_INPUT_ACTIVITY_KINDS).some(
+              ({ activity, requestId }) => activity.id !== choiceActivityId(requestId),
+            ),
         });
       }
       // Managed goal loops run inside this server process, so an active managed

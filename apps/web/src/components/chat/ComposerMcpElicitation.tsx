@@ -7,6 +7,7 @@ import { useId, useState } from "react";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import { ensureLocalApi } from "../../localApi";
+import { ComposerChoiceIndicator } from "./ComposerChoiceIndicator";
 
 /** Tool forms use the normal pending-input lifecycle, including reconnect and cancellation. */
 export function ComposerMcpElicitation({
@@ -42,7 +43,7 @@ export function ComposerMcpElicitation({
   };
   const url = prompt.mode === "url" ? mcpElicitationUrl(prompt.url) : null;
   return (
-    <div className="max-h-[50dvh] overflow-y-auto px-4 py-3 text-sm sm:px-5">
+    <div className="max-h-[60dvh] overflow-y-auto overscroll-contain px-4 py-3 text-sm sm:max-h-[50dvh] sm:px-5">
       <p className="text-xs font-medium text-muted-foreground">{prompt.serverName}</p>
       <p className="mt-1 whitespace-pre-wrap">{prompt.message}</p>
       {prompt.mode === "url" ? (
@@ -100,13 +101,14 @@ export function ComposerMcpElicitation({
                       const selected =
                         field.type === "array"
                           ? Array.isArray(value) && value.includes(option.value)
-                          : String(value) === option.value;
+                          : value !== undefined && String(value) === option.value;
                       return (
                         <Button
                           key={option.value}
                           type="button"
                           size="sm"
-                          variant={selected ? "secondary" : "ghost"}
+                          variant="choice"
+                          className="h-auto min-h-8 max-w-full py-1 text-left whitespace-normal sm:h-auto sm:min-h-7 pointer-coarse:min-h-10"
                           aria-pressed={selected}
                           disabled={disabled}
                           onClick={() => {
@@ -129,7 +131,11 @@ export function ComposerMcpElicitation({
                               );
                           }}
                         >
-                          {option.label}
+                          <ComposerChoiceIndicator
+                            multiple={field.type === "array"}
+                            selected={selected}
+                          />
+                          <span className="min-w-0 wrap-anywhere">{option.label}</span>
                         </Button>
                       );
                     })}

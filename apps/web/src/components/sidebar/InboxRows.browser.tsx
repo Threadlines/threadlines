@@ -47,6 +47,7 @@ import {
 } from "../../environments/links/computerLinks";
 import {
   resolveRemoteFamilyChildren,
+  resolveInboxThreadStatus,
   resolveThreadStatusPill,
   summarizeChildThreads,
 } from "../Sidebar.logic";
@@ -123,7 +124,12 @@ function renderRow(
         <ul>
           <InboxThreadRow
             thread={thread}
-            status={resolveThreadStatusPill({ thread })}
+            status={
+              resolveInboxThreadStatus(thread, thread.id, {
+                seenThreadOverlays: {},
+                threadSeedVisitedAtById: {},
+              }).status
+            }
             projectLabel={null}
             isActive={false}
             jumpLabel={null}
@@ -1101,6 +1107,34 @@ describe("InboxThreadRow background wait", () => {
   });
   const rowMetaText = () =>
     document.querySelector(`[data-testid="thread-meta-${THREAD_ID}"]`)?.textContent ?? "";
+
+  it("keeps the working timer beside input for an open non-blocking question", async () => {
+    const startedAt = new Date(Date.now() - 87_000).toISOString();
+    renderRow(null, [], {
+      ...THREAD,
+      latestTurn: {
+        turnId: TurnId.make("turn-1"),
+        state: "running",
+        requestedAt: startedAt,
+        startedAt,
+        completedAt: null,
+        assistantMessageId: null,
+      },
+      hasPendingUserInput: true,
+      hasBlockingUserInput: false,
+      session: {
+        provider: ProviderDriverKind.make("codex"),
+        status: "running",
+        orchestrationStatus: "running",
+        createdAt: THREAD.createdAt,
+        updatedAt: THREAD.createdAt,
+      },
+    });
+    await expect
+      .element(page.getByTestId(`thread-meta-${THREAD_ID}`))
+      .toMatchTextContent(/^working.*1m.*input$/);
+    await expect.element(page.getByLabelText("Working")).toBeVisible();
+  });
 
   it("says working for a message to an agent already up, without the previous turn's clock", async () => {
     renderRow(null, [], startingThread(false));
