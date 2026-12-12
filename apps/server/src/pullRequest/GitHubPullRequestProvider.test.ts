@@ -619,6 +619,103 @@ describe("GitHubPullRequestProvider.listChangeRequests", () => {
     labels: [],
   });
 
+  it.effect(
+    "distinguishes queue failures and missing required checks from ordinary lag on a strict base",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse("2026-08-31T10:10:00Z"));
+        const cases = [
+          { gate: "BEHIND", checks: ["CI"] },
+          { gate: "BLOCKED", checks: ["Other"] },
+          { gate: "BEHIND", checks: ["Other"], running: true },
+          { gate: "BEHIND", checks: ["CI"], failed: true },
+          { gate: "BLOCKED", checks: ["CI"], queued: true },
+          { gate: "BEHIND", checks: ["CI"], disabled: true },
+          { gate: "UNKNOWN", checks: [] },
+          { gate: "BLOCKED", checks: ["Other"], failing: true },
+        ];
+        mockExecute.mockImplementation((input) => {
+          if (input.args[0] === "pr") {
+            return Effect.succeed(
+              processOutput(
+                JSON.stringify(
+                  cases.map((item, i) => ({
+                    ...listRow({ number: i + 1, author: { login: "octocat" } }),
+                    baseRefName: item.disabled ? "release" : "main",
+                    headRefOid: "aaa111",
+                    id: String(i),
+                    mergeStateStatus: item.gate,
+                    statusCheckRollup: item.checks.map((name) => ({
+                      name,
+                      status: item.running ? "IN_PROGRESS" : "COMPLETED",
+                      conclusion: item.running ? null : item.failing ? "FAILURE" : "SUCCESS",
+                    })),
+                  })),
+                ),
+              ),
+            );
+          }
+          const query = String(input.stdin);
+          if (query.includes("branchProtectionRule")) {
+            return Effect.succeed(
+              processOutput(
+                JSON.stringify({
+                  data: {
+                    repository: {
+                      ref: {
+                        branchProtectionRule: {
+                          requiresStrictStatusChecks: true,
+                          requiredStatusChecks: [{ context: "CI", app: null }],
+                        },
+                      },
+                    },
+                  },
+                }),
+              ),
+            );
+          }
+          assert.ok(query.includes("isMergeQueueEnabled"));
+          assert.ok(query.includes("RemovedFromMergeQueueEvent"));
+          return Effect.succeed(
+            processOutput(
+              JSON.stringify({
+                data: {
+                  nodes: cases.map((item, i) => ({
+                    id: String(i),
+                    isMergeQueueEnabled: !item.disabled,
+                    isInMergeQueue: !!item.queued,
+                    autoMergeRequest: item.failed || item.queued ? null : {},
+                    timelineItems: { nodes: item.failed ? [{ reason: "failed_checks" }] : [] },
+                  })),
+                },
+              }),
+            ),
+          );
+        });
+        const provider = yield* GitHubPullRequestProvider.make();
+        const rows = yield* provider.listChangeRequests({
+          ...repository,
+          state: "open",
+          limit: 30,
+        });
+        assert.deepStrictEqual(
+          rows.map((row) => row.mergeQueueStatus),
+          [
+            "enabled",
+            "missing-checks",
+            "enabled",
+            "failed",
+            "queued",
+            "disabled",
+            "missing-checks",
+            "enabled",
+          ],
+        );
+        assert.strictEqual(rows[1]?.checksState, "pending");
+        assert.ok(rows.every((row) => !row.needsBranchUpdate));
+      }).pipe(Effect.provide(layer)),
+  );
+
   it.effect("keeps queued rows armed and clears rows removed from the queue", () =>
     Effect.gen(function* () {
       let queued = true;
@@ -739,6 +836,53 @@ describe("GitHubPullRequestProvider.listChangeRequests", () => {
 });
 
 describe("GitHubPullRequestProvider.listAuthoredChangeRequests", () => {
+  it.effect(
+    "checks missing CI for outside repositories in one batch and skips workspace duplicates",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse("2026-08-31T10:10:00Z"));
+        const nodes = ["octocat/workspace", "octocat/external"].map((nameWithOwner, number) => ({
+          id: nameWithOwner,
+          repository: { nameWithOwner },
+          number: number + 1,
+          title: "Test",
+          url: "https://github.com/" + nameWithOwner + "/pull/" + (number + 1),
+          headRefName: "fix",
+          baseRefName: "main",
+          state: "OPEN",
+          isMergeQueueEnabled: true,
+          mergeStateStatus: "BLOCKED",
+          createdAt: "2026-08-30T00:00:00Z",
+          updatedAt: "2026-08-31T10:00:00Z",
+        }));
+        const outside = {
+          id: "octocat/external",
+          baseRef: { refUpdateRule: { requiredStatusCheckContexts: ["CI"] } },
+          commits: { nodes: [{ commit: { statusCheckRollup: null } }] },
+        };
+        mockExecute.mockImplementation((input) => {
+          const body = JSON.parse(input.stdin ?? "{}");
+          if (body.query.includes("search(query:")) {
+            return Effect.succeed(processOutput(JSON.stringify({ data: { search: { nodes } } })));
+          }
+          assert.deepStrictEqual(body.variables.ids, ["octocat/external"]);
+          return Effect.succeed(processOutput(JSON.stringify({ data: { nodes: [outside] } })));
+        });
+        const provider = yield* GitHubPullRequestProvider.make();
+        const rows = yield* provider.listAuthoredChangeRequests!({
+          cwd: repository.cwd,
+          viewer: "octocat",
+          state: "open",
+          limit: 30,
+          includeRepository: (name) => name !== "octocat/workspace",
+        });
+        assert.deepStrictEqual(
+          rows.map((row) => row.mergeQueueStatus),
+          ["enabled", "missing-checks"],
+        );
+      }).pipe(Effect.provide(layer)),
+  );
+
   it.effect("searches the whole host for the viewer's own work, on stdin", () =>
     Effect.gen(function* () {
       mockExecute.mockReturnValue(

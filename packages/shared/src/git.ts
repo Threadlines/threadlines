@@ -1463,6 +1463,9 @@ function toLocalStatusPart(status: VcsStatusResult): VcsStatusLocalResult {
     // Dropping this on a remote update would flip a deleted checkout back to a
     // plain "not a repo", collapsing the recovery UI moments after it appeared.
     ...(status.pathMissing === undefined ? {} : { pathMissing: status.pathMissing }),
+    ...(status.storedWorktreeThreadId === undefined
+      ? {}
+      : { storedWorktreeThreadId: status.storedWorktreeThreadId }),
     ...(status.repositoryRoot === undefined ? {} : { repositoryRoot: status.repositoryRoot }),
     ...(status.repositoryRootRelation === undefined
       ? {}

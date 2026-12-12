@@ -4807,6 +4807,36 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
     }).pipe(Effect.provide(NodeHttpServer.layerTest)),
   );
 
+  it.effect("reads only messages from an archived thread and refuses a stale archive result", () =>
+    Effect.gen(function* () {
+      const thread = makeDefaultOrchestrationReadModel().threads[0]!;
+      const archivedAt = "2026-01-01T00:00:00.000Z";
+      yield* buildAppUnderTest({
+        layers: {
+          projectionSnapshotQuery: {
+            getThreadDetailById: (id, options) =>
+              Effect.succeed(
+                Option.some({
+                  ...thread,
+                  archivedAt: id === thread.id && options?.includeArchived ? archivedAt : null,
+                }),
+              ),
+          },
+        },
+      });
+      const url = yield* getWsServerUrl("/ws");
+      const read = (threadId: ThreadId) =>
+        Effect.scoped(
+          withWsRpcClient(url, (client) =>
+            client[ORCHESTRATION_WS_METHODS.readArchivedThread]({ threadId }),
+          ),
+        );
+      assert.deepStrictEqual(yield* read(thread.id), { messages: thread.messages });
+      const stale = yield* read(ThreadId.make("already-active")).pipe(Effect.result);
+      assert.equal(stale._tag, "Failure");
+    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  );
+
   it.effect("sends repeated payload values once, only to clients that restore them", () =>
     Effect.gen(function* () {
       const screenshot = "iVBORw0KGgo".padEnd(4096, "A");
@@ -5865,6 +5895,130 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
           ["thread.follow-up.submit", undefined],
         ],
       );
+    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  );
+
+  it.effect("captures one checkout diff for a user review with multiple reviewers", () =>
+    Effect.gen(function* () {
+      const createdAt = "2026-01-01T00:00:00.000Z";
+      const snapshotModel = { instanceId: ProviderInstanceId.make("cursor"), model: "composer" };
+      const thread = {
+        ...makeDefaultOrchestrationReadModel().threads[0]!,
+        effectiveCwd: "/room/checkout",
+        participants: [
+          { ...bootstrapAgent, modelSelection: snapshotModel, joinedAt: createdAt, leftAt: null },
+        ],
+      };
+      const codex = {
+        instanceId: ProviderInstanceId.make("codex"),
+        driver: ProviderDriverKind.make("codex"),
+        enabled: true,
+        installed: true,
+        version: "1.0.0",
+        status: "ready" as const,
+        auth: { status: "authenticated" as const },
+        checkedAt: "2026-04-11T00:00:00.000Z",
+        models: [],
+        slashCommands: [],
+        skills: [],
+      } as const;
+      const cursor = {
+        ...codex,
+        instanceId: snapshotModel.instanceId,
+        driver: ProviderDriverKind.make("cursor"),
+      };
+      let supportsSnapshot = false;
+      let probePending = false;
+      const commands: Array<OrchestrationCommand> = [];
+      const captures: string[] = [];
+      const diff = "diff --git a/retry.ts b/retry.ts\n+const backoff = 2;";
+      yield* buildAppUnderTest({
+        layers: {
+          projectionSnapshotQuery: {
+            getThreadDetailById: () => Effect.succeed(Option.some(thread)),
+            getProjectShellById: () => Effect.succeed(Option.none()),
+          },
+          providerRegistry: {
+            getProviders: Effect.sync(() => [
+              probePending
+                ? {
+                    ...codex,
+                    installed: false,
+                    status: "warning" as const,
+                    statusReason: "provider_probe_pending" as const,
+                    auth: { status: "unknown" as const },
+                  }
+                : codex,
+              supportsSnapshot ? { ...cursor, roomReviewAccess: "snapshot" as const } : cursor,
+            ]),
+          },
+          gitVcsDriver: {
+            execute: () =>
+              Effect.succeed({
+                exitCode: ChildProcessSpawner.ExitCode(0),
+                stdout: "a".repeat(40) + "\n",
+                stderr: "",
+                stdoutTruncated: false,
+                stderrTruncated: false,
+              }),
+            workingTreeDiff: ({ cwd }) =>
+              Effect.sync(() => {
+                captures.push(cwd);
+                return { diff };
+              }),
+          },
+          orchestrationEngine: {
+            dispatch: (command) =>
+              Effect.sync(() => {
+                commands.push(command);
+                return { sequence: commands.length };
+              }),
+            readEvents: () => Stream.empty,
+          },
+        },
+      });
+      const wsUrl = yield* getWsServerUrl("/ws");
+      const commandId = CommandId.make("cmd-review");
+      const start = Effect.scoped(
+        withWsRpcClient(wsUrl, (client) =>
+          client[ORCHESTRATION_WS_METHODS.dispatchCommand]({
+            type: "thread.review.start",
+            commandId,
+            threadId: thread.id,
+            createdAt,
+            request: "Review the retry logic.",
+            reviewers: [
+              {
+                participantId: null,
+                modelSelection: defaultModelSelection,
+                messageId: MessageId.make("question-1"),
+                sideTurnId: SideTurnId.make("0d9e8f7a-6b5c-4d3e-8f1a-2b3c4d5e6f71"),
+              },
+              {
+                participantId: bootstrapAgent.id,
+                modelSelection: snapshotModel,
+                messageId: MessageId.make("question-2"),
+                sideTurnId: SideTurnId.make("0d9e8f7a-6b5c-4d3e-8f1a-2b3c4d5e6f72"),
+              },
+            ],
+          }),
+        ),
+      );
+      // A provider without isolated reviews must not start the rest of the batch.
+      const refusal = yield* Effect.flip(start);
+      assert.match(refusal.message, /cannot review independently/);
+      assert.deepEqual(captures, []);
+      assert.strictEqual(commands.length, 0);
+      supportsSnapshot = true;
+      probePending = true;
+      yield* start;
+      assert.deepEqual(captures, [thread.effectiveCwd]);
+      assert.strictEqual(commands.length, 1);
+      const [command] = commands;
+      assert.ok(command?.type === "thread.review.start");
+      assert.strictEqual(command.reviewInput.diff, diff);
+      assert.strictEqual(command.reviewInput.batchId, commandId);
+      assert.strictEqual(command.reviewers.length, 2);
     }).pipe(Effect.provide(NodeHttpServer.layerTest)),
   );
 

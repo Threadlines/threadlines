@@ -223,6 +223,23 @@ describe("a saved computer whose sign-in ended", () => {
     expect(resolveConnectionLineState(model.others[0]!)).toBe("offline");
   });
 
+  it("explains removed access and never offers a retry for a stopped connection", () => {
+    const revoked = savedComputerInput(record, {
+      ...runtime,
+      relayIssue: "access-removed",
+      nextRetryAtMs: NOW_MS,
+    });
+    expect(revoked.problem?.reason).toContain("removed this app's access");
+    expect(revoked.problem?.retry).toBeUndefined();
+    const stopped = savedComputerInput(record, {
+      ...runtime,
+      authState: "authenticated",
+      disconnectedByUser: true,
+      nextRetryAtMs: NOW_MS,
+    });
+    expect(stopped.problem).toEqual({ reason: "You disconnected from Studio Mac." });
+  });
+
   it("leaves an SSH computer to sign in again when it reconnects", () => {
     const ssh = {
       ...record,

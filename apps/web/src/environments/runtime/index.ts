@@ -41,6 +41,7 @@ export {
   startEnvironmentConnectionService,
   subscribeEnvironmentConnections,
   wakeRelayEnvironmentIfHostOnline,
+  wakeSavedEnvironment,
 } from "./service";
 
 export { readRelayDeviceCredentials } from "./relayCredentials";

@@ -44,7 +44,7 @@ import {
   RuntimeMode,
   RuntimeTaskId,
 } from "@threadlines/contracts";
-import { liveSideTurns } from "@threadlines/shared/sideTurns";
+import { liveSideTurns, sideAnswerBlocksTurn } from "@threadlines/shared/sideTurns";
 import { composerForTypedMessage } from "@threadlines/shared/workflowRuns";
 import { providerNotReady } from "@threadlines/shared/providerAuth";
 import { CONTINUE_AT_RESET_MESSAGE, readProviderUsageBlock } from "@threadlines/shared/usageLimits";
@@ -6468,7 +6468,12 @@ export default function ChatView(props: ChatViewProps) {
     const recipientAnswering = liveOnTheSide.some(
       (sideTurn) => sideTurn.participantId === roomRecipientId,
     );
-    if (askOnTheSide || (roomDelivery === "direct" && recipientAnswering)) {
+    if (
+      askOnTheSide ||
+      (roomsActive &&
+        roomDelivery === "direct" &&
+        sideAnswerBlocksTurn(activeThread, roomRecipientId))
+    ) {
       const nameOf = (participantId: ThreadParticipantId | null) =>
         roomAgentLabels?.get(roomAgentKey(participantId))?.name ?? "The agent";
       const refusal =
@@ -8304,7 +8309,7 @@ export default function ChatView(props: ChatViewProps) {
         // work; showing "Turn failed … Retry" beside it would only offer the
         // user the one button guaranteed to fail again.
         error:
-          threadErrorNoticeVisible && checkoutRecovery === null
+          threadErrorNoticeVisible && (checkoutRecovery === null || checkoutRecovery.restoresOnSend)
             ? (activeThread?.error ?? null)
             : null,
         authReconnect: providerAuthReconnectPrompt,
@@ -10099,6 +10104,7 @@ export default function ChatView(props: ChatViewProps) {
       <ComposerFollowUpQueue
         steering={queuedSteeringMessages}
         queued={queuedFollowUps}
+        modelLabeler={agentModelLabeler}
         paused={!isWorking && !waitingOnBackgroundTasks}
         roomAgents={roomAgentLabels}
         environmentId={environmentId}
@@ -10112,6 +10118,7 @@ export default function ChatView(props: ChatViewProps) {
       isWorking,
       queuedFollowUps,
       queuedSteeringMessages,
+      agentModelLabeler,
       roomAgentLabels,
       waitingOnBackgroundTasks,
     ],
@@ -10441,6 +10448,7 @@ export default function ChatView(props: ChatViewProps) {
                     workflowKeywordSuppressed={workflowKeywordSuppressed}
                     onToggleWorkflowKeyword={toggleWorkflowKeyword}
                     onInterrupt={composerHandlers.onInterrupt}
+                    onStopSideAnswer={stopSideAnswer}
                     onStopBackgroundWork={composerHandlers.onStopBackgroundWork}
                     onCompactContext={composerHandlers.onCompactContext}
                     goalControls={goalControls}

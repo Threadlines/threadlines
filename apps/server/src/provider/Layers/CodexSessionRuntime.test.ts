@@ -34,6 +34,7 @@ import {
   buildPermissionsApprovalResponse,
   buildTurnStartParams,
   buildTurnSteerParams,
+  canIgnoreModelRefreshFailure,
   classifyCodexStderrLine,
   codexRequestTimeoutError,
   enrichCollabAgentToolPayload,
@@ -978,8 +979,6 @@ describe("isRecoverableThreadResumeError", () => {
 
 describe("classifyCodexStderrLine", () => {
   it("filters benign Codex startup stderr noise", () => {
-    const modelRefreshWarning =
-      "2026-05-27T03:14:34.196768Z ERROR codex_models_manager::manager: failed to refresh available models: timeout while fetching models";
     const mcpWorkerClosedWarning =
       "2026-05-27T03:14:38.810814Z ERROR mcp-transport-worker: worker quit with fatal: Transport channel closed, when attempting to receive initialized notification";
     const currentMcpWorkerClosedWarning =
@@ -987,10 +986,43 @@ describe("classifyCodexStderrLine", () => {
     const rmcpWorkerClosedWarning =
       '2026-06-01T18:44:20.841238Z ERROR rmcp::transport::worker: worker quit with fatal: Transport channel closed, when AuthRequired(AuthRequiredError { www_authenticate_header: "Bearer error=\\"invalid_request\\"", error_description=\\"No access token was provided in this request\\"" })';
 
-    assert.equal(classifyCodexStderrLine(modelRefreshWarning), null);
     assert.equal(classifyCodexStderrLine(mcpWorkerClosedWarning), null);
     assert.equal(classifyCodexStderrLine(currentMcpWorkerClosedWarning), null);
     assert.equal(classifyCodexStderrLine(rmcpWorkerClosedWarning), null);
+  });
+
+  it("hides model refresh network errors only with a readable, populated model cache", async () => {
+    const prefix =
+      "2026-05-27T03:14:34.196768Z ERROR codex_models_manager::manager: failed to refresh available models: ";
+    const cached = Effect.succeed('{"models":[{"slug":"gpt-6.3-astra"}]}');
+    for (const reason of [
+      "timeout while fetching models",
+      "request timed out",
+      "Connection failed: error sending request",
+      "stream disconnected before completion: connection reset by peer",
+    ]) {
+      const classified = classifyCodexStderrLine(prefix + reason);
+      assert.ok(classified);
+      assert.equal(
+        await Effect.runPromise(canIgnoreModelRefreshFailure(classified.message, cached)),
+        true,
+      );
+      for (const cache of [
+        Effect.fail("missing"),
+        Effect.succeed("{"),
+        Effect.succeed('{"models":[]}'),
+        Effect.succeed('{"models":[{"slug":""}]}'),
+      ]) {
+        assert.equal(
+          await Effect.runPromise(canIgnoreModelRefreshFailure(classified.message, cache)),
+          false,
+        );
+      }
+    }
+    assert.equal(
+      await Effect.runPromise(canIgnoreModelRefreshFailure(prefix + "401 Unauthorized", cached)),
+      false,
+    );
   });
 
   it("keeps actionable Codex stderr lines visible", () => {

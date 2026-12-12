@@ -1,4 +1,5 @@
 import type {
+  ArchivedThreadSearchMatch,
   EnvironmentId,
   OrchestrationThreadSearchMatch,
   ProjectId,
@@ -29,7 +30,12 @@ export interface EnvironmentThreadSearchOutcome {
   readonly outcome: ThreadSearchOutcome;
 }
 
+export interface EnvironmentArchivedThread extends ArchivedThreadSearchMatch {
+  readonly environmentId: EnvironmentId;
+}
+
 export interface ThreadSearchAcrossEnvironmentsResult {
+  readonly archivedThreads: ReadonlyArray<EnvironmentArchivedThread>;
   readonly matches: ReadonlyArray<EnvironmentThreadSearchMatch>;
   /** One per computer searched, in the order asked. */
   readonly outcomes: ReadonlyArray<EnvironmentThreadSearchOutcome>;
@@ -40,6 +46,11 @@ const THREAD_SEARCH_STALE_TIME_MS = 10_000;
 
 export function canSearchThreadContent(query: string): boolean {
   return parseSearchQuery(query).clauses.some((clause) => Array.from(clause.value).length >= 3);
+}
+
+// Short queries can still match an archived title or branch.
+export function canSearchThreads(query: string): boolean {
+  return parseSearchQuery(query).clauses.length > 0;
 }
 
 export function threadSearchQueryOptions(input: {
@@ -64,7 +75,8 @@ export function threadSearchQueryOptions(input: {
             throw new Error(`Environment ${target.environmentId} is unavailable.`);
           }
           const result = await api.orchestration.searchThreads({
-            query: input.query,
+            query: input.query.trim(),
+            includeArchived: true,
             limit: THREAD_SEARCH_RESULT_LIMIT_PER_ENVIRONMENT,
             ...(target.projectIds ? { projectIds: target.projectIds } : {}),
           });
@@ -72,6 +84,7 @@ export function threadSearchQueryOptions(input: {
         }),
       );
 
+      const archivedThreads: EnvironmentArchivedThread[] = [];
       const matches: EnvironmentThreadSearchMatch[] = [];
       const outcomes: EnvironmentThreadSearchOutcome[] = [];
 
@@ -89,6 +102,11 @@ export function threadSearchQueryOptions(input: {
           environmentId: target.environmentId,
           outcome: search.value.result.truncated ? "stoppedEarly" : "answered",
         });
+        for (const thread of search.value.result.archivedThreads ?? []) {
+          if (!target.projectIds || target.projectIds.includes(thread.projectId)) {
+            archivedThreads.push({ ...thread, environmentId: target.environmentId });
+          }
+        }
         matches.push(
           ...search.value.result.matches.map((match) => ({
             ...match,
@@ -97,12 +115,10 @@ export function threadSearchQueryOptions(input: {
         );
       });
 
-      return { matches, outcomes };
+      return { matches, archivedThreads, outcomes };
     },
     enabled:
-      (input.enabled ?? true) &&
-      normalizedTargets.length > 0 &&
-      canSearchThreadContent(input.query),
+      (input.enabled ?? true) && normalizedTargets.length > 0 && canSearchThreads(input.query),
     staleTime: THREAD_SEARCH_STALE_TIME_MS,
   });
 }

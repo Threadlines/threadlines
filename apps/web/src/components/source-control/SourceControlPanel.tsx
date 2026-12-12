@@ -5293,7 +5293,11 @@ export function SourceControlPanel({
         ) : null}
         {checkoutRecoveryView.recovery ? (
           <section className="mb-3 border-b border-border pb-3 text-xs">
-            <p className="font-medium text-foreground">This thread's folder no longer exists.</p>
+            <p className="font-medium text-foreground">
+              {checkoutRecoveryView.recovery.restoresOnSend
+                ? "Threadlines will restore this worktree when you send a message."
+                : "This thread's folder no longer exists."}
+            </p>
             <p className="mt-1 font-mono text-muted-foreground/70">
               {checkoutRecoveryView.recovery.cwd}
             </p>

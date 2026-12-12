@@ -286,6 +286,7 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
    * omit it; clients hide automatic worktree cleanup controls for them.
    */
   automaticWorktreeCleanup: Schema.optionalKey(Schema.Boolean),
+  worktreeStorage: Schema.optionalKey(Schema.Boolean),
   /**
    * The server scopes pull request identity, caching, and actions by canonical
    * hostname (accepting optional `host` on pull request references and
@@ -372,6 +373,10 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
    * a busy room's message to Grok when the agent at work finishes instead.
    */
   grokAnswersOnTheSide: Schema.optionalKey(Schema.Boolean),
+  /** Users can request independent reviews from the composer. */
+  roomReviews: Schema.optionalKey(Schema.Boolean),
+  /** Removing a room agent can redirect or cancel the user's queued messages. */
+  roomQueueOnRemoval: Schema.optionalKey(Schema.Boolean),
   /**
    * A project can have a lead chat (`OrchestrationProject.leadThreadId`,
    * `project.lead.set`, docs/design/lead-chat.md). Older servers omit it and

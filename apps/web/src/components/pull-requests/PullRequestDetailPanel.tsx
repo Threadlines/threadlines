@@ -18,6 +18,7 @@ import {
   canAttemptPullRequestWrite,
 } from "@threadlines/shared/sourceControl";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { pullRequestRequiresBranchUpdate } from "@threadlines/shared/pullRequestAutoMerge";
 import { useNavigate } from "@tanstack/react-router";
 import * as Schema from "effect/Schema";
 import {
@@ -759,10 +760,7 @@ function PullRequestDetailHeader({
   const queueLabel = pullRequestMergeQueueLabel(detail);
   const behindLabel = formatPullRequestBehindLabel(detail);
   const freshness = formatPullRequestBaseFreshness(detail);
-  const mustUpdateBranch =
-    detail.state === "open" &&
-    (detail.mergeGate === "behind" ||
-      (detail.requiresUpToDateBranch === true && detail.baseComparison === "behind"));
+  const mustUpdateBranch = detail.state === "open" && pullRequestRequiresBranchUpdate(detail);
   // Open is the resting state and the glyph already says it; the other three
   // are news, so they get a word.
   const stateWord = detail.state === "open" && !detail.isDraft ? null : tone.label;
@@ -1323,9 +1321,7 @@ function usePullRequestActions({
   const showReopen = canManage && isReopenable && allows("reopen");
   const showDraftToggle = canManage && isOpen && allows(detail.isDraft ? "ready" : "draft");
 
-  // A base guarded by a merge queue: the queue picks the method and refuses a
-  // direct merge, unless branch protection requires an up-to-date branch before
-  // admission into the queue.
+  // The queue chooses the merge method and tests against the latest base.
   const queue = detail.mergeQueue ?? null;
   const isQueued = queue !== null && queue.position !== null;
   // A queued pull request need not carry a standing instruction any more, and
@@ -1344,8 +1340,7 @@ function usePullRequestActions({
     // Nothing left to arm once the host has taken it into the queue.
     !isQueued;
   const showMergeWhenReady = queue !== null && showEnableAutoMerge;
-  // Outside a queue the arming lives in the menu; under one it is the button
-  // unless Update branch takes the primary slot first.
+  // Outside a queue, the menu offers auto-merge.
   const showEnableAutoMergeInMenu =
     queue === null && showEnableAutoMerge && resolvePullRequestAutoMergeBlock(detail) === null;
 
@@ -1365,17 +1360,8 @@ function usePullRequestActions({
     allows("update-branch") &&
     detail.mergeability !== "conflicting";
   const isBehind = detail.baseComparison === "behind" || detail.mergeGate === "behind";
-  // Trailing the base blocks merging where the host says `BEHIND` (except on a
-  // non-strict merge queue, which rebases/updates on admission) or where strict
-  // status-check protection requires an up-to-date branch.
-  const mustUpdate =
-    (detail.mergeGate === "behind" &&
-      !(queue !== null && detail.requiresUpToDateBranch === false)) ||
-    (detail.requiresUpToDateBranch === true && isBehind);
+  const mustUpdate = pullRequestRequiresBranchUpdate(detail);
 
-  // One primary action for the state the branch is in: work it cannot merge
-  // through first, then a required branch update (even before merge-queue
-  // admission), then merge-when-ready under a queue or Merge outside one.
   const primary: "resolve-conflicts" | "update-branch" | "merge" | "merge-when-ready" | null =
     isOpen && !detail.isDraft && detail.mergeability === "conflicting" && handoffs?.resolveConflicts
       ? "resolve-conflicts"
@@ -1392,24 +1378,18 @@ function usePullRequestActions({
   // to test it against the latest base, so it waits in the menu.
   const showUpdateBranchInMenu =
     canUpdateBranch && (isBehind || mustUpdate) && primary !== "update-branch";
-  // If Update branch took the primary slot on a queue-enabled branch, keep
-  // Merge when ready reachable in the menu until armed.
-  const showMergeWhenReadyInMenu =
-    showMergeWhenReady && primary !== "merge-when-ready" && mergeWhenReadyBlock === null;
   // A queue refuses a direct merge, so the merge never reaches the menu either.
   const showMergeInMenu = queue === null && showMerge && primary !== "merge" && mergeBlock === null;
   const hasMenuWrites =
     showDraftToggle ||
     showDisableAutoMerge ||
     showEnableAutoMergeInMenu ||
-    showMergeWhenReadyInMenu ||
     showMergeInMenu ||
     showUpdateBranchInMenu;
   // The two menu halves: the hand-offs, and the writes that are not buttons.
   const hasMenu = handoffs !== null || hasMenuWrites;
 
-  // Under a queue arming becomes the primary button unless Update branch takes
-  // that slot. A write with a button of its own says so on that button;
+  // A write with a button of its own says so on that button;
   // everything else says so on the line under the header.
   const runningOnItsOwnButton =
     (runningAction === "enable-auto-merge" && primary === "merge-when-ready") ||
@@ -1647,7 +1627,6 @@ function usePullRequestActions({
               (showDraftToggle ||
                 showDisableAutoMerge ||
                 showEnableAutoMergeInMenu ||
-                showMergeWhenReadyInMenu ||
                 showUpdateBranchInMenu) ? (
                 <MenuSeparator />
               ) : null}
@@ -1696,14 +1675,6 @@ function usePullRequestActions({
                     : isQueued
                       ? "Leave the merge queue"
                       : "Cancel merge when ready"}
-                </MenuItem>
-              ) : null}
-              {showMergeWhenReadyInMenu ? (
-                <MenuItem
-                  data-testid="pull-request-merge-when-ready-menu-item"
-                  onClick={() => run("enable-auto-merge", { mergeMethod: defaultMergeMethod })}
-                >
-                  Merge when ready
                 </MenuItem>
               ) : null}
               {showEnableAutoMergeInMenu ? (

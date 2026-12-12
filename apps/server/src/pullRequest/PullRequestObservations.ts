@@ -16,6 +16,7 @@
 import type {
   PullRequestChecksState,
   PullRequestMergeGate,
+  PullRequestMergeQueueStatus,
   PullRequestObservation,
   PullRequestState,
   SourceControlProviderKind,
@@ -60,6 +61,7 @@ export interface PullRequestRead {
   readonly isCrossRepository?: boolean | undefined;
   /** Branch-rule gate; absent where the read does not say. */
   readonly mergeGate?: PullRequestMergeGate | undefined;
+  readonly mergeQueueStatus?: PullRequestMergeQueueStatus | undefined;
   /** Whether the branch must be updated before merging; absent where the read does not know. */
   readonly needsBranchUpdate?: boolean | undefined;
   /** Present only from a read of the pull request itself, which knows its head. */
@@ -81,6 +83,7 @@ export interface StoredPullRequestRecord {
   readonly isCrossRepository?: boolean | undefined;
   readonly isCrossRepositoryReadAtMs: number | null;
   readonly mergeGateReadAtMs: number | null;
+  readonly mergeQueueReadAtMs: number | null;
   readonly needsBranchUpdateReadAtMs: number | null;
   readonly checksReadAtMs: number | null;
 }
@@ -114,6 +117,9 @@ export function recordPullRequestRead(
   const takesCrossRepository =
     read.isCrossRepository !== undefined &&
     (previous?.isCrossRepositoryReadAtMs == null || readAtMs >= previous.isCrossRepositoryReadAtMs);
+  const takesQueue =
+    read.mergeQueueStatus !== undefined &&
+    (previous?.mergeQueueReadAtMs == null || readAtMs >= previous.mergeQueueReadAtMs);
   const takesMergeGate =
     read.mergeGate !== undefined &&
     (previous?.mergeGateReadAtMs == null || readAtMs >= previous.mergeGateReadAtMs);
@@ -136,6 +142,11 @@ export function recordPullRequestRead(
   const isCrossRepository = takesCrossRepository
     ? read.isCrossRepository
     : previous?.isCrossRepository;
+  const mergeQueueStatus = open
+    ? takesQueue
+      ? read.mergeQueueStatus
+      : before?.mergeQueueStatus
+    : undefined;
   const mergeGate = open ? (takesMergeGate ? read.mergeGate : before?.mergeGate) : undefined;
   const needsBranchUpdate = open
     ? takesNeedsBranchUpdate
@@ -166,6 +177,7 @@ export function recordPullRequestRead(
     ...(settledAt == null ? {} : { settledAt }),
     ...(autoMergeEnabled === undefined ? {} : { autoMergeEnabled }),
     ...(mergeGate === undefined ? {} : { mergeGate }),
+    ...(mergeQueueStatus === undefined ? {} : { mergeQueueStatus }),
     ...(needsBranchUpdate === undefined ? {} : { needsBranchUpdate }),
     ...(checks === undefined ? {} : { checks }),
   };
@@ -178,6 +190,7 @@ export function recordPullRequestRead(
     isCrossRepositoryReadAtMs: takesCrossRepository
       ? readAtMs
       : (previous?.isCrossRepositoryReadAtMs ?? null),
+    mergeQueueReadAtMs: takesQueue ? readAtMs : (previous?.mergeQueueReadAtMs ?? null),
     mergeGateReadAtMs: takesMergeGate ? readAtMs : (previous?.mergeGateReadAtMs ?? null),
     needsBranchUpdateReadAtMs: takesNeedsBranchUpdate
       ? readAtMs
@@ -200,6 +213,7 @@ function sameShownRecord(left: PullRequestObservation, right: PullRequestObserva
     left.settledAt === right.settledAt &&
     left.autoMergeEnabled === right.autoMergeEnabled &&
     left.mergeGate === right.mergeGate &&
+    left.mergeQueueStatus === right.mergeQueueStatus &&
     left.needsBranchUpdate === right.needsBranchUpdate &&
     left.checks?.headSha === right.checks?.headSha &&
     left.checks?.state === right.checks?.state

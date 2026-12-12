@@ -324,6 +324,19 @@ export interface ScheduledRunClaim {
   readonly launch: ScheduledRunLaunch;
 }
 
+/** A recurring task may wait longer than either inactivity timer between runs. */
+export function protectedScheduleThreads(repository: ScheduledTaskRepositoryShape) {
+  return Effect.all([repository.listTasks, repository.listWaitingRequests]).pipe(
+    Effect.map(
+      ([tasks, requests]) =>
+        new Set([
+          ...requests.map((request) => request.threadId),
+          ...tasks.flatMap((task) => (task.target.kind === "thread" ? [task.target.threadId] : [])),
+        ]),
+    ),
+  );
+}
+
 export interface ScheduledTaskRepositoryShape {
   readonly listTasks: Effect.Effect<ReadonlyArray<ScheduledTaskRow>, ScheduledTaskRepositoryError>;
   readonly getTask: (

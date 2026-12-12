@@ -1,5 +1,8 @@
 import * as fs from "node:fs";
-import { isAnsweringOnTheSide, liveSideTurn, liveSideTurns } from "@threadlines/shared/sideTurns";
+import { setupProjectScript } from "@threadlines/shared/projectScripts";
+import { setupHash } from "../../vcs/storedWorktrees.ts";
+import { ProjectSetupScriptRunner } from "../../project/Services/ProjectSetupScriptRunner.ts";
+import { sideAnswerBlocksTurn, liveSideTurn, liveSideTurns } from "@threadlines/shared/sideTurns";
 import * as path from "node:path";
 import { resolveThreadWorkingCwd } from "@threadlines/shared/threadCwd";
 
@@ -694,6 +697,7 @@ const make = Effect.gen(function* () {
   const seedBuilder = yield* ThreadContextSeedBuilder;
   const checkpointStore = yield* CheckpointStore;
   const gitWorkflow = yield* GitWorkflowService;
+  const setupRunner = yield* Effect.serviceOption(ProjectSetupScriptRunner);
   const standbyWorktreePool = yield* Effect.serviceOption(StandbyWorktreePool);
   const vcsStatusBroadcaster = yield* VcsStatusBroadcaster;
   const textGeneration = yield* TextGeneration;
@@ -1583,6 +1587,82 @@ const make = Effect.gen(function* () {
     event.type === "thread.activity-appended" &&
     event.payload.activity.kind === ThreadNativeSessionFellBackActivityKind;
 
+  // Return whether the caller needs to refresh the thread's setup status.
+  const restoreForTurn = (thread: OrchestrationThread) =>
+    Effect.gen(function* () {
+      const target = thread.worktreePath;
+      if (
+        !target ||
+        !gitWorkflow.storedWorktreeOwner ||
+        !gitWorkflow.restoreStoredWorktree ||
+        (yield* gitWorkflow.storedWorktreeOwner(target)) !== thread.id
+      )
+        return false;
+      const project = yield* resolveProject(thread.projectId);
+      if (!project || project.kind !== "workspace") return false;
+      const restored = yield* gitWorkflow.restoreStoredWorktree({
+        threadId: thread.id,
+        cwd: project.workspaceRoot,
+        path: target,
+        branch: thread.branch,
+      });
+      if (!restored) return false;
+      yield* vcsStatusBroadcaster.refreshLocalStatus(target).pipe(Effect.ignore);
+      if (!restored.setupHash) return false;
+
+      // Use the same visible terminal as a fresh checkout. A failed install
+      // must leave the agent available to help fix it.
+      const script = setupProjectScript(project.scripts);
+      const unchanged = script && setupHash(script.command) === restored.setupHash;
+      const launched =
+        unchanged && Option.isSome(setupRunner)
+          ? yield* setupRunner.value
+              .runForThread({
+                threadId: thread.id,
+                projectId: project.id,
+                worktreePath: target,
+                expectedCommand: script.command,
+              })
+              .pipe(Effect.orElseSucceed(() => null))
+          : null;
+      const started = launched?.status === "started";
+      // A tracked setup can already have finished by the time the runner
+      // returns. A second start would hide its result.
+      if (started && "recorded" in launched && launched.recorded) return true;
+      const createdAt = yield* nowIso;
+      yield* orchestrationEngine
+        .dispatch({
+          type: "thread.activity.append",
+          commandId: serverCommandId("restore-setup"),
+          threadId: thread.id,
+          activity: {
+            id: EventId.make(crypto.randomUUID()),
+            kind: started ? "setup-script.started" : "setup-script.skipped",
+            tone: started ? "info" : "warning",
+            summary: started
+              ? "Setup script started"
+              : unchanged
+                ? "Worktree restored. Run setup manually in the terminal."
+                : "Worktree restored. The setup script changed. Review it before running it.",
+            payload: {
+              worktreePath: target,
+              ...(started
+                ? {
+                    scriptId: launched.scriptId,
+                    scriptName: launched.scriptName,
+                    terminalId: launched.terminalId,
+                  }
+                : {}),
+            },
+            turnId: null,
+            createdAt,
+          },
+          createdAt,
+        })
+        .pipe(Effect.ignore);
+      return true;
+    });
+
   /**
    * Makes sure the thread's agent has a live session for what comes next,
    * starting, restarting or handing it over as needed. While a turn waits on
@@ -1991,6 +2071,10 @@ const make = Effect.gen(function* () {
     // broken Claude install. `checkoutPresence` only answers "missing" when it
     // is sure; a stat that fails for any other reason lets the start proceed.
     if (effectiveCwd !== undefined && project?.kind !== "general-chat") {
+      // A goal or session restart can start a provider without a normal turn.
+      if (thread.worktreePath === effectiveCwd && !options?.preloadedThread) {
+        yield* restoreForTurn(thread);
+      }
       const presence = yield* checkoutPresenceFor(effectiveCwd);
       if (presence === "missing") {
         return yield* new CheckoutMissingError({
@@ -3391,6 +3475,7 @@ const make = Effect.gen(function* () {
             : null;
     const roomCatchUp = buildRoomCatchUp({
       thread,
+      hasHistoryTool: activeSession?.roomTools === true,
       participantId: input.participantId,
       messageId: input.messageId,
       cursor: roomCursor,
@@ -4957,9 +5042,20 @@ const make = Effect.gen(function* () {
         return;
       }
       const prepareStartedAtMs = yield* Clock.currentTimeMillis;
-      // Read the fresh thread once here (after handover/remote-hold waits) so
-      // both session prep and staged pre-turn checkpointing see the latest state.
-      const freshThread = yield* resolveThread(event.payload.threadId);
+      // Restore before the agent and its pre-turn checkpoint start in parallel.
+      // Share one thread read unless setup just changed what the agent needs to know.
+      const beforeRestore = yield* resolveThread(event.payload.threadId);
+      const setupChanged =
+        beforeRestore?.worktreePath && gitWorkflow.storedWorktreeOwner
+          ? yield* restoreForTurn(beforeRestore).pipe(
+              Effect.catchCause((cause) => reportFailedStart(cause, true).pipe(Effect.as(null))),
+            )
+          : false;
+      if (setupChanged === null) return;
+      const freshThread = setupChanged
+        ? yield* resolveThread(event.payload.threadId)
+        : beforeRestore;
+      if (beforeRestore?.worktreePath && (yield* stoppedSinceRequested)) return;
       const preTurnRequestKey = `${event.commandId ?? ""}:${event.payload.messageId}:${event.payload.createdAt}`;
 
       const preparedTurn = yield* checkpointHandover.withPreTurnClaim(
@@ -6272,6 +6368,7 @@ const make = Effect.gen(function* () {
     const roomCatchUp = isRoomThread(thread)
       ? buildRoomCatchUp({
           thread,
+          hasHistoryTool: activeSession?.roomTools === true,
           participantId: goalHolderId,
           messageId: syntheticMessageId,
           cursor: roomCursor,
@@ -8306,6 +8403,8 @@ const make = Effect.gen(function* () {
   const processFollowUpQueued = Effect.fn("processFollowUpQueued")(function* (
     event: Extract<ProviderIntentEvent, { type: "thread.follow-up-queued" }>,
   ) {
+    // Changing the recipient of a waiting message must not release a paused queue.
+    if (event.payload.redirected === true) return;
     // A moved thread's queue, written by its import: the move's own kick
     // sends its head (docs/design/fleet.md, Part 3e), so nothing goes twice.
     if (event.payload.imported === true) {
@@ -8385,7 +8484,7 @@ const make = Effect.gen(function* () {
     const thread = yield* resolveThread(threadId);
     const queued = thread?.queuedFollowUps?.find((entry) => entry.messageId === messageId);
     const agent = queued?.participantId ?? null;
-    if (queued !== undefined && thread !== undefined && isAnsweringOnTheSide(thread, agent)) {
+    if (queued !== undefined && thread !== undefined && sideAnswerBlocksTurn(thread, agent)) {
       waitingOnSideAnswer.set(threadId, { messageId, participantId: agent });
       return;
     }
@@ -9060,6 +9159,7 @@ const make = Effect.gen(function* () {
       ? undefined
       : buildRoomCatchUp({
           thread: latest,
+          hasHistoryTool: sideSession.roomTools === true,
           participantId: sideTurn.participantId,
           messageId: sideTurn.messageId,
           // The fork continues the agent's conversation, so it has been told what
@@ -9487,8 +9587,12 @@ const make = Effect.gen(function* () {
     if (snapshot === null) {
       return;
     }
+    const storedOwner = gitWorkflow.storedWorktreeOwner
+      ? yield* gitWorkflow.storedWorktreeOwner(observation.cwd)
+      : null;
     const createdAt = yield* nowIso;
     for (const thread of snapshot.threads) {
+      if (thread.id === storedOwner) continue;
       const threadCwd = thread.effectiveCwd ?? thread.worktreePath;
       if (threadCwd === null || !areFilesystemPathsEqual(threadCwd, observation.cwd)) {
         continue;
@@ -9547,15 +9651,13 @@ const make = Effect.gen(function* () {
       const savedReply =
         finishedTurnId === undefined
           ? undefined
-          : [...thread.messages]
-              .reverse()
-              .find(
-                (message) =>
-                  message.role === "assistant" &&
-                  message.turnId === finishedTurnId &&
-                  !message.streaming &&
-                  message.text.trim().length > 0,
-              );
+          : thread.messages.findLast(
+              (message) =>
+                message.role === "assistant" &&
+                message.turnId === finishedTurnId &&
+                !message.streaming &&
+                message.text.trim().length > 0,
+            );
       yield* orchestrationEngine
         .dispatch({
           type: "thread.agent-request.settle",
@@ -9592,23 +9694,23 @@ const make = Effect.gen(function* () {
   // Both sweeps below act only on open agent requests. Loading a room
   // thread's full detail to find none cost seconds at startup (about 40 ms per
   // thread, 80 room threads), all while the command gate held every command.
-  const openAgentRequestThreadIds = projectionSnapshotQuery
+  const roomsWithOpenRequests = projectionSnapshotQuery
     .listThreadIdsWithOpenAgentRequests()
-    .pipe(Effect.map((threadIds) => new Set<ThreadId>(threadIds)));
+    .pipe(
+      Effect.flatMap((threadIds) =>
+        projectionSnapshotQuery.listThreadShells({ threadIds, order: "snapshot" }),
+      ),
+    );
 
   /**
    * Invites turned off in Settings: the ones still waiting for the user are
    * taken back, so no card offers what the setting now refuses.
    */
   const cancelAwaitingInvites = Effect.fn("cancelAwaitingInvites")(function* () {
-    const snapshot = yield* projectionSnapshotQuery.getShellSnapshot();
-    const withOpenRequests = yield* openAgentRequestThreadIds;
-    for (const shell of snapshot.threads) {
+    const rooms = yield* roomsWithOpenRequests;
+    for (const shell of rooms) {
       // Every invite records its agent as a guest when it is made.
-      if (
-        !withOpenRequests.has(shell.id) ||
-        !shell.participants.some((participant) => participant.guest === true)
-      ) {
+      if (!shell.participants.some((participant) => participant.guest === true)) {
         continue;
       }
       const thread = yield* resolveThread(shell.id);
@@ -9633,10 +9735,9 @@ const make = Effect.gen(function* () {
 
   const closeRoomRequestsFromPreviousProcess = Effect.fn("closeRoomRequestsFromPreviousProcess")(
     function* () {
-      const snapshot = yield* projectionSnapshotQuery.getShellSnapshot();
-      const withOpenRequests = yield* openAgentRequestThreadIds;
-      for (const thread of snapshot.threads) {
-        if (thread.participants.length > 0 && withOpenRequests.has(thread.id)) {
+      const rooms = yield* roomsWithOpenRequests;
+      for (const thread of rooms) {
+        if (thread.participants.length > 0) {
           yield* closeRequestsFromPreviousProcess(thread.id);
         }
       }
@@ -10423,6 +10524,12 @@ const make = Effect.gen(function* () {
       ) {
         return;
       }
+      if (
+        thread.worktreePath &&
+        gitWorkflow.storedWorktreeOwner &&
+        (yield* gitWorkflow.storedWorktreeOwner(thread.worktreePath)) === thread.id
+      )
+        return;
       const session = thread.session;
       if (
         session !== null &&
@@ -10552,6 +10659,12 @@ const make = Effect.gen(function* () {
         return;
       }
       // A turn running or on its way: the message will wait or steer anyway.
+      if (
+        thread.worktreePath &&
+        gitWorkflow.storedWorktreeOwner &&
+        (yield* gitWorkflow.storedWorktreeOwner(thread.worktreePath)) === thread.id
+      )
+        return;
       const session = thread.session;
       if (
         session !== null &&

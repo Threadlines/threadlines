@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vite-plus/test";
-import { canSearchThreadContent } from "./threadSearchReactQuery";
+import { canSearchThreadContent, canSearchThreads } from "./threadSearchReactQuery";
+
+it("searches archive metadata for short queries but never on an empty palette", () => {
+  expect(canSearchThreads("UI")).toBe(true);
+  expect(canSearchThreads(' "" ')).toBe(false);
+  expect(canSearchThreads("")).toBe(false);
+});
 
 describe("canSearchThreadContent", () => {
   it("requires at least one trigram-searchable token", () => {

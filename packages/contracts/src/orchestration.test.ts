@@ -133,10 +133,12 @@ it.effect("trims and validates bounded thread search input", () =>
   Effect.gen(function* () {
     const parsed = yield* decodeThreadSearchInput({
       query: "  navbar spacing  ",
+      includeArchived: true,
       projectIds: ["project-1"],
       limit: 25,
     });
     assert.strictEqual(parsed.query, "navbar spacing");
+    assert.strictEqual(parsed.includeArchived, true);
     assert.deepStrictEqual(parsed.projectIds, ["project-1"]);
     assert.strictEqual(parsed.limit, 25);
   }),

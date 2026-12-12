@@ -1,6 +1,7 @@
 "use client";
 
 import {
+  parseScopedProjectKey,
   parseScopedThreadKey,
   scopedProjectKey,
   scopedThreadKey,
@@ -75,6 +76,8 @@ import { useHandleNewThread } from "../hooks/useHandleNewThread";
 import { isFilesystemBrowseQuery } from "../lib/projectPaths";
 import {
   canSearchThreadContent,
+  canSearchThreads,
+  type EnvironmentArchivedThread,
   threadSearchQueryOptions,
   type ThreadSearchTarget,
 } from "../lib/threadSearchReactQuery";
@@ -115,6 +118,7 @@ import {
   RECENT_THREAD_LIMIT,
   SUGGESTED_COMMAND_LIMIT,
 } from "./CommandPalette.logic";
+import { ArchivedThreadReader } from "./ArchivedThreadReader";
 import { PaletteResultList, paletteRowId } from "./CommandPaletteResults";
 import { ProjectFavicon } from "./ProjectFavicon";
 import { SETTINGS_NAV_ITEMS } from "./settings/settingsNavigation";
@@ -467,10 +471,12 @@ export function OpenCommandPaletteDialog() {
       }));
     }
 
-    return [...new Set(threads.map((thread) => thread.environmentId))].map((environmentId) => ({
-      environmentId,
-    }));
-  }, [currentView, threads]);
+    return [...new Set([...projects, ...threads].map((item) => item.environmentId))].map(
+      (environmentId) => ({
+        environmentId,
+      }),
+    );
+  }, [currentView, projects, threads]);
   const [debouncedThreadContentQuery] = useDebouncedValue(
     deferredQuery,
     { wait: THREAD_CONTENT_SEARCH_DEBOUNCE_MS },
@@ -483,18 +489,48 @@ export function OpenCommandPaletteDialog() {
       targets: threadContentSearchTargets,
     }),
   );
-  const threadContentMatches =
+  const searchData =
     normalizeSearchText(debouncedThreadContentQuery) === normalizeSearchText(deferredQuery)
-      ? (threadContentSearchQuery.data?.matches ?? EMPTY_THREAD_CONTENT_MATCHES)
-      : EMPTY_THREAD_CONTENT_MATCHES;
+      ? threadContentSearchQuery.data
+      : undefined;
+  const threadContentMatches = searchData?.matches ?? EMPTY_THREAD_CONTENT_MATCHES;
+  const [reading, setReading] = useState<EnvironmentArchivedThread | null>(null);
+  // Archive rows have no live threadRef. Highlighting or selecting one must
+  // never prewarm a live subscription or route to a checkout.
+  const archivedItems = useMemo(
+    (): CommandPaletteActionItem[] =>
+      (searchData?.archivedThreads ?? []).map((thread) => {
+        const { environmentId, projectId, title, branch, message } = thread;
+        const project = projectByScopedKey.get(
+          scopedProjectKey(scopeProjectRef(environmentId, projectId)),
+        );
+        return {
+          kind: "action",
+          value: `archive:${scopedThreadKey(thread)}`,
+          archived: true,
+          title,
+          searchTerms: [title, project?.name ?? "", branch ?? ""],
+          whereLabel: ["Archived", project?.name, branch].filter(Boolean).join(" · "),
+          timestampAt: thread.archivedAt,
+          icon: <ArchiveIcon className={ITEM_ICON_CLASS} />,
+          ...(message
+            ? { threadContentMatch: { ...message, environmentId, query: deferredQuery } }
+            : {}),
+          verb: "Read thread",
+          keepOpen: true,
+          run: async () => setReading(thread),
+        };
+      }),
+    [searchData, projectByScopedKey, deferredQuery],
+  );
   const allThreadSearchItems = useMemo(
     () =>
       applyThreadContentSearchMatches({
-        items: allThreadItems,
+        items: [...allThreadItems, ...archivedItems],
         matches: threadContentMatches,
         query: deferredQuery,
       }),
-    [allThreadItems, deferredQuery, threadContentMatches],
+    [allThreadItems, archivedItems, deferredQuery, threadContentMatches],
   );
 
   // Every offered command, in the catalog's order.
@@ -726,12 +762,12 @@ export function OpenCommandPaletteDialog() {
       ),
     );
     const projectIdsByEnvironment = new Map<EnvironmentId, ProjectId[]>();
-    for (const thread of projectThreads) {
-      const projectIds = projectIdsByEnvironment.get(thread.environmentId) ?? [];
-      if (!projectIds.includes(thread.projectId)) {
-        projectIds.push(thread.projectId);
-        projectIdsByEnvironment.set(thread.environmentId, projectIds);
-      }
+    for (const key of memberProjectKeys) {
+      const project = parseScopedProjectKey(key);
+      if (!project) continue;
+      const projectIds = projectIdsByEnvironment.get(project.environmentId) ?? [];
+      projectIds.push(project.projectId);
+      projectIdsByEnvironment.set(project.environmentId, projectIds);
     }
     pushPaletteView({
       addonIcon: <MessageSquareIcon className={ADDON_ICON_CLASS} />,
@@ -813,7 +849,9 @@ export function OpenCommandPaletteDialog() {
       : currentView.groups.map((group) => ({
           ...group,
           items: applyThreadContentSearchMatches({
-            items: group.items,
+            items: currentView.threadSearchProjectIdsByEnvironment
+              ? [...group.items, ...archivedItems]
+              : group.items,
             matches: threadContentMatches,
             query: deferredQuery,
           }),
@@ -821,15 +859,6 @@ export function OpenCommandPaletteDialog() {
     : // A kind with nothing in it says so (emptyStateMessage) instead of a bare heading.
       unfilteredGroups(activeFilter).filter((group) => group.items.length > 0);
 
-  const archivedThreadsItem: CommandPaletteActionItem = {
-    kind: "action",
-    value: "action:archived-threads",
-    searchTerms: [],
-    title: "Look in archived threads",
-    icon: <ArchiveIcon className={ITEM_ICON_CLASS} />,
-    whereLabel: "Settings › Archived threads",
-    run: async () => openSettingsResult({ placeId: "settings.archived" }),
-  };
   // A "Show all N" row: the rest of a kind's group, under its own filter.
   const showAllItem = (source: PaletteSource, total: number): CommandPaletteActionItem => ({
     kind: "action",
@@ -877,8 +906,7 @@ export function OpenCommandPaletteDialog() {
     : (listGroups ?? []).reduce((total, group) => total + group.items.length, 0);
   const searchStatus = messageSearch
     ? paletteSearchStatus({
-        searchesMessages:
-          threadContentSearchTargets.length > 0 && canSearchThreadContent(searchText),
+        searchesMessages: threadContentSearchTargets.length > 0 && canSearchThreads(searchText),
         // The field's own text, not only the deferred one the list was drawn
         // for, so a keystroke never inherits the last text's answer.
         answeredCurrentText:
@@ -922,9 +950,6 @@ export function OpenCommandPaletteDialog() {
             : []),
         ]
       : (listGroups ?? [])),
-    ...(searchStatus?.noMatches
-      ? [{ value: "no-matches", label: "No matches", items: [archivedThreadsItem] }]
-      : []),
   ];
 
   // A typed path adds one row above the results that opens Add project there.
@@ -953,8 +978,9 @@ export function OpenCommandPaletteDialog() {
         ...filteredGroups,
       ]
     : filteredGroups;
-  const emptyStateMessage =
-    displayedGroups.length > 0 || searchStatus
+  const emptyStateMessage = searchStatus?.noMatches
+    ? "No matches"
+    : displayedGroups.length > 0 || searchStatus
       ? null
       : searchText.length > 0
         ? `No matching ${currentView === null && activeFilter !== "all" ? SECTION_GROUPS[activeFilter].noun : "results"}`
@@ -1012,7 +1038,9 @@ export function OpenCommandPaletteDialog() {
   // The thread a highlighted result opens starts loading once the highlight
   // rests on it, as a pointer resting on a sidebar row does, so choosing it
   // opens a chat that is ready or already on its way.
-  const highlightedThreadKey = highlightedThreadKeyOf(displayedGroups, activeValue);
+  const highlightedThreadKey = reading
+    ? null
+    : highlightedThreadKeyOf(displayedGroups, activeValue);
   useEffect(() => {
     const ref = highlightedThreadKey ? parseScopedThreadKey(highlightedThreadKey) : null;
     return ref ? prewarmHighlightedThread(ref) : undefined;
@@ -1134,6 +1162,17 @@ export function OpenCommandPaletteDialog() {
     void execution.catch(reportFailure);
   }
 
+  if (reading) {
+    return (
+      <ArchivedThreadReader
+        thread={reading}
+        query={deferredQuery}
+        onBack={() => setReading(null)}
+        onClose={() => setOpen(false)}
+      />
+    );
+  }
+
   return (
     <CommandDialogPopup
       aria-label="Command palette"
@@ -1236,7 +1275,13 @@ export function OpenCommandPaletteDialog() {
             statusLines={
               searchStatus
                 ? [
-                    ...(searchStatus.searching ? ["Searching messages…"] : []),
+                    ...(searchStatus.searching
+                      ? [
+                          canSearchThreadContent(searchText)
+                            ? "Searching messages…"
+                            : "Searching threads…",
+                        ]
+                      : []),
                     ...searchStatus.lines,
                   ]
                 : []

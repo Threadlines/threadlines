@@ -2365,6 +2365,31 @@ const makeCoreRpcLayer = (
             ),
             { "rpc.aggregate": "orchestration" },
           ),
+        [ORCHESTRATION_WS_METHODS.readArchivedThread]: ({ threadId }) =>
+          observeRpcEffect(
+            ORCHESTRATION_WS_METHODS.readArchivedThread,
+            Effect.gen(function* () {
+              const detail = yield* projectionSnapshotQuery
+                .getThreadDetailById(threadId, { includeArchived: true })
+                .pipe(
+                  Effect.mapError(
+                    (cause) =>
+                      new OrchestrationGetSnapshotError({
+                        message: "Failed to read archived thread",
+                        cause,
+                      }),
+                  ),
+                );
+              if (Option.isNone(detail) || detail.value.archivedAt === null) {
+                return yield* new OrchestrationGetSnapshotError({
+                  message: "This thread is no longer in the archive.",
+                  cause: threadId,
+                });
+              }
+              return { messages: detail.value.messages };
+            }),
+            { "rpc.aggregate": "orchestration" },
+          ),
         [ORCHESTRATION_WS_METHODS.searchThreads]: (input) =>
           observeRpcEffect(
             ORCHESTRATION_WS_METHODS.searchThreads,

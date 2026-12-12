@@ -3,8 +3,7 @@ import { runtimeCheckBackOwed, type OwedCheckBackFields } from "./checkBacks.ts"
 export const AUTO_ARCHIVE_SUGGESTED_INACTIVE_DAYS = 30 as const;
 /**
  * Attached child threads that have been wrapped up (`doneOverride.state === "done"`)
- * and have no live work or pending parent requests are archived sooner so their
- * worktrees stop blocking Worktree Cleanup.
+ * and have no live work or pending parent requests are archived sooner.
  */
 export const WRAPPED_CHILD_AUTO_ARCHIVE_DAYS = 1 as const;
 

@@ -267,11 +267,11 @@ export const make = Effect.gen(function* () {
     }
     // Cards answered or threads finished while the server was down, and a
     // pause or resume a restart cut off before the provider confirmed it.
-    const snapshot = yield* projectionSnapshotQuery
-      .getShellSnapshot()
-      .pipe(Effect.orElseSucceed(() => ({ threads: [] as const })));
+    const threadsWithGoals = yield* projectionSnapshotQuery
+      .listThreadShells({ with: "goal", order: "snapshot" })
+      .pipe(Effect.orElseSucceed(() => [] as const));
     yield* Effect.forEach(
-      snapshot.threads.filter((thread) => thread.goal !== null),
+      threadsWithGoals,
       (thread) => enqueue(thread.id, { retryPause: true, retryResume: true }),
       { discard: true },
     );

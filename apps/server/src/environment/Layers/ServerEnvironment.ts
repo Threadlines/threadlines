@@ -148,6 +148,7 @@ export const makeServerEnvironment = Effect.fn("makeServerEnvironment")(function
       worktreeRemoveDeleteBranch: true,
       worktreeHandoff: true,
       automaticWorktreeCleanup: true,
+      worktreeStorage: true,
       hostScopedPullRequests: true,
       sourceControlHostAuth: true,
       giteaHostAuth: true,
@@ -161,6 +162,8 @@ export const makeServerEnvironment = Effect.fn("makeServerEnvironment")(function
       sourceControlProjectOverrides: true,
       sourceControlAgentGitRules: true,
       vcsJujutsu: true,
+      roomReviews: true,
+      roomQueueOnRemoval: true,
       ...(driverAnswersOnTheSide("grok") ? { grokAnswersOnTheSide: true } : {}),
     },
   } satisfies Omit<ExecutionEnvironmentDescriptor, "label" | "systemLabel">;

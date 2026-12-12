@@ -138,6 +138,17 @@ describe("ChatView (full app): Fleet and computer links", () => {
       runtime.patch(environmentId, { connectionState: "connected" });
       await expect.element(header).not.toMatchTextContent("Reconnecting");
       await expect.element(row.getByLabelText("Windows PC", { exact: true })).toBeVisible();
+
+      // Opening a saved chat wakes the computer. This fixture has no saved
+      // credential, so a real attempt will ask for a new code.
+      runtime.patch(environmentId, { connectionState: "disconnected", retriesPaused: true });
+      await row.click();
+      await vi.waitFor(() => {
+        expect(useSavedEnvironmentRuntimeStore.getState().byId[environmentId]).toMatchObject({
+          retriesPaused: false,
+          authState: "requires-auth",
+        });
+      });
     } finally {
       await mounted.cleanup();
     }
@@ -361,6 +372,85 @@ describe("ChatView (full app): Fleet and computer links", () => {
           document.querySelector(`[data-testid="fleet-thread-${remoteThreadId}"]`)!,
         ),
       ).toBe(true);
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("shows why a computer disconnected and when it will retry", async () => {
+    const environmentId = FLEET_OFFLINE_ENVIRONMENT_ID;
+    const mounted = await mountChatView({
+      viewport: WIDE_FOOTER_VIEWPORT,
+      snapshot: createSnapshotForTargetUser({
+        targetMessageId: "msg-fleet-retry" as MessageId,
+        targetText: "fleet",
+      }),
+      initialPath: "/fleet",
+    });
+
+    try {
+      await waitForServerConfigToApply();
+      await saveFleetComputers([
+        {
+          environmentId,
+          label: "Windows PC",
+          os: "windows",
+          state: "disconnected",
+          lastConnectedAt: new Date(Date.now() - 25 * 60 * 60_000).toISOString(),
+          relay: {
+            version: 2,
+            relayOrigin: "https://relay.test",
+            hostId: "h",
+            deviceId: "d",
+            hostPublicKey: "pk",
+          },
+        },
+      ]);
+      const runtime = useSavedEnvironmentRuntimeStore.getState();
+      runtime.patch(environmentId, {
+        waitingToReconnect: true,
+        relayIssue: "host-offline",
+        nextRetryAtMs: Date.now() + 29_000,
+        lastError:
+          "Can't reach Windows PC. It may be asleep, off, or offline. Threadlines will connect when it's back.",
+      });
+      const summary = page.getByTestId("fleet-summary");
+      await expect.element(summary).toMatchTextContent("Windows PC is offline.");
+      await expect.element(summary).toMatchTextContent("The relay can't reach it.");
+      await expect.element(summary).toMatchTextContent(/Relay retry in \d+s/);
+      await page.getByTestId(`fleet-node-${environmentId}`).click();
+      const group = page.getByTestId("fleet-connection-group");
+      await expect.element(group).toMatchTextContent(/Relay retry in \d+s/);
+      await expect.element(group).toMatchTextContent("Stop trying");
+
+      runtime.patch(environmentId, {
+        retriesPaused: true,
+        waitingToReconnect: false,
+        relayIssue: null,
+        nextRetryAtMs: null,
+        lastError: null,
+      });
+      await expect.element(group).toMatchTextContent("Automatic retries paused");
+      await expect.element(group).toMatchTextContent("Reconnect");
+      await expect.element(group).not.toMatchTextContent("Stop trying");
+
+      runtime.patch(environmentId, {
+        retriesPaused: false,
+        relayIssue: "replaced",
+        replacedByAnotherWindow: true,
+        waitingToReconnect: false,
+        nextRetryAtMs: null,
+      });
+      await expect.element(group).toMatchTextContent("Another window took over");
+      await expect.element(group).toMatchTextContent("Reconnect here");
+      await expect.element(group).not.toMatchTextContent("Relay retry");
+
+      runtime.patch(environmentId, {
+        connectionState: "connected",
+        replacedByAnotherWindow: false,
+      });
+      await expect.element(group).not.toMatchTextContent("Another window took over");
+      await expect.element(group).toMatchTextContent("Disconnect");
     } finally {
       await mounted.cleanup();
     }

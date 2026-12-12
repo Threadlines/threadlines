@@ -55,6 +55,7 @@ export interface ServerDerivedPaths {
  * ServerConfigShape - Process/runtime configuration required by the server.
  */
 export interface ServerConfigShape extends ServerDerivedPaths {
+  readonly freshInstall?: boolean;
   readonly appVersion: string;
   readonly logLevel: LogLevel.LogLevel;
   readonly traceMinLevel: LogLevel.LogLevel;

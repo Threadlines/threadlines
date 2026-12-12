@@ -32,6 +32,22 @@ export function buildCheckoutMissingNotice({
   recovery: CheckoutRecoveryState;
   actions: CheckoutRecoveryActions;
 }): ComposerNotice {
+  if (recovery.restoresOnSend)
+    return {
+      id: "checkout-stored",
+      severity: "info",
+      lead: "Threadlines will restore this worktree when you send a message.",
+      actions: recovery.canSwitchToProjectRoot ? (
+        <Button
+          size="xs"
+          variant="outline"
+          disabled={actions.isBusy}
+          onClick={actions.onSwitchToProjectRoot}
+        >
+          Switch to local checkout
+        </Button>
+      ) : null,
+    };
   const showRestoreSnapshot =
     recovery.canRestoreSnapshot && actions.onRestoreSnapshot !== undefined;
   return {

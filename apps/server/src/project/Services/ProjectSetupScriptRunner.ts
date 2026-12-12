@@ -30,6 +30,8 @@ export interface ProjectSetupScriptRunnerInput {
   readonly projectCwd?: string;
   readonly worktreePath: string;
   readonly preferredTerminalId?: string;
+  /** On restore, a concurrent edit must not substitute another command. */
+  readonly expectedCommand?: string;
 }
 
 export class ProjectSetupScriptRunnerError extends Data.TaggedError(

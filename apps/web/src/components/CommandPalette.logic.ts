@@ -42,6 +42,7 @@ export interface CommandPaletteItem {
   /** A row that shows more of a list ("Show all 12 threads"), drawn quieter than a result. */
   readonly more?: boolean;
   readonly shortcutCommand?: KeybindingCommand;
+  readonly archived?: boolean;
   readonly threadRef?: Pick<SidebarThreadSummary, "environmentId" | "id">;
   readonly threadContentMatch?: ThreadContentSearchMatch & { readonly query: string };
   /** A registered command (or one item of a list command), resolved again by id when it runs. */

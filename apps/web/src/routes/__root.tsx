@@ -156,6 +156,7 @@ import {
 import { hasHostedPairingRouteIntent, isHostedStaticApp } from "../hostedPairing";
 import { readLastVisitedThreadRoute } from "../lastVisitedThreadRoute";
 import { isLaunchVisitConsumed } from "../launchVisit";
+import { DraftId, useComposerDraftStore } from "../composerDraftStore";
 import { resolveThreadRouteRef } from "../threadRoutes";
 import {
   isStaleBuildError,
@@ -816,6 +817,19 @@ function EnvironmentConnectionManagerBootstrap() {
   useEffect(() => {
     const stopConnections = startEnvironmentConnectionService(queryClient, {
       foregroundThreadRef: resolveLaunchForegroundThreadRef(router.state.matches),
+      getForegroundEnvironmentId: () => {
+        const leaf = router.state.matches.at(-1);
+        if (leaf?.routeId === "/_chat/$environmentId/$threadId") {
+          return resolveThreadRouteRef(leaf.params)?.environmentId ?? null;
+        }
+        if (leaf?.routeId === "/_chat/draft/$draftId") {
+          const draft = useComposerDraftStore
+            .getState()
+            .getDraftSession(DraftId.make(leaf.params.draftId));
+          return draft?.environmentId ?? null;
+        }
+        return getPrimaryKnownEnvironment() ? null : useStore.getState().activeEnvironmentId;
+      },
     });
     // Joins waiting for a host's Allow survive restarts; pick them back up.
     const stopRelayJoins = startRelayJoinWatchers();

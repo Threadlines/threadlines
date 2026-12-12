@@ -55,7 +55,10 @@ const makeProjectSetupScriptRunner = Effect.gen(function* () {
       }
 
       const script = setupProjectScript(project.scripts);
-      if (!script) {
+      if (
+        !script ||
+        (input.expectedCommand !== undefined && script.command !== input.expectedCommand)
+      ) {
         return {
           status: "no-script",
         } as const;

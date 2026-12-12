@@ -88,6 +88,16 @@ describe("recordPullRequestRead", () => {
     assert.isFalse(again.changed);
   });
 
+  it("keeps newer queue results through shallow and out-of-order reads", () => {
+    const failed = after(undefined, read({ mergeQueueStatus: "failed" }), 2_000);
+    const earlier = after(failed.record, read({ mergeQueueStatus: "enabled" }), 1_000);
+    const shallow = after(earlier.record, read({}), 3_000);
+    assert.strictEqual(shallow.record.observation.mergeQueueStatus, "failed");
+    const queued = after(shallow.record, read({ mergeQueueStatus: "queued" }), 4_000);
+    assert.strictEqual(queued.record.observation.mergeQueueStatus, "queued");
+    assert.strictEqual(queued.changed, true);
+  });
+
   it("tracks mergeGate and needsBranchUpdate independently and clears them when the pull request settles or becomes clear", () => {
     const behind = after(undefined, read({ mergeGate: "behind", needsBranchUpdate: true }), 1_000);
     assert.isTrue(behind.changed);

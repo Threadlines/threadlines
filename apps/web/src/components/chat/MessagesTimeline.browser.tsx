@@ -1322,6 +1322,39 @@ describe("MessagesTimeline", () => {
     }
   });
 
+  it("leaves a growing reply to the list without restarting scroll frames for each chunk", async () => {
+    const settleFrames = async () => {
+      for (let i = 0; i < 5; i++) {
+        await new Promise((resolve) => requestAnimationFrame(resolve));
+      }
+    };
+    const props = buildProps();
+    const reply = buildAssistantTimelineEntry("Streaming");
+    const timeline = (text: string) => (
+      <MessagesTimeline
+        {...props}
+        activeTurnInProgress
+        timelineEntries={[{ ...reply, message: { ...reply.message, text, streaming: true } }]}
+      />
+    );
+    const screen = await renderTimeline(timeline("Streaming"));
+    try {
+      await settleFrames();
+      expect(scrollToEndSpy).toHaveBeenCalled();
+      scrollToEndSpy.mockClear();
+      await screen.rerender(timeline("Streaming more text"));
+      await settleFrames();
+      expect(scrollToEndSpy).not.toHaveBeenCalled();
+      expect(
+        document
+          .querySelector('[data-testid="legend-list"]')
+          ?.getAttribute("data-maintain-scroll-at-end"),
+      ).toBe("true");
+    } finally {
+      await screen.unmount();
+    }
+  });
+
   it("ignores transient away-from-end scroll events while bottom sticking is armed", async () => {
     const props = buildProps();
     const screen = await renderTimeline(

@@ -2,11 +2,62 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { canonicalHostFromUrl } from "@threadlines/shared/sourceControl";
 
+import type { PullRequestMergeQueueStatus } from "@threadlines/contracts";
 import type { GitHubCliShape } from "./GitHubCli.ts";
+
+// A removal only counts until the next admission. Avoid fetching check logs for list rows.
+export const LIST_QUEUE_FIELDS = `isMergeQueueEnabled
+  timelineItems(last: 1, itemTypes: [ADDED_TO_MERGE_QUEUE_EVENT, REMOVED_FROM_MERGE_QUEUE_EVENT]) {
+    nodes { ... on RemovedFromMergeQueueEvent { reason } }
+  }`;
+
+export const listQueueFields = {
+  isMergeQueueEnabled: Schema.optional(Schema.NullOr(Schema.Boolean)),
+  timelineItems: Schema.optional(
+    Schema.NullOr(
+      Schema.Struct({
+        nodes: Schema.Array(
+          Schema.NullOr(
+            Schema.Struct({
+              reason: Schema.optional(Schema.NullOr(Schema.String)),
+            }),
+          ),
+        ),
+      }),
+    ),
+  ),
+};
+
+const QueuePolicy = Schema.Struct(listQueueFields);
+
+export function listMergeQueueStatus(
+  node: typeof QueuePolicy.Type & {
+    readonly isInMergeQueue?: boolean | null | undefined;
+    readonly autoMergeRequest?: unknown;
+  },
+): PullRequestMergeQueueStatus | undefined {
+  if (node.isInMergeQueue === true) return "queued";
+  if (node.isMergeQueueEnabled !== true) {
+    return node.isMergeQueueEnabled === false ? "disabled" : undefined;
+  }
+  if (
+    node.autoMergeRequest == null &&
+    node.timelineItems?.nodes.at(-1)?.reason?.toLowerCase() === "failed_checks"
+  ) {
+    return "failed";
+  }
+  return "enabled";
+}
 
 const query = `query($ids: [ID!]!) {
   nodes(ids: $ids) {
     ... on PullRequest { id isInMergeQueue autoMergeRequest { enabledAt } }
+  }
+}`;
+
+const listQuery = `query($ids: [ID!]!) {
+  nodes(ids: $ids) {
+    ... on PullRequest { id isInMergeQueue autoMergeRequest { enabledAt } ${LIST_QUEUE_FIELDS} }
   }
 }`;
 
@@ -25,6 +76,7 @@ const decodeResponse = Schema.decodeEffect(
         nodes: Schema.Array(
           Schema.NullOr(
             Schema.Struct({
+              ...listQueueFields,
               id: Schema.String,
               isInMergeQueue: Schema.Boolean,
               autoMergeRequest: Schema.NullOr(Schema.Struct({})),
@@ -52,6 +104,7 @@ export function withGitHubMergeQueue<
   execute: GitHubCliShape["execute"],
   cwd: string,
   rows: ReadonlyArray<A>,
+  includeQueueStatus = false,
 ): Effect.Effect<ReadonlyArray<A>> {
   return Effect.gen(function* () {
     const byHost = new Map<string, Set<string>>();
@@ -63,7 +116,10 @@ export function withGitHubMergeQueue<
       ids.add(row.id);
       byHost.set(host, ids);
     }
-    const armed = new Map<string, boolean>();
+    const statuses = new Map<
+      string,
+      { autoMergeEnabled: boolean; mergeQueueStatus?: PullRequestMergeQueueStatus }
+    >();
     for (const [host, ids] of byHost) {
       const allIds = [...ids];
       for (let offset = 0; offset < allIds.length; offset += 100) {
@@ -71,22 +127,29 @@ export function withGitHubMergeQueue<
           cwd,
           host,
           args: ["api", "graphql", "--hostname", host, "--input", "-"],
-          stdin: encodeRequest({ query, variables: { ids: allIds.slice(offset, offset + 100) } }),
+          stdin: encodeRequest({
+            query: includeQueueStatus ? listQuery : query,
+            variables: { ids: allIds.slice(offset, offset + 100) },
+          }),
         }).pipe(
           Effect.flatMap((output) => decodeResponse(output.stdout)),
           Effect.map((response) => response.data.nodes),
           Effect.catch(() => Effect.succeed([])),
         );
         for (const node of nodes) {
-          if (node)
-            armed.set(`${host}/${node.id}`, node.isInMergeQueue || node.autoMergeRequest !== null);
+          if (!node) continue;
+          const mergeQueueStatus = includeQueueStatus ? listMergeQueueStatus(node) : undefined;
+          statuses.set(`${host}/${node.id}`, {
+            autoMergeEnabled: node.isInMergeQueue || node.autoMergeRequest !== null,
+            ...(mergeQueueStatus === undefined ? {} : { mergeQueueStatus }),
+          });
         }
       }
     }
     return rows.map((row) => {
       if (!row.id || row.state !== "open") return row;
-      const autoMergeEnabled = armed.get(`${canonicalHostFromUrl(row.url)}/${row.id}`);
-      return autoMergeEnabled === undefined ? row : { ...row, autoMergeEnabled };
+      const status = statuses.get(`${canonicalHostFromUrl(row.url)}/${row.id}`);
+      return status === undefined ? row : { ...row, ...status };
     });
   });
 }
