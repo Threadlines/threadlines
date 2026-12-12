@@ -120,6 +120,7 @@ describe("peer messages between independent local threads", () => {
                 .getThreadShellById(id)
                 .pipe(Effect.map(Option.getOrUndefined), Effect.orDie),
             listProjectThreads: () => Effect.die("Unexpected thread listing"),
+            listArchiveCandidates: () => Effect.die("Unexpected archive listing"),
             readProject: (id) =>
               harness.snapshotQuery
                 .getProjectShellById(id)

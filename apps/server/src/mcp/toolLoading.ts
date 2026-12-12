@@ -89,6 +89,7 @@ export function buildOnDemandToolInstructions(input: {
     "thread_agents",
   ]);
   const agents = named(["room_invite", "room_review", "room_hand_off", "room_available_agents"]);
+  const actions = named(["thread_request_action", "thread_archived"]);
   const alert = named(["alert_assistants"]);
   const choice = named(["ask_choice"]);
   const lines = [
@@ -109,6 +110,9 @@ export function buildOnDemandToolInstructions(input: {
       ? [
           `- Work with other threads: start and manage child threads, request a message to an independent thread, or read quiet messages addressed to you (${threads}).`,
         ]
+      : []),
+    ...(actions.length > 0
+      ? [`- Only when asked, request archive, restore or deletion (${actions}).`]
       : []),
     ...(agents.length > 0
       ? [

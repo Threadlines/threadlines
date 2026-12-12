@@ -50,9 +50,9 @@ const make = Effect.gen(function* () {
       threadId,
     });
 
-  const closeThreadTerminals = (threadId: ThreadDeletedEvent["payload"]["threadId"]) =>
+  const closeThreadTerminals = ({ payload: { threadId }, commandId }: ThreadDeletedEvent) =>
     logCleanupCauseUnlessInterrupted({
-      effect: terminalManager.close({ threadId, deleteHistory: true }),
+      effect: terminalManager.close({ threadId, deleteHistory: true }, commandId),
       message: "thread deletion cleanup skipped terminal close",
       threadId,
     });
@@ -70,7 +70,7 @@ const make = Effect.gen(function* () {
   ) {
     const { threadId } = event.payload;
     yield* deleteProviderThread(threadId);
-    yield* closeThreadTerminals(threadId);
+    yield* closeThreadTerminals(event);
     yield* forgetMcpAppCalls(threadId);
   });
 

@@ -58,6 +58,7 @@ import {
   parseChangeRequestUrl,
   pullRequestIdentityKey,
 } from "@threadlines/shared/sourceControl";
+import { unansweredThreadActionRequest } from "@threadlines/shared/threadActionRequest";
 import { resolveMainParticipantId } from "@threadlines/shared/threadParticipants";
 import {
   type ChildRequestRefusal,
@@ -76,6 +77,10 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
 import { childRequestCommandId, derivedUuid } from "../orchestration/childRequestIds.ts";
+import {
+  actionCallerRefusal,
+  actionTargetUnavailable,
+} from "../orchestration/threadActionDecisions.ts";
 import { isLinkFenced, linkFenceRefusal } from "../orchestration/linkFence.ts";
 import {
   agentWrapRefusal,
@@ -125,6 +130,8 @@ import { roomAgentEntries } from "./roomAgents.ts";
 import { roomCheckoutCwd } from "./roomToolHandlers.ts";
 import type {
   ThreadAgentsResult,
+  ThreadRequestActionResult,
+  ThreadArchivedResult,
   ThreadListResult,
   ThreadMoveResult,
   PeerSendResult,
@@ -154,6 +161,10 @@ export interface ThreadToolDeps {
   readonly listProjectThreads: (
     projectId: ProjectId,
   ) => Effect.Effect<ReadonlyArray<OrchestrationThreadShell>>;
+  /** Includes local archives. A failed lookup must not look like an empty archive. */
+  readonly listArchiveCandidates: (
+    projectId: ProjectId,
+  ) => Effect.Effect<ReadonlyArray<OrchestrationThreadShell> | null>;
   readonly readProject: (
     projectId: ProjectId,
   ) => Effect.Effect<
@@ -2633,6 +2644,181 @@ export function makeThreadToolHandlers(deps: ThreadToolDeps) {
     });
 
   // ---------------------------------------------------------------------------
+  // thread_request_action and thread_archived
+  // ---------------------------------------------------------------------------
+
+  /** The lookup and request both require this thread's current, unrestricted main turn. */
+  const actionCaller = (
+    scope: McpInvocationScope,
+    tool: "thread_request_action" | "thread_archived",
+  ) =>
+    Effect.gen(function* () {
+      const gated = yield* gate(scope, tool);
+      if ("refusal" in gated) return gated;
+      if (scope.toolDirectory !== undefined) {
+        return {
+          refusal: {
+            outcome: "not_allowed" as const,
+            detail: "Thread actions require a connection for one session.",
+          },
+        };
+      }
+      if (scope.outsideLimit !== undefined) {
+        return {
+          refusal: { outcome: "not_allowed" as const, detail: "Outside work limits this session." },
+        };
+      }
+      // A provider can call before the session records its active turn. Only wait
+      // for a turn already identified on the first read, never for the next one.
+      const { session, latestTurn } = gated.thread;
+      const originalTurn =
+        session?.activeTurnId ??
+        ((session?.status === "starting" || session?.status === "running") &&
+        latestTurn?.state === "running"
+          ? latestTurn.turnId
+          : null);
+      const caller =
+        originalTurn === null ? undefined : yield* latchCallerTurn(deps.readThread, scope);
+      if (
+        caller === undefined ||
+        !("turnId" in caller) ||
+        caller.turnId !== originalTurn ||
+        gated.thread.projectId !== caller.thread.projectId
+      ) {
+        return {
+          refusal: {
+            outcome: "refused" as const,
+            detail: "Use thread actions during your own turn.",
+          },
+        };
+      }
+      const detail = actionCallerRefusal(caller.thread, from(scope), caller.turnId);
+      if (detail !== null) return { refusal: { outcome: "not_allowed" as const, detail } };
+      return caller;
+    });
+
+  /** The decider resolves the exact target and records the request, never the user's answer. */
+  const threadRequestAction = (
+    scope: McpInvocationScope,
+    input: { readonly action: "archive" | "unarchive" | "delete"; readonly threadId: string },
+  ): Effect.Effect<ThreadRequestActionResult> =>
+    Effect.gen(function* () {
+      const caller = yield* actionCaller(scope, "thread_request_action");
+      if ("refusal" in caller) return caller.refusal;
+      const id = input.threadId;
+      if (
+        !id ||
+        id.trim() !== id ||
+        (input.action === "unarchive" && (id === "self" || id === scope.threadId))
+      ) {
+        return {
+          outcome: "refused",
+          detail: "Name one exact thread id. Use self only to archive or delete this thread.",
+        } satisfies ThreadRequestActionResult;
+      }
+      const targetThreadId = id === "self" ? scope.threadId : ThreadId.make(id);
+      const requested = {
+        outcome: "requested",
+        detail:
+          "Finish your reply without waiting. The user must confirm in the app. Nothing has been archived, restored or deleted yet.",
+      } satisfies ThreadRequestActionResult;
+      const alreadyRequested = (thread: OrchestrationThread) => {
+        const review = unansweredThreadActionRequest(thread.activities, caller.turnId);
+        return review?.action === input.action && review.targetThreadId === targetThreadId;
+      };
+      if (alreadyRequested(caller.thread)) return requested;
+      // Join concurrent calls by proposal, but give each attempt its own receipt.
+      // A refusal must not block another attempt after pending work finishes.
+      const key = derivedUuid(
+        "thread_request_action",
+        scope.threadId,
+        scope.participantId ?? "primary",
+        caller.turnId,
+        input.action,
+        targetThreadId,
+      );
+      return yield* deps.requests.join(key, () =>
+        Effect.gen(function* () {
+          const rejected = yield* dispatch({
+            type: "thread.action.request",
+            commandId: CommandId.make(`server:thread-action-request:${key}:${crypto.randomUUID()}`),
+            threadId: scope.threadId,
+            targetThreadId,
+            action: input.action,
+            callerTurnId: caller.turnId,
+            from: from(scope),
+            createdAt: yield* nowIso,
+          });
+          if (rejected !== undefined) {
+            // Another call may have recorded this proposal between our read and join.
+            const current = yield* deps.readThread(scope.threadId);
+            if (
+              !current ||
+              actionCallerRefusal(current, from(scope), caller.turnId) !== null ||
+              !alreadyRequested(current)
+            ) {
+              return rejected;
+            }
+          }
+          return requested;
+        }),
+      );
+    });
+
+  /** The page exposes only the matching local ids, titles and archive times. */
+  const threadArchived = (
+    scope: McpInvocationScope,
+    input: { readonly title?: string | undefined; readonly offset?: number | undefined },
+  ): Effect.Effect<ThreadArchivedResult> =>
+    Effect.gen(function* () {
+      const caller = yield* actionCaller(scope, "thread_archived");
+      if ("refusal" in caller) return { ...caller.refusal, threads: [] };
+      const projectId = caller.thread.projectId;
+      const shells = yield* deps.listArchiveCandidates(projectId);
+      if (shells === null) {
+        return {
+          outcome: "failed",
+          detail: "Unable to read this project's archives.",
+          threads: [],
+        } satisfies ThreadArchivedResult;
+      }
+      // Loading archived shells can take long enough for the speaker or project to change.
+      const current = yield* gate(scope, "thread_archived");
+      if ("refusal" in current) return { ...current.refusal, threads: [] };
+      if (
+        current.thread.projectId !== projectId ||
+        actionCallerRefusal(current.thread, from(scope), caller.turnId) !== null
+      ) {
+        return {
+          outcome: "not_allowed",
+          detail: "The requesting session changed during the lookup.",
+          threads: [],
+        } satisfies ThreadArchivedResult;
+      }
+      const title = input.title?.trim().toLowerCase() ?? "";
+      const offset = input.offset ?? 0;
+      const end = offset + THREAD_LIST_PROJECT_LIMIT;
+      const matches = shells
+        .flatMap((thread) =>
+          thread.projectId === projectId &&
+          thread.archivedAt !== null &&
+          !actionTargetUnavailable(thread) &&
+          thread.title.toLowerCase().includes(title)
+            ? [{ threadId: thread.id, title: thread.title, archivedAt: thread.archivedAt }]
+            : [],
+        )
+        .toSorted(
+          (a, b) =>
+            b.archivedAt.localeCompare(a.archivedAt) || a.threadId.localeCompare(b.threadId),
+        );
+      return {
+        outcome: "ok",
+        threads: matches.slice(offset, end),
+        ...(end < matches.length ? { nextOffset: end } : {}),
+      } satisfies ThreadArchivedResult;
+    });
+
+  // ---------------------------------------------------------------------------
   // thread_move (docs/design/fleet.md, Part 3b)
   // ---------------------------------------------------------------------------
 
@@ -2728,6 +2914,8 @@ export function makeThreadToolHandlers(deps: ThreadToolDeps) {
     thread_peer_inbox: threadPeerInbox,
     thread_stop: threadStop,
     thread_wrap: threadWrap,
+    thread_request_action: threadRequestAction,
+    thread_archived: threadArchived,
     thread_move: threadMove,
   };
 }

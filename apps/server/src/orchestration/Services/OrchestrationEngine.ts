@@ -25,6 +25,12 @@ import type {
 import type { OrchestrationCommandReceipt } from "../../persistence/Services/OrchestrationCommandReceipts.ts";
 import type { OrchestrationEventStoreShape } from "../../persistence/Services/OrchestrationEventStore.ts";
 
+export interface OrchestrationDispatchResult {
+  readonly sequence: number;
+  /** A repeated session approval wrote no new events and must not trigger cleanup. */
+  readonly replayed?: boolean;
+}
+
 /**
  * OrchestrationEngineShape - Service API for orchestration command and event flow.
  */
@@ -57,7 +63,7 @@ export interface OrchestrationEngineShape {
    */
   readonly dispatch: (
     command: OrchestrationCommand,
-  ) => Effect.Effect<{ sequence: number }, OrchestrationDispatchError, never>;
+  ) => Effect.Effect<OrchestrationDispatchResult, OrchestrationDispatchError, never>;
 
   /**
    * Read the receipt an earlier dispatch left for `commandId`, if any.

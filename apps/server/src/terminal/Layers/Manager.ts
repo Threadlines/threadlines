@@ -5418,16 +5418,119 @@ export const makeTerminalManagerWithOptions = Effect.fn("makeTerminalManagerWith
         }),
       );
 
+    // A tab can be claimed before it appears in the session list. Refuse an
+    // approval if any input is in flight, and refuse new input (including
+    // writes, which do not take the thread lock) until cleanup finishes.
+    const inputs = new Map<string, number>();
+    const reservations = new Map<string, { deletedBy?: string }>();
+    const reserveForThreadAction: TerminalManagerShape["reserveForThreadAction"] = (
+      ids,
+      deletion,
+    ) =>
+      Effect.acquireRelease(
+        Effect.map(readManagerState, (state) => {
+          for (const id of ids) {
+            if (inputs.has(id) || reservations.has(id)) return false;
+          }
+          for (const tab of state.sessions.values()) {
+            if (!ids.has(tab.threadId)) continue;
+            if (
+              tab.status === "starting" ||
+              (tab.status === "running" &&
+                (tab.hasRunningSubprocess ||
+                  tab.commandPendingPublished ||
+                  tab.commandRun !== null ||
+                  tab.followedInsert !== null ||
+                  tab.scriptPending ||
+                  // A shell builtin can wait for input without a subprocess.
+                  // After an Enter, wait for a prompt or a completion marker.
+                  tab.lineEditorActive === false ||
+                  (!tab.commandCompletionMarkersEnabled &&
+                    tab.commandGeneration > 0 &&
+                    tab.lineEditorPromptGeneration !== tab.commandGeneration) ||
+                  !hasCleanPromptLine(tab)))
+            )
+              return false;
+          }
+          for (const id of ids) {
+            reservations.set(
+              id,
+              deletion?.threadId === id ? { deletedBy: deletion.commandId } : {},
+            );
+          }
+          return true;
+        }),
+        (reserved, exit) =>
+          Effect.sync(() => {
+            if (!reserved) return;
+            for (const id of ids) {
+              if (id === deletion?.threadId && Exit.isSuccess(exit)) continue;
+              reservations.delete(id);
+            }
+          }),
+      );
+    const admit = <A, E, F>(id: string, work: Effect.Effect<A, E>, refused: () => F) =>
+      restartAdmission.admit(
+        Effect.acquireUseRelease(
+          Effect.suspend(() => {
+            if (reservations.has(id)) return Effect.fail(refused());
+            inputs.set(id, (inputs.get(id) ?? 0) + 1);
+            return Effect.void;
+          }),
+          () => work,
+          () =>
+            Effect.sync(() => {
+              const left = inputs.get(id)! - 1;
+              if (left) inputs.set(id, left);
+              else inputs.delete(id);
+            }),
+        ),
+      );
+    const guardInput =
+      <
+        Input extends Pick<TerminalOpenInput, "threadId" | "terminalId">,
+        Args extends unknown[],
+        A,
+        E,
+      >(
+        operation: (input: Input, ...args: Args) => Effect.Effect<A, E>,
+      ) =>
+      (input: Input, ...args: Args) =>
+        admit(
+          input.threadId,
+          operation(input, ...args),
+          () =>
+            new TerminalNotRunningError({
+              threadId: input.threadId,
+              terminalId: input.terminalId ?? DEFAULT_TERMINAL_ID,
+            }),
+        );
+
     return {
-      open: restartAdmission.guard(open),
-      write: restartAdmission.guard(write),
+      reserveForThreadAction,
+      open: guardInput(open),
+      write: guardInput(write),
       resize,
       clear,
-      restart: restartAdmission.guard(restart),
-      close,
-      resolveInterrupted: restartAdmission.guard(resolveInterrupted),
+      restart: guardInput(restart),
+      close: (input, deletedBy) =>
+        close(input).pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              if (deletedBy && reservations.get(input.threadId)?.deletedBy === deletedBy) {
+                reservations.delete(input.threadId);
+              }
+            }),
+          ),
+        ),
+      resolveInterrupted: guardInput(resolveInterrupted),
       resolvePortInUse: restartAdmission.guard(resolvePortInUse),
-      startCommandRun: restartAdmission.guard(startCommandRun),
+      startCommandRun: (input, onTabChosen) =>
+        admit(
+          input.threadId,
+          startCommandRun(input, onTabChosen),
+          () => new TerminalCommandRunError({ message: "This session is closing." }),
+        ),
       readCommandRunOutput,
       listShells: readManagerState.pipe(
         Effect.map((state) =>

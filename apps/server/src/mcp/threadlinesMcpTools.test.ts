@@ -107,6 +107,19 @@ describe("THREADLINES_MCP_TOOL_INVENTORY", () => {
     }
   });
 
+  it("hints at thread actions only for runtimes with access", () => {
+    const hint = (roomTools: string[]) =>
+      buildOnDemandToolInstructions({
+        roomPrefix: "mcp__threadlines_room__",
+        roomTools,
+      });
+    expect(hint(["thread_list"])).not.toContain("thread_request_action");
+    expect(hint(["thread_list"])).not.toContain("thread_archived");
+    const interactive = hint(["thread_request_action", "thread_archived"]);
+    expect(interactive).toContain("mcp__threadlines_room__thread_request_action");
+    expect(interactive).toContain("mcp__threadlines_room__thread_archived");
+  });
+
   it("advertises on-demand computer tools in ToolSearch hints and keeps static computer instructions compact", () => {
     const withComputer = buildOnDemandToolInstructions({
       browserPrefix: "mcp__threadlines_browser__",

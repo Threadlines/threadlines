@@ -4123,6 +4123,28 @@ const ThreadUnarchiveCommand = Schema.Struct({
   threadId: ThreadId,
 });
 
+/** Server only. A room tool may propose an action, never approve one. */
+const ThreadActionRequestCommand = Schema.Struct({
+  type: Schema.Literal("thread.action.request"),
+  commandId: CommandId,
+  threadId: ThreadId,
+  targetThreadId: ThreadId,
+  action: Schema.Literals(["archive", "unarchive", "delete"]),
+  callerTurnId: TurnId,
+  from: RoomAgentRef,
+  createdAt: IsoDateTime,
+});
+
+/** An app user's answer. The named target and action must match the saved card. */
+const ThreadActionRespondCommand = Schema.Struct({
+  type: Schema.Literal("thread.action.respond"),
+  commandId: CommandId,
+  threadId: ThreadId,
+  sourceThreadId: ThreadId,
+  activityId: EventId,
+  action: Schema.Literals(["archive", "unarchive", "delete", "dismiss"]),
+});
+
 const ThreadPinCommand = Schema.Struct({
   type: Schema.Literal("thread.pin"),
   commandId: CommandId,
@@ -4969,6 +4991,7 @@ const DispatchableClientOrchestrationCommand = Schema.Union([
   ThreadDeleteCommand,
   ThreadArchiveCommand,
   ThreadUnarchiveCommand,
+  ThreadActionRespondCommand,
   ThreadPinCommand,
   ThreadUnpinCommand,
   ThreadPullRequestAutomationSetCommand,
@@ -5025,6 +5048,7 @@ export const ClientOrchestrationCommand = Schema.Union([
   ThreadDeleteCommand,
   ThreadArchiveCommand,
   ThreadUnarchiveCommand,
+  ThreadActionRespondCommand,
   ThreadPinCommand,
   ThreadUnpinCommand,
   ThreadPullRequestAutomationSetCommand,
@@ -6547,6 +6571,7 @@ const ThreadTurnResendCommand = Schema.Struct({
 });
 
 const InternalOrchestrationCommand = Schema.Union([
+  ThreadActionRequestCommand,
   ThreadTurnResendCommand,
   ProjectGeneralChatsRelocateCommand,
   ThreadMoveStartCommand,

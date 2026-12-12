@@ -165,6 +165,7 @@ describe("ProjectSetupScriptRunner", () => {
                 clear: () => Effect.void,
                 restart: () => Effect.die(new Error("unused")),
                 close: () => Effect.void,
+                reserveForThreadAction: () => Effect.die(new Error("unused")),
                 subscribe: () => Effect.succeed(() => undefined),
                 startCommandRun: () =>
                   Effect.fail(
@@ -243,6 +244,7 @@ describe("ProjectSetupScriptRunner", () => {
                 clear: () => Effect.void,
                 restart: () => Effect.die(new Error("unused")),
                 close: () => Effect.void,
+                reserveForThreadAction: () => Effect.die(new Error("unused")),
                 subscribe: () => Effect.succeed(() => undefined),
                 startCommandRun: () =>
                   Effect.fail(

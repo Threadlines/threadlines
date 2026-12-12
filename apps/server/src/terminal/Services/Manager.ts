@@ -32,6 +32,7 @@ import type { PtyProcess } from "./PTY.ts";
 import * as Effect from "effect/Effect";
 import * as Context from "effect/Context";
 import * as Schema from "effect/Schema";
+import type * as Scope from "effect/Scope";
 
 export {
   TerminalCwdError,
@@ -204,9 +205,22 @@ export interface TerminalManagerShape {
   /**
    * Close an active terminal session.
    *
-   * When `terminalId` is omitted, closes all sessions for the thread.
+   * When `terminalId` is omitted, closes all sessions for the thread. Only
+   * the deletion reactor passes the command that owns a pending deletion.
    */
-  readonly close: (input: TerminalCloseInput) => Effect.Effect<void, TerminalError>;
+  readonly close: (
+    input: TerminalCloseInput,
+    deletedBy?: string | null,
+  ) => Effect.Effect<void, TerminalError>;
+
+  /**
+   * Refuse busy threads, otherwise keep new calls out until the review ends.
+   * After a successful delete the target stays held until its terminals close.
+   */
+  readonly reserveForThreadAction: (
+    ids: ReadonlySet<string>,
+    deletion?: { readonly threadId: string; readonly commandId: string },
+  ) => Effect.Effect<boolean, never, Scope.Scope>;
 
   /**
    * Settle the command a restart stopped in a tab, on every device: type it

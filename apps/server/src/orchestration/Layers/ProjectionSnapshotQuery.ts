@@ -92,6 +92,10 @@ import { liveSideTurnFields } from "@threadlines/shared/sideTurns";
 import { hasPendingSettingsChange } from "@threadlines/shared/settingsChangeState";
 import { hasPendingSecretRequest } from "@threadlines/shared/secretRequestState";
 import {
+  THREAD_ACTION_ANSWERED,
+  THREAD_ACTION_REQUESTED,
+} from "@threadlines/shared/threadActionRequest";
+import {
   awaitedChildRequestCount,
   hasPendingChildApproval,
   remoteChildrenOf,
@@ -868,17 +872,25 @@ const CommandRunJsonRow = Schema.Struct({
   json: Schema.fromJsonString(OrchestrationCommandRun),
 });
 
+function rowsByThread<Row extends { readonly threadId: string }, Item>(
+  rows: ReadonlyArray<Row>,
+  decode: (row: Row) => Item,
+): Map<string, Array<Item>> {
+  const byThread = new Map<string, Array<Item>>();
+  for (const row of rows) {
+    const items = byThread.get(row.threadId) ?? [];
+    items.push(decode(row));
+    byThread.set(row.threadId, items);
+  }
+  return byThread;
+}
+
 /** Suggested command rows grouped by thread, newest kept past the cap. */
 function commandItemsByThreadOf<Item>(
   rows: ReadonlyArray<{ readonly threadId: string; readonly json: Item }>,
   cap: number,
 ): Map<string, Array<Item>> {
-  const byThread = new Map<string, Array<Item>>();
-  for (const row of rows) {
-    const items = byThread.get(row.threadId) ?? [];
-    items.push(row.json);
-    byThread.set(row.threadId, items);
-  }
+  const byThread = rowsByThread(rows, (row) => row.json);
   for (const [threadId, items] of byThread) {
     byThread.set(threadId, items.slice(-cap));
   }
@@ -1396,6 +1408,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
         FROM ranked_activities
         WHERE activity_rank <= ${MAX_THREAD_ACTIVITIES}
           OR kind IN (
+            ${THREAD_ACTION_REQUESTED}, ${THREAD_ACTION_ANSWERED},
             'approval.requested', 'approval.resolved', 'provider.approval.respond.failed',
             'user-input.requested', 'user-input.resolved', 'provider.user-input.respond.failed', 'agent.requester-question'
           )
@@ -1444,9 +1457,9 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
   });
 
   const listThreadSubagentRows = SqlSchema.findAll({
-    Request: Schema.Void,
+    Request: Schema.Boolean,
     Result: ProjectionThreadSubagentDbRowSchema,
-    execute: () => sql`
+    execute: (liveOnly) => sql`
       SELECT
         thread_id AS "threadId", subagent_id AS "id", agent_thread_id AS "agentThreadId",
         parent_agent_thread_id AS "parentAgentThreadId",
@@ -1463,6 +1476,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
         result_event_sequence AS "resultEventSequence", live_event_sequence AS "liveEventSequence",
         created_at AS "createdAt", updated_at AS "updatedAt"
       FROM projection_thread_subagents
+      WHERE ${liveOnly ? 1 : 0} = 0 OR status IN ('starting', 'running', 'waiting')
       ORDER BY thread_id ASC, created_at ASC, subagent_id ASC
     `,
   });
@@ -2379,6 +2393,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           SELECT rowid FROM projection_thread_activities
           WHERE thread_id = ${threadId}
             AND kind IN (
+              ${THREAD_ACTION_REQUESTED}, ${THREAD_ACTION_ANSWERED},
               'approval.requested', 'approval.resolved', 'provider.approval.respond.failed',
               'user-input.requested', 'user-input.resolved', 'provider.user-input.respond.failed', 'agent.requester-question'
             )
@@ -2396,6 +2411,27 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           created_at ASC,
           activity_id ASC
       `,
+  });
+
+  // Startup needs only the latest turn's review and receipt. Start with active
+  // threads for an indexed lookup by thread and turn, without loading history.
+  const listThreadActionReviewRows = SqlSchema.findAll({
+    Request: Schema.Void,
+    Result: ProjectionThreadActivityDbRowSchema,
+    execute: () => sql`
+      SELECT
+        a.activity_id AS "activityId", a.event_sequence AS "eventSequence",
+        a.thread_id AS "threadId", a.turn_id AS "turnId",
+        a.side_turn_id AS "sideTurnId", a.participant_id AS "participantId",
+        a.tone, a.kind, a.summary, a.payload_json AS "payload", a.sequence,
+        a.created_at AS "createdAt"
+      FROM projection_threads AS t CROSS JOIN projection_thread_activities AS a
+      WHERE t.deleted_at IS NULL AND t.archived_at IS NULL
+        AND t.latest_turn_id IS NOT NULL
+        AND a.thread_id = t.thread_id AND a.turn_id = t.latest_turn_id
+        AND a.kind IN (${THREAD_ACTION_REQUESTED}, ${THREAD_ACTION_ANSWERED})
+      ORDER BY a.thread_id, a.event_sequence, a.sequence, a.created_at, a.activity_id
+    `,
   });
 
   const listThreadActivityRowsByTurn = SqlSchema.findAll({
@@ -2720,7 +2756,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
               ),
             ),
           ),
-          listThreadSubagentRows(undefined).pipe(
+          listThreadSubagentRows(false).pipe(
             Effect.mapError(
               toPersistenceSqlOrDecodeError(
                 "ProjectionSnapshotQuery.getSnapshot:listThreadSubagents:query",
@@ -3116,6 +3152,22 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
               ),
             ),
           ),
+          listThreadActionReviewRows(undefined).pipe(
+            Effect.mapError(
+              toPersistenceSqlOrDecodeError(
+                "ProjectionSnapshotQuery.getCommandReadModel:listThreadActionReviews:query",
+                "ProjectionSnapshotQuery.getCommandReadModel:listThreadActionReviews:decodeRows",
+              ),
+            ),
+          ),
+          listThreadSubagentRows(true).pipe(
+            Effect.mapError(
+              toPersistenceSqlOrDecodeError(
+                "ProjectionSnapshotQuery.getCommandReadModel:listLiveSubagents:query",
+                "ProjectionSnapshotQuery.getCommandReadModel:listLiveSubagents:decodeRows",
+              ),
+            ),
+          ),
         ]),
       )
       .pipe(
@@ -3132,8 +3184,12 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
             workflowRunRows,
             commandRequestRows,
             commandRunRows,
+            threadActionReviewRows,
+            liveSubagentRows,
           ]) =>
             Effect.sync(() => {
+              const reviews = rowsByThread(threadActionReviewRows, mapThreadActivityRow);
+              const liveSubagents = rowsByThread(liveSubagentRows, mapThreadSubagentRow);
               const pagesByThread = pagesByThreadOf(pageRows);
               // Only live runs: the decider acts on those (Stop, the revert
               // guard); finished ones are history, read from the projection.
@@ -3316,7 +3372,11 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
                   settingsRequests: row.settingsRequests ?? [],
                   ...(row.peerMessages ? { peerMessages: row.peerMessages } : {}),
                   secretRequests: row.secretRequests ?? [],
-                  activities: questionsByThread.get(row.threadId) ?? [],
+                  activities: [
+                    ...(questionsByThread.get(row.threadId) ?? []),
+                    ...(reviews.get(row.threadId) ?? []),
+                  ],
+                  subagents: liveSubagents.get(row.threadId) ?? [],
                   workflowRuns: workflowRunsByThread.get(row.threadId) ?? [],
                   checkpoints: [],
                   session: sessionByThread.get(row.threadId) ?? null,

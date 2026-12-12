@@ -2122,6 +2122,77 @@ it.layer(NodeServices.layer, { excludeTestServices: true })("TerminalManager", (
     ...overrides,
   });
 
+  it.effect("holds only the approved terminals and releases them after refusal or archive", () =>
+    Effect.gen(function* () {
+      const { manager, ptyAdapter } = yield* createManager();
+      const threadId = "thread-1";
+      const ids = new Set([threadId, "child"]);
+      yield* manager.open(openInput());
+      const refused = yield* Effect.scoped(
+        Effect.gen(function* () {
+          expect(
+            yield* manager.reserveForThreadAction(ids, { threadId, commandId: "delete" }),
+          ).toBe(true);
+          expect(yield* manager.reserveForThreadAction(ids)).toBe(false);
+          yield* Effect.flip(manager.write({ threadId, data: "go\r" }));
+          yield* Effect.flip(manager.open(openInput({ threadId: "child" })));
+          yield* Effect.flip(manager.restart(restartInput()));
+          yield* Effect.flip(manager.startCommandRun(commandRunInput()));
+          yield* manager.open(openInput({ threadId: "other" }));
+          expect(ptyAdapter.processes[0]?.writes).toEqual([]);
+          return yield* Effect.fail("refused");
+        }),
+      ).pipe(Effect.flip);
+      expect(refused).toBe("refused");
+      expect(yield* Effect.scoped(manager.reserveForThreadAction(ids))).toBe(true);
+      yield* manager.write({ threadId, data: "draft" });
+      expect(yield* Effect.scoped(manager.reserveForThreadAction(ids))).toBe(false);
+      expect(ptyAdapter.processes[0]?.writes).toEqual(["draft"]);
+    }),
+  );
+
+  it.effect(
+    "keeps only the deleted target reserved until its own reactor closes the terminals",
+    () =>
+      Effect.gen(function* () {
+        const { manager } = yield* createManager();
+        const threadId = "thread-1";
+        const ids = new Set([threadId, "child"]);
+        const deletion = { threadId, commandId: "delete" };
+        expect(yield* Effect.scoped(manager.reserveForThreadAction(ids, deletion))).toBe(true);
+        yield* manager.open(openInput({ threadId: "child" }));
+        yield* manager.close({ threadId, deleteHistory: true }, "other");
+        yield* Effect.flip(manager.open(openInput()));
+        yield* manager.close({ threadId, deleteHistory: true }, deletion.commandId);
+        expect(yield* Effect.scoped(manager.reserveForThreadAction(ids))).toBe(true);
+      }),
+  );
+
+  it.effect("refuses a thread action when a script or an in-flight command is claiming a tab", () =>
+    Effect.gen(function* () {
+      const { manager } = yield* createManager(50, {
+        platform: "darwin",
+        shellResolver: () => "/bin/zsh",
+      });
+      const ids = new Set(["thread-1"]);
+      const chosen = yield* Deferred.make<void>();
+      const resume = yield* Deferred.make<void>();
+      const run = yield* manager
+        .startCommandRun(commandRunInput(), () =>
+          Deferred.succeed(chosen, undefined).pipe(Effect.andThen(Deferred.await(resume))),
+        )
+        .pipe(Effect.forkChild);
+      yield* Deferred.await(chosen);
+      expect(yield* Effect.scoped(manager.reserveForThreadAction(ids))).toBe(false);
+      yield* Deferred.succeed(resume, undefined);
+      yield* Fiber.join(run);
+      expect(yield* Effect.scoped(manager.reserveForThreadAction(ids))).toBe(false);
+      const script = "script";
+      yield* manager.open(openInput({ threadId: script, reuseTerminalIds: [] }));
+      expect(yield* Effect.scoped(manager.reserveForThreadAction(new Set([script])))).toBe(false);
+    }),
+  );
+
   const collectRunUpdates = (manager: TerminalManagerShape) =>
     Effect.gen(function* () {
       const updates = yield* Ref.make<ReadonlyArray<TerminalCommandRunUpdate>>([]);
@@ -3387,6 +3458,42 @@ it.layer(NodeServices.layer, { excludeTestServices: true })("TerminalManager", (
       expect(running?.type === "activity" ? running.command : undefined).toBeNull();
     }),
   );
+
+  for (const signals of [true, false]) {
+    it.effect(
+      `refuses a thread action while a shell builtin still awaits input (prompt signals: ${signals})`,
+      () =>
+        Effect.gen(function* () {
+          const { manager, getEvents, ptyAdapter } = yield* createManager(5, {
+            platform: "linux",
+            shellResolver: () => (signals ? "/bin/zsh" : "/bin/sh"),
+            subprocessChecker: () => Effect.succeed(false),
+            subprocessPollIntervalMs: 20,
+          });
+          const ids = new Set(["thread-1"]);
+          yield* manager.open(openInput());
+          const shell = ptyAdapter.processes[0]!;
+          if (signals) yield* showPrompt(manager, shell);
+          expect(yield* Effect.scoped(manager.reserveForThreadAction(ids))).toBe(true);
+          yield* manager.write({ threadId: "thread-1", data: "read x\r" });
+          shell.emitData(signals ? "read x\u001b[?2004l\r\n" : "read x\r\n");
+          yield* waitFor(
+            Effect.map(getEvents, (events) =>
+              activityAfter(
+                events,
+                (e) => e.commandPending === true,
+                (e) => e.commandPending === false,
+              ),
+            ),
+            "1200 millis",
+          );
+          expect(yield* Effect.scoped(manager.reserveForThreadAction(ids))).toBe(false);
+          if (signals) shell.emitData("answer\r\n" + PROMPT_READY);
+          else yield* manager.close({ threadId: "thread-1" });
+          yield* waitFor(Effect.scoped(manager.reserveForThreadAction(ids)));
+        }),
+    );
+  }
 
   it.effect("marks an entered command busy until polling sees it run or end", () =>
     Effect.gen(function* () {
