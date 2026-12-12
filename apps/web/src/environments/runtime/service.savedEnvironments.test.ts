@@ -21,6 +21,7 @@ interface CapturedTransport {
   readonly url: () => Promise<string>;
   readonly handlers: {
     readonly onError: (message: string) => void;
+    readonly onRetryScheduled: (delayMs: number) => void;
     readonly onClose?: (
       event: { readonly code: number; readonly reason: string },
       context: { readonly intentional: boolean },
@@ -452,6 +453,7 @@ describe("saved environment startup", () => {
     const { startEnvironmentConnectionService, readEnvironmentConnection } =
       await import("./service");
 
+    const start = Date.now();
     const stop = startEnvironmentConnectionService(new QueryClient());
     await vi.advanceTimersByTimeAsync(200);
     expect(readEnvironmentConnection(savedRecord.environmentId)).toBeNull();
@@ -461,14 +463,21 @@ describe("saved environment startup", () => {
         "Can't reach Remote environment. It may be asleep, off, or offline. Threadlines will connect when it's back.",
     });
 
+    expect(savedEnvironmentRuntimeById[savedRecord.environmentId]?.nextRetryAtMs).toBe(
+      start + 1_000,
+    );
     // Still asleep at the first check.
     await vi.advanceTimersByTimeAsync(1_000);
     expect(mockFetchRemoteEnvironmentDescriptor).toHaveBeenCalledTimes(1);
     expect(readEnvironmentConnection(savedRecord.environmentId)).toBeNull();
 
+    expect(savedEnvironmentRuntimeById[savedRecord.environmentId]?.nextRetryAtMs).toBe(
+      start + 3_000,
+    );
     // Awake at the next one.
     await vi.advanceTimersByTimeAsync(2_000);
     expect(mockFetchRemoteEnvironmentDescriptor).toHaveBeenCalledTimes(2);
+    expect(savedEnvironmentRuntimeById[savedRecord.environmentId]?.nextRetryAtMs).toBeNull();
     expect(readEnvironmentConnection(savedRecord.environmentId)).not.toBeNull();
 
     await vi.advanceTimersByTimeAsync(60_000);
@@ -532,6 +541,25 @@ describe("saved environment startup", () => {
     // A refusal can also mean that computer couldn't check it just then.
     expect(mockRemoveSavedEnvironmentBearerToken).not.toHaveBeenCalled();
     stop();
+  });
+
+  it("clears the retry time when a ticket request fails before the socket opens", async () => {
+    const { reconnectSavedEnvironment } = await import("./service");
+    const { environmentId } = savedRecord;
+    await reconnectSavedEnvironment(environmentId);
+    const { handlers } = transports.at(-1)!;
+    handlers.onRetryScheduled(1_000);
+    expect(savedEnvironmentRuntimeById[environmentId]?.nextRetryAtMs).toBe(Date.now() + 1_000);
+
+    await vi.advanceTimersByTimeAsync(1_000);
+    handlers.onError("The computer refused the connection.");
+    expect(savedEnvironmentRuntimeById[environmentId]).toMatchObject({
+      connectionState: "error",
+      nextRetryAtMs: null,
+    });
+
+    handlers.onRetryScheduled(2_000);
+    expect(savedEnvironmentRuntimeById[environmentId]?.nextRetryAtMs).toBe(Date.now() + 2_000);
   });
 
   it("drops the connection and says why when a sign-in ends while connected", async () => {
@@ -656,6 +684,7 @@ describe("saved environment startup", () => {
 
     expect(mockFetchRemoteEnvironmentDescriptor).not.toHaveBeenCalled();
     expect(savedEnvironmentRuntimeById[savedRecord.environmentId]?.lastError).toBeNull();
+    expect(savedEnvironmentRuntimeById[savedRecord.environmentId]?.nextRetryAtMs).toBeNull();
     stop();
   });
 
@@ -838,9 +867,40 @@ describe("saved environment startup", () => {
       connectionState: "disconnected",
       lastError: expect.stringContaining("Can't reach"),
     });
+    expect(savedEnvironmentRuntimeById[environmentId]).toMatchObject({
+      relayIssue: "host-offline",
+      nextRetryAtMs: Date.now() + 30_000,
+    });
     finishClosing();
     await vi.advanceTimersByTimeAsync(1);
     expect(savedEnvironmentRuntimeById[environmentId]?.waitingToReconnect).toBe(true);
+  });
+
+  it("updates the relay retry time after a second failure and clears it on Stop trying", async () => {
+    const { environmentId } = relayRecord;
+    mockGetSavedEnvironmentRecord.mockReturnValue(relayRecord);
+    const { reconnectSavedEnvironment, disconnectSavedEnvironmentByUser } =
+      await import("./service");
+    await reconnectSavedEnvironment(environmentId);
+    const offline = () =>
+      transports
+        .at(-1)!
+        .handlers.onClose?.({ code: 4006, reason: "Host offline." }, { intentional: false });
+    offline();
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(savedEnvironmentRuntimeById[environmentId]?.nextRetryAtMs).toBeNull();
+    expect(transports).toHaveLength(2);
+    offline();
+    expect(savedEnvironmentRuntimeById[environmentId]?.nextRetryAtMs).toBe(Date.now() + 60_000);
+    await disconnectSavedEnvironmentByUser(environmentId);
+    expect(savedEnvironmentRuntimeById[environmentId]).toMatchObject({
+      disconnectedByUser: true,
+      waitingToReconnect: false,
+      nextRetryAtMs: null,
+      relayIssue: null,
+    });
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(transports).toHaveLength(2);
   });
 
   it("preserves relay v2 terminal and quota holds against follow-up NO_ROUTE, and wakes offline holds when host is online", async () => {
@@ -867,6 +927,10 @@ describe("saved environment startup", () => {
     await vi.advanceTimersByTimeAsync(50);
     const limitReason = savedEnvironmentRuntimeById[relayRecord.environmentId]?.lastError;
     expect(String(limitReason)).toContain("allowance");
+    expect(savedEnvironmentRuntimeById[relayRecord.environmentId]).toMatchObject({
+      relayIssue: "limit",
+      nextRetryAtMs: Date.now() - 50 + 900_000,
+    });
 
     transport?.handlers.onClose?.({ code: 4103, reason: "No route." }, { intentional: false });
     await vi.advanceTimersByTimeAsync(50);
@@ -878,6 +942,7 @@ describe("saved environment startup", () => {
     expect(savedEnvironmentRuntimeById[relayRecord.environmentId]).toMatchObject({
       replacedByAnotherWindow: true,
       waitingToReconnect: false,
+      nextRetryAtMs: null,
     });
 
     // 4006 HOST_OFFLINE enters an offline hold; wakeRelayEnvironmentIfHostOnline
@@ -891,6 +956,7 @@ describe("saved environment startup", () => {
     await vi.advanceTimersByTimeAsync(600);
     expect(readEnvironmentConnection(relayRecord.environmentId)).not.toBeNull();
 
+    expect(savedEnvironmentRuntimeById[relayRecord.environmentId]?.nextRetryAtMs).toBeNull();
     // markRelayV2AccessRemoved transitions into terminal requires-auth state.
     markRelayV2AccessRemoved(relayRecord.environmentId);
     await vi.advanceTimersByTimeAsync(50);
@@ -900,6 +966,10 @@ describe("saved environment startup", () => {
     });
     expect(readEnvironmentConnection(relayRecord.environmentId)).toBeNull();
 
+    expect(savedEnvironmentRuntimeById[relayRecord.environmentId]).toMatchObject({
+      relayIssue: "access-removed",
+      nextRetryAtMs: null,
+    });
     // When another tab re-pairs the computer with a new deviceId, the stale
     // revocation hold and requires-auth state lift and this tab reconnects.
     const repairedRecord = {

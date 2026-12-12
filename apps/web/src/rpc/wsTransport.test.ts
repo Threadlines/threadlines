@@ -295,10 +295,12 @@ describe("WsTransport", () => {
   });
 
   it("composes custom lifecycle handlers with default websocket state tracking", async () => {
+    const onRetryScheduled = vi.fn();
     const onOpen = vi.fn();
     const onClose = vi.fn();
     const transport = createTransport("ws://localhost:3020", {
       onOpen,
+      onRetryScheduled,
       onClose,
     });
 
@@ -336,6 +338,10 @@ describe("WsTransport", () => {
       });
     }, 2_000);
 
+    expect(onRetryScheduled).toHaveBeenCalledOnce();
+    const [delayMs] = onRetryScheduled.mock.calls[0]!;
+    expect(delayMs).toBeGreaterThanOrEqual(850);
+    expect(delayMs).toBeLessThanOrEqual(1_000);
     await transport.dispose();
   });
 

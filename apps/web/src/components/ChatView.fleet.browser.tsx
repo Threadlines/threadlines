@@ -366,6 +366,72 @@ describe("ChatView (full app): Fleet and computer links", () => {
     }
   });
 
+  it("shows why a computer disconnected and when it will retry", async () => {
+    const environmentId = FLEET_OFFLINE_ENVIRONMENT_ID;
+    const mounted = await mountChatView({
+      viewport: WIDE_FOOTER_VIEWPORT,
+      snapshot: createSnapshotForTargetUser({
+        targetMessageId: "msg-fleet-retry" as MessageId,
+        targetText: "fleet",
+      }),
+      initialPath: "/fleet",
+    });
+
+    try {
+      await waitForServerConfigToApply();
+      await saveFleetComputers([
+        {
+          environmentId,
+          label: "Windows PC",
+          os: "windows",
+          state: "disconnected",
+          relay: {
+            version: 2,
+            relayOrigin: "https://relay.test",
+            hostId: "h",
+            deviceId: "d",
+            hostPublicKey: "pk",
+          },
+        },
+      ]);
+      const runtime = useSavedEnvironmentRuntimeStore.getState();
+      runtime.patch(environmentId, {
+        waitingToReconnect: true,
+        relayIssue: "host-offline",
+        nextRetryAtMs: Date.now() + 29_000,
+        lastError:
+          "Can't reach Windows PC. It may be asleep, off, or offline. Threadlines will connect when it's back.",
+      });
+      const summary = page.getByTestId("fleet-summary");
+      await expect.element(summary).toMatchTextContent("Windows PC is offline.");
+      await expect.element(summary).toMatchTextContent("The relay can't reach it.");
+      await expect.element(summary).toMatchTextContent(/Relay retry in \d+s/);
+      await page.getByTestId(`fleet-node-${environmentId}`).click();
+      const group = page.getByTestId("fleet-connection-group");
+      await expect.element(group).toMatchTextContent(/Relay retry in \d+s/);
+      await expect.element(group).toMatchTextContent("Stop trying");
+
+      runtime.patch(environmentId, {
+        relayIssue: "replaced",
+        replacedByAnotherWindow: true,
+        waitingToReconnect: false,
+        nextRetryAtMs: null,
+      });
+      await expect.element(group).toMatchTextContent("Another window took over");
+      await expect.element(group).toMatchTextContent("Reconnect here");
+      await expect.element(group).not.toMatchTextContent("Relay retry");
+
+      runtime.patch(environmentId, {
+        connectionState: "connected",
+        replacedByAnotherWindow: false,
+      });
+      await expect.element(group).not.toMatchTextContent("Another window took over");
+      await expect.element(group).toMatchTextContent("Disconnect");
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
   it("names a computer whose sign-in ended and offers the way back from All computers", async () => {
     const mounted = await mountChatView({
       viewport: WIDE_FOOTER_VIEWPORT,
