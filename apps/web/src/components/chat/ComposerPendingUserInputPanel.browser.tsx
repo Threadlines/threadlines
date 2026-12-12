@@ -129,6 +129,75 @@ describe("ComposerPendingUserInputPanel", () => {
     await page.getByRole("button", { name: "Decline", exact: true }).click();
     expect(onRespond).toHaveBeenCalledWith("request-1", { action: "decline" });
   });
+
+  it("marks each selected tool option and keeps independent picks when the layout changes", async () => {
+    const onRespond = vi.fn();
+    await render(
+      <ComposerMcpElicitation
+        prompt={{
+          mode: "form",
+          serverName: "Reports",
+          message: "Choose a layout and any extras.",
+          fields: [
+            {
+              name: "layout",
+              title: "Layout",
+              type: "string",
+              required: true,
+              defaultValue: "portrait",
+              options: [
+                { label: "Portrait", value: "portrait" },
+                { label: "Landscape", value: "landscape" },
+                { label: "No preference", value: "undefined" },
+              ],
+            },
+            {
+              name: "extras",
+              title: "Extras",
+              type: "array",
+              required: false,
+              options: [
+                { label: "Photos", value: "photos" },
+                { label: "Costs", value: "costs" },
+              ],
+            },
+          ],
+        }}
+        disabled={false}
+        onRespond={onRespond}
+      />,
+    );
+
+    const option = (name: string) => page.getByRole("button", { name, exact: true });
+    const marked = (name: string, selected: boolean) => {
+      const button = option(name).element();
+      expect(button.getAttribute("aria-pressed")).toBe(String(selected));
+      const mark = button.querySelector('[aria-hidden="true"] svg');
+      if (selected) expect(mark).toBeVisible();
+      else expect(mark).toBeNull();
+    };
+    marked("Portrait", true);
+    marked("Photos", false);
+    await option("Portrait").click();
+    marked("Portrait", false);
+    marked("No preference", false);
+    await option("Portrait").click();
+    await option("Photos").click();
+    await option("Costs").click();
+    await option("Landscape").click();
+    marked("Portrait", false);
+    marked("Landscape", true);
+    marked("Photos", true);
+    marked("Costs", true);
+    await option("Costs").click();
+    marked("Costs", false);
+    await option("Submit").click();
+    expect(onRespond).toHaveBeenCalledExactlyOnceWith({
+      action: "accept",
+      content: { layout: "landscape", extras: ["photos"] },
+    });
+  });
+
   afterEach(async () => {
     await resetTestPage();
   });
