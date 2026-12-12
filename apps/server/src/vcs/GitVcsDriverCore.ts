@@ -68,6 +68,7 @@ import {
   parseRemoteNamesInGitOrder,
   parseRemoteRefWithRemoteNames,
 } from "../git/remoteRefs.ts";
+import { makeStoredWorktrees } from "./storedWorktrees.ts";
 import { ServerConfig } from "../config.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import { copyWorktreeIncludeFiles } from "./worktreeInclude.ts";
@@ -1279,7 +1280,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   const fastRefs = yield* makeGitFastRefs;
   const scratchIndexes = yield* makeScratchIndexes;
   const commandSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-  const { worktreesDir } = yield* ServerConfig;
+  const { worktreesDir, stateDir } = yield* ServerConfig;
   const serverSettings = yield* Effect.serviceOption(ServerSettingsService);
   const projectResolver = yield* makeCheckoutProjectResolver();
   const readServerSettings = (): Effect.Effect<ServerSettings> =>
@@ -1513,6 +1514,8 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     executeGit(operation, cwd, args, { allowNonZeroExit }).pipe(
       Effect.map((result) => result.stdout),
     );
+
+  const storedWorktrees = makeStoredWorktrees(stateDir, runGitStdout);
 
   const gitMutationSemaphores = new Map<string, Semaphore.Semaphore>();
   const gitMutationSemaphoreForCommonDir = (
@@ -5643,7 +5646,10 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
    * submodule, or gitignored files and zero `--assume-unchanged` /
    * `--skip-worktree` flags. Fails closed (`false`) on any inspection error.
    */
-  const checkWorktreeCleanIncludingIgnored = (worktreePath: string): Effect.Effect<boolean> =>
+  const checkWorktreeCleanIncludingIgnored = (
+    worktreePath: string,
+    rebuildDependencies = false,
+  ): Effect.Effect<boolean> =>
     Effect.all(
       [
         executeGit(
@@ -5675,7 +5681,8 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           statusRes === null ||
           statusRes.exitCode !== 0 ||
           statusRes.stdoutTruncated ||
-          statusRes.stdout.length > 0
+          (statusRes.stdout.length > 0 &&
+            !(rebuildDependencies && statusRes.stdout === "!! node_modules/\0"))
         ) {
           return false;
         }
@@ -5696,7 +5703,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
 
   const isWorktreeCleanIncludingIgnored: NonNullable<
     GitVcsDriver.GitVcsDriverShape["isWorktreeCleanIncludingIgnored"]
-  > = (input) => checkWorktreeCleanIncludingIgnored(input.path);
+  > = (input) => checkWorktreeCleanIncludingIgnored(input.path, input.rebuildDependencies);
 
   const branchShippingCache = new Map<string, BranchShipping>();
   const rememberBranchShipping = (key: string, shipping: BranchShipping): BranchShipping => {
@@ -6242,6 +6249,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       registrations,
       (registration) =>
         Effect.gen(function* () {
+          if (input.includePaths && !input.includePaths.has(registration.path)) return null;
           const realPath = yield* realPathOrSelf(registration.path);
           const isRoot = registration.bare || (mainRealPath !== null && realPath === mainRealPath);
           // Custom worktree directories use per-worktree admin provenance so
@@ -8536,7 +8544,10 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           }
           const [cleanAll, shipping] = yield* Effect.all(
             [
-              checkWorktreeCleanIncludingIgnored(target.resolvedPath),
+              checkWorktreeCleanIncludingIgnored(
+                target.resolvedPath,
+                input.storeForThread?.rebuildDependencies,
+              ),
               readBranchShipping(input.cwd, target.branch, createShippingBaseCache()),
             ],
             { concurrency: "unbounded" },
@@ -8565,6 +8576,48 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
 
         if (input.beforeRemove !== undefined) {
           yield* input.beforeRemove();
+        }
+
+        if (input.storeForThread) {
+          const owner = input.storeForThread;
+          if (
+            !input.requireCleanIncludingIgnored ||
+            target.branch !== owner.branch ||
+            (owner.rebuildDependencies && !owner.setupHash)
+          ) {
+            return yield* createGitCommandError(
+              "GitVcsDriver.storeWorktree",
+              input.cwd,
+              [],
+              "Worktree changed during verification.",
+            );
+          }
+          return yield* storedWorktrees.store(
+            input.cwd,
+            target.resolvedPath,
+            owner,
+            Effect.gen(function* () {
+              if (
+                !(yield* checkWorktreeCleanIncludingIgnored(
+                  target.resolvedPath,
+                  owner.rebuildDependencies,
+                ))
+              ) {
+                return yield* createGitCommandError(
+                  "GitVcsDriver.storeWorktree",
+                  input.cwd,
+                  [],
+                  "Worktree changed during verification.",
+                );
+              }
+              yield* removeWorktreeUnlocked({
+                cwd: input.cwd,
+                path: target.resolvedPath,
+                force: false,
+                unlock: false,
+              });
+            }),
+          );
         }
 
         // Pre-authorize optional local branch deletion against the exact branch
@@ -10101,6 +10154,25 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     setBranchUpstream: (input) => withListRefsInvalidation(input.cwd, setBranchUpstream(input)),
     removeWorktree: (input) => withListRefsInvalidation(input.cwd, removeWorktree(input)),
     isWorktreeCleanIncludingIgnored,
+    releaseUnusedStoredWorktrees: storedWorktrees.releaseUnused,
+    storedWorktreeOwner: storedWorktrees.owner,
+    restoreStoredWorktree: (input) =>
+      withListRefsInvalidation(
+        input.cwd,
+        withGitMutationPermitForCwd(
+          input.cwd,
+          storedWorktrees.restore(input, (record, recreateBranch) =>
+            createWorktree({
+              cwd: input.cwd,
+              path: input.path,
+              copyWorktreeInclude: record.copyWorktreeInclude,
+              refName: recreateBranch ? record.sha : record.branch,
+              ...(recreateBranch ? { newRefName: record.branch } : {}),
+            }),
+          ),
+        ),
+      ),
+
     listWorktreeSnapshots,
     restoreWorktreeSnapshot: (input) =>
       withListRefsInvalidation(input.cwd, restoreWorktreeSnapshot(input)),

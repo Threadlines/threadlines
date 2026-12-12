@@ -691,7 +691,7 @@ function stripDefaultServerSettings(current: unknown, defaults: unknown): unknow
 }
 
 const makeServerSettings = Effect.gen(function* () {
-  const { settingsPath, secretsDir } = yield* ServerConfig;
+  const { settingsPath, secretsDir, freshInstall } = yield* ServerConfig;
   const fs = yield* FileSystem.FileSystem;
   const pathService = yield* Path.Path;
   const secretStore = yield* ServerSecretStore;
@@ -1247,6 +1247,11 @@ const makeServerSettings = Effect.gen(function* () {
     }
 
     const startup = Effect.gen(function* () {
+      if (freshInstall && !(yield* readConfigExists)) {
+        yield* writeSemaphore.withPermits(1)(
+          applyPatchLocked(() => Effect.succeed({ worktreeStorageMode: "automatic" as const })),
+        );
+      }
       yield* startWatcher;
       yield* Cache.invalidate(settingsCache, cacheKey);
       yield* getSettingsFromCache;

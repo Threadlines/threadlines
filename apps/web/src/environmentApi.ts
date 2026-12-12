@@ -243,6 +243,7 @@ export function createEnvironmentApi(rpcClient: WsRpcClient): EnvironmentApi {
       listProjectMedia: rpcClient.orchestration.listProjectMedia,
       readChatMedia: rpcClient.orchestration.readChatMedia,
       getRevertPlan: rpcClient.orchestration.getRevertPlan,
+      readArchivedThread: rpcClient.orchestration.readArchivedThread,
       searchThreads: rpcClient.orchestration.searchThreads,
       getTurnActivities: rpcClient.orchestration.getTurnActivities,
       getArchivedShellSnapshot: rpcClient.orchestration.getArchivedShellSnapshot,

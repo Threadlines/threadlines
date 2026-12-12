@@ -10,7 +10,7 @@
  * - Events and projections of deleted threads (batched, once projected).
  * - `thread.activity-appended` events beyond the per-thread projection cap
  *   (`MAX_THREAD_ACTIVITIES`).
- * - Superseded rows in `projection_thread_activities` (exact-duplicate
+ * - Superseded rows in `projection_thread_activities` (redundant
  *   `tool.updated` rows covered by `tool.completed`, superseded
  *   `context-window.updated` and `account.rate-limits.updated` snapshots).
  * - Freed SQLite pages via bounded `PRAGMA incremental_vacuum` when
@@ -46,6 +46,10 @@ export interface StorageMaintenanceReport {
   readonly freePages: number;
   /** SQLite total page count after the run. */
   readonly totalPages: number;
+  /** Main database and reusable space. Excludes the write-ahead log. */
+  readonly databaseBytes: number;
+  readonly reusableBytes: number;
+  readonly historicalThreadsChecked: number;
   readonly durationMillis: number;
 }
 

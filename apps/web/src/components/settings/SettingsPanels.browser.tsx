@@ -7813,6 +7813,7 @@ describe("SourceControlSettingsPanel discovery states", () => {
           ...baseConfig.environment.capabilities,
           customWorktreesDirectory: true,
           automaticWorktreeCleanup: true,
+          worktreeStorage: true,
         },
       },
       settings: {
@@ -7862,6 +7863,14 @@ describe("SourceControlSettingsPanel discovery states", () => {
       });
       await expect.element(deleteBranchSwitch).toBeVisible();
       await expect.element(deleteBranchSwitch).not.toBeDisabled();
+      const storage = page.getByRole("combobox", { name: "Thread worktrees" });
+      await expect.element(storage).toHaveTextContent("Manual");
+      await storage.click();
+      await page.getByRole("option", { name: "Automatic", exact: true }).click();
+      await vi.waitFor(() => expect(latestConfig.settings.worktreeStorageMode).toBe("automatic"));
+      await expect
+        .element(page.getByRole("switch", { name: "Rebuild dependencies" }))
+        .not.toBeChecked();
       await deleteBranchSwitch.click();
       await vi.waitFor(() =>
         expect(updateSettingsSpy).toHaveBeenCalledWith({

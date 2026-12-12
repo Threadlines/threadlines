@@ -121,6 +121,11 @@ import { ServerSettingsService } from "../../serverSettings.ts";
 import { RESTART_CONTINUE_MESSAGE } from "../continueTurns.ts";
 import { APPROVAL_ACTIVITY_KINDS } from "@threadlines/shared/pendingRequests";
 import { VcsStatusBroadcaster } from "../../vcs/VcsStatusBroadcaster.ts";
+import {
+  ProjectSetupScriptRunner,
+  type ProjectSetupScriptRunnerShape,
+} from "../../project/Services/ProjectSetupScriptRunner.ts";
+import { setupHash } from "../../vcs/storedWorktrees.ts";
 import { GitWorkflowService, type GitWorkflowServiceShape } from "../../git/GitWorkflowService.ts";
 import {
   CheckpointStore,
@@ -211,6 +216,9 @@ describe("ProviderCommandReactor", () => {
   });
 
   async function createHarness(input?: {
+    readonly storedCheckout?: string;
+    readonly setup?: ProjectSetupScriptRunnerShape["runForThread"];
+    readonly restoreCheckout?: NonNullable<GitWorkflowServiceShape["restoreStoredWorktree"]>;
     readonly baseDir?: string;
     /** The project is a git checkout: each snapshot capture is recorded here. */
     readonly checkpointCaptures?: Array<ReadonlyArray<string>>;
@@ -757,7 +765,15 @@ describe("ProviderCommandReactor", () => {
       ),
       Layer.provideMerge(Layer.succeed(CheckpointStore, checkpointStore)),
       Layer.provideMerge(
+        Layer.succeed(ProjectSetupScriptRunner, {
+          runForThread: input?.setup ?? (() => Effect.die("unexpected setup")),
+        }),
+      ),
+      Layer.provideMerge(
         Layer.mock(GitWorkflowService)({
+          storedWorktreeOwner: (target) =>
+            Effect.succeed(input?.storedCheckout === target ? "thread-1" : null),
+          restoreStoredWorktree: input?.restoreCheckout ?? (() => Effect.succeed(null)),
           renameBranch,
         } satisfies Partial<GitWorkflowServiceShape>),
       ),
@@ -909,6 +925,131 @@ describe("ProviderCommandReactor", () => {
       drain,
     };
   }
+
+  it.each(["turn", "goal", "turn with tracked setup"])(
+    "restores the checkout before starting a %s and reports setup once",
+    async (request) => {
+      const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), "tl-restore-"));
+      const target = path.join(baseDir, "checkout");
+      const restored = vi.fn(() =>
+        Effect.sync(() => {
+          fs.mkdirSync(target);
+          return { setupHash: setupHash("install") };
+        }),
+      );
+      const started = {
+        status: "started" as const,
+        scriptName: "Setup",
+        scriptId: "setup",
+        cwd: target,
+        terminalId: "setup-tab",
+      };
+      const setup = vi.fn(() => Effect.succeed(started));
+      const h = await createHarness({
+        baseDir,
+        storedCheckout: target,
+        restoreCheckout: restored,
+        setup,
+      });
+      const threadId = ThreadId.make("thread-1");
+      if (request === "turn with tracked setup") {
+        // A short command can finish before the setup runner returns.
+        const createdAt = "2026-01-02T00:00:01.000Z";
+        setup.mockImplementationOnce(() =>
+          h.engine
+            .dispatch({
+              type: "thread.activity.append",
+              commandId: CommandId.make("setup-finished"),
+              threadId,
+              activity: {
+                id: EventId.make("setup-finished"),
+                kind: "setup-script.finished",
+                summary: "Setup script finished",
+                tone: "info",
+                turnId: null,
+                createdAt,
+                payload: { worktreePath: target },
+              },
+              createdAt,
+            })
+            .pipe(Effect.orDie, Effect.as({ ...started, recorded: true })),
+        );
+      }
+      await Effect.runPromise(
+        h.engine.dispatch({
+          type: "project.meta.update",
+          commandId: CommandId.make("configure-setup"),
+          projectId: asProjectId("project-1"),
+          scripts: [
+            {
+              id: "setup",
+              name: "Setup",
+              icon: "configure",
+              command: request === "goal" ? "changed" : "install",
+              runOnWorktreeCreate: true,
+            },
+          ],
+        }),
+      );
+      await Effect.runPromise(
+        h.engine.dispatch({
+          type: "thread.meta.update",
+          commandId: CommandId.make("store-branch"),
+          threadId,
+          branch: "topic",
+          worktreePath: target,
+        }),
+      );
+      await Effect.runPromise(Queue.offer(h.missingCheckouts, { cwd: target }));
+      if (request === "goal") {
+        await Effect.runPromise(
+          h.engine.dispatch({
+            type: "thread.goal.set",
+            commandId: CommandId.make("restore-goal"),
+            threadId,
+            objective: "Resume",
+            createdAt: "2026-01-02T00:00:00.000Z",
+          }),
+        );
+        await waitFor(() => h.setThreadGoal.mock.calls.length === 1);
+      } else
+        await Effect.runPromise(
+          h.engine.dispatch({
+            type: "thread.turn.start",
+            commandId: CommandId.make("resume-stored"),
+            threadId,
+            message: {
+              messageId: asMessageId("resume-stored"),
+              role: "user",
+              text: "Resume",
+              attachments: [],
+            },
+            interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+            runtimeMode: "approval-required",
+            createdAt: "2026-01-02T00:00:00.000Z",
+          }),
+        );
+      await waitFor(() => h.startSession.mock.calls.length > 0);
+      expect(restored).toHaveBeenCalledOnce();
+      expect(setup).toHaveBeenCalledTimes(request === "goal" ? 0 : 1);
+      const setupEvents = (await h.readModel()).threads[0]?.activities
+        .filter((a) => a.kind.startsWith("setup-script."))
+        .map((a) => a.kind);
+      expect(setupEvents).toEqual([
+        request === "goal"
+          ? "setup-script.skipped"
+          : request === "turn"
+            ? "setup-script.started"
+            : "setup-script.finished",
+      ]);
+      expect(h.startSession.mock.calls[0]?.[1]).toMatchObject({ cwd: target });
+      expect(
+        (await h.readModel()).threads[0]?.activities.some(
+          (a) => a.kind === "thread.checkout.missing",
+        ),
+      ).toBe(false);
+    },
+  );
 
   // The incident this guards: an agent merged its PR and deleted the worktree
   // it was running in. The next turn spawned into a directory that was gone and

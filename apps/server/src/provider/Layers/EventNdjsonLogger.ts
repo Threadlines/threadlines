@@ -29,6 +29,7 @@ const FLUSH_BUFFER_THRESHOLD = 32;
 const DEFAULT_MAX_BUFFERED_BYTES = 1024 * 1024;
 const GLOBAL_THREAD_SEGMENT = "_global";
 const LOG_SCOPE = "provider-observability";
+const DEFAULT_ROTATION_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1_000;
 const DEFAULT_LOG_CLEANUP_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1_000;
 const DEFAULT_LOG_CLEANUP_MAX_TOTAL_BYTES = 512 * 1024 * 1024;
 const DEFAULT_LOG_CLEANUP_PROTECT_RECENT_MS = 24 * 60 * 60 * 1_000;
@@ -120,6 +121,7 @@ export interface EventNdjsonLoggerOptions {
 export interface ProviderEventLogCleanupOptions {
   readonly nowMs?: number;
   readonly maxAgeMs?: number;
+  readonly maxRotationAgeMs?: number;
   readonly maxTotalBytes?: number;
   readonly protectRecentMs?: number;
   /** Returns true when a live logger owns `filePath` and cleanup must leave it alone. */
@@ -358,6 +360,8 @@ export function cleanupProviderEventLogDirectory(
     const readAt = yield* DateTime.now;
     const nowMs = options.nowMs ?? DateTime.toEpochMillis(readAt);
     const maxAgeMs = options.maxAgeMs ?? DEFAULT_LOG_CLEANUP_MAX_AGE_MS;
+    const maxRotationAgeMs =
+      options.maxRotationAgeMs ?? options.maxAgeMs ?? DEFAULT_ROTATION_MAX_AGE_MS;
     const maxTotalBytes = options.maxTotalBytes ?? DEFAULT_LOG_CLEANUP_MAX_TOTAL_BYTES;
     const protectRecentMs = options.protectRecentMs ?? DEFAULT_LOG_CLEANUP_PROTECT_RECENT_MS;
 
@@ -392,7 +396,7 @@ export function cleanupProviderEventLogDirectory(
         // resumed thread that wrote to or rotated this file after the initial
         // scan never loses newly written events.
         const freshResult = yield* Effect.tryPromise(() =>
-          fs.promises.stat(candidate.filePath),
+          fs.promises.lstat(candidate.filePath),
         ).pipe(Effect.result);
         if (Result.isFailure(freshResult)) {
           if (!isFileNotFoundError(freshResult.failure)) {
@@ -402,6 +406,7 @@ export function cleanupProviderEventLogDirectory(
         }
         const fresh = freshResult.success;
         if (
+          options.isFileActive?.(candidate.filePath) ||
           !fresh.isFile() ||
           fresh.ino !== candidate.ino ||
           fresh.size !== candidate.size ||
@@ -426,7 +431,7 @@ export function cleanupProviderEventLogDirectory(
     const statResults = yield* Effect.forEach(
       matchingPaths,
       (filePath) =>
-        Effect.tryPromise(() => fs.promises.stat(filePath)).pipe(
+        Effect.tryPromise(() => fs.promises.lstat(filePath)).pipe(
           Effect.map((stat): LogCleanupCandidate | null => {
             if (!stat.isFile()) {
               return null;
@@ -455,7 +460,8 @@ export function cleanupProviderEventLogDirectory(
       if (candidate === null) {
         continue;
       }
-      if (maxAgeMs >= 0 && nowMs - candidate.mtimeMs > maxAgeMs) {
+      const ageLimit = getLogRotationIndex(candidate.filePath) > 0 ? maxRotationAgeMs : maxAgeMs;
+      if (ageLimit >= 0 && nowMs - candidate.mtimeMs > ageLimit) {
         expired.push(candidate);
       } else {
         remaining.push(candidate);

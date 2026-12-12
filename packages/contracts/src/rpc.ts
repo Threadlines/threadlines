@@ -2411,6 +2411,15 @@ export const WsOrchestrationGetRevertPlanRpc = Rpc.make(ORCHESTRATION_WS_METHODS
   error: OrchestrationGetRevertPlanError,
 });
 
+export const WsOrchestrationReadArchivedThreadRpc = Rpc.make(
+  ORCHESTRATION_WS_METHODS.readArchivedThread,
+  {
+    payload: OrchestrationRpcSchemas.readArchivedThread.input,
+    success: OrchestrationRpcSchemas.readArchivedThread.output,
+    error: OrchestrationGetSnapshotError,
+  },
+);
+
 export const WsOrchestrationSearchThreadsRpc = Rpc.make(ORCHESTRATION_WS_METHODS.searchThreads, {
   payload: OrchestrationThreadSearchInput,
   success: OrchestrationRpcSchemas.searchThreads.output,
@@ -3634,6 +3643,7 @@ export const WsCoreRpcGroup = RpcGroup.make(
   WsOrchestrationReadChatMediaRpc,
   WsOrchestrationGetRevertPlanRpc,
   WsOrchestrationSearchThreadsRpc,
+  WsOrchestrationReadArchivedThreadRpc,
   WsOrchestrationGetTurnActivitiesRpc,
   WsOrchestrationReplayEventsRpc,
   WsOrchestrationGetArchivedShellSnapshotRpc,

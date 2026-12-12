@@ -286,6 +286,7 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
    * omit it; clients hide automatic worktree cleanup controls for them.
    */
   automaticWorktreeCleanup: Schema.optionalKey(Schema.Boolean),
+  worktreeStorage: Schema.optionalKey(Schema.Boolean),
   /**
    * The server scopes pull request identity, caching, and actions by canonical
    * hostname (accepting optional `host` on pull request references and

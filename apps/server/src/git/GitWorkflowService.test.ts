@@ -19,7 +19,11 @@ function makeLayer(input: { readonly detect: VcsDriverRegistry.VcsDriverRegistry
         detect: input.detect,
       }),
     ),
-    Layer.provide(Layer.mock(GitVcsDriver.GitVcsDriver)({})),
+    Layer.provide(
+      Layer.mock(GitVcsDriver.GitVcsDriver)({
+        storedWorktreeOwner: () => Effect.succeed("stored-owner"),
+      }),
+    ),
     Layer.provide(Layer.mock(GitManager.GitManager)({})),
   );
 }
@@ -144,6 +148,8 @@ describe("GitWorkflowService", () => {
       assert.isFalse(local.isRepo);
       assert.isTrue(local.pathMissing);
       assert.isTrue(full.pathMissing);
+      assert.equal(local.storedWorktreeThreadId, "stored-owner");
+      assert.equal(full.storedWorktreeThreadId, "stored-owner");
     }).pipe(
       Effect.provide(
         makeLayer({
@@ -181,7 +187,9 @@ describe("GitWorkflowService", () => {
           detect: () => Effect.succeed(null),
         }),
       ),
-      Layer.provide(Layer.mock(GitVcsDriver.GitVcsDriver)({})),
+      Layer.provide(
+        Layer.mock(GitVcsDriver.GitVcsDriver)({ storedWorktreeOwner: () => Effect.succeed(null) }),
+      ),
       Layer.provide(
         Layer.mock(GitManager.GitManager)({
           localStatus,

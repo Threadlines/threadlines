@@ -106,6 +106,41 @@ describe("EventNdjsonLogger", () => {
     }),
   );
 
+  it.effect(
+    "expires week-old rotations but keeps recent backups, open files and the primary log",
+    () =>
+      Effect.gen(function* () {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tl-log-age-"));
+        const nowMs = Date.now();
+        try {
+          for (const [suffix, days] of [
+            ["", 9],
+            [".1", 6],
+            [".2", 8],
+            [".3", 10],
+          ] as const) {
+            const file = path.join(dir, "thread.log" + suffix);
+            fs.writeFileSync(file, "data");
+            const time = (nowMs - days * 86400000) / 1000;
+            fs.utimesSync(file, time, time);
+          }
+          const result = yield* cleanupProviderEventLogDirectory(dir, {
+            nowMs,
+            isFileActive: (file) => file.endsWith(".3"),
+          });
+          assert.equal(result.deletedBytes, 4);
+          assert.equal(result.retainedBytes, 12);
+          assert.deepEqual(fs.readdirSync(dir).sort(), [
+            "thread.log",
+            "thread.log.1",
+            "thread.log.3",
+          ]);
+        } finally {
+          fs.rmSync(dir, { recursive: true, force: true });
+        }
+      }),
+  );
+
   it.effect("shrinks provider logs by deleting older unprotected files first", () =>
     Effect.gen(function* () {
       const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "t3-provider-log-cleanup-"));

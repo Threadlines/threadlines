@@ -60,6 +60,7 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
     otlpServiceName: "threadlines-server",
   } as const;
   const defaultConfigMetadata = {
+    freshInstall: expect.any(Boolean),
     appVersion: packageJson.version,
     ...defaultObservabilityConfig,
   } as const;

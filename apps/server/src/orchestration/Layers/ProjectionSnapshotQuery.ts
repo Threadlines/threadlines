@@ -4569,6 +4569,17 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
     listThreadsWithMove,
     listThreadIdsNeedingStartupReconciliation,
     isThreadWorkspacePathInUse,
+    hasStartedWorktreeSetup: (threadId, worktreePath, scriptId) =>
+      sql`
+      SELECT 1 FROM projection_thread_activities
+      WHERE thread_id = ${threadId} AND kind = 'setup-script.started'
+        AND json_extract(payload_json,'$.worktreePath') = ${worktreePath}
+        AND json_extract(payload_json,'$.scriptId') = ${scriptId}
+      LIMIT 1
+    `.pipe(
+        Effect.map((rows) => rows.length > 0),
+        Effect.mapError(toPersistenceSqlError("ProjectionSnapshotQuery.hasStartedWorktreeSetup")),
+      ),
     listActiveThreadWorkspacePaths,
     getThreadDetailById,
     getTurnActivities,

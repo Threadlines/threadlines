@@ -709,7 +709,7 @@ export function BranchToolbarBranchSelector({
           effectiveEnvMode,
           resolvedActiveBranch: resolvedActiveBranch ?? pendingWorktreeBaseLabel,
         }),
-    selectedCheckoutMissing,
+    selectedCheckoutMissing && branchStatusQuery.data?.storedWorktreeThreadId !== threadId,
   );
   const triggerDisabled =
     locked || (isBranchesSearchPending && refs.length === 0) || isBranchActionPending;

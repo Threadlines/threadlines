@@ -328,7 +328,7 @@ function PaletteRowContent(props: {
 
 function CommandPaletteResultTitle(props: { item: ResultItem; query: string }) {
   if (
-    !props.item.threadRef ||
+    (!props.item.threadRef && !props.item.archived) ||
     typeof props.item.title !== "string" ||
     !analyzeSearchText(props.item.title, props.query)
   ) {

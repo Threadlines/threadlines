@@ -35,6 +35,32 @@ const makeServerSettingsLayer = () =>
 
 it.layer(NodeServices.layer)("server settings", (it) => {
   it.effect(
+    "seeds automatic storage only on a fresh install and honors manual after a restart",
+    () =>
+      Effect.gen(function* () {
+        const config = yield* ServerConfig;
+        const load = (freshInstall: boolean) =>
+          Effect.gen(function* () {
+            const settings = yield* ServerSettingsService;
+            yield* settings.start;
+            const initial = yield* settings.readStored;
+            yield* settings.updateSettings({ worktreeStorageMode: "manual" });
+            return initial;
+          }).pipe(
+            Effect.provide(
+              Layer.fresh(ServerSettingsLive).pipe(
+                Layer.provide(Layer.succeed(ServerConfig, { ...config, freshInstall })),
+              ),
+            ),
+            Effect.scoped,
+          );
+        const fresh = yield* load(true);
+        assert.strictEqual(fresh.worktreeStorageMode, "automatic");
+        assert.strictEqual(fresh.worktreeRebuildDependencies, false);
+        assert.strictEqual((yield* load(false)).worktreeStorageMode, "manual");
+      }).pipe(Effect.provide(makeServerSettingsLayer())),
+  );
+  it.effect(
     "decodes legacy object-shaped textGenerationModelSelection.options from settings.json",
     () =>
       Effect.gen(function* () {

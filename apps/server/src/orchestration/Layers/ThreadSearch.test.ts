@@ -57,7 +57,7 @@ layer("ThreadSearch", (it) => {
             'thread-archived',
             'project-a',
             'Archived title',
-            NULL,
+            'fix/ui',
             NULL,
             NULL,
             '2026-07-13T08:00:00.000Z',
@@ -162,6 +162,33 @@ layer("ThreadSearch", (it) => {
       assert.match(allMatches.matches[0]?.snippet ?? "", /navbar spacing/i);
       assert.equal(allMatches.truncated, false);
 
+      const palette = yield* threadSearch.search({
+        query: "navbar",
+        includeArchived: true,
+        limit: 1,
+      });
+      assert.equal(palette.matches.length, 1);
+      assert.equal(palette.archivedThreads?.length, 1);
+      assert.equal(palette.archivedThreads?.[0]?.message?.messageId, "message-archived");
+      assert.equal(palette.archivedThreads?.[0]?.title, "Archived title");
+      for (const query of ["ui", "fix/ui", "Archived title", "title fix"]) {
+        const result = yield* threadSearch.search({ query, includeArchived: true, limit: 10 });
+        assert.deepStrictEqual(
+          result.archivedThreads?.map((thread) => thread.threadId),
+          ["thread-archived"],
+        );
+        assert.isUndefined(result.archivedThreads?.[0]?.message);
+      }
+      for (const query of ["navbar", "Archived title", "fix/ui"]) {
+        const result = yield* threadSearch.search({
+          query,
+          includeArchived: true,
+          projectIds: [ProjectId.make("project-b")],
+          limit: 10,
+        });
+        assert.deepStrictEqual(result.archivedThreads, []);
+      }
+
       const shortTokenMatch = yield* threadSearch.search({ query: "UI navbar", limit: 10 });
       assert.deepStrictEqual(
         shortTokenMatch.matches.map((match) => match.threadId),
@@ -184,6 +211,35 @@ layer("ThreadSearch", (it) => {
 
       const streamingMatches = yield* threadSearch.search({ query: "secret phrase", limit: 10 });
       assert.deepStrictEqual(streamingMatches.matches, []);
+    }),
+  );
+
+  it.effect("ranks older phrase matches ahead of more than a page of recent loose hits", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const threadSearch = yield* makeThreadSearch;
+      yield* sql`
+        WITH RECURSIVE numbers(n) AS (SELECT 0 UNION ALL SELECT n+1 FROM numbers WHERE n<20)
+        INSERT INTO projection_threads (thread_id, project_id, title, created_at, updated_at, archived_at)
+        SELECT 'phrase-' || n, 'project-c', 'Notes', '2026-01-01T00:00:00.000Z',
+          CASE WHEN n < 2 THEN '2026-01-01T00:00:00.000Z' ELSE '2026-07-01T00:00:00.000Z' END,
+          CASE WHEN n % 2 = 1 THEN '2026-07-02T00:00:00.000Z' END
+        FROM numbers
+      `;
+      yield* sql`
+        INSERT INTO projection_thread_messages (message_id,thread_id,role,text,is_streaming,created_at,updated_at)
+        SELECT 'message-' || thread_id, thread_id, 'user',
+          CASE WHEN thread_id IN ('phrase-0','phrase-1') THEN 'narrow bridge' ELSE 'bridge too narrow' END,
+          0,created_at,updated_at FROM projection_threads WHERE project_id = 'project-c'
+      `;
+      const result = yield* threadSearch.search({
+        query: "narrow bridge",
+        includeArchived: true,
+        limit: 1,
+      });
+      assert.equal(result.matches[0]?.threadId, "phrase-0");
+      assert.equal(result.archivedThreads?.[0]?.threadId, "phrase-1");
+      assert.equal(result.truncated, true);
     }),
   );
 
