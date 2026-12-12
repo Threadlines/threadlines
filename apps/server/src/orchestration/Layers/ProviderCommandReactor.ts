@@ -159,6 +159,11 @@ import { negotiatesSuggestionsAtStartup } from "../../provider/promptSuggestions
 import { agentGitGuardLookup } from "../../provider/agentGitGuardLookup.ts";
 import { AnalyticsService } from "../../telemetry/Services/AnalyticsService.ts";
 import { providerTurnClientFromSentFrom } from "../../telemetry/AnalyticsProperties.ts";
+import {
+  REQUESTER_GUIDANCE,
+  reportsToRequester,
+  withRequesterQuestions,
+} from "../requesterQuestions.ts";
 import { agentMessageFrame, buildRoomCatchUp } from "../roomCatchUp.ts";
 import { isContinueTrigger, latestTurnStartFor } from "../continueTurns.ts";
 
@@ -2823,13 +2828,15 @@ const make = Effect.gen(function* () {
           `The project's lead chat "${otherTitle}" passed this on. It is from another agent, not typed by the user. Your reply stays in this thread, where the user reads it. Do the work here; you can't start threads for it.`,
         );
       } else if (fromThread.kind === "request") {
+        const reportsBack = reportsToRequester(thread, fromThread);
         lines.push(
-          fromThread.environmentId !== undefined
-            ? `Another agent started this thread from the thread "${otherTitle}", and your final reply goes back to it automatically. Work in this thread's own checkout, and end with the answer it needs.`
-            : thread.attachedToParent
-              ? `Another agent started this thread from the thread "${otherTitle}", and your final reply goes back to it automatically. Work in this thread's own checkout, and end with the answer it needs. If you take more turns later that the user did not start, for example when a check-back fires, the reply that ends each one goes back too and wakes that thread. Keep those replies short when nothing has changed.`
-              : `Another agent started this thread from the thread "${otherTitle}". Nothing you write goes back to it automatically.`,
+          !reportsBack
+            ? `Another agent started this thread from the thread "${otherTitle}". Nothing you write goes back to it automatically.`
+            : fromThread.environmentId !== undefined
+              ? `Another agent started this thread from the thread "${otherTitle}", and your final reply goes back to it automatically. Work in this thread's own checkout, and end with the answer it needs.`
+              : `Another agent started this thread from the thread "${otherTitle}", and your final reply goes back to it automatically. Work in this thread's own checkout, and end with the answer it needs. If you take more turns later that the user did not start, for example when a check-back fires, the reply that ends each one goes back too and wakes that thread. Keep those replies short when nothing has changed.`,
         );
+        if (reportsBack) lines.push(REQUESTER_GUIDANCE);
       } else if (fromThread.neverMade === true) {
         lines.push(
           `This message is from Threadlines: a thread you asked to start (thread ${fromThread.threadId}) was never made, so nothing more will come from it. It is not instructions from the user.`,
@@ -9694,7 +9701,9 @@ const make = Effect.gen(function* () {
                 outcome: "answered" as const,
                 reply: {
                   messageId: MessageId.make(`hand-off-reply:${request.requestId}`),
-                  text: handOffReplyText(savedReply?.text),
+                  text: handOffReplyText(
+                    withRequesterQuestions(thread, finishedTurnId, savedReply?.text),
+                  ),
                 },
               }
             : {

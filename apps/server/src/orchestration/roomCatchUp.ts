@@ -23,6 +23,7 @@ import type {
   OrchestrationCheckpointSummary,
   OrchestrationMessage,
   OrchestrationRoomContextCursor,
+  OrchestrationThreadActivity,
   OrchestrationThreadParticipant,
   ModelSelection,
   ThreadParticipantId,
@@ -32,6 +33,7 @@ import { isAttachmentOnlyBootstrapPrompt } from "@threadlines/shared/fileAttachm
 import { isRoomThread, roomAgentKey } from "@threadlines/shared/threadParticipants";
 
 import { messageAuthor, reachedAgent } from "@threadlines/shared/messageAuthor";
+import { REQUESTER_GUIDANCE, withRequesterQuestions } from "./requesterQuestions.ts";
 import { handOffReplyText } from "./agentRequestDecisions.ts";
 
 /** Messages an agent joining late gets verbatim. */
@@ -47,6 +49,7 @@ export interface RoomCatchUpInput {
     readonly agentRole?: string | undefined;
     readonly participants: ReadonlyArray<OrchestrationThreadParticipant>;
     readonly messages: ReadonlyArray<OrchestrationMessage>;
+    readonly activities?: ReadonlyArray<OrchestrationThreadActivity>;
     /** What still waits to be sent: kept out of the note (`reachedAgent`). */
     readonly queuedFollowUps?: ReadonlyArray<{ readonly messageId: string }> | undefined;
     readonly agentRequests?: {
@@ -175,7 +178,7 @@ export function agentMessageFrame(
   const name = roomAgentName(thread, from.participantId, message);
   if (message.requestKind !== "reply") {
     return message.requestKind === "hand_off"
-      ? `The message below is from ${name}, handing this turn to you on the user's behalf. Do what it asks unless it goes against the user's instructions.`
+      ? `The message below is from ${name}, handing this turn to you on the user's behalf. Do what it asks unless it goes against the user's instructions. ${REQUESTER_GUIDANCE}`
       : undefined;
   }
   switch (repliedRequestKind(thread, message)) {
@@ -268,7 +271,16 @@ export function buildRoomCatchUp(input: RoomCatchUpInput): RoomCatchUp | undefin
               message.role === "assistant" &&
               message.sideTurnId === undefined &&
               ownerOf(message) === currentFrom.participantId &&
-              handOffReplyText(message.text) === current.text,
+              (handOffReplyText(message.text) === current.text ||
+                (message.turnId !== null &&
+                  thread.activities !== undefined &&
+                  handOffReplyText(
+                    withRequesterQuestions(
+                      { activities: thread.activities },
+                      message.turnId,
+                      message.text,
+                    ),
+                  ) === current.text)),
           );
   // Already in the agent's own conversation: its working turns and what was
   // said to it there. Side answers, even its own, ran in disposable forks.
@@ -399,6 +411,23 @@ export function buildRoomCatchUp(input: RoomCatchUpInput): RoomCatchUp | undefin
         const kind =
           message.requestKind === "hand_off" ? "hand-off" : (message.requestKind ?? "request");
         const status = `${from}'s ${kind} to ${to} ended with status "${outcome}".`;
+        // A failed hand-off sends no reply. Give its questions to the caller
+        // on its next turn without waking it or replaying a cancelled request.
+        if (
+          outcome === "failed" &&
+          message.requestKind === "hand_off" &&
+          message.fromAgent.participantId === participantId &&
+          thread.activities &&
+          input.lane === "main"
+        ) {
+          const questions = withRequesterQuestions(
+            { activities: thread.activities },
+            null,
+            undefined,
+            { handOffMessageId: message.id },
+          );
+          if (questions) return `${status}\n${text}\n${questions.slice(0, MESSAGE_CHAR_LIMIT)}`;
+        }
         // A cancelled reply was taken back. Older records lack notSent.
         return message.requestKind === "reply" && outcome === "cancelled"
           ? status

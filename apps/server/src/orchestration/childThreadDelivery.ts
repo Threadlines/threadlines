@@ -23,6 +23,7 @@ import {
 import { isOwedReport, owedReportKeyOf } from "@threadlines/shared/childThreads";
 
 import { childReportMessageId, childReportText } from "./childThreadDecisions.ts";
+import { withRequesterQuestions } from "./requesterQuestions.ts";
 import { turnStartingMessage } from "./continueTurns.ts";
 
 /** What the delivery rules read of a request, wherever it is kept. */
@@ -76,17 +77,27 @@ export type ChildDelivery =
       readonly error?: string;
     };
 
-/** A turn's last saved answer: its final assistant message with words in it. */
+/** Return the final answer together with any questions for the requester. */
 export function lastAnswerOfTurn(
-  thread: Pick<OrchestrationThread, "messages">,
-  turnId: TurnId,
+  thread: Pick<OrchestrationThread, "messages" | "activities">,
+  turnId: TurnId | null,
+  childRequestId?: ChildDeliveryRequest["requestId"],
 ): string | undefined {
-  return [...thread.messages]
-    .reverse()
-    .find(
-      (message) =>
-        message.role === "assistant" && message.turnId === turnId && message.text.trim().length > 0,
-    )?.text;
+  const answer =
+    turnId === null
+      ? undefined
+      : thread.messages.findLast(
+          (message) =>
+            message.role === "assistant" &&
+            message.turnId === turnId &&
+            message.text.trim().length > 0,
+        )?.text;
+  return withRequesterQuestions(
+    thread,
+    turnId,
+    answer,
+    childRequestId ? { childRequestId } : undefined,
+  );
 }
 
 const settleCommandId = (requestId: OrchestrationChildRequest["requestId"]) =>
@@ -111,13 +122,10 @@ function settle(
 
 /** What the child had said so far, for an answer cut short. */
 const partialAnswer = (
-  child: Pick<OrchestrationThread, "messages">,
+  child: Pick<OrchestrationThread, "messages" | "activities">,
   request: ChildDeliveryRequest,
 ) => {
-  const candidate =
-    request.candidateTurnId === undefined
-      ? undefined
-      : lastAnswerOfTurn(child, request.candidateTurnId);
+  const candidate = lastAnswerOfTurn(child, request.candidateTurnId ?? null, request.requestId);
   return candidate === undefined
     ? ""
     : `\n\nIts last reply before that:\n\n${childReportText(candidate)}`;
@@ -187,7 +195,7 @@ export function childDeliveryForTurnEnd(input: {
     return settle(
       request,
       "answered",
-      childReportText(lastAnswerOfTurn(child, end.turnId)),
+      childReportText(lastAnswerOfTurn(child, end.turnId, request.requestId)),
       end.turnId,
     );
   }
@@ -466,7 +474,7 @@ export function childDeliveryForQuietCandidate(
   return settle(
     request,
     "answered",
-    childReportText(lastAnswerOfTurn(child, request.candidateTurnId)),
+    childReportText(lastAnswerOfTurn(child, request.candidateTurnId, request.requestId)),
     request.candidateTurnId,
   );
 }
@@ -567,7 +575,7 @@ export function childDeliveryAfterRestart(
     return settle(
       request,
       "answered",
-      childReportText(lastAnswerOfTurn(child, finishedTurnId)),
+      childReportText(lastAnswerOfTurn(child, finishedTurnId, request.requestId)),
       finishedTurnId,
     );
   }

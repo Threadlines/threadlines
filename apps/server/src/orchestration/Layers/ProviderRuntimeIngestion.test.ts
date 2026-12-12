@@ -61,6 +61,8 @@ import { ProviderRuntimeIngestionLive } from "./ProviderRuntimeIngestion.ts";
 import { RealtimeVoiceDevicesLive } from "./RealtimeVoiceDevices.ts";
 import { RealtimeVoiceDevices } from "../Services/RealtimeVoiceDevices.ts";
 
+import { buildRoomCatchUp } from "../roomCatchUp.ts";
+import { childDeliveryForTurnEnd } from "../childThreadDelivery.ts";
 import { OrchestrationEngineService } from "../Services/OrchestrationEngine.ts";
 import { ProviderRuntimeIngestionService } from "../Services/ProviderRuntimeIngestion.ts";
 import { ProjectionSnapshotQuery } from "../Services/ProjectionSnapshotQuery.ts";
@@ -1060,9 +1062,169 @@ describe("ProviderRuntimeIngestion", () => {
     ).toBe("Because the retry cap is off by one.\n\nIt came in with the April change.");
   });
 
+  const fileQuestion = {
+    isBlocking: false,
+    responseMode: "message" as const,
+    canLeaveUnanswered: true,
+    questions: [
+      {
+        id: "part",
+        header: "Question",
+        question: "Could you resend part 1?",
+        options: [{ label: "Send patch", description: "Send patch" }],
+      },
+    ],
+  };
+
+  it.each(["report", "detached", "person", "steer", "blocking"] as const)(
+    "routes a Fleet question by the turn's sender (%s)",
+    async (source) => {
+      const harness = await createHarness();
+      const createdAt = "2026-01-01T00:00:00.000Z";
+      const threadId = asThreadId("windows");
+      const requestId = ChildRequestId.make("test-on-windows");
+      const messageId = asMessageId("test-request");
+      const turnId = asTurnId("test-turn");
+      const parent = asThreadId("parent");
+      const environmentId = EnvironmentId.make("mac");
+      const dispatch = (command: Parameters<typeof harness.engine.dispatch>[0]) =>
+        Effect.runPromise(harness.engine.dispatch(command));
+      await dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("windows-create"),
+        threadId,
+        projectId: asProjectId("project-1"),
+        title: "Windows",
+        modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5-codex" },
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        runtimeMode: "approval-required",
+        branch: null,
+        worktreePath: null,
+        createdAt,
+        remoteOrigin: {
+          linkDeviceId: "link",
+          environmentId,
+          environmentLabel: "Mac",
+          threadId: parent,
+          threadTitle: "Parent",
+        },
+      });
+      harness.setProviderSession({
+        provider: ProviderDriverKind.make("codex"),
+        status: "ready",
+        runtimeMode: "approval-required",
+        threadId,
+        createdAt,
+        updatedAt: createdAt,
+      });
+      await dispatch({
+        type: "thread.turn.start",
+        commandId: CommandId.make("test-request-start"),
+        threadId,
+        message: { messageId, role: "user", text: "Test this patch.", attachments: [] },
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        runtimeMode: "approval-required",
+        createdAt,
+        ...(source === "person"
+          ? {}
+          : {
+              fromThread: {
+                threadId: parent,
+                requestId,
+                kind: "request" as const,
+                environmentId,
+                ...(source === "detached" ? { noReport: true as const } : {}),
+              },
+            }),
+      });
+      await dispatch({
+        type: "thread.session.set",
+        commandId: CommandId.make("bind-test-turn"),
+        threadId,
+        turnStartedBy: { messageId },
+        createdAt,
+        session: {
+          threadId,
+          status: "running",
+          providerName: "codex",
+          runtimeMode: "approval-required",
+          activeTurnId: turnId,
+          updatedAt: createdAt,
+          lastError: null,
+        },
+      });
+      if (source === "steer") {
+        await dispatch({
+          type: "thread.follow-up.accept",
+          commandId: CommandId.make("accepted-steer"),
+          threadId,
+          turnId,
+          message: {
+            messageId: asMessageId("steering"),
+            role: "user",
+            text: "Ask me.",
+            attachments: [],
+          },
+          composer: "plain",
+          createdAt,
+        });
+      }
+      harness.emit({
+        type: "user-input.requested",
+        eventId: asEventId("ask-part"),
+        threadId,
+        turnId,
+        provider: ProviderDriverKind.make("codex"),
+        createdAt,
+        requestId: ApprovalRequestId.make("part-1"),
+        payload: source === "blocking" ? { questions: fileQuestion.questions } : fileQuestion,
+      });
+      await harness.drain();
+      const child = await waitForThread(
+        harness.readModel,
+        (entry) => entry.activities.some((a) => a.id === "ask-part"),
+        10000,
+        threadId,
+      );
+      const question = child.activities.find((a) => a.id === "ask-part");
+      if (source !== "report") {
+        expect(question?.kind).toBe("user-input.requested");
+        return;
+      }
+      expect(question?.kind).toBe("agent.requester-question");
+      expect(child.activities.some((a) => a.kind === "user-input.requested")).toBe(false);
+      const request = { requestId, childMessageId: messageId, status: "running" as const };
+      const expected = {
+        requestId,
+        reply: { text: expect.stringContaining("Could you resend part 1?\n- Send patch") },
+      };
+      for (const outcome of ["completed", "failed"] as const) {
+        expect(
+          childDeliveryForTurnEnd({
+            owned: [request],
+            child,
+            end: { turnId, outcome },
+            pendingMessageId: messageId,
+            awaitedBackgroundTaskCount: 0,
+          }),
+        ).toMatchObject(expected);
+      }
+      expect(
+        childDeliveryForTurnEnd({
+          owned: [{ ...request, status: "awaiting_background", candidateTurnId: turnId }],
+          child,
+          end: { turnId: asTurnId("background"), outcome: "completed" },
+          pendingMessageId: null,
+          continuesWaitingAnswer: true,
+          awaitedBackgroundTaskCount: 0,
+        }),
+      ).toMatchObject(expected);
+    },
+  );
+
   // A thread where the thread's own agent handed work to astra, and astra's
   // turn for it ended in `finalState`, after writing its answer.
-  async function handOffToAstra(finalState: "completed" | "failed") {
+  async function handOffToAstra(finalState: "completed" | "failed", ask = false) {
     const harness = await createHarness();
     const now = "2026-01-01T00:00:00.000Z";
     const threadId = asThreadId("thread-1");
@@ -1150,6 +1312,12 @@ describe("ProviderRuntimeIngestion", () => {
         ...event,
       } as never);
     astraEvent("evt-astra-started", { type: "turn.started" });
+    if (ask)
+      astraEvent("evt-astra-question", {
+        type: "user-input.requested",
+        requestId: ApprovalRequestId.make("room-question"),
+        payload: fileQuestion,
+      });
     astraEvent("evt-astra-1", {
       type: "content.delta",
       itemId: "msg-astra",
@@ -1192,6 +1360,35 @@ describe("ProviderRuntimeIngestion", () => {
     expect(
       thread.messages.find((message) => message.id === "hand-off-request")?.requestOutcome,
     ).toBe("answered");
+  });
+
+  it("returns a question with the later answer to the room agent that handed off", async () => {
+    const { thread, requestId } = await handOffToAstra("completed", true);
+    const reply = thread.messages.find((message) => message.id === `hand-off-reply:${requestId}`);
+    expect(reply?.text).toContain("Could you resend part 1?");
+    expect(reply?.text).toContain("Fixed the retry tests.");
+    expect(thread.activities.some((a) => a.kind === "user-input.requested")).toBe(false);
+  });
+
+  it("keeps a failed hand-off's question for the caller's next turn without waking it", async () => {
+    const { thread, requestId } = await handOffToAstra("failed", true);
+    expect(thread.messages.some((message) => message.id === `hand-off-reply:${requestId}`)).toBe(
+      false,
+    );
+    expect(thread.activities.some((a) => a.kind === "user-input.requested")).toBe(false);
+    const input = {
+      thread,
+      messageId: asMessageId("next-turn"),
+      participantId: null,
+      cursor: null,
+      lane: "main" as const,
+    };
+    const caughtUp = buildRoomCatchUp(input);
+    expect(caughtUp?.note).toContain("Could you resend part 1?");
+    expect(
+      buildRoomCatchUp({ ...input, cursor: { conversationId: "caller", ...caughtUp!.cursor } })
+        ?.note,
+    ).toBeUndefined();
   });
 
   it("fails a hand-off whose turn failed, and sends no reply", async () => {

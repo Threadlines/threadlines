@@ -27,6 +27,9 @@ export const PLAN_ACTIVITY_KIND = "turn.plan.updated";
  *  bound. The newest are kept. */
 export const MAX_RETAINED_PLAN_UPDATES = 100;
 
+export const REQUESTER_QUESTION = "agent.requester-question";
+const MAX_RETAINED_REQUESTER_QUESTIONS = 16;
+
 /**
  * Keeps the newest `recentLimit` of `orderedActivities` (callers pass them in
  * thread order) plus any older activity the UI still needs: open prompts and
@@ -42,6 +45,16 @@ export function retainThreadActivities<
       ...collectOpenPendingRequests(orderedActivities, USER_INPUT_ACTIVITY_KINDS),
     ].map(({ activity }) => activity),
   );
+  // A child may do a lot of work after asking. Its report still needs the
+  // questions when it finishes, even if the recent window has moved on.
+  let remaining = MAX_RETAINED_REQUESTER_QUESTIONS;
+  for (let index = orderedActivities.length - 1; index >= 0 && remaining > 0; index -= 1) {
+    const activity = orderedActivities[index]!;
+    if (activity.kind === REQUESTER_QUESTION) {
+      retained.add(activity);
+      remaining -= 1;
+    }
+  }
   const latestPlan = orderedActivities.findLast((activity) => activity.kind === PLAN_ACTIVITY_KIND);
   if (latestPlan) {
     retained.add(latestPlan);

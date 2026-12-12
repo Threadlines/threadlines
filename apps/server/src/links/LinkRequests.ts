@@ -973,6 +973,7 @@ const make = Effect.gen(function* () {
                 threadId: input.parent.threadId,
                 requestId,
                 kind: "request",
+                ...(!input.reportBack ? { noReport: true as const } : {}),
                 environmentId: input.parent.environmentId,
               },
               requestCeiling: {
