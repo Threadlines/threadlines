@@ -345,6 +345,22 @@ describe("WsTransport", () => {
     await transport.dispose();
   });
 
+  it("uses the saved computer's delay for the socket and the countdown", async () => {
+    const onRetryScheduled = vi.fn();
+    const transport = createTransport("ws://localhost:3020", {
+      reportsAppConnection: false,
+      getRetryDelayMs: () => 30 * 60_000,
+      onRetryScheduled,
+    });
+    await waitFor(() => expect(sockets).toHaveLength(1));
+    getSocket().open();
+    getSocket().close(1012, "service restart");
+    await waitFor(() => expect(onRetryScheduled).toHaveBeenCalledWith(30 * 60_000));
+    await new Promise((resolve) => setTimeout(resolve, 1_100));
+    expect(sockets).toHaveLength(1);
+    await transport.dispose();
+  });
+
   it("keeps another computer's socket out of the app's own connection state", async () => {
     const app = createTransport("ws://localhost:3020");
     await waitFor(() => {

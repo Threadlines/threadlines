@@ -81,6 +81,12 @@ import {
 } from "./catalog";
 import { createEnvironmentConnection, type EnvironmentConnection } from "./connection";
 import { isPendingRelayJoin } from "./relayJoins";
+import { stopRelayOnlineWatch, stopRelayOnlineWatches, watchRelayOnline } from "./relayOnlineWatch";
+import {
+  NORMAL_RETRY_WINDOW_MS,
+  SAVED_RETRY_WINDOW_MS,
+  savedRetryDelayMs,
+} from "./savedRetryPolicy";
 import {
   bindThreadRowIntentPrewarm as bindThreadRowIntentPrewarmTo,
   createThreadDetailSubscriptions,
@@ -111,7 +117,10 @@ import {
   notifySourceControlEnvironmentReconnected,
   observeServerSourceControlAuthRevision,
 } from "../../lib/sourceControlAuthEvents";
-import { TransportRequestRetriesExhaustedError } from "../../rpc/transportError";
+import {
+  TransportRequestRetriesExhaustedError,
+  TransportUrlUnavailableError,
+} from "../../rpc/transportError";
 import { getWsConnectionStatus, getWsReconnectDelayMsForRetry } from "../../rpc/wsConnectionState";
 import { WsTransport } from "../../rpc/wsTransport";
 import { createWsRpcClient, type WsRpcClient } from "../../rpc/wsRpcClient";
@@ -792,6 +801,7 @@ function isCurrentSavedEnvironmentClient(environmentId: EnvironmentId, client: W
 function setRuntimeConnecting(environmentId: EnvironmentId) {
   useSavedEnvironmentRuntimeStore.getState().patch(environmentId, {
     connectionState: "connecting",
+    retriesPaused: false,
     serverConfigStale: true,
     replacedByAnotherWindow: false,
     nextRetryAtMs: null,
@@ -802,9 +812,11 @@ function setRuntimeConnecting(environmentId: EnvironmentId) {
 }
 
 function setRuntimeConnected(environmentId: EnvironmentId) {
+  clearRetryWindow(environmentId);
   const connectedAt = isoNow();
   useSavedEnvironmentRuntimeStore.getState().patch(environmentId, {
     connectionState: "connected",
+    retriesPaused: false,
     authState: "authenticated",
     connectedAt,
     disconnectedAt: null,
@@ -870,6 +882,83 @@ const relayOfflineAttempts = new Map<EnvironmentId, number>();
 const RELAY_OFFLINE_RETRY_MS = [30_000, 60_000, 120_000, 300_000] as const;
 const RELAY_LIMIT_RETRY_MS = 15 * 60_000;
 
+// One deadline for the whole outage. A failed handshake can move from the
+// socket to a relay hold or a direct check without starting the clock over.
+const retryDeadlines = new Map<EnvironmentId, ReturnType<typeof setTimeout>>();
+
+function clearRetryWindow(environmentId: EnvironmentId): void {
+  stopRelayOnlineWatch(environmentId);
+  clearRetryDeadline(environmentId);
+}
+
+function clearRetryDeadline(environmentId: EnvironmentId): void {
+  const timer = retryDeadlines.get(environmentId);
+  if (timer === undefined) return;
+  clearTimeout(timer);
+  retryDeadlines.delete(environmentId);
+  useSavedEnvironmentRuntimeStore.getState().patch(environmentId, { retryStartedAtMs: null });
+}
+
+function savedRetryDelay(environmentId: EnvironmentId, normalMs: number): number {
+  const store = useSavedEnvironmentRuntimeStore.getState();
+  const startedAt = store.byId[environmentId]?.retryStartedAtMs;
+  if (startedAt != null) return savedRetryDelayMs(Date.now() - startedAt, normalMs);
+  const now = Date.now();
+  const timer = setTimeout(() => pauseSavedRetries(environmentId), SAVED_RETRY_WINDOW_MS);
+  retryDeadlines.set(environmentId, timer);
+  store.patch(environmentId, { retryStartedAtMs: now });
+  return normalMs;
+}
+
+// Check the clock on wake as well. A laptop can sleep through the deadline
+// and run an older retry timer first when it wakes.
+function pauseSavedRetries(environmentId: EnvironmentId): boolean {
+  const store = useSavedEnvironmentRuntimeStore.getState();
+  const runtime = store.byId[environmentId];
+  if (!runtime) return false;
+  if (runtime.retriesPaused) return true;
+  const start = runtime.retryStartedAtMs;
+  if (start == null || Date.now() - start < SAVED_RETRY_WINDOW_MS) return false;
+  clearRetryDeadline(environmentId);
+  if (
+    !getSavedEnvironmentRecord(environmentId) ||
+    runtime.disconnectedByUser ||
+    runtime.authState === "requires-auth" ||
+    runtime.replacedByAnotherWindow ||
+    runtime.connectionState === "connected"
+  ) {
+    return false;
+  }
+  clearRelayHold(environmentId);
+  relayOfflineAttempts.delete(environmentId);
+  void detachSavedEnvironment(environmentId).catch(() => undefined);
+  store.patch(environmentId, {
+    retriesPaused: true,
+    waitingToReconnect: false,
+    nextRetryAtMs: null,
+    lastError: null,
+    lastErrorAt: null,
+  });
+  return true;
+}
+
+function nextRetryAt(environmentId: EnvironmentId, delayMs: number): number | null {
+  const start = useSavedEnvironmentRuntimeStore.getState().byId[environmentId]?.retryStartedAtMs;
+  const next = Date.now() + delayMs;
+  return start != null && next >= start + SAVED_RETRY_WINDOW_MS ? null : next;
+}
+
+/** After the short recovery period, a scheduled attempt already checks all
+ * routes. Ordinary tab changes and extra route probes must not undo the delay. */
+function skipBackgroundWake(environmentId: EnvironmentId): boolean {
+  const runtime = useSavedEnvironmentRuntimeStore.getState().byId[environmentId];
+  return (
+    runtime?.retriesPaused === true ||
+    (runtime?.retryStartedAtMs != null &&
+      Date.now() - runtime.retryStartedAtMs >= NORMAL_RETRY_WINDOW_MS)
+  );
+}
+
 function isRelayHeld(environmentId: EnvironmentId): boolean {
   const hold = relayHolds.get(environmentId);
   return hold !== undefined && hold.until > Date.now();
@@ -925,7 +1014,7 @@ function runRelayDirectUpgradeProbe(environmentId: EnvironmentId): void {
       const latest = useSavedEnvironmentRuntimeStore.getState().byId[environmentId];
       if (latest?.connectionState === "connected" && latest.route === "relay") {
         relayDirectUpgradePending.add(environmentId);
-        void reconnectSavedEnvironment(environmentId).catch(() => {
+        void retrySavedEnvironment(environmentId).catch(() => {
           relayDirectUpgradePending.delete(environmentId);
         });
       }
@@ -1030,19 +1119,20 @@ function waitForUnreachableSavedEnvironment(record: SavedEnvironmentRecord, erro
 function scheduleUnreachableSavedEnvironmentCheck(
   environmentId: EnvironmentId,
   attempt: number,
-  delayMs = getWsReconnectDelayMsForRetry(attempt),
+  delayMs = savedRetryDelay(environmentId, getWsReconnectDelayMsForRetry(attempt)),
 ): void {
   const previous = unreachableSavedEnvironments.get(environmentId);
   if (previous?.timer) clearTimeout(previous.timer);
   const entry: UnreachableSavedEnvironment = { attempt, timer: null };
   entry.timer = setTimeout(() => {
     entry.timer = null;
+    if (pauseSavedRetries(environmentId)) return;
     void checkUnreachableSavedEnvironment(environmentId, entry);
   }, delayMs);
   unreachableSavedEnvironments.set(environmentId, entry);
   useSavedEnvironmentRuntimeStore.getState().patch(environmentId, {
     waitingToReconnect: true,
-    nextRetryAtMs: Date.now() + delayMs,
+    nextRetryAtMs: nextRetryAt(environmentId, delayMs),
   });
 }
 
@@ -1060,8 +1150,9 @@ function stopWaitingForUnreachableSavedEnvironment(environmentId: EnvironmentId)
  * Check every computer waiting to answer right away, starting its backoff
  * over. One whose check is already out is left to finish it.
  */
-function checkUnreachableSavedEnvironmentsNow(): void {
+function checkUnreachableSavedEnvironmentsNow(online: boolean): void {
   for (const [environmentId, entry] of unreachableSavedEnvironments) {
+    if (!online && skipBackgroundWake(environmentId)) continue;
     if (entry.timer !== null) {
       scheduleUnreachableSavedEnvironmentCheck(environmentId, 0, 0);
     }
@@ -1090,7 +1181,7 @@ async function checkUnreachableSavedEnvironment(
   }
   // It answers, so connect the way Reconnect does. If that still finds it
   // unreachable, the failure schedules the next check.
-  await reconnectSavedEnvironment(environmentId).then(
+  await retrySavedEnvironment(environmentId).then(
     () => {
       if (isCurrent()) stopWaitingForUnreachableSavedEnvironment(environmentId);
     },
@@ -1160,7 +1251,7 @@ function probeHeldRelayDirectRoutes(environmentId: EnvironmentId, hold: RelayHol
     .then((route) => {
       if (!route || relayHolds.get(environmentId) !== hold) return;
       clearRelayHold(environmentId);
-      void reconnectSavedEnvironment(environmentId).catch(() => undefined);
+      void retrySavedEnvironment(environmentId).catch(() => undefined);
     })
     .catch(() => undefined)
     .finally(() => {
@@ -1171,19 +1262,19 @@ function probeHeldRelayDirectRoutes(environmentId: EnvironmentId, hold: RelayHol
 function holdRelayEnvironment(
   environmentId: EnvironmentId,
   issue: NonNullable<SavedEnvironmentRuntimeState["relayIssue"]>,
-  delayMs: number,
+  normalDelayMs: number,
   reason: string,
 ): void {
   clearRelayHold(environmentId);
   clearRelayDirectUpgradeProbe(environmentId);
-  const willRetry = Number.isFinite(delayMs);
+  const willRetry = Number.isFinite(normalDelayMs);
+  // A busy or rate-limited relay follows its own recovery schedule. The
+  // computer may still be online through a direct route.
+  const offline = issue === "host-offline" || issue === "no-route" || issue === "protocol";
+  if (!offline) clearRetryWindow(environmentId);
+  const delayMs = offline ? savedRetryDelay(environmentId, normalDelayMs) : normalDelayMs;
   const hold: RelayHoldEntry = {
-    kind:
-      issue === "busy"
-        ? "limit"
-        : issue === "host-offline" || issue === "no-route" || issue === "protocol"
-          ? "offline"
-          : issue,
+    kind: issue === "busy" ? "limit" : offline ? "offline" : issue,
     until: Date.now() + delayMs,
     timer: null,
     probe: null,
@@ -1192,9 +1283,10 @@ function holdRelayEnvironment(
   if (willRetry) {
     hold.timer = setTimeout(() => {
       if (relayHolds.get(environmentId) !== hold) return;
+      if (pauseSavedRetries(environmentId)) return;
       clearRelayHold(environmentId);
       if (getSavedEnvironmentRecord(environmentId) && !isDisconnectedByUser(environmentId)) {
-        void reconnectSavedEnvironment(environmentId).catch(() => undefined);
+        void retrySavedEnvironment(environmentId).catch(() => undefined);
       }
     }, delayMs);
   }
@@ -1205,6 +1297,16 @@ function holdRelayEnvironment(
   const record = getSavedEnvironmentRecord(environmentId);
   if (record?.relay && "version" in record.relay && record.relay.version === 2) {
     knownRelayDeviceIds.set(environmentId, record.relay.deviceId);
+    if (issue === "host-offline") {
+      void watchRelayOnline(
+        environmentId,
+        record.relay,
+        () => wakeRelayEnvironmentIfHostOnline(environmentId),
+        () => markRelayV2AccessRemoved(environmentId),
+        () =>
+          useSavedEnvironmentRuntimeStore.getState().byId[environmentId]?.retriesPaused === true,
+      ).catch(() => undefined);
+    }
   }
   const hasUsableDirectRoutes =
     willRetry &&
@@ -1212,43 +1314,60 @@ function holdRelayEnvironment(
     "version" in record.relay &&
     record.relay.version === 2 &&
     usableDirectRoutes(record.relay.directRoutes ?? []).length > 0;
-  if (hasUsableDirectRoutes) {
+  if (hasUsableDirectRoutes && !skipBackgroundWake(environmentId)) {
     hold.probe = setInterval(() => {
-      if (relayHolds.get(environmentId) !== hold) {
+      if (relayHolds.get(environmentId) !== hold || skipBackgroundWake(environmentId)) {
         if (hold.probe) clearInterval(hold.probe);
+        hold.probe = null;
         return;
       }
       probeHeldRelayDirectRoutes(environmentId, hold);
     }, RELAY_HOLD_DIRECT_PROBE_MS);
   }
   relayHolds.set(environmentId, hold);
-  void disconnectSavedEnvironment(environmentId, reason).catch(() => undefined);
+  void detachSavedEnvironment(environmentId, reason).catch(() => undefined);
   useSavedEnvironmentRuntimeStore.getState().patch(environmentId, {
     relayIssue: issue,
+    retriesPaused: false,
     waitingToReconnect: willRetry,
-    nextRetryAtMs: willRetry ? hold.until : null,
+    nextRetryAtMs: willRetry ? nextRetryAt(environmentId, delayMs) : null,
     replacedByAnotherWindow: issue === "replaced",
     ...(issue === "access-removed" ? { authState: "requires-auth", role: null } : {}),
   });
 }
 
-/**
- * Reconnects a held relay computer immediately once a status probe confirms
- * the computer is online again, avoiding up to 5 minutes of backoff spin.
- */
 export function wakeRelayEnvironmentIfHostOnline(environmentId: EnvironmentId): void {
-  if (isDisconnectedByUser(environmentId)) return;
-  const hold = relayHolds.get(environmentId);
-  if (!hold || hold.kind !== "offline") return;
+  if (getSavedEnvironmentRecord(environmentId)?.relay) wakeSavedEnvironment(environmentId);
+}
+
+/** A chat opened, the network returned, or we just heard from the host.
+ * Only interrupt a scheduled wait. Never take over someone else's session. */
+export function wakeSavedEnvironment(environmentId: EnvironmentId): void {
+  const record = getSavedEnvironmentRecord(environmentId);
+  if (!record || isPendingRelayJoin(record)) return;
+  pauseSavedRetries(environmentId);
+  const runtime = useSavedEnvironmentRuntimeStore.getState().byId[environmentId];
   if (
-    environmentConnections.has(environmentId) ||
+    !runtime ||
+    runtime.disconnectedByUser ||
+    runtime.replacedByAnotherWindow ||
+    runtime.authState === "requires-auth" ||
+    runtime.connectionState === "connected" ||
+    runtime.connectionState === "connecting" ||
     pendingSavedEnvironmentConnections.has(environmentId)
   ) {
     return;
   }
+  const hold = relayHolds.get(environmentId);
+  if (hold && hold.kind !== "offline") return;
+  const check = unreachableSavedEnvironments.get(environmentId);
+  if (check) {
+    if (check.timer !== null) scheduleUnreachableSavedEnvironmentCheck(environmentId, 0, 0);
+    return;
+  }
+  if (!hold && !runtime.retriesPaused && runtime.retryStartedAtMs == null) return;
   relayOfflineAttempts.delete(environmentId);
-  clearRelayHold(environmentId);
-  void reconnectSavedEnvironment(environmentId).catch(() => undefined);
+  void retrySavedEnvironment(environmentId).catch(() => undefined);
 }
 
 /**
@@ -1800,6 +1919,9 @@ function createSavedEnvironmentClient(
   const client: WsRpcClient = createWsRpcClient(
     new WsTransport(
       async () => {
+        if (pauseSavedRetries(environmentId)) {
+          throw new SavedEnvironmentConnectionCancelledError(environmentId);
+        }
         const record = getSavedEnvironmentRecord(environmentId);
         if (!record) {
           throw new Error(`Saved environment ${environmentId} not found.`);
@@ -1833,8 +1955,11 @@ function createSavedEnvironmentClient(
           const refused = record.desktopSsh
             ? isSshHttpAuthError(error, 401)
             : isRemoteEnvironmentAuthHttpError(error) && error.status === 401;
-          if (refused && isCurrentSavedEnvironmentClient(environmentId, client)) {
-            markSavedEnvironmentSignInEnded(record, client);
+          if (isCurrentSavedEnvironmentClient(environmentId, client)) {
+            if (refused) markSavedEnvironmentSignInEnded(record, client);
+            // Other ticket errors end the socket retry loop for good.
+            else if (!(error instanceof TransportUrlUnavailableError))
+              clearRetryWindow(environmentId);
           }
           throw error;
         }
@@ -1853,10 +1978,14 @@ function createSavedEnvironmentClient(
         onHeartbeatTimeout: () => {
           setRuntimeDisconnected(environmentId, "The computer stopped responding.");
         },
+        getRetryDelayMs: (delayMs) =>
+          isRelayHeld(environmentId) || isDisconnectedByUser(environmentId)
+            ? delayMs
+            : savedRetryDelay(environmentId, delayMs),
         onRetryScheduled: (delayMs) => {
           if (isRelayHeld(environmentId) || isDisconnectedByUser(environmentId)) return;
           useSavedEnvironmentRuntimeStore.getState().patch(environmentId, {
-            nextRetryAtMs: Date.now() + delayMs,
+            nextRetryAtMs: nextRetryAt(environmentId, delayMs),
           });
         },
         onOpen: () => {
@@ -2387,12 +2516,33 @@ async function ensureSavedEnvironmentConnection(
   });
 }
 
+function resetForNewPairing(environmentId: EnvironmentId): void {
+  clearRelayHold(environmentId);
+  clearRetryWindow(environmentId);
+  relayOfflineAttempts.delete(environmentId);
+  relayDirectUpgradeSuppressed.delete(environmentId);
+  relayDirectUpgradePending.delete(environmentId);
+  stopWaitingForUnreachableSavedEnvironment(environmentId);
+  useSavedEnvironmentRuntimeStore.getState().patch(environmentId, {
+    authState: "unknown",
+    disconnectedByUser: false,
+    retriesPaused: false,
+    replacedByAnotherWindow: false,
+    waitingToReconnect: false,
+    nextRetryAtMs: null,
+    lastError: null,
+    lastErrorAt: null,
+  });
+}
+
 async function syncSavedEnvironmentConnections(
   records: ReadonlyArray<SavedEnvironmentRecord>,
 ): Promise<void> {
   const expectedEnvironmentIds = new Set(records.map((record) => record.environmentId));
   for (const environmentId of Array.from(knownRelayDeviceIds.keys())) {
     if (!expectedEnvironmentIds.has(environmentId)) {
+      clearRetryWindow(environmentId);
+      clearRelayHold(environmentId);
       knownRelayDeviceIds.delete(environmentId);
     }
   }
@@ -2411,19 +2561,7 @@ async function syncSavedEnvironmentConnections(
       const previousDeviceId = knownRelayDeviceIds.get(record.environmentId);
       knownRelayDeviceIds.set(record.environmentId, record.relay.deviceId);
       if (previousDeviceId !== undefined && previousDeviceId !== record.relay.deviceId) {
-        clearRelayHold(record.environmentId);
-        relayOfflineAttempts.delete(record.environmentId);
-        relayDirectUpgradeSuppressed.delete(record.environmentId);
-        relayDirectUpgradePending.delete(record.environmentId);
-        stopWaitingForUnreachableSavedEnvironment(record.environmentId);
-        liftUserDisconnect(record.environmentId);
-        useSavedEnvironmentRuntimeStore.getState().patch(record.environmentId, {
-          authState: "unknown",
-          replacedByAnotherWindow: false,
-          waitingToReconnect: false,
-          lastError: null,
-          lastErrorAt: null,
-        });
+        resetForNewPairing(record.environmentId);
         repairedEnvironmentIds.push(record.environmentId);
       }
     }
@@ -2442,6 +2580,7 @@ async function syncSavedEnvironmentConnections(
           !isRelayHeld(record.environmentId) &&
           !unreachableSavedEnvironments.has(record.environmentId) &&
           !isDisconnectedByUser(record.environmentId) &&
+          !useSavedEnvironmentRuntimeStore.getState().byId[record.environmentId]?.retriesPaused &&
           useSavedEnvironmentRuntimeStore.getState().byId[record.environmentId]?.authState !==
             "requires-auth",
       )
@@ -2473,6 +2612,7 @@ function wakeHeldRelayEnvironments(reason: "resume" | "online", hiddenDurationMs
       probeHeldRelayDirectRoutes(environmentId, hold);
       continue;
     }
+    if (reason === "resume" && skipBackgroundWake(environmentId)) continue;
     // Offline holds: wake immediately on network recovery, once a frozen iOS
     // timer has already expired, or after returning from backgrounding.
     if (
@@ -2482,7 +2622,7 @@ function wakeHeldRelayEnvironments(reason: "resume" | "online", hiddenDurationMs
     ) {
       relayOfflineAttempts.delete(environmentId);
       clearRelayHold(environmentId);
-      void reconnectSavedEnvironment(environmentId).catch(() => undefined);
+      void retrySavedEnvironment(environmentId).catch(() => undefined);
     }
   }
 }
@@ -2496,13 +2636,32 @@ function reconnectEnvironmentConnectionsAfterBrowserResume(
   if (!isOnlineEvent && now - lastBrowserResumeReconnectAt < BROWSER_RESUME_RECONNECT_COOLDOWN_MS) {
     return;
   }
-  checkUnreachableSavedEnvironmentsNow();
+  for (const id of retryDeadlines.keys()) pauseSavedRetries(id);
+  checkUnreachableSavedEnvironmentsNow(isOnlineEvent);
+  if (isOnlineEvent) {
+    for (const record of listSavedEnvironmentRecords()) {
+      // A network change can silently break an idle listener. A new offline
+      // response will subscribe on the new network.
+      stopRelayOnlineWatch(record.environmentId);
+      if (useSavedEnvironmentRuntimeStore.getState().byId[record.environmentId]?.retriesPaused) {
+        wakeSavedEnvironment(record.environmentId);
+      }
+    }
+  }
   wakeHeldRelayEnvironments(isOnlineEvent ? "online" : "resume", hiddenDurationMs);
   if (isOnlineEvent) {
     relayDirectUpgradeSuppressed.clear();
   }
 
   for (const connection of environmentConnections.values()) {
+    if (connection.kind === "saved") {
+      const runtime = useSavedEnvironmentRuntimeStore.getState().byId[connection.environmentId];
+      if (isOnlineEvent && runtime?.retryStartedAtMs != null) {
+        wakeSavedEnvironment(connection.environmentId);
+        continue;
+      }
+      if (!isOnlineEvent && skipBackgroundWake(connection.environmentId)) continue;
+    }
     if (connection.client.isHeartbeatFresh()) {
       // Even when the edge heartbeat looks fresh (for example a short iOS
       // switch or Wi-Fi/cellular handoff), gently probe encrypted host
@@ -2526,7 +2685,7 @@ function reconnectEnvironmentConnectionsAfterBrowserResume(
     lastBrowserResumeReconnectAt = now;
     const reconnectPromise =
       connection.kind === "saved"
-        ? reconnectSavedEnvironment(connection.environmentId)
+        ? retrySavedEnvironment(connection.environmentId)
         : connection.reconnect();
     void reconnectPromise.catch((error) => {
       console.warn("Environment reconnect after browser resume failed", {
@@ -2538,10 +2697,21 @@ function reconnectEnvironmentConnectionsAfterBrowserResume(
   }
 }
 
-function subscribeBrowserResumeReconnects(): () => void {
+function subscribeBrowserResumeReconnects(
+  getForegroundEnvironmentId?: () => EnvironmentId | null,
+): () => void {
   if (typeof document === "undefined" || typeof window === "undefined") {
     return NOOP;
   }
+
+  const resume = (reason: string, hiddenDurationMs: number) => {
+    reconnectEnvironmentConnectionsAfterBrowserResume(reason, hiddenDurationMs);
+    // A phone can sleep past the deadline without an online event. Returning
+    // to the open chat should wake just its computer, like opening it again.
+    if (hiddenDurationMs < NORMAL_RETRY_WINDOW_MS) return;
+    const id = getForegroundEnvironmentId?.();
+    if (id && skipBackgroundWake(id)) wakeSavedEnvironment(id);
+  };
 
   const handleVisibilityChange = () => {
     if (document.visibilityState === "hidden") {
@@ -2551,7 +2721,7 @@ function subscribeBrowserResumeReconnects(): () => void {
     if (document.visibilityState === "visible" && lastBrowserHiddenAt !== null) {
       const hiddenDurationMs = Math.max(0, Date.now() - lastBrowserHiddenAt);
       lastBrowserHiddenAt = null;
-      reconnectEnvironmentConnectionsAfterBrowserResume("visibilitychange", hiddenDurationMs);
+      resume("visibilitychange", hiddenDurationMs);
     }
   };
 
@@ -2562,7 +2732,7 @@ function subscribeBrowserResumeReconnects(): () => void {
           ? Math.max(0, Date.now() - lastBrowserHiddenAt)
           : RELAY_RESUME_WAKE_MIN_HIDDEN_MS;
       lastBrowserHiddenAt = null;
-      reconnectEnvironmentConnectionsAfterBrowserResume("pageshow", hiddenDurationMs);
+      resume("pageshow", hiddenDurationMs);
     }
   };
 
@@ -2631,10 +2801,24 @@ export async function disconnectSavedEnvironment(
   environmentId: EnvironmentId,
   reason?: string,
 ): Promise<void> {
+  clearRetryWindow(environmentId);
+  const record = getSavedEnvironmentRecord(environmentId);
+  await detachSavedEnvironment(environmentId, reason);
+  // Pausing socket retries leaves the SSH session alone. A wake can reuse
+  // it immediately without racing a disconnect that deletes its new token.
+  if (record?.desktopSsh && typeof window !== "undefined") {
+    await window.desktopBridge?.disconnectSshEnvironment(record.desktopSsh);
+    await removeSavedEnvironmentBearerToken(environmentId);
+  }
+}
+
+async function detachSavedEnvironment(
+  environmentId: EnvironmentId,
+  reason?: string,
+): Promise<void> {
   const wasWaiting = unreachableSavedEnvironments.has(environmentId);
   stopWaitingForUnreachableSavedEnvironment(environmentId);
   clearRelayDirectUpgradeProbe(environmentId);
-  const record = getSavedEnvironmentRecord(environmentId);
   const pendingConnection = pendingSavedEnvironmentConnections.get(environmentId);
   if (pendingConnection) {
     pendingConnection.cancelled = true;
@@ -2659,11 +2843,6 @@ export async function disconnectSavedEnvironment(
       lastErrorAt: null,
     });
   }
-
-  if (record?.desktopSsh && typeof window !== "undefined") {
-    await window.desktopBridge?.disconnectSshEnvironment(record.desktopSsh);
-    await removeSavedEnvironmentBearerToken(environmentId);
-  }
 }
 
 /**
@@ -2674,7 +2853,9 @@ export async function disconnectSavedEnvironment(
 export async function disconnectSavedEnvironmentByUser(
   environmentId: EnvironmentId,
 ): Promise<void> {
-  useSavedEnvironmentRuntimeStore.getState().patch(environmentId, { disconnectedByUser: true });
+  useSavedEnvironmentRuntimeStore
+    .getState()
+    .patch(environmentId, { disconnectedByUser: true, retriesPaused: false });
   const wasRelayHeld = clearRelayHold(environmentId);
   await disconnectSavedEnvironment(environmentId);
   if (wasRelayHeld) {
@@ -2685,12 +2866,20 @@ export async function disconnectSavedEnvironmentByUser(
   }
 }
 
-export async function reconnectSavedEnvironment(environmentId: EnvironmentId): Promise<void> {
+/** Explicit Reconnect starts fresh. Automatic attempts share the original deadline. */
+export function reconnectSavedEnvironment(environmentId: EnvironmentId): Promise<void> {
+  clearRetryWindow(environmentId);
+  relayOfflineAttempts.delete(environmentId);
+  liftUserDisconnect(environmentId);
+  return retrySavedEnvironment(environmentId);
+}
+
+async function retrySavedEnvironment(environmentId: EnvironmentId): Promise<void> {
   const record = getSavedEnvironmentRecord(environmentId);
   if (!record) {
     throw new Error("Saved environment not found.");
   }
-  liftUserDisconnect(environmentId);
+  if (isDisconnectedByUser(environmentId)) return;
   clearRelayHold(environmentId);
   relayDirectUpgradeSuppressed.delete(environmentId);
 
@@ -2814,6 +3003,7 @@ async function addRelaySavedEnvironment(input: {
       throw new Error("Unable to persist mobile connection credentials.");
     }
 
+    resetForNewPairing(environmentId);
     useSavedEnvironmentRegistryStore.getState().upsert(record);
     await removeConnection(environmentId).catch(() => false);
     await ensureSavedEnvironmentConnection(record, {
@@ -2891,6 +3081,7 @@ export async function addSavedEnvironment(input: {
     await persistSavedEnvironmentRegistryRollback(registrySnapshot);
     throw new Error("Unable to persist saved environment credentials.");
   }
+  resetForNewPairing(environmentId);
   useSavedEnvironmentRegistryStore.getState().upsert(record);
   if (staleDesktopSshRecord) {
     await removeSavedEnvironment(staleDesktopSshRecord.environmentId);
@@ -2939,6 +3130,8 @@ export async function ensureEnvironmentConnectionBootstrapped(
 }
 
 export interface EnvironmentConnectionServiceOptions {
+  /** Read the computer on screen when the user returns to the app. */
+  readonly getForegroundEnvironmentId?: () => EnvironmentId | null;
   /**
    * The chat this page load opens into, if any: the routed thread, or the
    * one the launch restores. Its detail is requested before any warm thread.
@@ -3001,7 +3194,9 @@ export function startEnvironmentConnectionService(
     .then(() => requestSavedEnvironmentSync())
     .catch(() => undefined);
 
-  const unsubscribeBrowserResumeReconnects = subscribeBrowserResumeReconnects();
+  const unsubscribeBrowserResumeReconnects = subscribeBrowserResumeReconnects(
+    options?.getForegroundEnvironmentId,
+  );
 
   activeService = {
     queryClient,
@@ -3011,15 +3206,7 @@ export function startEnvironmentConnectionService(
       unsubscribeSavedEnvironments();
       unsubscribeBrowserResumeReconnects();
       queryInvalidationThrottler.cancel();
-      for (const environmentId of unreachableSavedEnvironments.keys()) {
-        stopWaitingForUnreachableSavedEnvironment(environmentId);
-      }
-      for (const environmentId of [...relayHolds.keys()]) {
-        clearRelayHold(environmentId);
-      }
-      for (const environmentId of [...relayDirectUpgradeProbes.keys()]) {
-        clearRelayDirectUpgradeProbe(environmentId);
-      }
+      stopSavedEnvironmentRetries();
     },
   };
 
@@ -3034,14 +3221,18 @@ export function startEnvironmentConnectionService(
   };
 }
 
+function stopSavedEnvironmentRetries(): void {
+  stopRelayOnlineWatches();
+  for (const id of retryDeadlines.keys()) clearRetryDeadline(id);
+  for (const id of unreachableSavedEnvironments.keys())
+    stopWaitingForUnreachableSavedEnvironment(id);
+  for (const id of relayHolds.keys()) clearRelayHold(id);
+  for (const id of relayDirectUpgradeProbes.keys()) clearRelayDirectUpgradeProbe(id);
+}
+
 export async function resetEnvironmentServiceForTests(): Promise<void> {
   stopActiveService();
-  for (const environmentId of [...relayHolds.keys()]) {
-    clearRelayHold(environmentId);
-  }
-  for (const environmentId of [...relayDirectUpgradeProbes.keys()]) {
-    clearRelayDirectUpgradeProbe(environmentId);
-  }
+  stopSavedEnvironmentRetries();
   relayOfflineAttempts.clear();
   relayDirectUpgradeInFlight.clear();
   relayDirectUpgradePending.clear();

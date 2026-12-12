@@ -57,6 +57,26 @@ function deviceProbe(
 }
 
 describe("deriveSavedEnvironmentOverlayPhase", () => {
+  it("offers a manual retry without a spinner when automatic retries pause", () => {
+    const input = makeInput({
+      retriesPaused: true,
+      deviceProbe: deviceProbe({ hostOnline: false }),
+    });
+    expect(deriveSavedEnvironmentOverlayPhase(input)).toBe("retries-paused");
+    expect(
+      describeSavedEnvironmentOverlay("retries-paused", { label: "PC", isRelay: true }),
+    ).toMatchObject({
+      showRetry: true,
+      showSpinner: false,
+    });
+    expect(
+      deriveSavedEnvironmentOverlayPhase({
+        ...input,
+        deviceProbe: deviceProbe({ revoked: true }),
+      }),
+    ).toBe("access-removed");
+  });
+
   it("stays hidden while connected", () => {
     expect(deriveSavedEnvironmentOverlayPhase(makeInput({ connectionState: "connected" }))).toBe(
       "hidden",
