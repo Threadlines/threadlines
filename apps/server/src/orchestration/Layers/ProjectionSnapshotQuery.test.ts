@@ -7,6 +7,8 @@ import {
   MessageId,
   type OrchestrationChildRequest,
   OrchestrationChildRequestState,
+  OrchestrationQueuedFollowUp,
+  OrchestrationThreadGoal,
   type RemoteChildStart,
   ProjectId,
   ThreadId,
@@ -39,6 +41,10 @@ const asCheckpointRef = (value: string): CheckpointRef => CheckpointRef.make(val
 const encodeChildRequests = Schema.encodeEffect(
   Schema.fromJsonString(OrchestrationChildRequestState),
 );
+const encodeQueue = Schema.encodeEffect(
+  Schema.fromJsonString(Schema.Array(OrchestrationQueuedFollowUp)),
+);
+const encodeGoal = Schema.encodeEffect(Schema.fromJsonString(OrchestrationThreadGoal));
 
 const projectionSnapshotLayer = it.layer(
   OrchestrationProjectionSnapshotQueryLive.pipe(
@@ -751,6 +757,69 @@ projectionSnapshotLayer("ProjectionSnapshotQuery", (it) => {
     }),
   );
 
+  it.effect("selects active queues and goals in the same order as the startup snapshot", () =>
+    Effect.gen(function* () {
+      const query = yield* ProjectionSnapshotQuery;
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`DELETE FROM projection_threads`;
+      const at = "2026-10-21T00:00:00.000Z";
+      const later = "2026-10-21T01:00:00.000Z";
+      const model = '{"provider":"codex","model":"gpt-5-codex"}';
+      const queue = yield* encodeQueue([
+        {
+          messageId: asMessageId("report"),
+          text: "Done",
+          attachments: [],
+          fromThread: {
+            threadId: ThreadId.make("child"),
+            requestId: ChildRequestId.make("request"),
+            kind: "report",
+          },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          createdAt: at,
+        },
+      ]);
+      const goal = yield* encodeGoal({
+        threadId: ThreadId.make("goal"),
+        objective: "Finish the work",
+        status: "active",
+        tokenBudget: null,
+        tokensUsed: 0,
+        timeUsedSeconds: 0,
+        createdAt: at,
+        updatedAt: at,
+      });
+      yield* sql`
+        INSERT INTO projection_threads (
+          thread_id, project_id, title, model_selection_json, created_at, updated_at,
+          queued_follow_ups, goal, archived_at, deleted_at
+        ) VALUES
+          ('second', 'p', 'Second', ${model}, ${later}, ${later}, ${queue}, NULL, NULL, NULL),
+          ('first', 'p', 'First', ${model}, ${at}, ${at}, ${queue}, NULL, NULL, NULL),
+          ('goal', 'p', 'Goal', ${model}, ${at}, ${at}, '[]', ${goal}, NULL, NULL),
+          ('archived', 'p', 'Archived', ${model}, ${at}, ${at}, ${queue}, NULL, ${at}, NULL),
+          ('deleted', 'p', 'Deleted', ${model}, ${at}, ${at}, ${queue}, NULL, NULL, ${at})
+      `;
+      const queued = yield* query.listThreadShells({ with: "queuedFollowUps", order: "snapshot" });
+      assert.deepEqual(
+        queued.map((thread) => thread.id),
+        ["first", "second"],
+      );
+      assert.equal(queued[0]?.queuedFollowUps?.[0]?.fromThread?.kind, "report");
+      const byActivity = yield* query.listThreadShells({ with: "queuedFollowUps" });
+      assert.deepEqual(
+        byActivity.map((thread) => thread.id),
+        ["second", "first"],
+      );
+      const goals = yield* query.listThreadShells({ with: "goal", order: "snapshot" });
+      assert.deepEqual(
+        goals.map((thread) => thread.id),
+        ["goal"],
+      );
+    }),
+  );
+
   it.effect("gives a parent's shell its children on linked computers, started or not", () =>
     Effect.gen(function* () {
       const snapshotQuery = yield* ProjectionSnapshotQuery;
@@ -904,6 +973,15 @@ projectionSnapshotLayer("ProjectionSnapshotQuery", (it) => {
       ];
       const shell = yield* snapshotQuery.getShellSnapshot();
       const parent = shell.threads.find((thread) => thread.id === ThreadId.make("thread-parent"));
+      const pending = yield* snapshotQuery.listThreadShells({
+        with: "openChildRequests",
+        order: "snapshot",
+      });
+      assert.deepEqual(
+        pending.map((thread) => thread.id),
+        ["thread-parent"],
+      );
+      assert.isTrue(pending[0]?.pendingChildApproval);
       assert.deepEqual(parent?.remoteChildren, expectedChildren);
       assert.deepEqual(parent?.remoteChildStarts, expectedStarts);
       assert.deepEqual(parent?.localChildStarts, expectedLocalStarts);
@@ -2286,7 +2364,28 @@ projectionSnapshotLayer("ProjectionSnapshotQuery", (it) => {
         }),
       );
 
+      // A second long chat has legacy messages with no event sequence and
+      // identical timestamps. The message id breaks ties, not insertion order.
+      yield* sql`
+        INSERT INTO projection_threads (
+          thread_id, project_id, title, model_selection_json, created_at, updated_at
+        )
+        SELECT 'legacy', project_id, title, model_selection_json, created_at, updated_at
+        FROM projection_threads WHERE thread_id = 'thread-message-cap'
+      `;
+      yield* sql`
+        INSERT INTO projection_thread_messages (
+          message_id, thread_id, role, text, is_streaming, created_at, updated_at
+        )
+        SELECT 'legacy-' || message_id, 'legacy', role, text, 0,
+          ${messageCreatedAt(0)}, ${messageCreatedAt(0)}
+        FROM projection_thread_messages WHERE thread_id = 'thread-message-cap'
+        ORDER BY message_id DESC
+      `;
       const commandReadModel = yield* snapshotQuery.getCommandReadModel();
+      const legacy = commandReadModel.threads.find((entry) => entry.id === ThreadId.make("legacy"));
+      assert.equal(legacy?.messages.length, MAX_THREAD_MESSAGES);
+      assert.equal(legacy?.messages[0]?.id, asMessageId(`legacy-${messageIdAt(6)}`));
       const thread = commandReadModel.threads.find(
         (entry) => entry.id === ThreadId.make("thread-message-cap"),
       );
