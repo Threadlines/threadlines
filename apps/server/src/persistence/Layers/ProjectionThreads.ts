@@ -511,6 +511,22 @@ const makeProjectionThreadRepository = Effect.gen(function* () {
       `,
   });
 
+  const listChildIdsWithOwedReportsRows = SqlSchema.findAll({
+    Request: Schema.Void,
+    Result: Schema.Struct({ threadId: ThreadId }),
+    execute: () =>
+      sql`
+        SELECT thread_id AS "threadId"
+        FROM projection_threads
+        WHERE deleted_at IS NULL
+          AND archived_at IS NULL
+          AND parent_thread_id IS NOT NULL
+          AND attached_to_parent > 0
+          AND json_array_length(child_requests, '$.owedReports') > 0
+        ORDER BY project_id ASC, created_at ASC, thread_id ASC
+      `,
+  });
+
   const touchProjectionThreadUpdatedAtRow = SqlSchema.findOneOption({
     Request: TouchProjectionThreadUpdatedAtInput,
     Result: Schema.Struct({ threadId: ThreadId }),
@@ -577,6 +593,15 @@ const makeProjectionThreadRepository = Effect.gen(function* () {
       ),
     );
 
+  const listChildIdsWithOwedReports: ProjectionThreadRepositoryShape["listChildIdsWithOwedReports"] =
+    () =>
+      listChildIdsWithOwedReportsRows(undefined).pipe(
+        Effect.map((rows) => rows.map((row) => row.threadId)),
+        Effect.mapError(
+          toPersistenceSqlError("ProjectionThreadRepository.listChildIdsWithOwedReports:query"),
+        ),
+      );
+
   const deleteById: ProjectionThreadRepositoryShape["deleteById"] = (input) =>
     deleteProjectionThreadRow(input).pipe(
       Effect.mapError(toPersistenceSqlError("ProjectionThreadRepository.deleteById:query")),
@@ -590,6 +615,7 @@ const makeProjectionThreadRepository = Effect.gen(function* () {
     listIdsByRemoteLink,
     listAdoptedChildIds,
     listAttachedChildIds,
+    listChildIdsWithOwedReports,
     deleteById,
   } satisfies ProjectionThreadRepositoryShape;
 });
