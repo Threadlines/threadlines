@@ -449,6 +449,8 @@ const RoomToolHandlersLive = RoomEndpointToolkit.toLayer(
       snapshots.getThreadDetailById(threadId).pipe(Effect.map(Option.getOrUndefined), Effect.orDie);
     const askChoice = makeChoiceToolHandler({
       readThread,
+      readTurnActivities: (threadId, turnId) =>
+        snapshots.getTurnActivities({ threadId, turnId }).pipe(Effect.orDie),
       engine,
       isLive: (scope) => mcpSessionRegistry.isLive(scope.sessionKey, scope.generation),
     });

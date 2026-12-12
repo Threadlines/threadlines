@@ -135,8 +135,9 @@ export interface ProjectionSnapshotQueryShape {
    * Read the lightweight command snapshot used to bootstrap the in-memory
    * orchestration engine. Thread messages are hydrated (capped to the same
    * per-thread tail the projector keeps in memory) because decider invariants
-   * consult message history (turn retry, fork source lookup); activity and
-   * checkpoint bodies are not hydrated.
+   * consult message history (turn retry, fork source lookup). Only open user
+   * questions are restored from the activity log so the decider can close
+   * them after a restart. Checkpoint bodies are omitted.
    */
   readonly getCommandReadModel: () => Effect.Effect<
     OrchestrationReadModel,

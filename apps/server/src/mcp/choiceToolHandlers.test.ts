@@ -1,5 +1,6 @@
 /** The same decision must work without relying on a provider-specific form callback. */
 import {
+  EventId,
   type OrchestrationCommand,
   type OrchestrationThread,
   type OrchestrationThreadActivity,
@@ -7,6 +8,8 @@ import {
   ThreadId,
   TurnId,
 } from "@threadlines/contracts";
+import { retainThreadActivities } from "@threadlines/shared/threadActivityRetention";
+import { MAX_THREAD_ACTIVITIES } from "@threadlines/shared/threadLimits";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
@@ -52,7 +55,12 @@ function harness(live = true) {
   };
   const ask = makeChoiceToolHandler({
     engine: { dispatch: (command) => Effect.sync(() => ({ sequence: calls.push(command) })) },
-    readThread: () => Effect.succeed(thread as unknown as OrchestrationThread),
+    readThread: () =>
+      Effect.succeed({
+        ...thread,
+        activities: retainThreadActivities(activities, MAX_THREAD_ACTIVITIES),
+      } as unknown as OrchestrationThread),
+    readTurnActivities: () => Effect.succeed(activities),
     isLive: () => Effect.succeed(live),
   });
   return {
@@ -141,6 +149,28 @@ describe("ask_choice", () => {
     activities.push({ ...first.activity, kind: "user-input.resolved" });
     expect((await post()).outcome).toBe("refused");
     expect(calls).toHaveLength(2);
+  });
+
+  it("does not report a closed card as open after a long turn drops it from thread detail", async () => {
+    const { post, calls, activities } = harness();
+    await post();
+    const first = calls[0];
+    if (first?.type !== "thread.activity.append") throw new Error("missing request");
+    activities.push(first.activity, {
+      ...first.activity,
+      id: EventId.make("closed"),
+      kind: "user-input.resolved",
+    });
+    for (let index = 0; index < MAX_THREAD_ACTIVITIES; index++) {
+      activities.push({
+        ...first.activity,
+        id: EventId.make(`step-${index}`),
+        kind: "tool.completed",
+        payload: {},
+      });
+    }
+    expect((await post()).outcome).toBe("refused");
+    expect(calls).toHaveLength(1);
   });
 
   it("can retry a rejected post once a concurrent question closes on the same turn", async () => {

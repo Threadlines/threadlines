@@ -3,7 +3,9 @@ import {
   CommandId,
   EventId,
   type OrchestrationThread,
+  type OrchestrationThreadActivity,
   type ThreadId,
+  type TurnId,
   type UserInputRequestedPayload,
 } from "@threadlines/contracts";
 import {
@@ -11,6 +13,7 @@ import {
   extractPendingRequestId,
   USER_INPUT_ACTIVITY_KINDS,
 } from "@threadlines/shared/pendingRequests";
+import { MAX_THREAD_ACTIVITIES } from "@threadlines/shared/threadLimits";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 
@@ -27,6 +30,10 @@ import { CHOICE_TOOL_NAME } from "./roomToolAccess.ts";
 interface ChoiceToolDeps {
   readonly engine: Pick<OrchestrationEngineShape, "dispatch">;
   readonly readThread: (threadId: ThreadId) => Effect.Effect<OrchestrationThread | undefined>;
+  readonly readTurnActivities: (
+    threadId: ThreadId,
+    turnId: TurnId,
+  ) => Effect.Effect<ReadonlyArray<OrchestrationThreadActivity>>;
   readonly isLive: (scope: McpInvocationScope) => Effect.Effect<boolean>;
 }
 
@@ -55,6 +62,12 @@ export function makeChoiceToolHandler(deps: ChoiceToolDeps) {
       const caller = yield* latchCallerTurn(deps.readThread, scope);
       if (!("thread" in caller)) return unavailable;
       const { thread, turnId } = caller;
+      // Thread detail always keeps open questions. Once it reaches its limit,
+      // a closed question from this very turn can be missing from the window.
+      const activities =
+        thread.activities.length >= MAX_THREAD_ACTIVITIES
+          ? yield* deps.readTurnActivities(scope.threadId, turnId)
+          : thread.activities;
       if (!(yield* deps.isLive(scope))) return unavailable;
 
       const { threadId, participantId } = scope;
@@ -65,12 +78,8 @@ export function makeChoiceToolHandler(deps: ChoiceToolDeps) {
         turnId,
         JSON.stringify(questions),
       );
-      if (
-        thread.activities.some(
-          (activity) => extractPendingRequestId(activity.payload) === requestId,
-        )
-      ) {
-        const open = collectOpenPendingRequests(thread.activities, USER_INPUT_ACTIVITY_KINDS);
+      if (activities.some((activity) => extractPendingRequestId(activity.payload) === requestId)) {
+        const open = collectOpenPendingRequests(activities, USER_INPUT_ACTIVITY_KINDS);
         if (open.some((request) => request.requestId === requestId)) return asked;
         return {
           outcome: "refused" as const,
@@ -81,7 +90,7 @@ export function makeChoiceToolHandler(deps: ChoiceToolDeps) {
       if (refusal) return { outcome: "refused" as const, detail: refusal };
       // A rejected dispatch is cached. Closing a competing question permits a
       // fresh attempt, while retries before then still share one receipt.
-      const previous = thread.activities.findLast(
+      const previous = activities.findLast(
         (activity) =>
           activity.kind === USER_INPUT_ACTIVITY_KINDS.resolved &&
           activity.turnId === turnId &&

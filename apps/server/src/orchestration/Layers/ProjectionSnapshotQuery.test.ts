@@ -1,4 +1,5 @@
 import {
+  ApprovalRequestId,
   CheckpointRef,
   ChildRequestBatchId,
   ChildRequestId,
@@ -10,6 +11,7 @@ import {
   type RemoteChildStart,
   ProjectId,
   ThreadId,
+  ThreadParticipantId,
   TurnId,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -30,6 +32,7 @@ import { RepositoryIdentityResolverLive } from "../../project/Layers/RepositoryI
 import { ORCHESTRATION_PROJECTOR_NAMES } from "./ProjectionPipeline.ts";
 import { OrchestrationProjectionSnapshotQueryLive } from "./ProjectionSnapshotQuery.ts";
 import { ProjectionSnapshotQuery } from "../Services/ProjectionSnapshotQuery.ts";
+import { messageQuestionClosures, unansweredResponseRefusal } from "../userInput.ts";
 
 const asProjectId = (value: string): ProjectId => ProjectId.make(value);
 const asTurnId = (value: string): TurnId => TurnId.make(value);
@@ -1992,6 +1995,101 @@ projectionSnapshotLayer("ProjectionSnapshotQuery", (it) => {
         assert.equal(yield* snapshotQuery.isThreadWorkspacePathInUse("/tmp/wt-deleted"), false);
         assert.equal(yield* snapshotQuery.isThreadWorkspacePathInUse("/tmp/unused"), false);
       }),
+  );
+
+  it.effect("keeps only open questions actionable after a settled thread restarts", () =>
+    Effect.gen(function* () {
+      const snapshotQuery = yield* ProjectionSnapshotQuery;
+      const sql = yield* SqlClient.SqlClient;
+      const threadId = ThreadId.make("question-restart");
+      const agentId = ThreadParticipantId.make("origin");
+      const now = "2026-04-02T00:00:00.000Z";
+      yield* sql`
+        INSERT INTO projection_threads (
+          thread_id, project_id, title, model_selection_json, runtime_mode, interaction_mode,
+          pending_user_input_count, created_at, updated_at
+        ) VALUES (
+          ${threadId}, 'questions', 'Report', '{"provider":"codex","model":"gpt-5-codex"}',
+          'approval-required', 'default', 2, ${now}, ${now}
+        )
+      `;
+      yield* sql`
+        INSERT INTO projection_thread_sessions (
+          thread_id, status, provider_name, runtime_mode, active_turn_id, updated_at
+        ) VALUES (${threadId}, 'ready', 'codex', 'approval-required', NULL, ${now})
+      `;
+      const question = {
+        isBlocking: false,
+        responseMode: "message",
+        canLeaveUnanswered: true,
+        questions: [
+          {
+            id: "extras",
+            header: "Extras",
+            question: "Which extras?",
+            multiSelect: true,
+            options: ["Photos", "Costs"].map((label) => ({ label, description: label })),
+            noneLabel: "No extras",
+          },
+        ],
+      };
+      const events = [
+        ["user-input.requested", "answered", agentId, question],
+        ["user-input.requested", "stale", agentId, question],
+        ["user-input.resolved", "answered", agentId, { answers: { extras: ["Costs"] } }],
+        [
+          "provider.user-input.respond.failed",
+          "stale",
+          agentId,
+          { detail: "Unknown pending user-input request" },
+        ],
+        ["user-input.requested", "open", agentId, question],
+        ["approval.requested", "approval", agentId, {}],
+        ["user-input.requested", "other", "other-agent", question],
+        [
+          "provider.user-input.respond.failed",
+          "open",
+          agentId,
+          { detail: "Temporary connection failure" },
+        ],
+      ] as const;
+      for (const [index, [kind, requestId, participant, payload]] of events.entries()) {
+        yield* sql`
+          INSERT INTO projection_thread_activities (
+            activity_id, thread_id, turn_id, participant_id, tone, kind, summary, payload_json,
+            event_sequence, created_at
+          ) VALUES (
+            ${"question-event-" + index}, ${threadId}, ${"turn-" + requestId}, ${participant}, 'info',
+            ${kind}, 'Prompt', ${JSON.stringify({ requestId, ...payload })}, ${index + 1}, ${now}
+          )
+        `;
+      }
+      const model = yield* snapshotQuery.getCommandReadModel();
+      const thread = model.threads.find((item) => item.id === threadId);
+      assert.isDefined(thread);
+      assert.equal(thread.session?.status, "ready");
+      const response = { requestId: "open", answers: {} };
+      for (const reason of ["dismissed", "skipped", "replied_in_chat"] as const) {
+        assert.isUndefined(
+          unansweredResponseRefusal(thread, {
+            ...response,
+            unanswered: { extras: reason },
+            ...(reason === "replied_in_chat" ? { reply: { text: "Include both" } } : {}),
+          }),
+        );
+      }
+      assert.deepEqual(
+        thread.activities.map((activity) => activity.id),
+        ["question-event-4", "question-event-6"],
+      );
+      const closed = messageQuestionClosures({ thread, agentId, agentLeft: true, createdAt: now });
+      assert.equal(closed.length, 1);
+      assert.equal(closed[0]?.requestId, ApprovalRequestId.make("open"));
+      assert.equal(closed[0]?.activity.turnId, asTurnId("turn-open"));
+      yield* sql`DELETE FROM projection_thread_activities WHERE thread_id = ${threadId}`;
+      yield* sql`DELETE FROM projection_thread_sessions WHERE thread_id = ${threadId}`;
+      yield* sql`DELETE FROM projection_threads WHERE thread_id = ${threadId}`;
+    }),
   );
 
   it.effect("hydrates thread messages into the command read model", () =>
