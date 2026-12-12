@@ -2,7 +2,7 @@
 import { spawnSync } from "node:child_process";
 import * as fs from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { it, expect } from "vite-plus/test";
 import * as Effect from "effect/Effect";
 import { antigravityTokenPath } from "./AntigravityProfile.ts";
@@ -38,7 +38,12 @@ it.skipIf(process.platform !== "darwin")(
         [
           ...reviewSandboxArgs({ agent, checkout, temp }),
           "-c",
-          'read value < "$1" && test "$value" = check || exit 1; echo ok > "$2/out" || exit 2; (echo no > "$1") && exit 3; /usr/bin/true && exit 4; exit 0',
+          `read value < "$1" && test "$value" = check || exit 1
+          echo ok > "$2/out" || exit 2
+          (echo no > "$1") && exit 3
+          /usr/bin/true && exit 4
+          (echo no > "$2/../sibling") && exit 5
+          exit 0`,
           "test",
           file,
           temp,
@@ -61,11 +66,13 @@ it("isolates the reviewer from profile hooks, settings and the working directory
     await fs.mkdir(join(token, ".."), { recursive: true });
     await fs.writeFile(token, "dummy-sign-in");
     await fs.writeFile(join(root, "settings.json"), "do not load");
-    const home = await Effect.runPromise(
+    const executable = join(root, "managed-cli");
+    await fs.writeFile(executable, "original", { mode: 0o700 });
+    const reviewRoot = await Effect.runPromise(
       Effect.scoped(
         Effect.gen(function* () {
           const spawn = yield* makeAntigravityReview({
-            executable: process.execPath,
+            executable,
             checkout: root,
             profileDir: root,
             signIn: { method: "oauth-personal", project: "", location: "", key: "" },
@@ -73,6 +80,13 @@ it("isolates the reviewer from profile hooks, settings and the working directory
           });
           expect(spawn.inheritEnv).toBe(false);
           expect(spawn.env.HOME).not.toBe(root);
+          const staged = join(dirname(spawn.env.HOME!), "antigravity");
+          expect(spawn.args).toContain(`TEMP=${spawn.env.HOME}`);
+          expect(spawn.args).toContain(`AGENT=${staged}`);
+          expect(spawn.args[spawn.args.indexOf("acp") - 1]).toBe(staged);
+          yield* Effect.promise(() => fs.access(staged, fs.constants.X_OK));
+          yield* Effect.promise(() => fs.writeFile(executable, "updated"));
+          expect(yield* Effect.promise(() => fs.readFile(staged, "utf8"))).toBe("original");
           expect(spawn.args).toContain("--include-default-customizations=false");
           expect(spawn.cwd).toBe(join(spawn.env.HOME!, "review"));
           expect(yield* Effect.promise(() => fs.readdir(spawn.cwd))).toEqual([]);
@@ -81,11 +95,11 @@ it("isolates the reviewer from profile hooks, settings and the working directory
             yield* Effect.promise(() => fs.readFile(antigravityTokenPath(profile), "utf8")),
           ).toBe("dummy-sign-in");
           expect(yield* Effect.promise(() => fs.readdir(profile))).not.toContain("settings.json");
-          return spawn.env.HOME!;
+          return dirname(spawn.env.HOME!);
         }),
       ),
     );
-    await expect(fs.stat(home)).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(fs.stat(reviewRoot)).rejects.toMatchObject({ code: "ENOENT" });
     expect(await fs.readFile(token, "utf8")).toBe("dummy-sign-in");
   } finally {
     await fs.rm(root, { recursive: true, force: true });

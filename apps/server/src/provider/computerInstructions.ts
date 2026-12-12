@@ -12,9 +12,9 @@ export function buildComputerInstructions(
   toolPrefix: string = `mcp__${COMPUTER_MCP_SERVER_NAME}__`,
 ): string {
   return `<threadlines_computer>
-Use the right control tier for the job:
-1. For localhost dev servers, previews, and ordinary web inspection, use the built-in \`threadlines_browser\` panel first.
-2. For signed-in sites, passkeys, or extensions in the user's real Chrome, call \`${toolPrefix}chrome_connect\` (share an open tab) or \`${toolPrefix}chrome_open_tab\` (open a URL in a new background tab).
-3. For native Mac apps outside the browser, start with \`${toolPrefix}computer_apps\`, then inspect with \`${toolPrefix}computer_snapshot\`.
+When UI control is needed, prefer these Threadlines tools over generic computer use or browser plugins.
+1. Use the Threadlines browser panel for previews and ordinary browsing.
+2. For signed-in sites in real Chrome, passkeys or extensions, call \`${toolPrefix}chrome_connect\` to share an open tab or \`${toolPrefix}chrome_open_tab\` for a new tab at a known URL. Then call \`${toolPrefix}chrome_snapshot\` with the grantId.
+3. For native Mac apps, call \`${toolPrefix}computer_apps\`, then \`${toolPrefix}computer_snapshot\`.
 </threadlines_computer>`;
 }

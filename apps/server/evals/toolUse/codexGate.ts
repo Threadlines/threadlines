@@ -18,6 +18,7 @@ type SpawnerService = ChildProcessSpawner.ChildProcessSpawner["Service"];
 /** The tool servers Threadlines itself adds to an eval session (pages and commands are off). */
 const THREADLINES_SERVERS: ReadonlySet<string> = new Set([
   "threadlines_browser",
+  "threadlines_computer",
   "threadlines_room",
   "threadlines_pages",
   "threadlines_commands",

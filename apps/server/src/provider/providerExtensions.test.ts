@@ -1271,6 +1271,45 @@ Per-component (rounded)
     });
   });
 
+  it("distinguishes a Codex OAuth challenge from a failed or connected server", () => {
+    const servers = mapCodexMcpServers({
+      data: (["authenticationRequired", "failed", "connected"] as const).map(
+        (runtimeStatus, index) => ({
+          name: `connection-${index}`,
+          authStatus: "oAuth",
+          runtimeStatus,
+          tools: {},
+          resources: [],
+          resourceTemplates: [],
+        }),
+      ),
+    });
+    assert.deepEqual(
+      servers.map((server) => server.status),
+      ["Needs auth", "Failed", "Ready"],
+    );
+  });
+
+  it("uses explicit Codex startup errors when the inventory has no live thread", () => {
+    const servers = mapCodexMcpServers({
+      data: ["MCP startup failed: OAuth authorization required", "Connection timed out"].map(
+        (toolsError, index) => ({
+          name: `connection-${index}`,
+          authStatus: "oAuth",
+          runtimeStatus: null,
+          toolsError,
+          tools: {},
+          resources: [],
+          resourceTemplates: [],
+        }),
+      ),
+    });
+    assert.deepEqual(
+      servers.map((server) => server.status),
+      ["Needs auth", "Failed"],
+    );
+  });
+
   it("maps Codex MCP auth status without treating unsupported auth as server failure", () => {
     const servers = mapCodexMcpServers({
       data: [

@@ -17,6 +17,7 @@ import * as ManagedRuntime from "effect/ManagedRuntime";
 import * as Option from "effect/Option";
 import { HttpRouter, HttpServer } from "effect/http";
 
+import * as McpComputerServer from "../../src/mcp/McpComputerServer.ts";
 import * as McpHttpServer from "../../src/mcp/McpHttpServer.ts";
 import * as McpPagesServer from "../../src/mcp/McpPagesServer.ts";
 import * as McpRoomServer from "../../src/mcp/McpRoomServer.ts";
@@ -25,7 +26,8 @@ import { ServerSettingsService } from "../../src/serverSettings.ts";
 import {
   makeCannedPagesLayer,
   makeCannedRoomHandlers,
-  makeRefusingBrowserHandlers,
+  makeCannedBrowserHandlers,
+  makeCannedComputerLayer,
   type CannedAnswers,
   type ToolCall,
 } from "./cannedTools.ts";
@@ -48,7 +50,8 @@ export async function startEvalToolServer(input: {
     McpRoomServer.makeLayer(
       makeCannedRoomHandlers(calls, input.answers, { runtimeMode: input.runtimeMode }),
     ),
-    McpHttpServer.makeLayer(makeRefusingBrowserHandlers(calls)),
+    McpHttpServer.makeLayer(makeCannedBrowserHandlers(calls)),
+    McpComputerServer.layer.pipe(Layer.provide(makeCannedComputerLayer(calls))),
     McpPagesServer.layer.pipe(Layer.provide(makeCannedPagesLayer(calls))),
   );
   const layer = HttpRouter.serve(routes, { disableLogger: true }).pipe(

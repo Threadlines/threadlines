@@ -813,8 +813,6 @@ function buildCodexCollaborationMode(input: {
   readonly commandRequests?: boolean;
   /** The session has the device tools. */
   readonly deviceTools?: boolean;
-  /** The session has the computer-use and real Chrome tools. */
-  readonly computerTools?: boolean;
   /** The thread's own runtime has the room tools, schedule tools among them. */
   readonly scheduleTools?: boolean;
   /** The thread's own runtime has the room endpoint, so the app guide. */
@@ -831,9 +829,6 @@ function buildCodexCollaborationMode(input: {
     settings: {
       model,
       ...(input.effort ? { reasoning_effort: input.effort } : {}),
-      // Appended rather than replacing the mode block: which browser the user
-      // means, and how to cite a file, are orthogonal to how the model is
-      // collaborating.
       developer_instructions: [
         input.interactionMode === "plan"
           ? CODEX_PLAN_MODE_DEVELOPER_INSTRUCTIONS
@@ -841,7 +836,6 @@ function buildCodexCollaborationMode(input: {
         ...(input.lockdown
           ? []
           : [
-              CODEX_PREVIEW_PANEL_DEVELOPER_INSTRUCTIONS,
               ...(input.agentPageAssetsDir !== undefined
                 ? [
                     buildAgentPageInstructions({
@@ -852,7 +846,6 @@ function buildCodexCollaborationMode(input: {
                 : []),
               ...(input.commandRequests ? [buildCommandRequestInstructions({})] : []),
               ...(input.deviceTools ? [buildDeviceInstructions()] : []),
-              ...(input.computerTools ? [buildComputerInstructions()] : []),
               ...(input.scheduleTools
                 ? [buildScheduleInstructions({ toolPrefix: `mcp__${ROOM_MCP_SERVER_NAME}__` })]
                 : []),
@@ -925,7 +918,6 @@ export function buildTurnStartParams(input: {
       : {}),
     ...(input.commandRequests && !input.lockdown ? { commandRequests: true } : {}),
     ...(input.deviceTools && !input.lockdown ? { deviceTools: true } : {}),
-    ...(input.computerTools && !input.lockdown ? { computerTools: true } : {}),
     ...(input.scheduleTools && !input.lockdown ? { scheduleTools: true } : {}),
     ...(input.guide && !input.lockdown ? { guide: true } : {}),
     ...(input.lockdown ? { lockdown: true } : {}),
@@ -936,13 +928,26 @@ export function buildTurnStartParams(input: {
     input: turnInput,
     // Codex 0.177.3 can store collaboration instructions without delivering
     // them to the model. Application context reaches the agent on resumed turns too.
-    ...(!input.lockdown && input.interactionMode === "default"
-      ? {
-          additionalContext: {
-            threadlines_browser_demos: { kind: "application", value: browserDemoInstructions() },
+    // A side answer can resume a copy of the parent. Clear inherited fragments.
+    additionalContext: input.lockdown
+      ? {}
+      : {
+          threadlines_controls: {
+            kind: "application",
+            value: [
+              CODEX_PREVIEW_PANEL_DEVELOPER_INSTRUCTIONS,
+              ...(input.computerTools ? [buildComputerInstructions()] : []),
+            ].join("\n\n"),
           },
-        }
-      : {}),
+          ...(input.interactionMode === "default"
+            ? {
+                threadlines_browser_demos: {
+                  kind: "application",
+                  value: browserDemoInstructions(),
+                },
+              }
+            : {}),
+        },
     ...(input.clientUserMessageId ? { clientUserMessageId: input.clientUserMessageId } : {}),
     approvalPolicy: config.approvalPolicy,
     ...(config.approvalsReviewer ? { approvalsReviewer: config.approvalsReviewer } : {}),

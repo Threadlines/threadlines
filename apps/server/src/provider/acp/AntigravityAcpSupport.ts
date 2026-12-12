@@ -34,6 +34,7 @@ import {
   makeAntigravityReview,
   supportsAntigravityReview,
 } from "../antigravity/AntigravityReview.ts";
+import { sweepStaleSideRuntimeHomes } from "../sideRuntimeHome.ts";
 import { spawn as spawnChild } from "node:child_process";
 import { existsSync } from "node:fs";
 import * as fs from "node:fs/promises";
@@ -1633,6 +1634,7 @@ export function makeAntigravityDescriptor(
    */
   let lastAgentTag: string | undefined;
   let lastCustomVersion: string | undefined;
+  let sweptReviewHomes = false;
   const agentTag = (settings: AntigravitySettings) => {
     const custom = settings.binaryPath.trim();
     const read = custom
@@ -1708,6 +1710,10 @@ export function makeAntigravityDescriptor(
         const leased = yield* runtime.acquire.pipe(Effect.mapError(spawnFailure));
         if (!runsSessions(leased))
           return yield* spawnFailure(new Error(updateNeededMessage(leased)));
+        if (!sweptReviewHomes) {
+          sweptReviewHomes = true;
+          yield* sweepStaleSideRuntimeHomes.pipe(Effect.forkDetach);
+        }
         const spawn = yield* makeAntigravityReview({
           executable: leased.executable,
           checkout: cwd,

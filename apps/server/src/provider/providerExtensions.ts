@@ -1051,9 +1051,30 @@ function codexMcpAuthStatusLabel(
 }
 
 function codexMcpServerStatusLabel(
-  authStatus: CodexSchema.V2ListMcpServerStatusResponse__McpAuthStatus,
+  server: CodexSchema.V2ListMcpServerStatusResponse__McpServerStatus,
 ): string {
-  return authStatus === "notLoggedIn" ? "Needs auth" : "Ready";
+  // A separate inventory process can report a startup error without a thread status.
+  if (
+    server.runtimeStatus === "authenticationRequired" ||
+    server.authStatus === "notLoggedIn" ||
+    /OAuth authorization required/i.test(server.toolsError ?? "")
+  ) {
+    return "Needs auth";
+  }
+  switch (server.runtimeStatus) {
+    case "failed":
+      return "Failed";
+    case "cancelled":
+      return "Cancelled";
+    case "disabled":
+      return "Disabled";
+    case "starting":
+      return "Starting";
+    case "notStarted":
+      return "Not started";
+    default:
+      return server.toolsError ? "Failed" : "Ready";
+  }
 }
 
 export function mapCodexMcpServers(
@@ -1150,7 +1171,7 @@ export function mapCodexMcpServers(
           name,
           ...(origin ? { origin } : {}),
           authStatus: codexMcpAuthStatusLabel(server.authStatus),
-          status: codexMcpServerStatusLabel(server.authStatus),
+          status: codexMcpServerStatusLabel(server),
           ...(tools.length > 0 ? { tools } : {}),
           ...(toolDefinitions.length > 0 ? { toolDefinitions } : {}),
           ...(resources.length > 0 ? { resources } : {}),
