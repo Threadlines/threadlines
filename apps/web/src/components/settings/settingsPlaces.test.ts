@@ -26,6 +26,12 @@ const UNPLACED: ReadonlyArray<readonly [file: string, title: string, why: string
   ["components/settings/ConnectionsSettings.tsx", "Connect your phone again", "one-time notice"],
   ["components/settings/ConnectionsSettings.tsx", "Owner only", "status for non-owners"],
   ["components/fleet/FleetComputerView.tsx", "Not connected to this app", "Fleet status row"],
+  ["components/fleet/FleetSoftwareGroup.tsx", "Waiting for versions", "computers still syncing"],
+  [
+    "components/fleet/FleetSoftwareGroup.tsx",
+    "Software unavailable",
+    "computer has no live version",
+  ],
   [
     "components/outsideAgents/AssistantsSection.tsx",
     "This code expired.",

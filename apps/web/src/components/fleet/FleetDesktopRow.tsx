@@ -5,6 +5,7 @@ import {
   type FleetDesktopStatus,
   type ServerConfig,
 } from "@threadlines/contracts";
+import { placeById } from "@threadlines/shared/appPlaces";
 import { randomUUIDv4Sync } from "@threadlines/shared/uuid";
 import { useEffect, useState, type ReactNode } from "react";
 
@@ -67,6 +68,10 @@ function describe(desktop: FleetDesktopStatus) {
   }
 }
 
+export function threadlinesVersionTitle(version: string) {
+  return `${placeById("fleet.threadlines").title} ${version}`;
+}
+
 export function FleetDesktopRow({
   environmentId: id,
   config,
@@ -111,11 +116,12 @@ export function FleetDesktopRow({
   }, [id, status, now]);
 
   if (!status || !desktop || !config) {
-    if (pending) return <SettingsRow title="Threadlines" description={receipt} />;
+    if (pending) return <SettingsRow place="fleet.threadlines" description={receipt} />;
     if (supported && query.isError)
       return (
         <SettingsRow
-          title={`Threadlines ${config?.environment.serverVersion}`}
+          place="fleet.threadlines"
+          title={threadlinesVersionTitle(config.environment.serverVersion)}
           description="Couldn't reach the desktop updater."
           control={
             <Button size="xs" variant="outline" onClick={() => void query.refetch()}>
@@ -184,8 +190,9 @@ export function FleetDesktopRow({
       : "";
   return (
     <SettingsRow
+      place="fleet.threadlines"
       data-testid="fleet-desktop"
-      title={`Threadlines ${desktop.currentVersion}`}
+      title={threadlinesVersionTitle(desktop.currentVersion)}
       description={
         <span aria-live="polite">
           {[

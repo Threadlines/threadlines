@@ -1,5 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 import { RELAY_DEVICE_SESSION_SUBJECT, type EnvironmentId } from "@threadlines/contracts";
+import { placeById } from "@threadlines/shared/appPlaces";
 import { Switch } from "../ui/switch";
 import { useReadyFleetConfigs } from "./fleetSoftware";
 import { desktopQuery, useDesktopCommand } from "./fleetDesktopUpdates";
@@ -83,7 +84,7 @@ export function FleetDevicesGroup({ label }: { readonly label: string }) {
         />
       ))}
       <SettingsRow
-        title="Connections"
+        title={placeById("settings.connections").title}
         description={`Manage how devices connect to ${label}.`}
         control={
           <Button

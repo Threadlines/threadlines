@@ -40,7 +40,7 @@ import { FleetBatchProgress, FleetBatchReview } from "./FleetBatchReview";
 import { useFleetBatch } from "./useFleetBatch";
 import type { BatchResult } from "./fleetBatch.logic";
 import { IdleUpdateButton, IdleUpdateRow, idleSummary } from "./FleetIdleUpdate";
-import { FleetDesktopRow } from "./FleetDesktopRow";
+import { FleetDesktopRow, threadlinesVersionTitle } from "./FleetDesktopRow";
 import { desktopQuery } from "./fleetDesktopUpdates";
 import { useFleetData } from "./FleetLayout";
 import { fleetEntryRoute } from "./fleetLinks.logic";
@@ -229,7 +229,8 @@ export function FleetSoftwareGroup({ environmentId, label }: ComputerProps) {
         fallback={
           config && connected ? (
             <SettingsRow
-              title={`Threadlines ${config.environment.serverVersion}`}
+              place="fleet.threadlines"
+              title={threadlinesVersionTitle(config.environment.serverVersion)}
               description={
                 localDesktop
                   ? "Check for app updates in General settings."

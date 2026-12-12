@@ -2856,6 +2856,14 @@ const ROWS = [
     about: "Agents can never use these apps.",
     keywords: ["block list", "deny", "blocked apps", "bundle id"],
   },
+  // Fleet › Software
+  {
+    id: "fleet.threadlines",
+    kind: "row",
+    parent: "fleet.software",
+    title: "Threadlines",
+    about: "Check the installed version and update Threadlines on this computer.",
+  },
   // Fleet › This app
   {
     id: "fleet.removeFromApp",
