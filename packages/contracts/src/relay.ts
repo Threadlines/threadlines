@@ -408,6 +408,13 @@ export const RELAY_CLOSE_CODE_RELAY_BUSY = 4005;
 /** The host is not reachable (no control socket or its lease lapsed). */
 export const RELAY_CLOSE_CODE_HOST_OFFLINE = 4006;
 
+/** Notifications for a paired device waiting for the host to return. */
+export const RELAY_ONLINE_WATCH = {
+  online: "host.online",
+  replaced: "watch.replaced",
+  revoked: "device.revoked",
+} as const;
+
 /**
  * RPC heartbeat frames as they cross the relay. The relay answers the ping at
  * the edge (Durable Object auto-response) so idle connections never wake it.

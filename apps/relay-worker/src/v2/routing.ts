@@ -57,7 +57,7 @@ function classifyHostRoute(
     return null;
   }
   if (section === "devices" && id && rest.length === 3) {
-    if (action === "connect") return method === "GET" ? "ws" : null;
+    if (action === "connect" || action === "watch-online") return method === "GET" ? "ws" : null;
     if (action === "status" && method === "GET") return "bearer";
     if (action === "revoke" && method === "POST") return "bearer";
     if (action === "push" && (method === "PUT" || method === "DELETE")) return "bearer";

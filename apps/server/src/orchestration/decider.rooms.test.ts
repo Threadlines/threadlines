@@ -983,6 +983,149 @@ describe("decider rooms", () => {
     const threadOf = (model: OrchestrationReadModel) =>
       model.threads.find((entry) => entry.id === threadId)!;
 
+    it("starts user reviews together on one snapshot, even for the idle holder", async () => {
+      const model = readModel({ worktreePath: "/repo" });
+      const commandId = CommandId.make("review-batch");
+      const review = {
+        type: "thread.review.start",
+        commandId,
+        threadId,
+        checkoutCwd: "/repo",
+        createdAt: now,
+        request: "Find regressions.",
+        reviewInput: {
+          batchId: commandId,
+          basis: { kind: "uncommitted", files: 1, truncated: false, capturedAt: now },
+          diff: "+return 2;",
+        },
+        reviewers: [
+          {
+            participantId: astraId,
+            modelSelection: astra.modelSelection,
+            messageId: MessageId.make("review-1"),
+            sideTurnId: SideTurnId.make("0d9e8f7a-6b5c-4d3e-8f1a-2b3c4d5e6f70"),
+          },
+          {
+            participantId: null,
+            modelSelection: threadOf(model).modelSelection,
+            messageId: MessageId.make("review-2"),
+            sideTurnId: SideTurnId.make("1d9e8f7a-6b5c-4d3e-8f1a-2b3c4d5e6f70"),
+          },
+        ],
+      } as const;
+      const reviewing = await apply(model, await decideEvents(review, model));
+      const result = threadOf(reviewing);
+      for (const id of [null, astraId]) {
+        const continued = await apply(reviewing, await decideEvents(turnStart(id), reviewing));
+        expect(liveSideTurns(threadOf(continued))).toHaveLength(2);
+      }
+      expect(
+        liveSideTurns(result).map((turn) => [turn.kind, turn.participantId, turn.askedBy]),
+      ).toEqual([
+        ["review", astraId, undefined],
+        ["review", null, undefined],
+      ]);
+      expect(result.agentRequests.open).toEqual([]);
+      for (const message of result.messages) {
+        expect(message).toMatchObject({
+          requestKind: "review",
+          reviewInput: review.reviewInput,
+          text: review.request,
+        });
+        expect(message.fromAgent).toBeUndefined();
+      }
+      expect(
+        Exit.isFailure(
+          await decide(review, readModel({ worktreePath: "/repo", session: working() })),
+        ),
+      ).toBe(true);
+      expect(Exit.isFailure(await decide({ ...review, checkoutCwd: "/old" }, model))).toBe(true);
+      expect(
+        Exit.isFailure(
+          await decide(
+            {
+              ...review,
+              reviewers: [
+                review.reviewers[0],
+                {
+                  ...review.reviewers[1],
+                  participantId: astraId,
+                  modelSelection: astra.modelSelection,
+                },
+              ],
+            },
+            model,
+          ),
+        ),
+      ).toBe(true);
+    });
+
+    it("redirects or cancels only the confirmed messages when removing an agent", async () => {
+      const queued = {
+        participantId: astraId,
+        modelSelection: astra.modelSelection,
+        messageId: MessageId.make("queued"),
+        text: "Check the diff",
+        attachments: [],
+        createdAt: now,
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        runtimeMode: "full-access" as const,
+      };
+      const other = { ...queued, participantId: null, messageId: MessageId.make("other") };
+      const bound = ["command-output:run", "secret-answer:request"].map((id) => ({
+        ...queued,
+        messageId: MessageId.make(id),
+      }));
+      const model = readModel({ queuedFollowUps: [queued, other, ...bound] });
+      const remove = {
+        type: "thread.participant.remove",
+        commandId: CommandId.make("remove"),
+        participantId: astraId,
+        threadId,
+        createdAt: now,
+      } as const;
+      const redirect = {
+        ...remove,
+        queue: {
+          messageIds: [queued.messageId],
+          action: { type: "redirect", participantId: null },
+        },
+      } as const;
+      expect(Exit.isFailure(await decide(remove, model))).toBe(true);
+      expect(Exit.isFailure(await decide(redirect, readModel()))).toBe(true);
+      expect(
+        Exit.isFailure(
+          await decide(
+            {
+              ...redirect,
+              queue: { ...redirect.queue, action: { type: "redirect", participantId: astraId } },
+            },
+            model,
+          ),
+        ),
+      ).toBe(true);
+      const redirected = threadOf(await apply(model, await decideEvents(redirect, model)));
+      expect(redirected.participants[0]?.leftAt).toBe(now);
+      expect(redirected.queuedFollowUps).toEqual([
+        { ...queued, participantId: null, modelSelection: threadOf(model).modelSelection },
+        other,
+        ...bound,
+      ]);
+      const cancelled = threadOf(
+        await apply(
+          model,
+          await decideEvents(
+            {
+              ...remove,
+              queue: { messageIds: [queued.messageId], action: { type: "cancel" } },
+            },
+            model,
+          ),
+        ),
+      );
+      expect(cancelled.queuedFollowUps).toEqual([other, ...bound]);
+    });
+
     let requestNumber = 0;
     function request(
       kind: "ask" | "review" | "hand_off",

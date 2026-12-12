@@ -36,6 +36,7 @@ import { inferProjectTitleFromPath, joinProjectPath } from "../../lib/projectPat
 import { getSourceControlDiscoverySnapshot } from "../../lib/sourceControlDiscoveryState";
 import { cn, newCommandId, newProjectId } from "../../lib/utils";
 import { waitForProjectInStore } from "../../lib/waitForProject";
+import { sortByName } from "../../lib/nameSort";
 import { selectWorkspaceProjectsAcrossEnvironments, useStore } from "../../store";
 import { Button } from "../ui/button";
 import {
@@ -355,7 +356,7 @@ export function CloneIssueRepoDialog({
                   Or start in an existing workspace project
                 </span>
                 <div className="flex max-h-32 flex-col gap-0.5 overflow-y-auto rounded-lg border border-border/70 p-1">
-                  {envProjects.map((project) => {
+                  {sortByName(envProjects).map((project) => {
                     const active = selectedExistingProjectId === project.id;
                     return (
                       <button

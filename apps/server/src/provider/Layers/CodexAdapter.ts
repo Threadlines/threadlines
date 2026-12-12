@@ -61,7 +61,7 @@ import * as CodexClient from "effect-codex-app-server/client";
 import * as CodexErrors from "effect-codex-app-server/errors";
 import * as EffectCodexSchema from "effect-codex-app-server/schema";
 
-import { getModelSelectionStringOptionValue } from "@threadlines/shared/model";
+import { getModelSelectionStringOptionValue, normalizeModelSlug } from "@threadlines/shared/model";
 import { renderThreadContextSeed, withContextSeedPreamble } from "@threadlines/shared/contextSeed";
 import { isRootAgentPath } from "@threadlines/shared/subagentPath";
 import { isMcpAppResourceUri, mcpToolUiFromMeta } from "@threadlines/shared/mcpApps";
@@ -1867,6 +1867,9 @@ function plainWarningText(event: ProviderEvent): string | undefined {
   }
   return undefined;
 }
+
+const resumeModelWarning =
+  /^This session was recorded with model `([^`]+)` but is resuming with `([^`]+)`\. Consider switching back to `\1` as it may affect Codex performance\.$/;
 
 export function mapToRuntimeEvents(
   event: ProviderEvent,
@@ -3848,6 +3851,16 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
         };
         let resendingTurn = false;
         const shownWarnings = new Set<string>();
+        const requestedModel = normalizeModelSlug(runtimeInput.model);
+        // Codex sends the HTTPS warning without a turn id. Keep it with the
+        // running turn until we know whether the switch worked.
+        let runningTurn:
+          | {
+              id: TurnId;
+              providerThreadId: string | undefined;
+              fallback?: ProviderEvent;
+            }
+          | undefined;
 
         // The session context owns and explicitly interrupts this fiber. It
         // must not inherit the short-lived caller that happens to start the
@@ -3901,7 +3914,26 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               return;
             }
             const warningText = plainWarningText(event);
+            if (
+              event.method === "warning" &&
+              runningTurn !== undefined &&
+              (event.turnId === undefined || event.turnId === runningTurn.id) &&
+              warningText?.startsWith("Falling back from WebSockets to HTTPS transport.")
+            ) {
+              const source =
+                firstStringField(event.payload, ["threadId"]) ?? event.providerThreadId;
+              if (source === undefined || source === runningTurn.providerThreadId) {
+                runningTurn.fallback ??= { ...event, turnId: runningTurn.id };
+                return;
+              }
+            }
             if (warningText !== undefined) {
+              if (
+                event.method === "warning" &&
+                resumeModelWarning.exec(warningText)?.[2] === requestedModel
+              ) {
+                return;
+              }
               if (shownWarnings.has(warningText)) {
                 return;
               }
@@ -3959,6 +3991,31 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 itemId: event.itemId,
               });
               return;
+            }
+            for (const current of runtimeEvents) {
+              const startsTurn =
+                current.type === "turn.started" && current.turnId !== runningTurn?.id;
+              const endsTurn =
+                ((current.type === "turn.completed" || current.type === "turn.aborted") &&
+                  (current.turnId === undefined || current.turnId === runningTurn?.id)) ||
+                (current.type === "runtime.error" &&
+                  current.turnId !== undefined &&
+                  current.turnId === runningTurn?.id);
+              if (!startsTurn && !endsTurn && current.type !== "session.exited") continue;
+              const succeeded =
+                current.type === "turn.completed" &&
+                current.payload.state === "completed" &&
+                current.turnId === runningTurn?.id;
+              if (runningTurn?.fallback && !succeeded) {
+                yield* Queue.offerAll(
+                  runtimeEventQueue,
+                  mapToRuntimeEvents(runningTurn.fallback, event.threadId),
+                );
+              }
+              runningTurn =
+                startsTurn && current.turnId
+                  ? { id: current.turnId, providerThreadId: event.providerThreadId }
+                  : undefined;
             }
             yield* Queue.offerAll(runtimeEventQueue, runtimeEvents);
             if (sideAnswer === undefined && runtime.readThreadUsage !== undefined) {

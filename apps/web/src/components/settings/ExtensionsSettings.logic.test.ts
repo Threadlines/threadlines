@@ -838,17 +838,36 @@ describe("ExtensionsSettings scope", () => {
     },
   ];
 
-  it("groups projects by machine, newest first, keyed by machine and path", () => {
+  it("lists projects A to Z within each machine and keeps the most recent default", () => {
     const groups = deriveExtensionScopeGroups(projects, [], machines);
 
     expect(
       groups.map((group) => [group.label, group.projects.map((project) => project.label)]),
     ).toEqual([
-      ["This device", ["Beta", "Alpha"]],
+      ["This device", ["Alpha", "Beta"]],
       ["Studio", ["Alpha (studio)"]],
     ]);
-    expect(groups[0]?.projects[1]?.key).not.toBe(groups[1]?.projects[0]?.key);
+    expect(groups[0]?.mostRecentProject?.label).toBe("Beta");
+    expect(groups[0]?.projects[0]?.key).not.toBe(groups[1]?.projects[0]?.key);
     expect(groups[0]?.machineKey).not.toBe(groups[1]?.machineKey);
+  });
+
+  it("keeps the latest name for a duplicate path before sorting the list", () => {
+    const groups = deriveExtensionScopeGroups(
+      [
+        ...projects,
+        {
+          id: "p4",
+          environmentId: environmentId("env-local"),
+          cwd: "/repo/alpha",
+          name: "Zebra",
+          updatedAt: "2026-04-01T00:00:00.000Z",
+        },
+      ],
+      [],
+      machines,
+    );
+    expect(groups[0]?.projects.map((project) => project.label)).toEqual(["Beta", "Zebra"]);
   });
 
   it("keeps a machine group for a machine with no projects", () => {

@@ -121,6 +121,11 @@ import { ServerSettingsService } from "../../serverSettings.ts";
 import { RESTART_CONTINUE_MESSAGE } from "../continueTurns.ts";
 import { APPROVAL_ACTIVITY_KINDS } from "@threadlines/shared/pendingRequests";
 import { VcsStatusBroadcaster } from "../../vcs/VcsStatusBroadcaster.ts";
+import {
+  ProjectSetupScriptRunner,
+  type ProjectSetupScriptRunnerShape,
+} from "../../project/Services/ProjectSetupScriptRunner.ts";
+import { setupHash } from "../../vcs/storedWorktrees.ts";
 import { GitWorkflowService, type GitWorkflowServiceShape } from "../../git/GitWorkflowService.ts";
 import {
   CheckpointStore,
@@ -211,6 +216,9 @@ describe("ProviderCommandReactor", () => {
   });
 
   async function createHarness(input?: {
+    readonly storedCheckout?: string;
+    readonly setup?: ProjectSetupScriptRunnerShape["runForThread"];
+    readonly restoreCheckout?: NonNullable<GitWorkflowServiceShape["restoreStoredWorktree"]>;
     readonly baseDir?: string;
     /** The project is a git checkout: each snapshot capture is recorded here. */
     readonly checkpointCaptures?: Array<ReadonlyArray<string>>;
@@ -757,7 +765,15 @@ describe("ProviderCommandReactor", () => {
       ),
       Layer.provideMerge(Layer.succeed(CheckpointStore, checkpointStore)),
       Layer.provideMerge(
+        Layer.succeed(ProjectSetupScriptRunner, {
+          runForThread: input?.setup ?? (() => Effect.die("unexpected setup")),
+        }),
+      ),
+      Layer.provideMerge(
         Layer.mock(GitWorkflowService)({
+          storedWorktreeOwner: (target) =>
+            Effect.succeed(input?.storedCheckout === target ? "thread-1" : null),
+          restoreStoredWorktree: input?.restoreCheckout ?? (() => Effect.succeed(null)),
           renameBranch,
         } satisfies Partial<GitWorkflowServiceShape>),
       ),
@@ -909,6 +925,131 @@ describe("ProviderCommandReactor", () => {
       drain,
     };
   }
+
+  it.each(["turn", "goal", "turn with tracked setup"])(
+    "restores the checkout before starting a %s and reports setup once",
+    async (request) => {
+      const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), "tl-restore-"));
+      const target = path.join(baseDir, "checkout");
+      const restored = vi.fn(() =>
+        Effect.sync(() => {
+          fs.mkdirSync(target);
+          return { setupHash: setupHash("install") };
+        }),
+      );
+      const started = {
+        status: "started" as const,
+        scriptName: "Setup",
+        scriptId: "setup",
+        cwd: target,
+        terminalId: "setup-tab",
+      };
+      const setup = vi.fn(() => Effect.succeed(started));
+      const h = await createHarness({
+        baseDir,
+        storedCheckout: target,
+        restoreCheckout: restored,
+        setup,
+      });
+      const threadId = ThreadId.make("thread-1");
+      if (request === "turn with tracked setup") {
+        // A short command can finish before the setup runner returns.
+        const createdAt = "2026-01-02T00:00:01.000Z";
+        setup.mockImplementationOnce(() =>
+          h.engine
+            .dispatch({
+              type: "thread.activity.append",
+              commandId: CommandId.make("setup-finished"),
+              threadId,
+              activity: {
+                id: EventId.make("setup-finished"),
+                kind: "setup-script.finished",
+                summary: "Setup script finished",
+                tone: "info",
+                turnId: null,
+                createdAt,
+                payload: { worktreePath: target },
+              },
+              createdAt,
+            })
+            .pipe(Effect.orDie, Effect.as({ ...started, recorded: true })),
+        );
+      }
+      await Effect.runPromise(
+        h.engine.dispatch({
+          type: "project.meta.update",
+          commandId: CommandId.make("configure-setup"),
+          projectId: asProjectId("project-1"),
+          scripts: [
+            {
+              id: "setup",
+              name: "Setup",
+              icon: "configure",
+              command: request === "goal" ? "changed" : "install",
+              runOnWorktreeCreate: true,
+            },
+          ],
+        }),
+      );
+      await Effect.runPromise(
+        h.engine.dispatch({
+          type: "thread.meta.update",
+          commandId: CommandId.make("store-branch"),
+          threadId,
+          branch: "topic",
+          worktreePath: target,
+        }),
+      );
+      await Effect.runPromise(Queue.offer(h.missingCheckouts, { cwd: target }));
+      if (request === "goal") {
+        await Effect.runPromise(
+          h.engine.dispatch({
+            type: "thread.goal.set",
+            commandId: CommandId.make("restore-goal"),
+            threadId,
+            objective: "Resume",
+            createdAt: "2026-01-02T00:00:00.000Z",
+          }),
+        );
+        await waitFor(() => h.setThreadGoal.mock.calls.length === 1);
+      } else
+        await Effect.runPromise(
+          h.engine.dispatch({
+            type: "thread.turn.start",
+            commandId: CommandId.make("resume-stored"),
+            threadId,
+            message: {
+              messageId: asMessageId("resume-stored"),
+              role: "user",
+              text: "Resume",
+              attachments: [],
+            },
+            interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+            runtimeMode: "approval-required",
+            createdAt: "2026-01-02T00:00:00.000Z",
+          }),
+        );
+      await waitFor(() => h.startSession.mock.calls.length > 0);
+      expect(restored).toHaveBeenCalledOnce();
+      expect(setup).toHaveBeenCalledTimes(request === "goal" ? 0 : 1);
+      const setupEvents = (await h.readModel()).threads[0]?.activities
+        .filter((a) => a.kind.startsWith("setup-script."))
+        .map((a) => a.kind);
+      expect(setupEvents).toEqual([
+        request === "goal"
+          ? "setup-script.skipped"
+          : request === "turn"
+            ? "setup-script.started"
+            : "setup-script.finished",
+      ]);
+      expect(h.startSession.mock.calls[0]?.[1]).toMatchObject({ cwd: target });
+      expect(
+        (await h.readModel()).threads[0]?.activities.some(
+          (a) => a.kind === "thread.checkout.missing",
+        ),
+      ).toBe(false);
+    },
+  );
 
   // The incident this guards: an agent merged its PR and deleted the worktree
   // it was running in. The next turn spawned into a directory that was gone and
@@ -4331,50 +4472,117 @@ describe("ProviderCommandReactor", () => {
     expect(thread?.queuedFollowUps?.map((entry) => entry.messageId)).toEqual(["queue-for-astra"]);
   });
 
-  it("runs an independent review fresh, with only its request and the captured changes", async () => {
+  it("does not wake a paused queue when redirecting messages on agent removal", async () => {
     const { harness, threadId, astraId, dispatch, now } =
       await startRoomWithMessageQueuedForAstra();
-    harness.readConversation.mockClear();
-    const sideTurnId = SideTurnId.make("0d9e8f7a-6b5c-4d3e-8f1a-2b3c4d5e6f71");
-    const sideKey = sideSessionKey(threadId, sideTurnId, astraId);
     await dispatch({
-      type: "thread.agent-request.submit",
-      commandId: CommandId.make("cmd-review"),
+      type: "thread.session.set",
+      commandId: CommandId.make("failed"),
       threadId,
-      requestId: RoomAgentRequestId.make("request-review"),
-      kind: "review",
-      from: { participantId: null },
-      to: { participantId: astraId },
-      callerTurnId: asTurnId("turn-1"),
-      chainEpoch: 0,
-      message: { messageId: asMessageId("review-request"), text: "Check the retry backoff." },
-      sideTurnId,
-      reviewInput: {
-        basis: { kind: "uncommitted", files: 1, truncated: false, capturedAt: now },
-        diff: "diff --git a/retry.ts b/retry.ts\n+const backoff = 2;",
+      session: {
+        threadId,
+        status: "error",
+        providerName: "codex",
+        runtimeMode: "full-access",
+        activeTurnId: null,
+        lastError: "failed",
+        updatedAt: now,
       },
       createdAt: now,
     });
-    await waitFor(() =>
-      harness.sendTurn.mock.calls.some(
-        ([request]) => (request as { threadId: string }).threadId === sideKey,
-      ),
-    );
-
-    const started = harness.startSession.mock.calls.find(([key]) => key === sideKey)?.[1];
-    expect(started).toMatchObject({ lockdown: "side-review", roomTools: true });
-    expect(started).not.toHaveProperty("forkFrom");
-    // It never reads the agent's own conversation.
-    expect(harness.readConversation).not.toHaveBeenCalled();
-    const sent = harness.sendTurn.mock.calls
-      .map(([request]) => request as { threadId: string; input?: string })
-      .find((request) => request.threadId === sideKey);
-    expect(sent?.input).toContain("independent review");
-    expect(sent?.input).toContain("Check the retry backoff.");
-    expect(sent?.input).toContain("+const backoff = 2;");
-    // No room conversation: not even the question the user queued for astra.
-    expect(sent?.input).not.toContain("review it");
+    await harness.drain();
+    const sends = harness.sendTurn.mock.calls.length;
+    await dispatch({
+      type: "thread.participant.remove",
+      commandId: CommandId.make("remove-with-queue"),
+      threadId,
+      participantId: astraId,
+      queue: {
+        messageIds: [asMessageId("queue-for-astra")],
+        action: { type: "redirect", participantId: null },
+      },
+      createdAt: now,
+    });
+    await harness.drain();
+    expect(harness.sendTurn.mock.calls).toHaveLength(sends);
+    const thread = (await harness.readModel()).threads.find((entry) => entry.id === threadId);
+    expect(thread?.queuedFollowUps).toMatchObject([
+      { messageId: "queue-for-astra", participantId: null },
+    ]);
   });
+
+  it.each(["agent", "user"])(
+    "runs an independent review fresh for a %s, with only its request and the captured changes",
+    async (source) => {
+      const { harness, threadId, astraId, dispatch, now } =
+        await startRoomWithMessageQueuedForAstra();
+      harness.readConversation.mockClear();
+      const sideTurnId = SideTurnId.make("0d9e8f7a-6b5c-4d3e-8f1a-2b3c4d5e6f71");
+      const sideKey = sideSessionKey(threadId, sideTurnId, astraId);
+      const shared = {
+        commandId: CommandId.make("cmd-review"),
+        threadId,
+        reviewInput: {
+          basis: { kind: "uncommitted" as const, files: 1, truncated: false, capturedAt: now },
+          diff: "diff --git a/retry.ts b/retry.ts\n+const backoff = 2;",
+        },
+        createdAt: now,
+      };
+      const messageId = asMessageId("review-request");
+      const request = "Check the retry backoff.";
+      await dispatch(
+        source === "agent"
+          ? {
+              ...shared,
+              type: "thread.agent-request.submit",
+              requestId: RoomAgentRequestId.make("request-review"),
+              kind: "review",
+              from: { participantId: null },
+              to: { participantId: astraId },
+              callerTurnId: asTurnId("turn-1"),
+              chainEpoch: 0,
+              message: { messageId, text: request },
+              sideTurnId,
+            }
+          : {
+              ...shared,
+              type: "thread.review.start",
+              checkoutCwd: PROJECT_ROOT,
+              request,
+              reviewers: [
+                {
+                  participantId: astraId,
+                  modelSelection: {
+                    instanceId: ProviderInstanceId.make("codex"),
+                    model: "gpt-6-astra",
+                  },
+                  messageId,
+                  sideTurnId,
+                },
+              ],
+            },
+      );
+      await waitFor(() =>
+        harness.sendTurn.mock.calls.some(
+          ([request]) => (request as { threadId: string }).threadId === sideKey,
+        ),
+      );
+
+      const started = harness.startSession.mock.calls.find(([key]) => key === sideKey)?.[1];
+      expect(started).toMatchObject({ lockdown: "side-review", roomTools: true });
+      expect(started).not.toHaveProperty("forkFrom");
+      // It never reads the agent's own conversation.
+      expect(harness.readConversation).not.toHaveBeenCalled();
+      const sent = harness.sendTurn.mock.calls
+        .map(([request]) => request as { threadId: string; input?: string })
+        .find((request) => request.threadId === sideKey);
+      expect(sent?.input).toContain("independent review");
+      expect(sent?.input).toContain("Check the retry backoff.");
+      expect(sent?.input).toContain("+const backoff = 2;");
+      // No room conversation: not even the question the user queued for astra.
+      expect(sent?.input).not.toContain("review it");
+    },
+  );
 
   it("lets an answer that outran its call outlive the turn that asked for it", async () => {
     const { harness, threadId, astraId, dispatch, settle, now } =
@@ -8286,6 +8494,38 @@ describe("ProviderCommandReactor", () => {
             },
             createdAt: now,
           });
+          // A child can outlive its turn. A spawn without an assigned id
+          // must be settled by its call id. Old results must survive.
+          for (const [threadId, status] of [
+            [staleThreadId, "starting"],
+            [staleThreadId, "running"],
+            [staleThreadId, "waiting"],
+            [staleThreadId, "completed"],
+            [staleThreadId, "failed"],
+            [staleThreadId, "interrupted"],
+            [waitingThreadId, "running"],
+            [archivedThreadId, "waiting"],
+          ] as const) {
+            yield* engine.dispatch({
+              type: "thread.activity.append",
+              commandId: CommandId.make(`cmd-stale-${threadId}-${status}`),
+              threadId,
+              activity: {
+                id: EventId.make(`stale-${threadId}-${status}`),
+                kind: "subagent.metadata",
+                tone: "info",
+                summary: "Agent state before restart",
+                payload: {
+                  ...(status === "starting" ? {} : { agentThreadId: `agent-${status}` }),
+                  callId: `spawn-${status}`,
+                  status,
+                },
+                turnId: threadId === staleThreadId ? staleTurnId : null,
+                createdAt: now,
+              },
+              createdAt: now,
+            });
+          }
           yield* engine.dispatch({
             type: "thread.archive",
             commandId: CommandId.make("cmd-thread-archive"),
@@ -8313,6 +8553,20 @@ describe("ProviderCommandReactor", () => {
       awaitedBackgroundTaskCount: 0,
     });
     expect(thread?.latestTurn).toMatchObject({ turnId: staleTurnId, state: "interrupted" });
+    expect(
+      Object.fromEntries(
+        (thread?.subagents ?? []).map((agent) => [agent.spawnCallId, agent.status]),
+      ),
+    ).toEqual({
+      "spawn-starting": "interrupted",
+      "spawn-running": "interrupted",
+      "spawn-waiting": "interrupted",
+      "spawn-completed": "completed",
+      "spawn-failed": "failed",
+      "spawn-interrupted": "interrupted",
+    });
+    // Only three of the six helpers needed a new lifecycle event.
+    expect(thread?.activities.filter((a) => a.kind === "subagent.metadata")).toHaveLength(9);
     await waitFor(async () => {
       const waiting = (await harness.readModel()).threads.find(
         (entry) => entry.id === waitingThreadId,
@@ -8323,6 +8577,9 @@ describe("ProviderCommandReactor", () => {
       (entry) => entry.id === waitingThreadId,
     );
     expect(waiting?.session).toMatchObject({ status: "ready", pendingBackgroundTaskCount: 0 });
+    expect(waiting?.subagents).toMatchObject([
+      { agentThreadId: "agent-running", status: "interrupted" },
+    ]);
     // Launches the old process never finished say nothing now.
     expect(thread?.session?.startup ?? null).toBeNull();
     expect(waiting?.session?.startup ?? null).toBeNull();
@@ -8338,6 +8595,9 @@ describe("ProviderCommandReactor", () => {
     );
     expect(archived?.archivedAt).not.toBeNull();
     expect(archived?.session?.startup ?? null).toBeNull();
+    expect(archived?.subagents).toMatchObject([
+      { agentThreadId: "agent-waiting", status: "interrupted" },
+    ]);
     expect(
       archived?.activities.some((entry) => entry.kind === "provider.session.restart-interrupted"),
     ).toBe(true);
@@ -8424,6 +8684,21 @@ describe("ProviderCommandReactor", () => {
               },
               createdAt: now,
             });
+            yield* engine.dispatch({
+              type: "thread.activity.append",
+              commandId: CommandId.make("cmd-helper-cut"),
+              threadId,
+              activity: {
+                id: EventId.make("helper-cut"),
+                kind: "subagent.metadata",
+                tone: "info",
+                summary: "Agent started",
+                payload: { agentThreadId: "cut-helper", status: "waiting" },
+                turnId,
+                createdAt: now,
+              },
+              createdAt: now,
+            });
             if (waitingOnApproval) {
               yield* engine.dispatch({
                 type: "thread.activity.append",
@@ -8471,6 +8746,9 @@ describe("ProviderCommandReactor", () => {
         expect(harness.sendTurn).not.toHaveBeenCalled();
         expect((await readThread())?.session?.status).toBe("interrupted");
       }
+      expect((await readThread())?.subagents).toMatchObject([
+        { agentThreadId: "cut-helper", turnId, status: "interrupted" },
+      ]);
     },
   );
 

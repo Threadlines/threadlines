@@ -94,6 +94,7 @@ import {
 import { resetBrowserLiveStoreForTests, useBrowserLiveStore } from "../browserLiveStore";
 import { __resetEnvironmentApiOverridesForTests } from "../environmentApi";
 import {
+  type SavedEnvironmentRecord,
   resetSavedEnvironmentRegistryStoreForTests,
   resetSavedEnvironmentRuntimeStoreForTests,
   useSavedEnvironmentRegistryStore,
@@ -464,6 +465,7 @@ export function createMockEnvironmentApi(input: {
           Promise.reject(
             new Error("Not implemented in browser test."),
           )) as EnvironmentApi["orchestration"]["getRevertPlan"]),
+      readArchivedThread: async () => ({ messages: [] }),
       searchThreads: (async () => ({
         matches: [],
         truncated: false,
@@ -1075,6 +1077,7 @@ export async function saveFleetComputers(
     readonly os: "darwin" | "windows" | "linux";
     readonly state: "connected" | "connecting" | "disconnected";
     readonly lastConnectedAt?: string;
+    readonly relay?: SavedEnvironmentRecord["relay"];
   }>,
 ): Promise<void> {
   for (const computer of computers) {
@@ -1084,6 +1087,7 @@ export async function saveFleetComputers(
       httpBaseUrl: `https://${computer.environmentId}.example.test`,
       wsBaseUrl: `wss://${computer.environmentId}.example.test/ws`,
       createdAt: NOW_ISO,
+      ...(computer.relay ? { relay: computer.relay } : {}),
       lastConnectedAt: computer.lastConnectedAt ?? NOW_ISO,
     });
   }

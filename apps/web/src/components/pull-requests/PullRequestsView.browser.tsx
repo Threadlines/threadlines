@@ -775,13 +775,47 @@ describe("PullRequestsView", () => {
     await rendered.cleanup();
   });
 
+  it("keeps ordinary queue lag quiet and names queue failures and missing checks", async () => {
+    const rendered = await renderPage({
+      viewer: "ada",
+      entries: [
+        makeEntry({
+          number: 11,
+          title: "Waiting to queue",
+          mergeQueueStatus: "enabled",
+          mergeGate: "behind",
+          autoMergeEnabled: true,
+        }),
+        makeEntry({
+          number: 12,
+          title: "Removed from queue",
+          mergeQueueStatus: "failed",
+          mergeGate: "behind",
+        }),
+        makeEntry({
+          number: 13,
+          title: "Waiting for CI",
+          mergeQueueStatus: "missing-checks",
+          mergeGate: "blocked",
+        }),
+      ],
+      errors: [],
+    });
+    await expect.element(page.getByText("Waiting to queue")).toBeVisible();
+    await expect.element(page.getByText("queue failed")).toBeVisible();
+    await expect.element(page.getByText("missing checks")).toBeVisible();
+    expect(page.getByText("update branch").elements()).toHaveLength(0);
+    expect(page.getByTestId("pull-request-row-blocked").elements()).toHaveLength(0);
+    await rendered.cleanup();
+  });
+
   it("shows update branch and blocked status indicators on open list rows", async () => {
     const rendered = await renderPage({
       viewer: "ada",
       entries: [
         makeEntry({
           number: 1256,
-          title: "Strict merge queue PR behind main",
+          title: "Strict non-queue PR behind main",
           viewerIsAuthor: true,
           mergeGate: "blocked",
           needsBranchUpdate: true,
@@ -797,8 +831,8 @@ describe("PullRequestsView", () => {
       errors: [],
     });
 
-    await expect.element(page.getByText("Strict merge queue PR behind main")).toBeVisible();
-    await expect.element(page.getByTestId("pull-request-row-update-branch")).toBeVisible();
+    await expect.element(page.getByText("Strict non-queue PR behind main")).toBeVisible();
+    await expect.element(page.getByTestId("pull-request-row-merge-alert")).toBeVisible();
     await expect.element(page.getByTestId("pull-request-row-blocked")).toBeVisible();
 
     await rendered.cleanup();

@@ -350,6 +350,12 @@ export interface ProjectionThreadRepositoryShape {
     input: ListProjectionAdoptedChildrenInput,
   ) => Effect.Effect<ReadonlyArray<ThreadId>, ProjectionRepositoryError>;
 
+  /** Active, attached children that still owe a report, in sidebar snapshot order. */
+  readonly listChildIdsWithOwedReports: () => Effect.Effect<
+    ReadonlyArray<ThreadId>,
+    ProjectionRepositoryError
+  >;
+
   /**
    * Soft-delete a projected thread row by id.
    */

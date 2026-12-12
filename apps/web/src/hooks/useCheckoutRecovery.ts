@@ -59,7 +59,8 @@ export function useCheckoutRecovery(input: {
     vcsRestoreWorktreeSnapshotMutationOptions({ environmentId: input.environmentId }),
   );
   const [isBusy, setIsBusy] = useState(false);
-  const pathMissing = input.status?.pathMissing === true;
+  const pathMissing =
+    input.status?.pathMissing === true && input.status.storedWorktreeThreadId !== input.threadId;
   const branch = input.branch;
   const supportsSnapshots = useConnectedComputerCapability(
     input.environmentId,
@@ -134,6 +135,7 @@ export function useCheckoutRecovery(input: {
   const recovery = useMemo(
     () =>
       selectCheckoutRecovery({
+        threadId: input.threadId,
         cwd: input.cwd,
         projectCwd: input.projectCwd,
         branch,
@@ -145,6 +147,7 @@ export function useCheckoutRecovery(input: {
     [
       branch,
       branchExists,
+      input.threadId,
       input.cwd,
       input.projectCwd,
       input.status,

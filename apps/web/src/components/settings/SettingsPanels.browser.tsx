@@ -7813,6 +7813,7 @@ describe("SourceControlSettingsPanel discovery states", () => {
           ...baseConfig.environment.capabilities,
           customWorktreesDirectory: true,
           automaticWorktreeCleanup: true,
+          worktreeStorage: true,
         },
       },
       settings: {
@@ -7862,6 +7863,14 @@ describe("SourceControlSettingsPanel discovery states", () => {
       });
       await expect.element(deleteBranchSwitch).toBeVisible();
       await expect.element(deleteBranchSwitch).not.toBeDisabled();
+      const storage = page.getByRole("combobox", { name: "Thread worktrees" });
+      await expect.element(storage).toHaveTextContent("Manual");
+      await storage.click();
+      await page.getByRole("option", { name: "Automatic", exact: true }).click();
+      await vi.waitFor(() => expect(latestConfig.settings.worktreeStorageMode).toBe("automatic"));
+      await expect
+        .element(page.getByRole("switch", { name: "Rebuild dependencies" }))
+        .not.toBeChecked();
       await deleteBranchSwitch.click();
       await vi.waitFor(() =>
         expect(updateSettingsSpy).toHaveBeenCalledWith({
@@ -8123,6 +8132,10 @@ describe("SourceControlSettingsPanel discovery states", () => {
       await expect
         .element(page.getByTestId(`source-control-scope-project-${projectGeneral}`))
         .not.toBeInTheDocument();
+      // api-service sorts first even though web-app was active more recently.
+      expect(document.querySelector('[data-testid^="source-control-scope-project-"]')).toBe(
+        page.getByTestId(`source-control-scope-project-${projectApi}`).element(),
+      );
 
       // Select api-service: every section of this tab stays, now for the project.
       await page.getByTestId(`source-control-scope-project-${projectApi}`).click();

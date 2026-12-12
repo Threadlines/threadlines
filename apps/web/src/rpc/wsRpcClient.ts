@@ -720,6 +720,7 @@ export interface WsRpcClient {
     readonly listProjectMedia: RpcUnaryMethod<typeof ORCHESTRATION_WS_METHODS.listProjectMedia>;
     readonly readChatMedia: RpcUnaryMethod<typeof ORCHESTRATION_WS_METHODS.readChatMedia>;
     readonly getRevertPlan: RpcUnaryMethod<typeof ORCHESTRATION_WS_METHODS.getRevertPlan>;
+    readonly readArchivedThread: RpcUnaryMethod<typeof ORCHESTRATION_WS_METHODS.readArchivedThread>;
     readonly searchThreads: RpcUnaryMethod<typeof ORCHESTRATION_WS_METHODS.searchThreads>;
     readonly getTurnActivities: RpcUnaryMethod<typeof ORCHESTRATION_WS_METHODS.getTurnActivities>;
     readonly getArchivedShellSnapshot: RpcUnaryNoArgMethod<
@@ -1866,6 +1867,8 @@ export function createWsRpcClient(transport: WsTransport): WsRpcClient {
         transport.request((client) => client[ORCHESTRATION_WS_METHODS.readChatMedia](input)),
       getRevertPlan: (input) =>
         transport.request((client) => client[ORCHESTRATION_WS_METHODS.getRevertPlan](input)),
+      readArchivedThread: (input) =>
+        transport.request((client) => client[ORCHESTRATION_WS_METHODS.readArchivedThread](input)),
       searchThreads: (input) =>
         transport.request((client) => client[ORCHESTRATION_WS_METHODS.searchThreads](input)),
       getTurnActivities: (input) =>

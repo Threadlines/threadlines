@@ -60,6 +60,7 @@ export const ORCHESTRATION_WS_METHODS = {
   readChatMedia: "orchestration.readChatMedia",
   getRevertPlan: "orchestration.getRevertPlan",
   searchThreads: "orchestration.searchThreads",
+  readArchivedThread: "orchestration.readArchivedThread",
   getTurnActivities: "orchestration.getTurnActivities",
   replayEvents: "orchestration.replayEvents",
   getArchivedShellSnapshot: "orchestration.getArchivedShellSnapshot",
@@ -564,6 +565,8 @@ export type RoomReviewBasis = typeof RoomReviewBasis.Type;
  * after the review is over.
  */
 export const RoomReviewInput = Schema.Struct({
+  /** User reviews started together share this id, including after a reload. */
+  batchId: Schema.optional(CommandId),
   basis: RoomReviewBasis,
   /** The captured diff, bounded. */
   diff: Schema.String,
@@ -4274,12 +4277,25 @@ const ThreadParticipantUpdateCommand = Schema.Struct({
   createdAt: IsoDateTime,
 });
 
+export const RoomQueueDecision = Schema.Struct({
+  messageIds: Schema.Array(MessageId),
+  action: Schema.Union([
+    Schema.Struct({ type: Schema.Literal("cancel") }),
+    Schema.Struct({
+      type: Schema.Literal("redirect"),
+      participantId: Schema.NullOr(ThreadParticipantId),
+    }),
+  ]),
+});
+export type RoomQueueDecision = typeof RoomQueueDecision.Type;
+
 /** Take an added agent out of a thread. Its provider session is stopped. */
 const ThreadParticipantRemoveCommand = Schema.Struct({
   type: Schema.Literal("thread.participant.remove"),
   commandId: CommandId,
   threadId: ThreadId,
   participantId: ThreadParticipantId,
+  queue: Schema.optional(RoomQueueDecision),
   createdAt: IsoDateTime,
 });
 
@@ -4575,7 +4591,34 @@ const ClientThreadSideTurnStartCommand = Schema.Struct({
 
 const ThreadSideTurnStartCommand = Schema.Struct({
   ...ClientThreadSideTurnStartCommand.fields,
+  /** Only the server can supply a captured review. */
+  reviewInput: Schema.optional(RoomReviewInput),
   /** See MessageSentFrom (server only: set from the connection's sign-in). */
+  sentFrom: Schema.optional(MessageSentFrom),
+});
+
+const ClientRoomReviewStartCommand = Schema.Struct({
+  type: Schema.Literal("thread.review.start"),
+  commandId: CommandId,
+  threadId: ThreadId,
+  request: TrimmedNonEmptyString,
+  /** Omit for uncommitted changes. */
+  base: Schema.optional(TrimmedNonEmptyString),
+  reviewers: Schema.Array(
+    Schema.Struct({
+      participantId: Schema.NullOr(ThreadParticipantId),
+      modelSelection: ModelSelection,
+      sideTurnId: SideTurnId,
+      messageId: MessageId,
+    }),
+  ).check(Schema.isMinLength(1), Schema.isMaxLength(MAX_LIVE_SIDE_TURNS)),
+  createdAt: IsoDateTime,
+});
+
+const RoomReviewStartCommand = Schema.Struct({
+  ...ClientRoomReviewStartCommand.fields,
+  checkoutCwd: TrimmedNonEmptyString,
+  reviewInput: RoomReviewInput,
   sentFrom: Schema.optional(MessageSentFrom),
 });
 
@@ -4943,6 +4986,7 @@ const DispatchableClientOrchestrationCommand = Schema.Union([
   ThreadFollowUpUnqueueCommand,
   ThreadTurnInterruptCommand,
   ThreadSideTurnStartCommand,
+  RoomReviewStartCommand,
   ThreadSideTurnInterruptCommand,
   ThreadRealtimeStartCommand,
   ThreadRealtimeStopCommand,
@@ -4998,6 +5042,7 @@ export const ClientOrchestrationCommand = Schema.Union([
   ThreadFollowUpUnqueueCommand,
   ClientThreadTurnInterruptCommand,
   ClientThreadSideTurnStartCommand,
+  ClientRoomReviewStartCommand,
   ThreadSideTurnInterruptCommand,
   ThreadRealtimeStartCommand,
   ThreadRealtimeStopCommand,
@@ -7437,6 +7482,8 @@ export const ThreadFollowUpAcceptedPayload = ThreadFollowUpSubmittedPayload;
 export const ThreadFollowUpQueuedPayload = Schema.Struct({
   threadId: ThreadId,
   followUp: OrchestrationQueuedFollowUp,
+  /** Only the destination changed. Keep the queue in place, even after Stop. */
+  redirected: Schema.optional(Schema.Literal(true)),
   /**
    * Written by a moved thread's import (docs/design/fleet.md, Part 3e): the
    * queue isn't sent on this event; the import's own kick sends its head.
@@ -8726,6 +8773,8 @@ export const ORCHESTRATION_THREAD_SEARCH_MAX_PROJECTS = 200;
 export const ORCHESTRATION_THREAD_SEARCH_MAX_LIMIT = 100;
 
 export const OrchestrationThreadSearchInput = Schema.Struct({
+  /** The palette also requests archived results, with a separate limit. */
+  includeArchived: Schema.optionalKey(Schema.Boolean),
   query: TrimmedNonEmptyString.check(
     Schema.isMaxLength(ORCHESTRATION_THREAD_SEARCH_MAX_QUERY_CHARS),
   ),
@@ -8749,7 +8798,26 @@ export const OrchestrationThreadSearchMatch = Schema.Struct({
 });
 export type OrchestrationThreadSearchMatch = typeof OrchestrationThreadSearchMatch.Type;
 
+export const ArchivedThreadSearchMatch = Schema.Struct({
+  threadId: ThreadId,
+  projectId: ProjectId,
+  title: Schema.String,
+  branch: Schema.NullOr(Schema.String),
+  archivedAt: Schema.String,
+  message: Schema.optionalKey(OrchestrationThreadSearchMatch),
+});
+export type ArchivedThreadSearchMatch = typeof ArchivedThreadSearchMatch.Type;
+
+export const OrchestrationReadArchivedThreadInput = Schema.Struct({ threadId: ThreadId });
+export type OrchestrationReadArchivedThreadInput = typeof OrchestrationReadArchivedThreadInput.Type;
+export const OrchestrationReadArchivedThreadResult = Schema.Struct({
+  messages: Schema.Array(OrchestrationMessage),
+});
+export type OrchestrationReadArchivedThreadResult =
+  typeof OrchestrationReadArchivedThreadResult.Type;
+
 export const OrchestrationThreadSearchResult = Schema.Struct({
+  archivedThreads: Schema.optionalKey(Schema.Array(ArchivedThreadSearchMatch)),
   matches: Schema.Array(OrchestrationThreadSearchMatch),
   truncated: Schema.Boolean,
 });
@@ -8894,6 +8962,10 @@ export const OrchestrationRpcSchemas = {
   getRevertPlan: {
     input: OrchestrationGetRevertPlanInput,
     output: OrchestrationGetRevertPlanResult,
+  },
+  readArchivedThread: {
+    input: OrchestrationReadArchivedThreadInput,
+    output: OrchestrationReadArchivedThreadResult,
   },
   searchThreads: {
     input: OrchestrationThreadSearchInput,

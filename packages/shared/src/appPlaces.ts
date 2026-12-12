@@ -2398,6 +2398,35 @@ const ROWS = [
     widensAgents: true,
   },
   {
+    id: "sourceControl.worktreeStorage",
+    kind: "row",
+    parent: "worktrees.cleanup",
+    title: "Thread worktrees",
+    about:
+      "Free space from clean, merged Git worktrees and restore them on the next message. Threads and branches stay available.",
+    keywords: ["worktree", "cleanup", "automatic", "storage", "disk space", "restore"],
+    value: {
+      kind: "summary",
+      read: (settings) =>
+        settings.worktreeStorageMode === "automatic"
+          ? "Automatic"
+          : settings.worktreeStorageMode === "save-space"
+            ? "Save space"
+            : "Manual",
+    },
+  },
+  {
+    id: "sourceControl.rebuildDependencies",
+    kind: "row",
+    parent: "worktrees.cleanup",
+    title: "Rebuild dependencies",
+    about:
+      "Allow cleanup to delete ignored top-level node_modules folders and any local edits inside them. Only enable this if your projects' setup scripts reinstall dependencies.",
+    keywords: ["dependencies", "node_modules", "worktree", "storage"],
+    value: { kind: "switch", read: (settings) => settings.worktreeRebuildDependencies },
+    widensAgents: true,
+  },
+  {
     id: "sourceControl.autoCleanupWorktrees",
     kind: "row",
     parent: "worktrees.cleanup",

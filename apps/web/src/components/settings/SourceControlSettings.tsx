@@ -126,12 +126,12 @@ import {
   resolveSourceControlWriterModelSelectionState,
 } from "../../modelSelection";
 import { canRunOnComputer } from "../../newThreadDefaults";
+import { sortByName } from "../../lib/nameSort";
 import { deriveDisplayProviderInstanceEntries } from "../../providerInstances";
 import { useServerConfig } from "../../rpc/serverState";
 import {
   selectEnvironmentState,
-  selectProjectsAcrossEnvironments,
-  selectThreadsAcrossEnvironments,
+  selectWorkspaceProjectsAcrossEnvironments,
   useStore,
 } from "../../store";
 import { cn } from "../../lib/utils";
@@ -151,7 +151,6 @@ import {
   useSourceControlSetup,
 } from "../../lib/sourceControlDiscoveryState";
 import { ProjectFavicon } from "../ProjectFavicon";
-import { sortScopedProjectsByActivity } from "../Sidebar.logic";
 import {
   AlertDialog,
   AlertDialogClose,
@@ -1757,6 +1756,8 @@ const COMPUTER_ONLY_SOURCE_CONTROL_PLACES = new Set<string>([
   "sourceControl.fetchPrune",
   "sourceControl.remoteProtocol",
   "sourceControl.worktreesDirectory",
+  "sourceControl.worktreeStorage",
+  "sourceControl.rebuildDependencies",
   "sourceControl.autoCleanupWorktrees",
   "sourceControl.autoCleanupWorktreesDeleteBranch",
   "sourceControl.providers",
@@ -2467,6 +2468,70 @@ function groupWorktreeCleanupCandidatesByProject(
   return [...groups.values()];
 }
 
+const storageModeLabels = {
+  automatic: "Automatic",
+  "save-space": "Save space",
+  manual: "Manual",
+} as const;
+
+export function WorktreeStorageRow() {
+  const { settings, isConfigReady, updateSettings } = useScopedSourceControlServerSettings();
+  const mode = settings.worktreeStorageMode;
+  return (
+    <SettingsRow
+      place="sourceControl.worktreeStorage"
+      status={
+        mode === "manual"
+          ? "Threadlines keeps worktrees linked to threads."
+          : mode === "automatic"
+            ? "Keeps 14 days of work and the 15 most recent worktrees, or 5 when disk space runs low."
+            : "Keeps 7 days of work and the 5 most recent worktrees, or 2 when disk space runs low."
+      }
+      control={
+        <Select
+          value={mode}
+          onValueChange={(value) => {
+            if (value === "manual" || value === "automatic" || value === "save-space")
+              updateSettings({ worktreeStorageMode: value });
+          }}
+          disabled={!isConfigReady}
+        >
+          <SelectTrigger className="w-full sm:w-36" aria-label="Thread worktrees">
+            <SelectValue>{storageModeLabels[mode]}</SelectValue>
+          </SelectTrigger>
+          <SelectPopup align="end" alignItemWithTrigger={false}>
+            {Object.entries(storageModeLabels).map(([value, label]) => (
+              <SelectItem key={value} value={value}>
+                {label}
+              </SelectItem>
+            ))}
+          </SelectPopup>
+        </Select>
+      }
+    />
+  );
+}
+
+export function RebuildDependenciesRow() {
+  const { settings, isConfigReady, updateSettings } = useScopedSourceControlServerSettings();
+  return (
+    <SettingsRow
+      nested
+      place="sourceControl.rebuildDependencies"
+      control={
+        <Switch
+          checked={settings.worktreeRebuildDependencies}
+          disabled={!isConfigReady || settings.worktreeStorageMode === "manual"}
+          onCheckedChange={(checked) =>
+            updateSettings({ worktreeRebuildDependencies: Boolean(checked) })
+          }
+          aria-label="Rebuild dependencies"
+        />
+      }
+    />
+  );
+}
+
 export function AutoCleanupWorktreesRow() {
   const { settings, environmentId, isConfigReady, updateSettings } =
     useScopedSourceControlServerSettings();
@@ -2996,6 +3061,12 @@ function WorktreeCleanupSection({ description }: { readonly description?: ReactN
   const { isPrimaryBackend, descriptor } = useScopedSourceControlServerSettings();
   const content = (
     <SettingsSection place="worktrees.cleanup" description={description}>
+      {descriptor?.capabilities.worktreeStorage ? (
+        <>
+          <WorktreeStorageRow />
+          <RebuildDependenciesRow />
+        </>
+      ) : null}
       <AutoCleanupWorktreesRow />
       <AutoCleanupWorktreesDeleteBranchRow nested />
     </SettingsSection>
@@ -4698,12 +4769,7 @@ function useCodeSettingsScope(tab: CodeSettingsTab) {
   const activeEnvironmentId = useStore((state) => state.activeEnvironmentId);
   const machines = useScopeMachines();
   const savedRuntimeById = useSavedEnvironmentRuntimeStore((state) => state.byId);
-  const allProjects = useStore(
-    useShallow((state) =>
-      selectProjectsAcrossEnvironments(state).filter((project) => project.kind !== "general-chat"),
-    ),
-  );
-  const allThreads = useStore(useShallow((state) => selectThreadsAcrossEnvironments(state)));
+  const allProjects = useStore(useShallow(selectWorkspaceProjectsAcrossEnvironments));
 
   const scopeMachineGroups = useMemo<ReadonlyArray<SourceControlScopeMachineGroup>>(() => {
     const projectsByEnv = new Map<EnvironmentId, typeof allProjects>();
@@ -4711,12 +4777,6 @@ function useCodeSettingsScope(tab: CodeSettingsTab) {
       const list = projectsByEnv.get(project.environmentId) ?? [];
       list.push(project);
       projectsByEnv.set(project.environmentId, list);
-    }
-    const threadsByEnv = new Map<EnvironmentId, typeof allThreads>();
-    for (const thread of allThreads) {
-      const list = threadsByEnv.get(thread.environmentId) ?? [];
-      list.push(thread);
-      threadsByEnv.set(thread.environmentId, list);
     }
     return machines.map((machine) => {
       const savedRuntime = savedRuntimeById[machine.environmentId];
@@ -4734,14 +4794,7 @@ function useCodeSettingsScope(tab: CodeSettingsTab) {
       const projectOverridesSupported =
         descriptor?.capabilities.sourceControlProjectOverrides === true;
       const machineProjects = projectsByEnv.get(machine.environmentId) ?? [];
-      const sortedProjects =
-        projectOverridesSupported && machineProjects.length > 0
-          ? sortScopedProjectsByActivity(
-              machineProjects,
-              threadsByEnv.get(machine.environmentId) ?? [],
-              "updated_at",
-            )
-          : [];
+      const sortedProjects = projectOverridesSupported ? sortByName(machineProjects) : [];
       const disambiguationPaths = buildDuplicateProjectPathHints(sortedProjects);
       return {
         environmentId: machine.environmentId,
@@ -4763,7 +4816,7 @@ function useCodeSettingsScope(tab: CodeSettingsTab) {
         }),
       };
     });
-  }, [allProjects, allThreads, appServerConfig, machines, primaryEnvironment, savedRuntimeById]);
+  }, [allProjects, appServerConfig, machines, primaryEnvironment, savedRuntimeById]);
 
   const defaultEnvironmentId: EnvironmentId | null =
     primaryEnvironmentId ??

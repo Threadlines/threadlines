@@ -2,6 +2,7 @@ import { OrchestrationSubagent, ThreadId } from "@threadlines/contracts";
 import * as Context from "effect/Context";
 import type * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
+import * as Struct from "effect/Struct";
 
 import type { ProjectionRepositoryError } from "../Errors.ts";
 
@@ -13,7 +14,15 @@ export type ProjectionThreadSubagent = typeof ProjectionThreadSubagent.Type;
 
 export const ProjectionThreadSubagentThreadInput = Schema.Struct({ threadId: ThreadId });
 
+export const LiveSubagentRef = ProjectionThreadSubagent.mapFields(
+  Struct.pick(["threadId", "turnId", "agentThreadId", "spawnCallId"]),
+);
+
 export interface ProjectionThreadSubagentRepositoryShape {
+  readonly listLiveRefs: () => Effect.Effect<
+    ReadonlyArray<typeof LiveSubagentRef.Type>,
+    ProjectionRepositoryError
+  >;
   readonly listByThreadId: (
     input: typeof ProjectionThreadSubagentThreadInput.Type,
   ) => Effect.Effect<ReadonlyArray<ProjectionThreadSubagent>, ProjectionRepositoryError>;

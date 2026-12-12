@@ -5,6 +5,7 @@ import { useEffect } from "react";
 import { isKeyboardOwnedByDialog } from "../commands/shortcutBlock";
 import { FirstRunSetupRedirect } from "../components/setup/firstRunGateState";
 import { useComposerDraftStore } from "../composerDraftStore";
+import { wakeSavedEnvironment } from "../environments/runtime";
 import { useHandleNewThread } from "../hooks/useHandleNewThread";
 import { recordLastVisitedThreadRoute, recordRecentThreadVisit } from "../lastVisitedThreadRoute";
 import { markLaunchVisitConsumed } from "../launchVisit";
@@ -116,6 +117,11 @@ function LastVisitedThreadRouteRecorder() {
     routeDraftId ? (store.getDraftSession(routeDraftId)?.environmentId ?? null) : null,
   );
   const activeEnvironmentId = useStore((state) => state.activeEnvironmentId);
+
+  useEffect(() => {
+    const id = routeThreadId ? routeThreadEnvironmentId : routeDraftId ? draftEnvironmentId : null;
+    if (id) wakeSavedEnvironment(id);
+  }, [routeThreadEnvironmentId, routeThreadId, draftEnvironmentId, routeDraftId]);
 
   useEffect(() => {
     if (routeThreadEnvironmentId && routeThreadId) {

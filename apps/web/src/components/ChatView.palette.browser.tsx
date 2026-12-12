@@ -34,6 +34,7 @@ import {
   DEFAULT_VIEWPORT,
   createSnapshotForTargetUser,
   addThreadToSnapshot,
+  sendShellThreadUpsert,
   threadRefFor,
   draftIdFromPath,
   draftThreadIdFor,
@@ -563,9 +564,6 @@ describe("ChatView (full app): command palette and search", () => {
 
       answerSearch({ matches: [], truncated: false });
       await expect.element(palette.getByText("No matches", { exact: true })).toBeInTheDocument();
-      await expect
-        .element(palette.getByText("Look in archived threads", { exact: true }))
-        .toBeInTheDocument();
       await expect.element(palette.getByText("Searching messages…")).not.toBeInTheDocument();
     } finally {
       await mounted.cleanup();
@@ -1635,45 +1633,154 @@ describe("ChatView (full app): command palette and search", () => {
     }
   });
 
-  it("filters archived threads out of command palette search results", async () => {
+  it("reads an archived conversation from a branch or message result and only unarchives on request", async () => {
+    const snapshot = createSnapshotWithSecondaryProject({ includeArchivedSecondaryThread: false });
+    const threadId = "thread-secondary-project-archived" as ThreadId;
+    const messageId = MessageId.make("archived-note");
     const mounted = await mountChatView({
       viewport: DEFAULT_VIEWPORT,
-      snapshot: createSnapshotWithSecondaryProject(),
-      configureFixture: (nextFixture) => {
-        nextFixture.serverConfig = {
-          ...nextFixture.serverConfig,
-          keybindings: [
-            {
-              command: "commandPalette.toggle",
-              shortcut: {
-                key: "k",
-                metaKey: false,
-                ctrlKey: false,
-                shiftKey: false,
-                altKey: false,
-                modKey: true,
+      snapshot,
+      resolveRpc: (body) => {
+        if (body._tag === ORCHESTRATION_WS_METHODS.searchThreads) {
+          return {
+            matches: [],
+            truncated: false,
+            archivedThreads: [
+              {
+                threadId,
+                projectId: SECOND_PROJECT_ID,
+                title: "Archived Docs Notes",
+                branch: "release/docs-archive",
+                archivedAt: NOW_ISO,
+                ...(body.query === "redirects"
+                  ? {
+                      message: {
+                        threadId,
+                        messageId,
+                        role: "assistant",
+                        snippet: "The redirects are ready.",
+                        score: 0,
+                      },
+                    }
+                  : {}),
               },
-              whenAst: {
-                type: "not",
-                node: { type: "identifier", name: "terminalFocus" },
+            ],
+          };
+        }
+        if (body._tag === ORCHESTRATION_WS_METHODS.readArchivedThread) {
+          return {
+            messages: [
+              {
+                ...snapshot.threads[0]!.messages[0]!,
+                text: "Can we move the docs to the new site?",
               },
-            },
-          ],
-        };
+              {
+                ...snapshot.threads[0]!.messages[1]!,
+                id: messageId,
+                text: "The redirects are ready. We can move the docs now.",
+              },
+            ],
+          };
+        }
+        return undefined;
       },
     });
-
     try {
       await waitForServerConfigToApply();
-      await waitForCommandPaletteShortcutLabel();
-      const palette = page.getByTestId("command-palette");
       await openCommandPaletteFromTrigger();
-
-      await expect.element(palette).toBeInTheDocument();
-      await page.getByPlaceholder("Search threads, commands and settings").fill("docs-archive");
+      const input = page.getByPlaceholder("Search threads, commands and settings");
+      const palette = page.getByTestId("command-palette");
+      await input.fill("docs-archive");
+      const result = palette.getByText("Archived Docs Notes", { exact: true });
+      await expect.element(result).toBeInTheDocument();
+      expect(
+        wsRequests.some(
+          (request) =>
+            request._tag === ORCHESTRATION_WS_METHODS.searchThreads &&
+            request.includeArchived === true,
+        ),
+      ).toBe(true);
+      expect(
+        wsRequests.some((request) => request._tag === ORCHESTRATION_WS_METHODS.readArchivedThread),
+      ).toBe(false);
+      await result.click();
+      const reader = page.getByRole("dialog", { name: "Archived thread" });
       await expect
-        .element(palette.getByText("Archived Docs Notes", { exact: true }))
-        .not.toBeInTheDocument();
+        .element(reader.getByText("Can we move the docs to the new site?"))
+        .toBeInTheDocument();
+      await reader.getByRole("button", { name: "Back to results" }).click();
+      await expect.element(input).toHaveValue("docs-archive");
+      await input.fill("redirects");
+      await expect.element(palette.getByText("The redirects are ready.")).toBeInTheDocument();
+      await result.click();
+      await expect.element(reader.getByText("redirects", { exact: true })).toBeInTheDocument();
+      expect(
+        wsRequests.filter(
+          (request) =>
+            request.threadId === threadId &&
+            (request._tag === ORCHESTRATION_WS_METHODS.subscribeThread ||
+              request._tag === ORCHESTRATION_WS_METHODS.dispatchCommand),
+        ),
+      ).toHaveLength(0);
+      await reader.getByRole("button", { name: "Unarchive" }).click();
+      await vi.waitFor(() =>
+        expect(
+          wsRequests.some(
+            (request) => request.type === "thread.unarchive" && request.threadId === threadId,
+          ),
+        ).toBe(true),
+      );
+      await expect.element(reader.getByText("Opening…")).toBeInTheDocument();
+      fixture.snapshot = addThreadToSnapshot(fixture.snapshot, threadId);
+      sendShellThreadUpsert(threadId);
+      await waitForURL(
+        mounted.router,
+        (path) => path === serverThreadPath(threadId),
+        "Unarchive opens the thread once the shell has it.",
+      );
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("searches an archive-only project without showing another project's results", async () => {
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot: createSnapshotWithSecondaryProject({
+        includeSecondaryThread: false,
+        includeArchivedSecondaryThread: false,
+      }),
+      resolveRpc: (body) =>
+        body._tag === ORCHESTRATION_WS_METHODS.searchThreads
+          ? {
+              matches: [],
+              truncated: false,
+              archivedThreads: [SECOND_PROJECT_ID, PROJECT_ID].map((projectId) => ({
+                projectId,
+                threadId: "old-" + projectId,
+                title: projectId === SECOND_PROJECT_ID ? "Old docs" : "Other docs",
+                branch: null,
+                archivedAt: NOW_ISO,
+              })),
+            }
+          : undefined,
+    });
+    try {
+      await waitForServerConfigToApply();
+      useCommandPaletteStore.getState().openThreadSearch({
+        projectName: "Docs",
+        memberProjectKeys: [
+          scopedProjectKey(scopeProjectRef(LOCAL_ENVIRONMENT_ID, SECOND_PROJECT_ID)),
+        ],
+      });
+      await page.getByPlaceholder("Search threads in Docs...").fill("docs");
+      const palette = page.getByTestId("command-palette");
+      await expect.element(palette.getByText("Old docs")).toBeInTheDocument();
+      expect(
+        wsRequests.find((request) => request._tag === ORCHESTRATION_WS_METHODS.searchThreads)
+          ?.projectIds,
+      ).toEqual([SECOND_PROJECT_ID]);
+      await expect.element(palette.getByText("Other docs")).not.toBeInTheDocument();
     } finally {
       await mounted.cleanup();
     }

@@ -502,17 +502,32 @@ describe("projectSubagentActivity", () => {
     expect(pending).toHaveLength(1);
     expect(pending[0]?.id).toBe("pending:call-1");
 
-    // A wait item reveals the agent id first, as its own row.
-    const revealed = projectSubagentActivity(
+    // A parent waiting for multiple ids proves none of these agents started.
+    const emptyWait = projectSubagentActivity(
       pending,
+      codexItem({
+        id: "call-poll",
+        tool: "wait",
+        status: "inProgress",
+        receiverThreadIds: ["agent-x", "unrelated"],
+        agentsStates: {},
+      }),
+    );
+    expect(emptyWait).toBe(pending);
+
+    // An actual state for one of the ids can arrive before spawn completion.
+    const revealed = projectSubagentActivity(
+      emptyWait,
       codexItem({
         id: "call-2",
         tool: "wait",
         status: "inProgress",
-        receiverThreadIds: ["agent-x"],
+        receiverThreadIds: ["agent-x", "unrelated"],
+        agentsStates: { "agent-x": { status: "pendingInit" } },
       }),
     );
     expect(revealed).toHaveLength(2);
+    expect(revealed.find((row) => row.id === "agent-x")?.status).toBe("starting");
 
     // The spawn completion carries both keys. The two rows are the same agent;
     // leaving both behind would violate the roster table's unique constraints.
@@ -639,6 +654,53 @@ describe("projectSubagentActivity", () => {
     );
     expect(orphan).toHaveLength(2);
     expect(orphan[1]?.resultBody).toBe("Lost agent output.");
+  });
+
+  it("keeps each child's actual state through streamed results and parent wait polls", () => {
+    const wait = (status: string, agentsStates: Record<string, { status: string }>) =>
+      activity({
+        id: `wait-${status}`,
+        kind: Object.keys(agentsStates).length ? "subagent.result" : "tool.completed",
+        turnId: TURN_ID,
+        payload: {
+          itemType: "collab_agent_tool_call",
+          data: {
+            item: {
+              tool: "wait",
+              status,
+              receiverThreadIds: ["working", "question", "done"],
+              agentsStates,
+            },
+          },
+        },
+      });
+    const streamed = projectSubagentActivity(
+      [],
+      wait("inProgress", {
+        working: { status: "running" },
+        question: { status: "waiting" },
+        done: { status: "completed" },
+      }),
+    );
+    const expected = ["running", "waiting", "completed"];
+    expect(streamed.map((agent) => agent.status)).toEqual(expected);
+    for (const status of ["inProgress", "completed", "failed", "interrupted"]) {
+      const polled = projectSubagentActivity(streamed, {
+        ...wait(status, {}),
+        turnId: RESUME_TURN_ID,
+      });
+      expect(polled).toBe(streamed);
+      expect(projectSubagentActivity([], wait(status, {}))).toEqual([]);
+    }
+    const updated = projectSubagentActivity(
+      streamed,
+      wait("completed", {
+        working: { status: "pendingInit" },
+        question: { status: "notFound" },
+        done: { status: "shutdown" },
+      }),
+    );
+    expect(updated.map((agent) => agent.status)).toEqual(["starting", "failed", "completed"]);
   });
 
   it("keeps a completed Codex agent settled after a message and reopens on a real child turn", () => {

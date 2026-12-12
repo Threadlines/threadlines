@@ -78,6 +78,8 @@ export interface RoomCatchUpInput {
   readonly introduce?: boolean;
   /** A side answer: the agent answers read-only while another agent works. */
   readonly lane: "main" | "side";
+  /** Whether the receiving session has room_history for clipped messages. */
+  readonly hasHistoryTool?: boolean;
   /** Who holds the thread right now, for a side answer's framing. */
   readonly workingParticipantId?: ThreadParticipantId | null;
   /**
@@ -381,7 +383,12 @@ export function buildRoomCatchUp(input: RoomCatchUpInput): RoomCatchUp | undefin
         : attachments.length > 0
           ? `[Attached: ${attachments.map((attachment) => attachment.name).join(", ")}]`
           : "";
-    const text = clip(rawText, MESSAGE_CHAR_LIMIT);
+    const text =
+      rawText.length <= MESSAGE_CHAR_LIMIT
+        ? rawText
+        : input.hasHistoryTool
+          ? `${rawText.slice(0, MESSAGE_CHAR_LIMIT)} [clipped. Read the full message with room_history using messageId ${JSON.stringify(message.id)}.]`
+          : `${rawText.slice(0, MESSAGE_CHAR_LIMIT)} [clipped]`;
     const onTheSide = message.sideTurnId !== undefined;
     const owner = roomAgentName(thread, ownerOf(message), message);
     if (message.role === "user" && message.fromAgent !== undefined) {
@@ -503,10 +510,6 @@ export function buildRoomCatchUp(input: RoomCatchUpInput): RoomCatchUp | undefin
     ].join("\n\n"),
     cursor,
   };
-}
-
-function clip(text: string, limit: number): string {
-  return text.length <= limit ? text : `${text.slice(0, limit)} [clipped]`;
 }
 
 /**

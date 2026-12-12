@@ -894,6 +894,7 @@ const VcsStatusLocalShape = {
    * statuses from servers that predate the distinction.
    */
   pathMissing: Schema.optional(Schema.Boolean),
+  storedWorktreeThreadId: Schema.optional(Schema.String),
   /** Resolved repository root used for status and source-control actions. */
   repositoryRoot: Schema.optional(TrimmedNonEmptyStringSchema),
   /** Whether the opened working directory is the repository root or a nested path within it. */

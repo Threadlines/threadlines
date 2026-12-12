@@ -78,6 +78,93 @@ const countEvents = (sql: SqlClient.SqlClient, streamId: string) =>
   `.pipe(Effect.map((rows) => rows[0]?.count ?? -1));
 
 layer("StorageMaintenance", (it) => {
+  it.effect("keeps command previews that the timeline reads only from updates", () =>
+    Effect.sync(() => {
+      const item = { command: "ls", aggregatedOutput: "README.md" };
+      const update = { itemType: "command_execution", toolCallId: "cmd", data: { item } };
+      const completed = { ...update, data: { item: { ...item, exitCode: 0 } } };
+      assert.isFalse(isSupersededToolUpdatePayload(JSON.stringify(update), JSON.stringify(update)));
+      assert.isFalse(
+        isSupersededToolUpdatePayload(JSON.stringify(update), JSON.stringify(completed), true),
+      );
+    }),
+  );
+
+  it.effect(
+    "an idle thread with a running turn neither consumes a slot nor finishes its historical pass",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const maintenance = yield* StorageMaintenance;
+        const stale = new Date((yield* Clock.currentTimeMillis) - 20 * 86400000).toISOString();
+        // No session reports an active turn. One batch of legacy turns still
+        // has unsequenced activity, and one more turn has sequenced activity.
+        yield* sql`
+        WITH RECURSIVE n(i) AS (
+          SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i < ${DELETE_BATCH_SIZE}
+        )
+        INSERT INTO projection_threads (thread_id, project_id, title, created_at, updated_at, model_selection_json)
+        SELECT 'stale-' || i, 'proj-stale', 'Stale', ${stale}, ${stale}, '{}' FROM n
+      `;
+        yield* sql`
+        INSERT INTO projection_turns (thread_id, turn_id, state, requested_at, checkpoint_files_json)
+        SELECT thread_id, 'running-' || thread_id, 'running', ${stale}, '[]'
+        FROM projection_threads WHERE project_id = 'proj-stale'
+      `;
+        yield* sql`
+        INSERT INTO projection_thread_activities (
+          activity_id, thread_id, turn_id, tone, kind, summary, payload_json, created_at, sequence, event_sequence
+        )
+        SELECT 'activity-' || thread_id, thread_id, turn_id, 'tool', 'tool.started', 'Run', '{}',
+          ${stale}, 1, CASE WHEN thread_id = 'stale-0' THEN 100 ELSE NULL END
+        FROM projection_turns WHERE thread_id LIKE 'stale-%'
+      `;
+        yield* sql`
+        INSERT INTO projection_threads (thread_id, project_id, title, created_at, updated_at, model_selection_json)
+        VALUES ('settled-history', 'proj-stale', 'Settled', ${stale}, ${stale}, '{}')
+      `;
+        yield* setProjectorCheckpoint(sql, 100);
+        assert.equal((yield* maintenance.runOnce).historicalThreadsChecked, 1);
+        assert.deepEqual(
+          yield* sql`SELECT thread_id FROM storage_maintenance_thread_cursors
+          WHERE thread_id LIKE 'stale-%' OR thread_id = 'settled-history'`,
+          [{ thread_id: "settled-history" }],
+        );
+        assert.equal((yield* maintenance.runOnce).historicalThreadsChecked, 0);
+
+        yield* sql`UPDATE projection_turns SET state = 'completed' WHERE thread_id LIKE 'stale-%'`;
+        assert.equal((yield* maintenance.runOnce).historicalThreadsChecked, DELETE_BATCH_SIZE);
+        assert.equal((yield* maintenance.runOnce).historicalThreadsChecked, 1);
+        assert.equal((yield* maintenance.runOnce).historicalThreadsChecked, 0);
+      }),
+  );
+
+  it.effect("preserves intermediate values and arrays missing from the final result", () =>
+    Effect.sync(() => {
+      const update = JSON.stringify({ itemType: "command", data: { stdout: ["partial"] } });
+      for (const data of [
+        { stdout: ["other"] },
+        { stdout: ["partial", "more"] },
+        { exitCode: 0 },
+      ]) {
+        assert.isFalse(
+          isSupersededToolUpdatePayload(
+            update,
+            JSON.stringify({ itemType: "command", data }),
+            true,
+          ),
+        );
+      }
+      assert.isTrue(
+        isSupersededToolUpdatePayload(
+          update,
+          JSON.stringify({ itemType: "command", data: { stdout: ["partial"], exitCode: 0 } }),
+          true,
+        ),
+      );
+    }),
+  );
+
   it.effect("prunes command receipts past the TTL and keeps fresh ones", () =>
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
@@ -870,6 +957,26 @@ layer("StorageMaintenance", (it) => {
           WHERE thread_id = 'thread-legacy-live'
         `;
         assert.equal(legacyCursorAfterPass2[0]?.count, 1);
+
+        // The normal pass already covered these events while the thread was
+        // recent. Once it ages out, revisit it exactly once, even after restart.
+        const stale = new Date((yield* Clock.currentTimeMillis) - 20 * 86400000).toISOString();
+        yield* sql`UPDATE projection_threads SET updated_at = ${stale} WHERE thread_id = 'thread-rl-live'`;
+        yield* sql`UPDATE storage_maintenance_thread_cursors SET updated_at = ${stale} WHERE thread_id = 'thread-rl-live'`;
+        const pass3 = yield* storageMaintenance.runOnce;
+        assert.equal(pass3.historicalThreadsChecked, 1);
+        assert.equal(pass3.deletedProjectedActivities, 1);
+        assert.isAbove(pass3.databaseBytes, 0);
+        assert.isAtMost(pass3.reusableBytes, pass3.databaseBytes);
+        const survivors = yield* sql<{
+          id: string;
+        }>`SELECT activity_id AS id FROM projection_thread_activities
+          WHERE thread_id = 'thread-rl-live' AND kind LIKE 'tool.%' ORDER BY sequence`;
+        assert.deepEqual(
+          survivors.map((entry) => entry.id),
+          ["cmd-start", "cmd-done"],
+        );
+        assert.equal((yield* storageMaintenance.runOnce).historicalThreadsChecked, 0);
       }),
   );
 });

@@ -23,6 +23,7 @@ import * as PubSub from "effect/PubSub";
 import * as Stream from "effect/Stream";
 import { TestClock } from "effect/testing";
 
+import { ProjectionThreadRepository } from "../../persistence/Services/ProjectionThreads.ts";
 import {
   ProjectionTurnRepository,
   type ProjectionTurnRepositoryShape,
@@ -120,6 +121,7 @@ const parentWith = (open: ReadonlyArray<OrchestrationChildRequest>) =>
 
 interface Harness {
   readonly threads: Map<ThreadId, OrchestrationThread>;
+  readonly detailReads: ThreadId[];
   readonly dispatched: OrchestrationCommand[];
   readonly startChildCalls: ChildRequestId[];
   readonly startChildRuntimeModes: string[];
@@ -147,6 +149,7 @@ function withReactor<A, E>(
   return Effect.gen(function* () {
     const harness: Harness = {
       threads: new Map(threads.map((entry) => [entry.id, entry])),
+      detailReads: [],
       dispatched: [],
       startChildCalls: [],
       startChildRuntimeModes: [],
@@ -165,12 +168,13 @@ function withReactor<A, E>(
       } as unknown as OrchestrationEngineShape),
       Layer.succeed(ProjectionSnapshotQuery, {
         getThreadDetailById: (id: ThreadId) =>
-          Effect.succeed(Option.fromNullishOr(harness.threads.get(id))),
-        getShellSnapshot: () =>
-          Effect.succeed({
-            snapshotSequence: 1,
-            projects: [],
-            threads: [...harness.threads.values()].map((entry) => ({
+          Effect.sync(() => {
+            harness.detailReads.push(id);
+            return Option.fromNullishOr(harness.threads.get(id));
+          }),
+        listThreadShells: () =>
+          Effect.succeed(
+            [...harness.threads.values()].map((entry) => ({
               id: entry.id,
               parentThreadId: entry.parentThreadId,
               attachedToParent: entry.attachedToParent,
@@ -183,8 +187,7 @@ function withReactor<A, E>(
                 (open) => open.status === "awaiting_user",
               ),
             })),
-            updatedAt: now,
-          }),
+          ),
       } as unknown as ProjectionSnapshotQueryShape),
       Layer.succeed(ThreadBootstrap, {
         runTurnStart: () => Effect.die("not used"),
@@ -202,6 +205,14 @@ function withReactor<A, E>(
                 )
               : Effect.succeed({ sequence: 1 });
           }),
+      }),
+      Layer.mock(ProjectionThreadRepository)({
+        listChildIdsWithOwedReports: () =>
+          Effect.succeed(
+            [...harness.threads.values()]
+              .filter((entry) => entry.attachedToParent && entry.childRequests.owedReports?.length)
+              .map((entry) => entry.id),
+          ),
       }),
       Layer.succeed(ProjectionTurnRepository, {
         listByThreadId: () =>
@@ -308,6 +319,14 @@ describe("ChildThreadReactor", () => {
     ),
   );
 
+  it.effect("does not load child histories at startup when no reports are owed", () =>
+    withReactor([parentWith([]), thread(CHILD)], {}, (harness) =>
+      Effect.sync(() => {
+        expect(harness.detailReads).toEqual([]);
+      }),
+    ),
+  );
+
   it.effect("after a restart, settles each report a child still owed, once", () =>
     withReactor(
       [
@@ -329,6 +348,13 @@ describe("ChildThreadReactor", () => {
                 deliveryEpoch: 0,
                 attachmentEpoch: 0,
                 createdAt: now,
+              },
+              // This process started the turn. Recovery must leave it alone.
+              {
+                turnId: TurnId.make("child-turn-3"),
+                deliveryEpoch: 0,
+                attachmentEpoch: 0,
+                createdAt: "2026-10-04T10:01:00.000Z",
               },
             ],
           },

@@ -62,6 +62,7 @@ export interface FleetComputerInput {
   readonly linkedWith?: string | null;
   readonly glyph: FleetGlyph;
   readonly connection: FleetConnection;
+  readonly problem?: FleetConnectionProblem | null;
   readonly route: FleetRoute;
   /** When it was last connected, for "Offline · 2h ago". */
   readonly lastSeenAt: string | null;
@@ -192,6 +193,62 @@ export function savedComputerConnection(
         : "offline";
 }
 
+export interface FleetConnectionProblem {
+  readonly reason: string;
+  readonly retry?: { readonly atMs: number; readonly kind: "relay" | "check" | "socket" };
+}
+
+/** Keep raw transport errors on the computer's own page. */
+export function savedComputerProblem(
+  record: SavedEnvironmentRecord,
+  runtime: SavedEnvironmentRuntimeState | null | undefined,
+): FleetConnectionProblem | null {
+  if (
+    !runtime ||
+    runtime.connectionState === "connected" ||
+    runtime.connectionState === "connecting"
+  ) {
+    return null;
+  }
+  const label = record.label.trim() || runtime.descriptor?.label || "This computer";
+  if (runtime.disconnectedByUser) return { reason: `You disconnected from ${label}.` };
+  if (runtime.replacedByAnotherWindow) {
+    return { reason: `Another window took over the connection to ${label}.` };
+  }
+  if (runtime.relayIssue === "access-removed") {
+    return { reason: `${label} removed this app's access. Get a new code from it to reconnect.` };
+  }
+  if (runtime.authState === "requires-auth") {
+    return record.desktopSsh
+      ? { reason: `Your sign-in to ${label} ended. Reconnect to sign in again.` }
+      : null;
+  }
+
+  if (runtime.retriesPaused) {
+    return { reason: `${label} has been offline for 24 hours. Automatic retries paused.` };
+  }
+  const atMs = runtime.nextRetryAtMs;
+  const relay = (reason: string): FleetConnectionProblem =>
+    atMs == null ? { reason } : { reason, retry: { atMs, kind: "relay" } };
+  switch (runtime.relayIssue) {
+    case "host-offline":
+      return relay(`${label} is offline. The relay can't reach it.`);
+    case "no-route":
+      return relay(`Threadlines couldn't reach ${label} over the network or relay.`);
+    case "protocol":
+      return relay(`The secure connection to ${label} failed.`);
+    case "limit":
+      return relay(`${label} used its daily relay allowance. It resets at midnight UTC.`);
+    case "busy":
+      return relay(`The relay is too busy to connect to ${label}.`);
+  }
+  if (atMs == null) return null;
+  if (runtime.waitingToReconnect) {
+    return { reason: `${label} isn't responding.`, retry: { atMs, kind: "check" } };
+  }
+  return { reason: `Lost the connection to ${label}.`, retry: { atMs, kind: "socket" } };
+}
+
 /**
  * A computer saved under Settings › Connections, with its live connection.
  * It goes by the name the user gave it there, as everywhere else in the app:
@@ -210,6 +267,7 @@ export function savedComputerInput(
     label: record.label.trim() || runtime?.descriptor?.label || "Computer",
     glyph: glyphForPlatform(runtime?.descriptor ?? null),
     connection: savedComputerConnection(record, runtime),
+    problem: savedComputerProblem(record, runtime),
     route:
       runtime?.route === "direct"
         ? "network"
@@ -443,7 +501,10 @@ export function describeFleetSummary(model: FleetModel): string {
       ? "Nothing is running right now."
       : `${parts.join(" and ")}, on ${busy.length === 1 ? "1 computer" : `${busy.length} computers`}.`;
   const offline = model.others
-    .filter((computer) => computer.kind === "computer" && computer.connection === "offline")
+    .filter(
+      (computer) =>
+        computer.kind === "computer" && computer.connection === "offline" && !computer.problem,
+    )
     .map((computer) => computer.label);
   const needsCode = model.others
     .filter((computer) => computer.kind === "computer" && computer.connection === "needs-code")

@@ -349,6 +349,8 @@ import type {
   OrchestrationGetRevertPlanResult,
   OrchestrationGetTurnActivitiesInput,
   OrchestrationGetTurnActivitiesResult,
+  OrchestrationReadArchivedThreadInput,
+  OrchestrationReadArchivedThreadResult,
   OrchestrationThreadSearchInput,
   OrchestrationThreadSearchResult,
   OrchestrationGetTurnDiffInput,
@@ -2837,6 +2839,9 @@ export interface EnvironmentApi {
     getRevertPlan: (
       input: OrchestrationGetRevertPlanInput,
     ) => Promise<OrchestrationGetRevertPlanResult>;
+    readArchivedThread: (
+      input: OrchestrationReadArchivedThreadInput,
+    ) => Promise<OrchestrationReadArchivedThreadResult>;
     searchThreads: (
       input: OrchestrationThreadSearchInput,
     ) => Promise<OrchestrationThreadSearchResult>;

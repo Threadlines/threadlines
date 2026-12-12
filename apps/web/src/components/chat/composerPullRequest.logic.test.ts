@@ -592,7 +592,7 @@ describe("composerAutoMergeControl", () => {
     ).toEqual({
       kind: "toggle",
       checked: true,
-      status: "Update the branch first",
+      status: "Blocked by branch rules",
     });
   });
 
@@ -900,6 +900,9 @@ describe("GitLab composerAutoMergeControl and pullRequestChecksUrl", () => {
       },
     });
     expect(composerNeedsBranchUpdate(strictBehind)).toBe(true);
+    expect(composerNeedsBranchUpdate({ ...strictBehind, mergeQueue: { position: null } })).toBe(
+      false,
+    );
     expect(composerCanUpdateBranch(strictBehind)).toBe(true);
     expect(composerCanUpdateBranch({ ...strictBehind, mergeQueue: { position: 1 } })).toBe(false);
     expect(

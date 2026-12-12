@@ -1,3 +1,4 @@
+import type { RestoreStoredWorktreeInput, StoredWorktreeOwner } from "./storedWorktrees.ts";
 import * as nodeOs from "node:os";
 import * as nodePath from "node:path";
 
@@ -190,6 +191,7 @@ export interface GitWorktreeBaseCommitRef extends GitWorktreeBaseRef {
 }
 
 export interface GitRemoveWorktreeInput extends VcsRemoveWorktreeInput {
+  readonly storeForThread?: StoredWorktreeOwner;
   /**
    * Optional server-internal verification hook run inside the repository
    * mutation permit right before removal so automatic cleanup cannot race with
@@ -205,6 +207,7 @@ export interface GitRemoveWorktreeInput extends VcsRemoveWorktreeInput {
 }
 
 export interface GitListWorktreeStatusesInput extends VcsListWorktreesInput {
+  readonly includePaths?: ReadonlySet<string>;
   /** Canonical real paths to omit (e.g. active standby checkouts owned by this server). */
   readonly excludeRealPaths?: ReadonlySet<string>;
 }
@@ -548,6 +551,13 @@ export interface GitVcsDriverShape {
   readonly setBranchUpstream: (
     input: GitSetBranchUpstreamInput,
   ) => Effect.Effect<void, GitCommandError>;
+  readonly releaseUnusedStoredWorktrees?: (
+    inUse: (target: string) => Effect.Effect<boolean>,
+  ) => Effect.Effect<void>;
+  readonly storedWorktreeOwner?: (target: string) => Effect.Effect<string | null>;
+  readonly restoreStoredWorktree?: (
+    input: RestoreStoredWorktreeInput,
+  ) => Effect.Effect<{ readonly setupHash: string | null } | null, GitCommandError>;
   readonly removeWorktree: (input: GitRemoveWorktreeInput) => Effect.Effect<void, GitCommandError>;
   /**
    * Strict cleanliness check proving zero modified, staged, untracked,
@@ -555,6 +565,7 @@ export interface GitVcsDriverShape {
    * (`false`) on any inspection error.
    */
   readonly isWorktreeCleanIncludingIgnored?: (input: {
+    readonly rebuildDependencies?: boolean;
     readonly cwd: string;
     readonly path: string;
   }) => Effect.Effect<boolean>;

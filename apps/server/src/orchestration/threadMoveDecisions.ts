@@ -826,6 +826,7 @@ const WORK_START_COMMANDS: ReadonlySet<OrchestrationCommand["type"]> = new Set([
   // messages and scheduled runs into an existing thread all come this way.
   "thread.follow-up.submit",
   "thread.side-turn.start",
+  "thread.review.start",
   "thread.realtime.start",
   "thread.command-run.start",
   "thread.goal.set",

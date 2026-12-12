@@ -15,6 +15,7 @@ import type {
   RuntimeMode,
   ScopedThreadRef,
   ServerProvider,
+  SideTurnId,
   ThreadId,
   TurnId,
 } from "@threadlines/contracts";
@@ -207,6 +208,8 @@ import { Button } from "../ui/button";
 import { Tooltip, TooltipPopup, TooltipProvider, TooltipTrigger } from "../ui/tooltip";
 import { failureNotice, toastManager } from "../ui/toast";
 import { useRoomAgents } from "./useRoomAgents";
+import { RoomRemovalDialog, type PendingRoomRemoval } from "./RoomRemovalDialog";
+import { RoomReviewAction } from "./RoomReviewAction";
 import { scopedThreadKey } from "@threadlines/client-runtime";
 import {
   buildRoomAgentLabels,
@@ -425,6 +428,7 @@ export interface ChatComposerHandle {
   focusAt: (cursor: number) => void;
   openModelPicker: () => void;
   openGoalEditor: (focus?: GoalEditorFocusField) => void;
+  openRoomReview: (threadRef: ScopedThreadRef) => void;
   toggleModelPicker: () => void;
   isModelPickerOpen: () => boolean;
   readSnapshot: () => {
@@ -600,6 +604,7 @@ export interface ChatComposerProps {
   // Callbacks
   onSend: (e?: { preventDefault: () => void }, options?: ComposerSendOptions) => void;
   onInterrupt: () => void;
+  onStopSideAnswer: (id: SideTurnId) => void;
   /** The user chose to send a message holding "ultracode" as plain text. */
   workflowKeywordSuppressed?: boolean | undefined;
   onToggleWorkflowKeyword?: (() => void) | undefined;
@@ -1224,7 +1229,14 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       roomsShown,
     ],
   );
+  const [reviewThreadKey, setReviewThreadKey] = useState<string | null>(null);
+  const [pendingRemoval, setPendingRemoval] = useState<PendingRoomRemoval | null>(null);
+  const [isComposerModelPickerOpen, setIsComposerModelPickerOpen] = useState(false);
   const roomAgents = useRoomAgents({
+    onRemoveWithQueue: (row, messages) => {
+      setIsComposerModelPickerOpen(false);
+      setPendingRemoval({ threadKey: scopedThreadKey(routeThreadRef), row, messages });
+    },
     threadRef: routeThreadRef,
     // Until the thread exists on the server, its agents live in its draft;
     // while its first message is on its way, they wait.
@@ -1368,7 +1380,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   );
   const [isDragOverComposer, setIsDragOverComposer] = useState(false);
   const [isComposerPrimaryActionsCompact, setIsComposerPrimaryActionsCompact] = useState(false);
-  const [isComposerModelPickerOpen, setIsComposerModelPickerOpen] = useState(false);
   const [isGoalEditorOpen, setIsGoalEditorOpen] = useState(false);
   const [goalEditorFocusField, setGoalEditorFocusField] =
     useState<GoalEditorFocusField>("objective");
@@ -3634,6 +3645,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         setGoalEditorFocusField(focus);
         setIsGoalEditorOpen(true);
       },
+      openRoomReview: (threadRef) => {
+        if (scopedThreadKey(threadRef) === scopedThreadKey(routeThreadRef)) {
+          setReviewThreadKey(scopedThreadKey(threadRef));
+        }
+      },
       toggleModelPicker: () => {
         setIsComposerModelPickerOpen((open) => !open);
       },
@@ -3796,6 +3812,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     }),
     [
       activeThread,
+      routeThreadRef,
       addComposerDraftTerminalContext,
       addComposerDraftTranscriptHighlightContext,
       composerDraftTarget,
@@ -3851,6 +3868,39 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       className="relative mx-auto w-full min-w-0 max-w-4xl"
       data-chat-composer-form="true"
     >
+      {reviewThreadKey === scopedThreadKey(routeThreadRef) &&
+      roomsShown &&
+      serverThreadExists &&
+      hasRoomHistory(activeThread) ? (
+        <RoomReviewAction
+          onClose={() => setReviewThreadKey(null)}
+          agents={roomAgents}
+          cwd={gitCwd}
+          sideTurns={activeThread?.sideTurns}
+          voiceActive={activeThread?.voiceActive === true}
+          onStop={props.onStopSideAnswer}
+        />
+      ) : null}
+      {pendingRemoval?.threadKey === scopedThreadKey(routeThreadRef) ? (
+        <RoomRemovalDialog
+          pending={pendingRemoval}
+          agents={roomAgents}
+          labels={
+            activeThread
+              ? buildRoomAgentLabels(
+                  {
+                    modelSelection: activeThread.modelSelection,
+                    participants: activeThread.participants,
+                    agentRole: activeThread.agentRole,
+                  },
+                  providerInstanceEntries,
+                  (model, entry) => getPickerModelName(model, entry.driverKind),
+                )
+              : null
+          }
+          onClose={() => setPendingRemoval(null)}
+        />
+      ) : null}
       {/* Clipped sideways so a long line never widens the form, whose scroll
           width the right panel's resize check reads. */}
       <div className="min-w-0 overflow-x-clip">{stackedAbove}</div>

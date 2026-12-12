@@ -1756,12 +1756,15 @@ const lifecycleLayer = it.layer(
   ),
 );
 
-function startLifecycleRuntime() {
+function startLifecycleRuntime(model?: string) {
   return Effect.gen(function* () {
     const adapter = yield* CodexAdapter;
     yield* adapter.startSession({
       provider: ProviderDriverKind.make("codex"),
       threadId: asThreadId("thread-1"),
+      ...(model
+        ? { modelSelection: createModelSelection(ProviderInstanceId.make("codex"), model) }
+        : {}),
       runtimeMode: "full-access",
     });
     const runtime = lifecycleRuntimeFactory.lastRuntime;
@@ -2619,6 +2622,111 @@ lifecycleLayer("CodexAdapterLive lifecycle", (it) => {
         firstEvent.value.payload.message,
         "The filename or extension is too long. (os error 206)",
       );
+    }),
+  );
+
+  for (const [selected, resolved] of [
+    ["gpt-6.3-astra", "gpt-6.3-astra"],
+    ["gpt-5.5-codex", "gpt-5.5"],
+  ] as const) {
+    it.effect(`hides the Codex resume warning only for the selected model ${selected}`, () =>
+      Effect.gen(function* () {
+        const { adapter, runtime } = yield* startLifecycleRuntime(selected);
+        const firstEvent = yield* Stream.runHead(adapter.streamEvents).pipe(Effect.forkChild);
+        const warning = (model: string) =>
+          "This session was recorded with model `gpt-6.2-astra` but is resuming with `" +
+          model +
+          "`. Consider switching back to `gpt-6.2-astra` as it may affect Codex performance.";
+        for (const model of [resolved, "gpt-6.1-sol"]) {
+          yield* runtime.emit({
+            id: asEventId(model),
+            kind: "notification",
+            provider: ProviderDriverKind.make("codex"),
+            threadId: asThreadId("thread-1"),
+            createdAt: "2026-01-01T00:00:00.000Z",
+            method: "warning",
+            payload: { threadId: "thread-1", message: warning(model) },
+          });
+        }
+        const event = yield* Fiber.join(firstEvent);
+        assert.ok(Option.isSome(event) && event.value.type === "runtime.warning");
+        assert.equal(event.value.payload.message, warning("gpt-6.1-sol"));
+      }),
+    );
+  }
+  it.effect("drops HTTPS fallback on success and keeps the same warning on a later failure", () =>
+    Effect.gen(function* () {
+      const { adapter, runtime } = yield* startLifecycleRuntime();
+      const events = yield* Stream.take(adapter.streamEvents, 10).pipe(
+        Stream.runCollect,
+        Effect.forkChild,
+      );
+      const base = {
+        kind: "notification",
+        provider: ProviderDriverKind.make("codex"),
+        threadId: asThreadId("thread-1"),
+        createdAt: "2026-01-01T00:00:00.000Z",
+      } as const;
+      const message =
+        "Falling back from WebSockets to HTTPS transport. stream disconnected before completion";
+      for (const status of ["completed", "failed", "interrupted"] as const) {
+        const turnId = asTurnId(`turn-${status}`);
+        yield* runtime.emit({
+          ...base,
+          id: asEventId(`start-${status}`),
+          method: "turn/started",
+          providerThreadId: "thread-1",
+          turnId,
+        });
+        if (status === "completed") {
+          yield* runtime.emit({
+            ...base,
+            id: asEventId("child-warning"),
+            method: "warning",
+            payload: { threadId: "child", message },
+          });
+        }
+        yield* runtime.emit({
+          ...base,
+          id: asEventId(`warning-${status}`),
+          method: "warning",
+          payload: { threadId: "thread-1", message },
+        });
+        if (status === "completed") {
+          yield* runtime.emit({
+            ...base,
+            id: asEventId("socket-error"),
+            method: "process/stderr",
+            message: "failed to connect to websocket",
+          });
+        }
+        yield* runtime.emit({
+          ...base,
+          id: asEventId(`end-${status}`),
+          method: "turn/completed",
+          turnId,
+          payload: { threadId: "thread-1", turn: { id: turnId, items: [], status } },
+        });
+      }
+      const results = Array.from(yield* Fiber.join(events).pipe(Effect.timeout("1 second")));
+      assert.deepStrictEqual(
+        results.map((event) => event.type),
+        [
+          "turn.started",
+          "runtime.warning",
+          "runtime.error",
+          "turn.completed",
+          "turn.started",
+          "runtime.warning",
+          "turn.completed",
+          "turn.started",
+          "runtime.warning",
+          "turn.completed",
+        ],
+      );
+      assert.equal(results[1]?.eventId, "child-warning");
+      assert.equal(results[5]?.turnId, "turn-failed");
+      assert.equal(results[8]?.turnId, "turn-interrupted");
     }),
   );
 

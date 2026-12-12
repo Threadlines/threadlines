@@ -133,6 +133,7 @@ export const RoomHistoryResult = Schema.Struct({
       onTheSide: Schema.optional(Schema.Boolean),
       text: Schema.String,
       clipped: Schema.optional(Schema.Boolean),
+      nextOffset: Schema.optional(Schema.Number),
       streaming: Schema.optional(Schema.Boolean),
       attachments: Schema.optional(
         Schema.Array(
@@ -291,11 +292,13 @@ export const RoomHandOffTool = loadedOnDemand(
 export const RoomHistoryTool = loadedUpFront(
   readsRoom(
     Tool.make("room_history", {
-      description: `Read earlier room messages oldest-first (including side exchanges). Pass \`before\` for older pages, \`limit\` (max ${ROOM_HISTORY_MAX_LIMIT}), or \`query\` to filter text.`,
+      description: `Room messages oldest first, including side answers. Use before, limit (max ${ROOM_HISTORY_MAX_LIMIT}) or query. For full text use messageId alone, then repeat with offset=nextOffset until absent.`,
       parameters: Schema.Struct({
         before: Schema.optionalKey(Schema.Finite),
         limit: Schema.optionalKey(Schema.Finite),
         query: Schema.optionalKey(Schema.String),
+        messageId: Schema.optionalKey(Schema.String),
+        offset: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
       }),
       success: RoomHistoryResult,
     }).annotate(Tool.Title, "Read earlier room messages"),

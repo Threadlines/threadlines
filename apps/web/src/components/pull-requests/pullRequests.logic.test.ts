@@ -53,7 +53,7 @@ import {
   pullRequestFiltersToSearch,
   pullRequestLabelColor,
   pullRequestMergeQueueLabel,
-  pullRequestNeedsBranchUpdateLabel,
+  pullRequestMergeAlert,
   reconcilePullRequestFilters,
   resolveDefaultMergeMethod,
   resolveMergeWhenReadyBlock,
@@ -855,6 +855,16 @@ describe("resolveLinkedThreadPullRequests", () => {
     { number: 295, url: "https://github.com/threadlines/threadlines/pull/295" },
   ];
 
+  it("still looks up linked pull requests when the thread has no branch", () => {
+    const requests = threadPullRequestLookupRequests({
+      threads: [{ ...thread({ branch: null }), linkedPullRequests: linked }],
+      projects: PROJECTS,
+      openEntries: [entry({ number: 294 })],
+    });
+
+    expect(requests.map((request) => request.item)).toEqual([{ number: 7 }, { number: 295 }]);
+  });
+
   it("draws each from the open listing, or as the thread recorded it, and never the thread's own", () => {
     const resolved = resolveLinkedThreadPullRequests({
       thread: thread({
@@ -1358,6 +1368,20 @@ describe("release bucket filter", () => {
   });
 });
 
+describe("pullRequestProjectFacets", () => {
+  it("orders project labels naturally and keeps each count with its project", () => {
+    const facets = pullRequestProjectFacets([
+      entry({ projectTitle: "Studio 10" }),
+      entry({ projectId: OTHER_PROJECT_ID, projectTitle: "studio 2" }),
+      entry({ number: 2, projectTitle: "Studio 10" }),
+    ]);
+    expect(facets).toEqual([
+      { key: `${ENVIRONMENT_ID}:${OTHER_PROJECT_ID}`, label: "studio 2", count: 1 },
+      { key: `${ENVIRONMENT_ID}:${PROJECT_ID}`, label: "Studio 10", count: 2 },
+    ]);
+  });
+});
+
 describe("narrowPullRequests", () => {
   const rows = [
     entry({
@@ -1781,6 +1805,17 @@ describe("resolvePullRequestMergeBlock", () => {
     );
     expect(resolvePullRequestMergeBlock({ ...blocked, mergeGate: "behind" })).toBe(
       "Update the branch first",
+    );
+    const queue = {
+      ...blocked,
+      mergeGate: "behind" as const,
+      mergeQueue: { position: null },
+      requiresUpToDateBranch: true,
+      baseComparison: "behind" as const,
+    };
+    expect(resolvePullRequestMergeBlock(queue)).toBeNull();
+    expect(resolvePullRequestMergeBlock({ ...queue, checks: [check("failure")] })).toBe(
+      "A check failed",
     );
     // A running check on its own is not a block: without a rule requiring it,
     // the host merges anyway.
@@ -2613,7 +2648,7 @@ describe("branch update status, expected checks, and merge block diagnostics", (
 
     expect(resolveNeedsYouReason(behind)).toBe("Update branch");
     expect(resolveNeedsYouReason(conflicting)).toBe("Conflicts");
-    expect(pullRequestNeedsBranchUpdateLabel(behind)).toBe("Update branch");
+    expect(pullRequestMergeAlert(behind)).toBe("Update branch");
     expect(pullRequestBlockedLabel(blocked)).toBe("Blocked");
     expect(pullRequestBlockedLabel(behind)).toBeNull();
 
@@ -2621,6 +2656,63 @@ describe("branch update status, expected checks, and merge block diagnostics", (
     expect(
       sortPullRequests([blocked, behind, ready], "readiness").map((row) => row.number),
     ).toEqual([1, 4, 2]);
+  });
+
+  it("counts only actionable queue problems and keeps strict branches without a queue actionable", () => {
+    const behind = entry({
+      viewerIsAuthor: true,
+      viewerCanWrite: true,
+      checksState: "success",
+      mergeGate: "behind",
+      needsBranchUpdate: true,
+      autoMergeEnabled: true,
+    });
+    const waiting = { ...behind, mergeQueueStatus: "enabled" as const };
+    const queued = {
+      ...waiting,
+      mergeQueueStatus: "queued" as const,
+      reviewDecision: "approved" as const,
+    };
+    expect(countNeedsYou([waiting, queued, { ...waiting, mergeGate: "blocked" }])).toBe(0);
+    expect(pullRequestMergeAlert(queued)).toBeNull();
+    expect(resolveNeedsYouReason({ ...waiting, autoMergeEnabled: false })).toBeNull();
+    expect(resolveNeedsYouReason({ ...waiting, checksState: "failure" })).toBe("Checks failing");
+    expect(resolveNeedsYouReason({ ...waiting, mergeability: "conflicting" })).toBe("Conflicts");
+    expect(resolveNeedsYouReason({ ...waiting, mergeQueueStatus: "missing-checks" })).toBe(
+      "Missing checks",
+    );
+    expect(
+      resolveNeedsYouReason({ ...waiting, mergeQueueStatus: "failed", autoMergeEnabled: false }),
+    ).toBe("Queue failed");
+    expect(resolveNeedsYouReason(behind)).toBe("Update branch");
+    expect(resolveNeedsYouReason({ ...behind, mergeQueueStatus: "disabled" })).toBe(
+      "Update branch",
+    );
+  });
+
+  it("keeps a newer detail read from turning queue lag into a manual update", () => {
+    const listed = entry({
+      number: 1256,
+      viewerIsAuthor: true,
+      mergeGate: "behind",
+      needsBranchUpdate: true,
+    });
+    const updated = withPullRequestRecordOnEntry(listed, {
+      provider: "github",
+      repository: listed.repository,
+      number: listed.number,
+      sequence: 2,
+      observedAt: "2026-10-26T10:05:00.000Z",
+      title: listed.title,
+      url: listed.url,
+      headBranch: listed.headBranch,
+      state: "open",
+      mergeGate: "behind",
+      mergeQueueStatus: "enabled",
+      needsBranchUpdate: false,
+    });
+    expect(countNeedsYou([updated])).toBe(0);
+    expect(pullRequestMergeAlert(updated)).toBeNull();
   });
 
   it("syncs mergeGate and needsBranchUpdate from shared observations onto list entries", () => {
@@ -2643,7 +2735,7 @@ describe("branch update status, expected checks, and merge block diagnostics", (
       needsBranchUpdate: true,
     });
     expect(updated.needsBranchUpdate).toBe(true);
-    expect(pullRequestNeedsBranchUpdateLabel(updated)).toBe("Update branch");
+    expect(pullRequestMergeAlert(updated)).toBe("Update branch");
   });
 
   it("counts expected required checks separately from running checks and diagnoses strict-behind and unresolved threads", () => {

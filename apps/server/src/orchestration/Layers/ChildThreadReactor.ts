@@ -21,7 +21,9 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
 
+import { ProjectionThreadRepositoryLive } from "../../persistence/Layers/ProjectionThreads.ts";
 import { ProjectionTurnRepositoryLive } from "../../persistence/Layers/ProjectionTurns.ts";
+import { ProjectionThreadRepository } from "../../persistence/Services/ProjectionThreads.ts";
 import { ProjectionTurnRepository } from "../../persistence/Services/ProjectionTurns.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
 import { effectiveRequestCeiling, narrowerModeCeiling } from "@threadlines/shared/childThreads";
@@ -105,6 +107,7 @@ export const makeChildThreadReactor = Effect.gen(function* () {
   const snapshots = yield* ProjectionSnapshotQuery;
   const bootstrap = yield* ThreadBootstrap;
   const settingsService = yield* ServerSettingsService;
+  const threads = yield* ProjectionThreadRepository;
   const turns = yield* ProjectionTurnRepository;
 
   const readThread = (threadId: ThreadId) =>
@@ -441,10 +444,14 @@ export const makeChildThreadReactor = Effect.gen(function* () {
       }
     });
 
+  const parentsWithOpenRequests = snapshots
+    .listThreadShells({ with: "openChildRequests", order: "snapshot" })
+    .pipe(Effect.orElseSucceed(() => [] as const));
+
   /** Approvals waiting for the user are taken back when the setting goes off. */
   const cancelAwaitingApprovals = Effect.gen(function* () {
-    const shell = yield* snapshots.getShellSnapshot().pipe(Effect.orElseSucceed(() => undefined));
-    for (const summary of shell?.threads ?? []) {
+    const parents = yield* parentsWithOpenRequests;
+    for (const summary of parents) {
       if (!summary.pendingChildApproval) continue;
       const parent = yield* readThread(summary.id);
       for (const request of parent?.childRequests.open ?? []) {
@@ -466,11 +473,11 @@ export const makeChildThreadReactor = Effect.gen(function* () {
    * runs with no one to read it.
    */
   const settleFromPreviousProcess = Effect.gen(function* () {
-    const shell = yield* snapshots.getShellSnapshot().pipe(Effect.orElseSucceed(() => undefined));
+    const parents = yield* parentsWithOpenRequests;
     const mode = agentThreadsMode(
       yield* settingsService.getSettings.pipe(Effect.orElseSucceed(() => undefined)),
     );
-    for (const summary of shell?.threads ?? []) {
+    for (const summary of parents) {
       if (summary.awaitedChildThreadCount === 0 && !summary.pendingChildApproval) continue;
       const parent = yield* readThread(summary.id);
       // A parent whose move stopped its agent is left as it is (familyWorkStopped).
@@ -547,15 +554,19 @@ export const makeChildThreadReactor = Effect.gen(function* () {
    */
   const settleOwedReportsFromPreviousProcess = (startedAt: string) =>
     Effect.gen(function* () {
-      const shell = yield* snapshots.getShellSnapshot().pipe(Effect.orElseSucceed(() => undefined));
-      for (const summary of shell?.threads ?? []) {
-        if (summary.parentThreadId === null || !summary.attachedToParent) continue;
-        const child = yield* readThread(summary.id);
-        const owed = (child?.childRequests.owedReports ?? []).filter(
+      // Reading every child's history here can load gigabytes on a restart.
+      const childIds = yield* threads
+        .listChildIdsWithOwedReports()
+        .pipe(Effect.orElseSucceed(() => [] as const));
+      for (const childId of childIds) {
+        const child = yield* readThread(childId);
+        if (child === undefined || child.parentThreadId === null || !child.attachedToParent)
+          continue;
+        const owed = (child.childRequests.owedReports ?? []).filter(
           (entry) => entry.createdAt < startedAt,
         );
-        if (child === undefined || owed.length === 0) continue;
-        const parent = yield* readThread(summary.parentThreadId);
+        if (owed.length === 0) continue;
+        const parent = yield* readThread(child.parentThreadId);
         // A parent whose move stopped its family's work is left as it is.
         if (parent !== undefined && familyWorkStopped(parent)) continue;
         const childTurns = yield* turns
@@ -585,8 +596,10 @@ export const makeChildThreadReactor = Effect.gen(function* () {
    * come first (those wait for the user, as they always have).
    */
   const reportsQueuedBeforeRestart = Effect.gen(function* () {
-    const shell = yield* snapshots.getShellSnapshot().pipe(Effect.orElseSucceed(() => undefined));
-    return (shell?.threads ?? []).flatMap((summary) => {
+    const threadsWithQueue = yield* snapshots
+      .listThreadShells({ with: "queuedFollowUps", order: "snapshot" })
+      .pipe(Effect.orElseSucceed(() => [] as const));
+    return threadsWithQueue.flatMap((summary) => {
       const queued = summary.queuedFollowUps ?? [];
       // The first in line: one put back after its start died is at the front.
       const report = queued.find((entry) => entry.fromThread?.kind === "report");
@@ -708,5 +721,6 @@ export const makeChildThreadReactor = Effect.gen(function* () {
 });
 
 export const ChildThreadReactorLive = Layer.effect(ChildThreadReactor, makeChildThreadReactor).pipe(
+  Layer.provide(ProjectionThreadRepositoryLive),
   Layer.provide(ProjectionTurnRepositoryLive),
 );

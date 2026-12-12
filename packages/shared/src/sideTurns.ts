@@ -9,12 +9,43 @@
  * through `withSideTurns`, so the two fields never disagree.
  */
 import {
+  isProviderAvailable,
   MAX_LIVE_SIDE_TURNS,
+  type ServerProvider,
   type OrchestrationSideTurn,
   type RoomAgentRequestId,
   type SideTurnId,
   type ThreadParticipantId,
 } from "@threadlines/contracts";
+
+/** What a configured reviewer can read. Only the built-in side-answer
+ * drivers can review without an explicit capability from this computer. */
+export function roomReviewAccess(
+  provider: ServerProvider | undefined,
+): ServerProvider["roomReviewAccess"] {
+  if (
+    !provider?.enabled ||
+    !isProviderAvailable(provider) ||
+    provider.status === "error" ||
+    provider.status === "disabled" ||
+    provider.auth.capabilities?.chat?.status === "unavailable"
+  ) {
+    return undefined;
+  }
+  const native = provider.driver === "codex" || provider.driver === "claudeAgent";
+  // Existing sessions can still work while a probe is pending. Starting the
+  // isolated runtime checks access just as it does for an agent's review.
+  if (
+    native &&
+    provider.auth.status === "unknown" &&
+    (provider.statusReason === "provider_probe_pending" ||
+      provider.statusReason === "provider_probe_timeout")
+  ) {
+    return "checkout";
+  }
+  if (!provider.installed || provider.auth.status !== "authenticated") return undefined;
+  return native ? "checkout" : provider.roomReviewAccess;
+}
 
 export interface SideTurnFields {
   readonly sideTurns?: ReadonlyArray<OrchestrationSideTurn> | undefined;
@@ -48,6 +79,19 @@ export const isAnsweringOnTheSide = (
   thread: SideTurnFields,
   participantId: ThreadParticipantId | null,
 ): boolean => liveSideTurns(thread).some((sideTurn) => sideTurn.participantId === participantId);
+
+/** A user review has its own read-only session and never shares a conversation
+ * with the agent. The agent can keep working while that review runs. */
+export function sideAnswerBlocksTurn(
+  thread: SideTurnFields,
+  participantId: ThreadParticipantId | null,
+): boolean {
+  return liveSideTurns(thread).some(
+    (turn) =>
+      turn.participantId === participantId &&
+      (turn.kind !== "review" || turn.askedBy !== undefined || turn.requestId !== undefined),
+  );
+}
 
 /** Whether any side answer is live. */
 export const hasLiveSideTurn = (thread: SideTurnFields): boolean =>

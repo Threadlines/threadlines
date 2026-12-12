@@ -21,6 +21,8 @@ import {
   type ThreadParticipantId,
 } from "@threadlines/contracts";
 import { saferRuntimeMode } from "@threadlines/shared/runtimeMode";
+import { queuedUserMessagesFor } from "@threadlines/shared/queuedFollowUps";
+import { resolveThreadWorkingCwd } from "@threadlines/shared/threadCwd";
 import {
   canonicalHostFromUrl,
   parseChangeRequestUrl,
@@ -32,6 +34,7 @@ import { areFilesystemPathsEqual } from "@threadlines/shared/path";
 import {
   isAnsweringOnTheSide,
   liveSideTurn,
+  sideAnswerBlocksTurn,
   sideTurnStartRefusal,
 } from "@threadlines/shared/sideTurns";
 import {
@@ -2721,6 +2724,39 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       };
     }
 
+    case "thread.review.start": {
+      const thread = yield* requireThread({ readModel, command, threadId: command.threadId });
+      const cwd = resolveThreadWorkingCwd({
+        projectCwd: readModel.projects.find((entry) => entry.id === thread.projectId)
+          ?.workspaceRoot,
+        effectiveCwd: thread.effectiveCwd,
+        worktreePath: thread.worktreePath,
+      });
+      if (cwd !== command.checkoutCwd) {
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: "The checkout changed. Request the review again.",
+        });
+      }
+      // Plan against each previous start before committing any of them. A
+      // busy or missing reviewer must not leave a partial batch running.
+      return yield* decideCommandSequence({
+        readModel,
+        commands: command.reviewers.map((reviewer) => ({
+          type: "thread.side-turn.start",
+          commandId: command.commandId,
+          threadId: command.threadId,
+          participantId: reviewer.participantId,
+          modelSelection: reviewer.modelSelection,
+          sideTurnId: reviewer.sideTurnId,
+          message: { messageId: reviewer.messageId, role: "user", text: command.request },
+          reviewInput: command.reviewInput,
+          ...(command.sentFrom !== undefined ? { sentFrom: command.sentFrom } : {}),
+          createdAt: command.createdAt,
+        })),
+      });
+    }
+
     case "thread.side-turn.start": {
       const thread = yield* requireThread({
         readModel,
@@ -2746,8 +2782,30 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           `Agent '${command.participantId}' is not in thread '${command.threadId}'.`,
         );
       }
-      if (sessionSlotParticipantId(thread.session) === command.participantId) {
-        return yield* refuse("That agent holds the thread. Send it a normal message instead.");
+      const review = command.reviewInput;
+      if (
+        review &&
+        participant &&
+        (participant.modelSelection.model !== command.modelSelection?.model ||
+          participant.modelSelection.instanceId !== command.modelSelection.instanceId)
+      ) {
+        return yield* refuse("A reviewer's model changed. Check the selection and try again.");
+      }
+      if (
+        sessionSlotParticipantId(thread.session) === command.participantId &&
+        (!review ||
+          thread.session?.status === "running" ||
+          thread.session?.status === "starting" ||
+          thread.session?.activeTurnId != null ||
+          (thread.session?.awaitedBackgroundTaskCount ??
+            thread.session?.pendingBackgroundTaskCount ??
+            0) > 0)
+      ) {
+        return yield* refuse(
+          review
+            ? "This reviewer is still working or waiting on background tasks. Choose another agent."
+            : "That agent holds the thread. Send it a normal message instead.",
+        );
       }
       const busy = sideTurnStartRefusal(thread, command.participantId);
       if (busy !== null) {
@@ -2786,6 +2844,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           ...(command.message.skills !== undefined ? { skills: command.message.skills } : {}),
           participantId: command.participantId,
           sideTurnId: command.sideTurnId,
+          ...(review ? { requestKind: "review" as const, reviewInput: review } : {}),
           ...(command.sentFrom !== undefined ? { sentFrom: command.sentFrom } : {}),
           agentModels: messageAgentModels(thread, [
             { participantId: command.participantId, modelSelection: answerModel },
@@ -2810,6 +2869,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           sideTurn: {
             sideTurnId: command.sideTurnId,
             participantId: command.participantId,
+            ...(review ? { kind: "review" as const } : {}),
             messageId: command.message.messageId,
             status: "starting",
             startedAt: command.createdAt,
@@ -2817,6 +2877,8 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           modelSelection: answerModel,
         },
       };
+      // A review doesn't answer outstanding questions or restart a stopped chain.
+      if (review) return [messageSent, started];
       // The user wrote: agents may make requests again, and the questions
       // the agent asked to be answered with a message close.
       return [
@@ -3774,6 +3836,58 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           occurredAt: command.createdAt,
           commandId: command.commandId,
         });
+      // Check the exact messages the user saw before changing the queue.
+      const userMessages = queuedUserMessagesFor(thread.queuedFollowUps, participant.id);
+      const expected = command.queue?.messageIds ?? [];
+      if (
+        expected.length !== userMessages.length ||
+        userMessages.some((item, index) => item.messageId !== expected[index])
+      ) {
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: command.queue
+            ? "The queued messages changed. Try removing the agent again to review them."
+            : "This agent has queued messages. Remove them first or use the latest app to redirect them.",
+        });
+      }
+      const action = command.queue?.action;
+      if (
+        action?.type === "redirect" &&
+        action.participantId !== null &&
+        (action.participantId === participant.id ||
+          !activeParticipants(thread).some((entry) => entry.id === action.participantId))
+      ) {
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: "Choose another agent who is still in the room.",
+        });
+      }
+      const queueEvents = userMessages.map((item): PlannedOrchestrationEvent =>
+        action?.type === "redirect"
+          ? {
+              ...removeBase(),
+              type: "thread.follow-up-queued",
+              payload: {
+                threadId: thread.id,
+                redirected: true,
+                followUp: {
+                  ...item,
+                  participantId: action.participantId,
+                  modelSelection: currentAgentModel(thread, action.participantId),
+                },
+              },
+            }
+          : {
+              ...removeBase(),
+              type: "thread.follow-up-unqueued",
+              payload: {
+                threadId: thread.id,
+                messageId: item.messageId,
+                reason: "cancelled",
+                createdAt: command.createdAt,
+              },
+            },
+      );
       // Child threads: what it asked of its threads has nobody to go back to.
       const leavingBase = childEventBase(command, command.createdAt);
       const leavingRequests = thread.childRequests.open.filter(
@@ -3854,6 +3968,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           { noted: true },
         ),
         ...childEvents,
+        ...queueEvents,
         removed,
       ];
     }
@@ -4209,7 +4324,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       // An agent answering on the side waits until that answer is over
       // before it can take the thread; a queued message whose turn came
       // meanwhile goes out when the answer settles (the reactor holds it).
-      if (isAnsweringOnTheSide(targetThread, participantId)) {
+      if (sideAnswerBlocksTurn(targetThread, participantId)) {
         return yield* new OrchestrationCommandInvariantError({
           commandType: command.type,
           detail: "That agent is answering on the side. Wait for it to finish, or stop its answer.",

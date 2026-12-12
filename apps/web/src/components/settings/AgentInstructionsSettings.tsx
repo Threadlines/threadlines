@@ -239,9 +239,8 @@ export function AgentInstructionsSettingsPanel() {
     () => projectGroups.flatMap((group) => group.projects),
     [projectGroups],
   );
-  const [picked, setPicked] = useState<ExtensionScopeProjectEntry | null>(
-    () => projectOptions[0] ?? null,
-  );
+  const defaultProject = projectGroups[0]?.mostRecentProject ?? null;
+  const [picked, setPicked] = useState<ExtensionScopeProjectEntry | null>(defaultProject);
   const selectedProject = projectOptions.find((project) => project.key === picked?.key) ?? picked;
   const cwd = selectedProject?.cwd ?? "";
   const showComputers = projectGroups.length > 1;
@@ -312,10 +311,10 @@ export function AgentInstructionsSettingsPanel() {
   );
 
   useEffect(() => {
-    if (picked === null && projectOptions[0]) {
-      setPicked(projectOptions[0]);
+    if (picked === null && defaultProject !== null) {
+      setPicked(defaultProject);
     }
-  }, [picked, projectOptions]);
+  }, [defaultProject, picked]);
 
   // Counts project switches: a save that finishes after one, even a switch away
   // and back, must not land in the editor as it is now.

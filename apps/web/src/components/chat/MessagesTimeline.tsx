@@ -2295,6 +2295,33 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     };
   }, [legendListReady, stickToBottomUnlessHeld]);
 
+  // A sideways swipe with a little vertical drift can interrupt LegendList
+  // while the reader is still within our bottom tolerance. Resume on the
+  // next update if the reader stayed there. Listening avoids a layout read
+  // on every chunk and lets the scroll handler process the gesture first.
+  const interruptedFollowThreadKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!legendListReady) {
+      return;
+    }
+    const state = listRef.current?.getState?.();
+    interruptedFollowThreadKeyRef.current = state?.isFollowingEnd === false ? routeThreadKey : null;
+    return state?.listen?.("isFollowingEnd", (following) => {
+      interruptedFollowThreadKeyRef.current = following ? null : routeThreadKey;
+    });
+  }, [legendListReady, listRef, routeThreadKey]);
+
+  useEffect(() => {
+    if (
+      rows.length > 0 &&
+      interruptedFollowThreadKeyRef.current === routeThreadKey &&
+      autoStickToBottomRef.current
+    ) {
+      stickToBottomUnlessHeld();
+    }
+  }, [routeThreadKey, rows, stickToBottomUnlessHeld]);
+
+  const lastRowId = rows.at(-1)?.id;
   useEffect(() => {
     // Following never moves the list while the reader holds it (a finger and
     // its glide, or a mouse button): the scroll would fight the gesture.
@@ -2306,17 +2333,16 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       return;
     }
 
-    // Rows above the visual tail can change height both while a turn is live
-    // and just after it settles (completion metadata, receipts, late measured
-    // markdown). LegendList settles those measurements across a few frames, so
-    // keep the pinned tail aligned throughout that window.
+    // Give new rows and turn transitions a few frames to settle. LegendList
+    // already follows size changes within a row. Restarting these frames for
+    // each chunk forces a scroll and a layout even when no line wrapped.
     return scheduleStickToBottomFrames(INITIAL_STICK_TO_BOTTOM_FRAME_COUNT, () => {
       if (!shouldFollow()) {
         return;
       }
       void listRef.current?.scrollToEnd?.({ animated: false });
     });
-  }, [hasRows, listRef, rows, stickToBottomRequestPending]);
+  }, [activeTurnInProgress, hasRows, lastRowId, listRef, rows.length, stickToBottomRequestPending]);
 
   // While following, pin the bottom in the same frame the list moves its rows.
   // A row that grows measures after layout; the list then moves the rows below
@@ -2331,8 +2357,19 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     if (!legendListReady || !content || searchTargetRowIndex >= 0) {
       return;
     }
-    const observer = new MutationObserver(() => {
+    const observer = new MutationObserver((records) => {
       if (!autoStickToBottomRef.current || touchStartYRef.current !== null || listHeldRef.current) {
+        return;
+      }
+      // The list sizes its container and positions the rows directly inside
+      // it. Styles deeper in a row (such as revealing text) can wait for the
+      // list to measure it. Even getState reads scrollTop and forces layout.
+      if (
+        !records.some(
+          ({ target }) =>
+            target.parentNode === content || target.parentNode?.parentNode === content,
+        )
+      ) {
         return;
       }
       // Like the list's own follow, only while its last scroll left it at the

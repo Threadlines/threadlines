@@ -32,6 +32,22 @@ export const PULL_REQUEST_AUTO_MERGE_SETTLE_MS = 60_000;
  */
 export const PULL_REQUEST_AUTO_MERGE_ACTIVITY_KIND_PREFIX = "pull-request.auto-merge.";
 
+/** The queue tests against the latest base even when a direct merge would need an update. */
+export function pullRequestRequiresBranchUpdate(
+  detail: Partial<
+    Pick<
+      PullRequestDetail,
+      "mergeQueue" | "mergeGate" | "requiresUpToDateBranch" | "baseComparison"
+    >
+  >,
+): boolean {
+  return (
+    detail.mergeQueue === undefined &&
+    (detail.mergeGate === "behind" ||
+      (detail.requiresUpToDateBranch === true && detail.baseComparison === "behind"))
+  );
+}
+
 export type PullRequestAutoMergeStep =
   | { readonly kind: "merge" }
   /** Nothing is wrong yet; `reason` is what it is waiting on. */
@@ -46,6 +62,7 @@ export interface PullRequestAutoMergeInput {
     | "isDraft"
     | "mergeability"
     | "mergeGate"
+    | "mergeQueue"
     | "checks"
     | "checksState"
     | "headSha"
@@ -186,16 +203,16 @@ export function resolvePullRequestAutoMergeStep(
   if (settling || hasRunningChecks || (detail.checksState === "pending" && !hasExpectedChecks)) {
     return { kind: "wait", reason: "Waiting for checks" };
   }
-  if (
-    detail.mergeGate === "behind" ||
-    (detail.requiresUpToDateBranch === true && detail.baseComparison === "behind")
-  ) {
+  if (detail.mergeQueue?.position != null) {
+    return { kind: "wait", reason: "Waiting in the merge queue" };
+  }
+  if (pullRequestRequiresBranchUpdate(detail)) {
     return { kind: "wait", reason: "Waiting for the branch to be updated" };
   }
   if (hasExpectedChecks) {
     return { kind: "wait", reason: "Waiting for required checks" };
   }
-  if (detail.mergeGate === "blocked") {
+  if (detail.mergeGate === "blocked" || detail.mergeGate === "behind") {
     if (detail.requiresConversationResolution === true && (detail.unresolvedThreadCount ?? 0) > 0) {
       return { kind: "wait", reason: "Waiting for review conversations to be resolved" };
     }
@@ -205,7 +222,7 @@ export function resolvePullRequestAutoMergeStep(
     if (detail.reviewDecision === "review-required") {
       return { kind: "wait", reason: "Waiting for required reviews" };
     }
-    return { kind: "wait", reason: "Blocked by branch rules" };
+    if (detail.mergeGate === "blocked") return { kind: "wait", reason: "Blocked by branch rules" };
   }
   // The host has not decided yet whether its rules would take the merge.
   if (detail.mergeGate === undefined || detail.mergeability === "unknown") {

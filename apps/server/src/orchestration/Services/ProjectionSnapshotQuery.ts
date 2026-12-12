@@ -322,7 +322,8 @@ export interface ProjectionSnapshotQueryShape {
    * alone: no other thread, no repository identities and no diff rollups
    * (`cumulativeDiffStat` reads null). For callers that must not rebuild
    * the sidebar's whole snapshot to answer one question. Newest activity
-   * first; archived threads only with `includeArchived`.
+   * first by default. Recovery uses the full snapshot order (project, creation
+   * time, id). Archived threads only with `includeArchived`.
    */
   readonly listThreadShells: (input: {
     readonly threadIds?: ReadonlyArray<ThreadId>;
@@ -330,6 +331,8 @@ export interface ProjectionSnapshotQueryShape {
     readonly parentThreadId?: ThreadId;
     readonly outsideConnectionId?: OutsideAgentConnectionId;
     readonly includeArchived?: boolean;
+    readonly with?: "openChildRequests" | "queuedFollowUps" | "goal";
+    readonly order?: "snapshot" | "activity";
   }) => Effect.Effect<ReadonlyArray<OrchestrationThreadShell>, ProjectionRepositoryError>;
 
   /**
@@ -372,6 +375,13 @@ export interface ProjectionSnapshotQueryShape {
    */
   readonly isThreadWorkspacePathInUse: (
     path: string,
+  ) => Effect.Effect<boolean, ProjectionRepositoryError>;
+
+  /** Only replay setup for checkouts where the thread previously started it. */
+  readonly hasStartedWorktreeSetup?: (
+    threadId: string,
+    worktreePath: string,
+    scriptId: string,
   ) => Effect.Effect<boolean, ProjectionRepositoryError>;
 
   /**

@@ -1,5 +1,7 @@
 import {
   ORCHESTRATION_WS_METHODS,
+  CommandId,
+  SideTurnId,
   OrchestrationDispatchCommandError,
   MessageId,
   ProviderDriverKind,
@@ -41,6 +43,8 @@ import {
   wsRequests,
   encodeServerConfig,
   DEFAULT_VIEWPORT,
+  PHONE_VIEWPORT,
+  WIDE_FOOTER_VIEWPORT,
   createSnapshotForTargetUser,
   addThreadToSnapshot,
   waitForThreadDetailSubscription,
@@ -49,6 +53,7 @@ import {
   createDraftOnlySnapshot,
   withProjectScripts,
   withCodexModels,
+  withPrimaryCapabilities,
   setDraftThreadWithoutWorktree,
   createSnapshotWithPendingUserInput,
   waitForLayout,
@@ -60,6 +65,7 @@ import {
   waitForComposerText,
   setComposerSelectionByTextOffsets,
   waitForSendButton,
+  findComposerProviderModelPicker,
   findButtonByText,
   waitForButtonByText,
   waitForDraftBranchPicker,
@@ -354,6 +360,417 @@ describe("ChatView (full app): first sends and worktree setup", () => {
       await mounted.cleanup();
     }
   });
+
+  const reviewerId = ThreadParticipantId.make("7a0b1c2d-3e4f-4a5b-8c6d-7e8f9a0b1c2d");
+  const reviewRoom = (
+    scenario:
+      | "idle"
+      | "saved"
+      | "departed"
+      | "running"
+      | "waiting"
+      | "mixed"
+      | "older"
+      | "default" = "idle",
+    viewport = WIDE_FOOTER_VIEWPORT,
+  ) => {
+    const reviewerLeft = scenario === "departed";
+    const withResults = scenario === "saved" || scenario === "running" || reviewerLeft;
+    const base = createSnapshotForTargetUser({
+      targetMessageId: MessageId.make("room-start"),
+      targetText: "Check the change",
+    });
+    const sol = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.6-sol" };
+    const astra = { ...sol, model: "gpt-6-astra" };
+    const mixed = scenario === "mixed";
+    const extraReviewers = [
+      { id: reviewerId, driver: "antigravity", model: "Gemini", access: "checkout" },
+      {
+        id: ThreadParticipantId.make("2b0b1c2d-3e4f-4a5b-8c6d-7e8f9a0b1c2d"),
+        driver: "cursor",
+        model: "Composer",
+        access: "snapshot",
+      },
+    ] as const;
+    const reviewInput = {
+      batchId: CommandId.make("review"),
+      basis: { kind: "uncommitted" as const, files: 1, capturedAt: NOW_ISO, truncated: false },
+      diff: "+new",
+    };
+    const results = [null, reviewerId].flatMap((participantId, i) => {
+      const metadata = {
+        participantId,
+        sideTurnId: SideTurnId.make(`side-${i}`),
+        createdAt: NOW_ISO,
+        updatedAt: NOW_ISO,
+        turnId: null,
+        streaming: false,
+      };
+      return [
+        {
+          ...metadata,
+          id: MessageId.make(`ask-${i}`),
+          role: "user" as const,
+          requestKind: "review" as const,
+          reviewInput,
+          text: "Check the retry logic.",
+        },
+        {
+          ...metadata,
+          id: MessageId.make(`reply-${i}`),
+          role: "assistant" as const,
+          text:
+            i === 0
+              ? "The retry count resets after a timeout."
+              : "The timer can fire after cancellation.",
+        },
+      ];
+    });
+    return mountChatView({
+      viewport,
+      configureFixture: (f) => {
+        withCodexModels(f);
+        if (scenario !== "older") {
+          withPrimaryCapabilities(f, { roomReviews: true, roomQueueOnRemoval: true });
+        }
+        if (scenario === "default") {
+          f.serverConfig = {
+            ...f.serverConfig,
+            settings: { ...f.serverConfig.settings, sourceControlReviewModelSelection: sol },
+          };
+        }
+        if (!mixed) return;
+        const codex = f.serverConfig.providers[0]!;
+        f.serverConfig = {
+          ...f.serverConfig,
+          providers: [
+            {
+              ...codex,
+              installed: false,
+              status: "warning",
+              statusReason: "provider_probe_pending",
+              auth: { status: "unknown" },
+            },
+            ...extraReviewers.map(({ driver, model, access }) => ({
+              ...codex,
+              instanceId: ProviderInstanceId.make(driver),
+              driver: ProviderDriverKind.make(driver),
+              roomReviewAccess: access,
+              models: [{ ...codex.models[0]!, slug: model, name: model }],
+            })),
+          ],
+        };
+      },
+      snapshot: {
+        ...base,
+        threads: base.threads.map((thread) =>
+          thread.id !== THREAD_ID
+            ? thread
+            : {
+                ...thread,
+                modelSelection: sol,
+                ...(scenario === "waiting"
+                  ? {
+                      session: {
+                        ...thread.session!,
+                        awaitedBackgroundTaskCount: 1,
+                        pendingBackgroundTaskCount: 1,
+                      },
+                    }
+                  : {}),
+                ...(scenario === "running"
+                  ? {
+                      sideTurns: [
+                        {
+                          participantId: null,
+                          sideTurnId: SideTurnId.make("side-0"),
+                          messageId: MessageId.make("ask-0"),
+                          kind: "review" as const,
+                          status: "running" as const,
+                          startedAt: NOW_ISO,
+                        },
+                      ],
+                    }
+                  : {}),
+                messages: withResults ? [...thread.messages, ...results] : thread.messages,
+                participants: mixed
+                  ? extraReviewers.map(({ id, driver, model }) => ({
+                      id,
+                      handle: model,
+                      modelSelection: { instanceId: ProviderInstanceId.make(driver), model },
+                      joinedAt: NOW_ISO,
+                      leftAt: null,
+                    }))
+                  : [
+                      {
+                        id: reviewerId,
+                        modelSelection: astra,
+                        handle: astra.model,
+                        role: "Reviewer",
+                        joinedAt: NOW_ISO,
+                        leftAt: reviewerLeft ? NOW_ISO : null,
+                      },
+                    ],
+                queuedFollowUps:
+                  reviewerLeft || mixed
+                    ? []
+                    : [
+                        {
+                          participantId: reviewerId,
+                          modelSelection: sol,
+                          messageId: MessageId.make("queued-review"),
+                          text: "Check the retry logic",
+                          attachments: [],
+                          runtimeMode: "full-access" as const,
+                          interactionMode: "default" as const,
+                          createdAt: NOW_ISO,
+                        },
+                      ],
+              },
+        ),
+      },
+      resolveRpc: (body) =>
+        body._tag === ORCHESTRATION_WS_METHODS.dispatchCommand
+          ? { sequence: fixture.snapshot.snapshotSequence + 1 }
+          : undefined,
+    });
+  };
+
+  const openSourceActions = async () => {
+    await page.getByRole("button", { name: "Toggle panel", exact: true }).click();
+    const source = await waitForElement(
+      () =>
+        document.querySelector<HTMLButtonElement>(
+          '[data-right-panel-launcher-row="sourceControl"]',
+        ),
+      "Source tab",
+    );
+    source.click();
+    await page.getByRole("button", { name: "Source control actions" }).click();
+  };
+
+  const openReviewMenu = async () => {
+    expect(page.getByRole("button", { name: "Review changes" }).elements()).toHaveLength(0);
+    await openSourceActions();
+    await page.getByRole("menuitem", { name: "Review changes", exact: true }).click();
+    await expect.element(page.getByRole("menuitem", { name: "New review thread…" })).toBeVisible();
+  };
+
+  const openReview = async () => {
+    await openReviewMenu();
+    await page.getByRole("menuitem", { name: "Review with room agents…" }).click();
+  };
+
+  it("keeps the default reviewer shortcut alongside both review options in rooms", async () => {
+    const mounted = await reviewRoom("default");
+    try {
+      await openReviewMenu();
+      await expect
+        .element(page.getByRole("menuitem", { name: "Use default reviewer" }))
+        .toBeVisible();
+      await expect
+        .element(page.getByRole("menuitem", { name: "Review with room agents…" }))
+        .toBeEnabled();
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("opens independent review from Source on a phone", async () => {
+    const mounted = await reviewRoom("idle", PHONE_VIEWPORT);
+    try {
+      await openReview();
+      await expect.element(page.getByRole("dialog", { name: "Review changes" })).toBeVisible();
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("starts an independent review with checkout and diff-only providers together", async () => {
+    const mounted = await reviewRoom("mixed");
+    try {
+      await openReview();
+      const dialog = page.getByRole("dialog");
+      await vi.waitFor(() =>
+        expect(dialog.getByText("Can read checkout", { exact: true }).elements()).toHaveLength(2),
+      );
+      await expect.element(dialog.getByText("Diff only", { exact: true })).toBeInTheDocument();
+      for (const name of ["gpt-5.6-sol", "Gemini", "Composer"]) {
+        await dialog.getByRole("checkbox", { name, exact: true }).click();
+      }
+      await dialog.getByRole("button", { name: "Start 3 reviews" }).click();
+      await vi.waitFor(() =>
+        expect(wsRequests.find((r) => r.type === "thread.review.start")).toMatchObject({
+          reviewers: ["codex", "antigravity", "cursor"].map((instanceId) => ({
+            modelSelection: { instanceId },
+          })),
+        }),
+      );
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("submits one independent review to two agents without sending the draft", async () => {
+    const mounted = await reviewRoom();
+    try {
+      await page.getByTestId("composer-editor").fill("Keep this draft");
+      await openReview();
+      await page.getByRole("checkbox", { name: "gpt-5.6-sol" }).click();
+      await page.getByRole("checkbox", { name: "gpt-6-astra (Reviewer)" }).click();
+      await page.getByText("Compare to HEAD", { exact: true }).click();
+      await page.getByLabelText("Base branch, tag or commit").fill("main");
+      await page.getByLabelText("Review request").fill("Check the retry logic.");
+      await page.getByRole("button", { name: "Start 2 reviews" }).click();
+      await vi.waitFor(() =>
+        expect(wsRequests.filter((r) => r.type === "thread.review.start")).toMatchObject([
+          {
+            threadId: THREAD_ID,
+            base: "main",
+            request: "Check the retry logic.",
+            reviewers: [
+              { participantId: null, modelSelection: { model: "gpt-5.6-sol" } },
+              { participantId: reviewerId, modelSelection: { model: "gpt-6-astra" } },
+            ],
+          },
+        ]),
+      );
+      await page.getByRole("button", { name: "Done", exact: true }).click();
+      await expect
+        .element(page.getByTestId("composer-editor"))
+        .toHaveTextContent("Keep this draft");
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it.each([false, true])(
+    "reopens results from a saved review together (reviewer left: %s)",
+    async (left) => {
+      const mounted = await reviewRoom(left ? "departed" : "saved");
+      try {
+        await openReview();
+        await page.getByRole("button", { name: "Past reviews" }).click();
+        const dialog = page.getByRole("dialog", { name: "Compare reviews" });
+        await vi.waitFor(() => {
+          expect(dialog.element().textContent).toContain("The retry count resets after a timeout.");
+          expect(dialog.element().textContent).toContain("The timer can fire after cancellation.");
+        });
+      } finally {
+        await mounted.cleanup();
+      }
+    },
+  );
+
+  it("can stop one independent review without stopping the thread", async () => {
+    const mounted = await reviewRoom("running");
+    try {
+      await openReview();
+      await page.getByRole("button", { name: "Past reviews" }).click();
+      await page.getByRole("button", { name: "Stop review by gpt-5.6-sol" }).click();
+      await vi.waitFor(() =>
+        expect(wsRequests.find((r) => r.type === "thread.side-turn.interrupt")).toMatchObject({
+          sideTurnId: "side-0",
+        }),
+      );
+      expect(wsRequests.some((r) => r.type === "thread.turn.interrupt")).toBe(false);
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("disables independent review for the agent waiting on background work", async () => {
+    const mounted = await reviewRoom("waiting");
+    try {
+      await openReview();
+      await expect.element(page.getByRole("checkbox", { name: "gpt-5.6-sol" })).toBeDisabled();
+      await expect
+        .element(page.getByRole("checkbox", { name: "gpt-6-astra (Reviewer)" }))
+        .toBeEnabled();
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  async function pressDeleteOnReviewer() {
+    const picker = await waitForElement(findComposerProviderModelPicker, "Missing model picker.");
+    picker.click();
+    const pill = await waitForElement(
+      () => document.querySelector<HTMLElement>(`[data-room-agent-row="${reviewerId}"]`),
+      "Missing reviewer in the model picker.",
+    );
+    // The picker focuses search again on the opening frame, after the pill appears.
+    await waitForLayout();
+    pill.focus();
+    expect(document.activeElement).toBe(pill);
+    await userEvent.keyboard("{Delete}");
+  }
+
+  it("keeps queued messages safe on a computer without room reviews or queue decisions", async () => {
+    const mounted = await reviewRoom("older");
+    try {
+      await waitForElement(() => document.querySelector("[data-chat-follow-up-queue]"), "queue");
+      await openSourceActions();
+      await expect
+        .element(page.getByRole("menuitem", { name: "Review changes with Codex..." }))
+        .toBeVisible();
+      expect(
+        page.getByRole("menuitem", { name: "Review changes", exact: true }).elements(),
+      ).toHaveLength(0);
+      await userEvent.keyboard("{Escape}");
+      await pressDeleteOnReviewer();
+      await vi.waitFor(() => expect(document.body.textContent).toContain("queued messages first"));
+      expect(wsRequests.some((request) => request.type === "thread.participant.remove")).toBe(
+        false,
+      );
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it.each(["cancel", "redirect"])(
+    "asks before removing a queued recipient and lets the user %s",
+    async (choice) => {
+      const mounted = await reviewRoom("idle", DEFAULT_VIEWPORT);
+      try {
+        const queue = await waitForElement(
+          () => document.querySelector("[data-chat-follow-up-queue]"),
+          "queue",
+        );
+        expect(queue.textContent).toContain("Reviewer · gpt-6-astra");
+        await pressDeleteOnReviewer();
+        const remove = () => wsRequests.find((r) => r.type === "thread.participant.remove");
+        await vi.waitFor(() =>
+          expect(page.getByRole("dialog").element().textContent).toContain("Check the retry logic"),
+        );
+        expect(remove()).toBeUndefined();
+        await page
+          .getByText(choice === "cancel" ? "Cancel queued message" : "Redirect to gpt-5.6-sol", {
+            exact: true,
+          })
+          .click();
+        await page
+          .getByRole("button", {
+            name: choice === "cancel" ? "Remove and cancel message" : "Remove and redirect",
+          })
+          .click();
+        await vi.waitFor(() =>
+          expect(remove()).toMatchObject({
+            participantId: reviewerId,
+            queue: {
+              messageIds: ["queued-review"],
+              action:
+                choice === "cancel"
+                  ? { type: "cancel" }
+                  : { type: "redirect", participantId: null },
+            },
+          }),
+        );
+      } finally {
+        await mounted.cleanup();
+      }
+    },
+  );
 
   it("asks the room's own agent on the model picked while another agent works", async () => {
     const worker = ThreadParticipantId.make("7a0b1c2d-3e4f-4a5b-8c6d-7e8f9a0b1c2d");

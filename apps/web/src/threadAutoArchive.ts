@@ -5,6 +5,7 @@ import {
   selectAutoArchiveCandidates as selectSharedAutoArchiveCandidates,
 } from "@threadlines/shared/threadAutoArchive";
 
+import { compareNames } from "./lib/nameSort";
 import type { Project, SidebarThreadSummary } from "./types";
 
 export {
@@ -104,6 +105,6 @@ export function groupAutoArchiveCandidatesByProject({
     .toSorted((left, right) => {
       const leftName = left.project?.name ?? "Unknown project";
       const rightName = right.project?.name ?? "Unknown project";
-      return leftName.localeCompare(rightName) || right.count - left.count;
+      return compareNames(leftName, rightName) || right.count - left.count;
     });
 }

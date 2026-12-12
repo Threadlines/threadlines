@@ -1231,136 +1231,84 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
       `,
   });
 
+  /** Every column a thread message row is read with. */
+  const threadMessageColumns = sql`
+    message_id AS "messageId",
+    event_sequence AS "eventSequence",
+    thread_id AS "threadId",
+    turn_id AS "turnId",
+    role,
+    text,
+    attachments_json AS "attachments",
+    skills_json AS "skills",
+    participant_id AS "participantId",
+    side_turn_id AS "sideTurnId",
+    from_agent AS "fromAgent",
+    from_thread AS "fromThread",
+    from_outside AS "fromOutside",
+    imported AS "imported",
+    request_id AS "requestId",
+    request_kind AS "requestKind",
+    request_outcome AS "requestOutcome",
+    request_error AS "requestError",
+    review_input AS "reviewInput",
+    invite,
+    agent_models AS "agentModels",
+    composer,
+    sent_from AS "sentFrom",
+    message_trigger AS "trigger",
+    not_sent AS "notSent",
+    after_move AS "afterMove",
+    request_ceiling AS "requestCeiling",
+    pass_blocked AS "passBlocked",
+    is_streaming AS "isStreaming",
+    created_at AS "createdAt",
+    updated_at AS "updatedAt"
+  `;
+
   const listThreadMessageRows = SqlSchema.findAll({
     Request: Schema.Void,
     Result: ProjectionThreadMessageDbRowSchema,
     execute: () =>
       sql`
-        SELECT
-          message_id AS "messageId",
-          event_sequence AS "eventSequence",
-          thread_id AS "threadId",
-          turn_id AS "turnId",
-          role,
-          text,
-          attachments_json AS "attachments",
-          skills_json AS "skills",
-          participant_id AS "participantId",
-          side_turn_id AS "sideTurnId",
-          from_agent AS "fromAgent",
-          from_thread AS "fromThread",
-          from_outside AS "fromOutside",
-          imported AS "imported",
-          request_id AS "requestId",
-          request_kind AS "requestKind",
-          request_outcome AS "requestOutcome",
-          request_error AS "requestError",
-          review_input AS "reviewInput",
-          invite,
-          agent_models AS "agentModels",
-          composer,
-          sent_from AS "sentFrom",
-          message_trigger AS "trigger",
-          not_sent AS "notSent",
-          after_move AS "afterMove",
-          request_ceiling AS "requestCeiling",
-          pass_blocked AS "passBlocked",
-          is_streaming AS "isStreaming",
-          created_at AS "createdAt",
-          updated_at AS "updatedAt"
+        SELECT ${threadMessageColumns}
         FROM projection_thread_messages
         ORDER BY thread_id ASC, event_sequence ASC, created_at ASC, message_id ASC
       `,
   });
 
-  // The command read model hydrates the same per-thread message tail the
-  // projector keeps in memory (MAX_THREAD_MESSAGES) so decider invariants
-  // that consult message history (turn retry, fork source lookup) behave the
-  // same after a server restart as they do on a long-running process.
-  //
-  // Almost no install has a thread past the cap, and there the plain read in
-  // index order (idx_projection_thread_messages_event_order, no sort) returns
-  // the same rows: the ROW_NUMBER window below sorts every message first, and
-  // this read gates HTTP at boot. Past the cap the window keeps the discarded
-  // rows out of memory.
-  const listRankedThreadMessageRows = SqlSchema.findAll({
+  // Restart must restore the same message tail the projector keeps for retries
+  // and forks. Rank only the oversized threads, using the event-order index.
+  // Filtering out old rowids lets SQLite read the remaining bodies in order
+  // without sorting every chat's text and review diffs before HTTP can start.
+  const listCappedThreadMessageRows = SqlSchema.findAll({
     Request: Schema.Void,
     Result: ProjectionThreadMessageDbRowSchema,
     execute: () =>
       sql`
-        WITH ranked_messages AS (
-          SELECT
-            message.*,
-            ROW_NUMBER() OVER (
-              PARTITION BY message.thread_id
-              ORDER BY
-                message.event_sequence DESC,
-                message.created_at DESC,
-                message.message_id DESC
-            ) AS message_rank
-          FROM projection_thread_messages AS message
-        )
-        SELECT
-          message_id AS "messageId",
-          event_sequence AS "eventSequence",
-          thread_id AS "threadId",
-          turn_id AS "turnId",
-          role,
-          text,
-          attachments_json AS "attachments",
-          skills_json AS "skills",
-          participant_id AS "participantId",
-          side_turn_id AS "sideTurnId",
-          from_agent AS "fromAgent",
-          from_thread AS "fromThread",
-          from_outside AS "fromOutside",
-          imported AS "imported",
-          request_id AS "requestId",
-          request_kind AS "requestKind",
-          request_outcome AS "requestOutcome",
-          request_error AS "requestError",
-          review_input AS "reviewInput",
-          invite,
-          agent_models AS "agentModels",
-          composer,
-          sent_from AS "sentFrom",
-          message_trigger AS "trigger",
-          not_sent AS "notSent",
-          after_move AS "afterMove",
-          request_ceiling AS "requestCeiling",
-          pass_blocked AS "passBlocked",
-          is_streaming AS "isStreaming",
-          created_at AS "createdAt",
-          updated_at AS "updatedAt"
-        FROM ranked_messages
-        WHERE message_rank <= ${MAX_THREAD_MESSAGES}
-        ORDER BY thread_id ASC, event_sequence ASC, created_at ASC, message_id ASC
-      `,
-  });
-
-  const countThreadsOverMessageCap = SqlSchema.findAll({
-    Request: Schema.Void,
-    Result: Schema.Struct({ threads: Schema.Number }),
-    execute: () =>
-      sql`
-        SELECT COUNT(*) AS "threads"
-        FROM (
+        WITH oversized_threads AS (
           SELECT thread_id
           FROM projection_thread_messages
           GROUP BY thread_id
           HAVING COUNT(*) > ${MAX_THREAD_MESSAGES}
+        ), ranked_messages AS (
+          SELECT
+            rowid AS message_rowid,
+            ROW_NUMBER() OVER (
+              PARTITION BY thread_id
+              ORDER BY event_sequence DESC, created_at DESC, message_id DESC
+            ) AS message_rank
+          FROM projection_thread_messages
+          WHERE thread_id IN (SELECT thread_id FROM oversized_threads)
         )
+        SELECT ${threadMessageColumns}
+        FROM projection_thread_messages
+        WHERE rowid NOT IN (
+          SELECT message_rowid FROM ranked_messages WHERE message_rank > ${MAX_THREAD_MESSAGES}
+        )
+        ORDER BY thread_id ASC, event_sequence ASC, created_at ASC, message_id ASC
       `,
   });
-
-  const listCappedThreadMessageRows = () =>
-    countThreadsOverMessageCap(undefined).pipe(
-      Effect.flatMap((rows) =>
-        (rows[0]?.threads ?? 0) === 0
-          ? listThreadMessageRows(undefined)
-          : listRankedThreadMessageRows(undefined),
-      ),
-    );
 
   const listThreadProposedPlanRows = SqlSchema.findAll({
     Request: Schema.Void,
@@ -2138,41 +2086,6 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
         LIMIT 1
       `,
   });
-
-  /** Every column a thread message row is read with. */
-  const threadMessageColumns = sql`
-          message_id AS "messageId",
-          event_sequence AS "eventSequence",
-          thread_id AS "threadId",
-          turn_id AS "turnId",
-          role,
-          text,
-          attachments_json AS "attachments",
-          skills_json AS "skills",
-          participant_id AS "participantId",
-          side_turn_id AS "sideTurnId",
-          from_agent AS "fromAgent",
-          from_thread AS "fromThread",
-          from_outside AS "fromOutside",
-          imported AS "imported",
-          request_id AS "requestId",
-          request_kind AS "requestKind",
-          request_outcome AS "requestOutcome",
-          request_error AS "requestError",
-          review_input AS "reviewInput",
-          invite,
-          agent_models AS "agentModels",
-          composer,
-          sent_from AS "sentFrom",
-          message_trigger AS "trigger",
-          not_sent AS "notSent",
-          after_move AS "afterMove",
-          request_ceiling AS "requestCeiling",
-          pass_blocked AS "passBlocked",
-          is_streaming AS "isStreaming",
-          created_at AS "createdAt",
-          updated_at AS "updatedAt"
-  `;
 
   const listThreadMessageRowsByThread = SqlSchema.findAll({
     Request: ThreadIdLookupInput,
@@ -3147,7 +3060,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
             ),
             Effect.flatMap(withOpenQuestions),
           ),
-          listCappedThreadMessageRows().pipe(
+          listCappedThreadMessageRows(undefined).pipe(
             Effect.mapError(
               toPersistenceSqlOrDecodeError(
                 "ProjectionSnapshotQuery.getCommandReadModel:listThreadMessages:query",
@@ -4013,6 +3926,14 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
     deleted_at AS "deletedAt"
   `;
 
+  // Recovery checks need only a few threads. Do not rebuild the sidebar and
+  // resolve every project's repository for each check.
+  const shellFilters = {
+    openChildRequests: sql`json_array_length(child_requests, '$.open') > 0`,
+    queuedFollowUps: sql`json_array_length(queued_follow_ups) > 0`,
+    goal: sql`goal IS NOT NULL`,
+  };
+
   const listThreadShells: ProjectionSnapshotQueryShape["listThreadShells"] = (input) =>
     Effect.gen(function* () {
       if (
@@ -4030,6 +3951,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           WHERE ${sql.and([
             sql`deleted_at IS NULL`,
             ...(input.includeArchived === true ? [] : [sql`archived_at IS NULL`]),
+            ...(input.with !== undefined ? [shellFilters[input.with]] : []),
             ...(input.threadIds !== undefined ? [sql.in("thread_id", input.threadIds)] : []),
             ...(input.projectIds !== undefined ? [sql.in("project_id", input.projectIds)] : []),
             ...(input.parentThreadId !== undefined
@@ -4041,7 +3963,11 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
                 ]
               : []),
           ])}
-          ORDER BY updated_at DESC, thread_id ASC
+          ORDER BY ${
+            input.order === "snapshot"
+              ? sql`project_id ASC, created_at ASC, thread_id ASC`
+              : sql`updated_at DESC, thread_id ASC`
+          }
         `,
       })(undefined);
       if (threadRows.length === 0) {
@@ -4117,6 +4043,9 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
         }),
       );
     }).pipe(
+      // The queued messages and the session that may be sending them must
+      // come from the same snapshot.
+      sql.withTransaction,
       Effect.mapError(
         toPersistenceSqlOrDecodeError(
           "ProjectionSnapshotQuery.listThreadShells:query",
@@ -4600,6 +4529,17 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
     listThreadsWithMove,
     listThreadIdsNeedingStartupReconciliation,
     isThreadWorkspacePathInUse,
+    hasStartedWorktreeSetup: (threadId, worktreePath, scriptId) =>
+      sql`
+      SELECT 1 FROM projection_thread_activities
+      WHERE thread_id = ${threadId} AND kind = 'setup-script.started'
+        AND json_extract(payload_json,'$.worktreePath') = ${worktreePath}
+        AND json_extract(payload_json,'$.scriptId') = ${scriptId}
+      LIMIT 1
+    `.pipe(
+        Effect.map((rows) => rows.length > 0),
+        Effect.mapError(toPersistenceSqlError("ProjectionSnapshotQuery.hasStartedWorktreeSetup")),
+      ),
     listActiveThreadWorkspacePaths,
     getThreadDetailById,
     getTurnActivities,

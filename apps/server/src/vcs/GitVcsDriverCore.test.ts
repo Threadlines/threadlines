@@ -16,12 +16,14 @@ import * as PlatformError from "effect/PlatformError";
 import * as Scope from "effect/Scope";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
+import * as Tracer from "effect/Tracer";
 import { ChildProcessSpawner } from "effect/process";
 
 import { GitCommandError } from "@threadlines/contracts";
 import { ServerConfig } from "../config.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import * as GitVcsDriver from "./GitVcsDriver.ts";
+import { withPairedStatusReads } from "./GitVcsDriverCore.ts";
 import { GitInstallProbe } from "./gitLaunch.ts";
 
 const ServerConfigLayer = ServerConfig.layerTest(process.cwd(), {
@@ -293,6 +295,47 @@ describe("GitVcsDriver git launch", () => {
 
 it.layer(TestLayer)("GitVcsDriver core integration", (it) => {
   describe("repository status", () => {
+    it.effect("reads config and origin HEAD once per paired status refresh", () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        const { initialBranch } = yield* initRepoWithCommit(cwd);
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        const commands: string[] = [];
+        const tracer = Tracer.make({
+          span: (options) => {
+            commands.push(options.name);
+            return new Tracer.NativeSpan(options);
+          },
+        });
+        const refresh = Effect.all(
+          [driver.statusDetailsLocal(cwd), driver.statusDetailsRemote(cwd)],
+          { concurrency: "unbounded" },
+        ).pipe(withPairedStatusReads, Effect.withTracer(tracer));
+        const setDefault = (branch: string) =>
+          git(cwd, ["symbolic-ref", "refs/remotes/origin/HEAD", `refs/remotes/origin/${branch}`]);
+
+        yield* git(cwd, ["remote", "add", "origin", "."]);
+        yield* setDefault(initialBranch);
+        const [local, remote] = yield* refresh;
+        assert.isTrue(local.isDefaultBranch);
+        assert.isTrue(remote.isDefaultBranch);
+
+        yield* setDefault("another-branch");
+        yield* git(cwd, ["config", "remote.origin.url", "../other"]);
+        const [nextLocal, nextRemote] = yield* refresh;
+        assert.isFalse(nextLocal.isDefaultBranch);
+        assert.isFalse(nextRemote.isDefaultBranch);
+        assert.equal(nextLocal.configSnapshot?.get("remote.origin.url"), "../other");
+        assert.equal(nextRemote.configSnapshot?.get("remote.origin.url"), "../other");
+        for (const name of [
+          "GitVcsDriver.readConfigSnapshot",
+          "GitVcsDriver.resolveDefaultBranchName",
+        ]) {
+          assert.equal(commands.filter((command) => command === name).length, 2, name);
+        }
+      }),
+    );
+
     it.effect("reports non-repository directories without failing", () =>
       Effect.gen(function* () {
         const cwd = yield* makeTmpDir();
