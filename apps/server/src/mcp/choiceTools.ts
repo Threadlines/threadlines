@@ -20,10 +20,6 @@ const ChoiceGroup = Schema.Struct({
   }),
   mode: Schema.Literals(["one", "many"]),
   options: Schema.Array(ChoiceOption).check(Schema.isMinLength(2), Schema.isMaxLength(12)),
-  none: Schema.optionalKey(ChoiceOption).annotate({
-    description:
-      "Only for many where zero is valid. A separate option that clears the other picks.",
-  }),
 });
 
 /** A single decision may contain several independent groups. */
@@ -43,7 +39,7 @@ export const ChoiceToolkit = Toolkit.make(
   loadedOnDemand(
     Tool.make(CHOICE_TOOL_NAME, {
       description:
-        "Post a nonblocking Choice card here. Mark recommended options and explain why. Use one for alternatives, many only for compatible toggles. Every combination across groups must work. Ask a prerequisite separately first. Never request secrets or replace app approvals. The answer arrives later as a user message.",
+        "Post a nonblocking Choice card here. Mark recommended options and explain why. Use one for alternatives, many only for compatible toggles. Leave 'none' to the custom answer field. Every combination across groups must work. Ask a prerequisite separately first. Never request secrets or replace app approvals. The answer arrives later as a user message.",
       parameters: ChoiceParameters,
       success: ChoiceResult,
     })
@@ -77,12 +73,8 @@ export function choiceQuestions(
     }
     prompts.add(comparisonKey(question));
     const multiSelect = group.mode === "many";
-    if (group.none && !multiSelect) {
-      return "For a single choice, include any valid alternative in options.";
-    }
-    const all = group.none ? [...group.options, group.none] : group.options;
     const seen = new Set<string>();
-    for (const option of all) {
+    for (const option of group.options) {
       const key = comparisonKey(option.label);
       if (!key || seen.has(key) || /[\r\n]/u.test(option.label) || key.includes("(recommended)")) {
         return "Use distinct, single-line labels. Mark suggestions with recommended instead of adding a suffix.";
@@ -90,11 +82,7 @@ export function choiceQuestions(
       seen.add(key);
     }
     const picks = group.options.filter((item) => item.recommended);
-    if (
-      group.none?.recommended
-        ? picks.length > 0
-        : !picks.length || (!multiSelect && picks.length > 1)
-    ) {
+    if (!picks.length || (!multiSelect && picks.length > 1)) {
       return "Recommend one legal answer per group, or several compatible options in a many group.";
     }
     const options = [...picks, ...group.options.filter((item) => !item.recommended)].map(
@@ -109,7 +97,6 @@ export function choiceQuestions(
       question: `${reason} ${question}`,
       multiSelect,
       options,
-      ...(group.none ? { noneLabel: displayLabel(group.none) } : {}),
     });
   }
   return questions;

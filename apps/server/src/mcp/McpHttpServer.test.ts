@@ -542,7 +542,6 @@ describe("MCP endpoints", () => {
                 { label: "Costs" },
                 { label: "Sources", recommended: true },
               ],
-              none: { label: "No extras" },
             };
             // A limit the card cannot enforce must not silently disappear.
             const unsupported = [{ ...extras, maxSelections: 1 }];
@@ -561,7 +560,10 @@ describe("MCP endpoints", () => {
                 .structuredContent,
             ).toMatchObject({ outcome: "refused" });
             expect(
-              (yield* ask([layout, { ...extras, none: { label: " Costs " } }])).structuredContent,
+              (yield* ask([
+                layout,
+                { ...extras, options: [...extras.options, { label: " Costs " }] },
+              ])).structuredContent,
             ).toMatchObject({ outcome: "refused" });
             expect(commands).toHaveLength(0);
             const posted = yield* ask([layout, extras]);
@@ -595,7 +597,6 @@ describe("MCP endpoints", () => {
                     {
                       id: "choice-2",
                       multiSelect: true,
-                      noneLabel: "No extras",
                       options: [
                         { label: "Sources (Recommended)" },
                         { label: "Photos" },

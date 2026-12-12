@@ -67,10 +67,6 @@ export function resolvePendingUserInputAnswer(
 
   const selectedOptionLabels = normalizeSelectedOptionLabels(draft?.selectedOptionLabels);
   if (question.multiSelect) {
-    // An explicit empty set is one answer. Never submit it alongside a real pick.
-    if (question.noneLabel && selectedOptionLabels.includes(question.noneLabel)) {
-      return selectedOptionLabels.length === 1 ? question.noneLabel : null;
-    }
     return selectedOptionLabels.length > 0 ? selectedOptionLabels : null;
   }
 
@@ -99,13 +95,9 @@ export function togglePendingUserInputOptionSelection(
 ): PendingUserInputDraftAnswer {
   if (question.multiSelect) {
     const selectedOptionLabels = normalizeSelectedOptionLabels(draft?.selectedOptionLabels);
-    const compatible =
-      optionLabel === question.noneLabel
-        ? []
-        : selectedOptionLabels.filter((label) => label !== question.noneLabel);
     const nextSelectedOptionLabels = selectedOptionLabels.includes(optionLabel)
-      ? compatible.filter((label) => label !== optionLabel)
-      : [...compatible, optionLabel];
+      ? selectedOptionLabels.filter((label) => label !== optionLabel)
+      : [...selectedOptionLabels, optionLabel];
 
     return {
       customAnswer: "",

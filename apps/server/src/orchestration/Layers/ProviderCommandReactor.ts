@@ -165,6 +165,7 @@ import { isContinueTrigger, latestTurnStartFor } from "../continueTurns.ts";
 import { pauseActiveThreadGoalForStop } from "../threadGoalLifecycle.ts";
 import { canReplaceThreadTitle } from "../threadTitle.ts";
 import {
+  choiceActivityId,
   formatUserInputReply,
   composeUserInputAnswers,
   questionAnswerMessageId,
@@ -1497,6 +1498,7 @@ const make = Effect.gen(function* () {
   const expireOpenPendingRequests = Effect.fnUntraced(function* (input: {
     readonly threadId: ThreadId;
     readonly activities: ReadonlyArray<{
+      readonly id: EventId;
       readonly kind: string;
       readonly payload?: unknown;
       readonly turnId: TurnId | null;
@@ -1513,6 +1515,8 @@ const make = Effect.gen(function* () {
       })),
       ...collectOpenPendingRequests(input.activities, USER_INPUT_ACTIVITY_KINDS)
         .filter((open) => {
+          // Choice cards belong to the asking agent and outlive provider turns.
+          if (open.activity.id === choiceActivityId(open.requestId)) return false;
           const question = readRequestedUserInput(open.activity.payload);
           return (
             input.includeMessageQuestions ||
@@ -1557,6 +1561,7 @@ const make = Effect.gen(function* () {
   const expireOpenPendingRequestsForInterruptedTurn = Effect.fnUntraced(function* (input: {
     readonly threadId: ThreadId;
     readonly activities: ReadonlyArray<{
+      readonly id: EventId;
       readonly kind: string;
       readonly payload?: unknown;
       readonly turnId: TurnId | null;
@@ -9932,7 +9937,7 @@ const make = Effect.gen(function* () {
         if (reportPutBack) {
           continue;
         }
-        // Read now: startup expires the questions the previous process left.
+        // A choice card lets independent work continue, including after restart.
         const activities = (yield* resolveThread(thread.id))?.activities ?? [];
         turnsCutByRestart.push({
           threadId: thread.id,
@@ -9940,7 +9945,9 @@ const make = Effect.gen(function* () {
           participantId: sessionSlotParticipantId(session),
           waitingOnUser:
             collectOpenPendingRequests(activities, APPROVAL_ACTIVITY_KINDS).length > 0 ||
-            collectOpenPendingRequests(activities, USER_INPUT_ACTIVITY_KINDS).length > 0,
+            collectOpenPendingRequests(activities, USER_INPUT_ACTIVITY_KINDS).some(
+              ({ activity, requestId }) => activity.id !== choiceActivityId(requestId),
+            ),
         });
       }
       // Managed goal loops run inside this server process, so an active managed

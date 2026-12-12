@@ -1,7 +1,7 @@
 import {
   ApprovalRequestId,
   EventId,
-  MessageId,
+  type MessageId,
   UserInputRequestedPayload,
   type OrchestrationThread,
   type OrchestrationThreadActivity,
@@ -22,14 +22,12 @@ import * as Schema from "effect/Schema";
 
 const decodeRequestedInput = Schema.decodeUnknownOption(UserInputRequestedPayload);
 
-const QUESTION_ANSWER_MESSAGE_PREFIX = "question-answer:";
+export {
+  questionAnswerMessageId,
+  isQuestionAnswerMessageId,
+} from "@threadlines/shared/queuedFollowUps";
 
-/** The message an answer goes to the agent as. Stable, so a replay finds it already sent. */
-export const questionAnswerMessageId = (requestId: string) =>
-  MessageId.make(`${QUESTION_ANSWER_MESSAGE_PREFIX}${requestId}`);
-
-export const isQuestionAnswerMessageId = (messageId: string) =>
-  messageId.startsWith(QUESTION_ANSWER_MESSAGE_PREFIX);
+export const choiceActivityId = (requestId: string) => EventId.make(`ask-choice:${requestId}`);
 
 /** Read durable questions so message replies survive a provider process restart. */
 export const readRequestedUserInput = decodeRequestedInput;
@@ -191,8 +189,7 @@ export function formatUserInputReply(
     if (text.length === 0 || text.length !== values.length) {
       return undefined;
     }
-    // Clicked sets contain only distinct toggles. The separate empty-set
-    // choice and free-form answers travel as strings, never alongside picks.
+    // Selections contain distinct option labels. Typed answers arrive as strings.
     if (Array.isArray(answer) && question.options.length > 0) {
       const labels = new Set(question.options.map((option) => option.label));
       if (
@@ -236,7 +233,9 @@ export function messageQuestionClosures(
     ? PENDING_REQUEST_USER_MESSAGE_REASON
     : PENDING_REQUEST_EXPIRED_REASON;
   return collectOpenPendingRequests(input.thread.activities, USER_INPUT_ACTIVITY_KINDS)
-    .filter(({ activity }) => {
+    .filter(({ activity, requestId }) => {
+      // A normal steer can concern other work. Only an explicit reply answers a choice card.
+      if (closedByMessage && activity.id === choiceActivityId(requestId)) return false;
       const question = readRequestedUserInput(activity.payload);
       return (
         Option.isSome(question) &&

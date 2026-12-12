@@ -574,7 +574,6 @@ describe("connect tools: access", () => {
                   question: "Extras?",
                   options: [{ label: "Fries" }, { label: "Soda" }],
                   multiSelect: true,
-                  noneLabel: "No extras",
                 },
               ],
             }),
@@ -607,7 +606,7 @@ describe("connect tools: access", () => {
         expect(
           read.waiting?.find((item) => item.requestId === "q-1")?.questions?.[1],
         ).toMatchObject({
-          noneLabel: "No extras",
+          multiSelect: true,
           options: [{ label: "Fries" }, { label: "Soda" }],
         });
         const answer = (
@@ -626,9 +625,9 @@ describe("connect tools: access", () => {
         expect((yield* answer("q-1", [["Red", "Blue"], "Fries"])).detail).toContain("Pick one");
         expect((yield* answer("q-1", ["Red", ["Fries", "No extras"]])).outcome).toBe("invalid");
         expect(world.dispatched).toHaveLength(0);
-        const empty = yield* makeWorld({ grant: { access: "work" }, threads: [thread] });
+        const custom = yield* makeWorld({ grant: { access: "work" }, threads: [thread] });
         expect(
-          (yield* empty.handlers.thread_answer(CALLER, {
+          (yield* custom.handlers.thread_answer(CALLER, {
             threadId: USER_THREAD,
             waitingId: "q-1",
             answers: ["Red", "No extras"],

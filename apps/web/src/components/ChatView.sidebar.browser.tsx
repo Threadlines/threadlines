@@ -1450,12 +1450,12 @@ describe("ChatView (full app): sidebar", () => {
       await expect.element(liveStatus).toMatchTextContent(/^working/);
       await expect.element(page.getByTestId("inbox-chats-new-chat")).toBeVisible();
 
-      // A question takes the working chat's status slot without stopping its turn.
+      // The row shows both states. Count the chat once under needs you.
       setSidebarThreadWork(LOCAL_ENVIRONMENT_ID, workingChatId, "working", {
         hasPendingUserInput: true,
         hasBlockingUserInput: false,
       });
-      await expect.element(liveStatus).toMatchTextContent(/^input$/);
+      await expect.element(liveStatus).toMatchTextContent(/^working.*input$/);
       await expect
         .element(threadsButton.getByTestId("rail-needs-you-badge"))
         .toMatchTextContent("2");

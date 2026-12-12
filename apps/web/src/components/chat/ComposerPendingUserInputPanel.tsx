@@ -1,5 +1,5 @@
 import { type ApprovalRequestId } from "@threadlines/contracts";
-import { memo, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { type PendingUserInput } from "../../session-logic";
 import {
   derivePendingUserInputProgress,
@@ -124,14 +124,6 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
 }) {
   const progress = derivePendingUserInputProgress(prompt.questions, answers, questionIndex);
   const activeQuestion = progress.activeQuestion;
-  // Give the exclusive empty-set answer its own row and the same keyboard access.
-  const displayedOptions = useMemo(() => {
-    if (!activeQuestion) return [];
-    const { options, multiSelect, noneLabel } = activeQuestion;
-    return multiSelect && noneLabel
-      ? [...options, { label: noneLabel, description: "Clears other selections" }]
-      : options;
-  }, [activeQuestion]);
   // Collapsed lets the user read the conversation above before answering. Scrolling
   // away from the timeline bottom auto-collapses; returning re-expands. A manual
   // toggle wins until the next scroll boundary change. State lives in this card
@@ -174,14 +166,14 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
       }
       const digit = Number.parseInt(event.key, 10);
       if (Number.isNaN(digit) || digit < 1 || digit > 9) return;
-      const option = displayedOptions[digit - 1];
+      const option = activeQuestion.options[digit - 1];
       if (!option) return;
       event.preventDefault();
       handleOptionSelection(activeQuestion.id, option.label);
     };
     document.addEventListener("keydown", handler);
     return () => document.removeEventListener("keydown", handler);
-  }, [activeQuestion, displayedOptions, isResponding, isCollapsed]);
+  }, [activeQuestion, isResponding, isCollapsed]);
 
   if (!activeQuestion) {
     return null;
@@ -250,9 +242,7 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
               <span className="truncate font-semibold tracking-widest uppercase">
                 {activeQuestion.header}
               </span>
-              {activeQuestion.multiSelect ? (
-                <span>{activeQuestion.noneLabel ? "Select any" : "Select one or more"}</span>
-              ) : null}
+              {activeQuestion.multiSelect ? <span>Select one or more</span> : null}
             </div>
           </div>
           <span className="flex size-6 shrink-0 items-center justify-center text-muted-foreground transition-colors group-hover/header:text-foreground">
@@ -299,9 +289,8 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
         </p>
       ) : null}
       <div className="mt-2 space-y-0.5">
-        {displayedOptions.map((option, index) => {
+        {activeQuestion.options.map((option, index) => {
           const isSelected = progress.selectedOptionLabels.includes(option.label);
-          const isNone = activeQuestion.multiSelect && option.label === activeQuestion.noneLabel;
           const shortcutKey = index < 9 ? index + 1 : null;
           return (
             <Button
@@ -312,10 +301,7 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
               disabled={isResponding}
               aria-pressed={isSelected}
               onClick={() => handleOptionSelection(activeQuestion.id, option.label)}
-              className={cn(
-                "group flex h-auto min-h-8 w-full gap-2.5 px-2.5 py-1.5 text-left whitespace-normal sm:h-auto pointer-coarse:min-h-11",
-                isNone && "mt-1.5",
-              )}
+              className="group flex h-auto min-h-8 w-full gap-2.5 px-2.5 py-1.5 text-left whitespace-normal sm:h-auto pointer-coarse:min-h-11"
             >
               {shortcutKey !== null ? (
                 <kbd
@@ -336,7 +322,7 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
                 ) : null}
               </div>
               <ComposerChoiceIndicator
-                multiple={activeQuestion.multiSelect === true && !isNone}
+                multiple={activeQuestion.multiSelect === true}
                 selected={isSelected}
               />
             </Button>

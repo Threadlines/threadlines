@@ -76,9 +76,7 @@ describe("ask_choice", () => {
     const invalid = [
       { ...group, reason: " " },
       { ...group, options: [{ label: "Only" }, { label: "Other" }] },
-      { ...group, none: { label: "No extras", recommended: true } },
-      { ...group, none: { label: "  COSTS  " } },
-      { ...group, mode: "one", none: { label: "Neither" } },
+      { ...group, options: [...group.options, { label: "  COSTS  " }] },
       {
         ...group,
         mode: "one",
@@ -92,16 +90,6 @@ describe("ask_choice", () => {
       );
     }
     expect(typeof choiceQuestions({ groups: [group, group] })).toBe("string");
-    const valid = choiceQuestions({
-      groups: [
-        {
-          ...group,
-          options: [{ label: "Photos" }, { label: "Costs" }],
-          none: { label: "No extras", recommended: true },
-        },
-      ],
-    });
-    expect(valid).toMatchObject([{ noneLabel: "No extras (Recommended)" }]);
   });
 
   it("refuses empty, oversized or unsupported groups before display", () => {
@@ -147,7 +135,9 @@ describe("ask_choice", () => {
       (await post(caller, { groups: [{ ...group, question: "Something else?" }] })).outcome,
     ).toBe("refused");
     activities.push({ ...first.activity, kind: "user-input.resolved" });
-    expect((await post()).outcome).toBe("refused");
+    const closed = await post();
+    expect(closed.outcome).toBe("refused");
+    expect(closed.detail).not.toContain("Check the chat");
     expect(calls).toHaveLength(2);
   });
 

@@ -5376,13 +5376,15 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       // raise it (the user may have lowered it while the message waited), and
       // keeps the thread's own interaction mode, which no task chooses.
       const scheduledQueued = queued.scheduledTaskId !== undefined;
-      const runtimeMode = agentQueued
+      // A card reply carries no choice of access or interaction mode.
+      const useThreadModes = agentQueued || isQuestionAnswerMessageId(queued.messageId);
+      const runtimeMode = useThreadModes
         ? targetThread.runtimeMode
         : scheduledQueued
           ? saferRuntimeMode(queued.runtimeMode, targetThread.runtimeMode)
           : queued.runtimeMode;
       const interactionMode =
-        agentQueued || scheduledQueued ? targetThread.interactionMode : queued.interactionMode;
+        useThreadModes || scheduledQueued ? targetThread.interactionMode : queued.interactionMode;
       // The agent it was queued for, while it is still in the thread;
       // otherwise the thread's current main agent takes it with its own model
       // (never forcing the departed agent's model onto another agent).

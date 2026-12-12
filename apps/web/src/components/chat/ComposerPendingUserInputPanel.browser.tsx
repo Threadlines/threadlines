@@ -223,7 +223,7 @@ describe("ComposerPendingUserInputPanel", () => {
     { theme: "dark", width: 360 },
     { theme: "light", width: 860 },
   ])(
-    "keeps the explicit empty set exclusive on a $theme $width px card",
+    "replaces checked options with a typed answer on a $theme $width px card",
     async ({ theme, width }) => {
       const { innerWidth, innerHeight } = window;
       const root = document.documentElement;
@@ -243,7 +243,6 @@ describe("ComposerPendingUserInputPanel", () => {
           description: label,
         })),
         multiSelect: true,
-        noneLabel: "No extras",
       };
       const prompt = makePendingUserInput();
       const questions = [...prompt.questions, extras];
@@ -293,7 +292,7 @@ describe("ComposerPendingUserInputPanel", () => {
       for (const option of selected()) expect(option.querySelector("svg")).toBeVisible();
       const panel = container.querySelector<HTMLElement>("[data-composer-questions-expanded]")!;
       expect(panel.scrollWidth).toBeLessThanOrEqual(panel.clientWidth);
-      for (const label of ["Extras", "Select any"]) {
+      for (const label of ["Extras", "Select one or more"]) {
         const text = page.getByText(label, { exact: true }).element();
         expect(text.scrollWidth).toBeLessThanOrEqual(text.clientWidth);
       }
@@ -302,13 +301,11 @@ describe("ComposerPendingUserInputPanel", () => {
         element: panel,
         path: `__screenshots__/choice-${theme}-${width}.png`,
       });
-      await button("No extras").click();
-      expect(selected()).toEqual([button("No extras").element()]);
-      expect(button("No extras").element().querySelector("svg circle")).toBeVisible();
-      await button("Sources").click();
-      expect(selected()).toEqual([button("Sources").element()]);
+      expect(container.querySelectorAll("button[aria-pressed]")).toHaveLength(3);
       await userEvent.keyboard("4");
-      expect(selected()).toEqual([button("No extras").element()]);
+      expect(selected()).toEqual([button("Photos").element(), button("Costs").element()]);
+      await page.getByLabelText("Custom answer").fill("No extras");
+      expect(selected()).toEqual([]);
       expect(submit).not.toHaveBeenCalled();
       await button("Submit answers").click();
       expect(submit).toHaveBeenCalledExactlyOnceWith({

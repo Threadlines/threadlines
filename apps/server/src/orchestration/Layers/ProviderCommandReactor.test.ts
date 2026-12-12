@@ -8609,16 +8609,44 @@ describe("ProviderCommandReactor", () => {
     expect(freshThread?.session ?? null).toBeNull();
   });
 
+  function choiceCard(turnId: TurnId, createdAt: string) {
+    return {
+      id: EventId.make("ask-choice:layout"),
+      kind: "user-input.requested",
+      tone: "info" as const,
+      summary: "User input requested",
+      turnId,
+      createdAt,
+      payload: {
+        requestId: "layout",
+        responseMode: "message",
+        isBlocking: false,
+        canLeaveUnanswered: true,
+        questions: [
+          {
+            id: "choice-1",
+            header: "Layout",
+            question: "Which layout?",
+            multiSelect: false,
+            options: ["Portrait", "Landscape"].map((label) => ({ label, description: label })),
+          },
+        ],
+      },
+    };
+  }
+
   // An update or quit while the agent works on what the user asked for: the
   // agent picks it back up on start, unless the setting is off or the turn
   // waited on the user (startup expires that question before the continue).
   it.each([
     { settingOn: true, waitingOnApproval: false, continued: true },
+    { settingOn: true, waitingOnApproval: false, continued: true, choice: true },
+    { settingOn: false, waitingOnApproval: false, continued: false, choice: true },
     { settingOn: false, waitingOnApproval: false, continued: false },
     { settingOn: true, waitingOnApproval: true, continued: false },
   ])(
-    "continues a turn the user asked for that a restart cut off (setting on: $settingOn, waiting: $waitingOnApproval)",
-    async ({ settingOn, waitingOnApproval, continued }) => {
+    "continues a turn the user asked for that a restart cut off (setting on: $settingOn, waiting: $waitingOnApproval, choice: $choice)",
+    async ({ settingOn, waitingOnApproval, continued, choice }) => {
       const now = new Date().toISOString();
       const threadId = ThreadId.make("thread-cut-by-restart");
       const turnId = asTurnId("turn-cut-by-restart");
@@ -8699,6 +8727,15 @@ describe("ProviderCommandReactor", () => {
               },
               createdAt: now,
             });
+            if (choice) {
+              yield* engine.dispatch({
+                type: "thread.activity.append",
+                commandId: CommandId.make("cmd-choice-cut"),
+                threadId,
+                activity: choiceCard(turnId, now),
+                createdAt: now,
+              });
+            }
             if (waitingOnApproval) {
               yield* engine.dispatch({
                 type: "thread.activity.append",
@@ -8745,6 +8782,14 @@ describe("ProviderCommandReactor", () => {
         await harness.drain();
         expect(harness.sendTurn).not.toHaveBeenCalled();
         expect((await readThread())?.session?.status).toBe("interrupted");
+      }
+      if (choice) {
+        await harness.drain();
+        expect(
+          (await readThread())?.activities
+            .filter((a) => a.kind.startsWith("user-input."))
+            .map((a) => a.kind),
+        ).toEqual(["user-input.requested"]);
       }
       expect((await readThread())?.subagents).toMatchObject([
         { agentThreadId: "cut-helper", turnId, status: "interrupted" },
@@ -14090,6 +14135,37 @@ describe("ProviderCommandReactor", () => {
         thread?.activities.filter((activity) => activity.kind === "user-input.resolved"),
       ).toHaveLength(1);
     });
+
+    it.each(["thread.turn.interrupt", "thread.session.stop"] as const)(
+      "keeps an earlier choice card open after %s",
+      async (type) => {
+        const harness = await prepareQuestion();
+        const threadId = ThreadId.make("thread-1");
+        await Effect.runPromise(
+          harness.engine.dispatch({
+            type: "thread.activity.append",
+            commandId: CommandId.make("cmd-post-choice-before-stop"),
+            threadId,
+            activity: choiceCard(asTurnId("previous-turn"), now),
+            createdAt: now,
+          }),
+        );
+        await harness.drain();
+        await Effect.runPromise(
+          harness.engine.dispatch({
+            type,
+            commandId: CommandId.make("cmd-stop-after-choice"),
+            threadId,
+            createdAt: now,
+          }),
+        );
+        await harness.drain();
+        const thread = (await harness.readModel()).threads[0];
+        expect(
+          thread?.activities.filter((a) => a.kind === "user-input.resolved").map((a) => a.payload),
+        ).toEqual([expect.objectContaining({ requestId })]);
+      },
+    );
 
     it("closes open and delayed questions after an explicit Stop", async () => {
       const harness = await prepareQuestion();

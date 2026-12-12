@@ -501,12 +501,14 @@ describe("resolveThreadStatusPill", () => {
     expect(resolveThreadAttention(thread, activity)).toBe("working");
     const status = listStatus(thread);
     expect(status).toMatchObject({
-      label: "Awaiting Input",
+      label: "Working",
+      hasPendingInput: true,
       dotClass: THREAD_STATUS_DOT_CLASSES.amber,
-      pulse: false,
+      pulse: true,
     });
+    expect(threadHasNewsForUser(thread, null)).toBe(true);
     expect(resolveThreadAttention(thread, status)).toBe("needs-you");
-    expect(listStatus({ ...thread, hasBlockingUserInput: true })).toEqual(status);
+    expect(listStatus({ ...thread, hasBlockingUserInput: true })?.label).toBe("Awaiting Input");
     expect(listStatus({ ...thread, hasPendingApprovals: true })?.label).toBe("Pending Approval");
     expect(listStatus({ ...thread, hasPendingUserInput: false })).toMatchObject({
       label: "Working",

@@ -118,7 +118,6 @@ export const OutsideWaitingItem = Schema.Struct({
         question: Schema.String,
         options: Schema.Array(Schema.Struct({ label: Schema.String, description: Schema.String })),
         multiSelect: Schema.Boolean,
-        noneLabel: Schema.optionalKey(Schema.String),
       }),
     ),
   ),
@@ -675,7 +674,7 @@ export const OutsideThreadAnswerTool = drivesThreads(
       }),
       answers: Schema.Array(Schema.Union([Schema.String, Schema.Array(Schema.String)])).annotate({
         description:
-          "Give one answer per question in order. Use a label, your own words or a list of compatible labels. Send noneLabel alone as a string for no picks.",
+          "One per question, in order: an option's label or your own words, or a list of labels where several may be picked.",
       }),
       requestId: RequestIdParameter,
     }),

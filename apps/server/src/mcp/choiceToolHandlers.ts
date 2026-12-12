@@ -1,7 +1,6 @@
 /** Post an ordinary question for the current agent without holding the tool call open. */
 import {
   CommandId,
-  EventId,
   type OrchestrationThread,
   type OrchestrationThreadActivity,
   type ThreadId,
@@ -19,7 +18,7 @@ import * as Effect from "effect/Effect";
 
 import { derivedUuid } from "../orchestration/childRequestIds.ts";
 import type { OrchestrationEngineShape } from "../orchestration/Services/OrchestrationEngine.ts";
-import { choiceRequestRefusal } from "../orchestration/userInput.ts";
+import { choiceActivityId, choiceRequestRefusal } from "../orchestration/userInput.ts";
 import { dispatchOutcome } from "../threads/threadOperations.ts";
 import { latchCallerTurn } from "./callerTurn.ts";
 import { choiceQuestions, type ChoiceParameters, type ChoiceResult } from "./choiceTools.ts";
@@ -83,7 +82,7 @@ export function makeChoiceToolHandler(deps: ChoiceToolDeps) {
         if (open.some((request) => request.requestId === requestId)) return asked;
         return {
           outcome: "refused" as const,
-          detail: "This question already closed. Check the chat for the user's reply.",
+          detail: "This question is closed. Only act on choices the user explicitly sent.",
         };
       }
       const refusal = choiceRequestRefusal(thread, { turnId, participantId });
@@ -112,7 +111,7 @@ export function makeChoiceToolHandler(deps: ChoiceToolDeps) {
           threadId,
           requireActiveQuestionTurn: true,
           activity: {
-            id: EventId.make(`ask-choice:${requestId}`),
+            id: choiceActivityId(requestId),
             kind: "user-input.requested",
             tone: "info",
             summary: "User input requested",

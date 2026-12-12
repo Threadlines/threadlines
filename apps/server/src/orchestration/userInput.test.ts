@@ -29,7 +29,7 @@ describe("formatUserInputReply", () => {
       ...questions[0]!,
       options: ["Photo", "Map"].map((label) => ({ label, description: label })),
     };
-    const extras = { ...layout, multiSelect: true, noneLabel: "No extras" };
+    const extras = { ...layout, multiSelect: true };
     expect(formatUserInputReply([layout], { db: ["Photo", "Map"] })).toBeUndefined();
     expect(formatUserInputReply([extras], { db: ["Photo", "No extras"] })).toBeUndefined();
     expect(formatUserInputReply([extras], { db: ["Photo", "Photo"] })).toBeUndefined();

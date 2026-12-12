@@ -1108,9 +1108,18 @@ describe("InboxThreadRow background wait", () => {
   const rowMetaText = () =>
     document.querySelector(`[data-testid="thread-meta-${THREAD_ID}"]`)?.textContent ?? "";
 
-  it("shows input instead of the working timer for an open non-blocking question", async () => {
+  it("keeps the working timer beside input for an open non-blocking question", async () => {
+    const startedAt = new Date(Date.now() - 87_000).toISOString();
     renderRow(null, [], {
       ...THREAD,
+      latestTurn: {
+        turnId: TurnId.make("turn-1"),
+        state: "running",
+        requestedAt: startedAt,
+        startedAt,
+        completedAt: null,
+        assistantMessageId: null,
+      },
       hasPendingUserInput: true,
       hasBlockingUserInput: false,
       session: {
@@ -1123,8 +1132,8 @@ describe("InboxThreadRow background wait", () => {
     });
     await expect
       .element(page.getByTestId(`thread-meta-${THREAD_ID}`))
-      .toMatchTextContent(/^input$/);
-    await expect.element(page.getByLabelText("Awaiting Input")).toBeVisible();
+      .toMatchTextContent(/^working.*1m.*input$/);
+    await expect.element(page.getByLabelText("Working")).toBeVisible();
   });
 
   it("says working for a message to an agent already up, without the previous turn's clock", async () => {

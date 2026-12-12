@@ -155,6 +155,66 @@ function messageQuestion(requestId: string, participantId?: ThreadParticipantId)
 }
 
 describe("decider rooms", () => {
+  it.each(["steer", "queue"] as const)(
+    "keeps ask_choice open on unrelated %s",
+    async (delivery) => {
+      const turnId = TurnId.make("turn-1");
+      const request = {
+        ...messageQuestion("choice-request"),
+        id: EventId.make("ask-choice:choice-request"),
+        turnId,
+        payload: {
+          requestId: "choice-request",
+          responseMode: "message",
+          isBlocking: false,
+          canLeaveUnanswered: true,
+          questions: [
+            {
+              id: "choice-1",
+              header: "Layout",
+              question: "Which layout?",
+              multiSelect: false,
+              options: [
+                { label: "Portrait", description: "Portrait" },
+                { label: "Landscape", description: "Landscape" },
+              ],
+            },
+          ],
+        },
+      };
+      const events = await decideEvents(
+        {
+          type: "thread.follow-up.submit",
+          commandId: CommandId.make("cmd-next"),
+          threadId,
+          turnId,
+          message: {
+            messageId: MessageId.make("m-next"),
+            role: "user",
+            text: "Keep going on the appendix",
+            attachments: [],
+          },
+          composer: "typed",
+          delivery,
+          participantId: null,
+          createdAt: now,
+        },
+        readModel({
+          session: session({ status: "running", activeTurnId: turnId }),
+          activities: [request],
+        }),
+      );
+      expect(
+        events.filter(
+          (e) =>
+            e.type === "thread.activity-appended" &&
+            "activity" in e.payload &&
+            e.payload.activity.kind === "user-input.resolved",
+        ),
+      ).toEqual([]);
+    },
+  );
+
   it("adds an agent and refuses a second one with the same handle", async () => {
     const add = (id: string, handle: string): OrchestrationCommand => ({
       type: "thread.participant.add",
@@ -486,6 +546,10 @@ describe("decider rooms", () => {
       {
         type: "thread.participant.remove",
         commandId: CommandId.make("cmd-remove-asker"),
+        queue: {
+          messageIds: [MessageId.make("ordinary-user-prompt")],
+          action: { type: "redirect", participantId: null },
+        },
         threadId,
         participantId: astraId,
         createdAt: now,
@@ -527,7 +591,52 @@ describe("decider rooms", () => {
     expect(events.filter((event) => event.type === "thread.follow-up-unqueued")).toMatchObject([
       { payload: { messageId: answerId, reason: "cancelled" } },
     ]);
+    expect(events.filter((event) => event.type === "thread.follow-up-queued")).toMatchObject([
+      { payload: { followUp: { messageId: "ordinary-user-prompt", participantId: null } } },
+    ]);
     expect(events.at(-1)?.type).toBe("thread.participant-removed");
+  });
+
+  it("keeps current access and plan mode when a queued answer starts a turn", async () => {
+    const messageId = questionAnswerMessageId("astra-waiting");
+    const events = await decideEvents(
+      {
+        type: "thread.follow-up.send-queued",
+        commandId: CommandId.make("cmd-answer-mode"),
+        threadId,
+        messageId,
+        createdAt: now,
+      },
+      readModel({
+        runtimeMode: "approval-required",
+        interactionMode: "plan",
+        session: session({ runtimeMode: "approval-required" }),
+        queuedFollowUps: [
+          {
+            messageId,
+            participantId: astraId,
+            text: "Landscape",
+            attachments: [],
+            runtimeMode: "full-access",
+            interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+            createdAt: now,
+          },
+        ],
+      }),
+    );
+    expect(
+      events.filter(
+        (event) =>
+          event.type === "thread.runtime-mode-set" || event.type === "thread.interaction-mode-set",
+      ),
+    ).toEqual([]);
+    expect(events.find((event) => event.type === "thread.turn-start-requested")).toMatchObject({
+      payload: {
+        participantId: astraId,
+        runtimeMode: "approval-required",
+        interactionMode: "plan",
+      },
+    });
   });
 
   it("routes a queued prompt whose recipient left to the current main agent with that agent's model", async () => {

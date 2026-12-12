@@ -2107,7 +2107,6 @@ projectionSnapshotLayer("ProjectionSnapshotQuery", (it) => {
             question: "Which extras?",
             multiSelect: true,
             options: ["Photos", "Costs"].map((label) => ({ label, description: label })),
-            noneLabel: "No extras",
           },
         ],
       };

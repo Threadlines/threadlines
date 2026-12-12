@@ -55,11 +55,11 @@ describe("app_guide", () => {
     const { guide, reads } = readers();
     const result = await Effect.runPromise(guide({ topic: "question-cards" }));
     expect(result.outcome).toBe("ok");
-    expect(result.answer).toContain("request_user_input_async");
+    expect(result.answer).toContain('mode "many"');
     expect(result.answer).toContain("ask_choice");
-    expect(result.answer).toContain("No extras");
-    expect(result.answer).toContain("Select all that apply.");
-    expect(result.answer).toContain("select one or more");
+    expect(result.answer).toContain("custom answer field");
+    expect(result.answer).toContain("Native Codex questions allow one choice");
+    expect(result.answer).toContain("Select one or more");
     expect(reads).toEqual([]);
   });
 

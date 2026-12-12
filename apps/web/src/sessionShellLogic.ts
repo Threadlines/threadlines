@@ -453,18 +453,11 @@ function parseUserInputQuestions(
           };
         })
         .filter((option): option is UserInputQuestion["options"][number] => option !== null);
-      const noneLabel =
-        question.multiSelect === true && typeof question.noneLabel === "string"
-          ? question.noneLabel.trim()
-          : "";
       return {
         id: question.id,
         header: question.header,
         question: question.question,
         options,
-        ...(noneLabel && !options.some((option) => option.label.trim() === noneLabel)
-          ? { noneLabel }
-          : {}),
         multiSelect: question.multiSelect === true,
       };
     })
