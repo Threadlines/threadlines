@@ -939,6 +939,7 @@ describe("applyGitStatusStreamEvent", () => {
     const current: VcsStatusResult = {
       isRepo: false,
       pathMissing: true,
+      storedWorktreeThreadId: "thread-1",
       hasPrimaryRemote: false,
       isDefaultRef: false,
       refName: null,
@@ -955,5 +956,6 @@ describe("applyGitStatusStreamEvent", () => {
       remote: { hasUpstream: false, aheadCount: 0, behindCount: 0, pr: null },
     });
     expect(updated.pathMissing).toBe(true);
+    expect(updated.storedWorktreeThreadId).toBe("thread-1");
   });
 });

@@ -1757,6 +1757,8 @@ const COMPUTER_ONLY_SOURCE_CONTROL_PLACES = new Set<string>([
   "sourceControl.fetchPrune",
   "sourceControl.remoteProtocol",
   "sourceControl.worktreesDirectory",
+  "sourceControl.worktreeStorage",
+  "sourceControl.rebuildDependencies",
   "sourceControl.autoCleanupWorktrees",
   "sourceControl.autoCleanupWorktreesDeleteBranch",
   "sourceControl.providers",
@@ -2467,6 +2469,70 @@ function groupWorktreeCleanupCandidatesByProject(
   return [...groups.values()];
 }
 
+const storageModeLabels = {
+  automatic: "Automatic",
+  "save-space": "Save space",
+  manual: "Manual",
+} as const;
+
+export function WorktreeStorageRow() {
+  const { settings, isConfigReady, updateSettings } = useScopedSourceControlServerSettings();
+  const mode = settings.worktreeStorageMode;
+  return (
+    <SettingsRow
+      place="sourceControl.worktreeStorage"
+      status={
+        mode === "manual"
+          ? "Threadlines keeps worktrees linked to threads."
+          : mode === "automatic"
+            ? "Keeps 14 days of work and the 15 most recent worktrees, or 5 when disk space runs low."
+            : "Keeps 7 days of work and the 5 most recent worktrees, or 2 when disk space runs low."
+      }
+      control={
+        <Select
+          value={mode}
+          onValueChange={(value) => {
+            if (value === "manual" || value === "automatic" || value === "save-space")
+              updateSettings({ worktreeStorageMode: value });
+          }}
+          disabled={!isConfigReady}
+        >
+          <SelectTrigger className="w-full sm:w-36" aria-label="Thread worktrees">
+            <SelectValue>{storageModeLabels[mode]}</SelectValue>
+          </SelectTrigger>
+          <SelectPopup align="end" alignItemWithTrigger={false}>
+            {Object.entries(storageModeLabels).map(([value, label]) => (
+              <SelectItem key={value} value={value}>
+                {label}
+              </SelectItem>
+            ))}
+          </SelectPopup>
+        </Select>
+      }
+    />
+  );
+}
+
+export function RebuildDependenciesRow() {
+  const { settings, isConfigReady, updateSettings } = useScopedSourceControlServerSettings();
+  return (
+    <SettingsRow
+      nested
+      place="sourceControl.rebuildDependencies"
+      control={
+        <Switch
+          checked={settings.worktreeRebuildDependencies}
+          disabled={!isConfigReady || settings.worktreeStorageMode === "manual"}
+          onCheckedChange={(checked) =>
+            updateSettings({ worktreeRebuildDependencies: Boolean(checked) })
+          }
+          aria-label="Rebuild dependencies"
+        />
+      }
+    />
+  );
+}
+
 export function AutoCleanupWorktreesRow() {
   const { settings, environmentId, isConfigReady, updateSettings } =
     useScopedSourceControlServerSettings();
@@ -2996,6 +3062,12 @@ function WorktreeCleanupSection({ description }: { readonly description?: ReactN
   const { isPrimaryBackend, descriptor } = useScopedSourceControlServerSettings();
   const content = (
     <SettingsSection place="worktrees.cleanup" description={description}>
+      {descriptor?.capabilities.worktreeStorage ? (
+        <>
+          <WorktreeStorageRow />
+          <RebuildDependenciesRow />
+        </>
+      ) : null}
       <AutoCleanupWorktreesRow />
       <AutoCleanupWorktreesDeleteBranchRow nested />
     </SettingsSection>

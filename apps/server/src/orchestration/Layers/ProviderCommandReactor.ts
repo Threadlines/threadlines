@@ -1,4 +1,7 @@
 import * as fs from "node:fs";
+import { setupProjectScript } from "@threadlines/shared/projectScripts";
+import { setupHash } from "../../vcs/storedWorktrees.ts";
+import { ProjectSetupScriptRunner } from "../../project/Services/ProjectSetupScriptRunner.ts";
 import { isAnsweringOnTheSide, liveSideTurn, liveSideTurns } from "@threadlines/shared/sideTurns";
 import * as path from "node:path";
 import { resolveThreadWorkingCwd } from "@threadlines/shared/threadCwd";
@@ -694,6 +697,7 @@ const make = Effect.gen(function* () {
   const seedBuilder = yield* ThreadContextSeedBuilder;
   const checkpointStore = yield* CheckpointStore;
   const gitWorkflow = yield* GitWorkflowService;
+  const setupRunner = yield* Effect.serviceOption(ProjectSetupScriptRunner);
   const standbyWorktreePool = yield* Effect.serviceOption(StandbyWorktreePool);
   const vcsStatusBroadcaster = yield* VcsStatusBroadcaster;
   const textGeneration = yield* TextGeneration;
@@ -1583,6 +1587,82 @@ const make = Effect.gen(function* () {
     event.type === "thread.activity-appended" &&
     event.payload.activity.kind === ThreadNativeSessionFellBackActivityKind;
 
+  // Return whether the caller needs to refresh the thread's setup status.
+  const restoreForTurn = (thread: OrchestrationThread) =>
+    Effect.gen(function* () {
+      const target = thread.worktreePath;
+      if (
+        !target ||
+        !gitWorkflow.storedWorktreeOwner ||
+        !gitWorkflow.restoreStoredWorktree ||
+        (yield* gitWorkflow.storedWorktreeOwner(target)) !== thread.id
+      )
+        return false;
+      const project = yield* resolveProject(thread.projectId);
+      if (!project || project.kind !== "workspace") return false;
+      const restored = yield* gitWorkflow.restoreStoredWorktree({
+        threadId: thread.id,
+        cwd: project.workspaceRoot,
+        path: target,
+        branch: thread.branch,
+      });
+      if (!restored) return false;
+      yield* vcsStatusBroadcaster.refreshLocalStatus(target).pipe(Effect.ignore);
+      if (!restored.setupHash) return false;
+
+      // Use the same visible terminal as a fresh checkout. A failed install
+      // must leave the agent available to help fix it.
+      const script = setupProjectScript(project.scripts);
+      const unchanged = script && setupHash(script.command) === restored.setupHash;
+      const launched =
+        unchanged && Option.isSome(setupRunner)
+          ? yield* setupRunner.value
+              .runForThread({
+                threadId: thread.id,
+                projectId: project.id,
+                worktreePath: target,
+                expectedCommand: script.command,
+              })
+              .pipe(Effect.orElseSucceed(() => null))
+          : null;
+      const started = launched?.status === "started";
+      // A tracked setup can already have finished by the time the runner
+      // returns. A second start would hide its result.
+      if (started && "recorded" in launched && launched.recorded) return true;
+      const createdAt = yield* nowIso;
+      yield* orchestrationEngine
+        .dispatch({
+          type: "thread.activity.append",
+          commandId: serverCommandId("restore-setup"),
+          threadId: thread.id,
+          activity: {
+            id: EventId.make(crypto.randomUUID()),
+            kind: started ? "setup-script.started" : "setup-script.skipped",
+            tone: started ? "info" : "warning",
+            summary: started
+              ? "Setup script started"
+              : unchanged
+                ? "Worktree restored. Run setup manually in the terminal."
+                : "Worktree restored. The setup script changed. Review it before running it.",
+            payload: {
+              worktreePath: target,
+              ...(started
+                ? {
+                    scriptId: launched.scriptId,
+                    scriptName: launched.scriptName,
+                    terminalId: launched.terminalId,
+                  }
+                : {}),
+            },
+            turnId: null,
+            createdAt,
+          },
+          createdAt,
+        })
+        .pipe(Effect.ignore);
+      return true;
+    });
+
   /**
    * Makes sure the thread's agent has a live session for what comes next,
    * starting, restarting or handing it over as needed. While a turn waits on
@@ -1991,6 +2071,10 @@ const make = Effect.gen(function* () {
     // broken Claude install. `checkoutPresence` only answers "missing" when it
     // is sure; a stat that fails for any other reason lets the start proceed.
     if (effectiveCwd !== undefined && project?.kind !== "general-chat") {
+      // A goal or session restart can start a provider without a normal turn.
+      if (thread.worktreePath === effectiveCwd && !options?.preloadedThread) {
+        yield* restoreForTurn(thread);
+      }
       const presence = yield* checkoutPresenceFor(effectiveCwd);
       if (presence === "missing") {
         return yield* new CheckoutMissingError({
@@ -4957,9 +5041,20 @@ const make = Effect.gen(function* () {
         return;
       }
       const prepareStartedAtMs = yield* Clock.currentTimeMillis;
-      // Read the fresh thread once here (after handover/remote-hold waits) so
-      // both session prep and staged pre-turn checkpointing see the latest state.
-      const freshThread = yield* resolveThread(event.payload.threadId);
+      // Restore before the agent and its pre-turn checkpoint start in parallel.
+      // Share one thread read unless setup just changed what the agent needs to know.
+      const beforeRestore = yield* resolveThread(event.payload.threadId);
+      const setupChanged =
+        beforeRestore?.worktreePath && gitWorkflow.storedWorktreeOwner
+          ? yield* restoreForTurn(beforeRestore).pipe(
+              Effect.catchCause((cause) => reportFailedStart(cause, true).pipe(Effect.as(null))),
+            )
+          : false;
+      if (setupChanged === null) return;
+      const freshThread = setupChanged
+        ? yield* resolveThread(event.payload.threadId)
+        : beforeRestore;
+      if (beforeRestore?.worktreePath && (yield* stoppedSinceRequested)) return;
       const preTurnRequestKey = `${event.commandId ?? ""}:${event.payload.messageId}:${event.payload.createdAt}`;
 
       const preparedTurn = yield* checkpointHandover.withPreTurnClaim(
@@ -9487,8 +9582,12 @@ const make = Effect.gen(function* () {
     if (snapshot === null) {
       return;
     }
+    const storedOwner = gitWorkflow.storedWorktreeOwner
+      ? yield* gitWorkflow.storedWorktreeOwner(observation.cwd)
+      : null;
     const createdAt = yield* nowIso;
     for (const thread of snapshot.threads) {
+      if (thread.id === storedOwner) continue;
       const threadCwd = thread.effectiveCwd ?? thread.worktreePath;
       if (threadCwd === null || !areFilesystemPathsEqual(threadCwd, observation.cwd)) {
         continue;
@@ -10423,6 +10522,12 @@ const make = Effect.gen(function* () {
       ) {
         return;
       }
+      if (
+        thread.worktreePath &&
+        gitWorkflow.storedWorktreeOwner &&
+        (yield* gitWorkflow.storedWorktreeOwner(thread.worktreePath)) === thread.id
+      )
+        return;
       const session = thread.session;
       if (
         session !== null &&
@@ -10552,6 +10657,12 @@ const make = Effect.gen(function* () {
         return;
       }
       // A turn running or on its way: the message will wait or steer anyway.
+      if (
+        thread.worktreePath &&
+        gitWorkflow.storedWorktreeOwner &&
+        (yield* gitWorkflow.storedWorktreeOwner(thread.worktreePath)) === thread.id
+      )
+        return;
       const session = thread.session;
       if (
         session !== null &&

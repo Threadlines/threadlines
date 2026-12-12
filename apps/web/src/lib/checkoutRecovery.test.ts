@@ -14,6 +14,21 @@ const emptyDirStatus = { isRepo: false } as const;
 const healthyStatus = { isRepo: true } as const;
 
 describe("selectCheckoutRecovery", () => {
+  it("reserves automatic restore for the owning thread and hides conflicting actions", () => {
+    const input = {
+      cwd: "/repo/wt",
+      projectCwd: "/repo",
+      branch: "topic",
+      branchExists: true,
+      status: { isRepo: false, pathMissing: true, storedWorktreeThreadId: "mine" },
+    };
+    expect(selectCheckoutRecovery({ ...input, threadId: "mine" })).toMatchObject({
+      restoresOnSend: true,
+      canRecreateWorktree: false,
+      canRestoreSnapshot: false,
+    });
+    expect(selectCheckoutRecovery({ ...input, threadId: "other" })?.restoresOnSend).toBeUndefined();
+  });
   it("offers both ways out when the worktree is gone and its branch still exists", () => {
     expect(
       selectCheckoutRecovery({

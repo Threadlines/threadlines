@@ -4807,6 +4807,36 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
     }).pipe(Effect.provide(NodeHttpServer.layerTest)),
   );
 
+  it.effect("reads only messages from an archived thread and refuses a stale archive result", () =>
+    Effect.gen(function* () {
+      const thread = makeDefaultOrchestrationReadModel().threads[0]!;
+      const archivedAt = "2026-01-01T00:00:00.000Z";
+      yield* buildAppUnderTest({
+        layers: {
+          projectionSnapshotQuery: {
+            getThreadDetailById: (id, options) =>
+              Effect.succeed(
+                Option.some({
+                  ...thread,
+                  archivedAt: id === thread.id && options?.includeArchived ? archivedAt : null,
+                }),
+              ),
+          },
+        },
+      });
+      const url = yield* getWsServerUrl("/ws");
+      const read = (threadId: ThreadId) =>
+        Effect.scoped(
+          withWsRpcClient(url, (client) =>
+            client[ORCHESTRATION_WS_METHODS.readArchivedThread]({ threadId }),
+          ),
+        );
+      assert.deepStrictEqual(yield* read(thread.id), { messages: thread.messages });
+      const stale = yield* read(ThreadId.make("already-active")).pipe(Effect.result);
+      assert.equal(stale._tag, "Failure");
+    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  );
+
   it.effect("sends repeated payload values once, only to clients that restore them", () =>
     Effect.gen(function* () {
       const screenshot = "iVBORw0KGgo".padEnd(4096, "A");

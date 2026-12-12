@@ -464,6 +464,7 @@ export function createMockEnvironmentApi(input: {
           Promise.reject(
             new Error("Not implemented in browser test."),
           )) as EnvironmentApi["orchestration"]["getRevertPlan"]),
+      readArchivedThread: async () => ({ messages: [] }),
       searchThreads: (async () => ({
         matches: [],
         truncated: false,

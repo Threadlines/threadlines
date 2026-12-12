@@ -101,6 +101,9 @@ export const AutoArchiveInactiveThreadsDays = Schema.Union([
 export type AutoArchiveInactiveThreadsDays = typeof AutoArchiveInactiveThreadsDays.Type;
 export const DEFAULT_AUTO_ARCHIVE_INACTIVE_THREADS_DAYS: AutoArchiveInactiveThreadsDays = 0;
 
+export const WorktreeStorageMode = Schema.Literals(["manual", "automatic", "save-space"]);
+export type WorktreeStorageMode = typeof WorktreeStorageMode.Type;
+
 export const AUTO_CLEANUP_UNUSED_WORKTREES_DAY_OPTIONS = [0, 1, 3, 7, 14, 30] as const;
 export const AutoCleanupUnusedWorktreesDays = Schema.Union([
   Schema.Literal(0),
@@ -1193,6 +1196,13 @@ export const ServerSettings = Schema.Struct({
   ),
   /** Optional custom directory where new managed worktrees are created. Empty uses `~/.threadlines/worktrees`. */
   worktreesDirectory: TrimmedString.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
+  // Older installations have no stored choice. Only first launch seeds automatic.
+  worktreeStorageMode: WorktreeStorageMode.pipe(
+    Schema.withDecodingDefault(Effect.succeed("manual" as const)),
+  ),
+  worktreeRebuildDependencies: Schema.Boolean.pipe(
+    Schema.withDecodingDefault(Effect.succeed(false)),
+  ),
   /** Automatically remove safe unused Threadlines worktrees after this many inactive days. `0` disables automatic cleanup. */
   autoCleanupUnusedWorktreesDays: AutoCleanupUnusedWorktreesDays.pipe(
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_AUTO_CLEANUP_UNUSED_WORKTREES_DAYS)),
@@ -1624,6 +1634,8 @@ export const ServerSettingsPatch = Schema.Struct({
   sourceControlAutoNameWorktreeBranches: Schema.optionalKey(Schema.Boolean),
   worktreeSubmodules: Schema.optionalKey(WorktreeSubmodulesMode),
   worktreesDirectory: Schema.optionalKey(TrimmedString),
+  worktreeStorageMode: Schema.optionalKey(WorktreeStorageMode),
+  worktreeRebuildDependencies: Schema.optionalKey(Schema.Boolean),
   autoCleanupUnusedWorktreesDays: Schema.optionalKey(AutoCleanupUnusedWorktreesDays),
   autoCleanupUnusedWorktreesDeleteBranch: Schema.optionalKey(Schema.Boolean),
   sourceControlReviewModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),

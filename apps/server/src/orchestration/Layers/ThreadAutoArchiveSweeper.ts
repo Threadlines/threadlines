@@ -16,7 +16,10 @@ import * as Schedule from "effect/Schedule";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
-import { ScheduledTaskRepository } from "../../scheduled/ScheduledTaskRepository.ts";
+import {
+  ScheduledTaskRepository,
+  protectedScheduleThreads,
+} from "../../scheduled/ScheduledTaskRepository.ts";
 import { ScheduledTasks } from "../../scheduled/ScheduledTasks.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
 import { OrchestrationEngineService } from "../Services/OrchestrationEngine.ts";
@@ -51,11 +54,7 @@ const makeThreadAutoArchiveSweeper = (options?: ThreadAutoArchiveSweeperLiveOpti
     const readScheduleWaitingThreadIds: Effect.Effect<ReadonlySet<ThreadId> | null> = Option.isSome(
       scheduledTaskRepository,
     )
-      ? scheduledTaskRepository.value.listWaitingRequests.pipe(
-          Effect.map(
-            (requests): ReadonlySet<ThreadId> =>
-              new Set(requests.map((request) => request.threadId)),
-          ),
+      ? protectedScheduleThreads(scheduledTaskRepository.value).pipe(
           Effect.catchCause((cause) =>
             Effect.logWarning("thread.auto-archive.schedule-requests-read-failed", {
               cause,

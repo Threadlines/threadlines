@@ -22,6 +22,7 @@
 export interface CheckoutStatusLike {
   readonly isRepo: boolean;
   readonly pathMissing?: boolean | undefined;
+  readonly storedWorktreeThreadId?: string | undefined;
 }
 
 export interface CheckoutRecoverySnapshotSummary {
@@ -33,6 +34,7 @@ export interface CheckoutRecoverySnapshotSummary {
 }
 
 export interface CheckoutRecoveryState {
+  readonly restoresOnSend?: boolean;
   /** Absolute path of the folder that is gone. */
   readonly cwd: string;
   /** Folder name, for compact display where the full path won't fit. */
@@ -79,6 +81,7 @@ function samePath(left: string | null | undefined, right: string | null | undefi
  * user their folder was deleted.
  */
 export function selectCheckoutRecovery(input: {
+  readonly threadId?: string | null;
   readonly cwd: string | null | undefined;
   readonly projectCwd: string | null | undefined;
   readonly branch: string | null | undefined;
@@ -108,15 +111,19 @@ export function selectCheckoutRecovery(input: {
   // to and nothing to recreate the worktree from; the problem is stated plainly
   // and both actions stay off.
   const hasSeparateProjectRoot = projectCwd !== null && !samePath(projectCwd, cwd);
-  const matchingSnapshot = hasSeparateProjectRoot ? (input.matchingSnapshot ?? null) : null;
+  const restoresOnSend = !!input.threadId && input.status.storedWorktreeThreadId === input.threadId;
+  const matchingSnapshot =
+    hasSeparateProjectRoot && !restoresOnSend ? (input.matchingSnapshot ?? null) : null;
 
   return {
     cwd,
     label: checkoutFolderLabel(cwd),
     projectCwd,
     branch,
+    ...(restoresOnSend ? { restoresOnSend: true } : {}),
     canSwitchToProjectRoot: hasSeparateProjectRoot,
     canRecreateWorktree:
+      !restoresOnSend &&
       hasSeparateProjectRoot &&
       branch !== null &&
       input.branchExists === true &&

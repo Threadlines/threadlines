@@ -60,6 +60,7 @@ export const ORCHESTRATION_WS_METHODS = {
   readChatMedia: "orchestration.readChatMedia",
   getRevertPlan: "orchestration.getRevertPlan",
   searchThreads: "orchestration.searchThreads",
+  readArchivedThread: "orchestration.readArchivedThread",
   getTurnActivities: "orchestration.getTurnActivities",
   replayEvents: "orchestration.replayEvents",
   getArchivedShellSnapshot: "orchestration.getArchivedShellSnapshot",
@@ -8724,6 +8725,8 @@ export const ORCHESTRATION_THREAD_SEARCH_MAX_PROJECTS = 200;
 export const ORCHESTRATION_THREAD_SEARCH_MAX_LIMIT = 100;
 
 export const OrchestrationThreadSearchInput = Schema.Struct({
+  /** The palette also requests archived results, with a separate limit. */
+  includeArchived: Schema.optionalKey(Schema.Boolean),
   query: TrimmedNonEmptyString.check(
     Schema.isMaxLength(ORCHESTRATION_THREAD_SEARCH_MAX_QUERY_CHARS),
   ),
@@ -8747,7 +8750,26 @@ export const OrchestrationThreadSearchMatch = Schema.Struct({
 });
 export type OrchestrationThreadSearchMatch = typeof OrchestrationThreadSearchMatch.Type;
 
+export const ArchivedThreadSearchMatch = Schema.Struct({
+  threadId: ThreadId,
+  projectId: ProjectId,
+  title: Schema.String,
+  branch: Schema.NullOr(Schema.String),
+  archivedAt: Schema.String,
+  message: Schema.optionalKey(OrchestrationThreadSearchMatch),
+});
+export type ArchivedThreadSearchMatch = typeof ArchivedThreadSearchMatch.Type;
+
+export const OrchestrationReadArchivedThreadInput = Schema.Struct({ threadId: ThreadId });
+export type OrchestrationReadArchivedThreadInput = typeof OrchestrationReadArchivedThreadInput.Type;
+export const OrchestrationReadArchivedThreadResult = Schema.Struct({
+  messages: Schema.Array(OrchestrationMessage),
+});
+export type OrchestrationReadArchivedThreadResult =
+  typeof OrchestrationReadArchivedThreadResult.Type;
+
 export const OrchestrationThreadSearchResult = Schema.Struct({
+  archivedThreads: Schema.optionalKey(Schema.Array(ArchivedThreadSearchMatch)),
   matches: Schema.Array(OrchestrationThreadSearchMatch),
   truncated: Schema.Boolean,
 });
@@ -8892,6 +8914,10 @@ export const OrchestrationRpcSchemas = {
   getRevertPlan: {
     input: OrchestrationGetRevertPlanInput,
     output: OrchestrationGetRevertPlanResult,
+  },
+  readArchivedThread: {
+    input: OrchestrationReadArchivedThreadInput,
+    output: OrchestrationReadArchivedThreadResult,
   },
   searchThreads: {
     input: OrchestrationThreadSearchInput,

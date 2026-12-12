@@ -15,6 +15,7 @@ import {
   type VcsWorktreeStatus,
 } from "@threadlines/contracts";
 import { normalizeFilesystemPathForComparison } from "@threadlines/shared/path";
+import { setupProjectScript } from "@threadlines/shared/projectScripts";
 import { listProcessTreesAsync } from "@threadlines/shared/processTree";
 import {
   evaluateWorktreeAutoCleanupCandidate,
@@ -37,6 +38,16 @@ import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSna
 import { SystemWake } from "../power/Services/SystemWake.ts";
 import { readProcessCwdsStrict, type StrictProcessCwdsResult } from "../preview/processCwd.ts";
 import { ProviderService } from "../provider/Services/ProviderService.ts";
+import {
+  ScheduledTaskRepository,
+  protectedScheduleThreads,
+} from "../scheduled/ScheduledTaskRepository.ts";
+import {
+  selectStorageOwners,
+  storageLimits,
+  type WorktreeStoragePolicy,
+} from "./worktreeStoragePolicy.ts";
+import type { StoredWorktreeOwner } from "./storedWorktrees.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import { TerminalManager } from "../terminal/Services/Manager.ts";
 import { StandbyWorktreePool } from "./StandbyWorktreePool.ts";
@@ -73,12 +84,14 @@ export interface WorktreeAutoCleanupSweeperLiveOptions {
 }
 
 interface BlockingOwnershipSnapshot {
+  readonly storageOwners: ReadonlyMap<string, StoredWorktreeOwner & { projectRoot: string }>;
   readonly workspaceProjects: ReadonlyArray<OrchestrationProjectShell>;
   readonly ownerRealPaths: ReadonlyArray<string>;
   readonly excludeStandbyRealPaths: ReadonlySet<string>;
 }
 
 interface ResolvedCandidate {
+  readonly storeForThread?: StoredWorktreeOwner;
   readonly project: OrchestrationProjectShell;
   readonly worktree: VcsWorktreeStatus;
   readonly worktreeRealPath: string;
@@ -154,7 +167,7 @@ function classifySkipReasonFromError(error: GitCommandError): string | null {
   if (/submodules/iu.test(detail)) {
     return "Contains initialized submodules; remove manually if no longer needed.";
   }
-  if (/Worktree is still in use/iu.test(detail)) {
+  if (/Worktree is still in use|identity could not be verified/iu.test(detail)) {
     return detail;
   }
   if (
@@ -186,6 +199,8 @@ const makeWorktreeAutoCleanupSweeper = (options?: WorktreeAutoCleanupSweeperLive
     const linkMoveRepository = yield* Effect.serviceOption(LinkMoveRepository);
     const providerService = yield* Effect.serviceOption(ProviderService);
     const vcsStatusBroadcaster = yield* Effect.serviceOption(VcsStatusBroadcaster);
+    const schedules = yield* Effect.serviceOption(ScheduledTaskRepository);
+    let storageCursor = 0;
     const systemWake = yield* Effect.serviceOption(SystemWake);
 
     const readCwds = options?.readProcessCwds ?? readProcessCwdsStrict;
@@ -206,6 +221,7 @@ const makeWorktreeAutoCleanupSweeper = (options?: WorktreeAutoCleanupSweeperLive
     const readBlockingOwnership = (
       operation: string,
       excludePaths?: ReadonlyArray<string>,
+      storage?: WorktreeStoragePolicy,
     ): Effect.Effect<BlockingOwnershipSnapshot, GitCommandError> =>
       Effect.gen(function* () {
         const [liveSnapshot, archivedSnapshot] = yield* Effect.all(
@@ -337,7 +353,24 @@ const makeWorktreeAutoCleanupSweeper = (options?: WorktreeAutoCleanupSweeperLive
             rawOwnerPaths.add(project.workspaceRoot);
           }
         }
-        for (const thread of [...liveSnapshot.threads, ...archivedSnapshot.threads]) {
+        const threads = [...liveSnapshot.threads, ...archivedSnapshot.threads];
+        const storageOwners =
+          storage && Option.isSome(schedules) && gitWorkflow.restoreStoredWorktree
+            ? yield* selectStorageOwners({
+                threads,
+                projects: liveSnapshot.projects,
+                policy: storage,
+                now: yield* Clock.currentTimeMillis,
+                scheduled: yield* protectedScheduleThreads(schedules.value).pipe(
+                  Effect.mapError((cause) => makeCleanupError(operation, ".", String(cause))),
+                ),
+              })
+            : new Map<string, StoredWorktreeOwner & { projectRoot: string }>();
+        for (const thread of threads) {
+          // Only the single eligible owner may release its path. Aliases,
+          // terminals, sessions and other threads still block this checkout.
+          if (thread.worktreePath && storageOwners.get(thread.worktreePath)?.threadId === thread.id)
+            continue;
           if (thread.worktreePath) {
             rawOwnerPaths.add(thread.worktreePath);
           }
@@ -419,6 +452,7 @@ const makeWorktreeAutoCleanupSweeper = (options?: WorktreeAutoCleanupSweeperLive
         );
 
         return {
+          storageOwners,
           workspaceProjects,
           ownerRealPaths,
           excludeStandbyRealPaths,
@@ -427,13 +461,27 @@ const makeWorktreeAutoCleanupSweeper = (options?: WorktreeAutoCleanupSweeperLive
 
     const scanCandidates = (input: {
       readonly operation: string;
+      readonly storage?: WorktreeStoragePolicy;
       readonly olderThanDays: number;
       readonly deleteBranch: boolean;
       readonly excludePaths?: ReadonlyArray<string>;
       readonly onlyPaths?: ReadonlySet<string> | null;
     }) =>
       Effect.gen(function* () {
-        const ownership = yield* readBlockingOwnership(input.operation, input.excludePaths);
+        const ownership = yield* readBlockingOwnership(
+          input.operation,
+          input.excludePaths,
+          input.storage,
+        );
+        // Bound expensive git status calls. Rotate past protected and dirty
+        // folders so they cannot starve later candidates.
+        const paths = [...ownership.storageOwners.keys()];
+        const start = storageCursor % Math.max(1, paths.length);
+        const batch = new Set([...paths.slice(start), ...paths.slice(0, start)].slice(0, 12));
+        if (input.storage) storageCursor = start + batch.size;
+        const batchRoots = new Set(
+          [...batch].map((target) => ownership.storageOwners.get(target)?.projectRoot),
+        );
         const nowMs = yield* Clock.currentTimeMillis;
 
         const seenProjectRoots = new Set<string>();
@@ -444,6 +492,7 @@ const makeWorktreeAutoCleanupSweeper = (options?: WorktreeAutoCleanupSweeperLive
         const resolvedCandidates: ResolvedCandidate[] = [];
 
         for (const project of ownership.workspaceProjects) {
+          if (input.storage && !batchRoots.has(project.workspaceRoot)) continue;
           const projectRealRoot = yield* Effect.promise(() => safeRealPath(project.workspaceRoot));
           const projectRootKey = normalizeFilesystemPathForComparison(projectRealRoot);
           if (seenProjectRoots.has(projectRootKey)) {
@@ -453,6 +502,7 @@ const makeWorktreeAutoCleanupSweeper = (options?: WorktreeAutoCleanupSweeperLive
 
           const listed = yield* gitWorkflow
             .listWorktreeStatuses({
+              ...(input.storage ? { includePaths: batch } : {}),
               cwd: project.workspaceRoot,
               ...(ownership.excludeStandbyRealPaths.size > 0
                 ? { excludeRealPaths: ownership.excludeStandbyRealPaths }
@@ -486,6 +536,16 @@ const makeWorktreeAutoCleanupSweeper = (options?: WorktreeAutoCleanupSweeperLive
             if (worktree.isRoot) {
               continue;
             }
+            const storeForThread = ownership.storageOwners.get(worktree.path);
+            if (
+              input.storage &&
+              (!storeForThread ||
+                !batch.has(worktree.path) ||
+                storeForThread.projectRoot !== project.workspaceRoot ||
+                worktree.refName !== storeForThread.branch ||
+                !worktree.createdAt)
+            )
+              continue;
             const worktreeRealPath = yield* Effect.promise(() => safeRealPath(worktree.path));
             const worktreeKey = normalizeFilesystemPathForComparison(worktreeRealPath);
             if (seenWorktreeKeys.has(worktreeKey)) {
@@ -502,6 +562,17 @@ const makeWorktreeAutoCleanupSweeper = (options?: WorktreeAutoCleanupSweeperLive
               continue;
             }
 
+            if (storeForThread && storeForThread.setupHash) {
+              const script = setupProjectScript(project.scripts);
+              if (
+                !script ||
+                !projectionSnapshotQuery.hasStartedWorktreeSetup ||
+                !(yield* projectionSnapshotQuery
+                  .hasStartedWorktreeSetup(storeForThread.threadId, worktree.path, script.id)
+                  .pipe(Effect.orElseSucceed(() => false)))
+              )
+                continue;
+            }
             // Fast pre-check before running expensive ignored-file checks.
             const preliminary = evaluateWorktreeAutoCleanupCandidate({
               worktree,
@@ -531,6 +602,9 @@ const makeWorktreeAutoCleanupSweeper = (options?: WorktreeAutoCleanupSweeperLive
                   ? gitWorkflow.isWorktreeCleanIncludingIgnored({
                       cwd: project.workspaceRoot,
                       path: worktree.path,
+                      ...(storeForThread
+                        ? { rebuildDependencies: storeForThread.rebuildDependencies }
+                        : {}),
                     })
                   : Effect.succeed(false),
                 Effect.promise(() => readWorktreeActivityTimestampsMs(worktree.path)),
@@ -557,6 +631,7 @@ const makeWorktreeAutoCleanupSweeper = (options?: WorktreeAutoCleanupSweeperLive
             }
 
             resolvedCandidates.push({
+              ...(storeForThread ? { storeForThread } : {}),
               project,
               worktree,
               worktreeRealPath,
@@ -635,6 +710,7 @@ const makeWorktreeAutoCleanupSweeper = (options?: WorktreeAutoCleanupSweeperLive
 
     const executeCleanup = (input: {
       readonly operation: string;
+      readonly storage?: WorktreeStoragePolicy;
       readonly olderThanDays: number;
       readonly deleteBranch: boolean;
       readonly paths?: ReadonlyArray<string>;
@@ -670,6 +746,7 @@ const makeWorktreeAutoCleanupSweeper = (options?: WorktreeAutoCleanupSweeperLive
 
         const scan = yield* scanCandidates({
           operation: input.operation,
+          ...(input.storage ? { storage: input.storage } : {}),
           olderThanDays: input.olderThanDays,
           deleteBranch: input.deleteBranch,
           ...(input.excludePaths !== undefined ? { excludePaths: input.excludePaths } : {}),
@@ -684,6 +761,7 @@ const makeWorktreeAutoCleanupSweeper = (options?: WorktreeAutoCleanupSweeperLive
         const mutatedProjectRoots = new Set<string>();
 
         for (const entry of scan.resolvedCandidates) {
+          if (input.storage && removedCount >= 3) break;
           if (input.respectSystemWake && Option.isSome(systemWake)) {
             const awake = yield* systemWake.value.fullyAwake;
             if (!awake) {
@@ -703,7 +781,29 @@ const makeWorktreeAutoCleanupSweeper = (options?: WorktreeAutoCleanupSweeperLive
               const latestOwnership = yield* readBlockingOwnership(
                 `${input.operation}.beforeRemove`,
                 input.excludePaths,
+                input.storage,
               );
+              if (entry.storeForThread) {
+                const owner = latestOwnership.storageOwners.get(entry.candidate.path);
+                const settings = yield* serverSettings.getSettings.pipe(
+                  Effect.mapError((e) => makeCleanupError(input.operation, ".", String(e))),
+                );
+                if (
+                  !owner ||
+                  owner.projectRoot !== entry.project.workspaceRoot ||
+                  owner.threadId !== entry.storeForThread.threadId ||
+                  owner.branch !== entry.storeForThread.branch ||
+                  owner.setupHash !== entry.storeForThread.setupHash ||
+                  settings.worktreeStorageMode !== input.storage?.mode ||
+                  settings.worktreeRebuildDependencies !== input.storage?.rebuildDependencies
+                ) {
+                  return yield* makeCleanupError(
+                    input.operation,
+                    entry.candidate.path,
+                    "Worktree changed during verification.",
+                  );
+                }
+              }
               const latestRealPath = yield* Effect.promise(() =>
                 safeRealPath(entry.candidate.path),
               );
@@ -758,6 +858,7 @@ const makeWorktreeAutoCleanupSweeper = (options?: WorktreeAutoCleanupSweeperLive
               saveSnapshot: true,
               requireCleanIncludingIgnored: true,
               beforeRemove,
+              ...(entry.storeForThread ? { storeForThread: entry.storeForThread } : {}),
               ...(deleteBranchName !== undefined ? { deleteBranchName } : {}),
             })
             .pipe(Effect.result);
@@ -765,6 +866,7 @@ const makeWorktreeAutoCleanupSweeper = (options?: WorktreeAutoCleanupSweeperLive
           if (removalResult._tag === "Success") {
             removedCount += 1;
             mutatedProjectRoots.add(entry.project.workspaceRoot);
+            if (entry.storeForThread) mutatedProjectRoots.add(entry.candidate.path);
             if (deleteBranchName !== undefined) {
               const stillExists = yield* gitWorkflow
                 .branchExists({
@@ -876,7 +978,37 @@ const makeWorktreeAutoCleanupSweeper = (options?: WorktreeAutoCleanupSweeperLive
             ),
           ),
         );
+        if (
+          gitWorkflow.releaseUnusedStoredWorktrees &&
+          projectionSnapshotQuery.isThreadWorkspacePathInUse
+        ) {
+          yield* gitWorkflow.releaseUnusedStoredWorktrees((target) =>
+            projectionSnapshotQuery
+              .isThreadWorkspacePathInUse(target)
+              .pipe(Effect.orElseSucceed(() => true)),
+          );
+        }
+        const stored =
+          settings && settings.worktreeStorageMode !== "manual"
+            ? yield* executeCleanup({
+                operation: "WorktreeAutoCleanupSweeper.store",
+                storage: {
+                  mode: settings.worktreeStorageMode,
+                  rebuildDependencies: settings.worktreeRebuildDependencies,
+                },
+                olderThanDays: storageLimits(settings.worktreeStorageMode, Infinity).days,
+                deleteBranch: false,
+                respectSystemWake: true,
+              }).pipe(
+                Effect.catchCause((cause) =>
+                  Effect.logWarning("vcs.worktree-storage.sweep-failed", { cause }).pipe(
+                    Effect.as(null),
+                  ),
+                ),
+              )
+            : null;
         if (settings === null || settings.autoCleanupUnusedWorktreesDays === 0) {
+          if (stored) return stored;
           return {
             removedCount: 0,
             deletedBranchCount: 0,
@@ -890,6 +1022,16 @@ const makeWorktreeAutoCleanupSweeper = (options?: WorktreeAutoCleanupSweeperLive
           deleteBranch: settings.autoCleanupUnusedWorktreesDeleteBranch,
           respectSystemWake: true,
         }).pipe(
+          Effect.map((unused) =>
+            stored
+              ? {
+                  removedCount: unused.removedCount + stored.removedCount,
+                  deletedBranchCount: unused.deletedBranchCount,
+                  skipped: [...unused.skipped, ...stored.skipped],
+                  failed: [...unused.failed, ...stored.failed],
+                }
+              : unused,
+          ),
           Effect.catchCause((cause) =>
             Effect.logWarning("vcs.worktree-auto-cleanup.sweep-failed", { cause }).pipe(
               Effect.as({

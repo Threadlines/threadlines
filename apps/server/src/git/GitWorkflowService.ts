@@ -207,9 +207,13 @@ export interface GitWorkflowServiceShape {
     readonly cwd: string;
     readonly branch: string;
   }) => Effect.Effect<void>;
+  readonly releaseUnusedStoredWorktrees?: GitVcsDriverShape["releaseUnusedStoredWorktrees"];
+  readonly storedWorktreeOwner?: GitVcsDriverShape["storedWorktreeOwner"];
+  readonly restoreStoredWorktree?: GitVcsDriverShape["restoreStoredWorktree"];
   readonly removeWorktree: (input: GitRemoveWorktreeInput) => Effect.Effect<void, GitCommandError>;
   /** See GitVcsDriverShape.isWorktreeCleanIncludingIgnored. Fails closed (`false`). */
   readonly isWorktreeCleanIncludingIgnored?: (input: {
+    readonly rebuildDependencies?: boolean;
     readonly cwd: string;
     readonly path: string;
   }) => Effect.Effect<boolean>;
@@ -499,6 +503,15 @@ export const make = Effect.fn("makeGitWorkflowService")(function* () {
     (input: Input) =>
       ensureGit(operation, input.cwd).pipe(Effect.andThen(run(input)));
 
+  const nonRepository = <A extends VcsStatusLocalResult>(
+    cwd: string,
+    build: (missing: boolean) => A,
+  ) =>
+    Effect.gen(function* () {
+      const missing = yield* isPathMissing(cwd);
+      const owner = missing && git.storedWorktreeOwner ? yield* git.storedWorktreeOwner(cwd) : null;
+      return { ...build(missing), ...(owner ? { storedWorktreeThreadId: owner } : {}) };
+    });
   return GitWorkflowService.of({
     status: (input) =>
       detectGitRepositoryForStatus("GitWorkflowService.status", input.cwd).pipe(
@@ -507,7 +520,7 @@ export const make = Effect.fn("makeGitWorkflowService")(function* () {
             ? gitManager
                 .status(input)
                 .pipe(Effect.map((status) => withRepositoryContext(status, input.cwd, handle)))
-            : isPathMissing(input.cwd).pipe(Effect.map(nonRepositoryStatus)),
+            : nonRepository(input.cwd, nonRepositoryStatus),
         ),
       ),
     localStatus: (input) =>
@@ -517,7 +530,7 @@ export const make = Effect.fn("makeGitWorkflowService")(function* () {
             ? gitManager
                 .localStatus(input)
                 .pipe(Effect.map((status) => withRepositoryContext(status, input.cwd, handle)))
-            : isPathMissing(input.cwd).pipe(Effect.map(nonRepositoryLocalStatus)),
+            : nonRepository(input.cwd, nonRepositoryLocalStatus),
         ),
       ),
     remoteStatus: (input, options) =>
@@ -670,9 +683,29 @@ export const make = Effect.fn("makeGitWorkflowService")(function* () {
         ),
         Effect.ignore,
       ),
+    releaseUnusedStoredWorktrees: git.releaseUnusedStoredWorktrees,
+    storedWorktreeOwner: git.storedWorktreeOwner,
+    restoreStoredWorktree: (input) =>
+      ensureGitCommand("GitWorkflowService.restoreStoredWorktree", input.cwd).pipe(
+        Effect.flatMap((driver) =>
+          driver === git && driver.restoreStoredWorktree
+            ? driver.restoreStoredWorktree(input)
+            : Effect.succeed(null),
+        ),
+      ),
     removeWorktree: (input) =>
       ensureGitCommand("GitWorkflowService.removeWorktree", input.cwd).pipe(
-        Effect.flatMap((driver) => driver.removeWorktree(input)),
+        Effect.flatMap((driver) =>
+          input.storeForThread && (driver !== git || !driver.restoreStoredWorktree)
+            ? Effect.fail(
+                unsupportedGitCommand(
+                  "GitWorkflowService.removeWorktree",
+                  input.cwd,
+                  "Only Git worktrees support automatic restore.",
+                ),
+              )
+            : driver.removeWorktree(input),
+        ),
       ),
     isWorktreeCleanIncludingIgnored: (input) =>
       detectGitRepositoryForCommand(

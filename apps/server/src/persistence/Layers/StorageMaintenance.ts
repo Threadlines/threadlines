@@ -52,21 +52,20 @@ const storageMaintenanceEnabled = () =>
 const isPlainObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
-function deepEqualJson(left: unknown, right: unknown): boolean {
+function coveredByJson(left: unknown, right: unknown, allowExtraFields: boolean): boolean {
   if (Object.is(left, right)) return true;
   if (Array.isArray(left) && Array.isArray(right)) {
     if (left.length !== right.length) return false;
     for (let index = 0; index < left.length; index += 1) {
-      if (!deepEqualJson(left[index], right[index])) return false;
+      if (!coveredByJson(left[index], right[index], false)) return false;
     }
     return true;
   }
   if (isPlainObject(left) && isPlainObject(right)) {
     const leftKeys = Object.keys(left).filter((key) => left[key] !== undefined);
-    const rightKeys = Object.keys(right).filter((key) => right[key] !== undefined);
-    if (leftKeys.length !== rightKeys.length) return false;
+    if (!allowExtraFields && leftKeys.length !== Object.keys(right).length) return false;
     for (const key of leftKeys) {
-      if (!Object.hasOwn(right, key) || !deepEqualJson(left[key], right[key])) {
+      if (!Object.hasOwn(right, key) || !coveredByJson(left[key], right[key], allowExtraFields)) {
         return false;
       }
     }
@@ -76,7 +75,7 @@ function deepEqualJson(left: unknown, right: unknown): boolean {
 }
 
 function normalizeToolLifecyclePayload(payload: Record<string, unknown>): Record<string, unknown> {
-  const normalized: Record<string, unknown> = {};
+  const normalized: Record<string, unknown> = Object.create(null);
   for (const key of Object.keys(payload)) {
     if (key === "status" || key === "toolCallId") {
       continue;
@@ -89,14 +88,13 @@ function normalizeToolLifecyclePayload(payload: Record<string, unknown>): Record
   return normalized;
 }
 
-/**
- * Whether `updatedJson` carries the exact same tool-call payload as
- * `completedJson` once lifecycle-only fields (`status`, `toolCallId`) are
- * ignored. Checks equality in both directions so intermediate updates with
- * fewer or different keys (for example `{command: "ls"}` before
- * `{command: "ls", exitCode: 0}`) are preserved.
- */
-export function isSupersededToolUpdatePayload(updatedJson: string, completedJson: string): boolean {
+/** Recent threads keep intermediate updates. Once inactive, a completion
+ * can cover extra fields if every update value and array still matches. */
+export function isSupersededToolUpdatePayload(
+  updatedJson: string,
+  completedJson: string,
+  allowExtraFields = false,
+): boolean {
   let updated: unknown;
   let completed: unknown;
   try {
@@ -111,9 +109,21 @@ export function isSupersededToolUpdatePayload(updatedJson: string, completedJson
   if (typeof updated.itemType !== "string" || updated.itemType !== completed.itemType) {
     return false;
   }
-  return deepEqualJson(
+  // The timeline reads command previews from updates, even when the
+  // completion also carries the output. Keep them for older clients too.
+  if (
+    updated.itemType === "command_execution" &&
+    isPlainObject(updated.data) &&
+    isPlainObject(updated.data.item) &&
+    typeof updated.data.item.aggregatedOutput === "string" &&
+    updated.data.item.aggregatedOutput.trim().length > 0
+  ) {
+    return false;
+  }
+  return coveredByJson(
     normalizeToolLifecyclePayload(updated),
     normalizeToolLifecyclePayload(completed),
+    allowExtraFields,
   );
 }
 
@@ -451,7 +461,7 @@ const makeStorageMaintenance = Effect.gen(function* () {
    * Prunes superseded rows from `projection_thread_activities` on settled
    * foreground turns and settled room side turns, advancing a per-thread
    * watermark so settled history is scanned once:
-   * - Exact-duplicate `tool.updated` rows covered by a later `tool.completed`
+   * - Redundant `tool.updated` rows covered by a later `tool.completed`
    *   row (preserving timing when `tool.started` is absent, and preserving any
    *   inline media row not covered by `tool.completed`).
    * - Superseded resolvable `context-window.updated` rows per
@@ -465,11 +475,15 @@ const makeStorageMaintenance = Effect.gen(function* () {
         readonly activeTurnId: string | null;
         readonly sideTurnJson: string | null;
         readonly cursorSequence: number | null;
+        readonly lastCheckedAt: string | null;
+        readonly updatedAt: string;
       }>`
         SELECT
           t.thread_id AS "threadId",
           s.active_turn_id AS "activeTurnId",
           t.side_turn AS "sideTurnJson",
+          c.updated_at AS "lastCheckedAt",
+          t.updated_at AS "updatedAt",
           c.pruned_through_event_sequence AS "cursorSequence"
         FROM projection_threads AS t
         LEFT JOIN projection_thread_sessions AS s ON s.thread_id = t.thread_id
@@ -480,11 +494,22 @@ const makeStorageMaintenance = Effect.gen(function* () {
       let deletedProjectedActivities = 0;
       let deletedProjectedMedia = 0;
       let threadsCheckedSinceYield = 0;
-      const nowIso = DateTime.formatIso(DateTime.makeUnsafe(yield* Clock.currentTimeMillis));
+      const now = yield* Clock.currentTimeMillis;
+      const nowIso = DateTime.formatIso(DateTime.makeUnsafe(now));
+      let historicalThreadsChecked = 0;
 
       for (const thread of threads) {
-        const hasCursor = thread.cursorSequence !== null;
-        const cursor = thread.cursorSequence ?? 0;
+        // Revisit an idle thread once, even if the normal pass already saw
+        // its last event. The existing cursor timestamp records this pass.
+        const idleAt = Date.parse(thread.updatedAt) + Duration.toMillis(Duration.days(14));
+        const historical =
+          now >= idleAt &&
+          thread.activeTurnId === null &&
+          parseRunningSideTurnIds(thread.sideTurnJson).size === 0 &&
+          (thread.lastCheckedAt === null || Date.parse(thread.lastCheckedAt) < idleAt);
+        if (historical && historicalThreadsChecked >= DELETE_BATCH_SIZE) continue;
+        const hasCursor = !historical && thread.cursorSequence !== null;
+        const cursor = hasCursor ? thread.cursorSequence! : 0;
 
         const maxSeqRows = yield* sql<{ readonly maxSeq: number | null }>`
           SELECT MAX(event_sequence) AS "maxSeq"
@@ -509,6 +534,12 @@ const makeStorageMaintenance = Effect.gen(function* () {
             AND state = 'running'
             AND turn_id IS NOT NULL
         `;
+        // A session may have cleared its active turn while the turn row
+        // still says running. Leave the slot and cursor for a settled thread.
+        if (historical) {
+          if (runningTurnRows.length > 0) continue;
+          historicalThreadsChecked++;
+        }
         const runningTurnIds = new Set<string>(runningTurnRows.map((row) => row.turnId));
         if (thread.activeTurnId !== null) {
           runningTurnIds.add(thread.activeTurnId);
@@ -758,7 +789,7 @@ const makeStorageMaintenance = Effect.gen(function* () {
               }
             }
 
-            // 2. Deduplicate exact-duplicate `tool.updated` rows covered by `tool.completed`.
+            // 2. Remove updates whose data survives in the final tool result.
             const hasAnyToolUpdate = bucket.some((row) => row.kind === "tool.updated");
             const hasAnyToolCompleted = bucket.some((row) => row.kind === "tool.completed");
             if (!hasAnyToolUpdate || !hasAnyToolCompleted) {
@@ -860,21 +891,26 @@ const makeStorageMaintenance = Effect.gen(function* () {
             }
 
             if (eligibleGroups.length > 0) {
-              const payloadById = new Map<string, string>();
+              const payloadById = new Map<
+                string,
+                { payloadJson: string; tone: string; summary: string }
+              >();
               for (let offset = 0; offset < neededPayloadIds.length; offset += DELETE_BATCH_SIZE) {
                 const chunkIds = neededPayloadIds.slice(offset, offset + DELETE_BATCH_SIZE);
                 const payloadRows = yield* sql<{
                   readonly activityId: string;
                   readonly payloadJson: string;
+                  readonly tone: string;
+                  readonly summary: string;
                 }>`
                   SELECT
                     activity_id AS "activityId",
-                    payload_json AS "payloadJson"
+                    tone, summary, payload_json AS "payloadJson"
                   FROM projection_thread_activities
                   WHERE ${sql.in("activity_id", chunkIds)}
                 `;
                 for (const row of payloadRows) {
-                  payloadById.set(row.activityId, row.payloadJson);
+                  payloadById.set(row.activityId, row);
                 }
                 yield* Effect.yieldNow;
               }
@@ -892,7 +928,13 @@ const makeStorageMaintenance = Effect.gen(function* () {
                   const candidateJson = payloadById.get(candidateId);
                   if (
                     candidateJson !== undefined &&
-                    isSupersededToolUpdatePayload(candidateJson, completedJson)
+                    isSupersededToolUpdatePayload(
+                      candidateJson.payloadJson,
+                      completedJson.payloadJson,
+                      historical &&
+                        candidateJson.summary === completedJson.summary &&
+                        candidateJson.tone === completedJson.tone,
+                    )
                   ) {
                     matchedPairs.push({ candidateId, completedId: group.completedId });
                   }
@@ -1040,24 +1082,25 @@ const makeStorageMaintenance = Effect.gen(function* () {
         }
       }
 
-      return { deletedProjectedActivities, deletedProjectedMedia };
+      return { deletedProjectedActivities, deletedProjectedMedia, historicalThreadsChecked };
     });
 
   const readPageStats = Effect.gen(function* () {
     const freeRows = yield* sql<{ readonly pages: number }>`
       SELECT freelist_count AS "pages" FROM pragma_freelist_count
     `;
-    const totalRows = yield* sql<{ readonly pages: number }>`
-      SELECT page_count AS "pages" FROM pragma_page_count
+    const totalRows = yield* sql<{ readonly pages: number; readonly pageSize: number }>`
+      SELECT page_count AS "pages", page_size AS "pageSize" FROM pragma_page_count, pragma_page_size
     `;
     return {
       freePages: freeRows[0]?.pages ?? 0,
       totalPages: totalRows[0]?.pages ?? 0,
+      pageSize: totalRows[0]?.pageSize ?? 0,
     };
   }).pipe(
     // Purely informational; a build without pragma table-valued functions
     // must not fail the maintenance pass.
-    Effect.orElseSucceed(() => ({ freePages: 0, totalPages: 0 })),
+    Effect.orElseSucceed(() => ({ freePages: 0, totalPages: 0, pageSize: 0 })),
   );
 
   /**
@@ -1104,6 +1147,7 @@ const makeStorageMaintenance = Effect.gen(function* () {
     let deletedDiffBlobs = 0;
     let deletedProjectedActivities = 0;
     let deletedProjectedMedia = 0;
+    let historicalThreadsChecked = 0;
     if (minAppliedSequence !== null) {
       const deletedThreadResult = yield* pruneDeletedThreadEvents(minAppliedSequence);
       deletedThreadEvents = deletedThreadResult.deletedEvents;
@@ -1112,6 +1156,7 @@ const makeStorageMaintenance = Effect.gen(function* () {
       deletedProjectedMedia += deletedThreadResult.deletedProjectedMedia;
       deletedActivityEvents = yield* pruneActivityEventsBeyondCap(minAppliedSequence);
       const projectedPruneResult = yield* pruneSupersededProjectedActivities(minAppliedSequence);
+      historicalThreadsChecked = projectedPruneResult.historicalThreadsChecked;
       deletedProjectedActivities += projectedPruneResult.deletedProjectedActivities;
       deletedProjectedMedia += projectedPruneResult.deletedProjectedMedia;
     }
@@ -1145,6 +1190,9 @@ const makeStorageMaintenance = Effect.gen(function* () {
       reclaimedPages,
       freePages: pageStats.freePages,
       totalPages: pageStats.totalPages,
+      databaseBytes: pageStats.totalPages * pageStats.pageSize,
+      reusableBytes: pageStats.freePages * pageStats.pageSize,
+      historicalThreadsChecked,
       durationMillis: (yield* Clock.currentTimeMillis) - startedAtMillis,
     };
 
@@ -1154,7 +1202,7 @@ const makeStorageMaintenance = Effect.gen(function* () {
       );
     } else {
       yield* Effect.logDebug("storage maintenance found nothing to prune").pipe(
-        Effect.annotateLogs({ durationMillis: report.durationMillis }),
+        Effect.annotateLogs({ ...report }),
       );
     }
     return report;

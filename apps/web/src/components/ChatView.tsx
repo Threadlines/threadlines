@@ -8303,7 +8303,7 @@ export default function ChatView(props: ChatViewProps) {
         // work; showing "Turn failed … Retry" beside it would only offer the
         // user the one button guaranteed to fail again.
         error:
-          threadErrorNoticeVisible && checkoutRecovery === null
+          threadErrorNoticeVisible && (checkoutRecovery === null || checkoutRecovery.restoresOnSend)
             ? (activeThread?.error ?? null)
             : null,
         authReconnect: providerAuthReconnectPrompt,
