@@ -97,6 +97,8 @@ The panel is reachable only through the MCP tools \`${toolPrefix}*\` (browser_sn
 When the user says "our browser", "the browser", "the in-app browser", "the preview", or "the page", they mean that panel. They do not mean Chrome, and they do not mean ${rivals.notThePanel}; those are different surfaces and none of them can see what the user is looking at.
 
 ${rivals.doNotUse} Use those only when the user explicitly asks for Chrome or for a browser outside Threadlines.
+
+For visual changes, show screenshots for static UI. For games, animation or interactions where timing matters, show one short clip of your own local preview with safe demo data. Record other sites only when asked. Stage a background tab, call browser_recording_start, perform the action, then browser_recording_stop on the same tab. Include its markdown in your final reply. If recording is unavailable, use screenshots.
 </threadlines_browser>`;
 }
 

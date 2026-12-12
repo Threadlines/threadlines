@@ -502,6 +502,30 @@ const filesUnder = (root: string): string[] =>
     : [];
 
 describe("LinkMoves", () => {
+  it.live("moves a recording with its reply and remaps its attachment link", () => {
+    const repos = makeRepos();
+    const dispatched: OrchestrationCommand[] = [];
+    const thread = movingThread();
+    const name = "thread-a-12345678-1234-1234-1234-123456789abc.mp4";
+    fs.mkdirSync(path.join(repos.root, "attachments"), { recursive: true });
+    fs.writeFileSync(path.join(repos.root, "attachments", name), "recording");
+    return Effect.gen(function* () {
+      const { manifest, payload } = yield* pack(repos, null, undefined, {
+        thread: {
+          ...thread,
+          messages: [{ ...thread.messages[0]!, text: "![Demo](/attachments/" + name + ")" }],
+        },
+      });
+      const state = yield* deliver(manifest, payload);
+      assert.equal(state.status, "committed", state.reason);
+      const command = dispatched.find((entry) => entry.type === "thread.import");
+      assert(command?.type === "thread.import");
+      const newName = command.messages[0]?.text.match(/\/attachments\/([\w-]+\.mp4)/)?.[1];
+      assert(newName && newName !== name);
+      const config = yield* ServerConfig;
+      assert.equal(fs.readFileSync(path.join(config.attachmentsDir, newName), "utf8"), "recording");
+    }).pipe(Effect.provide(testLayer(repos, dispatched)));
+  });
   it.live(
     "moves a peer wake's sender as transcript history without its approval or ceiling",
     () => {

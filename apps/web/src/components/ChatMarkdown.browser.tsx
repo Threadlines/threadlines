@@ -1,5 +1,7 @@
 import "../index.css";
 
+import { createAgentClips } from "./browser/agentClips";
+import type { DesktopBridge } from "@threadlines/contracts";
 import { scopeThreadRef } from "@threadlines/client-runtime";
 import {
   CommandRunId,
@@ -223,6 +225,83 @@ describe("ChatMarkdown", () => {
     writePrimaryEnvironmentDescriptor(null);
     localStorage.clear();
     await resetTestPage();
+  });
+
+  it("plays a recorded tab inline and keeps its bytes private to the recording agent", async () => {
+    const canvas = document.createElement("canvas");
+    canvas.width = 320;
+    canvas.height = 180;
+    const ctx = canvas.getContext("2d")!;
+    let paint = 0;
+    const clips = createAgentClips({
+      previewClip: async ({ action }) => {
+        if (action !== "frame") return "";
+        await new Promise((resolve) => setTimeout(resolve, 33));
+        ctx.fillRect(paint++, 0, 5, 5);
+        return canvas.toDataURL("image/jpeg").split(",")[1]!;
+      },
+    } as DesktopBridge);
+    const request = {
+      requestId: "1",
+      agentId: "a",
+      operation: "recordingStart",
+      input: {},
+    } as const;
+    await clips.start(request, 1, "tab", 0);
+    try {
+      await expect.poll(() => paint).toBeGreaterThan(3);
+      await expect(clips.stop({ ...request, agentId: "other" }, 1)).rejects.toThrow();
+      const info = await clips.stop(request, 1);
+      const read = {
+        ...request,
+        operation: "recordingRead" as const,
+        input: { id: info.id, offset: 0 },
+      };
+      await expect(clips.read({ ...read, agentId: "other" })).rejects.toThrow();
+      const base64 = await clips.read(read);
+      expect(await clips.stop(request, 1)).toEqual(info);
+      expect(await clips.read(read)).toBe(base64);
+      await clips.read({ ...read, input: { id: info.id, offset: info.sizeBytes } });
+      await expect(clips.read(read)).rejects.toThrow();
+      const bytes = atob(base64);
+      const attachmentId = "demo-12345678-1234-1234-1234-123456789abc";
+      const getPart = vi.fn(async ({ offset }: { offset: number }) => ({
+        base64: btoa(bytes.slice(offset, offset + 512)),
+        sizeBytes: info.sizeBytes,
+        mimeType: "video/" + info.extension,
+      }));
+      __setEnvironmentApiOverrideForTests(CHAT_MARKDOWN_ENVIRONMENT_ID, {
+        filesystem: { browse: filesystemBrowseMock },
+        attachments: { read: getPart },
+      } as unknown as EnvironmentApi);
+      const renderClip = () =>
+        render(
+          <ChatMarkdown
+            text={`![Double jump](/attachments/${attachmentId}.${info.extension})`}
+            cwd="/repo/project"
+            environmentId={CHAT_MARKDOWN_ENVIRONMENT_ID}
+          />,
+        );
+      const screen = await renderClip();
+      try {
+        await expect.poll(() => document.querySelector("video")?.videoWidth).toBe(320);
+        expect(document.querySelector("video")?.controls).toBe(true);
+        expect(getPart).toHaveBeenCalledWith({ attachmentId, offset: 0 });
+        expect(getPart.mock.calls.length).toBeGreaterThan(1);
+      } finally {
+        await screen.unmount();
+      }
+      getPart.mockClear();
+      const remounted = await renderClip();
+      try {
+        await expect.poll(() => document.querySelector("video")?.videoWidth).toBe(320);
+        expect(getPart).not.toHaveBeenCalled();
+      } finally {
+        await remounted.unmount();
+      }
+    } finally {
+      clips.discard();
+    }
   });
 
   it("renders local file links with copyable file url hrefs", async () => {

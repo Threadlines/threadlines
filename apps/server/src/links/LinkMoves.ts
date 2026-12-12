@@ -91,7 +91,11 @@ import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 
-import { resolveAttachmentPath, toSafeThreadAttachmentSegment } from "../attachmentStore.ts";
+import {
+  resolveAttachmentPath,
+  threadClipReferences,
+  toSafeThreadAttachmentSegment,
+} from "../attachmentStore.ts";
 import { ServerConfig } from "../config.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import { resolveActiveWorktreesDir, writeWorktreeOriginMarker } from "../vcs/worktreeRoots.ts";
@@ -2073,27 +2077,15 @@ const make = Effect.gen(function* () {
     Effect.gen(function* () {
       const segment = toSafeThreadAttachmentSegment(row.threadId);
       const remapped = new Map<string, ChatAttachment>();
-      if (segment === null) return remapped;
+      if (segment === null) return { attachments: remapped, clips: new Map<string, string>() };
       const byOldId = new Map(
         row.manifest.parts
           .filter((part) => part.kind === "attachment")
           .map((part) => [part.attachmentId!, part] as const),
       );
-      // The history's, and the queued messages' (docs/design/fleet.md, Part 3e, (e)).
-      const carriers = [
-        ...row.manifest.thread.messages,
-        ...(row.manifest.thread.state?.queuedFollowUps ?? []),
-      ];
-      for (const message of carriers) {
-        for (const attachment of message.attachments ?? []) {
-          if (remapped.has(attachment.id)) continue;
-          const id = `${segment}-${derivedUuid("link-move-attachment", row.transferKey, attachment.id)}`;
-          const next = { ...attachment, id } as ChatAttachment;
-          const part = byOldId.get(attachment.id);
-          const target = resolveAttachmentPath({
-            attachmentsDir: config.attachmentsDir,
-            attachment: next,
-          });
+      const save = (oldId: string, target: string | null) =>
+        Effect.gen(function* () {
+          const part = byOldId.get(oldId);
           if (part !== undefined && target !== null) {
             const bytes = yield* partBytes(row, part);
             yield* Effect.tryPromise(async () => {
@@ -2105,11 +2097,42 @@ const make = Effect.gen(function* () {
               ),
             );
           }
+        });
+      const clips = new Map<string, string>();
+      for (const message of row.manifest.thread.messages) {
+        for (const clip of threadClipReferences(row.manifest.source.threadId, message.text)) {
+          if (clips.has(clip.name)) continue;
+          const name =
+            segment +
+            "-" +
+            derivedUuid("link-move-attachment", row.transferKey, clip.id) +
+            "." +
+            clip.extension;
+          yield* save(clip.id, NodePath.join(config.attachmentsDir, name));
+          clips.set(clip.name, name);
+        }
+      }
+      // The history's, and the queued messages' (docs/design/fleet.md, Part 3e, (e)).
+      const carriers = [
+        ...row.manifest.thread.messages,
+        ...(row.manifest.thread.state?.queuedFollowUps ?? []),
+      ];
+      for (const message of carriers) {
+        for (const attachment of message.attachments ?? []) {
+          if (remapped.has(attachment.id)) continue;
+          const id = `${segment}-${derivedUuid("link-move-attachment", row.transferKey, attachment.id)}`;
+          const next = { ...attachment, id } as ChatAttachment;
+
+          const target = resolveAttachmentPath({
+            attachmentsDir: config.attachmentsDir,
+            attachment: next,
+          });
+          yield* save(attachment.id, target);
           // An attachment that didn't travel keeps its name; its bytes are just missing.
           remapped.set(attachment.id, next);
         }
       }
-      return remapped;
+      return { attachments: remapped, clips };
     });
 
   /**
@@ -2641,7 +2664,7 @@ const make = Effect.gen(function* () {
           interactionMode: row.manifest.thread.interactionMode,
         },
       );
-      const attachments = yield* importAttachments(row);
+      const { attachments, clips } = yield* importAttachments(row);
       const key = row.transferKey;
       // A family member's turns and messages are named from its family's key
       // and its own thread there (linkMoveMessageId), so its relatives'
@@ -2650,7 +2673,10 @@ const make = Effect.gen(function* () {
       const messages = row.manifest.thread.messages.map((message): ThreadImportMessage => ({
         messageId: linkMoveMessageId(row, message.messageId),
         role: message.role,
-        text: message.text,
+        text: message.text.replace(
+          /\/attachments\/([a-zA-Z0-9_-]+\.(?:mp4|webm))\b/g,
+          (full, name: string) => (clips.has(name) ? "/attachments/" + clips.get(name) : full),
+        ),
         ...(message.attachments !== undefined
           ? {
               attachments: message.attachments.map(

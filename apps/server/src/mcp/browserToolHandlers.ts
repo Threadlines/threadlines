@@ -11,6 +11,9 @@
 import * as NodeFs from "node:fs/promises";
 import * as NodePath from "node:path";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import { ServerConfig } from "../config.ts";
+import { saveBrowserClip } from "./browserClip.ts";
 import * as Option from "effect/Option";
 
 import { BrowserScreenshotToolkit, BrowserStandardToolkit } from "./browserTools.ts";
@@ -166,6 +169,8 @@ export async function validateUploadFiles(input: {
  * so only the success type is cast here.
  */
 const forwarder = Effect.gen(function* () {
+  const config = yield* Effect.serviceOption(ServerConfig);
+  const files = yield* Effect.serviceOption(FileSystem.FileSystem);
   const broker = yield* PreviewAutomationBroker;
   const snapshots = yield* Effect.serviceOption(ProjectionSnapshotQuery);
   const localServers = yield* Effect.serviceOption(LocalServers);
@@ -320,6 +325,26 @@ const forwarder = Effect.gen(function* () {
                   : error,
               ),
             );
+          if (operation === "recordingStop") {
+            if (Option.isNone(config) || Option.isNone(files)) {
+              return yield* new PreviewAutomationExecutionError({
+                operation,
+                detail: "Recording storage is unavailable.",
+              });
+            }
+            return yield* saveBrowserClip(
+              config.value.attachmentsDir,
+              threadId,
+              result,
+              (id, offset) =>
+                broker.invoke({
+                  threadId,
+                  agentId,
+                  operation: "recordingRead",
+                  input: { id, offset },
+                }),
+            ).pipe(Effect.provideService(FileSystem.FileSystem, files.value));
+          }
           if (
             browserHost !== undefined &&
             typeof result === "object" &&
@@ -336,6 +361,8 @@ const forwarder = Effect.gen(function* () {
 
 export const BrowserToolkitHandlersLive = BrowserStandardToolkit.toLayer(
   Effect.map(forwarder, ({ forward, listLocalServers }) => ({
+    browser_recording_start: forward("recordingStart"),
+    browser_recording_stop: forward("recordingStop"),
     browser_snapshot: forward("snapshot"),
     browser_status: forward("status"),
     browser_tabs: forward("tabs"),

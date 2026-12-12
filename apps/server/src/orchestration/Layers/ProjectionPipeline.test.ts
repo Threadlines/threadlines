@@ -690,6 +690,8 @@ it.layer(
       const { attachmentsDir } = yield* ServerConfig;
       const now = "2026-01-01T00:00:00.000Z";
       const threadId = ThreadId.make("Thread Revert.Files");
+      const clipName = "thread-revert-files-00000000-0000-4000-8000-000000000005.mp4";
+      const clipPath = path.join(attachmentsDir, clipName);
       const keepAttachmentId = "thread-revert-files-00000000-0000-4000-8000-000000000001";
       const removeAttachmentId = "thread-revert-files-00000000-0000-4000-8000-000000000002";
       const keepFileAttachmentId = "thread-revert-files-00000000-0000-4000-8000-000000000004";
@@ -786,7 +788,7 @@ it.layer(
           threadId,
           messageId: MessageId.make("message-keep"),
           role: "assistant",
-          text: "Keep",
+          text: "Keep ![Demo](/attachments/" + clipName + ")",
           attachments: [
             {
               type: "image",
@@ -871,6 +873,7 @@ it.layer(
       const removePath = path.join(attachmentsDir, `${removeAttachmentId}.png`);
       yield* fileSystem.makeDirectory(attachmentsDir, { recursive: true });
       yield* fileSystem.writeFileString(keepPath, "keep");
+      yield* fileSystem.writeFileString(clipPath, "video");
       yield* fileSystem.writeFileString(keepFilePath, "keep");
       yield* fileSystem.writeFileString(removePath, "remove");
       const otherThreadPath = path.join(attachmentsDir, `${otherThreadAttachmentId}.png`);
@@ -897,6 +900,7 @@ it.layer(
 
       assert.isTrue(yield* exists(keepPath));
       // A file attached to a kept turn keeps its bytes too.
+      assert.isTrue(yield* exists(clipPath));
       assert.isTrue(yield* exists(keepFilePath));
       assert.isFalse(yield* exists(removePath));
       assert.isTrue(yield* exists(otherThreadPath));

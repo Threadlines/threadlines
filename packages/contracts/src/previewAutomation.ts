@@ -25,6 +25,9 @@ import * as Schema from "effect/Schema";
 
 import { ThreadId } from "./baseSchemas.ts";
 
+export const BROWSER_CLIP_MAX_BYTES = 50 * 1024 * 1024;
+export const BROWSER_CLIP_CHUNK_BYTES = 768 * 1024;
+
 /**
  * What the agent may ask of a page.
  *
@@ -51,6 +54,9 @@ export const PreviewAutomationOperationSchema = Schema.Literals([
   "scroll",
   "evaluate",
   "waitFor",
+  "recordingStart",
+  "recordingStop",
+  "recordingRead",
   "screenshot",
   "resize",
   "setAppearance",
@@ -79,6 +85,9 @@ export const PREVIEW_AUTOMATION_OPERATIONS = [
   "scroll",
   "evaluate",
   "waitFor",
+  "recordingStart",
+  "recordingStop",
+  "recordingRead",
   "screenshot",
   "resize",
   "setAppearance",

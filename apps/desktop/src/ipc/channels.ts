@@ -50,6 +50,7 @@ export const PREVIEW_PERMISSION_PROMPT_DISMISS_CHANNEL =
 export const PREVIEW_PERMISSION_PROMPT_RESOLVE_CHANNEL =
   "desktop:preview-permission-prompt-resolve";
 export const PREVIEW_IMPORT_COOKIES_CHANNEL = "desktop:preview-import-cookies";
+export const PREVIEW_CLIP_CHANNEL = "desktop:preview-clip";
 export const PREVIEW_START_FLOW_RECORDING_CHANNEL = "desktop:preview-start-flow-recording";
 export const PREVIEW_STOP_FLOW_RECORDING_CHANNEL = "desktop:preview-stop-flow-recording";
 export const PREVIEW_USER_CONTROL_CHANNEL = "desktop:preview-user-control";

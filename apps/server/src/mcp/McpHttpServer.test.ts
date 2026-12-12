@@ -1,3 +1,8 @@
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
+import { ServerConfig } from "../config.ts";
+import { BROWSER_CLIP_CHUNK_BYTES } from "@threadlines/contracts";
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import {
   type OrchestrationCommand,
@@ -1083,6 +1088,82 @@ describe("MCP endpoints", () => {
       hasAssistantReceivers: true,
       hasProjectNotes: true,
     });
+  });
+
+  it("stores browser recordings by thread without exposing chunks to the agent", async () => {
+    const bytes = Buffer.alloc(BROWSER_CLIP_CHUNK_BYTES + 11, 42);
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const dir = yield* fs.makeTempDirectoryScoped();
+          const broker = yield* PreviewAutomationBroker.make;
+          const base = yield* serve(
+            McpHttpServer.layer.pipe(
+              Layer.provide(Layer.succeed(PreviewAutomationBroker.PreviewAutomationBroker, broker)),
+              Layer.provide(
+                Layer.succeed(ProjectionSnapshotQuery, {
+                  getThreadShellById: () => Effect.succeed(Option.none()),
+                  getThreadDetailById: () => Effect.succeed(Option.none()),
+                } as never),
+              ),
+              Layer.provide(Layer.succeed(ServerConfig, { attachmentsDir: dir } as never)),
+              Layer.provide(NodeServices.layer),
+            ),
+          );
+          const requests = yield* broker.connectClient({
+            hostId: "desktop",
+            operations: ["recordingStart", "recordingStop", "recordingRead"],
+            features: [],
+            machineLocal: true,
+          });
+          yield* Stream.runForEach(requests, (message) => {
+            if ("_tag" in message) return Effect.void;
+            const offset = (message.input as { offset: number }).offset;
+            const result =
+              message.operation === "recordingStart"
+                ? { tabId: "one" }
+                : message.operation === "recordingStop"
+                  ? {
+                      id: "5de31b5c-5d7d-49d9-9ad5-b38c2ba7b286",
+                      extension: "mp4",
+                      sizeBytes: bytes.length,
+                      truncated: false,
+                    }
+                  : bytes.subarray(offset, offset + BROWSER_CLIP_CHUNK_BYTES).toString("base64");
+            return broker.respond({ requestId: message.requestId, result });
+          }).pipe(Effect.forkScoped);
+          const credential = yield* mcpSessionRegistry.credentialFor({
+            sessionKey: THREAD,
+            browser: true,
+            room: false,
+          });
+          yield* Effect.addFinalizer(() =>
+            mcpSessionRegistry.revoke(THREAD, credential.generation),
+          );
+          const start = yield* Effect.promise(() =>
+            callTool(base + "/mcp", credential.token, "browser_recording_start"),
+          );
+          expect(start.structuredContent).toMatchObject({ tabId: "one" });
+          const stop = yield* Effect.promise(() =>
+            callTool(base + "/mcp", credential.token, "browser_recording_stop", { tabId: "one" }),
+          );
+          expect(stop.isError, JSON.stringify(stop.content).slice(0, 300)).toBe(false);
+          const files = yield* fs.readDirectory(dir);
+          expect(files).toHaveLength(1);
+          expect(files[0]).toMatch(new RegExp("^" + THREAD + "-.*[.]mp4$"));
+          expect(stop.structuredContent).toEqual({
+            markdown: "![Browser recording](/attachments/" + files[0] + ")",
+            sizeBytes: bytes.length,
+            truncated: false,
+          });
+          expect(Buffer.from(yield* fs.readFile(path.join(dir, files[0]!))).equals(bytes)).toBe(
+            true,
+          );
+        }),
+      ).pipe(onLoopback, Effect.provide(NodeServices.layer)),
+    );
   });
 
   it("answers a screenshot with a picture of the type the browser sent", async () => {

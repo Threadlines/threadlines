@@ -112,6 +112,7 @@ import {
   startBrowserMediaRecorder,
   useActiveBrowserRecordingStore,
 } from "./browserRecorder";
+import { useAgentRecordingStore } from "./agentRecordingStore";
 import { formatBrowserRecordingDuration } from "./browserRecording.logic";
 import {
   dismissKeptBrowserRecording,
@@ -147,6 +148,7 @@ import {
   MenuTrigger,
 } from "../ui/menu";
 import { MINI_HORIZONTAL_SCROLLBAR_CLASS, ScrollArea } from "../ui/scroll-area";
+import { Button } from "../ui/button";
 import { SelectButton } from "../ui/select";
 import { failureNotice, toastManager } from "../ui/toast";
 import { copyWithNotice } from "../ui/copyWithNotice";
@@ -1252,6 +1254,7 @@ function DesktopBrowserPanel({
   const keptRecordings = useKeptBrowserRecordings(
     (state) => state[threadKey] ?? EMPTY_KEPT_RECORDINGS,
   );
+  const agentClips = useAgentRecordingStore((state) => state.byThread[threadKey]);
   const recordingSession = useActiveBrowserRecordingStore(
     (state) => state.byThreadKey[threadKey] ?? null,
   );
@@ -2116,6 +2119,20 @@ function DesktopBrowserPanel({
         />
       ) : null}
 
+      {agentClips?.map((clip) => (
+        <div
+          key={clip.tabId}
+          className="flex h-8 shrink-0 items-center gap-2 border-b border-border bg-card px-2.5 text-[11px] select-none"
+        >
+          <span className="size-2 shrink-0 rounded-full bg-destructive" />
+          <span className="truncate font-medium text-foreground">
+            Agent recording {browserState.tabs.find((tab) => tab.id === clip.tabId)?.title || "tab"}
+          </span>
+          <Button size="xs" variant="ghost" className="ms-auto" onClick={clip.cancel}>
+            Discard
+          </Button>
+        </div>
+      ))}
       {isElectron && recordingSession !== null ? (
         <div
           data-testid="browser-recording-bar"

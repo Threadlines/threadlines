@@ -10,6 +10,8 @@
 export const THREADLINES_MCP_TOOL_INVENTORY = {
   threadlines_browser: [
     "browser_snapshot",
+    "browser_recording_start",
+    "browser_recording_stop",
     "browser_screenshot",
     "browser_status",
     "browser_tabs",

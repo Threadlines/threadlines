@@ -807,6 +807,14 @@ export interface DesktopMenuActionPayload {
  * thread, so it registers the pairing and the main process stays a dumb
  * executor that cannot act on a tab nobody claimed.
  */
+export const DesktopPreviewClipSchema = Schema.Struct({
+  webContentsId: Schema.Int,
+  token: Schema.String,
+  action: Schema.Literals(["start", "frame", "stop"]),
+  controlEpoch: Schema.optionalKey(Schema.Int),
+});
+export type DesktopPreviewClip = typeof DesktopPreviewClipSchema.Type;
+
 export const DesktopPreviewTargetSchema = Schema.Struct({
   webContentsId: Schema.Number,
 });
@@ -2083,6 +2091,7 @@ export interface DesktopBridge {
     input: DesktopPreviewImportCookiesInput,
   ) => Promise<DesktopPreviewImportCookiesResult>;
   /** Starts passive isolated-world flow event recording on a preview tab. */
+  previewClip?: (input: DesktopPreviewClip) => Promise<string>;
   previewStartFlowRecording?: (input: DesktopPreviewTarget) => Promise<void>;
   /** Stops flow recording on a preview tab and returns captured steps and errors. */
   previewStopFlowRecording?: (

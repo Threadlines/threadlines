@@ -402,7 +402,7 @@ const screenshotFailure = <E>(cause: Cause.Cause<E>) => {
 };
 
 export const BROWSER_MCP_SERVER_INSTRUCTIONS =
-  "Threadlines' in-app browser panel: read accessibility snapshots, take screenshots, navigate, click, type, manage tabs, and inspect pages.";
+  "Threadlines' in-app browser panel: read accessibility snapshots, take screenshots, record clips, navigate, click, type, manage tabs, and inspect pages.";
 
 /**
  * The browser endpoint with the given tool handlers: production's below; the

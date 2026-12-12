@@ -126,6 +126,34 @@ export const BrowserSnapshotTool = loadedUpFront(
   ),
 );
 
+export const BrowserRecordingStartTool = loadedOnDemand(
+  changesThePage(
+    Tool.make("browser_recording_start", {
+      description:
+        "Record a silent tab clip at 30 fps. Stage first. Call browser_recording_stop on the same tab. Capture stops at 50 MiB or 3 idle minutes. Save within 10 minutes.",
+      parameters: Schema.Struct(BrowserTabField),
+      success: Schema.Struct({ tabId: Schema.String }),
+      failure: PreviewAutomationErrorSchema,
+    }).annotate(Tool.Title, "Start browser recording"),
+  ),
+);
+
+export const BrowserRecordingStopTool = loadedOnDemand(
+  changesThePage(
+    Tool.make("browser_recording_stop", {
+      description:
+        "Save the tab recording to this chat. Include the returned markdown in your reply to play it inline.",
+      parameters: Schema.Struct(BrowserTabField),
+      success: Schema.Struct({
+        markdown: Schema.String,
+        sizeBytes: Schema.Int,
+        truncated: Schema.Boolean,
+      }),
+      failure: PreviewAutomationErrorSchema,
+    }).annotate(Tool.Title, "Save browser recording"),
+  ),
+);
+
 export const BrowserScreenshotTool = loadedUpFront(
   readsOnly(
     Tool.make("browser_screenshot", {
@@ -423,6 +451,8 @@ export const BrowserServersTool = loadedOnDemand(
  * in a JSON string is a picture nobody can see. See McpHttpServer.
  */
 export const BrowserStandardToolkit = Toolkit.make(
+  BrowserRecordingStartTool,
+  BrowserRecordingStopTool,
   BrowserSnapshotTool,
   BrowserStatusTool,
   BrowserTabsTool,
