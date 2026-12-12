@@ -428,6 +428,7 @@ export interface ChatComposerHandle {
   focusAt: (cursor: number) => void;
   openModelPicker: () => void;
   openGoalEditor: (focus?: GoalEditorFocusField) => void;
+  openRoomReview: (threadRef: ScopedThreadRef) => void;
   toggleModelPicker: () => void;
   isModelPickerOpen: () => boolean;
   readSnapshot: () => {
@@ -1228,6 +1229,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       roomsShown,
     ],
   );
+  const [reviewThreadKey, setReviewThreadKey] = useState<string | null>(null);
   const [pendingRemoval, setPendingRemoval] = useState<PendingRoomRemoval | null>(null);
   const [isComposerModelPickerOpen, setIsComposerModelPickerOpen] = useState(false);
   const roomAgents = useRoomAgents({
@@ -2118,7 +2120,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     environmentId,
     "grokAnswersOnTheSide",
   );
-  const supportsRoomReviews = useConnectedComputerCapability(environmentId, "roomReviews");
   const includesDestination = hasPeerDestination(prompt);
   const roomDeliveryMode =
     roomAgentLabels !== null
@@ -3644,6 +3645,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         setGoalEditorFocusField(focus);
         setIsGoalEditorOpen(true);
       },
+      openRoomReview: (threadRef) => {
+        if (scopedThreadKey(threadRef) === scopedThreadKey(routeThreadRef)) {
+          setReviewThreadKey(scopedThreadKey(threadRef));
+        }
+      },
       toggleModelPicker: () => {
         setIsComposerModelPickerOpen((open) => !open);
       },
@@ -3806,6 +3812,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     }),
     [
       activeThread,
+      routeThreadRef,
       addComposerDraftTerminalContext,
       addComposerDraftTranscriptHighlightContext,
       composerDraftTarget,
@@ -3861,6 +3868,19 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       className="relative mx-auto w-full min-w-0 max-w-4xl"
       data-chat-composer-form="true"
     >
+      {reviewThreadKey === scopedThreadKey(routeThreadRef) &&
+      roomsShown &&
+      serverThreadExists &&
+      hasRoomHistory(activeThread) ? (
+        <RoomReviewAction
+          onClose={() => setReviewThreadKey(null)}
+          agents={roomAgents}
+          cwd={gitCwd}
+          sideTurns={activeThread?.sideTurns}
+          voiceActive={activeThread?.voiceActive === true}
+          onStop={props.onStopSideAnswer}
+        />
+      ) : null}
       {pendingRemoval?.threadKey === scopedThreadKey(routeThreadRef) ? (
         <RoomRemovalDialog
           pending={pendingRemoval}
@@ -4721,19 +4741,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                         }}
                         onInstanceModelChange={onProviderModelSelect}
                       />
-                      {roomsShown &&
-                      supportsRoomReviews &&
-                      serverThreadExists &&
-                      hasRoomHistory(activeThread) ? (
-                        <RoomReviewAction
-                          key={scopedThreadKey(routeThreadRef)}
-                          agents={roomAgents}
-                          cwd={gitCwd}
-                          sideTurns={activeThread?.sideTurns}
-                          voiceActive={activeThread?.voiceActive === true}
-                          onStop={props.onStopSideAnswer}
-                        />
-                      ) : null}
                       {runControlsOnRow ? (
                         <ComposerRunControls
                           mode={modeControl}
