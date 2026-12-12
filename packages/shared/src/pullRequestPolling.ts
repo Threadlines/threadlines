@@ -146,6 +146,6 @@ export function shouldPollPullRequestDetail(
     (detail.state === "open" &&
       pullRequestArmedToMerge(detail) &&
       detail.mergeGate !== "blocked" &&
-      detail.mergeGate !== "behind")
+      (detail.mergeGate !== "behind" || detail.mergeQueue !== undefined))
   );
 }

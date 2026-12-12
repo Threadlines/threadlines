@@ -22,6 +22,7 @@ import {
   type PullRequestMergeGate,
   type PullRequestMergeMethod,
   type PullRequestMergeQueueRemoval,
+  type PullRequestMergeQueueStatus,
   type PullRequestReactionContent,
   type PullRequestReviewCommentDraft,
   type PullRequestReviewDecision,
@@ -111,6 +112,7 @@ export interface ProviderChangeRequest {
   readonly mergeGate?: PullRequestMergeGate;
   /** True when the listing already verified the branch must be updated before merging. */
   readonly needsBranchUpdate?: boolean;
+  readonly mergeQueueStatus?: PullRequestMergeQueueStatus;
   /** Whether the host is armed to merge it on its own; absent where the host does not say. */
   readonly autoMergeEnabled?: boolean;
   /** True when the change request originates from a fork / cross-repository source. */
@@ -248,6 +250,8 @@ export interface PullRequestProviderApi {
    * checkout is only where the tool runs; it does not narrow the answer.
    */
   readonly listAuthoredChangeRequests?: (input: {
+    /** Skip extra host reads for repositories that the workspace already covers. */
+    readonly includeRepository?: (repository: string) => boolean;
     readonly cwd: string;
     readonly host?: string;
     readonly viewer: string;

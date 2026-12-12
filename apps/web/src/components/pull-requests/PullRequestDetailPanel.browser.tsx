@@ -1257,6 +1257,7 @@ describe("PullRequestDetailPanel", () => {
         mergeQueue: { position: null },
         baseComparison: "behind",
         behindBy: 3,
+        requiresUpToDateBranch: true,
         mergeGate: "blocked",
       },
     });
@@ -1685,7 +1686,7 @@ describe("PullRequestDetailPanel", () => {
     }
   });
 
-  it("surfaces Update branch, blocker reason, expected required checks, and unresolved thread jump on an armed strict merge-queue PR (#1256)", async () => {
+  it("shows missing checks instead of asking for an update on an armed strict merge queue (#1256)", async () => {
     const rendered = await renderPanel({
       detail: {
         number: 1256,
@@ -1721,10 +1722,10 @@ describe("PullRequestDetailPanel", () => {
       },
     });
     try {
-      await expect.element(page.getByTestId("pull-request-update-branch")).toBeVisible();
+      expect(page.getByTestId("pull-request-update-branch").elements()).toHaveLength(0);
       await expect
         .element(page.getByTestId("pull-request-merge-block"))
-        .toMatchTextContent("Update the branch first");
+        .toMatchTextContent("Waiting on 2 required checks");
       await expect.element(page.getByText("behind by 4")).toBeVisible();
       await expect.element(page.getByText("2 of 3 expected")).toBeVisible();
       await expect.element(page.getByText("Release Smoke")).toBeVisible();

@@ -37,6 +37,7 @@ import {
   repositoryHostOf,
   toChangeRequestProviderKind,
 } from "@threadlines/shared/sourceControl";
+import { pullRequestRequiresBranchUpdate } from "@threadlines/shared/pullRequestAutoMerge";
 import { quotePullRequestBody } from "@threadlines/shared/pullRequestAutoFix";
 import {
   GitMergeIcon,
@@ -81,6 +82,8 @@ export type PullRequestNeedsYouReason =
   | "Changes requested"
   | "Conflicts"
   | "Checks failing"
+  | "Queue failed"
+  | "Missing checks"
   | "Update branch"
   | "Approved";
 
@@ -1058,6 +1061,7 @@ export function withPullRequestRecordOnEntry(
     checksState: _checksState,
     mergeGate: _mergeGate,
     needsBranchUpdate: _needsBranchUpdate,
+    mergeQueueStatus: _mergeQueueStatus,
     ...rest
   } = entry;
   const open = record.state === "open";
@@ -1073,6 +1077,11 @@ export function withPullRequestRecordOnEntry(
       ? (record.mergeGate ?? entry.mergeGate)
       : undefined
     : entry.mergeGate;
+  const mergeQueueStatus = takesState
+    ? open
+      ? (record.mergeQueueStatus ?? entry.mergeQueueStatus)
+      : undefined
+    : entry.mergeQueueStatus;
   const needsBranchUpdate = takesState
     ? open
       ? (record.needsBranchUpdate ?? entry.needsBranchUpdate)
@@ -1093,6 +1102,7 @@ export function withPullRequestRecordOnEntry(
     ...(checksState === undefined ? {} : { checksState }),
     ...(mergeGate === undefined ? {} : { mergeGate }),
     ...(needsBranchUpdate === undefined ? {} : { needsBranchUpdate }),
+    ...(mergeQueueStatus === undefined ? {} : { mergeQueueStatus }),
   };
 }
 
@@ -1120,9 +1130,7 @@ export function withPullRequestRecordOnDetail(
   const autoMergeEnabled = open ? (record.autoMergeEnabled ?? detail.autoMergeEnabled) : false;
   const mergeGate = open ? (record.mergeGate ?? detail.mergeGate) : undefined;
   const currentNeedsBranchUpdate =
-    detail.state === "open" &&
-    (detail.mergeGate === "behind" ||
-      (detail.requiresUpToDateBranch === true && detail.baseComparison === "behind"));
+    detail.state === "open" && pullRequestRequiresBranchUpdate(detail);
   const needsBranchUpdateMoved =
     open &&
     record.needsBranchUpdate !== undefined &&
@@ -1723,9 +1731,10 @@ export function resolveNeedsYouReason(entry: PullRequestEntry): PullRequestNeeds
   if (entry.checksState === "failure") {
     return "Checks failing";
   }
-  if (!entry.isDraft && (entry.needsBranchUpdate === true || entry.mergeGate === "behind")) {
-    return "Update branch";
-  }
+  const alert = pullRequestMergeAlert(entry);
+  if (alert !== null) return alert;
+  // An approval doesn't require a second merge action once the queue is armed.
+  if (hasMergeQueue(entry) && entry.autoMergeEnabled) return null;
   if (entry.reviewDecision === "approved" && !entry.isDraft && writeAccess === "allowed") {
     return "Approved";
   }
@@ -1919,7 +1928,7 @@ function readinessRank(entry: PullRequestEntry): number {
   if (entry.mergeability === "conflicting") return 7;
   if (entry.checksState === "failure") return 6;
   if (entry.reviewDecision === "changes-requested") return 5;
-  if (entry.needsBranchUpdate === true || entry.mergeGate === "behind") return 4;
+  if (pullRequestMergeAlert(entry) !== null) return 4;
   if (entry.checksState === "pending") return 3;
   if (entry.mergeGate === "blocked") return 2;
   if (entry.reviewDecision === "approved" && entry.checksState === "success") return 0;
@@ -2090,22 +2099,28 @@ export function pullRequestConflictLabel(entry: PullRequestEntry): string | null
     : null;
 }
 
-/**
- * The words for an open non-draft row whose branch must be brought up to date
- * with its base before the host will merge it, or null otherwise.
- */
-export function pullRequestNeedsBranchUpdateLabel(
+function hasMergeQueue(entry: Pick<PullRequestEntry, "mergeQueueStatus">): boolean {
+  return entry.mergeQueueStatus !== undefined && entry.mergeQueueStatus !== "disabled";
+}
+
+/** A queue checks the combined result even when GitHub reports the head as behind. */
+export function pullRequestMergeAlert(
   entry: Pick<
     PullRequestEntry,
-    "state" | "isDraft" | "mergeability" | "mergeGate" | "needsBranchUpdate"
+    | "state"
+    | "isDraft"
+    | "mergeability"
+    | "mergeGate"
+    | "needsBranchUpdate"
+    | "mergeQueueStatus"
+    | "autoMergeEnabled"
   >,
-): string | null {
-  return entry.state === "open" &&
-    !entry.isDraft &&
-    entry.mergeability !== "conflicting" &&
-    (entry.needsBranchUpdate === true || entry.mergeGate === "behind")
-    ? "Update branch"
-    : null;
+): "Update branch" | "Queue failed" | "Missing checks" | null {
+  if (entry.state !== "open" || entry.isDraft || entry.mergeability === "conflicting") return null;
+  if (entry.mergeQueueStatus === "failed" && !entry.autoMergeEnabled) return "Queue failed";
+  if (entry.mergeQueueStatus === "missing-checks") return "Missing checks";
+  if (hasMergeQueue(entry)) return null;
+  return entry.needsBranchUpdate === true || entry.mergeGate === "behind" ? "Update branch" : null;
 }
 
 /**
@@ -2121,6 +2136,8 @@ export function pullRequestBlockedLabel(
     | "mergeability"
     | "mergeGate"
     | "needsBranchUpdate"
+    | "mergeQueueStatus"
+    | "autoMergeEnabled"
     | "checksState"
     | "reviewDecision"
   >,
@@ -2128,7 +2145,8 @@ export function pullRequestBlockedLabel(
   return entry.state === "open" &&
     !entry.isDraft &&
     entry.mergeability !== "conflicting" &&
-    entry.needsBranchUpdate !== true &&
+    pullRequestMergeAlert(entry) === null &&
+    entry.mergeQueueStatus !== "queued" &&
     entry.mergeGate === "blocked" &&
     entry.checksState !== "failure" &&
     entry.checksState !== "pending" &&
@@ -2517,6 +2535,7 @@ export function resolvePullRequestMergeBlock(
       Pick<
         PullRequestDetail,
         | "mergeGate"
+        | "mergeQueue"
         | "checks"
         | "reviewDecision"
         | "baseComparison"
@@ -2533,10 +2552,10 @@ export function resolvePullRequestMergeBlock(
   if (detail.mergeability === "conflicting") {
     return "Resolve the conflicts first";
   }
-  if (detail.mergeGate === "behind") {
+  if (detail.mergeGate === "behind" && detail.mergeQueue === undefined) {
     return "Update the branch first";
   }
-  if (detail.mergeGate === "blocked") {
+  if (detail.mergeGate === "blocked" || detail.mergeGate === "behind") {
     const summary = summarizePullRequestChecks(detail.checks ?? []);
     const running = summary.pending - summary.expected;
     if (running > 0) {
@@ -2545,7 +2564,7 @@ export function resolvePullRequestMergeBlock(
     if (summary.failing > 0) {
       return summary.failing === 1 ? "A check failed" : "Checks failed";
     }
-    if (detail.requiresUpToDateBranch === true && detail.baseComparison === "behind") {
+    if (pullRequestRequiresBranchUpdate(detail)) {
       return "Update the branch first";
     }
     if (summary.expected > 0) {
@@ -2565,7 +2584,7 @@ export function resolvePullRequestMergeBlock(
     ) {
       return "Needs an approving review";
     }
-    return "Blocked by branch rules";
+    return detail.mergeGate === "behind" ? null : "Blocked by branch rules";
   }
   return null;
 }

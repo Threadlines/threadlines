@@ -18,6 +18,7 @@ import type {
 } from "@threadlines/contracts";
 import {
   resolvePullRequestAutoMergeStep,
+  pullRequestRequiresBranchUpdate,
   resolvePullRequestAutomationHold,
   type PullRequestAutoMergeStep,
   type PullRequestAutomationHold,
@@ -337,12 +338,10 @@ export function composerNeedsBranchUpdate(
     | "mergeQueue"
   >,
 ): boolean {
-  if (detail.state !== "open" || detail.mergeability === "conflicting" || isInMergeQueue(detail)) {
-    return false;
-  }
   return (
-    detail.mergeGate === "behind" ||
-    (detail.requiresUpToDateBranch === true && detail.baseComparison === "behind")
+    detail.state === "open" &&
+    detail.mergeability !== "conflicting" &&
+    pullRequestRequiresBranchUpdate(detail)
   );
 }
 

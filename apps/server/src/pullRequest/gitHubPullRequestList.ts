@@ -12,6 +12,7 @@ import {
   type PullRequestChecksState,
   type PullRequestMergeability,
   type PullRequestMergeGate,
+  type PullRequestMergeQueueStatus,
   type PullRequestReviewDecision,
   type PullRequestState,
 } from "@threadlines/contracts";
@@ -90,6 +91,9 @@ export interface GitHubPullRequestListRow {
   readonly mergeability?: PullRequestMergeability;
   /** Absent while the host is still deciding after a push, or on an older CLI. */
   readonly mergeGate?: PullRequestMergeGate;
+  readonly mergeQueueStatus?: PullRequestMergeQueueStatus;
+  /** Kept locally to match required checks without a separate read for each PR. */
+  readonly reportedChecks?: ReadonlyArray<PullRequestCheck>;
   /** Auto-merge or queue membership; absent where neither was reported. */
   readonly autoMergeEnabled?: boolean;
   readonly labels: ReadonlyArray<{ readonly name: string; readonly color: string | null }>;
@@ -538,6 +542,9 @@ export function normalizeGitHubPullRequestListRow(
     ...(checksState === undefined ? {} : { checksState }),
     ...(mergeability === undefined ? {} : { mergeability }),
     ...(mergeGate === undefined ? {} : { mergeGate }),
+    ...(mergeGate !== "clear" && raw.statusCheckRollup != null
+      ? { reportedChecks: normalizeChecks(raw.statusCheckRollup) }
+      : {}),
     // A CLI too old for the field leaves it absent, which is "the host did not
     // say" rather than "auto-merge is off".
     ...(raw.isInMergeQueue === true

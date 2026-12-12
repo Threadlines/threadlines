@@ -50,6 +50,29 @@ describe("resolvePullRequestAutoMergeStep", () => {
     expect(resolvePullRequestAutoMergeStep(input())).toEqual({ kind: "merge" });
   });
 
+  it("hands a behind head to the queue only after other requirements pass", () => {
+    const behind = {
+      mergeQueue: { position: null },
+      mergeGate: "behind",
+      requiresUpToDateBranch: true,
+      baseComparison: "behind",
+    };
+    expect(resolvePullRequestAutoMergeStep(input(behind))).toEqual({ kind: "merge" });
+    for (const blocked of [
+      { reviewDecision: "review-required" },
+      { reviewDecision: "changes-requested" },
+      { mergeQueue: { position: 2 } },
+      { mergeGate: "blocked" },
+      { requiresConversationResolution: true, unresolvedThreadCount: 1 },
+      { checks: [{ expected: true, status: "pending" }] },
+    ]) {
+      expect(resolvePullRequestAutoMergeStep(input({ ...behind, ...blocked })).kind).toBe("wait");
+    }
+    expect(resolvePullRequestAutoMergeStep(input({ ...behind, checksState: "failure" })).kind).toBe(
+      "stop",
+    );
+  });
+
   it("holds off right after a push, when the host may not have listed every check yet", () => {
     expect(resolvePullRequestAutoMergeStep(input({}, { now: SETTLED - 1 }))).toEqual({
       kind: "wait",
