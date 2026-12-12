@@ -67,7 +67,10 @@ function readDuePullRequests(queryClient: QueryClient): void {
     if (intervalMs === null) continue;
     // A failed read counts as a read, or a host that refuses would be asked
     // again on every tick.
-    const lastReadAt = Math.max(query?.dataUpdatedAt ?? 0, query?.errorUpdatedAt ?? 0);
+    const lastReadAt = Math.max(
+      (query?.dataUpdatedAt ?? 0) - (data?.cacheAgeMs ?? 0),
+      query?.errorUpdatedAt ?? 0,
+    );
     entries.push({
       value: options,
       batchKey: `${pullRequest.environmentId}|${pullRequest.projectId}|${host ?? ""}|${pullRequest.repository.toLowerCase()}`,

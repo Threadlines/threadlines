@@ -247,6 +247,7 @@ export function PullRequestsView({
 
   const snapshot = usePullRequestLists({
     state,
+    showProgress: true,
     refetchIntervalMs: PULL_REQUEST_PAGE_REFETCH_INTERVAL_MS,
   });
 
@@ -662,7 +663,7 @@ export function PullRequestsView({
     if (snapshot.environments.length === 0) {
       return <PullRequestsEmpty description="Pull requests need a newer Threadlines server." />;
     }
-    if (snapshot.isPending) {
+    if (snapshot.isPending && visibleEntries.length === 0) {
       return <PullRequestsLoadingSkeleton />;
     }
     // Every computer failed, so the page itself says so and the notice above

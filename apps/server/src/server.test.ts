@@ -204,7 +204,10 @@ import * as VcsProvisioningService from "./vcs/VcsProvisioningService.ts";
 import * as GitAuthRemediationService from "./git/GitAuthRemediationService.ts";
 import * as GitWorkflowService from "./git/GitWorkflowService.ts";
 import { IssueService } from "./issue/IssueService.ts";
-import { PullRequestService } from "./pullRequest/PullRequestService.ts";
+import {
+  PullRequestService,
+  type PullRequestServiceShape,
+} from "./pullRequest/PullRequestService.ts";
 import * as PullRequestObservations from "./pullRequest/PullRequestObservations.ts";
 import * as SourceControlRepositoryService from "./sourceControl/SourceControlRepositoryService.ts";
 import { ServerSecretStoreLive } from "./auth/Layers/ServerSecretStore.ts";
@@ -643,6 +646,7 @@ const buildAppUnderTest = (options?: {
     computerLinks?: Partial<ComputerLinksShape>;
     scheduledTasks?: Partial<ScheduledTasksShape>;
     themeLibrary?: Partial<ThemeLibraryShape>;
+    pullRequests?: Partial<PullRequestServiceShape>;
     linkRequests?: Partial<LinkRequestsShape>;
     checkpointDiffQuery?: Partial<CheckpointDiffQueryShape>;
     projectMedia?: Partial<ProjectMediaShape>;
@@ -1127,7 +1131,7 @@ const buildAppUnderTest = (options?: {
           Layer.mock(SourceControlRepositoryService.SourceControlRepositoryService)({
             ...options?.layers?.sourceControlRepositoryService,
           }),
-          Layer.mock(PullRequestService)({}),
+          Layer.mock(PullRequestService)({ ...options?.layers?.pullRequests }),
           Layer.mock(IssueService)({}),
           PullRequestObservations.layer,
         ),
@@ -2992,6 +2996,73 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       );
       assert.deepEqual(Option.getOrUndefined(snapshot)?.entries, [entry]);
       assert.equal(renamed.name, "Borealis");
+    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  );
+
+  it.effect("sends each PR once over the list stream and includes all rows on a cache hit", () =>
+    Effect.gen(function* () {
+      const row = {
+        provider: "github",
+        projectId: defaultProjectId,
+        projectTitle: "Example",
+        repository: "octocat/example",
+        number: 1,
+        title: "Update docs",
+        url: "https://github.com/octocat/example/pull/1",
+        author: null,
+        headBranch: "docs",
+        baseBranch: "main",
+        state: "open",
+        isDraft: false,
+        additions: 1,
+        deletions: 0,
+        createdAt: "2026-01-01T00:00:00.000Z",
+        updatedAt: "2026-01-01T00:00:00.000Z",
+        viewerIsAuthor: true,
+        viewerReviewRequested: false,
+        labels: [],
+        origin: "workspace",
+      } as const;
+      const authored = {
+        ...row,
+        origin: "authored" as const,
+        repository: "octocat/other",
+        url: "https://github.com/octocat/other/pull/1",
+      };
+      const result = { viewer: "ada", entries: [row, authored], errors: [] };
+      const received = yield* Deferred.make<void>();
+      let cached = false;
+      yield* buildAppUnderTest({
+        layers: {
+          pullRequests: {
+            list: (_, publish) =>
+              Effect.gen(function* () {
+                if (!cached) {
+                  publish?.({ kind: "project", index: 0, viewer: result.viewer, entries: [row] });
+                  yield* Deferred.await(received);
+                  cached = true;
+                }
+                return result;
+              }),
+          },
+        },
+      });
+      const wsUrl = yield* getWsServerUrl("/ws");
+      const read = Effect.scoped(
+        withWsRpcClient(wsUrl, (client) =>
+          client[WS_METHODS.pullRequestsStreamList]({ state: "open" }).pipe(
+            Stream.tap((event) =>
+              event.kind === "project" ? Deferred.succeed(received, undefined) : Effect.void,
+            ),
+            Stream.runCollect,
+          ),
+        ),
+      );
+      assert.deepEqual(yield* read, [
+        { kind: "project", index: 0, viewer: "ada", entries: [row] },
+        { kind: "complete", result: { ...result, entries: [authored] } },
+      ]);
+      assert.deepEqual(yield* read, [{ kind: "complete", result }]);
     }).pipe(Effect.provide(NodeHttpServer.layerTest)),
   );
 

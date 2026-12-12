@@ -380,6 +380,7 @@ import {
   PullRequestDiffResult,
   PullRequestListInput,
   PullRequestListResult,
+  PullRequestListProgress,
   PullRequestLookupInput,
   PullRequestLookupResult,
   PullRequestObservation,
@@ -745,6 +746,7 @@ export const WS_METHODS = {
 
   // Pull request methods
   pullRequestsList: "pullRequests.list",
+  pullRequestsStreamList: "pullRequests.streamList",
   pullRequestsLookup: "pullRequests.lookup",
   pullRequestsSubscribeObservations: "pullRequests.subscribeObservations",
   pullRequestsDetail: "pullRequests.detail",
@@ -1975,6 +1977,13 @@ export const WsGitApplyAuthRemediationRpc = Rpc.make(WS_METHODS.gitApplyAuthReme
 export const WsPullRequestsListRpc = Rpc.make(WS_METHODS.pullRequestsList, {
   payload: PullRequestListInput,
   success: PullRequestListResult,
+  error: PullRequestServiceError,
+});
+
+export const WsPullRequestsStreamListRpc = Rpc.make(WS_METHODS.pullRequestsStreamList, {
+  payload: PullRequestListInput,
+  success: PullRequestListProgress,
+  stream: true,
   error: PullRequestServiceError,
 });
 
@@ -3893,6 +3902,7 @@ export const WsSwarmRpcGroup = RpcGroup.make(
  */
 export const WsPullRequestsRpcGroup = RpcGroup.make(
   WsPullRequestsListRpc,
+  WsPullRequestsStreamListRpc,
   WsPullRequestsLookupRpc,
   WsPullRequestsSubscribeObservationsRpc,
   WsPullRequestsDetailRpc,

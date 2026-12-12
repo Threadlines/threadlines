@@ -2797,6 +2797,10 @@ export interface EnvironmentApi {
   };
   pullRequests: {
     list: (input: PullRequestListInput) => Promise<PullRequestListResult>;
+    streamList?: (
+      input: PullRequestListInput,
+      onProgress: (partial: PullRequestListResult) => void,
+    ) => Promise<PullRequestListResult>;
     lookup: (input: PullRequestLookupInput) => Promise<PullRequestLookupResult>;
     detail: (input: PullRequestDetailInput) => Promise<PullRequestDetail>;
     activity: (input: PullRequestActivityInput) => Promise<PullRequestActivity>;

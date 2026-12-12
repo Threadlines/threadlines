@@ -45,6 +45,28 @@ describe("pull request lookups", () => {
     vi.useRealTimers();
   });
 
+  it("keeps only the remaining lifetime of a cached answer even when the clocks differ", async () => {
+    const lookup = vi.fn(async (input: PullRequestLookupInput) => ({
+      supported: true,
+      answers: input.items.map((item) => ({
+        item,
+        answeredAt: "2026-10-25T14:00:00.000Z",
+        cacheAgeMs: 20_000,
+        pullRequest: null,
+      })),
+    }));
+    vi.mocked(ensureEnvironmentApi).mockReturnValue({ pullRequests: { lookup } } as never);
+    const client = new QueryClient();
+    const fetch = () => client.fetchQuery(pullRequestLookupQueryOptions(lookupRequest(1)));
+    await fetch();
+    vi.setSystemTime(Date.now() + 9_999);
+    await fetch();
+    expect(lookup).toHaveBeenCalledTimes(1);
+    vi.setSystemTime(Date.now() + 1);
+    await fetch();
+    expect(lookup).toHaveBeenCalledTimes(2);
+  });
+
   it("asks the host again only about answers that can still move", async () => {
     const asked: number[] = [];
     const lookup = vi.fn(

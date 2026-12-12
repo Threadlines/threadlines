@@ -26,6 +26,8 @@ import {
   CommandId,
   type OrchestrationCommand,
   type GitActionProgressEvent,
+  type PullRequestListProgress,
+  type PullRequestServiceError,
   type GitManagerServiceError,
   OrchestrationDispatchCommandError,
   OrchestrationEstimateThreadStorageError,
@@ -1506,6 +1508,34 @@ const PullRequestsRpcLayer = WsPullRequestsRpcGroup.toLayer(
         observeRpcEffect(WS_METHODS.pullRequestsList, pullRequests.list(input), {
           "rpc.aggregate": "pullRequests",
         }),
+      [WS_METHODS.pullRequestsStreamList]: (input) =>
+        observeRpcStream(
+          WS_METHODS.pullRequestsStreamList,
+          Stream.callback<PullRequestListProgress, PullRequestServiceError>((queue) => {
+            let sentProjects = false;
+            return pullRequests
+              .list(input, (project) => {
+                sentProjects = true;
+                Queue.offerUnsafe(queue, project);
+              })
+              .pipe(
+                Effect.matchCauseEffect({
+                  onFailure: (cause) => Queue.failCause(queue, cause),
+                  onSuccess: (result) =>
+                    Queue.offer(queue, {
+                      kind: "complete",
+                      result: sentProjects
+                        ? {
+                            ...result,
+                            entries: result.entries.filter((entry) => entry.origin !== "workspace"),
+                          }
+                        : result,
+                    }).pipe(Effect.andThen(Queue.end(queue)), Effect.asVoid),
+                }),
+              );
+          }),
+          { "rpc.aggregate": "pullRequests" },
+        ),
       [WS_METHODS.pullRequestsLookup]: (input) =>
         observeRpcEffect(WS_METHODS.pullRequestsLookup, pullRequests.lookup(input), {
           "rpc.aggregate": "pullRequests",
