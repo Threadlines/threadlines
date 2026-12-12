@@ -162,6 +162,9 @@ export const runToolUseCase = (input: {
   Effect.gen(function* () {
     const serverSettings = {
       ...EVAL_SERVER_SETTINGS,
+      ...(input.testCase.enableComputerTools
+        ? { enableComputerUse: true, enableChromeControl: true }
+        : {}),
       ...(input.testCase.enableAgentPages === true ? { enableAgentPages: true } : {}),
     };
     const server = yield* Effect.acquireRelease(

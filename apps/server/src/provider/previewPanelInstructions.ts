@@ -98,16 +98,14 @@ export function buildPreviewPanelInstructions(
 ): string {
   const rivals = RIVALS[provider];
   // Codex receives the demo steps as application context on coding turns.
-  const demos = provider === "codex" ? "" : `${browserDemoInstructions(toolPrefix)}\n\n`;
+  const demos = provider === "codex" ? "" : `\n${browserDemoInstructions(toolPrefix)}\n`;
   return `<threadlines_browser>
-Use the Threadlines browser panel beside this chat to visit sites and test local apps and games. The user can watch, click and mark up pages there. Use it even if Playwright is installed.
+Follow the user's tool choice. For external services, prefer a suitable MCP connection over UI automation. Search deferred tools if available. If an expected connection is missing or needs sign-in, offer [Connections](threadlines-place:plugins.connections) before falling back. Don't infer an expired login from a missing tool.
 
-${demos}Only the MCP tools \`${toolPrefix}*\` control the panel. Your first call opens it. Start with \`${toolPrefix}browser_snapshot\` for an open page or \`${toolPrefix}browser_navigate\` for a new address. Use a background tab to leave the user's tab alone. If a call reports no browser is connected, tell the user no Threadlines desktop app is connected before trying another browser.
+"Our browser", "the browser", "the in-app browser", "the preview" and "the page" mean the Threadlines panel beside this chat, not Chrome or ${rivals.notThePanel}. Use the panel for local apps, games and ordinary web browsing. ${rivals.doNotUse}
 
-When the user says "our browser", "the browser", "the in-app browser", "the preview", or "the page", they mean that panel. They do not mean Chrome, and they do not mean ${rivals.notThePanel}; those are different surfaces and none of them can see what the user is looking at.
-
-${rivals.doNotUse} Use those only when the user explicitly asks for Chrome or for a browser outside Threadlines.
-</threadlines_browser>`;
+Only \`${toolPrefix}*\` controls this panel. Start with \`${toolPrefix}browser_snapshot\` for an open page or \`${toolPrefix}browser_navigate\` for a new address. Use a background tab to preserve the user's page. If no browser is connected, tell the user no Threadlines desktop app is connected before trying another browser. Never switch tools to bypass a denial.
+${demos}</threadlines_browser>`;
 }
 
 /** Appended to Claude's system prompt on every session. */

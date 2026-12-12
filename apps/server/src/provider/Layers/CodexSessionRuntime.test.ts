@@ -236,6 +236,36 @@ function makeThreadOpenResponse(
 }
 
 describe("buildTurnStartParams", () => {
+  const panelContext = {
+    threadlines_controls: {
+      kind: "application",
+      value: CODEX_PREVIEW_PANEL_DEVELOPER_INSTRUCTIONS,
+    },
+  };
+
+  it("delivers the attached Chrome and Mac tools to Codex even without a collaboration mode", () => {
+    for (const mode of ["default", "plan", undefined] as const) {
+      const params = Effect.runSync(
+        buildTurnStartParams({
+          threadId: "provider-thread-controls",
+          runtimeMode: "full-access",
+          ...(mode ? { interactionMode: mode } : {}),
+          computerTools: true,
+        }),
+      );
+      const controls = params.additionalContext?.threadlines_controls;
+      assert.equal(controls?.kind, "application");
+      assert.ok(controls?.value.includes("mcp__threadlines_browser__browser_snapshot"));
+      assert.ok(controls?.value.includes("threadlines-place:plugins.connections"));
+      assert.ok(controls?.value.includes("mcp__threadlines_computer__chrome_connect"));
+      assert.ok(controls?.value.includes("mcp__threadlines_computer__computer_apps"));
+      assert.equal(
+        Boolean(params.additionalContext?.threadlines_browser_demos),
+        mode === "default",
+      );
+    }
+  });
+
   it("preserves native audio on starts and steers and sends Persistent as a Codex effort", () => {
     const attachments = [{ type: "localAudio", path: "/tmp/clip.wav" }] as const;
     const threadId = "provider-audio";
@@ -269,12 +299,13 @@ describe("buildTurnStartParams", () => {
         runtimeMode: "full-access",
         prompt: "What does this do?",
         interactionMode: "default",
+        computerTools: true,
         lockdown: true,
       }),
     );
     assert.equal(params.approvalPolicy, "never");
     assert.deepStrictEqual(params.sandboxPolicy, { type: "readOnly" });
-    assert.equal(params.additionalContext, undefined);
+    assert.deepStrictEqual(params.additionalContext, {});
   });
 
   it("includes plan collaboration mode when requested", () => {
@@ -310,12 +341,13 @@ describe("buildTurnStartParams", () => {
       ],
       model: "gpt-5.3-codex",
       effort: "medium",
+      additionalContext: panelContext,
       collaborationMode: {
         mode: "plan",
         settings: {
           model: "gpt-5.3-codex",
           reasoning_effort: "medium",
-          developer_instructions: `${CODEX_PLAN_MODE_DEVELOPER_INSTRUCTIONS}\n\n${CODEX_PREVIEW_PANEL_DEVELOPER_INSTRUCTIONS}\n\n${FILE_LINK_INSTRUCTIONS}`,
+          developer_instructions: `${CODEX_PLAN_MODE_DEVELOPER_INSTRUCTIONS}\n\n${FILE_LINK_INSTRUCTIONS}`,
         },
       },
     });
@@ -356,6 +388,7 @@ describe("buildTurnStartParams", () => {
         },
       ],
       additionalContext: {
+        ...panelContext,
         threadlines_browser_demos: { kind: "application", value: browserDemoInstructions() },
       },
       model: "gpt-5.3-codex",
@@ -363,7 +396,7 @@ describe("buildTurnStartParams", () => {
         mode: "default",
         settings: {
           model: "gpt-5.3-codex",
-          developer_instructions: `${CODEX_DEFAULT_MODE_DEVELOPER_INSTRUCTIONS}\n\n${CODEX_PREVIEW_PANEL_DEVELOPER_INSTRUCTIONS}\n\n${FILE_LINK_INSTRUCTIONS}`,
+          developer_instructions: `${CODEX_DEFAULT_MODE_DEVELOPER_INSTRUCTIONS}\n\n${FILE_LINK_INSTRUCTIONS}`,
         },
       },
     });
@@ -418,7 +451,7 @@ describe("buildTurnStartParams", () => {
 
     const normal = instructionsOf({});
     assert.ok(normal.includes("`mcp__threadlines_room__schedule_create`"));
-    assert.ok(normal.includes("<threadlines_browser>"));
+    assert.ok(!normal.includes("<threadlines_browser>"));
 
     const lockedDown = instructionsOf({ lockdown: true });
     assert.ok(!lockedDown.includes("<threadlines_schedules>"));
@@ -454,6 +487,7 @@ describe("buildTurnStartParams", () => {
     );
 
     assert.deepStrictEqual(params, {
+      additionalContext: panelContext,
       threadId: "provider-thread-1",
       approvalPolicy: "untrusted",
       approvalsReviewer: "user",
@@ -479,6 +513,7 @@ describe("buildTurnStartParams", () => {
     );
 
     assert.deepStrictEqual(params, {
+      additionalContext: panelContext,
       threadId: "provider-thread-1",
       approvalPolicy: "on-request",
       approvalsReviewer: "auto_review",
