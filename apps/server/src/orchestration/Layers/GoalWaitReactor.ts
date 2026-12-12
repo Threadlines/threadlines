@@ -145,10 +145,12 @@ export const make = Effect.gen(function* () {
     threadId: ThreadId,
     flags: SyncFlags,
   ) {
-    const thread = yield* projectionSnapshotQuery.getThreadDetailById(threadId).pipe(
-      Effect.map(Option.getOrUndefined),
-      Effect.orElseSucceed(() => undefined),
-    );
+    const thread = yield* projectionSnapshotQuery
+      .getThreadDetailById(threadId, { requireGoal: true })
+      .pipe(
+        Effect.map(Option.getOrUndefined),
+        Effect.orElseSucceed(() => undefined),
+      );
     if (thread === undefined || thread.goal === null || thread.deletedAt !== null) return;
     const scheduleAnswerWaiting = (yield* scheduleWaiting).has(threadId);
     // The decider decides again, from the thread as it stands then; this

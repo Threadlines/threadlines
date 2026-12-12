@@ -472,6 +472,7 @@ const ThreadIdLookupInput = Schema.Struct({
 const ThreadRowLookupInput = Schema.Struct({
   threadId: ThreadId,
   includeArchived: Schema.optional(Schema.Boolean),
+  requireGoal: Schema.optional(Schema.Boolean),
 });
 const WorkspacePathLookupInput = Schema.Struct({
   path: Schema.String,
@@ -2010,7 +2011,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
   const getActiveThreadRowById = SqlSchema.findOneOption({
     Request: ThreadRowLookupInput,
     Result: ProjectionThreadDbRowSchema,
-    execute: ({ threadId, includeArchived }) =>
+    execute: ({ threadId, includeArchived, requireGoal }) =>
       sql`
         SELECT
           thread_id AS "threadId",
@@ -2083,6 +2084,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
         WHERE thread_id = ${threadId}
           AND deleted_at IS NULL
           AND (archived_at IS NULL OR ${includeArchived === true ? 1 : 0} = 1)
+          AND (${requireGoal === true ? 1 : 0} = 0 OR goal IS NOT NULL)
         LIMIT 1
       `,
   });
@@ -2332,7 +2334,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
     execute: ({ threadId }) =>
       sql`
         WITH limited_activities AS (
-          SELECT *
+          SELECT rowid AS activity_rowid
           FROM projection_thread_activities
           WHERE thread_id = ${threadId}
           ORDER BY
@@ -2341,56 +2343,20 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
             created_at DESC,
             activity_id DESC
           LIMIT ${MAX_THREAD_ACTIVITIES}
-        ), retained_candidates AS (
-          SELECT * FROM limited_activities
-          UNION
-          SELECT * FROM projection_thread_activities
+        ), latest_plan AS (
+          SELECT rowid AS activity_rowid, turn_id
+          FROM projection_thread_activities
           WHERE thread_id = ${threadId}
-            AND kind IN (
-              'approval.requested', 'approval.resolved', 'provider.approval.respond.failed',
-              'user-input.requested', 'user-input.resolved', 'provider.user-input.respond.failed'
-            )
-          UNION
-          SELECT * FROM (
-            SELECT *
-            FROM projection_thread_activities
-            WHERE thread_id = ${threadId}
-              AND kind = 'turn.plan.updated'
-            ORDER BY
-              event_sequence DESC,
-              sequence DESC,
-              created_at DESC,
-              activity_id DESC
-            LIMIT 1
-          )
-          UNION
-          -- The rest of the latest plan's turn among the newest plan updates
-          -- (see retainThreadActivities).
-          SELECT *
-          FROM (
-            SELECT *
-            FROM projection_thread_activities
-            WHERE thread_id = ${threadId}
-              AND kind = 'turn.plan.updated'
-            ORDER BY
-              event_sequence DESC,
-              sequence DESC,
-              created_at DESC,
-              activity_id DESC
-            LIMIT ${MAX_RETAINED_PLAN_UPDATES}
-          )
-          WHERE turn_id = (
-            SELECT turn_id
-            FROM projection_thread_activities
-            WHERE thread_id = ${threadId}
-              AND kind = 'turn.plan.updated'
-            ORDER BY
-              event_sequence DESC,
-              sequence DESC,
-              created_at DESC,
-              activity_id DESC
-            LIMIT 1
-          )
+            AND kind = 'turn.plan.updated'
+          ORDER BY event_sequence DESC, sequence DESC, created_at DESC, activity_id DESC
+          LIMIT 1
+        ), recent_plans AS (
+          SELECT rowid AS activity_rowid, turn_id
+          FROM projection_thread_activities
+          WHERE thread_id = ${threadId}
+            AND kind = 'turn.plan.updated'
+          ORDER BY event_sequence DESC, sequence DESC, created_at DESC, activity_id DESC
+          LIMIT ${MAX_RETAINED_PLAN_UPDATES}
         )
         SELECT
           activity_id AS "activityId",
@@ -2405,7 +2371,25 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           payload_json AS "payload",
           sequence,
           created_at AS "createdAt"
-        FROM retained_candidates
+        FROM projection_thread_activities
+        -- IN handles overlapping ids before SQLite reads the activity payloads.
+        WHERE rowid IN (
+          SELECT activity_rowid FROM limited_activities
+          UNION ALL
+          SELECT rowid FROM projection_thread_activities
+          WHERE thread_id = ${threadId}
+            AND kind IN (
+              'approval.requested', 'approval.resolved', 'provider.approval.respond.failed',
+              'user-input.requested', 'user-input.resolved', 'provider.user-input.respond.failed'
+            )
+          UNION ALL
+          -- Keep the newest plan even when it has no turn. Also keep recent
+          -- updates for that turn, as in retainThreadActivities.
+          SELECT activity_rowid FROM latest_plan
+          UNION ALL
+          SELECT activity_rowid FROM recent_plans
+          WHERE turn_id = (SELECT turn_id FROM latest_plan)
+        )
         ORDER BY
           event_sequence ASC,
           sequence ASC,
@@ -4321,12 +4305,8 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
     options,
   ) =>
     Effect.gen(function* () {
-      // An archived (unless asked for), deleted or unknown thread answers none
-      // before the eight detail reads below, the activity history among them.
-      const threadRow = yield* getActiveThreadRowById({
-        threadId,
-        ...(options?.includeArchived === true ? { includeArchived: true } : {}),
-      }).pipe(
+      // Check eligibility before loading messages, activities and other history.
+      const threadRow = yield* getActiveThreadRowById({ ...options, threadId }).pipe(
         Effect.mapError(
           toPersistenceSqlOrDecodeError(
             "ProjectionSnapshotQuery.getThreadDetailById:getThread:query",
