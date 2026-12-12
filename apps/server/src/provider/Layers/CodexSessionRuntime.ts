@@ -96,6 +96,7 @@ import {
   CODEX_PREVIEW_PANEL_DEVELOPER_INSTRUCTIONS,
 } from "../CodexDeveloperInstructions.ts";
 import { agentGitGuardLookup } from "../agentGitGuardLookup.ts";
+import { browserDemoInstructions } from "../previewPanelInstructions.ts";
 import { FILE_LINK_INSTRUCTIONS } from "../fileLinkInstructions.ts";
 import { processExit, type TrackedAgentProcess } from "../agentProcessLedger.ts";
 import {
@@ -933,6 +934,15 @@ export function buildTurnStartParams(input: {
   return decodeCodexTurnStartParams({
     threadId: input.threadId,
     input: turnInput,
+    // Codex 0.177.3 can store collaboration instructions without delivering
+    // them to the model. Application context reaches the agent on resumed turns too.
+    ...(!input.lockdown && input.interactionMode === "default"
+      ? {
+          additionalContext: {
+            threadlines_browser_demos: { kind: "application", value: browserDemoInstructions() },
+          },
+        }
+      : {}),
     ...(input.clientUserMessageId ? { clientUserMessageId: input.clientUserMessageId } : {}),
     approvalPolicy: config.approvalPolicy,
     ...(config.approvalsReviewer ? { approvalsReviewer: config.approvalsReviewer } : {}),

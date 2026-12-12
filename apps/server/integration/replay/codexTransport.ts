@@ -89,7 +89,10 @@ function normalizeCodexFrame(frame: unknown): unknown {
   const normalized: Record<string, unknown> = isRequest(value) ? rest : { ...value };
   if (value.method === "turn/start") {
     const params = normalized.params as
-      | { collaborationMode?: { settings?: Record<string, unknown> } }
+      | {
+          collaborationMode?: { settings?: Record<string, unknown> };
+          additionalContext?: Record<string, unknown>;
+        }
       | undefined;
     const settings = params?.collaborationMode?.settings;
     if (settings !== undefined && "developer_instructions" in settings) {
@@ -100,6 +103,13 @@ function normalizeCodexFrame(frame: unknown): unknown {
           settings: { ...settings, developer_instructions: "<ignored>" },
         },
       };
+    }
+    // Earlier recordings predate the browser instructions in application context.
+    // Keep comparing any other context the client sends.
+    if (params?.additionalContext?.threadlines_browser_demos) {
+      const { threadlines_browser_demos: _demos, ...other } = params.additionalContext;
+      const { additionalContext: _context, ...rest } = normalized.params as Record<string, unknown>;
+      normalized.params = Object.keys(other).length ? { ...rest, additionalContext: other } : rest;
     }
   }
   if (value.method === "initialize") {

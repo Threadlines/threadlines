@@ -7,10 +7,17 @@ export function createPreviewClip(contents: WebContents, token: string, onClose:
   let pending: ((frame: string) => void) | undefined;
   let stopped = false;
   let nextPaint = 0;
+  let requestedRepaint = false;
   let lastPoll = Date.now();
   const heartbeat = setInterval(() => {
-    if (Date.now() - lastPoll > 10_000) stop();
-    else pending?.("");
+    if (Date.now() - lastPoll > 10_000) return stop();
+    if (pending && nextPaint === 0 && !requestedRepaint) {
+      // After a screenshot and reload, a hidden page can report visible but send
+      // no frames. One capture wakes the compositor. Only live frames enter the clip.
+      requestedRepaint = true;
+      void contents.capturePage().catch(() => {});
+    }
+    pending?.("");
   }, 1000);
 
   function stop() {
