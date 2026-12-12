@@ -72,6 +72,7 @@ import {
   resolveTextGenerationBackupModelSelectionState,
 } from "../../modelSelection";
 import { ensureLocalApi, readLocalApi } from "../../localApi";
+import { compareNames } from "../../lib/nameSort";
 import { useShallow } from "zustand/react/shallow";
 import {
   selectBootstrapCompleteForActiveEnvironment,
@@ -2445,7 +2446,10 @@ export function ArchivedThreadsPanel({ hostedStatic }: { readonly hostedStatic: 
       });
     }
 
-    return { groups: [...groupsByProjectKey.values()], threads };
+    const groups = [...groupsByProjectKey.values()].toSorted((left, right) =>
+      compareNames(left.projectName, right.projectName),
+    );
+    return { groups, threads };
   }, [archivedThreads, archivedThreadDeleteAgeDays]);
 
   const archivedDeleteSelectionByEnvironment = useMemo(() => {

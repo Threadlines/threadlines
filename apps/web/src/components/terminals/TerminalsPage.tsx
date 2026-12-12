@@ -32,6 +32,7 @@ import { resolveShortcutCommand, shortcutLabelForCommand } from "../../keybindin
 import { isTerminalFocused } from "../../lib/terminalFocus";
 import { cn, randomUUID } from "../../lib/utils";
 import { isKeyboardOwnedByDialog } from "../../commands/shortcutBlock";
+import { sortByName } from "../../lib/nameSort";
 import { useServerKeybindings } from "../../rpc/serverState";
 import { selectWorkspaceProjectsAcrossEnvironments, useStore } from "../../store";
 import { useCommandHandlers } from "../../commands/commandHandlers";
@@ -318,7 +319,7 @@ function TerminalsProjectPicker({
                   Open tabs (no project)
                 </MenuItem>
               ) : null}
-              {entry.projects.map((candidate) => {
+              {sortByName(entry.projects).map((candidate) => {
                 const selected = projectKeyOf(candidate) === selectedKey;
                 return (
                   <MenuItem

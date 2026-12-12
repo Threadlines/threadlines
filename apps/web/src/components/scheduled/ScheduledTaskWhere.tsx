@@ -3,6 +3,7 @@ import { roomAgentKey } from "@threadlines/shared/threadParticipants";
 import { MessagesSquareIcon } from "lucide-react";
 
 import type { ScheduledTaskEnvironment } from "../../lib/scheduledTasksState";
+import { compareNames } from "../../lib/nameSort";
 import type { Project, SidebarThreadSummary } from "../../types";
 import { ProjectFavicon } from "../ProjectFavicon";
 import { InlinePickerTrigger } from "../ui/inline-picker";
@@ -57,6 +58,9 @@ export function TaskProjectHeading({
   readonly selected: Project | undefined;
   readonly onSelect: (project: Project) => void;
 }) {
+  const choices = projects.toSorted((left, right) =>
+    compareNames(projectName(left), projectName(right)),
+  );
   return (
     <h1 className="max-w-full px-1 text-center text-xl tracking-tight text-foreground">
       {editing ? "Edit task in " : "New task in "}
@@ -69,7 +73,7 @@ export function TaskProjectHeading({
             <MenuItem disabled>No projects on this computer</MenuItem>
           ) : (
             <MenuRadioGroup value={selected?.id ?? ""}>
-              {projects.map((project) => (
+              {choices.map((project) => (
                 <MenuRadioItem
                   key={project.id}
                   value={project.id}

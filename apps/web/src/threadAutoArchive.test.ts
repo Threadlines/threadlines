@@ -78,30 +78,33 @@ describe("thread auto-archive candidates", () => {
     expect(candidates.map((candidate) => candidate.id)).toEqual([ThreadId.make("other")]);
   });
 
-  it("groups candidates by project", () => {
+  it("lists candidate groups in natural project name order", () => {
     const project: Project = {
       id: PROJECT_ID,
       environmentId: ENVIRONMENT_ID,
       kind: "workspace" as const,
-      name: "Project A",
+      name: "Project 10",
       cwd: "/tmp/project-a",
       defaultModelSelection: null,
       scripts: [],
     };
+    const other = {
+      ...project,
+      id: ProjectId.make("project-b"),
+      name: "Project 2",
+      cwd: "/tmp/project-b",
+    };
+    const projects = [project, other];
     const candidates = selectAutoArchiveCandidates({
       inactiveDays: 30,
       nowMs: NOW_MS,
-      threads: [thread("one"), thread("two")],
-      projects: [project],
+      threads: [thread("one"), thread("two"), thread("three", { projectId: other.id })],
+      projects,
     });
 
-    expect(groupAutoArchiveCandidatesByProject({ candidates, projects: [project] })).toMatchObject([
-      {
-        count: 2,
-        project: {
-          name: "Project A",
-        },
-      },
+    expect(groupAutoArchiveCandidatesByProject({ candidates, projects })).toMatchObject([
+      { count: 1, project: { name: "Project 2" } },
+      { count: 2, project: { name: "Project 10" } },
     ]);
   });
 });

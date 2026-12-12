@@ -126,12 +126,12 @@ import {
   resolveSourceControlWriterModelSelectionState,
 } from "../../modelSelection";
 import { canRunOnComputer } from "../../newThreadDefaults";
+import { sortByName } from "../../lib/nameSort";
 import { deriveDisplayProviderInstanceEntries } from "../../providerInstances";
 import { useServerConfig } from "../../rpc/serverState";
 import {
   selectEnvironmentState,
-  selectProjectsAcrossEnvironments,
-  selectThreadsAcrossEnvironments,
+  selectWorkspaceProjectsAcrossEnvironments,
   useStore,
 } from "../../store";
 import { cn } from "../../lib/utils";
@@ -151,7 +151,6 @@ import {
   useSourceControlSetup,
 } from "../../lib/sourceControlDiscoveryState";
 import { ProjectFavicon } from "../ProjectFavicon";
-import { sortScopedProjectsByActivity } from "../Sidebar.logic";
 import {
   AlertDialog,
   AlertDialogClose,
@@ -4770,12 +4769,7 @@ function useCodeSettingsScope(tab: CodeSettingsTab) {
   const activeEnvironmentId = useStore((state) => state.activeEnvironmentId);
   const machines = useScopeMachines();
   const savedRuntimeById = useSavedEnvironmentRuntimeStore((state) => state.byId);
-  const allProjects = useStore(
-    useShallow((state) =>
-      selectProjectsAcrossEnvironments(state).filter((project) => project.kind !== "general-chat"),
-    ),
-  );
-  const allThreads = useStore(useShallow((state) => selectThreadsAcrossEnvironments(state)));
+  const allProjects = useStore(useShallow(selectWorkspaceProjectsAcrossEnvironments));
 
   const scopeMachineGroups = useMemo<ReadonlyArray<SourceControlScopeMachineGroup>>(() => {
     const projectsByEnv = new Map<EnvironmentId, typeof allProjects>();
@@ -4783,12 +4777,6 @@ function useCodeSettingsScope(tab: CodeSettingsTab) {
       const list = projectsByEnv.get(project.environmentId) ?? [];
       list.push(project);
       projectsByEnv.set(project.environmentId, list);
-    }
-    const threadsByEnv = new Map<EnvironmentId, typeof allThreads>();
-    for (const thread of allThreads) {
-      const list = threadsByEnv.get(thread.environmentId) ?? [];
-      list.push(thread);
-      threadsByEnv.set(thread.environmentId, list);
     }
     return machines.map((machine) => {
       const savedRuntime = savedRuntimeById[machine.environmentId];
@@ -4806,14 +4794,7 @@ function useCodeSettingsScope(tab: CodeSettingsTab) {
       const projectOverridesSupported =
         descriptor?.capabilities.sourceControlProjectOverrides === true;
       const machineProjects = projectsByEnv.get(machine.environmentId) ?? [];
-      const sortedProjects =
-        projectOverridesSupported && machineProjects.length > 0
-          ? sortScopedProjectsByActivity(
-              machineProjects,
-              threadsByEnv.get(machine.environmentId) ?? [],
-              "updated_at",
-            )
-          : [];
+      const sortedProjects = projectOverridesSupported ? sortByName(machineProjects) : [];
       const disambiguationPaths = buildDuplicateProjectPathHints(sortedProjects);
       return {
         environmentId: machine.environmentId,
@@ -4835,7 +4816,7 @@ function useCodeSettingsScope(tab: CodeSettingsTab) {
         }),
       };
     });
-  }, [allProjects, allThreads, appServerConfig, machines, primaryEnvironment, savedRuntimeById]);
+  }, [allProjects, appServerConfig, machines, primaryEnvironment, savedRuntimeById]);
 
   const defaultEnvironmentId: EnvironmentId | null =
     primaryEnvironmentId ??

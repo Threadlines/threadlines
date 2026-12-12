@@ -38,6 +38,7 @@ import { create } from "zustand";
 import { useShallow } from "zustand/react/shallow";
 
 import { usePrimarySessionAccess } from "../../hooks/useAuthAccess";
+import { sortByName } from "../../lib/nameSort";
 import type { WsRpcClient } from "../../rpc/wsRpcClient";
 import { selectProjectsForEnvironment, useStore } from "../../store";
 import type { Project } from "../../types";
@@ -159,10 +160,7 @@ export function useThisComputerProjects(): ReadonlyArray<Project> {
     useShallow((state) => selectProjectsForEnvironment(state, environmentId)),
   );
   return useMemo(
-    () =>
-      projects
-        .filter((project) => project.kind !== "general-chat")
-        .toSorted((left, right) => left.name.localeCompare(right.name)),
+    () => sortByName(projects.filter((project) => project.kind !== "general-chat")),
     [projects],
   );
 }

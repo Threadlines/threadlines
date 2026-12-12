@@ -84,6 +84,7 @@ import {
 import { readRecentThreadVisits } from "../lastVisitedThreadRoute";
 import { getLatestThreadForProject } from "../lib/threadSort";
 import { cn, newCommandId } from "../lib/utils";
+import { sortByName } from "../lib/nameSort";
 import { useServerKeybindings, useServerProviders } from "../rpc/serverState";
 import {
   selectProjectsAcrossEnvironments,
@@ -369,7 +370,7 @@ export function OpenCommandPaletteDialog() {
   // Every computer's hidden General Chats project is left out; chats have
   // their own New general chat and General chats commands.
   const workspaceProjects = useMemo(
-    () => projects.filter((project) => project.kind !== "general-chat"),
+    () => sortByName(projects.filter((project) => project.kind !== "general-chat")),
     [projects],
   );
   const projectSearchItems = useMemo(

@@ -20,6 +20,7 @@ import {
   toSortableTimestamp,
   type ThreadSortInput,
 } from "../lib/threadSort";
+import { compareNames } from "../lib/nameSort";
 import type { SidebarThreadSummary, Thread } from "../types";
 import { isLatestTurnSettled, isWaitingOnBackgroundTasks } from "../sessionShellLogic";
 import { startOfLocalDayMs } from "../timestampFormat";
@@ -1209,7 +1210,6 @@ type InboxSortInput = Pick<
   "environmentId" | "id" | "title" | "createdAt" | "updatedAt" | "latestUserMessageAt" | "pinnedAt"
 >;
 
-const TITLE_COLLATOR = new Intl.Collator(undefined, { sensitivity: "base", numeric: true });
 const createdMs = (thread: Pick<SidebarThreadSummary, "createdAt">) =>
   toSortableTimestamp(thread.createdAt) ?? 0;
 const inboxThreadKey = (thread: Pick<SidebarThreadSummary, "environmentId" | "id">) =>
@@ -1256,7 +1256,7 @@ function sortInboxThreadsWithoutLeads<T extends InboxSortInput>(
       break;
     case "title_asc":
       compare = (left, right) =>
-        TITLE_COLLATOR.compare(left.title, right.title) || compareUnplacedThreads(left, right);
+        compareNames(left.title, right.title) || compareUnplacedThreads(left, right);
       break;
     case "custom": {
       const rankByKey = new Map(customOrder.map((key, index) => [key, index] as const));
@@ -1427,23 +1427,13 @@ export interface ProjectScopeOption {
   readonly needsYouCount: number;
 }
 
-/**
- * The scope menu's projects, most-recently-active first.
- *
- * A menu has room for all of them, so ordering is the whole job: whatever you
- * touched last sits under the cursor when the menu opens.
- */
+/** Keep the menu in name order even as threads in another project become active. */
 export function buildProjectScopeOptions(input: {
   readonly projects: ReadonlyArray<{ readonly key: string; readonly label: string }>;
-  readonly lastActivityMsByKey: ReadonlyMap<string, number>;
   readonly needsYouCountByKey: ReadonlyMap<string, number>;
 }): ProjectScopeOption[] {
-  return [...input.projects]
-    .toSorted(
-      (left, right) =>
-        (input.lastActivityMsByKey.get(right.key) ?? 0) -
-          (input.lastActivityMsByKey.get(left.key) ?? 0) || left.label.localeCompare(right.label),
-    )
+  return input.projects
+    .toSorted((left, right) => compareNames(left.label, right.label))
     .map((project) => ({
       key: project.key,
       label: project.label,
