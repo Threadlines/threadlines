@@ -330,12 +330,16 @@ describe("Header window drag press", () => {
         await dragPointer(control, 30, 8);
         expect(bridge.setWindowDragging.mock.calls).toEqual([[true], [false]]);
       }
+      // Check before pressing the script chevron, which could dismiss an open project menu.
+      expect(document.querySelector('[role="menu"]')).toBeNull();
 
       // Small icon-only chevron button stays click-only and does not drag the window.
       bridge.setWindowDragging.mockClear();
       await dragPointer(scriptMenuButton, 30, 8);
       expect(bridge.setWindowDragging).not.toHaveBeenCalled();
       expect(window.getSelection()?.toString() ?? "").toBe("");
+      // The script menu opens on press and can still be closing after release outside.
+      await expect.poll(() => document.querySelector('[role="menu"]')).toBeNull();
 
       expect(props.onOpenForkSourceThread).not.toHaveBeenCalled();
       expect(props.onOpenParentThread).not.toHaveBeenCalled();
@@ -343,7 +347,6 @@ describe("Header window drag press", () => {
       expect(props.onOpenSourceTab).not.toHaveBeenCalled();
       expect(props.onOpenAgentsTab).not.toHaveBeenCalled();
       expect(props.onRunProjectScript).not.toHaveBeenCalled();
-      expect(document.querySelector('[role="menu"]')).toBeNull();
       expect(document.querySelector('[role="region"][aria-label="Tasks"]')).toBeNull();
 
       // Lead chat chip: holding a drag inside the chip past the 400ms hover
