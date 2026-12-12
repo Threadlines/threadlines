@@ -444,10 +444,14 @@ export const makeChildThreadReactor = Effect.gen(function* () {
       }
     });
 
+  const parentsWithOpenRequests = snapshots
+    .listThreadShells({ with: "openChildRequests", order: "snapshot" })
+    .pipe(Effect.orElseSucceed(() => [] as const));
+
   /** Approvals waiting for the user are taken back when the setting goes off. */
   const cancelAwaitingApprovals = Effect.gen(function* () {
-    const shell = yield* snapshots.getShellSnapshot().pipe(Effect.orElseSucceed(() => undefined));
-    for (const summary of shell?.threads ?? []) {
+    const parents = yield* parentsWithOpenRequests;
+    for (const summary of parents) {
       if (!summary.pendingChildApproval) continue;
       const parent = yield* readThread(summary.id);
       for (const request of parent?.childRequests.open ?? []) {
@@ -469,11 +473,11 @@ export const makeChildThreadReactor = Effect.gen(function* () {
    * runs with no one to read it.
    */
   const settleFromPreviousProcess = Effect.gen(function* () {
-    const shell = yield* snapshots.getShellSnapshot().pipe(Effect.orElseSucceed(() => undefined));
+    const parents = yield* parentsWithOpenRequests;
     const mode = agentThreadsMode(
       yield* settingsService.getSettings.pipe(Effect.orElseSucceed(() => undefined)),
     );
-    for (const summary of shell?.threads ?? []) {
+    for (const summary of parents) {
       if (summary.awaitedChildThreadCount === 0 && !summary.pendingChildApproval) continue;
       const parent = yield* readThread(summary.id);
       // A parent whose move stopped its agent is left as it is (familyWorkStopped).
@@ -592,8 +596,10 @@ export const makeChildThreadReactor = Effect.gen(function* () {
    * come first (those wait for the user, as they always have).
    */
   const reportsQueuedBeforeRestart = Effect.gen(function* () {
-    const shell = yield* snapshots.getShellSnapshot().pipe(Effect.orElseSucceed(() => undefined));
-    return (shell?.threads ?? []).flatMap((summary) => {
+    const threadsWithQueue = yield* snapshots
+      .listThreadShells({ with: "queuedFollowUps", order: "snapshot" })
+      .pipe(Effect.orElseSucceed(() => [] as const));
+    return threadsWithQueue.flatMap((summary) => {
       const queued = summary.queuedFollowUps ?? [];
       // The first in line: one put back after its start died is at the front.
       const report = queued.find((entry) => entry.fromThread?.kind === "report");

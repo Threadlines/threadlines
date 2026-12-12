@@ -172,11 +172,9 @@ function withReactor<A, E>(
             harness.detailReads.push(id);
             return Option.fromNullishOr(harness.threads.get(id));
           }),
-        getShellSnapshot: () =>
-          Effect.succeed({
-            snapshotSequence: 1,
-            projects: [],
-            threads: [...harness.threads.values()].map((entry) => ({
+        listThreadShells: () =>
+          Effect.succeed(
+            [...harness.threads.values()].map((entry) => ({
               id: entry.id,
               parentThreadId: entry.parentThreadId,
               attachedToParent: entry.attachedToParent,
@@ -189,8 +187,7 @@ function withReactor<A, E>(
                 (open) => open.status === "awaiting_user",
               ),
             })),
-            updatedAt: now,
-          }),
+          ),
       } as unknown as ProjectionSnapshotQueryShape),
       Layer.succeed(ThreadBootstrap, {
         runTurnStart: () => Effect.die("not used"),
