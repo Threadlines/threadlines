@@ -23,12 +23,15 @@ import { useShallow } from "zustand/react/shallow";
 import { usePrimaryEnvironmentId } from "../../environments/primary";
 import { useSavedEnvironmentRegistryStore } from "../../environments/runtime";
 import { useHandleNewThread } from "../../hooks/useHandleNewThread";
-import { useProjectPickerSnapshots } from "../../hooks/useSidebarProjectSnapshots";
+import { useSidebarProjectSnapshots } from "../../hooks/useSidebarProjectSnapshots";
 import { useWorktreePickup } from "../../hooks/useWorktreePickup";
 import { startNewGeneralChatThread } from "../../lib/chatThreadActions";
 import { resolveGeneralChatsProjectRef } from "../../lib/generalChats";
 import { useGitStatus } from "../../lib/gitStatusState";
-import type { SidebarProjectSnapshot } from "../../sidebarProjectGrouping";
+import {
+  orderSnapshotsByProjectRefs,
+  type SidebarProjectSnapshot,
+} from "../../sidebarProjectGrouping";
 import {
   selectGeneralChatsProjectAcrossEnvironments,
   selectProjectByRef,
@@ -133,10 +136,20 @@ export function DraftEmptyState({
   // The menu lists projects, not checkouts: a repo cloned on this machine and
   // on a remote one is one entry here, exactly as it is in the sidebar. Which
   // machine a thread runs on is the Run on selector's question, not this one's.
-  const menuSnapshots = useProjectPickerSnapshots(orderedProjects);
+  const projectSnapshots = useSidebarProjectSnapshots();
   // "Where does this project live?" only exists once a second machine does.
   const hasRemoteMachines = useSavedEnvironmentRegistryStore(
     (state) => Object.keys(state.byId).length > 0,
+  );
+  const menuSnapshots = useMemo(
+    () =>
+      orderSnapshotsByProjectRefs({
+        snapshots: projectSnapshots,
+        orderedProjectRefs: orderedProjects.map((project) =>
+          scopeProjectRef(project.environmentId, project.id),
+        ),
+      }),
+    [orderedProjects, projectSnapshots],
   );
   // One project has nowhere to zoom out to.
   const showAllProjects = home === null && menuSnapshots.length > 1;
@@ -149,12 +162,12 @@ export function DraftEmptyState({
     () =>
       currentProjectKey === null || isGeneralChat
         ? null
-        : (menuSnapshots.find((snapshot) =>
+        : (projectSnapshots.find((snapshot) =>
             snapshot.memberProjectRefs.some(
               (memberRef) => scopedProjectKey(memberRef) === currentProjectKey,
             ),
           )?.memberProjectRefs ?? null),
-    [currentProjectKey, isGeneralChat, menuSnapshots],
+    [currentProjectKey, isGeneralChat, projectSnapshots],
   );
   // Every linked computer has its own General Chats project; a chat on any of
   // them is a general chat.

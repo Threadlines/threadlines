@@ -213,7 +213,7 @@ describe("ChatView (full app): sidebar", () => {
     };
   }
 
-  it("lists projects A to Z in the sidebar and on Home without changing the draft target", async () => {
+  it("lists projects A to Z in the sidebar and keeps recent activity first in the new-thread picker", async () => {
     const mounted = await mountChatView({
       viewport: DEFAULT_VIEWPORT,
       snapshot: withProjectRepository(
@@ -249,7 +249,13 @@ describe("ChatView (full app): sidebar", () => {
       const project = "/repo/project";
       const two = "/repo/quiet/studio 2";
       const ten = "/repo/quiet/Studio 10";
-      await expect.poll(folders).toEqual([alpha, project, two, ten]);
+      await expect.poll(folders).toEqual([project, alpha, ten, two]);
+
+      await userEvent.dragAndDrop(
+        page.getByRole("menuitem", { name: "Alpha" }),
+        page.getByRole("menuitem", { name: "Project", exact: true }),
+      );
+      await expect.poll(folders).toEqual([alpha, project, ten, two]);
 
       // A pin on a second checkout brings the single grouped row to the top.
       injectRemoteEnvironmentProjects(REMOTE_ENVIRONMENT_ID, [
@@ -261,14 +267,14 @@ describe("ChatView (full app): sidebar", () => {
         },
       ]);
       useUiStateStore.getState().setProjectPinned(["/remote/project"], true);
-      await expect.poll(folders).toEqual([project, alpha, two, ten]);
+      await expect.poll(folders).toEqual([project, alpha, ten, two]);
       await userEvent.dragAndDrop(
         page.getByRole("menuitem", { name: "Studio 10" }),
         page.getByRole("menuitem", { name: "Alpha" }),
       );
       await expect.poll(folders).toEqual([project, ten, alpha, two]);
       await page.getByTestId("project-picker-reset-order").click();
-      await expect.poll(folders).toEqual([project, alpha, two, ten]);
+      await expect.poll(folders).toEqual([project, alpha, ten, two]);
     } finally {
       useUiStateStore.getState().setProjectPinned(["/remote/project"], false);
       await mounted.cleanup();
