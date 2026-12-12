@@ -23,8 +23,24 @@ it.skipIf(process.platform !== "win32")(
     try {
       writeFileSync(key, "original");
       const fileId = statSync(key, { bigint: true }).ino;
-      // Elevated runners can still chmod the directory. Verify the stale grant directly.
-      execFileSync(icacls, [folder, "/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F"]);
+      // The runner's temp folder can have explicit grants. Replace the entire
+      // access list so only SYSTEM has access and the key inherits that grant.
+      execFileSync(icacls, [key, "/reset"]);
+      execFileSync(
+        resolveWindowsSystemExecutable("WindowsPowerShell\\v1.0\\powershell.exe"),
+        [
+          "-NoProfile",
+          "-NonInteractive",
+          "-Command",
+          `
+          $ErrorActionPreference = 'Stop'
+          $acl = [IO.Directory]::GetAccessControl($env:TEST_FOLDER)
+          $acl.SetSecurityDescriptorSddlForm('D:PAI(A;OICI;FA;;;SY)', [Security.AccessControl.AccessControlSections]::Access)
+          [IO.Directory]::SetAccessControl($env:TEST_FOLDER, $acl)
+          `,
+        ],
+        { env: { ...process.env, TEST_FOLDER: folder } },
+      );
       const snapshot = join(root, "permissions.txt");
       execFileSync(icacls, [folder, "/save", snapshot, "/q"]);
       expect(readFileSync(snapshot, "utf16le")).toMatch(/D:P(?:AI)?\(A;OICI;FA;;;SY\)\r\n$/);
