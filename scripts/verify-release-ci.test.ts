@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 import { assert, it } from "@effect/vitest";
+import { parse as parseYaml } from "yaml";
 
 import { evaluateRequiredChecks } from "./verify-release-ci.ts";
 import { WINDOWS_SERVER_TEST_FILES } from "./windows-ci-tests.ts";
@@ -197,18 +198,25 @@ it("keeps deployment, service-worker, Linux runner pin, and CLAUDE.md shim invar
   // Windows CI guardrails must stay active in ci.yml (gated by quality_gate),
   // desktop-smoke.yml must include a Windows build smoke job, and every curated
   // Windows server regression test path must exist on disk.
-  const ciWorkflow = repoFile(".github/workflows/ci.yml");
-  assert.match(ciWorkflow, /^\s{2}windows_test:\s*$/m, "ci.yml must define a windows_test job");
-  assert.match(
-    ciWorkflow,
-    /windows_test:[\s\S]*?runs-on:\s*windows-latest/,
-    "ci.yml windows_test job must run on windows-latest",
-  );
-  assert.match(
-    ciWorkflow,
-    /quality_gate:[\s\S]*?needs:\s*\[[^\]]*\bwindows_test\b[^\]]*\]/,
-    "ci.yml quality_gate must require windows_test",
-  );
+  type Step = { uses?: string; run?: string; if?: string };
+  const { jobs } = parseYaml(repoFile(".github/workflows/ci.yml")) as {
+    jobs: {
+      windows_test: { "runs-on": string; steps: Step[] };
+      quality_gate: { needs: string[] };
+    };
+  };
+  assert.equal(jobs.windows_test["runs-on"], "windows-latest");
+  assert.include(jobs.quality_gate.needs, "windows_test");
+
+  const { steps } = jobs.windows_test;
+  const setup = steps.findIndex((step) => step.uses === "./.github/actions/setup-vp");
+  const install = steps.findIndex((step) => step.run === "node scripts/ensure-electron-binary.ts");
+  const tests = steps.findIndex((step) => step.run === "node scripts/windows-ci-tests.ts");
+  assert.isAtLeast(setup, 0);
+  assert.isAbove(install, setup, "Windows CI must install Electron after dependencies");
+  assert.isAbove(tests, install, "Windows CI must install Electron before parallel tests");
+  assert.equal(steps[install]?.if, steps[tests]?.if, "Skip both steps when reusing PR checks");
+
   const desktopSmokeWorkflow = repoFile(".github/workflows/desktop-smoke.yml");
   assert.match(
     desktopSmokeWorkflow,
