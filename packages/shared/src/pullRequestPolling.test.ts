@@ -78,7 +78,13 @@ describe("shouldPollPullRequestDetail", () => {
     const armed = { ...settled, checks: [check("success")], autoMergeEnabled: true };
     expect(shouldPollPullRequestDetail({ ...armed, mergeGate: "clear" as const }, now)).toBe(true);
     expect(shouldPollPullRequestDetail(armed, now)).toBe(true);
-    // Armed but blocked or behind is a settled state: a review still owed or a
+    expect(
+      shouldPollPullRequestDetail(
+        { ...armed, mergeGate: "behind", mergeQueue: { position: null } },
+        now,
+      ),
+    ).toBe(true);
+    // Outside a queue, blocked or behind is a settled state: a review still owed or a
     // stale branch does not clear itself, and reading every twenty seconds would
     // only find that out.
     expect(shouldPollPullRequestDetail({ ...armed, mergeGate: "blocked" as const }, now)).toBe(

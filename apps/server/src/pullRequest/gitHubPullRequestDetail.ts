@@ -498,7 +498,7 @@ export function decodeGitHubPullRequestDetailJson(
       reviewRequestedTeams: base.reviewRequestedTeams ?? [],
       reviews: row.reviews ?? [],
     }),
-    checks: normalizeChecks(row.statusCheckRollup),
+    checks: base.reportedChecks ?? normalizeChecks(row.statusCheckRollup),
     ...(mergeGate === undefined ? {} : { mergeGate }),
     headRepositoryOwnerLogin: nonEmptyText(row.headRepositoryOwner?.login),
     ...(headSha === null ? {} : { headSha }),

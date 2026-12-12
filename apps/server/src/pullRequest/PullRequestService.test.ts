@@ -789,6 +789,65 @@ describe("PullRequestService.list", () => {
     }).pipe(Effect.provide(layer)),
   );
 
+  it.effect("keeps the workspace queue result when the account search sees the same PR", () =>
+    Effect.gen(function* () {
+      onlyGitHubProject();
+      const row = pullRequestRow({ number: 1, author: "octocat" });
+      listAnswers({
+        list: () =>
+          Effect.succeed(
+            processOutput(
+              JSON.stringify([
+                {
+                  ...row,
+                  id: "PR_1",
+                  mergeStateStatus: "BEHIND",
+                },
+              ]),
+            ),
+          ),
+        authored: () =>
+          Effect.succeed(
+            processOutput(
+              JSON.stringify({
+                data: {
+                  nodes: [
+                    {
+                      id: "PR_1",
+                      isMergeQueueEnabled: true,
+                      isInMergeQueue: false,
+                      autoMergeRequest: null,
+                      timelineItems: { nodes: [{ reason: "failed_checks" }] },
+                    },
+                  ],
+                  search: {
+                    nodes: [
+                      {
+                        ...authoredSearchNode({ number: 1, repository: "Octocat/Example-App" }),
+                        isMergeQueueEnabled: true,
+                      },
+                    ],
+                  },
+                },
+              }),
+            ),
+          ),
+      });
+      const service = yield* PullRequestService.PullRequestService;
+      const observations = yield* PullRequestObservations.PullRequestObservations;
+      const result = yield* service.list({ state: "open" });
+      assert.strictEqual(result.entries[0]?.mergeQueueStatus, "failed");
+      assert.strictEqual(result.entries[0]?.needsBranchUpdate, undefined);
+      const known = yield* observations.known({
+        repositoryKey: "github.com/octocat/example-app",
+        branch: row.headRefName,
+        urls: [row.url],
+      });
+      assert.strictEqual(known[0]?.mergeQueueStatus, "failed");
+      assert.strictEqual(known[0]?.needsBranchUpdate, false);
+    }).pipe(Effect.provide(Layer.mergeAll(layer, PullRequestObservations.layer))),
+  );
+
   it.effect("keeps the listing when the account-wide search fails", () =>
     Effect.gen(function* () {
       onlyGitHubProject();

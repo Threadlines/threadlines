@@ -68,13 +68,17 @@ function writeLog(exit, extra = {}) {
  * new ones.
  */
 const REACTION_GROUPS = "reactionGroups { content viewerHasReacted users { totalCount } }";
+const LIST_QUEUE_FIELDS =
+  "isMergeQueueEnabled timelineItems(last: 1, itemTypes: [ADDED_TO_MERGE_QUEUE_EVENT, REMOVED_FROM_MERGE_QUEUE_EVENT]) { nodes { ... on RemovedFromMergeQueueEvent { reason } } }";
 const DOCUMENTS = {
+  "gql:authored-queue-checks":
+    "query($ids: [ID!]!) { nodes(ids: $ids) { ... on PullRequest { id baseRef { branchProtectionRule { requiredStatusChecks { context app { slug } } } refUpdateRule { requiredStatusCheckContexts } } commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100) { pageInfo { hasNextPage } nodes { ... on CheckRun { name status conclusion detailsUrl } ... on StatusContext { context state } } } } } } } } } }",
+  "gql:merge-queue-list": `query($ids: [ID!]!) { nodes(ids: $ids) { ... on PullRequest { id isInMergeQueue autoMergeRequest { enabledAt } ${LIST_QUEUE_FIELDS} } } }`,
   "gql:merge-queue-nodes":
     "query($ids: [ID!]!) { nodes(ids: $ids) { ... on PullRequest { id isInMergeQueue autoMergeRequest { enabledAt } } } }",
   "gql:avatar-nodes":
     "query($ids: [ID!]!) { nodes(ids: $ids) { ... on User { login avatarUrl } ... on Bot { login avatarUrl } } }",
-  "gql:authored-search":
-    "query($q: String!, $first: Int!) { search(query: $q, type: ISSUE, first: $first) { nodes { ... on PullRequest { number title url isDraft state mergedAt createdAt updatedAt headRefName baseRefName additions deletions mergeable reviewDecision autoMergeRequest { enabledAt } isInMergeQueue author { login avatarUrl } repository { nameWithOwner viewerPermission } labels(first: 20) { nodes { name color } } reviewRequests(first: 20) { nodes { requestedReviewer { ... on User { login } } } } commits(last: 1) { nodes { commit { statusCheckRollup { state } } } } } } } }",
+  "gql:authored-search": `query($q: String!, $first: Int!) { search(query: $q, type: ISSUE, first: $first) { nodes { ... on PullRequest { id number title url isDraft state mergedAt createdAt updatedAt headRefName baseRefName additions deletions mergeable mergeStateStatus reviewDecision autoMergeRequest { enabledAt } isInMergeQueue ${LIST_QUEUE_FIELDS} author { login avatarUrl } repository { nameWithOwner viewerPermission } labels(first: 20) { nodes { name color } } reviewRequests(first: 20) { nodes { requestedReviewer { ... on User { login } } } } commits(last: 1) { nodes { commit { statusCheckRollup { state } } } } } } } }`,
   "gql:base-state":
     "query($owner: String!, $name: String!, $number: Int!, $headRef: String!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { baseRef { compare(headRef: $headRef) { behindBy } } isMergeQueueEnabled isInMergeQueue mergeQueueEntry { position } timelineItems(last: 1, itemTypes: [ADDED_TO_MERGE_QUEUE_EVENT, REMOVED_FROM_MERGE_QUEUE_EVENT]) { nodes { __typename ... on RemovedFromMergeQueueEvent { id createdAt reason beforeCommit { statusCheckRollup { contexts(first: 100) { nodes { ... on CheckRun { name status conclusion detailsUrl } ... on StatusContext { context state description targetUrl } } } } } } } } } } }",
   "gql:conversation": `query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { ${REACTION_GROUPS} reviewThreads(first: 100) { nodes { id isResolved isOutdated path line diffSide comments(first: 100) { nodes { id author { login avatarUrl } body createdAt url viewerDidAuthor ${REACTION_GROUPS} } } } } comments(first: 100) { nodes { id viewerDidAuthor author { login avatarUrl } ${REACTION_GROUPS} } } reviews(first: 100) { nodes { id viewerDidAuthor author { login avatarUrl } ${REACTION_GROUPS} } } } } }`,
@@ -522,22 +526,42 @@ function runGraphql(state, body) {
   }
   log.kind = kind;
 
-  if (kind === "gql:merge-queue-nodes") {
+  if (
+    kind === "gql:merge-queue-nodes" ||
+    kind === "gql:merge-queue-list" ||
+    kind === "gql:authored-queue-checks"
+  ) {
     const byId = new Map(
-      allPullRequests(state).map(({ slug, pr }) => [nodeId(slug, pr.number), pr]),
+      allPullRequests(state).map(({ slug, pr }) => [nodeId(slug, pr.number), { slug, pr }]),
     );
     log.note = `ids=${variables.ids?.length ?? 0}`;
     return {
       data: {
         nodes: (variables.ids ?? []).map((id) => {
-          const pr = byId.get(id);
-          return pr
-            ? {
-                id,
-                isInMergeQueue: pr.inMergeQueue === true,
-                autoMergeRequest: autoMergeRequest(pr),
-              }
-            : null;
+          const row = byId.get(id);
+          if (!row) return null;
+          if (kind === "gql:authored-queue-checks") {
+            const contexts = {
+              pageInfo: { hasNextPage: false },
+              nodes: rollupNodes(row.slug, row.pr),
+            };
+            return {
+              id,
+              baseRef: { refUpdateRule: { requiredStatusCheckContexts: [] } },
+              commits: { nodes: [{ commit: { statusCheckRollup: { contexts } } }] },
+            };
+          }
+          return {
+            id,
+            isInMergeQueue: row.pr.inMergeQueue === true,
+            autoMergeRequest: autoMergeRequest(row.pr),
+            ...(kind === "gql:merge-queue-list"
+              ? {
+                  isMergeQueueEnabled: state.repos[row.slug].mergeQueue === true,
+                  timelineItems: { nodes: [] },
+                }
+              : {}),
+          };
         }),
       },
     };
@@ -574,6 +598,10 @@ function runGraphql(state, body) {
       .slice(0, Number(variables.first ?? 30))
       .map(({ slug, pr }) => ({
         ...lookupNode(state, slug, pr),
+        id: nodeId(slug, pr.number),
+        isMergeQueueEnabled: state.repos[slug].mergeQueue === true,
+        timelineItems: { nodes: [] },
+        mergeStateStatus: prJsonField(state, slug, pr, "mergeStateStatus"),
         mergeable: prJsonField(state, slug, pr, "mergeable"),
         reviewDecision: null,
         author: { login: state.viewer, avatarUrl: "https://avatars.githubusercontent.com/u/1?v=4" },

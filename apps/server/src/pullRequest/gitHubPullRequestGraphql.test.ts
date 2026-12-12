@@ -192,6 +192,10 @@ describe("decodeGitHubDetailBaseStateJson", () => {
 
   it("says nothing about a queue where the host named no queue fields at all", () => {
     assert.deepStrictEqual(baseState({ baseRef: { compare: { behindBy: 1 } } }), { behindBy: 1 });
+    assert.deepStrictEqual(baseState({ isMergeQueueEnabled: false }), {
+      behindBy: null,
+      mergeQueue: null,
+    });
   });
 
   const outOfQueue = { isMergeQueueEnabled: true, isInMergeQueue: false, mergeQueueEntry: null };
@@ -452,7 +456,17 @@ describe("decodeGitHubAuthoredPullRequestsJson", () => {
             search: {
               nodes: [
                 node({ autoMergeRequest: null, isInMergeQueue: true, mergeStateStatus: "BEHIND" }),
-                node({ autoMergeRequest: null, isInMergeQueue: false, mergeStateStatus: "CLEAN" }),
+                node({
+                  autoMergeRequest: null,
+                  isInMergeQueue: false,
+                  mergeStateStatus: "CLEAN",
+                  isMergeQueueEnabled: true,
+                }),
+                node({
+                  autoMergeRequest: null,
+                  isMergeQueueEnabled: true,
+                  timelineItems: { nodes: [{ reason: "failed_checks" }] },
+                }),
               ],
             },
           },
@@ -461,10 +475,11 @@ describe("decodeGitHubAuthoredPullRequestsJson", () => {
       "authored search",
     );
     assert.deepStrictEqual(
-      rows.map((row) => [row.autoMergeEnabled, row.mergeGate]),
+      rows.map((row) => [row.autoMergeEnabled, row.mergeGate, row.mergeQueueStatus]),
       [
-        [true, "behind"],
-        [false, "clear"],
+        [true, "behind", "queued"],
+        [false, "clear", "enabled"],
+        [false, undefined, "failed"],
       ],
     );
   });

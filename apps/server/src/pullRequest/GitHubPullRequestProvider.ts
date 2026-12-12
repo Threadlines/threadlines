@@ -6,6 +6,7 @@ import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import type * as Schema from "effect/Schema";
 
+import { pullRequestChecksInMotion } from "@threadlines/shared/pullRequestPolling";
 import { withGitHubMergeQueue } from "../sourceControl/gitHubMergeQueue.ts";
 import type {
   PullRequestAction,
@@ -17,6 +18,7 @@ import type {
   PullRequestFileViewedState,
   PullRequestListState,
   PullRequestMergeMethod,
+  PullRequestMergeQueueStatus,
   PullRequestReviewer,
   PullRequestReviewerCandidate,
   PullRequestReviewThread,
@@ -49,6 +51,8 @@ import {
 import {
   ADD_REACTION_GRAPHQL_MUTATION,
   AUTHORED_PULL_REQUESTS_GRAPHQL_QUERY,
+  AUTHORED_QUEUE_CHECKS_QUERY,
+  decodeAuthoredQueueChecks,
   AUTO_MERGE_READINESS_GRAPHQL_QUERY,
   BRANCH_PROTECTION_RULES_GRAPHQL_QUERY,
   buildCleanedGitHubMergeMessage,
@@ -109,6 +113,7 @@ import {
   UPDATE_REVIEW_COMMENT_GRAPHQL_MUTATION,
 } from "./gitHubPullRequestGraphql.ts";
 import {
+  type GitHubPullRequestListRow,
   decodeGitHubPullRequestListJson,
   GITHUB_PULL_REQUEST_LIST_CHECKS_FIELD,
   GITHUB_PULL_REQUEST_LIST_FIELDS,
@@ -924,6 +929,67 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
       Effect.flatMap((repository) => body({ ...input, repository })),
     );
 
+  function missingQueueChecks(
+    row: Pick<GitHubPullRequestListRow, "state" | "updatedAt" | "mergeability">,
+    checks: GitHubPullRequestDetailRow["checks"],
+    now: number,
+  ): boolean {
+    return (
+      !checks.some((check) => check.status === "failure") &&
+      checks.some((check) => check.expected) &&
+      !pullRequestChecksInMotion(
+        {
+          state: row.state,
+          updatedAt: row.updatedAt,
+          mergeability: row.mergeability ?? "unknown",
+          checks,
+        },
+        now,
+      )
+    );
+  }
+
+  function detailQueueStatus(
+    queue: GitHubDetailBaseState["mergeQueue"],
+    row: GitHubPullRequestDetailRow,
+    checks: GitHubPullRequestDetailRow["checks"],
+    now: number,
+  ): PullRequestMergeQueueStatus | undefined {
+    if (queue === undefined) return undefined;
+    if (queue === null) return "disabled";
+    if (queue.position !== null) return "queued";
+    if (queue.removal && !row.autoMergeEnabled) return "failed";
+    return missingQueueChecks(row, checks, now) ? "missing-checks" : "enabled";
+  }
+
+  function waitingForQueue(row: GitHubPullRequestListRow) {
+    return (
+      row.mergeQueueStatus === "enabled" &&
+      row.mergeGate !== "clear" &&
+      row.checksState !== "pending" &&
+      row.checksState !== "failure" &&
+      !row.isDraft &&
+      row.mergeability !== "conflicting"
+    );
+  }
+
+  function withQueueChecks<A extends GitHubPullRequestListRow>(
+    row: A,
+    reported: GitHubPullRequestDetailRow["checks"] | undefined,
+    rules: GitHubBranchRules | undefined,
+    now: number,
+  ): A {
+    if (!waitingForQueue(row) || !reported || !rules?.requiredStatusChecks.length) return row;
+    const { checks } = applyRequiredStatusChecks({
+      state: row.state,
+      checks: reported,
+      requiredChecks: rules.requiredStatusChecks,
+    });
+    return missingQueueChecks(row, checks, now)
+      ? { ...row, mergeQueueStatus: "missing-checks", checksState: "pending" }
+      : row;
+  }
+
   /**
    * On open listings where a base branch enforces strict status checks, GitHub
    * reports `mergeStateStatus: "BLOCKED"` instead of `"BEHIND"` whenever
@@ -932,16 +998,17 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
    * so a fresh list still shows "update branch" before detail is opened.
    */
   const LIST_STRICT_BEHIND_MAX_ITEMS = 15;
-  const withStrictBehindFlags = (
+  const withBranchRequirements = (
     input: ProviderRepositoryRef & { readonly state: PullRequestListState },
-    rows: ReadonlyArray<ProviderChangeRequest>,
+    rows: ReadonlyArray<GitHubPullRequestListRow>,
   ): Effect.Effect<ReadonlyArray<ProviderChangeRequest>> =>
     Effect.gen(function* () {
       if (input.state !== "open") {
         return rows;
       }
       const blocked = rows.filter(
-        (row): row is ProviderChangeRequest & { readonly headSha: string } =>
+        (row): row is GitHubPullRequestListRow & { readonly headSha: string } =>
+          (row.mergeQueueStatus === undefined || row.mergeQueueStatus === "disabled") &&
           row.state === "open" &&
           !row.isDraft &&
           row.mergeability !== "conflicting" &&
@@ -949,29 +1016,27 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
           typeof row.headSha === "string" &&
           row.headSha.length > 0,
       );
-      if (blocked.length === 0) {
-        return rows;
-      }
-      const baseBranches = [...new Set(blocked.map((row) => row.baseBranch))];
-      const strictBases = new Set<string>();
+      // The queue tests against the latest base. Check for missing requirements
+      // once CI settles, without comparing the head against a moving base.
+      const waiting = rows.filter(
+        (row) => waitingForQueue(row) && row.reportedChecks !== undefined,
+      );
+      if (blocked.length === 0 && waiting.length === 0) return rows;
+      const baseBranches = new Set([...blocked, ...waiting].map((row) => row.baseBranch));
+      const rulesByBase = new Map<string, GitHubBranchRules>();
       for (const baseBranch of baseBranches) {
-        const rules = yield* readBranchRules(
-          {
-            cwd: input.cwd,
-            ...(input.host === undefined ? {} : { host: input.host }),
-            repository: input.repository,
-          },
-          { state: "open", baseBranch },
-        );
-        if (rules.requiresUpToDateBranch === true) {
-          strictBases.add(baseBranch);
-        }
+        const rules = yield* readBranchRules(input, { state: "open", baseBranch });
+        rulesByBase.set(baseBranch, rules);
       }
+      const now = yield* Clock.currentTimeMillis;
+      const checkedRows = rows.map((row) =>
+        withQueueChecks(row, row.reportedChecks, rulesByBase.get(row.baseBranch), now),
+      );
       const candidates = blocked
-        .filter((row) => strictBases.has(row.baseBranch))
+        .filter((row) => rulesByBase.get(row.baseBranch)?.requiresUpToDateBranch === true)
         .slice(0, LIST_STRICT_BEHIND_MAX_ITEMS);
       if (candidates.length === 0) {
-        return rows;
+        return checkedRows;
       }
       const { owner, name } = repositoryParts(input.repository);
       const request = buildGitHubListBehindCheckRequest({
@@ -989,9 +1054,9 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
         decode: (raw) => decodeGitHubListBehindCheckJson(raw, numbers),
       }).pipe(Effect.catch(() => Effect.succeed<ReadonlySet<number>>(new Set())));
       if (behindNumbers.size === 0) {
-        return rows;
+        return checkedRows;
       }
-      return rows.map((row) =>
+      return checkedRows.map((row) =>
         behindNumbers.has(row.number) ? { ...row, needsBranchUpdate: true } : row,
       );
     });
@@ -1041,7 +1106,7 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
               ? Effect.succeed(decoded.success)
               : Effect.fail(decodeError("list", "PR list", decoded.failure));
           }),
-          Effect.flatMap((rows) => withGitHubMergeQueue(github.execute, validated.cwd, rows)),
+          Effect.flatMap((rows) => withGitHubMergeQueue(github.execute, validated.cwd, rows, true)),
           Effect.flatMap((rows) =>
             withAuthorAvatars({
               operation: "list",
@@ -1050,7 +1115,7 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
               rows,
             }),
           ),
-          Effect.flatMap((rows) => withStrictBehindFlags(validated, rows)),
+          Effect.flatMap((rows) => withBranchRequirements(validated, rows)),
         ),
       ),
 
@@ -1067,7 +1132,35 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
           first: input.limit,
         },
         decode: decodeGitHubAuthoredPullRequestsJson,
-      }),
+      }).pipe(
+        Effect.flatMap((rows) =>
+          Effect.gen(function* () {
+            const ids = rows.flatMap((row) =>
+              row.id &&
+              row.viewerCanWrite !== false &&
+              waitingForQueue(row) &&
+              input.includeRepository?.(row.repository) !== false
+                ? [row.id]
+                : [],
+            );
+            if (!ids.length) return rows;
+            const byId = yield* graphqlRead({
+              operation: "listAuthored",
+              cwd: input.cwd,
+              ...(input.host === undefined ? {} : { host: input.host }),
+              query: AUTHORED_QUEUE_CHECKS_QUERY,
+              variables: { ids },
+              decode: decodeAuthoredQueueChecks,
+            }).pipe(Effect.catch(() => Effect.succeed(null)));
+            if (!byId) return rows;
+            const now = yield* Clock.currentTimeMillis;
+            return rows.map((row) => {
+              const info = row.id ? byId.get(row.id) : undefined;
+              return info ? withQueueChecks(row, info.checks, info.rules, now) : row;
+            });
+          }),
+        ),
+      ),
 
     getChangeRequest: (input) =>
       withValidatedRef("detail", input, (validated) =>
@@ -1107,23 +1200,32 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
             ),
           ),
           Effect.flatMap((row) =>
-            Effect.all([readBaseState(validated, row), readBranchRules(validated, row)], {
-              concurrency: 2,
-            }).pipe(
-              Effect.map(([base, rules]) => {
+            Effect.all(
+              [
+                readBaseState(validated, row),
+                readBranchRules(validated, row),
+                Clock.currentTimeMillis,
+              ],
+              {
+                concurrency: 3,
+              },
+            ).pipe(
+              Effect.map(([base, rules, now]) => {
                 const { checks, checksState } = applyRequiredStatusChecks({
                   state: row.state,
                   checks: row.checks,
                   requiredChecks: rules.requiredStatusChecks,
                 });
                 const { checksState: _previousChecksState, ...restRow } = row;
+                const mergeQueueStatus = detailQueueStatus(base.mergeQueue, row, checks, now);
                 return {
                   ...restRow,
                   checks,
                   ...(checksState === undefined ? {} : { checksState }),
                   baseComparison: toBaseComparison(base.behindBy),
                   behindBy: base.behindBy,
-                  ...(base.mergeQueue === undefined ? {} : { mergeQueue: base.mergeQueue }),
+                  ...(base.mergeQueue == null ? {} : { mergeQueue: base.mergeQueue }),
+                  ...(mergeQueueStatus === undefined ? {} : { mergeQueueStatus }),
                   ...(base.viewerCanUpdateBranch === undefined
                     ? {}
                     : { viewerCanUpdateBranch: base.viewerCanUpdateBranch }),

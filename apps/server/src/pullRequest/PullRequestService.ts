@@ -419,32 +419,6 @@ const repositoryScopeKey = (
   repository: string,
 ) => `${provider}|${host.toLowerCase()}|${repository.trim().toLowerCase()}`;
 
-/** One pull request on one concrete host, which is what says two reads found the same one. */
-const listRowKey = (
-  provider: SourceControlProviderKind,
-  host: string,
-  repository: string,
-  number: number,
-) => `${repositoryScopeKey(provider, host, repository)}|${number}`;
-
-/**
- * Whether an authored row is news. A repository the workspace already read on
- * the same host answers for its own rows, whatever the search says about it,
- * and a row a workspace read already carries is one pull request found twice.
- */
-function keepAuthoredRow(input: {
-  readonly row: ProviderAuthoredChangeRequest;
-  readonly anchor: PullRequestProject;
-  readonly covered: ReadonlySet<string>;
-  readonly seen: ReadonlySet<string>;
-}): boolean {
-  const { provider, host } = input.anchor;
-  return (
-    !input.covered.has(repositoryScopeKey(provider, host, input.row.repository)) &&
-    !input.seen.has(listRowKey(provider, host, input.row.repository, input.row.number))
-  );
-}
-
 /** Logins compare case-insensitively; an unknown viewer matches nothing. */
 function viewerMatcher(viewer: string | null): (login: string) => boolean {
   const viewerLogin = viewer?.trim().toLowerCase() ?? "";
@@ -506,7 +480,10 @@ function toEntry(input: {
       ? {}
       : { mergeability: row.mergeability }),
     ...(row.mergeGate === undefined ? {} : { mergeGate: row.mergeGate }),
-    ...(row.state === "open" && (row.needsBranchUpdate === true || row.mergeGate === "behind")
+    ...(row.mergeQueueStatus === undefined ? {} : { mergeQueueStatus: row.mergeQueueStatus }),
+    ...(row.state === "open" &&
+    !hasMergeQueue(row) &&
+    (row.needsBranchUpdate === true || row.mergeGate === "behind")
       ? { needsBranchUpdate: true }
       : {}),
     ...(row.autoMergeEnabled === undefined ? {} : { autoMergeEnabled: row.autoMergeEnabled }),
@@ -670,6 +647,10 @@ const lookupItemKey = (repositoryKey: string, item: PullRequestLookupItem) =>
     ? `${repositoryKey}\u0000n\u0000${item.number}`
     : `${repositoryKey}\u0000b\u0000${item.branch}`;
 
+function hasMergeQueue(row: Pick<ProviderChangeRequest, "mergeQueueStatus">): boolean {
+  return row.mergeQueueStatus !== undefined && row.mergeQueueStatus !== "disabled";
+}
+
 /** What a listing or lookup row says about its pull request, for the shared record. */
 function rowRead(
   provider: SourceControlProviderKind,
@@ -678,16 +659,19 @@ function rowRead(
   row: ProviderChangeRequestSummary & {
     readonly mergeGate?: ProviderChangeRequest["mergeGate"];
     readonly needsBranchUpdate?: boolean;
+    readonly mergeQueueStatus?: NonNullable<ProviderChangeRequest["mergeQueueStatus"]>;
   },
 ): PullRequestRead {
   const needsBranchUpdate =
     row.state !== "open"
       ? undefined
-      : row.needsBranchUpdate === true || row.mergeGate === "behind"
-        ? true
-        : row.mergeGate === "clear"
-          ? false
-          : undefined;
+      : hasMergeQueue(row)
+        ? false
+        : row.needsBranchUpdate === true || row.mergeGate === "behind"
+          ? true
+          : row.mergeGate === "clear"
+            ? false
+            : undefined;
   return {
     provider,
     host,
@@ -703,6 +687,7 @@ function rowRead(
     ...(row.isCrossRepository === undefined ? {} : { isCrossRepository: row.isCrossRepository }),
     ...(row.mergeGate === undefined ? {} : { mergeGate: row.mergeGate }),
     ...(needsBranchUpdate === undefined ? {} : { needsBranchUpdate }),
+    ...(row.mergeQueueStatus === undefined ? {} : { mergeQueueStatus: row.mergeQueueStatus }),
   };
 }
 
@@ -717,14 +702,16 @@ function detailRead(
   const needsBranchUpdate =
     row.state !== "open"
       ? undefined
-      : row.mergeGate === "behind" ||
-          (row.requiresUpToDateBranch === true && row.baseComparison === "behind")
-        ? true
-        : row.mergeGate === "clear" ||
-            row.baseComparison === "up-to-date" ||
-            row.requiresUpToDateBranch === false
-          ? false
-          : undefined;
+      : row.mergeQueue !== undefined
+        ? false
+        : row.mergeGate === "behind" ||
+            (row.requiresUpToDateBranch === true && row.baseComparison === "behind")
+          ? true
+          : row.mergeGate === "clear" ||
+              row.baseComparison === "up-to-date" ||
+              row.requiresUpToDateBranch === false
+            ? false
+            : undefined;
   return {
     ...rowRead(provider, host, repository, row),
     // Armed or queued, as listings and lookups report it.
@@ -998,10 +985,11 @@ export const make = Effect.fn("makePullRequestService")(function* () {
    * the checkout the host's tool runs in; a row it finds keeps that project so
    * a later read has somewhere to run, and names its own repository.
    *
-   * Anything the workspace already read is filtered out by the caller once
-   * workspace rows arrive, so both reads can run in parallel.
+   * Exclude workspace repositories before publishing observations. A parallel
+   * search only sees the rollup and would erase missing required checks.
    */
   const fetchAuthored = (input: {
+    readonly covered: ReadonlySet<string>;
     readonly anchor: PullRequestProject;
     readonly state: PullRequestListState;
   }): Effect.Effect<RawAuthoredRead> =>
@@ -1024,15 +1012,22 @@ export const make = Effect.fn("makePullRequestService")(function* () {
           if (viewer === null || viewer.trim().length === 0) {
             return Effect.succeed(empty);
           }
+          const includeRepository = (repository: string) =>
+            !input.covered.has(
+              repositoryScopeKey(input.anchor.provider, input.anchor.host, repository),
+            );
           return observations
             .observe(
               search({
                 cwd: input.anchor.workspaceRoot,
                 host: input.anchor.host,
                 viewer,
+                includeRepository,
                 state: input.state,
                 limit: input.state === "open" ? OPEN_LIST_LIMIT : PULL_REQUEST_SETTLED_LIST_LIMIT,
-              }),
+              }).pipe(
+                Effect.map((rows) => rows.filter((row) => includeRepository(row.repository))),
+              ),
               (rows) =>
                 rows.map((row) =>
                   rowRead(input.anchor.provider, input.anchor.host, row.repository, row),
@@ -1235,6 +1230,11 @@ export const make = Effect.fn("makePullRequestService")(function* () {
 
     // The rows, write access, account-wide authored search, and (on merged
     // listings) local Git release tracks run together.
+    const covered = new Set(
+      projects.map((project) =>
+        repositoryScopeKey(project.provider, project.host, project.repository),
+      ),
+    );
     const authoredAnchors = key.includeAuthored ? firstProjectPerHost(projects) : [];
     const [viewer, results, writeAccess, rawAuthored, initialReleaseStates] = yield* Effect.all(
       [
@@ -1254,7 +1254,7 @@ export const make = Effect.fn("makePullRequestService")(function* () {
           ? Effect.succeed<ReadonlyArray<RawAuthoredRead>>([])
           : Effect.forEach(
               authoredAnchors,
-              (anchor) => fetchAuthored({ anchor, state: key.state }),
+              (anchor) => fetchAuthored({ anchor, state: key.state, covered }),
               { concurrency: PROJECT_CONCURRENCY },
             ),
         key.state === "merged"
@@ -1364,41 +1364,17 @@ export const make = Effect.fn("makePullRequestService")(function* () {
       } satisfies PullRequestListResult;
     }
 
-    const covered = new Set(
-      projects.map((project) =>
-        repositoryScopeKey(project.provider, project.host, project.repository),
-      ),
-    );
-    const seen = new Set(
-      entries.map((entry) =>
-        listRowKey(
-          entry.provider,
-          entry.host ?? defaultSourceControlHost(entry.provider) ?? entry.provider,
-          entry.repository,
-          entry.number,
-        ),
-      ),
-    );
     const authoredEntries = rawAuthored.flatMap((result) =>
-      result.rows.flatMap((row) =>
-        keepAuthoredRow({
+      result.rows.map((row) =>
+        toEntry({
+          project: result.anchor,
           row,
-          anchor: result.anchor,
-          covered,
-          seen,
-        })
-          ? [
-              toEntry({
-                project: result.anchor,
-                row,
-                viewer: result.viewer,
-                origin: "authored",
-                repository: row.repository,
-                ...(row.viewerCanWrite === undefined ? {} : { viewerCanWrite: row.viewerCanWrite }),
-                ...(result.observedAt === undefined ? {} : { observedAt: result.observedAt }),
-              }),
-            ]
-          : [],
+          viewer: result.viewer,
+          origin: "authored",
+          repository: row.repository,
+          ...(row.viewerCanWrite === undefined ? {} : { viewerCanWrite: row.viewerCanWrite }),
+          ...(result.observedAt === undefined ? {} : { observedAt: result.observedAt }),
+        }),
       ),
     );
 
