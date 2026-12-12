@@ -772,8 +772,11 @@ describe("backdrop frame", { timeout: 60_000 }, () => {
     mounted.post({ type: "pointer", kind: "click", x: 100, y: 120 });
     mounted.post({ type: "pointer", kind: "click", x: 200, y: 220 });
     mounted.post({ type: "viewport", width: 760, height: 480, dpr: 1 });
-    await mounted.framesAbove(2);
 
+    // Count ticks already sent, including any draw still in flight. Wait for
+    // a frame that started after the clicks and resize before reading pixels.
+    const afterResize = await mounted.probe();
+    await mounted.framesAbove(afterResize.ticks);
     const measured = await mounted.probe(true);
     // 2 clicks * 60 = 120 / 255 ~= 0.47; setupClicks = 0; sawHover = 0.
     expect(measured.boxes.column?.maxR).toBeGreaterThan(0.4);
@@ -785,9 +788,10 @@ describe("backdrop frame", { timeout: 60_000 }, () => {
     mounted.post({ type: "pointer", kind: "click", x: 250, y: 250 });
     mounted.post({ type: "conditions", conditions: { ...LIVE, visible: false } });
     await waitForFrame(async () => expect((await mounted!.probe()).workerAlive).toBe(false));
+    const paused = await mounted.probe();
     mounted.post({ type: "pointer", kind: "click", x: 300, y: 300 });
     mounted.post({ type: "conditions", conditions: { ...LIVE, focused: true } });
-    await mounted.framesAbove(3);
+    await mounted.framesAbove(paused.drawnFrames);
     await waitForFrame(async () => expect((await mounted!.probe()).fading).toBe(false));
     const afterResume = await mounted.probe(true);
     expect(afterResume.boxes.column?.maxR).toBe(0);

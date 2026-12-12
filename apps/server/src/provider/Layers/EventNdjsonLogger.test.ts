@@ -327,20 +327,23 @@ describe("EventNdjsonLogger", () => {
           return;
         }
 
+        const appends = vi.spyOn(fs.promises, "appendFile");
         yield* logger.write({ id: "evt-first" }, null);
         assert.equal(fs.existsSync(globalPath), false);
         yield* TestClock.adjust("999 millis");
         yield* Effect.yieldNow;
         assert.equal(fs.existsSync(globalPath), false);
         yield* TestClock.adjust("1 millis");
-        yield* waitUntil(() => fs.existsSync(globalPath));
+        // The file can appear before the append finishes. Let the first flush
+        // finish so the next write can arm its timer before we advance the clock.
+        yield* waitUntil(() => appends.mock.settledResults[0]?.type === "fulfilled");
         yield* Effect.yieldNow;
-        assert.equal(fs.existsSync(globalPath), true);
+        assert.include(fs.readFileSync(globalPath, "utf8"), "evt-first");
 
         yield* logger.write({ id: "evt-second" }, null);
         assert.equal(fs.readFileSync(globalPath, "utf8").includes("evt-second"), false);
         yield* TestClock.adjust("1 second");
-        yield* waitUntil(() => fs.readFileSync(globalPath, "utf8").includes("evt-second"));
+        yield* waitUntil(() => appends.mock.settledResults[1]?.type === "fulfilled");
 
         const lines = fs
           .readFileSync(globalPath, "utf8")
