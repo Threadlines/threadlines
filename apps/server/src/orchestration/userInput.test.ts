@@ -1,7 +1,11 @@
 import { EventId, TurnId, type OrchestrationThreadActivity } from "@threadlines/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import { composeUserInputAnswers, unansweredResponseRefusal } from "./userInput.ts";
+import {
+  composeUserInputAnswers,
+  formatUserInputReply,
+  unansweredResponseRefusal,
+} from "./userInput.ts";
 
 const questions = [
   { id: "db", header: "Database", question: "Which database?", options: [], multiSelect: false },
@@ -17,6 +21,19 @@ const requestedActivity = (payload: Record<string, unknown>): OrchestrationThrea
   payload: { requestId: "request-1", questions, ...payload },
   turnId: TurnId.make("turn-1"),
   createdAt: "2026-11-06T10:00:00.000Z",
+});
+
+describe("formatUserInputReply", () => {
+  it("keeps each selected label distinct even when it contains a comma", () => {
+    const list = [
+      { id: "items", header: "Items", question: "Which items?", options: [], multiSelect: true },
+    ];
+    const replyFor = (items: string[] | string) => formatUserInputReply(list, { items });
+    expect(replyFor(["A, B", "C"])).toBe("Which items?\n- A, B\n- C");
+    expect(replyFor(["A", "B, C"])).toBe("Which items?\n- A\n- B, C");
+    expect(replyFor(["A\r\n- B", "C"])).toBe("Which items?\n- A\n  - B\n- C");
+    expect(replyFor("A, B")).toBe("Which items?\nA, B");
+  });
 });
 
 describe("composeUserInputAnswers", () => {

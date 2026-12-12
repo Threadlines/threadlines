@@ -12,7 +12,7 @@ import type { SidebarThreadSummary } from "../../types";
 import { RelativeTimeLabel } from "../RelativeTimeLabel";
 import {
   isUnreadResultStatus,
-  resolveSeenThreadStatus,
+  resolveInboxThreadStatus,
   type ThreadStatusPill,
 } from "../Sidebar.logic";
 import { ThreadEnvironmentBadge, ThreadStatusText } from "../sidebar/InboxRows";
@@ -147,7 +147,7 @@ export function GeneralChatRows({
           thread={thread}
           threadKey={threadKey}
           onSwipe={onSwipe}
-          status={resolveSeenThreadStatus(thread, threadKey, seenSources).status}
+          status={resolveInboxThreadStatus(thread, threadKey, seenSources).status}
           active={threadKey === activeThreadKey}
           onMenu={(position) =>
             void threadMenu.open(

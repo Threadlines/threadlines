@@ -77,6 +77,14 @@ General Chats are chats with an agent that aren't tied to a project. By default 
 When Threadlines quits, updates or crashes while an agent works on something the user asked for, the agent picks it back up when Threadlines starts again: the chat gets a message marked "Sent after a restart" telling the agent to check before repeating anything. A turn waiting on an approval or a question, or one another thread, a scheduled task or an outside agent started, stops with a note instead, as does a turn restarts cut off three times in five minutes. {place:threads.continueAfterRestart} turns this off.`,
   },
   {
+    id: "question-cards",
+    title: "Answering a question",
+    keywords: ["question", "dialog", "input", "multiple choice", "multiselect", "select all"],
+    body: `When a question card says "select one or more", you can pick several answers. Click a selected option again to remove it. Typing your own answer replaces the selected options. Submit answer sends your choice. The sidebar shows "input" while a question is open, even when the agent keeps working. A pending approval takes priority.
+
+Codex request_user_input_async supports multiple picks in this build. Start a line of the question with "Select all that apply." and give at least two options. Leave that instruction out for mutually exclusive choices. A first option or a recommendation is never an answer on its own.`,
+  },
+  {
     id: "access-levels",
     title: "Access levels",
     keywords: ["access", "permissions", "approval", "sandbox", "full access", "auto", "supervised"],

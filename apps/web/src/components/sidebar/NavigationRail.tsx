@@ -45,7 +45,7 @@ import { countNeedsYou } from "../pull-requests/pullRequests.logic";
 import {
   countThreadAttention,
   isUnreadResultStatus,
-  resolveSeenThreadStatus,
+  resolveInboxThreadStatus,
   resolveThreadAttention,
   THREAD_STATUS_DOT_CLASSES,
   type ThreadAttention,
@@ -274,7 +274,7 @@ function useDestinationAttention(): {
           for (const thread of selectSidebarThreadsAcrossEnvironments(state)) {
             if (thread.archivedAt !== null) continue;
             const threadKey = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
-            const { lastVisitedAt, status } = resolveSeenThreadStatus(
+            const { lastVisitedAt, status } = resolveInboxThreadStatus(
               thread,
               threadKey,
               seenSources,

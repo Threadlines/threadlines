@@ -51,6 +51,16 @@ function readers(overrides: Partial<GuideToolDeps> = {}) {
 }
 
 describe("app_guide", () => {
+  it("describes how Codex can offer multiple picks without loading settings", async () => {
+    const { guide, reads } = readers();
+    const result = await Effect.runPromise(guide({ topic: "question-cards" }));
+    expect(result.outcome).toBe("ok");
+    expect(result.answer).toContain("request_user_input_async");
+    expect(result.answer).toContain("Select all that apply.");
+    expect(result.answer).toContain("select one or more");
+    expect(reads).toEqual([]);
+  });
+
   it("says which settings an agent may change for the user, and which are the user's alone", async () => {
     const { guide } = readers();
     const theme = await Effect.runPromise(guide({ query: "dark mode" }));

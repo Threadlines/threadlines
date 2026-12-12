@@ -167,7 +167,13 @@ export function formatUserInputReply(
     if (text.length === 0 || text.length !== values.length) {
       return undefined;
     }
-    replies.push(`${question.question}\n${text.join(", ")}`);
+    // Commas can belong to a label. Give each pick its own line and keep
+    // continuation lines inside the same item. Preserve typed replies as written.
+    const answerText =
+      question.multiSelect && Array.isArray(answer)
+        ? text.map((label) => `- ${label.replace(/\r\n?|\n/g, "\n  ")}`).join("\n")
+        : text.join(", ");
+    replies.push(`${question.question}\n${answerText}`);
   }
   return replies.length > 0 ? replies.join("\n\n") : undefined;
 }

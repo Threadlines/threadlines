@@ -24,7 +24,7 @@ import {
   fileInboxThreads,
   freshThreadDoneOverride,
   resolveDoneTimestamp,
-  resolveSeenThreadStatus,
+  resolveInboxThreadStatus,
   type ThreadStatusPill,
   wasOpenThreadInLiveFamily,
 } from "../components/Sidebar.logic";
@@ -405,7 +405,7 @@ function useDerivedInboxThreads(): InboxThreads {
     () =>
       generalChatThreads.map((thread): InboxGeneralChatEntry => {
         const threadKey = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
-        const { lastVisitedAt, status } = resolveSeenThreadStatus(thread, threadKey, {
+        const { lastVisitedAt, status } = resolveInboxThreadStatus(thread, threadKey, {
           seenThreadOverlays,
           threadSeedVisitedAtById,
         });

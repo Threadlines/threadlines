@@ -21,7 +21,7 @@ import {
   useGeneralChatGroups,
   useGeneralChats,
 } from "./chats/useGeneralChats";
-import { resolveSeenThreadStatus, type ThreadStatusPill } from "./Sidebar.logic";
+import { resolveInboxThreadStatus, type ThreadStatusPill } from "./Sidebar.logic";
 import { ThreadEnvironmentBadge, ThreadStatusText } from "./sidebar/InboxRows";
 import { SwipeableRow, threadRowSwipeAction } from "./sidebar/SwipeableRow";
 import { SwipeUndoBar } from "./sidebar/SwipeUndoBar";
@@ -152,7 +152,7 @@ function GeneralChatsPage() {
                             )
                           }
                           status={
-                            resolveSeenThreadStatus(
+                            resolveInboxThreadStatus(
                               thread,
                               scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)),
                               seenSources,

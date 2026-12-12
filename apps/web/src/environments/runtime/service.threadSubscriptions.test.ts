@@ -1501,8 +1501,7 @@ describe("retainThreadDetailSubscription", () => {
     expect(textOf(openThreadId)).toBe("Done");
     expect(notifications).toBe(2);
 
-    // A thread appearing, or one asking for approval, is not progress: it goes
-    // out at once even when no open chat shows it.
+    // Changed sidebar states go out at once even when no open chat shows them.
     const connectionInput = mockCreateEnvironmentConnection.mock.calls[0]?.[0];
     connectionInput.applyShellEvent(
       {
@@ -1513,19 +1512,32 @@ describe("retainThreadDetailSubscription", () => {
       environmentId,
     );
     expect(notifications).toBe(3);
+    const running = makeThreadShellSnapshot({
+      threadId: backgroundThreadId,
+      sessionStatus: "running",
+    }).threads[0]!;
+    const setQuestion = (sequence: number, hasPendingUserInput: boolean) =>
+      connectionInput.applyShellEvent(
+        {
+          kind: "thread-upserted",
+          sequence,
+          thread: { ...running, hasPendingUserInput, hasBlockingUserInput: false },
+        },
+        environmentId,
+      );
+    setQuestion(11, true);
+    expect(notifications).toBe(4);
+    setQuestion(12, false);
+    expect(notifications).toBe(5);
     connectionInput.applyShellEvent(
       {
         kind: "thread-upserted",
-        sequence: 11,
-        thread: makeThreadShellSnapshot({
-          threadId: backgroundThreadId,
-          sessionStatus: "running",
-          hasPendingApprovals: true,
-        }).threads[0]!,
+        sequence: 13,
+        thread: { ...running, hasPendingApprovals: true },
       },
       environmentId,
     );
-    expect(notifications).toBe(4);
+    expect(notifications).toBe(6);
 
     unsubscribe();
     release();

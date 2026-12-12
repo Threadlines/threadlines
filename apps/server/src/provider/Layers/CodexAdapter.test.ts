@@ -3380,6 +3380,15 @@ lifecycleLayer("CodexAdapterLive lifecycle", (it) => {
                   },
                 ],
               },
+              {
+                id: "formats",
+                header: "Formats",
+                question: "Select all that apply. Which formats do you need?",
+                options: [
+                  { label: "PDF", description: "For printing" },
+                  { label: "CSV", description: "For editing" },
+                ],
+              },
             ],
           },
         } satisfies ProviderEvent);
@@ -3396,6 +3405,7 @@ lifecycleLayer("CodexAdapterLive lifecycle", (it) => {
               sandbox_mode: {
                 answers: ["workspace-write"],
               },
+              formats: { answers: ["PDF", "CSV"] },
             },
           },
         } satisfies ProviderEvent);
@@ -3406,6 +3416,7 @@ lifecycleLayer("CodexAdapterLive lifecycle", (it) => {
           assert.equal(events[0].requestId, "req-user-input-1");
           assert.equal(events[0].payload.questions[0]?.id, "sandbox_mode");
           assert.equal(events[0].payload.questions[0]?.multiSelect, false);
+          assert.equal(events[0].payload.questions[1]?.multiSelect, true);
           assert.equal(events[0].payload.isBlocking, true);
         }
 
@@ -3414,12 +3425,13 @@ lifecycleLayer("CodexAdapterLive lifecycle", (it) => {
           assert.equal(events[1].requestId, "req-user-input-1");
           assert.deepEqual(events[1].payload.answers, {
             sandbox_mode: "workspace-write",
+            formats: ["PDF", "CSV"],
           });
         }
       }),
   );
 
-  it.effect("projects async question messages once with choices and free-text questions", () =>
+  it.effect("projects async questions once and enables multiple picks only on explicit lists", () =>
     Effect.gen(function* () {
       const { adapter, runtime } = yield* startLifecycleRuntime();
       const eventsFiber = yield* Stream.runCollect(Stream.take(adapter.streamEvents, 2)).pipe(
@@ -3434,6 +3446,17 @@ lifecycleLayer("CodexAdapterLive lifecycle", (it) => {
         questions: [
           { title: "Which providers are signed in?", options: ["Both", "Only one"] },
           { title: "Anything else I should know?" },
+          {
+            title: "Exports are ready.\nSelect all that apply. Which formats do you want?",
+            options: ["PDF (Recommended)", "CSV (Recommended)", "  ", "HTML"],
+          },
+          { title: "Select all that apply. Which tags?", options: ["  ", "One"] },
+          { title: "Select all that apply. Which tags?" },
+          { title: "Should I write 'Select all that apply.'?", options: ["Yes", "No"] },
+          {
+            title: "Which exports should I send?",
+            options: ["Both (Recommended)", "PDF only", "CSV only", "Neither"],
+          },
         ],
       };
       const base = {
@@ -3476,7 +3499,19 @@ lifecycleLayer("CodexAdapterLive lifecycle", (it) => {
           events[0].payload.questions.map((question) =>
             question.options.map((option) => option.label),
           ),
-          [["Both", "Only one"], []],
+          [
+            ["Both", "Only one"],
+            [],
+            ["PDF (Recommended)", "CSV (Recommended)", "HTML"],
+            ["One"],
+            [],
+            ["Yes", "No"],
+            ["Both (Recommended)", "PDF only", "CSV only", "Neither"],
+          ],
+        );
+        assert.deepEqual(
+          events[0].payload.questions.map((question) => question.multiSelect),
+          [false, false, true, false, false, false, false],
         );
       }
       assert.equal(events[1]?.type, "content.delta");

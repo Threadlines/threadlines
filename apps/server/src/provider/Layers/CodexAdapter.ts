@@ -1566,6 +1566,12 @@ function toCanonicalUserInputAnswers(
   );
 }
 
+// Codex supplies no selection mode. Only an explicit instruction at the
+// start of a line opts a list into multiple picks.
+function allowsMultiplePicks(prompt: string, optionCount: number): boolean {
+  return optionCount > 1 && /^Select all that apply\.(?:\s|$)/im.test(prompt);
+}
+
 function toUserInputQuestions(questions: ReadonlyArray<CodexToolUserInputQuestion>) {
   const parsedQuestions = questions
     .map((question) => {
@@ -1592,7 +1598,7 @@ function toUserInputQuestions(questions: ReadonlyArray<CodexToolUserInputQuestio
         header,
         question: prompt,
         options,
-        multiSelect: false,
+        multiSelect: allowsMultiplePicks(prompt, options.length),
       };
     })
     .filter((question) => question !== undefined);
@@ -2465,15 +2471,17 @@ export function mapToRuntimeEvents(
       const questions = item.questions.flatMap((question, index) => {
         const title = question.title.trim();
         if (!title) return [];
+        const options = (question.options ?? [])
+          .map((label) => label.trim())
+          .filter(Boolean)
+          .map((label) => ({ label, description: label }));
         return [
           {
             id: `question-${index + 1}`,
             header: questionCount > 1 ? `Question ${index + 1}` : "Question",
             question: title,
-            options: (question.options ?? [])
-              .filter((label) => label.trim().length > 0)
-              .map((label) => ({ label: label.trim(), description: label.trim() })),
-            multiSelect: false,
+            options,
+            multiSelect: allowsMultiplePicks(title, options.length),
           },
         ];
       });

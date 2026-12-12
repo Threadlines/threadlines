@@ -11,7 +11,7 @@ import { useUiStateStore } from "../../uiStateStore";
 import {
   countThreadAttention,
   isUnreadResultStatus,
-  resolveSeenThreadStatus,
+  resolveInboxThreadStatus,
   resolveThreadAttention,
   THREAD_STATUS_DOT_CLASSES,
 } from "../Sidebar.logic";
@@ -69,7 +69,7 @@ export function GeneralChatsShelf({
   const attention = useMemo(() => {
     const seen = chats.map((thread) => ({
       thread,
-      ...resolveSeenThreadStatus(
+      ...resolveInboxThreadStatus(
         thread,
         scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)),
         seenSources,

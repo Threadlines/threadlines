@@ -1593,6 +1593,7 @@ function sameThreadStanding(
     left.archivedAt === right.archivedAt &&
     left.pinnedAt === right.pinnedAt &&
     left.lastSeenAt === right.lastSeenAt &&
+    left.hasPendingUserInput === right.hasPendingUserInput &&
     doneOverridesEqual(left.doneOverride, right.doneOverride) &&
     (left.queuedFollowUpCount ?? 0) === (right.queuedFollowUpCount ?? 0) &&
     isSidebarThreadRunning(left) === isSidebarThreadRunning(right) &&
