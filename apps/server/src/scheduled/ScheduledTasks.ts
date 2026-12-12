@@ -101,6 +101,7 @@ import * as Context from "effect/Context";
 import * as Data from "effect/Data";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import { restartAdmission } from "../fleet/restartAdmission.ts";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
@@ -1916,7 +1917,7 @@ const make = Effect.gen(function* () {
         ),
         Effect.ensuring(Effect.sync(() => launching.delete(key))),
       );
-    });
+    }).pipe(restartAdmission.admit);
 
   const runNow: ScheduledTasksShape["runNow"] = (input) =>
     Effect.gen(function* () {

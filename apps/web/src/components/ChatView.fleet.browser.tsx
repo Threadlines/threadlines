@@ -1,7 +1,13 @@
+import { setServerConfigSnapshot } from "../rpc/serverState";
 import { scopeThreadRef } from "@threadlines/client-runtime";
 import {
   AuthSessionId,
   EnvironmentId,
+  FleetUpdateError,
+  type FleetUpdateRequest,
+  type FleetUpdateStatus,
+  type ServerProviderUpdateInput,
+  type ServerProviderUpdatedPayload,
   type InboundComputerLink,
   MessageId,
   type ServerProvider,
@@ -38,6 +44,7 @@ import {
   fixture,
   rpcHarness,
   DEFAULT_VIEWPORT,
+  PHONE_VIEWPORT,
   WIDE_FOOTER_VIEWPORT,
   createMockEnvironmentApi,
   createSnapshotForTargetUser,
@@ -49,6 +56,7 @@ import {
   FLEET_REMOTE_ENVIRONMENT_ID,
   FLEET_OFFLINE_ENVIRONMENT_ID,
   saveFleetComputers,
+  setPrimarySessionRole,
   setPrimaryLinksSnapshot,
   withComputerLinksFixture,
   withPrimaryCapabilities,
@@ -97,6 +105,44 @@ function fleetInboundLink(
     createdAt: NOW_ISO,
     lastUsedAt: null,
     ...overrides,
+  };
+}
+
+function availableCodex(): ServerProvider {
+  return {
+    ...fixture.serverConfig.providers[0]!,
+    enabled: true,
+    installed: true,
+    version: "0.177.0",
+    versionAdvisory: {
+      status: "behind_latest",
+      currentVersion: "0.177.0",
+      latestVersion: "0.178.0",
+      checkedAt: new Date().toISOString(),
+      message: null,
+      updateCommand: "npm install -g @openai/codex@latest",
+      canUpdate: true,
+      canInstall: false,
+      installCommand: null,
+    },
+  };
+}
+
+function desktopStatus(): FleetUpdateStatus {
+  return {
+    desktop: {
+      currentVersion: "0.8.1",
+      channel: "latest",
+      version: "0.8.2",
+      offerId: "offer",
+      stage: "available",
+      percent: null,
+      downloadedAt: null,
+      error: null,
+    },
+    allowed: true,
+    blockers: [],
+    lastRestart: null,
   };
 }
 
@@ -149,6 +195,779 @@ describe("ChatView (full app): Fleet and computer links", () => {
           authState: "requires-auth",
         });
       });
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("lets the owner review device access without exposing the current session or peer links", async () => {
+    setPrimarySessionRole("owner");
+    const mounted = await mountChatView({
+      viewport: WIDE_FOOTER_VIEWPORT,
+      snapshot: createSnapshotForTargetUser({
+        targetMessageId: "msg-fleet-devices" as MessageId,
+        targetText: "fleet",
+      }),
+      initialPath: `/fleet/${LOCAL_ENVIRONMENT_ID}`,
+    });
+    try {
+      await vi.waitFor(() =>
+        expect(rpcHarness.requests.some((r) => r._tag === WS_METHODS.subscribeAuthAccess)).toBe(
+          true,
+        ),
+      );
+      const session = {
+        sessionId: AuthSessionId.make("iphone"),
+        role: "client",
+        subject: "one-time-token",
+        current: false,
+        connected: true,
+        client: { deviceType: "mobile", label: "Kitchen phone" },
+        issuedAt: NOW_ISO,
+        expiresAt: NOW_ISO,
+        lastConnectedAt: NOW_ISO,
+        method: "bearer-session-token",
+      };
+      rpcHarness.emitStreamValue(WS_METHODS.subscribeAuthAccess, {
+        version: 1,
+        revision: 1,
+        type: "snapshot",
+        payload: {
+          pairingLinks: [],
+          clientSessions: [
+            session,
+            {
+              ...session,
+              sessionId: AuthSessionId.make("owner"),
+              role: "owner",
+              current: true,
+              client: { label: "Own window", deviceType: "desktop" },
+            },
+            {
+              ...session,
+              sessionId: AuthSessionId.make("peer"),
+              role: "peer",
+              client: { label: "Linked host", deviceType: "desktop" },
+            },
+          ],
+        },
+      });
+      await expect.element(page.getByText("Kitchen phone", { exact: true })).toBeVisible();
+      const api = createMockEnvironmentApi({ browse: vi.fn(), dispatchCommand: vi.fn() });
+      let allowed = false;
+      const fleetUpdate = vi.fn(async ({ command }: FleetUpdateRequest) => {
+        if (command.action === "access") allowed = command.allowed;
+        return { ...desktopStatus(), grants: allowed ? [session.sessionId] : [] };
+      });
+      __setEnvironmentApiOverrideForTests(LOCAL_ENVIRONMENT_ID, { ...api, fleetUpdate });
+      setServerConfigSnapshot({ ...fixture.serverConfig, fleetUpdateProtocol: 1 });
+      const grant = page.getByRole("switch", {
+        name: "Allow Kitchen phone to update Threadlines on Local environment",
+      });
+      await expect.element(grant).not.toBeChecked();
+      await grant.click();
+      await page.getByRole("button", { name: "Allow updates", exact: true }).click();
+      await expect.element(grant).toBeChecked();
+      expect(fleetUpdate).toHaveBeenCalledWith({
+        environmentId: LOCAL_ENVIRONMENT_ID,
+        command: { action: "access", sessionId: session.sessionId, allowed: true },
+      });
+      await grant.click();
+      await expect.element(grant).not.toBeChecked();
+      await page.getByRole("button", { name: "Remove access", exact: true }).click();
+      await expect
+        .element(page.getByText("Remove Kitchen phone's access to Local environment?"))
+        .toBeVisible();
+      await page.getByRole("button", { name: "Cancel", exact: true }).click();
+      await expect.element(page.getByText("Kitchen phone", { exact: true })).toBeVisible();
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("opens terminals and starts a draft on the computer whose project was selected", async () => {
+    const environmentId = FLEET_REMOTE_ENVIRONMENT_ID;
+    const label = "Windows PC";
+    const mounted = await mountChatView({
+      viewport: WIDE_FOOTER_VIEWPORT,
+      snapshot: createSnapshotForTargetUser({
+        targetMessageId: "msg-fleet-work" as MessageId,
+        targetText: "fleet",
+      }),
+      initialPath: `/fleet/${environmentId}`,
+    });
+    try {
+      await waitForServerConfigToApply();
+      await saveFleetComputers([{ environmentId, label, os: "windows", state: "connected" }]);
+      __setEnvironmentApiOverrideForTests(
+        environmentId,
+        createMockEnvironmentApi({ browse: vi.fn(), dispatchCommand: vi.fn() }),
+      );
+      useSavedEnvironmentRuntimeStore.getState().patch(environmentId, {
+        serverConfigStale: false,
+        serverConfig: {
+          ...fixture.serverConfig,
+          environment: { ...fixture.serverConfig.environment, environmentId, label },
+        },
+      });
+      injectRemoteEnvironmentProjects(environmentId, [
+        { id: PROJECT_ID, name: "Storefront", cwd: "C:/code/storefront", repositoryIdentity: null },
+      ]);
+      const work = page.getByTestId("fleet-working-now");
+      await work.getByRole("button", { name: "Open terminals" }).click();
+      await expect
+        .element(
+          page.getByRole("button", { name: "Project for new terminals: Storefront on Windows PC" }),
+        )
+        .toBeVisible();
+      await mounted.router.navigate({ to: "/fleet/$environmentId", params: { environmentId } });
+      await work.getByRole("button", { name: "New thread" }).click();
+      await page.getByRole("menuitem", { name: "Storefront" }).click();
+      await waitForURL(
+        mounted.router,
+        (path) => path.startsWith("/draft/"),
+        "A new thread should open.",
+      );
+      const draft = DraftId.make(mounted.router.state.location.pathname.split("/").at(-1)!);
+      expect(useComposerDraftStore.getState().getDraftSession(draft)).toMatchObject({
+        environmentId,
+        projectId: PROJECT_ID,
+      });
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("reviews idle computers and honors selections across Fleet", async () => {
+    const mounted = await mountChatView({
+      viewport: WIDE_FOOTER_VIEWPORT,
+      snapshot: createSnapshotForTargetUser({
+        targetMessageId: "fleet-batch" as MessageId,
+        targetText: "fleet",
+      }),
+      initialPath: "/fleet",
+    });
+    try {
+      await waitForServerConfigToApply();
+      const computers = [
+        {
+          environmentId: FLEET_REMOTE_ENVIRONMENT_ID,
+          label: "Windows PC",
+          os: "windows",
+          state: "connected",
+        },
+        {
+          environmentId: FLEET_OFFLINE_ENVIRONMENT_ID,
+          label: "Mac mini",
+          os: "darwin",
+          state: "connected",
+        },
+      ] as const;
+      await saveFleetComputers(computers);
+      const sent: FleetUpdateRequest[] = [];
+      for (const { environmentId, label } of computers) {
+        const api = createMockEnvironmentApi({ browse: vi.fn(), dispatchCommand: vi.fn() });
+        const config = {
+          ...fixture.serverConfig,
+          providers: [],
+          fleetUpdateProtocol: 1 as const,
+          fleetBatchUpdates: true,
+          environment: {
+            ...fixture.serverConfig.environment,
+            environmentId,
+            label,
+            serverVersion: "0.8.1",
+          },
+        };
+        let status: FleetUpdateStatus = { ...desktopStatus(), reviewId: label };
+        __setEnvironmentApiOverrideForTests(environmentId, {
+          ...api,
+          fleetUpdate: async (request) => {
+            const { command } = request;
+            if (command.action === "download") {
+              sent.push(request);
+              status = { ...status, desktop: { ...status.desktop!, stage: "downloaded" } };
+            }
+            if (command.action === "restart") {
+              sent.push(request);
+              status = {
+                ...status,
+                desktop: {
+                  ...status.desktop!,
+                  stage: "current",
+                  currentVersion: command.version,
+                  version: null,
+                  offerId: null,
+                },
+                lastRestart: {
+                  requestId: command.requestId,
+                  version: command.version,
+                  outcome: "verified",
+                },
+              };
+            }
+            return status;
+          },
+        });
+        useSavedEnvironmentRuntimeStore
+          .getState()
+          .patch(environmentId, { serverConfig: config, serverConfigStale: false });
+      }
+      const summary = page.getByTestId("fleet-updates");
+      await summary.getByRole("button", { name: "Updates on 2 computers" }).click();
+      await expect.element(summary).toMatchTextContent("Mac mini");
+      await summary.getByRole("button", { name: "Review batch" }).click();
+      const dialog = page.getByTestId("fleet-batch-review");
+      await expect.element(dialog).toMatchTextContent("Windows PC");
+      expect(sent).toEqual([]);
+      await dialog.getByRole("checkbox", { name: "Mac mini" }).click();
+      await expect.element(dialog).toMatchTextContent("restart on Windows PC");
+      await dialog.getByRole("button", { name: "Update and restart" }).click();
+      const results = page.getByTestId("fleet-batch-progress");
+      await expect.element(results).toMatchTextContent("Updated");
+      await expect.element(results).not.toMatchTextContent("Mac mini");
+      expect(
+        sent.map(({ environmentId, reviewId, command }) => [
+          environmentId,
+          reviewId,
+          command.action,
+        ]),
+      ).toEqual([
+        [FLEET_REMOTE_ENVIRONMENT_ID, "Windows PC", "download"],
+        [FLEET_REMOTE_ENVIRONMENT_ID, "Windows PC", "restart"],
+      ]);
+      await results.getByRole("button", { name: "Dismiss" }).click();
+      await expect.element(results).not.toBeInTheDocument();
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+  it("retries only a failed agent after a phone user deselects the app", async () => {
+    const environmentId = FLEET_REMOTE_ENVIRONMENT_ID;
+    const label = "Windows PC";
+    const mounted = await mountChatView({
+      viewport: PHONE_VIEWPORT,
+      snapshot: createSnapshotForTargetUser({
+        targetMessageId: "batch-retry" as MessageId,
+        targetText: "fleet",
+      }),
+      initialPath: "/fleet",
+    });
+    try {
+      await waitForServerConfigToApply();
+      await saveFleetComputers([{ environmentId, label, os: "windows", state: "connected" }]);
+      const api = createMockEnvironmentApi({ browse: vi.fn(), dispatchCommand: vi.fn() });
+      const actions: string[] = [];
+      const status = { ...desktopStatus(), reviewId: "connection" };
+      __setEnvironmentApiOverrideForTests(environmentId, {
+        ...api,
+        fleetUpdate: async ({ command }) => {
+          if (command.action === "inspect" || command.action === "status") return status;
+          actions.push(command.action);
+          if (actions.length === 1)
+            throw new FleetUpdateError({ message: "The installer is locked." });
+          return { ...status, agentVersion: "0.178.0" };
+        },
+      });
+      useSavedEnvironmentRuntimeStore.getState().patch(environmentId, {
+        serverConfig: {
+          ...fixture.serverConfig,
+          providers: [availableCodex()],
+          fleetUpdateProtocol: 1,
+          fleetBatchUpdates: true,
+          environment: { ...fixture.serverConfig.environment, environmentId, label },
+        },
+        serverConfigStale: false,
+      });
+      await page.getByRole("button", { name: "Review batch" }).click();
+      const dialog = page.getByTestId("fleet-batch-review");
+      await dialog.getByRole("checkbox", { name: "Threadlines on Windows PC" }).click();
+      await expect.element(dialog).toMatchTextContent("0.177.0 to 0.178.0");
+      await dialog.getByRole("button", { name: "Update agents" }).click();
+      const results = page.getByTestId("fleet-batch-progress");
+      await expect.element(results).toMatchTextContent("The installer is locked.");
+      const key = `fleet-batch:${LOCAL_ENVIRONMENT_ID}`;
+      const stored = localStorage.getItem(key);
+      expect(stored).toContain("failed");
+      expect(stored).not.toContain("installer");
+      expect(stored).not.toContain("npm install");
+      await results.getByRole("button", { name: "Retry" }).click();
+      await expect.element(dialog).toMatchTextContent("0.177.0 to 0.178.0");
+      await expect.element(dialog).not.toMatchTextContent("Restart required");
+      await dialog.getByRole("button", { name: "Update agents" }).click();
+      await expect.element(results).toMatchTextContent("Updated");
+      expect(actions).toEqual(["agent", "agent"]);
+      await results.getByRole("button", { name: "Dismiss" }).click();
+      expect(localStorage.getItem(key)).toBeNull();
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("recovers results after a desktop relaunch without resending queued updates", async () => {
+    const environmentId = LOCAL_ENVIRONMENT_ID;
+    const key = `fleet-batch:${environmentId}`;
+    const row = {
+      id: environmentId,
+      label: "Local environment",
+      name: "Threadlines",
+      key: "app",
+      version: "0.8.2",
+      current: "0.8.1",
+    };
+    localStorage.setItem(
+      key,
+      JSON.stringify([
+        { ...row, phase: "restarting", requestId: "install" },
+        { ...row, phase: "queued", id: FLEET_REMOTE_ENVIRONMENT_ID, label: "Windows PC" },
+      ]),
+    );
+    const mounted = await mountChatView({
+      viewport: WIDE_FOOTER_VIEWPORT,
+      snapshot: createSnapshotForTargetUser({
+        targetMessageId: "batch-relaunch" as MessageId,
+        targetText: "fleet",
+      }),
+      initialPath: "/fleet",
+    });
+    try {
+      await waitForServerConfigToApply();
+      const results = page.getByTestId("fleet-batch-progress");
+      await expect.element(results).toMatchTextContent("Couldn't confirm the update");
+      await expect.element(results).toMatchTextContent("Skipped");
+      const api = createMockEnvironmentApi({ browse: vi.fn(), dispatchCommand: vi.fn() });
+      const requests: FleetUpdateRequest[] = [];
+      __setEnvironmentApiOverrideForTests(environmentId, {
+        ...api,
+        fleetUpdate: async (request) => {
+          requests.push(request);
+          return {
+            ...desktopStatus(),
+            desktop: {
+              ...desktopStatus().desktop!,
+              stage: "current",
+              currentVersion: "0.8.2",
+              version: null,
+              offerId: null,
+            },
+            lastRestart: { outcome: "verified", requestId: "install", version: "0.8.2" },
+          };
+        },
+      });
+      setServerConfigSnapshot({
+        ...fixture.serverConfig,
+        fleetUpdateProtocol: 1,
+        fleetBatchUpdates: true,
+      });
+      await expect.element(results).toMatchTextContent("Updated");
+      await expect.element(results).toMatchTextContent("Skipped");
+      expect(requests.map((request) => request.command.action)).toEqual(["status"]);
+      await results.getByRole("button", { name: "Dismiss" }).click();
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it.each([WIDE_FOOTER_VIEWPORT, PHONE_VIEWPORT])(
+    "schedules one release, cancels it and schedules an agent on $name",
+    async (viewport) => {
+      const environmentId = FLEET_REMOTE_ENVIRONMENT_ID;
+      const mounted = await mountChatView({
+        viewport,
+        snapshot: createSnapshotForTargetUser({
+          targetMessageId: "idle-app" as MessageId,
+          targetText: "fleet",
+        }),
+        initialPath: `/fleet/${environmentId}`,
+      });
+      try {
+        await waitForServerConfigToApply();
+        const label = "Windows PC";
+        await saveFleetComputers([{ environmentId, label, os: "windows", state: "connected" }]);
+        const api = createMockEnvironmentApi({ browse: vi.fn(), dispatchCommand: vi.fn() });
+        let status = desktopStatus();
+        const requests: FleetUpdateRequest[] = [];
+        const fleetUpdate = async (request: FleetUpdateRequest) => {
+          const { command } = request;
+          if (command.action !== "status") requests.push(request);
+          if (command.action === "schedule") {
+            status = {
+              ...status,
+              idleUpdate: {
+                requestId: "idle",
+                phase: "waiting",
+                waitingFor: "a terminal command",
+                canCancel: true,
+                target: command.target,
+                expiresAt: Date.now() + command.hours * 3_600_000,
+              },
+            };
+          }
+          if (command.action === "cancelIdle") status = desktopStatus();
+          return status;
+        };
+        __setEnvironmentApiOverrideForTests(environmentId, { ...api, fleetUpdate });
+        const codex = availableCodex();
+        const config = {
+          ...fixture.serverConfig,
+          providers: [
+            { ...codex, versionAdvisory: { ...codex.versionAdvisory!, canUpdateWhenIdle: true } },
+          ],
+          fleetIdleUpdates: true,
+          fleetUpdateProtocol: 1 as const,
+          environment: {
+            ...fixture.serverConfig.environment,
+            environmentId,
+            label,
+            serverVersion: "0.8.1",
+          },
+        };
+        useSavedEnvironmentRuntimeStore
+          .getState()
+          .patch(environmentId, { serverConfig: config, serverConfigStale: false });
+        const software = page.getByTestId("fleet-software");
+        const schedule = software.getByRole("button", { name: "Update Threadlines when idle" });
+        await expect.element(schedule).toBeVisible();
+        await schedule.click();
+        const dialog = page.getByTestId("idle-update-review");
+        await expect.element(dialog).toMatchTextContent("Windows PC");
+        await expect.element(dialog).toMatchTextContent("Threadlines 0.8.2");
+        expect(requests).toEqual([]);
+        await dialog.getByRole("button", { name: "4 hours" }).click();
+        await dialog.getByRole("button", { name: "Schedule update and restart" }).click();
+        const row = page.getByTestId("idle-update");
+        await expect.element(row).toMatchTextContent("Threadlines 0.8.2 when idle");
+        await expect.element(row).toMatchTextContent("Waiting for a terminal command");
+        await expect.element(schedule).not.toBeInTheDocument();
+        expect(requests).toEqual([
+          {
+            environmentId,
+            command: {
+              action: "schedule",
+              target: { kind: "app", currentVersion: "0.8.1", offerId: "offer", version: "0.8.2" },
+              hours: 4,
+            },
+          },
+        ]);
+        await row.getByRole("button", { name: "Cancel update" }).click();
+        await expect.element(row).not.toBeInTheDocument();
+        expect(requests[1]).toEqual({
+          environmentId,
+          command: { action: "cancelIdle", requestId: "idle" },
+        });
+        await software.getByRole("button", { name: "Update Codex when idle" }).click();
+        await dialog.getByRole("button", { name: "Schedule update", exact: true }).click();
+        await expect.element(row).toMatchTextContent("Codex 0.178.0 when idle");
+        expect(requests[2]).toEqual({
+          environmentId,
+          command: {
+            action: "schedule",
+            hours: 1,
+            target: {
+              kind: "agent",
+              provider: codex.driver,
+              instanceId: codex.instanceId,
+              currentVersion: "0.177.0",
+              version: "0.178.0",
+            },
+          },
+        });
+        expect(requests).toHaveLength(3);
+      } finally {
+        await mounted.cleanup();
+      }
+    },
+  );
+
+  it("offers a fresh download on a phone when the computer lost its installer", async () => {
+    const environmentId = FLEET_REMOTE_ENVIRONMENT_ID;
+    const mounted = await mountChatView({
+      viewport: PHONE_VIEWPORT,
+      snapshot: createSnapshotForTargetUser({
+        targetMessageId: "fleet-missing-installer" as MessageId,
+        targetText: "fleet",
+      }),
+      initialPath: `/fleet/${environmentId}`,
+    });
+    try {
+      await waitForServerConfigToApply();
+      const label = "Windows PC";
+      await saveFleetComputers([{ environmentId, label, os: "windows", state: "connected" }]);
+      const status = desktopStatus();
+      const api = createMockEnvironmentApi({ browse: vi.fn(), dispatchCommand: vi.fn() });
+      __setEnvironmentApiOverrideForTests(environmentId, {
+        ...api,
+        fleetUpdate: async () => ({
+          ...status,
+          desktop: { ...status.desktop!, error: "install" },
+          lastRestart: { requestId: "missing", version: "0.8.2", outcome: "unconfirmed" },
+        }),
+      });
+      useSavedEnvironmentRuntimeStore.getState().patch(environmentId, {
+        serverConfigStale: false,
+        serverConfig: {
+          ...fixture.serverConfig,
+          fleetUpdateProtocol: 1,
+          environment: {
+            ...fixture.serverConfig.environment,
+            environmentId,
+            label,
+            serverVersion: "0.8.1",
+          },
+        },
+      });
+      const app = page.getByTestId("fleet-desktop");
+      await expect
+        .element(app)
+        .toMatchTextContent("The installer for 0.8.2 is missing. Download it again.");
+      await expect.element(app).not.toMatchTextContent("Couldn't confirm");
+      await app.getByRole("button", { name: "Download", exact: true }).click();
+      await expect
+        .element(page.getByText("Download Threadlines 0.8.2 on Windows PC?"))
+        .toBeVisible();
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("downloads on the selected desktop and waits for a fresh version after an explicit restart", async () => {
+    const environmentId = FLEET_REMOTE_ENVIRONMENT_ID;
+    const mounted = await mountChatView({
+      viewport: WIDE_FOOTER_VIEWPORT,
+      snapshot: createSnapshotForTargetUser({
+        targetMessageId: "fleet-app" as MessageId,
+        targetText: "fleet",
+      }),
+      initialPath: `/fleet/${environmentId}`,
+    });
+    try {
+      await waitForServerConfigToApply();
+      const label = "Windows PC";
+      await saveFleetComputers([{ environmentId, label, os: "windows", state: "connected" }]);
+      const api = createMockEnvironmentApi({ browse: vi.fn(), dispatchCommand: vi.fn() });
+      let status = desktopStatus();
+      const updateProvider = vi.fn(async () => {
+        expect(status.desktop?.stage).toBe("downloaded");
+        throw new Error("The agent installer is locked.");
+      });
+      const fleetUpdate = vi.fn(async ({ command }: FleetUpdateRequest) => {
+        if (command.action === "download")
+          status = {
+            ...status,
+            desktop: { ...status.desktop!, stage: "downloaded", offerId: "staged" },
+          };
+        if (command.action === "restart")
+          status = {
+            ...status,
+            desktop: { ...status.desktop!, stage: "restarting" },
+            lastRestart: {
+              requestId: command.requestId,
+              version: command.version,
+              outcome: "restarting",
+            },
+          };
+        return status;
+      });
+      __setEnvironmentApiOverrideForTests(environmentId, {
+        ...api,
+        fleetUpdate,
+        providers: { ...api.providers!, updateProvider },
+      });
+      const codex = availableCodex();
+      const config = {
+        ...fixture.serverConfig,
+        providers: [codex],
+        fleetUpdateProtocol: 1 as const,
+        environment: {
+          ...fixture.serverConfig.environment,
+          environmentId,
+          label,
+          serverVersion: "0.8.1",
+        },
+      };
+      const runtime = useSavedEnvironmentRuntimeStore.getState();
+      runtime.patch(environmentId, { serverConfig: config, serverConfigStale: false });
+      const app = page.getByTestId("fleet-desktop");
+      await expect.element(app).toMatchTextContent("0.8.2 is available.");
+      await app.getByRole("button", { name: "Download", exact: true }).click();
+      await expect
+        .element(page.getByText("Download Threadlines 0.8.2 on Windows PC?"))
+        .toBeVisible();
+      await expect.element(page.getByRole("checkbox")).not.toBeChecked();
+      await page.getByRole("checkbox").click();
+      await page.getByRole("button", { name: "Download and update agents" }).click();
+      await expect.element(page.getByText("The agent installer is locked.")).toBeVisible();
+      expect(updateProvider).toHaveBeenCalledTimes(1);
+      const review = app.getByRole("button", { name: "Restart to update" });
+      await expect.element(review).toBeVisible();
+      expect(fleetUpdate).toHaveBeenCalledWith({
+        environmentId,
+        command: { action: "download", offerId: "offer", version: "0.8.2" },
+      });
+      await review.click();
+      await page.getByRole("button", { name: "Cancel", exact: true }).click();
+      const restarts = () =>
+        fleetUpdate.mock.calls.filter(([request]) => request.command.action === "restart");
+      expect(restarts()).toHaveLength(0);
+      await review.click();
+      await page.getByRole("button", { name: "Restart now" }).click();
+      await expect.element(app).toMatchTextContent("Waiting for Windows PC");
+      expect(restarts()).toHaveLength(1);
+      expect(restarts()[0]?.[0]).toMatchObject({
+        environmentId,
+        command: { action: "restart", offerId: "staged", version: "0.8.2" },
+      });
+      runtime.patch(environmentId, { connectionState: "disconnected", serverConfigStale: true });
+      await expect
+        .element(page.getByTestId("fleet-software"))
+        .toMatchTextContent("Waiting for Windows PC");
+      status = {
+        ...status,
+        desktop: {
+          ...status.desktop!,
+          stage: "current",
+          currentVersion: "0.8.2",
+          version: null,
+          offerId: null,
+        },
+        lastRestart: { ...status.lastRestart!, outcome: "verified" },
+      };
+      runtime.patch(environmentId, { connectionState: "connected" });
+      await expect.element(app).not.toBeInTheDocument();
+      runtime.patch(environmentId, {
+        serverConfigStale: false,
+        serverConfig: { ...config, environment: { ...config.environment, serverVersion: "0.8.2" } },
+      });
+      await expect.element(app).toMatchTextContent("Updated to 0.8.2.");
+      expect(updateProvider).toHaveBeenCalledTimes(1);
+      expect(restarts()).toHaveLength(1);
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("updates the selected computer's agent from Fleet", async () => {
+    const mounted = await mountChatView({
+      viewport: WIDE_FOOTER_VIEWPORT,
+      snapshot: createSnapshotForTargetUser({
+        targetMessageId: "msg-fleet-update" as MessageId,
+        targetText: "fleet",
+      }),
+      initialPath: `/fleet/${FLEET_REMOTE_ENVIRONMENT_ID}`,
+    });
+    try {
+      await waitForServerConfigToApply();
+      const environmentId = FLEET_REMOTE_ENVIRONMENT_ID;
+      const label = "Windows PC";
+      await saveFleetComputers([{ environmentId, label, os: "windows", state: "connected" }]);
+      const api = createMockEnvironmentApi({ browse: vi.fn(), dispatchCommand: vi.fn() });
+      const updateProvider =
+        vi.fn<(input: ServerProviderUpdateInput) => Promise<ServerProviderUpdatedPayload>>();
+      __setEnvironmentApiOverrideForTests(environmentId, {
+        ...api,
+        providers: { ...api.providers!, updateProvider },
+      });
+      const codex: ServerProvider = {
+        ...fixture.serverConfig.providers[0]!,
+        enabled: true,
+        installed: true,
+        version: "0.177.0",
+        versionAdvisory: {
+          status: "behind_latest",
+          currentVersion: "0.177.0",
+          latestVersion: "0.178.0",
+          checkedAt: new Date().toISOString(),
+          message: null,
+          updateCommand: "npm install -g @openai/codex@latest",
+          canUpdate: true,
+          canInstall: false,
+          installCommand: null,
+        },
+      };
+      const config = {
+        ...fixture.serverConfig,
+        environment: {
+          ...fixture.serverConfig.environment,
+          environmentId,
+          label,
+          serverVersion: "0.8.1",
+        },
+        providers: [codex],
+      };
+      useSavedEnvironmentRuntimeStore
+        .getState()
+        .patch(environmentId, { serverConfig: config, serverConfigStale: false });
+      await expect.element(page.getByTestId("fleet-working-now")).toBeVisible();
+      const row = page.getByTestId("fleet-agent-codex");
+      const update = row.getByRole("button", { name: "Update", exact: true });
+      const confirm = page.getByRole("button", { name: "Update now" });
+      const patch = (provider: ServerProvider) =>
+        useSavedEnvironmentRuntimeStore
+          .getState()
+          .patch(environmentId, { serverConfig: { ...config, providers: [provider] } });
+      await expect.element(row).toMatchTextContent("0.178.0");
+      await update.click();
+      await expect.element(page.getByText("Update Codex on Windows PC?")).toBeVisible();
+      const runtime = useSavedEnvironmentRuntimeStore.getState();
+      runtime.patch(environmentId, { connectionState: "disconnected", serverConfigStale: true });
+      await expect.element(confirm).not.toBeInTheDocument();
+      runtime.patch(environmentId, { connectionState: "connected" });
+      await expect.element(row).not.toBeInTheDocument();
+      runtime.patch(environmentId, { serverConfigStale: false });
+      await update.click();
+      await expect.element(page.getByText("Update Codex on Windows PC?")).toBeVisible();
+      patch({ ...codex, versionAdvisory: { ...codex.versionAdvisory!, latestVersion: "0.179.0" } });
+      await confirm.click();
+      await expect.element(page.getByText("The available update changed.")).toBeVisible();
+      expect(updateProvider).not.toHaveBeenCalled();
+      patch(codex);
+      await page.getByTestId("fleet-list-all").click();
+      const summary = page.getByTestId("fleet-updates");
+      await summary.getByRole("button", { name: "Agent updates on 1 computer" }).click();
+      await expect.element(summary).toMatchTextContent("Windows PC");
+      await summary.getByRole("button", { name: "Review updates" }).click();
+      let finish!: (result: ServerProviderUpdatedPayload) => void;
+      updateProvider.mockReturnValue(
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+      );
+      await update.click();
+      await confirm.click();
+      await vi.waitFor(() =>
+        expect(updateProvider).toHaveBeenCalledExactlyOnceWith({
+          provider: codex.driver,
+          instanceId: codex.instanceId,
+        }),
+      );
+      await expect.element(row).toMatchTextContent("Updating");
+      await page.getByTestId(`fleet-list-computer-${LOCAL_ENVIRONMENT_ID}`).click();
+      await expect.element(row).not.toMatchTextContent("Updating");
+      const finished: ServerProvider = {
+        ...codex,
+        version: "0.178.0",
+        versionAdvisory: {
+          ...codex.versionAdvisory!,
+          currentVersion: "0.178.0",
+          status: "current",
+        },
+        updateState: {
+          status: "succeeded",
+          message: null,
+          output: null,
+          startedAt: NOW_ISO,
+          finishedAt: NOW_ISO,
+        },
+      };
+      patch(finished);
+      finish({ providers: [finished] });
+      await expect.element(page.getByText("Updated Codex on Windows PC")).toBeVisible();
+      await page.getByTestId(`fleet-list-computer-${environmentId}`).click();
+      await expect.element(row).toMatchTextContent("Codex 0.178.0");
+      await expect.element(update).not.toBeInTheDocument();
+      useSavedEnvironmentRuntimeStore.getState().patch(environmentId, { serverConfigStale: true });
+      await expect.element(row).not.toBeInTheDocument();
+      expect(updateProvider).toHaveBeenCalledTimes(1);
     } finally {
       await mounted.cleanup();
     }

@@ -98,6 +98,8 @@ import { CheckpointDiffQuery } from "./checkpointing/Services/CheckpointDiffQuer
 import { ProjectMedia } from "./media/ProjectMedia.ts";
 import { CheckpointRevert } from "./checkpointing/Services/CheckpointRevert.ts";
 import { ServerConfig } from "./config.ts";
+import { makeIdleUpdates, type IdleUpdates } from "./fleet/idleUpdates.ts";
+import { makeFleetUpdates } from "./fleet/fleetUpdates.ts";
 import { fileAttachmentMimeTypeForExtension } from "@threadlines/shared/fileAttachments";
 import {
   IMAGE_MIME_TYPE_BY_EXTENSION,
@@ -1666,9 +1668,17 @@ const makeWsRpcLayer = (
   sentFromRef: Ref.Ref<MessageSentFrom | undefined>,
   devicePlace: MessageSentFrom["place"],
   subscribeShell: SharedShellSubscribe,
+  idleUpdates: IdleUpdates,
 ) =>
   Layer.mergeAll(
-    makeCoreRpcLayer(currentSession, viewerId, sentFromRef, devicePlace, subscribeShell),
+    makeCoreRpcLayer(
+      currentSession,
+      viewerId,
+      sentFromRef,
+      devicePlace,
+      subscribeShell,
+      idleUpdates,
+    ),
     ProviderExtensionsRpcLayer,
     makeOutsideAgentsRpcLayer(currentSession.role),
     ThemesRpcLayer,
@@ -1698,10 +1708,12 @@ const makeCoreRpcLayer = (
   devicePlace: MessageSentFrom["place"],
   /** Server-shared coalesced shell stream fanout. */
   subscribeShell: SharedShellSubscribe,
+  idleUpdates: IdleUpdates,
 ) =>
   WsCoreRpcGroup.toLayer(
     Effect.gen(function* () {
       const currentSessionId = currentSession.sessionId;
+      const fleetUpdates = yield* makeFleetUpdates(currentSession, idleUpdates);
       const realtimeVoiceDevices = yield* Effect.serviceOption(RealtimeVoiceDevices);
       // Access management is owner-only. Everything else stays open to client
       // sessions: a paired device is meant to use projects, turns, terminals.
@@ -1982,6 +1994,9 @@ const makeCoreRpcLayer = (
         return {
           environment,
           auth,
+          fleetIdleUpdates: true,
+          fleetBatchUpdates: true,
+          ...(fleetUpdates.supported ? { fleetUpdateProtocol: 1 as const } : {}),
           cwd: config.cwd,
           keybindingsConfigPath: config.keybindingsConfigPath,
           keybindings: keybindingsConfig.keybindings,
@@ -2804,6 +2819,10 @@ const makeCoreRpcLayer = (
             providerRegistry.setDataSharing(input),
             { "rpc.aggregate": "server" },
           ),
+        [WS_METHODS.serverFleetUpdate]: (input) =>
+          observeRpcEffect(WS_METHODS.serverFleetUpdate, fleetUpdates.run(input), {
+            "rpc.aggregate": "server",
+          }),
         [WS_METHODS.serverUpdateProvider]: (input) =>
           // Through the community agents service: it sends everything but a
           // community agent straight on, and gives a community agent only
@@ -4738,6 +4757,7 @@ export const websocketRpcRouteLayer = Layer.unwrap(
   Effect.gen(function* () {
     const maintenance = yield* SourceControlToolMaintenance.SourceControlToolMaintenance;
     const providerMaintenance = yield* ProviderMaintenanceRunner.ProviderMaintenanceRunner;
+    const idleUpdates = yield* makeIdleUpdates;
     const githubSignIn = yield* GitHubAuth.GitHubAuth;
     const gitlabSignIn = yield* GitLabAuth.GitLabAuth;
     const azureDevOpsSignIn = yield* AzureDevOpsAuth.AzureDevOpsAuth;
@@ -4896,7 +4916,14 @@ export const websocketRpcRouteLayer = Layer.unwrap(
           disableTracing: true,
         }).pipe(
           Effect.provide(
-            makeWsRpcLayer(session, viewerId, sentFromRef, devicePlace, subscribeShell).pipe(
+            makeWsRpcLayer(
+              session,
+              viewerId,
+              sentFromRef,
+              devicePlace,
+              subscribeShell,
+              idleUpdates,
+            ).pipe(
               Layer.provide(
                 Layer.succeed(
                   SourceControlToolMaintenance.SourceControlToolMaintenance,

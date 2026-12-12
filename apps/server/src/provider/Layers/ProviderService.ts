@@ -54,6 +54,7 @@ import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import { restartAdmission } from "../../fleet/restartAdmission.ts";
 import * as Fiber from "effect/Fiber";
 import { parseSessionKey, sessionKeyThreadId } from "@threadlines/shared/threadParticipants";
 import * as Layer from "effect/Layer";
@@ -5644,7 +5645,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
   );
 
   return {
-    startSession,
+    startSession: restartAdmission.guard(startSession),
     startEarlySession,
     warmUpStandby,
     discardStandbysForCwd,
@@ -5654,11 +5655,11 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
     abandonEarlySession,
     listExternalThreads,
     readExternalThread,
-    sendTurn,
+    sendTurn: restartAdmission.guard(sendTurn),
     steerTurn,
-    startReview,
+    startReview: restartAdmission.guard(startReview),
     interruptTurn,
-    realtimeStart,
+    realtimeStart: restartAdmission.guard(realtimeStart),
     realtimeStop,
     realtimeAppendAudio,
     realtimeListVoices,
@@ -5669,12 +5670,12 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
     saveWorkflowCommand,
     noteExtensionsChanged,
     readConversation,
-    compactContext,
+    compactContext: restartAdmission.guard(compactContext),
     setThreadGoal,
     pauseThreadGoalForStop,
     getThreadGoal,
     clearThreadGoal,
-    dispatchManagedGoalTurn,
+    dispatchManagedGoalTurn: restartAdmission.guard(dispatchManagedGoalTurn),
     respondToRequest,
     respondToUserInput,
     stopSession,

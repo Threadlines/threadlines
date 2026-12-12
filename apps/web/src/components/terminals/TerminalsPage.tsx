@@ -163,29 +163,34 @@ export function TerminalsPage() {
         (entry) => entry.environmentId === selectedKey.slice(COMPUTER_KEY_PREFIX.length),
       )
     : undefined;
-  const computer =
+  const selectedComputer =
     (pickedProject
       ? computers.find((entry) => entry.environmentId === pickedProject.environmentId)
       : pickedComputer) ?? computers[0];
-  const project = pickedProject ?? computer?.projects[0] ?? null;
-
-  // Asked to show a computer (a port notice's Show): its first project, unless
-  // the pick is already there. The address then drops the ask.
+  // Never mount the last computer's terminals while opening a different one.
   const navigate = useNavigate();
   const askedEnvironment = useSearch({
     strict: false,
     select: (search: Record<string, unknown>) => parseTerminalsSearch(search).environment ?? null,
   });
+  const computer =
+    askedEnvironment === null
+      ? selectedComputer
+      : computers.find((entry) => entry.environmentId === askedEnvironment);
+  const project =
+    pickedProject && pickedProject.environmentId === computer?.environmentId
+      ? pickedProject
+      : (computer?.projects[0] ?? null);
   useEffect(() => {
-    if (askedEnvironment === null) return;
-    const asked = computers.find((entry) => entry.environmentId === askedEnvironment);
-    if (asked === undefined) return;
-    if (computer?.environmentId !== askedEnvironment) {
-      const first = asked.projects[0];
-      setSelectedKey(first ? projectKeyOf(first) : `${COMPUTER_KEY_PREFIX}${asked.environmentId}`);
+    if (askedEnvironment === null || !computer) return;
+    if (selectedComputer?.environmentId !== askedEnvironment) {
+      const first = computer.projects[0];
+      setSelectedKey(
+        first ? projectKeyOf(first) : `${COMPUTER_KEY_PREFIX}${computer.environmentId}`,
+      );
     }
     void navigate({ to: "/terminals", search: {}, replace: true });
-  }, [askedEnvironment, computer?.environmentId, computers, navigate, setSelectedKey]);
+  }, [askedEnvironment, selectedComputer?.environmentId, computer, navigate, setSelectedKey]);
 
   return (
     <div className="flex h-full min-h-0 w-full min-w-0 flex-col" data-testid="terminals-page">
@@ -202,7 +207,17 @@ export function TerminalsPage() {
           />
         ) : null}
       </PageTitlebar>
-      {computer === undefined ? (
+      {computer === undefined && askedEnvironment !== null ? (
+        <TerminalsPageMessage
+          title="This computer's terminals are unavailable"
+          detail="Check its connection and projects in Fleet."
+          action={
+            <Button variant="outline" onClick={() => void navigate({ to: "/fleet" })}>
+              Open Fleet
+            </Button>
+          }
+        />
+      ) : computer === undefined ? (
         <TerminalsPageMessage
           title="No projects yet"
           detail="Add a project, then open terminals in its folder here."

@@ -182,7 +182,7 @@ const makeAuthSessionRepository = Effect.gen(function* () {
     execute: ({ sessionId, revokedAt }) =>
       sql`
         UPDATE auth_sessions
-        SET revoked_at = ${revokedAt}
+        SET revoked_at = ${revokedAt}, allow_app_updates = 0
         WHERE session_id = ${sessionId}
           AND revoked_at IS NULL
         RETURNING session_id AS "sessionId"

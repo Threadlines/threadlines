@@ -1274,6 +1274,14 @@ const SECTIONS = [
     widensAgents: true,
   },
   {
+    id: "fleet.software",
+    kind: "section",
+    parent: "fleet",
+    title: "Software",
+    about: "Check the Threadlines version and update coding agents on this computer.",
+    keywords: ["updates", "version", "agents"],
+  },
+  {
     id: "fleet.sourceControl",
     kind: "section",
     parent: "fleet",
@@ -1297,7 +1305,7 @@ const SECTIONS = [
     kind: "section",
     parent: "fleet",
     title: "Devices",
-    about: "How many devices can use the computer; managed in Settings › Connections.",
+    about: "The owner can rename devices and remove their access to this computer.",
   },
   {
     id: "fleet.thisApp",
@@ -2847,6 +2855,14 @@ const ROWS = [
     title: "Blocked",
     about: "Agents can never use these apps.",
     keywords: ["block list", "deny", "blocked apps", "bundle id"],
+  },
+  // Fleet › Software
+  {
+    id: "fleet.threadlines",
+    kind: "row",
+    parent: "fleet.software",
+    title: "Threadlines",
+    about: "Check the installed version and update Threadlines on this computer.",
   },
   // Fleet › This app
   {

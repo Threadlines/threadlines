@@ -25,6 +25,7 @@ import {
 import * as DateTime from "effect/DateTime";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
+import { restartAdmission } from "../../fleet/restartAdmission.ts";
 import * as Base64Url from "effect/encoding/Base64Url";
 import * as Equal from "effect/Equal";
 import * as Exit from "effect/Exit";
@@ -5418,15 +5419,15 @@ export const makeTerminalManagerWithOptions = Effect.fn("makeTerminalManagerWith
       );
 
     return {
-      open,
-      write,
+      open: restartAdmission.guard(open),
+      write: restartAdmission.guard(write),
       resize,
       clear,
-      restart,
+      restart: restartAdmission.guard(restart),
       close,
-      resolveInterrupted,
-      resolvePortInUse,
-      startCommandRun,
+      resolveInterrupted: restartAdmission.guard(resolveInterrupted),
+      resolvePortInUse: restartAdmission.guard(resolvePortInUse),
+      startCommandRun: restartAdmission.guard(startCommandRun),
       readCommandRunOutput,
       listShells: readManagerState.pipe(
         Effect.map((state) =>
@@ -5437,6 +5438,30 @@ export const makeTerminalManagerWithOptions = Effect.fn("makeTerminalManagerWith
           ),
         ),
       ),
+      restartBlockerCount: Effect.gen(function* () {
+        const active = [...(yield* readManagerState).sessions.values()].filter(
+          (session) => session.status === "starting" || session.status === "running",
+        );
+        if (!active.length) return 0;
+        const rows = yield* freshProcessRowsReader(platform).pipe(Effect.orElseSucceed(() => []));
+        return active.filter((session) => {
+          if (
+            session.status !== "running" ||
+            session.pid === null ||
+            session.hasRunningSubprocess ||
+            session.commandRun ||
+            session.followedInsert ||
+            session.processEventDrainRunning ||
+            session.lineEditorActive !== true ||
+            session.lineEditorPromptGeneration !== session.commandGeneration
+          )
+            return true;
+          return (
+            !rows.some((row) => row.pid === session.pid && row.status.includes("+")) ||
+            rows.some((row) => row.ppid === session.pid)
+          );
+        }).length;
+      }),
       listActiveSessions: readManagerState.pipe(
         Effect.map((state) =>
           [...state.sessions.values()].flatMap((session) =>

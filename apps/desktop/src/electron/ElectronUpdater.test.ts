@@ -27,6 +27,11 @@ const { autoUpdaterMock } = vi.hoisted(() => ({
 vi.mock("electron-updater", () => ({
   autoUpdater: autoUpdaterMock,
 }));
+vi.mock("./WindowsUpdater.ts", () => ({
+  WindowsUpdater: function () {
+    return autoUpdaterMock;
+  },
+}));
 
 import * as ElectronUpdater from "./ElectronUpdater.ts";
 
@@ -79,6 +84,19 @@ describe("ElectronUpdater", () => {
         assert.instanceOf(error, ElectronUpdater.ElectronUpdaterCheckForUpdatesError);
         assert.equal(error.cause, cause);
       }
+    }).pipe(Effect.provide(ElectronUpdater.layer)),
+  );
+
+  it.effect("propagates a rejected installer launch to desktop recovery", () =>
+    Effect.gen(function* () {
+      const cause = Object.assign(new Error("Missing installer"), { code: "ENOENT" });
+      autoUpdaterMock.quitAndInstall.mockRejectedValueOnce(cause);
+      const updater = yield* ElectronUpdater.ElectronUpdater;
+      const error = yield* Effect.flip(
+        updater.quitAndInstall({ isSilent: true, isForceRunAfter: true }),
+      );
+      assert.instanceOf(error, ElectronUpdater.ElectronUpdaterQuitAndInstallError);
+      assert.equal(error.cause, cause);
     }).pipe(Effect.provide(ElectronUpdater.layer)),
   );
 

@@ -51,7 +51,8 @@ export function ProviderUpdatePopover({
 }: {
   readonly liveProvider: ServerProvider | undefined;
   readonly displayName: string;
-  readonly controls: ProviderUpdateControls;
+  /** Omit for manual instructions on a computer that cannot run this update. */
+  readonly controls?: ProviderUpdateControls;
   /** The element that opens the popover (a version tag or an Update button). */
   readonly trigger: ReactElement;
 }) {
@@ -69,7 +70,7 @@ export function ProviderUpdatePopover({
   const panelMessage = isProcessLock
     ? "Claude is running in the background, so Windows cannot replace claude.exe. Stop those Claude processes, then run the update again."
     : updateMessage;
-  const canResolveBlockers = isProcessLock && controls.resolveBlockers !== undefined;
+  const canResolveBlockers = isProcessLock && controls?.resolveBlockers !== undefined;
 
   return (
     <Popover>
@@ -142,7 +143,7 @@ export function ProviderUpdatePopover({
               ) : null}
             </div>
           ) : null}
-          {controls.runUpdate ? (
+          {controls?.runUpdate ? (
             <Button
               type="button"
               size="xs"
@@ -155,7 +156,7 @@ export function ProviderUpdatePopover({
               {controls.isUpdating ? "Updating" : "Update now"}
             </Button>
           ) : null}
-          {controls.runUpdate && updateCommand ? (
+          {controls?.runUpdate && updateCommand ? (
             <div className="flex items-center gap-2 text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
               <span aria-hidden className="h-px flex-1 bg-border" />
               or, update manually using

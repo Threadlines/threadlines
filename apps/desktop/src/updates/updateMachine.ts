@@ -222,10 +222,13 @@ export function reduceDesktopUpdateStateOnDownloadComplete(
 export function reduceDesktopUpdateStateOnInstallFailure(
   state: DesktopUpdateState,
   message: string,
+  installerMissing = false,
 ): DesktopUpdateState {
   return {
     ...state,
-    status: "downloaded",
+    status: installerMissing ? "available" : "downloaded",
+    downloadedVersion: installerMissing ? null : state.downloadedVersion,
+    downloadPercent: installerMissing ? null : state.downloadPercent,
     message,
     errorContext: "install",
     canRetry: true,

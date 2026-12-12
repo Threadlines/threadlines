@@ -601,6 +601,63 @@ describe("providerMaintenanceRunner", () => {
     );
   });
 
+  for (const { name, output, folderError } of [
+    {
+      name: "explains npm failing to rename an agent in a protected folder",
+      output: {
+        stderr:
+          "npm error code EACCES\nnpm error syscall rename\nnpm error path /private/tools/codex",
+      },
+      folderError: true,
+    },
+    {
+      name: "recognizes a file permission error on stdout",
+      output: { stdout: "npm ERR! EPERM: operation not permitted, unlink 'C:\\tools\\codex.exe'" },
+      folderError: true,
+    },
+    {
+      name: "explains a read-only installation folder",
+      output: { stderr: "EROFS: read-only file system, mkdir '/opt/tools'" },
+      folderError: true,
+    },
+    {
+      name: "does not infer folder permissions from the exit code alone",
+      output: { stderr: "Registry request failed" },
+      folderError: false,
+    },
+    {
+      name: "does not mistake a refused connection for a folder error",
+      output: { stderr: "npm error code EACCES\nnpm error syscall connect" },
+      folderError: false,
+    },
+  ]) {
+    it.effect(name, () =>
+      Effect.gen(function* () {
+        const { registry } = yield* makeRegistry();
+        const updater = yield* makeTestRunner(registry);
+        const result = yield* updater.updateProvider(CODEX_DRIVER);
+        const state = result.providers[0]?.updateState;
+
+        assert.strictEqual(state?.status, "failed");
+        assert.strictEqual(
+          state?.message,
+          folderError
+            ? "Permission denied. Check that Threadlines can write to the agent's install folder, then try again."
+            : "Update command exited with code 243.",
+        );
+        assert.strictEqual(state?.output, output.stderr ?? output.stdout);
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            latestVersionHttpClient("0.0.0"),
+            mockSpawnerLayer(() => ({ ...output, code: 243 })),
+            Logger.layer([]),
+          ),
+        ),
+      ),
+    );
+  }
+
   it.effect("explains a command that WSL refused to start", () =>
     Effect.gen(function* () {
       const { registry } = yield* makeRegistry();
@@ -1019,6 +1076,55 @@ describe("providerMaintenanceRunner", () => {
       );
     },
   );
+
+  it.effect("pins an idle update and its repair and never runs a canceled or changed offer", () => {
+    const calls: ReadonlyArray<string>[] = [];
+    return Effect.gen(function* () {
+      const { registry } = yield* makeRegistry(
+        { ...baseProvider, version: "1.0.0" },
+        {
+          onRefreshInstance: (providers) =>
+            providers.map((p) =>
+              calls.length < 2
+                ? { ...p, runnable: false, version: null, status: "error" as const }
+                : { ...baseProvider, version: "1.1.0" },
+            ),
+        },
+      );
+      const capabilities = codexRepairCapabilities();
+      const runner = yield* makeTestRunner({
+        ...registry,
+        getProviderMaintenanceCapabilitiesForInstance: () => Effect.succeed(capabilities),
+      });
+      const whenIdle = {
+        version: "1.1.0",
+        command: capabilities.update!.command,
+        claim: Effect.succeed(true),
+      };
+      const run = (input: typeof whenIdle) =>
+        runner.updateProvider({ provider: CODEX_DRIVER, whenIdle: input });
+      yield* run({ ...whenIdle, claim: Effect.succeed(false) });
+      yield* Effect.flip(run({ ...whenIdle, command: "another installer" }));
+      yield* Effect.flip(run({ ...whenIdle, version: "latest" }));
+      assert.deepStrictEqual(calls, []);
+      const result = yield* run(whenIdle);
+      assert.deepStrictEqual(calls, [
+        ["install", "-g", "@openai/codex@1.1.0"],
+        ["install", "-g", "@openai/codex@1.1.0"],
+      ]);
+      assert.equal(result.providers[0]?.version, "1.1.0");
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          latestVersionHttpClient("1.1.0"),
+          mockSpawnerLayer((_command, args) => {
+            calls.push(args);
+            return { stdout: "changed 1 package" };
+          }),
+        ),
+      ),
+    );
+  });
 
   it.effect("reports the reinstall's own failure when the retry after an update fails", () => {
     const brokenMessage = "Codex is installed but cannot start. Missing optional dependency.";

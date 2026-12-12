@@ -20,6 +20,7 @@ import * as Data from "effect/Data";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import { restartAdmission } from "../fleet/restartAdmission.ts";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -33,7 +34,10 @@ import { ProviderRegistry } from "./Services/ProviderRegistry.ts";
 import { analyticsAgentProperties } from "../telemetry/AnalyticsProperties.ts";
 import { AnalyticsService } from "../telemetry/Services/AnalyticsService.ts";
 import { makeProviderMaintenanceCommandCoordinator } from "./providerMaintenanceCommandCoordinator.ts";
-import { enrichProviderSnapshotWithVersionAdvisory } from "./providerMaintenance.ts";
+import {
+  enrichProviderSnapshotWithVersionAdvisory,
+  pinProviderUpdate,
+} from "./providerMaintenance.ts";
 import type {
   ProviderMaintenanceCapabilities,
   ProviderMaintenanceCommandAction,
@@ -98,6 +102,12 @@ export interface ProviderMaintenanceRunnerShape {
           readonly provider: ProviderDriverKind;
           readonly instanceId?: ProviderInstanceId | undefined;
           readonly action?: ServerProviderMaintenanceAction | undefined;
+          /** Internal only. Recheck the request under the package lock before starting. */
+          readonly whenIdle?: {
+            readonly version: string;
+            readonly command: string;
+            readonly claim: Effect.Effect<boolean>;
+          };
         },
   ) => Effect.Effect<ServerProviderUpdatedPayload, ServerProviderUpdateError>;
   readonly resolveUpdateBlockers: (
@@ -501,6 +511,20 @@ function shouldPrepareSessionsForUpdate(input: {
   );
 }
 
+function isFolderPermissionFailure(output: string): boolean {
+  if (!/\b(?:EACCES|EPERM|EROFS)\b/i.test(output)) return false;
+  // npm reports the syscall separately. Node includes it in the error text.
+  // A denied connect or spawn would need a different fix.
+  const operation =
+    /\bsyscall\s+(\w+)/i.exec(output)?.[1] ??
+    /(?:permission denied|operation not permitted|read-only file system),\s*(\w+)/i.exec(
+      output,
+    )?.[1];
+  return /^(?:mkdir|open|rename|unlink|rmdir|symlink|link|copyfile|chmod|write)$/i.test(
+    operation ?? "",
+  );
+}
+
 function failureMessage(
   provider: ProviderDriverKind,
   result: ProviderMaintenanceCommandResult,
@@ -515,9 +539,13 @@ function failureMessage(
   }
   // Commands run through WSL (fx on Windows) fail before reaching Linux when
   // WSL isn't set up; its own reason beats a bare exit code of 4294967295.
-  const wslFailure = describeWslLaunchFailure(`${result.stdout}\n${result.stderr}`);
+  const output = `${result.stdout}\n${result.stderr}`;
+  const wslFailure = describeWslLaunchFailure(output);
   if (wslFailure) {
     return `WSL isn't ready: ${wslFailure} ${WSL_SETUP_HINT}`;
+  }
+  if (isFolderPermissionFailure(output)) {
+    return "Permission denied. Check that Threadlines can write to the agent's install folder, then try again.";
   }
   if (result.exitCode !== null && result.exitCode !== 0) {
     return copy.exitCode(result.exitCode);
@@ -771,7 +799,12 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
       instanceId,
       provider,
     );
-    const update = maintenanceAction(action, capabilities);
+    const idle = typeof target === "string" ? undefined : target.whenIdle;
+    const pinned =
+      idle && action === "update" && capabilities.update?.command === idle.command
+        ? pinProviderUpdate(capabilities, idle.version)
+        : null;
+    const update = idle ? pinned?.update : maintenanceAction(action, capabilities);
     if (!update) {
       return yield* new ServerProviderUpdateError({
         provider,
@@ -895,7 +928,8 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
             // download failed and still reports success, which leaves a CLI
             // that cannot start. Running the reinstall once fetches what the
             // first run left out. Only under the lock this run already holds.
-            const repair = action === "repair" ? undefined : capabilities.repair;
+            const repair =
+              action === "repair" ? undefined : idle ? pinned?.repair : capabilities.repair;
             const reinstalled =
               repair !== undefined &&
               repair.lockKey === update.lockKey &&
@@ -973,8 +1007,13 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
       .withCommandLock({
         targetKey,
         lockKey: update.lockKey,
-        onQueued: setQueuedState,
-        run: runProviderUpdate(),
+        ...(idle ? {} : { onQueued: setQueuedState }),
+        run: idle
+          ? Effect.gen(function* () {
+              if (!(yield* idle.claim)) return { providers: yield* providerRegistry.getProviders };
+              return yield* restartAdmission.admit(runProviderUpdate());
+            })
+          : runProviderUpdate(),
       })
       .pipe(
         Effect.mapError((error) =>
@@ -1087,13 +1126,16 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
 
   return ProviderMaintenanceRunner.of({
     updateProvider: (target) =>
-      Effect.uninterruptibleMask((restore) =>
-        updateProvider(target).pipe(
-          Effect.interruptible,
-          Effect.forkIn(scope),
-          Effect.flatMap((fiber) => restore(Fiber.join(fiber))),
-        ),
-      ),
+      typeof target !== "string" && target.whenIdle
+        ? updateProvider(target)
+        : Effect.uninterruptibleMask((restore) =>
+            updateProvider(target).pipe(
+              restartAdmission.admit,
+              Effect.interruptible,
+              Effect.forkIn(scope),
+              Effect.flatMap((fiber) => restore(Fiber.join(fiber))),
+            ),
+          ),
     resolveUpdateBlockers,
   });
 });

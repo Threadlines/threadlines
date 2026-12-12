@@ -364,9 +364,17 @@ export function installRequestIdleTimeout(
 }
 
 let autoUpdaterPromise: Promise<AutoUpdater> | null = null;
+const createAutoUpdater = async (): Promise<AutoUpdater> => {
+  if (process.platform === "win32") {
+    const { WindowsUpdater } = await import("./WindowsUpdater.ts");
+    return new WindowsUpdater();
+  }
+  return autoUpdaterFrom(await import("electron-updater"));
+};
+
 const loadAutoUpdater: Effect.Effect<AutoUpdater> = Effect.promise(
   () =>
-    (autoUpdaterPromise ??= import("electron-updater").then(autoUpdaterFrom).then((autoUpdater) => {
+    (autoUpdaterPromise ??= createAutoUpdater().then((autoUpdater) => {
       installRequestIdleTimeout(autoUpdater);
       return autoUpdater;
     })),
@@ -500,8 +508,8 @@ export const layer = Layer.succeed(ElectronUpdater, {
   ).pipe(Effect.asVoid),
   quitAndInstall: ({ isSilent, isForceRunAfter }) =>
     Effect.flatMap(loadAutoUpdater, (autoUpdater) =>
-      Effect.try({
-        try: () => autoUpdater.quitAndInstall(isSilent, isForceRunAfter),
+      Effect.tryPromise({
+        try: async () => autoUpdater.quitAndInstall(isSilent, isForceRunAfter),
         catch: (cause) => new ElectronUpdaterQuitAndInstallError({ cause }),
       }),
     ),

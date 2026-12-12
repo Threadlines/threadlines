@@ -33,6 +33,7 @@ const STREAM_METHODS = new Set<string>([
   WS_METHODS.subscribeVcsStatus,
   WS_METHODS.subscribeTerminalEvents,
   WS_METHODS.subscribeServerConfig,
+  WS_METHODS.subscribeAuthAccess,
   WS_METHODS.subscribeServerLifecycle,
   WS_METHODS.providerAuthSubscribe,
   WS_METHODS.dictationSubscribeStatus,

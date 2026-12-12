@@ -1,7 +1,11 @@
 import { assert, describe, it } from "@effect/vitest";
 import * as NodeHttpClient from "@effect/platform-node/NodeHttpClient";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import type { DesktopUpdateState } from "@threadlines/contracts";
+import type {
+  FleetDesktopCommand,
+  FleetDesktopStatus,
+  DesktopUpdateState,
+} from "@threadlines/contracts";
 import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
@@ -15,6 +19,7 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 
+import { DesktopControlServer } from "../computerUse/DesktopControlServer.ts";
 import * as DesktopBackendManager from "../backend/DesktopBackendManager.ts";
 import * as DesktopConfig from "../app/DesktopConfig.ts";
 import * as DesktopDataMigration from "../app/DesktopDataMigration.ts";
@@ -32,6 +37,7 @@ import {
 import * as DesktopUpdates from "./DesktopUpdates.ts";
 
 interface UpdatesHarnessOptions {
+  readonly quitAndInstall?: Effect.Effect<void, ElectronUpdater.ElectronUpdaterQuitAndInstallError>;
   readonly checkForUpdates?: Effect.Effect<
     void,
     ElectronUpdater.ElectronUpdaterCheckForUpdatesError
@@ -94,6 +100,7 @@ function makeHarness(options: UpdatesHarnessOptions = {}) {
   let checkCount = 0;
   let downloadCount = 0;
   let installCount = 0;
+  let starts = 0;
   let allowDowngrade = false;
   let registeredLogger: ElectronUpdater.ElectronUpdaterLogger | null = null;
   const feedUrls: ElectronUpdater.ElectronUpdaterFeedUrl[] = [];
@@ -146,7 +153,7 @@ function makeHarness(options: UpdatesHarnessOptions = {}) {
     quitAndInstall: () =>
       Effect.sync(() => {
         installCount += 1;
-      }),
+      }).pipe(Effect.andThen(options.quitAndInstall ?? Effect.void)),
     on: (eventName, listener) =>
       Effect.acquireRelease(
         Effect.sync(() => {
@@ -178,7 +185,9 @@ function makeHarness(options: UpdatesHarnessOptions = {}) {
   } satisfies ElectronWindow.ElectronWindowShape);
 
   const backendLayer = Layer.succeed(DesktopBackendManager.DesktopBackendManager, {
-    start: Effect.void,
+    start: Effect.sync(() => {
+      starts++;
+    }),
     stop: () => Effect.void,
     currentConfig: Effect.succeed(Option.none()),
     snapshot: Effect.succeed({
@@ -214,7 +223,20 @@ function makeHarness(options: UpdatesHarnessOptions = {}) {
     ),
   );
 
+  let remote: ((command: FleetDesktopCommand) => Promise<FleetDesktopStatus>) | undefined;
   const layer = DesktopUpdates.layer.pipe(
+    Layer.provideMerge(
+      Layer.succeed(DesktopControlServer, {
+        endpoint: Effect.die("unexpected bridge"),
+        onBackendExited: Effect.void,
+        stopAll: () => Effect.succeed(0),
+        subscribeActiveControl: () => Effect.void,
+        registerUpdates: (handler) =>
+          Effect.sync(() => {
+            remote = handler;
+          }),
+      }),
+    ),
     Layer.provideMerge(updaterLayer),
     Layer.provideMerge(windowLayer),
     Layer.provideMerge(backendLayer),
@@ -235,8 +257,10 @@ function makeHarness(options: UpdatesHarnessOptions = {}) {
   return {
     layer,
     environmentLayer,
+    remote: (input: FleetDesktopCommand) => Effect.tryPromise(() => remote!(input)),
     checkCount: () => checkCount,
     downloadCount: () => downloadCount,
+    starts: () => starts,
     installCount: () => installCount,
     logger: () => registeredLogger,
     feedUrls: () => feedUrls,
@@ -526,6 +550,59 @@ describe("DesktopUpdates", () => {
     ).pipe(Effect.provide(NodeServices.layer)),
   );
 
+  it.effect("binds remote downloads and restarts to the live desktop offer", () => {
+    const harness = makeHarness();
+    return Effect.scoped(
+      Effect.gen(function* () {
+        const updates = yield* DesktopUpdates.DesktopUpdates;
+        yield* updates.configure;
+        harness.emit("update-available", { version: "1.2.4" });
+        yield* flushCallbacks;
+        const old = yield* harness.remote({ action: "status" });
+        assert.equal(old.currentVersion, "1.2.3");
+        assert.equal(old.stage, "available");
+        harness.emit("update-available", { version: "1.2.5" });
+        yield* flushCallbacks;
+        yield* Effect.flip(
+          harness.remote({ action: "download", offerId: old.offerId!, version: old.version! }),
+        );
+        assert.equal(harness.downloadCount(), 0);
+        const next = yield* harness.remote({ action: "status" });
+        yield* harness.remote({
+          action: "download",
+          offerId: next.offerId!,
+          version: next.version!,
+        });
+        assert.equal(harness.downloadCount(), 1);
+        assert.equal(harness.installCount(), 0);
+        harness.emit("update-downloaded", { version: "1.2.5" });
+        yield* flushCallbacks;
+        const staged = yield* harness.remote({ action: "status" });
+        assert.equal(staged.stage, "downloaded");
+        assert.equal(staged.offerId, next.offerId);
+        yield* Effect.flip(
+          harness.remote({
+            action: "restart",
+            offerId: old.offerId!,
+            version: old.version!,
+            requestId: "old",
+          }),
+        );
+        assert.equal(harness.installCount(), 0);
+        const restart = {
+          action: "restart" as const,
+          offerId: staged.offerId!,
+          version: staged.version!,
+          requestId: "run",
+        };
+        assert.equal((yield* harness.remote(restart)).stage, "restarting");
+        yield* Effect.flip(harness.remote(restart));
+        assert.isFalse((yield* updates.install).accepted);
+        assert.equal(harness.installCount(), 1);
+      }),
+    ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
+  });
+
   it.effect("updates and broadcasts state from updater events", () => {
     const harness = makeHarness();
 
@@ -750,6 +827,77 @@ describe("DesktopUpdates", () => {
     );
   });
 
+  it.effect("offers another download after a remote restart loses its installer", () => {
+    const cause = Object.assign(new Error("Missing installer"), { code: "ENOENT" });
+    const harness = makeHarness({
+      quitAndInstall: Effect.fail(
+        new ElectronUpdater.ElectronUpdaterQuitAndInstallError({ cause }),
+      ),
+    });
+    return Effect.scoped(
+      Effect.gen(function* () {
+        const updates = yield* DesktopUpdates.DesktopUpdates;
+        const desktopState = yield* DesktopState.DesktopState;
+        yield* updates.configure;
+        harness.emit("update-available", { version: "1.2.4" });
+        harness.emit("update-downloaded", { version: "1.2.4" });
+        yield* flushCallbacks;
+        const staged = yield* harness.remote({ action: "status" });
+        const restart = {
+          action: "restart",
+          requestId: "missing",
+          offerId: staged.offerId!,
+          version: staged.version!,
+        } as const;
+        yield* harness.remote(restart);
+        yield* flushCallbacks;
+        assert.isFalse(yield* Ref.get(desktopState.quitting));
+        assert.equal(harness.starts(), 1);
+        const recovered = yield* harness.remote({ action: "status" });
+        assert.equal(recovered.currentVersion, "1.2.3");
+        assert.equal(recovered.stage, "available");
+        assert.equal(recovered.error, "install");
+        assert.isNull(recovered.downloadedAt);
+        assert.isNull((yield* updates.getState).downloadedVersion);
+        yield* Effect.flip(harness.remote(restart));
+        assert.equal(harness.installCount(), 1);
+        yield* harness.remote({
+          action: "download",
+          offerId: recovered.offerId!,
+          version: recovered.version!,
+        });
+        assert.equal(harness.downloadCount(), 1);
+      }),
+    ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
+  });
+
+  for (const failure of ["throw", "event", "both"] as const) {
+    it.effect(`restores the backend once after an install failure (${failure})`, () => {
+      const harness = makeHarness({
+        quitAndInstall:
+          failure === "event"
+            ? Effect.void
+            : Effect.fail(
+                new ElectronUpdater.ElectronUpdaterQuitAndInstallError({ cause: "failed" }),
+              ),
+      });
+      return Effect.scoped(
+        Effect.gen(function* () {
+          const updates = yield* DesktopUpdates.DesktopUpdates;
+          yield* updates.configure;
+          harness.emit("update-available", { version: "1.2.4" });
+          harness.emit("update-downloaded", { version: "1.2.4" });
+          yield* flushCallbacks;
+          yield* updates.install;
+          if (failure !== "throw") harness.emit("error", new Error("failed"));
+          yield* flushCallbacks;
+          assert.equal(harness.starts(), 1);
+          assert.equal((yield* updates.getState).errorContext, "install");
+        }),
+      ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
+    });
+  }
+
   it.effect("installs a downloaded update even after an updater error took its status", () => {
     const harness = makeHarness();
 
@@ -972,6 +1120,17 @@ describe("DesktopUpdates", () => {
           const checkFiber = yield* updates.check("manual").pipe(Effect.forkScoped);
           yield* Deferred.await(checkStarted);
 
+          for (const action of ["download", "restart"] as const) {
+            const result = yield* harness.remote({
+              action,
+              offerId: "previous",
+              version: "1.2.4",
+              requestId: "waiting",
+            });
+            assert.isTrue("deferredByCheck" in result && result.deferredByCheck);
+          }
+          assert.equal(harness.downloadCount(), 0);
+          assert.equal(harness.installCount(), 0);
           const exit = yield* Effect.exit(updates.setChannel("nightly"));
           assert.equal(exit._tag, "Failure");
           if (exit._tag === "Failure") {

@@ -52,6 +52,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
 import { ServerConfig } from "../../config.ts";
+import { restartAdmission } from "../../fleet/restartAdmission.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
 import { GitWorkflowService } from "../../git/GitWorkflowService.ts";
 import { setupProcessId } from "../../project/setupStatus.ts";
@@ -592,7 +593,8 @@ const make = Effect.gen(function* () {
       });
     }).pipe(logFailures("thread setup could not record its setup script"));
 
-  /** The whole setup, from wherever an earlier run of the same plan stopped. */
+  // Keep the hold on the shared run even if the sending socket disconnects.
+  // Git can be busy before the thread exists in the work snapshot.
   const runSetup = (plan: SetupPlan) =>
     Effect.gen(function* () {
       const startId = plan.first.commandId;
@@ -679,7 +681,7 @@ const make = Effect.gen(function* () {
         yield* launchSetupScript(plan, projectId, worktreePath);
       }
       return started;
-    });
+    }).pipe(restartAdmission.admit);
 
   // ---------------------------------------------------------------------------
   // A client's first send

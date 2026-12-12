@@ -8,6 +8,7 @@ export * from "./relayAccess.ts";
 export * from "./relayAssistants.ts";
 export * from "./pushAlerts.ts";
 export * from "./ipc.ts";
+export * from "./fleetUpdates.ts";
 export * from "./previewAutomation.ts";
 export * from "./previewTunnel.ts";
 export * from "./computerUse.ts";

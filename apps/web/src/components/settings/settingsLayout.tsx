@@ -170,7 +170,14 @@ export function SettingsSection({
             ) : null}
           </div>
           {headerAction ? (
-            <div className="flex shrink-0 items-center gap-1.5">{headerAction}</div>
+            <div
+              className={cn(
+                "flex shrink-0 items-center gap-1.5",
+                collapsible && "relative ms-auto",
+              )}
+            >
+              {headerAction}
+            </div>
           ) : null}
           {collapsible ? (
             <span

@@ -45,6 +45,41 @@ async function postJson(
 }
 
 describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
+  it("limits the private update route to authenticated, current desktop commands", async () => {
+    const runtime = new DesktopControlRuntime();
+    const { url, token } = await runtime.start();
+    const command = { action: "check" };
+    const input = { command, validUntil: Date.now() + 4000 };
+    try {
+      const route = "/v1/updates";
+      expect((await postJson(url, route, "wrong", input)).status).toBe(401);
+      expect((await postJson(url, route, token, input)).json.result).toBeNull();
+      const handler = vi.fn(async () => ({
+        currentVersion: "1",
+        channel: "latest" as const,
+        stage: "checking" as const,
+        offerId: null,
+        version: null,
+        percent: null,
+        error: null,
+        downloadedAt: null,
+      }));
+      runtime.updateHandler = handler;
+      for (const body of [
+        { ...input, validUntil: 0 },
+        { ...input, command: { ...command, channel: "nightly" } },
+        { ...input, command: { action: "restart", url: "https://example.test" } },
+        { ...input, command: { action: "access" } },
+      ])
+        expect((await postJson(url, route, token, body)).status).toBe(400);
+      expect(handler).not.toHaveBeenCalled();
+      expect((await postJson(url, route, token, input)).status).toBe(200);
+      expect(handler).toHaveBeenCalledWith(command);
+    } finally {
+      await runtime.close();
+    }
+  });
+
   it("enforces bearer auth, registers panic shortcut for Chrome-only grants, and tears down on suspend and backend exit", async () => {
     const registerShortcut = vi.fn();
     const unregisterShortcut = vi.fn();

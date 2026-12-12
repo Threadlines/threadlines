@@ -100,7 +100,9 @@ export function createEnvironmentApi(rpcClient: WsRpcClient): EnvironmentApi {
       load: rpcClient.server.loadMcpApp,
       callTool: rpcClient.server.callMcpAppTool,
     },
+    fleetUpdate: rpcClient.server.fleetUpdate,
     providers: {
+      updateProvider: rpcClient.server.updateProvider,
       getExtensions: rpcClient.server.getProviderExtensions,
       startExtensionMcpOAuth: rpcClient.server.startProviderExtensionMcpOAuth,
       getExtensionOperationStatus: rpcClient.server.getProviderExtensionOperationStatus,

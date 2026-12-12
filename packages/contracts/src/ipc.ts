@@ -1,3 +1,4 @@
+import type { FleetUpdateRequest, FleetUpdateStatus } from "./fleetUpdates.ts";
 import type {
   VcsSwitchRefInput,
   VcsSwitchRefResult,
@@ -2430,6 +2431,7 @@ export interface LocalApi {
  * `environmentId` rather than reaching through the local desktop bridge.
  */
 export interface EnvironmentApi {
+  fleetUpdate?: (input: FleetUpdateRequest) => Promise<FleetUpdateStatus | null>;
   /** Offers this client's browser panel as the page the agent acts on. */
   previewAutomation: {
     connect: (
@@ -2599,6 +2601,7 @@ export interface EnvironmentApi {
   /** Provider capabilities scoped to this backend environment. Optional so
    * newer clients can still connect to older Threadlines servers. */
   providers?: {
+    updateProvider?: (input: ServerProviderUpdateInput) => Promise<ServerProviderUpdatedPayload>;
     getExtensions: (
       input: ProviderExtensionsInventoryInput,
     ) => Promise<ProviderExtensionsInventoryResult>;
