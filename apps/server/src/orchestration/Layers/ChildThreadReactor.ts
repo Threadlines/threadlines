@@ -21,7 +21,9 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
 
+import { ProjectionThreadRepositoryLive } from "../../persistence/Layers/ProjectionThreads.ts";
 import { ProjectionTurnRepositoryLive } from "../../persistence/Layers/ProjectionTurns.ts";
+import { ProjectionThreadRepository } from "../../persistence/Services/ProjectionThreads.ts";
 import { ProjectionTurnRepository } from "../../persistence/Services/ProjectionTurns.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
 import { effectiveRequestCeiling, narrowerModeCeiling } from "@threadlines/shared/childThreads";
@@ -105,6 +107,7 @@ export const makeChildThreadReactor = Effect.gen(function* () {
   const snapshots = yield* ProjectionSnapshotQuery;
   const bootstrap = yield* ThreadBootstrap;
   const settingsService = yield* ServerSettingsService;
+  const threads = yield* ProjectionThreadRepository;
   const turns = yield* ProjectionTurnRepository;
 
   const readThread = (threadId: ThreadId) =>
@@ -547,15 +550,19 @@ export const makeChildThreadReactor = Effect.gen(function* () {
    */
   const settleOwedReportsFromPreviousProcess = (startedAt: string) =>
     Effect.gen(function* () {
-      const shell = yield* snapshots.getShellSnapshot().pipe(Effect.orElseSucceed(() => undefined));
-      for (const summary of shell?.threads ?? []) {
-        if (summary.parentThreadId === null || !summary.attachedToParent) continue;
-        const child = yield* readThread(summary.id);
-        const owed = (child?.childRequests.owedReports ?? []).filter(
+      // Reading every child's history here can load gigabytes on a restart.
+      const childIds = yield* threads
+        .listChildIdsWithOwedReports()
+        .pipe(Effect.orElseSucceed(() => [] as const));
+      for (const childId of childIds) {
+        const child = yield* readThread(childId);
+        if (child === undefined || child.parentThreadId === null || !child.attachedToParent)
+          continue;
+        const owed = (child.childRequests.owedReports ?? []).filter(
           (entry) => entry.createdAt < startedAt,
         );
-        if (child === undefined || owed.length === 0) continue;
-        const parent = yield* readThread(summary.parentThreadId);
+        if (owed.length === 0) continue;
+        const parent = yield* readThread(child.parentThreadId);
         // A parent whose move stopped its family's work is left as it is.
         if (parent !== undefined && familyWorkStopped(parent)) continue;
         const childTurns = yield* turns
@@ -708,5 +715,6 @@ export const makeChildThreadReactor = Effect.gen(function* () {
 });
 
 export const ChildThreadReactorLive = Layer.effect(ChildThreadReactor, makeChildThreadReactor).pipe(
+  Layer.provide(ProjectionThreadRepositoryLive),
   Layer.provide(ProjectionTurnRepositoryLive),
 );

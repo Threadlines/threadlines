@@ -1,10 +1,18 @@
 import { runMigrations } from "../Migrations.ts";
 import * as NodeSqliteClient from "../NodeSqliteClient.ts";
-import { ProjectId, ThreadId, ProviderInstanceId } from "@threadlines/contracts";
+import {
+  EMPTY_CHILD_REQUEST_STATE,
+  OrchestrationChildRequestState,
+  ProjectId,
+  ThreadId,
+  TurnId,
+  ProviderInstanceId,
+} from "@threadlines/contracts";
 import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { SqlitePersistenceMemory } from "./Sqlite.ts";
@@ -122,6 +130,43 @@ projectionRepositoriesLayer("Projection repositories", (it) => {
         instanceId: ProviderInstanceId.make("codex"),
         model: "gpt-5.4",
       });
+    }),
+  );
+
+  it.effect("lists only active attached children with reports in restart order", () =>
+    Effect.gen(function* () {
+      const threads = yield* ProjectionThreadRepository;
+      const sql = yield* SqlClient.SqlClient;
+      const at = "2026-03-24T00:00:00.000Z";
+      const encode = Schema.encodeEffect(Schema.fromJsonString(OrchestrationChildRequestState));
+      const owed = yield* encode({
+        ...EMPTY_CHILD_REQUEST_STATE,
+        owedReports: [
+          { turnId: TurnId.make("turn"), deliveryEpoch: 0, attachmentEpoch: 0, createdAt: at },
+        ],
+      });
+      const empty = yield* encode({ ...EMPTY_CHILD_REQUEST_STATE, owedReports: [] });
+      const missing = yield* encode(EMPTY_CHILD_REQUEST_STATE);
+      yield* sql`
+        INSERT INTO projection_threads (
+          thread_id, project_id, title, model_selection_json, created_at, updated_at,
+          parent_thread_id, attached_to_parent, child_requests, archived_at, deleted_at
+        )
+        VALUES
+          ('child-a', 'b', 'Child', '{}', ${at}, ${at}, 'p', 1, ${owed}, NULL, NULL),
+          ('child-z', 'a', 'Child', '{}', ${at}, ${at}, 'p', 1, ${owed}, NULL, NULL),
+          ('archived', 'a', 'Child', '{}', ${at}, ${at}, 'p', 1, ${owed}, ${at}, NULL),
+          ('deleted', 'a', 'Child', '{}', ${at}, ${at}, 'p', 1, ${owed}, NULL, ${at}),
+          ('detached', 'a', 'Child', '{}', ${at}, ${at}, 'p', 0, ${owed}, NULL, NULL),
+          ('root', 'a', 'Root', '{}', ${at}, ${at}, NULL, 1, ${owed}, NULL, NULL),
+          ('empty', 'a', 'Child', '{}', ${at}, ${at}, 'p', 1, ${empty}, NULL, NULL),
+          ('missing', 'a', 'Child', '{}', ${at}, ${at}, 'p', 1, ${missing}, NULL, NULL),
+          ('legacy', 'a', 'Child', '{}', ${at}, ${at}, 'p', 1, NULL, NULL, NULL)
+      `;
+      assert.deepStrictEqual(yield* threads.listChildIdsWithOwedReports(), [
+        ThreadId.make("child-z"),
+        ThreadId.make("child-a"),
+      ]);
     }),
   );
 
