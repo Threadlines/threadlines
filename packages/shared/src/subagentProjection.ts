@@ -15,6 +15,7 @@ import {
   isClaudeAgentTaskPayload,
   isClaudeSubagentToolName,
   isSpawnAgentTool,
+  normalizeStatusToken,
 } from "./claudeSubagentActivity.ts";
 import { isRootAgentPath } from "./subagentPath.ts";
 
@@ -91,19 +92,30 @@ function explicitStatus(value: unknown): OrchestrationSubagentStatus | null {
     : null;
 }
 
+/** Provider spellings for a child's own state, shared with activity replay. */
+export function reportedSubagentStatus(value: string | null): OrchestrationSubagentStatus | null {
+  const status = normalizeStatusToken(value);
+  if (status === "pendinginit" || status === "pending") return "starting";
+  if (status === "notfound" || status === "errored" || status === "error") return "failed";
+  if (status === "shutdown" || status === "done") return "completed";
+  if (status === "cancelled" || status === "canceled") return "interrupted";
+  return explicitStatus(status);
+}
+
+// The parent can poll several ids at once. Only a reported child state
+// establishes that a helper exists or tells us whether it needs input.
+export function isSubagentWaitPoll(tool: string | null, agentState: string | null): boolean {
+  return tool?.toLowerCase() === "wait" && reportedSubagentStatus(agentState) === null;
+}
+
 function lifecycleStatus(input: {
   readonly tool: string | null;
   readonly nativeKind: string | null;
   readonly itemStatus: string | null;
   readonly agentState: string | null;
 }): OrchestrationSubagentStatus {
-  const status = input.agentState?.toLowerCase() ?? input.itemStatus?.toLowerCase() ?? null;
-  if (status === "failed" || status === "error" || status === "errored") return "failed";
-  if (status === "interrupted" || status === "cancelled" || status === "canceled") {
-    return "interrupted";
-  }
-  if (status === "completed" || status === "done") return "completed";
-  if (status === "waiting" || input.tool === "wait") return "waiting";
+  const status = reportedSubagentStatus(input.agentState ?? input.itemStatus);
+  if (status && status !== "running" && status !== "starting") return status;
   // Codex 0.150 ends an agent with kind "completed" (clean) or the
   // interruptAgent tool (stopped), alongside the older interrupted/closeAgent.
   if (input.nativeKind === "completed") return "completed";
@@ -114,7 +126,7 @@ function lifecycleStatus(input: {
   ) {
     return "interrupted";
   }
-  return input.nativeKind === "started" ? "starting" : "running";
+  return input.nativeKind === "started" ? "starting" : (status ?? "running");
 }
 
 function parentPath(agentPath: string | null): string | null {
@@ -272,8 +284,11 @@ function collabPatches(activity: OrchestrationThreadActivity): SubagentPatch[] {
     ? (settingProvenance(item.reasoningEffortSource) ?? "explicit")
     : null;
   const notificationTaskId = claudeSubagentNotificationTaskId(data);
-  return ids.map((id) => {
+  const itemStatus = text(item.status) ?? text(payload?.status);
+  return ids.flatMap<SubagentPatch>((id) => {
     const state = record(states?.[id]);
+    const agentState = text(state?.status);
+    if (isSubagentWaitPoll(tool, agentState)) return [];
     return {
       id,
       agentThreadId: id.startsWith("pending:") ? null : id,
@@ -295,8 +310,8 @@ function collabPatches(activity: OrchestrationThreadActivity): SubagentPatch[] {
       status: lifecycleStatus({
         tool,
         nativeKind: text(item.kind),
-        itemStatus: text(item.status) ?? text(payload?.status),
-        agentState: text(state?.status),
+        itemStatus,
+        agentState,
       }),
       requestedModel,
       resolvedModel: text(item.resolvedModel) ?? (modelSource === "provider" ? model : null),
@@ -318,11 +333,6 @@ function collabPatches(activity: OrchestrationThreadActivity): SubagentPatch[] {
       ...(claudeToolRow && text(data?.subagentLiveText) ? { canReopen: false } : {}),
     };
   });
-}
-
-function patchForActivity(activity: OrchestrationThreadActivity): SubagentPatch[] {
-  const metadata = metadataPatch(activity);
-  return metadata ? [metadata] : collabPatches(activity);
 }
 
 function mergeValue<T>(incoming: T | null | undefined, current: T | null): T | null {
@@ -541,7 +551,8 @@ export function projectSubagentActivity(
   if (activity.kind === "task.completed") {
     return linkTaskTranscript(settleTaskCompletion(current, activity), activity);
   }
-  const patches = patchForActivity(activity);
+  const metadata = metadataPatch(activity);
+  const patches = metadata ? [metadata] : collabPatches(activity);
   if (patches.length === 0) return current;
   const next = [...current];
   for (const patch of patches) {

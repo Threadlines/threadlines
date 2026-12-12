@@ -55,6 +55,7 @@ import {
   normalizeStatusToken,
 } from "@threadlines/shared/claudeSubagentActivity";
 import { isRootAgentPath } from "@threadlines/shared/subagentPath";
+import { isSubagentWaitPoll, reportedSubagentStatus } from "@threadlines/shared/subagentProjection";
 import {
   extensionMcpOAuthActionIntent,
   extensionMcpOAuthActionLabel,
@@ -1821,7 +1822,9 @@ function collectSubagentActivityRecords(
     const reasoningEffort = asTrimmedString(item.reasoningEffort);
     const receiverThreadIds = stringArray(item.receiverThreadIds);
     const agentStates = extractCollabAgentStates(item.agentsStates);
-    const agentIds = uniqueStrings([...receiverThreadIds, ...agentStates.keys()]);
+    const agentIds = uniqueStrings([...receiverThreadIds, ...agentStates.keys()]).filter(
+      (id) => !isSubagentWaitPoll(tool, agentStates.get(id)?.status ?? null),
+    );
     const resolvedAgentIds =
       agentIds.length > 0 ? agentIds : isSpawnAgentTool(tool) ? [`pending:${toolCallId}`] : [];
     const itemStatus = asTrimmedString(item.status) ?? asTrimmedString(payload?.status);
@@ -2270,6 +2273,7 @@ function applySubagentReceipt(
 ): void {
   const stateStatus = input.state?.status ?? null;
   const stateMessage = input.state?.message ?? null;
+  if (isSubagentWaitPoll(input.tool, stateStatus)) return;
   const status = normalizeSubagentProgressStatus({
     tool: input.tool,
     itemStatus: input.itemStatus,
@@ -2548,28 +2552,15 @@ function normalizeSubagentProgressStatus(input: {
   itemStatus: string | null;
   stateStatus: string | null;
 }): SubagentProgressStatus {
-  const normalizedState = normalizeStatusToken(input.stateStatus);
-  if (normalizedState === "pendinginit" || normalizedState === "pending") return "starting";
-  if (normalizedState === "running") return "running";
-  if (normalizedState === "interrupted") return "interrupted";
-  if (
-    normalizedState === "errored" ||
-    normalizedState === "notfound" ||
-    normalizedState === "error"
-  ) {
-    return "failed";
-  }
-  if (normalizedState === "completed" || normalizedState === "shutdown") return "completed";
+  const reported = reportedSubagentStatus(input.stateStatus);
+  if (reported) return reported;
 
   const normalizedTool = input.tool?.trim().toLowerCase();
   const normalizedItem = normalizeStatusToken(input.itemStatus);
   if (normalizedTool === "spawnagent" && normalizedItem !== "completed") {
     return "starting";
   }
-  if (
-    (normalizedTool === "wait" || normalizedTool === "closeagent") &&
-    normalizedItem !== "completed"
-  ) {
+  if (normalizedTool === "closeagent" && normalizedItem !== "completed") {
     return "waiting";
   }
   if (normalizedItem === "failed" || normalizedItem === "errored" || normalizedItem === "error") {

@@ -14,6 +14,7 @@ import * as SqlSchema from "effect/sql/SqlSchema";
 
 import { toPersistenceSqlError } from "../Errors.ts";
 import {
+  LiveSubagentRef,
   ProjectionThreadSubagent,
   ProjectionThreadSubagentRepository,
   ProjectionThreadSubagentThreadInput,
@@ -64,6 +65,29 @@ export function subagentBackgroundedColumn(row: OrchestrationSubagent): number |
 
 const makeProjectionThreadSubagentRepository = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
+
+  // Startup only needs live identifiers, including archived threads. Avoid
+  // loading every thread's history and every completed agent's result.
+  const liveRefs = SqlSchema.findAll({
+    Request: Schema.Void,
+    Result: LiveSubagentRef,
+    execute: () => sql`
+      SELECT agents.thread_id AS "threadId", agents.turn_id AS "turnId",
+             agents.agent_thread_id AS "agentThreadId", agents.spawn_call_id AS "spawnCallId"
+      FROM projection_thread_subagents agents
+      INNER JOIN projection_threads threads ON threads.thread_id = agents.thread_id
+      WHERE threads.deleted_at IS NULL
+        AND agents.status IN ('starting', 'running', 'waiting')
+        AND (agents.agent_thread_id IS NOT NULL OR agents.spawn_call_id IS NOT NULL)
+      ORDER BY agents.thread_id, agents.subagent_id
+    `,
+  });
+  const listLiveRefs: ProjectionThreadSubagentRepositoryShape["listLiveRefs"] = () =>
+    liveRefs(undefined).pipe(
+      Effect.mapError(
+        toPersistenceSqlError("ProjectionThreadSubagentRepository.listLiveRefs:query"),
+      ),
+    );
 
   const listRows = SqlSchema.findAll({
     Request: ProjectionThreadSubagentThreadInput,
@@ -146,7 +170,11 @@ const makeProjectionThreadSubagentRepository = Effect.gen(function* () {
       ),
     );
 
-  return { listByThreadId, replaceByThreadId } satisfies ProjectionThreadSubagentRepositoryShape;
+  return {
+    listLiveRefs,
+    listByThreadId,
+    replaceByThreadId,
+  } satisfies ProjectionThreadSubagentRepositoryShape;
 });
 
 export const ProjectionThreadSubagentRepositoryLive = Layer.effect(

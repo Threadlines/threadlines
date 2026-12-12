@@ -8494,6 +8494,38 @@ describe("ProviderCommandReactor", () => {
             },
             createdAt: now,
           });
+          // A child can outlive its turn. A spawn without an assigned id
+          // must be settled by its call id. Old results must survive.
+          for (const [threadId, status] of [
+            [staleThreadId, "starting"],
+            [staleThreadId, "running"],
+            [staleThreadId, "waiting"],
+            [staleThreadId, "completed"],
+            [staleThreadId, "failed"],
+            [staleThreadId, "interrupted"],
+            [waitingThreadId, "running"],
+            [archivedThreadId, "waiting"],
+          ] as const) {
+            yield* engine.dispatch({
+              type: "thread.activity.append",
+              commandId: CommandId.make(`cmd-stale-${threadId}-${status}`),
+              threadId,
+              activity: {
+                id: EventId.make(`stale-${threadId}-${status}`),
+                kind: "subagent.metadata",
+                tone: "info",
+                summary: "Agent state before restart",
+                payload: {
+                  ...(status === "starting" ? {} : { agentThreadId: `agent-${status}` }),
+                  callId: `spawn-${status}`,
+                  status,
+                },
+                turnId: threadId === staleThreadId ? staleTurnId : null,
+                createdAt: now,
+              },
+              createdAt: now,
+            });
+          }
           yield* engine.dispatch({
             type: "thread.archive",
             commandId: CommandId.make("cmd-thread-archive"),
@@ -8521,6 +8553,20 @@ describe("ProviderCommandReactor", () => {
       awaitedBackgroundTaskCount: 0,
     });
     expect(thread?.latestTurn).toMatchObject({ turnId: staleTurnId, state: "interrupted" });
+    expect(
+      Object.fromEntries(
+        (thread?.subagents ?? []).map((agent) => [agent.spawnCallId, agent.status]),
+      ),
+    ).toEqual({
+      "spawn-starting": "interrupted",
+      "spawn-running": "interrupted",
+      "spawn-waiting": "interrupted",
+      "spawn-completed": "completed",
+      "spawn-failed": "failed",
+      "spawn-interrupted": "interrupted",
+    });
+    // Only three of the six helpers needed a new lifecycle event.
+    expect(thread?.activities.filter((a) => a.kind === "subagent.metadata")).toHaveLength(9);
     await waitFor(async () => {
       const waiting = (await harness.readModel()).threads.find(
         (entry) => entry.id === waitingThreadId,
@@ -8531,6 +8577,9 @@ describe("ProviderCommandReactor", () => {
       (entry) => entry.id === waitingThreadId,
     );
     expect(waiting?.session).toMatchObject({ status: "ready", pendingBackgroundTaskCount: 0 });
+    expect(waiting?.subagents).toMatchObject([
+      { agentThreadId: "agent-running", status: "interrupted" },
+    ]);
     // Launches the old process never finished say nothing now.
     expect(thread?.session?.startup ?? null).toBeNull();
     expect(waiting?.session?.startup ?? null).toBeNull();
@@ -8546,6 +8595,9 @@ describe("ProviderCommandReactor", () => {
     );
     expect(archived?.archivedAt).not.toBeNull();
     expect(archived?.session?.startup ?? null).toBeNull();
+    expect(archived?.subagents).toMatchObject([
+      { agentThreadId: "agent-waiting", status: "interrupted" },
+    ]);
     expect(
       archived?.activities.some((entry) => entry.kind === "provider.session.restart-interrupted"),
     ).toBe(true);
@@ -8632,6 +8684,21 @@ describe("ProviderCommandReactor", () => {
               },
               createdAt: now,
             });
+            yield* engine.dispatch({
+              type: "thread.activity.append",
+              commandId: CommandId.make("cmd-helper-cut"),
+              threadId,
+              activity: {
+                id: EventId.make("helper-cut"),
+                kind: "subagent.metadata",
+                tone: "info",
+                summary: "Agent started",
+                payload: { agentThreadId: "cut-helper", status: "waiting" },
+                turnId,
+                createdAt: now,
+              },
+              createdAt: now,
+            });
             if (waitingOnApproval) {
               yield* engine.dispatch({
                 type: "thread.activity.append",
@@ -8679,6 +8746,9 @@ describe("ProviderCommandReactor", () => {
         expect(harness.sendTurn).not.toHaveBeenCalled();
         expect((await readThread())?.session?.status).toBe("interrupted");
       }
+      expect((await readThread())?.subagents).toMatchObject([
+        { agentThreadId: "cut-helper", turnId, status: "interrupted" },
+      ]);
     },
   );
 

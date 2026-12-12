@@ -190,7 +190,9 @@ import { ProviderService } from "../../provider/Services/ProviderService.ts";
 import { SecretScrubber } from "../../secrets/SecretScrubber.ts";
 import { ThreadContextSeedBuilder } from "../../provider/contextSeed/ThreadContextSeedBuilder.ts";
 import { OrchestrationEngineService } from "../Services/OrchestrationEngine.ts";
+import { ProjectionThreadSubagentRepositoryLive } from "../../persistence/Layers/ProjectionThreadSubagents.ts";
 import { ProjectionTurnRepositoryLive } from "../../persistence/Layers/ProjectionTurns.ts";
+import { ProjectionThreadSubagentRepository } from "../../persistence/Services/ProjectionThreadSubagents.ts";
 import { ProjectionTurnRepository } from "../../persistence/Services/ProjectionTurns.ts";
 import { ProjectionSnapshotQuery } from "../Services/ProjectionSnapshotQuery.ts";
 import { RemoteRequestGate } from "../Services/RemoteRequestGate.ts";
@@ -675,6 +677,7 @@ const make = Effect.gen(function* () {
   const orchestrationEngine = yield* OrchestrationEngineService;
   const secretScrubber = yield* SecretScrubber;
   const projectionSnapshotQuery = yield* ProjectionSnapshotQuery;
+  const projectionThreadSubagentRepository = yield* ProjectionThreadSubagentRepository;
   const projectionTurnRepository = yield* ProjectionTurnRepository;
   // Computer links, when this server has them: see RemoteRequestGate.
   const remoteRequestGate = yield* Effect.serviceOption(RemoteRequestGate);
@@ -10046,6 +10049,46 @@ const make = Effect.gen(function* () {
       }
     });
 
+  // Before any turn can resume, retire helpers that lost their provider
+  // process. A fresh session may never start for their thread. Use the same
+  // metadata as provider exit so replay and clients see the same roster.
+  const settleSubagentsFromPreviousProcess = Effect.fn("settleSubagentsFromPreviousProcess")(
+    function* () {
+      const refs = yield* projectionThreadSubagentRepository.listLiveRefs();
+      for (const { threadId, turnId, agentThreadId, spawnCallId } of refs) {
+        const createdAt = yield* nowIso;
+        yield* orchestrationEngine
+          .dispatch({
+            type: "thread.activity.append",
+            commandId: serverCommandId("subagent-restart"),
+            threadId,
+            activity: {
+              id: EventId.make(crypto.randomUUID()),
+              tone: "info",
+              kind: "subagent.metadata",
+              summary: "Subagent interrupted by a server restart",
+              payload: {
+                ...(agentThreadId ? { agentThreadId } : {}),
+                ...(spawnCallId ? { callId: spawnCallId } : {}),
+                status: "interrupted",
+              },
+              turnId,
+              createdAt,
+            },
+            createdAt,
+          })
+          .pipe(
+            Effect.catch((error) =>
+              Effect.logWarning(
+                "provider command reactor failed to settle a subagent after restart",
+                { threadId, agentThreadId, spawnCallId, error },
+              ),
+            ),
+          );
+      }
+    },
+  );
+
   // Workflow runs lived in the previous process's provider runtimes too: none
   // is still running, and none can report its end now.
   const settleWorkflowRunsFromPreviousProcess = Effect.fn("settleWorkflowRunsFromPreviousProcess")(
@@ -10071,6 +10114,14 @@ const make = Effect.gen(function* () {
 
   const start: ProviderCommandReactorShape["start"] = Effect.fn("start")(function* () {
     reactorScope = yield* Effect.scope;
+    yield* settleSubagentsFromPreviousProcess().pipe(
+      Effect.catchCause((cause) =>
+        Effect.logWarning(
+          "provider command reactor failed to settle subagents left by the previous process",
+          { cause: Cause.pretty(cause) },
+        ),
+      ),
+    );
     yield* settleWorkflowRunsFromPreviousProcess().pipe(
       Effect.catchCause((cause) =>
         Effect.logWarning(
@@ -10732,5 +10783,6 @@ const make = Effect.gen(function* () {
 });
 
 export const ProviderCommandReactorLive = Layer.effect(ProviderCommandReactor, make).pipe(
+  Layer.provide(ProjectionThreadSubagentRepositoryLive),
   Layer.provide(ProjectionTurnRepositoryLive),
 );
