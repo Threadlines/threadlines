@@ -63,6 +63,7 @@ import {
   waitForComposerText,
   setComposerSelectionByTextOffsets,
   waitForSendButton,
+  findComposerProviderModelPicker,
   findButtonByText,
   waitForButtonByText,
   waitForDraftBranchPicker,
@@ -624,20 +625,26 @@ describe("ChatView (full app): first sends and worktree setup", () => {
     }
   });
 
+  async function pressDeleteOnReviewer() {
+    const picker = await waitForElement(findComposerProviderModelPicker, "Missing model picker.");
+    picker.click();
+    const pill = await waitForElement(
+      () => document.querySelector<HTMLElement>(`[data-room-agent-row="${reviewerId}"]`),
+      "Missing reviewer in the model picker.",
+    );
+    // The picker focuses search again on the opening frame, after the pill appears.
+    await waitForLayout();
+    pill.focus();
+    expect(document.activeElement).toBe(pill);
+    await userEvent.keyboard("{Delete}");
+  }
+
   it("keeps queued messages safe on a computer without room reviews or queue decisions", async () => {
     const mounted = await reviewRoom("older");
     try {
       await waitForElement(() => document.querySelector("[data-chat-follow-up-queue]"), "queue");
       expect(page.getByRole("button", { name: "Review changes" }).elements()).toHaveLength(0);
-      document
-        .querySelector<HTMLButtonElement>('[data-chat-provider-model-picker="true"]')!
-        .click();
-      const pill = await waitForElement(
-        () => document.querySelector<HTMLElement>(`[data-room-agent-row="${reviewerId}"]`),
-        "agent",
-      );
-      pill.focus();
-      await userEvent.keyboard("{Delete}");
+      await pressDeleteOnReviewer();
       await vi.waitFor(() => expect(document.body.textContent).toContain("queued messages first"));
       expect(wsRequests.some((request) => request.type === "thread.participant.remove")).toBe(
         false,
@@ -657,19 +664,7 @@ describe("ChatView (full app): first sends and worktree setup", () => {
           "queue",
         );
         expect(queue.textContent).toContain("Reviewer · gpt-6-astra");
-        (
-          await waitForElement(
-            () =>
-              document.querySelector<HTMLButtonElement>('[data-chat-provider-model-picker="true"]'),
-            "picker",
-          )
-        ).click();
-        const pill = await waitForElement(
-          () => document.querySelector<HTMLElement>(`[data-room-agent-row="${reviewerId}"]`),
-          "agent",
-        );
-        pill.focus();
-        await userEvent.keyboard("{Delete}");
+        await pressDeleteOnReviewer();
         const remove = () => wsRequests.find((r) => r.type === "thread.participant.remove");
         await vi.waitFor(() =>
           expect(page.getByRole("dialog").element().textContent).toContain("Check the retry logic"),
