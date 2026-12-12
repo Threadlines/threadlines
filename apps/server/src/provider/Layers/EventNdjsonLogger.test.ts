@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { ThreadId } from "@threadlines/contracts";
+import { RotatingFileSink } from "@threadlines/shared/logging";
 import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Logger from "effect/Logger";
@@ -64,6 +65,21 @@ function waitUntil(predicate: () => boolean, timeoutMs = 2_000): Effect.Effect<v
         check();
       }),
   );
+}
+
+// A file can appear before the append finishes, and a failed append still
+// needs a stat. Let every pending write settle and the logger handle the
+// result before moving the test clock past a retry or an idle sweep.
+function observeLogWrites() {
+  const writes = vi.spyOn(RotatingFileSink.prototype, "writeAsync");
+  return (count: number, outcome: "fulfilled" | "rejected" = "fulfilled") =>
+    waitUntil(() => {
+      const results = writes.mock.settledResults;
+      return (
+        results.every((result) => result.type !== "incomplete") &&
+        results.filter((result) => result.type === outcome).length >= count
+      );
+    }).pipe(Effect.andThen(Effect.yieldNow));
 }
 
 describe("EventNdjsonLogger", () => {
@@ -327,23 +343,20 @@ describe("EventNdjsonLogger", () => {
           return;
         }
 
-        const appends = vi.spyOn(fs.promises, "appendFile");
+        const waitForWrites = observeLogWrites();
         yield* logger.write({ id: "evt-first" }, null);
         assert.equal(fs.existsSync(globalPath), false);
         yield* TestClock.adjust("999 millis");
         yield* Effect.yieldNow;
         assert.equal(fs.existsSync(globalPath), false);
         yield* TestClock.adjust("1 millis");
-        // The file can appear before the append finishes. Let the first flush
-        // finish so the next write can arm its timer before we advance the clock.
-        yield* waitUntil(() => appends.mock.settledResults[0]?.type === "fulfilled");
-        yield* Effect.yieldNow;
+        yield* waitForWrites(1);
         assert.include(fs.readFileSync(globalPath, "utf8"), "evt-first");
 
         yield* logger.write({ id: "evt-second" }, null);
         assert.equal(fs.readFileSync(globalPath, "utf8").includes("evt-second"), false);
         yield* TestClock.adjust("1 second");
-        yield* waitUntil(() => appends.mock.settledResults[1]?.type === "fulfilled");
+        yield* waitForWrites(2);
 
         const lines = fs
           .readFileSync(globalPath, "utf8")
@@ -485,12 +498,12 @@ describe("EventNdjsonLogger", () => {
           return;
         }
 
+        const waitForWrites = observeLogWrites();
         yield* logger.write({ id: "evt-1", payload: "x".repeat(60) }, null);
         yield* logger.write({ id: "evt-2", payload: "x".repeat(60) }, null);
         yield* logger.write({ id: "evt-3", payload: "x".repeat(60) }, null);
         yield* TestClock.adjust("1 second");
-        yield* waitUntil(() => appendAttempts === 2);
-        yield* Effect.yieldNow;
+        yield* waitForWrites(1, "rejected");
         assert.equal(appendAttempts, 2);
 
         yield* logger.write({ id: "evt-4", payload: "x".repeat(60) }, null);
@@ -502,24 +515,9 @@ describe("EventNdjsonLogger", () => {
         failWritesAfterFirst = false;
         yield* TestClock.adjust("1 millis");
         // Attempt 1 = evt-1, attempt 2 = evt-2 (failed), attempts 3..5 = evt-2, evt-3, evt-4.
-        yield* waitUntil(() => appendAttempts >= 5);
+        yield* waitForWrites(4);
         yield* TestClock.adjust("1 second");
-        yield* waitUntil(() => {
-          const entries = fs
-            .readdirSync(tempDir)
-            .filter((entry) => entry === "_global.log" || entry.startsWith("_global.log."));
-          return entries.some((entry) => {
-            try {
-              return fs.readFileSync(path.join(tempDir, entry), "utf8").includes("evt-4");
-            } catch (error) {
-              const code = (error as NodeJS.ErrnoException).code;
-              if (code === "ENOENT" || code === "EBUSY" || code === "EPERM") {
-                return false;
-              }
-              throw error;
-            }
-          });
-        });
+        assert.equal(appendAttempts, 5);
         const payloadIds = fs
           .readdirSync(tempDir)
           .filter((entry) => entry === "_global.log" || entry.startsWith("_global.log."))
@@ -576,6 +574,7 @@ describe("EventNdjsonLogger", () => {
           return;
         }
 
+        const waitForWrites = observeLogWrites();
         for (let index = 0; index < 20; index += 1) {
           yield* logger.write(
             { id: `evt-${index}`, payload: "x".repeat(40) },
@@ -583,13 +582,11 @@ describe("EventNdjsonLogger", () => {
           );
         }
         yield* TestClock.adjust("1 second");
-        yield* waitUntil(() => failedAttemptCount > 0);
+        yield* waitForWrites(1, "rejected");
 
         failWrites = false;
         yield* TestClock.adjust("1 second");
-        yield* waitUntil(
-          () => fs.readdirSync(tempDir).filter((entry) => entry.endsWith(".log")).length > 0,
-        );
+        yield* waitForWrites(failedAttemptCount);
         const logFiles = fs.readdirSync(tempDir).filter((entry) => entry.endsWith(".log"));
         const persistedBytes = logFiles.reduce(
           (total, entry) => total + fs.statSync(path.join(tempDir, entry)).size,
@@ -1075,9 +1072,10 @@ describe("EventNdjsonLogger", () => {
       assert.notEqual(native, undefined);
       if (!native) return;
 
+      const waitForWrites = observeLogWrites();
       yield* native.write({ id: "idle-1", payload: "x".repeat(200) }, ThreadId.make("thread-idle"));
       yield* TestClock.adjust("500 millis");
-      yield* waitUntil(() => fs.existsSync(idleLogPath));
+      yield* waitForWrites(1);
       // Pin mtimes relative to TestClock epoch 0 so cleanup deterministically evicts idleLogPath.
       fs.utimesSync(idleLogPath, 1, 1);
 
@@ -1085,7 +1083,7 @@ describe("EventNdjsonLogger", () => {
       yield* TestClock.adjust("9 minutes");
       yield* native.write({ id: "busy-1", payload: "y".repeat(200) }, ThreadId.make("thread-busy"));
       yield* TestClock.adjust("500 millis");
-      yield* waitUntil(() => fs.existsSync(activeLogPath));
+      yield* waitForWrites(2);
       fs.utimesSync(activeLogPath, 540, 540);
 
       // Trigger the scheduled 10-minute cleanup pass.
