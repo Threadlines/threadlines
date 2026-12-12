@@ -192,6 +192,24 @@ describe("buildRoomCatchUp", () => {
     ).toBeUndefined();
   });
 
+  it("names the message a joining agent can read when a note clips it", () => {
+    const input = {
+      thread: thread([
+        message("long-reply", "assistant", "x".repeat(3000) + "ending"),
+        message("now", "user", "Check that answer", astraId),
+      ]),
+      participantId: astraId,
+      messageId: MessageId.make("now"),
+      ...main,
+    };
+    const note = buildRoomCatchUp({ ...input, hasHistoryTool: true })?.note;
+    expect(note).toContain('room_history using messageId "long-reply"');
+    expect(note).not.toContain("ending");
+    const withoutTools = buildRoomCatchUp(input)?.note;
+    expect(withoutTools).toContain("[clipped]");
+    expect(withoutTools).not.toContain("room_history");
+  });
+
   it("gives a late joiner the recent messages and says how many were left out", () => {
     const messages = [
       ...Array.from({ length: ROOM_JOIN_MESSAGE_COUNT + 3 }, (_, index) =>
