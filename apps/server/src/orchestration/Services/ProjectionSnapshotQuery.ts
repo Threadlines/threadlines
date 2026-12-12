@@ -401,13 +401,12 @@ export interface ProjectionSnapshotQueryShape {
   >;
 
   /**
-   * Read a single active thread detail snapshot by id; with
-   * `includeArchived`, an archived one too (a move packs a thread archived
-   * while it moves).
+   * Read a single active thread detail snapshot by id. A move can include
+   * an archived thread. Goal checks can skip history when no goal is stored.
    */
   readonly getThreadDetailById: (
     threadId: ThreadId,
-    options?: { readonly includeArchived?: boolean },
+    options?: { readonly includeArchived?: boolean; readonly requireGoal?: boolean },
   ) => Effect.Effect<Option.Option<OrchestrationThread>, ProjectionRepositoryError>;
 
   /**

@@ -6232,7 +6232,13 @@ const make = Effect.gen(function* () {
     if (dispatchManagedGoalTurn === undefined) {
       return;
     }
-    const thread = yield* resolveThread(threadId).pipe(Effect.orElseSucceed(() => undefined));
+    // The provider can accept a new goal before its state reaches the projection.
+    const thread = yield* projectionSnapshotQuery
+      .getThreadDetailById(threadId, { requireGoal: options?.expectedGoal === undefined })
+      .pipe(
+        Effect.map(Option.getOrUndefined),
+        Effect.orElseSucceed(() => undefined),
+      );
     if (
       !thread ||
       thread.deletedAt !== null ||

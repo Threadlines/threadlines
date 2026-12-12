@@ -27,6 +27,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as Statement from "effect/sql/Statement";
 
 import { SqlitePersistenceMemory } from "../../persistence/Layers/Sqlite.ts";
 import { RepositoryIdentityResolver } from "../../project/Services/RepositoryIdentityResolver.ts";
@@ -821,6 +822,48 @@ projectionSnapshotLayer("ProjectionSnapshotQuery", (it) => {
         goals.map((thread) => thread.id),
         ["goal"],
       );
+    }),
+  );
+
+  it.effect("skips history only for goal checks on threads without a stored goal", () =>
+    Effect.gen(function* () {
+      const query = yield* ProjectionSnapshotQuery;
+      const sql = yield* SqlClient.SqlClient;
+      const id = ThreadId.make("goal-check");
+      const at = "2026-10-21T00:00:00.000Z";
+      yield* sql`
+        INSERT INTO projection_threads (
+          thread_id, project_id, title, model_selection_json, created_at, updated_at
+        ) VALUES (
+          ${id}, 'p', 'Goal check', '{"provider":"codex","model":"gpt-5-codex"}', ${at}, ${at}
+        )
+      `;
+      let reads = 0;
+      const checkGoal = query.getThreadDetailById(id, { requireGoal: true }).pipe(
+        Effect.provideService(Statement.CurrentTransformer, (statement) => {
+          reads += 1;
+          return Effect.succeed(statement);
+        }),
+      );
+      assert.equal((yield* checkGoal)._tag, "None");
+      assert.equal(reads, 1);
+      assert.equal((yield* query.getThreadDetailById(id))._tag, "Some");
+
+      const goal = yield* encodeGoal({
+        threadId: id,
+        objective: "Finish the work",
+        status: "paused",
+        tokenBudget: null,
+        tokensUsed: 0,
+        timeUsedSeconds: 0,
+        createdAt: at,
+        updatedAt: at,
+      });
+      yield* sql`UPDATE projection_threads SET goal = ${goal} WHERE thread_id = ${id}`;
+      const detail = yield* query.getThreadDetailById(id);
+      assert.equal(detail._tag, "Some");
+      assert.deepEqual(yield* checkGoal, detail);
+      yield* sql`DELETE FROM projection_threads WHERE thread_id = ${id}`;
     }),
   );
 
@@ -1692,6 +1735,29 @@ projectionSnapshotLayer("ProjectionSnapshotQuery", (it) => {
           false,
         );
         assert.deepEqual(retainedSnapshot.threads[0]?.activities, activities);
+      }
+
+      // A plan without a turn keeps just its newest update. An approval
+      // inside the recent window also matches the prompt query, but appears once.
+      yield* sql`
+        UPDATE projection_thread_activities SET turn_id = NULL WHERE kind = 'turn.plan.updated'
+      `;
+      yield* sql`
+        UPDATE projection_thread_activities SET sequence = ${totalActivities + 1}
+        WHERE activity_id = 'open-approval'
+      `;
+      const overlapping = yield* snapshotQuery.getThreadDetailById(
+        ThreadId.make("thread-activity-cap"),
+      );
+      assert.equal(overlapping._tag, "Some");
+      if (overlapping._tag === "Some") {
+        const activities = overlapping.value.activities;
+        assert.equal(activities.length, MAX_THREAD_ACTIVITIES + 3);
+        assert.deepEqual(
+          activities.slice(0, 3).map((activity) => activity.id),
+          ["plan-latest", "open-question", "requester"],
+        );
+        assert.equal(activities.filter((activity) => activity.id === "open-approval").length, 1);
       }
 
       yield* sql`DELETE FROM projection_thread_activities`;

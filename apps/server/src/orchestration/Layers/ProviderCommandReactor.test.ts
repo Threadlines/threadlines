@@ -722,7 +722,7 @@ describe("ProviderCommandReactor", () => {
                 const beforeThreadRead = input.beforeThreadRead ?? (() => Effect.void);
                 return {
                   ...real,
-                  getThreadDetailById: (threadId: ThreadId) =>
+                  getThreadDetailById: (threadId, options) =>
                     beforeThreadRead(threadId).pipe(
                       Effect.andThen(
                         Effect.suspend(() =>
@@ -733,11 +733,11 @@ describe("ProviderCommandReactor", () => {
                                   detail: "busy",
                                 }),
                               )
-                            : real.getThreadDetailById(threadId),
+                            : real.getThreadDetailById(threadId, options),
                         ),
                       ),
                     ),
-                };
+                } satisfies typeof real;
               }),
             ).pipe(Layer.provide(projectionSnapshotLayer)),
       ),
@@ -14694,6 +14694,8 @@ describe("ProviderCommandReactor", () => {
     );
 
     await waitFor(() => harness.dispatchManagedGoalTurn.mock.calls.length === 1);
+    // The provider accepted the goal, but no goal state event has arrived yet.
+    expect((await harness.readModel()).threads[0]?.goal).toBeNull();
     expect(harness.dispatchManagedGoalTurn).toHaveBeenCalledWith(
       expect.objectContaining({
         threadId: ThreadId.make("thread-1"),
