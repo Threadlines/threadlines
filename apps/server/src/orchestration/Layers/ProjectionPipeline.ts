@@ -104,6 +104,7 @@ import {
   type OrchestrationProjectionPipelineShape,
 } from "../Services/ProjectionPipeline.ts";
 import {
+  threadClipReferences,
   attachmentRelativePath,
   parseAttachmentIdFromRelativePath,
   parseThreadSegmentFromAttachmentId,
@@ -282,7 +283,9 @@ function retainProjectionProposedPlansAfterRevert(
 
 function collectThreadAttachmentRelativePaths(
   threadId: string,
-  messages: ReadonlyArray<Pick<ProjectionThreadMessage, "attachments">>,
+  messages: ReadonlyArray<
+    Pick<ProjectionThreadMessage, "attachments"> & { readonly text?: string }
+  >,
 ): Set<string> {
   const threadSegment = toSafeThreadAttachmentSegment(threadId);
   if (!threadSegment) {
@@ -290,6 +293,8 @@ function collectThreadAttachmentRelativePaths(
   }
   const relativePaths = new Set<string>();
   for (const message of messages) {
+    for (const clip of threadClipReferences(threadId, message.text ?? ""))
+      relativePaths.add(clip.name);
     for (const attachment of message.attachments ?? []) {
       const attachmentThreadSegment = parseThreadSegmentFromAttachmentId(attachment.id);
       if (!attachmentThreadSegment || attachmentThreadSegment !== threadSegment) {

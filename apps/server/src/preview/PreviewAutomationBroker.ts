@@ -87,7 +87,7 @@ export const PREVIEW_AUTOMATION_STALE_CLAIM_IDLE_MS = 1_000;
 
 /** The most a call's result may weigh before the agent is refused it. */
 export function previewAutomationResultLimitBytes(operation: PreviewAutomationOperation): number {
-  return operation === "screenshot"
+  return operation === "screenshot" || operation === "recordingRead"
     ? PREVIEW_AUTOMATION_SCREENSHOT_LIMIT_BYTES
     : PREVIEW_AUTOMATION_RESULT_LIMIT_BYTES;
 }

@@ -96,6 +96,7 @@ function makeFakeGuest(id: number, url = "about:blank"): FakeGuest {
 
   const contents = Object.assign(new EventEmitter(), {
     id,
+    hostWebContents: null,
     debugger: debuggerEmitter,
     session: {
       storagePath: null,
@@ -143,6 +144,23 @@ describe("PreviewAutomation", () => {
     }
   });
 
+  it.effect("ends a tab screencast as soon as the user takes control", () =>
+    Effect.gen(function* () {
+      const { contents, commands } = makeFakeGuest(102);
+      fakeWebContentsById.set(102, contents);
+      const automation = yield* PreviewAutomation.PreviewAutomation;
+      const session = { webContentsId: 102, token: "clip", controlEpoch: 0 };
+      yield* automation.clip({ ...session, action: "start" });
+      contents.debugger.emit("message", {}, "Page.screencastFrame", {
+        sessionId: 1,
+        data: "image",
+      });
+      assert.equal(yield* automation.clip({ ...session, action: "frame" }), "image");
+      contents.emit("before-input-event", {}, { type: "keyDown" });
+      assert.isTrue(commands.some((command) => command.method === "Page.stopScreencast"));
+      assert.isTrue(yield* Effect.isFailure(automation.clip({ ...session, action: "frame" })));
+    }).pipe(Effect.provide(testLayer)),
+  );
   it.effect("sets an opaque white default background on attach and restores it after detach", () =>
     Effect.gen(function* () {
       const guest = makeFakeGuest(101);

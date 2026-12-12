@@ -18,7 +18,12 @@ import {
 import { useBrowserLiveStore } from "../../browserLiveStore";
 import { ensureEnvironmentApi } from "../../environmentApi";
 import { readEnvironmentDescriptor } from "../../environments/runtime/catalog";
-import { selectEnvironmentState, useStore } from "../../store";
+import {
+  isSidebarThreadRunning,
+  selectSidebarThreadSummaryByRef,
+  selectEnvironmentState,
+  useStore,
+} from "../../store";
 import { toastManager } from "../ui/toast";
 import {
   approveBrowserHostForProject,
@@ -32,6 +37,7 @@ import {
   waitForBrowserApproval,
 } from "./browserApprovalRequests";
 import { withPageKeyboard } from "./browserFocusGuard";
+import { useAgentRecordingStore } from "./agentRecordingStore";
 import { beginAgentWork, reviveEvictedPage } from "./browserLifecycle";
 import type { PreviewAutomationHostTarget } from "./previewAutomationHost";
 import { normalizePreviewUrl } from "./previewUrl";
@@ -447,6 +453,26 @@ export function resolveThreadBrowserTarget(
   return {
     tabId: tabId === "" ? null : tabId,
     webContentsId: webview === null ? null : attachedWebContentsId(webview),
+    beginRecording: async (cancel) => {
+      const end = await beginAgentWork(threadRef, tabId);
+      const key = scopedThreadKey(threadRef);
+      const remove = useAgentRecordingStore.getState().register(key, tabId, cancel);
+      const unsubscribe = useStore.subscribe((state, previous) => {
+        const now = selectSidebarThreadSummaryByRef(state, threadRef);
+        const before = selectSidebarThreadSummaryByRef(previous, threadRef);
+        if (
+          before !== now &&
+          before &&
+          (!now || (isSidebarThreadRunning(before) && !isSidebarThreadRunning(now)))
+        )
+          cancel();
+      });
+      return () => {
+        unsubscribe();
+        remove();
+        end();
+      };
+    },
     beginWork: tabId === "" ? undefined : () => beginAgentWork(threadRef, tabId),
     withKeyboard:
       webview instanceof HTMLElement ? (send) => withPageKeyboard(webview, send) : undefined,

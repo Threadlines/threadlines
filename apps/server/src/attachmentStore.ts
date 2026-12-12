@@ -25,7 +25,7 @@ const SERVED_AS_OWN_TYPE_EXTENSIONS: ReadonlySet<string> = new Set([
 ]);
 
 /** Extensions tried first when looking an attachment up by id alone. */
-const ATTACHMENT_FILENAME_EXTENSIONS = [...SERVED_AS_OWN_TYPE_EXTENSIONS, ".bin"];
+const ATTACHMENT_FILENAME_EXTENSIONS = [".mp4", ".webm", ...SERVED_AS_OWN_TYPE_EXTENSIONS, ".bin"];
 const ATTACHMENT_ID_THREAD_SEGMENT_MAX_CHARS = 80;
 const ATTACHMENT_ID_THREAD_SEGMENT_PATTERN = "[a-z0-9_]+(?:-[a-z0-9_]+)*";
 const ATTACHMENT_ID_UUID_PATTERN = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
@@ -67,6 +67,18 @@ export function parseThreadSegmentFromAttachmentId(attachmentId: string): string
     return null;
   }
   return match[1]?.toLowerCase() ?? null;
+}
+
+/** Inline clips live beside uploads but never become provider inputs. */
+export function* threadClipReferences(threadId: string, text: string) {
+  const segment = toSafeThreadAttachmentSegment(threadId);
+  if (!segment) return;
+  for (const match of text.matchAll(/\/attachments\/([a-zA-Z0-9_-]+)\.(mp4|webm)\b/g)) {
+    const [, id, extension] = match;
+    if (id && extension && parseThreadSegmentFromAttachmentId(id) === segment) {
+      yield { id, extension, name: id + "." + extension };
+    }
+  }
 }
 
 export function attachmentRelativePath(attachment: ChatAttachment): string {

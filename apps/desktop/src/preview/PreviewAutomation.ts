@@ -12,6 +12,7 @@
  * printed. The buffers reset on navigation so they describe the current page.
  */
 
+import { createPreviewClip } from "./PreviewClip.ts";
 import type {
   DesktopPreviewAnnotationMode,
   DesktopPreviewContainerStep,
@@ -21,6 +22,7 @@ import type {
   DesktopPreviewClickInput,
   DesktopPreviewDragInput,
   DesktopPreviewDragResult,
+  DesktopPreviewClip,
   DesktopPreviewFlowEvent,
   DesktopPreviewFlowRecordingResult,
   DesktopPreviewFrameworkHint,
@@ -659,6 +661,7 @@ export class PreviewAutomation extends Context.Service<
     readonly waitFor: (
       input: DesktopPreviewWaitForInput,
     ) => Effect.Effect<void, PreviewAutomationError>;
+    readonly clip: (input: DesktopPreviewClip) => Effect.Effect<string, PreviewAutomationError>;
     readonly startFlowRecording: (
       webContentsId: number,
     ) => Effect.Effect<void, PreviewAutomationError>;
@@ -740,6 +743,7 @@ const encodeForAgent = (
 
 export const make = Effect.gen(function* PreviewAutomationMake() {
   const scopes = yield* PreviewScopes.PreviewScopes;
+  const clips = new Map<number, ReturnType<typeof createPreviewClip>>();
   const attached = new Map<number, AttachedTab>();
   /**
    * Per tab, the field inside a frame that the agent's last click or keys
@@ -807,6 +811,7 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
   void app.whenReady().then(() => {
     powerMonitor.on("lock-screen", () => {
       screenLocked = true;
+      for (const clip of clips.values()) clip.stop();
     });
     powerMonitor.on("unlock-screen", () => {
       screenLocked = false;
@@ -2763,6 +2768,7 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
           }
           if (input.type !== "keyDown") return;
           tab.controlEpoch += 1;
+          clips.get(webContentsId)?.stop();
           onHumanControlOfDialogs(webContentsId, contents);
           reportUserControl(contents, "keyboard");
         };
@@ -2777,6 +2783,7 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
             // A press in the page is the user choosing it; their keys are for it.
             if (kind === "mouseDown") tab.holdUserKeysUntil = 0;
             tab.controlEpoch += 1;
+            clips.get(webContentsId)?.stop();
             onHumanControlOfDialogs(webContentsId, contents);
             reportUserControl(contents, kind === "mouseDown" ? "pointer" : "wheel");
           }
@@ -2805,6 +2812,10 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
           params: Record<string, unknown>,
           sessionId?: string,
         ) => {
+          if (method === "Page.screencastFrame" && !sessionId) {
+            clips.get(webContentsId)?.paint(params);
+            return;
+          }
           if (method === "Target.attachedToTarget") {
             const info = params.targetInfo as { targetId?: unknown; type?: unknown } | undefined;
             const childSession = params.sessionId;
@@ -3187,6 +3198,7 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
         };
         contents.debugger.on("detach", onDetach);
         tab.dispose = () => {
+          clips.get(webContentsId)?.stop();
           siteIdentity.stop();
           contents.debugger.off("message", onMessage);
           contents.debugger.off("detach", onDetach);
@@ -5956,6 +5968,45 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
 
         yield* Effect.sleep("150 millis");
       }
+    }),
+    clip: Effect.fn("PreviewAutomation.clip")(function* (input) {
+      const { webContentsId, token, action } = input;
+      const current = clips.get(webContentsId);
+      if (action === "stop") {
+        if (current?.token === token) current.stop();
+        return "";
+      }
+      if (action === "frame") {
+        if (!current || current.token !== token) {
+          return yield* new PreviewCommandError({
+            webContentsId,
+            method: "record",
+            cause: "Recording interrupted.",
+          });
+        }
+        return yield* Effect.tryPromise({
+          try: () => current.next(),
+          catch: (cause) => new PreviewCommandError({ webContentsId, method: "record", cause }),
+        });
+      }
+      const contents = yield* resolveAttached(webContentsId);
+      if (isScreenLocked()) return yield* failCommand(contents, "record", SCREEN_LOCKED);
+      if (
+        clips.has(webContentsId) ||
+        attached.get(webContentsId)?.controlEpoch !== input.controlEpoch
+      ) {
+        return yield* failCommand(contents, "record", "The tab is busy or the user took control.");
+      }
+      const clip = createPreviewClip(contents, token, () => clips.delete(webContentsId));
+      clips.set(webContentsId, clip);
+      yield* sendCommand(contents, "Page.startScreencast", {
+        format: "jpeg",
+        quality: 88,
+        maxWidth: 1600,
+        maxHeight: 1200,
+        everyNthFrame: 1,
+      }).pipe(Effect.onError(() => Effect.sync(clip.stop)));
+      return "";
     }),
     startFlowRecording: Effect.fn("PreviewAutomation.startFlowRecording")(function* (
       webContentsId: number,

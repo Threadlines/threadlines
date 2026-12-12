@@ -40,6 +40,17 @@ const handlerFor = (
   }));
 
 describe("createPreviewAutomationHandler", () => {
+  it("advertises recording only to compatible servers with a capture bridge", () => {
+    const bridge = { previewClip: async () => "" };
+    expect(supportedPreviewAutomationOperations({ bridge })).not.toContain("recordingStart");
+    expect(supportedPreviewAutomationOperations({ browserRecording: true })).not.toContain(
+      "recordingStart",
+    );
+    expect(supportedPreviewAutomationOperations({ browserRecording: true, bridge })).toEqual(
+      expect.arrayContaining(["recordingStart", "recordingStop", "recordingRead"]),
+    );
+  });
+
   it("drops a cancelled request that has not started, and never runs two at once", async () => {
     const clicked: string[] = [];
     let running = 0;

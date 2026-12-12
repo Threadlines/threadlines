@@ -11,7 +11,11 @@
  * opening it again plays at once. Each is kept as its bytes, never as a URL:
  * a player makes its own URL and lets it go when it closes.
  */
-import { type EnvironmentId, PROJECT_MEDIA_CHUNK_MAX_BYTES } from "@threadlines/contracts";
+import {
+  BROWSER_CLIP_MAX_BYTES,
+  type EnvironmentId,
+  PROJECT_MEDIA_CHUNK_MAX_BYTES,
+} from "@threadlines/contracts";
 
 import { ensureEnvironmentApi } from "../environmentApi";
 
@@ -78,6 +82,43 @@ function base64ToBytes(base64: string): Uint8Array<ArrayBuffer> {
     bytes[index] = binary.charCodeAt(index);
   }
   return bytes;
+}
+
+/** Stored clips are immutable. Reuse their bytes when chat remounts a row. */
+export async function loadBrowserClip(
+  environmentId: EnvironmentId,
+  attachmentId: string,
+  allowLarge: boolean,
+  signal: AbortSignal,
+): Promise<Blob | null> {
+  const key = JSON.stringify(["clip", environmentId, attachmentId]);
+  const cached = kept.get(key);
+  if (cached) {
+    remember(key, cached);
+    return cached.blob;
+  }
+  const api = ensureEnvironmentApi(environmentId);
+  const chunks: BlobPart[] = [];
+  let offset = 0;
+  for (;;) {
+    const part = await api.attachments.read({ attachmentId, offset });
+    signal.throwIfAborted();
+    if (
+      part.sizeBytes > BROWSER_CLIP_MAX_BYTES ||
+      (part.mimeType !== "video/mp4" && part.mimeType !== "video/webm")
+    )
+      throw new Error("Invalid clip.");
+    if (!allowLarge && part.sizeBytes > 8 * 1024 * 1024) return null;
+    const bytes = base64ToBytes(part.base64);
+    offset += bytes.length;
+    if (!bytes.length || offset > part.sizeBytes) throw new Error("Incomplete recording.");
+    chunks.push(bytes);
+    if (offset === part.sizeBytes) {
+      const blob = new Blob(chunks, { type: part.mimeType });
+      remember(key, { blob, size: blob.size, version: attachmentId });
+      return blob;
+    }
+  }
 }
 
 class MediaChangedError extends Error {
