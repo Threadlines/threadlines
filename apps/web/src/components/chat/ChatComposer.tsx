@@ -280,7 +280,7 @@ import { resolveFileAttachmentType } from "@threadlines/shared/fileAttachments";
 import { goalWaitPauseLabel, hasWaitingCommandCard } from "@threadlines/shared/goalWaitPause";
 import { scopeThreadRef } from "@threadlines/client-runtime";
 import { searchProviderSkills } from "../../providerSkillSearch";
-import { resolveComposerSkillReferences } from "../../providerSkillReferences";
+import { resolveComposerReferences } from "../../providerSkillReferences";
 import { useIsPhoneViewport } from "../../hooks/useMediaQuery";
 import { ComposerDictationControl } from "./ComposerDictationControl";
 import { useDictation } from "../../dictation/useDictation";
@@ -473,7 +473,7 @@ export interface ChatComposerHandle {
     selectedModel: string;
     selectedModelSupportsImages: boolean;
     selectedProviderModels: ReadonlyArray<ServerProvider["models"][number]>;
-    skillReferences: ChatSkillReference[];
+    resolveReferences: (value: string) => { text: string; references: ChatSkillReference[] };
   };
 }
 
@@ -1151,13 +1151,18 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   // slash-skills query) populates the same instance/workspace key.
   const composerSkills =
     targetProvider === CODEX_AGENT_PROVIDER
-      ? (projectSkillsQuery.data ?? EMPTY_PROVIDER_SKILLS)
+      ? (projectSkillsQuery.data?.skills ?? EMPTY_PROVIDER_SKILLS)
       : EMPTY_PROVIDER_SKILLS;
+  const composerPlugins =
+    targetProvider === CODEX_AGENT_PROVIDER ? projectSkillsQuery.data?.plugins : undefined;
   // `$skill` is Codex-native, so a draft carried to another provider sends its
   // chips as literal words. Chips read this to warn; the list only counts as
   // authoritative once Codex's skills have actually loaded.
   const composerSkillAvailability = useMemo<ComposerSkillAvailability>(
     () => ({
+      pluginLabels: new Map(
+        composerPlugins?.map((plugin) => [plugin.id, plugin.displayName ?? plugin.name]),
+      ),
       knownSkillNames: new Set(
         composerSkills.filter((skill) => skill.enabled).map((skill) => skill.name),
       ),
@@ -1168,7 +1173,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           ? "Skill not found in this workspace"
           : "Not available with the selected provider",
     }),
-    [composerSkills, projectSkillsQuery.data, targetProvider],
+    [composerSkills, composerPlugins, projectSkillsQuery.data, targetProvider],
   );
   const selectedModelSupportsImages = useMemo(
     () =>
@@ -1419,7 +1424,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       composerProviderSlashList({
         provider: slashProviderStatus,
         sessionCommands,
-        projectSkills: slashProjectSkillsQuery.data,
+        projectSkills: slashProjectSkillsQuery.data?.skills,
         threadlinesCommands: goalSupported
           ? THREADLINES_SLASH_COMMANDS_WITH_GOAL
           : THREADLINES_SLASH_COMMANDS,
@@ -1539,7 +1544,23 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         label: basenameOfPath(entry.path),
         description: entry.parentPath ?? "",
       }));
-      return [...agentItems, ...pathItems];
+      const query = composerTrigger.query.toLowerCase();
+      // Leave the first files visible when @ opens without a search.
+      const plugins = (composerPlugins ?? [])
+        .filter(
+          (plugin) =>
+            plugin.name.toLowerCase().includes(query) ||
+            plugin.displayName?.toLowerCase().includes(query),
+        )
+        .slice(0, query ? undefined : 3)
+        .map((plugin): ComposerCommandItem => ({
+          type: "plugin",
+          id: "plugin:" + plugin.id,
+          path: "plugin://" + plugin.id,
+          label: plugin.displayName ?? plugin.name,
+          description: plugin.marketplaceName ?? plugin.id,
+        }));
+      return [...agentItems, ...plugins, ...pathItems];
     }
     if (composerTrigger.kind === "slash-command") {
       const builtInSlashCommandItems = [
@@ -1640,6 +1661,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     return [];
   }, [
     composerSkills,
+    composerPlugins,
     composerTrigger,
     goalSupported,
     providerSlashList,
@@ -1743,6 +1765,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const isComposerMenuLoading =
     (isPathTrigger &&
       ((pathTriggerQuery.length > 0 && composerPathQueryDebouncer.state.isPending) ||
+        (targetProvider === CODEX_AGENT_PROVIDER && projectSkillsQuery.isLoading) ||
         workspaceEntriesQuery.isLoading ||
         workspaceEntriesQuery.isFetching)) ||
     (composerTriggerKind === "skill" &&
@@ -1763,11 +1786,14 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       }
       return pathTriggerQuery.trim().length === 0
         ? "No files or folders are available in this workspace."
-        : "No matching files or folders.";
+        : composerPlugins?.length
+          ? "No matching files, folders or plugins."
+          : "No matching files or folders.";
     }
     return "No matching command.";
   }, [
     composerTriggerKind,
+    composerPlugins,
     canReferenceWorkspaceFiles,
     pathTriggerQuery,
     projectSkillsQuery.isError,
@@ -2076,11 +2102,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   // until the other finishes. The send path reads the same rule
   // (resolveRoomDelivery).
   const roomHolderId = activeThread?.session?.participantId ?? null;
-  const roomRecipientDriverKind = providerInstanceEntries.find(
-    (entry) =>
-      entry.instanceId ===
-      (addressedRoomAgent?.modelSelection ?? activeThread?.modelSelection)?.instanceId,
-  )?.driverKind;
+  const roomRecipientDriverKind = addressedRoomAgent
+    ? addressedRoomAgentEntry?.driverKind
+    : selectedProviderEntry?.driverKind;
   const grokAnswersOnTheSide = useConnectedComputerCapability(
     environmentId,
     "grokAnswersOnTheSide",
@@ -2915,7 +2939,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         }
         return;
       }
-      if (item.type === "path") {
+      if (item.type === "path" || item.type === "plugin") {
         const replacement = `@${serializeComposerMentionPath(item.path)} `;
         const replacementRangeEnd = extendReplacementRangeForTrailingSpace(
           snapshot.value,
@@ -3762,7 +3786,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         selectedModel,
         selectedModelSupportsImages,
         selectedProviderModels,
-        skillReferences: resolveComposerSkillReferences(promptRef.current, composerSkills),
+        resolveReferences: (value) =>
+          resolveComposerReferences(
+            value,
+            composerSkills,
+            targetProvider === CODEX_AGENT_PROVIDER ? composerPlugins : [],
+          ),
       }),
     }),
     [
@@ -3785,6 +3814,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       selectedProvider,
       selectedProviderModels,
       composerSkills,
+      composerPlugins,
+      targetProvider,
     ],
   );
 

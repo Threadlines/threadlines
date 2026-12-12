@@ -483,6 +483,71 @@ describe("buildRoomCatchUp", () => {
     expect(afterDequeue?.cursor.pendingMessageIds).toBeUndefined();
   });
 
+  it("names the selected model in the side question and the next agent's catch-up", () => {
+    const side = {
+      sideTurnId: SideTurnId.make("side-model"),
+      agentModels: { primary: { modelSelection: astra.modelSelection, nameIndex: 1 } },
+    };
+    const ask = message("ask", "user", "Which test?", null, side);
+    const answer = message("answer", "assistant", "The first one.", null, side);
+    const current = message("current", "user", "Run it.", astraId);
+    const note = buildRoomCatchUp({
+      thread: thread([ask]),
+      participantId: null,
+      messageId: ask.id,
+      lane: "side",
+      workingParticipantId: astraId,
+      cursor: null,
+    })?.note;
+    expect(note).toContain("You are the thread's own agent (gpt-6-astra).");
+    const later = buildRoomCatchUp({
+      thread: thread([ask, answer, current]),
+      participantId: astraId,
+      messageId: current.id,
+      ...main,
+    })?.note;
+    expect(later).toContain("the thread's own agent (gpt-6-astra) (asked on the side)");
+    expect(later).toContain("the thread's own agent (gpt-6-astra) (answering on the side)");
+  });
+
+  it("keeps unsent hand-offs out of catch-up but preserves work that started before Stop", () => {
+    const handOff = message("handoff", "user", "Replace the parser.", astraId, {
+      requestKind: "hand_off",
+      fromAgent: { participantId: null },
+    });
+    const later = message("later", "assistant", "Checking in.", astraId);
+    const current = message("current", "user", "What happened?");
+    const pending = buildRoomCatchUp({
+      thread: thread([handOff, later, current], {
+        agentRequests: { open: [{ requestMessageId: handOff.id, status: "pending" }] },
+      }),
+      participantId: null,
+      messageId: current.id,
+      ...main,
+    });
+    expect(pending?.note).not.toContain(handOff.text);
+    expect(pending?.cursor.pendingMessageIds).toEqual([handOff.id]);
+    const afterStop = (notSent?: true) =>
+      buildRoomCatchUp({
+        thread: thread([
+          { ...handOff, requestOutcome: "stopped", ...(notSent ? { notSent } : {}) },
+          later,
+          current,
+        ]),
+        participantId: null,
+        messageId: current.id,
+        lane: "main",
+        cursor: { conversationId: "c1", ...pending!.cursor },
+      });
+    const unsent = afterStop(true);
+    expect(unsent?.note).toBeUndefined();
+    expect(unsent?.cursor.pendingMessageIds).toBeUndefined();
+    const interrupted = afterStop();
+    expect(interrupted?.note).toContain("hand-off");
+    expect(interrupted?.note).toContain("stopped");
+    expect(interrupted?.note).toContain(handOff.text);
+  });
+
   it("drops a pending queued message if it is later cancelled without running", () => {
     const u1 = message("u1", "user", "start");
     const q1 = message("q1", "user", "cancelled prompt");

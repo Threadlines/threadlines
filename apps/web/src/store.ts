@@ -3956,7 +3956,10 @@ function applyEnvironmentOrchestrationEvent(
         }
         return {
           ...thread,
-          sideTurns: [...sideTurns, event.payload.sideTurn],
+          sideTurns: [
+            ...sideTurns,
+            { ...event.payload.sideTurn, modelSelection: event.payload.modelSelection },
+          ],
           updatedAt: event.occurredAt,
         };
       });
@@ -4024,7 +4027,7 @@ function applyEnvironmentOrchestrationEvent(
         ),
         event.payload.threadId,
         (thread) => {
-          const { requestMessageId, outcome, error } = event.payload;
+          const { requestMessageId, outcome, error, notSent } = event.payload;
           const requestMessage = thread.messages.find((message) => message.id === requestMessageId);
           return requestMessage === undefined || requestMessage.requestOutcome === outcome
             ? thread
@@ -4035,6 +4038,7 @@ function applyEnvironmentOrchestrationEvent(
                     ? {
                         ...message,
                         requestOutcome: outcome,
+                        ...(notSent ? { notSent: true as const } : {}),
                         ...(error !== undefined ? { requestError: error } : {}),
                       }
                     : message,

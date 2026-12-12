@@ -31,6 +31,7 @@ import {
   hasAgentRecords,
   isRoomThread,
   nextRoomAgentName,
+  numberedRoomHandle,
   resolveMainParticipantId,
   roomAgentKey,
 } from "@threadlines/shared/threadParticipants";
@@ -369,9 +370,8 @@ export { roomAgentKey };
 /**
  * Labels for every agent that ever took part in a thread, including ones that
  * left and guests brought in for one review, so their messages keep a name.
- * Each is named by its model; agents on the same model are numbered in the
- * order they joined, the thread's own agent first. Null while the thread's
- * own agent is its only one.
+ * Use join order for agents without a stored number, the thread's own agent
+ * first. Null while the thread's own agent is its only one.
  */
 export function buildRoomAgentLabels(
   thread: RoomThreadLike & {
@@ -391,6 +391,7 @@ export function buildRoomAgentLabels(
   const agents = [
     {
       key: roomAgentKey(null),
+      handle: undefined,
       selection: thread.modelSelection,
       role: thread.agentRole ?? null,
       left: false,
@@ -398,6 +399,7 @@ export function buildRoomAgentLabels(
     },
     ...(thread.participants ?? []).map((participant) => ({
       key: roomAgentKey(participant.id),
+      handle: participant.handle,
       selection: participant.modelSelection,
       role: participant.role ?? null,
       left: participant.leftAt !== null,
@@ -407,10 +409,9 @@ export function buildRoomAgentLabels(
   const labels = new Map<string, RoomAgentLabel>();
   const named: string[] = [];
   for (const agent of agents) {
-    const modelName = nextRoomAgentName(
-      roomModelName(agent.selection, entries, modelDisplayName),
-      named,
-    );
+    const base = roomModelName(agent.selection, entries, modelDisplayName);
+    const stored = numberedRoomHandle(base, agent.handle);
+    const modelName = stored && !named.includes(stored) ? stored : nextRoomAgentName(base, named);
     named.push(modelName);
     labels.set(agent.key, agentLabel({ ...agent, modelName }, entries));
   }
@@ -479,7 +480,9 @@ export function createAgentModelLabeler(
     const label = agentLabel(
       {
         selection: asWritten.modelSelection,
-        modelName: asWritten.nameIndex > 1 ? `${modelName} ${asWritten.nameIndex}` : modelName,
+        modelName:
+          numberedRoomHandle(modelName, asWritten.handle) ??
+          (asWritten.nameIndex > 1 ? `${modelName} ${asWritten.nameIndex}` : modelName),
         role: (participantId === null ? thread.agentRole : participant?.role) ?? null,
         left: participant !== undefined && participant.leftAt !== null,
         guest: participant?.guest === true,
@@ -678,6 +681,9 @@ export function roomSideModelSelection(
   const sideTurn = liveSideTurns(thread)[0] ?? null;
   if (sideTurn === null) {
     return null;
+  }
+  if (sideTurn.modelSelection !== undefined) {
+    return sideTurn.modelSelection;
   }
   if (sideTurn.participantId === null) {
     return thread.modelSelection;

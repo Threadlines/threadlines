@@ -11,7 +11,11 @@
  * decides (busy, the limit, a refusal): those are answers an agent can act
  * on. Agents are named by participant id, key, or an unambiguous name.
  */
-import { MAX_LIVE_SIDE_TURNS } from "@threadlines/contracts";
+import {
+  MAX_LIVE_SIDE_TURNS,
+  OrchestrationAgentRequestStatus,
+  RoomAgentRequestOutcome,
+} from "@threadlines/contracts";
 import * as Context from "effect/Context";
 import * as Schema from "effect/Schema";
 import { Tool, Toolkit } from "effect/ai";
@@ -123,6 +127,9 @@ export const RoomHistoryResult = Schema.Struct({
       to: Schema.optional(Schema.String),
       origin: Schema.Literals(["user", "agent"]),
       requestKind: Schema.optional(Schema.String),
+      requestStatus: Schema.optional(OrchestrationAgentRequestStatus),
+      requestOutcome: Schema.optional(RoomAgentRequestOutcome),
+      notSent: Schema.optional(Schema.Boolean),
       onTheSide: Schema.optional(Schema.Boolean),
       text: Schema.String,
       clipped: Schema.optional(Schema.Boolean),

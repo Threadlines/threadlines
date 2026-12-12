@@ -1891,6 +1891,65 @@ describe("ChatView (full app): composer", () => {
     }
   });
 
+  it("offers enabled Codex plugins in the mention menu", async () => {
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot: createSnapshotForTargetUser({
+        targetMessageId: "msg-user-plugin" as MessageId,
+        targetText: "Find changes",
+      }),
+      resolveRpc: (body) =>
+        body._tag === WS_METHODS.serverGetProviderExtensions
+          ? {
+              cwd: "/repo/project",
+              generatedAt: NOW_ISO,
+              providers: [
+                {
+                  instanceId: ProviderInstanceId.make("codex"),
+                  driver: ProviderDriverKind.make("codex"),
+                  status: "ready",
+                  plugins: [
+                    {
+                      id: "github@openai",
+                      name: "github",
+                      displayName: "GitHub",
+                      enabled: true,
+                      installed: true,
+                      marketplaceName: "OpenAI",
+                    },
+                    { id: "gitlab@local", name: "gitlab", enabled: false, installed: true },
+                    { id: "git@store", name: "git", enabled: true, installed: false },
+                  ],
+                  skills: [],
+                  marketplaces: [],
+                  mcpServers: [],
+                  apps: [],
+                },
+              ],
+              instructionFiles: [],
+            }
+          : undefined,
+    });
+    try {
+      await waitForComposerEditor();
+      await page.getByTestId("composer-editor").fill("Check @git");
+      const plugin = await waitForComposerMenuItem("plugin:github@openai");
+      expect(plugin.textContent).toContain("GitHub");
+      expect(document.querySelectorAll('[data-composer-item-id^="plugin:"]')).toHaveLength(1);
+      plugin.click();
+      await waitForComposerText('Check @"plugin://github@openai" ');
+      await expect.element(page.getByTestId("composer-editor")).toHaveTextContent("Check GitHub");
+      await (await waitForSendButton()).click();
+      await vi.waitFor(() => {
+        expect(wsRequests.find((request) => request.type === "thread.turn.start")).toMatchObject({
+          message: { text: "Check [@github](plugin://github@openai)" },
+        });
+      });
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
   it("shows a tooltip with the skill description when hovering a skill pill", async () => {
     const mounted = await mountChatView({
       viewport: DEFAULT_VIEWPORT,

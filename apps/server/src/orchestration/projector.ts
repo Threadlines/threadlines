@@ -968,6 +968,7 @@ export function projectEvent(
                   ? {
                       ...message,
                       requestOutcome: payload.outcome,
+                      ...(payload.notSent ? { notSent: true as const } : {}),
                       ...(payload.error !== undefined ? { requestError: payload.error } : {}),
                     }
                   : message,

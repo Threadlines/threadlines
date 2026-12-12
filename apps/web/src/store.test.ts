@@ -43,6 +43,7 @@ import {
   selectProjectsAcrossEnvironments,
   selectThreadByRef,
   selectThreadExistsByRef,
+  selectSidebarThreadSummaryByRef,
   selectSidebarThreadsForProjectRef,
   restoreThreadCheckout,
   selectThreadCheckout,
@@ -2139,6 +2140,7 @@ describe("incremental orchestration updates", () => {
   });
 
   it("follows a side answer live, from the question to its settle", () => {
+    const sideModel = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-6-astra" };
     const threadId = ThreadId.make("thread-1");
     const sideTurnId = SideTurnId.make("side-live-1");
     const questionId = MessageId.make("side-question-1");
@@ -2172,7 +2174,7 @@ describe("incremental orchestration updates", () => {
           status: "starting",
           startedAt: "2026-02-27T00:00:02.000Z",
         },
-        modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: DEFAULT_MODEL },
+        modelSelection: sideModel,
       }),
     );
     state = apply(
@@ -2186,6 +2188,8 @@ describe("incremental orchestration updates", () => {
     const answering = selectThreadByRef(state, ref);
     expect(answering?.messages[0]?.sideTurnId).toBe(sideTurnId);
     expect(answering?.sideTurns?.[0]?.status).toBe("running");
+    expect(answering?.sideTurns?.[0]?.modelSelection).toEqual(sideModel);
+    expect(selectSidebarThreadSummaryByRef(state, ref)?.roomSideModelSelection).toEqual(sideModel);
 
     state = apply(
       state,

@@ -5,6 +5,7 @@ import type {
 } from "@threadlines/contracts";
 import { queryOptions } from "@tanstack/react-query";
 
+import { isPluginMentionId } from "~/composerMentionPath";
 import { ensureEnvironmentApi } from "~/environmentApi";
 
 const PROVIDER_SKILLS_STALE_TIME_MS = 60_000;
@@ -30,7 +31,7 @@ export function providerSkillsQueryOptions(input: {
       input.cwd,
       input.providerInstanceId,
     ),
-    queryFn: async (): Promise<ServerProviderSkill[]> => {
+    queryFn: async () => {
       if (!input.environmentId || !input.cwd || !input.providerInstanceId) {
         throw new Error("Project skills are unavailable.");
       }
@@ -38,7 +39,7 @@ export function providerSkillsQueryOptions(input: {
       if (!api.providers) {
         throw new Error("This environment does not support project skill discovery.");
       }
-      // Skills only: the plugin store alone is megabytes on a real Codex account.
+      // Skip the catalog: the plugin store alone is megabytes on a real Codex account.
       const inventory = await api.providers.getExtensions({
         cwd: input.cwd,
         providerInstanceId: input.providerInstanceId,
@@ -55,7 +56,7 @@ export function providerSkillsQueryOptions(input: {
       if (provider.status === "error") {
         throw new Error(provider.message || "Could not load project skills.");
       }
-      return provider.skills.map((skill): ServerProviderSkill => ({
+      const skills = provider.skills.map((skill): ServerProviderSkill => ({
         name: skill.name,
         path: skill.path,
         enabled: skill.enabled ?? true,
@@ -64,6 +65,15 @@ export function providerSkillsQueryOptions(input: {
         ...(skill.shortDescription ? { shortDescription: skill.shortDescription } : {}),
         ...(skill.scope ? { scope: skill.scope } : {}),
       }));
+      // Only offer IDs that can travel intact in a Codex plugin link.
+      const plugins = provider.plugins.filter(
+        (plugin) =>
+          plugin.installed &&
+          plugin.enabled &&
+          /^[\w.-]+$/u.test(plugin.name) &&
+          isPluginMentionId(plugin.id),
+      );
+      return { skills, plugins };
     },
     enabled:
       (input.enabled ?? true) &&

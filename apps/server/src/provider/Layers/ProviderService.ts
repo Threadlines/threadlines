@@ -2116,7 +2116,11 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
         const fiber = yield* restore(
           startSessionWith(threadId, input, true).pipe(
             Effect.timeoutOrElse({
-              duration: EARLY_SESSION_START_TIMEOUT,
+              // A message can arrive while Codex is still loading project instructions.
+              duration:
+                Option.isSome(adapterOption) && adapterOption.value.provider === "codex"
+                  ? Duration.seconds(320)
+                  : EARLY_SESSION_START_TIMEOUT,
               orElse: () =>
                 Effect.fail(
                   toValidationError(
@@ -2320,7 +2324,14 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
 
   const adoptEarlySession: ProviderServiceShape["adoptEarlySession"] = (threadId) =>
     Effect.gen(function* () {
-      yield* awaitEarlyGate(threadId);
+      // A stopped turn gives up the launch it was waiting for. A later start
+      // can reuse this key, so only interrupt the run we found on entry.
+      const run = earlyStartRuns.get(threadId);
+      yield* awaitEarlyGate(threadId).pipe(
+        Effect.onInterrupt(() =>
+          run && earlyStartRuns.get(threadId) === run ? endEarlyStartRun(threadId) : Effect.void,
+        ),
+      );
       const session = earlyStartedSessions.get(threadId);
       earlyStartedSessions.delete(threadId);
       const held = earlySessions.adopt(threadId);

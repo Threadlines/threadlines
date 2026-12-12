@@ -3323,6 +3323,7 @@ engineLayer("OrchestrationProjectionPipeline via engine dispatch", (it) => {
       const astraAsAsked = {
         [astraId]: {
           modelSelection: { instanceId: "codex", model: "gpt-6-astra" },
+          handle: "astra",
           nameIndex: 1,
         },
       };

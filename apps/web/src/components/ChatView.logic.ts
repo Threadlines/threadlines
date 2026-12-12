@@ -1,4 +1,5 @@
 import { peerDestinationPreview } from "@threadlines/shared/peerDestination";
+import { restorePluginMentions } from "~/composerMentionPath";
 import {
   type EnvironmentId,
   type MessageId,
@@ -2566,7 +2567,7 @@ export function appendRestoredFollowUpText(
   currentPrompt: string,
   texts: ReadonlyArray<string>,
 ): string {
-  return [currentPrompt.trimEnd(), ...texts.map((text) => text.trim())]
+  return [currentPrompt.trimEnd(), ...texts.map((text) => restorePluginMentions(text.trim()))]
     .filter((part) => part.length > 0)
     .join("\n\n");
 }

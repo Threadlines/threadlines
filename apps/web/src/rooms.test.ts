@@ -243,6 +243,27 @@ describe("rooms", () => {
     expect(labels?.get(roomAgentKey(secondAstraId))?.name).toBe("GPT-6 Astra 2");
   });
 
+  it("keeps numbered agents aligned with room tools after the first one switches models", () => {
+    const second = { ...astra, handle: "gpt-6-astra 2" };
+    const third = { ...astra, id: ThreadParticipantId.make("third"), handle: "gpt-6-astra 3" };
+    const thread = {
+      modelSelection: { ...astra.modelSelection, model: "gpt-5.6-sol" },
+      participants: [second, third],
+    };
+    const labels = buildRoomAgentLabels(thread, [], (model) => model.name);
+    const asWritten = createAgentModelLabeler(thread, [], (model) => model.name);
+    for (const [index, agent] of thread.participants.entries()) {
+      expect(labels?.get(roomAgentKey(agent.id))?.name).toBe(agent.handle);
+      expect(
+        asWritten(agent.id, {
+          modelSelection: agent.modelSelection,
+          nameIndex: index + 1,
+          handle: agent.handle,
+        }).name,
+      ).toBe(agent.handle);
+    }
+  });
+
   it("keeps the same names until an agent's name changes", () => {
     // Every thread and provider update rebuilds the labels from fresh copies.
     const build = (change: { readonly role?: string; readonly leftAt?: string } = {}) =>

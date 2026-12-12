@@ -285,7 +285,7 @@ export const isAgentOrigin = (entry: {
 /**
  * A message an agent queued (a reply, or a child thread's report or request)
  * that was taken back before it was sent: it stays in the chat, marked
- * cancelled, and never started a turn. A lead chat's pass (`fromThread.ceiling`)
+ * cancelled, and never started a turn. A room message or lead chat's pass
  * taken back is also `notSent`, which keeps it out of every history an agent
  * is given (`reachedAgent`). The projections and the web store all apply it
  * through this.
@@ -311,7 +311,9 @@ export const withUnqueuedAgentMessage = <
     return message;
   }
   const outcome = message.requestOutcome === undefined;
-  const notSent = message.fromThread?.ceiling !== undefined && message.notSent !== true;
+  const notSent =
+    (message.fromAgent !== undefined || message.fromThread?.ceiling !== undefined) &&
+    message.notSent !== true;
   return outcome || notSent
     ? {
         ...message,

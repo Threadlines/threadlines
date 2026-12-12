@@ -1,4 +1,5 @@
 import { hasPeerDestination, peerDestinationPreview } from "@threadlines/shared/peerDestination";
+import { visiblePluginMentions } from "~/composerMentionPath";
 import {
   readConnectedComputerCapability,
   useConnectedComputerCapability,
@@ -6078,7 +6079,6 @@ export default function ChatView(props: ChatViewProps) {
       : sendCtx.drawingContexts;
     const ctxSelectedModel = sendCtx.selectedModel;
     const ctxSelectedModelSelection = sendCtx.selectedModelSelection;
-    const composerSkillReferences = sendCtx.skillReferences;
     if (
       (composerAttachments.some((attachment) => attachment.type === "image") ||
         composerDrawingContexts.length > 0) &&
@@ -6106,6 +6106,8 @@ export default function ChatView(props: ChatViewProps) {
     }
     const promptForSend =
       needsPreSendHydration && hydratedDraft ? hydratedDraft.prompt : promptRef.current;
+    const { text: resolvedPrompt, references: composerSkillReferences } =
+      sendCtx.resolveReferences(promptForSend);
     const {
       trimmedPrompt: trimmed,
       sendableTerminalContexts: sendableComposerTerminalContexts,
@@ -6113,7 +6115,7 @@ export default function ChatView(props: ChatViewProps) {
       expiredTerminalContextCount,
       hasSendableContent,
     } = deriveComposerSendState({
-      prompt: promptForSend,
+      prompt: resolvedPrompt,
       attachmentCount: composerAttachments.length,
       terminalContexts: composerTerminalContexts,
       transcriptHighlightContexts: composerTranscriptHighlightContexts,
@@ -6132,7 +6134,8 @@ export default function ChatView(props: ChatViewProps) {
         composerFileSelectionContexts.length > 0 ||
         composerPickedElementContexts.length > 0 ||
         composerDrawingContexts.length > 0;
-      if (hasMoreThanText || trimmed.length > USER_INPUT_CHAT_REPLY_MAX_CHARS) {
+      const replyText = visiblePluginMentions(trimmed);
+      if (hasMoreThanText || replyText.length > USER_INPUT_CHAT_REPLY_MAX_CHARS) {
         toastManager.add(
           stackedThreadToast({
             type: "warning",
@@ -6156,13 +6159,13 @@ export default function ChatView(props: ChatViewProps) {
       // Watched from before it goes: the agent may refuse it before the send
       // returns, and then the reply comes back to the box (sentChatRepliesRef).
       const replyCommandId = newCommandId();
-      sentChatRepliesRef.current.set(replyCommandId, { text: trimmed, failed: false });
+      sentChatRepliesRef.current.set(replyCommandId, { text: promptForSend.trim(), failed: false });
       beginSendInFlight(sendGuardKey);
       let sent = false;
       try {
         sent = await onRespondToUserInput(replyingInChatTo.requestId, response.answers, {
           unanswered: response.unanswered,
-          reply: { text: trimmed },
+          reply: { text: replyText },
           commandId: replyCommandId,
         });
       } finally {
@@ -6384,8 +6387,9 @@ export default function ChatView(props: ChatViewProps) {
     const roomsActive = roomSend.active;
     const roomRecipient = roomSend.recipient;
     const roomRecipientId = roomRecipient?.id ?? null;
-    // The added agent's model with any reasoning picked since its last turn.
-    const roomRecipientModelSelection = roomSend.modelSelection;
+    // The thread's own agent uses the composer's pick, which can differ
+    // from its last saved model even while another agent works.
+    const sendModelSelection = roomSend.modelSelection ?? ctxSelectedModelSelection;
     const roomHolderId = activeThread.session?.participantId ?? null;
     const roomDelivery = roomsActive
       ? resolveRoomDelivery({
@@ -6393,9 +6397,7 @@ export default function ChatView(props: ChatViewProps) {
           holderId: roomHolderId,
           holderBusy: canSubmitSteeringFollowUp || waitingOnBackgroundTasks,
           recipientDriverKind: providerInstanceEntries.find(
-            (entry) =>
-              entry.instanceId ===
-              (roomRecipient?.modelSelection ?? activeThread.modelSelection).instanceId,
+            (entry) => entry.instanceId === sendModelSelection.instanceId,
           )?.driverKind,
           grokAnswersOnTheSide,
           // The other way for this message: ask now if it would wait, wait if
@@ -6434,7 +6436,7 @@ export default function ChatView(props: ChatViewProps) {
     // returns the user to exactly what they typed. The ref, not the render
     // value, is what a recheck-then-send has just written to.
     const preflight = deriveProviderSendPreflight({
-      instanceId: roomRecipient?.modelSelection.instanceId ?? ctxSelectedModelSelection.instanceId,
+      instanceId: sendModelSelection.instanceId,
       providers: providerStatusesRef.current,
     });
     if (preflight) {
@@ -6606,7 +6608,7 @@ export default function ChatView(props: ChatViewProps) {
     // append visible file selections, then append the structured XML blocks
     // that deriveDisplayedUserMessageState peels from the end in reverse order.
     const materializedPromptForSend = materializeInlineTerminalContextPrompt(
-      promptForSend,
+      resolvedPrompt,
       composerTerminalContextsSnapshot,
     );
     const messageTextWithFileSelections = appendFileSelectionContextsToPrompt(
@@ -6633,7 +6635,7 @@ export default function ChatView(props: ChatViewProps) {
     const outgoingMessageText = formatOutgoingPrompt(messageTextForSend);
     // The user wrote these words; Claude may act on "ultracode" in them.
     const composer = composerForTypedMessage({
-      typedText: promptForSend,
+      typedText: resolvedPrompt,
       sentText: outgoingMessageText,
       plain: workflowKeywordSuppressed,
     });
@@ -6824,7 +6826,7 @@ export default function ChatView(props: ChatViewProps) {
             },
             // Reasoning picked for the agent rides along; it stays picked for
             // the agent's next real turn.
-            ...(roomRecipientModelSelection ? { modelSelection: roomRecipientModelSelection } : {}),
+            modelSelection: sendModelSelection,
             createdAt: messageCreatedAt,
           },
           () => rememberRoomSend(threadRefForSend, false),
@@ -6856,7 +6858,7 @@ export default function ChatView(props: ChatViewProps) {
             // What a queued message runs with, like a normal send would.
             ...(followUpDelivery === "queue"
               ? {
-                  modelSelection: roomRecipientModelSelection ?? ctxSelectedModelSelection,
+                  modelSelection: sendModelSelection,
                   runtimeMode,
                   interactionMode,
                 }
@@ -6929,7 +6931,7 @@ export default function ChatView(props: ChatViewProps) {
             attachments: turnAttachments,
             ...(composerSkillReferences.length > 0 ? { skills: composerSkillReferences } : {}),
           },
-          modelSelection: roomRecipientModelSelection ?? ctxSelectedModelSelection,
+          modelSelection: sendModelSelection,
           ...(roomRecipientId !== null ? { participantId: roomRecipientId } : {}),
           composer,
           titleSeed: title,
