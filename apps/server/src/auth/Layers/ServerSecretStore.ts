@@ -36,20 +36,10 @@ export const makeServerSecretStoreWith = (options: ServerSecretStoreOptions = {}
     const serverConfig = yield* ServerConfig;
 
     yield* fileSystem.makeDirectory(serverConfig.secretsDir, { recursive: true });
-    yield* fileSystem.chmod(serverConfig.secretsDir, 0o700).pipe(
-      Effect.mapError(
-        (cause) =>
-          new SecretStoreError({
-            message: `Failed to secure secrets directory ${serverConfig.secretsDir}.`,
-            cause,
-          }),
-      ),
-    );
-    // Windows ignores chmod: an ACL keeps the folder, and the keys made in it,
-    // to this user. A state folder outside the user profile can otherwise
-    // inherit read access for every account. Without it the store still runs,
-    // as it did before the ACL, and says why.
-    if ((options.platform ?? process.platform) === "win32") {
+    const windows = (options.platform ?? process.platform) === "win32";
+    // Windows chmod changes the read-only attribute and can fail before we
+    // repair the ACL. New files inherit the folder's access rules.
+    if (windows) {
       const restricted = yield* Effect.promise(() =>
         (options.restrictFolder ?? restrictWindowsFolderToCurrentUser)(serverConfig.secretsDir),
       );
@@ -58,7 +48,19 @@ export const makeServerSecretStoreWith = (options: ServerSecretStoreOptions = {}
           secretsDir: serverConfig.secretsDir,
         });
       }
+    } else {
+      yield* fileSystem.chmod(serverConfig.secretsDir, 0o700).pipe(
+        Effect.mapError(
+          (cause) =>
+            new SecretStoreError({
+              message: `Failed to secure secrets directory ${serverConfig.secretsDir}.`,
+              cause,
+            }),
+        ),
+      );
     }
+    const secureFile = (target: string) =>
+      windows ? Effect.void : fileSystem.chmod(target, 0o600);
 
     // A crash between a write and its rename or link leaves a plain copy behind
     // under a temp name that `list` never shows: remove those. Only ones older
@@ -134,9 +136,9 @@ export const makeServerSecretStoreWith = (options: ServerSecretStoreOptions = {}
             yield* file.sync;
           }),
         );
-        yield* fileSystem.chmod(tempPath, 0o600);
+        yield* secureFile(tempPath);
         yield* fileSystem.rename(tempPath, secretPath);
-        yield* fileSystem.chmod(secretPath, 0o600);
+        yield* secureFile(secretPath);
       }).pipe(
         Effect.catch((cause) =>
           fileSystem.remove(tempPath).pipe(
@@ -173,7 +175,7 @@ export const makeServerSecretStoreWith = (options: ServerSecretStoreOptions = {}
               yield* file.sync;
             }),
           );
-          yield* fileSystem.chmod(target, 0o600);
+          yield* secureFile(target);
         });
       return Effect.gen(function* () {
         yield* writePrivate(tempPath);

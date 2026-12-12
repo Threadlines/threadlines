@@ -25,6 +25,7 @@ export const WINDOWS_UNIT_TEST_EXCLUDED_PACKAGES = [
 ] as const;
 
 export const WINDOWS_SERVER_TEST_FILES = [
+  "src/auth/Layers/ServerSecretStore.test.ts",
   "src/cliSpawn.test.ts",
   "src/confinedFiles.test.ts",
   "src/device/LocalDeviceHost.test.ts",
@@ -49,6 +50,7 @@ export const WINDOWS_SERVER_TEST_FILES = [
   "src/provider/antigravity/AntigravityUserConfig.test.ts",
   "src/provider/opencode/OpenCodeBinary.test.ts",
   "src/secrets/AgentSecretRequests.test.ts",
+  "src/secrets/ownerOnlyFolder.test.ts",
   "src/secrets/secretDestinations.test.ts",
   "src/sourceControl/SourceControlDiscovery.test.ts",
   "src/terminal/Layers/NodePTY.test.ts",
