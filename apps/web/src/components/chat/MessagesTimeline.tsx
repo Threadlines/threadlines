@@ -327,6 +327,7 @@ interface TimelineRowSharedState {
   sideAnswerContext: ReadonlyMap<SideTurnId, SideAnswerContext>;
   /** Room requests still open, by their request message. */
   openAgentRequestByMessageId: ReadonlyMap<MessageId, OrchestrationAgentRequest>;
+  queuedFollowUpIds: ReadonlySet<string>;
   /**
    * Request messages of requests answered on the side (invites, and asks and
    * reviews), by request: a reply to one reads as one line.
@@ -631,6 +632,21 @@ interface SearchHighlightConstructor {
   new (...ranges: Range[]): object;
 }
 
+// Search and links name stored messages. A group draws its shared request
+// once, and the review header can carry its delivery receipt.
+function timelineMessageIndex(rows: ReadonlyArray<TimelineRow>, id: MessageId) {
+  return rows.findIndex((row) =>
+    row.kind === "review-group"
+      ? row.members.some(({ view }) => view.question.id === id)
+      : row.kind === "message" && (row.message.id === id || row.sideDelivery?.id === id),
+  );
+}
+
+function renderedMessageId(row: TimelineRow | undefined) {
+  if (row?.kind === "review-group") return row.members[0]!.view.question.id;
+  return row?.kind === "message" ? row.message.id : undefined;
+}
+
 function findRenderedTimelineMessageRow(
   container: HTMLElement,
   messageId: MessageId,
@@ -864,6 +880,7 @@ const SCROLL_KEYS: ReadonlySet<string> = new Set([
   "End",
   " ",
 ]);
+const EMPTY_QUEUED_IDS: ReadonlySet<string> = new Set();
 const EMPTY_AGENT_REQUESTS: ReadonlyArray<OrchestrationAgentRequest> = [];
 /** Rows past either edge of the screen whose turns count as in view, so an
  *  older turn's steps are on their way before the reader reaches it. */
@@ -929,6 +946,7 @@ interface MessagesTimelineProps {
   workingParticipantId?: ThreadParticipantId | null;
   /** Requests room agents made of each other that are not over yet. */
   openAgentRequests?: ReadonlyArray<OrchestrationAgentRequest>;
+  queuedFollowUpIds?: ReadonlySet<string>;
   onRevertUserMessage: (messageId: MessageId) => void;
   onContinueInNewThread?: (messageId: MessageId) => void;
   onRevealPickedElement?: ((context: PickedElementContextDraft) => void) | undefined;
@@ -1046,6 +1064,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
   ownAgentLabels = null,
   workingParticipantId = null,
   openAgentRequests = EMPTY_AGENT_REQUESTS,
+  queuedFollowUpIds = EMPTY_QUEUED_IDS,
   onRevertUserMessage: onRevertUserMessageProp,
   onContinueInNewThread: onContinueInNewThreadProp,
   onRevealPickedElement: onRevealPickedElementProp,
@@ -1298,14 +1317,10 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     return next;
   }, [turnDiffSummaryByAssistantMessageId]);
   const searchTargetRowIndex = useMemo(
-    () =>
-      searchTarget
-        ? rows.findIndex(
-            (row) => row.kind === "message" && row.message.id === searchTarget.messageId,
-          )
-        : -1,
+    () => (searchTarget ? timelineMessageIndex(rows, searchTarget.messageId) : -1),
     [rows, searchTarget],
   );
+  const searchMessageId = renderedMessageId(rows[searchTargetRowIndex]);
   // Where this chat opens (threadScrollMemory), decided as it mounts, before
   // opening it marks the thread seen. Something new to show drops the place.
   const [opensAtRememberedPlace] = useState(() => {
@@ -1506,7 +1521,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
 
   useEffect(() => {
     setActiveSearchTargetMessageId(null);
-    if (!searchTarget || searchTargetRowIndex < 0) {
+    if (!searchTarget || !searchMessageId || searchTargetRowIndex < 0) {
       return;
     }
 
@@ -1516,16 +1531,14 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     if (!legendListReady) {
       return;
     }
-    setActiveSearchTargetMessageId(searchTarget.messageId);
+    setActiveSearchTargetMessageId(searchMessageId);
 
     let highlightCleanup: (() => void) | null = null;
     let highlightTimerId: number | null = null;
     const stopHighlight = () => {
       highlightCleanup?.();
       highlightCleanup = null;
-      setActiveSearchTargetMessageId((current) =>
-        current === searchTarget.messageId ? null : current,
-      );
+      setActiveSearchTargetMessageId((current) => (current === searchMessageId ? null : current));
     };
     const scheduleStopHighlight = () => {
       if (highlightTimerId === null) {
@@ -1538,7 +1551,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       resolveIndex: () => searchTargetRowIndex,
       findRow: () => {
         const container = timelineContainerRef.current;
-        return container ? findRenderedTimelineMessageRow(container, searchTarget.messageId) : null;
+        return container ? findRenderedTimelineMessageRow(container, searchMessageId) : null;
       },
       viewPosition: 0.35,
       animated: () => !prefersReducedMotion,
@@ -1567,6 +1580,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     onIsAtEndChange,
     searchTarget,
     searchTargetRowIndex,
+    searchMessageId,
     setAutoStickToBottomState,
   ]);
 
@@ -1707,15 +1721,18 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       // steps loading on the way can move the row: once there, the row is put
       // where it was meant to go, or found again and aimed at anew.
       cancelMessageRevealRef.current?.();
+      let targetId = messageId;
       cancelMessageRevealRef.current = revealTimelineRow({
         getList: () => listRef.current,
-        resolveIndex: () =>
-          rowsForRevealRef.current.findIndex(
-            (row) => row.kind === "message" && row.message.id === messageId,
-          ),
+        resolveIndex: () => {
+          const rows = rowsForRevealRef.current;
+          const index = timelineMessageIndex(rows, messageId);
+          targetId = renderedMessageId(rows[index]) ?? messageId;
+          return index;
+        },
         findRow: () => {
           const container = timelineContainerRef.current;
-          return container ? findRenderedTimelineMessageRow(container, messageId) : null;
+          return container ? findRenderedTimelineMessageRow(container, targetId) : null;
         },
         viewPosition: REVEAL_VIEW_POSITION,
         animated: (attemptsLeft) => !prefersReducedMotion && attemptsLeft === REVEAL_ATTEMPTS,
@@ -2418,6 +2435,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       authorLineMessageIds,
       sideAnswerContext,
       openAgentRequestByMessageId,
+      queuedFollowUpIds,
       sideAnswerRequests,
       routeThreadKey,
       markdownCwd,
@@ -2466,6 +2484,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       authorLineMessageIds,
       sideAnswerContext,
       openAgentRequestByMessageId,
+      queuedFollowUpIds,
       sideAnswerRequests,
       routeThreadKey,
       markdownCwd,
@@ -2791,8 +2810,8 @@ function agentLineOffsets(row: TimelineRow): CSSProperties {
 
 const TimelineRowContent = memo(function TimelineRowContent({ row }: { row: TimelineRow }) {
   const ctx = use(TimelineRowCtx);
-  const isActiveSearchTarget =
-    row.kind === "message" && row.message.id === ctx.activeSearchTargetMessageId;
+  const messageId = renderedMessageId(row);
+  const isActiveSearchTarget = messageId === ctx.activeSearchTargetMessageId;
   const agentLine = row.agentLine;
   return (
     <div
@@ -2813,7 +2832,7 @@ const TimelineRowContent = memo(function TimelineRowContent({ row }: { row: Time
       style={agentLine ? agentLineOffsets(row) : undefined}
       data-timeline-row-id={row.id}
       data-timeline-row-kind={row.kind}
-      data-message-id={row.kind === "message" ? row.message.id : undefined}
+      data-message-id={messageId}
       data-message-role={row.kind === "message" ? row.message.role : undefined}
       data-thread-search-target={isActiveSearchTarget ? "true" : undefined}
     >
@@ -2830,6 +2849,7 @@ const TimelineRowContent = memo(function TimelineRowContent({ row }: { row: Time
       {row.kind === "working" ? <WorkingTimelineRow row={row} /> : null}
       {row.kind === "check-back" ? <CheckBackTimelineRow row={row} /> : null}
       {row.kind === "note-suggestion" ? <NoteSuggestionTimelineRow row={row} /> : null}
+      {row.kind === "review-group" ? <ReviewGroupTimelineRow row={row} /> : null}
       {row.kind === "side-status" ? <SideStatusTimelineRow row={row} /> : null}
     </div>
   );
@@ -3979,11 +3999,13 @@ function SideAnswerReplyTimelineRow({ row }: { row: Extract<TimelineRow, { kind:
       data-room-agent-message="side-answer-reply"
       title={formatTimestamp(message.createdAt, ctx.timestampFormat)}
     >
-      {message.requestOutcome === "cancelled"
+      {message.requestOutcome === "cancelled" || message.notSent
         ? `${from}'s ${what} was not sent to ${to}: stopped first`
-        : request?.requestOutcome === "failed"
-          ? `Told ${to} that no ${what} came`
-          : `Sent ${from}'s ${what} to ${to}`}
+        : ctx.queuedFollowUpIds.has(message.id)
+          ? `Reply queued for ${to}`
+          : request?.requestOutcome === "failed"
+            ? `Told ${to} that no ${what} came`
+            : `Sent ${from}'s ${what} to ${to}`}
     </p>
   );
 }
@@ -4289,6 +4311,7 @@ function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "mess
               }
               onTheSide={row.message.sideTurnId !== undefined}
               review={row.sideReview}
+              delivery={row.sideDelivery}
               replyTo={row.sideReplyTo}
             />
           ) : null}
@@ -5051,6 +5074,211 @@ function RoomAgentIcon({ entry, className }: { entry: ProviderInstanceEntry; cla
   );
 }
 
+type ReviewGroupRow = Extract<TimelineRow, { kind: "review-group" }>;
+
+function reviewStatus({ view, liveStep }: ReviewGroupRow["members"][number]) {
+  if (view.state === "answering") return liveStep ?? "Reviewing";
+  if (view.state === "stopping") return "Stopping";
+  if (view.question.requestOutcome === "timeout") return "Timed out";
+  if (view.question.requestOutcome === "cancelled") return "Cancelled";
+  if (view.state === "answered") return "Reviewed";
+  return view.state === "failed" ? "Failed" : "Stopped";
+}
+
+function ReviewGroupTimelineRow({ row }: { row: ReviewGroupRow }) {
+  const { timestampFormat, onToggleSideAnswer, routeThreadKey } = use(TimelineRowCtx);
+  // Review groups start open. Remember the inverse across list unmounts.
+  const showRequest = useAgentMessageOpened(routeThreadKey, row.id);
+  const foldKey = `collapsed:${row.id}`;
+  const folded = useAgentMessageOpened(routeThreadKey, foldKey);
+  // Find in chat can open a streaming answer while the group is folded.
+  const open = !folded || row.members.some((member) => member.expanded);
+  const settled = row.members.filter(
+    ({ view }) => view.state !== "answering" && view.state !== "stopping",
+  );
+  const exceptions = new Map<string, number>();
+  for (const member of settled) {
+    const status = reviewStatus(member);
+    if (status !== "Reviewed") exceptions.set(status, (exceptions.get(status) ?? 0) + 1);
+  }
+  return (
+    <div
+      className="@container/reviews px-1 pt-1 text-xs text-muted-foreground"
+      data-review-group=""
+    >
+      <div className="flex min-w-0 items-center gap-2 @lg/reviews:pl-5">
+        <button
+          type="button"
+          aria-expanded={open}
+          className="flex min-h-7 min-w-0 flex-1 cursor-pointer items-center gap-1 text-left hover:text-foreground"
+          onClick={() => {
+            if (open) {
+              for (const member of row.members) {
+                if (member.expanded) onToggleSideAnswer(member.view.sideTurnId);
+              }
+            }
+            setAgentMessageOpened(routeThreadKey, foldKey, open);
+          }}
+        >
+          <ChevronRightIcon aria-hidden className={cn("size-3 shrink-0", open && "rotate-90")} />
+          <span>
+            <span className="font-medium text-foreground">Independent reviews</span>
+            <span className="tabular-nums">
+              {" "}
+              · {settled.length}/{row.members.length}
+            </span>
+            {Array.from(exceptions, ([status, count]) => (
+              <span
+                key={status}
+                className={status === "Failed" ? "text-destructive-foreground" : undefined}
+              >
+                {" "}
+                · {count} {status.toLowerCase()}
+              </span>
+            ))}
+          </span>
+        </button>
+        <RoomReviewTag
+          request={row.members[0]!.view.question}
+          timestampFormat={timestampFormat}
+          label="Request"
+        />
+      </div>
+      {showRequest ? (
+        <div className="py-2 @lg/reviews:pl-5">
+          <p
+            data-chat-find-body=""
+            data-transcript-message-body="true"
+            className="text-sm whitespace-pre-wrap wrap-anywhere text-foreground"
+          >
+            {row.members[0]!.view.question.text}
+          </p>
+          <button
+            type="button"
+            className="mt-1 cursor-pointer hover:text-foreground"
+            onClick={() => setAgentMessageOpened(routeThreadKey, row.id, false)}
+          >
+            Hide request
+          </button>
+        </div>
+      ) : (
+        <span hidden data-chat-find-folded="" />
+      )}
+      {open
+        ? row.members.map((member) => <ReviewMember key={member.view.sideTurnId} member={member} />)
+        : null}
+    </div>
+  );
+}
+
+function ReviewMember({ member }: { member: ReviewGroupRow["members"][number] }) {
+  const {
+    roomAgents,
+    agentModelLabeler,
+    roomAgentNames,
+    onToggleSideAnswer,
+    onStopSideAnswer,
+    onRevealMessage,
+  } = use(TimelineRowCtx);
+  const { view, expanded } = member;
+  const { question, answer, state, sideTurnId } = view;
+  const labels = messageAgentLabels(roomAgents, question, agentModelLabeler);
+  const agent = labels?.get(roomAgentKey(view.participantId));
+  const name = agent?.name ?? "Former agent";
+  const live = state === "answering" || state === "stopping";
+  const status = reviewStatus(member);
+  const reason =
+    !live && (question.requestOutcome === "timeout" || question.requestOutcome === "cancelled")
+      ? (question.requestError ??
+        describeRoomAgentMessage({ message: question, labels, openStatus: null })?.outcomeNote)
+      : state === "failed"
+        ? (question.requestError ?? view.error ?? "No review came back.")
+        : null;
+  const details = expanded
+    ? view.steps.flatMap((entry) => {
+        const step = activityStepFromWorkLogEntry(entry, { roomAgentNames });
+        return step ? [step] : [];
+      })
+    : [];
+  return (
+    <div data-review-state={state}>
+      <div className="flex min-h-8 min-w-0 items-baseline gap-2 py-1 @lg/reviews:pl-5">
+        <button
+          type="button"
+          aria-expanded={expanded}
+          onClick={() => onToggleSideAnswer(sideTurnId)}
+          className="grid min-w-0 flex-1 cursor-pointer grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 gap-y-0.5 text-left hover:text-foreground @lg/reviews:grid-cols-[minmax(7rem,18%)_minmax(0,1fr)_auto]"
+        >
+          <span className="flex min-w-0 items-center gap-1.5 font-medium text-foreground">
+            {agent?.entry ? (
+              <RoomAgentIcon
+                entry={agent.entry}
+                className={cn(providerInstanceShowsBadge(agent.entry) && "mr-1")}
+              />
+            ) : null}
+            <span className="truncate">{name}</span>
+          </span>
+          <span
+            className={cn(
+              "flex min-w-0 items-center gap-1 @max-lg/reviews:col-span-2 @max-lg/reviews:row-start-2 @max-lg/reviews:pl-5",
+              state === "failed" && "text-destructive-foreground",
+            )}
+          >
+            <ChevronRightIcon
+              aria-hidden
+              className={cn("size-3 shrink-0", expanded && "rotate-90")}
+            />
+            <span className="truncate">{status}</span>
+          </span>
+          {live ? (
+            <span className="tabular-nums">
+              <WorkingTimer createdAt={question.createdAt} />
+            </span>
+          ) : null}
+        </button>
+        {state === "answering" && onStopSideAnswer ? (
+          <button
+            type="button"
+            className="shrink-0 cursor-pointer hover:text-foreground"
+            aria-label={`Stop review by ${name}`}
+            onClick={() => onStopSideAnswer(sideTurnId)}
+          >
+            Stop
+          </button>
+        ) : null}
+        {!live && answer ? (
+          <button
+            type="button"
+            className="inline-flex shrink-0 cursor-pointer items-center gap-1 hover:text-foreground"
+            aria-label={`View review by ${name}`}
+            onClick={() => onRevealMessage(answer.id)}
+          >
+            View <ArrowDownIcon aria-hidden className="size-3" />
+          </button>
+        ) : null}
+      </div>
+      {reason ? (
+        <p
+          className={cn(
+            "pb-1 pl-5 wrap-anywhere @lg/reviews:pl-10",
+            state === "failed" && "text-destructive-foreground",
+          )}
+        >
+          {reason}
+        </p>
+      ) : null}
+      {expanded ? (
+        <div className="max-h-48 overflow-y-auto pb-2 pl-5 leading-5 wrap-anywhere @lg/reviews:pl-10">
+          {details.map((step) => (
+            <p key={step.id}>{step.running && live ? step.liveLabel : step.label}</p>
+          ))}
+          {details.length === 0 ? <p>{live ? "No steps yet." : "No steps recorded."}</p> : null}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 /**
  * Where a side answer stands when it is not simply answered: still going
  * (with its own Stop, which leaves the working agent alone), stopping,
@@ -5383,6 +5611,11 @@ const WorkGroupSection = memo(function WorkGroupSection({
           onTheSide={row.sideTurnId !== undefined}
           review={
             row.sideTurnId !== undefined ? sideAnswerContext.get(row.sideTurnId)?.review : undefined
+          }
+          delivery={
+            row.sideTurnId !== undefined
+              ? sideAnswerContext.get(row.sideTurnId)?.delivery
+              : undefined
           }
           replyTo={
             row.sideTurnId !== undefined
@@ -6846,6 +7079,7 @@ function AgentAuthorLine({
   asWritten,
   onTheSide = false,
   review,
+  delivery,
   replyTo,
   children,
 }: {
@@ -6861,11 +7095,18 @@ function AgentAuthorLine({
   onTheSide?: boolean;
   /** An independent review's answer: the request, for its tag. */
   review?: ChatMessage | undefined;
+  delivery?: ChatMessage | undefined;
   /** A side answer posted below the work that went on after its question:
    *  the question, to go back to. */
   replyTo?: ChatMessage | undefined;
 }) {
-  const { timestampFormat, onRevealMessage } = use(TimelineRowCtx);
+  const { timestampFormat, onRevealMessage, roomAgents, agentModelLabeler, queuedFollowUpIds } =
+    use(TimelineRowCtx);
+  const recipient = delivery
+    ? messageAgentLabels(roomAgents, delivery, agentModelLabeler)?.get(
+        roomAgentKey(delivery.participantId),
+      )?.name
+    : null;
   const label = use(TimelineAgentLabelCtx)(agent, turnId, asWritten);
   if (!label) {
     // The thread's own agent with no name to give (MessagesTimeline's
@@ -6893,7 +7134,24 @@ function AgentAuthorLine({
         <span className="text-muted-foreground/50">·</span>
       ) : null}
       {review ? (
-        <RoomReviewTag request={review} timestampFormat={timestampFormat} />
+        <>
+          <RoomReviewTag
+            request={review}
+            timestampFormat={timestampFormat}
+            {...(delivery ? { label: "Independent review" } : {})}
+          />
+          {recipient ? (
+            <button
+              type="button"
+              title="Back to reviews"
+              className="min-w-0 cursor-pointer truncate text-muted-foreground hover:text-foreground"
+              onClick={() => onRevealMessage(review.id)}
+            >
+              · {delivery && queuedFollowUpIds.has(delivery.id) ? "Queued for" : "Sent to"}{" "}
+              {recipient}
+            </button>
+          ) : null}
+        </>
       ) : onTheSide ? (
         <span className="text-muted-foreground">on the side</span>
       ) : null}

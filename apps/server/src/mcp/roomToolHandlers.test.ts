@@ -855,6 +855,7 @@ describe("room_review of several agents", () => {
       // One batch, one capture: both review exactly the same changes.
       expect(sent[0]!.batchId).toBeDefined();
       expect(sent[1]!.batchId).toBe(sent[0]!.batchId);
+      expect(sent[0]!.reviewInput?.batchId).toBe(sent[0]!.batchId);
       expect(sent[1]!.reviewInput).toEqual(sent[0]!.reviewInput);
       expect(result.outcome).toBe("answered");
       expect(result.reviews?.map((review) => [review.agent?.key, review.answer])).toEqual([

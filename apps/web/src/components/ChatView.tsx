@@ -10291,6 +10291,7 @@ export default function ChatView(props: ChatViewProps) {
                   stickToBottomRequestKey={stickToBottomRequestKey}
                   timelineEntries={timelineEntries}
                   sideAnswers={sideAnswers}
+                  queuedFollowUpIds={queuedFollowUpIds}
                   onStopSideAnswer={stopSideAnswer}
                   onInterrupt={onInterrupt}
                   turnDiffSummaryByAssistantMessageId={turnDiffSummaryByAssistantMessageId}

@@ -566,7 +566,7 @@ export type RoomReviewBasis = typeof RoomReviewBasis.Type;
  * after the review is over.
  */
 export const RoomReviewInput = Schema.Struct({
-  /** User reviews started together share this id, including after a reload. */
+  /** Reviews started together share this id, including after a reload. */
   batchId: Schema.optional(CommandId),
   basis: RoomReviewBasis,
   /** The captured diff, bounded. */

@@ -28,6 +28,7 @@ type TimelineWorkEntry = Extract<MessagesTimelineRow, { kind: "work" }>["grouped
  *  answers, or the question it links back to. */
 export interface SideAnswerContext {
   readonly review?: ChatMessage;
+  readonly delivery?: ChatMessage;
   readonly replyTo?: ChatMessage;
 }
 
@@ -128,6 +129,7 @@ function collectSideAnswerContext(
       if (row.sideReview !== undefined || row.sideReplyTo !== undefined) {
         context.set(row.message.sideTurnId, {
           ...(row.sideReview !== undefined ? { review: row.sideReview } : {}),
+          ...(row.sideDelivery ? { delivery: row.sideDelivery } : {}),
           ...(row.sideReplyTo !== undefined ? { replyTo: row.sideReplyTo } : {}),
         });
       }
@@ -141,6 +143,11 @@ function collectSideAnswerRequests(
 ): Map<RoomAgentRequestId, ChatMessage> {
   const requests = new Map<RoomAgentRequestId, ChatMessage>();
   for (const row of rows) {
+    if (row.kind === "review-group") {
+      for (const { view } of row.members) {
+        if (view.question.requestId) requests.set(view.question.requestId, view.question);
+      }
+    }
     if (
       row.kind === "message" &&
       (row.message.requestKind === "invite" ||
