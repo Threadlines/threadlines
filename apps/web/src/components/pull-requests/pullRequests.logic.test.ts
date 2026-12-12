@@ -855,6 +855,16 @@ describe("resolveLinkedThreadPullRequests", () => {
     { number: 295, url: "https://github.com/threadlines/threadlines/pull/295" },
   ];
 
+  it("still looks up linked pull requests when the thread has no branch", () => {
+    const requests = threadPullRequestLookupRequests({
+      threads: [{ ...thread({ branch: null }), linkedPullRequests: linked }],
+      projects: PROJECTS,
+      openEntries: [entry({ number: 294 })],
+    });
+
+    expect(requests.map((request) => request.item)).toEqual([{ number: 7 }, { number: 295 }]);
+  });
+
   it("draws each from the open listing, or as the thread recorded it, and never the thread's own", () => {
     const resolved = resolveLinkedThreadPullRequests({
       thread: thread({

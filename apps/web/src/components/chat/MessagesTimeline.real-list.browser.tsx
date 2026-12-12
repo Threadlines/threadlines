@@ -258,6 +258,18 @@ describe("MessagesTimeline with the real virtual list", () => {
       expect(positions.at(-1)).toBeLessThan(positions[0]! - 100);
       expect(list.scrollHeight - list.clientHeight - list.scrollTop).toBeLessThanOrEqual(1);
 
+      // A sideways trackpad swipe can carry a small vertical delta. The
+      // reader is still at the bottom and should keep seeing new lines.
+      const height = list.scrollHeight;
+      list.dispatchEvent(new WheelEvent("wheel", { deltaX: -40, deltaY: -8, bubbles: true }));
+      list.scrollTop -= 8;
+      await nextFrames(3);
+      await screen.rerender(renderList(message.text + sentence.repeat(16)));
+      await vi.waitFor(() => {
+        expect(list.scrollHeight).toBeGreaterThan(height + 40);
+        expect(list.scrollHeight - list.clientHeight - list.scrollTop).toBeLessThanOrEqual(1);
+      });
+
       // Reading above the tail must still hold the reader's position as the
       // response grows, instead of pulling them back into bottom-follow mode.
       list.dispatchEvent(new WheelEvent("wheel", { deltaY: -150, bubbles: true }));

@@ -25,6 +25,7 @@ import type {
 import { mergeGitStatusParts } from "@threadlines/shared/git";
 
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
+import { withPairedStatusReads } from "./GitVcsDriverCore.ts";
 import { checkoutPresence } from "./CheckoutPresence.ts";
 import { resolveJjWatchRootsSync } from "./jjLayout.ts";
 import { isScratchIndexFileName } from "./scratchIndex.ts";
@@ -522,7 +523,7 @@ export const layer = Layer.effect(
             ? [refreshLocalStatus(cwd), refreshRemoteStatus(cwd)]
             : [refreshLocalStatus(cwd)],
           { concurrency: "unbounded" },
-        ).pipe(Effect.asVoid, Effect.ignoreCause({ log: true }));
+        ).pipe(withPairedStatusReads, Effect.asVoid, Effect.ignoreCause({ log: true }));
       },
     );
 
@@ -621,12 +622,24 @@ export const layer = Layer.effect(
       const attemptWatch = (attempt: number): Stream.Stream<GitDirChange, never> => {
         let sawHealthyEvent = false;
         return fs.watch(root.path, watchOptions).pipe(
-          Stream.tap(() =>
-            Effect.sync(() => {
-              sawHealthyEvent = true;
-            }),
-          ),
-          Stream.map((event) => classifyGitDirEvent(root.kind, path.basename(event.path))),
+          Stream.mapEffect((event) => {
+            sawHealthyEvent = true;
+            const change = classifyGitDirEvent(root.kind, path.basename(event.path));
+            // macOS reports a change to the watched directory under its own
+            // name during scratch index writes. A worktree named HEAD or
+            // index can also have a real entry by that name.
+            if (
+              root.kind === "gitDir" &&
+              event._tag === "Update" &&
+              event.path === path.basename(root.path)
+            ) {
+              return fs.exists(path.join(root.path, event.path)).pipe(
+                Effect.map((exists) => (exists ? change : null)),
+                Effect.orElseSucceed(() => change),
+              );
+            }
+            return Effect.succeed(change);
+          }),
           Stream.filter((change): change is GitDirChange => change !== null),
           // On Windows, ReadDirectoryChangesW can error with EPERM or overflow
           // its 64 KB buffer during large bursts (pnpm install, git gc, fetch
@@ -962,7 +975,12 @@ export const layer = Layer.effect(
             ...(staleRemote ? [refreshRemoteStatus(cwd)] : []),
           ],
           { concurrency: "unbounded" },
-        ).pipe(Effect.asVoid, Effect.ignoreCause({ log: true }), Effect.forkIn(broadcasterScope));
+        ).pipe(
+          withPairedStatusReads,
+          Effect.asVoid,
+          Effect.ignoreCause({ log: true }),
+          Effect.forkIn(broadcasterScope),
+        );
       },
     );
 

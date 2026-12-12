@@ -47,6 +47,7 @@ import {
 import { MergeQueueIcon } from "../Icons";
 import type { ElementType } from "react";
 
+import { keyedMemo } from "../../lib/derivationMemo";
 import type { Project, SidebarThreadSummary } from "../../types";
 import type { PullRequestRecordLookup } from "../../environments/pullRequests/pullRequestRecordsStore";
 
@@ -564,13 +565,13 @@ export function projectProviderKind(project: Project): SourceControlProviderKind
 }
 
 /** Canonical hostname for a project's PR remote, or null when it has none we can read. */
-export function projectRepositoryHost(project: Project): string | null {
+export const projectRepositoryHost = keyedMemo((project: Project): string | null => {
   const provider = projectProviderKind(project);
   if (provider === null) {
     return null;
   }
   return repositoryHostOf(project.repositoryIdentity) ?? defaultSourceControlHost(provider);
-}
+});
 
 /** The project's remote as {@link repositoryScopeKey} spells it, or null when it has none we can read. */
 export function projectRepositoryScope(project: Project): string | null {
@@ -1369,7 +1370,10 @@ export function threadPullRequestLookupRequests(input: {
 }): PullRequestLookupRequest[] {
   const requests = new Map<string, PullRequestLookupRequest>();
   for (const thread of input.threads) {
-    if (thread.archivedAt !== null) {
+    if (
+      thread.archivedAt !== null ||
+      (thread.branch === null && !thread.linkedPullRequests?.length)
+    ) {
       continue;
     }
     const project = findThreadProject(thread, input.projects);
@@ -1668,8 +1672,8 @@ function findThreadListEntry(
   return entries.find(
     (candidate) =>
       candidate.origin !== "authored" &&
-      pullRequestRepositoryScope(candidate) === scope &&
-      candidate.headBranch === thread.branch,
+      candidate.headBranch === thread.branch &&
+      pullRequestRepositoryScope(candidate) === scope,
   );
 }
 
