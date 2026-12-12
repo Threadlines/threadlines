@@ -294,6 +294,11 @@ jobs:
           cache-mode: ${{ github.ref == 'refs/heads/main' && 'write' || 'read' }}
           skip-electron-download: "true"
 
+      # Parallel desktop tests can race to extract electron.exe on first import.
+      - name: Ensure Electron binary is installed
+        if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
+        run: node scripts/ensure-electron-binary.ts
+
       - name: Run Windows guardrail suites
         if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
         shell: bash
