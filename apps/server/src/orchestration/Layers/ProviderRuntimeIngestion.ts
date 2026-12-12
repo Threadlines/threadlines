@@ -1,3 +1,4 @@
+import { REQUESTER_QUESTION } from "@threadlines/shared/threadActivityRetention";
 import { liveSideTurn } from "@threadlines/shared/sideTurns";
 import { SecretScrubber } from "../../secrets/SecretScrubber.ts";
 import {
@@ -86,8 +87,13 @@ import {
   subagentSessionProviderStamp,
   type ProviderActivityStreamSnapshot,
 } from "./ProviderActivityProjection.ts";
+import { questionRecipient } from "../requesterQuestions.ts";
 import { handOffReplyText } from "../agentRequestDecisions.ts";
-import { childDeliveryForEndedTurn, staleOwedReports } from "../childThreadDelivery.ts";
+import {
+  childDeliveryForEndedTurn,
+  lastAnswerOfTurn,
+  staleOwedReports,
+} from "../childThreadDelivery.ts";
 import { RemoteRequestTurnEnds } from "../Services/RemoteRequestTurnEnds.ts";
 import { ScheduledRunTurnEnds } from "../Services/ScheduledRunTurnEnds.ts";
 import { RealtimeVoiceDevices } from "../Services/RealtimeVoiceDevices.ts";
@@ -2940,14 +2946,6 @@ const make = Effect.gen(function* () {
     if (request === undefined) {
       return;
     }
-    const reply = [...detail.messages]
-      .reverse()
-      .find(
-        (message) =>
-          message.role === "assistant" &&
-          message.turnId === input.turnId &&
-          message.text.trim().length > 0,
-      );
     yield* orchestrationEngine
       .dispatch({
         type: "thread.agent-request.settle",
@@ -2959,7 +2957,7 @@ const make = Effect.gen(function* () {
           ? {
               reply: {
                 messageId: MessageId.make(`hand-off-reply:${request.requestId}`),
-                text: handOffReplyText(reply?.text),
+                text: handOffReplyText(lastAnswerOfTurn(detail, input.turnId)),
               },
             }
           : { error: "The agent's turn did not finish." }),
@@ -5029,7 +5027,51 @@ const make = Effect.gen(function* () {
       yield* recordMcpAppCall(event, thread.id);
 
       const activities = yield* projectRuntimeActivities(event, attributionThread, thread.id);
-      yield* Effect.forEach(activities, (activity) =>
+      // A message question needs no RPC response. Keep it out of the person's
+      // inbox only when this exact turn has a reply path to the agent that asked.
+      let recipient: ReturnType<typeof questionRecipient>;
+      if (
+        event.type === "user-input.requested" &&
+        event.payload.isBlocking === false &&
+        event.payload.responseMode === "message" &&
+        event.payload.elicitation === undefined &&
+        event.turnId &&
+        event.sideTurnId === undefined
+      ) {
+        const turn = yield* projectionTurnRepository
+          .getByTurnId({ threadId: thread.id, turnId: TurnId.make(event.turnId) })
+          .pipe(
+            Effect.map(Option.getOrUndefined),
+            Effect.orElseSucceed(() => undefined),
+          );
+        if (turn?.pendingMessageId) {
+          const detail = yield* getLoadedThreadDetail();
+          if (detail) {
+            recipient = questionRecipient(
+              detail,
+              turn.pendingMessageId,
+              TurnId.make(event.turnId),
+              event.participantId ?? null,
+            );
+          }
+        }
+      }
+      const routed = recipient
+        ? activities.map((activity) =>
+            activity.kind === "user-input.requested"
+              ? {
+                  ...activity,
+                  kind: REQUESTER_QUESTION,
+                  payload: {
+                    ...(typeof activity.payload === "object" ? activity.payload : {}),
+                    ...recipient,
+                  },
+                  summary: "Question for the requesting agent",
+                }
+              : activity,
+          )
+        : activities;
+      yield* Effect.forEach(routed, (activity) =>
         orchestrationEngine.dispatch({
           type: "thread.activity.append",
           commandId: providerCommandId(event, "thread-activity-append"),

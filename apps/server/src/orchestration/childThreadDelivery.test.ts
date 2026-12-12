@@ -12,6 +12,7 @@ import {
   ThreadId,
   TurnId,
 } from "@threadlines/contracts";
+import { reportsToRequester } from "./requesterQuestions.ts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
@@ -93,6 +94,25 @@ describe("childDeliveryForTurnEnd", () => {
   const later = request("b", { status: "running" });
   const parent = thread(PARENT, {
     childRequests: { ...EMPTY_CHILD_REQUEST_STATE, open: [waiting, later] },
+  });
+
+  it("only sends local questions to the attached parent for its own requests", () => {
+    const child = thread(CHILD);
+    const origin = { threadId: PARENT, kind: "request" as const, requestId: later.requestId };
+    expect(reportsToRequester(child, origin)).toBe(true);
+    expect(reportsToRequester({ ...child, attachedToParent: false }, origin)).toBe(false);
+    expect(reportsToRequester(child, { ...origin, threadId: ThreadId.make("other") })).toBe(false);
+    expect(reportsToRequester(child, { ...origin, kind: "report" })).toBe(false);
+    expect(reportsToRequester(child, { ...origin, peer: true })).toBe(false);
+    expect(
+      reportsToRequester(child, {
+        ...origin,
+        ceiling: {
+          runtimeMode: "approval-required",
+          interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        },
+      }),
+    ).toBe(false);
   });
 
   it("gives a turn's answer to the request its message started, not an older one waiting on background work", () => {
