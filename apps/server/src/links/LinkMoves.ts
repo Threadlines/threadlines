@@ -82,6 +82,7 @@ import * as Context from "effect/Context";
 import * as Data from "effect/Data";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import { restartAdmission } from "../fleet/restartAdmission.ts";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -3778,7 +3779,7 @@ const make = Effect.gen(function* () {
     });
 
   return LinkMoves.of({
-    prepare: (link, input) => prepare(link, input).pipe(withLanding(link)),
+    prepare: (link, input) => prepare(link, input).pipe(withLanding(link), restartAdmission.admit),
     chunk: (link, input) => chunk(link, input).pipe(withLanding(link)),
     finish: (link, input) => finish(link, input).pipe(withLanding(link)),
     status: (link, input) => status(link, input).pipe(withLanding(link)),

@@ -18,6 +18,7 @@ import {
 } from "./fleet.logic";
 import { ComputerRetry } from "./ComputerRetry";
 import { FleetGraph, FleetGraphLegend } from "./FleetGraph";
+import { FleetUpdatesSummary } from "./FleetSoftwareGroup";
 import { useFleetData } from "./FleetLayout";
 import { fleetEntryRoute } from "./fleetLinks.logic";
 import { FleetThreadList } from "./FleetThreadList";
@@ -138,6 +139,8 @@ export function FleetView() {
               )}
             </p>
           </header>
+
+          <FleetUpdatesSummary />
 
           {needsCode.length > 0 ? (
             <section className="mt-7 flex flex-col gap-2" data-testid="fleet-needs-code">

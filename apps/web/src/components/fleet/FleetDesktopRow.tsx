@@ -1,0 +1,317 @@
+import { useIsMutating, useQuery } from "@tanstack/react-query";
+import {
+  hasPendingIdleUpdate,
+  type EnvironmentId,
+  type FleetDesktopStatus,
+  type ServerConfig,
+} from "@threadlines/contracts";
+import { randomUUIDv4Sync } from "@threadlines/shared/uuid";
+import { useEffect, useState, type ReactNode } from "react";
+
+import { useMoveThreadsOffered } from "../../environments/links/threadMoves";
+import { isUncertainDispatchFailure } from "../../rpc/transportError";
+import { useRelativeTimeTick } from "../../hooks/useRelativeTimeTick";
+import { openMoveThreadsDialog } from "../MoveThreadsDialog";
+import {
+  formatProviderUpdateList,
+  type ProviderUpdateCandidate,
+} from "../ProviderUpdateLaunchNotification.logic";
+import { SettingsRow } from "../settings/settingsLayout";
+import {
+  AlertDialog,
+  AlertDialogClose,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogPopup,
+  AlertDialogTitle,
+} from "../ui/alert-dialog";
+import { Button } from "../ui/button";
+import { Checkbox } from "../ui/checkbox";
+import { IdleUpdateButton } from "./FleetIdleUpdate";
+import { fleetAgents } from "./fleetSoftware.logic";
+import {
+  FLEET_RECONNECT_WAIT_MS,
+  pendingRestart,
+  rememberRestart,
+  restartResolved,
+  restartMessage,
+} from "./fleetRestart";
+import { desktopQuery, useDesktopCommand } from "./fleetDesktopUpdates";
+
+function describe(desktop: FleetDesktopStatus) {
+  if (desktop.checking) return "Checking the downloaded version...";
+  if (desktop.error === "download" && desktop.stage === "available")
+    return `Couldn't download ${desktop.version}. Try again.`;
+  if (desktop.error === "install" && desktop.stage === "available")
+    return `The installer for ${desktop.version} is missing. Download it again.`;
+  if (desktop.error === "install" && desktop.stage === "downloaded")
+    return `Couldn't install ${desktop.version}. The download is still available.`;
+  switch (desktop.stage) {
+    case "checking":
+      return "Checking for updates...";
+    case "current":
+      return "Up to date.";
+    case "available":
+      return `${desktop.version} is available.`;
+    case "downloading":
+      return `Downloading ${desktop.version}${desktop.percent === null ? "..." : ` (${Math.floor(desktop.percent)}%)`}`;
+    case "downloaded":
+      return `${desktop.version} is ready to install.`;
+    case "restarting":
+      return "Restarting Threadlines...";
+    case "error":
+      return "The last update failed. Check again.";
+    case "idle":
+      return "Check for a new version.";
+  }
+}
+
+export function FleetDesktopRow({
+  environmentId: id,
+  config,
+  label,
+  fallback,
+}: {
+  environmentId: EnvironmentId;
+  config: ServerConfig | null;
+  label: string;
+  fallback: ReactNode;
+}) {
+  const supported = config?.fleetUpdateProtocol === 1;
+  const query = useQuery({ ...desktopQuery(id, supported), subscribed: supported });
+  const status = supported && !query.isError ? query.data : null;
+  const desktop = status?.desktop;
+  const action = useDesktopCommand(id, label);
+  const busy = useIsMutating({ mutationKey: ["fleet-desktop-command", id] }) > 0;
+  const canMove = useMoveThreadsOffered(desktop?.stage === "downloaded" ? id : null, null);
+  const [offer, setOffer] = useState<{
+    action: "download" | "restart";
+    version: string;
+    offerId: string;
+    agents: ProviderUpdateCandidate[];
+  } | null>(null);
+  const [keepThreads, setKeepThreads] = useState<string[]>([]);
+  const [selected, setSelected] = useState<ProviderUpdateCandidate[]>([]);
+  const [pending, setPending] = useState(() => pendingRestart(id));
+  const now = useRelativeTimeTick(5000);
+  const receipt = restartMessage(status, pending, now, label);
+  if (
+    offer &&
+    (!status?.allowed ||
+      desktop?.offerId !== offer.offerId ||
+      desktop.stage !== (offer.action === "download" ? "available" : "downloaded"))
+  ) {
+    setOffer(null);
+  }
+  const resolved = restartResolved(status, pending, now);
+  if (resolved) setPending(null);
+  useEffect(() => {
+    if (restartResolved(status, pendingRestart(id), now)) rememberRestart(id, null);
+  }, [id, status, now]);
+
+  if (!status || !desktop || !config) {
+    if (pending) return <SettingsRow title="Threadlines" description={receipt} />;
+    if (supported && query.isError)
+      return (
+        <SettingsRow
+          title={`Threadlines ${config?.environment.serverVersion}`}
+          description="Couldn't reach the desktop updater."
+          control={
+            <Button size="xs" variant="outline" onClick={() => void query.refetch()}>
+              Try again
+            </Button>
+          }
+        />
+      );
+    return fallback;
+  }
+
+  const failedMoves = status.failedMoves ?? [];
+  const needsDecision = failedMoves.some((move) => !keepThreads.includes(move.key));
+  const blocked = status.blockers.length > 0 || needsDecision;
+  const ready = desktop.stage === "downloaded";
+  const waiting = !!pending && now - pending.startedAt < FLEET_RECONNECT_WAIT_MS;
+  const running =
+    busy ||
+    hasPendingIdleUpdate(status.idleUpdate) ||
+    waiting ||
+    !!desktop.checking ||
+    ["downloading", "checking", "restarting"].includes(desktop.stage);
+  const review = () => {
+    if (!desktop.version || !desktop.offerId || (!ready && desktop.stage !== "available")) {
+      action.mutate({ command: { action: "check" } });
+      return;
+    }
+    setSelected([]);
+    setOffer({
+      action: ready ? "restart" : "download",
+      version: desktop.version,
+      offerId: desktop.offerId,
+      agents: ready
+        ? []
+        : fleetAgents(config.providers).flatMap((group) =>
+            group.canUpdate && group.candidate ? [group.candidate] : [],
+          ),
+    });
+  };
+  const confirm = () => {
+    if (!offer || offer.offerId !== desktop.offerId || running || !status.allowed) return;
+    const { version, offerId } = offer;
+    if (offer.action === "restart") {
+      if (blocked || !ready) return;
+      const requestId = randomUUIDv4Sync();
+      const record = { requestId, version, startedAt: Date.now() };
+      rememberRestart(id, record);
+      setPending(record);
+      action.mutate(
+        { command: { action: "restart", version, offerId, requestId }, keepThreads },
+        {
+          onError(error) {
+            if (!isUncertainDispatchFailure(error)) setPending(null);
+          },
+        },
+      );
+    } else {
+      action.mutate({ command: { action: "download", version, offerId }, agents: selected });
+    }
+    setOffer(null);
+  };
+  const blockers = needsDecision
+    ? `These threads didn't move and are still on ${label}. ${failedMoves.map((move) => move.title).join(", ")}.`
+    : status.blockers.length
+      ? `Waiting for ${status.blockers.join(", ")}. Finish work or close busy terminals on ${label} first.`
+      : "";
+  return (
+    <SettingsRow
+      data-testid="fleet-desktop"
+      title={`Threadlines ${desktop.currentVersion}`}
+      description={
+        <span aria-live="polite">
+          {[
+            describe(desktop),
+            !status.allowed
+              ? `Ask the owner of ${label} to allow app updates for this device in Fleet.`
+              : hasPendingIdleUpdate(status.idleUpdate)
+                ? null
+                : blockers,
+            receipt,
+          ]
+            .filter(Boolean)
+            .join(" ")}
+        </span>
+      }
+      status={desktop.channel === "nightly" ? "Nightly" : "Stable"}
+      control={
+        !status.allowed || running ? null : (
+          <>
+            {config.fleetIdleUpdates &&
+            !failedMoves.length &&
+            desktop.version &&
+            desktop.offerId &&
+            (ready || desktop.stage === "available") ? (
+              <IdleUpdateButton
+                id={id}
+                label={label}
+                nightly={desktop.channel === "nightly"}
+                target={{
+                  kind: "app",
+                  offerId: desktop.offerId,
+                  currentVersion: desktop.currentVersion,
+                  version: desktop.version,
+                }}
+              />
+            ) : null}
+            {ready && blocked ? (
+              needsDecision ? (
+                <Button
+                  size="xs"
+                  variant="outline"
+                  onClick={() => setKeepThreads(failedMoves.map((move) => move.key))}
+                >
+                  Keep threads here
+                </Button>
+              ) : canMove ? (
+                <Button
+                  size="xs"
+                  variant="outline"
+                  onClick={() =>
+                    openMoveThreadsDialog({ sourceEnvironmentId: id, targetEnvironmentId: null })
+                  }
+                >
+                  Move threads first
+                </Button>
+              ) : null
+            ) : (
+              <Button size="xs" variant="outline" onClick={review}>
+                {ready
+                  ? "Restart to update"
+                  : desktop.stage === "available"
+                    ? "Download"
+                    : "Check for updates"}
+              </Button>
+            )}
+          </>
+        )
+      }
+    >
+      {offer ? (
+        <AlertDialog
+          open
+          onOpenChange={(open) => {
+            if (!open) setOffer(null);
+          }}
+        >
+          <AlertDialogPopup>
+            <AlertDialogHeader>
+              <AlertDialogTitle>
+                {offer.action === "restart"
+                  ? `Restart Threadlines on ${label}?`
+                  : `Download Threadlines ${offer.version} on ${label}?`}
+              </AlertDialogTitle>
+              <AlertDialogDescription>
+                {offer.action === "restart"
+                  ? blocked
+                    ? blockers
+                    : `${label} will install ${offer.version} and briefly disconnect.${failedMoves.length ? " The threads that did not move will stay here." : ""} Restarting closes its terminals. Threadlines will check for active work again first.`
+                  : `${label} will keep running. You decide when to restart Threadlines.`}
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            {offer.agents.length ? (
+              <div className="space-y-2 text-sm">
+                <p>Also install these agent updates after the download</p>
+                {offer.agents.map((agent) => (
+                  <label key={agent.instanceId} className="flex items-center gap-2">
+                    <Checkbox
+                      checked={selected.includes(agent)}
+                      onCheckedChange={(checked) =>
+                        setSelected((list) =>
+                          checked ? [...list, agent] : list.filter((item) => item !== agent),
+                        )
+                      }
+                    />
+                    {formatProviderUpdateList([agent])}
+                    {agent.community ? " (unreviewed community update)" : ""}
+                  </label>
+                ))}
+              </div>
+            ) : null}
+            <AlertDialogFooter>
+              <AlertDialogClose render={<Button variant="outline" />}>Cancel</AlertDialogClose>
+              <Button
+                disabled={running || (offer.action === "restart" && blocked)}
+                onClick={confirm}
+              >
+                {offer.action === "restart"
+                  ? "Restart now"
+                  : selected.length
+                    ? "Download and update agents"
+                    : "Download now"}
+              </Button>
+            </AlertDialogFooter>
+          </AlertDialogPopup>
+        </AlertDialog>
+      ) : null}
+    </SettingsRow>
+  );
+}

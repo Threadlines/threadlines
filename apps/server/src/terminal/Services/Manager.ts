@@ -287,6 +287,9 @@ export interface TerminalManagerShape {
     ReadonlyArray<{ readonly threadId: string; readonly pid: number }>
   >;
 
+  /** Active terminals for which a fresh probe could not confirm an idle prompt. */
+  readonly restartBlockerCount?: Effect.Effect<number>;
+
   /**
    * Every starting or running terminal session's checkout metadata and PID,
    * read from memory so worktree cleanup can refuse deleting active folders.

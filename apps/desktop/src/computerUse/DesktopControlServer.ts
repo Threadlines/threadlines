@@ -7,6 +7,8 @@
  * real Chrome calls even when the Threadlines window is closed or driven from
  * a phone, and prevents Fleet host migration across linked computers.
  */
+import { FleetDesktopCommand, type FleetDesktopStatus } from "@threadlines/contracts";
+import * as Schema from "effect/Schema";
 import crypto from "node:crypto";
 import http from "node:http";
 import * as Context from "effect/Context";
@@ -41,6 +43,9 @@ import {
 } from "./DesktopOverlayCoordinator.ts";
 import { MacosComputerUseHelper, type MacosHelperOptions } from "./MacosComputerUseHelper.ts";
 
+const decodeUpdateCommand = Schema.decodeUnknownSync(FleetDesktopCommand, {
+  onExcessProperty: "error",
+});
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 const LEASE_SWEEP_INTERVAL_MS = 5_000;
 const ADVERTISED_ORIGINS_CACHE_TTL_MS = 15_000;
@@ -127,6 +132,8 @@ function parseCallerIdentity(raw: unknown): ComputerCallerIdentity | null {
  * wrapped as an Effect service (`DesktopControlServer`) inside `apps/desktop`.
  */
 export class DesktopControlRuntime {
+  updateHandler: ((command: FleetDesktopCommand) => Promise<FleetDesktopStatus>) | undefined;
+
   readonly token: string;
   readonly registry: ComputerGrantRegistry;
   readonly helper: MacosComputerUseHelper;
@@ -408,6 +415,28 @@ export class DesktopControlRuntime {
     body: Record<string, unknown>,
     requestSignal: AbortSignal,
   ): Promise<ComputerOpOutcome> {
+    if (route === "/v1/updates") {
+      if (!this.updateHandler) return { ok: true, result: null };
+      try {
+        // The backend releases its admission hold on a bridge timeout. Never
+        // start a queued request once that deadline has passed.
+        if (
+          requestSignal.aborted ||
+          typeof body.validUntil !== "number" ||
+          body.validUntil <= Date.now()
+        ) {
+          throw new Error("Expired request");
+        }
+        const command = decodeUpdateCommand(body.command);
+        return { ok: true, result: await this.updateHandler(command) };
+      } catch {
+        return {
+          ok: false,
+          error: { code: "INVALID_REQUEST", message: "Review the update again.", retryable: false },
+        };
+      }
+    }
+
     if (route === "/v1/probe") {
       return this.helper.call("probe", undefined, 10_000);
     }
@@ -1044,6 +1073,9 @@ export class DesktopControlRuntime {
 }
 
 export interface DesktopControlServerShape {
+  readonly registerUpdates?: (
+    handler: NonNullable<DesktopControlRuntime["updateHandler"]>,
+  ) => Effect.Effect<void, never, Scope.Scope>;
   readonly endpoint: Effect.Effect<DesktopControlEndpointInfo>;
   readonly onBackendExited: Effect.Effect<void>;
   readonly stopAll: (reason: string) => Effect.Effect<number>;
@@ -1168,6 +1200,16 @@ export const layer = Layer.effect(
     );
 
     return DesktopControlServer.of({
+      registerUpdates: (handler) =>
+        Effect.acquireRelease(
+          Effect.sync(() => {
+            runtime.updateHandler = handler;
+          }),
+          () =>
+            Effect.sync(() => {
+              runtime.updateHandler = undefined;
+            }),
+        ),
       endpoint: Effect.sync(() => runtime.endpointInfo()),
       onBackendExited: Effect.promise(() => runtime.onBackendExited()).pipe(Effect.ignore),
       stopAll: (reason) =>

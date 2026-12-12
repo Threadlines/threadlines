@@ -511,7 +511,7 @@ export class ComputerControlService extends Context.Service<
   ComputerControlServiceShape
 >()("@threadlines/server/computerUse/ComputerControlService") {}
 
-function parseLoopbackBridgeUrl(raw: string | undefined): string | null {
+export function parseLoopbackBridgeUrl(raw: string | undefined): string | null {
   if (!raw || raw.trim().length === 0) return null;
   try {
     const parsed = new URL(raw.trim());

@@ -92,7 +92,7 @@ function isPrimaryTarget(input: {
   );
 }
 
-function resolvePrimaryReadiness(input: {
+export function resolvePrimaryReadiness(input: {
   readonly appServerConfig: ServerConfig | null;
   readonly wsPhase: "idle" | "connecting" | "connected" | "disconnected";
   readonly wsHasConnected: boolean;

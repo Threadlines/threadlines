@@ -39,6 +39,7 @@ import { compareSemverVersions } from "@threadlines/shared/semver";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import { restartAdmission } from "../../fleet/restartAdmission.ts";
 import * as Layer from "effect/Layer";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
@@ -549,7 +550,7 @@ export const makeAcpRegistryAgents = Effect.fn("makeAcpRegistryAgents")(function
     list: (input) => readCatalog(input.refresh === true).pipe(Effect.map(toAcpRegistryCatalog)),
     add,
     remove,
-    updateProvider,
+    updateProvider: restartAdmission.guard(updateProvider),
     requestCheck,
   } satisfies AcpRegistryAgentsShape;
 });

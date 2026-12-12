@@ -18,6 +18,7 @@ import {
   makeStaticProviderMaintenanceResolver,
   makeWindowsNativeInstaller,
   normalizeCommandPath,
+  pinProviderUpdate,
   resolveProviderMaintenanceCapabilitiesEffect,
   npmGlobalReinstallAction,
 } from "./providerMaintenance.ts";
@@ -820,7 +821,7 @@ describe("providerMaintenance", () => {
     });
   });
 
-  it.effect("keeps npm updates for binaries symlinked into npm's global node_modules tree", () =>
+  it.effect("updates the npm copy that owns the configured binary, including when idle", () =>
     Effect.gen(function* () {
       const tempDir = yield* makeTempDir("t3-npm-capabilities");
       const binDir = path.join(tempDir, "bin");
@@ -845,6 +846,7 @@ describe("providerMaintenance", () => {
         platform: "darwin",
         env: {
           PATH: "",
+          NPM_CONFIG_PREFIX: path.join(tempDir, "other"),
         },
       }).pipe(Effect.provide(NodeServices.layer));
 
@@ -852,24 +854,25 @@ describe("providerMaintenance", () => {
       // resolver also expands Windows short (8.3) folder names, as the code does.
       const npmPrefix = realpathSync.native(tempDir);
       const npmUpdate = {
-        command: "npm install -g @example/package-tool@latest",
+        command: `npm --prefix "${npmPrefix}" install -g @example/package-tool@latest`,
         executable: "npm",
         args: ["install", "-g", "@example/package-tool@latest"],
         lockKey: "npm-global",
+        environmentPatch: { NPM_CONFIG_PREFIX: npmPrefix },
       };
       expect(capabilities).toEqual({
         provider: driver("packageTool"),
         packageName: "@example/package-tool",
         update: npmUpdate,
-        // Found in npm's folder: the reinstall is aimed at that folder's prefix,
-        // not at whichever npm is first on PATH.
-        repair: {
-          ...npmUpdate,
-          command: `npm --prefix "${npmPrefix}" install -g @example/package-tool@latest`,
-          environmentPatch: { NPM_CONFIG_PREFIX: npmPrefix },
-        },
+        repair: npmUpdate,
         ...noInstallOrManualUpdate,
       });
+      const pinned = pinProviderUpdate(capabilities, "1.2.3");
+      expect(pinned?.update).toMatchObject({
+        args: ["install", "-g", "@example/package-tool@1.2.3"],
+        environmentPatch: npmUpdate.environmentPatch,
+      });
+      expect(pinned?.repair).toEqual(pinned?.update);
     }),
   );
 

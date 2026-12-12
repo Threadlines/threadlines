@@ -52,7 +52,10 @@ import {
 } from "./fleetLinks.logic";
 import { useFleetData } from "./FleetLayout";
 import { FleetThreadList } from "./FleetThreadList";
+import { FleetWorkActions } from "./FleetWorkActions";
 import { FleetSourceControlGroup } from "./FleetSourceControlGroup";
+import { FleetDevicesGroup } from "./FleetDevicesGroup";
+import { FleetSoftwareGroup } from "./FleetSoftwareGroup";
 import { LinkRequestRows } from "./LinkRequestRow";
 import { ProjectSetupsGroup } from "./ProjectSetupsGroup";
 import { useFleetLabels } from "./useFleetLabels";
@@ -289,14 +292,13 @@ function WaitingLinkGroup({
  * it is, its Connection (for a computer this app connects to), which other
  * computers it works with and how, what is working on it now, and for a
  * saved computer, "Remove from this app". This computer's own page has no
- * Remove, and points to Settings for the devices that use it.
+ * Remove, and shows the owner which devices have access.
  */
 export function FleetComputerView({ entryKey }: { readonly entryKey: string }) {
   const navigate = useNavigate();
   const nowMs = useRelativeTimeTick(30_000);
   const data = useFleetData();
-  const { model, directory, reach, summaryByThreadKey, isOwner, deviceCount, runningStartedBy } =
-    data;
+  const { model, directory, reach, summaryByThreadKey, runningStartedBy } = data;
   const computers = useMemo(() => [model.center, ...model.others], [model]);
   const { providerLabel, modelNameOf } = useFleetLabels(computers);
   const entry = directory.find((candidate) => candidate.key === entryKey) ?? null;
@@ -588,11 +590,27 @@ export function FleetComputerView({ entryKey }: { readonly entryKey: string }) {
 
           {workingNow !== null ? (
             <section className="flex flex-col gap-2" data-testid="fleet-working-now">
-              <h2 className="px-1 text-[15px] leading-5 font-semibold text-foreground">
-                Working now
-              </h2>
+              <div className="flex flex-wrap items-center justify-between gap-2 px-1">
+                <h2 className="text-[15px] leading-5 font-semibold text-foreground">Working now</h2>
+                {(entry.kind === "this" || entry.kind === "saved") &&
+                entry.environmentId !== null ? (
+                  <FleetWorkActions
+                    key={entry.environmentId}
+                    environmentId={entry.environmentId}
+                    label={entry.displayLabel}
+                  />
+                ) : null}
+              </div>
               {workingNow}
             </section>
+          ) : null}
+
+          {(entry.kind === "this" || entry.kind === "saved") && entry.environmentId !== null ? (
+            <FleetSoftwareGroup
+              key={entry.environmentId}
+              environmentId={entry.environmentId}
+              label={entry.displayLabel}
+            />
           ) : null}
 
           {entry.environmentId !== null && !isFleetDeviceEntry(entry) ? (
@@ -606,27 +624,7 @@ export function FleetComputerView({ entryKey }: { readonly entryKey: string }) {
             />
           ) : null}
 
-          {entry.kind === "this" ? (
-            <SettingsSection place="fleet.devices">
-              <SettingsRow
-                title={
-                  isOwner
-                    ? `Devices that can use ${entry.displayLabel}: ${deviceCount}`
-                    : `Devices that can use ${entry.displayLabel}`
-                }
-                description="Phones, tablets, browsers and linked computers are managed in Settings."
-                control={
-                  <Button
-                    size="xs"
-                    variant="outline"
-                    onClick={() => void navigate({ to: "/settings/connections" })}
-                  >
-                    Open Connections settings
-                  </Button>
-                }
-              />
-            </SettingsSection>
-          ) : null}
+          {entry.kind === "this" ? <FleetDevicesGroup label={entry.displayLabel} /> : null}
 
           {entry.kind === "saved" ? (
             <RemoveFromAppSection entry={entry} linkedWith={linkedWith} />

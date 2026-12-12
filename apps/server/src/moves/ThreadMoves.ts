@@ -53,6 +53,7 @@ import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
+import { restartAdmission } from "../fleet/restartAdmission.ts";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -2205,10 +2206,10 @@ const make = Effect.gen(function* () {
     preview,
     previewMany,
     describeTargets,
-    start,
+    start: restartAdmission.guard(start),
     checkQueue,
     checkCarry,
-    startQueued,
+    startQueued: restartAdmission.guard(startQueued),
     cancel,
     startReactor,
   });

@@ -494,6 +494,7 @@ export const ServerProviderVersionAdvisory = Schema.Struct({
   currentVersion: Schema.NullOr(TrimmedNonEmptyString),
   latestVersion: Schema.NullOr(TrimmedNonEmptyString),
   updateCommand: Schema.NullOr(TrimmedNonEmptyString),
+  canUpdateWhenIdle: Schema.optionalKey(Schema.Boolean),
   canUpdate: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   /**
    * The command Threadlines would run to install a provider whose CLI is
@@ -1029,6 +1030,9 @@ export const ServerStall = Schema.Struct({
 export type ServerStall = typeof ServerStall.Type;
 
 export const ServerConfig = Schema.Struct({
+  fleetIdleUpdates: Schema.optionalKey(Schema.Boolean),
+  fleetBatchUpdates: Schema.optionalKey(Schema.Boolean),
+  fleetUpdateProtocol: Schema.optionalKey(Schema.Literal(1)),
   environment: ExecutionEnvironmentDescriptor,
   auth: ServerAuthDescriptor,
   cwd: TrimmedNonEmptyString,

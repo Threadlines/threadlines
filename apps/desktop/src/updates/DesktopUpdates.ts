@@ -1,4 +1,8 @@
+import { FleetUpdateError } from "@threadlines/contracts";
+import { randomUUID } from "node:crypto";
 import type {
+  FleetDesktopStatus,
+  FleetDesktopCommand,
   DesktopRuntimeInfo,
   DesktopUpdateActionResult,
   DesktopUpdateChannel,
@@ -21,6 +25,7 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { hideWindowsConsole } from "@threadlines/shared/childProcess";
 import { resolveCommandPath } from "@threadlines/shared/shell";
 
+import { DesktopControlServer } from "../computerUse/DesktopControlServer.ts";
 import * as DesktopBackendManager from "../backend/DesktopBackendManager.ts";
 import * as DesktopConfig from "../app/DesktopConfig.ts";
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
@@ -426,6 +431,7 @@ function isArm64HostRunningIntelBuild(runtimeInfo: DesktopRuntimeInfo): boolean 
 }
 
 const make = Effect.gen(function* () {
+  const control = Option.getOrUndefined(yield* Effect.serviceOption(DesktopControlServer));
   const config = yield* DesktopConfig.DesktopConfig;
   const backendManager = yield* DesktopBackendManager.DesktopBackendManager;
   const desktopState = yield* DesktopState.DesktopState;
@@ -457,8 +463,25 @@ const make = Effect.gen(function* () {
     Effect.flatMap((state) => electronWindow.sendAll(IpcChannels.UPDATE_STATE_CHANNEL, state)),
   );
 
+  let downloadedAt: string | null = null;
+  let offerId = randomUUID();
+  let changingChannel = false;
   const setState = (state: DesktopUpdateState): Effect.Effect<void> =>
-    Ref.set(updateStateRef, state).pipe(Effect.andThen(emitState));
+    Ref.getAndSet(updateStateRef, state).pipe(
+      Effect.flatMap((previous) => {
+        if (state.downloadedVersion !== previous.downloadedVersion) {
+          downloadedAt = state.downloadedVersion ? new Date().toISOString() : null;
+        }
+        // Keep the reviewed release identity while the same offer downloads.
+        if (
+          previous.channel !== state.channel ||
+          (previous.downloadedVersion ?? previous.availableVersion) !==
+            (state.downloadedVersion ?? state.availableVersion)
+        )
+          offerId = randomUUID();
+        return emitState;
+      }),
+    );
 
   const updateState = (
     f: (state: DesktopUpdateState) => DesktopUpdateState,
@@ -739,6 +762,24 @@ const make = Effect.gen(function* () {
     );
   }).pipe(Effect.withSpan("desktop.updates.downloadAvailableUpdate"));
 
+  // The installer can both emit an error and reject the same call. Only the first
+  // failure restarts the backend. Its ready callback reopens the main window.
+  const recoverInstall = Effect.fn("desktop.updates.recoverInstall")(function* (
+    message: string,
+    cause: unknown,
+  ) {
+    if (!(yield* Ref.getAndSet(updateInstallInFlightRef, false))) return;
+    yield* Ref.set(desktopState.quitting, false);
+    // A missing installer needs a new download. Retrying Restart would stop
+    // the backend again for a file that no longer exists.
+    const missing = cause instanceof Error && "code" in cause && cause.code === "ENOENT";
+    yield* updateState((current) =>
+      reduceDesktopUpdateStateOnInstallFailure(current, message, missing),
+    );
+    yield* backendManager.start;
+    yield* logUpdaterError("failed to install update", { message });
+  });
+
   const installDownloadedUpdate = Effect.gen(function* () {
     const state = yield* Ref.get(updateStateRef);
     if (
@@ -763,12 +804,7 @@ const make = Effect.gen(function* () {
     }).pipe(
       Effect.catch(
         Effect.fn("desktop.updates.handleInstallFailure")(function* (error) {
-          yield* Ref.set(updateInstallInFlightRef, false);
-          yield* updateState((current) =>
-            reduceDesktopUpdateStateOnInstallFailure(current, error.message),
-          );
-          yield* Ref.set(desktopState.quitting, false);
-          yield* logUpdaterError("failed to install update", { message: error.message });
+          yield* recoverInstall(error.message, error.cause);
           return { accepted: true, completed: false };
         }),
       ),
@@ -870,10 +906,7 @@ const make = Effect.gen(function* () {
     }
 
     if (yield* Ref.get(updateInstallInFlightRef)) {
-      yield* Ref.set(updateInstallInFlightRef, false);
-      yield* Ref.set(desktopState.quitting, false);
-      yield* updateState((current) => reduceDesktopUpdateStateOnInstallFailure(current, message));
-      yield* logUpdaterError("updater error", { message });
+      yield* recoverInstall(message, error);
       return;
     }
 
@@ -939,6 +972,76 @@ const make = Effect.gen(function* () {
       ),
     );
   });
+
+  const fleetStatus = Effect.gen(function* (): Effect.fn.Return<FleetDesktopStatus> {
+    const state = yield* Ref.get(updateStateRef);
+    const active = yield* activeUpdateAction;
+    const version = hasInstallableUpdate(state) ? state.downloadedVersion : state.availableVersion;
+    const checking =
+      Option.isSome(active) && active.value === "check" && hasInstallableUpdate(state);
+    const stage = checking
+      ? "downloaded"
+      : Option.isSome(active)
+        ? ({ check: "checking", download: "downloading", install: "restarting" } as const)[
+            active.value
+          ]
+        : hasInstallableUpdate(state)
+          ? "downloaded"
+          : state.status === "up-to-date"
+            ? "current"
+            : state.status === "disabled"
+              ? "idle"
+              : state.status;
+    return {
+      currentVersion: state.currentVersion,
+      checking,
+      channel: state.channel,
+      version,
+      downloadedAt,
+      offerId: version ? offerId : null,
+      stage,
+      percent: state.downloadPercent,
+      error: state.errorContext,
+    };
+  });
+
+  const runFleetCommand = (input: FleetDesktopCommand, scope: Scope.Scope) =>
+    Effect.gen(function* () {
+      const current = yield* fleetStatus;
+      if (input.action === "status") return current;
+      if (
+        (input.action === "download" || input.action === "restart") &&
+        (current.checking || current.stage === "checking")
+      ) {
+        return { ...current, deferredByCheck: true as const };
+      }
+      if (
+        changingChannel ||
+        (yield* Ref.get(desktopState.quitting)) ||
+        Option.isSome(yield* activeUpdateAction) ||
+        !(yield* Ref.get(updaterConfiguredRef))
+      ) {
+        return yield* Effect.fail(new FleetUpdateError({ message: "Updater busy" }));
+      }
+      if (
+        input.action !== "check" &&
+        (input.offerId !== current.offerId ||
+          input.version !== current.version ||
+          current.stage !== (input.action === "download" ? "available" : "downloaded"))
+      ) {
+        return yield* Effect.fail(new FleetUpdateError({ message: "Offer changed" }));
+      }
+      // The backend sending this request is the first process stopped by install.
+      // Keep the operation in the desktop scope even when the caller disconnects.
+      const action =
+        input.action === "restart"
+          ? installDownloadedUpdate
+          : input.action === "download"
+            ? downloadAvailableUpdate
+            : checkForUpdates("fleet").pipe(Effect.asVoid);
+      yield* Effect.forkIn(action, scope, { startImmediately: true });
+      return yield* fleetStatus;
+    });
 
   return DesktopUpdates.of({
     getState: Ref.get(updateStateRef),
@@ -1065,6 +1168,12 @@ const make = Effect.gen(function* () {
         runEffect(handleUpdateDownloaded(info));
       });
 
+      if (control?.registerUpdates) {
+        const scope = yield* Effect.scope;
+        yield* control.registerUpdates((input) =>
+          Effect.runPromiseWith(context)(runFleetCommand(input, scope)),
+        );
+      }
       yield* startUpdatePollers;
     }).pipe(Effect.withSpan("desktop.updates.configure")),
     setChannel: Effect.fn("desktop.updates.setChannel")(function* (
@@ -1081,12 +1190,19 @@ const make = Effect.gen(function* () {
         return state;
       }
 
-      yield* desktopSettings
-        .setUpdateChannel(nextChannel)
-        .pipe(Effect.mapError((cause) => new DesktopUpdatePersistenceError({ cause })));
+      changingChannel = true;
+      yield* desktopSettings.setUpdateChannel(nextChannel).pipe(
+        Effect.mapError((cause) => new DesktopUpdatePersistenceError({ cause })),
+        Effect.onError(() =>
+          Effect.sync(() => {
+            changingChannel = false;
+          }),
+        ),
+      );
 
       const enabled = yield* shouldEnableAutoUpdates;
       yield* setState(createBaseUpdateState(nextChannel, enabled, environment));
+      changingChannel = false;
 
       if (!enabled || !(yield* Ref.get(updaterConfiguredRef))) {
         return yield* Ref.get(updateStateRef);

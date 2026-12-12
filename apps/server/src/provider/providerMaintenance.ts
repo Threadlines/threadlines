@@ -71,6 +71,40 @@ export interface ProviderMaintenanceCommandAction {
   readonly run?: Effect.Effect<{ readonly output: string }, { readonly message: string }>;
 }
 
+/** Only these package manager routes can install the reviewed release exactly. */
+export function pinProviderUpdate(capabilities: ProviderMaintenanceCapabilities, version: string) {
+  const update = pinAction(capabilities.update, capabilities.packageName, version);
+  if (!update) return null;
+  const repair = capabilities.repair
+    ? pinAction(capabilities.repair, capabilities.packageName, version)
+    : null;
+  if (capabilities.repair && !repair) return null;
+  return { update, repair: repair ?? undefined };
+}
+
+function pinAction(
+  update: ProviderMaintenanceCommandAction | null,
+  packageName: string | null,
+  version: string,
+): ProviderMaintenanceCommandAction | null {
+  if (
+    !update ||
+    update.run ||
+    !packageName ||
+    !/^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$/.test(version)
+  )
+    return null;
+  const { args, executable } = update;
+  if (!["npm", "pnpm", "bun"].includes(executable) || args.at(-1) !== `${packageName}@latest`)
+    return null;
+  const pinned = `${packageName}@${version}`;
+  return {
+    ...update,
+    args: [...args.slice(0, -1), pinned],
+    command: update.command.replace(`${packageName}@latest`, pinned),
+  };
+}
+
 export interface ProviderMaintenanceCommandDefinition {
   readonly executable: string;
   readonly args: ReadonlyArray<string>;
@@ -286,7 +320,7 @@ export function installerReinstallAction(
 
 /**
  * npm's prefix for a CLI whose real path is inside
- * `<prefix>/lib/node_modules/<package>/` (macOS and Linux), so a reinstall
+ * `<prefix>/lib/node_modules/<package>/` (macOS and Linux), so an update
  * lands on that copy and not on whichever npm is first on PATH. The package's
  * own folder is the anchor: a prefix may itself sit under a `lib/node_modules`.
  * Null for any other layout.
@@ -357,21 +391,12 @@ function makeNpmGlobalProviderMaintenanceCapabilities(
     readonly install?: ProviderMaintenanceCommandAction | null | undefined;
     /** The CLI was found in npm's global folder, so the update also reinstalls that copy. */
     readonly foundInNpmGlobal?: boolean | undefined;
-    /** That folder's prefix, when the path shows it: the reinstall is aimed there. */
-    readonly foundPrefix?: string | null | undefined;
   },
 ): ProviderMaintenanceCapabilities {
   const update = makeNpmGlobalCommandAction({
     packageName: definition.npmPackageName,
     ...(options?.prefix ? { prefix: options.prefix } : {}),
   });
-  const reinstall =
-    options?.foundPrefix && !options.prefix
-      ? makeNpmGlobalCommandAction({
-          packageName: definition.npmPackageName,
-          prefix: options.foundPrefix,
-        })
-      : update;
   return makeProviderMaintenanceCapabilities({
     provider: definition.provider,
     packageName: definition.npmPackageName,
@@ -384,7 +409,7 @@ function makeNpmGlobalProviderMaintenanceCapabilities(
     // A missing CLI that npm is about to install is repaired by that same
     // command, prefix included; one found in npm's folder by its update.
     ...(options?.foundInNpmGlobal
-      ? { repair: reinstall }
+      ? { repair: update }
       : options?.install?.lockKey === update.lockKey
         ? { repair: options.install }
         : {}),
@@ -762,7 +787,7 @@ export function resolvePackageManagedProviderMaintenance(
     if (commandPaths.some(isNpmGlobalCommandPath)) {
       return makeNpmGlobalProviderMaintenanceCapabilities(definition, {
         foundInNpmGlobal: true,
-        foundPrefix: commandPaths
+        prefix: commandPaths
           .map((commandPath) => npmGlobalPrefixOf(commandPath, definition.npmPackageName))
           .find((prefix) => prefix !== null),
       });
@@ -888,6 +913,11 @@ export function createProviderVersionAdvisory(input: {
     latestVersion,
     updateCommand: capabilities.update?.command ?? capabilities.manualUpdateCommand,
     canUpdate: capabilities.update !== null,
+    ...(advisory.status === "behind_latest" &&
+    latestVersion &&
+    pinProviderUpdate(capabilities, latestVersion)
+      ? { canUpdateWhenIdle: true }
+      : {}),
     installCommand: capabilities.install?.command ?? null,
     canInstall: capabilities.install !== null,
     ...(capabilities.repair ? { canRepair: true, repairCommand: capabilities.repair.command } : {}),

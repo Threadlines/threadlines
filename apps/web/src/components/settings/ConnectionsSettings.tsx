@@ -1,7 +1,6 @@
 import {
   ChevronDownIcon,
   LaptopIcon,
-  MonitorIcon,
   QrCodeIcon,
   SmartphoneIcon,
   TriangleAlertIcon,
@@ -16,7 +15,6 @@ import {
   type AdvertisedEndpoint,
   type DesktopServerExposureState,
   type InboundComputerLink,
-  RELAY_DEVICE_SESSION_SUBJECT as RELAY_DEVICE_SUBJECT,
 } from "@threadlines/contracts";
 
 import {
@@ -30,13 +28,10 @@ import { useRelativeTimeTick } from "../../hooks/useRelativeTimeTick";
 import { isClipboardCopySupported } from "../../lib/clipboard";
 import { cn } from "../../lib/utils";
 import { formatExpiresInLabel, formatRelativeTimeLabel } from "../../timestampFormat";
-import { deviceDisplayName, deviceDisplayNames, deviceOwnName } from "../../deviceNames";
-import {
-  openComputerRenameDialog,
-  openDeviceRenameDialog,
-  useComputerNaming,
-} from "../DeviceRenameDialog";
+import { deviceDisplayName, deviceDisplayNames } from "../../deviceNames";
+import { openComputerRenameDialog, useComputerNaming } from "../DeviceRenameDialog";
 import { COMPUTER_LINK_ACCESS_LABELS } from "../fleet/fleetLinks.logic";
+import { DeviceAccessRow } from "./connections/DeviceAccessRow";
 import { ConnectDeviceDialog } from "./connections/ConnectDeviceDialog";
 import { ConnectionStatusDot, formatAccessTimestamp } from "./connections/ConnectionStatusDot";
 import { openConnectComputerDialog } from "./connections/JoinComputerDialog";
@@ -589,111 +584,6 @@ const PairingLinkListRow = memo(function PairingLinkListRow({
             onClick={() => void onRevoke(pairingLink.id)}
           >
             {revokingPairingLinkId === pairingLink.id ? "Removing..." : "Remove"}
-          </Button>
-        </div>
-      </div>
-    </div>
-  );
-});
-
-type DeviceAccessRowProps = {
-  clientSession: ServerClientSessionRecord;
-  /** Its name as the list shows it (deviceDisplayNames). */
-  shownAs: string;
-  /** This computer takes device names. */
-  canRename: boolean;
-  revokingClientSessionId: string | null;
-  onRevokeSession: (sessionId: ServerClientSessionRecord["sessionId"]) => void;
-};
-
-function deviceKindLabel(
-  deviceType: ServerClientSessionRecord["client"]["deviceType"],
-): string | null {
-  switch (deviceType) {
-    case "desktop":
-      return "Computer";
-    case "mobile":
-      return "Phone";
-    case "tablet":
-      return "Tablet";
-    default:
-      return null;
-  }
-}
-
-/**
- * One device that can use this computer. Devices that joined with a code show
- * as Computer / Phone with their platform; same-network links say so.
- */
-const DeviceAccessRow = memo(function DeviceAccessRow({
-  clientSession,
-  shownAs,
-  canRename,
-  revokingClientSessionId,
-  onRevokeSession,
-}: DeviceAccessRowProps) {
-  const nowMs = useRelativeTimeTick(30_000);
-  const isLive = clientSession.connected;
-  const lastConnectedAt = clientSession.lastConnectedAt;
-  const isRelayDevice = clientSession.subject === RELAY_DEVICE_SUBJECT;
-  const statusText = isLive
-    ? "Connected now"
-    : lastConnectedAt
-      ? `Last connected ${formatRelativeTimeLabel(lastConnectedAt, nowMs)}`
-      : "Not connected yet";
-  const KindIcon =
-    clientSession.client.deviceType === "mobile" || clientSession.client.deviceType === "tablet"
-      ? SmartphoneIcon
-      : MonitorIcon;
-  const metaBits = [
-    deviceKindLabel(clientSession.client.deviceType),
-    isRelayDevice ? null : "Same network",
-    clientSession.client.os ?? null,
-    isRelayDevice ? null : (clientSession.client.browser ?? null),
-    statusText,
-  ].filter((value): value is string => value !== null);
-
-  return (
-    <div className={ITEM_ROW_CLASSNAME}>
-      <div className={ITEM_ROW_INNER_CLASSNAME}>
-        <div className="min-w-0 flex-1 space-y-1">
-          <div className="flex min-h-5 items-center gap-1.5">
-            <ConnectionStatusDot
-              tooltipText={
-                lastConnectedAt ? `Last connected ${formatAccessTimestamp(lastConnectedAt)}` : null
-              }
-              dotClassName={isLive ? "bg-success" : "bg-muted-foreground/30"}
-            />
-            <KindIcon aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />
-            <h3 className="truncate text-[13px] font-semibold text-foreground">{shownAs}</h3>
-          </div>
-          <p className="text-xs text-muted-foreground">{metaBits.join(" · ")}</p>
-        </div>
-        <div className="flex w-full shrink-0 items-center gap-2 sm:w-auto sm:justify-end">
-          {canRename ? (
-            <Button
-              size="xs"
-              variant="outline"
-              data-testid={`device-rename-${clientSession.sessionId}`}
-              onClick={() =>
-                openDeviceRenameDialog({
-                  sessionId: clientSession.sessionId,
-                  shownAs,
-                  label: deviceDisplayName(clientSession.client),
-                  deviceLabel: deviceOwnName(clientSession.client),
-                })
-              }
-            >
-              Rename
-            </Button>
-          ) : null}
-          <Button
-            size="xs"
-            variant="destructive-outline"
-            disabled={revokingClientSessionId === clientSession.sessionId}
-            onClick={() => void onRevokeSession(clientSession.sessionId)}
-          >
-            {revokingClientSessionId === clientSession.sessionId ? "Removing..." : "Remove access"}
           </Button>
         </div>
       </div>

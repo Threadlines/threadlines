@@ -1,3 +1,4 @@
+import { FleetUpdateRequest, FleetUpdateStatus, FleetUpdateError } from "./fleetUpdates.ts";
 import * as Schema from "effect/Schema";
 import * as Rpc from "effect/rpc/Rpc";
 import * as RpcGroup from "effect/rpc/RpcGroup";
@@ -818,6 +819,7 @@ export const WS_METHODS = {
   serverImportExternalProviderThread: "server.importExternalProviderThread",
   serverConsumeProviderRateLimitResetCredit: "server.consumeProviderRateLimitResetCredit",
   serverSetProviderDataSharing: "server.setProviderDataSharing",
+  serverFleetUpdate: "server.fleetUpdate",
   serverUpdateProvider: "server.updateProvider",
   serverResolveProviderUpdateBlockers: "server.resolveProviderUpdateBlockers",
   serverUpsertKeybinding: "server.upsertKeybinding",
@@ -1143,6 +1145,12 @@ export const WsServerSetProviderDataSharingRpc = Rpc.make(WS_METHODS.serverSetPr
   payload: ServerProviderDataSharingSetInput,
   success: ServerProviderDataSharingSetResult,
   error: ServerProviderDataSharingError,
+});
+
+export const WsServerFleetUpdateRpc = Rpc.make(WS_METHODS.serverFleetUpdate, {
+  payload: FleetUpdateRequest,
+  success: Schema.NullOr(FleetUpdateStatus),
+  error: FleetUpdateError,
 });
 
 export const WsServerUpdateProviderRpc = Rpc.make(WS_METHODS.serverUpdateProvider, {
@@ -3434,6 +3442,7 @@ export const WsCoreRpcGroup = RpcGroup.make(
   WsServerImportExternalProviderThreadRpc,
   WsServerConsumeProviderRateLimitResetCreditRpc,
   WsServerSetProviderDataSharingRpc,
+  WsServerFleetUpdateRpc,
   WsServerUpdateProviderRpc,
   WsServerResolveProviderUpdateBlockersRpc,
   WsServerUpsertKeybindingRpc,

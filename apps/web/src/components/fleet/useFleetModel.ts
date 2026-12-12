@@ -22,7 +22,11 @@ import {
   useSavedEnvironmentRegistryStore,
   useSavedEnvironmentRuntimeStore,
 } from "../../environments/runtime";
-import { useAuthAccess, usePrimarySessionAccess } from "../../hooks/useAuthAccess";
+import {
+  type AuthAccessState,
+  useAuthAccess,
+  usePrimarySessionAccess,
+} from "../../hooks/useAuthAccess";
 import { useIsMobile } from "../../hooks/useMediaQuery";
 import { useThreadSeenSources } from "../../lib/threadInboxSync";
 import { getWsConnectionUiState, useWsConnectionStatus } from "../../rpc/wsConnectionState";
@@ -175,7 +179,7 @@ export interface FleetData {
   /** Whether this window may manage this computer's devices. */
   readonly isOwner: boolean;
   /** Phones, tablets, browsers and linked computers with access to this computer (owner only). */
-  readonly deviceCount: number;
+  readonly clientSessions: AuthAccessState["clientSessions"];
   /**
    * Threads `asker`'s agents started on `worker` that are still running,
    * among the threads this app can see.
@@ -498,11 +502,6 @@ export function useFleetModel(): FleetData {
     [threads],
   );
 
-  const deviceCount = useMemo(
-    () => clientSessions.filter((session) => !session.current).length,
-    [clientSessions],
-  );
-
   return useMemo(
     () => ({
       model,
@@ -512,11 +511,11 @@ export function useFleetModel(): FleetData {
       links,
       summaryByThreadKey,
       isOwner,
-      deviceCount,
+      clientSessions,
       runningStartedBy,
     }),
     [
-      deviceCount,
+      clientSessions,
       directory,
       edges,
       isOwner,
