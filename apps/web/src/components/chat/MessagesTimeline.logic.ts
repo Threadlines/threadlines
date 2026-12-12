@@ -52,6 +52,7 @@ import {
   sideAnswerLiveWork,
   sideExchangeBreaks,
   type SideAnswerView,
+  type SideExchangePlan,
 } from "./sideAnswers";
 import { NO_LIVE_AGENT_TRACKER_KEYS, type LiveAgentTrackerKeys } from "./agentsPanel.logic";
 import type { LiveCommandOutput } from "./backgroundRunOutput";
@@ -213,6 +214,7 @@ export type MessagesTimelineRow = TimelineRowPlacement &
         revertTurnCount?: number | undefined;
         /** A side answer to an independent review: the request, for its tag. */
         sideReview?: ChatMessage | undefined;
+        sideDelivery?: ChatMessage | undefined;
         /** A side answer posted below the work that went on after its
          *  question: the question, to link back to. */
         sideReplyTo?: ChatMessage | undefined;
@@ -305,6 +307,16 @@ export type MessagesTimelineRow = TimelineRowPlacement &
          *  (takeLiveAgentTrackers); empty when none do. */
         trackerTurnIds: TurnId[];
         trackerAgentSpawnIds: string[];
+      }
+    | {
+        kind: "review-group";
+        id: string;
+        createdAt: string;
+        members: ReadonlyArray<{
+          readonly view: SideAnswerView;
+          readonly expanded: boolean;
+          readonly liveStep: string | null;
+        }>;
       }
     | {
         /** A side answer's state line: answering (with Stop), or how it ended
@@ -800,7 +812,12 @@ export function deriveMessagesTimelineRows(input: {
     // The working row is the turn's one fixed anchor: it renders for the whole
     // turn, whatever the tail is, so the live node, the timer, and the agent
     // tracker never teleport between homes. Its word is the step running now.
-    const { narrates, ...anchor } = resolveLiveAnchor(nextRows, visibleTimelineEntries, input);
+    const { narrates, ...anchor } = resolveLiveAnchor(
+      nextRows,
+      visibleTimelineEntries,
+      input,
+      sidePlans,
+    );
     narratedSideTurnId = narrates;
     rows.push({
       ...UNPLACED,
@@ -1243,6 +1260,11 @@ function placeAgentLines(
       }
       if (row.message.role === "user") {
         asker.set(row.message.sideTurnId, row.message.fromAgent?.participantId);
+      }
+    } else if (row.kind === "review-group") {
+      for (const { view } of row.members) {
+        answerer.set(view.sideTurnId, view.participantId);
+        asker.set(view.sideTurnId, view.askedBy?.participantId);
       }
     } else if (row.kind === "side-status") {
       answerer.set(row.sideTurnId, row.participantId);
@@ -1842,8 +1864,13 @@ function resolveLiveAnchor(
   visibleTimelineEntries: ReadonlyArray<TimelineEntry>,
   input: Pick<
     Parameters<typeof deriveMessagesTimelineRows>[0],
-    "activeStatusLabel" | "roomAgentNames" | "sideAnswers" | "openAgentRequestByMessageId"
+    | "activeStatusLabel"
+    | "roomAgentNames"
+    | "sideAnswers"
+    | "openAgentRequestByMessageId"
+    | "workingParticipantId"
   >,
+  sidePlans: ReadonlyArray<SideExchangePlan>,
 ): {
   readonly label: string;
   readonly thought: string | null;
@@ -1871,6 +1898,29 @@ function resolveLiveAnchor(
     running.length === 1
       ? sideAnswerAwaitedBy(running[0]!.entry, input.sideAnswers, input.openAgentRequestByMessageId)
       : null;
+  // Each reviewer already names its step in the group. The tail belongs
+  // to the main agent, including while it waits for the whole batch.
+  const grouped = sidePlans.some(
+    (plan) =>
+      plan.reviewGroup &&
+      (waitedOn
+        ? plan.view === waitedOn
+        : plan.view.state === "answering" || plan.view.state === "stopping"),
+  );
+  if (grouped && (waitedOn || running.length === 0)) {
+    const agent = roomAgentNames?.get(roomAgentKey(input.workingParticipantId ?? null));
+    return {
+      label: waitedOn
+        ? agent
+          ? `${agent} is waiting for reviews`
+          : "Waiting for reviews"
+        : agent
+          ? `${agent} is working`
+          : label,
+      thought,
+      narrates: null,
+    };
+  }
   const narrated = waitedOn ? narrateSideAnswer(waitedOn, roomAgentNames) : null;
   if (waitedOn && narrated) {
     return { ...narrated, narrates: waitedOn.sideTurnId };
@@ -1885,9 +1935,8 @@ function resolveLiveAnchor(
 /**
  * The side answer a running `room_ask` or `room_review` call waits on: one
  * an agent asked for, of the call's kind, still being written, whose call
- * has not stopped waiting for it. One side answer runs at a time, so there
- * is at most one; one a call stopped waiting for can still be running when
- * the agent makes its next call, which is not waiting on it.
+ * has not stopped waiting for it. For a batch the first active member
+ * identifies the group. Detached calls deliver a message instead.
  */
 function sideAnswerAwaitedBy(
   call: WorkLogEntry,
@@ -2420,6 +2469,24 @@ function isRowUnchanged(a: MessagesTimelineRow, b: MessagesTimelineRow): boolean
     case "note-suggestion":
       return a.suggestion === (b as typeof a).suggestion;
 
+    case "review-group": {
+      const other = b as typeof a;
+      return (
+        a.members.length === other.members.length &&
+        a.members.every((member, index) => {
+          const next = other.members[index]!;
+          return (
+            member.expanded === next.expanded &&
+            member.liveStep === next.liveStep &&
+            member.view.question === next.view.question &&
+            member.view.answer?.id === next.view.answer?.id &&
+            member.view.state === next.view.state &&
+            member.view.error === next.view.error &&
+            (!member.expanded || sameWorkLogEntries(member.view.steps, next.view.steps))
+          );
+        })
+      );
+    }
     case "side-status": {
       const bs = b as typeof a;
       return (
@@ -2462,6 +2529,7 @@ function isRowUnchanged(a: MessagesTimelineRow, b: MessagesTimelineRow): boolean
         a.assistantTurnDiffSummary === bm.assistantTurnDiffSummary &&
         a.revertTurnCount === bm.revertTurnCount &&
         a.sideReview === bm.sideReview &&
+        a.sideDelivery === bm.sideDelivery &&
         a.sideReplyTo === bm.sideReplyTo
       );
     }
@@ -2841,6 +2909,8 @@ function estimateRowContentHeight(
     case "command-request":
       // Header, reason, the command's lines, the folder line and the buttons.
       return 150 + 20 * Math.min(row.request.command.split("\n").length, 12);
+    case "review-group":
+      return 40 + row.members.length * (contentWidth < 512 ? 48 : 32);
     case "side-status":
       return 30;
   }

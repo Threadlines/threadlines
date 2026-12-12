@@ -1,4 +1,6 @@
 import {
+  CommandId,
+  RoomAgentRequestId,
   EventId,
   MessageId,
   type OrchestrationAgentRequest,
@@ -11,6 +13,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import type { WorkLogEntry } from "../../session-logic";
 import type { ChatMessage } from "../../types";
+import { findableRowBlocks } from "./chatFind/chatFindRows";
 import { deriveMessagesTimelineRows, type MessagesTimelineRow } from "./MessagesTimeline.logic";
 import { deriveSideAnswers, sideExchangeRows, type SideAnswerView } from "./sideAnswers";
 
@@ -272,6 +275,138 @@ describe("side exchanges in the timeline", () => {
     });
   });
 
+  const batchReview = (
+    id: SideTurnId,
+    overrides: Partial<SideAnswerView> = {},
+    batch = "round-1",
+  ): SideAnswerView => {
+    const askedBy = { participantId: null };
+    const participantId = id === sideTurnId ? astra : ThreadParticipantId.make("other");
+    return exchange({
+      sideTurnId: id,
+      participantId,
+      kind: "review",
+      askedBy,
+      question: {
+        ...question(id, at(5)),
+        participantId,
+        fromAgent: askedBy,
+        requestKind: "review",
+        requestId: RoomAgentRequestId.make("request-" + id),
+        reviewInput: {
+          batchId: CommandId.make(batch),
+          basis: { kind: "uncommitted", files: 1, truncated: false, capturedAt: at(5) },
+          diff: "+test",
+        },
+      },
+      ...overrides,
+    });
+  };
+
+  it("keeps separate batches apart and posts watched replies once at completion", () => {
+    const second = SideTurnId.make("side-2");
+    const views = [
+      batchReview(sideTurnId, {
+        state: "answered",
+        answer: { ...answer(sideTurnId, at(6)), completedAt: at(16) },
+      }),
+      batchReview(second, {
+        state: "answered",
+        answer: {
+          ...answer(second, at(8)),
+          participantId: ThreadParticipantId.make("other"),
+          completedAt: at(9),
+        },
+      }),
+      batchReview(SideTurnId.make("third"), { state: "failed", error: "Disconnected" }, "round-2"),
+      batchReview(SideTurnId.make("fourth"), { state: "stopped" }, "round-2"),
+    ];
+    const rows = derive([userEntry, step("test", 11)], views, { expanded: true });
+    expect(layout(rows)).toEqual([
+      "user-entry",
+      "review-group:round-1",
+      "review-group:round-2",
+      "side-answer:side-2",
+      "test",
+      "side-answer:side-1",
+      "working-indicator-row",
+    ]);
+    expect(
+      findableRowBlocks(rows[1]!, {
+        cwd: undefined,
+        skills: [],
+        visualizations: true,
+        sideAnswerRequests: new Set(),
+      }),
+    ).toEqual([views[0]!.question.text]);
+    expect(rows[2]).toMatchObject({
+      members: [
+        { view: { state: "failed", error: "Disconnected" } },
+        { view: { state: "stopped" } },
+      ],
+    });
+    expect(rows[3]).toMatchObject({
+      sideReview: views[1]!.question,
+      agentLine: { agent: "other", heads: true },
+    });
+    expect(rows[5]).toMatchObject({
+      sideReview: views[0]!.question,
+      agentLine: { agent: astra, heads: true },
+    });
+    expect(layout(derive([userEntry, step("test", 11)], views))).toEqual(layout(rows));
+  });
+
+  it("opens a live review for find and keeps stopped partial text visible", () => {
+    const live = batchReview(sideTurnId, {
+      answer: { ...answer(sideTurnId, at(6)), streaming: true },
+    });
+    const other = batchReview(SideTurnId.make("other"));
+    expect(layout(derive([userEntry], [live, other]))).not.toContain(live.answer!.id);
+    expect(layout(derive([userEntry], [live, other], { expanded: true }))).toContain(
+      live.answer!.id,
+    );
+    const stopped = derive([userEntry], [{ ...live, state: "stopped" }, other]);
+    expect(layout(stopped)).toEqual([
+      "user-entry",
+      "review-group:round-1",
+      "side-answer:side-1",
+      "side-status:side-1 stopped",
+      "working-indicator-row",
+    ]);
+  });
+
+  it("moves only recorded replies into the review and keeps cancellation visible", () => {
+    const first = batchReview(sideTurnId, { state: "answered", answer: answer(sideTurnId, at(7)) });
+    const views = [first, batchReview(SideTurnId.make("other"))];
+    const receipt = {
+      ...userEntry,
+      id: "receipt",
+      createdAt: at(8),
+      message: {
+        ...userEntry.message,
+        id: MessageId.make("receipt"),
+        createdAt: at(8),
+        fromAgent: { participantId: astra },
+        requestId: first.question.requestId,
+        requestKind: "reply" as const,
+      },
+    };
+    const sent = derive([userEntry, receipt], views);
+    expect(layout(sent)).not.toContain("receipt");
+    expect(sent.find((row) => row.id === first.answer!.id)).toMatchObject({
+      sideDelivery: receipt.message,
+    });
+    const cancelled = derive(
+      [userEntry, { ...receipt, message: { ...receipt.message, requestOutcome: "cancelled" } }],
+      views,
+    );
+    expect(layout(cancelled)).toContain("receipt");
+    expect(cancelled.find((row) => row.id === first.answer!.id)).not.toHaveProperty("sideDelivery");
+    expect(
+      derive([userEntry], views).find((row) => row.id === first.answer!.id),
+    ).not.toHaveProperty("sideDelivery");
+  });
+
   it("names the step a side answer is on, on the working row or its own line", () => {
     const roomAgentNames = new Map([
       ["primary", "Opus 5.5"],
@@ -328,6 +463,9 @@ describe("side exchanges in the timeline", () => {
       };
     };
 
+    const batch = [batchReview(sideTurnId), batchReview(SideTurnId.make("other"))];
+    expect(live([userEntry, call("review")], batch).label).toBe("Opus 5.5 is waiting for reviews");
+    expect(live([userEntry], batch).label).toBe("Opus 5.5 is working");
     // The review call has nothing to say while Astra works: Astra's step does,
     // on the working row, so Astra's own line keeps its plain words.
     expect(live([userEntry, call("review")], [review({ steps: [reading] })])).toEqual({

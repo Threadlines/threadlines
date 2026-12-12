@@ -1,6 +1,9 @@
 import "../../index.css";
+import type { ChatMessage } from "../../types";
 
 import {
+  CommandId,
+  RoomAgentRequestId,
   ChildRequestId,
   OutsideAgentConnectionId,
   EnvironmentId,
@@ -29,6 +32,7 @@ import { deriveTimelineEntries } from "../../session-logic";
 import { resetTestPage } from "../../lib/testPage.browser-harness";
 
 const scrollToEndSpy = vi.fn();
+const scrollToRowSpy = vi.fn();
 const getStateSpy = vi.fn(() => ({ isAtEnd: true }));
 
 // Viewport 100 / content 200 at offset 0 — a full viewport away from the end.
@@ -77,6 +81,9 @@ vi.mock("@legendapp/list/react", async () => {
       () =>
         ({
           scrollToEnd: scrollToEndSpy,
+          scrollToIndex: async ({ index }: { index: number }) => {
+            scrollToRowSpy(props.data[index]?.id);
+          },
           getState: getStateSpy,
         }) as unknown as LegendListRef,
     );
@@ -392,6 +399,7 @@ describe("MessagesTimeline", () => {
 
   afterEach(async () => {
     scrollToEndSpy.mockReset();
+    scrollToRowSpy.mockClear();
     getStateSpy.mockClear();
     timelineScrollMetrics = AWAY_FROM_END_SCROLL_METRICS;
     useUiStateStore.setState({ threadChangedFilesExpandedById: {} });
@@ -711,6 +719,227 @@ describe("MessagesTimeline", () => {
         />,
       );
       expect(document.querySelector("[data-turn-working-stall='true']")).toBeNull();
+    } finally {
+      await screen.unmount();
+    }
+  });
+
+  it("groups parallel reviews and keeps each result in chat when the group folds", async () => {
+    await waitForProductionStyles();
+    const now = Date.now();
+    const at = (s: number) => new Date(now + s * 1000).toISOString();
+    const roomAgents = new Map(
+      ["Opus 5.5", "GPT-6.3-Astra", "Gemini 4 Neon", "Fable 5.2"].map((name, i) => [
+        i ? "agent" + i : "primary",
+        {
+          name,
+          modelName: name,
+          role: null,
+          left: false,
+          guest: false,
+          reasoning: "High",
+          entry: undefined,
+        },
+      ]),
+    );
+    const request = "Check the retry logic for lock leaks and missing tests.";
+    const review = (i: number, done: boolean): SideAnswerView => {
+      const participantId = ThreadParticipantId.make("agent" + i);
+      const sideTurnId = SideTurnId.make("side" + i);
+      const fromAgent = { participantId: null };
+      return {
+        sideTurnId,
+        participantId,
+        kind: "review",
+        askedBy: fromAgent,
+        question: {
+          id: MessageId.make("q" + i),
+          role: "user",
+          createdAt: at(-38),
+          streaming: false,
+          text: request,
+          sideTurnId,
+          participantId,
+          requestId: RoomAgentRequestId.make("r" + i),
+          fromAgent,
+          requestKind: "review",
+          reviewInput: {
+            batchId: CommandId.make("batch"),
+            basis: { kind: "uncommitted", files: 2, capturedAt: at(-38), truncated: false },
+            diff: "+try {",
+          },
+          ...(done ? { requestOutcome: "answered" as const } : {}),
+        },
+        answer: done
+          ? {
+              id: MessageId.make("a" + i),
+              role: "assistant",
+              createdAt: at(-18 + i * 4),
+              streaming: false,
+              text: [
+                "",
+                "The lock stays held if the write throws. Move release() into a finally block.",
+                "The retry limit looks right. I found no other issues.",
+                "The test only covers timeouts. Add a case where the write throws.",
+              ][i]!,
+              participantId,
+              sideTurnId,
+            }
+          : null,
+        steps: [
+          {
+            id: "read" + i,
+            createdAt: at(-35),
+            label: "Read file",
+            tone: "tool",
+            itemType: "dynamic_tool_call",
+            toolTitle: "Read file",
+            detail: "src/" + ["", "lock.ts", "retry.ts", "lock.test.ts"][i],
+            executionState: done ? "completed" : "running",
+          },
+        ],
+        state: done ? "answered" : "answering",
+        error: null,
+      };
+    };
+    const stop = vi.fn();
+    const timeline = (
+      count: number,
+      options: { searchFor?: string; queued?: boolean; interrupted?: boolean } = {},
+    ) => {
+      const { searchFor } = options;
+      const sideAnswers = [1, 2, 3].map((i): SideAnswerView => {
+        const view = review(i, i <= count);
+        if (!options.interrupted || i <= count) return view;
+        return {
+          ...view,
+          state: "stopped",
+          question: {
+            ...view.question,
+            requestOutcome: i === 2 ? "timeout" : "cancelled",
+            requestError: i === 2 ? "No answer within 2 minutes." : "The reviewer left the room.",
+          },
+        };
+      });
+      const say = (
+        id: string,
+        s: number,
+        text: string,
+        user = false,
+        more: Partial<ChatMessage> = {},
+      ) => ({
+        id,
+        kind: "message" as const,
+        createdAt: at(s),
+        message: {
+          id: MessageId.make(id),
+          role: user ? ("user" as const) : ("assistant" as const),
+          createdAt: at(s),
+          streaming: false,
+          text,
+          ...more,
+        },
+      });
+      const entries = [
+        say("u", -66, "Get three independent reviews of the retry fix.", true),
+        say("m", -54, "I asked Astra, Neon and Fable to check the same diff."),
+        say("t", -27, "I'm running the retry tests while they review."),
+        ...sideAnswers.flatMap((a, i) =>
+          a.answer
+            ? [
+                say("rep" + i, -17 + (i + 1) * 4, a.answer.text, true, {
+                  fromAgent: { participantId: a.participantId },
+                  requestId: a.question.requestId,
+                  requestKind: "reply",
+                }),
+              ]
+            : [],
+        ),
+        ...(count === 3
+          ? [say("f", -3, "I'll move the release into finally and add a test for failed writes.")]
+          : []),
+      ];
+      return (
+        <div className="w-[320px]">
+          <MessagesTimeline
+            {...buildProps()}
+            roomAgents={roomAgents}
+            sideAnswers={sideAnswers}
+            queuedFollowUpIds={new Set(options.queued ? ["rep0"] : [])}
+            searchTarget={
+              searchFor
+                ? {
+                    messageId: MessageId.make(searchFor),
+                    query: "retry logic",
+                    requestKey: "match",
+                  }
+                : null
+            }
+            isWorking={count < 3}
+            activeTurnStartedAt={count === 3 ? null : at(-65)}
+            timelineEntries={entries}
+            onStopSideAnswer={stop}
+          />
+        </div>
+      );
+    };
+    const screen = await renderTimeline(timeline(0));
+    try {
+      const group = page.getByRole("button", { name: /Independent reviews/u });
+      await expect.element(group).toHaveTextContent("Independent reviews · 0/3");
+      const container = document.querySelector<HTMLElement>("[data-review-group]")!;
+      expect(container.scrollWidth).toBeLessThanOrEqual(container.clientWidth);
+      await page.getByRole("button", { name: "Stop review by Gemini 4 Neon" }).click();
+      expect(stop).toHaveBeenCalledExactlyOnceWith(SideTurnId.make("side2"));
+      await page.getByRole("button", { name: "Request", exact: true }).click();
+      await expect.element(page.getByText(request)).toBeVisible();
+      await userEvent.keyboard("{Escape}");
+      await page.getByRole("button", { name: /GPT-6.3-Astra.*Reading/u }).click();
+      await expect
+        .element(page.getByRole("button", { name: /GPT-6.3-Astra.*Reading/u }))
+        .toHaveAttribute("aria-expanded", "true");
+      await group.click();
+      expect(document.querySelectorAll("[data-review-state]")).toHaveLength(0);
+      await screen.rerender(timeline(1, { queued: true }));
+      await expect.element(page.getByText(/Queued for Opus 5.5/u)).toBeVisible();
+      expect(page.getByText(/Sent to Opus 5.5/u).elements()).toHaveLength(0);
+      await screen.rerender(timeline(1));
+      await expect.element(page.getByText(/Sent to Opus 5.5/u)).toBeVisible();
+      await expect.element(group).toHaveTextContent("Independent reviews · 1/3");
+      await expect.element(page.getByText(/The lock stays held/u)).toBeVisible();
+      await group.click();
+      await expect
+        .element(page.getByRole("button", { name: "View review by GPT-6.3-Astra" }))
+        .toBeVisible();
+      await screen.rerender(timeline(3));
+      await expect.element(group).toHaveTextContent("Independent reviews · 3/3");
+      expect(document.querySelectorAll('[data-review-state="answered"]')).toHaveLength(3);
+      expect(
+        document.querySelectorAll('[data-room-agent-message="side-answer-reply"]'),
+      ).toHaveLength(0);
+      expect(page.getByText(/Sent to Opus 5.5/u).elements()).toHaveLength(3);
+      await page.getByRole("button", { name: "View review by Gemini 4 Neon" }).click();
+      await vi.waitFor(() => expect(scrollToRowSpy).toHaveBeenLastCalledWith("a2"));
+      await page
+        .getByText(/Sent to Opus 5.5/u)
+        .nth(1)
+        .click();
+      await vi.waitFor(() => expect(scrollToRowSpy).toHaveBeenLastCalledWith("review-group:batch"));
+      await group.click();
+      await expect.element(page.getByText(/The retry limit looks right/u)).toBeVisible();
+      await expect.element(page.getByText(/The test only covers timeouts/u)).toBeVisible();
+      // Search can name any of the original requests, even with the group closed.
+      await screen.rerender(timeline(3, { searchFor: "q2" }));
+      await expect.element(page.getByText(request)).toBeVisible();
+      await page.getByRole("button", { name: "Hide request" }).click();
+      await expect.element(page.getByText(request)).not.toBeInTheDocument();
+      await screen.rerender(timeline(1, { interrupted: true }));
+      await expect
+        .element(group)
+        .toHaveTextContent("Independent reviews · 3/3 · 1 timed out · 1 cancelled");
+      await group.click();
+      await expect.element(page.getByText("No answer within 2 minutes.")).toBeVisible();
+      await expect.element(page.getByText("The reviewer left the room.")).toBeVisible();
     } finally {
       await screen.unmount();
     }

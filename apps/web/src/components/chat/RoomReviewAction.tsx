@@ -94,7 +94,9 @@ function ReviewDialog({
   const batches = [
     ...new Set(
       thread?.messages.flatMap((entry) =>
-        entry.role === "user" && entry.reviewInput?.batchId ? [entry.reviewInput.batchId] : [],
+        entry.role === "user" && !entry.fromAgent && entry.reviewInput?.batchId
+          ? [entry.reviewInput.batchId]
+          : [],
       ),
     ),
   ].toReversed();

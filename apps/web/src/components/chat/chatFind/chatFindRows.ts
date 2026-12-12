@@ -179,6 +179,7 @@ export function findableRowBlocks(
   if (row.kind === "message") {
     return messageBlocks(row, context, contextKey);
   }
+  if (row.kind === "review-group") return [row.members[0]!.view.question.text];
   if (row.kind === "proposed-plan") {
     const { planMarkdown } = row.proposedPlan;
     return cached(row.proposedPlan, `plan|${contextKey}`, () => [
@@ -202,5 +203,5 @@ export function findableRowBlocks(
 
 /** Whether a row is one find could still have to parse (not yet cached). */
 export function isFindableRowKind(row: MessagesTimelineRow): boolean {
-  return row.kind === "message" || row.kind === "proposed-plan";
+  return row.kind === "message" || row.kind === "proposed-plan" || row.kind === "review-group";
 }

@@ -153,6 +153,8 @@ export function sideAnswerLiveWork(
 export interface SideExchangePlan {
   readonly view: SideAnswerView;
   readonly askedAtMs: number;
+  /** Only batches with multiple requests share a progress row. */
+  readonly reviewGroup?: string;
   /** The user's side question, once answered: its answer is posted at the
    *  time it was done, below whatever went on meanwhile. Null: the exchange
    *  is one block where it was asked. */
@@ -178,6 +180,11 @@ export function planSideExchanges(input: {
   readonly views: ReadonlyArray<SideAnswerView>;
   readonly expanded: ReadonlySet<SideTurnId>;
 }): SideExchangePlan[] {
+  const counts = new Map<string, number>();
+  for (const view of input.views) {
+    const id = view.question.reviewInput?.batchId;
+    if (view.kind === "review" && id) counts.set(id, (counts.get(id) ?? 0) + 1);
+  }
   return input.views.map((view) => {
     const askedAtMs = timeOf(view.question.createdAt);
     // Reviews can finish while the caller works. Keep each review folded
@@ -185,14 +192,17 @@ export function planSideExchanges(input: {
     if (view.askedBy !== null && view.kind !== "review") {
       return { view, askedAtMs, publishedAtMs: null, compact: false, expanded: false };
     }
+    const batch = view.question.reviewInput?.batchId;
+    const grouped = view.kind === "review" && batch && (counts.get(batch) ?? 0) > 1;
     const expanded = input.expanded.has(view.sideTurnId);
     const answering = view.state === "answering" || view.state === "stopping";
     return {
       view,
       askedAtMs,
-      // Watched under its question, the answer stays there.
+      ...(grouped ? { reviewGroup: batch } : {}),
+      // A batch always posts each reply at completion, even if opened live.
       publishedAtMs:
-        answering || expanded || view.answer === null
+        answering || (expanded && !grouped) || view.answer === null
           ? null
           : timeOf(view.answer.completedAt ?? view.answer.createdAt),
       compact: true,
@@ -250,6 +260,7 @@ const messageRow = (
     readonly padTop: boolean;
     readonly inProgress?: boolean;
     readonly review?: ChatMessage | undefined;
+    readonly delivery?: ChatMessage | undefined;
     readonly replyTo?: ChatMessage | undefined;
   },
 ): MessagesTimelineRow => ({
@@ -263,6 +274,7 @@ const messageRow = (
   assistantCopyStreaming: message.role === "assistant" && message.streaming,
   assistantTurnInProgress: options.inProgress === true,
   ...(options.review !== undefined ? { sideReview: options.review } : {}),
+  ...(options.delivery ? { sideDelivery: options.delivery } : {}),
   ...(options.replyTo !== undefined ? { sideReplyTo: options.replyTo } : {}),
   padTop: options.padTop,
 });
@@ -292,6 +304,7 @@ const NO_SIDE_EXCHANGE_WORDING: SideExchangeWording = {
 export function sideExchangeRows(
   plan: SideExchangePlan,
   wording: SideExchangeWording = NO_SIDE_EXCHANGE_WORDING,
+  delivery?: ChatMessage,
 ): {
   readonly asked: MessagesTimelineRow[];
   readonly published: MessagesTimelineRow[];
@@ -325,7 +338,7 @@ export function sideExchangeRows(
   const answer = (padTop: boolean, replyTo?: ChatMessage): MessagesTimelineRow[] =>
     view.answer === null
       ? []
-      : [messageRow(view.answer, { padTop, inProgress: answering, review, replyTo })];
+      : [messageRow(view.answer, { padTop, inProgress: answering, review, replyTo, delivery })];
   const status = (
     id: string,
     state: Extract<MessagesTimelineRow, { kind: "side-status" }>["state"],
@@ -352,6 +365,22 @@ export function sideExchangeRows(
   const lineId = `side-status:${view.sideTurnId}`;
   const question = messageRow(view.question, { padTop: true });
   const liveState = view.state === "stopping" ? "stopping" : "answering";
+
+  if (plan.reviewGroup) {
+    // The group owns the request and the outcome. Keep real message rows for
+    // streaming replies so find in chat can open and navigate to them.
+    return {
+      asked: answering && expanded ? answer(false) : [],
+      published:
+        !answering && view.answer
+          ? [
+              ...steps(false, true),
+              ...answer(view.steps.length === 0),
+              ...(view.state === "answered" ? [] : [status(lineId, view.state)]),
+            ]
+          : [],
+    };
+  }
 
   // A blocking ask stays together.
   if (!plan.compact) {
@@ -420,13 +449,44 @@ export function sideExchangeRows(
  * two things the agent put on the page.
  */
 export function placeSideExchanges(
-  rows: ReadonlyArray<MessagesTimelineRow>,
+  originalRows: ReadonlyArray<MessagesTimelineRow>,
   plans: ReadonlyArray<SideExchangePlan>,
   wording: SideExchangeWording = NO_SIDE_EXCHANGE_WORDING,
 ): MessagesTimelineRow[] {
   if (plans.length === 0) {
-    return [...rows];
+    return [...originalRows];
   }
+  const groups = new Map<string, SideExchangePlan[]>();
+  const byRequest = new Map<string, SideExchangePlan>();
+  for (const plan of plans) {
+    if (!plan.reviewGroup) continue;
+    const members = groups.get(plan.reviewGroup) ?? [];
+    members.push(plan);
+    groups.set(plan.reviewGroup, members);
+    const requestId = plan.view.question.requestId;
+    if (requestId) byRequest.set(requestId, plan);
+  }
+  // Only an actual reply message goes into the header. The queue tells
+  // the header whether it has gone out. Keep failures and cancellations.
+  const deliveries = new Map<SideTurnId, ChatMessage>();
+  const rows =
+    byRequest.size === 0
+      ? originalRows
+      : originalRows.filter((row) => {
+          if (row.kind !== "message") return true;
+          const reply = row.message;
+          if (
+            reply.requestKind !== "reply" ||
+            !reply.requestId ||
+            reply.notSent ||
+            reply.requestOutcome === "cancelled"
+          )
+            return true;
+          const plan = byRequest.get(reply.requestId);
+          if (!plan?.view.answer || plan.view.state !== "answered") return true;
+          deliveries.set(plan.view.sideTurnId, reply);
+          return false;
+        });
   const workingIndex = rows.findIndex((row) => row.kind === "working");
   // Rows by time, each with the furthest position of any row at or before it.
   const byTime = rows
@@ -450,9 +510,27 @@ export function placeSideExchanges(
     return workingIndex !== -1 ? Math.min(after, workingIndex) : after;
   };
   const inserts: Array<{ index: number; time: number; rows: MessagesTimelineRow[] }> = [];
+  for (const [batch, members] of groups) {
+    const first = members[0]!;
+    const group: MessagesTimelineRow = {
+      kind: "review-group",
+      id: `review-group:${batch}`,
+      createdAt: first.view.question.createdAt,
+      padTop: false,
+      members: members.map(({ view, expanded }) => ({
+        view,
+        expanded,
+        liveStep: sideAnswerLiveWork(view, wording.roomAgentNames).step,
+      })),
+    };
+    inserts.push({ index: indexAt(first.askedAtMs), time: first.askedAtMs, rows: [group] });
+  }
   for (const plan of plans) {
-    const parts = sideExchangeRows(plan, wording);
-    inserts.push({ index: indexAt(plan.askedAtMs), time: plan.askedAtMs, rows: parts.asked });
+    const parts = sideExchangeRows(plan, wording, deliveries.get(plan.view.sideTurnId));
+    if (parts.asked.length) {
+      const time = plan.reviewGroup ? groups.get(plan.reviewGroup)![0]!.askedAtMs : plan.askedAtMs;
+      inserts.push({ index: indexAt(time), time, rows: parts.asked });
+    }
     if (plan.publishedAtMs !== null && parts.published.length > 0) {
       inserts.push({
         index: indexAt(plan.publishedAtMs),
@@ -479,6 +557,7 @@ export function placeSideExchanges(
 /** A row that belongs to a side exchange rather than the working agent. */
 export function isSideRow(row: MessagesTimelineRow): boolean {
   return (
+    row.kind === "review-group" ||
     row.kind === "side-status" ||
     (row.kind === "message" && row.message.sideTurnId !== undefined) ||
     (row.kind === "work" && row.sideTurnId !== undefined)

@@ -1126,9 +1126,12 @@ export function makeRoomToolHandlers(deps: RoomToolDeps) {
               detail: `The review's basis could not be captured: ${captured.failure.message}`,
             });
           }
+          // The live requests disappear on settlement. Keep the same id on
+          // the captured input so chat can still group the reviews on reload.
+          const batchId = randomUUID();
           const batch = {
-            batchId: RoomAgentBatchId.make(randomUUID()),
-            reviewInput: captured.success,
+            batchId: RoomAgentBatchId.make(batchId),
+            reviewInput: { ...captured.success, batchId: CommandId.make(batchId) },
           };
           const recordAnalytics = deps.recordAnalytics;
           let remainingSubmissions = arrivals.length;
