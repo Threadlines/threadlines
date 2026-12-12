@@ -144,6 +144,12 @@ async function installElectronBinary(): Promise<void> {
     rmSync(distPath, { recursive: true, force: true });
     mkdirSync(distPath, { recursive: true });
     extractArchive(zipPath);
+    // Importing Electron with a missing executable would start another download.
+    if (!hasExpectedDist()) {
+      throw new Error(
+        `Expected ${packageRelativeBinaryPath} and version ${electronPackage.version} after extracting ${fileName}`,
+      );
+    }
   } finally {
     rmSync(tempDirectory, { recursive: true, force: true });
   }
@@ -160,25 +166,9 @@ function extractArchive(zipPath: string): void {
   log(`Extracting artifact to ${distPath}`);
 
   if (platform === "win32") {
-    execFileSync(
-      "powershell.exe",
-      [
-        "-NoLogo",
-        "-NoProfile",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-Command",
-        "Expand-Archive -LiteralPath $env:THREADLINES_ELECTRON_ZIP -DestinationPath $env:THREADLINES_ELECTRON_DIST -Force",
-      ],
-      {
-        env: {
-          ...process.env,
-          THREADLINES_ELECTRON_DIST: distPath,
-          THREADLINES_ELECTRON_ZIP: zipPath,
-        },
-        stdio: "inherit",
-      },
-    );
+    // Windows ships bsdtar with ZIP support. Git's tar can come first on PATH.
+    const tar = resolve(process.env.SystemRoot ?? "C:\\Windows", "System32", "tar.exe");
+    execFileSync(tar, ["-xf", zipPath, "-C", distPath], { stdio: "inherit" });
     return;
   }
 
