@@ -124,6 +124,10 @@ const registerClient = (server: SignInServer, name = "Claude Code", redirect = C
 
 const BASE64URL = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
+// Flip a data bit in the final character, leaving the two spare bits alone.
+const changedMac = (value: string) =>
+  `${value.slice(0, -1)}${BASE64URL[BASE64URL.indexOf(value.slice(-1)) ^ 4]}`;
+
 /**
  * The same mac spelled differently: a 32-byte mac's last character has two
  * spare bits that decoding ignores.
@@ -887,7 +891,7 @@ describe("outside agents' access tokens", () => {
         );
         assert.isNull(
           yield* server.connections.authenticate({
-            token: `${token.slice(0, -2)}AA`,
+            token: changedMac(token),
             resource: server.resource,
           }),
         );

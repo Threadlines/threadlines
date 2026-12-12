@@ -125,6 +125,9 @@ describe("DatePicker", () => {
       await expect.element(page.getByRole("grid")).toBeVisible();
 
       // A week up from Oct 25 would be Oct 18, so focus stops at min.
+      await expect
+        .element(page.getByRole("button", { name: "Sunday, October 25, 2026" }))
+        .toHaveFocus();
       await userEvent.keyboard("{ArrowUp}");
       await expect
         .element(page.getByRole("button", { name: "Wednesday, October 21, 2026" }))
