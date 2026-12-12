@@ -5,7 +5,7 @@ import {
   type CommandId,
   type OrchestrationSideTurn,
 } from "@threadlines/contracts";
-import { FileSearchIcon, HistoryIcon } from "lucide-react";
+import { HistoryIcon } from "lucide-react";
 import { useState } from "react";
 
 import { readEnvironmentApi } from "~/environmentApi";
@@ -24,7 +24,6 @@ import {
   DialogPanel,
   DialogPopup,
   DialogTitle,
-  DialogTrigger,
 } from "../ui/dialog";
 import { Input } from "../ui/input";
 import { SegmentedControl, SegmentedControlItem } from "../ui/segmented-control";
@@ -55,25 +54,20 @@ interface ReviewProps {
   onStop: (id: SideTurnId) => void;
 }
 
-export function RoomReviewAction(props: ReviewProps) {
-  const [open, setOpen] = useState(false);
+export function RoomReviewAction({
+  onClose,
+  ...props
+}: ReviewProps & {
+  onClose: () => void;
+}) {
   return (
-    <Dialog open={open} onOpenChange={setOpen}>
-      <DialogTrigger
-        render={
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            className="@max-[22rem]/composer-left:w-7 @max-[22rem]/composer-left:px-0"
-            aria-label="Review changes"
-          />
-        }
-      >
-        <FileSearchIcon aria-hidden="true" />
-        <span className="hidden @min-[22rem]/composer-left:inline">Review</span>
-      </DialogTrigger>
-      {open ? <ReviewDialog {...props} close={() => setOpen(false)} /> : null}
+    <Dialog
+      open
+      onOpenChange={(next) => {
+        if (!next) onClose();
+      }}
+    >
+      <ReviewDialog {...props} close={onClose} />
     </Dialog>
   );
 }

@@ -43,6 +43,8 @@ import {
   wsRequests,
   encodeServerConfig,
   DEFAULT_VIEWPORT,
+  PHONE_VIEWPORT,
+  WIDE_FOOTER_VIEWPORT,
   createSnapshotForTargetUser,
   addThreadToSnapshot,
   waitForThreadDetailSubscription,
@@ -361,7 +363,16 @@ describe("ChatView (full app): first sends and worktree setup", () => {
 
   const reviewerId = ThreadParticipantId.make("7a0b1c2d-3e4f-4a5b-8c6d-7e8f9a0b1c2d");
   const reviewRoom = (
-    scenario: "idle" | "saved" | "departed" | "running" | "waiting" | "mixed" | "older" = "idle",
+    scenario:
+      | "idle"
+      | "saved"
+      | "departed"
+      | "running"
+      | "waiting"
+      | "mixed"
+      | "older"
+      | "default" = "idle",
+    viewport = WIDE_FOOTER_VIEWPORT,
   ) => {
     const reviewerLeft = scenario === "departed";
     const withResults = scenario === "saved" || scenario === "running" || reviewerLeft;
@@ -416,11 +427,17 @@ describe("ChatView (full app): first sends and worktree setup", () => {
       ];
     });
     return mountChatView({
-      viewport: DEFAULT_VIEWPORT,
+      viewport,
       configureFixture: (f) => {
         withCodexModels(f);
         if (scenario !== "older") {
           withPrimaryCapabilities(f, { roomReviews: true, roomQueueOnRemoval: true });
+        }
+        if (scenario === "default") {
+          f.serverConfig = {
+            ...f.serverConfig,
+            settings: { ...f.serverConfig.settings, sourceControlReviewModelSelection: sol },
+          };
         }
         if (!mixed) return;
         const codex = f.serverConfig.providers[0]!;
@@ -519,10 +536,60 @@ describe("ChatView (full app): first sends and worktree setup", () => {
     });
   };
 
+  const openSourceActions = async () => {
+    await page.getByRole("button", { name: "Toggle panel", exact: true }).click();
+    const source = await waitForElement(
+      () =>
+        document.querySelector<HTMLButtonElement>(
+          '[data-right-panel-launcher-row="sourceControl"]',
+        ),
+      "Source tab",
+    );
+    source.click();
+    await page.getByRole("button", { name: "Source control actions" }).click();
+  };
+
+  const openReviewMenu = async () => {
+    expect(page.getByRole("button", { name: "Review changes" }).elements()).toHaveLength(0);
+    await openSourceActions();
+    await page.getByRole("menuitem", { name: "Review changes", exact: true }).click();
+    await expect.element(page.getByRole("menuitem", { name: "New review thread…" })).toBeVisible();
+  };
+
+  const openReview = async () => {
+    await openReviewMenu();
+    await page.getByRole("menuitem", { name: "Review with room agents…" }).click();
+  };
+
+  it("keeps the default reviewer shortcut alongside both review options in rooms", async () => {
+    const mounted = await reviewRoom("default");
+    try {
+      await openReviewMenu();
+      await expect
+        .element(page.getByRole("menuitem", { name: "Use default reviewer" }))
+        .toBeVisible();
+      await expect
+        .element(page.getByRole("menuitem", { name: "Review with room agents…" }))
+        .toBeEnabled();
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("opens independent review from Source on a phone", async () => {
+    const mounted = await reviewRoom("idle", PHONE_VIEWPORT);
+    try {
+      await openReview();
+      await expect.element(page.getByRole("dialog", { name: "Review changes" })).toBeVisible();
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
   it("starts an independent review with checkout and diff-only providers together", async () => {
     const mounted = await reviewRoom("mixed");
     try {
-      await page.getByRole("button", { name: "Review changes" }).click();
+      await openReview();
       const dialog = page.getByRole("dialog");
       await vi.waitFor(() =>
         expect(dialog.getByText("Can read checkout", { exact: true }).elements()).toHaveLength(2),
@@ -548,7 +615,7 @@ describe("ChatView (full app): first sends and worktree setup", () => {
     const mounted = await reviewRoom();
     try {
       await page.getByTestId("composer-editor").fill("Keep this draft");
-      await page.getByRole("button", { name: "Review changes" }).click();
+      await openReview();
       await page.getByRole("checkbox", { name: "gpt-5.6-sol" }).click();
       await page.getByRole("checkbox", { name: "gpt-6-astra (Reviewer)" }).click();
       await page.getByText("Compare to HEAD", { exact: true }).click();
@@ -582,7 +649,7 @@ describe("ChatView (full app): first sends and worktree setup", () => {
     async (left) => {
       const mounted = await reviewRoom(left ? "departed" : "saved");
       try {
-        await page.getByRole("button", { name: "Review changes" }).click();
+        await openReview();
         await page.getByRole("button", { name: "Past reviews" }).click();
         const dialog = page.getByRole("dialog", { name: "Compare reviews" });
         await vi.waitFor(() => {
@@ -598,7 +665,7 @@ describe("ChatView (full app): first sends and worktree setup", () => {
   it("can stop one independent review without stopping the thread", async () => {
     const mounted = await reviewRoom("running");
     try {
-      await page.getByRole("button", { name: "Review changes" }).click();
+      await openReview();
       await page.getByRole("button", { name: "Past reviews" }).click();
       await page.getByRole("button", { name: "Stop review by gpt-5.6-sol" }).click();
       await vi.waitFor(() =>
@@ -615,7 +682,7 @@ describe("ChatView (full app): first sends and worktree setup", () => {
   it("disables independent review for the agent waiting on background work", async () => {
     const mounted = await reviewRoom("waiting");
     try {
-      await page.getByRole("button", { name: "Review changes" }).click();
+      await openReview();
       await expect.element(page.getByRole("checkbox", { name: "gpt-5.6-sol" })).toBeDisabled();
       await expect
         .element(page.getByRole("checkbox", { name: "gpt-6-astra (Reviewer)" }))
@@ -643,7 +710,14 @@ describe("ChatView (full app): first sends and worktree setup", () => {
     const mounted = await reviewRoom("older");
     try {
       await waitForElement(() => document.querySelector("[data-chat-follow-up-queue]"), "queue");
-      expect(page.getByRole("button", { name: "Review changes" }).elements()).toHaveLength(0);
+      await openSourceActions();
+      await expect
+        .element(page.getByRole("menuitem", { name: "Review changes with Codex..." }))
+        .toBeVisible();
+      expect(
+        page.getByRole("menuitem", { name: "Review changes", exact: true }).elements(),
+      ).toHaveLength(0);
+      await userEvent.keyboard("{Escape}");
       await pressDeleteOnReviewer();
       await vi.waitFor(() => expect(document.body.textContent).toContain("queued messages first"));
       expect(wsRequests.some((request) => request.type === "thread.participant.remove")).toBe(
@@ -657,7 +731,7 @@ describe("ChatView (full app): first sends and worktree setup", () => {
   it.each(["cancel", "redirect"])(
     "asks before removing a queued recipient and lets the user %s",
     async (choice) => {
-      const mounted = await reviewRoom();
+      const mounted = await reviewRoom("idle", DEFAULT_VIEWPORT);
       try {
         const queue = await waitForElement(
           () => document.querySelector("[data-chat-follow-up-queue]"),
