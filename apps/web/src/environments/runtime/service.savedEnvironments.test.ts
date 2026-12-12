@@ -12,6 +12,8 @@ const mockWaitForSavedEnvironmentRegistryHydration = vi.fn();
 const mockListSavedEnvironmentRecords = vi.fn();
 const mockSavedEnvironmentRegistrySubscribe = vi.fn();
 const mockReadSavedEnvironmentBearerToken = vi.fn();
+const mockWriteSavedEnvironmentBearerToken = vi.fn();
+const mockBootstrapRemoteBearerSession = vi.fn();
 const mockGetSavedEnvironmentRecord = vi.fn();
 
 const mockResolveRemoteWebSocketConnectionUrl = vi.fn();
@@ -20,6 +22,8 @@ const mockRemoveSavedEnvironmentBearerToken = vi.fn();
 interface CapturedTransport {
   readonly url: () => Promise<string>;
   readonly handlers: {
+    readonly getRetryDelayMs: (normalMs: number) => number;
+    readonly onOpen: () => void;
     readonly onError: (message: string) => void;
     readonly onRetryScheduled: (delayMs: number) => void;
     readonly onClose?: (
@@ -52,7 +56,7 @@ vi.mock("../primary", () => ({
 }));
 
 vi.mock("../remote/api", () => ({
-  bootstrapRemoteBearerSession: vi.fn(),
+  bootstrapRemoteBearerSession: mockBootstrapRemoteBearerSession,
   fetchRemoteEnvironmentDescriptor: mockFetchRemoteEnvironmentDescriptor,
   fetchRemoteSessionState: mockFetchRemoteSessionState,
   isRemoteEnvironmentAuthHttpError: mockIsRemoteEnvironmentAuthHttpError,
@@ -91,7 +95,7 @@ vi.mock("./catalog", () => ({
     }),
   },
   waitForSavedEnvironmentRegistryHydration: mockWaitForSavedEnvironmentRegistryHydration,
-  writeSavedEnvironmentBearerToken: vi.fn(),
+  writeSavedEnvironmentBearerToken: mockWriteSavedEnvironmentBearerToken,
 }));
 
 vi.mock("./connection", () => ({
@@ -222,6 +226,7 @@ const configSnapshot = {
 
 function createClient() {
   return {
+    isHeartbeatFresh: () => true,
     dispose: vi.fn(async () => undefined),
     reconnect: vi.fn(async () => undefined),
     server: {
@@ -331,6 +336,7 @@ describe("saved environment startup", () => {
   afterEach(async () => {
     const { resetEnvironmentServiceForTests } = await import("./service");
     await resetEnvironmentServiceForTests();
+    vi.unstubAllGlobals();
     vi.useRealTimers();
   });
 
@@ -483,6 +489,299 @@ describe("saved environment startup", () => {
     await vi.advanceTimersByTimeAsync(60_000);
     expect(mockFetchRemoteEnvironmentDescriptor).toHaveBeenCalledTimes(2);
     stop();
+  });
+
+  it("slows direct checks after 15 minutes and an hour, then pauses until a chat opens", async () => {
+    const { environmentId } = savedRecord;
+    mockFetchRemoteSessionState.mockRejectedValueOnce(UNREACHABLE);
+    mockFetchRemoteEnvironmentDescriptor.mockRejectedValue(UNREACHABLE);
+    const { startEnvironmentConnectionService, wakeSavedEnvironment, readEnvironmentConnection } =
+      await import("./service");
+    const minute = 60_000;
+    const stop = startEnvironmentConnectionService(new QueryClient());
+    const state = () => savedEnvironmentRuntimeById[environmentId];
+
+    // Checks land at 1, 3, 7, 15, 31, 61, ... seconds.
+    await vi.advanceTimersByTimeAsync(15 * minute + 1_000);
+    expect(state()?.nextRetryAtMs).toBe(Date.now() + 5 * minute);
+    await vi.advanceTimersByTimeAsync(45 * minute);
+    expect(state()?.nextRetryAtMs).toBe(Date.now() + 30 * minute);
+    mockFetchRemoteEnvironmentDescriptor.mockClear();
+    await vi.advanceTimersByTimeAsync(23 * 60 * minute);
+    expect(mockFetchRemoteEnvironmentDescriptor).toHaveBeenCalledTimes(45);
+    expect(state()).toMatchObject({
+      connectionState: "disconnected",
+      retriesPaused: true,
+      nextRetryAtMs: null,
+      waitingToReconnect: false,
+      lastError: null,
+    });
+    // A different computer connecting also updates the registry.
+    mockSavedEnvironmentRegistrySubscribe.mock.calls[0]?.[0]();
+    await vi.advanceTimersByTimeAsync(24 * 60 * minute);
+    expect(mockFetchRemoteEnvironmentDescriptor).toHaveBeenCalledTimes(45);
+    expect(mockFetchRemoteSessionState).toHaveBeenCalledTimes(1);
+
+    wakeSavedEnvironment(environmentId);
+    wakeSavedEnvironment(environmentId);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(mockFetchRemoteSessionState).toHaveBeenCalledTimes(2);
+    expect(readEnvironmentConnection(environmentId)).not.toBeNull();
+    expect(state()?.retriesPaused).toBe(false);
+    stop();
+  });
+
+  it("wakes a paused computer on network return and respects Stop trying", async () => {
+    const { environmentId } = savedRecord;
+    const {
+      startEnvironmentConnectionService,
+      disconnectSavedEnvironmentByUser,
+      wakeSavedEnvironment,
+    } = await import("./service");
+    const network = new EventTarget();
+    vi.stubGlobal("window", network);
+    vi.stubGlobal("document", new EventTarget());
+    mockFetchRemoteSessionState.mockRejectedValueOnce(UNREACHABLE);
+    mockFetchRemoteEnvironmentDescriptor.mockRejectedValue(UNREACHABLE);
+    const stop = startEnvironmentConnectionService(new QueryClient());
+    await vi.advanceTimersByTimeAsync(24 * 60 * 60_000);
+    expect(savedEnvironmentRuntimeById[environmentId]?.retriesPaused).toBe(true);
+    network.dispatchEvent(new Event("online"));
+    await vi.advanceTimersByTimeAsync(200);
+    expect(mockFetchRemoteSessionState).toHaveBeenCalledTimes(2);
+    await disconnectSavedEnvironmentByUser(environmentId);
+    network.dispatchEvent(new Event("online"));
+    wakeSavedEnvironment(environmentId);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(mockFetchRemoteSessionState).toHaveBeenCalledTimes(2);
+    stop();
+  });
+
+  it("wakes only the computer on screen after a long sleep without an online event", async () => {
+    const { startEnvironmentConnectionService } = await import("./service");
+    const page = Object.assign(new EventTarget(), { visibilityState: "visible" });
+    vi.stubGlobal("window", new EventTarget());
+    vi.stubGlobal("document", page);
+    mockFetchRemoteSessionState.mockRejectedValue(UNREACHABLE);
+    mockFetchRemoteEnvironmentDescriptor.mockRejectedValue(UNREACHABLE);
+    const stop = startEnvironmentConnectionService(new QueryClient(), {
+      getForegroundEnvironmentId: () => activeEnvironmentId,
+    });
+    await vi.advanceTimersByTimeAsync(200);
+    const resumeAfter = (ms: number) => {
+      page.visibilityState = "hidden";
+      page.dispatchEvent(new Event("visibilitychange"));
+      vi.setSystemTime(Date.now() + ms);
+      page.visibilityState = "visible";
+      page.dispatchEvent(new Event("visibilitychange"));
+    };
+    const day = 24 * 60 * 60_000;
+    resumeAfter(day);
+    expect(savedEnvironmentRuntimeById[savedRecord.environmentId]?.retriesPaused).toBe(true);
+    activeEnvironmentId = savedRecord.environmentId;
+    resumeAfter(10_000);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(mockFetchRemoteSessionState).toHaveBeenCalledTimes(1);
+    resumeAfter(day);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(mockFetchRemoteSessionState).toHaveBeenCalledTimes(2);
+    expect(savedEnvironmentRuntimeById[savedRecord.environmentId]).toMatchObject({
+      retriesPaused: false,
+      waitingToReconnect: true,
+    });
+    stop();
+  });
+
+  it("allows a new pairing to replace a paused connection before requesting a socket URL", async () => {
+    vi.stubGlobal("window", { location: { origin: "https://app.example.test" } });
+    const { environmentId } = savedRecord;
+    savedEnvironmentRuntimeById[environmentId] = { retriesPaused: true };
+    mockBootstrapRemoteBearerSession.mockResolvedValueOnce({ sessionToken: "new", role: "owner" });
+    mockWriteSavedEnvironmentBearerToken.mockResolvedValueOnce(true);
+    const { addSavedEnvironment } = await import("./service");
+    await addSavedEnvironment({
+      label: savedRecord.label,
+      host: savedRecord.httpBaseUrl,
+      pairingCode: "123456",
+    });
+    await expect(transports.at(-1)!.url()).resolves.toBe("ws://remote.example.test");
+    expect(savedEnvironmentRuntimeById[environmentId]?.retriesPaused).toBe(false);
+  });
+
+  it("wakes a retrying SSH socket on network return and a paused one on chat open", async () => {
+    const { environmentId } = savedRecord;
+    const desktopSsh = { alias: "test", hostname: "remote.example.test", port: 22 };
+    const record = { ...savedRecord, desktopSsh };
+    mockGetSavedEnvironmentRecord.mockImplementation((id) =>
+      id === environmentId ? record : null,
+    );
+    mockListSavedEnvironmentRecords.mockReturnValue([record]);
+    const bridge = {
+      ensureSshEnvironment: vi.fn(async () => ({ ...record, target: desktopSsh })),
+      fetchSshSessionState: vi.fn(async () => ({ authenticated: true, role: "owner" })),
+      disconnectSshEnvironment: vi.fn(),
+    };
+    const network = Object.assign(new EventTarget(), { desktopBridge: bridge });
+    vi.stubGlobal("window", network);
+    vi.stubGlobal("document", new EventTarget());
+    const { startEnvironmentConnectionService, wakeSavedEnvironment, readEnvironmentConnection } =
+      await import("./service");
+    const stop = startEnvironmentConnectionService(new QueryClient());
+    await vi.advanceTimersByTimeAsync(200);
+    const connection = readEnvironmentConnection(environmentId)!;
+    const { handlers } = transports.at(-1)!;
+    handlers.onError("Offline");
+    handlers.getRetryDelayMs(1_000);
+    network.dispatchEvent(new Event("online"));
+    await vi.advanceTimersByTimeAsync(200);
+    expect(connection.reconnect).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(24 * 60 * 60_000);
+    expect(savedEnvironmentRuntimeById[environmentId]?.retriesPaused).toBe(true);
+    expect(bridge.disconnectSshEnvironment).not.toHaveBeenCalled();
+    wakeSavedEnvironment(environmentId);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(bridge.fetchSshSessionState).toHaveBeenCalledTimes(2);
+    expect(savedEnvironmentRuntimeById[environmentId]?.retriesPaused).toBe(false);
+    stop();
+  });
+
+  it("slows an existing socket, wakes it on chat open and drops it at the deadline", async () => {
+    const { environmentId } = savedRecord;
+    const { reconnectSavedEnvironment, wakeSavedEnvironment, readEnvironmentConnection } =
+      await import("./service");
+    await reconnectSavedEnvironment(environmentId);
+    const { handlers } = transports.at(-1)!;
+    const connection = readEnvironmentConnection(environmentId)!;
+    const retry = () => {
+      handlers.onError("Can't reach the computer.");
+      const delay = handlers.getRetryDelayMs(1_000);
+      handlers.onRetryScheduled(delay);
+      return delay;
+    };
+    expect(retry()).toBe(1_000);
+    await vi.advanceTimersByTimeAsync(60 * 60_000);
+    expect(retry()).toBe(30 * 60_000);
+    wakeSavedEnvironment(environmentId);
+    expect(connection.reconnect).toHaveBeenCalledOnce();
+    expect(retry()).toBe(30 * 60_000);
+    handlers.onOpen();
+    expect(retry()).toBe(1_000);
+    await vi.advanceTimersByTimeAsync(23 * 60 * 60_000);
+    expect(connection.dispose).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(60 * 60_000);
+    expect(connection.dispose).toHaveBeenCalledOnce();
+    expect(readEnvironmentConnection(environmentId)).toBeNull();
+    expect(savedEnvironmentRuntimeById[environmentId]?.retriesPaused).toBe(true);
+  });
+
+  it("listens once through relay retries and wakes on a host notification after the pause", async () => {
+    const { environmentId } = relayRecord;
+    mockGetSavedEnvironmentRecord.mockReturnValue(relayRecord);
+    mockReadSavedEnvironmentBearerToken.mockResolvedValue(
+      JSON.stringify({
+        v: 2,
+        deviceSecret: "test-secret",
+        deviceKey: { publicKey: "test-public", privateKey: "test-private" },
+      }),
+    );
+    const watches: TestWatch[] = [];
+    class TestWatch extends EventTarget {
+      constructor(
+        readonly url: URL,
+        readonly protocols: string[],
+      ) {
+        super();
+        watches.push(this);
+      }
+      close = vi.fn();
+    }
+    vi.stubGlobal("WebSocket", TestWatch);
+    const { reconnectSavedEnvironment, wakeSavedEnvironment, disconnectSavedEnvironmentByUser } =
+      await import("./service");
+    await reconnectSavedEnvironment(environmentId);
+    const offline = () =>
+      transports
+        .at(-1)!
+        .handlers.onClose?.({ code: 4006, reason: "Offline" }, { intentional: false });
+    offline();
+    await vi.advanceTimersByTimeAsync(30_000);
+    offline();
+    await vi.advanceTimersByTimeAsync(60 * 60_000);
+    offline();
+    expect(savedEnvironmentRuntimeById[environmentId]?.nextRetryAtMs).toBe(
+      Date.now() + 30 * 60_000,
+    );
+    wakeSavedEnvironment(environmentId);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(transports).toHaveLength(4);
+    offline();
+    // The laptop sleeps through its next retry.
+    vi.setSystemTime(Date.now() + 24 * 60 * 60_000);
+    await vi.advanceTimersByTimeAsync(30 * 60_000);
+    expect(transports).toHaveLength(4);
+    expect(savedEnvironmentRuntimeById[environmentId]?.retriesPaused).toBe(true);
+    expect(watches).toHaveLength(1);
+    expect(watches[0]!.url.href).toBe(
+      "wss://relay.example.test/v2/hosts/host-1/devices/device-1/watch-online",
+    );
+    expect(watches[0]!.protocols).toEqual(["threadlines-relay", "threadlines-token.test-secret"]);
+    // Restore a lost listener once even when there are no scheduled retries.
+    watches[0]!.dispatchEvent(new Event("open"));
+    watches[0]!.dispatchEvent(new Event("close"));
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(watches).toHaveLength(2);
+    expect(transports).toHaveLength(4);
+    const restored = watches[1]!;
+    restored.dispatchEvent(new Event("open"));
+    restored.dispatchEvent(new MessageEvent("message", { data: "host.online" }));
+    await vi.advanceTimersByTimeAsync(1);
+    expect(transports).toHaveLength(5);
+    expect(savedEnvironmentRuntimeById[environmentId]?.retriesPaused).toBe(false);
+    // The host's control socket can be alive even when the desktop doesn't
+    // answer the handshake. A real return must still wake it later.
+    offline();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(watches).toHaveLength(2);
+    expect(restored.close).not.toHaveBeenCalled();
+    restored.dispatchEvent(new MessageEvent("message", { data: "host.online" }));
+    await vi.advanceTimersByTimeAsync(1);
+    expect(transports).toHaveLength(6);
+    transports.at(-1)!.handlers.onOpen();
+    expect(restored.close).toHaveBeenCalledOnce();
+    offline();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(watches).toHaveLength(3);
+    // Losing a working watch doesn't create its own reconnect loop.
+    watches[2]!.dispatchEvent(new Event("open"));
+    watches[2]!.dispatchEvent(new Event("close"));
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(watches).toHaveLength(3);
+    offline();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(watches).toHaveLength(4);
+    watches[3]!.dispatchEvent(new MessageEvent("message", { data: "watch.replaced" }));
+    expect(savedEnvironmentRuntimeById[environmentId]).toMatchObject({
+      replacedByAnotherWindow: false,
+      waitingToReconnect: true,
+    });
+    await disconnectSavedEnvironmentByUser(environmentId);
+    expect(watches[3]!.close).toHaveBeenCalledOnce();
+    watches[3]!.dispatchEvent(new MessageEvent("message", { data: "host.online" }));
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(transports).toHaveLength(7);
+  });
+
+  it.each([4001, 4003, 4004, 4005])("does not lift relay hold %i on chat open", async (code) => {
+    const { environmentId } = relayRecord;
+    mockGetSavedEnvironmentRecord.mockReturnValue(relayRecord);
+    const { reconnectSavedEnvironment, wakeSavedEnvironment, wakeRelayEnvironmentIfHostOnline } =
+      await import("./service");
+    await reconnectSavedEnvironment(environmentId);
+    transports.at(-1)!.handlers.onClose?.({ code, reason: "Held" }, { intentional: false });
+    wakeSavedEnvironment(environmentId);
+    wakeRelayEnvironmentIfHostOnline(environmentId);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(transports).toHaveLength(1);
   });
 
   it("leaves a computer that refuses the saved sign-in for the user", async () => {

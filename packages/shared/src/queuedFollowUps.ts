@@ -1,6 +1,24 @@
 import type { OrchestrationQueuedFollowUp } from "@threadlines/contracts";
 
 import { isAgentOrigin } from "./roomAgentRequests.ts";
+import { commandRunIdOfOutputMessage } from "./commandRuns.ts";
+import { secretRequestIdOfAnswerMessage } from "./secretRequests.ts";
+
+/** The user's own messages that need a decision when an agent leaves. */
+export function queuedUserMessagesFor(
+  queue: ReadonlyArray<OrchestrationQueuedFollowUp> | undefined,
+  participantId: string,
+) {
+  return (queue ?? []).filter(
+    (item) =>
+      item.participantId === participantId &&
+      !isAgentOrigin(item) &&
+      commandRunIdOfOutputMessage(item.messageId) === null &&
+      secretRequestIdOfAnswerMessage(item.messageId) === null &&
+      item.scheduledTaskId === undefined &&
+      item.afterMove !== true,
+  );
+}
 
 /**
  * A thread's queue after `followUp` was queued: one already there with the

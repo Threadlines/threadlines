@@ -546,6 +546,10 @@ export interface SavedEnvironmentRuntimeState {
   readonly waitingToReconnect: boolean;
   /** Wall clock deadline of the scheduled check or socket retry, in milliseconds. */
   readonly nextRetryAtMs?: number | null;
+  /** First scheduled retry in this outage, shared by the socket, relay and direct checks. */
+  readonly retryStartedAtMs?: number | null;
+  /** The automatic retry window ended. A new connection signal can resume it. */
+  readonly retriesPaused?: boolean;
   /** What made the relay stop, while the connection is on hold. */
   readonly relayIssue?:
     | "host-offline"
@@ -592,6 +596,8 @@ const DEFAULT_SAVED_ENVIRONMENT_RUNTIME_STATE: SavedEnvironmentRuntimeState = Ob
   route: null,
   waitingToReconnect: false,
   nextRetryAtMs: null,
+  retryStartedAtMs: null,
+  retriesPaused: false,
   relayIssue: null,
   disconnectedByUser: false,
   replacedByAnotherWindow: false,

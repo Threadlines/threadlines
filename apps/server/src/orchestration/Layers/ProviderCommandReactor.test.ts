@@ -4472,50 +4472,117 @@ describe("ProviderCommandReactor", () => {
     expect(thread?.queuedFollowUps?.map((entry) => entry.messageId)).toEqual(["queue-for-astra"]);
   });
 
-  it("runs an independent review fresh, with only its request and the captured changes", async () => {
+  it("does not wake a paused queue when redirecting messages on agent removal", async () => {
     const { harness, threadId, astraId, dispatch, now } =
       await startRoomWithMessageQueuedForAstra();
-    harness.readConversation.mockClear();
-    const sideTurnId = SideTurnId.make("0d9e8f7a-6b5c-4d3e-8f1a-2b3c4d5e6f71");
-    const sideKey = sideSessionKey(threadId, sideTurnId, astraId);
     await dispatch({
-      type: "thread.agent-request.submit",
-      commandId: CommandId.make("cmd-review"),
+      type: "thread.session.set",
+      commandId: CommandId.make("failed"),
       threadId,
-      requestId: RoomAgentRequestId.make("request-review"),
-      kind: "review",
-      from: { participantId: null },
-      to: { participantId: astraId },
-      callerTurnId: asTurnId("turn-1"),
-      chainEpoch: 0,
-      message: { messageId: asMessageId("review-request"), text: "Check the retry backoff." },
-      sideTurnId,
-      reviewInput: {
-        basis: { kind: "uncommitted", files: 1, truncated: false, capturedAt: now },
-        diff: "diff --git a/retry.ts b/retry.ts\n+const backoff = 2;",
+      session: {
+        threadId,
+        status: "error",
+        providerName: "codex",
+        runtimeMode: "full-access",
+        activeTurnId: null,
+        lastError: "failed",
+        updatedAt: now,
       },
       createdAt: now,
     });
-    await waitFor(() =>
-      harness.sendTurn.mock.calls.some(
-        ([request]) => (request as { threadId: string }).threadId === sideKey,
-      ),
-    );
-
-    const started = harness.startSession.mock.calls.find(([key]) => key === sideKey)?.[1];
-    expect(started).toMatchObject({ lockdown: "side-review", roomTools: true });
-    expect(started).not.toHaveProperty("forkFrom");
-    // It never reads the agent's own conversation.
-    expect(harness.readConversation).not.toHaveBeenCalled();
-    const sent = harness.sendTurn.mock.calls
-      .map(([request]) => request as { threadId: string; input?: string })
-      .find((request) => request.threadId === sideKey);
-    expect(sent?.input).toContain("independent review");
-    expect(sent?.input).toContain("Check the retry backoff.");
-    expect(sent?.input).toContain("+const backoff = 2;");
-    // No room conversation: not even the question the user queued for astra.
-    expect(sent?.input).not.toContain("review it");
+    await harness.drain();
+    const sends = harness.sendTurn.mock.calls.length;
+    await dispatch({
+      type: "thread.participant.remove",
+      commandId: CommandId.make("remove-with-queue"),
+      threadId,
+      participantId: astraId,
+      queue: {
+        messageIds: [asMessageId("queue-for-astra")],
+        action: { type: "redirect", participantId: null },
+      },
+      createdAt: now,
+    });
+    await harness.drain();
+    expect(harness.sendTurn.mock.calls).toHaveLength(sends);
+    const thread = (await harness.readModel()).threads.find((entry) => entry.id === threadId);
+    expect(thread?.queuedFollowUps).toMatchObject([
+      { messageId: "queue-for-astra", participantId: null },
+    ]);
   });
+
+  it.each(["agent", "user"])(
+    "runs an independent review fresh for a %s, with only its request and the captured changes",
+    async (source) => {
+      const { harness, threadId, astraId, dispatch, now } =
+        await startRoomWithMessageQueuedForAstra();
+      harness.readConversation.mockClear();
+      const sideTurnId = SideTurnId.make("0d9e8f7a-6b5c-4d3e-8f1a-2b3c4d5e6f71");
+      const sideKey = sideSessionKey(threadId, sideTurnId, astraId);
+      const shared = {
+        commandId: CommandId.make("cmd-review"),
+        threadId,
+        reviewInput: {
+          basis: { kind: "uncommitted" as const, files: 1, truncated: false, capturedAt: now },
+          diff: "diff --git a/retry.ts b/retry.ts\n+const backoff = 2;",
+        },
+        createdAt: now,
+      };
+      const messageId = asMessageId("review-request");
+      const request = "Check the retry backoff.";
+      await dispatch(
+        source === "agent"
+          ? {
+              ...shared,
+              type: "thread.agent-request.submit",
+              requestId: RoomAgentRequestId.make("request-review"),
+              kind: "review",
+              from: { participantId: null },
+              to: { participantId: astraId },
+              callerTurnId: asTurnId("turn-1"),
+              chainEpoch: 0,
+              message: { messageId, text: request },
+              sideTurnId,
+            }
+          : {
+              ...shared,
+              type: "thread.review.start",
+              checkoutCwd: PROJECT_ROOT,
+              request,
+              reviewers: [
+                {
+                  participantId: astraId,
+                  modelSelection: {
+                    instanceId: ProviderInstanceId.make("codex"),
+                    model: "gpt-6-astra",
+                  },
+                  messageId,
+                  sideTurnId,
+                },
+              ],
+            },
+      );
+      await waitFor(() =>
+        harness.sendTurn.mock.calls.some(
+          ([request]) => (request as { threadId: string }).threadId === sideKey,
+        ),
+      );
+
+      const started = harness.startSession.mock.calls.find(([key]) => key === sideKey)?.[1];
+      expect(started).toMatchObject({ lockdown: "side-review", roomTools: true });
+      expect(started).not.toHaveProperty("forkFrom");
+      // It never reads the agent's own conversation.
+      expect(harness.readConversation).not.toHaveBeenCalled();
+      const sent = harness.sendTurn.mock.calls
+        .map(([request]) => request as { threadId: string; input?: string })
+        .find((request) => request.threadId === sideKey);
+      expect(sent?.input).toContain("independent review");
+      expect(sent?.input).toContain("Check the retry backoff.");
+      expect(sent?.input).toContain("+const backoff = 2;");
+      // No room conversation: not even the question the user queued for astra.
+      expect(sent?.input).not.toContain("review it");
+    },
+  );
 
   it("lets an answer that outran its call outlive the turn that asked for it", async () => {
     const { harness, threadId, astraId, dispatch, settle, now } =

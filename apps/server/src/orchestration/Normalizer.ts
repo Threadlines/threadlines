@@ -1,4 +1,5 @@
 import { compareTranscriptOrder } from "@threadlines/shared/transcriptOrder";
+import { resolveThreadWorkingCwd } from "@threadlines/shared/threadCwd";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
@@ -36,6 +37,9 @@ import { WorkspacePaths } from "../workspace/Services/WorkspacePaths.ts";
 import { ProviderRegistry } from "../provider/Services/ProviderRegistry.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import { VcsProvisioningService } from "../vcs/VcsProvisioningService.ts";
+import { GitVcsDriver } from "../vcs/GitVcsDriver.ts";
+import { makeRoomGit } from "../mcp/roomGit.ts";
+import { roomReviewAccess } from "@threadlines/shared/sideTurns";
 import { inviteAnswerRefusal } from "./agentInvites.ts";
 import { claimsServerLineage } from "./childThreadDecisions.ts";
 import { ProjectionSnapshotQuery } from "./Services/ProjectionSnapshotQuery.ts";
@@ -310,6 +314,53 @@ export const normalizeDispatchCommand = (command: ClientOrchestrationCommand) =>
         return yield* new OrchestrationDispatchCommandError({ message: refusal });
       }
       return command;
+    }
+
+    if (command.type === "thread.review.start") {
+      const refuse = (message: string) => new OrchestrationDispatchCommandError({ message });
+      const snapshots = yield* ProjectionSnapshotQuery;
+      const thread = yield* snapshots
+        .getThreadDetailById(command.threadId)
+        .pipe(Effect.mapError(() => refuse("Could not read this room.")));
+      if (Option.isNone(thread)) return yield* refuse("This room is no longer available.");
+      const project = yield* snapshots
+        .getProjectShellById(thread.value.projectId)
+        .pipe(Effect.mapError(() => refuse("Could not read the room's project.")));
+      const cwd = resolveThreadWorkingCwd({
+        projectCwd: Option.getOrUndefined(project)?.workspaceRoot,
+        effectiveCwd: thread.value.effectiveCwd,
+        worktreePath: thread.value.worktreePath,
+      });
+      if (!cwd) return yield* refuse("Open a checkout to request a review.");
+      const registry = yield* Effect.serviceOption(ProviderRegistry);
+      const git = yield* Effect.serviceOption(GitVcsDriver);
+      if (Option.isNone(registry) || Option.isNone(git)) {
+        return yield* refuse("This server cannot start independent reviews.");
+      }
+      const providers = yield* registry.value.getProviders;
+      for (const reviewer of command.reviewers) {
+        const provider = providers.find(
+          (entry) => entry.instanceId === reviewer.modelSelection.instanceId,
+        );
+        if (!roomReviewAccess(provider)) {
+          return yield* refuse(
+            `${reviewer.modelSelection.model} cannot review independently on this computer.`,
+          );
+        }
+      }
+      const captured = yield* makeRoomGit(git.value)
+        .captureReviewBasis(
+          cwd,
+          command.base === undefined ? "uncommitted" : { base: command.base },
+        )
+        .pipe(Effect.mapError((error) => refuse(error.message)));
+      if (!captured.diff.trim())
+        return yield* refuse("No changes to review. Choose a different comparison.");
+      return {
+        ...command,
+        checkoutCwd: cwd,
+        reviewInput: { ...captured, batchId: command.commandId },
+      } satisfies OrchestrationCommand;
     }
 
     if (command.type === "thread.fork") {

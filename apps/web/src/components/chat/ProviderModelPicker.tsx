@@ -580,7 +580,7 @@ function RoomPickerTriggerContent(props: {
   return (
     <span
       className={cn(
-        "relative z-[1] flex min-w-0 w-full box-border items-center gap-2 overflow-hidden",
+        "relative z-[1] flex min-w-0 w-full box-border items-center gap-2 overflow-hidden @max-[208px]/composer-left:gap-1",
         props.compact ? "max-w-42 sm:pl-1" : undefined,
       )}
     >

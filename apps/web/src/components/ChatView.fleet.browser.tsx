@@ -138,6 +138,17 @@ describe("ChatView (full app): Fleet and computer links", () => {
       runtime.patch(environmentId, { connectionState: "connected" });
       await expect.element(header).not.toMatchTextContent("Reconnecting");
       await expect.element(row.getByLabelText("Windows PC", { exact: true })).toBeVisible();
+
+      // Opening a saved chat wakes the computer. This fixture has no saved
+      // credential, so a real attempt will ask for a new code.
+      runtime.patch(environmentId, { connectionState: "disconnected", retriesPaused: true });
+      await row.click();
+      await vi.waitFor(() => {
+        expect(useSavedEnvironmentRuntimeStore.getState().byId[environmentId]).toMatchObject({
+          retriesPaused: false,
+          authState: "requires-auth",
+        });
+      });
     } finally {
       await mounted.cleanup();
     }
@@ -385,6 +396,7 @@ describe("ChatView (full app): Fleet and computer links", () => {
           label: "Windows PC",
           os: "windows",
           state: "disconnected",
+          lastConnectedAt: new Date(Date.now() - 25 * 60 * 60_000).toISOString(),
           relay: {
             version: 2,
             relayOrigin: "https://relay.test",
@@ -412,6 +424,18 @@ describe("ChatView (full app): Fleet and computer links", () => {
       await expect.element(group).toMatchTextContent("Stop trying");
 
       runtime.patch(environmentId, {
+        retriesPaused: true,
+        waitingToReconnect: false,
+        relayIssue: null,
+        nextRetryAtMs: null,
+        lastError: null,
+      });
+      await expect.element(group).toMatchTextContent("Automatic retries paused");
+      await expect.element(group).toMatchTextContent("Reconnect");
+      await expect.element(group).not.toMatchTextContent("Stop trying");
+
+      runtime.patch(environmentId, {
+        retriesPaused: false,
         relayIssue: "replaced",
         replacedByAnotherWindow: true,
         waitingToReconnect: false,

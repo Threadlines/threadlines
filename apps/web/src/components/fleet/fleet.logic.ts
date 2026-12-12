@@ -224,6 +224,9 @@ export function savedComputerProblem(
       : null;
   }
 
+  if (runtime.retriesPaused) {
+    return { reason: `${label} has been offline for 24 hours. Automatic retries paused.` };
+  }
   const atMs = runtime.nextRetryAtMs;
   const relay = (reason: string): FleetConnectionProblem =>
     atMs == null ? { reason } : { reason, retry: { atMs, kind: "relay" } };

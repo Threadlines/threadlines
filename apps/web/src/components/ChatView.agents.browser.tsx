@@ -86,6 +86,7 @@ import {
   addThreadToSnapshot,
   setDraftThreadWithoutWorktree,
   withCodexModels,
+  withPrimaryCapabilities,
   waitForElement,
   findVisibleComposerFooter,
   mountChatView,
@@ -2451,7 +2452,10 @@ describe("ChatView (full app): agent browser tabs and rooms", () => {
     });
     const mounted = await mountChatView({
       viewport: { ...PHONE_VIEWPORT, width: 440 },
-      configureFixture: withCodexModels,
+      configureFixture: (fixture) => {
+        withCodexModels(fixture);
+        withPrimaryCapabilities(fixture, { roomReviews: true });
+      },
       snapshot: {
         ...base,
         threads: base.threads.map((thread) =>

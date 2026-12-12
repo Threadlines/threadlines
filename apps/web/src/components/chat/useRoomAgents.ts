@@ -11,6 +11,8 @@ import type {
   ClientOrchestrationCommand,
   ModelSelection,
   OrchestrationSideTurn,
+  OrchestrationQueuedFollowUp,
+  RoomQueueDecision,
   OrchestrationThreadParticipant,
   ProviderInstanceId,
   ProviderOptionSelection,
@@ -18,6 +20,7 @@ import type {
 } from "@threadlines/contracts";
 import { ROOM_AGENT_ROLE_MAX_LENGTH, ThreadParticipantId } from "@threadlines/contracts";
 import { scopedThreadKey } from "@threadlines/client-runtime";
+import { queuedUserMessagesFor } from "@threadlines/shared/queuedFollowUps";
 import {
   activeParticipants,
   nextRoomAgentName,
@@ -27,6 +30,7 @@ import { useMemo } from "react";
 
 import { type DraftId, type DraftRoom, useComposerDraftStore } from "~/composerDraftStore";
 import { readEnvironmentApi } from "~/environmentApi";
+import { readConnectedComputerCapability } from "~/environments/computerCapabilities";
 import { newCommandId, randomUUID } from "~/lib/utils";
 import type { ProviderInstanceEntry } from "../../providerInstances";
 import {
@@ -78,7 +82,7 @@ export interface RoomAgents {
   readonly threadRef: ScopedThreadRef;
   readonly choose: (id: ThreadParticipantId | null) => void;
   readonly add: (instanceId: ProviderInstanceId, model: string) => Promise<void>;
-  readonly remove: (row: RoomAgentRow) => Promise<void>;
+  readonly remove: (row: RoomAgentRow, queue?: RoomQueueDecision) => Promise<void>;
   /** An empty name clears it. */
   readonly rename: (row: RoomAgentRow, typed: string) => Promise<void>;
   /** Switch this agent with main, making it the room's new main agent. */
@@ -96,6 +100,7 @@ export interface RoomAgents {
 }
 
 interface RoomThreadInput {
+  readonly queuedFollowUps?: ReadonlyArray<OrchestrationQueuedFollowUp> | undefined;
   readonly participants?: ReadonlyArray<OrchestrationThreadParticipant> | undefined;
   readonly agentRole?: string | undefined;
   readonly mainParticipantId?: ThreadParticipantId | undefined;
@@ -117,6 +122,10 @@ const dispatchToServer = async (
 };
 
 export function useRoomAgents(input: {
+  readonly onRemoveWithQueue: (
+    row: RoomAgentRow,
+    messages: ReadonlyArray<OrchestrationQueuedFollowUp>,
+  ) => void;
   readonly threadRef: ScopedThreadRef;
   /** Set for a new thread: its agents live in this draft until it is sent. */
   readonly draftTarget: ScopedThreadRef | DraftId | null;
@@ -261,7 +270,7 @@ export function useRoomAgents(input: {
     choose(id);
   };
 
-  const remove = async (row: RoomAgentRow) => {
+  const remove = async (row: RoomAgentRow, queue?: RoomQueueDecision) => {
     if (row.id === null || row.isMain || !editable) return;
     const id = row.id;
     if (draftTarget !== null) {
@@ -270,8 +279,22 @@ export function useRoomAgents(input: {
         agents: room.agents.filter((agent) => agent.id !== id),
       }));
     } else {
+      const messages = queuedUserMessagesFor(thread.queuedFollowUps, id);
+      if (queue || messages.length > 0) {
+        // An older server may silently ignore the queue decision.
+        if (!readConnectedComputerCapability(threadRef.environmentId, "roomQueueOnRemoval")) {
+          throw new Error(
+            "Remove this agent's queued messages first, or update Threadlines on this computer to redirect them.",
+          );
+        }
+        if (!queue) {
+          input.onRemoveWithQueue(row, messages);
+          return;
+        }
+      }
       await dispatchToServer(threadRef, {
         type: "thread.participant.remove",
+        ...(queue ? { queue } : {}),
         commandId: newCommandId(),
         threadId: threadRef.threadId,
         participantId: id,

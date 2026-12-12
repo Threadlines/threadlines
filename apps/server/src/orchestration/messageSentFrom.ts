@@ -126,6 +126,7 @@ const USER_MESSAGE_COMMANDS = [
   "thread.follow-up.submit",
   "thread.fork",
   "thread.side-turn.start",
+  "thread.review.start",
   "thread.user-input.respond",
 ] as const satisfies ReadonlyArray<OrchestrationCommand["type"]>;
 

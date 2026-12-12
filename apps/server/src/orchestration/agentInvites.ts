@@ -11,13 +11,13 @@
  */
 import {
   type AgentInvitesMode,
-  isProviderAvailable,
   type OrchestrationThread,
   type RoomAgentInviteBilling,
   type RoomAgentInviteChoice,
   type RoomAgentRequestId,
   type ServerProvider,
 } from "@threadlines/contracts";
+import { roomReviewAccess } from "@threadlines/shared/sideTurns";
 import { offersSelectedReasoning } from "@threadlines/shared/model";
 
 /**
@@ -44,23 +44,14 @@ const DRIVER_NAMES: Readonly<Record<string, string>> = {
   claudeAgent: "Claude",
 };
 
-/** A configured provider that can review for an agent already in the room. */
-export function canRunRoomReview(provider: ServerProvider): boolean {
-  return (
-    provider.enabled &&
-    provider.installed &&
-    isProviderAvailable(provider) &&
-    provider.status !== "error" &&
-    provider.status !== "disabled" &&
-    provider.auth.status === "authenticated" &&
-    (INVITABLE_DRIVERS.has(provider.driver) || provider.roomReviewAccess !== undefined)
-  );
-}
-
 // Additional review modes apply only to agents already in the room.
 // Preserve the set of providers an agent can spend quota to invite.
 export function isInvitableProvider(provider: ServerProvider): boolean {
-  return INVITABLE_DRIVERS.has(provider.driver) && canRunRoomReview(provider);
+  return (
+    INVITABLE_DRIVERS.has(provider.driver) &&
+    provider.auth.status === "authenticated" &&
+    roomReviewAccess(provider) !== undefined
+  );
 }
 
 /** The provider's name, as the invite card shows it. */
