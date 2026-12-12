@@ -316,6 +316,39 @@ it.layer(NodeServices.layer)("ServerSecretStoreLive", (it) => {
     ),
   );
 
+  it.effect("uses the Windows ACL even when chmod is denied for folders and files", () =>
+    Effect.gen(function* () {
+      const config = yield* ServerConfig;
+      const fileSystem = yield* FileSystem.FileSystem;
+      const restricted: string[] = [];
+      const store = yield* makeServerSecretStoreWith({
+        platform: "win32",
+        restrictFolder: async (folder) => {
+          restricted.push(folder);
+          return true;
+        },
+      }).pipe(
+        Effect.provideService(FileSystem.FileSystem, {
+          ...fileSystem,
+          chmod: (path) =>
+            Effect.fail(
+              PlatformError.systemError({
+                _tag: "PermissionDenied",
+                module: "FileSystem",
+                method: "chmod",
+                pathOrDescriptor: path,
+                description: "EPERM",
+              }),
+            ),
+        }),
+      );
+      expect(restricted).toEqual([config.secretsDir]);
+      const key = yield* store.getOrCreateRandom("session-signing-key", 32);
+      yield* store.set("other", key);
+      expect(yield* store.get("other")).toEqual(key);
+    }).pipe(Effect.provide(makeServerConfigLayer())),
+  );
+
   it.effect("limits the secrets folder to this user on Windows, and still runs when it can't", () =>
     Effect.gen(function* () {
       const config = yield* ServerConfig;
@@ -372,7 +405,7 @@ it.layer(NodeServices.layer)("ServerSecretStoreLive", (it) => {
     }).pipe(Effect.provide(Layer.merge(makeServerConfigLayer(), NodeServices.layer))),
   );
 
-  it.effect("uses restrictive permissions for the secret directory and files", () =>
+  it.effect("uses restrictive POSIX permissions for the secret directory and files", () =>
     Effect.gen(function* () {
       const chmodCalls: Array<{ readonly path: string; readonly mode: number }> = [];
       const recordingFileSystemLayer = Layer.effect(
@@ -396,13 +429,8 @@ it.layer(NodeServices.layer)("ServerSecretStoreLive", (it) => {
         }),
       ).pipe(Layer.provide(NodeServices.layer));
 
-      const secretStore = yield* Effect.service(ServerSecretStore).pipe(
-        Effect.provide(
-          ServerSecretStoreLive.pipe(
-            Layer.provide(makeServerConfigLayer()),
-            Layer.provideMerge(recordingFileSystemLayer),
-          ),
-        ),
+      const secretStore = yield* makeServerSecretStoreWith({ platform: "linux" }).pipe(
+        Effect.provide(Layer.merge(makeServerConfigLayer(), recordingFileSystemLayer)),
       );
 
       yield* secretStore.set("session-signing-key", Uint8Array.from([1, 2, 3]));
