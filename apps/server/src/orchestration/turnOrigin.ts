@@ -9,7 +9,7 @@ import type {
 import { isAttachedChild } from "@threadlines/shared/childThreads";
 import { isTurnAside } from "@threadlines/shared/transcriptRevert";
 
-import { isContinueTrigger } from "./continueTurns.ts";
+import { isAutomaticContinue } from "./continueTurns.ts";
 import { isOutsideMarked } from "./outsideTurns.ts";
 
 /**
@@ -24,7 +24,7 @@ import { isOutsideMarked } from "./outsideTurns.ts";
 export function turnMessageOrigin(input: {
   readonly message: Pick<
     OrchestrationMessage,
-    "fromAgent" | "fromThread" | "fromOutside" | "composer" | "sentFrom" | "trigger"
+    "fromAgent" | "fromThread" | "fromOutside" | "composer" | "sentFrom" | "trigger" | "agentModels"
   >;
   /** The turn start's own marks (`thread.turn-start-requested`), when it has them. */
   readonly fromThread?: unknown;
@@ -38,12 +38,12 @@ export function turnMessageOrigin(input: {
   if (input.fromThread !== undefined || message.fromThread !== undefined) return "other_thread";
   if (input.askedByAgent === true || message.fromAgent !== undefined) return "room_agent";
   if (input.scheduledTaskId !== undefined) return "task";
-  // Moving the thread to another account is the user's choice from the
-  // limit notice, though Threadlines wrote the words.
+  // A manual switch from the limit notice is the user's choice, even
+  // though Threadlines wrote the words.
   if (
     message.composer !== undefined ||
     message.sentFrom !== undefined ||
-    message.trigger === "accountSwitch"
+    (message.trigger === "accountSwitch" && !isAutomaticContinue(message))
   ) {
     return "person";
   }
@@ -63,6 +63,7 @@ type SuggestionHistoryMessage = Pick<
   | "composer"
   | "sentFrom"
   | "trigger"
+  | "agentModels"
   | "requestKind"
   | "requestOutcome"
   | "notSent"
@@ -101,7 +102,7 @@ export function continuesPersonTurn(input: {
       continue;
     }
     if (
-      isContinueTrigger(entry.trigger) ||
+      isAutomaticContinue(entry) ||
       (entry.fromAgent !== undefined && entry.requestKind === "reply")
     ) {
       continue;
@@ -128,7 +129,7 @@ export function shouldSuggestNextMessage(input: {
   readonly origin: ProviderTurnOrigin;
   readonly message: Pick<
     OrchestrationMessage,
-    "fromThread" | "fromAgent" | "requestKind" | "trigger"
+    "fromThread" | "fromAgent" | "requestKind" | "trigger" | "agentModels"
   > &
     Partial<Pick<OrchestrationMessage, "id">>;
   readonly fromThread?: ThreadMessageOrigin | undefined;
@@ -164,7 +165,7 @@ export function shouldSuggestNextMessage(input: {
   const isChildReport = effectiveFromThread?.kind === "report";
   const isContinueOrRoomReply =
     (input.message.fromAgent !== undefined && input.message.requestKind === "reply") ||
-    (input.origin === "automatic" && isContinueTrigger(input.message.trigger));
+    (input.origin === "automatic" && isAutomaticContinue(input.message));
   if (!isChildReport && !isContinueOrRoomReply) return false;
 
   const isNonTopLevelThread =

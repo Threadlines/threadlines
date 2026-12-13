@@ -2,6 +2,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlSchema from "effect/sql/SqlSchema";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Struct from "effect/Struct";
 import {
@@ -10,6 +11,7 @@ import {
   OrchestrationSessionStartup,
   OrchestrationSessionUsageLimit,
 } from "@threadlines/contracts";
+import { usageContinuation } from "@threadlines/shared/usageLimits";
 
 import { toPersistenceSqlError } from "../Errors.ts";
 
@@ -40,7 +42,11 @@ const ProjectionThreadSessionDbRow = ProjectionThreadSession.mapFields(
 
 const ProjectionThreadContinueAtResetDbRow = ProjectionThreadContinueAtReset.mapFields(
   Struct.assign({
-    continueAtReset: Schema.fromJsonString(OrchestrationContinueAtReset),
+    continueAtReset: Schema.NullOr(Schema.fromJsonString(OrchestrationContinueAtReset)),
+    // An unreadable limit cannot authorize a switch or block other threads' waits.
+    lastErrorUsageLimit: Schema.NullOr(Schema.fromJsonString(OrchestrationSessionUsageLimit)).pipe(
+      Schema.catchDecoding(() => Effect.succeed(Option.some(null))),
+    ),
   }),
 );
 
@@ -185,7 +191,11 @@ const makeProjectionThreadSessionRepository = Effect.gen(function* () {
     execute: ({ threadId, lastErrorAt, continueAtReset }) =>
       sql`
         UPDATE projection_thread_sessions
-        SET continue_at_reset = ${continueAtReset === null ? null : JSON.stringify(continueAtReset)}
+        SET continue_at_reset = ${continueAtReset === null ? null : JSON.stringify(continueAtReset)},
+            last_error_usage_limit = CASE WHEN json_valid(last_error_usage_limit)
+              THEN json_remove(last_error_usage_limit, '$.pendingSwitch')
+              ELSE last_error_usage_limit
+            END
         WHERE thread_id = ${threadId}
           AND last_error_at IS ${lastErrorAt}
       `,
@@ -201,19 +211,30 @@ const makeProjectionThreadSessionRepository = Effect.gen(function* () {
       `,
   });
 
+  // UNION ALL keeps each half on its own partial index. A single OR scans all sessions.
+  const usageFailures = sql`
+    SELECT
+      thread_id AS "threadId",
+      last_error_at AS "lastErrorAt",
+      provider_instance_id AS "providerInstanceId",
+      last_error_usage_limit AS "lastErrorUsageLimit",
+      continue_at_reset AS "continueAtReset"
+    FROM projection_thread_sessions
+    WHERE last_error_at IS NOT NULL
+  `;
   const listProjectionThreadContinueAtReset = SqlSchema.findAll({
     Request: Schema.Void,
     Result: ProjectionThreadContinueAtResetDbRow,
     execute: () =>
       sql`
-        SELECT
-          thread_id AS "threadId",
-          last_error_at AS "lastErrorAt",
-          provider_instance_id AS "providerInstanceId",
-          continue_at_reset AS "continueAtReset"
-        FROM projection_thread_sessions
-        WHERE continue_at_reset IS NOT NULL
-          AND last_error_at IS NOT NULL
+        ${usageFailures} AND continue_at_reset IS NOT NULL
+        UNION ALL
+        ${usageFailures}
+          AND continue_at_reset IS NULL
+          AND last_error_usage_limit IS NOT NULL
+          AND CASE WHEN json_valid(last_error_usage_limit)
+            THEN json_type(last_error_usage_limit, '$.pendingSwitch')
+          END = 'text'
       `,
   });
 
@@ -263,6 +284,17 @@ const makeProjectionThreadSessionRepository = Effect.gen(function* () {
 
   const listContinueAtReset: ProjectionThreadSessionRepositoryShape["listContinueAtReset"] = () =>
     listProjectionThreadContinueAtReset(undefined).pipe(
+      Effect.map((rows) =>
+        rows.flatMap((row) => {
+          const continueAtReset = usageContinuation(row);
+          if (continueAtReset === null) return [];
+          const { threadId, lastErrorAt } = row;
+          // A prepared runtime may never have sent. Check the account whose limit stopped the turn.
+          const providerInstanceId =
+            row.lastErrorUsageLimit?.retryInstanceId ?? row.providerInstanceId;
+          return [{ threadId, lastErrorAt, providerInstanceId, continueAtReset }];
+        }),
+      ),
       Effect.mapError(
         toPersistenceSqlError("ProjectionThreadSessionRepository.listContinueAtReset:query"),
       ),

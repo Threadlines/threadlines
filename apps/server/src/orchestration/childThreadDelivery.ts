@@ -10,6 +10,7 @@
  * linked computer (LinkRequests), whose requests live in a ledger rather than
  * on a parent here, and which owes no reports.
  */
+import { waitsForUsage } from "@threadlines/shared/usageLimits";
 import {
   type ChildRequestOutcome,
   CommandId,
@@ -273,7 +274,10 @@ export function reportFailureText(child: OrchestrationThread, error: string): st
     (queued) => queued.fromThread?.kind === "report",
   ).length;
   const failed = `'${child.title}' failed: ${error.replace(/\.$/, "")}.`;
-  if ((child.session?.continueAtReset ?? null) !== null) {
+  if (child.session?.lastErrorUsageLimit?.pendingSwitch) {
+    return `${failed} It will try another eligible account.`;
+  }
+  if (child.session?.continueAtReset != null) {
     return `${failed} It continues by itself when the limit resets.`;
   }
   if (waiting === 0) {
@@ -417,7 +421,7 @@ export function isHeldByContinueAtReset(
   const session = child.session;
   return (
     session !== null &&
-    (session.continueAtReset ?? null) !== null &&
+    waitsForUsage(session) &&
     request.status === "running" &&
     request.childMessageId === failedTurnMessage(child)?.id
   );

@@ -58,6 +58,7 @@ import {
 } from "./settingsLayout";
 import { NewWorktreeBranchPicker } from "./NewWorktreeBranchPicker";
 import { ProjectNotesModeRow } from "./ProjectNotesSection";
+import { UsageSwitchAccountsRow } from "./UsageSwitchAccountsRow";
 import { SettingsSurfaceContext, ShownPlace } from "./settingsPlaceAvailability";
 import {
   ModelSelectionControl,
@@ -92,6 +93,7 @@ export function ThreadsSettingsPanel({ surface = "full" }: { surface?: "full" | 
       </SettingsSection>
 
       <SettingsSection place="threads.keepingGoing" description={computerNote}>
+        <UsageSwitchAccountsRow />
         <ContinueAfterUsageLimitsRow />
         <ContinueAfterRestartRow />
         <StartAgentsWhileTypingRow />

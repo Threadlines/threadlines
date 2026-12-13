@@ -11559,6 +11559,60 @@ describe("ClaudeAdapterLive", () => {
     );
   });
 
+  it.effect.each([
+    { problem: "malformed", resumeCursor: { resume: "invalid-session" } },
+    { problem: "missing", resumeCursor: { threadId: "resume-thread-1" } },
+    { problem: "absent", resumeCursor: undefined },
+  ])("keeps the live Claude session when a required resume ID is $problem", ({ resumeCursor }) => {
+    const harness = makeHarness();
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      yield* adapter.startSession({ threadId: RESUME_THREAD_ID, runtimeMode: "full-access" });
+      const originalQuery = harness.getLastCreateQueryInput();
+      assert.ok(originalQuery);
+      const result = yield* adapter
+        .startSession({
+          threadId: RESUME_THREAD_ID,
+          resumeCursor,
+          resumePolicy: "required",
+          runtimeMode: "full-access",
+        })
+        .pipe(Effect.result);
+      assert.equal(result._tag, "Failure");
+      if (result._tag === "Failure") {
+        assert.instanceOf(result.failure, ProviderAdapterValidationError);
+      }
+      assert.strictEqual(harness.getLastCreateQueryInput(), originalQuery);
+      assert.equal(harness.query.closeCalls, 0);
+      assert.equal(yield* adapter.hasSession(RESUME_THREAD_ID), true);
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(harness.layer),
+    );
+  });
+
+  it.effect("accepts a required Claude resume with a saved sessionId", () => {
+    const sessionId = "550e8400-e29b-41d4-a716-446655440000";
+    const seeded = seedClaudeTranscript(sessionId);
+    const harness = makeHarness({ environment: seeded.environment });
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      yield* adapter.startSession({
+        threadId: RESUME_THREAD_ID,
+        resumeCursor: { sessionId },
+        resumePolicy: "required",
+        runtimeMode: "full-access",
+      });
+      const options = harness.getLastCreateQueryInput()?.options;
+      assert.equal(options?.resume, sessionId);
+      assert.equal(options?.sessionId, undefined);
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(harness.layer),
+      Effect.ensuring(Effect.sync(seeded.cleanup)),
+    );
+  });
+
   it.effect("refuses to start fresh when the conversation must be reopened", () => {
     const harness = makeHarness();
     return Effect.gen(function* () {

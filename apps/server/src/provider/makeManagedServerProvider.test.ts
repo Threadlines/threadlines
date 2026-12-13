@@ -5,6 +5,7 @@ import {
   type ServerProvider,
 } from "@threadlines/contracts";
 import { createModelCapabilities } from "@threadlines/shared/model";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -298,6 +299,92 @@ describe("makeManagedServerProvider", () => {
 
         // Startup and a refresh someone asked for are full; the interval is not.
         assert.deepStrictEqual(yield* Ref.get(calls), ["full", "scheduled", "full"]);
+      }),
+    ),
+  );
+
+  it.effect("publishes newly observed quota times without discarding or repeating enrichment", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const start = refreshedSnapshot.checkedAt;
+        yield* TestClock.setTime(Date.parse(start));
+        const window = { usedPercent: 25, remainingPercent: 75 };
+        let planAt = start;
+        let weeklyAt = start;
+        let enrichments = 0;
+        const provider = yield* makeManagedServerProvider<TestSettings>({
+          maintenanceCapabilities,
+          getSettings: Effect.succeed({ enabled: true }),
+          streamSettings: Stream.empty,
+          haveSettingsChanged: () => false,
+          initialSnapshot: () => Effect.succeed(initialSnapshot),
+          checkProvider: Effect.gen(function* () {
+            const checkedAt = DateTime.formatIso(yield* DateTime.now);
+            return {
+              ...refreshedSnapshot,
+              checkedAt,
+              accountUsage: {
+                source: "codex-rate-limits" as const,
+                checkedAt: planAt,
+                tokenUsage: { checkedAt, dailyBuckets: [], summary: {} },
+                limits: [
+                  {
+                    primary: { ...window, checkedAt: planAt },
+                    secondary: { ...window, checkedAt: weeklyAt },
+                    scoped: [{ ...window, checkedAt: start, scopeLabel: "Other model" }],
+                  },
+                ],
+              },
+            };
+          }),
+          enrichSnapshot: ({ updateSnapshot }) => {
+            enrichments += 1;
+            return updateSnapshot((current) => ({ ...current, models: enrichedSnapshot.models }));
+          },
+          refreshInterval: "5 minutes",
+        });
+        yield* provider.streamSnapshots!.pipe(
+          Stream.filter((snapshot) => snapshot.models.length > 0),
+          Stream.runHead,
+        );
+        const boot = yield* provider.getSnapshot;
+        const changes = yield* Ref.make<ServerProvider[]>([]);
+        yield* provider.streamChanges.pipe(
+          Stream.runForEach((snapshot) => Ref.update(changes, (all) => [...all, snapshot])),
+          Effect.forkChild,
+        );
+        // A new provider check and token calendar cannot refresh cached plan limits.
+        yield* TestClock.adjust("5 minutes");
+        assert.strictEqual(yield* provider.getSnapshot, boot);
+        planAt = new Date(Date.parse(start) + 10 * 60_000).toISOString();
+        yield* TestClock.adjust("5 minutes");
+        const fresh = yield* provider.getSnapshot;
+        assert.strictEqual(fresh.accountUsage?.checkedAt, planAt);
+        assert.strictEqual(fresh.accountUsage?.limits[0]?.primary?.checkedAt, planAt);
+        assert.strictEqual(fresh.accountUsage?.limits[0]?.secondary?.checkedAt, start);
+        assert.strictEqual(fresh.accountUsage?.limits[0]?.scoped?.[0]?.checkedAt, start);
+        assert.deepStrictEqual(fresh.models, enrichedSnapshot.models);
+        assert.ok(fresh.checkedAt > boot.checkedAt);
+
+        weeklyAt = new Date(Date.parse(start) + 15 * 60_000).toISOString();
+        yield* TestClock.adjust("5 minutes");
+        const weekly = yield* provider.getSnapshot;
+        assert.strictEqual(weekly.accountUsage?.checkedAt, planAt);
+        assert.strictEqual(weekly.accountUsage?.limits[0]?.secondary?.checkedAt, weeklyAt);
+        yield* TestClock.adjust("5 minutes");
+        assert.strictEqual(yield* provider.getSnapshot, weekly);
+        assert.deepStrictEqual(yield* Ref.get(changes), [fresh, weekly]);
+        assert.strictEqual(enrichments, 1);
+
+        // Neither a cached window nor a cached plan can undo a newer reading.
+        weeklyAt = start;
+        yield* TestClock.adjust("5 minutes");
+        assert.strictEqual(yield* provider.getSnapshot, weekly);
+        planAt = start;
+        yield* TestClock.adjust("35 minutes");
+        assert.strictEqual(yield* provider.getSnapshot, weekly);
+        assert.deepStrictEqual(yield* Ref.get(changes), [fresh, weekly]);
+        assert.strictEqual(enrichments, 2);
       }),
     ),
   );

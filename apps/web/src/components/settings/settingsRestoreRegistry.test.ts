@@ -1,4 +1,5 @@
-import { APP_PLACES, placePage } from "@threadlines/shared/appPlaces";
+import { DEFAULT_UNIFIED_SETTINGS, ProviderInstanceId } from "@threadlines/contracts";
+import { APP_PLACES, placeById, placePage } from "@threadlines/shared/appPlaces";
 import { describe, expect, it } from "vitest";
 
 import {
@@ -20,8 +21,24 @@ describe("settings restore registry", () => {
     expect(settingsRestoreEntriesForPage("settings.general")).toHaveLength(14);
     expect(settingsRestoreEntriesForPage("settings.appearance")).toHaveLength(4);
     expect(settingsRestoreEntriesForPage("settings.browser")).toHaveLength(4);
-    expect(settingsRestoreEntriesForPage("settings.threads")).toHaveLength(18);
+    expect(settingsRestoreEntriesForPage("settings.threads")).toHaveLength(19);
     expect(settingsRestoreEntriesForPage("settings.abilities")).toHaveLength(8);
+  });
+
+  it("leaves account switching to the user and clears the selection on restore", () => {
+    const id = "threads.usageSwitchAccounts";
+    expect(placeById(id)).toHaveProperty("widensAgents", true);
+    expect(placeById(id)).not.toHaveProperty("edit");
+    const entry = settingsRestoreEntriesForPage("settings.threads").find((row) => row.home === id);
+    const state = { settings: DEFAULT_UNIFIED_SETTINGS, themeIsDefault: true };
+    expect(entry?.changed(state)).toBe(false);
+    const usageSwitchAccounts = [
+      { instanceId: ProviderInstanceId.make("example"), capPercent: 90 },
+    ];
+    expect(entry?.changed({ ...state, settings: { ...state.settings, usageSwitchAccounts } })).toBe(
+      true,
+    );
+    expect(entry?.patch).toEqual({ usageSwitchAccounts: [] });
   });
 
   it("covers or excludes every row on a page with the button", () => {

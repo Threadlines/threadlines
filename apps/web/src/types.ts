@@ -643,9 +643,9 @@ export interface ThreadSession {
   lastErrorAt?: string;
   /** The user closed `lastError`'s notice; see OrchestrationSession.lastErrorDismissedAt. */
   lastErrorDismissedAt?: string;
-  /** `lastError` is a plan usage limit; see OrchestrationSession.lastErrorUsageLimit. */
+  /** The plan limit that stopped the thread, including any pending automatic account switch. */
   lastErrorUsageLimit?: OrchestrationSessionUsageLimit;
-  /** Waiting to continue after it resets; see OrchestrationSession.continueAtReset. */
+  /** Waiting for the reset. Absent while an automatic switch is pending. */
   continueAtReset?: OrchestrationContinueAtReset;
   orchestrationStatus: OrchestrationSessionStatus;
 }

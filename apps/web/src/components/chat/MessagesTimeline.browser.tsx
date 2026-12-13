@@ -1691,6 +1691,51 @@ describe("MessagesTimeline", () => {
     }
   });
 
+  it("labels automatic switches separately from manual switches, resets and skipped sends", async () => {
+    const primary = {
+      modelSelection: { instanceId: ProviderInstanceId.make("alternate"), model: "gpt-5" },
+      nameIndex: 1,
+      automaticSwitchFrom: ProviderInstanceId.make("original"),
+    };
+    const row = (id: string, metadata: Partial<ChatMessage>) => {
+      const entry = buildUserTimelineEntry("Continue where you left off.", id);
+      return { ...entry, message: { ...entry.message, ...metadata } };
+    };
+    const screen = await renderTimeline(
+      <MessagesTimeline
+        {...buildProps()}
+        timelineEntries={[
+          row("switch", { trigger: "accountSwitch", agentModels: { primary } }),
+          row("restart-switch", { trigger: "serverRestart", agentModels: { primary } }),
+          row("restart", { trigger: "serverRestart" }),
+          row("reset", { trigger: "usageLimitReset" }),
+          row("manual", { trigger: "accountSwitch" }),
+          row("skipped", { trigger: "accountSwitch", agentModels: { primary }, notSent: true }),
+          row("refused", {
+            trigger: "accountSwitch",
+            agentModels: { primary: { ...primary, resetAfterSwitch: "2026-01-02T00:00:00.000Z" } },
+            notSent: true,
+          }),
+        ]}
+      />,
+    );
+    try {
+      const label = (id: string) =>
+        document.querySelector(`[data-message-id="${id}"]`)?.textContent;
+      expect(label("restart-switch")).toContain("Automatic account switch after restart");
+      expect(label("restart")).toContain("Sent after a restart");
+      expect(label("switch")).toContain("Automatic account switch");
+      expect(label("switch")).not.toContain("after restart");
+      expect(label("reset")).toContain("Sent at reset");
+      expect(label("manual")).toContain("Sent on switching accounts");
+      expect(label("skipped")).toContain("Not sent: you wrote first");
+      expect(label("refused")).toContain("Automatic switch skipped");
+      expect(label("refused")).not.toContain("you wrote first");
+    } finally {
+      await screen.unmount();
+    }
+  });
+
   it("shows message actions on a touch screen, and keeps a tap on the device glyph off them", async () => {
     // A touch screen has no hover to reveal the actions, and widens each
     // button's target to 44px, past the button and over what sits beside it.

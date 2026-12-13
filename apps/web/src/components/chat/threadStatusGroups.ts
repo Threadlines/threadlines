@@ -45,4 +45,5 @@ export const THREAD_STATUS_PRESENTATION: Readonly<
   "Checking back": { tone: "cyan", group: "working", rank: 3 },
   // Stopped by a usage limit, and continues by itself once it resets.
   "Continues at reset": { tone: "cyan", group: "working", rank: 3 },
+  "Switching accounts": { tone: "cyan", group: "working", rank: 2 },
 };

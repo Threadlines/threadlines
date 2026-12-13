@@ -1,6 +1,8 @@
 import {
   CheckpointRef,
   CommandId,
+  ProviderDriverKind,
+  type ServerProvider,
   DEFAULT_PROVIDER_INTERACTION_MODE,
   MessageId,
   ProjectId,
@@ -20,11 +22,12 @@ import * as Metric from "effect/Metric";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
-import { describe, expect, it, vi } from "vite-plus/test";
+import { describe, expect, it, onTestFinished, vi } from "vite-plus/test";
 
 import { PersistenceSqlError } from "../../persistence/Errors.ts";
 import { OrchestrationCommandReceiptRepositoryLive } from "../../persistence/Layers/OrchestrationCommandReceipts.ts";
 import { OrchestrationEventStoreLive } from "../../persistence/Layers/OrchestrationEventStore.ts";
+import { ProjectionThreadSessionRepositoryLive } from "../../persistence/Layers/ProjectionThreadSessions.ts";
 import { SqlitePersistenceMemory } from "../../persistence/Layers/Sqlite.ts";
 import {
   OrchestrationEventStore,
@@ -41,22 +44,36 @@ import {
 } from "../Services/ProjectionPipeline.ts";
 import { ProjectionSnapshotQuery } from "../Services/ProjectionSnapshotQuery.ts";
 import { ServerConfig } from "../../config.ts";
+import { ProviderRegistry } from "../../provider/Services/ProviderRegistry.ts";
+import { ServerSettingsService } from "../../serverSettings.ts";
+import { SystemWake } from "../../power/Services/SystemWake.ts";
+import { ContinueAtResetSweeper } from "../Services/ContinueAtResetSweeper.ts";
+import { makeContinueAtResetSweeperLive } from "./ContinueAtResetSweeper.ts";
 
 const asProjectId = (value: string): ProjectId => ProjectId.make(value);
 const asMessageId = (value: string): MessageId => MessageId.make(value);
 const asTurnId = (value: string): TurnId => TurnId.make(value);
 const asCheckpointRef = (value: string): CheckpointRef => CheckpointRef.make(value);
 
-async function createOrchestrationSystem() {
+async function createOrchestrationSystem(usage?: readonly ServerProvider[]) {
   const ServerConfigLayer = ServerConfig.layerTest(process.cwd(), {
     prefix: "t3-orchestration-engine-test-",
   });
+  const refreshInstance = vi.fn((_id: ProviderInstanceId) => Effect.succeed(usage ?? []));
+  const usageLayer = Layer.merge(
+    Layer.mock(ProviderRegistry)({ getProviders: Effect.succeed(usage ?? []), refreshInstance }),
+    ServerSettingsService.layerTest({
+      usageSwitchAccounts: (usage ?? []).map(({ instanceId }) => ({ instanceId })),
+    }),
+  );
   const orchestrationLayer = Layer.mergeAll(
     OrchestrationEngineLive.pipe(
+      Layer.provide(usage ? usageLayer : Layer.empty),
       Layer.provide(OrchestrationProjectionSnapshotQueryLive),
       Layer.provide(OrchestrationProjectionPipelineLive),
     ),
     OrchestrationProjectionSnapshotQueryLive,
+    ProjectionThreadSessionRepositoryLive,
   ).pipe(
     Layer.provide(OrchestrationEventStoreLive),
     Layer.provide(OrchestrationCommandReceiptRepositoryLive),
@@ -65,11 +82,20 @@ async function createOrchestrationSystem() {
     Layer.provideMerge(ServerConfigLayer),
     Layer.provideMerge(NodeServices.layer),
   );
-  const runtime = ManagedRuntime.make(orchestrationLayer);
+  const runtime = ManagedRuntime.make(
+    makeContinueAtResetSweeperLive({ continueSpacing: 0 }).pipe(
+      Layer.provide(usageLayer),
+      Layer.provide(Layer.succeed(SystemWake, SystemWake.of({ fullyAwake: Effect.succeed(true) }))),
+      Layer.provideMerge(orchestrationLayer),
+    ),
+  );
   const engine = await runtime.runPromise(Effect.service(OrchestrationEngineService));
   const snapshotQuery = await runtime.runPromise(Effect.service(ProjectionSnapshotQuery));
+  const sweeper = await runtime.runPromise(Effect.service(ContinueAtResetSweeper));
   return {
     engine,
+    refreshInstance,
+    sweep: () => runtime.runPromise(sweeper.sweepNow()),
     readModel: () => runtime.runPromise(snapshotQuery.getSnapshot()),
     run: <A, E>(effect: Effect.Effect<A, E>) => runtime.runPromise(effect),
     dispose: () => runtime.dispose(),
@@ -92,6 +118,310 @@ const hasMetricSnapshot = (
   );
 
 describe("OrchestrationEngine", () => {
+  /** Stop a real projected turn on the account with the earliest weekly reset. */
+  async function hitUsageLimit(continueAfterUsageLimits: boolean, resetDue = false) {
+    const time = Date.now() - (resetDue ? 4 : 1) * 60_000;
+    const resetsAt = time + (resetDue ? 2 * 60_000 : 13 * 3600000);
+    const createdAt = new Date(time).toISOString();
+    const model = "claude-fable-5";
+    const projectId = asProjectId("usage-project");
+    const threadId = ThreadId.make("usage-thread");
+    const draft = ProviderInstanceId.make("draft");
+    const later = ProviderInstanceId.make("later");
+    const sooner = ProviderInstanceId.make("sooner");
+    const account = (
+      instanceId: ProviderInstanceId,
+      usedPercent: number,
+      checkedAt = createdAt,
+    ): ServerProvider => ({
+      instanceId,
+      driver: ProviderDriverKind.make("claudeAgent"),
+      continuation: { groupKey: "shared" },
+      enabled: true,
+      installed: true,
+      version: null,
+      status: "ready",
+      checkedAt,
+      auth: { status: "authenticated", email: instanceId + "@example.invalid" },
+      accountUsage: {
+        source: "claude-oauth-usage",
+        checkedAt,
+        primaryLimitId: "claude",
+        limits: [
+          {
+            limitId: "claude",
+            secondary: {
+              usedPercent,
+              remainingPercent: 100 - usedPercent,
+              windowDurationMins: 10080,
+              resetsAt: time + (instanceId === sooner ? 13 : 140) * 3600000,
+            },
+          },
+        ],
+      },
+      models: [{ slug: model, name: "Claude Fable", isCustom: false, capabilities: null }],
+      slashCommands: [],
+      skills: [],
+    });
+    const providers = [account(later, 10), account(sooner, 10), account(draft, 100)];
+    const system = await createOrchestrationSystem(providers);
+    onTestFinished(() => system.dispose());
+    const { engine, run, readModel } = system;
+    const modelSelection = { instanceId: draft, model };
+    const modes = {
+      interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+      runtimeMode: "approval-required",
+    } as const;
+    await run(
+      engine.dispatch({
+        type: "project.create",
+        commandId: CommandId.make("usage-project"),
+        projectId,
+        title: "Test",
+        workspaceRoot: "/tmp/test",
+        defaultModelSelection: modelSelection,
+        createdAt,
+      }),
+    );
+    const commandId = CommandId.make("start-usage");
+    await run(
+      engine.dispatch({
+        type: "thread.start",
+        commandId,
+        threadId,
+        create: {
+          projectId,
+          title: "Example",
+          modelSelection,
+          ...modes,
+          branch: null,
+          worktreePath: null,
+          createdAt,
+        },
+        first: {
+          type: "thread.turn.start",
+          commandId,
+          threadId,
+          modelSelection,
+          ...modes,
+          composer: "typed",
+          message: {
+            messageId: asMessageId("ask"),
+            role: "user",
+            text: "Continue testing.",
+            attachments: [],
+          },
+          createdAt,
+        },
+      }),
+    );
+    const original = (await readModel()).threads[0]!;
+    expect(original.modelSelection).toEqual(modelSelection);
+    expect(original.session?.providerInstanceId).toBe(sooner);
+    await run(
+      engine.dispatch({
+        type: "thread.session.set",
+        commandId: CommandId.make("usage-stopped"),
+        threadId,
+        session: {
+          ...original.session!,
+          providerName: "claudeAgent",
+          status: "error",
+          activeTurnId: null,
+          providerSessionId: "history-1",
+          providerThreadId: "conversation-1",
+          lastError: "Weekly limit reached",
+        },
+        usageLimit: { window: "weekly", resetsAt: new Date(resetsAt).toISOString() },
+        continueAfterUsageLimits,
+        createdAt,
+      }),
+    );
+    const waiting = (await readModel()).threads[0]!;
+    expect(waiting.session?.continueAtReset).toBeUndefined();
+    return {
+      system,
+      time,
+      createdAt,
+      providers,
+      account,
+      resetsAt,
+      threadId,
+      model,
+      sooner,
+      later,
+      waiting,
+    };
+  }
+
+  it("persists a routed draft, restores the pending switch and consumes its receipt only once", async () => {
+    const { system, time, createdAt, providers, threadId, model, sooner, later, waiting } =
+      await hitUsageLimit(false);
+    const { engine, run, readModel } = system;
+    expect(waiting.session?.lastErrorUsageLimit?.pendingSwitch).toBe("only");
+    // The startup sweep races the target's initial probe. It must leave
+    // both the switch and the command receipt available for the next pass.
+    const target = providers[0]!;
+    providers[0] = {
+      ...target,
+      installed: false,
+      status: "warning",
+      statusReason: "provider_probe_pending",
+      auth: { status: "unknown" },
+    };
+    expect(await system.sweep()).toBe(0);
+    const probing = (await readModel()).threads[0]!;
+    expect(probing.session?.lastErrorUsageLimit?.pendingSwitch).toBe("only");
+    expect(probing.messages).toHaveLength(1);
+    providers[0] = target;
+    expect(await system.sweep()).toBe(1);
+    expect(await system.sweep()).toBe(0);
+    const afterSweep = await readModel();
+    // A duplicate fire carrying the same command ID cannot append a second message.
+    const fire = {
+      type: "thread.continue-at-reset.fire",
+      commandId: CommandId.make(`server:usage-switch:${threadId}:${waiting.session!.lastErrorAt!}`),
+      threadId,
+      lastErrorAt: waiting.session!.lastErrorAt!,
+      messageId: asMessageId("continue"),
+      createdAt,
+    } as const;
+    await run(engine.dispatch(fire));
+    expect((await readModel()).snapshotSequence).toBe(afterSweep.snapshotSequence);
+    const result = (await readModel()).threads[0]!;
+    expect(result.messages).toHaveLength(2);
+    const sent = result.messages.at(-1)!;
+    expect(sent.trigger).toBe("accountSwitch");
+    expect(sent.agentModels?.primary?.automaticSwitchFrom).toBe(sooner);
+    expect(Object.values(sent.agentModels ?? {}).map((entry) => entry.modelSelection)).toEqual([
+      { instanceId: later, model },
+    ]);
+    // The reactor binds the target later. Until then the session still owns the old history.
+    expect(result.session?.providerInstanceId).toBe(sooner);
+    expect(result.session?.providerThreadId).toBe("conversation-1");
+    expect(result.session?.continueAtReset).toBeUndefined();
+    expect(result.session?.lastErrorUsageLimit?.pendingSwitch).toBeUndefined();
+
+    // The first account still appears usable in the cache. Real turn
+    // history must prevent a second failure from switching back to it.
+    const failedAt = new Date(time + 60_000).toISOString();
+    await run(
+      engine.dispatch({
+        type: "thread.session.set",
+        commandId: CommandId.make("other-also-failed"),
+        threadId,
+        session: {
+          ...result.session!,
+          status: "error",
+          providerInstanceId: later,
+          activeTurnId: null,
+          lastError: "The second account hit a session limit",
+          updatedAt: failedAt,
+        },
+        usageLimit: { window: "session", resetsAt: new Date(time + 3600000).toISOString() },
+        continueAfterUsageLimits: false,
+        createdAt: failedAt,
+      }),
+    );
+    const beforeSweep = await readModel();
+    expect(await system.sweep()).toBe(0);
+    const afterFailure = await readModel();
+    expect(afterFailure.snapshotSequence).toBe(beforeSweep.snapshotSequence);
+    const stopped = afterFailure.threads[0]!;
+    expect(stopped.session?.lastErrorUsageLimit?.window).toBe("session");
+    expect(stopped.session?.lastErrorUsageLimit?.pendingSwitch).toBeUndefined();
+    expect(stopped.session?.continueAtReset).toBeUndefined();
+    expect(stopped.messages).toHaveLength(2);
+  });
+
+  it.each(["scheduled", "early"])(
+    "checks the original account at the %s reset after another runtime prepared but never sent",
+    async (timing) => {
+      const {
+        system,
+        time,
+        providers,
+        account,
+        resetsAt,
+        threadId,
+        model,
+        sooner,
+        later,
+        waiting,
+      } = await hitUsageLimit(true, timing === "scheduled");
+      const { engine, run, readModel } = system;
+      expect(waiting.session?.lastErrorUsageLimit?.pendingSwitch).toBe("orReset");
+      const messageId = asMessageId("switch");
+      await run(
+        engine.dispatch({
+          type: "thread.continue-at-reset.fire",
+          commandId: CommandId.make("attempt-switch"),
+          threadId,
+          lastErrorAt: waiting.session!.lastErrorAt!,
+          messageId,
+          createdAt: new Date(time + 1_000).toISOString(),
+        }),
+      );
+      const starting = (await readModel()).threads[0]!;
+      expect(starting.messages.at(-1)?.agentModels?.primary?.modelSelection.instanceId).toBe(later);
+      const preparedAt = new Date(time + 2_000).toISOString();
+      await run(
+        engine.dispatch({
+          type: "thread.session.set",
+          commandId: CommandId.make("prepared-switch"),
+          threadId,
+          session: {
+            ...starting.session!,
+            status: "ready",
+            providerInstanceId: later,
+            lastError: null,
+            updatedAt: preparedAt,
+          },
+          createdAt: preparedAt,
+        }),
+      );
+      // The prepared account cannot send until its much later weekly reset.
+      providers[0] = account(later, 100);
+      await run(
+        engine.dispatch({
+          type: "thread.continue-at-reset.skip",
+          commandId: CommandId.make("restore-reset"),
+          threadId,
+          messageId,
+          restoreReset: {
+            chainEpoch: starting.agentRequests.chainEpoch,
+            detail: "Target no longer eligible",
+          },
+          createdAt: new Date(time + 3_000).toISOString(),
+        }),
+      );
+      const restored = (await readModel()).threads[0]!;
+      expect(restored.session?.providerInstanceId).toBe(later);
+      expect(restored.session?.lastErrorUsageLimit?.retryInstanceId).toBe(sooner);
+      expect(restored.session?.continueAtReset?.at).toBe(new Date(resetsAt + 60_000).toISOString());
+
+      if (timing === "early") {
+        // Establish that the sweeper saw the original account spent before its reset.
+        providers[1] = account(sooner, 100);
+        expect(await system.sweep()).toBe(0);
+      }
+      providers[1] = account(sooner, 10, new Date().toISOString());
+      const continued = await system.sweep();
+      expect(system.refreshInstance.mock.calls).toEqual([[sooner]]);
+      expect(continued).toBe(1);
+      const resumed = (await readModel()).threads[0]!;
+      expect(resumed.messages).toHaveLength(3);
+      expect(resumed.messages.at(-2)?.notSent).toBe(true);
+      expect(resumed.messages.at(-1)?.agentModels?.primary?.modelSelection).toEqual({
+        instanceId: sooner,
+        model,
+      });
+      expect(resumed.session?.continueAtReset).toBeUndefined();
+      expect(resumed.session?.lastErrorUsageLimit?.retryInstanceId).toBeUndefined();
+      expect(resumed.session?.providerInstanceId).toBe(later);
+    },
+  );
+
   it("bootstraps command handling from persisted projections without reading the full snapshot", async () => {
     let nextSequence = 8;
     const eventStore: OrchestrationEventStoreShape = {

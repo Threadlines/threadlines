@@ -6,6 +6,7 @@ import {
   listProviderUsageWindows,
   type ProviderUsageWindowReading,
   readProviderUsageBlock,
+  waitsForUsage,
 } from "@threadlines/shared/usageLimits";
 import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
@@ -22,12 +23,14 @@ import {
 import { SystemWake } from "../../power/Services/SystemWake.ts";
 import { freshOrCurrentSnapshot } from "../../provider/freshProviderSnapshot.ts";
 import { ProviderRegistry } from "../../provider/Services/ProviderRegistry.ts";
+import { readUsageSwitchAccounts, ServerSettingsService } from "../../serverSettings.ts";
 import { AnalyticsService } from "../../telemetry/Services/AnalyticsService.ts";
 import {
   ContinueAtResetSweeper,
   type ContinueAtResetSweeperShape,
 } from "../Services/ContinueAtResetSweeper.ts";
 import { OrchestrationEngineService } from "../Services/OrchestrationEngine.ts";
+import { awaitingUsageProbe, STARTUP_PROBE_GRACE_NS } from "../usageRouting.ts";
 
 /** Wall-clock checks, so a computer that slept through a reset continues within this of waking. */
 const SWEEP_INTERVAL = Duration.seconds(30);
@@ -64,6 +67,8 @@ const makeContinueAtResetSweeper = (options?: ContinueAtResetSweeperLiveOptions)
   Effect.gen(function* () {
     const sessions = yield* ProjectionThreadSessionRepository;
     const providerRegistry = yield* ProviderRegistry;
+    const settings = yield* ServerSettingsService;
+    const probeDeadline = (yield* Clock.monotonicTimeNanos) + STARTUP_PROBE_GRACE_NS;
     const orchestrationEngine = yield* OrchestrationEngineService;
     const systemWake = yield* SystemWake;
     const analytics = yield* Effect.serviceOption(AnalyticsService);
@@ -159,6 +164,39 @@ const makeContinueAtResetSweeper = (options?: ContinueAtResetSweeperLiveOptions)
       providers: ReadonlyArray<ServerProvider>,
     ) => providers.find((candidate) => candidate.instanceId === entry.providerInstanceId);
 
+    /** Leave enrolled waits cancellable while the source or a compatible peer is still starting. */
+    const awaitingInitialProbe = (entry: ProjectionThreadContinueAtReset) =>
+      Effect.gen(function* () {
+        if ((yield* Clock.monotonicTimeNanos) >= probeDeadline) return false;
+        const accounts = yield* readUsageSwitchAccounts(settings);
+        if (!accounts?.length) return false;
+        return awaitingUsageProbe(
+          entry.providerInstanceId,
+          accounts,
+          yield* providerRegistry.getProviders,
+        );
+      });
+
+    /** A successful dispatch can postpone an enrolled retry or turn a switch into a reset wait. */
+    const stillWaiting = (entry: ProjectionThreadContinueAtReset) =>
+      Effect.gen(function* () {
+        if (!entry.continueAtReset.accountSwitch) {
+          const accounts = yield* readUsageSwitchAccounts(settings);
+          if (
+            accounts &&
+            !accounts.some((account) => account.instanceId === entry.providerInstanceId)
+          ) {
+            return false;
+          }
+        }
+        const current = yield* sessions.getByThreadId({ threadId: entry.threadId });
+        return (
+          Option.isSome(current) &&
+          current.value.lastErrorAt === entry.lastErrorAt &&
+          waitsForUsage(current.value)
+        );
+      });
+
     /** The waits whose limit reset early, going by the readings the server already holds. */
     const listEarlyResets = (
       waiting: ReadonlyArray<ProjectionThreadContinueAtReset>,
@@ -215,6 +253,7 @@ const makeContinueAtResetSweeper = (options?: ContinueAtResetSweeperLiveOptions)
           resetEarly: true,
           createdAt,
         });
+        if (yield* stillWaiting(entry)) return false;
         yield* Effect.logInfo("thread.continue-at-reset.continued-early", {
           threadId: entry.threadId,
         });
@@ -249,6 +288,19 @@ const makeContinueAtResetSweeper = (options?: ContinueAtResetSweeperLiveOptions)
      */
     const continueThread = (entry: ProjectionThreadContinueAtReset) =>
       Effect.gen(function* () {
+        // A switch is due immediately and deliberately leaves the spent
+        // account. Its own block must not postpone an eligible replacement.
+        if (entry.continueAtReset.accountSwitch) {
+          yield* orchestrationEngine.dispatch({
+            type: "thread.continue-at-reset.fire",
+            commandId: CommandId.make(`server:usage-switch:${entry.threadId}:${entry.lastErrorAt}`),
+            threadId: entry.threadId,
+            lastErrorAt: entry.lastErrorAt,
+            messageId: MessageId.make(randomUUID()),
+            createdAt: new Date(yield* Clock.currentTimeMillis).toISOString(),
+          });
+          return !(yield* stillWaiting(entry));
+        }
         const block = yield* readBlock(entry);
         const nowMs = yield* Clock.currentTimeMillis;
         const createdAt = new Date(nowMs).toISOString();
@@ -288,6 +340,7 @@ const makeContinueAtResetSweeper = (options?: ContinueAtResetSweeperLiveOptions)
           messageId: MessageId.make(randomUUID()),
           createdAt,
         });
+        if (yield* stillWaiting(entry)) return false;
         yield* Effect.logInfo("thread.continue-at-reset.continued", { threadId: entry.threadId });
         if (Option.isSome(analytics)) {
           yield* analytics.value.record("provider.turn.usage_limit_continued", {
@@ -331,6 +384,7 @@ const makeContinueAtResetSweeper = (options?: ContinueAtResetSweeperLiveOptions)
         // rest continue once it's fully awake. Asked before each thread, as
         // the computer can sleep during the spacing.
         if (!(yield* systemWake.fullyAwake)) break;
+        if (yield* awaitingInitialProbe(entry)) continue;
         if (yield* early.has(entry) ? continueEarly(entry) : continueThread(entry)) continued += 1;
       }
       return continued;

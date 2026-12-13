@@ -1559,6 +1559,70 @@ it.layer(Layer.mergeAll(NodeServices.layer, ServerSettingsService.layerTest(), T
         );
       });
 
+      it("only restores Codex usage for the same selected workspace of a login", () => {
+        const signedIn = (...current: string[]) =>
+          ({
+            instanceId: ProviderInstanceId.make("codex"),
+            driver: ProviderDriverKind.make("codex"),
+            status: "ready",
+            enabled: true,
+            installed: true,
+            auth: {
+              status: "authenticated",
+              type: "chatgpt",
+              email: "same@example.com",
+              workspaces: ["personal", "team"].map((id) => ({ id, current: current.includes(id) })),
+            },
+            checkedAt: "2026-06-10T15:01:00.000Z",
+            version: "0.147.0",
+            models: [],
+            slashCommands: [],
+            skills: [],
+          }) as const satisfies ServerProvider;
+        const previous = {
+          ...signedIn("personal"),
+          checkedAt: "2026-06-10T15:00:00.000Z",
+          accountUsage: {
+            source: "codex-rate-limits",
+            checkedAt: "2026-06-10T15:00:00.000Z",
+            primaryLimitId: "codex",
+            limits: [
+              {
+                limitId: "codex",
+                secondary: {
+                  usedPercent: 9,
+                  remainingPercent: 91,
+                  windowDurationMins: 10_080,
+                  resetsAt: 1_781_168_400,
+                },
+              },
+            ],
+          },
+        } as const satisfies ServerProvider;
+
+        const { workspaces: _workspaces, ...login } = previous.auth;
+        const unlisted = { ...signedIn(), auth: login };
+        for (const next of [signedIn("team"), signedIn(), signedIn("personal", "team"), unlisted]) {
+          const merged = mergeProviderSnapshot(previous, next);
+          assert.strictEqual(merged.accountUsage, undefined);
+          assert.strictEqual(merged.auth.capabilities?.usage, undefined);
+        }
+        const same = mergeProviderSnapshot(previous, signedIn("personal"));
+        assert.deepStrictEqual(same.accountUsage, previous.accountUsage);
+        assert.strictEqual(same.auth.capabilities?.usage?.status, "verified");
+
+        // Older Codex versions may report no workspace list at all.
+        const previousUnlisted = { ...previous, auth: login };
+        assert.deepStrictEqual(
+          mergeProviderSnapshot(previousUnlisted, unlisted).accountUsage,
+          previous.accountUsage,
+        );
+        assert.strictEqual(
+          mergeProviderSnapshot(previousUnlisted, signedIn("team")).accountUsage,
+          undefined,
+        );
+      });
+
       it("never carries one account's usage to another with no email to compare", () => {
         const usage: ServerProviderAccountUsage = {
           source: "grok-billing",

@@ -267,6 +267,8 @@ export const ServerProviderUsageLimit = Schema.Struct({
   limitName: Schema.optional(TrimmedNonEmptyString),
   planType: Schema.optional(TrimmedNonEmptyString),
   rateLimitReachedType: Schema.optional(TrimmedNonEmptyString),
+  /** When Codex reported this refusal, independent of sparse updates to other fields. */
+  rateLimitReachedCheckedAt: Schema.optional(IsoDateTime),
   credits: Schema.optional(ServerProviderUsageCredits),
   individualLimit: Schema.optional(ServerProviderSpendControlLimit),
   /**
@@ -380,6 +382,10 @@ export const ServerProviderAccountUsage = Schema.Struct({
   ]),
   checkedAt: IsoDateTime,
   primaryLimitId: Schema.optional(TrimmedNonEmptyString),
+  /** A partial reading cannot establish all the limits needed for automatic account selection. */
+  pendingPlanRead: Schema.optionalKey(Schema.Literal(true)),
+  /** A separate Claude usage session confirmed the same owner as the chat. */
+  matchesChatAccount: Schema.optionalKey(Schema.Literal(true)),
   /**
    * Codex: whether the account may use its plan's included usage right now,
    * as the backend said on the last full read. Absent when it didn't say;
@@ -413,6 +419,8 @@ export const ServerProviderModel = Schema.Struct({
    * on it keeps it, options included.
    */
   keptForExistingPicks: Schema.optional(Schema.Boolean),
+  /** Listed for manual use because the CLI supports it, without a matching row from the account. */
+  fallbackOnly: Schema.optionalKey(Schema.Literal(true)),
   /** Compact catalog metadata line, e.g. "500K ctx · $2.00/M in · $6.00/M out". */
   metaLabel: Schema.optional(TrimmedNonEmptyString),
   /** Promotional pricing chip from the provider's catalog, e.g. "Free". */

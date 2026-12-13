@@ -1,6 +1,5 @@
 import type {
   MessageId,
-  MessageTrigger,
   OrchestrationMessage,
   OrchestrationSession,
   OrchestrationThread,
@@ -43,7 +42,6 @@ export function turnStartingMessage(
   return latestTurnStartFor(thread, sessionSlotParticipantId(session));
 }
 
-/** The newest user message that started a turn for `participantId` (null: the thread's own agent). */
 /** The message the newest turn for `participantId` was asked for with. */
 export function latestTurnStartFor(
   thread: OrchestrationThread,
@@ -69,11 +67,18 @@ export function userAskedForTurn(message: OrchestrationMessage): boolean {
 
 /**
  * A "continue where you left off" Threadlines sent by itself (a usage limit
- * reset, or a restart). The user's own message overtakes one still on its way
+ * reset, account switch or restart). The user's own message overtakes one still on its way
  * to the agent, which is then marked not sent.
  */
-export function isContinueTrigger(trigger: MessageTrigger | undefined): boolean {
-  return trigger === "usageLimitReset" || trigger === "serverRestart";
+export function isAutomaticContinue(
+  message: Pick<OrchestrationMessage, "trigger" | "agentModels">,
+): boolean {
+  return (
+    message.trigger === "usageLimitReset" ||
+    message.trigger === "serverRestart" ||
+    (message.trigger === "accountSwitch" &&
+      message.agentModels?.primary?.automaticSwitchFrom !== undefined)
+  );
 }
 
 export type RestartContinueVerdict =

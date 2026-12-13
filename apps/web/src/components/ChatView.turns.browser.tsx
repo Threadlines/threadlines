@@ -1365,6 +1365,98 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
     }
   });
 
+  function emitContinueAtReset(continueAtReset: { resetsAt: string; at: string } | null) {
+    rpcHarness.emitStreamValue(ORCHESTRATION_WS_METHODS.subscribeThread, {
+      kind: "event",
+      event: {
+        sequence: fixture.snapshot.snapshotSequence + 1,
+        eventId: EventId.make("evt-continue-at-reset"),
+        aggregateKind: "thread",
+        aggregateId: THREAD_ID,
+        occurredAt: NOW_ISO,
+        commandId: null,
+        causationEventId: null,
+        correlationId: null,
+        metadata: {},
+        type: "thread.continue-at-reset-set",
+        payload: {
+          threadId: THREAD_ID,
+          lastErrorAt: NOW_ISO,
+          continueAtReset,
+          updatedAt: NOW_ISO,
+        },
+      },
+    });
+  }
+
+  it("lets the user cancel a pending automatic switch before offering manual accounts", async () => {
+    const snapshot = createSnapshotForTargetUser({
+      targetMessageId: MessageId.make("msg-user-auto-switch"),
+      targetText: "continue this work",
+      sessionStatus: "error",
+    });
+    const mounted = await mountChatView({
+      viewport: PHONE_VIEWPORT,
+      configureFixture(next) {
+        const account = {
+          ...next.serverConfig.providers[0]!,
+          continuation: { groupKey: "shared" },
+        };
+        next.serverConfig = {
+          ...next.serverConfig,
+          providers: [
+            account,
+            { ...account, instanceId: ProviderInstanceId.make("alternate"), displayName: "Team" },
+          ],
+        };
+      },
+      snapshot: {
+        ...snapshot,
+        threads: snapshot.threads.map((thread) =>
+          thread.id === THREAD_ID && thread.session
+            ? {
+                ...thread,
+                session: {
+                  ...thread.session,
+                  lastError: "You've hit your weekly limit",
+                  lastErrorAt: NOW_ISO,
+                  lastErrorUsageLimit: {
+                    window: "weekly" as const,
+                    resetsAt: isoAt(3_600),
+                    pendingSwitch: "orReset" as const,
+                  },
+                },
+              }
+            : thread,
+        ),
+      },
+    });
+    try {
+      const cancel = page.getByRole("button", { name: "Cancel automatic switch" });
+      const manual = page.getByRole("button", { name: /Use .*Team/ });
+      const wait = page.getByRole("switch", { name: "Continue at reset" });
+      await expect.element(cancel).toBeVisible();
+      await expect.element(manual).not.toBeInTheDocument();
+      await expect.element(wait).not.toBeInTheDocument();
+      await cancel.click();
+      await vi.waitFor(() => {
+        expect(
+          wsRequests.find(
+            (request) =>
+              request._tag === ORCHESTRATION_WS_METHODS.dispatchCommand &&
+              request.type === "thread.continue-at-reset.set",
+          ),
+        ).toMatchObject({ threadId: THREAD_ID, lastErrorAt: NOW_ISO, enabled: false });
+      });
+      emitContinueAtReset(null);
+      await expect.element(cancel).not.toBeInTheDocument();
+      await expect.element(wait).not.toBeChecked();
+      await expect.element(manual).toBeVisible();
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
   it("keeps the usage limit notice through an attached file and flips Continue at reset", async () => {
     const resetsAt = isoAt(3_600);
     const snapshot = createSnapshotForTargetUser({
@@ -1422,27 +1514,7 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
         ).toMatchObject({ threadId: THREAD_ID, lastErrorAt: NOW_ISO, enabled: true });
       });
       // The server's answer changes nothing on the session but the wait.
-      rpcHarness.emitStreamValue(ORCHESTRATION_WS_METHODS.subscribeThread, {
-        kind: "event",
-        event: {
-          sequence: fixture.snapshot.snapshotSequence + 1,
-          eventId: EventId.make("evt-continue-at-reset-on"),
-          aggregateKind: "thread",
-          aggregateId: THREAD_ID,
-          occurredAt: NOW_ISO,
-          commandId: null,
-          causationEventId: null,
-          correlationId: null,
-          metadata: {},
-          type: "thread.continue-at-reset-set",
-          payload: {
-            threadId: THREAD_ID,
-            lastErrorAt: NOW_ISO,
-            continueAtReset: { resetsAt, at: isoAt(3_660) },
-            updatedAt: NOW_ISO,
-          },
-        },
-      });
+      emitContinueAtReset({ resetsAt, at: isoAt(3_660) });
       await expect.element(continueSwitch).toHaveAttribute("aria-checked", "true");
     } finally {
       await mounted.cleanup();

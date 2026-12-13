@@ -2660,8 +2660,19 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
         const routed = yield* resolveRoutableSession({
           threadId: input.threadId,
           operation: "ProviderService.sendTurn",
-          allowRecovery: true,
+          // Ordinary recovery can open an empty conversation after the
+          // reactor has checked the previous one. Never do that on a switch.
+          allowRecovery: input.requireSharedHistory !== true,
         });
+        if (
+          input.requireSharedHistory === true &&
+          (!routed.isActive || routed.instanceId !== input.modelSelection?.instanceId)
+        ) {
+          return yield* toValidationError(
+            "ProviderService.sendTurn",
+            "The prepared account or its conversation changed. No message was sent.",
+          );
+        }
         metricProvider = routed.adapter.provider;
         metricModel = input.modelSelection?.model;
         yield* Effect.annotateCurrentSpan({

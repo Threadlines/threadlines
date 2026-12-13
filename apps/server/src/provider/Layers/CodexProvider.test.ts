@@ -1,16 +1,20 @@
+import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
   ProviderDriverKind,
   ProviderInstanceId,
   type ServerProvider,
-  type ServerProviderAccountUsage,
+  ServerProviderAccountUsage,
 } from "@threadlines/contracts";
+import { selectUsageAccount } from "@threadlines/shared/usageAccountSelection";
 
 import {
   mergeCodexAccountUsageRateLimits,
   reconcileCodexSnapshotAccountUsage,
 } from "./CodexProvider.ts";
+
+const decodeAccountUsage = Schema.decodeUnknownSync(ServerProviderAccountUsage);
 
 describe("mergeCodexAccountUsageRateLimits", () => {
   const checkedAt = "2026-07-09T00:00:00.000Z";
@@ -32,7 +36,7 @@ describe("mergeCodexAccountUsageRateLimits", () => {
     ],
   };
 
-  it("creates a fresh snapshot when no usage exists yet", () => {
+  it("can display a first notification while waiting for a full plan reading", () => {
     expect(
       mergeCodexAccountUsageRateLimits(
         undefined,
@@ -45,6 +49,7 @@ describe("mergeCodexAccountUsageRateLimits", () => {
     ).toEqual({
       source: "codex-rate-limits",
       checkedAt,
+      pendingPlanRead: true,
       primaryLimitId: "codex",
       limits: [
         {
@@ -77,11 +82,107 @@ describe("mergeCodexAccountUsageRateLimits", () => {
           limitId: "codex",
           limitName: "Codex",
           primary: { usedPercent: 42, remainingPercent: 58, resetsAt: 1_783_100_000 },
-          secondary: { usedPercent: 50, remainingPercent: 50, resetsAt: 1_782_500_000 },
+          secondary: { ...currentUsage.limits[0]?.secondary, checkedAt: currentUsage.checkedAt },
         },
-        currentUsage.limits[1]!,
+        {
+          limitId: "gpt",
+          primary: { ...currentUsage.limits[1]?.primary, checkedAt: currentUsage.checkedAt },
+        },
       ],
     });
+  });
+
+  it("keeps a 15-minute-old week ineligible until the week itself is refreshed", () => {
+    const nowMs = Date.parse(checkedAt);
+    const earlier = new Date(nowMs - 15 * 60_000).toISOString();
+    const instanceId = ProviderInstanceId.make("codex");
+    const primary = { usedPercent: 20, resetsAt: nowMs / 1000 + 3600, windowDurationMins: 300 };
+    const secondary = {
+      usedPercent: 95,
+      resetsAt: nowMs / 1000 + 7200,
+      windowDurationMins: 10_080,
+    };
+    const previous: ServerProviderAccountUsage = {
+      source: "codex-rate-limits",
+      checkedAt: earlier,
+      primaryLimitId: "codex",
+      limits: [{ limitId: "codex", secondary: { ...secondary, remainingPercent: 5 } }],
+    };
+    function route(accountUsage: ServerProviderAccountUsage | undefined) {
+      return selectUsageAccount({
+        nowMs,
+        accounts: [{ instanceId, capPercent: 90 }],
+        selection: { instanceId, model: "gpt" },
+        runtimeMode: "approval-required",
+        providers: [
+          {
+            instanceId,
+            driver: ProviderDriverKind.make("codex"),
+            continuation: { groupKey: "shared" },
+            installed: true,
+            enabled: true,
+            version: null,
+            status: "ready",
+            auth: { status: "authenticated", type: "chatgpt", email: "test@example.invalid" },
+            checkedAt,
+            accountUsage,
+            models: [{ name: "GPT", slug: "gpt", isCustom: false, capabilities: null }],
+            slashCommands: [],
+            skills: [],
+          },
+        ],
+      });
+    }
+    const sessionOnly = mergeCodexAccountUsageRateLimits(previous, { primary }, checkedAt);
+    expect(route(sessionOnly)).toEqual({ kind: "unavailable" });
+    expect(sessionOnly?.limits[0]?.secondary?.checkedAt).toBe(earlier);
+    const refreshed = mergeCodexAccountUsageRateLimits(sessionOnly, { secondary }, checkedAt);
+    expect(route(refreshed)).toEqual({ kind: "selected", instanceId });
+    expect(previous.limits[0]?.secondary?.checkedAt).toBeUndefined();
+  });
+
+  it("preserves original window times on untouched limits and across successive notifications", () => {
+    const older = "2026-07-08T22:00:00.000Z";
+    const previous: ServerProviderAccountUsage = {
+      ...currentUsage,
+      limits: [
+        {
+          limitId: "codex",
+          primary: { usedPercent: 20, remainingPercent: 80 },
+          secondary: { usedPercent: 30, remainingPercent: 70, checkedAt: older },
+          scoped: [
+            { scopeLabel: "GPT", usedPercent: 20, remainingPercent: 80 },
+            { scopeLabel: "Other", usedPercent: 15, remainingPercent: 85, checkedAt: older },
+          ],
+        },
+      ],
+    };
+    const appended = mergeCodexAccountUsageRateLimits(
+      previous,
+      {
+        limitId: "new",
+        primary: { usedPercent: 15 },
+      },
+      checkedAt,
+    );
+    const retained = appended?.limits[0];
+    expect(retained?.primary?.checkedAt).toBe(previous.checkedAt);
+    expect(retained?.secondary?.checkedAt).toBe(older);
+    expect(retained?.scoped?.map((window) => window.checkedAt)).toEqual([
+      previous.checkedAt,
+      older,
+    ]);
+    const next = mergeCodexAccountUsageRateLimits(
+      appended,
+      {
+        limitId: "codex",
+        primary: { usedPercent: 40 },
+      },
+      "2026-07-09T00:01:00.000Z",
+    );
+    expect(next?.limits[0]?.secondary).toEqual(retained?.secondary);
+    expect(next?.limits[0]?.scoped).toEqual(retained?.scoped);
+    expect(next?.limits[1]?.primary?.checkedAt).toBe(checkedAt);
   });
 
   it("merges id-less updates into the primary limit", () => {
@@ -91,8 +192,14 @@ describe("mergeCodexAccountUsageRateLimits", () => {
       checkedAt,
     );
     expect(next?.limits[0]?.secondary).toEqual({ usedPercent: 61, remainingPercent: 39 });
-    expect(next?.limits[0]?.primary).toEqual(currentUsage.limits[0]?.primary);
-    expect(next?.limits[1]).toEqual(currentUsage.limits[1]);
+    expect(next?.limits[0]?.primary).toEqual({
+      ...currentUsage.limits[0]?.primary,
+      checkedAt: currentUsage.checkedAt,
+    });
+    expect(next?.limits[1]).toEqual({
+      limitId: "gpt",
+      primary: { ...currentUsage.limits[1]?.primary, checkedAt: currentUsage.checkedAt },
+    });
   });
 
   it("appends updates that reference a limit not seen before", () => {
@@ -284,6 +391,273 @@ describe("reconcileCodexSnapshotAccountUsage", () => {
     };
   }
 
+  const probeAt = "2026-07-09T00:00:00.000Z";
+  const liveAt = "2026-07-09T00:00:05.000Z";
+  const nowMs = Date.parse(liveAt);
+  const plan = {
+    limitId: "codex",
+    primary: {
+      usedPercent: 12,
+      remainingPercent: 88,
+      windowDurationMins: 300,
+      resetsAt: nowMs / 1000 + 3600,
+    },
+    secondary: {
+      usedPercent: 89,
+      remainingPercent: 11,
+      windowDurationMins: 10_080,
+      resetsAt: nowMs / 1000 + 86_400,
+    },
+  };
+  const probeUsage: ServerProviderAccountUsage = {
+    source: "codex-rate-limits",
+    checkedAt: probeAt,
+    primaryLimitId: "codex",
+    limits: [plan],
+  };
+
+  function route(provider: ServerProvider) {
+    const { instanceId } = provider;
+    return selectUsageAccount({
+      nowMs,
+      accounts: [{ instanceId, capPercent: 90 }],
+      selection: { instanceId, model: "gpt" },
+      runtimeMode: "approval-required",
+      providers: [
+        {
+          ...provider,
+          continuation: { groupKey: "shared" },
+          models: [{ name: "GPT", slug: "gpt", isCustom: false, capabilities: null }],
+        },
+      ],
+    });
+  }
+
+  it.each(["primary", "secondary"] as const)(
+    "protects the cap when a newer %s update races a full probe",
+    (slot) => {
+      const probe = makeProviderSnapshot(probeUsage);
+      const before = { ...probeUsage, checkedAt: "2026-07-08T23:45:00.000Z" };
+      const updated = { ...plan[slot], usedPercent: 91, remainingPercent: 9 };
+      const live = makeProviderSnapshot(
+        mergeCodexAccountUsageRateLimits(before, { [slot]: updated }, liveAt),
+      );
+      const reconciled = reconcileCodexSnapshotAccountUsage(live, probe);
+      expect(route(probe).kind).toBe("selected");
+      expect(route(reconciled).kind).toBe("unavailable");
+      expect(reconciled.accountUsage?.limits[0]).toEqual({
+        ...plan,
+        [slot]: { ...updated, checkedAt: liveAt },
+      });
+    },
+  );
+
+  const refusal = "workspace_member_usage_limit_reached";
+  it.each([
+    { limitId: "codex", withWeek: false },
+    { limitId: "codex", withWeek: true },
+    { limitId: "feature", withWeek: false },
+  ])(
+    "keeps a newer rolling refusal for $limitId with week = $withWeek",
+    ({ limitId, withWeek }) => {
+      const refusedAt = "2026-07-09T00:00:02.000Z";
+      const live = makeProviderSnapshot(
+        mergeCodexAccountUsageRateLimits(
+          probeUsage,
+          {
+            limitId,
+            rateLimitReachedType: refusal,
+            ...(withWeek ? { secondary: plan.secondary } : {}),
+          },
+          refusedAt,
+        ),
+      );
+      const probe = makeProviderSnapshot(probeUsage);
+      const reconciled = reconcileCodexSnapshotAccountUsage(live, probe);
+      expect(route(probe).kind).toBe("selected");
+      expect(route(live).kind).toBe("unavailable");
+      expect(route(reconciled).kind).toBe("unavailable");
+      const decoded = decodeAccountUsage(reconciled.accountUsage);
+      expect(decoded.limits.find((limit) => limit.limitId === limitId)).toMatchObject({
+        rateLimitReachedType: refusal,
+        rateLimitReachedCheckedAt: refusedAt,
+      });
+      const earlier = makeProviderSnapshot({
+        ...probeUsage,
+        checkedAt: "2026-07-09T00:00:01.000Z",
+      });
+      const stillBlocked = reconcileCodexSnapshotAccountUsage(
+        makeProviderSnapshot(decoded),
+        earlier,
+      );
+      expect(route(stillBlocked).kind).toBe("unavailable");
+      const fresh = makeProviderSnapshot({ ...probeUsage, checkedAt: liveAt });
+      expect(reconcileCodexSnapshotAccountUsage(stillBlocked, fresh)).toBe(fresh);
+      expect(route(fresh).kind).toBe("selected");
+    },
+  );
+
+  it.each(["codex", "feature"])(
+    "does not revive an older rolling refusal when a newer window keeps %s",
+    (limitId) => {
+      const earlier = "2026-07-08T23:59:00.000Z";
+      const previous = {
+        ...probeUsage,
+        checkedAt: earlier,
+        limits:
+          limitId === "codex"
+            ? [{ ...plan, rateLimitReachedType: refusal }]
+            : [plan, { limitId, rateLimitReachedType: refusal }],
+      };
+      const live = makeProviderSnapshot(
+        mergeCodexAccountUsageRateLimits(
+          previous,
+          {
+            limitId,
+            rateLimitReachedType: null,
+            spendControlReached: false,
+            primary: plan.primary,
+          },
+          liveAt,
+        ),
+      );
+      // A null in a sparse event and an explicit spend-control recovery do
+      // not clear a different refusal. The full probe between the two can.
+      expect(route(live).kind).toBe("unavailable");
+      const current = live.accountUsage?.limits.find((limit) => limit.limitId === limitId);
+      expect(current?.rateLimitReachedCheckedAt).toBe(earlier);
+      const merged = reconcileCodexSnapshotAccountUsage(live, makeProviderSnapshot(probeUsage));
+      const retained = merged.accountUsage?.limits.find((limit) => limit.limitId === limitId);
+      expect(retained?.primary?.checkedAt).toBe(liveAt);
+      expect(retained?.rateLimitReachedType).toBeUndefined();
+      expect(retained?.rateLimitReachedCheckedAt).toBeUndefined();
+      expect(route(merged).kind).toBe("selected");
+    },
+  );
+
+  it("keeps a weekly reset and respects a newer session timestamp on the probe", () => {
+    const expired = {
+      ...plan.secondary,
+      usedPercent: 100,
+      remainingPercent: 0,
+      resetsAt: nowMs / 1000 - 1,
+    };
+    const reset = { ...plan.secondary, usedPercent: 1, remainingPercent: 99 };
+    const session = { ...plan.primary, checkedAt: liveAt };
+    const probe = makeProviderSnapshot({
+      ...probeUsage,
+      limits: [{ ...plan, primary: session, secondary: expired }],
+    });
+    const live = makeProviderSnapshot({
+      ...probeUsage,
+      checkedAt: liveAt,
+      limits: [
+        {
+          ...plan,
+          primary: {
+            ...plan.primary,
+            usedPercent: 91,
+            remainingPercent: 9,
+            checkedAt: "2026-07-09T00:00:02.000Z",
+          },
+          secondary: reset,
+        },
+      ],
+    });
+    const reconciled = reconcileCodexSnapshotAccountUsage(live, probe);
+    expect(route(probe).kind).toBe("unavailable");
+    expect(route(reconciled).kind).toBe("selected");
+    expect(reconciled.accountUsage?.limits[0]).toEqual({
+      ...plan,
+      primary: session,
+      secondary: { ...reset, checkedAt: liveAt },
+    });
+  });
+
+  it("keeps a newer window the probe omitted without promoting an unconfirmed plan", () => {
+    const live = makeProviderSnapshot({ ...probeUsage, checkedAt: liveAt });
+    const partial = makeProviderSnapshot({
+      ...probeUsage,
+      limits: [{ limitId: "codex", primary: plan.primary }],
+    });
+    const expected = { ...plan.secondary, checkedAt: liveAt };
+    const merged = reconcileCodexSnapshotAccountUsage(live, partial);
+    expect(merged.accountUsage?.limits[0]?.secondary).toEqual(expected);
+    expect(route(merged).kind).toBe("selected");
+    for (const missing of [
+      makeProviderSnapshot(undefined),
+      makeProviderSnapshot({ ...probeUsage, limits: [] }),
+      makeProviderSnapshot({ ...probeUsage, limits: [{ limitId: "feature" }] }),
+      makeProviderSnapshot({
+        source: "codex-rate-limits",
+        checkedAt: probeAt,
+        limits: [{ limitId: "feature" }],
+      }),
+    ]) {
+      const result = reconcileCodexSnapshotAccountUsage(live, missing);
+      expect(
+        result.accountUsage?.limits.find((limit) => limit.limitId === "codex")?.secondary,
+      ).toEqual(expected);
+      expect(result.accountUsage?.pendingPlanRead).toBe(true);
+      expect(route(result).kind).toBe("unavailable");
+    }
+  });
+
+  it("does not refresh an old week when a newer session survives the probe", () => {
+    const staleAt = "2026-07-08T23:45:00.000Z";
+    const live = makeProviderSnapshot(
+      mergeCodexAccountUsageRateLimits(
+        { ...probeUsage, checkedAt: staleAt },
+        { primary: plan.primary },
+        liveAt,
+      ),
+    );
+    const probe = makeProviderSnapshot({
+      ...probeUsage,
+      limits: [{ ...plan, secondary: { ...plan.secondary, checkedAt: staleAt } }],
+    });
+    const reconciled = reconcileCodexSnapshotAccountUsage(live, probe);
+    expect(reconciled.accountUsage?.limits[0]?.primary?.checkedAt).toBe(liveAt);
+    expect(reconciled.accountUsage?.limits[0]?.secondary?.checkedAt).toBe(staleAt);
+    expect(route(reconciled).kind).toBe("unavailable");
+  });
+
+  it("does not promote the first feature reading when a partial probe keeps its spend check", () => {
+    const live = makeProviderSnapshot(
+      mergeCodexAccountUsageRateLimits(
+        undefined,
+        {
+          limitId: "feature",
+          spendControlReached: false,
+          secondary: { usedPercent: 8, windowDurationMins: 10080, resetsAt: 1783555200 },
+        },
+        "2026-07-09T00:00:05Z",
+      ),
+    );
+    const partial = makeProviderSnapshot({
+      source: "codex-rate-limits",
+      checkedAt: "2026-07-09T00:00:00Z",
+      limits: [
+        {
+          limitId: "feature",
+          secondary: {
+            usedPercent: 8,
+            remainingPercent: 92,
+            windowDurationMins: 10080,
+            resetsAt: 1783555200,
+          },
+        },
+      ],
+    });
+    expect(reconcileCodexSnapshotAccountUsage(live, partial).accountUsage?.pendingPlanRead).toBe(
+      true,
+    );
+    const full = makeProviderSnapshot({ ...partial.accountUsage!, primaryLimitId: "feature" });
+    expect(
+      reconcileCodexSnapshotAccountUsage(live, full).accountUsage?.pendingPlanRead,
+    ).toBeUndefined();
+  });
+
   it("keeps a live spend-control block when an older probe returns empty limits or omits the limit ID", () => {
     const live = makeProviderSnapshot({
       source: "codex-rate-limits",
@@ -312,6 +686,13 @@ describe("reconcileCodexSnapshotAccountUsage", () => {
     );
     const reconciledUndefined = reconcileCodexSnapshotAccountUsage(live, probeWithoutUsage);
     expect(reconciledUndefined.accountUsage?.limits).toEqual(live.accountUsage?.limits);
+
+    // A probe without a selected workspace cannot inherit another workspace's spend controls.
+    const personal = {
+      ...live,
+      auth: { ...live.auth, workspaces: [{ id: "personal", current: true }] },
+    };
+    expect(reconcileCodexSnapshotAccountUsage(personal, probeWithoutUsage)).toBe(probeWithoutUsage);
   });
 
   it("keeps a live spend-control block that arrived while an older probe was in flight", () => {

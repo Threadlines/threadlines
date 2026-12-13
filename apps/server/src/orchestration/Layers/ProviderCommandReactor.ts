@@ -83,6 +83,7 @@ import { secretRequestNotesFor } from "@threadlines/shared/secretRequestState";
 import { secretRequestNote } from "@threadlines/shared/secretRequests";
 import { isAgentOrigin } from "@threadlines/shared/roomAgentRequests";
 import { exceedsRuntimeMode, saferRuntimeMode } from "@threadlines/shared/runtimeMode";
+import { selectUsageAccount } from "@threadlines/shared/usageAccountSelection";
 import { isOutsideMarked, outsideCeilingDetail, outsideWorkOf } from "../outsideTurns.ts";
 import { settingsChangeNote } from "../../settingsChanges/settingsChangeNotes.ts";
 import {
@@ -165,7 +166,9 @@ import {
   withRequesterQuestions,
 } from "../requesterQuestions.ts";
 import { agentMessageFrame, buildRoomCatchUp } from "../roomCatchUp.ts";
-import { isContinueTrigger, latestTurnStartFor } from "../continueTurns.ts";
+import { isAutomaticContinue, latestTurnStartFor } from "../continueTurns.ts";
+import { sentAgentModel } from "../messageAgentModels.ts";
+import { awaitingUsageProbe, STARTUP_PROBE_GRACE_NS, usageBinding } from "../usageRouting.ts";
 
 import { pauseActiveThreadGoalForStop } from "../threadGoalLifecycle.ts";
 import { canReplaceThreadTitle } from "../threadTitle.ts";
@@ -209,6 +212,7 @@ import {
   type ProviderCommandReactorShape,
 } from "../Services/ProviderCommandReactor.ts";
 import {
+  readUsageSwitchAccounts,
   resolveSourceControlWriterModelSelection,
   ServerSettingsService,
 } from "../../serverSettings.ts";
@@ -310,6 +314,17 @@ const PASS_NOT_SENT_DETAIL =
 const PASS_ABOVE_CEILING_DETAIL =
   "This message the lead chat passed on wasn't sent: this thread has more access than the lead chat now. Send it yourself to run it.";
 
+const ACCESS_CEILING_REFUSAL = "turn-access-ceiling";
+
+/** An automatic switch must leave the message unsent when the provider loses history. */
+const sharedHistoryError = (provider?: string) =>
+  new ProviderAdapterRequestError({
+    provider: providerErrorLabel(provider),
+    method: "thread.turn.start",
+    detail:
+      "Couldn't reopen the full conversation on this account. Choose an account before continuing.",
+  });
+
 /** One ensure call's launch mark: its generation and instance, once marked. */
 interface SessionLaunch {
   generation: number | null;
@@ -318,6 +333,8 @@ interface SessionLaunch {
 
 interface EnsureSessionOptions {
   readonly modelSelection?: ModelSelection;
+  /** Only the first message can start without a native conversation to reopen. */
+  readonly automaticSwitch?: "first" | "resume";
   readonly excludeContextSeedMessageId?: MessageId;
   /** Keep the projected startup state until a requested turn reaches the
    *  provider. Idle session recycling must settle back to ready. */
@@ -1731,6 +1748,7 @@ const make = Effect.gen(function* () {
       return yield* new ProviderAdapterRequestError({
         provider: providerErrorLabel(undefined),
         method: "thread.turn.start",
+        code: ACCESS_CEILING_REFUSAL,
         detail: `This message from ${outsideCeiling.name} wasn't sent: the thread's access was raised above what it may use.`,
       });
     }
@@ -1739,6 +1757,7 @@ const make = Effect.gen(function* () {
       return yield* new ProviderAdapterRequestError({
         provider: providerErrorLabel(undefined),
         method: "thread.turn.start",
+        code: ACCESS_CEILING_REFUSAL,
         detail: PASS_ABOVE_CEILING_DETAIL,
       });
     }
@@ -1747,6 +1766,7 @@ const make = Effect.gen(function* () {
       return yield* new ProviderAdapterRequestError({
         provider: providerErrorLabel(undefined),
         method: "thread.turn.start",
+        code: ACCESS_CEILING_REFUSAL,
         detail: requestCeilingRefusalWords(thread.title),
       });
     }
@@ -2056,6 +2076,23 @@ const make = Effect.gen(function* () {
     // non-portable resume cursor.
     const isSeededHandoff =
       currentInfo === undefined || (instanceSwitchRequested && !sharesResumeState);
+    const requireResume = options?.automaticSwitch === "resume";
+    if (options?.automaticSwitch && (isSeededHandoff || (requireResume && !sharesResumeState))) {
+      return yield* new ProviderAdapterRequestError({
+        provider: preferredProvider,
+        method: "thread.turn.start",
+        detail:
+          "The accounts no longer share this conversation. Choose an account before continuing.",
+      });
+    }
+    if (
+      requireResume &&
+      (activeSession?.resumeFailed === true ||
+        activeSession?.sessionPersistenceDisabled === true ||
+        (adoptedEarlySession !== undefined && adoptedEarlySession.resumed !== true))
+    ) {
+      return yield* sharedHistoryError(preferredProvider);
+    }
     const effectiveCwd =
       project?.kind === "general-chat"
         ? yield* ensureGeneralChatThreadScratchCwd({
@@ -2110,6 +2147,7 @@ const make = Effect.gen(function* () {
       providerInstanceId: desiredInstanceId,
       ...(effectiveCwd ? { cwd: effectiveCwd } : {}),
       modelSelection: desiredModelSelection,
+      ...(requireResume ? { resumePolicy: "required" as const } : {}),
       ...(input?.resumeCursor !== undefined ? { resumeCursor: input.resumeCursor } : {}),
       ...(input?.contextSeed !== undefined ? { contextSeed: input.contextSeed } : {}),
       ...(input?.forkFrom !== undefined ? { forkFrom: input.forkFrom } : {}),
@@ -2184,7 +2222,8 @@ const make = Effect.gen(function* () {
     // history to its next turn (see `owedHistorySeeds`).
     const noteResumeFailure = (session: ProviderSession) =>
       Effect.sync(() => {
-        if (session.resumeFailed === true) {
+        // A required resume also needs affirmative confirmation from startSession.
+        if (session.resumeFailed === true || (requireResume && session.resumed !== true)) {
           owedHistorySeeds.set(sessionKey, {
             driverKind: desiredDriverKind,
             cwd: effectiveCwd,
@@ -3180,6 +3219,7 @@ const make = Effect.gen(function* () {
 
   const buildSendTurnRequestForThread = Effect.fnUntraced(function* (input: {
     readonly threadId: ThreadId;
+    readonly requireSharedHistory?: boolean;
     readonly messageId: MessageId;
     readonly providerMessageId?: MessageId;
     readonly messageText: string;
@@ -3232,12 +3272,36 @@ const make = Effect.gen(function* () {
     // The fork's summarized source, when no prompt carrying it went out yet
     // (its first message went as the agent's own command, or never out): a
     // later turn carries it. Its seed outcome is recorded once one did.
-    const owedForkContextText =
+    const owedForkContext =
       !isForkInitialTurn &&
       forkContextActivity !== undefined &&
       isThreadForkContextPayload(forkContextActivity.payload) &&
       !thread.activities.some((activity) => activity.kind === ThreadForkSeedOutcomeActivityKind)
-        ? withContextSeedPreamble(forkContextActivity.payload.contextText, undefined)
+        ? forkContextActivity.payload
+        : undefined;
+    const sessionKey = participantSessionKey(input.threadId, input.participantId);
+    const requireResume =
+      input.requireSharedHistory === true &&
+      (thread.messages.some((message) => message.id !== input.messageId) ||
+        thread.latestTurn !== null ||
+        thread.session?.providerThreadId != null ||
+        owesMovedConversation(thread, input.participantId));
+    // Keep a pending summary for a manual turn, before any automatic restart
+    // can replace its runtime, consume the fork or drop the old cursor.
+    if (
+      input.requireSharedHistory &&
+      (owedHistorySeeds.has(sessionKey) ||
+        forkContext !== undefined ||
+        owedForkContext !== undefined ||
+        input.providerContext !== undefined ||
+        (owesMovedConversation(thread, input.participantId) &&
+          movedNativeSessionOf(thread, input.participantId) !== "carried"))
+    ) {
+      return yield* sharedHistoryError(thread.session?.providerName ?? undefined);
+    }
+    const owedForkContextText =
+      owedForkContext !== undefined
+        ? withContextSeedPreamble(owedForkContext.contextText, undefined)
         : undefined;
     const sourceThread = forkContext ? yield* resolveThread(forkContext.sourceThreadId) : undefined;
 
@@ -3270,7 +3334,6 @@ const make = Effect.gen(function* () {
       }
     }
 
-    const sessionKey = participantSessionKey(input.threadId, input.participantId);
     // Read from the stored message, which keeps it for good: a retry or a
     // resend of a pass carries no origin on its turn.
     const storedMessage = thread.messages.find((message) => message.id === input.messageId);
@@ -3286,6 +3349,9 @@ const make = Effect.gen(function* () {
       });
     }
     const ensured = yield* ensureSessionForThread(input.threadId, input.createdAt, {
+      ...(input.requireSharedHistory
+        ? { automaticSwitch: requireResume ? "resume" : "first" }
+        : {}),
       participantId: input.participantId,
       // Ordinary Send reuses the freshly read thread; a fork's first turn
       // awaited source-thread and capability lookups, so refresh launch settings.
@@ -3318,6 +3384,7 @@ const make = Effect.gen(function* () {
       return yield* new ProviderAdapterRequestError({
         provider: providerErrorLabel(activeSession.provider),
         method: "thread.turn.start",
+        code: ACCESS_CEILING_REFUSAL,
         detail: `This message from ${input.fromOutside.name} wasn't sent: the agent here still runs with more access than it may use.`,
       });
     }
@@ -3337,6 +3404,7 @@ const make = Effect.gen(function* () {
       return yield* new ProviderAdapterRequestError({
         provider: providerErrorLabel(activeSession?.provider),
         method: "thread.turn.start",
+        code: ACCESS_CEILING_REFUSAL,
         detail: PASS_ABOVE_CEILING_DETAIL,
       });
     }
@@ -3361,6 +3429,7 @@ const make = Effect.gen(function* () {
       return yield* new ProviderAdapterRequestError({
         provider: providerErrorLabel(activeSession?.provider),
         method: "thread.turn.start",
+        code: ACCESS_CEILING_REFUSAL,
         detail: requestCeilingRefusalWords(latestForCeiling.title),
       });
     }
@@ -3443,6 +3512,18 @@ const make = Effect.gen(function* () {
       });
     }
     const owed = owedHistorySeeds.get(sessionKey);
+    // A late resume failure can leave a fresh runtime and a new history debt.
+    // Refuse before building a recap or handing the message to that runtime.
+    if (
+      input.requireSharedHistory &&
+      (owed !== undefined ||
+        activeSession === undefined ||
+        activeSession.resumeFailed === true ||
+        activeSession.sessionPersistenceDisabled === true ||
+        activeSession.providerInstanceId !== input.modelSelection?.instanceId)
+    ) {
+      return yield* sharedHistoryError(activeSession?.provider);
+    }
     const owedCandidate = owed !== undefined && !owed.claimed ? owed : undefined;
     // Paid with the whole conversation as the summary (above): the note only
     // introduces the room, from where the summary ends.
@@ -3842,6 +3923,7 @@ const make = Effect.gen(function* () {
         : requestedModelSelection);
 
     return {
+      runtimeMode: activeSession?.runtimeMode ?? thread.runtimeMode,
       /** It goes with more than its words: one-time context a resend wouldn't carry. */
       carriesMore:
         oneTimeProviderContextParts.length > 0 ||
@@ -3849,6 +3931,7 @@ const make = Effect.gen(function* () {
         contextAttachments.length > 0,
       request: {
         threadId: sessionKey,
+        ...(requireResume ? { requireSharedHistory: true as const } : {}),
         messageId: input.providerMessageId ?? input.messageId,
         ...(normalizedInput ? { input: normalizedInput } : {}),
         ...(normalizedAttachments.length > 0 ? { attachments: normalizedAttachments } : {}),
@@ -4551,6 +4634,41 @@ const make = Effect.gen(function* () {
     );
   });
 
+  /** Recheck the prepared account after startup and checkpointing, without rerouting. */
+  const canSendOnPreparedAccount = Effect.fnUntraced(function* (
+    binding: ReturnType<typeof usageBinding> | undefined,
+    selection: ModelSelection | undefined,
+    runtimeMode: RuntimeMode,
+  ) {
+    if (!binding || !selection || Option.isNone(providerRegistry)) return false;
+    const sourceId = binding.sourceInstanceId;
+    const accounts = yield* readUsageSwitchAccounts(serverSettingsService);
+    if (!accounts?.some((account) => account.instanceId === sourceId)) return false;
+    const providers = yield* providerRegistry.value.getProviders;
+    const sources = providers.filter((provider) => provider.instanceId === sourceId);
+    const source = sources[0];
+    const target = providers.find((provider) => provider.instanceId === selection.instanceId);
+    if (
+      sources.length !== 1 ||
+      !source?.continuation?.groupKey ||
+      source.driver !== target?.driver ||
+      source.continuation.groupKey !== target.continuation?.groupKey ||
+      binding.fingerprint !== usageBinding(providers, sourceId, selection.instanceId).fingerprint
+    ) {
+      return false;
+    }
+    const checked = selectUsageAccount({
+      accounts,
+      providers,
+      selection,
+      runtimeMode,
+      nowMs: yield* Clock.currentTimeMillis,
+      onlyCurrent: true,
+      sourceInstanceId: sourceId,
+    });
+    return checked.kind === "selected" && checked.instanceId === selection.instanceId;
+  });
+
   const processTurnStartRequested = Effect.fn("processTurnStartRequested")(function* (
     event: Extract<ProviderIntentEvent, { type: "thread.turn-start-requested" }>,
   ) {
@@ -4829,22 +4947,24 @@ const make = Effect.gen(function* () {
     // A turn that could not start: a message that never reached the agent
     // is marked first, so whoever watches the thread stop working (an outside
     // agent's thread_wait) already sees it unsent; then the failure is
-    // reported and its hand-off ends. `beforeSend`: it failed before the
-    // provider was given the turn, so its text went nowhere.
-    const reportFailedStart = (cause: Cause.Cause<unknown>, beforeSend: boolean) => {
+    // reported and its hand-off ends. Only preparation can safely restore a
+    // separate reset wait. A failed send might have lost its acknowledgement.
+    type FailurePhase = "preparing" | "sending" | "accepted";
+    const reportFailedStart = (cause: Cause.Cause<unknown>, phase: FailurePhase) => {
       if (Cause.hasInterruptsOnly(cause)) return handleTurnStartFailure(cause);
       const detail = formatFailureDetail(cause);
+      const unacknowledged = phase !== "accepted";
       const mark = detail.includes(PASS_ABOVE_CEILING_DETAIL)
         ? markNotRun("ceiling")
-        : beforeSend
+        : unacknowledged
           ? markNotRun("failed")
           : Effect.void;
       // Only a turn the provider never took: one it took ends (and settles
       // what it owes) by its own turn end, whatever failed after. A child's
       // report goes back to the front of the queue, before the failure is
       // recorded, so a stop in between can't leave it out of the queue.
-      const reportStart = beforeSend && message.fromThread?.kind === "report";
-      return mark.pipe(
+      const reportStart = unacknowledged && message.fromThread?.kind === "report";
+      const failed = mark.pipe(
         Effect.andThen(
           reportStart
             ? takeBackReportStart(event.payload.threadId, event.payload.messageId, "failed-start")
@@ -4853,13 +4973,47 @@ const make = Effect.gen(function* () {
         Effect.andThen(handleTurnStartFailure(cause)),
         Effect.andThen(failHandOffForFailedStart(detail)),
         Effect.andThen(
-          beforeSend && !reportStart ? settleChildWorkForUnstartedTurn(detail) : Effect.void,
+          unacknowledged && !reportStart ? settleChildWorkForUnstartedTurn(detail) : Effect.void,
         ),
       );
+      const { chainEpoch, usageBinding, threadId, messageId } = event.payload;
+      if (
+        phase !== "preparing" ||
+        message.agentModels?.primary?.resetAfterSwitch === undefined ||
+        usageBinding === undefined ||
+        chainEpoch === undefined ||
+        Cause.hasInterrupts(cause) ||
+        cause.reasons.some(
+          (reason) =>
+            Cause.isFailReason(reason) &&
+            isProviderAdapterRequestError(reason.error) &&
+            reason.error.code === ACCESS_CEILING_REFUSAL,
+        )
+      )
+        return failed;
+      return Effect.gen(function* () {
+        if (yield* stoppedSinceRequested) return;
+        // The decider checks ownership again atomically and keeps held child
+        // requests alive only if the original reset wait can be restored.
+        const restored = yield* orchestrationEngine
+          .dispatch({
+            type: "thread.continue-at-reset.skip",
+            commandId: serverCommandId("restore-usage-reset"),
+            threadId,
+            messageId,
+            restoreReset: { chainEpoch, detail },
+            createdAt: yield* nowIso,
+          })
+          .pipe(
+            Effect.as(true),
+            Effect.orElseSucceed(() => false),
+          );
+        if (!restored) yield* failed;
+      });
     };
 
-    const recoverTurnStartFailure = (cause: Cause.Cause<unknown>, beforeSend: boolean) =>
-      reportFailedStart(cause, beforeSend).pipe(
+    const recoverTurnStartFailure = (cause: Cause.Cause<unknown>, phase: FailurePhase) =>
+      reportFailedStart(cause, phase).pipe(
         Effect.catchCause((recoveryCause) =>
           Effect.logWarning("provider command reactor failed to recover turn start failure", {
             eventType: event.type,
@@ -4913,7 +5067,7 @@ const make = Effect.gen(function* () {
      * afresh, like Stop: the user may have written while this was prepared.
      */
     const continueOvertaken = Effect.gen(function* () {
-      if (!isContinueTrigger(message.trigger)) {
+      if (!isAutomaticContinue(message)) {
         return false;
       }
       const latest = yield* resolveThread(event.payload.threadId);
@@ -5063,7 +5217,9 @@ const make = Effect.gen(function* () {
       const setupChanged =
         beforeRestore?.worktreePath && gitWorkflow.storedWorktreeOwner
           ? yield* restoreForTurn(beforeRestore).pipe(
-              Effect.catchCause((cause) => reportFailedStart(cause, true).pipe(Effect.as(null))),
+              Effect.catchCause((cause) =>
+                reportFailedStart(cause, "preparing").pipe(Effect.as(null)),
+              ),
             )
           : false;
       if (setupChanged === null) return;
@@ -5095,6 +5251,7 @@ const make = Effect.gen(function* () {
                 ? { providerMessageId: event.payload.providerMessageId }
                 : {}),
               messageText: message.text,
+              requireSharedHistory: event.payload.requireSharedHistory === true,
               ...(message.attachments !== undefined ? { attachments: message.attachments } : {}),
               ...(event.payload.skills !== undefined ? { skills: event.payload.skills } : {}),
               ...(event.payload.providerContext !== undefined
@@ -5164,7 +5321,7 @@ const make = Effect.gen(function* () {
                   : Effect.void,
               ),
               Effect.catchCause((cause) =>
-                reportFailedStart(cause, true).pipe(Effect.as(Option.none())),
+                reportFailedStart(cause, "preparing").pipe(Effect.as(Option.none())),
               ),
             );
 
@@ -5501,7 +5658,6 @@ const make = Effect.gen(function* () {
           turnRequest.modelSelection,
         );
       }
-      yield* historyDebtClaimed;
       const resend =
         origin === "person" && !carriesMore
           ? {
@@ -5531,6 +5687,30 @@ const make = Effect.gen(function* () {
             currentMessageId: message.id,
             participantId: event.payload.participantId ?? null,
           }));
+      // A first message can switch accounts too. Its usage check does not
+      // depend on having an earlier conversation for the provider to resume.
+      const hasUsageSource = event.payload.usageBinding !== undefined;
+      if (
+        (event.payload.requireSharedHistory || hasUsageSource) &&
+        !(yield* canSendOnPreparedAccount(
+          event.payload.usageBinding,
+          turnRequest.modelSelection,
+          preparedTurn.sendTurnRequest.runtimeMode,
+        ))
+      ) {
+        yield* checkpointHandover.clearPreTurn(event.payload.threadId);
+        return yield* recoverTurnStartFailure(
+          Cause.fail(
+            new ProviderAdapterRequestError({
+              provider: providerErrorLabel(thread.session?.providerName ?? undefined),
+              method: "thread.turn.start",
+              detail: "This account is no longer eligible. Check Usage or choose another account.",
+            }),
+          ),
+          "preparing",
+        );
+      }
+      yield* historyDebtClaimed;
       agentGitGuardLookup.setActiveTurn(turnRequest.threadId, {
         token: activeGitTurnToken,
         origin,
@@ -5542,6 +5722,8 @@ const make = Effect.gen(function* () {
       yield* providerService
         .sendTurn({
           ...turnRequest,
+          // Even a first send must stay on the active account we just checked.
+          ...(hasUsageSource ? { requireSharedHistory: true as const } : {}),
           requestedAt,
           origin,
           lane: "main",
@@ -5656,7 +5838,11 @@ const make = Effect.gen(function* () {
             (providerTookTurn
               ? Effect.void
               : checkpointHandover.clearPreTurn(event.payload.threadId)
-            ).pipe(Effect.andThen(recoverTurnStartFailure(cause, !providerTookTurn))),
+            ).pipe(
+              Effect.andThen(
+                recoverTurnStartFailure(cause, providerTookTurn ? "accepted" : "sending"),
+              ),
+            ),
           ),
           Effect.forkScoped,
         );
@@ -7244,8 +7430,8 @@ const make = Effect.gen(function* () {
             } else if (delivery === "start") {
               // Persist the answer through the normal turn path. If starting
               // the provider fails, the transcript keeps the reply for Retry.
-              // An outside agent's answer is its turn, with its ceiling
-              // checked again at launch; it passes over its own question.
+              // Both local and outside answers pass only their own open
+              // question. An outside agent's ceiling is checked again at launch.
               yield* orchestrationEngine.dispatch({
                 type: "thread.turn.start",
                 commandId: CommandId.make(`question-answer-start:${event.payload.requestId}`),
@@ -7253,10 +7439,10 @@ const make = Effect.gen(function* () {
                 message: { messageId, role: "user", text: input, attachments: [] },
                 runtimeMode: thread.runtimeMode,
                 interactionMode: thread.interactionMode,
+                answering: event.payload.requestId,
                 ...(fromOutside !== undefined
                   ? {
                       fromOutside,
-                      answering: event.payload.requestId,
                       // The agent that asked, which the decider checked holds the thread.
                       participantId: event.payload.participantId ?? null,
                     }
@@ -9784,7 +9970,10 @@ const make = Effect.gen(function* () {
     readonly turnId: TurnId | null;
     readonly participantId: ThreadParticipantId | null;
     readonly waitingOnUser: boolean;
+    readonly source?: { instanceId: ProviderInstanceId; messageId: MessageId };
   }> = [];
+  // Stop does not always raise the chain epoch on a single-agent thread.
+  const waitingRestarts = new Set<ThreadId>();
 
   // Provider processes do not outlive the server, so a session still recorded
   // as starting or running when the server comes up belongs to the previous
@@ -9953,11 +10142,21 @@ const make = Effect.gen(function* () {
           continue;
         }
         // A choice card lets independent work continue, including after restart.
-        const activities = (yield* resolveThread(thread.id))?.activities ?? [];
+        const interrupted = yield* resolveThread(thread.id);
+        const activities = interrupted?.activities ?? [];
+        const message = interrupted && latestTurnStartFor(interrupted, null);
         turnsCutByRestart.push({
           threadId: thread.id,
           turnId: session.activeTurnId,
           participantId: sessionSlotParticipantId(session),
+          ...(interrupted && message && !isRoomThread(interrupted)
+            ? {
+                source: {
+                  instanceId: sentAgentModel(interrupted, null).instanceId,
+                  messageId: message.id,
+                },
+              }
+            : {}),
           waitingOnUser:
             collectOpenPendingRequests(activities, APPROVAL_ACTIVITY_KINDS).length > 0 ||
             collectOpenPendingRequests(activities, USER_INPUT_ACTIVITY_KINDS).some(
@@ -10016,8 +10215,12 @@ const make = Effect.gen(function* () {
           continueAfterRestart: settingOn,
         });
       }
-      for (const { threadId, turnId, participantId, waitingOnUser } of cut) {
-        const createdAt = yield* nowIso;
+      const scope = reactorScope;
+      const registry = Option.getOrUndefined(providerRegistry);
+      const accounts =
+        settingOn && registry ? yield* readUsageSwitchAccounts(serverSettingsService) : null;
+      const initial = accounts?.length && registry ? yield* registry.getProviders : [];
+      for (const { threadId, turnId, participantId, waitingOnUser, source } of cut) {
         // The message the cut turn was started with, from its turn record:
         // a check-back's turn has none and is never continued.
         const turnRow =
@@ -10041,8 +10244,57 @@ const make = Effect.gen(function* () {
         const turnMessageId =
           turnRow?.pendingMessageId ??
           (Option.isSome(pendingStart) ? pendingStart.value.messageId : null);
-        yield* orchestrationEngine
-          .dispatch({
+        // Probes run independently of startup. Only an enrolled turn with
+        // a pending reading waits, outside the command queue and its workers.
+        const pendingSource =
+          source &&
+          scope &&
+          registry &&
+          participantId === null &&
+          turnId !== null &&
+          !waitingOnUser &&
+          awaitingUsageProbe(source.instanceId, accounts, initial)
+            ? initial.find((provider) => provider.instanceId === source.instanceId)
+            : undefined;
+        const recover = Effect.gen(function* () {
+          let enabled = settingOn;
+          if (pendingSource && registry && source) {
+            const id = source.instanceId;
+            yield* Effect.gen(function* () {
+              do {
+                yield* Effect.sleep("1 second");
+              } while (
+                waitingRestarts.has(threadId) &&
+                awaitingUsageProbe(id, accounts, yield* registry.getProviders)
+              );
+            }).pipe(Effect.timeoutOption(Duration.nanos(STARTUP_PROBE_GRACE_NS)));
+            const latest = yield* resolveThread(threadId);
+            if (
+              !latest ||
+              latestTurnStartFor(latest, null)?.id !== source.messageId ||
+              (latest.queuedFollowUps ?? []).length > 0
+            )
+              return;
+            // Opting out during startup must not turn the waiting restart
+            // into an unguarded send on a different account.
+            const settings = yield* serverSettingsService.readStored.pipe(
+              Effect.orElseSucceed(() => undefined),
+            );
+            // A pending source has no login yet. Its driver and native history
+            // are known. When waiting for a peer, bind the known login too.
+            const current = (yield* registry.getProviders).find((p) => p.instanceId === id);
+            enabled =
+              waitingRestarts.has(threadId) &&
+              settings?.continueAfterRestart === true &&
+              settings.usageSwitchAccounts.some(({ instanceId }) => instanceId === id) &&
+              sentAgentModel(latest, null).instanceId === id &&
+              current?.driver === pendingSource.driver &&
+              current.continuation?.groupKey === pendingSource.continuation?.groupKey &&
+              (pendingSource.statusReason === "provider_probe_pending" ||
+                usageBinding([current], id, id).fingerprint ===
+                  usageBinding([pendingSource], id, id).fingerprint);
+          }
+          yield* orchestrationEngine.dispatch({
             type: "thread.restart.continue",
             commandId: serverCommandId("restart-continue"),
             threadId,
@@ -10050,22 +10302,31 @@ const make = Effect.gen(function* () {
             ...(turnRow !== undefined ? { turnMessageId } : {}),
             participantId,
             waitingOnUser,
-            continueAfterRestart: settingOn,
+            continueAfterRestart: enabled,
             messageId: MessageId.make(crypto.randomUUID()),
             activityId: EventId.make(crypto.randomUUID()),
-            createdAt,
-          })
-          .pipe(
-            Effect.catchCause((cause) =>
-              Effect.logWarning(
-                "provider command reactor could not continue a turn a restart cut off",
-                {
-                  threadId,
-                  cause: Cause.pretty(cause),
-                },
-              ),
+            createdAt: yield* nowIso,
+          });
+        }).pipe(
+          Effect.catchCause((cause) =>
+            Effect.logWarning(
+              "provider command reactor could not continue a turn a restart cut off",
+              {
+                threadId,
+                cause: Cause.pretty(cause),
+              },
             ),
+          ),
+        );
+        if (pendingSource && scope) {
+          waitingRestarts.add(threadId);
+          yield* recover.pipe(
+            Effect.ensuring(Effect.sync(() => waitingRestarts.delete(threadId))),
+            Effect.forkIn(scope),
           );
+        } else {
+          yield* recover;
+        }
         if (Option.isSome(priorPendingStart)) {
           const remaining = yield* projectionTurnRepository
             .getPendingTurnStartByThreadId({ threadId })
@@ -10274,6 +10535,7 @@ const make = Effect.gen(function* () {
         event.type === "thread.turn-interrupt-requested" ||
         event.type === "thread.session-stop-requested"
       ) {
+        waitingRestarts.delete(event.payload.threadId);
         const preparing = preparingTurns.get(event.payload.threadId);
         if (preparing) yield* Deferred.succeed(preparing.stop, event);
       }

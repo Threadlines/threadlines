@@ -4,24 +4,32 @@ import {
   ProviderInstanceId,
   type ServerProvider,
   ThreadId,
+  type UsageSwitchMode,
 } from "@threadlines/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as ManagedRuntime from "effect/ManagedRuntime";
+import * as Option from "effect/Option";
+import { TestClock } from "effect/testing";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 
 import {
   ProjectionThreadSessionRepository,
   type ProjectionThreadContinueAtReset,
+  type ProjectionThreadSession,
 } from "../../persistence/Services/ProjectionThreadSessions.ts";
 import { SystemWake } from "../../power/Services/SystemWake.ts";
 import { ProviderRegistry } from "../../provider/Services/ProviderRegistry.ts";
+import { ServerSettingsService } from "../../serverSettings.ts";
+import { AnalyticsService } from "../../telemetry/Services/AnalyticsService.ts";
 import { OrchestrationCommandInvariantError } from "../Errors.ts";
 import { ContinueAtResetSweeper } from "../Services/ContinueAtResetSweeper.ts";
 import { OrchestrationEngineService } from "../Services/OrchestrationEngine.ts";
 import { makeContinueAtResetSweeperLive } from "./ContinueAtResetSweeper.ts";
 
 const INSTANCE_ID = ProviderInstanceId.make("claudeAgent");
+const PEER_ID = ProviderInstanceId.make("claude-other");
 const THREAD_ID = ThreadId.make("thread-waiting");
 const HOUR_MS = 60 * 60 * 1_000;
 const NOW_MS = Date.now();
@@ -52,6 +60,7 @@ function claude(input: {
   return {
     instanceId: INSTANCE_ID,
     driver: ProviderDriverKind.make("claudeAgent"),
+    continuation: { groupKey: "shared" },
     enabled: true,
     installed: true,
     status: "ready",
@@ -78,6 +87,18 @@ function claude(input: {
       ],
     },
   } as unknown as ServerProvider;
+}
+
+/** Initial snapshots know which history they share before they know login or usage. */
+function probing(instanceId: ProviderInstanceId): ServerProvider {
+  return {
+    ...claude({ modelUsedPercent: null, readAgoMs: 0 }),
+    instanceId,
+    status: "warning",
+    statusReason: "provider_probe_pending",
+    installed: false,
+    auth: { status: "unknown" },
+  };
 }
 
 /**
@@ -138,37 +159,88 @@ describe("ContinueAtResetSweeper", () => {
   });
 
   /**
-   * One thread waiting on the weekly limit, 40 hours from its reset. `held`
+   * One thread waiting on the weekly limit, by default 40 hours from reset. `held`
    * is the reading the server has; `fresh` is what a check made now returns.
    */
   async function createHarness(
     initial: ServerProvider,
-    options?: { readonly continueFails?: boolean },
+    options?: {
+      readonly continueFails?: boolean;
+      readonly switchAccount?: UsageSwitchMode;
+      readonly resetDue?: boolean;
+      readonly enrolled?: readonly ProviderInstanceId[];
+      readonly postponeOnFire?: boolean;
+    },
   ) {
     const readings = { held: initial, fresh: initial };
+    const peers: ServerProvider[] = [];
     const waiting: Array<ProjectionThreadContinueAtReset> = [
       {
         threadId: THREAD_ID,
         lastErrorAt: isoAt(NOW_MS - HOUR_MS),
         providerInstanceId: INSTANCE_ID,
-        continueAtReset: { resetsAt: isoAt(WEEKLY_RESET_MS), at: isoAt(WEEKLY_RESET_MS + 60_000) },
+        continueAtReset: options?.switchAccount
+          ? {
+              resetsAt: isoAt(WEEKLY_RESET_MS),
+              at: isoAt(NOW_MS - 1),
+              accountSwitch: options.switchAccount,
+            }
+          : options?.resetDue
+            ? { resetsAt: isoAt(NOW_MS - 60_000), at: isoAt(NOW_MS) }
+            : { resetsAt: isoAt(WEEKLY_RESET_MS), at: isoAt(WEEKLY_RESET_MS + 60_000) },
       },
     ];
     const dispatched: Array<OrchestrationCommand> = [];
+    const sessionReads: ThreadId[] = [];
+    const reported: string[] = [];
+    const logger = Logger.make(({ message }) => {
+      const event = Array.isArray(message) ? message[0] : message;
+      if (typeof event === "string" && event.startsWith("thread.continue-at-reset.continued")) {
+        reported.push(event);
+      }
+    });
     const layer = makeContinueAtResetSweeperLive({ continueSpacing: 0 }).pipe(
       Layer.provide(
         Layer.mock(ProjectionThreadSessionRepository)({
           listContinueAtReset: () => Effect.sync(() => [...waiting]),
+          getByThreadId: ({ threadId }) =>
+            Effect.sync(() => {
+              sessionReads.push(threadId);
+              const row = waiting.find((entry) => entry.threadId === threadId);
+              if (!row) return Option.none();
+              return Option.some<ProjectionThreadSession>({
+                ...row,
+                status: "error",
+                providerName: "claudeAgent",
+                providerSessionId: null,
+                providerThreadId: null,
+                runtimeMode: "full-access",
+                checkoutCwd: null,
+                activeTurnId: null,
+                pendingBackgroundTaskCount: 0,
+                awaitedBackgroundTaskCount: 0,
+                awaitedBackgroundTasks: [],
+                lastError: "Usage limit",
+                updatedAt: row.lastErrorAt,
+              });
+            }),
         }),
       ),
       Layer.provide(
         Layer.mock(ProviderRegistry)({
-          getProviders: Effect.sync(() => [readings.held]),
+          getProviders: Effect.sync(() => [readings.held, ...peers]),
           refreshInstance: () =>
             Effect.sync(() => {
               readings.held = readings.fresh;
               return [readings.held];
             }),
+        }),
+      ),
+      Layer.provide(
+        ServerSettingsService.layerTest({
+          usageSwitchAccounts: (options?.enrolled ?? [INSTANCE_ID, PEER_ID]).map((instanceId) => ({
+            instanceId,
+          })),
         }),
       ),
       Layer.provide(
@@ -184,13 +256,36 @@ describe("ContinueAtResetSweeper", () => {
                   }),
                 );
               }
-              // A continue ends the wait, as the decider has it.
-              if (command.type === "thread.continue-at-reset.fire") waiting.length = 0;
+              if (command.type === "thread.continue-at-reset.fire") {
+                if (options?.postponeOnFire) {
+                  waiting[0] = {
+                    ...waiting[0]!,
+                    continueAtReset: {
+                      resetsAt: isoAt(WEEKLY_RESET_MS),
+                      at: isoAt(WEEKLY_RESET_MS + HOUR_MS),
+                    },
+                  };
+                } else {
+                  waiting.length = 0;
+                }
+              }
               return Effect.succeed({ sequence: dispatched.length });
             }),
         }),
       ),
       Layer.provide(Layer.succeed(SystemWake, SystemWake.of({ fullyAwake: Effect.succeed(true) }))),
+      Layer.provide(
+        Layer.mock(AnalyticsService)({
+          record: (event) =>
+            Effect.sync(() => {
+              reported.push(event);
+            }),
+        }),
+      ),
+      Layer.provideMerge(Logger.layer([logger], { mergeWithExisting: false })),
+      Layer.provideMerge(
+        Layer.effectDiscard(TestClock.setTime(NOW_MS)).pipe(Layer.provideMerge(TestClock.layer())),
+      ),
     );
     runtime = ManagedRuntime.make(layer);
     const sweeper = await runtime.runPromise(Effect.service(ContinueAtResetSweeper));
@@ -200,8 +295,123 @@ describe("ContinueAtResetSweeper", () => {
       readings.held = provider;
       readings.fresh = provider;
     };
-    return { readings, dispatched, sweep, read };
+    return { readings, dispatched, sweep, read, peers, reported, sessionReads };
   }
+
+  it.each(["scheduled", "early", "switch fallback"])(
+    "does not report a continuation when a %s attempt leaves the same failure waiting",
+    async (kind) => {
+      const early = kind === "early";
+      const { dispatched, sweep, read, reported, sessionReads } = await createHarness(
+        claude({ modelUsedPercent: early ? 100 : 1, readAgoMs: HOUR_MS }),
+        {
+          resetDue: kind === "scheduled",
+          ...(kind === "switch fallback" ? { switchAccount: "orReset" as const } : {}),
+          postponeOnFire: true,
+        },
+      );
+      if (early) {
+        expect(await sweep()).toBe(0);
+        read(claude({ modelUsedPercent: 1, readAgoMs: 0 }));
+      }
+      expect(await sweep()).toBe(0);
+      expect(dispatched).toMatchObject([{ type: "thread.continue-at-reset.fire" }]);
+      expect(reported).toEqual([]);
+      expect(sessionReads).toEqual([THREAD_ID]);
+    },
+  );
+
+  it("reports an unenrolled reset without rereading the session", async () => {
+    const { sweep, reported, sessionReads } = await createHarness(
+      claude({ modelUsedPercent: 1, readAgoMs: 0 }),
+      { resetDue: true, enrolled: [PEER_ID] },
+    );
+    expect(await sweep()).toBe(1);
+    expect(sessionReads).toEqual([]);
+    expect(reported).toEqual([
+      "thread.continue-at-reset.continued",
+      "provider.turn.usage_limit_continued",
+    ]);
+  });
+
+  it("uses the failure's switch receipt despite the spent limit and unrelated probes", async () => {
+    const { dispatched, sweep, peers } = await createHarness(
+      claude({ modelUsedPercent: 100, sessionUsedPercent: 100, readAgoMs: 0 }),
+      { switchAccount: "only" },
+    );
+    peers.push(probing(ProviderInstanceId.make("unenrolled")), {
+      ...probing(PEER_ID),
+      continuation: { groupKey: "other-history" },
+    });
+    expect(await sweep()).toBe(1);
+    expect(dispatched).toMatchObject([
+      {
+        type: "thread.continue-at-reset.fire",
+        threadId: THREAD_ID,
+        commandId: `server:usage-switch:${THREAD_ID}:${isoAt(NOW_MS - HOUR_MS)}`,
+      },
+    ]);
+  });
+
+  it("fires the pending switch on the next pass after the source probe finishes", async () => {
+    const { dispatched, sweep, peers, read } = await createHarness(probing(INSTANCE_ID), {
+      switchAccount: "only",
+    });
+    peers.push({ ...claude({ modelUsedPercent: 1, readAgoMs: 0 }), instanceId: PEER_ID });
+    expect(await sweep()).toBe(0);
+    expect(dispatched).toEqual([]);
+    await runtime!.runPromise(TestClock.adjust("30 seconds"));
+    read(claude({ modelUsedPercent: 100, readAgoMs: 0 }));
+    expect(await sweep()).toBe(1);
+    expect(dispatched).toMatchObject([{ type: "thread.continue-at-reset.fire" }]);
+  });
+
+  it("keeps a due reset while the only enrolled account is still probing", async () => {
+    const { dispatched, sweep, read } = await createHarness(probing(INSTANCE_ID), {
+      resetDue: true,
+      enrolled: [INSTANCE_ID],
+    });
+    expect(await sweep()).toBe(0);
+    expect(dispatched).toEqual([]);
+    await runtime!.runPromise(TestClock.adjust("30 seconds"));
+    read(claude({ modelUsedPercent: 1, readAgoMs: 0 }));
+    expect(await sweep()).toBe(1);
+    expect(dispatched).toMatchObject([
+      {
+        type: "thread.continue-at-reset.fire",
+        commandId: `server:continue-at-reset:${THREAD_ID}:${isoAt(NOW_MS - HOUR_MS)}:${isoAt(NOW_MS)}`,
+      },
+    ]);
+  });
+
+  it("leaves a due reset for the next sweep if an enrolled peer is still probing", async () => {
+    const { dispatched, sweep, peers } = await createHarness(
+      claude({ modelUsedPercent: 1, readAgoMs: 0 }),
+      { resetDue: true },
+    );
+    peers.push(probing(PEER_ID));
+    expect(await sweep()).toBe(0);
+    expect(dispatched).toEqual([]);
+    await runtime!.runPromise(TestClock.adjust("30 seconds"));
+    peers[0] = { ...claude({ modelUsedPercent: 1, readAgoMs: 0 }), instanceId: PEER_ID };
+    expect(await sweep()).toBe(1);
+    expect(dispatched).toMatchObject([{ type: "thread.continue-at-reset.fire" }]);
+  });
+
+  it("bounds the wait for a stuck probe before deciding the reset fallback", async () => {
+    const { dispatched, sweep, peers } = await createHarness(
+      claude({ modelUsedPercent: 100, readAgoMs: 0 }),
+      { switchAccount: "orReset" },
+    );
+    peers.push(probing(PEER_ID));
+    expect(await sweep()).toBe(0);
+    await runtime!.runPromise(TestClock.adjust("89 seconds"));
+    expect(await sweep()).toBe(0);
+    expect(dispatched).toEqual([]);
+    await runtime!.runPromise(TestClock.adjust("1 second"));
+    expect(await sweep()).toBe(1);
+    expect(dispatched).toMatchObject([{ type: "thread.continue-at-reset.fire" }]);
+  });
 
   it("continues a waiting thread once its spent limit shows room again before the reset time", async () => {
     // The model's own weekly limit stopped the thread; the plan still has room.

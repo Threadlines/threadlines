@@ -3526,6 +3526,45 @@ routing.layer("ProviderServiceLive routing", (it) => {
       }),
   );
 
+  it.effect("an automatic account switch sends only on the prepared account and live session", () =>
+    Effect.gen(function* () {
+      const provider = yield* ProviderService;
+      const threadId = asThreadId("thread-guarded-switch");
+      yield* provider.startSession(threadId, {
+        provider: ProviderDriverKind.make("codex"),
+        providerInstanceId: codexInstanceId,
+        threadId,
+        runtimeMode: "full-access",
+      });
+      const send = {
+        threadId,
+        input: "continue",
+        modelSelection: createModelSelection(codexInstanceId, "gpt-5"),
+        requireSharedHistory: true,
+      } as const;
+      routing.codex.sendTurn.mockClear();
+      const moved = yield* Effect.flip(
+        provider.sendTurn({
+          ...send,
+          modelSelection: createModelSelection(ProviderInstanceId.make("codex-work"), "gpt-5"),
+        }),
+      );
+      assert.instanceOf(moved, ProviderValidationError);
+      assert.include(moved.issue, "prepared account");
+      assert.equal(routing.codex.sendTurn.mock.calls.length, 0);
+      yield* provider.sendTurn(send);
+      assert.equal(routing.codex.sendTurn.mock.calls.length, 1);
+
+      yield* routing.codex.stopAll();
+      routing.codex.startSession.mockClear();
+      const stale = yield* Effect.flip(provider.sendTurn(send));
+      assert.instanceOf(stale, ProviderValidationError);
+      assert.include(stale.issue, "prepared account");
+      assert.equal(routing.codex.startSession.mock.calls.length, 0);
+      assert.equal(routing.codex.sendTurn.mock.calls.length, 1);
+    }),
+  );
+
   it.effect("recovers stale sessions for sendTurn using persisted cwd", () =>
     Effect.gen(function* () {
       const provider = yield* ProviderService;

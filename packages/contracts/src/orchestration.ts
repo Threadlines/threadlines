@@ -536,6 +536,10 @@ export type RoomAgentRef = typeof RoomAgentRef.Type;
 export const MessageAgentModel = Schema.Struct({
   /** Its model, options (reasoning and the like) included. */
   modelSelection: ModelSelection,
+  /** The account whose failed or interrupted turn this automatic switch continues. */
+  automaticSwitchFrom: Schema.optionalKey(ProviderInstanceId),
+  /** The user also chose to retry at reset. An unsent switch can still wait for it. */
+  resetAfterSwitch: Schema.optionalKey(IsoDateTime),
   /** An added agent's handle at the time. Its number survives a model switch. */
   handle: Schema.optional(TrimmedNonEmptyString),
   /**
@@ -1397,8 +1401,9 @@ export type MessageComposer = typeof MessageComposer.Type;
 /**
  * Why Threadlines wrote a user message the user didn't type. After a usage
  * limit stopped the thread's agent: `usageLimitReset`, the server sent it once
- * the limit reset ("Continue at reset"); `accountSwitch`, the user moved the
- * thread to another account of the same agent from the limit notice.
+ * the limit reset. `accountSwitch` moves the thread to another account of
+ * the same agent, either from the limit notice or automatically (marked
+ * `automaticSwitchFrom` on the primary model). Older clients understand both triggers.
  * `serverRestart`: the server restarted while the agent worked, and sent it at
  * startup so the agent picks its turn back up (RESTART_CONTINUE_MESSAGE).
  * Absent on every other message.
@@ -2294,6 +2299,10 @@ export type OrchestrationSessionStartup = typeof OrchestrationSessionStartup.Typ
 export const OrchestrationUsageLimitWindow = Schema.Literals(["session", "weekly", "other"]);
 export type OrchestrationUsageLimitWindow = typeof OrchestrationUsageLimitWindow.Type;
 
+/** Falling back to a reset requires separate consent to wait for it. */
+export const UsageSwitchMode = Schema.Literals(["only", "orReset"]);
+export type UsageSwitchMode = typeof UsageSwitchMode.Type;
+
 /**
  * A failure that is the user's plan usage limit, as opposed to a brief rate
  * limit. `resetsAt` is when the agent said the limit resets, null when it
@@ -2302,6 +2311,10 @@ export type OrchestrationUsageLimitWindow = typeof OrchestrationUsageLimitWindow
 export const OrchestrationSessionUsageLimit = Schema.Struct({
   window: OrchestrationUsageLimitWindow,
   resetsAt: Schema.NullOr(IsoDateTime),
+  /** Server-owned. Never put a switch in continueAtReset: older servers would retry the spent account. */
+  pendingSwitch: Schema.optionalKey(UsageSwitchMode),
+  /** Server-owned. The reset can belong to the previous account after an unsent switch. */
+  retryInstanceId: Schema.optionalKey(ProviderInstanceId),
 });
 export type OrchestrationSessionUsageLimit = typeof OrchestrationSessionUsageLimit.Type;
 
@@ -4421,7 +4434,7 @@ export const ThreadTurnStartCommand = Schema.Struct({
    */
   fromOutside: Schema.optional(OutsideTurnOrigin),
   /**
-   * Server only: this outside turn carries the answer to the open question
+   * Server only: this turn carries the answer to the open question
    * `answering` (a `responseMode: "message"` question), so the decider's
    * busy rule passes over that one question.
    */
@@ -5151,14 +5164,20 @@ const ThreadRestartContinueCommand = Schema.Struct({
 });
 
 /**
- * Server-internal: the user wrote before this "Continue where you left off."
- * message reached the agent, so it is not sent (OrchestrationMessage.notSent).
+ * Server-internal: the user wrote first or an account switch failed before
+ * dispatch. The continue never reached the agent (OrchestrationMessage.notSent).
  */
 const ThreadContinueAtResetSkipCommand = Schema.Struct({
   type: Schema.Literal("thread.continue-at-reset.skip"),
   commandId: CommandId,
   threadId: ThreadId,
   messageId: MessageId,
+  restoreReset: Schema.optionalKey(
+    Schema.Struct({
+      chainEpoch: NonNegativeInt,
+      detail: TrimmedNonEmptyString,
+    }),
+  ),
   createdAt: IsoDateTime,
 });
 
@@ -7029,11 +7048,11 @@ export const ThreadChildRequestUpdatedPayload = Schema.Struct({
   remote: Schema.optional(RemoteChildRequest),
   /**
    * The message whose turn now answers the request: a held request rebound
-   * to the continue Threadlines sent after a usage limit reset
+   * to the continue Threadlines sent after a usage limit
    * (docs/design/lead-chat.md, "Usage limits"). Absent: unchanged.
    */
   childMessageId: Schema.optional(MessageId),
-  /** See OrchestrationChildRequest.answeringTurnId. Absent: unchanged. */
+  /** Cleared when changing the child message unless the new answering turn is supplied too. */
   answeringTurnId: Schema.optional(TurnId),
   updatedAt: IsoDateTime,
 });
@@ -7394,6 +7413,15 @@ export const ThreadMessageSentPayload = Schema.Struct({
 export const ThreadTurnStartRequestedPayload = Schema.Struct({
   threadId: ThreadId,
   messageId: MessageId,
+  /** An automatic account choice never authorizes sending a recap. */
+  requireSharedHistory: Schema.optionalKey(Schema.Literal(true)),
+  /** Both logins and their shared history must still match when dispatching the turn. */
+  usageBinding: Schema.optionalKey(
+    Schema.Struct({
+      sourceInstanceId: ProviderInstanceId,
+      fingerprint: TrimmedNonEmptyString,
+    }),
+  ),
   providerMessageId: Schema.optional(MessageId),
   modelSelection: Schema.optional(ModelSelection),
   /** The agent this turn is for, in a room. Null or absent: the thread's own agent. */

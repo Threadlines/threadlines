@@ -37,6 +37,7 @@ import { RUNTIME_MODES, ServerSettingsError } from "@threadlines/contracts";
 
 import { createModelCapabilities } from "@threadlines/shared/model";
 import { isCommandAvailable } from "@threadlines/shared/shell";
+import { sameUsageWorkspace } from "@threadlines/shared/usageLimits";
 import { DEFAULT_CODEX_SERVICE_TIER_SELECTION } from "../../codexServiceTier.ts";
 import { CODEX_APP_SERVER_ARGS, codexAppServerCommandOptions } from "../codexAppServerArgs.ts";
 import {
@@ -399,6 +400,9 @@ function normalizeCodexUsageLimit(
     ...(limitName ? { limitName } : {}),
     ...(planType ? { planType } : {}),
     ...(rateLimitReachedType ? { rateLimitReachedType } : {}),
+    ...(rateLimitReachedType && options?.checkedAt
+      ? { rateLimitReachedCheckedAt: options.checkedAt }
+      : {}),
     ...(spendControlReached !== undefined ? { spendControlReached } : {}),
     ...(spendControlReached !== undefined && options?.checkedAt
       ? { spendControlCheckedAt: options.checkedAt }
@@ -494,9 +498,8 @@ function normalizeCodexAccountUsage(
   const normalizedTokenUsage = normalizeCodexTokenUsage(tokenUsage, checkedAt);
   if (limits.length === 0 && !rateLimitResetCredits && !normalizedTokenUsage) return undefined;
 
-  const primaryLimitId =
-    optionalString(rateLimits?.rateLimits.limitId) ??
-    limits.find((limit) => limit.limitId)?.limitId;
+  // A keyed feature bucket is not necessarily the account's plan.
+  const primaryLimitId = optionalString(rateLimits?.rateLimits.limitId);
   const ordinaryUsageAllowed = rateLimits?.ordinaryUsageAllowed;
   return {
     source: "codex-rate-limits",
@@ -537,6 +540,32 @@ function reconcileSpendControlLimitReached(
   return limit;
 }
 
+/** Freeze window and refusal times before a sparse notification advances the account time. */
+function pinCodexRateLimitTimes(
+  limit: ServerProviderUsageLimit,
+  checkedAt: string,
+): ServerProviderUsageLimit {
+  const { primary, secondary, scoped } = limit;
+  const pinPrimary = primary && primary.checkedAt === undefined;
+  const pinSecondary = secondary && secondary.checkedAt === undefined;
+  const pinScoped = scoped?.some((window) => window.checkedAt === undefined);
+  const pinRefusal = limit.rateLimitReachedType && limit.rateLimitReachedCheckedAt === undefined;
+  if (!pinPrimary && !pinSecondary && !pinScoped && !pinRefusal) return limit;
+  return {
+    ...limit,
+    ...(pinRefusal ? { rateLimitReachedCheckedAt: checkedAt } : {}),
+    ...(pinPrimary ? { primary: { ...primary, checkedAt } } : {}),
+    ...(pinSecondary ? { secondary: { ...secondary, checkedAt } } : {}),
+    ...(pinScoped && scoped
+      ? {
+          scoped: scoped.map((window) =>
+            window.checkedAt === undefined ? { ...window, checkedAt } : window,
+          ),
+        }
+      : {}),
+  };
+}
+
 /**
  * Fold a sparse `account/rateLimits/updated` notification into the usage
  * snapshot from the last full probe. Per the app-server protocol, rolling
@@ -562,6 +591,9 @@ export function mergeCodexAccountUsageRateLimits(
     return {
       source: "codex-rate-limits",
       checkedAt,
+      // A rolling notification can describe a feature instead of the plan.
+      // Keep its display label, but wait for the first full read to route.
+      pendingPlanRead: true,
       ...(sparseLimit.limitId ? { primaryLimitId: sparseLimit.limitId } : {}),
       limits: [sparseLimit],
     };
@@ -630,14 +662,15 @@ export function mergeCodexAccountUsageRateLimits(
     };
   };
 
-  const limits =
-    limitIndex === -1
-      ? [...current.limits.map(pinUntouchedSpendControl), sparseLimit]
-      : current.limits.map((limit, index) =>
-          index === limitIndex ? mergeIntoExisting(limit) : pinUntouchedSpendControl(limit),
-        );
+  const limits = current.limits.map((limit, index) => {
+    // Pin only the old readings. Replacement windows inherit the new checkedAt.
+    const previous = pinCodexRateLimitTimes(limit, current.checkedAt);
+    return index === limitIndex ? mergeIntoExisting(previous) : pinUntouchedSpendControl(previous);
+  });
+  if (limitIndex === -1) limits.push(sparseLimit);
   return {
     ...current,
+    ...(current.limits.length === 0 ? { pendingPlanRead: true as const } : {}),
     checkedAt,
     limits,
   };
@@ -655,22 +688,13 @@ function isSameCodexAuthAccount(
 ): boolean {
   if (left.status !== "authenticated" || right.status !== "authenticated") return false;
   if (left.type !== right.type || left.email !== right.email) return false;
-  const leftWorkspace = left.workspaces?.find((workspace) => workspace.current)?.id;
-  const rightWorkspace = right.workspaces?.find((workspace) => workspace.current)?.id;
-  if (
-    leftWorkspace !== undefined &&
-    rightWorkspace !== undefined &&
-    leftWorkspace !== rightWorkspace
-  ) {
-    return false;
-  }
-  return true;
+  return sameUsageWorkspace(left, right);
 }
 
 /**
  * Reconcile a newly completed Codex probe snapshot against the live snapshot.
  * Probes fetch rate limits concurrently with models and skills, so a live
- * `account/rateLimits/updated` spend-control change that arrived after the
+ * `account/rateLimits/updated` change that arrived after the
  * probe started must not be overwritten by the probe's older answer.
  */
 export function reconcileCodexSnapshotAccountUsage(
@@ -691,11 +715,29 @@ export function reconcileCodexSnapshotAccountUsage(
   const nextBaseMs = parseIsoMs(nextUsage?.checkedAt ?? next.checkedAt);
   if (nextBaseMs === undefined) return next;
 
+  // Sparse notifications advance only the readings they supplied. Keep
+  // their effective times when moving them under the probe's clock.
+  const previousLimits = previousUsage.limits.map((limit) =>
+    pinCodexRateLimitTimes(limit, previousUsage.checkedAt),
+  );
+  const newerWindow = (live?: ServerProviderUsageWindow, probe?: ServerProviderUsageWindow) => {
+    const liveMs = parseIsoMs(live?.checkedAt);
+    const probeMs = parseIsoMs(probe?.checkedAt) ?? nextBaseMs;
+    return liveMs !== undefined && liveMs > probeMs ? live : undefined;
+  };
+  // A null in a sparse notification means unavailable. A later full
+  // probe that no longer reports the refusal can clear it.
+  const hasNewerRefusal = (live: ServerProviderUsageLimit, probe?: ServerProviderUsageLimit) => {
+    const liveMs = parseIsoMs(live.rateLimitReachedCheckedAt);
+    const probeMs = parseIsoMs(probe?.rateLimitReachedCheckedAt) ?? nextBaseMs;
+    return live.rateLimitReachedType !== undefined && liveMs !== undefined && liveMs > probeMs;
+  };
+
   let changed = false;
   const matchedPrevIndexes = new Set<number>();
   const reconciledExisting = (nextUsage?.limits ?? []).map((nextLimit) => {
     const prevIndex = findMatchingCodexLimitIndex(previousUsage, nextLimit.limitId);
-    const prevLimit = prevIndex >= 0 ? previousUsage.limits[prevIndex] : undefined;
+    const prevLimit = prevIndex >= 0 ? previousLimits[prevIndex] : undefined;
     if (!prevLimit) return nextLimit;
     matchedPrevIndexes.add(prevIndex);
 
@@ -713,7 +755,12 @@ export function reconcileCodexSnapshotAccountUsage(
       prevIndividualMs !== undefined &&
       prevIndividualMs > nextIndividualMs;
 
-    if (!keepPrevReached && !keepPrevIndividual) return nextLimit;
+    const primary = newerWindow(prevLimit.primary, nextLimit.primary);
+    const secondary = newerWindow(prevLimit.secondary, nextLimit.secondary);
+    const keepRefusal = hasNewerRefusal(prevLimit, nextLimit);
+    if (!primary && !secondary && !keepPrevReached && !keepPrevIndividual && !keepRefusal) {
+      return nextLimit;
+    }
     changed = true;
 
     const spendControlReached = keepPrevReached
@@ -734,17 +781,24 @@ export function reconcileCodexSnapshotAccountUsage(
 
     return {
       ...nextLimit,
+      ...(primary ? { primary } : {}),
+      ...(secondary ? { secondary } : {}),
+      ...(keepRefusal
+        ? {
+            rateLimitReachedType: prevLimit.rateLimitReachedType,
+            rateLimitReachedCheckedAt: prevLimit.rateLimitReachedCheckedAt,
+          }
+        : {}),
       ...(spendControlReached !== undefined ? { spendControlReached } : {}),
       ...(spendControlCheckedAt !== undefined ? { spendControlCheckedAt } : {}),
       ...(individualLimit !== undefined ? { individualLimit } : {}),
     };
   });
 
-  // Preserve any limit carrying a newer live spend-control reading that the
-  // probe omitted (for example when `account/rateLimits/read` failed or the
-  // live notification introduced a limit ID absent from the probe response).
+  // A failed read or a newly introduced limit ID can leave a live bucket
+  // entirely absent from the probe.
   const carriedUnmatched: ServerProviderUsageLimit[] = [];
-  previousUsage.limits.forEach((prevLimit, index) => {
+  previousLimits.forEach((prevLimit, index) => {
     if (matchedPrevIndexes.has(index)) return;
     const prevReachedMs = parseIsoMs(prevLimit.spendControlCheckedAt);
     const prevIndividualMs = parseIsoMs(prevLimit.individualLimit?.checkedAt);
@@ -756,9 +810,24 @@ export function reconcileCodexSnapshotAccountUsage(
       prevLimit.individualLimit !== undefined &&
       prevIndividualMs !== undefined &&
       prevIndividualMs > nextBaseMs;
-    if (!hasNewerReached && !hasNewerIndividual) return;
+    const keepRefusal = hasNewerRefusal(prevLimit);
+    if (
+      !keepRefusal &&
+      !hasNewerReached &&
+      !hasNewerIndividual &&
+      !newerWindow(prevLimit.primary) &&
+      !newerWindow(prevLimit.secondary)
+    ) {
+      return;
+    }
     changed = true;
-    carriedUnmatched.push(prevLimit);
+    // A newer window can keep this bucket after a full read cleared its refusal.
+    const {
+      rateLimitReachedType: _type,
+      rateLimitReachedCheckedAt: _at,
+      ...withoutRefusal
+    } = prevLimit;
+    carriedUnmatched.push(keepRefusal ? prevLimit : withoutRefusal);
   });
 
   if (!changed) return next;
@@ -766,16 +835,22 @@ export function reconcileCodexSnapshotAccountUsage(
   const baseUsage: ServerProviderAccountUsage = nextUsage ?? {
     source: "codex-rate-limits",
     checkedAt: next.checkedAt,
-    ...(previousUsage.primaryLimitId ? { primaryLimitId: previousUsage.primaryLimitId } : {}),
     limits: [],
   };
+  // A carried label is useful for display. Only a plan present in the
+  // probe itself can confirm the allowance for automatic routing.
+  const inheritedPlanId =
+    baseUsage.primaryLimitId === undefined ? previousUsage.primaryLimitId : undefined;
+  const pendingPlanRead =
+    !baseUsage.limits.some((limit) => limit.limitId === baseUsage.primaryLimitId) ||
+    inheritedPlanId !== undefined ||
+    (baseUsage.primaryLimitId === undefined && previousUsage.pendingPlanRead);
   return {
     ...next,
     accountUsage: {
       ...baseUsage,
-      ...(baseUsage.primaryLimitId === undefined && previousUsage.primaryLimitId !== undefined
-        ? { primaryLimitId: previousUsage.primaryLimitId }
-        : {}),
+      ...(pendingPlanRead ? { pendingPlanRead: true as const } : {}),
+      ...(inheritedPlanId ? { primaryLimitId: inheritedPlanId } : {}),
       limits,
     },
   };

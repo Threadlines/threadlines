@@ -1038,6 +1038,30 @@ export const PullRequestAutoFixMaxRounds = Schema.Int.check(
 ).check(Schema.isLessThanOrEqualTo(PULL_REQUEST_AUTO_FIX_MAX_ROUNDS_MAX));
 export type PullRequestAutoFixMaxRounds = typeof PullRequestAutoFixMaxRounds.Type;
 
+const UsageSwitchCap = Schema.Int.check(
+  Schema.isGreaterThanOrEqualTo(1),
+  Schema.isLessThanOrEqualTo(100),
+);
+
+/** Only accounts the user explicitly included may exchange a turn. */
+export const UsageSwitchAccount = Schema.Struct({
+  instanceId: ProviderInstanceId,
+  capPercent: Schema.optionalKey(UsageSwitchCap),
+  modelCaps: Schema.optionalKey(Schema.Record(TrimmedNonEmptyString, UsageSwitchCap)),
+  releaseHours: Schema.optionalKey(
+    Schema.Int.check(Schema.isGreaterThanOrEqualTo(0), Schema.isLessThanOrEqualTo(24)),
+  ),
+});
+export type UsageSwitchAccount = typeof UsageSwitchAccount.Type;
+
+const UsageSwitchAccounts = Schema.Array(UsageSwitchAccount).check(
+  Schema.makeFilter((accounts) =>
+    new Set(accounts.map((account) => account.instanceId)).size === accounts.length
+      ? true
+      : "Choose each account only once.",
+  ),
+);
+
 export const SourceControlWritingStyleOverride = Schema.Struct({
   mode: SourceControlWritingStyleMode,
   customInstructions: TrimmedString.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
@@ -1447,13 +1471,12 @@ export const ServerSettings = Schema.Struct({
     Schema.withDecodingDefault(Effect.succeed(false)),
   ),
   /**
-   * "Continue at reset" for every thread a Claude or Codex usage limit stops,
-   * when the limit names its reset time: the thread continues by itself once
-   * it resets. Only messages the user typed (and the continue messages that
-   * follow them) count; a scheduled run's, another thread's or a room agent's
-   * request waits for the user. Read as each limit lands. Never chosen: off.
+   * Continue eligible turns at a known usage reset. Includes local child requests
+   * whose parent is waiting. Independent of automatic account switching.
    */
   continueAfterUsageLimits: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  /** Account IDs on this computer. Empty keeps manual selection and existing reset behavior. */
+  usageSwitchAccounts: UsageSwitchAccounts.pipe(Schema.withDecodingDefault(Effect.succeed([]))),
   /**
    * A turn the user started that a server restart (quit, update, crash) cut
    * off continues by itself when the server starts again, unless it waited on
@@ -1720,6 +1743,7 @@ export const ServerSettingsPatch = Schema.Struct({
   codexMeteredSuggestions: Schema.optionalKey(Schema.Boolean),
   opencodeMeteredSuggestions: Schema.optionalKey(Schema.Boolean),
   continueAfterUsageLimits: Schema.optionalKey(Schema.Boolean),
+  usageSwitchAccounts: Schema.optionalKey(UsageSwitchAccounts),
   continueAfterRestart: Schema.optionalKey(Schema.Boolean),
   enableCommandRequests: Schema.optionalKey(Schema.Boolean),
   startAgentsWhileTyping: Schema.optionalKey(Schema.Boolean),

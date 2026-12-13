@@ -9544,6 +9544,32 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         });
       }
 
+      // A room's side answer (see ProviderSessionStartInput.lockdown) forks
+      // the answering agent's conversation, or starts fresh without one. It
+      // never resumes a session of its own. An independent review always
+      // starts fresh.
+      const sideKind = roomSideKindOf(input.lockdown);
+      const lockdown = sideKind !== undefined;
+      const requestedResumeState = lockdown
+        ? sideKind === "ask" &&
+          input.forkFrom !== undefined &&
+          isUuid(input.forkFrom.providerThreadId)
+          ? { resume: input.forkFrom.providerThreadId }
+          : undefined
+        : readClaudeResumeState(input.resumeCursor);
+      // Validate the parsed session ID before replacing a live conversation.
+      if (
+        !lockdown &&
+        input.resumePolicy === "required" &&
+        requestedResumeState?.resume === undefined
+      ) {
+        return yield* new ProviderAdapterValidationError({
+          provider: PROVIDER,
+          operation: "startSession",
+          issue: "Cannot resume this Claude conversation without a valid session ID.",
+        });
+      }
+
       const existingContext = sessions.get(input.threadId);
       if (existingContext) {
         // Replacing a live session tears down its Claude process, and any
@@ -9584,19 +9610,6 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       }
 
       const startedAt = yield* nowIso;
-      // A room's side answer (see ProviderSessionStartInput.lockdown) forks
-      // the answering agent's conversation, or starts fresh without one. It
-      // never resumes a session of its own. An independent review always
-      // starts fresh.
-      const sideKind = roomSideKindOf(input.lockdown);
-      const lockdown = sideKind !== undefined;
-      const requestedResumeState = lockdown
-        ? sideKind === "ask" &&
-          input.forkFrom !== undefined &&
-          isUuid(input.forkFrom.providerThreadId)
-          ? { resume: input.forkFrom.providerThreadId }
-          : undefined
-        : readClaudeResumeState(input.resumeCursor);
       const threadId = input.threadId;
       const isCodeModeSideFork =
         requestedResumeState?.resume !== undefined &&

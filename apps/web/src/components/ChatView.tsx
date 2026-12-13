@@ -47,7 +47,12 @@ import {
 import { liveSideTurns, sideAnswerBlocksTurn } from "@threadlines/shared/sideTurns";
 import { composerForTypedMessage } from "@threadlines/shared/workflowRuns";
 import { providerNotReady } from "@threadlines/shared/providerAuth";
-import { CONTINUE_AT_RESET_MESSAGE, readProviderUsageBlock } from "@threadlines/shared/usageLimits";
+import {
+  CONTINUE_AT_RESET_MESSAGE,
+  readProviderUsageBlock,
+  usageContinuation,
+} from "@threadlines/shared/usageLimits";
+import { selectUsageAccount } from "@threadlines/shared/usageAccountSelection";
 import { isAttachmentOnlyBootstrapPrompt } from "@threadlines/shared/fileAttachments";
 import {
   parseScopedThreadKey,
@@ -8143,7 +8148,9 @@ export default function ChatView(props: ChatViewProps) {
   // thread once the limit resets, and the user's other accounts of the same
   // agent that can pick the conversation up as it is.
   const activeSessionUsageLimit = activeThread?.session?.lastErrorUsageLimit ?? null;
-  const activeSessionContinueAt = activeThread?.session?.continueAtReset?.at ?? null;
+  const continuation = usageContinuation(activeThread?.session);
+  const activeSessionContinueAt = continuation?.at ?? null;
+  const switchingOnLimit = continuation?.accountSwitch !== undefined;
   const [continueAtResetSavingThreadId, setContinueAtResetSavingThreadId] =
     useState<ThreadId | null>(null);
   const onContinueAtResetChange = useCallback(
@@ -8153,7 +8160,9 @@ export default function ChatView(props: ChatViewProps) {
       if (!api) {
         addComputerNotConnectedNotice({
           environmentId,
-          failure: "Couldn't change Continue at reset",
+          failure: switchingOnLimit
+            ? "Couldn't cancel the automatic switch"
+            : "Couldn't change Continue at reset",
         });
         return;
       }
@@ -8171,9 +8180,11 @@ export default function ChatView(props: ChatViewProps) {
       } catch (err) {
         toastManager.add(
           failureNotice({
-            title: enabled
-              ? "Couldn't turn on Continue at reset"
-              : "Couldn't turn off Continue at reset",
+            title: switchingOnLimit
+              ? "Couldn't cancel the automatic switch"
+              : enabled
+                ? "Couldn't turn on Continue at reset"
+                : "Couldn't turn off Continue at reset",
             error: err,
           }),
         );
@@ -8181,7 +8192,7 @@ export default function ChatView(props: ChatViewProps) {
         setContinueAtResetSavingThreadId((current) => (current === threadId ? null : current));
       }
     },
-    [activeSessionLastErrorAt, activeThreadIdForError, environmentId],
+    [activeSessionLastErrorAt, activeThreadIdForError, environmentId, switchingOnLimit],
   );
   const threadUsageLimitNotice = useMemo<UsageLimitNoticeState | null>(
     () =>
@@ -8191,6 +8202,7 @@ export default function ChatView(props: ChatViewProps) {
             window: activeSessionUsageLimit.window,
             resetsAt: activeSessionUsageLimit.resetsAt,
             continueAt: activeSessionContinueAt,
+            switchingOnLimit,
             canContinue: activeSessionUsageLimit.resetsAt !== null,
             isSaving:
               continueAtResetSavingThreadId !== null &&
@@ -8199,6 +8211,7 @@ export default function ChatView(props: ChatViewProps) {
           },
     [
       activeSessionContinueAt,
+      switchingOnLimit,
       activeSessionLastErrorAt,
       activeSessionUsageLimit,
       activeThreadIdForError,
@@ -8209,8 +8222,25 @@ export default function ChatView(props: ChatViewProps) {
   // Only accounts that keep this conversation's history: they continue it as
   // it is. One with its own history is a recap handoff, picked from the model
   // picker with its confirmation. A room agent stays on its own account.
+  const usageSwitchAccounts = serverConfig?.settings.usageSwitchAccounts;
+  const [usageClock, setUsageClock] = useState(() => Date.now());
+  useEffect(() => {
+    if (
+      !activeSessionUsageLimit ||
+      switchingOnLimit ||
+      !usageSwitchAccounts?.length ||
+      providerStatuses.length < 2
+    ) {
+      return;
+    }
+    // A new reading could be newer than the last tick. Recheck it immediately.
+    const refresh = () => setUsageClock(Date.now());
+    refresh();
+    const timer = window.setInterval(refresh, 60_000);
+    return () => window.clearInterval(timer);
+  }, [activeSessionUsageLimit, switchingOnLimit, usageSwitchAccounts, providerStatuses]);
   const usageLimitAccounts = useMemo(() => {
-    if (!activeThread || activeSessionUsageLimit === null) return [];
+    if (!activeThread || activeSessionUsageLimit === null || switchingOnLimit) return [];
     if (activeThread.session?.participantId) return [];
     const boundInstanceId =
       ownAgentSession(activeThread)?.providerInstanceId ?? activeThread.modelSelection.instanceId;
@@ -8223,6 +8253,16 @@ export default function ChatView(props: ChatViewProps) {
         candidate.driver !== bound.driver ||
         candidate.continuation?.groupKey !== groupKey ||
         providerNotReady(candidate) !== null ||
+        // Hide enrolled options that the server would refuse at their cap.
+        (usageSwitchAccounts?.length &&
+          selectUsageAccount({
+            accounts: usageSwitchAccounts,
+            providers: providerStatuses,
+            selection: { ...activeThread.modelSelection, instanceId: candidate.instanceId },
+            runtimeMode: activeThread.runtimeMode,
+            nowMs: usageClock,
+            onlyCurrent: true,
+          }).kind === "unavailable") ||
         // Out of room as of its last reading; a newer one shows it again.
         readProviderUsageBlock(candidate, Date.parse(candidate.accountUsage?.checkedAt ?? "") || 0)
           .state === "blocked"
@@ -8236,7 +8276,15 @@ export default function ChatView(props: ChatViewProps) {
         formatProviderDriverKindLabel(candidate.driver);
       return [{ instanceId: String(candidate.instanceId), label }];
     });
-  }, [activeSessionUsageLimit, activeThread, providerInstanceEntries, providerStatuses]);
+  }, [
+    activeSessionUsageLimit,
+    activeThread,
+    providerInstanceEntries,
+    providerStatuses,
+    usageSwitchAccounts,
+    switchingOnLimit,
+    usageClock,
+  ]);
   const [usageLimitSwitchingThreadId, setUsageLimitSwitchingThreadId] = useState<ThreadId | null>(
     null,
   );

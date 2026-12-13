@@ -18,6 +18,7 @@ import { ControlMacAppsRow, ControlRealChromeRow } from "./ComputerSettings";
 import { DownloadedModelsRow, HoldToRecordRow, SpeechModelRow } from "./DictationSettings";
 import type { SettingsRowPlaceId } from "./settingsPlaceAvailability";
 import { ProjectNotesModeRow } from "./ProjectNotesSection";
+import { UsageSwitchAccountsRow } from "./UsageSwitchAccountsRow";
 import {
   AddProjectStartsInRow,
   AgentBrowserSitesRow,
@@ -177,6 +178,7 @@ export const SETTINGS_ROWS = {
   "threads.claudeArtifacts": live(ClaudeArtifactsRow),
   "threads.claudeWorkflowSize": live(ClaudeWorkflowSizeRow),
   "threads.claudeCodeMode": live(ClaudeCodeModeRow),
+  "threads.usageSwitchAccounts": live(UsageSwitchAccountsRow),
   "threads.continueAfterUsageLimits": live(ContinueAfterUsageLimitsRow),
   "threads.continueAfterRestart": live(ContinueAfterRestartRow),
   "threads.commandRequests": live(CommandRequestsRow),

@@ -2069,6 +2069,17 @@ const ROWS = [
     ...editableServerSwitch("opencodeMeteredSuggestions"),
   },
   {
+    id: "threads.usageSwitchAccounts",
+    kind: "row",
+    parent: "threads.keepingGoing",
+    title: "Switch accounts automatically",
+    about:
+      "Before sending or when you hit a usage limit, Threadlines picks the eligible account whose weekly limit resets first.",
+    keywords: ["account switching", "usage cap", "reserve", "weekly reset", "model family"],
+    scope: "computer",
+    widensAgents: true,
+  },
+  {
     id: "threads.continueAfterUsageLimits",
     kind: "row",
     parent: "threads.keepingGoing",

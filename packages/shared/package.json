@@ -43,6 +43,10 @@
       "types": "./src/usageLimits.ts",
       "import": "./src/usageLimits.ts"
     },
+    "./usageAccountSelection": {
+      "types": "./src/usageAccountSelection.ts",
+      "import": "./src/usageAccountSelection.ts"
+    },
     "./preview": {
       "types": "./src/preview.ts",
       "import": "./src/preview.ts"

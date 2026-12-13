@@ -168,6 +168,24 @@ describe("childAttachRefusal", () => {
 });
 
 describe("childRequestStateOn", () => {
+  it("keeps the answering turn only while the request belongs to that same message", () => {
+    const original = request({ answeringTurnId: TURN });
+    const open = childRequestStateOn.submitted(EMPTY_CHILD_REQUEST_STATE, original);
+    const update = { requestId: original.requestId, status: "running" as const };
+    const same = { ...update, childMessageId: original.childMessageId };
+    expect(childRequestStateOn.updated(open, same)).toBe(open);
+    const changed = { ...update, childMessageId: MessageId.make("continued") };
+    const rebound = childRequestStateOn.updated(open, changed);
+    expect(rebound.open[0]?.answeringTurnId).toBeUndefined();
+    expect(childRequestStateOn.updated(rebound, changed)).toBe(rebound);
+    const next = TurnId.make("replacement");
+    const started = childRequestStateOn.updated(rebound, { ...update, answeringTurnId: next });
+    expect(started.open[0]?.answeringTurnId).toBe(next);
+    expect(childRequestStateOn.updated(open, { ...changed, answeringTurnId: next })).toEqual(
+      started,
+    );
+  });
+
   it("adds a settled request's note once and drops it when delivered", () => {
     const note = {
       requestId: ChildRequestId.make("request-1"),
@@ -352,6 +370,14 @@ describe("isStillGoing", () => {
       pendingChildApproval: false,
     };
     expect(isStillGoing(stillGoingInputOfShell(shell))).toBe(false);
+    expect(
+      isStillGoing(
+        stillGoingInputOfShell({
+          ...shell,
+          session: { status: "error", lastErrorUsageLimit: { pendingSwitch: "orReset" } },
+        }),
+      ),
+    ).toBe(true);
     expect(
       isStillGoing(stillGoingInputOfShell({ ...shell, session: { status: "starting" } })),
     ).toBe(true);

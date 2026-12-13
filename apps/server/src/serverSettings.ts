@@ -25,6 +25,7 @@ import {
   ServerSettings,
   ServerSettingsError,
   type ServerSettingsPatch,
+  type UsageSwitchAccount,
 } from "@threadlines/contracts";
 import * as Cache from "effect/Cache";
 import * as Deferred from "effect/Deferred";
@@ -42,7 +43,6 @@ import * as SchemaIssue from "effect/SchemaIssue";
 import * as Scope from "effect/Scope";
 import * as Context from "effect/Context";
 import * as Stream from "effect/Stream";
-import * as Cause from "effect/Cause";
 import * as Semaphore from "effect/Semaphore";
 import { writeFileStringAtomically } from "./atomicWrite.ts";
 import { ServerConfig } from "./config.ts";
@@ -484,6 +484,51 @@ export class ServerSettingsService extends Context.Service<
 const ServerSettingsJson = fromLenientJson(ServerSettings);
 const decodeServerSettingsJsonExit = Schema.decodeUnknownExit(ServerSettingsJson);
 
+// Keep failed enrollment tied to the exact cached snapshot, out of persisted settings.
+const blockedUsageBySnapshot = new WeakMap<ServerSettings, readonly ProviderInstanceId[] | null>();
+const decodeUsageSwitchIds = Schema.decodeUnknownExit(
+  Schema.Array(Schema.Struct({ instanceId: ProviderInstanceId })),
+);
+
+/** Recover only membership when the settings document failed full validation. */
+function possiblyCappedAccounts(raw: string): readonly ProviderInstanceId[] | null {
+  const document = parseSettingsDocument(raw);
+  if (!isJsonRecord(document)) {
+    // Even a truncated file can spell the enrollment key with JSON Unicode escapes.
+    const unescaped = raw.replace(/\\u([0-9a-fA-F]{4})/g, (_, hex: string) =>
+      String.fromCharCode(Number.parseInt(hex, 16)),
+    );
+    return unescaped.includes("usageSwitchAccounts") ? null : [];
+  }
+  if (document.usageSwitchAccounts === undefined) return [];
+  const rows = decodeUsageSwitchIds(document.usageSwitchAccounts);
+  if (rows._tag === "Failure") return null;
+  return [...new Set(rows.value.map((row) => row.instanceId))];
+}
+
+/** Invalid settings block the named accounts, or all accounts if their IDs are unknown. */
+export type UsageSwitchConfiguration =
+  | { readonly accounts: readonly UsageSwitchAccount[] }
+  | { readonly blocked: readonly ProviderInstanceId[] | null };
+
+/** Read routing constraints without resolving provider secrets. */
+export const readUsageSwitchConfiguration = (
+  settings: ServerSettingsShape,
+): Effect.Effect<UsageSwitchConfiguration> =>
+  settings.readStored.pipe(
+    Effect.map((stored) => {
+      const blocked = blockedUsageBySnapshot.get(stored);
+      return blocked === undefined ? { accounts: stored.usageSwitchAccounts } : { blocked };
+    }),
+    Effect.orElseSucceed(() => ({ blocked: null })),
+  );
+
+/** Readers that require a complete, validated account list must skip invalid settings. */
+export const readUsageSwitchAccounts = (settings: ServerSettingsShape) =>
+  readUsageSwitchConfiguration(settings).pipe(
+    Effect.map((configuration) => ("accounts" in configuration ? configuration.accounts : null)),
+  );
+
 type LegacyProviderSettings = ServerSettings["providers"][keyof ServerSettings["providers"]];
 
 const getLegacyProviderSettings = (
@@ -736,12 +781,15 @@ const makeServerSettings = Effect.gen(function* () {
     const raw = yield* readRawConfig;
     const decoded = decodeServerSettingsJsonExit(raw);
     if (decoded._tag === "Failure") {
+      // Schema errors can quote sensitive settings values.
       yield* Effect.logWarning("failed to parse settings.json, using defaults", {
         path: settingsPath,
-        issues: Cause.pretty(decoded.cause),
       });
       // Fail closed on analytics consent when an existing settings file cannot be parsed.
-      return { ...DEFAULT_SERVER_SETTINGS, usageAnalyticsEnabled: false };
+      const fallback = { ...DEFAULT_SERVER_SETTINGS, usageAnalyticsEnabled: false };
+      const blocked = possiblyCappedAccounts(raw);
+      if (blocked === null || blocked.length > 0) blockedUsageBySnapshot.set(fallback, blocked);
+      return fallback;
     }
     // Every read, so a token in the file (an older version's, or a hand edit)
     // never reaches a provider, a client or a write.
@@ -1089,6 +1137,14 @@ const makeServerSettings = Effect.gen(function* () {
     Effect.gen(function* () {
       const current = yield* getSettingsFromCache;
       const patch = yield* makePatch(current);
+      // Saving the fallback would silently discard caps unless this patch replaces them.
+      if (blockedUsageBySnapshot.has(current) && patch.usageSwitchAccounts === undefined) {
+        return yield* new ServerSettingsError({
+          settingsPath,
+          detail:
+            "Saving would erase unreadable account limits. Fix usageSwitchAccounts in settings.json or explicitly replace the account list.",
+        });
+      }
       const proposed = applyServerSettingsPatch(current, patch);
       if (bringsClaudeToken(proposed)) {
         return yield* new ServerSettingsError({

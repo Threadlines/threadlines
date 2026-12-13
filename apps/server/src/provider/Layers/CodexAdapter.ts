@@ -3601,6 +3601,24 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           });
         }
 
+        const sideKind = roomSideKindOf(input.lockdown);
+        const resumeCursor = isCodexResumeCursorSchema(input.resumeCursor)
+          ? input.resumeCursor
+          : undefined;
+        // Without a native ID the runtime would start fresh. Reject this
+        // before stopping a live session when the caller requires a resume.
+        if (
+          sideKind === undefined &&
+          input.resumePolicy === "required" &&
+          (resumeCursor === undefined || resumeCursor.threadId.trim().length === 0)
+        ) {
+          return yield* new ProviderAdapterValidationError({
+            provider: PROVIDER,
+            operation: "startSession",
+            issue: "Cannot resume this Codex conversation without a valid thread ID.",
+          });
+        }
+
         const existing = sessions.get(input.threadId);
         if (existing && !existing.stopped) {
           yield* Effect.suspend(() => stopSessionInternal(existing));
@@ -3613,7 +3631,6 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
         // A room's side answer runs in a home of its own, continuing a copy of
         // the answering agent's conversation; see codexSideAnswerHome.ts. An
         // independent review never continues one: it starts fresh.
-        const sideKind = roomSideKindOf(input.lockdown);
         const sideForkFrom = sideKind === "ask" ? input.forkFrom : undefined;
         const sideAnswer =
           sideKind !== undefined
@@ -3683,9 +3700,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               }
             : {
                 ...(codexConfig.homePath ? { homePath: codexConfig.homePath } : {}),
-                ...(isCodexResumeCursorSchema(input.resumeCursor)
-                  ? { resumeCursor: input.resumeCursor }
-                  : {}),
+                ...(resumeCursor !== undefined ? { resumeCursor } : {}),
                 ...(input.forkFrom !== undefined ? { forkFrom: input.forkFrom } : {}),
               }),
           ...(input.resumePolicy === "required" ? { resumeRequired: true } : {}),
@@ -4136,7 +4151,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             // Render the cross-driver handoff seed once at start; consumed on the
             // first turn. Only honored when there is no native resume cursor.
             pendingContextSeedText:
-              input.contextSeed !== undefined && !isCodexResumeCursorSchema(input.resumeCursor)
+              input.contextSeed !== undefined && resumeCursor === undefined
                 ? renderThreadContextSeed(input.contextSeed)
                 : undefined,
             stopped: false,

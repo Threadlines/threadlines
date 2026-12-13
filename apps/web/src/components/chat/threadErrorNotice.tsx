@@ -43,8 +43,9 @@ export interface UsageLimitNoticeState {
   readonly window: OrchestrationUsageLimitWindow;
   /** When it resets, when the agent said. */
   readonly resetsAt: string | null;
-  /** When the thread continues by itself; null while "Continue at reset" is off. */
+  /** When the thread continues by itself, or null if it needs the user. */
   readonly continueAt: string | null;
+  readonly switchingOnLimit?: boolean;
   /** Whether the switch is offered: the reset time is known. */
   readonly canContinue: boolean;
   readonly isSaving: boolean;
@@ -107,6 +108,26 @@ export function buildThreadErrorNotice({
   signIn?: ProviderSignInFlowView | undefined;
   onDismiss?: () => void;
 }): ComposerNotice | null {
+  // Keep cancellation reachable even if another warning suppresses informational notices.
+  if (usageLimit?.switchingOnLimit) {
+    return {
+      id: "thread-error-usage-limit",
+      severity: "warning",
+      lead: "Checking for another account…",
+      wrapActions: true,
+      actions: (
+        <Button
+          size="xs"
+          variant="outline"
+          disabled={usageLimit.isSaving}
+          onClick={() => usageLimit.onContinueChange(false)}
+        >
+          Cancel automatic switch
+        </Button>
+      ),
+    };
+  }
+
   if (!error) {
     return null;
   }

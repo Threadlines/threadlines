@@ -30,6 +30,9 @@ import {
   orchestrationCommandDuration,
 } from "../../observability/Metrics.ts";
 import { toPersistenceSqlError } from "../../persistence/Errors.ts";
+import { ProviderRegistry } from "../../provider/Services/ProviderRegistry.ts";
+import { readUsageSwitchConfiguration, ServerSettingsService } from "../../serverSettings.ts";
+import { UsageRouting } from "../usageRouting.ts";
 import { OrchestrationEventStore } from "../../persistence/Services/OrchestrationEventStore.ts";
 import { OrchestrationCommandReceiptRepository } from "../../persistence/Services/OrchestrationCommandReceipts.ts";
 import {
@@ -115,6 +118,21 @@ const makeOrchestrationEngine = Effect.gen(function* () {
   const commandReceiptRepository = yield* OrchestrationCommandReceiptRepository;
   const projectionPipeline = yield* OrchestrationProjectionPipeline;
   const projectionSnapshotQuery = yield* ProjectionSnapshotQuery;
+
+  // Some offline consumers build only the event store. Never fetch usage from a
+  // provider while holding the command queue. Both reads use the server cache.
+  const settings = yield* Effect.serviceOption(ServerSettingsService);
+  const registry = yield* Effect.serviceOption(ProviderRegistry);
+  const readUsageRouting = Effect.gen(function* () {
+    if (Option.isNone(settings) || Option.isNone(registry)) return null;
+    const config = yield* readUsageSwitchConfiguration(settings.value);
+    if ("blocked" in config) return config;
+    const { accounts } = config;
+    if (accounts.length === 0) return null;
+    const providers = yield* registry.value.getProviders;
+    const nowMs = yield* Clock.currentTimeMillis;
+    return { accounts, providers, nowMs };
+  });
 
   const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
   let commandReadModel = createEmptyReadModel(yield* nowIso);
@@ -240,10 +258,13 @@ const makeOrchestrationEngine = Effect.gen(function* () {
           });
         }
 
+        // A limit continuation chooses and stamps the account in the same decision.
+        // Use one lazy snapshot for both. Dispatch reads it again after startup.
+        const routing = yield* Effect.cached(readUsageRouting);
         const eventBase = yield* decideOrchestrationCommand({
           command: envelope.command,
           readModel: commandReadModel,
-        });
+        }).pipe(Effect.provideService(UsageRouting, routing));
         const eventBases = Array.isArray(eventBase) ? eventBase : [eventBase];
         const committedCommand = yield* sql
           .withTransaction(

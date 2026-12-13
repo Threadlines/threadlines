@@ -150,6 +150,12 @@ export const SETTINGS_RESTORE_ENTRIES: ReadonlyArray<SettingsRestoreEntry> = [
       settings.newWorktreeBase.branch !== DEFAULT_UNIFIED_SETTINGS.newWorktreeBase.branch,
     patch: { newWorktreeBase: DEFAULT_UNIFIED_SETTINGS.newWorktreeBase },
   },
+  {
+    home: "threads.usageSwitchAccounts",
+    label: placeById("threads.usageSwitchAccounts").title,
+    changed: ({ settings }) => settings.usageSwitchAccounts.length > 0,
+    patch: { usageSwitchAccounts: DEFAULT_UNIFIED_SETTINGS.usageSwitchAccounts },
+  },
   plain(
     "threads.continueAfterUsageLimits",
     "continueAfterUsageLimits",

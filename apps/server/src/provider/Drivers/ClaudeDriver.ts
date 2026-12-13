@@ -41,7 +41,7 @@ import { usageLimitFromAccountUsage } from "@threadlines/shared/usageLimits";
 
 import { makeClaudeTextGeneration } from "../../textGeneration/ClaudeTextGeneration.ts";
 import { ServerConfig } from "../../config.ts";
-import { ServerSettingsService } from "../../serverSettings.ts";
+import { ServerSettingsService, type ServerSettingsShape } from "../../serverSettings.ts";
 import { ProviderDriverError } from "../Errors.ts";
 import { makeClaudeAdapter } from "../Layers/ClaudeAdapter.ts";
 import {
@@ -109,20 +109,63 @@ const SNAPSHOT_REFRESH_INTERVAL = Duration.minutes(5);
  * errors on every send must not turn into a probe stream.
  */
 const UNCLASSIFIED_ERROR_PROBE_MIN_INTERVAL_MS = 15_000;
-/**
- * How long a probe's answers (account, models, plan usage) are reused. Under
- * the refresh interval, so every scheduled check reads afresh even though the
- * interval's timer starts before the first check finishes. Within one check
- * the same probe answers both the account and the usage question.
- */
-// On Windows, spawning a full Claude Code SDK session is noticeably heavier
-// (process creation + Defender inspection), so reuse successful capability
-// probes across 3 scheduled ticks (~15m) instead of re-spawning every 5m.
-const CAPABILITIES_PROBE_TTL =
-  process.platform === "win32" ? Duration.minutes(14) : Duration.minutes(4);
+// Leave room for the startup probe to finish before the first five-minute check.
+const PROBE_TTL = Duration.minutes(4);
+// Starting the SDK is heavier on Windows. Normally reuse it across three ticks.
+const WINDOWS_PROBE_TTL = Duration.minutes(14);
 // A probe or usage check that brought nothing back is asked again soon.
 const FAILED_PROBE_TTL = Duration.seconds(30);
 const CLAUDE_CHAT_AUTH_REQUIRED_MESSAGE = "Claude sign-in expired. Sign in again, then retry.";
+
+/** Cache each account's probe and keep its original usage timestamps on cache hits. */
+export function makeCachedClaudeProbe<A>(input: {
+  readonly key: string;
+  readonly instanceId: ProviderInstance["instanceId"];
+  readonly readStored: ServerSettingsShape["readStored"];
+  readonly platform: NodeJS.Platform;
+  readonly probe: () => Effect.Effect<A>;
+  readonly successful: (result: A) => boolean;
+}) {
+  return Effect.gen(function* () {
+    const windows = input.platform === "win32";
+    const successTtl = windows ? WINDOWS_PROBE_TTL : PROBE_TTL;
+    const cache = yield* Cache.makeWith(
+      () =>
+        Effect.gen(function* () {
+          const result = yield* input.probe();
+          return { result, readAtMs: yield* Clock.currentTimeMillis };
+        }),
+      {
+        capacity: 1,
+        timeToLive: (exit) =>
+          Exit.isSuccess(exit) && input.successful(exit.value.result)
+            ? successTtl
+            : FAILED_PROBE_TTL,
+      },
+    );
+    return Effect.gen(function* () {
+      // Recheck the opt-in on each status poll. A Windows entry cached before
+      // opt-in would otherwise outlive the ten-minute usage freshness limit.
+      if (windows) {
+        const switching = yield* input.readStored.pipe(
+          Effect.map(({ usageSwitchAccounts }) =>
+            usageSwitchAccounts.some((account) => account.instanceId === input.instanceId),
+          ),
+          Effect.orElseSucceed(() => false),
+        );
+        if (switching) {
+          const now = yield* Clock.currentTimeMillis;
+          yield* Cache.invalidateWhen(
+            cache,
+            input.key,
+            ({ readAtMs }) => now - readAtMs >= Duration.toMillis(PROBE_TTL),
+          );
+        }
+      }
+      return (yield* Cache.get(cache, input.key)).result;
+    });
+  });
+}
 
 function hasTransientClaudeProbeStatus(provider: ServerProvider): boolean {
   return (
@@ -191,6 +234,33 @@ export function patchClaudeChatAuthState(
       },
     },
     ...(state === "unauthenticated" ? { message: CLAUDE_CHAT_AUTH_REQUIRED_MESSAGE } : {}),
+  };
+}
+
+/** Reuse omitted model limits only for the login that reported them in this driver. */
+export function makeClaudeScopedWindowResolver() {
+  // A saved snapshot records the current login but cannot prove who supplied each window.
+  let last:
+    | { readonly owner: string; readonly windows: ReturnType<typeof claudeScopedWindowsOf> }
+    | undefined;
+  return (check: ClaudeUsageCheck, email: string | undefined): ClaudeUsageCheck => {
+    const owner =
+      (check._tag === "Fresh" ? check.ownerEmail : undefined) ?? email?.trim().toLowerCase();
+    const signedOut = check._tag === "Unavailable" && check.reason === "signed_out";
+    if (!owner || owner !== last?.owner || signedOut) last = undefined;
+    if (!owner || check._tag !== "Fresh") return check;
+    if (!check.scopedUnknown) {
+      last = { owner, windows: claudeScopedWindowsOf(check.usage) };
+      return check;
+    }
+    const usage = keepEarlierScopedWindows(check.usage, last?.windows ?? []);
+    const windows = claudeScopedWindowsOf(usage);
+    if (windows.length === 0) return check;
+    // A partial answer can name just one family. Its clock must survive a
+    // following answer that mentions a different family or omits them all.
+    last = { owner, windows };
+    const { scopedUnknown: _scopedUnknown, ...fresh } = check;
+    return { ...fresh, usage };
   };
 }
 
@@ -399,61 +469,33 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv> = {
 
       // Per-instance capabilities cache: keyed on binary + resolved HOME so
       // account-specific probes never share auth metadata across instances.
-      const capabilitiesProbeCache = yield* Cache.makeWith(
-        () =>
+      const probeOptions = {
+        instanceId,
+        readStored: serverSettings.readStored,
+        platform: process.platform,
+      };
+      const readCapabilities = yield* makeCachedClaudeProbe({
+        ...probeOptions,
+        key: yield* makeClaudeCapabilitiesCacheKey(effectiveConfig, processEnv),
+        probe: () =>
           probeClaudeCapabilities(effectiveConfig, processEnv, { readStoredSignIn }).pipe(
             Effect.provideService(Path.Path, path),
           ),
-        {
-          capacity: 1,
-          timeToLive: (exit) =>
-            Exit.isSuccess(exit) &&
-            exit.value !== undefined &&
-            exit.value.usage?._tag !== "Unavailable"
-              ? CAPABILITIES_PROBE_TTL
-              : FAILED_PROBE_TTL,
-        },
-      );
-      const capabilitiesCacheKey = yield* makeClaudeCapabilitiesCacheKey(
-        effectiveConfig,
-        processEnv,
-      );
+        successful: (probe) => probe !== undefined && probe.usage?._tag !== "Unavailable",
+      });
       // Plan usage for an instance that chats on a long-lived token, read on
       // its normal sign-in. Every other instance reads it in the capabilities
       // probe above, so no second Claude process starts for it.
-      const normalSignInUsageCache = yield* Cache.makeWith(
-        () =>
+      const readNormalSignInUsage = yield* makeCachedClaudeProbe({
+        ...probeOptions,
+        key: "usage",
+        probe: () =>
           readClaudeNormalSignInUsage(effectiveConfig, processEnv, { readStoredSignIn }).pipe(
             Effect.provideService(Path.Path, path),
           ),
-        {
-          capacity: 1,
-          timeToLive: (exit) =>
-            Exit.isSuccess(exit) && exit.value._tag === "Fresh"
-              ? CAPABILITIES_PROBE_TTL
-              : FAILED_PROBE_TTL,
-        },
-      );
-      // The per-model windows of the last reading that listed them, for one
-      // that does not say (Claude Code answering from cached data). Starts from
-      // the reading saved before a restart.
-      const lastScopedWindows = yield* Ref.make(
-        claudeScopedWindowsOf(cachedSnapshot?.accountUsage),
-      );
-      const settleScopedWindows = (check: ClaudeUsageCheck): Effect.Effect<ClaudeUsageCheck> => {
-        if (check._tag !== "Fresh") return Effect.succeed(check);
-        if (check.scopedUnknown) {
-          return Ref.get(lastScopedWindows).pipe(
-            Effect.map((earlier): ClaudeUsageCheck => ({
-              _tag: "Fresh",
-              usage: keepEarlierScopedWindows(check.usage, earlier),
-            })),
-          );
-        }
-        return Ref.set(lastScopedWindows, claudeScopedWindowsOf(check.usage)).pipe(
-          Effect.as(check),
-        );
-      };
+        successful: (check) => check._tag === "Fresh",
+      });
+      const settleScopedWindows = makeClaudeScopedWindowResolver();
 
       // The stored sign-in's end as last read. A read that didn't finish (a
       // slow keychain) keeps it; one that finds no end clears it, so signing
@@ -559,19 +601,26 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv> = {
           () =>
             Effect.gen(function* () {
               const beforeExecutableStat = yield* resolveCheckExecutableStatKey();
+              // Keep account and usage on the very same probe even if its cache expires mid-check.
+              const capabilities = yield* Effect.cached(readCapabilities);
               const provider = yield* checkClaudeProviderStatus(
                 effectiveConfig,
-                () => Cache.get(capabilitiesProbeCache, capabilitiesCacheKey),
+                () => capabilities,
                 processEnv,
                 () =>
-                  (hasClaudeChatOnlyToken(processEnv)
-                    ? Cache.get(normalSignInUsageCache, "usage")
-                    : Cache.get(capabilitiesProbeCache, capabilitiesCacheKey).pipe(
-                        Effect.map(
-                          (probe) => probe?.usage ?? claudeUsageUnavailable("unreachable"),
-                        ),
+                  hasClaudeChatOnlyToken(processEnv)
+                    ? readNormalSignInUsage.pipe(
+                        // A chat token does not establish who supplied the separate usage reading.
+                        Effect.map((check) => settleScopedWindows(check, undefined)),
                       )
-                  ).pipe(Effect.flatMap(settleScopedWindows)),
+                    : capabilities.pipe(
+                        Effect.map((probe) =>
+                          settleScopedWindows(
+                            probe?.usage ?? claudeUsageUnavailable("unreachable"),
+                            probe?.email,
+                          ),
+                        ),
+                      ),
                 (settings) =>
                   readClaudeNormalAuthEmail(settings, processEnv).pipe(
                     Effect.provideService(FileSystem.FileSystem, fileSystem),

@@ -19,6 +19,7 @@ import type {
   MessageAgentModel,
   ModelSelection,
   OrchestrationThread,
+  ProviderInstanceId,
   ThreadParticipantId,
 } from "@threadlines/contracts";
 import { liveSideTurns } from "@threadlines/shared/sideTurns";
@@ -83,6 +84,8 @@ export function messageAgentModels(
   agents: ReadonlyArray<{
     readonly participantId: ThreadParticipantId | null;
     readonly modelSelection: ModelSelection;
+    readonly automaticSwitchFrom?: ProviderInstanceId;
+    readonly resetAfterSwitch?: string;
   }>,
 ): Record<string, MessageAgentModel> {
   const order = [
@@ -107,6 +110,8 @@ export function messageAgentModels(
     ).length;
     stamps[roomAgentKey(agent.participantId)] = {
       modelSelection: agent.modelSelection,
+      ...(agent.automaticSwitchFrom ? { automaticSwitchFrom: agent.automaticSwitchFrom } : {}),
+      ...(agent.resetAfterSwitch ? { resetAfterSwitch: agent.resetAfterSwitch } : {}),
       ...(handle !== undefined ? { handle } : {}),
       nameIndex: sameModel + 1,
     };
