@@ -15,7 +15,7 @@ import { resetTestPage } from "../../lib/testPage.browser-harness";
 import { SettingsSection } from "./settingsLayout";
 import { UsageSwitchAccountsControl } from "./UsageSwitchAccountsRow";
 
-function provider(id: string, name: string, groupKey = "shared"): ServerProvider {
+function provider(id: string, name: string, email: string, groupKey = "shared"): ServerProvider {
   return {
     instanceId: ProviderInstanceId.make(id),
     displayName: name,
@@ -24,7 +24,7 @@ function provider(id: string, name: string, groupKey = "shared"): ServerProvider
     installed: true,
     version: null,
     status: "ready",
-    auth: { status: "authenticated" },
+    auth: { status: "authenticated", email },
     continuation: { groupKey },
     checkedAt: new Date(0).toISOString(),
     accountUsage: {
@@ -35,6 +35,20 @@ function provider(id: string, name: string, groupKey = "shared"): ServerProvider
         {
           limitId: "claude",
           secondary: { windowDurationMins: 10_080, usedPercent: 25, remainingPercent: 75 },
+          scoped: [
+            {
+              scopeLabel: "Fable",
+              windowDurationMins: 10_080,
+              usedPercent: 15,
+              remainingPercent: 85,
+            },
+            {
+              scopeLabel: "Opus",
+              windowDurationMins: 10_080,
+              usedPercent: 10,
+              remainingPercent: 90,
+            },
+          ],
         },
       ],
     },
@@ -44,9 +58,9 @@ function provider(id: string, name: string, groupKey = "shared"): ServerProvider
   };
 }
 
-const first = provider("claudeAgent", "Claude");
-const second = provider("claude_team", "Team");
-const separate = provider("claude_solo", "Solo", "separate");
+const first = provider("claudeAgent", "Claude", "work@example.com");
+const second = provider("claude_team", "Team", "team@example.com");
+const separate = provider("claude_solo", "Solo", "solo@example.com", "separate");
 const providers = [first, second, separate];
 
 async function waitForProductionStyles() {
@@ -70,12 +84,15 @@ describe("automatic account switching", () => {
       </SettingsSection>,
     );
     await page.getByRole("button", { name: "Choose accounts" }).click();
-    const primary = page.getByRole("switch", { name: /\(claudeAgent\)/ });
+    const primary = page.getByRole("switch", { name: "Include Claude", exact: true });
     const team = page.getByRole("switch", { name: /Team/ });
     await expect.element(primary).not.toBeChecked();
     await expect.element(team).not.toBeChecked();
     await expect.element(page.getByRole("switch", { name: /Solo/ })).not.toBeInTheDocument();
+    // Friendly usage summary is shown without exposing raw instance IDs when names are unique.
+    await expect.element(page.getByRole("dialog")).not.toMatchTextContent("claude_team");
     await primary.click();
+    await page.getByRole("button", { name: /Reserve caps/ }).click();
     const cap = page.getByRole("spinbutton", { name: "Account cap (%)" });
     const hours = page.getByRole("spinbutton", { name: /Lift caps/ });
     const submit = page.getByRole("button", { name: "Save", exact: true });
@@ -89,12 +106,8 @@ describe("automatic account switching", () => {
     await hours.fill("0");
     const add = page.getByRole("button", { name: "Add model cap" });
     await add.click();
-    await expect.element(submit).toBeDisabled();
-    await page.getByRole("textbox", { name: "Model family" }).fill(" Fable ");
     await page.getByRole("spinbutton", { name: "Model cap (%)" }).fill("80");
     await add.click();
-    await page.getByRole("textbox", { name: "Model family" }).last().fill("fable");
-    await expect.element(submit).toBeDisabled();
     await page.getByRole("button", { name: "Remove model cap 2" }).click();
     await team.click();
     expect(save).not.toHaveBeenCalled();

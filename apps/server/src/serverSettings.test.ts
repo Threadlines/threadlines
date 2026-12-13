@@ -36,48 +36,61 @@ const makeServerSettingsLayer = () =>
   );
 
 it.layer(NodeServices.layer)("server settings", (it) => {
-  it.effect("distinguishes unreadable account caps from an intentional opt-out", () =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const { settingsPath } = yield* ServerConfig;
-      const settings = yield* ServerSettingsService;
-      const raw = JSON.stringify({
-        usageSwitchAccounts: [{ instanceId: "claudeAgent", capPercent: -1 }],
-      });
-      yield* fs.writeFileString(settingsPath, raw);
-      const blocked = [ProviderInstanceId.make("claudeAgent")];
-      assert.deepEqual(yield* readUsageSwitchConfiguration(settings), { blocked });
-      assert.strictEqual(yield* readUsageSwitchAccounts(settings), null);
-      assert.strictEqual((yield* settings.readStored).usageAnalyticsEnabled, false);
-      const refused = yield* Effect.flip(settings.updateSettings({ usageAnalyticsEnabled: true }));
-      assert.match(refused.detail, /usageSwitchAccounts/);
-      assert.strictEqual(yield* fs.readFileString(settingsPath), raw);
-      assert.deepEqual(yield* readUsageSwitchConfiguration(settings), { blocked });
-      yield* settings.updateSettings({ usageSwitchAccounts: [] });
-      assert.deepEqual(yield* readUsageSwitchConfiguration(settings), { accounts: [] });
-      assert.deepEqual(yield* readUsageSwitchAccounts(settings), []);
-    }).pipe(Effect.provide(makeServerSettingsLayer())),
+  it.effect(
+    "distinguishes unreadable account caps and preserves unrelated settings on repair",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const { settingsPath } = yield* ServerConfig;
+        const settings = yield* ServerSettingsService;
+        const raw = JSON.stringify({
+          continueAfterRestart: true,
+          usageSwitchAccounts: [{ instanceId: "claudeAgent", capPercent: -1 }],
+        });
+        yield* fs.writeFileString(settingsPath, raw);
+        const blocked = [ProviderInstanceId.make("claudeAgent")];
+        assert.deepEqual(yield* readUsageSwitchConfiguration(settings), { blocked });
+        assert.strictEqual(yield* readUsageSwitchAccounts(settings), null);
+        assert.strictEqual((yield* settings.readStored).usageAnalyticsEnabled, false);
+        assert.strictEqual((yield* settings.readStored).continueAfterRestart, true);
+        const refused = yield* Effect.flip(
+          settings.updateSettings({ usageAnalyticsEnabled: true }),
+        );
+        assert.match(refused.detail, /usageSwitchAccounts/);
+        assert.strictEqual(yield* fs.readFileString(settingsPath), raw);
+        assert.deepEqual(yield* readUsageSwitchConfiguration(settings), { blocked });
+        yield* settings.updateSettings({ usageSwitchAccounts: [] });
+        assert.deepEqual(yield* readUsageSwitchConfiguration(settings), { accounts: [] });
+        assert.deepEqual(yield* readUsageSwitchAccounts(settings), []);
+        // Repairing invalid account caps preserves unrelated settings from disk.
+        assert.strictEqual((yield* settings.readStored).continueAfterRestart, true);
+      }).pipe(Effect.provide(makeServerSettingsLayer())),
   );
 
-  it.effect("preserves unreadable caps until explicitly replaced", () =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const { settingsPath } = yield* ServerConfig;
-      const settings = yield* ServerSettingsService;
-      const raw = '{"usageSwitchAccounts": [';
-      yield* fs.writeFileString(settingsPath, raw);
-      const refused = yield* Effect.flip(
-        settings.updateSettingsChecked(() => Effect.succeed({ usageAnalyticsEnabled: true })),
-      );
-      assert.strictEqual(refused.written, false);
-      assert.strictEqual(yield* fs.readFileString(settingsPath), raw);
-      assert.deepEqual(yield* readUsageSwitchConfiguration(settings), { blocked: null });
+  it.effect(
+    "refuses overwriting a syntactically broken file with defaults when caps are present",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const { settingsPath } = yield* ServerConfig;
+        const settings = yield* ServerSettingsService;
+        const raw = '{"continueAfterRestart": true, "usageSwitchAccounts": [';
+        yield* fs.writeFileString(settingsPath, raw);
+        const refused = yield* Effect.flip(
+          settings.updateSettingsChecked(() => Effect.succeed({ usageAnalyticsEnabled: true })),
+        );
+        assert.strictEqual(refused.written, false);
+        assert.strictEqual(yield* fs.readFileString(settingsPath), raw);
+        assert.deepEqual(yield* readUsageSwitchConfiguration(settings), { blocked: null });
 
-      const accounts = [{ instanceId: ProviderInstanceId.make("work"), capPercent: 75 }];
-      yield* settings.updateSettings({ usageSwitchAccounts: accounts });
-      yield* settings.updateSettings({ usageAnalyticsEnabled: true });
-      assert.deepEqual(yield* readUsageSwitchConfiguration(settings), { accounts });
-    }).pipe(Effect.provide(makeServerSettingsLayer())),
+        // Even replacing usageSwitchAccounts refuses to clobber a truncated file with defaults.
+        const accounts = [{ instanceId: ProviderInstanceId.make("work"), capPercent: 75 }];
+        const clobberRefused = yield* Effect.flip(
+          settings.updateSettings({ usageSwitchAccounts: accounts }),
+        );
+        assert.match(clobberRefused.detail, /usageSwitchAccounts/);
+        assert.strictEqual(yield* fs.readFileString(settingsPath), raw);
+      }).pipe(Effect.provide(makeServerSettingsLayer())),
   );
 
   it.effect("still saves ordinary settings for a broken legacy file without enrollment", () =>

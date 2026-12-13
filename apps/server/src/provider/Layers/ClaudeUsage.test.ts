@@ -1487,6 +1487,7 @@ describe("Claude extra_usage, surface object scope, and overage events", () => {
         rate_limits_available: true,
         rate_limits: {
           five_hour: { utilization: 100, resets_at: "2026-07-09T05:00:00.000Z" },
+          model_scoped: [{ display_name: "Sonnet", utilization: null, resets_at: null }],
           extra_usage: {
             is_enabled: true,
             monthly_limit: 10000,
@@ -1500,6 +1501,7 @@ describe("Claude extra_usage, surface object scope, and overage events", () => {
     );
     expect(check._tag).toBe("Fresh");
     if (check._tag !== "Fresh") return;
+    expect(check.usage.pendingPlanRead).toBeUndefined();
     expect(check.usage.limits[0]?.extraUsage).toEqual({
       limit: "$100.00",
       used: "$24.00",

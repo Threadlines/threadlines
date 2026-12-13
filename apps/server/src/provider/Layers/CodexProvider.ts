@@ -1754,6 +1754,7 @@ function accountProbeStatus(
   >,
   workspaceMemory: CodexWorkspaceMemory | undefined,
   securityNoticeMemory: CodexSecurityNoticeMemory | undefined,
+  options?: { readonly modelProviderUnknown?: boolean },
 ): {
   readonly status: Exclude<ServerProviderState, "disabled">;
   readonly auth: ServerProvider["auth"];
@@ -1768,6 +1769,12 @@ function accountProbeStatus(
     workspaceMemory,
   );
   const modelProvider = codexModelProviderForCheck(account, snapshot.modelProviders);
+  const accountType = account.account?.type;
+  const modelProviderUnknown =
+    !modelProvider &&
+    options?.modelProviderUnknown === true &&
+    accountType !== "amazonBedrock" &&
+    accountType !== "gcp";
   const securityNotice = codexSecurityNoticeForCheck(
     account,
     snapshot.securitySetup,
@@ -1780,6 +1787,7 @@ function accountProbeStatus(
     ...(authEmail ? { email: authEmail } : {}),
     ...(workspaces ? { workspaces } : {}),
     ...(modelProvider ? { modelProvider } : {}),
+    ...(modelProviderUnknown ? { modelProviderUnknown: true as const } : {}),
     ...(securityNotice ? { securityNotice } : {}),
   } satisfies ServerProvider["auth"];
 
@@ -1903,12 +1911,13 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
   }
 
   const snapshot = probeResult.success.value;
-  const gateway = codexGatewayForCheck(
-    snapshot,
-    modelProviderMemory,
-    yield* Clock.currentTimeMillis,
-  );
-  const accountStatus = accountProbeStatus(snapshot, workspaceMemory, securityNoticeMemory);
+  const nowMs = yield* Clock.currentTimeMillis;
+  const gateway = codexGatewayForCheck(snapshot, modelProviderMemory, nowMs);
+  const modelProviderUnknown =
+    gateway !== undefined || !isCodexModelProviderKnown(modelProviderMemory, nowMs);
+  const accountStatus = accountProbeStatus(snapshot, workspaceMemory, securityNoticeMemory, {
+    modelProviderUnknown,
+  });
   const accountUsage = normalizeCodexAccountUsage(
     snapshot.rateLimits,
     snapshot.tokenUsage,

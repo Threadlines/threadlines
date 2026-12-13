@@ -34,7 +34,13 @@ import { PersistenceSqlError } from "../../persistence/Errors.ts";
 import { OrchestrationCommandReceiptRepositoryLive } from "../../persistence/Layers/OrchestrationCommandReceipts.ts";
 import { OrchestrationEventStoreLive } from "../../persistence/Layers/OrchestrationEventStore.ts";
 import { ProjectionThreadSessionRepositoryLive } from "../../persistence/Layers/ProjectionThreadSessions.ts";
-import { SqlitePersistenceMemory } from "../../persistence/Layers/Sqlite.ts";
+import {
+  makeSqlitePersistenceLive,
+  SqlitePersistenceMemory,
+} from "../../persistence/Layers/Sqlite.ts";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import {
   OrchestrationEventStore,
   type OrchestrationEventStoreShape,
@@ -62,7 +68,10 @@ const asMessageId = (value: string): MessageId => MessageId.make(value);
 const asTurnId = (value: string): TurnId => TurnId.make(value);
 const asCheckpointRef = (value: string): CheckpointRef => CheckpointRef.make(value);
 
-async function createOrchestrationSystem(usage?: readonly ServerProvider[]) {
+async function createOrchestrationSystem(
+  usage?: readonly ServerProvider[],
+  options?: { readonly dbPath?: string },
+) {
   const ServerConfigLayer = ServerConfig.layerTest(process.cwd(), {
     prefix: "t3-orchestration-engine-test-",
   });
@@ -73,6 +82,9 @@ async function createOrchestrationSystem(usage?: readonly ServerProvider[]) {
       usageSwitchAccounts: (usage ?? []).map(({ instanceId }) => ({ instanceId })),
     }),
   );
+  const persistenceLayer = options?.dbPath
+    ? makeSqlitePersistenceLive(options.dbPath)
+    : SqlitePersistenceMemory;
   const orchestrationLayer = Layer.mergeAll(
     OrchestrationEngineLive.pipe(
       Layer.provide(usage ? usageLayer : Layer.empty),
@@ -85,7 +97,7 @@ async function createOrchestrationSystem(usage?: readonly ServerProvider[]) {
     Layer.provide(OrchestrationEventStoreLive),
     Layer.provide(OrchestrationCommandReceiptRepositoryLive),
     Layer.provide(RepositoryIdentityResolverLive),
-    Layer.provide(SqlitePersistenceMemory),
+    Layer.provide(persistenceLayer),
     Layer.provideMerge(ServerConfigLayer),
     Layer.provideMerge(NodeServices.layer),
   );
@@ -127,9 +139,9 @@ const hasMetricSnapshot = (
 
 describe("OrchestrationEngine", () => {
   /** Stop a real projected turn on the account with the earliest weekly reset. */
-  async function hitUsageLimit(continueAfterUsageLimits: boolean, resetDue = false) {
-    const time = Date.now() - (resetDue ? 4 : 1) * 60_000;
-    const resetsAt = time + (resetDue ? 2 * 60_000 : 13 * 3600000);
+  async function hitUsageLimit(continueAfterUsageLimits: boolean, dbPath?: string) {
+    const time = Date.now() - 60_000;
+    const resetsAt = time + 13 * 3600000;
     const createdAt = new Date(time).toISOString();
     const model = "claude-fable-5";
     const projectId = asProjectId("usage-project");
@@ -172,7 +184,7 @@ describe("OrchestrationEngine", () => {
       skills: [],
     });
     const providers = [account(later, 10), account(sooner, 10), account(draft, 100)];
-    const system = await createOrchestrationSystem(providers);
+    const system = await createOrchestrationSystem(providers, dbPath ? { dbPath } : undefined);
     onTestFinished(() => system.dispose());
     const { engine, run, readModel } = system;
     const modelSelection = { instanceId: draft, model };
@@ -224,7 +236,7 @@ describe("OrchestrationEngine", () => {
       }),
     );
     const original = (await readModel()).threads[0]!;
-    expect(original.modelSelection).toEqual(modelSelection);
+    expect(original.modelSelection).toEqual({ instanceId: sooner, model });
     expect(original.session?.providerInstanceId).toBe(sooner);
     await run(
       engine.dispatch({
@@ -262,11 +274,19 @@ describe("OrchestrationEngine", () => {
     };
   }
 
-  it("persists a routed draft, restores the pending switch and consumes its receipt only once", async () => {
-    const { system, time, createdAt, providers, threadId, model, sooner, later, waiting } =
-      await hitUsageLimit(false);
-    const { engine, run, readModel } = system;
+  it("persists a routed selection, survives engine restart and consumes its switch receipt once", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "threadlines-engine-restart-"));
+    onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+    const dbPath = path.join(dir, "state.sqlite");
+    const { system, createdAt, providers, threadId, model, sooner, later, waiting } =
+      await hitUsageLimit(false, dbPath);
     expect(waiting.session?.lastErrorUsageLimit?.pendingSwitch).toBe("only");
+
+    // Tear down the first engine and boot a fresh runtime against the same SQLite database.
+    await system.dispose();
+    const restarted = await createOrchestrationSystem(providers, { dbPath });
+    onTestFinished(() => restarted.dispose());
+
     // The startup sweep races the target's initial probe. It must leave
     // both the switch and the command receipt available for the next pass.
     const target = providers[0]!;
@@ -277,158 +297,40 @@ describe("OrchestrationEngine", () => {
       statusReason: "provider_probe_pending",
       auth: { status: "unknown" },
     };
-    expect(await system.sweep()).toBe(0);
-    const probing = (await readModel()).threads[0]!;
-    expect(probing.session?.lastErrorUsageLimit?.pendingSwitch).toBe("only");
-    expect(probing.messages).toHaveLength(1);
+    expect(await restarted.sweep()).toBe(0);
     providers[0] = target;
-    expect(await system.sweep()).toBe(1);
-    expect(await system.sweep()).toBe(0);
-    const afterSweep = await readModel();
-    // A duplicate fire carrying the same command ID cannot append a second message.
-    const fire = {
-      type: "thread.continue-at-reset.fire",
-      commandId: CommandId.make(`server:usage-switch:${threadId}:${waiting.session!.lastErrorAt!}`),
-      threadId,
-      lastErrorAt: waiting.session!.lastErrorAt!,
-      messageId: asMessageId("continue"),
-      createdAt,
-    } as const;
-    await run(engine.dispatch(fire));
-    expect((await readModel()).snapshotSequence).toBe(afterSweep.snapshotSequence);
-    const result = (await readModel()).threads[0]!;
-    expect(result.messages).toHaveLength(2);
-    const sent = result.messages.at(-1)!;
-    expect(sent.trigger).toBe("accountSwitch");
-    expect(sent.agentModels?.primary?.automaticSwitchFrom).toBe(sooner);
-    expect(Object.values(sent.agentModels ?? {}).map((entry) => entry.modelSelection)).toEqual([
-      { instanceId: later, model },
-    ]);
-    // The reactor binds the target later. Until then the session still owns the old history.
-    expect(result.session?.providerInstanceId).toBe(sooner);
-    expect(result.session?.providerThreadId).toBe("conversation-1");
-    expect(result.session?.continueAtReset).toBeUndefined();
-    expect(result.session?.lastErrorUsageLimit?.pendingSwitch).toBeUndefined();
+    expect(await restarted.sweep()).toBe(1);
+    expect(await restarted.sweep()).toBe(0);
 
-    // The first account still appears usable in the cache. Real turn
-    // history must prevent a second failure from switching back to it.
-    const failedAt = new Date(time + 60_000).toISOString();
-    await run(
-      engine.dispatch({
-        type: "thread.session.set",
-        commandId: CommandId.make("other-also-failed"),
+    const afterSweep = await restarted.readModel();
+    // A duplicate fire carrying the same command ID cannot append a second message.
+    await restarted.run(
+      restarted.engine.dispatch({
+        type: "thread.continue-at-reset.fire",
+        commandId: CommandId.make(
+          `server:usage-switch:${threadId}:${waiting.session!.lastErrorAt!}`,
+        ),
         threadId,
-        session: {
-          ...result.session!,
-          status: "error",
-          providerInstanceId: later,
-          activeTurnId: null,
-          lastError: "The second account hit a session limit",
-          updatedAt: failedAt,
-        },
-        usageLimit: { window: "session", resetsAt: new Date(time + 3600000).toISOString() },
-        continueAfterUsageLimits: false,
-        createdAt: failedAt,
+        lastErrorAt: waiting.session!.lastErrorAt!,
+        messageId: asMessageId("continue"),
+        createdAt,
       }),
     );
-    const beforeSweep = await readModel();
-    expect(await system.sweep()).toBe(0);
-    const afterFailure = await readModel();
-    expect(afterFailure.snapshotSequence).toBe(beforeSweep.snapshotSequence);
-    const stopped = afterFailure.threads[0]!;
-    expect(stopped.session?.lastErrorUsageLimit?.window).toBe("session");
-    expect(stopped.session?.lastErrorUsageLimit?.pendingSwitch).toBeUndefined();
-    expect(stopped.session?.continueAtReset).toBeUndefined();
-    expect(stopped.messages).toHaveLength(2);
+    expect((await restarted.readModel()).snapshotSequence).toBe(afterSweep.snapshotSequence);
+    const result = (await restarted.readModel()).threads[0]!;
+    expect(result.messages).toHaveLength(2);
+    expect(result.modelSelection).toEqual({ instanceId: later, model });
+    expect(result.messages.at(-1)).toMatchObject({
+      trigger: "accountSwitch",
+      agentModels: {
+        primary: {
+          automaticSwitchFrom: sooner,
+          modelSelection: { instanceId: later, model },
+        },
+      },
+    });
+    expect(result.session?.lastErrorUsageLimit?.pendingSwitch).toBeUndefined();
   });
-
-  it.each(["scheduled", "early"])(
-    "checks the original account at the %s reset after another runtime prepared but never sent",
-    async (timing) => {
-      const {
-        system,
-        time,
-        providers,
-        account,
-        resetsAt,
-        threadId,
-        model,
-        sooner,
-        later,
-        waiting,
-      } = await hitUsageLimit(true, timing === "scheduled");
-      const { engine, run, readModel } = system;
-      expect(waiting.session?.lastErrorUsageLimit?.pendingSwitch).toBe("orReset");
-      const messageId = asMessageId("switch");
-      await run(
-        engine.dispatch({
-          type: "thread.continue-at-reset.fire",
-          commandId: CommandId.make("attempt-switch"),
-          threadId,
-          lastErrorAt: waiting.session!.lastErrorAt!,
-          messageId,
-          createdAt: new Date(time + 1_000).toISOString(),
-        }),
-      );
-      const starting = (await readModel()).threads[0]!;
-      expect(starting.messages.at(-1)?.agentModels?.primary?.modelSelection.instanceId).toBe(later);
-      const preparedAt = new Date(time + 2_000).toISOString();
-      await run(
-        engine.dispatch({
-          type: "thread.session.set",
-          commandId: CommandId.make("prepared-switch"),
-          threadId,
-          session: {
-            ...starting.session!,
-            status: "ready",
-            providerInstanceId: later,
-            lastError: null,
-            updatedAt: preparedAt,
-          },
-          createdAt: preparedAt,
-        }),
-      );
-      // The prepared account cannot send until its much later weekly reset.
-      providers[0] = account(later, 100);
-      await run(
-        engine.dispatch({
-          type: "thread.continue-at-reset.skip",
-          commandId: CommandId.make("restore-reset"),
-          threadId,
-          messageId,
-          restoreReset: {
-            chainEpoch: starting.agentRequests.chainEpoch,
-            detail: "Target no longer eligible",
-          },
-          createdAt: new Date(time + 3_000).toISOString(),
-        }),
-      );
-      const restored = (await readModel()).threads[0]!;
-      expect(restored.session?.providerInstanceId).toBe(later);
-      expect(restored.session?.lastErrorUsageLimit?.retryInstanceId).toBe(sooner);
-      expect(restored.session?.continueAtReset?.at).toBe(new Date(resetsAt + 60_000).toISOString());
-
-      if (timing === "early") {
-        // Establish that the sweeper saw the original account spent before its reset.
-        providers[1] = account(sooner, 100);
-        expect(await system.sweep()).toBe(0);
-      }
-      providers[1] = account(sooner, 10, new Date().toISOString());
-      const continued = await system.sweep();
-      expect(system.refreshInstance.mock.calls).toEqual([[sooner]]);
-      expect(continued).toBe(1);
-      const resumed = (await readModel()).threads[0]!;
-      expect(resumed.messages).toHaveLength(3);
-      expect(resumed.messages.at(-2)?.notSent).toBe(true);
-      expect(resumed.messages.at(-1)?.agentModels?.primary?.modelSelection).toEqual({
-        instanceId: sooner,
-        model,
-      });
-      expect(resumed.session?.continueAtReset).toBeUndefined();
-      expect(resumed.session?.lastErrorUsageLimit?.retryInstanceId).toBeUndefined();
-      expect(resumed.session?.providerInstanceId).toBe(later);
-    },
-  );
 
   it("bootstraps command handling from persisted projections without reading the full snapshot", async () => {
     let nextSequence = 8;

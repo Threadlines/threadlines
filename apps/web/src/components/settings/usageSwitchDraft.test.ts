@@ -1,4 +1,8 @@
-import { ProviderInstanceId } from "@threadlines/contracts";
+import {
+  ProviderDriverKind,
+  ProviderInstanceId,
+  type ServerProvider,
+} from "@threadlines/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
@@ -18,12 +22,12 @@ const [draft] = accountDrafts([], [saved]);
 
 describe("automatic switching drafts", () => {
   it("round-trips settings for a missing account until it is explicitly removed", () => {
-    expect(draft).toMatchObject({ selected: true, hours: "0" });
+    expect(draft).toMatchObject({ selected: true, hours: "0", disambiguator: "simulated" });
     expect(selectedAccounts([draft!])).toEqual([saved]);
     expect(selectedAccounts([{ ...draft!, selected: false }])).toEqual([]);
   });
 
-  it("accepts inclusive bounds and rejects empty, fractional and out-of-range values", () => {
+  it("accepts inclusive bounds and rejects empty, fractional, out-of-range, and duplicate-login values", () => {
     const error = (fields: Partial<AccountDraft>) => accountError({ ...draft!, ...fields });
     expect(error({ cap: "1", hours: "0" })).toBeNull();
     expect(error({ cap: "100", hours: "24" })).toBeNull();
@@ -33,5 +37,29 @@ describe("automatic switching drafts", () => {
     }
     for (const hours of ["", "-1", "25", "0.5"]) expect(error({ hours })).not.toBeNull();
     expect(error({ selected: false, hours: "" })).toBeNull();
+
+    const makeSnapshot = (id: string, email: string): ServerProvider => ({
+      instanceId: ProviderInstanceId.make(id),
+      displayName: id,
+      driver: ProviderDriverKind.make("claudeAgent"),
+      enabled: true,
+      installed: true,
+      version: null,
+      status: "ready",
+      auth: { status: "authenticated", email },
+      continuation: { groupKey: "shared" },
+      checkedAt: new Date(0).toISOString(),
+      models: [],
+      skills: [],
+      slashCommands: [],
+    });
+    const dupes = accountDrafts(
+      [makeSnapshot("first", "same@example.com"), makeSnapshot("second", "SAME@example.com")],
+      [
+        { instanceId: ProviderInstanceId.make("first") },
+        { instanceId: ProviderInstanceId.make("second") },
+      ],
+    );
+    expect(accountError(dupes[0]!, dupes)).toMatch(/same login/i);
   });
 });

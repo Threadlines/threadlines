@@ -85,8 +85,7 @@ export function sameUsageWorkspace(
   left: ServerProvider["auth"],
   right: ServerProvider["auth"],
 ): boolean {
-  const current = usageWorkspace(left);
-  return current !== null && current === usageWorkspace(right);
+  return usageWorkspace(left) === usageWorkspace(right);
 }
 
 /** How long after the reset time the thread continues, so the agent's own clock has moved on too. */

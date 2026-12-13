@@ -1237,12 +1237,13 @@ export function claudeUsageCheckFromGetUsage(
   const payload = Option.getOrUndefined(decodeClaudeOAuthUsageResponse(answer.rate_limits));
   const usage = payload ? normalizeClaudeAccountUsage(payload, checkedAt) : undefined;
   if (!payload || !usage) return claudeUsageUnavailable("unreachable");
-  // Only an explicit list can confirm which model limits exist. Count the
-  // scoped rows before normalization drops unreadable percentages or labels.
-  // Unscoped rows duplicate the plan, and an explicit empty list is valid.
+  // Only an explicit list can confirm which model limits exist. Count active
+  // scoped rows (those carrying a percentage) before normalization drops
+  // unreadable shapes or labels; inactive null-percent rows are not missing data.
   const expectedScopes =
-    payload.limits?.filter((row) => row.scope != null || row.kind?.endsWith("_scoped")).length ??
-    payload.model_scoped?.length;
+    payload.limits?.filter(
+      (row) => (row.scope != null || row.kind?.endsWith("_scoped")) && row.percent != null,
+    ).length ?? payload.model_scoped?.filter((entry) => entry.utilization != null).length;
   return expectedScopes === claudeScopedWindowsOf(usage).length
     ? { _tag: "Fresh", usage }
     : { _tag: "Fresh", usage: { ...usage, pendingPlanRead: true }, scopedUnknown: true };

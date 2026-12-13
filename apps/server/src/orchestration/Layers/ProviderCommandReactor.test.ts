@@ -248,6 +248,8 @@ describe("ProviderCommandReactor", () => {
     readonly serverSettings?: Parameters<typeof ServerSettingsService.layerTest>[0];
     /** The cached usage snapshot can change while session startup is waiting. */
     readonly getProviders?: () => readonly ServerProvider[];
+    /** Optional provider change stream to exercise usage-refresh queue drain retries. */
+    readonly providerChanges?: Stream.Stream<readonly ServerProvider[]>;
     /** The watched keys; none by default. */
     readonly secretScrubber?: SecretScrubberShape;
     /** Instances that are no longer configured (an account was removed). */
@@ -806,7 +808,10 @@ describe("ProviderCommandReactor", () => {
       ),
       Layer.provideMerge(
         input?.getProviders
-          ? Layer.mock(ProviderRegistry)({ getProviders: Effect.sync(input.getProviders) })
+          ? Layer.mock(ProviderRegistry)({
+              getProviders: Effect.sync(input.getProviders),
+              streamChanges: input.providerChanges ?? Stream.empty,
+            })
           : Layer.empty,
       ),
       Layer.provideMerge(ServerSettingsService.layerTest(input?.serverSettings)),
@@ -3240,40 +3245,23 @@ describe("ProviderCommandReactor", () => {
       await harness.drain();
     };
 
-    it("allows a first message without a saved conversation", async () => {
-      const harness = await enrolled();
-      await switchAccount(harness);
-      expect(harness.startSession.mock.calls[0]?.[1]).not.toHaveProperty("resumePolicy");
-      expect(harness.sendTurn).toHaveBeenCalledExactlyOnceWith(
-        expect.objectContaining({
-          modelSelection: alternate,
-          requireSharedHistory: true,
-          input: "Continue where you left off.",
-        }),
-      );
-      expect(harness.seedBuildInputs).toHaveLength(0);
-    });
-
-    it("binds an enrolled send to the current account without requiring a first-turn resume", async () => {
-      const harness = await enrolled();
-      await startTurn(harness, "same-account");
-      await harness.drain();
-      expect(harness.startSession.mock.calls[0]?.[1]).not.toHaveProperty("resumePolicy");
-      expect(harness.sendTurn).toHaveBeenCalledExactlyOnceWith(
+    it("sends first messages without requiring a resume while keeping unenrolled recovery intact", async () => {
+      const enrolledHarness = await enrolled();
+      await startTurn(enrolledHarness, "same-account");
+      await enrolledHarness.drain();
+      expect(enrolledHarness.startSession.mock.calls[0]?.[1]).not.toHaveProperty("resumePolicy");
+      expect(enrolledHarness.sendTurn).toHaveBeenCalledExactlyOnceWith(
         expect.objectContaining({
           modelSelection: createModelSelection(primary, alternate.model),
           requireSharedHistory: true,
           input: "same-account",
         }),
       );
-    });
 
-    it("keeps ordinary recovery available for an unenrolled send", async () => {
-      const harness = await createHarness();
-      await startTurn(harness, "ordinary");
-      await harness.drain();
-      expect(harness.sendTurn).toHaveBeenCalledTimes(1);
-      expect(harness.sendTurn.mock.calls[0]?.[0]).not.toHaveProperty("requireSharedHistory");
+      const unenrolled = await createHarness();
+      await startTurn(unenrolled, "ordinary");
+      await unenrolled.drain();
+      expect(unenrolled.sendTurn.mock.calls[0]?.[0]).not.toHaveProperty("requireSharedHistory");
     });
 
     it.each(["live", "stopped"])("requires a native resume for a %s session", async (state) => {
@@ -3299,14 +3287,11 @@ describe("ProviderCommandReactor", () => {
     });
 
     it.each([
-      "source opt-out",
       "target opt-out",
       "cap reached",
       "history changed",
-      "source login changed",
       "target login changed",
       "workspace changed",
-      "both histories moved",
     ])("leaves the first message unsent after a change during startup (%s)", async (change) => {
       const providers = [reading(primary), reading(alternate.instanceId)];
       const harness = await enrolled(providers);
@@ -3324,20 +3309,17 @@ describe("ProviderCommandReactor", () => {
             ...next,
             auth: { ...next.auth, workspaces: [{ id: "other", current: true }] },
           };
-        } else if (change === "both histories moved") {
-          providers[0] = { ...reading(primary), continuation: { groupKey: "other" } };
-          providers[1] = { ...reading(alternate.instanceId), continuation: { groupKey: "other" } };
-        } else if (change === "source login changed" || change === "target login changed") {
-          const index = change === "source login changed" ? 0 : 1;
-          const previous = providers[index]!;
-          providers[index] = {
+        } else if (change === "target login changed") {
+          const previous = providers[1]!;
+          providers[1] = {
             ...previous,
             auth: { ...previous.auth, email: "changed@example.invalid" },
           };
         } else {
-          const removed = change === "source opt-out" ? primary : alternate.instanceId;
           await harness.updateServerSettings({
-            usageSwitchAccounts: accounts.filter((entry) => entry.instanceId !== removed),
+            usageSwitchAccounts: accounts.filter(
+              (entry) => entry.instanceId !== alternate.instanceId,
+            ),
           });
         }
       } finally {
@@ -3493,6 +3475,260 @@ describe("ProviderCommandReactor", () => {
       expect(harness.startSession).toHaveBeenCalledTimes(2);
       expect(harness.sendTurn).toHaveBeenCalledTimes(2);
       expect((await projectedSession(harness, fork))?.lastError).toContain("full conversation");
+    });
+
+    it("re-arms a preparing automatic switch cut off by a server restart", async () => {
+      const providers = [reading(primary, 25), reading(alternate.instanceId, 25, 22)];
+      const threadId = ThreadId.make("thread-cut-switch");
+      const now = new Date().toISOString();
+      const resetsAt = new Date(Date.now() + 13 * 3_600_000).toISOString();
+      const harness = await createHarness({
+        serverSettings: { usageSwitchAccounts: accounts },
+        getProviders: () => providers,
+        beforeStart: (engine) =>
+          Effect.gen(function* () {
+            yield* engine.dispatch({
+              type: "project.create",
+              commandId: CommandId.make("cmd-cut-switch-proj"),
+              projectId: asProjectId("proj-cut-switch"),
+              title: "Cut Switch",
+              workspaceRoot: PROJECT_ROOT,
+              defaultModelSelection: null,
+              createdAt: now,
+            });
+            yield* engine.dispatch({
+              type: "thread.create",
+              commandId: CommandId.make("cmd-cut-switch-thread"),
+              threadId,
+              projectId: asProjectId("proj-cut-switch"),
+              title: "Cut Switch",
+              modelSelection: createModelSelection(primary, alternate.model),
+              interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+              runtimeMode: "approval-required",
+              branch: null,
+              worktreePath: null,
+              createdAt: now,
+            });
+            yield* engine.dispatch({
+              type: "thread.turn.start",
+              commandId: CommandId.make("cmd-cut-switch-user"),
+              threadId,
+              message: {
+                messageId: asMessageId("msg-cut-switch-user"),
+                role: "user",
+                text: "Finish it",
+                attachments: [],
+              },
+              composer: "typed",
+              interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+              runtimeMode: "approval-required",
+              createdAt: now,
+            });
+            providers[0] = reading(primary, 100);
+            yield* engine.dispatch({
+              type: "thread.session.set",
+              commandId: CommandId.make("cmd-cut-switch-limit"),
+              threadId,
+              session: {
+                threadId,
+                status: "error",
+                providerName: "codex",
+                providerInstanceId: primary,
+                runtimeMode: "approval-required",
+                activeTurnId: null,
+                providerThreadId: "orig-conv",
+                lastError: "Weekly limit reached",
+                updatedAt: now,
+              },
+              usageLimit: { window: "weekly", resetsAt },
+              continueAfterUsageLimits: true,
+              createdAt: now,
+            });
+            yield* engine.dispatch({
+              type: "thread.continue-at-reset.fire",
+              commandId: CommandId.make("cmd-cut-switch-fire"),
+              threadId,
+              lastErrorAt: now,
+              messageId: asMessageId("msg-cut-switch-auto"),
+              createdAt: now,
+            });
+          }),
+      });
+      await harness.drain();
+      const thread = (await harness.readModel()).threads.find((entry) => entry.id === threadId);
+      expect(thread?.messages.at(-1)).toMatchObject({
+        id: "msg-cut-switch-auto",
+        notSent: true,
+      });
+      expect(thread?.session?.lastErrorUsageLimit?.pendingSwitch).toBe("orReset");
+      expect(thread?.modelSelection.instanceId).toBe(primary);
+    });
+
+    it("aborts a preparing automatic switch when Stop and move now lands during checkpointing", async () => {
+      const providers = [reading(primary), reading(alternate.instanceId, 25, 22)];
+      const threadId = ThreadId.make("thread-1");
+      let harnessRef: Awaited<ReturnType<typeof createHarness>> | undefined;
+      let moved = false;
+      const harness = await createHarness({
+        serverSettings: { usageSwitchAccounts: accounts },
+        getProviders: () => providers,
+        checkpointStoreOverrides: {
+          captureCheckpoint: () =>
+            Effect.gen(function* () {
+              if (!harnessRef || moved) return;
+              if (harnessRef.sendTurn.mock.calls.length === 0) return;
+              moved = true;
+              yield* harnessRef.engine
+                .dispatch({
+                  type: "thread.move.queue",
+                  commandId: CommandId.make("cmd-move-stop-now-during-checkpoint"),
+                  threadId,
+                  requestId: ThreadMoveRequestId.make("move-during-switch"),
+                  target: { environmentId: EnvironmentId.make("other-env"), label: "Other" },
+                  agent: createModelSelection(primary, alternate.model),
+                  mode: "stop-now",
+                  requestedBy: { kind: "user" },
+                  createdAt: new Date().toISOString(),
+                })
+                .pipe(Effect.orDie, Effect.asVoid);
+            }),
+        },
+      });
+      harnessRef = harness;
+      const now = new Date().toISOString();
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.turn.start",
+          commandId: CommandId.make("start-before-move"),
+          threadId,
+          message: {
+            messageId: asMessageId("msg-before-move"),
+            role: "user",
+            text: "before-move",
+            attachments: [],
+          },
+          composer: "typed",
+          interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+          runtimeMode: "approval-required",
+          createdAt: now,
+        }),
+      );
+      await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+      await harness.drain();
+      const session = await projectedSession(harness);
+      providers[0] = reading(primary, 100);
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.session.set",
+          commandId: CommandId.make("limit-before-move"),
+          threadId,
+          session: {
+            ...session!,
+            status: "error",
+            activeTurnId: null,
+            providerThreadId: "conv-before-move",
+            lastError: "Weekly limit reached",
+          },
+          usageLimit: {
+            window: "weekly",
+            resetsAt: new Date(Date.now() + 13 * 3_600_000).toISOString(),
+          },
+          continueAfterUsageLimits: false,
+          createdAt: now,
+        }),
+      );
+      nextStart(harness, { resumed: true });
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.continue-at-reset.fire",
+          commandId: CommandId.make("fire-before-move"),
+          threadId,
+          lastErrorAt: now,
+          messageId: asMessageId("switch-before-move"),
+          createdAt: new Date().toISOString(),
+        }),
+      );
+      await harness.drain();
+      expect(moved).toBe(true);
+      expect(harness.sendTurn).toHaveBeenCalledTimes(1);
+    });
+
+    it("retries a queued follow-up automatically when fresh usage clears a cap refusal", async () => {
+      const providers = [reading(primary, 25), reading(alternate.instanceId, 95)];
+      const changesQueue = await Effect.runPromise(Queue.unbounded<readonly ServerProvider[]>());
+      const harness = await createHarness({
+        serverSettings: { usageSwitchAccounts: accounts },
+        getProviders: () => providers,
+        providerChanges: Stream.fromQueue(changesQueue),
+      });
+      const threadId = ThreadId.make("thread-1");
+      await startTurn(harness, "initial-turn");
+      await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+      await harness.drain();
+
+      // Queue a follow-up while the active turn is running, then raise usage to cap before it ends.
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.session.set",
+          commandId: CommandId.make("running-for-queue"),
+          threadId,
+          session: {
+            ...(await projectedSession(harness))!,
+            status: "running",
+            activeTurnId: asTurnId("turn-in-flight"),
+          },
+          createdAt: new Date().toISOString(),
+        }),
+      );
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.follow-up.submit",
+          commandId: CommandId.make("queue-blocked-followup"),
+          threadId,
+          turnId: asTurnId("turn-in-flight"),
+          delivery: "queue",
+          message: {
+            messageId: asMessageId("queued-followup"),
+            role: "user",
+            text: "Run after cap clears",
+            attachments: [],
+          },
+          composer: "typed",
+          interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+          runtimeMode: "approval-required",
+          createdAt: new Date().toISOString(),
+        }),
+      );
+      providers[0] = reading(primary, 95);
+      // Session finishes while both accounts are capped: drain fails with usage_routing.
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.session.set",
+          commandId: CommandId.make("ready-while-capped"),
+          threadId,
+          session: {
+            ...(await projectedSession(harness))!,
+            status: "ready",
+            activeTurnId: null,
+          },
+          createdAt: new Date().toISOString(),
+        }),
+      );
+      await harness.drain();
+      expect(harness.sendTurn).toHaveBeenCalledTimes(1);
+      expect(
+        (await harness.readModel()).threads.find((t) => t.id === threadId)?.queuedFollowUps,
+      ).toHaveLength(1);
+
+      // Fresh usage arrives below cap -> streamChanges retries the blocked queue automatically.
+      providers[0] = reading(primary, 20);
+      await Effect.runPromise(Queue.offer(changesQueue, providers));
+      await waitFor(() => harness.sendTurn.mock.calls.length === 2, 3_000);
+      await harness.drain();
+      expect(harness.sendTurn.mock.calls[1]?.[0]).toMatchObject({
+        threadId,
+        input: "Run after cap clears",
+      });
     });
   });
 

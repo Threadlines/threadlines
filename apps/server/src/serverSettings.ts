@@ -483,9 +483,12 @@ export class ServerSettingsService extends Context.Service<
 
 const ServerSettingsJson = fromLenientJson(ServerSettings);
 const decodeServerSettingsJsonExit = Schema.decodeUnknownExit(ServerSettingsJson);
+const decodeServerSettingsExit = Schema.decodeUnknownExit(ServerSettings);
 
 // Keep failed enrollment tied to the exact cached snapshot, out of persisted settings.
 const blockedUsageBySnapshot = new WeakMap<ServerSettings, readonly ProviderInstanceId[] | null>();
+// Snapshots built from defaults because settings.json itself could not be parsed.
+const unparseableFallbackSnapshots = new WeakSet<ServerSettings>();
 const decodeUsageSwitchIds = Schema.decodeUnknownExit(
   Schema.Array(Schema.Struct({ instanceId: ProviderInstanceId })),
 );
@@ -781,13 +784,40 @@ const makeServerSettings = Effect.gen(function* () {
     const raw = yield* readRawConfig;
     const decoded = decodeServerSettingsJsonExit(raw);
     if (decoded._tag === "Failure") {
-      // Schema errors can quote sensitive settings values.
+      const blocked = possiblyCappedAccounts(raw);
+      const document = parseSettingsDocument(raw);
+      // If only usageSwitchAccounts is malformed, salvage all other valid settings
+      // so repairing the account list in Settings never wipes unrelated preferences.
+      if (isJsonRecord(document) && document.usageSwitchAccounts !== undefined) {
+        const salvaged = decodeServerSettingsExit({ ...document, usageSwitchAccounts: [] });
+        if (salvaged._tag === "Success") {
+          const cleaned = withoutClaudeTokens(salvaged.value);
+          yield* Effect.logWarning(
+            "failed to parse usageSwitchAccounts in settings.json; preserving other settings",
+            { path: settingsPath, invalidField: "usageSwitchAccounts" },
+          );
+          const preserved = {
+            ...cleaned.settings,
+            // Fail closed on analytics consent unless explicitly enabled in the file.
+            usageAnalyticsEnabled:
+              document.usageAnalyticsEnabled === true
+                ? cleaned.settings.usageAnalyticsEnabled
+                : false,
+          };
+          if (blocked === null || blocked.length > 0) {
+            blockedUsageBySnapshot.set(preserved, blocked);
+          }
+          return preserved;
+        }
+      }
+      // Schema errors can quote sensitive settings values, so log only safe metadata.
       yield* Effect.logWarning("failed to parse settings.json, using defaults", {
         path: settingsPath,
+        jsonValid: isJsonRecord(document),
       });
       // Fail closed on analytics consent when an existing settings file cannot be parsed.
       const fallback = { ...DEFAULT_SERVER_SETTINGS, usageAnalyticsEnabled: false };
-      const blocked = possiblyCappedAccounts(raw);
+      unparseableFallbackSnapshots.add(fallback);
       if (blocked === null || blocked.length > 0) blockedUsageBySnapshot.set(fallback, blocked);
       return fallback;
     }
@@ -1137,7 +1167,17 @@ const makeServerSettings = Effect.gen(function* () {
     Effect.gen(function* () {
       const current = yield* getSettingsFromCache;
       const patch = yield* makePatch(current);
-      // Saving the fallback would silently discard caps unless this patch replaces them.
+      // Never overwrite an unparseable settings.json carrying account limits
+      // with defaults, or unrelated providers and preferences vanish.
+      if (unparseableFallbackSnapshots.has(current) && blockedUsageBySnapshot.has(current)) {
+        return yield* new ServerSettingsError({
+          settingsPath,
+          detail:
+            "settings.json could not be parsed. Fix usageSwitchAccounts in settings.json on disk before saving so other settings aren't overwritten.",
+        });
+      }
+      // Saving salvaged settings without replacing invalid usageSwitchAccounts
+      // would silently discard caps unless this patch replaces them.
       if (blockedUsageBySnapshot.has(current) && patch.usageSwitchAccounts === undefined) {
         return yield* new ServerSettingsError({
           settingsPath,

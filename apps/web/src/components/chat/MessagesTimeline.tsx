@@ -3280,8 +3280,8 @@ const MESSAGE_TRIGGER_LABELS: Record<MessageTrigger, string> = {
 
 function MessageTriggerLabel({ message }: { message: ChatMessage }) {
   const { trigger, notSent } = message;
-  if (trigger === undefined) return null;
   if (notSent) {
+    if (trigger === undefined) return null;
     // A switch with a reset fallback may have failed during preparation.
     const skipped = message.agentModels?.primary?.resetAfterSwitch !== undefined;
     return <span>{skipped ? "Automatic switch skipped" : "Not sent: you wrote first"} ·</span>;
@@ -3294,6 +3294,7 @@ function MessageTriggerLabel({ message }: { message: ChatMessage }) {
         : "Automatic account switch";
     return <span>{label} ·</span>;
   }
+  if (trigger === undefined) return null;
   return <span>{MESSAGE_TRIGGER_LABELS[trigger]} ·</span>;
 }
 

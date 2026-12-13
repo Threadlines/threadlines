@@ -90,6 +90,19 @@ it.layer(NodeServices.layer)("ProjectionThreadSessionRepository on disk", (it) =
           WHERE idx = 'idx_projection_thread_sessions_usage_limit'
         `;
         assert.equal(index?.entries, 1);
+        const plan = yield* sql<{ readonly detail: string }>`
+          EXPLAIN QUERY PLAN
+          SELECT thread_id FROM projection_thread_sessions
+          WHERE last_error_at IS NOT NULL
+            AND continue_at_reset IS NULL
+            AND last_error_usage_limit IS NOT NULL
+            AND CASE WHEN json_valid(last_error_usage_limit)
+              THEN json_type(last_error_usage_limit, '$.pendingSwitch')
+            END = 'text'
+        `;
+        assert.isTrue(
+          plan.some((step) => step.detail.includes("idx_projection_thread_sessions_usage_limit")),
+        );
       }).pipe(Effect.provide(database));
 
       yield* Effect.gen(function* () {

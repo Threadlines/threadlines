@@ -60,6 +60,7 @@ import {
 import { secretRequestIdOfAnswerMessage } from "@threadlines/shared/secretRequests";
 import { isTurnAside } from "@threadlines/shared/transcriptRevert";
 import {
+  clearPendingSwitch,
   CONTINUE_AT_RESET_MESSAGE,
   continueAtResetTimeMs,
   usageContinuation,
@@ -1570,19 +1571,66 @@ const decideWaitEndOnStop = Effect.fn("decideWaitEndOnStop")(function* (
 const planMoveWithSwitchCancellation = Effect.fn("planMoveWithSwitchCancellation")(function* (
   readModel: OrchestrationReadModel,
   thread: OrchestrationThread,
-  command: Extract<OrchestrationCommand, { type: "thread.move.queue" | "thread.move.start" }>,
+  command: Extract<
+    OrchestrationCommand,
+    { type: "thread.move.queue" | "thread.move.start" | "thread.move.set-mode" }
+  >,
   decision: ChildThreadDecision,
 ) {
   const events = yield* planChildThreadDecision(command.type, decision);
-  if (events.length === 0 || !thread.session?.lastErrorUsageLimit?.pendingSwitch) return events;
-  const ended = yield* decideWaitEndOnStop(
-    readModel,
-    thread,
-    command.commandId,
-    command.createdAt,
-    "the thread was moving to another computer.",
-  );
-  return [...ended, ...events];
+  if (events.length === 0) return events;
+  const stopsWork =
+    command.type === "thread.move.set-mode" ||
+    command.type === "thread.move.start" ||
+    command.mode === "stop-now";
+  const preparing = stopsWork && preparingAccountSwitch(thread);
+  if (!thread.session?.lastErrorUsageLimit?.pendingSwitch && !preparing) return events;
+  const base = () =>
+    withEventBase({
+      aggregateKind: "thread",
+      aggregateId: thread.id,
+      occurredAt: command.createdAt,
+      commandId: command.commandId,
+    });
+  const prepCancel: PlannedOrchestrationEvent[] = [];
+  if (preparing && thread.session) {
+    const startMsg = turnStartingMessage(thread, thread.session);
+    prepCancel.push(
+      ...decideAgentChainStop(thread, base, command.createdAt, {
+        holdsFamily: true,
+        keepHold: true,
+      }),
+    );
+    if (startMsg && startMsg.notSent !== true) {
+      prepCancel.push({
+        ...base(),
+        type: "thread.continue-at-reset-skipped",
+        payload: {
+          threadId: thread.id,
+          messageId: startMsg.id,
+          skippedAt: command.createdAt,
+        },
+      });
+    }
+  }
+  const ended = thread.session?.lastErrorUsageLimit?.pendingSwitch
+    ? yield* decideWaitEndOnStop(
+        readModel,
+        thread,
+        command.commandId,
+        command.createdAt,
+        "the thread was moving to another computer.",
+      )
+    : preparing
+      ? yield* decideHeldRequestsEnd({
+          readModel,
+          child: thread,
+          outcome: "failed",
+          why: "the thread was moving to another computer.",
+          createdAt: command.createdAt,
+        })
+      : [];
+  return [...prepCancel, ...ended, ...events];
 });
 
 /** Why a stop meant for one turn is refused: the thread is at another one. */
@@ -3598,8 +3646,10 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
               ...childStopEvents(readModel, thread, command, command.createdAt),
             ]
           : [];
-      return yield* planChildThreadDecision(
-        command.type,
+      return yield* planMoveWithSwitchCancellation(
+        readModel,
+        thread,
+        command,
         "refusal" in decided ? decided : [...decided, ...held],
       );
     }
@@ -4457,11 +4507,14 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       }
       // The internal continue follows the reset path to preserve child access
       // and delivery. Persist a switch as such so older servers don't grant
-      // consent to retry at reset on the next failure. A restart keeps its
-      // trigger for recovery limits even when it changes accounts.
+      // consent to retry at reset on the next failure. Proactive pre-send
+      // switches on existing threads also record where they moved from so the
+      // transcript shows why the account changed.
       const automaticSwitchFrom =
-        (command.trigger === "usageLimitReset" || command.trigger === "serverRestart") &&
-        usageRoute?.switched
+        usageRoute?.switched &&
+        (command.trigger === "usageLimitReset" ||
+          command.trigger === "serverRestart" ||
+          targetThread.messages.length > 0)
           ? usageRoute.binding?.sourceInstanceId
           : undefined;
       const switchedAtLimit = command.trigger === "usageLimitReset" && !!automaticSwitchFrom;
@@ -4523,11 +4576,22 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           updatedAt: command.createdAt,
         },
       };
-      const titleSeedEvent: Omit<OrchestrationEvent, "sequence"> | null =
+      const nextTitle =
         command.titleSeed !== undefined &&
         targetThread.messages.length === 0 &&
         targetThread.title !== command.titleSeed &&
         canReplaceThreadTitle(targetThread.title, command.titleSeed)
+          ? command.titleSeed
+          : undefined;
+      const routedModelSelection =
+        usageRoute?.switched &&
+        participantId === null &&
+        command.modelSelection !== undefined &&
+        command.modelSelection.instanceId !== targetThread.modelSelection.instanceId
+          ? command.modelSelection
+          : undefined;
+      const titleSeedEvent: Omit<OrchestrationEvent, "sequence"> | null =
+        nextTitle !== undefined || routedModelSelection !== undefined
           ? {
               ...withEventBase({
                 aggregateKind: "thread",
@@ -4539,7 +4603,10 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
               type: "thread.meta-updated",
               payload: {
                 threadId: command.threadId,
-                title: command.titleSeed,
+                ...(nextTitle !== undefined ? { title: nextTitle } : {}),
+                ...(routedModelSelection !== undefined
+                  ? { modelSelection: routedModelSelection }
+                  : {}),
                 updatedAt: command.createdAt,
               },
             }
@@ -6625,14 +6692,22 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         // Turned on after the reset passed: continue at the next check.
         continueAtReset =
           session.continueAtReset ?? continueAtResetFor(resetsAt, command.createdAt);
+      } else if (session.status === "running") {
+        // The switch or retry already reached the provider: do not falsely acknowledge cancel.
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: "The thread is already working again. Stop it to interrupt.",
+        });
       }
-      const setEvent: PlannedOrchestrationEvent = {
-        ...withEventBase({
+      const base = () =>
+        withEventBase({
           aggregateKind: "thread",
           aggregateId: command.threadId,
           occurredAt: command.createdAt,
           commandId: command.commandId,
-        }),
+        });
+      const setEvent: PlannedOrchestrationEvent = {
+        ...base(),
         type: "thread.continue-at-reset-set",
         payload: {
           threadId: command.threadId,
@@ -6641,9 +6716,82 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           updatedAt: command.createdAt,
         },
       };
-      // Turned off while it waited: the request it held won't be answered.
+      // If the sweeper just won the race and started preparing a switch before
+      // Cancel arrived, cancel the preparation atomically so it cannot send.
+      const cancellingPreparedSwitch = !command.enabled && preparingAccountSwitch(thread);
+      const cancelPreparedEvents: PlannedOrchestrationEvent[] = [];
+      if (cancellingPreparedSwitch) {
+        const startMsg = turnStartingMessage(thread, session);
+        const stamp = startMsg?.agentModels?.primary;
+        cancelPreparedEvents.push(
+          ...decideAgentChainStop(thread, base, command.createdAt, {
+            holdsFamily: true,
+            keepHold: true,
+          }),
+        );
+        if (startMsg && startMsg.notSent !== true) {
+          cancelPreparedEvents.push({
+            ...base(),
+            type: "thread.continue-at-reset-skipped",
+            payload: {
+              threadId: command.threadId,
+              messageId: startMsg.id,
+              skippedAt: command.createdAt,
+            },
+          });
+        }
+        if (stamp?.automaticSwitchFrom) {
+          const restoredSelection = {
+            ...stamp.modelSelection,
+            instanceId: stamp.automaticSwitchFrom,
+          };
+          cancelPreparedEvents.push(
+            {
+              ...base(),
+              type: "thread.sent-model-recorded",
+              payload: {
+                threadId: command.threadId,
+                agentKey: "primary",
+                modelSelection: restoredSelection,
+                createdAt: command.createdAt,
+              },
+            },
+            {
+              ...base(),
+              type: "thread.meta-updated",
+              payload: {
+                threadId: command.threadId,
+                modelSelection: restoredSelection,
+                updatedAt: command.createdAt,
+              },
+            },
+          );
+        }
+        cancelPreparedEvents.push(
+          {
+            ...base(),
+            type: "thread.session-stop-requested",
+            payload: { threadId: command.threadId, createdAt: command.createdAt },
+          },
+          {
+            ...base(),
+            type: "thread.session-set",
+            payload: {
+              threadId: command.threadId,
+              session: {
+                ...clearPendingSwitch(session),
+                status: "ready",
+                activeTurnId: null,
+                continueAtReset: null,
+                updatedAt: command.createdAt,
+              },
+            },
+          },
+        );
+      }
+      // Turned off while it waited (or while preparing): the request it held won't be answered.
       const ended =
-        continueAtReset === null && waitsForUsage(session)
+        continueAtReset === null && (waitsForUsage(session) || cancellingPreparedSwitch)
           ? yield* decideHeldRequestsEnd({
               readModel,
               child: thread,
@@ -6652,7 +6800,8 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
               createdAt: command.createdAt,
             })
           : [];
-      return ended.length === 0 ? setEvent : [setEvent, ...ended];
+      const allEvents = [setEvent, ...cancelPreparedEvents, ...ended];
+      return allEvents.length === 1 ? setEvent : allEvents;
     }
 
     case "thread.continue-at-reset.postpone": {
@@ -6715,14 +6864,20 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       if (command.restoreReset) {
         const session = thread.session;
         const stamp = message.agentModels?.primary;
-        const resetsAt = stamp?.resetAfterSwitch;
+        const rearmSwitch = command.restoreReset.rearmSwitch;
+        const resetsAt =
+          stamp?.resetAfterSwitch ??
+          (rearmSwitch ? (session?.lastErrorUsageLimit?.resetsAt ?? undefined) : undefined);
+        const resetPassed =
+          resetsAt !== undefined && Date.parse(resetsAt) <= Date.parse(command.createdAt);
         // Only the reactor can report a failure known to precede dispatch.
         // Do not revive a cancelled wait or retry an ambiguous send.
         if (
           message.trigger !== "accountSwitch" ||
           !stamp?.automaticSwitchFrom ||
           !resetsAt ||
-          Date.parse(resetsAt) <= Date.parse(command.createdAt) ||
+          (!rearmSwitch && resetPassed) ||
+          (rearmSwitch === "only" && resetPassed) ||
           !session ||
           !preparingAccountSwitch(thread) ||
           turnStartingMessage(thread, session)?.id !== command.messageId ||
@@ -6749,6 +6904,17 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
             occurredAt: command.createdAt,
             commandId: command.commandId,
           });
+        const restoredSelection = {
+          ...stamp.modelSelection,
+          instanceId: stamp.automaticSwitchFrom,
+        };
+        const shouldRearmSwitch = rearmSwitch !== undefined && !resetPassed;
+        const restoredLimit: OrchestrationSessionUsageLimit = {
+          window: session.lastErrorUsageLimit?.window ?? "other",
+          resetsAt,
+          retryInstanceId: stamp.automaticSwitchFrom,
+          ...(shouldRearmSwitch ? { pendingSwitch: rearmSwitch } : {}),
+        };
         return [
           skipped,
           {
@@ -6757,8 +6923,17 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
             payload: {
               threadId: thread.id,
               agentKey: "primary",
-              modelSelection: { ...stamp.modelSelection, instanceId: stamp.automaticSwitchFrom },
+              modelSelection: restoredSelection,
               createdAt: command.createdAt,
+            },
+          },
+          {
+            ...base(),
+            type: "thread.meta-updated",
+            payload: {
+              threadId: thread.id,
+              modelSelection: restoredSelection,
+              updatedAt: command.createdAt,
             },
           },
           {
@@ -6777,13 +6952,12 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
                   },
                   session,
                   command.createdAt,
-                  {
-                    window: session.lastErrorUsageLimit?.window ?? "other",
-                    resetsAt,
-                    retryInstanceId: stamp.automaticSwitchFrom,
-                  },
+                  restoredLimit,
                 ),
-                continueAtReset: continueAtResetFor(resetsAt),
+                lastErrorUsageLimit: restoredLimit,
+                continueAtReset: shouldRearmSwitch
+                  ? null
+                  : continueAtResetFor(resetsAt, command.createdAt),
               },
             },
           },

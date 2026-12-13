@@ -173,6 +173,8 @@ export const ServerProviderAuth = Schema.Struct({
   workspaces: Schema.optional(Schema.Array(ServerProviderWorkspace)),
   /** Set only when chats run somewhere other than the provider's own service. */
   modelProvider: Schema.optional(ServerProviderModelProvider),
+  /** True when the provider's model-provider check did not complete, so direct routing is unverified. */
+  modelProviderUnknown: Schema.optional(Schema.Boolean),
   securityNotice: Schema.optional(ServerProviderSecurityNotice),
 });
 export type ServerProviderAuth = typeof ServerProviderAuth.Type;

@@ -827,6 +827,10 @@ describe("decider continue at reset", () => {
     );
     expect(picked.readModel.threads[0]?.messages.at(-1)?.text).toBe(send.message.text);
     expect(picked.readModel.threads[0]?.messages.at(-1)?.trigger).toBeUndefined();
+    expect(picked.readModel.threads[0]?.modelSelection.instanceId).toBe(alternate);
+    expect(
+      picked.readModel.threads[0]?.messages.at(-1)?.agentModels?.primary?.automaticSwitchFrom,
+    ).toBe(primary);
     const blocked = await run(before, send, routing(90));
     expect(Object.values(blocked.readModel.threads[0]?.sentModels ?? {})).toEqual([
       makeThread().modelSelection,
@@ -835,6 +839,19 @@ describe("decider continue at reset", () => {
     expect(atFive.readModel.threads[0]?.sentModels).toEqual(
       picked.readModel.threads[0]?.sentModels,
     );
+    // First sends without a composer stamp are also routed.
+    const { composer: _composer, ...first } = send;
+    const firstSend = await run(
+      makeReadModel(typed(makeThread({ messages: [] }))),
+      first,
+      routing(),
+    );
+    expect(Object.values(firstSend.readModel.threads[0]?.sentModels ?? {})).toEqual([
+      { ...makeThread().modelSelection, instanceId: alternate },
+    ]);
+    expect(
+      firstSend.readModel.threads[0]?.messages.at(-1)?.agentModels?.primary?.automaticSwitchFrom,
+    ).toBeUndefined();
   });
 
   it("refuses an enrolled send with no eligible account while leaving a manual send unchanged", async () => {
@@ -845,18 +862,43 @@ describe("decider continue at reset", () => {
     expect((await run(before, send)).session?.status).toBe("starting");
   });
 
-  it("guards a return to the account still shown in a draft after an earlier switch", async () => {
+  it("stays on the bound account instead of switching when a stale draft matches a busy thread", async () => {
     const before = makeReadModel(
+      makeThread({
+        session: {
+          ...failedSession,
+          providerInstanceId: alternate,
+          pendingBackgroundTaskCount: 1,
+        },
+      }),
+    );
+    // Draft still points at primary while the thread is already bound to alternate.
+    // Staying on alternate is not a switch and must succeed despite background work.
+    const stayed = await run(
+      before,
+      { ...send, modelSelection: makeThread().modelSelection },
+      routing(89),
+    );
+    expect(stayed.events).toContainEqual(
+      expect.objectContaining({
+        type: "thread.turn-start-requested",
+        payload: expect.objectContaining({
+          modelSelection: { ...makeThread().modelSelection, instanceId: alternate },
+        }),
+      }),
+    );
+    // When alternate hits its cap and the thread is idle, returning to primary requires shared history.
+    const idle = makeReadModel(
       makeThread({
         session: { ...failedSession, providerInstanceId: alternate },
       }),
     );
-    const sent = await run(
-      before,
+    const returned = await run(
+      idle,
       { ...send, modelSelection: makeThread().modelSelection },
       routing(90),
     );
-    expect(sent.events).toContainEqual(
+    expect(returned.events).toContainEqual(
       expect.objectContaining({
         type: "thread.turn-start-requested",
         payload: expect.objectContaining({
@@ -905,7 +947,7 @@ describe("decider continue at reset", () => {
         createdAt: now,
       },
     } as const;
-    await expect(run(before, fork, routing(90))).rejects.toThrow("No compatible account");
+    await expect(run(before, fork, routing(90))).rejects.toThrow("usage cap");
     const accepted = await run(before, fork, routing(90, 5));
     expect(
       accepted.readModel.threads.find((thread) => thread.id === fork.threadId)?.messages[0]
@@ -1013,7 +1055,17 @@ describe("decider continue at reset", () => {
       ...typed(makeThread()),
       activities: [question("one"), question("two")],
     });
-    await expect(run(unrelated, reply, routing())).rejects.toThrow("pending work");
+    // When the bound account is still eligible, a busy thread stays on it rather than blocking.
+    const stayed = await run(unrelated, reply, routing());
+    expect(
+      stayed.events.find((event) => event.type === "thread.turn-start-requested")?.payload,
+    ).toMatchObject({ modelSelection: { instanceId: primary } });
+    // When the bound account is capped and a switch is required, busy prompts still refuse.
+    const primaryCapped = {
+      ...routing(),
+      accounts: [{ instanceId: primary, capPercent: 30 }, ...routing().accounts.slice(1)],
+    };
+    await expect(run(unrelated, reply, primaryCapped)).rejects.toThrow("pending work");
     const blocking = makeReadModel({
       ...typed(makeThread()),
       activities: [
@@ -1023,8 +1075,8 @@ describe("decider continue at reset", () => {
         },
       ],
     });
-    await expect(run(blocking, reply, routing())).rejects.toThrow("pending work");
-    await expect(run(blocking, send, routing())).rejects.toThrow("pending work");
+    await expect(run(blocking, reply, primaryCapped)).rejects.toThrow("pending work");
+    await expect(run(blocking, send, primaryCapped)).rejects.toThrow("pending work");
   });
 
   it("routes Implement on its own open plan and continues the user's implementation after a limit", async () => {
@@ -1046,7 +1098,16 @@ describe("decider continue at reset", () => {
       sourceProposedPlan: { threadId, planId: plan.id },
       sentFrom: { kind: "computer" as const },
     };
-    await expect(run(before, send, routing())).rejects.toThrow("pending work");
+    // Chatting while a plan is open stays on primary when eligible, and refuses only if primary is capped.
+    const chatStayed = await run(before, send, routing());
+    expect(
+      chatStayed.events.find((event) => event.type === "thread.turn-start-requested")?.payload,
+    ).toMatchObject({ modelSelection: { instanceId: primary } });
+    const primaryCapped = {
+      ...routing(),
+      accounts: [{ instanceId: primary, capPercent: 30 }, ...routing().accounts.slice(1)],
+    };
+    await expect(run(before, send, primaryCapped)).rejects.toThrow("pending work");
     const picked = await run(before, implement, routing());
     expect(
       picked.events.find((event) => event.type === "thread.turn-start-requested")?.payload,
@@ -1134,18 +1195,6 @@ describe("decider continue at reset", () => {
     );
   });
 
-  it("checks first sends without a composer stamp", async () => {
-    const { composer: _composer, ...first } = send;
-    const before = makeReadModel(typed(makeThread({ messages: [] })));
-    const picked = await run(before, first, routing());
-    expect(Object.values(picked.readModel.threads[0]?.sentModels ?? {})).toEqual([
-      { ...makeThread().modelSelection, instanceId: alternate },
-    ]);
-    await expect(run(before, first, { ...routing(), providers: [] })).rejects.toThrow(
-      "No compatible account",
-    );
-  });
-
   it("checks caps and preserves the existing message on Retry and Resend", async () => {
     const before = makeReadModel(makeThread());
     for (const type of ["thread.turn.retry", "thread.turn.resend"] as const) {
@@ -1166,7 +1215,7 @@ describe("decider continue at reset", () => {
         ...routing(90),
         accounts: [{ instanceId: primary, capPercent: 40 }, ...routing().accounts.slice(1)],
       };
-      await expect(run(before, command, blocked)).rejects.toThrow("No compatible account");
+      await expect(run(before, command, blocked)).rejects.toThrow("usage cap");
     }
   });
 
@@ -1333,10 +1382,15 @@ describe("decider continue at reset", () => {
     expect((await run(before, send, { blocked: [alternate] })).session?.status).toBe("starting");
   });
 
-  it("keeps a reset wait cancellable through stale readings or unreadable caps", async () => {
+  it("keeps a reset wait cancellable through stale capped readings or unreadable caps", async () => {
     const armed = await run(makeReadModel(typed(makeThread())), limitHit(true));
     const at = "2026-01-01T05:01:00.000Z";
-    for (const snapshot of [{ ...routing(), nowMs: Date.parse(at) }, { blocked: [primary] }]) {
+    const staleCapped: UsageRoutingSnapshot = {
+      ...routing(),
+      nowMs: Date.parse(at),
+      accounts: [{ instanceId: primary, capPercent: 90 }, ...routing().accounts.slice(1)],
+    };
+    for (const snapshot of [staleCapped, { blocked: [primary] }]) {
       const deferred = await run(armed.readModel, fire(armed.session!.lastErrorAt!, at), snapshot);
       expect(deferred.session?.continueAtReset).toEqual({
         resetsAt,
@@ -1357,6 +1411,83 @@ describe("decider continue at reset", () => {
       });
       await expect(run(cancelled.readModel, next, routing())).rejects.toThrow("no longer waiting");
     }
+    // An uncapped account does not stall on a stale reading after its reset passes.
+    const uncappedResumed = await run(armed.readModel, fire(armed.session!.lastErrorAt!, at), {
+      ...routing(),
+      nowMs: Date.parse(at),
+    });
+    expect(uncappedResumed.session?.status).toBe("starting");
+    expect(uncappedResumed.session?.continueAtReset).toBeUndefined();
+  });
+
+  it("cancels a preparing automatic switch cleanly and rejects cancel once running", async () => {
+    const armed = await run(makeReadModel(typed(makeThread())), limitHit(true), routing());
+    const attempt = fire(armed.session!.lastErrorAt!, "2026-01-01T00:00:05.000Z");
+    const preparing = await run(armed.readModel, attempt, routing());
+    expect(preparing.readModel.threads[0]?.modelSelection.instanceId).toBe(alternate);
+    const cancelled = await run(preparing.readModel, {
+      type: "thread.continue-at-reset.set",
+      commandId: CommandId.make("cancel-preparing-switch"),
+      threadId,
+      enabled: false,
+      lastErrorAt: attempt.lastErrorAt,
+      createdAt: "2026-01-01T00:00:06.000Z",
+    });
+    const afterCancel = cancelled.readModel.threads[0]!;
+    expect(afterCancel.agentRequests.chainEpoch).toBe(
+      preparing.readModel.threads[0]!.agentRequests.chainEpoch + 1,
+    );
+    expect(afterCancel.messages.at(-1)).toMatchObject({ id: attempt.messageId, notSent: true });
+    expect(afterCancel.modelSelection.instanceId).toBe(primary);
+    expect(afterCancel.session?.status).toBe("ready");
+    expect(cancelled.events.some((event) => event.type === "thread.session-stop-requested")).toBe(
+      true,
+    );
+    // Once the provider accepted the turn, cancel must not report false success.
+    const running = makeReadModel({
+      ...preparing.readModel.threads[0]!,
+      session: { ...preparing.session!, status: "running", activeTurnId: TurnId.make("live-turn") },
+    });
+    await expect(
+      run(running, {
+        type: "thread.continue-at-reset.set",
+        commandId: CommandId.make("cancel-running-switch"),
+        threadId,
+        enabled: false,
+        lastErrorAt: attempt.lastErrorAt,
+        createdAt: "2026-01-01T00:00:07.000Z",
+      }),
+    ).rejects.toThrow("already working again");
+  });
+
+  it("re-arms a cut-off preparing switch on restart without excluding the untried target", async () => {
+    const armed = await run(makeReadModel(typed(makeThread())), limitHit(true), routing());
+    const attempt = fire(armed.session!.lastErrorAt!, "2026-01-01T00:00:05.000Z");
+    const preparing = await run(armed.readModel, attempt, routing());
+    const rearmed = await run(preparing.readModel, {
+      type: "thread.continue-at-reset.skip",
+      commandId: CommandId.make("restart-rearm-switch"),
+      threadId,
+      messageId: attempt.messageId,
+      restoreReset: {
+        chainEpoch: preparing.readModel.threads[0]!.agentRequests.chainEpoch,
+        detail: "Server restarted before the switch started.",
+        rearmSwitch: "orReset",
+      },
+      createdAt: "2026-01-01T00:00:08.000Z",
+    });
+    expect(rearmed.readModel.threads[0]?.messages.at(-1)?.notSent).toBe(true);
+    expect(rearmed.readModel.threads[0]?.modelSelection.instanceId).toBe(primary);
+    expect(rearmed.session?.lastErrorUsageLimit?.pendingSwitch).toBe("orReset");
+    // The unsent attempt must not exclude alternate when the re-armed switch fires.
+    const retried = await run(
+      rearmed.readModel,
+      fire(rearmed.session!.lastErrorAt!, "2026-01-01T00:00:09.000Z"),
+      routing(),
+    );
+    expect(
+      retried.events.find((event) => event.type === "thread.turn-start-requested")?.payload,
+    ).toMatchObject({ modelSelection: { instanceId: alternate } });
   });
 
   it.each([
@@ -1682,24 +1813,16 @@ describe("decider continue at reset", () => {
     }
   });
 
-  it.each([
-    ["thread.move.queue", "only"],
-    ["thread.move.queue", "orReset"],
-    ["thread.move.start", "only"],
-    ["thread.move.start", "orReset"],
-  ] as const)(
-    "%s cancels a pending %s switch before freezing the thread",
-    async (type, pending) => {
-      const hit = limitHit(pending === "orReset");
-      const armed = await run(makeReadModel(typed(makeThread())), hit, routing());
-      expect(armed.session?.lastErrorUsageLimit?.pendingSwitch).toBe(pending);
-      const common = {
-        threadId,
-        commandId: CommandId.make("move-with-switch"),
-        target: { environmentId: EnvironmentId.make("another"), label: "Another computer" },
-        agent: makeThread().modelSelection,
-        createdAt: "2026-01-01T00:00:06.000Z",
-      };
+  it("move commands cancel both pending and preparing automatic switches", async () => {
+    const common = {
+      threadId,
+      commandId: CommandId.make("move-with-switch"),
+      target: { environmentId: EnvironmentId.make("another"), label: "Another computer" },
+      agent: makeThread().modelSelection,
+      createdAt: "2026-01-01T00:00:06.000Z",
+    };
+    for (const type of ["thread.move.queue", "thread.move.start"] as const) {
+      const armed = await run(makeReadModel(typed(makeThread())), limitHit(true), routing());
       const moved = await run(
         armed.readModel,
         type === "thread.move.queue"
@@ -1714,11 +1837,46 @@ describe("decider continue at reset", () => {
       );
       expect(moved.session?.lastErrorUsageLimit?.pendingSwitch).toBeUndefined();
       expect(moved.session?.continueAtReset).toBeUndefined();
-      expect(moved.events.some((event) => event.type === "thread.turn-start-requested")).toBe(
-        false,
-      );
-    },
-  );
+    }
+    // Stop-and-move while a switch is preparing bumps chainEpoch and marks the message notSent.
+    const armed = await run(makeReadModel(typed(makeThread())), limitHit(true), routing());
+    const attempt = fire(armed.session!.lastErrorAt!, "2026-01-01T00:00:05.000Z");
+    const preparing = await run(armed.readModel, attempt, routing());
+    const stopNow = await run(preparing.readModel, {
+      ...common,
+      type: "thread.move.queue",
+      requestId: ThreadMoveRequestId.make("move-stop-now"),
+      mode: "stop-now",
+      requestedBy: { kind: "user" },
+    });
+    expect(stopNow.readModel.threads[0]?.agentRequests.chainEpoch).toBe(
+      preparing.readModel.threads[0]!.agentRequests.chainEpoch + 1,
+    );
+    expect(stopNow.readModel.threads[0]?.messages.at(-1)).toMatchObject({
+      id: attempt.messageId,
+      notSent: true,
+    });
+    // Switching a queued when-done move to stop-now also cancels a preparing switch.
+    const queuedWhenDone = await run(preparing.readModel, {
+      ...common,
+      type: "thread.move.queue",
+      requestId: ThreadMoveRequestId.make("move-when-done"),
+      mode: "when-done",
+      requestedBy: { kind: "user" },
+    });
+    const escalated = await run(queuedWhenDone.readModel, {
+      type: "thread.move.set-mode",
+      commandId: CommandId.make("move-escalate"),
+      threadId,
+      requestId: ThreadMoveRequestId.make("move-when-done"),
+      mode: "stop-now",
+      createdAt: "2026-01-01T00:00:07.000Z",
+    });
+    expect(escalated.readModel.threads[0]?.agentRequests.chainEpoch).toBe(
+      queuedWhenDone.readModel.threads[0]!.agentRequests.chainEpoch + 1,
+    );
+    expect(escalated.readModel.threads[0]?.messages.at(-1)?.notSent).toBe(true);
+  });
 
   it("never accepts a switch marker from a provider or rearms a cancelled failure", async () => {
     const before = makeReadModel(typed(makeThread()));

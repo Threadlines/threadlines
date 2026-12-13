@@ -5200,6 +5200,8 @@ const ThreadContinueAtResetSkipCommand = Schema.Struct({
     Schema.Struct({
       chainEpoch: NonNegativeInt,
       detail: TrimmedNonEmptyString,
+      /** Restart cut off preparation before dispatch: re-arm the pending switch instead of skipping to reset. */
+      rearmSwitch: Schema.optionalKey(UsageSwitchMode),
     }),
   ),
   createdAt: IsoDateTime,
@@ -9076,6 +9078,7 @@ export const OrchestrationCommandRefusal = Schema.Literals([
   "thread_busy",
   "above_ceiling",
   "archive_changed",
+  "usage_routing",
 ]);
 export type OrchestrationCommandRefusal = typeof OrchestrationCommandRefusal.Type;
 

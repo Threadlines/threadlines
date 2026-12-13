@@ -126,6 +126,9 @@ const makeOrchestrationEngine = Effect.gen(function* () {
   // provider while holding the command queue. Both reads use the server cache.
   const settings = yield* Effect.serviceOption(ServerSettingsService);
   const registry = yield* Effect.serviceOption(ProviderRegistry);
+  const engineScope = yield* Effect.scope;
+  let lastStaleRefreshAtMs = Number.NEGATIVE_INFINITY;
+  const STALE_USAGE_REFRESH_COOLDOWN_MS = 30_000;
   const readUsageRouting = Effect.gen(function* () {
     if (Option.isNone(settings) || Option.isNone(registry)) return null;
     const config = yield* readUsageSwitchConfiguration(settings.value);
@@ -134,7 +137,17 @@ const makeOrchestrationEngine = Effect.gen(function* () {
     if (accounts.length === 0) return null;
     const providers = yield* registry.value.getProviders;
     const nowMs = yield* Clock.currentTimeMillis;
-    return { accounts, providers, nowMs };
+    const reg = registry.value;
+    const onStaleUsage = Effect.suspend(() => {
+      if (nowMs - lastStaleRefreshAtMs < STALE_USAGE_REFRESH_COOLDOWN_MS) return Effect.void;
+      lastStaleRefreshAtMs = nowMs;
+      return Effect.forEach(
+        accounts,
+        (account) => reg.refreshInstance(account.instanceId).pipe(Effect.ignoreCause()),
+        { concurrency: "unbounded", discard: true },
+      ).pipe(Effect.forkIn(engineScope), Effect.asVoid);
+    });
+    return { accounts, providers, nowMs, onStaleUsage };
   });
 
   const nowIso = Effect.map(DateTime.now, DateTime.formatIso);

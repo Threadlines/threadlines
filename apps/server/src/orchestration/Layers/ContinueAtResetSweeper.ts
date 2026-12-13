@@ -15,6 +15,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schedule from "effect/Schedule";
 import * as Semaphore from "effect/Semaphore";
+import * as Stream from "effect/Stream";
 
 import {
   ProjectionThreadSessionRepository,
@@ -401,6 +402,37 @@ const makeContinueAtResetSweeper = (options?: ContinueAtResetSweeperLiveOptions)
         yield* Effect.forkScoped(
           sweep.pipe(Effect.repeat(Schedule.spaced(options?.sweepInterval ?? SWEEP_INTERVAL))),
         );
+        // Trigger immediately when a limit arms a pending switch instead of waiting 30s.
+        if (orchestrationEngine.streamDomainEvents !== undefined) {
+          yield* Effect.forkScoped(
+            Stream.runForEach(
+              orchestrationEngine.streamDomainEvents.pipe(Stream.ignoreCause),
+              (event) =>
+                event.type === "thread.session-set" &&
+                event.payload.session.lastErrorUsageLimit?.pendingSwitch !== undefined
+                  ? sweep.pipe(Effect.ignoreCause(), Effect.asVoid)
+                  : Effect.void,
+            ),
+          );
+        }
+        // Re-check waiting threads promptly when provider usage readings refresh or startup probes finish.
+        if (providerRegistry.streamChanges !== undefined) {
+          yield* Effect.forkScoped(
+            Stream.runForEach(
+              providerRegistry.streamChanges.pipe(
+                Stream.debounce(Duration.millis(150)),
+                Stream.ignoreCause,
+              ),
+              () =>
+                sessions.listContinueAtReset().pipe(
+                  Effect.flatMap((waiting) =>
+                    waiting.length > 0 ? sweep.pipe(Effect.asVoid) : Effect.void,
+                  ),
+                  Effect.ignoreCause(),
+                ),
+            ),
+          );
+        }
       });
 
     return { start, sweepNow } satisfies ContinueAtResetSweeperShape;

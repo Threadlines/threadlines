@@ -37,6 +37,8 @@ export interface UsageRoutingSnapshot {
   readonly accounts: readonly UsageSwitchAccount[];
   readonly providers: readonly ServerProvider[];
   readonly nowMs: number;
+  /** Non-blocking background refresh triggered when a capped account has stale usage. */
+  readonly onStaleUsage?: Effect.Effect<void>;
 }
 
 export type UsageRoutingState =
@@ -245,10 +247,11 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
   const thread = "session" in subject ? subject : undefined;
   if (thread && !ownsSlot(thread, thread.session)) return undefined;
   const snapshot = yield* yield* UsageRouting;
-  const refuse = (detail: string) =>
+  const refuse = (detail: string, isUsageRefusal = true) =>
     new OrchestrationCommandInvariantError({
       commandType,
       detail,
+      ...(isUsageRefusal ? { refusal: "usage_routing" as const } : {}),
     });
   const restoring =
     commandType === "thread.continue-at-reset.fire" &&
@@ -303,24 +306,46 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
     );
   }
   if (selected.kind === "unavailable") {
+    if (selected.reason === "usage_stale") {
+      if (snapshot.onStaleUsage) yield* snapshot.onStaleUsage;
+      return yield* refuse(
+        "Waiting for a fresh usage reading to check your configured caps. Retry in a moment or choose another account.",
+      );
+    }
+    if (selected.reason === "duplicate_login") {
+      return yield* refuse(
+        "Two selected accounts use the same login. Remove one in Settings -> Threads -> Switch accounts automatically.",
+        false,
+      );
+    }
+    if (selected.reason === "cap_reached") {
+      const capLabel = selected.capPercent !== undefined ? ` (${selected.capPercent}%)` : "";
+      return yield* refuse(
+        `Your selected accounts reached their configured usage cap${capLabel}. Choose another account or adjust caps in Settings.`,
+      );
+    }
     return yield* refuse(
-      "No compatible account has a complete, recent usage report below its limits. Check Usage or choose another account.",
+      "No compatible account is available below its limits. Check Usage or choose another account.",
     );
   }
-  const unchanged = () => ({
-    modelSelection: selection,
+  const unchangedFor = (instanceId: ProviderInstanceId) => ({
+    modelSelection: { ...selection, instanceId },
     switched: false,
-    binding: usageBinding(snapshot.providers, selection.instanceId, selection.instanceId),
+    binding: usageBinding(snapshot.providers, instanceId, instanceId),
   });
-  if (!thread || manualChoice) return unchanged();
+  if (!thread || manualChoice) return unchangedFor(selection.instanceId);
   const session = thread.session;
-  // A draft can still name A after this conversation moved to B. Returning
-  // to A must also prove the conversation can resume natively.
-  const bound = session?.providerInstanceId ?? thread.modelSelection.instanceId;
+  // A draft can still name A after this conversation moved to B. Staying on
+  // the currently bound account is not a switch and must not hit the busy gate.
+  const bound = session?.providerInstanceId ?? sentAgentModel(thread, null).instanceId;
   const boundEnrolled = snapshot.accounts.some((account) => account.instanceId === bound);
   const changedBinding = thread.messages.length > 0 && bound !== selection.instanceId;
-  if (selected.instanceId === selection.instanceId && (!changedBinding || !boundEnrolled))
-    return unchanged();
+  if (selected.instanceId === bound && (bound === selection.instanceId || boundEnrolled)) {
+    return unchangedFor(bound);
+  }
+  if (selected.instanceId === selection.instanceId && (!changedBinding || !boundEnrolled)) {
+    return unchangedFor(selection.instanceId);
+  }
   // A manual choice of a different provider or history must go through its
   // own handoff. Never turn that consent into a handoff to a third account.
   if (changedBinding) {
@@ -334,10 +359,30 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
     ) {
       return yield* refuse(
         "Choose an account with the same history or finish the handoff manually outside automatic switching.",
+        false,
       );
     }
   }
   if (busy(thread, session, start)) {
+    // If the thread is too busy to switch accounts (for example, background work
+    // or an open approval), stay on the bound account when it is still eligible
+    // rather than blocking the user's send.
+    if (
+      boundEnrolled &&
+      thread.messages.length > 0 &&
+      commandType !== "thread.continue-at-reset.fire"
+    ) {
+      const stay = selectUsageAccount({
+        ...snapshot,
+        selection: { ...selection, instanceId: bound },
+        runtimeMode: subject.runtimeMode,
+        onlyCurrent: true,
+        ...(prior ? { excluded: prior.filter((id) => id !== bound) } : {}),
+      });
+      if (stay.kind === "selected") {
+        return unchangedFor(bound);
+      }
+    }
     return yield* refuse(
       "That account is unavailable or the thread cannot change accounts yet. Check Usage and finish any pending work.",
     );
@@ -359,13 +404,21 @@ function attempted(thread: OrchestrationThread, current: ProviderInstanceId) {
   let switched = false;
   for (let i = thread.messages.length - 1; i >= 0; i--) {
     const message = thread.messages[i]!;
-    if (message.role !== "user" || isTurnAside(message) || message.turnId !== null) continue;
+    if (
+      message.role !== "user" ||
+      message.notSent === true ||
+      isTurnAside(message) ||
+      message.turnId !== null
+    ) {
+      continue;
+    }
     const stamp = message.agentModels?.[roomAgentKey(null)];
     const instanceId = stamp?.modelSelection.instanceId;
     if (!instanceId && switched) return null;
     if (instanceId) used.add(instanceId);
     if (message.trigger === "serverRestart") continue;
-    if (!stamp?.automaticSwitchFrom) return [...used];
+    // Proactive pre-send switches have trigger === undefined; they do not belong to a limit chain.
+    if (!stamp?.automaticSwitchFrom || message.trigger === undefined) return [...used];
     // Retry and Resend keep the original message's stamp. A continuation
     // records which account actually reached the limit on that attempt.
     used.add(stamp.automaticSwitchFrom);

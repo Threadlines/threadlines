@@ -129,6 +129,7 @@ import * as Path from "effect/Path";
 import * as Scope from "effect/Scope";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import {
@@ -758,10 +759,12 @@ const make = Effect.gen(function* () {
   const preparingTurns = new Map<
     ThreadId,
     {
-      readonly stop: Deferred.Deferred<ProviderIntentEvent>;
+      readonly stop: Deferred.Deferred<ProviderIntentEvent | null>;
       readonly codexLaunch: Deferred.Deferred<void>;
     }
   >();
+  /** Threads whose queued follow-up failed to drain due to usage/cap routing; retried on usage or settings changes. */
+  const usageBlockedQueueThreads = new Set<ThreadId>();
   // The worker still receives Stop after the launch is cancelled. Do not
   // recover a saved session just to interrupt a turn that never started.
   const cancelledLaunchStops = new WeakSet<ProviderIntentEvent>();
@@ -5042,9 +5045,13 @@ const make = Effect.gen(function* () {
         // no one left to read it. Anything else goes on as before.
         return event.payload.fromThread?.kind === "report";
       }
+      const movedWhilePreparing =
+        event.payload.usageBinding !== undefined &&
+        (latest.pendingMove != null || latest.move != null);
       if (
         (event.payload.chainEpoch === undefined ||
           latest.agentRequests.chainEpoch === event.payload.chainEpoch) &&
+        !movedWhilePreparing &&
         !(yield* reportCancelled(latest))
       ) {
         return false;
@@ -5241,7 +5248,7 @@ const make = Effect.gen(function* () {
               checkpointStore.publishCheckpointRefs !== undefined &&
               checkpointStore.resolveHeadCommit !== undefined;
 
-            const stop = yield* Deferred.make<ProviderIntentEvent>();
+            const stop = yield* Deferred.make<ProviderIntentEvent | null>();
             const codexLaunch = yield* Deferred.make<void>();
             const preparation = { stop, codexLaunch };
             const prepare = buildSendTurnRequestForThread({
@@ -5314,7 +5321,11 @@ const make = Effect.gen(function* () {
               Effect.tap((result) =>
                 Option.isNone(result)
                   ? Deferred.await(stop).pipe(
-                      Effect.tap((request) => Effect.sync(() => cancelledLaunchStops.add(request))),
+                      Effect.tap((request) =>
+                        request
+                          ? Effect.sync(() => cancelledLaunchStops.add(request))
+                          : Effect.void,
+                      ),
                       Effect.andThen(markNotRun("stopped")),
                       Effect.andThen(dropStart("Stopped before the turn started.")),
                     )
@@ -8555,6 +8566,7 @@ const make = Effect.gen(function* () {
         yield* releaseRemoteHold(threadId);
       }
       if (verdict === "run" || verdict === "none") {
+        let usageBlocked = false;
         yield* orchestrationEngine
           .dispatch({
             type: "thread.follow-up.send-queued",
@@ -8565,18 +8577,31 @@ const make = Effect.gen(function* () {
             createdAt,
           })
           .pipe(
-            Effect.catch((error) =>
-              Effect.logInfo("provider command reactor could not send a queued follow-up", {
+            Effect.catch((error) => {
+              if (
+                error._tag === "OrchestrationCommandInvariantError" &&
+                error.refusal === "usage_routing"
+              ) {
+                usageBlocked = true;
+                usageBlockedQueueThreads.add(threadId);
+              }
+              return Effect.logInfo("provider command reactor could not send a queued follow-up", {
                 threadId,
                 messageId: current,
                 detail: String(error),
-              }),
-            ),
+              });
+            }),
           );
+        if (!usageBlocked) {
+          usageBlockedQueueThreads.delete(threadId);
+        }
         // The decider can take a message back instead of starting its turn
         // (a cancelled report, a lead chat's pass over its ceiling): then
         // the next one goes, as nothing else will move the queue.
         const after = yield* resolveThread(threadId);
+        if ((after?.queuedFollowUps ?? []).length === 0) {
+          usageBlockedQueueThreads.delete(threadId);
+        }
         const takenBack =
           after !== undefined &&
           after.session?.status !== "starting" &&
@@ -10119,6 +10144,47 @@ const make = Effect.gen(function* () {
         if (session.activeTurnId === null) {
           yield* markOutsideMessageCutBeforeStart(thread.id, sessionSlotParticipantId(session));
         }
+        // An automatic account switch cut off during preparation before the
+        // provider assigned a turn ID never ran. Mark that attempt notSent and
+        // re-arm its durable switch wait so the sweeper finishes it after startup.
+        const switchRearmed =
+          session.status === "starting" &&
+          session.activeTurnId === null &&
+          (yield* Effect.gen(function* () {
+            const latest = yield* resolveThread(thread.id);
+            const startMsg = latest ? latestTurnStartFor(latest, null) : undefined;
+            const stamp = startMsg?.agentModels?.primary;
+            if (
+              !latest ||
+              !startMsg ||
+              startMsg.trigger !== "accountSwitch" ||
+              startMsg.notSent === true ||
+              !stamp?.automaticSwitchFrom
+            ) {
+              return false;
+            }
+            const rearmSwitch = stamp.resetAfterSwitch !== undefined ? "orReset" : "only";
+            return yield* orchestrationEngine
+              .dispatch({
+                type: "thread.continue-at-reset.skip",
+                commandId: serverCommandId("restart-rearm-usage-switch"),
+                threadId: thread.id,
+                messageId: startMsg.id,
+                restoreReset: {
+                  chainEpoch: latest.agentRequests.chainEpoch,
+                  detail: session.lastError ?? "Threadlines restarted while switching accounts.",
+                  rearmSwitch,
+                },
+                createdAt,
+              })
+              .pipe(
+                Effect.as(true),
+                Effect.orElseSucceed(() => false),
+              );
+          }));
+        if (switchRearmed) {
+          continue;
+        }
         // A child's report cut before its start goes back on the queue first,
         // for the same reason, and is sent from there: no restart note and no
         // continue for it.
@@ -10533,11 +10599,22 @@ const make = Effect.gen(function* () {
       }
       if (
         event.type === "thread.turn-interrupt-requested" ||
-        event.type === "thread.session-stop-requested"
+        event.type === "thread.session-stop-requested" ||
+        event.type === "thread.move-queued" ||
+        event.type === "thread.move-mode-set" ||
+        event.type === "thread.move-started"
       ) {
         waitingRestarts.delete(event.payload.threadId);
         const preparing = preparingTurns.get(event.payload.threadId);
-        if (preparing) yield* Deferred.succeed(preparing.stop, event);
+        if (preparing) {
+          yield* Deferred.succeed(
+            preparing.stop,
+            event.type === "thread.turn-interrupt-requested" ||
+              event.type === "thread.session-stop-requested"
+              ? event
+              : null,
+          );
+        }
       }
       if (
         event.type === "thread.runtime-mode-set" ||
@@ -10620,6 +10697,58 @@ const make = Effect.gen(function* () {
       );
     }
     yield* Effect.forkScoped(Stream.runForEach(domainEvents, processEvent));
+
+    const retryUsageBlockedQueues = Effect.gen(function* () {
+      if (usageBlockedQueueThreads.size === 0) return;
+      for (const threadId of Array.from(usageBlockedQueueThreads)) {
+        const thread = yield* resolveThread(threadId);
+        const next = thread ? nextQueuedFollowUp(thread) : undefined;
+        const session = thread?.session ?? null;
+        if (!thread || !next) {
+          usageBlockedQueueThreads.delete(threadId);
+          continue;
+        }
+        if (
+          queueHeldByStop.has(threadId) ||
+          session?.status === "running" ||
+          session?.status === "starting" ||
+          (session?.activeTurnId ?? null) !== null
+        ) {
+          continue;
+        }
+        const createdAt = yield* nowIso;
+        yield* worker.enqueue(String(threadId), {
+          type: "continue",
+          run: sendQueuedFollowUpWhenFree(threadId, next.messageId, createdAt),
+        });
+      }
+    }).pipe(Effect.ignoreCause({ log: true }));
+
+    if (Option.isSome(providerRegistry) && providerRegistry.value.streamChanges !== undefined) {
+      yield* Effect.forkScoped(
+        Stream.runForEach(
+          providerRegistry.value.streamChanges.pipe(
+            Stream.debounce(Duration.millis(150)),
+            Stream.ignoreCause,
+          ),
+          () => retryUsageBlockedQueues,
+        ),
+      );
+    }
+    if (serverSettingsService.streamChanges !== undefined) {
+      yield* Effect.forkScoped(
+        Stream.runForEach(
+          serverSettingsService.streamChanges.pipe(
+            Stream.debounce(Duration.millis(150)),
+            Stream.ignoreCause,
+          ),
+          () => retryUsageBlockedQueues,
+        ),
+      );
+    }
+    yield* Effect.forkScoped(
+      retryUsageBlockedQueues.pipe(Effect.repeat(Schedule.spaced(Duration.seconds(60)))),
+    );
 
     if (Option.isSome(scheduledTasks) && providerService.dispatchManagedGoalTurn !== undefined) {
       let previousWaiting = yield* scheduleWaitingThreadIds;
