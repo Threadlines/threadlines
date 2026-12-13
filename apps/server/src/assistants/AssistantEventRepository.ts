@@ -171,6 +171,16 @@ export interface AssistantEventRepositoryShape {
     readonly names?: ReadonlyArray<AssistantEventName>;
     readonly projectIds?: ReadonlyArray<ProjectId>;
   }) => Effect.Effect<ReadonlyArray<AssistantEvent>, AssistantEventRepositoryError>;
+  /**
+   * The newest recorded events with `seq <= upTo`, oldest first, at most
+   * `limit`; only these names and projects when given.
+   */
+  readonly latest: (input: {
+    readonly upTo: number;
+    readonly limit: number;
+    readonly names?: ReadonlyArray<AssistantEventName>;
+    readonly projectIds?: ReadonlyArray<ProjectId>;
+  }) => Effect.Effect<ReadonlyArray<AssistantEvent>, AssistantEventRepositoryError>;
   /** The highest `seq` recorded before `before` (0: none). */
   readonly lastSeqRecordedBefore: (
     before: string,
@@ -478,7 +488,8 @@ const make = Effect.gen(function* () {
       .pipe(wrap("recordPlan"));
 
   const since: AssistantEventRepositoryShape["since"] = (input) =>
-    input.projectIds !== undefined && input.projectIds.length === 0
+    (input.projectIds !== undefined && input.projectIds.length === 0) ||
+    (input.names !== undefined && input.names.length === 0)
       ? Effect.succeed([])
       : sql`
           SELECT event_id AS "eventId", seq, name, reason, thread_id AS "threadId",
@@ -491,6 +502,26 @@ const make = Effect.gen(function* () {
           ORDER BY seq
           LIMIT ${input.limit}
         `.pipe(Effect.flatMap(decodeRecorded), wrap("since"));
+
+  const latest: AssistantEventRepositoryShape["latest"] = (input) =>
+    (input.projectIds !== undefined && input.projectIds.length === 0) ||
+    (input.names !== undefined && input.names.length === 0)
+      ? Effect.succeed([])
+      : sql`
+          SELECT event_id AS "eventId", seq, name, reason, thread_id AS "threadId",
+            project_id AS "projectId", occurred_at AS "occurredAt", recorded_at AS "recordedAt",
+            resolved_at AS "resolvedAt", resolved_reason AS "resolvedReason"
+          FROM assistant_events
+          WHERE state = 'recorded' AND seq <= ${input.upTo}
+            ${input.names !== undefined ? sql`AND name IN ${sql.in(input.names)}` : sql``}
+            ${input.projectIds !== undefined ? sql`AND project_id IN ${sql.in(input.projectIds)}` : sql``}
+          ORDER BY seq DESC
+          LIMIT ${input.limit}
+        `.pipe(
+          Effect.flatMap(decodeRecorded),
+          Effect.map((rows) => rows.toReversed()),
+          wrap("latest"),
+        );
 
   const lastSeqRecordedBefore: AssistantEventRepositoryShape["lastSeqRecordedBefore"] = (before) =>
     sql<{ readonly seq: number | null }>`
@@ -580,6 +611,7 @@ const make = Effect.gen(function* () {
     record,
     recordPlan,
     since,
+    latest,
     lastSeqRecordedBefore,
     seqBeforeNewest,
     recorded,

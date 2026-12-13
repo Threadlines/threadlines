@@ -105,6 +105,7 @@ import * as Stream from "effect/Stream";
 import type { Tool } from "effect/ai";
 
 import {
+  type AssistantEvent,
   type AssistantEventsShape,
   decodeEventCursor,
   encodeEventCursor,
@@ -327,7 +328,7 @@ export interface ConnectToolDeps {
   /** Where the user opens a thread (the hosted app's address for it); null when unknown. */
   readonly threadLink: (threadId: ThreadId) => Effect.Effect<string | null>;
   /** The assistants' event record (AssistantEvents): `inbox`'s finished and failed. Absent: none. */
-  readonly record?: Pick<AssistantEventsShape, "position" | "since">;
+  readonly record?: Pick<AssistantEventsShape, "position" | "since" | "latest">;
   /** The pull request records the app keeps (PullRequestService). Absent: none. */
   readonly pullRequests?: Pick<PullRequestServiceShape, "list" | "lookup">;
   /** The linked computers calls may name (`computer`, OtherComputers). Absent: none. */
@@ -1500,42 +1501,107 @@ export const makeConnectToolHandlers = (
         const { recordId, lastSeq, prunedThroughSeq, running } = position.value;
         // While no assistant is connected nothing is recorded; the cursor still marks now.
         if (!running) return notKept(encodeEventCursor(recordId, lastSeq));
-        // A cursor from another computer (or a reset one), from beyond what
-        // was recorded, or from before what is kept: start from the oldest kept.
+        // Titles as the threads are named now, read only within the projects
+        // this connection sees now: a thread moved out of them since (or
+        // deleted) is left out, so its new title never shows.
+        const visibleEventsIn = (events: ReadonlyArray<AssistantEvent>) =>
+          Effect.gen(function* () {
+            if (events.length === 0) {
+              return [] as ReadonlyArray<readonly [AssistantEvent, (typeof shells)[number]]>;
+            }
+            const eventThreads = new Map(
+              (yield* deps.listThreads({
+                projectIds,
+                threadIds: [...new Set(events.map((event) => event.threadId))],
+                includeArchived: true,
+              })).map((shell) => [shell.id, shell] as const),
+            );
+            return events.flatMap((event) => {
+              const shell = eventThreads.get(event.threadId);
+              return shell === undefined || !projectNames.has(shell.projectId)
+                ? []
+                : [[event, shell] as const];
+            });
+          });
+
+        // Without a cursor (or with one from another computer, beyond what was
+        // recorded, or before what is kept), return the newest visible events
+        // so a fresh check-in sees today's work first instead of 7-day-old
+        // history, backfilling past deleted or moved threads when needed.
         const decoded = input.since === undefined ? null : decodeEventCursor(input.since);
-        const truncated =
+        const invalidCursor =
           input.since !== undefined &&
           (decoded === null ||
             decoded.recordId !== recordId ||
             decoded.seq > lastSeq ||
             decoded.seq < prunedThroughSeq);
-        const page = yield* record
-          .since({
-            after: decoded !== null && !truncated ? decoded.seq : 0,
-            limit: INBOX_EVENTS_LIMIT,
-            names: ["thread.finished", "thread.failed"],
-            projectIds,
-          })
-          .pipe(Effect.option);
-        if (Option.isNone(page)) return unread;
-        // Titles as the threads are named now, read only within the projects
-        // this connection sees now: a thread moved out of them since (or
-        // deleted) is left out, so its new title never shows.
-        const eventThreads = new Map(
-          (page.value.events.length === 0
-            ? []
-            : yield* deps.listThreads({
+        let visibleEvents: ReadonlyArray<readonly [AssistantEvent, (typeof shells)[number]]> = [];
+        let upTo = lastSeq;
+        let more = false;
+        let truncated = false;
+        if (decoded !== null && !invalidCursor) {
+          const page = yield* record
+            .since({
+              after: decoded.seq,
+              limit: INBOX_EVENTS_LIMIT,
+              names: ["thread.finished", "thread.failed"],
+              projectIds,
+            })
+            .pipe(Effect.option);
+          if (Option.isNone(page)) return unread;
+          visibleEvents = yield* visibleEventsIn(page.value.events);
+          upTo = page.value.upTo;
+          more = page.value.more;
+        } else {
+          const maxBackfillBatches = 10;
+          const collectedNewestFirst: Array<readonly [AssistantEvent, (typeof shells)[number]]> =
+            [];
+          let before: number | undefined;
+          truncated = invalidCursor;
+          for (let batchIndex = 0; batchIndex < maxBackfillBatches; batchIndex += 1) {
+            const batch = yield* record
+              .latest({
+                limit: INBOX_EVENTS_LIMIT,
+                names: ["thread.finished", "thread.failed"],
                 projectIds,
-                threadIds: [...new Set(page.value.events.map((event) => event.threadId))],
-                includeArchived: true,
+                ...(before !== undefined ? { before } : {}),
               })
-          ).map((shell) => [shell.id, shell] as const),
-        );
+              .pipe(Effect.option);
+            if (Option.isNone(batch)) return unread;
+            if (batchIndex === 0) upTo = batch.value.upTo;
+            const visibleBatch = yield* visibleEventsIn(batch.value.events);
+            const remaining = INBOX_EVENTS_LIMIT - collectedNewestFirst.length;
+            if (visibleBatch.length > remaining) {
+              for (
+                let index = visibleBatch.length - 1;
+                index >= visibleBatch.length - remaining;
+                index -= 1
+              ) {
+                collectedNewestFirst.push(visibleBatch[index]!);
+              }
+              truncated = true;
+              break;
+            }
+            for (let index = visibleBatch.length - 1; index >= 0; index -= 1) {
+              collectedNewestFirst.push(visibleBatch[index]!);
+            }
+            if (!batch.value.truncated || batch.value.events.length === 0) {
+              break;
+            }
+            if (
+              collectedNewestFirst.length >= INBOX_EVENTS_LIMIT ||
+              batchIndex + 1 >= maxBackfillBatches
+            ) {
+              truncated = true;
+              break;
+            }
+            before = batch.value.events[0]!.seq;
+          }
+          visibleEvents = collectedNewestFirst.toReversed();
+        }
         const finished: Array<InboxEvent> = [];
         const failed: Array<InboxEvent> = [];
-        for (const event of page.value.events) {
-          const shell = eventThreads.get(event.threadId);
-          if (shell === undefined || !projectNames.has(shell.projectId)) continue;
+        for (const [event, shell] of visibleEvents) {
           (event.name === "thread.finished" ? finished : failed).push({
             threadId: event.threadId,
             title: shell.title,
@@ -1554,8 +1620,8 @@ export const makeConnectToolHandlers = (
           needsYou,
           finished,
           failed,
-          cursor: encodeEventCursor(recordId, page.value.upTo),
-          more: page.value.more,
+          cursor: encodeEventCursor(recordId, upTo),
+          more,
           ...(truncated ? { truncated: true } : {}),
           recordKept: true,
           ...starting,

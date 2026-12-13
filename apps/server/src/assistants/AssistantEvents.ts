@@ -214,11 +214,17 @@ export const decodeEventCursor = (
 ): { readonly recordId: string; readonly seq: number } | null => {
   try {
     const [prefix, recordId, seqText, ...rest] = fromBase64Url(cursor.trim()).split(":");
-    const seq = Number(seqText);
-    if (prefix !== CURSOR_PREFIX || rest.length > 0 || !recordId || !Number.isSafeInteger(seq)) {
+    if (
+      prefix !== CURSOR_PREFIX ||
+      rest.length > 0 ||
+      !recordId ||
+      seqText === undefined ||
+      !/^(?:0|[1-9]\d*)$/u.test(seqText)
+    ) {
       return null;
     }
-    return seq < 0 ? null : { recordId, seq };
+    const seq = Number(seqText);
+    return Number.isSafeInteger(seq) ? { recordId, seq } : null;
   } catch {
     return null;
   }
@@ -255,6 +261,26 @@ export interface AssistantEventsShape {
       readonly events: ReadonlyArray<AssistantEvent>;
       readonly upTo: number;
       readonly more: boolean;
+    },
+    AssistantEventRepositoryError
+  >;
+  /**
+   * The newest recorded events (with `seq < before` when given), oldest first,
+   * at most `limit`, only these names and projects when given. `upTo` is the
+   * newest recorded `seq` when read, so a caller passing it to `since` next
+   * time skips nothing and repeats nothing. `truncated` is true when older
+   * matching events exist before the returned slice.
+   */
+  readonly latest: (input: {
+    readonly limit: number;
+    readonly before?: number;
+    readonly names?: ReadonlyArray<AssistantEventName>;
+    readonly projectIds?: ReadonlyArray<ProjectId>;
+  }) => Effect.Effect<
+    {
+      readonly events: ReadonlyArray<AssistantEvent>;
+      readonly upTo: number;
+      readonly truncated: boolean;
     },
     AssistantEventRepositoryError
   >;
