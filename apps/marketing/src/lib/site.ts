@@ -21,6 +21,8 @@ export const SITE_GITHUB_URL = "https://github.com/Threadlines/threadlines";
 
 export const SITE_X_URL = "https://x.com/threadlinesdev";
 
+export const SITE_CLAUDE_CONNECTOR_URL = "https://claude.ai/directory/connectors/threadlines";
+
 export function absoluteSiteUrl(path: string): string {
   return new URL(path, SITE_URL).toString();
 }

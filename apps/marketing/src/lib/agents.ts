@@ -259,6 +259,11 @@ export const AGENTS: readonly Agent[] = [
           "Yes. Add Codex to a Claude thread and ask it to review Claude's work, or switch the thread to Codex and it gets a recap plus your working tree.",
       },
       {
+        question: "Can I check on threads from Claude?",
+        answer:
+          "Yes. Add Threadlines from Claude's connector directory to check your inbox, read threads, see which files changed, or start new threads on your computer from Claude on the web, desktop or mobile.",
+      },
+      {
         question: "Does my code go anywhere new?",
         answer:
           "No. Your prompts and code go to Anthropic exactly as they do from the terminal. Threadlines runs on your computer and doesn't upload your code to a server of its own.",

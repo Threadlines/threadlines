@@ -10410,6 +10410,16 @@ describe("Agents outside Threadlines", () => {
         ),
       )
       .toBeVisible();
+    const claudeConnectorLink = assistants.getByRole("link", {
+      name: "the Threadlines connector in Claude",
+    });
+    await expect
+      .element(claudeConnectorLink)
+      .toHaveAttribute("href", "https://claude.ai/directory/connectors/threadlines");
+    await claudeConnectorLink.click();
+    expect(window.desktopBridge?.openExternal).toHaveBeenCalledWith(
+      "https://claude.ai/directory/connectors/threadlines",
+    );
     await expect
       .element(assistants.getByRole("button", { name: "Copy the address for assistants" }))
       .toBeVisible();

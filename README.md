@@ -51,6 +51,12 @@ and recover agent work without reconstructing context across tools.
   threads from anywhere, against the desktop app or a self-hosted server. It
   alerts you when an agent needs you, finishes or fails, and a swipe pins a
   thread or wraps it up.
+- **Check in from Claude and other assistants.** Add Threadlines from the
+  [Claude connector directory](https://claude.ai/directory/connectors/threadlines)
+  to check what finished, see which files changed, or start threads on your
+  computers from Claude on web, desktop, or mobile. See the
+  [assistants guide](https://www.threadlines.dev/docs/assistants?ref=readme)
+  for setup and other assistants.
 - **One usage picture across machines.** Token and cost dashboards read the
   agents' own transcripts on every computer you run, merged into one view.
 

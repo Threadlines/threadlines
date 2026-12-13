@@ -25,6 +25,7 @@ import {
 } from "../../environments/outsideAgents/outsideAgents";
 import type { AssistantSignInCode } from "../../environments/outsideAgents/outsideAgents.logic";
 import { useRelativeTimeTick } from "../../hooks/useRelativeTimeTick";
+import { openExternalUrl } from "../../lib/externalLinks";
 import { cn } from "../../lib/utils";
 import { CopyButton } from "../CopyButton";
 import { formatCountdown } from "../settings/connections/useRelayAccess";
@@ -40,6 +41,7 @@ const ROW_CLASS = cn(SETTINGS_GROUP_ROW_CLASS, "px-3.5 py-2.5");
 const ERROR_CLASS = "pt-1.5 text-[12.5px] leading-[18px] text-destructive";
 /** A SettingsRow with children leaves the bottom padding to them. */
 const ROW_ERROR_CLASS = cn(ERROR_CLASS, "pb-2.5");
+const CLAUDE_CONNECTOR_URL = "https://claude.ai/directory/connectors/threadlines";
 
 /**
  * The group, holding this computer's agents stream open while it shows.
@@ -133,8 +135,29 @@ export function AssistantsSection({ revealOnArrival }: { readonly revealOnArriva
                       {assistants.address}
                     </span>
                     <span className="block">
-                      Use the Threadlines connector in Claude, or paste this address into another
-                      assistant as a custom connector.
+                      Use{" "}
+                      <a
+                        href={CLAUDE_CONNECTOR_URL}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="rounded-xs text-primary-readable underline decoration-primary-readable/40 underline-offset-2 transition-colors hover:decoration-primary-readable focus-ring"
+                        onClick={(event) => {
+                          if (
+                            event.metaKey ||
+                            event.ctrlKey ||
+                            event.shiftKey ||
+                            event.altKey ||
+                            event.button !== 0
+                          ) {
+                            return;
+                          }
+                          event.preventDefault();
+                          openExternalUrl(CLAUDE_CONNECTOR_URL);
+                        }}
+                      >
+                        the Threadlines connector in Claude
+                      </a>
+                      , or paste this address into another assistant as a custom connector.
                     </span>
                   </>
                 ) : assistants.status === "unreachable" ? (

@@ -26,6 +26,7 @@ import {
   absoluteSiteUrl,
   APPLICATION_ID,
   ORGANIZATION_ID,
+  SITE_CLAUDE_CONNECTOR_URL,
   SITE_GITHUB_URL,
 } from "../../lib/site";
 
@@ -163,6 +164,17 @@ const structuredData = [
     <section class="k-sec">
       <KitHeading>What works with {agent.name}</KitHeading>
       <KitRules items={features} />
+      {
+        agent.slug === "claude-code" && (
+          <p class="k-small agent-compare">
+            Check on and start threads from Claude on the web, desktop or mobile with the{" "}
+            <a href={SITE_CLAUDE_CONNECTOR_URL} target="_blank" rel="noopener noreferrer">
+              Threadlines connector in Claude
+            </a>
+            . Read <a href="/docs/assistants">the assistants guide</a> for setup details.
+          </p>
+        )
+      }
     </section>
 
     <section class="k-sec">

@@ -20,6 +20,7 @@ import {
   APPLICATION_ID,
   DEFAULT_SITE_DESCRIPTION,
   ORGANIZATION_ID,
+  SITE_CLAUDE_CONNECTOR_URL,
   SITE_GITHUB_URL,
   SITE_NAME,
   SITE_X_URL,
@@ -68,6 +69,7 @@ const appStructuredData = {
     "Built-in browser",
     "Source control and Git history",
     "Git worktrees per thread",
+    "Claude connector for checking in and starting threads remotely",
   ],
   license: "https://opensource.org/license/mit/",
   isAccessibleForFree: true,
@@ -365,6 +367,14 @@ const linuxIcon = `<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="tru
               <span><span class="os-ico" set:html={appleIcon} />macOS 13 or later</span>
               <span><span class="os-ico" set:html={windowsIcon} />Windows</span>
               <span><span class="os-ico" set:html={linuxIcon} />Linux</span>
+            </dd>
+          </div>
+          <div>
+            <dt>Assistants</dt>
+            <dd>
+              <a href={SITE_CLAUDE_CONNECTOR_URL} target="_blank" rel="noopener noreferrer"
+                >Claude connector</a
+              > and <a href="/docs/assistants">other assistants</a>
             </dd>
           </div>
           <div>
