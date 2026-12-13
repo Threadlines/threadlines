@@ -473,6 +473,10 @@ const ProjectIdLookupInput = Schema.Struct({
 const ThreadIdLookupInput = Schema.Struct({
   threadId: ThreadId,
 });
+const ThreadActivitiesLookupInput = Schema.Struct({
+  threadId: ThreadId,
+  latestTurnId: Schema.NullOr(TurnId),
+});
 const ThreadRowLookupInput = Schema.Struct({
   threadId: ThreadId,
   includeArchived: Schema.optional(Schema.Boolean),
@@ -1393,34 +1397,39 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
             )
         )
         SELECT
-          activity_id AS "activityId",
-          event_sequence AS "eventSequence",
-          thread_id AS "threadId",
-          turn_id AS "turnId",
-          side_turn_id AS "sideTurnId",
-          participant_id AS "participantId",
-          tone,
-          kind,
-          summary,
-          payload_json AS "payload",
-          sequence,
-          created_at AS "createdAt"
+          ranked_activities.activity_id AS "activityId",
+          ranked_activities.event_sequence AS "eventSequence",
+          ranked_activities.thread_id AS "threadId",
+          ranked_activities.turn_id AS "turnId",
+          ranked_activities.side_turn_id AS "sideTurnId",
+          ranked_activities.participant_id AS "participantId",
+          ranked_activities.tone,
+          ranked_activities.kind,
+          ranked_activities.summary,
+          ranked_activities.payload_json AS "payload",
+          ranked_activities.sequence,
+          ranked_activities.created_at AS "createdAt"
         FROM ranked_activities
-        WHERE activity_rank <= ${MAX_THREAD_ACTIVITIES}
-          OR kind IN (
-            ${THREAD_ACTION_REQUESTED}, ${THREAD_ACTION_ANSWERED},
+        LEFT JOIN projection_threads AS thread
+          ON thread.thread_id = ranked_activities.thread_id
+        WHERE ranked_activities.activity_rank <= ${MAX_THREAD_ACTIVITIES}
+          OR ranked_activities.kind IN (
             'approval.requested', 'approval.resolved', 'provider.approval.respond.failed',
             'user-input.requested', 'user-input.resolved', 'provider.user-input.respond.failed', 'agent.requester-question'
           )
+          OR (
+            ranked_activities.kind IN (${THREAD_ACTION_REQUESTED}, ${THREAD_ACTION_ANSWERED})
+            AND ranked_activities.turn_id = thread.latest_turn_id
+          )
           -- The newest plan update and the rest of its turn's keep the task
           -- list alive past the window (see retainThreadActivities).
-          OR activity_id IN (SELECT activity_id FROM latest_plan_activities)
+          OR ranked_activities.activity_id IN (SELECT activity_id FROM latest_plan_activities)
         ORDER BY
-          thread_id ASC,
-          event_sequence ASC,
-          sequence ASC,
-          created_at ASC,
-          activity_id ASC
+          ranked_activities.thread_id ASC,
+          ranked_activities.event_sequence ASC,
+          ranked_activities.sequence ASC,
+          ranked_activities.created_at ASC,
+          ranked_activities.activity_id ASC
       `,
   });
 
@@ -2343,9 +2352,9 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
   });
 
   const listThreadActivityRowsByThread = SqlSchema.findAll({
-    Request: ThreadIdLookupInput,
+    Request: ThreadActivitiesLookupInput,
     Result: ProjectionThreadActivityDbRowSchema,
-    execute: ({ threadId }) =>
+    execute: ({ threadId, latestTurnId }) =>
       sql`
         WITH limited_activities AS (
           SELECT rowid AS activity_rowid
@@ -2395,13 +2404,19 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           SELECT rowid FROM projection_thread_activities
           WHERE thread_id = ${threadId}
             AND kind IN (
-              ${THREAD_ACTION_REQUESTED}, ${THREAD_ACTION_ANSWERED},
               'approval.requested', 'approval.resolved', 'provider.approval.respond.failed',
               'user-input.requested', 'user-input.resolved', 'provider.user-input.respond.failed'
             )
           UNION ALL
           SELECT rowid FROM projection_thread_activities
           WHERE thread_id = ${threadId} AND kind = 'agent.requester-question'
+          UNION ALL
+          -- Only the latest turn can hold an active thread action review; use
+          -- the turn index so the six-kind prompt index stays intact.
+          SELECT rowid FROM projection_thread_activities
+          WHERE thread_id = ${threadId}
+            AND turn_id = ${latestTurnId}
+            AND kind IN (${THREAD_ACTION_REQUESTED}, ${THREAD_ACTION_ANSWERED})
           UNION ALL
           -- Keep the newest plan even when it has no turn. Also keep recent
           -- updates for that turn, as in retainThreadActivities.
@@ -4412,7 +4427,10 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
             ),
           ),
         ),
-        listThreadActivityRowsByThread({ threadId }).pipe(
+        listThreadActivityRowsByThread({
+          threadId,
+          latestTurnId: threadRow.value.latestTurnId,
+        }).pipe(
           Effect.mapError(
             toPersistenceSqlOrDecodeError(
               "ProjectionSnapshotQuery.getThreadDetailById:listActivities:query",

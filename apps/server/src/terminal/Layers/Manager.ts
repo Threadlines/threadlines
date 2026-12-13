@@ -5529,7 +5529,7 @@ export const makeTerminalManagerWithOptions = Effect.fn("makeTerminalManagerWith
         admit(
           input.threadId,
           startCommandRun(input, onTabChosen),
-          () => new TerminalCommandRunError({ message: "This session is closing." }),
+          () => new TerminalCommandRunError({ message: "This thread is closing." }),
         ),
       readCommandRunOutput,
       listShells: readManagerState.pipe(

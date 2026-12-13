@@ -5657,10 +5657,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
               Effect.acquireRelease(
                 Effect.sync(() => {
                   assert.equal(held, false);
-                  assert.deepEqual(
-                    ids,
-                    new Set([defaultThreadId, target, ...(action === "archive" ? [child] : [])]),
-                  );
+                  assert.deepEqual(ids, new Set([target]));
                   assert.equal(deletion?.threadId, action === "delete" ? target : undefined);
                   held = !busy;
                   return held;
@@ -5718,7 +5715,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
 
       // The terminal started working, then a question appeared while the card was open.
       const terminalError = yield* Effect.flip(send("archive", "terminal"));
-      assert.match(terminalError.message, /pending/);
+      assert.match(terminalError.message, /terminals/);
       busy = false;
       waiting = true;
       const waitError = yield* Effect.flip(send("archive", "question"));
@@ -5756,7 +5753,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       archivedAt = now;
       busy = true;
       const working = yield* Effect.flip(send("delete", "busy-archive"));
-      assert.match(working.message, /pending/);
+      assert.match(working.message, /terminals/);
       busy = false;
       waiting = true;
       const pending = yield* Effect.flip(send("delete", "waiting-archive"));

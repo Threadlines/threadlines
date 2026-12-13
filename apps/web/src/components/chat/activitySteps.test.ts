@@ -547,7 +547,7 @@ describe("other steps", () => {
     for (const action of ["archive", "unarchive", "delete"]) {
       expect(room(`threadlines_room.thread_request_action: action=${action}`)).toMatchObject({
         routine: false,
-        label: "Requested a session change",
+        label: "Requested a thread action",
       });
     }
     expect(room("threadlines_room · thread_archived")).toMatchObject({

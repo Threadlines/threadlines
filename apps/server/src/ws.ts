@@ -2279,13 +2279,24 @@ const makeCoreRpcLayer = (
         const { requests } = yield* scheduledTasks.snapshot;
         if (requests.some((request) => ids.has(request.threadId))) return yield* busy;
         if (input.action !== "unarchive") {
+          const terminalIds = new Set([
+            request.targetThreadId,
+            ...(input.action === "archive"
+              ? request.children.filter((child) => !child.archived).map((child) => child.threadId)
+              : []),
+          ]);
           const held = yield* terminalManager.reserveForThreadAction(
-            ids,
+            terminalIds,
             input.action === "delete"
               ? { threadId: input.threadId, commandId: input.commandId }
               : undefined,
           );
-          if (!held) return yield* busy;
+          if (!held) {
+            return yield* new OrchestrationDispatchCommandError({
+              message:
+                "Finish or close running terminals in the affected thread before continuing.",
+            });
+          }
         }
       });
 

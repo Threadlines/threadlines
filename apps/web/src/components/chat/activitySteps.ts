@@ -454,7 +454,7 @@ function roomToolDraft(tool: string, agent: string | null): StepDraft | null {
     case "thread_wrap":
       return notable(phrase("Wrapped up its threads", "Wrapping up threads"));
     case "thread_request_action":
-      return notable(phrase("Requested a session change", "Requesting a session change"));
+      return notable(phrase("Requested a thread action", "Requesting a thread action"));
     case "thread_archived":
       return routine(phrase("Checked archived threads", "Checking archived threads"));
     case "thread_agents":

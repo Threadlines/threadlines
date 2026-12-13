@@ -1542,6 +1542,7 @@ projectionSnapshotLayer("ProjectionSnapshotQuery", (it) => {
       const details = plan.map((row) => row.detail).join("\n");
       assert.include(details, "idx_projection_thread_activities_prompt_kinds");
       assert.include(details, "idx_projection_thread_activities_requester_questions");
+      assert.include(details, "idx_projection_thread_activities_turn (thread_id=? AND turn_id=?)");
       yield* sql`DELETE FROM projection_threads WHERE thread_id = ${id}`;
     }),
   );
@@ -1805,9 +1806,16 @@ projectionSnapshotLayer("ProjectionSnapshotQuery", (it) => {
         assert.equal(activities.filter((activity) => activity.id === "open-approval").length, 1);
       }
       yield* sql`
+        UPDATE projection_threads
+        SET latest_turn_id = 'turn-review'
+        WHERE thread_id = 'thread-activity-cap'
+      `;
+      yield* sql`
         INSERT INTO projection_thread_activities (
           activity_id, thread_id, turn_id, tone, kind, summary, payload_json, sequence, created_at
         ) VALUES
+          ('old-review', 'thread-activity-cap', 'turn-older', 'info', 'thread.action-requested',
+           'Requested archive', '{}', 0, '2026-01-01T00:00:00.000Z'),
           ('review', 'thread-activity-cap', 'turn-review', 'info', 'thread.action-requested',
            'Requested archive', '{}', 0, '2026-01-01T00:00:00.000Z'),
           ('receipt', 'thread-activity-cap', 'turn-review', 'info', 'thread.action-answered',
@@ -1821,6 +1829,7 @@ projectionSnapshotLayer("ProjectionSnapshotQuery", (it) => {
       if (reviewDetail._tag === "Some") {
         const ids = reviewDetail.value.activities.map((item) => item.id);
         assert.includeMembers(ids, ["review", "receipt"]);
+        assert.notInclude(ids, asEventId("old-review"));
         assert.deepEqual(withReview.threads[0]?.activities, reviewDetail.value.activities);
       }
 

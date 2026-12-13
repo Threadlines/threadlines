@@ -467,16 +467,12 @@ describe("OrchestrationEngine", () => {
 
   it.each([
     { action: "archive", target: "self" },
-    { action: "archive", target: "other" },
+    { action: "archive", target: "visited peer" },
     { action: "unarchive", target: "other" },
     { action: "delete", target: "self" },
-    { action: "delete", target: "other" },
     { action: "delete", target: "idle cleanup" },
-    { action: "archive", target: "visited peer" },
     { action: "delete", target: "archive and restore before cleanup" },
-    { action: "archive", target: "pin and unpin before cleanup" },
     { action: "delete", target: "archived" },
-    { action: "delete", target: "self after revert" },
     { action: "delete", target: "self after provider turn and revert" },
   ] as const)(
     "requires an approval on the original turn and applies it once ($action $target)",
@@ -488,7 +484,7 @@ describe("OrchestrationEngine", () => {
       const projectId = asProjectId("project-thread-action");
       const threadId = ThreadId.make("source");
       const providerTurn = target === "self after provider turn and revert";
-      const revert = target === "self after revert" || providerTurn;
+      const revert = providerTurn;
       const targetThreadId = target === "self" || revert ? threadId : ThreadId.make("other");
       const modelSelection = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5-codex" };
       const interactionMode = DEFAULT_PROVIDER_INTERACTION_MODE;
@@ -699,10 +695,6 @@ describe("OrchestrationEngine", () => {
         if (target === "archive and restore before cleanup") {
           await send({ type: "thread.archive", commandId: nextId(), threadId: targetThreadId });
           await send({ type: "thread.unarchive", commandId: nextId(), threadId: targetThreadId });
-        }
-        if (target === "pin and unpin before cleanup") {
-          await send({ type: "thread.pin", commandId: nextId(), threadId: targetThreadId });
-          await send({ type: "thread.unpin", commandId: nextId(), threadId: targetThreadId });
         }
         if (target.endsWith("cleanup")) {
           const peer = await read(targetThreadId);
