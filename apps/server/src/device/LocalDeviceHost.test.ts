@@ -1,15 +1,20 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as NetService from "@threadlines/shared/Net";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
+import { FetchHttpClient } from "effect/http";
 
+import { ServerConfig } from "../config.ts";
+import * as ProcessRunner from "../processRunner.ts";
 import {
   agentDeviceDaemonEnv,
   findAndroidSdk,
   hubArguments,
+  make as makeLocalDeviceHost,
   parseAndroidBootInstance,
   parseAndroidEmulatorWindowed,
   parseHubStartupLine,
@@ -259,6 +264,195 @@ describe("findAndroidSdk", () => {
       );
       expect(sdk.javaHome).toBe(jdkHome);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.live("falls back past a PATH adb whose resolved SDK root fails inspection", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const base = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "tl-android-adb-fallback-" }),
+      );
+      // First PATH entry has a standalone `adb` binary outside a `platform-tools/` SDK layout.
+      const standaloneBin = path.join(base, "standalone-bin");
+      yield* fs.makeDirectory(standaloneBin, { recursive: true });
+      yield* fs.writeFileString(path.join(standaloneBin, "adb"), "");
+
+      // Second PATH entry points inside a valid Android SDK layout.
+      const validSdkRoot = path.join(base, "real-sdk");
+      const validPlatformTools = path.join(validSdkRoot, "platform-tools");
+      yield* fs.makeDirectory(validPlatformTools, { recursive: true });
+      yield* fs.writeFileString(path.join(validPlatformTools, "adb"), "");
+
+      const sdk = yield* findAndroidSdk(
+        {
+          HOME: base,
+          PATH: `${standaloneBin}:${validPlatformTools}`,
+        },
+        "linux",
+        { systemJvmDirs: [], defaultHomebrewPrefixes: [] },
+      );
+      expect(sdk.root).toBe(validSdkRoot);
+      expect(sdk.adb).toBe(true);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "resolves an earlier valid PATH SDK immediately without waiting for slow later PATH entries",
+    () => {
+      const base = "/tmp/tl-android-fast-path";
+      const standaloneBin = `${base}/standalone-bin`;
+      const validSdkRoot = `${base}/valid-sdk`;
+      const validPlatformTools = `${validSdkRoot}/platform-tools`;
+      const slowShare = `${base}/offline-share`;
+      const existingFiles = new Set<string>([`${standaloneBin}/adb`, `${validPlatformTools}/adb`]);
+      const mockFs = FileSystem.layerNoop({
+        exists: (file) => {
+          if (file.startsWith(slowShare)) {
+            return Effect.never;
+          }
+          return Effect.succeed(existingFiles.has(file));
+        },
+        stat: (file) =>
+          Effect.fail(
+            PlatformError.systemError({
+              _tag: "NotFound",
+              module: "FileSystem",
+              method: "stat",
+              pathOrDescriptor: file,
+            }),
+          ),
+        realPath: (file) => Effect.succeed(file),
+        readDirectory: () => Effect.succeed([]),
+      });
+      const testLayer = Layer.merge(mockFs, Path.layer);
+
+      return Effect.gen(function* () {
+        const sdk = yield* findAndroidSdk(
+          {
+            HOME: base,
+            PATH: `${standaloneBin}:${validPlatformTools}:${slowShare}`,
+          },
+          "linux",
+          { systemJvmDirs: [], defaultHomebrewPrefixes: [] },
+        );
+        expect(sdk.root).toBe(validSdkRoot);
+        expect(sdk.adb).toBe(true);
+      }).pipe(Effect.provide(testLayer));
+    },
+  );
+
+  it.effect("skips non-host default SDK directories and missing default roots", () => {
+    const probedPaths: string[] = [];
+    const mockFs = FileSystem.layerNoop({
+      exists: (file) => {
+        probedPaths.push(file);
+        return Effect.succeed(false);
+      },
+      stat: (file) =>
+        Effect.fail(
+          PlatformError.systemError({
+            _tag: "NotFound",
+            module: "FileSystem",
+            method: "stat",
+            pathOrDescriptor: file,
+          }),
+        ),
+      realPath: (file) => Effect.succeed(file),
+      readDirectory: () => Effect.succeed([]),
+    });
+    const testLayer = Layer.merge(mockFs, Path.layer);
+
+    return Effect.gen(function* () {
+      const sdk = yield* findAndroidSdk(
+        {
+          USERPROFILE: "C:\\Users\\dev",
+          LOCALAPPDATA: "C:\\Users\\dev\\AppData\\Local",
+          PATH: "",
+        },
+        "win32",
+        { systemJvmDirs: [], defaultHomebrewPrefixes: [] },
+      );
+      expect(sdk.root).toBeNull();
+      expect(probedPaths.some((entry) => entry.includes("Library"))).toBe(false);
+      // Missing default roots should not probe inner binaries like platform-tools/adb.exe.
+      expect(probedPaths.some((entry) => entry.includes("platform-tools"))).toBe(false);
+    }).pipe(Effect.provide(testLayer));
+  });
+
+  it.effect(
+    "probes Android SDK only once during LocalDeviceHost.summary across ios and android",
+    () => {
+      const adbProbes: string[] = [];
+      const mockFs = FileSystem.layerNoop({
+        exists: (file) => {
+          if (file.endsWith("adb") || file.endsWith("adb.exe")) {
+            adbProbes.push(file);
+          }
+          return Effect.succeed(false);
+        },
+        stat: (file) =>
+          Effect.fail(
+            PlatformError.systemError({
+              _tag: "NotFound",
+              module: "FileSystem",
+              method: "stat",
+              pathOrDescriptor: file,
+            }),
+          ),
+        realPath: (file) => Effect.succeed(file),
+        readDirectory: () => Effect.succeed([]),
+        readFileString: (file) =>
+          Effect.fail(
+            PlatformError.systemError({
+              _tag: "NotFound",
+              module: "FileSystem",
+              method: "readFileString",
+              pathOrDescriptor: file,
+            }),
+          ),
+      });
+      const prevAndroidHome = process.env.ANDROID_HOME;
+      const prevAndroidSdkRoot = process.env.ANDROID_SDK_ROOT;
+      const prevPath = process.env.PATH;
+      process.env.ANDROID_HOME = "/tmp/tl-single-probe-sdk";
+      delete process.env.ANDROID_SDK_ROOT;
+      process.env.PATH = "";
+      const serverConfigLayer = ServerConfig.layerTest(process.cwd(), {
+        prefix: "tl-device-host-probe-",
+      }).pipe(Layer.provide(NodeServices.layer));
+      const testLayer = Layer.mergeAll(
+        serverConfigLayer,
+        NetService.layer,
+        ProcessRunner.layer,
+        FetchHttpClient.layer,
+      ).pipe(Layer.provideMerge(NodeServices.layer));
+
+      return Effect.gen(function* () {
+        const host = yield* makeLocalDeviceHost().pipe(Effect.provide(mockFs));
+        const summary = yield* host.summary;
+        expect(summary.platforms.map((entry) => entry.platform)).toEqual(["ios", "android"]);
+        // One inspection for ANDROID_HOME (initial loop) + one fallback inspection for missing explicit root:
+        // never doubled by the iOS platform availability check.
+        const probesForExplicitRoot = adbProbes.filter((entry) =>
+          entry.includes("tl-single-probe-sdk"),
+        );
+        expect(probesForExplicitRoot).toHaveLength(2);
+      }).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            if (prevAndroidHome === undefined) delete process.env.ANDROID_HOME;
+            else process.env.ANDROID_HOME = prevAndroidHome;
+            if (prevAndroidSdkRoot === undefined) delete process.env.ANDROID_SDK_ROOT;
+            else process.env.ANDROID_SDK_ROOT = prevAndroidSdkRoot;
+            if (prevPath === undefined) delete process.env.PATH;
+            else process.env.PATH = prevPath;
+          }),
+        ),
+        Effect.scoped,
+        Effect.provide(testLayer),
+      );
+    },
   );
 });
 

@@ -26,6 +26,7 @@ import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -307,6 +308,15 @@ export const ANDROID_JAVA_NOTE =
   "Existing emulators can still start and run, but Android SDK tools (avdmanager) need Java for full AVD details. Install Android Studio or a JDK, then restart Threadlines.";
 
 /** Where the Android SDK is, the way Android Studio and the hub look for it. */
+const EMPTY_ANDROID_SDK: AndroidSdk = {
+  root: null,
+  adb: false,
+  emulator: false,
+  avdmanager: false,
+  legacyAvdmanager: false,
+  javaHome: null,
+};
+
 export const findAndroidSdk = Effect.fn("LocalDeviceHost.findAndroidSdk")(function* (
   environment: NodeJS.ProcessEnv,
   platform: NodeJS.Platform,
@@ -342,21 +352,26 @@ export const findAndroidSdk = Effect.fn("LocalDeviceHost.findAndroidSdk")(functi
     const programFiles = environment.ProgramFiles ?? "C:\\Program Files";
     const fixed = [
       environment.JAVA_HOME?.trim(),
-      "/Applications/Android Studio.app/Contents/jbr/Contents/Home",
-      home
-        ? path.join(
-            home,
-            "Applications",
-            "Android Studio.app",
-            "Contents",
-            "jbr",
-            "Contents",
-            "Home",
-          )
-        : undefined,
-      path.join(programFiles, "Android", "Android Studio", "jbr"),
-      "/opt/android-studio/jbr",
-      home ? path.join(home, "android-studio", "jbr") : undefined,
+      ...(platform === "darwin"
+        ? [
+            "/Applications/Android Studio.app/Contents/jbr/Contents/Home",
+            home
+              ? path.join(
+                  home,
+                  "Applications",
+                  "Android Studio.app",
+                  "Contents",
+                  "jbr",
+                  "Contents",
+                  "Home",
+                )
+              : undefined,
+          ]
+        : []),
+      ...(windows ? [path.join(programFiles, "Android", "Android Studio", "jbr")] : []),
+      ...(platform === "linux"
+        ? ["/opt/android-studio/jbr", home ? path.join(home, "android-studio", "jbr") : undefined]
+        : []),
     ].filter((candidate): candidate is string => !!candidate);
     for (const candidate of fixed) {
       if (yield* hasJava(candidate)) return candidate;
@@ -408,10 +423,13 @@ export const findAndroidSdk = Effect.fn("LocalDeviceHost.findAndroidSdk")(functi
       const brewJava = yield* findInHomebrew(explicitBrewPrefix);
       if (brewJava) return brewJava;
     }
-    const systemJvmDirs = options?.systemJvmDirs ?? [
-      ["/Library/Java/JavaVirtualMachines", true],
-      ["/usr/lib/jvm", false],
-    ];
+    const systemJvmDirs =
+      options?.systemJvmDirs ??
+      (platform === "darwin"
+        ? ([["/Library/Java/JavaVirtualMachines", true]] as const)
+        : platform === "linux"
+          ? ([["/usr/lib/jvm", false]] as const)
+          : ([] as const));
     for (const [parent, macBundle] of systemJvmDirs) {
       const found = yield* findInJvmDir(parent, macBundle);
       if (found) return found;
@@ -458,36 +476,82 @@ export const findAndroidSdk = Effect.fn("LocalDeviceHost.findAndroidSdk")(functi
     const javaHome = adb || emulator ? yield* findJavaHome : null;
     return { root, adb, emulator, avdmanager, legacyAvdmanager, javaHome } satisfies AndroidSdk;
   });
-  const candidates = [
-    ...explicit,
-    path.join(home, "Library", "Android", "sdk"),
-    path.join(home, "Android", "Sdk"),
-    path.join(environment.LOCALAPPDATA ?? path.join(home, "AppData", "Local"), "Android", "Sdk"),
-  ];
+  const defaultCandidates =
+    platform === "darwin"
+      ? [path.join(home, "Library", "Android", "sdk"), path.join(home, "Android", "Sdk")]
+      : windows
+        ? [
+            path.join(
+              environment.LOCALAPPDATA ?? path.join(home, "AppData", "Local"),
+              "Android",
+              "Sdk",
+            ),
+            path.join(home, "Android", "Sdk"),
+          ]
+        : [path.join(home, "Android", "Sdk")];
+  const explicitSet = new Set(explicit);
+  const candidates = [...new Set([...explicit, ...defaultCandidates])];
   for (const root of candidates) {
+    if (!explicitSet.has(root) && !(yield* exists(root))) continue;
     const sdk = yield* inspect(root);
     if (sdk.adb || sdk.emulator) return sdk;
   }
   // PATH entries can be slow to stat (network shares), so only after the standard places miss.
+  // Probe entries concurrently (up to 8 at a time) while consuming results in strict PATH order
+  // so an earlier valid SDK resolves immediately without waiting for slow later entries.
   const searchPath = environment.PATH ?? environment.Path ?? "";
-  for (const directory of searchPath.split(windows ? ";" : ":")) {
-    if (!directory) continue;
-    const adb = path.join(directory, adbBinary);
-    if (!(yield* exists(adb))) continue;
-    const resolved = yield* fs.realPath(adb).pipe(Effect.orElseSucceed(() => adb));
-    const sdk = yield* inspect(path.dirname(path.dirname(resolved)));
-    if (sdk.adb || sdk.emulator) return sdk;
+  const uniquePathDirs = [...new Set(searchPath.split(windows ? ";" : ":").filter(Boolean))];
+  if (uniquePathDirs.length > 0) {
+    const probeLock = yield* Semaphore.make(8);
+    let stopped = false;
+    const deferreds = yield* Effect.forEach(uniquePathDirs, () => Deferred.make<string | null>());
+    const fibers: Array<Fiber.Fiber<void>> = [];
+    const foundOnPath = yield* Effect.gen(function* () {
+      for (let index = 0; index < uniquePathDirs.length; index += 1) {
+        const directory = uniquePathDirs[index]!;
+        const slot = deferreds[index]!;
+        const fiber = yield* Effect.forkDetach(
+          probeLock
+            .withPermits(1)(
+              Effect.gen(function* () {
+                if (stopped) {
+                  return null;
+                }
+                const adb = path.join(directory, adbBinary);
+                const found = yield* exists(adb);
+                return found ? adb : null;
+              }),
+            )
+            .pipe(
+              Effect.matchEffect({
+                onFailure: () => Deferred.succeed(slot, null).pipe(Effect.asVoid),
+                onSuccess: (adb) => Deferred.succeed(slot, adb).pipe(Effect.asVoid),
+              }),
+              Effect.onInterrupt(() => Deferred.succeed(slot, null).pipe(Effect.asVoid)),
+            ),
+        );
+        fibers.push(fiber);
+      }
+      for (const slot of deferreds) {
+        const adb = yield* Deferred.await(slot);
+        if (adb === null) continue;
+        const resolved = yield* fs.realPath(adb).pipe(Effect.orElseSucceed(() => adb));
+        const sdk = yield* inspect(path.dirname(path.dirname(resolved)));
+        if (sdk.adb || sdk.emulator) return sdk;
+      }
+      return null;
+    }).pipe(
+      Effect.ensuring(
+        Effect.sync(() => {
+          stopped = true;
+        }).pipe(Effect.andThen(Effect.forkDetach(Fiber.interruptAll(fibers))), Effect.asVoid),
+      ),
+    );
+    if (foundOnPath !== null) return foundOnPath;
   }
   // No real SDK anywhere: report what the configured root is missing.
   if (explicit[0]) return yield* inspect(explicit[0]);
-  return {
-    root: null,
-    adb: false,
-    emulator: false,
-    avdmanager: false,
-    legacyAvdmanager: false,
-    javaHome: null,
-  } satisfies AndroidSdk;
+  return EMPTY_ANDROID_SDK;
 });
 
 /** Why a platform can't run here, in words the user can act on, or null when it can. */
@@ -609,12 +673,18 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
   const platformAvailability = Effect.fn("LocalDeviceHost.platformAvailability")(function* (
     platform: DevicePlatform,
   ): Effect.fn.Return<DevicePlatformAvailability> {
+    if (platform === "ios") {
+      const hasXcrun = hostPlatform === "darwin" && isCommandAvailable("xcrun");
+      const reason = platformReason(platform, hostPlatform, EMPTY_ANDROID_SDK, hasXcrun);
+      return reason !== null
+        ? { platform, available: false, reason }
+        : { platform, available: true };
+    }
     const sdk = yield* currentSdk;
-    const hasXcrun = platform === "ios" && hostPlatform === "darwin" && isCommandAvailable("xcrun");
-    const reason = platformReason(platform, hostPlatform, sdk, hasXcrun);
+    const reason = platformReason(platform, hostPlatform, sdk, false);
     if (reason !== null) return { platform, available: false, reason };
     // Available, with a note: existing emulators still work, but avdmanager needs Java.
-    return platform === "android" && sdk.javaHome === null
+    return sdk.javaHome === null
       ? { platform, available: true, reason: ANDROID_JAVA_NOTE }
       : { platform, available: true };
   });

@@ -80,6 +80,226 @@ describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
     }
   });
 
+  it("manages expiring desktop sleep-inhibition leases, rejects late engages after exit, and isolates backend launches", async () => {
+    let nextBlockerId = 100;
+    const activeBlockers = new Set<number>();
+    const preventAppSuspension = vi.fn(async () => {
+      const id = nextBlockerId++;
+      activeBlockers.add(id);
+      return id;
+    });
+    const stop = vi.fn(async (id: number) => {
+      activeBlockers.delete(id);
+    });
+
+    const runtime = new DesktopControlRuntime({
+      powerSaveBlockerHooks: {
+        preventAppSuspension,
+        stop,
+      },
+    });
+    const { url, token } = await runtime.start();
+    const route = "/v1/power/sleep-inhibition";
+
+    try {
+      // Auth and payload validation.
+      expect((await postJson(url, route, "wrong", { active: true })).status).toBe(401);
+      expect((await postJson(url, route, token, {})).status).toBe(400);
+
+      // Start launch-1, engage, and renew without allocating a second blocker.
+      await runtime.onBackendStarting("launch-1");
+      const first = await postJson(url, route, token, {
+        active: true,
+        ttlMs: 30_000,
+        desktopLaunchId: "launch-1",
+      });
+      expect(first.status).toBe(200);
+      expect(first.json).toEqual({
+        ok: true,
+        result: { supported: true, active: true, leaseMs: 30_000 },
+      });
+      expect(preventAppSuspension).toHaveBeenCalledTimes(1);
+      expect(activeBlockers.size).toBe(1);
+
+      const renew = await postJson(url, route, token, {
+        active: true,
+        ttlMs: 30_000,
+        desktopLaunchId: "launch-1",
+      });
+      expect(renew.status).toBe(200);
+      expect(preventAppSuspension).toHaveBeenCalledTimes(1);
+      expect(activeBlockers.size).toBe(1);
+
+      // Backend exit releases the blocker and blocks late buffered engages until next launch.
+      await runtime.onBackendExited();
+      expect(stop).toHaveBeenCalledWith(100);
+      expect(activeBlockers.size).toBe(0);
+
+      const lateEngage = await postJson(url, route, token, {
+        active: true,
+        ttlMs: 30_000,
+        desktopLaunchId: "launch-1",
+      });
+      expect(lateEngage.status).toBe(200);
+      expect(lateEngage.json).toEqual({
+        ok: true,
+        result: { supported: false, active: false },
+      });
+      expect(preventAppSuspension).toHaveBeenCalledTimes(1);
+      expect(activeBlockers.size).toBe(0);
+
+      // Launch-2 starts: stale launch-1 cannot engage or release launch-2's blocker.
+      await runtime.onBackendStarting("launch-2");
+      const staleEngage = await postJson(url, route, token, {
+        active: true,
+        ttlMs: 30_000,
+        desktopLaunchId: "launch-1",
+      });
+      expect(staleEngage.json).toEqual({
+        ok: true,
+        result: { supported: false, active: false },
+      });
+      expect(activeBlockers.size).toBe(0);
+
+      const launch2Engage = await postJson(url, route, token, {
+        active: true,
+        ttlMs: 30_000,
+        desktopLaunchId: "launch-2",
+      });
+      expect(launch2Engage.json).toEqual({
+        ok: true,
+        result: { supported: true, active: true, leaseMs: 30_000 },
+      });
+      expect(activeBlockers.size).toBe(1);
+
+      const staleRelease = await postJson(url, route, token, {
+        active: false,
+        desktopLaunchId: "launch-1",
+      });
+      expect(staleRelease.json).toEqual({
+        ok: true,
+        result: { supported: true, active: true },
+      });
+      expect(activeBlockers.size).toBe(1);
+
+      // Explicit release from launch-2 stops the blocker.
+      const release = await postJson(url, route, token, {
+        active: false,
+        desktopLaunchId: "launch-2",
+      });
+      expect(release.json).toEqual({
+        ok: true,
+        result: { supported: true, active: false },
+      });
+      expect(activeBlockers.size).toBe(0);
+
+      // An unrenewed lease auto-expires after ttlMs (minimum 1,000 ms).
+      const expiring = await postJson(url, route, token, {
+        active: true,
+        ttlMs: 1_000,
+        desktopLaunchId: "launch-2",
+      });
+      expect(expiring.json).toEqual({
+        ok: true,
+        result: { supported: true, active: true, leaseMs: 1_000 },
+      });
+      expect(activeBlockers.size).toBe(1);
+
+      await new Promise((resolve) => setTimeout(resolve, 1_150));
+      expect(activeBlockers.size).toBe(0);
+    } finally {
+      await runtime.close();
+    }
+  });
+
+  it("retains and retries sleep-inhibition blocker IDs when Electron stop fails on release or aborted engage", async () => {
+    let nextBlockerId = 200;
+    const activeBlockers = new Set<number>();
+    let failNextStops = 1;
+    const resolveDelayedRef: { fn: (() => void) | null } = { fn: null };
+    const preventAppSuspension = vi.fn(async () => {
+      const id = nextBlockerId++;
+      if (id === 201) {
+        await new Promise<void>((resolve) => {
+          resolveDelayedRef.fn = () => {
+            activeBlockers.add(id);
+            resolve();
+          };
+        });
+        return id;
+      }
+      activeBlockers.add(id);
+      return id;
+    });
+    const stop = vi.fn(async (id: number) => {
+      if (failNextStops > 0) {
+        failNextStops -= 1;
+        throw new Error("transient Electron stop failure");
+      }
+      activeBlockers.delete(id);
+    });
+
+    const runtime = new DesktopControlRuntime({
+      powerSaveBlockerHooks: { preventAppSuspension, stop },
+      sleepInhibitionStopRetryMs: 40,
+    });
+    const { url, token } = await runtime.start();
+    const route = "/v1/power/sleep-inhibition";
+
+    try {
+      await runtime.onBackendStarting("launch-retry");
+      const engaged = await postJson(url, route, token, {
+        active: true,
+        ttlMs: 30_000,
+        desktopLaunchId: "launch-retry",
+      });
+      expect(engaged.json).toEqual({
+        ok: true,
+        result: { supported: true, active: true, leaseMs: 30_000 },
+      });
+      expect(activeBlockers.has(200)).toBe(true);
+
+      // First stop fails: response still reports active until retry clears it.
+      const failedRelease = await postJson(url, route, token, {
+        active: false,
+        desktopLaunchId: "launch-retry",
+      });
+      expect(failedRelease.json).toEqual({
+        ok: true,
+        result: { supported: true, active: true },
+      });
+      expect(activeBlockers.has(200)).toBe(true);
+
+      // Scheduled retry calls stop(200) again and clears the blocker.
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(activeBlockers.size).toBe(0);
+      expect(stop).toHaveBeenCalledTimes(2);
+      expect(stop).toHaveBeenNthCalledWith(2, 200);
+
+      // Aborted/exited engage whose immediate stop fails must also retain and retry the blocker ID.
+      failNextStops = 1;
+      const pendingEngage = postJson(url, route, token, {
+        active: true,
+        ttlMs: 30_000,
+        desktopLaunchId: "launch-retry",
+      });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      const exitPromise = runtime.onBackendExited();
+      resolveDelayedRef.fn?.();
+      const engageRes = await pendingEngage;
+      await exitPromise;
+      expect(engageRes.json).toEqual({
+        ok: true,
+        result: { supported: false, active: false },
+      });
+      // onBackendExited() runs right after the aborted engage in the chain and retries stop(201).
+      expect(activeBlockers.size).toBe(0);
+      expect(stop).toHaveBeenCalledWith(201);
+    } finally {
+      await runtime.close();
+    }
+  });
+
   it("enforces bearer auth, registers panic shortcut for Chrome-only grants, and tears down on suspend and backend exit", async () => {
     const registerShortcut = vi.fn();
     const unregisterShortcut = vi.fn();
