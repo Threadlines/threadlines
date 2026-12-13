@@ -1,18 +1,26 @@
+import { CHECKPOINT_FILES_ACTIVITY_ID_PREFIX } from "@threadlines/contracts";
 import { MAX_THREAD_ACTIVITIES } from "@threadlines/shared/threadLimits";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
 import type { SqlError } from "effect/sql/SqlError";
 
+import {
+  CHILD_REPORT_MESSAGE_ID_PREFIX,
+  compactStoredToolActivityPayload,
+} from "../activityPayloadCompaction.ts";
 import { toPersistenceSqlError, type PersistenceSqlError } from "../Errors.ts";
+import { isIncompleteWalCheckpoint, SqliteWalCheckpointer } from "../walCheckpointer.ts";
 import { ProjectionStateRepository } from "../Services/ProjectionState.ts";
 import { ProjectionStateRepositoryLive } from "./ProjectionState.ts";
 import {
   StorageMaintenance,
   type StorageMaintenanceReport,
+  type StorageMaintenanceRunOptions,
   type StorageMaintenanceShape,
 } from "../Services/StorageMaintenance.ts";
 
@@ -38,6 +46,12 @@ export const DELETE_BATCH_SIZE = 25;
 const DIFF_BLOB_DELETE_BATCH_SIZE = 20;
 /** Lightweight metadata rows scanned per yielded page when finding settled turns. */
 const ACTIVITY_SCAN_PAGE_SIZE = 500;
+/** Minimum stored `payload_json` byte size to inspect for historical `tool.*` compaction. */
+export const COMPACT_ACTIVITY_PAYLOAD_MIN_BYTES = 1_200;
+/** Maximum total estimated payload bytes materialized per compaction batch (~512 KiB). */
+export const COMPACT_PAYLOAD_BATCH_MAX_BYTES = 512 * 1024;
+/** Stranded freelist threshold (256 MiB) on mode-0 DBs before logging a `compact-db` hint. */
+const COMPACT_DB_HINT_MIN_FREELIST_BYTES = 256 * 1024 * 1024;
 /** Pages reclaimed per yielded `PRAGMA incremental_vacuum` call (~1 MiB). */
 const INCREMENTAL_VACUUM_PAGES_PER_BATCH = 256;
 /** Cap on incremental vacuum batches per maintenance run (~64 MiB). */
@@ -168,9 +182,55 @@ function parseRunningSideTurnIds(sideTurnJson: string | null): ReadonlySet<strin
   return ids;
 }
 
+/**
+ * Groups weighted items into batches capped by both row count and estimated
+ * byte size so multi-MB screenshot payloads are materialized one row at a time
+ * instead of stalling the synchronous SQLite event loop.
+ */
+export function partitionPayloadCompactionBatches<T extends { readonly payloadBytes: number }>(
+  items: ReadonlyArray<T>,
+  maxRows = DELETE_BATCH_SIZE,
+  maxBytes = COMPACT_PAYLOAD_BATCH_MAX_BYTES,
+): Array<Array<T>> {
+  const batches: Array<Array<T>> = [];
+  let current: Array<T> = [];
+  let currentBytes = 0;
+  for (const item of items) {
+    const itemBytes = Math.max(0, item.payloadBytes);
+    if (current.length > 0 && (current.length >= maxRows || currentBytes + itemBytes > maxBytes)) {
+      batches.push(current);
+      current = [];
+      currentBytes = 0;
+    }
+    current.push(item);
+    currentBytes += itemBytes;
+  }
+  if (current.length > 0) {
+    batches.push(current);
+  }
+  return batches;
+}
+
 const makeStorageMaintenance = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const projectionStateRepository = yield* ProjectionStateRepository;
+  const walCheckpointer = yield* Effect.serviceOption(SqliteWalCheckpointer);
+  let payloadByteLengthExpr: string | null = null;
+  let loggedCompactDbHint = false;
+
+  const resolvePayloadByteLengthExpr = Effect.gen(function* () {
+    if (payloadByteLengthExpr !== null) {
+      return payloadByteLengthExpr;
+    }
+    const supportsOctetLength = yield* sql`SELECT octet_length('a') AS "len"`.pipe(
+      Effect.as(true),
+      Effect.orElseSucceed(() => false),
+    );
+    payloadByteLengthExpr = supportsOctetLength
+      ? "octet_length(payload_json)"
+      : "LENGTH(CAST(payload_json AS BLOB))";
+    return payloadByteLengthExpr;
+  });
 
   /**
    * Runs one bounded DELETE and returns the affected row count. The delete
@@ -293,11 +353,62 @@ const makeStorageMaintenance = Effect.gen(function* () {
     `;
 
   /**
+   * Batch-deletes `projection_thread_messages` for a deleted thread while
+   * atomically copying any `child-report:<requestId>` message IDs into
+   * `deleted_child_report_receipts` first, so `RemoteChildReactor.answerWritten`
+   * still acknowledges `delivered: true` if a remote child replays after the
+   * deleted parent is pruned.
+   */
+  const deleteDeletedThreadMessages = (threadId: string) =>
+    Effect.gen(function* () {
+      let total = 0;
+      for (;;) {
+        const deleted = yield* sql.withTransaction(
+          Effect.gen(function* () {
+            const batchRows = yield* sql<{ readonly messageId: string }>`
+              SELECT message_id AS "messageId"
+              FROM projection_thread_messages
+              WHERE thread_id = ${threadId}
+              LIMIT ${DELETE_BATCH_SIZE}
+            `;
+            if (batchRows.length === 0) {
+              return 0;
+            }
+            const batchIds = batchRows.map((row) => row.messageId);
+            const reportIds = batchIds.filter((id) =>
+              id.startsWith(CHILD_REPORT_MESSAGE_ID_PREFIX),
+            );
+            for (const messageId of reportIds) {
+              yield* sql`
+                INSERT OR IGNORE INTO deleted_child_report_receipts (message_id)
+                VALUES (${messageId})
+              `;
+            }
+            yield* sql`
+              DELETE FROM projection_thread_messages
+              WHERE ${sql.in("message_id", batchIds)}
+            `;
+            const changesRows = yield* sql<{ readonly changes: number }>`
+              SELECT changes() AS changes
+            `;
+            return changesRows[0]?.changes ?? 0;
+          }),
+        );
+        total += deleted;
+        yield* Effect.yieldNow;
+        if (deleted < DELETE_BATCH_SIZE) {
+          return total;
+        }
+      }
+    });
+
+  /**
    * Removes a deleted thread's events below its `thread.deleted` event, plus
-   * its checkpoint diff blobs and projected activity/media rows, in bounded
+   * its checkpoint diff blobs and per-thread projection rows, in bounded
    * batches so deleting a large thread never stalls the event loop. The
-   * deletion event itself is kept as a tombstone so consumers replaying the
-   * tail of the log still observe the removal.
+   * deletion event itself and the `projection_threads` soft-delete row stay as
+   * tombstones. A single read-only indexed `EXISTS` probe skips empty write
+   * transactions for already-cleaned deleted threads.
    */
   const pruneDeletedThreadEvents = (minAppliedSequence: number) =>
     Effect.gen(function* () {
@@ -305,69 +416,256 @@ const makeStorageMaintenance = Effect.gen(function* () {
       let deletedEvents = 0;
       let deletedDiffBlobs = 0;
       let deletedProjectedActivities = 0;
+      let deletedProjectedMessages = 0;
+      let deletedProjectedThreadRows = 0;
       let deletedProjectedMedia = 0;
+      let threadsProbedSinceYield = 0;
 
       for (const thread of deletedThreads) {
-        deletedEvents += yield* deleteAllBatches(
-          DELETE_BATCH_SIZE,
-          (limit) => sql`
-            DELETE FROM orchestration_events
-            WHERE sequence IN (
-              SELECT sequence
-              FROM orchestration_events
+        const probeRows = yield* sql<{
+          readonly hasEvents: number;
+          readonly hasDiffBlobs: number;
+          readonly hasMedia: number;
+          readonly hasActivities: number;
+          readonly hasMessages: number;
+          readonly hasPlans: number;
+          readonly hasTurns: number;
+          readonly hasSessions: number;
+          readonly hasApprovals: number;
+          readonly hasPages: number;
+          readonly hasCmdRequests: number;
+          readonly hasCmdRuns: number;
+          readonly hasSubagents: number;
+          readonly hasWorkflowRuns: number;
+          readonly hasCursor: number;
+        }>`
+          SELECT
+            EXISTS(
+              SELECT 1 FROM orchestration_events
               WHERE aggregate_kind = 'thread'
                 AND stream_id = ${thread.threadId}
                 AND sequence < ${thread.deletedSequence}
-              LIMIT ${limit}
-            )
-          `,
-        );
-        deletedDiffBlobs += yield* deleteAllBatches(
-          DIFF_BLOB_DELETE_BATCH_SIZE,
-          (limit) => sql`
-            DELETE FROM checkpoint_diff_blobs
-            WHERE rowid IN (
-              SELECT rowid
-              FROM checkpoint_diff_blobs
-              WHERE thread_id = ${thread.threadId}
-              LIMIT ${limit}
-            )
-          `,
-        );
-        deletedProjectedMedia += yield* deleteAllBatches(
-          DELETE_BATCH_SIZE,
-          (limit) => sql`
-            DELETE FROM projection_thread_media
-            WHERE media_id IN (
-              SELECT media_id
-              FROM projection_thread_media
-              WHERE thread_id = ${thread.threadId}
-              LIMIT ${limit}
-            )
-          `,
-        );
-        deletedProjectedActivities += yield* deleteAllBatches(
-          DELETE_BATCH_SIZE,
-          (limit) => sql`
-            DELETE FROM projection_thread_activities
-            WHERE activity_id IN (
-              SELECT activity_id
-              FROM projection_thread_activities
-              WHERE thread_id = ${thread.threadId}
-              LIMIT ${limit}
-            )
-          `,
-        );
-        yield* sql`
-          DELETE FROM storage_maintenance_thread_cursors
-          WHERE thread_id = ${thread.threadId}
+              LIMIT 1
+            ) AS "hasEvents",
+            EXISTS(SELECT 1 FROM checkpoint_diff_blobs WHERE thread_id = ${thread.threadId} LIMIT 1) AS "hasDiffBlobs",
+            EXISTS(SELECT 1 FROM projection_thread_media WHERE thread_id = ${thread.threadId} LIMIT 1) AS "hasMedia",
+            EXISTS(SELECT 1 FROM projection_thread_activities WHERE thread_id = ${thread.threadId} LIMIT 1) AS "hasActivities",
+            EXISTS(SELECT 1 FROM projection_thread_messages WHERE thread_id = ${thread.threadId} LIMIT 1) AS "hasMessages",
+            EXISTS(SELECT 1 FROM projection_thread_proposed_plans WHERE thread_id = ${thread.threadId} LIMIT 1) AS "hasPlans",
+            EXISTS(SELECT 1 FROM projection_turns WHERE thread_id = ${thread.threadId} LIMIT 1) AS "hasTurns",
+            EXISTS(SELECT 1 FROM projection_thread_sessions WHERE thread_id = ${thread.threadId} LIMIT 1) AS "hasSessions",
+            EXISTS(SELECT 1 FROM projection_pending_approvals WHERE thread_id = ${thread.threadId} LIMIT 1) AS "hasApprovals",
+            EXISTS(SELECT 1 FROM projection_thread_pages WHERE thread_id = ${thread.threadId} LIMIT 1) AS "hasPages",
+            EXISTS(SELECT 1 FROM projection_thread_command_requests WHERE thread_id = ${thread.threadId} LIMIT 1) AS "hasCmdRequests",
+            EXISTS(SELECT 1 FROM projection_thread_command_runs WHERE thread_id = ${thread.threadId} LIMIT 1) AS "hasCmdRuns",
+            EXISTS(SELECT 1 FROM projection_thread_subagents WHERE thread_id = ${thread.threadId} LIMIT 1) AS "hasSubagents",
+            EXISTS(SELECT 1 FROM projection_thread_workflow_runs WHERE thread_id = ${thread.threadId} LIMIT 1) AS "hasWorkflowRuns",
+            EXISTS(SELECT 1 FROM storage_maintenance_thread_cursors WHERE thread_id = ${thread.threadId} LIMIT 1) AS "hasCursor"
         `;
+        const probe = probeRows[0];
+        threadsProbedSinceYield += 1;
+        if (threadsProbedSinceYield >= DELETE_BATCH_SIZE) {
+          threadsProbedSinceYield = 0;
+          yield* Effect.yieldNow;
+        }
+        if (!probe) {
+          continue;
+        }
+
+        if (probe.hasEvents) {
+          deletedEvents += yield* deleteAllBatches(
+            DELETE_BATCH_SIZE,
+            (limit) => sql`
+              DELETE FROM orchestration_events
+              WHERE sequence IN (
+                SELECT sequence
+                FROM orchestration_events
+                WHERE aggregate_kind = 'thread'
+                  AND stream_id = ${thread.threadId}
+                  AND sequence < ${thread.deletedSequence}
+                LIMIT ${limit}
+              )
+            `,
+          );
+        }
+        if (probe.hasDiffBlobs) {
+          deletedDiffBlobs += yield* deleteAllBatches(
+            DIFF_BLOB_DELETE_BATCH_SIZE,
+            (limit) => sql`
+              DELETE FROM checkpoint_diff_blobs
+              WHERE rowid IN (
+                SELECT rowid
+                FROM checkpoint_diff_blobs
+                WHERE thread_id = ${thread.threadId}
+                LIMIT ${limit}
+              )
+            `,
+          );
+        }
+        if (probe.hasMedia) {
+          deletedProjectedMedia += yield* deleteAllBatches(
+            DELETE_BATCH_SIZE,
+            (limit) => sql`
+              DELETE FROM projection_thread_media
+              WHERE media_id IN (
+                SELECT media_id
+                FROM projection_thread_media
+                WHERE thread_id = ${thread.threadId}
+                LIMIT ${limit}
+              )
+            `,
+          );
+        }
+        if (probe.hasActivities) {
+          deletedProjectedActivities += yield* deleteAllBatches(
+            DELETE_BATCH_SIZE,
+            (limit) => sql`
+              DELETE FROM projection_thread_activities
+              WHERE activity_id IN (
+                SELECT activity_id
+                FROM projection_thread_activities
+                WHERE thread_id = ${thread.threadId}
+                LIMIT ${limit}
+              )
+            `,
+          );
+        }
+        if (probe.hasMessages) {
+          deletedProjectedMessages += yield* deleteDeletedThreadMessages(thread.threadId);
+        }
+        if (probe.hasPlans) {
+          deletedProjectedThreadRows += yield* deleteAllBatches(
+            DELETE_BATCH_SIZE,
+            (limit) => sql`
+              DELETE FROM projection_thread_proposed_plans
+              WHERE plan_id IN (
+                SELECT plan_id
+                FROM projection_thread_proposed_plans
+                WHERE thread_id = ${thread.threadId}
+                LIMIT ${limit}
+              )
+            `,
+          );
+        }
+        if (probe.hasTurns) {
+          deletedProjectedThreadRows += yield* deleteAllBatches(
+            DELETE_BATCH_SIZE,
+            (limit) => sql`
+              DELETE FROM projection_turns
+              WHERE row_id IN (
+                SELECT row_id
+                FROM projection_turns
+                WHERE thread_id = ${thread.threadId}
+                LIMIT ${limit}
+              )
+            `,
+          );
+        }
+        if (probe.hasSessions) {
+          deletedProjectedThreadRows += yield* deleteBatch(sql`
+            DELETE FROM projection_thread_sessions
+            WHERE thread_id = ${thread.threadId}
+          `);
+          yield* Effect.yieldNow;
+        }
+        if (probe.hasApprovals) {
+          deletedProjectedThreadRows += yield* deleteAllBatches(
+            DELETE_BATCH_SIZE,
+            (limit) => sql`
+              DELETE FROM projection_pending_approvals
+              WHERE request_id IN (
+                SELECT request_id
+                FROM projection_pending_approvals
+                WHERE thread_id = ${thread.threadId}
+                LIMIT ${limit}
+              )
+            `,
+          );
+        }
+        if (probe.hasPages) {
+          deletedProjectedThreadRows += yield* deleteAllBatches(
+            DELETE_BATCH_SIZE,
+            (limit) => sql`
+              DELETE FROM projection_thread_pages
+              WHERE rowid IN (
+                SELECT rowid
+                FROM projection_thread_pages
+                WHERE thread_id = ${thread.threadId}
+                LIMIT ${limit}
+              )
+            `,
+          );
+        }
+        if (probe.hasCmdRequests) {
+          deletedProjectedThreadRows += yield* deleteAllBatches(
+            DELETE_BATCH_SIZE,
+            (limit) => sql`
+              DELETE FROM projection_thread_command_requests
+              WHERE rowid IN (
+                SELECT rowid
+                FROM projection_thread_command_requests
+                WHERE thread_id = ${thread.threadId}
+                LIMIT ${limit}
+              )
+            `,
+          );
+        }
+        if (probe.hasCmdRuns) {
+          deletedProjectedThreadRows += yield* deleteAllBatches(
+            DELETE_BATCH_SIZE,
+            (limit) => sql`
+              DELETE FROM projection_thread_command_runs
+              WHERE rowid IN (
+                SELECT rowid
+                FROM projection_thread_command_runs
+                WHERE thread_id = ${thread.threadId}
+                LIMIT ${limit}
+              )
+            `,
+          );
+        }
+        if (probe.hasSubagents) {
+          deletedProjectedThreadRows += yield* deleteAllBatches(
+            DELETE_BATCH_SIZE,
+            (limit) => sql`
+              DELETE FROM projection_thread_subagents
+              WHERE rowid IN (
+                SELECT rowid
+                FROM projection_thread_subagents
+                WHERE thread_id = ${thread.threadId}
+                LIMIT ${limit}
+              )
+            `,
+          );
+        }
+        if (probe.hasWorkflowRuns) {
+          deletedProjectedThreadRows += yield* deleteAllBatches(
+            DELETE_BATCH_SIZE,
+            (limit) => sql`
+              DELETE FROM projection_thread_workflow_runs
+              WHERE rowid IN (
+                SELECT rowid
+                FROM projection_thread_workflow_runs
+                WHERE thread_id = ${thread.threadId}
+                LIMIT ${limit}
+              )
+            `,
+          );
+        }
+        if (probe.hasCursor) {
+          yield* sql`
+            DELETE FROM storage_maintenance_thread_cursors
+            WHERE thread_id = ${thread.threadId}
+          `;
+        }
       }
 
       return {
         deletedEvents,
         deletedDiffBlobs,
         deletedProjectedActivities,
+        deletedProjectedMessages,
+        deletedProjectedThreadRows,
         deletedProjectedMedia,
       };
     });
@@ -468,7 +766,10 @@ const makeStorageMaintenance = Effect.gen(function* () {
    *   `(participant, turn, sideTurn)`, leaving malformed rows untouched.
    * - Superseded `account.rate-limits.updated` rows (keeping newest 1 per thread).
    */
-  const pruneSupersededProjectedActivities = (minAppliedSequence: number) =>
+  const pruneSupersededProjectedActivities = (
+    minAppliedSequence: number,
+    historicalThreadLimit: number,
+  ) =>
     Effect.gen(function* () {
       const threads = yield* sql<{
         readonly threadId: string;
@@ -507,7 +808,7 @@ const makeStorageMaintenance = Effect.gen(function* () {
           thread.activeTurnId === null &&
           parseRunningSideTurnIds(thread.sideTurnJson).size === 0 &&
           (thread.lastCheckedAt === null || Date.parse(thread.lastCheckedAt) < idleAt);
-        if (historical && historicalThreadsChecked >= DELETE_BATCH_SIZE) continue;
+        if (historical && historicalThreadsChecked >= historicalThreadLimit) continue;
         const hasCursor = !historical && thread.cursorSequence !== null;
         const cursor = hasCursor ? thread.cursorSequence! : 0;
 
@@ -1085,6 +1386,366 @@ const makeStorageMaintenance = Effect.gen(function* () {
       return { deletedProjectedActivities, deletedProjectedMedia, historicalThreadsChecked };
     });
 
+  /**
+   * Re-compacts oversized stored `tool.started`, `tool.updated`, and
+   * `tool.completed` payloads on settled threads using the same rules as live
+   * ingestion (`compactStoredToolActivityPayload`).
+   *
+   * Only visits threads that already have a `storage_maintenance_thread_cursors`
+   * row and updates ONLY `compacted_through_event_sequence`, so the existing
+   * superseded-row pruning cursor, legacy NULL scan, and 14-day `updated_at`
+   * historical revisit checks are never skipped. Metadata pages never read
+   * `payload_json`, and payload fetches/updates are bounded by both row count
+   * and total byte budget so multi-MB screenshots cannot stall the event loop.
+   */
+  const compactOversizedProjectedActivities = (
+    minAppliedSequence: number,
+    compactionThreadLimit: number,
+  ) =>
+    Effect.gen(function* () {
+      const byteLenExpr = yield* resolvePayloadByteLengthExpr;
+      const threads = yield* sql<{
+        readonly threadId: string;
+        readonly activeTurnId: string | null;
+        readonly sideTurnJson: string | null;
+        readonly compactedCursor: number | null;
+      }>`
+        SELECT
+          t.thread_id AS "threadId",
+          s.active_turn_id AS "activeTurnId",
+          t.side_turn AS "sideTurnJson",
+          c.compacted_through_event_sequence AS "compactedCursor"
+        FROM projection_threads AS t
+        INNER JOIN storage_maintenance_thread_cursors AS c ON c.thread_id = t.thread_id
+        LEFT JOIN projection_thread_sessions AS s ON s.thread_id = t.thread_id
+        WHERE t.deleted_at IS NULL
+      `;
+
+      let compactedProjectedActivities = 0;
+      let compactedActivityBytes = 0;
+      let threadsCheckedSinceYield = 0;
+      let threadsCompacted = 0;
+
+      for (const thread of threads) {
+        if (threadsCompacted >= compactionThreadLimit) {
+          break;
+        }
+        if (thread.activeTurnId !== null || parseRunningSideTurnIds(thread.sideTurnJson).size > 0) {
+          continue;
+        }
+
+        const maxSeqRows = yield* sql<{ readonly maxSeq: number | null }>`
+          SELECT MAX(event_sequence) AS "maxSeq"
+          FROM projection_thread_activities
+          WHERE thread_id = ${thread.threadId}
+            AND event_sequence <= ${minAppliedSequence}
+        `;
+        threadsCheckedSinceYield += 1;
+        if (threadsCheckedSinceYield >= DELETE_BATCH_SIZE) {
+          threadsCheckedSinceYield = 0;
+          yield* Effect.yieldNow;
+        }
+        const maxSeq = maxSeqRows[0]?.maxSeq ?? null;
+        if (
+          thread.compactedCursor !== null &&
+          (maxSeq === null || maxSeq <= thread.compactedCursor)
+        ) {
+          continue;
+        }
+
+        const runningTurnRows = yield* sql<{ readonly found: number }>`
+          SELECT 1 AS "found"
+          FROM projection_turns
+          WHERE thread_id = ${thread.threadId}
+            AND state = 'running'
+            AND turn_id IS NOT NULL
+          LIMIT 1
+        `;
+        if (runningTurnRows.length > 0) {
+          continue;
+        }
+
+        if (thread.compactedCursor === null && maxSeq === null) {
+          const anyRows = yield* sql<{ readonly found: number }>`
+            SELECT 1 AS "found"
+            FROM projection_thread_activities
+            WHERE thread_id = ${thread.threadId}
+            LIMIT 1
+          `;
+          if (anyRows.length === 0) {
+            yield* sql`
+              UPDATE storage_maintenance_thread_cursors
+              SET compacted_through_event_sequence = 0
+              WHERE thread_id = ${thread.threadId}
+            `;
+            continue;
+          }
+        }
+
+        threadsCompacted += 1;
+        const candidates: Array<{ readonly activityId: string; readonly payloadBytes: number }> =
+          [];
+        const recordCandidate = (row: {
+          readonly activityId: string;
+          readonly kind: string;
+          readonly payloadBytes: number;
+        }) => {
+          if (
+            (row.kind === "tool.started" ||
+              row.kind === "tool.updated" ||
+              row.kind === "tool.completed") &&
+            !row.activityId.startsWith(CHECKPOINT_FILES_ACTIVITY_ID_PREFIX) &&
+            row.payloadBytes > COMPACT_ACTIVITY_PAYLOAD_MIN_BYTES
+          ) {
+            candidates.push({ activityId: row.activityId, payloadBytes: row.payloadBytes });
+          }
+        };
+
+        type ScanRow = {
+          readonly activityId: string;
+          readonly eventSequence: number | null;
+          readonly kind: string;
+          readonly payloadBytes: number;
+        };
+
+        if (thread.compactedCursor === null) {
+          let nullOffset = 0;
+          for (;;) {
+            const nullRows = yield* sql.unsafe<ScanRow>(
+              `SELECT
+                 activity_id AS "activityId",
+                 event_sequence AS "eventSequence",
+                 kind,
+                 ${byteLenExpr} AS "payloadBytes"
+               FROM projection_thread_activities
+               WHERE thread_id = ?
+                 AND event_sequence IS NULL
+               ORDER BY sequence ASC, created_at ASC, activity_id ASC
+               LIMIT ? OFFSET ?`,
+              [thread.threadId, ACTIVITY_SCAN_PAGE_SIZE, nullOffset],
+            );
+            for (const row of nullRows) {
+              recordCandidate(row);
+            }
+            yield* Effect.yieldNow;
+            if (nullRows.length < ACTIVITY_SCAN_PAGE_SIZE) {
+              break;
+            }
+            nullOffset += nullRows.length;
+          }
+        }
+
+        const startCursor = thread.compactedCursor ?? 0;
+        let maxScannedSequence = startCursor;
+        if (maxSeq !== null && maxSeq > startCursor) {
+          type SequencedScanRow = ScanRow & {
+            readonly sequence: number | null;
+            readonly createdAt: string;
+          };
+          let cursor: {
+            readonly eventSequence: number;
+            readonly sequence: number | null;
+            readonly createdAt: string;
+            readonly activityId: string;
+          } | null = null;
+          for (;;) {
+            const pageRows: ReadonlyArray<SequencedScanRow> =
+              cursor === null
+                ? yield* sql.unsafe<SequencedScanRow>(
+                    `SELECT
+                       activity_id AS "activityId",
+                       event_sequence AS "eventSequence",
+                       sequence,
+                       created_at AS "createdAt",
+                       kind,
+                       ${byteLenExpr} AS "payloadBytes"
+                     FROM projection_thread_activities
+                     WHERE thread_id = ?
+                       AND event_sequence > ?
+                       AND event_sequence <= ?
+                     ORDER BY event_sequence ASC, sequence ASC, created_at ASC, activity_id ASC
+                     LIMIT ?`,
+                    [thread.threadId, startCursor, minAppliedSequence, ACTIVITY_SCAN_PAGE_SIZE],
+                  )
+                : cursor.sequence === null
+                  ? yield* sql.unsafe<SequencedScanRow>(
+                      `SELECT
+                         activity_id AS "activityId",
+                         event_sequence AS "eventSequence",
+                         sequence,
+                         created_at AS "createdAt",
+                         kind,
+                         ${byteLenExpr} AS "payloadBytes"
+                       FROM projection_thread_activities
+                       WHERE thread_id = ?
+                         AND event_sequence <= ?
+                         AND (
+                           event_sequence > ?
+                           OR (
+                             event_sequence = ?
+                             AND (
+                               (
+                                 sequence IS NULL
+                                 AND (
+                                   created_at > ?
+                                   OR (created_at = ? AND activity_id > ?)
+                                 )
+                               )
+                               OR sequence IS NOT NULL
+                             )
+                           )
+                         )
+                       ORDER BY event_sequence ASC, sequence ASC, created_at ASC, activity_id ASC
+                       LIMIT ?`,
+                      [
+                        thread.threadId,
+                        minAppliedSequence,
+                        cursor.eventSequence,
+                        cursor.eventSequence,
+                        cursor.createdAt,
+                        cursor.createdAt,
+                        cursor.activityId,
+                        ACTIVITY_SCAN_PAGE_SIZE,
+                      ],
+                    )
+                  : yield* sql.unsafe<SequencedScanRow>(
+                      `SELECT
+                         activity_id AS "activityId",
+                         event_sequence AS "eventSequence",
+                         sequence,
+                         created_at AS "createdAt",
+                         kind,
+                         ${byteLenExpr} AS "payloadBytes"
+                       FROM projection_thread_activities
+                       WHERE thread_id = ?
+                         AND event_sequence <= ?
+                         AND (
+                           event_sequence > ?
+                           OR (
+                             event_sequence = ?
+                             AND (
+                               sequence > ?
+                               OR (
+                                 sequence = ?
+                                 AND (
+                                   created_at > ?
+                                   OR (created_at = ? AND activity_id > ?)
+                                 )
+                               )
+                             )
+                           )
+                         )
+                       ORDER BY event_sequence ASC, sequence ASC, created_at ASC, activity_id ASC
+                       LIMIT ?`,
+                      [
+                        thread.threadId,
+                        minAppliedSequence,
+                        cursor.eventSequence,
+                        cursor.eventSequence,
+                        cursor.sequence,
+                        cursor.sequence,
+                        cursor.createdAt,
+                        cursor.createdAt,
+                        cursor.activityId,
+                        ACTIVITY_SCAN_PAGE_SIZE,
+                      ],
+                    );
+            if (pageRows.length === 0) {
+              break;
+            }
+            for (const row of pageRows) {
+              if (row.eventSequence !== null && row.eventSequence > maxScannedSequence) {
+                maxScannedSequence = row.eventSequence;
+              }
+              recordCandidate(row);
+            }
+            yield* Effect.yieldNow;
+            const tail = pageRows[pageRows.length - 1];
+            if (
+              pageRows.length < ACTIVITY_SCAN_PAGE_SIZE ||
+              tail === undefined ||
+              tail.eventSequence === null
+            ) {
+              break;
+            }
+            cursor = {
+              eventSequence: tail.eventSequence,
+              sequence: tail.sequence,
+              createdAt: tail.createdAt,
+              activityId: tail.activityId,
+            };
+          }
+        }
+
+        if (candidates.length > 0) {
+          const batches = partitionPayloadCompactionBatches(candidates);
+          for (const batch of batches) {
+            const batchIds = batch.map((entry) => entry.activityId);
+            const payloadRows = yield* sql<{
+              readonly activityId: string;
+              readonly payloadJson: string;
+            }>`
+              SELECT
+                activity_id AS "activityId",
+                payload_json AS "payloadJson"
+              FROM projection_thread_activities
+              WHERE ${sql.in("activity_id", batchIds)}
+            `;
+            const updates: Array<{
+              readonly activityId: string;
+              readonly nextPayloadJson: string;
+              readonly savedBytes: number;
+            }> = [];
+            for (const row of payloadRows) {
+              const compacted = compactStoredToolActivityPayload(row.payloadJson, {
+                activityId: row.activityId,
+              });
+              if (compacted !== null) {
+                const savedBytes =
+                  Buffer.byteLength(row.payloadJson, "utf8") - Buffer.byteLength(compacted, "utf8");
+                if (savedBytes > 0) {
+                  updates.push({
+                    activityId: row.activityId,
+                    nextPayloadJson: compacted,
+                    savedBytes,
+                  });
+                }
+              }
+            }
+            if (updates.length > 0) {
+              yield* sql.withTransaction(
+                Effect.forEach(
+                  updates,
+                  (entry) => sql`
+                    UPDATE projection_thread_activities
+                    SET payload_json = ${entry.nextPayloadJson}
+                    WHERE activity_id = ${entry.activityId}
+                  `,
+                  { discard: true },
+                ),
+              );
+              compactedProjectedActivities += updates.length;
+              for (const entry of updates) {
+                compactedActivityBytes += entry.savedBytes;
+              }
+            }
+            yield* Effect.yieldNow;
+          }
+        }
+
+        const nextCompactedCursor = Math.max(startCursor, maxScannedSequence);
+        if (thread.compactedCursor === null || nextCompactedCursor > thread.compactedCursor) {
+          yield* sql`
+            UPDATE storage_maintenance_thread_cursors
+            SET compacted_through_event_sequence = ${nextCompactedCursor}
+            WHERE thread_id = ${thread.threadId}
+          `;
+        }
+      }
+
+      return { compactedProjectedActivities, compactedActivityBytes };
+    });
+
   const readPageStats = Effect.gen(function* () {
     const freeRows = yield* sql<{ readonly pages: number }>`
       SELECT freelist_count AS "pages" FROM pragma_freelist_count
@@ -1103,116 +1764,199 @@ const makeStorageMaintenance = Effect.gen(function* () {
     Effect.orElseSucceed(() => ({ freePages: 0, totalPages: 0, pageSize: 0 })),
   );
 
+  const readAutoVacuumMode = sql<{ readonly mode: number }>`
+    SELECT auto_vacuum AS "mode" FROM pragma_auto_vacuum
+  `.pipe(
+    Effect.map((rows) => rows[0]?.mode ?? null),
+    Effect.orElseSucceed(() => null),
+  );
+
   /**
    * Returns freed pages to the OS in bounded yielded steps when the database
    * uses `auto_vacuum = INCREMENTAL` (mode 2). Mode-0 databases skip this
    * silently so live maintenance never stalls on a full VACUUM.
+   *
+   * When a `SqliteWalCheckpointer` is present, suspends `mmap_size` across the
+   * incremental vacuum and trailing PASSIVE checkpoint so Windows `winTruncate`
+   * can physically shrink the database file without hitting
+   * `ERROR_USER_MAPPED_FILE`.
    */
-  const reclaimFreePages = Effect.gen(function* () {
-    const modeRows = yield* sql<{ readonly mode: number }>`
-      SELECT auto_vacuum AS "mode" FROM pragma_auto_vacuum
-    `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<{ readonly mode: number }>));
-    if (modeRows[0]?.mode !== 2) {
-      return 0;
-    }
-
-    let reclaimed = 0;
-    for (let batch = 0; batch < INCREMENTAL_VACUUM_MAX_BATCHES; batch += 1) {
-      const before = (yield* readPageStats).freePages;
-      if (before <= 0) {
-        break;
+  const reclaimFreePages = (autoVacuumMode: number | null) =>
+    Effect.gen(function* () {
+      if (autoVacuumMode !== 2) {
+        return { reclaimedPages: 0, checkpointed: false };
       }
-      yield* sql.unsafe(`PRAGMA incremental_vacuum(${INCREMENTAL_VACUUM_PAGES_PER_BATCH});`);
-      const after = (yield* readPageStats).freePages;
-      const delta = Math.max(0, before - after);
-      reclaimed += delta;
-      yield* Effect.yieldNow;
-      if (delta === 0) {
-        break;
+      const initialFreePages = (yield* readPageStats).freePages;
+      if (initialFreePages <= 0) {
+        return { reclaimedPages: 0, checkpointed: false };
       }
-    }
-    return reclaimed;
-  });
 
-  const runOnce: StorageMaintenanceShape["runOnce"] = Effect.gen(function* () {
-    const startedAtMillis = yield* Clock.currentTimeMillis;
+      const runVacuumBatches = Effect.gen(function* () {
+        let reclaimed = 0;
+        for (let batch = 0; batch < INCREMENTAL_VACUUM_MAX_BATCHES; batch += 1) {
+          const before = (yield* readPageStats).freePages;
+          if (before <= 0) {
+            break;
+          }
+          yield* sql.unsafe(`PRAGMA incremental_vacuum(${INCREMENTAL_VACUUM_PAGES_PER_BATCH});`);
+          const after = (yield* readPageStats).freePages;
+          const delta = Math.max(0, before - after);
+          reclaimed += delta;
+          yield* Effect.yieldNow;
+          if (delta === 0) {
+            break;
+          }
+        }
+        return reclaimed;
+      });
 
-    const deletedReceipts = yield* pruneExpiredReceipts;
+      if (Option.isSome(walCheckpointer)) {
+        let checkpointed = false;
+        const reclaimedPages = yield* walCheckpointer.value.withMmapSuspended(runVacuumBatches, {
+          onCheckpoint: (result) => {
+            checkpointed = result !== null && !isIncompleteWalCheckpoint(result);
+          },
+        });
+        return { reclaimedPages, checkpointed };
+      }
+      const reclaimedPages = yield* runVacuumBatches;
+      return { reclaimedPages, checkpointed: false };
+    });
 
-    // Event pruning is gated on the slowest projector: everything at or
-    // below this sequence is fully materialized everywhere.
-    const minAppliedSequence = yield* projectionStateRepository.minLastAppliedSequence();
-    let deletedThreadEvents = 0;
-    let deletedActivityEvents = 0;
-    let deletedDiffBlobs = 0;
-    let deletedProjectedActivities = 0;
-    let deletedProjectedMedia = 0;
-    let historicalThreadsChecked = 0;
-    if (minAppliedSequence !== null) {
-      const deletedThreadResult = yield* pruneDeletedThreadEvents(minAppliedSequence);
-      deletedThreadEvents = deletedThreadResult.deletedEvents;
-      deletedDiffBlobs = deletedThreadResult.deletedDiffBlobs;
-      deletedProjectedActivities += deletedThreadResult.deletedProjectedActivities;
-      deletedProjectedMedia += deletedThreadResult.deletedProjectedMedia;
-      deletedActivityEvents = yield* pruneActivityEventsBeyondCap(minAppliedSequence);
-      const projectedPruneResult = yield* pruneSupersededProjectedActivities(minAppliedSequence);
-      historicalThreadsChecked = projectedPruneResult.historicalThreadsChecked;
-      deletedProjectedActivities += projectedPruneResult.deletedProjectedActivities;
-      deletedProjectedMedia += projectedPruneResult.deletedProjectedMedia;
-    }
+  const run: StorageMaintenanceShape["run"] = (options?: StorageMaintenanceRunOptions) =>
+    Effect.gen(function* () {
+      const startedAtMillis = yield* Clock.currentTimeMillis;
+      const historicalThreadLimit = options?.historicalThreadLimit ?? DELETE_BATCH_SIZE;
+      const compactionThreadLimit = options?.compactionThreadLimit ?? DELETE_BATCH_SIZE;
+      const skipIncrementalVacuum = options?.skipIncrementalVacuum === true;
 
-    const reclaimedPages = yield* reclaimFreePages;
+      const deletedReceipts = yield* pruneExpiredReceipts;
 
-    const anythingDeleted =
-      deletedReceipts +
-        deletedThreadEvents +
-        deletedActivityEvents +
-        deletedDiffBlobs +
-        deletedProjectedActivities +
-        deletedProjectedMedia +
-        reclaimedPages >
-      0;
+      // Event pruning is gated on the slowest projector: everything at or
+      // below this sequence is fully materialized everywhere.
+      const minAppliedSequence = yield* projectionStateRepository.minLastAppliedSequence();
+      let deletedThreadEvents = 0;
+      let deletedActivityEvents = 0;
+      let deletedDiffBlobs = 0;
+      let deletedProjectedActivities = 0;
+      let deletedProjectedMessages = 0;
+      let deletedProjectedThreadRows = 0;
+      let deletedProjectedMedia = 0;
+      let compactedProjectedActivities = 0;
+      let compactedActivityBytes = 0;
+      let historicalThreadsChecked = 0;
+      if (minAppliedSequence !== null) {
+        const deletedThreadResult = yield* pruneDeletedThreadEvents(minAppliedSequence);
+        deletedThreadEvents = deletedThreadResult.deletedEvents;
+        deletedDiffBlobs = deletedThreadResult.deletedDiffBlobs;
+        deletedProjectedActivities += deletedThreadResult.deletedProjectedActivities;
+        deletedProjectedMessages = deletedThreadResult.deletedProjectedMessages;
+        deletedProjectedThreadRows = deletedThreadResult.deletedProjectedThreadRows;
+        deletedProjectedMedia += deletedThreadResult.deletedProjectedMedia;
+        deletedActivityEvents = yield* pruneActivityEventsBeyondCap(minAppliedSequence);
+        const projectedPruneResult = yield* pruneSupersededProjectedActivities(
+          minAppliedSequence,
+          historicalThreadLimit,
+        );
+        historicalThreadsChecked = projectedPruneResult.historicalThreadsChecked;
+        deletedProjectedActivities += projectedPruneResult.deletedProjectedActivities;
+        deletedProjectedMedia += projectedPruneResult.deletedProjectedMedia;
+        const compactionResult = yield* compactOversizedProjectedActivities(
+          minAppliedSequence,
+          compactionThreadLimit,
+        );
+        compactedProjectedActivities = compactionResult.compactedProjectedActivities;
+        compactedActivityBytes = compactionResult.compactedActivityBytes;
+      }
 
-    // Non-blocking PASSIVE checkpoint drains WAL frames generated by pruning
-    // without waiting on concurrent readers (unlike TRUNCATE).
-    if (anythingDeleted) {
-      yield* sql.unsafe("PRAGMA wal_checkpoint(PASSIVE);").pipe(Effect.ignore);
-    }
+      const autoVacuumMode = yield* readAutoVacuumMode;
+      const vacuumResult = skipIncrementalVacuum
+        ? { reclaimedPages: 0, checkpointed: false }
+        : yield* reclaimFreePages(autoVacuumMode);
+      const reclaimedPages = vacuumResult.reclaimedPages;
 
-    const pageStats = yield* readPageStats;
-    const report: StorageMaintenanceReport = {
-      deletedReceipts,
-      deletedThreadEvents,
-      deletedActivityEvents,
-      deletedDiffBlobs,
-      deletedProjectedActivities,
-      deletedProjectedMedia,
-      reclaimedPages,
-      freePages: pageStats.freePages,
-      totalPages: pageStats.totalPages,
-      databaseBytes: pageStats.totalPages * pageStats.pageSize,
-      reusableBytes: pageStats.freePages * pageStats.pageSize,
-      historicalThreadsChecked,
-      durationMillis: (yield* Clock.currentTimeMillis) - startedAtMillis,
-    };
+      const anythingChanged =
+        deletedReceipts +
+          deletedThreadEvents +
+          deletedActivityEvents +
+          deletedDiffBlobs +
+          deletedProjectedActivities +
+          deletedProjectedMessages +
+          deletedProjectedThreadRows +
+          deletedProjectedMedia +
+          compactedProjectedActivities +
+          reclaimedPages >
+        0;
 
-    if (anythingDeleted) {
-      yield* Effect.logInfo("storage maintenance pruned rows").pipe(
-        Effect.annotateLogs({ ...report }),
-      );
-    } else {
-      yield* Effect.logDebug("storage maintenance found nothing to prune").pipe(
-        Effect.annotateLogs({ ...report }),
-      );
-    }
-    return report;
-  }).pipe(
-    Effect.catchTag("SqlError", (sqlError) =>
-      Effect.fail(toPersistenceSqlError("StorageMaintenance.runOnce:query")(sqlError)),
-    ),
-  );
+      // Non-blocking PASSIVE checkpoint drains WAL frames generated by pruning
+      // without waiting on concurrent readers (off-thread when the worker is active).
+      if (anythingChanged && !vacuumResult.checkpointed) {
+        if (Option.isSome(walCheckpointer)) {
+          yield* walCheckpointer.value.checkpointNow.pipe(Effect.ignore);
+        } else {
+          yield* sql.unsafe("PRAGMA wal_checkpoint(PASSIVE);").pipe(Effect.ignore);
+        }
+      }
 
-  return { runOnce } satisfies StorageMaintenanceShape;
+      const pageStats = yield* readPageStats;
+      const databaseBytes = pageStats.totalPages * pageStats.pageSize;
+      const reusableBytes = pageStats.freePages * pageStats.pageSize;
+      const report: StorageMaintenanceReport = {
+        deletedReceipts,
+        deletedThreadEvents,
+        deletedActivityEvents,
+        deletedDiffBlobs,
+        deletedProjectedActivities,
+        deletedProjectedMessages,
+        deletedProjectedThreadRows,
+        deletedProjectedMedia,
+        compactedProjectedActivities,
+        compactedActivityBytes,
+        reclaimedPages,
+        freePages: pageStats.freePages,
+        totalPages: pageStats.totalPages,
+        databaseBytes,
+        reusableBytes,
+        historicalThreadsChecked,
+        durationMillis: (yield* Clock.currentTimeMillis) - startedAtMillis,
+      };
+
+      if (
+        !loggedCompactDbHint &&
+        autoVacuumMode === 0 &&
+        reusableBytes >= COMPACT_DB_HINT_MIN_FREELIST_BYTES
+      ) {
+        loggedCompactDbHint = true;
+        yield* Effect.logInfo(
+          "SQLite database has stranded freelist pages on auto_vacuum=NONE; quit Threadlines and run `threadlines compact-db` to reclaim disk space and enable incremental auto-vacuum",
+        ).pipe(
+          Effect.annotateLogs({
+            databaseBytes,
+            reusableBytes,
+            freePages: pageStats.freePages,
+          }),
+        );
+      }
+
+      if (anythingChanged) {
+        yield* Effect.logInfo("storage maintenance pruned rows").pipe(
+          Effect.annotateLogs({ ...report }),
+        );
+      } else {
+        yield* Effect.logDebug("storage maintenance found nothing to prune").pipe(
+          Effect.annotateLogs({ ...report }),
+        );
+      }
+      return report;
+    }).pipe(
+      Effect.catchTag("SqlError", (sqlError) =>
+        Effect.fail(toPersistenceSqlError("StorageMaintenance.runOnce:query")(sqlError)),
+      ),
+    );
+
+  const runOnce: StorageMaintenanceShape["runOnce"] = run();
+
+  return { runOnce, run } satisfies StorageMaintenanceShape;
 });
 
 export const StorageMaintenanceLive = Layer.effect(StorageMaintenance, makeStorageMaintenance).pipe(

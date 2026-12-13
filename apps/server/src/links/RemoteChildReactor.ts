@@ -699,12 +699,19 @@ const make = Effect.gen(function* () {
   };
 
   /** Whether a request's answer was written into its parent (not dropped by Stop, a wrap, ...). */
-  const answerWritten = (requestId: ChildRequestId) =>
-    sql<{ readonly found: number }>`
-      SELECT 1 AS "found" FROM projection_thread_messages
-      WHERE message_id = ${childReportMessageId(requestId)}
-      LIMIT 1
+  const answerWritten = (requestId: ChildRequestId) => {
+    const messageId = childReportMessageId(requestId);
+    return sql<{ readonly found: number }>`
+      SELECT 1 AS "found"
+      WHERE EXISTS (
+        SELECT 1 FROM projection_thread_messages
+        WHERE message_id = ${messageId}
+      ) OR EXISTS (
+        SELECT 1 FROM deleted_child_report_receipts
+        WHERE message_id = ${messageId}
+      )
     `.pipe(Effect.map((rows) => rows.length > 0));
+  };
 
   /**
    * Acks a recorded report, saying whether its answer reached the parent; one

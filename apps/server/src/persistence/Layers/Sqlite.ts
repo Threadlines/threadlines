@@ -1,19 +1,23 @@
 // @effect-diagnostics nodeBuiltinImport:off
 import os from "node:os";
 
-import * as Clock from "effect/Clock";
-import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
-import * as Queue from "effect/Queue";
-import type * as Scope from "effect/Scope";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { assertOwnMigrationHistory } from "../MigrationHistory.ts";
 import { DEFAULT_SQLITE_CACHE_SIZE_KIB, runMigrations } from "../Migrations.ts";
 import { readDatabaseFileAhead, type DatabaseReadAheadResult } from "../readDatabaseFileAhead.ts";
+import {
+  DEFAULT_JOURNAL_SIZE_LIMIT_BYTES,
+  DEFAULT_WAL_AUTOCHECKPOINT_PAGES,
+  SqliteWalCheckpointer,
+  makeWalCheckpointer,
+  type SqliteWalCheckpointerShape,
+  type WalCheckpointerHandle,
+} from "../walCheckpointer.ts";
 import { ServerConfig } from "../../config.ts";
 
 /**
@@ -31,13 +35,6 @@ export const DEFAULT_SQLITE_ANALYSIS_LIMIT = 400;
 export const DEFAULT_SQLITE_MMAP_BYTES = 256 * 1024 * 1024;
 const MIN_SQLITE_MMAP_BYTES = 16 * 1024 * 1024;
 const SQLITE_PAGE_ALIGN_BYTES = 4096;
-
-/** Idle window after writes stop before running a non-blocking passive WAL checkpoint. */
-const IDLE_WAL_CHECKPOINT_QUIET_MS = 10_000;
-/** Minimum interval between idle passive WAL checkpoints. */
-const IDLE_WAL_CHECKPOINT_COOLDOWN_MS = 30_000;
-/** Skip idle passive checkpoints while the WAL file is smaller than 1 MiB (~256 pages). */
-const IDLE_WAL_CHECKPOINT_MIN_WAL_BYTES = 1024 * 1024;
 
 export function resolveDefaultSqliteMmapBytes(input: {
   readonly filename: string;
@@ -71,84 +68,6 @@ export function resolveDefaultSqliteMmapBytes(input: {
   return aligned >= MIN_SQLITE_MMAP_BYTES ? aligned : 0;
 }
 
-interface IdleWalCheckpointHandle {
-  readonly notifyWrite: () => void;
-  readonly start: (sql: SqlClient.SqlClient) => Effect.Effect<void, never, Scope.Scope>;
-}
-
-const makeIdleWalCheckpointer = (input: {
-  readonly fs: FileSystem.FileSystem;
-  readonly dbPath: string;
-  readonly defaultMmapBytes: number;
-  readonly quietMs?: number;
-  readonly cooldownMs?: number;
-  readonly minWalBytes?: number;
-}) =>
-  Effect.gen(function* () {
-    const quietMs = input.quietMs ?? IDLE_WAL_CHECKPOINT_QUIET_MS;
-    const cooldownMs = input.cooldownMs ?? IDLE_WAL_CHECKPOINT_COOLDOWN_MS;
-    const minWalBytes = input.minWalBytes ?? IDLE_WAL_CHECKPOINT_MIN_WAL_BYTES;
-    const walPath = `${input.dbPath}-wal`;
-    const writeSignal = yield* Queue.sliding<number>(1);
-    let active = false;
-    let writeGeneration = 0;
-
-    const notifyWrite = () => {
-      if (!active) return;
-      writeGeneration += 1;
-      Queue.offerUnsafe(writeSignal, writeGeneration);
-    };
-
-    const start = (sql: SqlClient.SqlClient) =>
-      Effect.gen(function* () {
-        active = true;
-        yield* Effect.addFinalizer(() =>
-          Effect.sync(() => {
-            active = false;
-          }),
-        );
-        let lastCheckpointAtMs = Number.NEGATIVE_INFINITY;
-        const loop = Effect.gen(function* () {
-          // Park with zero timers until an actual write occurs.
-          yield* Queue.take(writeSignal);
-          for (;;) {
-            const observedGeneration = writeGeneration;
-            const nowMs = yield* Clock.currentTimeMillis;
-            const cooldownRemainingMs = Math.max(0, lastCheckpointAtMs + cooldownMs - nowMs);
-            yield* Effect.sleep(Duration.millis(Math.max(quietMs, cooldownRemainingMs)));
-            // Drain any buffered notifications and re-wait if newer writes landed.
-            yield* Queue.clear(writeSignal);
-            if (writeGeneration !== observedGeneration) {
-              continue;
-            }
-            const walStat = yield* input.fs.stat(walPath).pipe(Effect.option);
-            if (walStat._tag === "None" || Number(walStat.value.size) < minWalBytes) {
-              break;
-            }
-            if (writeGeneration !== observedGeneration) {
-              continue;
-            }
-            // Non-blocking PASSIVE checkpoint: drains WAL pages during idle gaps
-            // without waiting on concurrent readers, preventing mid-burst
-            // 2,000-page autocheckpoint FlushFileBuffers stalls.
-            yield* sql.unsafe("PRAGMA wal_checkpoint(PASSIVE);").pipe(Effect.ignore);
-            // Refresh Windows mmap view so pages folded into the main DB file
-            // during growth are memory-mapped without waiting for a restart.
-            if (input.defaultMmapBytes > 0) {
-              yield* sql
-                .unsafe(`PRAGMA mmap_size = ${input.defaultMmapBytes};`)
-                .pipe(Effect.ignore);
-            }
-            lastCheckpointAtMs = yield* Clock.currentTimeMillis;
-            break;
-          }
-        });
-        yield* Effect.forkScoped(Effect.forever(loop));
-      });
-
-    return { notifyWrite, start } satisfies IdleWalCheckpointHandle;
-  });
-
 type RuntimeSqliteLayerConfig = {
   readonly filename: string;
   readonly readonly?: boolean;
@@ -174,13 +93,57 @@ const makeRuntimeSqliteLayer = Effect.fn("makeRuntimeSqliteLayer")(function* (
   return clientModule.layer(config);
 }, Layer.unwrap);
 
+const makeDirectWalCheckpointer = (
+  sql: SqlClient.SqlClient,
+  defaultMmapBytes: number,
+): SqliteWalCheckpointerShape => {
+  const checkpointNow = sql
+    .unsafe<{
+      readonly busy?: number;
+      readonly log?: number;
+      readonly checkpointed?: number;
+    }>("PRAGMA wal_checkpoint(PASSIVE);")
+    .pipe(
+      Effect.map((rows) => {
+        const row = rows[0];
+        return {
+          busy: typeof row?.busy === "number" ? row.busy : 0,
+          log: typeof row?.log === "number" ? row.log : -1,
+          checkpointed: typeof row?.checkpointed === "number" ? row.checkpointed : -1,
+        };
+      }),
+      Effect.orElseSucceed(() => null),
+    );
+
+  return {
+    checkpointNow,
+    withMmapSuspended: (body) =>
+      Effect.gen(function* () {
+        if (defaultMmapBytes > 0) {
+          yield* sql.unsafe("PRAGMA mmap_size = 0;").pipe(Effect.ignore);
+        }
+        const value = yield* body;
+        yield* checkpointNow;
+        return value;
+      }).pipe(
+        Effect.ensuring(
+          defaultMmapBytes > 0
+            ? sql.unsafe(`PRAGMA mmap_size = ${defaultMmapBytes};`).pipe(Effect.ignore)
+            : Effect.void,
+        ),
+      ),
+    isWorkerActive: Effect.succeed(false),
+  };
+};
+
 /** Pragmas, then migrations. `readAhead` warms the file for the heavy ones (`runMigrations`). */
 const setup = (options: {
   readonly filename: string;
   readonly readAhead?: Effect.Effect<DatabaseReadAheadResult>;
-  readonly idleCheckpointer?: IdleWalCheckpointHandle;
+  readonly walCheckpointer?: WalCheckpointerHandle;
 }) =>
-  Layer.effectDiscard(
+  Layer.effect(
+    SqliteWalCheckpointer,
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       const defaultMmapBytes = resolveDefaultSqliteMmapBytes({ filename: options.filename });
@@ -220,21 +183,20 @@ const setup = (options: {
       // while many commits land (a long read, a storage prune) grows it to
       // hundreds of megabytes and it stays that size. With a limit, SQLite
       // trims it back once a checkpoint lets the WAL start over.
-      yield* sql`PRAGMA journal_size_limit = 33554432;`;
-      // Double SQLite's default 1,000-page (~4 MiB) autocheckpoint threshold to
-      // ~8 MiB so streaming bursts hit fewer synchronous NTFS FlushFileBuffers
-      // checkpoints on the Node event loop while staying well under the 32 MiB
-      // journal_size_limit.
-      yield* sql`PRAGMA wal_autocheckpoint = 2000;`;
+      yield* sql.unsafe(`PRAGMA journal_size_limit = ${DEFAULT_JOURNAL_SIZE_LIMIT_BYTES};`);
+      // Keep a 2,000-page (~8 MiB) synchronous fallback until the off-thread
+      // WAL checkpoint worker confirms it is ready (or if the worker is
+      // disabled/unavailable).
+      yield* sql.unsafe(`PRAGMA wal_autocheckpoint = ${DEFAULT_WAL_AUTOCHECKPOINT_PAGES};`);
       yield* runMigrations({ readAhead: options.readAhead });
       // Set steady-state mmap_size AFTER migrations so Windows `winMapfile`
       // maps the post-migration file size instead of a 0-byte initial file.
       if (defaultMmapBytes > 0) {
         yield* sql.unsafe(`PRAGMA mmap_size = ${defaultMmapBytes};`);
       }
-      if (options.idleCheckpointer) {
-        yield* options.idleCheckpointer.start(sql);
-      }
+      // Register shutdown optimize/unmap BEFORE starting the WAL checkpointer
+      // so LIFO finalization closes and joins the worker thread first, then
+      // optimizes and unmaps main, then closes the main connection last.
       yield* Effect.addFinalizer(() =>
         Effect.gen(function* () {
           yield* sql
@@ -248,11 +210,20 @@ const setup = (options: {
           }
         }),
       );
+      if (options.walCheckpointer) {
+        return yield* options.walCheckpointer.start(sql);
+      }
+      return makeDirectWalCheckpointer(sql, defaultMmapBytes);
     }),
   );
 
+export interface SqlitePersistenceLiveOptions {
+  readonly backgroundWalCheckpoint?: boolean;
+}
+
 export const makeSqlitePersistenceLive = Effect.fn("makeSqlitePersistenceLive")(function* (
   dbPath: string,
+  options?: SqlitePersistenceLiveOptions,
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -266,21 +237,24 @@ export const makeSqlitePersistenceLive = Effect.fn("makeSqlitePersistenceLive")(
   }
 
   const defaultMmapBytes = resolveDefaultSqliteMmapBytes({ filename: dbPath });
-  const idleCheckpointer = yield* makeIdleWalCheckpointer({
-    fs,
-    dbPath,
-    defaultMmapBytes,
-  });
+  const walCheckpointer =
+    options?.backgroundWalCheckpoint === false
+      ? undefined
+      : yield* makeWalCheckpointer({
+          fs,
+          dbPath,
+          defaultMmapBytes,
+        });
 
   return Layer.provideMerge(
     setup({
       filename: dbPath,
       readAhead: readDatabaseFileAhead(fs, dbPath),
-      idleCheckpointer,
+      ...(walCheckpointer ? { walCheckpointer } : {}),
     }),
     makeRuntimeSqliteLayer({
       filename: dbPath,
-      onWrite: idleCheckpointer.notifyWrite,
+      ...(walCheckpointer ? { onWrite: walCheckpointer.notifyWrite } : {}),
       spanAttributes: {
         "db.name": path.basename(dbPath),
         "service.name": "threadlines-server",

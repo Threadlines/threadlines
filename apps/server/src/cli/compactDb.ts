@@ -194,7 +194,9 @@ export const compactDatabase = (input: CompactDatabaseInput) =>
     }
 
     const sqliteLayer = StorageMaintenanceLive.pipe(
-      Layer.provideMerge(makeSqlitePersistenceLive(input.dbPath)),
+      Layer.provideMerge(
+        makeSqlitePersistenceLive(input.dbPath, { backgroundWalCheckpoint: false }),
+      ),
     );
 
     const { autoVacuumBefore, autoVacuumAfter, maintenanceReport } = yield* Effect.gen(
@@ -207,7 +209,14 @@ export const compactDatabase = (input: CompactDatabaseInput) =>
       `;
         const beforeMode = beforeModeRows[0]?.mode ?? 0;
 
-        const report = input.skipPrune === true ? null : yield* storageMaintenance.runOnce;
+        const report =
+          input.skipPrune === true
+            ? null
+            : yield* storageMaintenance.run({
+                historicalThreadLimit: Number.POSITIVE_INFINITY,
+                compactionThreadLimit: Number.POSITIVE_INFINITY,
+                skipIncrementalVacuum: true,
+              });
 
         // Convert mode-0 databases to incremental auto-vacuum (mode 2) and
         // rewrite the database cleanly so freed pages return to the OS.
@@ -270,7 +279,12 @@ export const compactDbCommand = Command.make("compact-db", {
           `  auto_vacuum: ${result.autoVacuumBefore} -> ${result.autoVacuumAfter}`,
           ...(result.maintenanceReport
             ? [
-                `  Pruned: ${result.maintenanceReport.deletedProjectedActivities} activities, ${result.maintenanceReport.deletedProjectedMedia} media, ${result.maintenanceReport.deletedActivityEvents + result.maintenanceReport.deletedThreadEvents} events, ${result.maintenanceReport.deletedReceipts} receipts`,
+                `  Pruned: ${result.maintenanceReport.deletedProjectedMessages} messages, ${result.maintenanceReport.deletedProjectedActivities} activities, ${result.maintenanceReport.deletedProjectedThreadRows} thread rows, ${result.maintenanceReport.deletedProjectedMedia} media, ${result.maintenanceReport.deletedActivityEvents + result.maintenanceReport.deletedThreadEvents} events, ${result.maintenanceReport.deletedReceipts} receipts`,
+                ...(result.maintenanceReport.compactedProjectedActivities > 0
+                  ? [
+                      `  Compacted: ${result.maintenanceReport.compactedProjectedActivities} activity payloads (reclaimed ${formatMiB(result.maintenanceReport.compactedActivityBytes)})`,
+                    ]
+                  : []),
               ]
             : []),
         ].join("\n"),
