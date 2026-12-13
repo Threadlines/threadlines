@@ -25,6 +25,7 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 
 import { ServerConfig } from "../config.ts";
@@ -42,6 +43,8 @@ import { OrchestrationCommandReceiptRepositoryLive } from "../persistence/Layers
 import { OrchestrationEventStoreLive } from "../persistence/Layers/OrchestrationEventStore.ts";
 import { ProjectionThreadRepositoryLive } from "../persistence/Layers/ProjectionThreads.ts";
 import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
+import { StorageMaintenanceLive } from "../persistence/Layers/StorageMaintenance.ts";
+import { StorageMaintenance } from "../persistence/Services/StorageMaintenance.ts";
 import { PersistenceSqlError } from "../persistence/Errors.ts";
 import {
   ProjectionThreadRepository,
@@ -138,6 +141,7 @@ const makeComputer = Effect.gen(function* () {
   const engine = Context.get(context, OrchestrationEngineService);
   const snapshots = Context.get(context, ProjectionSnapshotQuery);
   const threadRows = Context.get(context, ProjectionThreadRepository);
+  const sql = Context.get(context, SqlClient.SqlClient);
 
   yield* engine.dispatch({
     type: "project.create",
@@ -312,7 +316,7 @@ const makeComputer = Effect.gen(function* () {
     .pipe(Effect.map((row) => Option.getOrThrow(row)));
   const callsTo = (method: string) => calls.filter((call) => call.method === method);
 
-  return { engine, snapshots, threadRows, askForThread, recordRemote, boot, stored, callsTo };
+  return { engine, snapshots, threadRows, sql, askForThread, recordRemote, boot, stored, callsTo };
 });
 
 const report = (patch: Partial<Extract<PeerWatchEvent, { type: "report" }>>): PeerWatchEvent => ({
@@ -873,6 +877,69 @@ it.layer(NodeServices.layer)("RemoteChildReactor", (it) => {
             ?.ceiling,
           { runtimeMode: "auto-accept-edits", interactionMode: "default" },
         );
+      }),
+  );
+
+  it.effect(
+    "still acks delivered: true on report replay after the parent thread was deleted and its messages were pruned",
+    () =>
+      Effect.gen(function* () {
+        const computer = yield* makeComputer;
+        yield* computer.askForThread;
+        yield* computer.recordRemote("running", { status: "accepted", threadId: REMOTE_CHILD });
+        // First delivery writes the report into the parent and settles the request.
+        yield* computer.boot({
+          watch: [report({}), { type: "synced" }],
+        });
+        yield* eventually(
+          Effect.map(computer.stored, (parent) => (parent.childRequests?.open ?? []).length === 0),
+          "the report settles in the parent",
+        );
+        yield* eventually(
+          Effect.sync(() => computer.callsTo("peer.report.ack").length >= 1),
+          "the initial report ack is sent",
+        );
+        const ackCountBeforeDelete = computer.callsTo("peer.report.ack").length;
+
+        // Delete the parent and run StorageMaintenance so projection_thread_messages is emptied.
+        yield* computer.engine.dispatch({
+          type: "thread.delete",
+          commandId: CommandId.make("delete-parent-after-report"),
+          threadId: PARENT,
+        });
+        yield* eventually(
+          Effect.map(computer.stored, (parent) => parent.deletedAt !== null),
+          "parent deletion is projected",
+        );
+        const maintenanceReport = yield* Effect.gen(function* () {
+          const service = yield* StorageMaintenance;
+          return yield* service.runOnce;
+        }).pipe(
+          Effect.provide(
+            StorageMaintenanceLive.pipe(
+              Layer.provide(Layer.succeed(SqlClient.SqlClient, computer.sql)),
+            ),
+          ),
+        );
+        assert.isAbove(maintenanceReport.deletedProjectedMessages, 0);
+
+        const remainingMessages = yield* computer.sql<{ readonly count: number }>`
+          SELECT COUNT(*) AS "count" FROM projection_thread_messages WHERE thread_id = ${PARENT}
+        `;
+        assert.equal(remainingMessages[0]?.count, 0);
+
+        // After restart, replaying an unacked report still acks delivered: true via the durable receipt.
+        yield* computer.boot({
+          watch: [report({}), { type: "synced" }],
+        });
+        yield* eventually(
+          Effect.sync(() => computer.callsTo("peer.report.ack").length > ackCountBeforeDelete),
+          "replayed report is acked",
+        );
+        assert.deepEqual(computer.callsTo("peer.report.ack").at(-1)?.payload, {
+          reportId: `${REQUEST}:report`,
+          delivered: true,
+        });
       }),
   );
 });

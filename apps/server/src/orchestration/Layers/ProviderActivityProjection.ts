@@ -9,14 +9,16 @@ import {
   type ThreadTokenUsageSnapshot,
 } from "@threadlines/contracts";
 import { parseWorkflowScriptMeta } from "@threadlines/shared/workflowScript";
-import {
-  MAX_THREAD_ACTIVITY_PAYLOAD_AGENT_RESULT_TEXT_LENGTH,
-  MAX_THREAD_ACTIVITY_PAYLOAD_ARRAY_ITEMS,
-  MAX_THREAD_ACTIVITY_PAYLOAD_DEPTH,
-  MAX_THREAD_ACTIVITY_PAYLOAD_OBJECT_KEYS,
-  MAX_THREAD_ACTIVITY_PAYLOAD_TEXT_LENGTH,
-} from "@threadlines/shared/threadLimits";
 import { approvalRequestKindFromRequestType } from "@threadlines/shared/pendingRequests";
+
+import {
+  compactActivityPayloadData,
+  compactStoredToolActivityPayload,
+  compactToolActivityData,
+  truncateBlock,
+} from "../../persistence/activityPayloadCompaction.ts";
+
+export { compactStoredToolActivityPayload };
 
 type ContentDeltaEvent = Extract<ProviderRuntimeEvent, { type: "content.delta" }>;
 type ContentStreamKind = ContentDeltaEvent["payload"]["streamKind"];
@@ -112,153 +114,6 @@ function workflowApprovalPreview(args: unknown): Record<string, unknown> | undef
 
 function truncateDetail(value: string, limit = 180): string {
   return value.length > limit ? `${value.slice(0, limit - 3)}...` : value;
-}
-
-function truncateBlock(value: string, limit = 1_200): string {
-  if (value.length <= limit) {
-    return value;
-  }
-  // A low surrogate at the cut would leave half a character.
-  return `...${value.slice(value.length - limit + 3).replace(/^[\uDC00-\uDFFF]/u, "")}`;
-}
-
-/** Keeps the start of a long command line: the program and its target are there. */
-function truncateCommandLine(value: string, limit: number): string {
-  if (value.length <= limit) {
-    return value;
-  }
-  return `${value.slice(0, limit - 3).replace(/[\uD800-\uDBFF]$/u, "")}...`;
-}
-
-/** Keys that hold a command line, in the spellings agents use. */
-const COMMAND_LINE_PAYLOAD_KEYS = new Set([
-  "command",
-  "commandLine",
-  "CommandLine",
-  "command_line",
-  "cmd",
-]);
-
-const OUTPUT_LIKE_PAYLOAD_KEYS = new Set([
-  "aggregatedOutput",
-  "content",
-  "diff",
-  "output",
-  "patch",
-  "stderr",
-  "stdout",
-]);
-
-interface PayloadTextCompactionLimits {
-  /** Cap for any string value. */
-  readonly text: number;
-  /** Tighter cap for output-like keys (stdout, diff, content, ...). */
-  readonly outputText: number;
-}
-
-const DEFAULT_PAYLOAD_TEXT_LIMITS: PayloadTextCompactionLimits = {
-  text: MAX_THREAD_ACTIVITY_PAYLOAD_TEXT_LENGTH,
-  outputText: 1_200,
-};
-
-/** A collab agent's final message is the product of the call and often lands
- *  under an output-like key, so both caps get the agent-result length. */
-const COLLAB_AGENT_PAYLOAD_TEXT_LIMITS: PayloadTextCompactionLimits = {
-  text: MAX_THREAD_ACTIVITY_PAYLOAD_AGENT_RESULT_TEXT_LENGTH,
-  outputText: MAX_THREAD_ACTIVITY_PAYLOAD_AGENT_RESULT_TEXT_LENGTH,
-};
-
-function shouldCompactPayloadString(
-  key: string | undefined,
-  value: string,
-  limits: PayloadTextCompactionLimits,
-): boolean {
-  return (
-    value.length > limits.text ||
-    (key !== undefined && OUTPUT_LIKE_PAYLOAD_KEYS.has(key) && value.length > limits.outputText)
-  );
-}
-
-function isImageGenerationPayloadRecord(value: Record<string, unknown>): boolean {
-  const type = typeof value.type === "string" ? value.type.trim().toLowerCase() : "";
-  if (type === "imagegeneration" || type === "image_generation") {
-    return true;
-  }
-
-  const tool = typeof value.tool === "string" ? value.tool.trim().toLowerCase() : "";
-  const namespace = typeof value.namespace === "string" ? value.namespace.trim().toLowerCase() : "";
-  return (
-    typeof value.result === "string" && (tool.includes("image") || namespace.includes("image"))
-  );
-}
-
-/** A Claude `tool_result` image block's `source`: `{type: "base64", media_type:
- *  "image/...", data}`. The data only works whole -- a trimmed copy draws as a
- *  broken image -- so it keeps its full length. */
-function isBase64ImageSourceRecord(value: Record<string, unknown>): boolean {
-  return (
-    value.type === "base64" &&
-    typeof value.media_type === "string" &&
-    value.media_type.toLowerCase().startsWith("image/") &&
-    typeof value.data === "string"
-  );
-}
-
-function compactActivityPayloadData(
-  value: unknown,
-  key?: string | undefined,
-  depth = 0,
-  limits: PayloadTextCompactionLimits = DEFAULT_PAYLOAD_TEXT_LIMITS,
-): unknown {
-  if (typeof value === "string") {
-    if (!shouldCompactPayloadString(key, value, limits)) return value;
-    if (key !== undefined && COMMAND_LINE_PAYLOAD_KEYS.has(key)) {
-      return truncateCommandLine(value, limits.text);
-    }
-    const maxLength =
-      key !== undefined && OUTPUT_LIKE_PAYLOAD_KEYS.has(key) ? limits.outputText : limits.text;
-    return truncateBlock(value, maxLength);
-  }
-
-  if (value === null || typeof value !== "object") {
-    return value;
-  }
-
-  if (depth >= MAX_THREAD_ACTIVITY_PAYLOAD_DEPTH) {
-    return "[truncated]";
-  }
-
-  if (Array.isArray(value)) {
-    const compacted = value
-      .slice(0, MAX_THREAD_ACTIVITY_PAYLOAD_ARRAY_ITEMS)
-      .map((entry) => compactActivityPayloadData(entry, key, depth + 1, limits));
-    if (value.length > MAX_THREAD_ACTIVITY_PAYLOAD_ARRAY_ITEMS) {
-      compacted.push({
-        truncated: true,
-        remainingItems: value.length - MAX_THREAD_ACTIVITY_PAYLOAD_ARRAY_ITEMS,
-      });
-    }
-    return compacted;
-  }
-
-  const entries = Object.entries(value as Record<string, unknown>);
-  const compacted: Record<string, unknown> = {};
-  const record = value as Record<string, unknown>;
-  const preserveImageResult = isImageGenerationPayloadRecord(record);
-  const preserveImageData = isBase64ImageSourceRecord(record);
-  for (const [entryKey, entryValue] of entries.slice(0, MAX_THREAD_ACTIVITY_PAYLOAD_OBJECT_KEYS)) {
-    const preserved =
-      typeof entryValue === "string" &&
-      ((preserveImageResult && entryKey === "result") ||
-        (preserveImageData && entryKey === "data"));
-    compacted[entryKey] = preserved
-      ? entryValue
-      : compactActivityPayloadData(entryValue, entryKey, depth + 1, limits);
-  }
-  if (entries.length > MAX_THREAD_ACTIVITY_PAYLOAD_OBJECT_KEYS) {
-    compacted.__truncatedKeys = entries.length - MAX_THREAD_ACTIVITY_PAYLOAD_OBJECT_KEYS;
-  }
-  return compacted;
 }
 
 function isFallbackModelRerouteReason(reason: string): boolean {
@@ -1199,7 +1054,7 @@ export function projectRuntimeEventToActivities(
             ...(event.payload.title ? { title: event.payload.title } : {}),
             ...(event.payload.detail ? { detail: truncateDetail(event.payload.detail) } : {}),
             ...(event.payload.data !== undefined
-              ? { data: compactActivityPayloadData(event.payload.data) }
+              ? { data: compactToolActivityData(event.payload.data, event.payload.itemType) }
               : {}),
           },
         }),
@@ -1236,14 +1091,7 @@ export function projectRuntimeEventToActivities(
             ...(event.payload.detail ? { detail: truncateDetail(event.payload.detail) } : {}),
             ...(event.payload.data !== undefined
               ? {
-                  data: compactActivityPayloadData(
-                    event.payload.data,
-                    undefined,
-                    0,
-                    event.payload.itemType === "collab_agent_tool_call"
-                      ? COLLAB_AGENT_PAYLOAD_TEXT_LIMITS
-                      : DEFAULT_PAYLOAD_TEXT_LIMITS,
-                  ),
+                  data: compactToolActivityData(event.payload.data, event.payload.itemType),
                 }
               : {}),
             // The app the call's tool ships; its card loads the rest by the
@@ -1291,7 +1139,7 @@ export function projectRuntimeEventToActivities(
             ...(event.payload.title ? { title: event.payload.title } : {}),
             ...(event.payload.detail ? { detail: truncateDetail(event.payload.detail) } : {}),
             ...(event.payload.data !== undefined
-              ? { data: compactActivityPayloadData(event.payload.data) }
+              ? { data: compactToolActivityData(event.payload.data, event.payload.itemType) }
               : {}),
           },
         }),

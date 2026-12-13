@@ -203,4 +203,71 @@ it.layer(NodeServices.layer)("compact-db", (it) => {
         }
       }),
   );
+
+  it.effect(
+    "prunes and compacts all historical threads beyond the live 25-thread batch cap in one offline run",
+    () =>
+      Effect.gen(function* () {
+        const tmpDir = yield* Effect.promise(() =>
+          NodeFs.mkdtemp(NodePath.join(NodeOs.tmpdir(), "threadlines-compact-all-threads-")),
+        );
+        try {
+          const dbPath = NodePath.join(tmpDir, "state.sqlite");
+          const runtimeStatePath = NodePath.join(tmpDir, "server-runtime.json");
+          const staleIso = DateTime.formatIso(
+            DateTime.makeUnsafe((yield* Clock.currentTimeMillis) - 30 * 24 * 60 * 60 * 1_000),
+          );
+          const threadCount = 30;
+          const bigStdout = "x".repeat(4_000);
+
+          yield* Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            for (let i = 0; i < threadCount; i += 1) {
+              const threadId = `compact-thread-${i}`;
+              yield* sql`
+                INSERT INTO projection_threads (
+                  thread_id, project_id, title, created_at, updated_at, model_selection_json
+                )
+                VALUES (${threadId}, 'proj-c', 'Old', ${staleIso}, ${staleIso}, '{}')
+              `;
+              yield* sql`
+                INSERT INTO projection_thread_activities (
+                  activity_id, thread_id, turn_id, tone, kind, summary, payload_json, sequence, created_at, event_sequence
+                )
+                VALUES (
+                  ${`compact-act-${i}`},
+                  ${threadId},
+                  'turn-1',
+                  'tool',
+                  'tool.completed',
+                  'Run',
+                  ${JSON.stringify({ itemType: "command_execution", data: { item: { stdout: bigStdout } } })},
+                  1,
+                  ${staleIso},
+                  ${100 + i}
+                )
+              `;
+            }
+            yield* sql`
+              INSERT OR REPLACE INTO projection_state (projector, last_applied_sequence, updated_at)
+              VALUES ('test', 1000, ${NOW_ISO})
+            `;
+            yield* sql`PRAGMA wal_checkpoint(TRUNCATE);`;
+          }).pipe(
+            Effect.provide(makeSqlitePersistenceLive(dbPath, { backgroundWalCheckpoint: false })),
+          );
+
+          const result = yield* compactDatabase({
+            dbPath,
+            serverRuntimeStatePath: runtimeStatePath,
+          });
+
+          assert.equal(result.maintenanceReport?.historicalThreadsChecked, threadCount);
+          assert.equal(result.maintenanceReport?.compactedProjectedActivities, threadCount);
+          assert.isAbove(result.maintenanceReport?.compactedActivityBytes ?? 0, 50_000);
+        } finally {
+          yield* Effect.promise(() => NodeFs.rm(tmpDir, { recursive: true, force: true }));
+        }
+      }),
+  );
 });

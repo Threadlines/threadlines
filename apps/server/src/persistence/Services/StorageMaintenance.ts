@@ -38,8 +38,16 @@ export interface StorageMaintenanceReport {
   readonly deletedDiffBlobs: number;
   /** Projected activity rows removed (deleted threads + superseded updates/telemetry). */
   readonly deletedProjectedActivities: number;
+  /** Projected message rows removed for deleted threads (also cleans FTS5 via trigger). */
+  readonly deletedProjectedMessages: number;
+  /** Other per-thread projection rows removed for deleted threads (plans, turns, sessions, etc.). */
+  readonly deletedProjectedThreadRows: number;
   /** Projected media rows removed alongside deleted/superseded activities. */
   readonly deletedProjectedMedia: number;
+  /** Oversized stored `tool.*` activity rows compacted in place. */
+  readonly compactedProjectedActivities: number;
+  /** UTF-8 bytes reclaimed from `projection_thread_activities.payload_json` by compaction. */
+  readonly compactedActivityBytes: number;
   /** SQLite freelist pages returned to the filesystem by incremental_vacuum. */
   readonly reclaimedPages: number;
   /** SQLite freelist page count after the run (space reusable in-place). */
@@ -53,9 +61,22 @@ export interface StorageMaintenanceReport {
   readonly durationMillis: number;
 }
 
+export interface StorageMaintenanceRunOptions {
+  /** Maximum idle threads to revisit for historical superseded-update pruning. */
+  readonly historicalThreadLimit?: number;
+  /** Maximum settled threads to scan for oversized `tool.*` payload compaction. */
+  readonly compactionThreadLimit?: number;
+  /** Skip `PRAGMA incremental_vacuum` (used by offline `compact-db` before full `VACUUM`). */
+  readonly skipIncrementalVacuum?: boolean;
+}
+
 export interface StorageMaintenanceShape {
-  /** Run one full maintenance pass and report what was pruned. */
+  /** Run one full maintenance pass with default live limits and report what was pruned. */
   readonly runOnce: Effect.Effect<StorageMaintenanceReport, ProjectionRepositoryError>;
+  /** Run one maintenance pass with custom limits (e.g. unbounded offline `compact-db`). */
+  readonly run: (
+    options?: StorageMaintenanceRunOptions,
+  ) => Effect.Effect<StorageMaintenanceReport, ProjectionRepositoryError>;
 }
 
 export class StorageMaintenance extends Context.Service<

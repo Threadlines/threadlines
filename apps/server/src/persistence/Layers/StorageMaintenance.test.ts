@@ -11,11 +11,14 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as Statement from "effect/sql/Statement";
 
 import { StorageMaintenance } from "../Services/StorageMaintenance.ts";
 import {
+  COMPACT_ACTIVITY_PAYLOAD_MIN_BYTES,
   DELETE_BATCH_SIZE,
   isSupersededToolUpdatePayload,
+  partitionPayloadCompactionBatches,
   StorageMaintenanceLive,
 } from "./StorageMaintenance.ts";
 import {
@@ -977,6 +980,460 @@ layer("StorageMaintenance", (it) => {
           ["cmd-start", "cmd-done"],
         );
         assert.equal((yield* storageMaintenance.runOnce).historicalThreadsChecked, 0);
+      }),
+  );
+
+  it.effect(
+    "prunes all per-thread projection tables and FTS5 rows for deleted threads while keeping remote-child delivery receipts and skipping write transactions on repeat runs",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const storageMaintenance = yield* StorageMaintenance;
+
+        yield* sql`
+          INSERT INTO projection_threads (
+            thread_id, project_id, title, created_at, updated_at, deleted_at, model_selection_json
+          )
+          VALUES
+            ('thread-del-full', 'proj-del', 'Deleted Full', ${NOW_ISO}, ${NOW_ISO}, ${NOW_ISO}, '{}'),
+            ('thread-keep-full', 'proj-del', 'Alive Full', ${NOW_ISO}, ${NOW_ISO}, NULL, '{}')
+        `;
+        yield* insertEvent(sql, {
+          sequence: 95_001,
+          streamId: "thread-del-full",
+          eventType: "thread.created",
+        });
+        yield* insertEvent(sql, {
+          sequence: 95_002,
+          streamId: "thread-del-full",
+          eventType: "thread.deleted",
+        });
+
+        // Seed all 10 per-thread projection tables for both the deleted thread and the live thread.
+        yield* sql`
+          INSERT INTO projection_thread_messages (
+            message_id, thread_id, turn_id, role, text, is_streaming, created_at, updated_at
+          )
+          VALUES
+            ('msg-del-user', 'thread-del-full', 'turn-1', 'user', 'unique_deleted_fts_token', 0, ${NOW_ISO}, ${NOW_ISO}),
+            ('child-report:req-remote-1', 'thread-del-full', 'turn-1', 'assistant', 'remote answer body', 0, ${NOW_ISO}, ${NOW_ISO}),
+            ('msg-keep-user', 'thread-keep-full', 'turn-1', 'user', 'unique_alive_fts_token', 0, ${NOW_ISO}, ${NOW_ISO})
+        `;
+        yield* sql`
+          INSERT INTO projection_thread_proposed_plans (
+            plan_id, thread_id, turn_id, plan_markdown, created_at, updated_at
+          )
+          VALUES
+            ('plan-del', 'thread-del-full', 'turn-1', '# Plan', ${NOW_ISO}, ${NOW_ISO}),
+            ('plan-keep', 'thread-keep-full', 'turn-1', '# Keep', ${NOW_ISO}, ${NOW_ISO})
+        `;
+        yield* sql`
+          INSERT INTO projection_turns (
+            thread_id, turn_id, state, requested_at, checkpoint_files_json
+          )
+          VALUES
+            ('thread-del-full', 'turn-del', 'completed', ${NOW_ISO}, '[]'),
+            ('thread-keep-full', 'turn-keep', 'completed', ${NOW_ISO}, '[]')
+        `;
+        yield* sql`
+          INSERT INTO projection_thread_sessions (
+            thread_id, status, updated_at
+          )
+          VALUES
+            ('thread-del-full', 'idle', ${NOW_ISO}),
+            ('thread-keep-full', 'idle', ${NOW_ISO})
+        `;
+        yield* sql`
+          INSERT INTO projection_pending_approvals (
+            request_id, thread_id, turn_id, status, created_at
+          )
+          VALUES
+            ('appr-del', 'thread-del-full', 'turn-1', 'resolved', ${NOW_ISO}),
+            ('appr-keep', 'thread-keep-full', 'turn-1', 'resolved', ${NOW_ISO})
+        `;
+        yield* sql`
+          INSERT INTO projection_thread_pages (
+            thread_id, page_id, turn_id, version_id, version, title, kind, height, created_at, updated_at
+          )
+          VALUES
+            ('thread-del-full', 'p1', 'turn-1', 'v1', 1, 'Page', 'html', 200, ${NOW_ISO}, ${NOW_ISO}),
+            ('thread-keep-full', 'p1', 'turn-1', 'v1', 1, 'Page', 'html', 200, ${NOW_ISO}, ${NOW_ISO})
+        `;
+        yield* sql`
+          INSERT INTO projection_thread_command_requests (thread_id, request_id, request_json)
+          VALUES
+            ('thread-del-full', 'cr1', '{}'),
+            ('thread-keep-full', 'cr1', '{}')
+        `;
+        yield* sql`
+          INSERT INTO projection_thread_command_runs (thread_id, run_id, run_json, output)
+          VALUES
+            ('thread-del-full', 'run1', '{}', 'out'),
+            ('thread-keep-full', 'run1', '{}', 'out')
+        `;
+        yield* sql`
+          INSERT INTO projection_thread_subagents (
+            thread_id, subagent_id, status, created_at, updated_at
+          )
+          VALUES
+            ('thread-del-full', 'sub1', 'completed', ${NOW_ISO}, ${NOW_ISO}),
+            ('thread-keep-full', 'sub1', 'completed', ${NOW_ISO}, ${NOW_ISO})
+        `;
+        yield* sql`
+          INSERT INTO projection_thread_workflow_runs (
+            thread_id, task_id, status, started_at, run_json, updated_at
+          )
+          VALUES
+            ('thread-del-full', 'wf1', 'completed', ${NOW_ISO}, '{}', ${NOW_ISO}),
+            ('thread-keep-full', 'wf1', 'completed', ${NOW_ISO}, '{}', ${NOW_ISO})
+        `;
+        yield* setProjectorCheckpoint(sql, 95_010);
+
+        const report1 = yield* storageMaintenance.runOnce;
+        assert.equal(report1.deletedProjectedMessages, 2);
+        assert.equal(report1.deletedProjectedThreadRows, 9);
+
+        // Deleted thread header and tombstone stay intact.
+        const headerRows = yield* sql<{ readonly count: number }>`
+          SELECT COUNT(*) AS "count" FROM projection_threads WHERE thread_id = 'thread-del-full'
+        `;
+        assert.equal(headerRows[0]?.count, 1);
+
+        // FTS5 index no longer matches deleted message text, while live thread stays searchable.
+        const deletedFts = yield* sql<{ readonly count: number }>`
+          SELECT COUNT(*) AS "count" FROM projection_thread_messages_fts
+          WHERE projection_thread_messages_fts MATCH 'unique_deleted_fts_token'
+        `;
+        const aliveFts = yield* sql<{ readonly count: number }>`
+          SELECT COUNT(*) AS "count" FROM projection_thread_messages_fts
+          WHERE projection_thread_messages_fts MATCH 'unique_alive_fts_token'
+        `;
+        assert.equal(deletedFts[0]?.count, 0);
+        assert.equal(aliveFts[0]?.count, 1);
+
+        // Remote-child delivery receipt survived message pruning; normal message did not.
+        const receipts = yield* sql<{ readonly messageId: string }>`
+          SELECT message_id AS "messageId" FROM deleted_child_report_receipts
+        `;
+        assert.deepEqual(
+          receipts.map((row) => row.messageId),
+          ["child-report:req-remote-1"],
+        );
+
+        // Every per-thread projection table is empty for thread-del-full and intact for thread-keep-full.
+        for (const table of [
+          "projection_thread_messages",
+          "projection_thread_proposed_plans",
+          "projection_turns",
+          "projection_thread_sessions",
+          "projection_pending_approvals",
+          "projection_thread_pages",
+          "projection_thread_command_requests",
+          "projection_thread_command_runs",
+          "projection_thread_subagents",
+          "projection_thread_workflow_runs",
+        ]) {
+          const [delCount] = yield* sql.unsafe<{ readonly count: number }>(
+            `SELECT COUNT(*) AS "count" FROM ${table} WHERE thread_id = ?`,
+            ["thread-del-full"],
+          );
+          const [keepCount] = yield* sql.unsafe<{ readonly count: number }>(
+            `SELECT COUNT(*) AS "count" FROM ${table} WHERE thread_id = ?`,
+            ["thread-keep-full"],
+          );
+          assert.equal(delCount?.count, 0, `${table} should be empty for deleted thread`);
+          assert.equal(keepCount?.count, 1, `${table} should remain intact for live thread`);
+        }
+
+        // Second pass must execute zero DELETE statements against already-cleaned deleted threads.
+        const executedDeletes: string[] = [];
+        const report2 = yield* storageMaintenance.runOnce.pipe(
+          Effect.provideService(Statement.CurrentTransformer, (statement) => {
+            const [compiled] = statement.compile();
+            if (
+              /^\s*DELETE\b/i.test(compiled) &&
+              !compiled.includes("orchestration_command_receipts")
+            ) {
+              executedDeletes.push(compiled);
+            }
+            return Effect.succeed(statement);
+          }),
+        );
+        assert.equal(report2.deletedProjectedMessages, 0);
+        assert.equal(report2.deletedProjectedThreadRows, 0);
+        assert.deepEqual(executedDeletes, []);
+
+        // Verify the 15-table EXISTS probe uses an index on every table (no full table SCAN).
+        const probePlan = yield* sql<{ readonly detail: string }>`
+          EXPLAIN QUERY PLAN
+          SELECT
+            EXISTS(SELECT 1 FROM orchestration_events WHERE aggregate_kind = 'thread' AND stream_id = 'thread-del-full' AND sequence < 95002 LIMIT 1),
+            EXISTS(SELECT 1 FROM checkpoint_diff_blobs WHERE thread_id = 'thread-del-full' LIMIT 1),
+            EXISTS(SELECT 1 FROM projection_thread_media WHERE thread_id = 'thread-del-full' LIMIT 1),
+            EXISTS(SELECT 1 FROM projection_thread_activities WHERE thread_id = 'thread-del-full' LIMIT 1),
+            EXISTS(SELECT 1 FROM projection_thread_messages WHERE thread_id = 'thread-del-full' LIMIT 1),
+            EXISTS(SELECT 1 FROM projection_thread_proposed_plans WHERE thread_id = 'thread-del-full' LIMIT 1),
+            EXISTS(SELECT 1 FROM projection_turns WHERE thread_id = 'thread-del-full' LIMIT 1),
+            EXISTS(SELECT 1 FROM projection_thread_sessions WHERE thread_id = 'thread-del-full' LIMIT 1),
+            EXISTS(SELECT 1 FROM projection_pending_approvals WHERE thread_id = 'thread-del-full' LIMIT 1),
+            EXISTS(SELECT 1 FROM projection_thread_pages WHERE thread_id = 'thread-del-full' LIMIT 1),
+            EXISTS(SELECT 1 FROM projection_thread_command_requests WHERE thread_id = 'thread-del-full' LIMIT 1),
+            EXISTS(SELECT 1 FROM projection_thread_command_runs WHERE thread_id = 'thread-del-full' LIMIT 1),
+            EXISTS(SELECT 1 FROM projection_thread_subagents WHERE thread_id = 'thread-del-full' LIMIT 1),
+            EXISTS(SELECT 1 FROM projection_thread_workflow_runs WHERE thread_id = 'thread-del-full' LIMIT 1),
+            EXISTS(SELECT 1 FROM storage_maintenance_thread_cursors WHERE thread_id = 'thread-del-full' LIMIT 1)
+        `;
+        const fullScans = probePlan
+          .map((row) => row.detail)
+          .filter((detail) => /\bSCAN\b(?!\s+CONSTANT ROW\b)/i.test(detail));
+        assert.deepEqual(fullScans, []);
+      }),
+  );
+
+  it.effect(
+    "compacts oversized historical tool.* payloads in byte-bounded batches without disturbing checkpoint lists, images, or historical cursor timestamps",
+    () =>
+      Effect.gen(function* () {
+        // Pure batching guard: 2 MiB screenshots are processed 1 row per batch.
+        const batches = partitionPayloadCompactionBatches([
+          { id: "a", payloadBytes: 2 * 1024 * 1024 },
+          { id: "b", payloadBytes: 2 * 1024 * 1024 },
+          { id: "c", payloadBytes: 100 * 1024 },
+          { id: "d", payloadBytes: 100 * 1024 },
+        ]);
+        assert.deepEqual(
+          batches.map((b) => b.map((entry) => entry.id)),
+          [["a"], ["b"], ["c", "d"]],
+        );
+
+        const sql = yield* SqlClient.SqlClient;
+        const storageMaintenance = yield* StorageMaintenance;
+        const recentIso = new Date((yield* Clock.currentTimeMillis) - 2 * 86_400_000).toISOString();
+
+        yield* sql`
+          INSERT INTO projection_threads (
+            thread_id, project_id, title, created_at, updated_at, model_selection_json
+          )
+          VALUES ('thread-compact-acts', 'proj-cmp', 'Compact Acts', ${recentIso}, ${recentIso}, '{}')
+        `;
+        yield* sql`
+          INSERT INTO projection_turns (
+            thread_id, turn_id, state, requested_at, completed_at, checkpoint_files_json
+          )
+          VALUES ('thread-compact-acts', 'turn-cmp-1', 'completed', ${recentIso}, ${recentIso}, '[]')
+        `;
+
+        const bigStdout = Array.from({ length: 400 }, (_, i) => `output line ${i}`).join("\n");
+        assert.isAbove(bigStdout.length, COMPACT_ACTIVITY_PAYLOAD_MIN_BYTES);
+        // 1,500-char ASCII old_string sits between 1,200 and 2,048 bytes and must still be compacted.
+        const mediumOldString = "a".repeat(1_500);
+        const hundredFiles = Array.from({ length: 100 }, (_, i) => ({
+          path: `src/f-${i}.ts`,
+          additions: 1,
+          deletions: 0,
+        }));
+        const imageData = `iVBORw0KGgo${"A".repeat(4_500)}`;
+
+        yield* sql`
+          INSERT INTO projection_thread_activities (
+            activity_id, thread_id, turn_id, tone, kind, summary, payload_json, sequence, created_at, event_sequence
+          )
+          VALUES
+            (
+              'act-big-stdout',
+              'thread-compact-acts',
+              'turn-cmp-1',
+              'tool',
+              'tool.completed',
+              'Ran command',
+              ${JSON.stringify({ itemType: "command_execution", data: { item: { stdout: bigStdout } } })},
+              1,
+              ${recentIso},
+              101001
+            ),
+            (
+              'act-big-edit',
+              'thread-compact-acts',
+              'turn-cmp-1',
+              'tool',
+              'tool.started',
+              'Edit',
+              ${JSON.stringify({ itemType: "file_change", data: { input: { old_string: mediumOldString } } })},
+              2,
+              ${recentIso},
+              101002
+            ),
+            (
+              'checkpoint-files:thread-compact-acts:turn-cmp-1:1',
+              'thread-compact-acts',
+              'turn-cmp-1',
+              'tool',
+              'tool.completed',
+              'Changed files',
+              ${JSON.stringify({ itemType: "file_change", data: { files: hundredFiles } })},
+              3,
+              ${recentIso},
+              101003
+            ),
+            (
+              'act-screenshot',
+              'thread-compact-acts',
+              'turn-cmp-1',
+              'tool',
+              'tool.completed',
+              'Screenshot',
+              ${JSON.stringify({
+                itemType: "mcp_tool_call",
+                data: {
+                  result: {
+                    content: [
+                      {
+                        type: "image",
+                        source: { type: "base64", media_type: "image/png", data: imageData },
+                      },
+                    ],
+                  },
+                },
+              })},
+              4,
+              ${recentIso},
+              101004
+            )
+        `;
+        yield* setProjectorCheckpoint(sql, 101_010);
+
+        const pass1 = yield* storageMaintenance.runOnce;
+        assert.equal(pass1.compactedProjectedActivities, 2);
+        assert.isAbove(pass1.compactedActivityBytes, 4_000);
+
+        const rows = yield* sql<{ readonly id: string; readonly payloadJson: string }>`
+          SELECT activity_id AS "id", payload_json AS "payloadJson"
+          FROM projection_thread_activities
+          WHERE thread_id = 'thread-compact-acts'
+        `;
+        const byId = new Map(rows.map((r) => [r.id, JSON.parse(r.payloadJson) as any] as const));
+        assert.isAtMost(byId.get("act-big-stdout").data.item.stdout.length, 1_200);
+        assert.isAtMost(byId.get("act-big-edit").data.input.old_string.length, 1_200);
+        assert.equal(
+          byId.get("checkpoint-files:thread-compact-acts:turn-cmp-1:1").data.files.length,
+          100,
+        );
+        assert.equal(byId.get("act-screenshot").data.result.content[0].source.data, imageData);
+
+        // Second pass skips the already-compacted thread.
+        const pass2 = yield* storageMaintenance.runOnce;
+        assert.equal(pass2.compactedProjectedActivities, 0);
+        assert.equal(pass2.compactedActivityBytes, 0);
+
+        // Compaction updates only compacted_through_event_sequence, leaving
+        // pruning cursor fields (updated_at / pruned_through_event_sequence) intact.
+        const agedCursorIso = new Date(
+          (yield* Clock.currentTimeMillis) - 20 * 86_400_000,
+        ).toISOString();
+        yield* sql`
+          UPDATE storage_maintenance_thread_cursors
+          SET updated_at = ${agedCursorIso}
+          WHERE thread_id = 'thread-compact-acts'
+        `;
+        yield* sql`
+          INSERT INTO projection_thread_activities (
+            activity_id, thread_id, turn_id, tone, kind, summary, payload_json, sequence, created_at, event_sequence
+          )
+          VALUES (
+            'act-big-stdout-2',
+            'thread-compact-acts',
+            'turn-cmp-1',
+            'tool',
+            'tool.completed',
+            'Ran command 2',
+            ${JSON.stringify({ itemType: "command_execution", data: { item: { stdout: bigStdout } } })},
+            5,
+            ${recentIso},
+            101015
+          )
+        `;
+        yield* setProjectorCheckpoint(sql, 101_020);
+        yield* sql`
+          UPDATE storage_maintenance_thread_cursors
+          SET pruned_through_event_sequence = 101020
+          WHERE thread_id = 'thread-compact-acts'
+        `;
+        const pass3 = yield* storageMaintenance.runOnce;
+        assert.equal(pass3.compactedProjectedActivities, 1);
+        const [cursorAfterCompact] = yield* sql<{
+          readonly updatedAt: string;
+          readonly compactedThrough: number | null;
+        }>`
+          SELECT
+            updated_at AS "updatedAt",
+            compacted_through_event_sequence AS "compactedThrough"
+          FROM storage_maintenance_thread_cursors
+          WHERE thread_id = 'thread-compact-acts'
+        `;
+        assert.equal(cursorAfterCompact?.updatedAt, agedCursorIso);
+        assert.equal(cursorAfterCompact?.compactedThrough, 101_015);
+      }),
+  );
+
+  it.effect(
+    "supports unbounded offline run() caps while preserving the 25-thread background cap and not inserting cursors for un-pruned threads",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const storageMaintenance = yield* StorageMaintenance;
+        const staleIso = new Date((yield* Clock.currentTimeMillis) - 20 * 86_400_000).toISOString();
+        const threadCount = DELETE_BATCH_SIZE + 5;
+        const bigOutput = "z".repeat(4_000);
+
+        for (let i = 0; i < threadCount; i += 1) {
+          const threadId = `thread-bulk-${i}`;
+          yield* sql`
+            INSERT INTO projection_threads (
+              thread_id, project_id, title, created_at, updated_at, model_selection_json
+            )
+            VALUES (${threadId}, 'proj-bulk', 'Bulk', ${staleIso}, ${staleIso}, '{}')
+          `;
+          yield* sql`
+            INSERT INTO projection_thread_activities (
+              activity_id, thread_id, turn_id, tone, kind, summary, payload_json, sequence, created_at, event_sequence
+            )
+            VALUES (
+              ${`act-bulk-${i}`},
+              ${threadId},
+              'turn-1',
+              'tool',
+              'tool.completed',
+              'Run',
+              ${JSON.stringify({ itemType: "command_execution", data: { item: { stdout: bigOutput } } })},
+              1,
+              ${staleIso},
+              ${200_000 + i}
+            )
+          `;
+        }
+        yield* setProjectorCheckpoint(sql, 200_500);
+
+        // Background runOnce honors the 25-thread historical cap and compaction must NOT
+        // create cursor rows for the remaining 5 threads (which would skip their historical pass).
+        const backgroundReport = yield* storageMaintenance.runOnce;
+        assert.equal(backgroundReport.historicalThreadsChecked, DELETE_BATCH_SIZE);
+        assert.equal(backgroundReport.compactedProjectedActivities, DELETE_BATCH_SIZE);
+        const [cursorCountAfterBg] = yield* sql<{ readonly count: number }>`
+          SELECT COUNT(*) AS "count"
+          FROM storage_maintenance_thread_cursors
+          WHERE thread_id LIKE 'thread-bulk-%'
+        `;
+        assert.equal(cursorCountAfterBg?.count, DELETE_BATCH_SIZE);
+
+        // Offline unbounded run() finishes the remaining 5 threads without incremental_vacuum.
+        const offlineReport = yield* storageMaintenance.run({
+          historicalThreadLimit: Number.POSITIVE_INFINITY,
+          compactionThreadLimit: Number.POSITIVE_INFINITY,
+          skipIncrementalVacuum: true,
+        });
+        assert.equal(offlineReport.historicalThreadsChecked, 5);
+        assert.equal(offlineReport.compactedProjectedActivities, 5);
+        assert.equal(offlineReport.reclaimedPages, 0);
       }),
   );
 });
