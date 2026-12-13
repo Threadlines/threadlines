@@ -156,6 +156,7 @@ import { usePendingLinkRequests } from "../sidebar/linkedComputers";
 import { pendingChildThreads } from "../../childThreads";
 import { ComposerPendingApprovalPanel } from "./ComposerPendingApprovalPanel";
 import { ComposerPendingUserInputPanel } from "./ComposerPendingUserInputPanel";
+import { ComposerLiveInputs } from "./LiveInputForm";
 import {
   ComposerGoalBar,
   type ComposerGoalSetInput,
@@ -4156,6 +4157,22 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                 />
               </div>
             ) : null)}
+
+          {!isComposerCollapsedMobile && (
+            <ComposerLiveInputs
+              compact={Boolean(
+                hasComposerHeader ||
+                computerApprovalCard ||
+                pendingInvite ||
+                pendingChildThreadStarts ||
+                pendingScheduleRequest ||
+                pendingSettingsChange ||
+                pendingSecretRequest ||
+                pendingPeerMessage ||
+                pendingRemoteStart,
+              )}
+            />
+          )}
 
           {isComposerCollapsedMobile && activePendingApproval ? (
             <div

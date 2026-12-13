@@ -1,6 +1,7 @@
-/** Post an ordinary question for the current agent without holding the tool call open. */
+/** Post a private or live question for the current agent without holding the tool call open. */
 import {
   CommandId,
+  type LiveInput,
   type OrchestrationThread,
   type OrchestrationThreadActivity,
   type ThreadId,
@@ -18,7 +19,11 @@ import * as Effect from "effect/Effect";
 
 import { derivedUuid } from "../orchestration/childRequestIds.ts";
 import type { OrchestrationEngineShape } from "../orchestration/Services/OrchestrationEngine.ts";
-import { choiceActivityId, choiceRequestRefusal } from "../orchestration/userInput.ts";
+import {
+  choiceActivityId,
+  choiceRequestRefusal,
+  currentChoicePage,
+} from "../orchestration/userInput.ts";
 import { dispatchOutcome } from "../threads/threadOperations.ts";
 import { latchCallerTurn } from "./callerTurn.ts";
 import { choiceQuestions, type ChoiceParameters, type ChoiceResult } from "./choiceTools.ts";
@@ -27,6 +32,7 @@ import { CHOICE_TOOL_NAME } from "./roomToolAccess.ts";
 
 /** Bind a call to a live local turn, including the exact agent in a room. */
 interface ChoiceToolDeps {
+  readonly supportsLiveInput: boolean;
   readonly engine: Pick<OrchestrationEngineShape, "dispatch">;
   readonly readThread: (threadId: ThreadId) => Effect.Effect<OrchestrationThread | undefined>;
   readonly readTurnActivities: (
@@ -56,11 +62,29 @@ export function makeChoiceToolHandler(deps: ChoiceToolDeps) {
         !scope.roomTools.has(CHOICE_TOOL_NAME)
       )
         return unavailable;
+      if ((input.live || input.pageId !== undefined) && !deps.supportsLiveInput) {
+        return {
+          outcome: "refused" as const,
+          detail:
+            "Live questions require the Threadlines desktop app. Ask an ordinary question without live or pageId.",
+        };
+      }
       const questions = choiceQuestions(input);
       if (typeof questions === "string") return { outcome: "refused" as const, detail: questions };
       const caller = yield* latchCallerTurn(deps.readThread, scope);
       if (!("thread" in caller)) return unavailable;
       const { thread, turnId } = caller;
+      let liveInput: LiveInput | undefined = input.live ? {} : undefined;
+      if (input.pageId !== undefined) {
+        if (!scope.pages) return unavailable;
+        const page = currentChoicePage(thread, input.pageId, scope.participantId);
+        if (!page)
+          return {
+            outcome: "refused" as const,
+            detail: "Use a current page you showed in this chat.",
+          };
+        liveInput = { page: { pageId: page.pageId, versionId: page.versionId } };
+      }
       // Thread detail always keeps open questions. Once it reaches its limit,
       // a closed question from this very turn can be missing from the window.
       const activities =
@@ -75,7 +99,7 @@ export function makeChoiceToolHandler(deps: ChoiceToolDeps) {
         threadId,
         participantId ?? "primary",
         turnId,
-        JSON.stringify(questions),
+        JSON.stringify(liveInput ? { questions, liveInput } : questions),
       );
       if (activities.some((activity) => extractPendingRequestId(activity.payload) === requestId)) {
         const open = collectOpenPendingRequests(activities, USER_INPUT_ACTIVITY_KINDS);
@@ -99,6 +123,7 @@ export function makeChoiceToolHandler(deps: ChoiceToolDeps) {
       const payload = {
         requestId,
         questions,
+        ...(liveInput ? { liveInput } : {}),
         isBlocking: false,
         responseMode: "message",
         canLeaveUnanswered: true,

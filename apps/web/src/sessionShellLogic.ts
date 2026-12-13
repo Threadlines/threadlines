@@ -6,6 +6,7 @@
  */
 import {
   ApprovalRequestId,
+  LiveInput,
   McpElicitation,
   type OrchestrationAwaitedBackgroundTask,
   type OrchestrationBackgroundTaskKind,
@@ -106,6 +107,7 @@ export interface PendingUserInput {
   requestId: ApprovalRequestId;
   createdAt: string;
   questions: ReadonlyArray<UserInputQuestion>;
+  liveInput?: LiveInput;
   elicitation?: McpElicitation;
   /** False when the agent keeps working while the question is open. Absent
    *  means the turn is paused on the answer. */
@@ -289,6 +291,7 @@ function readWorkflowApprovalPreview(value: unknown): PendingWorkflowApproval | 
 const isProviderRequestKind = Schema.is(ProviderRequestKind);
 const isProviderApprovalDecision = Schema.is(ProviderApprovalDecision);
 const isMcpElicitation = Schema.is(McpElicitation);
+const isLiveInput = Schema.is(LiveInput);
 
 function readDecisionWarnings(
   value: unknown,
@@ -490,6 +493,12 @@ export function derivePendingUserInputs(
             requestId: ApprovalRequestId.make(requestId),
             createdAt: activity.createdAt,
             questions: questions ?? [],
+            ...(payload?.responseMode === "message" &&
+            activity.id === `ask-choice:${requestId}` &&
+            !elicitation &&
+            isLiveInput(payload.liveInput)
+              ? { liveInput: payload.liveInput }
+              : {}),
             ...(elicitation ? { elicitation } : {}),
             ...(typeof payload?.isBlocking === "boolean" ? { isBlocking: payload.isBlocking } : {}),
             ...(payload?.canLeaveUnanswered === true && !elicitation

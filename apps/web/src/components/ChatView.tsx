@@ -353,6 +353,7 @@ import {
 import { useCommandHandlers } from "../commands/commandHandlers";
 import { openActiveFileViewer } from "../fileViewerStore";
 import { ChatComposer, type ChatComposerHandle } from "./chat/ChatComposer";
+import { LiveInputProvider } from "./chat/LiveInputForm";
 import { McpAppSidePanel } from "./chat/McpAppCard";
 import { ThreadActionRequestCard } from "./chat/ThreadActionRequestCard";
 import { NO_COMPOSER_PULL_REQUESTS, type ComposerPullRequest } from "./chat/ComposerPullRequestRow";
@@ -2477,6 +2478,8 @@ export default function ChatView(props: ChatViewProps) {
     () => derivePendingApprovals(threadActivities),
     [threadActivities],
   );
+  // All open questions take priority over follow-ups. Only the ordinary
+  // composer queue excludes questions handled by the live editor.
   const pendingUserInputs = useMemo(
     () => derivePendingUserInputs(threadActivities),
     [threadActivities],
@@ -2491,7 +2494,9 @@ export default function ChatView(props: ChatViewProps) {
   const replyingInChatTo = useMemo(
     () =>
       replyInChat !== null && replyInChat.threadKey === activeThreadKey
-        ? (pendingUserInputs.find((input) => input.requestId === replyInChat.requestId) ?? null)
+        ? (pendingUserInputs.find(
+            (input) => !input.liveInput && input.requestId === replyInChat.requestId,
+          ) ?? null)
         : null,
     [activeThreadKey, pendingUserInputs, replyInChat],
   );
@@ -2500,7 +2505,10 @@ export default function ChatView(props: ChatViewProps) {
   // While replying, every card steps aside: the box is for the reply, and
   // the other questions come back once it has gone.
   const composerPendingUserInputs = useMemo(
-    () => (replyingInChatTo === null ? pendingUserInputs : EMPTY_PENDING_USER_INPUTS),
+    () =>
+      replyingInChatTo === null
+        ? pendingUserInputs.filter((input) => !input.liveInput)
+        : EMPTY_PENDING_USER_INPUTS,
     [pendingUserInputs, replyingInChatTo],
   );
   const activePendingUserInput = composerPendingUserInputs[0] ?? null;
@@ -3664,7 +3672,8 @@ export default function ChatView(props: ChatViewProps) {
   // screen but a phone's (a small touch screen); narrow desktop windows keep it.
   const isPhoneLayout = useIsMobile() && isCoarsePointer;
   const browserFullWidth = browserExpanded || isPhoneLayout;
-  const canFindInChat = isServerThread && !(browserOpen && browserFullWidth) && !isPhoneLayout;
+  const chatShown = !(browserOpen && browserFullWidth);
+  const canFindInChat = isServerThread && chatShown && !isPhoneLayout;
   useEffect(() => {
     useChatFindStore.getState().setAvailable(canFindInChat);
   }, [canFindInChat]);
@@ -10298,7 +10307,7 @@ export default function ChatView(props: ChatViewProps) {
     return <NoActiveThreadBody />;
   }
 
-  return (
+  const chat = (
     <div
       data-chat-view=""
       className="flex min-h-0 min-w-0 flex-1 flex-col overflow-x-hidden bg-background"
@@ -10369,14 +10378,11 @@ export default function ChatView(props: ChatViewProps) {
         {/* Chat column. Relative so a draft's live line (DraftLiveLine) can
             draw across the timeline and down to the composer. */}
         {/* The expanded browser covers the chat; what it shows stops polling. */}
-        <SurfaceShownContext value={!(browserOpen && browserFullWidth)}>
+        <SurfaceShownContext value={chatShown}>
           <div
             data-chat-column=""
             data-find-region="chat"
-            className={cn(
-              "relative flex min-h-0 min-w-0 flex-col",
-              browserOpen && browserFullWidth && "hidden",
-            )}
+            className={cn("relative flex min-h-0 min-w-0 flex-col", !chatShown && "hidden")}
             style={browserOpen ? { flex: `${splitChatFraction} 1 0%` } : { flex: "1 1 0%" }}
           >
             {/* Messages Wrapper */}
@@ -10793,5 +10799,16 @@ export default function ChatView(props: ChatViewProps) {
         </Suspense>
       ) : null}
     </div>
+  );
+  return (
+    <LiveInputProvider
+      environmentId={activeThread.environmentId}
+      threadId={activeThread.id}
+      requests={pendingUserInputs}
+      shown={chatShown}
+      detailLoaded={threadDetailLoaded}
+    >
+      {chat}
+    </LiveInputProvider>
   );
 }

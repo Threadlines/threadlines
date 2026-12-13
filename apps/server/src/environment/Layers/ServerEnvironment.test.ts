@@ -58,6 +58,28 @@ const makeServerConfig = Effect.fn(function* (baseDir: string) {
 });
 
 it.layer(NodeServices.layer)("ServerEnvironmentLive", (it) => {
+  it.effect("advertises live questions only when the desktop can sign in as owner", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "threadlines-live-input-" });
+      const config = yield* makeServerConfig(baseDir);
+      yield* fs.makeDirectory(nodePath.dirname(config.environmentIdPath), { recursive: true });
+      for (const [mode, desktopBootstrapToken, supported] of [
+        ["web", undefined, false],
+        ["web", "test-token", false],
+        ["desktop", undefined, false],
+        ["desktop", "test-token", true],
+      ] as const) {
+        const descriptor = yield* ServerEnvironment.use((env) => env.getDescriptor).pipe(
+          Effect.provide(ServerEnvironmentLive),
+          Effect.provideService(ServerConfig, { ...config, mode, desktopBootstrapToken }),
+          Effect.provide(ServerSettingsService.layerTest()),
+        );
+        expect(descriptor.capabilities.threadInput).toBe(supported);
+      }
+    }),
+  );
+
   it.effect("persists the environment id across service restarts", () =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;

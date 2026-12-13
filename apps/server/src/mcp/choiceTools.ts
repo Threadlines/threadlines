@@ -22,9 +22,30 @@ const ChoiceGroup = Schema.Struct({
   options: Schema.Array(ChoiceOption).check(Schema.isMinLength(2), Schema.isMaxLength(12)),
 });
 
+const TextGroup = Schema.Struct({
+  header: ChoiceGroup.fields.header,
+  question: ChoiceGroup.fields.question,
+  mode: Schema.Literal("text"),
+});
+
 /** A single decision may contain several independent groups. */
 export const ChoiceParameters = Schema.Struct({
-  groups: Schema.Array(ChoiceGroup).check(Schema.isMinLength(1), Schema.isMaxLength(4)),
+  groups: Schema.Array(Schema.Union([ChoiceGroup, TextGroup])).check(
+    Schema.isMinLength(1),
+    Schema.isMaxLength(4),
+  ),
+  live: Schema.optionalKey(
+    Schema.Boolean.annotate({
+      description:
+        "Share draft fields between the user's selected devices. Only submission answers.",
+    }),
+  ),
+  pageId: Schema.optionalKey(
+    Schema.String.annotate({
+      description:
+        "With live, place the same fields on your latest version of this show_page page.",
+    }),
+  ),
 });
 export type ChoiceParameters = typeof ChoiceParameters.Type;
 
@@ -39,7 +60,7 @@ export const ChoiceToolkit = Toolkit.make(
   loadedOnDemand(
     Tool.make(CHOICE_TOOL_NAME, {
       description:
-        "Post a nonblocking Choice card here. Mark recommended options and explain why. Use one for alternatives, many only for compatible toggles. Leave 'none' to the custom answer field. Every combination across groups must work. Ask a prerequisite separately first. Never request secrets or replace app approvals. The answer arrives later as a user message.",
+        "Post a nonblocking Choice here. Use text for free input, one for alternatives, many only for compatible toggles. Explain recommendations. Every combination must work. Ask prerequisites separately. Never request secrets or replace app approvals. Only submitted answers arrive as messages.",
       parameters: ChoiceParameters,
       success: ChoiceResult,
     })
@@ -63,15 +84,33 @@ export function choiceQuestions(
   input: ChoiceParameters,
 ): ReadonlyArray<UserInputQuestion> | string {
   const questions: UserInputQuestion[] = [];
+  if (input.pageId !== undefined && (!input.live || !input.pageId.trim())) {
+    return "Use a pageId from show_page with live enabled.";
+  }
   const prompts = new Set<string>();
   for (const group of input.groups) {
     const question = group.question.trim();
     const header = group.header.trim();
-    const reason = group.reason.trim();
-    if (!header || !question || !reason || prompts.has(comparisonKey(question))) {
+    const reason = group.mode === "text" ? "" : group.reason.trim();
+    if (
+      !header ||
+      !question ||
+      (group.mode !== "text" && !reason) ||
+      prompts.has(comparisonKey(question))
+    ) {
       return "Give each group a header, a distinct question and a reason for the recommendation.";
     }
     prompts.add(comparisonKey(question));
+    if (group.mode === "text") {
+      questions.push({
+        id: `choice-${questions.length + 1}`,
+        header,
+        question,
+        multiSelect: false,
+        options: [],
+      });
+      continue;
+    }
     const multiSelect = group.mode === "many";
     const seen = new Set<string>();
     for (const option of group.options) {

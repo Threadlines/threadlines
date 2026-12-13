@@ -15091,12 +15091,15 @@ describe("ProviderCommandReactor", () => {
 
     async function setQuestionSession(
       harness: Awaited<ReturnType<typeof createHarness>>,
-      status: "running" | "ready" | "stopped",
+      status: "running" | "ready" | "stopped" | "interrupted",
+      holder?: { participantId: ThreadParticipantId; pendingBackgroundTaskCount: number },
     ) {
       await Effect.runPromise(
         harness.engine.dispatch({
           type: "thread.session.set",
-          commandId: CommandId.make(`cmd-async-question-session-${status}`),
+          commandId: CommandId.make(
+            `cmd-async-question-session-${status}-${holder?.pendingBackgroundTaskCount ?? "initial"}`,
+          ),
           threadId: ThreadId.make("thread-1"),
           session: {
             threadId: ThreadId.make("thread-1"),
@@ -15105,6 +15108,7 @@ describe("ProviderCommandReactor", () => {
             providerInstanceId: ProviderInstanceId.make("codex"),
             runtimeMode: "approval-required",
             activeTurnId: status === "running" ? asTurnId("turn-1") : null,
+            ...holder,
             lastError: null,
             updatedAt: now,
           },
@@ -15116,8 +15120,16 @@ describe("ProviderCommandReactor", () => {
     async function prepareQuestion(
       status: "running" | "ready" | "stopped" = "running",
       activeTurnSteering: "supported" | "unsupported" = "supported",
+      {
+        activityId,
+        ...options
+      }: {
+        activityId?: EventId;
+        failThreadRead?: () => boolean;
+        beforeThreadRead?: () => Effect.Effect<void>;
+      } = {},
     ) {
-      const harness = await createHarness({ activeTurnSteering });
+      const harness = await createHarness({ activeTurnSteering, ...options });
       await setQuestionSession(harness, status);
       await Effect.runPromise(
         harness.engine.dispatch({
@@ -15125,7 +15137,7 @@ describe("ProviderCommandReactor", () => {
           commandId: CommandId.make("cmd-async-question-requested"),
           threadId: ThreadId.make("thread-1"),
           activity: {
-            id: EventId.make("activity-async-question-requested"),
+            id: activityId ?? EventId.make("activity-async-question-requested"),
             tone: "info",
             kind: "user-input.requested",
             summary: "User input requested",
@@ -15133,6 +15145,7 @@ describe("ProviderCommandReactor", () => {
               requestId,
               isBlocking: false,
               responseMode: "message",
+              ...(activityId ? { canLeaveUnanswered: true } : {}),
               questions: [
                 {
                   id: "signed_in",
@@ -15184,6 +15197,26 @@ describe("ProviderCommandReactor", () => {
       );
       await harness.drain();
     }
+
+    it("accepts one simultaneous answer and acknowledges only the winning command on retry", async () => {
+      const harness = await prepareQuestion();
+      const commandIds = ["cmd-answer-from-phone", "cmd-answer-from-desktop"];
+      const attempts = await Promise.allSettled(
+        commandIds.map((id) => answerQuestion(harness, id)),
+      );
+      expect(attempts.filter((result) => result.status === "fulfilled")).toHaveLength(1);
+      const winner = attempts.findIndex((result) => result.status === "fulfilled");
+      const loser = attempts.find((result) => result.status === "rejected");
+      expect(String(loser?.reason)).toMatch(/already being sent|already closed/);
+      await answerQuestion(harness, commandIds[winner]);
+      expect(harness.steerTurn).toHaveBeenCalledTimes(1);
+      expect(harness.sendTurn).not.toHaveBeenCalled();
+      const thread = (await harness.readModel()).threads[0];
+      expect(thread?.messages.filter((message) => message.role === "user")).toEqual([
+        expect.objectContaining({ text: answerText }),
+      ]);
+      expect(thread?.activities.filter((a) => a.kind === "user-input.resolved")).toHaveLength(1);
+    });
 
     it("keeps an outside agent's answer its own: steered with its name, or as its own turn", async () => {
       const grok = {
@@ -15258,7 +15291,9 @@ describe("ProviderCommandReactor", () => {
     it("steers a running turn, saves the answer in the transcript, and closes the question once", async () => {
       const harness = await prepareQuestion();
       await answerQuestion(harness);
-      await answerQuestion(harness, "cmd-answer-async-question-again");
+      await expect(answerQuestion(harness, "cmd-answer-async-question-again")).rejects.toThrow(
+        /already closed/,
+      );
 
       expect(harness.steerTurn).toHaveBeenCalledTimes(1);
       expect(harness.steerTurn.mock.calls[0]?.[0]).toMatchObject({
@@ -15307,7 +15342,9 @@ describe("ProviderCommandReactor", () => {
         const text =
           "Are both providers signed in?\nBoth are signed in\n\nWhich page should I check?\n- Clone picker\n- Settings, Advanced";
         await answerQuestion(harness, "cmd-queue-answer", answers);
-        await answerQuestion(harness, "cmd-replay-queued-answer", answers);
+        await expect(answerQuestion(harness, "cmd-replay-queued-answer", answers)).rejects.toThrow(
+          /already closed/,
+        );
 
         expect(harness.steerTurn).toHaveBeenCalledTimes(reason === "unsupported" ? 0 : 1);
         expect(harness.sendTurn).not.toHaveBeenCalled();
@@ -15342,34 +15379,414 @@ describe("ProviderCommandReactor", () => {
       },
     );
 
-    it("keeps the question open after an ambiguous steer failure without resending", async () => {
-      const harness = await prepareQuestion();
-      harness.steerTurn.mockImplementationOnce(() =>
-        Effect.fail(
-          new ProviderAdapterRequestError({
-            provider: "codex",
-            method: "turn/steer",
-            detail: "Connection lost after sending the answer.",
+    it("releases an answer if the reactor cannot read the thread before delivery", async () => {
+      let busy = false;
+      const harness = await prepareQuestion("running", "supported", { failThreadRead: () => busy });
+      busy = true;
+      await answerQuestion(harness);
+      busy = false;
+      expect(harness.steerTurn).not.toHaveBeenCalled();
+      expect(harness.sendTurn).not.toHaveBeenCalled();
+
+      await answerQuestion(harness, "cmd-answer-after-read-failure");
+      expect(harness.steerTurn).toHaveBeenCalledTimes(1);
+      const thread = (await harness.readModel()).threads[0];
+      expect(thread?.activities.map((activity) => activity.kind)).toEqual([
+        "user-input.requested",
+        "provider.user-input.respond.failed",
+        "user-input.resolved",
+      ]);
+    });
+
+    it.each(["before delivery", "during steering"])(
+      "releases an unsent answer when the thread is archived %s",
+      async (when) => {
+        let beforeRead = Effect.void;
+        const harness = await prepareQuestion(
+          when === "before delivery" ? "ready" : "running",
+          "supported",
+          {
+            beforeThreadRead: () => beforeRead,
+          },
+        );
+        const threadId = ThreadId.make("thread-1");
+        const archive = harness.engine
+          .dispatch({
+            type: "thread.archive",
+            commandId: CommandId.make("archive-during-answer"),
+            threadId,
+          })
+          .pipe(Effect.orDie, Effect.asVoid);
+        if (when === "before delivery") {
+          beforeRead = Effect.suspend(() => {
+            beforeRead = Effect.void;
+            return archive;
+          });
+        } else {
+          harness.steerTurn.mockImplementationOnce(() =>
+            archive.pipe(
+              Effect.andThen(Effect.fail(steerRejectedError("codex", "Codex", "no-active-turn"))),
+            ),
+          );
+        }
+        await answerQuestion(harness);
+        expect(harness.sendTurn).not.toHaveBeenCalled();
+        await Effect.runPromise(
+          harness.engine.dispatch({
+            type: "thread.unarchive",
+            commandId: CommandId.make("unarchive-after-answer"),
+            threadId,
           }),
+        );
+        await harness.drain();
+        const thread = (await harness.readModel()).threads[0];
+        expect(thread?.activities).toContainEqual(
+          expect.objectContaining({
+            kind: "provider.user-input.respond.failed",
+            payload: expect.objectContaining({ requestId, commandId: "cmd-answer-async-question" }),
+          }),
+        );
+        expect(thread?.messages.filter((message) => message.role === "user")).toEqual([]);
+        await answerQuestion(harness, "cmd-after-unarchive");
+        expect(
+          (await harness.readModel()).threads[0]?.activities.filter(
+            (a) => a.kind === "user-input.resolved",
+          ),
+        ).toHaveLength(1);
+      },
+    );
+
+    async function rejectInterruptedSteer(
+      card: "open" | "closed",
+      rejection: "no-active-turn" | "turn-finishing",
+    ) {
+      const harness = await prepareQuestion("running", "supported", {
+        activityId: EventId.make(`ask-choice:${requestId}`),
+      });
+      const release = Effect.runSync(Deferred.make<void>());
+      harness.steerTurn.mockImplementationOnce(() =>
+        Deferred.await(release).pipe(
+          Effect.andThen(Effect.fail(steerRejectedError("codex", "Codex", rejection))),
         ),
       );
-      await answerQuestion(harness);
-      expect(harness.steerTurn).toHaveBeenCalledTimes(1);
-      expect(harness.sendTurn).not.toHaveBeenCalled();
-      const thread = (await harness.readModel()).threads[0];
-      expect(thread?.queuedFollowUps ?? []).toEqual([]);
-      expect(thread?.activities.map((entry) => entry.kind)).toContain(
-        "provider.user-input.respond.failed",
+      const submitting = answerQuestion(harness);
+      try {
+        await waitFor(() => harness.steerTurn.mock.calls.length === 1);
+        await setQuestionSession(harness, "interrupted");
+        if (card === "closed") {
+          await Effect.runPromise(
+            harness.engine.dispatch({
+              type: "thread.activity.append",
+              commandId: CommandId.make("cmd-close-before-steer-rejection"),
+              threadId: ThreadId.make("thread-1"),
+              activity: {
+                id: EventId.make("closed-before-steer-rejection"),
+                kind: "user-input.resolved",
+                tone: "info",
+                summary: "Questions closed",
+                payload: { requestId },
+                turnId: asTurnId("turn-1"),
+                createdAt: now,
+              },
+              createdAt: now,
+            }),
+          );
+        }
+      } finally {
+        await Effect.runPromise(Deferred.succeed(release, undefined));
+        await submitting;
+      }
+
+      return harness;
+    }
+
+    it.each(["no-active-turn", "turn-finishing"] as const)(
+      "leaves a closed card alone when an interrupted steer returns %s",
+      async (rejection) => {
+        const harness = await rejectInterruptedSteer("closed", rejection);
+        const closed = (await harness.readModel()).threads[0];
+        expect(closed?.queuedFollowUps ?? []).toEqual([]);
+        expect(closed?.activities.map((a) => a.kind)).toEqual([
+          "user-input.requested",
+          "user-input.resolved",
+        ]);
+        expect(harness.sendTurn).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each(["no-active-turn", "turn-finishing"] as const)(
+      "allows a new answer when an interrupted steer returns %s",
+      async (rejection) => {
+        const harness = await rejectInterruptedSteer("open", rejection);
+        const interrupted = (await harness.readModel()).threads[0];
+        expect(interrupted?.activities).toContainEqual(
+          expect.objectContaining({
+            kind: "provider.user-input.respond.failed",
+            payload: expect.objectContaining({ requestId, commandId: "cmd-answer-async-question" }),
+          }),
+        );
+        expect(interrupted?.activities.map((a) => a.kind)).not.toContain("user-input.resolved");
+        expect(interrupted?.queuedFollowUps ?? []).toEqual([]);
+        expect(harness.sendTurn).not.toHaveBeenCalled();
+
+        await answerQuestion(harness, "cmd-answer-after-interrupt");
+        expect(harness.steerTurn).toHaveBeenCalledTimes(1);
+        expect(harness.sendTurn).toHaveBeenCalledTimes(1);
+        expect(harness.sendTurn.mock.calls[0]?.[0]).toMatchObject({ input: answerText });
+        const sent = (await harness.readModel()).threads[0];
+        expect(sent?.activities.filter((a) => a.kind === "user-input.resolved")).toHaveLength(1);
+      },
+    );
+
+    it("allows a fresh answer after another room agent finishes its background work", async () => {
+      const harness = await prepareQuestion("ready");
+      const participantId = ThreadParticipantId.make("7a0b1c2d-3e4f-4a5b-8c6d-7e8f9a0b1c2d");
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.participant.add",
+          commandId: CommandId.make("cmd-add-room-holder"),
+          threadId: ThreadId.make("thread-1"),
+          participant: {
+            id: participantId,
+            handle: "astra",
+            modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-6-astra" },
+          },
+          createdAt: now,
+        }),
       );
-      expect(thread?.activities.map((entry) => entry.kind)).not.toContain("user-input.resolved");
+      await setQuestionSession(harness, "ready", { participantId, pendingBackgroundTaskCount: 1 });
+      await answerQuestion(harness);
+      const blocked = (await harness.readModel()).threads[0];
+      expect(blocked?.activities).toContainEqual(
+        expect.objectContaining({
+          kind: "provider.user-input.respond.failed",
+          payload: expect.objectContaining({
+            requestId,
+            detail: expect.stringContaining("waiting on background work"),
+          }),
+        }),
+      );
+      expect(blocked?.activities.map((a) => a.kind)).not.toContain("user-input.resolved");
+      await setQuestionSession(harness, "ready", { participantId, pendingBackgroundTaskCount: 0 });
+      await answerQuestion(harness);
+      expect(harness.sendTurn).not.toHaveBeenCalled();
+
+      await answerQuestion(harness, "cmd-answer-after-background-work");
+      expect(harness.sendTurn).toHaveBeenCalledTimes(1);
+      const messageId = asMessageId(`question-answer:${requestId}`);
+      expect(harness.sendTurn.mock.calls[0]?.[0]).toMatchObject({ messageId, input: answerText });
+      const sent = (await harness.readModel()).threads[0];
+      expect(sent?.messages.filter((message) => message.id === messageId)).toHaveLength(1);
+      expect(sent?.activities.filter((a) => a.kind === "user-input.resolved")).toHaveLength(1);
     });
+
+    it.each(["steer", "queue", "start"] as const)(
+      "retries only the local resolution after a successful %s",
+      async (delivery) => {
+        const harness = await prepareQuestion(
+          delivery === "start" ? "ready" : "running",
+          delivery === "queue" ? "unsupported" : "supported",
+        );
+        const dispatch = harness.engine.dispatch;
+        let attempts = 0;
+        vi.spyOn(harness.engine, "dispatch").mockImplementation((command) => {
+          if (
+            command.type === "thread.activity.append" &&
+            command.activity.kind === "user-input.resolved" &&
+            ++attempts === 1
+          ) {
+            return Effect.fail(new PersistenceSqlError({ operation: "resolve", detail: "busy" }));
+          }
+          return dispatch(command);
+        });
+        await answerQuestion(harness);
+        await expect(
+          answerQuestion(harness, "cmd-replace-answer", {
+            signed_in: "Different answer",
+            page: "Settings, Advanced",
+          }),
+        ).rejects.toThrow(/already closed/);
+        expect(attempts).toBe(2);
+        expect(harness.steerTurn).toHaveBeenCalledTimes(delivery === "steer" ? 1 : 0);
+        expect(harness.sendTurn).toHaveBeenCalledTimes(delivery === "start" ? 1 : 0);
+        const thread = (await harness.readModel()).threads[0];
+        expect(thread?.activities.map((activity) => activity.kind)).not.toContain(
+          "provider.user-input.respond.failed",
+        );
+        expect(
+          thread?.activities
+            .filter((activity) => activity.kind === "user-input.resolved")
+            .map((activity) => activity.payload),
+        ).toEqual([
+          { requestId, answers: { signed_in: "Both are signed in", page: "Clone picker" } },
+        ]);
+        const messages =
+          delivery === "queue"
+            ? thread?.queuedFollowUps
+            : thread?.messages.filter((message) => message.role === "user");
+        expect(messages?.map((message) => message.text)).toEqual([answerText]);
+      },
+    );
+
+    it.each(["transcript", "resolution", "both"] as const)(
+      "does not reopen an accepted answer after persistent write failure (%s)",
+      async (write) => {
+        const harness = await prepareQuestion("running", "supported", {
+          activityId: EventId.make(`ask-choice:${requestId}`),
+        });
+        const dispatch = harness.engine.dispatch;
+        vi.spyOn(harness.engine, "dispatch").mockImplementation((command) => {
+          const recording =
+            (write !== "resolution" && command.type === "thread.follow-up.accept") ||
+            (write !== "transcript" &&
+              command.type === "thread.activity.append" &&
+              command.activity.kind === "user-input.resolved");
+          return recording
+            ? Effect.fail(new PersistenceSqlError({ operation: write, detail: "busy" }))
+            : dispatch(command);
+        });
+        await answerQuestion(harness);
+        const refusal =
+          write === "transcript" ? /already (answered or )?closed/ : /already being sent/;
+        await expect(answerQuestion(harness, "cmd-answer-replacement")).rejects.toThrow(refusal);
+        await expect(
+          Effect.runPromise(
+            harness.engine.dispatch({
+              type: "thread.user-input.respond",
+              commandId: CommandId.make("cmd-dismiss-delivered"),
+              threadId: ThreadId.make("thread-1"),
+              requestId,
+              answers: {},
+              unanswered: { signed_in: "dismissed", page: "dismissed" },
+              createdAt: now,
+            }),
+          ),
+        ).rejects.toThrow(refusal);
+        expect(harness.steerTurn).toHaveBeenCalledTimes(1);
+        const thread = (await harness.readModel()).threads[0];
+        expect(
+          thread?.messages
+            .filter((message) => message.role === "user")
+            .map((message) => message.text),
+        ).toEqual(write === "resolution" ? [answerText] : []);
+        expect(thread?.activities.map((activity) => activity.kind)).toEqual([
+          "user-input.requested",
+          ...(write === "transcript" ? ["user-input.resolved"] : []),
+        ]);
+      },
+    );
+
+    it("retries recording an accepted steer without calling the provider again", async () => {
+      const harness = await prepareQuestion();
+      const dispatch = harness.engine.dispatch;
+      let attempts = 0;
+      vi.spyOn(harness.engine, "dispatch").mockImplementation((command) => {
+        if (command.type === "thread.follow-up.accept" && ++attempts === 1) {
+          return Effect.fail(new PersistenceSqlError({ operation: "accept", detail: "busy" }));
+        }
+        return dispatch(command);
+      });
+      await answerQuestion(harness);
+      await expect(answerQuestion(harness, "cmd-second-steer")).rejects.toThrow(/already closed/);
+      expect(attempts).toBe(2);
+      expect(harness.steerTurn).toHaveBeenCalledTimes(1);
+      const thread = (await harness.readModel()).threads[0];
+      expect(
+        thread?.messages
+          .filter((message) => message.role === "user")
+          .map((message) => message.text),
+      ).toEqual([answerText]);
+      expect(thread?.activities.map((activity) => activity.kind)).toEqual([
+        "user-input.requested",
+        "user-input.resolved",
+      ]);
+    });
+
+    it.each(["thread.follow-up.submit", "thread.turn.start"] as const)(
+      "reconciles a committed %s after losing its acknowledgment",
+      async (type) => {
+        const queued = type === "thread.follow-up.submit";
+        const harness = await prepareQuestion(queued ? "running" : "ready", "unsupported");
+        const dispatch = harness.engine.dispatch;
+        vi.spyOn(harness.engine, "dispatch").mockImplementation((command) =>
+          command.type === type
+            ? dispatch(command).pipe(
+                Effect.andThen(
+                  Effect.fail(
+                    new PersistenceSqlError({ operation: "acknowledge", detail: "unavailable" }),
+                  ),
+                ),
+              )
+            : dispatch(command),
+        );
+        await answerQuestion(harness);
+        await expect(answerQuestion(harness, "cmd-replace-queued")).rejects.toThrow(
+          /already closed/,
+        );
+        const thread = (await harness.readModel()).threads[0];
+        const messages = queued
+          ? thread?.queuedFollowUps
+          : thread?.messages.filter((message) => message.role === "user");
+        expect(messages?.map((entry) => entry.text)).toEqual([answerText]);
+        expect(
+          thread?.activities.filter((activity) => activity.kind === "user-input.resolved"),
+        ).toHaveLength(1);
+        expect(thread?.activities.map((activity) => activity.kind)).not.toContain(
+          "provider.user-input.respond.failed",
+        );
+        expect(harness.sendTurn).toHaveBeenCalledTimes(queued ? 0 : 1);
+      },
+    );
+
+    it.each([false, true])(
+      "keeps an ambiguous steer open without resending (first record fails: %s)",
+      async (busy) => {
+        const harness = await prepareQuestion();
+        const dispatch = harness.engine.dispatch;
+        let writes = 0;
+        vi.spyOn(harness.engine, "dispatch").mockImplementation((command) =>
+          command.type === "thread.activity.append" &&
+          command.activity.kind === "provider.user-input.respond.failed"
+            ? Effect.suspend(() =>
+                ++writes === 1 && busy
+                  ? Effect.fail(new PersistenceSqlError({ operation: "warning", detail: "busy" }))
+                  : dispatch(command),
+              )
+            : dispatch(command),
+        );
+        harness.steerTurn.mockImplementationOnce(() =>
+          Effect.fail(
+            new ProviderAdapterRequestError({
+              provider: "codex",
+              method: "turn/steer",
+              detail: "Connection lost after sending the answer.",
+            }),
+          ),
+        );
+        await answerQuestion(harness);
+        expect(harness.steerTurn).toHaveBeenCalledTimes(1);
+        expect(harness.sendTurn).not.toHaveBeenCalled();
+        const thread = (await harness.readModel()).threads[0];
+        expect(thread?.queuedFollowUps ?? []).toEqual([]);
+        expect(thread?.activities).toContainEqual(
+          expect.objectContaining({
+            kind: "provider.user-input.respond.failed",
+            payload: expect.objectContaining({ requestId, interrupted: true }),
+          }),
+        );
+        expect(writes).toBe(busy ? 2 : 1);
+        expect(thread?.activities.map((entry) => entry.kind)).not.toContain("user-input.resolved");
+      },
+    );
 
     for (const status of ["ready", "stopped"] as const) {
       it(`starts a normal turn when an open question is answered with the provider ${status}`, async () => {
         const harness = await prepareQuestion(status);
         const dispatch = vi.spyOn(harness.engine, "dispatch");
         await answerQuestion(harness);
-        await answerQuestion(harness, "cmd-answer-finished-question-again");
+        await expect(answerQuestion(harness, "cmd-answer-finished-question-again")).rejects.toThrow(
+          /already closed/,
+        );
 
         expect(dispatch).toHaveBeenCalledWith(
           expect.objectContaining({ type: "thread.turn.start", answering: requestId }),
@@ -15510,7 +15927,9 @@ describe("ProviderCommandReactor", () => {
         }),
       );
       await harness.drain();
-      await answerQuestion(harness, "cmd-answer-question-after-stop");
+      await expect(answerQuestion(harness, "cmd-answer-question-after-stop")).rejects.toThrow(
+        /already closed/,
+      );
 
       const thread = (await harness.readModel()).threads[0];
       expect(thread?.session?.status).toBe("stopped");

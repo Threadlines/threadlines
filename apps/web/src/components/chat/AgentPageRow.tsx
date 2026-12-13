@@ -45,6 +45,7 @@ import { Dialog, DialogPopup, DialogTitle } from "../ui/dialog";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { ThemeOfferRow } from "../theme/ui/ThemeOfferRow";
 import { AgentPageFrame } from "./AgentPageFrame";
+import { LiveInputForm } from "./LiveInputForm";
 import { TranscriptSelectionLayer } from "./TranscriptSelectionPopover";
 
 // Which pages the reader minimized, for this app session. Held outside the
@@ -749,6 +750,7 @@ function FramedPageRow(props: Parameters<typeof AgentPageRow>[0]) {
           )}
         </>
       )}
+      {!fullSize && !minimized && <LiveInputForm pageVersionId={version.versionId} />}
       {fullSize ? (
         <FullSizePage
           version={version}
@@ -985,6 +987,7 @@ function FullSizePage(props: {
             onLoaded={onLoaded}
             zoom={zoom}
           />
+          <LiveInputForm pageVersionId={props.version.versionId} />
           {onAddHighlight ? (
             <TranscriptSelectionLayer containerRef={pageBoxRef} onAddHighlight={onAddHighlight} />
           ) : null}

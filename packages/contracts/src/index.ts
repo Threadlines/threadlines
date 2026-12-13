@@ -45,6 +45,7 @@ export * from "./usage.ts";
 export * from "./links.ts";
 export * from "./scheduledTasks.ts";
 export * from "./projectContext.ts";
+export * from "./threadInput.ts";
 export * from "./themes.ts";
 export * from "./themeShowcase.ts";
 export * from "./themeVsCode.ts";

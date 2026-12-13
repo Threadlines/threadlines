@@ -74,6 +74,7 @@ import {
   SwarmRequestError,
   WS_METHODS,
   WsCoreRpcGroup,
+  WsThreadInputsRpcGroup,
   WsIssuesRpcGroup,
   WsPullRequestsRpcGroup,
   WsProviderExtensionsRpcGroup,
@@ -230,6 +231,7 @@ import { OtherComputers } from "./outsideAgents/OtherComputers.ts";
 import { OutsideAgentSignIn } from "./outsideAgents/OutsideAgentSignIn.ts";
 import { ComputerLinks } from "./links/ComputerLinks.ts";
 import { ProjectContext } from "./projectContext/ProjectContext.ts";
+import { ThreadInputs } from "./threadInput/ThreadInputs.ts";
 import { ScheduledTasks, snapshotForClient } from "./scheduled/ScheduledTasks.ts";
 import { ThemeLibrary } from "./themes/ThemeLibrary.ts";
 import { ThemeShowcase } from "./themes/ThemeShowcase.ts";
@@ -1694,6 +1696,37 @@ const IssuesRpcLayer = WsIssuesRpcGroup.toLayer(
   }),
 );
 
+/** Drafts use the sign-in from this connection. Submissions go through dispatchClientCommand. */
+const makeThreadInputsRpcLayer = (currentSessionId: AuthSessionId) =>
+  WsThreadInputsRpcGroup.toLayer(
+    Effect.gen(function* () {
+      const threadInputs = yield* ThreadInputs;
+      const orchestrationEngine = yield* OrchestrationEngineService;
+      return WsThreadInputsRpcGroup.of({
+        [WS_METHODS.threadInputSubscribe]: (input) =>
+          observeRpcStream(
+            WS_METHODS.threadInputSubscribe,
+            threadInputs.subscribe(currentSessionId, input, orchestrationEngine),
+            { "rpc.aggregate": "threadInput" },
+          ),
+        [WS_METHODS.threadInputEdit]: (input) =>
+          observeRpcEffect(WS_METHODS.threadInputEdit, threadInputs.edit(currentSessionId, input), {
+            "rpc.aggregate": "threadInput",
+          }),
+        [WS_METHODS.threadInputDevices]: () =>
+          observeRpcStream(WS_METHODS.threadInputDevices, threadInputs.devices(currentSessionId), {
+            "rpc.aggregate": "threadInput",
+          }),
+        [WS_METHODS.threadInputSetDevice]: (input) =>
+          observeRpcEffect(
+            WS_METHODS.threadInputSetDevice,
+            threadInputs.setDevice(currentSessionId, input),
+            { "rpc.aggregate": "threadInput" },
+          ),
+      });
+    }),
+  );
+
 /** Every RPC the WebSocket serves, for one connection. */
 const makeWsRpcLayer = (
   currentSession: {
@@ -1724,6 +1757,7 @@ const makeWsRpcLayer = (
     MovesRpcLayer,
     ThemeVsCodeRpcLayer,
     makeDeviceRpcLayer(viewerId),
+    makeThreadInputsRpcLayer(currentSession.sessionId),
     makeComputerRpcLayer(currentSession),
     LinkedThreadsRpcLayer,
     SwarmRpcLayer,
@@ -2450,6 +2484,17 @@ const makeCoreRpcLayer = (
             ),
             { "rpc.aggregate": "orchestration" },
           ),
+        [WS_METHODS.threadInputSubmit]: (input) => {
+          // Carry the connection identity to the transaction. The normal
+          // dispatch schema accepts neither this identity nor a draft version.
+          const command = {
+            ...input,
+            inputSessionId: currentSessionId,
+          } satisfies OrchestrationCommand;
+          return observeRpcEffect(WS_METHODS.threadInputSubmit, dispatchClientCommand(command), {
+            "rpc.aggregate": "threadInput",
+          });
+        },
         [ORCHESTRATION_WS_METHODS.dispatchCommand]: (command) =>
           observeRpcEffect(
             ORCHESTRATION_WS_METHODS.dispatchCommand,

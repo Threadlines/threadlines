@@ -45,6 +45,8 @@ import {
   type OrchestrationProjectorDecodeError,
 } from "../Errors.ts";
 import { decideOrchestrationCommand } from "../decider.ts";
+import { recoverInputClaims } from "../../threadInput/recover.ts";
+import { claimResponse, projectInput } from "../../threadInput/transactions.ts";
 import { staleThreadAction } from "../threadActionDecisions.ts";
 import { checkoutOf } from "../threadMoveDecisions.ts";
 import { createEmptyReadModel, projectEvent } from "../projector.ts";
@@ -416,7 +418,14 @@ const makeOrchestrationEngine = Effect.gen(function* () {
         }
       }
 
-      if (unhydratedThreadIds.size === 0 || SHELL_ONLY_COMMAND_TYPES.has(command.type)) {
+      // A new Choice can refer to a page published before this server started.
+      // Other activity updates still only need the thread shell.
+      const asksQuestion =
+        command.type === "thread.activity.append" && command.requireActiveQuestionTurn;
+      if (
+        unhydratedThreadIds.size === 0 ||
+        (!asksQuestion && SHELL_ONLY_COMMAND_TYPES.has(command.type))
+      ) {
         return;
       }
 
@@ -713,11 +722,31 @@ const makeOrchestrationEngine = Effect.gen(function* () {
             Effect.gen(function* () {
               const committedEvents: OrchestrationEvent[] = [];
               let nextCommandReadModel = commandReadModel;
+              const command = envelope.command;
+              if (command.type === "thread.user-input.respond") {
+                const thread = commandReadModel.threads.find(
+                  (item) => item.id === command.threadId,
+                );
+                if (!thread)
+                  return yield* new OrchestrationCommandInvariantError({
+                    commandType: command.type,
+                    detail: "The question's thread is no longer available.",
+                  });
+                yield* claimResponse(sql, command, thread);
+              }
 
               for (const nextEvent of eventBases) {
                 const savedEvent = yield* eventStore.append(nextEvent);
                 nextCommandReadModel = yield* projectEvent(nextCommandReadModel, savedEvent);
                 yield* projectionPipeline.projectEvent(savedEvent);
+                if (
+                  savedEvent.type === "thread.activity-appended" ||
+                  savedEvent.type === "thread.deleted" ||
+                  savedEvent.type === "thread.moved-away" ||
+                  savedEvent.type === "thread.reverted"
+                ) {
+                  yield* projectInput(sql, savedEvent);
+                }
                 committedEvents.push(savedEvent);
               }
 
@@ -885,6 +914,14 @@ const makeOrchestrationEngine = Effect.gen(function* () {
       });
       return yield* Deferred.await(result);
     });
+
+  // The command queue is ready and the provider reactor has not subscribed.
+  // Recovery only records outcomes, never user messages or provider actions.
+  yield* recoverInputClaims(sql, commandReadModel, dispatch, yield* nowIso).pipe(
+    Effect.catch((error) =>
+      Effect.logWarning("Could not reconcile interrupted question submissions", error._tag),
+    ),
+  );
 
   const getCommandReceipt: OrchestrationEngineShape["getCommandReceipt"] = (commandId) =>
     commandReceiptRepository.getByCommandId({ commandId });

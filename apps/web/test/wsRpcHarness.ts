@@ -39,6 +39,8 @@ const STREAM_METHODS = new Set<string>([
   WS_METHODS.dictationSubscribeStatus,
   WS_METHODS.scheduledTasksSubscribe,
   WS_METHODS.linksSubscribe,
+  WS_METHODS.threadInputSubscribe,
+  WS_METHODS.threadInputDevices,
   WS_METHODS.projectSetupsSubscribe,
   WS_METHODS.outsideAgentsSubscribe,
   WS_METHODS.subscribeDeviceState,

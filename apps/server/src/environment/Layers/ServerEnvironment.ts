@@ -139,6 +139,8 @@ export const makeServerEnvironment = Effect.fn("makeServerEnvironment")(function
       projectLead: true,
       childStartSelection: true,
       projectContext: true,
+      // The desktop owner is the only sign-in with access before any devices are selected.
+      threadInput: serverConfig.mode === "desktop" && Boolean(serverConfig.desktopBootstrapToken),
       devices: true,
       deviceLogs: true,
       computerControl: true,

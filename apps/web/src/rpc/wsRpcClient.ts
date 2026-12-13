@@ -578,6 +578,13 @@ export interface WsRpcClient {
     readonly readNote: RpcUnaryMethod<typeof WS_METHODS.projectContextReadNote>;
     readonly changeNote: RpcUnaryMethod<typeof WS_METHODS.projectContextChangeNote>;
   };
+  readonly threadInput: {
+    readonly subscribe: RpcInputStreamMethod<typeof WS_METHODS.threadInputSubscribe>;
+    readonly edit: RpcUnaryMethod<typeof WS_METHODS.threadInputEdit>;
+    readonly submit: RpcUnaryMethod<typeof WS_METHODS.threadInputSubmit>;
+    readonly devices: RpcStreamMethod<typeof WS_METHODS.threadInputDevices>;
+    readonly setDevice: RpcUnaryMethod<typeof WS_METHODS.threadInputSetDevice>;
+  };
   /** This computer's scheduled tasks (docs/design/fleet.md, Part 6). */
   readonly scheduledTasks: {
     readonly subscribe: RpcStreamMethod<typeof WS_METHODS.scheduledTasksSubscribe>;
@@ -1658,6 +1665,31 @@ export function createWsRpcClient(transport: WsTransport): WsRpcClient {
         transport.request((client) => client[WS_METHODS.deviceChannelSend](input)),
       channelCredit: (input) =>
         transport.request((client) => client[WS_METHODS.deviceChannelCredit](input)),
+    },
+    threadInput: {
+      subscribe: (input, listener, options) =>
+        transport.subscribe((client) => client[WS_METHODS.threadInputSubscribe](input), listener, {
+          ...options,
+          tag: WS_METHODS.threadInputSubscribe,
+        }),
+      edit: (input) =>
+        transport.request((client) => client[WS_METHODS.threadInputEdit](input), {
+          timeout: Option.some(DISPATCH_ATTEMPT_TIMEOUT_BASE_MS),
+        }),
+      // A fresh snapshot and an explicit retry are required after connection loss.
+      submit: (input) =>
+        transport.request((client) => client[WS_METHODS.threadInputSubmit](input), {
+          timeout: Option.some(DISPATCH_ATTEMPT_TIMEOUT_BASE_MS),
+        }),
+      devices: (listener, options) =>
+        transport.subscribe((client) => client[WS_METHODS.threadInputDevices]({}), listener, {
+          ...options,
+          tag: WS_METHODS.threadInputDevices,
+        }),
+      setDevice: (input) =>
+        transport.request((client) => client[WS_METHODS.threadInputSetDevice](input), {
+          timeout: Option.some(DISPATCH_ATTEMPT_TIMEOUT_BASE_MS),
+        }),
     },
     projectContext: {
       subscribe: (listener, options) =>

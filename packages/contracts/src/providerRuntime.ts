@@ -23,6 +23,7 @@ import {
   ProviderApprovalDecision,
 } from "./orchestration.ts";
 import { RuntimeMcpAppCall } from "./mcpApps.ts";
+import { LiveInput } from "./threadInput.ts";
 import { AwaitedWorkflowProgress, WorkflowRunUpdate } from "./workflow.ts";
 
 const TrimmedNonEmptyStringSchema = TrimmedNonEmptyString;
@@ -855,6 +856,7 @@ export type McpElicitation = typeof McpElicitation.Type;
 
 export const UserInputRequestedPayload = Schema.Struct({
   questions: Schema.Array(UserInputQuestion),
+  liveInput: Schema.optionalKey(LiveInput),
   elicitation: Schema.optional(McpElicitation),
   /** False when the agent keeps working while the question is open (Codex
    *  0.150+ non-blocking `request_user_input`). Absent means blocking. */

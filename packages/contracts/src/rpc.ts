@@ -1,4 +1,13 @@
 import { SetupTelemetryEvent } from "./setupTelemetry.ts";
+import {
+  ThreadInputDeviceChange,
+  ThreadInputDevices,
+  ThreadInputEdit,
+  ThreadInputEditResult,
+  ThreadInputError,
+  ThreadInputKey,
+  ThreadInputSnapshot,
+} from "./threadInput.ts";
 import { FleetUpdateRequest, FleetUpdateStatus, FleetUpdateError } from "./fleetUpdates.ts";
 import * as Schema from "effect/Schema";
 import * as Rpc from "effect/rpc/Rpc";
@@ -416,6 +425,7 @@ import {
   CommandRunStartResult,
   AgentPageReadResult,
   ClientOrchestrationCommand,
+  SubmitThreadInput,
   ORCHESTRATION_WS_METHODS,
   OrchestrationDispatchCommandError,
   OrchestrationEstimateThreadStorageError,
@@ -977,6 +987,11 @@ export const WS_METHODS = {
 
   // Scheduled tasks (docs/design/fleet.md, Part 6). Owner and client sessions alike.
   projectContextSubscribe: "projectContext.subscribe",
+  threadInputSubscribe: "threadInput.subscribe",
+  threadInputEdit: "threadInput.edit",
+  threadInputSubmit: "threadInput.submit",
+  threadInputDevices: "threadInput.devices",
+  threadInputSetDevice: "threadInput.setDevice",
   projectContextSetBrief: "projectContext.setBrief",
   projectContextReadNote: "projectContext.readNote",
   projectContextChangeNote: "projectContext.changeNote",
@@ -2730,6 +2745,39 @@ export const WsLinksRespondRequestRpc = Rpc.make(WS_METHODS.linksRespondRequest,
   error: ComputerLinkError,
 });
 
+export const WsThreadInputSubmitRpc = Rpc.make(WS_METHODS.threadInputSubmit, {
+  payload: SubmitThreadInput,
+  success: OrchestrationRpcSchemas.dispatchCommand.output,
+  error: OrchestrationDispatchCommandError,
+});
+
+/** Only the selected sign-ins can follow an unfinished answer. */
+export const WsThreadInputSubscribeRpc = Rpc.make(WS_METHODS.threadInputSubscribe, {
+  payload: ThreadInputKey,
+  success: ThreadInputSnapshot,
+  error: ThreadInputError,
+  stream: true,
+});
+
+export const WsThreadInputEditRpc = Rpc.make(WS_METHODS.threadInputEdit, {
+  payload: ThreadInputEdit,
+  success: ThreadInputEditResult,
+  error: ThreadInputError,
+});
+
+export const WsThreadInputDevicesRpc = Rpc.make(WS_METHODS.threadInputDevices, {
+  payload: Schema.Struct({}),
+  success: ThreadInputDevices,
+  error: ThreadInputError,
+  stream: true,
+});
+
+export const WsThreadInputSetDeviceRpc = Rpc.make(WS_METHODS.threadInputSetDevice, {
+  payload: ThreadInputDeviceChange,
+  success: Schema.Void,
+  error: ThreadInputError,
+});
+
 /** Every project's brief on this computer, again whenever one changes. */
 export const WsProjectContextSubscribeRpc = Rpc.make(WS_METHODS.projectContextSubscribe, {
   payload: ProjectContextSubscribeInput,
@@ -3624,6 +3672,7 @@ export const WsCoreRpcGroup = RpcGroup.make(
   WsLinksRespondRequestRpc,
   WsLinksNoteFleetViewedRpc,
   WsProjectContextSubscribeRpc,
+  WsThreadInputSubmitRpc,
   WsProjectContextSetBriefRpc,
   WsProjectContextReadNoteRpc,
   WsProjectContextChangeNoteRpc,
@@ -3945,7 +3994,15 @@ export const WsIssuesRpcGroup = RpcGroup.make(
   WsIssuesJiraClearCredentialsRpc,
 );
 
+export const WsThreadInputsRpcGroup = RpcGroup.make(
+  WsThreadInputSubscribeRpc,
+  WsThreadInputEditRpc,
+  WsThreadInputDevicesRpc,
+  WsThreadInputSetDeviceRpc,
+);
+
 export const WsRpcGroup = WsCoreRpcGroup.merge(
+  WsThreadInputsRpcGroup,
   WsProviderExtensionsRpcGroup,
   WsOutsideAgentsRpcGroup,
   WsThemesRpcGroup,

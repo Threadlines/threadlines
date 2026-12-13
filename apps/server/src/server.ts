@@ -23,6 +23,7 @@ import { ProjectionThreadRepositoryLive } from "./persistence/Layers/ProjectionT
 import { ProjectionProjectRepositoryLive } from "./persistence/Layers/ProjectionProjects.ts";
 import { ProjectBriefRepositoryLive } from "./projectContext/ProjectBriefRepository.ts";
 import { ProjectContextLive } from "./projectContext/ProjectContext.ts";
+import { ThreadInputsLive } from "./threadInput/ThreadInputs.ts";
 import { ProjectNoteRepositoryLive } from "./projectContext/ProjectNoteRepository.ts";
 import { ProjectNotesUndoLive } from "./projectContext/ProjectNotesUndo.ts";
 import { ProjectInstructionsLive } from "./projectContext/ProjectInstructionsLive.ts";
@@ -916,6 +917,7 @@ const RuntimeServicesLive = Layer.mergeAll(
     Layer.provideMerge(AssistantAlertsLayerLive),
   ),
   ThreadSearchLayerLive,
+  ThreadInputsLive.pipe(Layer.provide(PersistenceLayerLive)),
   // Outside agents across computers (docs/design/assistants.md, "Other
   // computers"): the computers this one's agents may also work on (the doors
   // forward to them, Settings asks them), and one set of handlers for the

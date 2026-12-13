@@ -456,7 +456,11 @@ const RoomToolHandlersLive = RoomEndpointToolkit.toLayer(
     const requests = makeRoomRequestRegistry(yield* Effect.scope);
     const readThread = (threadId: ThreadId) =>
       snapshots.getThreadDetailById(threadId).pipe(Effect.map(Option.getOrUndefined), Effect.orDie);
+    const environment = yield* Effect.serviceOption(ServerEnvironment);
     const askChoice = makeChoiceToolHandler({
+      supportsLiveInput:
+        Option.isSome(environment) &&
+        (yield* environment.value.getDescriptor).capabilities.threadInput === true,
       readThread,
       readTurnActivities: (threadId, turnId) =>
         snapshots.getTurnActivities({ threadId, turnId }).pipe(Effect.orDie),
@@ -573,7 +577,6 @@ const RoomToolHandlersLive = RoomEndpointToolkit.toLayer(
       localTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
     });
     // The app guide reads this computer's values only as an answer shows them.
-    const environment = yield* Effect.serviceOption(ServerEnvironment);
     // A read that fails leaves its value out of the answer.
     const orUndefined = <A, E>(read: Effect.Effect<A, E>) =>
       read.pipe(

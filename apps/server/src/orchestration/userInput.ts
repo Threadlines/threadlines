@@ -4,6 +4,7 @@ import {
   type MessageId,
   UserInputRequestedPayload,
   type OrchestrationThread,
+  type OrchestrationAgentPage,
   type OrchestrationThreadActivity,
   type ProviderUserInputAnswers,
   type ThreadParticipantId,
@@ -32,10 +33,25 @@ export const choiceActivityId = (requestId: string) => EventId.make(`ask-choice:
 /** Read durable questions so message replies survive a provider process restart. */
 export const readRequestedUserInput = decodeRequestedInput;
 
+/** Bind to this author's latest immutable publication, never an earlier matching row. */
+export function currentChoicePage(
+  thread: Pick<OrchestrationThread, "pages">,
+  id: string,
+  participantId: ThreadParticipantId | null,
+) {
+  let latest: OrchestrationAgentPage | undefined;
+  for (const page of thread.pages ?? []) {
+    if (page.pageId === id && (!latest || latest.version < page.version)) latest = page;
+  }
+  return latest?.participantId === participantId && latest.kind !== "theme" ? latest : undefined;
+}
+
 /** Check again at dispatch since the calling agent or its open questions can change. */
 export function choiceRequestRefusal(
   thread: OrchestrationThread,
-  asking: Pick<OrchestrationThreadActivity, "participantId" | "turnId">,
+  asking: Pick<OrchestrationThreadActivity, "participantId" | "turnId"> & {
+    readonly payload?: unknown;
+  },
 ): string | undefined {
   const participant = asking.participantId ?? null;
   if (
@@ -47,6 +63,11 @@ export function choiceRequestRefusal(
     (thread.session.participantId ?? null) !== participant
   ) {
     return "Only the agent working on the current turn can post this question.";
+  }
+  const question = readRequestedUserInput(asking.payload);
+  const page = Option.isSome(question) && question.value.liveInput?.page;
+  if (page && currentChoicePage(thread, page.pageId, participant)?.versionId !== page.versionId) {
+    return "The page changed. Ask about its latest version.";
   }
   const pending = collectOpenPendingRequests(thread.activities, USER_INPUT_ACTIVITY_KINDS);
   if (pending.some(({ activity }) => (activity.participantId ?? null) === participant)) {

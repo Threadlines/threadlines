@@ -79,10 +79,23 @@ When Threadlines quits, updates or crashes while an agent works on something the
   {
     id: "question-cards",
     title: "Answering a question",
-    keywords: ["question", "dialog", "input", "multiple choice", "multiselect", "select all"],
+    keywords: [
+      "question",
+      "dialog",
+      "input",
+      "multiple choice",
+      "multiselect",
+      "select all",
+      "live answers",
+      "sync draft answers",
+    ],
     body: `Cards marked "Select one or more" let you pick several answers. Click a checked option to remove it. Typing your own answer replaces your picks. Submit sends your answers. Closing the card discards all your picks, including answers to earlier questions. The sidebar shows "input" beside the timer while the agent keeps working. A pending approval takes priority.
 
 Where the chat offers ask_choice, the agent can ask a question and continue working. Use one group in mode "one" for alternatives and a separate "many" group for compatible picks. Leave out a separate "None" option. Users can type "none" in the custom answer field. Mark recommended options and give a short reason. If one answer limits another, ask the first question and wait for the reply before offering the remaining valid choices. The tool only posts the card. A reply arrives as a user message, which can wait for the next turn.
+
+Use mode "text" for a free answer. With live set to true, a question shares draft answers while its thread is open. To show the same fields beside your Agent page, include the pageId returned by show_page. The fields belong to Threadlines. Page scripts cannot read them.
+
+On the host computer, open Settings > Connections and turn on "Sync draft answers" for each paired device you choose. Your ordinary drafts stay local. Threadlines combines edits to different fields, including separate boxes checked or unchecked from the same selection. If two devices change the same text or single choice, both show the first edit the host accepted. You can edit it again. Only Send shares the answers with the agent. If the draft changes during a click, that click sends nothing.
 
 Codex agents can use ask_choice with mode "many" for multiple picks. Native Codex questions allow one choice per question. Recommendations never count as answers.`,
   },

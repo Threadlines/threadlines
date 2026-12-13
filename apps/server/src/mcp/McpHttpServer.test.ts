@@ -28,6 +28,7 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import { AssistantAlerts, type AssistantAlertsShape } from "../assistants/AssistantAlerts.ts";
 import { CommandRuns } from "../commandRuns/CommandRuns.ts";
 import { DeviceService } from "../device/DeviceService.ts";
+import { ServerEnvironment } from "../environment/Services/ServerEnvironment.ts";
 import { ComputerLinkRepository } from "../links/ComputerLinkRepository.ts";
 import { OrchestrationEngineService } from "../orchestration/Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
@@ -490,9 +491,14 @@ describe("MCP endpoints", () => {
       await Effect.runPromise(mcpSessionRegistry.revoke(THREAD, scope.generation));
     }
   });
-  it.each([false, true])(
-    "posts grouped choices through the room endpoint (compact %s)",
-    async (compactDeferredTools) => {
+  it.each([
+    [false, true],
+    [true, true],
+    [false, false],
+    [true, false],
+  ] as const)(
+    "posts grouped choices through the room endpoint (compact %s, live support %s)",
+    async (compactDeferredTools, supportsLiveInput) => {
       const turnId = TurnId.make("turn-choice");
       const sessionKey = participantSessionKey(THREAD, AGENT);
       const thread = {
@@ -505,8 +511,13 @@ describe("MCP endpoints", () => {
       const scrubber = makeSecretScrubber();
       scrubber.watch("DEMO_KEY", "sample-value-do-not-show");
       const commands: OrchestrationCommand[] = [];
-      const stubs = roomServerStubs(undefined, thread, scrubber, null, (command) =>
-        Effect.sync(() => ({ sequence: commands.push(command) })),
+      const stubs = Layer.merge(
+        roomServerStubs(undefined, thread, scrubber, null, (command) =>
+          Effect.sync(() => ({ sequence: commands.push(command) })),
+        ),
+        ServerEnvironment.layerTest({
+          capabilities: { repositoryIdentity: true, threadInput: supportsLiveInput },
+        }),
       );
       await Effect.runPromise(
         Effect.scoped(
@@ -521,13 +532,15 @@ describe("MCP endpoints", () => {
             yield* Effect.addFinalizer(() =>
               mcpSessionRegistry.revoke(sessionKey, credential.generation),
             );
-            const ask = (groups: object[]) =>
+            const ask = (groups: object[], live?: boolean) =>
               Effect.promise(() =>
                 callTool(
                   `${base}/mcp/room`,
                   credential.token,
                   compactDeferredTools ? "tool_call" : "ask_choice",
-                  compactDeferredTools ? { tool: "ask_choice", arguments: { groups } } : { groups },
+                  compactDeferredTools
+                    ? { tool: "ask_choice", arguments: { groups, live } }
+                    : { groups, live },
                 ),
               );
             const layout = {
@@ -612,6 +625,31 @@ describe("MCP endpoints", () => {
                         { label: "Costs" },
                       ],
                     },
+                  ],
+                },
+              },
+            });
+            expect(commands[0]).not.toHaveProperty("activity.payload.liveInput");
+            const text = { header: "Reading", question: "What is the reading?", mode: "text" };
+            const live = yield* ask([text, extras], true);
+            if (!supportsLiveInput) {
+              expect(live.structuredContent).toMatchObject({ outcome: "refused" });
+              expect(commands).toHaveLength(1);
+              return;
+            }
+            expect(live.structuredContent).toMatchObject({ outcome: "asked_user" });
+            expect(commands[1]).toMatchObject({
+              type: "thread.activity.append",
+              activity: {
+                kind: "user-input.requested",
+                participantId: AGENT,
+                payload: {
+                  liveInput: {},
+                  responseMode: "message",
+                  isBlocking: false,
+                  questions: [
+                    { id: "choice-1", options: [] },
+                    { id: "choice-2", multiSelect: true },
                   ],
                 },
               },

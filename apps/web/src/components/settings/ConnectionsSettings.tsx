@@ -12,6 +12,7 @@ import { placeIdFromArrivalHash } from "../../appPlaceLinks";
 import { isRemotelyReachable, isTailscaleHttpsEndpoint } from "./connections/serverReach";
 import { type ReactNode, memo, useCallback, useEffect, useMemo, useState } from "react";
 import {
+  isThreadInputDevice,
   type AdvertisedEndpoint,
   type DesktopServerExposureState,
   type InboundComputerLink,
@@ -32,6 +33,7 @@ import { deviceDisplayName, deviceDisplayNames } from "../../deviceNames";
 import { openComputerRenameDialog, useComputerNaming } from "../DeviceRenameDialog";
 import { COMPUTER_LINK_ACCESS_LABELS } from "../fleet/fleetLinks.logic";
 import { DeviceAccessRow } from "./connections/DeviceAccessRow";
+import { LiveInputDeviceSwitch, useLiveInputDevices } from "./connections/LiveInputDevices";
 import { ConnectDeviceDialog } from "./connections/ConnectDeviceDialog";
 import { ConnectionStatusDot, formatAccessTimestamp } from "./connections/ConnectionStatusDot";
 import { openConnectComputerDialog } from "./connections/JoinComputerDialog";
@@ -100,6 +102,7 @@ import { useSavedEnvironmentRegistryStore } from "~/environments/runtime";
 import { useUiStateStore } from "~/uiStateStore";
 import { resolveServerConfigVersionMismatch } from "~/versionSkew";
 import { useServerConfig } from "~/rpc/serverState";
+import { getWsConnectionStatus } from "~/rpc/wsConnectionState";
 import { AssistantsSection } from "../outsideAgents/AssistantsSection";
 import { OutsideAgentsSection } from "../outsideAgents/OutsideAgentsSection";
 
@@ -871,10 +874,15 @@ export function ConnectionsSettings({
   const [desktopAccessManagementError, setDesktopAccessManagementError] = useState<string | null>(
     null,
   );
+  const [authEpoch, setAuthEpoch] = useState<number>();
   const authAccess = useAuthAccess(!isPhoneSurface && currentSessionRole === "owner", {
-    // Any fresh word from the server clears the message a failed removal left.
-    onEvent: () => setDesktopAccessManagementError(null),
+    onEvent: () => {
+      setDesktopAccessManagementError(null);
+      // The access list stays visible across reconnects. Wait for fresh sign-ins before sharing.
+      setAuthEpoch(getWsConnectionStatus().connectEpoch);
+    },
   });
+  const liveInput = useLiveInputDevices(authAccess, authEpoch);
   const desktopPairingLinks = authAccess.pairingLinks;
   const desktopClientSessions = authAccess.clientSessions;
   const isLoadingDesktopAccessManagement = authAccess.isLoading;
@@ -1350,6 +1358,7 @@ export function ConnectionsSettings({
   const devicesSection = (
     <SettingsSection
       place="connections.devices"
+      description={liveInput?.description}
       headerAction={
         otherDeviceCount >= 2 ? (
           <Button
@@ -1398,14 +1407,27 @@ export function ConnectionsSettings({
       ) : null}
       {visibleDeviceSessions.map((clientSession) => {
         if (clientSession.role !== "peer") {
+          const shownAs =
+            deviceNames.get(clientSession.sessionId) ?? deviceDisplayName(clientSession.client);
           return (
             <DeviceAccessRow
               key={clientSession.sessionId}
               clientSession={clientSession}
-              shownAs={
-                deviceNames.get(clientSession.sessionId) ?? deviceDisplayName(clientSession.client)
-              }
+              shownAs={shownAs}
               canRename={canRenameDevices}
+              updateAccess={
+                liveInput?.selection && isThreadInputDevice(clientSession) ? (
+                  <LiveInputDeviceSwitch
+                    selection={liveInput.selection}
+                    sessionId={clientSession.sessionId}
+                    shownAs={shownAs}
+                    removing={
+                      isRevokingOtherDesktopClients ||
+                      revokingDesktopClientSessionId === clientSession.sessionId
+                    }
+                  />
+                ) : null
+              }
               revokingClientSessionId={revokingDesktopClientSessionId}
               onRevokeSession={handleRevokeDesktopClientSession}
             />

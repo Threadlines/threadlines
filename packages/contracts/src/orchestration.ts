@@ -1,6 +1,7 @@
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Schema from "effect/Schema";
+import { ThreadInputVersion } from "./threadInput.ts";
 import * as SchemaIssue from "effect/SchemaIssue";
 import * as SchemaTransformation from "effect/SchemaTransformation";
 import * as Struct from "effect/Struct";
@@ -10,6 +11,7 @@ import {
   AgentPageId,
   AgentPageVersionId,
   ApprovalRequestId,
+  AuthSessionId,
   CheckpointRef,
   ChildRequestBatchId,
   ChildRequestId,
@@ -4753,8 +4755,18 @@ const ClientThreadUserInputRespondCommand = Schema.Struct({
   createdAt: IsoDateTime,
 });
 
+/** A separate wire method fails closed on hosts that predate versioned answers. */
+export const SubmitThreadInput = Schema.Struct({
+  ...ClientThreadUserInputRespondCommand.fields,
+  inputVersion: ThreadInputVersion,
+});
+export type SubmitThreadInput = typeof SubmitThreadInput.Type;
+
 const ThreadUserInputRespondCommand = Schema.Struct({
   ...ClientThreadUserInputRespondCommand.fields,
+  inputVersion: Schema.optionalKey(ThreadInputVersion),
+  /** Supplied by the authenticated connection. Never part of the transcript. */
+  inputSessionId: Schema.optionalKey(AuthSessionId),
   /**
    * See MessageSentFrom (server only: set from the connection's sign-in). An
    * answer sent back as a message (`responseMode: "message"`) is written with it.

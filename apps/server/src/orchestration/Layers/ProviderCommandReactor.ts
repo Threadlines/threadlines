@@ -19,6 +19,7 @@ import {
   EventId,
   MessageId,
   type ModelSelection,
+  type OrchestrationCommand,
   type OrchestrationEvent,
   ProviderDriverKind,
   type ProviderInteractionMode,
@@ -1116,6 +1117,8 @@ const make = Effect.gen(function* () {
     readonly requestId?: string;
     /** The command that failed, so the client that sent it can tell it apart. */
     readonly failedCommandId?: string | null | undefined;
+    /** The provider may have received this answer before the connection failed. */
+    readonly interrupted?: boolean;
   }) =>
     orchestrationEngine.dispatch({
       type: "thread.activity.append",
@@ -1131,6 +1134,7 @@ const make = Effect.gen(function* () {
           detail: secretScrubber.scrubText(input.detail).text,
           ...(input.requestId ? { requestId: input.requestId } : {}),
           ...(input.failedCommandId ? { commandId: input.failedCommandId } : {}),
+          ...(input.interrupted ? { interrupted: true } : {}),
         },
         turnId: input.turnId,
         createdAt: input.createdAt,
@@ -7215,18 +7219,43 @@ const make = Effect.gen(function* () {
       .pipe(Effect.ignoreCause({ log: true }));
   });
 
+  /** Only retry idempotent local records, never the handoff that delivered an answer. */
+  const recordAnswer = (
+    command: Extract<
+      OrchestrationCommand,
+      { type: "thread.follow-up.accept" | "thread.activity.append" }
+    >,
+  ) => Effect.suspend(() => orchestrationEngine.dispatch(command)).pipe(Effect.retry({ times: 1 }));
+
   const processUserInputResponseRequested = Effect.fn("processUserInputResponseRequested")(
     function* (
       event: Extract<ProviderIntentEvent, { type: "thread.user-input-response-requested" }>,
     ) {
-      const thread = yield* resolveThread(event.payload.threadId);
-      if (!thread) {
-        return;
-      }
-      const openQuestion = collectOpenPendingRequests(
-        thread.activities,
-        USER_INPUT_ACTIVITY_KINDS,
-      ).find((open) => open.requestId === event.payload.requestId);
+      // Archiving can win the race with this worker. Unlike deletion it keeps
+      // the draft, so report an unsent answer to release its claim on restore.
+      const readThread = () =>
+        projectionSnapshotQuery
+          .getThreadDetailById(event.payload.threadId, { includeArchived: true })
+          .pipe(Effect.map(Option.getOrUndefined));
+      const archived = () =>
+        appendProviderFailureActivity({
+          threadId: event.payload.threadId,
+          kind: "provider.user-input.respond.failed",
+          failedCommandId: event.commandId,
+          summary: "Answer not sent",
+          detail: "The thread was archived before the answer could be sent.",
+          turnId: null,
+          createdAt: event.payload.createdAt,
+          requestId: event.payload.requestId,
+        }).pipe(Effect.asVoid);
+      const thread = yield* readThread();
+      if (!thread) return;
+      if (thread.archivedAt !== null) return yield* archived();
+      const findOpenQuestion = (current: OrchestrationThread) =>
+        collectOpenPendingRequests(current.activities, USER_INPUT_ACTIVITY_KINDS).find(
+          (open) => open.requestId === event.payload.requestId,
+        );
+      const openQuestion = findOpenQuestion(thread);
       const fromOutside = event.payload.fromOutside;
       if (fromOutside !== undefined) {
         const refusal = yield* outsideAnswerRefusal(
@@ -7294,8 +7323,10 @@ const make = Effect.gen(function* () {
           requested.value.questions.every(
             (question) => composed.unanswered[question.id] === "dismissed",
           );
-        if (closedOnly) {
-          yield* orchestrationEngine.dispatch({
+        // Keep the claim through both writes. If storage stays unavailable, startup
+        // reconciles the original response without letting a later edit replace it.
+        const finish = Effect.gen(function* () {
+          yield* recordAnswer({
             type: "thread.activity.append",
             commandId: CommandId.make(`question-answer-resolved:${event.payload.requestId}`),
             threadId: thread.id,
@@ -7303,7 +7334,7 @@ const make = Effect.gen(function* () {
               id: EventId.make(`question-answer-resolved:${event.payload.requestId}`),
               kind: "user-input.resolved",
               tone: "info",
-              summary: "Questions closed",
+              summary: closedOnly ? "Questions closed" : "User input submitted",
               payload: { requestId: event.payload.requestId, answers },
               turnId: openQuestion?.activity.turnId ?? null,
               ...(answeringAgentId !== null ? { participantId: answeringAgentId } : {}),
@@ -7311,33 +7342,43 @@ const make = Effect.gen(function* () {
             },
             createdAt: event.payload.createdAt,
           });
-          return;
-        }
+          if (!closedOnly && fromOutside !== undefined) {
+            yield* noteOutsideAnswer(
+              thread,
+              fromOutside,
+              event.payload.requestId,
+              openQuestion?.activity.turnId ?? null,
+              event.payload.createdAt,
+            );
+          }
+        }).pipe(Effect.ignoreCause({ log: true }));
+        if (closedOnly) return yield* finish;
         const input = formatUserInputReply(requested.value.questions, answers);
-        const fail = (detail: string) =>
+        const fail = (detail: string, interrupted = false) =>
           appendProviderFailureActivity({
             threadId: thread.id,
             kind: "provider.user-input.respond.failed",
             failedCommandId: event.commandId,
-            summary: "Could not send answer",
+            summary: interrupted ? "Could not confirm answer" : "Could not send answer",
             detail,
+            interrupted,
             turnId: openQuestion?.activity.turnId ?? null,
             createdAt: event.payload.createdAt,
             requestId: event.payload.requestId,
-          });
+          }).pipe(Effect.asVoid);
         if (!input) return yield* fail("Answer each question before submitting.");
 
         // A stable message id lets a replay finish projection without sending
         // the same answer twice after it has reached the transcript or queue.
         const messageId = questionAnswerMessageId(event.payload.requestId);
+        const hasAnswer = (current: OrchestrationThread) =>
+          current.messages.some((message) => message.role === "user" && message.id === messageId) ||
+          current.queuedFollowUps?.some((queued) => queued.messageId === messageId);
         yield* Effect.gen(function* () {
-          if (
-            !thread.messages.some((message) => message.id === messageId) &&
-            !thread.queuedFollowUps?.some((queued) => queued.messageId === messageId)
-          ) {
+          if (!hasAnswer(thread)) {
             const activeTurnId =
               thread.session?.status === "running" ? thread.session.activeTurnId : null;
-            let delivery: "start" | "steered" | "queue" = "start";
+            let delivery: "start" | "steered" | "queue" | "uncertain" = "start";
             const holderId = sessionSlotParticipantId(thread.session);
             if (
               activeTurnId &&
@@ -7369,17 +7410,37 @@ const make = Effect.gen(function* () {
                 })
                 .pipe(
                   Effect.as("steered" as const),
-                  Effect.catchCause((cause) => {
-                    // Only an explicit rejection proves the answer wasn't delivered.
-                    const rejection = steerRejectionIn(cause);
-                    if (rejection === undefined) return Effect.failCause(cause);
-                    return Effect.succeed(
-                      rejection === "turn-finishing" ? ("queue" as const) : ("start" as const),
-                    );
-                  }),
+                  Effect.catchCause(
+                    (
+                      cause,
+                    ): Effect.Effect<"queue" | "start" | "uncertain", ProviderServiceError> => {
+                      // Only an explicit rejection proves the answer wasn't delivered.
+                      const rejection = steerRejectionIn(cause);
+                      if (rejection === undefined) {
+                        if (Cause.hasInterruptsOnly(cause)) return Effect.failCause(cause);
+                        return Effect.logWarning("Could not confirm delivery of a steered answer", {
+                          threadId: thread.id,
+                          detail: formatFailureDetail(cause),
+                        }).pipe(Effect.as("uncertain" as const));
+                      }
+                      return Effect.succeed(
+                        rejection === "turn-finishing" ? ("queue" as const) : ("start" as const),
+                      );
+                    },
+                  ),
                 );
+              if (delivery === "uncertain") {
+                // Retry only the warning with its original command id. If both
+                // writes fail, leave the claim for startup recovery.
+                return yield* fail(
+                  "Threadlines could not confirm delivery. Check the chat before sending again.",
+                  true,
+                ).pipe(Effect.retry({ times: 1 }), Effect.ignoreCause({ log: true }));
+              }
               if (delivery === "steered") {
-                yield* orchestrationEngine.dispatch({
+                // A confirmed steer is final. Even if its transcript write
+                // fails, record the resolution so restart cannot reopen it.
+                return yield* recordAnswer({
                   type: "thread.follow-up.accept",
                   commandId: CommandId.make(`question-answer-accepted:${event.payload.requestId}`),
                   threadId: thread.id,
@@ -7398,22 +7459,25 @@ const make = Effect.gen(function* () {
                       }
                     : {}),
                   createdAt: event.payload.createdAt,
-                });
-              } else if (delivery === "start") {
+                }).pipe(Effect.ignoreCause({ log: true }), Effect.andThen(finish));
+              } else {
                 // The provider may finish between displaying the question and receiving
                 // its answer. Only release the exact turn it rejected.
-                const latestThread = yield* resolveThread(thread.id);
-                const latestSession = latestThread?.session;
+                const latestThread = yield* readThread();
+                if (!latestThread || !findOpenQuestion(latestThread)) return;
+                if (latestThread.archivedAt !== null) return yield* archived();
+                const latestSession = latestThread.session;
                 if (
                   latestSession?.status === "interrupted" ||
                   explicitlyStoppedThreads.has(thread.id)
                 ) {
-                  return;
+                  // Choice cards outlive Stop. Release this attempt without restarting the turn.
+                  return yield* fail("The turn was interrupted. Submit your answer again.");
                 }
                 if (latestSession?.activeTurnId && latestSession.activeTurnId !== activeTurnId) {
                   return yield* fail("The active turn changed. Submit your answer again.");
                 }
-                if (latestSession?.activeTurnId === activeTurnId) {
+                if (delivery === "start" && latestSession?.activeTurnId === activeTurnId) {
                   yield* setThreadSession({
                     threadId: thread.id,
                     session: {
@@ -7455,7 +7519,8 @@ const make = Effect.gen(function* () {
               // question. An outside agent's ceiling is checked again at launch.
               yield* orchestrationEngine.dispatch({
                 type: "thread.turn.start",
-                commandId: CommandId.make(`question-answer-start:${event.payload.requestId}`),
+                // A rejected command receipt belongs to this attempt. The message id stays stable.
+                commandId: CommandId.make(`question-answer-start:${event.eventId}`),
                 threadId: thread.id,
                 message: { messageId, role: "user", text: input, attachments: [] },
                 runtimeMode: thread.runtimeMode,
@@ -7478,32 +7543,21 @@ const make = Effect.gen(function* () {
               });
             }
           }
-          yield* orchestrationEngine.dispatch({
-            type: "thread.activity.append",
-            commandId: CommandId.make(`question-answer-resolved:${event.payload.requestId}`),
-            threadId: thread.id,
-            activity: {
-              id: EventId.make(`question-answer-resolved:${event.payload.requestId}`),
-              kind: "user-input.resolved",
-              tone: "info",
-              summary: "User input submitted",
-              payload: { requestId: event.payload.requestId, answers },
-              turnId: openQuestion?.activity.turnId ?? null,
-              ...(answeringAgentId !== null ? { participantId: answeringAgentId } : {}),
-              createdAt: event.payload.createdAt,
-            },
-            createdAt: event.payload.createdAt,
-          });
-          if (fromOutside !== undefined) {
-            yield* noteOutsideAnswer(
-              thread,
-              fromOutside,
-              event.payload.requestId,
-              openQuestion?.activity.turnId ?? null,
-              event.payload.createdAt,
+          yield* finish;
+        }).pipe(
+          Effect.catchCause((cause) => {
+            if (Cause.hasInterruptsOnly(cause)) return Effect.failCause(cause);
+            // A lost acknowledgment can follow a committed queue entry or turn.
+            // Keep the original claim if we cannot check whether the write landed.
+            return readThread().pipe(
+              Effect.flatMap((latest) => {
+                if (!latest || !findOpenQuestion(latest)) return Effect.void;
+                return hasAnswer(latest) ? finish : fail(formatFailureDetail(cause));
+              }),
+              Effect.ignoreCause({ log: true }),
             );
-          }
-        }).pipe(Effect.catchCause((cause) => fail(formatFailureDetail(cause))));
+          }),
+        );
         return;
       }
       const hasSession = thread.session && thread.session.status !== "stopped";
@@ -9732,7 +9786,21 @@ const make = Effect.gen(function* () {
         yield* processApprovalResponseRequested(event);
         return;
       case "thread.user-input-response-requested":
-        yield* processUserInputResponseRequested(event);
+        // A failed lookup before delivery must release the same claim as a provider refusal.
+        yield* processUserInputResponseRequested(event).pipe(
+          Effect.tapError(() =>
+            appendProviderFailureActivity({
+              threadId: event.payload.threadId,
+              kind: "provider.user-input.respond.failed",
+              failedCommandId: event.commandId,
+              summary: "Could not send answer",
+              detail: "The answer could not be processed. Check the chat before trying again.",
+              turnId: null,
+              createdAt: event.payload.createdAt,
+              requestId: event.payload.requestId,
+            }),
+          ),
+        );
         return;
       case "thread.activity-appended":
         yield* processPendingRequestActivityAppended(event);

@@ -89,7 +89,9 @@ import { useTerminalStateStore } from "../../terminalStateStore";
 import { formatDateAndTime } from "../../timestampFormat";
 import { AppAtomRegistryProvider, resetAppAtomRegistryForTests } from "../../rpc/atomRegistry";
 import { resetServerStateForTests, setServerConfigSnapshot } from "../../rpc/serverState";
+import type { WsRpcClient } from "../../rpc/wsRpcClient";
 import {
+  recordWsConnectionClosed,
   recordWsConnectionOpened,
   resetWsConnectionStateForTests,
 } from "../../rpc/wsConnectionState";
@@ -682,6 +684,11 @@ const outsideAgentsHarness = vi.hoisted(() => {
   };
 });
 
+const liveInputHarness = vi.hoisted(() => ({
+  devices: vi.fn<WsRpcClient["threadInput"]["devices"]>(),
+  setDevice: vi.fn<WsRpcClient["threadInput"]["setDevice"]>(),
+}));
+
 vi.mock("../../environments/runtime", () => {
   const primaryConnection = {
     kind: "primary" as const,
@@ -703,6 +710,7 @@ vi.mock("../../environments/runtime", () => {
       },
       providerAuth: providerAuthHarness.client,
       relay: relayAccessHarness.client,
+      threadInput: liveInputHarness,
       outsideAgents: outsideAgentsHarness.client,
     },
     ensureBootstrapped: async () => undefined,
@@ -2226,6 +2234,260 @@ describe("GeneralSettingsPanel observability", () => {
     await expect
       .element(page.getByRole("button", { name: "Remove all", exact: true }))
       .not.toBeDisabled();
+  });
+
+  describe("live question drafts", () => {
+    const base = createBaseServerConfig();
+    const config = {
+      ...base,
+      environment: {
+        ...base.environment,
+        capabilities: { ...base.environment.capabilities, threadInput: true, deviceNames: true },
+      },
+    };
+    const credentials = {
+      issuedAt: "2036-04-05T00:00:00.000Z",
+      expiresAt: "2036-05-05T00:00:00.000Z",
+    };
+    const host = makeClientSession({
+      ...credentials,
+      sessionId: "desktop",
+      subject: "desktop-bootstrap",
+      role: "owner",
+      method: "browser-session-cookie",
+      current: true,
+      connected: true,
+    });
+    const phone = makeClientSession({
+      ...credentials,
+      sessionId: "phone",
+      subject: "relay-device",
+      role: "client",
+      method: "bearer-session-token",
+      client: { label: "Kitchen phone", deviceType: "mobile" },
+      current: false,
+      connected: true,
+    });
+    const tablet = makeClientSession({
+      ...credentials,
+      sessionId: "tablet",
+      subject: "one-time-token",
+      role: "client",
+      method: "bearer-session-token",
+      client: { label: "Tablet", deviceType: "tablet" },
+      current: false,
+      connected: false,
+    });
+    const toggle = (name = "Kitchen phone") =>
+      page.getByRole("switch", { name: `Sync draft answers with ${name}`, exact: true });
+    const { devices, setDevice } = liveInputHarness;
+    const stop = vi.fn();
+    beforeEach(() => {
+      window.desktopBridge = createDesktopBridgeStub();
+      writePrimaryEnvironmentDescriptor(config.environment);
+      recordWsConnectionOpened();
+      setServerConfigSnapshot(config);
+      devices.mockReset().mockReturnValue(stop.mockClear());
+      setDevice.mockReset().mockResolvedValue(undefined);
+      authAccessHarness.setSnapshot({ pairingLinks: [], clientSessions: [host, phone, tablet] });
+    });
+    afterEach(() => resetPrimaryEnvironmentDescriptorForTests());
+
+    async function showDevices() {
+      mounted = await renderWithTestRouter(
+        <TestAppProviders>
+          <div className="bg-background text-foreground">
+            <ConnectionsSettings />
+          </div>
+        </TestAppProviders>,
+      );
+      await expect.element(page.getByText("Kitchen phone", { exact: true })).toBeVisible();
+    }
+
+    it("shares only with selected paired sign-ins and confirms changes from the stream", async () => {
+      const extra = (id: string, subject: string, role: typeof phone.role) => ({
+        ...phone,
+        sessionId: AuthSessionId.make(id),
+        client: { ...phone.client, label: id },
+        role,
+        subject,
+      });
+      authAccessHarness.setSnapshot({
+        pairingLinks: [],
+        clientSessions: [
+          host,
+          phone,
+          tablet,
+          extra("Laptop", "owner-bootstrap", "owner"),
+          extra("Peer", "relay-device", "peer"),
+          extra("CLI", "issued", "client"),
+          extra("Bridge", "desktop-bootstrap", "owner"),
+          { ...extra("Browser", "one-time-token", "client"), method: "browser-session-cookie" },
+          { ...extra("Web owner", "owner-bootstrap", "owner"), method: "browser-session-cookie" },
+          {
+            ...extra("CLI relay", "relay-device", "client"),
+            client: { label: "CLI relay", deviceType: "bot" },
+          },
+        ],
+      });
+      await showDevices();
+      await vi.waitFor(() => expect(devices).toHaveBeenCalledTimes(1));
+      await expect.element(toggle()).not.toBeInTheDocument();
+      const [publish] = devices.mock.calls[0]!;
+      publish([tablet.sessionId]);
+      await expect.element(toggle()).not.toBeChecked();
+      await expect.element(toggle("Tablet")).toBeChecked();
+      await expect.element(toggle("Laptop")).not.toBeChecked();
+      await expect.element(toggle("Browser")).not.toBeChecked();
+      await expect.element(toggle("Web owner")).not.toBeChecked();
+      await expect.element(toggle("CLI relay")).not.toBeInTheDocument();
+      expect(page.getByRole("switch", { name: /Sync draft answers/ }).all()).toHaveLength(5);
+
+      let finish!: () => void;
+      setDevice.mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve) => {
+            finish = resolve;
+          }),
+      );
+      await toggle().click();
+      expect(setDevice).toHaveBeenCalledExactlyOnceWith({
+        sessionId: phone.sessionId,
+        allowed: true,
+      });
+      await expect.element(toggle()).toBeDisabled();
+      await expect.element(toggle()).not.toBeChecked();
+      publish([phone.sessionId, tablet.sessionId]);
+      publish([tablet.sessionId]);
+      finish();
+      await expect.element(toggle()).toBeEnabled();
+      await expect.element(toggle()).not.toBeChecked();
+      setDevice.mockRejectedValueOnce(new Error("unavailable"));
+      await toggle("Tablet").click();
+      await expect.element(page.getByText(/Couldn’t confirm the change/)).toBeVisible();
+      await expect.element(toggle("Tablet")).toBeChecked();
+      await toggle("Tablet").click();
+      expect(setDevice).toHaveBeenLastCalledWith({ sessionId: tablet.sessionId, allowed: false });
+      await expect.element(toggle("Tablet")).toBeDisabled();
+      await expect.element(toggle("Tablet")).toBeChecked();
+      publish([]);
+      await expect.element(toggle("Tablet")).toBeEnabled();
+      await expect.element(toggle("Tablet")).not.toBeChecked();
+      await expect.element(page.getByText(/Couldn’t confirm the change/)).not.toBeInTheDocument();
+      authAccessHarness.emitClientRemoved(phone.sessionId);
+      await expect.element(toggle()).not.toBeInTheDocument();
+    });
+
+    it("requires a desktop owner and the same capable primary computer", async () => {
+      setServerConfigSnapshot(base);
+      await showDevices();
+      expect(devices).not.toHaveBeenCalled();
+      writePrimaryEnvironmentDescriptor({
+        ...config.environment,
+        environmentId: EnvironmentId.make("other"),
+      });
+      setServerConfigSnapshot(config);
+      await expect.element(page.getByTestId("device-rename-phone")).toBeVisible();
+      expect(devices).not.toHaveBeenCalled();
+      authAccessHarness.emitClientUpserted({
+        ...host,
+        subject: "owner-bootstrap",
+        method: "bearer-session-token",
+      });
+      writePrimaryEnvironmentDescriptor(config.environment);
+      await expect.element(toggle()).not.toBeInTheDocument();
+      authAccessHarness.emitClientUpserted({ ...host, subject: "loopback-browser-dev" });
+      authAccessHarness.emitClientRemoved(tablet.sessionId);
+      await expect.element(page.getByText("Tablet", { exact: true })).not.toBeInTheDocument();
+      expect(devices).not.toHaveBeenCalled();
+      authAccessHarness.emitClientUpserted(host);
+      await vi.waitFor(() => expect(devices).toHaveBeenCalledTimes(1));
+      devices.mock.calls[0]![0]([phone.sessionId]);
+      await expect.element(toggle()).toBeChecked();
+      writePrimaryEnvironmentDescriptor(base.environment);
+      await expect.element(toggle()).not.toBeInTheDocument();
+      await vi.waitFor(() => expect(stop).toHaveBeenCalledOnce());
+    });
+
+    it("keeps the selection off a browser-served owner's device list", async () => {
+      Reflect.deleteProperty(window, "desktopBridge");
+      vi.stubGlobal("fetch", async () =>
+        Response.json({ authenticated: true, role: "owner", auth: base.auth }),
+      );
+      await showDevices();
+      expect(devices).not.toHaveBeenCalled();
+      await expect.element(toggle()).not.toBeInTheDocument();
+    });
+
+    it("drops stale selections across retries and waits for fresh config and auth after reconnect", async () => {
+      await showDevices();
+      await vi.waitFor(() => expect(devices).toHaveBeenCalledOnce());
+      const [old, options] = devices.mock.calls[0]!;
+      old([phone.sessionId]);
+      await expect.element(toggle()).toBeChecked();
+      options?.onRetry?.(new Error("offline"), 1);
+      await expect.element(toggle()).not.toBeInTheDocument();
+      await expect.element(page.getByText(/Reconnecting to check/)).toBeVisible();
+      options?.onResubscribe?.();
+      old([]);
+      await expect.element(toggle()).not.toBeChecked();
+      recordWsConnectionClosed();
+      await expect.element(toggle()).not.toBeInTheDocument();
+      await vi.waitFor(() => expect(stop).toHaveBeenCalledOnce());
+      recordWsConnectionOpened();
+      setServerConfigSnapshot(config);
+      old([phone.sessionId]);
+      await expect.element(page.getByText(/Reconnecting to check/)).toBeVisible();
+      expect(devices).toHaveBeenCalledOnce();
+      authAccessHarness.emitSnapshot();
+      await vi.waitFor(() => expect(devices).toHaveBeenCalledTimes(2));
+      devices.mock.calls[1]![0]([]);
+      old([phone.sessionId]);
+      await expect.element(toggle()).not.toBeChecked();
+      // The auth snapshot can also be first. A previous socket's config isn't enough.
+      recordWsConnectionOpened();
+      authAccessHarness.emitSnapshot();
+      await expect.element(toggle()).not.toBeInTheDocument();
+      expect(devices).toHaveBeenCalledTimes(2);
+      setServerConfigSnapshot(config);
+      await vi.waitFor(() => expect(devices).toHaveBeenCalledTimes(3));
+      devices.mock.calls[2]![0]([phone.sessionId]);
+      await expect.element(toggle()).toBeChecked();
+      expect(setDevice).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      { theme: "light", width: 850 },
+      { theme: "dark", width: 390 },
+    ])("fits the $theme $width px device list", async ({ theme, width }) => {
+      await import("@fontsource-variable/schibsted-grotesk/index.css");
+      await import("@fontsource-variable/cascadia-mono/index.css");
+      const { innerWidth, innerHeight } = window;
+      const root = document.documentElement;
+      const wasDark = root.classList.contains("dark");
+      onTestFinished(() => {
+        root.classList.toggle("dark", wasDark);
+        return page.viewport(innerWidth, innerHeight);
+      });
+      await page.viewport(width, 960);
+      root.classList.toggle("dark", theme === "dark");
+      devices.mockImplementation((publish) => {
+        publish([phone.sessionId]);
+        return stop;
+      });
+      await showDevices();
+      await expect.element(toggle()).toBeChecked();
+      await waitForProductionStyles();
+      await document.fonts.ready;
+      const group = toggle()
+        .element()
+        .closest<HTMLElement>('section[data-place="connections.devices"]')!;
+      expect(group.scrollWidth).toBeLessThanOrEqual(group.clientWidth);
+      await page.screenshot({
+        element: group,
+        path: `__screenshots__/live-question-devices-${theme}-${width}.png`,
+      });
+    });
   });
 
   it("renames this computer and tells apart, then renames, two phones", async () => {

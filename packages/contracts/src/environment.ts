@@ -400,6 +400,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
    * one without it.
    */
   projectContext: Schema.optionalKey(Schema.Boolean),
+  /** Native live questions and the owner's device selection. */
+  threadInput: Schema.optionalKey(Schema.Boolean),
   /**
    * The Device tab and Settings → Devices (`device.*`, docs/design/devices.md).
    * Older servers omit it; clients then hide the Device tab, its keybinding,

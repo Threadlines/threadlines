@@ -1,6 +1,10 @@
 /** The same decision must work without relying on a provider-specific form callback. */
 import {
+  AgentPageId,
+  AgentPageVersionId,
   EventId,
+  type OrchestrationAgentPage,
+  ThreadParticipantId,
   type OrchestrationCommand,
   type OrchestrationThread,
   type OrchestrationThreadActivity,
@@ -43,7 +47,7 @@ const group = {
 const input = { groups: [group] } as const;
 
 /** A projection that can lag the caller and replay the same command. */
-function harness(live = true) {
+function harness(live = true, supportsLiveInput = true) {
   const calls: OrchestrationCommand[] = [];
   const activities: OrchestrationThreadActivity[] = [];
   const thread = {
@@ -51,9 +55,11 @@ function harness(live = true) {
     archivedAt: null,
     deletedAt: null,
     activities,
+    pages: new Array<OrchestrationAgentPage>(),
     session: { status: "running", activeTurnId: TurnId.make("first"), participantId: null },
   };
   const ask = makeChoiceToolHandler({
+    supportsLiveInput,
     engine: { dispatch: (command) => Effect.sync(() => ({ sequence: calls.push(command) })) },
     readThread: () =>
       Effect.succeed({
@@ -119,6 +125,65 @@ describe("ask_choice", () => {
     thread.session.status = "stopped";
     expect((await post()).outcome).toBe("refused");
     expect(calls).toEqual([]);
+  });
+
+  it("refuses unsupported live questions before opening a card and still accepts ordinary questions", async () => {
+    const { post, calls } = harness(true, false);
+    const scope = { ...caller, pages: true };
+    for (const body of [
+      { ...input, live: true },
+      { ...input, live: true, pageId: "11111111-1111-4111-8111-111111111111" },
+    ]) {
+      expect(await post(scope, body)).toMatchObject({
+        outcome: "refused",
+        detail: expect.stringContaining("ordinary question"),
+      });
+    }
+    expect(calls).toHaveLength(0);
+    expect((await post()).outcome).toBe("asked_user");
+    expect(calls[0]).not.toHaveProperty("activity.payload.liveInput");
+  });
+
+  it("keeps a private question distinct from a live one, even with identical fields", async () => {
+    const { post, calls } = harness();
+    const text = { header: "Reading", mode: "text", question: "Which reading?" } as const;
+    const groups = [text, group];
+    expect((await post(caller, { groups })).outcome).toBe("asked_user");
+    expect((await post(caller, { groups, live: true })).outcome).toBe("asked_user");
+    expect(calls[1]?.commandId).not.toEqual(calls[0]?.commandId);
+    expect(calls[0]).not.toHaveProperty("activity.payload.liveInput");
+    expect(calls[1]).toHaveProperty("activity.payload.liveInput", {});
+  });
+
+  it("only attaches fields to the caller's latest page with page access and opt-in", async () => {
+    const { post, calls, thread } = harness();
+    const pageId = AgentPageId.make("11111111-1111-4111-8111-111111111111");
+    const versionId = AgentPageVersionId.make("22222222-2222-4222-8222-222222222222");
+    const createdAt = "2026-01-01T00:00:00.000Z";
+    const page = {
+      pageId,
+      versionId,
+      version: 1,
+      participantId: null,
+      kind: "html",
+      title: "My page",
+      height: 360,
+      turnId: TurnId.make("first"),
+      createdAt,
+      updatedAt: createdAt,
+    } satisfies OrchestrationAgentPage;
+    const scope = { ...caller, pages: true };
+    const body = { ...input, live: true, pageId };
+    expect((await post(scope, body)).outcome).toBe("refused");
+    thread.pages.push(page);
+    expect((await post(caller, body)).outcome).toBe("not_allowed");
+    expect((await post(scope, { ...body, live: false })).outcome).toBe("refused");
+    thread.pages.push({ ...page, version: 2, participantId: ThreadParticipantId.make("neighbor") });
+    expect((await post(scope, body)).outcome).toBe("refused");
+    expect(calls).toHaveLength(0);
+    thread.pages.pop();
+    expect((await post(scope, body)).outcome).toBe("asked_user");
+    expect(calls[0]).toHaveProperty("activity.payload.liveInput.page", { pageId, versionId });
   });
 
   it("preserves one card on retries, with no reopening after the user answers", async () => {

@@ -125,6 +125,7 @@ import { MoveQueue } from "./moves/MoveQueue.ts";
 import { ThreadMoves } from "./moves/ThreadMoves.ts";
 import { ProjectSetups } from "./projectSetup/ProjectSetups.ts";
 import { ProjectContext } from "./projectContext/ProjectContext.ts";
+import { ThreadInputsLive } from "./threadInput/ThreadInputs.ts";
 import { ProjectSetupSource } from "./projectSetup/ProjectSetupSource.ts";
 import { resolveAttachmentRelativePath } from "./attachmentPaths.ts";
 import {
@@ -877,6 +878,7 @@ const buildAppUnderTest = (options?: {
           // scan only runs when asked.
           PreviewTunnel.layer,
           LocalServers.layer,
+          ThreadInputsLive,
           // Pages are tested on their own (AgentPages.test.ts); here only the
           // endpoint and the read route need something to call.
           Layer.mock(AgentPages)({
@@ -4192,6 +4194,65 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       const persisted = yield* fs.readFileString(path.join(workspaceDir, "nested", "created.txt"));
       assert.equal(persisted, "written-by-rpc");
     }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  );
+
+  it.effect(
+    "only the live submit RPC supplies revision and authenticated session to the command queue",
+    () =>
+      Effect.gen(function* () {
+        const commands: OrchestrationCommand[] = [];
+        yield* buildAppUnderTest({
+          layers: {
+            orchestrationEngine: {
+              dispatch: (command) => Effect.sync(() => ({ sequence: commands.push(command) })),
+              readEvents: () => Stream.empty,
+            },
+          },
+        });
+        const url = yield* getWsServerUrl("/ws");
+        const key = { threadId: ThreadId.make("form"), requestId: ApprovalRequestId.make("there") };
+        const inputVersion = { revision: 3, accessId: "access" };
+        const command = {
+          ...key,
+          type: "thread.user-input.respond" as const,
+          commandId: CommandId.make("from-host"),
+          answers: { item: "33" },
+          createdAt: "2026-01-01T00:00:00.000Z",
+          inputVersion,
+          inputSessionId: "untrusted",
+        };
+        yield* Effect.scoped(
+          withWsRpcClient(url, (client) =>
+            Effect.gen(function* () {
+              const selected = yield* Stream.runHead(client[WS_METHODS.threadInputDevices]({}));
+              assert.deepEqual(Option.getOrThrow(selected), []);
+              const state = yield* Stream.runHead(client[WS_METHODS.threadInputSubscribe](key));
+              assert.deepEqual(Option.getOrThrow(state), { state: "closed" });
+              const edit = yield* client[WS_METHODS.threadInputEdit]({
+                ...key,
+                accessId: "access",
+                field: { questionId: "item", revision: 0, value: { text: "private" } },
+              });
+              assert.deepEqual(edit, { saved: false, current: { state: "closed" } });
+              assert.deepEqual(commands, []);
+              yield* client[ORCHESTRATION_WS_METHODS.dispatchCommand](command);
+              yield* client[WS_METHODS.threadInputSubmit]({
+                ...command,
+                commandId: CommandId.make("send"),
+              });
+            }),
+          ),
+        );
+        const [legacy, live] = commands;
+        assert.ok(legacy?.type === "thread.user-input.respond");
+        assert.equal(legacy.inputSessionId, undefined);
+        assert.equal(legacy.inputVersion, undefined);
+        assert.ok(live?.type === "thread.user-input.respond");
+        assert.ok(live.inputSessionId);
+        assert.notEqual(String(live.inputSessionId), "untrusted");
+        assert.deepEqual(live.inputVersion, inputVersion);
+        assert.deepEqual(live.sentFrom, { kind: "computer", place: "here" });
+      }).pipe(Effect.provide(NodeHttpServer.layerTest)),
   );
 
   it.effect("creates a missing workspace root during websocket project.create dispatch", () =>
