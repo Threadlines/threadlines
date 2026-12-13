@@ -443,6 +443,10 @@
       "types": "./src/threadAutoArchive.ts",
       "import": "./src/threadAutoArchive.ts"
     },
+    "./threadActionRequest": {
+      "types": "./src/threadActionRequest.ts",
+      "import": "./src/threadActionRequest.ts"
+    },
     "./uuid": {
       "types": "./src/uuid.ts",
       "import": "./src/uuid.ts"

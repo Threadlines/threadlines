@@ -5,6 +5,8 @@ import { ServerConfig } from "../config.ts";
 import { BROWSER_CLIP_CHUNK_BYTES } from "@threadlines/contracts";
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import {
+  EMPTY_AGENT_REQUEST_STATE,
+  EMPTY_CHILD_REQUEST_STATE,
   type OrchestrationCommand,
   SideTurnId,
   ThreadId,
@@ -237,6 +239,7 @@ const roomServerStubs = (
   secretScrubber: SecretScrubberShape = makeSecretScrubber(),
   project: object | null = null,
   dispatch: (command: OrchestrationCommand) => Effect.Effect<{ sequence: number }> = unused,
+  listThreadShells: (query: unknown) => Effect.Effect<ReadonlyArray<object>> = unused,
 ) =>
   Layer.mergeAll(
     Layer.succeed(OrchestrationEngineService, {
@@ -249,6 +252,7 @@ const roomServerStubs = (
     Layer.succeed(ProjectionSnapshotQuery, {
       getThreadDetailById: () => Effect.succeed(Option.some(thread)),
       getThreadShellById: () => Effect.succeed(Option.some(thread)),
+      listThreadShells,
       getProjectShellById: () => Effect.succeed(Option.fromNullishOr(project)),
     } as never),
     Layer.succeed(ProviderRegistry, { getProviders: Effect.succeed([]) } as never),
@@ -643,6 +647,8 @@ describe("MCP endpoints", () => {
             listTools(`${base}/mcp/room`, credential.token),
           );
           expect("tools" in listed && listed.tools).not.toContain("ask_choice");
+          expect("tools" in listed && listed.tools).not.toContain("thread_request_action");
+          expect("tools" in listed && listed.tools).not.toContain("thread_archived");
           const tooLong = yield* Effect.promise(() =>
             callTool(`${base}/mcp/room`, credential.token, "thread_peer_send", {
               threadId: "peer-target",
@@ -736,6 +742,11 @@ describe("MCP endpoints", () => {
             stop: await callTool(`${base}/mcp/room`, agent.token, "thread_stop", {
               threadId: "child-1",
             }),
+            archive: await callTool(`${base}/mcp/room`, agent.token, "thread_request_action", {
+              threadId: "self",
+              action: "archive",
+            }),
+            archived: await callTool(`${base}/mcp/room`, agent.token, "thread_archived"),
             guide: await callTool(`${base}/mcp/room`, agent.token, "app_guide", {}),
             browser: await callTool(`${base}/mcp`, agent.token, "browser_status", {}),
             ownRead: await callTool(`${base}/mcp/room`, agent.token, "room_agents"),
@@ -744,6 +755,14 @@ describe("MCP endpoints", () => {
             }),
           }));
           const limited = "Grok Bot's work ran in this agent's session";
+          expect(result.archive.structuredContent).toMatchObject({
+            outcome: "refused",
+            detail: expect.stringContaining(limited),
+          });
+          expect(result.archived.structuredContent).toMatchObject({
+            outcome: "refused",
+            threads: [],
+          });
           expect(result.stop.structuredContent).toMatchObject({
             outcome: "refused",
             detail: expect.stringContaining(limited),
@@ -875,7 +894,12 @@ describe("MCP endpoints", () => {
             [...ROOM_TOOL_NAMES].toSorted(),
           );
           expect("tools" in result.scheduledRunRoom ? result.scheduledRunRoom.tools : []).toEqual(
-            [...ROOM_TOOL_NAMES, "scheduled_run_finish"].toSorted(),
+            [
+              ...ROOM_TOOL_NAMES.filter(
+                (name) => name !== "thread_request_action" && name !== "thread_archived",
+              ),
+              "scheduled_run_finish",
+            ].toSorted(),
           );
           expect("tools" in result.reviewerRoom ? result.reviewerRoom.tools : []).toEqual([
             "room_diff",
@@ -994,6 +1018,100 @@ describe("MCP endpoints", () => {
         }),
       ).pipe(onLoopback),
     );
+  });
+
+  it("delivers the same unconfirmed thread actions through native and compact tools", async () => {
+    const projectId = "project-1";
+    const at = "2026-10-12T00:00:00.000Z";
+    const turnId = "turn-1";
+    const archived = { threadId: "restorable", title: "Project test", archivedAt: at };
+    const thread = {
+      ...ROOM_THREAD,
+      projectId,
+      participants: [],
+      activities: [],
+      archivedAt: null,
+      deletedAt: null,
+      agentRequests: EMPTY_AGENT_REQUEST_STATE,
+      childRequests: EMPTY_CHILD_REQUEST_STATE,
+      parentThreadId: null,
+      attachedToParent: false,
+      messages: [
+        {
+          id: "user-1",
+          role: "user",
+          text: "Manage threads",
+          turnId: null,
+          streaming: false,
+          composer: "typed",
+          createdAt: at,
+          updatedAt: at,
+        },
+      ],
+      session: { status: "running", participantId: null, activeTurnId: turnId },
+      latestTurn: { state: "running", turnId, startedAt: at, requestedAt: at },
+    };
+    const commands: OrchestrationCommand[] = [];
+    const stubs = roomServerStubs(
+      undefined,
+      thread,
+      undefined,
+      null,
+      (command) => Effect.sync(() => ({ sequence: commands.push(command) })),
+      (query) =>
+        Effect.sync(() => {
+          expect(query).toEqual({ projectIds: [projectId], includeArchived: true });
+          return [{ ...archived, id: archived.threadId, projectId, branch: "hidden" }];
+        }),
+    );
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const base = yield* serve(McpRoomServer.layer.pipe(Layer.provide(stubs)));
+          for (const compact of [false, true]) {
+            const agent = yield* mcpSessionRegistry.credentialFor({
+              sessionKey: THREAD,
+              browser: false,
+              room: true,
+              compactDeferredTools: compact,
+            });
+            const call = (tool: string, input: object) =>
+              Effect.promise(() =>
+                callTool(
+                  `${base}/mcp/room`,
+                  agent.token,
+                  compact ? "tool_call" : tool,
+                  compact ? { tool, arguments: input } : input,
+                ),
+              );
+            const lookup = yield* call("thread_archived", { title: "test" });
+            expect(lookup.structuredContent).toEqual({ outcome: "ok", threads: [archived] });
+            const inputs = [
+              { threadId: "self", action: "archive" },
+              { threadId: "another", action: "archive" },
+              { threadId: archived.threadId, action: "unarchive" },
+              { threadId: "self", action: "delete" },
+              { threadId: "another", action: "delete" },
+              { threadId: archived.threadId, action: "delete" },
+            ];
+            for (const input of inputs) {
+              const request = yield* call("thread_request_action", input);
+              expect(request).toMatchObject({ structuredContent: { outcome: "requested" } });
+              expect(commands.at(-1)).toMatchObject({
+                type: "thread.action.request",
+                threadId: THREAD,
+                callerTurnId: turnId,
+                action: input.action,
+                targetThreadId: input.threadId === "self" ? THREAD : input.threadId,
+              });
+            }
+            yield* mcpSessionRegistry.revoke(THREAD, agent.generation);
+          }
+        }),
+      ).pipe(onLoopback),
+    );
+    expect(commands).toHaveLength(12);
+    expect(new Set(commands.map((command) => command.commandId)).size).toBe(commands.length);
   });
 
   it("hides thread_move, alert_assistants, and project_note_read when prerequisites are absent, and lists them when present", async () => {
@@ -1515,6 +1633,8 @@ describe("MCP endpoints", () => {
           expect(listedDeferredNames).toContain("schedule_create");
           expect(listedDeferredNames).toContain("settings_change");
           expect(listedDeferredNames).toContain("ask_choice");
+          expect(listedDeferredNames).toContain("thread_request_action");
+          expect(listedDeferredNames).toContain("thread_archived");
           expect(listedDeferredNames).not.toContain("room_review");
           expect(listedDeferredNames).not.toContain("app_guide");
 
