@@ -92,19 +92,71 @@ export function accountDrafts(
     };
   });
 
+  return applyDisambiguators(items);
+}
+
+function applyDisambiguators(items: readonly AccountDraft[]): AccountDraft[] {
   const nameCounts = new Map<string, number>();
   for (const item of items) {
     const key = item.name.trim().toLowerCase();
     nameCounts.set(key, (nameCounts.get(key) ?? 0) + 1);
   }
   return items.map((item) => {
+    const { disambiguator: _old, ...rest } = item;
     if (!item.snapshot) {
-      return { ...item, disambiguator: item.instanceId };
+      return { ...rest, disambiguator: item.instanceId };
     }
-    if ((nameCounts.get(item.name.trim().toLowerCase()) ?? 0) <= 1) return item;
+    if ((nameCounts.get(item.name.trim().toLowerCase()) ?? 0) <= 1) return rest;
     const email = item.snapshot.auth.email?.trim();
-    return { ...item, disambiguator: email || item.instanceId };
+    return { ...rest, disambiguator: email || item.instanceId };
   });
+}
+
+/**
+ * Refresh live display metadata (weekly usage countdown, reported model scopes,
+ * and login identity) while keeping the dialog's row order and user edits stable.
+ */
+export function refreshAccountDrafts(
+  drafts: readonly AccountDraft[],
+  providers: readonly ServerProvider[],
+  nowMs: number = Date.now(),
+): AccountDraft[] {
+  const entries = deriveDisplayProviderInstanceEntries(providers);
+  const choices = entries.filter(
+    (entry) =>
+      entry.continuationGroupKey &&
+      entries.some(
+        (other) =>
+          other.instanceId !== entry.instanceId &&
+          other.driverKind === entry.driverKind &&
+          other.continuationGroupKey === entry.continuationGroupKey,
+      ),
+  );
+  const items: AccountDraft[] = drafts.map((draft) => {
+    const entry = entries.find((item) => item.instanceId === draft.instanceId);
+    const name = entry?.displayName ?? "Missing account";
+    const summary = entry ? weeklyPlanSummary(entry.snapshot, nowMs) : null;
+    const subtitle =
+      !entry || !entry.enabled || !entry.isAvailable || !choices.includes(entry)
+        ? "No matching account available"
+        : summary
+          ? summary.resetsAtMs !== undefined
+            ? `${summary.usedPercent}% used · ${formatResetCountdown(summary.resetsAtMs, nowMs)}`
+            : `${summary.usedPercent}% used · weekly clock not started`
+          : !hasWeeklyReading(entry.snapshot)
+            ? "No weekly usage reading yet"
+            : "Weekly usage ready";
+    const availableScopes = entry ? reportedWeeklyModelScopes(entry.snapshot) : [];
+    const { snapshot: _prevSnapshot, ...rest } = draft;
+    return {
+      ...rest,
+      name,
+      subtitle,
+      availableScopes,
+      ...(entry ? { snapshot: entry.snapshot } : {}),
+    };
+  });
+  return applyDisambiguators(items);
 }
 
 function wholeNumber(value: string, min: number, max: number) {

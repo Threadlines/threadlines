@@ -3564,29 +3564,127 @@ describe("ProviderCommandReactor", () => {
       expect(thread?.modelSelection.instanceId).toBe(primary);
     });
 
-    it("aborts a preparing automatic switch when Stop and move now lands during checkpointing", async () => {
-      const providers = [reading(primary), reading(alternate.instanceId, 25, 22)];
+    it("aborts a preparing automatic switch on Cancel or Stop-and-move-now after alternate binds, while Move-when-done lets turns finish", async () => {
       const threadId = ThreadId.make("thread-1");
-      let harnessRef: Awaited<ReturnType<typeof createHarness>> | undefined;
-      let moved = false;
-      const harness = await createHarness({
-        serverSettings: { usageSwitchAccounts: accounts },
-        getProviders: () => providers,
+      for (const action of ["cancel", "stop-now"] as const) {
+        const providers = [reading(primary), reading(alternate.instanceId, 25, 22)];
+        let harnessRef: Awaited<ReturnType<typeof createHarness>> | undefined;
+        let triggered = false;
+        const limitNow = new Date().toISOString();
+        const harness = await createHarness({
+          serverSettings: { usageSwitchAccounts: accounts },
+          getProviders: () => providers,
+          checkpointStoreOverrides: {
+            captureCheckpoint: () =>
+              Effect.gen(function* () {
+                if (!harnessRef || triggered) return;
+                if (harnessRef.sendTurn.mock.calls.length === 0) return;
+                triggered = true;
+                if (action === "cancel") {
+                  yield* harnessRef.engine
+                    .dispatch({
+                      type: "thread.continue-at-reset.set",
+                      commandId: CommandId.make("cmd-cancel-after-bind"),
+                      threadId,
+                      enabled: false,
+                      lastErrorAt: limitNow,
+                      createdAt: new Date().toISOString(),
+                    })
+                    .pipe(Effect.orDie, Effect.asVoid);
+                } else {
+                  yield* harnessRef.engine
+                    .dispatch({
+                      type: "thread.move.queue",
+                      commandId: CommandId.make("cmd-move-stop-now-during-checkpoint"),
+                      threadId,
+                      requestId: ThreadMoveRequestId.make("move-stop-now"),
+                      target: { environmentId: EnvironmentId.make("other-env"), label: "Other" },
+                      agent: createModelSelection(primary, alternate.model),
+                      mode: "stop-now",
+                      requestedBy: { kind: "user" },
+                      createdAt: new Date().toISOString(),
+                    })
+                    .pipe(Effect.orDie, Effect.asVoid);
+                }
+              }),
+          },
+        });
+        harnessRef = harness;
+        await Effect.runPromise(
+          harness.engine.dispatch({
+            type: "thread.turn.start",
+            commandId: CommandId.make(`start-before-${action}`),
+            threadId,
+            message: {
+              messageId: asMessageId(`msg-before-${action}`),
+              role: "user",
+              text: `before-${action}`,
+              attachments: [],
+            },
+            composer: "typed",
+            interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+            runtimeMode: "approval-required",
+            createdAt: limitNow,
+          }),
+        );
+        await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+        await harness.drain();
+        const session = await projectedSession(harness);
+        providers[0] = reading(primary, 100);
+        await Effect.runPromise(
+          harness.engine.dispatch({
+            type: "thread.session.set",
+            commandId: CommandId.make(`limit-before-${action}`),
+            threadId,
+            session: {
+              ...session!,
+              status: "error",
+              activeTurnId: null,
+              providerThreadId: `conv-before-${action}`,
+              lastError: "Weekly limit reached",
+            },
+            usageLimit: {
+              window: "weekly",
+              resetsAt: new Date(Date.now() + 13 * 3_600_000).toISOString(),
+            },
+            continueAfterUsageLimits: false,
+            createdAt: limitNow,
+          }),
+        );
+        nextStart(harness, { resumed: true });
+        await Effect.runPromise(
+          harness.engine.dispatch({
+            type: "thread.continue-at-reset.fire",
+            commandId: CommandId.make(`fire-before-${action}`),
+            threadId,
+            lastErrorAt: limitNow,
+            messageId: asMessageId(`switch-before-${action}`),
+            createdAt: new Date().toISOString(),
+          }),
+        );
+        await harness.drain();
+        expect(triggered).toBe(true);
+        expect(harness.sendTurn).toHaveBeenCalledTimes(1);
+      }
+
+      // Move-when-done landing during preparation must NOT abort an ordinary send.
+      let whenDoneQueued = false;
+      let ordinaryHarnessRef: Awaited<ReturnType<typeof createHarness>> | undefined;
+      const ordinary = await createHarness({
         checkpointStoreOverrides: {
           captureCheckpoint: () =>
             Effect.gen(function* () {
-              if (!harnessRef || moved) return;
-              if (harnessRef.sendTurn.mock.calls.length === 0) return;
-              moved = true;
-              yield* harnessRef.engine
+              if (!ordinaryHarnessRef || whenDoneQueued) return;
+              whenDoneQueued = true;
+              yield* ordinaryHarnessRef.engine
                 .dispatch({
                   type: "thread.move.queue",
-                  commandId: CommandId.make("cmd-move-stop-now-during-checkpoint"),
+                  commandId: CommandId.make("cmd-move-when-done-during-ordinary-checkpoint"),
                   threadId,
-                  requestId: ThreadMoveRequestId.make("move-during-switch"),
+                  requestId: ThreadMoveRequestId.make("move-when-done-ordinary"),
                   target: { environmentId: EnvironmentId.make("other-env"), label: "Other" },
                   agent: createModelSelection(primary, alternate.model),
-                  mode: "stop-now",
+                  mode: "when-done",
                   requestedBy: { kind: "user" },
                   createdAt: new Date().toISOString(),
                 })
@@ -3594,63 +3692,11 @@ describe("ProviderCommandReactor", () => {
             }),
         },
       });
-      harnessRef = harness;
-      const now = new Date().toISOString();
-      await Effect.runPromise(
-        harness.engine.dispatch({
-          type: "thread.turn.start",
-          commandId: CommandId.make("start-before-move"),
-          threadId,
-          message: {
-            messageId: asMessageId("msg-before-move"),
-            role: "user",
-            text: "before-move",
-            attachments: [],
-          },
-          composer: "typed",
-          interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
-          runtimeMode: "approval-required",
-          createdAt: now,
-        }),
-      );
-      await waitFor(() => harness.sendTurn.mock.calls.length === 1);
-      await harness.drain();
-      const session = await projectedSession(harness);
-      providers[0] = reading(primary, 100);
-      await Effect.runPromise(
-        harness.engine.dispatch({
-          type: "thread.session.set",
-          commandId: CommandId.make("limit-before-move"),
-          threadId,
-          session: {
-            ...session!,
-            status: "error",
-            activeTurnId: null,
-            providerThreadId: "conv-before-move",
-            lastError: "Weekly limit reached",
-          },
-          usageLimit: {
-            window: "weekly",
-            resetsAt: new Date(Date.now() + 13 * 3_600_000).toISOString(),
-          },
-          continueAfterUsageLimits: false,
-          createdAt: now,
-        }),
-      );
-      nextStart(harness, { resumed: true });
-      await Effect.runPromise(
-        harness.engine.dispatch({
-          type: "thread.continue-at-reset.fire",
-          commandId: CommandId.make("fire-before-move"),
-          threadId,
-          lastErrorAt: now,
-          messageId: asMessageId("switch-before-move"),
-          createdAt: new Date().toISOString(),
-        }),
-      );
-      await harness.drain();
-      expect(moved).toBe(true);
-      expect(harness.sendTurn).toHaveBeenCalledTimes(1);
+      ordinaryHarnessRef = ordinary;
+      await startTurn(ordinary, "finish before move");
+      await ordinary.drain();
+      expect(whenDoneQueued).toBe(true);
+      expect(ordinary.sendTurn).toHaveBeenCalledTimes(1);
     });
 
     it("retries a queued follow-up automatically when fresh usage clears a cap refusal", async () => {

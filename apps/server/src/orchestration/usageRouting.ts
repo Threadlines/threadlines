@@ -306,8 +306,10 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
     );
   }
   if (selected.kind === "unavailable") {
+    if ((selected.reason === "usage_stale" || selected.hasStaleUsage) && snapshot.onStaleUsage) {
+      yield* snapshot.onStaleUsage;
+    }
     if (selected.reason === "usage_stale") {
-      if (snapshot.onStaleUsage) yield* snapshot.onStaleUsage;
       return yield* refuse(
         "Waiting for a fresh usage reading to check your configured caps. Retry in a moment or choose another account.",
       );
@@ -445,7 +447,23 @@ export const nextUsageAccount = Effect.fn("nextUsageAccount")(function* (
   const snapshot = yield* yield* UsageRouting;
   if (snapshot === null || "blocked" in snapshot) return null;
   const selection = sentAgentModel(thread, null);
-  if (session.providerInstanceId !== selection.instanceId) return null;
+  const prepared = session.providerInstanceId;
+  if (prepared !== selection.instanceId) {
+    // Allow retrying after an unsent switch bound another runtime and rolled back.
+    if (session.lastErrorUsageLimit?.retryInstanceId !== selection.instanceId) return null;
+    const preparedProvider = snapshot.providers.find((entry) => entry.instanceId === prepared);
+    const sourceProvider = snapshot.providers.find(
+      (entry) => entry.instanceId === selection.instanceId,
+    );
+    if (
+      !preparedProvider?.continuation?.groupKey ||
+      preparedProvider.driver !== sourceProvider?.driver ||
+      preparedProvider.continuation.groupKey !== sourceProvider.continuation?.groupKey ||
+      !snapshot.accounts.some(({ instanceId }) => instanceId === prepared)
+    ) {
+      return null;
+    }
+  }
   const excluded = attempted(thread, selection.instanceId);
   if (!excluded) return null;
   const selected = selectUsageAccount({
@@ -454,5 +472,8 @@ export const nextUsageAccount = Effect.fn("nextUsageAccount")(function* (
     excluded,
     runtimeMode: thread.runtimeMode,
   });
+  if (selected.kind === "unavailable" && selected.hasStaleUsage && snapshot.onStaleUsage) {
+    yield* snapshot.onStaleUsage;
+  }
   return selected.kind === "selected" ? { ...selection, instanceId: selected.instanceId } : null;
 });

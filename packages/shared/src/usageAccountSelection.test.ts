@@ -409,20 +409,48 @@ describe("selectUsageAccount", () => {
       }),
     ).toEqual({ kind: "unavailable", reason: "duplicate_login" });
 
-    // Codex with unknown model provider cannot be routed automatically.
+    // Codex with unknown model provider cannot be routed automatically, even when a verified peer exists.
     const codexUnknown = makeProvider("a", {
       driver: "codex",
       auth: { type: "chatgpt", modelProviderUnknown: true },
     });
+    const codexVerified = makeProvider("b", {
+      driver: "codex",
+      weeklyResetHours: 10,
+      auth: { type: "chatgpt" },
+    });
     expect(
       selectUsageAccount({
         nowMs: NOW_MS,
-        accounts: [{ instanceId: id("a") }],
-        providers: [codexUnknown],
+        accounts: [{ instanceId: id("a") }, { instanceId: id("b") }],
+        providers: [codexUnknown, codexVerified],
         selection: SELECTION,
         runtimeMode: "full-access",
       }),
     ).toMatchObject({ kind: "unavailable" });
+
+    // Stale capped peer still signals hasStaleUsage even when current hits a reserve cap.
+    const cappedCurrent = makeProvider("a", { weeklyUsed: 95, weeklyResetHours: 48 });
+    const stalePeer = makeProvider("b", {
+      accountUsage: {
+        source: "claude-oauth-usage",
+        checkedAt: new Date(NOW_MS - 20 * 60_000).toISOString(),
+        primaryLimitId: "claude",
+        limits: [{ limitId: "claude", secondary: window(20, 24) }],
+      },
+    });
+    expect(
+      selectUsageAccount({
+        nowMs: NOW_MS,
+        accounts: [
+          { instanceId: id("a"), capPercent: 90 },
+          { instanceId: id("b"), capPercent: 90 },
+        ],
+        providers: [cappedCurrent, stalePeer],
+        selection: SELECTION,
+        runtimeMode: "full-access",
+      }),
+    ).toMatchObject({ kind: "unavailable", reason: "cap_reached", hasStaleUsage: true });
 
     // Claude long-lived token requires proven matchesChatAccount; pendingPlanRead blocks capped routing.
     const unverifiedLongLived = makeProvider("a", {

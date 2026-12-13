@@ -8,6 +8,7 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   accountDrafts,
   accountError,
+  refreshAccountDrafts,
   type AccountDraft,
   selectedAccounts,
 } from "./usageSwitchDraft";
@@ -61,5 +62,18 @@ describe("automatic switching drafts", () => {
       ],
     );
     expect(accountError(dupes[0]!, dupes)).toMatch(/same login/i);
+
+    // Live provider refreshes update duplicate-login detection and scopes while preserving edits.
+    const initial = accountDrafts(
+      [makeSnapshot("first", "one@example.com"), makeSnapshot("second", "two@example.com")],
+      [{ instanceId: ProviderInstanceId.make("first"), capPercent: 85 }],
+    );
+    const edited = initial.map((item) => ({ ...item, selected: true, cap: "70" }));
+    const refreshed = refreshAccountDrafts(edited, [
+      makeSnapshot("first", "same@example.com"),
+      makeSnapshot("second", "same@example.com"),
+    ]);
+    expect(refreshed.map((item) => item.cap)).toEqual(["70", "70"]);
+    expect(accountError(refreshed[0]!, refreshed)).toMatch(/same login/i);
   });
 });

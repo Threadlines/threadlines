@@ -88,21 +88,27 @@ it.layer(NodeServices.layer)("server settings", (it) => {
         const clobberRefused = yield* Effect.flip(
           settings.updateSettings({ usageSwitchAccounts: accounts }),
         );
-        assert.match(clobberRefused.detail, /usageSwitchAccounts/);
+        assert.match(clobberRefused.detail, /settings\.json could not be parsed/);
         assert.strictEqual(yield* fs.readFileString(settingsPath), raw);
       }).pipe(Effect.provide(makeServerSettingsLayer())),
   );
 
-  it.effect("still saves ordinary settings for a broken legacy file without enrollment", () =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const { settingsPath } = yield* ServerConfig;
-      const settings = yield* ServerSettingsService;
-      yield* fs.writeFileString(settingsPath, "{");
-      assert.deepEqual(yield* readUsageSwitchConfiguration(settings), { accounts: [] });
-      const updated = yield* settings.updateSettings({ usageAnalyticsEnabled: true });
-      assert.strictEqual(updated.usageAnalyticsEnabled, true);
-    }).pipe(Effect.provide(makeServerSettingsLayer())),
+  it.effect(
+    "refuses overwriting a syntactically corrupt file even when usageSwitchAccounts is absent",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const { settingsPath } = yield* ServerConfig;
+        const settings = yield* ServerSettingsService;
+        const raw = '{"continueAfterRestart":true,"providerInstances":[';
+        yield* fs.writeFileString(settingsPath, raw);
+        assert.deepEqual(yield* readUsageSwitchConfiguration(settings), { accounts: [] });
+        const refused = yield* Effect.flip(
+          settings.updateSettings({ usageAnalyticsEnabled: true }),
+        );
+        assert.match(refused.detail, /settings\.json could not be parsed/);
+        assert.strictEqual(yield* fs.readFileString(settingsPath), raw);
+      }).pipe(Effect.provide(makeServerSettingsLayer())),
   );
 
   it.effect("recovers all distinct account IDs from a hand-edited list with duplicates", () =>

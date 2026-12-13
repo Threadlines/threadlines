@@ -1,7 +1,7 @@
 import type { ServerProvider, UsageSwitchAccount } from "@threadlines/contracts";
 import * as Equal from "effect/Equal";
 import { ChevronDownIcon, ChevronRightIcon, PlusIcon, XIcon } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 
 import { updateSettingsAndPersist, useSettings } from "../../hooks/useSettings";
 import { useServerProviders } from "../../rpc/serverState";
@@ -24,6 +24,7 @@ import {
   accountDrafts,
   accountError,
   draftHasCaps,
+  refreshAccountDrafts,
   type AccountDraft,
   selectedAccounts,
 } from "./usageSwitchDraft";
@@ -57,7 +58,18 @@ export function UsageSwitchAccountsControl({
   } | null>(null);
   const [saving, setSaving] = useState(false);
   const [failed, setFailed] = useState(false);
-  const drafts = editor?.drafts ?? [];
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const isOpen = editor !== null;
+  useEffect(() => {
+    if (!isOpen) return;
+    setNowMs(Date.now());
+    const timer = window.setInterval(() => setNowMs(Date.now()), 30_000);
+    return () => window.clearInterval(timer);
+  }, [isOpen]);
+  const drafts = useMemo(
+    () => (editor ? refreshAccountDrafts(editor.drafts, providers, nowMs) : []),
+    [editor, providers, nowMs],
+  );
   const changedElsewhere = editor !== null && !Equal.equals(editor.initial, accounts);
   const invalid = drafts.some((draft) => accountError(draft, drafts) !== null);
 
@@ -92,7 +104,9 @@ export function UsageSwitchAccountsControl({
             if (saving) return;
             setFailed(false);
             setEditor(
-              open ? { initial: accounts, drafts: accountDrafts(providers, accounts) } : null,
+              open
+                ? { initial: accounts, drafts: accountDrafts(providers, accounts, Date.now()) }
+                : null,
             );
           }}
         >

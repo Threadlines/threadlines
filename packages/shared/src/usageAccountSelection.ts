@@ -436,6 +436,7 @@ export type UsageAccountSelectionResult =
       readonly reason: UsageAccountUnavailableReason;
       readonly capPercent?: number;
       readonly liftsAtMs?: number;
+      readonly hasStaleUsage?: true;
     }
   | {
       readonly kind: "selected";
@@ -474,6 +475,8 @@ export function selectUsageAccount(input: {
   const original = from === current ? source : pool.find((entry) => entry.instanceId === from);
   const canSwitch =
     original &&
+    original.auth.modelProvider === undefined &&
+    original.auth.modelProviderUnknown !== true &&
     advertised(original, listedModel(original, selection.model)) &&
     // Claude Fast Mode spends additional usage credits.
     !(
@@ -565,7 +568,12 @@ export function selectUsageAccount(input: {
       reason: "cap_reached",
       capPercent: capHit.capPercent,
       ...(capHit.liftsAtMs !== undefined ? { liftsAtMs: capHit.liftsAtMs } : {}),
+      ...(staleHit ? { hasStaleUsage: true as const } : {}),
     };
   }
-  return { kind: "unavailable", reason: staleHit ? "usage_stale" : "unavailable" };
+  return {
+    kind: "unavailable",
+    reason: staleHit ? "usage_stale" : "unavailable",
+    ...(staleHit ? { hasStaleUsage: true as const } : {}),
+  };
 }

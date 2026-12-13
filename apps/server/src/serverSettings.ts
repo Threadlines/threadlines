@@ -1167,13 +1167,13 @@ const makeServerSettings = Effect.gen(function* () {
     Effect.gen(function* () {
       const current = yield* getSettingsFromCache;
       const patch = yield* makePatch(current);
-      // Never overwrite an unparseable settings.json carrying account limits
-      // with defaults, or unrelated providers and preferences vanish.
-      if (unparseableFallbackSnapshots.has(current) && blockedUsageBySnapshot.has(current)) {
+      // Never overwrite an unparseable settings.json with defaults, or
+      // unrelated providers, preferences, and account limits vanish.
+      if (unparseableFallbackSnapshots.has(current)) {
         return yield* new ServerSettingsError({
           settingsPath,
           detail:
-            "settings.json could not be parsed. Fix usageSwitchAccounts in settings.json on disk before saving so other settings aren't overwritten.",
+            "settings.json could not be parsed. Fix settings.json on disk before saving so existing settings aren't overwritten.",
         });
       }
       // Saving salvaged settings without replacing invalid usageSwitchAccounts

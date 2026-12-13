@@ -1460,34 +1460,48 @@ describe("decider continue at reset", () => {
     ).rejects.toThrow("already working again");
   });
 
-  it("re-arms a cut-off preparing switch on restart without excluding the untried target", async () => {
-    const armed = await run(makeReadModel(typed(makeThread())), limitHit(true), routing());
-    const attempt = fire(armed.session!.lastErrorAt!, "2026-01-01T00:00:05.000Z");
-    const preparing = await run(armed.readModel, attempt, routing());
-    const rearmed = await run(preparing.readModel, {
-      type: "thread.continue-at-reset.skip",
-      commandId: CommandId.make("restart-rearm-switch"),
-      threadId,
-      messageId: attempt.messageId,
-      restoreReset: {
-        chainEpoch: preparing.readModel.threads[0]!.agentRequests.chainEpoch,
-        detail: "Server restarted before the switch started.",
-        rearmSwitch: "orReset",
-      },
-      createdAt: "2026-01-01T00:00:08.000Z",
-    });
-    expect(rearmed.readModel.threads[0]?.messages.at(-1)?.notSent).toBe(true);
-    expect(rearmed.readModel.threads[0]?.modelSelection.instanceId).toBe(primary);
-    expect(rearmed.session?.lastErrorUsageLimit?.pendingSwitch).toBe("orReset");
-    // The unsent attempt must not exclude alternate when the re-armed switch fires.
-    const retried = await run(
-      rearmed.readModel,
-      fire(rearmed.session!.lastErrorAt!, "2026-01-01T00:00:09.000Z"),
-      routing(),
-    );
-    expect(
-      retried.events.find((event) => event.type === "thread.turn-start-requested")?.payload,
-    ).toMatchObject({ modelSelection: { instanceId: alternate } });
+  it("re-arms a cut-off preparing switch on restart even after alternate bound, without excluding the untried target", async () => {
+    for (const continueAfterUsageLimits of [false, true]) {
+      const armed = await run(
+        makeReadModel(typed(makeThread())),
+        limitHit(continueAfterUsageLimits),
+        routing(),
+      );
+      const attempt = fire(armed.session!.lastErrorAt!, "2026-01-01T00:00:05.000Z");
+      const preparing = await run(armed.readModel, attempt, routing());
+      // Simulate replacement session B having already bound while still starting (preserving limit stamps).
+      const afterBind = makeReadModel({
+        ...preparing.readModel.threads[0]!,
+        session: { ...preparing.session!, providerInstanceId: alternate },
+      });
+      const rearmed = await run(afterBind, {
+        type: "thread.continue-at-reset.skip",
+        commandId: CommandId.make(`restart-rearm-${continueAfterUsageLimits}`),
+        threadId,
+        messageId: attempt.messageId,
+        restoreReset: {
+          chainEpoch: afterBind.threads[0]!.agentRequests.chainEpoch,
+          detail: "Server restarted before the switch started.",
+          rearmSwitch: continueAfterUsageLimits ? "orReset" : "only",
+        },
+        createdAt: "2026-01-01T00:00:08.000Z",
+      });
+      expect(rearmed.readModel.threads[0]?.messages.at(-1)?.notSent).toBe(true);
+      expect(rearmed.readModel.threads[0]?.modelSelection.instanceId).toBe(primary);
+      expect(rearmed.session?.lastErrorUsageLimit?.pendingSwitch).toBe(
+        continueAfterUsageLimits ? "orReset" : "only",
+      );
+      // Even though session.providerInstanceId is already alternate, nextUsageAccount
+      // must pick alternate on the re-armed switch instead of falling back to waiting.
+      const retried = await run(
+        rearmed.readModel,
+        fire(rearmed.session!.lastErrorAt!, "2026-01-01T00:00:09.000Z"),
+        routing(),
+      );
+      expect(
+        retried.events.find((event) => event.type === "thread.turn-start-requested")?.payload,
+      ).toMatchObject({ modelSelection: { instanceId: alternate } });
+    }
   });
 
   it.each([

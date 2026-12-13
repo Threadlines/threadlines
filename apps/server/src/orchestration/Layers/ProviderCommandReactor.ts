@@ -2304,6 +2304,14 @@ const make = Effect.gen(function* () {
           (options?.preservePendingTurnStartup === true || bindOptions?.adopting === true) &&
           latestSession?.status === "starting" &&
           mappedStatus === "ready";
+        // Keep the originating usage-limit error stamps while an automatic switch
+        // is still preparing (before activeTurnId exists) so Cancel and restart
+        // recovery retain the error timestamp and reset metadata.
+        const preservingPendingAccountSwitch =
+          shouldPreservePendingTurnStartup &&
+          options?.automaticSwitch !== undefined &&
+          latestSession !== null &&
+          latestSession.lastErrorUsageLimit != null;
         const shouldPreserveActiveTurn =
           bindOptions?.preserveActiveTurn === true &&
           latestSession !== null &&
@@ -2348,7 +2356,9 @@ const make = Effect.gen(function* () {
             activeTurnId: shouldPreserveActiveTurn ? latestSession.activeTurnId : null,
             // The program has started: the launch, if this was one, is over.
             startup: null,
-            lastError: session.lastError ?? null,
+            lastError:
+              session.lastError ??
+              (preservingPendingAccountSwitch ? (latestSession.lastError ?? null) : null),
             updatedAt:
               shouldPreserveActiveTurn || shouldPreservePendingTurnStartup
                 ? (latestSession?.updatedAt ?? session.updatedAt)
@@ -5047,7 +5057,7 @@ const make = Effect.gen(function* () {
       }
       const movedWhilePreparing =
         event.payload.usageBinding !== undefined &&
-        (latest.pendingMove != null || latest.move != null);
+        (latest.pendingMove?.mode === "stop-now" || latest.move != null);
       if (
         (event.payload.chainEpoch === undefined ||
           latest.agentRequests.chainEpoch === event.payload.chainEpoch) &&
@@ -10183,6 +10193,9 @@ const make = Effect.gen(function* () {
               );
           }));
         if (switchRearmed) {
+          yield* projectionTurnRepository
+            .deletePendingTurnStartByThreadId({ threadId: thread.id })
+            .pipe(Effect.ignoreCause({ log: true }));
           continue;
         }
         // A child's report cut before its start goes back on the queue first,
@@ -10597,12 +10610,14 @@ const make = Effect.gen(function* () {
       if (event.type === "thread.turn-start-requested") {
         turnStartReceivedAt.set(turnStartKeyForEvent(event), yield* nowIso);
       }
+      const isStopNowMove =
+        (event.type === "thread.move-queued" && event.payload.pendingMove.mode === "stop-now") ||
+        (event.type === "thread.move-mode-set" && event.payload.mode === "stop-now") ||
+        event.type === "thread.move-started";
       if (
         event.type === "thread.turn-interrupt-requested" ||
         event.type === "thread.session-stop-requested" ||
-        event.type === "thread.move-queued" ||
-        event.type === "thread.move-mode-set" ||
-        event.type === "thread.move-started"
+        isStopNowMove
       ) {
         waitingRestarts.delete(event.payload.threadId);
         const preparing = preparingTurns.get(event.payload.threadId);
