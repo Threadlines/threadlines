@@ -28,7 +28,7 @@ export type AppGuideResult = typeof AppGuideResult.Type;
 export const AppGuideTool = loadedUpFront(
   Tool.make(GUIDE_TOOL_NAME, {
     description:
-      "Guide to Threadlines itself (settings, pages, features, worktrees, rooms, Fleet, schedules, browser panel, why a tool said no). Call before answering Threadlines questions from memory. See topic `reply-buttons` for custom follow-up suggestions. Pass `query` (plain words), `topic` (topic id), or neither to list topics. Include returned markdown links in your reply; only settings marked agent-changeable can use settings_change.",
+      "Guide to Threadlines itself (settings, pages, features, worktrees, rooms, Fleet, schedules, browser panel, why a tool said no). Call before answering Threadlines questions from memory. Pass `query` (plain words), `topic` (topic id), or neither to list topics. Include returned markdown links in your reply; only settings marked agent-changeable can use settings_change.",
     parameters: Schema.Struct({
       query: Schema.optionalKey(Schema.String.annotate({ description: "Plain-word query." })),
       topic: Schema.optionalKey(
