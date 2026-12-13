@@ -42,6 +42,7 @@ import { ServerSettingsService } from "../serverSettings.ts";
 import {
   ALERT_ASSISTANTS_TOOL_NAME,
   CHOICE_TOOL_NAME,
+  THREAD_ACTION_TOOL_NAMES,
   GUIDE_TOOL_NAME,
   INVITE_TOOL_NAMES,
   MULTI_AGENT_ROOM_TOOL_NAMES,
@@ -157,6 +158,8 @@ const ROOM_TOOL_REACH = {
   thread_stop: "changes",
   // Files away threads the caller started, from the user's active list.
   thread_wrap: "changes",
+  thread_request_action: "changes",
+  thread_archived: "project",
   // Moves only the caller's own thread, but off this computer.
   thread_move: "changes",
   schedule_list: "project",
@@ -213,6 +216,8 @@ export function roomInstructionsFor(
     groups.push("scheduled tasks");
   }
   if (THREAD_TOOL_NAMES.some((tool) => listed.has(tool))) groups.push("child threads");
+  if (THREAD_ACTION_TOOL_NAMES.some((tool) => listed.has(tool)))
+    groups.push("archive, restore and delete requests");
   if (INVITE_TOOL_NAMES.some((tool) => listed.has(tool))) groups.push("agent invites");
   if (listed.has("room_ask") || listed.has("room_review") || listed.has("room_hand_off")) {
     groups.push("room coordination");
@@ -309,8 +314,12 @@ const makeRoomListingResolver = Effect.gen(function* () {
     const upFront = new Set<string>();
     const deferred = new Set<string>();
     for (const tool of scope.roomTools) {
-      // A shared directory does not identify the chat to which a question belongs.
-      if (tool === CHOICE_TOOL_NAME && scope.toolDirectory !== undefined) continue;
+      // A shared directory cannot identify the chat that would receive a user decision.
+      if (
+        scope.toolDirectory !== undefined &&
+        (tool === CHOICE_TOOL_NAME || THREAD_ACTION_TOOL_NAMES.some((name) => name === tool))
+      )
+        continue;
       if (
         (tool === "thread_peer_send" || tool === "thread_peer_inbox") &&
         (isGeneralChat || (tool === "thread_peer_inbox" && scope.toolDirectory !== undefined))
@@ -522,6 +531,11 @@ const RoomToolHandlersLive = RoomEndpointToolkit.toLayer(
           ),
           Effect.orDie,
         ),
+      // Limit the query itself to this project. No archived conversation is opened.
+      listArchiveCandidates: (projectId) =>
+        snapshots
+          .listThreadShells({ projectIds: [projectId], includeArchived: true })
+          .pipe(Effect.orElseSucceed(() => null)),
       readProject: (projectId) =>
         snapshots
           .getProjectShellById(projectId)
@@ -874,6 +888,16 @@ const RoomToolHandlersLive = RoomEndpointToolkit.toLayer(
         changes("thread_stop", input, (scope) => threadHandlers.thread_stop(scope, input)),
       thread_wrap: (input) =>
         changes("thread_wrap", input, (scope) => threadHandlers.thread_wrap(scope, input)),
+      thread_request_action: (input) =>
+        changes("thread_request_action", input, (scope) =>
+          threadHandlers.thread_request_action(scope, input),
+        ),
+      thread_archived: (input) =>
+        projectRead(
+          "thread_archived",
+          (scope) => threadHandlers.thread_archived(scope, input),
+          (detail) => ({ outcome: "refused", detail, threads: [] }),
+        ),
       thread_move: (input) =>
         changes("thread_move", input, (scope) => threadHandlers.thread_move(scope, input)),
       schedule_list: (input) =>

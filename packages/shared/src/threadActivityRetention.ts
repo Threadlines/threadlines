@@ -3,7 +3,8 @@
  *
  * The live thread feed carries only the newest `MAX_THREAD_ACTIVITIES` per
  * thread, plus a few older rows that still drive UI state: open approvals and
- * questions (so their prompts stay answerable) and every plan update from the
+ * questions (so their prompts stay answerable), the latest thread action review
+ * and its receipt (so a reload cannot revive a closed card), and plan updates from the
  * turn that last updated the plan (so the task list in the activity popover
  * survives a long, chatty turn, and can still tell when each of its steps
  * started and finished). The
@@ -18,6 +19,7 @@ import {
   collectOpenPendingRequests,
   type PendingRequestActivityLike,
 } from "./pendingRequests.ts";
+import { THREAD_ACTION_ANSWERED, THREAD_ACTION_REQUESTED } from "./threadActionRequest.ts";
 
 /** Activity kind carrying a thread's task list (TodoWrite / task tracker). */
 export const PLAN_ACTIVITY_KIND = "turn.plan.updated";
@@ -54,6 +56,18 @@ export function retainThreadActivities<
       retained.add(activity);
       remaining -= 1;
     }
+  }
+  // The server permits one proposal and one receipt per turn. Keep at most
+  // that pair, even on long turns with hundreds of intervening tool events.
+  const review = orderedActivities.findLast(
+    (activity) => activity.kind === THREAD_ACTION_REQUESTED,
+  );
+  if (review?.turnId != null) {
+    retained.add(review);
+    const receipt = orderedActivities.findLast(
+      (activity) => activity.kind === THREAD_ACTION_ANSWERED && activity.turnId === review.turnId,
+    );
+    if (receipt) retained.add(receipt);
   }
   const latestPlan = orderedActivities.findLast((activity) => activity.kind === PLAN_ACTIVITY_KIND);
   if (latestPlan) {

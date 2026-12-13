@@ -90,6 +90,14 @@ export const orchestrationDispatchRouteLayer = HttpRouter.add(
         { status: 403 },
       );
     }
+    // The app connection checks the answering device and live work (including
+    // terminals and schedule requests) before it submits a thread action.
+    if (command.type === "thread.action.respond") {
+      return HttpServerResponse.jsonUnsafe(
+        { error: "Answer this request on the thread action card." },
+        { status: 403 },
+      );
+    }
     const normalized = yield* normalizeDispatchCommand(command);
     const normalizedCommand = writesUserMessage(normalized)
       ? withMessageSentFrom(

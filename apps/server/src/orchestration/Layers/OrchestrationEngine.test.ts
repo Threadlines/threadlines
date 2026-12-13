@@ -8,11 +8,17 @@ import {
   ProjectId,
   ThreadId,
   TurnId,
+  type OrchestrationCommand,
   type OrchestrationEvent,
   ProviderInstanceId,
   EMPTY_AGENT_REQUEST_STATE,
   EMPTY_CHILD_REQUEST_STATE,
 } from "@threadlines/contracts";
+import {
+  THREAD_ACTION_ANSWERED,
+  THREAD_ACTION_REQUESTED,
+  pendingThreadActionRequest,
+} from "@threadlines/shared/threadActionRequest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -43,6 +49,7 @@ import {
   type OrchestrationProjectionPipelineShape,
 } from "../Services/ProjectionPipeline.ts";
 import { ProjectionSnapshotQuery } from "../Services/ProjectionSnapshotQuery.ts";
+import { decideOrchestrationCommand } from "../decider.ts";
 import { ServerConfig } from "../../config.ts";
 import { ProviderRegistry } from "../../provider/Services/ProviderRegistry.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
@@ -97,6 +104,7 @@ async function createOrchestrationSystem(usage?: readonly ServerProvider[]) {
     refreshInstance,
     sweep: () => runtime.runPromise(sweeper.sweepNow()),
     readModel: () => runtime.runPromise(snapshotQuery.getSnapshot()),
+    readCommandModel: () => runtime.runPromise(snapshotQuery.getCommandReadModel()),
     run: <A, E>(effect: Effect.Effect<A, E>) => runtime.runPromise(effect),
     dispose: () => runtime.dispose(),
   };
@@ -786,6 +794,329 @@ describe("OrchestrationEngine", () => {
 
     await system.dispose();
   });
+
+  it.each([
+    { action: "archive", target: "self" },
+    { action: "archive", target: "visited peer" },
+    { action: "unarchive", target: "other" },
+    { action: "delete", target: "self" },
+    { action: "delete", target: "idle cleanup" },
+    { action: "delete", target: "archive and restore before cleanup" },
+    { action: "delete", target: "archived" },
+    { action: "delete", target: "self after provider turn and revert" },
+  ] as const)(
+    "requires an approval on the original turn and applies it once ($action $target)",
+    async ({ action, target }) => {
+      const system = await createOrchestrationSystem();
+      const send = (command: OrchestrationCommand) => system.run(system.engine.dispatch(command));
+      const read = async (id: ThreadId) =>
+        (await system.readModel()).threads.find((thread) => thread.id === id)!;
+      const projectId = asProjectId("project-thread-action");
+      const threadId = ThreadId.make("source");
+      const providerTurn = target === "self after provider turn and revert";
+      const revert = providerTurn;
+      const targetThreadId = target === "self" || revert ? threadId : ThreadId.make("other");
+      const modelSelection = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5-codex" };
+      const interactionMode = DEFAULT_PROVIDER_INTERACTION_MODE;
+      const runtimeMode = "approval-required";
+      const createdAt = now();
+      let serial = 0;
+      const nextId = () => CommandId.make(`action-${++serial}`);
+      async function startTurn(id: ThreadId, text: string, number = 1) {
+        const turnId = asTurnId(`turn-${id}-${number}`);
+        const messageId = asMessageId(`question-${id}-${number}`);
+        const session = {
+          threadId: id,
+          runtimeMode,
+          providerName: "codex",
+          lastError: null,
+          updatedAt: createdAt,
+        } as const;
+        const providerStarted = providerTurn && number === 2;
+        if (!providerStarted) {
+          await send({
+            type: "thread.turn.start",
+            commandId: nextId(),
+            threadId: id,
+            interactionMode,
+            runtimeMode,
+            composer: "typed",
+            message: { messageId, role: "user", text, attachments: [] },
+            createdAt,
+          });
+        }
+        await send({
+          type: "thread.session.set",
+          commandId: nextId(),
+          threadId: id,
+          createdAt,
+          session: { ...session, status: "running", activeTurnId: turnId },
+          turnStartedBy: providerStarted ? { provider: true } : { messageId, turnId },
+        });
+        return {
+          turnId,
+          async finish(delta: string) {
+            const reply = {
+              threadId: id,
+              turnId,
+              messageId: asMessageId(`reply-${id}-${number}`),
+              createdAt,
+            };
+            await send({
+              type: "thread.message.assistant.delta",
+              commandId: nextId(),
+              ...reply,
+              delta,
+            });
+            await send({
+              type: "thread.message.assistant.complete",
+              commandId: nextId(),
+              ...reply,
+              completesTurn: true,
+            });
+            // Most cases exercise a non-Git project. A revert needs real checkpoints.
+            await send(
+              revert
+                ? {
+                    type: "thread.turn.diff.complete",
+                    commandId: nextId(),
+                    threadId: id,
+                    turnId,
+                    assistantMessageId: reply.messageId,
+                    checkpointTurnCount: number,
+                    checkpointRef: asCheckpointRef(
+                      `refs/threadlines/checkpoints/${id}/turn/${number}`,
+                    ),
+                    files: [],
+                    status: "ready",
+                    completesTurn: true,
+                    createdAt,
+                    completedAt: createdAt,
+                  }
+                : {
+                    type: "thread.turn.complete",
+                    commandId: nextId(),
+                    threadId: id,
+                    turnId,
+                    state: "completed",
+                    completedAt: createdAt,
+                    createdAt,
+                  },
+            );
+            await send({
+              type: "thread.session.set",
+              commandId: nextId(),
+              threadId: id,
+              createdAt,
+              session: { ...session, status: "ready", activeTurnId: null },
+            });
+          },
+        };
+      }
+      try {
+        await send({
+          type: "project.create",
+          commandId: nextId(),
+          projectId,
+          title: "Review",
+          workspaceRoot: "/tmp/project-thread-action",
+          defaultModelSelection: modelSelection,
+          createdAt,
+        });
+        for (const id of new Set([threadId, targetThreadId])) {
+          await send({
+            type: "thread.create",
+            commandId: nextId(),
+            threadId: id,
+            projectId,
+            title: id,
+            modelSelection,
+            interactionMode,
+            runtimeMode,
+            branch: null,
+            worktreePath: null,
+            createdAt,
+          });
+        }
+        if (targetThreadId !== threadId) {
+          const peer = await startTurn(targetThreadId, "What is two plus two?");
+          await peer.finish("Four.");
+        }
+        const archived = action === "unarchive" || target === "archived";
+        if (archived) {
+          await send({ type: "thread.archive", commandId: nextId(), threadId: targetThreadId });
+        }
+        const before = (await read(targetThreadId)).archivedAt;
+        expect(before !== null).toBe(archived);
+        const turn = await startTurn(threadId, `${action} ${target}`);
+        const request = {
+          type: "thread.action.request",
+          commandId: nextId(),
+          threadId,
+          targetThreadId,
+          action,
+          callerTurnId: turn.turnId,
+          from: { participantId: null },
+          createdAt,
+        } as const;
+        const receipt = await send(request);
+        expect(await send(request)).toEqual(receipt);
+        const running = await read(threadId);
+        const requests = running.activities.filter(
+          (entry) => entry.kind === THREAD_ACTION_REQUESTED,
+        );
+        expect(requests).toHaveLength(1);
+        expect(pendingThreadActionRequest(running.activities, running.latestTurn)).toBeNull();
+        expect((await read(targetThreadId)).archivedAt).toBe(before);
+        const answer = {
+          type: "thread.action.respond",
+          commandId: nextId(),
+          sourceThreadId: threadId,
+          threadId: targetThreadId,
+          action,
+          activityId: requests[0]!.id,
+        } as const;
+        await expect(send({ ...answer, commandId: nextId() })).rejects.toThrow(
+          /changed or expired/,
+        );
+
+        await turn.finish("Ready for review.");
+        const finished = await read(threadId);
+        expect(pendingThreadActionRequest(finished.activities, finished.latestTurn)).toMatchObject({
+          activityId: answer.activityId,
+          targetThreadId,
+          action,
+        });
+        expect((await read(targetThreadId)).archivedAt).toBe(before);
+
+        if (revert) {
+          const later = await startTurn(threadId, "Keep this session.", 2);
+          await later.finish("Okay.");
+          await send({
+            type: "thread.checkpoint.revert",
+            commandId: nextId(),
+            threadId,
+            turnCount: 1,
+            createdAt,
+          });
+          await send({
+            type: "thread.revert.complete",
+            commandId: nextId(),
+            threadId,
+            turnCount: 1,
+            keptTurnIds: [turn.turnId],
+            createdAt,
+          });
+          const restored = await read(threadId);
+          expect(restored.latestTurn?.turnId).toBe(turn.turnId);
+          expect(pendingThreadActionRequest(restored.activities, restored.latestTurn)).toBeNull();
+          await expect(send(answer)).rejects.toThrow(/changed or expired/);
+          return;
+        }
+
+        if (target === "visited peer") {
+          await send({
+            type: "thread.seen.set",
+            commandId: nextId(),
+            threadId: targetThreadId,
+            at: createdAt,
+          });
+          expect((await read(targetThreadId)).lastSeenAt).toBe(createdAt);
+        }
+        if (target === "archive and restore before cleanup") {
+          await send({ type: "thread.archive", commandId: nextId(), threadId: targetThreadId });
+          await send({ type: "thread.unarchive", commandId: nextId(), threadId: targetThreadId });
+        }
+        if (target.endsWith("cleanup")) {
+          const peer = await read(targetThreadId);
+          const stoppedAt = new Date(Date.parse(createdAt) + 300_000).toISOString();
+          await send({
+            type: "thread.session.set",
+            commandId: nextId(),
+            threadId: targetThreadId,
+            session: {
+              ...peer.session!,
+              status: "stopped",
+              activeTurnId: null,
+              updatedAt: stoppedAt,
+            },
+            createdAt: stoppedAt,
+          });
+          expect((await read(targetThreadId)).updatedAt).toBe(stoppedAt);
+          if (target !== "idle cleanup") {
+            await expect(send(answer)).rejects.toThrow(/changed or expired/);
+            expect((await read(targetThreadId)).archivedAt).toBeNull();
+            expect((await read(targetThreadId)).deletedAt).toBeNull();
+            return;
+          }
+        }
+
+        // Bootstrap from SQLite as on server restart. Both choices must still
+        // work, without fetching the full conversation into the command model.
+        const restarted = await system.readCommandModel();
+        const applied = {
+          archive: "thread.archived",
+          unarchive: "thread.unarchived",
+          delete: "thread.deleted",
+        }[action];
+        for (const choice of [action, "dismiss"] as const) {
+          const decided = await system.run(
+            decideOrchestrationCommand({
+              command: { ...answer, action: choice },
+              readModel: restarted,
+            }),
+          );
+          const events = Array.isArray(decided) ? decided : [decided];
+          expect(events.map((event) => event.type)).toEqual(
+            choice === "dismiss"
+              ? ["thread.activity-appended"]
+              : ["thread.activity-appended", applied],
+          );
+        }
+        // Reusing a receipt must not trigger archive or deletion cleanup.
+        if (action !== "unarchive") {
+          const reused = await send({ ...answer, commandId: request.commandId });
+          expect(reused).toEqual({ sequence: receipt.sequence, replayed: true });
+          expect((await read(targetThreadId)).archivedAt).toBe(before);
+        }
+        const approved = await send(answer);
+        const modelAfter = await system.readCommandModel();
+        await expect(
+          system.run(decideOrchestrationCommand({ command: answer, readModel: modelAfter })),
+        ).rejects.toThrow(/changed or expired|eligible thread/);
+        expect(await send(answer)).toEqual(
+          action === "unarchive" ? approved : { ...approved, replayed: true },
+        );
+        await expect(send({ ...answer, commandId: nextId() })).rejects.toThrow(
+          /changed or expired|eligible thread/,
+        );
+        const events = Array.from(await system.run(Stream.runCollect(system.engine.readEvents(0))));
+        const emitted = (id: CommandId) =>
+          events.filter((event) => event.commandId === id).map((event) => event.type);
+        expect(emitted(request.commandId)).toEqual(["thread.activity-appended"]);
+        expect(emitted(answer.commandId)).toEqual(["thread.activity-appended", applied]);
+        if (action === "delete") {
+          expect(
+            modelAfter.threads.some((thread) => thread.id === targetThreadId && !thread.deletedAt),
+          ).toBe(false);
+          if (target === "self") return;
+        }
+        const source = await read(threadId);
+        expect(
+          source.activities.filter((entry) => entry.kind === THREAD_ACTION_ANSWERED),
+        ).toHaveLength(1);
+        expect(pendingThreadActionRequest(source.activities, source.latestTurn)).toBeNull();
+        if (action !== "delete") {
+          expect((await read(targetThreadId)).archivedAt).toEqual(
+            action === "archive" ? expect.any(String) : null,
+          );
+        }
+        if (target !== "self") expect(source.archivedAt).toBeNull();
+      } finally {
+        await system.dispose();
+      }
+    },
+  );
 
   it("pins and unpins threads through orchestration commands", async () => {
     const system = await createOrchestrationSystem();

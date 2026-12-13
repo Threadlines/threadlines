@@ -3,6 +3,19 @@ import { describe, expect, it } from "vite-plus/test";
 import { MAX_RETAINED_PLAN_UPDATES, retainThreadActivities } from "./threadActivityRetention.ts";
 
 describe("retainThreadActivities", () => {
+  it("keeps a current thread action review and its answer together outside the window", () => {
+    const request = { kind: "thread.action-requested", turnId: "current" };
+    const receipt = { kind: "thread.action-answered", turnId: "current" };
+    const recent = { kind: "tool.completed", turnId: "current" };
+    const history = [{ ...request, turnId: "old" }, { ...receipt, turnId: "old" }, request, recent];
+    expect(retainThreadActivities(history, 1)).toEqual([request, recent]);
+    expect(retainThreadActivities([...history, receipt, recent], 1)).toEqual([
+      request,
+      receipt,
+      recent,
+    ]);
+  });
+
   it("keeps only the latest plan update from before the recent window", () => {
     const activities = [
       { id: "plan-1", kind: "turn.plan.updated", payload: { plan: [] } },

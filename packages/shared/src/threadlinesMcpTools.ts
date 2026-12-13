@@ -55,6 +55,8 @@ export const THREADLINES_MCP_TOOL_INVENTORY = {
     "thread_peer_inbox",
     "thread_stop",
     "thread_wrap",
+    "thread_request_action",
+    "thread_archived",
     "thread_move",
     "schedule_list",
     "schedule_create",

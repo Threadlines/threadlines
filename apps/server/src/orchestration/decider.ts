@@ -157,6 +157,7 @@ import {
   isHeldByContinueAtReset,
 } from "./childThreadDelivery.ts";
 import { NOT_THE_LINKS_THREAD, stillLinksThread, turnLiftsMoveFence } from "./linkFence.ts";
+import { decideThreadActionReview, expireThreadActionReview } from "./threadActionDecisions.ts";
 import { projectEvent } from "./projector.ts";
 import { checkoutSelectedEvents, leavesLentWorktree, movesCheckout } from "./threadCheckout.ts";
 import { canReplaceThreadTitle } from "./threadTitle.ts";
@@ -2312,6 +2313,18 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         : [...familyEvents, ...childDeletes, ...expired, ...leadEvents, deletedEvent];
     }
 
+    case "thread.action.request":
+    case "thread.action.respond": {
+      const decision = decideThreadActionReview(readModel, command, yield* nowIso);
+      if ("refusal" in decision) {
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: decision.refusal,
+        });
+      }
+      return yield* decideCommandSequence({ commands: decision.commands, readModel });
+    }
+
     case "thread.archive": {
       const thread = yield* requireThreadNotArchived({
         readModel,
@@ -2340,6 +2353,9 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           new Set([thread.id, ...plan.archive.map((child) => child.id)]),
           baseFor,
           occurredAt,
+        ),
+        ...[thread, ...plan.archive].flatMap((archived) =>
+          expireThreadActionReview(archived, baseFor, occurredAt),
         ),
         ...decideChildDeliveriesStop(readModel, thread, baseFor, occurredAt, "archived"),
         ...plan.separate.map((child): PlannedOrchestrationEvent => ({
@@ -4730,6 +4746,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
             })
           : [];
       return [
+        ...expireThreadActionReview(targetThread, turnBase, command.createdAt),
         // A parent's request still waiting on this child's background work
         // settles with its answer so far, whatever starts this turn (rule 4).
         ...settleWaitingAnswer(
@@ -5055,6 +5072,11 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       // retry sends the very message it is bound to, so its turn answers it.
       // Retrying is the user acting: agents may make requests again.
       return [
+        ...expireThreadActionReview(
+          targetThread,
+          childEventBase(command, command.createdAt),
+          command.createdAt,
+        ),
         ...settleWaitingAnswer(
           readModel,
           targetThread,
@@ -6423,6 +6445,15 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
               childEventBase(command, command.createdAt),
               command.createdAt,
             )),
+        // A provider can start a turn without a user message. In that case
+        // thread.turn.start never ran to retire the previous turn's request.
+        ...(startedTurnId !== null && thread.latestTurn?.turnId !== startedTurnId
+          ? expireThreadActionReview(
+              thread,
+              childEventBase(command, command.createdAt),
+              command.createdAt,
+            )
+          : []),
         ...providerEntryCorrected,
         ...answeredRequests,
         ...peerEvents,

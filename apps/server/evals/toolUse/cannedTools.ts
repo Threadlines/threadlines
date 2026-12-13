@@ -209,6 +209,11 @@ export function makeCannedRoomHandlers(
       outcome: "ok",
       threads: input.threadIds.map((threadId) => ({ threadId, outcome: "wrapped" as const })),
     })),
+    thread_request_action: answer("thread_request_action", () => ({
+      outcome: "requested",
+      detail: "The user can review this request after your reply.",
+    })),
+    thread_archived: answer("thread_archived", () => ({ outcome: "ok", threads: [] })),
     thread_move: answer("thread_move", () => ({
       outcome: "queued",
       detail:

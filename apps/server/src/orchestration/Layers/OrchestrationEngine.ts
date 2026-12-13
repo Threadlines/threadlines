@@ -5,6 +5,7 @@ import type {
   ThreadId,
 } from "@threadlines/contracts";
 import { OrchestrationCommand } from "@threadlines/contracts";
+import { unansweredThreadActionRequest } from "@threadlines/shared/threadActionRequest";
 import { performance, type EventLoopUtilization } from "node:perf_hooks";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
@@ -42,11 +43,13 @@ import {
   type OrchestrationProjectorDecodeError,
 } from "../Errors.ts";
 import { decideOrchestrationCommand } from "../decider.ts";
+import { staleThreadAction } from "../threadActionDecisions.ts";
 import { createEmptyReadModel, projectEvent } from "../projector.ts";
 import { OrchestrationProjectionPipeline } from "../Services/ProjectionPipeline.ts";
 import { ProjectionSnapshotQuery } from "../Services/ProjectionSnapshotQuery.ts";
 import {
   OrchestrationEngineService,
+  type OrchestrationDispatchResult,
   type OrchestrationEngineShape,
 } from "../Services/OrchestrationEngine.ts";
 const isOrchestrationCommandPreviouslyRejectedError = Schema.is(
@@ -56,7 +59,7 @@ const isOrchestrationCommandInvariantError = Schema.is(OrchestrationCommandInvar
 
 interface CommandEnvelope {
   command: OrchestrationCommand;
-  result: Deferred.Deferred<{ sequence: number }, OrchestrationDispatchError>;
+  result: Deferred.Deferred<OrchestrationDispatchResult, OrchestrationDispatchError>;
   startedAtMs: number;
   /** The engine's counters when the command joined the line. */
   joined: CommandLineMark;
@@ -191,6 +194,51 @@ const makeOrchestrationEngine = Effect.gen(function* () {
       return nextReadModel;
     });
 
+  // The decider has verified the card and its current scope. Check the interval
+  // too, in this same serialized command, before committing the answer. A peer
+  // can look identical after e.g. archive + restore. Idle session cleanup is
+  // harmless, but a checkout switch also emits a separate, disqualifying event.
+  const verifyReviewInterval = Effect.fn("verifyReviewInterval")(function* (
+    command: Extract<OrchestrationCommand, { type: "thread.action.respond" }>,
+  ) {
+    const source = commandReadModel.threads.find((thread) => thread.id === command.sourceThreadId);
+    const request =
+      source?.latestTurn &&
+      unansweredThreadActionRequest(source.activities, source.latestTurn.turnId);
+    const from = source?.activities.find((item) => item.id === command.activityId)?.eventSequence;
+    const stale = new OrchestrationCommandInvariantError({
+      commandType: command.type,
+      detail: staleThreadAction,
+    });
+    if (!request || from === undefined || from > commandReadModel.snapshotSequence)
+      return yield* stale;
+    const affected = [request.targetThreadId, ...request.children.map((child) => child.threadId)];
+    for (const threadId of affected) {
+      if (threadId === command.sourceThreadId) continue;
+      // The per-thread index avoids replaying the rest of the workspace.
+      // Bound even an unusually long succession of stop notifications.
+      const limit = 16;
+      const events = yield* eventStore.readThreadEvents({
+        threadId,
+        fromSequenceExclusive: from,
+        toSequenceInclusive: commandReadModel.snapshotSequence,
+        limit,
+      });
+      if (
+        events.length === limit ||
+        events.some(
+          (event) =>
+            event.type !== "thread.seen-set" &&
+            (event.type !== "thread.session-set" ||
+              event.payload.session.status !== "stopped" ||
+              event.payload.session.activeTurnId !== null ||
+              event.payload.turnStartedBy !== undefined),
+        )
+      )
+        return yield* stale;
+    }
+  });
+
   const processEnvelope = (envelope: CommandEnvelope): Effect.Effect<void> => {
     const dispatchStartSequence = commandReadModel.snapshotSequence;
     let processingStartedAtMs = 0;
@@ -250,6 +298,10 @@ const makeOrchestrationEngine = Effect.gen(function* () {
           if (existingReceipt.value.status === "accepted") {
             return {
               sequence: existingReceipt.value.resultSequence,
+              ...(envelope.command.type === "thread.action.respond" &&
+              (envelope.command.action === "archive" || envelope.command.action === "delete")
+                ? { replayed: true }
+                : {}),
             };
           }
           return yield* new OrchestrationCommandPreviouslyRejectedError({
@@ -265,6 +317,12 @@ const makeOrchestrationEngine = Effect.gen(function* () {
           command: envelope.command,
           readModel: commandReadModel,
         }).pipe(Effect.provideService(UsageRouting, routing));
+        if (
+          envelope.command.type === "thread.action.respond" &&
+          envelope.command.action !== "dismiss"
+        ) {
+          yield* verifyReviewInterval(envelope.command);
+        }
         const eventBases = Array.isArray(eventBase) ? eventBase : [eventBase];
         const committedCommand = yield* sql
           .withTransaction(
@@ -421,7 +479,10 @@ const makeOrchestrationEngine = Effect.gen(function* () {
 
   const dispatch: OrchestrationEngineShape["dispatch"] = (command) =>
     Effect.gen(function* () {
-      const result = yield* Deferred.make<{ sequence: number }, OrchestrationDispatchError>();
+      const result = yield* Deferred.make<
+        OrchestrationDispatchResult,
+        OrchestrationDispatchError
+      >();
       yield* Queue.offer(commandQueue, {
         command,
         result,

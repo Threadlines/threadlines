@@ -122,7 +122,10 @@ import {
 import { RealtimeVoiceDevices } from "./orchestration/Services/RealtimeVoiceDevices.ts";
 import { coalesceLatestAggregateEvents } from "./orchestration/shellStreamCoalescing.ts";
 import { threadsArchivedWith } from "./orchestration/archivedWithParent.ts";
-import { OrchestrationEngineService } from "./orchestration/Services/OrchestrationEngine.ts";
+import {
+  OrchestrationEngineService,
+  type OrchestrationDispatchResult,
+} from "./orchestration/Services/OrchestrationEngine.ts";
 import { ProviderCommandReactor } from "./orchestration/Services/ProviderCommandReactor.ts";
 import { ProjectionSnapshotQuery } from "./orchestration/Services/ProjectionSnapshotQuery.ts";
 import { ComputerLinkClient } from "./links/ComputerLinkClient.ts";
@@ -262,6 +265,9 @@ import * as ProblemReports from "./sourceControl/ProblemReports.ts";
 import * as RepositoryStars from "./sourceControl/RepositoryStars.ts";
 import { refreshWindowsPath } from "@threadlines/shared/shell";
 import { sessionKeyThreadId } from "@threadlines/shared/threadParticipants";
+import { agentThreadsMode } from "@threadlines/shared/serverSettings";
+import { isAutoArchiveProtectedThread } from "@threadlines/shared/threadAutoArchive";
+import { pendingThreadActionRequest } from "@threadlines/shared/threadActionRequest";
 import { SourceControlRepositoryService } from "./sourceControl/SourceControlRepositoryService.ts";
 import * as AzureDevOpsCli from "./sourceControl/AzureDevOpsCli.ts";
 import * as BitbucketApi from "./sourceControl/BitbucketApi.ts";
@@ -1980,7 +1986,7 @@ const makeCoreRpcLayer = (
       // cuts its worktree and launches its setup script (see ThreadBootstrap).
       const dispatchNormalizedCommand = (
         normalizedCommand: OrchestrationCommand,
-      ): Effect.Effect<{ readonly sequence: number }, OrchestrationDispatchCommandError> => {
+      ): Effect.Effect<OrchestrationDispatchResult, OrchestrationDispatchCommandError> => {
         const dispatchEffect =
           normalizedCommand.type === "thread.turn.start" && normalizedCommand.bootstrap
             ? threadBootstrap.runTurnStart(normalizedCommand)
@@ -2196,6 +2202,105 @@ const makeCoreRpcLayer = (
         );
 
       /**
+       * Recheck work that lives outside command state (for example a busy
+       * terminal or an unanswered schedule). The queued decision separately
+       * binds the answer to the saved turn, target and exact family.
+       */
+      const checkThreadActionReview = Effect.fn("checkThreadActionReview")(function* (
+        input: Extract<OrchestrationCommand, { type: "thread.action.respond" }>,
+      ) {
+        if (input.action === "dismiss") return;
+        if (agentThreadsMode(yield* serverSettings.getSettings) === "off") {
+          return yield* new OrchestrationDispatchCommandError({
+            message: "Agent thread tools are off.",
+          });
+        }
+        const source = Option.getOrNull(
+          yield* projectionSnapshotQuery.getThreadShellById(input.sourceThreadId),
+        );
+        const changed = new OrchestrationDispatchCommandError({
+          message: "This request is no longer current. Check the thread and ask again.",
+        });
+        if (!source?.latestTurn || source.latestTurn.state !== "completed") return yield* changed;
+        const activities = yield* projectionSnapshotQuery.getTurnActivities({
+          threadId: source.id,
+          turnId: source.latestTurn.turnId,
+        });
+        const request = pendingThreadActionRequest(activities, source.latestTurn);
+        if (
+          !request ||
+          request.activityId !== input.activityId ||
+          request.action !== input.action ||
+          request.targetThreadId !== input.threadId
+        )
+          return yield* changed;
+        const ids = new Set([source.id]);
+        if (input.action !== "unarchive") {
+          ids.add(request.targetThreadId);
+          for (const child of request.children) ids.add(child.threadId);
+        }
+        const busy = new OrchestrationDispatchCommandError({
+          message: "Work or a question is still pending. Review the thread before continuing.",
+        });
+        // Archiving a parent also detaches children archived independently.
+        // Only allow archived peers shown as such in this exact request.
+        const archivedIds = new Set(
+          request.children.filter((child) => child.archived).map((child) => child.threadId),
+        );
+        if (request.targetArchivedAt !== undefined) archivedIds.add(request.targetThreadId);
+        const peers = [...ids].filter((id) => id !== source.id);
+        const shells = peers.length
+          ? yield* projectionSnapshotQuery.listThreadShells({
+              threadIds: peers,
+              projectIds: [source.projectId],
+              includeArchived: archivedIds.size > 0,
+            })
+          : [];
+        const byId = new Map([source, ...shells].map((shell) => [shell.id, shell]));
+        for (const id of ids) {
+          const shell = byId.get(id);
+          if (!shell || (shell.archivedAt !== null) !== archivedIds.has(id)) return yield* changed;
+          if (
+            input.action === "delete" &&
+            id === input.threadId &&
+            shell.archivedAt !== (request.targetArchivedAt ?? null)
+          ) {
+            return yield* changed;
+          }
+          if (
+            isAutoArchiveProtectedThread({
+              ...shell,
+              archivedAt: null,
+              pinnedAt: id === source.id && id !== input.threadId ? null : shell.pinnedAt,
+            })
+          )
+            return yield* busy;
+        }
+        const { requests } = yield* scheduledTasks.snapshot;
+        if (requests.some((request) => ids.has(request.threadId))) return yield* busy;
+        if (input.action !== "unarchive") {
+          const terminalIds = new Set([
+            request.targetThreadId,
+            ...(input.action === "archive"
+              ? request.children.filter((child) => !child.archived).map((child) => child.threadId)
+              : []),
+          ]);
+          const held = yield* terminalManager.reserveForThreadAction(
+            terminalIds,
+            input.action === "delete"
+              ? { threadId: input.threadId, commandId: input.commandId }
+              : undefined,
+          );
+          if (!held) {
+            return yield* new OrchestrationDispatchCommandError({
+              message:
+                "Finish or close running terminals in the affected thread before continuing.",
+            });
+          }
+        }
+      });
+
+      /**
        * A command as a client sends it, with what an archive brings along
        * (its session stopped, its terminals closed, the children it took with
        * it cleaned up). Scheduled tasks' "Also archive its run threads"
@@ -2203,10 +2308,11 @@ const makeCoreRpcLayer = (
        */
       const dispatchClientCommand = (command: ClientOrchestrationCommand) =>
         Effect.gen(function* () {
-          // Deny is safe from anywhere, so a request can always be cleared.
+          // A request can be declined anywhere. Approval needs a trusted
+          // user surface so a locally controlled browser cannot accept it.
           if (
-            command.type === "thread.peer-message.respond" &&
-            command.decision !== "deny" &&
+            ((command.type === "thread.peer-message.respond" && command.decision !== "deny") ||
+              (command.type === "thread.action.respond" && command.action !== "dismiss")) &&
             !isTrustedComputerApprovalClient(currentSession)
           ) {
             return yield* new OrchestrationDispatchCommandError({
@@ -2220,31 +2326,43 @@ const makeCoreRpcLayer = (
           if (writesUserMessage(normalizedCommand)) {
             yield* previewAutomationBroker.noteUserMessage(normalizedCommand.threadId, viewerId);
           }
+          const archiving =
+            normalizedCommand.type === "thread.archive" ||
+            (normalizedCommand.type === "thread.action.respond" &&
+              normalizedCommand.action === "archive");
           // Where the event log stood before an archive, so the threads
           // that archive took with it (a parent's settled children) can
           // be read back from what it wrote.
-          const archiveCursor =
-            normalizedCommand.type === "thread.archive"
-              ? yield* projectionSnapshotQuery.getSnapshotSequence().pipe(
-                  Effect.map(({ snapshotSequence }) => snapshotSequence),
-                  Effect.catch(() => Effect.succeed(null)),
-                )
-              : null;
-          const shouldStopSessionAfterArchive =
-            normalizedCommand.type === "thread.archive"
-              ? yield* projectionSnapshotQuery.getThreadShellById(normalizedCommand.threadId).pipe(
-                  Effect.map(
-                    Option.match({
-                      onNone: () => false,
-                      onSome: (thread) =>
-                        thread.session !== null && thread.session.status !== "stopped",
-                    }),
-                  ),
-                  Effect.catch(() => Effect.succeed(false)),
-                )
-              : false;
+          const archiveCursor = archiving
+            ? yield* projectionSnapshotQuery.getSnapshotSequence().pipe(
+                Effect.map(({ snapshotSequence }) => snapshotSequence),
+                Effect.catch(() => Effect.succeed(null)),
+              )
+            : null;
+          const shouldStopSessionAfterArchive = archiving
+            ? yield* projectionSnapshotQuery.getThreadShellById(normalizedCommand.threadId).pipe(
+                Effect.map(
+                  Option.match({
+                    onNone: () => false,
+                    onSome: (thread) =>
+                      thread.session !== null && thread.session.status !== "stopped",
+                  }),
+                ),
+                Effect.catch(() => Effect.succeed(false)),
+              )
+            : false;
+          if (normalizedCommand.type === "thread.action.respond") {
+            yield* checkThreadActionReview(normalizedCommand);
+          }
           const result = yield* dispatchNormalizedCommand(normalizedCommand);
-          if (normalizedCommand.type === "thread.archive") {
+          // Catch duplicates in the serialized command queue. A replay writes
+          // no new events, so it must release the hold without stopping a tab.
+          if (result.replayed) {
+            return yield* new OrchestrationDispatchCommandError({
+              message: "This request is no longer current. Check the thread and ask again.",
+            });
+          }
+          if (archiving) {
             if (shouldStopSessionAfterArchive) {
               yield* Effect.gen(function* () {
                 const stopCommand = yield* normalizeDispatchCommand({
@@ -2292,6 +2410,14 @@ const makeCoreRpcLayer = (
           }
           return result;
         }).pipe(
+          Effect.scoped,
+          // A disconnect cannot take a queued command back. Keep the hold
+          // until its outcome and the associated cleanup are known.
+          (work) =>
+            command.type === "thread.action.respond" &&
+            (command.action === "archive" || command.action === "delete")
+              ? Effect.uninterruptible(work)
+              : work,
           Effect.mapError((cause) =>
             isOrchestrationDispatchCommandError(cause)
               ? cause

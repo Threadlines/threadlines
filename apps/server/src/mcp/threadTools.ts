@@ -15,6 +15,7 @@ import {
   AgentThreadStatusWord,
   AgentThreadSummary,
   CHILD_THREADS_PER_CALL,
+  NonNegativeInt,
   RuntimeMode,
 } from "@threadlines/contracts";
 import * as Schema from "effect/Schema";
@@ -181,6 +182,28 @@ export const ThreadWrapResult = Schema.Struct({
   ),
 });
 export type ThreadWrapResult = typeof ThreadWrapResult.Type;
+
+/** A recorded request still needs the user's answer in the app. */
+export const ThreadRequestActionResult = Schema.Struct({
+  outcome: Schema.Literals(["requested", "off", "not_allowed", "refused", "failed"]),
+  detail: Schema.String,
+});
+export type ThreadRequestActionResult = typeof ThreadRequestActionResult.Type;
+
+/** Just enough to distinguish archived threads without reading their messages. */
+export const ThreadArchivedResult = Schema.Struct({
+  outcome: Schema.Literals(["ok", "off", "not_allowed", "refused", "failed"]),
+  detail: Schema.optional(Schema.String),
+  threads: Schema.Array(
+    Schema.Struct({
+      threadId: Schema.String,
+      title: Schema.String,
+      archivedAt: Schema.String,
+    }),
+  ),
+  nextOffset: Schema.optional(NonNegativeInt),
+});
+export type ThreadArchivedResult = typeof ThreadArchivedResult.Type;
 
 export const ThreadMoveResult = Schema.Struct({
   /** `queued`: it moves once this turn ends. */
@@ -429,6 +452,41 @@ export const ThreadWrapTool = loadedOnDemand(
   ),
 );
 
+/** Only the user can accept a thread action in the app. */
+export const ThreadRequestActionTool = loadedOnDemand(
+  drivesThreads(
+    Tool.make("thread_request_action", {
+      description:
+        "Only when the user explicitly asks, request one local thread action in this project per turn. Finish your reply. The user must confirm in the app. Delete leaves children and files intact.",
+      parameters: Schema.Struct({
+        action: Schema.Literals(["archive", "unarchive", "delete"]),
+        threadId: Schema.String.annotate({
+          description:
+            "Use self or an exact thread_list id to archive or delete. Use an exact thread_archived id to unarchive or delete.",
+        }),
+      }),
+      success: ThreadRequestActionResult,
+    }).annotate(Tool.Title, "Request archive, restore or deletion"),
+  ),
+);
+
+/** Find archived threads locally with an optional title fragment. */
+export const ThreadArchivedTool = loadedOnDemand(
+  readsThreads(
+    Tool.make("thread_archived", {
+      description:
+        "Find archived threads in this project when the user asks. Lists ids, titles and archive dates, newest first. Use nextOffset for more. Ask about ambiguous matches.",
+      parameters: Schema.Struct({
+        title: Schema.optionalKey(
+          Schema.String.annotate({ description: "Part of the title, ignoring case." }),
+        ),
+        offset: Schema.optionalKey(NonNegativeInt),
+      }),
+      success: ThreadArchivedResult,
+    }).annotate(Tool.Title, "Find archived threads"),
+  ),
+);
+
 export const ThreadMoveTool = loadedOnDemand(
   drivesThreads(
     Tool.make("thread_move", {
@@ -460,5 +518,7 @@ export const ThreadToolkit = Toolkit.make(
   ThreadPeerInboxTool,
   ThreadStopTool,
   ThreadWrapTool,
+  ThreadRequestActionTool,
+  ThreadArchivedTool,
   ThreadMoveTool,
 );
