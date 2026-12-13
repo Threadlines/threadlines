@@ -105,6 +105,16 @@ export function deriveAgentStatus(input: {
   return { kind: "ready" };
 }
 
+export function isProviderReady(provider: ServerProvider): boolean {
+  return isAgentReady(
+    deriveAgentStatus({
+      enabled: provider.enabled,
+      driverKind: provider.driver,
+      snapshot: provider,
+    }),
+  );
+}
+
 /** True when the agent can take a turn right now. */
 export function isAgentReady(status: AgentStatus): boolean {
   return status.kind === "ready";

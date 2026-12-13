@@ -1,3 +1,4 @@
+import type { SetupTelemetryEvent } from "./setupTelemetry.ts";
 import type { FleetUpdateRequest, FleetUpdateStatus } from "./fleetUpdates.ts";
 import type {
   VcsSwitchRefInput,
@@ -2326,6 +2327,7 @@ export interface LocalApi {
     getRepositoryStarStatus: () => Promise<RepositoryStarStatus>;
     /** Stars Threadlines on GitHub from the owner's verified GitHub account. */
     starRepository: (input: StarRepositoryInput) => Promise<StarRepositoryResult>;
+    recordSetupEvent: (input: SetupTelemetryEvent) => Promise<void>;
     /** Records an anonymous GitHub star prompt or external support link click. */
     recordGitHubStarEvent: (input: GitHubStarTelemetryEvent) => Promise<void>;
     updateSourceControlTool: (

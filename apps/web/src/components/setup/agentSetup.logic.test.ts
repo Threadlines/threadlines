@@ -16,6 +16,8 @@ import {
   pruneHeldProviderRows,
 } from "../settings/providerEnablement";
 import {
+  agentFound,
+  quickInstallAgents,
   deriveInitialPicks,
   deriveSetupAgents,
   setupEnablementChanges,
@@ -66,6 +68,19 @@ function agentsFor(states: Partial<Record<ProviderDriverKind, SnapshotState>>) {
 }
 
 describe("agent setup", () => {
+  it("offers a free agent first and distinguishes pending checks from detected agents", () => {
+    const agents = agentsFor({ [CODEX]: "missing", [CLAUDE]: "missing", [OPENCODE]: "offMissing" });
+    expect(agents.some(agentFound)).toBe(false);
+    expect(quickInstallAgents(agents).map((agent) => agent.driverKind)).toEqual([
+      OPENCODE,
+      CODEX,
+      CLAUDE,
+    ]);
+    expect(agentsFor({ [CODEX]: "pending" }).some(agentFound)).toBe(false);
+    expect(agentsFor({ [CURSOR]: "offFound" }).some(agentFound)).toBe(true);
+    expect(agentsFor({ [CLAUDE]: "signedOut" }).some(agentFound)).toBe(true);
+  });
+
   it("waits for turned-on agents to be checked, then picks everything on this computer", () => {
     const stillChecking = agentsFor({
       [CODEX]: "pending",

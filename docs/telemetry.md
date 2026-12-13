@@ -24,6 +24,13 @@ Threadlines sends product and reliability events such as:
   startup check timed out. Community agents are answered together, as whether
   any of them is, without saying which. This is sent once the startup checks
   finish and again when an answer changes;
+- which setup step you see (`setup.step_shown`). We record the step
+  (`agents`, `connect`, or `folder`), whether this is the first run, whether
+  we found any agents and whether any are ready. When you finish
+  (`setup.finished`), we record whether this is the first run (`isFirstRun`),
+  whether you chose `folder` or `general_chat` and whether you skipped Connect.
+  When you click "Set up later" (`setup.dismissed`), we record the step.
+  These events exclude folder paths, repository names, accounts and free text;
 - when a community agent (one from the open ACP registry) is installed or
   removed, with its public registry id and version;
 - when an agent runtime is installed, updated, or repaired from Settings, with

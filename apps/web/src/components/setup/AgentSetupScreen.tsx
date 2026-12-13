@@ -14,14 +14,26 @@
  * @module AgentSetupScreen
  */
 import { scopeProjectRef } from "@threadlines/client-runtime";
-import type { EnvironmentId, ProviderDriverKind, ScopedProjectRef } from "@threadlines/contracts";
+import type {
+  EnvironmentId,
+  ProviderDriverKind,
+  SetupTelemetryEvent,
+} from "@threadlines/contracts";
 import {
   BROWSER_SIGN_IN_DRIVERS,
   browserSignInLabel,
 } from "@threadlines/shared/providerAuthCommands";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { CheckIcon, ExternalLinkIcon, FolderIcon, GitBranchIcon, LoaderIcon } from "lucide-react";
-import { useEffect, useMemo, useState, type MouseEvent, type ReactNode } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type MouseEvent,
+  type ReactNode,
+} from "react";
 import * as Option from "effect/Option";
 import { useShallow } from "zustand/react/shallow";
 
@@ -35,8 +47,9 @@ import {
   useSourceControlDiscovery,
   useSourceControlSetup,
 } from "../../lib/sourceControlDiscoveryState";
+import { scopeGeneralChatsProjectRef } from "../../lib/generalChats";
 import { cn } from "../../lib/utils";
-import { ensureLocalApi } from "../../localApi";
+import { ensureLocalApi, readLocalApi } from "../../localApi";
 import { useServerConfig, useServerProviders } from "../../rpc/serverState";
 import {
   selectGeneralChatsProjectForEnvironment,
@@ -60,7 +73,7 @@ import {
 } from "../settings/CompactVersionAdvisory";
 import { GitHubSignInAction, GitHubSignInStatus } from "../settings/GitHubSignInAction";
 import { ProviderDataSharingSetupChoice } from "../settings/ProviderDataSharing";
-import { ProviderInstallAction } from "../settings/ProviderInstallAction";
+import { ProviderInstallAction, startProviderInstall } from "../settings/ProviderInstallAction";
 import {
   buildProviderEnablementPatch,
   deriveMaintainedProviderRows,
@@ -80,6 +93,8 @@ import {
   toProviderSignInFlowView,
 } from "../chat/providerSignIn";
 import {
+  agentFound,
+  quickInstallAgents,
   countReadyPicks,
   deriveInitialPicks,
   deriveSetupAgents,
@@ -687,8 +702,8 @@ export function AgentSetupScreen({ routeStep }: { readonly routeStep: SetupStep 
     () =>
       generalChatsProject
         ? scopeProjectRef(generalChatsProject.environmentId, generalChatsProject.id)
-        : null,
-    [generalChatsProject],
+        : scopeGeneralChatsProjectRef(environmentId),
+    [environmentId, generalChatsProject],
   );
   const project =
     (progress.projectId
@@ -703,10 +718,68 @@ export function AgentSetupScreen({ routeStep }: { readonly routeStep: SetupStep 
     void navigate({ to: SETUP_ROUTE_PATH, search: { step: next }, replace: true });
   };
 
+  const anyAgentReady = agents.some((agent) => isAgentReady(agent.status));
+  const anyAgentFound = agents.some(agentFound);
+  const canRecord = descriptor?.capabilities.setupTelemetry === true;
+  const record = useCallback(
+    (event: SetupTelemetryEvent) => {
+      if (canRecord)
+        void readLocalApi()
+          ?.server.recordSetupEvent(event)
+          .catch(() => {});
+    },
+    [canRecord],
+  );
+  const lastShown = useRef<SetupStep | null>(null);
+  useEffect(() => {
+    if (!canRecord || !scannedPicks || lastShown.current === step) return;
+    lastShown.current = step;
+    record({ kind: "step_shown", step, isFirstRun, anyAgentFound, anyAgentReady });
+  }, [record, canRecord, scannedPicks, step, isFirstRun, anyAgentFound, anyAgentReady]);
+
+  const [showAll, setShowAll] = useState(false);
+  // Disabled agents only advertise install support after the first full check.
+  // Keep the click in memory so restoring setup never repeats an install.
+  const pendingInstall = useRef<ProviderDriverKind | null>(null);
+  useEffect(() => {
+    if (step !== "connect") return;
+    const timeout = window.setTimeout(() => {
+      pendingInstall.current = null;
+    }, 30_000);
+    return () => {
+      window.clearTimeout(timeout);
+      pendingInstall.current = null;
+    };
+  }, [step]);
+  useEffect(() => {
+    if (step !== "connect" || !pendingInstall.current) return;
+    const agent = agents.find((item) => item.driverKind === pendingInstall.current);
+    if (!agent) {
+      pendingInstall.current = null;
+      return;
+    }
+    // The first completed check can precede the install command.
+    if (
+      agent.status.kind === "checking" ||
+      agent.status.kind === "off" ||
+      (agent.status.kind === "notInstalled" && !agent.status.install)
+    )
+      return;
+    pendingInstall.current = null;
+    if (agent.status.kind === "notInstalled") {
+      void startProviderInstall({
+        instanceId: agent.row.instanceId,
+        driverKind: agent.driverKind,
+        displayName: agent.definition.label,
+      });
+    }
+  }, [agents, step]);
+
   const leave = () => {
     // "Set up later" ends the first run too, so its picks go with it.
     if (environmentId) forgetPicks(environmentId);
     if (gate === "pending") {
+      record({ kind: "dismissed", step });
       dismissFirstRunSetup(environmentId);
       void navigate({ to: "/", replace: true });
       return;
@@ -722,19 +795,21 @@ export function AgentSetupScreen({ routeStep }: { readonly routeStep: SetupStep 
     updateProgress(environmentId, { picks: [...next].map(String) });
   };
 
-  const continueFromAgents = async () => {
-    if (!picks || picks.size === 0 || saving) return;
+  const continueFromAgents = async (install?: SetupAgent) => {
+    const selected = install ? new Set([install.driverKind]) : picks;
+    if (!selected?.size || saving) return;
     const patch = buildProviderEnablementPatch({
       settings,
-      changes: setupEnablementChanges(agents, picks),
+      changes: setupEnablementChanges(agents, selected),
     });
     setSaving(true);
     try {
       if (Object.keys(patch).length > 0) {
         await updateSettingsAndPersist(patch);
       }
-      const next = stepAfterAgents(agents, picks);
-      goTo(next, { picks: [...picks].map(String), connectSkipped: next === "folder" });
+      const next = stepAfterAgents(agents, selected);
+      pendingInstall.current = install?.driverKind ?? null;
+      goTo(next, { picks: [...selected].map(String), connectSkipped: next === "folder" });
     } catch (error) {
       toastManager.add(
         failureNotice({
@@ -747,23 +822,30 @@ export function AgentSetupScreen({ routeStep }: { readonly routeStep: SetupStep 
     }
   };
 
-  const anyAgentReady = agents.some(
-    (agent) => (agent.row.instance.enabled ?? true) && isAgentReady(agent.status),
-  );
-
   const finish = () => {
-    if (!project || !anyAgentReady || !environmentId) return;
-    const projectRef: ScopedProjectRef = scopeProjectRef(project.environmentId, project.id);
+    const projectRef = project
+      ? scopeProjectRef(project.environmentId, project.id)
+      : generalChatsRef;
+    if (!projectRef || !anyAgentReady || !environmentId) return;
+    record({
+      kind: "finished",
+      isFirstRun,
+      destination: project ? "folder" : "general_chat",
+      connectSkipped: progress.connectSkipped,
+    });
     dismissFirstRunSetup(environmentId);
     clearProgress(environmentId);
-    void handleNewThread(projectRef, { replace: true });
-  };
-
-  const finishInGeneralChat = () => {
-    if (!generalChatsRef || !anyAgentReady || !environmentId) return;
-    dismissFirstRunSetup(environmentId);
-    clearProgress(environmentId);
-    void handleNewThread(generalChatsRef, { replace: true });
+    void handleNewThread(
+      projectRef,
+      project
+        ? { replace: true }
+        : {
+            branch: null,
+            worktreePath: null,
+            envMode: "local",
+            replace: true,
+          },
+    );
   };
 
   const openFolderSelection = (event: MouseEvent<HTMLElement>, initialStep?: "create") => {
@@ -800,6 +882,61 @@ export function AgentSetupScreen({ routeStep }: { readonly routeStep: SetupStep 
   let footer: ReactNode;
   switch (step) {
     case "agents": {
+      const quickAgents = quickInstallAgents(agents);
+      if (isFirstRun && !showAll && picks?.size === 0 && !anyAgentFound && quickAgents.length > 0) {
+        body = (
+          <>
+            <div className="flex flex-col items-center">
+              <ThreadlinesFigure compact />
+            </div>
+            <StepHeading
+              title="Install your first agent"
+              lede={`Choose one to get started on ${computerName}. You can add more later.`}
+            />
+            <div className="mt-6">
+              {quickAgents.map((agent) => {
+                const free = agent.driverKind === "opencode";
+                const name =
+                  agent.driverKind === "claudeAgent" ? "Claude Code" : agent.definition.label;
+                return (
+                  <AgentRow
+                    key={agent.driverKind}
+                    icon={<AgentIcon agent={agent} className="size-4" />}
+                    name={name}
+                    status={
+                      free
+                        ? "Free models need no account."
+                        : agent.driverKind === "codex"
+                          ? "Sign in with ChatGPT."
+                          : "Sign in with Claude."
+                    }
+                    actions={
+                      agent.status.kind === "notInstalled" && !agent.status.install ? (
+                        <OpenInSettingsButton agent={agent} label="Install guide" />
+                      ) : (
+                        <Button
+                          size="sm"
+                          variant={free ? "default" : "outline"}
+                          disabled={saving}
+                          onClick={() => void continueFromAgents(agent)}
+                        >
+                          {free ? "Try free with OpenCode" : `Install ${name}`}
+                        </Button>
+                      )
+                    }
+                  />
+                );
+              })}
+            </div>
+          </>
+        );
+        footer = (
+          <Button variant="outline" disabled={saving} onClick={() => setShowAll(true)}>
+            See all agents
+          </Button>
+        );
+        break;
+      }
       body = (
         <>
           <div className="flex flex-col items-center">
@@ -917,7 +1054,7 @@ export function AgentSetupScreen({ routeStep }: { readonly routeStep: SetupStep 
         <>
           <StepHeading
             title="Where do you want to work?"
-            lede="Pick an existing folder, or create a new one. Agents read and edit files inside it."
+            lede="Choose a folder so your agent can read and edit files, or start in General chat without one."
           />
           <div className="mt-6">
             <SectionLabel>Folder</SectionLabel>
@@ -942,15 +1079,15 @@ export function AgentSetupScreen({ routeStep }: { readonly routeStep: SetupStep 
               <AgentRow
                 data-testid="setup-folder-row"
                 icon={<FolderIcon className="size-4 text-muted-foreground/55" aria-hidden />}
-                name="No folder yet"
-                status="Open an existing project or create a fresh folder."
-                tone="warning"
+                name="Project folder"
+                status="Open a project or create a folder."
+                wrapStatus
                 actions={
                   <div className="flex flex-wrap items-center justify-end gap-1.5">
                     <Button size="xs" variant="outline" onClick={createNewProject}>
                       New project
                     </Button>
-                    <Button size="xs" onClick={chooseFolder}>
+                    <Button size="xs" variant="outline" onClick={chooseFolder}>
                       Choose a folder
                     </Button>
                   </div>
@@ -974,20 +1111,15 @@ export function AgentSetupScreen({ routeStep }: { readonly routeStep: SetupStep 
             Back
           </Button>
           <span className="min-w-0 truncate text-[12.5px] text-muted-foreground/62">
-            {!anyAgentReady
-              ? "No agent is ready yet. Go back to connect one."
-              : project
-                ? ""
-                : "Pick or create a folder to start."}
+            {!anyAgentReady ? "Go back to connect an agent." : null}
           </span>
           <span className="flex-1" />
-          {!project && generalChatsRef && anyAgentReady ? (
-            <Button variant="ghost" onClick={finishInGeneralChat}>
-              Start in General chat
-            </Button>
-          ) : null}
-          <Button data-testid="setup-start" disabled={!project || !anyAgentReady} onClick={finish}>
-            Start first thread
+          <Button
+            data-testid="setup-start"
+            disabled={!anyAgentReady || !environmentId}
+            onClick={finish}
+          >
+            {project ? "Start first thread" : "Start in General chat"}
           </Button>
         </>
       );

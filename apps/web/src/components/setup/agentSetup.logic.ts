@@ -94,6 +94,20 @@ export function deriveInitialPicks(
   );
 }
 
+export function agentFound(agent: SetupAgent): boolean {
+  if (agent.status.kind === "off") return agent.status.detection?.status === "found";
+  return agent.status.kind !== "checking" && agent.snapshot?.installed === true;
+}
+
+export function quickInstallAgents(agents: ReadonlyArray<SetupAgent>) {
+  return ["opencode", "codex", "claudeAgent"].flatMap((kind) => {
+    const agent = agents.find((candidate) => candidate.driverKind === kind);
+    return agent && (agent.status.kind === "off" || agent.status.kind === "notInstalled")
+      ? [agent]
+      : [];
+  });
+}
+
 function pickedAgents(
   agents: ReadonlyArray<SetupAgent>,
   picks: ReadonlySet<ProviderDriverKind>,
@@ -152,7 +166,7 @@ export function describeFoundAgents(input: {
 }): string {
   const { found, computer } = input;
   if (found.length === 0) {
-    return `We didn't find any agents on ${computer}. Pick the ones you want and we'll install them.`;
+    return `We didn't find any agents on ${computer}. Pick an agent to install or connect.`;
   }
   const names =
     found.length === 1

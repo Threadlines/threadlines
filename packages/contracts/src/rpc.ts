@@ -1,3 +1,4 @@
+import { SetupTelemetryEvent } from "./setupTelemetry.ts";
 import { FleetUpdateRequest, FleetUpdateStatus, FleetUpdateError } from "./fleetUpdates.ts";
 import * as Schema from "effect/Schema";
 import * as Rpc from "effect/rpc/Rpc";
@@ -851,6 +852,7 @@ export const WS_METHODS = {
   serverReportProblem: "server.reportProblem",
   serverGetRepositoryStarStatus: "server.getRepositoryStarStatus",
   serverStarRepository: "server.starRepository",
+  serverRecordSetupEvent: "server.recordSetupEvent",
   serverRecordGitHubStarEvent: "server.recordGitHubStarEvent",
   serverGetTraceDiagnostics: "server.getTraceDiagnostics",
   serverGetProcessDiagnostics: "server.getProcessDiagnostics",
@@ -1329,6 +1331,9 @@ export const WsServerStarRepositoryRpc = Rpc.make(WS_METHODS.serverStarRepositor
   payload: StarRepositoryInput,
   success: StarRepositoryResult,
   error: WsOwnerRequiredError,
+});
+export const WsServerRecordSetupEventRpc = Rpc.make(WS_METHODS.serverRecordSetupEvent, {
+  payload: SetupTelemetryEvent,
 });
 /** Records an anonymous GitHub star prompt or external support link click. */
 export const WsServerRecordGitHubStarEventRpc = Rpc.make(WS_METHODS.serverRecordGitHubStarEvent, {
@@ -3481,6 +3486,7 @@ export const WsCoreRpcGroup = RpcGroup.make(
   WsServerReportProblemRpc,
   WsServerGetRepositoryStarStatusRpc,
   WsServerStarRepositoryRpc,
+  WsServerRecordSetupEventRpc,
   WsServerRecordGitHubStarEventRpc,
   WsServerGetTraceDiagnosticsRpc,
   WsServerGetProcessDiagnosticsRpc,

@@ -1,4 +1,5 @@
 import {
+  GENERAL_CHATS_PROJECT_ID,
   MessageId,
   ORCHESTRATION_WS_METHODS,
   ProviderInstanceId,
@@ -9,6 +10,8 @@ import { createModelSelection } from "@threadlines/shared/model";
 import { page, userEvent } from "vite-plus/test/browser";
 import { describe, expect, it, vi } from "vite-plus/test";
 
+import { useStore } from "../store";
+import { getServerConfig, setServerConfigSnapshot } from "../rpc/serverState";
 import { useComposerDraftStore, DraftId } from "../composerDraftStore";
 import {
   readPrimaryEnvironmentDescriptor,
@@ -23,6 +26,7 @@ import {
   PROJECT_DRAFT_KEY,
   NOW_ISO,
   DEFAULT_VIEWPORT,
+  createDraftOnlySnapshot,
   createSnapshotForTargetUser,
   waitForThreadDetailSubscription,
   composerDraftFor,
@@ -70,6 +74,96 @@ vi.mock("../lib/gitStatusState", () => ({
 describe("ChatView (full app): new threads and drafts", () => {
   registerChatViewSuiteHooks();
 
+  async function mountFirstDraft(general: boolean) {
+    const projectId = general ? GENERAL_CHATS_PROJECT_ID : PROJECT_ID;
+    const draftId = DraftId.make("draft-starter");
+    const snapshot = createDraftOnlySnapshot();
+    useComposerDraftStore.setState({
+      draftThreadsByThreadKey: {
+        [draftId]: {
+          threadId: "thread-starter" as ThreadId,
+          environmentId: LOCAL_ENVIRONMENT_ID,
+          projectId,
+          logicalProjectKey: PROJECT_DRAFT_KEY,
+          createdAt: NOW_ISO,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          envMode: "local",
+        },
+      },
+    });
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      initialPath: `/draft/${draftId}`,
+      snapshot: {
+        ...snapshot,
+        projects: general
+          ? [
+              {
+                ...snapshot.projects[0]!,
+                id: projectId,
+                kind: "general-chat",
+                title: "General Chats",
+              },
+            ]
+          : snapshot.projects,
+      },
+    });
+    return { mounted, draftId, projectId };
+  }
+
+  it("hides starter prompts until the target computer has loaded threads and a ready agent", async () => {
+    const { mounted } = await mountFirstDraft(false);
+    try {
+      const prompts = page.getByTestId("starter-prompts");
+      await expect.element(prompts).toBeVisible();
+      const setBootstrap = (bootstrapComplete: boolean) =>
+        useStore.setState((state) => ({
+          environmentStateById: {
+            ...state.environmentStateById,
+            [LOCAL_ENVIRONMENT_ID]: {
+              ...state.environmentStateById[LOCAL_ENVIRONMENT_ID]!,
+              bootstrapComplete,
+            },
+          },
+        }));
+      setBootstrap(false);
+      await expect.element(prompts).not.toBeInTheDocument();
+      setBootstrap(true);
+      await expect.element(prompts).toBeVisible();
+      const config = getServerConfig()!;
+      setServerConfigSnapshot({ ...config, providers: [] });
+      await expect.element(prompts).not.toBeInTheDocument();
+      setServerConfigSnapshot(config);
+      await expect.element(prompts).toBeVisible();
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it.each([false, true])("sends the first prompt once (General chat %s)", async (general) => {
+    const { mounted, draftId, projectId } = await mountFirstDraft(general);
+    const prompt = general ? "What can you help me with?" : "Explain this project";
+    try {
+      await waitForComposerEditor();
+      const button = page.getByRole("button", { name: prompt });
+      await expect.element(button).toBeVisible();
+      useComposerDraftStore.getState().setPrompt(draftId, "Keep this");
+      await expect.element(button).not.toBeInTheDocument();
+      useComposerDraftStore.getState().setPrompt(draftId, "");
+      await button.click();
+      await vi.waitFor(() =>
+        expect(wsRequests.filter((request) => request.type === "thread.turn.start")).toMatchObject([
+          { message: { text: prompt }, bootstrap: { createThread: { projectId } } },
+        ]),
+      );
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
   it("canonicalizes promoted draft threads to the server thread route", async () => {
     const mounted = await mountChatView({
       viewport: DEFAULT_VIEWPORT,
@@ -97,6 +191,7 @@ describe("ChatView (full app): new threads and drafts", () => {
 
       // The composer editor should be present for the new draft thread.
       await waitForComposerEditor();
+      await expect.element(page.getByTestId("starter-prompts")).not.toBeInTheDocument();
 
       // `thread.created` should only mark the draft as promoting; it should
       // not navigate away until the server projection has real turn activity.
