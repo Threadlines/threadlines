@@ -14,6 +14,7 @@ function ScrollArea({
   chainVerticalScroll = false,
   observeContentResize = false,
   contentClassName,
+  viewportTabIndex,
   horizontalWheelScroll = false,
   ...props
 }: ScrollAreaPrimitive.Root.Props & {
@@ -37,10 +38,12 @@ function ScrollArea({
    */
   observeContentResize?: boolean;
   contentClassName?: string;
-  /** Translate vertical wheel motion into horizontal scrolling. For rows that
-   * only ever overflow sideways, where plain wheel input would otherwise do
-   * nothing. */
-  horizontalWheelScroll?: boolean;
+  /** Leave unset for Base UI's automatic tab stop on overflowing viewports. */
+  viewportTabIndex?: number;
+  /** Translate vertical wheel motion into horizontal scrolling on rows that
+   * only overflow sideways. Use "unmodified" to keep browser gestures such
+   * as Shift+wheel and pinch-to-zoom native. */
+  horizontalWheelScroll?: boolean | "unmodified";
 }) {
   const viewportRef = useRef<HTMLDivElement>(null);
 
@@ -53,6 +56,12 @@ function ScrollArea({
       // Trackpads and shift+wheel already produce horizontal deltas; only
       // repurpose pure vertical motion, and only when there is somewhere to go.
       if (event.deltaY === 0 || event.deltaX !== 0) {
+        return;
+      }
+      if (
+        horizontalWheelScroll === "unmodified" &&
+        (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey)
+      ) {
         return;
       }
       if (viewport.scrollWidth <= viewport.clientWidth) {
@@ -76,6 +85,7 @@ function ScrollArea({
     >
       <ScrollAreaPrimitive.Viewport
         ref={viewportRef}
+        {...(viewportTabIndex === undefined ? {} : { tabIndex: viewportTabIndex })}
         className={cn(
           "h-full max-h-[inherit] overflow-auto overscroll-contain rounded-[inherit] outline-none transition-shadows focus-ring data-has-overflow-x:overscroll-x-contain",
           chainVerticalScroll && "overscroll-y-auto",
