@@ -305,9 +305,65 @@ describe("the computer's decision", () => {
       "applied",
     );
     const status = world.signIns.status("1.a", "page-1.a", T0);
+    expect(status.state === "done" && status.denied).toBe(true);
     expect(status.state === "done" && new URL(status.redirectUrl).searchParams.get("error")).toBe(
       "access_denied",
     );
+    expect(world.signIns.decide({ signInId: "1.a", hostId: HOST, decision: "deny" }, T0)).toBe(
+      "applied",
+    );
+    expect(
+      world.signIns.decide(
+        { signInId: "1.a", hostId: HOST, decision: "allow", authorizationCode: "tlac1.other" },
+        T0,
+      ),
+    ).toBe("gone");
+  });
+
+  it("handles legacy done rows written for denials before the denied status existed", async () => {
+    const sql = makeTestSql();
+    const signIns = new SignInCore(sql);
+    const host = new AssistantHostCore(sql, T0);
+    const codes = new AssistantCodeShardCore(sql);
+    signIns.create(newSignIn("1.a"), T0);
+    host.setCode(CODE, T0 + ASSISTANT_SIGN_IN_TTL_MS);
+    codes.claim({ code: CODE, hostId: HOST, expiresAt: T0 + ASSISTANT_SIGN_IN_TTL_MS, now: T0 });
+    await typeAssistantCode(
+      signIns,
+      {
+        takeCode: async (typed) => codes.take(typed, T0),
+        handToHost: async () => undefined,
+        review: null,
+        now: () => T0,
+      },
+      { signInId: "1.a", pageSecretHash: "page-1.a", code: CODE },
+    );
+    const legacyDeniedUrl = redirectWithParams(
+      "https://claude.ai/api/mcp/auth_callback?tenant=a%20b",
+      [
+        ["error", "access_denied"],
+        ["state", "state-123"],
+        ["iss", ORIGIN],
+      ],
+    );
+    sql.exec(
+      "UPDATE sign_ins SET status = 'done', redirect_url = ? WHERE sign_in_id = ?",
+      legacyDeniedUrl,
+      "1.a",
+    );
+
+    expect(signIns.decide({ signInId: "1.a", hostId: HOST, decision: "deny" }, T0)).toBe("applied");
+    expect(
+      signIns.decide(
+        { signInId: "1.a", hostId: HOST, decision: "allow", authorizationCode: "tlac1.other" },
+        T0,
+      ),
+    ).toBe("gone");
+    expect(signIns.status("1.a", "page-1.a", T0)).toEqual({
+      state: "done",
+      redirectUrl: legacyDeniedUrl,
+      denied: true,
+    });
   });
 
   it("times out after 10 minutes: the page says so and the computer hears it's gone", async () => {

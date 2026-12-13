@@ -10193,7 +10193,7 @@ describe("Agents outside Threadlines", () => {
     await expect
       .element(dialog.getByTestId("outside-agent-identity"))
       .toHaveTextContent(
-        "It's connected to Threadlines on Mac. It gets the change on its next call.",
+        "It's connected to Threadlines on Mac. Changes apply on its next call. Newly allowed tools show up once it refreshes its tool list.",
       );
     // Mac names it, and its own linked computers are Mac's to ask.
     await expect.element(dialog.getByTestId("outside-agent-assistant")).not.toBeInTheDocument();
@@ -10404,7 +10404,11 @@ describe("Agents outside Threadlines", () => {
       .element(assistants.getByTestId("assistants-address"))
       .toHaveTextContent(ASSISTANT_ADDRESS);
     await expect
-      .element(assistants.getByText("Paste this into your assistant as a custom connector."))
+      .element(
+        assistants.getByText(
+          "Use the Threadlines connector in Claude, or paste this address into another assistant as a custom connector.",
+        ),
+      )
       .toBeVisible();
     await expect
       .element(assistants.getByRole("button", { name: "Copy the address for assistants" }))

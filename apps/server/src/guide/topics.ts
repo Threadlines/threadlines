@@ -282,10 +282,11 @@ It can work on your other computers linked to this one in Fleet too, through thi
   },
   {
     id: "assistants",
-    title: "Assistants: Grok Bot, dots, Muse and Claude Duet",
+    title: "Assistants: Claude, Grok Bot, dots and Muse",
     keywords: [
       "assistant",
       "always-on",
+      "claude",
       "grok bot",
       "dots",
       "muse",
@@ -300,7 +301,7 @@ It can work on your other computers linked to this one in Fleet too, through thi
     ],
     body: `Always-on assistants run in their makers' cloud. Through the relay they can see projects and threads, start threads, and message or stop the ones they started. With Work with all threads, which only you grant, they can also message, stop and answer questions in any thread in their projects. Checking in, they see what needs you (approvals, questions and plans), what finished or failed since they last looked, and what a thread changed, with its pull request's checks and review. This computer keeps that record of finished and failed for 7 days, only while an assistant is connected or an alert address is on.
 
-To connect one, paste {place:connections.assistantAddress} into the assistant as a custom connector. Its sign-in page asks for a code: choose {place:connections.addAssistant}'s Connect an assistant, type the code it shows into that page, then allow the assistant in the window that opens, choosing what it can do and its highest access. Only type the code into a page your own assistant just opened. An assistant that takes a key instead of signing in (Muse) gets one from Create a key, shown once with the address. For Muse, ask it in a chat to add a custom connector with that address, then enter the key in the box Muse opens for it, never in the chat, and choose Always allow when Muse asks to reach threadlines.dev: Muse holds each request until it's allowed and gives up after about 45 seconds.
+To connect one, add Threadlines from Claude's connector directory, or paste {place:connections.assistantAddress} into another assistant as a custom connector. Its sign-in page asks for a code: choose {place:connections.addAssistant}'s Connect an assistant, type the code it shows into that page, then allow the assistant in the window that opens, choosing what it can do and its highest access. Only type the code into a page your own assistant just opened. An assistant that takes a key instead of signing in (Muse) gets one from Create a key, shown once with the address. For Muse, ask it in a chat to add a custom connector with that address, then enter the key in the box Muse opens for it, never in the chat, and choose Always allow when Muse asks to reach threadlines.dev: Muse holds each request until it's allowed and gives up after about 45 seconds.
 
 {place:connections.assistantsUsingThis} lists each assistant you let in, to change its access or remove it. Each shows by what it is, with its mark: Grok Bot signs in as Cursor, so Threadlines guesses from how an assistant signs in, and you pick another in the approval dialog or with Change. A thread an assistant starts shows its mark before the title in the sidebar, and its name beside the title at the top of the thread. Assistants never answer approvals or plans; those wait for you. A message an assistant sends while a thread is working waits above the message box as "Queued from" its name and goes as the next turn; you can remove it, and Stop takes it back. Once an assistant's work runs in a thread, that thread's agent gets read-only Threadlines tools and no browser panel until it starts fresh (your next message there, or Start fresh on the thread's notice).
 

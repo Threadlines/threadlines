@@ -41,13 +41,13 @@ ${SIGN_IN_PAGE_BRAND}
 <p>${escapeHtml(INSTRUCTION)}</p>
 <label for="code">Code</label>
 <div class="row tl-row tl-control">
-<input id="code" name="code" autocomplete="one-time-code" autocapitalize="characters" autocorrect="off" spellcheck="false" maxlength="32" aria-describedby="message" required>
+<input id="code" name="code" placeholder="XXXX-XXXX" autocomplete="one-time-code" autocapitalize="characters" autocorrect="off" spellcheck="false" maxlength="32" aria-describedby="message" required>
 <button id="continue" type="submit">Continue</button>
 </div>
 </form>
 <p id="message" class="tl-tail" role="status" aria-live="polite"></p>
 <span class="tl-end" aria-hidden="true"></span>
-</div></div>
+</div><p id="install" class="tl-foot tl-muted">Don&#39;t have Threadlines yet? <a href="https://www.threadlines.dev/download" target="_blank" rel="noopener noreferrer">Download it</a>.</p></div>
 </main>
 <script nonce="${nonce}">${PAGE_SCRIPT.replace("__DATA__", () => data)}</script>`;
   return htmlResponse(document(title, nonce, body), 200, nonce, true);
@@ -156,6 +156,7 @@ const form = document.getElementById("form");
 const input = document.getElementById("code");
 const button = document.getElementById("continue");
 const message = document.getElementById("message");
+const install = document.getElementById("install");
 const ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 let polling = false;
 function normalize(value) {
@@ -170,11 +171,12 @@ function show(text, tone) {
   if (tone) message.dataset.tone = tone; else delete message.dataset.tone;
 }
 function ready(on) { input.disabled = !on; button.disabled = !on; }
-function end(text) { form.hidden = true; show(text); }
+function hideForm() { form.hidden = true; if (install) install.hidden = true; }
+function end(text) { hideForm(); show(text); }
 function tries(count) { return count === 1 ? "1 try left." : count + " tries left."; }
 function apply(answer) {
   const status = answer.status || { state: "unknown" };
-  document.body.dataset.state = status.state;
+  document.body.dataset.state = status.state === "done" && status.denied ? "denied" : status.state;
   switch (status.state) {
     case "waiting-for-code":
       ready(true);
@@ -184,13 +186,13 @@ function apply(answer) {
       input.focus();
       return;
     case "waiting-for-approval":
-      form.hidden = true;
+      hideForm();
       show("Allow it in Threadlines on your computer.");
       if (!polling) { polling = true; setTimeout(poll, 2000); }
       return;
     case "done":
-      form.hidden = true;
-      show("Done. Taking you back to " + data.clientName + ".");
+      hideForm();
+      show((status.denied ? "Not allowed. Taking you back to " : "Done. Taking you back to ") + data.clientName + ".");
       location.replace(status.redirectUrl);
       return;
     case "over": end("That was the last try. Start again from your assistant."); return;

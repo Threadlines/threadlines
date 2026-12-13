@@ -291,6 +291,9 @@ describe("clients and the sign-in page", () => {
     const html = await page.text();
     expect(html).toContain("Connect Grok Bot to Threadlines");
     expect(html).toContain("Says it&#39;s Grok Bot. Sign-in returns to cursor.sh");
+    expect(html).toContain('placeholder="XXXX-XXXX"');
+    expect(html).toContain('href="https://www.threadlines.dev/download"');
+    expect(html).toContain("Not allowed. Taking you back to ");
     expect(html).not.toContain("—");
     const csp = page.headers.get("content-security-policy") ?? "";
     expect(csp).toContain("default-src 'none'");

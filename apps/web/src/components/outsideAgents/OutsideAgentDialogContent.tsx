@@ -154,7 +154,8 @@ export function OutsideAgentDialogContent({
  * the linked computer it comes through), and when the change lands.
  */
 function describeChange(connection: OutsideAgentConnection, givenName: string | null): string {
-  const lands = "It gets the change on its next call.";
+  const lands =
+    "Changes apply on its next call. Newly allowed tools show up once it refreshes its tool list.";
   if (connection.via !== null) {
     return `It's connected to Threadlines on ${connection.via.computer}. ${lands}`;
   }

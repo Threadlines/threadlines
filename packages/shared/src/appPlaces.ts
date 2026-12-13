@@ -1164,9 +1164,18 @@ const SECTIONS = [
     parent: "settings.connections",
     title: "Assistants",
     about:
-      "Always-on assistants (Grok Bot, dots, Muse, Claude Duet) using this computer from their own cloud, through the relay. Each can see threads, start threads or work with all threads, as far as you allow.",
+      "Assistants (Claude, Grok Bot, dots, Muse) using this computer from their own cloud, through the relay. Each can see threads, start threads or work with all threads, as far as you allow.",
     route: { to: "/settings/connections", search: { section: "assistants" } },
-    keywords: ["grok bot", "dots", "muse", "claude duet", "connector", "always-on", "mcp"],
+    keywords: [
+      "claude",
+      "grok bot",
+      "dots",
+      "muse",
+      "claude duet",
+      "connector",
+      "always-on",
+      "mcp",
+    ],
     widensAgents: true,
   },
   {
@@ -2725,7 +2734,8 @@ const ROWS = [
     kind: "row",
     parent: "connections.assistants",
     title: "Address for assistants",
-    about: "The address to paste into an assistant as a custom connector.",
+    about:
+      "The address to paste into an assistant as a custom connector (Claude has a connector in its directory).",
     widensAgents: true,
   },
   {
