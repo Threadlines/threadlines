@@ -7,12 +7,15 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
+import { parseLoopbackBridgeUrl } from "../../computerUse/ComputerControlService.ts";
+import { ServerConfig } from "../../config.ts";
 import { ProviderService } from "../../provider/Services/ProviderService.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
 import { SleepInhibitor, type SleepInhibitorShape } from "../Services/SleepInhibitor.ts";
@@ -119,6 +122,156 @@ export const makeWindowsSleepAssertionHolder = makeChildProcessSleepAssertionHol
     }),
   ),
 );
+
+const DEFAULT_DESKTOP_SLEEP_RENEW_INTERVAL_MS = 30_000;
+const DEFAULT_DESKTOP_SLEEP_REQUEST_TIMEOUT_MS = 3_000;
+
+export interface DesktopBridgeSleepAssertionOptions {
+  readonly url: string;
+  readonly token: string;
+  readonly desktopLaunchId?: string | undefined;
+  readonly fallback: SleepAssertionHolder;
+  readonly renewIntervalMs?: number;
+  readonly requestTimeoutMs?: number;
+  readonly fetchImpl?: (input: string, init?: RequestInit) => Promise<Response>;
+}
+
+/**
+ * Delegates OS sleep inhibition to the local Electron main process over the
+ * authenticated loopback `DesktopControlServer` bridge (`powerSaveBlocker`),
+ * avoiding a persistent ~111 MB PowerShell + conhost child process on Windows
+ * (and `caffeinate` on macOS).
+ *
+ * Uses a renewable expiring lease so a dropped HTTP response, failed release,
+ * or frozen backend process can never leave the computer permanently awake.
+ * Falls back to `fallback` if the desktop bridge reports unsupported or fails.
+ */
+export const makeDesktopBridgeSleepAssertionHolder = (
+  options: DesktopBridgeSleepAssertionOptions,
+) =>
+  Effect.gen(function* () {
+    const scope = yield* Effect.scope;
+    const lock = yield* Semaphore.make(1);
+    const renewIntervalMs = options.renewIntervalMs ?? DEFAULT_DESKTOP_SLEEP_RENEW_INTERVAL_MS;
+    const requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_DESKTOP_SLEEP_REQUEST_TIMEOUT_MS;
+    const fetchFn = options.fetchImpl ?? fetch;
+
+    const activeModeRef = yield* Ref.make<"none" | "desktop" | "fallback">("none");
+    const desktopAttemptedRef = yield* Ref.make(false);
+    const renewalFiberRef = yield* Ref.make<Fiber.Fiber<void> | null>(null);
+
+    const cancelRenewal = Ref.getAndSet(renewalFiberRef, null).pipe(
+      Effect.flatMap((fiber) => (fiber === null ? Effect.void : Fiber.interrupt(fiber))),
+    );
+
+    const postSleepInhibition = (active: boolean): Effect.Effect<boolean> =>
+      Effect.tryPromise({
+        try: async () => {
+          const response = await fetchFn(`${options.url}/v1/power/sleep-inhibition`, {
+            method: "POST",
+            redirect: "error",
+            headers: {
+              "content-type": "application/json",
+              authorization: `Bearer ${options.token}`,
+            },
+            body: JSON.stringify({
+              active,
+              ...(options.desktopLaunchId !== undefined
+                ? { desktopLaunchId: options.desktopLaunchId }
+                : {}),
+            }),
+            signal: AbortSignal.timeout(requestTimeoutMs),
+          });
+          if (!response.ok) {
+            return false;
+          }
+          const payload = (await response.json()) as {
+            readonly ok?: unknown;
+            readonly result?: { readonly supported?: unknown; readonly active?: unknown };
+          };
+          return (
+            payload.ok === true &&
+            payload.result?.supported === true &&
+            payload.result?.active === active
+          );
+        },
+        catch: () => false,
+      }).pipe(Effect.orElseSucceed(() => false));
+
+    const startRenewalLoop = Effect.gen(function* () {
+      const renewalLoop = Effect.forever(
+        Effect.sleep(Duration.millis(renewIntervalMs)).pipe(
+          Effect.andThen(
+            lock.withPermits(1)(
+              Effect.gen(function* () {
+                const mode = yield* Ref.get(activeModeRef);
+                if (mode !== "desktop") {
+                  return yield* Effect.interrupt;
+                }
+                const renewed = yield* postSleepInhibition(true);
+                if (renewed) {
+                  return;
+                }
+                // Lease renewal failed: fail over to the platform child-process
+                // holder while sending a best-effort release in case the desktop
+                // side still holds a lease.
+                yield* Effect.logWarning(
+                  "desktop sleep-inhibition lease renewal failed; switching to platform fallback",
+                );
+                yield* Ref.set(activeModeRef, "fallback");
+                yield* Ref.set(renewalFiberRef, null);
+                yield* options.fallback.engage;
+                yield* postSleepInhibition(false).pipe(Effect.asVoid);
+                return yield* Effect.interrupt;
+              }),
+            ),
+          ),
+        ),
+      ).pipe(Effect.ignore);
+      const fiber = yield* Effect.forkIn(renewalLoop, scope);
+      yield* Ref.set(renewalFiberRef, fiber);
+    });
+
+    const engage = lock.withPermits(1)(
+      Effect.gen(function* () {
+        const current = yield* Ref.get(activeModeRef);
+        if (current !== "none") {
+          return;
+        }
+        yield* Ref.set(desktopAttemptedRef, true);
+        const ok = yield* postSleepInhibition(true);
+        if (ok) {
+          yield* Ref.set(activeModeRef, "desktop");
+          yield* startRenewalLoop;
+          return;
+        }
+        yield* Effect.logDebug(
+          "desktop sleep-inhibition bridge unavailable; using platform fallback",
+        );
+        // Best-effort release in case Electron started the blocker before the
+        // HTTP response was lost; the desktop lease also auto-expires.
+        yield* postSleepInhibition(false).pipe(Effect.asVoid);
+        yield* options.fallback.engage;
+        yield* Ref.set(activeModeRef, "fallback");
+      }),
+    );
+
+    const release = lock.withPermits(1)(
+      Effect.gen(function* () {
+        const mode = yield* Ref.getAndSet(activeModeRef, "none");
+        const attempted = yield* Ref.getAndSet(desktopAttemptedRef, false);
+        yield* cancelRenewal;
+        if (mode === "desktop" || attempted) {
+          yield* postSleepInhibition(false).pipe(Effect.asVoid);
+        }
+        if (mode === "fallback") {
+          yield* options.fallback.release;
+        }
+      }),
+    );
+
+    return { engage, release } satisfies SleepAssertionHolder;
+  });
 
 const makePlatformSleepAssertionHolder = Effect.gen(function* () {
   switch (process.platform) {
@@ -229,7 +382,25 @@ export const makeSleepInhibitionController = (
 const make = Effect.gen(function* () {
   const providerService = yield* ProviderService;
   const serverSettings = yield* ServerSettingsService;
-  const holder = yield* makePlatformSleepAssertionHolder;
+  const serverConfig = yield* Effect.serviceOption(ServerConfig);
+  const platformHolder = yield* makePlatformSleepAssertionHolder;
+  const bridgeUrl = Option.isSome(serverConfig)
+    ? parseLoopbackBridgeUrl(serverConfig.value.desktopControlUrl)
+    : null;
+  const bridgeToken = Option.isSome(serverConfig)
+    ? serverConfig.value.desktopControlToken?.trim() || null
+    : null;
+  const holder =
+    bridgeUrl !== null && bridgeToken !== null
+      ? yield* makeDesktopBridgeSleepAssertionHolder({
+          url: bridgeUrl,
+          token: bridgeToken,
+          desktopLaunchId: Option.isSome(serverConfig)
+            ? serverConfig.value.desktopLaunchId
+            : undefined,
+          fallback: platformHolder,
+        })
+      : platformHolder;
   const controller = yield* makeSleepInhibitionController(holder);
 
   const handleSafely = (input: SleepInhibitionInput) =>

@@ -1814,7 +1814,8 @@ export function decideThreadImport(
     readModel.threads.some(
       (thread) =>
         thread.id !== command.threadId &&
-        thread.messages.some((message) => incoming.has(message.id)),
+        (thread.messages.some((message) => incoming.has(message.id)) ||
+          (thread.queuedFollowUps ?? []).some((entry) => incoming.has(entry.messageId))),
     )
   ) {
     return refuse("A message it brings is already another thread's here.");

@@ -1,6 +1,8 @@
 import type {
+  MessageId,
   OrchestrationEvent,
   OrchestrationReadModel,
+  OrchestrationThread,
   ProjectId,
   ThreadId,
 } from "@threadlines/contracts";
@@ -44,6 +46,7 @@ import {
 } from "../Errors.ts";
 import { decideOrchestrationCommand } from "../decider.ts";
 import { staleThreadAction } from "../threadActionDecisions.ts";
+import { checkoutOf } from "../threadMoveDecisions.ts";
 import { createEmptyReadModel, projectEvent } from "../projector.ts";
 import { OrchestrationProjectionPipeline } from "../Services/ProjectionPipeline.ts";
 import { ProjectionSnapshotQuery } from "../Services/ProjectionSnapshotQuery.ts";
@@ -92,6 +95,181 @@ interface CommandWait {
 const SLOW_COMMAND_WAIT_MS = 1_000;
 /** At most one such warning this often; a backed-up line would write hundreds. */
 const SLOW_COMMAND_WAIT_LOG_INTERVAL_MS = 5_000;
+
+/**
+ * Commands whose decider and projector operate exclusively on shell state and
+ * never read any of the five deferred per-thread collections (`messages`,
+ * `proposedPlans`, `pages`, `commandRequests`, `commandRuns`). Exempting them
+ * prevents startup recovery (for example `thread.workflow-run.record`) and
+ * frequent shell updates from hydrating large thread families.
+ */
+const SHELL_ONLY_COMMAND_TYPES: ReadonlySet<OrchestrationCommand["type"]> = new Set([
+  "project.create",
+  "project.meta.update",
+  "project.general-chats.relocate",
+  "project.lead.set",
+  "thread.workflow-run.record",
+  "thread.activity.append",
+  "thread.seen.set",
+  "thread.pin",
+  "thread.unpin",
+  "thread.meta.update",
+  "thread.runtime-mode.set",
+  "thread.interaction-mode.set",
+  "thread.goal.state.set",
+  "thread.move.progress",
+  "thread.effective-cwd.set",
+  "thread.check-backs.set",
+  "thread.check-back.cancel",
+  "thread.pull-request-automation.set",
+  "thread.pull-request.link",
+  "thread.pull-request.dismiss",
+  "thread.realtime.state.set",
+  "thread.error.dismiss",
+  "thread.outside-work.clear",
+  "thread.diffstat.rebase",
+  "thread.turn.diff.summary.update",
+]);
+
+function collectKnownThreadIdsInValue(
+  value: unknown,
+  knownThreadIds: ReadonlyMap<string, OrchestrationThread>,
+  maxThreadIdLength: number,
+  out: Set<ThreadId>,
+): void {
+  if (typeof value === "string") {
+    if (value.length <= maxThreadIdLength) {
+      const matched = knownThreadIds.get(value);
+      if (matched !== undefined) {
+        out.add(matched.id);
+      }
+    }
+    return;
+  }
+  if (value === null || typeof value !== "object") {
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (let index = 0; index < value.length; index += 1) {
+      collectKnownThreadIdsInValue(value[index], knownThreadIds, maxThreadIdLength, out);
+    }
+    return;
+  }
+  for (const entryValue of Object.values(value as Record<string, unknown>)) {
+    collectKnownThreadIdsInValue(entryValue, knownThreadIds, maxThreadIdLength, out);
+  }
+}
+
+function expandConnectedThreadIds(
+  readModel: OrchestrationReadModel,
+  seeds: ReadonlySet<ThreadId>,
+  threadById: ReadonlyMap<string, OrchestrationThread>,
+): Set<ThreadId> {
+  if (seeds.size === 0) {
+    return new Set();
+  }
+  const childrenByParent = new Map<ThreadId, Array<ThreadId>>();
+  const threadsByMoveFamily = new Map<string, Array<ThreadId>>();
+  for (const thread of readModel.threads) {
+    if (thread.parentThreadId !== null) {
+      const siblings = childrenByParent.get(thread.parentThreadId);
+      if (siblings) {
+        siblings.push(thread.id);
+      } else {
+        childrenByParent.set(thread.parentThreadId, [thread.id]);
+      }
+    }
+    const moveFamilyId = thread.move?.family?.id;
+    if (moveFamilyId !== undefined) {
+      const members = threadsByMoveFamily.get(moveFamilyId);
+      if (members) {
+        members.push(thread.id);
+      } else {
+        threadsByMoveFamily.set(moveFamilyId, [thread.id]);
+      }
+    }
+    const pendingFamilyId = thread.pendingMove?.family?.id;
+    if (pendingFamilyId !== undefined && pendingFamilyId !== moveFamilyId) {
+      const members = threadsByMoveFamily.get(pendingFamilyId);
+      if (members) {
+        members.push(thread.id);
+      } else {
+        threadsByMoveFamily.set(pendingFamilyId, [thread.id]);
+      }
+    }
+  }
+
+  const visited = new Set<ThreadId>();
+  const queue: ThreadId[] = [];
+  const enqueue = (threadId: ThreadId | null | undefined) => {
+    if (threadId === null || threadId === undefined || visited.has(threadId)) {
+      return;
+    }
+    if (!threadById.has(threadId)) {
+      return;
+    }
+    visited.add(threadId);
+    queue.push(threadId);
+  };
+
+  for (const seed of seeds) {
+    enqueue(seed);
+  }
+
+  while (queue.length > 0) {
+    const currentId = queue.pop()!;
+    const thread = threadById.get(currentId);
+    if (!thread) {
+      continue;
+    }
+    enqueue(thread.parentThreadId);
+    for (const childId of childrenByParent.get(currentId) ?? []) {
+      enqueue(childId);
+    }
+    const moveFamilyId = thread.move?.family?.id;
+    if (moveFamilyId !== undefined) {
+      for (const memberId of threadsByMoveFamily.get(moveFamilyId) ?? []) {
+        enqueue(memberId);
+      }
+    }
+    const pendingFamilyId = thread.pendingMove?.family?.id;
+    if (pendingFamilyId !== undefined) {
+      for (const memberId of threadsByMoveFamily.get(pendingFamilyId) ?? []) {
+        enqueue(memberId);
+      }
+    }
+    if (thread.latestTurn !== null) {
+      const openAction = unansweredThreadActionRequest(thread.activities, thread.latestTurn.turnId);
+      if (openAction !== null && openAction !== undefined) {
+        enqueue(openAction.targetThreadId);
+        for (const child of openAction.children) {
+          enqueue(child.threadId);
+        }
+      }
+    }
+    for (const queued of thread.queuedFollowUps ?? []) {
+      enqueue(queued.fromThread?.threadId);
+    }
+    for (const openChild of thread.childRequests.open) {
+      enqueue(openChild.childThreadId);
+    }
+    if (thread.peerMessages !== undefined) {
+      for (const proposal of thread.peerMessages.pending) {
+        enqueue(proposal.senderThreadId);
+        enqueue(proposal.targetThreadId);
+      }
+      for (const incoming of thread.peerMessages.inbox) {
+        enqueue(incoming.senderThreadId);
+        enqueue(incoming.targetThreadId);
+      }
+    }
+    if (thread.worktreeOrigin?.kind === "thread") {
+      enqueue(thread.worktreeOrigin.threadId);
+    }
+  }
+
+  return visited;
+}
 
 function commandToAggregateRef(command: OrchestrationCommand): {
   readonly aggregateKind: "project" | "thread";
@@ -152,6 +330,194 @@ const makeOrchestrationEngine = Effect.gen(function* () {
 
   const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
   let commandReadModel = createEmptyReadModel(yield* nowIso);
+  const unhydratedThreadIds = new Set<ThreadId>();
+
+  const hydrateThreadsByIds = (threadIds: ReadonlyArray<ThreadId>) =>
+    Effect.gen(function* () {
+      if (
+        !projectionSnapshotQuery.getCommandThreadDetails ||
+        unhydratedThreadIds.size === 0 ||
+        threadIds.length === 0
+      ) {
+        return;
+      }
+      const pending: ThreadId[] = [];
+      for (const threadId of threadIds) {
+        if (unhydratedThreadIds.has(threadId)) {
+          pending.push(threadId);
+        }
+      }
+      if (pending.length === 0) {
+        return;
+      }
+      const detailsByThread = yield* projectionSnapshotQuery.getCommandThreadDetails(pending);
+      commandReadModel = {
+        ...commandReadModel,
+        threads: commandReadModel.threads.map((thread) => {
+          const details = detailsByThread.get(thread.id);
+          if (details === undefined) {
+            return thread;
+          }
+          return {
+            ...thread,
+            messages: details.messages,
+            proposedPlans: details.proposedPlans,
+            pages: details.pages,
+            commandRequests: details.commandRequests,
+            commandRuns: details.commandRuns,
+          };
+        }),
+      };
+      for (const threadId of pending) {
+        unhydratedThreadIds.delete(threadId);
+      }
+    });
+
+  const hydrateThreadsForCommand = (command: OrchestrationCommand) =>
+    Effect.gen(function* () {
+      // Cross-thread message ID collision check for `thread.import` runs against
+      // both live queued follow-ups (already in the shell) and SQLite messages so
+      // neither unsent queued messages nor messages older than the 2,000-message
+      // cap can be silently reassigned on conflict.
+      if (
+        command.type === "thread.import" &&
+        !commandReadModel.threads.some((thread) => thread.id === command.threadId)
+      ) {
+        const incomingMessageIds: MessageId[] = [
+          ...command.messages.map((message) => message.messageId),
+          ...(command.queuedFollowUps ?? []).map((entry) => entry.messageId),
+          ...(command.arrival?.message !== undefined ? [command.arrival.message.messageId] : []),
+        ];
+        if (incomingMessageIds.length > 0) {
+          const incomingSet = new Set<string>(incomingMessageIds);
+          const collidesQueued = commandReadModel.threads.some(
+            (thread) =>
+              thread.id !== command.threadId &&
+              (thread.queuedFollowUps ?? []).some((entry) => incomingSet.has(entry.messageId)),
+          );
+          if (collidesQueued) {
+            return yield* new OrchestrationCommandInvariantError({
+              commandType: command.type,
+              detail: "A message it brings is already another thread's here.",
+            });
+          }
+          if (projectionSnapshotQuery.findThreadIdsByMessageIds) {
+            const conflictingThreads = yield* projectionSnapshotQuery.findThreadIdsByMessageIds(
+              incomingMessageIds,
+              { excludeThreadId: command.threadId },
+            );
+            if (conflictingThreads.length > 0) {
+              return yield* new OrchestrationCommandInvariantError({
+                commandType: command.type,
+                detail: "A message it brings is already another thread's here.",
+              });
+            }
+          }
+        }
+      }
+
+      if (unhydratedThreadIds.size === 0 || SHELL_ONLY_COMMAND_TYPES.has(command.type)) {
+        return;
+      }
+
+      const threadById = new Map<string, OrchestrationThread>();
+      let maxThreadIdLength = 0;
+      for (const thread of commandReadModel.threads) {
+        threadById.set(thread.id, thread);
+        if (thread.id.length > maxThreadIdLength) {
+          maxThreadIdLength = thread.id.length;
+        }
+      }
+
+      const seeds = new Set<ThreadId>();
+      collectKnownThreadIdsInValue(command, threadById, maxThreadIdLength, seeds);
+      if (command.type === "project.delete" && command.force === true) {
+        for (const thread of commandReadModel.threads) {
+          if (thread.projectId === command.projectId && thread.deletedAt === null) {
+            seeds.add(thread.id);
+          }
+        }
+      }
+
+      const toHydrate = expandConnectedThreadIds(commandReadModel, seeds, threadById);
+
+      // Move checks inspect unrelated non-moving threads sharing the same
+      // checkout for waiting plans and unsettled command runs (`busyInFolder`).
+      // Filter in SQL first so idle historical threads in the main repo
+      // checkout stay unhydrated.
+      if (
+        command.type.startsWith("thread.move.") &&
+        toHydrate.size > 0 &&
+        projectionSnapshotQuery.findThreadIdsWithOpenPlansOrLiveCommandRuns
+      ) {
+        const checkouts = new Set<string>();
+        for (const threadId of toHydrate) {
+          const thread = threadById.get(threadId);
+          if (thread === undefined || thread.deletedAt !== null) {
+            continue;
+          }
+          const checkout = checkoutOf(commandReadModel, thread);
+          if (checkout !== null) {
+            checkouts.add(checkout);
+          }
+        }
+        if (checkouts.size > 0) {
+          const sameCheckoutUnhydrated: ThreadId[] = [];
+          for (const candidate of commandReadModel.threads) {
+            if (
+              candidate.deletedAt !== null ||
+              (candidate.move ?? null) !== null ||
+              toHydrate.has(candidate.id) ||
+              !unhydratedThreadIds.has(candidate.id)
+            ) {
+              continue;
+            }
+            const checkout = checkoutOf(commandReadModel, candidate);
+            if (checkout !== null && checkouts.has(checkout)) {
+              sameCheckoutUnhydrated.push(candidate.id);
+            }
+          }
+          if (sameCheckoutUnhydrated.length > 0) {
+            const busyCheckoutCandidates =
+              yield* projectionSnapshotQuery.findThreadIdsWithOpenPlansOrLiveCommandRuns(
+                sameCheckoutUnhydrated,
+              );
+            for (const threadId of busyCheckoutCandidates) {
+              toHydrate.add(threadId);
+            }
+          }
+        }
+      }
+
+      if (toHydrate.size > 0) {
+        yield* hydrateThreadsByIds([...toHydrate]);
+      }
+    });
+
+  const hydrateThreadsForEvents = (events: ReadonlyArray<OrchestrationEvent>) =>
+    Effect.gen(function* () {
+      if (unhydratedThreadIds.size === 0 || events.length === 0) {
+        return;
+      }
+      const threadById = new Map<string, OrchestrationThread>();
+      let maxThreadIdLength = 0;
+      for (const thread of commandReadModel.threads) {
+        threadById.set(thread.id, thread);
+        if (thread.id.length > maxThreadIdLength) {
+          maxThreadIdLength = thread.id.length;
+        }
+      }
+      const eventThreadIds = new Set<ThreadId>();
+      for (const event of events) {
+        if (event.aggregateKind === "thread") {
+          eventThreadIds.add(event.aggregateId as ThreadId);
+        }
+        collectKnownThreadIdsInValue(event.payload, threadById, maxThreadIdLength, eventThreadIds);
+      }
+      if (eventThreadIds.size > 0) {
+        yield* hydrateThreadsByIds([...eventThreadIds]);
+      }
+    });
 
   const commandQueue = yield* Queue.unbounded<CommandEnvelope>();
   let commandsDone = 0;
@@ -279,6 +645,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
         return;
       }
 
+      yield* hydrateThreadsForEvents(persistedEvents);
       commandReadModel = yield* projectEventsOntoReadModel(commandReadModel, persistedEvents);
 
       for (const persistedEvent of persistedEvents) {
@@ -322,6 +689,10 @@ const makeOrchestrationEngine = Effect.gen(function* () {
             detail: existingReceipt.value.error ?? "Previously rejected.",
           });
         }
+
+        // Hydrate any untouched threads referenced by this command on demand
+        // before running decider invariants.
+        yield* hydrateThreadsForCommand(envelope.command);
 
         // A limit continuation chooses and stamps the account in the same decision.
         // Use one lazy snapshot for both. Dispatch reads it again after startup.
@@ -474,7 +845,17 @@ const makeOrchestrationEngine = Effect.gen(function* () {
   };
 
   yield* projectionPipeline.bootstrap;
-  commandReadModel = yield* projectionSnapshotQuery.getCommandReadModel();
+  if (
+    projectionSnapshotQuery.getCommandReadModelShell &&
+    projectionSnapshotQuery.getCommandThreadDetails
+  ) {
+    commandReadModel = yield* projectionSnapshotQuery.getCommandReadModelShell();
+    for (const thread of commandReadModel.threads) {
+      unhydratedThreadIds.add(thread.id);
+    }
+  } else {
+    commandReadModel = yield* projectionSnapshotQuery.getCommandReadModel();
+  }
 
   const worker = Effect.forever(
     Queue.take(commandQueue).pipe(Effect.flatMap(restartAdmission.guard(processEnvelope))),

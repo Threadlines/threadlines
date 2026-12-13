@@ -1,12 +1,15 @@
 import {
   CheckpointRef,
   CommandId,
+  EnvironmentId,
+  EventId,
   ProviderDriverKind,
   type ServerProvider,
   DEFAULT_PROVIDER_INTERACTION_MODE,
   MessageId,
   ProjectId,
   ThreadId,
+  ThreadMoveId,
   TurnId,
   type OrchestrationCommand,
   type OrchestrationEvent,
@@ -14,6 +17,7 @@ import {
   EMPTY_AGENT_REQUEST_STATE,
   EMPTY_CHILD_REQUEST_STATE,
 } from "@threadlines/contracts";
+import { MAX_THREAD_MESSAGES } from "@threadlines/shared/threadLimits";
 import {
   THREAD_ACTION_ANSWERED,
   THREAD_ACTION_REQUESTED,
@@ -28,6 +32,8 @@ import * as Metric from "effect/Metric";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
+import * as SqlClient from "effect/sql/SqlClient";
+import * as Statement from "effect/sql/Statement";
 import { describe, expect, it, onTestFinished, vi } from "vite-plus/test";
 
 import { PersistenceSqlError } from "../../persistence/Errors.ts";
@@ -2017,5 +2023,748 @@ describe("OrchestrationEngine", () => {
     ).rejects.toThrow("already exists");
 
     await system.dispose();
+  });
+
+  describe("lazy command read-model hydration", () => {
+    const HEAVY_TABLES = [
+      "projection_thread_messages",
+      "projection_thread_proposed_plans",
+      "projection_thread_pages",
+      "projection_thread_command_requests",
+      "projection_thread_command_runs",
+    ] as const;
+
+    function createProbedOrchestrationSystem(dbPath: string) {
+      const queries: Array<{ readonly sql: string; readonly params: ReadonlyArray<unknown> }> = [];
+      const ServerConfigLayer = ServerConfig.layerTest(process.cwd(), {
+        prefix: "t3-orchestration-lazy-test-",
+      });
+      const transformerLayer = Layer.succeed(Statement.CurrentTransformer, (statement) => {
+        const [compiled, params] = statement.compile();
+        queries.push({ sql: compiled, params });
+        return Effect.succeed(statement);
+      });
+      const orchestrationLayer = Layer.mergeAll(
+        OrchestrationEngineLive.pipe(
+          Layer.provide(OrchestrationProjectionSnapshotQueryLive),
+          Layer.provide(OrchestrationProjectionPipelineLive),
+        ),
+        OrchestrationProjectionSnapshotQueryLive,
+        ProjectionThreadSessionRepositoryLive,
+      ).pipe(
+        Layer.provide(OrchestrationEventStoreLive),
+        Layer.provide(OrchestrationCommandReceiptRepositoryLive),
+        Layer.provide(RepositoryIdentityResolverLive),
+        Layer.provideMerge(makeSqlitePersistenceLive(dbPath)),
+        Layer.provideMerge(ServerConfigLayer),
+        Layer.provideMerge(NodeServices.layer),
+        Layer.provide(transformerLayer),
+      );
+      const runtime = ManagedRuntime.make(orchestrationLayer);
+      return {
+        queries,
+        clearQueries: () => {
+          queries.length = 0;
+        },
+        boot: async () => {
+          const engine = await runtime.runPromise(Effect.service(OrchestrationEngineService));
+          const sql = await runtime.runPromise(Effect.service(SqlClient.SqlClient));
+          const snapshotQuery = await runtime.runPromise(Effect.service(ProjectionSnapshotQuery));
+          return {
+            engine,
+            sql,
+            snapshotQuery,
+            run: <A, E>(effect: Effect.Effect<A, E>) => runtime.runPromise(effect),
+            dispose: () => runtime.dispose(),
+          };
+        },
+      };
+    }
+
+    const heavyReadsFrom = (
+      queries: ReadonlyArray<{ readonly sql: string; readonly params: ReadonlyArray<unknown> }>,
+    ) =>
+      queries.filter(
+        ({ sql }) =>
+          /^\s*(?:WITH\b[\s\S]*?)?SELECT\b/i.test(sql) &&
+          HEAVY_TABLES.some((table) => sql.includes(table)),
+      );
+
+    it("boots from shell without querying heavy child tables and skips hydration on shell-only commands", async () => {
+      const dir = mkdtempSync(path.join(tmpdir(), "tl-lazy-boot-"));
+      onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+      const dbPath = path.join(dir, "state.sqlite");
+      const createdAt = now();
+      const modelSelection = {
+        instanceId: ProviderInstanceId.make("codex"),
+        model: "gpt-5-codex",
+      };
+
+      // Seed a parent + attached child with messages and plans, then shut down.
+      const seed = await createOrchestrationSystem(undefined, { dbPath });
+      await seed.run(
+        seed.engine.dispatch({
+          type: "project.create",
+          commandId: CommandId.make("cmd-lazy-proj"),
+          projectId: asProjectId("proj-lazy"),
+          title: "Lazy Project",
+          workspaceRoot: "/tmp/proj-lazy",
+          defaultModelSelection: modelSelection,
+          createdAt,
+        }),
+      );
+      await seed.run(
+        seed.engine.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("cmd-lazy-parent"),
+          threadId: ThreadId.make("thread-parent"),
+          projectId: asProjectId("proj-lazy"),
+          title: "Parent",
+          modelSelection,
+          interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+          runtimeMode: "approval-required",
+          branch: null,
+          worktreePath: null,
+          createdAt,
+        }),
+      );
+      await seed.run(
+        seed.engine.dispatch({
+          type: "thread.turn.start",
+          commandId: CommandId.make("cmd-lazy-parent-turn"),
+          threadId: ThreadId.make("thread-parent"),
+          message: {
+            messageId: asMessageId("msg-parent-1"),
+            role: "user",
+            text: "hello parent",
+            attachments: [],
+          },
+          interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+          runtimeMode: "approval-required",
+          createdAt,
+        }),
+      );
+      await seed.run(
+        seed.engine.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("cmd-lazy-child"),
+          threadId: ThreadId.make("thread-child"),
+          projectId: asProjectId("proj-lazy"),
+          title: "Child",
+          modelSelection,
+          interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+          runtimeMode: "approval-required",
+          branch: null,
+          worktreePath: null,
+          parentThreadId: ThreadId.make("thread-parent"),
+          attachedToParent: true,
+          createdAt,
+        }),
+      );
+      await seed.dispose();
+
+      // Restart with SQL probe: boot must execute ZERO reads from the 5 heavy child tables.
+      const probed = createProbedOrchestrationSystem(dbPath);
+      const restarted = await probed.boot();
+      onTestFinished(() => restarted.dispose());
+      expect(heavyReadsFrom(probed.queries)).toEqual([]);
+
+      // Shell-only commands on the parent must NOT hydrate the parent or its child.
+      probed.clearQueries();
+      await restarted.run(
+        restarted.engine.dispatch({
+          type: "thread.workflow-run.record",
+          commandId: CommandId.make("cmd-lazy-wf"),
+          threadId: ThreadId.make("thread-parent"),
+          patch: {
+            taskId: "wf-1",
+            status: "stopped",
+            description: "Interrupted at restart",
+            startedAt: createdAt,
+            endedAt: createdAt,
+          },
+          createdAt,
+        }),
+      );
+      await restarted.run(
+        restarted.engine.dispatch({
+          type: "thread.seen.set",
+          commandId: CommandId.make("cmd-lazy-seen"),
+          threadId: ThreadId.make("thread-parent"),
+          at: createdAt,
+        }),
+      );
+      await restarted.run(
+        restarted.engine.dispatch({
+          type: "thread.activity.append",
+          commandId: CommandId.make("cmd-lazy-act"),
+          threadId: ThreadId.make("thread-parent"),
+          activity: {
+            id: EventId.make("act-shell-only"),
+            tone: "info",
+            kind: "runtime.info",
+            summary: "status update",
+            payload: {},
+            turnId: null,
+            createdAt,
+          },
+          createdAt,
+        }),
+      );
+      await restarted.run(
+        restarted.engine.dispatch({
+          type: "thread.goal.state.set",
+          commandId: CommandId.make("cmd-lazy-goal-pause"),
+          threadId: ThreadId.make("thread-parent"),
+          goal: {
+            threadId: ThreadId.make("thread-parent"),
+            objective: "Keep refactoring",
+            status: "paused",
+            tokenBudget: null,
+            tokensUsed: 0,
+            timeUsedSeconds: 0,
+            lastCheck: "Paused when Threadlines restarted, resume to continue",
+            createdAt,
+            updatedAt: createdAt,
+          },
+          createdAt,
+        }),
+      );
+      await restarted.run(
+        restarted.engine.dispatch({
+          type: "thread.meta.update",
+          commandId: CommandId.make("cmd-lazy-meta"),
+          threadId: ThreadId.make("thread-parent"),
+          title: "Parent renamed",
+        }),
+      );
+      await restarted.run(
+        restarted.engine.dispatch({
+          type: "thread.runtime-mode.set",
+          commandId: CommandId.make("cmd-lazy-runtime-mode"),
+          threadId: ThreadId.make("thread-parent"),
+          runtimeMode: "full-access",
+          createdAt,
+        }),
+      );
+      await restarted.run(
+        restarted.engine.dispatch({
+          type: "thread.interaction-mode.set",
+          commandId: CommandId.make("cmd-lazy-interaction-mode"),
+          threadId: ThreadId.make("thread-parent"),
+          interactionMode: "plan",
+          createdAt,
+        }),
+      );
+      expect(heavyReadsFrom(probed.queries)).toEqual([]);
+    });
+
+    it("hydrates threads with IDs longer than 128 characters on plan dismissal and fork", async () => {
+      const dir = mkdtempSync(path.join(tmpdir(), "tl-lazy-long-id-"));
+      onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+      const dbPath = path.join(dir, "state.sqlite");
+      const createdAt = now();
+      const modelSelection = {
+        instanceId: ProviderInstanceId.make("codex"),
+        model: "gpt-5-codex",
+      };
+      const longThreadId = ThreadId.make(`thread-${"x".repeat(160)}`);
+
+      const seed = await createOrchestrationSystem(undefined, { dbPath });
+      await seed.run(
+        seed.engine.dispatch({
+          type: "project.create",
+          commandId: CommandId.make("cmd-long-proj"),
+          projectId: asProjectId("proj-long"),
+          title: "Long Project",
+          workspaceRoot: "/tmp/proj-long",
+          defaultModelSelection: modelSelection,
+          createdAt,
+        }),
+      );
+      await seed.run(
+        seed.engine.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("cmd-long-thread"),
+          threadId: longThreadId,
+          projectId: asProjectId("proj-long"),
+          title: "Long ID thread",
+          modelSelection,
+          interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+          runtimeMode: "approval-required",
+          branch: null,
+          worktreePath: null,
+          createdAt,
+        }),
+      );
+      await seed.run(
+        seed.engine.dispatch({
+          type: "thread.turn.start",
+          commandId: CommandId.make("cmd-long-turn"),
+          threadId: longThreadId,
+          message: {
+            messageId: asMessageId("msg-long-1"),
+            role: "user",
+            text: "original message",
+            attachments: [],
+          },
+          interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+          runtimeMode: "approval-required",
+          createdAt,
+        }),
+      );
+      await seed.dispose();
+
+      // Seed a proposed plan directly in projection_thread_proposed_plans so it exists at restart.
+      const probed = createProbedOrchestrationSystem(dbPath);
+      const prep = await probed.boot();
+      await prep.run(
+        prep.sql`INSERT INTO projection_thread_proposed_plans (plan_id, thread_id, turn_id, plan_markdown, implemented_at, implementation_thread_id, dismissed_at, created_at, updated_at)
+        VALUES ('plan-long-1', ${longThreadId}, NULL, '# Plan for long thread', NULL, NULL, NULL, ${createdAt}, ${createdAt})`,
+      );
+      await prep.dispose();
+
+      // Restart and verify both plan dismissal and fork hydrate the 167-char thread ID.
+      const restarted = await createOrchestrationSystem(undefined, { dbPath });
+      onTestFinished(() => restarted.dispose());
+      await restarted.run(
+        restarted.engine.dispatch({
+          type: "thread.proposed-plan.dismiss",
+          commandId: CommandId.make("cmd-long-dismiss"),
+          threadId: longThreadId,
+          planId: "plan-long-1",
+          createdAt,
+        }),
+      );
+      const afterDismiss = await restarted.readModel();
+      const dismissedPlan = afterDismiss.threads
+        .find((t) => t.id === longThreadId)
+        ?.proposedPlans.find((p) => p.id === "plan-long-1");
+      expect(dismissedPlan?.dismissedAt).toBe(createdAt);
+
+      await restarted.run(
+        restarted.engine.dispatch({
+          type: "thread.fork",
+          commandId: CommandId.make("cmd-long-fork"),
+          threadId: ThreadId.make("thread-forked-from-long"),
+          sourceThreadId: longThreadId,
+          sourceMessageId: asMessageId("msg-long-1"),
+          modelSelection,
+          interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+          runtimeMode: "approval-required",
+          message: {
+            messageId: asMessageId("msg-fork-user-1"),
+            role: "user",
+            text: "continue from fork",
+            attachments: [],
+          },
+          workspaceMode: "current",
+          includeAttachments: true,
+          projectId: asProjectId("proj-long"),
+          title: "Forked",
+          branch: null,
+          worktreePath: null,
+          providerContext: "original message",
+          providerAttachments: [],
+          forkContext: {
+            sourceThreadId: longThreadId,
+            sourceThreadTitle: "Long ID thread",
+            sourceMessageId: asMessageId("msg-long-1"),
+            sourceMessageRole: "user",
+            sourceMessageText: "original message",
+            sourceMessageCreatedAt: createdAt,
+            workspaceMode: "current",
+            includedMessageCount: 1,
+            includedToolSummaryCount: 0,
+            includedAttachmentCount: 0,
+            omittedAttachmentCount: 0,
+            contextText: "original message",
+            attachments: [],
+            modelSelection,
+            createdAt,
+          },
+          createdAt,
+        }),
+      );
+      const afterFork = await restarted.readModel();
+      const forked = afterFork.threads.find((t) => t.id === "thread-forked-from-long");
+      expect(forked?.messages.map((m) => m.text)).toEqual(["continue from fork"]);
+    });
+
+    it("rejects thread.import when a message ID collides with an existing message older than MAX_THREAD_MESSAGES", async () => {
+      const dir = mkdtempSync(path.join(tmpdir(), "tl-lazy-import-collision-"));
+      onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+      const dbPath = path.join(dir, "state.sqlite");
+      const createdAt = now();
+      const modelSelection = {
+        instanceId: ProviderInstanceId.make("codex"),
+        model: "gpt-5-codex",
+      };
+
+      const seed = await createOrchestrationSystem(undefined, { dbPath });
+      await seed.run(
+        seed.engine.dispatch({
+          type: "project.create",
+          commandId: CommandId.make("cmd-imp-proj"),
+          projectId: asProjectId("proj-imp"),
+          title: "Import Project",
+          workspaceRoot: "/tmp/proj-imp",
+          defaultModelSelection: modelSelection,
+          createdAt,
+        }),
+      );
+      await seed.run(
+        seed.engine.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("cmd-imp-existing"),
+          threadId: ThreadId.make("thread-existing"),
+          projectId: asProjectId("proj-imp"),
+          title: "Existing",
+          modelSelection,
+          interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+          runtimeMode: "approval-required",
+          branch: null,
+          worktreePath: null,
+          createdAt,
+        }),
+      );
+      await seed.dispose();
+
+      // Insert MAX_THREAD_MESSAGES + 5 messages so msg-oldest-1 sits outside the 2,000-message cap.
+      const prep = await createProbedOrchestrationSystem(dbPath).boot();
+      const totalMessages = MAX_THREAD_MESSAGES + 5;
+      await prep.run(
+        prep.sql.withTransaction(
+          Effect.gen(function* () {
+            for (let i = 1; i <= totalMessages; i += 1) {
+              const id = i === 1 ? "msg-oldest-1" : `msg-bulk-${i}`;
+              yield* prep.sql`INSERT INTO projection_thread_messages (message_id, thread_id, turn_id, role, text, is_streaming, created_at, updated_at, event_sequence)
+              VALUES (${id}, 'thread-existing', NULL, 'user', 'm', 0, ${createdAt}, ${createdAt}, ${i})`;
+            }
+          }),
+        ),
+      );
+      await prep.dispose();
+
+      const restarted = await createOrchestrationSystem(undefined, { dbPath });
+      onTestFinished(() => restarted.dispose());
+      await expect(
+        restarted.run(
+          restarted.engine.dispatch({
+            type: "thread.import",
+            commandId: CommandId.make("cmd-imp-collide"),
+            threadId: ThreadId.make("thread-imported"),
+            projectId: asProjectId("proj-imp"),
+            title: "Imported",
+            modelSelection,
+            runtimeMode: "approval-required",
+            interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+            branch: null,
+            worktreePath: null,
+            movedFrom: {
+              environmentId: EnvironmentId.make("env-remote"),
+              label: "Remote",
+              threadId: ThreadId.make("thread-remote"),
+              movedAt: createdAt,
+            },
+            messages: [
+              {
+                messageId: asMessageId("msg-oldest-1"),
+                role: "user",
+                text: "colliding message",
+                turnId: null,
+                attachments: [],
+                createdAt,
+              },
+            ],
+            activities: [],
+            createdAt,
+          }),
+        ),
+      ).rejects.toThrow("already another thread's here");
+    });
+
+    it("rejects thread.import when an incoming message ID collides with another thread's queued follow-up", async () => {
+      const dir = mkdtempSync(path.join(tmpdir(), "tl-lazy-import-queued-"));
+      onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+      const dbPath = path.join(dir, "state.sqlite");
+      const createdAt = now();
+      const modelSelection = {
+        instanceId: ProviderInstanceId.make("codex"),
+        model: "gpt-5-codex",
+      };
+
+      const seed = await createOrchestrationSystem(undefined, { dbPath });
+      await seed.run(
+        seed.engine.dispatch({
+          type: "project.create",
+          commandId: CommandId.make("cmd-qimp-proj"),
+          projectId: asProjectId("proj-qimp"),
+          title: "Queued Import Project",
+          workspaceRoot: "/tmp/proj-qimp",
+          defaultModelSelection: modelSelection,
+          createdAt,
+        }),
+      );
+      await seed.run(
+        seed.engine.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("cmd-qimp-existing"),
+          threadId: ThreadId.make("thread-queued-owner"),
+          projectId: asProjectId("proj-qimp"),
+          title: "Queued Owner",
+          modelSelection,
+          interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+          runtimeMode: "approval-required",
+          branch: null,
+          worktreePath: null,
+          createdAt,
+        }),
+      );
+      await seed.run(
+        seed.engine.dispatch({
+          type: "thread.session.set",
+          commandId: CommandId.make("cmd-qimp-session"),
+          threadId: ThreadId.make("thread-queued-owner"),
+          session: {
+            threadId: ThreadId.make("thread-queued-owner"),
+            status: "running",
+            providerName: "codex",
+            providerInstanceId: ProviderInstanceId.make("codex"),
+            runtimeMode: "approval-required",
+            activeTurnId: asTurnId("turn-active-1"),
+            lastError: null,
+            updatedAt: createdAt,
+          },
+          createdAt,
+        }),
+      );
+      await seed.run(
+        seed.engine.dispatch({
+          type: "thread.follow-up.submit",
+          commandId: CommandId.make("cmd-qimp-submit"),
+          threadId: ThreadId.make("thread-queued-owner"),
+          turnId: asTurnId("turn-active-1"),
+          message: {
+            messageId: asMessageId("msg-queued-only-1"),
+            role: "user",
+            text: "queued follow-up not yet in projection_thread_messages",
+            attachments: [],
+          },
+          delivery: "queue",
+          participantId: null,
+          createdAt,
+        }),
+      );
+      await seed.dispose();
+
+      // Restart and verify thread.import refuses the queued message ID even though
+      // projection_thread_messages does not contain it yet.
+      const restarted = await createOrchestrationSystem(undefined, { dbPath });
+      onTestFinished(() => restarted.dispose());
+      await expect(
+        restarted.run(
+          restarted.engine.dispatch({
+            type: "thread.import",
+            commandId: CommandId.make("cmd-qimp-collide"),
+            threadId: ThreadId.make("thread-imported-queued"),
+            projectId: asProjectId("proj-qimp"),
+            title: "Imported",
+            modelSelection,
+            runtimeMode: "approval-required",
+            interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+            branch: null,
+            worktreePath: null,
+            movedFrom: {
+              environmentId: EnvironmentId.make("env-remote"),
+              label: "Remote",
+              threadId: ThreadId.make("thread-remote-q"),
+              movedAt: createdAt,
+            },
+            messages: [
+              {
+                messageId: asMessageId("msg-queued-only-1"),
+                role: "user",
+                text: "collides with queued follow-up",
+                turnId: null,
+                attachments: [],
+                createdAt,
+              },
+            ],
+            activities: [],
+            createdAt,
+          }),
+        ),
+      ).rejects.toThrow("already another thread's here");
+    });
+
+    it("hydrates only same-checkout neighbors with open plans or live command runs during thread.move.start", async () => {
+      const dir = mkdtempSync(path.join(tmpdir(), "tl-lazy-move-"));
+      onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+      const dbPath = path.join(dir, "state.sqlite");
+      const createdAt = now();
+      const modelSelection = {
+        instanceId: ProviderInstanceId.make("codex"),
+        model: "gpt-5-codex",
+      };
+      const sharedWorktree = "/tmp/shared-move-checkout";
+
+      const seed = await createOrchestrationSystem(undefined, { dbPath });
+      await seed.run(
+        seed.engine.dispatch({
+          type: "project.create",
+          commandId: CommandId.make("cmd-mv-proj"),
+          projectId: asProjectId("proj-mv"),
+          title: "Move Project",
+          workspaceRoot: "/tmp/proj-mv",
+          defaultModelSelection: modelSelection,
+          createdAt,
+        }),
+      );
+      for (const id of [
+        "thread-moving",
+        "thread-idle",
+        "thread-settled-cmd",
+        "thread-open-plan",
+        "thread-live-cmd",
+      ]) {
+        await seed.run(
+          seed.engine.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make(`cmd-create-${id}`),
+            threadId: ThreadId.make(id),
+            projectId: asProjectId("proj-mv"),
+            title: id,
+            modelSelection,
+            interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+            runtimeMode: "approval-required",
+            branch: null,
+            worktreePath: sharedWorktree,
+            createdAt,
+          }),
+        );
+      }
+      await seed.dispose();
+
+      // Seed messages on idle + settled-cmd, settled run on settled-cmd, open plan on open-plan.
+      const makeCommandRunJson = (runId: string, command: string, status: "finished" | "running") =>
+        JSON.stringify({
+          runId,
+          terminalId: "term-1",
+          mode: "run",
+          dialect: "posix",
+          command,
+          source: { kind: "message", messageId: "msg-src-1" },
+          turnId: "turn-1",
+          participantId: null,
+          cwd: sharedWorktree,
+          autoSend: false,
+          status,
+          startedAt: createdAt,
+          finishedAt: status === "finished" ? createdAt : null,
+          exitCode: status === "finished" ? 0 : null,
+          error: null,
+          hasOutput: false,
+          heldReason: null,
+          outputSentAt: null,
+          outputMessageId: null,
+          createdAt,
+          updatedAt: createdAt,
+        });
+      const prep = await createProbedOrchestrationSystem(dbPath).boot();
+      await prep.run(
+        Effect.gen(function* () {
+          yield* prep.sql`INSERT INTO projection_thread_messages (message_id, thread_id, turn_id, role, text, is_streaming, created_at, updated_at, event_sequence)
+          VALUES ('msg-idle-1', 'thread-idle', NULL, 'assistant', 'idle history', 0, ${createdAt}, ${createdAt}, 1)`;
+          yield* prep.sql`INSERT INTO projection_thread_messages (message_id, thread_id, turn_id, role, text, is_streaming, created_at, updated_at, event_sequence)
+          VALUES ('msg-settled-1', 'thread-settled-cmd', NULL, 'assistant', 'settled history', 0, ${createdAt}, ${createdAt}, 1)`;
+          const finishedRun = makeCommandRunJson("run-done", "echo ok", "finished");
+          yield* prep.sql`INSERT INTO projection_thread_command_runs (run_id, thread_id, run_json, event_sequence)
+          VALUES ('run-done', 'thread-settled-cmd', ${finishedRun}, 1)`;
+          yield* prep.sql`INSERT INTO projection_thread_proposed_plans (plan_id, thread_id, turn_id, plan_markdown, implemented_at, implementation_thread_id, dismissed_at, created_at, updated_at)
+          VALUES ('plan-neighbor-open', 'thread-open-plan', NULL, '# Waiting plan', NULL, NULL, NULL, ${createdAt}, ${createdAt})`;
+        }),
+      );
+      await prep.dispose();
+
+      // Restart with SQL probe and dispatch thread.move.start:
+      // - must refuse because thread-open-plan holds a waiting plan in the shared checkout
+      // - must NOT hydrate thread-idle or thread-settled-cmd
+      const probed = createProbedOrchestrationSystem(dbPath);
+      const restarted = await probed.boot();
+      onTestFinished(() => restarted.dispose());
+      probed.clearQueries();
+
+      await expect(
+        restarted.run(
+          restarted.engine.dispatch({
+            type: "thread.move.start",
+            commandId: CommandId.make("cmd-move-start-1"),
+            threadId: ThreadId.make("thread-moving"),
+            transferId: ThreadMoveId.make("transfer-1"),
+            target: {
+              environmentId: EnvironmentId.make("env-target"),
+              label: "Target Mac",
+            },
+            agent: modelSelection,
+            createdAt,
+          }),
+        ),
+      ).rejects.toThrow(/same folder/i);
+
+      const messageQueries = probed.queries.filter(({ sql }) =>
+        sql.includes("projection_thread_messages"),
+      );
+      const hydratedMessageThreadIds = messageQueries.flatMap(({ params }) =>
+        params.filter((value): value is string => typeof value === "string"),
+      );
+      expect(hydratedMessageThreadIds).toContain("thread-moving");
+      expect(hydratedMessageThreadIds).toContain("thread-open-plan");
+      expect(hydratedMessageThreadIds).not.toContain("thread-idle");
+      expect(hydratedMessageThreadIds).not.toContain("thread-settled-cmd");
+
+      // Dismiss the open plan and add a live running command run on thread-live-cmd,
+      // then restart and verify live command runs also hydrate and block thread.move.start.
+      await restarted.run(
+        Effect.gen(function* () {
+          yield* restarted.sql`UPDATE projection_thread_proposed_plans SET dismissed_at = ${createdAt} WHERE plan_id = 'plan-neighbor-open'`;
+          const liveRun = makeCommandRunJson("run-live", "sleep 60", "running");
+          yield* restarted.sql`INSERT INTO projection_thread_command_runs (run_id, thread_id, run_json, event_sequence)
+          VALUES ('run-live', 'thread-live-cmd', ${liveRun}, 2)`;
+        }),
+      );
+      await restarted.dispose();
+
+      const probed2 = createProbedOrchestrationSystem(dbPath);
+      const restarted2 = await probed2.boot();
+      onTestFinished(() => restarted2.dispose());
+      probed2.clearQueries();
+
+      await expect(
+        restarted2.run(
+          restarted2.engine.dispatch({
+            type: "thread.move.start",
+            commandId: CommandId.make("cmd-move-start-2"),
+            threadId: ThreadId.make("thread-moving"),
+            transferId: ThreadMoveId.make("transfer-2"),
+            target: {
+              environmentId: EnvironmentId.make("env-target"),
+              label: "Target Mac",
+            },
+            agent: modelSelection,
+            createdAt,
+          }),
+        ),
+      ).rejects.toThrow(/same folder/i);
+
+      const hydrated2 = probed2.queries
+        .filter(({ sql }) => sql.includes("projection_thread_messages"))
+        .flatMap(({ params }) =>
+          params.filter((value): value is string => typeof value === "string"),
+        );
+      expect(hydrated2).toContain("thread-live-cmd");
+      expect(hydrated2).not.toContain("thread-idle");
+      expect(hydrated2).not.toContain("thread-settled-cmd");
+    });
   });
 });

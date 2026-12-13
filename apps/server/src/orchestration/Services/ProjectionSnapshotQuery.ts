@@ -10,11 +10,15 @@ import type {
   CheckpointRef,
   IsoDateTime,
   MessageId,
+  OrchestrationAgentPage,
+  OrchestrationCommandRequest,
+  OrchestrationCommandRun,
   OrchestrationMessage,
   OrchestrationCheckpointSummary,
   OrchestrationProject,
   OrchestrationProjectCatalogSnapshot,
   OrchestrationProjectShell,
+  OrchestrationProposedPlan,
   OrchestrationReadModel,
   OrchestrationSession,
   OrchestrationShellSnapshot,
@@ -118,6 +122,18 @@ export interface ProjectionThreadMoveSummary {
 }
 
 /**
+ * Heavy per-thread collections deferred by `getCommandReadModelShell` and
+ * hydrated lazily when an orchestration command inspects a thread.
+ */
+export interface CommandThreadDetails {
+  readonly messages: ReadonlyArray<OrchestrationMessage>;
+  readonly proposedPlans: ReadonlyArray<OrchestrationProposedPlan>;
+  readonly pages: ReadonlyArray<OrchestrationAgentPage>;
+  readonly commandRequests: ReadonlyArray<OrchestrationCommandRequest>;
+  readonly commandRuns: ReadonlyArray<OrchestrationCommandRun>;
+}
+
+/**
  * ProjectionSnapshotQueryShape - Service API for read-model snapshots.
  */
 export interface ProjectionSnapshotQueryShape {
@@ -143,6 +159,57 @@ export interface ProjectionSnapshotQueryShape {
     OrchestrationReadModel,
     ProjectionRepositoryError
   >;
+
+  /**
+   * Read the startup shell of the command read model: all projects, thread
+   * headers, sessions, latest turns, open user questions, current action
+   * reviews, live subagents, and running workflows, while leaving the five
+   * heavy per-thread detail tables (`messages`, `proposedPlans`, `pages`,
+   * `commandRequests`, `commandRuns`) empty until hydrated on demand.
+   */
+  readonly getCommandReadModelShell?: () => Effect.Effect<
+    OrchestrationReadModel,
+    ProjectionRepositoryError
+  >;
+
+  /**
+   * Hydrate the five deferred per-thread collections (`messages`, capped to
+   * `MAX_THREAD_MESSAGES`, `proposedPlans`, `pages`, `commandRequests`,
+   * `commandRuns`) for a specific set of threads in one read transaction.
+   */
+  readonly getCommandThreadDetails?: (
+    threadIds: ReadonlyArray<ThreadId>,
+  ) => Effect.Effect<ReadonlyMap<ThreadId, CommandThreadDetails>, ProjectionRepositoryError>;
+
+  /**
+   * Look up which threads own any of `messageIds` via the primary key on
+   * `projection_thread_messages`. Used to detect cross-thread message ID
+   * collisions during `thread.import` without loading all thread histories.
+   */
+  readonly findThreadIdsByMessageIds?: (
+    messageIds: ReadonlyArray<MessageId>,
+    options?: { readonly excludeThreadId?: ThreadId },
+  ) => Effect.Effect<ReadonlyArray<ThreadId>, ProjectionRepositoryError>;
+
+  /**
+   * Return the subset of `threadIds` that currently hold an open proposed plan
+   * (`implemented_at IS NULL AND dismissed_at IS NULL`) or an unsettled command
+   * run. Used by move checks to avoid hydrating idle historical threads sharing
+   * the same checkout.
+   */
+  readonly findThreadIdsWithOpenPlansOrLiveCommandRuns?: (
+    threadIds: ReadonlyArray<ThreadId>,
+  ) => Effect.Effect<ReadonlyArray<ThreadId>, ProjectionRepositoryError>;
+
+  /**
+   * Read lightweight move-check neighbor threads (shell state, session, latest
+   * turn, open approval/question prompts, running workflows, open proposed
+   * plans, and live command runs; no messages, checkpoints, pages, or tool
+   * activities).
+   */
+  readonly getMoveNeighborThreads?: (
+    threadIds: ReadonlyArray<ThreadId>,
+  ) => Effect.Effect<ReadonlyArray<OrchestrationThread>, ProjectionRepositoryError>;
 
   /**
    * Read the latest orchestration projection snapshot.

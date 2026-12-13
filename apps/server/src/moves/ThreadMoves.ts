@@ -755,9 +755,11 @@ const make = Effect.gen(function* () {
         })),
       ),
     );
-  const readModel = snapshots
-    .getCommandReadModel()
-    .pipe(Effect.mapError(() => moveError("This computer's threads couldn't be read.")));
+  const readModel = (
+    snapshots.getCommandReadModelShell
+      ? snapshots.getCommandReadModelShell()
+      : snapshots.getCommandReadModel()
+  ).pipe(Effect.mapError(() => moveError("This computer's threads couldn't be read.")));
 
   /** Where the thread's code lives and how its project is known everywhere. */
   const whereFrom = (thread: OrchestrationThread, workspaceRoot: string) =>

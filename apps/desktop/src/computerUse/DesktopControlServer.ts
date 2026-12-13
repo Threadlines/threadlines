@@ -22,6 +22,7 @@ import * as DesktopConfig from "../app/DesktopConfig.ts";
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 import * as DesktopServerExposure from "../backend/DesktopServerExposure.ts";
 import * as ElectronGlobalShortcut from "../electron/ElectronGlobalShortcut.ts";
+import * as ElectronPowerSaveBlocker from "../electron/ElectronPowerSaveBlocker.ts";
 import { type ChromeBrowserId } from "../liveChrome/chromeDiscovery.ts";
 import {
   DesktopLiveChrome,
@@ -49,6 +50,8 @@ const decodeUpdateCommand = Schema.decodeUnknownSync(FleetDesktopCommand, {
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 const LEASE_SWEEP_INTERVAL_MS = 5_000;
 const ADVERTISED_ORIGINS_CACHE_TTL_MS = 15_000;
+const DEFAULT_SLEEP_INHIBITION_LEASE_MS = 90_000;
+const DEFAULT_SLEEP_INHIBITION_STOP_RETRY_MS = 5_000;
 const VALID_CHROME_BROWSER_IDS = new Set<string>([
   "chrome",
   "chrome-beta",
@@ -64,12 +67,20 @@ export interface DesktopControlEndpointInfo {
   readonly port: number;
 }
 
+export interface DesktopSleepInhibitionHooks {
+  readonly preventAppSuspension: () => Promise<number> | number;
+  readonly stop: (id: number) => Promise<void> | void;
+}
+
 export interface DesktopControlRuntimeOptions {
   readonly token?: string | undefined;
   readonly initialFlags?: ComputerControlFeatureFlags | undefined;
   readonly leaseMs?: number | undefined;
   readonly helperOptions?: Omit<MacosHelperOptions, "hasActiveGrants" | "onPillEvent"> | undefined;
   readonly overlayHooks?: OverlayHostHooks | undefined;
+  readonly powerSaveBlockerHooks?: DesktopSleepInhibitionHooks | undefined;
+  readonly sleepInhibitionLeaseMs?: number | undefined;
+  readonly sleepInhibitionStopRetryMs?: number | undefined;
   readonly liveChromeOptions?:
     | (Omit<DesktopLiveChromeOptions, "registry" | "overlay" | "excludedOrigins"> & {
         readonly excludedOrigins?: ReadonlySet<string> | undefined;
@@ -141,15 +152,31 @@ export class DesktopControlRuntime {
   readonly liveChrome: DesktopLiveChrome;
 
   private readonly server: http.Server;
+  private readonly powerSaveBlockerHooks: DesktopSleepInhibitionHooks | undefined;
+  private readonly sleepInhibitionLeaseMs: number;
+  private readonly sleepInhibitionStopRetryMs: number;
   private readonly activeControlListeners = new Set<ActiveComputerControlListener>();
   private activeControl: ActiveComputerControl = NO_ACTIVE_COMPUTER_CONTROL;
   private activeControlPublishQueued = false;
   private port = 0;
   private sweepTimer: ReturnType<typeof setInterval> | null = null;
+  private sleepInhibitionBlockerId: number | null = null;
+  private readonly pendingReleaseBlockerIds = new Set<number>();
+  private sleepInhibitionExpiryTimer: ReturnType<typeof setTimeout> | null = null;
+  private sleepInhibitionRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  private sleepInhibitionGeneration = 1;
+  private sleepInhibitionAccepting = true;
+  private activeBackendLaunchId: string | null = null;
+  private sleepInhibitionChain: Promise<void> = Promise.resolve();
   private closed = false;
 
   constructor(options: DesktopControlRuntimeOptions = {}) {
     this.token = options.token ?? crypto.randomBytes(24).toString("hex");
+    this.powerSaveBlockerHooks = options.powerSaveBlockerHooks;
+    this.sleepInhibitionLeaseMs =
+      options.sleepInhibitionLeaseMs ?? DEFAULT_SLEEP_INHIBITION_LEASE_MS;
+    this.sleepInhibitionStopRetryMs =
+      options.sleepInhibitionStopRetryMs ?? DEFAULT_SLEEP_INHIBITION_STOP_RETRY_MS;
     let coordinator: DesktopOverlayCoordinator | null = null;
     let liveChrome: DesktopLiveChrome | null = null;
 
@@ -322,8 +349,101 @@ export class DesktopControlRuntime {
     };
   }
 
+  private enqueueSleepInhibition<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.sleepInhibitionChain.then(task, task);
+    this.sleepInhibitionChain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  private clearSleepInhibitionTimer(): void {
+    if (this.sleepInhibitionExpiryTimer !== null) {
+      clearTimeout(this.sleepInhibitionExpiryTimer);
+      this.sleepInhibitionExpiryTimer = null;
+    }
+  }
+
+  private clearSleepInhibitionRetryTimer(): void {
+    if (this.sleepInhibitionRetryTimer !== null) {
+      clearTimeout(this.sleepInhibitionRetryTimer);
+      this.sleepInhibitionRetryTimer = null;
+    }
+  }
+
+  private scheduleSleepInhibitionReleaseRetry(): void {
+    if (
+      this.closed ||
+      this.pendingReleaseBlockerIds.size === 0 ||
+      this.sleepInhibitionRetryTimer !== null
+    ) {
+      return;
+    }
+    const retryTimer = setTimeout(() => {
+      this.sleepInhibitionRetryTimer = null;
+      void this.enqueueSleepInhibition(() => this.drainPendingReleaseBlockers());
+    }, this.sleepInhibitionStopRetryMs);
+    retryTimer.unref?.();
+    this.sleepInhibitionRetryTimer = retryTimer;
+  }
+
+  private async drainPendingReleaseBlockers(): Promise<void> {
+    if (this.pendingReleaseBlockerIds.size === 0) {
+      this.clearSleepInhibitionRetryTimer();
+      return;
+    }
+    const hooks = this.powerSaveBlockerHooks;
+    if (!hooks) {
+      this.pendingReleaseBlockerIds.clear();
+      this.clearSleepInhibitionRetryTimer();
+      return;
+    }
+    for (const blockerId of this.pendingReleaseBlockerIds) {
+      try {
+        await hooks.stop(blockerId);
+        this.pendingReleaseBlockerIds.delete(blockerId);
+      } catch {
+        // Retain blockerId so a later release, retry timer, exit, or close retries stop().
+      }
+    }
+    if (this.pendingReleaseBlockerIds.size > 0) {
+      this.scheduleSleepInhibitionReleaseRetry();
+    } else {
+      this.clearSleepInhibitionRetryTimer();
+    }
+  }
+
+  private async releaseSleepInhibitionUnchecked(): Promise<void> {
+    this.clearSleepInhibitionTimer();
+    if (this.sleepInhibitionBlockerId !== null) {
+      this.pendingReleaseBlockerIds.add(this.sleepInhibitionBlockerId);
+      this.sleepInhibitionBlockerId = null;
+    }
+    await this.drainPendingReleaseBlockers();
+  }
+
+  /** Called by DesktopBackendManager right before starting a new local backend launch. */
+  async onBackendStarting(desktopLaunchId?: string): Promise<void> {
+    const normalizedLaunchId =
+      typeof desktopLaunchId === "string" && desktopLaunchId.trim().length > 0
+        ? desktopLaunchId.trim()
+        : null;
+    this.sleepInhibitionGeneration += 1;
+    this.activeBackendLaunchId = normalizedLaunchId;
+    this.sleepInhibitionAccepting = true;
+    await this.enqueueSleepInhibition(() => this.releaseSleepInhibitionUnchecked());
+  }
+
   /** Called by DesktopBackendManager whenever the spawned local backend exits or restarts. */
   async onBackendExited(): Promise<void> {
+    // Synchronously invalidate the active backend generation before awaiting so
+    // any buffered or in-flight `active: true` sleep-inhibition request from the
+    // shutting-down backend cannot reacquire a blocker.
+    this.sleepInhibitionAccepting = false;
+    this.sleepInhibitionGeneration += 1;
+    this.activeBackendLaunchId = null;
+    await this.enqueueSleepInhibition(() => this.releaseSleepInhibitionUnchecked());
     await this.overlay.stopAll("BACKEND_EXITED");
     await this.liveChrome.closeAll();
   }
@@ -331,10 +451,15 @@ export class DesktopControlRuntime {
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    this.sleepInhibitionAccepting = false;
+    this.sleepInhibitionGeneration += 1;
+    this.activeBackendLaunchId = null;
     if (this.sweepTimer !== null) {
       clearInterval(this.sweepTimer);
       this.sweepTimer = null;
     }
+    this.clearSleepInhibitionRetryTimer();
+    await this.enqueueSleepInhibition(() => this.releaseSleepInhibitionUnchecked());
     await this.liveChrome.closeAll();
     await this.overlay.dispose();
     this.server.closeAllConnections();
@@ -415,6 +540,101 @@ export class DesktopControlRuntime {
     body: Record<string, unknown>,
     requestSignal: AbortSignal,
   ): Promise<ComputerOpOutcome> {
+    if (route === "/v1/power/sleep-inhibition") {
+      if (typeof body.active !== "boolean") {
+        return {
+          ok: false,
+          error: {
+            code: "INVALID_REQUEST",
+            message: "active boolean is required.",
+            retryable: false,
+          },
+        };
+      }
+      const hooks = this.powerSaveBlockerHooks;
+      if (!hooks) {
+        return { ok: true, result: { supported: false, active: false } };
+      }
+      const active = body.active;
+      const requestLaunchId =
+        typeof body.desktopLaunchId === "string" && body.desktopLaunchId.trim().length > 0
+          ? body.desktopLaunchId.trim()
+          : undefined;
+      const leaseMs = this.sleepInhibitionLeaseMs;
+
+      return this.enqueueSleepInhibition(async (): Promise<ComputerOpOutcome> => {
+        if (!active) {
+          // A late release from an older backend launch must not drop a newer
+          // launch's active sleep assertion.
+          if (
+            this.activeBackendLaunchId !== null &&
+            requestLaunchId !== this.activeBackendLaunchId
+          ) {
+            return {
+              ok: true,
+              result: { supported: true, active: this.sleepInhibitionBlockerId !== null },
+            };
+          }
+          await this.releaseSleepInhibitionUnchecked();
+          return {
+            ok: true,
+            result: {
+              supported: true,
+              active:
+                this.sleepInhibitionBlockerId !== null || this.pendingReleaseBlockerIds.size > 0,
+            },
+          };
+        }
+
+        if (
+          requestSignal.aborted ||
+          this.closed ||
+          !this.sleepInhibitionAccepting ||
+          (this.activeBackendLaunchId !== null && requestLaunchId !== this.activeBackendLaunchId)
+        ) {
+          return { ok: true, result: { supported: false, active: false } };
+        }
+
+        await this.drainPendingReleaseBlockers();
+        const generation = this.sleepInhibitionGeneration;
+        if (this.sleepInhibitionBlockerId === null) {
+          let blockerId: number;
+          try {
+            blockerId = await hooks.preventAppSuspension();
+          } catch {
+            return { ok: true, result: { supported: false, active: false } };
+          }
+          if (
+            requestSignal.aborted ||
+            this.closed ||
+            !this.sleepInhibitionAccepting ||
+            this.sleepInhibitionGeneration !== generation
+          ) {
+            this.pendingReleaseBlockerIds.add(blockerId);
+            await this.drainPendingReleaseBlockers();
+            return { ok: true, result: { supported: false, active: false } };
+          }
+          this.sleepInhibitionBlockerId = blockerId;
+        }
+
+        this.clearSleepInhibitionTimer();
+        const expiryTimer = setTimeout(() => {
+          void this.enqueueSleepInhibition(async () => {
+            if (
+              this.sleepInhibitionExpiryTimer === expiryTimer &&
+              this.sleepInhibitionGeneration === generation
+            ) {
+              await this.releaseSleepInhibitionUnchecked();
+            }
+          });
+        }, leaseMs);
+        expiryTimer.unref?.();
+        this.sleepInhibitionExpiryTimer = expiryTimer;
+
+        return { ok: true, result: { supported: true, active: true, leaseMs } };
+      });
+    }
+
     if (route === "/v1/updates") {
       if (!this.updateHandler) return { ok: true, result: null };
       try {
@@ -1077,6 +1297,7 @@ export interface DesktopControlServerShape {
     handler: NonNullable<DesktopControlRuntime["updateHandler"]>,
   ) => Effect.Effect<void, never, Scope.Scope>;
   readonly endpoint: Effect.Effect<DesktopControlEndpointInfo>;
+  readonly onBackendStarting?: (desktopLaunchId?: string) => Effect.Effect<void>;
   readonly onBackendExited: Effect.Effect<void>;
   readonly stopAll: (reason: string) => Effect.Effect<number>;
   /**
@@ -1099,6 +1320,9 @@ export const layer = Layer.effect(
     const config = yield* DesktopConfig.DesktopConfig;
     const environment = yield* DesktopEnvironment.DesktopEnvironment;
     const globalShortcut = yield* ElectronGlobalShortcut.ElectronGlobalShortcut;
+    const powerSaveBlocker = yield* Effect.serviceOption(
+      ElectronPowerSaveBlocker.ElectronPowerSaveBlocker,
+    );
     const desktopWindow = yield* Effect.serviceOption(DesktopWindow.DesktopWindow);
     const serverExposure = yield* Effect.serviceOption(DesktopServerExposure.DesktopServerExposure);
 
@@ -1164,6 +1388,15 @@ export const layer = Layer.effect(
           });
         },
       },
+      ...(Option.isSome(powerSaveBlocker)
+        ? {
+            powerSaveBlockerHooks: {
+              preventAppSuspension: () =>
+                Effect.runPromise(powerSaveBlocker.value.preventAppSuspension),
+              stop: (id: number) => Effect.runPromise(powerSaveBlocker.value.stop(id)),
+            },
+          }
+        : {}),
       overlayHooks: {
         registerGlobalShortcut(accelerator, onTrigger) {
           void Effect.runPromise(globalShortcut.register(accelerator, onTrigger));
@@ -1211,6 +1444,8 @@ export const layer = Layer.effect(
             }),
         ),
       endpoint: Effect.sync(() => runtime.endpointInfo()),
+      onBackendStarting: (desktopLaunchId) =>
+        Effect.promise(() => runtime.onBackendStarting(desktopLaunchId)).pipe(Effect.ignore),
       onBackendExited: Effect.promise(() => runtime.onBackendExited()).pipe(Effect.ignore),
       stopAll: (reason) =>
         Effect.promise(() => runtime.overlay.stopAll(reason)).pipe(Effect.orElseSucceed(() => 0)),

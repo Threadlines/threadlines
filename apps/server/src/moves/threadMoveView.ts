@@ -60,12 +60,19 @@ export const makeThreadMoveContextReader = Effect.gen(function* () {
             OR COALESCE(t.worktree_path, p.workspace_root) = ${checkout}
           )
       `;
+      const neighborIds = neighbors.map((row) => row.threadId);
       const threads: OrchestrationThread[] = [thread];
-      for (const row of neighbors) {
-        const neighbor = yield* snapshots.getThreadDetailById(row.threadId, {
-          includeArchived: true,
-        });
-        if (Option.isSome(neighbor)) threads.push(neighbor.value);
+      if (neighborIds.length > 0) {
+        if (snapshots.getMoveNeighborThreads) {
+          threads.push(...(yield* snapshots.getMoveNeighborThreads(neighborIds)));
+        } else {
+          for (const neighborId of neighborIds) {
+            const neighbor = yield* snapshots.getThreadDetailById(neighborId, {
+              includeArchived: true,
+            });
+            if (Option.isSome(neighbor)) threads.push(neighbor.value);
+          }
+        }
       }
       const projects: OrchestrationProjectShell[] = [];
       for (const projectId of new Set(threads.map((entry) => entry.projectId))) {

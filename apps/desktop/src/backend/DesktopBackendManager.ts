@@ -948,6 +948,10 @@ const makeDesktopBackendManager = Effect.fn("makeDesktopBackendManager")(functio
           }
         });
 
+        if (Option.isSome(desktopControl) && desktopControl.value.onBackendStarting) {
+          yield* desktopControl.value.onBackendStarting(config.bootstrap.desktopLaunchId);
+        }
+
         const program = runBackendProcess({
           ...config,
           ...(Option.isSome(gracefulShutdown)
