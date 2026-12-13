@@ -248,6 +248,647 @@ const settleAnswered = (
   createdAt,
 });
 
+describe("agent thread action requests", () => {
+  const latest = (finished: boolean): NonNullable<OrchestrationThread["latestTurn"]> => ({
+    turnId: CALLER_TURN,
+    state: finished ? "completed" : "running",
+    requestedAt: now,
+    startedAt: now,
+    completedAt: finished ? at(3) : null,
+    assistantMessageId: finished ? MessageId.make("final-answer") : null,
+  });
+
+  const userMessage = (
+    id = "user-1",
+    overrides: Partial<OrchestrationThread["messages"][number]> = {},
+  ): OrchestrationThread["messages"][number] => ({
+    id: MessageId.make(id),
+    role: "user",
+    text: "Help",
+    turnId: null,
+    streaming: false,
+    composer: "typed",
+    createdAt: now,
+    updatedAt: now,
+    ...overrides,
+  });
+
+  const active = (overrides: Partial<OrchestrationThread> = {}) =>
+    thread(PARENT, {
+      session: session(PARENT),
+      latestTurn: latest(false),
+      messages: [userMessage()],
+      ...overrides,
+    });
+  const settled = (id: ThreadId, overrides: Partial<OrchestrationThread> = {}) =>
+    thread(id, { latestTurn: latest(true), ...overrides });
+
+  const ask = (
+    targetThreadId = PARENT,
+    action: "archive" | "unarchive" | "delete" = "archive",
+  ): Extract<OrchestrationCommand, { type: "thread.action.request" }> => ({
+    type: "thread.action.request",
+    commandId: CommandId.make("show-proposal"),
+    threadId: PARENT,
+    callerTurnId: CALLER_TURN,
+    targetThreadId,
+    action,
+    from: PRIMARY,
+    createdAt: at(1),
+  });
+
+  /** Simulate the completed turn boundary, leaving the recorded proposal in place. */
+  function finish(current: OrchestrationReadModel) {
+    return {
+      ...current,
+      threads: current.threads.map((entry) =>
+        entry.id === PARENT
+          ? {
+              ...entry,
+              latestTurn: latest(true),
+              session: session(PARENT, { status: "idle", activeTurnId: null }),
+              updatedAt: at(3),
+            }
+          : entry,
+      ),
+    };
+  }
+
+  function answer(
+    current: OrchestrationReadModel,
+    threadId = PARENT,
+    action: "archive" | "unarchive" | "delete" | "dismiss" = "archive",
+  ): Extract<OrchestrationCommand, { type: "thread.action.respond" }> {
+    const proposal = threadIn(current, PARENT).activities.find(
+      (item) => item.kind === "thread.action-requested",
+    );
+    if (!proposal) throw new Error("No thread action card was recorded");
+    return {
+      type: "thread.action.respond",
+      commandId: CommandId.make("confirm"),
+      threadId,
+      sourceThreadId: PARENT,
+      activityId: proposal.id,
+      action,
+    };
+  }
+
+  it("requires both a finished reply and explicit consent before self-archive", async () => {
+    const asked = await run(readModel([active()]), ask());
+    expect(asked.events.map((event) => event.type)).toEqual(["thread.activity-appended"]);
+    expect(threadIn(asked.model, PARENT).archivedAt).toBeNull();
+    const confirm = answer(asked.model);
+    expect(await refused(asked.model, confirm)).toBe(true);
+    const ready = finish(asked.model);
+    const done = await run(ready, confirm);
+    expect(threadIn(done.model, PARENT).archivedAt).not.toBeNull();
+    const restored = await run(done.model, {
+      type: "thread.unarchive",
+      commandId: CommandId.make("manual-restore"),
+      threadId: PARENT,
+    });
+    expect(await refused(restored.model, confirm)).toBe(true);
+  });
+
+  it("deletes this thread only after a completed reply and its own explicit confirmation", async () => {
+    const asked = await run(readModel([active()]), ask(PARENT, "delete"));
+    expect(asked.events.map((event) => event.type)).toEqual(["thread.activity-appended"]);
+    const confirm = answer(asked.model, PARENT, "delete");
+    expect(await refused(asked.model, confirm)).toBe(true);
+    const ready = finish(asked.model);
+    expect(await refused(ready, answer(ready))).toBe(true);
+    const dismissed = await run(ready, answer(ready, PARENT, "dismiss"));
+    expect(threadIn(dismissed.model, PARENT).deletedAt).toBeNull();
+    expect(await refused(dismissed.model, confirm)).toBe(true);
+    const result = await run(ready, confirm);
+    expect(result.events.map((event) => event.type)).toEqual([
+      "thread.activity-appended",
+      "thread.deleted",
+    ]);
+    expect(await refused(result.model, confirm)).toBe(true);
+  });
+
+  it.each([null, now])(
+    "deletes one peer (archived at %s), keeping its family and files",
+    async (archivedAt) => {
+      const target = settled(CHILD, { archivedAt, worktreePath: "/repo/feature" });
+      const member = (id: string, archivedAt: string | null) =>
+        settled(ThreadId.make(id), { parentThreadId: CHILD, attachedToParent: true, archivedAt });
+      const kept = member("kept", null);
+      const saved = member("saved", now);
+      const asked = await run(readModel([active(), target, saved, kept]), ask(CHILD, "delete"));
+      const ready = finish(asked.model);
+      const caller = threadIn(ready, PARENT);
+      expect(caller.activities[0]?.payload).toMatchObject({
+        action: "delete",
+        targetThreadId: CHILD,
+        ...(archivedAt ? { targetArchivedAt: archivedAt } : {}),
+        children: [{ threadId: kept.id }, { threadId: saved.id, archived: true }],
+      });
+      const confirm = answer(ready, CHILD, "delete");
+      expect(await refused(ready, { ...confirm, threadId: PARENT })).toBe(true);
+      expect(await refused(ready, answer(ready, CHILD, "unarchive"))).toBe(true);
+      for (const changed of [
+        [target, kept],
+        [target, kept, saved, member("new-child", null)],
+        [target, kept, { ...saved, archivedAt: null }],
+        [target, { ...kept, session: session(kept.id) }, saved],
+        [{ ...target, archivedAt: at(6) }, kept, saved],
+        [{ ...target, archivedAt: archivedAt ? null : now }, kept, saved],
+        [{ ...target, projectId: ProjectId.make("another") }, kept, saved],
+        [{ ...target, pinnedAt: at(4) }, kept, saved],
+        [{ ...target, latestTurn: latest(false) }, kept, saved],
+      ]) {
+        expect(await refused(readModel([caller, ...changed]), confirm)).toBe(true);
+      }
+      const result = await run(ready, confirm);
+      expect(result.events.filter((event) => event.type === "thread.deleted")).toMatchObject([
+        { payload: { threadId: CHILD } },
+      ]);
+      for (const child of [kept, saved]) {
+        expect(threadIn(result.model, child.id)).toMatchObject({
+          archivedAt: child.archivedAt,
+          attachedToParent: false,
+          deletedAt: null,
+        });
+      }
+      expect(threadIn(result.model, PARENT).deletedAt).toBeNull();
+      expect(await refused(result.model, confirm)).toBe(true);
+    },
+  );
+
+  it("expires an unanswered card when its source is manually archived and restored", async () => {
+    const asked = await run(readModel([active()]), ask());
+    const ready = finish(asked.model);
+    const archived = await run(ready, {
+      type: "thread.archive",
+      commandId: CommandId.make("manual-archive"),
+      threadId: PARENT,
+    });
+    const restored = await run(archived.model, {
+      type: "thread.unarchive",
+      commandId: CommandId.make("manual-restore"),
+      threadId: PARENT,
+    });
+    expect(await refused(restored.model, answer(ready))).toBe(true);
+    expect(await refused(restored.model, answer(ready, PARENT, "dismiss"))).toBe(true);
+  });
+
+  it("protects another thread's unanswered review until it is dismissed", async () => {
+    const asked = await run(readModel([active()]), ask());
+    const ready = finish(asked.model);
+    const caller = { ...active(), id: CHILD, session: session(CHILD) };
+    const peerRequest = { ...ask(PARENT), threadId: CHILD, commandId: CommandId.make("from-peer") };
+    const peerView = (model: OrchestrationReadModel) =>
+      readModel([threadIn(model, PARENT), caller]);
+    expect(await refused(peerView(ready), peerRequest)).toBe(true);
+    // Neither a failed turn nor one with no reply displayed a card to dismiss.
+    for (const latestTurn of [
+      { ...latest(true), state: "interrupted" as const },
+      { ...latest(true), state: "error" as const },
+      { ...latest(true), assistantMessageId: null },
+    ]) {
+      const askPeer = readModel([{ ...threadIn(ready, PARENT), latestTurn }, caller]);
+      const proposed = await run(askPeer, peerRequest);
+      expect(threadIn(proposed.model, CHILD).activities.at(-1)?.kind).toBe(
+        "thread.action-requested",
+      );
+    }
+    const dismissed = await run(ready, answer(ready, PARENT, "dismiss"));
+    expect(await refused(peerView(dismissed.model), peerRequest)).toBe(false);
+  });
+
+  it("protects a report still owed by a child, including a late report", async () => {
+    const child = settled(CHILD, { parentThreadId: PARENT, attachedToParent: true });
+    const owes = {
+      ...child,
+      childRequests: {
+        ...child.childRequests,
+        owedReports: [
+          { turnId: CALLER_TURN, deliveryEpoch: 0, attachmentEpoch: 0, createdAt: now },
+        ],
+      },
+    };
+    for (const target of [CHILD, PARENT]) {
+      expect(await refused(readModel([active(), owes]), ask(target))).toBe(true);
+      const ready = finish((await run(readModel([active(), child]), ask(target))).model);
+      const late = readModel([threadIn(ready, PARENT), owes]);
+      expect(await refused(late, answer(ready, target))).toBe(true);
+    }
+  });
+
+  it("dismisses without archiving and refuses any later confirmation", async () => {
+    const asked = await run(readModel([active(), settled(CHILD)]), ask(CHILD));
+    const ready = finish(asked.model);
+    const confirm = answer(ready, CHILD);
+    const cancelled = await run(ready, answer(ready, CHILD, "dismiss"));
+    expect(cancelled.events.map((event) => event.type)).toEqual(["thread.activity-appended"]);
+    expect(threadIn(cancelled.model, CHILD).archivedAt).toBeNull();
+    expect(await refused(cancelled.model, confirm)).toBe(true);
+  });
+
+  it("refuses the wrong action, target, scope, turn or identity", async () => {
+    const model = readModel([active(), settled(CHILD)]);
+    const outside = settled(CHILD, { projectId: ProjectId.make("different-project") });
+    expect(await refused(readModel([active(), outside]), ask(CHILD))).toBe(true);
+    expect(await refused(model, ask(PARENT, "unarchive"))).toBe(true);
+    expect(await refused(model, { ...ask(), callerTurnId: TurnId.make("other") })).toBe(true);
+    const asked = await run(model, ask(CHILD));
+    expect(await refused(asked.model, ask(PARENT))).toBe(true);
+    const ready = finish(asked.model);
+    const confirm = answer(ready, CHILD);
+    for (const change of [
+      { threadId: PARENT },
+      { action: "unarchive" as const },
+      { action: "delete" as const },
+      { activityId: EventId.make("not-the-request") },
+      { sourceThreadId: CHILD },
+    ]) {
+      expect(await refused(ready, { ...confirm, ...change })).toBe(true);
+    }
+    const source = threadIn(ready, PARENT);
+    for (const latestTurn of [
+      { ...latest(true), turnId: TurnId.make("newer-turn") },
+      { ...latest(true), state: "interrupted" as const },
+      { ...latest(true), state: "error" as const },
+      { ...latest(true), assistantMessageId: null },
+    ]) {
+      expect(await refused(readModel([{ ...source, latestTurn }, settled(CHILD)]), confirm)).toBe(
+        true,
+      );
+    }
+  });
+
+  it.each(["interrupted", "error", null] as const)(
+    "allows idle peers and attached children with last turn %s, but never their live work",
+    async (state) => {
+      const peer = settled(CHILD, { latestTurn: state ? { ...latest(true), state } : null });
+      for (const action of ["archive", "delete"] as const) {
+        for (const target of [PARENT, CHILD]) {
+          const member =
+            target === CHILD ? peer : { ...peer, parentThreadId: PARENT, attachedToParent: true };
+          const proposed = await run(readModel([active(), member]), ask(target, action));
+          const ready = finish(proposed.model);
+          const confirm = answer(ready, target, action);
+          const waiting = readModel([
+            threadIn(ready, PARENT),
+            { ...member, session: session(CHILD) },
+          ]);
+          expect(await refused(waiting, confirm)).toBe(true);
+          const result = await run(ready, confirm);
+          const child = threadIn(result.model, CHILD);
+          if (action === "archive") expect(child.archivedAt).not.toBeNull();
+          else if (target === CHILD) expect(child.deletedAt).not.toBeNull();
+          else expect(child).toMatchObject({ deletedAt: null, attachedToParent: false });
+        }
+      }
+    },
+  );
+
+  it("previews and rechecks independently archived children before separating them", async () => {
+    const saved = settled(CHILD, {
+      parentThreadId: PARENT,
+      attachedToParent: true,
+      archivedAt: now,
+    });
+    const open = settled(ThreadId.make("open"), { parentThreadId: PARENT, attachedToParent: true });
+    const proposed = await run(readModel([active(), open, saved]), ask());
+    const ready = finish(proposed.model);
+    const source = threadIn(ready, PARENT);
+    expect(source.activities[0]?.payload).toMatchObject({
+      children: [
+        { threadId: CHILD, title: saved.title, archived: true },
+        { threadId: open.id, title: open.title },
+      ],
+    });
+    const confirm = answer(ready);
+    expect(await refused(readModel([source, open]), confirm)).toBe(true);
+    expect(await refused(readModel([source, open, { ...saved, archivedAt: at(9) }]), confirm)).toBe(
+      true,
+    );
+    expect(
+      await refused(readModel([source, open, { ...saved, session: session(CHILD) }]), confirm),
+    ).toBe(true);
+    const result = await run(ready, confirm);
+    expect(threadIn(result.model, CHILD)).toMatchObject({
+      archivedAt: now,
+      attachedToParent: false,
+    });
+    expect(threadIn(result.model, open.id).archivedWithParentAt).toBe(
+      threadIn(result.model, PARENT).archivedAt,
+    );
+  });
+
+  it("rejects separated live children and changed family membership without detaching anyone", async () => {
+    const live = settled(CHILD, {
+      parentThreadId: PARENT,
+      attachedToParent: true,
+      session: session(CHILD),
+    });
+    expect(await refused(readModel([active(), live]), ask())).toBe(true);
+    const child = { ...live, session: null };
+    const asked = await run(readModel([active(), child]), ask());
+    const ready = finish(asked.model);
+    const parent = threadIn(ready, PARENT);
+    expect(parent.activities[0]?.payload).toMatchObject({
+      children: [{ threadId: CHILD, title: child.title }],
+    });
+    const confirm = answer(ready);
+    for (const replacement of [
+      live,
+      { ...child, pinnedAt: now },
+      { ...child, title: "Renamed" },
+      { ...child, attachedToParent: false },
+      { ...child, archivedAt: at(2) },
+    ]) {
+      expect(await refused(readModel([parent, replacement]), confirm)).toBe(true);
+    }
+    const accepted = await run(ready, confirm);
+    expect(threadIn(accepted.model, CHILD).archivedWithParentAt).toBe(
+      threadIn(accepted.model, PARENT).archivedAt,
+    );
+  });
+
+  it.each(["archive", "unarchive"] as const)(
+    "keeps the same %s review valid when restart reorders the same children",
+    async (action) => {
+      const parentId = ThreadId.make("peer");
+      const archivedAt = action === "archive" ? null : now;
+      const peer = settled(parentId, { archivedAt });
+      const child = (id: string) =>
+        settled(ThreadId.make(id), {
+          parentThreadId: parentId,
+          attachedToParent: true,
+          archivedAt,
+          archivedWithParentAt: archivedAt,
+        });
+      const first = child("z-child");
+      const second = child("a-child");
+      const ready = finish(
+        (await run(readModel([active(), peer, first, second]), ask(parentId, action))).model,
+      );
+      const caller = threadIn(ready, PARENT);
+      const confirm = answer(ready, parentId, action);
+      expect(caller.activities[0]?.payload).toMatchObject({
+        children: expect.arrayContaining([
+          expect.objectContaining({ threadId: first.id }),
+          expect.objectContaining({ threadId: second.id }),
+        ]),
+      });
+      expect(await refused(readModel([caller, peer, second, first]), confirm)).toBe(false);
+      expect(await refused(readModel([caller, peer, second]), confirm)).toBe(true);
+    },
+  );
+
+  it("checks pending approvals, plans, paused goals and late work before asking and accepting", async () => {
+    const asked = await run(readModel([active(), settled(CHILD)]), ask(CHILD));
+    const ready = finish(asked.model);
+    const source = threadIn(ready, PARENT);
+    const confirm = answer(ready, CHILD);
+    const patches: Partial<OrchestrationThread>[] = [
+      { pinnedAt: now },
+      { deletedAt: now },
+      { archivedAt: now },
+      { latestTurn: latest(false) },
+      { session: session(CHILD) },
+      {
+        session: session(CHILD, {
+          status: "ready",
+          activeTurnId: null,
+          pendingBackgroundTaskCount: 1,
+        }),
+      },
+      {
+        session: session(CHILD, {
+          status: "ready",
+          activeTurnId: null,
+          lastErrorAt: now,
+          lastErrorUsageLimit: { window: "weekly", resetsAt: at(60), pendingSwitch: "only" },
+        }),
+      },
+      {
+        goal: {
+          threadId: CHILD,
+          status: "paused",
+          objective: "Open",
+          tokenBudget: null,
+          tokensUsed: 0,
+          timeUsedSeconds: 0,
+          createdAt: now,
+          updatedAt: now,
+        },
+      },
+      { voiceActive: true },
+      {
+        proposedPlans: [
+          {
+            id: "plan",
+            turnId: CALLER_TURN,
+            planMarkdown: "Still needs a decision",
+            implementedAt: null,
+            implementationThreadId: null,
+            dismissedAt: null,
+            createdAt: now,
+            updatedAt: now,
+          },
+        ],
+      },
+      {
+        queuedFollowUps: [
+          {
+            messageId: MessageId.make("late-question"),
+            text: "One more check",
+            attachments: [],
+            runtimeMode: "approval-required",
+            interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+            createdAt: now,
+          },
+        ],
+      },
+      ...["user-input.requested", "approval.requested"].map((kind) => ({
+        activities: [
+          {
+            id: EventId.make("wait"),
+            turnId: CALLER_TURN,
+            kind,
+            tone: "approval" as const,
+            summary: "Needs you",
+            createdAt: at(2),
+            payload: { requestId: "open" },
+          },
+        ],
+      })),
+    ];
+    for (const patch of patches) {
+      const target = settled(CHILD, patch);
+      expect(await refused(readModel([active(), target]), ask(CHILD)), JSON.stringify(patch)).toBe(
+        true,
+      );
+      expect(await refused(readModel([source, target]), confirm), JSON.stringify(patch)).toBe(true);
+    }
+    for (const change of [
+      { title: "New name" },
+      { latestTurn: { ...latest(true), turnId: TurnId.make("new-peer-turn") } },
+      { latestTurn: { ...latest(true), state: "interrupted" as const } },
+    ]) {
+      expect(await refused(readModel([source, settled(CHILD, change)]), confirm)).toBe(true);
+    }
+  });
+
+  it("rejects a restore after a separate restore and re-archive", async () => {
+    const archived = settled(CHILD, { archivedAt: now });
+    const asked = await run(readModel([active(), archived]), ask(CHILD, "unarchive"));
+    const ready = finish(asked.model);
+    expect(
+      await refused(
+        readModel([threadIn(ready, PARENT), { ...archived, archivedAt: at(7) }]),
+        answer(ready, CHILD, "unarchive"),
+      ),
+    ).toBe(true);
+  });
+
+  it("archives another session without closing the requester", async () => {
+    const asked = await run(readModel([active(), settled(CHILD)]), ask(CHILD));
+    const ready = finish(asked.model);
+    const result = await run(ready, answer(ready, CHILD));
+    expect(threadIn(result.model, CHILD).archivedAt).not.toBeNull();
+    expect(threadIn(result.model, PARENT).archivedAt).toBeNull();
+  });
+
+  it("restores only the named archive and children archived with it", async () => {
+    const sibling = ThreadId.make("separate");
+    const taken = ThreadId.make("with-parent");
+    const asked = await run(
+      readModel([
+        active(),
+        settled(CHILD, { archivedAt: at(1) }),
+        settled(taken, {
+          parentThreadId: CHILD,
+          archivedAt: at(1),
+          archivedWithParentAt: at(1),
+          attachedToParent: true,
+        }),
+        settled(sibling, {
+          parentThreadId: CHILD,
+          archivedAt: now,
+          archivedWithParentAt: null,
+          attachedToParent: true,
+        }),
+      ]),
+      ask(CHILD, "unarchive"),
+    );
+    expect(threadIn(asked.model, CHILD).archivedAt).toEqual(at(1));
+    const ready = finish(asked.model);
+    const restored = await run(ready, answer(ready, CHILD, "unarchive"));
+    expect(threadIn(restored.model, CHILD).archivedAt).toBeNull();
+    expect(threadIn(restored.model, taken).archivedAt).toBeNull();
+    expect(threadIn(restored.model, sibling).archivedAt).toEqual(now);
+  });
+
+  it("checks who started the turn before proposing an action after an automatic switch", async () => {
+    const switched = userMessage("switch", {
+      composer: undefined,
+      trigger: "accountSwitch",
+      agentModels: {
+        primary: {
+          modelSelection: model,
+          nameIndex: 1,
+          automaticSwitchFrom: ProviderInstanceId.make("other-account"),
+        },
+      },
+    });
+    const person = userMessage();
+    const scheduled = userMessage("scheduled-run:task-1:slot", { composer: undefined });
+    const direct = active({ messages: [person, switched] });
+    const automated = active({ messages: [person, scheduled, switched] });
+    for (const action of ["archive", "delete"] as const) {
+      const request = ask(CHILD, action);
+      const asked = await run(readModel([direct, settled(CHILD)]), request);
+      expect(asked.events.map((event) => event.type)).toEqual(["thread.activity-appended"]);
+      expect(await refused(readModel([automated, settled(CHILD)]), request)).toBe(true);
+    }
+  });
+
+  it("refuses scheduled turns running in an existing ordinary thread", async () => {
+    const scheduledTurn = active({
+      messages: [
+        userMessage("user-1"),
+        {
+          id: MessageId.make("scheduled-run:task-1:slot"),
+          role: "user",
+          text: "Nightly check",
+          turnId: null,
+          streaming: false,
+          createdAt: at(1),
+          updatedAt: at(1),
+        },
+      ],
+    });
+    expect(await refused(readModel([scheduledTurn, settled(CHILD)]), ask(CHILD, "archive"))).toBe(
+      true,
+    );
+    expect(await refused(readModel([scheduledTurn, settled(CHILD)]), ask(CHILD, "delete"))).toBe(
+      true,
+    );
+  });
+
+  it("refuses archiving or deleting a completed child whose report is still queued in its parent", async () => {
+    const delivered = await run(await familyWithRunningChild(), settleAnswered());
+    const callerId = ThreadId.make("independent-caller");
+    const independent = {
+      ...active(),
+      id: callerId,
+      session: session(callerId),
+    };
+    const model = readModel([
+      ...delivered.model.threads.map((entry) =>
+        entry.id === CHILD ? { ...entry, session: null } : entry,
+      ),
+      independent,
+    ]);
+    for (const action of ["archive", "delete"] as const) {
+      expect(
+        await refused(model, {
+          ...ask(CHILD, action),
+          threadId: callerId,
+          commandId: CommandId.make(`ask-${action}-queued-report`),
+        }),
+      ).toBe(true);
+    }
+  });
+
+  it("marks duplicate archived titles as ambiguous and includes archivedAt for both restore and delete", async () => {
+    const first = ThreadId.make("archive-a");
+    const second = ThreadId.make("archive-b");
+    const unique = ThreadId.make("archive-unique");
+    const archivedA = settled(first, { title: "Release prep", archivedAt: at(1) });
+    const archivedB = settled(second, { title: "release prep", archivedAt: at(1) });
+    const archivedUnique = settled(unique, { title: "Unique notes", archivedAt: at(1) });
+
+    for (const action of ["unarchive", "delete"] as const) {
+      const duplicate = await run(readModel([active(), archivedA, archivedB]), ask(first, action));
+      expect(threadIn(duplicate.model, PARENT).activities[0]?.payload).toMatchObject({
+        action,
+        targetThreadId: first,
+        targetArchivedAt: at(1),
+        targetAmbiguous: true,
+      });
+
+      const solo = await run(readModel([active(), archivedUnique]), ask(unique, action));
+      const payload = threadIn(solo.model, PARENT).activities[0]?.payload as Record<
+        string,
+        unknown
+      >;
+      expect(payload).toMatchObject({
+        action,
+        targetThreadId: unique,
+        targetArchivedAt: at(1),
+      });
+      expect(payload.targetAmbiguous).toBeUndefined();
+    }
+  });
+});
+
 describe("decider child threads", () => {
   it("waits for the user in ask mode, and starts only after a yes", async () => {
     const asked = await run(

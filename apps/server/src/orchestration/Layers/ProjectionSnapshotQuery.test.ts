@@ -719,6 +719,14 @@ projectionSnapshotLayer("ProjectionSnapshotQuery", (it) => {
         [ThreadId.make("thread-archived")],
       );
       assert.equal(archivedShellSnapshot.threads[0]?.archivedAt, "2026-04-06T00:00:06.000Z");
+      const selection = {
+        threadIds: [ThreadId.make("thread-archived")],
+        projectIds: [ProjectId.make("project-archive-test")],
+      };
+      assert.deepEqual(yield* snapshotQuery.listThreadShells(selection), []);
+      const single = yield* snapshotQuery.listThreadShells({ ...selection, includeArchived: true });
+      assert.equal(single.length, 1);
+      assert.equal(single[0]?.archivedAt, "2026-04-06T00:00:06.000Z");
     }),
   );
 
@@ -1504,6 +1512,41 @@ projectionSnapshotLayer("ProjectionSnapshotQuery", (it) => {
     }),
   );
 
+  it.effect("uses separate indexes for prompts and delegated questions in thread detail", () =>
+    Effect.gen(function* () {
+      const query = yield* ProjectionSnapshotQuery;
+      const sql = yield* SqlClient.SqlClient;
+      const id = ThreadId.make("activity-indexes");
+      const at = "2026-10-21T00:00:00.000Z";
+      yield* sql`
+        INSERT INTO projection_threads (
+          thread_id, project_id, title, model_selection_json, created_at, updated_at
+        ) VALUES (
+          ${id}, 'p', 'Activity indexes', '{"instanceId":"codex","model":"gpt-5-codex"}', ${at}, ${at}
+        )
+      `;
+
+      // Explain the actual query. Even one extra kind can rule out a partial index.
+      const reads: Statement.Statement<unknown>[] = [];
+      yield* query.getThreadDetailById(id).pipe(
+        Effect.provideService(Statement.CurrentTransformer, (statement) => {
+          reads.push(statement);
+          return Effect.succeed(statement);
+        }),
+      );
+      const activities = reads.find((read) =>
+        read.compile()[0].includes("projection_thread_activities"),
+      );
+      assert.isDefined(activities);
+      const plan = yield* sql<{ detail: string }>`EXPLAIN QUERY PLAN ${activities}`;
+      const details = plan.map((row) => row.detail).join("\n");
+      assert.include(details, "idx_projection_thread_activities_prompt_kinds");
+      assert.include(details, "idx_projection_thread_activities_requester_questions");
+      assert.include(details, "idx_projection_thread_activities_turn (thread_id=? AND turn_id=?)");
+      yield* sql`DELETE FROM projection_threads WHERE thread_id = ${id}`;
+    }),
+  );
+
   it.effect("caps timeline rows, and the full snapshot drops superseded context readings", () =>
     Effect.gen(function* () {
       const snapshotQuery = yield* ProjectionSnapshotQuery;
@@ -1669,6 +1712,9 @@ projectionSnapshotLayer("ProjectionSnapshotQuery", (it) => {
       }
       assert.equal(snapshot.threads[0]?.activities.length, MAX_THREAD_ACTIVITIES);
       assert.equal(snapshot.threads[0]?.subagents?.[0]?.id, "agent-durable");
+      const restarted = yield* snapshotQuery.getCommandReadModel();
+      assert.equal(restarted.threads[0]?.subagents?.[0]?.id, "agent-durable");
+      assert.equal(restarted.threads[0]?.activities.length, 0);
 
       // Old open questions and approvals must survive a busy turn. Closed
       // prompt history still leaves the recent activity window as usual.
@@ -1758,6 +1804,33 @@ projectionSnapshotLayer("ProjectionSnapshotQuery", (it) => {
           ["plan-latest", "open-question", "requester"],
         );
         assert.equal(activities.filter((activity) => activity.id === "open-approval").length, 1);
+      }
+      yield* sql`
+        UPDATE projection_threads
+        SET latest_turn_id = 'turn-review'
+        WHERE thread_id = 'thread-activity-cap'
+      `;
+      yield* sql`
+        INSERT INTO projection_thread_activities (
+          activity_id, thread_id, turn_id, tone, kind, summary, payload_json, sequence, created_at
+        ) VALUES
+          ('old-review', 'thread-activity-cap', 'turn-older', 'info', 'thread.action-requested',
+           'Requested archive', '{}', 0, '2026-01-01T00:00:00.000Z'),
+          ('review', 'thread-activity-cap', 'turn-review', 'info', 'thread.action-requested',
+           'Requested archive', '{}', 0, '2026-01-01T00:00:00.000Z'),
+          ('receipt', 'thread-activity-cap', 'turn-review', 'info', 'thread.action-answered',
+           'Declined request', '{"activityId":"review"}', 1, '2026-01-01T00:00:01.000Z')
+      `;
+      const withReview = yield* snapshotQuery.getSnapshot();
+      const reviewDetail = yield* snapshotQuery.getThreadDetailById(
+        ThreadId.make("thread-activity-cap"),
+      );
+      assert.equal(reviewDetail._tag, "Some");
+      if (reviewDetail._tag === "Some") {
+        const ids = reviewDetail.value.activities.map((item) => item.id);
+        assert.includeMembers(ids, ["review", "receipt"]);
+        assert.notInclude(ids, asEventId("old-review"));
+        assert.deepEqual(withReview.threads[0]?.activities, reviewDetail.value.activities);
       }
 
       yield* sql`DELETE FROM projection_thread_activities`;

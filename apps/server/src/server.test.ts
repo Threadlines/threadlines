@@ -5556,6 +5556,215 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
     }).pipe(Effect.provide(NodeHttpServer.layerTest)),
   );
 
+  it.effect("rechecks a thread action before closing only the approved session", () =>
+    Effect.gen(function* () {
+      const target = ThreadId.make("review-target");
+      const child = ThreadId.make("saved-child");
+      const turnId = TurnId.make("review-turn");
+      const activityId = EventId.make("proposal");
+      const now = "2026-01-01T00:00:00.000Z";
+      const effects: string[] = [];
+      let action: "archive" | "unarchive" | "delete" = "archive";
+      let archivedAt: string | null = null;
+      let childArchivedAt: string | null = now;
+      let held = false;
+      let busy = true;
+      let waiting = false;
+
+      yield* buildAppUnderTest({
+        layers: {
+          orchestrationEngine: {
+            dispatch: (command) =>
+              Effect.sync(() => {
+                if (command.type === "thread.action.respond") {
+                  assert.equal(held, command.action === "archive" || command.action === "delete");
+                  if (command.commandId === "replayed") return { sequence: 1, replayed: true };
+                }
+                effects.push(command.type);
+                return { sequence: effects.length };
+              }),
+          },
+          projectionSnapshotQuery: {
+            listThreadShells: ({ threadIds, includeArchived }) =>
+              Effect.succeed(
+                [
+                  makeDefaultOrchestrationThreadShell({
+                    id: target,
+                    archivedAt,
+                    hasPendingUserInput: waiting,
+                  }),
+                  makeDefaultOrchestrationThreadShell({ id: child, archivedAt: childArchivedAt }),
+                ].filter(
+                  (shell) =>
+                    threadIds?.includes(shell.id) && (shell.archivedAt === null || includeArchived),
+                ),
+              ),
+            getThreadShellById: (id) =>
+              Effect.succeed(
+                id === target && archivedAt !== null
+                  ? Option.none()
+                  : Option.some(
+                      makeDefaultOrchestrationThreadShell({
+                        id,
+                        archivedAt: id === target ? archivedAt : null,
+                        latestTurn: {
+                          turnId,
+                          state: "completed",
+                          requestedAt: now,
+                          startedAt: now,
+                          completedAt: now,
+                          assistantMessageId: MessageId.make("answer"),
+                        },
+                        hasPendingUserInput: waiting && id === target,
+                        session: {
+                          threadId: id,
+                          status: "ready",
+                          providerName: "codex",
+                          runtimeMode: "full-access",
+                          activeTurnId: null,
+                          lastError: null,
+                          updatedAt: now,
+                        },
+                      }),
+                    ),
+              ),
+            getTurnActivities: () =>
+              Effect.succeed([
+                {
+                  id: activityId,
+                  turnId,
+                  createdAt: now,
+                  tone: "info",
+                  kind: "thread.action-requested",
+                  summary: "Review the target",
+                  payload: {
+                    targetThreadId: target,
+                    targetTitle: "Test",
+                    projectTitle: "Example",
+                    action,
+                    ...(action === "delete" ? { targetArchivedAt: now } : {}),
+                    guard: "recorded",
+                    children:
+                      action === "archive"
+                        ? [{ threadId: child, title: "Saved", archived: true }]
+                        : [],
+                  },
+                },
+              ]),
+          },
+          terminalManager: {
+            reserveForThreadAction: (ids, deletion) =>
+              Effect.acquireRelease(
+                Effect.sync(() => {
+                  assert.equal(held, false);
+                  assert.deepEqual(ids, new Set([target]));
+                  assert.equal(deletion?.threadId, action === "delete" ? target : undefined);
+                  held = !busy;
+                  return held;
+                }),
+                () =>
+                  Effect.sync(() => {
+                    held = false;
+                  }),
+              ),
+            close: ({ threadId }) =>
+              Effect.sync(() => {
+                assert.equal(held, true);
+                effects.push("closed " + threadId);
+              }),
+          },
+        },
+      });
+      const wsUrl = yield* getWsServerUrl("/ws");
+      const decision = (choice: "archive" | "unarchive" | "delete" | "dismiss", id: string) => ({
+        type: "thread.action.respond" as const,
+        threadId: target,
+        sourceThreadId: defaultThreadId,
+        commandId: CommandId.make(id),
+        activityId,
+        action: choice,
+      });
+      const send = (
+        choice: "archive" | "unarchive" | "delete" | "dismiss",
+        id: string,
+        url = wsUrl,
+      ) =>
+        Effect.scoped(
+          withWsRpcClient(url, (client) =>
+            client[ORCHESTRATION_WS_METHODS.dispatchCommand](decision(choice, id)),
+          ),
+        );
+
+      const cookie = yield* getAuthenticatedSessionCookieHeader();
+      const raw = yield* HttpClient.post("/api/orchestration/dispatch", {
+        headers: { cookie, "content-type": "application/json" },
+        body: HttpBody.text(JSON.stringify(decision("delete", "raw")), "application/json"),
+      });
+      assert.equal(raw.status, 403);
+      const pairing = yield* HttpClient.post("/api/auth/pairing-token", { headers: { cookie } });
+      const { credential } = (yield* pairing.json) as { credential: string };
+      const localBrowser = yield* getWsServerUrl("/ws", { credential });
+      for (const choice of ["archive", "unarchive", "delete"] as const) {
+        const rejected = yield* Effect.flip(send(choice, "local-" + choice, localBrowser));
+        assert.match(rejected.message, /desktop app/);
+      }
+      assert.deepEqual(effects, []);
+      yield* send("dismiss", "decline", localBrowser);
+      assert.deepEqual(effects, ["thread.action.respond"]);
+      effects.length = 0;
+
+      // The terminal started working, then a question appeared while the card was open.
+      const terminalError = yield* Effect.flip(send("archive", "terminal"));
+      assert.match(terminalError.message, /terminals/);
+      busy = false;
+      waiting = true;
+      const waitError = yield* Effect.flip(send("archive", "question"));
+      assert.match(waitError.message, /pending/);
+      waiting = false;
+      const mismatch = yield* Effect.flip(send("unarchive", "wrong-action"));
+      assert.match(mismatch.message, /no longer current/);
+      childArchivedAt = null;
+      const changedChild = yield* Effect.flip(send("archive", "child-restored"));
+      assert.match(changedChild.message, /no longer current/);
+      childArchivedAt = now;
+      const replayed = yield* Effect.flip(send("archive", "replayed"));
+      assert.match(replayed.message, /no longer current/);
+      assert.equal(held, false);
+      assert.deepEqual(effects, []);
+      yield* send("archive", "ok");
+      assert.equal(held, false);
+      assert.deepEqual(effects, [
+        "thread.action.respond",
+        "thread.session.stop",
+        "closed " + target,
+      ]);
+      // Neither restoring nor dismissing has any runtime cleanup.
+      action = "unarchive";
+      effects.length = 0;
+      yield* send("unarchive", "bring-back");
+      yield* send("dismiss", "leave-alone");
+      assert.deepEqual(effects, ["thread.action.respond", "thread.action.respond"]);
+      // An archived target still needs its original timestamp, an idle terminal
+      // and no pending question. Deletion cleanup belongs to the event reactor.
+      action = "delete";
+      effects.length = 0;
+      const restored = yield* Effect.flip(send("delete", "already-restored"));
+      assert.match(restored.message, /no longer current/);
+      archivedAt = now;
+      busy = true;
+      const working = yield* Effect.flip(send("delete", "busy-archive"));
+      assert.match(working.message, /terminals/);
+      busy = false;
+      waiting = true;
+      const pending = yield* Effect.flip(send("delete", "waiting-archive"));
+      assert.match(pending.message, /pending/);
+      waiting = false;
+      assert.deepEqual(effects, []);
+      yield* send("delete", "confirmed");
+      assert.deepEqual(effects, ["thread.action.respond"]);
+    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  );
+
   it.effect("stops the provider session and closes thread terminals after archive", () =>
     Effect.gen(function* () {
       const threadId = ThreadId.make("thread-archive");

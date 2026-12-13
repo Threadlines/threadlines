@@ -96,6 +96,7 @@ import { cancelCheckBack } from "./chat/cancelCheckBack";
 import { getPickerModelName } from "./chat/providerIconUtils";
 import { workflowRunsAsShown } from "./chat/workflowRunView";
 import { awaitingInvite } from "@threadlines/shared/roomAgentRequests";
+import { pendingThreadActionRequest } from "@threadlines/shared/threadActionRequest";
 import { hasAgentRecords } from "@threadlines/shared/threadParticipants";
 import {
   buildOwnAgentLabels,
@@ -352,6 +353,7 @@ import { useCommandHandlers } from "../commands/commandHandlers";
 import { openActiveFileViewer } from "../fileViewerStore";
 import { ChatComposer, type ChatComposerHandle } from "./chat/ChatComposer";
 import { McpAppSidePanel } from "./chat/McpAppCard";
+import { ThreadActionRequestCard } from "./chat/ThreadActionRequestCard";
 import { NO_COMPOSER_PULL_REQUESTS, type ComposerPullRequest } from "./chat/ComposerPullRequestRow";
 import { type ComposerGoalSetInput, threadGoalControls } from "./chat/ComposerGoalBar";
 import { getComposerProviderState } from "./chat/composerProviderState";
@@ -10173,6 +10175,24 @@ export default function ChatView(props: ChatViewProps) {
   );
 
   const composerThread = useKept(activeThread, sameComposerThread);
+  // A tool can request an action during a turn. Only its completed reply may
+  // show the control, and an answer or follow-up always takes precedence.
+  const actionRequest = useMemo(
+    () => pendingThreadActionRequest(threadActivities, activeLatestTurn),
+    [threadActivities, activeLatestTurn],
+  );
+  const showThreadActionReview =
+    isServerThread &&
+    threadDetailLoaded &&
+    !activeTurnInProgress &&
+    !waitingOnBackgroundTasks &&
+    !activeEnvironmentUnavailable &&
+    !showPlanFollowUpPrompt &&
+    !activePendingApproval &&
+    pendingUserInputs.length === 0 &&
+    queuedSteeringMessages.length === 0 &&
+    queuedFollowUps.length === 0 &&
+    optimisticUserMessages.length === 0;
   const composerDraftWarmUp = useMemo(
     () =>
       !serverThread && isLocalDraftThread && activeProject !== undefined
@@ -10476,7 +10496,19 @@ export default function ChatView(props: ChatViewProps) {
                     activeThreadActivities={activeThread ? threadActivities : undefined}
                     notices={dockedComposerNotices}
                     pullRequests={composerPullRequests}
-                    stackedAbove={composerFollowUpQueue}
+                    stackedAbove={
+                      actionRequest && showThreadActionReview ? (
+                        <ThreadActionRequestCard
+                          key={`${routeThreadKey}:${actionRequest.activityId}:${actionRequest.guard}`}
+                          source={routeThreadRef}
+                          computerLabel={activeThreadComputerLabel}
+                          projectId={activeThread.projectId}
+                          request={actionRequest}
+                        />
+                      ) : (
+                        composerFollowUpQueue
+                      )
+                    }
                     resolvedTheme={resolvedTheme}
                     settings={settings}
                     roomsEnabled={roomsEnabled}

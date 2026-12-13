@@ -56,7 +56,7 @@ it.layer(NodeServices.layer)("ProjectionThreadSessionRepository on disk", (it) =
 
       // Damaged usage data must not hide a valid reset, even on the same row.
       yield* Effect.gen(function* () {
-        yield* runMigrations({ toMigrationInclusive: 134 });
+        yield* runMigrations({ toMigrationInclusive: 135 });
         const sql = yield* SqlClient.SqlClient;
         yield* sql`
           INSERT INTO projection_thread_sessions

@@ -544,6 +544,16 @@ describe("other steps", () => {
       routine: true,
       label: "Looked it up in the Threadlines guide",
     });
+    for (const action of ["archive", "unarchive", "delete"]) {
+      expect(room(`threadlines_room.thread_request_action: action=${action}`)).toMatchObject({
+        routine: false,
+        label: "Requested a thread action",
+      });
+    }
+    expect(room("threadlines_room · thread_archived")).toMatchObject({
+      routine: true,
+      label: "Checked archived threads",
+    });
     expect(room("threadlines_room.settings_change: place=appearance.theme")).toMatchObject({
       routine: false,
       label: "Asked to change settings",

@@ -124,6 +124,10 @@ Whether the thread's agent may bring in another model on its own is {place:threa
       "thread_peer_send",
       "thread_peer_inbox",
       "quiet message",
+      "thread_request_action",
+      "thread_archived",
+      "unarchive",
+      "delete thread",
       "spawn",
       "parallel",
       "delegate",
@@ -131,6 +135,8 @@ Whether the thread's agent may bring in another model on its own is {place:threa
     body: `An agent can start threads of its own to work in parallel, and message, read, stop or wrap them up. Each started thread shows under its parent in the sidebar; its final reply comes back to the parent as a message, which wakes the parent's agent. The parent and the threads it started also show as a row of tabs under the chat header, on the parent and on each of its threads: a click opens that thread, with its own message box and draft. When two or more of the threads start their titles with the same topic ("Pull Station: ..."), their tabs and their rows under the parent in the sidebar leave it out, and hovering one shows the full title. The row lists the threads the sidebar shows under the parent; one the user made its own, or whose parent is wrapped, has no row.
 
 Once a thread it started has finished, the agent can wrap it up itself (thread_wrap), so you don't have to. It moves to Wrapped as with your own Wrap up, and its answer counts as seen. You can reopen it, and it comes back by itself when it gets new work. A thread still working or waiting for you isn't wrapped up.
+
+When you ask, the main agent can request Archive or Delete for this chat or another local chat in this project, or Restore or Delete for an archived chat (thread_request_action). It can look up archived titles and IDs with thread_archived. These tools require an interactive session with its own tool connection and thread tools enabled. After the reply, review the named chat and any affected children. Nothing changes until you confirm. Delete leaves child chats and files intact. New work can invalidate the request. Open {place:archived.threads} for manual restores.
 
 A thread that takes another turn on its own after its answer went back (a check-back woke it, or a reviewer it asked replied) wakes its parent with that reply too, and then wraps up by itself. A thread the agent stops with thread_stop wraps up by itself too, and its check-backs end, as with your Stop.
 
