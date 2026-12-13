@@ -8,7 +8,11 @@ import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import { ChildProcessSpawner } from "effect/process";
 
-import { AzureDevOpsCli, type AzureDevOpsCliShape } from "../sourceControl/AzureDevOpsCli.ts";
+import {
+  AzureDevOpsCli,
+  AzureDevOpsCliError,
+  type AzureDevOpsCliShape,
+} from "../sourceControl/AzureDevOpsCli.ts";
 import type * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as AzureDevOpsIssueProvider from "./AzureDevOpsIssueProvider.ts";
 
@@ -535,6 +539,51 @@ describe("AzureDevOpsIssueProvider", () => {
       expect(second.repositories.map((r) => r.repository)).toEqual([
         "myorg/Platform/account-b-repo",
       ]);
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("caches missing az binary across discoverAccounts until az appears on PATH", () =>
+    Effect.gen(function* () {
+      let installed = false;
+      mockExecute.mockImplementation(() =>
+        installed
+          ? Effect.succeed(
+              processOutput(
+                JSON.stringify({
+                  id: "profile-1",
+                  displayName: "Will",
+                }),
+              ),
+            )
+          : Effect.fail(
+              new AzureDevOpsCliError({
+                operation: "execute",
+                detail: "spawn az ENOENT",
+              }),
+            ),
+      );
+
+      const provider = yield* AzureDevOpsIssueProvider.make({
+        commandAvailable: () => installed,
+      });
+
+      expect(yield* provider.discoverAccounts({ cwd: "/tmp", workspaceHosts: [] })).toEqual([]);
+      expect(mockExecute).toHaveBeenCalledTimes(1);
+
+      // Repeated discovery while az is still absent must not re-spawn az.
+      expect(yield* provider.discoverAccounts({ cwd: "/tmp", workspaceHosts: [] })).toEqual([]);
+      const withHost = yield* provider.discoverAccounts({
+        cwd: "/tmp",
+        workspaceHosts: ["dev.azure.com"],
+      });
+      expect(withHost).toHaveLength(1);
+      expect(withHost[0]?.status).toBe("missing-tool");
+      expect(mockExecute).toHaveBeenCalledTimes(1);
+
+      // Once az appears on PATH, discovery probes again immediately.
+      installed = true;
+      yield* provider.discoverAccounts({ cwd: "/tmp", workspaceHosts: ["dev.azure.com"] });
+      expect(mockExecute.mock.calls.length).toBeGreaterThanOrEqual(2);
     }).pipe(Effect.provide(layer)),
   );
 });

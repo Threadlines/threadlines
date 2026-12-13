@@ -138,7 +138,7 @@ function makeServiceLayer(input: {
       Layer.mergeAll(
         Layer.succeed(ServerConfig, { cwd: "/tmp" } as never),
         Layer.mock(ProjectionSnapshotQuery)({
-          getShellSnapshot: () => Effect.succeed(snapshot),
+          listProjectShells: () => Effect.succeed(snapshot.projects),
         }),
         Layer.mock(BitbucketApi)({
           probeAuth: Effect.succeed({

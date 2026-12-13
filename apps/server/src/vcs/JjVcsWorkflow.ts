@@ -3016,6 +3016,7 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
     const results: VcsWorktreeStatus[] = [];
     for (const ws of workspaces) {
       if (!ws.path) continue;
+      if (input.includePaths && !input.includePaths.has(ws.path)) continue;
       if (input.excludeRealPaths?.has(ws.path)) continue;
       // Match Git semantics: custom directories rely on explicit Threadlines
       // provenance records (`threadlines-workspaces.json`) matched by exact

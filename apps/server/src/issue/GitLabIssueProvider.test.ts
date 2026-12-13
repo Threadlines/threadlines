@@ -1,10 +1,13 @@
-// @effect-diagnostics preferSchemaOverJson:off
+// @effect-diagnostics preferSchemaOverJson:off nodeBuiltinImport:off
+import * as NodeFs from "node:fs/promises";
+import * as NodeOs from "node:os";
+import * as NodePath from "node:path";
 import { afterEach, describe, expect, it, vi } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { ChildProcessSpawner } from "effect/process";
 
-import { GitLabCli, type GitLabCliShape } from "../sourceControl/GitLabCli.ts";
+import { GitLabCli, GitLabCliError, type GitLabCliShape } from "../sourceControl/GitLabCli.ts";
 import type * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as GitLabIssueProvider from "./GitLabIssueProvider.ts";
 
@@ -536,5 +539,116 @@ describe("GitLabIssueProvider", () => {
         expect(result.failure.detail).toContain("does-not-exist");
       }
     }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("caches missing glab binary across discoverAccounts until glab appears on PATH", () =>
+    Effect.gen(function* () {
+      let installed = false;
+      mockExecute.mockImplementation(() =>
+        installed
+          ? Effect.succeed(
+              processOutput(
+                "",
+                0,
+                "gitlab.com\n  ✓ Logged in to gitlab.com as will-gl (/Users/will/.config/glab-cli/config.yml)\n",
+              ),
+            )
+          : Effect.fail(
+              new GitLabCliError({
+                operation: "execute",
+                detail: "spawn glab ENOENT",
+              }),
+            ),
+      );
+
+      const provider = yield* GitLabIssueProvider.make({
+        commandAvailable: () => installed,
+      });
+
+      expect(yield* provider.discoverAccounts({ cwd: "/tmp", workspaceHosts: [] })).toEqual([]);
+      expect(mockExecute).toHaveBeenCalledTimes(1);
+
+      // Repeated discovery while glab is still absent must not re-spawn glab.
+      expect(yield* provider.discoverAccounts({ cwd: "/tmp", workspaceHosts: [] })).toEqual([]);
+      const withHost = yield* provider.discoverAccounts({
+        cwd: "/tmp",
+        workspaceHosts: ["gitlab.com"],
+      });
+      expect(withHost).toHaveLength(1);
+      expect(withHost[0]?.status).toBe("missing-tool");
+      expect(mockExecute).toHaveBeenCalledTimes(1);
+
+      // Once glab appears on PATH, discovery probes again immediately.
+      installed = true;
+      const recovered = yield* provider.discoverAccounts({
+        cwd: "/tmp",
+        workspaceHosts: ["gitlab.com"],
+      });
+      expect(recovered).toHaveLength(1);
+      expect(recovered[0]?.status).toBe("ready");
+      expect(recovered[0]?.account).toBe("will-gl");
+      expect(mockExecute).toHaveBeenCalledTimes(2);
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect(
+    "immediately recognizes a newly installed glab binary on PATH without waiting for the 3s negative command cache",
+    () =>
+      Effect.gen(function* () {
+        const binDir = yield* Effect.promise(() =>
+          NodeFs.mkdtemp(NodePath.join(NodeOs.tmpdir(), "t3-glab-path-")),
+        );
+        const prevPath = process.env.PATH;
+        process.env.PATH = binDir;
+        let installed = false;
+        mockExecute.mockImplementation(() =>
+          installed
+            ? Effect.succeed(
+                processOutput(
+                  "",
+                  0,
+                  "gitlab.com\n  ✓ Logged in to gitlab.com as will-gl (/Users/will/.config/glab-cli/config.yml)\n",
+                ),
+              )
+            : Effect.fail(
+                new GitLabCliError({
+                  operation: "execute",
+                  detail: "spawn glab ENOENT",
+                }),
+              ),
+        );
+
+        try {
+          const provider = yield* GitLabIssueProvider.make();
+          expect(yield* provider.discoverAccounts({ cwd: "/tmp", workspaceHosts: [] })).toEqual([]);
+          expect(mockExecute).toHaveBeenCalledTimes(1);
+
+          // Still absent -> skips spawn.
+          expect(yield* provider.discoverAccounts({ cwd: "/tmp", workspaceHosts: [] })).toEqual([]);
+          expect(mockExecute).toHaveBeenCalledTimes(1);
+
+          // Install executable into the existing PATH directory and probe immediately.
+          const binPath = NodePath.join(binDir, process.platform === "win32" ? "glab.cmd" : "glab");
+          yield* Effect.promise(async () => {
+            await NodeFs.writeFile(binPath, "#!/bin/sh\nexit 0\n", "utf8");
+            if (process.platform !== "win32") {
+              await NodeFs.chmod(binPath, 0o755);
+            }
+          });
+          installed = true;
+
+          const recovered = yield* provider.discoverAccounts({
+            cwd: "/tmp",
+            workspaceHosts: ["gitlab.com"],
+          });
+          expect(recovered).toHaveLength(1);
+          expect(recovered[0]?.status).toBe("ready");
+          expect(mockExecute).toHaveBeenCalledTimes(2);
+        } finally {
+          if (prevPath === undefined) delete process.env.PATH;
+          else process.env.PATH = prevPath;
+          yield* Effect.promise(() => NodeFs.rm(binDir, { recursive: true, force: true }));
+        }
+      }).pipe(Effect.provide(layer)),
   );
 });

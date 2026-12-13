@@ -1,14 +1,20 @@
 import * as Cache from "effect/Cache";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 
 import type { VcsDriverKind, VcsError, VcsRepositoryIdentity } from "@threadlines/contracts";
 import { VcsUnsupportedOperationError } from "@threadlines/contracts";
-import { normalizeFilesystemPathForComparison } from "@threadlines/shared/path";
+import {
+  areFilesystemPathsEqual,
+  normalizeFilesystemPathForComparison,
+} from "@threadlines/shared/path";
 import { ServerSettingsService } from "../serverSettings.ts";
 import * as GitVcsDriver from "./GitVcsDriver.ts";
 import * as JjVcsDriver from "./JjVcsDriver.ts";
@@ -18,6 +24,29 @@ import * as VcsDriver from "./VcsDriver.ts";
 
 const DETECTION_CACHE_CAPACITY = 2_048;
 const DETECTION_CACHE_TTL = Duration.seconds(2);
+const POSITIVE_DETECTION_RECHECK_TTL = Duration.minutes(5);
+const RACY_DIR_MTIME_WINDOW_MS = 2_000;
+
+interface AncestorMarkerCheck {
+  readonly path: string;
+  readonly stableMtimeMs: number | null;
+}
+
+interface VcsDetectionCheck {
+  readonly requestedKind: VcsDriverKind | "auto";
+  readonly configKind: VcsDriverKind | "auto";
+  readonly realCwd: string;
+  readonly realRootPath: string;
+  readonly withoutMarker: ReadonlyArray<AncestorMarkerCheck>;
+  readonly expectGitMarker: boolean;
+  readonly expectJjMarker: boolean;
+}
+
+interface CachedDetectionEntry {
+  readonly handle: VcsDriverHandle | null;
+  readonly check: VcsDetectionCheck | null;
+  verifiedAtMs: number;
+}
 
 export interface VcsDriverResolveInput {
   readonly cwd: string;
@@ -108,6 +137,8 @@ function isMissingExecutableCause(cause: unknown, depth = 0): boolean {
 }
 
 export const make = Effect.fn("makeVcsDriverRegistry")(function* () {
+  const fileSystem = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
   const projectConfig = yield* VcsProjectConfig.VcsProjectConfig;
   const serverSettings = yield* Effect.serviceOption(ServerSettingsService);
   const git = yield* GitVcsDriver.makeVcsDriverShape();
@@ -157,6 +188,187 @@ export const make = Effect.fn("makeVcsDriverRegistry")(function* () {
     } satisfies VcsDriverHandle;
   });
 
+  const hasEntry = (directory: string, name: ".git" | ".jj" | "HEAD") =>
+    fileSystem.exists(path.join(directory, name)).pipe(Effect.orElseSucceed(() => null));
+
+  /** Matches `findNearestVcsMarkerSync`: `.jj` must be a directory with `.jj/repo` file or directory. */
+  const hasValidJjMarker = (directory: string): Effect.Effect<boolean | null> =>
+    Effect.gen(function* () {
+      const dotJj = path.join(directory, ".jj");
+      const dotJjStat = yield* fileSystem.stat(dotJj).pipe(
+        Effect.map((info) => ({ ok: true as const, type: info.type })),
+        Effect.catch((error) =>
+          Effect.succeed(
+            error.reason._tag === "NotFound"
+              ? { ok: true as const, type: null }
+              : { ok: false as const, type: null },
+          ),
+        ),
+      );
+      if (!dotJjStat.ok) return null;
+      if (dotJjStat.type !== "Directory") return false;
+      const jjRepoStat = yield* fileSystem.stat(path.join(dotJj, "repo")).pipe(
+        Effect.map((info) => ({ ok: true as const, type: info.type })),
+        Effect.catch((error) =>
+          Effect.succeed(
+            error.reason._tag === "NotFound"
+              ? { ok: true as const, type: null }
+              : { ok: false as const, type: null },
+          ),
+        ),
+      );
+      if (!jjRepoStat.ok) return null;
+      return jjRepoStat.type === "Directory" || jjRepoStat.type === "File";
+    });
+
+  const readDirMtimeMs = (directory: string) =>
+    fileSystem.stat(directory).pipe(
+      Effect.map((info) => (info.mtime._tag === "Some" ? info.mtime.value.getTime() : null)),
+      Effect.orElseSucceed(() => null),
+    );
+
+  const directoryHasNoMarker = (directory: string) =>
+    Effect.all(
+      [
+        hasEntry(directory, ".git").pipe(Effect.map((exists) => exists === false)),
+        hasEntry(directory, ".jj").pipe(Effect.map((exists) => exists === false)),
+        hasEntry(directory, "HEAD").pipe(Effect.map((exists) => exists === false)),
+      ],
+      { concurrency: "unbounded" },
+    ).pipe(Effect.map((results) => results.every(Boolean)));
+
+  const recordDetectionCheck = Effect.fn("VcsDriverRegistry.recordDetectionCheck")(
+    function* (input: {
+      readonly cwd: string;
+      readonly requestedKind: VcsDriverKind | "auto";
+      readonly configKind: VcsDriverKind | "auto";
+      readonly handle: VcsDriverHandle;
+      readonly colocatedGitFallback: boolean;
+    }) {
+      // Keep the short TTL when a colocated `.jj` + `.git` repo fell back to Git
+      // because `jj` was missing, so installing `jj` or configuring `jjBinaryPath`
+      // takes effect promptly.
+      if (input.colocatedGitFallback) {
+        return null;
+      }
+      const [realCwd, realRootPath] = yield* Effect.all(
+        [
+          fileSystem.realPath(input.cwd).pipe(Effect.orElseSucceed(() => null)),
+          fileSystem
+            .realPath(input.handle.repository.rootPath.replaceAll("/", path.sep))
+            .pipe(Effect.orElseSucceed(() => null)),
+        ],
+        { concurrency: "unbounded" },
+      );
+      if (realCwd === null || realRootPath === null) {
+        return null;
+      }
+      const withoutMarkerDirs: string[] = [];
+      let directory = realCwd;
+      while (!areFilesystemPathsEqual(directory, realRootPath)) {
+        withoutMarkerDirs.push(directory);
+        const parent = path.dirname(directory);
+        if (parent === directory) {
+          return null;
+        }
+        directory = parent;
+      }
+      const recordedAtMs = Date.now();
+      const expectGitMarker = input.handle.kind === "git";
+      const expectJjMarker = input.handle.kind === "jj";
+      const [ancestorStates, rootHasGit, rootHasJj] = yield* Effect.all(
+        [
+          Effect.forEach(
+            withoutMarkerDirs,
+            (dir) =>
+              Effect.all([directoryHasNoMarker(dir), readDirMtimeMs(dir)], {
+                concurrency: "unbounded",
+              }).pipe(
+                Effect.map(([clean, mtimeMs]) => ({
+                  clean,
+                  entry: {
+                    path: dir,
+                    stableMtimeMs:
+                      mtimeMs !== null && recordedAtMs - mtimeMs > RACY_DIR_MTIME_WINDOW_MS
+                        ? mtimeMs
+                        : null,
+                  } satisfies AncestorMarkerCheck,
+                })),
+              ),
+            { concurrency: "unbounded" },
+          ),
+          hasEntry(realRootPath, ".git"),
+          hasValidJjMarker(realRootPath),
+        ],
+        { concurrency: "unbounded" },
+      );
+      if (!ancestorStates.every((state) => state.clean)) {
+        return null;
+      }
+      if (expectGitMarker && (rootHasGit !== true || rootHasJj !== false)) {
+        return null;
+      }
+      if (expectJjMarker && rootHasJj !== true) {
+        return null;
+      }
+      return {
+        requestedKind: input.requestedKind,
+        configKind: input.configKind,
+        realCwd,
+        realRootPath,
+        withoutMarker: ancestorStates.map((state) => state.entry),
+        expectGitMarker,
+        expectJjMarker,
+      } satisfies VcsDetectionCheck;
+    },
+  );
+
+  const detectionCheckStillHolds = Effect.fn("VcsDriverRegistry.detectionCheckStillHolds")(
+    function* (cwd: string, check: VcsDetectionCheck) {
+      const checks: Array<Effect.Effect<boolean>> = [
+        fileSystem.realPath(cwd).pipe(
+          Effect.orElseSucceed(() => null),
+          Effect.map((realCwd) => realCwd === check.realCwd),
+        ),
+      ];
+      for (const entry of check.withoutMarker) {
+        if (entry.stableMtimeMs !== null) {
+          checks.push(
+            readDirMtimeMs(entry.path).pipe(
+              Effect.flatMap((mtimeMs) =>
+                mtimeMs !== null && mtimeMs === entry.stableMtimeMs
+                  ? Effect.succeed(true)
+                  : directoryHasNoMarker(entry.path),
+              ),
+            ),
+          );
+        } else {
+          checks.push(directoryHasNoMarker(entry.path));
+        }
+      }
+      if (check.expectGitMarker) {
+        checks.push(
+          hasEntry(check.realRootPath, ".git").pipe(Effect.map((exists) => exists === true)),
+          hasValidJjMarker(check.realRootPath).pipe(Effect.map((valid) => valid === false)),
+        );
+      } else if (check.expectJjMarker) {
+        checks.push(
+          hasValidJjMarker(check.realRootPath).pipe(Effect.map((valid) => valid === true)),
+        );
+      }
+      if (check.requestedKind === "auto" && hasMultipleDrivers) {
+        checks.push(
+          projectConfig.resolveKind({ cwd, requestedKind: "auto" }).pipe(
+            Effect.map((kind) => kind === check.configKind),
+            Effect.orElseSucceed(() => false),
+          ),
+        );
+      }
+      const results = yield* Effect.all(checks, { concurrency: "unbounded" });
+      return results.every(Boolean);
+    },
+  );
+
   const detectResolvedKind = Effect.fn("VcsDriverRegistry.detectResolvedKind")(function* (input: {
     readonly cwd: string;
     readonly requestedKind: VcsDriverKind | "auto";
@@ -164,56 +376,97 @@ export const make = Effect.fn("makeVcsDriverRegistry")(function* () {
     // Resolve project-level vcs.json inside the cached lookup so repeated
     // detect/resolve calls on the same cwd avoid walking parent directories on
     // NTFS on every VCS operation.
-    const requestedKind =
+    const configKind =
       input.requestedKind !== "auto"
         ? input.requestedKind
         : hasMultipleDrivers
           ? yield* projectConfig.resolveKind(input)
           : "git";
 
-    if (requestedKind !== "auto" && requestedKind !== "unknown") {
-      const driver = yield* get(requestedKind);
-      return yield* detectWithDriver(requestedKind, driver, input.cwd);
-    }
+    let handle: VcsDriverHandle | null;
+    let colocatedGitFallback = false;
 
-    // Fast filesystem marker walk avoids spawning `jj` on pure Git repos while
-    // routing pure `.jj` repos, secondary `jj` workspaces, and colocated
-    // `.jj` + `.git` repos to Jujutsu. When a colocated repo runs on a machine
-    // without `jj` on PATH (and no custom `jjBinaryPath` is configured), fall
-    // back to Git on ENOENT so the repository remains usable.
-    const marker = yield* findNearestVcsMarker(input.cwd);
-    if (marker !== null && marker.hasJj) {
-      if (!marker.hasGit) {
-        return yield* detectWithDriver("jj", jj, input.cwd);
+    if (configKind !== "auto" && configKind !== "unknown") {
+      const driver = yield* get(configKind);
+      handle = yield* detectWithDriver(configKind, driver, input.cwd);
+    } else {
+      // Fast filesystem marker walk avoids spawning `jj` on pure Git repos while
+      // routing pure `.jj` repos, secondary `jj` workspaces, and colocated
+      // `.jj` + `.git` repos to Jujutsu. When a colocated repo runs on a machine
+      // without `jj` on PATH (and no custom `jjBinaryPath` is configured), fall
+      // back to Git on ENOENT so the repository remains usable.
+      const marker = yield* findNearestVcsMarker(input.cwd);
+      if (marker !== null && marker.hasJj) {
+        if (!marker.hasGit) {
+          handle = yield* detectWithDriver("jj", jj, input.cwd);
+        } else {
+          handle = yield* detectWithDriver("jj", jj, input.cwd).pipe(
+            Effect.catchTag("VcsProcessSpawnError", (spawnError) =>
+              Effect.gen(function* () {
+                const customJjConfigured = yield* hasCustomJjBinaryPath;
+                if (!customJjConfigured && isMissingExecutableCause(spawnError.cause)) {
+                  colocatedGitFallback = true;
+                  return yield* detectWithDriver("git", git, input.cwd);
+                }
+                return yield* Effect.fail(spawnError);
+              }),
+            ),
+          );
+        }
+      } else {
+        handle = yield* detectWithDriver("git", git, input.cwd);
       }
-      return yield* detectWithDriver("jj", jj, input.cwd).pipe(
-        Effect.catchTag("VcsProcessSpawnError", (spawnError) =>
-          Effect.gen(function* () {
-            const customJjConfigured = yield* hasCustomJjBinaryPath;
-            if (!customJjConfigured && isMissingExecutableCause(spawnError.cause)) {
-              return yield* detectWithDriver("git", git, input.cwd);
-            }
-            return yield* Effect.fail(spawnError);
-          }),
-        ),
-      );
     }
 
-    return yield* detectWithDriver("git", git, input.cwd);
+    const check =
+      handle === null
+        ? null
+        : yield* recordDetectionCheck({
+            cwd: input.cwd,
+            requestedKind: input.requestedKind,
+            configKind,
+            handle,
+            colocatedGitFallback,
+          });
+    const verifiedAtMs = yield* Clock.currentTimeMillis;
+    return {
+      handle,
+      check,
+      verifiedAtMs,
+    } satisfies CachedDetectionEntry;
   });
 
-  const detectionCache = yield* Cache.makeWith<string, VcsDriverHandle | null, VcsError>(
+  const detectionCache = yield* Cache.makeWith<string, CachedDetectionEntry, VcsError>(
     (key) => detectResolvedKind(parseDetectionCacheKey(key)),
     {
       capacity: DETECTION_CACHE_CAPACITY,
-      timeToLive: (exit) => (Exit.isSuccess(exit) ? DETECTION_CACHE_TTL : Duration.zero),
+      timeToLive: (exit) =>
+        Exit.isSuccess(exit)
+          ? exit.value.check !== null
+            ? POSITIVE_DETECTION_RECHECK_TTL
+            : DETECTION_CACHE_TTL
+          : Duration.zero,
     },
   );
 
   const detect: VcsDriverRegistryShape["detect"] = Effect.fn("VcsDriverRegistry.detect")(
     function* (input) {
       const requestedKind = input.requestedKind ?? "auto";
-      return yield* Cache.get(detectionCache, detectionCacheKey({ cwd: input.cwd, requestedKind }));
+      const key = detectionCacheKey({ cwd: input.cwd, requestedKind });
+      const remembered = yield* Cache.get(detectionCache, key);
+      if (remembered.check === null) {
+        return remembered.handle;
+      }
+      const nowMs = yield* Clock.currentTimeMillis;
+      if (nowMs - remembered.verifiedAtMs < Duration.toMillis(DETECTION_CACHE_TTL)) {
+        return remembered.handle;
+      }
+      if (yield* detectionCheckStillHolds(input.cwd, remembered.check)) {
+        remembered.verifiedAtMs = nowMs;
+        return remembered.handle;
+      }
+      yield* Cache.invalidateWhen(detectionCache, key, (current) => current === remembered);
+      return (yield* Cache.get(detectionCache, key)).handle;
     },
   );
 

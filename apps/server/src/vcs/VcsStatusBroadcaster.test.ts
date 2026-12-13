@@ -1126,4 +1126,74 @@ describe("VcsStatusBroadcaster", () => {
       }).pipe(Effect.provide(makeTestLayer(state)));
     },
   );
+
+  it.live(
+    "ignores non-status gitDir temp/bookkeeping churn while refreshing fully on config.worktree edits",
+    () => {
+      const state = {
+        currentLocalStatus: baseLocalStatus,
+        currentRemoteStatus: baseRemoteStatus,
+        localStatusCalls: 0,
+        remoteStatusCalls: 0,
+        localInvalidationCalls: 0,
+        remoteInvalidationCalls: 0,
+      };
+
+      return Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const repoDir = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-vcs-status-allowlist-",
+        });
+        const gitDir = path.join(repoDir, ".git");
+        yield* fileSystem.makeDirectory(gitDir);
+        yield* fileSystem.writeFileString(path.join(gitDir, "HEAD"), "ref: refs/heads/main\n");
+
+        const broadcaster = yield* VcsStatusBroadcaster.VcsStatusBroadcaster;
+        const snapshotReady = yield* Deferred.make<void>();
+        yield* Stream.runForEach(
+          broadcaster.streamStatus(
+            { cwd: repoDir },
+            { automaticRemoteRefreshInterval: Effect.succeed(Duration.zero) },
+          ),
+          (event) =>
+            event._tag === "snapshot"
+              ? Deferred.succeed(snapshotReady, undefined).pipe(Effect.ignore)
+              : Effect.void,
+        ).pipe(Effect.forkScoped);
+
+        yield* Deferred.await(snapshotReady);
+        yield* Effect.sleep(Duration.millis(500));
+
+        const localBeforeNoise = state.localStatusCalls;
+        const remoteBeforeNoise = state.remoteStatusCalls;
+
+        // Write noise entries inside `.git` that should be ignored by the allowlist,
+        // followed by an `index` write (local-only) to prove watcher events arrived.
+        yield* fileSystem.writeFileString(path.join(gitDir, "FETCH_HEAD"), "fetched\n");
+        yield* fileSystem.writeFileString(path.join(gitDir, "packed-refs.new"), "tmp\n");
+        yield* fileSystem.writeFileString(path.join(gitDir, "threadlines-temp.tmp"), "tmp\n");
+        yield* fileSystem.writeFileString(path.join(gitDir, "index"), "staged");
+
+        const deadlineLocal = Date.now() + 8_000;
+        while (state.localStatusCalls === localBeforeNoise && Date.now() < deadlineLocal) {
+          yield* Effect.sleep(Duration.millis(100));
+        }
+        yield* Effect.sleep(Duration.millis(500));
+        assert.isAbove(state.localStatusCalls, localBeforeNoise);
+        assert.strictEqual(state.remoteStatusCalls, remoteBeforeNoise);
+
+        // Editing `config.worktree` must trigger a full refresh (including remote status).
+        yield* fileSystem.writeFileString(
+          path.join(gitDir, "config.worktree"),
+          '[branch "main"]\n  pushRemote = origin\n',
+        );
+        const deadlineRemote = Date.now() + 8_000;
+        while (state.remoteStatusCalls === remoteBeforeNoise && Date.now() < deadlineRemote) {
+          yield* Effect.sleep(Duration.millis(100));
+        }
+        assert.isAbove(state.remoteStatusCalls, remoteBeforeNoise);
+      }).pipe(Effect.provide(makeTestLayer(state)));
+    },
+  );
 });

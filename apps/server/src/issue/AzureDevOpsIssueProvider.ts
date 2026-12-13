@@ -23,6 +23,7 @@ import type {
   IssueWriteAccess,
 } from "@threadlines/contracts";
 import { decodeJsonResult } from "@threadlines/shared/schemaJson";
+import { isCommandAvailable } from "@threadlines/shared/shell";
 import { canonicalSourceControlHost } from "@threadlines/shared/sourceControl";
 
 import { classifyAzureDevOpsFailure } from "../pullRequest/AzureDevOpsPullRequestProvider.ts";
@@ -456,9 +457,19 @@ function parseAzureMultiCursor(raw: string | null | undefined): AzureMultiCursor
   }
 }
 
-export const make = Effect.fn("makeAzureDevOpsIssueProvider")(function* () {
+export interface AzureDevOpsIssueProviderOptions {
+  readonly commandAvailable?: (command: string) => boolean;
+}
+
+export const make = Effect.fn("makeAzureDevOpsIssueProvider")(function* (
+  options?: AzureDevOpsIssueProviderOptions,
+) {
   const azure = yield* AzureDevOpsCli;
   const fs = yield* FileSystem.FileSystem;
+  const commandAvailable =
+    options?.commandAvailable ??
+    ((command: string) => isCommandAvailable(command, { bypassCache: true }));
+  let cachedMissingToolDetail: string | null = null;
 
   // Cache work-item-type workflow states per `(host, org, project, type)`.
   const stateCategoryCache = new Map<string, ReadonlyArray<AzureWorkItemStateInfo>>();
@@ -473,6 +484,7 @@ export const make = Effect.fn("makeAzureDevOpsIssueProvider")(function* () {
 
   const invalidateAuthCaches = Effect.sync(() => {
     authGeneration += 1;
+    cachedMissingToolDetail = null;
     stateCategoryCache.clear();
     cachedOrgs = null;
     projectReposCache.clear();
@@ -591,6 +603,23 @@ export const make = Effect.fn("makeAzureDevOpsIssueProvider")(function* () {
         }
       }
 
+      if (cachedMissingToolDetail !== null) {
+        if (!commandAvailable("az")) {
+          if (input.workspaceHosts.length === 0) {
+            return [];
+          }
+          const detail = cachedMissingToolDetail;
+          return input.workspaceHosts.map((host): DiscoveredIssueAccount => ({
+            provider: PROVIDER_KIND,
+            host: resolveHost(host),
+            account: null,
+            status: "missing-tool",
+            detail,
+          }));
+        }
+        cachedMissingToolDetail = null;
+      }
+
       const profileResult = yield* azRest({
         operation: "discoverAccounts.profile",
         cwd: input.cwd,
@@ -600,6 +629,9 @@ export const make = Effect.fn("makeAzureDevOpsIssueProvider")(function* () {
 
       if (profileResult._tag === "Failure") {
         const err = profileResult.failure;
+        if (err.reason === "missing-tool" && !commandAvailable("az")) {
+          cachedMissingToolDetail = err.detail;
+        }
         if (
           input.workspaceHosts.length === 0 &&
           (err.reason === "missing-tool" || err.reason === "unauthenticated")
@@ -623,6 +655,8 @@ export const make = Effect.fn("makeAzureDevOpsIssueProvider")(function* () {
               : err.detail,
         }));
       }
+
+      cachedMissingToolDetail = null;
 
       const profile = profileResult.success as {
         readonly id?: string;

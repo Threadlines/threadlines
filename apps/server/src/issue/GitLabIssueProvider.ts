@@ -18,6 +18,7 @@ import type {
   IssueWriteAccess,
 } from "@threadlines/contracts";
 import { decodeJsonResult } from "@threadlines/shared/schemaJson";
+import { isCommandAvailable } from "@threadlines/shared/shell";
 import { canonicalSourceControlHost } from "@threadlines/shared/sourceControl";
 
 import { classifyGitLabFailure } from "../pullRequest/GitLabPullRequestProvider.ts";
@@ -405,8 +406,22 @@ function accessLevelFromProject(project: {
   return "unknown";
 }
 
-export const make = Effect.fn("makeGitLabIssueProvider")(function* () {
+export interface GitLabIssueProviderOptions {
+  readonly commandAvailable?: (command: string) => boolean;
+}
+
+export const make = Effect.fn("makeGitLabIssueProvider")(function* (
+  options?: GitLabIssueProviderOptions,
+) {
   const gitlab = yield* GitLabCli;
+  const commandAvailable =
+    options?.commandAvailable ??
+    ((command: string) => isCommandAvailable(command, { bypassCache: true }));
+  let cachedMissingToolDetail: string | null = null;
+
+  const invalidateAuthCaches = Effect.sync(() => {
+    cachedMissingToolDetail = null;
+  });
 
   const api = (input: {
     readonly operation: string;
@@ -439,6 +454,23 @@ export const make = Effect.fn("makeGitLabIssueProvider")(function* () {
 
   const discoverAccounts: IssueProviderApi["discoverAccounts"] = (input) =>
     Effect.gen(function* () {
+      if (cachedMissingToolDetail !== null) {
+        if (!commandAvailable("glab")) {
+          if (input.workspaceHosts.length === 0) {
+            return [];
+          }
+          const detail = cachedMissingToolDetail;
+          return input.workspaceHosts.map((host): DiscoveredIssueAccount => ({
+            provider: PROVIDER_KIND,
+            host: resolveHost(host),
+            account: null,
+            status: "missing-tool",
+            detail,
+          }));
+        }
+        cachedMissingToolDetail = null;
+      }
+
       // Always pass --all so every authenticated self-managed GitLab host is discovered
       // even when the user has zero local checkouts pointing at that host.
       const result = yield* gitlab
@@ -451,6 +483,9 @@ export const make = Effect.fn("makeGitLabIssueProvider")(function* () {
 
       if (result._tag === "Failure") {
         const mapped = toProviderError("discoverAccounts", result.failure);
+        if (mapped.reason === "missing-tool" && !commandAvailable("glab")) {
+          cachedMissingToolDetail = mapped.detail;
+        }
         if (input.workspaceHosts.length === 0 && mapped.reason === "missing-tool") {
           return [];
         }
@@ -468,6 +503,8 @@ export const make = Effect.fn("makeGitLabIssueProvider")(function* () {
           detail: mapped.detail,
         }));
       }
+
+      cachedMissingToolDetail = null;
 
       const combined = [result.success.stdout, result.success.stderr]
         .filter((part) => part.trim().length > 0)
@@ -1565,5 +1602,6 @@ export const make = Effect.fn("makeGitLabIssueProvider")(function* () {
     updateComment,
     setState,
     setReaction,
+    invalidateAuthCaches,
   } satisfies IssueProviderApi;
 });

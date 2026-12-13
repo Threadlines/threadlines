@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { setTimeout as sleepRealTime } from "node:timers/promises";
 
@@ -4390,5 +4390,82 @@ it.effect(
         .pipe(Effect.flip);
       assert.match(subRefused.detail, /submodule/iu);
       assert.strictEqual(yield* fileSystem.exists(subWt), true);
+    }).pipe(Effect.scoped, Effect.provide(TestLayer)),
+);
+
+it.effect(
+  "re-reads branch-sensitive pushDefault config if HEAD switches during a background status fetch, and resolves gitCommonDir once for local-only trunk repos",
+  () =>
+    Effect.gen(function* () {
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+      const fileSystem = yield* FileSystem.FileSystem;
+      const pathService = yield* Path.Path;
+
+      // 1. Local-only custom default branch (`trunk`): listWorktreeStatuses resolves commonDir once.
+      const trunkRepo = yield* makeTmpDir("git-vcs-trunk-common-dir-");
+      yield* git(trunkRepo, ["init", "-b", "trunk"]);
+      yield* git(trunkRepo, ["config", "user.email", "test@example.com"]);
+      yield* git(trunkRepo, ["config", "user.name", "Test"]);
+      yield* writeTextFile(trunkRepo, "README.md", "trunk\n");
+      yield* git(trunkRepo, ["add", "."]);
+      yield* git(trunkRepo, ["commit", "-m", "initial"]);
+      const trunkWt = pathService.join(yield* makeTmpDir("git-vcs-trunk-wt-"), "wt");
+      yield* git(trunkRepo, ["worktree", "add", "-b", "feat/trunk-wt", trunkWt]);
+
+      const trunkSpans: string[] = [];
+      const trunkTracer = Tracer.make({
+        span: (options) => {
+          trunkSpans.push(options.name);
+          return new Tracer.NativeSpan(options);
+        },
+      });
+      yield* driver.listWorktreeStatuses({ cwd: trunkRepo }).pipe(Effect.withTracer(trunkTracer));
+      const commonDirCalls = trunkSpans.filter(
+        (name) =>
+          name === "GitVcsDriver.listWorktreeStatuses.commonDir" ||
+          name === "GitVcsDriver.resolveGitCommonDir",
+      );
+      assert.strictEqual(commonDirCalls.length, 1);
+
+      // 2. Branch switch during background fetch re-reads `[includeIf "onbranch:release"]`.
+      const originBare = yield* makeTmpDir("git-vcs-onbranch-origin-");
+      const forkBare = yield* makeTmpDir("git-vcs-onbranch-fork-");
+      yield* git(originBare, ["init", "--bare"]);
+      yield* git(forkBare, ["init", "--bare"]);
+
+      const repo = yield* makeTmpDir("git-vcs-onbranch-repo-");
+      yield* initRepoWithCommit(repo);
+      const mainBranch = yield* git(repo, ["rev-parse", "--abbrev-ref", "HEAD"]);
+      yield* git(repo, ["remote", "add", "origin", originBare]);
+      yield* git(repo, ["remote", "add", "fork", forkBare]);
+      yield* git(repo, ["push", "-u", "origin", mainBranch]);
+      yield* git(repo, ["checkout", "-b", "release"]);
+      yield* git(repo, ["push", "-u", "origin", "release"]);
+      yield* git(repo, ["push", "fork", "release"]);
+      yield* git(repo, ["checkout", mainBranch]);
+
+      const releaseCfg = pathService.join(repo, ".git", "release.gitconfig");
+      yield* fileSystem.writeFileString(releaseCfg, "[remote]\n  pushDefault = fork\n");
+      yield* git(repo, ["config", "includeIf.onbranch:release.path", releaseCfg]);
+
+      let switched = false;
+      const fetchTracer = Tracer.make({
+        span: (options) => {
+          if (options.name === "GitVcsDriver.fetchRemoteForStatus" && !switched) {
+            switched = true;
+            execFileSync("git", ["-C", repo, "checkout", "release"], { stdio: "ignore" });
+          }
+          return new Tracer.NativeSpan(options);
+        },
+      });
+
+      const [, remoteAfterSwitch] = yield* Effect.all(
+        [driver.statusDetailsLocal(repo), driver.statusDetailsRemote(repo)],
+        { concurrency: "unbounded" },
+      ).pipe(withPairedStatusReads, Effect.withTracer(fetchTracer));
+
+      assert.isTrue(switched);
+      assert.strictEqual(remoteAfterSwitch.branch, "release");
+      assert.strictEqual(remoteAfterSwitch.pushRemoteName, "fork");
     }).pipe(Effect.scoped, Effect.provide(TestLayer)),
 );

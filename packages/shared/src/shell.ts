@@ -122,6 +122,8 @@ export interface CommandAvailabilityOptions {
   readonly platform?: NodeJS.Platform;
   readonly env?: NodeJS.ProcessEnv;
   readonly fileSystem?: CommandFileSystem;
+  /** Skip the in-memory PATH lookup cache (including the 3s negative cache). */
+  readonly bypassCache?: boolean;
 }
 
 export interface CommandFileSystem {
@@ -741,7 +743,12 @@ export function resolveCommandPath(
   command: string,
   options: CommandAvailabilityOptions = {},
 ): string | null {
-  if (options.fileSystem === undefined && !command.includes("/") && !command.includes("\\")) {
+  if (
+    options.bypassCache !== true &&
+    options.fileSystem === undefined &&
+    !command.includes("/") &&
+    !command.includes("\\")
+  ) {
     const platform = options.platform ?? process.platform;
     const env = options.env ?? process.env;
     const pathEnv = resolvePathEnvironmentVariable(env) ?? "";
