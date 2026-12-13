@@ -7,6 +7,7 @@ import {
 import { applyPullRequestDismissed } from "@threadlines/shared/pullRequestDismissals";
 import { sameAwaitedBackgroundTasks } from "@threadlines/shared/awaitedBackgroundTasks";
 import { compareTranscriptOrder } from "@threadlines/shared/transcriptOrder";
+import { clearPendingSwitch } from "@threadlines/shared/usageLimits";
 import type {
   EnvironmentId,
   OrchestrationAgentRequestState,
@@ -1309,6 +1310,7 @@ function threadSessionsEqual(
     left.lastErrorDismissedAt === right.lastErrorDismissedAt &&
     left.lastErrorUsageLimit?.window === right.lastErrorUsageLimit?.window &&
     left.lastErrorUsageLimit?.resetsAt === right.lastErrorUsageLimit?.resetsAt &&
+    left.lastErrorUsageLimit?.pendingSwitch === right.lastErrorUsageLimit?.pendingSwitch &&
     left.continueAtReset?.resetsAt === right.continueAtReset?.resetsAt &&
     left.continueAtReset?.at === right.continueAtReset?.at &&
     left.pendingBackgroundTaskCount === right.pendingBackgroundTaskCount &&
@@ -3569,7 +3571,7 @@ function applyEnvironmentOrchestrationEvent(
         ) {
           return thread;
         }
-        const { continueAtReset: _previous, ...session } = thread.session;
+        const { continueAtReset: _previous, ...session } = clearPendingSwitch(thread.session);
         return {
           ...thread,
           session:

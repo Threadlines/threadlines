@@ -38,6 +38,7 @@ export const WINDOWS_SERVER_TEST_FILES = [
   "src/persistence/NodeSqliteClient.test.ts",
   "src/preview/parseListeningPorts.test.ts",
   "src/process/externalLauncher.test.ts",
+  "src/provider/Drivers/ClaudeDriver.test.ts",
   "src/provider/Layers/EventNdjsonLogger.test.ts",
   "src/provider/Layers/MuseAdapter.test.ts",
   "src/provider/acp/AcpPromptAttachments.test.ts",

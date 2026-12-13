@@ -10,16 +10,83 @@
  * @module usageLimits
  */
 import type {
+  OrchestrationContinueAtReset,
+  OrchestrationSession,
   OrchestrationUsageLimitWindow,
   RuntimeUsageLimit,
   ServerProvider,
   ServerProviderAccountUsage,
   ServerProviderUsageLimit,
   ServerProviderUsageWindow,
+  UsageSwitchMode,
 } from "@threadlines/contracts";
 
 /** What a continuing thread sends once its usage limit resets. */
 export const CONTINUE_AT_RESET_MESSAGE = "Continue where you left off.";
+
+/** A pending switch is due immediately. Only a real reset wait can run on older servers. */
+export function usageContinuation(
+  session:
+    | Pick<OrchestrationSession, "lastErrorUsageLimit" | "lastErrorAt" | "continueAtReset">
+    | null
+    | undefined,
+): (OrchestrationContinueAtReset & { readonly accountSwitch?: UsageSwitchMode }) | null {
+  const limit = session?.lastErrorUsageLimit;
+  if (limit?.pendingSwitch && limit.resetsAt && session?.lastErrorAt) {
+    return {
+      at: session.lastErrorAt,
+      resetsAt: limit.resetsAt,
+      accountSwitch: limit.pendingSwitch,
+    };
+  }
+  return session?.continueAtReset ?? null;
+}
+
+/** A reset choice, cancellation or successful dispatch consumes the failure's one-shot switch. */
+export function clearPendingSwitch<T extends Pick<OrchestrationSession, "lastErrorUsageLimit">>(
+  session: T,
+): T {
+  if (!session.lastErrorUsageLimit?.pendingSwitch) return session;
+  const { pendingSwitch: _pending, ...limit } = session.lastErrorUsageLimit;
+  return { ...session, lastErrorUsageLimit: limit };
+}
+
+/** Filing and child state use small session summaries without timestamps. */
+export interface UsageWaitFields {
+  readonly continueAtReset?: unknown;
+  readonly lastErrorUsageLimit?: { readonly pendingSwitch?: UsageSwitchMode } | null | undefined;
+}
+
+export function waitsForUsage(session: UsageWaitFields | null | undefined): boolean {
+  return session?.continueAtReset != null || session?.lastErrorUsageLimit?.pendingSwitch != null;
+}
+
+const PER_USE_AUTH_TYPES: ReadonlySet<string> = new Set([
+  "apikey",
+  "amazonbedrock",
+  "geminiapikey",
+  "agentplatform",
+]);
+
+/** Match variants like apiKey, api_key and gemini-api-key for invites and account switches. */
+export function hasPerUseBilling(provider: ServerProvider): boolean {
+  return PER_USE_AUTH_TYPES.has((provider.auth.type ?? "").toLowerCase().replace(/[\s_-]+/gu, ""));
+}
+
+/** Older Codex versions omit workspaces. A list with no clear selection is ambiguous. */
+export function usageWorkspace(auth: ServerProvider["auth"]): string | null | undefined {
+  if (!auth.workspaces) return undefined;
+  const active = auth.workspaces.filter((workspace) => workspace.current);
+  return active.length === 1 ? active[0]!.id : null;
+}
+
+/** A single login can have separate allowances in different ChatGPT workspaces. */
+export function sameUsageWorkspace(
+  left: ServerProvider["auth"],
+  right: ServerProvider["auth"],
+): boolean {
+  return usageWorkspace(left) === usageWorkspace(right);
+}
 
 /** How long after the reset time the thread continues, so the agent's own clock has moved on too. */
 export const CONTINUE_AT_RESET_DELAY_MS = 60_000;

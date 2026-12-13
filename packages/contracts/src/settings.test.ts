@@ -18,6 +18,40 @@ const decodeServerSettings = Schema.decodeUnknownSync(ServerSettings);
 const decodeServerSettingsPatch = Schema.decodeUnknownSync(ServerSettingsPatch);
 const encodeServerSettings = Schema.encodeSync(ServerSettings);
 
+describe("usage switching settings", () => {
+  it("starts disabled and round-trips an explicit pool without resolving names", () => {
+    expect(decodeServerSettings({}).usageSwitchAccounts).toEqual([]);
+    const usageSwitchAccounts = [
+      { instanceId: "primary" },
+      { instanceId: "second", capPercent: 90, modelCaps: { Fable: 90 }, releaseHours: 0 },
+    ];
+    const patch = decodeServerSettingsPatch({ usageSwitchAccounts });
+    expect(encodeServerSettings(decodeServerSettings(patch)).usageSwitchAccounts).toEqual(
+      usageSwitchAccounts,
+    );
+  });
+
+  it("rejects duplicate account entries and invalid caps or release intervals", () => {
+    for (const row of [
+      { capPercent: 0 },
+      { capPercent: 101 },
+      { capPercent: 0.5 },
+      { modelCaps: { Fable: 105 } },
+      { releaseHours: -1 },
+      { releaseHours: 25 },
+    ]) {
+      expect(() =>
+        decodeServerSettingsPatch({ usageSwitchAccounts: [{ instanceId: "one", ...row }] }),
+      ).toThrow();
+    }
+    expect(() =>
+      decodeServerSettingsPatch({
+        usageSwitchAccounts: [{ instanceId: "one" }, { instanceId: "one" }],
+      }),
+    ).toThrow();
+  });
+});
+
 describe("ClientSettings defaults", () => {
   it("can save every client setting: a key the patch lacks is dropped on the way to storage", () => {
     expect(Object.keys(ClientSettingsPatch.fields).toSorted()).toEqual(

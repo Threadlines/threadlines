@@ -496,7 +496,7 @@ describe("normalizeClaudeAccountUsage", () => {
     });
   });
 
-  it("maps capped endpoint payloads that include unrelated Claude windows", () => {
+  it("keeps a zero-percent Sonnet week alongside a capped session and extra usage", () => {
     expect(
       normalizeClaudeAccountUsage(
         {
@@ -508,7 +508,7 @@ describe("normalizeClaudeAccountUsage", () => {
             monthly_limit: null,
             used_credits: 9202,
           },
-        } as unknown as Parameters<typeof normalizeClaudeAccountUsage>[0],
+        },
         checkedAt,
       ),
     ).toEqual({
@@ -532,6 +532,16 @@ describe("normalizeClaudeAccountUsage", () => {
             windowDurationMins: 10_080,
             checkedAt,
           },
+          scoped: [
+            {
+              scopeLabel: "Sonnet",
+              usedPercent: 0,
+              remainingPercent: 100,
+              resetsAt: Date.parse("2026-06-12T03:00:00.000Z"),
+              windowDurationMins: 10_080,
+              checkedAt,
+            },
+          ],
           extraUsage: {
             limit: "unlimited",
             used: "$92.02",
@@ -695,6 +705,7 @@ describe("applyClaudeRateLimitInfoToAccountUsage", () => {
       source: "claude-oauth-usage",
       checkedAt,
       primaryLimitId: "claude",
+      pendingPlanRead: true,
       limits: [
         {
           limitId: "claude",
@@ -809,6 +820,79 @@ describe("applyClaudeRateLimitInfoToAccountUsage", () => {
     expect(next?.limits[0]?.primary).toEqual(baseUsage.limits[0]?.primary);
   });
 
+  describe("weekly model events", () => {
+    const readAt = "2026-07-08T23:59:00.000Z";
+    const event = { rateLimitType: "seven_day_opus", utilization: 0.8 };
+    const week = (display_name: string) => ({
+      scope: { model: { display_name } },
+      group: "weekly",
+      percent: 40,
+      resets_at: "2026-07-09T12:00:00.000Z",
+    });
+    const session = {
+      ...week("Opus"),
+      group: "session",
+      percent: 95,
+      resets_at: "2026-07-09T01:00:00.000Z",
+    };
+
+    it.each(["session", "weekly"])(
+      "protects a capped Opus session with the %s row first",
+      (first) => {
+        const sessionFirst = first === "session";
+        const current = normalizeClaudeAccountUsage(
+          {
+            seven_day: { utilization: 25, resets_at: "2026-07-10T00:00:00.000Z" },
+            limits: sessionFirst ? [session, week("Opus")] : [week("Opus"), session],
+          },
+          readAt,
+        );
+        const next = applyClaudeRateLimitInfoToAccountUsage(current, event, checkedAt);
+        const rows = next?.limits[0]?.scoped;
+        expect(rows?.[sessionFirst ? 0 : 1]).toEqual({
+          scopeLabel: "Opus",
+          windowDurationMins: 300,
+          usedPercent: 95,
+          remainingPercent: 5,
+          resetsAt: Date.parse(session.resets_at),
+          checkedAt: readAt,
+        });
+        expect(rows?.[sessionFirst ? 1 : 0]).toEqual({
+          scopeLabel: "Opus",
+          windowDurationMins: 10_080,
+          usedPercent: 80,
+          remainingPercent: 20,
+          resetsAt: Date.parse(week("Opus").resets_at),
+          checkedAt,
+        });
+        expect(next?.limits[0]?.secondary).toEqual(current?.limits[0]?.secondary);
+      },
+    );
+
+    it("recognizes a Claude-prefixed Sonnet label regardless of case", () => {
+      const current = normalizeClaudeAccountUsage({ limits: [week("Claude SONNET")] }, readAt);
+      const next = applyClaudeRateLimitInfoToAccountUsage(
+        current,
+        { rateLimitType: "seven_day_sonnet", utilization: 0.8 },
+        checkedAt,
+      );
+      expect(next?.limits[0]?.scoped).toMatchObject([
+        { scopeLabel: "Claude SONNET", usedPercent: 80, checkedAt },
+      ]);
+    });
+
+    it.each([
+      { reason: "a session alone", limits: [session] },
+      { reason: "an unknown period", limits: [{ ...week("Opus"), group: "unknown" }] },
+      { reason: "a partial word", limits: [week("Octopus")] },
+      { reason: "a combined pool", limits: [week("Opus and Sonnet")] },
+      { reason: "two matching weeks", limits: [week("Opus"), week("Claude Opus")] },
+    ])("does not patch $reason", ({ limits }) => {
+      const current = normalizeClaudeAccountUsage({ limits }, readAt);
+      expect(applyClaudeRateLimitInfoToAccountUsage(current, event, checkedAt)).toBeUndefined();
+    });
+  });
+
   it("skips per-model events without a matching scoped window", () => {
     expect(
       applyClaudeRateLimitInfoToAccountUsage(
@@ -875,6 +959,7 @@ describe("claudeUsageCheckFromGetUsage", () => {
         answer({
           five_hour: null,
           seven_day: { utilization: 4, resets_at: weeklyResetsAt },
+          seven_day_opus: { utilization: 100, resets_at: weeklyResetsAt },
           limits: [
             {
               kind: "weekly_all",
@@ -935,6 +1020,7 @@ describe("claudeUsageCheckFromGetUsage", () => {
     const check = claudeUsageCheckFromGetUsage(
       answer({
         seven_day: { utilization: 4, resets_at: weeklyResetsAt },
+        seven_day_opus: { utilization: 100, resets_at: weeklyResetsAt },
         model_scoped: [{ display_name: "Fable", utilization: 12, resets_at: weeklyResetsAt }],
       }),
       checkedAt,
@@ -949,6 +1035,101 @@ describe("claudeUsageCheckFromGetUsage", () => {
         checkedAt,
       },
     ]);
+  });
+
+  it("uses the SDK's named weeks when both lists are absent, without filling in a missing reset", () => {
+    const check = claudeUsageCheckFromGetUsage(
+      {
+        rate_limits_available: true,
+        rate_limits: {
+          seven_day: { utilization: 4, resets_at: weeklyResetsAt },
+          seven_day_opus: {
+            utilization: 100,
+            utilization_precise: 99.9,
+            resets_at: weeklyResetsAt,
+          },
+          seven_day_sonnet: { utilization: 24, resets_at: null },
+        },
+      },
+      checkedAt,
+    );
+    expect(check).toMatchObject({ _tag: "Fresh", scopedUnknown: true });
+    if (check._tag !== "Fresh") throw new Error("expected a fresh reading");
+    expect(check.usage.limits[0]?.scoped).toEqual([
+      {
+        scopeLabel: "Opus",
+        usedPercent: 100,
+        remainingPercent: 0,
+        resetsAt: Date.parse(weeklyResetsAt),
+        windowDurationMins: 10_080,
+        checkedAt,
+      },
+      {
+        scopeLabel: "Sonnet",
+        usedPercent: 24,
+        remainingPercent: 76,
+        windowDurationMins: 10_080,
+        checkedAt,
+      },
+    ]);
+  });
+
+  it("replaces only a reported model week and keeps other readings at their original age", () => {
+    const check = claudeUsageCheckFromGetUsage(
+      {
+        rate_limits_available: true,
+        rate_limits: {
+          seven_day_opus: { utilization: 100, resets_at: weeklyResetsAt },
+          seven_day_sonnet: { utilization: null, resets_at: weeklyResetsAt },
+        },
+      },
+      checkedAt,
+    );
+    if (check._tag !== "Fresh") throw new Error("expected a fresh reading");
+    const old = {
+      scopeLabel: "OPUS",
+      usedPercent: 12,
+      remainingPercent: 88,
+      windowDurationMins: 10_080,
+      checkedAt: "2026-11-06T04:10:00.000Z",
+    };
+    const sonnet = { ...old, scopeLabel: "Sonnet" };
+    const fable = { ...old, scopeLabel: "Fable" };
+    const session = { ...old, scopeLabel: "Opus", windowDurationMins: 300 };
+    const merged = keepEarlierScopedWindows(check.usage, [old, sonnet, fable, session]);
+    expect(merged.limits[0]?.scoped).toEqual([
+      expect.objectContaining({ scopeLabel: "Opus", usedPercent: 100, checkedAt }),
+      sonnet,
+      fable,
+      session,
+    ]);
+
+    // A later weekly event must not replace the carried Opus session.
+    const updated = applyClaudeRateLimitInfoToAccountUsage(
+      merged,
+      { rateLimitType: "seven_day_opus", utilization: 0.8 },
+      "2026-11-06T04:15:02.000Z",
+    );
+    expect(preferNewerClaudeUsageReadings(updated, merged)?.limits[0]?.scoped).toEqual([
+      expect.objectContaining({ scopeLabel: "Opus", usedPercent: 80 }),
+      sonnet,
+      fable,
+      session,
+    ]);
+  });
+
+  it.each(["limits", "model_scoped"])("honors an explicit empty %s over named weeks", (list) => {
+    const check = claudeUsageCheckFromGetUsage(
+      answer({
+        seven_day: { utilization: 4, resets_at: weeklyResetsAt },
+        seven_day_opus: { utilization: 100, resets_at: weeklyResetsAt },
+        [list]: [],
+      }),
+      checkedAt,
+    );
+    expect(check._tag).toBe("Fresh");
+    expect(check).not.toHaveProperty("scopedUnknown");
+    expect(check).not.toHaveProperty("usage.limits.0.scoped");
   });
 
   it("keeps the last per-model windows when a reading does not say which exist", () => {
@@ -1063,6 +1244,46 @@ describe("carryClaudeAccountUsageForward", () => {
 });
 
 describe("preferNewerClaudeUsageReadings", () => {
+  it("does not restore an older token balance after a check lost proof of ownership", () => {
+    const probe = (at: string, utilization: number) => ({
+      ...normalizeClaudeAccountUsage(
+        { seven_day: { utilization, resets_at: "2026-07-10T00:00:00Z" }, model_scoped: [] },
+        at,
+      )!,
+      matchesChatAccount: true as const,
+    });
+    const cached = probe("2026-07-09T00:00:00.000Z", 25);
+    const exhausted = applyClaudeRateLimitInfoToAccountUsage(
+      cached,
+      {
+        rateLimitType: "seven_day",
+        utilization: 1,
+        resetsAt: Date.parse("2026-07-10T00:00:00Z") / 1000,
+      },
+      "2026-07-09T00:00:20.000Z",
+    )!;
+    // A probe already in flight may publish its old time with a newer window.
+    for (const previous of [exhausted, preferNewerClaudeUsageReadings(exhausted, cached)]) {
+      const display = carryClaudeAccountUsageForward(previous, Date.parse("2026-07-09T00:00:50Z"));
+      const retry = preferNewerClaudeUsageReadings(display, cached);
+      expect(retry?.limits[0]?.secondary?.usedPercent).toBe(100);
+      expect(retry?.matchesChatAccount).toBeUndefined();
+      expect(preferNewerClaudeUsageReadings(retry, cached)).toEqual(retry);
+      // The local token calendar is read separately, even if the probe is cached.
+      const tokenUsage = { checkedAt: "2026-07-09T00:01:00Z", dailyBuckets: [], summary: {} };
+      const updated = preferNewerClaudeUsageReadings(retry, { ...cached, tokenUsage });
+      expect(updated).toEqual({ ...retry, tokenUsage });
+      expect(
+        preferNewerClaudeUsageReadings(updated, {
+          ...cached,
+          tokenUsage: { ...tokenUsage, checkedAt: cached.checkedAt },
+        }),
+      ).toEqual(updated);
+      const confirmed = probe("2026-07-09T00:04:00.000Z", 100);
+      expect(preferNewerClaudeUsageReadings(retry, confirmed)).toEqual(confirmed);
+    }
+  });
+
   it("keeps a reading a chat reply published while the check was running", () => {
     const checkRead = normalizeClaudeAccountUsage(
       {
@@ -1266,6 +1487,7 @@ describe("Claude extra_usage, surface object scope, and overage events", () => {
         rate_limits_available: true,
         rate_limits: {
           five_hour: { utilization: 100, resets_at: "2026-07-09T05:00:00.000Z" },
+          model_scoped: [{ display_name: "Sonnet", utilization: null, resets_at: null }],
           extra_usage: {
             is_enabled: true,
             monthly_limit: 10000,
@@ -1279,6 +1501,7 @@ describe("Claude extra_usage, surface object scope, and overage events", () => {
     );
     expect(check._tag).toBe("Fresh");
     if (check._tag !== "Fresh") return;
+    expect(check.usage.pendingPlanRead).toBeUndefined();
     expect(check.usage.limits[0]?.extraUsage).toEqual({
       limit: "$100.00",
       used: "$24.00",

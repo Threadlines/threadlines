@@ -31,7 +31,7 @@ import {
   childrenArchivedWith,
   threadIsStillGoing,
 } from "./childThreadDecisions.ts";
-import { isContinueTrigger } from "./continueTurns.ts";
+import { isAutomaticContinue } from "./continueTurns.ts";
 import { isLinkFenced } from "./linkFence.ts";
 import { continuesPersonTurn, turnMessageOrigin } from "./turnOrigin.ts";
 
@@ -105,7 +105,7 @@ function startedByPerson(thread: OrchestrationThread): boolean {
   if (origin === "person") return true;
   if (origin === "automatic" && isQuestionAnswerMessageId(message.id)) return true;
   if (
-    (origin === "automatic" && isContinueTrigger(message.trigger)) ||
+    (origin === "automatic" && isAutomaticContinue(message)) ||
     (origin === "room_agent" && message.requestKind === "reply")
   ) {
     return continuesPersonTurn({

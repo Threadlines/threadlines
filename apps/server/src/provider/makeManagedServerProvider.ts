@@ -1,4 +1,4 @@
-import type { ServerProvider } from "@threadlines/contracts";
+import type { ServerProvider, ServerProviderAccountUsage } from "@threadlines/contracts";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
@@ -39,6 +39,14 @@ function stripCheckedAt(snapshot: ServerProvider): ServerProvider {
           ...limit,
           ...(limit.primary ? { primary: { ...limit.primary, checkedAt: "" } } : {}),
           ...(limit.secondary ? { secondary: { ...limit.secondary, checkedAt: "" } } : {}),
+          ...(limit.scoped
+            ? { scoped: limit.scoped.map((window) => ({ ...window, checkedAt: "" })) }
+            : {}),
+          ...(limit.individualLimit
+            ? { individualLimit: { ...limit.individualLimit, checkedAt: "" } }
+            : {}),
+          ...(limit.extraUsage ? { extraUsage: { ...limit.extraUsage, checkedAt: "" } } : {}),
+          spendControlCheckedAt: undefined,
         })),
         ...(snapshot.accountUsage.tokenUsage
           ? { tokenUsage: { ...snapshot.accountUsage.tokenUsage, checkedAt: "" } }
@@ -54,6 +62,31 @@ function stripCheckedAt(snapshot: ServerProvider): ServerProvider {
 
 function sameBaseSnapshot(previous: ServerProvider, next: ServerProvider): boolean {
   return Equal.equals(stripCheckedAt(previous), stripCheckedAt(next));
+}
+
+/** Compare identical plans after reconciliation. Some windows are observed independently. */
+function hasNewerUsageReading(
+  previous: ServerProviderAccountUsage,
+  next: ServerProviderAccountUsage,
+): boolean {
+  if (next.limits.length === 0) return false;
+  if (next.checkedAt !== previous.checkedAt) {
+    return Date.parse(next.checkedAt) > Date.parse(previous.checkedAt);
+  }
+  const newer = (at: string | undefined, before: string | undefined) =>
+    at !== undefined && at !== before && Date.parse(at) > Date.parse(before ?? previous.checkedAt);
+  return next.limits.some((limit, i) => {
+    // sameBaseSnapshot has already matched limit and scoped-window order.
+    const prior = previous.limits[i];
+    return (
+      newer(limit.primary?.checkedAt, prior?.primary?.checkedAt) ||
+      newer(limit.secondary?.checkedAt, prior?.secondary?.checkedAt) ||
+      newer(limit.spendControlCheckedAt, prior?.spendControlCheckedAt) ||
+      newer(limit.individualLimit?.checkedAt, prior?.individualLimit?.checkedAt) ||
+      newer(limit.extraUsage?.checkedAt, prior?.extraUsage?.checkedAt) ||
+      limit.scoped?.some((window, j) => newer(window.checkedAt, prior?.scoped?.[j]?.checkedAt))
+    );
+  });
 }
 
 /** `now`, or a millisecond past `base` when the clock hasn't moved past it. */
@@ -227,11 +260,8 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
             const reconciled = input.reconcileSnapshot
               ? input.reconcileSnapshot(state.snapshot, checkedSnapshot)
               : checkedSnapshot;
-            // On a scheduled refresh whose base state didn't change (only
-            // `checkedAt` advanced), keep the current enriched snapshot so
-            // unchanged ticks don't wipe enrichments, rewrite caches, or
-            // broadcast full provider snapshots. Still re-run enrichment hourly
-            // so version advisories pick up new releases.
+            // Keep enrichment across timestamp-only ticks. Version advisories
+            // still run hourly, even if the provider reports identical quotas.
             if (
               isScheduled &&
               !settingsChanged &&
@@ -241,6 +271,27 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
               const enrichmentDue =
                 input.enrichSnapshot !== undefined &&
                 nowMs - state.lastEnrichedAtMs >= SCHEDULED_ENRICHMENT_INTERVAL_MS;
+              const usage = reconciled.accountUsage;
+              const previousUsage = state.lastBaseSnapshot.accountUsage;
+              // A new plan reading matters even when percentages haven't moved.
+              // Only the provider's own limit clocks count. A health check or a
+              // token-history scan cannot make cached readings current.
+              if (usage && previousUsage && hasNewerUsageReading(previousUsage, usage)) {
+                const snapshot = {
+                  ...state.snapshot,
+                  checkedAt: laterThan(state.snapshot.checkedAt, reconciled.checkedAt),
+                  accountUsage: usage,
+                };
+                return [
+                  [snapshot, state.enrichmentGeneration, enrichmentDue, true],
+                  {
+                    ...state,
+                    snapshot,
+                    lastBaseSnapshot: reconciled,
+                    lastEnrichedAtMs: enrichmentDue ? nowMs : state.lastEnrichedAtMs,
+                  },
+                ];
+              }
               return [
                 [state.snapshot, state.enrichmentGeneration, enrichmentDue, false],
                 enrichmentDue ? { ...state, lastEnrichedAtMs: nowMs } : state,

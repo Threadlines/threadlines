@@ -659,6 +659,14 @@ describe("agent thread action requests", () => {
         }),
       },
       {
+        session: session(CHILD, {
+          status: "ready",
+          activeTurnId: null,
+          lastErrorAt: now,
+          lastErrorUsageLimit: { window: "weekly", resetsAt: at(60), pendingSwitch: "only" },
+        }),
+      },
+      {
         goal: {
           threadId: CHILD,
           status: "paused",
@@ -775,6 +783,30 @@ describe("agent thread action requests", () => {
     expect(threadIn(restored.model, CHILD).archivedAt).toBeNull();
     expect(threadIn(restored.model, taken).archivedAt).toBeNull();
     expect(threadIn(restored.model, sibling).archivedAt).toEqual(now);
+  });
+
+  it("checks who started the turn before proposing an action after an automatic switch", async () => {
+    const switched = userMessage("switch", {
+      composer: undefined,
+      trigger: "accountSwitch",
+      agentModels: {
+        primary: {
+          modelSelection: model,
+          nameIndex: 1,
+          automaticSwitchFrom: ProviderInstanceId.make("other-account"),
+        },
+      },
+    });
+    const person = userMessage();
+    const scheduled = userMessage("scheduled-run:task-1:slot", { composer: undefined });
+    const direct = active({ messages: [person, switched] });
+    const automated = active({ messages: [person, scheduled, switched] });
+    for (const action of ["archive", "delete"] as const) {
+      const request = ask(CHILD, action);
+      const asked = await run(readModel([direct, settled(CHILD)]), request);
+      expect(asked.events.map((event) => event.type)).toEqual(["thread.activity-appended"]);
+      expect(await refused(readModel([automated, settled(CHILD)]), request)).toBe(true);
+    }
   });
 
   it("refuses scheduled turns running in an existing ordinary thread", async () => {

@@ -1,4 +1,5 @@
 import { hasLiveSideTurn } from "@threadlines/shared/sideTurns";
+import { usageContinuation, waitsForUsage } from "@threadlines/shared/usageLimits";
 import * as React from "react";
 import type {
   AgentThreadStatusWord,
@@ -60,6 +61,7 @@ export interface ThreadStatusPill {
     | "Answering"
     | "Checking back"
     | "Continues at reset"
+    | "Switching accounts"
     | "Goal Blocked"
     | "Goal Budget"
     | "Failed";
@@ -415,16 +417,16 @@ export function resolveThreadStatusPill(input: {
     return AWAITING_INPUT_PILL;
   }
 
-  // A usage limit stopped it and it continues once the limit resets: the row
-  // says when, like an agent checking back, not that it failed.
-  const continueAt = thread.session?.continueAtReset?.at ?? null;
-  if (continueAt !== null) {
+  // An automatic switch runs on the next sweep. Only a reset wait has a countdown.
+  const continuation = usageContinuation(thread.session);
+  if (continuation !== null) {
+    const switching = continuation.accountSwitch !== undefined;
     return {
-      label: "Continues at reset",
+      label: switching ? "Switching accounts" : "Continues at reset",
       colorClass: WAITING_STATUS_TONE,
       dotClass: THREAD_STATUS_DOT_CLASSES.cyan,
       pulse: false,
-      checkBackAt: continueAt,
+      ...(switching ? {} : { checkBackAt: continuation.at }),
     };
   }
 
@@ -532,6 +534,7 @@ const INBOX_STATUS_WORDS: Partial<Record<ThreadStatusPill["label"], string>> = {
   "Awaiting Input": "input",
   "Goal Blocked": "blocked",
   "Goal Budget": "budget",
+  "Switching accounts": "switching",
   Failed: "failed",
 };
 
@@ -1789,11 +1792,12 @@ const IN_FLIGHT: ReadonlySet<ThreadStatusPill["label"]> = new Set([
   "Starting",
   "Answering",
   "Waiting",
+  "Switching accounts",
 ]);
 
 /**
- * A child whose row shows work in flight (Working, Starting, Answering,
- * Waiting): what a family's summary line counts as working. What a Stop
+ * A child whose row shows work in flight, including an account switch:
+ * what a family's summary line counts as working. What a Stop
  * reaches is wider (threadMenu.logic.ts, `countThreadsToStop`).
  */
 export function isChildThreadWorking<T extends InboxFamilyStatus>(entry: T): boolean {
@@ -1834,7 +1838,7 @@ export function stillGoingInputOfSummary(
       (session?.pendingBackgroundTaskCount ?? 0) > 0 ||
       (session?.awaitedBackgroundTaskCount ?? 0) > 0,
     openRequestCount: (thread.awaitedChildThreadCount ?? 0) + (thread.pendingChildApproval ? 1 : 0),
-    waitsForReset: (session?.continueAtReset ?? null) !== null,
+    waitsForReset: waitsForUsage(session),
     sideAnswerRunning: hasLiveSideTurn(thread),
     checkBacks: thread.checkBacks,
   };

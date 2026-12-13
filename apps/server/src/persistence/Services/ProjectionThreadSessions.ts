@@ -19,6 +19,7 @@ import {
   ThreadId,
   ThreadParticipantId,
   TurnId,
+  UsageSwitchMode,
 } from "@threadlines/contracts";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -94,12 +95,15 @@ export const SetProjectionThreadSessionContinueAtResetInput = Schema.Struct({
 export type SetProjectionThreadSessionContinueAtResetInput =
   typeof SetProjectionThreadSessionContinueAtResetInput.Type;
 
-/** A thread waiting to continue after a usage limit, as the server's sweep reads it. */
+/** A switch is due on the next sweep. Only an actual reset wait is stored in continueAtReset. */
 export const ProjectionThreadContinueAtReset = Schema.Struct({
   threadId: ThreadId,
   lastErrorAt: IsoDateTime,
   providerInstanceId: Schema.NullOr(ProviderInstanceId),
-  continueAtReset: OrchestrationContinueAtReset,
+  continueAtReset: Schema.Struct({
+    ...OrchestrationContinueAtReset.fields,
+    accountSwitch: Schema.optionalKey(UsageSwitchMode),
+  }),
 });
 export type ProjectionThreadContinueAtReset = typeof ProjectionThreadContinueAtReset.Type;
 
@@ -134,8 +138,8 @@ export interface ProjectionThreadSessionRepositoryShape {
   ) => Effect.Effect<void, ProjectionRepositoryError>;
 
   /**
-   * Set or clear the wait to continue after a usage limit, if the session
-   * still holds the failure `lastErrorAt` names.
+   * Consume any pending switch and set or clear the reset wait in one write,
+   * only if the session still holds the failure `lastErrorAt` names.
    */
   readonly setContinueAtReset: (
     input: SetProjectionThreadSessionContinueAtResetInput,

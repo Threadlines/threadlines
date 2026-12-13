@@ -1,12 +1,18 @@
 import {
+  ApprovalRequestId,
   ChildRequestBatchId,
   ChildRequestId,
   CommandId,
   DEFAULT_PROVIDER_INTERACTION_MODE,
+  EnvironmentId,
+  EventId,
   MessageId,
   ProjectId,
+  ProviderDriverKind,
   ProviderInstanceId,
   ThreadId,
+  ThreadMoveId,
+  ThreadMoveRequestId,
   TurnId,
   type OrchestrationCommand,
   type OrchestrationReadModel,
@@ -18,9 +24,12 @@ import {
 import * as Effect from "effect/Effect";
 import { describe, expect, it } from "vite-plus/test";
 
+import { getClaudeModelCapabilities } from "../provider/Layers/ClaudeProvider.ts";
 import { childDeliveryForTurnEnd, isHeldByContinueAtReset } from "./childThreadDelivery.ts";
 import { decideOrchestrationCommand } from "./decider.ts";
 import { projectEvent } from "./projector.ts";
+import { turnMessageOrigin } from "./turnOrigin.ts";
+import { UsageRouting, type UsageRoutingSnapshot, type UsageRoutingState } from "./usageRouting.ts";
 
 const now = "2026-01-01T00:00:00.000Z";
 const threadId = ThreadId.make("thread-retry");
@@ -672,9 +681,79 @@ describe("decider turn retry", () => {
   });
 });
 
+const primary = ProviderInstanceId.make("claudeAgent");
+const alternate = ProviderInstanceId.make("alternate");
+const refuseSwitch = (target: ThreadId, messageId: MessageId) =>
+  ({
+    type: "thread.continue-at-reset.skip",
+    commandId: CommandId.make("refuse-switch"),
+    threadId: target,
+    messageId,
+    restoreReset: { chainEpoch: 0, detail: "The account was no longer eligible." },
+    createdAt: "2026-01-01T00:00:15.000Z",
+  }) as const;
+const routing = (used = 89, hours = 13): UsageRoutingSnapshot => {
+  const nowMs = Date.parse(now);
+  return {
+    nowMs,
+    accounts: [
+      { instanceId: primary },
+      { instanceId: alternate, capPercent: 90, modelCaps: { Fable: 90 } },
+    ],
+    providers: [primary, alternate].map((instanceId) => {
+      const usedPercent = instanceId === primary ? 40 : used;
+      const weekly = {
+        usedPercent,
+        remainingPercent: 100 - usedPercent,
+        windowDurationMins: 10_080,
+        resetsAt: nowMs + (instanceId === primary ? 140 : hours) * 3_600_000,
+      };
+      return {
+        instanceId,
+        driver: ProviderDriverKind.make("claudeAgent"),
+        continuation: { groupKey: "shared" },
+        enabled: true,
+        installed: true,
+        status: "ready",
+        version: null,
+        checkedAt: now,
+        auth: { status: "authenticated", email: instanceId + "@example.invalid" },
+        accountUsage: {
+          source: "claude-oauth-usage",
+          checkedAt: now,
+          primaryLimitId: "claude",
+          limits: [
+            { limitId: "claude", secondary: weekly, scoped: [{ ...weekly, scopeLabel: "Fable" }] },
+          ],
+        },
+        models: [
+          { slug: "claude-fable-5", name: "Claude Fable 5", isCustom: false, capabilities: null },
+        ],
+        slashCommands: [],
+        skills: [],
+      };
+    }),
+  };
+};
+
+const decideWithUsage = (
+  readModel: OrchestrationReadModel,
+  command: OrchestrationCommand,
+  snapshot: UsageRoutingState,
+) =>
+  Effect.runPromise(
+    decideOrchestrationCommand({ command, readModel }).pipe(
+      Effect.provideService(UsageRouting, Effect.succeed(snapshot)),
+    ),
+  );
+
 describe("decider continue at reset", () => {
-  const run = async (readModel: OrchestrationReadModel, command: OrchestrationCommand) => {
-    const decided = await Effect.runPromise(decideOrchestrationCommand({ command, readModel }));
+  const run = async (
+    readModel: OrchestrationReadModel,
+    command: OrchestrationCommand,
+    snapshot: UsageRoutingState = null,
+  ) => {
+    const decided = await decideWithUsage(readModel, command, snapshot);
     const events = Array.isArray(decided) ? decided : [decided];
     let projected = readModel;
     for (const event of events) {
@@ -713,6 +792,1194 @@ describe("decider continue at reset", () => {
       messageId: MessageId.make(`message-continue-${createdAt}`),
       createdAt,
     }) as const;
+
+  const send = {
+    type: "thread.turn.start",
+    commandId: CommandId.make("send-on-pool"),
+    threadId,
+    message: {
+      messageId: MessageId.make("message-pool"),
+      role: "user",
+      text: "Finish the test",
+      attachments: [],
+    },
+    composer: "typed",
+    runtimeMode: "full-access",
+    interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+    createdAt: now,
+  } as const;
+
+  it("picks 13 hours before 5 days 20 hours on a send, preserving thread, model and user message", async () => {
+    const before = makeReadModel(typed(makeThread()));
+    const picked = await run(before, send, routing());
+    expect(picked.events).toContainEqual(
+      expect.objectContaining({
+        type: "thread.turn-start-requested",
+        payload: expect.objectContaining({
+          threadId,
+          messageId: send.message.messageId,
+          requireSharedHistory: true,
+          modelSelection: { ...makeThread().modelSelection, instanceId: alternate },
+          runtimeMode: send.runtimeMode,
+          interactionMode: send.interactionMode,
+        }),
+      }),
+    );
+    expect(picked.readModel.threads[0]?.messages.at(-1)?.text).toBe(send.message.text);
+    expect(picked.readModel.threads[0]?.messages.at(-1)?.trigger).toBeUndefined();
+    expect(picked.readModel.threads[0]?.modelSelection.instanceId).toBe(alternate);
+    expect(
+      picked.readModel.threads[0]?.messages.at(-1)?.agentModels?.primary?.automaticSwitchFrom,
+    ).toBe(primary);
+    const blocked = await run(before, send, routing(90));
+    expect(Object.values(blocked.readModel.threads[0]?.sentModels ?? {})).toEqual([
+      makeThread().modelSelection,
+    ]);
+    const atFive = await run(before, send, routing(90, 5));
+    expect(atFive.readModel.threads[0]?.sentModels).toEqual(
+      picked.readModel.threads[0]?.sentModels,
+    );
+    // First sends without a composer stamp are also routed.
+    const { composer: _composer, ...first } = send;
+    const firstSend = await run(
+      makeReadModel(typed(makeThread({ messages: [] }))),
+      first,
+      routing(),
+    );
+    expect(Object.values(firstSend.readModel.threads[0]?.sentModels ?? {})).toEqual([
+      { ...makeThread().modelSelection, instanceId: alternate },
+    ]);
+    expect(
+      firstSend.readModel.threads[0]?.messages.at(-1)?.agentModels?.primary?.automaticSwitchFrom,
+    ).toBeUndefined();
+  });
+
+  it("refuses an enrolled send with no eligible account while leaving a manual send unchanged", async () => {
+    const before = makeReadModel(typed(makeThread()));
+    await expect(run(before, send, { ...routing(), providers: [] })).rejects.toThrow(
+      "No compatible account",
+    );
+    expect((await run(before, send)).session?.status).toBe("starting");
+  });
+
+  it("stays on the bound account instead of switching when a stale draft matches a busy thread", async () => {
+    const before = makeReadModel(
+      makeThread({
+        session: {
+          ...failedSession,
+          providerInstanceId: alternate,
+          pendingBackgroundTaskCount: 1,
+        },
+      }),
+    );
+    // Draft still points at primary while the thread is already bound to alternate.
+    // Staying on alternate is not a switch and must succeed despite background work.
+    const stayed = await run(
+      before,
+      { ...send, modelSelection: makeThread().modelSelection },
+      routing(89),
+    );
+    expect(stayed.events).toContainEqual(
+      expect.objectContaining({
+        type: "thread.turn-start-requested",
+        payload: expect.objectContaining({
+          modelSelection: { ...makeThread().modelSelection, instanceId: alternate },
+        }),
+      }),
+    );
+    // When alternate hits its cap and the thread is idle, returning to primary requires shared history.
+    const idle = makeReadModel(
+      makeThread({
+        session: { ...failedSession, providerInstanceId: alternate },
+      }),
+    );
+    const returned = await run(
+      idle,
+      { ...send, modelSelection: makeThread().modelSelection },
+      routing(90),
+    );
+    expect(returned.events).toContainEqual(
+      expect.objectContaining({
+        type: "thread.turn-start-requested",
+        payload: expect.objectContaining({
+          modelSelection: makeThread().modelSelection,
+          requireSharedHistory: true,
+        }),
+      }),
+    );
+  });
+
+  it("validates an explicit fork on its chosen account without silently changing history", async () => {
+    const thread = makeThread();
+    const before = makeReadModel(thread);
+    const message = thread.messages[0]!;
+    const modelSelection = { ...thread.modelSelection, instanceId: alternate };
+    const fork = {
+      ...send,
+      type: "thread.fork",
+      threadId: ThreadId.make("fork"),
+      sourceThreadId: threadId,
+      sourceMessageId: message.id,
+      modelSelection,
+      workspaceMode: "current",
+      includeAttachments: true,
+      projectId: thread.projectId,
+      title: "Fork",
+      branch: null,
+      worktreePath: null,
+      providerContext: "first ask",
+      providerAttachments: [],
+      forkContext: {
+        sourceThreadId: threadId,
+        sourceThreadTitle: thread.title,
+        sourceMessageId: message.id,
+        sourceMessageRole: message.role,
+        sourceMessageText: message.text,
+        sourceMessageCreatedAt: now,
+        workspaceMode: "current",
+        includedMessageCount: 1,
+        includedToolSummaryCount: 0,
+        includedAttachmentCount: 0,
+        omittedAttachmentCount: 0,
+        contextText: "first ask",
+        attachments: [],
+        modelSelection,
+        createdAt: now,
+      },
+    } as const;
+    await expect(run(before, fork, routing(90))).rejects.toThrow("usage cap");
+    const accepted = await run(before, fork, routing(90, 5));
+    expect(
+      accepted.readModel.threads.find((thread) => thread.id === fork.threadId)?.messages[0]
+        ?.agentModels?.primary?.modelSelection,
+    ).toEqual(modelSelection);
+    expect(
+      accepted.events.find((event) => event.type === "thread.turn-start-requested")?.payload,
+    ).toMatchObject({ usageBinding: { sourceInstanceId: alternate }, modelSelection });
+  });
+
+  it("keeps implicit replies, retries and reset sends on a manually chosen account outside the pool", async () => {
+    const current = typed(makeThread());
+    const chosen = { ...current.modelSelection, instanceId: alternate };
+    const pool = { ...routing(), accounts: [{ instanceId: primary, capPercent: 40 }] };
+    const switched = await run(
+      makeReadModel(current),
+      {
+        ...send,
+        trigger: "accountSwitch",
+        modelSelection: chosen,
+      },
+      pool,
+    );
+    const manual = switched.readModel.threads[0]!;
+    expect(manual.modelSelection.instanceId).toBe(primary);
+    expect(manual.sentModels?.primary).toEqual(chosen);
+    const before = makeReadModel({
+      ...manual,
+      session: { ...failedSession, providerInstanceId: alternate },
+    });
+    const { composer: _composer, ...implicit } = send;
+    const result = await run(
+      before,
+      {
+        ...implicit,
+        message: { ...implicit.message, messageId: MessageId.make("question-answer:one") },
+        answering: ApprovalRequestId.make("one"),
+        sentFrom: { kind: "computer" as const },
+      },
+      pool,
+    );
+    const retry = await run(before, retryCommand, pool);
+    const hit = limitHit(true, "2026-01-01T00:00:06.000Z");
+    const waiting = await run(
+      before,
+      {
+        ...hit,
+        session: { ...hit.session, providerInstanceId: alternate },
+      },
+      pool,
+    );
+    expect(waiting.session?.lastErrorUsageLimit?.pendingSwitch).toBeUndefined();
+    const reset = await run(
+      waiting.readModel,
+      fire(hit.createdAt, "2026-01-01T05:01:00.000Z"),
+      pool,
+    );
+    const invalid = { blocked: [primary] };
+    const invalidReply = await run(
+      before,
+      {
+        ...implicit,
+        message: { ...implicit.message, messageId: MessageId.make("manual-after-invalid") },
+      },
+      invalid,
+    );
+    const invalidReset = await run(
+      waiting.readModel,
+      fire(hit.createdAt, "2026-01-01T05:01:00.000Z"),
+      invalid,
+    );
+    for (const { events } of [result, retry, reset, invalidReply, invalidReset]) {
+      const payload = events.find((event) => event.type === "thread.turn-start-requested")?.payload;
+      expect(payload).toMatchObject({ modelSelection: chosen });
+      expect(payload).not.toHaveProperty("usageBinding");
+      expect(payload).not.toHaveProperty("requireSharedHistory");
+    }
+  });
+
+  it("lets a reply move with the question it answers, keeping unrelated prompts open", async () => {
+    const question = (id: string) => ({
+      id: EventId.make(id),
+      kind: "user-input.requested",
+      tone: "info" as const,
+      summary: "Which approach?",
+      payload: { requestId: id, responseMode: "message", isBlocking: false, questions: [] },
+      turnId: null,
+      createdAt: now,
+    });
+    const before = makeReadModel({ ...typed(makeThread()), activities: [question("one")] });
+    const { composer: _composer, ...first } = send;
+    const reply = {
+      ...first,
+      message: { ...first.message, messageId: MessageId.make("question-answer:one") },
+      answering: ApprovalRequestId.make("one"),
+      sentFrom: { kind: "computer" as const },
+    };
+    for (const command of [reply, send]) {
+      const result = await run(before, command, routing());
+      expect(
+        result.events.find((event) => event.type === "thread.turn-start-requested")?.payload,
+      ).toMatchObject({ requireSharedHistory: true, modelSelection: { instanceId: alternate } });
+    }
+    const unrelated = makeReadModel({
+      ...typed(makeThread()),
+      activities: [question("one"), question("two")],
+    });
+    // When the bound account is still eligible, a busy thread stays on it rather than blocking.
+    const stayed = await run(unrelated, reply, routing());
+    expect(
+      stayed.events.find((event) => event.type === "thread.turn-start-requested")?.payload,
+    ).toMatchObject({ modelSelection: { instanceId: primary } });
+    // When the bound account is capped and a switch is required, busy prompts still refuse.
+    const primaryCapped = {
+      ...routing(),
+      accounts: [{ instanceId: primary, capPercent: 30 }, ...routing().accounts.slice(1)],
+    };
+    await expect(run(unrelated, reply, primaryCapped)).rejects.toThrow("pending work");
+    const blocking = makeReadModel({
+      ...typed(makeThread()),
+      activities: [
+        {
+          ...question("one"),
+          payload: { requestId: "one", questions: [], isBlocking: true },
+        },
+      ],
+    });
+    await expect(run(blocking, reply, primaryCapped)).rejects.toThrow("pending work");
+    await expect(run(blocking, send, primaryCapped)).rejects.toThrow("pending work");
+  });
+
+  it("routes Implement on its own open plan and continues the user's implementation after a limit", async () => {
+    const thread = makeThread();
+    const plan = {
+      id: "plan-to-build",
+      turnId: thread.latestTurn!.turnId,
+      planMarkdown: "Build this",
+      implementedAt: null,
+      implementationThreadId: null,
+      dismissedAt: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+    const before = makeReadModel({ ...thread, session: null, proposedPlans: [plan] });
+    const { composer: _composer, ...first } = send;
+    const implement = {
+      ...first,
+      sourceProposedPlan: { threadId, planId: plan.id },
+      sentFrom: { kind: "computer" as const },
+    };
+    // Chatting while a plan is open stays on primary when eligible, and refuses only if primary is capped.
+    const chatStayed = await run(before, send, routing());
+    expect(
+      chatStayed.events.find((event) => event.type === "thread.turn-start-requested")?.payload,
+    ).toMatchObject({ modelSelection: { instanceId: primary } });
+    const primaryCapped = {
+      ...routing(),
+      accounts: [{ instanceId: primary, capPercent: 30 }, ...routing().accounts.slice(1)],
+    };
+    await expect(run(before, send, primaryCapped)).rejects.toThrow("pending work");
+    const picked = await run(before, implement, routing());
+    expect(
+      picked.events.find((event) => event.type === "thread.turn-start-requested")?.payload,
+    ).toMatchObject({
+      usageBinding: { sourceInstanceId: primary },
+      modelSelection: { instanceId: alternate },
+    });
+    const started = picked.readModel.threads[0]!;
+    expect(started.messages.at(-1)?.composer).toBeUndefined();
+    const afterStart = makeReadModel({
+      ...started,
+      proposedPlans: [{ ...plan, implementedAt: now }],
+    });
+    const hit = limitHit(false);
+    const stopped = await run(
+      afterStart,
+      {
+        ...hit,
+        session: { ...hit.session, providerInstanceId: alternate },
+      },
+      routing(),
+    );
+    expect(stopped.session?.lastErrorUsageLimit?.pendingSwitch).toBe("only");
+  });
+
+  it.each(["starting", "running"] as const)(
+    "does not send past a cap on a second direct start while %s",
+    async (status) => {
+      const before = makeReadModel({
+        ...typed(makeThread()),
+        session: { ...failedSession, providerInstanceId: alternate, status },
+      });
+      const direct = {
+        ...send,
+        modelSelection: { ...makeThread().modelSelection, instanceId: alternate },
+      };
+      await expect(run(before, direct, routing(90))).rejects.toThrow("still working");
+      await expect(run(before, direct, routing(89))).rejects.toThrow("still working");
+      // The feature remains opt-in. Explicit starts outside the pool keep their original handling.
+      expect(
+        (await run(before, direct)).events.some(
+          (event) => event.type === "thread.turn-start-requested",
+        ),
+      ).toBe(true);
+    },
+  );
+
+  it("rechecks a queued send overtaking a switch while the old session still says starting", async () => {
+    const armed = await run(makeReadModel(typed(makeThread())), limitHit(false), routing());
+    const attempt = fire(armed.session!.lastErrorAt!, "2026-01-01T00:00:05.000Z");
+    const starting = await run(armed.readModel, attempt, routing());
+    const queued = await run(
+      starting.readModel,
+      {
+        ...send,
+        modelSelection: makeThread().modelSelection,
+        createdAt: "2026-01-01T00:00:06.000Z",
+      },
+      routing(),
+    );
+    const skipped = await run(queued.readModel, {
+      type: "thread.continue-at-reset.skip",
+      commandId: CommandId.make("skip-switch"),
+      threadId,
+      messageId: attempt.messageId,
+      createdAt: "2026-01-01T00:00:07.000Z",
+    });
+    const drain = {
+      type: "thread.follow-up.send-queued",
+      commandId: CommandId.make("drain-switch"),
+      threadId,
+      messageId: send.message.messageId,
+      createdAt: "2026-01-01T00:00:08.000Z",
+    } as const;
+    const sent = await run(skipped.readModel, drain, routing());
+    expect(
+      sent.events.find((event) => event.type === "thread.turn-start-requested")?.payload,
+    ).toMatchObject({
+      usageBinding: { sourceInstanceId: primary },
+      requireSharedHistory: true,
+      modelSelection: { instanceId: alternate },
+    });
+    await expect(run(skipped.readModel, drain, { ...routing(), providers: [] })).rejects.toThrow(
+      "No compatible account",
+    );
+  });
+
+  it("checks caps and preserves the existing message on Retry and Resend", async () => {
+    const before = makeReadModel(makeThread());
+    for (const type of ["thread.turn.retry", "thread.turn.resend"] as const) {
+      const command = { ...retryCommand, type, messageId: MessageId.make("message-user-2") };
+      const picked = await run(before, command, routing());
+      expect(picked.events).toContainEqual(
+        expect.objectContaining({
+          type: "thread.turn-start-requested",
+          payload: expect.objectContaining({
+            messageId: "message-user-2",
+            modelSelection: { ...makeThread().modelSelection, instanceId: alternate },
+            requireSharedHistory: true,
+          }),
+        }),
+      );
+      expect(picked.readModel.threads[0]?.messages).toHaveLength(3);
+      const blocked = {
+        ...routing(90),
+        accounts: [{ instanceId: primary, capPercent: 40 }, ...routing().accounts.slice(1)],
+      };
+      await expect(run(before, command, blocked)).rejects.toThrow("usage cap");
+    }
+  });
+
+  it.each(["thread.turn.retry", "thread.turn.resend"] as const)(
+    "does not return to the account used by %s after the next account hits a limit",
+    async (type) => {
+      const previous = typed(makeThread());
+      const messageId = MessageId.make("message-user-2");
+      const before = makeReadModel({
+        ...previous,
+        session: failedSession,
+        messages: previous.messages.map((message) =>
+          message.id === messageId
+            ? {
+                ...message,
+                agentModels: { primary: { modelSelection: previous.modelSelection, nameIndex: 1 } },
+              }
+            : message,
+        ),
+      });
+      const pool = routing();
+      const third = ProviderInstanceId.make("third");
+      const snapshot = {
+        ...pool,
+        accounts: [
+          { instanceId: primary, capPercent: 40 },
+          ...pool.accounts.slice(1),
+          { instanceId: third },
+        ],
+        providers: [
+          ...pool.providers,
+          {
+            ...pool.providers[0]!,
+            instanceId: third,
+            auth: { status: "authenticated" as const, email: "third@example.invalid" },
+          },
+        ],
+      };
+      const retry = await run(before, { ...retryCommand, type, messageId }, snapshot);
+      const retried = retry.readModel.threads[0]!;
+      expect(retried.sentModels?.primary?.instanceId).toBe(alternate);
+      expect(retried.messages.at(-1)?.agentModels?.primary?.modelSelection.instanceId).toBe(
+        primary,
+      );
+      const hitOn = (providerInstanceId: ProviderInstanceId, at: string) => {
+        const hit = limitHit(false, at);
+        return { ...hit, session: { ...hit.session, providerInstanceId } };
+      };
+      const hit = await run(
+        retry.readModel,
+        hitOn(alternate, "2026-01-01T00:00:06.000Z"),
+        snapshot,
+      );
+      expect(hit.session?.lastErrorUsageLimit?.pendingSwitch).toBe("only");
+      const switched = await run(
+        hit.readModel,
+        fire(hit.session!.lastErrorAt!, "2026-01-01T00:00:07.000Z"),
+        snapshot,
+      );
+      expect(switched.readModel.threads[0]?.sentModels?.primary?.instanceId).toBe(third);
+      expect(
+        switched.readModel.threads[0]?.messages.at(-1)?.agentModels?.primary?.automaticSwitchFrom,
+      ).toBe(alternate);
+      // The cache still shows room on the retry account. It failed in this chain.
+      const stopped = await run(
+        switched.readModel,
+        hitOn(third, "2026-01-01T00:00:08.000Z"),
+        snapshot,
+      );
+      expect(stopped.session?.lastErrorUsageLimit?.pendingSwitch).toBeUndefined();
+      expect(stopped.session?.continueAtReset).toBeUndefined();
+    },
+  );
+
+  it("never retries a capped account merely because a short session reset", async () => {
+    const snapshot = {
+      ...routing(90),
+      accounts: [{ instanceId: primary, capPercent: 40 }, ...routing().accounts.slice(1)],
+    };
+    const armed = await run(makeReadModel(typed(makeThread())), limitHit(true), snapshot);
+    expect(armed.session?.lastErrorUsageLimit?.pendingSwitch).toBeUndefined();
+    const attempt = fire(armed.session!.lastErrorAt!, "2026-01-01T05:01:00.000Z");
+    const refused = await run(armed.readModel, attempt, snapshot);
+    expect(refused.session?.continueAtReset).toEqual({ resetsAt, at: "2026-01-01T05:06:00.000Z" });
+    expect(refused.events.some((event) => event.type === "thread.turn-start-requested")).toBe(
+      false,
+    );
+    const otherOpened = await run(armed.readModel, attempt, routing(90, 5));
+    expect(otherOpened.events).toContainEqual(
+      expect.objectContaining({
+        type: "thread.turn-start-requested",
+        payload: expect.objectContaining({
+          modelSelection: { ...makeThread().modelSelection, instanceId: alternate },
+          requireSharedHistory: true,
+        }),
+      }),
+    );
+  });
+
+  it("rechecks the alternate at dispatch and does not opt the user into a later retry", async () => {
+    for (const fallback of [false, true]) {
+      const armed = await run(makeReadModel(typed(makeThread())), limitHit(fallback), routing());
+      expect(armed.session?.continueAtReset).toBeUndefined();
+      expect(armed.session?.lastErrorUsageLimit?.pendingSwitch).toBe(fallback ? "orReset" : "only");
+      const attempt = fire(armed.session!.lastErrorAt!, "2026-01-01T00:00:05.000Z");
+      const expired = await run(armed.readModel, attempt, routing(90));
+      expect(expired.session?.lastErrorUsageLimit?.pendingSwitch).toBeUndefined();
+      expect(expired.session?.continueAtReset).toEqual(
+        fallback ? { resetsAt, at: "2026-01-01T05:01:00.000Z" } : undefined,
+      );
+      expect(expired.events.some((event) => event.type === "thread.turn-start-requested")).toBe(
+        false,
+      );
+      const disabled = await run(armed.readModel, attempt, null);
+      expect(disabled.session?.continueAtReset).toEqual(expired.session?.continueAtReset);
+    }
+  });
+
+  it("continues once on the other account and ignores superseded failures", async () => {
+    const before = makeReadModel(typed(makeThread()));
+    const armed = await run(before, limitHit(false), routing());
+    const attempt = fire(armed.session!.lastErrorAt!, "2026-01-01T00:00:05.000Z");
+    const switched = await run(armed.readModel, attempt, routing());
+    const message = switched.readModel.threads[0]!.messages.at(-1)!;
+    expect(message).toMatchObject({
+      trigger: "accountSwitch",
+      agentModels: { primary: { automaticSwitchFrom: primary } },
+      text: "Continue where you left off.",
+    });
+    expect(turnMessageOrigin({ message })).toBe("automatic");
+    expect(switched.events).toContainEqual(
+      expect.objectContaining({
+        type: "thread.turn-start-requested",
+        payload: expect.objectContaining({
+          requireSharedHistory: true,
+          modelSelection: { ...makeThread().modelSelection, instanceId: alternate },
+        }),
+      }),
+    );
+    await expect(run(switched.readModel, attempt, routing())).rejects.toThrow("no longer waiting");
+    const superseded = await run(armed.readModel, send, routing());
+    await expect(run(superseded.readModel, attempt, routing())).rejects.toThrow(
+      "no longer waiting",
+    );
+    const stopped = await run(armed.readModel, {
+      type: "thread.continue-at-reset.set",
+      commandId: CommandId.make("cancel-switch"),
+      threadId,
+      enabled: false,
+      lastErrorAt: attempt.lastErrorAt,
+      createdAt: attempt.createdAt,
+    });
+    await expect(run(stopped.readModel, attempt, routing())).rejects.toThrow("no longer waiting");
+  });
+
+  it("blocks unreadable caps only on accounts that may be affected", async () => {
+    const before = makeReadModel(typed(makeThread()));
+    for (const blocked of [null, [primary]]) {
+      await expect(run(before, send, { blocked })).rejects.toThrow("Couldn't check account limits");
+      await expect(run(makeReadModel(makeThread()), retryCommand, { blocked })).rejects.toThrow(
+        "Couldn't check account limits",
+      );
+    }
+    expect((await run(before, send, { blocked: [alternate] })).session?.status).toBe("starting");
+  });
+
+  it("keeps a reset wait cancellable through stale capped readings or unreadable caps", async () => {
+    const armed = await run(makeReadModel(typed(makeThread())), limitHit(true));
+    const at = "2026-01-01T05:01:00.000Z";
+    const staleCapped: UsageRoutingSnapshot = {
+      ...routing(),
+      nowMs: Date.parse(at),
+      accounts: [{ instanceId: primary, capPercent: 90 }, ...routing().accounts.slice(1)],
+    };
+    for (const snapshot of [staleCapped, { blocked: [primary] }]) {
+      const deferred = await run(armed.readModel, fire(armed.session!.lastErrorAt!, at), snapshot);
+      expect(deferred.session?.continueAtReset).toEqual({
+        resetsAt,
+        at: "2026-01-01T05:06:00.000Z",
+      });
+      expect(deferred.events.map((event) => event.type)).toEqual(["thread.continue-at-reset-set"]);
+      const next = fire(armed.session!.lastErrorAt!, deferred.session!.continueAtReset!.at);
+      const resumed = await run(deferred.readModel, next, routing(90));
+      expect(resumed.session?.status).toBe("starting");
+      expect(resumed.session?.continueAtReset).toBeUndefined();
+      const cancelled = await run(deferred.readModel, {
+        type: "thread.continue-at-reset.set",
+        commandId: CommandId.make("cancel-after-waking"),
+        threadId,
+        lastErrorAt: next.lastErrorAt,
+        enabled: false,
+        createdAt: "2026-01-01T05:02:00.000Z",
+      });
+      await expect(run(cancelled.readModel, next, routing())).rejects.toThrow("no longer waiting");
+    }
+    // An uncapped account does not stall on a stale reading after its reset passes.
+    const uncappedResumed = await run(armed.readModel, fire(armed.session!.lastErrorAt!, at), {
+      ...routing(),
+      nowMs: Date.parse(at),
+    });
+    expect(uncappedResumed.session?.status).toBe("starting");
+    expect(uncappedResumed.session?.continueAtReset).toBeUndefined();
+  });
+
+  it("cancels a preparing automatic switch cleanly and rejects cancel once running", async () => {
+    const armed = await run(makeReadModel(typed(makeThread())), limitHit(true), routing());
+    const attempt = fire(armed.session!.lastErrorAt!, "2026-01-01T00:00:05.000Z");
+    const preparing = await run(armed.readModel, attempt, routing());
+    expect(preparing.readModel.threads[0]?.modelSelection.instanceId).toBe(alternate);
+    const cancelled = await run(preparing.readModel, {
+      type: "thread.continue-at-reset.set",
+      commandId: CommandId.make("cancel-preparing-switch"),
+      threadId,
+      enabled: false,
+      lastErrorAt: attempt.lastErrorAt,
+      createdAt: "2026-01-01T00:00:06.000Z",
+    });
+    const afterCancel = cancelled.readModel.threads[0]!;
+    expect(afterCancel.agentRequests.chainEpoch).toBe(
+      preparing.readModel.threads[0]!.agentRequests.chainEpoch + 1,
+    );
+    expect(afterCancel.messages.at(-1)).toMatchObject({ id: attempt.messageId, notSent: true });
+    expect(afterCancel.modelSelection.instanceId).toBe(primary);
+    expect(afterCancel.session?.status).toBe("ready");
+    expect(cancelled.events.some((event) => event.type === "thread.session-stop-requested")).toBe(
+      true,
+    );
+    // Once the provider accepted the turn, cancel must not report false success.
+    const running = makeReadModel({
+      ...preparing.readModel.threads[0]!,
+      session: { ...preparing.session!, status: "running", activeTurnId: TurnId.make("live-turn") },
+    });
+    await expect(
+      run(running, {
+        type: "thread.continue-at-reset.set",
+        commandId: CommandId.make("cancel-running-switch"),
+        threadId,
+        enabled: false,
+        lastErrorAt: attempt.lastErrorAt,
+        createdAt: "2026-01-01T00:00:07.000Z",
+      }),
+    ).rejects.toThrow("already working again");
+  });
+
+  it("re-arms a cut-off preparing switch on restart even after alternate bound, without excluding the untried target", async () => {
+    for (const continueAfterUsageLimits of [false, true]) {
+      const armed = await run(
+        makeReadModel(typed(makeThread())),
+        limitHit(continueAfterUsageLimits),
+        routing(),
+      );
+      const attempt = fire(armed.session!.lastErrorAt!, "2026-01-01T00:00:05.000Z");
+      const preparing = await run(armed.readModel, attempt, routing());
+      // Simulate replacement session B having already bound while still starting (preserving limit stamps).
+      const afterBind = makeReadModel({
+        ...preparing.readModel.threads[0]!,
+        session: { ...preparing.session!, providerInstanceId: alternate },
+      });
+      const rearmed = await run(afterBind, {
+        type: "thread.continue-at-reset.skip",
+        commandId: CommandId.make(`restart-rearm-${continueAfterUsageLimits}`),
+        threadId,
+        messageId: attempt.messageId,
+        restoreReset: {
+          chainEpoch: afterBind.threads[0]!.agentRequests.chainEpoch,
+          detail: "Server restarted before the switch started.",
+          rearmSwitch: continueAfterUsageLimits ? "orReset" : "only",
+        },
+        createdAt: "2026-01-01T00:00:08.000Z",
+      });
+      expect(rearmed.readModel.threads[0]?.messages.at(-1)?.notSent).toBe(true);
+      expect(rearmed.readModel.threads[0]?.modelSelection.instanceId).toBe(primary);
+      expect(rearmed.session?.lastErrorUsageLimit?.pendingSwitch).toBe(
+        continueAfterUsageLimits ? "orReset" : "only",
+      );
+      // Even though session.providerInstanceId is already alternate, nextUsageAccount
+      // must pick alternate on the re-armed switch instead of falling back to waiting.
+      const retried = await run(
+        rearmed.readModel,
+        fire(rearmed.session!.lastErrorAt!, "2026-01-01T00:00:09.000Z"),
+        routing(),
+      );
+      expect(
+        retried.events.find((event) => event.type === "thread.turn-start-requested")?.payload,
+      ).toMatchObject({ modelSelection: { instanceId: alternate } });
+    }
+  });
+
+  it.each([
+    { hours: 13, reset: false },
+    { hours: 150, reset: true },
+  ])(
+    "remembers spent accounts through restart when the active account resets in $hours hours",
+    async ({ hours, reset }) => {
+      const began = await run(
+        makeReadModel(typed(makeThread({ messages: [] }))),
+        send,
+        routing(90),
+      );
+      const first = limitHit(reset);
+      const armed = await run(began.readModel, first, routing());
+      const switched = await run(
+        armed.readModel,
+        fire(first.createdAt, "2026-01-01T00:00:05.000Z"),
+        routing(),
+      );
+      const thread = switched.readModel.threads[0]!;
+      expect(thread.sentModels?.primary?.instanceId).toBe(alternate);
+      const interrupted = makeReadModel({
+        ...thread,
+        session: { ...thread.session!, status: "interrupted", providerInstanceId: alternate },
+      });
+      // The source still looks usable in the snapshot despite the provider's refusal.
+      const resumed = await run(
+        interrupted,
+        {
+          type: "thread.restart.continue",
+          commandId: CommandId.make("restart-switch"),
+          threadId,
+          turnId: TurnId.make("cut"),
+          participantId: null,
+          waitingOnUser: false,
+          continueAfterRestart: true,
+          messageId: MessageId.make("resume-switch"),
+          activityId: EventId.make("resume-note"),
+          createdAt: "2026-01-01T00:00:07.000Z",
+        },
+        routing(89, hours),
+      );
+      const current = resumed.readModel.threads[0]!;
+      expect(current.messages.at(-1)?.trigger).toBe("serverRestart");
+      expect(current.sentModels?.primary?.instanceId).toBe(alternate);
+      const hit = limitHit(false, "2026-01-01T00:00:10.000Z");
+      const ended = await run(
+        resumed.readModel,
+        { ...hit, session: { ...hit.session, providerInstanceId: alternate } },
+        routing(),
+      );
+      expect(ended.session?.lastErrorUsageLimit).toEqual(hit.usageLimit);
+      expect(ended.session?.continueAtReset).toEqual(
+        reset ? { resetsAt, at: "2026-01-01T05:01:00.000Z" } : undefined,
+      );
+    },
+  );
+
+  const restart = {
+    type: "thread.restart.continue",
+    commandId: CommandId.make("restart-attempt"),
+    threadId,
+    turnId: TurnId.make("cut"),
+    participantId: null,
+    waitingOnUser: false,
+    continueAfterRestart: true,
+    messageId: MessageId.make("restart-message"),
+    activityId: EventId.make("restart-note"),
+    createdAt: now,
+  } as const;
+
+  it.each(["thread.turn.interrupt", "thread.session.stop"] as const)(
+    "%s invalidates a switched restart even after its session is ready",
+    async (type) => {
+      const before = makeReadModel({
+        ...typed(makeThread()),
+        session: { ...failedSession, status: "interrupted" },
+      });
+      const resumed = await run(before, restart, routing());
+      const thread = resumed.readModel.threads[0]!;
+      expect(thread.messages.at(-1)).toMatchObject({
+        trigger: "serverRestart",
+        agentModels: { primary: { automaticSwitchFrom: primary } },
+      });
+      const ready = makeReadModel({
+        ...thread,
+        session: { ...thread.session!, status: "ready", providerInstanceId: alternate },
+      });
+      const stopped = await run(ready, {
+        type,
+        commandId: CommandId.make("stop-restart"),
+        threadId,
+        createdAt: "2026-01-01T00:00:10.000Z",
+      });
+      expect(stopped.readModel.threads[0]?.agentRequests.chainEpoch).toBe(
+        thread.agentRequests.chainEpoch + 1,
+      );
+      expect(stopped.session?.continueAtReset).toBeUndefined();
+    },
+  );
+
+  it("shows the restart interruption when cap checks still refuse the continue", async () => {
+    const before = makeReadModel({
+      ...typed(makeThread()),
+      session: { ...failedSession, status: "interrupted" },
+    });
+    const refused = await run(before, restart, { ...routing(), providers: [] });
+    expect(refused.events).toMatchObject([
+      {
+        type: "thread.activity-appended",
+        payload: {
+          activity: {
+            kind: "provider.session.restart-interrupted",
+            payload: { detail: expect.stringContaining("No compatible account") },
+          },
+        },
+      },
+    ]);
+  });
+
+  it("honors Stop and session stop before a pending switch fires", async () => {
+    for (const type of ["thread.turn.interrupt", "thread.session.stop"] as const) {
+      const armed = await run(makeReadModel(typed(makeThread())), limitHit(true), routing());
+      expect(armed.session?.lastErrorUsageLimit?.pendingSwitch).toBe("orReset");
+      const stopped = await run(armed.readModel, {
+        type,
+        threadId,
+        commandId: CommandId.make("stop-switch"),
+        createdAt: "2026-01-01T00:00:05.000Z",
+      });
+      expect(stopped.session?.lastErrorUsageLimit?.pendingSwitch).toBeUndefined();
+      expect(stopped.session?.continueAtReset).toBeUndefined();
+      await expect(
+        run(
+          stopped.readModel,
+          fire(armed.session!.lastErrorAt!, "2026-01-01T00:00:06.000Z"),
+          routing(),
+        ),
+      ).rejects.toThrow("no longer waiting");
+    }
+  });
+
+  it("carries Fable 5.2 Max and Ultracode through a switch and waits at the end of the chain", async () => {
+    const slug = "claude-fable-5-2";
+    const modelSelection = {
+      instanceId: primary,
+      model: slug,
+      options: [
+        { id: "effort", value: "max" },
+        { id: "ultracode", value: true },
+      ],
+    };
+    const snapshot = {
+      ...routing(),
+      providers: routing().providers.map((provider) => ({
+        ...provider,
+        models: [{ ...provider.models[0]!, slug, capabilities: getClaudeModelCapabilities(slug) }],
+      })),
+    };
+    const armed = await run(
+      makeReadModel(typed(makeThread({ modelSelection }))),
+      limitHit(true),
+      snapshot,
+    );
+    const switched = await run(
+      armed.readModel,
+      fire(armed.session!.lastErrorAt!, "2026-01-01T00:00:05.000Z"),
+      snapshot,
+    );
+    expect(switched.readModel.threads[0]!.messages.at(-1)!.agentModels?.primary).toMatchObject({
+      automaticSwitchFrom: primary,
+      resetAfterSwitch: resetsAt,
+      modelSelection: { ...modelSelection, instanceId: alternate },
+    });
+    const hit = limitHit(true, "2026-01-01T00:00:10.000Z");
+    const ended = await run(
+      switched.readModel,
+      { ...hit, session: { ...hit.session, providerInstanceId: alternate } },
+      snapshot,
+    );
+    expect(ended.session?.lastErrorUsageLimit?.pendingSwitch).toBeUndefined();
+    expect(ended.session?.continueAtReset).toEqual({ resetsAt, at: "2026-01-01T05:01:00.000Z" });
+  });
+
+  it("keeps an explicit thread reset armed across an account change even with the global setting off", async () => {
+    const first = limitHit(false);
+    const limited = await run(makeReadModel(typed(makeThread())), first);
+    const waiting = await run(limited.readModel, {
+      type: "thread.continue-at-reset.set",
+      commandId: CommandId.make("retry-once"),
+      threadId,
+      enabled: true,
+      lastErrorAt: first.createdAt,
+      createdAt: "2026-01-01T00:00:05.000Z",
+    });
+    const switched = await run(
+      waiting.readModel,
+      fire(first.createdAt, "2026-01-01T05:01:00.000Z"),
+      routing(),
+    );
+    expect(switched.readModel.threads[0]?.messages.at(-1)?.trigger).toBe("accountSwitch");
+    const hit = limitHit(false, "2026-01-01T05:02:00.000Z");
+    const next = "2026-01-01T10:00:00.000Z";
+    const ended = await run(
+      switched.readModel,
+      {
+        ...hit,
+        usageLimit: { ...hit.usageLimit, resetsAt: next },
+        session: { ...hit.session, providerInstanceId: alternate },
+      },
+      routing(),
+    );
+    expect(ended.session?.continueAtReset).toEqual({
+      resetsAt: next,
+      at: "2026-01-01T10:01:00.000Z",
+    });
+  });
+
+  it("restores only a consented, still-current switch before dispatch", async () => {
+    const before = makeReadModel(typed(makeThread()));
+    const first = limitHit(true);
+    const armed = await run(before, first, routing());
+    const attempt = fire(first.createdAt, "2026-01-01T00:00:05.000Z");
+    const switched = await run(armed.readModel, attempt, routing());
+    const refuse = refuseSwitch(threadId, attempt.messageId);
+    const restored = await run(switched.readModel, refuse);
+    const messages = restored.readModel.threads[0]!.messages;
+    expect(messages.at(-1)).toMatchObject({ id: attempt.messageId, notSent: true });
+    expect(restored.readModel.threads[0]!.sentModels?.primary).toEqual(makeThread().modelSelection);
+    expect(restored.session).toMatchObject({
+      status: "ready",
+      lastError: refuse.restoreReset.detail,
+      lastErrorAt: refuse.createdAt,
+      continueAtReset: { resetsAt, at: "2026-01-01T05:01:00.000Z" },
+    });
+    expect(restored.session?.lastErrorUsageLimit?.pendingSwitch).toBeUndefined();
+    expect(restored.events.some((event) => event.type === "thread.turn-start-requested")).toBe(
+      false,
+    );
+    await expect(run(restored.readModel, refuse)).rejects.toThrow();
+    const noConsent = await run(before, limitHit(false), routing());
+    const only = await run(noConsent.readModel, attempt, routing());
+    await expect(run(only.readModel, refuse)).rejects.toThrow("cannot return");
+    for (const type of ["thread.turn.interrupt", "thread.session.stop"] as const) {
+      const stopped = await run(switched.readModel, {
+        type,
+        threadId,
+        commandId: CommandId.make("stop-preparation"),
+        createdAt: "2026-01-01T00:00:12.000Z",
+      });
+      await expect(run(stopped.readModel, refuse)).rejects.toThrow("cannot return");
+    }
+    const superseded = await run(switched.readModel, {
+      ...send,
+      createdAt: "2026-01-01T00:00:12.000Z",
+    });
+    expect(superseded.readModel.threads[0]?.queuedFollowUps).toMatchObject([
+      { messageId: send.message.messageId, overtakes: attempt.messageId },
+    ]);
+    await expect(run(superseded.readModel, refuse)).rejects.toThrow("cannot return");
+    const running = makeReadModel({
+      ...switched.readModel.threads[0]!,
+      session: { ...switched.session!, status: "running", activeTurnId: TurnId.make("accepted") },
+    });
+    await expect(run(running, refuse)).rejects.toThrow("cannot return");
+    await expect(run(switched.readModel, { ...refuse, createdAt: resetsAt })).rejects.toThrow(
+      "cannot return",
+    );
+  });
+
+  it("requires shared history to return after preparing the other account but refusing the send", async () => {
+    const armed = await run(makeReadModel(typed(makeThread())), limitHit(true), routing());
+    const attempt = fire(armed.session!.lastErrorAt!, "2026-01-01T00:00:05.000Z");
+    const switched = await run(armed.readModel, attempt, routing());
+    const prepared = makeReadModel({
+      ...switched.readModel.threads[0]!,
+      session: {
+        ...switched.session!,
+        status: "ready",
+        providerInstanceId: alternate,
+        lastError: null,
+      },
+    });
+    const refusal = refuseSwitch(threadId, attempt.messageId);
+    const restored = await run(prepared, refusal);
+    expect(restored.session?.providerInstanceId).toBe(alternate);
+    expect(restored.session?.lastErrorUsageLimit?.retryInstanceId).toBe(primary);
+    const retry = fire(refusal.createdAt, "2026-01-01T05:01:00.000Z");
+    const resumed = await run(restored.readModel, retry, routing(90));
+    expect(resumed.session?.lastErrorUsageLimit?.retryInstanceId).toBeUndefined();
+    expect(
+      resumed.events.find((event) => event.type === "thread.turn-start-requested")?.payload,
+    ).toMatchObject({
+      modelSelection: makeThread().modelSelection,
+      requireSharedHistory: true,
+      usageBinding: { sourceInstanceId: alternate },
+    });
+    expect(resumed.readModel.threads[0]?.messages.at(-1)?.trigger).toBe("usageLimitReset");
+    // The alternate can become eligible again, but its unsent attempt
+    // never established conversation history for the resumed turn.
+    const sameRuntime = await run(restored.readModel, retry, routing());
+    expect(
+      sameRuntime.events.find((event) => event.type === "thread.turn-start-requested")?.payload,
+    ).toMatchObject({
+      modelSelection: { ...makeThread().modelSelection, instanceId: alternate },
+      requireSharedHistory: true,
+      usageBinding: { sourceInstanceId: primary },
+    });
+    expect(sameRuntime.readModel.threads[0]?.messages.at(-1)).toMatchObject({
+      trigger: "accountSwitch",
+      agentModels: { primary: { automaticSwitchFrom: primary } },
+    });
+    for (const snapshot of [
+      null,
+      { ...routing(90), accounts: [{ instanceId: primary }] },
+      { blocked: [alternate] },
+    ]) {
+      const waiting = await run(restored.readModel, retry, snapshot);
+      expect(waiting.session?.lastErrorUsageLimit?.retryInstanceId).toBe(primary);
+      expect(waiting.session?.continueAtReset?.at).toBe("2026-01-01T05:06:00.000Z");
+      expect(waiting.events.map((event) => event.type)).toEqual(["thread.continue-at-reset-set"]);
+    }
+  });
+
+  it("move commands cancel both pending and preparing automatic switches", async () => {
+    const common = {
+      threadId,
+      commandId: CommandId.make("move-with-switch"),
+      target: { environmentId: EnvironmentId.make("another"), label: "Another computer" },
+      agent: makeThread().modelSelection,
+      createdAt: "2026-01-01T00:00:06.000Z",
+    };
+    for (const type of ["thread.move.queue", "thread.move.start"] as const) {
+      const armed = await run(makeReadModel(typed(makeThread())), limitHit(true), routing());
+      const moved = await run(
+        armed.readModel,
+        type === "thread.move.queue"
+          ? {
+              ...common,
+              type,
+              requestId: ThreadMoveRequestId.make("move-request"),
+              mode: "when-done",
+              requestedBy: { kind: "user" },
+            }
+          : { ...common, type, transferId: ThreadMoveId.make("move-start") },
+      );
+      expect(moved.session?.lastErrorUsageLimit?.pendingSwitch).toBeUndefined();
+      expect(moved.session?.continueAtReset).toBeUndefined();
+    }
+    // Stop-and-move while a switch is preparing bumps chainEpoch and marks the message notSent.
+    const armed = await run(makeReadModel(typed(makeThread())), limitHit(true), routing());
+    const attempt = fire(armed.session!.lastErrorAt!, "2026-01-01T00:00:05.000Z");
+    const preparing = await run(armed.readModel, attempt, routing());
+    const stopNow = await run(preparing.readModel, {
+      ...common,
+      type: "thread.move.queue",
+      requestId: ThreadMoveRequestId.make("move-stop-now"),
+      mode: "stop-now",
+      requestedBy: { kind: "user" },
+    });
+    expect(stopNow.readModel.threads[0]?.agentRequests.chainEpoch).toBe(
+      preparing.readModel.threads[0]!.agentRequests.chainEpoch + 1,
+    );
+    expect(stopNow.readModel.threads[0]?.messages.at(-1)).toMatchObject({
+      id: attempt.messageId,
+      notSent: true,
+    });
+    // Switching a queued when-done move to stop-now also cancels a preparing switch.
+    const queuedWhenDone = await run(preparing.readModel, {
+      ...common,
+      type: "thread.move.queue",
+      requestId: ThreadMoveRequestId.make("move-when-done"),
+      mode: "when-done",
+      requestedBy: { kind: "user" },
+    });
+    const escalated = await run(queuedWhenDone.readModel, {
+      type: "thread.move.set-mode",
+      commandId: CommandId.make("move-escalate"),
+      threadId,
+      requestId: ThreadMoveRequestId.make("move-when-done"),
+      mode: "stop-now",
+      createdAt: "2026-01-01T00:00:07.000Z",
+    });
+    expect(escalated.readModel.threads[0]?.agentRequests.chainEpoch).toBe(
+      queuedWhenDone.readModel.threads[0]!.agentRequests.chainEpoch + 1,
+    );
+    expect(escalated.readModel.threads[0]?.messages.at(-1)?.notSent).toBe(true);
+  });
+
+  it("never accepts a switch marker from a provider or rearms a cancelled failure", async () => {
+    const before = makeReadModel(typed(makeThread()));
+    const hit = limitHit(false);
+    const reported = {
+      ...hit.usageLimit,
+      pendingSwitch: "orReset" as const,
+      retryInstanceId: alternate,
+    };
+    const repeated = {
+      ...hit,
+      session: { ...hit.session, lastErrorUsageLimit: reported },
+      usageLimit: reported,
+    };
+    const off = await run(before, repeated);
+    expect(off.session?.lastErrorUsageLimit).toEqual(hit.usageLimit);
+    const waiting = await run(before, hit, routing());
+    const again = await run(waiting.readModel, repeated);
+    expect(again.session?.lastErrorUsageLimit?.pendingSwitch).toBe("only");
+    const cancelled = await run(again.readModel, {
+      type: "thread.continue-at-reset.set",
+      commandId: CommandId.make("cancel-before-another-reading"),
+      threadId,
+      lastErrorAt: hit.createdAt,
+      enabled: false,
+      createdAt: "2026-01-01T00:00:05.000Z",
+    });
+    const later = await run(cancelled.readModel, repeated, routing());
+    expect(later.session?.lastErrorUsageLimit).toEqual(hit.usageLimit);
+    expect(later.session?.continueAtReset).toBeUndefined();
+  });
+
+  it("clears the switch when the user explicitly chooses a reset or archives the thread", async () => {
+    const hit = limitHit(false);
+    const waiting = await run(makeReadModel(typed(makeThread())), hit, routing());
+    const chosen = await run(waiting.readModel, {
+      type: "thread.continue-at-reset.set",
+      commandId: CommandId.make("switch-to-reset"),
+      threadId,
+      lastErrorAt: hit.createdAt,
+      enabled: true,
+      createdAt: "2026-01-01T00:00:05.000Z",
+    });
+    expect(chosen.session?.lastErrorUsageLimit).toEqual(hit.usageLimit);
+    expect(chosen.session?.continueAtReset).toEqual({ resetsAt, at: "2026-01-01T05:01:00.000Z" });
+    const archived = await run(waiting.readModel, {
+      type: "thread.archive",
+      commandId: CommandId.make("archive-before-switch"),
+      threadId,
+    });
+    expect(archived.session?.lastErrorUsageLimit?.pendingSwitch).toBeUndefined();
+    await expect(
+      run(archived.readModel, fire(hit.createdAt, "2026-01-01T00:00:06.000Z"), routing()),
+    ).rejects.toThrow("no longer waiting");
+  });
+
+  it("leaves an unknown reset, a stopped turn, and a busy session alone", async () => {
+    const hit = limitHit(false);
+    const before = makeReadModel(typed(makeThread()));
+    const unknown = await run(
+      before,
+      { ...hit, usageLimit: { window: "weekly", resetsAt: null } },
+      routing(),
+    );
+    expect(unknown.session?.continueAtReset).toBeUndefined();
+    expect(unknown.session?.lastErrorUsageLimit?.pendingSwitch).toBeUndefined();
+    const stopped = await run(
+      makeReadModel({
+        ...typed(makeThread()),
+        session: {
+          ...failedSession,
+          status: "running",
+          activeTurnId: TurnId.make("interrupted"),
+          stopRequestedTurnId: TurnId.make("interrupted"),
+        },
+      }),
+      hit,
+      routing(),
+    );
+    expect(stopped.session?.continueAtReset).toBeUndefined();
+    expect(stopped.session?.lastErrorUsageLimit?.pendingSwitch).toBeUndefined();
+    const busy = await run(
+      before,
+      { ...hit, session: { ...hit.session, pendingBackgroundTaskCount: 1 } },
+      routing(),
+    );
+    expect(busy.session?.continueAtReset).toBeUndefined();
+    expect(busy.session?.lastErrorUsageLimit?.pendingSwitch).toBeUndefined();
+  });
 
   it("waits for a limit the user's own turn hit only when the setting is on", async () => {
     const off = await run(makeReadModel(typed(makeThread())), limitHit(false));
@@ -922,8 +2189,9 @@ describe("a usage limit pauses a thread an agent started", () => {
 
   function model(
     overrides: {
-      readonly requestStatus?: "running" | "awaiting_background";
+      readonly requestStatus?: "queued" | "running" | "awaiting_background";
       readonly typed?: boolean;
+      readonly answeringTurnId?: TurnId;
     } = {},
   ): OrchestrationReadModel {
     const parent = makeThread({
@@ -945,6 +2213,7 @@ describe("a usage limit pauses a thread an agent started", () => {
             status: overrides.requestStatus ?? "running",
             childThreadId: childId,
             childMessageId: askId,
+            ...(overrides.answeringTurnId ? { answeringTurnId: overrides.answeringTurnId } : {}),
             ...(overrides.requestStatus === "awaiting_background"
               ? { candidateTurnId: turnId }
               : {}),
@@ -985,8 +2254,12 @@ describe("a usage limit pauses a thread an agent started", () => {
     return { ...makeReadModel(parent), threads: [parent, child] };
   }
 
-  const run = async (readModel: OrchestrationReadModel, command: OrchestrationCommand) => {
-    const decided = await Effect.runPromise(decideOrchestrationCommand({ command, readModel }));
+  const run = async (
+    readModel: OrchestrationReadModel,
+    command: OrchestrationCommand,
+    snapshot: UsageRoutingSnapshot | null = null,
+  ) => {
+    const decided = await decideWithUsage(readModel, command, snapshot);
     const events = Array.isArray(decided) ? decided : [decided];
     let projected = readModel;
     for (const event of events) {
@@ -1025,6 +2298,210 @@ describe("a usage limit pauses a thread an agent started", () => {
       pendingMessageId,
       awaitedBackgroundTaskCount: 0,
     });
+
+  it("remembers all attempts when a queued child request needs three accounts", async () => {
+    const before = model({ requestStatus: "queued" });
+    const queued = {
+      ...before,
+      threads: before.threads.map((child) =>
+        child.id !== childId
+          ? child
+          : {
+              ...child,
+              session: null,
+              latestTurn: null,
+              queuedFollowUps: [
+                {
+                  messageId: askId,
+                  text: child.messages[0]!.text,
+                  attachments: [],
+                  fromThread: { kind: "request" as const, requestId, threadId: parentId },
+                  runtimeMode: child.runtimeMode,
+                  interactionMode: child.interactionMode,
+                  createdAt: now,
+                },
+              ],
+            },
+      ),
+    };
+    const drained = await run(
+      queued,
+      {
+        type: "thread.follow-up.send-queued",
+        commandId: CommandId.make("child-drain"),
+        threadId: childId,
+        messageId: askId,
+        createdAt: now,
+      },
+      routing(90),
+    );
+    const pool = routing();
+    const third = ProviderInstanceId.make("third");
+    const snapshot = {
+      ...pool,
+      accounts: [...pool.accounts, { instanceId: third }],
+      providers: [
+        ...pool.providers,
+        {
+          ...pool.providers[0]!,
+          instanceId: third,
+          auth: { status: "authenticated" as const, email: "third@example.invalid" },
+        },
+      ],
+    };
+    let current = drained.readModel;
+    for (const [index, id] of [primary, alternate, third].entries()) {
+      const child = threadIn(current, childId);
+      const hit = limitHit(false, "2026-01-01T00:00:" + (10 + index * 2) + ".000Z");
+      const stopped = await run(
+        current,
+        {
+          ...hit,
+          session: { ...hit.session, providerInstanceId: id },
+        },
+        snapshot,
+      );
+      const session = threadIn(stopped.readModel, childId).session!;
+      if (id === third) {
+        expect(session.continueAtReset).toBeUndefined();
+        expect(session.lastErrorUsageLimit?.pendingSwitch).toBeUndefined();
+        break;
+      }
+      expect(session.lastErrorUsageLimit?.pendingSwitch).toBe("only");
+      const fired = await run(
+        stopped.readModel,
+        {
+          type: "thread.continue-at-reset.fire",
+          threadId: childId,
+          commandId: CommandId.make("child-switch-" + index),
+          messageId: MessageId.make("child-continue-" + index),
+          lastErrorAt: session.lastErrorAt!,
+          createdAt: "2026-01-01T00:00:" + (11 + index * 2) + ".000Z",
+        },
+        snapshot,
+      );
+      current = fired.readModel;
+      expect(openRequests(current)).toHaveLength(1);
+      expect(
+        threadIn(current, childId).messages.at(-1)?.agentModels?.primary?.modelSelection.instanceId,
+      ).toBe(id === primary ? alternate : third);
+      expect(child.messages.at(-1)?.agentModels?.primary?.modelSelection.instanceId).toBe(id);
+    }
+  });
+
+  it("automatically switches an attached helper without settling or duplicating the parent's request", async () => {
+    const armed = await run(model({ answeringTurnId: turnId }), limitHit(false), routing());
+    const session = threadIn(armed.readModel, childId).session!;
+    expect(session.lastErrorUsageLimit?.pendingSwitch).toBe("only");
+    expect(turnEnded(armed.readModel, askId)).toBeNull();
+    const messageId = MessageId.make("automatic-continue");
+    const fired = await run(
+      armed.readModel,
+      {
+        type: "thread.continue-at-reset.fire",
+        commandId: CommandId.make("automatic"),
+        threadId: childId,
+        lastErrorAt: session.lastErrorAt!,
+        messageId,
+        createdAt: "2026-01-01T00:00:10.000Z",
+      },
+      routing(),
+    );
+    expect(openRequests(fired.readModel)).toMatchObject([
+      { requestId, status: "running", childMessageId: messageId },
+    ]);
+    const child = threadIn(fired.readModel, childId);
+    expect(child.messages.at(-1)?.trigger).toBe("accountSwitch");
+    expect(child.messages.at(-1)?.agentModels?.primary?.automaticSwitchFrom).toBe(primary);
+    expect(child.childRequests.owedReports ?? []).toHaveLength(0);
+    // The failed turn's final delivery may run after the sweeper fired
+    // but before the replacement turn has acquired its own provider ID.
+    expect(turnEnded(fired.readModel, askId)).toBeNull();
+    expect(openRequests(fired.readModel)[0]?.answeringTurnId).toBeUndefined();
+    expect(
+      childDeliveryForTurnEnd({
+        owned: openRequests(fired.readModel),
+        child,
+        end: { turnId: TurnId.make("new"), outcome: "completed" },
+        pendingMessageId: messageId,
+        awaitedBackgroundTaskCount: 0,
+      }),
+    ).toMatchObject({ type: "thread.child-request.settle", outcome: "answered" });
+  });
+
+  it("consumes a rejected switch even when an older child thread is still being set up", async () => {
+    for (const fallback of [false, true]) {
+      const armed = await run(model({ typed: true }), limitHit(fallback), routing());
+      const before = armed.readModel;
+      const parent = threadIn(before, parentId);
+      const child = threadIn(before, childId);
+      const starting = {
+        ...openRequests(before)[0]!,
+        kind: "start" as const,
+        status: "starting" as const,
+      };
+      const current = {
+        ...before,
+        threads: [
+          { ...parent, childRequests: { ...parent.childRequests, open: [starting] } },
+          child,
+        ],
+      };
+      expect(child.session?.lastErrorUsageLimit?.pendingSwitch).toBe(fallback ? "orReset" : "only");
+      const settled = await run(
+        current,
+        {
+          type: "thread.continue-at-reset.fire",
+          commandId: CommandId.make("rejected-switch"),
+          threadId: childId,
+          lastErrorAt: child.session!.lastErrorAt!,
+          messageId: MessageId.make("rejected"),
+          createdAt: "2026-01-01T00:00:10.000Z",
+        },
+        routing(),
+      );
+      const session = threadIn(settled.readModel, childId).session!;
+      expect(session.lastErrorUsageLimit?.pendingSwitch).toBeUndefined();
+      expect(session.continueAtReset).toEqual(
+        fallback ? { resetsAt, at: "2026-01-01T05:01:00.000Z" } : undefined,
+      );
+      expect(settled.events.map((event) => event.type)).toEqual(["thread.continue-at-reset-set"]);
+    }
+  });
+
+  it("keeps the parent's request held during the fallback after an unsent switch", async () => {
+    const armed = await run(model({ answeringTurnId: turnId }), limitHit(true), routing());
+    const attempt = {
+      type: "thread.continue-at-reset.fire",
+      commandId: CommandId.make("try-child-switch"),
+      threadId: childId,
+      lastErrorAt: threadIn(armed.readModel, childId).session!.lastErrorAt!,
+      messageId: MessageId.make("replacement"),
+      createdAt: "2026-01-01T00:00:10.000Z",
+    } as const;
+    const switched = await run(armed.readModel, attempt, routing());
+    const refusal = refuseSwitch(childId, attempt.messageId);
+    const waiting = await run(switched.readModel, refusal);
+    expect(openRequests(waiting.readModel)).toHaveLength(1);
+    expect(
+      isHeldByContinueAtReset(
+        threadIn(waiting.readModel, childId),
+        openRequests(waiting.readModel)[0]!,
+      ),
+    ).toBe(true);
+    const next = {
+      ...attempt,
+      commandId: CommandId.make("resume-child"),
+      messageId: MessageId.make("resumed"),
+      lastErrorAt: refusal.createdAt,
+      createdAt: "2026-01-01T05:01:00.000Z",
+    };
+    const resumed = await run(waiting.readModel, next, routing(90));
+    expect(openRequests(resumed.readModel)).toMatchObject([
+      { requestId, childMessageId: next.messageId, status: "running" },
+    ]);
+    expect(threadIn(resumed.readModel, childId).messages.at(-1)?.trigger).toBe("usageLimitReset");
+  });
 
   it("holds the request through the wait and answers it with the continue", async () => {
     const off = await run(model(), limitHit(false));

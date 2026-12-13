@@ -213,6 +213,9 @@ Yes. Accounts added with `Add another Claude account` share your main Claude con
 so a thread moves between them and Claude resumes the full conversation, for example when one
 account hits its limit.
 
+To let Threadlines pick the account with the earliest weekly reset, see
+[Automatic account switching](automatic-account-switching.md).
+
 A Claude setup with its own separate folder (one you chose, or a custom `CLAUDE_CONFIG_DIR`) keeps
 its own history. Switching a thread to it still works, but Threadlines asks first: the new setup
 picks up from a recap of the conversation.

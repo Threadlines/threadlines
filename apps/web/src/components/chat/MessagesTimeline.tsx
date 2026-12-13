@@ -3278,15 +3278,24 @@ const MESSAGE_TRIGGER_LABELS: Record<MessageTrigger, string> = {
   serverRestart: "Sent after a restart",
 };
 
-function MessageTriggerLabel({
-  trigger,
-  notSent,
-}: {
-  trigger: MessageTrigger | undefined;
-  notSent: true | undefined;
-}) {
+function MessageTriggerLabel({ message }: { message: ChatMessage }) {
+  const { trigger, notSent } = message;
+  if (notSent) {
+    if (trigger === undefined) return null;
+    // A switch with a reset fallback may have failed during preparation.
+    const skipped = message.agentModels?.primary?.resetAfterSwitch !== undefined;
+    return <span>{skipped ? "Automatic switch skipped" : "Not sent: you wrote first"} ·</span>;
+  }
+  if (message.agentModels?.primary?.automaticSwitchFrom !== undefined) {
+    // Preparation can still fail. Report the account choice without claiming the turn ran.
+    const label =
+      trigger === "serverRestart"
+        ? "Automatic account switch after restart"
+        : "Automatic account switch";
+    return <span>{label} ·</span>;
+  }
   if (trigger === undefined) return null;
-  return <span>{notSent ? "Not sent: you wrote first" : MESSAGE_TRIGGER_LABELS[trigger]} ·</span>;
+  return <span>{MESSAGE_TRIGGER_LABELS[trigger]} ·</span>;
 }
 
 function UserMessageTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" }> }) {
@@ -3415,10 +3424,7 @@ function UserMessageTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "me
                   {canRetryFailedTurn && <RetryUserMessageButton />}
                 </div>
                 <p className={USER_MESSAGE_TIME_CLASS}>
-                  <MessageTriggerLabel
-                    trigger={row.message.trigger}
-                    notSent={row.message.notSent}
-                  />
+                  <MessageTriggerLabel message={row.message} />
                   <MessageSentFromGlyph sentFrom={row.message.sentFrom} />
                   {formatTimestamp(row.message.createdAt, ctx.timestampFormat)}
                 </p>

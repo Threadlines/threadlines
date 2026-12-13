@@ -10,6 +10,7 @@ import {
   resolveDoneTimestamp,
   getProjectSortTimestamp,
   hasUnseenCompletion,
+  inboxStatusWord,
   isContextMenuPointerDown,
   orderItemsByPreferredIds,
   THREAD_STATUS_DOT_CLASSES,
@@ -701,6 +702,25 @@ describe("resolveThreadStatusPill", () => {
         },
       }),
     ).toMatchObject({ label: "Continues at reset", checkBackAt: "2026-03-09T19:21:00.000Z" });
+    const switchingThread = {
+      ...limited,
+      latestUserMessageAt: "2026-03-09T10:00:00.000Z",
+      session: {
+        ...limited.session,
+        lastErrorAt: "2026-03-09T11:00:00.000Z",
+        lastErrorUsageLimit: {
+          window: "session",
+          resetsAt: "2026-03-09T19:20:00.000Z",
+          pendingSwitch: "only",
+        },
+      },
+    } as const;
+    const switching = resolveThreadStatusPill({ thread: switchingThread });
+    expect(switching?.label).toBe("Switching accounts");
+    expect(inboxStatusWord(switching)).toBe("switching");
+    expect(switching?.checkBackAt).toBeUndefined();
+    expect(resolveThreadAttention(switchingThread, switching)).toBe("working");
+    expect(canMarkThreadDone(switchingThread, { now: "2026-03-09T11:00:01.000Z" })).toBe(false);
   });
 
   it("does not keep working after the matching latest turn has completed", () => {

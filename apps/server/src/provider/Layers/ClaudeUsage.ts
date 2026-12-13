@@ -84,8 +84,7 @@ export type ClaudeUsageWindow = typeof ClaudeUsageWindow.Type;
 /**
  * Entry in the endpoint's generic `limits` array. Unscoped entries (`scope`
  * null) duplicate `five_hour`/`seven_day`; scoped entries describe limits
- * that only apply to part of the account's usage (e.g. one model's weekly
- * cap) and have no dedicated top-level field.
+ * that only apply to part of the account's usage (e.g. one model's weekly cap).
  */
 const ClaudeUsageLimitEntry = Schema.Struct({
   kind: Schema.optional(Schema.NullOr(Schema.String)),
@@ -145,12 +144,14 @@ const ClaudeModelScopedWindow = Schema.Struct({
 
 /**
  * The usage endpoint's body, as Claude Code passes it on in `get_usage`'s
- * `rate_limits`: the two main windows, the server's own rows (`limits`),
+ * `rate_limits`: the main and named windows, the server's own rows (`limits`),
  * Claude Code's per-model summary (`model_scoped`), and extra-usage spend.
  */
 const ClaudeOAuthUsageResponse = Schema.Struct({
   five_hour: Schema.optional(Schema.NullOr(ClaudeUsageWindow)),
   seven_day: Schema.optional(Schema.NullOr(ClaudeUsageWindow)),
+  seven_day_opus: Schema.optional(Schema.NullOr(ClaudeUsageWindow)),
+  seven_day_sonnet: Schema.optional(Schema.NullOr(ClaudeUsageWindow)),
   limits: Schema.optional(Schema.NullOr(Schema.Array(ClaudeUsageLimitEntry))),
   model_scoped: Schema.optional(Schema.NullOr(Schema.Array(ClaudeModelScopedWindow))),
   extra_usage: Schema.optional(Schema.NullOr(ClaudeExtraUsage)),
@@ -240,7 +241,7 @@ export function normalizeClaudeScopedUsageWindow(
 /**
  * The scoped windows of one reading: from the server's own rows when the body
  * carries them (they have labels, groups and severity), else from Claude
- * Code's per-model summary, whose windows are all weekly.
+ * Code's per-model summary. Only fall back to named weeks if both lists are absent.
  */
 function claudeScopedUsageWindows(
   payload: ClaudeOAuthUsageResponse,
@@ -250,7 +251,12 @@ function claudeScopedUsageWindows(
       .map((entry) => normalizeClaudeScopedUsageWindow(entry))
       .filter((window): window is ServerProviderScopedUsageWindow => window !== undefined);
   }
-  return (payload.model_scoped ?? []).flatMap((entry) => {
+  const weekly = payload.model_scoped ?? [
+    { ...payload.seven_day_opus, display_name: "Opus" },
+    { ...payload.seven_day_sonnet, display_name: "Sonnet" },
+  ];
+  return weekly.flatMap((entry) => {
+    if (!Number.isFinite(entry.utilization)) return [];
     const window = normalizeClaudeScopedUsageWindow({
       scope: { model: { display_name: entry.display_name ?? null } },
       percent: entry.utilization ?? null,
@@ -435,13 +441,23 @@ export function carryClaudeAccountUsageForward(
       },
     ];
   });
-  return limits.length > 0 || previous.tokenUsage ? { ...previous, limits } : undefined;
+  // A failed check or a restart can keep the meters but cannot verify the current chat login.
+  const { matchesChatAccount: _matchesChatAccount, ...display } = previous;
+  return limits.length > 0 || previous.tokenUsage ? { ...display, limits } : undefined;
 }
 
 function isNewerReading(candidate: string | undefined, than: string | undefined): boolean {
   const candidateMs = candidate === undefined ? Number.NaN : Date.parse(candidate);
   const thanMs = than === undefined ? Number.NaN : Date.parse(than);
   return Number.isFinite(candidateMs) && Number.isFinite(thanMs) && candidateMs > thanMs;
+}
+
+/** One model can have distinct session and weekly limits with the same label. */
+function sameClaudeScope(a: ServerProviderScopedUsageWindow, b: ServerProviderScopedUsageWindow) {
+  return (
+    a.windowDurationMins === b.windowDurationMins &&
+    a.scopeLabel.toLowerCase() === b.scopeLabel.toLowerCase()
+  );
 }
 
 /**
@@ -504,6 +520,31 @@ export function preferNewerClaudeUsageReadings(
   fresh: ServerProviderAccountUsage | undefined,
 ): ServerProviderAccountUsage | undefined {
   if (!previous || !fresh || previous.source !== fresh.source) return fresh;
+  if (previous.matchesChatAccount !== fresh.matchesChatAccount) {
+    // Never mix windows with different ownership proof. After a failed check,
+    // an older cached token probe must not reopen a newer exhausted window.
+    // Keep the unverified meters for display until the probe catches up.
+    if (
+      fresh.matchesChatAccount &&
+      previous.limits.some((limit) =>
+        [limit.primary, limit.secondary, limit.extraUsage, ...(limit.scoped ?? [])].some(
+          (window) =>
+            window && isNewerReading(window.checkedAt ?? previous.checkedAt, fresh.checkedAt),
+        ),
+      )
+    ) {
+      // Local token history has its own clock and cannot authorize a send.
+      if (
+        fresh.tokenUsage &&
+        (!previous.tokenUsage ||
+          isNewerReading(fresh.tokenUsage.checkedAt, previous.tokenUsage.checkedAt))
+      ) {
+        return { ...previous, tokenUsage: fresh.tokenUsage };
+      }
+      return previous;
+    }
+    return fresh;
+  }
   let changed = false;
   const limits = fresh.limits.map((limit) => {
     const earlier = previous.limits.find((candidate) => candidate.limitId === limit.limitId);
@@ -531,7 +572,7 @@ export function preferNewerClaudeUsageReadings(
       (window) =>
         pick(
           window,
-          earlier.scoped?.find((candidate) => candidate.scopeLabel === window.scopeLabel),
+          earlier.scoped?.find((candidate) => sameClaudeScope(candidate, window)),
         ) ?? window,
     );
     return {
@@ -579,9 +620,8 @@ const CLAUDE_RATE_LIMIT_EVENT_WINDOWS: Record<
 };
 
 /**
- * Per-model window types map onto the scoped windows the OAuth endpoint
- * reports. The event only carries the enum (no display label), so patches
- * apply to an existing scoped entry whose label matches — never create one.
+ * Per-model events identify a weekly model family, without the endpoint's
+ * display label. Only an unambiguous existing week can receive the update.
  */
 const CLAUDE_RATE_LIMIT_EVENT_SCOPED_KEYWORDS: Record<string, string> = {
   seven_day_opus: "opus",
@@ -734,6 +774,7 @@ function applyClaudeRateLimitWindow(
         source: "claude-oauth-usage",
         checkedAt,
         primaryLimitId: "claude",
+        pendingPlanRead: true,
         limits: [withClaudeUsageWindow({ limitId: "claude" }, windowTarget.field, nextWindow)],
       };
     }
@@ -744,6 +785,7 @@ function applyClaudeRateLimitWindow(
       return {
         ...current,
         checkedAt,
+        pendingPlanRead: true,
         limits: [
           ...current.limits,
           withClaudeUsageWindow({ limitId: "claude" }, windowTarget.field, nextWindow),
@@ -774,11 +816,17 @@ function applyClaudeRateLimitWindow(
   const scoped = existingLimit?.scoped;
   if (!existingLimit || !scoped) return undefined;
 
-  const scopedIndex = scoped.findIndex((window) =>
-    window.scopeLabel.toLowerCase().includes(scopedKeyword),
+  // A session can share the same family label and must keep its own reading.
+  const matches = scoped.filter(
+    (row) =>
+      row.windowDurationMins === SEVEN_DAY_WINDOW_MINS &&
+      row.scopeLabel
+        .trim()
+        .toLowerCase()
+        .replace(/^claude\s+/u, "") === scopedKeyword,
   );
-  const existingScoped = scopedIndex >= 0 ? scoped[scopedIndex] : undefined;
-  if (!existingScoped) return undefined;
+  const [existingScoped] = matches;
+  if (!existingScoped || matches.length !== 1) return undefined;
 
   const nextScoped: ServerProviderScopedUsageWindow = {
     ...existingScoped,
@@ -802,7 +850,7 @@ function applyClaudeRateLimitWindow(
       index === limitIndex
         ? {
             ...limit,
-            scoped: scoped.map((window, index2) => (index2 === scopedIndex ? nextScoped : window)),
+            scoped: scoped.map((row) => (row === existingScoped ? nextScoped : row)),
           }
         : limit,
     ),
@@ -1151,10 +1199,11 @@ export type ClaudeUsageCheck =
   | {
       readonly _tag: "Fresh";
       readonly usage: ServerProviderAccountUsage;
+      /** Internal only. The login reported by the separate session that read these limits. */
+      readonly ownerEmail?: string;
       /**
-       * The reading did not say which per-model windows exist (Claude Code can
-       * answer from cached data without them), so `usage` has none and the
-       * last known ones still stand (`keepEarlierScopedWindows`).
+       * Claude Code omitted the full list of model windows. Named weeks can
+       * still update individual readings without clearing the other models.
        */
       readonly scopedUnknown?: true;
     }
@@ -1188,9 +1237,16 @@ export function claudeUsageCheckFromGetUsage(
   const payload = Option.getOrUndefined(decodeClaudeOAuthUsageResponse(answer.rate_limits));
   const usage = payload ? normalizeClaudeAccountUsage(payload, checkedAt) : undefined;
   if (!payload || !usage) return claudeUsageUnavailable("unreachable");
-  // An empty list says there are none; a missing one says nothing.
-  const scopedKnown = payload.limits != null || payload.model_scoped != null;
-  return scopedKnown ? { _tag: "Fresh", usage } : { _tag: "Fresh", usage, scopedUnknown: true };
+  // Only an explicit list can confirm which model limits exist. Count active
+  // scoped rows (those carrying a percentage) before normalization drops
+  // unreadable shapes or labels; inactive null-percent rows are not missing data.
+  const expectedScopes =
+    payload.limits?.filter(
+      (row) => (row.scope != null || row.kind?.endsWith("_scoped")) && row.percent != null,
+    ).length ?? payload.model_scoped?.filter((entry) => entry.utilization != null).length;
+  return expectedScopes === claudeScopedWindowsOf(usage).length
+    ? { _tag: "Fresh", usage }
+    : { _tag: "Fresh", usage: { ...usage, pendingPlanRead: true }, scopedUnknown: true };
 }
 
 /** The per-model windows a reading lists. */
@@ -1202,22 +1258,21 @@ export function claudeScopedWindowsOf(
 }
 
 /**
- * A reading that did not say which per-model windows exist, given the ones
- * the last reading that did say listed. Each keeps the time it was read, so
- * it ages like any reading kept across a failed check, and a newer chat
- * update of the same window still wins (`preferNewerClaudeUsageReadings`).
+ * Fill gaps in a partial reading with the same login's previous model windows.
+ * Carried readings keep their timestamps so a newer chat update still wins.
  */
 export function keepEarlierScopedWindows(
   usage: ServerProviderAccountUsage,
   earlier: ReadonlyArray<ServerProviderScopedUsageWindow>,
 ): ServerProviderAccountUsage {
   if (earlier.length === 0) return usage;
+  const reported = claudeScopedWindowsOf(usage);
+  const missing = earlier.filter((old) => !reported.some((window) => sameClaudeScope(window, old)));
+  if (missing.length === 0) return usage;
   return {
     ...usage,
     limits: usage.limits.map((limit) =>
-      limit.limitId === "claude" && (limit.scoped?.length ?? 0) === 0
-        ? { ...limit, scoped: [...earlier] }
-        : limit,
+      limit.limitId === "claude" ? { ...limit, scoped: [...reported, ...missing] } : limit,
     ),
   };
 }

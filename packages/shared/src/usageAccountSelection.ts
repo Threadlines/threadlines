@@ -1,0 +1,579 @@
+import {
+  isProviderAvailable,
+  LEGACY_RUNTIME_MODES,
+  type ModelSelection,
+  type ProviderInstanceId,
+  type RuntimeMode,
+  type ServerProvider,
+  type ServerProviderAccountUsage,
+  type ServerProviderModel,
+  type ServerProviderScopedUsageWindow,
+  type ServerProviderUsageLimit,
+  type ServerProviderUsageWindow,
+  type UsageSwitchAccount,
+} from "@threadlines/contracts";
+import {
+  hasPerUseBilling,
+  isModelUsageNearLimit,
+  readAccountUsageBlock,
+  usageLimitWindowFromMinutes,
+  usageResetTimeMs,
+  usageScopeHoldsModel,
+  usageWorkspace,
+} from "./usageLimits.ts";
+
+// Allow three 5-minute poll intervals so a single missed probe does not lock out sends.
+const STALE_AFTER_MS = 15 * 60_000;
+const CLOCK_SKEW_SLACK_MS = 60_000;
+// Providers round weekly and 5-hour resets up to the next hour; allow 65 minutes of slack.
+const RESET_ROUNDING_SLACK_MS = 65 * 60_000;
+const HOUR_MS = 60 * 60_000;
+const WEEK_MINUTES = 7 * 24 * 60;
+
+function fresh(checkedAt: string, nowMs: number): boolean {
+  const checkedMs = Date.parse(checkedAt);
+  if (!Number.isFinite(checkedMs)) return false;
+  const age = nowMs - checkedMs;
+  return age >= -CLOCK_SKEW_SLACK_MS && age < STALE_AFTER_MS;
+}
+
+/** True when two configured instances of the same driver point at the same login. */
+export function sameProviderAccount(left: ServerProvider, right: ServerProvider): boolean {
+  const email = left.auth.email?.trim().toLowerCase();
+  const accountId = left.auth.accountId;
+  return (
+    left.driver === right.driver &&
+    ((!!email && email === right.auth.email?.trim().toLowerCase()) ||
+      (!!accountId && accountId === right.auth.accountId))
+  );
+}
+
+/** True when the user configured an account cap below 100% or any model cap on this account. */
+export function hasConfiguredUsageCaps(account: UsageSwitchAccount | undefined): boolean {
+  if (!account) return false;
+  return (
+    (account.capPercent !== undefined && account.capPercent < 100) ||
+    Object.keys(account.modelCaps ?? {}).length > 0
+  );
+}
+
+function ownsReading(provider: ServerProvider, usage: ServerProviderAccountUsage): boolean {
+  const { auth, driver } = provider;
+  const email = auth.email?.trim().toLowerCase();
+  if (!email && !auth.accountId?.trim()) return false;
+  if (auth.usageEmail !== undefined && auth.usageEmail.trim().toLowerCase() !== email) return false;
+  // Only Claude and Codex share native conversation history across accounts.
+  switch (usage.source) {
+    case "claude-oauth-usage":
+      // A long-lived token reads its quota through an independent sign-in.
+      // The display omits usageEmail both when it matches and when unknown.
+      return (
+        driver === "claudeAgent" &&
+        (auth.type !== "longLivedOAuthToken" || (!!email && usage.matchesChatAccount === true))
+      );
+    case "codex-rate-limits":
+      return driver === "codex" && usageWorkspace(auth) !== null;
+    default:
+      return false;
+  }
+}
+
+function listedModel(provider: ServerProvider, slug: string) {
+  const matches = provider.models.filter((row) => row.slug === slug);
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
+/** A custom name or a CLI fallback cannot establish that two picks mean the same model. */
+function advertised(provider: ServerProvider, model: ServerProviderModel | undefined): boolean {
+  return (
+    provider.modelCatalogSource !== "fallback" &&
+    !!model &&
+    !model.isCustom &&
+    !model.fallbackOnly &&
+    !model.keptForExistingPicks
+  );
+}
+
+function availableModel(
+  provider: ServerProvider,
+  selection: ModelSelection,
+  mode: RuntimeMode,
+  options?: { readonly requireUsageVerified?: boolean },
+): ServerProviderModel | undefined {
+  const { auth } = provider;
+  const chat = auth.capabilities?.chat;
+  const usage = auth.capabilities?.usage;
+  if (
+    !provider.enabled ||
+    !provider.installed ||
+    !isProviderAvailable(provider) ||
+    provider.runnable === false ||
+    provider.status !== "ready" ||
+    provider.statusReason !== undefined ||
+    auth.status !== "authenticated" ||
+    auth.modelProvider !== undefined ||
+    auth.modelProviderUnknown === true ||
+    hasPerUseBilling(provider) ||
+    (chat && chat.status !== "verified" && chat.status !== "configured") ||
+    (options?.requireUsageVerified !== false && usage && usage.status !== "verified") ||
+    !(provider.supportedRuntimeModes ?? LEGACY_RUNTIME_MODES).includes(mode)
+  ) {
+    return undefined;
+  }
+  const model = listedModel(provider, selection.model);
+  if (
+    !model ||
+    model.keptForExistingPicks ||
+    (model.supportedRuntimeModes && !model.supportedRuntimeModes.includes(mode))
+  ) {
+    return undefined;
+  }
+  // Option normalizers may silently substitute defaults. Require each exact pick.
+  for (const { id, value } of selection.options ?? []) {
+    const descriptor = model.capabilities?.optionDescriptors?.find((option) => option.id === id);
+    if (!descriptor) return undefined;
+    if (descriptor.type === "boolean") {
+      if (typeof value !== "boolean") return undefined;
+    } else if (!descriptor.options.some((option) => option.id === value)) return undefined;
+  }
+  return model;
+}
+
+function coversModel(window: ServerProviderScopedUsageWindow, names: readonly string[]): boolean {
+  const { scopeLabel: name, scopeModels: models, scopeExcludes: excludes } = window;
+  // An exclusion in the display name must also win over a broader slug match.
+  if (excludes && names.some((label) => usageScopeHoldsModel({ name, models: excludes }, label))) {
+    return false;
+  }
+  return names.some((label) => usageScopeHoldsModel({ name, models }, label));
+}
+
+/** Only the designated plan can supply account clocks, even when Codex lists other limits. */
+function planLimit(usage: ServerProviderAccountUsage): ServerProviderUsageLimit | undefined {
+  if (usage.pendingPlanRead) return undefined;
+  const { limits, primaryLimitId } = usage;
+  const candidates =
+    primaryLimitId === undefined
+      ? limits
+      : limits.filter((limit) => limit.limitId === primaryLimitId);
+  const plan = candidates[0];
+  if (!plan || candidates.length !== 1) return undefined;
+  // A legacy Codex snapshot can label the first named bucket primary even
+  // if the actual plan had no ID. It is safe to use an anonymous plan alone.
+  if (
+    usage.source === "codex-rate-limits" &&
+    (plan.limitId !== primaryLimitId ||
+      (limits.length > 1 && limits.some((limit) => !limit.limitId)))
+  )
+    return undefined;
+  if (usage.source === "claude-oauth-usage") {
+    // Claude reports just one plan. Its five_hour event can arrive before seven_day.
+    if (
+      limits.length !== 1 ||
+      primaryLimitId !== "claude" ||
+      (plan.primary && plan.primary.windowDurationMins !== 300) ||
+      plan.secondary?.windowDurationMins !== WEEK_MINUTES
+    ) {
+      return undefined;
+    }
+  }
+  return plan;
+}
+
+/** A setup hint only. Sends also check identity, freshness, model, options and available quota. */
+export function hasWeeklyReading(provider: ServerProvider): boolean {
+  const plan = provider.accountUsage && planLimit(provider.accountUsage);
+  if (!plan) return false;
+  return [plan.primary, plan.secondary].some(
+    (window) => window?.windowDurationMins === WEEK_MINUTES,
+  );
+}
+
+/** Reported weekly model scopes for an account, used to populate model-cap pickers in Settings. */
+export function reportedWeeklyModelScopes(provider: ServerProvider): string[] {
+  const plan = provider.accountUsage && planLimit(provider.accountUsage);
+  if (!plan?.scoped) return [];
+  const seen = new Set<string>();
+  const labels: string[] = [];
+  for (const window of plan.scoped) {
+    if (window.windowDurationMins !== WEEK_MINUTES) continue;
+    const label = window.scopeLabel.trim();
+    const key = label.toLowerCase();
+    if (!label || key === "claude" || seen.has(key)) continue;
+    seen.add(key);
+    labels.push(label);
+  }
+  return labels;
+}
+
+/** Live weekly usage summary for an account row in Settings, when available. */
+export function weeklyPlanSummary(
+  provider: ServerProvider,
+  nowMs: number,
+): { readonly usedPercent: number; readonly resetsAtMs?: number } | null {
+  const usage = provider.accountUsage;
+  const plan = usage && planLimit(usage);
+  if (!plan) return null;
+  const weekly = [plan.primary, plan.secondary].find(
+    (window) => window?.windowDurationMins === WEEK_MINUTES,
+  );
+  if (!weekly) return null;
+  const reset = usageResetTimeMs(weekly.resetsAt);
+  const usedPercent = Math.max(weekly.usedPercent, 100 - weekly.remainingPercent);
+  return {
+    usedPercent,
+    ...(reset !== undefined && reset > nowMs ? { resetsAtMs: reset } : {}),
+  };
+}
+
+/** An applicable limit after checking freshness, percentages and the reset time. */
+interface WindowReading {
+  readonly scope?: string;
+  readonly used: number;
+  /** Undefined only for an explicitly untouched 0% window whose reset clock has not started. */
+  readonly reset: number | undefined;
+  readonly period: "session" | "weekly" | "other";
+}
+
+function readWindow(
+  window: ServerProviderUsageWindow,
+  checkedAt: string,
+  nowMs: number,
+  scope?: string,
+): WindowReading | undefined {
+  const { usedPercent: used, remainingPercent: remaining } = window;
+  const reset = usageResetTimeMs(window.resetsAt);
+  const minutes = window.windowDurationMins;
+  const period = usageLimitWindowFromMinutes(minutes);
+  if (
+    !fresh(window.checkedAt ?? checkedAt, nowMs) ||
+    minutes === undefined ||
+    period === undefined ||
+    !Number.isInteger(used) ||
+    !Number.isInteger(remaining) ||
+    used < 0 ||
+    used >= 100 ||
+    remaining <= 0 ||
+    remaining > 100
+  ) {
+    return undefined;
+  }
+  const effectiveUsed = Math.max(used, 100 - remaining);
+  if (reset === undefined) {
+    // An untouched 0% window often omits resetsAt until the first message starts its clock.
+    if (effectiveUsed !== 0) return undefined;
+    return {
+      used: 0,
+      reset: undefined,
+      period: minutes === WEEK_MINUTES ? "weekly" : period === "session" ? "session" : "other",
+      ...(scope ? { scope } : {}),
+    };
+  }
+  if (reset <= nowMs || reset > nowMs + minutes * 60_000 + RESET_ROUNDING_SLACK_MS) {
+    return undefined;
+  }
+  return {
+    used: effectiveUsed,
+    reset,
+    // The display groups monthly limits with weeks. They cannot release a weekly reserve.
+    period: minutes === WEEK_MINUTES ? "weekly" : period === "session" ? "session" : "other",
+    ...(scope ? { scope } : {}),
+  };
+}
+
+/** Keep account-wide refusals, but use only the selected plan's windows for caps and ranking. */
+function applicableWindows(
+  provider: ServerProvider,
+  names: readonly string[],
+  nowMs: number,
+): WindowReading[] | undefined {
+  const usage = provider.accountUsage;
+  if (
+    !usage ||
+    !ownsReading(provider, usage) ||
+    !fresh(usage.checkedAt, nowMs) ||
+    readAccountUsageBlock(usage, nowMs).state === "blocked"
+  ) {
+    return undefined;
+  }
+
+  const plan = planLimit(usage);
+  if (!plan) return undefined;
+  for (const limit of usage.limits) {
+    if (
+      limit.rateLimitReachedType ||
+      (limit.spendControlCheckedAt !== undefined && !fresh(limit.spendControlCheckedAt, nowMs)) ||
+      (limit.individualLimit && !fresh(limit.individualLimit.checkedAt ?? usage.checkedAt, nowMs))
+    ) {
+      return undefined;
+    }
+  }
+  const windows: WindowReading[] = [];
+  for (const window of [plan.primary, plan.secondary]) {
+    if (!window) continue;
+    const reading = readWindow(window, usage.checkedAt, nowMs);
+    if (!reading) return undefined;
+    windows.push(reading);
+  }
+  for (const window of plan.scoped ?? []) {
+    if (!coversModel(window, names)) continue;
+    const scope = window.scopeLabel.trim().toLowerCase();
+    const reading = readWindow(window, usage.checkedAt, nowMs, scope);
+    if (!reading) return undefined;
+    windows.push(reading);
+  }
+
+  return windows;
+}
+
+type EligibilityResult =
+  | { readonly ok: true; readonly reset: number }
+  | {
+      readonly ok: false;
+      readonly reason: "cap_reached";
+      readonly capPercent: number;
+      readonly liftsAtMs?: number;
+    }
+  | { readonly ok: false; readonly reason: "usage_stale" };
+
+/** The earliest applicable weekly reset, only after every applicable limit has room. */
+function evaluateEligibility(
+  provider: ServerProvider,
+  model: ServerProviderModel,
+  account: UsageSwitchAccount,
+  nowMs: number,
+): EligibilityResult {
+  // Keep the version a single word. "Opus 5" must not catch "claude-opus-5-5".
+  const slugWords = model.slug.replace(/(\d)-(?=\d)/gu, "$1.").replace(/[-_/]/gu, " ");
+  const names = [model.name, model.slug, slugWords];
+  const windows = applicableWindows(provider, names, nowMs);
+  if (!windows) return { ok: false, reason: "usage_stale" };
+
+  const weekly = new Map<string | undefined, number | undefined>();
+  let hasClaudeModelWeek = false;
+  for (const window of windows) {
+    if (window.period !== "weekly") continue;
+    if (weekly.has(window.scope)) return { ok: false, reason: "usage_stale" };
+    // "Fable" and "Claude Fable" both describe this model. Neither can win by order.
+    if (provider.driver === "claudeAgent" && window.scope && window.scope !== "claude") {
+      if (hasClaudeModelWeek) return { ok: false, reason: "usage_stale" };
+      hasClaudeModelWeek = true;
+    }
+    weekly.set(window.scope, window.reset);
+  }
+  if (!weekly.has(undefined)) {
+    return { ok: false, reason: "usage_stale" };
+  }
+
+  const planCap = account.capPercent ?? 100;
+  const releaseHours = account.releaseHours ?? 5;
+  const caps = new Map<string, number>();
+  const releaseAt = nowMs + releaseHours * HOUR_MS;
+  for (const [key, cap] of Object.entries(account.modelCaps ?? {})) {
+    const name = key.trim().toLowerCase();
+    const exactModel = names.some((label) => label.toLowerCase() === name);
+    const family = names.some((label) => usageScopeHoldsModel({ name }, label));
+    let matched: string | undefined;
+    for (const { scope, used } of windows) {
+      if (
+        !scope ||
+        !(
+          scope === name ||
+          (exactModel && scope !== "claude") ||
+          (family && usageScopeHoldsModel({ name }, scope))
+        )
+      ) {
+        continue;
+      }
+      if (!weekly.has(scope) || (matched !== undefined && matched !== scope)) {
+        return { ok: false, reason: "usage_stale" };
+      }
+      // A longer description can enforce a family cap, but cannot prove the exact
+      // Claude family reset required to lift it.
+      if (provider.driver === "claudeAgent" && !exactModel && scope !== name && used >= cap) {
+        return { ok: false, reason: "cap_reached", capPercent: cap };
+      }
+      caps.set(scope, Math.min(caps.get(scope) ?? 100, cap));
+      matched = scope;
+    }
+    // A broader pool such as "Claude" cannot prove that "Fable" has room.
+    if (family && !matched) return { ok: false, reason: "usage_stale" };
+  }
+
+  for (const window of windows) {
+    const cap = window.scope ? (caps.get(window.scope) ?? 100) : planCap;
+    if (window.used < cap) continue;
+    // A session can inherit only its own pool's weekly reset. Untouched windows
+    // have no reset yet and never invent an early release time.
+    const reset = weekly.get(window.scope);
+    if (window.period === "other" || reset === undefined || reset > releaseAt) {
+      const liftsAtMs =
+        window.period !== "other" && reset !== undefined
+          ? reset - releaseHours * HOUR_MS
+          : undefined;
+      return {
+        ok: false,
+        reason: "cap_reached",
+        capPercent: cap,
+        ...(liftsAtMs !== undefined ? { liftsAtMs } : {}),
+      };
+    }
+  }
+  const activeResets = [...weekly.values()].filter((value): value is number => value !== undefined);
+  return { ok: true, reset: activeResets.length > 0 ? Math.min(...activeResets) : Infinity };
+}
+
+export type UsageAccountUnavailableReason =
+  | "cap_reached"
+  | "usage_stale"
+  | "duplicate_login"
+  | "unavailable";
+
+export type UsageAccountSelectionResult =
+  | { readonly kind: "manual" }
+  | {
+      readonly kind: "unavailable";
+      readonly reason: UsageAccountUnavailableReason;
+      readonly capPercent?: number;
+      readonly liftsAtMs?: number;
+      readonly hasStaleUsage?: true;
+    }
+  | {
+      readonly kind: "selected";
+      readonly instanceId: ProviderInstanceId;
+      /** Set when an uncapped account fell back cleanly because fresh usage was unavailable. */
+      readonly fallback?: "usage_stale";
+    };
+
+/** Leave off-pool selections alone. Capped accounts fail closed; uncapped accounts fall back safely. */
+export function selectUsageAccount(input: {
+  readonly accounts: readonly UsageSwitchAccount[];
+  readonly providers: readonly ServerProvider[];
+  readonly selection: ModelSelection;
+  readonly nowMs: number;
+  readonly excluded?: readonly ProviderInstanceId[];
+  /** The user chose one specific account in the usage-limit notice. */
+  readonly onlyCurrent?: boolean;
+  /** The original account when rechecking an already prepared switch. */
+  readonly sourceInstanceId?: ProviderInstanceId;
+  readonly runtimeMode: RuntimeMode;
+}): UsageAccountSelectionResult {
+  const { accounts, providers, selection, excluded, runtimeMode, nowMs } = input;
+  const current = selection.instanceId;
+  const currentAccount = accounts.find((account) => account.instanceId === current);
+  if (!currentAccount) return { kind: "manual" };
+  const sources = providers.filter((provider) => provider.instanceId === current);
+  const source = sources[0];
+  const group = source?.continuation?.groupKey;
+  if (sources.length !== 1 || !source || !group?.trim()) {
+    return { kind: "unavailable", reason: "unavailable" };
+  }
+  const enrolled = new Set(accounts.map((account) => account.instanceId));
+  const pool = providers.filter((provider) => enrolled.has(provider.instanceId));
+  // During the final recheck, current is already the prepared destination.
+  const from = input.sourceInstanceId ?? current;
+  const original = from === current ? source : pool.find((entry) => entry.instanceId === from);
+  const canSwitch =
+    original &&
+    original.auth.modelProvider === undefined &&
+    original.auth.modelProviderUnknown !== true &&
+    advertised(original, listedModel(original, selection.model)) &&
+    // Claude Fast Mode spends additional usage credits.
+    !(
+      original.driver === "claudeAgent" &&
+      selection.options?.some(({ id, value }) => id === "fastMode" && value === true)
+    );
+
+  let best: { instanceId: ProviderInstanceId; reset: number } | undefined;
+  let duplicateLogin = false;
+  let capHit: { readonly capPercent: number; readonly liftsAtMs?: number } | undefined;
+  let staleHit = false;
+
+  for (const account of accounts) {
+    const id = account.instanceId;
+    if ((input.onlyCurrent && id !== current) || excluded?.includes(id)) continue;
+    const matches = providers.filter((provider) => provider.instanceId === id);
+    const candidate = matches[0];
+    if (
+      matches.length !== 1 ||
+      !candidate ||
+      candidate.driver !== source.driver ||
+      candidate.continuation?.groupKey !== group
+    ) {
+      continue;
+    }
+    // Re-entering through another instance must never bypass a cap or retry exclusion.
+    if (pool.some((other) => other.instanceId !== id && sameProviderAccount(candidate, other))) {
+      if (id === current) duplicateLogin = true;
+      continue;
+    }
+    const model = availableModel(candidate, selection, runtimeMode);
+    if (!model) {
+      if (
+        availableModel(candidate, selection, runtimeMode, { requireUsageVerified: false }) !==
+        undefined
+      ) {
+        staleHit = true;
+      }
+      continue;
+    }
+    if (id !== from && (!canSwitch || !advertised(candidate, model))) continue;
+    const verdict = evaluateEligibility(candidate, model, account, nowMs);
+    if (!verdict.ok) {
+      if (verdict.reason === "cap_reached") {
+        if (!capHit || id === current) {
+          capHit = {
+            capPercent: verdict.capPercent,
+            ...(verdict.liftsAtMs !== undefined ? { liftsAtMs: verdict.liftsAtMs } : {}),
+          };
+        }
+      } else {
+        staleHit = true;
+      }
+      continue;
+    }
+    if (!best || verdict.reset < best.reset || (verdict.reset === best.reset && id === current)) {
+      best = { instanceId: id, reset: verdict.reset };
+    }
+  }
+  if (best) return { kind: "selected", instanceId: best.instanceId };
+  if (duplicateLogin) return { kind: "unavailable", reason: "duplicate_login" };
+
+  // When the user set no caps on the chosen account, do not lock them out of
+  // sending just because a usage probe timed out or went stale after sleep.
+  // Never fail open onto a different account or a known-exhausted account.
+  const sourceModel = availableModel(source, selection, runtimeMode, {
+    requireUsageVerified: false,
+  });
+  const currentKnownBlocked =
+    source.accountUsage !== undefined &&
+    (readAccountUsageBlock(source.accountUsage, nowMs).state === "blocked" ||
+      source.accountUsage.limits.some((limit) => Boolean(limit.rateLimitReachedType)) ||
+      (sourceModel !== undefined &&
+        (isModelUsageNearLimit(source.accountUsage, sourceModel.name, nowMs, 100) ||
+          isModelUsageNearLimit(source.accountUsage, sourceModel.slug, nowMs, 100))));
+  const currentAllowed =
+    current === from &&
+    !excluded?.includes(current) &&
+    !hasConfiguredUsageCaps(currentAccount) &&
+    sourceModel !== undefined &&
+    !currentKnownBlocked;
+  if (currentAllowed) {
+    return { kind: "selected", instanceId: current, fallback: "usage_stale" };
+  }
+
+  if (capHit) {
+    return {
+      kind: "unavailable",
+      reason: "cap_reached",
+      capPercent: capHit.capPercent,
+      ...(capHit.liftsAtMs !== undefined ? { liftsAtMs: capHit.liftsAtMs } : {}),
+      ...(staleHit ? { hasStaleUsage: true as const } : {}),
+    };
+  }
+  return {
+    kind: "unavailable",
+    reason: staleHit ? "usage_stale" : "unavailable",
+    ...(staleHit ? { hasStaleUsage: true as const } : {}),
+  };
+}

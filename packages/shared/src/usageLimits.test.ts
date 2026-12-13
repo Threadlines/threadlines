@@ -6,6 +6,7 @@ import {
   isModelUsageNearLimit,
   listProviderUsageWindows,
   readAccountUsageBlock,
+  sameUsageWorkspace,
   usageLimitForModel,
   usageLimitFromAccountUsage,
   usageScopeHoldsModel,
@@ -324,5 +325,21 @@ describe("spend controls and Claude extra usage", () => {
       NOW_MS,
     );
     expect(windows?.some((entry) => entry.key.includes("individualLimit"))).toBe(false);
+  });
+
+  it("treats matching ambiguous workspace lists as the same display workspace", () => {
+    const ambiguous = {
+      status: "authenticated" as const,
+      workspaces: [
+        { id: "ws-1", current: false },
+        { id: "ws-2", current: false },
+      ],
+    };
+    const selected = {
+      status: "authenticated" as const,
+      workspaces: [{ id: "ws-1", current: true }],
+    };
+    expect(sameUsageWorkspace(ambiguous, ambiguous)).toBe(true);
+    expect(sameUsageWorkspace(ambiguous, selected)).toBe(false);
   });
 });

@@ -1,4 +1,5 @@
 import { liveSideTurns, withSideTurns } from "@threadlines/shared/sideTurns";
+import { clearPendingSwitch } from "@threadlines/shared/usageLimits";
 import { compareTranscriptOrder } from "@threadlines/shared/transcriptOrder";
 import type {
   OrchestrationEvent,
@@ -1871,7 +1872,7 @@ export function projectEvent(
           if (session == null || (session.lastErrorAt ?? null) !== payload.lastErrorAt) {
             return nextBase;
           }
-          const { continueAtReset: _previous, ...rest } = session;
+          const { continueAtReset: _previous, ...rest } = clearPendingSwitch(session);
           return {
             ...nextBase,
             threads: updateThread(nextBase.threads, payload.threadId, {

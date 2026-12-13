@@ -1,0 +1,452 @@
+/** Account boundaries for Claude's per-model usage readings. */
+import { describe, expect, it } from "@effect/vitest";
+import {
+  ProviderDriverKind,
+  ProviderInstanceId,
+  type ServerProvider,
+  ServerSettingsError,
+} from "@threadlines/contracts";
+import { hasWeeklyReading } from "@threadlines/shared/usageAccountSelection";
+import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import * as Path from "effect/Path";
+import * as Sink from "effect/Sink";
+import * as Stream from "effect/Stream";
+import { ChildProcessSpawner } from "effect/process";
+import * as TestClock from "effect/testing/TestClock";
+import { vi } from "vite-plus/test";
+
+import { ServerSettingsService } from "../../serverSettings.ts";
+import {
+  carryClaudeUsageAcrossChecks,
+  checkClaudeProviderStatus,
+  claudeChatAndUsageAccountsDiffer,
+  claudeChatUsesStoredSignIn,
+  claudeReportedModelsFromCache,
+  readClaudeNormalSignInUsage,
+  seedClaudeProviderUsage,
+} from "../Layers/ClaudeProvider.ts";
+import { type ClaudeUsageCheck, claudeUsageCheckFromGetUsage } from "../Layers/ClaudeUsage.ts";
+import {
+  ClaudeDriver,
+  makeCachedClaudeProbe,
+  makeClaudeScopedWindowResolver,
+} from "./ClaudeDriver.ts";
+
+const query = vi.hoisted(() => vi.fn());
+vi.mock("@anthropic-ai/claude-agent-sdk", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@anthropic-ai/claude-agent-sdk")>()),
+  query,
+}));
+
+const first = "first@example.invalid";
+const second = "second@example.invalid";
+const checkedAt = "2026-12-12T12:00:00Z";
+const later = "2026-12-12T12:05:00Z";
+const resetsAt = "2026-12-13T12:00:00Z";
+const fable = { display_name: "Fable", utilization: 12, resets_at: resetsAt };
+
+describe("Claude usage probe cache", () => {
+  const instanceId = ProviderInstanceId.make("claude-work");
+  const other = ProviderInstanceId.make("claude-personal");
+
+  it.effect("shortens Windows reuse only while this account can switch", () =>
+    Effect.gen(function* () {
+      const settings = yield* ServerSettingsService;
+      const check = yield* makeCachedClaudeProbe({
+        instanceId,
+        readStored: settings.readStored,
+        platform: "win32",
+        key: "usage",
+        probe: () => Effect.map(DateTime.now, (now) => reading(DateTime.formatIso(now))),
+        successful: (result) => result._tag === "Fresh",
+      });
+      const boot = yield* check;
+      yield* TestClock.adjust("5 minutes");
+      expect(yield* check).toBe(boot);
+      yield* settings.updateSettings({ usageSwitchAccounts: [{ instanceId: other }] });
+      yield* TestClock.adjust("5 minutes");
+      expect(yield* check).toBe(boot);
+      yield* settings.updateSettings({ usageSwitchAccounts: [{ instanceId }] });
+      const optedIn = yield* check;
+      expect(optedIn).not.toBe(boot);
+      yield* TestClock.adjust("1 minute");
+      expect(yield* check).toBe(optedIn);
+      yield* TestClock.adjust("4 minutes");
+      const polled = yield* check;
+      expect(polled).not.toBe(optedIn);
+      expect(polled).toMatchObject({
+        usage: { checkedAt: DateTime.formatIso(yield* DateTime.now) },
+      });
+      yield* settings.updateSettings({ usageSwitchAccounts: [] });
+      yield* TestClock.adjust("10 minutes");
+      expect(yield* check).toBe(polled);
+      yield* TestClock.adjust("5 minutes");
+      expect(yield* check).not.toBe(polled);
+    }).pipe(Effect.provide(ServerSettingsService.layerTest())),
+  );
+
+  it.effect.each(["win32", "linux"] as const)(
+    "retains ordinary %s probe timing when opt-in cannot be read",
+    (platform) =>
+      Effect.gen(function* () {
+        const check = yield* makeCachedClaudeProbe({
+          instanceId,
+          readStored: Effect.fail(
+            new ServerSettingsError({ settingsPath: "<memory>", detail: "Unavailable" }),
+          ),
+          platform,
+          key: "usage",
+          probe: () => Effect.map(DateTime.now, (now) => reading(DateTime.formatIso(now))),
+          successful: (result) => result._tag === "Fresh",
+        });
+        const boot = yield* check;
+        yield* TestClock.adjust("5 minutes");
+        expect((yield* check) === boot).toBe(platform === "win32");
+      }),
+  );
+
+  it.effect("retries a failed probe after 30 seconds even with switching enabled", () =>
+    Effect.gen(function* () {
+      let attempts = 0;
+      const check = yield* makeCachedClaudeProbe({
+        instanceId,
+        readStored: (yield* ServerSettingsService).readStored,
+        platform: "win32",
+        key: "usage",
+        probe: () => Effect.sync(() => (++attempts === 1 ? undefined : reading(later))),
+        successful: (result) => result?._tag === "Fresh",
+      });
+      expect(yield* check).toBeUndefined();
+      yield* TestClock.adjust("29 seconds");
+      expect(yield* check).toBeUndefined();
+      yield* TestClock.adjust("1 second");
+      expect(yield* check).toEqual(reading(later));
+    }).pipe(
+      Effect.provide(ServerSettingsService.layerTest({ usageSwitchAccounts: [{ instanceId }] })),
+    ),
+  );
+});
+
+describe("Claude chat-only token usage", () => {
+  const tokenName =
+    process.platform === "win32" ? "Claude_Code_OAuth_Token" : "CLAUDE_CODE_OAUTH_TOKEN";
+  const environment = { [tokenName]: "synthetic-chat-token" };
+  const version = ChildProcessSpawner.make(() =>
+    Effect.succeed(
+      ChildProcessSpawner.makeHandle({
+        pid: ChildProcessSpawner.ProcessId(1),
+        exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+        isRunning: Effect.succeed(false),
+        kill: () => Effect.void,
+        unref: Effect.succeed(Effect.void),
+        stdin: Sink.drain,
+        stdout: Stream.make(new TextEncoder().encode("2.1.321\n")),
+        stderr: Stream.empty,
+        all: Stream.empty,
+        getInputFd: () => Sink.drain,
+        getOutputFd: () => Stream.empty,
+      }),
+    ),
+  );
+
+  it.effect("recognizes a chat token even when the probe reports no credentials", () =>
+    Effect.gen(function* () {
+      const status = yield* checkClaudeProviderStatus(
+        { ...ClaudeDriver.defaultConfig(), binaryPath: "./mock-claude" },
+        () =>
+          Effect.succeed({
+            email: undefined,
+            subscriptionType: undefined,
+            tokenSource: undefined,
+            models: [],
+            slashCommands: [],
+          }),
+        environment,
+      );
+      expect(status.auth).toMatchObject({ status: "authenticated", type: "longLivedOAuthToken" });
+    }).pipe(
+      Effect.provide(Path.layer),
+      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, version),
+    ),
+  );
+
+  it.effect("distinguishes a reported model alias from a CLI fallback after a restart", () =>
+    Effect.gen(function* () {
+      const status = yield* checkClaudeProviderStatus(
+        { ...ClaudeDriver.defaultConfig(), binaryPath: "./mock-claude" },
+        () =>
+          Effect.succeed({
+            email: first,
+            subscriptionType: "max",
+            tokenSource: "oauth",
+            models: [
+              {
+                value: "fable",
+                resolvedModel: "claude-fable-5-2[1m]",
+                displayName: "Fable",
+                description: "Fable 5.2",
+              },
+            ],
+            slashCommands: [],
+          }),
+        {},
+      );
+      const saved = {
+        ...status,
+        driver: ProviderDriverKind.make("claudeAgent"),
+        instanceId: ProviderInstanceId.make("account"),
+      };
+      const listed = saved.models.find((row) => row.slug === "claude-fable-5-2");
+      expect(listed?.aliases).toContain("fable");
+      expect(listed?.fallbackOnly).toBeUndefined();
+      expect(saved.models.find((row) => row.slug === "claude-fable-5-1")?.fallbackOnly).toBe(true);
+      expect(claudeReportedModelsFromCache(saved, saved)?.models.map((row) => row.slug)).toEqual([
+        "claude-fable-5-2",
+      ]);
+    }).pipe(
+      Effect.provide(Path.layer),
+      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, version),
+    ),
+  );
+
+  it.effect.each([
+    [first, first.toUpperCase(), true],
+    [first, second, undefined],
+    [first, undefined, undefined],
+    [undefined, first, undefined],
+    [" ", " ", undefined],
+  ] as const)("compares chat %j with the usage session %j", ([chat, owner, expected]) =>
+    Effect.gen(function* () {
+      query.mockReturnValueOnce({
+        initializationResult: async () => ({ account: { email: owner } }),
+        usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET: async () => ({
+          rate_limits_available: true,
+          rate_limits: { seven_day: { utilization: 25, resets_at: resetsAt } },
+        }),
+      });
+      const settings = { ...ClaudeDriver.defaultConfig(), binaryPath: "./mock-claude" };
+      const settle = makeClaudeScopedWindowResolver();
+      settle(reading(checkedAt, [fable]), first);
+      const check = settle(yield* readClaudeNormalSignInUsage(settings, environment), undefined);
+      const status = yield* checkClaudeProviderStatus(
+        settings,
+        () =>
+          Effect.succeed({
+            email: chat,
+            subscriptionType: "max",
+            tokenSource: "oauth",
+            models: [],
+            slashCommands: [],
+          }),
+        environment,
+        () => Effect.succeed(check),
+        () => Effect.succeed(chat?.toUpperCase()),
+      );
+      expect(status.auth.type).toBe("longLivedOAuthToken");
+      expect(claudeChatUsesStoredSignIn(status)).toBe(false);
+      expect(status.auth.email).toBe(chat);
+      expect(status.auth.usageEmail).toBeUndefined();
+      expect(claudeChatAndUsageAccountsDiffer(status.auth)).toBe(false);
+      expect(status.accountUsage?.limits[0]?.secondary?.usedPercent).toBe(25);
+      expect(status.accountUsage?.matchesChatAccount).toBe(expected);
+      expect(status.accountUsage?.limits[0]?.scoped?.[0]?.checkedAt).toBe(
+        owner?.toLowerCase() === first ? checkedAt : undefined,
+      );
+      expect(JSON.stringify(status)).not.toContain("ownerEmail");
+      if (owner === second) expect(JSON.stringify(status)).not.toContain(second);
+    }).pipe(
+      Effect.provide(Path.layer),
+      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, version),
+    ),
+  );
+});
+
+function reading(at: string, models?: (typeof fable)[]) {
+  return claudeUsageCheckFromGetUsage(
+    {
+      rate_limits_available: true,
+      rate_limits: {
+        seven_day: { utilization: 25, resets_at: resetsAt },
+        ...(models ? { model_scoped: models } : {}),
+      },
+    },
+    at,
+  );
+}
+
+function expectNoFable(check: ClaudeUsageCheck) {
+  expect(check).toMatchObject({ _tag: "Fresh", usage: { checkedAt: later } });
+  expect(check).not.toHaveProperty("usage.limits.0.scoped");
+}
+
+describe("Claude per-model usage", () => {
+  const known = reading(checkedAt, [fable]);
+  const omitted = reading(later);
+  const slot: ServerProvider = {
+    instanceId: ProviderInstanceId.make("shared-slot"),
+    driver: ProviderDriverKind.make("claudeAgent"),
+    enabled: true,
+    installed: true,
+    version: null,
+    status: "ready",
+    auth: { status: "authenticated", email: first },
+    checkedAt,
+    models: [],
+    slashCommands: [],
+    skills: [],
+  };
+
+  it("keeps live updates across case-only email changes without relabeling another login", () => {
+    if (known._tag !== "Fresh") throw new Error("expected Fable usage");
+    const previous = {
+      ...slot,
+      auth: { ...slot.auth, usageEmail: first.toUpperCase() },
+      accountUsage: known.usage,
+    };
+    expect(claudeChatAndUsageAccountsDiffer(previous.auth)).toBe(false);
+    expect(claudeChatAndUsageAccountsDiffer({ ...previous.auth, usageEmail: second })).toBe(true);
+    expect(carryClaudeUsageAcrossChecks(previous, slot).accountUsage).toBeDefined();
+    const other = { ...slot, auth: { ...slot.auth, email: second } };
+    expect(carryClaudeUsageAcrossChecks(previous, other).accountUsage).toBeUndefined();
+    const unknown = { ...slot, auth: { status: "unknown" as const } };
+    expect(carryClaudeUsageAcrossChecks(previous, unknown).auth.usageEmail).toBe(
+      first.toUpperCase(),
+    );
+  });
+
+  it("retains each named model reading across partial replies only for the same login", () => {
+    const partial = (field: string, at: string, used: number) =>
+      claudeUsageCheckFromGetUsage(
+        {
+          rate_limits_available: true,
+          rate_limits: {
+            seven_day: { utilization: 25, resets_at: resetsAt },
+            [field]: { utilization: used, resets_at: resetsAt },
+          },
+        },
+        at,
+      );
+    const settle = makeClaudeScopedWindowResolver();
+    settle(partial("seven_day_opus", checkedAt, 100), first);
+    settle(partial("seven_day_sonnet", later, 20), first);
+    const next = settle(omitted, first);
+    if (next._tag !== "Fresh") throw new Error("missing usage");
+    expect(next.usage.limits[0]?.scoped).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ scopeLabel: "Opus", usedPercent: 100, checkedAt }),
+        expect.objectContaining({ scopeLabel: "Sonnet", usedPercent: 20, checkedAt: later }),
+      ]),
+    );
+    expectNoFable(settle(omitted, second));
+  });
+
+  it("keeps the same login's Fable allowance for display only after a partial check", () => {
+    const settle = makeClaudeScopedWindowResolver();
+    settle(known, first);
+    expect(settle(omitted, first)).toMatchObject({
+      _tag: "Fresh",
+      usage: {
+        checkedAt: later,
+        pendingPlanRead: true,
+        limits: [
+          {
+            secondary: { usedPercent: 25, checkedAt: later },
+            scoped: [{ scopeLabel: "Fable", usedPercent: 12, checkedAt }],
+          },
+        ],
+      },
+    });
+  });
+
+  it.each([second, undefined, "  "])("discards Fable after a change to %j", (owner) => {
+    const settle = makeClaudeScopedWindowResolver();
+    settle(known, first);
+    expectNoFable(settle(omitted, owner));
+    expectNoFable(settle(omitted, first));
+  });
+
+  it("never reuses a reading without a proven usage owner", () => {
+    const settle = makeClaudeScopedWindowResolver();
+    settle(known, undefined);
+    expectNoFable(settle(omitted, undefined));
+    expectNoFable(settle(omitted, first));
+  });
+
+  it("forgets the previous account on sign-out", () => {
+    const settle = makeClaudeScopedWindowResolver();
+    settle(known, first);
+    settle({ _tag: "Unavailable", reason: "signed_out" }, first);
+    expectNoFable(settle(omitted, first));
+  });
+
+  it.each([first, second])("keeps startup data out of a fresh partial reading for %s", (email) => {
+    if (known._tag !== "Fresh") throw new Error("expected Fable usage");
+    const pending = seedClaudeProviderUsage(
+      { ...slot, checkedAt: later, auth: { status: "unknown" } },
+      { ...slot, accountUsage: known.usage },
+    );
+    expect(pending.accountUsage?.limits[0]?.scoped?.[0]?.scopeLabel).toBe("Fable");
+    const settle = makeClaudeScopedWindowResolver();
+    const check = settle(omitted, email);
+    if (check._tag !== "Fresh") throw new Error("expected fresh plan usage");
+    const provider = carryClaudeUsageAcrossChecks(pending, {
+      ...slot,
+      auth: { status: "authenticated", email, capabilities: { usage: { status: "verified" } } },
+      checkedAt: later,
+      accountUsage: check.usage,
+    });
+    expect(provider.accountUsage).toEqual(check.usage);
+    expect(provider.accountUsage?.limits[0]?.scoped).toBeUndefined();
+    expect(provider.accountUsage?.pendingPlanRead).toBe(true);
+    expect(hasWeeklyReading(provider)).toBe(false);
+    const complete = settle(reading(later, []), email);
+    if (complete._tag !== "Fresh") throw new Error("expected complete usage");
+    const refreshed = carryClaudeUsageAcrossChecks(provider, {
+      ...provider,
+      accountUsage: complete.usage,
+    });
+    expect(hasWeeklyReading(refreshed)).toBe(true);
+  });
+
+  it("keeps chat ownership proof with its own readings across checks and restarts", () => {
+    const snapshot = (at: string, proven: boolean): ServerProvider => {
+      const check = reading(at, [fable]);
+      if (check._tag !== "Fresh") throw new Error("expected Fable usage");
+      return {
+        ...slot,
+        auth: {
+          ...slot.auth,
+          type: "longLivedOAuthToken",
+          capabilities: { usage: { status: "verified" } },
+        },
+        checkedAt: at,
+        accountUsage: proven ? { ...check.usage, matchesChatAccount: true } : check.usage,
+      };
+    };
+    // A newer window from another check must not borrow or lend proof of ownership.
+    for (const proven of [false, true]) {
+      const current = snapshot(checkedAt, proven);
+      const previous = snapshot(later, !proven);
+      const result = carryClaudeUsageAcrossChecks(previous, current).accountUsage;
+      expect(result).toEqual(proven ? previous.accountUsage : current.accountUsage);
+      expect(result?.matchesChatAccount).toBeUndefined();
+    }
+    const previous = snapshot(checkedAt, true);
+    const pending = { ...slot, checkedAt: later, auth: { status: "unknown" as const } };
+    for (const display of [
+      carryClaudeUsageAcrossChecks(previous, pending),
+      seedClaudeProviderUsage(pending, previous),
+    ]) {
+      expect(display.accountUsage?.limits[0]?.scoped?.[0]?.scopeLabel).toBe("Fable");
+      expect(display.accountUsage?.matchesChatAccount).toBeUndefined();
+    }
+  });
+
+  it("respects an explicit empty list on the same login", () => {
+    const settle = makeClaudeScopedWindowResolver();
+    settle(known, first);
+    settle(reading(later, []), first);
+    expectNoFable(settle(omitted, first));
+  });
+});

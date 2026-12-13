@@ -31,6 +31,7 @@ import {
   ServerProviderRateLimitResetCreditError,
   type ServerProviderUpdateState,
 } from "@threadlines/contracts";
+import { sameUsageWorkspace } from "@threadlines/shared/usageLimits";
 import { randomUUID } from "node:crypto";
 import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
@@ -205,6 +206,11 @@ const canReusePreviousAccountUsage = (
   }
   if (nextProvider.auth.type === "apiKey") return false;
   if (!haveMatchingChatAuthIdentity(previousProvider, nextProvider)) return false;
+  if (
+    nextProvider.driver === CODEX_DRIVER &&
+    !sameUsageWorkspace(previousProvider.auth, nextProvider.auth)
+  )
+    return false;
   if (
     previousProvider.auth.usageEmail &&
     nextProvider.auth.usageEmail &&

@@ -6,6 +6,7 @@
  * them for each thread it runs for a parent on another computer
  * (`remoteThreadFilingOf`), so both computers file that thread alike.
  */
+import { waitsForUsage } from "./usageLimits.ts";
 import type { OrchestrationThreadShell, RemoteThreadFiling } from "@threadlines/contracts";
 
 import { isHandedBackCompletion } from "./childThreads.ts";
@@ -104,8 +105,7 @@ export function remoteThreadFilingOf(
       hasUnseenCompletion(shell, shell.lastSeenAt) ||
       hasUnseenSessionFailure(shell, shell.lastSeenAt),
     // A check-back doesn't hold it: wrapped, it comes back when that fires.
-    waiting:
-      (shell.session?.continueAtReset ?? null) !== null || (shell.queuedFollowUps?.length ?? 0) > 0,
+    waiting: waitsForUsage(shell.session) || (shell.queuedFollowUps?.length ?? 0) > 0,
     archived: false,
   };
 }

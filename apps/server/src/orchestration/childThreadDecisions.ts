@@ -12,6 +12,7 @@
  * `baseFor`. The rules for who may ask live in `@threadlines/shared/childThreads`,
  * shared with the room MCP server.
  */
+import { waitsForUsage } from "@threadlines/shared/usageLimits";
 import { holdsRuntimeCheckBack } from "@threadlines/shared/checkBacks";
 import { hasLiveCommandRun } from "@threadlines/shared/commandRuns";
 import { hasLiveSideTurn } from "@threadlines/shared/sideTurns";
@@ -1782,7 +1783,7 @@ export function threadIsStillGoing(thread: OrchestrationThread): boolean {
       awaitingInvite(thread.agentRequests) !== undefined,
     backgroundWork: hasBackgroundWork(session, "any"),
     openRequestCount: thread.childRequests.open.length,
-    waitsForReset: (session?.continueAtReset ?? null) !== null,
+    waitsForReset: waitsForUsage(session),
     sideAnswerRunning: hasLiveSideTurn(thread),
     checkBacks: thread.checkBacks,
   });

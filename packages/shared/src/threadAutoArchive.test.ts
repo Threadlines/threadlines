@@ -34,6 +34,15 @@ function thread(
 }
 
 describe("thread auto-archive rules", () => {
+  it("keeps a pending account switch even with no reset scheduled", () => {
+    const waiting = thread("switch", {
+      session: { status: "error", lastErrorUsageLimit: { pendingSwitch: "only" } },
+    });
+    expect(
+      selectAutoArchiveCandidates({ threads: [waiting], inactiveDays: 1, nowMs: NOW_MS }),
+    ).toEqual([]);
+  });
+
   it("returns no candidates when inactive auto-archive is off", () => {
     expect(
       selectAutoArchiveCandidates({

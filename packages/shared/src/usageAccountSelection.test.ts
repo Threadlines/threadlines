@@ -1,0 +1,572 @@
+import {
+  ProviderDriverKind,
+  ProviderInstanceId,
+  type ModelSelection,
+  type ServerProvider,
+  type ServerProviderAccountUsage,
+  type ServerProviderModel,
+  type ServerProviderUsageWindow,
+  type UsageSwitchAccount,
+} from "@threadlines/contracts";
+import { describe, expect, it } from "vite-plus/test";
+
+import {
+  hasConfiguredUsageCaps,
+  hasWeeklyReading,
+  reportedWeeklyModelScopes,
+  sameProviderAccount,
+  selectUsageAccount,
+  weeklyPlanSummary,
+} from "./usageAccountSelection.ts";
+
+const NOW = "2026-07-09T00:00:00.000Z";
+const NOW_MS = Date.parse(NOW);
+const HOUR = 60 * 60_000;
+const WEEK_MINS = 7 * 24 * 60;
+
+const id = (value: string) => ProviderInstanceId.make(value);
+const window = (
+  usedPercent: number,
+  resetHours: number | undefined,
+  windowDurationMins = WEEK_MINS,
+  extra: Partial<ServerProviderUsageWindow> = {},
+): ServerProviderUsageWindow => ({
+  usedPercent,
+  remainingPercent: 100 - usedPercent,
+  windowDurationMins,
+  ...(resetHours !== undefined ? { resetsAt: NOW_MS + resetHours * HOUR } : {}),
+  ...extra,
+});
+
+const DEFAULT_MODEL: ServerProviderModel = {
+  slug: "claude-fable-5",
+  name: "Claude Fable 5",
+  isCustom: false,
+  capabilities: {
+    optionDescriptors: [
+      {
+        id: "effort",
+        label: "Effort",
+        type: "select",
+        options: [
+          { id: "high", label: "High" },
+          { id: "max", label: "Max" },
+        ],
+      },
+      { id: "ultracode", label: "Ultracode", type: "boolean" },
+      { id: "fastMode", label: "Fast Mode", type: "boolean" },
+    ],
+  },
+};
+
+function makeProvider(
+  name: string,
+  options: {
+    readonly driver?: "claudeAgent" | "codex";
+    readonly groupKey?: string | null;
+    readonly email?: string;
+    readonly accountId?: string;
+    readonly weeklyUsed?: number;
+    readonly weeklyResetHours?: number | undefined;
+    readonly session?: ServerProviderUsageWindow;
+    readonly scoped?: ServerProviderAccountUsage["limits"][number]["scoped"];
+    readonly accountUsage?: ServerProviderAccountUsage | undefined;
+    readonly auth?: Partial<ServerProvider["auth"]>;
+    readonly models?: readonly ServerProviderModel[];
+    readonly provider?: Partial<ServerProvider>;
+  } = {},
+): ServerProvider {
+  const driver = options.driver ?? "claudeAgent";
+  const weekly = window(
+    options.weeklyUsed ?? 40,
+    "weeklyResetHours" in options ? options.weeklyResetHours : 48,
+  );
+  const accountUsage: ServerProviderAccountUsage | undefined =
+    "accountUsage" in options
+      ? options.accountUsage
+      : {
+          source: driver === "codex" ? "codex-rate-limits" : "claude-oauth-usage",
+          checkedAt: NOW,
+          primaryLimitId: driver === "codex" ? "codex" : "claude",
+          limits: [
+            {
+              limitId: driver === "codex" ? "codex" : "claude",
+              ...(options.session ? { primary: options.session } : {}),
+              secondary: weekly,
+              ...(options.scoped ? { scoped: options.scoped } : {}),
+            },
+          ],
+        };
+  return {
+    instanceId: id(name),
+    driver: ProviderDriverKind.make(driver),
+    continuation:
+      options.groupKey === null ? undefined : { groupKey: options.groupKey ?? "shared" },
+    installed: true,
+    enabled: true,
+    version: null,
+    status: "ready",
+    checkedAt: NOW,
+    auth: {
+      status: "authenticated",
+      email: options.email ?? `${name}@example.invalid`,
+      ...(options.accountId ? { accountId: options.accountId } : {}),
+      ...options.auth,
+    },
+    ...(accountUsage !== undefined ? { accountUsage } : {}),
+    models: options.models ?? [DEFAULT_MODEL],
+    slashCommands: [],
+    skills: [],
+    ...options.provider,
+  };
+}
+
+const SELECTION: ModelSelection = { instanceId: id("a"), model: DEFAULT_MODEL.slug };
+
+describe("selectUsageAccount", () => {
+  it("leaves off-pool selections manual and picks the earliest weekly reset among compatible accounts", () => {
+    const a = makeProvider("a", { weeklyUsed: 10, weeklyResetHours: 140 });
+    const b = makeProvider("b", {
+      weeklyUsed: 70,
+      weeklyResetHours: 13,
+      session: window(85, 4, 300),
+    });
+    const c = makeProvider("c", { weeklyUsed: 5, weeklyResetHours: 6 });
+
+    expect(
+      selectUsageAccount({
+        nowMs: NOW_MS,
+        accounts: [{ instanceId: id("b") }],
+        providers: [a, b, c],
+        selection: SELECTION,
+        runtimeMode: "full-access",
+      }),
+    ).toEqual({ kind: "manual" });
+
+    // Prefers 13h over 5d20h even with higher usage and ignores unlisted account c.
+    expect(
+      selectUsageAccount({
+        nowMs: NOW_MS,
+        accounts: [{ instanceId: id("a") }, { instanceId: id("b") }],
+        providers: [a, b, c],
+        selection: SELECTION,
+        runtimeMode: "full-access",
+      }),
+    ).toEqual({ kind: "selected", instanceId: id("b") });
+
+    // Breaks equal reset ties in favor of the current account, independent of provider order.
+    const tied = makeProvider("b", { weeklyUsed: 5, weeklyResetHours: 140 });
+    expect(
+      selectUsageAccount({
+        nowMs: NOW_MS,
+        accounts: [{ instanceId: id("b") }, { instanceId: id("a") }],
+        providers: [tied, a],
+        selection: SELECTION,
+        runtimeMode: "full-access",
+      }),
+    ).toEqual({ kind: "selected", instanceId: id("a") });
+  });
+
+  it("allows untouched 0% windows with no reset time without inventing an early release", () => {
+    const active = makeProvider("a", {
+      weeklyUsed: 20,
+      weeklyResetHours: 40,
+      session: window(0, undefined, 300),
+    });
+    const untouchedBackup = makeProvider("b", {
+      weeklyUsed: 0,
+      weeklyResetHours: undefined,
+      session: window(0, undefined, 300),
+      scoped: [{ ...window(0, undefined), scopeLabel: "Fable" }],
+    });
+
+    // Active clock (40h) wins over untouched backup (Infinity) so expiring quota burns first.
+    expect(
+      selectUsageAccount({
+        nowMs: NOW_MS,
+        accounts: [{ instanceId: id("a") }, { instanceId: id("b") }],
+        providers: [active, untouchedBackup],
+        selection: SELECTION,
+        runtimeMode: "full-access",
+      }),
+    ).toEqual({ kind: "selected", instanceId: id("a") });
+
+    // When active is excluded (hit a limit), the idle untouched backup is selected.
+    expect(
+      selectUsageAccount({
+        nowMs: NOW_MS,
+        accounts: [{ instanceId: id("a") }, { instanceId: id("b") }],
+        providers: [active, untouchedBackup],
+        selection: SELECTION,
+        excluded: [id("a")],
+        runtimeMode: "full-access",
+      }),
+    ).toEqual({ kind: "selected", instanceId: id("b") });
+
+    // A non-zero window without resetsAt is still rejected for a capped account.
+    const broken = makeProvider("a", { weeklyUsed: 15, weeklyResetHours: undefined });
+    expect(
+      selectUsageAccount({
+        nowMs: NOW_MS,
+        accounts: [{ instanceId: id("a"), capPercent: 90 }],
+        providers: [broken],
+        selection: SELECTION,
+        runtimeMode: "full-access",
+      }),
+    ).toMatchObject({ kind: "unavailable", reason: "usage_stale" });
+  });
+
+  it("fails open to an uncapped current account on stale usage, but blocks capped or exhausted accounts", () => {
+    const staleAt = new Date(NOW_MS - 20 * 60_000).toISOString();
+    const staleA = makeProvider("a", {
+      accountUsage: {
+        source: "claude-oauth-usage",
+        checkedAt: staleAt,
+        primaryLimitId: "claude",
+        limits: [{ limitId: "claude", secondary: window(30, 48) }],
+      },
+    });
+    const exhaustedA = makeProvider("a", { weeklyUsed: 100, weeklyResetHours: 48 });
+
+    // Uncapped current account stays sendable when its usage reading went stale.
+    expect(
+      selectUsageAccount({
+        nowMs: NOW_MS,
+        accounts: [{ instanceId: id("a") }],
+        providers: [staleA],
+        selection: SELECTION,
+        runtimeMode: "full-access",
+      }),
+    ).toEqual({ kind: "selected", instanceId: id("a"), fallback: "usage_stale" });
+
+    // Never fail open onto a different switch target or an excluded account.
+    const other = makeProvider("other", { weeklyUsed: 10, weeklyResetHours: 72 });
+    expect(
+      selectUsageAccount({
+        nowMs: NOW_MS,
+        accounts: [{ instanceId: id("a") }, { instanceId: id("other") }],
+        providers: [staleA, other],
+        selection: SELECTION,
+        sourceInstanceId: id("other"),
+        excluded: [id("other")],
+        runtimeMode: "full-access",
+      }),
+    ).toMatchObject({ kind: "unavailable", reason: "usage_stale" });
+
+    // Capped account fails closed on stale readings; known-exhausted account fails closed even uncapped.
+    expect(
+      selectUsageAccount({
+        nowMs: NOW_MS,
+        accounts: [{ instanceId: id("a"), capPercent: 90 }],
+        providers: [staleA],
+        selection: SELECTION,
+        runtimeMode: "full-access",
+      }),
+    ).toMatchObject({ kind: "unavailable", reason: "usage_stale" });
+    expect(
+      selectUsageAccount({
+        nowMs: NOW_MS,
+        accounts: [{ instanceId: id("a") }],
+        providers: [exhaustedA],
+        selection: SELECTION,
+        runtimeMode: "full-access",
+      }),
+    ).toMatchObject({ kind: "unavailable" });
+  });
+
+  it("tolerates minor clock skew and provider reset-hour rounding while rejecting invalid timestamps", () => {
+    const slightlyAhead = makeProvider("a", {
+      accountUsage: {
+        source: "claude-oauth-usage",
+        checkedAt: new Date(NOW_MS + 30_000).toISOString(),
+        primaryLimitId: "claude",
+        // 7d + 45m rounded reset (within 65m rounding slack)
+        limits: [{ limitId: "claude", secondary: window(25, 168.75) }],
+      },
+    });
+    expect(
+      selectUsageAccount({
+        nowMs: NOW_MS,
+        accounts: [{ instanceId: id("a"), capPercent: 90 }],
+        providers: [slightlyAhead],
+        selection: SELECTION,
+        runtimeMode: "full-access",
+      }),
+    ).toEqual({ kind: "selected", instanceId: id("a") });
+
+    const absurdReset = makeProvider("a", { weeklyUsed: 25, weeklyResetHours: 200 });
+    expect(
+      selectUsageAccount({
+        nowMs: NOW_MS,
+        accounts: [{ instanceId: id("a"), capPercent: 90 }],
+        providers: [absurdReset],
+        selection: SELECTION,
+        runtimeMode: "full-access",
+      }),
+    ).toMatchObject({ kind: "unavailable", reason: "usage_stale" });
+  });
+
+  it("enforces account and model reserve caps, independent early-lift hours, and version boundaries", () => {
+    const a = makeProvider("a", {
+      weeklyUsed: 90,
+      weeklyResetHours: 10,
+      scoped: [{ ...window(85, 6), scopeLabel: "Fable" }],
+    });
+    const b = makeProvider("b", {
+      weeklyUsed: 20,
+      weeklyResetHours: 120,
+      scoped: [{ ...window(20, 120), scopeLabel: "Fable" }],
+    });
+
+    // Account cap 90% holds a at 10h (> 5h default release), so b is picked.
+    const accounts: readonly UsageSwitchAccount[] = [
+      { instanceId: id("a"), capPercent: 90, releaseHours: 5, modelCaps: { Fable: 80 } },
+      { instanceId: id("b") },
+    ];
+    expect(
+      selectUsageAccount({
+        nowMs: NOW_MS,
+        accounts,
+        providers: [a, b],
+        selection: SELECTION,
+        runtimeMode: "full-access",
+      }),
+    ).toEqual({ kind: "selected", instanceId: id("b") });
+
+    // With releaseHours: 12 both plan (10h) and Fable (6h) caps lift -> picks a (earliest reset).
+    expect(
+      selectUsageAccount({
+        nowMs: NOW_MS,
+        accounts: [
+          { instanceId: id("a"), capPercent: 90, releaseHours: 12, modelCaps: { Fable: 80 } },
+          { instanceId: id("b") },
+        ],
+        providers: [a, b],
+        selection: SELECTION,
+        runtimeMode: "full-access",
+      }),
+    ).toEqual({ kind: "selected", instanceId: id("a") });
+
+    // releaseHours: 0 never lifts a cap before reset; short session resets never lift weekly caps.
+    const sessionCapped = makeProvider("a", {
+      weeklyUsed: 40,
+      weeklyResetHours: 48,
+      session: window(92, 1, 300),
+    });
+    expect(
+      selectUsageAccount({
+        nowMs: NOW_MS,
+        accounts: [{ instanceId: id("a"), capPercent: 90, releaseHours: 0 }],
+        providers: [sessionCapped],
+        selection: SELECTION,
+        runtimeMode: "full-access",
+      }),
+    ).toMatchObject({ kind: "unavailable", reason: "cap_reached", capPercent: 90 });
+
+    // "Opus 5" must not match "claude-opus-5-5" and scopeExcludes must win over broad matches.
+    const opus55: ServerProviderModel = {
+      slug: "claude-opus-5-5",
+      name: "Claude Opus 5.5",
+      isCustom: false,
+      capabilities: null,
+    };
+    const scopedProvider = makeProvider("a", {
+      weeklyUsed: 20,
+      weeklyResetHours: 24,
+      models: [opus55],
+      scoped: [
+        { ...window(95, 24), scopeLabel: "Opus 5" },
+        {
+          ...window(95, 24),
+          scopeLabel: "Claude",
+          scopeModels: ["Opus"],
+          scopeExcludes: ["Opus 5.5"],
+        },
+      ],
+    });
+    expect(
+      selectUsageAccount({
+        nowMs: NOW_MS,
+        accounts: [{ instanceId: id("a"), capPercent: 90 }],
+        providers: [scopedProvider],
+        selection: { instanceId: id("a"), model: opus55.slug },
+        runtimeMode: "full-access",
+      }),
+    ).toEqual({ kind: "selected", instanceId: id("a") });
+  });
+
+  it("rejects duplicate logins, unverified Codex gateways, unadvertised models, and Claude Fast Mode switches", () => {
+    const a1 = makeProvider("a", { email: "same@example.invalid", weeklyResetHours: 40 });
+    const a2 = makeProvider("b", { email: "SAME@example.invalid", weeklyResetHours: 10 });
+    expect(sameProviderAccount(a1, a2)).toBe(true);
+    expect(
+      selectUsageAccount({
+        nowMs: NOW_MS,
+        accounts: [{ instanceId: id("a") }, { instanceId: id("b") }],
+        providers: [a1, a2],
+        selection: SELECTION,
+        runtimeMode: "full-access",
+      }),
+    ).toEqual({ kind: "unavailable", reason: "duplicate_login" });
+
+    // Codex with unknown model provider cannot be routed automatically, even when a verified peer exists.
+    const codexUnknown = makeProvider("a", {
+      driver: "codex",
+      auth: { type: "chatgpt", modelProviderUnknown: true },
+    });
+    const codexVerified = makeProvider("b", {
+      driver: "codex",
+      weeklyResetHours: 10,
+      auth: { type: "chatgpt" },
+    });
+    expect(
+      selectUsageAccount({
+        nowMs: NOW_MS,
+        accounts: [{ instanceId: id("a") }, { instanceId: id("b") }],
+        providers: [codexUnknown, codexVerified],
+        selection: SELECTION,
+        runtimeMode: "full-access",
+      }),
+    ).toMatchObject({ kind: "unavailable" });
+
+    // Stale capped peer still signals hasStaleUsage even when current hits a reserve cap.
+    const cappedCurrent = makeProvider("a", { weeklyUsed: 95, weeklyResetHours: 48 });
+    const stalePeer = makeProvider("b", {
+      accountUsage: {
+        source: "claude-oauth-usage",
+        checkedAt: new Date(NOW_MS - 20 * 60_000).toISOString(),
+        primaryLimitId: "claude",
+        limits: [{ limitId: "claude", secondary: window(20, 24) }],
+      },
+    });
+    expect(
+      selectUsageAccount({
+        nowMs: NOW_MS,
+        accounts: [
+          { instanceId: id("a"), capPercent: 90 },
+          { instanceId: id("b"), capPercent: 90 },
+        ],
+        providers: [cappedCurrent, stalePeer],
+        selection: SELECTION,
+        runtimeMode: "full-access",
+      }),
+    ).toMatchObject({ kind: "unavailable", reason: "cap_reached", hasStaleUsage: true });
+
+    // Claude long-lived token requires proven matchesChatAccount; pendingPlanRead blocks capped routing.
+    const unverifiedLongLived = makeProvider("a", {
+      auth: { type: "longLivedOAuthToken" },
+    });
+    expect(
+      selectUsageAccount({
+        nowMs: NOW_MS,
+        accounts: [{ instanceId: id("a"), capPercent: 90 }],
+        providers: [unverifiedLongLived],
+        selection: SELECTION,
+        runtimeMode: "full-access",
+      }),
+    ).toMatchObject({ kind: "unavailable", reason: "usage_stale" });
+
+    // Claude Fast Mode cannot silently switch accounts, and options must be supported by target.
+    const a = makeProvider("a", { weeklyResetHours: 140 });
+    const b = makeProvider("b", { weeklyResetHours: 12 });
+    expect(
+      selectUsageAccount({
+        nowMs: NOW_MS,
+        accounts: [{ instanceId: id("a") }, { instanceId: id("b") }],
+        providers: [a, b],
+        selection: {
+          ...SELECTION,
+          options: [{ id: "fastMode", value: true }],
+        },
+        runtimeMode: "full-access",
+      }),
+    ).toEqual({ kind: "selected", instanceId: id("a") });
+
+    // Preserves effort=max + ultracode=true when switching to a compatible account.
+    expect(
+      selectUsageAccount({
+        nowMs: NOW_MS,
+        accounts: [{ instanceId: id("a") }, { instanceId: id("b") }],
+        providers: [a, b],
+        selection: {
+          ...SELECTION,
+          options: [
+            { id: "effort", value: "max" },
+            { id: "ultracode", value: true },
+          ],
+        },
+        runtimeMode: "full-access",
+      }),
+    ).toEqual({ kind: "selected", instanceId: id("b") });
+
+    // Never switches to a fallback-only catalog or custom model.
+    const fallbackTarget = makeProvider("b", {
+      weeklyResetHours: 12,
+      provider: { modelCatalogSource: "fallback" },
+    });
+    expect(
+      selectUsageAccount({
+        nowMs: NOW_MS,
+        accounts: [{ instanceId: id("a") }, { instanceId: id("b") }],
+        providers: [a, fallbackTarget],
+        selection: SELECTION,
+        runtimeMode: "full-access",
+      }),
+    ).toEqual({ kind: "selected", instanceId: id("a") });
+  });
+
+  it("requires a clear Codex workspace and designated plan limit, and exposes Settings summary helpers", () => {
+    const ambiguousWorkspace = makeProvider("a", {
+      driver: "codex",
+      auth: {
+        type: "chatgpt",
+        workspaces: [
+          { id: "ws-1", current: false },
+          { id: "ws-2", current: false },
+        ],
+      },
+    });
+    expect(
+      selectUsageAccount({
+        nowMs: NOW_MS,
+        accounts: [{ instanceId: id("a"), capPercent: 90 }],
+        providers: [ambiguousWorkspace],
+        selection: SELECTION,
+        runtimeMode: "full-access",
+      }),
+    ).toMatchObject({ kind: "unavailable", reason: "usage_stale" });
+
+    const pendingPlan = makeProvider("a", {
+      accountUsage: {
+        source: "claude-oauth-usage",
+        checkedAt: NOW,
+        pendingPlanRead: true,
+        primaryLimitId: "claude",
+        limits: [{ limitId: "claude", secondary: window(10, 24) }],
+      },
+    });
+    expect(hasWeeklyReading(pendingPlan)).toBe(false);
+    expect(weeklyPlanSummary(pendingPlan, NOW_MS)).toBeNull();
+
+    const rich = makeProvider("a", {
+      weeklyUsed: 42,
+      weeklyResetHours: 36,
+      scoped: [
+        { ...window(30, 36), scopeLabel: "Claude" },
+        { ...window(65, 24), scopeLabel: "Fable" },
+        { ...window(12, 24), scopeLabel: "Sonnet" },
+        { ...window(10, 4, 300), scopeLabel: "ShortOnly" },
+      ],
+    });
+    expect(hasWeeklyReading(rich)).toBe(true);
+    expect(reportedWeeklyModelScopes(rich)).toEqual(["Fable", "Sonnet"]);
+    expect(weeklyPlanSummary(rich, NOW_MS)).toEqual({
+      usedPercent: 42,
+      resetsAtMs: NOW_MS + 36 * HOUR,
+    });
+    expect(hasConfiguredUsageCaps({ instanceId: id("a") })).toBe(false);
+    expect(hasConfiguredUsageCaps({ instanceId: id("a"), capPercent: 100 })).toBe(false);
+    expect(hasConfiguredUsageCaps({ instanceId: id("a"), capPercent: 90 })).toBe(true);
+    expect(hasConfiguredUsageCaps({ instanceId: id("a"), modelCaps: { Fable: 80 } })).toBe(true);
+  });
+});

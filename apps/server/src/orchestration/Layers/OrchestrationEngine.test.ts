@@ -1,6 +1,8 @@
 import {
   CheckpointRef,
   CommandId,
+  ProviderDriverKind,
+  type ServerProvider,
   DEFAULT_PROVIDER_INTERACTION_MODE,
   MessageId,
   ProjectId,
@@ -26,12 +28,19 @@ import * as Metric from "effect/Metric";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
-import { describe, expect, it, vi } from "vite-plus/test";
+import { describe, expect, it, onTestFinished, vi } from "vite-plus/test";
 
 import { PersistenceSqlError } from "../../persistence/Errors.ts";
 import { OrchestrationCommandReceiptRepositoryLive } from "../../persistence/Layers/OrchestrationCommandReceipts.ts";
 import { OrchestrationEventStoreLive } from "../../persistence/Layers/OrchestrationEventStore.ts";
-import { SqlitePersistenceMemory } from "../../persistence/Layers/Sqlite.ts";
+import { ProjectionThreadSessionRepositoryLive } from "../../persistence/Layers/ProjectionThreadSessions.ts";
+import {
+  makeSqlitePersistenceLive,
+  SqlitePersistenceMemory,
+} from "../../persistence/Layers/Sqlite.ts";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import {
   OrchestrationEventStore,
   type OrchestrationEventStoreShape,
@@ -48,35 +57,64 @@ import {
 import { ProjectionSnapshotQuery } from "../Services/ProjectionSnapshotQuery.ts";
 import { decideOrchestrationCommand } from "../decider.ts";
 import { ServerConfig } from "../../config.ts";
+import { ProviderRegistry } from "../../provider/Services/ProviderRegistry.ts";
+import { ServerSettingsService } from "../../serverSettings.ts";
+import { SystemWake } from "../../power/Services/SystemWake.ts";
+import { ContinueAtResetSweeper } from "../Services/ContinueAtResetSweeper.ts";
+import { makeContinueAtResetSweeperLive } from "./ContinueAtResetSweeper.ts";
 
 const asProjectId = (value: string): ProjectId => ProjectId.make(value);
 const asMessageId = (value: string): MessageId => MessageId.make(value);
 const asTurnId = (value: string): TurnId => TurnId.make(value);
 const asCheckpointRef = (value: string): CheckpointRef => CheckpointRef.make(value);
 
-async function createOrchestrationSystem() {
+async function createOrchestrationSystem(
+  usage?: readonly ServerProvider[],
+  options?: { readonly dbPath?: string },
+) {
   const ServerConfigLayer = ServerConfig.layerTest(process.cwd(), {
     prefix: "t3-orchestration-engine-test-",
   });
+  const refreshInstance = vi.fn((_id: ProviderInstanceId) => Effect.succeed(usage ?? []));
+  const usageLayer = Layer.merge(
+    Layer.mock(ProviderRegistry)({ getProviders: Effect.succeed(usage ?? []), refreshInstance }),
+    ServerSettingsService.layerTest({
+      usageSwitchAccounts: (usage ?? []).map(({ instanceId }) => ({ instanceId })),
+    }),
+  );
+  const persistenceLayer = options?.dbPath
+    ? makeSqlitePersistenceLive(options.dbPath)
+    : SqlitePersistenceMemory;
   const orchestrationLayer = Layer.mergeAll(
     OrchestrationEngineLive.pipe(
+      Layer.provide(usage ? usageLayer : Layer.empty),
       Layer.provide(OrchestrationProjectionSnapshotQueryLive),
       Layer.provide(OrchestrationProjectionPipelineLive),
     ),
     OrchestrationProjectionSnapshotQueryLive,
+    ProjectionThreadSessionRepositoryLive,
   ).pipe(
     Layer.provide(OrchestrationEventStoreLive),
     Layer.provide(OrchestrationCommandReceiptRepositoryLive),
     Layer.provide(RepositoryIdentityResolverLive),
-    Layer.provide(SqlitePersistenceMemory),
+    Layer.provide(persistenceLayer),
     Layer.provideMerge(ServerConfigLayer),
     Layer.provideMerge(NodeServices.layer),
   );
-  const runtime = ManagedRuntime.make(orchestrationLayer);
+  const runtime = ManagedRuntime.make(
+    makeContinueAtResetSweeperLive({ continueSpacing: 0 }).pipe(
+      Layer.provide(usageLayer),
+      Layer.provide(Layer.succeed(SystemWake, SystemWake.of({ fullyAwake: Effect.succeed(true) }))),
+      Layer.provideMerge(orchestrationLayer),
+    ),
+  );
   const engine = await runtime.runPromise(Effect.service(OrchestrationEngineService));
   const snapshotQuery = await runtime.runPromise(Effect.service(ProjectionSnapshotQuery));
+  const sweeper = await runtime.runPromise(Effect.service(ContinueAtResetSweeper));
   return {
     engine,
+    refreshInstance,
+    sweep: () => runtime.runPromise(sweeper.sweepNow()),
     readModel: () => runtime.runPromise(snapshotQuery.getSnapshot()),
     readCommandModel: () => runtime.runPromise(snapshotQuery.getCommandReadModel()),
     run: <A, E>(effect: Effect.Effect<A, E>) => runtime.runPromise(effect),
@@ -100,6 +138,200 @@ const hasMetricSnapshot = (
   );
 
 describe("OrchestrationEngine", () => {
+  /** Stop a real projected turn on the account with the earliest weekly reset. */
+  async function hitUsageLimit(continueAfterUsageLimits: boolean, dbPath?: string) {
+    const time = Date.now() - 60_000;
+    const resetsAt = time + 13 * 3600000;
+    const createdAt = new Date(time).toISOString();
+    const model = "claude-fable-5";
+    const projectId = asProjectId("usage-project");
+    const threadId = ThreadId.make("usage-thread");
+    const draft = ProviderInstanceId.make("draft");
+    const later = ProviderInstanceId.make("later");
+    const sooner = ProviderInstanceId.make("sooner");
+    const account = (
+      instanceId: ProviderInstanceId,
+      usedPercent: number,
+      checkedAt = createdAt,
+    ): ServerProvider => ({
+      instanceId,
+      driver: ProviderDriverKind.make("claudeAgent"),
+      continuation: { groupKey: "shared" },
+      enabled: true,
+      installed: true,
+      version: null,
+      status: "ready",
+      checkedAt,
+      auth: { status: "authenticated", email: instanceId + "@example.invalid" },
+      accountUsage: {
+        source: "claude-oauth-usage",
+        checkedAt,
+        primaryLimitId: "claude",
+        limits: [
+          {
+            limitId: "claude",
+            secondary: {
+              usedPercent,
+              remainingPercent: 100 - usedPercent,
+              windowDurationMins: 10080,
+              resetsAt: time + (instanceId === sooner ? 13 : 140) * 3600000,
+            },
+          },
+        ],
+      },
+      models: [{ slug: model, name: "Claude Fable", isCustom: false, capabilities: null }],
+      slashCommands: [],
+      skills: [],
+    });
+    const providers = [account(later, 10), account(sooner, 10), account(draft, 100)];
+    const system = await createOrchestrationSystem(providers, dbPath ? { dbPath } : undefined);
+    onTestFinished(() => system.dispose());
+    const { engine, run, readModel } = system;
+    const modelSelection = { instanceId: draft, model };
+    const modes = {
+      interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+      runtimeMode: "approval-required",
+    } as const;
+    await run(
+      engine.dispatch({
+        type: "project.create",
+        commandId: CommandId.make("usage-project"),
+        projectId,
+        title: "Test",
+        workspaceRoot: "/tmp/test",
+        defaultModelSelection: modelSelection,
+        createdAt,
+      }),
+    );
+    const commandId = CommandId.make("start-usage");
+    await run(
+      engine.dispatch({
+        type: "thread.start",
+        commandId,
+        threadId,
+        create: {
+          projectId,
+          title: "Example",
+          modelSelection,
+          ...modes,
+          branch: null,
+          worktreePath: null,
+          createdAt,
+        },
+        first: {
+          type: "thread.turn.start",
+          commandId,
+          threadId,
+          modelSelection,
+          ...modes,
+          composer: "typed",
+          message: {
+            messageId: asMessageId("ask"),
+            role: "user",
+            text: "Continue testing.",
+            attachments: [],
+          },
+          createdAt,
+        },
+      }),
+    );
+    const original = (await readModel()).threads[0]!;
+    expect(original.modelSelection).toEqual({ instanceId: sooner, model });
+    expect(original.session?.providerInstanceId).toBe(sooner);
+    await run(
+      engine.dispatch({
+        type: "thread.session.set",
+        commandId: CommandId.make("usage-stopped"),
+        threadId,
+        session: {
+          ...original.session!,
+          providerName: "claudeAgent",
+          status: "error",
+          activeTurnId: null,
+          providerSessionId: "history-1",
+          providerThreadId: "conversation-1",
+          lastError: "Weekly limit reached",
+        },
+        usageLimit: { window: "weekly", resetsAt: new Date(resetsAt).toISOString() },
+        continueAfterUsageLimits,
+        createdAt,
+      }),
+    );
+    const waiting = (await readModel()).threads[0]!;
+    expect(waiting.session?.continueAtReset).toBeUndefined();
+    return {
+      system,
+      time,
+      createdAt,
+      providers,
+      account,
+      resetsAt,
+      threadId,
+      model,
+      sooner,
+      later,
+      waiting,
+    };
+  }
+
+  it("persists a routed selection, survives engine restart and consumes its switch receipt once", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "threadlines-engine-restart-"));
+    onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+    const dbPath = path.join(dir, "state.sqlite");
+    const { system, createdAt, providers, threadId, model, sooner, later, waiting } =
+      await hitUsageLimit(false, dbPath);
+    expect(waiting.session?.lastErrorUsageLimit?.pendingSwitch).toBe("only");
+
+    // Tear down the first engine and boot a fresh runtime against the same SQLite database.
+    await system.dispose();
+    const restarted = await createOrchestrationSystem(providers, { dbPath });
+    onTestFinished(() => restarted.dispose());
+
+    // The startup sweep races the target's initial probe. It must leave
+    // both the switch and the command receipt available for the next pass.
+    const target = providers[0]!;
+    providers[0] = {
+      ...target,
+      installed: false,
+      status: "warning",
+      statusReason: "provider_probe_pending",
+      auth: { status: "unknown" },
+    };
+    expect(await restarted.sweep()).toBe(0);
+    providers[0] = target;
+    expect(await restarted.sweep()).toBe(1);
+    expect(await restarted.sweep()).toBe(0);
+
+    const afterSweep = await restarted.readModel();
+    // A duplicate fire carrying the same command ID cannot append a second message.
+    await restarted.run(
+      restarted.engine.dispatch({
+        type: "thread.continue-at-reset.fire",
+        commandId: CommandId.make(
+          `server:usage-switch:${threadId}:${waiting.session!.lastErrorAt!}`,
+        ),
+        threadId,
+        lastErrorAt: waiting.session!.lastErrorAt!,
+        messageId: asMessageId("continue"),
+        createdAt,
+      }),
+    );
+    expect((await restarted.readModel()).snapshotSequence).toBe(afterSweep.snapshotSequence);
+    const result = (await restarted.readModel()).threads[0]!;
+    expect(result.messages).toHaveLength(2);
+    expect(result.modelSelection).toEqual({ instanceId: later, model });
+    expect(result.messages.at(-1)).toMatchObject({
+      trigger: "accountSwitch",
+      agentModels: {
+        primary: {
+          automaticSwitchFrom: sooner,
+          modelSelection: { instanceId: later, model },
+        },
+      },
+    });
+    expect(result.session?.lastErrorUsageLimit?.pendingSwitch).toBeUndefined();
+  });
+
   it("bootstraps command handling from persisted projections without reading the full snapshot", async () => {
     let nextSequence = 8;
     const eventStore: OrchestrationEventStoreShape = {

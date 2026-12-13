@@ -243,6 +243,31 @@ describe("buildThreadErrorNotice for a usage limit", () => {
     expect(notice?.onDismiss).toBeUndefined();
   });
 
+  it("offers cancellation instead of asking for a second switch while one is pending", () => {
+    const notice = buildThreadErrorNotice({
+      error: limitText,
+      agentLabel: "Claude",
+      usageLimit: { ...usageLimit("2026-01-01T18:00:00.000Z"), switchingOnLimit: true },
+      accountSwitch: {
+        accounts: [{ instanceId: "alternate", label: "Personal" }],
+        isSwitching: false,
+        onSwitch: () => {},
+      },
+      usageReset: { availableCount: 1, onReset: () => {} },
+      retry: { isRetrying: false, onRetry: () => {} },
+      onDismiss: () => {},
+    });
+    expect(notice?.severity).toBe("warning");
+    expect(notice?.onDismiss).toBeUndefined();
+    const markup = renderNotice(notice);
+    expect(markup).toContain("Checking for another account");
+    expect(markup).toContain("Cancel automatic switch");
+    expect(markup).not.toContain("Use Personal");
+    expect(markup).not.toContain("Continue at reset");
+    expect(markup).not.toContain("Reset usage");
+    expect(markup).not.toContain("Retry last message");
+  });
+
   it("lists two or more other accounts in a menu", () => {
     const markup = renderNotice(
       buildThreadErrorNotice({

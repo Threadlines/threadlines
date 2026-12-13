@@ -139,6 +139,9 @@ Usage page token counts, which come from chat transcripts; the limit bars includ
 Yes. Accounts added with `Add another Codex account` share your main Codex history, so a thread
 moves between them and keeps its full conversation, for example when one account hits its limit.
 
+To let Threadlines pick the account with the earliest weekly reset, see
+[Automatic account switching](automatic-account-switching.md).
+
 A Codex setup with a completely different `CODEX_HOME path` keeps its own history. Switching a
 thread to it still works, but Threadlines asks first: the new setup picks up from a recap of the
 conversation.

@@ -31,6 +31,9 @@ import {
   orchestrationCommandDuration,
 } from "../../observability/Metrics.ts";
 import { toPersistenceSqlError } from "../../persistence/Errors.ts";
+import { ProviderRegistry } from "../../provider/Services/ProviderRegistry.ts";
+import { readUsageSwitchConfiguration, ServerSettingsService } from "../../serverSettings.ts";
+import { UsageRouting } from "../usageRouting.ts";
 import { OrchestrationEventStore } from "../../persistence/Services/OrchestrationEventStore.ts";
 import { OrchestrationCommandReceiptRepository } from "../../persistence/Services/OrchestrationCommandReceipts.ts";
 import {
@@ -118,6 +121,34 @@ const makeOrchestrationEngine = Effect.gen(function* () {
   const commandReceiptRepository = yield* OrchestrationCommandReceiptRepository;
   const projectionPipeline = yield* OrchestrationProjectionPipeline;
   const projectionSnapshotQuery = yield* ProjectionSnapshotQuery;
+
+  // Some offline consumers build only the event store. Never fetch usage from a
+  // provider while holding the command queue. Both reads use the server cache.
+  const settings = yield* Effect.serviceOption(ServerSettingsService);
+  const registry = yield* Effect.serviceOption(ProviderRegistry);
+  const engineScope = yield* Effect.scope;
+  let lastStaleRefreshAtMs = Number.NEGATIVE_INFINITY;
+  const STALE_USAGE_REFRESH_COOLDOWN_MS = 30_000;
+  const readUsageRouting = Effect.gen(function* () {
+    if (Option.isNone(settings) || Option.isNone(registry)) return null;
+    const config = yield* readUsageSwitchConfiguration(settings.value);
+    if ("blocked" in config) return config;
+    const { accounts } = config;
+    if (accounts.length === 0) return null;
+    const providers = yield* registry.value.getProviders;
+    const nowMs = yield* Clock.currentTimeMillis;
+    const reg = registry.value;
+    const onStaleUsage = Effect.suspend(() => {
+      if (nowMs - lastStaleRefreshAtMs < STALE_USAGE_REFRESH_COOLDOWN_MS) return Effect.void;
+      lastStaleRefreshAtMs = nowMs;
+      return Effect.forEach(
+        accounts,
+        (account) => reg.refreshInstance(account.instanceId).pipe(Effect.ignoreCause()),
+        { concurrency: "unbounded", discard: true },
+      ).pipe(Effect.forkIn(engineScope), Effect.asVoid);
+    });
+    return { accounts, providers, nowMs, onStaleUsage };
+  });
 
   const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
   let commandReadModel = createEmptyReadModel(yield* nowIso);
@@ -292,10 +323,13 @@ const makeOrchestrationEngine = Effect.gen(function* () {
           });
         }
 
+        // A limit continuation chooses and stamps the account in the same decision.
+        // Use one lazy snapshot for both. Dispatch reads it again after startup.
+        const routing = yield* Effect.cached(readUsageRouting);
         const eventBase = yield* decideOrchestrationCommand({
           command: envelope.command,
           readModel: commandReadModel,
-        });
+        }).pipe(Effect.provideService(UsageRouting, routing));
         if (
           envelope.command.type === "thread.action.respond" &&
           envelope.command.action !== "dismiss"

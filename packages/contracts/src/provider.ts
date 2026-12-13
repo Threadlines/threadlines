@@ -405,6 +405,8 @@ export type ProviderTurnHandoffSteps = typeof ProviderTurnHandoffSteps.Type;
 
 export const ProviderSendTurnInput = Schema.Struct({
   threadId: ThreadId,
+  /** Usage-checked sends may only use the account and live session prepared for this send. */
+  requireSharedHistory: Schema.optional(Schema.Literal(true)),
   messageId: Schema.optional(MessageId),
   input: Schema.optional(
     TrimmedNonEmptyString.check(Schema.isMaxLength(PROVIDER_SEND_TURN_MAX_INPUT_CHARS)),

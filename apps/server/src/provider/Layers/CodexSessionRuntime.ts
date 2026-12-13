@@ -1306,7 +1306,15 @@ export const openCodexThread = (input: {
   );
 
   if (input.resumeRequired === true) {
-    return resume;
+    return resume.pipe(
+      Effect.filterOrFail(
+        (opened) => opened.thread.id === resumeThreadId,
+        () =>
+          CodexErrors.CodexAppServerRequestError.internalError(
+            "Codex returned a different conversation than the one requested for resume.",
+          ),
+      ),
+    );
   }
 
   // A carried rollout may be unreadable here. A timeout tells us nothing

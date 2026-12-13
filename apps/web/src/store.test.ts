@@ -3178,6 +3178,61 @@ describe("incremental orchestration updates", () => {
     expect(threadsOf(off)[0]?.session?.lastErrorUsageLimit).toEqual({ window: "weekly", resetsAt });
   });
 
+  it("consumes a pending switch on cancellation or fallback, only for the matching failure", () => {
+    const thread = makeThread();
+    const lastErrorAt = "2026-02-27T00:00:02.000Z";
+    const resetsAt = "2026-02-28T03:00:00.000Z";
+    const limit = { window: "weekly", resetsAt } as const;
+    const switching = (sequence: number, pendingSwitch: "only" | "orReset") =>
+      makeEvent(
+        "thread.session-set",
+        {
+          threadId: thread.id,
+          session: {
+            threadId: thread.id,
+            status: "error",
+            providerName: "claudeAgent",
+            runtimeMode: "full-access",
+            activeTurnId: null,
+            lastError: "You've hit your weekly limit",
+            lastErrorAt,
+            lastErrorUsageLimit: { ...limit, pendingSwitch },
+            updatedAt: lastErrorAt,
+          },
+        },
+        { sequence },
+      );
+    const pending = applyOrchestrationEvents(
+      makeState(thread),
+      [switching(2, "only"), switching(3, "orReset")],
+      localEnvironmentId,
+    );
+    const session = threadsOf(pending)[0]?.session;
+    expect(session?.lastErrorUsageLimit?.pendingSwitch).toBe("orReset");
+    expect(session?.continueAtReset).toBeUndefined();
+
+    const waiting = { resetsAt, at: "2026-02-28T03:01:00.000Z" };
+    const apply = (continueAtReset: typeof waiting | null, failure = lastErrorAt) =>
+      threadsOf(
+        applyOrchestrationEvent(
+          pending,
+          makeEvent(
+            "thread.continue-at-reset-set",
+            { threadId: thread.id, lastErrorAt: failure, continueAtReset, updatedAt: lastErrorAt },
+            { sequence: 4 },
+          ),
+          localEnvironmentId,
+        ),
+      )[0]?.session;
+    expect(apply(null, "2026-02-27T00:00:01.000Z")).toEqual(session);
+    const cancelled = apply(null);
+    expect(cancelled?.lastErrorUsageLimit).toEqual(limit);
+    expect(cancelled?.continueAtReset).toBeUndefined();
+    const fallback = apply(waiting);
+    expect(fallback?.lastErrorUsageLimit).toEqual(limit);
+    expect(fallback?.continueAtReset).toEqual(waiting);
+  });
+
   it("keeps legacy assistant completion events non-terminal while their turn is active", () => {
     const thread = makeThread({
       latestTurn: {

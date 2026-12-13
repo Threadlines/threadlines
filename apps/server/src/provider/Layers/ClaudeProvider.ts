@@ -75,6 +75,7 @@ import {
   checkClaudeSignInRenewalDue,
   claudeUsageCheckFromGetUsage,
   claudeUsageUnavailable,
+  hasClaudeChatOnlyToken,
   preferNewerClaudeUsageReadings,
 } from "./ClaudeUsage.ts";
 
@@ -863,22 +864,21 @@ export function claudeAuthCapabilities(input: {
   };
 }
 
-/**
- * The account a snapshot's usage numbers belong to, when known: the normal
- * sign-in's account for a chat-only token, else the chat account.
- */
-function claudeUsageAccountKey(auth: ServerProvider["auth"]): string | undefined {
+/** Compare account addresses consistently while keeping their original spelling for display. */
+const claudeEmailKey = (email: string | undefined) => email?.trim().toLowerCase();
+
+/** A chat-only token may read usage under a different stored sign-in. */
+function claudeUsageAccountEmail(auth: ServerProvider["auth"]): string | undefined {
   return auth.usageEmail ?? auth.email;
 }
 
-/**
- * Whether chat runs on a different account than the one usage is read for.
- * `usageEmail` is only set when it is not the chat email, so both being
- * known means they differ. Chat usage events then describe another account
- * and must not be folded into these numbers.
- */
+/** Cached snapshots can name the same account twice with different capitalization. */
 export function claudeChatAndUsageAccountsDiffer(auth: ServerProvider["auth"]): boolean {
-  return auth.email !== undefined && auth.usageEmail !== undefined;
+  return (
+    auth.email !== undefined &&
+    auth.usageEmail !== undefined &&
+    claudeEmailKey(auth.email) !== claudeEmailKey(auth.usageEmail)
+  );
 }
 
 export interface ClaudeUsageCarryOptions {
@@ -920,9 +920,15 @@ export function carryClaudeUsageAcrossChecks(
   if (!next.enabled || next.auth.status === "unauthenticated" || next.auth.type === "apiKey") {
     return next;
   }
-  const previousAccount = claudeUsageAccountKey(previous.auth);
-  const nextAccount = claudeUsageAccountKey(next.auth);
-  if (previousAccount && nextAccount && previousAccount !== nextAccount) return next;
+  const previousAccount = claudeUsageAccountEmail(previous.auth);
+  const nextAccount = claudeUsageAccountEmail(next.auth);
+  if (
+    previousAccount &&
+    nextAccount &&
+    claudeEmailKey(previousAccount) !== claudeEmailKey(nextAccount)
+  ) {
+    return next;
+  }
   const previousUsage = usageToCarry(previous.accountUsage, options);
 
   if (next.auth.capabilities?.usage?.status === "verified") {
@@ -1042,7 +1048,7 @@ export function claudeReportedModelsFromCache(
   const rows = cached.models.filter((model) => !model.isCustom);
   const models =
     cached.modelCatalogSource === "live"
-      ? rows.filter((model) => model.keptForExistingPicks !== true)
+      ? rows.filter((model) => !model.keptForExistingPicks && !model.fallbackOnly)
       : [];
   const dropped = rows
     .filter((model) => model.keptForExistingPicks === true)
@@ -1718,17 +1724,22 @@ export const readClaudeNormalSignInUsage = (
       async (q) => {
         const startedAtMs = Date.now();
         const init = await q.initializationResult();
-        const account = init.account as { readonly tokenSource?: string } | undefined;
+        const account = init.account;
         if (account?.tokenSource === "none") return { signedOut: true } as const;
         const answer = await askClaudePlanUsage(q, {
           startedAtMs,
           timeoutMs: NORMAL_SIGN_IN_USAGE_TIMEOUT_MS,
         });
-        return { signedOut: false, answer } as const;
+        return { signedOut: false, answer, email: account?.email } as const;
       },
     );
     if (reply?.signedOut) return claudeUsageUnavailable("signed_out");
-    return claudeUsageCheckFromGetUsage(reply?.answer, DateTime.formatIso(yield* DateTime.now));
+    const check = claudeUsageCheckFromGetUsage(
+      reply?.answer,
+      DateTime.formatIso(yield* DateTime.now),
+    );
+    const ownerEmail = claudeEmailKey(reply?.email);
+    return check._tag === "Fresh" && ownerEmail ? { ...check, ownerEmail } : check;
   });
 
 const runClaudeCommand = Effect.fn("runClaudeCommand")(function* (
@@ -2052,9 +2063,7 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
         capabilities?.email,
         capabilities?.subscriptionType,
         capabilities?.tokenSource,
-        environment[CLAUDE_CODE_OAUTH_TOKEN_ENV],
-        environment.ANTHROPIC_AUTH_TOKEN,
-        environment.ANTHROPIC_API_KEY,
+        ...CLAUDE_TOKEN_AUTH_ENV_NAMES.map((name) => readEnvVar(environment, name)),
       ];
       let authenticated: boolean | undefined = credentialFields.some(
         (value) => typeof value === "string" && value.trim().length > 0 && value.trim() !== "none",
@@ -2116,9 +2125,7 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
       const authMetadata = claudeAuthMetadata({
         subscriptionType: capabilities.subscriptionType,
         authMethod: capabilities.tokenSource,
-        hasLongLivedOAuthToken:
-          typeof environment[CLAUDE_CODE_OAUTH_TOKEN_ENV] === "string" &&
-          environment[CLAUDE_CODE_OAUTH_TOKEN_ENV]!.trim().length > 0,
+        hasLongLivedOAuthToken: hasClaudeChatOnlyToken(environment),
       });
       const isApiKeyAuth = authMetadata?.type === "apiKey";
       const isLongLivedOAuthAuth = authMetadata?.type === "longLivedOAuthToken";
@@ -2138,6 +2145,12 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
       // A check without numbers leaves them out here; the driver folds the last
       // reading back in when it publishes (`carryClaudeUsageAcrossChecks`).
       const accountUsage = usageCheck?._tag === "Fresh" ? usageCheck.usage : undefined;
+      // The config file used for display can change independently of the quiet usage session.
+      const matchesChatAccount =
+        isLongLivedOAuthAuth &&
+        usageCheck?._tag === "Fresh" &&
+        usageCheck.ownerEmail &&
+        usageCheck.ownerEmail === claudeEmailKey(capabilities.email);
       const localTokenAccountUsage = tokenUsage
         ? {
             source: "claude-oauth-usage" as const,
@@ -2147,7 +2160,11 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
           }
         : undefined;
       const combinedAccountUsage = accountUsage
-        ? { ...accountUsage, ...(tokenUsage ? { tokenUsage } : {}) }
+        ? {
+            ...accountUsage,
+            ...(matchesChatAccount ? { matchesChatAccount: true as const } : {}),
+            ...(tokenUsage ? { tokenUsage } : {}),
+          }
         : localTokenAccountUsage;
       // The usage account only matters while a normal sign-in exists to read it for.
       const normalSignInGone =
@@ -2157,7 +2174,8 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
           ? yield* resolveUsageAuthEmail(claudeSettings).pipe(Effect.orElseSucceed(() => undefined))
           : undefined;
       const usageEmail =
-        resolvedUsageEmail && resolvedUsageEmail !== capabilities.email
+        resolvedUsageEmail &&
+        claudeEmailKey(resolvedUsageEmail) !== claudeEmailKey(capabilities.email)
           ? resolvedUsageEmail
           : undefined;
       return buildServerProvider({
@@ -2166,7 +2184,15 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
         enabled: claudeSettings.enabled,
         checkedAt,
         modelCatalogSource,
-        models,
+        // The picker also offers models the installed CLI understands.
+        // Only the rows Claude returned can authorize an automatic switch.
+        models: models.map((model) =>
+          discoveredCatalog.reportedSlugs.has(model.slug) ||
+          model.isCustom ||
+          model.keptForExistingPicks
+            ? model
+            : { ...model, fallbackOnly: true as const },
+        ),
         slashCommands: dedupedSlashCommands,
         probe: {
           installed: true,

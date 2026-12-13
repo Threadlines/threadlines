@@ -76,6 +76,7 @@ import {
 import { makeLaunchGate, withLaunchGateClosed } from "../managedRuntime/LaunchGate.ts";
 
 const isProviderAdapterRequestError = Schema.is(ProviderAdapterRequestError);
+const isProviderAdapterValidationError = Schema.is(ProviderAdapterValidationError);
 const decodeCodexSettings = Schema.decodeSync(CodexSettings);
 
 it.effect("discovers compatible root Codex conversations without exposing subagents", () => {
@@ -703,6 +704,47 @@ validationLayer("CodexAdapterLive validation", (it) => {
         }),
       );
       assert.equal(validationRuntimeFactory.factory.mock.calls.length, 0);
+    }),
+  );
+  it.effect("keeps the live Codex session when a required resume lacks a usable thread ID", () =>
+    Effect.gen(function* () {
+      const adapter = yield* CodexAdapter;
+      const threadId = asThreadId("thread-invalid-resume");
+      yield* adapter.startSession({ threadId, runtimeMode: "full-access" });
+      const originalRuntime = validationRuntimeFactory.lastRuntime;
+      assert.ok(originalRuntime);
+      validationRuntimeFactory.factory.mockClear();
+      for (const resumeCursor of [undefined, {}, { threadId: 7 }, { threadId: "  " }]) {
+        const result = yield* adapter
+          .startSession({
+            threadId,
+            runtimeMode: "full-access",
+            resumePolicy: "required",
+            resumeCursor,
+          })
+          .pipe(Effect.result);
+        assert.equal(result._tag, "Failure");
+        assert.ok(isProviderAdapterValidationError(result.failure));
+        assert.equal(yield* adapter.hasSession(threadId), true);
+      }
+      assert.equal(originalRuntime.closeImpl.mock.calls.length, 0);
+      assert.equal(validationRuntimeFactory.factory.mock.calls.length, 0);
+    }),
+  );
+  it.effect("passes a required Codex resume to the runtime with its original cursor", () =>
+    Effect.gen(function* () {
+      validationRuntimeFactory.factory.mockClear();
+      const adapter = yield* CodexAdapter;
+      const resumeCursor = { threadId: "native-thread", rolloutPath: "/tmp/moved/rollout.jsonl" };
+      yield* adapter.startSession({
+        threadId: asThreadId("thread-valid-resume"),
+        runtimeMode: "full-access",
+        resumePolicy: "required",
+        resumeCursor,
+      });
+      const input = validationRuntimeFactory.factory.mock.calls[0]?.[0];
+      assert.deepStrictEqual(input?.resumeCursor, resumeCursor);
+      assert.equal(input?.resumeRequired, true);
     }),
   );
   it.effect("maps codex model options before starting a session", () =>

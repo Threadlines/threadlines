@@ -48,6 +48,7 @@ const PHASE_BY_STATUS: Record<ThreadStatusPill["label"], AlertSoundPhase> = {
   Completed: "finished",
   "Checking back": "quiet",
   "Continues at reset": "quiet",
+  "Switching accounts": "quiet",
 };
 
 /**

@@ -1319,6 +1319,33 @@ describe("openCodexThread", () => {
     assert.deepStrictEqual(calls, ["thread/resume"]);
   });
 
+  it("rejects a different conversation when native resume is required", async () => {
+    const calls: string[] = [];
+    await assert.rejects(
+      Effect.runPromise(
+        openCodexThread({
+          client: {
+            request: <M extends "thread/start" | "thread/resume" | "thread/fork">(method: M) => {
+              calls.push(method);
+              return Effect.succeed(
+                makeThreadOpenResponse("different") as CodexRpc.ClientRequestResponsesByMethod[M],
+              );
+            },
+          },
+          threadId: ThreadId.make("thread-1"),
+          runtimeMode: "full-access",
+          cwd: "/tmp/project",
+          requestedModel: undefined,
+          serviceTier: undefined,
+          resumeThreadId: "original",
+          resumeRequired: true,
+        }),
+      ),
+      /different conversation/,
+    );
+    assert.deepStrictEqual(calls, ["thread/resume"]);
+  });
+
   it("propagates non-recoverable resume failures", async () => {
     const client = {
       request: <M extends "thread/start" | "thread/resume" | "thread/fork">(
