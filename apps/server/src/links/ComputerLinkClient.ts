@@ -180,6 +180,11 @@ export class ComputerLinkClient extends Context.Service<
   ComputerLinkClientShape
 >()("threadlines/links/ComputerLinkClient") {}
 
+interface ClosedConnection {
+  readonly error: ComputerLinkUnavailableError;
+  readonly closerFiberId: number;
+}
+
 interface Connection {
   readonly linkId: ComputerLinkId;
   readonly environmentId: EnvironmentId;
@@ -188,6 +193,7 @@ interface Connection {
   inUse: number;
   connected: boolean;
   lastUsedAt: number;
+  closed: ClosedConnection | null;
 }
 
 interface OfflineHold {
@@ -364,7 +370,14 @@ const make = Effect.gen(function* () {
         yield* Effect.logInfo("links.unlinked", { linkId: row.linkId });
         return;
       }
-      yield* closeConnection(row.linkId);
+      yield* closeConnection(
+        row.linkId,
+        unavailable(
+          row.remoteEnvironmentId,
+          `${row.remoteLabel} removed this computer's link. Link them again.`,
+          true,
+        ),
+      );
       if (Option.isNone(current)) return;
       yield* setStatus(row, { connection: "offline", route: null });
       yield* Effect.logInfo("links.revoked", { linkId: row.linkId });
@@ -443,7 +456,7 @@ const make = Effect.gen(function* () {
           detail,
         });
       }
-      yield* closeConnection(row.linkId);
+      yield* closeConnection(row.linkId, unavailable(row.remoteEnvironmentId, detail));
       yield* setStatus(row, { connection: "offline", route: null });
       yield* recordLastError(row.linkId, detail);
     });
@@ -664,6 +677,7 @@ const make = Effect.gen(function* () {
           inUse: 0,
           connected: socketConnected,
           lastUsedAt: Date.now(),
+          closed: null,
         };
         scopeOwnedByConnection = true;
         connections.set(row.linkId, connection);
@@ -677,15 +691,56 @@ const make = Effect.gen(function* () {
       );
     });
 
-  const closeConnection = (linkId: string) =>
-    Effect.gen(function* () {
-      bumpGeneration(linkId);
-      opening.delete(linkId);
-      const connection = connections.get(linkId);
-      if (connection === undefined) return;
-      connections.delete(linkId);
-      yield* Scope.close(connection.scope, Exit.void);
-    });
+  /**
+   * Closing a connection's scope makes `RpcClient` end in-flight calls and
+   * streams with `Cause.interrupt(closer.id)` (or `Effect.interrupt` on the
+   * caller's own fiber if a call enters after `isShutdown`). Translate only
+   * those interrupts so caller timeouts, cancellations, and shutdown still
+   * interrupt normally.
+   */
+  const closedConnectionError = (
+    connection: Connection,
+    cause: Cause.Cause<unknown>,
+    selfFiberId: number,
+  ): ComputerLinkUnavailableError | null => {
+    const closed = connection.closed;
+    if (closed === null || cause.reasons.length === 0) {
+      return null;
+    }
+    for (const reason of cause.reasons) {
+      if (
+        !Cause.isInterruptReason(reason) ||
+        reason.fiberId === undefined ||
+        (reason.fiberId !== closed.closerFiberId && reason.fiberId !== selfFiberId)
+      ) {
+        return null;
+      }
+    }
+    return closed.error;
+  };
+
+  const closeConnection = (linkId: string, closedError?: ComputerLinkUnavailableError | null) =>
+    Effect.withFiber((closer) =>
+      Effect.gen(function* () {
+        bumpGeneration(linkId);
+        opening.delete(linkId);
+        const connection = connections.get(linkId);
+        if (connection === undefined) return;
+        connections.delete(linkId);
+        if (closedError !== null) {
+          connection.closed = {
+            error:
+              closedError ??
+              unavailable(
+                connection.environmentId,
+                "The other computer can't be reached right now.",
+              ),
+            closerFiberId: closer.id,
+          };
+        }
+        yield* Scope.close(connection.scope, Exit.void);
+      }),
+    );
 
   /** The link's open connection, or a new one. */
   const connectionForRow = (row: ComputerLinkRow, options?: { readonly bypassHold?: boolean }) =>
@@ -717,11 +772,8 @@ const make = Effect.gen(function* () {
         relayHolds.delete(row.linkId);
       } else {
         const now = Date.now();
-        if (hold !== undefined) {
-          if (hold.until > now) {
-            return yield* unavailable(row.remoteEnvironmentId, hold.detail);
-          }
-          offlineHolds.delete(row.linkId);
+        if (hold !== undefined && hold.until > now) {
+          return yield* unavailable(row.remoteEnvironmentId, hold.detail);
         }
         if (relayHold !== undefined) {
           if (relayHold.until <= now) {
@@ -759,10 +811,11 @@ const make = Effect.gen(function* () {
   ) => Effect.flatMap(linkFor(environmentId), (row) => connectionForRow(row, options));
 
   const toUnavailable =
-    (environmentId: string) =>
+    (environmentId: string, connection?: Connection) =>
     <E>(error: E): Exclude<E, RpcClientError.RpcClientError> | ComputerLinkUnavailableError =>
       isRpcClientError(error)
-        ? unavailable(environmentId, "The other computer can't be reached right now.")
+        ? (connection?.closed?.error ??
+          unavailable(environmentId, "The other computer can't be reached right now."))
         : (error as Exclude<E, RpcClientError.RpcClientError>);
 
   /** One call over a connection, which stays open while it runs. */
@@ -772,9 +825,21 @@ const make = Effect.gen(function* () {
     timeoutMs: number,
   ): Effect.Effect<A, PeerRpcError | ComputerLinkUnavailableError> =>
     Effect.suspend(() => {
+      if (connection.closed !== null) {
+        return Effect.fail(connection.closed.error);
+      }
       connection.inUse += 1;
       if (connection.connected) connection.lastUsedAt = Date.now();
-      return use(connection.client).pipe(
+      return Effect.withFiber((self) =>
+        use(connection.client).pipe(
+          Effect.catchCause((cause) => {
+            const closedError = closedConnectionError(connection, cause, self.id);
+            return Effect.failCause<
+              PeerRpcError | RpcClientError.RpcClientError | ComputerLinkUnavailableError
+            >(closedError !== null ? Cause.fail(closedError) : cause);
+          }),
+        ),
+      ).pipe(
         Effect.timeoutOrElse({
           duration: Duration.millis(timeoutMs),
           orElse: () =>
@@ -782,7 +847,7 @@ const make = Effect.gen(function* () {
               unavailable(connection.environmentId, "The other computer didn't answer in time."),
             ),
         }),
-        Effect.mapError(toUnavailable(connection.environmentId)),
+        Effect.mapError(toUnavailable(connection.environmentId, connection)),
         Effect.ensuring(
           Effect.sync(() => {
             connection.inUse -= 1;
@@ -814,10 +879,25 @@ const make = Effect.gen(function* () {
     Stream.unwrap(
       Effect.gen(function* () {
         const connection = yield* connectionFor(environmentId);
+        if (connection.closed !== null) {
+          return yield* connection.closed.error;
+        }
         connection.inUse += 1;
         if (connection.connected) connection.lastUsedAt = Date.now();
         return use(connection.client).pipe(
-          Stream.mapError(toUnavailable(environmentId)),
+          Stream.catchCause((cause) =>
+            Stream.unwrap(
+              Effect.withFiber((self) => {
+                const closedError = closedConnectionError(connection, cause, self.id);
+                return Effect.succeed(
+                  Stream.failCause<
+                    PeerRpcError | RpcClientError.RpcClientError | ComputerLinkUnavailableError
+                  >(closedError !== null ? Cause.fail(closedError) : cause),
+                );
+              }),
+            ),
+          ),
+          Stream.mapError(toUnavailable(environmentId, connection)),
           Stream.ensuring(
             Effect.sync(() => {
               connection.inUse -= 1;
@@ -973,6 +1053,9 @@ const make = Effect.gen(function* () {
         Effect.ensuring(closeConnection(row.linkId)),
       );
       if (Exit.isSuccess(attempt)) return;
+      if (Cause.hasInterruptsOnly(attempt.cause)) {
+        return yield* Effect.failCause(attempt.cause);
+      }
       // The other computer may have refused the link meanwhile (its relay
       // close code, or its direct routes answering "gone"): it's gone there.
       const now = yield* repo.get(linkId).pipe(Effect.orElseSucceed(() => found));
@@ -1019,7 +1102,9 @@ const make = Effect.gen(function* () {
         bumpGeneration(linkId);
       }
       opening.clear();
-      yield* Effect.forEach([...connections.keys()], closeConnection, { discard: true });
+      yield* Effect.forEach([...connections.keys()], (linkId) => closeConnection(linkId, null), {
+        discard: true,
+      });
     }),
   );
 
