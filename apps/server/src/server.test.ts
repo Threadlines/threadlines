@@ -1,3 +1,7 @@
+import {
+  AnalyticsService,
+  type AnalyticsServiceShape,
+} from "./telemetry/Services/AnalyticsService.ts";
 import { restoreSharedPayloadValues } from "@threadlines/shared/activityPayloadRefs";
 import { MAX_THREAD_ACTIVITIES } from "@threadlines/shared/threadLimits";
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
@@ -620,6 +624,7 @@ const serveFleetDesktop = Effect.gen(function* () {
 const buildAppUnderTest = (options?: {
   config?: Partial<ServerConfigShape>;
   layers?: {
+    analytics?: AnalyticsServiceShape;
     keybindings?: Partial<KeybindingsShape>;
     providerRegistry?: Partial<ProviderRegistryShape>;
     providerService?: Partial<ProviderServiceShape>;
@@ -838,6 +843,9 @@ const buildAppUnderTest = (options?: {
     }).pipe(
       Layer.provide(
         Layer.mergeAll(
+          options?.layers?.analytics
+            ? Layer.succeed(AnalyticsService, options.layers.analytics)
+            : AnalyticsService.layerTest,
           // Claude's `mcp login` RPC spawns through the PTY adapter; this seam never runs it.
           Layer.succeed(PtyAdapter, {
             spawn: () =>
@@ -3188,6 +3196,40 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
 
         assert.equal(response.status, 401);
       }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  );
+
+  it.effect("records setup telemetry from the owner socket", () =>
+    Effect.gen(function* () {
+      const events: unknown[] = [];
+      yield* buildAppUnderTest({
+        layers: {
+          analytics: {
+            record: (name, properties) =>
+              Effect.sync(() => {
+                events.push({ name, properties });
+              }),
+            flush: Effect.void,
+          },
+        },
+      });
+      const wsUrl = yield* getWsServerUrl("/ws");
+      yield* Effect.scoped(
+        withWsRpcClient(wsUrl, (client) =>
+          client[WS_METHODS.serverRecordSetupEvent]({
+            kind: "finished",
+            isFirstRun: true,
+            destination: "general_chat",
+            connectSkipped: true,
+          }),
+        ),
+      );
+      assert.deepEqual(events, [
+        {
+          name: "setup.finished",
+          properties: { isFirstRun: true, destination: "general_chat", connectSkipped: true },
+        },
+      ]);
+    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
   );
 
   it.effect("accepts websocket rpc handshake with a bootstrapped browser session cookie", () =>

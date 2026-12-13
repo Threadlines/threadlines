@@ -7,6 +7,7 @@ import {
 import type { ScopedProjectRef } from "@threadlines/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import {
+  ArrowUpIcon,
   ArrowLeftIcon,
   ChevronDownIcon,
   CloudIcon,
@@ -16,10 +17,17 @@ import {
   MonitorIcon,
   XIcon,
 } from "lucide-react";
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef } from "react";
 import { create } from "zustand";
 import { useShallow } from "zustand/react/shallow";
 
+import {
+  composerDraftHasUserContent,
+  useComposerDraftStore,
+  type ComposerThreadTarget,
+} from "../../composerDraftStore";
+import { useComputerProviders } from "../../environments/providerComputer";
+import { isProviderReady } from "../settings/agentStatus";
 import { usePrimaryEnvironmentId } from "../../environments/primary";
 import { useSavedEnvironmentRegistryStore } from "../../environments/runtime";
 import { useHandleNewThread } from "../../hooks/useHandleNewThread";
@@ -75,6 +83,8 @@ interface DraftEmptyStateProps {
   currentProjectRef: ScopedProjectRef | null;
   currentProjectName: string | null;
   isGeneralChat: boolean;
+  composerTarget: ComposerThreadTarget;
+  onStarter: (prompt: string) => void;
   worktreePickup: DraftWorktreePickup | null;
 }
 
@@ -99,6 +109,8 @@ export function DraftEmptyState({
   currentProjectRef,
   currentProjectName,
   isGeneralChat,
+  composerTarget,
+  onStarter,
   worktreePickup,
 }: DraftEmptyStateProps) {
   const home = useHomeDraftSurface();
@@ -383,6 +395,51 @@ export function DraftEmptyState({
         />
         ?
       </h2>
+      <StarterPrompts
+        currentProjectRef={currentProjectRef}
+        composerTarget={composerTarget}
+        onStarter={onStarter}
+        isGeneralChat={isGeneralChat}
+      />
+    </div>
+  );
+}
+
+function StarterPrompts({
+  currentProjectRef,
+  composerTarget,
+  onStarter,
+  isGeneralChat,
+}: Pick<
+  DraftEmptyStateProps,
+  "currentProjectRef" | "composerTarget" | "onStarter" | "isGeneralChat"
+>) {
+  const environmentId = currentProjectRef?.environmentId ?? null;
+  const providers = useComputerProviders(environmentId);
+  const firstThread = useStore(
+    (state) =>
+      environmentId !== null &&
+      state.environmentStateById[environmentId]?.bootstrapComplete === true &&
+      Object.values(state.environmentStateById).every((env) => env.threadIds.length === 0),
+  );
+  const hasContent = useComposerDraftStore((state) =>
+    composerDraftHasUserContent(state.getComposerDraft(composerTarget)),
+  );
+  if (!firstThread || hasContent || !providers.some(isProviderReady)) return null;
+  const prompts = isGeneralChat
+    ? ["What can you help me with?", "Suggest a coding project"]
+    : ["Explain this project", "Review recent changes"];
+  return (
+    <div
+      className={cn("mt-3 flex flex-wrap gap-2", NARROW_INDENT_CLASS)}
+      data-testid="starter-prompts"
+    >
+      {prompts.map((prompt) => (
+        <Button key={prompt} size="sm" variant="outline" onClick={() => onStarter(prompt)}>
+          {prompt}
+          <ArrowUpIcon aria-hidden />
+        </Button>
+      ))}
     </div>
   );
 }

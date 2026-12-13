@@ -16,7 +16,7 @@ import { useComposerDraftStore } from "../../composerDraftStore";
 import { usePrimaryEnvironmentId } from "../../environments/primary/context";
 import { isHostedStaticApp } from "../../hostedPairing";
 import { useServerProviders } from "../../rpc/serverState";
-import { deriveAgentStatus, isAgentReady } from "../settings/agentStatus";
+import { isProviderReady } from "../settings/agentStatus";
 import { selectEnvironmentState, useStore } from "../../store";
 import { resolveThreadRouteTarget } from "../../threadRoutes";
 import {
@@ -81,18 +81,7 @@ export function useHoldLaunchPromptsForSetup(): boolean {
  */
 export function useNoAgentReady(): boolean {
   const providers = useServerProviders();
-  return (
-    providers.length > 0 &&
-    !providers.some((provider) =>
-      isAgentReady(
-        deriveAgentStatus({
-          enabled: provider.enabled,
-          driverKind: provider.driver,
-          snapshot: provider,
-        }),
-      ),
-    )
-  );
+  return providers.length > 0 && !providers.some(isProviderReady);
 }
 
 /**

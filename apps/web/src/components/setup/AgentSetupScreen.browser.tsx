@@ -1,6 +1,7 @@
 import "../../index.css";
 
 import {
+  GENERAL_CHATS_PROJECT_ID,
   DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
   type LocalApi,
@@ -31,11 +32,13 @@ import {
 import { __resetLocalApiForTests } from "../../localApi";
 import { AppAtomRegistryProvider, resetAppAtomRegistryForTests } from "../../rpc/atomRegistry";
 import { resetServerStateForTests, setServerConfigSnapshot } from "../../rpc/serverState";
+import { useComposerDraftStore } from "../../composerDraftStore";
 import { useStore } from "../../store";
 import { ToastProvider } from "../ui/toast";
 import { parseSetupStep } from "./agentSetup.logic";
 import { AddProjectDialog } from "../addProject/AddProjectDialog";
 import { useAddProjectStore } from "../addProject/addProjectStore";
+import { useFirstRunSetupDismissalStore } from "./firstRunGate";
 import { AgentSetupScreen } from "./AgentSetupScreen";
 import { SETUP_PROGRESS_STORAGE_KEY, useSetupProgressStore } from "./setupProgress";
 import { resetTestPage } from "../../lib/testPage.browser-harness";
@@ -174,6 +177,7 @@ describe("AgentSetupScreen", () => {
     resetAppAtomRegistryForTests();
     resetServerStateForTests();
     writePrimaryEnvironmentDescriptor(serverConfig([]).environment);
+    useFirstRunSetupDismissalStore.setState({ dismissedKeys: new Set() });
     seedFreshComputer();
   });
 
@@ -188,6 +192,131 @@ describe("AgentSetupScreen", () => {
     Reflect.deleteProperty(window, "nativeApi");
     await resetTestPage();
   });
+
+  it("enables OpenCode and starts one install when the server offers it", async () => {
+    const missing = (driver: string, canInstall = true) =>
+      provider(driver, {
+        installed: false,
+        status: "error",
+        auth: { status: "unknown" },
+        versionAdvisory: {
+          status: "unknown",
+          currentVersion: null,
+          latestVersion: null,
+          updateCommand: null,
+          canUpdate: false,
+          installCommand: canInstall ? "npm install" : null,
+          canInstall,
+          checkedAt: null,
+          message: null,
+        },
+      });
+    const updateProvider = vi.fn().mockResolvedValue({ providers: [] });
+    const updateSettings = vi.fn(async (patch: object) => ({
+      ...DEFAULT_SERVER_SETTINGS,
+      ...patch,
+    }));
+    const recordSetupEvent = vi.fn(async () => {});
+    window.nativeApi = {
+      server: { updateProvider, updateSettings, recordSetupEvent },
+    } as unknown as LocalApi;
+    const config = serverConfig([missing("codex"), missing("claudeAgent")]);
+    writePrimaryEnvironmentDescriptor({
+      ...config.environment,
+      capabilities: { ...config.environment.capabilities, setupTelemetry: true },
+    });
+    setServerConfigSnapshot(config);
+    mounted = await renderSetup().mounted;
+    await expect.element(page.getByRole("button", { name: "Install Codex" })).toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Install Claude Code" })).toBeVisible();
+    await page.getByRole("button", { name: "Try free with OpenCode" }).click();
+    await expect.element(page.getByText("Connect your agents")).toBeVisible();
+    expect(updateProvider).not.toHaveBeenCalled();
+    const patch = updateSettings.mock.calls[0]![0];
+    expect(patch).toMatchObject({ providerInstances: { opencode: { enabled: true } } });
+    const enabled = {
+      ...serverConfig([missing("opencode")]),
+      settings: { ...DEFAULT_SERVER_SETTINGS, ...patch },
+    };
+    // The check reports a missing CLI before enrichment supplies the install command.
+    setServerConfigSnapshot({ ...enabled, providers: [missing("opencode", false)] });
+    await expect.element(page.getByText("Install guide")).toBeVisible();
+    expect(updateProvider).not.toHaveBeenCalled();
+    setServerConfigSnapshot(enabled);
+    await vi.waitFor(() =>
+      expect(updateProvider).toHaveBeenCalledWith({
+        provider: "opencode",
+        instanceId: "opencode",
+        action: "install",
+      }),
+    );
+    setServerConfigSnapshot({ ...enabled, providers: [provider("opencode")] });
+    await expect.element(page.getByTestId("setup-continue")).toBeEnabled();
+    expect(updateProvider).toHaveBeenCalledTimes(1);
+    await page.getByTestId("setup-later").click();
+    expect(recordSetupEvent.mock.calls).toEqual([
+      [
+        {
+          kind: "step_shown",
+          step: "agents",
+          isFirstRun: true,
+          anyAgentFound: false,
+          anyAgentReady: false,
+        },
+      ],
+      [
+        {
+          kind: "step_shown",
+          step: "connect",
+          isFirstRun: true,
+          anyAgentFound: false,
+          anyAgentReady: false,
+        },
+      ],
+      [{ kind: "dismissed", step: "connect" }],
+    ]);
+  });
+
+  it.each([true, false])(
+    "starts General chat locally without a folder (first run %s)",
+    async (isFirstRun) => {
+      if (!isFirstRun)
+        useFirstRunSetupDismissalStore.setState({ dismissedKeys: new Set([ENVIRONMENT_ID]) });
+      useComposerDraftStore.setState({
+        draftThreadsByThreadKey: {},
+        logicalProjectDraftThreadKeyByLogicalProjectKey: {},
+      });
+      const recordSetupEvent = vi.fn(async () => {});
+      window.nativeApi = { server: { recordSetupEvent } } as unknown as LocalApi;
+      const config = serverConfig([provider("codex"), provider("claudeAgent")]);
+      writePrimaryEnvironmentDescriptor({
+        ...config.environment,
+        capabilities: { ...config.environment.capabilities, setupTelemetry: true },
+      });
+      setServerConfigSnapshot({
+        ...config,
+        settings: { ...config.settings, defaultThreadEnvMode: "worktree" },
+      });
+      mounted = await renderSetup().mounted;
+      await page.getByTestId("setup-continue").click();
+      await expect
+        .element(page.getByTestId("setup-start"))
+        .toHaveTextContent("Start in General chat");
+      await page.getByTestId("setup-start").click();
+      expect(
+        useComposerDraftStore.getState().getDraftSessionByProjectRef({
+          environmentId: ENVIRONMENT_ID,
+          projectId: GENERAL_CHATS_PROJECT_ID,
+        }),
+      ).toMatchObject({ branch: null, worktreePath: null, envMode: "local" });
+      expect(recordSetupEvent).toHaveBeenCalledWith({
+        kind: "finished",
+        isFirstRun,
+        destination: "general_chat",
+        connectSkipped: true,
+      });
+    },
+  );
 
   it("picks what is on this computer and turns on exactly the picked agents", async () => {
     const updateSettings = vi.fn().mockResolvedValue(DEFAULT_SERVER_SETTINGS);

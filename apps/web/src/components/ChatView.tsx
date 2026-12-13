@@ -303,6 +303,7 @@ import {
   composerDraftActiveModelSelection,
   type DraftThreadEnvMode,
   ensureDraftAttachmentsHydrated,
+  composerDraftHasUserContent,
   useComposerDraftStore,
   type DraftId,
 } from "../composerDraftStore";
@@ -1785,6 +1786,22 @@ export default function ChatView(props: ChatViewProps) {
     setDraftThreadContext,
   ]);
 
+  const { sendStarter } = useStableHandlers({
+    sendStarter: (prompt: string) => {
+      const draft = useComposerDraftStore.getState().getComposerDraft(composerDraftTarget);
+      if (
+        !isLocalDraftThread ||
+        promptRef.current ||
+        composerDraftHasUserContent(draft) ||
+        hasPendingStashRestore(activeComposerDraftTargetKey)
+      )
+        return;
+      promptRef.current = prompt;
+      setComposerDraftPrompt(composerDraftTarget, prompt);
+      void onSend();
+    },
+  });
+
   const draftTimelineEmptyState = useMemo(
     () =>
       isLocalDraftThread && draftThread ? (
@@ -1792,6 +1809,8 @@ export default function ChatView(props: ChatViewProps) {
           currentProjectRef={scopeProjectRef(draftThread.environmentId, draftThread.projectId)}
           currentProjectName={activeProject?.name ?? null}
           isGeneralChat={isGeneralChatThread}
+          composerTarget={composerDraftTarget}
+          onStarter={sendStarter}
           worktreePickup={worktreePickup}
         />
       ) : undefined,
@@ -1801,6 +1820,8 @@ export default function ChatView(props: ChatViewProps) {
       draftThread?.projectId,
       isGeneralChatThread,
       isLocalDraftThread,
+      composerDraftTarget,
+      sendStarter,
       worktreePickup,
     ],
   );
