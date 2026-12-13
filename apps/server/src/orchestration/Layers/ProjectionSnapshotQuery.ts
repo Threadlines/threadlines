@@ -2376,12 +2376,17 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
         WHERE rowid IN (
           SELECT activity_rowid FROM limited_activities
           UNION ALL
+          -- Match migration 070's prompt index exactly. Migration 135 indexes
+          -- questions for the requesting agent separately.
           SELECT rowid FROM projection_thread_activities
           WHERE thread_id = ${threadId}
             AND kind IN (
               'approval.requested', 'approval.resolved', 'provider.approval.respond.failed',
-              'user-input.requested', 'user-input.resolved', 'provider.user-input.respond.failed', 'agent.requester-question'
+              'user-input.requested', 'user-input.resolved', 'provider.user-input.respond.failed'
             )
+          UNION ALL
+          SELECT rowid FROM projection_thread_activities
+          WHERE thread_id = ${threadId} AND kind = 'agent.requester-question'
           UNION ALL
           -- Keep the newest plan even when it has no turn. Also keep recent
           -- updates for that turn, as in retainThreadActivities.

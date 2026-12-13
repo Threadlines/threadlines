@@ -47,7 +47,7 @@ it.layer(NodeSqliteClient.layerMemory())("runMigrations", (it) => {
         yield* runMigrations({ toMigrationInclusive: 67, readAhead });
         assert.deepStrictEqual(reads, []);
 
-        // 068, 070, 099 and 126 each read a whole table or large index B-tree.
+        // The remaining heavy migrations share one read-ahead, starting with 068.
         yield* runMigrations({ readAhead });
         assert.deepStrictEqual(reads, [false]);
 
@@ -138,6 +138,15 @@ it.layer(NodeSqliteClient.layerMemory())("runMigrations", (it) => {
 });
 
 describe("migration runner concurrency and guards", () => {
+  it("registers migration IDs in strictly increasing order", () => {
+    // The runner skips a reused ID as if another process had applied it.
+    let previousId = 0;
+    for (const [id, name] of migrationEntries) {
+      assert.isAbove(id, previousId, `Migration ${id}_${name} must follow ID ${previousId}`);
+      previousId = id;
+    }
+  });
+
   it.live(
     "continues through the requested target when another connection already committed an earlier step",
     () =>
