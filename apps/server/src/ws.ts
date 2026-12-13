@@ -73,6 +73,7 @@ import {
   SourceControlToolUpdateError,
   SwarmRequestError,
   WS_METHODS,
+  WsAgentCardsRpcGroup,
   WsCoreRpcGroup,
   WsThreadInputsRpcGroup,
   WsIssuesRpcGroup,
@@ -1696,6 +1697,43 @@ const IssuesRpcLayer = WsIssuesRpcGroup.toLayer(
   }),
 );
 
+const makeAgentCardsRpcLayer = (viewerId: string) =>
+  WsAgentCardsRpcGroup.toLayer(
+    Effect.gen(function* () {
+      const agentPages = yield* AgentPages;
+      const mcpApps = yield* McpApps;
+      const commandRuns = yield* CommandRuns;
+      return WsAgentCardsRpcGroup.of({
+        [WS_METHODS.serverLoadMcpApp]: (input) =>
+          observeRpcEffect(WS_METHODS.serverLoadMcpApp, mcpApps.load(input), {
+            "rpc.aggregate": "server",
+          }),
+        [WS_METHODS.serverCallMcpAppTool]: (input) =>
+          observeRpcEffect(WS_METHODS.serverCallMcpAppTool, mcpApps.callTool(input), {
+            "rpc.aggregate": "server",
+          }),
+        [WS_METHODS.pagesRead]: (input) =>
+          observeRpcEffect(WS_METHODS.pagesRead, agentPages.read(input), {
+            "rpc.aggregate": "pages",
+          }),
+        [WS_METHODS.pagesReportViewerTheme]: (input) =>
+          observeRpcEffect(
+            WS_METHODS.pagesReportViewerTheme,
+            agentPages.reportViewerTheme(viewerId, input),
+            { "rpc.aggregate": "pages" },
+          ),
+        [WS_METHODS.commandRunsStart]: (input) =>
+          observeRpcEffect(WS_METHODS.commandRunsStart, commandRuns.start(input), {
+            "rpc.aggregate": "commandRuns",
+          }),
+        [WS_METHODS.commandRunsSendOutput]: (input) =>
+          observeRpcEffect(WS_METHODS.commandRunsSendOutput, commandRuns.sendOutput(input), {
+            "rpc.aggregate": "commandRuns",
+          }),
+      });
+    }),
+  );
+
 /** Drafts use the sign-in from this connection. Submissions go through dispatchClientCommand. */
 const makeThreadInputsRpcLayer = (currentSessionId: AuthSessionId) =>
   WsThreadInputsRpcGroup.toLayer(
@@ -1757,6 +1795,7 @@ const makeWsRpcLayer = (
     MovesRpcLayer,
     ThemeVsCodeRpcLayer,
     makeDeviceRpcLayer(viewerId),
+    makeAgentCardsRpcLayer(viewerId),
     makeThreadInputsRpcLayer(currentSession.sessionId),
     makeComputerRpcLayer(currentSession),
     LinkedThreadsRpcLayer,
@@ -1799,9 +1838,6 @@ const makeCoreRpcLayer = (
       const projectSetupSource = yield* ProjectSetupSource;
       const projectionSnapshotQuery = yield* ProjectionSnapshotQuery;
       const secretScrubber = yield* SecretScrubber;
-      const agentPages = yield* AgentPages;
-      const mcpApps = yield* McpApps;
-      const commandRuns = yield* CommandRuns;
       const agentSettingsChanges = yield* AgentSettingsChanges;
       const agentSecretRequests = yield* AgentSecretRequests;
       const threadSearch = yield* ThreadSearch;
@@ -3427,14 +3463,6 @@ const makeCoreRpcLayer = (
               .pipe(Effect.orElseSucceed(() => ({ status: "unavailable" }) as const)),
             { "rpc.aggregate": "server" },
           ),
-        [WS_METHODS.serverLoadMcpApp]: (input) =>
-          observeRpcEffect(WS_METHODS.serverLoadMcpApp, mcpApps.load(input), {
-            "rpc.aggregate": "server",
-          }),
-        [WS_METHODS.serverCallMcpAppTool]: (input) =>
-          observeRpcEffect(WS_METHODS.serverCallMcpAppTool, mcpApps.callTool(input), {
-            "rpc.aggregate": "server",
-          }),
         [WS_METHODS.serverReadWorkflowRunFile]: (input) =>
           observeRpcEffect(
             WS_METHODS.serverReadWorkflowRunFile,
@@ -3692,24 +3720,6 @@ const makeCoreRpcLayer = (
             }),
             { "rpc.aggregate": "workspace" },
           ),
-        [WS_METHODS.pagesRead]: (input) =>
-          observeRpcEffect(WS_METHODS.pagesRead, agentPages.read(input), {
-            "rpc.aggregate": "pages",
-          }),
-        [WS_METHODS.pagesReportViewerTheme]: (input) =>
-          observeRpcEffect(
-            WS_METHODS.pagesReportViewerTheme,
-            agentPages.reportViewerTheme(viewerId, input),
-            { "rpc.aggregate": "pages" },
-          ),
-        [WS_METHODS.commandRunsStart]: (input) =>
-          observeRpcEffect(WS_METHODS.commandRunsStart, commandRuns.start(input), {
-            "rpc.aggregate": "commandRuns",
-          }),
-        [WS_METHODS.commandRunsSendOutput]: (input) =>
-          observeRpcEffect(WS_METHODS.commandRunsSendOutput, commandRuns.sendOutput(input), {
-            "rpc.aggregate": "commandRuns",
-          }),
         [WS_METHODS.visualizationsRead]: (input) =>
           observeRpcEffect(
             WS_METHODS.visualizationsRead,

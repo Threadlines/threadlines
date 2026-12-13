@@ -3545,8 +3545,6 @@ export const WsCoreRpcGroup = RpcGroup.make(
   WsServerStopBackgroundRunRpc,
   WsServerReadBackgroundRunOutputRpc,
   WsServerReadCommandOutputRpc,
-  WsServerLoadMcpAppRpc,
-  WsServerCallMcpAppToolRpc,
   WsServerReadWorkflowRunFileRpc,
   WsServerReadWorkflowAgentTranscriptRpc,
   WsServerSaveWorkflowCommandRpc,
@@ -3566,10 +3564,6 @@ export const WsCoreRpcGroup = RpcGroup.make(
   WsProjectsFaviconRpc,
   WsAttachmentsReadRpc,
   WsVisualizationsReadRpc,
-  WsPagesReadRpc,
-  WsPagesReportViewerThemeRpc,
-  WsCommandRunsStartRpc,
-  WsCommandRunsSendOutputRpc,
   WsShellOpenInEditorRpc,
   WsFilesystemBrowseRpc,
   WsPreviewAutomationConnectRpc,
@@ -3994,6 +3988,16 @@ export const WsIssuesRpcGroup = RpcGroup.make(
   WsIssuesJiraClearCredentialsRpc,
 );
 
+/** Group page, MCP app and command cards to keep core below TypeScript's per-statement cap. */
+export const WsAgentCardsRpcGroup = RpcGroup.make(
+  WsServerLoadMcpAppRpc,
+  WsServerCallMcpAppToolRpc,
+  WsPagesReadRpc,
+  WsPagesReportViewerThemeRpc,
+  WsCommandRunsStartRpc,
+  WsCommandRunsSendOutputRpc,
+);
+
 export const WsThreadInputsRpcGroup = RpcGroup.make(
   WsThreadInputSubscribeRpc,
   WsThreadInputEditRpc,
@@ -4002,6 +4006,7 @@ export const WsThreadInputsRpcGroup = RpcGroup.make(
 );
 
 export const WsRpcGroup = WsCoreRpcGroup.merge(
+  WsAgentCardsRpcGroup,
   WsThreadInputsRpcGroup,
   WsProviderExtensionsRpcGroup,
   WsOutsideAgentsRpcGroup,
