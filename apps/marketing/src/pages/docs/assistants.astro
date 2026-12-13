@@ -1,5 +1,6 @@
 ---
 import ProseLayout from "../../layouts/ProseLayout.astro";
+import { SITE_CLAUDE_CONNECTOR_URL } from "../../lib/site";
 ---
 
 <ProseLayout
@@ -23,7 +24,8 @@ import ProseLayout from "../../layouts/ProseLayout.astro";
   <ol>
     <li>
       In Claude, add Threadlines from the <a
-        href="https://claude.ai/directory/connectors/threadlines"
+        href={SITE_CLAUDE_CONNECTOR_URL}
+        target="_blank"
         rel="noopener noreferrer">Claude connector directory</a
       >. In another assistant, add a custom connector with this address: <code>https://connect.threadlines.dev/mcp</code>.
     </li>
