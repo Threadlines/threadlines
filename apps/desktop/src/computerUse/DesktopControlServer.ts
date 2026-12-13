@@ -51,8 +51,6 @@ const MAX_BODY_BYTES = 4 * 1024 * 1024;
 const LEASE_SWEEP_INTERVAL_MS = 5_000;
 const ADVERTISED_ORIGINS_CACHE_TTL_MS = 15_000;
 const DEFAULT_SLEEP_INHIBITION_LEASE_MS = 90_000;
-const MIN_SLEEP_INHIBITION_LEASE_MS = 1_000;
-const MAX_SLEEP_INHIBITION_LEASE_MS = 180_000;
 const DEFAULT_SLEEP_INHIBITION_STOP_RETRY_MS = 5_000;
 const VALID_CHROME_BROWSER_IDS = new Set<string>([
   "chrome",
@@ -81,6 +79,7 @@ export interface DesktopControlRuntimeOptions {
   readonly helperOptions?: Omit<MacosHelperOptions, "hasActiveGrants" | "onPillEvent"> | undefined;
   readonly overlayHooks?: OverlayHostHooks | undefined;
   readonly powerSaveBlockerHooks?: DesktopSleepInhibitionHooks | undefined;
+  readonly sleepInhibitionLeaseMs?: number | undefined;
   readonly sleepInhibitionStopRetryMs?: number | undefined;
   readonly liveChromeOptions?:
     | (Omit<DesktopLiveChromeOptions, "registry" | "overlay" | "excludedOrigins"> & {
@@ -154,6 +153,7 @@ export class DesktopControlRuntime {
 
   private readonly server: http.Server;
   private readonly powerSaveBlockerHooks: DesktopSleepInhibitionHooks | undefined;
+  private readonly sleepInhibitionLeaseMs: number;
   private readonly sleepInhibitionStopRetryMs: number;
   private readonly activeControlListeners = new Set<ActiveComputerControlListener>();
   private activeControl: ActiveComputerControl = NO_ACTIVE_COMPUTER_CONTROL;
@@ -173,6 +173,8 @@ export class DesktopControlRuntime {
   constructor(options: DesktopControlRuntimeOptions = {}) {
     this.token = options.token ?? crypto.randomBytes(24).toString("hex");
     this.powerSaveBlockerHooks = options.powerSaveBlockerHooks;
+    this.sleepInhibitionLeaseMs =
+      options.sleepInhibitionLeaseMs ?? DEFAULT_SLEEP_INHIBITION_LEASE_MS;
     this.sleepInhibitionStopRetryMs =
       options.sleepInhibitionStopRetryMs ?? DEFAULT_SLEEP_INHIBITION_STOP_RETRY_MS;
     let coordinator: DesktopOverlayCoordinator | null = null;
@@ -558,15 +560,7 @@ export class DesktopControlRuntime {
         typeof body.desktopLaunchId === "string" && body.desktopLaunchId.trim().length > 0
           ? body.desktopLaunchId.trim()
           : undefined;
-      const rawTtl =
-        typeof body.ttlMs === "number" && Number.isFinite(body.ttlMs) ? body.ttlMs : null;
-      const leaseMs =
-        rawTtl === null
-          ? DEFAULT_SLEEP_INHIBITION_LEASE_MS
-          : Math.min(
-              MAX_SLEEP_INHIBITION_LEASE_MS,
-              Math.max(MIN_SLEEP_INHIBITION_LEASE_MS, Math.floor(rawTtl)),
-            );
+      const leaseMs = this.sleepInhibitionLeaseMs;
 
       return this.enqueueSleepInhibition(async (): Promise<ComputerOpOutcome> => {
         if (!active) {

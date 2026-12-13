@@ -97,6 +97,7 @@ describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
         preventAppSuspension,
         stop,
       },
+      sleepInhibitionLeaseMs: 120,
     });
     const { url, token } = await runtime.start();
     const route = "/v1/power/sleep-inhibition";
@@ -110,20 +111,18 @@ describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
       await runtime.onBackendStarting("launch-1");
       const first = await postJson(url, route, token, {
         active: true,
-        ttlMs: 30_000,
         desktopLaunchId: "launch-1",
       });
       expect(first.status).toBe(200);
       expect(first.json).toEqual({
         ok: true,
-        result: { supported: true, active: true, leaseMs: 30_000 },
+        result: { supported: true, active: true, leaseMs: 120 },
       });
       expect(preventAppSuspension).toHaveBeenCalledTimes(1);
       expect(activeBlockers.size).toBe(1);
 
       const renew = await postJson(url, route, token, {
         active: true,
-        ttlMs: 30_000,
         desktopLaunchId: "launch-1",
       });
       expect(renew.status).toBe(200);
@@ -137,7 +136,6 @@ describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
 
       const lateEngage = await postJson(url, route, token, {
         active: true,
-        ttlMs: 30_000,
         desktopLaunchId: "launch-1",
       });
       expect(lateEngage.status).toBe(200);
@@ -152,7 +150,6 @@ describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
       await runtime.onBackendStarting("launch-2");
       const staleEngage = await postJson(url, route, token, {
         active: true,
-        ttlMs: 30_000,
         desktopLaunchId: "launch-1",
       });
       expect(staleEngage.json).toEqual({
@@ -163,12 +160,11 @@ describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
 
       const launch2Engage = await postJson(url, route, token, {
         active: true,
-        ttlMs: 30_000,
         desktopLaunchId: "launch-2",
       });
       expect(launch2Engage.json).toEqual({
         ok: true,
-        result: { supported: true, active: true, leaseMs: 30_000 },
+        result: { supported: true, active: true, leaseMs: 120 },
       });
       expect(activeBlockers.size).toBe(1);
 
@@ -193,19 +189,18 @@ describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
       });
       expect(activeBlockers.size).toBe(0);
 
-      // An unrenewed lease auto-expires after ttlMs (minimum 1,000 ms).
+      // An unrenewed lease auto-expires after the runtime's configured lease window.
       const expiring = await postJson(url, route, token, {
         active: true,
-        ttlMs: 1_000,
         desktopLaunchId: "launch-2",
       });
       expect(expiring.json).toEqual({
         ok: true,
-        result: { supported: true, active: true, leaseMs: 1_000 },
+        result: { supported: true, active: true, leaseMs: 120 },
       });
       expect(activeBlockers.size).toBe(1);
 
-      await new Promise((resolve) => setTimeout(resolve, 1_150));
+      await new Promise((resolve) => setTimeout(resolve, 200));
       expect(activeBlockers.size).toBe(0);
     } finally {
       await runtime.close();
@@ -250,12 +245,11 @@ describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
       await runtime.onBackendStarting("launch-retry");
       const engaged = await postJson(url, route, token, {
         active: true,
-        ttlMs: 30_000,
         desktopLaunchId: "launch-retry",
       });
       expect(engaged.json).toEqual({
         ok: true,
-        result: { supported: true, active: true, leaseMs: 30_000 },
+        result: { supported: true, active: true, leaseMs: 90_000 },
       });
       expect(activeBlockers.has(200)).toBe(true);
 
@@ -280,7 +274,6 @@ describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
       failNextStops = 1;
       const pendingEngage = postJson(url, route, token, {
         active: true,
-        ttlMs: 30_000,
         desktopLaunchId: "launch-retry",
       });
       await new Promise((resolve) => setTimeout(resolve, 20));

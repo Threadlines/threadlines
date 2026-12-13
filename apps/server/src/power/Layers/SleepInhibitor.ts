@@ -123,7 +123,6 @@ export const makeWindowsSleepAssertionHolder = makeChildProcessSleepAssertionHol
   ),
 );
 
-const DEFAULT_DESKTOP_SLEEP_LEASE_MS = 90_000;
 const DEFAULT_DESKTOP_SLEEP_RENEW_INTERVAL_MS = 30_000;
 const DEFAULT_DESKTOP_SLEEP_REQUEST_TIMEOUT_MS = 3_000;
 
@@ -132,7 +131,6 @@ export interface DesktopBridgeSleepAssertionOptions {
   readonly token: string;
   readonly desktopLaunchId?: string | undefined;
   readonly fallback: SleepAssertionHolder;
-  readonly leaseMs?: number;
   readonly renewIntervalMs?: number;
   readonly requestTimeoutMs?: number;
   readonly fetchImpl?: (input: string, init?: RequestInit) => Promise<Response>;
@@ -154,7 +152,6 @@ export const makeDesktopBridgeSleepAssertionHolder = (
   Effect.gen(function* () {
     const scope = yield* Effect.scope;
     const lock = yield* Semaphore.make(1);
-    const leaseMs = options.leaseMs ?? DEFAULT_DESKTOP_SLEEP_LEASE_MS;
     const renewIntervalMs = options.renewIntervalMs ?? DEFAULT_DESKTOP_SLEEP_RENEW_INTERVAL_MS;
     const requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_DESKTOP_SLEEP_REQUEST_TIMEOUT_MS;
     const fetchFn = options.fetchImpl ?? fetch;
@@ -179,7 +176,6 @@ export const makeDesktopBridgeSleepAssertionHolder = (
             },
             body: JSON.stringify({
               active,
-              ...(active ? { ttlMs: leaseMs } : {}),
               ...(options.desktopLaunchId !== undefined
                 ? { desktopLaunchId: options.desktopLaunchId }
                 : {}),

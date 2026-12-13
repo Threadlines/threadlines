@@ -189,7 +189,6 @@ describe("makeDesktopBridgeSleepAssertionHolder", () => {
             token: "secret-token",
             desktopLaunchId: "launch-42",
             fallback: fallback.holder,
-            leaseMs: 90_000,
             renewIntervalMs: 30_000,
             fetchImpl,
           });
@@ -199,7 +198,7 @@ describe("makeDesktopBridgeSleepAssertionHolder", () => {
           expect(requests[0]).toEqual({
             url: "http://127.0.0.1:43123/v1/power/sleep-inhibition",
             authorization: "Bearer secret-token",
-            body: { active: true, ttlMs: 90_000, desktopLaunchId: "launch-42" },
+            body: { active: true, desktopLaunchId: "launch-42" },
           });
 
           // Advance across two renewal intervals (each sleep schedules the next).
@@ -210,12 +209,10 @@ describe("makeDesktopBridgeSleepAssertionHolder", () => {
           expect(requests).toHaveLength(3);
           expect(requests[1]!.body).toEqual({
             active: true,
-            ttlMs: 90_000,
             desktopLaunchId: "launch-42",
           });
           expect(requests[2]!.body).toEqual({
             active: true,
-            ttlMs: 90_000,
             desktopLaunchId: "launch-42",
           });
 
@@ -290,7 +287,6 @@ describe("makeDesktopBridgeSleepAssertionHolder", () => {
             token: "secret-token",
             desktopLaunchId: "launch-renew-fail",
             fallback: fallback.holder,
-            leaseMs: 90_000,
             renewIntervalMs: 30_000,
             fetchImpl,
           });

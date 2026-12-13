@@ -270,26 +270,30 @@ describe("findAndroidSdk", () => {
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
+      const hostPlatform = process.platform === "win32" ? "win32" : "linux";
+      const adbBinary = hostPlatform === "win32" ? "adb.exe" : "adb";
+      const delimiter = hostPlatform === "win32" ? ";" : ":";
       const base = yield* fs.realPath(
         yield* fs.makeTempDirectoryScoped({ prefix: "tl-android-adb-fallback-" }),
       );
       // First PATH entry has a standalone `adb` binary outside a `platform-tools/` SDK layout.
       const standaloneBin = path.join(base, "standalone-bin");
       yield* fs.makeDirectory(standaloneBin, { recursive: true });
-      yield* fs.writeFileString(path.join(standaloneBin, "adb"), "");
+      yield* fs.writeFileString(path.join(standaloneBin, adbBinary), "");
 
       // Second PATH entry points inside a valid Android SDK layout.
       const validSdkRoot = path.join(base, "real-sdk");
       const validPlatformTools = path.join(validSdkRoot, "platform-tools");
       yield* fs.makeDirectory(validPlatformTools, { recursive: true });
-      yield* fs.writeFileString(path.join(validPlatformTools, "adb"), "");
+      yield* fs.writeFileString(path.join(validPlatformTools, adbBinary), "");
 
       const sdk = yield* findAndroidSdk(
         {
           HOME: base,
-          PATH: `${standaloneBin}:${validPlatformTools}`,
+          USERPROFILE: base,
+          PATH: `${standaloneBin}${delimiter}${validPlatformTools}`,
         },
-        "linux",
+        hostPlatform,
         { systemJvmDirs: [], defaultHomebrewPrefixes: [] },
       );
       expect(sdk.root).toBe(validSdkRoot);
