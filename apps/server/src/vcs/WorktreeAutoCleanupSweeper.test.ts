@@ -218,6 +218,9 @@ function makeHarness(input: {
     rootPids: ReadonlyArray<number>,
     timeoutMs: number,
   ) => Promise<number[] | null>;
+  readonly onListWorktreeStatuses?: (
+    input: Parameters<GitWorkflowServiceShape["listWorktreeStatuses"]>[0],
+  ) => void;
 }) {
   const settings: ServerSettings = {
     ...DEFAULT_SERVER_SETTINGS,
@@ -270,7 +273,12 @@ function makeHarness(input: {
     Effect.gen(function* () {
       const driver = yield* GitVcsDriver.GitVcsDriver;
       return {
-        listWorktreeStatuses: driver.listWorktreeStatuses,
+        listWorktreeStatuses: (
+          listInput: Parameters<GitWorkflowServiceShape["listWorktreeStatuses"]>[0],
+        ) => {
+          input.onListWorktreeStatuses?.(listInput);
+          return driver.listWorktreeStatuses(listInput);
+        },
         releaseUnusedStoredWorktrees: driver.releaseUnusedStoredWorktrees,
         storedWorktreeOwner: driver.storedWorktreeOwner,
         restoreStoredWorktree: driver.restoreStoredWorktree,
@@ -917,6 +925,146 @@ describe("WorktreeAutoCleanupSweeper", () => {
       expect(Exit.isFailure(exit)).toBe(true);
     } finally {
       await runtimeFailedTree.dispose();
+    }
+  });
+
+  it("uses two-stage listing so owned and recent worktrees skip Stage 2 full status probes", async () => {
+    const { baseDir, repoRoot } = await createRepoFixture();
+    const bootstrap = makeHarness({ baseDir, projects: [makeProject(repoRoot)], days: 7 });
+    let ownedPath = "";
+    let recentPath = "";
+    let oldPath = "";
+    try {
+      await bootstrap.runPromise(
+        Effect.gen(function* () {
+          const workflow = yield* GitWorkflowService;
+          const owned = yield* workflow.createWorktree({
+            cwd: repoRoot,
+            refName: "main",
+            newRefName: "feat/owned",
+            path: null,
+          });
+          ownedPath = owned.worktree.path;
+          yield* Effect.promise(() => ageWorktree(ownedPath, OLD_ISO, OLD_DATE));
+
+          const recent = yield* workflow.createWorktree({
+            cwd: repoRoot,
+            refName: "main",
+            newRefName: "feat/recent",
+            path: null,
+          });
+          recentPath = recent.worktree.path;
+        }),
+      );
+    } finally {
+      await bootstrap.dispose();
+    }
+
+    const callsWithoutOld: Array<{
+      readonly statuses?: boolean;
+      readonly includePaths?: ReadonlySet<string>;
+    }> = [];
+    const runtimeNoOld = makeHarness({
+      baseDir,
+      projects: [makeProject(repoRoot)],
+      liveThreads: [makeThread("thread-owned", { worktreePath: ownedPath })],
+      days: 7,
+      onListWorktreeStatuses: (listInput) => {
+        callsWithoutOld.push({
+          ...(listInput.statuses !== undefined ? { statuses: listInput.statuses } : {}),
+          ...(listInput.includePaths !== undefined ? { includePaths: listInput.includePaths } : {}),
+        });
+      },
+    });
+    try {
+      const preview = await runtimeNoOld.runPromise(
+        Effect.gen(function* () {
+          const sweeper = yield* WorktreeAutoCleanupSweeper;
+          return yield* sweeper.previewCleanup({});
+        }),
+      );
+      expect(preview.candidates).toEqual([]);
+      expect(preview.keptUnusedCount).toBe(1);
+      // Only Stage 1 (`statuses: false`) should run when no worktrees are old and unowned.
+      expect(callsWithoutOld).toHaveLength(1);
+      expect(callsWithoutOld[0]?.statuses).toBe(false);
+    } finally {
+      await runtimeNoOld.dispose();
+    }
+
+    // Add one old unowned worktree; Stage 2 should probe ONLY that worktree.
+    const addOld = makeHarness({ baseDir, projects: [makeProject(repoRoot)], days: 7 });
+    try {
+      await addOld.runPromise(
+        Effect.gen(function* () {
+          const workflow = yield* GitWorkflowService;
+          const old = yield* workflow.createWorktree({
+            cwd: repoRoot,
+            refName: "main",
+            newRefName: "feat/old",
+            path: null,
+          });
+          oldPath = old.worktree.path;
+          yield* Effect.promise(() => ageWorktree(oldPath, OLD_ISO, OLD_DATE));
+        }),
+      );
+    } finally {
+      await addOld.dispose();
+    }
+
+    const callsWithOld: Array<{
+      readonly statuses?: boolean;
+      readonly includePaths?: ReadonlySet<string>;
+    }> = [];
+    const runtimeWithOld = makeHarness({
+      baseDir,
+      projects: [makeProject(repoRoot)],
+      liveThreads: [makeThread("thread-owned", { worktreePath: ownedPath })],
+      days: 7,
+      onListWorktreeStatuses: (listInput) => {
+        callsWithOld.push({
+          ...(listInput.statuses !== undefined ? { statuses: listInput.statuses } : {}),
+          ...(listInput.includePaths !== undefined ? { includePaths: listInput.includePaths } : {}),
+        });
+      },
+    });
+    try {
+      const preview = await runtimeWithOld.runPromise(
+        Effect.gen(function* () {
+          const sweeper = yield* WorktreeAutoCleanupSweeper;
+          return yield* sweeper.previewCleanup({});
+        }),
+      );
+      expect(preview.candidates.map((c) => c.path)).toEqual([oldPath]);
+      expect(preview.keptUnusedCount).toBe(1);
+      expect(callsWithOld).toHaveLength(2);
+      expect(callsWithOld[0]?.statuses).toBe(false);
+      expect(callsWithOld[1]?.statuses).toBeUndefined();
+      expect([...(callsWithOld[1]?.includePaths ?? [])]).toEqual([oldPath]);
+      expect(recentPath.length).toBeGreaterThan(0);
+    } finally {
+      await runtimeWithOld.dispose();
+    }
+
+    // An owned worktree that is also locked preserves evaluator ordering (`locked` before `in-use`).
+    git(repoRoot, ["worktree", "lock", "--reason", "manual hold", ownedPath]);
+    const runtimeOwnedLocked = makeHarness({
+      baseDir,
+      projects: [makeProject(repoRoot)],
+      liveThreads: [makeThread("thread-owned", { worktreePath: ownedPath })],
+      days: 7,
+    });
+    try {
+      const preview = await runtimeOwnedLocked.runPromise(
+        Effect.gen(function* () {
+          const sweeper = yield* WorktreeAutoCleanupSweeper;
+          return yield* sweeper.previewCleanup({});
+        }),
+      );
+      expect(preview.candidates.map((c) => c.path)).toEqual([oldPath]);
+      expect(preview.keptUnusedCount).toBe(2);
+    } finally {
+      await runtimeOwnedLocked.dispose();
     }
   });
 });

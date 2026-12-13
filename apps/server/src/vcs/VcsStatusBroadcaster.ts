@@ -28,7 +28,6 @@ import * as GitWorkflowService from "../git/GitWorkflowService.ts";
 import { withPairedStatusReads } from "./GitVcsDriverCore.ts";
 import { checkoutPresence } from "./CheckoutPresence.ts";
 import { resolveJjWatchRootsSync } from "./jjLayout.ts";
-import { isScratchIndexFileName } from "./scratchIndex.ts";
 
 const DEFAULT_VCS_STATUS_REFRESH_INTERVAL = Duration.minutes(2);
 const REMOTE_REFRESH_CONCURRENCY = 4;
@@ -117,6 +116,30 @@ const COMMON_ROOT_ENTRIES_FOR_LINKED_WORKTREES: ReadonlySet<string> = new Set([
   "COMMIT_EDITMSG",
   "ORIG_HEAD",
 ]);
+const GIT_DIR_FULL_REFRESH_ENTRIES: ReadonlySet<string> = new Set([
+  // Branch, checkout, merge, rebase, cherry-pick, revert, and bisect state.
+  "HEAD",
+  "ORIG_HEAD",
+  "MERGE_HEAD",
+  "REBASE_HEAD",
+  "CHERRY_PICK_HEAD",
+  "REVERT_HEAD",
+  "BISECT_START",
+  "BISECT_LOG",
+  "BISECT_NAMES",
+  "rebase-merge",
+  "rebase-apply",
+  "sequencer",
+  // Config (including worktree-local config) and shared ref metadata.
+  "config",
+  "config.worktree",
+  "packed-refs",
+  "shallow",
+  // Commit/merge message markers written when reflogs are disabled.
+  "COMMIT_EDITMSG",
+  "MERGE_MSG",
+  "SQUASH_MSG",
+]);
 const INDEX_ENTRY_PATTERN = /^(?:index|sharedindex\.[0-9a-f]+)$/;
 
 /** What an entry changing under a watch root means for the checkout, or null for nothing. */
@@ -127,17 +150,10 @@ const classifyGitDirEvent = (kind: GitDirWatchRootKind, fileName: string): GitDi
   }
   switch (kind) {
     case "gitDir":
-      // FETCH_HEAD is rewritten by our own staleness-gated background fetches,
-      // and scratch indexes / origin / snapshot metadata are our own bookkeeping.
-      if (
-        fileName === "FETCH_HEAD" ||
-        fileName === "threadlines-origin.json" ||
-        fileName === "threadlines-snapshots-meta.json" ||
-        isScratchIndexFileName(fileName)
-      ) {
-        return null;
+      if (INDEX_ENTRY_PATTERN.test(fileName)) {
+        return "local";
       }
-      return INDEX_ENTRY_PATTERN.test(fileName) ? "local" : "full";
+      return GIT_DIR_FULL_REFRESH_ENTRIES.has(fileName) ? "full" : null;
     case "commonRoot":
       return COMMON_ROOT_ENTRIES_FOR_LINKED_WORKTREES.has(fileName) ? "full" : null;
     case "commonLogs":
@@ -512,7 +528,7 @@ export const layer = Layer.effect(
       const [local, remote] = yield* Effect.all(
         [refreshLocalStatus(cwd), refreshRemoteStatus(cwd, { forceRefresh: true })],
         { concurrency: "unbounded" },
-      );
+      ).pipe(withPairedStatusReads);
       return mergeGitStatusParts(local, remote.value);
     });
 

@@ -20,6 +20,7 @@ import type {
   IssueWriteAccess,
 } from "@threadlines/contracts";
 import { decodeJsonResult } from "@threadlines/shared/schemaJson";
+import { isCommandAvailable } from "@threadlines/shared/shell";
 import { canonicalSourceControlHost } from "@threadlines/shared/sourceControl";
 
 import { classifyGitHubFailure } from "../pullRequest/GitHubPullRequestProvider.ts";
@@ -773,8 +774,18 @@ function parseCursorState(raw: string | null | undefined): GitHubListCursorState
   }
 }
 
-export const make = Effect.fn("makeGitHubIssueProvider")(function* () {
+export interface GitHubIssueProviderOptions {
+  readonly commandAvailable?: (command: string) => boolean;
+}
+
+export const make = Effect.fn("makeGitHubIssueProvider")(function* (
+  options?: GitHubIssueProviderOptions,
+) {
   const github = yield* GitHubCli.GitHubCli;
+  const commandAvailable =
+    options?.commandAvailable ??
+    ((command: string) => isCommandAvailable(command, { bypassCache: true }));
+  let cachedMissingToolDetail: string | null = null;
 
   // Per-(host, account) token cache so multi-account GitHub hosts pin the exact
   // acting account via GH_TOKEN without leaking tokens to argv.
@@ -785,6 +796,7 @@ export const make = Effect.fn("makeGitHubIssueProvider")(function* () {
 
   const invalidateAuthCaches = Effect.sync(() => {
     authGeneration += 1;
+    cachedMissingToolDetail = null;
     tokenCache.clear();
     activeAccountByHost.clear();
     accountCountByHost.clear();
@@ -901,6 +913,23 @@ export const make = Effect.fn("makeGitHubIssueProvider")(function* () {
 
   const discoverAccounts: IssueProviderApi["discoverAccounts"] = (input) =>
     Effect.gen(function* () {
+      if (cachedMissingToolDetail !== null) {
+        if (!commandAvailable("gh")) {
+          if (input.workspaceHosts.length === 0) {
+            return [];
+          }
+          const detail = cachedMissingToolDetail;
+          return input.workspaceHosts.map((host): DiscoveredIssueAccount => ({
+            provider: PROVIDER_KIND,
+            host: resolveHost(host),
+            account: null,
+            status: "missing-tool",
+            detail,
+          }));
+        }
+        cachedMissingToolDetail = null;
+      }
+
       const result = yield* github
         .execute({
           cwd: input.cwd,
@@ -911,6 +940,9 @@ export const make = Effect.fn("makeGitHubIssueProvider")(function* () {
 
       if (result._tag === "Failure") {
         const mapped = toProviderError("discoverAccounts", result.failure);
+        if (mapped.reason === "missing-tool" && !commandAvailable("gh")) {
+          cachedMissingToolDetail = mapped.detail;
+        }
         if (input.workspaceHosts.length === 0 && mapped.reason === "missing-tool") {
           return [];
         }
@@ -928,6 +960,8 @@ export const make = Effect.fn("makeGitHubIssueProvider")(function* () {
           detail: mapped.detail,
         }));
       }
+
+      cachedMissingToolDetail = null;
 
       const parsed = parseGitHubAuthStatus(result.success.stdout);
       const discovered: DiscoveredIssueAccount[] = [];

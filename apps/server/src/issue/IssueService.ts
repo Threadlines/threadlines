@@ -445,8 +445,8 @@ export const make = Effect.fn("makeIssueService")(function* () {
   });
 
   const readWorkspaceIndex = (operation: string) =>
-    projections.getShellSnapshot().pipe(
-      Effect.map((snapshot) => buildWorkspaceIndex(snapshot.projects)),
+    projections.listProjectShells().pipe(
+      Effect.map((projects) => buildWorkspaceIndex(projects)),
       Effect.mapError(
         (error) =>
           new IssueServiceError({

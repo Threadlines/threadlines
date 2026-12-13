@@ -1,4 +1,5 @@
 import * as Cache from "effect/Cache";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -19,11 +20,24 @@ import * as GitLabSourceControlProvider from "./GitLabSourceControlProvider.ts";
 import * as SourceControlProvider from "./SourceControlProvider.ts";
 import * as SourceControlProviderDiscovery from "./SourceControlProviderDiscovery.ts";
 import { ServerConfig } from "../config.ts";
+import {
+  captureGitConfigFingerprint,
+  gitConfigFingerprintStillHolds,
+  type GitConfigFingerprint,
+} from "../vcs/gitConfigFingerprint.ts";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 
 const PROVIDER_DETECTION_CACHE_CAPACITY = 2_048;
 const PROVIDER_DETECTION_CACHE_TTL = Duration.seconds(5);
+const PROVIDER_DETECTION_RECHECK_TTL = Duration.minutes(10);
+
+interface CachedProviderContextEntry {
+  readonly context: SourceControlProvider.SourceControlProviderContext | null;
+  readonly gitRootPath: string | null;
+  readonly configFingerprint: GitConfigFingerprint | null;
+  verifiedAtMs: number;
+}
 
 export interface SourceControlProviderRegistration {
   readonly kind: SourceControlProviderKind;
@@ -197,40 +211,100 @@ export const makeWithProviders = Effect.fn("makeSourceControlProviderRegistryWit
         const handle = yield* vcsRegistry
           .resolve({ cwd })
           .pipe(Effect.mapError((error) => providerDetectionError("detectProvider", cwd, error)));
+        // Capture before reading remotes and running auth discovery so a remote
+        // change during slow probes can never be tagged with the replacement's
+        // fingerprint.
+        const initialFingerprint =
+          handle.kind === "git"
+            ? yield* captureGitConfigFingerprint(handle.repository.rootPath)
+            : null;
         const remotes = yield* handle.driver
           .listRemotes(cwd)
           .pipe(Effect.mapError((error) => providerDetectionError("detectProvider", cwd, error)));
         const context = selectProviderContext(remotes.remotes);
 
-        return yield* SourceControlProviderDiscovery.refineUnknownRemoteProvider({
+        const refined = yield* SourceControlProviderDiscovery.refineUnknownRemoteProvider({
           specs: discoverySpecs,
           process,
           cwd,
           context,
         });
+        // Only extend past the 5s fast-hit window when a concrete non-unknown
+        // provider was resolved on a Git repo and the pre-read fingerprint still
+        // holds after remote/auth discovery completed.
+        const configFingerprint =
+          initialFingerprint !== null &&
+          refined !== null &&
+          refined.provider.kind !== "unknown" &&
+          (yield* gitConfigFingerprintStillHolds(initialFingerprint))
+            ? initialFingerprint
+            : null;
+        const verifiedAtMs = yield* Clock.currentTimeMillis;
+        return {
+          context: refined,
+          gitRootPath: configFingerprint !== null ? handle.repository.rootPath : null,
+          configFingerprint,
+          verifiedAtMs,
+        } satisfies CachedProviderContextEntry;
       },
     );
 
     const providerContextCache = yield* Cache.makeWith<
       string,
-      SourceControlProvider.SourceControlProviderContext | null,
+      CachedProviderContextEntry,
       SourceControlProviderError
     >(detectProviderContext, {
       capacity: PROVIDER_DETECTION_CACHE_CAPACITY,
-      timeToLive: (exit) => (Exit.isSuccess(exit) ? PROVIDER_DETECTION_CACHE_TTL : Duration.zero),
+      timeToLive: (exit) =>
+        Exit.isSuccess(exit)
+          ? exit.value.configFingerprint !== null
+            ? PROVIDER_DETECTION_RECHECK_TTL
+            : PROVIDER_DETECTION_CACHE_TTL
+          : Duration.zero,
     });
 
+    const providerEntryStillHolds = (cwd: string, entry: CachedProviderContextEntry) =>
+      Effect.gen(function* () {
+        if (entry.configFingerprint === null || entry.gitRootPath === null) {
+          return false;
+        }
+        const handle = yield* vcsRegistry.resolve({ cwd }).pipe(Effect.orElseSucceed(() => null));
+        if (
+          handle === null ||
+          handle.kind !== "git" ||
+          handle.repository.rootPath !== entry.gitRootPath
+        ) {
+          return false;
+        }
+        return yield* gitConfigFingerprintStillHolds(entry.configFingerprint);
+      });
+
     const resolveHandle: SourceControlProviderRegistryShape["resolveHandle"] = (input) =>
-      Cache.get(providerContextCache, input.cwd).pipe(
-        Effect.map((context) => {
-          const kind = context?.provider.kind ?? "unknown";
-          const provider = providers.get(kind) ?? unsupportedProvider(kind);
-          return {
-            provider: bindProviderContext(provider, context),
-            context,
-          } satisfies SourceControlProviderHandle;
-        }),
-      );
+      Effect.gen(function* () {
+        let entry = yield* Cache.get(providerContextCache, input.cwd);
+        if (entry.configFingerprint !== null) {
+          const nowMs = yield* Clock.currentTimeMillis;
+          if (nowMs - entry.verifiedAtMs >= Duration.toMillis(PROVIDER_DETECTION_CACHE_TTL)) {
+            if (yield* providerEntryStillHolds(input.cwd, entry)) {
+              entry.verifiedAtMs = nowMs;
+            } else {
+              yield* Cache.invalidateWhen(
+                providerContextCache,
+                input.cwd,
+                (current) => current === entry,
+              );
+              entry = yield* Cache.get(providerContextCache, input.cwd);
+            }
+          }
+        }
+        const context = entry.context;
+        const kind = context?.provider.kind ?? "unknown";
+        const provider = providers.get(kind) ?? unsupportedProvider(kind);
+        return {
+          provider: bindProviderContext(provider, context),
+          context,
+        } satisfies SourceControlProviderHandle;
+      });
 
     const commandAvailabilityOptions =
       options?.commandAvailable === undefined ? {} : { commandAvailable: options.commandAvailable };

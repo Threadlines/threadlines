@@ -2111,7 +2111,10 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     return parseGitConfigList(result.exitCode === 0 ? result.stdout : "");
   });
 
-  const makeStatusReads = Effect.fn("makeStatusReads")(function* (cwd: string) {
+  const makeStatusReads = Effect.fn("makeStatusReads")(function* (
+    cwd: string,
+    options?: { readonly gitCommonDir?: string | null },
+  ) {
     const createdAtMs = yield* Clock.currentTimeMillis;
     const fetchesFinishedBefore = finishedStatusFetches;
     const config = yield* Effect.cached(readConfigSnapshot(cwd));
@@ -2144,6 +2147,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       }).pipe(Effect.orElseSucceed(() => false)),
     );
     const originDefaultBranch = yield* Effect.cached(resolveDefaultBranchName(cwd, "origin"));
+    const knownGitCommonDir = options?.gitCommonDir;
     return {
       createdAtMs,
       fetchesFinishedBefore,
@@ -2154,7 +2158,81 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         return (yield* hasOriginRemote) ? "origin" : ((yield* remoteNames)[0] ?? null);
       }),
       upstream: yield* Effect.cached(readCurrentUpstream(cwd, remoteNames)),
-      gitCommonDir: yield* Effect.cached(resolveGitCommonDir(cwd)),
+      gitCommonDir:
+        knownGitCommonDir !== undefined && knownGitCommonDir !== null
+          ? Effect.succeed(knownGitCommonDir)
+          : yield* Effect.cached(resolveGitCommonDir(cwd)),
+      defaultBranch: (remoteName) =>
+        remoteName === "origin" ? originDefaultBranch : resolveDefaultBranchName(cwd, remoteName),
+    } satisfies StatusReads;
+  });
+
+  /**
+   * Reads raw `<gitDir>/HEAD` from disk (following linked worktree `gitdir:`
+   * pointers) without spawning git. Used to verify that the checked-out branch
+   * did not change across a background fetch before reusing branch-sensitive
+   * git config (`[includeIf "onbranch:..."]`).
+   */
+  const readCheckoutHeadContents = (cwd: string): Effect.Effect<string | null> =>
+    Effect.gen(function* () {
+      let directory = path.resolve(cwd);
+      while (true) {
+        const dotGit = path.join(directory, ".git");
+        const info = yield* fileSystem.stat(dotGit).pipe(Effect.orElseSucceed(() => null));
+        if (info !== null) {
+          let gitDir: string | null = null;
+          if (info.type === "Directory") {
+            gitDir = dotGit;
+          } else if (info.type === "File") {
+            const contents = yield* fileSystem
+              .readFileString(dotGit)
+              .pipe(Effect.orElseSucceed(() => null));
+            const pointer = contents?.match(/^gitdir:\s*(.+?)\s*$/m)?.[1];
+            if (pointer) {
+              gitDir = path.isAbsolute(pointer) ? pointer : path.resolve(directory, pointer);
+            }
+          }
+          if (gitDir === null) return null;
+          return yield* fileSystem
+            .readFileString(path.join(gitDir, "HEAD"))
+            .pipe(Effect.orElseSucceed(() => null));
+        }
+        const parent = path.dirname(directory);
+        if (parent === directory) return null;
+        directory = parent;
+      }
+    });
+
+  /**
+   * Reuses static repo-level reads across a background status fetch. Only
+   * reuses `config` and remote lists when `HEAD` stayed identical across the
+   * fetch so `[includeIf "onbranch:..."]` config changes on a concurrent branch
+   * switch are never missed. Always re-reads `upstream` and `defaultBranch`.
+   */
+  const postFetchStatusReads = Effect.fn("postFetchStatusReads")(function* (
+    cwd: string,
+    previous: StatusReads,
+    headUnchanged: boolean,
+  ) {
+    if (!headUnchanged) {
+      const knownCommonDir = yield* previous.gitCommonDir.pipe(Effect.orElseSucceed(() => null));
+      return yield* makeStatusReads(
+        cwd,
+        knownCommonDir !== null ? { gitCommonDir: knownCommonDir } : undefined,
+      );
+    }
+    const createdAtMs = yield* Clock.currentTimeMillis;
+    const fetchesFinishedBefore = finishedStatusFetches;
+    const originDefaultBranch = yield* Effect.cached(resolveDefaultBranchName(cwd, "origin"));
+    return {
+      createdAtMs,
+      fetchesFinishedBefore,
+      config: previous.config,
+      remoteNames: previous.remoteNames,
+      hasOriginRemote: previous.hasOriginRemote,
+      primaryRemoteName: previous.primaryRemoteName,
+      upstream: yield* Effect.cached(readCurrentUpstream(cwd, previous.remoteNames)),
+      gitCommonDir: previous.gitCommonDir,
       defaultBranch: (remoteName) =>
         remoteName === "origin" ? originDefaultBranch : resolveDefaultBranchName(cwd, remoteName),
     } satisfies StatusReads;
@@ -3018,6 +3096,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     // Reads taken before a fetch are not reused after it: refs moved, and the
     // checkout may have switched branches while it ran.
     const reads = yield* initialStatusReads(cwd);
+    const headBefore = yield* readCheckoutHeadContents(cwd);
     if (options?.upstreamMaxAgeMs !== undefined) {
       yield* expireUpstreamFetchOlderThan(reads, options.upstreamMaxAgeMs).pipe(
         Effect.catchIf(isMissingGitCwdError, () => Effect.void),
@@ -3036,7 +3115,15 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         ),
       ),
     );
-    return yield* readStatusDetailsRemote(cwd, fetched ? yield* makeStatusReads(cwd) : reads);
+    if (!fetched) {
+      return yield* readStatusDetailsRemote(cwd, reads);
+    }
+    const headAfter = headBefore !== null ? yield* readCheckoutHeadContents(cwd) : null;
+    const headUnchanged = headBefore !== null && headAfter === headBefore;
+    return yield* readStatusDetailsRemote(
+      cwd,
+      yield* postFetchStatusReads(cwd, reads, headUnchanged),
+    );
   });
 
   const status: GitVcsDriver.GitVcsDriverShape["status"] = (input) =>
@@ -5571,11 +5658,10 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   );
 
   /**
-   * Absolute path of the repository's main checkout, derived from the shared
-   * git directory. Null when it cannot be determined (bare repositories), in
-   * which case no listed checkout is reported as the root.
+   * Normalized absolute path of the repository's shared git directory, or null
+   * when it cannot be determined.
    */
-  const resolveMainWorktreePath = Effect.fn("resolveMainWorktreePath")(function* (cwd: string) {
+  const resolveWorktreeCommonDir = Effect.fn("resolveWorktreeCommonDir")(function* (cwd: string) {
     const result = yield* executeGit(
       "GitVcsDriver.listWorktreeStatuses.commonDir",
       cwd,
@@ -5589,10 +5675,19 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     if (rawGitCommonDir.length === 0) {
       return null;
     }
-    const gitCommonDir = path.isAbsolute(rawGitCommonDir)
+    return path.isAbsolute(rawGitCommonDir)
       ? path.normalize(rawGitCommonDir)
       : path.normalize(path.resolve(cwd, rawGitCommonDir));
-    if (path.basename(gitCommonDir) !== ".git") {
+  });
+
+  /**
+   * Absolute path of the repository's main checkout, derived from the shared
+   * git directory. Null when it cannot be determined (bare repositories), in
+   * which case no listed checkout is reported as the root.
+   */
+  const resolveMainWorktreePath = Effect.fn("resolveMainWorktreePath")(function* (cwd: string) {
+    const gitCommonDir = yield* resolveWorktreeCommonDir(cwd);
+    if (gitCommonDir === null || path.basename(gitCommonDir) !== ".git") {
       return null;
     }
     return path.dirname(gitCommonDir);
@@ -5768,7 +5863,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       }
       // Fallback for custom-default repos (such as a bare repo whose HEAD
       // points at `trunk` with no remote, `main`, or `master`).
-      const gitCommonDir = yield* resolveGitCommonDir(cwd).pipe(
+      const gitCommonDir = yield* statusReads.gitCommonDir.pipe(
         Effect.catch(() => Effect.succeed(null)),
       );
       if (gitCommonDir !== null) {
@@ -6232,18 +6327,19 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     if (registrations.length === 0) {
       return { worktrees: [] };
     }
-    const mainWorktreePath = yield* resolveMainWorktreePath(input.cwd);
+    const gitCommonDir = yield* resolveWorktreeCommonDir(input.cwd);
+    const mainWorktreePath =
+      gitCommonDir !== null && path.basename(gitCommonDir) === ".git"
+        ? path.dirname(gitCommonDir)
+        : null;
     const mainRealPath = mainWorktreePath === null ? null : yield* realPathOrSelf(mainWorktreePath);
     const legacyManagedRoot = yield* realPathOrSelf(worktreesDir);
-    const gitCommonDir = yield* resolveGitCommonDir(input.cwd).pipe(
-      Effect.catch(() => Effect.succeed(null)),
-    );
     const adminEntries = gitCommonDir !== null ? yield* loadWorktreeAdminEntries(gitCommonDir) : [];
     const shippingBaseCache = createShippingBaseCache();
     // Share repo-level config/remote/ref reads across all worktrees in this
     // listing instead of re-spawning git config/symbolic-ref per worktree.
     const sharedStatusReads =
-      input.statuses === false ? undefined : yield* makeStatusReads(input.cwd);
+      input.statuses === false ? undefined : yield* makeStatusReads(input.cwd, { gitCommonDir });
 
     const worktrees = yield* Effect.forEach(
       registrations,

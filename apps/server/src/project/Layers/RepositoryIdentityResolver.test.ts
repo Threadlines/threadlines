@@ -1,5 +1,8 @@
 // @effect-diagnostics nodeBuiltinImport:off
 import { statSync } from "node:fs";
+// @effect-diagnostics nodeBuiltinImport:off
+import * as NodeFs from "node:fs/promises";
+import * as NodePath from "node:path";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import * as Duration from "effect/Duration";
@@ -838,5 +841,69 @@ it.layer(NodeServices.layer)("RepositoryIdentityResolverLive", (it) => {
         const nestedIdentity = yield* resolver.resolve(nestedJj);
         expect(nestedIdentity?.canonicalKey).toBe("github.com/inner/child");
       }).pipe(Effect.provide(RepositoryIdentityResolverLive)),
+  );
+
+  it.effect(
+    "reuses cached Git identity past positive TTL when git config is unchanged and invalidates on remote change",
+    () => {
+      const runs: Array<ReadonlyArray<string>> = [];
+      return Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const cwd = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-repository-identity-config-fp-",
+        });
+        yield* git(cwd, ["init"]);
+        yield* git(cwd, ["remote", "add", "origin", "git@github.com:T3Tools/t3code.git"]);
+
+        const configPath = NodePath.join(cwd, ".git", "config");
+        const oldTime = new Date(Date.now() - 60_000);
+        yield* Effect.promise(() => NodeFs.utimes(configPath, oldTime, oldTime));
+
+        const prevGlobal = process.env.GIT_CONFIG_GLOBAL;
+        const prevNoSystem = process.env.GIT_CONFIG_NOSYSTEM;
+        process.env.GIT_CONFIG_GLOBAL = NodePath.join(cwd, "missing-global.gitconfig");
+        process.env.GIT_CONFIG_NOSYSTEM = "1";
+
+        try {
+          const resolver = yield* RepositoryIdentityResolver;
+          const first = yield* resolver.resolve(cwd);
+          expect(first?.canonicalKey).toBe("github.com/t3tools/t3code");
+          expect(countGit(runs, "remote")).toBe(1);
+
+          // Advance past the 1-minute positive TTL: unchanged `.git/config` avoids `git remote -v`.
+          yield* TestClock.adjust(Duration.minutes(2));
+          const second = yield* resolver.resolve(cwd);
+          expect(second?.canonicalKey).toBe("github.com/t3tools/t3code");
+          expect(countGit(runs, "remote")).toBe(1);
+
+          // Changing the remote updates `.git/config` and refreshes past positive TTL.
+          yield* git(cwd, [
+            "remote",
+            "set-url",
+            "origin",
+            "git@github.com:T3Tools/t3code-renamed.git",
+          ]);
+          yield* TestClock.adjust(Duration.minutes(2));
+          const third = yield* resolver.resolve(cwd);
+          expect(third?.canonicalKey).toBe("github.com/t3tools/t3code-renamed");
+          expect(countGit(runs, "remote")).toBe(2);
+        } finally {
+          if (prevGlobal === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+          else process.env.GIT_CONFIG_GLOBAL = prevGlobal;
+          if (prevNoSystem === undefined) delete process.env.GIT_CONFIG_NOSYSTEM;
+          else process.env.GIT_CONFIG_NOSYSTEM = prevNoSystem;
+        }
+      }).pipe(
+        Effect.provide(
+          Layer.merge(
+            TestClock.layer(),
+            makeCountingResolverLayer(runs, {
+              positiveCacheTtl: Duration.minutes(1),
+              rootRecheckInterval: Duration.minutes(10),
+            }),
+          ),
+        ),
+      );
+    },
   );
 });

@@ -1,5 +1,6 @@
 import type { RepositoryIdentity, SourceControlProviderKind } from "@threadlines/contracts";
 import * as Cache from "effect/Cache";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -39,6 +40,11 @@ import {
   parseGitLabAuthStatusHosts,
   type GitLabAuthStatusHost,
 } from "../../sourceControl/gitLabAuthStatus.ts";
+import {
+  captureGitConfigFingerprint,
+  gitConfigFingerprintStillHolds,
+  type GitConfigFingerprint,
+} from "../../vcs/gitConfigFingerprint.ts";
 import { findNearestVcsMarker, resolveJjWorkspaceLayout } from "../../vcs/jjLayout.ts";
 import { parseJjRemoteList } from "../../vcs/jjParsers.ts";
 import {
@@ -629,19 +635,59 @@ export const makeRepositoryIdentityResolver = Effect.fn("makeRepositoryIdentityR
       },
     );
 
-    const repositoryIdentityCache = yield* Cache.makeWith<string, RepositoryIdentity | null>(
+    interface CachedRepositoryIdentityEntry {
+      readonly identity: RepositoryIdentity | null;
+      readonly configFingerprint: GitConfigFingerprint | null;
+      verifiedAtMs: number;
+    }
+
+    const positiveTtl = Duration.fromInputUnsafe(
+      options.positiveCacheTtl ?? DEFAULT_POSITIVE_CACHE_TTL,
+    );
+    const negativeTtl = Duration.fromInputUnsafe(
+      options.negativeCacheTtl ?? DEFAULT_NEGATIVE_CACHE_TTL,
+    );
+    const rootRecheckInterval = Duration.fromInputUnsafe(
+      options.rootRecheckInterval ?? DEFAULT_ROOT_RECHECK_INTERVAL,
+    );
+    const validatedIdentityTtl = Duration.max(positiveTtl, rootRecheckInterval);
+
+    const repositoryIdentityCache = yield* Cache.makeWith<string, CachedRepositoryIdentityEntry>(
       (cacheKey) =>
-        resolveRepositoryIdentityFromCacheKey(
-          cacheKey,
-          Cache.get(authHostInventoryCache, "auth-hosts"),
-        ).pipe(Effect.provideService(ProcessRunner.ProcessRunner, processRunner)),
+        Effect.gen(function* () {
+          // Capture before reading remotes and running auth discovery so a remote
+          // edit during slow probes cannot bind the old identity to the new config.
+          const initialFingerprint = yield* captureGitConfigFingerprint(cacheKey);
+          const identity = yield* resolveRepositoryIdentityFromCacheKey(
+            cacheKey,
+            Cache.get(authHostInventoryCache, "auth-hosts"),
+          ).pipe(Effect.provideService(ProcessRunner.ProcessRunner, processRunner));
+          // Extend past `positiveTtl` up to `rootRecheckInterval` only when a
+          // concrete non-unknown Git identity was resolved and the pre-read
+          // fingerprint still holds afterward.
+          const configFingerprint =
+            initialFingerprint !== null &&
+            identity !== null &&
+            identity.provider !== "unknown" &&
+            (yield* gitConfigFingerprintStillHolds(initialFingerprint))
+              ? initialFingerprint
+              : null;
+          const verifiedAtMs = yield* Clock.currentTimeMillis;
+          return {
+            identity,
+            configFingerprint,
+            verifiedAtMs,
+          } satisfies CachedRepositoryIdentityEntry;
+        }),
       {
         capacity,
         timeToLive: Exit.match({
-          onSuccess: (value) =>
-            value === null
-              ? (options.negativeCacheTtl ?? DEFAULT_NEGATIVE_CACHE_TTL)
-              : (options.positiveCacheTtl ?? DEFAULT_POSITIVE_CACHE_TTL),
+          onSuccess: (entry) =>
+            entry.configFingerprint !== null
+              ? validatedIdentityTtl
+              : entry.identity === null
+                ? negativeTtl
+                : positiveTtl,
           onFailure: () => Duration.zero,
         }),
       },
@@ -670,7 +716,24 @@ export const makeRepositoryIdentityResolver = Effect.fn("makeRepositoryIdentityR
       "RepositoryIdentityResolver.resolve",
     )(function* (cwd) {
       const root = yield* resolveRoot(cwd);
-      return yield* Cache.get(repositoryIdentityCache, root);
+      const remembered = yield* Cache.get(repositoryIdentityCache, root);
+      if (remembered.configFingerprint === null) {
+        return remembered.identity;
+      }
+      const nowMs = yield* Clock.currentTimeMillis;
+      if (nowMs - remembered.verifiedAtMs < Duration.toMillis(positiveTtl)) {
+        return remembered.identity;
+      }
+      if (yield* gitConfigFingerprintStillHolds(remembered.configFingerprint)) {
+        remembered.verifiedAtMs = nowMs;
+        return remembered.identity;
+      }
+      yield* Cache.invalidateWhen(
+        repositoryIdentityCache,
+        root,
+        (current) => current === remembered,
+      );
+      return (yield* Cache.get(repositoryIdentityCache, root)).identity;
     });
 
     const invalidateAuthCache = Cache.invalidateAll(authHostInventoryCache).pipe(
