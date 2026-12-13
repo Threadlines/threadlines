@@ -1504,6 +1504,40 @@ projectionSnapshotLayer("ProjectionSnapshotQuery", (it) => {
     }),
   );
 
+  it.effect("uses separate indexes for prompts and delegated questions in thread detail", () =>
+    Effect.gen(function* () {
+      const query = yield* ProjectionSnapshotQuery;
+      const sql = yield* SqlClient.SqlClient;
+      const id = ThreadId.make("activity-indexes");
+      const at = "2026-10-21T00:00:00.000Z";
+      yield* sql`
+        INSERT INTO projection_threads (
+          thread_id, project_id, title, model_selection_json, created_at, updated_at
+        ) VALUES (
+          ${id}, 'p', 'Activity indexes', '{"instanceId":"codex","model":"gpt-5-codex"}', ${at}, ${at}
+        )
+      `;
+
+      // Explain the actual query. Even one extra kind can rule out a partial index.
+      const reads: Statement.Statement<unknown>[] = [];
+      yield* query.getThreadDetailById(id).pipe(
+        Effect.provideService(Statement.CurrentTransformer, (statement) => {
+          reads.push(statement);
+          return Effect.succeed(statement);
+        }),
+      );
+      const activities = reads.find((read) =>
+        read.compile()[0].includes("projection_thread_activities"),
+      );
+      assert.isDefined(activities);
+      const plan = yield* sql<{ detail: string }>`EXPLAIN QUERY PLAN ${activities}`;
+      const details = plan.map((row) => row.detail).join("\n");
+      assert.include(details, "idx_projection_thread_activities_prompt_kinds");
+      assert.include(details, "idx_projection_thread_activities_requester_questions");
+      yield* sql`DELETE FROM projection_threads WHERE thread_id = ${id}`;
+    }),
+  );
+
   it.effect("caps timeline rows, and the full snapshot drops superseded context readings", () =>
     Effect.gen(function* () {
       const snapshotQuery = yield* ProjectionSnapshotQuery;
