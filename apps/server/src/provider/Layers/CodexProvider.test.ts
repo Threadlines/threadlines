@@ -134,7 +134,11 @@ describe("mergeCodexAccountUsageRateLimits", () => {
       });
     }
     const sessionOnly = mergeCodexAccountUsageRateLimits(previous, { primary }, checkedAt);
-    expect(route(sessionOnly)).toEqual({ kind: "unavailable", reason: "usage_stale" });
+    expect(route(sessionOnly)).toEqual({
+      kind: "unavailable",
+      reason: "usage_stale",
+      hasStaleUsage: true,
+    });
     expect(sessionOnly?.limits[0]?.secondary?.checkedAt).toBe(earlier);
     const refreshed = mergeCodexAccountUsageRateLimits(sessionOnly, { secondary }, checkedAt);
     expect(route(refreshed)).toEqual({ kind: "selected", instanceId });
