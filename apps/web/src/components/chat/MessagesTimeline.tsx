@@ -344,6 +344,7 @@ interface TimelineRowSharedState {
   resolvedProviderAuthReconnectIds: ReadonlySet<string>;
   mcpAuthReconnectStatusByServerName: ReadonlyMap<string, McpAuthReconnectStatus>;
   failedTurnRetry: FailedTurnRetryAction | null;
+  replyControls: ReplyControls | null;
   onRevertUserMessage: (messageId: MessageId) => void;
   onContinueInNewThread?: (messageId: MessageId) => void;
   /** Stops a side answer; absent where side answers cannot be asked. */
@@ -411,6 +412,13 @@ export interface TimelineProposedPlanState {
   readonly onImplementInNewThread?: (() => void) | undefined;
   readonly onDismiss?: (() => void) | undefined;
   readonly onOpenThread: (threadId: ThreadId) => void;
+}
+
+/** Inline controls belong to the identified final message, never a recycled row. */
+interface ReplyControls {
+  readonly messageId: MessageId;
+  readonly body?: string;
+  readonly control: ReactNode;
 }
 
 interface FailedTurnRetryAction {
@@ -964,6 +972,7 @@ interface MessagesTimelineProps {
   workspaceRoot: string | undefined;
   skills?: ReadonlyArray<Pick<ServerProviderSkill, "name" | "displayName">>;
   failedTurnRetry?: FailedTurnRetryAction | null;
+  replyControls?: ReplyControls | null;
   onRunProviderAuthReconnect?: (action: ProviderAuthReconnectAction) => void;
   mcpAuthReconnectStatusByServerName?: ReadonlyMap<string, McpAuthReconnectStatus>;
   onRunMcpAuthReconnect?: (action: McpAuthReconnectAction) => void;
@@ -1080,6 +1089,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
   workspaceRoot,
   skills = EMPTY_TIMELINE_SKILLS,
   failedTurnRetry: failedTurnRetryProp = null,
+  replyControls = null,
   onRunProviderAuthReconnect: onRunProviderAuthReconnectProp,
   mcpAuthReconnectStatusByServerName = EMPTY_MCP_AUTH_RECONNECT_STATUS,
   onRunMcpAuthReconnect: onRunMcpAuthReconnectProp,
@@ -2448,6 +2458,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       resolvedProviderAuthReconnectIds,
       mcpAuthReconnectStatusByServerName,
       failedTurnRetry,
+      replyControls,
       onRevertUserMessage,
       ...(onContinueInNewThread ? { onContinueInNewThread } : {}),
       ...(onStopSideAnswer ? { onStopSideAnswer } : {}),
@@ -2497,6 +2508,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       resolvedProviderAuthReconnectIds,
       mcpAuthReconnectStatusByServerName,
       failedTurnRetry,
+      replyControls,
       onRevertUserMessage,
       onContinueInNewThread,
       onStopSideAnswer,
@@ -4267,6 +4279,13 @@ function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "mess
   // full strength and carries the turn's footer, while the notes before it
   // fade to the steps' grey. A note's time stays one hover away.
   const summary = row.turnSummary;
+  const controls =
+    summary &&
+    !row.assistantTurnInProgress &&
+    !streaming &&
+    ctx.replyControls?.messageId === row.message.id
+      ? ctx.replyControls
+      : null;
   // A settled reply of a main turn: its shell code blocks get a Run button.
   const runScope = useMemo<CodeBlockRunScope | null>(
     () =>
@@ -4334,7 +4353,7 @@ function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "mess
             >
               <CodeBlockRunScopeContext value={runScope}>
                 <ChatMarkdown
-                  text={messageText}
+                  text={controls?.body ?? messageText}
                   cwd={ctx.markdownCwd}
                   environmentId={ctx.activeThreadEnvironmentId}
                   threadId={ctx.activeThreadId ?? undefined}
@@ -4349,6 +4368,7 @@ function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "mess
               </CodeBlockRunScopeContext>
             </div>
           </FallbackAssistantResponseContainer>
+          {controls?.control}
           {/* The footer comes first so the turn's changes, which land a beat
               later, open below it instead of pushing it down. */}
           {summary ? <AssistantTurnFooter row={row} summary={summary} /> : null}

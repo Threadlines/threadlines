@@ -39,6 +39,7 @@ import type {
 import * as Context from "effect/Context";
 import type * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
+import type { OrchestrationDispatchOptions } from "./OrchestrationEngine.ts";
 
 /** A turn start, as the client sends it (with an optional `bootstrap`). */
 export type ThreadTurnStartCommand = Extract<OrchestrationCommand, { type: "thread.turn.start" }>;
@@ -121,6 +122,7 @@ export interface ThreadBootstrapShape {
    */
   readonly runTurnStart: (
     command: ThreadTurnStartCommand,
+    options?: OrchestrationDispatchOptions,
   ) => Effect.Effect<{ readonly sequence: number }, OrchestrationDispatchCommandError>;
   /**
    * A goal set on a draft, carrying a `bootstrap`: the same setup as

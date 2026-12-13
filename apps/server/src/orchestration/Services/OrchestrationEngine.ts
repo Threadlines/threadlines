@@ -31,6 +31,14 @@ export interface OrchestrationDispatchResult {
   readonly replayed?: boolean;
 }
 
+/** Local effects for a client send, executed by the serialized command worker. */
+export interface OrchestrationDispatchOptions {
+  /** Check requests outside the projection only when accepting a new prompt click. */
+  readonly hasPendingPromptApproval?: Effect.Effect<boolean>;
+  /** Runs after commit and before subscribers can start the provider turn. */
+  readonly onMessageAccepted?: Effect.Effect<void>;
+}
+
 /**
  * OrchestrationEngineShape - Service API for orchestration command and event flow.
  */
@@ -63,6 +71,7 @@ export interface OrchestrationEngineShape {
    */
   readonly dispatch: (
     command: OrchestrationCommand,
+    options?: OrchestrationDispatchOptions,
   ) => Effect.Effect<OrchestrationDispatchResult, OrchestrationDispatchError, never>;
 
   /**

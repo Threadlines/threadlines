@@ -52,6 +52,7 @@ import { OrchestrationProjectionPipeline } from "../Services/ProjectionPipeline.
 import { ProjectionSnapshotQuery } from "../Services/ProjectionSnapshotQuery.ts";
 import {
   OrchestrationEngineService,
+  type OrchestrationDispatchOptions,
   type OrchestrationDispatchResult,
   type OrchestrationEngineShape,
 } from "../Services/OrchestrationEngine.ts";
@@ -62,6 +63,7 @@ const isOrchestrationCommandInvariantError = Schema.is(OrchestrationCommandInvar
 
 interface CommandEnvelope {
   command: OrchestrationCommand;
+  options: OrchestrationDispatchOptions | undefined;
   result: Deferred.Deferred<OrchestrationDispatchResult, OrchestrationDispatchError>;
   startedAtMs: number;
   /** The engine's counters when the command joined the line. */
@@ -375,6 +377,21 @@ const makeOrchestrationEngine = Effect.gen(function* () {
 
   const hydrateThreadsForCommand = (command: OrchestrationCommand) =>
     Effect.gen(function* () {
+      if (command.type === "thread.turn.start" && command.promptReply) {
+        // Message ids are global, including history outside the in-memory
+        // window. Reusing a row could also inherit its attachments or skills.
+        const id = command.message.messageId;
+        const queued = commandReadModel.threads.some((thread) =>
+          thread.queuedFollowUps?.some((entry) => entry.messageId === id),
+        );
+        const owners = projectionSnapshotQuery.findThreadIdsByMessageIds;
+        if (queued || !owners || (yield* owners([id])).length > 0) {
+          return yield* new OrchestrationCommandInvariantError({
+            commandType: command.type,
+            detail: "The prompt needs a new message ID. Try again from the latest reply.",
+          });
+        }
+      }
       // Cross-thread message ID collision check for `thread.import` runs against
       // both live queued follow-ups (already in the shell) and SQLite messages so
       // neither unsent queued messages nor messages older than the 2,000-message
@@ -711,6 +728,25 @@ const makeOrchestrationEngine = Effect.gen(function* () {
         const committedCommand = yield* sql
           .withTransaction(
             Effect.gen(function* () {
+              // A request can arrive while a click is queued. Check at the
+              // write boundary, after receipt replay and before any settings.
+              if (envelope.command.type === "thread.turn.start" && envelope.command.promptReply) {
+                const pending = envelope.options?.hasPendingPromptApproval;
+                // After startup, the command model omits provider approvals.
+                // Read this thread's stored count only for a prompt click.
+                const providerPending = projectionSnapshotQuery.hasPendingProviderApproval;
+                if (
+                  !pending ||
+                  !providerPending ||
+                  (yield* providerPending(envelope.command.threadId)) ||
+                  (yield* pending)
+                ) {
+                  return yield* new OrchestrationCommandInvariantError({
+                    commandType: envelope.command.type,
+                    detail: "Check for pending requests in this chat before using a prompt button.",
+                  });
+                }
+              }
               const committedEvents: OrchestrationEvent[] = [];
               let nextCommandReadModel = commandReadModel;
 
@@ -755,6 +791,13 @@ const makeOrchestrationEngine = Effect.gen(function* () {
           );
 
         commandReadModel = committedCommand.nextCommandReadModel;
+        // Keep browser ownership in commit order, even when the sending
+        // socket disconnected. A broker failure cannot undo an accepted turn.
+        if (envelope.options?.onMessageAccepted) {
+          yield* envelope.options.onMessageAccepted.pipe(
+            Effect.catchCause((cause) => Effect.logWarning("Browser handoff failed", cause)),
+          );
+        }
         for (const [index, event] of committedCommand.committedEvents.entries()) {
           yield* PubSub.publish(eventPubSub, event);
           if (index === 0) {
@@ -871,7 +914,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
   const readThreadEvents: OrchestrationEngineShape["readThreadEvents"] = (input) =>
     eventStore.readThreadEvents(input);
 
-  const dispatch: OrchestrationEngineShape["dispatch"] = (command) =>
+  const dispatch: OrchestrationEngineShape["dispatch"] = (command, options) =>
     Effect.gen(function* () {
       const result = yield* Deferred.make<
         OrchestrationDispatchResult,
@@ -879,6 +922,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
       >();
       yield* Queue.offer(commandQueue, {
         command,
+        options,
         result,
         startedAtMs: yield* Clock.currentTimeMillis,
         joined: markCommandLine(),

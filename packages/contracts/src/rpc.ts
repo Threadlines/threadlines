@@ -2381,6 +2381,15 @@ export const WsOrchestrationDispatchCommandRpc = Rpc.make(
   },
 );
 
+export const WsOrchestrationSendReplyPromptRpc = Rpc.make(
+  ORCHESTRATION_WS_METHODS.sendReplyPrompt,
+  {
+    payload: OrchestrationRpcSchemas.sendReplyPrompt.input,
+    success: OrchestrationRpcSchemas.sendReplyPrompt.output,
+    error: OrchestrationDispatchCommandError,
+  },
+);
+
 export const WsOrchestrationWarmUpTurnRpc = Rpc.make(ORCHESTRATION_WS_METHODS.warmUpTurn, {
   payload: OrchestrationWarmUpTurnInput,
   success: Schema.Void,
@@ -3658,6 +3667,7 @@ export const WsCoreRpcGroup = RpcGroup.make(
   WsProjectSetupsDismissRpc,
   WsProjectSetupsSubscribeRpc,
   WsOrchestrationDispatchCommandRpc,
+  WsOrchestrationSendReplyPromptRpc,
   WsOrchestrationWarmUpTurnRpc,
   WsOrchestrationWarmUpStandbyRpc,
   WsOrchestrationGetTurnDiffRpc,

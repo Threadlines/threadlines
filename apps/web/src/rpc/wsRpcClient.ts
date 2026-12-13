@@ -1872,6 +1872,15 @@ export function createWsRpcClient(transport: WsTransport): WsRpcClient {
       // through socket drops and session swaps cannot double-apply. Without
       // this, a send racing a phone-link reconnect was simply lost.
       dispatchCommand: (input) => {
+        if (input.type === "thread.turn.start" && input.promptReply) {
+          // An older server cannot mistake this method for an ordinary send.
+          // Explicit retry checks the current connection's capabilities again.
+          const prompt = { ...input, promptReply: input.promptReply };
+          return transport.request(
+            (client) => client[ORCHESTRATION_WS_METHODS.sendReplyPrompt](prompt),
+            { timeout: Option.some(DISPATCH_ATTEMPT_TIMEOUT_BASE_MS) },
+          );
+        }
         const execute = (client: WsRpcProtocolClient) =>
           client[ORCHESTRATION_WS_METHODS.dispatchCommand](input);
         // Starting voice is intentionally connection-bound. Replaying it on

@@ -73,7 +73,10 @@ import {
   OrchestrationCommandInvariantError,
   OrchestrationCommandPreviouslyRejectedError,
 } from "../Errors.ts";
-import { OrchestrationEngineService } from "../Services/OrchestrationEngine.ts";
+import {
+  OrchestrationEngineService,
+  type OrchestrationDispatchOptions,
+} from "../Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "../Services/ProjectionSnapshotQuery.ts";
 import {
   ChildBootstrapError,
@@ -595,7 +598,7 @@ const make = Effect.gen(function* () {
 
   // Keep the hold on the shared run even if the sending socket disconnects.
   // Git can be busy before the thread exists in the work snapshot.
-  const runSetup = (plan: SetupPlan) =>
+  const runSetup = (plan: SetupPlan, options?: OrchestrationDispatchOptions) =>
     Effect.gen(function* () {
       const startId = plan.first.commandId;
       // Accepted: the thread, its claim and its first work landed together,
@@ -646,27 +649,30 @@ const make = Effect.gen(function* () {
               Effect.mapError(failedAt("turn")),
             );
       const started = yield* orchestrationEngine
-        .dispatch({
-          type: "thread.start",
-          commandId: startId,
-          threadId: plan.threadId,
-          ...(existing === undefined && plan.create !== undefined
-            ? {
-                create: {
-                  ...plan.create,
-                  ...(placed !== undefined
-                    ? { branch: placed.branch, worktreePath: placed.path }
-                    : {}),
-                  ...(lent !== undefined ? { branch: lent.branch } : {}),
-                },
-              }
-            : {}),
-          ...(existing !== undefined && placed !== undefined
-            ? { checkout: { branch: placed.branch, worktreePath: placed.path } }
-            : {}),
-          ...(claim !== undefined ? { setupScriptClaim: claim } : {}),
-          first: plan.first,
-        })
+        .dispatch(
+          {
+            type: "thread.start",
+            commandId: startId,
+            threadId: plan.threadId,
+            ...(existing === undefined && plan.create !== undefined
+              ? {
+                  create: {
+                    ...plan.create,
+                    ...(placed !== undefined
+                      ? { branch: placed.branch, worktreePath: placed.path }
+                      : {}),
+                    ...(lent !== undefined ? { branch: lent.branch } : {}),
+                  },
+                }
+              : {}),
+            ...(existing !== undefined && placed !== undefined
+              ? { checkout: { branch: placed.branch, worktreePath: placed.path } }
+              : {}),
+            ...(claim !== undefined ? { setupScriptClaim: claim } : {}),
+            first: plan.first,
+          },
+          options,
+        )
         .pipe(
           Effect.tapError((error) =>
             placed !== undefined &&
@@ -734,10 +740,13 @@ const make = Effect.gen(function* () {
         });
   };
 
-  const runClientStart = (command: ThreadTurnStartCommand | ThreadGoalSetCommand) =>
+  const runClientStart = (
+    command: ThreadTurnStartCommand | ThreadGoalSetCommand,
+    options?: OrchestrationDispatchOptions,
+  ) =>
     bootstrapTurnStartRuns.run(
       command.commandId,
-      runSetup(clientPlan(command)).pipe(
+      runSetup(clientPlan(command), options).pipe(
         Effect.catchCause((cause) =>
           Cause.hasInterrupts(cause)
             ? Effect.interrupt

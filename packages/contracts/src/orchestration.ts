@@ -53,6 +53,7 @@ import {
 
 export const ORCHESTRATION_WS_METHODS = {
   dispatchCommand: "orchestration.dispatchCommand",
+  sendReplyPrompt: "orchestration.sendReplyPrompt",
   getTurnDiff: "orchestration.getTurnDiff",
   getFullThreadDiff: "orchestration.getFullThreadDiff",
   getTurnFile: "orchestration.getTurnFile",
@@ -4422,10 +4423,22 @@ const ThreadStartBootstrap = Schema.Struct({
 
 export type ThreadStartBootstrap = typeof ThreadStartBootstrap.Type;
 
+/**
+ * The answer and saved settings a prompt button was drawn against. The parent
+ * command carries the user's selection for this send, which may differ.
+ */
+const PromptReply = Schema.Struct({
+  messageId: MessageId,
+  runtimeMode: RuntimeMode,
+  interactionMode: ProviderInteractionMode,
+  modelSelection: ModelSelection,
+});
+
 export const ThreadTurnStartCommand = Schema.Struct({
   type: Schema.Literal("thread.turn.start"),
   commandId: CommandId,
   threadId: ThreadId,
+  promptReply: Schema.optional(PromptReply),
   message: Schema.Struct({
     messageId: MessageId,
     role: Schema.Literal("user"),
@@ -4540,6 +4553,7 @@ const ClientThreadTurnStartCommand = Schema.Struct({
   type: Schema.Literal("thread.turn.start"),
   commandId: CommandId,
   threadId: ThreadId,
+  promptReply: Schema.optional(PromptReply),
   message: Schema.Struct({
     messageId: MessageId,
     role: Schema.Literal("user"),
@@ -8995,6 +9009,12 @@ export type OrchestrationMeasureDeletedThreadRecoveryResult =
 export const OrchestrationRpcSchemas = {
   dispatchCommand: {
     input: ClientOrchestrationCommand,
+    output: DispatchResult,
+  },
+  sendReplyPrompt: {
+    // A server unaware of the button guard must never decode a click as a
+    // normal turn. Keep this a distinct method even on a replacement socket.
+    input: Schema.Struct({ ...ClientThreadTurnStartCommand.fields, promptReply: PromptReply }),
     output: DispatchResult,
   },
   getTurnDiff: {

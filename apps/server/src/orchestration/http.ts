@@ -98,6 +98,14 @@ export const orchestrationDispatchRouteLayer = HttpRouter.add(
         { status: 403 },
       );
     }
+    // Only the app's prompt route can check pending requests and bind the
+    // sending device. Reject before normalization can persist any uploads.
+    if (command.type === "thread.turn.start" && command.promptReply) {
+      return HttpServerResponse.jsonUnsafe(
+        { error: "Send this prompt from its reply in the app." },
+        { status: 403 },
+      );
+    }
     const normalized = yield* normalizeDispatchCommand(command);
     const normalizedCommand = writesUserMessage(normalized)
       ? withMessageSentFrom(

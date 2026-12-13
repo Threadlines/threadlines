@@ -181,6 +181,11 @@ export interface ProjectionSnapshotQueryShape {
     threadIds: ReadonlyArray<ThreadId>,
   ) => Effect.Effect<ReadonlyMap<ThreadId, CommandThreadDetails>, ProjectionRepositoryError>;
 
+  /** Read the provider approval count without loading the chat or its history. */
+  readonly hasPendingProviderApproval?: (
+    threadId: ThreadId,
+  ) => Effect.Effect<boolean, ProjectionRepositoryError>;
+
   /**
    * Look up which threads own any of `messageIds` via the primary key on
    * `projection_thread_messages`. Used to detect cross-thread message ID

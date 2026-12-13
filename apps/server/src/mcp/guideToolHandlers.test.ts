@@ -51,6 +51,20 @@ function readers(overrides: Partial<GuideToolDeps> = {}) {
 }
 
 describe("app_guide", () => {
+  it("explains which reply buttons send a message and how to suggest an editable draft", async () => {
+    const { guide, reads } = readers();
+    const result = await Effect.runPromise(guide({ topic: "reply-buttons" }));
+    expect(result.outcome).toBe("ok");
+    expect(result.answer).toContain("threadlines-prompts");
+    expect(result.answer).toContain('"Show my plan"');
+    expect(result.answer).toContain('"What\'s left?"');
+    expect(result.answer).toContain("editable draft");
+    expect(result.answer).toContain("linked pull request");
+    expect(reads).toEqual([]);
+    const search = await Effect.runPromise(guide({ query: "reply buttons" }));
+    expect(search.answer).toContain("threadlines-prompts");
+  });
+
   it("describes how Codex can offer multiple picks without loading settings", async () => {
     const { guide, reads } = readers();
     const result = await Effect.runPromise(guide({ topic: "question-cards" }));

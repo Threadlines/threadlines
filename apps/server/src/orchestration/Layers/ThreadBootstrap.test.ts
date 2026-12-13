@@ -38,7 +38,10 @@ import {
 import { VcsStatusBroadcaster } from "../../vcs/VcsStatusBroadcaster.ts";
 import { childWorktreeBranch, firstSendWorktreeBranch } from "../childRequestIds.ts";
 import { OrchestrationCommandInvariantError } from "../Errors.ts";
-import { OrchestrationEngineService } from "../Services/OrchestrationEngine.ts";
+import {
+  OrchestrationEngineService,
+  type OrchestrationDispatchOptions,
+} from "../Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "../Services/ProjectionSnapshotQuery.ts";
 import {
   type ChildBootstrapInput,
@@ -174,7 +177,7 @@ const makeWorld = (options?: {
             })
           : Option.none(),
       ),
-    dispatch: (command: OrchestrationCommand) =>
+    dispatch: (command: OrchestrationCommand, client?: OrchestrationDispatchOptions) =>
       Effect.gen(function* () {
         const known = receipts.get(command.commandId);
         if (known !== undefined) {
@@ -195,6 +198,7 @@ const makeWorld = (options?: {
         apply(command);
         accepted.push(command);
         receipts.set(command.commandId, accepted.length);
+        if (client?.onMessageAccepted) yield* client.onMessageAccepted;
         return { sequence: accepted.length };
       }),
   };
@@ -657,6 +661,22 @@ describe("ThreadBootstrap.runTurnStart", () => {
       const bootstrap = yield* ThreadBootstrap;
       return yield* bootstrap.runTurnStart(command);
     });
+
+  it.effect("hands off the browser only once for a retried first send", () => {
+    const world = makeWorld();
+    return Effect.gen(function* () {
+      const bootstrap = yield* ThreadBootstrap;
+      const owners: string[] = [];
+      for (const sender of ["first", "retry"]) {
+        yield* bootstrap.runTurnStart(firstSend(), {
+          onMessageAccepted: Effect.sync(() => {
+            owners.push(sender);
+          }),
+        });
+      }
+      expect(owners).toEqual(["first"]);
+    }).pipe(Effect.provide(world.layer));
+  });
 
   it.effect("makes the thread in its fresh worktree with its first turn, after cutting it", () => {
     const world = makeWorld();

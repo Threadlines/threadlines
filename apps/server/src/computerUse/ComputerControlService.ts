@@ -373,6 +373,8 @@ interface ProbeCache {
 }
 
 export interface ComputerControlServiceShape {
+  /** Server-only busy check. Never expose approval details to a prompt button. */
+  readonly hasPendingApproval: (threadId: ThreadId) => Effect.Effect<boolean>;
   readonly getState: (
     session: ComputerApprovalClientSession,
     input?: {
@@ -4523,6 +4525,13 @@ export const makeComputerControlService = (
       });
 
     return ComputerControlService.of({
+      hasPendingApproval: (threadId) =>
+        Effect.sync(() => {
+          for (const entry of pendingApprovals.values()) {
+            if (entry.request.threadId === threadId) return true;
+          }
+          return false;
+        }),
       getState,
       streamFor,
       respondApproval,

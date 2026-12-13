@@ -543,6 +543,9 @@ export interface ScheduledTaskRepositoryShape {
     ReadonlyArray<ScheduledTaskRequestRow>,
     ScheduledTaskRepositoryError
   >;
+  readonly hasWaitingRequest: (
+    threadId: ThreadId,
+  ) => Effect.Effect<boolean, ScheduledTaskRepositoryError>;
   /** Answers a waiting request; false when it was already answered. */
   readonly decideRequest: (input: {
     readonly requestId: string;
@@ -1198,6 +1201,12 @@ const make = Effect.gen(function* () {
     insertRequest,
     getRequest,
     listWaitingRequests,
+    hasWaitingRequest: (threadId) =>
+      sql`SELECT 1 FROM scheduled_task_requests
+          WHERE thread_id = ${threadId} AND status = 'waiting' LIMIT 1`.pipe(
+        Effect.map((rows) => rows.length > 0),
+        wrap("hasWaitingRequest"),
+      ),
     listUnnotedRequests,
     markRequestsNoted,
     decideRequest,

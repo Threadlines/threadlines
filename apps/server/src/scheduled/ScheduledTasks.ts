@@ -270,6 +270,8 @@ export interface ScheduledTasksShape {
   readonly notesDelivered: ScheduledTaskNotesShape["delivered"];
   /** The threads whose agent's change waits for the user; none on a failed read. */
   readonly waitingThreadIds: Effect.Effect<ReadonlySet<ThreadId>>;
+  /** A failed read cannot confirm a prompt button is safe to send. */
+  readonly hasPendingApproval: (threadId: ThreadId) => Effect.Effect<boolean>;
   /** The user allows or denies an agent's change. */
   readonly respondRequest: (
     input: ScheduledTaskRespondRequestInput,
@@ -2576,6 +2578,8 @@ const make = Effect.gen(function* () {
     pendingNotes,
     notesDelivered,
     waitingThreadIds,
+    hasPendingApproval: (threadId) =>
+      repo.hasWaitingRequest(threadId).pipe(Effect.orElseSucceed(() => true)),
     respondRequest,
     getTask,
     recordFinish,

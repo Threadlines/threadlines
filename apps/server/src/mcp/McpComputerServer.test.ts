@@ -877,6 +877,12 @@ describe("McpComputerServer & ComputerControlService", () => {
             service.getState(SAME_MACHINE_BROWSER_CLIENT, { refresh: false }),
           );
           expect(untrustedState.pendingApprovals).toEqual([]);
+          // The server can hold a follow-up on the requesting chat without
+          // exposing the request or its candidate tabs to the browser.
+          expect(await Effect.runPromise(service.hasPendingApproval(THREAD))).toBe(true);
+          expect(await Effect.runPromise(service.hasPendingApproval(ThreadId.make("other")))).toBe(
+            false,
+          );
 
           // Same-machine browser tab MUST NOT approve.
           const untrustedErr = await Effect.runPromise(
@@ -892,6 +898,7 @@ describe("McpComputerServer & ComputerControlService", () => {
           );
           const shotResult = await oncePromise;
           expect(shotResult.isError).toBe(false);
+          expect(await Effect.runPromise(service.hasPendingApproval(THREAD))).toBe(false);
           const imageBlock = shotResult.content.find((b) => b.type === "image");
           expect(imageBlock).toBeDefined();
           expect(imageBlock?.mimeType).toBe("image/png");

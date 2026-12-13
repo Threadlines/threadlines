@@ -2300,6 +2300,18 @@ projectionSnapshotLayer("ProjectionSnapshotQuery", (it) => {
         thread.activities.map((activity) => activity.id),
         ["question-event-4", "question-event-6"],
       );
+      // A reply button checks provider approvals separately. They must not
+      // change the startup activities seen by unrelated commands.
+      assert.isFalse(yield* snapshotQuery.hasPendingProviderApproval!(threadId));
+      yield* sql`UPDATE projection_threads SET pending_approval_count = 1 WHERE thread_id = ${threadId}`;
+      assert.isTrue(yield* snapshotQuery.hasPendingProviderApproval!(threadId));
+      const restarted = yield* snapshotQuery.getCommandReadModelShell!();
+      assert.deepEqual(
+        restarted.threads
+          .find((entry) => entry.id === threadId)
+          ?.activities.map((activity) => activity.id),
+        ["question-event-4", "question-event-6"],
+      );
       const closed = messageQuestionClosures({ thread, agentId, agentLeft: true, createdAt: now });
       assert.equal(closed.length, 1);
       assert.equal(closed[0]?.requestId, ApprovalRequestId.make("open"));

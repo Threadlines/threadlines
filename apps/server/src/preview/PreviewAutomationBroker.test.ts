@@ -1,5 +1,6 @@
 import { assert, describe, it } from "@effect/vitest";
 import {
+  AuthSessionId,
   ThreadId,
   type PreviewAutomationBrowserHost,
   type PreviewAutomationHostFeature,
@@ -666,6 +667,64 @@ describe("PreviewAutomationBroker", () => {
         }),
       ),
     );
+
+    for (const replacement of [
+      "same desktop",
+      "different session",
+      "lost tunnel",
+      "disconnected",
+    ] as const) {
+      it.effect(
+        `retains the eligible sender of a queued message on reconnect (${replacement})`,
+        () =>
+          Effect.scoped(
+            Effect.gen(function* () {
+              const broker = yield* make;
+              yield* TestClock.adjust("1 hour");
+              const mac = yield* attachClient(broker, "mac", true);
+              const sessionId = AuthSessionId.make("trusted-windows");
+              const desktop = yield* attachClient(broker, "windows", false, TUNNEL, ["snapshot"], {
+                connectionKey: "original",
+                sessionId,
+              });
+              yield* broker.claim({ hostId: "mac", threadId, idleMs: 0 });
+              const accepted = broker.noteUserMessage(threadId, "original");
+              yield* desktop.leave;
+              const current =
+                replacement === "disconnected"
+                  ? null
+                  : yield* attachClient(
+                      broker,
+                      "windows",
+                      false,
+                      replacement === "lost tunnel" ? ["cancel"] : TUNNEL,
+                      ["snapshot"],
+                      {
+                        connectionKey: "replacement",
+                        sessionId:
+                          replacement === "different session"
+                            ? AuthSessionId.make("other")
+                            : sessionId,
+                      },
+                    );
+              yield* accepted;
+              yield* broker
+                .invoke({ threadId, agentId, operation: "snapshot", input: {} })
+                .pipe(Effect.forkChild);
+              const first = yield* mac.nextMessage;
+              if (replacement === "same desktop") {
+                assert.deepStrictEqual(first, { _tag: "release", threadId });
+                assert.deepInclude(yield* current!.nextMessage, {
+                  threadId,
+                  operation: "snapshot",
+                });
+              } else {
+                assert.deepInclude(first, { threadId, operation: "snapshot" });
+              }
+            }),
+          ),
+      );
+    }
 
     it.effect(
       "moves a thread's browser immediately when the user sends a message from another desktop",

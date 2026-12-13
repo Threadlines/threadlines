@@ -144,6 +144,7 @@ export const makeServerEnvironment = Effect.fn("makeServerEnvironment")(function
       computerControl: true,
       deviceNames: true,
       draftGoalSetup: true,
+      replyPrompts: true,
       pullRequestSwitchesByNumber: true,
       worktreePickup: true,
       customWorktreesDirectory: true,

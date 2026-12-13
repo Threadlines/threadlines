@@ -18,6 +18,7 @@
  * later would be a second, unasked-for answer to the page.
  */
 import {
+  type AuthSessionId,
   PREVIEW_AUTOMATION_USER_WAIT_MS,
   PreviewAutomationDisconnectedError,
   PreviewAutomationNoHostError,
@@ -144,6 +145,8 @@ export interface PreviewAutomationHostDevice {
 }
 
 export interface PreviewAutomationClientHostOptions {
+  /** A reconnect may keep the host id, but must retain the authenticated session. */
+  readonly sessionId?: AuthSessionId | undefined;
   /** Connection identity shared with chat commands sent over the same socket. */
   readonly connectionKey?: string | undefined;
   /** Reads the human-readable name and OS of this connected desktop host. */
@@ -186,11 +189,8 @@ export class PreviewAutomationBroker extends Context.Service<
       options?: PreviewAutomationClientHostOptions,
     ) => Effect.Effect<Stream.Stream<PreviewAutomationHostMessage>, never, Scope.Scope>;
     /**
-     * The user sent a message in a thread over the socket registered under
-     * `connectionKey`. When that socket hosts a loopback-capable desktop
-     * browser, route this thread's browser there right away (or after any
-     * in-flight action settles) instead of waiting for the previous computer's
-     * idle window to expire.
+     * Capture the sending desktop now. Run the returned effect only when its
+     * message commits, possibly after a reconnect under the same session.
      */
     readonly noteUserMessage: (threadId: ThreadId, connectionKey: string) => Effect.Effect<void>;
     /**
@@ -232,6 +232,7 @@ interface HostConnection {
 
 interface ClientHostConnection extends HostConnection {
   readonly machineLocal: boolean;
+  readonly sessionId?: AuthSessionId | undefined;
   readonly connectionKey?: string | undefined;
   readonly readDevice?: Effect.Effect<PreviewAutomationHostDevice> | undefined;
   /** Connection order, newest highest: the tie-break between clients. */
@@ -447,6 +448,7 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
       operations: new Set(host.operations),
       features: new Set(host.features),
       machineLocal: host.machineLocal,
+      sessionId: options?.sessionId,
       ...(options?.connectionKey === undefined ? {} : { connectionKey: options.connectionKey }),
       ...(options?.readDevice === undefined ? {} : { readDevice: options.readDevice }),
       sequence: clientSequence,
@@ -626,24 +628,25 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
     return false;
   };
 
-  const noteUserMessage = Effect.fn("PreviewAutomationBroker.noteUserMessage")(function* (
-    threadId: ThreadId,
-    connectionKey: string,
-  ) {
+  const noteUserMessage = (threadId: ThreadId, connectionKey: string) => {
     const sender = clientHostsByConnectionKey.get(connectionKey);
-    if (sender === undefined) {
-      return;
-    }
-    const now = yield* Clock.currentTimeMillis;
-    noteInput(sender.hostId, now);
-    if (!reachesLoopback(sender)) {
-      return;
-    }
-    if (threadOwners.get(threadId) === sender.hostId) {
-      return;
-    }
-    yield* transfer(threadId, sender.hostId, { abortInFlight: false });
-  });
+    if (!sender) return Effect.void;
+    const { hostId, sequence, sessionId } = sender;
+    const eligible = reachesLoopback(sender);
+    return Effect.gen(function* () {
+      const now = yield* Clock.currentTimeMillis;
+      const current = clientHosts.get(hostId);
+      if (
+        !current ||
+        (current.sequence !== sequence &&
+          (sessionId === undefined || current.sessionId !== sessionId))
+      )
+        return;
+      noteInput(hostId, now);
+      if (!eligible || !reachesLoopback(current) || threadOwners.get(threadId) === hostId) return;
+      yield* transfer(threadId, hostId, { abortInFlight: false });
+    });
+  };
 
   /**
    * The client among those reaching the agent's `localhost` whose computer

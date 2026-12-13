@@ -1602,7 +1602,7 @@ function sideTurnsEqual(
   );
 }
 
-function modelSelectionsEqual(
+export function modelSelectionsEqual(
   left: ThreadShell["modelSelection"],
   right: ThreadShell["modelSelection"],
 ): boolean {

@@ -2,8 +2,10 @@ import {
   DEFAULT_PROJECT_KIND,
   EMPTY_AGENT_REQUEST_STATE,
   EventId,
+  isProviderDriverKind,
   LEAD_PASS_NOT_RUN_ACTIVITY_KIND,
   MessageId,
+  type ModelSelection,
   type OrchestrationCommand,
   type OrchestrationContinueAtReset,
   type OrchestrationEvent,
@@ -21,6 +23,14 @@ import {
   type ThreadParticipantId,
 } from "@threadlines/contracts";
 import { saferRuntimeMode } from "@threadlines/shared/runtimeMode";
+import { resolveModelSlugForProvider } from "@threadlines/shared/model";
+import {
+  isPlainReplyPrompt,
+  isPromptReply,
+  replyPromptAuthor,
+  replyPrompts,
+} from "@threadlines/shared/replyPrompts";
+import { unansweredThreadActionRequest } from "@threadlines/shared/threadActionRequest";
 import { queuedUserMessagesFor } from "@threadlines/shared/queuedFollowUps";
 import { resolveThreadWorkingCwd } from "@threadlines/shared/threadCwd";
 import {
@@ -29,6 +39,7 @@ import {
   pullRequestIdentityKey,
 } from "@threadlines/shared/sourceControl";
 import * as DateTime from "effect/DateTime";
+import * as Equal from "effect/Equal";
 import * as Effect from "effect/Effect";
 import { areFilesystemPathsEqual } from "@threadlines/shared/path";
 import {
@@ -181,7 +192,7 @@ import {
   decideThreadImport,
   threadMoveGuardRefusal,
 } from "./threadMoveDecisions.ts";
-import { carriedBackgroundTasks } from "./sessionBackgroundTasks.ts";
+import { carriedBackgroundTasks, hasBackgroundWork } from "./sessionBackgroundTasks.ts";
 import {
   choiceRequestRefusal,
   isQuestionAnswerMessageId,
@@ -240,6 +251,7 @@ import {
   outsideQueueRefusal,
   outsideWorkOf,
   outsideStopRefusal,
+  outsideTurnBusy,
   outsideTurnRefusal,
   type OutsideTurnRefusal,
 } from "./outsideTurns.ts";
@@ -363,6 +375,20 @@ function requireSideTurnOpen(
 /** Whether a message is not recorded yet. Recent ones sit at the end. */
 function isNewMessage(thread: Pick<OrchestrationThread, "messages">, messageId: MessageId) {
   return thread.messages.findLast((message) => message.id === messageId) === undefined;
+}
+
+// The web store resolves legacy model aliases when reading old threads.
+// Compare the same selection without relaxing instance or option checks.
+function samePromptModel(left: ModelSelection, right: ModelSelection): boolean {
+  if (left.instanceId !== right.instanceId) return false;
+  const instance = left.instanceId;
+  return (
+    (left.model === right.model ||
+      (isProviderDriverKind(instance) &&
+        resolveModelSlugForProvider(instance, left.model) ===
+          resolveModelSlugForProvider(instance, right.model))) &&
+    Equal.equals(left.options ?? [], right.options ?? [])
+  );
 }
 
 /**
@@ -1665,6 +1691,70 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
     submitted.type === "thread.turn.start"
       ? readModel.threads.find((thread) => thread.id === submitted.threadId)
       : undefined;
+  if (submitted.type === "thread.turn.start" && submitted.promptReply && target) {
+    const expected = submitted.promptReply;
+    const answer = target.messages.at(-1);
+    const recipient = submitted.participantId ?? null;
+    const offer = answer && replyPrompts(answer.text, target.linkedPullRequests.length > 0);
+    if (
+      target.runtimeMode !== expected.runtimeMode ||
+      target.interactionMode !== expected.interactionMode ||
+      !samePromptModel(currentAgentModel(target, recipient), expected.modelSelection) ||
+      answer?.id !== expected.messageId ||
+      (answer.participantId ?? null) !== recipient ||
+      !isPlainReplyPrompt(submitted) ||
+      !isNewMessage(target, submitted.message.messageId) ||
+      !isPromptReply(target, answer) ||
+      !offer?.send.some((label) => label === submitted.message.text) ||
+      (offer.body !== undefined &&
+        replyPromptAuthor(answer) !== submitted.modelSelection?.instanceId) ||
+      // The completed reply is verified above. A turn without a checkpoint
+      // can still have an unanswered action even if its message id is null.
+      (target.latestTurn &&
+        unansweredThreadActionRequest(target.activities, target.latestTurn.turnId)) ||
+      outsideTurnBusy(target) ||
+      goalWaitOf(target, false) !== null ||
+      turnAboutToStart(target) ||
+      hasBackgroundWork(target.session, "awaited")
+    ) {
+      return yield* new OrchestrationCommandInvariantError({
+        commandType: submitted.type,
+        detail: "The chat or its settings changed. This prompt was not sent.",
+      });
+    }
+    // Apply the user's selection and start the turn under one receipt. The
+    // sequence projects the new modes before account routing and access checks.
+    // A refusal in any step discards all events, including the settings.
+    const { commandId, threadId, createdAt, runtimeMode, interactionMode } = submitted;
+    const settings: OrchestrationCommand[] = [];
+    if (runtimeMode !== target.runtimeMode) {
+      settings.push({
+        type: "thread.runtime-mode.set",
+        commandId,
+        threadId,
+        createdAt,
+        runtimeMode,
+      });
+    }
+    if (interactionMode !== target.interactionMode) {
+      settings.push({
+        type: "thread.interaction-mode.set",
+        commandId,
+        threadId,
+        createdAt,
+        interactionMode,
+      });
+    }
+    if (settings.length) {
+      return yield* decideCommandSequence({
+        readModel,
+        commands: [
+          ...settings,
+          { ...submitted, promptReply: { ...expected, runtimeMode, interactionMode } },
+        ],
+      });
+    }
+  }
   // Only a real follow-up may bypass routing here. A new direct start from
   // a second client must not slip through just because the slot is occupied.
   const overtaken =
@@ -4583,11 +4673,15 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         canReplaceThreadTitle(targetThread.title, command.titleSeed)
           ? command.titleSeed
           : undefined;
+      // A reply prompt saves the effective selection here, never in a later
+      // client write that could undo automatic account routing or another send.
       const routedModelSelection =
-        usageRoute?.switched &&
         participantId === null &&
         command.modelSelection !== undefined &&
-        command.modelSelection.instanceId !== targetThread.modelSelection.instanceId
+        (command.promptReply
+          ? !samePromptModel(command.modelSelection, targetThread.modelSelection)
+          : usageRoute?.switched &&
+            command.modelSelection.instanceId !== targetThread.modelSelection.instanceId)
           ? command.modelSelection
           : undefined;
       const titleSeedEvent: Omit<OrchestrationEvent, "sequence"> | null =

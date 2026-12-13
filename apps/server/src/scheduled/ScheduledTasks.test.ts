@@ -18,10 +18,12 @@ import {
 import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import { vi } from "vite-plus/test";
 
 import type { McpInvocationScope } from "../mcp/McpSessionRegistry.ts";
 import { roomToolsFor } from "../mcp/roomToolAccess.ts";
 import { makeScheduleToolHandlers } from "../mcp/scheduleToolHandlers.ts";
+import { ScheduledTaskRepositoryError } from "./ScheduledTaskRepository.ts";
 import { scheduledRunMessageId, scheduledRunThreadId } from "./scheduledRunIds.ts";
 import {
   AT,
@@ -38,6 +40,29 @@ import {
 const AGENT_B = ThreadParticipantId.make("1b2c3d4e-5f6a-4b7c-8d9e-0f1a2b3c4d5e");
 
 it.layer(NodeServices.layer)("ScheduledTasks", (it) => {
+  it.effect("blocks reply prompts while it cannot verify a schedule request", () =>
+    Effect.gen(function* () {
+      const computer = yield* makeComputer;
+      const service = yield* computer.boot();
+      const threadId = ThreadId.make("chat");
+      const lookup = vi.spyOn(computer.repo, "hasWaitingRequest");
+      try {
+        lookup.mockReturnValueOnce(
+          Effect.fail(
+            new ScheduledTaskRepositoryError({
+              operation: "hasWaitingRequest",
+              cause: new Error("Database unavailable"),
+            }),
+          ),
+        );
+        assert.isTrue(yield* service.hasPendingApproval(threadId));
+        assert.isFalse(yield* service.hasPendingApproval(threadId));
+      } finally {
+        lookup.mockRestore();
+      }
+    }),
+  );
+
   it.effect("runs a due slot once, as a new thread marked as the task's run", () =>
     Effect.gen(function* () {
       const computer = yield* makeComputer;
@@ -1521,10 +1546,13 @@ it.layer(NodeServices.layer)("schedule tools", (it) => {
         const waiting = (yield* service.snapshot).requests;
         assert.equal(waiting.length, 1);
         assert.equal(waiting[0]?.threadId, threadId);
+        assert.isTrue(yield* service.hasPendingApproval(threadId));
+        assert.isFalse(yield* service.hasPendingApproval(ThreadId.make("another-chat")));
         assert.include(waiting[0]?.details ?? [], "Weekdays at 9:00");
         assert.equal((yield* service.snapshot).tasks.length, 1);
 
         yield* service.respondRequest({ requestId: waiting[0]!.requestId, allow: true });
+        assert.isFalse(yield* service.hasPendingApproval(threadId));
         const created = (yield* service.snapshot).tasks.find(
           (entry) => entry.name === "Dependency audit",
         );

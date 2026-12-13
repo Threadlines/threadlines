@@ -133,11 +133,20 @@ function follow(environmentId: EnvironmentId): () => void {
   };
 }
 
-function subscribeStates(listener: () => void) {
+/** Observe the shared state without starting a second stream for the composer. */
+export function subscribeComputerControlState(listener: () => void) {
   listeners.add(listener);
   return () => {
     listeners.delete(listener);
   };
+}
+
+/** Recheck the composer's approval card before acting on a follow-up click. */
+export function hasPendingComputerApproval(
+  environmentId: EnvironmentId,
+  threadId: ThreadId,
+): boolean {
+  return states[environmentId]?.pendingApprovals.some((r) => r.threadId === threadId) ?? false;
 }
 
 /**
@@ -157,7 +166,7 @@ export function useComputerControlState(
     () => (environmentId === null ? undefined : states[environmentId]),
     [environmentId],
   );
-  const state = useSyncExternalStore(subscribeStates, read, read);
+  const state = useSyncExternalStore(subscribeComputerControlState, read, read);
   return following ? (state ?? null) : null;
 }
 

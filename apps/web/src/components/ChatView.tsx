@@ -97,10 +97,17 @@ import { getPickerModelName } from "./chat/providerIconUtils";
 import { workflowRunsAsShown } from "./chat/workflowRunView";
 import { awaitingInvite } from "@threadlines/shared/roomAgentRequests";
 import { pendingThreadActionRequest } from "@threadlines/shared/threadActionRequest";
+import {
+  replyPromptAuthor,
+  replyPrompts,
+  type LookupPrompt,
+} from "@threadlines/shared/replyPrompts";
+import { suggestionSettingKey } from "../lib/promptSuggestions";
 import { hasAgentRecords } from "@threadlines/shared/threadParticipants";
 import {
   buildOwnAgentLabels,
   buildRoomAgentLabels,
+  chosenRoomRecipient,
   createAgentModelLabeler,
   hasRoomHistory,
   isRoom,
@@ -110,6 +117,7 @@ import {
   resolveRoomRecipient,
   resolveRoomSend,
   roomAgentKey,
+  roomAgentModelSelection,
   roomTurnOwners,
   useRoomAgentNames,
   useRoomRecipientStore,
@@ -180,6 +188,7 @@ import {
   type PendingUserInputDraftAnswer,
 } from "../pendingUserInput";
 import {
+  modelSelectionsEqual,
   selectEnvironmentState,
   selectProjectsAcrossEnvironments,
   selectSidebarThreadSummaryByRef,
@@ -355,6 +364,11 @@ import { openActiveFileViewer } from "../fileViewerStore";
 import { ChatComposer, type ChatComposerHandle } from "./chat/ChatComposer";
 import { McpAppSidePanel } from "./chat/McpAppCard";
 import { ThreadActionRequestCard } from "./chat/ThreadActionRequestCard";
+import { ReplyPromptButtons } from "./chat/ReplyPromptButtons";
+import { preparePromptRetry } from "./chat/promptRetry";
+import { hasPendingPromptApproval, usePendingPromptApproval } from "./chat/promptApprovals";
+import { canOfferReplyPrompts, replyPromptConfig } from "./chat/replyPrompts";
+import { getModelPickerProviderAvailability } from "./chat/modelPickerEmptyState";
 import { NO_COMPOSER_PULL_REQUESTS, type ComposerPullRequest } from "./chat/ComposerPullRequestRow";
 import { type ComposerGoalSetInput, threadGoalControls } from "./chat/ComposerGoalBar";
 import { getComposerProviderState } from "./chat/composerProviderState";
@@ -522,10 +536,12 @@ import { useLocalStorage } from "~/hooks/useLocalStorage";
 import { selectThreadBrowserState, useBrowserPanelStore } from "../browserPanelStore";
 import { useComposerHandleContext } from "../composerHandleContext";
 import {
+  usePrimaryServerConfigConnectEpoch,
   useServerAvailableEditors,
   useServerConfig,
   useServerKeybindings,
 } from "~/rpc/serverState";
+import { useWsConnectionStatus } from "~/rpc/wsConnectionState";
 import { isAppBackendEnvironment } from "../environments/providerComputer";
 import { refreshProviderStatus } from "../environments/providerStatusRefresh";
 import {
@@ -6313,7 +6329,8 @@ export default function ChatView(props: ChatViewProps) {
         planMarkdown: activeProposedPlan.planMarkdown,
         hasNonTextContent: false,
       });
-      await onSubmitPlanFollowUp({
+      await sendTextFollowUp({
+        kind: "plan",
         text: followUp.text,
         interactionMode: followUp.interactionMode,
       });
@@ -8822,17 +8839,27 @@ export default function ChatView(props: ChatViewProps) {
     setActivePendingUserInputQuestionIndex(Math.max(activePendingProgress.questionIndex - 1, 0));
   }, [activePendingProgress, setActivePendingUserInputQuestionIndex]);
 
-  const onSubmitPlanFollowUp = useCallback(
-    async ({
-      text,
-      interactionMode: nextInteractionMode,
-      composer,
-    }: {
-      text: string;
-      interactionMode: "default" | "plan";
-      /** Set only when the user wrote the text. See MessageComposer. */
-      composer?: MessageComposer;
-    }) => {
+  // Both paths send a text-only turn without submitting or clearing the editor.
+  // Only an explicit plan action may change mode or accept a proposed plan.
+  const sendTextFollowUp = useCallback(
+    async (
+      input:
+        | {
+            kind: "plan";
+            text: string;
+            interactionMode: "default" | "plan";
+            composer?: MessageComposer;
+          }
+        | {
+            kind: "lookup";
+            text: LookupPrompt;
+            replyId: MessageId;
+            interactionMode: "default" | "plan";
+            stillCurrent: (model: ModelSelection) => boolean;
+          },
+    ) => {
+      const { text, interactionMode: nextInteractionMode } = input;
+      const implementing = input.kind === "plan";
       const api = readEnvironmentApi(environmentId);
       const threadRefForSend = activeThread
         ? scopeThreadRef(activeThread.environmentId, activeThread.id)
@@ -8875,13 +8902,68 @@ export default function ChatView(props: ChatViewProps) {
       const roomRecipientId = roomSend.recipient?.id ?? null;
 
       const threadIdForSend = activeThread.id;
-      const messageIdForSend = newMessageId();
-      const messageCreatedAt = new Date().toISOString();
       const outgoingMessageText = formatOutgoingPrompt(trimmed);
 
+      const fresh = {
+        type: "thread.turn.start",
+        commandId: newCommandId(),
+        threadId: threadIdForSend,
+        ...(!implementing
+          ? {
+              promptReply: {
+                messageId: input.replyId,
+                runtimeMode: activeThread.runtimeMode,
+                interactionMode: activeThread.interactionMode,
+                modelSelection: roomSend.recipient?.modelSelection ?? activeThread.modelSelection,
+              },
+            }
+          : {}),
+        message: {
+          messageId: newMessageId(),
+          role: "user",
+          text: outgoingMessageText,
+          attachments: [],
+        },
+        modelSelection: roomSend.modelSelection ?? ctxSelectedModelSelection,
+        ...(roomRecipientId !== null ? { participantId: roomRecipientId } : {}),
+        titleSeed: activeThread.title,
+        runtimeMode,
+        interactionMode: nextInteractionMode,
+        ...(implementing && input.composer ? { composer: input.composer } : {}),
+        ...(implementing && nextInteractionMode === "default" && activeProposedPlan
+          ? {
+              sourceProposedPlan: {
+                threadId: activeThread.id,
+                planId: activeProposedPlan.id,
+              },
+            }
+          : {}),
+        createdAt: new Date().toISOString(),
+      } satisfies ClientOrchestrationCommand;
+      const lookup = implementing
+        ? null
+        : preparePromptRetry(threadKeyForSend, input.replyId, fresh);
+      const {
+        message: { messageId: messageIdForSend },
+        createdAt: messageCreatedAt,
+      } = lookup?.command ?? fresh;
+
+      const chosenBeforeSend = chosenRoomRecipient(threadRefForSend);
       beginSendInFlight(threadKeyForSend);
       const sendId = beginLocalDispatch();
-      setThreadError(threadIdForSend, null);
+      if (implementing) setThreadError(threadIdForSend, null);
+
+      const cancelIfChanged = () => {
+        if (input.kind === "plan" || input.stillCurrent(fresh.modelSelection)) return false;
+        resetLocalDispatch(sendId);
+        toastManager.add({
+          type: "warning",
+          title: "Prompt wasn't sent",
+          description:
+            "The chat or composer changed. Check your draft and settings before trying again.",
+        });
+        return true;
+      };
 
       const optimisticMessage: ChatMessage = {
         id: messageIdForSend,
@@ -8892,59 +8974,48 @@ export default function ChatView(props: ChatViewProps) {
         streaming: false,
       };
       try {
-        // Scroll to the current end *before* adding the optimistic message.
         if (activeThreadKeyRef.current === threadKeyForSend) {
           await requestTimelineStickToBottom(false);
         }
+        if (cancelIfChanged()) return;
         addOptimisticThreadMessage(threadRefForSend, optimisticMessage);
-
-        await persistThreadSettingsForNextTurn({
-          threadId: threadIdForSend,
-          createdAt: messageCreatedAt,
-          runtimeMode,
-          interactionMode: nextInteractionMode,
-        });
-
-        // Keep the mode toggle and plan-follow-up banner in sync immediately
-        // while the same-thread implementation turn is starting.
-        setComposerDraftInteractionMode(threadRefForSend, nextInteractionMode);
-
-        await api.orchestration.dispatchCommand({
-          type: "thread.turn.start",
-          commandId: newCommandId(),
-          threadId: threadIdForSend,
-          message: {
-            messageId: messageIdForSend,
-            role: "user",
-            text: outgoingMessageText,
-            attachments: [],
-          },
-          modelSelection: roomSend.modelSelection ?? ctxSelectedModelSelection,
-          ...(roomRecipientId !== null ? { participantId: roomRecipientId } : {}),
-          titleSeed: activeThread.title,
-          runtimeMode,
-          interactionMode: nextInteractionMode,
-          ...(composer ? { composer } : {}),
-          ...(nextInteractionMode === "default" && activeProposedPlan
-            ? {
-                sourceProposedPlan: {
-                  threadId: activeThread.id,
-                  planId: activeProposedPlan.id,
-                },
-              }
-            : {}),
-          createdAt: messageCreatedAt,
-        });
+        if (lookup) {
+          // The server checks and saves settings with the turn. A canceled
+          // click leaves the previous retry available until dispatch.
+          forgetFailedSend(threadKeyForSend);
+          setThreadError(threadIdForSend, null);
+          await lookup.dispatch((command) => api.orchestration.dispatchCommand(command));
+        } else {
+          await persistThreadSettingsForNextTurn({
+            threadId: threadIdForSend,
+            createdAt: messageCreatedAt,
+            runtimeMode,
+            interactionMode: nextInteractionMode,
+          });
+          setComposerDraftInteractionMode(threadRefForSend, nextInteractionMode);
+          await api.orchestration.dispatchCommand(fresh);
+        }
         markLocalDispatchAccepted(threadRefForSend, sendId);
         if (roomSend.active) {
           const store = useRoomRecipientStore.getState();
-          store.choose(threadRefForSend, roomRecipientId);
-          if (roomRecipientId !== null) {
-            store.setAgentOptions(threadRefForSend, roomRecipientId, undefined);
+          // Changes made while the server acknowledged this lookup belong to
+          // the user's next message.
+          if (implementing || chosenRoomRecipient(threadRefForSend) === chosenBeforeSend)
+            store.choose(threadRefForSend, roomRecipientId);
+          const agent = roomSend.recipient;
+          if (
+            agent &&
+            (implementing ||
+              modelSelectionsEqual(
+                roomAgentModelSelection(threadRefForSend, agent),
+                fresh.modelSelection,
+              ))
+          ) {
+            store.setAgentOptions(threadRefForSend, agent.id, undefined);
           }
         }
         // A turn for an added agent says nothing about the thread's own model.
-        if (ctxSelectedModel && roomRecipientId === null) {
+        if (implementing && ctxSelectedModel && roomRecipientId === null) {
           await persistThreadSettingsForNextTurn({
             threadId: threadIdForSend,
             createdAt: messageCreatedAt,
@@ -8954,10 +9025,22 @@ export default function ChatView(props: ChatViewProps) {
       } catch (err) {
         removeOptimisticThreadMessages(threadRefForSend, new Set([messageIdForSend]));
         revokeUserMessagePreviewUrls(optimisticMessage);
-        setThreadError(
-          threadIdForSend,
-          err instanceof Error ? err.message : "Failed to send plan follow-up.",
-        );
+        if (implementing) {
+          setThreadError(
+            threadIdForSend,
+            err instanceof Error ? err.message : "Failed to send plan follow-up.",
+          );
+        } else {
+          // A generic "Retry last message" could resend the preceding user turn.
+          toastManager.add(
+            failureNotice({
+              title: isUncertainDispatchFailure(err)
+                ? "Couldn't confirm the prompt was sent"
+                : "Couldn't send the prompt",
+              error: err,
+            }),
+          );
+        }
         resetLocalDispatch(sendId);
       } finally {
         endSendInFlight(threadKeyForSend);
@@ -8969,6 +9052,7 @@ export default function ChatView(props: ChatViewProps) {
       addOptimisticThreadMessage,
       beginLocalDispatch,
       beginSendInFlight,
+      composerRef,
       endSendInFlight,
       isConnecting,
       isRetiredGrokThreadLocked,
@@ -8978,6 +9062,7 @@ export default function ChatView(props: ChatViewProps) {
       isUnavailableRoomInstanceId,
       markLocalDispatchAccepted,
       persistThreadSettingsForNextTurn,
+      requestTimelineStickToBottom,
       resetLocalDispatch,
       removeOptimisticThreadMessages,
       runtimeMode,
@@ -9689,11 +9774,12 @@ export default function ChatView(props: ChatViewProps) {
     if (!activeProposedPlan) {
       return;
     }
-    void onSubmitPlanFollowUp({
+    void sendTextFollowUp({
+      kind: "plan",
       text: buildPlanImplementationPrompt(activeProposedPlan.planMarkdown),
       interactionMode: "default",
     });
-  }, [activeProposedPlan, onSubmitPlanFollowUp]);
+  }, [activeProposedPlan, sendTextFollowUp]);
 
   const canImplementProposedPlan =
     isServerThread &&
@@ -10231,7 +10317,7 @@ export default function ChatView(props: ChatViewProps) {
     () => pendingThreadActionRequest(threadActivities, activeLatestTurn),
     [threadActivities, activeLatestTurn],
   );
-  const showThreadActionReview =
+  const canShowReplyControls =
     isServerThread &&
     threadDetailLoaded &&
     !activeTurnInProgress &&
@@ -10243,6 +10329,160 @@ export default function ChatView(props: ChatViewProps) {
     queuedSteeringMessages.length === 0 &&
     queuedFollowUps.length === 0 &&
     optimisticUserMessages.length === 0;
+  const lastMessage = timelineMessages.at(-1);
+  // Keep the empty draft snapshot (including its mode, permissions and model)
+  // for the click check. While typing, avoid a new chat render per keystroke.
+  const promptDraft = useComposerDraftStore((state) => {
+    const draft = state.getComposerDraft(composerDraftTarget);
+    return draft?.prompt || composerDraftHasUserContent(draft) ? "occupied" : draft;
+  });
+  const promptConfig = replyPromptConfig(
+    environmentId,
+    primaryEnvironmentId,
+    primaryServerConfig,
+    activeEnvRuntimeState,
+    useWsConnectionStatus(),
+    usePrimaryServerConfigConnectEpoch(),
+  );
+  // The same final-message test works on a thread that predates the buttons.
+  // Requests and approvals have their own UI and must never be answered here.
+  const promptApprovalPending = usePendingPromptApproval(routeThreadRef);
+  const promptControls = useMemo(() => {
+    if (
+      !canShowReplyControls ||
+      promptApprovalPending ||
+      actionRequest ||
+      !activeThread ||
+      !activeThreadKey ||
+      !activeProject ||
+      !lastMessage ||
+      !canOfferReplyPrompts(activeThread, lastMessage) ||
+      isRetiredGrokThreadLocked ||
+      hasActionableProposedPlan(activeProposedPlan) ||
+      providerSendPreflight ||
+      !promptConfig ||
+      !addressedGoalEntry?.enabled ||
+      !addressedGoalEntry.isAvailable ||
+      getModelPickerProviderAvailability(addressedGoalEntry.snapshot) !== "available" ||
+      promptDraft === "occupied" ||
+      replyInChat?.threadKey === activeThreadKey ||
+      pendingModelHandoff?.open ||
+      (lastMessage.participantId ?? null) !== addressedGoalParticipantId
+    )
+      return null;
+
+    const prompts = replyPrompts(
+      lastMessage.text,
+      (activeThread.linkedPullRequests?.length ?? 0) > 0,
+    );
+    // A provider-authored suggestion follows that provider's existing preference.
+    // Leave its original text visible when the user has turned suggestions off.
+    const suggestionKey = suggestionSettingKey(addressedGoalEntry.driverKind);
+    if (
+      prompts.body !== undefined &&
+      (replyPromptAuthor(lastMessage) !== addressedGoalEntry.instanceId ||
+        !suggestionKey ||
+        !promptConfig.settings[suggestionKey])
+    )
+      return null;
+    // Read the stores again at the click. A draft, approval or new turn may
+    // already have arrived while React still displays the previous frame.
+    const canUsePrompt = (sending?: ModelSelection) => {
+      const ctx = composerRef.current?.getSendContext();
+      const current = selectThreadByRef(useStore.getState(), routeThreadRef);
+      const currentConfig = replyPromptConfig(environmentId, primaryEnvironmentId);
+      if (
+        !ctx ||
+        activeThreadKeyRef.current !== activeThreadKey ||
+        !current ||
+        !currentConfig ||
+        roomsEnabledFor(currentConfig.settings) !== roomsEnabled ||
+        (prompts.body !== undefined &&
+          (!suggestionKey || !currentConfig.settings[suggestionKey])) ||
+        current !== activeThread ||
+        hasPendingPromptApproval(routeThreadRef) ||
+        (!sending && isSendInFlight(activeThreadKey)) ||
+        isGoalSettingUpThread(activeThreadKey) ||
+        pendingApprovalsRef.current.length ||
+        pendingUserInputsRef.current.length ||
+        hasPendingStashRestore(activeComposerDraftTargetKey) ||
+        ctx.prompt.length ||
+        useComposerDraftStore.getState().getComposerDraft(composerDraftTarget) !== promptDraft
+      )
+        return false;
+      const recipient = resolveRoomSend({
+        enabled: roomsEnabled,
+        thread: current,
+        threadRef: routeThreadRef,
+        isUnavailableInstanceId: isUnavailableRoomInstanceId,
+        ownModelSelection: ctx.selectedModelSelection,
+      });
+      const selected = recipient.modelSelection ?? ctx.selectedModelSelection;
+      if (sending && !modelSelectionsEqual(selected, sending)) return false;
+      const instance = selected.instanceId;
+      const provider = currentConfig.providers.find((p) => p.instanceId === instance);
+      return (
+        (recipient.recipient?.id ?? null) === addressedGoalParticipantId &&
+        instance === addressedGoalEntry.instanceId &&
+        provider?.driver === addressedGoalEntry.driverKind &&
+        provider?.enabled &&
+        provider.availability !== "unavailable" &&
+        getModelPickerProviderAvailability(provider) === "available"
+      );
+    };
+    return {
+      messageId: lastMessage.id,
+      ...(prompts.body !== undefined ? { body: prompts.body } : {}),
+      control: (
+        <ReplyPromptButtons
+          prompts={prompts}
+          onSend={(text) => {
+            if (canUsePrompt())
+              void sendTextFollowUp({
+                kind: "lookup",
+                text,
+                replyId: lastMessage.id,
+                interactionMode,
+                stillCurrent: (model) => Boolean(canUsePrompt(model)),
+              });
+          }}
+          onDraft={(text) => {
+            if (canUsePrompt()) putMcpAppMessage(text);
+          }}
+        />
+      ),
+    };
+  }, [
+    canShowReplyControls,
+    promptApprovalPending,
+    actionRequest,
+    activeThread,
+    activeThreadKey,
+    activeProject,
+    isRetiredGrokThreadLocked,
+    activeProposedPlan,
+    providerSendPreflight,
+    promptConfig,
+    addressedGoalEntry,
+    promptDraft,
+    replyInChat,
+    pendingModelHandoff,
+    lastMessage,
+    addressedGoalParticipantId,
+    routeThreadRef,
+    isSendInFlight,
+    composerRef,
+    pendingApprovalsRef,
+    environmentId,
+    primaryEnvironmentId,
+    activeComposerDraftTargetKey,
+    composerDraftTarget,
+    roomsEnabled,
+    isUnavailableRoomInstanceId,
+    sendTextFollowUp,
+    interactionMode,
+    putMcpAppMessage,
+  ]);
   const composerDraftWarmUp = useMemo(
     () =>
       !serverThread && isLocalDraftThread && activeProject !== undefined
@@ -10444,6 +10684,7 @@ export default function ChatView(props: ChatViewProps) {
                   workspaceRoot={activeWorkspaceRoot}
                   skills={activeProviderStatus?.skills ?? EMPTY_PROVIDER_SKILLS}
                   failedTurnRetry={failedTurnRetryAction}
+                  replyControls={promptControls}
                   onRunProviderAuthReconnect={runProviderAuthReconnect}
                   mcpAuthReconnectStatusByServerName={activeMcpAuthReconnectStatusByServerName}
                   onRunMcpAuthReconnect={runMcpAuthReconnect}
@@ -10547,7 +10788,7 @@ export default function ChatView(props: ChatViewProps) {
                     notices={dockedComposerNotices}
                     pullRequests={composerPullRequests}
                     stackedAbove={
-                      actionRequest && showThreadActionReview ? (
+                      actionRequest && canShowReplyControls ? (
                         <ThreadActionRequestCard
                           key={`${routeThreadKey}:${actionRequest.activityId}:${actionRequest.guard}`}
                           source={routeThreadRef}

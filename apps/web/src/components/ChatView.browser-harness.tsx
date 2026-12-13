@@ -354,7 +354,7 @@ function createBaseServerConfig(): ServerConfig {
       label: "Local environment",
       platform: { os: "darwin" as const, arch: "arm64" as const },
       serverVersion: "0.0.0-test",
-      capabilities: { repositoryIdentity: true },
+      capabilities: { repositoryIdentity: true, replyPrompts: true },
     },
     auth: {
       policy: "loopback-browser",
@@ -665,7 +665,7 @@ function buildFixture(snapshot: OrchestrationReadModel): TestFixture {
         label: "Local environment",
         platform: { os: "darwin" as const, arch: "arm64" as const },
         serverVersion: "0.0.0-test",
-        capabilities: { repositoryIdentity: true },
+        capabilities: { repositoryIdentity: true, replyPrompts: true },
       },
       cwd: "/repo/project",
       projectName: "Project",
@@ -2299,7 +2299,10 @@ function resolveWsRpc(body: NormalizedWsRpcRequestBody): unknown {
   // Accept commands by default, the way a connected server does. Optimistic UI
   // rolls back on a rejected dispatch, so without this every action that goes
   // through the orchestration command path silently snaps back.
-  if (tag === ORCHESTRATION_WS_METHODS.dispatchCommand) {
+  if (
+    tag === ORCHESTRATION_WS_METHODS.dispatchCommand ||
+    tag === ORCHESTRATION_WS_METHODS.sendReplyPrompt
+  ) {
     return { sequence: fixture.snapshot.snapshotSequence + 1 };
   }
   if (tag === WS_METHODS.serverGetConfig) {

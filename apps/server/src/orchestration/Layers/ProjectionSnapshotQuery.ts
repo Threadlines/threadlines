@@ -5323,6 +5323,14 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
     getCommandReadModel,
     getCommandReadModelShell,
     getCommandThreadDetails,
+    hasPendingProviderApproval: (threadId) =>
+      sql`SELECT 1 FROM projection_threads
+          WHERE thread_id = ${threadId} AND pending_approval_count > 0`.pipe(
+        Effect.map((rows) => rows.length > 0),
+        Effect.mapError(
+          toPersistenceSqlError("ProjectionSnapshotQuery.hasPendingProviderApproval"),
+        ),
+      ),
     findThreadIdsByMessageIds,
     findThreadIdsWithOpenPlansOrLiveCommandRuns,
     getMoveNeighborThreads,

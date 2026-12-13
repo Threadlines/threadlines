@@ -270,6 +270,7 @@ import { sessionKeyThreadId } from "@threadlines/shared/threadParticipants";
 import { agentThreadsMode } from "@threadlines/shared/serverSettings";
 import { isAutoArchiveProtectedThread } from "@threadlines/shared/threadAutoArchive";
 import { pendingThreadActionRequest } from "@threadlines/shared/threadActionRequest";
+import { isPlainReplyPrompt } from "@threadlines/shared/replyPrompts";
 import { SourceControlRepositoryService } from "./sourceControl/SourceControlRepositoryService.ts";
 import * as AzureDevOpsCli from "./sourceControl/AzureDevOpsCli.ts";
 import * as BitbucketApi from "./sourceControl/BitbucketApi.ts";
@@ -1760,6 +1761,7 @@ const makeCoreRpcLayer = (
       const pushAlerts = yield* PushAlerts;
       const computerLinks = yield* ComputerLinks;
       const scheduledTasks = yield* ScheduledTasks;
+      const computerControl = yield* ComputerControlService;
       const projectContext = yield* ProjectContext;
       const projectSetups = yield* ProjectSetups;
       const projectSetupSource = yield* ProjectSetupSource;
@@ -1989,14 +1991,33 @@ const makeCoreRpcLayer = (
       // cuts its worktree and launches its setup script (see ThreadBootstrap).
       const dispatchNormalizedCommand = (
         normalizedCommand: OrchestrationCommand,
+        onMessageAccepted?: Effect.Effect<void>,
       ): Effect.Effect<OrchestrationDispatchResult, OrchestrationDispatchCommandError> => {
+        // These effects belong to the serialized command, independent of
+        // the socket's lifetime and whether the sender observes its receipt.
+        const options = onMessageAccepted
+          ? {
+              onMessageAccepted,
+              ...(normalizedCommand.type === "thread.turn.start" && normalizedCommand.promptReply
+                ? {
+                    hasPendingPromptApproval: Effect.gen(function* () {
+                      const { threadId } = normalizedCommand;
+                      return (
+                        (yield* scheduledTasks.hasPendingApproval(threadId)) ||
+                        (yield* computerControl.hasPendingApproval(threadId))
+                      );
+                    }),
+                  }
+                : {}),
+            }
+          : undefined;
         const dispatchEffect =
           normalizedCommand.type === "thread.turn.start" && normalizedCommand.bootstrap
-            ? threadBootstrap.runTurnStart(normalizedCommand)
+            ? threadBootstrap.runTurnStart(normalizedCommand, options)
             : normalizedCommand.type === "thread.goal.set" && normalizedCommand.bootstrap
               ? threadBootstrap.runGoalStart(normalizedCommand)
               : orchestrationEngine
-                  .dispatch(normalizedCommand)
+                  .dispatch(normalizedCommand, options)
                   .pipe(
                     Effect.mapError((cause) =>
                       toDispatchCommandError(cause, "Failed to dispatch orchestration command"),
@@ -2322,13 +2343,22 @@ const makeCoreRpcLayer = (
               message: PEER_MESSAGE_UNTRUSTED_CLIENT_DETAIL,
             });
           }
+          if (
+            command.type === "thread.turn.start" &&
+            command.promptReply !== undefined &&
+            !isPlainReplyPrompt(command)
+          ) {
+            return yield* new OrchestrationDispatchCommandError({
+              message: "A prompt button can only send its own label.",
+            });
+          }
+          const onMessageAccepted = writesUserMessage(command)
+            ? previewAutomationBroker.noteUserMessage(command.threadId, viewerId)
+            : undefined;
           const dispatched = yield* normalizeDispatchCommand(command);
           const normalizedCommand = writesUserMessage(dispatched)
             ? withMessageSentFrom(dispatched, yield* currentSentFrom)
             : dispatched;
-          if (writesUserMessage(normalizedCommand)) {
-            yield* previewAutomationBroker.noteUserMessage(normalizedCommand.threadId, viewerId);
-          }
           const archiving =
             normalizedCommand.type === "thread.archive" ||
             (normalizedCommand.type === "thread.action.respond" &&
@@ -2357,7 +2387,7 @@ const makeCoreRpcLayer = (
           if (normalizedCommand.type === "thread.action.respond") {
             yield* checkThreadActionReview(normalizedCommand);
           }
-          const result = yield* dispatchNormalizedCommand(normalizedCommand);
+          const result = yield* dispatchNormalizedCommand(normalizedCommand, onMessageAccepted);
           // Catch duplicates in the serialized command queue. A replay writes
           // no new events, so it must release the hold without stopping a tab.
           if (result.replayed) {
@@ -2453,6 +2483,18 @@ const makeCoreRpcLayer = (
         [ORCHESTRATION_WS_METHODS.dispatchCommand]: (command) =>
           observeRpcEffect(
             ORCHESTRATION_WS_METHODS.dispatchCommand,
+            command.type === "thread.turn.start" && command.promptReply
+              ? Effect.fail(
+                  new OrchestrationDispatchCommandError({
+                    message: "Send this prompt from its reply in the app.",
+                  }),
+                )
+              : dispatchClientCommand(command),
+            { "rpc.aggregate": "orchestration" },
+          ),
+        [ORCHESTRATION_WS_METHODS.sendReplyPrompt]: (command) =>
+          observeRpcEffect(
+            ORCHESTRATION_WS_METHODS.sendReplyPrompt,
             dispatchClientCommand(command),
             { "rpc.aggregate": "orchestration" },
           ),
@@ -3769,6 +3811,7 @@ const makeCoreRpcLayer = (
             WS_METHODS.previewAutomationConnectClient,
             previewAutomationBroker.connectClient(input, {
               connectionKey: viewerId,
+              sessionId: currentSessionId,
               readDevice: Effect.gen(function* () {
                 const sentFrom = yield* currentSentFrom;
                 const os =

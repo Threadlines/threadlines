@@ -244,6 +244,11 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
    */
   draftGoalSetup: Schema.optionalKey(Schema.Boolean),
   /**
+   * A turn started by a reply button checks its label and the current answer
+   * before accepting it. Older computers would ignore the reply ID.
+   */
+  replyPrompts: Schema.optionalKey(Schema.Boolean),
+  /**
    * Pull request switches go by number on every row, fix included, and the
    * thread takes on a pull request it doesn't hold yet. Older servers omit
    * it: they take a fix switch only as the thread's own (no number), and a

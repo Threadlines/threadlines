@@ -1,6 +1,7 @@
 import {
   type AuthClientMetadata,
   type AuthSessionRole,
+  type ClientOrchestrationCommand,
   type MessageDeviceKind,
   type MessageId,
   type MessageSentFrom,
@@ -131,9 +132,9 @@ const USER_MESSAGE_COMMANDS = [
 ] as const satisfies ReadonlyArray<OrchestrationCommand["type"]>;
 
 /** Whether the command writes a user message, so `withMessageSentFrom` stamps it. */
-export function writesUserMessage(
-  command: OrchestrationCommand,
-): command is Extract<OrchestrationCommand, { type: (typeof USER_MESSAGE_COMMANDS)[number] }> {
+export function writesUserMessage<C extends ClientOrchestrationCommand | OrchestrationCommand>(
+  command: C,
+): command is Extract<C, { type: (typeof USER_MESSAGE_COMMANDS)[number] }> {
   return (USER_MESSAGE_COMMANDS as ReadonlyArray<string>).includes(command.type);
 }
 

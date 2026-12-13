@@ -100,6 +100,16 @@ Codex agents can use ask_choice with mode "many" for multiple picks. Native Code
 Some agents lack a level; they run at the next safer one they have, and the composer shows what actually applies. Threads started for you by other means never get more than they were allowed: a thread an agent starts gets at most its parent's level, one another computer starts gets at most what that link allows ({place:fleet.worksWith}), and an outside agent starts, messages or answers only in threads at or under the most access you approved for it ({place:connections.agentsUsingThis}), an assistant the same ({place:connections.assistantsUsingThis}).`,
   },
   {
+    id: "reply-buttons",
+    title: "Reply buttons and editable suggestions",
+    keywords: ["prompt buttons", "follow-up", "shortcuts", "threadlines-prompts"],
+    body: `When the message box is empty, buttons under the last reply can offer a follow-up. The arrow sends the words on the button. The pencil puts an editable draft in the message box. You decide whether to send it.
+
+If the user wants custom buttons and the provider's suggestions are on, end your reply with a fenced code block labeled threadlines-prompts. Leave a blank line before it. Use one to three distinct plain text lines of up to 80 characters each, starting with a letter or number. Stick to words, spaces and simple punctuation like commas, periods and question marks. Leave out bullets, links, slashes and colons.
+
+Only "Show my plan", "Summarize this chat", "What's left?" and "Check PR status" can send directly. Match the text exactly, including capitals, spaces and the straight apostrophe. The last prompt also needs a linked pull request. Other suggestions fill the message box. Use a Choice to ask a question. Reply buttons cannot grant permissions.`,
+  },
+  {
     id: "rooms",
     title: "Rooms: more than one agent in a thread",
     keywords: ["room", "multiple agents", "reviewer", "second opinion", "hand off", "teammate"],

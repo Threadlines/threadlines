@@ -1,4 +1,10 @@
-import { DEFAULT_SERVER_SETTINGS, ServerSettings, WS_METHODS } from "@threadlines/contracts";
+import {
+  DEFAULT_SERVER_SETTINGS,
+  ORCHESTRATION_WS_METHODS,
+  OrchestrationRpcSchemas,
+  ServerSettings,
+  WS_METHODS,
+} from "@threadlines/contracts";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
@@ -18,13 +24,17 @@ import {
   resetWsConnectionStateForTests,
 } from "../rpc/wsConnectionState";
 import {
+  isUncertainDispatchFailure,
   TransportRequestLostError,
+  TransportRequestTimeoutError,
   TransportRequestRetriesExhaustedError,
   TransportUrlUnavailableError,
 } from "./transportError";
 import { WsTransport } from "./wsTransport";
+import { createWsRpcClient, dispatchCommandRetryOptions } from "./wsRpcClient";
 
 const encodeServerSettings = Schema.encodeSync(ServerSettings);
+const decodeReplyPrompt = Schema.decodeUnknownSync(OrchestrationRpcSchemas.sendReplyPrompt.input);
 
 type WsEventType = "open" | "message" | "close" | "error";
 type WsEvent = { code?: number; data?: unknown; reason?: string; type?: string };
@@ -1754,6 +1764,69 @@ describe("WsTransport", () => {
 
     await expect(requestPromise).resolves.toEqual(DEFAULT_SERVER_SETTINGS);
     await transport.dispose();
+  });
+});
+
+describe("Reply prompt dispatch", () => {
+  const settings = {
+    runtimeMode: "approval-required",
+    interactionMode: "default",
+    modelSelection: { instanceId: "codex", model: "gpt-5" },
+  };
+  const prompt = decodeReplyPrompt({
+    type: "thread.turn.start",
+    commandId: "button",
+    threadId: "chat",
+    ...settings,
+    promptReply: { ...settings, messageId: "answer" },
+    message: { messageId: "request", role: "user", text: "Show my plan", attachments: [] },
+    createdAt: "2026-12-13T10:00:00.000Z",
+  });
+  const methods = (socket: MockWebSocket) =>
+    socket.sent.map((raw) => (JSON.parse(raw) as { tag?: string }).tag).filter(Boolean);
+
+  it("cannot turn into an ordinary send while waiting for a replacement server URL", async () => {
+    let resolveReplacement!: (url: string) => void;
+    const replacement = new Promise<string>((resolve) => {
+      resolveReplacement = resolve;
+    });
+    let attempts = 0;
+    const transport = createTransport(async () =>
+      attempts++ === 0 ? "ws://localhost:3020" : replacement,
+    );
+    await waitFor(() => expect(sockets).toHaveLength(1));
+    getSocket().open();
+    await transport.reconnect();
+    const request = createWsRpcClient(transport).orchestration.dispatchCommand(prompt);
+    resolveReplacement("ws://localhost:3021");
+    await waitFor(() => expect(sockets).toHaveLength(2));
+    const other = getSocket();
+    other.open();
+    await waitFor(() => expect(methods(other)).toEqual([ORCHESTRATION_WS_METHODS.sendReplyPrompt]));
+    const lost = request.catch((error: unknown) => error);
+    other.close(1006, "older server");
+    expect(isUncertainDispatchFailure(await lost)).toBe(true);
+    expect(methods(other)).toEqual([ORCHESTRATION_WS_METHODS.sendReplyPrompt]);
+  });
+
+  it("ends an unacknowledged click without resending while heartbeats continue", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const transport = createTransport("ws://localhost:3020");
+    await waitFor(() => expect(sockets).toHaveLength(1));
+    const socket = getSocket();
+    socket.open();
+    const request = createWsRpcClient(transport).orchestration.dispatchCommand(prompt);
+    await waitFor(() =>
+      expect(methods(socket)).toEqual([ORCHESTRATION_WS_METHODS.sendReplyPrompt]),
+    );
+    const timedOut = expect(request).rejects.toBeInstanceOf(TransportRequestTimeoutError);
+    for (let ms = 0; ms < dispatchCommandRetryOptions(prompt).attemptTimeoutMs; ms += 4000) {
+      await vi.advanceTimersByTimeAsync(4000);
+      socket.serverMessage(JSON.stringify({ _tag: "Pong" }));
+    }
+    await timedOut;
+    expect(sockets).toHaveLength(1);
+    expect(methods(socket)).toEqual([ORCHESTRATION_WS_METHODS.sendReplyPrompt]);
   });
 });
 

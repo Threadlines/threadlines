@@ -854,6 +854,43 @@ describe("decider continue at reset", () => {
     ).toBeUndefined();
   });
 
+  it("persists the automatically routed account when a prompt button changes modes", async () => {
+    const thread = typed(makeThread());
+    const answer = thread.messages[1]!;
+    const before = makeReadModel({
+      ...thread,
+      messages: thread.messages.slice(0, 2),
+      latestTurn: {
+        ...thread.latestTurn!,
+        state: "completed",
+        turnId: answer.turnId!,
+        assistantMessageId: answer.id,
+      },
+    });
+    const { composer: _composer, ...button } = send;
+    const result = await run(
+      before,
+      {
+        ...button,
+        message: { ...send.message, text: "Show my plan" },
+        modelSelection: thread.modelSelection,
+        runtimeMode: "approval-required",
+        promptReply: {
+          messageId: answer.id,
+          runtimeMode: thread.runtimeMode,
+          interactionMode: thread.interactionMode,
+          modelSelection: thread.modelSelection,
+        },
+      },
+      routing(),
+    );
+    const accepted = result.readModel.threads[0]!;
+    expect(accepted.runtimeMode).toBe("approval-required");
+    expect(accepted.modelSelection.instanceId).toBe(alternate);
+    expect(accepted.messages.at(-1)?.agentModels?.primary?.automaticSwitchFrom).toBe(primary);
+    expect(accepted.messages.at(-1)?.text).toBe("Show my plan");
+  });
+
   it("refuses an enrolled send with no eligible account while leaving a manual send unchanged", async () => {
     const before = makeReadModel(typed(makeThread()));
     await expect(run(before, send, { ...routing(), providers: [] })).rejects.toThrow(

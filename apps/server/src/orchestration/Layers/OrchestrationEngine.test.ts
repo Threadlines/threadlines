@@ -24,7 +24,9 @@ import {
   pendingThreadActionRequest,
 } from "@threadlines/shared/threadActionRequest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as ManagedRuntime from "effect/ManagedRuntime";
@@ -516,6 +518,284 @@ describe("OrchestrationEngine", () => {
     expect(fullSnapshotReadCount).toBe(0);
 
     await runtime.dispose();
+  });
+
+  async function preparePromptReply(dbPath?: string) {
+    const system = await createOrchestrationSystem(undefined, dbPath ? { dbPath } : undefined);
+    onTestFinished(() => system.dispose());
+    const { engine, run, readModel } = system;
+    const createdAt = now();
+    const threadId = ThreadId.make("prompt");
+    const otherThread = ThreadId.make("other");
+    const skills = [{ name: "review", path: "/tmp/project/skills/review/SKILL.md" }];
+    const projectId = asProjectId("project");
+    const modelSelection = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5" };
+    const saved = {
+      modelSelection,
+      runtimeMode: "approval-required",
+      interactionMode: "default",
+    } as const;
+    const start = (id: ThreadId) => {
+      const commandId = CommandId.make("start-" + id);
+      return {
+        type: "thread.start",
+        commandId,
+        threadId: id,
+        create: {
+          projectId,
+          title: "Test",
+          ...saved,
+          branch: null,
+          worktreePath: null,
+          createdAt,
+        },
+        first: {
+          type: "thread.turn.start",
+          commandId,
+          threadId: id,
+          ...saved,
+          composer: "typed",
+          message: {
+            messageId: asMessageId("question-" + id),
+            role: "user",
+            text: "Hello!",
+            attachments: [],
+            ...(id === otherThread ? { skills } : {}),
+          },
+          createdAt,
+        },
+      } as const;
+    };
+    const send = (command: OrchestrationCommand) => run(engine.dispatch(command));
+    await send({
+      type: "project.create",
+      commandId: CommandId.make("project"),
+      projectId,
+      title: "Test",
+      workspaceRoot: "/tmp/test",
+      defaultModelSelection: modelSelection,
+      createdAt,
+    });
+    const ask = start(threadId);
+    await send(ask);
+    const turnId = asTurnId("first-turn");
+    const session = {
+      providerName: "codex",
+      runtimeMode: saved.runtimeMode,
+      threadId,
+      updatedAt: createdAt,
+      lastError: null,
+    };
+    const stamp = { threadId, createdAt };
+    const completedAt = "2026-01-01T00:00:01.000Z";
+    const answer = { threadId, createdAt: completedAt, turnId, messageId: asMessageId("answer") };
+    await send({
+      ...stamp,
+      type: "thread.session.set",
+      commandId: CommandId.make("running"),
+      session: { ...session, status: "running", activeTurnId: turnId },
+      turnStartedBy: { messageId: ask.first.message.messageId, turnId },
+    });
+    await send({
+      ...answer,
+      type: "thread.message.assistant.delta",
+      commandId: CommandId.make("delta"),
+      delta: "Hello.",
+    });
+    await send({
+      ...answer,
+      type: "thread.message.assistant.complete",
+      commandId: CommandId.make("complete"),
+      completesTurn: true,
+    });
+    await send({
+      ...stamp,
+      type: "thread.turn.complete",
+      commandId: CommandId.make("done"),
+      turnId,
+      state: "completed",
+      createdAt: completedAt,
+      completedAt,
+    });
+    await send({
+      ...stamp,
+      type: "thread.session.set",
+      commandId: CommandId.make("ready"),
+      createdAt: completedAt,
+      session: { ...session, updatedAt: completedAt, status: "ready", activeTurnId: null },
+    });
+    const click = (id: string) =>
+      ({
+        threadId,
+        createdAt: "2026-01-01T00:00:02.000Z",
+        type: "thread.turn.start",
+        commandId: CommandId.make(id),
+        promptReply: { messageId: answer.messageId, ...saved },
+        message: {
+          messageId: asMessageId(id),
+          role: "user",
+          text: "Show my plan",
+          attachments: [],
+        },
+        runtimeMode: "full-access",
+        interactionMode: "plan",
+        modelSelection: { ...modelSelection, model: "gpt-6" },
+      }) as const;
+    const prepared = (await readModel()).threads[0]!;
+    expect(prepared.latestTurn).toMatchObject({
+      state: "completed",
+      assistantMessageId: answer.messageId,
+    });
+    expect(prepared.messages.at(-1)?.id).toBe(answer.messageId);
+    return { system, send, click, saved, start, otherThread, skills, session, stamp };
+  }
+
+  it("checks prompt approvals at acceptance and hands off the browser once in commit order", async () => {
+    const { system, send, click, saved, start, otherThread, skills, session, stamp } =
+      await preparePromptReply();
+    const { engine, run, readModel } = system;
+    const { threadId, createdAt } = stamp;
+    const { modelSelection } = saved;
+    let pending = false;
+    let checks = 0;
+    const order: string[] = [];
+    const hasPendingPromptApproval = Effect.sync(() => {
+      checks++;
+      return pending;
+    });
+    const handoff = (name: string) =>
+      Effect.sync(() => {
+        order.push(name);
+      });
+    const options = { hasPendingPromptApproval, onMessageAccepted: handoff("prompt") };
+    await expect(send(click("missing-check"))).rejects.toThrow(/pending requests/);
+    await run(
+      Effect.gen(function* () {
+        // Hold the worker on an ordinary send. An approval arrives while the
+        // click is waiting, before the worker starts its transaction.
+        const held = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+        const ordinary = yield* Effect.forkChild(
+          engine.dispatch(start(otherThread), {
+            onMessageAccepted: Deferred.succeed(held, undefined).pipe(
+              Effect.andThen(Deferred.await(release)),
+              Effect.andThen(handoff("ordinary")),
+            ),
+          }),
+        );
+        yield* Deferred.await(held);
+        const waiting = yield* Effect.forkChild(
+          Effect.flip(engine.dispatch(click("waiting"), options)),
+        );
+        yield* Effect.yieldNow;
+        pending = true;
+        yield* Deferred.succeed(release, undefined);
+        yield* Fiber.join(ordinary);
+        expect((yield* Fiber.join(waiting)).message).toMatch(/pending requests/);
+      }).pipe(Effect.timeout("5 seconds")),
+    );
+    expect((await readModel()).threads.find((t) => t.id === threadId)).toMatchObject(saved);
+    expect(order).toEqual(["ordinary"]);
+    pending = false;
+    // Message ids are global. Reassignment would also carry over the other
+    // thread's skills, even though the click has no skills of its own.
+    const collision = click("collision");
+    const messageId = start(otherThread).first.message.messageId;
+    await expect(
+      run(
+        engine.dispatch(
+          {
+            ...collision,
+            message: { ...collision.message, messageId },
+          },
+          options,
+        ),
+      ),
+    ).rejects.toThrow(/message id/i);
+    expect((await readModel()).threads.find((t) => t.id === otherThread)?.messages).toMatchObject([
+      { id: messageId, skills },
+    ]);
+    const otherTurn = asTurnId("other-turn");
+    await send({
+      type: "thread.session.set",
+      commandId: CommandId.make("other-running"),
+      threadId: otherThread,
+      session: { ...session, threadId: otherThread, status: "running", activeTurnId: otherTurn },
+      turnStartedBy: { messageId, turnId: otherTurn },
+      createdAt,
+    });
+    const queuedId = asMessageId("queued-message");
+    await send({
+      type: "thread.follow-up.submit",
+      commandId: CommandId.make("queue"),
+      threadId: otherThread,
+      turnId: otherTurn,
+      delivery: "queue",
+      participantId: null,
+      createdAt,
+      message: { messageId: queuedId, role: "user", text: "Later", attachments: [] },
+    });
+    await expect(
+      run(
+        engine.dispatch(
+          {
+            ...click("queued-collision"),
+            message: { ...collision.message, messageId: queuedId },
+          },
+          options,
+        ),
+      ),
+    ).rejects.toThrow(/message id/i);
+    const accepted = click("accepted");
+    await run(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const events = yield* engine.subscribeDomainEvents;
+          const firstEvent = yield* Effect.forkChild(
+            events.pipe(Stream.runHead, Effect.andThen(handoff("published"))),
+          );
+          const committed = yield* Deferred.make<void>();
+          const release = yield* Deferred.make<void>();
+          const client = yield* Effect.forkChild(
+            engine.dispatch(accepted, {
+              hasPendingPromptApproval,
+              onMessageAccepted: Deferred.succeed(committed, undefined).pipe(
+                Effect.andThen(Deferred.await(release)),
+                Effect.andThen(handoff("prompt")),
+              ),
+            }),
+          );
+          yield* Deferred.await(committed);
+          yield* Fiber.interrupt(client);
+          yield* Deferred.succeed(release, undefined);
+          yield* Fiber.join(firstEvent);
+        }),
+      ).pipe(Effect.timeout("5 seconds")),
+    );
+    expect(order).toEqual(["ordinary", "prompt", "published"]);
+    expect((await readModel()).threads.find((t) => t.id === threadId)).toMatchObject({
+      runtimeMode: accepted.runtimeMode,
+      interactionMode: accepted.interactionMode,
+      modelSelection: accepted.modelSelection,
+    });
+    await send({
+      ...stamp,
+      type: "thread.runtime-mode.set",
+      commandId: CommandId.make("lower"),
+      runtimeMode: saved.runtimeMode,
+    });
+    await send({
+      threadId,
+      type: "thread.meta.update",
+      commandId: CommandId.make("new-model"),
+      modelSelection,
+    });
+    pending = true;
+    const beforeReplay = await readModel();
+    await run(engine.dispatch(accepted, options));
+    expect(await readModel()).toEqual(beforeReplay);
+    expect(checks).toBe(2);
+    expect(order).toEqual(["ordinary", "prompt", "published"]);
   });
 
   it("persists deterministic read models for repeated snapshot reads", async () => {
@@ -2089,6 +2369,68 @@ describe("OrchestrationEngine", () => {
           /^\s*(?:WITH\b[\s\S]*?)?SELECT\b/i.test(sql) &&
           HEAVY_TABLES.some((table) => sql.includes(table)),
       );
+
+    it("blocks a prompt after restart until the stored provider approval is resolved", async () => {
+      const dir = mkdtempSync(path.join(tmpdir(), "tl-prompt-approval-"));
+      onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+      const dbPath = path.join(dir, "state.sqlite");
+      const { system, send, click, stamp } = await preparePromptReply(dbPath);
+      const { threadId } = stamp;
+      const createdAt = "2026-01-01T00:00:01.500Z";
+      const approval = (
+        kind: "approval.requested" | "approval.resolved",
+      ): OrchestrationCommand => ({
+        type: "thread.activity.append",
+        threadId,
+        createdAt,
+        commandId: CommandId.make(kind),
+        activity: {
+          id: EventId.make(kind),
+          kind,
+          tone: "approval",
+          summary: kind,
+          payload: { requestId: "request", requestKind: "command" },
+          turnId: null,
+          createdAt,
+        },
+      });
+      await send(approval("approval.requested"));
+      await system.dispose();
+
+      const restarted = await createProbedOrchestrationSystem(dbPath).boot();
+      onTestFinished(() => restarted.dispose());
+      const { engine, run, sql, snapshotQuery } = restarted;
+      const shell = await run(snapshotQuery.getCommandReadModelShell!());
+      expect(shell.threads[0]?.activities).toEqual([]);
+      const counts = () =>
+        run(
+          sql`SELECT pending_approval_count FROM projection_threads WHERE thread_id = ${threadId}`,
+        );
+      expect(await counts()).toEqual([{ pending_approval_count: 1 }]);
+      const before = await run(snapshotQuery.getSnapshot());
+      const preflight = vi.fn(() => false);
+      const handoff = vi.fn<() => void>();
+      const options = {
+        hasPendingPromptApproval: Effect.sync(preflight),
+        onMessageAccepted: Effect.sync(handoff),
+      };
+
+      await expect(run(engine.dispatch(click("blocked"), options))).rejects.toThrow(
+        /pending requests/,
+      );
+      expect(preflight).not.toHaveBeenCalled();
+      expect(handoff).not.toHaveBeenCalled();
+      expect(await run(snapshotQuery.getSnapshot())).toEqual(before);
+
+      await run(engine.dispatch(approval("approval.resolved")));
+      expect(await counts()).toEqual([{ pending_approval_count: 0 }]);
+      const accepted = click("accepted");
+      await run(engine.dispatch(accepted, options));
+      expect(preflight).toHaveBeenCalledOnce();
+      expect(handoff).toHaveBeenCalledOnce();
+      const after = await run(snapshotQuery.getSnapshot());
+      expect(after.threads[0]?.messages.at(-1)?.id).toBe(accepted.message.messageId);
+    });
 
     it("boots from shell without querying heavy child tables and skips hydration on shell-only commands", async () => {
       const dir = mkdtempSync(path.join(tmpdir(), "tl-lazy-boot-"));

@@ -451,6 +451,10 @@
       "types": "./src/threadActionRequest.ts",
       "import": "./src/threadActionRequest.ts"
     },
+    "./replyPrompts": {
+      "types": "./src/replyPrompts.ts",
+      "import": "./src/replyPrompts.ts"
+    },
     "./uuid": {
       "types": "./src/uuid.ts",
       "import": "./src/uuid.ts"

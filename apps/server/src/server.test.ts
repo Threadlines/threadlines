@@ -196,7 +196,10 @@ import * as PreviewTunnel from "./preview/PreviewTunnel.ts";
 import { AgentPages } from "./pages/AgentPages.ts";
 import { McpApps } from "./mcpApps/McpApps.ts";
 import { CommandRuns } from "./commandRuns/CommandRuns.ts";
-import { ComputerControlService } from "./computerUse/ComputerControlService.ts";
+import {
+  ComputerControlService,
+  type ComputerControlServiceShape,
+} from "./computerUse/ComputerControlService.ts";
 import { DeviceChannels } from "./device/DeviceChannels.ts";
 import { DeviceService } from "./device/DeviceService.ts";
 import { AgentSettingsChanges } from "./settingsChanges/AgentSettingsChanges.ts";
@@ -649,6 +652,8 @@ const buildAppUnderTest = (options?: {
     pushAlerts?: Partial<PushAlertsShape>;
     relayDeviceRepository?: Partial<RelayDeviceRepositoryShape>;
     computerLinks?: Partial<ComputerLinksShape>;
+    computerControl?: Partial<ComputerControlServiceShape>;
+    previewAutomationBroker?: PreviewAutomationBroker.PreviewAutomationBrokerService;
     scheduledTasks?: Partial<ScheduledTasksShape>;
     themeLibrary?: Partial<ThemeLibraryShape>;
     pullRequests?: Partial<PullRequestServiceShape>;
@@ -872,7 +877,12 @@ const buildAppUnderTest = (options?: {
         Layer.mergeAll(
           // Real rather than mocked: it holds no resources and its whole
           // behaviour is the rendezvous, so a mock would only assert wiring.
-          PreviewAutomationBroker.layer,
+          options?.layers?.previewAutomationBroker
+            ? Layer.succeed(
+                PreviewAutomationBroker.PreviewAutomationBroker,
+                options.layers.previewAutomationBroker,
+              )
+            : PreviewAutomationBroker.layer,
           // Real too: a tunnel holds a socket only while one is open, and the
           // scan only runs when asked.
           PreviewTunnel.layer,
@@ -902,7 +912,10 @@ const buildAppUnderTest = (options?: {
           Layer.mock(DeviceService)({}),
           Layer.mock(DeviceChannels)({ releaseConnection: () => Effect.void }),
           // Computer and Chrome control are tested on their own (McpComputerServer.test.ts).
-          Layer.mock(ComputerControlService)({}),
+          Layer.mock(ComputerControlService)({
+            hasPendingApproval: () => Effect.succeed(false),
+            ...options?.layers?.computerControl,
+          }),
           // The watched keys' registry, empty: the routes' doors read it.
           SecretScrubberLive,
           Layer.mock(CommandRuns)({
@@ -4285,6 +4298,51 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
     }).pipe(Effect.provide(NodeHttpServer.layerTest)),
   );
 
+  it.effect("refuses a prompt button over HTTP before persisting an upload", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const config = yield* buildAppUnderTest();
+      const files = fs.readDirectory(config.attachmentsDir).pipe(Effect.orElseSucceed(() => []));
+      const before = yield* files;
+      const cookie = yield* getAuthenticatedSessionCookieHeader();
+      const settings = {
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        modelSelection: { instanceId: "codex", model: "gpt-5" },
+      };
+      const response = yield* HttpClient.post("/api/orchestration/dispatch", {
+        headers: { cookie, "content-type": "application/json" },
+        body: HttpBody.text(
+          JSON.stringify({
+            type: "thread.turn.start",
+            commandId: "prompt-over-http",
+            threadId: "existing",
+            ...settings,
+            promptReply: { messageId: "reply", ...settings },
+            message: {
+              messageId: "prompt",
+              role: "user",
+              text: "Show my plan",
+              attachments: [
+                {
+                  type: "file",
+                  name: "extra.txt",
+                  mimeType: "text/plain",
+                  sizeBytes: 2,
+                  dataUrl: "data:text/plain;base64,SGk=",
+                },
+              ],
+            },
+            createdAt: "2026-01-01T00:00:00.000Z",
+          }),
+          "application/json",
+        ),
+      });
+      assert.deepEqual(yield* files, before);
+      assert.equal(response.status, 403);
+    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  );
+
   it.effect("says why the http dispatch route refused a first send that needs setup", () =>
     Effect.gen(function* () {
       yield* buildAppUnderTest({
@@ -6509,6 +6567,143 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       }).pipe(Effect.provide(NodeHttpServer.layerTest)),
   );
 
+  for (const source of ["scheduled task", "computer control"] as const) {
+    it.effect(`rechecks a pending ${source} request before dispatching a prompt button`, () =>
+      Effect.gen(function* () {
+        const createdAt = "2026-01-01T00:00:00.000Z";
+        let pendingThread = ThreadId.make("other-thread");
+        const dispatched: CommandId[] = [];
+        const queued = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+        const broker = yield* PreviewAutomationBroker.make;
+        const previewMessages: ThreadId[] = [];
+        // Retrying a command returns the sequence of its first dispatch.
+        const sequenceOf = (id: CommandId) => dispatched.indexOf(id) + 1;
+        yield* buildAppUnderTest({
+          layers: {
+            previewAutomationBroker: {
+              ...broker,
+              noteUserMessage: (threadId, connectionKey) =>
+                Effect.gen(function* () {
+                  yield* broker.noteUserMessage(threadId, connectionKey);
+                  previewMessages.push(threadId);
+                }),
+            },
+            computerControl: {
+              hasPendingApproval: (id) =>
+                Effect.succeed(source === "computer control" && pendingThread === id),
+            },
+            scheduledTasks: {
+              hasPendingApproval: (id) =>
+                Effect.succeed(source === "scheduled task" && pendingThread === id),
+            },
+            orchestrationEngine: {
+              dispatch: (command, options) =>
+                Effect.gen(function* () {
+                  if (command.commandId === "queued") {
+                    yield* Deferred.succeed(queued, undefined);
+                    yield* Deferred.await(release).pipe(Effect.timeout("5 seconds"), Effect.orDie);
+                  }
+                  if (dispatched.includes(command.commandId)) {
+                    return { sequence: sequenceOf(command.commandId) };
+                  }
+                  if (
+                    options?.hasPendingPromptApproval &&
+                    (yield* options.hasPendingPromptApproval)
+                  ) {
+                    return yield* new OrchestrationCommandInvariantError({
+                      commandType: command.type,
+                      detail: "A pending request is waiting.",
+                    });
+                  }
+                  dispatched.push(command.commandId);
+                  if (options?.onMessageAccepted) yield* options.onMessageAccepted;
+                  return { sequence: sequenceOf(command.commandId) };
+                }),
+            },
+          },
+        });
+
+        const wsUrl = yield* getWsServerUrl("/ws");
+        yield* Effect.scoped(
+          withWsRpcClient(wsUrl, (client) =>
+            Effect.gen(function* () {
+              const click = (id: string) =>
+                ({
+                  type: "thread.turn.start",
+                  commandId: CommandId.make(id),
+                  threadId: defaultThreadId,
+                  modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5" },
+                  promptReply: {
+                    messageId: MessageId.make("answer"),
+                    runtimeMode: "full-access",
+                    interactionMode: "default",
+                    modelSelection: {
+                      instanceId: ProviderInstanceId.make("codex"),
+                      model: "gpt-5",
+                    },
+                  },
+                  message: {
+                    messageId: MessageId.make(`message-${id}`),
+                    role: "user",
+                    text: "Show my plan",
+                    attachments: [],
+                  },
+                  runtimeMode: "full-access",
+                  interactionMode: "default",
+                  createdAt,
+                }) as const;
+              const dispatch = client[ORCHESTRATION_WS_METHODS.dispatchCommand];
+              const prompt = client[ORCHESTRATION_WS_METHODS.sendReplyPrompt];
+              const send = (id: string) => prompt(click(id));
+              const wrongRoute = yield* Effect.flip(dispatch(click("wrong-route")));
+              assert.match(wrongRoute.message, /from its reply/);
+              const altered = click("altered");
+              const invalid = yield* Effect.flip(
+                prompt({
+                  ...altered,
+                  message: {
+                    ...altered.message,
+                    attachments: [
+                      {
+                        type: "file",
+                        name: "extra.txt",
+                        mimeType: "text/plain",
+                        sizeBytes: 1,
+                        dataUrl: "invalid upload",
+                      },
+                    ],
+                  },
+                }),
+              );
+              assert.match(invalid.message, /only send its own label/);
+              assert.deepEqual(dispatched, []);
+              assert.deepEqual(previewMessages, []);
+              const first = yield* Effect.forkChild(Effect.flip(send("queued")));
+              yield* Deferred.await(queued).pipe(Effect.timeout("5 seconds"));
+              pendingThread = defaultThreadId;
+              yield* Deferred.succeed(release, undefined);
+              assert.match((yield* Fiber.join(first)).message, /pending request/);
+              assert.deepEqual(dispatched, []);
+              assert.deepEqual(previewMessages, []);
+
+              pendingThread = ThreadId.make("other-thread");
+              const accepted = yield* send("accepted");
+              assert.deepEqual(previewMessages, [defaultThreadId]);
+              pendingThread = defaultThreadId;
+              assert.deepEqual(yield* send("accepted"), { sequence: accepted.sequence });
+              assert.deepEqual(previewMessages, [defaultThreadId]);
+              const { promptReply: _prompt, ...typed } = click("typed");
+              yield* dispatch({ ...typed, composer: "typed" });
+              assert.deepEqual(dispatched, ["accepted", "typed"]);
+              assert.deepEqual(previewMessages, [defaultThreadId, defaultThreadId]);
+            }),
+          ),
+        );
+      }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    );
+  }
+
   it.effect("passes on what the client says the user typed, and claims nothing for it", () =>
     Effect.gen(function* () {
       const dispatchedCommands: Array<OrchestrationCommand> = [];
@@ -6840,7 +7035,11 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       yield* buildAppUnderTest({
         layers: {
           orchestrationEngine: {
-            dispatch: () => Effect.succeed({ sequence: 1 }),
+            // The engine hands off the browser only when the message commits.
+            dispatch: (_command, options) =>
+              (options?.onMessageAccepted ?? Effect.die("Missing browser handoff")).pipe(
+                Effect.as({ sequence: 1 }),
+              ),
             readEvents: () => Stream.empty,
           },
         },
