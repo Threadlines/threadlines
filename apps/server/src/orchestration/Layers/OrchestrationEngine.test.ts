@@ -510,6 +510,7 @@ describe("OrchestrationEngine", () => {
             threadId: id,
             interactionMode,
             runtimeMode,
+            composer: "typed",
             message: { messageId, role: "user", text, attachments: [] },
             createdAt,
           });

@@ -58,19 +58,36 @@ export interface ThreadActionReviewProps {
   readonly request: Request;
 }
 
+export interface ClosingThreadTarget {
+  readonly ref: ScopedThreadRef;
+  readonly title: string;
+  readonly isCurrent: boolean;
+}
+
 /** Threads whose open terminals and unsent drafts would be lost if the action runs. */
-export function closingThreadRefsForAction(
+export function closingThreadsForAction(
   source: ScopedThreadRef,
-  request: Pick<Request, "action" | "targetThreadId" | "children">,
-): ReadonlyArray<ScopedThreadRef> {
+  request: Pick<Request, "action" | "targetThreadId" | "targetTitle" | "children">,
+): ReadonlyArray<ClosingThreadTarget> {
   if (request.action === "unarchive") return [];
-  const ids = [
-    request.targetThreadId,
-    ...(request.action === "archive"
-      ? request.children.filter((child) => !child.archived).map((child) => child.threadId)
-      : []),
+  const targets: ClosingThreadTarget[] = [
+    {
+      ref: scopeThreadRef(source.environmentId, request.targetThreadId),
+      title: request.targetTitle,
+      isCurrent: request.targetThreadId === source.threadId,
+    },
   ];
-  return ids.map((id) => scopeThreadRef(source.environmentId, id));
+  if (request.action === "archive") {
+    for (const child of request.children) {
+      if (child.archived) continue;
+      targets.push({
+        ref: scopeThreadRef(source.environmentId, child.threadId),
+        title: child.title,
+        isCurrent: child.threadId === source.threadId,
+      });
+    }
+  }
+  return targets;
 }
 
 /** Check the sidebar even for affected threads whose transcripts have not loaded here. */
@@ -169,21 +186,20 @@ function formatArchivedDate(iso: string | undefined): string | null {
 
 function localBlockerReason(
   action: Request["action"],
-  self: boolean,
-  hasBusyTerminal: boolean,
-  hasDraft: boolean,
+  busyTarget: ClosingThreadTarget | null,
+  draftTarget: ClosingThreadTarget | null,
 ): string | null {
   if (action === "unarchive") return null;
   const gerund = action === "delete" ? "deleting" : "archiving";
-  if (hasBusyTerminal) {
-    return self
+  if (busyTarget) {
+    return busyTarget.isCurrent
       ? `Finish or close running terminals before ${gerund} this thread.`
-      : `Finish or close running terminals in the affected thread before ${gerund}.`;
+      : `Finish or close running terminals in “${busyTarget.title}” before ${gerund}.`;
   }
-  if (hasDraft) {
-    return self
+  if (draftTarget) {
+    return draftTarget.isCurrent
       ? `Send or clear your draft before ${gerund} this thread.`
-      : `Send or clear the unsent draft in the affected thread before ${gerund}.`;
+      : `Send or clear the unsent draft in “${draftTarget.title}” before ${gerund}.`;
   }
   return null;
 }
@@ -191,14 +207,18 @@ function localBlockerReason(
 /** Keep the card visible and explain local blockers rather than hiding it silently. */
 export function ThreadActionRequestCard(props: ThreadActionReviewProps) {
   const { source, projectId, request } = props;
-  const closingRefs = closingThreadRefsForAction(source, request);
-  const hasDraft = (state: ReturnType<typeof useComposerDraftStore.getState>) =>
-    closingRefs.some((ref) => composerDraftHasUserContent(state.getComposerDraft(ref)));
-  const hasBusyTerminal = (state: ReturnType<typeof useTerminalStateStore.getState>) =>
-    closingRefs.length > 0 &&
-    selectBusyTerminals(state, source.environmentId).some((term) =>
-      closingRefs.some((ref) => scopedThreadKey(ref) === term.threadKey),
+  const closingTargets = closingThreadsForAction(source, request);
+  const findDraftBlocker = (state: ReturnType<typeof useComposerDraftStore.getState>) =>
+    closingTargets.find((target) =>
+      composerDraftHasUserContent(state.getComposerDraft(target.ref)),
+    ) ?? null;
+  const findBusyBlocker = (state: ReturnType<typeof useTerminalStateStore.getState>) => {
+    if (closingTargets.length === 0) return null;
+    const busyKeys = new Set(
+      selectBusyTerminals(state, source.environmentId).map((term) => term.threadKey),
     );
+    return closingTargets.find((target) => busyKeys.has(scopedThreadKey(target.ref))) ?? null;
+  };
   const mode = useStore((state) => threadActionReviewMode(props, state));
   const targetBranch = useStore(
     (state) =>
@@ -208,8 +228,10 @@ export function ThreadActionRequestCard(props: ThreadActionReviewProps) {
       )?.branch ?? null,
   );
   const ambiguousTitle = useStore((state) => {
+    if (request.targetAmbiguous === true) return true;
     if (request.action === "unarchive" || request.targetArchivedAt !== undefined) return false;
     const projectRef = scopeProjectRef(source.environmentId, projectId);
+    const normalized = request.targetTitle.trim().toLowerCase();
     let matches = 0;
     for (const id of selectThreadIdsByProjectRef(state, projectRef)) {
       const summary = selectSidebarThreadSummaryByRef(
@@ -218,7 +240,7 @@ export function ThreadActionRequestCard(props: ThreadActionReviewProps) {
       );
       if (
         summary &&
-        summary.title === request.targetTitle &&
+        summary.title.trim().toLowerCase() === normalized &&
         (summary.branch ?? null) === targetBranch
       ) {
         matches += 1;
@@ -227,13 +249,26 @@ export function ThreadActionRequestCard(props: ThreadActionReviewProps) {
     }
     return false;
   });
-  const draft = useComposerDraftStore(hasDraft);
-  const running = useTerminalStateStore(hasBusyTerminal);
+  const busyBlockerKey = useTerminalStateStore((state) => {
+    const found = findBusyBlocker(state);
+    return found ? scopedThreadKey(found.ref) : null;
+  });
+  const draftBlockerKey = useComposerDraftStore((state) => {
+    const found = findDraftBlocker(state);
+    return found ? scopedThreadKey(found.ref) : null;
+  });
   if (!mode) return null;
 
-  const self = source.threadId === request.targetThreadId;
+  const busyTarget =
+    busyBlockerKey !== null
+      ? (closingTargets.find((target) => scopedThreadKey(target.ref) === busyBlockerKey) ?? null)
+      : null;
+  const draftTarget =
+    draftBlockerKey !== null
+      ? (closingTargets.find((target) => scopedThreadKey(target.ref) === draftBlockerKey) ?? null)
+      : null;
   const blockedReason =
-    mode === "review" ? localBlockerReason(request.action, self, running, draft) : null;
+    mode === "review" ? localBlockerReason(request.action, busyTarget, draftTarget) : null;
 
   // A stale request must lose any open confirmation, even if the target later returns.
   return (
@@ -247,8 +282,8 @@ export function ThreadActionRequestCard(props: ThreadActionReviewProps) {
       stillCurrent={(action) =>
         threadActionReviewMode(props, useStore.getState()) === mode &&
         (action === "dismiss" ||
-          (!hasDraft(useComposerDraftStore.getState()) &&
-            !hasBusyTerminal(useTerminalStateStore.getState())))
+          (findDraftBlocker(useComposerDraftStore.getState()) === null &&
+            findBusyBlocker(useTerminalStateStore.getState()) === null))
       }
     />
   );

@@ -1572,6 +1572,18 @@ describe("thread_request_action and thread_archived", () => {
     makeThread({
       deletedAt: null,
       pinnedAt: null,
+      messages: [
+        {
+          id: MessageId.make("user-1"),
+          role: "user",
+          text: "Clean up old threads",
+          turnId: null,
+          streaming: false,
+          composer: "typed",
+          createdAt: AT,
+          updatedAt: AT,
+        },
+      ],
       latestTurn: {
         turnId: TURN,
         state: "running",
@@ -1825,6 +1837,19 @@ describe("thread_request_action and thread_archived", () => {
         { latestTurn: null },
         { latestTurn: { ...caller().latestTurn!, state: "completed" as const, completedAt: AT } },
         { scheduledRun: { runId: "run" } as never },
+        {
+          messages: [
+            {
+              id: MessageId.make("scheduled-run:task-1:slot"),
+              role: "user" as const,
+              text: "Scheduled check",
+              turnId: null,
+              streaming: false,
+              createdAt: AT,
+              updatedAt: AT,
+            },
+          ],
+        },
         { outsideOrigin: { connectionId: "outside" } as never },
         { movedFrom: { label: "Elsewhere", fenced: true } as never },
       ]) {

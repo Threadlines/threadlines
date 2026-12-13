@@ -1036,6 +1036,18 @@ describe("MCP endpoints", () => {
       childRequests: EMPTY_CHILD_REQUEST_STATE,
       parentThreadId: null,
       attachedToParent: false,
+      messages: [
+        {
+          id: "user-1",
+          role: "user",
+          text: "Manage threads",
+          turnId: null,
+          streaming: false,
+          composer: "typed",
+          createdAt: at,
+          updatedAt: at,
+        },
+      ],
       session: { status: "running", participantId: null, activeTurnId: turnId },
       latestTurn: { state: "running", turnId, startedAt: at, requestedAt: at },
     };

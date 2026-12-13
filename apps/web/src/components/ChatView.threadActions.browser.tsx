@@ -88,7 +88,10 @@ function snapshotFor(
   });
   const targets =
     mode === "other" || mode === "delete-other" ? addThreadToSnapshot(base, other) : base;
-  const snapshot = mode === "delete-other" ? addThreadToSnapshot(targets, child) : targets;
+  const snapshot =
+    mode === "delete-other" || mode === "archive-family"
+      ? addThreadToSnapshot(targets, child)
+      : targets;
   const source = snapshot.threads[0]!;
   const question = {
     ...source.messages.find((message) => message.id === "archive-question")!,
@@ -128,14 +131,25 @@ function snapshotFor(
               action: mode === "restore" ? "unarchive" : verb,
               targetThreadId: self ? THREAD_ID : other,
               targetTitle: self ? THREAD_TITLE : "Project notes",
-              ...(mode === "delete-archived" ? { targetArchivedAt: isoAt(18) } : {}),
+              ...(mode === "delete-archived" || mode === "restore"
+                ? { targetArchivedAt: isoAt(18), targetAmbiguous: true as const }
+                : {}),
               projectTitle: "Project",
               children:
                 mode === "restore" || mode === "delete-other"
                   ? [{ threadId: child, title: "Report" }]
-                  : mode === "delete-archived" || mode === "archive-family"
+                  : mode === "delete-archived"
                     ? [{ threadId: child, title: "Report", archived: true }]
-                    : [],
+                    : mode === "archive-family"
+                      ? [
+                          { threadId: child, title: "Report" },
+                          {
+                            threadId: ThreadId.make("11111111-2222-4333-8444-777777777777"),
+                            title: "Old notes",
+                            archived: true,
+                          },
+                        ]
+                      : [],
               guard: "fixture",
             },
           },
@@ -145,7 +159,9 @@ function snapshotFor(
         ...thread,
         title: thread.id === child ? "Report" : "Project notes",
         branch: thread.id === other ? "feat/project-notes" : thread.branch,
-        ...(thread.id === child ? { parentThreadId: other, attachedToParent: true } : {}),
+        ...(thread.id === child
+          ? { parentThreadId: self ? THREAD_ID : other, attachedToParent: true }
+          : {}),
         latestTurn: {
           state: "completed" as const,
           turnId: TurnId.make("last-target-turn"),
@@ -255,7 +271,7 @@ describe("ChatView thread action requests", () => {
     expect(mounted.router.state.location.pathname).toBe(initial);
   });
 
-  it("honors Confirm archive, lists separated archived children, and leaves after self-archive", async () => {
+  it("honors Confirm archive, names child blockers on self-archive, and leaves after confirming", async () => {
     confirmArchive(true);
     await using mounted = await mountChatView({
       viewport: DEFAULT_VIEWPORT,
@@ -263,12 +279,25 @@ describe("ChatView thread action requests", () => {
       configureFixture: sameRelease,
     });
     const initial = mounted.router.state.location.pathname;
+    const childRef = scopeThreadRef(LOCAL_ENVIRONMENT_ID, child);
+    const drafts = useComposerDraftStore.getState();
+
+    await expect.element(card()).toMatchTextContent("Also archive 1 child thread");
     await expect.element(card()).toMatchTextContent("Keep archived and separate 1 child thread");
-    await expect.element(card()).not.toMatchTextContent("Also archive");
+
+    // An unsent draft on an attached child names that child rather than blaming the current thread.
+    drafts.setPrompt(childRef, "Unsent child draft");
+    await expect
+      .element(card())
+      .toMatchTextContent("Send or clear the unsent draft in “Report” before archiving.");
+    await expect.element(action("Archive this thread")).toBeDisabled();
+    drafts.setPrompt(childRef, "");
+    await expect.element(action("Archive this thread")).toBeEnabled();
+
     await action("Archive this thread").click();
     const dialog = page.getByRole("alertdialog");
     await dialog.getByText("Keep archived and separate 1 child thread").click();
-    await expect.element(dialog).toMatchTextContent("Report (archived)");
+    await expect.element(dialog).toMatchTextContent("Old notes (archived)");
     await action("Confirm archive").click();
     await vi.waitFor(() => expect(dispatches()).toHaveLength(1));
     expect(dispatches()[0]).toMatchObject({
@@ -281,7 +310,7 @@ describe("ChatView thread action requests", () => {
     await vi.waitFor(() => expect(mounted.router.state.location.pathname).not.toBe(initial));
   });
 
-  it("restores an archived thread and its children on phone width even with a busy terminal here", async () => {
+  it("distinguishes ambiguous archived threads on phone width even with a busy terminal here", async () => {
     confirmArchive(true);
     const terminals = useTerminalStateStore.getState();
     terminals.ensureTerminal(THREAD_REF, "dev");
@@ -294,6 +323,8 @@ describe("ChatView thread action requests", () => {
     });
     await expect.element(card()).toBeVisible();
     await expect.element(card()).toMatchTextContent("Project notes (archived)");
+    await expect.element(card()).toMatchTextContent(/Archived /);
+    await expect.element(card()).toMatchTextContent(`#${other.slice(0, 8)}`);
     await page.getByText("Also restore 1 child thread").click();
     await expect.element(card()).toMatchTextContent("Report");
     const area = card().element();
@@ -310,6 +341,22 @@ describe("ChatView thread action requests", () => {
       threadId: other,
     });
     expect(mounted.router.state.location.pathname).toContain(THREAD_ID);
+  });
+
+  it("shows archived timestamp and short id when deleting an ambiguous archived thread", async () => {
+    confirmArchive(false);
+    await using _mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot: snapshotFor("delete-archived"),
+      configureFixture: sameRelease,
+    });
+    await expect.element(card()).toMatchTextContent("Project notes (archived)");
+    await expect.element(card()).toMatchTextContent(/Archived /);
+    await expect.element(card()).toMatchTextContent(`#${other.slice(0, 8)}`);
+    await action("Delete thread").click();
+    const dialog = page.getByRole("alertdialog");
+    await expect.element(dialog).toMatchTextContent(/Archived /);
+    await expect.element(dialog).toMatchTextContent(`#${other.slice(0, 8)}`);
   });
 
   it("keeps the card visible with an explanation when the target has a draft or busy terminal", async () => {

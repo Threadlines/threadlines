@@ -258,7 +258,28 @@ describe("agent thread action requests", () => {
     assistantMessageId: finished ? MessageId.make("final-answer") : null,
   });
 
-  const active = () => thread(PARENT, { session: session(PARENT), latestTurn: latest(false) });
+  const userMessage = (
+    id = "user-1",
+    overrides: Partial<OrchestrationThread["messages"][number]> = {},
+  ): OrchestrationThread["messages"][number] => ({
+    id: MessageId.make(id),
+    role: "user",
+    text: "Help",
+    turnId: null,
+    streaming: false,
+    composer: "typed",
+    createdAt: now,
+    updatedAt: now,
+    ...overrides,
+  });
+
+  const active = (overrides: Partial<OrchestrationThread> = {}) =>
+    thread(PARENT, {
+      session: session(PARENT),
+      latestTurn: latest(false),
+      messages: [userMessage()],
+      ...overrides,
+    });
   const settled = (id: ThreadId, overrides: Partial<OrchestrationThread> = {}) =>
     thread(id, { latestTurn: latest(true), ...overrides });
 
@@ -754,6 +775,85 @@ describe("agent thread action requests", () => {
     expect(threadIn(restored.model, CHILD).archivedAt).toBeNull();
     expect(threadIn(restored.model, taken).archivedAt).toBeNull();
     expect(threadIn(restored.model, sibling).archivedAt).toEqual(now);
+  });
+
+  it("refuses scheduled turns running in an existing ordinary thread", async () => {
+    const scheduledTurn = active({
+      messages: [
+        userMessage("user-1"),
+        {
+          id: MessageId.make("scheduled-run:task-1:slot"),
+          role: "user",
+          text: "Nightly check",
+          turnId: null,
+          streaming: false,
+          createdAt: at(1),
+          updatedAt: at(1),
+        },
+      ],
+    });
+    expect(await refused(readModel([scheduledTurn, settled(CHILD)]), ask(CHILD, "archive"))).toBe(
+      true,
+    );
+    expect(await refused(readModel([scheduledTurn, settled(CHILD)]), ask(CHILD, "delete"))).toBe(
+      true,
+    );
+  });
+
+  it("refuses archiving or deleting a completed child whose report is still queued in its parent", async () => {
+    const delivered = await run(await familyWithRunningChild(), settleAnswered());
+    const callerId = ThreadId.make("independent-caller");
+    const independent = {
+      ...active(),
+      id: callerId,
+      session: session(callerId),
+    };
+    const model = readModel([
+      ...delivered.model.threads.map((entry) =>
+        entry.id === CHILD ? { ...entry, session: null } : entry,
+      ),
+      independent,
+    ]);
+    for (const action of ["archive", "delete"] as const) {
+      expect(
+        await refused(model, {
+          ...ask(CHILD, action),
+          threadId: callerId,
+          commandId: CommandId.make(`ask-${action}-queued-report`),
+        }),
+      ).toBe(true);
+    }
+  });
+
+  it("marks duplicate archived titles as ambiguous and includes archivedAt for both restore and delete", async () => {
+    const first = ThreadId.make("archive-a");
+    const second = ThreadId.make("archive-b");
+    const unique = ThreadId.make("archive-unique");
+    const archivedA = settled(first, { title: "Release prep", archivedAt: at(1) });
+    const archivedB = settled(second, { title: "release prep", archivedAt: at(1) });
+    const archivedUnique = settled(unique, { title: "Unique notes", archivedAt: at(1) });
+
+    for (const action of ["unarchive", "delete"] as const) {
+      const duplicate = await run(readModel([active(), archivedA, archivedB]), ask(first, action));
+      expect(threadIn(duplicate.model, PARENT).activities[0]?.payload).toMatchObject({
+        action,
+        targetThreadId: first,
+        targetArchivedAt: at(1),
+        targetAmbiguous: true,
+      });
+
+      const solo = await run(readModel([active(), archivedUnique]), ask(unique, action));
+      const payload = threadIn(solo.model, PARENT).activities[0]?.payload as Record<
+        string,
+        unknown
+      >;
+      expect(payload).toMatchObject({
+        action,
+        targetThreadId: unique,
+        targetArchivedAt: at(1),
+      });
+      expect(payload.targetAmbiguous).toBeUndefined();
+    }
   });
 });
 

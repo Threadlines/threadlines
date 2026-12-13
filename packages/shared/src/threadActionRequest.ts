@@ -16,6 +16,7 @@ const ThreadActionPreview = Schema.Struct({
   targetThreadId: ThreadId,
   targetTitle: Schema.NonEmptyString,
   targetArchivedAt: Schema.optional(Schema.NonEmptyString),
+  targetAmbiguous: Schema.optional(Schema.Literal(true)),
   projectTitle: Schema.NonEmptyString,
   children: Schema.Array(
     Schema.Struct({

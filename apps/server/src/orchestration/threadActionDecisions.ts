@@ -11,7 +11,9 @@ import {
 } from "@threadlines/contracts";
 import { isAttachedChild } from "@threadlines/shared/childThreads";
 import { goalWaitOf } from "@threadlines/shared/goalWaitPause";
+import { isQuestionAnswerMessageId } from "@threadlines/shared/queuedFollowUps";
 import { resolveMainParticipantId } from "@threadlines/shared/threadParticipants";
+import { isTurnAside } from "@threadlines/shared/transcriptRevert";
 import {
   THREAD_ACTION_ANSWERED,
   THREAD_ACTION_REQUESTED,
@@ -29,7 +31,9 @@ import {
   childrenArchivedWith,
   threadIsStillGoing,
 } from "./childThreadDecisions.ts";
+import { isContinueTrigger } from "./continueTurns.ts";
 import { isLinkFenced } from "./linkFence.ts";
+import { continuesPersonTurn, turnMessageOrigin } from "./turnOrigin.ts";
 
 type Request = Extract<OrchestrationCommand, { type: "thread.action.request" }>;
 type Answer = Extract<OrchestrationCommand, { type: "thread.action.respond" }>;
@@ -78,7 +82,43 @@ export function actionTargetUnavailable(
 const unavailableThread = (thread: OrchestrationThread) =>
   thread.deletedAt !== null || actionTargetUnavailable(thread);
 
-/** An attached child, scheduled task or outside caller cannot drive the user's inbox. */
+/** Only a turn a person started (or its automatic continuation) may look up or propose actions. */
+function startedByPerson(thread: OrchestrationThread): boolean {
+  const participantId = resolveMainParticipantId(thread);
+  const queuedMessageIds = new Set((thread.queuedFollowUps ?? []).map((entry) => entry.messageId));
+  const message = thread.messages.findLast(
+    (entry) =>
+      entry.role === "user" &&
+      entry.notSent !== true &&
+      entry.requestOutcome !== "cancelled" &&
+      !isTurnAside(entry) &&
+      !queuedMessageIds.has(entry.id) &&
+      (entry.participantId ?? null) === participantId &&
+      !(
+        entry.fromThread?.kind === "report" &&
+        entry.turnId !== null &&
+        entry.turnId === thread.latestTurn?.turnId
+      ),
+  );
+  if (!message) return false;
+  const origin = turnMessageOrigin({ message });
+  if (origin === "person") return true;
+  if (origin === "automatic" && isQuestionAnswerMessageId(message.id)) return true;
+  if (
+    (origin === "automatic" && isContinueTrigger(message.trigger)) ||
+    (origin === "room_agent" && message.requestKind === "reply")
+  ) {
+    return continuesPersonTurn({
+      messages: thread.messages,
+      queuedMessageIds,
+      currentMessageId: message.id,
+      participantId,
+    });
+  }
+  return false;
+}
+
+/** An attached child, scheduled task or automated turn cannot drive the user's inbox. */
 function restrictedCaller(thread: OrchestrationThread): boolean {
   return (
     unavailableThread(thread) ||
@@ -87,7 +127,8 @@ function restrictedCaller(thread: OrchestrationThread): boolean {
     thread.scheduledRun != null ||
     thread.agentRequests.hold ||
     thread.childRequests.passCeiling !== undefined ||
-    thread.latestTurn?.providerInitiated === true
+    thread.latestTurn?.providerInitiated === true ||
+    !startedByPerson(thread)
   );
 }
 
@@ -196,9 +237,17 @@ function preview(
         return { refusal: busy };
       }
     }
-    if (isAttachedChild(target)) {
+    if (target.parentThreadId !== null) {
       const parent = model.threads.find((item) => item.id === target.parentThreadId);
-      if (!parent || parent.childRequests.open.some((item) => item.childThreadId === target.id)) {
+      if (
+        (isAttachedChild(target) &&
+          (!parent ||
+            parent.childRequests.open.some((item) => item.childThreadId === target.id))) ||
+        (parent?.queuedFollowUps ?? []).some(
+          (queued) =>
+            queued.fromThread?.kind === "report" && queued.fromThread.threadId === target.id,
+        )
+      ) {
         return { refusal: "The parent is still waiting on this thread." };
       }
     }
@@ -233,13 +282,23 @@ function preview(
       members,
     ]),
   );
+  const normalizedTargetTitle = target.title.trim().toLowerCase();
+  const targetAmbiguous = model.threads.some(
+    (entry) =>
+      entry.id !== target.id &&
+      entry.projectId === project.id &&
+      entry.deletedAt === null &&
+      entry.title.trim().toLowerCase() === normalizedTargetTitle &&
+      (target.archivedAt !== null ||
+        entry.archivedAt !== null ||
+        (entry.branch ?? null) === (target.branch ?? null)),
+  );
   return {
     action,
     targetThreadId: target.id,
     targetTitle: target.title,
-    ...(action === "delete" && target.archivedAt !== null
-      ? { targetArchivedAt: target.archivedAt }
-      : {}),
+    ...(target.archivedAt !== null ? { targetArchivedAt: target.archivedAt } : {}),
+    ...(targetAmbiguous ? { targetAmbiguous: true as const } : {}),
     projectTitle: project.title,
     children: affected.map((child) => ({
       threadId: child.id,

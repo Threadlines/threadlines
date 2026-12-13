@@ -15,7 +15,7 @@ import { describe, expect, it } from "vite-plus/test";
 import { useStore } from "../../store";
 import type { SidebarThreadSummary, Thread } from "../../types";
 import {
-  closingThreadRefsForAction,
+  closingThreadsForAction,
   threadActionReviewMode,
   type ThreadActionReviewProps,
 } from "./ThreadActionRequestCard";
@@ -213,24 +213,38 @@ function makeState(
 describe("ThreadActionRequestCard logic", () => {
   const source = scopeThreadRef(ENV, SOURCE_ID);
 
-  it("scopes closing threads to only those whose terminals or drafts would be lost", () => {
+  it("scopes closing threads with titles and current-thread identity", () => {
     const children = [
       { threadId: CHILD_ID, title: "Active child" },
       { threadId: ARCHIVED_CHILD_ID, title: "Archived child", archived: true },
     ];
     expect(
-      closingThreadRefsForAction(source, {
+      closingThreadsForAction(source, {
         action: "unarchive",
         targetThreadId: OTHER_ID,
+        targetTitle: "Target thread",
         children,
       }),
     ).toEqual([]);
     expect(
-      closingThreadRefsForAction(source, { action: "delete", targetThreadId: OTHER_ID, children }),
-    ).toEqual([scopeThreadRef(ENV, OTHER_ID)]);
+      closingThreadsForAction(source, {
+        action: "delete",
+        targetThreadId: OTHER_ID,
+        targetTitle: "Target thread",
+        children,
+      }),
+    ).toEqual([{ ref: scopeThreadRef(ENV, OTHER_ID), title: "Target thread", isCurrent: false }]);
     expect(
-      closingThreadRefsForAction(source, { action: "archive", targetThreadId: OTHER_ID, children }),
-    ).toEqual([scopeThreadRef(ENV, OTHER_ID), scopeThreadRef(ENV, CHILD_ID)]);
+      closingThreadsForAction(source, {
+        action: "archive",
+        targetThreadId: SOURCE_ID,
+        targetTitle: "Source",
+        children,
+      }),
+    ).toEqual([
+      { ref: scopeThreadRef(ENV, SOURCE_ID), title: "Source", isCurrent: true },
+      { ref: scopeThreadRef(ENV, CHILD_ID), title: "Active child", isCurrent: false },
+    ]);
   });
 
   it.each(["interrupted", "error", null] as const)(
