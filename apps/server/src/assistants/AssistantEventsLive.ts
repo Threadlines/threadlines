@@ -470,9 +470,34 @@ const make = Effect.gen(function* () {
       };
     });
 
+  const latest: AssistantEventsShape["latest"] = (input) =>
+    Effect.gen(function* () {
+      const { lastSeq } = yield* repo.getState;
+      const upperBound =
+        input.before === undefined ? lastSeq : Math.min(lastSeq, Math.ceil(input.before) - 1);
+      const limit = Math.max(1, Math.floor(input.limit));
+      const rows =
+        upperBound < 1
+          ? []
+          : yield* repo.latest({
+              upTo: upperBound,
+              limit: limit + 1,
+              ...(input.names !== undefined ? { names: input.names } : {}),
+              ...(input.projectIds !== undefined ? { projectIds: input.projectIds } : {}),
+            });
+      const truncated = rows.length > limit;
+      const events = truncated ? rows.slice(rows.length - limit) : rows;
+      return {
+        events,
+        upTo: lastSeq,
+        truncated,
+      };
+    });
+
   return AssistantEvents.of({
     position,
     since,
+    latest,
     current,
     resumeAfter,
     keep,

@@ -16,13 +16,16 @@ import ProseLayout from "../../layouts/ProseLayout.astro";
   <h2>What you need</h2>
   <ul>
     <li>Threadlines on a computer that's on.</li>
-    <li>An assistant that can add a custom connector or plugin. Some need a paid plan.</li>
+    <li>Claude, or another assistant that supports connectors or plugins. Some need a paid plan.</li>
   </ul>
 
   <h2>Connect it</h2>
   <ol>
     <li>
-      In your assistant, add a custom connector with this address: <code>https://connect.threadlines.dev/mcp</code>
+      In Claude, add Threadlines from the <a
+        href="https://claude.ai/directory/connectors/threadlines"
+        rel="noopener noreferrer">Claude connector directory</a
+      >. In another assistant, add a custom connector with this address: <code>https://connect.threadlines.dev/mcp</code>.
     </li>
     <li>Its sign-in page asks for a code. In Threadlines, open Settings, Connections, Assistants and choose
       Connect an assistant.</li>

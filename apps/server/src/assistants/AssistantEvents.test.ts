@@ -34,6 +34,8 @@ import {
   type AssistantEventName,
   assistantEventActionsForEvent,
   AssistantEvents,
+  decodeEventCursor,
+  encodeEventCursor,
 } from "./AssistantEvents.ts";
 import {
   AssistantAlertRepository,
@@ -819,5 +821,156 @@ it.layer(NodeServices.layer)("AssistantEvents", (it) => {
         assert.strictEqual(events[0]?.name, "thread.finished");
       }),
     ),
+  );
+
+  it.effect(
+    "reads the newest matching events oldest-first with upTo at lastSeq and filters cleanly",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const harness = yield* makeHarness;
+          const otherProject = ProjectId.make("project-other");
+          yield* TestClock.adjust("1 hour");
+          const { record } = yield* harness.boot;
+          yield* settle();
+
+          // seq 1: finished in PROJECT
+          harness.state.thread = makeThread({
+            projectId: PROJECT,
+            latestTurn: { turnId: "turn-1", state: "completed" } as never,
+          });
+          yield* appended(harness, "thread.turn-completed", turnCompleted("turn-1"));
+          yield* settle(FINISHED_HOLD_MS + 500);
+
+          // seq 2: failed in otherProject
+          harness.state.thread = makeThread({
+            id: OTHER_THREAD,
+            projectId: otherProject,
+            latestTurn: { turnId: "turn-2", state: "error" } as never,
+          });
+          yield* appended(
+            harness,
+            "thread.turn-completed",
+            { ...turnCompleted("turn-2", "error"), threadId: OTHER_THREAD },
+            OTHER_THREAD,
+          );
+          yield* settle(FINISHED_HOLD_MS + 500);
+
+          // seq 3: finished in PROJECT
+          harness.state.thread = makeThread({
+            projectId: PROJECT,
+            latestTurn: { turnId: "turn-3", state: "completed" } as never,
+          });
+          yield* appended(harness, "thread.turn-completed", turnCompleted("turn-3"));
+          yield* settle(FINISHED_HOLD_MS + 500);
+
+          // seq 4: needs_you in PROJECT (so lastSeq is 4 even when querying finished/failed)
+          const asked = approvalRequested("r-latest");
+          harness.state.thread = makeThread({
+            projectId: PROJECT,
+            activities: [asked.activity] as never,
+          });
+          yield* appended(harness, "thread.activity-appended", asked);
+          yield* settle();
+
+          assert.strictEqual((yield* record.position).lastSeq, 4);
+
+          // Newest 2 across all events: [3, 4], oldest first, truncated.
+          const newestTwo = yield* record.latest({ limit: 2 });
+          assert.deepStrictEqual(
+            newestTwo.events.map((event) => event.seq),
+            [3, 4],
+          );
+          assert.strictEqual(newestTwo.upTo, 4);
+          assert.strictEqual(newestTwo.truncated, true);
+
+          // Exact fit is not truncated.
+          const allFour = yield* record.latest({ limit: 4 });
+          assert.deepStrictEqual(
+            allFour.events.map((event) => event.seq),
+            [1, 2, 3, 4],
+          );
+          assert.strictEqual(allFour.truncated, false);
+
+          // Filtered by name and project: only [1, 3] match, limit 1 returns [3] with truncated true and upTo 4.
+          const projectFinishedOne = yield* record.latest({
+            limit: 1,
+            names: ["thread.finished", "thread.failed"],
+            projectIds: [PROJECT],
+          });
+          assert.deepStrictEqual(
+            projectFinishedOne.events.map((event) => event.seq),
+            [3],
+          );
+          assert.strictEqual(projectFinishedOne.upTo, 4);
+          assert.strictEqual(projectFinishedOne.truncated, true);
+
+          // Limit 2 fits both matching events in PROJECT without truncation.
+          const projectFinishedTwo = yield* record.latest({
+            limit: 2,
+            names: ["thread.finished", "thread.failed"],
+            projectIds: [PROJECT],
+          });
+          assert.deepStrictEqual(
+            projectFinishedTwo.events.map((event) => event.seq),
+            [1, 3],
+          );
+          assert.strictEqual(projectFinishedTwo.upTo, 4);
+          assert.strictEqual(projectFinishedTwo.truncated, false);
+
+          // `before` reads older matching events strictly before a seq while keeping upTo at lastSeq.
+          const beforeThree = yield* record.latest({ limit: 10, before: 3 });
+          assert.deepStrictEqual(
+            beforeThree.events.map((event) => event.seq),
+            [1, 2],
+          );
+          assert.strictEqual(beforeThree.upTo, 4);
+          assert.strictEqual(beforeThree.truncated, false);
+          const beforeOne = yield* record.latest({ limit: 10, before: 1 });
+          assert.deepStrictEqual(beforeOne, { events: [], upTo: 4, truncated: false });
+
+          // Empty filters return no events without SQL errors and still carry upTo.
+          const noProjects = yield* record.latest({ limit: 10, projectIds: [] });
+          assert.deepStrictEqual(noProjects, { events: [], upTo: 4, truncated: false });
+          const noNames = yield* record.latest({ limit: 10, names: [] });
+          assert.deepStrictEqual(noNames, { events: [], upTo: 4, truncated: false });
+
+          // Cursor decoding accepts canonical non-negative integers and rejects empty or malformed sequences.
+          assert.deepStrictEqual(decodeEventCursor(encodeEventCursor("record-1", 0)), {
+            recordId: "record-1",
+            seq: 0,
+          });
+          assert.deepStrictEqual(decodeEventCursor(encodeEventCursor("record-1", 42)), {
+            recordId: "record-1",
+            seq: 42,
+          });
+          assert.strictEqual(decodeEventCursor("YWUxOnJlY29yZC0xOg"), null);
+          assert.strictEqual(decodeEventCursor(btoa("ae1:record-1: ")), null);
+          assert.strictEqual(decodeEventCursor(btoa("ae1:record-1:01")), null);
+          assert.strictEqual(decodeEventCursor(btoa("ae1:record-1:-1")), null);
+          assert.strictEqual(decodeEventCursor(btoa("ae1:record-1:1e2")), null);
+
+          // Subsequent event after upTo is returned by since without repeating seq 1..4.
+          harness.state.thread = makeThread({
+            projectId: PROJECT,
+            latestTurn: { turnId: "turn-5", state: "completed" } as never,
+          });
+          yield* appended(harness, "thread.turn-completed", turnCompleted("turn-5"));
+          yield* settle(FINISHED_HOLD_MS + 500);
+
+          const next = yield* record.since({
+            after: projectFinishedTwo.upTo,
+            limit: 10,
+            names: ["thread.finished", "thread.failed"],
+            projectIds: [PROJECT],
+          });
+          assert.deepStrictEqual(
+            next.events.map((event) => event.seq),
+            [5],
+          );
+          assert.strictEqual(next.more, false);
+          assert.strictEqual(next.upTo, 5);
+        }),
+      ),
   );
 });

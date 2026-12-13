@@ -100,7 +100,7 @@ export function redirectWithParams(
 export type SignInStatus =
   | { readonly state: "waiting-for-code"; readonly triesLeft: number }
   | { readonly state: "waiting-for-approval" }
-  | { readonly state: "done"; readonly redirectUrl: string }
+  | { readonly state: "done"; readonly redirectUrl: string; readonly denied?: true }
   | { readonly state: "over" | "expired" | "failed" | "unknown" };
 
 export type CodeTypingOutcome =
@@ -338,18 +338,25 @@ export class SignInCore {
   ): "applied" | "expired" | "gone" {
     const row = this.row(input.signInId);
     if (!row || row.host_id !== input.hostId) return "gone";
-    const params: Array<[string, string]> =
-      input.decision === "allow" && input.authorizationCode
-        ? [["code", input.authorizationCode]]
-        : [["error", "access_denied"]];
-    params.push(["state", row.oauth_state], ["iss", row.issuer]);
-    const redirectUrl = redirectWithParams(row.redirect_uri, params);
-    // The same decision again (its first reply was lost): already applied.
-    if (row.status === "done") return row.redirect_url === redirectUrl ? "applied" : "gone";
+    const allowed = input.decision === "allow" && Boolean(input.authorizationCode);
+    const nextStatus = allowed ? "done" : "denied";
+    const redirectUrl = allowed
+      ? redirectWithParams(row.redirect_uri, [
+          ["code", input.authorizationCode!],
+          ["state", row.oauth_state],
+          ["iss", row.issuer],
+        ])
+      : deniedRedirectUrl(row);
+    // The same decision again (its first reply was lost): already applied,
+    // including legacy `done` rows recorded for denials before `denied` existed.
+    if (row.status === "done" || row.status === "denied") {
+      return row.redirect_url === redirectUrl ? "applied" : "gone";
+    }
     if (row.status !== "waiting-for-approval") return row.status === "expired" ? "expired" : "gone";
     if (row.expires_at <= now) return "expired";
     this.sql.exec(
-      "UPDATE sign_ins SET status = 'done', redirect_url = ? WHERE sign_in_id = ?",
+      "UPDATE sign_ins SET status = ?, redirect_url = ? WHERE sign_in_id = ?",
+      nextStatus,
       redirectUrl,
       input.signInId,
     );
@@ -400,6 +407,16 @@ function isReviewCode(typed: string, review: AssistantReviewSignIn): boolean {
   return normalized !== null && timingSafeEqualString(normalized, review.code);
 }
 
+function deniedRedirectUrl(
+  row: Pick<SignInRow, "redirect_uri" | "oauth_state" | "issuer">,
+): string {
+  return redirectWithParams(row.redirect_uri, [
+    ["error", "access_denied"],
+    ["state", row.oauth_state],
+    ["iss", row.issuer],
+  ]);
+}
+
 function statusOf(row: SignInRow, now: number): SignInStatus {
   const waiting = row.status === "waiting-for-code" || row.status === "waiting-for-approval";
   if (waiting && row.expires_at <= now) return { state: "expired" };
@@ -410,7 +427,15 @@ function statusOf(row: SignInRow, now: number): SignInStatus {
       return { state: "waiting-for-approval" };
     case "done":
       return row.redirect_url
-        ? { state: "done", redirectUrl: row.redirect_url }
+        ? {
+            state: "done",
+            redirectUrl: row.redirect_url,
+            ...(row.redirect_url === deniedRedirectUrl(row) ? { denied: true as const } : {}),
+          }
+        : { state: "failed" };
+    case "denied":
+      return row.redirect_url
+        ? { state: "done", redirectUrl: row.redirect_url, denied: true }
         : { state: "failed" };
     case "over":
     case "expired":

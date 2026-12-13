@@ -63,11 +63,16 @@ h1{margin:0;font-size:22px;line-height:28px;font-weight:600;letter-spacing:-.015
 p{margin:0;text-wrap:pretty}
 .tl-muted{color:var(--muted)}
 [data-tone=error]{color:var(--error)}
+a{color:var(--fg);text-decoration:underline;text-decoration-color:var(--faint);text-underline-offset:3px}
+a:hover{color:var(--accent);text-decoration-color:currentColor}
+a:focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:3px}
+.tl-foot{font-size:13.5px;line-height:1.5}
 label{display:block;font-size:13px;font-weight:600}
 .tl-row{display:flex;gap:8px;height:44px}
 input{flex:1;min-width:0;height:44px;padding:0 12px;border:1px solid var(--hairline);border-radius:8px;background:var(--fill);color:var(--fg);font:16px/1 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;letter-spacing:.08em;text-transform:uppercase}
+input::placeholder{color:var(--muted);opacity:1}
 input:focus{outline:2px solid var(--accent);outline-offset:1px}
-button{height:44px;padding:0 18px;border:0;border-radius:8px;background:var(--btn-bg);color:var(--btn-fg);font:600 15px/1 inherit;font-family:inherit;cursor:pointer}
+button{height:44px;padding:0 18px;border:0;border-radius:8px;background:var(--btn-bg);color:var(--btn-fg);font-family:inherit;font-size:15px;font-weight:600;line-height:1;cursor:pointer}
 button:hover{background:var(--btn-bg-hover)}
 button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 button:disabled,input:disabled{opacity:.55;cursor:default}

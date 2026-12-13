@@ -138,6 +138,22 @@ const makeHarness = Effect.gen(function* () {
           upTo: more ? page.at(-1)!.seq : Math.max(lastSeq, input.after),
         };
       }),
+    latest: (input) =>
+      Effect.sync(() => {
+        const lastSeq = events.at(-1)?.seq ?? 0;
+        const matching = events.filter(
+          (event) =>
+            (input.before === undefined || event.seq < input.before) &&
+            (input.names === undefined || input.names.includes(event.name)) &&
+            (input.projectIds === undefined || input.projectIds.includes(event.projectId)),
+        );
+        const truncated = matching.length > input.limit;
+        return {
+          events: truncated ? matching.slice(matching.length - input.limit) : matching,
+          upTo: lastSeq,
+          truncated,
+        };
+      }),
     current: (seq) =>
       Effect.sync(() => {
         const event = events.find((entry) => entry.seq === seq);

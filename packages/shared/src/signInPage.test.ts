@@ -11,4 +11,12 @@ describe("signInPage", () => {
       expect(text).not.toMatch(/url\(|@import|@font-face|image-set\(|style="|<script|<img/u);
     }
   });
+
+  // `font: 600 15px/1 inherit` is invalid CSS shorthand and gets dropped by browsers.
+  it("sets button typography with valid declarations", () => {
+    const style = signInPageStyle();
+    expect(style).not.toMatch(/font:[^;}]*\binherit\b/u);
+    expect(style).toContain("button{");
+    expect(style).toContain("font-size:15px;font-weight:600;line-height:1");
+  });
 });

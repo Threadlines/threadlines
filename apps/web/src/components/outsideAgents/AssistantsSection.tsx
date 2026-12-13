@@ -96,7 +96,7 @@ export function AssistantsSection({ revealOnArrival }: { readonly revealOnArriva
     >
       <SettingsSection
         place="connections.assistants"
-        description="Always-on assistants like Grok Bot, dots, Muse and Claude Duet can use Threadlines from their own cloud."
+        description="Assistants like Claude, Grok Bot, dots and Muse can use Threadlines from their own cloud."
       >
         {snapshot === null || assistants === null ? (
           <div className={ROW_CLASS} role="status" aria-label="Loading assistants">
@@ -133,7 +133,8 @@ export function AssistantsSection({ revealOnArrival }: { readonly revealOnArriva
                       {assistants.address}
                     </span>
                     <span className="block">
-                      Paste this into your assistant as a custom connector.
+                      Use the Threadlines connector in Claude, or paste this address into another
+                      assistant as a custom connector.
                     </span>
                   </>
                 ) : assistants.status === "unreachable" ? (
@@ -304,7 +305,7 @@ function AssistantCodeRow({
               {shown}
             </span>
             <span
-              className="font-mono text-[11px] text-muted-foreground"
+              className="font-mono text-[11px] text-muted-foreground tabular-nums"
               data-testid="assistant-code-countdown"
             >
               Expires in {countdown}
