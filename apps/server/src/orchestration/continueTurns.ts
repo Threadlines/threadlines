@@ -65,6 +65,92 @@ export function userAskedForTurn(message: OrchestrationMessage): boolean {
   return message.composer !== undefined || message.trigger !== undefined;
 }
 
+function isRoomReply(message: OrchestrationMessage): boolean {
+  return (
+    message.fromAgent !== undefined &&
+    message.requestKind === "reply" &&
+    message.notSent !== true &&
+    message.requestOutcome !== "cancelled"
+  );
+}
+
+function roomReplyOriginIndex(
+  thread: OrchestrationThread,
+  reply: OrchestrationMessage,
+  fallbackIndex: number,
+): number {
+  if (reply.requestId !== undefined) {
+    const requestIndex = thread.messages.findIndex(
+      (entry) =>
+        entry.requestId === reply.requestId &&
+        entry.requestKind !== undefined &&
+        entry.requestKind !== "reply",
+    );
+    if (requestIndex >= 0) {
+      return Math.min(requestIndex, fallbackIndex);
+    }
+  }
+  return fallbackIndex;
+}
+
+/**
+ * A settled room reply (a hand-off, ask, or review returning control to the
+ * agent that made it) has no open request waiting on it. It continues after a
+ * restart when the receiving agent is not answering another agent's hand-off
+ * and the originating request traces back to a turn the user asked for.
+ */
+function roomReplyContinuesUserTurn(
+  thread: OrchestrationThread,
+  reply: OrchestrationMessage,
+  participantId: ThreadParticipantId | null,
+): boolean {
+  if (!isRoomReply(reply)) {
+    return false;
+  }
+  const answeringHandOff = thread.agentRequests.open.some(
+    (request) =>
+      request.kind === "hand_off" &&
+      request.status === "running" &&
+      (request.to.participantId ?? null) === participantId,
+  );
+  if (answeringHandOff) {
+    return false;
+  }
+  const queuedMessageIds = new Set((thread.queuedFollowUps ?? []).map((entry) => entry.messageId));
+  const replyIndex = thread.messages.findIndex((entry) => entry.id === reply.id);
+  let index =
+    roomReplyOriginIndex(thread, reply, replyIndex >= 0 ? replyIndex : thread.messages.length) - 1;
+  while (index >= 0) {
+    const entry = thread.messages[index]!;
+    if (
+      entry.role !== "user" ||
+      entry.notSent === true ||
+      entry.requestOutcome === "cancelled" ||
+      isTurnAside(entry) ||
+      queuedMessageIds.has(entry.id) ||
+      (entry.participantId ?? null) !== participantId
+    ) {
+      index -= 1;
+      continue;
+    }
+    if (isAutomaticContinue(entry)) {
+      index -= 1;
+      continue;
+    }
+    if (isRoomReply(entry)) {
+      index = roomReplyOriginIndex(thread, entry, index) - 1;
+      continue;
+    }
+    return (
+      entry.fromOutside === undefined &&
+      entry.fromThread === undefined &&
+      entry.fromAgent === undefined &&
+      (userAskedForTurn(entry) || entry.sentFrom !== undefined)
+    );
+  }
+  return false;
+}
+
 /**
  * A "continue where you left off" Threadlines sent by itself (a usage limit
  * reset, account switch or restart). The user's own message overtakes one still on its way
@@ -89,9 +175,10 @@ export type RestartContinueVerdict =
 /**
  * What to do with a turn the previous server process was running when it
  * stopped. Continue it when the setting is on, the turn had reached its agent,
- * the user asked for it, nothing in it waits on the user, and restarts have
- * not cut off its continues `RESTART_CONTINUE_CHAIN_LIMIT` times within the
- * window. Otherwise the thread gets the note that the restart stopped it.
+ * the user asked for it (or a settled room reply continued a turn they asked
+ * for), nothing in it waits on the user, and restarts have not cut off its
+ * continues `RESTART_CONTINUE_CHAIN_LIMIT` times within the window. Otherwise
+ * the thread gets the note that the restart stopped it.
  * `movedOn`: a turn started (or failed to) since the restart left the session
  * interrupted, which startup's reaper may since have marked stopped; the user
  * already sent something, so neither applies.
@@ -143,7 +230,10 @@ export function restartContinueVerdict(
       : input.turnMessageId === null
         ? undefined
         : thread.messages.find((message) => message.id === input.turnMessageId);
-  if (startedBy === undefined || !userAskedForTurn(startedBy)) {
+  if (
+    startedBy === undefined ||
+    (!userAskedForTurn(startedBy) && !roomReplyContinuesUserTurn(thread, startedBy, participantId))
+  ) {
     return stopped;
   }
   if (restartContinuesInARow(thread, participantId, input.now) >= RESTART_CONTINUE_CHAIN_LIMIT) {
