@@ -92,6 +92,8 @@ inline Text hashText(Text const& text) {
     return digest(CryptographicBuffer::ConvertStringToBinary(text,
         winrt::Windows::Security::Cryptography::BinaryStringEncoding::Utf8));
 }
+inline const Failure uncertain{L"OUTCOME_UNKNOWN",
+    L"The action may have changed the window. Inspect it before trying again."};
 inline Object error(hstring const& id, Failure const& failure) {
     Object response, details;
     put(response, L"id", id);
@@ -99,6 +101,7 @@ inline Object error(hstring const& id, Failure const& failure) {
     put(details, L"code", failure.code);
     put(details, L"message", failure.message);
     flag(details, L"retryable", false);
+    if (failure.code == uncertain.code) flag(details, L"inspectBeforeRetry", true);
     response.SetNamedValue(L"error", details);
     return response;
 }
@@ -126,9 +129,12 @@ inline Object success(hstring const& id, Object const& result = Object{}) {
 }
 inline bool readMethod(hstring const& method) {
     return method == L"probe" || method == L"apps" || method == L"app_windows" ||
-           method == L"snapshot" || method == L"screenshot";
+           method == L"snapshot" || method == L"screenshot" || method == L"window_info";
 }
-inline const Failure unsupported{L"UNSUPPORTED_ACTION", L"Only read-only inspection is supported."};
+inline bool mutation(hstring const& method) {
+    return method == L"click" || method == L"type" || method == L"scroll";
+}
+inline const Failure unsupported{L"UNSUPPORTED_ACTION", L"Unsupported Windows action or options."};
 
 struct Bounds {
     int x, y, width, height;

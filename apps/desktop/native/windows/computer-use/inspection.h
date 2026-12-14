@@ -1,6 +1,6 @@
 #pragma once
 #include "capture.h"
-#include "snapshot.h"
+#include "actions.h"
 
 namespace tl {
 struct Target {
@@ -25,8 +25,23 @@ inline std::vector<HWND> visibleWindows() {
     return windows;
 }
 
+inline Object windowInfo(Target const& t, uint32_t id) {
+    wchar_t title[512]{};
+    GetWindowTextW(t.hwnd, title, 512);
+    Object info;
+    put(info, L"title", title);
+    put(info, L"bundleId", t.app.bundleId);
+    put(info, L"appName", t.app.appName);
+    put(info, L"publisher", t.app.publisher);
+    put(info, L"blockId", t.app.blockId);
+    number(info, L"pid", t.app.pid);
+    number(info, L"windowId", id);
+    return info;
+}
+
 class Inspection {
     DWORD owner;
+    bool interact;
     Text session = uuid();
     std::map<uint32_t, Target> targets;
 
@@ -114,11 +129,11 @@ class Inspection {
     }
 
 public:
-    explicit Inspection(DWORD pid) : owner(pid) {}
+    explicit Inspection(DWORD pid, bool enabled = false) : owner(pid), interact(enabled) {}
     Object run(Request const& request) {
         auto const& method = request.method;
         auto const& p = request.params;
-        if (!readMethod(method)) throw unsupported;
+        if (!readMethod(method) && !(interact && mutation(method))) throw unsupported;
         if (method == L"probe") {
             Object result;
             bool capture = false;
@@ -128,7 +143,9 @@ public:
             flag(result, L"canInspect", canInspect);
             put(result, L"accessibility", automation() ? L"ready" : L"unavailable");
             put(result, L"screenRecording", capture ? L"ready" : L"unavailable");
-            flag(result, L"readOnly", true);
+            flag(result, L"readOnly", !interact);
+            number(result, L"protocolVersion", 2);
+            flag(result, L"canInteract", canInspect && interact);
             return result;
         }
         if (p.GetNamedBoolean(L"ocr", false) || p.GetNamedBoolean(L"includeOcr", false))
@@ -146,6 +163,13 @@ public:
         if (t.app.pid != integer(p, L"pid") || p.GetNamedString(L"bundleId") != t.app.bundleId)
             stale();
         revalidate(t);
+        if (mutation(method))
+            return performAction(t.hwnd, t.app.pid, t.history, request, [&]{ revalidate(t); });
+        if (method == L"window_info") {
+            auto info = windowInfo(t, id);
+            revalidate(t);
+            return info;
+        }
         auto bounds = boundsOf(t.hwnd);
         Object result;
         if (method == L"snapshot") {
