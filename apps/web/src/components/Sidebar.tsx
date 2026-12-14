@@ -1,4 +1,11 @@
-import { ChevronDownIcon, ChevronsUpIcon, CloudIcon, MonitorIcon, SearchIcon } from "lucide-react";
+import {
+  ChevronDownIcon,
+  ChevronsUpIcon,
+  CloudIcon,
+  MonitorIcon,
+  SearchIcon,
+  SquarePenIcon,
+} from "lucide-react";
 import React, { Suspense, useCallback, useEffect, memo, useMemo, useRef, useState } from "react";
 import { shallow } from "zustand/vanilla/shallow";
 import { useKept, useStableHandlers } from "../hooks/useStableIdentity";
@@ -42,7 +49,6 @@ import { type InboxEntry, useInboxThreads } from "../hooks/useInboxThreads";
 import { useOpenThreadPullRequest } from "../hooks/useOpenThreadPullRequest";
 import { useThreadMenu } from "../hooks/useThreadMenu";
 import { useTouchHoldMenu } from "../hooks/useTouchHoldMenu";
-import { useIsMobile } from "../hooks/useMediaQuery";
 
 import {
   prewarmThreadJumpTargets,
@@ -58,6 +64,7 @@ import {
   resolveThreadRouteTarget,
 } from "../threadRoutes";
 import { failureNotice, toastManager } from "./ui/toast";
+import { Button } from "./ui/button";
 import { Kbd } from "./ui/kbd";
 import { ScrollArea } from "./ui/scroll-area";
 import { Skeleton } from "./ui/skeleton";
@@ -578,17 +585,31 @@ const SidebarChromeHeader = memo(function SidebarChromeHeader() {
 
 /**
  * The list's footer: the Intel-build warning, only while it has something to
- * say, so the footer is usually gone. The app's own version and updates live
- * in the rail's update button; where the rail is hidden (a phone, a narrow
- * window) the version tag stays here. Agent updates report in a notice.
+ * say, so the footer is usually gone on wide screens. On a phone (no rail),
+ * New thread sits here beside the version tag where a thumb can reach it on
+ * every tab. Agent updates report in a notice.
  */
-const SidebarChromeFooter = memo(function SidebarChromeFooter() {
-  const isMobile = useIsMobile();
+const SidebarChromeFooter = memo(function SidebarChromeFooter({
+  onNewThread,
+}: {
+  readonly onNewThread: () => void;
+}) {
+  const { isMobile } = useSidebar();
   return (
-    <SidebarFooter className="p-2 empty:hidden">
+    <SidebarFooter className={cn("p-2 empty:hidden", isMobile && "px-3 py-2.5")}>
       <SidebarUpdatePill />
       {isMobile ? (
-        <div className="flex min-h-6 items-center justify-end px-1">
+        <div className="flex items-center gap-2">
+          <Button
+            className="min-w-0 flex-1 select-none"
+            data-testid="new-thread-button"
+            onClick={onNewThread}
+            size="lg"
+            variant="outline"
+          >
+            <SquarePenIcon aria-hidden="true" />
+            New thread
+          </Button>
           <SidebarVersionTag />
         </div>
       ) : null}
@@ -1977,9 +1998,6 @@ export default function Sidebar() {
     }),
     [platform],
   );
-  const newThreadShortcutLabel =
-    shortcutLabelForCommand(keybindings, "chat.newLocal", shortcutLabelOptions) ??
-    shortcutLabelForCommand(keybindings, "chat.new", shortcutLabelOptions);
   const commandPaletteShortcutLabel = shortcutLabelForCommand(
     keybindings,
     "commandPalette.toggle",
@@ -2161,7 +2179,7 @@ export default function Sidebar() {
           {destinationList?.ownFooter ? null : (
             <>
               <SidebarSeparator />
-              <SidebarChromeFooter />
+              <SidebarChromeFooter onNewThread={handleComposeClick} />
             </>
           )}
         </>
@@ -2221,8 +2239,6 @@ export default function Sidebar() {
                       onSortChange={scopeMenuHandlers.onSortChange}
                       onResetCustomOrder={scopeMenuHandlers.onResetCustomOrder}
                       onAddProject={scopeMenuHandlers.onAddProject}
-                      onNewThread={isMobile ? handleComposeClick : null}
-                      newThreadShortcutLabel={newThreadShortcutLabel}
                     />
 
                     {/* Threads another computer asked to start lead the list:
@@ -2691,7 +2707,7 @@ export default function Sidebar() {
           </SidebarHoverCardGroup>
 
           <SidebarSeparator />
-          <SidebarChromeFooter />
+          <SidebarChromeFooter onNewThread={handleComposeClick} />
         </>
       )}
     </>

@@ -1914,11 +1914,15 @@ describe("ChatView (full app): app shell", () => {
       expect(
         window.innerWidth - (sheet?.getBoundingClientRect().width ?? 0),
       ).toBeGreaterThanOrEqual(44);
-      // Reading a chat, the sheet lists the chats, not the project threads.
+      // Reading a chat, the sheet lists the chats, not the project threads,
+      // and keeps New thread pinned in the bottom footer beside the version tag.
       await expect
         .element(page.getByTestId("chats-list-row").filter({ hasText: "Reading this one" }))
         .toHaveAttribute("aria-current", "page");
       expect(document.querySelector(`[data-testid="thread-row-${THREAD_ID}"]`)).toBeNull();
+      expect(
+        document.querySelector('[data-slot="sidebar-footer"] [data-testid="new-thread-button"]'),
+      ).not.toBeNull();
 
       await page.getByTestId("chats-list-row").filter({ hasText: "Draft reply" }).click();
       await waitForURL(
@@ -1927,6 +1931,86 @@ describe("ChatView (full app): app shell", () => {
         "A chat in the sheet should open that chat.",
       );
       await expect.element(page.getByTestId("sidebar-destination-row")).not.toBeInTheDocument();
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("on a phone, pins New thread in the footer beside the version tag and sizes the filter row icons to match the picker", async () => {
+    const mounted = await mountChatView({
+      viewport: PHONE_VIEWPORT,
+      snapshot: createSnapshotForTargetUser({
+        targetMessageId: "msg-user-phone-footer-new-thread" as MessageId,
+        targetText: "phone footer new thread",
+      }),
+    });
+
+    try {
+      const trigger = await waitForElement(
+        () => document.querySelector<HTMLButtonElement>('button[data-sidebar="trigger"]'),
+        "Unable to find mobile sidebar trigger.",
+      );
+      trigger.click();
+      await waitForLayout();
+
+      const footer = await waitForElement(
+        () => document.querySelector<HTMLElement>('[data-slot="sidebar-footer"]'),
+        "Unable to find mobile sidebar footer.",
+      );
+      const newThreadButton = await waitForElement(
+        () => footer.querySelector<HTMLButtonElement>('[data-testid="new-thread-button"]'),
+        "Expected New thread button in the mobile sidebar footer.",
+      );
+      const versionChip = await waitForElement(
+        () => footer.querySelector<HTMLElement>('[data-testid="sidebar-version-chip"]'),
+        "Expected version chip beside New thread in the mobile sidebar footer.",
+      );
+
+      // Only one New thread button renders on a phone, pinned in the footer.
+      expect(document.querySelectorAll('[data-testid="new-thread-button"]')).toHaveLength(1);
+      const buttonRect = newThreadButton.getBoundingClientRect();
+      const versionRect = versionChip.getBoundingClientRect();
+      const footerRect = footer.getBoundingClientRect();
+      expect(buttonRect.height).toBeGreaterThanOrEqual(38);
+      expect(buttonRect.right).toBeLessThanOrEqual(versionRect.left);
+      expect(versionRect.right).toBeLessThanOrEqual(footerRect.right);
+
+      // Moving New thread out frees the remaining filter row icons to match the
+      // 32px project picker height on phones.
+      const viewTrigger = await waitForElement(
+        () => document.querySelector<HTMLElement>('[data-testid="inbox-view-trigger"]'),
+        "Unable to find View options trigger.",
+      );
+      const addProjectTrigger = await waitForElement(
+        () => document.querySelector<HTMLElement>('[data-testid="sidebar-add-project-trigger"]'),
+        "Unable to find Add project trigger.",
+      );
+      expect(Math.round(viewTrigger.getBoundingClientRect().height)).toBe(32);
+      expect(Math.round(addProjectTrigger.getBoundingClientRect().height)).toBe(32);
+
+      // Tapping New thread closes the mobile sheet and opens a fresh draft.
+      newThreadButton.click();
+      await waitForURL(
+        mounted.router,
+        (pathname) => pathname.startsWith("/draft/"),
+        "Footer New thread button should navigate to a new draft.",
+      );
+      await vi.waitFor(
+        () =>
+          expect(document.querySelector('[data-slot="sidebar"][data-mobile="true"]')).toBeNull(),
+        { timeout: 4_000, interval: 16 },
+      );
+
+      // On desktop, New thread lives in the rail and never duplicates in the footer.
+      await mounted.setViewport(DEFAULT_VIEWPORT);
+      await waitForLayout();
+      expect(document.querySelectorAll('[data-testid="new-thread-button"]')).toHaveLength(1);
+      expect(
+        document.querySelector('[data-slot="sidebar-footer"] [data-testid="new-thread-button"]'),
+      ).toBeNull();
+      expect(
+        document.querySelector('[data-testid="navigation-rail"] [data-testid="new-thread-button"]'),
+      ).not.toBeNull();
     } finally {
       await mounted.cleanup();
     }
