@@ -412,6 +412,7 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
    * clients then hide Settings › Computer & Chrome, the approval cards and the
    * live control row.
    */
+  windowsAppInspection: Schema.optionalKey(Schema.Boolean),
   computerControl: Schema.optionalKey(Schema.Boolean),
   /**
    * The Issues page and `issues.*` RPCs across GitHub, GitLab, Azure DevOps,

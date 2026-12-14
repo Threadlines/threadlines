@@ -31,6 +31,10 @@ describe("Computer & Chrome settings", () => {
     const windows = { ...STATIC_SIGNALS, computerControl: "windows" as const };
     expect(placeShown(windows, "settings.computer")).toBe(true);
     expect(placeShown(windows, "computer.enableChrome")).toBe(true);
+    expect(placeShown(windows, "computer.enableWindows")).toBe(false);
+    expect(placeShown({ ...windows, windowsAppInspection: true }, "computer.enableWindows")).toBe(
+      true,
+    );
     expect(placeShown(windows, "computer.enableMac")).toBe(false);
     expect(placeShown(windows, "computer.blocked")).toBe(false);
     expect(placeShown(windows, "computer.alwaysAllowed")).toBe(false);

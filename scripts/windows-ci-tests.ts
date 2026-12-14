@@ -109,6 +109,13 @@ function main(): void {
   const startedAt = performance.now();
   const runLiveBrowser = process.platform === "win32" && process.env.GITHUB_ACTIONS === "true";
   const desktopRoot = resolve(repoRoot, "apps/desktop");
+  if (process.platform === "win32" && process.arch === "x64") {
+    runStep(
+      "Windows app inspection helper",
+      ["exec", "node", "scripts/build-windows-computer-use.mjs", "--test"],
+      desktopRoot,
+    );
+  }
   const liveTest = "src/liveChrome/DesktopLiveChrome.e2e.test.ts";
   // Run the real browser on its own so the other suites do not compete with it for CPU.
   if (runLiveBrowser) {

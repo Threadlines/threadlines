@@ -213,6 +213,12 @@ export function ComputerSettingsPanel() {
           {checkError}
         </p>
       ) : null}
+      {shown("computer.windows") ? (
+        <SettingsSection place="computer.windows">
+          <InspectWindowsRow />
+          <WindowsBlockedApps />
+        </SettingsSection>
+      ) : null}
       {mac ? (
         <SettingsSection place="computer.mac">
           <ControlMacAppsRow />
@@ -239,7 +245,7 @@ export function ComputerSettingsPanel() {
         description={
           mac
             ? undefined
-            : "Stop control in chat or from the Threadlines tray menu. Press Ctrl+Shift+Period to stop all browser control."
+            : "Stop control in chat or from the Threadlines tray menu. If available, Ctrl+Shift+Period stops all access."
         }
       >
         <ControlRealChromeRow />
@@ -310,6 +316,70 @@ function SettingError({ error }: { readonly error: string | null }) {
     <span className="text-destructive-foreground" role="alert">
       {error}
     </span>
+  );
+}
+
+export function InspectWindowsRow() {
+  const on = useSettings((s) => s.enableWindowsAppInspection);
+  const { environmentId, trusted, state } = usePrimaryComputerControl();
+  const { error, pending, write } = useComputerSettingWrite();
+  return (
+    <SettingsRow
+      place="computer.enableWindows"
+      status={
+        error ? (
+          <SettingError error={error} />
+        ) : (
+          <span className="text-xs text-muted-foreground">
+            {!state
+              ? "Checking helper"
+              : state.windowsHelperReady
+                ? "Helper ready"
+                : "Helper unavailable. Check again or restart Threadlines without administrator privileges."}
+          </span>
+        )
+      }
+      control={
+        <Switch
+          aria-label="Inspect Windows apps"
+          checked={on}
+          disabled={!trusted || pending || (!on && !state?.windowsHelperReady)}
+          onCheckedChange={(checked) =>
+            write({ enableWindowsAppInspection: Boolean(checked) }, environmentId)
+          }
+        />
+      }
+    />
+  );
+}
+function WindowsBlockedApps() {
+  const apps = useSettings((s) => s.windowsBlockedApps);
+  const { environmentId, trusted } = usePrimaryComputerControl();
+  const { error, pending, write } = useComputerSettingWrite();
+  if (!apps.length) return null;
+  return (
+    <div className="px-4 py-3 text-sm">
+      <p className="font-medium">Blocked apps</p>
+      {apps.map((app) => (
+        <div key={app.bundleId} className="flex items-center justify-between gap-3 py-1">
+          <span className="min-w-0 truncate">{app.appName}</span>
+          <Button
+            size="xs"
+            variant="outline"
+            disabled={!trusted || pending}
+            onClick={() =>
+              write(
+                { windowsBlockedApps: apps.filter((a) => a.bundleId !== app.bundleId) },
+                environmentId,
+              )
+            }
+          >
+            Unblock
+          </Button>
+        </div>
+      ))}
+      {error ? <SettingError error={error} /> : null}
+    </div>
   );
 }
 

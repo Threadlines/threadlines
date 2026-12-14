@@ -1,0 +1,176 @@
+#pragma once
+#include "capture.h"
+#include "snapshot.h"
+
+namespace tl {
+struct Target {
+    HWND hwnd;
+    Identity app;
+    Text cls;
+    History history;
+
+    void validate(HWND live, Identity const& identity, Text const& currentClass) const {
+        if (hwnd != live || app != identity || cls != currentClass) stale();
+    }
+};
+inline BOOL CALLBACK collectWindows(HWND hwnd, LPARAM arg) {
+    auto& windows = *reinterpret_cast<std::vector<HWND>*>(arg);
+    if (IsWindowVisible(hwnd)) windows.push_back(hwnd);
+    return windows.size() < 4096;
+}
+inline std::vector<HWND> visibleWindows() {
+    std::vector<HWND> windows;
+    windows.reserve(4096);
+    EnumWindows(collectWindows, reinterpret_cast<LPARAM>(&windows));
+    return windows;
+}
+
+class Inspection {
+    DWORD owner;
+    Text session = uuid();
+    std::map<uint32_t, Target> targets;
+
+    Identity resolve(DWORD pid) const {
+        return identify(pid, owner, processParents(), session);
+    }
+    void revalidate(Target const& t) const {
+        checkWindow(t.hwnd, t.app.pid);
+        t.validate(t.hwnd, resolve(t.app.pid), windowClass(t.hwnd));
+        checkWindow(t.hwnd, t.app.pid);
+    }
+    Object apps() {
+        auto parents = processParents();
+        std::map<DWORD, uint32_t> counts;
+        for (auto hwnd : visibleWindows()) {
+            try {
+                auto pid = windowPid(hwnd);
+                checkWindow(hwnd, pid);
+                ++counts[pid];
+            } catch (Failure const&) {}
+        }
+        Array apps;
+        for (auto [pid, count] : counts) {
+            try {
+                auto app = identify(pid, owner, parents, session);
+                Object row;
+                put(row, L"appName", app.appName);
+                put(row, L"publisher", app.publisher);
+                put(row, L"bundleId", app.bundleId);
+                put(row, L"blockId", app.blockId);
+                number(row, L"pid", pid);
+                number(row, L"windowCount", count);
+                flag(row, L"approved", false);
+                flag(row, L"running", true);
+                apps.Append(row);
+            } catch (Failure const&) {
+                // Skip inaccessible, protected and closed processes without leaking details.
+            } catch (hresult_error const&) {}
+        }
+        Object result;
+        result.SetNamedValue(L"apps", apps);
+        return result;
+    }
+
+    Object windows(Object const& p) {
+        auto app = resolve(integer(p, L"pid"));
+        if (p.GetNamedString(L"bundleId") != app.bundleId) stale();
+        Array entries;
+        for (auto hwnd : visibleWindows()) {
+            if (entries.Size() >= 100) break;
+            try {
+                if (windowPid(hwnd) != app.pid) continue;
+                checkWindow(hwnd, app.pid);
+                auto cls = windowClass(hwnd);
+                wchar_t title[512]{};
+                GetWindowTextW(hwnd, title, 512);
+                auto bounds = boundsOf(hwnd);
+                checkWindow(hwnd, app.pid);
+                auto it = std::find_if(targets.begin(), targets.end(), [&](auto const& pair) {
+                    auto const& t = pair.second;
+                    return t.hwnd == hwnd && t.app == app && t.cls == cls;
+                });
+                if (it == targets.end()) {
+                    if (targets.size() >= 512) targets.erase(targets.begin());
+                    uint32_t id{};
+                    do { id = CryptographicBuffer::GenerateRandomNumber() & 0x7fffffff; }
+                    while (!id || targets.contains(id));
+                    it = targets.emplace(id, Target{hwnd, app, cls, {}}).first;
+                }
+                Object row;
+                number(row, L"windowId", it->first);
+                put(row, L"title", title);
+                flag(row, L"isOnScreen", !IsIconic(hwnd));
+                row.SetNamedValue(L"bounds", bounds.logical());
+                entries.Append(row);
+            } catch (Failure const&) {}
+        }
+        if (resolve(app.pid) != app) stale();
+        Object result;
+        result.SetNamedValue(L"windows", entries);
+        put(result, L"appName", app.appName);
+        put(result, L"publisher", app.publisher);
+        put(result, L"blockId", app.blockId);
+        return result;
+    }
+
+public:
+    explicit Inspection(DWORD pid) : owner(pid) {}
+    Object run(Request const& request) {
+        auto const& method = request.method;
+        auto const& p = request.params;
+        if (!readMethod(method)) throw unsupported;
+        if (method == L"probe") {
+            Object result;
+            bool capture = false;
+            try { capture = GraphicsCaptureSession::IsSupported(); } catch (hresult_error const&) {}
+            bool canInspect = true;
+            try { checkIntegrity(GetCurrentProcess()); } catch (Failure const&) { canInspect = false; }
+            flag(result, L"canInspect", canInspect);
+            put(result, L"accessibility", automation() ? L"ready" : L"unavailable");
+            put(result, L"screenRecording", capture ? L"ready" : L"unavailable");
+            flag(result, L"readOnly", true);
+            return result;
+        }
+        if (p.GetNamedBoolean(L"ocr", false) || p.GetNamedBoolean(L"includeOcr", false))
+            throw Failure{L"OCR_UNAVAILABLE", L"OCR is unavailable on Windows. Request a screenshot instead."};
+        // An asInvoker manifest also inherits an administrator's elevated token.
+        if (method == L"apps" || method == L"app_windows") {
+            checkIntegrity(GetCurrentProcess());
+            return method == L"apps" ? apps() : windows(p);
+        }
+        auto id = integer(p, L"windowId");
+        auto it = targets.find(id);
+        if (it == targets.end()) stale();
+        checkIntegrity(GetCurrentProcess());
+        auto& t = it->second;
+        if (t.app.pid != integer(p, L"pid") || p.GetNamedString(L"bundleId") != t.app.bundleId)
+            stale();
+        revalidate(t);
+        auto bounds = boundsOf(t.hwnd);
+        Object result;
+        if (method == L"snapshot") {
+            result = TreeReader(p, bounds, t.app.pid).read(t.hwnd, id, t.history);
+        } else {
+            try { result = screenshot(t.hwnd, bounds, p); }
+            catch (hresult_error const&) { unavailable(); }
+            checkCapture(t.hwnd);
+        }
+        revalidate(t);
+        if (boundsOf(t.hwnd) != bounds) stale();
+        return result;
+    }
+};
+
+inline Object respond(Inspection& inspector, std::string const& line) {
+    hstring id;
+    try {
+        auto r = parse(line, id);
+        return success(id, inspector.run(r));
+    } catch (Failure const& e) { return error(id, e); }
+    catch (hresult_error const& e) {
+        if (e.code() == E_ACCESSDENIED)
+            return error(id, {L"TARGET_ELEVATED", L"Windows denied access to the window."});
+        return error(id, {L"INVALID_REQUEST", L"Could not read the target or request."});
+    } catch (...) { return error(id, {L"INTERNAL_ERROR", L"Window inspection failed."}); }
+}
+} // namespace tl

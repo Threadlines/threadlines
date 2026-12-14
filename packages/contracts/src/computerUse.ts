@@ -69,6 +69,7 @@ export const EligibleChromeTabSummary = Schema.Struct({
 export type EligibleChromeTabSummary = typeof EligibleChromeTabSummary.Type;
 
 export const ComputerActiveGrantSummary = Schema.Struct({
+  inspection: Schema.optionalKey(Schema.Literals(["snapshot", "screenshot"])),
   grantId: TrimmedNonEmptyString,
   kind: ComputerGrantKind,
   threadId: ThreadId,
@@ -91,12 +92,22 @@ export type ComputerActiveGrantSummary = typeof ComputerActiveGrantSummary.Type;
 export const ComputerApprovalDecision = Schema.Literals([
   "allow_once",
   "allow_thread",
+  "block",
   "always_allow",
   "deny",
 ]);
 export type ComputerApprovalDecision = typeof ComputerApprovalDecision.Type;
 
 export const ComputerAppApprovalRequest = Schema.Struct({
+  windows: Schema.optionalKey(
+    Schema.Struct({
+      computer: Schema.String,
+      publisher: Schema.String,
+      pid: Schema.Int,
+      operation: Schema.Literals(["snapshot", "screenshot"]),
+      candidates: Schema.Array(Schema.Struct({ windowId: Schema.Int, title: Schema.String })),
+    }),
+  ),
   kind: Schema.Literal("app"),
   requestId: TrimmedNonEmptyString,
   threadId: ThreadId,
@@ -187,6 +198,8 @@ export const ComputerApprovalRequest = Schema.Union([
 export type ComputerApprovalRequest = typeof ComputerApprovalRequest.Type;
 
 export const ComputerControlStatus = Schema.Struct({
+  enableWindowsAppInspection: Schema.optionalKey(Schema.Boolean),
+  windowsHelperReady: Schema.optionalKey(Schema.Boolean),
   desktopBridgeAvailable: Schema.Boolean,
   enableComputerUse: Schema.Boolean,
   enableChromeControl: Schema.Boolean,
@@ -214,6 +227,7 @@ export const ComputerGetStateInput = Schema.Struct({
 export type ComputerGetStateInput = typeof ComputerGetStateInput.Type;
 
 export const ComputerRespondApprovalInput = Schema.Struct({
+  windowId: Schema.optionalKey(Schema.Int),
   requestId: TrimmedNonEmptyString,
   decision: ComputerApprovalDecision,
   /** Required when approving a `chrome_tab` picker card. */
@@ -338,19 +352,22 @@ export const ComputerAppsToolInput = Schema.Struct({
 
 export const ComputerSnapshotToolInput = Schema.Struct({
   bundleId: TrimmedNonEmptyString.annotate({
-    description: "macOS bundle identifier of the target app (from computer_apps).",
+    description: "App identifier of the target app (from computer_apps).",
   }),
   pid: Schema.Int.annotate({ description: "Process ID of the target app (from computer_apps)." }),
-  windowId: Schema.Int.annotate({
-    description: "Target window ID (from computer_apps once approved).",
-  }),
+  grantId: Schema.optionalKey(TrimmedNonEmptyString),
+  windowId: Schema.optionalKey(
+    Schema.Int.annotate({
+      description: "Target window ID (from computer_apps once approved).",
+    }),
+  ),
   ocr: Schema.optionalKey(
     Schema.Boolean.annotate({
-      description: "Run Apple Vision OCR on the window image for canvas/PDF apps.",
+      description: "Request OCR if supported on the window image for canvas/PDF apps.",
     }),
   ),
   maxNodes: Schema.optionalKey(
-    Schema.Int.annotate({ description: "Maximum AX tree nodes to return (default 250)." }),
+    Schema.Int.annotate({ description: "Maximum accessibility nodes to return." }),
   ),
   reason: Schema.optionalKey(
     Schema.String.annotate({
@@ -361,10 +378,13 @@ export const ComputerSnapshotToolInput = Schema.Struct({
 
 export const ComputerScreenshotToolInput = Schema.Struct({
   bundleId: TrimmedNonEmptyString.annotate({
-    description: "macOS bundle identifier of the target app.",
+    description: "App identifier of the target app.",
   }),
   pid: Schema.Int.annotate({ description: "Process ID of the target app." }),
-  windowId: Schema.Int.annotate({ description: "Approved window ID to capture." }),
+  grantId: Schema.optionalKey(TrimmedNonEmptyString),
+  windowId: Schema.optionalKey(
+    Schema.Int.annotate({ description: "Approved window ID to capture." }),
+  ),
   crop: Schema.optionalKey(
     ComputerCropSchema.annotate({
       description: "Optional window-relative crop rectangle in logical points.",

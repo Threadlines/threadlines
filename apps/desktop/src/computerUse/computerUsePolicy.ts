@@ -82,7 +82,16 @@ export interface ComputerCallerIdentity {
   readonly agentId: string;
 }
 
+export interface WindowInspection {
+  readonly blockId: string;
+  readonly windowId: number;
+  readonly pid: number;
+  readonly operation: "snapshot" | "screenshot";
+  readonly once: boolean;
+}
 export interface ComputerGrantRecord {
+  readonly inspection?: WindowInspection;
+  consumed?: boolean;
   readonly grantId: string;
   readonly kind: ComputerGrantKind;
   readonly caller: ComputerCallerIdentity;
@@ -98,6 +107,8 @@ export interface ComputerGrantRecord {
 }
 
 export interface ComputerControlFeatureFlags {
+  readonly enableWindowsAppInspection?: boolean;
+  readonly windowsBlockedApps?: readonly string[];
   readonly enableComputerUse: boolean;
   readonly enableChromeControl: boolean;
 }
@@ -239,6 +250,14 @@ export class ComputerGrantRegistry {
   setFeatureFlags(next: ComputerControlFeatureFlags): void {
     const prev = this.flags;
     this.flags = next;
+    for (const g of this.grants.values()) {
+      if (
+        g.inspection &&
+        (!next.enableWindowsAppInspection ||
+          next.windowsBlockedApps?.includes(g.inspection.blockId))
+      )
+        this.revokeGrant(g.grantId, "INSPECTION_DISABLED");
+    }
     if (prev.enableComputerUse && !next.enableComputerUse) {
       for (const grant of this.grants.values()) {
         if (grant.status !== "revoked" && grant.kind === "app") {
@@ -292,6 +311,7 @@ export class ComputerGrantRegistry {
   }
 
   registerGrant(input: {
+    readonly inspection?: WindowInspection;
     readonly kind: ComputerGrantKind;
     readonly caller: ComputerCallerIdentity;
     readonly agentLabel: string;
@@ -305,7 +325,23 @@ export class ComputerGrantRegistry {
     | { readonly ok: true; readonly grant: ComputerGrantRecord }
     | { readonly ok: false; readonly error: ComputerPolicyError } {
     if (input.kind === "app") {
-      if (!this.flags.enableComputerUse) {
+      if (
+        input.inspection &&
+        (!input.bundleId?.startsWith("win:") ||
+          this.flags.windowsBlockedApps?.includes(input.inspection.blockId))
+      ) {
+        return {
+          ok: false,
+          error: {
+            code: "TARGET_BLOCKED",
+            message: "App inspection is blocked.",
+            retryable: false,
+          },
+        };
+      }
+      if (
+        !(input.inspection ? this.flags.enableWindowsAppInspection : this.flags.enableComputerUse)
+      ) {
         return {
           ok: false,
           error: {
@@ -387,6 +423,7 @@ export class ComputerGrantRegistry {
     // Cap lease duration at the registry's maximum lease TTL so callers cannot defeat heartbeat expiry.
     const ttl = Math.min(this.leaseMs, Math.max(2_000, input.leaseMs ?? this.leaseMs));
     const record: ComputerGrantRecord = {
+      ...(input.inspection ? { inspection: input.inspection } : {}),
       grantId,
       kind: input.kind,
       caller: input.caller,
@@ -447,6 +484,7 @@ export class ComputerGrantRegistry {
   }
 
   authorizeCall(input: {
+    readonly inspection?: { pid: unknown; windowId: unknown; operation: string };
     readonly grantId: string;
     readonly caller: ComputerCallerIdentity;
     readonly expectedKind?: ComputerGrantKind | undefined;
@@ -510,6 +548,29 @@ export class ComputerGrantRegistry {
       };
     }
     if (record.kind === "app") {
+      if (record.inspection || input.inspection) {
+        const w = record.inspection;
+        if (
+          !this.flags.enableWindowsAppInspection ||
+          !w ||
+          !input.inspection ||
+          w.pid !== input.inspection.pid ||
+          w.windowId !== input.inspection.windowId ||
+          w.operation !== input.inspection.operation ||
+          input.expectedBundleId !== record.bundleId ||
+          record.consumed
+        ) {
+          return {
+            ok: false,
+            error: {
+              code: "TARGET_MISMATCH",
+              message: "The window or operation was not approved.",
+              retryable: false,
+            },
+          };
+        }
+        return { ok: true, grant: record };
+      }
       if (!this.flags.enableComputerUse) {
         this.revokeGrant(record.grantId, "COMPUTER_USE_DISABLED");
         return {
@@ -705,6 +766,7 @@ export class ComputerGrantRegistry {
   setPaused(grantId: string, paused: boolean): boolean {
     const record = this.grants.get(grantId);
     if (record === undefined || record.status === "revoked") return false;
+    if (paused && record.inspection) return this.revokeGrant(grantId, "USER_PAUSED");
     const nextStatus = paused ? "paused" : "active";
     if (record.status === nextStatus) return true;
     record.status = nextStatus;
@@ -852,7 +914,7 @@ export class ComputerGrantRegistry {
     }
   }
 
-  private callerMatches(a: ComputerCallerIdentity, b: ComputerCallerIdentity): boolean {
+  callerMatches(a: ComputerCallerIdentity, b: ComputerCallerIdentity): boolean {
     return (
       a.desktopLaunchId === b.desktopLaunchId &&
       a.sessionKey === b.sessionKey &&

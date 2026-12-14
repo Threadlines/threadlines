@@ -192,6 +192,41 @@ describe("Computer & Chrome", () => {
   });
 
   describe("Settings page", () => {
+    it("shows inspection only with a Windows helper and unblocks by readable name", async () => {
+      const config = serverConfig({
+        windowsBlockedApps: [{ bundleId: "win:exe:hash", appName: "Notes" }],
+      });
+      const environment = {
+        ...config.environment,
+        platform: { os: "windows", arch: "x64" } as const,
+        capabilities: { ...config.environment.capabilities, windowsAppInspection: true },
+      };
+      writePrimaryEnvironmentDescriptor(environment);
+      setServerConfigSnapshot({ ...config, environment });
+      status = { ...BASE_STATUS, windowsHelperReady: true, enableWindowsAppInspection: false };
+      const screen = await mountInRouter(
+        <SettingsAvailabilityProvider
+          surface="full"
+          host={{ searchActive: false, searchSession: 0 }}
+        >
+          <ComputerSettingsPanel />
+        </SettingsAvailabilityProvider>,
+      );
+      await expect
+        .element(page.getByRole("switch", { name: "Inspect Windows apps" }))
+        .toBeEnabled();
+      await expect.element(page.getByText("Notes")).toBeVisible();
+      expect(document.body.textContent).not.toContain("win:exe:");
+      await page.getByRole("button", { name: "Unblock" }).click();
+      await vi.waitFor(() =>
+        expect(updateServerSettings).toHaveBeenCalledWith({ windowsBlockedApps: [] }),
+      );
+      await page.getByRole("switch", { name: "Inspect Windows apps" }).click();
+      await vi.waitFor(() =>
+        expect(updateServerSettings).toHaveBeenCalledWith({ enableWindowsAppInspection: true }),
+      );
+      await screen.unmount();
+    });
     it("offers Chrome on Windows without Mac permissions and lets the user stop a shared tab", async () => {
       const config = serverConfig({ enableChromeControl: true });
       const environment = {
@@ -520,6 +555,86 @@ describe("Computer & Chrome", () => {
   });
 
   describe("approval cards", () => {
+    it("requires a window choice and warns before sharing a screenshot", async () => {
+      const remote = EnvironmentId.make("office-windows");
+      const respondApproval = vi.fn().mockResolvedValue({});
+      const stopGrant = vi.fn().mockResolvedValue({ revoked: true });
+      __setEnvironmentApiOverrideForTests(remote, {
+        computer: { ...computerApi, respondApproval, stopGrant },
+      } as unknown as EnvironmentApi);
+      const screen = await mountInRouter(
+        <ComputerApprovalCard
+          environmentId={remote}
+          position={1}
+          count={1}
+          request={{
+            kind: "app",
+            requestId: "windows",
+            threadId: THREAD,
+            participantId: null,
+            agentLabel: "Claude",
+            bundleId: "win:exe:hash",
+            appName: "Notes",
+            isBrowser: false,
+            allowWholeWindowBrowser: false,
+            createdAt: "2026-01-01",
+            windows: {
+              operation: "screenshot",
+              computer: "Office PC",
+              publisher: "Example Inc.",
+              pid: 123,
+              candidates: [
+                { windowId: 7, title: "Private draft" },
+                { windowId: 8, title: "Shared notes" },
+              ],
+            },
+          }}
+        />,
+      );
+      await expect.element(page.getByText(/including private information/)).toBeVisible();
+      await expect.element(page.getByRole("button", { name: "Allow once" })).toBeDisabled();
+      await page.getByRole("radio", { name: "Shared notes" }).click();
+      await page.getByRole("button", { name: "Allow once" }).click();
+      await vi.waitFor(() =>
+        expect(respondApproval).toHaveBeenCalledWith({
+          requestId: "windows",
+          decision: "allow_once",
+          windowId: 8,
+        }),
+      );
+      expect(computerApi.respondApproval).not.toHaveBeenCalled();
+      await screen.unmount();
+
+      const control = selectThreadComputerControl(
+        {
+          ...BASE_STATUS,
+          activeGrants: [
+            {
+              grantId: "windows-window",
+              kind: "app",
+              inspection: "snapshot",
+              threadId: THREAD,
+              participantId: null,
+              agentLabel: "Claude",
+              targetLabel: "Notes",
+              status: "active",
+              expiresAtMs: Date.now() + 15_000,
+            },
+          ],
+        },
+        THREAD,
+      );
+      const live = await mountInRouter(
+        <ComputerLiveControlRows environmentId={remote} control={control} />,
+      );
+      await expect.element(page.getByText("Claude can read Notes")).toBeVisible();
+      await page.getByRole("button", { name: "Stop", exact: true }).click();
+      await vi.waitFor(() =>
+        expect(stopGrant).toHaveBeenCalledWith({ grantId: "windows-window", reason: "USER_STOP" }),
+      );
+      expect(computerApi.stopGrant).not.toHaveBeenCalled();
+      await live.unmount();
+    });
     it("offers every answer for an ordinary app, and sends the one picked", async () => {
       const screen = await mountInRouter(
         <ComputerApprovalCard

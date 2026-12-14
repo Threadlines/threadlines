@@ -99,6 +99,7 @@ export interface PlaceSignals {
   readonly vcsJujutsu: boolean;
   /** This computer's server has devices (capability `devices`). */
   readonly devices: boolean;
+  readonly windowsAppInspection?: boolean;
   readonly computerControl: ReturnType<typeof controlPlatform>;
   readonly suggestionProviders: ReadonlySet<string>;
 }
@@ -167,6 +168,9 @@ const SHOWN_WHEN: Partial<Record<SettingsPlaceSearchId, (signals: PlaceSignals) 
   "devices.tools": (s) => !s.phone && s.devices,
   // Both desktops offer Chrome. Only Macs offer native app control.
   "settings.computer": (s) => s.computerControl !== null,
+  "computer.windows": (s) => s.computerControl === "windows" && s.windowsAppInspection === true,
+  "computer.enableWindows": (s) =>
+    s.computerControl === "windows" && s.windowsAppInspection === true,
   "computer.mac": (s) => s.computerControl === "darwin",
   "computer.enableMac": (s) => s.computerControl === "darwin",
   "computer.chrome": (s) => s.computerControl !== null,
@@ -317,6 +321,7 @@ function usePlaceSignals(phone: boolean, host: SettingsSearchHost): PlaceSignals
   const vcsJujutsu = capabilities?.vcsJujutsu === true;
   const devices = capabilities?.devices === true;
   const computerControl = controlPlatform(effectiveDescriptor);
+  const windowsAppInspection = capabilities?.windowsAppInspection === true;
   const alertsSupport = pushAlertsSupport();
   const alertsShown = alertsSupport !== "unsupported" && alertComputers > 0;
   const canSetBackground = background !== null && canSetDesktopBackgroundOptions();
@@ -346,6 +351,7 @@ function usePlaceSignals(phone: boolean, host: SettingsSearchHost): PlaceSignals
       vcsJujutsu,
       devices,
       computerControl,
+      windowsAppInspection,
       suggestionProviders,
     }),
     [
@@ -360,6 +366,7 @@ function usePlaceSignals(phone: boolean, host: SettingsSearchHost): PlaceSignals
       canSetBackground,
       suggestionProviders,
       computerControl,
+      windowsAppInspection,
       customWorktreesDirectory,
       desktopReach,
       devices,

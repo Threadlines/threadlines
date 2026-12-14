@@ -32,6 +32,8 @@ import {
   createDesktopArtifactBuildEnv,
   withMacMinimumSystemVersion,
   WINDOWS_INSTALLER_INCLUDE_FILE_NAME,
+  WINDOWS_HELPER,
+  windowsHelperSignatureScript,
 } from "./build-desktop-artifact.ts";
 import { BRAND_ASSET_PATHS } from "./lib/brand-assets.ts";
 
@@ -316,6 +318,36 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
     }),
   );
 
+  it.effect("ships the inspection helper only for x64 and verifies it after packaging", () =>
+    Effect.gen(function* () {
+      for (const arch of ["x64", "arm64"] as const) {
+        const build = yield* createBuildConfig(
+          "win",
+          "nsis",
+          "0.0.2",
+          false,
+          false,
+          undefined,
+          undefined,
+          undefined,
+          arch,
+        );
+        const files = build.extraResources as { from: string; to: string }[];
+        assert.deepStrictEqual(
+          files.filter((f) => f.to === WINDOWS_HELPER),
+          arch === "x64"
+            ? [{ from: "apps/desktop/resources/" + WINDOWS_HELPER, to: WINDOWS_HELPER }]
+            : [],
+        );
+      }
+      assert.match(
+        windowsHelperSignatureScript(true),
+        /Invoke-TrustedSigning .*Get-AuthenticodeSignature/,
+      );
+      assert.notMatch(windowsHelperSignatureScript(false), /Invoke-TrustedSigning/);
+      assert.match(windowsHelperSignatureScript(false), /Get-AuthenticodeSignature .*'Valid'/);
+    }),
+  );
   it.effect("pairs the default Windows installer with a portable zip", () =>
     Effect.gen(function* () {
       const nsisConfig = yield* createBuildConfig("win", "nsis", "0.0.2", false, false, undefined);

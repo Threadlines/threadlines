@@ -45,6 +45,7 @@ import type * as Types from "effect/Types";
 import { McpProtocol, McpSchema, McpServer, Tool } from "effect/ai";
 import { HttpRouter, HttpServerRequest, type HttpServerResponse } from "effect/http";
 
+import { enabledWindowsTool } from "../computerUse/platform.ts";
 import { ComputerControlService } from "../computerUse/ComputerControlService.ts";
 import { makeDailyAnalyticsCounter } from "../telemetry/DailyCounter.ts";
 import {
@@ -69,6 +70,7 @@ import {
   COMPUTER_SCROLL_TOOL_NAME,
   COMPUTER_SNAPSHOT_TOOL_NAME,
   COMPUTER_TOOLS,
+  computerToolsForPlatform,
   COMPUTER_TYPE_TOOL_NAME,
 } from "./computerTools.ts";
 import {
@@ -151,14 +153,21 @@ const failureResult = <E>(cause: Cause.Cause<E>) => {
   const error = cause.reasons.find(Cause.isFailReason)?.error;
   if (isComputerControlError(error)) {
     return Effect.succeed(
-      textResult(error.detail, true, {
-        code: error.code,
-        detail: error.detail,
-        ...(error.retryable !== undefined ? { retryable: error.retryable } : {}),
-        ...(error.inspectBeforeRetry !== undefined
-          ? { inspectBeforeRetry: error.inspectBeforeRetry }
-          : {}),
-      }),
+      textResult(
+        /DENIED|REVOKED|BLOCKED|USER_STOPPED|GRANT_NOT_FOUND/.test(error.code) &&
+          !error.detail.includes("Do not retry")
+          ? error.detail + " Do not retry through another tool."
+          : error.detail,
+        true,
+        {
+          code: error.code,
+          detail: error.detail,
+          ...(error.retryable !== undefined ? { retryable: error.retryable } : {}),
+          ...(error.inspectBeforeRetry !== undefined
+            ? { inspectBeforeRetry: error.inspectBeforeRetry }
+            : {}),
+        },
+      ),
     );
   }
   const message =
@@ -291,7 +300,9 @@ const registerComputerTools = Effect.fn("McpComputerServer.registerComputerTools
       computer.listApps(caller, input).pipe(
         Effect.map((result) => ({
           ...result,
-          quickStart: COMPUTER_APPS_QUICK_START,
+          quickStart: computer.windowsTools?.()
+            ? "Pass bundleId and pid to computer_snapshot or computer_screenshot. Omit windowId and grantId for the picker. Reuse both only for the approved operation."
+            : COMPUTER_APPS_QUICK_START,
         })),
       ),
     ),
@@ -308,7 +319,12 @@ const registerComputerTools = Effect.fn("McpComputerServer.registerComputerTools
                 computer.screenshotWindow(caller, input).pipe(
                   Effect.map((shot) =>
                     imageResult({
-                      label: `Window screenshot of ${input.bundleId} (window ${input.windowId})`,
+                      label: shot.grantId
+                        ? `Window ${shot.windowId}, grant ${shot.grantId}`
+                        : `Window screenshot of ${input.bundleId} (window ${input.windowId})`,
+                      ...(shot.grantId
+                        ? { extra: { windowId: shot.windowId, grantId: shot.grantId } }
+                        : {}),
                       ...shot,
                     }),
                   ),
@@ -501,35 +517,43 @@ const registerComputerTools = Effect.fn("McpComputerServer.registerComputerTools
     keyOf: ({ tool, outcome }) => `${tool}\u0000${outcome}`,
   });
 
-  for (const tool of COMPUTER_TOOLS) {
-    if (!computer.supportsNativeApps && !tool.name.startsWith("chrome_")) continue;
+  const windows = computer.windowsTools?.() !== undefined;
+  for (const tool of windows
+    ? computerToolsForPlatform("win32", { browser: true, inspection: true })
+    : COMPUTER_TOOLS) {
+    if (!windows && !computer.supportsNativeApps && !tool.name.startsWith("chrome_")) continue;
+    const enabled = () => !windows || enabledWindowsTool(tool.name, computer.windowsTools!()!);
     const handle = handlers[tool.name]!;
     yield* server.addTool({
       tool: describe(tool),
-      annotations: tool.annotations,
+      annotations: windows
+        ? Context.add(tool.annotations, McpSchema.EnabledWhen, enabled)
+        : tool.annotations,
       handle: (payload) =>
-        Effect.withFiber((fiber) =>
-          handle(callerOf(fiber), payload).pipe(
-            Effect.tap((result) =>
-              Effect.sync(() => {
-                toolCallCounter.increment({
-                  tool: tool.name,
-                  outcome: validationErrors.has(result)
-                    ? "validation_error"
-                    : result.isError === true
-                      ? "error"
-                      : "ok",
-                });
-              }),
+        !enabled()
+          ? Effect.succeed(textResult("Access disabled. Do not retry through another tool.", true))
+          : Effect.withFiber((fiber) =>
+              handle(callerOf(fiber), payload).pipe(
+                Effect.tap((result) =>
+                  Effect.sync(() => {
+                    toolCallCounter.increment({
+                      tool: tool.name,
+                      outcome: validationErrors.has(result)
+                        ? "validation_error"
+                        : result.isError === true
+                          ? "error"
+                          : "ok",
+                    });
+                  }),
+                ),
+              ),
             ),
-          ),
-        ),
     });
   }
 });
 
 export const COMPUTER_MCP_SERVER_INSTRUCTIONS =
-  "Use threadlines_browser for local previews and chrome_* for user-shared Chrome tabs on Windows and macOS. Only macOS offers computer_* for approved native apps.";
+  "Use threadlines_browser for local previews. Use only listed tools. Windows native access is read-only and window-specific. Never work around denied or revoked access with another tool.";
 
 export const layer = Layer.fresh(
   Layer.effectDiscard(registerComputerTools()).pipe(

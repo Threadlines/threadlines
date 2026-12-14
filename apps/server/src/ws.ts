@@ -99,6 +99,7 @@ import { resolveAttachmentPathById } from "./attachmentStore.ts";
 import { CheckpointDiffQuery } from "./checkpointing/Services/CheckpointDiffQuery.ts";
 import { ProjectMedia } from "./media/ProjectMedia.ts";
 import { CheckpointRevert } from "./checkpointing/Services/CheckpointRevert.ts";
+import { windowsInspectionAvailable } from "./computerUse/platform.ts";
 import { ServerConfig } from "./config.ts";
 import { makeIdleUpdates, type IdleUpdates } from "./fleet/idleUpdates.ts";
 import { makeFleetUpdates } from "./fleet/fleetUpdates.ts";
@@ -3039,10 +3040,13 @@ const makeCoreRpcLayer = (
                       "Computer and Chrome control settings can only be changed from the Threadlines desktop app or a paired remote device.",
                   });
                 }
-                if (process.platform === "win32" && patch.enableComputerUse === true) {
+                if (
+                  (process.platform !== "darwin" && patch.enableComputerUse === true) ||
+                  (patch.enableWindowsAppInspection === true && !windowsInspectionAvailable(config))
+                ) {
                   return yield* new ServerSettingsError({
                     settingsPath: "<policy>",
-                    detail: "Windows supports browser tab sharing only.",
+                    detail: "This desktop does not support the requested native app access.",
                   });
                 }
                 if (patch.computerAlwaysAllowedApps !== undefined) {

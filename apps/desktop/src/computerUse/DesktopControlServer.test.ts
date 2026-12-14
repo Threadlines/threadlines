@@ -5,6 +5,7 @@ import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 
 import { type ActiveComputerControl, DesktopControlRuntime } from "./DesktopControlServer.ts";
+import { WindowsComputerUseHelper } from "./WindowsComputerUseHelper.ts";
 import { COMPUTER_CONTROL_PANIC_ACCELERATOR } from "./DesktopOverlayCoordinator.ts";
 import {
   isSupportedMacosComputerUseDarwinRelease,
@@ -45,6 +46,100 @@ async function postJson(
 }
 
 describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
+  it("pins Windows reads to the chosen app, caller, window and operation and discards late replies", async () => {
+    const runtime = new DesktopControlRuntime({ helperOptions: { platform: "win32" } });
+    const call = vi
+      .spyOn(WindowsComputerUseHelper.prototype, "call")
+      .mockImplementation(async (method) => ({
+        ok: true,
+        result:
+          method === "probe"
+            ? { canInspect: true, accessibility: "ready" }
+            : { appName: "Notes", publisher: "", windows: [{ windowId: 7, title: "Draft" }] },
+      }));
+    const { url, token } = await runtime.start();
+    const caller = testCaller;
+    const post = async (route: string, body: Record<string, unknown>) =>
+      (await postJson(url, "/v1/" + route, token, body)).json;
+    try {
+      await post("settings/sync", {
+        enableWindowsAppInspection: true,
+        enableComputerUse: true,
+        enableChromeControl: false,
+      });
+      const bundleId = "win:exe:test";
+      const app = { bundleId, pid: 55 };
+      expect(await post("computer/action", { caller, action: "click" })).toMatchObject({
+        ok: false,
+        error: { code: "UNSUPPORTED_ACTION" },
+      });
+      const picker = await post("computer/app_windows", { caller, ...app, operation: "snapshot" });
+      const registration = {
+        caller,
+        kind: "app",
+        bundleId,
+        pickerId: (picker.result as { pickerId: string }).pickerId,
+        windowId: 7,
+        once: false,
+      };
+      expect(await post("grants/register", { ...registration, windowId: 8 })).toMatchObject({
+        ok: false,
+      });
+      await post("computer/cancel_picker", { caller, pickerId: registration.pickerId });
+      expect(await post("grants/register", registration)).toMatchObject({ ok: false });
+      const next = await post("computer/app_windows", { caller, ...app, operation: "snapshot" });
+      registration.pickerId = (next.result as { pickerId: string }).pickerId;
+      const grantId = ((await post("grants/register", registration)).result as { grantId: string })
+        .grantId;
+      const params = { ...app, windowId: 7 };
+      const body = { caller, grantId, params };
+      for (const patch of [
+        { caller: { ...caller, threadId: "wrong" } },
+        { caller: { ...caller, sessionGeneration: 2 } },
+        { params: { ...params, pid: 1 } },
+        { params: { ...params, windowId: 8 } },
+        { params: { ...params, bundleId: "wrong" } },
+      ]) {
+        expect(await post("computer/snapshot", { ...body, ...patch })).toMatchObject({ ok: false });
+      }
+      expect(await post("computer/screenshot", body)).toMatchObject({ ok: false });
+      expect(await post("computer/snapshot", body)).toMatchObject({ ok: true });
+      const other = { ...caller, threadId: "another-thread", sessionKey: "another-key" };
+      const offered = await post("computer/app_windows", {
+        caller: other,
+        ...app,
+        operation: "snapshot",
+      });
+      const second = await post("grants/register", {
+        ...registration,
+        caller: other,
+        pickerId: (offered.result as { pickerId: string }).pickerId,
+      });
+      const secondGrant = (second.result as { grantId: string }).grantId;
+      const otherWorker = call.mock.instances.at(-1);
+      const pending = Promise.withResolvers<{ ok: true; result: string }>();
+      const started = Promise.withResolvers<void>();
+      call.mockImplementationOnce(() => {
+        started.resolve();
+        return pending.promise;
+      });
+      const late = post("computer/snapshot", body);
+      await started.promise;
+      expect(call.mock.instances.at(-1)).not.toBe(otherWorker);
+      await post("grants/pause", { grantId, paused: true });
+      pending.resolve({ ok: true, result: "secret" });
+      expect(await late).toMatchObject({ ok: false, error: { code: "GRANT_REVOKED" } });
+      expect(runtime.registry.listActiveGrants().map((g) => g.grantId)).toEqual([secondGrant]);
+      expect(
+        await post("computer/snapshot", { caller: other, grantId: secondGrant, params }),
+      ).toMatchObject({ ok: true });
+      await post("settings/sync", { enableWindowsAppInspection: false });
+      expect(runtime.registry.listActiveGrants()).toHaveLength(0);
+    } finally {
+      call.mockRestore();
+      await runtime.close();
+    }
+  });
   it("keeps Stop visible across threads and restores it when an idle tab is used again", async () => {
     const visible = vi.fn();
     const runtime = new DesktopControlRuntime({
@@ -355,6 +450,7 @@ describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
     const runtime = new DesktopControlRuntime({
       initialFlags: { enableComputerUse: true, enableChromeControl: true },
       helperOptions: {
+        platform: "darwin",
         binaryPath: "/nonexistent-helper-for-pure-bridge-test",
         idleTimeoutMs: 500,
       },
@@ -495,6 +591,7 @@ describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
     const runtime = new DesktopControlRuntime({
       initialFlags: { enableComputerUse: true, enableChromeControl: true },
       helperOptions: {
+        platform: "darwin",
         binaryPath: "/nonexistent-helper-for-pure-bridge-test",
         idleTimeoutMs: 500,
       },
@@ -562,6 +659,7 @@ describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
     const runtime = new DesktopControlRuntime({
       initialFlags: { enableComputerUse: true, enableChromeControl: true },
       helperOptions: {
+        platform: "darwin",
         binaryPath: "/nonexistent-helper-for-pure-bridge-test",
         idleTimeoutMs: 500,
       },
@@ -621,6 +719,7 @@ describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
     "binds Return to the edited field after background typing (%s)",
     async (scenario) => {
       const runtime = new DesktopControlRuntime({
+        helperOptions: { platform: "darwin" },
         initialFlags: { enableComputerUse: true, enableChromeControl: false },
       });
       const { url, token } = await runtime.start();

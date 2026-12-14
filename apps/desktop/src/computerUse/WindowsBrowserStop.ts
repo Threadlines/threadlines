@@ -9,7 +9,7 @@ const HEIGHT = 48;
 const DOCUMENT = `<!doctype html>
 <meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
-<title>Threadlines browser control</title>
+<title>Threadlines computer control</title>
 <style>
   :root { color-scheme: light dark }
   body { margin:0; background:Canvas; color:CanvasText; display:flex; align-items:center;
@@ -23,8 +23,8 @@ const DOCUMENT = `<!doctype html>
   a:hover, a:focus-visible { background:Highlight; color:HighlightText }
 </style>
 <span><svg aria-hidden="true" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5">
-  <rect x="1.5" y="2.5" width="15" height="13" rx="2"/><path d="M2 6.5h14"/></svg>Browser control</span>
-<a href="${STOP_URL}" draggable="false" aria-label="Stop all browser control">Stop all</a>`;
+  <rect x="1.5" y="2.5" width="15" height="13" rx="2"/><path d="M2 6.5h14"/></svg>Computer control</span>
+<a href="${STOP_URL}" draggable="false" aria-label="Stop all computer control">Stop all</a>`;
 
 export function createWindowsBrowserStop(stopAll: () => void) {
   let current: BrowserWindow | null = null;

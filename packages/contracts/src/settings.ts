@@ -1399,6 +1399,13 @@ export const ServerSettings = Schema.Struct({
    * Turning it off revokes active Mac app grants immediately. Default off.
    */
   enableComputerUse: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  /** Windows users approve one window at a time. No persistent allow list. */
+  enableWindowsAppInspection: Schema.Boolean.pipe(
+    Schema.withDecodingDefault(Effect.succeed(false)),
+  ),
+  windowsBlockedApps: Schema.Array(
+    Schema.Struct({ bundleId: TrimmedNonEmptyString, appName: TrimmedNonEmptyString }),
+  ).pipe(Schema.withDecodingDefault(Effect.succeed([]))),
   /**
    * Zero-extension real Chrome control via chrome://inspect/#remote-debugging
    * and unified browser policy across native computer use. Turning it off
@@ -1726,6 +1733,12 @@ export const ServerSettingsPatch = Schema.Struct({
   enableClaudeArtifacts: Schema.optionalKey(Schema.Boolean),
   enableDevices: Schema.optionalKey(Schema.Boolean),
   agentDeviceAccess: Schema.optionalKey(Schema.Boolean),
+  enableWindowsAppInspection: Schema.optionalKey(Schema.Boolean),
+  windowsBlockedApps: Schema.optionalKey(
+    Schema.Array(
+      Schema.Struct({ bundleId: TrimmedNonEmptyString, appName: TrimmedNonEmptyString }),
+    ),
+  ),
   enableComputerUse: Schema.optionalKey(Schema.Boolean),
   enableChromeControl: Schema.optionalKey(Schema.Boolean),
   computerAlwaysAllowedApps: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString)),

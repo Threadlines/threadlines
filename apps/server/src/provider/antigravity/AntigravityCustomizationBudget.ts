@@ -28,7 +28,11 @@ import { Tool } from "effect/ai";
 
 import { BrowserScreenshotToolkit, BrowserStandardToolkit } from "../../mcp/browserTools.ts";
 import { AskUserToRunTool } from "../../mcp/commandTools.ts";
-import { computerToolsEnabled } from "../../computerUse/platform.ts";
+import {
+  computerToolsEnabled,
+  windowsTools,
+  providerWindowsTools,
+} from "../../computerUse/platform.ts";
 import { computerToolsForPlatform } from "../../mcp/computerTools.ts";
 import { measureDeferredDispatchPairBytes } from "../../mcp/deferredToolDispatch.ts";
 import { DEVICE_TOOLS } from "../../mcp/deviceTools.ts";
@@ -197,8 +201,20 @@ export function measureThreadlinesEagerMcpTools(
     count += table.device.count;
   }
   if (computerToolsEnabled(settings)) {
-    bytes += table.computer.bytes;
-    count += table.computer.count;
+    if (process.platform === "win32") {
+      const flags = providerWindowsTools();
+      const selected = windowsTools(settings, flags.inspection);
+      for (const tool of computerToolsForPlatform("win32", {
+        ...selected,
+        browser: selected.browser && flags.browser,
+      })) {
+        bytes += measureToolBytes(tool);
+        count++;
+      }
+    } else {
+      bytes += table.computer.bytes;
+      count += table.computer.count;
+    }
   }
 
   const invitesOn = settings ? agentInvitesMode(settings) !== "off" : true;
