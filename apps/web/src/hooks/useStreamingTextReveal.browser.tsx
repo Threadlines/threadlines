@@ -40,6 +40,7 @@ describe("useStreamingTextReveal", () => {
     // test drives both, so a busy machine that delays frames or folds the two
     // flushes into one render cannot leave nothing revealed at the check.
     vi.useFakeTimers({ toFake: ["requestAnimationFrame", "cancelAnimationFrame", "performance"] });
+    const hasFocusSpy = vi.spyOn(document, "hasFocus").mockReturnValue(true);
     try {
       let api: { push: (text: string, streaming: boolean) => void } | null = null;
       const screen = await render(
@@ -78,6 +79,7 @@ describe("useStreamingTextReveal", () => {
       expect(rafSpy).not.toHaveBeenCalled();
       rafSpy.mockRestore();
     } finally {
+      hasFocusSpy.mockRestore();
       vi.useRealTimers();
     }
   });
@@ -112,6 +114,7 @@ describe("useStreamingTextReveal", () => {
 
   it("does not restore stale raw markdown when React shrinks a reused Text node to equal the masked prefix", async () => {
     vi.useFakeTimers({ toFake: ["requestAnimationFrame", "cancelAnimationFrame", "performance"] });
+    const hasFocusSpy = vi.spyOn(document, "hasFocus").mockReturnValue(true);
     try {
       let api: {
         setState: (next: {
@@ -188,6 +191,107 @@ describe("useStreamingTextReveal", () => {
       await expect.element(screen.getByTestId("link-state")).toMatchTextContent("settled");
       expect(body.textContent).toBe(`${maskedPrefix}docs`);
     } finally {
+      hasFocusSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("shows full text with zero animation frames and settles completed streams immediately while unattended", async () => {
+    vi.useFakeTimers({ toFake: ["requestAnimationFrame", "cancelAnimationFrame", "performance"] });
+    const hasFocusSpy = vi.spyOn(document, "hasFocus").mockReturnValue(false);
+    const rafSpy = vi.spyOn(window, "requestAnimationFrame");
+    try {
+      let api: { push: (text: string, streaming: boolean) => void } | null = null;
+      const screen = await render(
+        <Harness
+          onApi={(next) => {
+            api = next;
+          }}
+        />,
+      );
+      const body = screen.getByTestId("body").element();
+      const committed = screen.getByTestId("committed");
+
+      api!.push(FULL_TEXT.slice(0, 20), true);
+      await expect.element(committed).toHaveTextContent("20");
+      api!.push(FULL_TEXT.slice(0, 60), true);
+      await expect.element(committed).toHaveTextContent("60");
+
+      // While unattended, full text appears immediately without scheduling rAF ticks.
+      expect(body.textContent).toBe(`${FULL_TEXT.slice(0, 60)}Trailing block`);
+      expect(body.querySelectorAll<HTMLElement>("p")[1]?.style.display).toBe("");
+      await expect.element(screen.getByTestId("state")).toMatchTextContent("settled");
+      expect(rafSpy).not.toHaveBeenCalled();
+
+      // Completing the stream while unattended settles immediately without waiting for a deferred rAF.
+      api!.push(FULL_TEXT, false);
+      await expect.element(committed).toHaveTextContent(String(FULL_TEXT.length));
+      await expect.element(screen.getByTestId("state")).toMatchTextContent("settled");
+      expect(body.textContent).toBe(`${FULL_TEXT}Trailing block`);
+      expect(rafSpy).not.toHaveBeenCalled();
+    } finally {
+      rafSpy.mockRestore();
+      hasFocusSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("cancels active reveal and final drain immediately when the window loses focus", async () => {
+    vi.useFakeTimers({ toFake: ["requestAnimationFrame", "cancelAnimationFrame", "performance"] });
+    let focused = true;
+    const hasFocusSpy = vi.spyOn(document, "hasFocus").mockImplementation(() => focused);
+    try {
+      let api: { push: (text: string, streaming: boolean) => void } | null = null;
+      const screen = await render(
+        <Harness
+          onApi={(next) => {
+            api = next;
+          }}
+        />,
+      );
+      const body = screen.getByTestId("body").element();
+      const committed = screen.getByTestId("committed");
+
+      // Start an active attended reveal so trailing text is masked.
+      api!.push(FULL_TEXT.slice(0, 20), true);
+      await expect.element(committed).toHaveTextContent("20");
+      vi.advanceTimersByTime(ASSISTANT_STREAM_FLUSH_INTERVAL_MS);
+      api!.push(FULL_TEXT.slice(0, 60), true);
+      await expect.element(committed).toHaveTextContent("60");
+      vi.advanceTimersByTime(16);
+      expect((body.textContent ?? "").length).toBeLessThan(60);
+      await expect.element(screen.getByTestId("state")).toMatchTextContent("revealing");
+
+      // Losing focus mid-stream restores full text immediately and stops scheduling rAFs.
+      const rafSpy = vi.spyOn(window, "requestAnimationFrame");
+      focused = false;
+      window.dispatchEvent(new Event("blur"));
+      expect(body.textContent).toBe(`${FULL_TEXT.slice(0, 60)}Trailing block`);
+      await expect.element(screen.getByTestId("state")).toMatchTextContent("settled");
+      vi.advanceTimersByTime(200);
+      expect(rafSpy).not.toHaveBeenCalled();
+
+      // Regain focus while still streaming, enter the final drain, then blur mid-drain.
+      focused = true;
+      window.dispatchEvent(new Event("focus"));
+      api!.push(FULL_TEXT.slice(0, 65), true);
+      await expect.element(committed).toHaveTextContent("65");
+      vi.advanceTimersByTime(16);
+      api!.push(FULL_TEXT, false);
+      await expect.element(committed).toHaveTextContent(String(FULL_TEXT.length));
+      expect((body.textContent ?? "").length).toBeLessThan(`${FULL_TEXT}Trailing block`.length);
+      await expect.element(screen.getByTestId("state")).toMatchTextContent("revealing");
+
+      rafSpy.mockClear();
+      focused = false;
+      window.dispatchEvent(new Event("blur"));
+      expect(body.textContent).toBe(`${FULL_TEXT}Trailing block`);
+      await expect.element(screen.getByTestId("state")).toMatchTextContent("settled");
+      vi.advanceTimersByTime(200);
+      expect(rafSpy).not.toHaveBeenCalled();
+      rafSpy.mockRestore();
+    } finally {
+      hasFocusSpy.mockRestore();
       vi.useRealTimers();
     }
   });

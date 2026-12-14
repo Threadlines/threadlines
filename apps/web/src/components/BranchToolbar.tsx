@@ -15,6 +15,7 @@ import { memo, useCallback, useMemo } from "react";
 import { useThreadCheckoutSelection } from "../hooks/useThreadCheckoutSelection";
 import { useThreadTitle } from "../hooks/useThreadTitle";
 import { useWorktreePickup } from "../hooks/useWorktreePickup";
+import { WorkingShimmer } from "./chat/WorkingShimmer";
 import { lendingThreadId } from "../worktreeOrigin";
 import { useComposerDraftStore, type DraftId } from "../composerDraftStore";
 import { useIsMobile } from "../hooks/useMediaQuery";
@@ -403,9 +404,10 @@ export const BranchToolbar = memo(function BranchToolbar({
         role="status"
         data-testid="branch-toolbar-preparing"
       >
-        <span className="working-shimmer">
-          Preparing a new worktree from {preparingWorktreeFrom}
-        </span>
+        <WorkingShimmer
+          className="wrap-anywhere"
+          text={`Preparing a new worktree from ${preparingWorktreeFrom}`}
+        />
       </div>
     );
   }

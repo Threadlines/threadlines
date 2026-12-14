@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { render } from "vitest-browser-react";
 
 import { WorkingAnchorDots } from "../components/chat/WorkingAnchorDots";
+import { WorkingShimmer } from "../components/chat/WorkingShimmer";
 import { readAfterEachPaint } from "./frameProbe.browser-harness";
 import { installSteppedLoops, UNATTENDED_LOOP_FPS } from "./steppedLoops";
 
@@ -86,10 +87,18 @@ const offGrid = (positions: ReadonlyArray<number>, grid: number) =>
   positions.filter((x) => Math.abs(x - Math.round(x / grid) * grid) > 0.01);
 
 /** How far the moment a loop's first pose begins is from the grid stepped loops share, in ms. */
-function msOffSharedGrid(animation: Animation): number {
+function msOffSharedGrid(animation: Animation, poseMs = POSE_MS): number {
   const begins = Number(animation.startTime) + (animation.effect?.getComputedTiming().delay ?? 0);
-  const past = ((begins % POSE_MS) + POSE_MS) % POSE_MS;
-  return Math.min(past, POSE_MS - past);
+  const past = ((begins % poseMs) + poseMs) % poseMs;
+  return Math.min(past, poseMs - past);
+}
+
+/** Step interval (`duration / steps`) for a stepped animation, in ms. */
+function stepIntervalMs(animation: Animation): number {
+  const timing = animation.effect?.getComputedTiming();
+  const match = /^steps\((\d+)/.exec(String(timing?.easing ?? ""));
+  if (!timing || !match) return Number.NaN;
+  return Number(timing.duration) / Number(match[1]);
 }
 
 describe("installSteppedLoops", () => {
@@ -186,7 +195,7 @@ describe("installSteppedLoops", () => {
     const screen = await render(
       <>
         <WorkingAnchorDots state="thinking" />
-        <span className="working-shimmer">Thinking</span>
+        <WorkingShimmer text="Thinking" />
       </>,
     );
     try {
@@ -194,18 +203,41 @@ describe("installSteppedLoops", () => {
         document
           .getAnimations()
           .filter((animation) => animation.effect?.getTiming().iterations === Infinity);
-      // Three dots turning, each pulled to the center in its own loop, and the sheen.
+      // Three dots turning, each pulled to the center in its own loop, and the
+      // compositor shimmer's mask + counter-translated glint (8 total).
       // The dots' loops start .6s in.
       await vi.waitFor(
         () => {
-          expect(loops().length).toBe(7);
+          expect(loops().length).toBe(8);
           expect(loops().filter((animation) => !isStepped(animation))).toEqual([]);
         },
         { timeout: 5_000 },
       );
       for (const animation of loops()) {
-        expect(msOffSharedGrid(animation)).toBeLessThan(0.05);
+        expect(msOffSharedGrid(animation, POSE_MS)).toBeLessThan(0.05);
+        expect(Math.abs(stepIntervalMs(animation) - POSE_MS)).toBeLessThan(0.05);
       }
+
+      // Unattended loops with different base durations (2.6s shimmer, 3.6s gather, 8s orbit)
+      // must keep both their starts and every subsequent step locked to the shared grid.
+      const unattendedPoseMs = 1000 / UNATTENDED_LOOP_FPS;
+      setInFront(false);
+      for (const animation of loops()) {
+        expect(msOffSharedGrid(animation, unattendedPoseMs)).toBeLessThan(0.05);
+        expect(Math.abs(stepIntervalMs(animation) - unattendedPoseMs)).toBeLessThan(0.05);
+      }
+
+      // Returning to attended restores the 30 FPS grid and original durations.
+      setInFront(true);
+      for (const animation of loops()) {
+        expect(msOffSharedGrid(animation, POSE_MS)).toBeLessThan(0.05);
+        expect(Math.abs(stepIntervalMs(animation) - POSE_MS)).toBeLessThan(0.05);
+      }
+      expect(
+        loops()
+          .map((animation) => Number(animation.effect?.getComputedTiming().duration))
+          .toSorted((a, b) => a - b),
+      ).toEqual([2600, 2600, 3600, 3600, 3600, 8000, 8000, 8000]);
     } finally {
       await screen.unmount();
     }

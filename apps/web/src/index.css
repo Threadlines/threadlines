@@ -169,8 +169,11 @@ html.electron.mac:not([data-marketing-capture]) {
   --radius-3xl: var(--app-radius-large);
   --radius-4xl: var(--app-radius-xlarge);
   @keyframes skeleton {
+    from {
+      transform: translateX(-100%);
+    }
     to {
-      background-position: -200% 0;
+      transform: translateX(100%);
     }
   }
   @keyframes status-pulse {
@@ -1905,24 +1908,19 @@ label:has(> select#reasoning-effort) select {
 
 /* The working anchor's status word: a soft sheen sweeps through it, then
    rests for the second half of the cycle. Rides next to the dots below.
-   Shown 30 poses a second, in step with the dots (--loop-fps,
-   lib/steppedLoops.ts): left to itself it repaints on every refresh of the
-   screen. */
+   Animated strictly via compositor `transform` on a feathered mask and
+   counter-translated glint (WorkingShimmer.tsx) so Blink never repaints on the
+   main thread per display refresh, and stepped onto the shared grid with the
+   dots (--loop-fps, lib/steppedLoops.ts). */
 .working-shimmer {
   --loop-fps: 30;
   --shimmer-base: color-mix(in srgb, var(--muted-foreground) 72%, transparent);
   --shimmer-glint: color-mix(in srgb, var(--foreground) 95%, transparent);
-  background-image: linear-gradient(
-    100deg,
-    var(--shimmer-base) 42%,
-    var(--shimmer-glint) 50%,
-    var(--shimmer-base) 58%
-  );
-  background-size: 200% 100%;
-  background-position: 100% 0;
-  background-clip: text;
-  -webkit-background-clip: text;
-  color: transparent;
+  position: relative;
+  display: inline-block;
+  max-width: 100%;
+  overflow: hidden;
+  color: var(--shimmer-base);
 }
 
 /* Amber word for "the agent stopped and needs you" states. */
@@ -1931,25 +1929,69 @@ label:has(> select#reasoning-effort) select {
   --shimmer-glint: color-mix(in srgb, var(--warning-foreground) 55%, var(--foreground));
 }
 
+.working-shimmer-mask {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+  user-select: none;
+  white-space: inherit;
+  text-overflow: inherit;
+  mask-image: linear-gradient(100deg, transparent 34%, #000 50%, transparent 66%);
+  -webkit-mask-image: linear-gradient(100deg, transparent 34%, #000 50%, transparent 66%);
+  will-change: transform;
+}
+
+.working-shimmer-glint {
+  display: block;
+  overflow: inherit;
+  text-overflow: inherit;
+  white-space: inherit;
+  color: var(--shimmer-glint);
+  will-change: transform;
+}
+
+.working-shimmer-glint::before {
+  content: attr(data-shimmer);
+  display: block;
+  overflow: inherit;
+  text-overflow: inherit;
+  white-space: inherit;
+}
+
 @media (prefers-reduced-motion: no-preference) {
-  .working-shimmer {
-    animation: working-shimmer 2.6s linear infinite;
+  .working-shimmer-mask {
+    animation: working-shimmer-slide 2.6s linear infinite;
+  }
+
+  .working-shimmer-glint {
+    animation: working-shimmer-counter 2.6s linear infinite;
   }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .working-shimmer {
-    background-image: none;
-    color: var(--shimmer-base);
+  .working-shimmer-mask {
+    display: none;
   }
 }
 
-@keyframes working-shimmer {
-  from {
-    background-position: 100% 0;
+@keyframes working-shimmer-slide {
+  0% {
+    transform: translateX(-100%);
   }
-  to {
-    background-position: -100% 0;
+  55%,
+  100% {
+    transform: translateX(100%);
+  }
+}
+
+@keyframes working-shimmer-counter {
+  0% {
+    transform: translateX(100%);
+  }
+  55%,
+  100% {
+    transform: translateX(-100%);
   }
 }
 

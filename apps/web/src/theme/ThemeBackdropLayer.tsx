@@ -36,10 +36,16 @@ import {
 } from "../components/theme/backdrop/ThemeBackdropHost";
 import { useIsMobile, useMediaQuery } from "../hooks/useMediaQuery";
 import { useSettings } from "../hooks/useSettings";
-import { isPageAttended, onPageAttentionChange } from "../lib/pageAttention";
 import {
-  selectRunningSidebarThreadsAcrossEnvironments,
+  isPageAttended,
+  onPageAttentionChange,
+  onPageUseChange,
+  pageIdleMs,
+} from "../lib/pageAttention";
+import {
+  isSidebarThreadRunning,
   selectSidebarThreadsAcrossEnvironments,
+  type AppState,
   useStore,
 } from "../store";
 import {
@@ -64,6 +70,7 @@ const ZONE_MIN_INTERVAL_MS = 100;
 /** Remeasure once more after this, for layout that moves by transition (the list's slide). */
 const ZONE_SETTLE_MS = 300;
 const IDLE_AFTER_MS = 2 * 60 * 1000;
+const UNFOCUSED_PAUSE_MS = 30_000;
 const IDLE_CHECK_MS = 15_000;
 
 let hostHandle: ThemeBackdropHostHandle | null = null;
@@ -114,7 +121,6 @@ export function ThemeBackdropLayer(props: {
     tooHeavy,
     slowdown,
     artShown: layout.artShown,
-    working: activity.working,
     phone,
   });
 
@@ -380,27 +386,112 @@ function useWindowFocused(): boolean {
   return useSyncExternalStore(onPageAttentionChange, isPageAttended);
 }
 
-function useIdle(working: number): boolean {
-  const [idle, setIdle] = useState(false);
-  const lastInputRef = useRef(0);
+const WAKE_EVENTS = ["pointerdown", "pointermove", "keydown", "wheel", "touchstart"] as const;
+
+/**
+ * Pauses the live backdrop when the user stops interacting with this window,
+ * regardless of background or remote Fleet agent activity:
+ * - Focused: pauses after `IDLE_AFTER_MS` (2 min) of inactivity, counting both
+ *   host-page input and desktop system idle (for embedded `<webview>` browser
+ *   panels) via `pageAttention.ts`.
+ * - Unfocused (behind another app): pauses after `UNFOCUSED_PAUSE_MS` (30 s)
+ *   so occluded windows settle to their standing frosted frame and release the
+ *   backdrop worker and GPU.
+ */
+export function useBackdropIdle(focused: boolean): boolean {
+  const [idleState, setIdleState] = useState<{
+    readonly focused: boolean;
+    readonly idle: boolean;
+  }>({ focused, idle: false });
+  // Reconcile focus transitions during render so a quick blur -> refocus round
+  // trip never resurrects a stale focused-idle state, and blurring an already
+  // paused window stays paused instead of briefly waking for 30 s.
+  const effectiveIdle =
+    idleState.focused === focused ? idleState.idle : focused ? false : idleState.idle;
+  if (idleState.focused !== focused) {
+    setIdleState({ focused, idle: effectiveIdle });
+  }
+  const activeSinceRef = useRef(0);
+  const checkEpochRef = useRef(0);
+
   useEffect(() => {
-    lastInputRef.current = Date.now();
-    const note = () => {
-      lastInputRef.current = Date.now();
-      setIdle(false);
+    if (!focused) {
+      const timer = setTimeout(() => {
+        setIdleState((prev) =>
+          !prev.focused && prev.idle ? prev : { focused: false, idle: true },
+        );
+      }, UNFOCUSED_PAUSE_MS);
+      return () => clearTimeout(timer);
+    }
+    let cancelled = false;
+    checkEpochRef.current += 1;
+    activeSinceRef.current = Date.now();
+    const readHostIdleMs = () =>
+      Math.min(pageIdleMs(), Math.max(0, Date.now() - activeSinceRef.current));
+    const checkLocalIdle = () => {
+      if (readHostIdleMs() < IDLE_AFTER_MS) {
+        setIdleState((prev) =>
+          prev.focused && !prev.idle ? prev : { focused: true, idle: false },
+        );
+        return;
+      }
+      const readSystemIdle = window.desktopBridge?.getSystemIdleMs;
+      if (!readSystemIdle) {
+        setIdleState((prev) => (prev.focused && prev.idle ? prev : { focused: true, idle: true }));
+        return;
+      }
+      const epoch = checkEpochRef.current;
+      void readSystemIdle().then(
+        (systemIdleMs) => {
+          if (cancelled || epoch !== checkEpochRef.current) return;
+          if (Number.isFinite(systemIdleMs) && systemIdleMs >= 0 && systemIdleMs < IDLE_AFTER_MS) {
+            activeSinceRef.current = Math.max(activeSinceRef.current, Date.now() - systemIdleMs);
+            setIdleState((prev) =>
+              prev.focused && !prev.idle ? prev : { focused: true, idle: false },
+            );
+            return;
+          }
+          const nextIdle = readHostIdleMs() >= IDLE_AFTER_MS;
+          setIdleState((prev) =>
+            prev.focused && prev.idle === nextIdle ? prev : { focused: true, idle: nextIdle },
+          );
+        },
+        () => {
+          if (cancelled || epoch !== checkEpochRef.current) return;
+          const nextIdle = readHostIdleMs() >= IDLE_AFTER_MS;
+          setIdleState((prev) =>
+            prev.focused && prev.idle === nextIdle ? prev : { focused: true, idle: nextIdle },
+          );
+        },
+      );
     };
-    const options = { capture: true, passive: true } as const;
-    const events = ["pointerdown", "pointermove", "keydown", "wheel", "touchstart"] as const;
-    for (const type of events) document.addEventListener(type, note, options);
-    const timer = setInterval(() => {
-      setIdle(Date.now() - lastInputRef.current >= IDLE_AFTER_MS);
-    }, IDLE_CHECK_MS);
+    const stopUse = onPageUseChange(checkLocalIdle);
+    const timer = setInterval(checkLocalIdle, IDLE_CHECK_MS);
     return () => {
-      for (const type of events) document.removeEventListener(type, note, options);
+      cancelled = true;
+      stopUse();
       clearInterval(timer);
     };
-  }, []);
-  return idle && working === 0;
+  }, [focused]);
+
+  // While paused on a focused window, attach one-shot wake listeners so the
+  // first mouse move or keypress resumes immediately without keeping hot
+  // `pointermove` listeners attached during normal active use.
+  useEffect(() => {
+    if (!focused || !effectiveIdle) return;
+    const wake = () => {
+      checkEpochRef.current += 1;
+      activeSinceRef.current = Date.now();
+      setIdleState({ focused: true, idle: false });
+    };
+    const options = { capture: true, passive: true, once: true } as const;
+    for (const type of WAKE_EVENTS) document.addEventListener(type, wake, options);
+    return () => {
+      for (const type of WAKE_EVENTS) document.removeEventListener(type, wake, options);
+    };
+  }, [focused, effectiveIdle]);
+
+  return effectiveIdle;
 }
 
 const UNKNOWN_POWER: DesktopPowerState = {
@@ -462,7 +553,6 @@ function useBackdropConditions(input: {
   readonly tooHeavy: boolean;
   readonly slowdown: number;
   readonly artShown: boolean;
-  readonly working: number;
   /** Phones never animate the art (battery): one frame, drawn for the phone's screen. */
   readonly phone: boolean;
 }): BackdropConditions {
@@ -470,7 +560,7 @@ function useBackdropConditions(input: {
   const documentVisible = useDocumentVisible();
   const focused = useWindowFocused();
   const busy = useLayoutBusy();
-  const idle = useIdle(input.working);
+  const idle = useBackdropIdle(focused);
   const power = usePowerState();
   const motion =
     input.motionSetting === "still" || reducedMotion || input.tooHeavy || input.phone
@@ -502,24 +592,53 @@ function useBackdropConditions(input: {
 // ---------------------------------------------------------------------------
 // Activity
 
+interface BackdropActivitySummary {
+  readonly runningKeys: string;
+  readonly working: number;
+  readonly waiting: number;
+}
+
+const backdropActivitySummaryCache = new WeakMap<
+  ReturnType<typeof selectSidebarThreadsAcrossEnvironments>,
+  BackdropActivitySummary
+>();
+
+/**
+ * Memoized by the sidebar thread array identity (which `selectSidebarThreadsAcrossEnvironments`
+ * keeps stable across streaming text flushes) so high-frequency message deltas do not rescan,
+ * filter, sort, and join every thread on every store notification.
+ */
+export function selectBackdropActivitySummary(state: AppState): BackdropActivitySummary {
+  const threads = selectSidebarThreadsAcrossEnvironments(state);
+  const cached = backdropActivitySummaryCache.get(threads);
+  if (cached !== undefined) return cached;
+  const running: string[] = [];
+  let waiting = 0;
+  for (const thread of threads) {
+    if (isSidebarThreadRunning(thread)) {
+      running.push(`${thread.environmentId}:${thread.id}`);
+    }
+    if (thread.hasPendingApprovals || thread.hasPendingUserInput) {
+      waiting += 1;
+    }
+  }
+  running.sort();
+  const computed: BackdropActivitySummary = {
+    runningKeys: running.join("|"),
+    working: running.length,
+    waiting,
+  };
+  backdropActivitySummaryCache.set(threads, computed);
+  return computed;
+}
+
 /**
  * Agents working and waiting across every connected computer, and a pulse
  * that counts up whenever a thread stops working: the same running set the
  * desktop's Dock badge watches for finished work (routes/__root.tsx).
  */
 function useBackdropActivity(): { activity: BackdropActivity; pulse: number } {
-  const runningKeys = useStore((state) =>
-    selectRunningSidebarThreadsAcrossEnvironments(state)
-      .map((thread) => `${thread.environmentId}:${thread.id}`)
-      .toSorted()
-      .join("|"),
-  );
-  const waiting = useStore(
-    (state) =>
-      selectSidebarThreadsAcrossEnvironments(state).filter(
-        (thread) => thread.hasPendingApprovals || thread.hasPendingUserInput,
-      ).length,
-  );
+  const { runningKeys, working, waiting } = useStore(selectBackdropActivitySummary);
   const [pulse, setPulse] = useState(0);
   const previousRef = useRef(runningKeys);
   useEffect(() => {
@@ -529,7 +648,6 @@ function useBackdropActivity(): { activity: BackdropActivity; pulse: number } {
     const now = new Set(runningKeys === "" ? [] : runningKeys.split("|"));
     if (previous.split("|").some((key) => !now.has(key))) setPulse((count) => count + 1);
   }, [runningKeys]);
-  const working = runningKeys === "" ? 0 : runningKeys.split("|").length;
   const activity = useMemo(() => ({ working, waiting }), [working, waiting]);
   return { activity, pulse };
 }

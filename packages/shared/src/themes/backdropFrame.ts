@@ -111,8 +111,8 @@ export const BACKDROP_FRAME_CONTENT_SECURITY_POLICY =
  *   `maxFrameDevicePixels` (a 4K screen's worth).
  */
 export const BACKDROP_RUNTIME_TIMING: BackdropRuntimeTiming = {
-  idleFps: 10,
-  workingFps: 15,
+  idleFps: 4,
+  workingFps: 6,
   batteryFps: 20,
   burstMs: 2_000,
   busyResumeMs: 400,
@@ -132,7 +132,7 @@ export const BACKDROP_RUNTIME_TIMING: BackdropRuntimeTiming = {
   energyMediumMsPerSecond: 15,
   energyHeavyMsPerSecond: 60,
   maxFrameDevicePixels: 3_840 * 2_160,
-  maxFrameDpr: 2,
+  maxFrameDpr: 1.5,
   minFps: 1,
 };
 

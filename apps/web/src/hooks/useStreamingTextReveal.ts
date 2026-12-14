@@ -1,6 +1,8 @@
 import { ASSISTANT_STREAM_FLUSH_INTERVAL_MS } from "@threadlines/shared/threadLimits";
 import { type RefObject, useLayoutEffect, useRef, useState } from "react";
 
+import { isPageAttended, onPageAttentionChange } from "../lib/pageAttention";
+
 /**
  * Reveals streamed assistant text at a steady per-frame pace instead of in the
  * lumps the server flushes (one every ASSISTANT_STREAM_FLUSH_INTERVAL_MS). The
@@ -183,6 +185,7 @@ class RevealMask {
   private entriesMasked = false;
   private blocksMasked = false;
   private readonly observer: MutationObserver;
+  private readonly stopAttention: () => void;
 
   constructor(
     readonly container: HTMLElement,
@@ -192,17 +195,46 @@ class RevealMask {
   ) {
     this.observer = new MutationObserver((records) => this.sync(records));
     this.observer.observe(container, { childList: true, characterData: true, subtree: true });
+    this.stopAttention = onPageAttentionChange(() => {
+      if (this.disposed) return;
+      if (!isPageAttended()) {
+        this.settleUnattended();
+      } else {
+        this.sync();
+      }
+    });
     this.sync();
   }
 
   dispose() {
     if (this.disposed) return;
     this.disposed = true;
+    this.stopAttention();
     const mutatedTextNodes = this.drainMutatedTextNodes();
     this.observer.disconnect();
     if (this.frame !== null) cancelAnimationFrame(this.frame);
     this.frame = null;
     this.restoreAll(mutatedTextNodes);
+  }
+
+  private settleUnattended(mutatedTextNodes?: ReadonlySet<Text>) {
+    if (this.disposed) return;
+    if (this.frame !== null) {
+      cancelAnimationFrame(this.frame);
+      this.frame = null;
+    }
+    this.lastFrameAt = null;
+    this.drain = null;
+    this.wasStreaming = false;
+    this.awaitingDeferredSettle = false;
+    this.collect(mutatedTextNodes ?? this.drainMutatedTextNodes());
+    this.shown = this.total;
+    this.apply();
+    this.observer.takeRecords();
+    this.setActive(false);
+    if (!this.isStreaming()) {
+      this.onSettled();
+    }
   }
 
   private drainMutatedTextNodes(records?: ReadonlyArray<MutationRecord>): Set<Text> {
@@ -225,9 +257,14 @@ class RevealMask {
   /** Re-reads the DOM after React (or a deferred render) committed new text. */
   sync(records?: ReadonlyArray<MutationRecord>) {
     if (this.disposed) return;
+    const mutatedTextNodes = this.drainMutatedTextNodes(records);
+    if (!isPageAttended()) {
+      this.settleUnattended(mutatedTextNodes);
+      return;
+    }
     const now = performance.now();
     const previousTotal = this.total;
-    this.collect(this.drainMutatedTextNodes(records));
+    this.collect(mutatedTextNodes);
 
     const streaming = this.isStreaming();
     if (this.shown === null) {
