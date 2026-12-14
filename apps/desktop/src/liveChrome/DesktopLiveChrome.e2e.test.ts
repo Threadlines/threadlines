@@ -1,10 +1,10 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 
+import { chromium } from "playwright-core";
 import { describe, expect, it, vi } from "vitest";
 
 import { DesktopControlRuntime } from "../computerUse/DesktopControlServer.ts";
@@ -17,6 +17,9 @@ import { buildExcludedThreadlinesOrigins } from "./urlSanitizer.ts";
 function findChromeForTestingBinary(): string | null {
   const fromEnv = process.env.CHROME_FOR_TESTING_BIN?.trim();
   if (fromEnv && fs.existsSync(fromEnv)) return fromEnv;
+
+  const installed = chromium.executablePath();
+  if (fs.existsSync(installed)) return installed;
 
   const cacheRoots = [
     path.join(os.homedir(), "Library", "Caches", "ms-playwright"),
@@ -60,6 +63,8 @@ function findChromeForTestingBinary(): string | null {
 }
 
 const CHROME_BIN = findChromeForTestingBinary();
+// Short paths keep the macOS SingletonSocket within its length limit.
+const chromeTemp = process.platform === "darwin" ? "/tmp" : os.tmpdir();
 
 const testCaller = {
   desktopLaunchId: "launch_chrome_e2e",
@@ -138,9 +143,7 @@ describe("DesktopLiveChrome live Chrome for Testing e2e", () => {
   it.skipIf(CHROME_BIN === null)(
     "enforces DevToolsActivePort discovery, Threadlines origin exclusion, single-tab boundaries, iframe/occlusion blocks, SSO popup stripping, origin release, and disconnect OUTCOME_UNKNOWN",
     async () => {
-      // Keep userDataDir path short under /tmp so macOS SingletonSocket stays well under 104 bytes.
-      const userDataDir = path.join("/tmp", `tl-cft-${crypto.randomBytes(4).toString("hex")}`);
-      fs.mkdirSync(userDataDir, { recursive: true });
+      const userDataDir = fs.mkdtempSync(path.join(chromeTemp, "tl-cft-"));
 
       let serverA: http.Server | null = null;
       let serverB: http.Server | null = null;
@@ -290,7 +293,6 @@ describe("DesktopLiveChrome live Chrome for Testing e2e", () => {
         portA = (serverA.address() as { port: number }).port;
 
         // Spawn real Chrome for Testing with DevToolsActivePort written to userDataDir.
-        // Force short TMPDIR=/tmp so macOS SingletonSocket stays well below the 104-byte sun_path limit.
         let chromeStderr = "";
         chromeProc = spawn(
           CHROME_BIN!,
@@ -302,11 +304,11 @@ describe("DesktopLiveChrome live Chrome for Testing e2e", () => {
             "--no-default-browser-check",
             "--disable-popup-blocking",
             "--window-size=1024,768",
-            `http://localhost:${portA}/app?session=TOP_SECRET_SESSION`,
+            "about:blank",
           ],
           {
             stdio: ["ignore", "pipe", "pipe"],
-            env: { ...process.env, TMPDIR: "/tmp" },
+            env: { ...process.env, TMPDIR: chromeTemp },
           },
         );
         chromeProc.stdout?.resume();
@@ -324,11 +326,15 @@ describe("DesktopLiveChrome live Chrome for Testing e2e", () => {
           );
         }
 
-        // Open the additional test tabs via CDP (headless Chrome rejects multiple CLI target URLs).
+        // On Windows the startup tab can list the requested URL without loading it.
+        // Open every fixture through CDP once Chrome is ready.
         const parsedPort = parseDevToolsActivePort(activePortRaw);
         expect(parsedPort.ok).toBe(true);
         const setupClient = await CdpClient.connect(parsedPort.ok ? parsedPort.wsUrl : "");
         try {
+          await setupClient.send("Target.createTarget", {
+            url: `http://localhost:${portA}/app?session=TOP_SECRET_SESSION`,
+          });
           await setupClient.send("Target.createTarget", {
             url: `http://localhost:${portA}/clean-form`,
           });
@@ -829,6 +835,39 @@ describe("DesktopLiveChrome live Chrome for Testing e2e", () => {
         });
         expect(typedSummary.json.ok).toBe(true);
 
+        const readSummary = () =>
+          cleanClient.send(
+            "Runtime.evaluate",
+            { expression: 'document.getElementById("summary").value', returnByValue: true },
+            cleanSession.sessionId,
+          );
+        expect(await readSummary()).toMatchObject({ result: { value: "Ship Phase 2" } });
+
+        const press = async (key: string, modifiers: string[]) => {
+          const response = await postJson(endpoint.url, "/v1/chrome/op", endpoint.token, {
+            grantId: cleanGrant.grantId,
+            caller: testCaller,
+            op: {
+              op: "press",
+              key,
+              modifiers,
+              expectedGeneration: cleanSnapRes.documentGeneration,
+            },
+          });
+          expect(response.json.ok).toBe(true);
+        };
+        await press("a", [process.platform === "darwin" ? "Meta" : "Control"]);
+        await press("s", ["Shift"]);
+        if (process.platform === "darwin") {
+          await press("z", ["Meta"]);
+          expect(await readSummary()).toMatchObject({ result: { value: "Ship Phase 2" } });
+          await press("z", ["Meta", "Shift"]);
+          expect(await readSummary()).toMatchObject({ result: { value: "S" } });
+        }
+
+        await press("1", ["Shift"]);
+        expect(await readSummary()).toMatchObject({ result: { value: "S!" } });
+
         const selectedPriority = await postJson(endpoint.url, "/v1/chrome/op", endpoint.token, {
           grantId: cleanGrant.grantId,
           caller: testCaller,
@@ -847,7 +886,7 @@ describe("DesktopLiveChrome live Chrome for Testing e2e", () => {
           op: { op: "snapshot" },
         });
         const verifyCleanText = (verifyClean.json.result as typeof snap1Res).ariaSnapshot;
-        expect(verifyCleanText).toContain("Ship Phase 2");
+        expect(verifyCleanText).toContain("S!");
 
         // Typing into a focus-redirecting field with clear:true must fail with TARGET_NOT_FOCUSED and preserve Protected Draft.
         const redirectRef = findRefForLine(verifyCleanText, "Redirecting Input");
@@ -1024,7 +1063,7 @@ describe("DesktopLiveChrome live Chrome for Testing e2e", () => {
             await new Promise<void>((resolve) => srv.close(() => resolve()));
           }
         }
-        fs.rmSync(userDataDir, { recursive: true, force: true });
+        fs.rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
       }
     },
     45_000,
@@ -1033,8 +1072,7 @@ describe("DesktopLiveChrome live Chrome for Testing e2e", () => {
   it.skipIf(CHROME_BIN === null)(
     "opens a background tab locked to origin, navigates same-origin with generation bump and indicators, blocks cross-origin navigate, and revokes (leaving tab open) on cross-origin redirect",
     async () => {
-      const userDataDir = path.join("/tmp", `tl-cft-open-${crypto.randomBytes(4).toString("hex")}`);
-      fs.mkdirSync(userDataDir, { recursive: true });
+      const userDataDir = fs.mkdtempSync(path.join(chromeTemp, "tl-cft-"));
 
       let serverA: http.Server | null = null;
       let serverB: http.Server | null = null;
@@ -1101,7 +1139,7 @@ describe("DesktopLiveChrome live Chrome for Testing e2e", () => {
             "about:blank",
           ],
           {
-            env: { ...process.env, TMPDIR: "/tmp" },
+            env: { ...process.env, TMPDIR: chromeTemp },
             stdio: ["ignore", "pipe", "pipe"],
           },
         );
@@ -1419,7 +1457,7 @@ describe("DesktopLiveChrome live Chrome for Testing e2e", () => {
             await new Promise<void>((resolve) => srv.close(() => resolve()));
           }
         }
-        fs.rmSync(userDataDir, { recursive: true, force: true });
+        fs.rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
       }
     },
     45_000,

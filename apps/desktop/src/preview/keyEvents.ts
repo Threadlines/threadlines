@@ -143,3 +143,43 @@ export function toCdpKeyDefinition(key: string): CdpKeyDefinition {
 
   return { key, code: "", windowsVirtualKeyCode: key.charCodeAt(0), text: key };
 }
+
+// Match the US physical keys used by toCdpKeyDefinition.
+const SHIFTED_KEYS = new Map(
+  Array.from("`1234567890-=[]\\;',./", (key, index) => [key, '~!@#$%^&*()_+{}|:"<>?'[index]!]),
+);
+
+// CDP skips the macOS menu that normally supplies these editing commands.
+// Keep clipboard access out of synthetic key presses.
+function macEditingCommand(code: string, modifiers: number) {
+  if (modifiers === toCdpModifierBitmask(["Meta"])) {
+    if (code === "KeyA") return "selectAll";
+    if (code === "KeyZ") return "undo";
+  }
+  if (code === "KeyZ" && modifiers === toCdpModifierBitmask(["Meta", "Shift"])) return "redo";
+  return undefined;
+}
+
+export function cdpKeyPress(
+  key: string,
+  modifiers: ReadonlyArray<PreviewKeyModifier> = [],
+  platform: NodeJS.Platform = process.platform,
+) {
+  const shifted = modifiers.includes("Shift")
+    ? (SHIFTED_KEYS.get(key) ?? (/^[a-z]$/.test(key) ? key.toUpperCase() : key))
+    : key;
+  const { text, ...definition } = toCdpKeyDefinition(shifted);
+  const fields = { ...definition, modifiers: toCdpModifierBitmask(modifiers) };
+  const shortcut = modifiers.some((modifier) => modifier !== "Shift");
+  const command =
+    platform === "darwin" ? macEditingCommand(definition.code, fields.modifiers) : undefined;
+  return {
+    down: {
+      type: "keyDown",
+      ...fields,
+      ...(shortcut || text === undefined ? {} : { text }),
+      ...(command === undefined ? {} : { commands: [command] }),
+    },
+    up: { type: "keyUp", ...fields },
+  };
+}

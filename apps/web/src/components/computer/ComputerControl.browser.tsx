@@ -35,11 +35,16 @@ import {
   resetServerStateForTests,
   setServerConfigSnapshot,
 } from "../../rpc/serverState";
+import { SettingsAvailabilityProvider } from "../settings/settingsPlaceAvailability";
 import { ComputerSettingsPanel } from "../settings/ComputerSettings";
 import { ToastProvider } from "../ui/toast";
 import { ComputerApprovalCard } from "./ComputerApprovalCard";
 import { ComputerLiveControlRows, grantTargetText } from "./ComputerLiveControlRows";
-import { resetComputerStateForTests, selectThreadComputerControl } from "./computerState";
+import {
+  resetComputerStateForTests,
+  selectThreadComputerControl,
+  useThreadComputerControl,
+} from "./computerState";
 
 const MAC = EnvironmentId.make("environment-computer-control");
 const THREAD = ThreadId.make("thread-computer-control");
@@ -165,6 +170,7 @@ describe("Computer & Chrome", () => {
       capabilities: { repositoryIdentity: true, computerControl: true },
     });
     __setEnvironmentApiOverrideForTests(MAC, {
+      dictation: { subscribeStatus: () => () => undefined },
       computer: {
         ...computerApi,
         subscribeState: (listener: (next: ComputerControlStatus) => void) => {
@@ -186,6 +192,78 @@ describe("Computer & Chrome", () => {
   });
 
   describe("Settings page", () => {
+    it("offers Chrome on Windows without Mac permissions and lets the user stop a shared tab", async () => {
+      const config = serverConfig({ enableChromeControl: true });
+      const environment = {
+        ...config.environment,
+        label: "Windows",
+        platform: { os: "windows", arch: "x64" } as const,
+      };
+      writePrimaryEnvironmentDescriptor(environment);
+      setServerConfigSnapshot({ ...config, environment });
+      status = {
+        ...BASE_STATUS,
+        enableComputerUse: false,
+        chromeBrowsers: [
+          { id: "chrome", label: "Google Chrome", status: "toggle_off" },
+          { id: "edge", label: "Microsoft Edge", status: "permission_denied" },
+        ],
+        activeGrants: [
+          {
+            grantId: "windows-tab",
+            kind: "chrome_tab",
+            threadId: THREAD,
+            participantId: null,
+            agentLabel: "Codex",
+            targetLabel: "Orders",
+            approvedOrigin: "https://shop.example.com",
+            status: "active",
+            expiresAtMs: Date.now() + 15_000,
+          },
+        ],
+      };
+      function WindowsThread() {
+        const control = useThreadComputerControl(environment.environmentId, THREAD);
+        return (
+          control && (
+            <ComputerLiveControlRows environmentId={environment.environmentId} control={control} />
+          )
+        );
+      }
+      const screen = await mountInRouter(
+        <SettingsAvailabilityProvider
+          surface="full"
+          host={{ searchActive: false, searchSession: 0 }}
+        >
+          <ComputerSettingsPanel />
+          <WindowsThread />
+        </SettingsAvailabilityProvider>,
+      );
+      const toggle = page.getByRole("switch", { name: "Control real Chrome" });
+      await expect.element(toggle).toBeEnabled();
+      expect(document.querySelector('[data-place="computer.mac"]')).toBeNull();
+      expect(document.querySelector('[data-place="computer.apps"]')).toBeNull();
+      await expect.element(page.getByText(/Check that your Windows account/)).toBeVisible();
+      await expect.element(page.getByText(/chrome:\/\/inspect/)).toBeVisible();
+      await page.getByRole("button", { name: "Stop", exact: true }).click();
+      await vi.waitFor(() =>
+        expect(computerApi.stopGrant).toHaveBeenCalledWith({
+          grantId: "windows-tab",
+          reason: "USER_STOP",
+        }),
+      );
+      await toggle.click();
+      await vi.waitFor(() =>
+        expect(updateServerSettings).toHaveBeenCalledWith({ enableChromeControl: false }),
+      );
+      await expect.element(toggle).toHaveAttribute("aria-checked", "false");
+      await toggle.click();
+      await vi.waitFor(() =>
+        expect(updateServerSettings).toHaveBeenCalledWith({ enableChromeControl: true }),
+      );
+      await screen.unmount();
+    });
+
     it("shows permission and browser readiness, and saves toggles and app lists", async () => {
       setServerConfigSnapshot(
         serverConfig({
