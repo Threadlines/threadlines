@@ -437,6 +437,8 @@ export function createMockEnvironmentApi(input: {
     orchestration: {
       dispatchCommand: input.dispatchCommand,
       warmUpTurn: input.warmUpTurn ?? (async () => undefined),
+      setChoiceDraft: async () => null,
+      subscribeChoiceDraft: () => () => undefined,
       warmUpStandby: input.warmUpStandby ?? (async () => undefined),
       getTurnDiff: (() => {
         throw new Error("Not implemented in browser test.");
@@ -2049,6 +2051,7 @@ export function createSnapshotWithSecondaryProject(options?: {
 }
 
 export function createSnapshotWithPendingUserInput(options?: {
+  choice?: boolean;
   isBlocking?: boolean;
   running?: boolean;
   signIn?: boolean;
@@ -2092,14 +2095,21 @@ export function createSnapshotWithPendingUserInput(options?: {
               : {}),
             activities: [
               {
-                id: EventId.make("activity-user-input-requested"),
+                id: EventId.make(
+                  options?.choice
+                    ? "ask-choice:req-browser-user-input"
+                    : "activity-user-input-requested",
+                ),
                 tone: "info",
                 kind: "user-input.requested",
                 summary: "User input requested",
                 payload: {
                   requestId: "req-browser-user-input",
-                  isBlocking: options?.isBlocking ?? true,
-                  ...(options?.canLeaveUnanswered ? { canLeaveUnanswered: true } : {}),
+                  isBlocking: options?.choice ? false : (options?.isBlocking ?? true),
+                  ...(options?.choice ? { responseMode: "message" } : {}),
+                  ...(options?.choice || options?.canLeaveUnanswered
+                    ? { canLeaveUnanswered: true }
+                    : {}),
                   questions: options?.signIn
                     ? [
                         {

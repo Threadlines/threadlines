@@ -440,6 +440,9 @@ import {
   OrchestrationReplayEventsError,
   OrchestrationReplayEventsInput,
   OrchestrationWarmUpTurnInput,
+  ChoiceDraftKey,
+  ChoiceDraftSnapshot,
+  SetChoiceDraftInput,
   OrchestrationRpcSchemas,
 } from "./orchestration.ts";
 import {
@@ -2381,6 +2384,17 @@ export const WsOrchestrationDispatchCommandRpc = Rpc.make(
   },
 );
 
+export const WsSubscribeChoiceDraftRpc = Rpc.make(ORCHESTRATION_WS_METHODS.subscribeChoiceDraft, {
+  payload: ChoiceDraftKey,
+  success: ChoiceDraftSnapshot,
+  stream: true,
+});
+
+export const WsSetChoiceDraftRpc = Rpc.make(ORCHESTRATION_WS_METHODS.setChoiceDraft, {
+  payload: SetChoiceDraftInput,
+  success: Schema.NullOr(Schema.Int),
+});
+
 export const WsOrchestrationWarmUpTurnRpc = Rpc.make(ORCHESTRATION_WS_METHODS.warmUpTurn, {
   payload: OrchestrationWarmUpTurnInput,
   success: Schema.Void,
@@ -3659,6 +3673,8 @@ export const WsCoreRpcGroup = RpcGroup.make(
   WsProjectSetupsSubscribeRpc,
   WsOrchestrationDispatchCommandRpc,
   WsOrchestrationWarmUpTurnRpc,
+  WsSubscribeChoiceDraftRpc,
+  WsSetChoiceDraftRpc,
   WsOrchestrationWarmUpStandbyRpc,
   WsOrchestrationGetTurnDiffRpc,
   WsOrchestrationGetFullThreadDiffRpc,

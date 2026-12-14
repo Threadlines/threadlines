@@ -179,6 +179,7 @@ import {
   togglePendingUserInputOptionSelection,
   type PendingUserInputDraftAnswer,
 } from "../pendingUserInput";
+import { usePendingUserInputDraft } from "../hooks/usePendingUserInputDraft";
 import {
   selectEnvironmentState,
   selectProjectsAcrossEnvironments,
@@ -1407,11 +1408,6 @@ export default function ChatView(props: ChatViewProps) {
   >([]);
   const interruptInFlightTurnByThreadRef = useRef(new Map<ThreadId, TurnId | null>());
   const backgroundWorkStopInFlightRef = useRef(new Set<ThreadId>());
-  const [pendingUserInputAnswersByRequestId, setPendingUserInputAnswersByRequestId] = useState<
-    Record<string, Record<string, PendingUserInputDraftAnswer>>
-  >({});
-  const [pendingUserInputQuestionIndexByRequestId, setPendingUserInputQuestionIndexByRequestId] =
-    useState<Record<string, number>>({});
   const [terminalFocusRequestId, setTerminalFocusRequestId] = useState(0);
   const [pullRequestDialogState, setPullRequestDialogState] =
     useState<PullRequestDialogState | null>(null);
@@ -2507,17 +2503,16 @@ export default function ChatView(props: ChatViewProps) {
     [pendingUserInputs, replyingInChatTo],
   );
   const activePendingUserInput = composerPendingUserInputs[0] ?? null;
-  const activePendingDraftAnswers = useMemo(
-    () =>
-      activePendingUserInput
-        ? (pendingUserInputAnswersByRequestId[activePendingUserInput.requestId] ??
-          EMPTY_PENDING_USER_INPUT_ANSWERS)
-        : EMPTY_PENDING_USER_INPUT_ANSWERS,
-    [activePendingUserInput, pendingUserInputAnswersByRequestId],
+  const {
+    answers: activePendingDraftAnswers,
+    questionIndex: activePendingQuestionIndex,
+    setQuestionIndex: setActivePendingUserInputQuestionIndex,
+    editAnswer: editPendingAnswer,
+  } = usePendingUserInputDraft(
+    activeThreadRef,
+    replyingInChatTo ?? activePendingUserInput,
+    pendingUserInputs,
   );
-  const activePendingQuestionIndex = activePendingUserInput
-    ? (pendingUserInputQuestionIndexByRequestId[activePendingUserInput.requestId] ?? 0)
-    : 0;
   const activePendingProgress = useMemo(
     () =>
       activePendingUserInput
@@ -6200,11 +6195,7 @@ export default function ChatView(props: ChatViewProps) {
         return;
       }
       if (trimmed.length === 0) return;
-      const response = chatReplyResponse(
-        replyingInChatTo.questions,
-        pendingUserInputAnswersByRequestId[replyingInChatTo.requestId] ??
-          EMPTY_PENDING_USER_INPUT_ANSWERS,
-      );
+      const response = chatReplyResponse(replyingInChatTo.questions, activePendingDraftAnswers);
       if (!response) return;
       // Watched from before it goes: the agent may refuse it before the send
       // returns, and then the reply comes back to the box (sentChatRepliesRef).
@@ -8687,67 +8678,27 @@ export default function ChatView(props: ChatViewProps) {
     [activeThreadId, environmentId, setThreadError],
   );
 
-  const setActivePendingUserInputQuestionIndex = useCallback(
-    (nextQuestionIndex: number) => {
-      if (!activePendingUserInput) {
-        return;
-      }
-      setPendingUserInputQuestionIndexByRequestId((existing) => ({
-        ...existing,
-        [activePendingUserInput.requestId]: nextQuestionIndex,
-      }));
-    },
-    [activePendingUserInput],
-  );
-
   const onSelectActivePendingUserInputOption = useCallback(
     (questionId: string, optionLabel: string) => {
-      if (!activePendingUserInput) {
-        return;
-      }
-      setPendingUserInputAnswersByRequestId((existing) => {
-        const question =
-          (activePendingProgress?.activeQuestion?.id === questionId
-            ? activePendingProgress.activeQuestion
-            : undefined) ??
-          activePendingUserInput.questions.find((entry) => entry.id === questionId);
-        if (!question) {
-          return existing;
-        }
-
-        return {
-          ...existing,
-          [activePendingUserInput.requestId]: {
-            ...existing[activePendingUserInput.requestId],
-            [questionId]: togglePendingUserInputOptionSelection(
-              question,
-              existing[activePendingUserInput.requestId]?.[questionId],
-              optionLabel,
-            ),
-          },
-        };
-      });
+      const question = activePendingUserInput?.questions.find((entry) => entry.id === questionId);
+      if (!question) return;
+      editPendingAnswer(questionId, (previous) =>
+        togglePendingUserInputOptionSelection(question, previous, optionLabel),
+      );
     },
-    [activePendingProgress?.activeQuestion, activePendingUserInput],
+    [activePendingUserInput, editPendingAnswer],
   );
 
   const onChangeActivePendingUserInputCustomAnswer = useCallback(
     (questionId: string, value: string) => {
-      if (!activePendingUserInput) {
-        return;
-      }
-      setPendingUserInputAnswersByRequestId((existing) => ({
-        ...existing,
-        [activePendingUserInput.requestId]: {
-          ...existing[activePendingUserInput.requestId],
-          [questionId]: setPendingUserInputCustomAnswer(
-            existing[activePendingUserInput.requestId]?.[questionId],
-            value,
-          ),
-        },
-      }));
+      if (!activePendingUserInput) return;
+      editPendingAnswer(
+        questionId,
+        (previous) => setPendingUserInputCustomAnswer(previous, value),
+        true,
+      );
     },
-    [activePendingUserInput],
+    [activePendingUserInput, editPendingAnswer],
   );
 
   const onAdvanceActivePendingUserInput = useCallback(() => {
@@ -8780,13 +8731,7 @@ export default function ChatView(props: ChatViewProps) {
       ...activePendingDraftAnswers,
       [question.id]: SKIPPED_PENDING_USER_INPUT_DRAFT,
     };
-    setPendingUserInputAnswersByRequestId((existing) => ({
-      ...existing,
-      [activePendingUserInput.requestId]: {
-        ...existing[activePendingUserInput.requestId],
-        [question.id]: SKIPPED_PENDING_USER_INPUT_DRAFT,
-      },
-    }));
+    editPendingAnswer(question.id, () => SKIPPED_PENDING_USER_INPUT_DRAFT);
     if (!activePendingProgress.isLastQuestion) {
       setActivePendingUserInputQuestionIndex(activePendingProgress.questionIndex + 1);
       return;
@@ -8807,6 +8752,7 @@ export default function ChatView(props: ChatViewProps) {
     activePendingDraftAnswers,
     activePendingProgress,
     activePendingUserInput,
+    editPendingAnswer,
     onRespondToUserInput,
     setActivePendingUserInputQuestionIndex,
   ]);

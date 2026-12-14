@@ -12,6 +12,7 @@ import {
   type UserInputUnansweredReason,
 } from "@threadlines/contracts";
 import {
+  choiceActivityId,
   collectOpenPendingRequests,
   PENDING_REQUEST_EXPIRED_REASON,
   PENDING_REQUEST_USER_MESSAGE_REASON,
@@ -27,7 +28,7 @@ export {
   isQuestionAnswerMessageId,
 } from "@threadlines/shared/queuedFollowUps";
 
-export const choiceActivityId = (requestId: string) => EventId.make(`ask-choice:${requestId}`);
+export { choiceActivityId };
 
 /** Read durable questions so message replies survive a provider process restart. */
 export const readRequestedUserInput = decodeRequestedInput;

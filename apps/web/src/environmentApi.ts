@@ -240,6 +240,8 @@ export function createEnvironmentApi(rpcClient: WsRpcClient): EnvironmentApi {
     orchestration: {
       dispatchCommand: rpcClient.orchestration.dispatchCommand,
       warmUpTurn: rpcClient.orchestration.warmUpTurn,
+      setChoiceDraft: rpcClient.orchestration.setChoiceDraft,
+      subscribeChoiceDraft: rpcClient.orchestration.subscribeChoiceDraft,
       warmUpStandby: rpcClient.orchestration.warmUpStandby,
       getTurnDiff: rpcClient.orchestration.getTurnDiff,
       getFullThreadDiff: rpcClient.orchestration.getFullThreadDiff,

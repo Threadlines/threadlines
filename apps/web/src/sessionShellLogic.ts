@@ -24,6 +24,7 @@ import {
   APPROVAL_ACTIVITY_KINDS,
   USER_INPUT_ACTIVITY_KINDS,
   approvalRequestKindFromRequestType,
+  choiceActivityId,
   collectOpenPendingRequests,
 } from "@threadlines/shared/pendingRequests";
 import { compareTranscriptPosition } from "@threadlines/shared/transcriptOrder";
@@ -107,6 +108,8 @@ export interface PendingUserInput {
   createdAt: string;
   questions: ReadonlyArray<UserInputQuestion>;
   elicitation?: McpElicitation;
+  /** The host's ask_choice card, whose draft other devices can see. */
+  isChoice?: true;
   /** False when the agent keeps working while the question is open. Absent
    *  means the turn is paused on the answer. */
   isBlocking?: boolean;
@@ -490,6 +493,9 @@ export function derivePendingUserInputs(
             requestId: ApprovalRequestId.make(requestId),
             createdAt: activity.createdAt,
             questions: questions ?? [],
+            ...(!elicitation && activity.id === choiceActivityId(requestId)
+              ? { isChoice: true as const }
+              : {}),
             ...(elicitation ? { elicitation } : {}),
             ...(typeof payload?.isBlocking === "boolean" ? { isBlocking: payload.isBlocking } : {}),
             ...(payload?.canLeaveUnanswered === true && !elicitation

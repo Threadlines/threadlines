@@ -68,6 +68,8 @@ export const ORCHESTRATION_WS_METHODS = {
   measureDeletedThreadRecovery: "orchestration.measureDeletedThreadRecovery",
   subscribeShell: "orchestration.subscribeShell",
   subscribeThread: "orchestration.subscribeThread",
+  subscribeChoiceDraft: "orchestration.subscribeChoiceDraft",
+  setChoiceDraft: "orchestration.setChoiceDraft",
   warmUpTurn: "orchestration.warmUpTurn",
   warmUpStandby: "orchestration.warmUpStandby",
 } as const;
@@ -3896,6 +3898,37 @@ export const OrchestrationShellStreamItem = Schema.Union([
   OrchestrationShellStreamEvent,
 ]);
 export type OrchestrationShellStreamItem = typeof OrchestrationShellStreamItem.Type;
+
+/** Drafts live only on the host. They never enter the thread event log. */
+export const ChoiceDraftKey = Schema.Struct({
+  threadId: ThreadId,
+  requestId: ApprovalRequestId,
+});
+export type ChoiceDraftKey = typeof ChoiceDraftKey.Type;
+
+export const ChoiceDraftAnswer = Schema.Struct({
+  // Keep the full card text, including whitespace while the user is typing.
+  customAnswer: Schema.optionalKey(Schema.String),
+  selectedOptionLabels: Schema.optionalKey(
+    Schema.Array(TrimmedNonEmptyString).check(Schema.isMaxLength(12)),
+  ),
+  skipped: Schema.optionalKey(Schema.Boolean),
+});
+export type ChoiceDraftAnswer = typeof ChoiceDraftAnswer.Type;
+
+export const SetChoiceDraftInput = Schema.Struct({
+  ...ChoiceDraftKey.fields,
+  questionId: TrimmedNonEmptyString,
+  answer: ChoiceDraftAnswer,
+});
+export type SetChoiceDraftInput = typeof SetChoiceDraftInput.Type;
+
+/** Each update replaces one question. Subscribers always receive the whole card. */
+export const ChoiceDraftSnapshot = Schema.Struct({
+  revision: NonNegativeInt,
+  answers: Schema.Record(Schema.String, ChoiceDraftAnswer),
+});
+export type ChoiceDraftSnapshot = typeof ChoiceDraftSnapshot.Type;
 
 export const OrchestrationSubscribeThreadInput = Schema.Struct({
   threadId: ThreadId,
