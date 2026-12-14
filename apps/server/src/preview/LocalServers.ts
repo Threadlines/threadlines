@@ -183,14 +183,12 @@ export const resolveLocalServerScanContext = (input: {
 
     const threadCwd = resolveThreadWorkingCwd({
       projectCwd: project?.workspaceRoot,
+      projectKind: project?.kind,
+      threadId: thread.id,
       worktreePath: thread.worktreePath,
       effectiveCwd: thread.effectiveCwd,
     });
     const threadBranch = thread.branch ?? null;
-
-    const projectThreads = yield* input.snapshots.value
-      .listThreadShells({ projectIds: [thread.projectId] })
-      .pipe(Effect.orElseSucceed(() => []));
 
     const seenPaths = new Set<string>();
     const projectWorktrees: LocalServerWorktreeEntry[] = [];
@@ -200,16 +198,25 @@ export const resolveLocalServerScanContext = (input: {
       seenPaths.add(path);
       projectWorktrees.push({ path, branch });
     };
-    for (const sibling of projectThreads) {
-      const cwd = resolveThreadWorkingCwd({
-        projectCwd: project?.workspaceRoot,
-        worktreePath: sibling.worktreePath,
-        effectiveCwd: sibling.effectiveCwd,
-      });
-      addWorktree(cwd, sibling.branch ?? null);
-    }
-    if (project?.workspaceRoot !== undefined) {
-      addWorktree(project.workspaceRoot, null);
+    if (project?.kind === "general-chat") {
+      // Each general chat has its own scratch folder; never match servers in
+      // other general chats or in the shared parent directory.
+      addWorktree(threadCwd, null);
+    } else {
+      const projectThreads = yield* input.snapshots.value
+        .listThreadShells({ projectIds: [thread.projectId] })
+        .pipe(Effect.orElseSucceed(() => []));
+      for (const sibling of projectThreads) {
+        const cwd = resolveThreadWorkingCwd({
+          projectCwd: project?.workspaceRoot,
+          worktreePath: sibling.worktreePath,
+          effectiveCwd: sibling.effectiveCwd,
+        });
+        addWorktree(cwd, sibling.branch ?? null);
+      }
+      if (project?.workspaceRoot !== undefined) {
+        addWorktree(project.workspaceRoot, null);
+      }
     }
 
     let threadTerminalPids: ReadonlySet<number> | undefined;

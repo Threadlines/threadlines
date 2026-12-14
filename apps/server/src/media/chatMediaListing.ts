@@ -25,6 +25,7 @@ import {
   splitPathAndPosition,
 } from "@threadlines/shared/chatLinks";
 import { readToolImages, resolveMessagePicturePath } from "@threadlines/shared/chatMedia";
+import { resolveThreadWorkingCwd } from "@threadlines/shared/threadCwd";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -49,7 +50,10 @@ interface ChatMediaListRow {
   readonly mediaId: string;
   readonly threadId: string;
   readonly threadTitle: string;
-  readonly cwd: string | null;
+  readonly effectiveCwd: string | null;
+  readonly worktreePath: string | null;
+  readonly workspaceRoot: string | null;
+  readonly projectKind: string;
   readonly projectRoot: string | null;
   readonly origin: string;
   readonly mediaKind: string;
@@ -90,7 +94,10 @@ export const makeChatMediaListing = Effect.gen(function* () {
         media.media_id AS "mediaId",
         media.thread_id AS "threadId",
         threads.title AS "threadTitle",
-        COALESCE(threads.effective_cwd, threads.worktree_path, projects.workspace_root) AS "cwd",
+        threads.effective_cwd AS "effectiveCwd",
+        threads.worktree_path AS "worktreePath",
+        projects.workspace_root AS "workspaceRoot",
+        projects.kind AS "projectKind",
         -- The chat looks in the project folder too, except in General Chats,
         -- whose folder holds every chat's files.
         CASE WHEN projects.kind = 'general-chat' THEN NULL ELSE projects.workspace_root END
@@ -173,7 +180,14 @@ export const makeChatMediaListing = Effect.gen(function* () {
     const rows = yield* listRows(input);
     const items = rows.flatMap((row) => {
       const ref = parseRef(row.refJson);
-      return ref === null || row.cwd === null ? [] : [{ row, ref, cwd: row.cwd }];
+      const cwd = resolveThreadWorkingCwd({
+        projectCwd: row.workspaceRoot,
+        projectKind: row.projectKind === "general-chat" ? "general-chat" : "workspace",
+        threadId: row.threadId,
+        worktreePath: row.worktreePath,
+        effectiveCwd: row.effectiveCwd,
+      });
+      return ref === null || cwd === null ? [] : [{ row, ref, cwd }];
     });
 
     // Files cited by name, newest first, each looked up once.
@@ -202,9 +216,14 @@ export const makeChatMediaListing = Effect.gen(function* () {
       { concurrency: 4, discard: true },
     );
 
+    const isInsideFolder = (root: string, candidate: string): boolean => {
+      const relative = path.relative(root, candidate);
+      return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+    };
+
     // The file each row names, resolved as the chat resolves it.
     const fileOf = (item: (typeof items)[number]): string | null => {
-      const { ref, cwd } = item;
+      const { row, ref, cwd } = item;
       const file =
         ref.kind === "path"
           ? ref.from === "reply"
@@ -215,7 +234,19 @@ export const makeChatMediaListing = Effect.gen(function* () {
             : ref.kind === "inline" && ref.path
               ? splitPathAndPosition(resolvePathLinkTarget(ref.path, cwd)).path
               : null;
-      return file === null ? null : path.resolve(file);
+      if (file === null) return null;
+      const resolved = path.resolve(file);
+      // A general chat must never traverse into the shared general-chats root
+      // or into another general chat's scratch folder.
+      if (
+        row.projectKind === "general-chat" &&
+        row.workspaceRoot !== null &&
+        isInsideFolder(path.resolve(row.workspaceRoot), resolved) &&
+        !isInsideFolder(path.resolve(cwd), resolved)
+      ) {
+        return null;
+      }
+      return resolved;
     };
     const files = new Map<string, { size: number; version: string } | null>();
     for (const item of items) {

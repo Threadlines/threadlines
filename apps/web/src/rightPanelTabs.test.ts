@@ -53,8 +53,11 @@ describe("availableRightPanelTabs", () => {
       "media",
       "threads",
     ]);
-    // No repository, so no changes and no diff.
-    expect(availableRightPanelTabs({ isGeneralChat: true, isDraft: false })).toEqual(["agents"]);
+    // No repository, so no changes and no diff, while Agents and Media stay available.
+    expect(availableRightPanelTabs({ isGeneralChat: true, isDraft: false })).toEqual([
+      "agents",
+      "media",
+    ]);
     // No turn yet, so no agents, no media and no project board.
     expect(availableRightPanelTabs({ isGeneralChat: false, isDraft: true })).toEqual([
       "sourceControl",

@@ -1179,15 +1179,17 @@ const PersistentThreadTerminalDrawer = memo(function PersistentThreadTerminalDra
       project
         ? resolveThreadWorkingCwd({
             projectCwd: project.cwd,
+            projectKind: project.kind,
+            threadId: serverThread?.id ?? null,
             worktreePath,
             effectiveCwd: threadEffectiveCwd,
           })
         : null,
-    [project, threadEffectiveCwd, worktreePath],
+    [project, serverThread, threadEffectiveCwd, worktreePath],
   );
   const runtimeEnv = useMemo(
     () =>
-      project
+      project && project.kind !== "general-chat"
         ? projectScriptRuntimeEnv({
             project: { cwd: project.cwd },
             worktreePath,
@@ -1677,8 +1679,9 @@ export default function ChatView(props: ChatViewProps) {
   const activeProject = useStore(
     useMemo(() => createProjectSelectorByRef(activeProjectRef), [activeProjectRef]),
   );
-  // General Chat threads run in a hidden scratch workspace: source-control,
-  // scripts, and open-in affordances stay hidden even though a project exists.
+  // General Chat threads run in a per-thread scratch workspace: source-control
+  // and project scripts stay hidden, while the scratch folder, browser panel,
+  // Media tab, and plans stay available.
   const isGeneralChatThread = activeProject?.kind === "general-chat";
   // Which surfaces this thread's sidebar offers. Resolved from the same inputs
   // the route uses, so the header's entry points can never land on a tab the
@@ -3247,13 +3250,20 @@ export default function ChatView(props: ChatViewProps) {
   );
 
   const gitCwd = activeProject
-    ? resolveThreadWorkingCwd({
-        projectCwd: activeProject.cwd,
-        worktreePath: activeThread?.worktreePath ?? null,
-        effectiveCwd: activeThread?.effectiveCwd ?? null,
-      })
+    ? isGeneralChatThread && !isServerThread
+      ? null
+      : resolveThreadWorkingCwd({
+          projectCwd: activeProject.cwd,
+          projectKind: activeProject.kind,
+          threadId: activeThread?.id,
+          worktreePath: activeThread?.worktreePath ?? null,
+          effectiveCwd: activeThread?.effectiveCwd ?? null,
+        })
     : null;
-  const gitStatusQuery = useGitStatus({ environmentId, cwd: gitCwd });
+  const gitStatusQuery = useGitStatus({
+    environmentId,
+    cwd: isGeneralChatThread ? null : gitCwd,
+  });
   // A new thread is about to start on this checkout: its upstream is fetched
   // unless that happened in the last half minute, so the header's ↓N says how
   // far behind the remote it really is before the first message goes. Again
@@ -3322,7 +3332,7 @@ export default function ChatView(props: ChatViewProps) {
   // path, so it costs a ref-count rather than a second subscription.
   const projectRootStatusQuery = useGitStatus({
     environmentId,
-    cwd: activeProject?.cwd ?? null,
+    cwd: isGeneralChatThread ? null : (activeProject?.cwd ?? null),
   });
   const keybindings = useServerKeybindings();
   const availableEditors = useServerAvailableEditors();
@@ -3552,7 +3562,11 @@ export default function ChatView(props: ChatViewProps) {
   const activeProjectCwd = activeProject?.cwd ?? null;
   const activeThreadWorktreePath = activeThread?.worktreePath ?? null;
   const activeWorkspaceRoot =
-    activeThread?.effectiveCwd ?? activeThreadWorktreePath ?? activeProjectCwd ?? undefined;
+    gitCwd ??
+    activeThread?.effectiveCwd ??
+    activeThreadWorktreePath ??
+    activeProjectCwd ??
+    undefined;
   // A plan is live while the turn that wrote it is still running: only then do
   // its clocks tick and its current step say what the agent is on.
   const taskPlanLive =
@@ -3655,10 +3669,9 @@ export default function ChatView(props: ChatViewProps) {
       : (activeEnvRuntimeState?.descriptor ?? null);
   // Desktop hosts the local Chromium webview; web and phone clients connect to
   // the thread's desktop browser remotely when the server supports it.
-  // General chats have no project and therefore no dev server to look at.
   const remoteBrowserAvailable =
     !isElectron && activeEnvironmentDescriptor?.capabilities.browserRemotePreview === true;
-  const browserAvailable = (isElectron || remoteBrowserAvailable) && !isGeneralChatThread;
+  const browserAvailable = isElectron || remoteBrowserAvailable;
   const browserOpen = browserAvailable && browserPanelState.open;
   // Find in chat opens for a saved chat whose column is on screen, on any
   // screen but a phone's (a small touch screen); narrow desktop windows keep it.
@@ -3963,8 +3976,9 @@ export default function ChatView(props: ChatViewProps) {
     },
     [activeThreadRef, storeSetTerminalOpen],
   );
+  const terminalAvailable = activeProject !== undefined && (!isGeneralChatThread || isServerThread);
   const toggleTerminalVisibility = useCallback(() => {
-    if (!activeThreadRef) return;
+    if (!activeThreadRef || !terminalAvailable) return;
     const opening = !terminalState.terminalOpen;
     // In sheet mode the right panel covers the chat column the drawer lives
     // in, so a terminal opened behind it would be invisible — close the
@@ -3981,6 +3995,7 @@ export default function ChatView(props: ChatViewProps) {
     rightPanelStateKey,
     setTerminalOpen,
     shouldUseRightPanelSheet,
+    terminalAvailable,
     terminalState.terminalOpen,
   ]);
   const splitTerminal = useCallback(() => {
@@ -4038,7 +4053,7 @@ export default function ChatView(props: ChatViewProps) {
     threadId: activeThread?.id ?? null,
     runs: activeThread?.commandRuns,
     cwd: gitCwd,
-    projectCwd: activeProject?.cwd ?? null,
+    projectCwd: isGeneralChatThread ? gitCwd : (activeProject?.cwd ?? null),
     worktreePath: activeThread?.worktreePath ?? null,
     terminalIds: terminalState.terminalIds,
     focusTerminal: showTerminalTab,
@@ -5713,7 +5728,7 @@ export default function ChatView(props: ChatViewProps) {
   // The terminal's actions as the command palette runs them: a closed drawer
   // opens for Find, and Restart and Kill ask first like the drawer's buttons.
   const runTerminalCommand = useEffectEvent((kind: TerminalCommandKind) => {
-    if (!activeThreadRef || !activeThreadId) return;
+    if (!activeThreadRef || !activeThreadId || !terminalAvailable) return;
     const terminalId = terminalState.activeTerminalId;
     switch (kind) {
       case "toggle":
@@ -5764,11 +5779,12 @@ export default function ChatView(props: ChatViewProps) {
       })),
     [projectScripts, runProjectScript],
   );
-  const terminalHandler = (kind: TerminalCommandKind) => ({
-    // After the palette has closed and handed focus back.
-    afterFocusReturns: true,
-    run: () => runTerminalCommand(kind),
-  });
+  const terminalHandler = (kind: TerminalCommandKind) =>
+    terminalAvailable && {
+      // After the palette has closed and handed focus back.
+      afterFocusReturns: true,
+      run: () => runTerminalCommand(kind),
+    };
   useCommandHandlers({
     "terminal.toggle": terminalHandler("toggle"),
     "terminal.new": terminalHandler("new"),
@@ -5790,8 +5806,8 @@ export default function ChatView(props: ChatViewProps) {
       items: scriptCommandItems,
       placeholder: "Run a script...",
     },
-    // As the header's button: a project thread with a project to browse.
-    "files.browse": !isGeneralChatThread &&
+    // As the header's button: a project thread or saved general chat with a folder to browse.
+    "files.browse": (!isGeneralChatThread || isServerThread) &&
       activeProject !== undefined && {
         run: () => {
           openActiveFileViewer();
@@ -8081,7 +8097,7 @@ export default function ChatView(props: ChatViewProps) {
     environmentId,
     projectId: activeProject?.id ?? null,
     threadId: activeThread?.id ?? null,
-    cwd: gitCwd,
+    cwd: isGeneralChatThread ? null : gitCwd,
     projectCwd: activeProject?.cwd ?? null,
     branch: activeThread?.branch ?? null,
     status: gitStatusQuery.data,
@@ -10077,8 +10093,7 @@ export default function ChatView(props: ChatViewProps) {
     onToggleRail: onToggleRail,
     onOpenSourceTab: onOpenHeaderSourceTab,
     onOpenAgentsTab: onOpenHeaderAgentsTab,
-    onViewProposedPlan:
-      taskProgressProposedPlan !== null && !isGeneralChatThread ? onViewProposedPlan : undefined,
+    onViewProposedPlan: taskProgressProposedPlan !== null ? onViewProposedPlan : undefined,
     onImplementProposedPlan: canImplementProposedPlan ? onImplementProposedPlanInThread : undefined,
     onDismissProposedPlan: canImplementProposedPlan
       ? () => void onDismissProposedPlan()
@@ -10110,9 +10125,12 @@ export default function ChatView(props: ChatViewProps) {
             ? "General chats"
             : activeProject?.name
       }
+      isGeneralChat={isGeneralChatThread}
       isGitRepo={isGitRepo}
-      openInCwd={isGeneralChatThread ? null : gitCwd}
-      projectCwd={isGeneralChatThread ? null : (activeProject?.cwd ?? null)}
+      openInCwd={isGeneralChatThread ? (isServerThread ? gitCwd : null) : gitCwd}
+      projectCwd={
+        isGeneralChatThread ? (isServerThread ? gitCwd : null) : (activeProject?.cwd ?? null)
+      }
       checkoutBranch={gitStatusQuery.data?.refName ?? activeThread.branch ?? null}
       activeProjectScripts={isGeneralChatThread ? undefined : activeProject?.scripts}
       preferredScriptId={
@@ -10120,7 +10138,7 @@ export default function ChatView(props: ChatViewProps) {
       }
       keybindings={keybindings}
       availableEditors={availableEditors}
-      terminalAvailable={activeProject !== undefined}
+      terminalAvailable={terminalAvailable}
       terminalOpen={terminalState.terminalOpen}
       terminalToggleShortcutLabel={terminalToggleShortcutLabel}
       railToggleShortcutLabel={sourceControlPanelShortcutLabel}
@@ -10134,7 +10152,7 @@ export default function ChatView(props: ChatViewProps) {
       liveAgents={headerLiveAgents}
       agentProviderInstanceId={activeProviderInstanceId}
       agentProviderDriverKind={activeProviderDriver}
-      fileBrowserAvailable={!isGeneralChatThread}
+      fileBrowserAvailable={!isGeneralChatThread || isServerThread}
       taskProgress={taskProgress}
       forkContext={forkHeaderContext}
       // The family row under the header says both while it shows.
@@ -10565,7 +10583,9 @@ export default function ChatView(props: ChatViewProps) {
                     keybindings={keybindings}
                     terminalOpen={Boolean(terminalState.terminalOpen)}
                     gitCwd={gitCwd}
-                    canReferenceWorkspaceFiles={!isGeneralChatThread && gitCwd !== null}
+                    canReferenceWorkspaceFiles={
+                      gitCwd !== null && (!isGeneralChatThread || isServerThread)
+                    }
                     promptRef={promptRef}
                     composerAttachmentsRef={composerAttachmentsRef}
                     composerTerminalContextsRef={composerTerminalContextsRef}

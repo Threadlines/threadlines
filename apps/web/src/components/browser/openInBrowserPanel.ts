@@ -116,16 +116,16 @@ export function webLinkClickTarget(
 
 /**
  * Whether a link in this thread can open in its browser panel at all: only in
- * the desktop app, and only once the thread's project is known and is not a
- * General Chat, which has no panel. A right-click menu asks this before
- * offering the panel, so it never lists a choice that does nothing.
+ * the desktop app, and only once the thread's project is known. A right-click
+ * menu asks this before offering the panel, so it never lists a choice that
+ * does nothing.
  */
 export function canOpenInBrowserPanel(threadRef: ScopedThreadRef | null): boolean {
   if (!isElectron || threadRef === null) {
     return false;
   }
   const project = resolveThreadProject(threadRef);
-  return project !== null && project.kind !== "general-chat";
+  return project !== null;
 }
 
 /**
@@ -159,9 +159,8 @@ function resolveThreadProject(
  * Puts a url in the thread's browser panel, opening the panel if it is closed.
  *
  * Returns false when the link cannot be shown here -- an address that is not
- * loadable, a thread whose project is unknown, or a General Chat thread, which
- * has no panel at all -- so the caller can leave the click alone and let the
- * link behave as it always has.
+ * loadable or a thread whose project is unknown -- so the caller can leave the
+ * click alone and let the link behave as it always has.
  */
 export function openUrlInBrowserPanel(threadRef: ScopedThreadRef, rawUrl: string): boolean {
   if (hasNonWebScheme(rawUrl)) {
@@ -173,7 +172,7 @@ export function openUrlInBrowserPanel(threadRef: ScopedThreadRef, rawUrl: string
   }
 
   const project = resolveThreadProject(threadRef);
-  if (project === null || project.kind === "general-chat") {
+  if (project === null) {
     return false;
   }
 

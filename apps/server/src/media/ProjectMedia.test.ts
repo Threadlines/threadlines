@@ -627,4 +627,69 @@ layer("ProjectMedia", (it) => {
       );
     }),
   );
+
+  it.effect(
+    "resolves general chat media inside each chat's own scratch folder when effective_cwd is null",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const messages = yield* ProjectionThreadMessageRepository;
+        const media = yield* ProjectMedia;
+
+        const generalRoot = NodePath.join(repositoryRoot, "general-chats");
+        const chatAThreadId = ThreadId.make("thread-general-a");
+        const chatBThreadId = ThreadId.make("thread-general-b");
+        const chatAFolder = NodePath.join(generalRoot, "threads", chatAThreadId);
+        const chatBFolder = NodePath.join(generalRoot, "threads", chatBThreadId);
+        NodeFs.mkdirSync(chatAFolder, { recursive: true });
+        NodeFs.mkdirSync(chatBFolder, { recursive: true });
+        NodeFs.writeFileSync(NodePath.join(chatAFolder, "chart.png"), "png-a");
+        NodeFs.writeFileSync(NodePath.join(chatBFolder, "secret.png"), "png-b");
+        NodeFs.writeFileSync(NodePath.join(generalRoot, "parent.png"), "png-parent");
+
+        yield* sql`
+          INSERT INTO projection_projects (
+            project_id, kind, title, workspace_root, default_model_selection_json, scripts_json,
+            created_at, updated_at, deleted_at
+          )
+          VALUES ('project-general-chats', 'general-chat', 'General Chats', ${generalRoot}, NULL, '[]',
+            '2026-03-01T00:00:00.000Z', '2026-03-01T00:00:00.000Z', NULL)
+        `;
+        yield* insertThread({
+          threadId: chatAThreadId,
+          projectId: "project-general-chats",
+          title: "Chat A",
+          turns: [],
+        });
+
+        yield* messages.upsert({
+          messageId: MessageId.make("msg-general-a"),
+          threadId: chatAThreadId,
+          turnId: null,
+          role: "assistant",
+          text: "![chart](chart.png) ![secret](secret.png) ![parent](parent.png) ![escape](../thread-general-b/secret.png) ![up](../../parent.png)",
+          isStreaming: false,
+          createdAt: "2026-03-01T00:01:00.000Z",
+          updatedAt: "2026-03-01T00:01:00.000Z",
+        });
+
+        const listing = yield* media.listProjectMedia({
+          projectId: ProjectId.make("project-general-chats"),
+          threadId: chatAThreadId,
+          includeChat: true,
+        });
+        assert.deepEqual(
+          listing.chat?.map((entry) => ({
+            name: entry.name,
+            source: entry.source.kind === "file" ? entry.source.path : entry.source.kind,
+          })),
+          [
+            {
+              name: "chart.png",
+              source: NodePath.join(chatAFolder, "chart.png"),
+            },
+          ],
+        );
+      }),
+  );
 });

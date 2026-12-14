@@ -1,7 +1,14 @@
 import { assert, describe, it } from "@effect/vitest";
+import { GENERAL_CHATS_PROJECT_ID, ThreadId } from "@threadlines/contracts";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 
-import { makeLocalServers, NEGATIVE_PROBE_CACHE_MS, PROBE_CACHE_MS } from "./LocalServers.ts";
+import {
+  makeLocalServers,
+  NEGATIVE_PROBE_CACHE_MS,
+  PROBE_CACHE_MS,
+  resolveLocalServerScanContext,
+} from "./LocalServers.ts";
 
 const lsofOutput = (entries: ReadonlyArray<{ pid: number; command: string; port: number }>) =>
   entries.map((entry) => `p${entry.pid}\nc${entry.command}\nn127.0.0.1:${entry.port}`).join("\n");
@@ -126,5 +133,58 @@ describe("LocalServers", () => {
           ],
         );
       }),
+  );
+
+  it.effect("scopes general chat server ranking to the chat's own scratch folder", () =>
+    Effect.gen(function* () {
+      const chatA = ThreadId.make("thread-chat-a");
+      const chatB = ThreadId.make("thread-chat-b");
+      let listThreadShellsCalled = false;
+
+      const context = yield* resolveLocalServerScanContext({
+        threadId: chatA,
+        snapshots: Option.some({
+          getThreadShellById: (id) =>
+            Effect.succeed(
+              id === chatA
+                ? Option.some({
+                    id: chatA,
+                    projectId: GENERAL_CHATS_PROJECT_ID,
+                    branch: null,
+                    worktreePath: null,
+                    effectiveCwd: null,
+                  } as never)
+                : Option.none(),
+            ),
+          getProjectShellById: () =>
+            Effect.succeed(
+              Option.some({
+                id: GENERAL_CHATS_PROJECT_ID,
+                kind: "general-chat",
+                workspaceRoot: "/state/general-chats",
+              } as never),
+            ),
+          listThreadShells: () => {
+            listThreadShellsCalled = true;
+            return Effect.succeed([
+              {
+                id: chatB,
+                projectId: GENERAL_CHATS_PROJECT_ID,
+                branch: null,
+                worktreePath: null,
+                effectiveCwd: "/state/general-chats/threads/thread-chat-b",
+              } as never,
+            ]);
+          },
+        }),
+      });
+
+      assert.strictEqual(listThreadShellsCalled, false);
+      assert.deepStrictEqual(context, {
+        threadCwd: "/state/general-chats/threads/thread-chat-a",
+        threadBranch: null,
+        projectWorktrees: [{ path: "/state/general-chats/threads/thread-chat-a", branch: null }],
+      });
+    }),
   );
 });

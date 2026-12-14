@@ -156,9 +156,15 @@ const CHAT_MEDIA = [
   }),
 ];
 
-function installApi(options: { readonly chat?: ReadonlyArray<OrchestrationChatMediaEntry> } = {}) {
+function installApi(
+  options: {
+    readonly entries?: ReadonlyArray<OrchestrationProjectMediaEntry>;
+    readonly chat?: ReadonlyArray<OrchestrationChatMediaEntry>;
+  } = {},
+) {
   const listProjectMedia = vi.fn(async (input: { readonly threadId?: ThreadId }) => ({
-    entries: input.threadId ? THREAD_MEDIA : [...THREAD_MEDIA, ...OTHER_THREAD_MEDIA],
+    entries:
+      options.entries ?? (input.threadId ? THREAD_MEDIA : [...THREAD_MEDIA, ...OTHER_THREAD_MEDIA]),
     truncated: false,
     ...(options.chat ? { chat: options.chat, chatTruncated: false, chatIndexing: true } : {}),
   }));
@@ -391,5 +397,34 @@ describe("MediaPanel", () => {
       }),
     );
     await expect.element(viewer.getByRole("img", { name: "sidebar.png, before" })).toBeVisible();
+  });
+
+  it("keeps general chats scoped to the current chat with matching empty-state copy", async () => {
+    installApi({ entries: [] });
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await render(
+      <AppAtomRegistryProvider>
+        <QueryClientProvider client={queryClient}>
+          <div style={{ width: 340, height: 640 }} className="flex flex-col">
+            <MediaPanel
+              environmentId={ENVIRONMENT_ID}
+              projectId={PROJECT_ID}
+              threadId={THREAD_ID}
+              isGeneralChat
+              turnsRevision="0"
+              visible
+              onGoToChat={() => {}}
+            />
+          </div>
+        </QueryClientProvider>
+      </AppAtomRegistryProvider>,
+    );
+
+    await expect.element(page.getByText("This chat", { exact: true })).toBeVisible();
+    expect(document.querySelector('[aria-label="Whose media to show"]')).toBeNull();
+    await expect.element(page.getByText("No pictures or files from this chat yet.")).toBeVisible();
+    await expect
+      .element(page.getByText("Pictures and files shared or attached in chat show here."))
+      .toBeVisible();
   });
 });

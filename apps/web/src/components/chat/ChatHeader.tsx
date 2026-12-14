@@ -74,10 +74,11 @@ interface ChatHeaderProps {
   activeThreadEnvironmentId: EnvironmentId;
   activeThreadTitle: string;
   activeProjectName: string | undefined;
+  isGeneralChat?: boolean | undefined;
   isGitRepo: boolean;
-  /** The folder the project crumb's menu acts on: the thread's worktree when it
-   *  has one. Null for General Chats and threads without a project, whose
-   *  crumb is a label rather than a menu. */
+  /** The folder the project crumb's menu acts on: the thread's worktree or
+   *  saved General Chat scratch folder when it has one. Null for unsent draft
+   *  General Chats and threads without a project, whose crumb is a label. */
   openInCwd: string | null;
   /** The project's own folder, which the crumb's icon is read from and its
    *  menu offers as "Main project" from a worktree. Null wherever `openInCwd` is. */
@@ -97,7 +98,7 @@ interface ChatHeaderProps {
   /** False for capability-gated threads (General Chats) even when a project
    *  name exists: the rail still opens, just without its Source tab. */
   sourceControlAvailable: boolean;
-  /** False where there is no project to preview, e.g. a general chat. */
+  /** False where the browser panel cannot open (e.g. non-Electron web without remote preview). */
   browserAvailable: boolean;
   browserOpen: boolean;
   /** Uncommitted work in the checkout, shown as its own count that opens the
@@ -114,7 +115,7 @@ interface ChatHeaderProps {
   /** The provider the thread's subagents run on; their faces carry its mark. */
   agentProviderInstanceId: ProviderInstanceId | null;
   agentProviderDriverKind: ProviderDriverKind | null;
-  /** False for General Chats: their scratch workspace has no files worth browsing. */
+  /** False for unsent draft General Chats before their scratch folder exists. */
   fileBrowserAvailable: boolean;
   taskProgress: ThreadTaskProgressState | null;
   forkContext: ForkHeaderContext | null;
@@ -393,6 +394,7 @@ export const ChatHeader = memo(function ChatHeader({
   activeThreadEnvironmentId,
   activeThreadTitle,
   activeProjectName,
+  isGeneralChat = false,
   isGitRepo,
   openInCwd,
   projectCwd,
@@ -480,6 +482,7 @@ export const ChatHeader = memo(function ChatHeader({
             {openInCwd !== null && projectCwd !== null ? (
               <ProjectCrumbMenu
                 projectName={activeProjectName}
+                isGeneralChat={isGeneralChat}
                 environmentId={activeThreadEnvironmentId}
                 projectCwd={projectCwd}
                 cwd={openInCwd}
@@ -574,7 +577,7 @@ export const ChatHeader = memo(function ChatHeader({
                   onClick={() => {
                     openActiveFileViewer();
                   }}
-                  aria-label="Browse project files"
+                  aria-label={isGeneralChat ? "Browse chat files" : "Browse project files"}
                   variant="ghost"
                   size="icon-xs"
                   disabled={!terminalAvailable}
@@ -586,7 +589,9 @@ export const ChatHeader = memo(function ChatHeader({
             <TooltipPopup side="bottom">
               {!terminalAvailable
                 ? "File viewer is unavailable until this thread has an active project."
-                : "Browse project files"}
+                : isGeneralChat
+                  ? "Browse chat files"
+                  : "Browse project files"}
             </TooltipPopup>
           </Tooltip>
         ) : null}
@@ -632,7 +637,9 @@ export const ChatHeader = memo(function ChatHeader({
             />
             <TooltipPopup side="bottom">
               {!terminalAvailable
-                ? "Terminal is unavailable until this thread has an active project."
+                ? isGeneralChat
+                  ? "Send a message first to create this chat's folder."
+                  : "Terminal is unavailable until this thread has an active project."
                 : terminalToggleShortcutLabel
                   ? `Toggle terminal drawer (${terminalToggleShortcutLabel})`
                   : "Toggle terminal drawer"}

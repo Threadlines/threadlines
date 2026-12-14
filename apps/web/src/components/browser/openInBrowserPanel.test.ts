@@ -163,11 +163,12 @@ describe("openUrlInBrowserPanel", () => {
     expect(webLinkClickTarget({ ...click, shiftKey: true }, "browser-panel")).toBeNull();
   });
 
-  it("leaves general chat threads alone, because they have no browser", () => {
+  it("opens links from general chat threads in their browser panel", () => {
     seedThread({ projectKind: "general-chat" });
 
-    expect(openUrlInBrowserPanel(THREAD_REF, "localhost:5173")).toBe(false);
-    expect(useBrowserPanelStore.getState().browserStateByThreadKey).toEqual({});
+    expect(openUrlInBrowserPanel(THREAD_REF, "localhost:5173")).toBe(true);
+    expect(panelState().open).toBe(true);
+    expect(panelState().tabs[0]?.url).toBe("http://localhost:5173/");
   });
 
   it("does nothing until the thread's project is known", () => {

@@ -691,8 +691,12 @@ function FileViewerTree({
             {entriesQuery.isPending ? (
               <FileTreeSkeleton />
             ) : entriesQuery.isError ? (
-              <p className="px-3 py-2 text-xs text-muted-foreground/75">
-                Unable to list project files.
+              <p className="px-3 py-2 text-xs text-muted-foreground">
+                Unable to list files in this folder.
+              </p>
+            ) : tree.length === 0 && outsideTabs.length === 0 ? (
+              <p className="px-3 py-2 text-xs text-muted-foreground">
+                No files in this folder yet.
               </p>
             ) : (
               tree.map((node) => (

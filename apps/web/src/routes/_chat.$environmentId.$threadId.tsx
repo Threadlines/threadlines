@@ -339,8 +339,13 @@ function ChatThreadRouteView() {
   // this route without prop drilling. General Chat threads browse their
   // per-thread scratch directory (mirrors the server's provider cwd layout).
   const fileViewerCwd = isGeneralChatThread
-    ? activeProject
-      ? `${activeProject.cwd}/threads/${threadRef?.threadId ?? ""}`
+    ? activeProject && threadRef
+      ? resolveThreadWorkingCwd({
+          projectCwd: activeProject.cwd,
+          projectKind: activeProject.kind,
+          threadId: threadRef.threadId,
+          effectiveCwd: threadEffectiveCwd,
+        })
       : null
     : (sourceControlTarget?.cwd ?? null);
   // A worktree thread's chat also finds cited files in the project folder:
@@ -1297,6 +1302,7 @@ function ChatThreadRouteView() {
               environmentId={threadRef.environmentId}
               projectId={serverThread.projectId}
               threadId={threadRef.threadId}
+              isGeneralChat={isGeneralChatThread}
               turnsRevision={mediaTurnsRevision}
               visible={mediaOpen}
               onGoToChat={goToMediaChat}

@@ -110,7 +110,7 @@ export const RIGHT_PANEL_SURFACES: Readonly<Record<RightPanelTab, RightPanelSurf
 
 /**
  * Which surfaces a thread has at all. General Chats have no repository, so
- * they offer Agents alone; drafts have no turn yet, so they offer the two git
+ * they offer Agents and Media; drafts have no turn yet, so they offer the two git
  * surfaces and neither Agents nor Media (a turn is what makes media). Device
  * is for project threads on a computer whose server has devices (`devices`).
  * Unavailable surfaces are absent everywhere — strip, launcher, `+` menu — and
@@ -122,7 +122,7 @@ export function availableRightPanelTabs(input: {
   readonly devicesSupported?: boolean;
 }): ReadonlyArray<RightPanelTab> {
   if (input.isGeneralChat) {
-    return input.isDraft ? [] : ["agents"];
+    return input.isDraft ? [] : ["agents", "media"];
   }
   if (input.isDraft) {
     return ["sourceControl", "diff"];
