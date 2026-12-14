@@ -27,7 +27,6 @@ enum BackgroundTypeOutcome {
 
 final class AccessibilityEngine {
   private let lock = NSLock()
-  private var snapshotCounter: Int = 0
   private var snapshotsByWindow: [CGWindowID: [CachedSnapshot]] = [:]
   private let maxSnapshotsPerWindow = 3
 
@@ -235,8 +234,7 @@ final class AccessibilityEngine {
     }
 
     let snapshotId: String = lock.withLock {
-      snapshotCounter += 1
-      let id = "snap_\(snapshotCounter)"
+      let id = "snap_\(UUID().uuidString)"
       let entry = CachedSnapshot(
         snapshotId: id,
         pid: params.pid,
@@ -269,6 +267,7 @@ final class AccessibilityEngine {
   }
 
   func resolveRef(
+    pid: pid_t,
     windowId: CGWindowID,
     snapshotId: String,
     ref: String
@@ -276,7 +275,7 @@ final class AccessibilityEngine {
     let found: CachedSnapshot? = lock.withLock {
       snapshotsByWindow[windowId]?.first(where: { $0.snapshotId == snapshotId })
     }
-    guard let snapshot = found else {
+    guard let snapshot = found, snapshot.pid == pid else {
       throw HelperErrorPayload(
         code: .staleSnapshot,
         message: "Snapshot '\(snapshotId)' is stale or expired. Take a fresh snapshot before acting.",
@@ -307,23 +306,46 @@ final class AccessibilityEngine {
     return nil
   }
 
-  func performBackgroundClick(target: CachedTarget, button: String, doubleClick: Bool) -> Bool {
+  func foregroundTypingPoint(target: CachedTarget, windowBounds: CGRect) throws -> CGPoint {
+    // Only OCR refs lack an AX element. Never click a cached position for a vanished field.
+    let frame: CGRect?
+    if let element = target.element {
+      frame = Self.readFrame(of: element)
+    } else {
+      frame = target.windowRelativeBounds?.offsetBy(dx: windowBounds.minX, dy: windowBounds.minY)
+    }
+    guard let frame, !frame.isEmpty else {
+      throw HelperErrorPayload(
+        code: .targetNotFound, message: "The requested field has no clickable position.", retryable: false
+      )
+    }
+    return CGPoint(x: frame.midX, y: frame.midY)
+  }
+
+  func performBackgroundClick(target: CachedTarget, button: String, doubleClick: Bool) throws -> Bool {
     guard !doubleClick, let el = target.element else { return false }
-    if button == "right" {
-      if target.actions.contains("AXShowMenu") {
-        return AXUIElementPerformAction(el, kAXShowMenuAction as CFString) == .success
-      }
+    let action: String
+    if button == "right" && target.actions.contains("AXShowMenu") {
+      action = kAXShowMenuAction
+    } else if button == "left" && target.actions.contains("AXPress") {
+      action = kAXPressAction
+    } else if button == "left" && target.actions.contains("AXConfirm") {
+      action = kAXConfirmAction
+    } else {
       return false
     }
-    if button == "left" {
-      if target.actions.contains("AXPress") {
-        return AXUIElementPerformAction(el, kAXPressAction as CFString) == .success
-      }
-      if target.actions.contains("AXConfirm") {
-        return AXUIElementPerformAction(el, kAXConfirmAction as CFString) == .success
-      }
+    let result = AXUIElementPerformAction(el, action as CFString)
+    switch result {
+    case .success: return true
+    case .actionUnsupported, .notImplemented: return false
+    default:
+      throw HelperErrorPayload(
+        code: .outcomeUnknown,
+        message: "The app did not confirm the click. Inspect the window before retrying.",
+        retryable: false,
+        inspectBeforeRetry: true
+      )
     }
-    return false
   }
 
   /// Non-destructive background typing:
@@ -357,17 +379,18 @@ final class AccessibilityEngine {
       guard canSet else {
         return .needsForeground(reason: "AXValue is not settable on this control.")
       }
-      guard AXUIElementSetAttributeValue(el, kAXValueAttribute as CFString, text as CFTypeRef) == .success else {
-        return .needsForeground(reason: "Setting AXValue failed.")
+      let result = AXUIElementSetAttributeValue(el, kAXValueAttribute as CFString, text as CFTypeRef)
+      switch result {
+      case .success: break
+      case .attributeUnsupported, .notImplemented:
+        return .needsForeground(reason: "This control does not support background editing.")
+      default:
+        return .partialOutcomeUnknown(detail: "The app did not confirm the edit. Inspect the field before retrying.")
       }
-      if submit {
-        if target.actions.contains("AXConfirm"),
-          AXUIElementPerformAction(el, kAXConfirmAction as CFString) == .success
-        {
-          return .succeeded(detail: "Replaced text and submitted via AXConfirm in background.")
-        }
-        return .insertedNeedsSubmit(detail: "Replaced text via AXValue; foreground Return needed to submit.")
+      guard Self.readString(el, kAXValueAttribute) == text else {
+        return .partialOutcomeUnknown(detail: "Could not verify the replacement. Inspect the field before retrying.")
       }
+      if submit { return confirmEdit(target: target, element: el) }
       return .succeeded(detail: "Replaced text via AXValue in background.")
     }
 
@@ -424,8 +447,12 @@ final class AccessibilityEngine {
       kAXSelectedTextAttribute as CFString,
       text as CFTypeRef
     )
-    guard setErr == .success else {
-      return .needsForeground(reason: "Setting AXSelectedText failed.")
+    switch setErr {
+    case .success: break
+    case .attributeUnsupported, .notImplemented:
+      return .needsForeground(reason: "This control does not support background editing.")
+    default:
+      return .partialOutcomeUnknown(detail: "The app did not confirm the insertion. Inspect the field before retrying.")
     }
 
     guard let afterValue = Self.readString(el, kAXValueAttribute) else {
@@ -531,15 +558,25 @@ final class AccessibilityEngine {
       }
     }
 
-    if submit {
-      if target.actions.contains("AXConfirm"),
-        AXUIElementPerformAction(el, kAXConfirmAction as CFString) == .success
-      {
-        return .succeeded(detail: "Inserted text and submitted via AXConfirm in background.")
-      }
-      return .insertedNeedsSubmit(detail: "Inserted text via AXSelectedText; foreground Return needed to submit.")
+    guard afterValue == expectedValue else {
+      return .partialOutcomeUnknown(detail: "The field changed unexpectedly. Inspect it before retrying.")
     }
+    if submit { return confirmEdit(target: target, element: el) }
     return .succeeded(detail: "Inserted text via AXSelectedText in background.")
+  }
+
+  private func confirmEdit(target: CachedTarget, element: AXUIElement) -> BackgroundTypeOutcome {
+    if target.actions.contains("AXConfirm") {
+      switch AXUIElementPerformAction(element, kAXConfirmAction as CFString) {
+      case .success:
+        return .succeeded(detail: "Edited and submitted via Accessibility.")
+      case .actionUnsupported, .notImplemented:
+        break
+      default:
+        return .partialOutcomeUnknown(detail: "The text was edited but submission is uncertain. Inspect before retrying.")
+      }
+    }
+    return .insertedNeedsSubmit(detail: "Edited text via Accessibility. Return is still required.")
   }
 
   func triggerMenuItem(pid: pid_t, bundleId: String, path: [String], ownerPid: pid_t) throws {

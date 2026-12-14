@@ -1189,9 +1189,19 @@ export class DesktopControlRuntime {
               return bgRes;
             }
             const submitOnly = bgRes.error.code === "NEEDS_FOREGROUND_SUBMIT_ONLY";
+            const submitInterrupted = (message: string): ComputerOpOutcome => ({
+              ok: false,
+              error: {
+                code: "OUTCOME_UNKNOWN",
+                message: `Text was already edited. Submission was not confirmed. ${message} Inspect the field before retrying.`,
+                retryable: false,
+                inspectBeforeRetry: true,
+              },
+            });
             // Escalate safely through the single desktop-wide foreground input lock.
             const acquired = await this.registry.foregroundMutex.acquire(grant.grantId);
             if (!acquired) {
+              if (submitOnly) return submitInterrupted("Foreground input was cancelled.");
               const current = this.registry.getGrant(grant.grantId);
               return {
                 ok: false,
@@ -1209,19 +1219,19 @@ export class DesktopControlRuntime {
                 expectedKind: "app",
                 expectedBundleId,
               });
-              if (!postLockAuth.ok) return postLockAuth;
+              if (!postLockAuth.ok) {
+                return submitOnly ? submitInterrupted(postLockAuth.error.message) : postLockAuth;
+              }
               void this.overlay.showGrantOnPill(grant, actionLabel, "Foreground", targetWindowId);
               if (submitOnly) {
-                // Text was already inserted via AX; dispatch Return ONLY so text is never duplicated.
-                return await this.helper.call("press", {
+                const submission = await this.helper.call("submit", {
                   pid: params.pid,
                   windowId: params.windowId,
                   bundleId: grant.bundleId,
-                  key: "Enter",
-                  modifiers: [],
-                  agentLabel: grant.agentLabel,
-                  actionLabel,
+                  snapshotId: params.snapshotId,
+                  ref: params.ref,
                 });
+                return submission.ok ? submission : submitInterrupted(submission.error.message);
               }
               return await this.helper.call(action, {
                 ...boundParams,

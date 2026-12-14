@@ -203,6 +203,33 @@ final class HelperRuntime {
         let res = try await handleType(p, requestEpoch: requestEpoch)
         writer.write(RpcResponseEnvelope(id: req.id, ok: true, result: res, error: nil))
 
+      case "submit":
+        let p = try requireParams(req.params, SubmitParams.self)
+        try SafetyGuard.assertTargetAllowed(
+          pid: p.pid, bundleId: p.bundleId, windowId: p.windowId, ownerPid: ownerPid
+        )
+        let (_, target) = try axEngine.resolveRef(
+          pid: p.pid, windowId: p.windowId, snapshotId: p.snapshotId, ref: p.ref
+        )
+        guard let element = target.element else {
+          throw HelperErrorPayload(code: .staleSnapshot, message: "The edited field is unavailable.", retryable: false)
+        }
+        try inputEngine.foregroundPress(
+          expectedEpoch: requestEpoch,
+          pid: p.pid,
+          windowId: p.windowId,
+          bundleId: p.bundleId,
+          key: "Enter",
+          modifiers: [],
+          expectedField: element,
+          axEngine: axEngine
+        )
+        writer.write(RpcResponseEnvelope(
+          id: req.id, ok: true,
+          result: ActionResult(mode: "foreground_cgevent", detail: "Pressed Return in the edited field.", point: nil),
+          error: nil
+        ))
+
       case "press":
         let p = try requireParams(req.params, PressParams.self)
         try SafetyGuard.assertTargetAllowed(
@@ -325,6 +352,7 @@ final class HelperRuntime {
         )
       }
       let (snapshot, target) = try axEngine.resolveRef(
+        pid: p.pid,
         windowId: p.windowId,
         snapshotId: snapId,
         ref: ref
@@ -332,7 +360,8 @@ final class HelperRuntime {
       let globalPt = axEngine.liveGlobalCenter(target: target, fallbackWindowBounds: snapshot.windowBounds)
 
       // Tier 1: non-blocking background AX click when supported.
-      if axEngine.performBackgroundClick(target: target, button: button, doubleClick: doubleClick) {
+      if p.allowForegroundFallback != true,
+        try axEngine.performBackgroundClick(target: target, button: button, doubleClick: doubleClick) {
         await MainActor.run {
           self.overlayController.refreshWindowBorderIfVisible(windowId: p.windowId)
           if let pt = globalPt {
@@ -438,6 +467,7 @@ final class HelperRuntime {
     let agentLabel = p.agentLabel ?? "Agent"
 
     var clickPoint: CGPoint?
+    var expectedField: AXUIElement?
     if let ref = p.ref, !ref.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
       guard let snapId = p.snapshotId else {
         throw HelperErrorPayload(
@@ -447,70 +477,45 @@ final class HelperRuntime {
         )
       }
       let (snapshot, target) = try axEngine.resolveRef(
+        pid: p.pid,
         windowId: p.windowId,
         snapshotId: snapId,
         ref: ref
       )
-      let globalPt = axEngine.liveGlobalCenter(target: target, fallbackWindowBounds: snapshot.windowBounds)
-      clickPoint = globalPt
-
-      switch axEngine.performBackgroundType(target: target, text: p.text, clear: clear, submit: submit) {
-      case .succeeded(let detail):
-        await MainActor.run {
-          self.overlayController.refreshWindowBorderIfVisible(windowId: p.windowId)
-          if let pt = globalPt {
-            self.overlayController.showPointerForAction(
-              at: pt,
-              targetWindowId: p.windowId,
-              agentLabel: agentLabel,
-              pulse: true
-            )
+      // The desktop already attempted the edit before acquiring the foreground lock.
+      if p.allowForegroundFallback == true {
+        let bounds = SafetyGuard.windowInfo(for: p.windowId)?.bounds ?? snapshot.windowBounds
+        clickPoint = try axEngine.foregroundTypingPoint(target: target, windowBounds: bounds)
+        expectedField = target.element
+      } else {
+        let globalPt = axEngine.liveGlobalCenter(target: target, fallbackWindowBounds: snapshot.windowBounds)
+        switch axEngine.performBackgroundType(target: target, text: p.text, clear: clear, submit: submit) {
+        case .succeeded(let detail):
+          await MainActor.run {
+            self.overlayController.refreshWindowBorderIfVisible(windowId: p.windowId)
+            if let pt = globalPt {
+              self.overlayController.showPointerForAction(
+                at: pt,
+                targetWindowId: p.windowId,
+                agentLabel: agentLabel,
+                pulse: true
+              )
+            }
           }
-        }
-        return ActionResult(
-          mode: "background_ax",
-          detail: detail,
-          point: globalPt.map { LogicalPoint(x: Double($0.x), y: Double($0.y)) }
-        )
-      case .insertedNeedsSubmit(let detail):
-        if p.allowForegroundFallback == false {
-          // Tell desktop bridge text was ALREADY inserted so escalation sends Return ONLY (no duplicate text).
+          return ActionResult(
+            mode: "background_ax",
+            detail: detail,
+            point: globalPt.map { LogicalPoint(x: Double($0.x), y: Double($0.y)) }
+          )
+        case .insertedNeedsSubmit(let detail):
+          throw HelperErrorPayload(code: .needsForegroundSubmitOnly, message: detail, retryable: false)
+        case .needsForeground(let reason):
+          throw HelperErrorPayload(code: .needsForeground, message: reason, retryable: true)
+        case .partialOutcomeUnknown(let detail):
           throw HelperErrorPayload(
-            code: .needsForegroundSubmitOnly,
-            message: detail,
-            retryable: true
+            code: .outcomeUnknown, message: detail, retryable: false, inspectBeforeRetry: true
           )
         }
-        try inputEngine.foregroundPress(
-          expectedEpoch: requestEpoch,
-          pid: p.pid,
-          windowId: p.windowId,
-          bundleId: p.bundleId,
-          key: "Enter",
-          modifiers: [],
-          axEngine: axEngine
-        )
-        return ActionResult(
-          mode: "foreground_cgevent",
-          detail: "Inserted text via AX and pressed Enter.",
-          point: globalPt.map { LogicalPoint(x: Double($0.x), y: Double($0.y)) }
-        )
-      case .needsForeground(let reason):
-        if p.allowForegroundFallback == false {
-          throw HelperErrorPayload(
-            code: .needsForeground,
-            message: reason,
-            retryable: true
-          )
-        }
-        break
-      case .partialOutcomeUnknown(let detail):
-        throw HelperErrorPayload(
-          code: .outcomeUnknown,
-          message: detail,
-          retryable: false,
-          inspectBeforeRetry: true
-        )
       }
     } else if p.allowForegroundFallback == false {
       throw HelperErrorPayload(
@@ -526,6 +531,7 @@ final class HelperRuntime {
       windowId: p.windowId,
       bundleId: p.bundleId,
       clickPoint: clickPoint,
+      expectedField: expectedField,
       text: p.text,
       clear: clear,
       submit: submit,
@@ -552,7 +558,7 @@ final class HelperRuntime {
 
     let fromPt: CGPoint
     if let ref = p.fromRef, let snapId = p.snapshotId {
-      let (snap, target) = try axEngine.resolveRef(windowId: p.windowId, snapshotId: snapId, ref: ref)
+      let (snap, target) = try axEngine.resolveRef(pid: p.pid, windowId: p.windowId, snapshotId: snapId, ref: ref)
       guard let pt = axEngine.liveGlobalCenter(target: target, fallbackWindowBounds: snap.windowBounds) else {
         throw HelperErrorPayload(code: .targetNotFound, message: "Start ref has no coordinates.", retryable: false)
       }
@@ -565,7 +571,7 @@ final class HelperRuntime {
 
     let toPt: CGPoint
     if let ref = p.toRef, let snapId = p.snapshotId {
-      let (snap, target) = try axEngine.resolveRef(windowId: p.windowId, snapshotId: snapId, ref: ref)
+      let (snap, target) = try axEngine.resolveRef(pid: p.pid, windowId: p.windowId, snapshotId: snapId, ref: ref)
       guard let pt = axEngine.liveGlobalCenter(target: target, fallbackWindowBounds: snap.windowBounds) else {
         throw HelperErrorPayload(code: .targetNotFound, message: "End ref has no coordinates.", retryable: false)
       }
@@ -614,7 +620,7 @@ final class HelperRuntime {
 
     let globalPt: CGPoint
     if let ref = p.ref, let snapId = p.snapshotId {
-      let (snap, target) = try axEngine.resolveRef(windowId: p.windowId, snapshotId: snapId, ref: ref)
+      let (snap, target) = try axEngine.resolveRef(pid: p.pid, windowId: p.windowId, snapshotId: snapId, ref: ref)
       globalPt = axEngine.liveGlobalCenter(target: target, fallbackWindowBounds: snap.windowBounds)
         ?? CGPoint(x: info.bounds.midX, y: info.bounds.midY)
     } else if let rel = p.point {

@@ -564,6 +564,78 @@ describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
     }
   });
 
+  it.each(["success", "lost focus", "paused"])(
+    "binds Return to the edited field after background typing (%s)",
+    async (scenario) => {
+      const runtime = new DesktopControlRuntime({
+        initialFlags: { enableComputerUse: true, enableChromeControl: false },
+      });
+      const { url, token } = await runtime.start();
+      try {
+        const grant = runtime.registry.registerGrant({
+          kind: "app",
+          caller: testCaller,
+          agentLabel: "Agent",
+          targetLabel: "Test",
+          bundleId: "com.example.Test",
+        });
+        if (!grant.ok) throw new Error(grant.error.message);
+        const { grantId } = grant.grant;
+        const target = { pid: 42, windowId: 5, snapshotId: "snap_1", ref: "e2" };
+        const calls: unknown[] = [];
+        const helper = vi
+          .spyOn(runtime.helper, "call")
+          .mockImplementation(async (method, params) => {
+            if (method.startsWith("overlay_")) return { ok: true, result: {} };
+            calls.push([method, params]);
+            if (method === "type") {
+              if (scenario === "paused") runtime.registry.setPaused(grantId, true);
+              return {
+                ok: false,
+                error: {
+                  code: "NEEDS_FOREGROUND_SUBMIT_ONLY",
+                  message: "Edited",
+                  retryable: false,
+                },
+              };
+            }
+            if (scenario === "lost focus") {
+              return {
+                ok: false,
+                error: { code: "WINDOW_OCCLUDED", message: "Lost focus", retryable: true },
+              };
+            }
+            return { ok: true, result: {} };
+          });
+        const { json } = await postJson(url, "/v1/computer/action", token, {
+          caller: testCaller,
+          grantId,
+          action: "type",
+          params: { ...target, text: "hello", submit: true },
+        });
+        expect(calls).toEqual([
+          [
+            "type",
+            expect.objectContaining({ ...target, text: "hello", allowForegroundFallback: false }),
+          ],
+          ...(scenario === "paused"
+            ? []
+            : [["submit", { ...target, bundleId: "com.example.Test" }]]),
+        ]);
+        if (scenario === "success") expect(json.ok).toBe(true);
+        else
+          expect(json.error).toMatchObject({
+            code: "OUTCOME_UNKNOWN",
+            retryable: false,
+            inspectBeforeRetry: true,
+          });
+        helper.mockRestore();
+      } finally {
+        await runtime.close();
+      }
+    },
+  );
+
   it.skipIf(
     process.platform !== "darwin" || helperBinaryPath === null || !fs.existsSync(helperBinaryPath),
   )(

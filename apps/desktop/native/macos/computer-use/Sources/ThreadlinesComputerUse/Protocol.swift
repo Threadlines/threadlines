@@ -237,6 +237,14 @@ struct TypeParams: Decodable {
   let actionLabel: String?
 }
 
+struct SubmitParams: Decodable {
+  let pid: Int32
+  let windowId: UInt32
+  let bundleId: String
+  let ref: String
+  let snapshotId: String
+}
+
 struct PressParams: Decodable {
   let pid: Int32
   let windowId: UInt32

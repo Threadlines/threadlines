@@ -23,5 +23,9 @@ let package = Package(
         .linkedFramework("Vision"),
       ]
     ),
+    .testTarget(
+      name: "ThreadlinesComputerUseTests",
+      dependencies: ["ThreadlinesComputerUse"]
+    ),
   ]
 )
