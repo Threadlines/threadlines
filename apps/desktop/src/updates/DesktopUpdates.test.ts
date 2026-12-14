@@ -496,6 +496,71 @@ describe("DesktopUpdates", () => {
     }).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
   });
 
+  it("uses channel-aware update poll intervals for nightly and stable channels", () => {
+    assert.equal(
+      Duration.toMillis(DesktopUpdates.desktopUpdatePollInterval("nightly")),
+      15 * 60_000,
+    );
+    assert.equal(
+      Duration.toMillis(DesktopUpdates.desktopUpdatePollInterval("latest")),
+      30 * 60_000,
+    );
+  });
+
+  it.effect("polls every 15 minutes on nightly and every 30 minutes on stable", () => {
+    const harness = makeHarness();
+
+    return Effect.gen(function* () {
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const updates = yield* DesktopUpdates.DesktopUpdates;
+          yield* updates.configure;
+
+          // Default harness appVersion 1.2.3 runs on the stable ("latest") channel.
+          assert.equal((yield* updates.getState).channel, "latest");
+
+          // Startup check runs at 15 s.
+          yield* TestClock.adjust(Duration.seconds(15));
+          assert.equal(harness.checkCount(), 1);
+
+          // No steady-state poll at +15 min or +29 min on stable.
+          yield* TestClock.adjust(Duration.minutes(15));
+          assert.equal(harness.checkCount(), 1);
+          yield* TestClock.adjust(Duration.minutes(14));
+          assert.equal(harness.checkCount(), 1);
+
+          // First stable poll fires at 30 min.
+          yield* TestClock.adjust(Duration.minutes(1));
+          assert.equal(harness.checkCount(), 2);
+
+          // Switching from stable to nightly checks immediately (+1 -> 3) and
+          // restarts the poll timer at 15 min from that switch (not 30 min).
+          yield* updates.setChannel("nightly");
+          assert.equal(harness.checkCount(), 3);
+
+          yield* TestClock.adjust(Duration.minutes(14));
+          assert.equal(harness.checkCount(), 3);
+
+          yield* TestClock.adjust(Duration.minutes(1));
+          assert.equal(harness.checkCount(), 4);
+
+          // Switching from nightly back to stable checks immediately (+1 -> 5) and
+          // restarts the poll timer at 30 min from that switch (not 15 min).
+          yield* updates.setChannel("latest");
+          assert.equal(harness.checkCount(), 5);
+
+          yield* TestClock.adjust(Duration.minutes(15));
+          assert.equal(harness.checkCount(), 5);
+          yield* TestClock.adjust(Duration.minutes(14));
+          assert.equal(harness.checkCount(), 5);
+
+          yield* TestClock.adjust(Duration.minutes(1));
+          assert.equal(harness.checkCount(), 6);
+        }),
+      );
+    }).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
+  });
+
   it.effect("configures an authenticated private GitHub feed before the first check", () =>
     Effect.scoped(
       Effect.gen(function* () {

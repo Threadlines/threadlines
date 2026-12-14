@@ -3195,6 +3195,12 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
           attached.get(webContentsId)?.dispose();
           attached.delete(webContentsId);
           frameFields.delete(webContentsId);
+          // Detaching the debugger drops Chromium's frozen and focus-emulation
+          // overrides; only Electron's `working` background-throttling override survives.
+          const entry = lifecycles.get(webContentsId);
+          if (entry !== undefined && entry.state !== "working") {
+            entry.state = "active";
+          }
         };
         contents.debugger.on("detach", onDetach);
         tab.dispose = () => {
@@ -3841,6 +3847,15 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
       attached.get(webContentsId)?.dispose();
       attached.delete(webContentsId);
       frameFields.delete(webContentsId);
+      const previousLifecycle = lifecycles.get(webContentsId);
+      if (previousLifecycle?.state === "working" && !contents.isDestroyed()) {
+        try {
+          contents.setBackgroundThrottling(true);
+        } catch {
+          // Best-effort throttling restore when a working guest renderer dies.
+        }
+      }
+      lifecycles.delete(webContentsId);
     };
     contents.on("render-process-gone", onRenderGone);
     contents.once("destroyed", () => {
@@ -3891,13 +3906,32 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
     webContentsId: number,
     state: DesktopPreviewLifecycleState,
   ) {
-    yield* attach(webContentsId);
-    const contents = yield* resolve(webContentsId);
+    yield* resolve(webContentsId);
     const entry = lifecycleOf(webContentsId);
     yield* entry.lock.withPermits(1)(
       Effect.gen(function* () {
-        const from = entry.state;
-        if (from === state) return;
+        const current = yield* resolve(webContentsId);
+        const alreadyAttached = attached.has(webContentsId) && current.debugger.isAttached();
+        if (entry.state === state && alreadyAttached) return;
+        const from: DesktopPreviewLifecycleState = alreadyAttached
+          ? entry.state
+          : entry.state === "working"
+            ? "working"
+            : "active";
+        if (!alreadyAttached && state === "active") {
+          if (from === "working") {
+            // Kept by Electron for the page's life, new renderers included.
+            current.setBackgroundThrottling(true);
+          }
+          entry.state = "active";
+          return;
+        }
+        entry.state = from;
+        yield* attach(webContentsId);
+        const contents = yield* resolve(webContentsId);
+        if (from === state) {
+          return;
+        }
         if (from === "frozen") {
           yield* sendCommand(contents, "Page.setWebLifecycleState", { state: "active" });
         }
@@ -5290,12 +5324,24 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
       // Every guest here is a browser page: the window refuses any other
       // webview at attach.
       const byProcess = new Map<number, number[]>();
+      const lifecycleStates: Array<{
+        readonly webContentsId: number;
+        readonly state: DesktopPreviewLifecycleState;
+      }> = [];
       for (const contents of webContents.getAllWebContents()) {
         if (contents.isDestroyed() || contents.getType() !== "webview") continue;
         const pid = contents.getOSProcessId();
         const ids = byProcess.get(pid) ?? [];
         ids.push(contents.id);
         byProcess.set(pid, ids);
+        const recordedState = lifecycles.get(contents.id)?.state ?? "active";
+        const isAttached = attached.has(contents.id) && contents.debugger.isAttached();
+        const effectiveState: DesktopPreviewLifecycleState = isAttached
+          ? recordedState
+          : recordedState === "working"
+            ? "working"
+            : "active";
+        lifecycleStates.push({ webContentsId: contents.id, state: effectiveState });
       }
       const metrics = app.getAppMetrics();
       return {
@@ -5304,6 +5350,7 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
           workingSetKb: metrics.find((metric) => metric.pid === pid)?.memory.workingSetSize ?? 0,
           webContentsIds,
         })),
+        lifecycles: lifecycleStates,
       };
     }),
     setColorScheme: Effect.fn("PreviewAutomation.setColorScheme")(function* (

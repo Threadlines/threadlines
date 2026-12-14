@@ -458,6 +458,8 @@ interface ClaudeTurnState {
   readonly capturedProposedPlanKeys: Set<string>;
   nextSyntheticAssistantBlockIndex: number;
   thinkingTokensEstimate?: number;
+  /** Last time an inline mid-turn assistant message read `getContextUsage`. */
+  lastAssistantContextUsageReadAtMs?: number | undefined;
   /** The service's error text, while the turn's newest message is the note
    *  the CLI writes in place of a reply when an API request fails. */
   apiErrorText?: string | undefined;
@@ -714,6 +716,7 @@ interface ClaudeSessionContext {
   // turn yet (so the CLI could not have exited plan mode on plan acceptance).
   planModeFresh: boolean;
   currentApiModelId: string | undefined;
+  modelEpoch: number;
   currentFlagSettings: ClaudeFlagSettingsSnapshot;
   /** Plugins or skills changed from Settings since this session last loaded them. The CLI only
    *  reads them at launch, so the next turn reloads them first. */
@@ -873,6 +876,7 @@ interface ClaudeSessionContext {
   reportedCwd: string | undefined;
   turnState: ClaudeTurnState | undefined;
   lastKnownContextWindow: number | undefined;
+  lastKnownContextWindowModelEpoch: number | undefined;
   lastKnownTokenUsage: ThreadTokenUsageSnapshot | undefined;
   lastEmittedTokenUsage: ThreadTokenUsageSnapshot | undefined;
   lastAssistantUuid: string | undefined;
@@ -4940,14 +4944,17 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
   const rememberClaudeContextUsage = (
     context: ClaudeSessionContext,
     usage: ThreadTokenUsageSnapshot,
+    modelEpoch: number,
   ): void => {
     context.lastKnownTokenUsage = usage;
     if (usage.maxTokens !== undefined) {
       context.lastKnownContextWindow = usage.maxTokens;
+      context.lastKnownContextWindowModelEpoch = modelEpoch;
     }
   };
 
   const CLAUDE_CONTEXT_USAGE_TIMEOUT = Duration.seconds(2);
+  const CLAUDE_ASSISTANT_CONTEXT_USAGE_THROTTLE_MS = 5_000;
 
   const readCurrentClaudeContextUsage = Effect.fn("readCurrentClaudeContextUsage")(function* (
     context: ClaudeSessionContext,
@@ -5021,14 +5028,25 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     const readOptions = options?.failureLogLevel
       ? { failureLogLevel: options.failureLogLevel }
       : undefined;
-    const currentContextSnapshot = yield* readCurrentClaudeContextUsage(context, readOptions);
+    const capturedModelEpoch = context.modelEpoch;
+    // Skip the live RPC when the caller explicitly prefers a fallback snapshot
+    // that already carries both context-window fields for the active model epoch.
+    const canUseFallbackWithoutRead =
+      options?.preferFallbackUsage === true &&
+      options.fallbackUsage !== undefined &&
+      options.fallbackUsage.maxTokens !== undefined &&
+      options.fallbackUsage.compactsAutomatically !== undefined &&
+      context.lastKnownContextWindowModelEpoch === capturedModelEpoch;
+    const currentContextSnapshot = canUseFallbackWithoutRead
+      ? undefined
+      : yield* readCurrentClaudeContextUsage(context, readOptions);
+    if (!canUseFallbackWithoutRead && context.modelEpoch !== capturedModelEpoch) {
+      return undefined;
+    }
     const freshUsage =
       options?.preferFallbackUsage === true
         ? (options.fallbackUsage ?? currentContextSnapshot)
         : (currentContextSnapshot ?? options?.fallbackUsage);
-    if (freshUsage) {
-      rememberClaudeContextUsage(context, freshUsage);
-    }
 
     const lastGoodUsage =
       freshUsage ??
@@ -5050,6 +5068,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         : {}),
       ...(compactsAutomatically !== undefined ? { compactsAutomatically } : {}),
     };
+    if (freshUsage) {
+      rememberClaudeContextUsage(context, usageWithContextWindow, capturedModelEpoch);
+    }
     const withProcessedTotals = mergeClaudeProcessedUsageTotals(
       usageWithContextWindow,
       options?.accumulatedTotals,
@@ -5646,6 +5667,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         : baseErrorMessage;
     if (resultContextWindow !== undefined) {
       context.lastKnownContextWindow = resultContextWindow;
+      context.lastKnownContextWindowModelEpoch = context.modelEpoch;
     }
     const usageLimit =
       status === "failed" && turnState
@@ -7877,14 +7899,28 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     context.lastAssistantUuid = message.uuid;
     yield* updateResumeCursor(context);
 
-    const usageSnapshot = yield* buildClaudeContextUsageSnapshot(context, {
-      failureLogLevel: "debug",
-    });
-    yield* emitClaudeContextUsageSnapshot(
-      context,
-      usageSnapshot,
-      context.turnState ? { turnId: context.turnState.turnId } : undefined,
-    );
+    const originatingTurnState = context.turnState;
+    const nowMs = yield* Clock.currentTimeMillis;
+    const lastReadAtMs = originatingTurnState?.lastAssistantContextUsageReadAtMs;
+    if (
+      lastReadAtMs === undefined ||
+      nowMs - lastReadAtMs >= CLAUDE_ASSISTANT_CONTEXT_USAGE_THROTTLE_MS
+    ) {
+      const usageSnapshot = yield* buildClaudeContextUsageSnapshot(context, {
+        failureLogLevel: "debug",
+      });
+      if (context.turnState !== originatingTurnState) {
+        return;
+      }
+      if (originatingTurnState) {
+        originatingTurnState.lastAssistantContextUsageReadAtMs = yield* Clock.currentTimeMillis;
+      }
+      yield* emitClaudeContextUsageSnapshot(
+        context,
+        usageSnapshot,
+        originatingTurnState ? { turnId: originatingTurnState.turnId } : undefined,
+      );
+    }
   });
 
   /**
@@ -8414,6 +8450,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           },
         });
         {
+          const originatingTurnState = context.turnState;
           const fallbackUsage = normalizeClaudeCompactBoundaryUsage(
             message,
             context.lastKnownTokenUsage,
@@ -8424,10 +8461,13 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             failureLogLevel: "debug",
             preferFallbackUsage: true,
           });
+          if (context.turnState !== originatingTurnState) {
+            return;
+          }
           yield* emitClaudeContextUsageSnapshot(
             context,
             usageSnapshot,
-            context.turnState ? { turnId: context.turnState.turnId } : undefined,
+            originatingTurnState ? { turnId: originatingTurnState.turnId } : undefined,
           );
         }
         return;
@@ -11130,6 +11170,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         currentInteractionMode: input.interactionMode === "plan" ? "plan" : undefined,
         planModeFresh: input.interactionMode === "plan",
         currentApiModelId: apiModelId,
+        modelEpoch: 0,
         currentFlagSettings: flagSettings,
         currentFallbackModelIds: fallbackModelIds,
         resumeSessionId: sessionId,
@@ -11179,6 +11220,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         reportedCwd: undefined,
         turnState: undefined,
         lastKnownContextWindow: undefined,
+        lastKnownContextWindowModelEpoch: undefined,
         lastKnownTokenUsage: undefined,
         lastEmittedTokenUsage: undefined,
         lastAssistantUuid: resumeState?.resumeSessionAt,
@@ -11359,6 +11401,16 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           catch: (cause) => toRequestError(input.threadId, "turn/setModel", cause),
         });
         context.currentApiModelId = apiModelId;
+        context.modelEpoch += 1;
+        // Switching API models (e.g. 1M -> 200k) invalidates the remembered
+        // context window so a compaction before the next assistant turn probes
+        // the new model's limit instead of reusing the previous model's max.
+        context.lastKnownContextWindow = undefined;
+        context.lastKnownContextWindowModelEpoch = undefined;
+        if (context.lastKnownTokenUsage?.maxTokens !== undefined) {
+          const { maxTokens: _staleMaxTokens, ...restUsage } = context.lastKnownTokenUsage;
+          context.lastKnownTokenUsage = restUsage;
+        }
       }
       context.session = {
         ...context.session,
