@@ -9916,6 +9916,457 @@ describe("ClaudeAdapterLive", () => {
     );
   });
 
+  it.effect(
+    "skips redundant getContextUsage on compact_boundary for the same model, but re-reads after setModel",
+    () => {
+      const harness = makeHarness();
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        const events: Array<ProviderRuntimeEvent> = [];
+        const turn1Done = yield* Deferred.make<void>();
+        const turn2Done = yield* Deferred.make<void>();
+        let completedTurns = 0;
+
+        const collector = yield* Stream.runForEach(adapter.streamEvents, (event) =>
+          Effect.gen(function* () {
+            events.push(event);
+            if (event.type === "turn.completed") {
+              completedTurns += 1;
+              if (completedTurns === 1) {
+                yield* Deferred.succeed(turn1Done, undefined);
+              } else if (completedTurns === 2) {
+                yield* Deferred.succeed(turn2Done, undefined);
+              }
+            }
+          }),
+        ).pipe(Effect.forkChild);
+
+        const oneMillionSelection = createModelSelection(
+          ProviderInstanceId.make("claudeAgent"),
+          "claude-opus-4-6",
+          [{ id: "contextWindow", value: "1m" }],
+        );
+        const standardSelection = {
+          instanceId: ProviderInstanceId.make("claudeAgent"),
+          model: "claude-opus-4-6",
+        };
+
+        yield* adapter.startSession({
+          threadId: THREAD_ID,
+          provider: ProviderDriverKind.make("claudeAgent"),
+          modelSelection: oneMillionSelection,
+          runtimeMode: "full-access",
+        });
+
+        harness.query.setContextUsageResponses([
+          makeContextUsageResponse({
+            totalTokens: 80000,
+            maxTokens: 1_000_000,
+            isAutoCompactEnabled: true,
+          }),
+          makeContextUsageResponse({
+            totalTokens: 85000,
+            maxTokens: 1_000_000,
+            isAutoCompactEnabled: true,
+          }),
+          makeContextUsageResponse({
+            totalTokens: 3200,
+            maxTokens: 200_000,
+            isAutoCompactEnabled: true,
+          }),
+          makeContextUsageResponse({
+            totalTokens: 5000,
+            maxTokens: 200_000,
+            isAutoCompactEnabled: true,
+          }),
+        ]);
+
+        yield* adapter.sendTurn({
+          threadId: THREAD_ID,
+          input: "first turn on 1m model",
+          modelSelection: oneMillionSelection,
+          attachments: [],
+        });
+
+        harness.query.emit({
+          type: "assistant",
+          session_id: "sdk-session-compact-model-switch",
+          uuid: "assistant-1m",
+          parent_tool_use_id: null,
+          message: {
+            id: "assistant-message-1m",
+            content: [{ type: "text", text: "Working on 1m context" }],
+          },
+        } as unknown as SDKMessage);
+
+        harness.query.emit({
+          type: "system",
+          subtype: "compact_boundary",
+          compact_metadata: {
+            trigger: "auto",
+            pre_tokens: 80000,
+            post_tokens: 4500,
+          },
+          session_id: "sdk-session-compact-model-switch",
+          uuid: "compact-1m",
+        } as unknown as SDKMessage);
+
+        harness.query.emit({
+          type: "result",
+          subtype: "success",
+          is_error: false,
+          duration_ms: 500,
+          duration_api_ms: 400,
+          num_turns: 1,
+          result: "turn 1 done",
+          stop_reason: "end_turn",
+          session_id: "sdk-session-compact-model-switch",
+        } as unknown as SDKMessage);
+
+        yield* Deferred.await(turn1Done);
+        // Assistant + result called getContextUsage; compact_boundary reused the
+        // known 1M context window without an extra RPC.
+        assert.equal(harness.query.getContextUsageCalls.length, 2);
+
+        // Switch to the standard 200k model and compact before any assistant message.
+        yield* adapter.sendTurn({
+          threadId: THREAD_ID,
+          input: "second turn on 200k model",
+          modelSelection: standardSelection,
+          attachments: [],
+        });
+
+        harness.query.emit({
+          type: "system",
+          subtype: "compact_boundary",
+          compact_metadata: {
+            trigger: "manual",
+            pre_tokens: 85000,
+            post_tokens: 3200,
+          },
+          session_id: "sdk-session-compact-model-switch",
+          uuid: "compact-200k",
+        } as unknown as SDKMessage);
+
+        harness.query.emit({
+          type: "result",
+          subtype: "success",
+          is_error: false,
+          duration_ms: 300,
+          duration_api_ms: 250,
+          num_turns: 1,
+          result: "turn 2 done",
+          stop_reason: "end_turn",
+          session_id: "sdk-session-compact-model-switch",
+        } as unknown as SDKMessage);
+        harness.query.finish();
+
+        yield* Deferred.await(turn2Done);
+        yield* Fiber.interrupt(collector);
+
+        // Switching models cleared the remembered context window, so the second
+        // compact_boundary probed getContextUsage and emitted maxTokens: 200_000.
+        assert.equal(harness.query.getContextUsageCalls.length, 4);
+        const usagePayloads = events
+          .filter((event) => event.type === "thread.token-usage.updated")
+          .map((event) => event.payload.usage);
+        const firstCompact = usagePayloads.find((usage) => usage.usedTokens === 4500);
+        const secondCompact = usagePayloads.find((usage) => usage.usedTokens === 3200);
+        assert.equal(firstCompact?.maxTokens, 1_000_000);
+        assert.equal(firstCompact?.compactsAutomatically, true);
+        assert.equal(secondCompact?.maxTokens, 200_000);
+        assert.equal(secondCompact?.compactsAutomatically, true);
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
+      );
+    },
+  );
+
+  it.effect(
+    "throttles repeated mid-turn assistant getContextUsage reads while keeping the first and turn completion",
+    () => {
+      const harness = makeHarness();
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        const usageTokens: Array<number> = [];
+        const firstUsageSeen = yield* Deferred.make<void>();
+        const afterThirdFence = yield* Deferred.make<void>();
+        const secondUsageSeen = yield* Deferred.make<void>();
+        const turnDone = yield* Deferred.make<void>();
+
+        const collector = yield* Stream.runForEach(adapter.streamEvents, (event) =>
+          Effect.gen(function* () {
+            if (event.type === "thread.token-usage.updated") {
+              usageTokens.push(event.payload.usage.usedTokens);
+              if (usageTokens.length === 1) {
+                yield* Deferred.succeed(firstUsageSeen, undefined);
+              } else if (usageTokens.length === 2) {
+                yield* Deferred.succeed(secondUsageSeen, undefined);
+              }
+            } else if (
+              event.type === "tool.progress" &&
+              event.payload.toolUseId === "after-step-3"
+            ) {
+              yield* Deferred.succeed(afterThirdFence, undefined);
+            } else if (event.type === "turn.completed") {
+              yield* Deferred.succeed(turnDone, undefined);
+            }
+          }),
+        ).pipe(Effect.forkChild);
+
+        yield* adapter.startSession({
+          threadId: THREAD_ID,
+          provider: ProviderDriverKind.make("claudeAgent"),
+          runtimeMode: "full-access",
+        });
+
+        harness.query.setContextUsageResponses([
+          makeContextUsageResponse({ totalTokens: 20_000, maxTokens: 200_000 }),
+          makeContextUsageResponse({ totalTokens: 30_000, maxTokens: 200_000 }),
+          makeContextUsageResponse({ totalTokens: 35_000, maxTokens: 200_000 }),
+        ]);
+
+        yield* adapter.sendTurn({
+          threadId: THREAD_ID,
+          input: "multi-step tool loop",
+          attachments: [],
+        });
+
+        const emitAssistant = (step: number) =>
+          harness.query.emit({
+            type: "assistant",
+            session_id: "sdk-session-throttle-usage",
+            uuid: `assistant-step-${step}`,
+            parent_tool_use_id: null,
+            message: {
+              id: `assistant-message-step-${step}`,
+              content: [{ type: "text", text: `step ${step}` }],
+            },
+          } as unknown as SDKMessage);
+
+        emitAssistant(1);
+        yield* Deferred.await(firstUsageSeen);
+        assert.equal(harness.query.getContextUsageCalls.length, 1);
+
+        // Two more assistant messages inside the 5-second throttle window skip getContextUsage.
+        yield* TestClock.adjust("1 second");
+        emitAssistant(2);
+        yield* TestClock.adjust("2 seconds");
+        emitAssistant(3);
+        harness.query.emit({
+          type: "tool_progress",
+          session_id: "sdk-session-throttle-usage",
+          uuid: "fence-after-step-3",
+          tool_use_id: "after-step-3",
+          tool_name: "Fence",
+          elapsed_time_seconds: 0,
+        } as unknown as SDKMessage);
+        yield* Deferred.await(afterThirdFence);
+        assert.equal(harness.query.getContextUsageCalls.length, 1);
+
+        // Crossing the 5-second window reads context usage again mid-turn.
+        yield* TestClock.adjust("2 seconds");
+        emitAssistant(4);
+        yield* Deferred.await(secondUsageSeen);
+        assert.equal(harness.query.getContextUsageCalls.length, 2);
+
+        // Turn completion always performs an authoritative final read.
+        harness.query.emit({
+          type: "result",
+          subtype: "success",
+          is_error: false,
+          duration_ms: 5200,
+          duration_api_ms: 4800,
+          num_turns: 4,
+          result: "done",
+          stop_reason: "end_turn",
+          session_id: "sdk-session-throttle-usage",
+        } as unknown as SDKMessage);
+        harness.query.finish();
+
+        yield* Deferred.await(turnDone);
+        yield* Fiber.interrupt(collector);
+
+        assert.equal(harness.query.getContextUsageCalls.length, 3);
+        assert.deepEqual(usageTokens, [20_000, 30_000, 35_000]);
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
+      );
+    },
+  );
+
+  it.effect(
+    "discards a late getContextUsage response that settles after sendTurn switches models and opens a new turn",
+    () => {
+      const harness = makeHarness();
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        const events: Array<ProviderRuntimeEvent> = [];
+        const firstReadStarted = yield* Deferred.make<void>();
+        const turn2AssistantUsageSeen = yield* Deferred.make<void>();
+        const turn2Done = yield* Deferred.make<void>();
+        let turn2TurnId: TurnId | undefined;
+        let resolveFirstRead!: (value: SDKControlGetContextUsageResponse) => void;
+        let callIndex = 0;
+
+        harness.query.getContextUsage = async (opts) => {
+          harness.query.getContextUsageCalls.push(opts);
+          callIndex += 1;
+          if (callIndex === 1) {
+            Effect.runSync(Deferred.succeed(firstReadStarted, undefined));
+            return await new Promise<SDKControlGetContextUsageResponse>((resolve) => {
+              resolveFirstRead = resolve;
+            });
+          }
+          if (callIndex === 2) {
+            // completeTurn for auto-closed turn 1 during sendTurn (still on 1M model).
+            return makeContextUsageResponse({
+              totalTokens: 90_000,
+              maxTokens: 1_000_000,
+              isAutoCompactEnabled: true,
+            });
+          }
+          if (callIndex === 3) {
+            // Turn 2's first assistant message on the 200k model.
+            return makeContextUsageResponse({
+              totalTokens: 12_000,
+              maxTokens: 200_000,
+              isAutoCompactEnabled: true,
+            });
+          }
+          return makeContextUsageResponse({
+            totalTokens: 15_000,
+            maxTokens: 200_000,
+            isAutoCompactEnabled: true,
+          });
+        };
+
+        const collector = yield* Stream.runForEach(adapter.streamEvents, (event) =>
+          Effect.gen(function* () {
+            events.push(event);
+            if (
+              event.type === "thread.token-usage.updated" &&
+              turn2TurnId !== undefined &&
+              event.turnId === turn2TurnId &&
+              event.payload.usage.usedTokens === 12_000
+            ) {
+              yield* Deferred.succeed(turn2AssistantUsageSeen, undefined);
+            } else if (
+              event.type === "turn.completed" &&
+              turn2TurnId !== undefined &&
+              event.turnId === turn2TurnId
+            ) {
+              yield* Deferred.succeed(turn2Done, undefined);
+            }
+          }),
+        ).pipe(Effect.forkChild);
+
+        const oneMillionSelection = createModelSelection(
+          ProviderInstanceId.make("claudeAgent"),
+          "claude-opus-4-6",
+          [{ id: "contextWindow", value: "1m" }],
+        );
+        const standardSelection = {
+          instanceId: ProviderInstanceId.make("claudeAgent"),
+          model: "claude-opus-4-6",
+        };
+
+        yield* adapter.startSession({
+          threadId: THREAD_ID,
+          provider: ProviderDriverKind.make("claudeAgent"),
+          modelSelection: oneMillionSelection,
+          runtimeMode: "full-access",
+        });
+
+        yield* adapter.sendTurn({
+          threadId: THREAD_ID,
+          input: "turn 1 on 1m",
+          modelSelection: oneMillionSelection,
+          attachments: [],
+        });
+
+        // Assistant message on turn 1 starts call #1 and suspends.
+        harness.query.emit({
+          type: "assistant",
+          session_id: "sdk-session-late-usage",
+          uuid: "assistant-turn1",
+          parent_tool_use_id: null,
+          message: {
+            id: "assistant-message-turn1",
+            content: [{ type: "text", text: "turn 1" }],
+          },
+        } as unknown as SDKMessage);
+        yield* Deferred.await(firstReadStarted);
+
+        // sendTurn closes turn 1 (call #2), switches to 200k, and opens turn 2 while call #1 is pending.
+        const turn2 = yield* adapter.sendTurn({
+          threadId: THREAD_ID,
+          input: "turn 2 on 200k",
+          modelSelection: standardSelection,
+          attachments: [],
+        });
+        turn2TurnId = turn2.turnId;
+
+        // Now resolve the stale 1M read from turn 1.
+        resolveFirstRead(
+          makeContextUsageResponse({
+            totalTokens: 80_000,
+            maxTokens: 1_000_000,
+            isAutoCompactEnabled: true,
+          }),
+        );
+        yield* Effect.yieldNow;
+
+        // Turn 2's first assistant message must NOT be throttled by turn 1's late read
+        // and must emit the 200k limit, not the stale 1M limit.
+        harness.query.emit({
+          type: "assistant",
+          session_id: "sdk-session-late-usage",
+          uuid: "assistant-turn2",
+          parent_tool_use_id: null,
+          message: {
+            id: "assistant-message-turn2",
+            content: [{ type: "text", text: "turn 2" }],
+          },
+        } as unknown as SDKMessage);
+        yield* Deferred.await(turn2AssistantUsageSeen);
+
+        harness.query.emit({
+          type: "result",
+          subtype: "success",
+          is_error: false,
+          duration_ms: 200,
+          duration_api_ms: 150,
+          num_turns: 1,
+          result: "turn 2 done",
+          stop_reason: "end_turn",
+          session_id: "sdk-session-late-usage",
+        } as unknown as SDKMessage);
+        harness.query.finish();
+
+        yield* Deferred.await(turn2Done);
+        yield* Fiber.interrupt(collector);
+
+        assert.equal(harness.query.getContextUsageCalls.length, 4);
+        const turn2UsageEvents = events.filter(
+          (event) => event.type === "thread.token-usage.updated" && event.turnId === turn2TurnId,
+        );
+        assert.isTrue(
+          turn2UsageEvents.every(
+            (event) =>
+              event.type === "thread.token-usage.updated" &&
+              event.payload.usage.maxTokens === 200_000,
+          ),
+        );
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
+      );
+    },
+  );
+
   it.effect("surfaces api_retry warnings only once retries escalate past attempt 1", () => {
     const harness = makeHarness();
     return Effect.gen(function* () {

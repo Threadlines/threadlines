@@ -13,6 +13,7 @@ import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Data from "effect/Data";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -57,8 +58,15 @@ import {
 } from "./updateMachine.ts";
 
 const AUTO_UPDATE_STARTUP_DELAY = "15 seconds";
-const AUTO_UPDATE_POLL_INTERVAL = "4 minutes";
+const AUTO_UPDATE_NIGHTLY_POLL_INTERVAL = Duration.minutes(15);
+const AUTO_UPDATE_STABLE_POLL_INTERVAL = Duration.minutes(30);
 const UPDATE_DOWNLOAD_RETRY_DELAY = "5 seconds";
+
+export function desktopUpdatePollInterval(channel: DesktopUpdateChannel): Duration.Duration {
+  return channel === "nightly"
+    ? AUTO_UPDATE_NIGHTLY_POLL_INTERVAL
+    : AUTO_UPDATE_STABLE_POLL_INTERVAL;
+}
 const GITHUB_CLI_AUTH_TIMEOUT = Duration.seconds(3);
 const PROCESS_TERMINATE_GRACE = Duration.seconds(1);
 const GITHUB_AUTH_TOKEN_ENV_NAMES = ["GH_TOKEN", "GITHUB_TOKEN"] as const;
@@ -811,6 +819,13 @@ const make = Effect.gen(function* () {
     );
   }).pipe(Effect.withSpan("desktop.updates.installDownloadedUpdate"));
 
+  const pollWakeRef = yield* Ref.make(yield* Deferred.make<void>());
+  const resetPollTimer = Effect.gen(function* () {
+    const next = yield* Deferred.make<void>();
+    const previous = yield* Ref.getAndSet(pollWakeRef, next);
+    yield* Deferred.succeed(previous, undefined);
+  });
+
   const startUpdatePollers: Effect.Effect<void, never, Scope.Scope> = Effect.gen(function* () {
     yield* Effect.sleep(AUTO_UPDATE_STARTUP_DELAY).pipe(
       Effect.andThen(checkForUpdates("startup")),
@@ -819,8 +834,17 @@ const make = Effect.gen(function* () {
       ),
       Effect.forkScoped,
     );
-    yield* Effect.sleep(AUTO_UPDATE_POLL_INTERVAL).pipe(
-      Effect.andThen(checkForUpdates("poll")),
+    yield* Effect.gen(function* () {
+      const [state, wake] = yield* Effect.all([Ref.get(updateStateRef), Ref.get(pollWakeRef)]);
+      const wokenByChannelChange = yield* Effect.raceFirst(
+        Effect.sleep(desktopUpdatePollInterval(state.channel)).pipe(Effect.as(false)),
+        Deferred.await(wake).pipe(Effect.as(true)),
+      );
+      if (wokenByChannelChange) {
+        return;
+      }
+      yield* checkForUpdates("poll");
+    }).pipe(
       Effect.forever,
       Effect.catchCause((cause) =>
         logUpdaterError("poll update check failed", { cause: Cause.pretty(cause) }),
@@ -1213,6 +1237,7 @@ const make = Effect.gen(function* () {
       yield* electronUpdater.setAllowDowngrade(true);
       yield* checkForUpdates("channel-change").pipe(
         Effect.ensuring(electronUpdater.setAllowDowngrade(allowDowngrade).pipe(Effect.ignore)),
+        Effect.ensuring(resetPollTimer),
       );
       return yield* Ref.get(updateStateRef);
     }),

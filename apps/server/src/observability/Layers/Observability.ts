@@ -21,6 +21,7 @@ const otlpSerializationLayer = Layer.mergeAll(
 const SLOW_TRACE_RECORD_THRESHOLD_MS = 1_000;
 const SQL_TRACE_SAMPLE_MODULO = 100;
 const PROJECTION_TRACE_SAMPLE_MODULO = 20;
+const PROCESS_TRACE_SAMPLE_MODULO = 20;
 const PROVIDER_MESSAGE_TRACE_SAMPLE_MODULO = 100;
 
 // Statement spans are named after the database (`db.system.name`, "sqlite"
@@ -31,6 +32,7 @@ const sampledSqlSpanNames = new Set(["sqlite", "sql.execute", "sql.transaction"]
 const isSqlSpan = (record: TraceRecordHead): boolean =>
   sampledSqlSpanNames.has(record.name) || record.attributes["db.system.name"] !== undefined;
 const sampledProjectionSpanNames = new Set([
+  "applyAllProjectorsForEvent",
   "applyPendingApprovalsProjection",
   "applyProjectsProjection",
   "applyThreadActivitiesProjection",
@@ -40,10 +42,22 @@ const sampledProjectionSpanNames = new Set([
   "applyThreadTurnsProjection",
   "applyThreadsProjection",
   "decideOrchestrationCommand",
+  "orchestration.command.thread.activity.append",
+  "processDomainEvent",
   "processEvent",
   "refreshThreadShellSummary",
   "resolveThreadShell",
   "runProjectorForEvent",
+]);
+const sampledProcessSpanNames = new Set([
+  "createTrace2Monitor",
+  "processRunner.collectText",
+  "processRunner.runProcessCore",
+  "RepositoryIdentityResolver.resolve",
+  "resolveRepositoryIdentityFromCacheKey",
+  "runGitCommand",
+  "VcsDriverRegistry.detect",
+  "VcsProcess.run",
 ]);
 /**
  * The Claude driver's spans for each message its CLI streams, a token chunk at
@@ -110,7 +124,16 @@ export function shouldRecordServerLocalTrace(record: TraceRecordHead): boolean {
   }
 
   if (sampledProjectionSpanNames.has(record.name)) {
-    return shouldKeepSampledTraceRecord(record, PROJECTION_TRACE_SAMPLE_MODULO);
+    return (
+      record.events.length > 0 ||
+      shouldKeepSampledTraceRecord(record, PROJECTION_TRACE_SAMPLE_MODULO)
+    );
+  }
+
+  if (sampledProcessSpanNames.has(record.name)) {
+    return (
+      record.events.length > 0 || shouldKeepSampledTraceRecord(record, PROCESS_TRACE_SAMPLE_MODULO)
+    );
   }
 
   if (sampledProviderMessageSpanNames.has(record.name)) {

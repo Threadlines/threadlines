@@ -81,4 +81,47 @@ describe("shouldRecordServerLocalTrace", () => {
       }
     }).pipe(Effect.provide(NodeSqliteClient.layerMemory())),
   );
+
+  it("samples quiet high-volume projection and process spans while preserving slow, failed, and logged ones", () => {
+    for (const spanName of [
+      "applyAllProjectorsForEvent",
+      "orchestration.command.thread.activity.append",
+      "processDomainEvent",
+      "processRunner.collectText",
+      "processRunner.runProcessCore",
+      "runGitCommand",
+      "VcsProcess.run",
+      "RepositoryIdentityResolver.resolve",
+      "VcsDriverRegistry.detect",
+    ]) {
+      const quiet = Array.from({ length: 1_000 }, (_, index) => span(index, [], spanName));
+      const kept = quiet.filter(shouldRecordServerLocalTrace).length;
+      assert.isAbove(kept, 0, spanName);
+      assert.isBelow(kept, 100, spanName);
+
+      const logged = Array.from({ length: 200 }, (_, index) =>
+        span(
+          index,
+          [
+            {
+              name: "diagnostic.event",
+              timeUnixNano: "500",
+              attributes: { "effect.logLevel": "INFO" },
+            },
+          ],
+          spanName,
+        ),
+      );
+      assert.strictEqual(logged.filter(shouldRecordServerLocalTrace).length, 200, spanName);
+
+      const slow: EffectTraceRecord = { ...span(0, [], spanName), durationMs: 1_000 };
+      assert.isTrue(shouldRecordServerLocalTrace(slow), spanName);
+
+      const failed: EffectTraceRecord = {
+        ...span(1, [], spanName),
+        exit: { _tag: "Failure", cause: "boom" },
+      };
+      assert.isTrue(shouldRecordServerLocalTrace(failed), spanName);
+    }
+  });
 });
