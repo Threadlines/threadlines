@@ -337,12 +337,33 @@ const listTools = async (url: string, token: string) => {
     status: 200,
     tools: body.result.tools.map((tool) => tool.name).toSorted(),
     metaByTool: Object.fromEntries(body.result.tools.map((tool) => [tool.name, tool._meta])),
+    schemaByTool: Object.fromEntries(
+      body.result.tools.map((tool) => [tool.name, tool.inputSchema]),
+    ),
     // MCP clients reject a whole list over one tool whose input isn't an
     // object; Claude then drops every tool on the endpoint.
     nonObjectInputs: body.result.tools
       .filter((tool) => tool.inputSchema.type !== "object")
       .map((tool) => tool.name),
   } as const;
+};
+
+/** Antigravity strips anyOf, so the served ask_choice group must stay one flat object. */
+const expectFlatChoiceSchema = (schema: unknown) => {
+  const served = JSON.stringify(schema);
+  for (const keyword of ["anyOf", "oneOf", "allOf"]) {
+    expect(served).not.toContain(`"${keyword}"`);
+  }
+  const root = schema as {
+    properties: { groups: { items: { $ref?: string; properties?: object } } };
+    $defs?: Record<string, { properties?: object }>;
+  };
+  const items = root.properties.groups.items;
+  // The group may be inline or a reference into $defs.
+  const group = items.$ref ? root.$defs?.[items.$ref.split("/").pop() ?? ""] : items;
+  expect(Object.keys(group?.properties ?? {})).toEqual(
+    expect.arrayContaining(["header", "question", "mode", "reason", "options"]),
+  );
 };
 
 /** Poll until `done` holds, for at most five seconds. */
@@ -556,6 +577,10 @@ describe("MCP endpoints", () => {
             const unsupported = [{ ...extras, maxSelections: 1 }];
             if (compactDeferredTools) {
               expect((yield* ask(unsupported)).isError).toBe(true);
+              const help = yield* Effect.promise(() =>
+                callTool(`${base}/mcp/room`, credential.token, "tool_help", { tool: "ask_choice" }),
+              );
+              expectFlatChoiceSchema(help.structuredContent.inputSchema);
             } else {
               const response = yield* Effect.promise(() =>
                 callToolRpc(`${base}/mcp/room`, credential.token, "ask_choice", {
@@ -563,7 +588,33 @@ describe("MCP endpoints", () => {
                 }),
               );
               expect(response.error?.code).toBe(-32602);
+              // Check the schema tools/list actually serves, not only Tool.getJsonSchema.
+              const listed = yield* Effect.promise(() =>
+                listTools(`${base}/mcp/room`, credential.token),
+              );
+              expectFlatChoiceSchema(
+                "schemaByTool" in listed ? listed.schemaByTool.ask_choice : undefined,
+              );
             }
+            // Options sent with a typed answer are refused too.
+            const reading = {
+              header: "Reading",
+              question: "What does the meter read?",
+              mode: "text",
+            };
+            expect(
+              (yield* ask([{ ...reading, options: layout.options }])).structuredContent,
+            ).toMatchObject({ outcome: "refused" });
+            // A choice with no reason is refused by the handler, not failed as a parameter error.
+            const unexplained = {
+              header: extras.header,
+              question: extras.question,
+              mode: extras.mode,
+              options: extras.options,
+            };
+            expect((yield* ask([unexplained])).structuredContent).toMatchObject({
+              outcome: "refused",
+            });
             expect(
               (yield* ask([layout, { ...extras, reason: "sample-value-do-not-show" }]))
                 .structuredContent,
@@ -575,7 +626,15 @@ describe("MCP endpoints", () => {
               ])).structuredContent,
             ).toMatchObject({ outcome: "refused" });
             expect(commands).toHaveLength(0);
-            const posted = yield* ask([layout, extras]);
+            // Both omitted and explicitly empty fields must work through the endpoint.
+            const note = {
+              header: "Note",
+              question: "What note should I add?",
+              mode: "text",
+              options: [],
+              reason: "",
+            };
+            const posted = yield* ask([layout, extras, reading, note]);
             expect(posted.isError).toBe(false);
             expect(posted.structuredContent).toMatchObject({ outcome: "asked_user" });
             expect(commands).toHaveLength(1);
@@ -611,6 +670,18 @@ describe("MCP endpoints", () => {
                         { label: "Photos" },
                         { label: "Costs" },
                       ],
+                    },
+                    {
+                      id: "choice-3",
+                      multiSelect: false,
+                      question: "What does the meter read?",
+                      options: [],
+                    },
+                    {
+                      id: "choice-4",
+                      multiSelect: false,
+                      question: "What note should I add?",
+                      options: [],
                     },
                   ],
                 },
@@ -2204,6 +2275,10 @@ describe("MCP endpoints", () => {
       status: 200,
       instructions: expect.stringContaining("room coordination"),
     });
+    // Agents learn from this line that the choice tool also takes typed answers.
+    expect("instructions" in initialized.room ? initialized.room.instructions : "").toContain(
+      "choice and typed-answer questions",
+    );
     expect(initialized.roomGuideOnly).toMatchObject({
       status: 200,
       instructions: expect.stringContaining("app guide"),

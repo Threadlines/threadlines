@@ -94,7 +94,7 @@ export function buildOnDemandToolInstructions(input: {
   const choice = named(["ask_choice"]);
   const lines = [
     ...(choice
-      ? [`- Ask a single or multiple choice question while you keep working (${choice}).`]
+      ? [`- Ask a choice or typed-answer question while you keep working (${choice}).`]
       : []),
     ...(input.browserPrefix !== undefined
       ? [

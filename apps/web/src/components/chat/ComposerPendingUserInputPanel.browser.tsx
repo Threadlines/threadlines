@@ -315,6 +315,72 @@ describe("ComposerPendingUserInputPanel", () => {
     },
   );
 
+  it("asks for a typed answer alone when a question has no options", async () => {
+    const reading = {
+      id: "reading",
+      header: "Reading",
+      question: "What does the meter read?",
+      options: [],
+      multiSelect: false,
+    };
+    const questions = [reading];
+    const submit = vi.fn();
+    function Card() {
+      const [draft, setDraft] = useState<PendingUserInputDraftAnswer>({});
+      const answers = { reading: draft };
+      return (
+        <ComposerPendingUserInputPanel
+          pendingUserInputs={[
+            { ...makePendingUserInput(), questions, isBlocking: false, canLeaveUnanswered: true },
+          ]}
+          respondingRequestIds={[]}
+          answers={answers}
+          questionIndex={0}
+          isAgentRunning
+          onToggleOption={vi.fn()}
+          onCustomAnswerChange={(_, value) =>
+            setDraft((prev) => setPendingUserInputCustomAnswer(prev, value))
+          }
+          onAdvance={() => submit(buildPendingUserInputResponse(questions, answers))}
+          onPrevious={vi.fn()}
+          onSkip={vi.fn()}
+          onClose={vi.fn()}
+          onReplyInChat={vi.fn()}
+        />
+      );
+    }
+    const screen = await render(<Card />);
+    const box = page.getByLabelText("Your answer");
+    await expect.element(box).toHaveAttribute("placeholder", "Type your answer");
+    expect(screen.container.querySelectorAll("button[aria-pressed]")).toHaveLength(0);
+    const send = page.getByRole("button", { name: "Submit answer", exact: true });
+    await expect.element(send).toBeDisabled();
+    await box.fill("42.7 kWh");
+    await send.click();
+    expect(submit).toHaveBeenCalledExactlyOnceWith({
+      answers: { reading: "42.7 kWh" },
+      unanswered: {},
+    });
+
+    // With options above it, the same box offers an answer of your own.
+    screen.rerender(
+      <ComposerPendingUserInputPanel
+        pendingUserInputs={[makePendingUserInput()]}
+        respondingRequestIds={[]}
+        answers={{}}
+        questionIndex={0}
+        isAgentRunning
+        onToggleOption={vi.fn()}
+        onPrevious={vi.fn()}
+        onCustomAnswerChange={vi.fn()}
+        onAdvance={vi.fn()}
+      />,
+    );
+    await expect
+      .element(page.getByLabelText("Custom answer"))
+      .toHaveAttribute("placeholder", "Or type your own answer");
+  });
+
   it("says when the agent keeps working while a question is open", async () => {
     const screen = await render(
       <ComposerPendingUserInputPanel
